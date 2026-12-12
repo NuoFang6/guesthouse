@@ -314,7 +314,14 @@ impl AppWindowsHub {
             } else {
                 Some(Duration::from_millis(100))
             };
+            let timeout = timeout.min(hub.seat.repeat.wait(Instant::now()).or(timeout));
             event_loop.dispatch(timeout, &mut hub).map_err(|e| e.to_string())?;
+            // A held key pressed again. Super held back as a tap isn't down in the guest.
+            if let Some(key) = hub.seat.repeat.due(Instant::now())
+                && hub.keys_down.contains(&key)
+            {
+                hub.send_guest_key(key, true);
+            }
             hub.flush_pending_abs_if_due();
             hub.pump_frames();
             let _ = hub.conn.flush();

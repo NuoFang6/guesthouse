@@ -5,6 +5,7 @@ mod actions;
 pub mod clipboard;
 mod dispatch;
 pub mod input;
+pub mod key_repeat;
 pub mod output_colours;
 pub mod overlays;
 pub mod own_surface;
@@ -403,7 +404,11 @@ impl WaylandScreen {
             } else {
                 Some(Duration::from_secs(1))
             };
+            let timeout = timeout.min(state.seat.repeat.wait(Instant::now()).or(timeout));
             event_loop.dispatch(timeout, &mut state).map_err(|e| format!("calloop dispatch: {e}"))?;
+            if let Some(key) = state.seat.repeat.due(Instant::now()) {
+                state.session.repeat_key(key);
+            }
             state.session.flush_pending_abs_if_due();
             state.session.flush_pending_rel_if_due();
             if !state.session.bar.has_picture {

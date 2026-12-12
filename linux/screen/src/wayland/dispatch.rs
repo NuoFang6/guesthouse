@@ -448,6 +448,8 @@ impl Dispatch<WlSeat, ()> for WaylandScreen {
             }
             if caps.contains(Capability::Keyboard) {
                 state.seat.bind_keyboard(seat, qh);
+            } else {
+                state.seat.drop_keyboard();
             }
         }
     }
@@ -475,6 +477,7 @@ impl Dispatch<WlKeyboard, ()> for WaylandScreen {
             }
             wl_keyboard::Event::Leave { .. } => {
                 state.session.focused = false;
+                state.seat.repeat.clear();
                 state.session.release_all_input();
                 let (next, step) = state.session.capture.dropped();
                 state.session.capture = next;
@@ -505,7 +508,9 @@ impl Dispatch<WlKeyboard, ()> for WaylandScreen {
                 }
                 // Zero-coalescing immediate key forward to guest.
                 state.session.send_key(key, down);
+                state.seat.note_key(key, down);
             }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => state.seat.repeat.set_info(rate, delay),
             _ => {}
         }
     }

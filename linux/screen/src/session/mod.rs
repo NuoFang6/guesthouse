@@ -443,6 +443,14 @@ impl ScreenSession {
         }
     }
 
+    /// A held key pressed again, as a keyboard that repeats would. Nothing goes for a key that
+    /// was let go in the guest meanwhile.
+    pub fn repeat_key(&mut self, evdev_code: u32) {
+        if self.forwarded_input.is_some() || self.keys_down.contains(&evdev_code) {
+            self.send_key(evdev_code, true);
+        }
+    }
+
     pub fn tap_key(&mut self, evdev_code: u32) {
         if let Some(guest) = self.guest_input.as_mut() {
             guest.key(evdev_code, true);

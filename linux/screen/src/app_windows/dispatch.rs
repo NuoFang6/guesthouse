@@ -232,6 +232,8 @@ impl Dispatch<WlSeat, ()> for AppWindowsHub {
             }
             if caps.contains(Capability::Keyboard) {
                 s.seat.bind_keyboard(seat, qh);
+            } else {
+                s.seat.drop_keyboard();
             }
         }
     }
@@ -429,13 +431,16 @@ impl Dispatch<WlKeyboard, ()> for AppWindowsHub {
             }
             wl_keyboard::Event::Leave { .. } => {
                 s.focused_surface = None;
+                s.seat.repeat.clear();
                 s.release_held_input();
             }
             wl_keyboard::Event::Key { serial, key, state: WEnum::Value(ks), .. } => {
                 s.seat.last_input_serial = serial;
                 let down = ks == KeyState::Pressed;
                 s.handle_key(key, down);
+                s.seat.note_key(key, down);
             }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => s.seat.repeat.set_info(rate, delay),
             _ => {}
         }
     }
