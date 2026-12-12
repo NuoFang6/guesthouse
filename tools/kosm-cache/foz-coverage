@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Usage: tools/kosm-cache/foz-coverage WHITELIST.foz DB.foz [DB.foz ...] [--details FILE.tsv] [--subset FILE.foz]
+"""Compare Fossilize StreamArchives and copy the dependencies of matching pipelines."""
+
+import argparse
+import base64
+from collections import Counter
+from contextlib import ExitStack, contextmanager
+from graphlib import CycleError, TopologicalSorter
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import struct
+import tempfile
+import zlib
+
+
+# StreamArchive uses a 15-byte signature followed by a one-byte version.
+MAGIC = b"\x81FOSSILIZEDB\0\0\0"
+VERSIONS = {5, 6}
+RECORD = struct.Struct("<24s16s4I")
+HEX = re.compile(r"[0-9a-fA-F]{16}")
+MAX_BLOB = 64 * 1024 * 1024
+MAX_RECORDS = 2_000_000
+MAX_ERRORS_PER_KEY = 3
+TYPES = (
+    "application_info", "sampler", "descriptor_set_layout", "pipeline_layout",
+    "shader_module", "render_pass", "graphics_pipeline", "compute_pipeline",
+    "application_blob_link", "raytracing_pipeline", "bucket_info",
+)
+OBJECTS = {
+    1: ("samplers",),
+    2: ("setLayouts",),
+    3: ("pipelineLayouts",),
+    4: ("shaderModules",),
+    5: ("renderPasses", "renderPasses2"),
+    6: ("graphicsPipelines",),
+    7: ("computePipelines",),
+    9: ("raytracingPipelines",),
+}
+PIPELINES = {6, 7, 9}
+PIPELINE_LIBRARY_CREATE_INFO_KHR = 1000290000
+STATUS = ("missing", "identifier_only", "payload")
+
+
+def type_name(tag):
+    return TYPES[tag] if tag < len(TYPES) else f"unknown_{tag}"
+
+
+def key_name(key):
+    tag, hash_value = key
+    return f"{type_name(tag)} {hash_value}"
+
+
+class Archive:
+    def __init__(self, path, stack):
+        self.path = path
+        if not path.is_file():
+            raise ValueError(f"{path}: expected a regular file")
+        self.file = stack.enter_context(path.open("rb"))
+        self.state = self.file_state()
+        self.size = self.state[0]
+        header = self.file.read(len(MAGIC) + 1)
+        if len(header) != len(MAGIC) + 1 or not header.startswith(MAGIC) or header[-1] not in VERSIONS:
+            raise ValueError(f"{path}: expected a Fossilize StreamArchive v5 or v6")
+        self.truncated_at = None
+
+    def file_state(self):
+        stat = os.fstat(self.file.fileno())
+        return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def check_unchanged(self):
+        if self.file_state() != self.state:
+            raise ValueError(f"{self.path}: input changed during inspection")
+
+    def scan(self):
+        offset = len(MAGIC) + 1
+        entries = 0
+        while offset < self.size:
+            entries += 1
+            if entries > MAX_RECORDS:
+                raise ValueError(f"{self.path}: more than {MAX_RECORDS} entries")
+            header = self.file.read(RECORD.size)
+            if len(header) != RECORD.size:
+                self.truncated_at = offset
+                break
+            tag, hash_bytes, size, fmt, crc, unpacked = RECORD.unpack(header)
+            if offset + RECORD.size + size > self.size:
+                self.truncated_at = offset
+                break
+            if not tag.startswith(b"0" * 8) or not re.fullmatch(rb"[0-9a-fA-F]{40}", tag + hash_bytes):
+                raise ValueError(f"{self.path}: invalid entry key at {offset}")
+            if fmt not in (1, 2) or (fmt == 1 and size != unpacked) or (fmt == 2 and not size):
+                raise ValueError(f"{self.path}: invalid entry header at {offset}")
+            if not unpacked and crc and fmt == 1:
+                raise ValueError(f"{self.path}: invalid checksum for empty entry at {offset}")
+            yield (int(tag, 16), hash_bytes.decode().lower()), bool(unpacked), offset
+            offset += RECORD.size + size
+            self.file.seek(offset)
+        self.check_unchanged()
+
+    def read_record(self, offset, decode=False):
+        self.file.seek(offset)
+        header = self.file.read(RECORD.size)
+        if len(header) != RECORD.size:
+            raise ValueError("short record header")
+        _, _, size, fmt, crc, unpacked = RECORD.unpack(header)
+        if fmt not in (1, 2):
+            raise ValueError("unknown entry encoding")
+        if max(size, unpacked) > MAX_BLOB:
+            raise ValueError(f"record exceeds the {MAX_BLOB // (1024 * 1024)} MiB limit")
+        data = self.file.read(size)
+        if len(data) != size or (crc and zlib.crc32(data) != crc):
+            raise ValueError("short payload or checksum mismatch")
+        if not decode:
+            return header + data
+        if fmt == 2:
+            decoder = zlib.decompressobj()
+            data = decoder.decompress(data, unpacked + 1)
+            if not decoder.eof or decoder.unused_data:
+                raise ValueError("incomplete or overlong deflate stream")
+        if len(data) != unpacked:
+            raise ValueError("incorrect decoded payload size")
+        return data
+
+
+def summary(wanted, matches):
+    counts = {}
+    for tag, hash_value in sorted(wanted):
+        name = type_name(tag)
+        row = counts.setdefault(name, {"whitelist": 0, **dict.fromkeys(STATUS, 0)})
+        row["whitelist"] += 1
+        row[STATUS[matches.get((tag, hash_value), 0)]] += 1
+    return counts
+
+
+def describe(archive):
+    report = {"path": str(archive.path)}
+    if archive.truncated_at is not None:
+        report["truncated_at"] = archive.truncated_at
+    return report
+
+
+def coverage(archive, wanted, union, catalog, source):
+    matches = {}
+
+    def rows():
+        for key, has_payload, offset in archive.scan():
+            if key in wanted:
+                matches[key] = max(matches.get(key, 0), 2 if has_payload else 1)
+            if catalog is not None and has_payload and key[0] in OBJECTS:
+                yield (*key, source, offset)
+
+    if catalog is None:
+        for _ in rows():
+            pass
+    else:
+        catalog.executemany("INSERT INTO records VALUES (?, ?, ?, ?)", rows())
+    for key, status in matches.items():
+        union[key] = max(union.get(key, 0), status)
+    return {**describe(archive), "coverage": summary(wanted, matches)}
+
+
+def array(value):
+    if not isinstance(value, list):
+        raise ValueError("expected an array in a dependency field")
+    return value
+
+
+def references(key, payload):
+    # Fossilize puts the shader varint stream after a NUL following its JSON.
+    json_part, _, binary = payload.partition(b"\0")
+    document = json.loads(json_part)
+    tag, hash_value = key
+    fields = [name for name in OBJECTS[tag] if name in document]
+    if type(document["version"]) is not int or document["version"] not in VERSIONS or len(fields) != 1:
+        raise ValueError("unsupported payload version or resource envelope")
+    field, = fields
+    if document.keys() - {"version", "application", field}:
+        raise ValueError("unexpected fields in the resource envelope")
+    objects = document[field]
+    if not isinstance(objects, dict) or len(objects) != 1:
+        raise ValueError("expected exactly one resource in the payload")
+    (object_hash, state), = objects.items()
+    if object_hash.lower() != hash_value:
+        raise ValueError("payload hash differs from its archive key")
+    if not isinstance(state, dict) or (binary and tag != 4):
+        raise ValueError("invalid resource payload")
+    dependencies = set()
+
+    def add(dep_tag, ref, nullable=True):
+        if not isinstance(ref, str) or not HEX.fullmatch(ref):
+            raise ValueError("expected a 16-digit Fossilize hash")
+        if ref != "0000000000000000":
+            dependencies.add((dep_tag, ref.lower()))
+        elif not nullable:
+            raise ValueError(f"null {type_name(dep_tag)} reference")
+
+    if tag in PIPELINES:
+        add(3, state["layout"])
+        add(tag, state["basePipelineHandle"])
+        stages = [state["stage"]] if tag == 7 else array(state.get("stages", []))
+        for stage in stages:
+            add(4, stage["module"], nullable=False)
+    if tag == 6:
+        add(5, state["renderPass"])
+        for extension in array(state.get("pNext", [])):
+            if extension["sType"] == PIPELINE_LIBRARY_CREATE_INFO_KHR:
+                for library in array(extension["libraries"]):
+                    add(tag, library, nullable=False)
+    if tag == 9 and "libraryInfo" in state:
+        for library in array(state["libraryInfo"]["libraries"]):
+            add(tag, library, nullable=False)
+    if tag == 3:
+        for layout in array(state.get("setLayouts", [])):
+            add(2, layout)
+    if tag == 2:
+        for binding in array(state.get("bindings", [])):
+            for sampler in array(binding.get("immutableSamplers", [])):
+                add(1, sampler)
+    if tag == 4:
+        code_size = state["codeSize"]
+        if type(code_size) is not int or not 20 <= code_size <= MAX_BLOB or code_size % 4:
+            raise ValueError("invalid SPIR-V code size")
+        if "varintOffset" in state or "varintSize" in state:
+            offset, size = state["varintOffset"], state["varintSize"]
+            if (type(offset) is not int or type(size) is not int or offset < 0
+                    or size < code_size // 4 or offset + size > len(binary)):
+                raise ValueError("invalid shader varint bounds")
+        elif len(base64.b64decode(state["code"], validate=True)) != code_size:
+            raise ValueError("invalid shader code length")
+    return tuple(sorted(dependencies))
+
+
+def resolve(key, catalog, archives):
+    rows = catalog.execute(
+        "SELECT source, offset FROM records WHERE tag = ? AND hash = ? ORDER BY source, offset", key
+    )
+    errors = []
+    for source, offset in rows:
+        archive = archives[source]
+        try:
+            dependencies = references(key, archive.read_record(offset, decode=True))
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError, zlib.error) as exc:
+            if len(errors) < MAX_ERRORS_PER_KEY:
+                errors.append(f"{archive.path}@{offset}: {str(exc)[:256]}")
+            continue
+        return (source, offset), dependencies, None
+    return None, (), "; ".join(errors) or "description absent from all source databases"
+
+
+def plan_subset(roots, catalog, archives):
+    records = {}
+    graph = {}
+    issues = {}
+    pending = sorted(roots, reverse=True)
+    while pending:
+        key = pending.pop()
+        if key in graph:
+            continue
+        record, dependencies, issue = resolve(key, catalog, archives)
+        graph[key] = dependencies
+        if issue:
+            issues[key] = issue
+        else:
+            records[key] = record
+            pending.extend(dependencies)
+
+    # A bad dependency blocks its dependents, while unrelated roots can still be exported.
+    sorter = TopologicalSorter(graph)
+    try:
+        sorter.prepare()
+    except CycleError:
+        pass
+    ordered = []
+    while sorter.is_active():
+        ready = sorter.get_ready()
+        for key in ready:
+            failed = next((dep for dep in graph[key] if dep in issues), None)
+            if failed is not None:
+                issues[key] = f"incomplete dependency: {key_name(failed)}"
+            ordered.append(key)
+        sorter.done(*ready)
+    for key in graph.keys() - set(ordered):
+        issues[key] = "dependency cycle or dependent on one"
+
+    complete_roots = roots - issues.keys()
+    keep = set(complete_roots)
+    for key in reversed(ordered):
+        if key in keep:
+            keep.update(graph[key])
+    return complete_roots, [(key, records[key]) for key in ordered if key in keep], issues
+
+
+@contextmanager
+def new_output(path, mode):
+    # The temporary file is on the destination filesystem. Publishing with link
+    # leaves a concurrently created destination intact.
+    options = {} if mode == "wb" else {"encoding": "utf-8", "newline": "\n"}
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / "output"
+        fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, mode, **options) as output:
+            yield output
+        os.link(staged, path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("whitelist", type=Path)
+    parser.add_argument("sources", nargs="+", type=Path)
+    parser.add_argument("--details", type=Path, help="write each whitelist key and its coverage to TSV")
+    parser.add_argument("--subset", type=Path, help="write complete matching pipelines and their dependencies")
+    args = parser.parse_args()
+
+    try:
+        outputs = [path for path in (args.details, args.subset) if path is not None]
+        if len({path.resolve() for path in outputs}) != len(outputs):
+            raise ValueError("--details and --subset must name different files")
+        for path in outputs:
+            if os.path.lexists(path):
+                raise ValueError(f"{path}: output already exists")
+            if not path.parent.is_dir():
+                raise ValueError(f"{path.parent}: output directory does not exist")
+
+        with ExitStack() as stack:
+            whitelist = Archive(args.whitelist, stack)
+            sources = [Archive(path, stack) for path in args.sources]
+            wanted = {key for key, _, _ in whitelist.scan()}
+            if whitelist.truncated_at is not None:
+                raise ValueError("truncated whitelist would undercount the requested keys")
+            catalog = None
+            if args.subset:
+                directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="foz-coverage-"))
+                catalog = sqlite3.connect(Path(directory) / "records")
+                stack.callback(catalog.close)
+                catalog.execute("""
+                    CREATE TABLE records (tag INTEGER, hash TEXT, source INTEGER, offset INTEGER,
+                        PRIMARY KEY (tag, hash, source, offset)) WITHOUT ROWID
+                """)
+            union = {}
+            report = {
+                "whitelist": describe(whitelist),
+                "sources": [coverage(db, wanted, union, catalog, i) for i, db in enumerate(sources)],
+                "union": summary(wanted, union),
+            }
+            subset_keys = set()
+            if args.subset:
+                roots = {key for key, status in union.items() if key[0] in PIPELINES and status == 2}
+                complete, entries, issues = plan_subset(roots, catalog, sources)
+                with new_output(args.subset, "wb") as output:
+                    output.write(MAGIC + b"\x06")
+                    for key, (source, offset) in entries:
+                        output.write(sources[source].read_record(offset))
+                        subset_keys.add(key)
+                    for source in sources:
+                        source.check_unchanged()
+                    whitelist.check_unchanged()
+                report["subset"] = {
+                    "path": str(args.subset),
+                    "complete_roots": Counter(type_name(tag) for tag, _ in complete),
+                    "blocked_roots": Counter(type_name(tag) for tag, _ in roots - complete),
+                    "entries": Counter(type_name(tag) for tag, _ in subset_keys),
+                    "issues": {key_name(key): issue for key, issue in sorted(issues.items())},
+                }
+            if args.details:
+                with new_output(args.details, "w") as details:
+                    details.write("tag\ttype\thash\tcoverage\tin_subset\n")
+                    for key in sorted(wanted):
+                        tag, hash_value = key
+                        status = STATUS[union.get(key, 0)]
+                        included = str(int(key in subset_keys)) if args.subset else "-"
+                        details.write(f"{tag}\t{type_name(tag)}\t{hash_value}\t{status}\t{included}\n")
+            print(json.dumps(report, indent=2, sort_keys=True))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        parser.exit(1, f"{parser.prog}: {ascii(str(exc))}\n")
+
+
+if __name__ == "__main__":
+    main()
