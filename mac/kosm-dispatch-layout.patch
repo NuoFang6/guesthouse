@@ -1,0 +1,65 @@
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index 8e76dfca69b..25b389d7b21 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -2,6 +2,22 @@
+ # Copyright 2025 Google LLC
+ # SPDX-License-Identifier: MIT
+
++# With the bridge for Apple's paravirtualized graphics device the shaders go
++# to src/air, since a guest has no Metal compiler.
++# Kosmodrom (bridge/remote) is the same guest with another way to the Mac:
++# AIR, the card node, dma-bufs; KK_REMOTE says what differs.
++kk_remote = get_option('kosmickrisp-bridge') == 'kosm'
++kk_air = get_option('kosmickrisp-bridge') == 'pvg' or kk_remote
++kk_c_args = ['-DKK_AIR=@0@'.format(kk_air ? 1 : 0)]
++kk_c_args += ['-DKK_REMOTE=@0@'.format(kk_remote ? 1 : 0)]
++# What else only that bridge has: the display through its card node, and
++# memory that goes out as a dma-buf.
++kk_c_args += ['-DKK_PVG=@0@'.format(kk_air ? 1 : 0)]
++kk_ray_query = kk_remote and host_machine.system() == 'linux' and not with_kosmickrisp_kept_spirv
++kk_c_args += ['-DKK_RAY_QUERY=@0@'.format(kk_ray_query ? 1 : 0)]
++
++# The generated trampolines dereference kk_cmd_buffer. They must use the
++# same layout as libkk, including all bridge-specific fields.
+ kk_device_dispatch_table_dependencies = declare_dependency(
+   sources : [
+     kk_dispatch_trampolines[1],
+@@ -27,7 +43,7 @@ libkk_device_dispatch_table = static_library(
+   kk_dispatch_trampolines,
+   include_directories : [inc_include, inc_src],
+   dependencies : kk_device_dispatch_table_dependencies_list,
+-  c_args : c_msvc_compat_args,
++  c_args : c_msvc_compat_args + kk_c_args,
+   gnu_symbol_visibility : 'hidden',
+   build_by_default : false,
+ )
+@@ -38,7 +54,7 @@ libkk_device_cmd_dispatch_table = static_library(
+   kk_dispatch_cmd,
+   include_directories : [inc_include, inc_src],
+   dependencies : kk_device_dispatch_table_dependencies_list,
+-  c_args : c_msvc_compat_args,
++  c_args : c_msvc_compat_args + kk_c_args,
+   gnu_symbol_visibility : 'hidden',
+   build_by_default : false,
+ )
+@@ -116,19 +132,6 @@ kk_files = files(
+   'kk_xfb.h',
+ )
+
+-# With the bridge for Apple's paravirtualized graphics device the shaders go
+-# to src/air, since a guest has no Metal compiler.
+-# Kosmodrom (bridge/remote) is the same guest with another way to the Mac:
+-# AIR, the card node, dma-bufs; KK_REMOTE says what differs.
+-kk_remote = get_option('kosmickrisp-bridge') == 'kosm'
+-kk_air = get_option('kosmickrisp-bridge') == 'pvg' or kk_remote
+-kk_c_args = ['-DKK_AIR=@0@'.format(kk_air ? 1 : 0)]
+-kk_c_args += ['-DKK_REMOTE=@0@'.format(kk_remote ? 1 : 0)]
+-# What else only that bridge has: the display through its card node, and
+-# memory that goes out as a dma-buf.
+-kk_c_args += ['-DKK_PVG=@0@'.format(kk_air ? 1 : 0)]
+-kk_ray_query = kk_remote and host_machine.system() == 'linux' and not with_kosmickrisp_kept_spirv
+-kk_c_args += ['-DKK_RAY_QUERY=@0@'.format(kk_ray_query ? 1 : 0)]
+ if kk_ray_query
+   kk_files += files('kk_acceleration.c')
+ endif

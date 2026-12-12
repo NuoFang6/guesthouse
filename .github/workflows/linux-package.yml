@@ -30,6 +30,7 @@ on:
       - guest/drivers/linux-pvg/**
       - guest/linux/kosm-panel/**
       - mac/build-kosm-host.sh
+      - mac/kosm-*.patch
       - .github/workflows/linux-package.yml
   push:
     branches: [main]
@@ -38,6 +39,7 @@ on:
       - guest/drivers/linux-pvg/**
       - guest/linux/kosm-panel/**
       - mac/build-kosm-host.sh
+      - mac/kosm-*.patch
       - .github/workflows/linux-package.yml
   workflow_dispatch:
     inputs:

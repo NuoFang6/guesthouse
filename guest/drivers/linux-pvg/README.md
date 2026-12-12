@@ -166,6 +166,18 @@ Each `.deb` has its copyright file in `/usr/share/doc/PACKAGE/copyright`. `pvg-m
 
 The version is in `package/version.txt`. In that project each file is published as `guesthouse-linux-driver-V-FILE`, once, and the manifest last; a new version is a new `version.txt`.
 
+### Kosmodrom command buffers
+
+The default build applies `mac/kosm-dispatch-layout.patch` and `mac/kosm-primary-replay.patch`
+to the pinned Mesa source. The generated Vulkan dispatch code and the driver must agree on
+the command-buffer layout. A primary buffer recorded with `ONE_TIME_SUBMIT` skips the replay copy.
+
+For a Linux comparison, launch the same Vulkan program in a new process with
+`KK_KOSM_PRIMARY_REPLAY=false`. This also skips the extra guest queue for reusable primary
+buffers. The Mac replays their remote streams. Secondary buffers always keep their queue.
+Unset the variable or set it to `true` for the default behavior. The option only affects
+Linux Kosmodrom clients and must be set before the process starts.
+
 ### Building it
 
 `package/build-here.sh` makes the folder on Ubuntu 26.04 for arm64 itself, a machine, a runner or a container, with no VM. As root:
@@ -219,7 +231,7 @@ Mesa is built with Fedora's GCC 16, which takes a `-Wnonnull` in Mesa's `src/air
 
 The Mac app fetches it from a project of its own on the file site (`driver::LINUX_FEDORA`), which `.github/workflows/linux-package.yml` publishes from a `fedora:45` container with no VM: `build-here.sh` takes Fedora 45 and runs `vm-mesa.sh` and `vm-rpms.sh` as the VM does, with `PVG_HEADERS=kernel-devel`. It checks the module by having dnf install `pvg-dkms` and DKMS build it against `kernel-devel`'s newest tree. A container has no kernel in `/lib/modules`, so the check gives that tree the `build` link a kernel package would make.
 
-Both fetch our Mesa at the commit `package/lib.sh` pins, Kosmodrom's at the commit `mac/build-kosm-host.sh` pins (so that the guest's library and the Mac's `libkosm_host.dylib` are one commit's), and wayland-protocols 1.50 at the sum Mesa's own wrap file names, and check all three. `PVG_MESA_TREE` (and `PVG_MESA_COMMIT`) builds from a Mesa tree of your own instead, `PVG_KOSM_TREE` (and `PVG_KOSM_COMMIT`) Kosmodrom's. Nothing in the package is signed and it holds no key.
+Both fetch our Mesa at the commit `package/lib.sh` pins, Kosmodrom's at the commit `mac/build-kosm-host.sh` pins (with the same verified patches for the guest library and the Mac's `libkosm_host.dylib`), and wayland-protocols 1.50 at the sum Mesa's own wrap file names, and check all three. `PVG_MESA_TREE` (and `PVG_MESA_COMMIT`) builds from a Mesa tree of your own instead, `PVG_KOSM_TREE` (and `PVG_KOSM_COMMIT`) Kosmodrom's. Nothing in the package is signed and it holds no key.
 
 ### Our Mesa
 

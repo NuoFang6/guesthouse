@@ -7,6 +7,7 @@ windows/host/guest/arch/** text eol=lf
 guest/linux/desktop-files/** text eol=lf
 # Mesa's patches go to git am byte for byte.
 guest/linux/desktop-files/mesa-patches/** -text
+mac/kosm-*.patch -text
 # Golden copies of what a report holds, compared byte for byte, so a checkout keeps them as they are.
 linux/app-core/tests/report-golden/** -text
 shared/control/tests/report-golden/** -text

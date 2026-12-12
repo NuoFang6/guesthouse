@@ -21,9 +21,9 @@ PVG_MESA_REPO=https://github.com/ruxnlabs/mesa.git
 PVG_MESA_PIN=6d06a2e3fbc9a62588e6e314c5a990f1aecee2d5
 
 # Kosmodrom's Vulkan driver (kosm-mesa): KosmicKrisp with the bridge kosm, in
-# /opt/kosm-mesa, from the commit of ruxnlabs/mesa the Mac app's
-# libkosm_host.dylib is built from, so that the guest's half and the Mac's
-# half are one commit's. mac/build-kosm-host.sh pins it. Usage: pvg_kosm_pin ROOT
+# /opt/kosm-mesa, from the same patched tree as the Mac app's
+# libkosm_host.dylib. mac/build-kosm-host.sh pins the base and both trees.
+# Usage: pvg_kosm_pin ROOT
 pvg_kosm_pin() {
 	sed -n 's/^MESA_COMMIT=\([0-9a-f]\{40\}\)$/\1/p' "$1/mac/build-kosm-host.sh"
 }
@@ -76,7 +76,7 @@ pvg_mesa_source() {
 	if [ -n "${3-${PVG_MESA_TREE:-}}" ]; then
 		echo "Mesa, a tree of its builder's, at $(git -C "$1" rev-parse "$2")"
 	elif [ "$(git -C "$1" cat-file -t "$2")" = tree ]; then
-		echo "Mesa from $PVG_MESA_REPO at $(git -C "$1" rev-parse HEAD) (tree $(git -C "$1" rev-parse "$2"))"
+		echo "Mesa from $PVG_MESA_REPO at $(git -C "$1" rev-parse HEAD) with Guesthouse mac/kosm-dispatch-layout.patch and mac/kosm-primary-replay.patch (tree $(git -C "$1" rev-parse "$2"))"
 	else
 		echo "Mesa from $PVG_MESA_REPO at $(git -C "$1" rev-parse "$2")"
 	fi

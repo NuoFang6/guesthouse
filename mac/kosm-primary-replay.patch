@@ -1,0 +1,82 @@
+diff --git a/src/kosmickrisp/util/kk_dispatch_cmd_gen.py b/src/kosmickrisp/util/kk_dispatch_cmd_gen.py
+index f23423cf71e..22e908869f8 100644
+--- a/src/kosmickrisp/util/kk_dispatch_cmd_gen.py
++++ b/src/kosmickrisp/util/kk_dispatch_cmd_gen.py
+@@ -85,5 +85,5 @@ ${e.prefixed_name('kk_cmd_tramp')}(${e.decl_params()})
+
+     dev->vk.dispatch_table.${e.name}(${e.call_params()});
+-    if (!cmd->one_time_submit) {
++    if (cmd->enqueue_for_replay) {
+       vk_cmd_enqueue_device_entrypoints.${e.name}(${e.call_params()});
+     }
+@@ -97,5 +97,5 @@ ${e.prefixed_name('kk_cmd_tramp')}(${e.decl_params()})
+       return result;
+
+-    if (!cmd->one_time_submit) {
++    if (cmd->enqueue_for_replay) {
+       result = vk_cmd_enqueue_device_entrypoints.${e.name}(${e.call_params()});
+     }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index cb40725066b..11d4abb5653 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -30,4 +30,17 @@
+ #include "vk_util.h"
+
++#if KK_REMOTE && defined(__linux__)
++#include "util/u_debug.h"
++/* kk_queue_submit_now resubmits the remote stream directly. Secondary
++ * buffers still need their queue for vkCmdExecuteCommands. */
++DEBUG_GET_ONCE_BOOL_OPTION(kosm_primary_replay, "KK_KOSM_PRIMARY_REPLAY", true)
++#else
++static bool
++debug_get_option_kosm_primary_replay(void)
++{
++   return true;
++}
++#endif
++
+ static void
+ kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
+@@ -128,5 +141,6 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+                    .ops = &kk_cmd_buffer_ops,
+                    .level = level,
+-                   .needs_cmd_queue = true,
++                   .needs_cmd_queue = level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++                                      debug_get_option_kosm_primary_replay(),
+                 });
+    if (result != VK_SUCCESS)
+@@ -195,5 +209,5 @@ kk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+    vk_command_buffer_reset(&cmd->vk);
+    cmd->submitted = false;
+-   cmd->one_time_submit = false;
++   cmd->enqueue_for_replay = false;
+ }
+
+@@ -225,6 +239,7 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+
+    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
+-   cmd->one_time_submit =
+-      pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++   cmd->enqueue_for_replay =
++      !(pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
++      debug_get_option_kosm_primary_replay();
+
+    /* vk_command_buffer_begin will reset the command buffer meaning the
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 6860de021f3..159b92110c3 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -349,9 +349,7 @@ struct kk_cmd_buffer {
+    /* True while inside kk_meta_begin .. kk_meta_end. */
+    bool in_meta;
+-   /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
+-    * enqueueing in the trampolines since they can never be replayed. */
+-   bool one_time_submit;
+-   /* Metal command buffers are single-shot: a resubmission must re-record
+-    * by replaying the enqueued commands (see rerecord_cmd_buffer). */
++   /* Primary dispatch saves a second copy only for guest-side replay. */
++   bool enqueue_for_replay;
++   /* Native Metal must re-record on resubmission. Remote streams are reusable. */
+    bool submitted;
+ };
