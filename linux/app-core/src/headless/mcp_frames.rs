@@ -11,8 +11,15 @@
 //! that viewer still had it: a still desktop sends no more frames. A reader that gave everything
 //! back left the next client, and itself when started again, with no picture at all (2026-12-09:
 //! a screenshot from a new helper, or after another client had been and gone, came back empty).
+//!
+//! A Windows guest with HDR on has a ring of 10-bit PQ pictures, and the daemon sends those only to
+//! a viewer that offered that format. This one offers it, and reads such a frame with the SDR white
+//! the guest sent before it, for the screenshot to be made from (2026-12-12: offering 8-bit formats
+//! alone, it was sent nothing, and the screenshot was QEMU's black console or no picture at all).
 
-use guesthouse_frame_socket::{Format, Frame, FrameSocket, Hello, Message, Packet, Release, SOCKET_NAME};
+use guesthouse_frame_socket::{
+    Colour, Format, Frame, FrameSocket, Hello, Light, Message, Packet, Release, SOCKET_NAME,
+};
 use guesthouse_mcp_core::encode::PixelFormat;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -24,6 +31,10 @@ use std::time::{Duration, Instant};
 const LINEAR: u64 = 0;
 const XR24: u32 = u32::from_le_bytes(*b"XR24");
 const AR24: u32 = u32::from_le_bytes(*b"AR24");
+/// 10 bits a colour, red in the low bits: what a Windows guest's HDR desktop comes in.
+const XB30: u32 = u32::from_le_bytes(*b"XB30");
+/// BT.2020 primaries with the PQ transfer, in the code points of ITU-T H.273.
+const HDR10: Colour = Colour { primaries: 9, transfer: 16, matrix: 0, full_range: true };
 /// How long the first frame of a ring gets to come. A still screen sends one as soon as the ring is
 /// made, so this is only waited out when there is no picture at all.
 const FIRST_FRAME_WAIT: Duration = Duration::from_millis(1500);
@@ -67,6 +78,10 @@ struct Held {
     generation: u32,
     /// The newest frame, whose slot is this reader's until a newer one comes.
     latest: Option<Frame>,
+    /// What the guest said of the light of an HDR frame, which comes just before that frame.
+    light: Option<Light>,
+    /// How bright the guest draws SDR white in the newest frame, if it is HDR and came with that.
+    sdr_white_nits: Option<u32>,
     /// It has come since the last screenshot read one.
     unread: bool,
     closed: bool,
@@ -99,14 +114,20 @@ impl Shared {
                         self.release(old);
                     }
                     held.unread = false;
+                    held.light = None;
                     held.slots = fds.into_iter().map(File::from).collect();
                     held.slot_size = ring.size;
                     held.generation = ring.generation;
                 }
+                Ok(Some(Packet { message: Message::Light(light), .. })) => held.light = Some(light),
                 Ok(Some(Packet { message: Message::Frame(frame), .. })) => {
                     if frame.generation != held.generation {
                         continue;
                     }
+                    let its_light =
+                        |light: &Light| light.generation == frame.generation && light.slot == frame.slot;
+                    held.sdr_white_nits =
+                        held.light.take().filter(its_light).map(|light| light.sdr_white_nits);
                     if let Some(older) = held.latest.replace(frame) {
                         self.release(older);
                     }
@@ -143,6 +164,7 @@ impl FrameClient {
             formats: vec![
                 Format { fourcc: XR24, modifier: LINEAR },
                 Format { fourcc: AR24, modifier: LINEAR },
+                Format { fourcc: XB30, modifier: LINEAR },
             ],
             refresh_millihertz: 60_000,
             peak_nits: 0,
@@ -211,7 +233,10 @@ fn read_slot(held: &Held, frame: Frame) -> Result<RawFrame, String> {
     let format = match desc.format.fourcc {
         XR24 => PixelFormat::Bgrx8,
         AR24 => PixelFormat::Bgra8,
-        other => return Err(format!("unsupported fourcc {other:#x}")),
+        XB30 if desc.colour == HDR10 => {
+            PixelFormat::Xbgr2101010Pq { sdr_white_nits: held.sdr_white_nits.unwrap_or(0) }
+        }
+        other => return Err(format!("unsupported fourcc {other:#x} with {:?}", desc.colour)),
     };
     let file =
         held.slots.get(frame.slot as usize).ok_or_else(|| "frame slot index out of range".to_owned())?;
@@ -314,6 +339,59 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(&client.grab().ok().unwrap().pixels[..4], &[99; 4]);
+    }
+
+    #[test]
+    fn an_hdr_ring_is_asked_for_and_its_frame_makes_a_picture_at_the_guests_sdr_white() {
+        use guesthouse_mcp_core::encode::{EncodeOptions, FrameView, encode_screenshot};
+        let scratch = Scratch::new();
+        let listener = FrameListener::bind(&scratch.path(SOCKET_NAME)).unwrap();
+        let mut client = FrameClient::connect(scratch.root()).unwrap();
+        let server = listener.accept().unwrap();
+        let Packet { message: Message::Hello(hello), .. } = server.receive().unwrap().unwrap() else {
+            panic!("expected hello");
+        };
+        // The daemon sends the frames of an HDR ring only to a viewer that offered this.
+        assert!(hello.formats.contains(&Format { fourcc: XB30, modifier: LINEAR }));
+
+        // White as a guest whose SDR white is 203 nits draws it: PQ code 594 in each colour.
+        let white = (594u32 | 594 << 10 | 594 << 20 | 3 << 30).to_le_bytes();
+        let mut slot = File::from(sized_buffer("slot", 16).unwrap());
+        slot.write_all(&white.repeat(4)).unwrap();
+        server.send(&Message::Ring(Ring { generation: 1, slots: 1, size: 16 }), &[slot.as_fd()]).unwrap();
+        let descriptor =
+            Descriptor { format: Format { fourcc: XB30, modifier: LINEAR }, colour: HDR10, ..DESC };
+        let light = Light { generation: 1, slot: 0, sdr_white_nits: 203, mastering: None };
+        server.send(&Message::Light(light), &[]).unwrap();
+        server
+            .send(&Message::Frame(Frame { generation: 1, slot: 0, sequence: 21, descriptor }), &[])
+            .unwrap();
+
+        let read = client.grab().ok().unwrap();
+        assert_eq!(read.format, PixelFormat::Xbgr2101010Pq { sdr_white_nits: 203 });
+        assert_eq!((read.sequence, &read.pixels[..4]), (21, &white[..]));
+        let png = |pixels: &[u8], format| {
+            let view = FrameView { pixels, width: 2, height: 2, stride: 8, format };
+            encode_screenshot(view, EncodeOptions { format: "png", quality: 80, max_width: None })
+                .unwrap()
+                .bytes
+        };
+        assert_eq!(
+            png(&read.pixels, read.format),
+            png(&[255; 16], PixelFormat::Bgrx8),
+            "the guest's white is the picture's white: not black, and not the PQ code"
+        );
+
+        // A frame that came without its light is read all the same, its white left to the encoder.
+        server
+            .send(&Message::Frame(Frame { generation: 1, slot: 0, sequence: 22, descriptor }), &[])
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.grab().ok().is_none_or(|frame| frame.sequence != 22) {
+            assert!(Instant::now() < deadline, "the second frame never came");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.grab().ok().unwrap().format, PixelFormat::Xbgr2101010Pq { sdr_white_nits: 0 });
     }
 
     #[test]

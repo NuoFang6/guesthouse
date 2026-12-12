@@ -226,11 +226,14 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
         // Another client of the frame socket, such as a person's viewer, takes this one's place when
         // it connects, so a closed client is connected again, here and once more if it closes while
         // the frame is waited for. Each then has the newest picture from the other.
+        let mut ring_seen = false;
         for _ in 0..FRAME_TRIES {
             if self.frames.as_ref().is_none_or(FrameClient::closed) {
                 self.frames = FrameClient::connect(&run);
             }
-            match self.framed() {
+            let framed = self.framed();
+            ring_seen |= self.frames.as_ref().is_some_and(FrameClient::has_ring);
+            match framed {
                 Some(Ok(())) => {
                     // The frame just waited for is in hand, so this takes no time.
                     if let Some(Ok(raw)) = self.frames.as_mut().map(FrameClient::grab) {
@@ -256,6 +259,13 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
                 }
                 _ => break,
             }
+        }
+        if ring_seen {
+            // Every try was closed by another viewer before a frame came. The guest's screen is the
+            // ring all the same, and QEMU's console, black under a display driver, is not given for it.
+            return Err(RpcError::timeout(
+                "another viewer took the guest's frames each time before one came. Try again",
+            ));
         }
         self.qmp_screenshot(&req, start)
     }

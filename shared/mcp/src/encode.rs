@@ -1,5 +1,6 @@
 //! On-demand screenshot downscaling and PNG/JPEG encoding for headless MCP screen handlers.
 
+use crate::hdr10;
 use base64::Engine;
 use jpeg_encoder::{ColorType as JpegColor, Encoder as JpegEncoder};
 use png::{BitDepth, ColorType as PngColor, Encoder as PngEncoder};
@@ -15,12 +16,16 @@ pub enum PixelFormat {
     Rgba8,
     /// 16-bit half-float scRGB (`DXGI_FORMAT_R16G16B16A16_FLOAT`, macOS `'RGhA'`).
     Rgba16F,
+    /// 10-bit BT.2020 with the PQ transfer, red in the low bits (Linux `XB30`), as the HDR desktop of
+    /// a Windows guest is. `sdr_white_nits` is how bright the guest draws SDR white, or 0 if that is
+    /// not known. That white becomes the picture's.
+    Xbgr2101010Pq { sdr_white_nits: u32 },
 }
 
 impl PixelFormat {
     pub const fn bytes_per_pixel(self) -> usize {
         match self {
-            Self::Bgra8 | Self::Bgrx8 | Self::Rgba8 => 4,
+            Self::Bgra8 | Self::Bgrx8 | Self::Rgba8 | Self::Xbgr2101010Pq { .. } => 4,
             Self::Rgba16F => 8,
         }
     }
@@ -143,6 +148,9 @@ fn extract_and_scale_rgb(
     if fmt == PixelFormat::Rgba16F {
         return extract_and_scale_hdr(pixels, src_w, src_h, stride, dst_w, dst_h);
     }
+    if let PixelFormat::Xbgr2101010Pq { sdr_white_nits } = fmt {
+        return hdr10::scaled_rgb(pixels, (src_w, src_h), stride, sdr_white_nits, (dst_w, dst_h));
+    }
     let mut out = Vec::with_capacity(dst_w as usize * dst_h as usize * 3);
     let bpp = fmt.bytes_per_pixel();
     for dy in 0..dst_h {
@@ -245,13 +253,15 @@ fn extract_and_scale_hdr(
 fn sample_8bit_rgb(px: &[u8], fmt: PixelFormat) -> [u8; 3] {
     match fmt {
         PixelFormat::Bgra8 | PixelFormat::Bgrx8 => [px[2], px[1], px[0]],
-        PixelFormat::Rgba8 | PixelFormat::Rgba16F => [px[0], px[1], px[2]],
+        PixelFormat::Rgba8 | PixelFormat::Rgba16F | PixelFormat::Xbgr2101010Pq { .. } => {
+            [px[0], px[1], px[2]]
+        }
     }
 }
 
 /// Converts normalized linear RGB component (`0.0..=1.0`) to 8-bit sRGB.
 #[inline]
-fn linear_to_srgb8(lin: f32) -> u8 {
+pub(crate) fn linear_to_srgb8(lin: f32) -> u8 {
     let clamped = lin.clamp(0.0, 1.0);
     let srgb = if clamped <= 0.003_130_8 { clamped * 12.92 } else { 1.055 * clamped.powf(1.0 / 2.4) - 0.055 };
     (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
