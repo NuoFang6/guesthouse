@@ -73,6 +73,24 @@ pub fn preferred_peak(
     states.iter().filter_map(OutputColourState::peak_nits).max().unwrap_or(DEFAULT_HDR_PEAK_NITS)
 }
 
+/// The peak the HDR description names for the picture.
+///
+/// PQ's own range ends at 10 000 cd/m², and the protocol has a compositor ignore this number for PQ. Hyprland
+/// takes it as the picture's peak all the same, and with 10 000 it tone-maps the whole picture down to the
+/// screen: white at half its level, the guest's brightness setting nearly without effect. So it's the screen's
+/// own peak. Hyprland multiplies it by the screen's reference white over the picture's before it compares the
+/// two peaks, so a screen with the higher reference white gets the number scaled back the other way.
+pub fn described_peak(screen_peak: u32, picture_ref: u32, screen_ref: Option<u32>) -> u32 {
+    let peak = match screen_ref {
+        Some(screen_ref) if screen_ref > picture_ref => {
+            u32::try_from(u64::from(screen_peak) * u64::from(picture_ref) / u64::from(screen_ref))
+                .unwrap_or(screen_peak)
+        }
+        _ => screen_peak,
+    };
+    peak.clamp(picture_ref, PQ_PEAK_NITS)
+}
+
 /// Tracks `wp_color_manager_v1` capabilities and per-output colour descriptions.
 #[derive(Default)]
 pub struct ColourTracker {
@@ -189,6 +207,11 @@ impl ColourTracker {
         preferred_peak(&all, active_output, &self.outputs)
     }
 
+    /// The reference white the compositor gives for this output, if it gave one.
+    pub fn screen_ref_for(&self, active_output: Option<u32>) -> Option<u32> {
+        self.outputs.get(&active_output?).map(|st| st.ref_lum).filter(|&nits| nits >= 80)
+    }
+
     pub fn ref_white_for(&self, active_output: Option<u32>, guest_sdr_nits: Option<u32>) -> u32 {
         if let Some(nits) = guest_sdr_nits.filter(|&n| (80..=500).contains(&n)) {
             return nits;
@@ -207,6 +230,7 @@ impl ColourTracker {
         &self,
         peak_nits: u32,
         ref_white_nits: u32,
+        screen_ref_nits: Option<u32>,
         qh: &QueueHandle<D>,
         tag: OutputDescTag,
     ) -> Option<WpImageDescriptionV1>
@@ -225,7 +249,7 @@ impl ColourTracker {
         let max_lum = peak_nits.max(HDR_MIN_PEAK_NITS);
         let ref_lum = ref_white_nits.clamp(80, PQ_PEAK_NITS);
         if self.features.contains(&Feature::SetLuminances) {
-            creator.set_luminances(MIN_LUM_UNITS, PQ_PEAK_NITS, ref_lum);
+            creator.set_luminances(MIN_LUM_UNITS, described_peak(max_lum, ref_lum, screen_ref_nits), ref_lum);
         }
         if self.features.contains(&Feature::SetMasteringDisplayPrimaries) {
             creator.set_mastering_luminance(MIN_LUM_UNITS, max_lum);
@@ -308,6 +332,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(hdr_verdict(&[sdr, hdr]), ScreenHdr::Shows);
+    }
+
+    #[test]
+    fn the_described_peak_is_the_screens_and_never_reads_as_above_it() {
+        // Not PQ's 10 000: a compositor that believes it tone-maps the whole picture.
+        assert_eq!(described_peak(508, 240, None), 508);
+        assert_eq!(described_peak(508, 240, Some(203)), 508);
+        // Hyprland compares peak * screen_ref / picture_ref with the screen's peak.
+        for (picture_ref, screen_ref) in [(80, 203), (203, 250), (240, 250), (464, 203)] {
+            let peak = described_peak(508, picture_ref, Some(screen_ref));
+            assert!(
+                u64::from(peak) * u64::from(screen_ref) / u64::from(picture_ref) <= 508,
+                "{picture_ref} {screen_ref}"
+            );
+            assert!(peak >= picture_ref);
+        }
+        assert_eq!(described_peak(300, 400, Some(203)), 400);
     }
 
     #[test]

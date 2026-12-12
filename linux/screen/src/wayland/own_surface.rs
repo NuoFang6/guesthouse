@@ -576,8 +576,13 @@ impl OwnSurface {
             }
             self.hdr_ready = false;
             self.hdr_key = Some((peak, ref_white));
-            self.hdr_desc =
-                colour.create_hdr_description(peak, ref_white, qh, OutputDescTag::SurfaceHdr(self.owner));
+            self.hdr_desc = colour.create_hdr_description(
+                peak,
+                ref_white,
+                colour.screen_ref_for(active_output),
+                qh,
+                OutputDescTag::SurfaceHdr(self.owner),
+            );
         }
         if self.hdr_ready
             && !self.last_hdr
