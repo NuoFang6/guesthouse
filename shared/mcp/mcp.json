@@ -34,8 +34,8 @@
     },
     "macos_aarch64": {
       "mcp": {
-        "file": "ruxn-mcp-0.1.0-macos-aarch64",
-        "sha256": "9c2dca6b49fd82c80716044e65af0caf2bca5b440c6bbbd44d7b1cc465a59e60"
+        "file": "ruxn-mcp-0.1.1-macos-aarch64",
+        "sha256": "17fb934127515e7b5e456d52d2cf664f011f0bc237dea2eb40dfad47d77e1606"
       },
       "remoteman_ctl": {
         "file": "remoteman-ctl-0.1.0-macos-aarch64",
