@@ -20,32 +20,21 @@ set -eu
 # The commit of ruxnlabs/mesa whose Kosmodrom this Guesthouse speaks.
 # tests/kosm/check-protocol.sh checks both guest drivers' headers against this pin.
 MESA_URL=https://github.com/ruxnlabs/mesa.git
-MESA_COMMIT=e7b1ab681778fba79106400f1244580b9046c966
-MESA_TREE=f6bf0159a07e4a0763e184a43197ffa017ba5ed7
-MESA_PATCHED_TREE=eace9d0d684dca3bc9e39b4f40c7ba8aca369f03
+MESA_COMMIT=369ca359a9f998fd009677e92c96208367cff489
+MESA_TREE=dd22705bc420c6784e927a4671d2a02e141174e1
 MAKO=1.3.10
 PYYAML=6.0.2
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
-# Construct the same tree for every consumer. A temporary index leaves a
-# developer's working tree and staged changes intact, even on failure.
+# The same verified tree for every consumer.
 source_tree() (
     set -eu
     src=$1
     [ "$(git -C "$src" rev-parse --verify "$MESA_COMMIT^{tree}")" = "$MESA_TREE" ] || {
-        echo "build-kosm-host.sh: Mesa base tree differs from $MESA_TREE" >&2; exit 1;
+        echo "build-kosm-host.sh: Mesa tree differs from $MESA_TREE" >&2; exit 1;
     }
-    tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
-    export GIT_INDEX_FILE="$tmp/index"
-    git -C "$src" read-tree "$MESA_TREE"
-    git -C "$src" apply --cached "$here/kosm-dispatch-layout.patch" "$here/kosm-primary-replay.patch"
-    tree=$(git -C "$src" write-tree)
-    [ "$tree" = "$MESA_PATCHED_TREE" ] || {
-        echo "build-kosm-host.sh: patched Mesa tree $tree differs from $MESA_PATCHED_TREE" >&2; exit 1;
-    }
-    echo "$tree"
+    echo "$MESA_TREE"
 )
 
 if [ "${1:-}" = --source-tree ]; then
@@ -86,7 +75,7 @@ tree=$(source_tree "$src")
 git -C "$src" checkout -q -f --detach "$MESA_COMMIT"
 git -C "$src" clean -q -fdx
 git -C "$src" read-tree --reset -u "$tree"
-echo "Mesa at $MESA_COMMIT, patched tree $tree checked"
+echo "Mesa at $MESA_COMMIT, tree $tree checked"
 
 # --- The generated headers --------------------------------------------------------------------
 venv=$work/venv
@@ -152,8 +141,7 @@ mkdir -p "$out/Resources/kosm/licences"
 cp "$src/docs/license.rst" "$out/Resources/kosm/licences/Mesa-license.rst"
 {
     echo "libkosm_host.dylib (Contents/Helpers) is built from Mesa at commit"
-    echo "$MESA_COMMIT of $MESA_URL with Guesthouse mac/kosm-dispatch-layout.patch"
-    echo "and mac/kosm-primary-replay.patch (tree $tree):"
+    echo "$MESA_COMMIT of $MESA_URL (tree $tree):"
     echo "the files of src/kosmickrisp/bridge/remote/host/ and src/kosmickrisp/bridge/ that"
     echo "mac/build-kosm-host.sh of Guesthouse names, with headers made by Mesa's own generators from"
     echo "that commit. Those files are under the MIT licence; licences/Mesa-license.rst is Mesa's page"

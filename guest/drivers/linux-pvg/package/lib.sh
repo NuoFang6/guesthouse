@@ -76,7 +76,7 @@ pvg_mesa_source() {
 	if [ -n "${3-${PVG_MESA_TREE:-}}" ]; then
 		echo "Mesa, a tree of its builder's, at $(git -C "$1" rev-parse "$2")"
 	elif [ "$(git -C "$1" cat-file -t "$2")" = tree ]; then
-		echo "Mesa from $PVG_MESA_REPO at $(git -C "$1" rev-parse HEAD) with Guesthouse mac/kosm-dispatch-layout.patch and mac/kosm-primary-replay.patch (tree $(git -C "$1" rev-parse "$2"))"
+		echo "Mesa from $PVG_MESA_REPO at $(git -C "$1" rev-parse HEAD) (tree $(git -C "$1" rev-parse "$2"))"
 	else
 		echo "Mesa from $PVG_MESA_REPO at $(git -C "$1" rev-parse "$2")"
 	fi

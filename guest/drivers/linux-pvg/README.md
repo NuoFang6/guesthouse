@@ -168,8 +168,7 @@ The version is in `package/version.txt`. In that project each file is published 
 
 ### Kosmodrom command buffers
 
-The default build applies `mac/kosm-dispatch-layout.patch` and `mac/kosm-primary-replay.patch`
-to the pinned Mesa source. The generated Vulkan dispatch code and the driver must agree on
+In the pinned Mesa source, the generated Vulkan dispatch code and the driver must agree on
 the command-buffer layout. A primary buffer recorded with `ONE_TIME_SUBMIT` skips the replay copy.
 
 For a Linux comparison, launch the same Vulkan program in a new process with
