@@ -4,7 +4,7 @@
 // here, so they are written out. Blt moves whole screens through them, so
 // they copy eight bytes at a time when both pointers allow it.
 
-#include "pvgfb.h"
+#include "kosmfb.h"
 
 #define WORD_SIZE sizeof(UINT64)
 

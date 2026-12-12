@@ -42,7 +42,6 @@ impl Scratch {
             disk: self.source("in.img", b"disk"),
             firmware_code: self.source("in-code.fd", b"code"),
             firmware_vars: self.source("in-vars.fd", b"vars"),
-            option_rom: None,
             disk_folder: None,
             host_memory_mb: 16384,
             host_cores: 10,
@@ -53,13 +52,14 @@ impl Scratch {
 #[test]
 fn a_good_request_makes_a_machine_the_store_reads() {
     let s = Scratch::new();
-    let mut request = s.request("Windows 11");
-    request.option_rom = Some(s.source("in.rom", b"rom"));
+    let request = s.request("Windows 11");
     let id = create(&s.machines(), &request).unwrap();
     assert_eq!(id, "windows-11");
     let folder = s.machines().join(&id);
     assert_eq!(fs::read(folder.join("disk.img")).unwrap(), b"disk");
-    assert_eq!(fs::read(folder.join("option.rom")).unwrap(), b"rom");
+    let file: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(folder.join(MACHINE_FILE)).unwrap()).unwrap();
+    assert!(file.get("graphics").is_none() && file.get("option_rom").is_none());
     let listing = store::list(&s.machines()).unwrap();
     assert!(listing.skipped.is_empty());
     let machine = &listing.machines[0];
@@ -150,8 +150,8 @@ fn a_support_folder_with_no_room_for_sockets_is_said_plainly() {
 fn a_failed_copy_leaves_no_folder() {
     let s = Scratch::new();
     let mut request = s.request("F");
-    // Passes the checks (it is a file) but cannot be read as one while copying.
-    request.option_rom = Some(s.0.clone());
+    // A folder where a file belongs.
+    request.firmware_vars = s.0.clone();
     assert!(!problems(&s.machines(), &request).is_empty());
     assert!(create(&s.machines(), &request).is_err());
     assert_eq!(fs::read_dir(s.machines()).unwrap().count(), 0);
@@ -199,24 +199,6 @@ fn hardware_is_changed_within_the_macs_size_and_nothing_else_moves() {
     // A refused change leaves the file as it was.
     assert_eq!(store::find(&s.machines(), &id).unwrap().cores, 2);
     assert!(set_hardware(&s.machines(), "nope", 2, 4096, 10, 16384).is_err());
-}
-
-#[test]
-fn a_new_machine_is_guarded_and_graphics_can_be_moved_and_a_missing_key_reads_as_guarded() {
-    let s = Scratch::new();
-    let id = create(&s.machines(), &s.request("G")).unwrap();
-    assert_eq!(store::find(&s.machines(), &id).unwrap().graphics, "guarded");
-    set_graphics(&s.machines(), &id, "qemu").unwrap();
-    let machine = store::find(&s.machines(), &id).unwrap();
-    assert_eq!(machine.graphics, "qemu");
-    assert!(machine.startable);
-    assert!(set_graphics(&s.machines(), &id, "magic").is_err());
-    // A file from before the setting existed.
-    let file = s.machines().join(&id).join(MACHINE_FILE);
-    let mut settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-    settings.as_object_mut().unwrap().remove("graphics");
-    fs::write(&file, settings.to_string()).unwrap();
-    assert_eq!(store::find(&s.machines(), &id).unwrap().graphics, "guarded");
 }
 
 #[test]

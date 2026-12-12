@@ -142,7 +142,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         ssh_lines,
         credentials,
         no_account: account.is_empty(),
-        graphics_summary: m.guest_graphics.clone().unwrap_or_else(|| "Guarded Metal / PVG".into()),
+        graphics_summary: "Kosmodrom".into(),
         compute_summary: format!("{} cores · {} GB RAM", m.cores, mem_gb),
         compute_detail: format!("{} MB allocated", m.memory_mb),
         network_summary: net_mode.into(),

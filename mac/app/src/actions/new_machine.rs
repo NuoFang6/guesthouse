@@ -237,7 +237,6 @@ fn submit_create(app: &mut App) {
                 disk: PathBuf::from(&st.source_path),
                 firmware_code: fw_code,
                 firmware_vars: fw_vars,
-                option_rom: None,
                 disk_folder: (!st.place.is_empty()).then(|| PathBuf::from(&st.place)),
                 host_memory_mb: host_mem_mb,
                 host_cores,

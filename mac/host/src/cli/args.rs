@@ -52,7 +52,6 @@ pub struct NewOptions {
     pub lean: Option<bool>,
     pub code: Option<String>,
     pub vars: Option<String>,
-    pub rom: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -509,10 +508,6 @@ fn parse_new(rest: &[String]) -> Result<Command, Problem> {
             }
             "--vars" => {
                 opts.vars = Some(need(rest, i + 1, "UEFI vars fd")?.to_owned());
-                i += 2;
-            }
-            "--rom" => {
-                opts.rom = Some(need(rest, i + 1, "option ROM")?.to_owned());
                 i += 2;
             }
             other => return Err(usage_err(format!("Unknown flag `{other}` for new."))),

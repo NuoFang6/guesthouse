@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Host memory, GPU guard metrics, and per-VM resident memory telemetry.
+//! Host memory, graphics process metrics, and per-VM resident memory telemetry.
 
 use crate::agent::PID_FILE;
 use crate::{probe, process, store};
@@ -15,13 +15,10 @@ pub struct MachineTelemetry {
     pub name: String,
     pub kind: String,
     pub running: bool,
-    pub graphics: String,
     pub allocated_memory_mb: u64,
     pub resident_memory_bytes: Option<u64>,
     pub graphics_memory_bytes: Option<u64>,
     pub frames_published: Option<u64>,
-    pub guard_refused: Option<u64>,
-    pub guard_spoiled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -106,7 +103,7 @@ fn live_pid(path: &Path) -> Option<i32> {
     process::is_running(&pid).then_some(pid.pid)
 }
 
-/// Collects a snapshot of host memory pressure and per-VM memory + guarded frame counters.
+/// Collects a snapshot of host memory pressure and per-VM memory and graphics process frame counts.
 pub fn collect(machines_dir: &Path) -> Result<TelemetrySnapshot, String> {
     let listing = store::list(machines_dir)
         .map_err(|e| format!("Cannot list machines in {}: {e}", machines_dir.display()))?;
@@ -127,24 +124,11 @@ pub fn collect(machines_dir: &Path) -> Result<TelemetrySnapshot, String> {
             .then(|| live_pid(&run_dir.join(HOST_PID_FILE)).and_then(process_phys_footprint))
             .flatten();
 
-        let (frames_published, guard_refused, guard_spoiled) = if running && m.graphics == "guarded" {
-            let control = run_dir.join("control.sock");
-            if control.exists() {
-                if let Ok(stats) = probe::graphics_status(&control) {
-                    (
-                        stats.get("published").and_then(Value::as_u64),
-                        stats.get("refused").and_then(Value::as_u64),
-                        stats.get("spoiled").and_then(Value::as_bool),
-                    )
-                } else {
-                    (None, None, None)
-                }
-            } else {
-                (None, None, None)
-            }
-        } else {
-            (None, None, None)
-        };
+        let control = run_dir.join("control.sock");
+        let frames_published = (running && control.exists())
+            .then(|| probe::graphics_status(&control).ok())
+            .flatten()
+            .and_then(|stats| stats.get("published").and_then(Value::as_u64));
 
         if running {
             total_guest_allocated_mb = total_guest_allocated_mb.saturating_add(m.memory_mb);
@@ -158,13 +142,10 @@ pub fn collect(machines_dir: &Path) -> Result<TelemetrySnapshot, String> {
             name: m.name,
             kind: m.kind,
             running,
-            graphics: m.graphics,
             allocated_memory_mb: m.memory_mb,
             resident_memory_bytes,
             graphics_memory_bytes,
             frames_published,
-            guard_refused,
-            guard_spoiled,
         });
     }
 
@@ -195,16 +176,10 @@ pub fn screen_resources(machines: &Path, id: &str, query_guest: bool) -> Result<
     } else {
         None
     };
-    // The Metal timestamp counter describes the entire guest GPU on the Kosmodrom-only device.
-    let metal_gpu_percent = machine
-        .launch
-        .as_ref()
-        .filter(|l| {
-            machine.kind == crate::launch::WINDOWS
-                && l.graphics == crate::launch::Graphics::Guarded
-                && (l.kosm_device || l.graphics_device.as_deref() == Some(crate::guest_graphics::KOSM))
-        })
-        .and_then(|_| probe::graphics_gpu_busy_percent(&run.join("control.sock")));
+    // The Metal timestamp counter describes the entire guest GPU on Kosmodrom's device.
+    let metal_gpu_percent = (machine.kind == crate::launch::WINDOWS && machine.launch.is_some())
+        .then(|| probe::graphics_gpu_busy_percent(&run.join("control.sock")))
+        .flatten();
     let qemu_memory = live_pid(&run.join(PID_FILE)).and_then(process_phys_footprint);
     let qemu_cpu_cores = if qemu_memory.is_some()
         && guest

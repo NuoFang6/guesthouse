@@ -7,7 +7,7 @@
 //! references to plain data: words are atomics, as kosm_protocol.h says which are, and bytes are
 //! copied out before anything checks them.
 
-use guesthouse_pvg_sys::GuestMemory;
+use crate::guest_memory::GuestMemory;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn a_window_lies_in_one_range_and_hands_out_aligned_words_only() {
-        let memory = GuestMemory::anonymous(0x4000_0000, 0x10000).unwrap();
+        let memory = crate::guest_memory::for_test(0x4000_0000, 0x10000);
         assert!(Window::new(&memory, 0x4000_c000, 0x8000).is_none());
         let window = Window::new(&memory, 0x4000_4000, 0x4000).unwrap();
         window.word64(128).unwrap().store(7, Ordering::Release);

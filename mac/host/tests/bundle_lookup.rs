@@ -2,11 +2,12 @@
 #![cfg(target_os = "macos")]
 //! The app finds its helpers inside its bundle, by the same call the app makes: with
 //! GUESTHOUSE_BUNDLE_APP naming a Guesthouse.app that mac/nightly.sh made with --helpers, QEMU (the
-//! one with the protected graphics device), the graphics process and rmhost are found in
-//! Contents/Helpers, and QEMU's firmware and the option ROM in Contents/Resources/qemu. Without the variable there is
+//! one with pvg-fwd), the graphics process and rmhost are found in Contents/Helpers, and QEMU's
+//! firmware and Kosmodrom's option ROM in Contents/Resources/qemu. Without the variable there is
 //! nothing to look in, and the test says so and passes. mac/Nightly/check-bundle.sh --lookup runs it.
 
-use guesthouse_core::install::steps::{find_firmware, find_option_rom, firmware_dirs_of};
+use guesthouse_core::install::steps::{find_firmware, firmware_dirs_of};
+use guesthouse_core::launch::KOSM_ROM_FILE;
 use guesthouse_core::tools::{Places, Tool, locate_checked};
 use std::path::PathBuf;
 
@@ -29,6 +30,7 @@ fn the_helpers_and_the_firmware_are_found_inside_the_bundle() {
     let (code, vars) = find_firmware(&dirs).unwrap_or_else(|why| panic!("firmware: {}", why.message));
     assert!(!code.is_empty() && !vars.is_empty());
     // The graphics device's option ROM, which a machine's picture before its driver comes from.
-    let rom = find_option_rom(&dirs).expect("pvgfb.rom is in Contents/Resources/qemu");
+    let rom = dirs.iter().map(|dir| dir.join(KOSM_ROM_FILE)).find(|rom| rom.is_file());
+    let rom = rom.expect("kosmfb.rom is in Contents/Resources/qemu");
     assert!(std::fs::metadata(rom).is_ok_and(|meta| meta.len() > 0 && meta.len() % 16384 == 0));
 }

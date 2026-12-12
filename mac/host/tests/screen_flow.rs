@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! A Linux machine on the guarded path with stand-ins: its QEMU line has the network and the
-//! scale the start asked for, and the size the app wants reaches the graphics process as its
-//! mode while the machine runs, through the C function the app calls. QEMU's own device and a
-//! stopped machine are told nothing, and a refusal is said.
+//! A Linux machine with stand-ins: its QEMU line has the network and the scale the start asked
+//! for, and the size the app wants reaches the graphics process as its mode while the machine
+//! runs, through the C function the app calls. A stopped machine is told nothing, and a refusal is
+//! said.
 #![cfg(target_os = "macos")]
+
+mod support;
 
 use guesthouse_core::agent::{Agent, Config};
 use guesthouse_core::guesthouse_string_free;
@@ -16,7 +18,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const FAKE_QEMU: &str = env!("CARGO_BIN_EXE_fake_qemu");
-const FAKE_PVG_HOST: &str = env!("CARGO_BIN_EXE_fake_pvg_host");
 /// The longest anything here waits for the agent or a stand-in. A start takes well under a
 /// second; a fault fails after this, saying what it waited for.
 const WAIT: Duration = Duration::from_secs(15);
@@ -37,14 +38,14 @@ impl Support {
         Support(path)
     }
 
-    fn machine(&self, id: &str, kind: &str, graphics: &str) {
+    fn machine(&self, id: &str, kind: &str) {
         let folder = self.0.join("Machines").join(id);
         fs::create_dir_all(&folder).unwrap();
         for file in ["code.fd", "vars.fd", "disk.img"] {
             fs::write(folder.join(file), b"").unwrap();
         }
         let json = format!(
-            r#"{{"name": "{id}", "kind": "{kind}", "cores": 2, "memory_mb": 512, "graphics": "{graphics}",
+            r#"{{"name": "{id}", "kind": "{kind}", "cores": 2, "memory_mb": 512,
                 "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd",
                 "modes": ["1920x1080@60", "1280x800@60"]}}"#
         );
@@ -56,7 +57,7 @@ impl Support {
             machines: self.0.join("Machines"),
             qemu: Some(PathBuf::from(FAKE_QEMU)),
             rmhost: None,
-            pvg_host: Some(PathBuf::from(FAKE_PVG_HOST)),
+            pvg_host: Some(support::graphics_process(&self.0)),
             share: None,
             vdec: None,
             install: Default::default(),
@@ -116,9 +117,9 @@ fn has_pair(args: &str, first: &str, second: &str) -> bool {
 #[test]
 fn a_linux_machine_starts_with_a_network_and_the_scale_it_was_given() {
     let support = Support::new("start");
-    support.machine("deb", "linux", "guarded");
-    support.machine("std", "linux", "guarded");
-    support.machine("win", "windows", "guarded");
+    support.machine("deb", "linux");
+    support.machine("std", "linux");
+    support.machine("win", "windows");
     let agent = support.agent();
     let start = |id: &str, scale: &str| {
         request(&agent, &format!(r#"{{"v":1,"id":1,"op":"start","machine":"{id}"{scale}}}"#))
@@ -140,7 +141,7 @@ fn a_linux_machine_starts_with_a_network_and_the_scale_it_was_given() {
     assert!(has_pair(&win, "-device", "virtio-net-pci,netdev=net,romfile="));
     assert!(!win.contains("-fw_cfg"));
     // A scale no guest takes is refused before anything starts.
-    support.machine("odd", "linux", "guarded");
+    support.machine("odd", "linux");
     let odd = start("odd", r#","scale":3"#);
     assert!(!odd.ok && odd.error.unwrap().contains("not a scale"));
     let bad_hz = start("odd", r#","refresh_hz":241"#);
@@ -172,20 +173,19 @@ fn want(id: &str, width: u32, height: u32) -> serde_json::Value {
 }
 
 #[test]
-fn the_wanted_size_reaches_a_running_guarded_machine_and_nothing_else() {
+fn the_wanted_size_reaches_a_running_machine_and_nothing_else() {
     let support = Support::new("size");
     // The only test in this program that reads the environment.
     unsafe { std::env::set_var("GUESTHOUSE_SUPPORT_DIR", &support.0) };
-    support.machine("deb", "linux", "guarded");
-    support.machine("q", "linux", "qemu");
-    support.machine("hostnomodes", "linux", "guarded");
+    support.machine("deb", "linux");
+    support.machine("hostnomodes", "linux");
     let agent = support.agent();
 
     let stopped = want("deb", 2560, 1440);
     assert_eq!(stopped["applied"], false, "{stopped}");
     assert!(stopped["why"].as_str().unwrap().contains("not running"));
 
-    for id in ["deb", "q", "hostnomodes"] {
+    for id in ["deb", "hostnomodes"] {
         let start = if id == "deb" {
             format!(r#"{{"v":1,"id":1,"op":"start","machine":"{id}","refresh_hz":240}}"#)
         } else {
@@ -200,14 +200,10 @@ fn the_wanted_size_reaches_a_running_guarded_machine_and_nothing_else() {
     assert_eq!(applied["mode"], "2560x1440@240");
     assert_eq!(support.run_file("deb", "fake-pvg-host.modes"), "2560x1440@240\n");
 
-    let qemu = want("q", 2560, 1440);
-    assert_eq!(qemu["applied"], false, "{qemu}");
-    assert!(qemu["why"].as_str().unwrap().contains("QEMU's own device"));
-
     let refused = want("hostnomodes", 1280, 800);
     assert!(refused["error"].as_str().unwrap().contains("refused"), "{refused}");
 
-    for id in ["deb", "q", "hostnomodes"] {
+    for id in ["deb", "hostnomodes"] {
         let off = format!(r#"{{"v":1,"id":2,"op":"force_off","machine":"{id}"}}"#);
         assert!(request(&agent, &off).ok);
         wait_state(&agent, id, "off");

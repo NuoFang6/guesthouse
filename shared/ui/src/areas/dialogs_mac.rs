@@ -134,14 +134,7 @@ pub(crate) fn mac_settings_rows(
             p,
         )
         .into_any_element(),
-        note(
-            &format!(
-                "QEMU: {} · PVG QEMU: {} · PVG Host: {} · Agent: {}",
-                mac.qemu_status, mac.pvg_qemu_status, mac.pvg_host_status, mac.agent_route
-            ),
-            p,
-        )
-        .into_any_element(),
+        note(&format!("QEMU: {} · Agent: {}", mac.qemu_status, mac.agent_route), p).into_any_element(),
     ];
 
     if let Some(cli) = &mac.guesthouse_vm_path {

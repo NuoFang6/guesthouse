@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! What outlives this process, so that another can take its place while the guest runs on
-//! (`--kosm-only` alone: a device of Apple's cannot be handed on).
+//! What outlives this process, so that another can take its place while the guest runs on.
 //!
 //! QEMU's `pvg-fwd` talks to one connection for the machine's life: when that closes, its device
 //! is gone for good. It also says some things once only: the greeting with the guest's memory,
@@ -23,7 +22,7 @@
 //! The words between the two are QEMU's own messages, with their files, and two of the keeper's.
 
 use crate::guest_ram::{self, Shared};
-use crate::host::bind_private;
+use crate::process::bind_private;
 use crate::wire::MESSAGE_BYTES;
 use std::io;
 use std::mem;

@@ -5,9 +5,9 @@
 // device and hangs a child handle off it that carries the GOP, the way the
 // video drivers in edk2 do.
 
-#include "pvgfb.h"
+#include "kosmfb.h"
 
-#define PVGFB_DRIVER_VERSION 0x10
+#define KOSMFB_DRIVER_VERSION 0x10
 
 EFI_BOOT_SERVICES *gBS;
 
@@ -18,13 +18,13 @@ static EFI_GUID gDriverBindingGuid = EFI_DRIVER_BINDING_PROTOCOL_GUID;
 static EFI_GUID gComponentName2Guid = EFI_COMPONENT_NAME2_PROTOCOL_GUID;
 
 // Every device this driver has started, so Stop can find its state.
-static PVGFB_DEVICE *gDevices;
+static KOSMFB_DEVICE *gDevices;
 
-extern EFI_COMPONENT_NAME2_PROTOCOL gPvgfbComponentName2;
+extern EFI_COMPONENT_NAME2_PROTOCOL gKosmfbComponentName2;
 
-PVGFB_DEVICE *PvgfbFindDevice(EFI_HANDLE Controller, EFI_HANDLE Child)
+KOSMFB_DEVICE *KosmfbFindDevice(EFI_HANDLE Controller, EFI_HANDLE Child)
 {
-	PVGFB_DEVICE *dev;
+	KOSMFB_DEVICE *dev;
 
 	for (dev = gDevices; dev != NULL; dev = dev->Next) {
 		if (Controller != NULL && dev->Controller != Controller)
@@ -36,9 +36,9 @@ PVGFB_DEVICE *PvgfbFindDevice(EFI_HANDLE Controller, EFI_HANDLE Child)
 	return NULL;
 }
 
-static VOID ForgetDevice(PVGFB_DEVICE *Dev)
+static VOID ForgetDevice(KOSMFB_DEVICE *Dev)
 {
-	PVGFB_DEVICE **link;
+	KOSMFB_DEVICE **link;
 
 	for (link = &gDevices; *link != NULL; link = &(*link)->Next) {
 		if (*link == Dev) {
@@ -107,7 +107,7 @@ static EFI_STATUS MakeChildDevicePath(EFI_DEVICE_PATH_PROTOCOL *Parent,
 // Allocates one framebuffer big enough for the largest mode. It is reserved
 // memory so that it survives ExitBootServices without the OS taking it back,
 // and it is over-allocated so that a 16 KiB-aligned start fits inside.
-static EFI_STATUS AllocateFrameBuffer(PVGFB_DEVICE *Dev)
+static EFI_STATUS AllocateFrameBuffer(KOSMFB_DEVICE *Dev)
 {
 	UINT64 largest = 0;
 	UINT32 index;
@@ -117,27 +117,27 @@ static EFI_STATUS AllocateFrameBuffer(PVGFB_DEVICE *Dev)
 		const EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info =
 			&Dev->Modes[index].Info;
 		UINT64 bytes = (UINT64)info->PixelsPerScanLine *
-			info->VerticalResolution * PVG_BYTES_PER_PIXEL;
+			info->VerticalResolution * KOSM_BYTES_PER_PIXEL;
 
 		if (bytes > largest)
 			largest = bytes;
 	}
-	largest = (largest + PVG_FB_PAGE_SIZE - 1) & ~(PVG_FB_PAGE_SIZE - 1);
+	largest = (largest + KOSM_FB_PAGE_SIZE - 1) & ~(KOSM_FB_PAGE_SIZE - 1);
 
-	Dev->AllocationPages = (largest + PVG_FB_PAGE_SIZE - EFI_PAGE_SIZE) >>
+	Dev->AllocationPages = (largest + KOSM_FB_PAGE_SIZE - EFI_PAGE_SIZE) >>
 		EFI_PAGE_SHIFT;
 	status = gBS->AllocatePages(AllocateAnyPages, EfiReservedMemoryType,
 		Dev->AllocationPages, &Dev->AllocationBase);
 	if (EFI_ERROR(status))
 		return status;
 
-	Dev->FrameBufferBase = (Dev->AllocationBase + PVG_FB_PAGE_SIZE - 1) &
-		~(PVG_FB_PAGE_SIZE - 1);
+	Dev->FrameBufferBase = (Dev->AllocationBase + KOSM_FB_PAGE_SIZE - 1) &
+		~(KOSM_FB_PAGE_SIZE - 1);
 	Dev->FrameBufferCapacity = largest;
 	return EFI_SUCCESS;
 }
 
-static EFI_STATUS EFIAPI PvgfbSupported(EFI_DRIVER_BINDING_PROTOCOL *This,
+static EFI_STATUS EFIAPI KosmfbSupported(EFI_DRIVER_BINDING_PROTOCOL *This,
 	EFI_HANDLE Controller, EFI_DEVICE_PATH_PROTOCOL *RemainingDevicePath)
 {
 	EFI_PCI_IO_PROTOCOL *pciIo;
@@ -160,7 +160,7 @@ static EFI_STATUS EFIAPI PvgfbSupported(EFI_DRIVER_BINDING_PROTOCOL *This,
 	status = pciIo->Pci.Read(pciIo, EfiPciIoWidthUint32,
 		PCI_VENDOR_ID_OFFSET, 1, &ids);
 	if (!EFI_ERROR(status) &&
-	    ((ids & 0xffff) != PVG_VENDOR_ID || (ids >> 16) != PVG_DEVICE_ID))
+	    ((ids & 0xffff) != KOSM_VENDOR_ID || (ids >> 16) != KOSM_DEVICE_ID))
 		status = EFI_UNSUPPORTED;
 
 	gBS->CloseProtocol(Controller, &gPciIoGuid, This->DriverBindingHandle,
@@ -168,10 +168,10 @@ static EFI_STATUS EFIAPI PvgfbSupported(EFI_DRIVER_BINDING_PROTOCOL *This,
 	return status;
 }
 
-static EFI_STATUS EFIAPI PvgfbStart(EFI_DRIVER_BINDING_PROTOCOL *This,
+static EFI_STATUS EFIAPI KosmfbStart(EFI_DRIVER_BINDING_PROTOCOL *This,
 	EFI_HANDLE Controller, EFI_DEVICE_PATH_PROTOCOL *RemainingDevicePath)
 {
-	PVGFB_DEVICE *dev;
+	KOSMFB_DEVICE *dev;
 	EFI_DEVICE_PATH_PROTOCOL *parentPath;
 	EFI_PCI_IO_PROTOCOL *childPciIo;
 	UINT64 supported;
@@ -218,7 +218,7 @@ static EFI_STATUS EFIAPI PvgfbStart(EFI_DRIVER_BINDING_PROTOCOL *This,
 	if (EFI_ERROR(status))
 		goto close_pci;
 
-	status = PvgReadModes(dev);
+	status = KosmReadModes(dev);
 	if (EFI_ERROR(status))
 		goto turn_off;
 	status = AllocateFrameBuffer(dev);
@@ -265,7 +265,7 @@ free_path:
 free_fb:
 	gBS->FreePages(dev->AllocationBase, dev->AllocationPages);
 turn_off:
-	PvgTurnOff(dev);
+	KosmTurnOff(dev);
 	dev->PciIo->Attributes(dev->PciIo, EfiPciIoAttributeOperationSet,
 		dev->OriginalAttributes, NULL);
 close_pci:
@@ -279,7 +279,7 @@ free_dev:
 static EFI_STATUS StopChild(EFI_DRIVER_BINDING_PROTOCOL *This,
 	EFI_HANDLE Controller, EFI_HANDLE Child)
 {
-	PVGFB_DEVICE *dev = PvgfbFindDevice(Controller, Child);
+	KOSMFB_DEVICE *dev = KosmfbFindDevice(Controller, Child);
 	EFI_PCI_IO_PROTOCOL *pciIo;
 	EFI_STATUS status;
 
@@ -300,7 +300,7 @@ static EFI_STATUS StopChild(EFI_DRIVER_BINDING_PROTOCOL *This,
 		goto reopen;
 	}
 
-	PvgTurnOff(dev);
+	KosmTurnOff(dev);
 	dev->Showing = FALSE;
 	gBS->FreePool(dev->ChildDevicePath);
 	dev->ChildDevicePath = NULL;
@@ -315,11 +315,11 @@ reopen:
 	return status;
 }
 
-static EFI_STATUS EFIAPI PvgfbStop(EFI_DRIVER_BINDING_PROTOCOL *This,
+static EFI_STATUS EFIAPI KosmfbStop(EFI_DRIVER_BINDING_PROTOCOL *This,
 	EFI_HANDLE Controller, UINTN NumberOfChildren,
 	EFI_HANDLE *ChildHandleBuffer)
 {
-	PVGFB_DEVICE *dev;
+	KOSMFB_DEVICE *dev;
 	EFI_STATUS result = EFI_SUCCESS;
 	UINTN index;
 
@@ -334,12 +334,12 @@ static EFI_STATUS EFIAPI PvgfbStop(EFI_DRIVER_BINDING_PROTOCOL *This,
 		return result;
 	}
 
-	dev = PvgfbFindDevice(Controller, NULL);
+	dev = KosmfbFindDevice(Controller, NULL);
 	if (dev == NULL)
 		return EFI_DEVICE_ERROR;
 
 	if (dev->Showing) {
-		PvgTurnOff(dev);
+		KosmTurnOff(dev);
 		dev->Showing = FALSE;
 	}
 	gBS->FreePages(dev->AllocationBase, dev->AllocationPages);
@@ -352,14 +352,14 @@ static EFI_STATUS EFIAPI PvgfbStop(EFI_DRIVER_BINDING_PROTOCOL *This,
 	return EFI_SUCCESS;
 }
 
-static EFI_DRIVER_BINDING_PROTOCOL gPvgfbDriverBinding = {
-	.Supported = PvgfbSupported,
-	.Start = PvgfbStart,
-	.Stop = PvgfbStop,
-	.Version = PVGFB_DRIVER_VERSION,
+static EFI_DRIVER_BINDING_PROTOCOL gKosmfbDriverBinding = {
+	.Supported = KosmfbSupported,
+	.Start = KosmfbStart,
+	.Stop = KosmfbStop,
+	.Version = KOSMFB_DRIVER_VERSION,
 };
 
-EFI_STATUS EFIAPI PvgfbEntry(EFI_HANDLE ImageHandle,
+EFI_STATUS EFIAPI KosmfbEntry(EFI_HANDLE ImageHandle,
 	EFI_SYSTEM_TABLE *SystemTable)
 {
 	EFI_HANDLE handle = ImageHandle;
@@ -367,18 +367,18 @@ EFI_STATUS EFIAPI PvgfbEntry(EFI_HANDLE ImageHandle,
 
 	gBS = SystemTable->BootServices;
 
-	gPvgfbDriverBinding.ImageHandle = ImageHandle;
-	gPvgfbDriverBinding.DriverBindingHandle = ImageHandle;
+	gKosmfbDriverBinding.ImageHandle = ImageHandle;
+	gKosmfbDriverBinding.DriverBindingHandle = ImageHandle;
 
 	status = gBS->InstallProtocolInterface(&handle, &gDriverBindingGuid,
-		EFI_NATIVE_INTERFACE, &gPvgfbDriverBinding);
+		EFI_NATIVE_INTERFACE, &gKosmfbDriverBinding);
 	if (EFI_ERROR(status))
 		return status;
 
 	status = gBS->InstallProtocolInterface(&handle, &gComponentName2Guid,
-		EFI_NATIVE_INTERFACE, &gPvgfbComponentName2);
+		EFI_NATIVE_INTERFACE, &gKosmfbComponentName2);
 	if (EFI_ERROR(status))
 		gBS->UninstallProtocolInterface(handle, &gDriverBindingGuid,
-			&gPvgfbDriverBinding);
+			&gKosmfbDriverBinding);
 	return status;
 }

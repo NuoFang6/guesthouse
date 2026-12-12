@@ -23,7 +23,7 @@ pub(crate) unsafe fn text<'a>(text: *const c_char) -> Option<&'a str> {
     unsafe { CStr::from_ptr(text) }.to_str().ok()
 }
 
-/// Finds the program `tool` ("qemu", "rmhost", "pvg-host" or "pvg-qemu") to run. `signed` says the app's code
+/// Finds the program `tool` ("qemu", "rmhost", "pvg-host" or "share") to run. `signed` says the app's code
 /// carries a Developer ID signature, and then only `bundled` is looked at. `setting` is what Settings holds (null or
 /// empty for nothing) and `bundled` where the app bundle keeps its own copy (null for none). Returns
 /// `{"path", "source", "why"}`, with `source` one of `setting`, `environment`, `bundled` or
@@ -44,10 +44,9 @@ pub unsafe extern "C" fn guesthouse_tool_locate(
         Some("qemu") => Tool::Qemu,
         Some("rmhost") => Tool::Rmhost,
         Some("pvg-host") => Tool::PvgHost,
-        Some("pvg-qemu") => Tool::PvgQemu,
         Some("share") => Tool::Share,
         _ => {
-            return into_c_string(error_json("the tool is not qemu, rmhost, pvg-host, pvg-qemu or share"));
+            return into_c_string(error_json("the tool is not qemu, rmhost, pvg-host or share"));
         }
     };
     let places = Places::on_this_mac(tool, setting.map(String::from), bundled.map(PathBuf::from), signed);
@@ -272,28 +271,6 @@ pub unsafe extern "C" fn guesthouse_share_folder_problem(folder: *const c_char) 
     })
 }
 
-/// Sets the way a Linux machine `id` reaches the GPU, `pvg` or `kosm` (the `guest_graphics` key of
-/// its `machine.json`). Answers `{"ok": true}` or `{"error": "..."}`. The guest follows from its
-/// next start.
-///
-/// # Safety
-/// Both are null or point to nul-terminated strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn guesthouse_machine_set_guest_graphics(
-    id: *const c_char,
-    way: *const c_char,
-) -> *mut c_char {
-    // SAFETY: passed on from the caller.
-    let (id, way) = unsafe { (text(id), text(way)) };
-    into_c_string(match (store::default_folder(), id, way) {
-        (Some(machines), Some(id), Some(way)) => match crate::guest_graphics::set(&machines, id, way) {
-            Ok(()) => json!({ "ok": true }).to_string(),
-            Err(error) => error_json(&error),
-        },
-        _ => error_json("no machines folder, or the machine or the way is not text"),
-    })
-}
-
 /// Whether the sound of machine `id` is on. True for a machine with no such key; false for an
 /// unknown machine.
 ///
@@ -340,27 +317,6 @@ pub unsafe extern "C" fn guesthouse_machine_set_hardware(
     })
 }
 
-/// Sets where machine `id`'s graphics device lives, `guarded` or `qemu`. Returns `{"ok": true}`
-/// or `{"error": "..."}`.
-///
-/// # Safety
-/// Both are null or point to nul-terminated strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn guesthouse_machine_set_graphics(
-    id: *const c_char,
-    graphics: *const c_char,
-) -> *mut c_char {
-    // SAFETY: passed on from the caller.
-    let (id, graphics) = unsafe { (text(id), text(graphics)) };
-    into_c_string(match (store::default_folder(), id, graphics) {
-        (Some(machines), Some(id), Some(graphics)) => match create::set_graphics(&machines, id, graphics) {
-            Ok(()) => json!({ "ok": true }).to_string(),
-            Err(error) => error_json(&error),
-        },
-        _ => error_json("no machines folder, or the machine or choice is not text"),
-    })
-}
-
 /// Grows stopped machine `id`'s raw disk image to `size_gb` GiB. Returns `{"ok": true,
 /// "size_bytes": N}` or `{"error": "..."}`.
 ///
@@ -380,12 +336,12 @@ pub unsafe extern "C" fn guesthouse_machine_grow_disk(id: *const c_char, size_gb
 }
 
 /// Records the size machine `id`'s screen should be so that it fills its window: the pixels,
-/// the scaling (100 or 200), and refresh rate (`refresh_hz`, 0 for 60 Hz). For a running machine on
-/// the guarded path it is sent to the graphics process as its display mode, at most one a second
+/// the scaling (100 or 200), and refresh rate (`refresh_hz`, 0 for 60 Hz). For a running machine
+/// it is sent to the graphics process as its display mode, at most one a second
 /// (`screen_size::send`), so this can wait a second or more: call it off the main thread. Returns
 /// `{"ok": true, "applied": true, "mode": "WxH@R"}` when the graphics process took it, `{"ok":
-/// true, "applied": false, "why": "..."}` when it was not sent (QEMU's own device, a machine that
-/// is not running, or a newer size sent in its place), or `{"error": "..."}`.
+/// true, "applied": false, "why": "..."}` when it was not sent (a machine that is not running, or a
+/// newer size sent in its place), or `{"error": "..."}`.
 ///
 /// # Safety
 /// `id` is null or points to a nul-terminated string.
@@ -425,20 +381,14 @@ pub unsafe extern "C" fn guesthouse_machine_set_wanted_screen(
     })
 }
 
-/// Where machine `id`'s wanted size goes, by its graphics path.
+/// Sends machine `id`'s wanted size to its graphics process.
 fn tell_screen(id: &str, wanted: crate::screen_size::Wanted) -> Result<crate::screen_size::Told, String> {
-    use crate::launch::Graphics;
     use crate::screen_size::Told;
     let machines = store::default_folder().ok_or("no machines folder")?;
     let machine = store::find(&machines, id)?;
     let Some(launch) = machine.launch else {
         return Ok(Told::NotSent("the machine is not started by the app, so nothing is sent".into()));
     };
-    if launch.graphics == Graphics::Qemu {
-        return Ok(Told::NotSent(
-            "QEMU's own device takes no size from the app; only the guest can change it".into(),
-        ));
-    }
     let told = crate::screen_size::send(id, &launch.host_control, wanted)?;
     if let Told::Applied(mode) = &told {
         // The machine starts in it next time (store::default_modes). A folder that cannot be

@@ -120,19 +120,16 @@ fn reset_machine_json(folder: &Path, guest: Guest, cores: u32, memory_mb: u64) -
     for key in TRANSIENT_KEYS {
         object.remove(key);
     }
-    object.remove("option_rom");
+    // Keys older versions wrote for a choice of graphics device; a fresh install has none.
+    for key in ["option_rom", "graphics", "graphics_device", "default_graphics_device", "guest_graphics"] {
+        object.remove(key);
+    }
     object.insert("kind".into(), guest.machine_kind().into());
     object.insert("cores".into(), cores.into());
     object.insert("memory_mb".into(), memory_mb.into());
     object.insert("disk".into(), "disk.img".into());
     object.insert("firmware_code".into(), "code.fd".into());
     object.insert("firmware_vars".into(), "vars.fd".into());
-    object.insert("graphics".into(), "guarded".into());
-    if guest.machine_kind() == crate::launch::LINUX {
-        object.entry("guest_graphics".to_string()).or_insert_with(|| crate::guest_graphics::NEW_LINUX.into());
-    } else {
-        object.remove("guest_graphics");
-    }
     write_json(&path, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
 }
 

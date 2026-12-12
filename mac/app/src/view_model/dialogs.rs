@@ -75,8 +75,6 @@ pub fn fill(app: &App, area: &mut DialogsArea) {
         machines_folder: app.support_dir.to_string_lossy().into_owned(),
         qemu_path: app.prefs.qemu_path_override.clone(),
         qemu_status: format!("Resolved: {qemu_found}"),
-        pvg_qemu_status: "Bundled / PVG compatible".into(),
-        pvg_host_status: "Ready".into(),
         agent_route: agent_line,
         guesthouse_vm_path: Some(bundle.exe_path),
     });

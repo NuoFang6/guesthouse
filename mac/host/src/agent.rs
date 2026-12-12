@@ -9,7 +9,7 @@
 //! nothing once a newer run has started.
 
 use crate::control;
-use crate::launch::{self, Graphics, Launch};
+use crate::launch::{self, Launch};
 use crate::process::{self, Pid};
 use crate::protocol::{self, MachineState, Op, Response, StateChange};
 use crate::state::{self, Event, Refused, Status};
@@ -61,8 +61,6 @@ pub(crate) struct StartAsk<'a> {
     pub scale: Option<u32>,
     /// The Mac screen's highest refresh rate.
     pub refresh_hz: Option<u16>,
-    /// A Linux machine's way to the GPU (`guest_graphics::VALUES`).
-    pub guest_graphics: Option<&'a str>,
     /// The `guesthouse-share` binary for Windows shared folders.
     pub share_program: Option<&'a str>,
 }
@@ -149,7 +147,7 @@ struct Slot {
     /// Counts what the user asked since: a shutdown timer does nothing once a force off began.
     ticket: u64,
     pid: Option<Pid>,
-    /// The graphics process of a guarded machine.
+    /// The machine's graphics process.
     host: Option<Pid>,
     /// The VideoToolbox decode helper of a Windows machine.
     vdec: Option<Pid>,
@@ -242,26 +240,12 @@ impl Agent {
                 response.agent = self.shared.build.get().cloned();
                 return response.to_line();
             }
-            Op::Start {
-                machine,
-                qemu,
-                rmhost,
-                pvg_host,
-                scale,
-                refresh_hz,
-                guest_graphics,
-                share_program,
-            } => self.start(
+            Op::Start { machine, qemu, rmhost, pvg_host, scale, refresh_hz, share_program } => self.start(
                 &machine,
                 requested(signed, qemu.as_deref()),
                 requested(signed, rmhost.as_deref()),
                 requested(signed, pvg_host.as_deref()),
-                StartAsk {
-                    scale,
-                    refresh_hz,
-                    guest_graphics: guest_graphics.as_deref(),
-                    share_program: requested(signed, share_program.as_deref()),
-                },
+                StartAsk { scale, refresh_hz, share_program: requested(signed, share_program.as_deref()) },
             ),
             Op::Share { machine, on, pairing, pairing_seconds, rmhost } => self.share(
                 &machine,
@@ -433,7 +417,7 @@ impl Agent {
         pvg_host: Option<&str>,
         ask: StartAsk,
     ) -> Result<(), String> {
-        let StartAsk { scale, refresh_hz, guest_graphics, share_program } = ask;
+        let StartAsk { scale, refresh_hz, share_program } = ask;
         let machine = store::find(&self.shared.config.machines, id)?;
         crate::snapshots::finish_going_back(&machine)?;
         crate::auto_snapshot::before_start(
@@ -460,14 +444,8 @@ impl Agent {
             }
             launch.modes = launch::modes_at_refresh(&launch.modes, hz);
         }
-        if let Some(problem) = guest_graphics.and_then(crate::guest_graphics::problem) {
-            return Err(problem);
-        }
         if launch.kind == launch::LINUX {
             launch.keyboard = crate::keyboard_layout::mac_layout().map(|xkb| xkb.text());
-            if let Some(way) = guest_graphics {
-                launch.guest_graphics = Some(way.to_string());
-            }
         }
         let run = self.begin(id, Event::Start).map_err(|refused| refused.0)?;
         self.remember_rmhost(id, rmhost);
@@ -580,8 +558,7 @@ impl Agent {
         store::run_folder(&self.shared.config.machines, id).join("qmp.sock")
     }
 
-    /// Checks what starting needs, and starts it. QEMU's process is started here for a machine
-    /// on QEMU's own device; for a guarded one the graphics process is started first, and a
+    /// Checks what starting needs, and starts it. The graphics process is started first, and a
     /// thread waits for its socket and then starts QEMU, so the request does not wait for it.
     fn spawn(
         &self,
@@ -655,13 +632,8 @@ impl Agent {
                 );
             }
         }
-        let host = match launch.graphics {
-            Graphics::Qemu => None,
-            Graphics::Guarded => Some(self.check_guarded(&qemu, pvg_host)?),
-        };
-        if let Some(host) = host.as_deref().filter(|_| launch.kosm_device) {
-            self.settle_kosm_device(id, &mut launch, &qemu, host)?;
-        }
+        let host = self.check_graphics(&qemu, pvg_host)?;
+        self.settle_kosm(&mut launch, &qemu, &host)?;
         let run_dir = launch.run_dir.clone();
         store::make_run_folder_private(&run_dir)
             .map_err(|error| format!("cannot make {}: {error}", run_dir.display()))?;
@@ -681,18 +653,6 @@ impl Agent {
             let _ = fs::remove_file(stale);
         }
         crate::throwaway::prepare_run(machine, &mut launch)?;
-        let Some(host) = host else {
-            return self
-                .start_tpm(&launch)
-                .and_then(|()| {
-                    self.spawn_qemu(id, run, &launch, &qemu)
-                        .inspect(|()| self.start_vdec(id, &launch))
-                        .inspect_err(|_| self.stop_tpm(&run_dir))
-                })
-                .inspect_err(|_| {
-                    crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, &run_dir, false);
-                });
-        };
         let agent = self.clone();
         let (id, launch) = (id.to_string(), launch);
         thread::spawn(move || {

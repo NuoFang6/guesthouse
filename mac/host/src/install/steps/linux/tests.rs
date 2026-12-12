@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 /// Ubuntu installed by the stand-ins as far as the guest's own installer, from a machine folder
-/// and QEMU's folder with the firmware and the device's option ROM in it.
+/// and QEMU's folder with the firmware in it.
 fn install_system(name: &str) -> (PathBuf, FakeGuest, serde_json::Value) {
     let root = std::env::temp_dir().join(format!("gh-linux-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -17,14 +17,12 @@ fn install_system(name: &str) -> (PathBuf, FakeGuest, serde_json::Value) {
     fs::create_dir_all(machines.join("m")).unwrap();
     fs::write(
         machines.join("m/machine.json"),
-        r#"{"name":"m","kind":"linux","cores":4,"memory_mb":3072,"disk":"disk.img","firmware_code":"code.fd","firmware_vars":"vars.fd","graphics":"guarded"}"#,
+        r#"{"name":"m","kind":"linux","cores":4,"memory_mb":3072,"disk":"disk.img","firmware_code":"code.fd","firmware_vars":"vars.fd"}"#,
     )
     .unwrap();
     let qemu = root.join("qemu/pc-bios");
     fs::create_dir_all(&qemu).unwrap();
-    for (file, text) in
-        [("edk2-aarch64-code.fd", "code"), ("edk2-aarch64-vars.fd", "vars"), (OPTION_ROM, "rom")]
-    {
+    for (file, text) in [("edk2-aarch64-code.fd", "code"), ("edk2-aarch64-vars.fd", "vars")] {
         fs::write(qemu.join(file), text).unwrap();
     }
     let mut control = FakeGuest::quick(Guest::Ubuntu);
@@ -69,7 +67,7 @@ fn install_system(name: &str) -> (PathBuf, FakeGuest, serde_json::Value) {
 }
 
 #[test]
-fn the_installer_starts_by_its_kernel_with_the_unattended_line_and_the_rom_gives_a_picture() {
+fn the_installer_starts_by_its_kernel_with_the_unattended_line() {
     let (root, control, file) = install_system("boot");
     let folder = root.join("Machines/m");
     assert_eq!(control.extracted, ["casper/vmlinuz", "casper/initrd"]);
@@ -78,8 +76,7 @@ fn the_installer_starts_by_its_kernel_with_the_unattended_line_and_the_rom_gives
     assert!(folder.join("installer-boot/casper/vmlinuz").is_file());
     let line = file["installer_command_line"].as_str().unwrap();
     assert!(line.starts_with("autoinstall ds=nocloud "));
-    assert_eq!(file["option_rom"], OPTION_ROM);
-    assert_eq!(fs::read(folder.join(OPTION_ROM)).unwrap(), b"rom");
+    assert!(file.get("option_rom").is_none() && file.get("default_graphics_device").is_none());
     let _ = fs::remove_dir_all(root);
 }
 
@@ -90,15 +87,5 @@ fn the_answer_disc_carries_the_drivers_service_and_the_answers_put_it_in() {
     assert_eq!(label, "CIDATA");
     assert!(text.contains(ubuntu::DRIVER_SERVICE) && text.contains(ubuntu::DRIVER_RUNNER));
     assert!(text.contains(&format!("systemctl enable {}", ubuntu::DRIVER_SERVICE_FILE)));
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn an_option_rom_is_found_beside_the_firmware_or_not_at_all() {
-    let root = std::env::temp_dir().join(format!("gh-linux-rom-{}", std::process::id()));
-    fs::create_dir_all(root.join("b")).unwrap();
-    fs::write(root.join("b").join(OPTION_ROM), "rom").unwrap();
-    assert_eq!(find_option_rom(&[root.join("a"), root.join("b")]), Some(root.join("b").join(OPTION_ROM)));
-    assert_eq!(find_option_rom(&[root.join("a")]), None);
     let _ = fs::remove_dir_all(root);
 }

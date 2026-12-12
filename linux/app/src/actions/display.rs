@@ -285,7 +285,7 @@ fn choose(app: &mut App, machine: &Machine, choice: DisplayChoice, n: usize) {
             };
             plain(app, id, "android card", move |machine| machine.android_gpu = pci);
         }
-        DisplayChoice::GraphicsMode | DisplayChoice::LinuxGpuWay | DisplayChoice::FullscreenMonitor => {}
+        DisplayChoice::FullscreenMonitor => {}
     }
 }
 

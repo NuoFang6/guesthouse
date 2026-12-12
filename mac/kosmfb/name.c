@@ -3,7 +3,7 @@
 // The driver's names for the UEFI shell's "drivers" and "dh" listings.
 // English only.
 
-#include "pvgfb.h"
+#include "kosmfb.h"
 
 static CHAR8 gLanguages[] = "en";
 
@@ -38,13 +38,13 @@ static EFI_STATUS EFIAPI GetControllerName(EFI_COMPONENT_NAME2_PROTOCOL *This,
 		return EFI_INVALID_PARAMETER;
 	if (!IsEnglish(Language))
 		return EFI_UNSUPPORTED;
-	if (PvgfbFindDevice(Controller, Child) == NULL)
+	if (KosmfbFindDevice(Controller, Child) == NULL)
 		return EFI_UNSUPPORTED;
 	*ControllerName = gControllerName;
 	return EFI_SUCCESS;
 }
 
-EFI_COMPONENT_NAME2_PROTOCOL gPvgfbComponentName2 = {
+EFI_COMPONENT_NAME2_PROTOCOL gKosmfbComponentName2 = {
 	.GetDriverName = GetDriverName,
 	.GetControllerName = GetControllerName,
 	.SupportedLanguages = gLanguages,

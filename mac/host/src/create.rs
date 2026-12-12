@@ -35,7 +35,6 @@ const MAX_NAME_CHARS: usize = 60;
 pub(crate) const DISK_FILE: &str = "disk.img";
 pub(crate) const CODE_FILE: &str = "code.fd";
 pub(crate) const VARS_FILE: &str = "vars.fd";
-pub(crate) const ROM_FILE: &str = "option.rom";
 
 /// The first bytes of a qcow2 image. The machine's command line says the disk is raw, so a
 /// qcow2 would show Windows a disk of garbage.
@@ -50,8 +49,6 @@ pub struct NewMachine {
     pub disk: PathBuf,
     pub firmware_code: PathBuf,
     pub firmware_vars: PathBuf,
-    #[serde(default)]
-    pub option_rom: Option<PathBuf>,
     #[serde(default)]
     pub disk_folder: Option<PathBuf>,
     /// The Mac's memory and processors, for the limits.
@@ -99,9 +96,6 @@ pub fn problems(machines: &Path, request: &NewMachine) -> Vec<String> {
     }
     found.extend(file_problem("The firmware code file", &request.firmware_code));
     found.extend(file_problem("The firmware variables file", &request.firmware_vars));
-    if let Some(rom) = &request.option_rom {
-        found.extend(file_problem("The option ROM", rom));
-    }
     if let Some(dir) = request.disk_folder.as_deref().filter(|p| !p.as_os_str().is_empty()) {
         found.extend(crate::extra_disks::disk_folder_problem(machines, dir));
     }
@@ -179,7 +173,7 @@ pub(crate) fn pick_id(machines: &Path, name: &str) -> Result<String, String> {
 
 fn sockets_fit(machines: &Path, id: &str) -> bool {
     let run = store::run_folder(machines, id);
-    // The longest name of the sockets a machine may be given, guarded or not.
+    // The longest names of the sockets a machine is given.
     socket_problem(&[&run.join("qmp.sock"), &run.join("input.sock"), &run.join("control.sock")]).is_none()
 }
 
@@ -223,9 +217,6 @@ fn fill(folder: &Path, request: &NewMachine, custom_disk: Option<&Path>) -> Resu
     ];
     let disk_dest = custom_disk.map_or_else(|| folder.join(DISK_FILE), Path::to_path_buf);
     files.insert(0, (&request.disk, disk_dest));
-    if let Some(rom) = &request.option_rom {
-        files.push((rom, folder.join(ROM_FILE)));
-    }
     for (from, to) in files {
         clone_or_copy(from, &to)
             .map_err(|e| format!("Cannot copy {} into the machine's folder: {e}", from.display()))?;
@@ -239,15 +230,10 @@ fn fill(folder: &Path, request: &NewMachine, custom_disk: Option<&Path>) -> Resu
         "disk": disk_entry,
         "firmware_code": CODE_FILE,
         "firmware_vars": VARS_FILE,
-        // New machines use the protected graphics process, as every machine is meant to.
-        "graphics": "guarded",
     });
     if let Some(dir) = request.disk_folder.as_deref().filter(|p| !p.as_os_str().is_empty()) {
         let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         settings["disk_folder"] = real_dir.display().to_string().into();
-    }
-    if request.option_rom.is_some() {
-        settings["option_rom"] = ROM_FILE.into();
     }
     write_settings(folder, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
 }
@@ -287,19 +273,6 @@ pub fn rename(machines: &Path, id: &str, name: &str) -> Result<(), String> {
     let mut settings: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
     settings["name"] = name.trim().into();
-    write_settings(&folder, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
-}
-
-/// Moves a machine's graphics device: `guarded` or `qemu`. Every other setting stays.
-pub fn set_graphics(machines: &Path, id: &str, graphics: &str) -> Result<(), String> {
-    let graphics = crate::launch::Graphics::from_name(graphics)
-        .ok_or_else(|| format!("{graphics} is not a graphics choice."))?;
-    let folder = machines.join(store::find(machines, id)?.id);
-    let path = folder.join(MACHINE_FILE);
-    let text = fs::read_to_string(&path).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
-    let mut settings: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
-    settings["graphics"] = graphics.name().into();
     write_settings(&folder, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
 }
 

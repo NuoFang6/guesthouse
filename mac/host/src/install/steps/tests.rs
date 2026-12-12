@@ -27,7 +27,7 @@ impl World {
         fs::create_dir_all(machines.join("m")).unwrap();
         fs::write(
             machines.join("m").join(MACHINE_FILE),
-            r#"{"name":"m","kind":"linux","cores":4,"memory_mb":6144,"disk":"disk.img","firmware_code":"code.fd","firmware_vars":"vars.fd","graphics":"guarded"}"#,
+            r#"{"name":"m","kind":"linux","cores":4,"memory_mb":6144,"disk":"disk.img","firmware_code":"code.fd","firmware_vars":"vars.fd"}"#,
         )
         .unwrap();
         // QEMU's firmware, one file compressed as the lab keeps it.
@@ -213,7 +213,6 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
     assert!(!world.machines.join("m").join("answers").exists());
     // The stick is attached while the installer runs and gone from the finished machine.
     let file = machine_file(&world);
-    assert_eq!(file["default_graphics_device"], "kosm");
     assert!(file.get("stick").is_none() && file.get("installer").is_none());
     assert_eq!(control.started, ["m"], "Windows installs and restarts itself in one run");
     // A disc that says nothing of its languages: Setup is left to ask, not stopped.
@@ -454,8 +453,6 @@ fn without_a_lab_folder_windows_fetches_the_published_package_and_puts_it_on_the
         (400_000, windows::marker::FIRST_START.into()),
     ];
     let info = run(&world, Guest::Windows, Source::File { path: world.big_iso() }, &mut control, false, None);
-    // The setup always carries the display helper, so the machine gets the standalone device.
-    assert!(machine_file(&world).get("default_graphics_device").is_some());
     assert_eq!(info.state, Phase::Done, "{:?}", info.failure);
     let mut files = control.stick_files.clone();
     files.sort();
@@ -878,7 +875,7 @@ fn a_disk_that_wrote_nothing_for_minutes_is_said_and_one_that_writes_is_not() {
 }
 
 #[test]
-fn both_guests_get_the_option_rom_found_in_the_bundle_layout() {
+fn both_guests_get_the_firmware_found_in_the_bundle_layout() {
     use crate::install::steps::firmware_dirs_of;
     for guest in [Guest::Windows, Guest::Ubuntu] {
         let world = World::new(if guest == Guest::Windows { "rom-win" } else { "rom-linux" });
@@ -886,9 +883,7 @@ fn both_guests_get_the_option_rom_found_in_the_bundle_layout() {
         let app = world.root.join("Guesthouse.app/Contents");
         fs::create_dir_all(app.join("Helpers")).unwrap();
         fs::create_dir_all(app.join("Resources/qemu")).unwrap();
-        for (name, text) in
-            [("edk2-aarch64-code.fd", "code"), ("edk2-aarch64-vars.fd", "vars"), ("pvgfb.rom", "rom")]
-        {
+        for (name, text) in [("edk2-aarch64-code.fd", "code"), ("edk2-aarch64-vars.fd", "vars")] {
             fs::write(app.join("Resources/qemu").join(name), text).unwrap();
         }
         let mut setup = world.setup(guest, true);
@@ -898,9 +893,9 @@ fn both_guests_get_the_option_rom_found_in_the_bundle_layout() {
         let mut steps = RealSteps { setup, transport: &mut network, control: &mut control };
         steps.make_disk().unwrap();
         let folder = world.machines.join("m");
-        assert_eq!(fs::read(folder.join("pvgfb.rom")).unwrap(), b"rom");
-        assert_eq!(machine_file(&world)["option_rom"], "pvgfb.rom");
         assert_eq!(fs::read(folder.join("code.fd")).unwrap(), b"code");
+        assert_eq!(fs::read(folder.join("vars.fd")).unwrap(), b"vars");
+        assert!(machine_file(&world).get("option_rom").is_none());
         let _ = fs::remove_dir_all(world.root);
     }
 }

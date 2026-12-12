@@ -1,23 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Kosmodrom, the second way to the Mac's GPU: a Linux guest's KosmicKrisp writes its records into
+//! Kosmodrom, the guest's way to the Mac's GPU: the guest's drivers write their records into
 //! memory this process reads in place (Mesa's `src/kosmickrisp/bridge/remote/PROTOCOL.md`; the
-//! bytes are its `kosm_protocol.h`). The desktop and the display stay on the device, and Kosmodrom
-//! runs beside it; since protocol 1.7 a guest may also show its frames through Kosmodrom, which
-//! then reach the frame export (`crate::export`) without the device's display, and since 1.8 make
-//! Kosmodrom all of its display: every frame, the cursor, and the mode list ([`Taken`],
-//! [`Bypass::modes`]).
+//! bytes are its `kosm_protocol.h`). The guest shows its frames through Kosmodrom too, which reach
+//! the frame export (`crate::export`), and makes it all of its display: every frame, the cursor,
+//! and the mode list ([`Taken`], [`Bypass::modes`]).
 //!
-//! When it is on, for every guest, with no switch for a person to set:
-//!
-//! 1. This process offers it when `libkosm_host.dylib` (built from Mesa's `bridge/remote/host/` by
-//!    `mac/build-kosm-host.sh`) lies beside this program, as in an app's `Contents/Helpers/`, and
-//!    loads with this process's interface (`dylib::check`, before READY). Then READY says so and
-//!    QEMU gives the guest's function BAR 4 and MSI vector 2; otherwise the device has no BAR 4.
-//! 2. The guest's kernel driver takes it when it finds BAR 4 and the dylib's answer in the device
-//!    page has its own protocol major version (`kosm_protocol.h`); then its programs may use it.
-//! 3. Anything else, and the guest is on the device's own way (PVG) as before, and nobody is asked
-//!    or told: no BAR 4, no answer in time, another major version, or a program that does not ask
-//!    for Kosmodrom. A guest's driver that has no Kosmodrom ignores BAR 4.
+//! This process loads `libkosm_host.dylib` (built from Mesa's `bridge/remote/host/` by
+//! `mac/build-kosm-host.sh`) from beside this program, as in an app's `Contents/Helpers/`, and
+//! checks it speaks this process's interface (`dylib::check`) before READY. The guest's kernel
+//! driver takes it when the dylib's answer in the device page has its own protocol major version
+//! (`kosm_protocol.h`).
 //!
 //! `GUESTHOUSE_KOSM_HOST=/path/libkosm_host.dylib` names another dylib for a try, and set but empty
 //! turns Kosmodrom off. `GUESTHOUSE_KOSM=stub` takes the stub consumer (`stub`), which plays the
@@ -28,19 +20,18 @@
 //!
 //! - `transport`: Kosmodrom's messages on QEMU's socket (READY's bit, DOORBELL, SETUP, CLOCK).
 //! - `memory`: guest physical addresses as places here.
-//! - `surface`: the mapper's IOSurfaces by mapping id, for the dylib.
 //! - `stub`: the stub consumer.
 //! - `dylib`: the helper's real side, `libkosm_host`.
 
 mod dylib;
 pub mod memory;
 mod stub;
-pub mod surface;
 pub mod transport;
 
+use crate::display::Mode;
 use crate::export::Shown;
+use crate::guest_memory::GuestMemory;
 use crate::wire::MESSAGE_BYTES;
-use guesthouse_pvg_sys::{FrameSource, GuestMemory, Mode};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -130,9 +121,6 @@ pub struct Bypass {
     doorbell: Option<OwnedFd>,
     counter_offset: u64,
     running: Option<Consumer>,
-    /// The mapper's surfaces, where the process has Apple's device; without it the dylib keeps
-    /// the guest's surfaces itself (protocol 1.9).
-    surfaces: Option<surface::Surfaces>,
     /// The frame export's thread, if the process publishes frames: it is what shows a surface for
     /// Kosmodrom's display (protocol 1.7), so without it the display is not offered.
     export: Option<Sender<Shown>>,
@@ -153,14 +141,7 @@ pub fn gpu_busy_reply(kosm: Option<&Bypass>) -> String {
 }
 
 impl Bypass {
-    pub fn new(
-        taker: Taker,
-        memory: GuestMemory,
-        raise: Raise,
-        source: Option<FrameSource>,
-        export: Option<Sender<Shown>>,
-    ) -> Self {
-        let surfaces = source.map(surface::Surfaces::new);
+    pub fn new(taker: Taker, memory: GuestMemory, raise: Raise, export: Option<Sender<Shown>>) -> Self {
         let taken = Arc::new(Taken::new());
         Self {
             taken,
@@ -170,7 +151,6 @@ impl Bypass {
             doorbell: None,
             counter_offset: 0,
             running: None,
-            surfaces,
             export,
             epoch: 0,
         }
@@ -207,7 +187,6 @@ impl Bypass {
                 raise,
                 self.counter_offset,
                 self.epoch,
-                self.surfaces.as_ref().map(surface::Surfaces::callback),
                 self.export.clone(),
                 Arc::clone(&self.taken),
             )

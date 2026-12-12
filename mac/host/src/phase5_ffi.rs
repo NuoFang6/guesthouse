@@ -113,7 +113,7 @@ pub unsafe extern "C" fn guesthouse_machine_set_security(
     })
 }
 
-/// Returns host memory/CPU and per-VM memory & guarded graphics telemetry JSON.
+/// Returns host memory/CPU and per-VM memory and graphics process telemetry JSON.
 #[unsafe(no_mangle)]
 pub extern "C" fn guesthouse_telemetry() -> *mut c_char {
     into_c_string(match folder() {

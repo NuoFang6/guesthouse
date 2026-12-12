@@ -50,7 +50,6 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     writeln!(out, "Kind:            {}", machine.kind)?;
     writeln!(out, "Cores:           {}", machine.cores)?;
     writeln!(out, "RAM:             {} MiB", machine.memory_mb)?;
-    writeln!(out, "Graphics:        {}", machine.graphics)?;
     writeln!(out, "Network mode:    {}", machine.network.mode.name())?;
     if let Some(mac) = &machine.network.mac {
         writeln!(out, "MAC:             {mac}")?;
@@ -289,7 +288,6 @@ pub fn new_machine(
         disk,
         firmware_code: code,
         firmware_vars: vars,
-        option_rom: opts.rom.as_deref().map(PathBuf::from),
         disk_folder: opts.disk_folder.as_deref().map(PathBuf::from),
         host_memory_mb,
         host_cores,

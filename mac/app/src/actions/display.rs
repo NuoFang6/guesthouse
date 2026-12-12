@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Display & Viewer action handlers writing `ScreenPrefs`, `guest_graphics`, and `driver_update`.
+//! Display & Viewer action handlers writing `ScreenPrefs` and `driver_update`.
 
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use guesthouse_core::driver_update;
 use guesthouse_core::install::{fetch::CurlTransport, stick};
-use guesthouse_core::{create, guest_graphics, store};
+use guesthouse_core::store;
 use guesthouse_ui::areas::display::{DisplayAction, DisplayChoice, DisplayField, DisplaySwitch};
 
 use crate::app::App;
@@ -65,7 +65,7 @@ pub fn act(app: &mut App, action: DisplayAction) {
             }
         }
         DisplayAction::Toggle(sw) => toggle(app, &id, sw),
-        DisplayAction::Choose(choice, idx) => choose(app, &id, entry.is_busy(), choice, idx),
+        DisplayAction::Choose(choice, idx) => choose(app, choice, idx),
         DisplayAction::InstallDriver => {
             let Some(info) = app.driver_cache.get(&id) else { return };
             let Some(action) = info.action else { return };
@@ -130,32 +130,13 @@ fn toggle(app: &mut App, id: &str, sw: DisplaySwitch) {
     Prefs::set_machine_screen(app.shell.as_ref(), app.custom_support_dir, id, &sp);
 }
 
-fn choose(app: &mut App, id: &str, busy: bool, choice: DisplayChoice, idx: usize) {
-    match choice {
-        DisplayChoice::FullscreenMonitor => {
-            let mut names = vec![String::new()];
-            names.extend(app.shell.screen_names());
-            if let Some(name) = names.get(idx) {
-                app.prefs.fullscreen_monitor = name.clone();
-                app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-            }
+fn choose(app: &mut App, choice: DisplayChoice, idx: usize) {
+    if choice == DisplayChoice::FullscreenMonitor {
+        let mut names = vec![String::new()];
+        names.extend(app.shell.screen_names());
+        if let Some(name) = names.get(idx) {
+            app.prefs.fullscreen_monitor = name.clone();
+            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
         }
-        DisplayChoice::GraphicsMode if !busy => {
-            let mode = if idx == 1 { "qemu" } else { "guarded" };
-            let machines_dir = app.machines_dir();
-            match create::set_graphics(&machines_dir, id, mode) {
-                Ok(()) => app.reload_machines(),
-                Err(e) => app.set_toast(e, true),
-            }
-        }
-        DisplayChoice::LinuxGpuWay if !busy => {
-            let way = if idx == 1 { "kosm" } else { "pvg" };
-            let machines_dir = app.machines_dir();
-            match guest_graphics::set(&machines_dir, id, way) {
-                Ok(()) => app.reload_machines(),
-                Err(e) => app.set_toast(e, true),
-            }
-        }
-        _ => {}
     }
 }

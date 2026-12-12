@@ -14,7 +14,7 @@ use crate::model::{AppModel, UiAction};
 pub struct DialogsArea {
     /// The Settings sheet's rows the GTK app's Preferences have and the sheet doesn't.
     pub preferences: Option<PreferencesVm>,
-    /// Mac-specific Settings rows (menu bar, quit behavior, notifications, QEMU/PVG/CLI paths).
+    /// Mac-specific Settings rows (menu bar, quit behavior, notifications, QEMU and CLI paths).
     pub mac_settings: Option<MacSettingsVm>,
     /// The more menu holds the host's main menu in place of its own Settings and Send Report.
     pub menu: bool,
@@ -38,8 +38,6 @@ pub struct MacSettingsVm {
     pub machines_folder: String,
     pub qemu_path: String,
     pub qemu_status: String,
-    pub pvg_qemu_status: String,
-    pub pvg_host_status: String,
     pub agent_route: String,
     pub guesthouse_vm_path: Option<String>,
 }

@@ -4,6 +4,8 @@
 //! the machine starts.
 #![cfg(target_os = "macos")]
 
+mod support;
+
 use guesthouse_core::agent::{Agent, Config};
 use guesthouse_core::protocol::Response;
 use guesthouse_core::snapshots;
@@ -37,7 +39,7 @@ impl Support {
             fs::write(folder.join(file), text).unwrap();
         }
         let json = r#"{"name": "win", "kind": "windows", "cores": 2, "memory_mb": 512, "disk": "disk.img",
-            "firmware_code": "code.fd", "firmware_vars": "vars.fd", "graphics": "qemu"}"#;
+            "firmware_code": "code.fd", "firmware_vars": "vars.fd"}"#;
         fs::write(folder.join("machine.json"), json).unwrap();
         Support(path)
     }
@@ -55,7 +57,7 @@ impl Support {
             machines: self.machines(),
             qemu: Some(PathBuf::from(FAKE_QEMU)),
             rmhost: None,
-            pvg_host: None,
+            pvg_host: Some(support::graphics_process(&self.0)),
             share: None,
             vdec: None,
             install: Default::default(),

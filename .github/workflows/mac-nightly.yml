@@ -103,7 +103,7 @@ jobs:
       - name: Build rmhost
         run: sh mac/rmhost/build.sh --helpers target/mac-helpers
       - name: Build the framebuffer ROM
-        run: sh mac/pvgfb/build.sh --helpers target/mac-helpers
+        run: sh mac/kosmfb/build.sh --helpers target/mac-helpers
       - name: Build guesthouse-vdec
         run: sh mac/vdec/build.sh target/mac-helpers
       - name: Pack the helpers

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The guarded path with stand-ins: `fake_pvg_host` for the graphics process and `fake_qemu`,
+//! The graphics process with stand-ins: `fake_pvg_host` for the graphics process and `fake_qemu`,
 //! which connects to its socket as QEMU's `pvg-fwd` does. Covers the start order, a graphics
 //! process that ends before its socket or while the machine runs, with a keeper and without, one
 //! that outstays its QEMU,
 //! a new agent finding both again, and a program that is refused before anything starts.
 #![cfg(target_os = "macos")]
+
+mod support;
 
 use guesthouse_core::agent::{Agent, Config};
 use guesthouse_core::process;
@@ -17,7 +19,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const FAKE_QEMU: &str = env!("CARGO_BIN_EXE_fake_qemu");
-const FAKE_PVG_HOST: &str = env!("CARGO_BIN_EXE_fake_pvg_host");
 const WAIT: Duration = Duration::from_secs(15);
 
 struct Support(PathBuf);
@@ -41,7 +42,7 @@ impl Support {
         Support(path)
     }
 
-    /// A machine that says nothing about graphics, so it is on the guarded path.
+    /// A Windows machine.
     fn machine(&self, id: &str) {
         let folder = self.0.join("Machines").join(id);
         fs::create_dir_all(&folder).unwrap();
@@ -60,7 +61,7 @@ impl Support {
             machines: self.0.join("Machines"),
             qemu: Some(PathBuf::from(FAKE_QEMU)),
             rmhost: None,
-            pvg_host: Some(PathBuf::from(FAKE_PVG_HOST)),
+            pvg_host: Some(self.graphics_process()),
             share: None,
             vdec: None,
             install: Default::default(),
@@ -69,6 +70,10 @@ impl Support {
             second_press_after: Duration::from_millis(300),
             start_timeout: Duration::from_secs(10),
         })
+    }
+
+    fn graphics_process(&self) -> PathBuf {
+        support::graphics_process(&self.0)
     }
 
     /// Turns sharing on in the machine's file by hand, the way a person editing it would: no
@@ -143,11 +148,11 @@ fn the_graphics_process_starts_first_and_both_end_when_the_machine_does() {
     let host_args = fs::read_to_string(run.join("fake-pvg-host.args")).unwrap();
     assert!(host_args.contains(&format!("--socket\n{}", run.join("host.sock").display())));
     assert!(host_args.contains("--frames\nguesthouse.win\n--modes\n"));
-    assert!(!host_args.contains("--window"));
+    assert!(!host_args.contains("--window") && !host_args.contains("--kosm-only"));
     let qemu_args = fs::read_to_string(run.join("fake-qemu.args")).unwrap();
     assert!(qemu_args.contains("virt,memory-backend=ram"));
-    assert!(qemu_args.contains(&format!("pvg-fwd,id=pvg,socket={}", run.join("host.sock").display())));
-    assert!(!qemu_args.contains("apple-gfx"));
+    let device = format!("pvg-fwd,id=pvg,socket={},kosm-only=on\n", run.join("host.sock").display());
+    assert!(qemu_args.contains(&device), "{qemu_args}");
     let (host, qemu) = (pid_of(&run, "host.pid"), pid_of(&run, "machine.pid"));
     assert!(host.started <= qemu.started || host.pid != qemu.pid);
 
@@ -190,7 +195,8 @@ fn a_graphics_process_that_left_a_keeper_is_followed_by_another_and_the_machine_
     let (host, qemu) = (pid_of(&run, "host.pid"), pid_of(&run, "machine.pid"));
     assert!(!gone(&host) && !gone(&qemu));
     let started = fs::read_to_string(run.join("host.args")).unwrap();
-    assert!(started.starts_with(FAKE_PVG_HOST) && !started.contains("--resume"), "{started}");
+    let program = support.graphics_process().display().to_string();
+    assert!(started.starts_with(&program) && !started.contains("--resume"), "{started}");
 
     assert!(op(&agent, "shutdown", "hostkeep").ok);
     wait_state(&agent, "hostkeep", "off");
@@ -271,8 +277,12 @@ fn programs_that_cannot_do_the_job_are_refused_before_anything_starts() {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
     };
-    let old_host = script("old-host", r#"echo "pvg-host: usage: x --socket P [--window]" >&2; exit 1"#);
-    let plain_qemu = script("plain-qemu", r#"echo 'name "apple-gfx-pci"'"#);
+    let plain_qemu = script("plain-qemu", r#"echo 'name "virtio-gpu-pci"'"#);
+    let older_qemu = script("older-qemu", r#"echo 'name "pvg-fwd"'"#);
+    let host = support.graphics_process();
+    let lone = support.0.join("lone");
+    fs::create_dir_all(&lone).unwrap();
+    std::os::unix::fs::symlink(&host, lone.join("guesthouse-pvg-host")).unwrap();
     let agent = support.agent();
     let start = |qemu: &Path, host: &Path| {
         request(
@@ -284,16 +294,18 @@ fn programs_that_cannot_do_the_job_are_refused_before_anything_starts() {
             ),
         )
     };
-    let refused = start(Path::new(FAKE_QEMU), &old_host);
-    assert!(!refused.ok);
-    assert!(refused.error.unwrap().contains("cannot publish the screen"));
-    let refused = start(&plain_qemu, Path::new(FAKE_PVG_HOST));
+    let refused = start(&plain_qemu, &host);
     assert!(!refused.ok);
     assert!(refused.error.unwrap().contains("pvg-fwd"));
+    // A QEMU whose pvg-fwd cannot make Kosmodrom's device, and a graphics process without it.
+    let refused = start(&older_qemu, &host);
+    assert!(refused.error.unwrap().contains("kosm-only"));
+    let refused = start(Path::new(FAKE_QEMU), &lone.join("guesthouse-pvg-host"));
+    assert!(refused.error.unwrap().contains("libkosm_host.dylib"));
     assert_eq!(state_of(&agent, "win").state, "failed");
     assert!(!support.run("win").join("host.pid").exists());
     // Naming the right ones starts it.
-    let started = start(Path::new(FAKE_QEMU), Path::new(FAKE_PVG_HOST));
+    let started = start(Path::new(FAKE_QEMU), &host);
     assert!(started.ok, "{:?}", started.error);
     wait_state(&agent, "win", "running");
     assert!(op(&agent, "force_off", "win").ok);
@@ -370,7 +382,7 @@ fn a_new_agent_that_finds_a_machine_running_with_sharing_on_shares_it() {
         machines: support.0.join("Machines"),
         qemu: Some(PathBuf::from(FAKE_QEMU)),
         rmhost: Some(rmhost),
-        pvg_host: Some(PathBuf::from(FAKE_PVG_HOST)),
+        pvg_host: Some(support.graphics_process()),
         share: None,
         vdec: None,
         install: Default::default(),

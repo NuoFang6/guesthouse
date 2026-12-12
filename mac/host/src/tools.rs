@@ -24,9 +24,9 @@ use std::path::{Path, PathBuf};
 pub enum Tool {
     Qemu,
     Rmhost,
-    /// The graphics process of the guarded path.
+    /// The graphics process, which runs each machine's graphics device.
     PvgHost,
-    /// A QEMU that has the `pvg-fwd` device, for the guarded path.
+    /// A QEMU that has the `pvg-fwd` device, which forwards to the graphics process.
     PvgQemu,
     /// The stdin/stdout WebDAV server for Windows shared folders.
     Share,
@@ -40,8 +40,8 @@ impl Tool {
         match self {
             Tool::Qemu => "QEMU, the program that runs the machines",
             Tool::Rmhost => "rmhost, the program that shares a machine's screen with other devices",
-            Tool::PvgHost => "guesthouse-pvg-host, the protected graphics process",
-            Tool::PvgQemu => "a QEMU with the protected graphics device (pvg-fwd)",
+            Tool::PvgHost => "guesthouse-pvg-host, the graphics process",
+            Tool::PvgQemu => "a QEMU with the graphics device's forwarding (pvg-fwd)",
             Tool::Share => "guesthouse-share, the program that shares a folder with a Windows machine",
             Tool::Vdec => "guesthouse-vdec, the hardware video decode helper for Windows machines",
         }
@@ -254,9 +254,9 @@ pub fn locate(tool: Tool, places: &Places) -> Result<Found, String> {
     Err(format!("{prefix}Guesthouse cannot find {}.{choose}", tool.described()))
 }
 
-/// `locate`, and then a look at what the program found can do: a graphics process that cannot
-/// publish frames, or a QEMU with no `pvg-fwd`, is refused with a sentence that says so, since
-/// starting with it would give a machine with no screen or a message nobody can act on.
+/// `locate`, and then a look at what the program found can do: a QEMU with no `pvg-fwd` is
+/// refused with a sentence that says so, since starting with it would give a message nobody can
+/// act on.
 pub fn locate_checked(tool: Tool, places: &Places) -> Result<Found, String> {
     let found = locate(tool, places)?;
     check(tool, &found.path)?;
@@ -265,13 +265,10 @@ pub fn locate_checked(tool: Tool, places: &Places) -> Result<Found, String> {
 
 /// What a program found for `tool` has to be able to do, or the sentence saying it cannot.
 pub fn check(tool: Tool, program: &Path) -> Result<(), String> {
-    let path = program.display();
     match tool {
-        Tool::PvgHost if !crate::probe::pvg_host_publishes_frames(program) => Err(format!(
-            "The graphics process at {path} is an older build that cannot publish the screen (it has no --frames). Build the newer one."
-        )),
         Tool::PvgQemu if !crate::probe::qemu_has_device(program, "pvg-fwd") => Err(format!(
-            "The QEMU at {path} has no protected graphics device (pvg-fwd). Choose one that has it in Settings, or use QEMU's own device in the machine's Hardware tab."
+            "The QEMU at {} cannot forward to the graphics process (it has no pvg-fwd). Choose one that has it in Settings.",
+            program.display()
         )),
         _ => Ok(()),
     }

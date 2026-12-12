@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The guest's memory, from the files QEMU hands over. With `pvg-sys`'s own, this is where the
+//! The guest's memory, from the files QEMU hands over. With `guest_memory`, this is where the
 //! process's `unsafe` is.
 //!
 //! QEMU's RAM is a shared memory object that QEMU made and nobody can open by name. Its forwarding
 //! device sends the file of each range over the socket, and each is mapped here, shared, so that
 //! this process and the guest see the same pages.
 
+use crate::guest_memory::{GuestMemory, PAGE_BYTES, Range};
 use crate::wire::MESSAGE_BYTES;
-use guesthouse_pvg_sys::profile::PAGE_BYTES;
-use guesthouse_pvg_sys::{GuestMemory, Range};
 use std::io::{self, Read};
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

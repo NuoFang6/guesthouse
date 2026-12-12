@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Sharing a machine's screen with another device, with no virtual machine: `fake_qemu` stands in
-//! for QEMU, `testsource` publishes a moving picture under the name the device would, the agent
+//! Sharing a machine's screen with another device, with no virtual machine: `fake_qemu` and
+//! `fake_pvg_host` stand in for QEMU and the graphics process, `testsource` publishes a moving picture under the name the device would, the agent
 //! starts the real `rmhost serve` against it, and `viewcheck` (a viewer with no screen) connects
 //! over 127.0.0.1 and counts frames.
 //!
@@ -8,6 +8,8 @@
 //! variable GUESTHOUSE_RMHOST, or the lab's build); without them the test says so and passes.
 //! The publisher and rmhost must run in one login session, as they do here.
 #![cfg(target_os = "macos")]
+
+mod support;
 
 use guesthouse_core::agent::{Agent, Config};
 use guesthouse_core::create::{self, NewMachine};
@@ -160,14 +162,11 @@ fn the_agent_shares_a_machine_with_a_viewer_and_stops_when_told() {
         disk: file("d.img"),
         firmware_code: file("c.fd"),
         firmware_vars: file("v.fd"),
-        option_rom: None,
         disk_folder: None,
         host_memory_mb: 16384,
         host_cores: 8,
     };
     assert_eq!(create::create(&machines, &new).unwrap(), "sh");
-    // This test is about sharing, not about where the device lives.
-    create::set_graphics(&machines, "sh", "qemu").unwrap();
     let port = remote::set_enabled(&machines, "sh", true).unwrap().unwrap();
 
     // The device's frames, under the name the machine's command line gives them.
@@ -185,7 +184,7 @@ fn the_agent_shares_a_machine_with_a_viewer_and_stops_when_told() {
         machines: machines.clone(),
         qemu: Some(PathBuf::from(FAKE_QEMU)),
         rmhost: None,
-        pvg_host: None,
+        pvg_host: Some(support::graphics_process(&root)),
         share: None,
         vdec: None,
         install: Default::default(),

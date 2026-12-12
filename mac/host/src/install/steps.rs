@@ -175,12 +175,6 @@ pub fn firmware_dirs_of(qemu: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// The graphics device's option ROM (`pvgfb.rom`), from the first of QEMU's data folders that has
-/// one (`firmware_dirs_of`).
-pub fn find_option_rom(dirs: &[PathBuf]) -> Option<PathBuf> {
-    linux::find_option_rom(dirs)
-}
-
 /// QEMU's firmware for ARM: the code and the empty variables, from the first folder that has them.
 pub fn find_firmware(dirs: &[PathBuf]) -> Result<(Vec<u8>, Vec<u8>), StepError> {
     for dir in dirs {
@@ -348,17 +342,6 @@ impl RealSteps<'_> {
                 .and_then(|()| fs::write(folder.join("vars.fd"), vars))
                 .map_err(|e| StepError::new(format!("Cannot write the firmware: {e}")))?;
         }
-        // The graphics device's ROM gives the firmware and the installer a picture, for either
-        // guest: a Windows machine has none until its driver runs, and with no picture there is
-        // nothing to show at the boot prompt or Setup's pages. Without a ROM the guest is still
-        // installed, and shows nothing until its driver runs.
-        if !folder.join(linux::OPTION_ROM).exists()
-            && let Some(rom) = linux::find_option_rom(&self.setup.firmware_dirs)
-        {
-            fs::copy(&rom, folder.join(linux::OPTION_ROM))
-                .map_err(|e| StepError::new(format!("Cannot copy the option ROM: {e}")))?;
-            set_keys(&folder, &[("option_rom", Some(linux::OPTION_ROM))])?;
-        }
         Ok(Ended::Done)
     }
 
@@ -420,8 +403,6 @@ impl RealSteps<'_> {
                         )
                     })?;
                 let mut files = driver::package_files(&dir).map_err(|m| StepError::coded("no_driver", m))?;
-                // The setup always carries the display helper, which the standalone device needs.
-                let standalone = true;
                 for virtio in virtio_win::DRIVERS {
                     files.extend(virtio.kept_files(&self.setup.downloads).unwrap_or_default());
                 }
@@ -475,13 +456,7 @@ impl RealSteps<'_> {
                     let _ = fs::remove_file(written);
                 }
                 made.map_err(|m| StepError::coded("stick", m))?;
-                set_keys(
-                    &folder,
-                    &[
-                        ("stick", Some("stick.img")),
-                        ("default_graphics_device", standalone.then_some(crate::guest_graphics::KOSM)),
-                    ],
-                )?;
+                set_keys(&folder, &[("stick", Some("stick.img"))])?;
                 "GPUPV_SETUP"
             }
             Guest::Ubuntu => {
@@ -691,7 +666,7 @@ impl RealSteps<'_> {
         match self.setup.guest {
             Guest::Windows => {
                 if info.status_of(Step::InstallDriver) == StepStatus::Skipped {
-                    set_keys(&folder, &[("stick", None), ("default_graphics_device", None)])?;
+                    set_keys(&folder, &[("stick", None)])?;
                     let _ = fs::remove_file(folder.join("stick.img"));
                     return Ok(Ended::Done);
                 }
@@ -724,8 +699,8 @@ impl RealSteps<'_> {
                 }
             }
             Guest::Ubuntu | Guest::Debian | Guest::Fedora => {
-                set_keys(&folder, &[("stick", None)])?;
                 let with_driver = info.status_of(Step::InstallDriver) == StepStatus::Done;
+                set_keys(&folder, &[("stick", None)])?;
                 self.linux_first_start(with_driver, progress)
             }
         }

@@ -24,7 +24,7 @@ Each crate sits in the top-level folder of whoever builds it:
 shared/    the crates every host builds on (settings, report, remote-view, control, jail, ...)
 linux/     the Linux host: the app, app-core, the daemon and its GPU stack
 windows/   the Windows host: app, service, host, hcs, screen and setup (the installer), with the installer's files
-mac/       the Mac host: the GPUI app, host (its Rust core), pvg-host and pvg-sys
+mac/       the Mac host: the GPUI app, host (its Rust core), pvg-host (the graphics process)
 guest/     what runs in a guest: windows/ and linux/ (the files that go into one), drivers/, android/,
            and the crates share, p9, nvapi-shim and scripts
 ```

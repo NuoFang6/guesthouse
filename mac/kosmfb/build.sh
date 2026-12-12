@@ -1,11 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 #
-# Builds pvgfb.efi and wraps it in a PCI option ROM, pvgfb.rom.
+# Builds kosmfb.efi and wraps it in a PCI option ROM, kosmfb.rom, for Kosmodrom's device.
 #
-#   sh mac/pvgfb/build.sh [--out FOLDER] [--helpers FOLDER]
+#   sh mac/kosmfb/build.sh [--out FOLDER] [--helpers FOLDER]
 #
-#   --out FOLDER      where pvgfb.efi and pvgfb.rom go (default mac/build/pvgfb)
+#   --out FOLDER      where kosmfb.efi and kosmfb.rom go (default mac/build/kosmfb)
 #   --helpers FOLDER  also copy the ROM to FOLDER/Resources/qemu, where mac/nightly.sh --helpers
 #                     takes it into the app, beside QEMU's firmware
 #
@@ -13,7 +13,7 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-out=$here/../build/pvgfb
+out=$here/../build/kosmfb
 helpers=
 while [ $# -gt 0 ]; do
     case $1 in
@@ -40,32 +40,14 @@ for file in driver device gop name lib; do
 	clang $cflags -c "$here/$file.c" -o "$out/$file.o"
 	objects="$objects $out/$file.o"
 done
-
 # shellcheck disable=SC2086
 "$lld_link" /nologo /machine:arm64 /subsystem:efi_boot_service_driver \
-	/entry:PvgfbEntry /nodefaultlib /out:"$out/pvgfb.efi" $objects
-
-python3 "$here/mkrom.py" "$out/pvgfb.efi" "$out/pvgfb.rom"
-echo "built $out/pvgfb.efi and $out/pvgfb.rom"
-
-# The same driver for the device that has Kosmodrom's part alone (QEMU's pvg-fwd with
-# kosm-only=on): another identity, and the early framebuffer's registers in page 1 of its BAR 4.
-kosm="-DPVG_VENDOR_ID=0x1af4 -DPVG_DEVICE_ID=0x10f1 -DPVG_REGISTER_BAR=4 -DPVG_REG_FB_BASE=0x4100"
-objects=
-for file in driver device gop name lib; do
-	# shellcheck disable=SC2086
-	clang $cflags $kosm -c "$here/$file.c" -o "$out/kosm-$file.o"
-	objects="$objects $out/kosm-$file.o"
-done
-# shellcheck disable=SC2086
-"$lld_link" /nologo /machine:arm64 /subsystem:efi_boot_service_driver \
-	/entry:PvgfbEntry /nodefaultlib /out:"$out/kosmfb.efi" $objects
+	/entry:KosmfbEntry /nodefaultlib /out:"$out/kosmfb.efi" $objects
 python3 "$here/mkrom.py" "$out/kosmfb.efi" "$out/kosmfb.rom" 1af4:10f1
 echo "built $out/kosmfb.efi and $out/kosmfb.rom"
 
 if [ -n "$helpers" ]; then
     mkdir -p "$helpers/Resources/qemu"
-    cp "$out/pvgfb.rom" "$helpers/Resources/qemu/pvgfb.rom"
     cp "$out/kosmfb.rom" "$helpers/Resources/qemu/kosmfb.rom"
-    echo "put pvgfb.rom and kosmfb.rom in $helpers/Resources/qemu"
+    echo "put kosmfb.rom in $helpers/Resources/qemu"
 fi

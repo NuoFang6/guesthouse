@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The guarded path: the graphics device runs in `guesthouse-pvg-host`, a process of its own,
+//! The graphics process: the graphics device runs in `guesthouse-pvg-host`, a process of its own,
 //! and QEMU forwards to it. The agent starts it first, waits for its socket, then starts QEMU;
 //! the two live and die together.
 //!
 //! - pvg-host leaves by itself when QEMU goes. The agent gives it `HOST_EXIT_WAIT` and then
 //!   ends it, so a graphics process is never left behind a machine that is off.
-//! - If pvg-host dies first and left a keeper (a machine whose device has Kosmodrom alone:
-//!   pvg-host's `keep` holds QEMU's connection in a child of its own, at `host.keep`), another
+//! - If pvg-host dies first and left a keeper (pvg-host's `keep` holds QEMU's connection in a
+//!   child of its own, at `host.keep`), another
 //!   pvg-host is started with `--resume` in its place and the machine runs on: QEMU notices
 //!   nothing, and the guest's kernel driver takes the new process up. At most `RESTARTS_MOST`
 //!   times in `RESTART_WINDOW`.
@@ -46,9 +46,9 @@ const HOST_TERM_WAIT: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(50);
 
 impl Agent {
-    /// Checks the programs a guarded start needs: a QEMU with `pvg-fwd` and a graphics process
-    /// that publishes frames. Returns the graphics process's path.
-    pub(super) fn check_guarded(&self, qemu: &Path, pvg_host: Option<&str>) -> Result<PathBuf, String> {
+    /// Checks the programs a start needs: a QEMU with `pvg-fwd` and the graphics process. Returns
+    /// the graphics process's path.
+    pub(super) fn check_graphics(&self, qemu: &Path, pvg_host: Option<&str>) -> Result<PathBuf, String> {
         let host = match pvg_host.filter(|path| !path.is_empty()) {
             Some(path) => PathBuf::from(path),
             None => self
@@ -62,45 +62,22 @@ impl Agent {
             return Err(format!("The graphics process is not at {}", host.display()));
         }
         tools::check(Tool::PvgQemu, qemu)?;
-        tools::check(Tool::PvgHost, &host)?;
         Ok(host)
     }
 
-    /// A device with Kosmodrom's part alone needs a QEMU and a graphics process that can make it.
-    /// Where they cannot, a machine whose file asks for the device by hand is refused, and one that
-    /// was moved to it for its guest's driver (`graphics_device`) starts on Apple's device, as
-    /// before. The device's option ROM is the machine's own or the one beside QEMU's firmware.
-    pub(super) fn settle_kosm_device(
-        &self,
-        id: &str,
-        launch: &mut Launch,
-        qemu: &Path,
-        host: &Path,
-    ) -> Result<(), String> {
+    /// Kosmodrom's device needs a QEMU and a graphics process that can make it; without them the
+    /// start fails. Its option ROM is the machine's own or the one beside QEMU's firmware; with
+    /// neither the machine starts with no firmware picture.
+    pub(super) fn settle_kosm(&self, launch: &mut Launch, qemu: &Path, host: &Path) -> Result<(), String> {
         let qemu_knows = crate::probe::qemu_has_kosm_only(qemu);
-        if let Some(why) = crate::graphics_device::cannot_start(qemu_knows, host) {
-            if launch.graphics_device.is_some() {
-                return Err(format!("The machine's graphics_device is kosm, but {why}."));
-            }
-            eprintln!("guesthouse-agent: {id}: started on Apple's graphics device: {why}");
-            launch.kosm_device = false;
-            return Ok(());
+        if let Some(why) = launch::kosm_cannot_start(qemu_knows, host) {
+            return Err(format!("Kosmodrom's graphics device cannot start: {why}."));
         }
         if launch.kosm_rom.is_none() {
             let mut dirs = crate::install::steps::firmware_dirs_of(qemu);
             dirs.extend(self.shared.config.install.firmware_dir.clone());
             launch.kosm_rom =
                 dirs.iter().map(|dir| dir.join(launch::KOSM_ROM_FILE)).find(|rom| rom.is_file());
-        }
-        if launch.kind == launch::WINDOWS && launch.kosm_rom.is_none() {
-            if launch.graphics_device.is_none() {
-                launch.kosm_device = false;
-                return Ok(());
-            }
-            return Err(format!(
-                "Windows needs {} for the firmware framebuffer on Kosmodrom's device.",
-                launch::KOSM_ROM_FILE
-            ));
         }
         Ok(())
     }

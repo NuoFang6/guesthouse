@@ -10,11 +10,10 @@
 //! snapshot can be taken; and the screen's last size is the window's, not the guest's. A machine here
 //! has one disk, so there are no others to keep.
 //!
-//! One thing more goes with a Linux machine's disk: the driver version its guest last reported. The
-//! machine's graphics device is chosen by it (`graphics_device`), and a disk from before a driver
-//! went in has the older driver, whose module may not know the device. A snapshot keeps the version
-//! beside its clones and going back puts it back; one taken before this kept none, and going back to
-//! it leaves the version unknown, which keeps the machine on the device every module knows.
+//! One thing more goes with a Linux machine's disk: the driver version its guest last reported, since
+//! a disk from before a driver went in has the older driver. A snapshot keeps the version beside its
+//! clones and going back puts it back; one taken before this kept none, and going back to it leaves
+//! the version unknown.
 //!
 //! Going back clones the snapshot's files beside the machine's, writes in the index that it is going
 //! back, renames them over the machine's and clears the mark. A crash before the mark leaves the

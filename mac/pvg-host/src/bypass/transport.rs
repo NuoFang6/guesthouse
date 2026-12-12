@@ -41,18 +41,7 @@ fn word64(message: &[u8; MESSAGE_BYTES], at: usize) -> u64 {
     u64::from_le_bytes(message[at..at + 8].try_into().expect("eight bytes"))
 }
 
-/// READY, with the Kosmodrom bit when this process takes it.
-pub fn ready(device_bytes: u64, mapper_bytes: u64, kosm: bool) -> [u8; MESSAGE_BYTES] {
-    let mut bytes = [0; MESSAGE_BYTES];
-    bytes[0..4].copy_from_slice(&READY.to_le_bytes());
-    bytes[8..16].copy_from_slice(&device_bytes.to_le_bytes());
-    bytes[16..24].copy_from_slice(&mapper_bytes.to_le_bytes());
-    bytes[24..32].copy_from_slice(&(if kosm { READY_KOSM } else { 0 }).to_le_bytes());
-    bytes
-}
-
-/// READY of a process that has no device of Apple's and serves Kosmodrom alone: no register
-/// bytes, and in their place the size of the picture the firmware may show (0 by 0 for none).
+/// READY: no register bytes, and in their place the size of the picture the firmware may show (0 by 0 for none).
 pub fn ready_alone(width: u32, height: u32) -> [u8; MESSAGE_BYTES] {
     let mut bytes = [0; MESSAGE_BYTES];
     bytes[0..4].copy_from_slice(&READY.to_le_bytes());
@@ -123,7 +112,6 @@ mod tests {
             })
         );
         assert!(!is_doorbell(&message));
-        assert_eq!(word64(&ready(1, 2, true), 24), 1);
         let alone = ready_alone(1280, 800);
         assert_eq!((word64(&alone, 8), word64(&alone, 16), word64(&alone, 24)), (800 << 32 | 1280, 0, 3));
         message[0..4].copy_from_slice(&EARLY_FB.to_le_bytes());
@@ -132,6 +120,5 @@ mod tests {
         assert_eq!(early_fb(&message), Some(Some(shown)));
         message[8..16].copy_from_slice(&0u64.to_le_bytes());
         assert_eq!(early_fb(&message), Some(None));
-        assert_eq!(word64(&ready(1, 2, false), 24), 0);
     }
 }

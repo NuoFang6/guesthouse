@@ -1521,14 +1521,13 @@ main_macos() {
     say ""
     say "Guesthouse macOS Nightly plan:"
     say "  Version:  $mac_version ($mac_date, commit $mac_commit)"
-    [ -z "$mac_min_os" ] || say "  macOS:    $mac_min_os or compatible guarded build"
+    [ -z "$mac_min_os" ] || say "  macOS:    $mac_min_os or later"
     say "  Archive:  $mac_file (SHA-256 verified)"
     say "  Target:   $dest"
     if [ -n "$installed_ver" ]; then
         say "  Replace:  existing $installed_ver"
     fi
-    say "  Note:     Apple silicon preview using undeclared ParavirtualizedGraphics APIs;"
-    say "            macOS OS updates may break it. Guest driver packages aren't bundled yet."
+    say "  Note:     Apple silicon preview. Guest driver packages aren't bundled yet."
 
     if [ "$DRY_RUN" = yes ]; then
         say ""

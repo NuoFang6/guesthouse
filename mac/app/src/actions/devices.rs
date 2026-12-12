@@ -140,14 +140,9 @@ pub fn act(app: &mut App, action: DevicesAction) {
             app.shell.show_in_finder(&entry.machine.folder);
         }
         DevicesAction::StartOver if off => {
-            let use_pvg = entry.machine.graphics != "qemu";
-            let qemu = if use_pvg {
-                app.resolved_tool(guesthouse_core::tools::Tool::PvgQemu).or_else(|| app.resolved_qemu())
-            } else {
-                app.resolved_qemu()
-            };
-            let pvg_host =
-                use_pvg.then(|| app.resolved_tool(guesthouse_core::tools::Tool::PvgHost)).flatten();
+            let qemu =
+                app.resolved_tool(guesthouse_core::tools::Tool::PvgQemu).or_else(|| app.resolved_qemu());
+            let pvg_host = app.resolved_tool(guesthouse_core::tools::Tool::PvgHost);
             app.agent.send(Op::StartOver {
                 machine: id,
                 guest: Some(entry.machine.kind.clone()),

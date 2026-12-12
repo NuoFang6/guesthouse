@@ -3,7 +3,7 @@
 //! `machine.json` with the machine's settings. The store lists what is there and works out what
 //! starting a machine needs from it.
 
-use crate::launch::{DEFAULT_MODES, DEFAULT_SCALE, Graphics, InstallerBoot, Launch};
+use crate::launch::{DEFAULT_MODES, DEFAULT_SCALE, InstallerBoot, Launch};
 use guesthouse_state_core::common::State;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -89,8 +89,6 @@ struct Settings {
     #[serde(default)]
     installer_command_line: Option<String>,
     #[serde(default)]
-    option_rom: Option<String>,
-    #[serde(default)]
     modes: Option<Vec<String>>,
     /// Off unless the person turned it on: nothing listens for other devices by default.
     #[serde(default)]
@@ -106,10 +104,6 @@ struct Settings {
     /// Whether the machine starts when Guesthouse opens at login.
     #[serde(default)]
     start_with_pc: bool,
-    /// Where the graphics device lives. A file without the key means the guarded path, which is
-    /// what every machine is meant to use; `qemu` is chosen on purpose.
-    #[serde(default)]
-    graphics: Graphics,
     #[serde(default)]
     remote_port: Option<u16>,
     /// A Linux machine's processors in x86's memory ordering (`launch::ACCEL_TSO`), which FEX's
@@ -117,21 +111,10 @@ struct Settings {
     /// it yet.
     #[serde(default)]
     tso: bool,
-    /// A Linux machine's way to the GPU, `pvg` or `kosm` (`guest_graphics`). Without the key the
-    /// guest is told nothing and keeps its own; a value that is neither stops the start.
-    #[serde(default)]
-    guest_graphics: Option<String>,
     /// A Linux machine gives the memory its guest has free back to the Mac
     /// (`launch::BALLOON_DEVICE`). Off without the key; no window sets it yet.
     #[serde(default)]
     memory_give_back: bool,
-    /// A Windows or Linux machine's explicit graphics device: `pvg`, Apple's device, or `kosm`, Kosmodrom's part
-    /// alone. Windows defaults to the hybrid device. Any other value stops the start.
-    #[serde(default)]
-    graphics_device: Option<String>,
-    /// Device preferred by the Windows installer for the package on its install media.
-    #[serde(default)]
-    default_graphics_device: Option<String>,
     /// Host folder shared with this machine, or absent for none.
     #[serde(default)]
     shared_folder: Option<String>,
@@ -198,15 +181,9 @@ pub struct Machine {
     pub sound: bool,
     /// Whether the machine starts when Guesthouse opens at login (`start_with_pc`, off unless turned on).
     pub start_with_pc: bool,
-    /// `guarded` (the graphics process behind QEMU's pvg-fwd) or `qemu` (QEMU's own device).
-    pub graphics: String,
-    /// A Linux machine's way to the GPU as its file says (`guest_graphics`), if it says one.
-    pub guest_graphics: Option<String>,
     /// Whether a Linux machine gives its guest's free memory back to the Mac (`memory_give_back`):
     /// its start then needs less memory free than its whole size.
     pub memory_give_back: bool,
-    /// A Windows or Linux machine's graphics device as its file says (`graphics_device`), if it says one.
-    pub graphics_device: Option<String>,
     /// The port the screen is shared on, once one has been chosen for this machine.
     pub remote_port: Option<u16>,
     /// Host folder shared with this machine, if set.
@@ -296,12 +273,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         ),
         None => (settings.frames, settings.qmp),
     };
-    // Only a Linux machine has a way to the GPU.
-    let guest_graphics = settings.guest_graphics.filter(|_| settings.kind == crate::launch::LINUX);
     let memory_give_back = settings.kind == crate::launch::LINUX && settings.memory_give_back;
-    let graphics_device = settings
-        .graphics_device
-        .filter(|_| matches!(settings.kind.as_str(), crate::launch::LINUX | crate::launch::WINDOWS));
     let shared_folder = settings.shared_folder.filter(|path| !path.is_empty());
     let share_address = if shared_folder.is_some() && settings.kind == crate::launch::WINDOWS {
         crate::share::existing_share_key(folder).map(|key| guesthouse_share_core::share_address(&key))
@@ -345,10 +317,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         clipboard_shared: settings.clipboard,
         sound: settings.sound,
         start_with_pc: settings.start_with_pc,
-        graphics: settings.graphics.name().to_string(),
-        guest_graphics,
         memory_give_back,
-        graphics_device,
         remote_port: settings.remote_port,
         shared_folder,
         shared_folder_read_only: settings.shared_folder_read_only,
@@ -526,7 +495,6 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
     let run_dir = run_folder(folder.parent()?, id);
     let modes = settings.modes.clone().unwrap_or_else(|| default_modes(folder));
     Some(Launch {
-        graphics: settings.graphics,
         kind: settings.kind.clone(),
         // The app says Sharp or Standard when it starts the machine.
         scale: DEFAULT_SCALE,
@@ -537,25 +505,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         sound_on: settings.sound,
         // Asked for here; the agent leaves it off when its QEMU does not know it.
         tso: settings.kind == crate::launch::LINUX && settings.tso,
-        guest_graphics: settings.guest_graphics.clone().filter(|_| settings.kind == crate::launch::LINUX),
         memory_give_back: settings.kind == crate::launch::LINUX && settings.memory_give_back,
-        // Kept whole, so the start can refuse it where it does not belong.
-        graphics_device: settings.graphics_device.clone(),
-        kosm_device: settings.graphics == Graphics::Guarded
-            && match settings.kind.as_str() {
-                crate::launch::WINDOWS => crate::graphics_device::windows_wanted(
-                    folder,
-                    settings.graphics_device.as_deref(),
-                    settings.default_graphics_device.as_deref(),
-                ),
-                crate::launch::LINUX => crate::graphics_device::wanted_in(
-                    folder,
-                    settings.graphics_device.as_deref(),
-                    settings.guest_graphics.as_deref(),
-                    settings.installer.is_some(),
-                ),
-                _ => false,
-            },
         kosm_rom: Some(folder.join(crate::launch::KOSM_ROM_FILE)).filter(|rom| rom.is_file()),
         host_socket: run_dir.join("host.sock"),
         host_control: run_dir.join("control.sock"),
@@ -568,7 +518,6 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         installer: settings.installer.as_deref().map(|path| resolve(folder, path)),
         answer_disc: settings.answer_disc.as_deref().map(|path| resolve(folder, path)),
         installer_boot: installer_boot(folder, settings),
-        option_rom: settings.option_rom.as_deref().map(|path| resolve(folder, path)),
         modes,
         frame_name: format!("guesthouse.{id}"),
         control_socket: run_dir.join("qmp.sock"),
@@ -823,7 +772,11 @@ mod tests {
         assert_eq!(launch.firmware_code, machines.join("win/code.fd"));
         assert_eq!(launch.firmware_vars, PathBuf::from("/abs/vars.fd"));
         assert_eq!(launch.stick, Some(machines.join("win/stick.img")));
-        assert_eq!(launch.option_rom, Some(machines.join("win/pvgfb.rom")));
+        // An older version's option ROM is not used; Kosmodrom's is, when the folder has it.
+        assert_eq!(launch.kosm_rom, None);
+        fs::write(machines.join("win").join(crate::launch::KOSM_ROM_FILE), b"").unwrap();
+        let launch = list(&machines).unwrap().machines.remove(0).launch.unwrap();
+        assert_eq!(launch.kosm_rom, Some(machines.join("win").join(crate::launch::KOSM_ROM_FILE)));
         assert_eq!(launch.modes, ["1024x768@60"]);
         assert_eq!(launch.control_socket, run.join("qmp.sock"));
         assert_eq!(launch.cores, 4);

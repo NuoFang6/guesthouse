@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, mpsc};
 
 use guesthouse_ui::areas::devices::{DevicesAction, DevicesStepper, DevicesSwitch};
-use guesthouse_ui::areas::display::{DisplayAction, DisplayChoice, DisplaySwitch};
+use guesthouse_ui::areas::display::{DisplayAction, DisplaySwitch};
 use guesthouse_ui::areas::network::{NetworkAction, NetworkField, RemoteViewAction};
 use guesthouse_ui::areas::new_machine::{NewMachineAction, NewMachineField};
 use guesthouse_ui::areas::storage::StorageAction;
@@ -164,7 +164,7 @@ fn display_network_sharing_devices_and_storage_actions_update_model() {
     assert_eq!(tabs.len(), 7);
     assert!(!tabs.contains(&TabId::Apps));
 
-    // Display: toggle MatchWindow + SharpRetina + Fixed Resolution + GraphicsMode
+    // Display: toggle MatchWindow + SharpRetina + Fixed Resolution
     app.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Display)));
     app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::MatchWindow))));
     app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::ChooseScreenSize(1))));
@@ -173,9 +173,6 @@ fn display_network_sharing_devices_and_storage_actions_update_model() {
     assert!(!sp.follows_window);
     assert_eq!(sp.fixed_resolution, "2560x1440");
     assert_eq!(sp.fixed_refresh_hz, 120);
-
-    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Choose(DisplayChoice::GraphicsMode, 1))));
-    assert_eq!(app.current().unwrap().machine.graphics, "qemu");
 
     // Devices & Hardware & Security & Startup
     app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Step(DevicesStepper::Cores, 2))));

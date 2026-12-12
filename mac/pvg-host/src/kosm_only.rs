@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The process's work for a machine whose graphics device has Kosmodrom's part alone
-//! (`--kosm-only`, QEMU's `pvg-fwd` with `kosm-only=on`): no device of Apple's framework is made.
+//! The process's work: Kosmodrom's device for one guest (QEMU's `pvg-fwd` with `kosm-only=on`).
 //!
 //! What a guest of such a machine needs of this process is all Kosmodrom's (Mesa's
 //! `bridge/remote/PROTOCOL.md`, protocol 1.9): its programs' contexts, its surfaces, which the
@@ -10,17 +9,18 @@
 //! the frame export (`--frames`), which is the only way such a machine's picture leaves this
 //! process: there is no window.
 //!
-//! The control socket takes `frame PATH`, `modes ...` and `status`, plus `gpu-busy` for Metal execution time, in the words a process with a
-//! device answers them.
+//! The control socket takes `frame PATH`, `modes ...`, `status`, and `gpu-busy` for Metal's
+//! execution time.
 
 use crate::bypass::{self, Bypass, memory, transport};
+use crate::display::Mode;
 use crate::export::{self, Shown, early};
+use crate::guest_memory::GuestMemory;
 use crate::guest_ram::{self, Shared};
-use crate::host::{Options, bind_private, modes, modes_asked, modes_text, save_pixels, send};
 use crate::keep;
+use crate::process::{Exporter, Options, bind_private, modes, modes_asked, modes_text, save_pixels, send};
 use crate::wire::{self, Answer, MESSAGE_BYTES, Request};
 use guesthouse_basics::capped_line::read_capped_line;
-use guesthouse_pvg_sys::{GuestMemory, Mode};
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -117,7 +117,6 @@ fn greet(options: &Options, to_show: Sender<Shown>, interrupts: &Arc<AtomicU64>)
             raised.fetch_add(1, Ordering::Relaxed);
             let _ = send(&raising, Answer::Interrupt(transport::VECTOR));
         }),
-        None,
         Some(to_show),
     );
     kosm.doorbell(doorbell);
@@ -270,10 +269,9 @@ pub fn run(options: &Options) -> io::Result<()> {
     let interrupts = Arc::new(AtomicU64::new(0));
     let Greeted { mut from_qemu, to_qemu, memory, mut kosm, later, mut feed } =
         greet(options, to_export.clone(), &interrupts)?;
-    eprintln!("pvg-host: no device of Apple's is made: this machine's device has Kosmodrom alone");
-    let (counts, thread) = export::start(publisher, None, to_export.clone(), exported);
+    let (counts, thread) = export::start(publisher, to_export.clone(), exported);
     // Ended and joined when the loop ends, before Kosmodrom goes.
-    let _exporter = crate::host::Exporter::new(to_export.clone(), thread);
+    let _exporter = Exporter::new(to_export.clone(), thread);
     let control_listener = match &options.control {
         Some(path) => Some(bind_private(path)?),
         None => None,

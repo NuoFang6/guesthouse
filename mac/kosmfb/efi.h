@@ -2,11 +2,11 @@
 //
 // The small part of the UEFI interface this driver uses, written from the
 // UEFI specification (2.10). Only the types, GUIDs and protocol layouts that
-// pvgfb needs are here. Table entries the driver never calls are kept as
+// kosmfb needs are here. Table entries the driver never calls are kept as
 // plain pointers so that the offsets of the ones it does call stay right.
 
-#ifndef PVGFB_EFI_H
-#define PVGFB_EFI_H
+#ifndef KOSMFB_EFI_H
+#define KOSMFB_EFI_H
 
 typedef unsigned char UINT8;
 typedef unsigned short UINT16;

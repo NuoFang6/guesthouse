@@ -17,12 +17,12 @@
 //! thread, one encode thread a context queue) until [`Running`] is dropped.
 
 use super::memory;
-use super::surface::RetainFn;
 use super::transport::Setup;
 use super::{Raise, Taken};
+use crate::display::{Glyph, Mode, ShownSurface};
 use crate::export::{Show, ShowTold, Shown};
+use crate::guest_memory::GuestMemory;
 use crate::own;
-use guesthouse_pvg_sys::{Glyph, GuestMemory, Mode, ShownSurface};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -178,8 +178,6 @@ impl Gate {
 struct Shared {
     memory: GuestMemory,
     raise: Raise,
-    /// The mapper's callback and its own `user` (`surface::Surfaces::callback`).
-    surfaces: Option<(RetainFn, *mut c_void)>,
     /// The frame export's thread, which shows a surface, and the way back for its answer.
     export: Option<Mutex<Sender<Shown>>>,
     gate: Arc<Gate>,
@@ -315,15 +313,6 @@ unsafe extern "C" fn raise_irq(user: *mut c_void) {
     (shared.raise)();
 }
 
-unsafe extern "C" fn retain_surface(user: *mut c_void, mapping_id: u32) -> *mut c_void {
-    // SAFETY: as in `map`.
-    let shared = unsafe { &*(user as *const Shared) };
-    match shared.surfaces {
-        Some((retain, surfaces)) => retain(surfaces, mapping_id),
-        None => ptr::null_mut(),
-    }
-}
-
 /// Maps a known Metal format to its matching export slot. RGhA carries linear scRGB.
 fn show_format(mtl_format: u32) -> Option<u32> {
     const MTL_PIXEL_FORMAT_BGRA8_UNORM: u32 = 80;
@@ -340,7 +329,7 @@ fn show_format(mtl_format: u32) -> Option<u32> {
 }
 
 /// `kosm_host_show_fn`: the guest's kernel says the display shows this surface from now on. The
-/// words are the guest's; the export's thread checks them against the mapper before it reads
+/// words are the guest's; the export's thread checks them against the library's texture before it reads
 /// anything, and answers through the gate. With no export thread left the answer is "not shown".
 unsafe extern "C" fn show(
     user: *mut c_void,
@@ -535,8 +524,7 @@ pub fn check(path: &std::ffi::OsStr) -> Result<(), String> {
     load(path).map(|_| ())
 }
 
-/// Loads the dylib at `path` and starts it on the guest's kosm memory from SETUP. `surfaces` is
-/// `surface::Surfaces::callback()`, whose `Surfaces` must outlive the returned [`Running`]. With
+/// Loads the dylib at `path` and starts it on the guest's kosm memory from SETUP. With
 /// `export`, the frame export's thread, and a dylib that has it, the guest is offered Kosmodrom's
 /// display.
 #[allow(clippy::too_many_arguments)]
@@ -548,7 +536,6 @@ pub fn start(
     raise: Raise,
     counter_offset: u64,
     helper_epoch: u32,
-    surfaces: Option<(RetainFn, *mut c_void)>,
     export: Option<Sender<Shown>>,
     taken: Arc<Taken>,
 ) -> Result<Running, String> {
@@ -568,8 +555,7 @@ pub fn start(
     // The whole display only where frames are shown, the dylib takes a mode list and the device's
     // thread can hear that the guest took it.
     let modes = modes.filter(|_| shows && taken.heard());
-    let shared =
-        Box::new(Shared { memory: memory.clone(), raise, surfaces, export, gate: Arc::clone(&gate), taken });
+    let shared = Box::new(Shared { memory: memory.clone(), raise, export, gate: Arc::clone(&gate), taken });
     let archive = archive(path);
     let config = Config {
         struct_size: std::mem::size_of::<Config>() as u32,
@@ -591,13 +577,12 @@ pub fn start(
         naps: tuning("GUESTHOUSE_KOSM_NAPS"),
         pad0: 0,
         archive_path: archive.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
-        // Without a mapper a surface of its is refused, and the dylib keeps the guest's itself.
-        retain_surface: surfaces
-            .map(|_| retain_surface as unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void),
+        // The dylib keeps the guest's surfaces itself.
+        retain_surface: None,
         show: shows.then_some(show as ShowFn),
         display: modes.map(|_| display as DisplayFn),
-        // The standalone exporter owns its slots. A PVG display can take hybrid slots back.
-        owned_scanout_flags: if surfaces.is_none() && shows && own_texture.is_some() {
+        // The exporter owns its slots.
+        owned_scanout_flags: if shows && own_texture.is_some() {
             let hdr10 = std::env::var("GUESTHOUSE_KOSM_HDR10").as_deref() == Ok("1");
             KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16 | (u64::from(hdr10) << 1)
         } else {

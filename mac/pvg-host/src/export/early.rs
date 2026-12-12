@@ -8,7 +8,7 @@
 
 use super::plan::Outcome;
 use super::{Export, FORMAT_BGRA, Publisher, pvg_export_fill_slot};
-use guesthouse_pvg_sys::GuestMemory;
+use crate::guest_memory::GuestMemory;
 use std::time::{Duration, Instant};
 
 /// How often the framebuffer is copied: enough for a boot menu and a kernel's lines.

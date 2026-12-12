@@ -60,7 +60,7 @@ EVERY_HOST = re.compile(r"\b(every|each|both|all) hosts?\b", re.I)
 # other file is every host's.
 HOST_FILES = {
     # The old crates/ paths are kept for pull requests from before the folders moved (2026-11-27).
-    "mac": re.compile(r"^(mac/|crates/(host-mac|pvg-host|pvg-sys)/)"),
+    "mac": re.compile(r"^(mac/|crates/(host-mac|pvg-host)/)"),
     "windows": re.compile(
         r"^(windows/|crates/((app|host|service|installer)-windows|hcs|control)/|shared/control/|tools/hcs-boot/"
         r"|scripts/windows-)"

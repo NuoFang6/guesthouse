@@ -58,11 +58,11 @@
         </figure>
         <figure class="stage-panel panel-2">
           <img src="/shots/mac-windows-screen.jpg" width="1280" height="760" alt="Windows 11 ARM running inside Guesthouse's floating-pill Metal screen viewer on Apple silicon with 2x Retina DPI.">
-          <figcaption><strong>Windows 11 ARM inside Guesthouse on Apple silicon</strong>Floating pill Metal viewer, 2x Retina DPI scaling, and guarded ParavirtualizedGraphics / Kosmodrom acceleration</figcaption>
+          <figcaption><strong>Windows 11 ARM inside Guesthouse on Apple silicon</strong>Floating pill Metal viewer, 2x Retina DPI scaling, and Kosmodrom acceleration on Metal 4</figcaption>
         </figure>
         <figure class="stage-panel panel-3">
           <img src="/shots/mac-app-hardware.jpg" width="1160" height="740" alt="Native Guesthouse macOS GPUI app with machine sidebar, top tab bar, and Hardware settings for Windows 11 on ARM.">
-          <figcaption><strong>Native macOS GPUI app managing Windows 11 ARM</strong>Per-VM CPU and memory sizing, Guarded PVG / Kosmodrom graphics path, and CoreAudio output</figcaption>
+          <figcaption><strong>Native macOS GPUI app managing Windows 11 ARM</strong>Per-VM CPU and memory sizing, Kosmodrom graphics, and CoreAudio output</figcaption>
         </figure>
         <figure class="stage-panel panel-4">
           <img src="/shots/superposition-running.jpg" width="1600" height="900" alt="Unigine Superposition benchmarking inside a Windows guest at 122 FPS.">
@@ -157,7 +157,7 @@
           <h3>macOS</h3>
           <span class="pill pill-amber">Nightly Preview</span>
         </div>
-        <p class="host-body">Native GPUI app and Metal screen viewer for Apple silicon running Windows 11 ARM and Ubuntu on Metal. Isolates Apple's ParavirtualizedGraphics framework inside a validated out-of-process guard (<code>guesthouse-pvg-host</code>).</p>
+        <p class="host-body">Native GPUI app and Metal screen viewer for Apple silicon running Windows 11 ARM and Ubuntu on Metal. The guest's GPU work runs on Metal 4 through Kosmodrom, in a graphics process of its own per machine (<code>guesthouse-pvg-host</code>).</p>
         <div class="host-meta">Apple silicon · Signed &amp; notarized nightlies · <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/mac-host.md">Status &amp; caveats</a></div>
       </article>
     </div>
@@ -172,7 +172,7 @@
         <ul class="checks">
           <li>Per-process GPU page tables keep guest workloads isolated from host and sibling memory.</li>
           <li>On Linux, QEMU and the GPU daemon run sandboxed under Landlock and seccomp.</li>
-          <li>On macOS, every guest ring command passes through an explicit validation guard before reaching ParavirtualizedGraphics.</li>
+          <li>On macOS, each machine's GPU work runs in a graphics process of its own, which checks the guest's records before it replays them on Metal.</li>
         </ul>
         <a class="btn btn-secondary" href="https://github.com/ruxnlabs/guesthouse/blob/main/ARCHITECTURE.md">Read the architecture docs</a>
       </div>
@@ -182,12 +182,12 @@
           <h4>Guest VM</h4>
           <div class="layer">Direct3D / Vulkan / CUDA</div>
           <div class="layer focus">Vendor GPU Driver</div>
-          <div class="layer">dxgkrnl · GPU-PV / PVG</div>
+          <div class="layer">dxgkrnl · GPU-PV / Kosmodrom</div>
         </div>
         <div class="bus">VMBUS / SHM</div>
         <div class="side-col">
           <h4>Host</h4>
-          <div class="layer focus">Guesthouse Guard / Daemon</div>
+          <div class="layer focus">Guesthouse Daemon / Graphics Process</div>
           <div class="layer">Host Kernel GPU Driver</div>
           <div class="layer">Physical GPU + Desktop</div>
         </div>
@@ -204,8 +204,8 @@
 
     <div class="grid-2">
       <figure class="shot-card">
-        <img src="/shots/mac-app-hardware.jpg" width="1160" height="740" loading="lazy" alt="Guesthouse macOS GPUI app Hardware tab with sidebar, top navigation bar, and graphics path controls.">
-        <figcaption><strong>Native macOS GPUI machine controls</strong>Configure CPU cores, memory, guarded graphics path, CoreAudio output, network forwarding, and Retina modes per VM.</figcaption>
+        <img src="/shots/mac-app-hardware.jpg" width="1160" height="740" loading="lazy" alt="Guesthouse macOS GPUI app Hardware tab with sidebar, top navigation bar, processor, memory, sound and USB controls.">
+        <figcaption><strong>Native macOS GPUI machine controls</strong>Configure CPU cores, memory, CoreAudio output, network forwarding, and Retina modes per VM.</figcaption>
       </figure>
       <figure class="shot-card">
         <img src="/shots/windows-guest-gpu.jpg" width="1920" height="1080" loading="lazy" alt="Task Manager inside a Windows 11 guest on a Windows host showing an RTX 5090.">
@@ -261,8 +261,8 @@
           <tr>
             <td><strong>Apple silicon</strong></td>
             <td><span class="pill pill-amber">Nightly preview</span></td>
-            <td>M-series Macs running macOS 27 (27.2.1 guarded profile).</td>
-            <td>Metal-backed Windows 11 ARM &amp; Ubuntu ARM (PVG + DXMT / Kosmodrom)</td>
+            <td>M-series Macs running macOS 27.</td>
+            <td>Metal-backed Windows 11 ARM &amp; Ubuntu ARM (DXMT / Kosmodrom)</td>
           </tr>
         </tbody>
       </table>
@@ -314,14 +314,13 @@
           <h3>macOS</h3>
           <span class="pill pill-amber">Nightly</span>
         </div>
-        <p class="host-body">Apple silicon Macs on macOS 27 (currently 27.2.1). Install via the script below or download the signed, notarized DMG. Windows and Linux guest driver packages are fetched automatically during install.</p>
+        <p class="host-body">Apple silicon Macs on macOS 27. Install via the script below or download the signed, notarized DMG. Windows and Linux guest driver packages are fetched automatically during install.</p>
         <div class="cmd-well">curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos</div>
         <div class="files">
           <a class="file" href="https://files.ruxn.com/p/guesthouse-nightly/Guesthouse-nightly.dmg"><img src="/mac-icon.svg" width="15" height="15" alt=""><span class="name">Nightly DMG</span><span class="meta">Signed &amp; notarized</span></a>
           <a class="file" href="https://files.ruxn.com/p/guesthouse-nightly/guesthouse-macos-nightly.json"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Nightly Manifest</span><span class="meta">Commit &amp; SHA-256</span></a>
           <a class="file" href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/mac-host.md"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Mac Host Docs</span><span class="meta">Build &amp; limits</span></a>
         </div>
-        <p class="sums">Uses undeclared Apple ParavirtualizedGraphics APIs (as QEMU's patch does), so macOS updates may break it. Not affiliated with Apple or distributed via the App Store.</p>
       </article>
     </div>
   </section>

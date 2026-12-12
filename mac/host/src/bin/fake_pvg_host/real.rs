@@ -4,7 +4,7 @@
 //! the `--socket` that QEMU's `pvg-fwd` connects to and the `--control` socket (which answers
 //! `status` with a line ending in the frame counts), and exits when the connection to the
 //! socket ends, as the real one does when its QEMU goes. An option it does not know, as
-//! `--help`, gets the usage line, which names `--frames`, as the build that can publish does.
+//! `--help`, gets the real one's usage line.
 //!
 //! Its odd behaviours are chosen by words in the `--frames` name, which holds the machine's id:
 //!
@@ -26,7 +26,7 @@ use std::process::exit;
 use std::thread;
 use std::time::Duration;
 
-const USAGE: &str = "pvg-host: usage: guesthouse-pvg-host --socket PATH [--control PATH] [--modes WxH@R,...] [--name NAME] [--window] [--frames NAME]";
+const USAGE: &str = "pvg-host: usage: guesthouse-pvg-host --socket PATH --frames NAME [--control PATH] [--modes WxH@R,...] [--name NAME] [--resume PATH]";
 
 pub fn main() {
     fake_parent::end_with_parent();
@@ -46,7 +46,6 @@ pub fn main() {
             "--modes" | "--name" => {
                 value();
             }
-            "--window" => {}
             _ => {
                 eprintln!("{USAGE}");
                 exit(1);

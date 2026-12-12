@@ -38,9 +38,9 @@ jobs:
           sudo xcode-select -s "$XCODE"
           xcodebuild -version
       - name: Clippy
-        run: cargo clippy --locked -p guesthouse-pvg-sys -p guesthouse-pvg-host --all-targets -- -D warnings
+        run: cargo clippy --locked -p guesthouse-pvg-host --all-targets -- -D warnings
       - name: Test
-        run: cargo test --locked -p guesthouse-pvg-sys -p guesthouse-pvg-host
+        run: cargo test --locked -p guesthouse-pvg-host
       - name: Build the graphics process
         run: sh mac/build-pvg-host.sh
       - name: Build libkosm_host
@@ -51,8 +51,7 @@ jobs:
         run: sh qemu/mac/build.sh
       - name: Build the framebuffer ROM
         run: |
-          sh mac/pvgfb/build.sh --helpers target/mac-helpers
-          test -s target/mac-helpers/Resources/qemu/pvgfb.rom
+          sh mac/kosmfb/build.sh --helpers target/mac-helpers
           test -s target/mac-helpers/Resources/qemu/kosmfb.rom
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

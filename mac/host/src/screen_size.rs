@@ -4,12 +4,11 @@
 //! This is the app's half of "the screen follows the window". When a resize of the window ends
 //! the app says how many points the window is, how many pixels the screen should have and the
 //! scaling to set (200 for Sharp, 100 for Standard). The last answer for each machine is
-//! recorded. For a running machine on the guarded path it is also sent to the graphics process
+//! recorded. For a running machine it is also sent to the graphics process
 //! as its one display mode (`modes WxH@R` on the control socket), which offers it to the guest;
 //! a guest whose driver follows the device's modes (our Linux driver does) takes it. At most one
-//! a second for each machine, the last one winning. QEMU's own device takes no size from the
-//! app. The scaling is not sent: a Linux guest is given its scale when it starts
-//! (`launch::SCALE_FILE`).
+//! a second for each machine, the last one winning. The scaling is not sent: a Linux guest is
+//! given its scale when it starts (`launch::SCALE_FILE`).
 
 use guesthouse_basics::capped_line::read_capped_line;
 use std::collections::HashMap;

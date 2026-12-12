@@ -68,8 +68,6 @@ pub fn config_fingerprint(machine: &store::Machine) -> String {
     let summary = serde_json::json!({
         "cores": machine.cores,
         "memory_mb": machine.memory_mb,
-        "graphics": machine.graphics,
-        "guest_graphics": machine.guest_graphics,
         "extra_disks": machine.extra_disks,
         "network": machine.network,
     });

@@ -23,12 +23,6 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    pub(super) fn resized(&mut self) {
-        // The display's current picture may be of the old size until the guest shows a new one.
-        self.picture = false;
-        self.owed = false;
-    }
-
     pub(super) fn frame(&mut self) {
         self.picture = true;
     }
@@ -88,16 +82,5 @@ mod tests {
         plan.frame();
         plan.tried(&Outcome::NoSlot);
         assert!(plan.try_again(), "and owed once there is one");
-    }
-
-    #[test]
-    fn new_slots_wait_for_a_picture_of_their_size() {
-        let mut plan = Plan::default();
-        plan.frame();
-        plan.tried(&Outcome::NoSlot);
-        plan.resized();
-        assert!(!plan.try_again(), "the old size's picture is owed to nobody");
-        plan.frame();
-        assert!(!plan.try_again());
     }
 }

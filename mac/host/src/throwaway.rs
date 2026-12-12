@@ -88,7 +88,7 @@ pub fn cleanup_after_stop(machines: &Path, id: &str, run_dir: &Path, delete_if_m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launch::{DEFAULT_SCALE, Graphics};
+    use crate::launch::DEFAULT_SCALE;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -138,17 +138,13 @@ mod tests {
         let machine = store::find(&machines, "demo").unwrap();
         assert!(machine.throwaway);
         let mut launch = Launch {
-            graphics: Graphics::Qemu,
             kind: "windows".into(),
             scale: DEFAULT_SCALE,
             keyboard: None,
             sound: false,
             sound_on: true,
             tso: false,
-            guest_graphics: None,
             memory_give_back: false,
-            graphics_device: None,
-            kosm_device: false,
             kosm_rom: None,
             cores: 2,
             memory_mb: 2048,
@@ -159,7 +155,6 @@ mod tests {
             installer: None,
             answer_disc: None,
             installer_boot: None,
-            option_rom: None,
             modes: vec![],
             frame_name: "guesthouse.demo".into(),
             run_dir: store::run_folder(&machines, "demo"),

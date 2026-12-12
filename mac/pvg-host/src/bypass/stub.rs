@@ -22,7 +22,7 @@
 use super::Raise;
 use super::memory::Window;
 use super::transport::Setup;
-use guesthouse_pvg_sys::GuestMemory;
+use crate::guest_memory::GuestMemory;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};

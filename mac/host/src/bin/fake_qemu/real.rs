@@ -13,8 +13,8 @@
 //!
 //! With `-device pvg-fwd,...,socket=PATH` it connects to that socket, as QEMU's forwarding
 //! device does to the graphics process, and holds the connection until it exits; with no
-//! process there it fails as QEMU does. `-device help` lists `pvg-fwd`, and `-audiodev help` lists
-//! no backend that plays.
+//! process there it fails as QEMU does. `-device help` lists `pvg-fwd`, `-device pvg-fwd,help` its
+//! `kosm-only`, and `-audiodev help` lists no backend that plays.
 //!
 //! It writes the arguments it was given, one a line, to `fake-qemu.args` in its folder, a line
 //! for every `system_powerdown` to `fake-qemu.presses`, and one for every `send-key` to
@@ -54,6 +54,10 @@ pub fn main() {
         println!("Misc devices:\nname \"pvg-fwd\", bus PCI, desc \"forwards to the graphics process\"");
         return;
     }
+    if args == ["-device", "pvg-fwd,help"] {
+        println!("pvg-fwd options:\n  kosm-only=<bool>\n  socket=<str>");
+        return;
+    }
     if args == ["-audiodev", "help"] {
         println!("Available audio drivers:\nnone");
         return;
@@ -76,7 +80,7 @@ pub fn main() {
         deaf: has("deaf"),
         first_press_ignored: has("wakesfirst"),
     };
-    // The graphics process, if the machine is on the guarded path. The connection is held for
+    // The graphics process. The connection is held for
     // as long as this process lives, which is how the process knows when QEMU is gone.
     let forwarded: Vec<UnixStream> = args
         .windows(2)

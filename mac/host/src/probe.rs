@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Asking a program what it can do before it is trusted with a machine: a graphics process
-//! with no frame export would start a machine with no screen, and a QEMU without `pvg-fwd`
+//! Asking a program what it can do before it is trusted with a machine: a QEMU without `pvg-fwd`
 //! would fail with a message nobody can act on. Each check runs the program for a moment with
 //! a harmless argument and reads what it says.
 
@@ -89,12 +88,6 @@ fn reader_of(mut pipe: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<
         let _ = sender.send(text);
     });
     receiver
-}
-
-/// Whether the graphics process can publish its frames (`--frames`). The stock build answers
-/// an option it does not know with a usage line that has no `--frames`, which says so.
-pub fn pvg_host_publishes_frames(program: &Path) -> bool {
-    cached(program, "frames", || say(program, &["--help"]).is_some_and(|text| text.contains("--frames")))
 }
 
 /// Whether QEMU has a device called `device`, from its own list (`-device help`).
@@ -202,23 +195,23 @@ mod tests {
     }
 
     #[test]
-    fn a_graphics_process_without_frames_is_told_by_its_usage_line() {
-        let with = script("with", r#"echo "usage: x --socket P [--frames NAME]" >&2; exit 1"#);
-        let without = script("without", r#"echo "usage: x --socket P [--window]" >&2; exit 1"#);
-        assert!(pvg_host_publishes_frames(&with));
-        assert!(!pvg_host_publishes_frames(&without));
-        assert!(!pvg_host_publishes_frames(Path::new("/no/such/program")));
-        let _ = (std::fs::remove_file(with), std::fs::remove_file(without));
-    }
-
-    #[test]
     fn a_qemu_is_asked_for_its_devices() {
         let has = script("has", r#"printf 'Misc devices:\nname "pvg-fwd", bus PCI\n'"#);
-        let hasnt = script("hasnt", r#"printf 'Misc devices:\nname "apple-gfx-pci"\n'"#);
+        let hasnt = script("hasnt", r#"printf 'Misc devices:\nname "virtio-gpu-pci"\n'"#);
         assert!(qemu_has_device(&has, "pvg-fwd"));
         assert!(!qemu_has_device(&hasnt, "pvg-fwd"));
         assert!(!qemu_has_virtfs(&hasnt));
         let _ = (std::fs::remove_file(has), std::fs::remove_file(hasnt));
+    }
+
+    #[test]
+    fn a_qemu_is_asked_whether_pvg_fwd_makes_kosmodroms_device() {
+        let knows = script("kosm", r#"printf 'pvg-fwd options:\n  kosm-only=<bool>\n  socket=<str>\n'"#);
+        let doesnt = script("nokosm", r#"printf 'pvg-fwd options:\n  socket=<str>\n'"#);
+        assert!(qemu_has_kosm_only(&knows));
+        assert!(!qemu_has_kosm_only(&doesnt));
+        assert!(!qemu_has_kosm_only(Path::new("/no/such/program")));
+        let _ = (std::fs::remove_file(knows), std::fs::remove_file(doesnt));
     }
 
     #[test]
@@ -286,7 +279,7 @@ mod tests {
     fn a_program_that_never_answers_is_given_up_on() {
         let slow = script("slow", "sleep 30");
         let started = Instant::now();
-        assert!(!pvg_host_publishes_frames(&slow));
+        assert!(!qemu_has_device(&slow, "pvg-fwd"));
         assert!(started.elapsed() < ANSWER_WAIT + Duration::from_secs(2));
         let _ = std::fs::remove_file(slow);
     }

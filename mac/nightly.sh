@@ -238,7 +238,7 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-GPL-2.0.txt"
     echo
     echo "Guesthouse itself (the app, its agent and, if they are here, guesthouse-pvg-host and guesthouse-share) is free software"
     echo "under GPL-2.0-or-later. That repository at that commit is its source: mac/, mac/host,"
-    echo "mac/pvg-host, mac/pvg-sys and shared/share. The licence is Contents/Resources/licences/Guesthouse-GPL-2.0.txt."
+    echo "mac/pvg-host and shared/share. The licence is Contents/Resources/licences/Guesthouse-GPL-2.0.txt."
     if [ -f "$app/Contents/Helpers/rmhost" ]; then
         remoteman_version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$here/rmhost/remoteman-source.json")
         remoteman_commit=$(sed -n 's/^ *"commit": *"\([^"]*\)".*/\1/p' "$here/rmhost/remoteman-source.json")
@@ -269,12 +269,11 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-GPL-2.0.txt"
         echo "shared/mcp/mcp.json of the repository above pins by its SHA-256; its source is"
         echo "https://github.com/ruxnlabs/ruxn-mcp."
     fi
-    if [ -f "$app/Contents/Resources/qemu/pvgfb.rom" ]; then
+    if [ -f "$app/Contents/Resources/qemu/kosmfb.rom" ]; then
         echo
-        echo "pvgfb.rom (Contents/Resources/qemu) is a UEFI driver of ours that gives a guest's firmware a"
-        echo "screen on the graphics device before the guest has a driver, and kosmfb.rom beside it is the"
-        echo "same driver built for the device that has Kosmodrom alone. It is MIT-licensed, and its source"
-        echo "is mac/pvgfb of the repository above, built by mac/pvgfb/build.sh."
+        echo "kosmfb.rom (Contents/Resources/qemu) is a UEFI driver of ours that gives a guest's firmware a"
+        echo "screen on Kosmodrom's device before the guest has a driver. It is MIT-licensed, and its source"
+        echo "is mac/kosmfb of the repository above, built by mac/kosmfb/build.sh."
     fi
 } >"$app/Contents/Resources/NOTICE.txt"
 

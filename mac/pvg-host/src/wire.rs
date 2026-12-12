@@ -11,11 +11,6 @@ pub const PROTOCOL: u32 = 1;
 /// More ranges than any machine's RAM comes in.
 pub const MOST_RANGES: u64 = 64;
 
-/// Which of the device's two sets of registers a read or a write is for, as the guest sees them:
-/// by the number of the PCI function's BAR.
-pub const BAR_DEVICE: u32 = 0;
-pub const BAR_MAPPER: u32 = 2;
-
 // From QEMU.
 const HELLO: u32 = 1;
 const RANGE: u32 = 2;
@@ -25,7 +20,6 @@ const RESET: u32 = 5;
 // To QEMU.
 const REPLY: u32 = 0x80;
 const INTERRUPT: u32 = 0x81;
-const READY: u32 = 0x82;
 
 /// Where a register access goes, and how wide the guest made it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,11 +51,9 @@ pub enum Request {
 /// What this process says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
-    /// The device is made: how many bytes of registers the device has, and the mapper.
-    Ready { device_bytes: u64, mapper_bytes: u64 },
     /// A request is done. For a read, the value.
     Reply(u64),
-    /// The device raised an interrupt: 0 is the graphics device's vector, 1 the mapper's.
+    /// An interrupt on this vector (`bypass::transport::VECTOR` is Kosmodrom's).
     Interrupt(u32),
 }
 
@@ -119,7 +111,6 @@ impl Request {
 impl Answer {
     pub fn write(&self) -> [u8; MESSAGE_BYTES] {
         match self {
-            Self::Ready { device_bytes, mapper_bytes } => bytes(READY, 0, *device_bytes, *mapper_bytes, 0),
             Self::Reply(value) => bytes(REPLY, 0, 0, *value, 0),
             Self::Interrupt(vector) => bytes(INTERRUPT, *vector, 0, 0, 0),
         }
@@ -128,9 +119,8 @@ impl Answer {
     /// What QEMU's end makes of a message.
     #[cfg(test)]
     pub fn read(message: &[u8; MESSAGE_BYTES]) -> Option<Self> {
-        let (kind, arg, a, b, _) = words(message);
+        let (kind, arg, _, b, _) = words(message);
         Some(match kind {
-            READY => Self::Ready { device_bytes: a, mapper_bytes: b },
             REPLY => Self::Reply(b),
             INTERRUPT => Self::Interrupt(arg),
             _ => return None,
@@ -144,7 +134,7 @@ mod tests {
 
     #[test]
     fn every_message_reads_back_as_it_was_written() {
-        let access = Access { bar: BAR_MAPPER, size: 8, offset: 0x1018 };
+        let access = Access { bar: 2, size: 8, offset: 0x1018 };
         let requests = [
             Request::Hello { protocol: PROTOCOL, ranges: 2 },
             Request::Range { guest_address: 0x4000_0000, length: 1 << 32, file_offset: 0x4000 },
@@ -155,11 +145,7 @@ mod tests {
         for request in requests {
             assert_eq!(Request::read(&request.write()), Some(request));
         }
-        let answers = [
-            Answer::Ready { device_bytes: 0x4000, mapper_bytes: 0x1_0000 },
-            Answer::Reply(7),
-            Answer::Interrupt(1),
-        ];
+        let answers = [Answer::Reply(7), Answer::Interrupt(1)];
         for answer in answers {
             assert_eq!(Answer::read(&answer.write()), Some(answer));
         }

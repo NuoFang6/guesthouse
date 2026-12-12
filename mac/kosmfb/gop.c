@@ -3,19 +3,19 @@
 // The Graphics Output Protocol on top of the device's framebuffer. The
 // framebuffer is ordinary memory, so Blt is plain copying in software.
 
-#include "pvgfb.h"
+#include "kosmfb.h"
 
 static EFI_STATUS EFIAPI GopQueryMode(EFI_GRAPHICS_OUTPUT_PROTOCOL *This,
 	UINT32 ModeNumber, UINTN *SizeOfInfo,
 	EFI_GRAPHICS_OUTPUT_MODE_INFORMATION **Info)
 {
-	PVGFB_DEVICE *dev;
+	KOSMFB_DEVICE *dev;
 	EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info;
 	EFI_STATUS status;
 
 	if (This == NULL || SizeOfInfo == NULL || Info == NULL)
 		return EFI_INVALID_PARAMETER;
-	dev = PVGFB_FROM_GOP(This);
+	dev = KOSMFB_FROM_GOP(This);
 	if (ModeNumber >= dev->ModeCount)
 		return EFI_INVALID_PARAMETER;
 
@@ -30,7 +30,7 @@ static EFI_STATUS EFIAPI GopQueryMode(EFI_GRAPHICS_OUTPUT_PROTOCOL *This,
 	return EFI_SUCCESS;
 }
 
-static UINT32 *Pixel(PVGFB_DEVICE *Dev, UINTN X, UINTN Y)
+static UINT32 *Pixel(KOSMFB_DEVICE *Dev, UINTN X, UINTN Y)
 {
 	UINT32 *fb = (UINT32 *)(UINTN)Dev->FrameBufferBase;
 
@@ -40,13 +40,13 @@ static UINT32 *Pixel(PVGFB_DEVICE *Dev, UINTN X, UINTN Y)
 EFI_STATUS EFIAPI GopSetMode(EFI_GRAPHICS_OUTPUT_PROTOCOL *This,
 	UINT32 ModeNumber)
 {
-	PVGFB_DEVICE *dev;
+	KOSMFB_DEVICE *dev;
 	EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info;
 	EFI_STATUS status;
 
 	if (This == NULL)
 		return EFI_INVALID_PARAMETER;
-	dev = PVGFB_FROM_GOP(This);
+	dev = KOSMFB_FROM_GOP(This);
 	if (ModeNumber >= dev->ModeCount)
 		return EFI_UNSUPPORTED;
 
@@ -55,10 +55,10 @@ EFI_STATUS EFIAPI GopSetMode(EFI_GRAPHICS_OUTPUT_PROTOCOL *This,
 	// Clear first, so the new size never shows what the old one left.
 	memset((VOID *)(UINTN)dev->FrameBufferBase, 0,
 		(UINTN)info->PixelsPerScanLine * info->VerticalResolution *
-		PVG_BYTES_PER_PIXEL);
+		KOSM_BYTES_PER_PIXEL);
 
 	if (!dev->Showing || ModeNumber != dev->GopMode.Mode) {
-		status = PvgShowMode(dev, ModeNumber, !dev->Showing);
+		status = KosmShowMode(dev, ModeNumber, !dev->Showing);
 		if (EFI_ERROR(status))
 			return EFI_DEVICE_ERROR;
 		dev->Showing = TRUE;
@@ -67,12 +67,12 @@ EFI_STATUS EFIAPI GopSetMode(EFI_GRAPHICS_OUTPUT_PROTOCOL *This,
 	dev->GopModeInfo = *info;
 	dev->GopMode.Mode = ModeNumber;
 	dev->GopMode.FrameBufferSize = (UINTN)info->PixelsPerScanLine *
-		info->VerticalResolution * PVG_BYTES_PER_PIXEL;
+		info->VerticalResolution * KOSM_BYTES_PER_PIXEL;
 	return EFI_SUCCESS;
 }
 
 // True when a Width by Height rectangle at X, Y fits on the screen.
-static BOOLEAN FitsScreen(PVGFB_DEVICE *Dev, UINTN X, UINTN Y, UINTN Width,
+static BOOLEAN FitsScreen(KOSMFB_DEVICE *Dev, UINTN X, UINTN Y, UINTN Width,
 	UINTN Height)
 {
 	UINTN screenWidth = Dev->GopModeInfo.HorizontalResolution;
@@ -82,7 +82,7 @@ static BOOLEAN FitsScreen(PVGFB_DEVICE *Dev, UINTN X, UINTN Y, UINTN Width,
 		Y <= screenHeight && Height <= screenHeight - Y;
 }
 
-static VOID VideoFill(PVGFB_DEVICE *Dev, UINT32 Color, UINTN X, UINTN Y,
+static VOID VideoFill(KOSMFB_DEVICE *Dev, UINT32 Color, UINTN X, UINTN Y,
 	UINTN Width, UINTN Height)
 {
 	UINTN row, column;
@@ -95,19 +95,19 @@ static VOID VideoFill(PVGFB_DEVICE *Dev, UINT32 Color, UINTN X, UINTN Y,
 	}
 }
 
-static VOID VideoToBuffer(PVGFB_DEVICE *Dev, UINT8 *Buffer, UINTN Delta,
+static VOID VideoToBuffer(KOSMFB_DEVICE *Dev, UINT8 *Buffer, UINTN Delta,
 	UINTN SourceX, UINTN SourceY, UINTN DestX, UINTN DestY, UINTN Width,
 	UINTN Height)
 {
 	UINTN row;
 
 	for (row = 0; row < Height; row++)
-		memcpy(Buffer + (DestY + row) * Delta + DestX * PVG_BYTES_PER_PIXEL,
+		memcpy(Buffer + (DestY + row) * Delta + DestX * KOSM_BYTES_PER_PIXEL,
 			Pixel(Dev, SourceX, SourceY + row),
-			Width * PVG_BYTES_PER_PIXEL);
+			Width * KOSM_BYTES_PER_PIXEL);
 }
 
-static VOID BufferToVideo(PVGFB_DEVICE *Dev, const UINT8 *Buffer,
+static VOID BufferToVideo(KOSMFB_DEVICE *Dev, const UINT8 *Buffer,
 	UINTN Delta, UINTN SourceX, UINTN SourceY, UINTN DestX, UINTN DestY,
 	UINTN Width, UINTN Height)
 {
@@ -116,17 +116,17 @@ static VOID BufferToVideo(PVGFB_DEVICE *Dev, const UINT8 *Buffer,
 	for (row = 0; row < Height; row++)
 		memcpy(Pixel(Dev, DestX, DestY + row),
 			Buffer + (SourceY + row) * Delta +
-			SourceX * PVG_BYTES_PER_PIXEL,
-			Width * PVG_BYTES_PER_PIXEL);
+			SourceX * KOSM_BYTES_PER_PIXEL,
+			Width * KOSM_BYTES_PER_PIXEL);
 }
 
 // Copies within the screen. When the rectangles overlap and the destination
 // is lower down, the rows are copied from the bottom up so no source row is
 // overwritten before it is read; memmove takes care of overlap within a row.
-static VOID VideoToVideo(PVGFB_DEVICE *Dev, UINTN SourceX, UINTN SourceY,
+static VOID VideoToVideo(KOSMFB_DEVICE *Dev, UINTN SourceX, UINTN SourceY,
 	UINTN DestX, UINTN DestY, UINTN Width, UINTN Height)
 {
-	UINTN bytes = Width * PVG_BYTES_PER_PIXEL;
+	UINTN bytes = Width * KOSM_BYTES_PER_PIXEL;
 	UINTN row;
 
 	if (DestY > SourceY) {
@@ -146,12 +146,12 @@ static EFI_STATUS EFIAPI GopBlt(EFI_GRAPHICS_OUTPUT_PROTOCOL *This,
 	UINTN SourceY, UINTN DestinationX, UINTN DestinationY, UINTN Width,
 	UINTN Height, UINTN Delta)
 {
-	PVGFB_DEVICE *dev;
+	KOSMFB_DEVICE *dev;
 	UINT32 color;
 
 	if (This == NULL || Width == 0 || Height == 0)
 		return EFI_INVALID_PARAMETER;
-	dev = PVGFB_FROM_GOP(This);
+	dev = KOSMFB_FROM_GOP(This);
 	if (!dev->Showing)
 		return EFI_DEVICE_ERROR;
 
@@ -200,7 +200,7 @@ static EFI_STATUS EFIAPI GopBlt(EFI_GRAPHICS_OUTPUT_PROTOCOL *This,
 
 // Fills in the protocol and its mode structure. The mode itself is set
 // afterwards, by a first call to GopSetMode.
-VOID GopInit(PVGFB_DEVICE *Dev)
+VOID GopInit(KOSMFB_DEVICE *Dev)
 {
 	Dev->Gop.QueryMode = GopQueryMode;
 	Dev->Gop.SetMode = GopSetMode;

@@ -12,7 +12,6 @@ members = [
     "mac/app",
     "mac/host",
     "mac/pvg-host",
-    "mac/pvg-sys",
     "mac/screen",
     "guest/linux/kosm-panel",
     "guest/linux/presenter",
@@ -140,7 +139,6 @@ guesthouse-recipes-core = { path = "shared/recipes" }
 guesthouse-window-cells-core = { path = "shared/window-cells" }
 guesthouse-ui = { path = "shared/ui" }
 # The Mac host's graphics process and the guard in front of the framework it calls.
-guesthouse-pvg-sys = { path = "mac/pvg-sys" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

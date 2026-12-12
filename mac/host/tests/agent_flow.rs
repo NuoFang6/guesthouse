@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The agent starting, watching and stopping machines, with `fake_qemu` standing in for QEMU.
+//! The agent starting, watching and stopping machines, with `fake_qemu` standing in for QEMU and
+//! `fake_pvg_host` for the graphics process.
 #![cfg(target_os = "macos")]
+
+mod support;
 
 use guesthouse_core::agent::{Agent, Config};
 use guesthouse_core::protocol::{MachineState, Response};
@@ -46,8 +49,7 @@ impl Support {
         }
         let json = format!(
             r#"{{"name": "{id}", "kind": "windows", "cores": 2, "memory_mb": 512,
-                "disk": "{id}-{quirk}.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd",
-                "graphics": "qemu"}}"#
+                "disk": "{id}-{quirk}.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd"}}"#
         );
         fs::write(folder.join("machine.json"), json).unwrap();
     }
@@ -57,7 +59,7 @@ impl Support {
             machines: self.0.join("Machines"),
             qemu: qemu.map(PathBuf::from),
             rmhost: None,
-            pvg_host: None,
+            pvg_host: Some(support::graphics_process(&self.0)),
             share: None,
             vdec: None,
             install: Default::default(),
@@ -137,12 +139,15 @@ fn start_run_and_shut_down() {
     assert_eq!(expect(&events, "win", "running"), ["starting", "running"]);
     assert_eq!(state_of(&agent, "win").state, "running");
 
-    // QEMU was given the sockets in the run folder and the frame name for this machine.
+    // QEMU was given the sockets in the run folder, and the graphics process the frame name.
     let args = args_of(&support, "win");
     let run = support.run_folder("win");
     assert!(args.contains(&format!("unix:{},server,nowait", run.join("qmp.sock").display())));
     assert!(args.contains(&format!("unix:{},server,nowait", run.join("input.sock").display())));
-    assert!(args.iter().any(|arg| arg.contains(r#""frame-export":"guesthouse.win""#)));
+    let device = format!("pvg-fwd,id=pvg,socket={},kosm-only=on", run.join("host.sock").display());
+    assert!(args.contains(&device), "{args:?}");
+    let host_args = fs::read_to_string(run.join("fake-pvg-host.args")).unwrap();
+    assert!(host_args.contains("--frames\nguesthouse.win\n"), "{host_args}");
     // A Windows machine gets the clipboard, guest-agent, and vdec ports in the run folder, last on the line.
     let clipboard =
         format!("socket,id=clipboard,path={},server=on,wait=off", run.join("clip.sock").display());

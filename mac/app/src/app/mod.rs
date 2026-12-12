@@ -397,16 +397,10 @@ impl App {
         let sp = Prefs::machine_screen(self.shell.as_ref(), self.custom_support_dir, &entry.machine.id);
         let scale = if sp.sharp { 2 } else { 1 };
         let refresh_hz = Some(sp.fixed_refresh_hz.clamp(30, 240) as u16);
-        let use_pvg = entry.machine.graphics != "qemu";
-        let qemu = if use_pvg {
-            self.resolved_tool(Tool::PvgQemu).or_else(|| self.resolved_tool(Tool::Qemu))
-        } else {
-            self.resolved_tool(Tool::Qemu)
-        };
-        let pvg_host = use_pvg.then(|| self.resolved_tool(Tool::PvgHost)).flatten();
+        let qemu = self.resolved_tool(Tool::PvgQemu).or_else(|| self.resolved_tool(Tool::Qemu));
+        let pvg_host = self.resolved_tool(Tool::PvgHost);
         let rmhost = self.resolved_tool(Tool::Rmhost);
         let share_program = self.resolved_tool(Tool::Share);
-        let gg = entry.machine.guest_graphics.as_deref().map(str::to_string);
         self.push_log(format!("Starting machine '{}'", entry.machine.id));
         self.agent.send(Op::Start {
             machine: entry.machine.id.clone(),
@@ -415,7 +409,6 @@ impl App {
             pvg_host,
             scale: Some(scale),
             refresh_hz,
-            guest_graphics: gg,
             share_program,
         });
     }

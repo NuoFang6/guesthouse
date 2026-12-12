@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Display & Viewer cards (`DisplayArea`) backed by `ScreenPrefs`, `driver_update`, and `guest_graphics`.
+//! Display & Viewer cards (`DisplayArea`) backed by `ScreenPrefs` and `driver_update`.
 
 use guesthouse_ui::areas::display::{
     ButtonVm, CardVm, ChoiceVm, DisplayAction, DisplayArea, DisplayChoice, DisplayRow, DisplaySwitch, NoteVm,
@@ -11,7 +11,6 @@ use crate::shell::prefs::{PRESET_REFRESH_RATES, PRESET_RESOLUTIONS, Prefs};
 
 pub fn fill(app: &App, entry: &MachineEntry, area: &mut DisplayArea) {
     let m = &entry.machine;
-    let off = !entry.is_busy();
     let sp = Prefs::machine_screen(app.shell.as_ref(), app.custom_support_dir, &m.id);
     area.explained = app.areas.display.explained.clone();
 
@@ -147,32 +146,6 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DisplayArea) {
                 can_edit: true,
             }),
         ],
-    });
-
-    let mut gpu_rows = vec![DisplayRow::Choice(ChoiceVm {
-        key: DisplayChoice::GraphicsMode,
-        title: "Graphics Path".into(),
-        subtitle: "Guarded Metal / PVG runs GPU acceleration in an isolated helper process".into(),
-        info: String::new(),
-        labels: vec!["Guarded (PVG)".into(), "QEMU Built-in".into()],
-        chosen: usize::from(m.graphics == "qemu"),
-        can_edit: off,
-    })];
-    if m.kind == "linux" {
-        gpu_rows.push(DisplayRow::Choice(ChoiceVm {
-            key: DisplayChoice::LinuxGpuWay,
-            title: "Linux Guest GPU".into(),
-            subtitle: "Choose Paravirtual GPU (PVG) or Kosmodrom".into(),
-            info: String::new(),
-            labels: vec!["PVG".into(), "Kosmodrom".into()],
-            chosen: usize::from(m.guest_graphics.as_deref() == Some("kosm")),
-            can_edit: off,
-        }));
-    }
-    area.gpu = Some(CardVm {
-        title: "Graphics".into(),
-        note: if off { String::new() } else { "Shut the VM down to change graphics device.".into() },
-        rows: gpu_rows,
     });
 }
 

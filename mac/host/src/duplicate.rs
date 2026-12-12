@@ -6,7 +6,7 @@
 //! forwards) are stripped and any custom MAC address is regenerated so the copy can safely run
 //! alongside the original.
 
-use crate::create::{self, CODE_FILE, DISK_FILE, ROM_FILE, VARS_FILE};
+use crate::create::{self, CODE_FILE, DISK_FILE, VARS_FILE};
 use crate::snapshots::refuse_unless_stopped;
 use crate::store::{self, MACHINE_FILE};
 use crate::throwaway::DELETE_WHEN_STOPPED;
@@ -26,6 +26,8 @@ const DROP_KEYS: &[&str] = &[
     "installer_command_line",
     "answer_disc",
     "stick",
+    // A key older versions wrote; its file is not copied.
+    "option_rom",
 ];
 
 /// Clones stopped machine `id` into a new machine named `name` and returns its id.
@@ -65,8 +67,8 @@ fn populate_copy(
         (&launch.firmware_code, CODE_FILE),
         (&launch.firmware_vars, VARS_FILE),
     ];
-    if let Some(rom) = &launch.option_rom {
-        files.push((rom, ROM_FILE));
+    if let Some(rom) = &launch.kosm_rom {
+        files.push((rom, crate::launch::KOSM_ROM_FILE));
     }
     for (from, target) in files {
         create::clone_or_copy(from, &dest.join(target))
@@ -100,11 +102,6 @@ fn populate_copy(
     map.insert("disk".into(), DISK_FILE.into());
     map.insert("firmware_code".into(), CODE_FILE.into());
     map.insert("firmware_vars".into(), VARS_FILE.into());
-    if launch.option_rom.is_some() {
-        map.insert("option_rom".into(), ROM_FILE.into());
-    } else {
-        map.remove("option_rom");
-    }
     if cloned_extras.is_empty() {
         map.remove("extra_disks");
     } else {

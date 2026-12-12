@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Surfaces Kosmodrom's library keeps itself (Mesa's `bridge/remote/PROTOCOL.md` section 7,
-//! protocol 1.9): a guest's kernel names a surface's pages to the library, with no surface mapper
-//! of Apple's device between. The library hands out a Metal texture over those pages
-//! ([`Texture`]), and the frame export copies it into a slot on a queue of its own ([`Queue`]),
-//! on the system's default Metal device, which is the library's and the one the slots are made
-//! on. So a guest's frames need no device of Apple's framework at all.
+//! protocol 1.9): a guest's kernel names a surface's pages to the library. The library hands out a
+//! Metal texture over those pages ([`Texture`]), and the frame export copies it into a slot on a
+//! queue of its own ([`Queue`]), on the system's default Metal device, which is the library's and
+//! the one the slots are made on.
 
-use guesthouse_pvg_sys::Showing;
+use crate::display::Showing;
 use std::ffi::c_void;
 
 /// `KOSM_SURFACE_OWN` of kosm_protocol.h: a mapping id with it names a surface the library keeps.

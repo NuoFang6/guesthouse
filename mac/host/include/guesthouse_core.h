@@ -20,16 +20,15 @@ char *guesthouse_machines_folder(void);
  * Free it with guesthouse_string_free. */
 char *guesthouse_machine_list(const char *folder);
 
-/* Finds the program `tool` ("qemu", "rmhost", "pvg-host" or "pvg-qemu") to run; the last two are
- * also checked for what they can do (--frames, pvg-fwd). `setting` is what Settings holds (NULL or
- * empty for nothing), `bundled` where the app bundle keeps its own copy (NULL for none). Returns
+/* Finds the program `tool` ("qemu", "rmhost", "pvg-host" or "share") to run. `setting` is what
+ * Settings holds (NULL or empty for nothing), `bundled` where the app bundle keeps its own copy (NULL for none). Returns
  * JSON, {"path", "source", "why"} (source: setting, environment, bundled or lab) or
  * {"error": "..."}. With signed_build (the app's code carries a Developer ID signature) only
  * `bundled` is looked at. */
 char *guesthouse_tool_locate(const char *tool, const char *setting, const char *bundled, bool signed_build);
 
 /* Adding a machine. `request` is JSON: name, cores, memory_mb, disk, firmware_code,
- * firmware_vars, option_rom (optional), host_memory_mb, host_cores. _check answers
+ * firmware_vars, host_memory_mb, host_cores. _check answers
  * {"problems": [...]} (empty when it can be made); _create makes it and answers {"id": "..."}
  * or {"problems": [...]}, and may take long when the files cannot be cloned. */
 char *guesthouse_machine_check(const char *request);
@@ -38,9 +37,6 @@ char *guesthouse_machine_create(const char *request);
 /* Changes a stopped machine's processors and memory: `request` is JSON, {"cores", "memory_mb",
  * "host_cores", "host_memory_mb"}. Answers {"ok": true} or {"problems": [...]}. */
 char *guesthouse_machine_set_hardware(const char *id, const char *request);
-
-/* Sets where machine `id`'s graphics device lives, "guarded" or "qemu". {"ok": true} or {"error"}. */
-char *guesthouse_machine_set_graphics(const char *id, const char *graphics);
 
 /* Grows stopped machine `id`'s raw disk image to `size_gb` GiB.
  * Answers {"ok": true, "size_bytes": N} or {"error": "..."}. */
@@ -118,8 +114,8 @@ char *guesthouse_start_check(const char *request);
 char *guesthouse_rule(const char *request);
 
 /* Records the pixels, scaling (100 or 200) and refresh rate (`refresh_hz`, 0 for 60 Hz)
- * machine `id`'s screen should have to fill its window, and for a running machine on the guarded
- * path sends it to the graphics process as its display mode, at most one a second, the last one
+ * machine `id`'s screen should have to fill its window, and for a running machine sends it to
+ * the graphics process as its display mode, at most one a second, the last one
  * winning. May wait a second or more: call it off the main thread. {"ok": true, "applied": true,
  * "mode": "WxH@R"} when the graphics process took it, {"ok": true, "applied": false, "why": "..."}
  * when nothing was sent, {"error": "..."}. */
@@ -167,10 +163,6 @@ char *guesthouse_machine_set_shared_folder(const char *id, const char *folder, b
 /* Checks whether `folder` can be safely shared with a guest.
  * Answers {"problem": null | "..."} or {"error": "..."}. */
 char *guesthouse_share_folder_problem(const char *folder);
-
-/* Sets the way Linux machine `id` reaches the GPU: "pvg" or "kosm" (its `guest_graphics`).
- * Answers {"ok": true} or {"error": "..."}. The guest follows from its next start. */
-char *guesthouse_machine_set_guest_graphics(const char *id, const char *way);
 
 /* Duplicates stopped machine `id` under `name`. If `throwaway_copy` is true, marks it to delete
  * itself when stopped. Answers {"id": "..."} or {"error": "..."}. */

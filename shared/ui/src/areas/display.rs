@@ -157,10 +157,6 @@ pub enum DisplayChoice {
     AmdCard,
     /// The card Android draws on.
     AndroidCard,
-    /// Mac graphics path (`Guarded Metal / PVG` vs `QEMU`).
-    GraphicsMode,
-    /// Mac Linux guest GPU way (`PVG` vs `Kosmodrom`).
-    LinuxGpuWay,
     /// Mac fullscreen target monitor.
     FullscreenMonitor,
 }

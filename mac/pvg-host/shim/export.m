@@ -368,7 +368,7 @@ pvg_export_close(void *opaque)
 // Surfaces Kosmodrom's library keeps itself (Mesa's bridge/remote/PROTOCOL.md section 7, protocol
 // 1.9): the library hands out a texture over the guest's pages, and what is here copies it into a
 // slot's texture, on a queue of its own on the system's default Metal device, which is the
-// library's device and the one the slots are made on. No device of Apple's framework is asked.
+// library's device and the one the slots are made on.
 
 enum {
    OWN_COMMITTED = 0,
@@ -495,8 +495,8 @@ pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture
 }
 
 // Copies a picture in memory into a slot's surface, with the processor: `width` by `height`
-// pixels of four bytes, blue first, rows with no gap. For the firmware's framebuffer on a machine
-// with no device of Apple's (src/export/early.rs); the alpha byte, which a firmware leaves at 0,
+// pixels of four bytes, blue first, rows with no gap. For the firmware's framebuffer
+// (src/export/early.rs); the alpha byte, which a firmware leaves at 0,
 // is written as opaque. `false` if the slot is not of that size.
 bool
 pvg_export_fill_slot(void *opaque, int32_t slot, const uint8_t *pixels, uint32_t width, uint32_t height)

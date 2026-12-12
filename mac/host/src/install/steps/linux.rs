@@ -16,9 +16,6 @@ use std::path::{Path, PathBuf};
 
 /// Where the installer's kernel and initrd are put in the machine's folder while it installs.
 const BOOT_FOLDER: &str = "installer-boot";
-/// The option ROM that gives the firmware its picture on the graphics device, as the machine's
-/// folder keeps it.
-pub(super) const OPTION_ROM: &str = "pvgfb.rom";
 
 /// The keys of `machine.json` that only the installer's start needs.
 const INSTALLER_KEYS: [&str; 5] =
@@ -32,12 +29,6 @@ pub(super) fn package_of(guest: Guest) -> Option<&'static Package> {
         Guest::Fedora => Some(&LINUX_FEDORA),
         Guest::Windows => None,
     }
-}
-
-/// The graphics device's option ROM, from the first of QEMU's folders that has one. QEMU keeps a
-/// device's ROMs in its data folder, beside the firmware.
-pub(super) fn find_option_rom(dirs: &[PathBuf]) -> Option<PathBuf> {
-    dirs.iter().map(|dir| dir.join(OPTION_ROM)).find(|path| path.is_file())
 }
 
 impl RealSteps<'_> {

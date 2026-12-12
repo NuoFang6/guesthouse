@@ -76,16 +76,10 @@ pub fn create_machine_in(
         "disk": disk_entry,
         "firmware_code": "code.fd",
         "firmware_vars": "vars.fd",
-        "graphics": "guarded",
     });
     if let Some(dir) = clean_dir {
         let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         settings["disk_folder"] = real_dir.display().to_string().into();
-    }
-    // A Linux machine the app installs takes its programs to Kosmodrom; its guest goes to the
-    // device by itself when this Mac has no Kosmodrom.
-    if guest.machine_kind() == crate::launch::LINUX {
-        settings["guest_graphics"] = crate::guest_graphics::NEW_LINUX.into();
     }
     fs::write(
         folder.join(MACHINE_FILE),
@@ -110,10 +104,7 @@ mod tests {
         assert_eq!(id, "windows-11");
         let listing = store::list(&machines).unwrap();
         let machine = &listing.machines[0];
-        assert_eq!(
-            (machine.name.as_str(), machine.kind.as_str(), machine.graphics.as_str()),
-            ("Windows 11", "windows", "guarded")
-        );
+        assert_eq!((machine.name.as_str(), machine.kind.as_str()), ("Windows 11", "windows"));
         assert!(machine.startable);
         assert!(
             create_machine(&machines, "Windows 11", Guest::Windows, 4, 6144)

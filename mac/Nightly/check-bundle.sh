@@ -59,8 +59,6 @@ check "main executable is arm64 Mach-O without SwiftUI" sh -c '
 ' sh "$app"
 check "QEMU's firmware is in Contents/Resources/qemu" test -s "$app/Contents/Resources/qemu/edk2-aarch64-code.fd" -a -s "$app/Contents/Resources/qemu/edk2-aarch64-vars.fd"
 check "the framebuffer option ROM is in Contents/Resources/qemu, a whole number of 16 KiB" \
-    test -s "$app/Contents/Resources/qemu/pvgfb.rom" -a "$(( $(wc -c <"$app/Contents/Resources/qemu/pvgfb.rom") % 16384 ))" -eq 0
-check "the same ROM for the device that has Kosmodrom alone is beside it" \
     test -s "$app/Contents/Resources/qemu/kosmfb.rom" -a "$(( $(wc -c <"$app/Contents/Resources/qemu/kosmfb.rom") % 16384 ))" -eq 0
 check "the libraries QEMU loads are in Contents/Frameworks" test -n "$(ls "$app/Contents/Frameworks" 2>/dev/null)"
 check "the notice and the licences are in the app" test -s "$app/Contents/Resources/NOTICE.txt" -a -s "$app/Contents/Resources/licences/Guesthouse-GPL-2.0.txt" -a -d "$app/Contents/Resources/qemu/licences"

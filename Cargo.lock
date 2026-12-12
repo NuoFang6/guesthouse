@@ -2738,14 +2738,6 @@ name = "guesthouse-pvg-host"
 version = "0.20.0"
 dependencies = [
  "guesthouse-basics",
- "guesthouse-pvg-sys",
- "libc",
-]
-
-[[package]]
-name = "guesthouse-pvg-sys"
-version = "0.20.0"
-dependencies = [
  "libc",
 ]
 

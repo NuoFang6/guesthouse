@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Builds the C and Objective-C files in `shim/` into one archive, on a macOS target only: the
-//! window, the frame export, and the rmframes files it speaks through. As in `guesthouse-pvg-sys`,
-//! the compiler is called as it is.
+//! frame export, and the rmframes files it speaks through. The compiler is called as it is.
 //!
 //! The rmframes files are plain C, the Mac app's `mac/rmframes/` with the publishing side beside it
 //! (see `shim/rmframes/SOURCE`), and are built without ARC: they release their dispatch objects
-//! themselves. The reading side goes into the archive too, for the crate's test; the program
-//! never calls it, so the linker leaves it out.
+//! themselves. The reading side goes into the archive too; the program never calls it, so the
+//! linker leaves it out.
 
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Objective-C, with ARC.
-const OBJECTIVE_C: [&str; 2] = ["shim/window.m", "shim/export.m"];
+const OBJECTIVE_C: [&str; 1] = ["shim/export.m"];
 /// Plain C.
 const C: [&str; 4] = [
     "shim/rmframes/rmframes_pub.c",
@@ -29,17 +28,8 @@ const HEADERS: [&str; 5] = [
     "shim/rmframes/rmframes_pub_internal.h",
     "shim/rmframes/rmframes_sub.h",
 ];
-const FRAMEWORKS: [&str; 9] = [
-    "AppKit",
-    "QuartzCore",
-    "CoreGraphics",
-    "Carbon",
-    "Metal",
-    "IOSurface",
-    "Foundation",
-    "CoreFoundation",
-    "Security",
-];
+const FRAMEWORKS: [&str; 6] =
+    ["CoreGraphics", "Metal", "IOSurface", "Foundation", "CoreFoundation", "Security"];
 const WARNINGS: [&str; 4] = ["-Wall", "-Wextra", "-Werror", "-O2"];
 
 fn run(command: &mut Command) {

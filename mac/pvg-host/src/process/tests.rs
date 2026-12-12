@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 use super::*;
+use std::os::unix::net::UnixStream;
 
 fn sizes(list: &[Mode]) -> Vec<(u16, u16)> {
     list.iter().map(|mode| (mode.width, mode.height)).collect()
@@ -21,27 +22,27 @@ fn one_mode_on_the_control_socket_is_a_size_and_several_are_the_list() {
 }
 
 #[test]
-fn a_window_mode_is_a_multiple_of_eight_wide_and_as_high_as_the_window() {
+fn a_size_s_mode_is_a_multiple_of_eight_wide_and_as_high_as_the_size() {
     let list = [(2560, 1440, 60), (1920, 1080, 60), (1280, 800, 60)];
     // The sizes a person made on 2026-11-27, in pixels of a screen of scale 1.
-    assert_eq!(sizes(&modes_for_window(1510, 731, &list)), [(1504, 731)]);
-    assert_eq!(sizes(&modes_for_window(1782, 832, &list)), [(1776, 832), (1280, 800)]);
-    assert_eq!(sizes(&modes_for_window(689, 456, &list)), [(688, 456)]);
-    assert_eq!(sizes(&modes_for_window(1316, 852, &list)), [(1312, 852), (1280, 800)]);
-    // A window the size of a listed mode has it once, first.
-    assert_eq!(sizes(&modes_for_window(1920, 1080, &list)), [(1920, 1080), (1280, 800)]);
+    assert_eq!(sizes(&modes_for_size(1510, 731, &list)), [(1504, 731)]);
+    assert_eq!(sizes(&modes_for_size(1782, 832, &list)), [(1776, 832), (1280, 800)]);
+    assert_eq!(sizes(&modes_for_size(689, 456, &list)), [(688, 456)]);
+    assert_eq!(sizes(&modes_for_size(1316, 852, &list)), [(1312, 852), (1280, 800)]);
+    // A size of a listed mode has it once, first.
+    assert_eq!(sizes(&modes_for_size(1920, 1080, &list)), [(1920, 1080), (1280, 800)]);
     // Too small or too large is held to what a desktop and the display take.
-    assert_eq!(sizes(&modes_for_window(100, 50, &list)), [(320, 320)]);
+    assert_eq!(sizes(&modes_for_size(100, 50, &list)), [(320, 320)]);
     assert_eq!(
-        sizes(&modes_for_window(9000, 9000, &list)),
+        sizes(&modes_for_size(9000, 9000, &list)),
         [(5120, 2880), (2560, 1440), (1920, 1080), (1280, 800)]
     );
     assert_eq!(
-        sizes(&modes_for_window(3440, 1440, &list)),
+        sizes(&modes_for_size(3440, 1440, &list)),
         [(3440, 1440), (2560, 1440), (1920, 1080), (1280, 800)]
     );
-    assert_eq!(sizes(&modes_for_window(6016, 3384, &list))[0], (5120, 2880));
-    for mode in modes_for_window(1511, 733, &list) {
+    assert_eq!(sizes(&modes_for_size(6016, 3384, &list))[0], (5120, 2880));
+    for mode in modes_for_size(1511, 733, &list) {
         assert_eq!(mode.hertz, 60);
         assert_eq!(mode.width % 8, 0);
     }
