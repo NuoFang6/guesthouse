@@ -321,6 +321,9 @@ list_running() {
         [ "${folder#/proc/}" != "$FROM_APP" ] || continue
         program=$(readlink "$folder/exe" 2>/dev/null) ||
             program=$(tr '\0' '\n' 2>/dev/null <"$folder/cmdline" | head -n 1)
+        # ruxn-mcp is the server an agent starts for itself: it runs no VM, and the agent's program keeps
+        # it open, so counting it would stop every update while an agent is connected.
+        [ "${program##*/}" != ruxn-mcp ] || continue
         case $program in
             "$real_root"/* | "$LIB_ROOT"/*) say "${folder#/proc/} ${program##*/}" ;;
         esac

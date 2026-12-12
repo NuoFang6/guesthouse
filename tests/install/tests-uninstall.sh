@@ -127,6 +127,16 @@ t_a_vm_of_this_install_stops_the_uninstall() {
     check_there "$H/.local/lib/guesthouse/current"
 }
 
+t_an_agents_server_does_not_stop_the_uninstall() {
+    install_plain
+    start_process_as "$H/.local/lib/guesthouse/1.0/ruxn-mcp"
+    answering 'yes\n' "$SHELL_UNDER_TEST" "$(uninstaller)"
+    stop_process
+    check_exit 0
+    check_not_said "Guesthouse is running"
+    check_gone "$H/.local/lib/guesthouse/current"
+}
+
 # Another install's VM, like a test run's, has its sockets in the same runtime folder.
 another_installs_vm() {
     start_process_as "$T/elsewhere/qemu/build/qemu-system-x86_64" \

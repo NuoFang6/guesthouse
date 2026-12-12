@@ -105,6 +105,17 @@ t_update_waits_for_a_vm() {
     check_old_version_works
 }
 
+t_update_goes_on_beside_an_agents_server() {
+    two_releases
+    start_process_as "$root/1.0/ruxn-mcp"
+    answering 'yes\n' "$SHELL_UNDER_TEST" "$root/current/install.sh" --update
+    stop_process
+    rm -f "$root/1.0/ruxn-mcp"
+    check_exit 0
+    check_not_said "Guesthouse is running"
+    [ "$(current_says)" = "guesthouse 2.0" ] || fail "version 2.0 doesn't run"
+}
+
 t_update_goes_on_beside_another_installs_vm() {
     two_releases
     another_installs_vm
