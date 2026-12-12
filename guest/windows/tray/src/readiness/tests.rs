@@ -27,16 +27,18 @@ fn each_rule_says_good_or_look_at() {
         "Power plan",
         "Game Mode",
         "Refresh rate",
-        "HDR",
         "Free space on C:",
         "Defender scanning",
     ] {
         assert_eq!(standing(&found, what), Some(Standing::LookAt), "{what}");
     }
-    assert!(found.iter().all(|c| c.button.is_some() && c.why.is_some()));
+    // HDR is a fact, not a fault: only the host knows whether its viewer shows it.
+    assert_eq!(standing(&found, "HDR"), Some(Standing::Good));
+    assert_eq!(found.iter().find(|c| c.what == "HDR").unwrap().value, "On");
+    assert!(found.iter().filter(|c| c.what != "HDR").all(|c| c.button.is_some() && c.why.is_some()));
     assert_eq!(found.iter().find(|c| c.what == "Refresh rate").unwrap().value, "60 Hz of 144 Hz");
     assert_eq!(found.iter().find(|c| c.what == "Power plan").unwrap().value, "Power saver");
-    assert_eq!(summary(&found).0, 7);
+    assert_eq!(summary(&found).0, 6);
 
     let good = Inputs {
         memory_integrity: Some(false),
@@ -49,7 +51,8 @@ fn each_rule_says_good_or_look_at() {
         defender_exclusions: Some(2),
     };
     let found = checks(&good);
-    assert_eq!(standing(&found, "HDR"), Some(Standing::ByDesign));
+    assert_eq!(standing(&found, "HDR"), Some(Standing::Good));
+    assert_eq!(found.iter().find(|c| c.what == "HDR").unwrap().value, "Off");
     assert_eq!(summary(&found), (0, "All good".into()));
     assert_eq!(found.iter().find(|c| c.what == "Free space on C:").unwrap().value, "41 GB free (41 %)");
 }

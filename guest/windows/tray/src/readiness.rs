@@ -153,26 +153,12 @@ pub fn checks(inputs: &Inputs) -> Vec<Check> {
             });
         }
     }
+    // What Windows has, as a fact. Whether the host's viewer shows HDR is the host's to know: on one that does, On
+    // is right, and nothing here can tell which host this is.
     for screen in inputs.screens.iter().filter(|s| s.hdr_on.is_some()) {
-        let on = screen.hdr_on == Some(true);
         let what = if inputs.screens.len() > 1 { format!("HDR, {}", screen.name) } else { "HDR".to_owned() };
-        out.push(if on {
-            Check {
-                what,
-                value: "On".into(),
-                standing: Standing::LookAt,
-                why: Some("The host's viewer shows SDR, so with HDR on colours can look washed out.".into()),
-                button: Some(DISPLAY),
-            }
-        } else {
-            Check {
-                what,
-                value: "Off".into(),
-                standing: Standing::ByDesign,
-                why: Some("The host's viewer shows SDR, so this is right.".into()),
-                button: None,
-            }
-        });
+        let value = if screen.hdr_on == Some(true) { "On" } else { "Off" };
+        out.push(Check { what, value: value.into(), standing: Standing::Good, why: None, button: None });
     }
     if let Some((free, total)) = inputs.c_drive.filter(|(_, total)| *total > 0) {
         let percent = free * 100 / total;
