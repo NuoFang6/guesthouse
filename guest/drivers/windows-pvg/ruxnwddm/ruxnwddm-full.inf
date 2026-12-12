@@ -14,7 +14,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ruxn%
 CatalogFile = ruxnwddm-full.cat
-DriverVer = 12/11/2026,0.3.239.0
+DriverVer = 12/12/2026,0.3.240.0
 PnpLockdown = 1
 
 [DestinationDirs]

@@ -46,7 +46,12 @@ void umd_inner_wait(UMD_DEVICE *dev)
 	umd_unlock(dev);
 }
 
-static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *dst, void *dxgi_context)
+// A blt-model present is ordered behind the frame on the CPU, not by a GPU
+// wait on the async fence (umd_async.c): the runtime's PresentCb for such a
+// present waits for the kernel context to reach it while it holds the device,
+// so the completer could never signal the fence it waits behind (run of
+// outprobe, 2026-12-12: PresentCb and the completer's signal both stood still).
+static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *dst, void *dxgi_context, BOOL blt)
 {
 	DXGIDDICB_PRESENT cb;
 	HRESULT hr;
@@ -61,7 +66,7 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 
 		if (shown && shown->display && shown->inner_token && shown->surface_token)
 			umd_blt_convert_primary(dev, shown);
-		if (!umd_async_order_present(dev))
+		if (blt || !umd_async_order_present(dev))
 			umd_inner_wait(dev);
 	}
 	umd_zero(&cb, sizeof(cb));
@@ -108,7 +113,7 @@ static HRESULT APIENTRY present(DXGI_DDI_ARG_PRESENT *args)
 	copy_to_destination(dev, (UMD_RESOURCE *)args->hSurfaceToPresent, args->SrcSubResourceIndex,
 			    (UMD_RESOURCE *)args->hDstResource, args->DstSubResourceIndex);
 	return submit_present(dev, (UMD_RESOURCE *)args->hSurfaceToPresent, (UMD_RESOURCE *)args->hDstResource,
-			      args->pDXGIContext);
+			      args->pDXGIContext, args->Flags.Blt);
 }
 
 // The newer present: several surfaces, of which the first is shown.
@@ -136,7 +141,7 @@ static HRESULT APIENTRY present1(DXGI_DDI_ARG_PRESENT1 *args)
 		copy_to_destination(dev, src, args->phSurfacesToPresent[0].SubResourceIndex,
 				    dst, args->DstSubResourceIndex);
 	}
-	return submit_present(dev, src, dst, args->pDXGIContext);
+	return submit_present(dev, src, dst, args->pDXGIContext, args->Flags.Blt);
 }
 
 // Resource i takes the identity of resource i + 1, the last that of the
