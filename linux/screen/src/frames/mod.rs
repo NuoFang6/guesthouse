@@ -13,6 +13,7 @@ pub mod slot_hold;
 pub mod socket_frames;
 pub mod stall;
 pub mod surface_formats;
+pub mod unlisted;
 pub mod views_fallback;
 
 use guest_cursor::CursorPicture;

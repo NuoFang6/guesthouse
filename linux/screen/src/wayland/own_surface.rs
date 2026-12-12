@@ -15,6 +15,7 @@ use crate::frames::dmabuf_feedback::{self, Reading, Tranche};
 use crate::frames::ring::is_dmabuf;
 use crate::frames::screen_frame::Placement;
 use crate::frames::surface_formats::{LINEAR, opaque_twin, pixel_bytes, shm_layout};
+use crate::frames::unlisted::{self, Unlisted};
 use crate::frames::{CpuFrame, RingSyncFds, SlotFrame};
 use crate::wayland::output_colours::{ColourTracker, OutputDescTag};
 use crate::wayland::pacing::{FrameDoneTag, FramePacer};
@@ -133,6 +134,8 @@ pub struct OwnSurface {
     hdr_key: Option<(u32, u32)>,
     hdr_ready: bool,
     pub dmabuf_failed: bool,
+    /// Frames in a layout the compositor doesn't list, which are never asked for.
+    pub unlisted: Unlisted,
     syncobj_mgr: Option<WpLinuxDrmSyncobjManagerV1>,
     syncobj_surface: Option<WpLinuxDrmSyncobjSurfaceV1>,
     sync_timelines: Option<(u32, WpLinuxDrmSyncobjTimelineV1, WpLinuxDrmSyncobjTimelineV1)>,
@@ -229,6 +232,7 @@ impl OwnSurface {
             hdr_key: None,
             hdr_ready: false,
             dmabuf_failed: false,
+            unlisted: Unlisted::default(),
             syncobj_mgr,
             syncobj_surface: None,
             sync_timelines: None,
@@ -334,6 +338,11 @@ impl OwnSurface {
     {
         let d = slot.descriptor;
         let is_dma = is_dmabuf(&slot.file);
+        if is_dma && !self.feedback_accepts(d.format.fourcc, d.format.modifier) {
+            self.unlisted.came(d.format, Instant::now());
+            return Ok(false);
+        }
+        self.unlisted.listed();
         self.place(placement, compositor, qh);
 
         // Byte-offset cropping (`cut_rect`) is only valid for CPU `wl_shm` slots; dmabufs (both
@@ -737,15 +746,17 @@ impl OwnSurface {
         )
     }
 
-    /// Returns whether the compositor's dmabuf feedback accepts the given `(fourcc, modifier)`.
+    /// What there is to say about frames the compositor doesn't list. Once they have stayed too long, the
+    /// surface counts as refused, so its owner falls back.
+    pub fn settle_unlisted(&mut self, now: Instant) -> Option<unlisted::Note> {
+        let note = self.unlisted.settle(now)?;
+        self.dmabuf_failed |= note.gave_up;
+        Some(note)
+    }
+
+    /// Whether the compositor lists a frame of this format and layout for this surface.
     pub fn feedback_accepts(&self, fourcc: u32, modifier: u64) -> bool {
-        if self.last_tranches.is_empty() {
-            return true;
-        }
-        let opaque = opaque_twin(fourcc);
-        self.last_tranches
-            .iter()
-            .any(|t| t.formats.contains(&(opaque, modifier)) || t.formats.contains(&(fourcc, modifier)))
+        dmabuf_feedback::lists(&self.last_tranches, fourcc, modifier)
     }
 
     pub fn hide(&mut self) {

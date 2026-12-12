@@ -6,6 +6,8 @@ use guesthouse_frame_socket::Format;
 use rustix::io::pread;
 use std::os::fd::OwnedFd;
 
+use super::surface_formats::opaque_twin;
+
 /// Each entry of the format table: the fourcc, four bytes of padding, then the modifier.
 const ENTRY_BYTES: usize = 16;
 
@@ -98,6 +100,19 @@ pub fn describe(tranches: &[Tranche], ours: Option<(u32, u64)>) -> String {
     )
 }
 
+/// Whether the compositor lists a frame of this format and layout, as it is or without its alpha, which is
+/// how a frame is put on a surface. A compositor that has said nothing yet, or whose table couldn't be read,
+/// isn't taken to refuse anything.
+pub fn lists(tranches: &[Tranche], fourcc: u32, modifier: u64) -> bool {
+    if tranches.iter().all(|tranche| tranche.formats.is_empty()) {
+        return true;
+    }
+    let opaque = opaque_twin(fourcc);
+    tranches
+        .iter()
+        .any(|t| t.formats.contains(&(opaque, modifier)) || t.formats.contains(&(fourcc, modifier)))
+}
+
 /// What of the compositor's list to offer the daemon. A compositor on another card than the guest's
 /// lists its own card's tiles, which the guest's card can't lay a frame out in, so only rows count.
 pub fn offered_to_daemon(tranches: &[Tranche], on_another_card: bool) -> Vec<Format> {
@@ -123,6 +138,21 @@ pub fn offered_formats(tranches: &[Tranche]) -> Vec<Format> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compositor_that_lists_only_tiles_doesnt_list_rows() {
+        // Hyprland 0.57.2 on an RTX 5090: every format in the card's tiles and with no layout said, none in rows.
+        const XR24: u32 = 0x3432_5258;
+        const AR24: u32 = 0x3432_5241;
+        const TILES: u64 = 0x0300_0000_0060_6014;
+        const UNSAID: u64 = 0x00ff_ffff_ffff_ffff;
+        let hyprland = [Tranche { scanout: false, formats: vec![(XR24, TILES), (XR24, UNSAID)] }];
+        assert!(lists(&hyprland, XR24, TILES));
+        assert!(lists(&hyprland, AR24, TILES), "shown without its alpha");
+        assert!(!lists(&hyprland, XR24, 0), "rows: asking for these ends the program");
+        assert!(lists(&[], XR24, 0), "nothing said yet");
+        assert!(lists(&[Tranche::default()], XR24, 0), "a table that couldn't be read");
+    }
 
     #[test]
     fn another_cards_tiles_are_not_offered_to_the_daemon() {

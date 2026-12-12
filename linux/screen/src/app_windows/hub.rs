@@ -718,6 +718,9 @@ impl AppWindowsHub {
                 return;
             }
         }
+        let now = Instant::now();
+        let unlisted: Vec<_> = self.views.values_mut().filter_map(|v| v.own.settle_unlisted(now)).collect();
+        unlisted.iter().for_each(|note| self.log(&note.text));
         // Fallback tiled -> linear -> memory if any OwnSurface had dmabuf failure.
         if self.views.values().any(|v| v.own.dmabuf_failed) {
             if let Some(tok) = self.socket_fd_token.take() {

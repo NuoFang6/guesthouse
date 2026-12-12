@@ -731,13 +731,18 @@ impl WaylandScreen {
         if let Some(sock) = self.session.gpu_socket.as_mut() {
             sock.keep_up();
         }
+        let unlisted = self.own_surface.as_mut().and_then(|own| own.settle_unlisted(Instant::now()));
+        let rows_unlisted = unlisted.as_ref().is_some_and(|note| note.gave_up && note.rows);
+        if let Some(note) = unlisted {
+            self.session.log(&note.text);
+        }
         // Handle dmabuf import failure automatically: tiles -> linear -> memory frames.
         if self.own_surface.as_ref().is_some_and(|o| o.dmabuf_failed) {
             if !self.vulkan_tried && !self.session.memory_frames {
                 self.try_enable_vulkan_offload();
             }
             if !self.use_vulkan {
-                if self.wants_tiles {
+                if self.wants_tiles && !rows_unlisted {
                     self.session
                         .log("frames: tiled dmabuf refused by compositor; falling back to linear dmabuf");
                     self.wants_tiles = false;
