@@ -130,3 +130,18 @@ Machines and their disks are kept in `~/.local/share/guesthouse`. New Machine ca
 To remove it, run `~/.local/lib/guesthouse/current/uninstall.sh`. It refuses while one of its VMs is running, and removes what's in the manifest and nothing else, and a file that has changed since the install stays. The bridge helper and the clock helper go too, with one `sudo`, unless another install has replaced them since, and so does swtpm's AppArmor rule. Your machines stay too, unless you pass `--delete-machines` and then type the folder's name. The driver files the app copied from NVIDIA's installer stay, and it says where. Packages stay, as something else may use them, and it lists them.
 
 The oldest systems it's meant for are Ubuntu 24.04 and Debian 13: it needs glibc 2.39, a Vulkan driver for the app and screen windows (Mesa's, or NVIDIA's own), and Wayland or X11 (the screen viewer has no GTK dependency; HDR uses Wayland color management directly). I've installed it on those two in containers with no GPU, but not on a real desktop of either. It has also run on Fedora, on CachyOS, which has Arch's layout, and on openSUSE.
+
+## Guesthouse Tools (manual Windows install)
+
+Guesthouse installs Guesthouse Tools during unattended Windows setup and keeps them updated on each start.
+
+To repair, reinstall, or install them by hand in an x64 Windows VM on a Linux host, copy `guesthouse-tools-setup.exe` from your host install into the guest and run it as Administrator:
+
+- `install.sh` or AppImage install: `~/.local/lib/guesthouse/current/guest/guesthouse-tools-setup.exe`
+- Native package (`apt`, `dnf`, `pacman`): `/usr/libexec/guesthouse/guest/guesthouse-tools-setup.exe`
+
+The setup installs the guest agent and service (`guesthouse-guest.exe`), the guest window and tray app (`guesthouse-guest-app.exe`), and the signed display driver (`GuesthouseDisplay`). Pass `--silent` for an unattended run, or remove it from Settings > Apps ("Guesthouse Tools").
+
+If you installed Windows by hand without Guesthouse's unattended setup, also copy that machine's token from `~/.local/share/guesthouse/machines/<name>/guest.token` on the host into `C:\ProgramData\Guesthouse\token.txt` inside the guest (readable only by `SYSTEM` and `Administrators`), then restart the `GuesthouseAgent` service or the VM so the host can connect to the guest.
+
+On Apple silicon hosts, the standalone Windows ARM64 graphics driver setup (`Guesthouse Graphics`) is published at `https://files.ruxn.com/p/guesthouse-windows-driver/` (`guesthouse-windows-setup-latest.json`).
