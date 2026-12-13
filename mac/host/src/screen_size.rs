@@ -8,7 +8,8 @@
 //! as its one display mode (`modes WxH@R` on the control socket), which offers it to the guest;
 //! a guest whose driver follows the device's modes (our Linux driver does) takes it. At most one
 //! a second for each machine, the last one winning. The scaling is not sent: a Linux guest is
-//! given its scale when it starts (`launch::SCALE_FILE`).
+//! given its scale when it starts (`launch::SCALE_FILE`). A mode the graphics process took is
+//! kept in the machine's folder (`tell`), and the machine starts in it next time.
 
 use guesthouse_basics::capped_line::read_capped_line;
 use std::collections::HashMap;
@@ -147,6 +148,22 @@ pub fn send(id: &str, control: &Path, wanted: Wanted) -> Result<Told, String> {
     }
 }
 
+/// Sends `wanted` to `machine`'s graphics process (`send`) and, once it took the mode, keeps it as
+/// the first mode of the machine's next start (`store::remember_screen_mode`). The screen's window
+/// calls this, in its own process; the file it writes is the machine's `screen-mode`, which the
+/// agent only reads when it starts the machine, never `machine.json`.
+pub fn tell(machine: &crate::store::Machine, wanted: Wanted) -> Result<Told, String> {
+    let Some(launch) = &machine.launch else {
+        return Ok(Told::NotSent("the machine is not started by the app, so nothing is sent".into()));
+    };
+    let told = send(&machine.id, &launch.host_control, wanted)?;
+    if let Told::Applied(mode) = &told {
+        // A folder that cannot be written to only loses that: the size was applied all the same.
+        let _ = crate::store::remember_screen_mode(Path::new(&machine.folder), &machine.kind, mode);
+    }
+    Ok(told)
+}
+
 /// The longest answer taken from the graphics process. Its answers are a few numbers.
 const LONGEST_ANSWER: usize = 64 * 1024;
 
@@ -193,8 +210,14 @@ mod tests {
     /// `answer` and writes the line down.
     fn graphics(name: &str, answer: &'static str) -> (std::path::PathBuf, std::sync::mpsc::Receiver<String>) {
         let path = std::env::temp_dir().join(format!("gh-size-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let heard = graphics_at(&path, answer);
+        (path, heard)
+    }
+
+    /// The stand-in graphics process on the socket at `path`.
+    fn graphics_at(path: &Path, answer: &'static str) -> std::sync::mpsc::Receiver<String> {
+        let _ = std::fs::remove_file(path);
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
         let (heard, lines) = std::sync::mpsc::channel();
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -204,7 +227,7 @@ mod tests {
                 writeln!(&stream, "{answer}").unwrap();
             }
         });
-        (path, lines)
+        lines
     }
 
     fn sized(width_px: u32) -> Wanted {
@@ -244,6 +267,71 @@ mod tests {
         let lines: Vec<String> = heard.try_iter().collect();
         assert_eq!(lines, ["modes 1024x800@60", "modes 1600x800@60"]);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// A machine the app starts, in a machines folder of its own, with `name` as its name and id:
+    /// sizes are paced by id, so each test has its own.
+    fn a_machine(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("gh-tell-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let machines = root.join("Machines");
+        std::fs::create_dir_all(&machines).unwrap();
+        let source = |file: &str| {
+            let path = root.join(file);
+            std::fs::write(&path, file).unwrap();
+            path
+        };
+        let request = crate::create::NewMachine {
+            name: name.into(),
+            cores: 2,
+            memory_mb: 4096,
+            disk: source("disk"),
+            firmware_code: source("code"),
+            firmware_vars: source("vars"),
+            disk_folder: None,
+            host_memory_mb: 16384,
+            host_cores: 8,
+        };
+        crate::create::create(&machines, &request).unwrap();
+        (root, machines)
+    }
+
+    #[test]
+    fn a_size_the_graphics_process_took_is_the_one_the_machine_starts_in_next() {
+        use crate::store;
+        let (root, machines) = a_machine("took");
+        let machine = store::find(&machines, "took").unwrap();
+        let first_before = machine.modes[0].clone();
+        let control = machine.launch.as_ref().unwrap().host_control.clone();
+        std::fs::create_dir_all(control.parent().unwrap()).unwrap();
+        let heard = graphics_at(&control, "ok 1 modes");
+        assert_eq!(tell(&machine, sized(1440)), Ok(Told::Applied("1440x800@60".into())));
+        assert_eq!(heard.recv().unwrap(), "modes 1440x800@60");
+        let folder = Path::new(&machine.folder);
+        assert_eq!(std::fs::read_to_string(folder.join(store::SCREEN_MODE_FILE)).unwrap(), "1440x800@60\n");
+        let next = store::find(&machines, "took").unwrap();
+        assert_ne!(first_before, "1440x800@60");
+        assert_eq!(next.modes[0], "1440x800@60", "the next start offers it first");
+        assert_eq!(next.launch.unwrap().modes[0], "1440x800@60");
+        assert!(!folder.join(format!("{}.new", store::SCREEN_MODE_FILE)).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_size_the_graphics_process_refused_or_never_got_is_not_kept() {
+        use crate::store;
+        let (root, machines) = a_machine("refused");
+        let machine = store::find(&machines, "refused").unwrap();
+        let file = Path::new(&machine.folder).join(store::SCREEN_MODE_FILE);
+        // No graphics process: not sent, nothing kept.
+        assert!(matches!(tell(&machine, sized(1440)), Ok(Told::NotSent(_))));
+        assert!(!file.exists());
+        let control = machine.launch.as_ref().unwrap().host_control.clone();
+        std::fs::create_dir_all(control.parent().unwrap()).unwrap();
+        let _heard = graphics_at(&control, "error the device refused the modes");
+        assert!(tell(&machine, sized(1440)).is_err());
+        assert!(!file.exists(), "a refused size is not the next start's");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

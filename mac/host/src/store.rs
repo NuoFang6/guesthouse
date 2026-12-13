@@ -485,7 +485,11 @@ pub fn remember_screen_mode(folder: &Path, _kind: &str, mode: &str) -> io::Resul
     if !is_mode(mode) {
         return Ok(());
     }
-    fs::write(folder.join(SCREEN_MODE_FILE), format!("{mode}\n"))
+    // Through a file beside it renamed over it, so an agent starting the machine meanwhile reads
+    // the old mode or the new one, never half of one.
+    let next = folder.join(format!("{SCREEN_MODE_FILE}.new"));
+    fs::write(&next, format!("{mode}\n"))?;
+    fs::rename(&next, folder.join(SCREEN_MODE_FILE))
 }
 
 /// What starting needs, when the machine names its firmware files.

@@ -539,10 +539,9 @@ impl ScreenSession {
                 refresh_hz: guesthouse_core::screen_size::clamp_refresh_hz(wanted.refresh_hz as u32),
             };
             let _ = guesthouse_core::screen_size::record(&id, core_w);
+            // Sent, and once taken kept as the size the machine starts in next time.
             let not_taken = match store::default_folder().and_then(|m| store::find(&m, &id).ok()) {
-                Some(m) => m.launch.is_some_and(|l| {
-                    guesthouse_core::screen_size::send(&id, &l.host_control, core_w).is_err()
-                }),
+                Some(m) => guesthouse_core::screen_size::tell(&m, core_w).is_err(),
                 None => false,
             };
             me.size_not_taken.store(not_taken, Ordering::Relaxed);

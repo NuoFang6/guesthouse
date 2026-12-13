@@ -381,22 +381,10 @@ pub unsafe extern "C" fn guesthouse_machine_set_wanted_screen(
     })
 }
 
-/// Sends machine `id`'s wanted size to its graphics process.
+/// Sends machine `id`'s wanted size to its graphics process, and keeps it once taken.
 fn tell_screen(id: &str, wanted: crate::screen_size::Wanted) -> Result<crate::screen_size::Told, String> {
-    use crate::screen_size::Told;
     let machines = store::default_folder().ok_or("no machines folder")?;
-    let machine = store::find(&machines, id)?;
-    let Some(launch) = machine.launch else {
-        return Ok(Told::NotSent("the machine is not started by the app, so nothing is sent".into()));
-    };
-    let told = crate::screen_size::send(id, &launch.host_control, wanted)?;
-    if let Told::Applied(mode) = &told {
-        // The machine starts in it next time (store::default_modes). A folder that cannot be
-        // written to only loses that: the size was applied all the same.
-        let folder = std::path::Path::new(&machine.folder);
-        let _ = store::remember_screen_mode(folder, &machine.kind, mode);
-    }
-    Ok(told)
+    crate::screen_size::tell(&store::find(&machines, id)?, wanted)
 }
 
 /// Asks machine `id`'s graphics process how it is doing, over its control socket. Returns the
