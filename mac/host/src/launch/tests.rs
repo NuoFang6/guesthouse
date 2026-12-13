@@ -188,6 +188,7 @@ fn a_linux_machine_gets_a_network_its_scale_and_sound_and_nothing_else_changes()
     ];
     want.splice(rtc + 2..rtc + 2, files.map(String::from));
     want.truncate(want.len() - 4);
+    want.extend(["-device", RNG_DEVICE].map(String::from));
     for (index, (got, want)) in got.iter().zip(&want).enumerate() {
         assert_eq!(got, want, "argument {index}");
     }
@@ -600,6 +601,22 @@ fn tpm_adds_emulator_chardev_and_tis_device_last() {
         "-device".to_owned(),
         "tpm-tis-device,tpmdev=tpm0".to_owned(),
     ]));
+}
+
+/// A Linux machine gets the Mac's random numbers, after the devices it names by slot; a Windows
+/// machine, which has no driver for the device, does not.
+#[test]
+fn a_linux_machine_gets_a_random_number_device_and_windows_does_not() {
+    let linux = qemu_args(&Launch { kind: LINUX.into(), ..launch() });
+    let at = linux.iter().position(|arg| arg == RNG_DEVICE).expect("the device");
+    assert_eq!(linux[at - 1], "-device");
+    let nic = linux.iter().position(|arg| arg.starts_with("virtio-net-pci")).expect("a network card");
+    assert!(nic < at);
+    assert_eq!(linux.iter().filter(|arg| arg.contains("virtio-rng")).count(), 1);
+    for kind in ["windows", "other"] {
+        let other = qemu_args(&Launch { kind: kind.into(), ..launch() });
+        assert!(!other.iter().any(|arg| arg.contains("virtio-rng")), "{kind}");
+    }
 }
 
 /// A Linux machine that asks for its memory to be given back gets the balloon after every other

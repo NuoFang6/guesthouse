@@ -64,6 +64,10 @@ pub const SHARE_MOUNT_TAG: &str = "guesthouse-share";
 /// programs.
 pub const TSO_FILE: &str = "opt/com.ruxn.guesthouse/tso";
 
+/// A Linux machine's source of random numbers (QEMU's built-in backend reads the Mac's). Windows
+/// has no driver for it on the Mac's install path.
+pub const RNG_DEVICE: &str = "virtio-rng-pci,id=rng";
+
 /// A Linux machine's balloon, when its `machine.json` asks for memory to be given back
 /// (`Launch::memory_give_back`). The guest reports blocks of memory it has free (free page
 /// reporting, 2 MiB blocks in Linux), and QEMU gives them back to the Mac
@@ -478,6 +482,12 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
             "-device",
             "tpm-tis-device,tpmdev=tpm0",
         ]);
+    }
+    // The Mac's random numbers for a Linux guest's pool: the firmware passes no seed and
+    // Hypervisor.framework shows the guest no RNDR, so without it the kernel seeds itself from
+    // timing alone. After the devices a guest names by slot, before the balloon.
+    if linux {
+        add(&["-device", RNG_DEVICE]);
     }
     // After every other device, so that turning it on moves none of them on the bus: a Linux
     // guest names its network card by its slot.
