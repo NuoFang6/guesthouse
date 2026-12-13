@@ -5,12 +5,13 @@ pub const WINDOWS_EDITION: &str = "Windows 11 Pro";
 
 /// The Windows 11 editions a guest runs here, best first, each with the KMS client key Microsoft
 /// publishes for it. The key only tells Setup which edition to install, so it never stops to ask;
-/// Windows stays unactivated. A disc with both installs Pro, as it always did. These are the editions
-/// an install has been run with here. Another one goes in with its key once it has been.
-pub const WINDOWS_EDITIONS: [(&str, &str); 2] = [
+/// Windows stays unactivated. Pro and IoT Enterprise LTSC keep their original priority. Pro N is a
+/// separate edition, with its own image name and key.
+pub const WINDOWS_EDITIONS: [(&str, &str); 3] = [
     (WINDOWS_EDITION, "W269N-WFGWX-YVC9B-4J6C9-T83GX"),
     // The IoT LTSC disc carries no Pro image at all.
     ("Windows 11 IoT Enterprise LTSC", "KBN8V-HFGQ4-MGXVD-347P6-PDQGT"),
+    ("Windows 11 Pro N", "MH37W-N47XK-V7XM9-C7227-GCQG9"),
 ];
 
 /// The key that picks `edition` in Setup, when it is one of the editions above.

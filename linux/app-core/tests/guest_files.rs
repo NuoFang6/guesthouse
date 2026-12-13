@@ -292,7 +292,7 @@ fn the_only_keys_are_the_published_ones_that_activate_nothing() {
     let keys: Vec<&str> = guesthouse_app_core::iso::WINDOWS_EDITIONS.iter().map(|(_, key)| *key).collect();
     assert_eq!(
         keys,
-        ["W269N-WFGWX-YVC9B-4J6C9-T83GX", "KBN8V-HFGQ4-MGXVD-347P6-PDQGT"],
+        ["W269N-WFGWX-YVC9B-4J6C9-T83GX", "KBN8V-HFGQ4-MGXVD-347P6-PDQGT", "MH37W-N47XK-V7XM9-C7227-GCQG9"],
         "adding another key is a decision, and one that would activate Windows is not one this makes"
     );
 }

@@ -31,13 +31,25 @@ fn the_wim_reader_takes_the_images_a_block_lists() {
     assert!(images_in(xml).is_empty(), "a build that is no number is passed over");
     let xml = "<IMAGE INDEX=\"1\"><NAME>Windows 11 Pro</NAME><ARCH>9</ARCH><BUILD>26100</BUILD></IMAGE>";
     assert_eq!(images_in(xml), [("Windows 11 Pro".into(), "Windows 11 Pro".into(), 26100, WIM_AMD64.into())]);
-    let text: Vec<u8> = "<WIM/>".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let xml = "<WIM><IMAGE INDEX=\"1\"><NAME>Windows 11 Pro N</NAME><WINDOWS><ARCH>9</ARCH>\
+               <VERSION><BUILD>28000</BUILD></VERSION></WINDOWS></IMAGE></WIM>";
+    let text: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let mut file = vec![0; WIM_HEADER_SIZE];
     file[..8].copy_from_slice(WIM_MAGIC);
     file[WIM_XML_ENTRY..WIM_XML_ENTRY + 8].copy_from_slice(&(text.len() as u64 | 1 << 56).to_le_bytes());
     file[WIM_XML_ENTRY + 8..WIM_XML_ENTRY + 16].copy_from_slice(&(WIM_HEADER_SIZE as u64).to_le_bytes());
     file.extend(text);
-    assert_eq!(wim_xml(&mut file.as_slice()).as_deref(), Some("<WIM/>"));
+    let read = wim_xml(&mut file.as_slice()).unwrap();
+    assert_eq!(read, xml);
+    let images = images_in(&read);
+    let [(name, _, build, architecture)] = images.as_slice() else {
+        panic!("expected exactly one image, got {images:?}");
+    };
+    assert_eq!((name.as_str(), *build, architecture.as_str()), ("Windows 11 Pro N", 28000, WIM_AMD64));
+    assert_eq!(edition_key(name), Some("MH37W-N47XK-V7XM9-C7227-GCQG9"));
+    let answer = fill(TEMPLATE, "UTC", "guest", "secret", Some(name));
+    assert!(answer.contains("<Value>Windows 11 Pro N</Value>"));
+    assert!(answer.contains("<Key>MH37W-N47XK-V7XM9-C7227-GCQG9</Key>"));
     assert_eq!(wim_xml(&mut &b"not a wim"[..]), None);
 }
 
