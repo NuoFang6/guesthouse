@@ -198,6 +198,13 @@ impl GpuSlotTracker {
         }
     }
 
+    /// The GPU is done with the frame in `slot` of `generation`. Metal's completion knows only
+    /// those two, so the frame is found by them, whatever its size.
+    pub fn finish_gpu_read_at(&mut self, generation: u32, slot: u32) -> Option<FrameSlotToken> {
+        let token = self.in_flight.keys().copied().find(|t| t.generation == generation && t.slot == slot)?;
+        self.finish_gpu_read(token)
+    }
+
     pub fn finish_presenting(&mut self, token: FrameSlotToken, succeeded: bool) -> Vec<FrameSlotToken> {
         if let Some(count) = self.in_flight.get_mut(&token) {
             if *count <= 1 {
@@ -591,6 +598,20 @@ mod tests {
         assert_eq!(tracker.finish_gpu_read(token(1, 1)), None);
         assert_eq!(tracker.held_count(), 1);
         assert_eq!(tracker.drain_all(), vec![token(1, 1)]);
+
+        // Metal's completion knows the slot and generation, not the size: the frame is still let go.
+        let mut tracker = GpuSlotTracker::default();
+        for slot in 0..3 {
+            tracker.begin_presenting(token(slot, 1));
+            tracker.add_gpu_read(token(slot, 1));
+            tracker.finish_presenting(token(slot, 1), true);
+        }
+        assert_eq!(tracker.held_count(), 3);
+        assert_eq!(tracker.finish_gpu_read_at(1, 0), Some(token(0, 1)));
+        assert_eq!(tracker.finish_gpu_read_at(1, 1), Some(token(1, 1)));
+        assert_eq!(tracker.finish_gpu_read_at(1, 2), None);
+        assert_eq!(tracker.finish_gpu_read_at(1, 7), None);
+        assert_eq!(tracker.held_count(), 1);
 
         let mut mailbox = MetalPresentMailbox::default();
         let f0 = PendingMetalFrame { token: token(0, 1), host_time: 10, signal_value: 1 };

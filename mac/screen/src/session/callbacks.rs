@@ -49,8 +49,7 @@ pub unsafe extern "C" fn cb_metal_completed(ctx: *mut c_void, generation: u32, s
         return;
     }
     let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
-    let tok = FrameSlotToken { generation, slot, width: 0, height: 0 };
-    let rel = s.metal.0.lock().unwrap().gpu_slots.finish_gpu_read(tok);
+    let rel = s.metal.0.lock().unwrap().gpu_slots.finish_gpu_read_at(generation, slot);
     if let Some(r) = rel {
         s.release_slot(r.generation, r.slot);
     }
