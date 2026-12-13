@@ -352,6 +352,11 @@ pub fn status(m: &Machine, running: bool) -> Value {
             (Value::Null, ended.or_else(|| needs_command.then(|| words::OLDER_WINDOWS.to_owned())))
         }
     };
+    // Shown with whatever else the page says, as it is about the clock, not the driver.
+    let message = match (message, guest.filter(|_| helper_is_old(m.folder)).map(words::old_helper)) {
+        (Some(message), Some(helper)) => Some(format!("{message} {helper}")),
+        (message, helper) => message.or(helper),
+    };
     let waiting_for_command = needs_command && matches!(driver_stage, Some((Stage::Waiting, _)));
     let clipboard =
         clipboard_parts::status(m.folder, &facts, stage.as_ref().map(|(s, p)| (s, p)), needs_command);
@@ -366,6 +371,11 @@ pub fn status(m: &Machine, running: bool) -> Value {
     })
 }
 
+/// The machine's helper said a version before the one that sets the clock after the Mac sleeps.
+fn helper_is_old(folder: &Path) -> bool {
+    crate::guest_channel::reported_helper(folder).is_some_and(|v| v < crate::guest_channel::HELPER_VERSION)
+}
+
 fn pending_json(pending: &Pending, stage: &str) -> Value {
     json!({"action": pending.action.name(), "version": pending.version, "stage": stage})
 }
@@ -373,6 +383,7 @@ fn pending_json(pending: &Pending, stage: &str) -> Value {
 /// The page's sentences, here so the tests hold them.
 pub mod words {
     use super::request::Last;
+    use crate::install::plan::Guest;
 
     pub const OLDER_WINDOWS: &str = "This machine was installed before driver updates were possible. \
         When you choose a button below, Guesthouse shows one command to run once inside Windows.";
@@ -396,6 +407,18 @@ pub mod words {
                 "Driver {version} goes in at the machine's next start. {title} restarts once by itself if needed."
             )
         }
+    }
+
+    /// A helper from before `guest_channel::HELPER_VERSION` 2: what happens and what brings the new one.
+    pub fn old_helper(guest: Guest) -> String {
+        let how = match guest {
+            Guest::Windows => "A newer Guesthouse brings the new one",
+            _ => "A newer driver package brings the new one",
+        };
+        format!(
+            "This machine's guest helper is older than this Guesthouse, so {}'s clock can stay behind after the Mac sleeps. {how}.",
+            guest.title()
+        )
     }
 
     pub fn needs_restart(version: &str) -> String {

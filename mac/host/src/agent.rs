@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod clock;
 mod guard;
 mod install;
 use install::{Sizes, Tools};
@@ -144,6 +145,10 @@ struct Slot {
     status: Option<Status>,
     /// Counts starts: a watcher of an older run does nothing.
     run: u64,
+    /// The run with a clock check in flight, if any.
+    clock_check: Option<u64>,
+    /// The run in which a guest helper too old for the clock was dealt with (`clock`).
+    old_helper: Option<u64>,
     /// Counts what the user asked since: a shutdown timer does nothing once a force off began.
     ticket: u64,
     pid: Option<Pid>,
@@ -167,6 +172,7 @@ impl Slot {
 
 struct Shared {
     config: Config,
+    wake: clock::Wake,
     slots: Mutex<BTreeMap<String, Slot>>,
     /// Each machine's pairing, the shared host-timed one (`pairing.rs`).
     pairing: guesthouse_remote_view_core::session::Sessions,
@@ -200,6 +206,7 @@ impl Agent {
         let agent = Agent {
             shared: Arc::new(Shared {
                 config,
+                wake: clock::Wake::new(),
                 slots: Mutex::new(BTreeMap::new()),
                 pairing: guesthouse_remote_view_core::session::Sessions::default(),
                 subscribers: Mutex::new(Vec::new()),
@@ -254,6 +261,10 @@ impl Agent {
                 requested(signed, rmhost.as_deref()),
             ),
             Op::Shutdown { machine } => self.shut_down(&machine),
+            Op::SyncClock { machine } => {
+                self.sync_clock(Some(&machine));
+                Ok(())
+            }
             Op::ForceOff { machine } => self.force_off(&machine),
             Op::Install {
                 name,

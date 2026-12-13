@@ -7,6 +7,7 @@
 # the Mac app takes (GUESTHOUSE_DRIVER_DIR) and puts on a disk labelled RUXN:
 #   install.sh                          installs the four below (and with --gnome or
 #                                       --plasma one of the last two), says how on /dev/ttyAMA0
+#   guesthouse-guest-agent.py           the Mac's guest helper, put in place of an older one
 #   pvg-dkms_V_all.deb                  the kernel driver's sources, built by DKMS
 #   pvg-mesa_V_arm64.deb                our Mesa in /opt/pvg-mesa
 #   kosm-mesa_V_arm64.deb               Kosmodrom's Vulkan driver in /opt/kosm-mesa, every
@@ -158,6 +159,7 @@ $vm ssh 'tar -C ~/pkg-out -cf - .' | tar -C "$out" -xf -
 # The system the packages were made on is the one install.sh takes.
 sed -e "s|@VERSION@|$version|" -e "s|@SYSTEM@|$system|" "$here/install.sh" > "$out/install.sh"
 chmod 755 "$out/install.sh"
+pvg_copy_helper "$root" "$out"
 pvg_write_manifest "$out" "$version"
 ls -l "$out"
 cat "$out/$pvg_manifest_name"

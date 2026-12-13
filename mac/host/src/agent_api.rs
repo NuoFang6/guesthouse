@@ -97,14 +97,17 @@ pub unsafe extern "C" fn guesthouse_agent_set_build(
     }
 }
 
-/// Whether the agent has nothing running and nobody listening.
+/// The XPC server calls once a second to check for wake and whether the agent may leave.
 ///
 /// # Safety
 /// `agent` came from `guesthouse_agent_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn guesthouse_agent_is_idle(agent: *const Agent) -> bool {
     // SAFETY: as the caller promises.
-    unsafe { agent.as_ref() }.is_some_and(Agent::is_idle)
+    unsafe { agent.as_ref() }.is_some_and(|agent| {
+        agent.check_for_wake();
+        agent.is_idle()
+    })
 }
 
 /// Answers on the socket at `path` until the agent is idle. Returns 0 when it ended idle, 1

@@ -59,6 +59,7 @@ pub fn serve(agent: &Agent, path: &Path) -> Result<(), ServeError> {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(ACCEPT_POLL),
             Err(error) => return Err(error.into()),
         }
+        agent.check_for_wake();
         if !agent.is_idle() {
             idle_since = Instant::now();
         } else if idle_since.elapsed() >= IDLE_LIMIT {

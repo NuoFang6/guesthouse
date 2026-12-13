@@ -40,11 +40,11 @@ pvg_rpm_release=${PVG_RPM_RELEASE:-}
 pvg_package_files() {
 	if [ -n "$pvg_rpm_release" ]; then
 		r=$1-$pvg_rpm_release
-		echo install.sh "pvg-dkms-$r.noarch.rpm" "pvg-mesa-$r.aarch64.rpm" "kosm-mesa-$r.aarch64.rpm" \
+		echo install.sh guesthouse-guest-agent.py "pvg-dkms-$r.noarch.rpm" "pvg-mesa-$r.aarch64.rpm" "kosm-mesa-$r.aarch64.rpm" \
 			"guesthouse-desktop-$r.noarch.rpm" "guesthouse-gnome-$r.noarch.rpm" "guesthouse-plasma-$r.noarch.rpm"
 		return
 	fi
-	echo install.sh "pvg-dkms_$1_all.deb" "pvg-mesa_$1_arm64.deb" "kosm-mesa_$1_arm64.deb" \
+	echo install.sh guesthouse-guest-agent.py "pvg-dkms_$1_all.deb" "pvg-mesa_$1_arm64.deb" "kosm-mesa_$1_arm64.deb" \
 		"guesthouse-desktop_$1_all.deb" "guesthouse-gnome_$1_all.deb" "guesthouse-plasma_$1_all.deb"
 }
 
@@ -54,6 +54,12 @@ pvg_published_name() {
 }
 
 pvg_manifest_name=guesthouse-linux-driver-latest.json
+
+# The Mac's guest helper, which install.sh puts in place of an older one.
+# Usage: pvg_copy_helper ROOT OUT
+pvg_copy_helper() {
+	cp "$1/mac/host/src/guest_channel/guesthouse-guest-agent.py" "$2/"
+}
 
 pvg_sha256() {
 	if command -v sha256sum > /dev/null; then

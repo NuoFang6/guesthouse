@@ -59,6 +59,8 @@ pub enum Op {
     },
     /// Asks the guest to power off.
     Shutdown { machine: String },
+    /// Check a running guest's clock once after an external QMP continue.
+    SyncClock { machine: String },
     /// Quits QEMU, and ends it if it stays.
     ForceOff { machine: String },
     /// Installs a guest in a new machine called `name`: `guest` is `windows` or `ubuntu`. For

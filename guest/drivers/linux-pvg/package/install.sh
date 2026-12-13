@@ -82,6 +82,26 @@ EOF
 # apt reads the packages as its own user, which a FAT disk may not let it.
 chmod 644 "$work"/*.$format
 
+# >>> guest helper
+# (tools/lanes/clock-hold --package runs this part alone, up to its end line)
+# The Mac's guest helper, which its install put in, from this package when it
+# is newer: helper 2 sets the clock after the Mac sleeps. Its version is the
+# line HELPER_VERSION (none: 1). A text that does not compile stays out.
+helper=/usr/local/sbin/guesthouse-guest-agent.py
+helper_version() { sed -n 's/^HELPER_VERSION = \([0-9]\{1,4\}\)$/\1/p' "$1" 2>/dev/null | head -n 1; }
+if [ -f "$helper" ] && [ -f "$work/guesthouse-guest-agent.py" ]; then
+	had=$(helper_version "$helper")
+	has=$(helper_version "$work/guesthouse-guest-agent.py")
+	if [ -n "$has" ] && [ "$has" -gt "${had:-1}" ] &&
+		python3 -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$work/guesthouse-guest-agent.py" &&
+		install -m 0755 "$work/guesthouse-guest-agent.py" "$helper.new" && mv -f "$helper.new" "$helper"; then
+		restorecon "$helper" 2> /dev/null || true
+		systemctl try-restart guesthouse-guest-agent.service
+		note "guest helper ${had:-1} -> $has"
+	fi
+fi
+# <<< guest helper
+
 chosen=$(cat /etc/guesthouse/desktop 2>/dev/null || true)
 case ${1:-} in --gnome) chosen=gnome ;; --plasma) chosen=plasma ;; esac
 case ${GUESTHOUSE_DESKTOP:-} in gnome | plasma) chosen=$GUESTHOUSE_DESKTOP ;; esac

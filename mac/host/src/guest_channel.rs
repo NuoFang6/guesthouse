@@ -20,12 +20,31 @@ const TOTAL_LOG_CAP: usize = 256 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.agent";
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// What the guest helper (`scripts`) understands, as its `hello` says: 2 sets the clock after the
+/// Mac sleeps. Raise it with each change to what the helpers answer.
+pub const HELPER_VERSION: u64 = 2;
+/// The version the machine's helper last said, beside `driver-version.txt`.
+const HELPER_FILE: &str = "helper-version.txt";
 
 /// Reply to an `op: "hello"` guest-agent query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelloReply {
     pub guest: String,
     pub driver_version: Option<String>,
+    /// The helper's own version; helpers before `HELPER_VERSION` 2 said 1.
+    pub helper_version: Option<u64>,
+}
+
+/// The helper version the machine last reported.
+pub fn reported_helper(machine_folder: &Path) -> Option<u64> {
+    std::fs::read_to_string(machine_folder.join(HELPER_FILE)).ok()?.trim().parse().ok()
+}
+
+/// Keeps the helper version the machine reported, when it changed.
+pub fn record_helper(machine_folder: &Path, version: u64) {
+    if reported_helper(machine_folder) != Some(version) {
+        let _ = std::fs::write(machine_folder.join(HELPER_FILE), format!("{version}\n"));
+    }
 }
 
 /// Path to machine `id`'s guest agent Unix socket in its run folder.
@@ -36,24 +55,22 @@ pub fn socket_path(machines: &Path, id: &str) -> PathBuf {
 /// Sends one JSON-RPC request line to `socket` and waits up to `timeout` for a valid `"ok": true`
 /// JSON response line.
 pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<Value, String> {
+    exchange(&mut connect(socket, timeout)?, request)
+}
+
+/// Keep the port for a short conversation when a second request depends on the first.
+pub(crate) fn connect(socket: &Path, timeout: Duration) -> Result<BufReader<UnixStream>, String> {
     if !socket.exists() {
         return Err("The guest channel is not ready (machine may be stopped or pre-Phase 4).".into());
     }
-    let mut stream =
-        UnixStream::connect(socket).map_err(|e| format!("Could not reach the guest agent: {e}"))?;
+    let stream = UnixStream::connect(socket).map_err(|e| format!("Could not reach the guest agent: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout.max(CONNECT_TIMEOUT)));
     let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+    Ok(BufReader::new(stream))
+}
 
-    let payload = format!("{}\n", serde_json::to_string(request).map_err(|e| e.to_string())?);
-    stream
-        .write_all(payload.as_bytes())
-        .map_err(|e| format!("Could not send request to guest agent: {e}"))?;
-    let _ = stream.flush();
-
-    let mut reader = BufReader::new(stream);
-    let line = read_capped_line(&mut reader, LINE_CAP)
-        .map_err(|e| format!("Guest agent response failed: {e}"))?
-        .ok_or_else(|| "Guest agent closed the connection without answering.".to_owned())?;
+pub(crate) fn exchange(reader: &mut BufReader<UnixStream>, request: &Value) -> Result<Value, String> {
+    let line = ask(reader, request)?;
     let reply: Value =
         serde_json::from_str(line.trim()).map_err(|_| "Guest agent sent a malformed reply.".to_owned())?;
     if reply.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -62,6 +79,20 @@ pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<Value, 
         return Err(reason.to_owned());
     }
     Ok(reply)
+}
+
+/// Sends `request` and reads one line. An error here means nothing came back: the request could
+/// not be sent, no line came in time, or the port closed.
+pub(crate) fn ask(reader: &mut BufReader<UnixStream>, request: &Value) -> Result<String, String> {
+    let stream = reader.get_mut();
+    let payload = format!("{}\n", serde_json::to_string(request).map_err(|e| e.to_string())?);
+    stream
+        .write_all(payload.as_bytes())
+        .map_err(|e| format!("Could not send request to guest agent: {e}"))?;
+    let _ = stream.flush();
+    read_capped_line(reader, LINE_CAP)
+        .map_err(|e| format!("Guest agent response failed: {e}"))?
+        .ok_or_else(|| "Guest agent closed the connection without answering.".to_owned())
 }
 
 /// Queries the guest agent `"hello"` endpoint with `timeout` and returns its OS and reported
@@ -76,7 +107,8 @@ pub fn hello_with_timeout(socket: &Path, timeout: Duration) -> Result<HelloReply
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    Ok(HelloReply { guest, driver_version })
+    let helper_version = reply.get("version").and_then(Value::as_u64);
+    Ok(HelloReply { guest, driver_version, helper_version })
 }
 
 /// Queries the guest agent `"hello"` endpoint using `RPC_TIMEOUT`.
@@ -102,6 +134,9 @@ pub fn sync_driver_version_with_timeout(
         && driver_version::reported_version(machine_folder).as_deref() != Some(normalized.as_str())
     {
         let _ = driver_version::record_reported(machine_folder, &normalized);
+    }
+    if let Some(version) = reply.helper_version {
+        record_helper(machine_folder, version);
     }
     Ok(reply)
 }
@@ -240,11 +275,17 @@ mod tests {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 let mut writer = stream;
-                writeln!(writer, r#"{{"ok":true,"guest":"windows","driver_version":"0.3.222.0"}}"#).unwrap();
+                writeln!(
+                    writer,
+                    r#"{{"ok":true,"guest":"windows","version":1,"driver_version":"0.3.222.0"}}"#
+                )
+                .unwrap();
             }
         });
         let reply = sync_driver_version_with_timeout(&sync_sock, &machine_dir, RPC_TIMEOUT).unwrap();
         assert_eq!(reply.driver_version.as_deref(), Some("0.3.222.0"));
         assert_eq!(driver_version::reported_version(&machine_dir).as_deref(), Some("0.3.222"));
+        assert_eq!(reply.helper_version, Some(1));
+        assert_eq!(reported_helper(&machine_dir), Some(1));
     }
 }

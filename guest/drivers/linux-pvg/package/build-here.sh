@@ -167,6 +167,7 @@ mkdir -p "$out"
 if [ -n "$pvg_rpm_release" ]; then cp "$HOME"/pkg-out/*.rpm "$out/"; else cp "$HOME"/pkg-out/*.deb "$out/"; fi
 sed -e "s|@VERSION@|$version|" -e "s|@SYSTEM@|$system|" "$here/install.sh" > "$out/install.sh"
 chmod 755 "$out/install.sh"
+pvg_copy_helper "$root" "$out"
 pvg_write_manifest "$out" "$version"
 ls -l "$out"
 cat "$out/$pvg_manifest_name"

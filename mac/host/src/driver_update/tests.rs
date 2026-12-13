@@ -281,6 +281,20 @@ fn a_machine_that_never_reported_shows_no_version() {
 }
 
 #[test]
+fn a_helper_too_old_for_the_clock_is_said_on_the_driver_page_until_a_new_one_reports() {
+    let world = World::new("old-helper", Guest::Fedora);
+    assert!(status(&world.machine(), true)["message"].is_null());
+    crate::guest_channel::record_helper(&world.folder, 1);
+    assert_eq!(
+        status(&world.machine(), true)["message"],
+        "This machine's guest helper is older than this Guesthouse, so Fedora's clock can stay behind after the Mac sleeps. A newer driver package brings the new one."
+    );
+    crate::guest_channel::record_helper(&world.folder, crate::guest_channel::HELPER_VERSION);
+    assert!(status(&world.machine(), true)["message"].is_null());
+    assert!(words::old_helper(Guest::Windows).ends_with("A newer Guesthouse brings the new one."));
+}
+
+#[test]
 fn waiting_wording_notes_restart_is_only_if_needed() {
     assert_eq!(
         words::waiting("0.3.211", "Windows", true),
