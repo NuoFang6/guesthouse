@@ -103,7 +103,7 @@ void gh_screen_ui_set_cursor(
 void gh_screen_ui_make_first_responder(GHScreenUI *ui, bool capture);
 
 GHPixelFormat gh_screen_detect_surface_format(IOSurfaceRef surface);
-void gh_screen_presenter_set_shared_event(GHScreenUI *ui, void *retained_shared_event);
+bool gh_screen_presenter_set_shared_event(GHScreenUI *ui, void *retained_shared_event);
 GHPixelFormat gh_screen_presenter_update_slots(
     GHScreenUI *ui,
     uint32_t generation,

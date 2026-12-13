@@ -337,18 +337,22 @@ void gh_screen_ui_set_cursor(
     });
 }
 
-void gh_screen_presenter_set_shared_event(GHScreenUI *ui, void *retained_shared_event) {
-    if (!ui || !retained_shared_event) return;
+bool gh_screen_presenter_set_shared_event(GHScreenUI *ui, void *retained_shared_event) {
+    if (!ui || !retained_shared_event) return false;
     id handleObj = (__bridge_transfer id)retained_shared_event;
-    if (!ui->presenter || !ui->presenter.metalLayer.device) return;
+    if (!ui->presenter || !ui->presenter.metalLayer.device) return false;
     typedef id (*MakeSharedEventSel)(id, SEL, id);
     id<MTLDevice> dev = ui->presenter.metalLayer.device;
     SEL sel = NSSelectorFromString(@"newSharedEventWithHandle:");
     if ([dev respondsToSelector:sel]) {
         MakeSharedEventSel fn = (MakeSharedEventSel)[(NSObject *)dev methodForSelector:sel];
         id<MTLSharedEvent> ev = fn(dev, sel, handleObj);
-        if (ev) ui->presenter.sharedEvent = ev;
+        if (ev) {
+            ui->presenter.sharedEvent = ev;
+            return true;
+        }
     }
+    return false;
 }
 
 GHPixelFormat gh_screen_presenter_update_slots(

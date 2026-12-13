@@ -74,6 +74,9 @@ impl Drop for FrameState {
     }
 }
 
+/// How often a window without the frame event asks the agent for it again.
+const SYNC_ASK_EVERY: Duration = Duration::from_secs(1);
+
 pub struct ScreenSession {
     media: crate::media::MediaControls,
     machine: store::Machine,
@@ -99,6 +102,10 @@ pub struct ScreenSession {
     did_auto_fullscreen: AtomicBool,
     secs_no_pic: Mutex<u64>,
     stopping: AtomicBool,
+    /// The agent gave this window the graphics process's frame event.
+    pub(crate) has_sync_event: AtomicBool,
+    /// When the window last asked the agent for it.
+    sync_asked: Mutex<Option<Instant>>,
 }
 
 unsafe impl Send for ScreenSession {}
@@ -219,6 +226,8 @@ impl ScreenSession {
                 did_auto_fullscreen: AtomicBool::new(false),
                 secs_no_pic: Mutex::new(0),
                 stopping: AtomicBool::new(false),
+                has_sync_event: AtomicBool::new(false),
+                sync_asked: Mutex::new(None),
             }
         });
 
@@ -335,8 +344,36 @@ impl ScreenSession {
             return;
         }
         *self.sub.lock().unwrap() = sub as usize;
-        let sync_ctx = Arc::into_raw(Arc::clone(self)) as *mut c_void;
-        self.agent.fetch_frame_sync_event(service, cb_sync_event_fetched, sync_ctx);
+        self.ask_sync_event();
+    }
+
+    /// Asks the agent for the frame event. Frames come with sync values only while the graphics
+    /// process has registered it, and the agent may have had none when the window opened, so a
+    /// window without it asks again when such frames come, at most once a second.
+    pub(crate) fn ask_sync_event_if_missing(&self) {
+        if self.has_sync_event.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut asked = self.sync_asked.lock().unwrap();
+            if asked.is_some_and(|at| at.elapsed() < SYNC_ASK_EVERY) {
+                return;
+            }
+            *asked = Some(Instant::now());
+        }
+        self.ask_sync_event();
+    }
+
+    fn ask_sync_event(&self) {
+        let Some(service) = self.machine.frames.as_deref() else {
+            return;
+        };
+        *self.sync_asked.lock().unwrap() = Some(Instant::now());
+        let me = self as *const ScreenSession;
+        // SAFETY: a session lives in an `Arc` from `start` on; the count taken here is the one
+        // `cb_sync_event_fetched` gives back.
+        unsafe { Arc::increment_strong_count(me) };
+        self.agent.fetch_frame_sync_event(service, cb_sync_event_fetched, me as *mut c_void);
     }
 
     fn close_sub(&self) {

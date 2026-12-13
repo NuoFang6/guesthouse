@@ -186,7 +186,10 @@ unsafe extern "C" {
     pub fn gh_screen_ui_make_first_responder(ui: GHScreenUIPtr, capture: bool);
 
     pub fn gh_screen_detect_surface_format(surface: IOSurfaceRef) -> c_int;
-    pub fn gh_screen_presenter_set_shared_event(ui: GHScreenUIPtr, retained_shared_event: *mut c_void);
+    pub fn gh_screen_presenter_set_shared_event(
+        ui: GHScreenUIPtr,
+        retained_shared_event: *mut c_void,
+    ) -> bool;
     pub fn gh_screen_presenter_update_slots(
         ui: GHScreenUIPtr,
         generation: u32,

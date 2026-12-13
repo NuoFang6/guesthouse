@@ -39,8 +39,8 @@ pub unsafe extern "C" fn cb_sync_event_fetched(ctx: *mut c_void, handle: *mut c_
         return;
     }
     let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
-    if !handle.is_null() {
-        unsafe { gh_screen_presenter_set_shared_event(s.ui, handle) };
+    if !handle.is_null() && unsafe { gh_screen_presenter_set_shared_event(s.ui, handle) } {
+        s.has_sync_event.store(true, Ordering::Release);
     }
 }
 
@@ -140,6 +140,9 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
             height: frame.height as i32,
         };
         let fmt = f.format;
+        if frame.signal_value != 0 {
+            s.ask_sync_event_if_missing();
+        }
         let route = select_present_route(frame.signal_value, fmt);
 
         if route == PresentRoute::MetalLayer {
