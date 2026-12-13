@@ -14,13 +14,13 @@ use crate::ffi::{
     gh_screen_presenter_set_shared_event, gh_screen_ui_alert, gh_screen_ui_create, gh_screen_ui_destroy,
     gh_screen_ui_enter_fullscreen, gh_screen_ui_query_view_metrics, gh_screen_ui_set_empty,
     gh_screen_ui_set_pointer_note, gh_screen_ui_set_send_keys, gh_screen_ui_set_stats,
-    gh_screen_ui_set_title_subtitle, gh_screen_ui_set_viewer_pill, gh_screen_ui_wake_display_link,
-    mach_absolute_time, rmf_sub_close, rmf_sub_open_cursor, rmf_sub_release, take_libc_string,
+    gh_screen_ui_set_title_subtitle, gh_screen_ui_set_viewer_pill, mach_absolute_time, rmf_sub_close,
+    rmf_sub_open_cursor, rmf_sub_release, take_libc_string,
 };
 use crate::input_bridge::{InputConn, InputState};
 mod callbacks;
 use crate::pipeline::{
-    CommitLatencyStats, FrameSlotRing, FrameSlotToken, GpuSlotTracker, MetalPresentMailbox,
+    CommitLatencyStats, FrameSlotRing, FrameSlotToken, FrameSync, GpuSlotTracker, MetalPresentMailbox,
     PendingMetalFrame, PresentLatencyStats, PresentRoute, SurfaceFormat, Timebase, select_present_route,
 };
 use crate::resources::{self, ResourceMonitor};
@@ -52,6 +52,9 @@ struct FrameState {
     generation: u32,
     format: SurfaceFormat,
     ring: FrameSlotRing,
+    recheck_pending: bool,
+    sync: FrameSync,
+    verify_slots: bool,
     showing: bool,
     picture_size: Option<(i32, i32)>,
     shown_count: u64,
@@ -74,8 +77,11 @@ impl Drop for FrameState {
     }
 }
 
-/// How often a window without the frame event asks the agent for it again.
-const SYNC_ASK_EVERY: Duration = Duration::from_secs(1);
+struct SyncRequest {
+    session: Arc<ScreenSession>,
+    connection: u64,
+    handle: *mut c_void,
+}
 
 pub struct ScreenSession {
     media: crate::media::MediaControls,
@@ -87,6 +93,8 @@ pub struct ScreenSession {
     frames_queue: DispatchQueueT,
     sub: Mutex<usize>,
     frames: Mutex<FrameState>,
+    layer_idle: Condvar,
+    visible: AtomicBool,
     metal: Arc<(Mutex<MetalState>, Condvar)>,
     ticker_stop: Arc<(Mutex<bool>, Condvar)>,
     present_thread: Mutex<Option<thread::JoinHandle<()>>>,
@@ -102,10 +110,6 @@ pub struct ScreenSession {
     did_auto_fullscreen: AtomicBool,
     secs_no_pic: Mutex<u64>,
     stopping: AtomicBool,
-    /// The agent gave this window the graphics process's frame event.
-    pub(crate) has_sync_event: AtomicBool,
-    /// When the window last asked the agent for it.
-    sync_asked: Mutex<Option<Instant>>,
 }
 
 unsafe impl Send for ScreenSession {}
@@ -136,6 +140,7 @@ impl ScreenSession {
                 on_window_key_changed: Some(cb_window_key_changed),
                 on_size_settled: Some(cb_size_settled),
                 on_drop_files: Some(cb_drop_files),
+                on_visible: Some(cb_visible),
                 on_release_leaving: Some(cb_release_leaving),
                 on_send_keys_index: Some(cb_send_keys_index),
                 on_shut_down: Some(cb_shut_down),
@@ -176,11 +181,16 @@ impl ScreenSession {
                 ui,
                 frames_queue,
                 sub: Mutex::new(0),
+                layer_idle: Condvar::new(),
+                visible: AtomicBool::new(false),
                 frames: Mutex::new(FrameState {
                     slots: Vec::new(),
                     generation: 0,
                     format: SurfaceFormat::SdrBgra8,
                     ring: FrameSlotRing::default(),
+                    recheck_pending: false,
+                    sync: FrameSync::default(),
+                    verify_slots: false,
                     showing: false,
                     picture_size: None,
                     shown_count: 0,
@@ -226,8 +236,6 @@ impl ScreenSession {
                 did_auto_fullscreen: AtomicBool::new(false),
                 secs_no_pic: Mutex::new(0),
                 stopping: AtomicBool::new(false),
-                has_sync_event: AtomicBool::new(false),
-                sync_asked: Mutex::new(None),
             }
         });
 
@@ -268,12 +276,14 @@ impl ScreenSession {
                 }
             };
             let ctx = Arc::into_raw(Arc::clone(self)) as *mut c_void;
+            let mut missing = false;
             let ok = unsafe {
                 gh_screen_presenter_present_metal(
                     self.ui,
                     step.token.generation,
                     step.token.slot,
                     step.signal_value,
+                    &mut missing,
                     step.host_time,
                     Some(cb_metal_completed),
                     Some(cb_metal_presented),
@@ -287,12 +297,11 @@ impl ScreenSession {
                 }
                 unsafe { drop(Arc::from_raw(ctx as *const ScreenSession)) };
             }
-            let rels = {
+            {
                 let mut m = lock.lock().unwrap();
-                m.gpu_slots.finish_presenting(step.token, ok)
-            };
-            for r in rels {
-                self.release_slot(r.generation, r.slot);
+                for r in m.gpu_slots.finish_presenting(step.token, ok) {
+                    self.release_slot(r.generation, r.slot);
+                }
             }
             let mut f = self.frames.lock().unwrap();
             let tb = f.timebase;
@@ -306,12 +315,22 @@ impl ScreenSession {
     }
 
     fn attach_frames(self: &Arc<Self>) {
+        if !self.stopping.load(Ordering::Acquire) {
+            let ctx = Arc::into_raw(Arc::clone(self)).cast_mut().cast();
+            unsafe { crate::ffi::dispatch_async_f(self.frames_queue, ctx, cb_open_frames) };
+        }
+    }
+
+    // Open and replace subscriptions on the same serial queue as rmframes
+    // callbacks. In particular SLOTS cannot race installing the new reader.
+    fn open_frames(self: &Arc<Self>) {
         if self.stopping.load(Ordering::Acquire) {
             return;
         }
         let Some(service) = self.machine.frames.as_deref() else {
             return;
         };
+        let sync = self.frames.lock().unwrap().sync.hello_sync();
         self.close_sub();
         let ctx = Arc::as_ptr(self) as *mut c_void;
         let sub_cb = RmfSubCallbacks {
@@ -333,47 +352,65 @@ impl ScreenSession {
                 self.frames_queue,
                 sub_cb,
                 cur_cb,
-                RMF_HELLO_GPU_SYNC,
+                if sync { RMF_HELLO_GPU_SYNC } else { 0 },
                 err.as_mut_ptr(),
                 err.len(),
             )
         };
         if sub.is_null() {
+            self.reset_sync();
             let me = Arc::into_raw(Arc::clone(self)) as *mut c_void;
             unsafe { gh_screen_dispatch_after_secs(1.0, Some(cb_retry_attach), me) };
             return;
         }
         *self.sub.lock().unwrap() = sub as usize;
-        self.ask_sync_event();
     }
 
-    /// Asks the agent for the frame event. Frames come with sync values only while the graphics
-    /// process has registered it, and the agent may have had none when the window opened, so a
-    /// window without it asks again when such frames come, at most once a second.
-    pub(crate) fn ask_sync_event_if_missing(&self) {
-        if self.has_sync_event.load(Ordering::Acquire) {
-            return;
-        }
-        {
-            let mut asked = self.sync_asked.lock().unwrap();
-            if asked.is_some_and(|at| at.elapsed() < SYNC_ASK_EVERY) {
+    fn reset_sync(&self) {
+        let mut f = self.frames.lock().unwrap();
+        f.sync.reset();
+        f.verify_slots = false;
+        unsafe { gh_screen_presenter_set_shared_event(self.ui, std::ptr::null_mut()) };
+    }
+
+    // Called by the one-second ticker after connecting the agent. Plain frames
+    // have no signal to trigger a retry and the guest may even be idle.
+    fn ask_sync_event(self: &Arc<Self>) {
+        let Some(service) = self.machine.frames.as_deref() else { return };
+        let connection = {
+            let f = self.frames.lock().unwrap();
+            if f.sync.imported || f.slots.is_empty() || *self.sub.lock().unwrap() == 0 {
                 return;
             }
-            *asked = Some(Instant::now());
-        }
-        self.ask_sync_event();
+            f.sync.connection
+        };
+        let request =
+            Box::new(SyncRequest { session: Arc::clone(self), connection, handle: std::ptr::null_mut() });
+        self.agent.fetch_frame_sync_event(service, cb_sync_event_fetched, Box::into_raw(request).cast());
     }
 
-    fn ask_sync_event(&self) {
-        let Some(service) = self.machine.frames.as_deref() else {
+    /// A BYE gives the publisher every slot back, including any still being
+    /// sampled. Stop taking new frames and drain the plain reader first.
+    fn finish_upgrade(self: &Arc<Self>) {
+        if self.stopping.load(Ordering::Acquire) {
             return;
-        };
-        *self.sync_asked.lock().unwrap() = Some(Instant::now());
-        let me = self as *const ScreenSession;
-        // SAFETY: a session lives in an `Arc` from `start` on; the count taken here is the one
-        // `cb_sync_event_fetched` gives back.
-        unsafe { Arc::increment_strong_count(me) };
-        self.agent.fetch_frame_sync_event(service, cb_sync_event_fetched, me as *mut c_void);
+        }
+        let mut f = self.frames.lock().unwrap();
+        if !f.sync.upgrading {
+            return;
+        }
+        self.detach_layer(&mut f);
+        let mut m = self.metal.0.lock().unwrap();
+        if f.ring.held_count() > 0 || m.mailbox.has_pending() || m.gpu_slots.reading() {
+            self.schedule_recheck(&mut f);
+            return;
+        }
+        m.gpu_slots.reset_for_new_generation();
+        drop(m);
+        f.sync.upgrading = false;
+        f.verify_slots = true;
+        drop(f);
+        self.open_frames();
     }
 
     fn close_sub(&self) {
@@ -384,9 +421,54 @@ impl ScreenSession {
     }
 
     fn release_slot(&self, generation: u32, slot: u32) {
-        let addr = *self.sub.lock().unwrap();
-        if addr != 0 {
-            unsafe { rmf_sub_release(addr as RmfSubPtr, generation, slot) };
+        let addr = self.sub.lock().unwrap();
+        if *addr != 0 {
+            unsafe { rmf_sub_release(*addr as RmfSubPtr, generation, slot) };
+        }
+    }
+
+    /// On frames_queue, after the replacement transaction has been flushed.
+    /// The publisher stops sending at four holds, and a hidden window may
+    /// lose its display link. Neither arrivals nor vsync can drive this alone.
+    fn reap_layer(&self, f: &mut FrameState) {
+        let pending = f.ring.reap(
+            Instant::now(),
+            |slot| {
+                let surface = f.slots[slot as usize];
+                !surface.is_null() && unsafe { crate::ffi::IOSurfaceIsInUse(surface) }
+            },
+            |t, _| {
+                self.release_slot(t.generation, t.slot);
+            },
+        );
+        if !pending {
+            self.layer_idle.notify_all();
+        } else {
+            self.schedule_recheck(f);
+        }
+    }
+
+    fn schedule_recheck(&self, f: &mut FrameState) {
+        if !f.recheck_pending {
+            f.recheck_pending = true;
+            let me = self as *const Self;
+            // Keep the session alive until the single outstanding timer runs.
+            unsafe {
+                Arc::increment_strong_count(me);
+                let when = crate::ffi::dispatch_time(0, 1_000_000);
+                crate::ffi::dispatch_after_f(when, self.frames_queue, me.cast_mut().cast(), cb_recheck_layer);
+            }
+        }
+    }
+
+    fn detach_layer(&self, f: &mut FrameState) {
+        if let Some(waiting) = f.ring.waiting.take() {
+            self.release_slot(waiting.generation, waiting.slot);
+        }
+        if f.ring.shown.is_some() {
+            unsafe { gh_screen_presenter_present_layer(self.ui, std::ptr::null_mut(), 0) };
+            f.ring.retire(true, Instant::now());
+            self.reap_layer(f);
         }
     }
 
@@ -411,6 +493,7 @@ impl ScreenSession {
                 }
                 me.media.update_captures(me.ui);
                 if tick.is_multiple_of(2) && !me.stopping.load(Ordering::Acquire) {
+                    me.ask_sync_event();
                     let fps = me.on_second_tick();
                     resources::refresh(&me.resources, me.ui, fps);
                 }
@@ -578,16 +661,28 @@ impl ScreenSession {
             let _ = h.join();
         }
         self.media.shutdown();
-        let ring_rels = self.frames.lock().unwrap().ring.drain_all();
-        for r in ring_rels {
-            self.release_slot(r.generation, r.slot);
-        }
+        // Serialize with the last frame. BYE frees all holds just like RELEASE.
+        unsafe {
+            crate::ffi::dispatch_sync_f(
+                self.frames_queue,
+                (self as *const Self).cast_mut().cast(),
+                cb_detach_layer,
+            )
+        };
+        let f = self.frames.lock().unwrap();
+        drop(self.layer_idle.wait_timeout_while(f, Duration::from_millis(300), |f| f.ring.held_count() > 0));
         self.close_sub();
         self.agent.close();
         self.input.lock().unwrap().handle_release(self.ui, false);
         if let Some(path) = self.pid_file.lock().unwrap().take() {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+impl Drop for ScreenSession {
+    fn drop(&mut self) {
+        // An outstanding XPC reply can still enqueue its cleanup after shutdown.
         unsafe { dispatch_release(self.frames_queue) };
     }
 }

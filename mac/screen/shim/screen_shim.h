@@ -36,6 +36,7 @@ typedef struct {
     void (*on_window_key_changed)(void *ctx, bool is_key);
     void (*on_size_settled)(void *ctx, double width, double height, int refresh_hz, double scale);
     void (*on_drop_files)(void *ctx, const char *paths_json);
+    void (*on_visible)(void *ctx, bool visible);
     void (*on_release_leaving)(void *ctx);
     void (*on_send_keys_index)(void *ctx, int index);
     void (*on_shut_down)(void *ctx);
@@ -120,6 +121,7 @@ bool gh_screen_presenter_present_metal(
     uint32_t generation,
     uint32_t slot,
     uint64_t wait_value,
+    bool *missing_event,
     uint64_t host_time,
     void (*on_completed)(void *ctx, uint32_t gen, uint32_t slot),
     void (*on_presented)(void *ctx, uint64_t host_time, double presented_secs),

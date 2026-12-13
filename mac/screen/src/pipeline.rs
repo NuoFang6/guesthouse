@@ -2,6 +2,7 @@
 //! Lock-free slot ring, GPU slot tracker, Metal mailbox, viewport math, and latency stats.
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct FrameSlotToken {
@@ -44,11 +45,43 @@ pub fn select_present_route(wait_value: u64, format: SurfaceFormat) -> PresentRo
     }
 }
 
+/// A broker reply belongs to just one publisher connection. A resize changes
+/// the slot generation, but the publisher keeps its event across resizes.
+#[derive(Default)]
+pub struct FrameSync {
+    pub connection: u64,
+    pub imported: bool,
+    pub upgrading: bool,
+}
+
+impl FrameSync {
+    pub fn reset(&mut self) {
+        self.connection += 1;
+        self.imported = false;
+        self.upgrading = false;
+    }
+
+    pub fn hello_sync(&self) -> bool {
+        self.imported
+    }
+
+    pub fn import(&mut self, connection: u64, install: impl FnOnce() -> bool) {
+        if self.connection == connection && !self.imported && install() {
+            self.imported = true;
+            self.upgrading = true;
+        }
+    }
+}
+
+// Only replaced contents can time out. Never age out what the layer still shows.
+const RETIRE_LIMIT: Duration = Duration::from_millis(250);
+
 #[derive(Debug, Default)]
 pub struct FrameSlotRing {
     pub shown: Option<FrameSlotToken>,
     pub leaving: Option<FrameSlotToken>,
     pub waiting: Option<FrameSlotToken>,
+    retired: Vec<(FrameSlotToken, Instant)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -63,10 +96,35 @@ impl FrameSlotRing {
         usize::from(self.shown.is_some())
             + usize::from(self.leaving.is_some())
             + usize::from(self.waiting.is_some())
+            + self.retired.len()
     }
 
-    pub fn has_leaving(&self) -> bool {
-        self.leaving.is_some()
+    /// After committing the replacement (or clearing the layer), keep every
+    /// previous slot until WindowServer is done. They can finish out of order.
+    pub fn retire(&mut self, cleared: bool, now: Instant) {
+        if let Some(old) = self.leaving.take() {
+            self.retired.push((old, now));
+        }
+        if cleared && let Some(old) = self.shown.take() {
+            self.retired.push((old, now));
+        }
+    }
+
+    pub fn reap(
+        &mut self,
+        now: Instant,
+        busy: impl Fn(u32) -> bool,
+        mut release: impl FnMut(FrameSlotToken, bool),
+    ) -> bool {
+        self.retired.retain(|&(token, since)| {
+            let in_use = busy(token.slot);
+            if in_use && now.duration_since(since) < RETIRE_LIMIT {
+                return true;
+            }
+            release(token, in_use);
+            false
+        });
+        !self.retired.is_empty()
     }
 
     pub fn arrived(&mut self, token: FrameSlotToken, immediate: bool) -> ArrivalOutcome {
@@ -91,7 +149,6 @@ impl FrameSlotRing {
         ArrivalOutcome { present: None, release, skipped }
     }
 
-    #[cfg(test)]
     pub fn refresh(&mut self) -> (Option<FrameSlotToken>, Vec<FrameSlotToken>) {
         let mut release = Vec::new();
         if let Some(old) = self.leaving.take() {
@@ -110,13 +167,16 @@ impl FrameSlotRing {
     }
 
     pub fn reset_for_new_generation(&mut self) {
+        self.retired.clear();
         self.waiting = None;
         self.leaving = None;
         self.shown = None;
     }
 
+    #[cfg(test)]
     pub fn drain_all(&mut self) -> Vec<FrameSlotToken> {
         let mut out = Vec::new();
+        out.extend(self.retired.drain(..).map(|(slot, _)| slot));
         if let Some(w) = self.waiting.take() {
             out.push(w);
         }
@@ -177,6 +237,10 @@ impl GpuSlotTracker {
             unique.insert(s);
         }
         unique.len()
+    }
+
+    pub fn reading(&self) -> bool {
+        !self.in_flight.is_empty()
     }
 
     pub fn begin_presenting(&mut self, token: FrameSlotToken) {
@@ -491,6 +555,51 @@ mod tests {
     }
 
     #[test]
+    fn plain_hello_until_import_and_no_event_across_reconnect() {
+        let mut sync = FrameSync::default();
+        let first = sync.connection;
+        assert!(!sync.hello_sync());
+        sync.import(first, || false);
+        assert!(!sync.hello_sync());
+        sync.import(first, || true);
+        assert!(sync.upgrading && sync.hello_sync());
+        sync.import(first, || panic!("duplicate reply"));
+        sync.reset();
+        sync.import(first, || panic!("late reply"));
+        assert!(!sync.upgrading && !sync.hello_sync());
+    }
+
+    #[test]
+    fn retired_slots_finish_independently_and_the_current_one_never_expires() {
+        let now = Instant::now();
+        let mut ring = FrameSlotRing::default();
+        for i in 0..4 {
+            assert!(ring.arrived(token(i, 1), true).release.is_empty());
+            ring.retire(false, now);
+        }
+        assert_eq!(ring.held_count(), 4);
+        let mut released = Vec::new();
+        assert!(ring.reap(now, |i| i != 1, |t, expired| released.push((t.slot, expired))));
+        assert_eq!(released, [(1, false)]);
+        assert!(!ring.reap(now + RETIRE_LIMIT, |i| i == 0, |t, expired| released.push((t.slot, expired))));
+        assert_eq!(released, [(1, false), (0, true), (2, false)]);
+        assert_eq!(ring.held_count(), 1);
+        assert_eq!(ring.shown, Some(token(3, 1)));
+        ring.retire(true, now);
+        assert!(!ring.reap(now, |_| false, |t, expired| assert_eq!((t.slot, expired), (3, false))));
+        assert_eq!(ring.held_count(), 0);
+    }
+
+    #[test]
+    fn resize_forgets_old_retirements() {
+        let mut ring = FrameSlotRing::default();
+        ring.arrived(token(0, 1), true);
+        ring.retire(true, Instant::now());
+        ring.reset_for_new_generation();
+        assert!(!ring.reap(Instant::now(), |_| false, |_, _| panic!("old generation")));
+    }
+
+    #[test]
     fn immediate_mode_presents_without_skipping_and_caps_held_at_two() {
         let mut ring = FrameSlotRing::default();
 
@@ -514,6 +623,20 @@ mod tests {
         assert_eq!(ring.release_leaving(), Some(token(1, 1)));
         assert_eq!(ring.release_leaving(), None);
         assert_eq!(ring.held_count(), 1);
+    }
+
+    #[test]
+    fn hidden_layer_keeps_current_and_latest_until_visible() {
+        let mut ring = FrameSlotRing::default();
+        ring.arrived(token(0, 1), true);
+        ring.arrived(token(1, 1), false);
+        assert_eq!(ring.arrived(token(2, 1), false).release, [token(1, 1)]);
+        assert_eq!(ring.shown, Some(token(0, 1)));
+        assert_eq!(ring.held_count(), 2);
+        assert_eq!(ring.refresh(), (Some(token(2, 1)), vec![]));
+        ring.retire(false, Instant::now());
+        assert!(ring.reap(Instant::now(), |_| true, |_, _| panic!("still in use")));
+        assert_eq!(ring.shown, Some(token(2, 1)));
     }
 
     #[test]
@@ -651,6 +774,15 @@ mod tests {
         assert_eq!(ring.adopt_shown(token(2, 1)), vec![token(0, 1)]);
         assert_eq!(ring.shown, Some(token(2, 1)));
         assert_eq!(ring.held_count(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_pass_rejects_signal_without_an_event() {
+        unsafe extern "C" {
+            fn gh_screen_test_missing_event() -> libc::c_int;
+        }
+        assert_eq!(unsafe { gh_screen_test_missing_event() }, 0);
     }
 
     #[cfg(target_os = "macos")]

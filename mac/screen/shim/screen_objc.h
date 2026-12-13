@@ -13,7 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface GHMetalPresenter : NSObject
 @property (nonatomic, strong, nullable) CAMetalLayer *metalLayer;
 @property (nonatomic, strong) CALayer *pictureLayer;
-@property (nonatomic, strong, nullable) id<MTLSharedEvent> sharedEvent;
+@property (atomic, strong, nullable) id<MTLSharedEvent> sharedEvent;
 - (nullable instancetype)initWithParentLayer:(nullable CALayer *)parentLayer;
 - (GHPixelFormat)updateSlotsGeneration:(uint32_t)gen width:(uint32_t)w height:(uint32_t)h count:(uint32_t)cnt surfaces:(IOSurfaceRef const _Nonnull * _Nullable)surfaces;
 - (void)clearSlots;
@@ -21,6 +21,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)presentMetalSlot:(uint32_t)slot
               generation:(uint32_t)gen
                waitValue:(uint64_t)waitValue
+            missingEvent:(bool *)missingEvent
                 hostTime:(uint64_t)hostTime
              onCompleted:(void (* _Nullable)(void * _Nullable, uint32_t, uint32_t))onCompleted
              onPresented:(void (* _Nullable)(void * _Nullable, uint64_t, double))onPresented

@@ -224,6 +224,10 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
         [_windowObservers addObject:token];
     };
 
+    watch(NSWindowDidChangeOcclusionStateNotification, ^(GHScreenView *v) {
+        [v reportVisibility];
+    });
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf reportVisibility]; });
     watch(NSWindowDidBecomeKeyNotification, ^(GHScreenView *v) {
         if (v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, true);
         if (v.resumeKeyboard && v.cb.on_capture_keyboard) v.cb.on_capture_keyboard(v.cb.ctx);
@@ -265,6 +269,12 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     if (hz <= 0) hz = 60;
     if (hz > 240) hz = 240;
     link.preferredFrameRateRange = CAFrameRateRangeMake((float)hz, (float)hz, (float)hz);
+}
+
+- (void)reportVisibility {
+    if (_cb.on_visible) {
+        _cb.on_visible(_cb.ctx, (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0);
+    }
 }
 
 - (void)onDisplayLink:(CADisplayLink *)link {

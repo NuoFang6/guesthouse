@@ -69,6 +69,7 @@ pub struct GHScreenCallbacks {
     pub on_window_key_changed: Option<unsafe extern "C" fn(*mut c_void, bool)>,
     pub on_size_settled: Option<unsafe extern "C" fn(*mut c_void, c_double, c_double, c_int, c_double)>,
     pub on_drop_files: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
+    pub on_visible: Option<unsafe extern "C" fn(*mut c_void, bool)>,
     pub on_release_leaving: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_send_keys_index: Option<unsafe extern "C" fn(*mut c_void, c_int)>,
     pub on_shut_down: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -88,6 +89,17 @@ unsafe extern "C" {
     pub fn CFRetain(cf: *const c_void) -> *const c_void;
     pub fn CFRelease(cf: *const c_void);
     pub fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> DispatchQueueT;
+    pub fn IOSurfaceGetID(surface: IOSurfaceRef) -> u32;
+    pub fn IOSurfaceIsInUse(surface: IOSurfaceRef) -> bool;
+    pub fn dispatch_time(when: u64, delta: i64) -> u64;
+    pub fn dispatch_after_f(
+        when: u64,
+        queue: DispatchQueueT,
+        ctx: *mut c_void,
+        f: unsafe extern "C" fn(*mut c_void),
+    );
+    pub fn dispatch_async_f(queue: DispatchQueueT, ctx: *mut c_void, f: unsafe extern "C" fn(*mut c_void));
+    pub fn dispatch_sync_f(queue: DispatchQueueT, ctx: *mut c_void, f: unsafe extern "C" fn(*mut c_void));
     pub fn dispatch_release(object: *mut c_void);
     pub fn mach_absolute_time() -> u64;
 
@@ -161,7 +173,6 @@ unsafe extern "C" {
         sound: bool,
     );
     pub fn gh_screen_ui_set_send_keys(ui: GHScreenUIPtr, titles_tsv: *const c_char);
-    pub fn gh_screen_ui_wake_display_link(ui: GHScreenUIPtr);
     pub fn gh_screen_ui_query_view_metrics(
         ui: GHScreenUIPtr,
         width: *mut c_double,
@@ -207,6 +218,7 @@ unsafe extern "C" {
         generation: u32,
         slot: u32,
         wait_value: u64,
+        missing_event: *mut bool,
         host_time: u64,
         on_completed: Option<unsafe extern "C" fn(*mut c_void, u32, u32)>,
         on_presented: Option<unsafe extern "C" fn(*mut c_void, u64, c_double)>,

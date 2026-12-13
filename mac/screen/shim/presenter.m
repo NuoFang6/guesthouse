@@ -36,7 +36,7 @@ static NSString *const kSurfaceShaderSource =
 @property (nonatomic, strong) id<MTLSamplerState> sampler;
 @property (nonatomic, strong) id<MTLRenderPipelineState> sdrPipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> hdrPipeline;
-@property (nonatomic, strong) id<MTLSharedEvent> sharedEvent;
+@property (atomic, strong) id<MTLSharedEvent> sharedEvent;
 @property (nonatomic, strong) CAMetalLayer *metalLayer;
 @property (nonatomic, strong) CALayer *pictureLayer;
 @property (nonatomic, assign) GHPixelFormat currentFormat;
@@ -253,12 +253,17 @@ static id<MTLRenderPipelineState> make_pipeline(
 - (BOOL)presentMetalSlot:(uint32_t)slot
               generation:(uint32_t)gen
                waitValue:(uint64_t)waitValue
+            missingEvent:(bool *)missingEvent
                 hostTime:(uint64_t)hostTime
              onCompleted:(void (*)(void *, uint32_t, uint32_t))onCompleted
              onPresented:(void (*)(void *, uint64_t, double))onPresented
                    cbCtx:(void *)cbCtx
 {
     @autoreleasepool {
+        // Take one strong snapshot for both the guard and the encoded wait.
+        id<MTLSharedEvent> event = waitValue ? self.sharedEvent : nil;
+        *missingEvent = waitValue && !event;
+        if (*missingEvent) return NO;
         if (!_metalLayer || !_queue) return NO;
         id<MTLTexture> tex = [self textureAtSlot:slot generation:gen];
         if (!tex) return NO;
@@ -280,8 +285,8 @@ static id<MTLRenderPipelineState> make_pipeline(
         id<MTLCommandBuffer> cmd = [_queue commandBuffer];
         if (!drawable || !cmd) return NO;
 
-        if (_sharedEvent && waitValue > 0) {
-            [cmd encodeWaitForEvent:_sharedEvent value:waitValue];
+        if (event) {
+            [cmd encodeWaitForEvent:event value:waitValue];
         }
 
         double pw = (double)tex.width, ph = (double)tex.height;
@@ -347,6 +352,16 @@ GHPixelFormat gh_screen_detect_surface_format(IOSurfaceRef surface) {
     if (fmt == 0x52476841u) return GH_FMT_RGHA16F;
     if (fmt == 0x6c313072u) return GH_FMT_PQ10;
     return GH_FMT_BGRA8;
+}
+
+int gh_screen_test_missing_event(void) {
+    @autoreleasepool {
+        GHMetalPresenter *p = [[GHMetalPresenter alloc] initWithParentLayer:nil];
+        bool missing = false;
+        BOOL ok = [p presentMetalSlot:0 generation:1 waitValue:42 missingEvent:&missing
+                             hostTime:0 onCompleted:NULL onPresented:NULL cbCtx:NULL];
+        return !ok && missing ? 0 : -1;
+    }
 }
 
 int gh_screen_test_rgha_edr_and_metal(void) {

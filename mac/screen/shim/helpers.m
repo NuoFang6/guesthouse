@@ -338,9 +338,12 @@ void gh_screen_ui_set_cursor(
 }
 
 bool gh_screen_presenter_set_shared_event(GHScreenUI *ui, void *retained_shared_event) {
-    if (!ui || !retained_shared_event) return false;
+    if (!retained_shared_event) {
+        if (ui) ui->presenter.sharedEvent = nil;
+        return false;
+    }
     id handleObj = (__bridge_transfer id)retained_shared_event;
-    if (!ui->presenter || !ui->presenter.metalLayer.device) return false;
+    if (!ui || !ui->presenter || !ui->presenter.metalLayer.device) return false;
     typedef id (*MakeSharedEventSel)(id, SEL, id);
     id<MTLDevice> dev = ui->presenter.metalLayer.device;
     SEL sel = NSSelectorFromString(@"newSharedEventWithHandle:");
@@ -376,13 +379,15 @@ bool gh_screen_presenter_present_layer(GHScreenUI *ui, IOSurfaceRef surface, GHP
 }
 
 bool gh_screen_presenter_present_metal(
-    GHScreenUI *ui, uint32_t gen, uint32_t slot, uint64_t wait_value, uint64_t host_time,
+    GHScreenUI *ui, uint32_t gen, uint32_t slot, uint64_t wait_value,
+    bool *missing_event, uint64_t host_time,
     void (*on_completed)(void *, uint32_t, uint32_t),
     void (*on_presented)(void *, uint64_t, double),
     void *cb_ctx)
 {
     if (!ui || !ui->presenter) return false;
-    return [ui->presenter presentMetalSlot:slot generation:gen waitValue:wait_value hostTime:host_time
+    return [ui->presenter presentMetalSlot:slot generation:gen waitValue:wait_value
+                                    missingEvent:missing_event hostTime:host_time
                                onCompleted:on_completed onPresented:on_presented cbCtx:cb_ctx];
 }
 

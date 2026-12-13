@@ -34,13 +34,33 @@ pub unsafe extern "C" fn cb_retry_attach(ctx: *mut c_void) {
     }
 }
 
+pub unsafe extern "C" fn cb_open_frames(ctx: *mut c_void) {
+    let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
+    s.open_frames();
+}
+
 pub unsafe extern "C" fn cb_sync_event_fetched(ctx: *mut c_void, handle: *mut c_void) {
-    if ctx.is_null() {
+    let mut request = unsafe { Box::from_raw(ctx as *mut SyncRequest) };
+    if handle.is_null() {
         return;
     }
-    let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
-    if !handle.is_null() && unsafe { gh_screen_presenter_set_shared_event(s.ui, handle) } {
-        s.has_sync_event.store(true, Ordering::Release);
+    request.handle = handle;
+    let queue = request.session.frames_queue;
+    unsafe { crate::ffi::dispatch_async_f(queue, Box::into_raw(request).cast(), cb_import_event) };
+}
+
+unsafe extern "C" fn cb_import_event(ctx: *mut c_void) {
+    let SyncRequest { session: s, connection, mut handle } =
+        *unsafe { Box::from_raw(ctx as *mut SyncRequest) };
+    if !s.stopping.load(Ordering::Acquire) {
+        s.frames.lock().unwrap().sync.import(connection, || {
+            // The shim consumes the retained handle even on a failed import.
+            unsafe { gh_screen_presenter_set_shared_event(s.ui, std::mem::take(&mut handle)) }
+        });
+        s.finish_upgrade();
+    }
+    if !handle.is_null() {
+        unsafe { CFRelease(handle) };
     }
 }
 
@@ -49,7 +69,8 @@ pub unsafe extern "C" fn cb_metal_completed(ctx: *mut c_void, generation: u32, s
         return;
     }
     let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
-    let rel = s.metal.0.lock().unwrap().gpu_slots.finish_gpu_read_at(generation, slot);
+    let mut m = s.metal.0.lock().unwrap();
+    let rel = m.gpu_slots.finish_gpu_read_at(generation, slot);
     if let Some(r) = rel {
         s.release_slot(r.generation, r.slot);
     }
@@ -75,11 +96,30 @@ pub unsafe extern "C" fn cb_on_slots(
     let Some(s) = (unsafe { ref_session(ctx) }) else {
         return;
     };
+    if s.stopping.load(Ordering::Acquire) {
+        return;
+    }
     let slice = if count > 0 && !surfaces.is_null() {
         unsafe { std::slice::from_raw_parts(surfaces, count as usize) }
     } else {
         &[]
     };
+    // The second hello looks the service up again. Its first SLOTS must
+    // still name the same pool. If a replacement publisher (or a resize)
+    // raced us, start plain and fetch again before accepting any signal.
+    {
+        let mut f = s.frames.lock().unwrap();
+        if std::mem::take(&mut f.verify_slots) {
+            let surface_id =
+                |p: IOSurfaceRef| if p.is_null() { 0 } else { unsafe { crate::ffi::IOSurfaceGetID(p) } };
+            let old = f.slots.first().copied().map(surface_id);
+            if old.is_none() || old == Some(0) || old != slice.first().copied().map(surface_id) {
+                drop(f);
+                unsafe { cb_on_gone(ctx) };
+                return;
+            }
+        }
+    }
     let fmt_int =
         unsafe { gh_screen_presenter_update_slots(s.ui, generation, width, height, count, surfaces) };
     let fmt = match fmt_int {
@@ -117,12 +157,11 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
     let Some(s) = (unsafe { ref_session(ctx) }) else {
         return;
     };
-    if frame_ptr.is_null() {
+    if frame_ptr.is_null() || s.stopping.load(Ordering::Acquire) || *s.sub.lock().unwrap() == 0 {
         return;
     }
     let frame = unsafe { *frame_ptr };
     let mut extra_releases = Vec::new();
-    let mut need_wake = false;
     let mut first_showing = false;
 
     {
@@ -140,13 +179,22 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
             height: frame.height as i32,
         };
         let fmt = f.format;
-        if frame.signal_value != 0 {
-            s.ask_sync_event_if_missing();
+        if f.sync.upgrading {
+            f.skipped_count += 1;
+            drop(f);
+            s.release_slot(frame.generation, frame.slot);
+            return;
         }
-        let route = select_present_route(frame.signal_value, fmt);
+        // A sync reader can still receive a completed frame (the initial
+        // replay, for example). Keep it on the pass across that transition.
+        let route = if f.sync.imported {
+            PresentRoute::MetalLayer
+        } else {
+            select_present_route(frame.signal_value, fmt)
+        };
 
         if route == PresentRoute::MetalLayer {
-            extra_releases.extend(f.ring.drain_all());
+            s.detach_layer(&mut f);
             let (superseded, start_drain, m_held) = {
                 let mut m = s.metal.0.lock().unwrap();
                 let (sup, drain) = m.mailbox.enqueue(PendingMetalFrame {
@@ -173,37 +221,66 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
                 s.metal.1.notify_one();
             }
         } else {
-            let outcome = f.ring.arrived(token, true);
+            // While occluded, leave the current contents alone. Keep only the
+            // latest completed replacement, including on an idle desktop.
+            let outcome = f.ring.arrived(token, s.visible.load(Ordering::Acquire));
             extra_releases.extend(outcome.release);
             if let Some(present) = outcome.present {
-                let surf = f.slots[present.slot as usize];
-                let surf_fmt = unsafe { gh_screen_detect_surface_format(surf) };
-                unsafe { gh_screen_presenter_present_layer(s.ui, surf, surf_fmt) };
+                first_showing = show_layer(s, &mut f, present);
                 let tb = f.timebase;
                 f.commit_latency.record(frame.host_time, unsafe { mach_absolute_time() }, tb);
-                f.shown_count += 1;
-                if !f.showing {
-                    f.showing = true;
-                    first_showing = true;
-                }
-                f.picture_size = Some((present.width, present.height));
-                need_wake = f.ring.has_leaving();
             } else if outcome.skipped {
                 f.skipped_count += 1;
             }
             let held = f.ring.held_count() + s.metal.0.lock().unwrap().gpu_slots.held_count();
             f.most_held = f.most_held.max(held);
+            f.ring.retire(false, Instant::now());
+            s.reap_layer(&mut f);
         }
     }
 
     for r in extra_releases {
         s.release_slot(r.generation, r.slot);
     }
-    if need_wake {
-        unsafe { gh_screen_ui_wake_display_link(s.ui) };
-    }
     if first_showing {
         on_became_showing(s);
+    }
+}
+
+fn show_layer(s: &ScreenSession, f: &mut FrameState, present: FrameSlotToken) -> bool {
+    let surf = f.slots[present.slot as usize];
+    let surf_fmt = unsafe { gh_screen_detect_surface_format(surf) };
+    unsafe { gh_screen_presenter_present_layer(s.ui, surf, surf_fmt) };
+    f.shown_count += 1;
+    f.picture_size = Some((present.width, present.height));
+    !std::mem::replace(&mut f.showing, true)
+}
+
+pub unsafe extern "C" fn cb_visible(ctx: *mut c_void, visible: bool) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    s.visible.store(visible, Ordering::Release);
+    if visible && !s.stopping.load(Ordering::Acquire) {
+        unsafe {
+            crate::ffi::dispatch_async_f(s.frames_queue, Arc::into_raw(s).cast_mut().cast(), cb_resume_layer)
+        };
+    }
+}
+
+unsafe extern "C" fn cb_resume_layer(ctx: *mut c_void) {
+    let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
+    if s.stopping.load(Ordering::Acquire) || !s.visible.load(Ordering::Acquire) {
+        return;
+    }
+    let mut f = s.frames.lock().unwrap();
+    let (next, released) = f.ring.refresh();
+    debug_assert!(released.is_empty()); // retire() always took the previous contents
+    let Some(next) = next else { return };
+    let first = show_layer(&s, &mut f, next);
+    f.ring.retire(false, Instant::now());
+    s.reap_layer(&mut f);
+    drop(f);
+    if first {
+        on_became_showing(&s);
     }
 }
 
@@ -283,7 +360,13 @@ fn clear_to_waiting(s: &ScreenSession) {
     }
     {
         let mut f = s.frames.lock().unwrap();
-        extra.extend(f.ring.drain_all());
+        // The reader is already gone. Its slots cannot be released to a new one.
+        f.ring.reset_for_new_generation();
+        for old in f.slots.drain(..) {
+            if !old.is_null() {
+                unsafe { CFRelease(old) };
+            }
+        }
         f.showing = false;
         f.picture_size = None;
     }
@@ -295,6 +378,7 @@ fn clear_to_waiting(s: &ScreenSession) {
         gh_screen_presenter_clear(s.ui);
     }
     s.close_sub();
+    s.reset_sync();
     s.refresh_ui();
 }
 
@@ -552,6 +636,20 @@ pub unsafe extern "C" fn cb_drop_files(ctx: *mut c_void, paths_json: *const c_ch
         thread::sleep(Duration::from_secs(4));
         unsafe { gh_screen_ui_set_pointer_note(clone.ui, std::ptr::null()) };
     });
+}
+
+pub unsafe extern "C" fn cb_detach_layer(ctx: *mut c_void) {
+    let Some(s) = (unsafe { ref_session(ctx) }) else { return };
+    s.detach_layer(&mut s.frames.lock().unwrap());
+}
+
+pub unsafe extern "C" fn cb_recheck_layer(ctx: *mut c_void) {
+    let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
+    let mut f = s.frames.lock().unwrap();
+    f.recheck_pending = false;
+    s.reap_layer(&mut f);
+    drop(f);
+    s.finish_upgrade();
 }
 
 pub unsafe extern "C" fn cb_release_leaving(ctx: *mut c_void) {
