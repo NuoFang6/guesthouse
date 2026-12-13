@@ -1,21 +1,18 @@
 // SPDX-License-Identifier: MIT
 //
 // d3d12more's pipechurn test (only when named: it takes a while). What a
-// game's start does to the task's object numbers: PIPELINES graphics
+// game's start does to the device's object numbers: PIPELINES graphics
 // pipelines, each with its own root signature, made in batches of BATCH.
 // Each takes a depth-stencil state from a set of DEPTH_KINDS and a static
 // sampler from a set of SAMPLER_KINDS, and writes one sampler descriptor
 // (from the same set) into a sampler heap. Only every tenth pipeline is
 // drawn with; then the batch is released.
 //
-// Expected, with 0.3.144's shared states and 0.3.145's lazy pipelines
-// (wm_statecache.c, wm_lazy.c): the census of the task's live objects is
-// as high at the end as after the first batch, give or take SLACK; unused
-// pipelines take no number, used ones give theirs back with their
-// functions, and depth-stencil states and samplers number no more than
-// their sets. Each drawn batch must draw the left half red (vs_half,
-// ps_red, depth on at z = 0 against a clear of 1). Where the process has no
-// winemetal census (warp) only the pictures are checked.
+// Expected: each drawn batch draws the left half red (vs_half, ps_red,
+// depth on at z = 0 against a clear of 1). Where the process's winemetal
+// has a census of its live objects (RuxnObjectCensus), it is as high at the
+// end as after the first batch, give or take SLACK; where it has none only
+// the pictures are checked.
 
 #include "d3d12more.h"
 #include "sm6/sm6_draws.h"
@@ -30,7 +27,7 @@
 #define SLACK 64	// a few states and helpers the first draws make
 #define CODE(a) { a, sizeof(a) }
 
-// The census of winemetal in this process: its live task object count, or
+// The census of winemetal in this process: its live object count, or
 // -1 when there is none. The whole line is printed.
 static long census(const char *when)
 {
@@ -280,7 +277,7 @@ int test_pipeline_churn(struct ctx *c)
 	       USE_EVERY, wrong);
 	last = census("at the end");
 	if (first >= 0 && last > first + SLACK) {
-		printf("pipechurn: the task's live objects grew from %ld to %ld (more than %d)\n", first, last, SLACK);
+		printf("pipechurn: winemetal's live objects grew from %ld to %ld (more than %d)\n", first, last, SLACK);
 		wrong++;
 	}
 	ID3D12DescriptorHeap_Release(samplers);

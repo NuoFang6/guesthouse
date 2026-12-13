@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Kosmodrom, the second way to the Mac's GPU (pvg_kosm.c): a file's context
+ * Kosmodrom, the way to the Mac's GPU (pvg_kosm.c): a file's context
  * and its regions. BYPASS_OPEN gives a file its context block, announced to
  * the helper on the kernel ring; BYPASS_REGION and BYPASS_REGION_FREE make
  * and let go of regions of guest memory (in pieces, pvg_kosm_pieces.c, or
@@ -519,8 +519,8 @@ void pvg_kosm_file_close(struct drm_file *file)
 /* Regions. */
 
 /*
- * A SURFACE region: a pvg surface buffer of this file, mapped to the mapper
- * now (not at its first show), announced by mapping id. The region holds the
+ * A SURFACE region: a pvg surface buffer of this file, told to the helper
+ * now (not at its first show), announced by its id. The region holds the
  * buffer, and with it the mapping, until the helper has let go of it.
  */
 static int kosm_surface_region(struct drm_device *drm, struct pvg_kosm_ctx *ctx,

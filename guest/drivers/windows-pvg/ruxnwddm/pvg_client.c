@@ -1,68 +1,48 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //
-// Clients of the tasks, and the escape that carries ruxnpvg's task
-// controls to them.
+// Clients, and the escape that carries the surface controls to them.
 //
-// ruxnpvg took its task controls as I/O controls on \\.\ruxnpvg, one task
-// per open handle. Under the graphics kernel the device has no handle of
-// its own to open, so a program reaches its task through D3DKMTEscape on a
-// kernel device it made on our adapter: the escape's private data is a
-// header, the control's code and its input, and the driver writes the
-// control's output back into the same buffer. The controls, their checks
-// and their structures are ruxnpvg's (ruxnpvg_ioctl.h), unchanged, so a
-// program written for ruxnpvg needs only its transport changed.
+// The adapter has no handle of its own to open, so a program reaches its
+// surfaces through D3DKMTEscape on a kernel device it made on our adapter:
+// the escape's private data is a header, the control's code and its input,
+// and the driver writes the control's output back into the same buffer
+// (ruxnpvg_ioctl.h has the controls and their structures).
 //
-// Escapes come at PASSIVE_LEVEL in the caller's thread, so a buffer object
-// is mapped into the process that asked, as ruxnpvg's controls did. A
-// client belongs to the process that made its kernel device, and only that
-// process may use it. The device's end, which the graphics kernel brings
-// about when the program closes it or exits, is the handle's end: the task
-// is deleted and the memory unmapped and freed.
+// Escapes come at PASSIVE_LEVEL in the caller's thread, so a surface is
+// mapped into the process that asked. A client belongs to the process that
+// made its kernel device, and only that process may use it. The device's
+// end, which the graphics kernel brings about when the program closes it or
+// exits, is the client's end: its surfaces are let go, and the maker's are
+// unmapped.
 //
-// Any process may make tasks: this is what a GPU driver offers every
-// program. The display controls are not offered: the graphics kernel's
-// flips drive the display (flip.c), through the display's own client.
+// Any process may make surfaces: this is what a GPU driver offers every
+// program. What is drawn into them and when they are shown goes through
+// Kosmodrom (pvg_kosm_ctx.c) and the graphics kernel's flips (flip.c).
 
-#include "pvg_task.h"
+#include "pvg.h"
 
 #define POOL_TAG_CLIENT		'lxur'
 #define POOL_TAG_ESCAPE		'exur'
 
-// The longest input a task control takes: QUEUE/SUBMIT with MAX_RESOURCES or
-// OBJECT_CREATE with MAX_DESCRIPTION.
-#define MAX_SUBMIT_INPUT	(sizeof(struct ruxnpvg_queue) + \
-				 MAX_RESOURCES * sizeof(struct ruxnpvg_resource) + \
-				 MAX_BUFFERS * sizeof(struct ruxnpvg_command_buffer))
-#define MAX_OBJ_INPUT		(sizeof(struct ruxnpvg_object_create) + MAX_DESCRIPTION)
-#define MAX_INPUT		(MAX_SUBMIT_INPUT > MAX_OBJ_INPUT ? MAX_SUBMIT_INPUT : MAX_OBJ_INPUT)
+// The longest input a control takes.
+#define MAX_INPUT		sizeof(struct ruxnpvg_bo_create)
 
 void pvg_init(RUXNWDDM_PVG *pvg, RUXNWDDM_ADAPTER *a)
 {
 	pvg->adapter = a;
-	pvg->mapper = &pvg->mapper_state;
-	pvg->display = &pvg->display_state;
 	InitializeListHead(&pvg->clients);
 	ruxnwddm_lock_init(&pvg->clients_lock);
-	KeInitializeSpinLock(&pvg->ids_lock);
-	KeInitializeSpinLock(&pvg->submit_lock);
-	pvg->task_gate = 0;
-	pvg_mapper_init(pvg);
-	pvg_display_init(pvg);
+	InitializeListHead(&pvg->exported);
+	ruxnwddm_lock_init(&pvg->surfaces_lock);
+	pvg->powered = 0;
+	pvg_cursor_init(pvg);
 }
 
-// At adapter start: BAR 2 is mapped (only mapped; the mapper hears nothing
-// until a surface is first mapped) and the display's client is made.
+// At adapter start: the display's client is made.
 NTSTATUS pvg_start(RUXNWDDM_PVG *pvg)
 {
-	RUXNWDDM_ADAPTER *a = pvg->adapter;
-
-	if (a->kosm_only && !pvg->display->cursor_staging)
+	if (!pvg->cursor.staging)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	if (a->mapper_phys.QuadPart && a->mapper_length > RUXNPVG_MAPPER_REG_LAST) {
-		pvg->mapper_regs = MmMapIoSpaceEx(a->mapper_phys, a->mapper_length,
-						  PAGE_READWRITE | PAGE_NOCACHE);
-		ruxnwddm_record_ulong(L"MapperMapped", pvg->mapper_regs != NULL);
-	}
 	if (!pvg->display_client)
 		pvg->display_client = pvg_client_create(pvg, FALSE);
 	if (!pvg->display_client)
@@ -74,61 +54,15 @@ NTSTATUS pvg_start(RUXNWDDM_PVG *pvg)
 void pvg_power_up(RUXNWDDM_PVG *pvg)
 {
 	InterlockedIncrement64(&pvg->power_ups);
-	// The kernel's own client for the display has no process to make a
-	// new one, so it comes back with the device (run rn25b: left dead
-	// after a resume, every take failed and the screen stayed black).
-	if (pvg->display_client) {
-		ruxnwddm_lock(&pvg->display_client->lock);
-		pvg->display_client->dead = FALSE;
-		ruxnwddm_unlock(&pvg->display_client->lock);
-	}
-	InterlockedExchange(&pvg->task_gate, 1);
+	InterlockedExchange(&pvg->powered, 1);
 }
 
-// Before the ring goes off: the screen goes back, every task is deleted
-// while the ring can still carry the command, and the mappings are taken
-// away. The clients stay, with their memory mapped until their end, but get
-// no task again.
+// The clients only own locked memory and export tokens. Their handles stay
+// usable when the helper registers the surfaces anew.
 void pvg_power_down(RUXNWDDM_PVG *pvg)
 {
-	PLIST_ENTRY link;
-
-	InterlockedExchange(&pvg->task_gate, 0);
-	if (pvg->adapter->kosm_only) {
-		// These clients only own locked memory and export tokens. Their
-		// handles stay usable when the helper registers the surfaces anew.
-		InterlockedIncrement64(&pvg->power_downs);
-		return;
-	}
-	pvg_display_power_down(pvg);
-	ruxnwddm_lock(&pvg->clients_lock);
-	for (link = pvg->clients.Flink; link != &pvg->clients; link = link->Flink) {
-		RUXNWDDM_CLIENT *client = CONTAINING_RECORD(link, RUXNWDDM_CLIENT, link);
-
-		ruxnwddm_lock(&client->lock);
-		if (client->task)
-			task_end(pvg, client->task);
-		client->dead = TRUE;
-		ruxnwddm_unlock(&client->lock);
-	}
-	ruxnwddm_unlock(&pvg->clients_lock);
-	if (pvg->mapper)
-		pvg_mapper_power_down(pvg);
+	InterlockedExchange(&pvg->powered, 0);
 	InterlockedIncrement64(&pvg->power_downs);
-	ruxnwddm_record_count(L"PvgPowerDowns");
-}
-
-// At adapter stop, after the power-down: the mapper forgets its ring and
-// BAR 2 is unmapped.
-void pvg_stop(RUXNWDDM_PVG *pvg)
-{
-	RUXNWDDM_ADAPTER *a = pvg->adapter;
-
-	pvg_mapper_release(pvg);
-	if (pvg->mapper_regs) {
-		MmUnmapIoSpace((PVOID)pvg->mapper_regs, a->mapper_length);
-		pvg->mapper_regs = NULL;
-	}
 }
 
 ULONG64 pvg_open_clients(RUXNWDDM_PVG *pvg)
@@ -165,14 +99,12 @@ RUXNWDDM_CLIENT *pvg_client_create(RUXNWDDM_PVG *pvg, BOOLEAN own_process)
 	return client;
 }
 
-// The client's end, as ruxnpvg's file cleanup and close: the task is
-// deleted, then the memory unmapped and freed. Mappings are undone only in
+// The client's end: its surfaces are let go. Mappings are undone only in
 // the maker's process; outside it the memory is left allocated (counted as
 // kept) rather than freed under a live mapping.
 void pvg_client_close(RUXNWDDM_CLIENT *client)
 {
 	RUXNWDDM_PVG *pvg = client->pvg;
-	BOOLEAN lost = FALSE;
 	ULONG i;
 
 	if (client->listed) {
@@ -183,23 +115,6 @@ void pvg_client_close(RUXNWDDM_CLIENT *client)
 	}
 
 	ruxnwddm_lock(&client->lock);
-	client->dead = TRUE;
-	if (client->task) {
-		task_end(pvg, client->task);
-		lost = client->task->lost;
-		task_free(pvg, client->task);
-		client->task = NULL;
-	}
-	// A task the device would not let go keeps what its objects name.
-	for (i = 0; i < client->bo_count; i++) {
-		if (client->bos[i])
-			pvg_bo_release(client, client->bos[i], lost);
-		client->bos[i] = NULL;
-	}
-	client->bo_count = 0;
-	// The screen goes back before the surfaces, as letting the display go
-	// is what lets the one on show be unmapped.
-	pvg_display_file_closing(client);
 	for (i = 0; i < client->surface_count; i++) {
 		if (client->surfaces[i])
 			pvg_surface_release(client, client->surfaces[i]);
@@ -213,25 +128,198 @@ void pvg_client_close(RUXNWDDM_CLIENT *client)
 	ExFreePoolWithTag(client, POOL_TAG_CLIENT);
 }
 
-void pvg_task_info(RUXNWDDM_PVG *pvg, struct ruxnpvg_task_info *info)
+static NTSTATUS get_param(struct ruxnpvg_get_param *args)
 {
-	RUXNWDDM_TASK_COUNTS *tasks = &pvg->tasks;
-
-	RtlZeroMemory(info, sizeof(*info));
-	info->defined = (ULONG64)tasks->defined;
-	info->deleted = (ULONG64)tasks->deleted;
-	info->lost = (ULONG64)tasks->lost;
-	info->submits = (ULONG64)tasks->submits;
-	info->refused = (ULONG64)tasks->refused;
-	info->bos = (ULONG64)tasks->bos;
-	info->bos_freed = (ULONG64)tasks->bos_freed;
-	info->bos_kept = (ULONG64)tasks->bos_kept;
-	info->unmapped = (ULONG64)tasks->unmapped;
-	info->bo_bytes = (ULONG64)tasks->bo_bytes;
-	info->open_files = pvg_open_clients(pvg);
+	if (args->pad)
+		return STATUS_INVALID_PARAMETER;
+	switch (args->param) {
+	case RUXNPVG_PARAM_UAPI_VERSION:
+		args->value = RUXNPVG_UAPI_VERSION;
+		break;
+	case RUXNPVG_PARAM_PITCH_ALIGN:
+		args->value = 16;
+		break;
+	default:
+		return STATUS_INVALID_PARAMETER;
+	}
+	return STATUS_SUCCESS;
 }
 
-// A task control in an escape on a kernel device. *client_slot is the
+static struct pvg_surface *client_surface(RUXNWDDM_CLIENT *client, ULONG handle)
+{
+	if (!handle || handle > client->surface_count)
+		return NULL;
+	return client->surfaces[handle - 1];
+}
+
+// The first free surface handle of the client: a hole a destroyed surface
+// left, or the next one at the end; 0 if all are taken. A program that
+// makes and drops surfaces all day, as the compositor does, would
+// otherwise run out (runs rn53, rn55: dwm's imports failed with
+// STATUS_INSUFFICIENT_RESOURCES and windows lost their pictures).
+static ULONG free_surface_handle(RUXNWDDM_CLIENT *client)
+{
+	ULONG i;
+
+	for (i = 0; i < client->surface_count; i++)
+		if (!client->surfaces[i])
+			return i + 1;
+	return client->surface_count < RUXNPVG_MAX_SURFACES ? client->surface_count + 1 : 0;
+}
+
+static void put_surface(RUXNWDDM_CLIENT *client, ULONG handle, struct pvg_surface *surface)
+{
+	client->surfaces[handle - 1] = surface;
+	if (handle > client->surface_count)
+		client->surface_count = handle;
+}
+
+// Makes a surface and maps it into the caller, unless the caller asks that
+// only the GPU reach it. In the caller's context.
+static NTSTATUS surface_create(RUXNWDDM_CLIENT *client, struct ruxnpvg_bo_create *args)
+{
+	RUXNWDDM_PVG *pvg = client->pvg;
+	struct pvg_surface *surface;
+	ULONG storage = args->flags & (RUXNPVG_BO_RGBA16F | RUXNPVG_BO_RGB10A2 | RUXNPVG_BO_BGR10A2);
+	ULONG format = PVG_FORMAT_BGRA;
+	ULONG handle;
+	NTSTATUS status;
+
+	if (args->pad || (args->flags & ~(RUXNPVG_BO_SURFACE | RUXNPVG_BO_NO_CPU | RUXNPVG_BO_RGBA16F |
+					  RUXNPVG_BO_RGB10A2 | RUXNPVG_BO_BGR10A2)))
+		return STATUS_INVALID_PARAMETER;
+	// Only surfaces are made here; other memory a program shares with the
+	// device is a Kosmodrom region (pvg_kosm_ctx.c).
+	if (!(args->flags & RUXNPVG_BO_SURFACE))
+		return STATUS_NOT_SUPPORTED;
+	switch (storage) {
+	case 0: break;
+	case RUXNPVG_BO_RGBA16F: format = PVG_FORMAT_RGHA; break;
+	case RUXNPVG_BO_RGB10A2: format = PVG_FORMAT_RGB10; break;
+	case RUXNPVG_BO_BGR10A2: format = PVG_FORMAT_BGR10; break;
+	default: return STATUS_INVALID_PARAMETER;
+	}
+
+	if (!pvg->powered)
+		return STATUS_DEVICE_NOT_READY;
+	handle = free_surface_handle(client);
+	if (!handle)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	status = pvg_surface_create(client, args->width, args->height,
+				    format, format == PVG_FORMAT_RGHA ? 8u : 4u, &surface);
+	if (!NT_SUCCESS(status))
+		return status;
+	if (!(args->flags & RUXNPVG_BO_NO_CPU)) {
+		status = pvg_surface_map_user(surface);
+		if (!NT_SUCCESS(status)) {
+			pvg_surface_release(client, surface);
+			return status;
+		}
+	}
+	put_surface(client, handle, surface);
+
+	args->handle = handle;
+	args->size = surface->bytes;
+	args->pitch = surface->pitch;
+	args->address = 0;
+	args->user_address = (ULONG64)(ULONG_PTR)surface->user;
+	return STATUS_SUCCESS;
+}
+
+// A control's input is its structure exactly; one that answers writes the
+// same structure back.
+static NTSTATUS dispatch(RUXNWDDM_CLIENT *client, ULONG code, UCHAR *in, SIZE_T in_length,
+			 PVOID out, SIZE_T out_length, ULONG_PTR *returned)
+{
+	switch (code) {
+	case RUXNPVG_IOCTL_GET_PARAM: {
+		struct ruxnpvg_get_param *args = (PVOID)in;
+		NTSTATUS status;
+
+		if (in_length != sizeof(*args) || out_length < sizeof(*args))
+			return STATUS_INVALID_PARAMETER;
+		status = get_param(args);
+		if (NT_SUCCESS(status)) {
+			RtlCopyMemory(out, args, sizeof(*args));
+			*returned = sizeof(*args);
+		}
+		return status;
+	}
+	case RUXNPVG_IOCTL_BO_CREATE: {
+		struct ruxnpvg_bo_create *args = (PVOID)in;
+		NTSTATUS status;
+
+		if (in_length != sizeof(*args) || out_length < sizeof(*args))
+			return STATUS_INVALID_PARAMETER;
+		status = surface_create(client, args);
+		if (NT_SUCCESS(status)) {
+			RtlCopyMemory(out, args, sizeof(*args));
+			*returned = sizeof(*args);
+		}
+		return status;
+	}
+	case RUXNPVG_IOCTL_SURFACE_DESTROY: {
+		struct ruxnpvg_surface_handle *args = (PVOID)in;
+		struct pvg_surface *surface;
+
+		if (in_length != sizeof(*args) || args->pad)
+			return STATUS_INVALID_PARAMETER;
+		surface = client_surface(client, args->handle);
+		if (!surface)
+			return STATUS_NOT_FOUND;
+		client->surfaces[args->handle - 1] = NULL;
+		pvg_surface_release(client, surface);
+		return STATUS_SUCCESS;
+	}
+	case RUXNPVG_IOCTL_SURFACE_EXPORT: {
+		struct ruxnpvg_surface_export *args = (PVOID)in;
+		struct pvg_surface *surface;
+		NTSTATUS status;
+
+		if (in_length != sizeof(*args) || out_length < sizeof(*args) || args->pad)
+			return STATUS_INVALID_PARAMETER;
+		surface = client_surface(client, args->handle);
+		if (!surface)
+			return STATUS_NOT_FOUND;
+		status = pvg_surface_export(client, surface, &args->token);
+		if (NT_SUCCESS(status)) {
+			RtlCopyMemory(out, args, sizeof(*args));
+			*returned = sizeof(*args);
+		}
+		return status;
+	}
+	case RUXNPVG_IOCTL_SURFACE_IMPORT: {
+		struct ruxnpvg_surface_import *args = (PVOID)in;
+		struct pvg_surface *surface;
+		NTSTATUS status;
+		ULONG handle;
+
+		if (in_length != sizeof(*args) || out_length < sizeof(*args))
+			return STATUS_INVALID_PARAMETER;
+		if (!client->pvg->powered)
+			return STATUS_DEVICE_NOT_READY;
+		handle = free_surface_handle(client);
+		if (!handle)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		status = pvg_surface_import(client, args->token, &surface);
+		if (!NT_SUCCESS(status))
+			return status;
+		put_surface(client, handle, surface);
+		args->handle = handle;
+		args->width = surface->width;
+		args->height = surface->height;
+		args->pitch = surface->pitch;
+		args->size = surface->bytes;
+		RtlCopyMemory(out, args, sizeof(*args));
+		*returned = sizeof(*args);
+		return STATUS_SUCCESS;
+	}
+	default:
+		return STATUS_NOT_SUPPORTED;
+	}
+}
+
+// A surface control in an escape on a kernel device. *client_slot is the
 // device's client, made here the first time. The header has been checked
 // by escape.c; the rest is checked here before anything is read.
 NTSTATUS pvg_escape(RUXNWDDM_PVG *pvg, RUXNWDDM_CLIENT **client_slot, void *data, UINT size)
@@ -253,7 +341,7 @@ NTSTATUS pvg_escape(RUXNWDDM_PVG *pvg, RUXNWDDM_CLIENT **client_slot, void *data
 		return STATUS_INVALID_PARAMETER;
 	esc->out_length = 0;
 	if (!client_slot)
-		return STATUS_INVALID_DEVICE_REQUEST;	// a task needs a kernel device
+		return STATUS_INVALID_DEVICE_REQUEST;	// a client needs a kernel device
 
 	client = *client_slot;
 	if (!client) {
@@ -278,29 +366,9 @@ NTSTATUS pvg_escape(RUXNWDDM_PVG *pvg, RUXNWDDM_CLIENT **client_slot, void *data
 		return STATUS_INSUFFICIENT_RESOURCES;
 	RtlCopyMemory(in, esc->data, in_length);
 	ruxnwddm_lock(&client->lock);
-	status = pvg_task_dispatch(client, code, in, in_length, esc->data, capacity, &returned);
+	status = dispatch(client, code, in, in_length, esc->data, capacity, &returned);
 	ruxnwddm_unlock(&client->lock);
 	ExFreePoolWithTag(in, POOL_TAG_ESCAPE);
 	esc->out_length = (unsigned int)returned;
 	return status;
-}
-
-// From the interrupt routine, at its level: message 1 is the mapper's;
-// for message 0, what the display events register read.
-void pvg_interrupt(RUXNWDDM_PVG *pvg, ULONG message, ULONG events)
-{
-	if (message == RUXNWDDM_MSG_MAPPER) {
-		InterlockedExchange(&pvg->mapper_irq_pending, 1);
-		InterlockedIncrement64(&pvg->screen.mapper_irqs);
-		return;
-	}
-	pvg_display_irq(pvg, events);
-}
-
-// From the DPC the interrupt asked for.
-void pvg_dpc(RUXNWDDM_PVG *pvg)
-{
-	if (InterlockedExchange(&pvg->mapper_irq_pending, 0))
-		pvg_mapper_irq(pvg);
-	pvg_display_dpc(pvg);
 }

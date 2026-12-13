@@ -7,8 +7,8 @@
 // reads.
 //
 // Why bookkeeping only: the device does not read memory through WDDM's GPU
-// virtual addresses. It has its own tasks, each with its own page table that
-// ruxnpvg's task code fills. So the GPU addresses Windows hands out are kept
+// virtual addresses. A program hands it memory as Kosmodrom regions and
+// surfaces (pvg_kosm_ctx.c). So the GPU addresses Windows hands out are kept
 // and never used, as viogpu3d does for virtio-gpu.
 //
 // The answers, and the comments on why each one is needed by build 26100
@@ -36,7 +36,7 @@ static void fill_caps(RUXNWDDM_ADAPTER *a, DXGK_DRIVERCAPS *caps, UINT size)
 	// the one for the version this driver registered: zero what it gave.
 	RtlZeroMemory(caps, size);
 	caps->WDDMVersion = ruxnwddm_hdr_timings && kosm_hdr10_scanout(a) ? DXGKDDI_WDDMv2_5 : DXGKDDI_WDDMv2_2;
-	caps->InterruptMessageNumber = a->kosm_only ? RUXNWDDM_MSG_KOSM : RUXNWDDM_MSG_GRAPHICS;
+	caps->InterruptMessageNumber = RUXNWDDM_MSG_KOSM;
 	caps->HighestAcceptableAddress.QuadPart = -1;
 	caps->MemoryManagementCaps.VirtualAddressingSupported = 1;
 	caps->MemoryManagementCaps.GpuMmuSupported = 1;
@@ -235,7 +235,7 @@ NTSTATUS ruxnwddm_query_adapter_info_full(RUXNWDDM_ADAPTER *a, const DXGKARG_QUE
 		RtlZeroMemory(args->pOutputData, args->OutputDataSize);
 		// Windows uses exactly one desktop HDR scanout format. Independent
 		// FP16 primaries remain available through VidPn mode enumeration.
-		if (!a->kosm_only || (!ruxnwddm_hdr_timings && kosm_hdr10_scanout(a)))
+		if (!ruxnwddm_hdr_timings && kosm_hdr10_scanout(a))
 			ext->Value = 0x04 | 0x08;
 		else if (kosm_hdr10_scanout(a))
 			ext->HdrARGB10ScanoutSupport = 1;

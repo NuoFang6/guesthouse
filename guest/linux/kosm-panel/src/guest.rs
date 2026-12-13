@@ -182,16 +182,14 @@ fn bound_functions() -> Vec<PathBuf> {
     found
 }
 
-/// The graphics device by its PCI ids: 1af4:10f1 is Kosmodrom's own function, Apple's 106b the
-/// ParavirtualizedGraphics device that has Kosmodrom beside it.
+/// The graphics device by its PCI ids: 1af4:10f1 is Kosmodrom's function.
 fn device(function: Option<&Path>) -> String {
     let Some(function) = function else { return "none bound to the pvg driver".to_owned() };
     let id = |file: &str| read(&function.join(file)).unwrap_or_default();
     let (vendor, device) = (id("vendor"), id("device"));
     let hex = |id: &str| id.strip_prefix("0x").unwrap_or(id).to_owned();
     match (vendor.as_str(), device.as_str()) {
-        ("0x1af4", "0x10f1") => "Kosmodrom alone (1af4:10f1)".to_owned(),
-        ("0x106b", _) => format!("Apple's ParavirtualizedGraphics, PVG (106b:{})", hex(&device)),
+        ("0x1af4", "0x10f1") => "Kosmodrom (1af4:10f1)".to_owned(),
         _ => format!("{}:{}", hex(&vendor), hex(&device)),
     }
 }

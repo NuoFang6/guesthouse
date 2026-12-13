@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: MIT
 #
 # Builds our Mesa in the build VM, for Ubuntu 26.04's glibc, from the tree
-# in ~/mesa-src (build-mesa.sh puts it there): KosmicKrisp with the bridge
-# pvg, Zink, EGL, GBM, GLES 2 and GL with GLX, the Wayland and X11
-# platforms, through glvnd with the vendor name pvg, prefix /opt/pvg-mesa,
-# installed into ~/mesa-stage by DESTDIR.
+# in ~/mesa-src (build-mesa.sh puts it there): Zink, EGL, GBM, GLES 2 and GL
+# with GLX, the Wayland and X11 platforms, through glvnd with the vendor
+# name pvg, prefix /opt/pvg-mesa, installed into ~/mesa-stage by DESTDIR. It
+# has no Vulkan driver of its own: Zink draws through the one the Vulkan
+# loader gives it, which is Kosmodrom's (below, and mesa-pkg/route.c).
 #
 # mesa_clc and vtn_bindgen2 come first from a build of their own with LLVM
 # (Ubuntu's LLVM 21), and the build that is packaged takes them as
@@ -33,7 +34,7 @@ case $kind in
 pvg)
 	src=$HOME/mesa-src clc=$HOME/build-clc build=$HOME/build-mesa stage=$HOME/mesa-stage
 	prefix=/opt/pvg-mesa log=$HOME/ bin=$HOME/clc-bin
-	set -- -Dgallium-drivers=zink -Dvulkan-drivers=kosmickrisp -Dkosmickrisp-bridge=pvg \
+	set -- -Dgallium-drivers=zink -Dvulkan-drivers= \
 		-Dplatforms=x11,wayland -Degl=enabled -Dgbm=enabled -Dopengl=true -Dgles1=disabled \
 		-Dgles2=enabled -Dglx=dri -Dglvnd=enabled -Dglvnd-vendor-name=pvg "$@"
 	;;

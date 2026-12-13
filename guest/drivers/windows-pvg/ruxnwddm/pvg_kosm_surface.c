@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //
-// Kosmodrom protocol 1.9 surfaces on the hybrid adapter. The helper and the
-// PVG mapper have separate namespaces. Both can describe the same locked MDL,
-// so a PVG swap or a legacy kind-11 object can still map it on demand.
+// Kosmodrom protocol 1.9 surfaces: the helper learns the pages of a surface
+// from a piece table when it is first shown or laid under a region, under
+// an id this driver chooses, and forgets them with K_SURFACE_FREE.
 
 #include "pvg_kosm.h"
 
@@ -18,8 +18,7 @@ void kosm_surfaces_init(RUXNWDDM_KOSM *kosm)
 	RtlSetBits(&kosm->surface_bitmap, 0, 1);
 	kosm->surfaces_enabled = kosm->helper_version >= ((1u << 16) | 9u) &&
 		(kosm->dev->caps.features & KOSM_FEATURE_SURFACES) &&
-		kosm->display_all && kosm->display_mode == 2u &&
-		(kosm->adapter->kosm_only || ruxnwddm_record_read_default(L"KosmSurfaces", 0) != 0);
+		kosm->display_all;
 	ruxnwddm_record_ulong(L"KosmSurfacesEnabled", kosm->surfaces_enabled);
 }
 
@@ -27,7 +26,7 @@ BOOLEAN kosm_fp16_scanout(const RUXNWDDM_ADAPTER *a)
 {
 	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
 
-	return a && a->full && a->kosm_only && kosm && !kosm->stopping &&
+	return a && kosm && !kosm->stopping &&
 	       kosm->surfaces_enabled && kosm->helper_version >= ((1u << 16) | 11u) &&
 	       !kosm_helper_gone(kosm) && kosm->dev->helper_state == KOSM_HELPER_READY &&
 	       (kosm->dev->caps.features & KOSM_FEATURE_SURFACE_FP16) &&
@@ -114,8 +113,9 @@ static BOOLEAN surface_fits(RUXNWDDM_KOSM *kosm, const struct pvg_surface *surfa
 	       pitch_fits(kosm, surface->pitch, view_format);
 }
 
-// The caller owns a surface reference. The mapper lock prevents a surviving
-// allocation from being registered in two adapter starts at the same time.
+// The caller owns a surface reference. The surfaces' lock prevents a
+// surviving allocation from being registered in two adapter starts at the
+// same time.
 NTSTATUS kosm_surface_mapping(RUXNWDDM_KOSM *kosm, struct pvg_surface *surface,
 			      ULONG view_format, BOOLEAN for_region, ULONG *mapping)
 {
@@ -126,8 +126,8 @@ NTSTATUS kosm_surface_mapping(RUXNWDDM_KOSM *kosm, struct pvg_surface *surface,
 
 	*mapping = 0;
 	if (!kosm->surfaces_enabled || !surface_fits(kosm, surface, view_format))
-		goto mapper;
-	ruxnwddm_lock(&pvg->mapper->lock);
+		return STATUS_NOT_SUPPORTED;
+	ruxnwddm_lock(&pvg->surfaces_lock);
 	if (kosm->stopping || kosm_helper_gone(kosm))
 		goto unlock;
 	// A late free_done can arrive after the previous bounded stop drain.
@@ -170,19 +170,11 @@ NTSTATUS kosm_surface_mapping(RUXNWDDM_KOSM *kosm, struct pvg_surface *surface,
 unlock:
 	if (for_region && *mapping)
 		InterlockedIncrement(&surface->kosm_regions);
-	ruxnwddm_unlock(&pvg->mapper->lock);
-	if (*mapping)
-		return STATUS_SUCCESS;
-mapper:
-	if (kosm->adapter->kosm_only)
-		return STATUS_NOT_SUPPORTED;
-	st = pvg_surface_map(pvg, surface);
-	if (NT_SUCCESS(st))
-		*mapping = surface->id;
-	return st;
+	ruxnwddm_unlock(&pvg->surfaces_lock);
+	return *mapping ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
 }
 
-// The mapper lock also protects a WDDM allocation surviving D3. While
+// The surfaces' lock also protects a WDDM allocation surviving D3. While
 // quiescing we give up its Kosm registration but keep the caller's backing.
 static void reap_locked(RUXNWDDM_KOSM *kosm)
 {
@@ -240,7 +232,7 @@ static void reap_locked(RUXNWDDM_KOSM *kosm)
 	}
 }
 
-// The last holder, region and PVG mapper have let go. Caller holds mapper lock.
+// The last holder and region have let go. Caller holds the surfaces' lock.
 void kosm_surface_retire(struct pvg_surface *surface)
 {
 	RUXNWDDM_KOSM *kosm = surface->kosm_owner;
@@ -257,8 +249,8 @@ BOOLEAN kosm_surfaces_reap(RUXNWDDM_KOSM *kosm)
 {
 	if (!kosm->dying_count && !(kosm->stopping && kosm->registered_count))
 		return FALSE;
-	ruxnwddm_lock(&kosm->adapter->pvg->mapper->lock);
+	ruxnwddm_lock(&kosm->adapter->pvg->surfaces_lock);
 	reap_locked(kosm);
-	ruxnwddm_unlock(&kosm->adapter->pvg->mapper->lock);
+	ruxnwddm_unlock(&kosm->adapter->pvg->surfaces_lock);
 	return kosm->dying_count != 0;
 }

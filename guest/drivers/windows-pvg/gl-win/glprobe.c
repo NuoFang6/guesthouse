@@ -2,7 +2,7 @@
 //
 // glprobe.c: standard Win32 OpenGL application linking only opengl32.dll.
 // Verifies hardware OpenGL via OpenGLDriverName -> ruxngl.dll -> Zink ->
-// vulkan-1.dll -> ruxnvk.dll -> PVG zero-copy DXGI flip-model presentation.
+// vulkan-1.dll -> ruxnvk.dll -> zero-copy DXGI flip-model presentation.
 // Usage: glprobe.exe [frames]
 
 #define WIN32_LEAN_AND_MEAN

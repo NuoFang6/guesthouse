@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Surfaces the Mac's helper keeps itself (PROTOCOL.md section 7, protocol
- * 1.9): a surface is told to the helper as a record in Kosmodrom's kernel
- * ring, with a table of its pages, and not to the mapper of the
- * paravirtualized graphics device. The helper shows the pages to Metal as
- * one range and lays its textures over that, so a surface needs no device:
- * no mapper command when it is made and none when it is freed.
+ * Surfaces the Mac's helper keeps (PROTOCOL.md section 7, protocol 1.9): a
+ * surface is told to the helper as a record in Kosmodrom's kernel ring, with
+ * a table of its pages. The helper shows the pages to Metal as one range and
+ * lays its textures over that.
  *
  * The surface's id is the driver's own, 1 to KOSM_SURFACES_MOST - 1, and
- * with KOSM_SURFACE_OWN set it stands in struct pvg_surface's id, where the
- * mapper's mapping id stands otherwise: a SURFACE region's record and K_SHOW
- * carry it as they carry a mapping id, and nothing above pvg_surface.c
- * knows the difference.
+ * with KOSM_SURFACE_OWN set it stands in struct pvg_surface's id: a SURFACE
+ * region's record and K_SHOW carry it.
  *
  * A surface given up is told with K_SURFACE_FREE, and its pages, its table
  * and its id are kept until the helper has answered that record (free_done
@@ -23,12 +19,6 @@
  * A helper that takes the place of one that has gone knows no surface: each
  * that lives is told to it again, under its id (pvg_kosm_surfaces_again),
  * and one made while there is no helper is told then for the first time.
- *
- * Which surfaces go this way: all of them on the device that has Kosmodrom's
- * part alone, which has no mapper. On the paravirtualized graphics device
- * the mapper's, unless pvg.kosm_surfaces=1 says otherwise and the display is
- * all Kosmodrom's (pvg.kosm_display=2): the device's display cannot be
- * swapped to a surface it was never told of.
  *
  * What the kernel reads of what the helper writes: free_done, compared with
  * its own count only.
@@ -46,17 +36,10 @@
 
 #include "pvg_kosm.h"
 
-static_assert(PVG_SURFACE_OWN == KOSM_SURFACE_OWN);
-
-static bool kosm_surfaces;
-module_param(kosm_surfaces, bool, 0644);
-MODULE_PARM_DESC(kosm_surfaces,
-		 "On the paravirtualized graphics device: surfaces are told to Kosmodrom's helper and not to the device's mapper, while the display is all Kosmodrom's (pvg.kosm_display=2) and the helper can (default off; the device with Kosmodrom alone has no other way)");
-
 static bool kosm_fp16 = true;
 module_param(kosm_fp16, bool, 0444);
 MODULE_PARM_DESC(kosm_fp16,
-		 "On the device with Kosmodrom alone: offer FP16 framebuffers (DRM_FORMAT_[AX]BGR16161616F, linear scRGB) where the helper shows RGBA16Float surfaces (protocol 1.11, KOSM_FEATURE_SURFACE_FP16; default on, read at probe)");
+		 "Offer FP16 framebuffers (DRM_FORMAT_[AX]BGR16161616F, linear scRGB) where the helper shows RGBA16Float surfaces (protocol 1.11, KOSM_FEATURE_SURFACE_FP16; default on, read at probe)");
 
 /* How often the work looks for the helper's answers, beside vector 2. */
 #define KOSM_SURFACE_REAP_MS	20
@@ -66,38 +49,25 @@ static struct kosm_kernel_surfaces *kosm_surfaces_line(struct pvg_kosm *kosm)
 	return (void *)kosm->kb + KOSM_KERNEL_SURFACES_OFFSET;
 }
 
-/* Whether a surface made now is the helper's own to keep. */
+/*
+ * Whether the helper keeps surfaces. One made while the helper is gone is
+ * told to the next.
+ */
 bool pvg_kosm_surfaces(struct pvg_device *pvg)
 {
 	struct pvg_kosm *kosm = pvg->kosm;
 
-	if (!kosm || !kosm->surfaces)
-		return false;
-	/* The device with Kosmodrom alone has no mapper to leave them to, and
-	 * the next helper is told of what was made without one. */
-	if (pvg->kosm_only)
-		return true;
-	return !kosm_helper_gone(kosm) && READ_ONCE(kosm_surfaces) && pvg_kosm_display_all(pvg);
+	return kosm && kosm->surfaces;
 }
 
-/*
- * The row alignment of an RGBA16Float surface, or 0: only on the device with
- * Kosmodrom alone, where every surface is the helper's own and every frame a
- * K_SHOW, so that such a surface is never left to a mapper or a device's
- * display, which know four bytes a pixel only.
- */
+/* The row alignment of an RGBA16Float surface, or 0 where the helper shows none. */
 u32 pvg_kosm_fp16_pitch_align(struct pvg_device *pvg)
 {
 	struct pvg_kosm *kosm = pvg->kosm;
 
-	return kosm && pvg->kosm_only && kosm->surfaces ? kosm->fp16_align : 0;
+	return kosm && kosm->surfaces ? kosm->fp16_align : 0;
 }
 
-/*
- * Tells the helper of the surface and gives it its id. The table names the
- * surface's device pages in runs: pages that lie one behind the other are
- * one piece.
- */
 /* The record that tells the helper of a surface with its id and its table. */
 static struct kosm_k_surface_new kosm_surface_record(const struct pvg_surface *surface, u32 id)
 {
@@ -114,11 +84,16 @@ static struct kosm_k_surface_new kosm_surface_record(const struct pvg_surface *s
 	};
 }
 
+/*
+ * Tells the helper of the surface and gives it its id. The table names the
+ * surface's pages of 16 KiB in runs: pages that lie one behind the other are
+ * one piece.
+ */
 int pvg_kosm_surface_map(struct pvg_device *pvg, struct pvg_surface *surface)
 {
 	struct pvg_kosm *kosm = pvg->kosm;
 	struct kosm_k_surface_new record;
-	unsigned int device_pages = surface->bytes >> RUXNPVG_PAGE_SHIFT;
+	unsigned int device_pages = surface->bytes >> PVG_PAGE_SHIFT;
 	struct kosm_region_piece *table;
 	phys_addr_t phys, next = 0;
 	unsigned int i, count = 0;
@@ -140,7 +115,7 @@ int pvg_kosm_surface_map(struct pvg_device *pvg, struct pvg_surface *surface)
 	/* As many entries as there could be runs: the table is the kernel's
 	 * own contiguous memory, which the helper reads once. */
 	bytes = ALIGN((size_t)device_pages * sizeof(*table), PVG_PAGE_SIZE);
-	pages = pvg_alloc_pages(pvg, bytes);
+	pages = pvg_alloc_pages(bytes);
 	if (!pages) {
 		ret = -ENOMEM;
 		goto out;
@@ -164,7 +139,7 @@ int pvg_kosm_surface_map(struct pvg_device *pvg, struct pvg_surface *surface)
 	record = kosm_surface_record(surface, id);
 	ret = kosm_kring_put(kosm, &record, sizeof(record), NULL);
 	/* Made while there is no helper: the next one is told of it. */
-	if (ret == -ENODEV && pvg->kosm_only)
+	if (ret == -ENODEV)
 		ret = 0;
 	if (ret) {
 		surface->table_pages = NULL;
@@ -293,7 +268,7 @@ int pvg_kosm_surfaces_again(struct pvg_kosm *kosm)
 }
 
 /* The frame that was shown last, to a helper that has not seen it. The
- * caller holds the scanout path's lock, as for every show. */
+ * caller holds the scanout's lock, as for every show. */
 void pvg_kosm_surface_show_again(struct pvg_device *pvg)
 {
 	struct pvg_kosm *kosm = pvg->kosm;
@@ -305,7 +280,7 @@ void pvg_kosm_surface_show_again(struct pvg_device *pvg)
 	mutex_lock(&kosm->surfaces_lock);
 	list_for_each_entry(surface, &kosm->surfaces_live, link) {
 		if (surface->id == id) {
-			pvg_kosm_display_show(pvg, surface, true);
+			pvg_kosm_display_show(pvg, surface);
 			break;
 		}
 	}
@@ -371,10 +346,8 @@ void pvg_kosm_surfaces_debug(struct seq_file *m, struct pvg_kosm *kosm)
 
 	mutex_lock(&kosm->surfaces_lock);
 	dying = list_count_nodes(&kosm->surfaces_dying);
-	seq_printf(m, "kosm: surfaces of the helper's own keeping: %s (the helper %s, kosm_surfaces %u, fp16 rows %u), %llu now in %llu bytes, %llu made, %llu freed, %u given up and waiting, frees sent %llu answered to %llu\n",
-		   pvg_kosm_surfaces(kosm->pvg) ? "on" : "off",
-		   kosm->surfaces ? "can" : "cannot", READ_ONCE(kosm_surfaces),
-		   pvg_kosm_fp16_pitch_align(kosm->pvg),
+	seq_printf(m, "kosm: surfaces of the helper's keeping: %s (fp16 rows %u), %llu now in %llu bytes, %llu made, %llu freed, %u given up and waiting, frees sent %llu answered to %llu\n",
+		   kosm->surfaces ? "on" : "off", pvg_kosm_fp16_pitch_align(kosm->pvg),
 		   kosm->surfaces_now, kosm->surface_bytes, kosm->surfaces_made,
 		   kosm->surfaces_freed, dying, kosm->surface_frees,
 		   kosm->surfaces ? READ_ONCE(kosm_surfaces_line(kosm)->free_done) : 0);

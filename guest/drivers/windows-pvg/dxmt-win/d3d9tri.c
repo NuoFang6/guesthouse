@@ -215,7 +215,7 @@ int main(void)
 		}
 	}
 	if (chosen == UINT_MAX) {
-		fprintf(stderr, "d3d9tri: ruxnwddm adapter (106b:eeee or 1af4:10f1) not found\n");
+		fprintf(stderr, "d3d9tri: ruxnwddm adapter (1af4:10f1) not found\n");
 		goto out;
 	}
 

@@ -1,28 +1,25 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 #
-# Builds DXMT's d3d11 and dxgi for Windows on arm64, under our own names
-# ruxnd3d11.dll and ruxndxgi.dll, over our winemetal.dll (ruxnwddm's task
-# escapes, pvg_wire, and airconv linked in), the test program d3d11tri.exe,
-# and what checks them on the Mac; then gathers the files for the stick.
+# Builds DXMT's d3d11, d3d12 and dxgi for Windows on arm64 (ARM64X) and x86,
+# under our own names ruxnd3d11.dll, ruxnd3d12.dll and ruxndxgi.dll, over our
+# winemetal.dll (Kosmodrom's records, ruxnwddm's escapes, and airconv linked
+# in), the test programs, and DXMT's parser checked on the Mac; then gathers
+# the files for the stick.
 #
 # Usage: build.sh ROOT [--winemetal]
 #   --winemetal  build the winemetal DLLs for an existing DXMT installation
 #   ROOT     a build folder, with
 #            llvm-mingw unpacked under .tools/llvm-mingw, DXMT's clone under
-#            .tools/src/dxmt (at faa73e4), meson in .venv, glslang under
-#            build/shader-tools, src/air's airc under build/mesa-air, and
-#            airconv and LLVM 15 for Windows on arm64 under .tools
-#            (airconv-build.sh)
+#            .tools/src/dxmt (at faa73e4), meson in .venv, and airconv and
+#            LLVM 15 for Windows under .tools (airconv-build.sh); for the
+#            stand-in also glslang under build/shader-tools and src/air's
+#            airc under build/mesa-air
 # The output goes to ROOT/build/dxmt-win/, the files for the stick to
 # ROOT/build/dxmt-win/stick/.
 #
 # Nothing here is signed: Windows does not ask user-mode DLLs and programs
 # for a signature (only the driver needs the test certificate).
-#
-# The driver's interface, pvg_wire and the triangle's shaders are taken from
-# the lab repo as they are at PIN (driver 0.5.0.0, the stage E disk), not
-# from the working tree, which another stage is changing.
 set -eu
 
 case "$#:${2:-}" in
@@ -32,15 +29,10 @@ esac
 root=$1
 winemetal_only=${2:-}
 src=$(cd "$(dirname "$0")" && pwd)
-repo=$(git -C "$src" rev-parse --show-toplevel 2>/dev/null || true)
-# The wire library and the triangle's inputs: from the folder WIRE when it
-# is set, else from the lab repo's history at PIN.
-wire=${WIRE:-$src/../wire}
 # RUXN_STANDIN=0 builds winemetal.dll without the first slice's triangle
 # stand-in (which needs glslang and the unpublished airc); CHECKS=0 leaves
-# out the checks that run on the Mac (DXMT's parser, the wire bytes against
-# pvgtri's, Metal's reference picture). Both are on by default, as the lab
-# has always built.
+# out the check that runs on the Mac (DXMT's parser reading the triangle's
+# shaders). Both are on by default, as the lab has always built.
 standin=${RUXN_STANDIN:-1}
 checks=${CHECKS:-1}
 arm64x=${RUXN_ARM64X:-1}
@@ -55,19 +47,8 @@ x64_cc=$mingw/x86_64-w64-mingw32-clang
 x86_cc=$mingw/i686-w64-mingw32-clang
 dxmt_clone=$root/.tools/src/dxmt
 dxmt_commit=faa73e4
-PIN=2c629031
 
-mkdir -p "$out/pinned" "$out/gen" "$out/obj" "$out/obj-ec" "$out/obj-x86" "$out/arm64x" "$out/host" "$out/stick"
-
-# The pinned inputs.
-for file in ruxnpvg_ioctl.h pvg_wire.h pvg_wire_internal.h pvg_wire.c pvg_wire_cmd.c triangle.vert triangle.frag metalref.m \
-		cube_math.h scene.h; do
-	if [ -n "$wire" ]; then
-		cp "$wire/$file" "$out/pinned/$file"
-	else
-		cp "$src/../wire/$file" "$out/pinned/$file"
-	fi
-done
+mkdir -p "$out/gen" "$out/obj" "$out/obj-ec" "$out/obj-x86" "$out/arm64x" "$out/host" "$out/stick"
 
 # DXMT: a copy of the clone (never the clone itself) with our diff.
 if [ ! -d "$out/src" ]; then
@@ -96,14 +77,14 @@ fi
 # Source overlays for the native Windows sharing path in the patched DXMT.
 cp "$src"/pvg_shared_*.hpp "$src/../ruxnwddm/ruxnwddm_umd.h" "$out/src/src/d3d11/"
 
-# The triangle's libraries, as ruxnpvg/build.sh makes them: glslang and our
-# airc, nothing of the host vendor's.
+# The stand-in's two libraries, from the triangle's shaders (standin/):
+# glslang and our airc, nothing of the host vendor's.
 glslang=$root/build/shader-tools/glslang/StandAlone/glslangValidator
 airc=$root/build/mesa-air/src/air/airc
 standin_flag=
 if [ "$standin" = 1 ]; then
-	"$glslang" -V -o "$out/gen/triangle.vert.spv" "$out/pinned/triangle.vert" > "$out/gen/glslang.log"
-	"$glslang" -V -o "$out/gen/triangle.frag.spv" "$out/pinned/triangle.frag" >> "$out/gen/glslang.log"
+	"$glslang" -V -o "$out/gen/triangle.vert.spv" "$src/standin/triangle.vert" > "$out/gen/glslang.log"
+	"$glslang" -V -o "$out/gen/triangle.frag.spv" "$src/standin/triangle.frag" >> "$out/gen/glslang.log"
 	"$airc" --flip-y -o "$out/gen/tri-vert.metallib" "$out/gen/triangle.vert.spv"
 	"$airc" -o "$out/gen/tri-frag.metallib" "$out/gen/triangle.frag.spv"
 	(cd "$out/gen" && xxd -i -n tri_vert_metallib tri-vert.metallib > libraries.h &&
@@ -122,19 +103,6 @@ clang++ -std=c++20 -O1 -I"$out/src/include" -I"$out/src/libs" -I"$out/src/libs/D
 	"$src/dxbccheck.cpp" "$out/src/libs/DXBCParser/"*.cpp -o "$out/host/dxbccheck"
 "$out/host/dxbccheck" "$out/gen/triangle-vs.dxbc" > "$out/host/dxbccheck.txt"
 "$out/host/dxbccheck" "$out/gen/triangle-ps.dxbc" >> "$out/host/dxbccheck.txt"
-
-# The wire bytes against pvgtri's, on the Mac.
-clang -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -I"$src" -I"$out/pinned" \
-	-I"$out/src/src/winemetal" "$src/wiretest.c" "$src/translate.c" "$src/translate_blit.c" "$src/pvg_wire_more.c" "$out/pinned/pvg_wire.c" "$out/pinned/pvg_wire_cmd.c" \
-	-o "$out/host/wiretest"
-"$out/host/wiretest" > "$out/host/wiretest.txt"
-
-# The reference: the same two libraries drawn by the Mac's Metal, by
-# ruxnpvg's metalref.m (public calls only).
-if [ "$standin" = 1 ]; then
-	clang -fobjc-arc -framework Metal -framework Foundation "$out/pinned/metalref.m" -o "$out/host/metalref"
-	"$out/host/metalref" "$out/gen/tri-vert.metallib" "$out/gen/tri-frag.metallib" "$out/ref-tri.ppm" > /dev/null
-fi
 fi
 
 # Our winemetal.dll, with stubs for the rest of winemetal.h.
@@ -198,16 +166,18 @@ lines.append("static const unsigned long helper_sizes[HELPER_COUNT] = {%s};" % "
 open(os.path.join(gen, "helper_libraries.h"), "w").write("\n".join(lines) + "\n")
 PY
 
-wm_parts="winemetal_pvg wm_objects wm_resources wm_views wm_pipelines wm_commands wm_memory wm_residency wm_passprof wm_heap"
+wm_parts="winemetal_pvg wm_objects wm_resources wm_views wm_pipelines wm_commands wm_residency wm_heap"
 # shellcheck disable=SC2086,SC2046
 python3 "$src/gen_stubs.py" "$out/src/src/winemetal/winemetal.h" "$out/gen/stubs.c" \
 	$(for part in $wm_parts; do echo "$src/$part.c"; done)
-include="-I$src -I$src/../ruxnwddm -I$out/gen -I$out/pinned -I$out/src/src/winemetal -I$out/src/src/airconv"
+include="-I$src -I$src/../ruxnwddm -I$out/gen -I$out/src/src/winemetal -I$out/src/src/airconv"
 wm_objs=
 wm_ec_objs=
 wm_x86_objs=
-for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" "$src/wm_commands.c" "$src/wm_memory.c" "$src/wm_residency.c" "$src/wm_passprof.c" "$src/wm_capture.c" "$src/wm_heap.c" "$src/wm_helpers.c" "$src/translate.c" "$src/translate_blit.c" "$src/pvg_kmt.c" "$src/wm_shader.c" "$src/wm_aircache.c" "$src/wm_surface.c" "$src/wm_place.c" "$src/wm_refused.c" "$src/wm_pipelog.c" "$src/wm_census.c" "$src/wm_fndelete.c" "$src/wm_statecache.c" "$src/wm_lazy.c" "$src/wm_noattach.c" "$src/wm_trace.c" "$src/pvg_wire_more.c" "$src/wm_kosm.c" "$src/wm_kosm_res.c" "$src/wm_kosm_state.c" "$src/wm_kosm_cb.c" "$src/wm_kosm_enc.c" "$src/wm_kosm_enc_bc.c" "$src/wm_kosm_who.c" "$out/gen/stubs.c" \
-		"$out/pinned/pvg_wire.c" "$out/pinned/pvg_wire_cmd.c"; do
+for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" \
+		"$src/wm_commands.c" "$src/wm_residency.c" "$src/wm_heap.c" "$src/pvg_kmt.c" "$src/wm_shader.c" \
+		"$src/wm_aircache.c" "$src/wm_surface.c" "$src/wm_trace.c" "$src/wm_kosm.c" "$src/wm_kosm_res.c" \
+		"$src/wm_kosm_state.c" "$src/wm_kosm_cb.c" "$src/wm_kosm_enc.c" "$src/wm_kosm_enc_bc.c" "$out/gen/stubs.c"; do
 	base=$(basename "$file" .c)
 	# shellcheck disable=SC2086
 	"$cc" -O2 -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter $standin_flag $lab_log_flag $include -c "$file" \
@@ -597,8 +567,6 @@ fi
 # The lab's run step for the stick, where the tree has one.
 if [ -f "$src/dxmttri.cmd" ]; then cp "$src/dxmttri.cmd" "$out/stick/"; fi
 if [ "$checks" = 1 ]; then
-	sed -n '$p' "$out/host/wiretest.txt"
 	grep -c "parsed to the end" "$out/host/dxbccheck.txt" | sed 's/^/dxbccheck: shaders parsed: /'
-	[ "$standin" = 1 ] && shasum -a 256 "$out/ref-tri.ppm"
 fi
 echo "built; for the stick: $out/stick/"

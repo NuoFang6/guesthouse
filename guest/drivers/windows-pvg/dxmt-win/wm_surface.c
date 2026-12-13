@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: MIT
 //
-// Textures over device surfaces, for ruxnwddm's user-mode driver.
+// The device surfaces textures lie over, for ruxnwddm's user-mode driver.
 //
 // When a swap chain's buffer or a shared texture is made, the user-mode
 // driver (umd_resource_inner.c in ruxnwddm) asks, in its own thread and
 // just before it has DXMT make the texture, that the next texture of that
-// size lie over a device surface: RuxnSurfaceNext makes a new surface in
-// this process's task (never mapped into the process: only the GPU writes
-// it) and exports it, RuxnSurfaceImportNext takes another process's surface
-// by its token instead. The next newTexture of that size in this thread is
-// then a texture of kind 11 over the surface, as pvgcomp's targets are in
-// stage F, and RuxnSurfaceToken hands the surface's token back for the
-// kernel allocation. Nothing of the pixels passes through the CPU.
+// size lie over a device surface: RuxnSurfaceNext makes a new surface for
+// this process (never mapped into the process: only the GPU writes it) and
+// exports it, RuxnSurfaceImportNext takes another process's surface by its
+// token instead. The next newTexture of that size in this thread is then a
+// Kosmodrom texture over the surface's region (wm_kosm_res.c), and
+// RuxnSurfaceToken hands the surface's token back for the kernel
+// allocation. Nothing of the pixels passes through the CPU.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -22,13 +22,9 @@
 #include "winemetal.h"
 #include "ruxnpvg_ioctl.h"
 #include "ruxnwddm_umd.h"
-#include "pvg_wire.h"
 #include "pvg_kmt.h"
 #include "wm_kosm.h"
 #include "winemetal_pvg.h"
-
-#define USAGE_TARGET_AND_READ	(WMTTextureUsageRenderTarget | WMTTextureUsageShaderRead)
-#define STORAGE_SHARED		0	// MTLStorageModeShared
 
 struct request {
 	bool pending;
@@ -116,14 +112,12 @@ static bool one_byte(enum WMTPixelFormat format)
 	return format == WMTPixelFormatA8Unorm || format == WMTPixelFormatR8Unorm;
 }
 
-// A surface is a multiple of 4 pixels wide (ruxnwddm_umd.h): its rows are
-// then a multiple of 16 bytes apart, which the device needs for a texture
-// over it. The texture keeps its own width.
+// Whether the device shows surfaces of ten bits a channel.
 __declspec(dllexport) BOOL WINAPI RuxnSurfaceHdr10(void)
 {
 	const struct kosm_device_page *dp = wm_kosm_device_page();
-	return pvg_kmt_kosm_only() && wm_kosm_on && dp && wm_kosm_version() >= 0x1000cu &&
-	       (dp->caps.features & KOSM_FEATURE_SURFACE_HDR10);
+
+	return dp && wm_kosm_version() >= 0x1000cu && (dp->caps.features & KOSM_FEATURE_SURFACE_HDR10);
 }
 
 static ULONG storage_flag(uint32_t format)
@@ -137,41 +131,35 @@ static ULONG storage_flag(uint32_t format)
 	return 0;
 }
 
+// A surface is a multiple of 4 pixels wide (ruxnwddm_umd.h): its rows are
+// then a multiple of 16 bytes apart, which the device needs for a texture
+// over it. The texture keeps its own width. A surface of sixteen or ten
+// bits a channel keeps the texture's width: its row length is aligned
+// apart from its visible width.
 static UINT surface_width(const struct WMTTextureInfo *info)
 {
-	// The Kosm FP16 allocation aligns its pitch separately from visible width.
-	if (pvg_kmt_kosm_only() && storage_flag(wm_base_format(info->pixel_format)))
+	if (storage_flag(wm_base_format(info->pixel_format)))
 		return (UINT)info->width;
 	return one_byte(info->pixel_format) ? RUXNWDDM_SURFACE_WIDTH_ONE_BYTE((UINT)info->width) :
 					      RUXNWDDM_SURFACE_WIDTH((UINT)info->width);
 }
 
+// Whether the texture about to be made is the one this thread asked a
+// surface for. A request for a format no surface carries is dropped.
 bool wm_surface_wanted(const struct WMTTextureInfo *info)
 {
 	uint32_t fmt = wm_base_format(info->pixel_format);
 
-	return request.pending && info->type == WMTTextureType2D && info->width == request.width &&
-	       info->height == request.height &&
-	       (fmt == WMTPixelFormatBGRA8Unorm || fmt == WMTPixelFormatBGRA8Unorm_sRGB ||
-		one_byte(fmt) || fmt == WMTPixelFormatRGBA8Unorm ||
-		fmt == WMTPixelFormatRGBA8Unorm_sRGB || fmt == WMTPixelFormatRGB10A2Unorm ||
-		fmt == WMTPixelFormatRGB10A2Uint || fmt == WMTPixelFormatBGR10A2Unorm ||
-		fmt == WMTPixelFormatRGBA16Float);
-}
-
-bool wm_surface_kosm_wanted(const struct WMTTextureInfo *info)
-{
-	uint32_t fmt;
-
-	if (!wm_surface_wanted(info))
+	if (!request.pending || info->type != WMTTextureType2D || info->width != request.width ||
+	    info->height != request.height)
 		return false;
-	fmt = wm_base_format(info->pixel_format);
 	if (fmt == WMTPixelFormatBGRA8Unorm || fmt == WMTPixelFormatBGRA8Unorm_sRGB ||
 	    fmt == WMTPixelFormatRGBA8Unorm || fmt == WMTPixelFormatRGBA8Unorm_sRGB ||
 	    fmt == WMTPixelFormatRGB10A2Unorm || fmt == WMTPixelFormatBGR10A2Unorm ||
 	    one_byte(fmt) || fmt == WMTPixelFormatRGBA16Float)
 		return true;
-	memset(&request, 0, sizeof(request));
+	if (fmt == WMTPixelFormatRGB10A2Uint)
+		memset(&request, 0, sizeof(request));
 	return false;
 }
 
@@ -221,31 +209,9 @@ static bool imported_surface(ULONG64 token, UINT width, ULONG *handle)
 	return true;
 }
 
-// A view of the whole texture over a surface, placed: its number, and its
-// resource id in *id. 0 if either failed; the texture is still drawn into,
-// only shaders cannot reach it by number. Under winemetal's lock.
-static uint32_t surface_view(uint32_t texture, uint32_t format, uint64_t *id)
-{
-	UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
-	uint32_t number = wm_take_number();
-	size_t length;
-
-	*id = 0;
-	if (!number)
-		return 0;
-	length = pvg_wire_texture_view(description, sizeof(description), number, texture, format);
-	if (!length || !wm_create_bare_object(number, RUXNPVG_OBJECT_TEXTURE_VIEW, 0, description, (ULONG)length))
-		return 0;
-	if (!wm_place(number, WM_PLACE_VIEW, texture, id)) {
-		pvg_log("FAILED: the placement of view %u of surface texture %u", number, texture);
-		return number;
-	}
-	return number;
-}
-
-// Acquires or imports a PVG surface for the current thread's pending
-// RuxnSurfaceNext / RuxnSurfaceImportNext request, returning its handle and token.
-bool wm_surface_pvg_acquire(const struct WMTTextureInfo *info, ULONG *handle_out, ULONG64 *token_out)
+// Makes or imports the surface this thread's pending RuxnSurfaceNext or
+// RuxnSurfaceImportNext asked for: its handle and its token.
+bool wm_surface_acquire(const struct WMTTextureInfo *info, ULONG *handle_out, ULONG64 *token_out)
 {
 	ULONG handle = 0;
 	ULONG64 token = request.token;
@@ -272,54 +238,10 @@ bool wm_surface_pvg_acquire(const struct WMTTextureInfo *info, ULONG *handle_out
 	return true;
 }
 
-// The texture's object number, or 0; the view's number and resource id
-// (both 0 if it has none). Under winemetal's lock.
-uint32_t wm_surface_texture(const struct WMTTextureInfo *info, uint32_t *view, uint64_t *resource_id,
-			    ULONG *handle_out)
-{
-	static UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
-	struct pvg_wire_texture texture;
-	ULONG handle = 0;
-	ULONG64 token = 0;
-	uint32_t number;
-	size_t length;
-
-	*view = 0;
-	*resource_id = 0;
-	*handle_out = 0;
-	if (!wm_surface_pvg_acquire(info, &handle, &token))
-		return 0;
-	pvg_wire_texture_init(&texture);
-	texture.format = wm_base_format(info->pixel_format);
-	texture.width = info->width;
-	texture.height = info->height;
-	texture.usage = USAGE_TARGET_AND_READ;
-	texture.storage = STORAGE_SHARED;
-	number = wm_take_number();
-	length = pvg_wire_surface_texture(description, sizeof(description), number, &texture, 0, 0);
-	if (!number || !length ||
-	    !wm_create_bare_object(number, RUXNPVG_OBJECT_SURFACE_TEXTURE, handle,
-				   description + PVG_WIRE_HEAD_SURFACE_TEXTURE,
-				   (ULONG)(length - PVG_WIRE_HEAD_SURFACE_TEXTURE))) {
-		// The surface handle is given back, as when the texture goes (run
-		// rn74: each failed texture kept one, and a resized window's
-		// retries used them all up).
-		request.token = 0;
-		wm_surface_release(handle);
-		return 0;
-	}
-	*handle_out = handle;
-	*view = surface_view(number, wm_base_format(info->pixel_format), resource_id);
-	pvg_log("surface texture %u: %ux%u, surface %lu, token %016llx (%s), view %u, resource id %llu", number,
-		info->width, info->height, handle, (unsigned long long)token,
-		request.import ? "imported" : "made here", *view, (unsigned long long)*resource_id);
-	return number;
-}
-
 // A texture over a surface has gone: its surface handle is given back when
 // no other texture of this process lies over it, and a surface this
 // process made is no longer offered to its own opens. Under winemetal's
-// lock; the texture's objects are already deleted (wm_objects.c).
+// lock.
 void wm_surface_release(ULONG handle)
 {
 	struct ruxnpvg_surface_handle h;

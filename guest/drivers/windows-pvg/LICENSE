@@ -5,8 +5,7 @@ its licence in its SPDX line. In short:
   under the GNU General Public License, version 2 (GPL-2.0), in LICENSE in
   the repo's root.
 - ruxnwddm/umd_*.c, umd.h and umd_inner.h (the user-mode driver), dxmt-win/
-  (winemetal and its tests), dxmt-win/helpers/ and wire/: the MIT licence,
-  below.
+  (winemetal and its tests) and dxmt-win/helpers/: the MIT licence, below.
 - dxmt-win/dxmt-faa73e4.diff and airconv-faa73e4.diff are changes to DXMT,
   under DXMT's licence, the GNU Lesser General Public License, version 2.1
   or later, in LICENSE-LGPL-2.1. dxmt-win/llvm15-mingw.diff is a change to

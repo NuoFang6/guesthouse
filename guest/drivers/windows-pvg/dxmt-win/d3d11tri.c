@@ -269,7 +269,7 @@ static HRESULT system_device(ID3D11Device **device, D3D_FEATURE_LEVEL *level, ID
 	HRESULT hr;
 
 	if (!adapter) {
-		printf("d3d11tri: DXGI lists no ruxnwddm adapter (106b:eeee or 1af4:10f1)\n");
+		printf("d3d11tri: DXGI lists no ruxnwddm adapter (1af4:10f1)\n");
 		return E_FAIL;
 	}
 	hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, device,
@@ -368,7 +368,7 @@ int main(int argc, char **argv)
 	quad = argc == 4 && !strcmp(argv[2], "quad");
 	// clearview: after the triangle, ClearView with one rectangle (the
 	// middle half) in red, as Direct2D and Notepad clear parts of a target:
-	// DXMT draws that with its helper functions (wm_helpers.c).
+	// DXMT draws that with its helper functions (helpers/).
 	clearview = argc == 4 && !strcmp(argv[2], "clearview");
 	compute = argc == 4 && !strcmp(argv[2], "compute");
 	if ((argc != 3 && !quad && !clearview && !compute) || (strcmp(argv[1], "dxmt") && strcmp(argv[1], "system"))) {

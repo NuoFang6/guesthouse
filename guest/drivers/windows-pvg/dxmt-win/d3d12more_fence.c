@@ -327,8 +327,8 @@ static int fence_refused(struct ctx *c, const char *mode)
 	if (read_counter(c, counter, &count))
 		return 1;
 	logged = strcmp(mode, "system") ? -1 : log_names_refusal(log_from);
-	// A pass with no attachment is drawn into a throwaway target now (wm_noattach.c) and no
-	// longer refused, so the log has no refusal to show: said, and not what the test fails on.
+	// A pass with no attachment is drawn, not refused, so the log has no refusal to show:
+	// said, and not what the test fails on.
 	printf("fencerefused: both fences completed; the dispatch after the pass with no attachment counted %u "
 	       "(want 64); a refusal in the driver's log: %s\n", count,
 	       logged < 0 ? "not looked for (no RUXNUMD_LOG, or not the driver)" : logged ? "yes" : "none (the pass is drawn)");

@@ -1,12 +1,9 @@
 ; SPDX-License-Identifier: GPL-2.0-only OR MIT
 ;
-; ruxnwddm-full.inf: installs ruxnwddm.sys on the paravirtualized graphics
-; PCI device as a full render and display driver (milestone 2), with its
-; user-mode driver ruxnumd.dll when the package carries one. The same
-; driver file as ruxnwddm.inf; FullDriver under the service's Parameters
-; makes it register as a full driver. Unlike ruxnpvg's INF the class is
+; ruxnwddm-full.inf: installs ruxnwddm.sys on Kosmodrom's PCI device as a
+; render and display driver, with its user-mode drivers. The class is
 ; Display: the device becomes the display adapter and Windows hands the
-; desktop to this driver. It replaces ruxnpvg on the device.
+; desktop to this driver.
 
 [Version]
 Signature   = "$WINDOWS NT$"
@@ -14,7 +11,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ruxn%
 CatalogFile = ruxnwddm-full.cat
-DriverVer = 12/12/2026,0.3.240.0
+DriverVer = 12/12/2026,0.3.241.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -46,7 +43,6 @@ ruxngl32.dll     = 1
 %ruxn% = ruxn, NTarm64
 
 [ruxn.NTarm64]
-%DeviceDesc% = ruxnwddm_Install, PCI\VEN_106B&DEV_EEEE
 %KosmDesc%   = ruxnwddm_Install, PCI\VEN_1AF4&DEV_10F1
 
 ; Display drivers must name a feature score, by which Windows ranks them (a
@@ -95,8 +91,8 @@ HKR,, OpenGLFlagsWow,     0x00010001, 0x00000003
 HKR,, OpenGLVersion,      0x00010001, 0x00001000
 HKR,, OpenGLVersionWow,   0x00010001, 0x00001000
 
-; The device has no interrupt pin, only MSI, so it opts in, with four
-; messages (0 graphics, 1 mapper, 2 Kosmodrom).
+; The device has no interrupt pin, only MSI, so it opts in, with the four
+; messages the device offers; Kosmodrom's is message 2.
 [ruxnwddm_Install.NT.HW]
 AddReg = ruxnwddm_Msi
 
@@ -110,18 +106,13 @@ HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLim
 AddService = ruxnwddm, 0x00000002, ruxnwddm_Service
 
 [ruxnwddm_Service]
-AddReg        = ruxnwddm_Full
-DisplayName   = %DeviceDesc%
+DisplayName   = %KosmDesc%
 ServiceType   = 1               ; kernel driver
 StartType     = 3               ; started by PnP
 ErrorControl  = 1               ; log and carry on
 ServiceBinary = %13%\ruxnwddm.sys
 
-[ruxnwddm_Full]
-HKR, "Parameters", FullDriver, 0x00010001, 1
-
 [Strings]
 ruxn       = "ruxn"
 KosmDesc   = "Guesthouse Kosmodrom Display"
-DeviceDesc = "ruxn PV Graphics Display"
-DiskName   = "ruxn PV Graphics Display Driver Disk"
+DiskName   = "Guesthouse Kosmodrom Display Driver Disk"

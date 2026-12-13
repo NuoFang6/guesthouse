@@ -6,9 +6,9 @@ Depends: dkms (>= 3), linux-headers-arm64 (>= 7)
 Section: kernel
 Priority: optional
 Description: Guesthouse: kernel driver for the Mac's graphics device (DKMS)
- The driver pvg for Apple's ParavirtualizedGraphics device, as the Mac app
- gives it to a Linux guest: display, buffers and the command rings our Vulkan
- driver uses. DKMS builds it for each installed kernel. On Debian 13 that is
+ The driver pvg for Kosmodrom's device, as the Mac app gives it to a Linux
+ guest: the display, its surfaces, and the memory and waits our Vulkan
+ driver shares with the Mac. DKMS builds it for each installed kernel. On Debian 13 that is
  the kernel of trixie-backports (7.3 or later); trixie's own 6.12 is too old.
  .
  Built from @SOURCE@.

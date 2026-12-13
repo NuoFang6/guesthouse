@@ -2,13 +2,12 @@
 //
 // Kosmodrom direct display (protocol 1.7 K_SHOW and 1.8 K_DISPLAY,
 // K_CURSOR, K_UNSHOW, kernel-block mode list): mirrors linux-pvg's
-// pvg_kosm_display.c. Standalone adapters can show negotiated linear scRGB
-// surfaces. Hybrid adapters keep the PVG swap path for RGBA16Float.
+// pvg_kosm_display.c. Negotiated linear scRGB and HDR10 surfaces are shown
+// as well as BGRA.
 
 #include "pvg_kosm.h"
 #include "kosm_cursor.h"
 
-#define KOSM_REFUSED_RUN	3u
 #define KOSM_CURSOR_GLYPH_BYTES	(KOSM_CURSOR_MOST_SIDE * KOSM_CURSOR_MOST_SIDE * 4u)
 #define KOSM_MODES_WAIT_US	100LL
 
@@ -18,7 +17,6 @@ void kosm_display_init(RUXNWDDM_KOSM *kosm)
 
 	ruxnwddm_lock_init(&kosm->display_lock);
 	ruxnwddm_lock_init(&kosm->cursor_lock);
-	kosm->display_mode = kosm->adapter->kosm_only ? 2u : ruxnwddm_record_read_default(L"KosmDisplay", 2u);
 	kosm->display = (features & KOSM_FEATURE_DISPLAY) != 0;
 	kosm->display_all = kosm->display && ((features & KOSM_FEATURE_DISPLAY_ALL) != 0);
 	kosm->show_refused = *(volatile ULONG64 *)&kosm->kb->show_refused;
@@ -35,8 +33,7 @@ BOOLEAN kosm_display_all(RUXNWDDM_ADAPTER *a)
 {
 	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
 
-	return kosm && kosm->display_all && kosm->display_mode >= 2u &&
-	       !kosm_helper_gone(kosm) &&
+	return kosm && kosm->display_all && !kosm_helper_gone(kosm) &&
 	       InterlockedCompareExchange(&kosm->display_taken, 0, 0) != 0;
 }
 
@@ -45,7 +42,7 @@ void kosm_display_take(RUXNWDDM_ADAPTER *a)
 	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
 	struct kosm_k_display rec;
 
-	if (!kosm || !kosm->display_all || kosm->display_mode < 2u || kosm_helper_gone(kosm))
+	if (!kosm || !kosm->display_all || kosm_helper_gone(kosm))
 		return;
 	ruxnwddm_lock(&kosm->display_lock);
 	if (!kosm->stopping && !kosm_helper_gone(kosm) &&
@@ -57,17 +54,17 @@ void kosm_display_take(RUXNWDDM_ADAPTER *a)
 			InterlockedExchange(&kosm->display_taken, 1);
 			InterlockedExchange(&kosm->modes_pending, 1);
 			ruxnwddm_record_ulong(L"KosmDisplayTaken", 1u);
-			if (a->pvg && a->pvg->display) {
-				struct pvg_display *d = a->pvg->display;
+			if (a->pvg) {
+				struct pvg_cursor *c = &a->pvg->cursor;
 				KIRQL irql;
 
-				KeAcquireSpinLock(&d->cursor_lock, &irql);
-				if (d->cursor_w && d->cursor_h)
-					d->cursor_glyph_dirty = TRUE;
-				d->cursor_show_dirty = TRUE;
-				if (d->cursor_visible)
-					d->cursor_pos_dirty = TRUE;
-				KeReleaseSpinLock(&d->cursor_lock, irql);
+				KeAcquireSpinLock(&c->lock, &irql);
+				if (c->w && c->h)
+					c->glyph_dirty = TRUE;
+				c->show_dirty = TRUE;
+				if (c->visible)
+					c->pos_dirty = TRUE;
+				KeReleaseSpinLock(&c->lock, irql);
 			}
 		}
 	}
@@ -96,55 +93,27 @@ void kosm_display_release(RUXNWDDM_ADAPTER *a)
 
 static BOOLEAN display_show_locked(RUXNWDDM_ADAPTER *a, RUXNWDDM_KOSM *kosm, struct pvg_surface *surface)
 {
-	RUXNWDDM_PVG *pvg = a ? a->pvg : NULL;
 	struct kosm_k_show rec;
 	ULONG64 refused, seq;
 	ULONG mapping, format;
-	BOOLEAN any, was_shown;
 
-	if (kosm->stopping || !pvg || !surface || !kosm->display || kosm->display_mode == 0u ||
-	    kosm_helper_gone(kosm))
+	if (kosm->stopping || !surface || !kosm_display_all(a))
 		return FALSE;
 
 	format = kosm_surface_format(surface);
 	if (!format || (format == KOSM_SURFACE_FORMAT_F16 && !kosm_fp16_scanout(a)))
 		return FALSE;
 
-	any = kosm_display_all(a);
-	if (!any) {
-		if (a->kosm_only || !pvg->display->shown_id ||
-		    surface->width != pvg->display->shown_width ||
-		    surface->height != pvg->display->shown_height)
-			return FALSE;
-	}
-
 	refused = *(volatile ULONG64 *)&kosm->kb->show_refused;
 	if (refused != kosm->show_refused) {
 		kosm->show_refused = refused;
 		kosm_count_add(kosm, &kosm->counts.shows_refused, 1);
-		if (!a->kosm_only && (!any || ++kosm->refused_run >= KOSM_REFUSED_RUN)) {
-			kosm->refused_run = 0;
-			return FALSE;
-		}
-	} else {
-		kosm->refused_run = 0;
 	}
 
-	if (any) {
-		if (!NT_SUCCESS(kosm_surface_mapping(kosm, surface, format, FALSE, &mapping)))
-			return FALSE;
-	} else {
-		if (!NT_SUCCESS(pvg_surface_map(pvg, surface)))
-			return FALSE;
-		mapping = surface->id;
-	}
+	if (!NT_SUCCESS(kosm_surface_mapping(kosm, surface, format, FALSE, &mapping)))
+		return FALSE;
 
 	seq = ++kosm->show_seq;
-	was_shown = surface->kosm_shown;
-	// K_SURFACE_FREE drops the owned display texture. A mapper view also
-	// needs its own K_UNSHOW before its mapper ID can be released.
-	if (!(mapping & KOSM_SURFACE_OWN))
-		surface->kosm_shown = TRUE;
 	KeMemoryBarrier();
 
 	RtlZeroMemory(&rec, sizeof(rec));
@@ -159,13 +128,11 @@ static BOOLEAN display_show_locked(RUXNWDDM_ADAPTER *a, RUXNWDDM_KOSM *kosm, str
 	rec.seq = kosm_u64_make(seq);
 
 	if (!NT_SUCCESS(kosm_kring_put(kosm, &rec, sizeof(rec)))) {
-		surface->kosm_shown = was_shown;
 		kosm_count_add(kosm, &kosm->counts.shows_failed, 1);
 		return FALSE;
 	}
 	kosm_count_add(kosm, &kosm->counts.shows, 1);
-	if (mapping & KOSM_SURFACE_OWN)
-		kosm_count_add(kosm, &kosm->counts.owned_shows, 1);
+	kosm_count_add(kosm, &kosm->counts.owned_shows, 1);
 	return TRUE;
 }
 
@@ -185,32 +152,32 @@ BOOLEAN kosm_display_show(RUXNWDDM_ADAPTER *a, struct pvg_surface *surface)
 void kosm_display_flush_cursor(RUXNWDDM_ADAPTER *a, RUXNWDDM_PVG *pvg)
 {
 	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
-	struct pvg_display *display = pvg ? pvg->display : NULL;
+	struct pvg_cursor *cursor = pvg ? &pvg->cursor : NULL;
 	struct kosm_k_cursor rec;
 	BOOLEAN glyph_dirty, show_dirty, pos_dirty;
 	ULONG w, h;
 	KIRQL irql;
 
-	if (!kosm_display_all(a) || !display || !kosm->cursor_glyph.va)
+	if (!kosm_display_all(a) || !cursor || !kosm->cursor_glyph.va)
 		return;
 
 	ruxnwddm_lock(&kosm->cursor_lock);
-	KeAcquireSpinLock(&display->cursor_lock, &irql);
-	w = display->cursor_w;
-	h = display->cursor_h;
-	rec = kosm_cursor_record(display->cursor_visible, display->cursor_x, display->cursor_y);
-	glyph_dirty = display->cursor_glyph_dirty && display->cursor_staging &&
-		      kosm_cursor_set_glyph(&rec, w, h, display->cursor_hot_x, display->cursor_hot_y,
+	KeAcquireSpinLock(&cursor->lock, &irql);
+	w = cursor->w;
+	h = cursor->h;
+	rec = kosm_cursor_record(cursor->visible, cursor->x, cursor->y);
+	glyph_dirty = cursor->glyph_dirty && cursor->staging &&
+		      kosm_cursor_set_glyph(&rec, w, h, cursor->hot_x, cursor->hot_y,
 					    (ULONG64)kosm->cursor_glyph.phys.QuadPart);
-	show_dirty = display->cursor_show_dirty;
-	pos_dirty = display->cursor_pos_dirty;
+	show_dirty = cursor->show_dirty;
+	pos_dirty = cursor->pos_dirty;
 	if (glyph_dirty) {
-		RtlCopyMemory(kosm->cursor_glyph.va, display->cursor_staging, (SIZE_T)w * h * 4u);
-		display->cursor_glyph_dirty = FALSE;
+		RtlCopyMemory(kosm->cursor_glyph.va, cursor->staging, (SIZE_T)w * h * 4u);
+		cursor->glyph_dirty = FALSE;
 	}
-	display->cursor_show_dirty = FALSE;
-	display->cursor_pos_dirty = FALSE;
-	KeReleaseSpinLock(&display->cursor_lock, irql);
+	cursor->show_dirty = FALSE;
+	cursor->pos_dirty = FALSE;
+	KeReleaseSpinLock(&cursor->lock, irql);
 
 	if (!glyph_dirty && !show_dirty && !pos_dirty) {
 		ruxnwddm_unlock(&kosm->cursor_lock);
@@ -222,20 +189,6 @@ void kosm_display_flush_cursor(RUXNWDDM_ADAPTER *a, RUXNWDDM_PVG *pvg)
 	if (NT_SUCCESS(kosm_kring_put(kosm, &rec, sizeof(rec))))
 		kosm_count_add(kosm, &kosm->counts.cursor_records, 1);
 	ruxnwddm_unlock(&kosm->cursor_lock);
-}
-
-void kosm_display_unshow(RUXNWDDM_ADAPTER *a, const struct pvg_surface *surface)
-{
-	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
-	struct kosm_k_unshow rec;
-
-	if (!kosm || !kosm->display_all || !surface || !surface->id || kosm_helper_gone(kosm))
-		return;
-	RtlZeroMemory(&rec, sizeof(rec));
-	rec.hdr = KOSM_HDR(KOSM_OP_K_UNSHOW, KOSM_WORDS(struct kosm_k_unshow), 0);
-	rec.mapping_id = surface->id;
-	if (NT_SUCCESS(kosm_kring_put(kosm, &rec, sizeof(rec))))
-		kosm_count_add(kosm, &kosm->counts.unshows, 1);
 }
 
 void kosm_display_poll_modes(RUXNWDDM_ADAPTER *a)

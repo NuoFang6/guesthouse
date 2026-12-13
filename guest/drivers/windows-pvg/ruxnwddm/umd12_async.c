@@ -9,7 +9,7 @@
 // signals a fence through the queue's kernel context, and dxgkrnl's
 // scheduler signals it once every earlier packet of that context is done.
 // The work itself does not go through that context: winemetal hands it to
-// the device on the process's own ring (pvg_kmt.c, escapes), so the kernel
+// the device through the process's own Kosmodrom context, so the kernel
 // context holds nothing, and the fence would complete at once. Hence the
 // drain at the end of every ExecuteCommandLists (umd12_queue_drain).
 //

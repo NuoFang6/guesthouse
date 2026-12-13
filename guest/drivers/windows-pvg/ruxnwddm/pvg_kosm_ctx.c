@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //
-// Kosmodrom context, region (GUEST slab + PVG SURFACE), user-mode mapping,
+// Kosmodrom context, region (GUEST slab + SURFACE), user-mode mapping,
 // and D3DKMTEscape dispatch for ruxnwddm.
 
 #include "pvg_kosm.h"
@@ -138,10 +138,8 @@ void kosm_region_drop(RUXNWDDM_KOSM_REGION *region)
 	ctx = region->ctx;
 	kosm = ctx->kosm;
 	if (region->kind == KOSM_REGION_SURFACE) {
-		if (region->owned_surface)
-			InterlockedDecrement(&region->surface->kosm_regions);
-		if (region->surface)
-			pvg_surface_drop(kosm->adapter->pvg, region->surface);
+		InterlockedDecrement(&region->surface->kosm_regions);
+		pvg_surface_drop(kosm->adapter->pvg, region->surface);
 	} else if (region->kind == KOSM_REGION_PAGES) {
 		kosm_pages_free(&region->pages_mdl, &region->pieces_table,
 				region->user_va != NULL);
@@ -406,8 +404,7 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 
 	region = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*region), POOL_TAG_REG);
 	if (!region) {
-		if (mapping & KOSM_SURFACE_OWN)
-			InterlockedDecrement(&surface->kosm_regions);
+		InterlockedDecrement(&surface->kosm_regions);
 		pvg_surface_drop(kosm->adapter->pvg, surface);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
@@ -417,7 +414,6 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	region->flags = req->flags;
 	region->size = surface->bytes;
 	region->surface = surface;
-	region->owned_surface = (mapping & KOSM_SURFACE_OWN) != 0;
 	region->slab_idx = -1;
 
 	ruxnwddm_lock(&ctx->lock);
@@ -429,8 +425,7 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 		ruxnwddm_unlock(&ctx->lock);
 		if (!closed)
 			kosm_count_add(kosm, &kosm->counts.region_fails, 1);
-		if (region->owned_surface)
-			InterlockedDecrement(&surface->kosm_regions);
+		InterlockedDecrement(&surface->kosm_regions);
 		pvg_surface_drop(kosm->adapter->pvg, surface);
 		ExFreePoolWithTag(region, POOL_TAG_REG);
 		return closed ? STATUS_DEVICE_REMOVED : STATUS_INSUFFICIENT_RESOURCES;
@@ -453,18 +448,7 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	rec.width = surface->width;
 	rec.height = surface->height;
 	rec.pitch = surface->pitch;
-	{
-		ULONG fmt = req->surface_format;
-		if (fmt != 70u && fmt != 71u && fmt != 80u && fmt != 81u &&
-		    fmt != 90u && fmt != 94u)
-			fmt = 0;
-		if (mapping & KOSM_SURFACE_OWN)
-			rec.format = kosm_surface_format(surface);
-		else if (surface->format == PVG_FORMAT_RGHA)
-			rec.format = KOSM_SURFACE_FORMAT_F16;
-		else
-			rec.format = fmt ? fmt : KOSM_SURFACE_FORMAT;
-	}
+	rec.format = kosm_surface_format(surface);
 	st = kosm_kring_put(kosm, &rec, sizeof(rec));
 	if (!NT_SUCCESS(st)) {
 		ruxnwddm_unlock(&ctx->lock);
@@ -474,9 +458,8 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	ctx->regions[id] = region;
 
 	kosm_count_add(kosm, &kosm->counts.regions, 1);
-	kosm_count_add(kosm, (mapping & KOSM_SURFACE_OWN) ? &kosm->counts.owned_regions :
-							    &kosm->counts.mapper_regions, 1);
-	if (region->owned_surface && rec.format == KOSM_SURFACE_FORMAT_F16)
+	kosm_count_add(kosm, &kosm->counts.owned_regions, 1);
+	if (rec.format == KOSM_SURFACE_FORMAT_F16)
 		kosm_count_add(kosm, &kosm->counts.owned_fp16_regions, 1);
 	req->region = id;
 	req->serial = region->serial;
@@ -654,7 +637,7 @@ BOOLEAN kosm_quiesce_surface_regions(RUXNWDDM_KOSM *kosm)
 		for (slot = 1; slot < KOSM_REGIONS; slot++) {
 			RUXNWDDM_KOSM_REGION *region = ctx->regions[slot];
 
-			if (region && region->owned_surface &&
+			if (region && region->kind == KOSM_REGION_SURFACE &&
 			    !NT_SUCCESS(region_let_go_locked(ctx, region))) {
 				ruxnwddm_unlock(&ctx->lock);
 				kosm_ctx_drop(ctx);
@@ -729,7 +712,7 @@ static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_kosm_info *inf
 	RtlZeroMemory((PUCHAR)info + sizeof(info->header), min(size, sizeof(*info)) - sizeof(info->header));
 	info->bar4_length = a->kosm_length;
 	info->interrupt_messages = a->interrupt_messages;
-	info->kosm_only = a->kosm_only;
+	info->kosm_only = 1;
 	if (!kosm)
 		return;
 	info->ready = 1;
@@ -764,11 +747,9 @@ static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_kosm_info *inf
 	info->event_signalled = kosm->counts.event_signalled;
 	if (size >= FIELD_OFFSET(struct ruxnwddm_escape_kosm_info, owned_fp16_regions)) {
 		info->owned_shows = kosm->counts.owned_shows;
-		info->mapper_shows = kosm->counts.shows - kosm->counts.owned_shows;
 		info->shown = kosm->kb->shown_seq;
 		info->show_refused = kosm->kb->show_refused;
 		info->owned_regions = kosm->counts.owned_regions;
-		info->mapper_regions = kosm->counts.mapper_regions;
 	}
 	if (size >= sizeof(*info)) {
 		info->owned_fp16_regions = kosm->counts.owned_fp16_regions;
@@ -778,13 +759,13 @@ static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_kosm_info *inf
 	}
 	KeReleaseSpinLock(&kosm->counts_lock, irql);
 	if (size >= FIELD_OFFSET(struct ruxnwddm_escape_kosm_info, owned_fp16_regions) && a->pvg) {
-		ruxnwddm_lock(&a->pvg->mapper->lock);
+		ruxnwddm_lock(&a->pvg->surfaces_lock);
 		info->surfaces_enabled = kosm->surfaces_enabled;
 		info->surfaces_made = kosm->surfaces_made;
 		info->surfaces_waiting = kosm->dying_count;
 		info->surface_frees_sent = kosm->surface_frees;
 		info->surface_frees_acked = kosm->surface_acks;
-		ruxnwddm_unlock(&a->pvg->mapper->lock);
+		ruxnwddm_unlock(&a->pvg->surfaces_lock);
 	}
 }
 

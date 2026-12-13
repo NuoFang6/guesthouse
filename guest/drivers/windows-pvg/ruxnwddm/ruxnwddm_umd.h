@@ -28,10 +28,10 @@ struct ruxnwddm_umd_adapter_info {
 #define RUXNWDDM_ALLOC_PRIMARY		0x1	// may be scanned out
 #define RUXNWDDM_ALLOC_SHARED		0x2	// opened by other processes
 #define RUXNWDDM_ALLOC_CPU_READ		0x4	// read back by the CPU (staging)
-// Its pixels are a device surface the user-mode driver made in its own
-// task and exported (pvg_surface.c): the kernel driver holds the surface by
-// the token while the allocation lives, and a flip to the allocation shows
-// the surface with the display's command 8, with no copy.
+// Its pixels are a surface the user-mode driver made and exported
+// (pvg_surface.c): the kernel driver holds the surface by the token while
+// the allocation lives, and a flip to the allocation shows the surface,
+// with no copy.
 #define RUXNWDDM_ALLOC_SURFACE		0x8
 
 // A surface is a multiple of 4 pixels wide, so that its rows (4 bytes a

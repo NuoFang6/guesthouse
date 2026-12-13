@@ -303,23 +303,17 @@ static NTSTATUS control_mode_behavior(const HANDLE adapter, DXGKARG_CONTROLMODEB
 
 static NTSTATUS update_monitor_link_info(const HANDLE adapter, DXGKARG_UPDATEMONITORLINKINFO *args)
 {
+	BOOLEAN hdr;
+
 	ruxnwddm_record_count(L"UpdateMonitorLinkInfo");
 	if (args->VideoPresentTargetId != RUXNWDDM_TARGET_ID)
 		return STATUS_INVALID_PARAMETER;
-	if (((RUXNWDDM_ADAPTER *)adapter)->kosm_only) {
-		BOOLEAN hdr = kosm_hdr10_scanout(adapter);
-		args->MonitorLinkInfo.Capabilities.Value = 0;
-		args->MonitorLinkInfo.Capabilities.HighColorSpace = hdr;
-		args->MonitorLinkInfo.Capabilities.WideColorSpace = hdr;
-		args->MonitorLinkInfo.Capabilities.DynamicColorSpace = hdr;
-		args->MonitorLinkInfo.Capabilities.DynamicBitsPerColorChannel = hdr;
-		return STATUS_SUCCESS;
-	}
-	args->MonitorLinkInfo.Capabilities.WideColorSpace = 1;
-	args->MonitorLinkInfo.Capabilities.HighColorSpace = 1;
-	args->MonitorLinkInfo.Capabilities.DynamicColorSpace = 1;
-	args->MonitorLinkInfo.Capabilities.DynamicBitsPerColorChannel = 1;
-	args->MonitorLinkInfo.Capabilities.DynamicColorEncodingFormat = 1;
+	hdr = kosm_hdr10_scanout(adapter);
+	args->MonitorLinkInfo.Capabilities.Value = 0;
+	args->MonitorLinkInfo.Capabilities.HighColorSpace = hdr;
+	args->MonitorLinkInfo.Capabilities.WideColorSpace = hdr;
+	args->MonitorLinkInfo.Capabilities.DynamicColorSpace = hdr;
+	args->MonitorLinkInfo.Capabilities.DynamicBitsPerColorChannel = hdr;
 	return STATUS_SUCCESS;
 }
 

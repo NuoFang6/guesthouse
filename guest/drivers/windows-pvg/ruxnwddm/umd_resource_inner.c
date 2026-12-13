@@ -7,7 +7,7 @@
 // allocation, as in milestone 2 (umd_resource.c). If it is a plain 2D
 // colour texture of one level, its inner texture is made over a device
 // surface: winemetal is asked, just before the inner device makes the
-// texture, to put it on a new surface in this process's task and export it,
+// texture, to put it on a new surface of this process and export it,
 // and the surface's token goes into the allocation's description, so the
 // kernel driver can hold the surface and show it when Windows flips to the
 // allocation (allocation.c, flip.c). Its pixels are drawn by the GPU and
@@ -15,7 +15,7 @@
 //
 // A resource opened from another process (OpenResource) is made the same
 // way the other way round: the token in the allocation's description is
-// imported into this process's task (RuxnSurfaceImportNext in winemetal)
+// imported into this process (RuxnSurfaceImportNext in winemetal)
 // and the inner texture is laid over it.
 //
 // The translation of the creation's flags follows Triton's

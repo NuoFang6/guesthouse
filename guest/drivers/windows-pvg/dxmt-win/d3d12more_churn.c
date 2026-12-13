@@ -3,14 +3,13 @@
 // d3d12more's fnchurn test (only when named: it takes a while): pipelines
 // made, drawn with once and released, CHURN_PIPELINES of them, each of
 // which takes two function objects on the device (DXMT translates its
-// vertex and pixel shader for every pipeline). On 0.3.141's winemetal,
-// which never deleted a function, the task's 32768 object numbers ran out
-// after about 16,000 such pipelines; with functions deleted once their
-// pipelines have been used (wm_fndelete.c) the numbers come back. The
-// pipelines are made and drawn in batches of 500; the last draw of each
-// batch is checked (the left half red: vs_half and ps_red), and at the end
-// the first pipeline, kept all along, draws again. Prints winemetal's census
-// of the task's objects (its RuxnObjectCensus) at the start and the end.
+// vertex and pixel shader for every pipeline). A winemetal that never
+// deleted a function ran out of the device's object numbers after about
+// 16,000 such pipelines. The pipelines are made and drawn in batches of
+// 500; the last draw of each batch is checked (the left half red: vs_half
+// and ps_red), and at the end the first pipeline, kept all along, draws
+// again. Prints winemetal's census of its objects (RuxnObjectCensus) at the
+// start and the end, where the process's winemetal has one.
 
 #include "d3d12more.h"
 #include "sm6/sm6_draws.h"

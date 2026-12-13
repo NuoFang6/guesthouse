@@ -84,8 +84,8 @@ void umd12_first(enum umd12_stat s, const char *what, ULONG64 a, ULONG64 b)
 	umd_logf("umd12 first %s: %s %X %X", UMD_S(names[s]), UMD_S(what), a, b);
 }
 
-// Every 60th present: the task's live objects by kind, as winemetal counts
-// them (its RuxnObjectCensus), to see a task near its 32768 numbers.
+// Every 60th present: winemetal's live objects by kind, as it counts them
+// (its RuxnObjectCensus, where it has one).
 static void say_objects(LONG frame)
 {
 	static unsigned(__cdecl *census)(char *, unsigned);

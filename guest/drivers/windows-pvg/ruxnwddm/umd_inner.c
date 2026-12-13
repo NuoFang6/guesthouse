@@ -12,8 +12,8 @@
 // 2's counting device.
 //
 // winemetal.dll also exports two calls for this driver: one asks that the
-// next texture the inner device makes lie over a device surface (made in
-// this process's task and exported), the other hands back that surface's
+// next texture the inner device makes lie over a surface (made by this
+// process and exported), the other hands back that surface's
 // token, which goes into the texture's kernel allocation so the kernel
 // driver can show it (umd_resource.c, ruxnwddm_umd.h).
 

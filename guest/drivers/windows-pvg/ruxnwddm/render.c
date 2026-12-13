@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //
-// The render side of the full driver: devices, contexts and processes, the
-// submission of command buffers, and the fence of each submission.
+// The render side: devices, contexts and processes, the submission of
+// command buffers, and the fence of each submission.
 //
-// Milestone 2 runs nothing on the device. Every submission is reported done
-// at once, in order, through the graphics kernel's interrupt callback, so
-// Windows' scheduler sees a GPU that never falls behind. The command
-// buffers themselves are only counted: the user-mode driver of milestone 2
-// does not draw. Milestone 3 hands them to the ring as command 67.
+// Nothing a program draws goes through here: it reaches the host's GPU by
+// the Kosmodrom transport (pvg_kosm_ctx.c). Every submission is reported
+// done at once, in order, through the graphics kernel's interrupt callback,
+// so Windows' scheduler sees a GPU that never falls behind. The command
+// buffers themselves are only counted.
 //
 // The DDIs that a WDDM 2 driver must have for preemption, timeout recovery,
 // engine status and the GPU clock answer as for an engine that is always
@@ -38,8 +38,8 @@ NTSTATUS ruxnwddm_create_device(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEDEVICE *args)
 }
 
 // In the closing process's context when a program closes the device, and
-// when the graphics kernel cleans up after a process that exits; the task
-// goes with it (pvg_client.c).
+// when the graphics kernel cleans up after a process that exits; its
+// Kosmodrom context and its client go with it (pvg_client.c).
 NTSTATUS ruxnwddm_destroy_device(RUXNWDDM_DEVICE *dev)
 {
 	if (!dev)
@@ -87,7 +87,7 @@ NTSTATUS ruxnwddm_destroy_context(RUXNWDDM_CONTEXT *ctx)
 	return STATUS_SUCCESS;
 }
 
-// A process gets nothing of its own yet; milestone 3 gives it a task.
+// A process gets nothing of its own: what it holds hangs on its devices.
 NTSTATUS ruxnwddm_create_process(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEPROCESS *args)
 {
 	args->hKmdProcess = args->hDxgkProcess;
@@ -128,11 +128,10 @@ static void fence_dpc(PKDPC dpc, PVOID context, PVOID arg1, PVOID arg2)
 	UNREFERENCED_PARAMETER(arg1);
 	UNREFERENCED_PARAMETER(arg2);
 	a->dxgk.DxgkCbSynchronizeExecution(a->dxgk.DeviceHandle, report_done, a,
-			a->kosm_only ? RUXNWDDM_MSG_KOSM : RUXNWDDM_MSG_GRAPHICS, &ignored);
+			RUXNWDDM_MSG_KOSM, &ignored);
 	if (InterlockedExchange(&a->fence.preempt_pending, 0))
 		a->dxgk.DxgkCbSynchronizeExecution(a->dxgk.DeviceHandle, report_preempted, a,
-			a->kosm_only ? RUXNWDDM_MSG_KOSM : RUXNWDDM_MSG_GRAPHICS,
-						   &ignored);
+			RUXNWDDM_MSG_KOSM, &ignored);
 }
 
 void ruxnwddm_fence_init(RUXNWDDM_ADAPTER *a)

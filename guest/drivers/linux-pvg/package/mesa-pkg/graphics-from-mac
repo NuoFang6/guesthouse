@@ -5,13 +5,12 @@
 #
 # The Mac app's choice for this machine's programs, QEMU's fw_cfg entry
 # opt/com.ruxn.guesthouse/graphics, becomes the default line of
-# /etc/guesthouse/graphics.conf: "kosm" or "software". "pvg", which an app
-# may still say, means kosm: no program goes to the graphics device's own
-# Vulkan way any more. The lines for single programs stay as they are.
+# /etc/guesthouse/graphics.conf: "kosm" or "software". "pvg", which an
+# older app says, means kosm. The lines for single programs stay as they are.
 # Without the entry (an app that does not say) the file stays as it is.
 #
 # And when Kosmodrom is not up at this boot (the Mac's graphics process
-# offers none, or the module's kosm=0), no program has a GPU: our Mesa's GL
+# offers none), no program has a GPU: our Mesa's GL
 # would find no Vulkan to draw with, so it is taken out of glvnd's sight
 # for this boot (egl-vendor software) and the system's Mesa draws GL in
 # software, the desktop too. One line in the journal says so.
@@ -20,9 +19,7 @@ raw=/sys/firmware/qemu_fw_cfg/by_name/opt/com.ruxn.guesthouse/graphics/raw
 [ -e "$raw" ] || modprobe qemu_fw_cfg 2>/dev/null || true
 if [ -r "$raw" ]; then
 	want=$(tr -d ' \t\r\n' < "$raw")
-	case $want in
-	pvg) want=kosm ;;
-	esac
+	[ "$want" = pvg ] && want=kosm
 	case $want in
 	kosm | software)
 		mkdir -p /etc/guesthouse

@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Scanout on the device that has Kosmodrom's part alone.
+ * Scanout: how a picture gets to the device.
  *
- * There is no mapper and no display of the device's here, so nothing is
- * swapped and nothing falls back: a surface is one the Mac's helper keeps
- * itself (pvg_kosm_surface.c), every frame is a K_SHOW record in Kosmodrom's
- * kernel ring, the cursor is K_CURSOR and the mode list is the kernel
- * block's (pvg_kosm_display.c, with the display taken for good). The path
- * needs a helper that can be all of the display and keeps surfaces
- * (protocol 1.9).
+ * A surface is one the Mac's helper keeps (pvg_kosm_surface.c), every frame
+ * is a K_SHOW record in Kosmodrom's kernel ring, the cursor is K_CURSOR and
+ * the mode list is the kernel block's (pvg_kosm_display.c). It needs a
+ * helper that can be all of the display and keeps surfaces (protocol 1.9).
  *
- * A frame is a buffer's own surface, shown as it is, or the path's own, into
- * which the DRM side has copied (the console). The path's own is made when a
- * picture is first copied in a mode and given up when a buffer's is shown;
- * the helper keeps its pages until nothing of it is in use.
+ * A frame is a buffer's own surface, shown as it is, or the scanout's own,
+ * into which the DRM side has copied (the console). The scanout's own is
+ * made when a picture is first copied in a mode and given up when a
+ * buffer's is shown; the helper keeps its pages until nothing of it is in
+ * use.
  *
  * A frame the helper would not show, or that found no room in the ring, is
  * left out: the next one is a record again.
@@ -26,7 +24,7 @@
 
 #include "pvg_kosm.h"
 
-/* How long the path waits at its start for the helper's first mode list. */
+/* How long the scanout waits at its start for the helper's first mode list. */
 #define KOSM_SCANOUT_MODES_MS	500
 /* What the display is until the helper's list is there. */
 #define KOSM_SCANOUT_WIDTH	1280
@@ -35,7 +33,7 @@
 struct pvg_kosm_scanout {
 	struct mutex lock;		/* a flush */
 	struct pvg_mode mode;		/* what the display was last turned to */
-	struct pvg_surface *copy;	/* the path's own surface, if there is one */
+	struct pvg_surface *copy;	/* the scanout's own surface, if there is one */
 };
 
 static int pvg_kosm_scanout_init(struct pvg_device *pvg)
@@ -45,8 +43,6 @@ static int pvg_kosm_scanout_init(struct pvg_device *pvg)
 	struct pvg_kosm_scanout *backend;
 	unsigned long until;
 
-	if (!pvg->kosm_only)
-		return -ENODEV;
 	if (!kosm || !kosm->display_all || !kosm->surfaces) {
 		dev_err(&pvg->pdev->dev,
 			"kosm: the helper cannot be the whole display and keep surfaces: no picture\n");
@@ -121,7 +117,8 @@ static int pvg_kosm_scanout_pixels(struct pvg_device *pvg)
 		return 0;
 	pvg_kosm_scanout_drop_copy(pvg);
 
-	surface = pvg_surface_create(pvg, backend->mode.width, backend->mode.height);
+	surface = pvg_surface_create(pvg, backend->mode.width, backend->mode.height,
+				     PVG_SURFACE_BGRA8);
 	if (IS_ERR(surface))
 		return PTR_ERR(surface);
 	ret = pvg_surface_map(pvg, surface);
@@ -148,10 +145,10 @@ static int pvg_kosm_scanout_flush(struct pvg_device *pvg, struct pvg_surface *su
 		mutex_unlock(&backend->lock);
 		return -ENODEV;
 	}
-	ret = pvg_kosm_display_show(pvg, target, true);
+	ret = pvg_kosm_display_show(pvg, target);
 	if (!ret) {
 		WRITE_ONCE(pvg->kosm_shown, target->id);
-		/* The path's own is of no use while a buffer's is shown. */
+		/* The scanout's own is of no use while a buffer's is shown. */
 		if (surface)
 			pvg_kosm_scanout_drop_copy(pvg);
 	}
@@ -159,13 +156,13 @@ static int pvg_kosm_scanout_flush(struct pvg_device *pvg, struct pvg_surface *su
 	return ret;
 }
 
-/* The nearest thing to a display turned off: a black picture of the path's own. */
+/* The nearest thing to a display turned off: a black picture of the scanout's own. */
 static void pvg_kosm_scanout_disable(struct pvg_device *pvg)
 {
 	struct pvg_kosm_scanout *backend = pvg->scanout.backend;
 
 	if (pvg_kosm_scanout_pixels(pvg)) {
-		pvg_report(pvg, 0, PVG_PICTURE_MEMORY, 1, -ENOMEM, 0,
+		pvg_report(pvg, PVG_PICTURE_MEMORY, 1, -ENOMEM, 0,
 			   "no memory for a black picture\n");
 		return;
 	}
@@ -176,13 +173,13 @@ static void pvg_kosm_scanout_disable(struct pvg_device *pvg)
 
 /*
  * Another helper has taken the place of the one that showed the frames: it
- * is shown the last one again, a buffer's or the path's own.
+ * is shown the last one again, a buffer's or the scanout's own.
  */
 void pvg_kosm_scanout_again(struct pvg_device *pvg)
 {
 	struct pvg_kosm_scanout *backend = pvg->scanout.backend;
 
-	if (pvg->scanout.ops != &pvg_kosm_scanout_ops || !backend)
+	if (!backend)
 		return;
 	mutex_lock(&backend->lock);
 	pvg_kosm_surface_show_again(pvg);
@@ -190,12 +187,6 @@ void pvg_kosm_scanout_again(struct pvg_device *pvg)
 }
 
 const struct pvg_scanout_ops pvg_kosm_scanout_ops = {
-	.name = "Kosmodrom alone",
-	.key = "kosm",
-	.any_size = true,
-	.reports_frames = true,
-	.surfaces = true,
-	.cursor = true,
 	.init = pvg_kosm_scanout_init,
 	.fini = pvg_kosm_scanout_fini,
 	.enable = pvg_kosm_scanout_enable,

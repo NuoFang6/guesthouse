@@ -28,7 +28,7 @@ int pvg_events_init(struct pvg_device *pvg)
  * The process's name as one word: a script splits the lines on spaces, and a
  * name may have some. COMM has room for TASK_COMM_LEN.
  */
-void pvg_current_comm(char *comm)
+static void pvg_current_comm(char *comm)
 {
 	char *at;
 
@@ -41,13 +41,11 @@ void pvg_current_comm(char *comm)
 		strscpy(comm, "-", TASK_COMM_LEN);
 }
 
-void pvg_event(struct pvg_device *pvg, u32 task, enum pvg_code code, s64 a,
-	       s64 b, s64 c)
+void pvg_event(struct pvg_device *pvg, enum pvg_code code, s64 a, s64 b, s64 c)
 {
 	struct pvg_event event = {
 		.time = local_clock(),
 		.code = code,
-		.task = task,
 		.a = a,
 		.b = b,
 		.c = c,
@@ -75,7 +73,7 @@ void pvg_events_show(struct seq_file *m, struct pvg_device *pvg)
 	unsigned int count, first, i;
 	u64 seq;
 
-	seq_puts(m, "seq time pid comm task code name a b c\n");
+	seq_puts(m, "seq time pid comm code name a b c\n");
 	if (!pvg->events)
 		return;
 	copy = kvmalloc_array(PVG_EVENTS, sizeof(*copy), GFP_KERNEL);
@@ -93,10 +91,9 @@ void pvg_events_show(struct seq_file *m, struct pvg_device *pvg)
 		u32 rest;
 		u64 seconds = div_u64_rem(event->time, NSEC_PER_SEC, &rest);
 
-		seq_printf(m, "%llu %llu.%06u %d %s %u E%02u %s %lld %lld %lld\n",
+		seq_printf(m, "%llu %llu.%06u %d %s E%02u %s %lld %lld %lld\n",
 			   event->seq, seconds, rest / 1000, event->pid, event->comm,
-			   event->task, event->code,
-			   pvg_code_name(event->code), event->a, event->b, event->c);
+			   event->code, pvg_code_name(event->code), event->a, event->b, event->c);
 	}
 	kvfree(copy);
 }

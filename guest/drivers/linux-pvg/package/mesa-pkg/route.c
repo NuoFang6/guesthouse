@@ -7,8 +7,7 @@
  * (/opt/kosm-mesa) and hands the loader that driver's own entry points;
  * nothing of this stays between the program and its driver after that. A
  * program sees one GPU, so Zink and everything that takes "the first GPU"
- * takes that one. The graphics device's own Vulkan way (the bridge pvg) is
- * no program's any more: this library never loads its driver.
+ * takes that one.
  *
  * The choice is /etc/guesthouse/graphics.conf's (graphics.conf in this folder
  * says how), read anew by every program at its start, so a new program
@@ -126,7 +125,7 @@ static enum route route_of(const char *word)
 	for (int r = ROUTE_KOSM; r <= ROUTE_SOFTWARE; r++)
 		if (!strcmp(word, route_names[r]))
 			return r;
-	/* The device's own way is gone: a line that still says pvg means kosm. */
+	/* An older file's word for the Mac's GPU. */
 	return strcmp(word, "pvg") ? ROUTE_NONE : ROUTE_KOSM;
 }
 

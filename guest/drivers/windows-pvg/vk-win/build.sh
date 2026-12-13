@@ -119,11 +119,6 @@ setup_arch() {
 	if [ "$arch" = x86 ]; then
 		set -- -Dc_link_args="-static -s -Wl,--kill-at" -Dcpp_link_args="-static -s -Wl,--kill-at"
 	fi
-	bridge=${RUXN_VK_BRIDGE:-kosm}
-	bridge_tag="$bdir/.ruxn-bridge"
-	if [ -f "$bdir/build.ninja" ] && [ "$(cat "$bridge_tag" 2>/dev/null || true)" != "$bridge" ]; then
-		rm -rf "$bdir"
-	fi
 	if [ ! -f "$bdir/build.ninja" ]; then
 		"$venv/meson" setup "$bdir" "$mesa" \
 			--cross-file "$cross" \
@@ -133,7 +128,7 @@ setup_arch() {
 			-Dplatforms=windows \
 			-Dvulkan-drivers=kosmickrisp \
 			-Dgallium-drivers= \
-			-Dkosmickrisp-bridge="$bridge" \
+			-Dkosmickrisp-bridge=kosm \
 			-Dkosmickrisp-spirv="$spv_rel" \
 			-Dprecomp-compiler=system \
 			-Dmesa-clc=system \
@@ -149,7 +144,6 @@ setup_arch() {
 			-Dc_args="$extra_c" \
 			-Dcpp_args="$extra_c" \
 			"$@"
-		printf '%s\n' "$bridge" > "$bridge_tag"
 	fi
 	ninja -C "$bdir" src/kosmickrisp/vulkan/vulkan_kosmickrisp.dll
 }

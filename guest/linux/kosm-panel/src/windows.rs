@@ -16,14 +16,14 @@ use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-// The two PCI functions accepted by ruxnwddm-full.inf. Match the physical device even
+// The PCI function accepted by ruxnwddm-full.inf. Match the physical device even
 // when its miniport is missing, disabled, or Windows has assigned it a basic driver.
 const DEVICE_QUERY: &str = r#"
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $ErrorActionPreference = 'Stop'
 try {
     $devices = Get-CimInstance Win32_PnPEntity -Filter "Present = TRUE" -OperationTimeoutSec 10 |
-        Where-Object { $_.PNPDeviceID -match '^PCI\\VEN_(1AF4&DEV_10F1|106B&DEV_EEEE)(&|\\)' }
+        Where-Object { $_.PNPDeviceID -match '^PCI\\VEN_1AF4&DEV_10F1(&|\\)' }
     $video = @(Get-CimInstance Win32_VideoController -OperationTimeoutSec 10)
     $found = @(foreach ($dev in $devices) {
         $mode = $video | Where-Object { $_.PNPDeviceID -eq $dev.PNPDeviceID } | Select-Object -First 1

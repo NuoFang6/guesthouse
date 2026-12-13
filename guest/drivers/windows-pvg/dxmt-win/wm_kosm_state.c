@@ -612,7 +612,7 @@ obj_handle_t wm_kosm_new_counter_heap(uint32_t count)
 bool wm_kosm_has_mesh(void)
 {
 	const struct kosm_device_page *dp = wm_kosm_device_page();
-	return wm_kosm_on && dp && wm_kosm_version() >= ((KOSM_VERSION_MAJOR << 16) | 10u) &&
+	return dp && wm_kosm_version() >= ((KOSM_VERSION_MAJOR << 16) | 10u) &&
 	       (dp->caps.features & KOSM_FEATURE_MESH) != 0 &&
 	       wm_kosm_os_table() && wm_kosm_ms_table();
 }
@@ -620,14 +620,14 @@ bool wm_kosm_has_mesh(void)
 bool wm_kosm_has_timestamps(void)
 {
 	const struct kosm_device_page *dp = wm_kosm_device_page();
-	return wm_kosm_on && dp && wm_kosm_version() >= ((KOSM_VERSION_MAJOR << 16) | 10u) &&
+	return dp && wm_kosm_version() >= ((KOSM_VERSION_MAJOR << 16) | 10u) &&
 	       (dp->caps.features & KOSM_FEATURE_TIMESTAMPS) != 0;
 }
 
 uint64_t wm_kosm_timestamp_frequency(void)
 {
 	const struct kosm_device_page *dp = wm_kosm_device_page();
-	if (!wm_kosm_on || !dp || !dp->caps.timestamp_frequency)
+	if (!dp || !dp->caps.timestamp_frequency)
 		return 1000000000ull;
 	return dp->caps.timestamp_frequency;
 }
@@ -640,7 +640,7 @@ bool wm_kosm_clock_calibration(uint64_t *gpu_ts, uint64_t *cpu_qpc)
 	uint64_t host_c, gpu, cnt_freq, ts_freq;
 	int64_t off;
 
-	if (!wm_kosm_on || !dp || !gpu_ts || !cpu_qpc)
+	if (!dp || !gpu_ts || !cpu_qpc)
 		return false;
 	ts_freq = dp->caps.timestamp_frequency;
 	if (!ts_freq)

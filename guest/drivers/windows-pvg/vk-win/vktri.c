@@ -239,6 +239,7 @@ main(int argc, char **argv)
    for (uint32_t i = 0; i < dev_count; i++) {
       VkPhysicalDeviceProperties p;
       pvkGetPhysicalDeviceProperties(pdevs[i], &p);
+      // KosmicKrisp answers with the vendor of the Mac's GPU.
       if (p.vendorID == 0x106bu) {
          pdev = pdevs[i];
          break;

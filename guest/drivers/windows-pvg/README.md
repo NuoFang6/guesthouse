@@ -6,8 +6,7 @@ It's early. It's test signed, so the guest runs with test signing on, and it has
 
 ## What you should know
 
-- The device this driver talks to is the paravirtualized graphics device that macOS gives a virtual machine. The host side uses three classes of macOS's ParavirtualizedGraphics framework that aren't declared, as QEMU's patch that lists them does. A macOS update can break them, and then the guest has no screen until the host is changed. See `docs/mac-host.md`.
-- Guesthouse isn't made, endorsed or supported by the maker of macOS, and the Mac app isn't on the App Store.
+- The device this driver talks to is Kosmodrom's, PCI `1af4:10f1`. What the guest draws is carried out by Kosmodrom's helper on the Mac. See `docs/mac-host.md`.
 - The driver is for Windows on arm64 only.
 - It isn't signed by Microsoft. The package is signed with a test certificate, which the Mac app's installer trusts in the guest and then turns test signing on.
 
@@ -30,33 +29,17 @@ It's early. It's test signed, so the guest runs with test signing on, and it has
 
 ## How it fits together
 
-On the hybrid Mac adapter, the Windows miniport can give the Kosmodrom helper
-the locked pages of an SDR surface directly. To enable this on a test
-machine, set the DWORD `KosmSurfaces` to `1` under
-`HKLM\SYSTEM\CurrentControlSet\Services\ruxnwddm\Parameters` and restart
-the guest. This requires full Kosmodrom display (`KosmDisplay=2`, the
-default) and a helper offering protocol 1.9 surfaces. The default value of
-`KosmSurfaces` is zero. HDR and surfaces with an incompatible layout still
-use the existing hybrid display path. In the guest, `wddmtool kosm` reports
-registrations, region imports, shows, refusals and acknowledged frees.
-The Mac helper’s `status` counts completed copies of Kosmodrom-owned and
-mapper-backed surfaces as `owned_copies` and `mapped_copies`.
-
-For a standalone Windows test, install the full driver and matching user-mode
-DLLs on a hybrid test machine first. Power it off, then select
-`"graphics_device": "kosm"` in its `machine.json` with guarded graphics.
-This experimental path needs a Kosmodrom-capable QEMU, the corresponding Mac
-helper and `kosmfb.rom`. The miniport binds to PCI `1af4:10f1` and enables
-owned SDR surfaces automatically. With protocol 1.11 and
+The machine needs a Kosmodrom-capable QEMU, the corresponding Mac helper and
+`kosmfb.rom`. The miniport binds to PCI `1af4:10f1` and gives the helper the
+pages of its SDR surfaces directly. With protocol 1.11 and
 `KOSM_FEATURE_SURFACE_FP16`, it additionally offers linear scRGB
 (`R16G16B16A16_FLOAT`) source modes that fit the helper's pitch and size
-limits. By default the standalone monitor advertises SDR. The experimental
+limits. By default the monitor advertises SDR. The experimental
 `GUESTHOUSE_KOSM_HDR10=1` host switch enables negotiation of packed 10-bit
 scanout on protocol 1.12. A helper with FP16 and both packed formats enables
 the HDR monitor descriptor. Windows on the test clone reports HDR support,
 but its active desktop stayed in SDR after the HDR request. Older helpers keep
-the existing SDR modes. Power off and select `"graphics_device": "pvg"` to
-switch the test machine back.
+the existing SDR modes.
 
 In `wddmtool kosm`, `fp16_scanout` reports negotiated support,
 `owned_fp16_regions` counts submitted FP16 region imports and
@@ -68,12 +51,11 @@ linear FP16 and BT.2100 PQ output slots.
 | Folder | What it is | Licence |
 |---|---|---|
 | `ruxnwddm/` | The kernel driver, `ruxnwddm.sys`: a WDDM 2.2 render and display driver. The user-mode driver, `ruxnumd.dll` (the `umd_*` files), which Windows' Direct3D 11 runtime loads. `wddmtool`, `dispcfg` and `umdtest`, small tools to look at it in a guest | kernel driver and tools GPL-2.0, user-mode driver MIT |
-| `dxmt-win/` | `winemetal.dll`, the layer that turns Metal's calls into the device's commands (`wm_*`, `winemetal_pvg.*`, `translate*`), and the build of [DXMT](https://github.com/3Shain/dxmt) for Windows on top of it, with our patch to it and to LLVM 15 for its shader compiler, airconv | MIT, the patches under their project's licence |
+| `dxmt-win/` | `winemetal.dll`, the layer that turns Metal's calls into Kosmodrom's records (`wm_*`, `winemetal_pvg.*`), and the build of [DXMT](https://github.com/3Shain/dxmt) for Windows on top of it, with our patch to it and to LLVM 15 for its shader compiler, airconv | MIT, the patches under their project's licence |
 | `dxmt-win/helpers/` | DXMT's helper shaders for clears, written by hand as AIR | MIT |
-| `wire/` | The library that writes the device's command bytes | MIT |
 | `release/` | `payload.sh` and `setup.ps1`, the files and the script of the driver's setup program; `package.sh` and `install.ps1`, the package of loose files for older Mac apps | GPL-2.0-or-later |
 
-The user-mode driver hands Direct3D 11 to DXMT, which turns it into Metal. Metal here isn't macOS's: it's `winemetal.dll`, which writes what the Mac's GPU should do into the device's own command format and gives it to the kernel driver. The kernel driver sends it to the host and shows the frames.
+The user-mode driver hands Direct3D 11 to DXMT, which turns it into Metal. Metal here isn't macOS's: it's `winemetal.dll`, which writes what the Mac's GPU should do as Kosmodrom's records, into memory the kernel driver shares with the host. The kernel driver sets that up and shows the frames.
 
 ## Build
 
@@ -95,6 +77,6 @@ The files are named `guesthouse-windows-driver-VERSION-NAME`, with a `.sha256` b
 
 ## Licence
 
-The kernel driver is GPL-2.0-only OR MIT; the code in it that talks to the device is ported from s3k000's Linux driver, and he agreed to these terms for it. The user-mode driver's own files, `winemetal.dll`'s and the wire library are MIT. `ruxnumd.dll` loads DXMT's two DLLs, which are LGPL-2.1-or-later, and `winemetal.dll` has DXMT's shader compiler linked in, so the Direct3D side of the package as a whole is under the LGPL-2.1-or-later. While `ruxnpvg_ioctl.h` is GPL-2.0, the built `winemetal.dll` that includes it is distributed under GPL-2.0 as a whole; its other sources stay MIT and LGPL-2.1-or-later. The LGPL's text is in [LICENSE-LGPL-2.1](LICENSE-LGPL-2.1), LLVM's in [LICENSE-LLVM](LICENSE-LLVM), and which file is under what is in [LICENSE](LICENSE). What I took from other projects is in `THIRD-PARTY.md` in the repo's root.
+The kernel driver is GPL-2.0-only OR MIT; the code in it that talks to the device is ported from s3k000's Linux driver, and he agreed to these terms for it. The user-mode driver's own files and `winemetal.dll`'s are MIT. `ruxnumd.dll` loads DXMT's two DLLs, which are LGPL-2.1-or-later, and `winemetal.dll` has DXMT's shader compiler linked in, so the Direct3D side of the package as a whole is under the LGPL-2.1-or-later. While `ruxnpvg_ioctl.h` is GPL-2.0, the built `winemetal.dll` that includes it is distributed under GPL-2.0 as a whole; its other sources stay MIT and LGPL-2.1-or-later. The LGPL's text is in [LICENSE-LGPL-2.1](LICENSE-LGPL-2.1), LLVM's in [LICENSE-LLVM](LICENSE-LLVM), and which file is under what is in [LICENSE](LICENSE). What I took from other projects is in `THIRD-PARTY.md` in the repo's root.
 
 The wire library and the first version of the kernel driver's device code are the work of the contributor who wrote the Mac host's graphics process. Thank you.

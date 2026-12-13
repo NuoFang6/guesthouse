@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Kosmodrom, the second way to the Mac's GPU: what the parts of the guest
+ * Kosmodrom, the way to the Mac's GPU: what the parts of the guest
  * kernel's side share (pvg_kosm.c the device, pvg_kosm_file.c contexts,
  * regions and mmap, pvg_kosm_wait.c waits, fences and gates). The bytes on
  * the wire are kosm_protocol.h, a copy of Mesa's; what programs call is
@@ -24,7 +24,12 @@
 #include "pvg.h"
 #include "kosm_protocol.h"
 
-/* BAR 4 of pvg-fwd (QEMU patch 0012): page 0 the doorbell, page 1 these. */
+/*
+ * The device (QEMU's pvg-fwd): PCI 1af4:10f1, BAR 4 and four MSI vectors,
+ * of which Kosmodrom's is 2. Page 0 of the BAR is the doorbell, page 1 these.
+ */
+#define KOSM_PCI_VENDOR		0x1af4
+#define KOSM_PCI_DEVICE		0x10f1
 #define KOSM_BAR		4
 #define KOSM_BAR_PAGE		0x4000
 #define KOSM_REG_ID		(KOSM_BAR_PAGE + 0x00)
@@ -38,14 +43,7 @@
 #define KOSM_STATUS_SET		2
 #define KOSM_STATUS_GONE	4
 #define KOSM_VECTOR		2
-/*
- * The device with Kosmodrom's part alone (QEMU patch 0015, pvg-fwd with
- * kosm-only=on): an identity of its own, BAR 4 and its vectors, nothing of
- * the paravirtualized graphics device. In page 1 of its BAR 4 the firmware's
- * framebuffer has registers; the driver only turns it off.
- */
-#define KOSM_PCI_VENDOR		0x1af4
-#define KOSM_PCI_DEVICE		0x10f1
+/* The firmware's framebuffer has registers in page 1 too; the driver only turns it off. */
 #define KOSM_REG_FB_ON		(KOSM_BAR_PAGE + 0x100)
 
 /* The kernel block: the structure, then the kernel ring on a page of its own. */
@@ -180,7 +178,7 @@ struct pvg_kosm {
 	/*
 	 * The display (pvg_kosm_display.c). The helper said at probe that it
 	 * shows surfaces (KOSM_FEATURE_DISPLAY). show_seq is the last K_SHOW's
-	 * seq, written under the scanout path's lock and read by the handler;
+	 * seq, written under the scanout's lock and read by the handler;
 	 * show_done the last seq a flip was ended for, the handler's alone;
 	 * show_refused the helper's count as the sender last saw it.
 	 */
@@ -194,22 +192,21 @@ struct pvg_kosm {
 	u64 shows_refused;	/* records the helper showed nothing for */
 	/*
 	 * The whole display (protocol 1.8). The helper said at probe that it
-	 * can be all of it (KOSM_FEATURE_DISPLAY_ALL); taken says the helper
-	 * was told so with K_DISPLAY, under the display's lock
-	 * (pvg_kosm_display.c). refused_run counts refusals in a row, under
-	 * the scanout path's lock. The cursor's page holds its picture for
-	 * the helper to read; cursor_lock is for it and the records' order.
-	 * modes_seq is the kernel block's as the list was last read.
+	 * can be all of it (KOSM_FEATURE_DISPLAY_ALL); display_up says the
+	 * DRM side has a display, and taken that the helper was told so with
+	 * K_DISPLAY, both under display_lock. The cursor's page holds its
+	 * picture for the helper to read; cursor_lock is for it and the
+	 * records' order. modes_seq is the kernel block's as the list was
+	 * last read.
 	 */
 	bool display_all;
+	struct mutex display_lock;
+	bool display_up;
 	bool taken;
-	unsigned int refused_run;
-	u64 shows_device;	/* frames left to the device after refusals */
 	struct page *cursor_page;
 	struct mutex cursor_lock;
 	u64 cursor_glyphs;
 	u64 cursor_records;
-	u64 unshows;
 	struct work_struct modes_work;
 	u32 modes_seq;
 	u64 mode_lists;
@@ -388,16 +385,17 @@ void pvg_kosm_display_reset(struct pvg_kosm *kosm);
 void pvg_kosm_display_again(struct pvg_kosm *kosm);
 void pvg_kosm_display_debug(struct seq_file *m, struct pvg_kosm *kosm);
 
-/* pvg_kosm_surface.c: surfaces the helper keeps itself. */
+/* pvg_kosm_surface.c: surfaces the helper keeps. */
 void pvg_kosm_surfaces_init(struct pvg_kosm *kosm);
 void pvg_kosm_surfaces_exit(struct pvg_kosm *kosm);
 void pvg_kosm_surfaces_irq(struct pvg_kosm *kosm);
 int pvg_kosm_surfaces_again(struct pvg_kosm *kosm);
 void pvg_kosm_surface_show_again(struct pvg_device *pvg);
 
-/* pvg_kosm_scanout.c: the display of the device with Kosmodrom alone. */
-void pvg_kosm_scanout_again(struct pvg_device *pvg);
 void pvg_kosm_surfaces_debug(struct seq_file *m, struct pvg_kosm *kosm);
+
+/* pvg_kosm_scanout.c: how a picture gets to the device. */
+void pvg_kosm_scanout_again(struct pvg_device *pvg);
 
 /* pvg_kosm_file.c: the lifetimes of contexts and regions. */
 void kosm_ctx_free(struct kref *ref);

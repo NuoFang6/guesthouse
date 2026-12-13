@@ -1,22 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //
-// The desktop's pixels into the scanout. In the display-only model Windows
-// composes the desktop in software into a picture in system memory and
-// calls PresentDisplayOnly with the rectangles that changed; the driver
-// copies those rectangles into the framebuffer the device shows.
-//
-// STEPPING STONE: this is a CPU copy of every changed pixel, which the
-// owner's rule allows only as a marked step. It goes away with milestone 2,
-// where the compositor draws on the GPU into surfaces the device flips to.
-//
-// Also here: the bugcheck screen (system display), which writes into the
-// same framebuffer at high IRQL with nothing else running.
+// The firmware's framebuffer under the driver's hands: blanked when no
+// source is on, and the bugcheck screen (system display), which the device
+// is told to show again and which is written at high IRQL with nothing
+// else running. No frame goes this way.
 
 #include "ruxnwddm.h"
 
-// Copies one rectangle of the picture to the same place in the scanout,
+// Copies one rectangle of the picture to the same place in the framebuffer,
 // clipped to both.
-static ULONG64 copy_rect(RUXNWDDM_ADAPTER *a, const UCHAR *source, ULONG source_pitch,
+static void copy_rect(RUXNWDDM_ADAPTER *a, const UCHAR *source, ULONG source_pitch,
 			 const RECT *rect)
 {
 	RUXNWDDM_SCANOUT *s = &a->scanout;
@@ -26,7 +19,7 @@ static ULONG64 copy_rect(RUXNWDDM_ADAPTER *a, const UCHAR *source, ULONG source_
 	LONG y;
 
 	if (right <= left || bottom <= top)
-		return 0;
+		return;
 	row_bytes = (SIZE_T)(right - left) * RUXNWDDM_BYTES_PER_PIXEL;
 	for (y = top; y < bottom; y++) {
 		const UCHAR *from = source + (SIZE_T)y * source_pitch +
@@ -35,36 +28,6 @@ static ULONG64 copy_rect(RUXNWDDM_ADAPTER *a, const UCHAR *source, ULONG source_
 
 		RtlCopyMemory(to, from, row_bytes);
 	}
-	return (ULONG64)row_bytes * (ULONG64)(bottom - top);
-}
-
-NTSTATUS ruxnwddm_present(RUXNWDDM_ADAPTER *a, const DXGKARG_PRESENT_DISPLAYONLY *args)
-{
-	const UCHAR *source = args->pSource;
-	ULONG i;
-
-	if (args->VidPnSourceId != RUXNWDDM_SOURCE_ID ||
-	    args->BytesPerPixel != RUXNWDDM_BYTES_PER_PIXEL)
-		return STATUS_INVALID_PARAMETER;
-	a->present.presents++;
-	if (!a->scanout.va || !a->source_visible || a->monitor_power != PowerDeviceD0) {
-		a->present.skipped++;
-		return STATUS_SUCCESS;
-	}
-
-	// pSource holds the whole new picture, so a move's destination is
-	// already right in it: copying it from there is the same as moving the
-	// old pixels, and needs no read of write-combined memory. Moves come
-	// first, as Windows asks.
-	for (i = 0; i < args->NumMoves; i++)
-		a->present.bytes += copy_rect(a, source, args->Pitch, &args->pMoves[i].DestRect);
-	for (i = 0; i < args->NumDirtyRects; i++)
-		a->present.bytes += copy_rect(a, source, args->Pitch, &args->pDirtyRect[i]);
-	a->present.moves += args->NumMoves;
-	a->present.dirty_rects += args->NumDirtyRects;
-	// Write-combined stores reach memory before the device next reads it.
-	KeMemoryBarrier();
-	return STATUS_SUCCESS;
 }
 
 void ruxnwddm_blank(RUXNWDDM_ADAPTER *a)
@@ -78,12 +41,12 @@ void ruxnwddm_blank(RUXNWDDM_ADAPTER *a)
 		RtlZeroMemory(s->va + (SIZE_T)y * s->pitch, (SIZE_T)s->width * RUXNWDDM_BYTES_PER_PIXEL);
 }
 
-// The bugcheck screen. The framebuffer is already mapped and shown, so
-// there is nothing to set up but to clear it.
+// The bugcheck screen. The framebuffer is already mapped; the device is
+// told to show it again, and it is cleared.
 NTSTATUS ruxnwddm_system_display_enable(RUXNWDDM_ADAPTER *a, UINT *width, UINT *height,
 					D3DDDIFORMAT *format)
 {
-	if (!a->scanout.va || (a->kosm_only && !ruxnwddm_show_boot_frame(a)))
+	if (!a->scanout.va || !ruxnwddm_show_boot_frame(a))
 		return STATUS_UNSUCCESSFUL;
 	*width = a->scanout.width;
 	*height = a->scanout.height;

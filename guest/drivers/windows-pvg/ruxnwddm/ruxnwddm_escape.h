@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT
 //
-// The private data of ruxnwddm's escapes, shared by the driver and
-// wddmtool. A program reaches the driver with D3DKMTEscape on the adapter;
-// the private data starts with this header and the driver answers in the
-// same buffer. Nothing here is a stable interface yet.
+// The private data of ruxnwddm's escapes, shared by the driver, the
+// user-mode drivers and wddmtool. A program reaches the driver with
+// D3DKMTEscape on the adapter; the private data starts with this header and
+// the driver answers in the same buffer. Programs built against an earlier
+// copy of this file are still answered: an escape keeps its number and its
+// structure's layout, and a field that has gone out of use stays as a
+// reserved one that reads 0.
 
 #ifndef RUXNWDDM_ESCAPE_H
 #define RUXNWDDM_ESCAPE_H
 
-// The task controls' structures. In user mode their codes need winioctl.h.
+// The surface controls' structures. In user mode their codes need winioctl.h.
 #ifndef _KERNEL_MODE
 #include <winioctl.h>
 #endif
@@ -20,17 +23,15 @@
 
 // What the escape asks.
 #define RUXNWDDM_ESCAPE_INFO		1	// the counters below, no device access
-#define RUXNWDDM_ESCAPE_RING_START	2	// turn the first ring on (not at start)
-#define RUXNWDDM_ESCAPE_RING_NOP	3	// send count command 30s, each waited for
 #define RUXNWDDM_ESCAPE_UMD_NOTE	4	// the user-mode driver reports an event
-#define RUXNWDDM_ESCAPE_PVG		5	// one of ruxnpvg's task controls (pvg_client.c)
-#define RUXNWDDM_ESCAPE_PVG_INFO	6	// the tasks', surfaces' and display's counters
+#define RUXNWDDM_ESCAPE_PVG		5	// a surface control (pvg_client.c)
+#define RUXNWDDM_ESCAPE_PVG_INFO	6	// the clients', surfaces' and flips' counters
 #define RUXNWDDM_ESCAPE_BLT_DEST	7	// where this process's blt presents of a surface go
 #define RUXNWDDM_ESCAPE_ALLOCATIONS	8	// the live allocations, made and opened (alloc_list.c)
 #define RUXNWDDM_ESCAPE_LOG		9	// a line of a process that cannot write a log (klog.c)
 #define RUXNWDDM_ESCAPE_LOG_READ	10	// those lines read back; administrators only
 #define RUXNWDDM_ESCAPE_MY_SURFACES	11	// live surface tokens of the calling process (alloc_list.c)
-#define RUXNWDDM_ESCAPE_CHILD_RINGS	12	// active child rings and their unstamped jobs; administrators only
+// 2, 3 and 12 are not used.
 #define RUXNWDDM_ESCAPE_KOSM_INFO	13	// Kosmodrom BAR 4 & kernel transport counters
 #define RUXNWDDM_ESCAPE_KOSM_OPEN	14	// open Kosmodrom context + map blocks/doorbell
 #define RUXNWDDM_ESCAPE_KOSM_REGION	15	// allocate/import GUEST or SURFACE Kosmodrom region
@@ -51,11 +52,9 @@ struct ruxnwddm_escape_header {
 	unsigned int status;		// the driver's NTSTATUS for this escape
 };
 
-// Where the desktop's pixels go. Every way is a CPU copy for now: the
-// display-only driver model hands the driver a picture in system memory.
+// The framebuffer the bugcheck screen is written to.
 #define RUXNWDDM_SCANOUT_NONE		0
-#define RUXNWDDM_SCANOUT_POST		1	// the framebuffer Windows handed over
-#define RUXNWDDM_SCANOUT_EFB		2	// the early framebuffer found by its registers
+#define RUXNWDDM_SCANOUT_EFB		2	// the firmware's, found by the bank on BAR 4
 
 struct ruxnwddm_escape_info {
 	struct ruxnwddm_escape_header header;
@@ -66,20 +65,16 @@ struct ruxnwddm_escape_info {
 	unsigned long long post_address;
 	unsigned int width, height, pitch;	// the mode in use
 	unsigned int efb_page, efb_bytes, efb_depth, efb_mode;	// the bank as read at start
-	unsigned int bar0_length, bar2_length;
+	unsigned int reserved0[2];
 	unsigned int interrupt_messages;
 	unsigned int source_visible;
 	unsigned int commits;		// CommitVidPn calls that set a mode
 	unsigned int power_state;	// DEVICE_POWER_STATE of the adapter
-	unsigned long long presents;	// PresentDisplayOnly calls
-	unsigned long long presents_skipped;	// while not visible or not set up
-	unsigned long long moves, dirty_rects;
-	unsigned long long bytes_copied;
-	unsigned long long irq_taken, irq_done, irq_events, irq_faults, irq_empty, irq_other;
-	unsigned int ring_on, ring_version;
-	unsigned long long ring_sent, ring_late, ring_refused;
-	// The full driver's (milestone 2), zero for the display-only one.
-	unsigned int model;		// 1 display-only, 2 full
+	unsigned long long reserved1[10];
+	unsigned long long irqs;	// message 2, as the interrupt routine took it
+	unsigned int reserved2[2];
+	unsigned long long reserved3[3];
+	unsigned int model;		// 2: render and display
 	unsigned int vsync_enabled;
 	unsigned long long devices, contexts, processes;
 	unsigned long long allocations, allocations_freed, primaries;
@@ -90,16 +85,6 @@ struct ruxnwddm_escape_info {
 	unsigned int umd_value[RUXNWDDM_UMD_NOTES];
 	unsigned int umd_process[RUXNWDDM_UMD_NOTES];
 };
-
-struct ruxnwddm_escape_ring {
-	struct ruxnwddm_escape_header header;
-	unsigned int count;		// in: commands to send, 1 to 100000
-	unsigned int sent;		// out: how many went through
-	unsigned int late;		// out: found by looking, not by interrupt
-	unsigned int first_error;	// out: the first failure's NTSTATUS, or 0
-	unsigned long long microseconds;	// out: time taken
-};
-
 
 struct ruxnwddm_escape_note {
 	struct ruxnwddm_escape_header header;
@@ -122,12 +107,12 @@ struct ruxnwddm_escape_blt_dest {
 	int dst_left, dst_top, dst_right, dst_bottom;
 };
 
-// A task control of ruxnpvg's (RUXNPVG_IOCTL_* of ruxnpvg_ioctl.h), sent on
-// a kernel device the program made on our adapter. data holds the
-// control's input, in_length bytes of it; the driver writes the control's
-// output over it and says how long it is. The private data's size is this
-// structure's and capacity's together. The control's own NTSTATUS comes
-// back in header.status.
+// A surface control (RUXNPVG_IOCTL_* of ruxnpvg_ioctl.h), sent on a kernel
+// device the program made on our adapter. data holds the control's input,
+// in_length bytes of it; the driver writes the control's output over it and
+// says how long it is. The private data's size is this structure's and
+// capacity's together. The control's own NTSTATUS comes back in
+// header.status.
 struct ruxnwddm_escape_pvg {
 	struct ruxnwddm_escape_header header;
 	unsigned int code;		// in: RUXNPVG_IOCTL_*
@@ -137,32 +122,37 @@ struct ruxnwddm_escape_pvg {
 	unsigned char data[];
 };
 
-// The counters ruxnpvg's TASK_INFO and DISPLAY_INFO gave, and what the
-// flips did with surfaces.
-#define RUXNWDDM_SUBMIT_PROCESSES	32
-#define RUXNWDDM_IMAGE_NAME		16	// as the kernel keeps it, 15 characters
-
-struct ruxnwddm_escape_child_stats {
-	unsigned long long queue_calls, queue_stalled, space_waits, space_us, space_max_us;
-	unsigned long long lock_waits, lock_us, wait_calls, wait_us, wait_max_us;
-	unsigned long long irq_children, irq_stamps, irq_first_qpc, irq_last_qpc;
-	unsigned long long latency[7];
-	unsigned long long latency_max_us, qpc_frequency;
-};
-
+// What the clients, the surfaces and the flips have done since the driver
+// loaded. With every program closed, surfaces = surfaces_freed +
+// surfaces_kept, surface_bytes is what the kept ones hold, imports =
+// import_releases and exported_now = holders_now = 0. The driver fills as
+// much of this as the caller has room for.
 struct ruxnwddm_escape_pvg_info {
 	struct ruxnwddm_escape_header header;
-	struct ruxnpvg_task_info tasks;
-	struct ruxnpvg_display_info display;
-	unsigned long long flips_shown;		// flips turned into a swap of a surface
-	unsigned long long flips_copied;	// flips of a primary with no surface (stepping stone)
-	unsigned long long flip_failures;	// swaps that failed
+	unsigned long long reserved0[10];
+	unsigned long long open_clients;	// kernel devices with surfaces of their own, and the display's
+	unsigned long long reserved1[14];
+	unsigned long long surfaces;
+	unsigned long long surfaces_freed;
+	unsigned long long surfaces_kept;	// left allocated: their user mapping could not be undone
+	unsigned long long surface_bytes;	// allocated now
+	unsigned long long reserved2[22];
+	unsigned long long exports;		// tokens handed out
+	unsigned long long imports;
+	unsigned long long imports_refused;	// no exported surface had the token
+	unsigned long long import_releases;	// importers that let theirs go
+	unsigned long long exported_now;	// surfaces whose token works now
+	unsigned long long holders_now;		// clients' holds on surfaces now
+	unsigned long long outlived_maker;	// surfaces still held when their maker let go
+	unsigned long long flips_shown;		// flips the display was told to show
+	unsigned long long reserved3;
+	unsigned long long flip_failures;	// shows that failed
 	unsigned long long surface_allocations;	// allocations made over a surface
 	unsigned long long surface_imports_failed;
 	unsigned long long present_flips, present_blts, present_to_primary;	// kernel presents by kind
 	unsigned int shown_surface_pid;		// the process whose surface was shown last
-	unsigned int efb_marked;		// the early framebuffer was painted the marker colour
-	// Timing of the vertical blank and the swaps, by KeQueryPerformanceCounter
+	unsigned int reserved4;
+	// Timing of the vertical blank and the shows, by KeQueryPerformanceCounter
 	// (counts in qpc_frequency a second); buckets as in full.h.
 	long long first_vsync, last_vsync, first_swap, last_swap, qpc_frequency;
 	unsigned long long vsyncs, flips;
@@ -170,26 +160,10 @@ struct ruxnwddm_escape_pvg_info {
 	unsigned long long swap_times[5];	// <2, <4, <8, <16, more ms
 	unsigned long long swap_most_us, superseded;
 	unsigned int high_res_vsync;
-	// Power cycles: a resume may come back on a new device (app3), after
-	// which the mapper is told of its ring again (mapper_started grows).
-	unsigned long long power_downs, power_ups, mapper_power_downs, mapper_started;
+	// Power cycles: D3 and back, as the graphics kernel asked.
+	unsigned long long power_downs, power_ups;
+	unsigned long long reserved5[2];
 	unsigned long long flip_failures_before_power_up;
-	// Submits (command 67) by the process that sent them: the first
-	// RUXNWDDM_SUBMIT_PROCESSES processes to submit, with how many went
-	// through and how many the device refused.
-	unsigned int submit_pid[RUXNWDDM_SUBMIT_PROCESSES];
-	unsigned int submit_done[RUXNWDDM_SUBMIT_PROCESSES];
-	unsigned int submit_refused[RUXNWDDM_SUBMIT_PROCESSES];
-	char submit_image[RUXNWDDM_SUBMIT_PROCESSES][RUXNWDDM_IMAGE_NAME];
-	// The child rings' waits and delays (RUXNWDDM_CHILD_STATS, ruxnwddm.h).
-	struct ruxnwddm_escape_child_stats child;
-	// The child rings' wakes (ring_wake.c): wakes by the waiters they
-	// found (none, 1, 2, 3, 4 or more), sleeps, and sleeps whose
-	// safety-net timeout found the condition already true (a missed wake
-	// or a late interrupt), with the time slept; for stamps and for room.
-	unsigned long long wake_none, wake_waiters[4];
-	unsigned long long wake_sleeps, wake_missed, wake_missed_us;
-	unsigned long long wake_space_missed, wake_space_missed_us;
 };
 
 // RUXNWDDM_ESCAPE_ALLOCATIONS: the first RUXNWDDM_ALLOCATIONS_MOST live
@@ -250,41 +224,6 @@ struct ruxnwddm_escape_my_surfaces {
 	struct ruxnwddm_my_surface entries[RUXNWDDM_MY_SURFACES_MOST];
 };
 
-// RUXNWDDM_ESCAPE_CHILD_RINGS: live child rings, their descriptors, stamp
-// cells, and up to 8 unstamped jobs each (ring_child_stats.c).
-struct ruxnwddm_escape_child_job {
-	unsigned long long stamp;
-	unsigned int start;
-	unsigned int length;
-	unsigned int words[6];
-};
-
-struct ruxnwddm_escape_child_ring {
-	unsigned int id;
-	unsigned int written;
-	unsigned int desc[5];
-	unsigned int cell_stamp;
-	unsigned long long last_stamp;
-	unsigned long long completed_stamp;
-	unsigned int irq_stamp;
-	unsigned int resumed_at;
-	unsigned long long refusal_count;
-	unsigned int job_count;
-	unsigned int reserved;
-	struct ruxnwddm_escape_child_job jobs[8];
-};
-
-struct ruxnwddm_escape_child_rings {
-	struct ruxnwddm_escape_header header;
-	unsigned int ring0_written;
-	unsigned int ring0_waited;
-	unsigned int ring0_last_stamp;
-	unsigned int ring0_irq_stamp;
-	unsigned int ring0_cell;
-	unsigned int count;
-	struct ruxnwddm_escape_child_ring rings[63];
-};
-
 // Kosmodrom BAR 4 bypass escapes (pvg_kosm.c / pvg_kosm_ctx.c / pvg_kosm_wait.c).
 // Fixed-width 32/64-bit fields only so ARM64, ARM64EC, and x86 WoW64 match.
 struct ruxnwddm_escape_kosm_info {
@@ -298,7 +237,7 @@ struct ruxnwddm_escape_kosm_info {
 	unsigned long long pool_bytes;
 	unsigned long long pool_used_bytes;
 	unsigned int contexts_open;
-	unsigned int kosm_only;		// 1 on the standalone PCI adapter, formerly zero padding
+	unsigned int kosm_only;		// always 1: the adapter is Kosmodrom's device
 	unsigned long long kring_head;
 	unsigned long long kring_tail;
 	unsigned long long irqs;
@@ -321,12 +260,12 @@ struct ruxnwddm_escape_kosm_info {
 	unsigned long long surface_frees_sent;
 	unsigned long long surface_frees_acked;
 	unsigned long long owned_shows;
-	unsigned long long mapper_shows;
+	unsigned long long reserved_shows;
 	unsigned long long shown;
 	unsigned long long show_refused;
 	unsigned long long owned_regions;
-	unsigned long long mapper_regions;
-	// FP16 extension: accepted guest regions and acknowledged standalone flips.
+	unsigned long long reserved_regions;
+	// FP16 extension: accepted guest regions and acknowledged flips.
 	unsigned long long owned_fp16_regions;
 	unsigned long long owned_fp16_shows;
 	unsigned long long standard_fp16_shows;

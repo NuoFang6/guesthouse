@@ -10,13 +10,13 @@
 // aperture segment, so its pages are ordinary guest memory that Windows
 // hands over in an MDL when it maps it (paging.c).
 //
-// An allocation made with RUXNWDDM_ALLOC_SURFACE lies over a device surface
-// the user-mode driver made in its own task and exported: its pixels are the
-// surface's, drawn by the GPU, and this driver's display client holds the
-// surface by its token for as long as the allocation lives, so that a flip
-// to it can show it with command 8 (flip.c). Its WDDM pages are bookkeeping
-// only. On standalone Kosm a standard shared primary has a separate scanout
-// surface populated from its resident VidMm aperture mapping.
+// An allocation made with RUXNWDDM_ALLOC_SURFACE lies over a surface the
+// user-mode driver made and exported: its pixels are the surface's, drawn
+// by the GPU, and this driver's display client holds the surface by its
+// token for as long as the allocation lives, so that a flip to it can show
+// it (flip.c). Its WDDM pages are bookkeeping only. A standard shared
+// primary has a separate scanout surface populated from its resident VidMm
+// aperture mapping.
 //
 // The placement fields follow viogpu3d's DxgkCreateAllocation in
 // utmapp/viogpu-wddm (BSD-2-Clause, Copyright 2019-2025 Red Hat, Inc. and/or
@@ -86,8 +86,8 @@ static void place(DXGK_ALLOCATIONINFO *ai, const struct ruxnwddm_alloc_info *inf
 }
 
 // Takes the display client's hold on the surface the allocation names, if
-// it names one of the same shape. Without it, a flip to the allocation
-// falls back to the stepping-stone copy of its pages.
+// it names one of the same shape. Without it, a flip to the allocation is
+// refused.
 static void hold_surface(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 {
 	RUXNWDDM_CLIENT *display = a->pvg ? a->pvg->display_client : NULL;
@@ -118,7 +118,7 @@ static void hold_surface(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 				pvg_surface_release(display, surface);
 				status = STATUS_INVALID_PARAMETER;
 			}
-		} else if (NT_SUCCESS(status) && a->kosm_only && expected_bpp == 8u) {
+		} else if (NT_SUCCESS(status) && expected_bpp == 8u) {
 			// VidMm's token allocation has its own bookkeeping pitch.
 			// Metal uses the separately aligned pitch of the exported storage.
 			if (!kosm_fp16_mode(a, al->info.width, al->info.height) ||
@@ -179,7 +179,7 @@ NTSTATUS ruxnwddm_create_allocation(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEALLOCATIO
 			goto undo;
 		ai->hAllocation = al;
 		place(ai, info);
-		if (a->kosm_only && info->kind == RUXNWDDM_ALLOC_TEXTURE &&
+		if (info->kind == RUXNWDDM_ALLOC_TEXTURE &&
 		    info->flags == (RUXNWDDM_ALLOC_PRIMARY | RUXNWDDM_ALLOC_SHARED) &&
 		    !info->surface_token && (info->format == FORMAT_B8G8R8A8_UNORM ||
 					     info->format == FORMAT_R8G8B8A8_UNORM ||
@@ -245,7 +245,6 @@ NTSTATUS ruxnwddm_destroy_allocation(RUXNWDDM_ADAPTER *a, const DXGKARG_DESTROYA
 		ruxnwddm_alloc_unlisted(a, al);
 		ruxnwddm_flip_forget(a, al);
 		let_surface_go(a, al);
-		ruxnwddm_free_pages_list(al);
 		ExFreePoolWithTag(al, POOL_TAG);
 		InterlockedIncrement64(&a->counts.allocations_freed);
 	}
@@ -289,7 +288,7 @@ NTSTATUS ruxnwddm_describe_allocation(RUXNWDDM_ADAPTER *a, DXGKARG_DESCRIBEALLOC
 	args->Width = al->info.width;
 	args->Height = al->info.height;
 	args->Format = ddi_format(al->info.api_format ? al->info.api_format : al->info.format);
-	if (a->kosm_only && al->surface && al->surface->format == PVG_FORMAT_RGHA &&
+	if (al->surface && al->surface->format == PVG_FORMAT_RGHA &&
 	    al->info.format == FORMAT_R16G16B16A16_TYPELESS)
 		args->Format = D3DDDIFMT_A16B16G16R16F;
 	args->MultisampleMethod.NumSamples = 1;
@@ -340,7 +339,7 @@ NTSTATUS ruxnwddm_standard_allocation(RUXNWDDM_ADAPTER *a,
 		width = args->pCreateSharedPrimarySurfaceData->Width;
 		height = args->pCreateSharedPrimarySurfaceData->Height;
 		info->format = standard_alloc_format(args->pCreateSharedPrimarySurfaceData->Format, &bpp);
-		if (a->kosm_only && bpp == 8u && !kosm_fp16_mode(a, width, height))
+		if (bpp == 8u && !kosm_fp16_mode(a, width, height))
 			return STATUS_NOT_SUPPORTED;
 		info->flags = RUXNWDDM_ALLOC_PRIMARY | RUXNWDDM_ALLOC_SHARED;
 		break;

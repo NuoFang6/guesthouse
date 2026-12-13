@@ -6,14 +6,13 @@
 // it (see caps.c), so nearly every operation is accepted and done; three
 // are not empty:
 //
-// - a leaf page-table update for an allocation names the guest pages behind
-//   it; for a primary they are kept, so the scanout can find its pixels
-//   (flip.c);
-// - small leaf updates are also kept as a map from GPU virtual address to
-//   guest page, so that
+// - small leaf page-table updates are kept as a map from GPU virtual
+//   address to guest page, so that
 // - a monitored fence the GPU is asked to signal can be written by the CPU.
 //   The work it waits for has already completed by then (render.c completes
-//   every submission at once), so the write is never early.
+//   every submission at once), so the write is never early;
+// - the aperture mappings of the standard primary are kept, so that its
+//   pixels can be taken when it is shown (standard_primary.c).
 //
 // The operations and their reasons follow viogpu3d's BuildPagingBuffer in
 // utmapp/viogpu-wddm (driver.cpp: BSD-3-Clause, Copyright (C) 2019-2020 Red
@@ -85,30 +84,6 @@ static BOOLEAN va_map_find(RUXNWDDM_ADAPTER *a, ULONG64 va, ULONG64 *phys)
 	return found;
 }
 
-// Keeps the guest page behind each page of a primary, by its place in the
-// allocation.
-static void keep_primary_pages(RUXNWDDM_ALLOCATION *al, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u)
-{
-	ULONG64 first = u->AllocationOffsetInBytes / PAGE_SIZE;
-	UINT i;
-
-	if (!(al->info.flags & RUXNWDDM_ALLOC_PRIMARY))
-		return;
-	if (!al->pages) {
-		al->page_count = (ULONG)((al->info.size + PAGE_SIZE - 1) / PAGE_SIZE);
-		al->pages = ExAllocatePool2(POOL_FLAG_NON_PAGED, al->page_count * sizeof(ULONG64),
-					    POOL_TAG);
-		if (!al->pages)
-			return;
-	}
-	for (i = 0; i < u->NumPageTableEntries && first + i < al->page_count; i++) {
-		const DXGK_PTE *p = &u->pPageTableEntries[u->Flags.Repeat ? 0 : i];
-
-		al->pages[first + i] = (p->Valid && p->Segment == 0 && !p->Zero) ?
-			(ULONG64)p->PageAddress << PAGE_SHIFT : 0;
-	}
-}
-
 static void update_page_table(RUXNWDDM_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u)
 {
 	ULONG64 va_base = (ULONG64)u->FirstPteVirtualAddress & ~((ULONG64)PAGE_SIZE - 1);
@@ -117,8 +92,6 @@ static void update_page_table(RUXNWDDM_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_
 
 	if (u->PageTableLevel != 0 || !u->pPageTableEntries || u->Flags.Use64KBPages)
 		return;
-	if (!a->kosm_only && u->hAllocation)
-		keep_primary_pages(u->hAllocation, u);
 	for (i = 0; i < u->NumPageTableEntries; i++) {
 		const DXGK_PTE *p = &u->pPageTableEntries[repeat ? 0 : i];
 		ULONG64 va = va_base + ((ULONG64)i << PAGE_SHIFT);
@@ -199,12 +172,4 @@ SIZE_T ruxnwddm_root_page_table_size(INOUT_PDXGKARG_GETROOTPAGETABLESIZE args)
 {
 	UNREFERENCED_PARAMETER(args);
 	return ROOT_PAGE_TABLE_BYTES;
-}
-
-void ruxnwddm_free_pages_list(RUXNWDDM_ALLOCATION *al)
-{
-	if (al->pages)
-		ExFreePoolWithTag(al->pages, POOL_TAG);
-	al->pages = NULL;
-	al->page_count = 0;
 }

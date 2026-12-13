@@ -92,19 +92,15 @@ for s in postinst prerm; do cp "$t/mesa-pkg/$s" "$m/DEBIAN/$s"; chmod 755 "$m/DE
 # The Vulkan driver file in the loader's folders names route.c's library,
 # which gives each program Kosmodrom's driver, or none, as
 # /etc/guesthouse/graphics.conf says (the Mac app's choice at boot,
-# guesthouse-graphics.service). The device's own Vulkan driver, which the
-# build of /opt/pvg-mesa makes beside Zink, is no program's any more and is
-# not packaged: its driver file gives the loader's file its version and goes
-# with it.
+# guesthouse-graphics.service). Kosmodrom's driver file, which kosm-mesa has
+# in /opt/kosm-mesa alone, gives the loader's file its version.
 cc -O2 -Wall -Wextra -fPIC -shared -pthread -Wl,-soname,libvulkan_route.so -Wl,-z,nodelete \
 	-o "$m/usr/lib/pvg-mesa/libvulkan_route.so" "$t/mesa-pkg/route.c" -ldl
 sed 's|"library_path" *: *"[^"]*"|"library_path": "/usr/lib/pvg-mesa/libvulkan_route.so"|' \
-	"$m/opt/pvg-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
+	"$in/kosm-stage/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
 	> "$m/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json"
 grep -q libvulkan_route "$m/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json" ||
 	{ echo "vm-debs: no library_path in pvg-mesa's Vulkan driver file"; exit 1; }
-rm -f "$m/opt/pvg-mesa/lib/libvulkan_kosmickrisp.so"
-rm -rf "$m/opt/pvg-mesa/share/vulkan"
 cp "$t/mesa-pkg/graphics.conf" "$m/etc/guesthouse/graphics.conf"
 cp "$t/mesa-pkg/graphics-from-mac" "$m/usr/lib/pvg-mesa/"
 chmod 755 "$m/usr/lib/pvg-mesa/graphics-from-mac"

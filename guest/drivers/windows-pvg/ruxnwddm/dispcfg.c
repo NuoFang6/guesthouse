@@ -54,7 +54,7 @@ static BOOL is_ours(LUID luid)
 	if (!adapter_name(luid, name, 256))
 		return FALSE;
 	_wcsupr(name);
-	return wcsstr(name, L"VEN_106B&DEV_EEEE") != NULL || wcsstr(name, L"VEN_1AF4&DEV_10F1") != NULL;
+	return wcsstr(name, L"VEN_1AF4&DEV_10F1") != NULL;
 }
 
 static LONG query(UINT32 flags, UINT32 *path_count, UINT32 *mode_count)

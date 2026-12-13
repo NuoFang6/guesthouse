@@ -5,9 +5,9 @@
  * A frame reaches the device in one of two ways. A buffer that is a surface
  * (pvg_gem.c) and fills the screen is shown from its own memory. Any other,
  * the kernel's console among them, is a GEM buffer of ordinary pages, and
- * what changed in it is copied into memory the scanout path owns. This file
- * knows nothing of how either reaches the device: that is the path behind
- * struct pvg_scanout_ops.
+ * what changed in it is copied into memory the scanout owns. This file
+ * knows nothing of how either reaches the device: that is behind struct
+ * pvg_scanout_ops (pvg_kosm_scanout.c).
  */
 
 #include <linux/dma-resv.h>
@@ -63,13 +63,13 @@
 
 static const u32 pvg_plane_formats[] = {
 	DRM_FORMAT_XRGB8888,
-	/* Version 3: what a compositor's clients draw. */
+	/* What a compositor's clients draw. */
 	DRM_FORMAT_ARGB8888,
 	/*
-	 * Where Kosmodrom shows RGBA16Float surfaces (protocol 1.11,
+	 * Where the helper shows RGBA16Float surfaces (protocol 1.11,
 	 * pvg_kosm_fp16_pitch_align()): half floats, red first, linear scRGB,
-	 * shown from the buffer's own surface only. Offered on that device
-	 * alone: the plane is made with the first two otherwise.
+	 * shown from the buffer's own surface only. The plane is made with
+	 * the first two otherwise.
 	 */
 	DRM_FORMAT_XBGR16161616F,
 	DRM_FORMAT_ABGR16161616F,
@@ -129,7 +129,7 @@ static struct pvg_surface *pvg_plane_surface(struct pvg_device *pvg,
 	const struct drm_framebuffer *fb = plane_state->fb;
 	struct pvg_surface *surface;
 
-	if (!fb || !pvg->scanout.ops->surfaces)
+	if (!fb)
 		return NULL;
 	surface = pvg_gem_surface(fb->obj[0]);
 	if (!surface)
@@ -145,8 +145,8 @@ static struct pvg_surface *pvg_plane_surface(struct pvg_device *pvg,
 }
 
 /*
- * A buffer's surface gets its mapping id when it is first to be shown, and
- * keeps it until the buffer is freed.
+ * A buffer's surface is told to the helper when it is first to be shown,
+ * and keeps its id until the buffer is freed.
  */
 static int pvg_plane_prepare_fb(struct drm_plane *plane,
 				struct drm_plane_state *plane_state)
@@ -195,8 +195,8 @@ static void pvg_plane_atomic_update(struct drm_plane *plane,
 	surface = pvg_plane_surface(pvg, plane_state);
 	if (surface && !surface->id)
 		surface = NULL;
-	if (!surface && scanout->ops->pixels && scanout->ops->pixels(pvg))
-		pvg_report(pvg, 0, PVG_PICTURE_MEMORY, 0, -ENOMEM, 0,
+	if (!surface && scanout->ops->pixels(pvg))
+		pvg_report(pvg, PVG_PICTURE_MEMORY, 0, -ENOMEM, 0,
 			   "no memory to copy the picture into\n");
 
 	drm_atomic_helper_damage_iter_init(&iter, old_plane_state, plane_state);
@@ -255,7 +255,7 @@ static const struct drm_plane_funcs pvg_plane_funcs = {
 };
 
 /*
- * The cursor plane. The device is handed the cursor's picture and is told
+ * The cursor plane. The helper is handed the cursor's picture and is told
  * where the cursor is and whether it shows; it is the host that draws it.
  */
 static const u32 pvg_cursor_formats[] = {
@@ -278,26 +278,17 @@ static int pvg_cursor_atomic_check(struct drm_plane *plane,
 						  true, true);
 	if (ret)
 		return ret;
-	if (plane_state->fb && (plane_state->fb->width > RUXNPVG_CURSOR_MAX_SIDE ||
-				plane_state->fb->height > RUXNPVG_CURSOR_MAX_SIDE))
+	if (plane_state->fb && (plane_state->fb->width > PVG_CURSOR_MAX_SIDE ||
+				plane_state->fb->height > PVG_CURSOR_MAX_SIDE))
 		return -EINVAL;
 	return 0;
 }
-
-/*
- * Who the cursor is told to: Kosmodrom while the display is all its
- * (pvg_kosm_display.c), else the device.
- */
-enum { PVG_CURSOR_NOBODY, PVG_CURSOR_DEVICE, PVG_CURSOR_KOSM };
 
 static void pvg_cursor_hide(struct pvg_device *pvg)
 {
 	if (!pvg->cursor_shown)
 		return;
-	if (pvg->cursor_path == PVG_CURSOR_KOSM)
-		pvg_kosm_display_cursor(pvg, false, 0, 0, NULL, 0, 0, 0, 0, 0);
-	else if (!pvg->kosm_only)
-		pvg_display_cursor_show(pvg, false);
+	pvg_kosm_display_cursor(pvg, false, 0, 0, NULL, 0, 0, 0, 0, 0);
 	pvg->cursor_shown = false;
 }
 
@@ -312,7 +303,7 @@ static void pvg_cursor_atomic_update(struct drm_plane *plane,
 	struct drm_shadow_plane_state *shadow =
 		to_drm_shadow_plane_state(plane_state);
 	struct drm_framebuffer *fb = plane_state->fb;
-	u8 path = pvg_kosm_display_all(pvg) ? PVG_CURSOR_KOSM : PVG_CURSOR_DEVICE;
+	bool all = pvg_kosm_display_all(pvg);
 	const void *pixels;
 	bool changed;
 	int idx, x, y;
@@ -326,14 +317,15 @@ static void pvg_cursor_atomic_update(struct drm_plane *plane,
 	}
 
 	/*
-	 * A move alone leaves the picture as it was told. Whoever was not told
-	 * last has an old picture or none, and is not showing the cursor.
+	 * A move alone leaves the picture as it was told. A helper that was
+	 * not told last has an old picture or none, and is not showing the
+	 * cursor.
 	 */
 	changed = fb != old_plane_state->fb ||
 		  drm_plane_get_damage_clips_count(plane_state) ||
 		  plane_state->hotspot_x != old_plane_state->hotspot_x ||
 		  plane_state->hotspot_y != old_plane_state->hotspot_y;
-	if (pvg->cursor_path != path) {
+	if (!pvg->cursor_told || !all) {
 		pvg_cursor_hide(pvg);
 		changed = true;
 	}
@@ -342,38 +334,16 @@ static void pvg_cursor_atomic_update(struct drm_plane *plane,
 	x = max(plane_state->crtc_x + max(plane_state->hotspot_x, 0), 0);
 	y = max(plane_state->crtc_y + max(plane_state->hotspot_y, 0), 0);
 
-	/* Kosmodrom takes place, picture and show in one record. */
-	if (path == PVG_CURSOR_KOSM &&
+	/*
+	 * Place, picture and show are one record. One that did not go out is
+	 * followed by the next.
+	 */
+	if (all &&
 	    !pvg_kosm_display_cursor(pvg, true, x, y, changed ? pixels : NULL,
 				     fb->pitches[0], fb->width, fb->height,
 				     max(plane_state->hotspot_x, 0),
 				     max(plane_state->hotspot_y, 0))) {
-		pvg->cursor_path = PVG_CURSOR_KOSM;
-		pvg->cursor_shown = true;
-		drm_dev_exit(idx);
-		return;
-	}
-	/* Kosmodrom alone: a record that did not go out is followed by the next. */
-	if (pvg->kosm_only) {
-		drm_dev_exit(idx);
-		return;
-	}
-	/* The device, also for a record that did not go out. */
-	if (path == PVG_CURSOR_KOSM) {
-		pvg_cursor_hide(pvg);
-		changed = true;
-	}
-	pvg->cursor_path = PVG_CURSOR_DEVICE;
-	if (changed &&
-	    pvg_display_cursor_glyph(pvg, pixels, fb->pitches[0], fb->width, fb->height,
-				     max(plane_state->hotspot_x, 0),
-				     max(plane_state->hotspot_y, 0)))
-		pvg_report(pvg, 0, PVG_PICTURE_MEMORY, 2, 0, 0,
-			   "the cursor's picture was not taken\n");
-
-	pvg_display_cursor_move(pvg, x, y);
-	if (!pvg->cursor_shown) {
-		pvg_display_cursor_show(pvg, true);
+		pvg->cursor_told = true;
 		pvg->cursor_shown = true;
 	}
 	drm_dev_exit(idx);
@@ -401,23 +371,9 @@ static const struct drm_plane_helper_funcs pvg_cursor_helper_funcs = {
 static enum drm_mode_status
 pvg_crtc_mode_valid(struct drm_crtc *crtc, const struct drm_display_mode *mode)
 {
-	struct pvg_device *pvg = to_pvg(crtc->dev);
-	struct pvg_scanout *scanout = &pvg->scanout;
-	enum drm_mode_status status = MODE_BAD;
-	unsigned int i;
-
-	if (scanout->ops->any_size)
-		return (u64)pvg_surface_pitch(mode->hdisplay) * mode->vdisplay > PVG_SURFACE_MAX_BYTES ?
-		       MODE_MEM : MODE_OK;
-
-	mutex_lock(&scanout->modes_lock);
-	for (i = 0; i < scanout->mode_count; i++) {
-		if (scanout->modes[i].width == mode->hdisplay &&
-		    scanout->modes[i].height == mode->vdisplay)
-			status = MODE_OK;
-	}
-	mutex_unlock(&scanout->modes_lock);
-	return status;
+	/* The display shows a picture of any size that is not too large. */
+	return (u64)pvg_surface_pitch(mode->hdisplay) * mode->vdisplay > PVG_SURFACE_MAX_BYTES ?
+	       MODE_MEM : MODE_OK;
 }
 
 static void pvg_crtc_atomic_enable(struct drm_crtc *crtc,
@@ -436,13 +392,12 @@ static void pvg_crtc_atomic_enable(struct drm_crtc *crtc,
 		return;
 	ret = pvg_hotplug_enable(pvg, &mode);
 	if (ret) {
-		pvg_report(pvg, 0, PVG_MODE_NOT_SET, mode.width, mode.height, ret,
+		pvg_report(pvg, PVG_MODE_NOT_SET, mode.width, mode.height, ret,
 			   "mode %ux%u not set: %d\n", mode.width, mode.height, ret);
 	} else {
-		drm_info(crtc->dev, "showing %ux%u through the %s\n", mode.width,
-			 mode.height, pvg->scanout.ops->name);
+		drm_info(crtc->dev, "showing %ux%u\n", mode.width, mode.height);
 		pvg->shown = mode;
-		pvg_event(pvg, 0, PVG_MODE_SET, mode.width, mode.height, 0);
+		pvg_event(pvg, PVG_MODE_SET, mode.width, mode.height, 0);
 	}
 	drm_dev_exit(idx);
 
@@ -451,9 +406,8 @@ static void pvg_crtc_atomic_enable(struct drm_crtc *crtc,
 
 /*
  * Has the device show the commit's frame, and sees to the commit's event.
- * Where the device says when it has shown the frame the event waits for
- * that word; otherwise, and for a commit that changed no pixel, it is left
- * to the vblank timer.
+ * The device says when it has shown the frame, and the event waits for that
+ * word; for a commit that changed no pixel it is left to the vblank timer.
  */
 static void pvg_crtc_atomic_flush(struct drm_crtc *crtc,
 				  struct pvg_atomic_state *state)
@@ -505,7 +459,7 @@ static void pvg_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	/* A new surface of the new size is the modeset. Keep the current
 	 * picture until the commit flushes that surface. */
-	if (pvg->scanout.ops->surfaces && (next->active || pvg_hotplug_defer_blank(pvg, next->enable)))
+	if (next->active || pvg_hotplug_defer_blank(pvg, next->enable))
 		return;
 	if (!drm_dev_enter(crtc->dev, &idx))
 		return;
@@ -649,14 +603,13 @@ static const struct drm_mode_config_helper_funcs pvg_mode_config_helper_funcs = 
 };
 
 /*
- * A file's task has to be deleted while the file's handles are still there,
- * and DRM closes the handles before it calls the driver. So the driver's
+ * The file's Kosmodrom context ends while the file's handles are still
+ * there: DRM closes the handles before it calls the driver, so the driver's
  * part comes first.
  */
 static int pvg_drm_release(struct inode *inode, struct file *filp)
 {
 	pvg_kosm_file_close(filp->private_data);
-	pvg_file_release(filp->private_data);
 	return drm_release(inode, filp);
 }
 
@@ -685,7 +638,8 @@ const struct drm_driver pvg_drm_driver = {
 	/*
 	 * The cursor is drawn by the host where the host's pointer is, so a
 	 * program that uses the cursor plane has to say where the hot spot is.
-	 * Version 3: DRM's sync objects, binary and timeline, for QUEUE.
+	 * DRM's sync objects, binary and timeline, are for a program that
+	 * keeps its fences in them.
 	 */
 	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC |
 			   DRIVER_CURSOR_HOTSPOT | DRIVER_RENDER |
@@ -699,46 +653,27 @@ const struct drm_driver pvg_drm_driver = {
 	.dumb_create = pvg_gem_dumb_create,
 	DRM_FBDEV_SHMEM_DRIVER_OPS,
 	.name = KBUILD_MODNAME,
-	.desc = "Apple paravirtualized graphics",
+	.desc = "Guesthouse graphics on a Mac host",
 	.major = 0,
 	.minor = 3,
 };
 
-static const struct pvg_scanout_ops *const pvg_scanout_paths[] = {
-	&pvg_kosm_scanout_ops,
-	&pvg_mapper_ops,
-	&pvg_efb_ops,
-};
-
-/*
- * Sets the display up on the first scanout path that works here, or on the
- * one path named: "mapper" or "efb".
- */
-int pvg_kms_init(struct pvg_device *pvg, const char *path)
+/* Sets the display up. */
+int pvg_kms_init(struct pvg_device *pvg)
 {
 	struct pvg_scanout *scanout = &pvg->scanout;
 	struct drm_device *drm = &pvg->drm;
-	const struct pvg_scanout_ops *ops = NULL;
-	unsigned int i;
-	int ret = -ENODEV;
+	const struct pvg_scanout_ops *ops = &pvg_kosm_scanout_ops;
+	int ret;
 
 	mutex_init(&scanout->modes_lock);
 	pvg_flip_init(pvg);
 	pvg_hotplug_init(pvg);
 
-	for (i = 0; i < ARRAY_SIZE(pvg_scanout_paths); i++) {
-		ops = pvg_scanout_paths[i];
-		if (path && strcmp(path, "auto") && strcmp(path, ops->key))
-			continue;
-		scanout->ops = ops;
-		ret = ops->init(pvg);
-		if (!ret)
-			break;
-		drm_info(drm, "no picture through the %s: %d\n", ops->name, ret);
-	}
+	scanout->ops = ops;
+	ret = ops->init(pvg);
 	if (ret)
 		return ret;
-	drm_info(drm, "the picture goes through the %s\n", ops->name);
 
 	ret = drmm_mode_config_init(drm);
 	if (ret)
@@ -747,23 +682,10 @@ int pvg_kms_init(struct pvg_device *pvg, const char *path)
 	drm->mode_config.funcs = &pvg_mode_config_funcs;
 	drm->mode_config.helper_private = &pvg_mode_config_helper_funcs;
 	drm->mode_config.preferred_depth = 24;
-	if (ops->any_size) {
-		drm->mode_config.min_width = 1;
-		drm->mode_config.min_height = 1;
-		drm->mode_config.max_width = RUXNPVG_MAX_SIDE;
-		drm->mode_config.max_height = RUXNPVG_MAX_SIDE;
-	} else {
-		drm->mode_config.min_width = U16_MAX;
-		drm->mode_config.min_height = U16_MAX;
-		for (i = 0; i < scanout->mode_count; i++) {
-			const struct pvg_mode *mode = &scanout->modes[i];
-
-			drm->mode_config.min_width = min(drm->mode_config.min_width, mode->width);
-			drm->mode_config.max_width = max(drm->mode_config.max_width, mode->width);
-			drm->mode_config.min_height = min(drm->mode_config.min_height, mode->height);
-			drm->mode_config.max_height = max(drm->mode_config.max_height, mode->height);
-		}
-	}
+	drm->mode_config.min_width = 1;
+	drm->mode_config.min_height = 1;
+	drm->mode_config.max_width = PVG_MAX_SIDE;
+	drm->mode_config.max_height = PVG_MAX_SIDE;
 
 	ret = drm_universal_plane_init(drm, &pvg->plane, 1, &pvg_plane_funcs,
 				       pvg_plane_formats,
@@ -775,20 +697,17 @@ int pvg_kms_init(struct pvg_device *pvg, const char *path)
 	drm_plane_helper_add(&pvg->plane, &pvg_plane_helper_funcs);
 	drm_plane_enable_fb_damage_clips(&pvg->plane);
 
-	if (ops->cursor) {
-		ret = drm_universal_plane_init(drm, &pvg->cursor, 1, &pvg_plane_funcs,
-					       pvg_cursor_formats,
-					       ARRAY_SIZE(pvg_cursor_formats),
-					       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
-		if (ret)
-			goto err_scanout;
-		drm_plane_helper_add(&pvg->cursor, &pvg_cursor_helper_funcs);
-		drm->mode_config.cursor_width = 64;
-		drm->mode_config.cursor_height = 64;
-	}
+	ret = drm_universal_plane_init(drm, &pvg->cursor, 1, &pvg_plane_funcs,
+				       pvg_cursor_formats,
+				       ARRAY_SIZE(pvg_cursor_formats),
+				       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
+	if (ret)
+		goto err_scanout;
+	drm_plane_helper_add(&pvg->cursor, &pvg_cursor_helper_funcs);
+	drm->mode_config.cursor_width = 64;
+	drm->mode_config.cursor_height = 64;
 
-	ret = drm_crtc_init_with_planes(drm, &pvg->crtc, &pvg->plane,
-					ops->cursor ? &pvg->cursor : NULL,
+	ret = drm_crtc_init_with_planes(drm, &pvg->crtc, &pvg->plane, &pvg->cursor,
 					&pvg_crtc_funcs, NULL);
 	if (ret)
 		goto err_scanout;
@@ -832,8 +751,7 @@ int pvg_kms_init(struct pvg_device *pvg, const char *path)
 	pvg->settled_count = scanout->mode_count;
 	WRITE_ONCE(pvg->kms, true);
 	mutex_unlock(&scanout->modes_lock);
-	if (ops->surfaces)
-		pvg_kosm_display_attach(pvg);
+	pvg_kosm_display_attach(pvg);
 	drm_client_setup(drm, NULL);
 	return 0;
 

@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Kosmodrom, the second way to the Mac's GPU: a process's KosmicKrisp
- * writes its records into memory the Mac's helper reads in place (Mesa's
+ * Kosmodrom, the way to the Mac's GPU: a process's KosmicKrisp writes its
+ * records into memory the Mac's helper reads in place (Mesa's
  * src/kosmickrisp/bridge/remote/PROTOCOL.md; the bytes are kosm_protocol.h
  * beside this file, a copy of Mesa's, protocol version 1.9). The guest
  * kernel's part is pvg_kosm*.c; this file is the device:
  *
- *  - at probe, BAR 4 of the PCI function (QEMU's pvg-fwd has it when the
- *    helper takes Kosmodrom): the device page and the kernel block are
- *    allocated, their addresses written to the BAR's registers and SETUP
- *    sent; the helper fills the device page and writes magic last, which is
- *    waited for a bounded time once a boot (W0). Without BAR 4, or without
- *    an answer, there is no Kosmodrom and the driver is what it was;
+ *  - at probe, BAR 4 of the PCI function (QEMU's pvg-fwd): the device page
+ *    and the kernel block are allocated, their addresses written to the
+ *    BAR's registers and SETUP sent; the helper fills the device page and
+ *    writes magic last, which is waited for a bounded time once a boot (W0).
+ *    Without an answer there is no Kosmodrom and the probe fails;
  *  - the kernel ring, which announces contexts and regions to the helper;
  *  - MSI vector 2: the helper raises it after completing commits when
  *    ctx_wait says that someone sleeps; QEMU raises it when the helper has
@@ -23,8 +22,8 @@
  *  - the reaper, the time limit of exported fences, sysfs' kosm and
  *    debugfs' lines.
  *
- * pvg_kosm_display.c has the display over the kernel ring: its flips, and
- * with protocol 1.8 its cursor, its mode list and the rest of its frames.
+ * pvg_kosm_display.c has the display over the kernel ring: its flips, its
+ * cursor and its mode list.
  *
  * pvg_kosm_file.c has the ioctls that open a context and make regions of
  * contiguous guest memory (CMA through the DMA interface), and mmap of the
@@ -54,10 +53,6 @@
 #include <linux/sysfs.h>
 
 #include "pvg_kosm.h"
-
-static unsigned int kosm_mode = 1;
-module_param_named(kosm, kosm_mode, uint, 0444);
-MODULE_PARM_DESC(kosm, "Kosmodrom, the second way to the Mac's GPU, where the device has it: 1 on (default), 0 off");
 
 /* ------------------------------------------------------------------------ */
 /* The helper and the kernel ring. */
@@ -90,14 +85,6 @@ bool kosm_helper_gone(struct pvg_kosm *kosm)
 		return true;
 	}
 	return false;
-}
-
-/* Whether a program can open a context now: what the sysfs file calls up. */
-bool pvg_kosm_up(struct pvg_device *pvg)
-{
-	struct pvg_kosm *kosm = pvg->kosm;
-
-	return kosm && !kosm_helper_gone(kosm);
 }
 
 /* The doorbell, for the kernel ring: only when the helper says it sleeps. */
@@ -521,7 +508,7 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 	u32 status;
 	int ret;
 
-	if (!kosm_mode || pci_resource_len(pdev, KOSM_BAR) < 2 * KOSM_BAR_PAGE)
+	if (pci_resource_len(pdev, KOSM_BAR) < 2 * KOSM_BAR_PAGE)
 		return 0;
 	if (pvg->vectors <= KOSM_VECTOR) {
 		dev_info(&pdev->dev, "kosm: BAR 4 but %u MSI vectors: no kosm\n", pvg->vectors);
@@ -538,11 +525,11 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 	if (readl(kosm->bar + KOSM_REG_ID) != KOSM_ID_VALUE)
 		return 0;
 	/*
-	 * The firmware's picture on the device with Kosmodrom alone lies in
-	 * guest memory the helper reads: turned off, so that the helper reads
-	 * no more of memory that is the kernel's again.
+	 * The firmware's picture lies in guest memory the helper reads: turned
+	 * off, so that the helper reads no more of memory that is the kernel's
+	 * again.
 	 */
-	if (pvg->kosm_only && pvg->firmware)
+	if (pvg->firmware)
 		writel(0, kosm->bar + KOSM_REG_FB_ON);
 	status = readl(kosm->bar + KOSM_REG_STATUS);
 	if (!(status & KOSM_STATUS_READY) || (status & KOSM_STATUS_GONE)) {
@@ -554,8 +541,8 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 	if (ret)
 		return ret;
 
-	kosm->dev_pages = pvg_alloc_pages(pvg, KOSM_HOST_PAGE);
-	kosm->kb_pages = pvg_alloc_pages(pvg, KOSM_KBLOCK_BYTES);
+	kosm->dev_pages = pvg_alloc_pages(KOSM_HOST_PAGE);
+	kosm->kb_pages = pvg_alloc_pages(KOSM_KBLOCK_BYTES);
 	if (!kosm->dev_pages || !kosm->kb_pages) {
 		kosm_free_blocks(kosm);
 		return -ENOMEM;
@@ -648,7 +635,7 @@ void pvg_kosm_remove(struct pvg_device *pvg)
  * The function's sysfs file kosm, which anyone may read: "up" while a
  * program can open a context, "gone" once the helper has gone, "off" when
  * there is no Kosmodrom. A wrapper that starts a program on Kosmodrom reads
- * it, and leaves the program on the device unless it says "up".
+ * it, and starts the program as it would be without it unless it says "up".
  */
 
 static ssize_t kosm_show(struct device *dev, struct device_attribute *attr, char *buf)

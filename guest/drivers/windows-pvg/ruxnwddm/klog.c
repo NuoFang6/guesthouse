@@ -11,10 +11,10 @@
 // Off unless Parameters\SandboxLog is 1 when the first line comes, as a lab
 // switch: no snapshot has it.
 //
-// The driver adds its own lines too (ruxnwddm_klog_event): each ring command
-// and each mapper command, with a sequence number, the process and the
-// device's answer, so that what was unmapped, freed or deleted before a
-// GPU fault is on the disk in order (wddmtool klogfollow). The last KLOG_BYTES bytes are kept, each line
+// The driver adds its own lines too (ruxnwddm_klog_event): the display
+// calls Windows makes and each surface freed, with the process and the
+// status, so that what happened before a fault is on the disk in order
+// (wddmtool klogfollow). The last KLOG_BYTES bytes are kept, each line
 // with its process id in front; a reader names the offset it has read to
 // and gets what came after it, or the oldest kept if it fell behind.
 

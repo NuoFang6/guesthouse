@@ -1,25 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //
-// Escapes: the private calls wddmtool makes with D3DKMTEscape. INFO reads
-// the driver's counters and touches no register. RING_START and RING_NOP
-// are the ring of ruxnpvg's stage B under the graphics kernel, kept apart
-// so that a run decides whether the device hears anything at all.
+// Escapes: the private calls programs make with D3DKMTEscape. INFO reads
+// the driver's counters and touches no register.
 //
-// PVG carries one of ruxnpvg's task controls to the task of the kernel
-// device the escape names (pvg_client.c); PVG_INFO reads the counters of
-// the tasks, the surfaces, the display and the flips.
+// PVG carries a surface control to the client of the kernel device the
+// escape names (pvg_client.c); PVG_INFO reads the counters of the clients,
+// the surfaces and the flips. The KOSM escapes are the Kosmodrom
+// transport's (pvg_kosm_ctx.c).
 //
 // Escapes come at PASSIVE_LEVEL in the caller's process. Windows lets any
 // process send them, so each one is checked for size and magic, and only
-// administrators may touch the ring by hand, list the live allocations, read
-// the kernel log, or read more than the driver's version and the adapter's
-// presence from INFO and PVG_INFO.
+// administrators may list the live allocations, read the kernel log, or
+// read more than the driver's version and the adapter's presence from INFO
+// and PVG_INFO.
 
 #include "pvg.h"
 
 #define POOL_TAG_ESCAPE	'exur'	// PVG_INFO's room while it is filled
-
-#define MAX_NOPS	100000
 
 // From ntifs.h, which does not mix with the display headers.
 NTKERNELAPI BOOLEAN SeTokenIsAdmin(PACCESS_TOKEN token);
@@ -31,16 +28,16 @@ static PACCESS_TOKEN effective_token(PSECURITY_SUBJECT_CONTEXT subject)
 
 // What any process may read: which driver this is. The rest, the display's
 // addresses and sizes and the counters, is for administrators.
-static void fill_info_basics(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_info *info)
+static void fill_info_basics(struct ruxnwddm_escape_info *info)
 {
 	RtlZeroMemory((UCHAR *)info + sizeof(info->header), sizeof(*info) - sizeof(info->header));
 	info->driver_version = RUXNWDDM_DRIVER_VERSION;
-	info->model = a->full ? 2 : 1;
+	info->model = 2;
 }
 
 static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_info *info)
 {
-	info->driver_version = RUXNWDDM_DRIVER_VERSION;
+	fill_info_basics(info);
 	info->scanout = a->scanout.kind;
 	info->post_status = (unsigned int)a->post_status;
 	info->post_width = a->post.Width;
@@ -55,29 +52,11 @@ static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_info *info)
 	info->efb_bytes = a->efb_bytes;
 	info->efb_depth = a->efb_depth;
 	info->efb_mode = a->efb_mode;
-	info->bar0_length = a->regs_length;
-	info->bar2_length = a->mapper_length;
 	info->interrupt_messages = a->interrupt_messages;
 	info->source_visible = a->source_visible;
 	info->commits = a->commits;
 	info->power_state = (unsigned int)a->adapter_power;
-	info->presents = a->present.presents;
-	info->presents_skipped = a->present.skipped;
-	info->moves = a->present.moves;
-	info->dirty_rects = a->present.dirty_rects;
-	info->bytes_copied = a->present.bytes;
-	info->irq_taken = (unsigned long long)a->irq.taken;
-	info->irq_done = (unsigned long long)a->irq.done;
-	info->irq_events = (unsigned long long)a->irq.events;
-	info->irq_faults = (unsigned long long)a->irq.faults;
-	info->irq_empty = (unsigned long long)a->irq.empty;
-	info->irq_other = (unsigned long long)a->irq.other;
-	info->ring_on = a->ring.on;
-	info->ring_version = a->ring.version;
-	info->ring_sent = (unsigned long long)a->ring.sent;
-	info->ring_late = a->ring.late;
-	info->ring_refused = (unsigned long long)a->ring.refused;
-	info->model = a->full ? 2 : 1;
+	info->irqs = (unsigned long long)a->irqs;
 	info->vsync_enabled = a->flip.vsync_enabled;
 	info->devices = (unsigned long long)a->counts.devices;
 	info->contexts = (unsigned long long)a->counts.contexts;
@@ -123,10 +102,21 @@ static void umd_note(RUXNWDDM_ADAPTER *a, const struct ruxnwddm_escape_note *not
 
 static void fill_pvg_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_pvg_info *info)
 {
-	pvg_task_info(a->pvg, &info->tasks);
-	pvg_display_info(a->pvg, &info->display);
+	const RUXNWDDM_SURFACE_COUNTS *c = &a->pvg->counts;
+
+	info->open_clients = pvg_open_clients(a->pvg);
+	info->surfaces = (ULONG64)c->surfaces;
+	info->surfaces_freed = (ULONG64)c->surfaces_freed;
+	info->surfaces_kept = (ULONG64)c->surfaces_kept;
+	info->surface_bytes = (ULONG64)c->surface_bytes;
+	info->exports = (ULONG64)c->exports;
+	info->imports = (ULONG64)c->imports;
+	info->imports_refused = (ULONG64)c->imports_refused;
+	info->import_releases = (ULONG64)c->import_releases;
+	info->exported_now = (ULONG64)c->exported_now;
+	info->holders_now = (ULONG64)c->holders_now;
+	info->outlived_maker = (ULONG64)c->outlived_maker;
 	info->flips_shown = a->flip.shown_count;
-	info->flips_copied = a->flip.copied_count;
 	info->flip_failures = a->flip.failures;
 	info->surface_allocations = (unsigned long long)a->counts.surface_allocations;
 	info->surface_imports_failed = (unsigned long long)a->counts.surface_imports_failed;
@@ -134,7 +124,6 @@ static void fill_pvg_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_pvg_info *
 	info->present_blts = (unsigned long long)a->counts.present_blts;
 	info->present_to_primary = (unsigned long long)a->counts.present_to_primary;
 	info->shown_surface_pid = a->flip.shown_pid;
-	info->efb_marked = a->flip.efb_marked;
 	info->first_vsync = a->flip.first_vsync;
 	info->last_vsync = a->flip.last_vsync;
 	info->first_swap = a->flip.first_swap;
@@ -149,46 +138,7 @@ static void fill_pvg_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_pvg_info *
 	info->high_res_vsync = a->flip.high_res_timer != NULL;
 	info->power_downs = (unsigned long long)a->pvg->power_downs;
 	info->power_ups = (unsigned long long)a->pvg->power_ups;
-	info->mapper_power_downs = (unsigned long long)a->pvg->screen.mapper_power_downs;
-	info->mapper_started = (unsigned long long)a->pvg->screen.mapper_started;
 	info->flip_failures_before_power_up = a->flip.failures_before_power_up;
-	{
-		const RUXNWDDM_CHILD_STATS *s = &a->ring.stats;
-		struct ruxnwddm_escape_child_stats *c = &info->child;
-
-		c->queue_calls = s->queue_calls;
-		c->queue_stalled = s->queue_stalled;
-		c->space_waits = s->space_waits;
-		c->space_us = s->space_us;
-		c->space_max_us = s->space_max_us;
-		c->lock_waits = s->lock_waits;
-		c->lock_us = s->lock_us;
-		c->wait_calls = s->wait_calls;
-		c->wait_us = s->wait_us;
-		c->wait_max_us = s->wait_max_us;
-		c->irq_children = s->irq_children;
-		c->irq_stamps = s->irq_stamps;
-		c->irq_first_qpc = s->irq_first_qpc;
-		c->irq_last_qpc = s->irq_last_qpc;
-		for (ULONG i = 0; i < RUXNWDDM_LATENCY_BUCKETS; i++)
-			c->latency[i] = s->latency[i];
-		c->latency_max_us = s->latency_max_us;
-		c->qpc_frequency = s->qpc_frequency;
-		info->wake_none = s->wake_none;
-		for (ULONG i = 0; i < RUXNWDDM_WAKE_BUCKETS; i++)
-			info->wake_waiters[i] = s->wake_waiters[i];
-		info->wake_sleeps = s->sleeps;
-		info->wake_missed = s->wake_missed;
-		info->wake_missed_us = s->wake_missed_us;
-		info->wake_space_missed = s->space_wake_missed;
-		info->wake_space_missed_us = s->space_wake_missed_us;
-	}
-	for (ULONG i = 0; i < RUXNWDDM_SUBMIT_PROCESSES; i++) {
-		info->submit_pid[i] = a->pvg->submit_pid[i];
-		info->submit_done[i] = a->pvg->submit_done[i];
-		info->submit_refused[i] = a->pvg->submit_refused[i];
-		RtlCopyMemory(info->submit_image[i], a->pvg->submit_image[i], RUXNWDDM_IMAGE_NAME);
-	}
 }
 
 static BOOLEAN caller_is_admin(void)
@@ -200,33 +150,6 @@ static BOOLEAN caller_is_admin(void)
 	admin = SeTokenIsAdmin(effective_token(&subject));
 	SeReleaseSubjectContext(&subject);
 	return admin;
-}
-
-static NTSTATUS ring_nops(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_ring *ring)
-{
-	LONGLONG start = (LONGLONG)KeQueryInterruptTime();
-	ULONG i;
-
-	ring->sent = 0;
-	ring->late = 0;
-	ring->first_error = 0;
-	if (ring->count == 0 || ring->count > MAX_NOPS)
-		return STATUS_INVALID_PARAMETER;
-	for (i = 0; i < ring->count; i++) {
-		BOOLEAN late;
-		NTSTATUS status = ruxnwddm_ring_nop(a, &late);
-
-		if (!NT_SUCCESS(status)) {
-			ring->first_error = (unsigned int)status;
-			break;
-		}
-		ring->sent++;
-		if (late)
-			ring->late++;
-	}
-	// KeQueryInterruptTime counts in 100 ns.
-	ring->microseconds = (unsigned long long)(KeQueryInterruptTime() - start) / 10;
-	return STATUS_SUCCESS;
 }
 
 NTSTATUS ruxnwddm_escape(RUXNWDDM_ADAPTER *a, const DXGKARG_ESCAPE *args)
@@ -246,29 +169,14 @@ NTSTATUS ruxnwddm_escape(RUXNWDDM_ADAPTER *a, const DXGKARG_ESCAPE *args)
 		if (caller_is_admin())
 			fill_info(a, (struct ruxnwddm_escape_info *)header);
 		else
-			fill_info_basics(a, (struct ruxnwddm_escape_info *)header);
+			fill_info_basics((struct ruxnwddm_escape_info *)header);
 		status = STATUS_SUCCESS;
-		break;
-	case RUXNWDDM_ESCAPE_RING_START:
-		if (a->kosm_only)
-			status = STATUS_NOT_SUPPORTED;
-		else
-			status = caller_is_admin() ? ruxnwddm_ring_start(a) : STATUS_ACCESS_DENIED;
 		break;
 	case RUXNWDDM_ESCAPE_UMD_NOTE:
 		if (size < sizeof(struct ruxnwddm_escape_note))
 			return STATUS_BUFFER_TOO_SMALL;
 		umd_note(a, (const struct ruxnwddm_escape_note *)header);
 		status = STATUS_SUCCESS;
-		break;
-	case RUXNWDDM_ESCAPE_RING_NOP:
-		if (size < sizeof(struct ruxnwddm_escape_ring))
-			return STATUS_BUFFER_TOO_SMALL;
-		if (a->kosm_only)
-			status = STATUS_NOT_SUPPORTED;
-		else
-			status = caller_is_admin() ?
-				ring_nops(a, (struct ruxnwddm_escape_ring *)header) : STATUS_ACCESS_DENIED;
 		break;
 	case RUXNWDDM_ESCAPE_PVG: {
 		RUXNWDDM_DEVICE *dev = args->hDevice;
@@ -309,16 +217,6 @@ NTSTATUS ruxnwddm_escape(RUXNWDDM_ADAPTER *a, const DXGKARG_ESCAPE *args)
 		if (size < sizeof(struct ruxnwddm_escape_my_surfaces))
 			return STATUS_BUFFER_TOO_SMALL;
 		ruxnwddm_my_surfaces_fill(a, (struct ruxnwddm_escape_my_surfaces *)header);
-		status = STATUS_SUCCESS;
-		break;
-	case RUXNWDDM_ESCAPE_CHILD_RINGS:
-		if (size < sizeof(struct ruxnwddm_escape_child_rings))
-			return STATUS_BUFFER_TOO_SMALL;
-		if (!caller_is_admin()) {
-			status = STATUS_ACCESS_DENIED;
-			break;
-		}
-		ruxnwddm_child_rings_fill(a, (struct ruxnwddm_escape_child_rings *)header);
 		status = STATUS_SUCCESS;
 		break;
 	case RUXNWDDM_ESCAPE_PVG_INFO: {

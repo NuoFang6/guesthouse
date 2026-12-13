@@ -6,10 +6,8 @@
 //                       number of sources, so a run can see which driver
 //                       owns which display
 //   wddmtool info       prints ruxnwddm's counters (no device access)
-//   wddmtool ring N     turns the device's first ring on and sends N
-//                       command 30s, each waited for; administrators only
-//   wddmtool pvg        prints the counters of the tasks, the surfaces, the
-//                       display and the flips (no device access)
+//   wddmtool pvg        prints the counters of the clients, the surfaces
+//                       and the flips (no device access)
 //   wddmtool allocs     lists the live allocations, made and opened, with the
 //                       process of each and whether it still runs;
 //                       administrators only
@@ -20,7 +18,7 @@
 //                       times a second, each write through to the disk, so
 //                       that a guest ended at once (a GPU fault) keeps it
 //
-// Built without a C runtime, as pvgtest is: its own entry point, kernel32
+// Built without a C runtime: its own entry point, kernel32
 // and gdi32 only. Exit status 0 when all went well, 1 when not, 2 for a
 // usage error.
 
@@ -32,7 +30,6 @@ typedef LONG NTSTATUS;
 #include "ruxnwddm_escape.h"
 
 #define MOST_ADAPTERS	16
-#define MOST_NOPS	100000
 
 static char out_buf[1024];
 static unsigned int out_len;
@@ -249,28 +246,11 @@ static int info(void)
 	put_line("efb_bytes", in.efb_bytes);
 	put_line("efb_depth", in.efb_depth);
 	put_line_hex("efb_mode", in.efb_mode);
-	put_line_hex("bar0_length", in.bar0_length);
-	put_line_hex("bar2_length", in.bar2_length);
 	put_line("interrupt_messages", in.interrupt_messages);
 	put_line("source_visible", in.source_visible);
 	put_line("commits", in.commits);
 	put_line("power_state", in.power_state);
-	put_line("presents", in.presents);
-	put_line("presents_skipped", in.presents_skipped);
-	put_line("moves", in.moves);
-	put_line("dirty_rects", in.dirty_rects);
-	put_line("bytes_copied", in.bytes_copied);
-	put_line("irq_taken", in.irq_taken);
-	put_line("irq_done", in.irq_done);
-	put_line("irq_events", in.irq_events);
-	put_line("irq_faults", in.irq_faults);
-	put_line("irq_empty", in.irq_empty);
-	put_line("irq_other", in.irq_other);
-	put_line("ring_on", in.ring_on);
-	put_line("ring_version", in.ring_version);
-	put_line("ring_sent", in.ring_sent);
-	put_line("ring_late", in.ring_late);
-	put_line("ring_refused", in.ring_refused);
+	put_line("irqs", in.irqs);
 	put_line("model", in.model);
 	put_line("vsync_enabled", in.vsync_enabled);
 	put_line("devices", in.devices);
@@ -310,7 +290,6 @@ static int info(void)
 }
 
 #define PUT(s, field) put_line(#field, (s).field)
-#define CHILD(field) put_line("child_" #field, in.child.field)
 
 static int pvg(void)
 {
@@ -322,50 +301,19 @@ static int pvg(void)
 	status = escape(&in, sizeof(in));
 	if (status != 0)
 		return 1;
-	PUT(in.tasks, defined);
-	PUT(in.tasks, deleted);
-	PUT(in.tasks, lost);
-	PUT(in.tasks, submits);
-	PUT(in.tasks, refused);
-	PUT(in.tasks, bos);
-	PUT(in.tasks, bos_freed);
-	PUT(in.tasks, bos_kept);
-	PUT(in.tasks, unmapped);
-	PUT(in.tasks, bo_bytes);
-	PUT(in.tasks, open_files);
-	PUT(in.display, mapper_started);
-	PUT(in.display, mapper_commands);
-	PUT(in.display, mapper_irqs);
-	PUT(in.display, mapper_timeouts);
-	PUT(in.display, maps);
-	PUT(in.display, unmaps);
-	PUT(in.display, outcomes_other);
-	PUT(in.display, mapped_now);
-	PUT(in.display, held_now);
-	PUT(in.display, surfaces);
-	PUT(in.display, surfaces_freed);
-	PUT(in.display, surfaces_kept);
-	PUT(in.display, takes);
-	PUT(in.display, releases);
-	PUT(in.display, owner_process);
-	PUT(in.display, owner_mode);
-	PUT(in.display, spoiled);
-	PUT(in.display, task0_defined);
-	PUT(in.display, hand_overs);
-	PUT(in.display, mode_lists);
-	PUT(in.display, acknowledgements);
-	PUT(in.display, swaps);
-	PUT(in.display, swap_done);
-	PUT(in.display, display_failed);
-	PUT(in.display, bank_offs);
-	PUT(in.display, shown_id);
-	put_line_hex("first_mode", in.display.first_mode);
-	PUT(in.display, exports);
-	PUT(in.display, imports);
-	PUT(in.display, imports_refused);
-	PUT(in.display, holders_now);
+	PUT(in, open_clients);
+	PUT(in, surfaces);
+	PUT(in, surfaces_freed);
+	PUT(in, surfaces_kept);
+	PUT(in, surface_bytes);
+	PUT(in, exports);
+	PUT(in, imports);
+	PUT(in, imports_refused);
+	PUT(in, import_releases);
+	PUT(in, exported_now);
+	PUT(in, holders_now);
+	PUT(in, outlived_maker);
 	PUT(in, flips_shown);
-	PUT(in, flips_copied);
 	PUT(in, flip_failures);
 	PUT(in, surface_allocations);
 	PUT(in, surface_imports_failed);
@@ -373,11 +321,9 @@ static int pvg(void)
 	PUT(in, present_blts);
 	PUT(in, present_to_primary);
 	PUT(in, shown_surface_pid);
-	PUT(in, efb_marked);
 	PUT(in, high_res_vsync);
 	PUT(in, power_downs);
 	PUT(in, power_ups);
-	PUT(in, mapper_power_downs);
 	PUT(in, flip_failures_before_power_up);
 	PUT(in, vsyncs);
 	PUT(in, flips);
@@ -402,84 +348,7 @@ static int pvg(void)
 		put_dec(in.swap_times[i]);
 		put_str("\r\n");
 	}
-	for (UINT i = 0; i < RUXNWDDM_SUBMIT_PROCESSES && in.submit_pid[i]; i++) {
-		put_str("submits of process ");
-		put_dec(in.submit_pid[i]);
-		put_str(" (");
-		in.submit_image[i][RUXNWDDM_IMAGE_NAME - 1] = 0;
-		put_str(in.submit_image[i]);
-		put_str(")");
-		put_str(": through ");
-		put_dec(in.submit_done[i]);
-		put_str(" refused ");
-		put_dec(in.submit_refused[i]);
-		put_str("\r\n");
-	}
-	// The child rings' waits and delays, in microseconds where named so
-	// (RUXNWDDM_CHILD_STATS). irq_*_qpc count in qpc_frequency a second.
-	CHILD(queue_calls);
-	CHILD(queue_stalled);
-	CHILD(space_waits);
-	CHILD(space_us);
-	CHILD(space_max_us);
-	CHILD(lock_waits);
-	CHILD(lock_us);
-	CHILD(wait_calls);
-	CHILD(wait_us);
-	CHILD(wait_max_us);
-	CHILD(irq_children);
-	CHILD(irq_stamps);
-	CHILD(irq_first_qpc);
-	CHILD(irq_last_qpc);
-	CHILD(qpc_frequency);
-	CHILD(latency_max_us);
-	for (UINT i = 0; i < 7; i++) {
-		put_str("child_latency_bucket ");
-		put_dec(i);
-		put_char(' ');
-		put_dec(in.child.latency[i]);
-		put_str("\r\n");
-	}
-	// The child rings' wakes (ring_wake.c): *_missed should stay near 0.
-	PUT(in, wake_none);
-	for (UINT i = 0; i < 4; i++) {
-		put_str("wake_waiters_");
-		put_dec(i + 1);
-		put_str(i == 3 ? "_or_more " : " ");
-		put_dec(in.wake_waiters[i]);
-		put_str("\r\n");
-	}
-	PUT(in, wake_sleeps);
-	PUT(in, wake_missed);
-	PUT(in, wake_missed_us);
-	PUT(in, wake_space_missed);
-	PUT(in, wake_space_missed_us);
 	return 0;
-}
-
-static int ring(ULONG count)
-{
-	struct ruxnwddm_escape_header start;
-	struct ruxnwddm_escape_ring nops;
-	LONG status;
-
-	zero(&start, sizeof(start));
-	header(&start, RUXNWDDM_ESCAPE_RING_START);
-	status = escape(&start, sizeof(start));
-	put_line_hex("ring_start", (ULONG)status);
-	if (status != 0)
-		return 1;
-	zero(&nops, sizeof(nops));
-	header(&nops.header, RUXNWDDM_ESCAPE_RING_NOP);
-	nops.count = count;
-	status = escape(&nops, sizeof(nops));
-	put_line_hex("ring_nop", (ULONG)status);
-	put_line("asked", count);
-	put_line("sent", nops.sent);
-	put_line("late", nops.late);
-	put_line_hex("first_error", nops.first_error);
-	put_line("microseconds", nops.microseconds);
-	return status == 0 && nops.sent == count ? 0 : 1;
 }
 
 static BOOL same(const WCHAR *a, const WCHAR *b)
@@ -487,23 +356,6 @@ static BOOL same(const WCHAR *a, const WCHAR *b)
 	while (*a && *a == *b)
 		a++, b++;
 	return *a == *b;
-}
-
-static BOOL parse_count(const WCHAR *s, ULONG *value)
-{
-	ULONG64 v = 0;
-
-	if (!*s)
-		return FALSE;
-	for (; *s; s++) {
-		if (*s < L'0' || *s > L'9')
-			return FALSE;
-		v = v * 10 + (ULONG)(*s - L'0');
-		if (v > MOST_NOPS)
-			return FALSE;
-	}
-	*value = (ULONG)v;
-	return v != 0;
 }
 
 // The words after the program's name, split at spaces; no quoting needed.
@@ -629,93 +481,17 @@ static int klog(const WCHAR *path, BOOL follow)
 	return 0;
 }
 
-static int rings(void)
-{
-	static struct ruxnwddm_escape_child_rings in;
-	unsigned int i, j, w;
-
-	zero(&in, sizeof(in));
-	header(&in.header, RUXNWDDM_ESCAPE_CHILD_RINGS);
-	if (escape(&in, sizeof(in)) != 0)
-		return 1;
-	put_str("ring0 written ");
-	put_hex(in.ring0_written, 8);
-	put_str(" waited ");
-	put_hex(in.ring0_waited, 8);
-	put_str(" last ");
-	put_dec(in.ring0_last_stamp);
-	put_str(" irq ");
-	put_dec(in.ring0_irq_stamp);
-	put_str(" cell ");
-	put_dec(in.ring0_cell);
-	put_str("\r\n");
-	put_line("child_rings", in.count);
-	for (i = 0; i < in.count; i++) {
-		const struct ruxnwddm_escape_child_ring *r = &in.rings[i];
-
-		put_str("ring ");
-		put_dec(r->id);
-		put_str(" written ");
-		put_hex(r->written, 8);
-		put_str(" desc ");
-		put_hex(r->desc[0], 8);
-		put_char(' ');
-		put_hex(r->desc[1], 8);
-		put_char(' ');
-		put_hex(r->desc[2], 8);
-		put_char(' ');
-		put_hex(r->desc[3], 8);
-		put_char(' ');
-		put_hex(r->desc[4], 8);
-		put_str(" cell ");
-		put_dec(r->cell_stamp);
-		put_str(" last ");
-		put_dec(r->last_stamp);
-		put_str(" done ");
-		put_dec(r->completed_stamp);
-		put_str(" irq ");
-		put_dec(r->irq_stamp);
-		put_str(" resumed_at ");
-		put_hex(r->resumed_at, 8);
-		put_str(" refusals ");
-		put_dec(r->refusal_count);
-		put_str("\r\n");
-		for (j = 0; j < r->job_count; j++) {
-			const struct ruxnwddm_escape_child_job *jb = &r->jobs[j];
-
-			put_str("  job stamp ");
-			put_dec(jb->stamp);
-			put_str(" start ");
-			put_hex(jb->start, 8);
-			put_str(" len ");
-			put_dec(jb->length);
-			put_str(" words");
-			for (w = 0; w < 6; w++) {
-				put_char(' ');
-				put_hex(jb->words[w], 8);
-			}
-			put_str("\r\n");
-		}
-	}
-	return 0;
-}
-
 static int run(void)
 {
 	WCHAR *words[3];
 	int n = split(GetCommandLineW(), words, 3);
-	ULONG count;
 
 	if (n == 1 && same(words[0], L"adapters"))
 		return list_adapters();
 	if (n == 1 && same(words[0], L"info"))
 		return info();
-	if (n == 2 && same(words[0], L"ring") && parse_count(words[1], &count))
-		return ring(count);
 	if (n == 1 && same(words[0], L"pvg"))
 		return pvg();
-	if (n == 1 && same(words[0], L"rings"))
-		return rings();
 	if (n == 1 && same(words[0], L"allocs"))
 		return allocs();
 	if (n == 2 && same(words[0], L"klog"))
@@ -731,7 +507,6 @@ static int run(void)
 			if (escape(&ki, sizeof(ki)) != 0)
 				return 1;
 			put_line("kosm_ready", ki.ready);
-			put_line("kosm_only", ki.kosm_only);
 			put_line("helper_gone", ki.helper_gone);
 			put_line_hex("helper_version", ki.helper_version);
 			put_line("helper_epoch", ki.helper_epoch);
@@ -761,11 +536,9 @@ static int run(void)
 			put_line("surface_frees_sent", ki.surface_frees_sent);
 			put_line("surface_frees_acked", ki.surface_frees_acked);
 			put_line("owned_shows", ki.owned_shows);
-			put_line("mapper_shows", ki.mapper_shows);
 			put_line("shown", ki.shown);
 			put_line("show_refused", ki.show_refused);
 			put_line("owned_regions", ki.owned_regions);
-			put_line("mapper_regions", ki.mapper_regions);
 			put_line("fp16_scanout", ki.fp16_scanout);
 			put_line("owned_fp16_regions", ki.owned_fp16_regions);
 			put_line("owned_fp16_shows", ki.owned_fp16_shows);
@@ -903,7 +676,7 @@ static int run(void)
 			}
 		}
 	}
-	put_str("usage: wddmtool adapters | info | ring N | pvg | rings | allocs | klog FILE | klogfollow FILE | kosm [test]\r\n");
+	put_str("usage: wddmtool adapters | info | pvg | allocs | klog FILE | klogfollow FILE | kosm [test]\r\n");
 	return 2;
 }
 

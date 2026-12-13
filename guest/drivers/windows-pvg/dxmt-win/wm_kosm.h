@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
-// Kosmodrom backend for winemetal.dll. A standalone adapter uses Kosmodrom
-// for every process, including DWM. On hybrid adapters wm_kosm_who.c
-// selects the processes that use it, and PVG remains available.
+// Kosmodrom backend for winemetal.dll: every process, DWM included, draws
+// through a Kosmodrom context of its own.
 
 #ifndef WM_KOSM_H
 #define WM_KOSM_H
@@ -77,7 +76,7 @@ struct wm_kosm_obj {
 	uint32_t tex_levels;		// device mip levels (all levels on Kosmodrom)
 	bool is_view;
 	bool is_surface;
-	ULONG surf_handle;		// PVG surface BO handle (released on destroy)
+	ULONG surf_handle;		// the driver's handle of its surface (released on destroy)
 
 	// Libraries, functions, pipelines
 	bool placeholder;
@@ -95,8 +94,6 @@ struct wm_kosm_obj {
 struct wm_kosm_cb;
 struct wm_kosm_enc;
 
-extern bool wm_kosm_on;
-
 // Initialization and context helpers (under winemetal's global lock where noted).
 bool wm_kosm_try_open(void);
 uint64_t wm_kosm_working_set(void);
@@ -113,6 +110,7 @@ uint32_t wm_kosm_cs_table(void);
 uint32_t wm_kosm_os_table(void);
 uint32_t wm_kosm_ms_table(void);
 uint32_t wm_kosm_resolve_fence(void);
+// The device page, once this process has its context; NULL before.
 const struct kosm_device_page *wm_kosm_device_page(void);
 uint32_t wm_kosm_version(void);
 bool wm_kosm_has_mesh(void);
@@ -226,9 +224,5 @@ void wm_kosm_cb_commit(obj_handle_t cmdbuf);
 void wm_kosm_cb_wait(obj_handle_t cmdbuf);
 enum WMTCommandBufferStatus wm_kosm_cb_status(obj_handle_t cmdbuf);
 obj_handle_t wm_kosm_cb_error(obj_handle_t cmdbuf);
-
-// Process allowlist for Kosmodrom (wm_kosm_who.c).
-bool wm_kosm_env_is(const char *name, char ch);
-bool wm_kosm_process_skipped(void);
 
 #endif

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // vkprobe.c: enumerates Vulkan physical devices, checks LUID/properties,
-// renders a 256x256 headless orange triangle on the first hardware/PVG device,
+// renders a 256x256 headless orange triangle on the first hardware device,
 // reads back center & corner pixels, and verifies expected RGBA output.
 // Loads vulkan-1.dll first (standard loader), or --direct / fallback ruxnvk.dll
 // via vk_icdGetInstanceProcAddr so it tests both ICD discovery and direct ICD.
@@ -229,6 +229,7 @@ main(int argc, char **argv)
              VK_VERSION_MINOR(props2.properties.apiVersion),
              VK_VERSION_PATCH(props2.properties.apiVersion),
              props2.properties.deviceType, id_props.deviceLUIDValid);
+      // KosmicKrisp answers with the vendor of the Mac's GPU.
       if (!chosen && props2.properties.vendorID == 0x106bu)
          chosen = pdevs[i];
    }

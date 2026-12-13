@@ -6,13 +6,12 @@ Depends: @DEPENDS@, libgbm1, libegl1, libgles2, libgl1, libvulkan1
 Section: libs
 Priority: optional
 Description: Guesthouse: Vulkan and GL for the Mac's graphics device
- Mesa with KosmicKrisp and a bridge to the pvg kernel driver as the Vulkan
- driver, and Zink over it for EGL, GLES, GL with GLX, and GBM, installed in
- /opt/pvg-mesa beside Ubuntu's Mesa. GBM's backend for the pvg device, the
- Vulkan driver file, and glvnd's vendor file while a card of pvg's is there
- make it the one used on that device; without it Ubuntu's Mesa answers.
- The Vulkan driver file names a small library that sends each program
- to this driver or to Kosmodrom's (kosm-mesa), as
- /etc/guesthouse/graphics.conf says.
+ Mesa's Zink for EGL, GLES, GL with GLX, and GBM, installed in
+ /opt/pvg-mesa beside Ubuntu's Mesa, over Kosmodrom's Vulkan driver
+ (kosm-mesa). GBM's backend for the pvg device, the Vulkan driver file, and
+ glvnd's vendor file while a card of pvg's is there make it the one used on
+ that device; without it Ubuntu's Mesa answers. The Vulkan driver file names
+ a small library that sends each program to Kosmodrom's driver or to none,
+ as /etc/guesthouse/graphics.conf says.
  .
  Built from @SOURCE@.

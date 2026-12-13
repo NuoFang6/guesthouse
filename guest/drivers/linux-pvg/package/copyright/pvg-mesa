@@ -2,8 +2,8 @@ Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Source: https://github.com/ruxnlabs/mesa (Mesa), https://github.com/ruxnlabs/guesthouse (the rest)
 Upstream-Name: Mesa, as Guesthouse builds it for the Mac host's graphics device
 Comment: /opt/pvg-mesa is Mesa built from the commit named at the end of this
- file: KosmicKrisp with the pvg bridge as the Vulkan driver, and Zink over it
- for EGL, GLES, GL and GBM. Mesa is mostly under the MIT licence, with some
+ file: Zink for EGL, GLES, GL and GBM, over Kosmodrom's Vulkan driver
+ (kosm-mesa). Mesa is mostly under the MIT licence, with some
  files under the other licences its own licence page lists; each source file's
  SPDX line or header says which. That page and the licence texts of Mesa's
  licenses/ folder follow below, as that commit has them. The files Guesthouse

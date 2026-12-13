@@ -1,32 +1,21 @@
 // SPDX-License-Identifier: MIT
 //
-// winemetal.dll over ruxnpvg: the library DXMT's Direct3D side calls for
-// Metal (winemetal.h), answered with ruxnpvg's task controls and pvg_wire's
-// bytes, as pvgtri draws, instead of Wine's calls into macOS.
+// winemetal.dll over Kosmodrom: the library DXMT's Direct3D side calls for
+// Metal (winemetal.h), answered with Kosmodrom's records (wm_kosm*.c)
+// instead of Wine's calls into macOS. This file has the log, the device and
+// what DXMT asks of it; a function of winemetal.h that no file here answers
+// is a stub (stubs.c, made by gen_stubs.py) that logs its name and fails.
 //
-// This is the first slice, for one triangle: one device, buffers and 2D
-// textures over buffer objects, the two shaders of the triangle, render
-// pipelines, depth and stencil states, samplers, render and blit encoders,
-// and a command buffer submitted and waited for at commit. translate.c
-// writes the encoders' bytes. Every other function of winemetal.h is a stub
-// (stubs.c, made by gen_stubs.py) that logs its name and fails.
-//
-// Shaders: DXMT's airconv, built for Windows on arm64 and linked in, turns
-// DXBC into libraries for the device inside the guest (wm_shader.c, which
-// also keeps the first slice's stand-in for the triangle, on request). The
-// task controls go to ruxnwddm, the WDDM driver, by escapes (pvg_kmt.c).
+// Shaders: DXMT's airconv, built for Windows and linked in, turns DXBC into
+// libraries for the device inside the guest (wm_shader.c). The process
+// reaches ruxnwddm, the WDDM driver, by escapes (pvg_kmt.c).
 //
 // Every function logs its name the first time it is called, to
 // winemetal-pvg.log beside the DLL, so a run shows what DXMT really calls.
 
-
 #include "wm_internal.h"
 
 CRITICAL_SECTION lock;
-CONDITION_VARIABLE retire_cv = CONDITION_VARIABLE_INIT;
-ULONG64 max_objects, max_resources, max_buffers, wm_task_bytes;	// the driver's limits
-bool wm_own_ring;
-static uint32_t next_number = 1;
 
 // ---------------------------------------------------------------------
 // The log.
@@ -145,16 +134,6 @@ void pvg_log(const char *format, ...)
 		pvg_log("work lost: the first in this process (the line above); the device is reported removed");
 }
 
-bool wm_log_in_kernel(void)
-{
-	return log_file == INVALID_HANDLE_VALUE && to_kernel;
-}
-
-bool wm_lab_log_on(void)
-{
-	return log_file != INVALID_HANDLE_VALUE || to_kernel;
-}
-
 // Beside the DLL, or, when it is loaded from the driver store (inside
 // ruxnwddm's user-mode driver, where nothing can be written beside it), in
 // the lab's folder C:\ruxnlog as wm-PID.log, if that folder exists.
@@ -216,99 +195,6 @@ void wm_umd_line(const char *line)
 		umd_line(line);
 }
 
-// Notes (dropped state and the like) and refusals (a command buffer not
-// submitted, and why): each distinct one logged the first time, here and
-// in the user-mode driver's log, and counted; the counts go with the
-// "alive" line.
-#define MOST_NOTED 64
-static const char *noted[MOST_NOTED];
-static unsigned noted_times[MOST_NOTED];
-static unsigned noted_count;
-static char refused[MOST_NOTED][160];
-static unsigned refused_times[MOST_NOTED];
-static unsigned refused_count;
-
-void note_once(const char *what)
-{
-	char line[200];
-	unsigned i;
-
-	wm_trace_say("dropped or changed", what);
-	for (i = 0; i < noted_count; i++)
-		if (noted[i] == what || !strcmp(noted[i], what)) {
-			noted_times[i]++;
-			return;
-		}
-	if (noted_count < MOST_NOTED) {
-		// A copy: a note may be made in a caller's buffer.
-		char *copy = _strdup(what);
-
-		noted_times[noted_count] = 1;
-		noted[noted_count++] = copy ? copy : "(no memory for the note)";
-	}
-	pvg_log("dropped: %s", what);
-	snprintf(line, sizeof(line), "dropped (first time): %s", what);
-	wm_umd_line(line);
-}
-
-// The first use of a feature that is carried (a kind of texture, a view):
-// a line once, here and in the user-mode driver's log, not counted as
-// anything dropped.
-void note_first(const char *what)
-{
-	static const char *seen[MOST_NOTED];
-	static unsigned seen_count;
-	char line[200];
-	unsigned i;
-
-	for (i = 0; i < seen_count; i++)
-		if (seen[i] == what || !strcmp(seen[i], what))
-			return;
-	if (seen_count < MOST_NOTED)
-		seen[seen_count++] = what;
-	pvg_log("first: %s", what);
-	snprintf(line, sizeof(line), "first (carried): %s", what);
-	wm_umd_line(line);
-}
-
-void wm_note_refused(const char *kind, const char *why)
-{
-	char line[220];
-	unsigned i;
-
-	snprintf(line, sizeof(line), "%s encoder refused, its command buffer not submitted", kind);
-	wm_trace_say(line, why);
-	for (i = 0; i < refused_count; i++)
-		if (!strcmp(refused[i], why)) {
-			refused_times[i]++;
-			return;
-		}
-	if (refused_count < MOST_NOTED) {
-		snprintf(refused[refused_count], sizeof(refused[0]), "%s", why);
-		refused_times[refused_count++] = 1;
-	}
-	snprintf(line, sizeof(line), "command buffer not submitted (first time), %s encoder: %s", kind, why);
-	wm_umd_line(line);
-}
-
-static void say_noted(void)
-{
-	char line[200];
-	unsigned i;
-
-	for (i = 0; i < refused_count; i++) {
-		snprintf(line, sizeof(line), "refused %u times: %s", refused_times[i], refused[i]);
-		pvg_log("%s", line);
-		wm_umd_line(line);
-	}
-	for (i = 0; i < noted_count; i++) {
-		snprintf(line, sizeof(line), "dropped %u times: %s", noted_times[i], noted[i]);
-		pvg_log("%s", line);
-		wm_umd_line(line);
-	}
-}
-
-
 // Whether the process is ending: ntdll says so from the moment ExitProcess
 // starts letting DLLs go, before DXMT's own (loaded after this one, so let
 // go of first) releases what it holds.
@@ -329,17 +215,15 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 		DisableThreadLibraryCalls(instance);
 		InitializeCriticalSection(&lock);
 		open_log(instance);
-		pvg_log("winemetal over ruxnpvg: loaded");
+		pvg_log("winemetal over Kosmodrom: loaded");
 	} else if (reason == DLL_PROCESS_DETACH) {
-		wm_residency_say();
-		wm_memory_report();
-		pvg_log("winemetal over ruxnpvg: unloaded");
+		pvg_log("winemetal over Kosmodrom: unloaded");
 	}
 	return TRUE;
 }
 
 // ---------------------------------------------------------------------
-// The device and its memory.
+// The driver's controls and the kernel device.
 
 // The kernel's answer for a handle whose task went with a power-down
 // (STATUS_DEVICE_NOT_READY): the device this process drew on is gone, and
@@ -373,21 +257,9 @@ BOOL wm_control(const char *what, DWORD code, const void *in, DWORD in_size, voi
 		if (status == TASK_GONE && !InterlockedExchange(&device_lost, 1))
 			pvg_log("the task is gone (a power-down): the device is lost");
 		pvg_log("FAILED: control %s: status 0x%08lx", what, (unsigned long)status);
-		wm_last_status = status;
 		return FALSE;
 	}
 	return TRUE;
-}
-
-static ULONG64 param(ULONG which)
-{
-	struct ruxnpvg_get_param p;
-
-	memset(&p, 0, sizeof(p));
-	p.param = which;
-	if (!wm_control("get_param", RUXNPVG_IOCTL_GET_PARAM, &p, sizeof(p), &p, sizeof(p)))
-		return 0;
-	return p.value;
 }
 
 static void log_line(const char *line)
@@ -395,160 +267,20 @@ static void log_line(const char *line)
 	pvg_log("%s", line);
 }
 
-// The task is this process's, through a kernel device on ruxnwddm's
-// adapter (pvg_kmt.c).
+// This process's kernel device on ruxnwddm's adapter (pvg_kmt.c) and its
+// Kosmodrom context on it, made at the first call. Without the context
+// there is no device.
 bool wm_open_device(void)
 {
-	static bool opened;
-	char async_env[16];
-	bool allow_async = true;
+	static bool opened, connected;
 
 	if (opened)
-		return !pvg_kmt_kosm_only() || wm_kosm_on;
+		return connected;
 	if (!pvg_kmt_open(log_line))
 		return false;
 	opened = true;
-	wm_kosm_try_open();
-	// This adapter only has Kosmodrom. Its shell and DWM use the same path
-	// as other processes, and no PVG placement scratch or limits are needed.
-	if (pvg_kmt_kosm_only())
-		return wm_kosm_on;
-	if (GetEnvironmentVariableA("RUXN_ASYNC_SUBMIT", async_env, sizeof(async_env)) &&
-	    !strcmp(async_env, "0"))
-		allow_async = false;
-	max_objects = param(RUXNPVG_PARAM_MAX_OBJECTS);
-	max_resources = param(RUXNPVG_PARAM_MAX_RESOURCES);
-	max_buffers = param(RUXNPVG_PARAM_MAX_BUFFERS);
-	wm_task_bytes = param(RUXNPVG_PARAM_TASK_BYTES);
-	wm_own_ring = allow_async && param(RUXNPVG_PARAM_OWN_RING) != 0;
-	pvg_log("ruxnwddm: interface version %llu, protocol %llu, own_ring %d, task %llu MiB",
-		param(RUXNPVG_PARAM_UAPI_VERSION), param(RUXNPVG_PARAM_PROTOCOL_VERSION),
-		(int)wm_own_ring, wm_task_bytes >> 20);
-	pvg_log("ruxnwddm: at most %llu objects, %llu resources and %llu command buffers a submit", max_objects,
-		max_resources, max_buffers);
-	wm_place_prepare();
-	return true;
-}
-
-
-// An object in the task, as pvgtri makes them: the driver writes the
-// description's head from the buffer object, offset and size, and the
-// tail follows.
-bool create_object(uint32_t number, ULONG kind, const struct memory *m, ULONG flags, const void *tail,
-			  ULONG tail_size)
-{
-	UCHAR in[sizeof(struct ruxnpvg_object_create) + PVG_WIRE_MOST_DESCRIPTION];
-	struct ruxnpvg_object_create *create = (void *)in;
-
-	if (tail_size > PVG_WIRE_MOST_DESCRIPTION)
-		return false;
-	memset(create, 0, sizeof(*create));
-	create->id = number;
-	create->kind = kind;
-	create->flags = flags;
-	if (m) {
-		create->handle = m->chunk->handle;
-		create->offset = m->offset;
-		create->size = m->length;
-	}
-	create->data_size = tail_size;
-	if (tail_size)
-		memcpy(in + sizeof(*create), tail, tail_size);
-	if (!wm_control("object_create", RUXNPVG_IOCTL_OBJECT_CREATE, in, sizeof(*create) + tail_size, NULL, 0)) {
-		pvg_log("FAILED: that was object %u of kind %lu", number, kind);
-		return false;
-	}
-	wm_census_made(number, kind, tail, tail_size);
-	return true;
-}
-
-// An object that names no memory: a texture over a surface (kind 11), whose
-// handle is the surface's as the driver's OBJECT_CREATE takes it, or a view
-// of one (kind 8), with no handle.
-bool wm_create_bare_object(uint32_t number, ULONG kind, ULONG handle, const void *tail, ULONG tail_size)
-{
-	UCHAR in[sizeof(struct ruxnpvg_object_create) + PVG_WIRE_MOST_DESCRIPTION];
-	struct ruxnpvg_object_create *create = (void *)in;
-
-	if (tail_size > PVG_WIRE_MOST_DESCRIPTION)
-		return false;
-	memset(create, 0, sizeof(*create));
-	create->id = number;
-	create->kind = kind;
-	create->handle = handle;
-	create->data_size = tail_size;
-	memcpy(in + sizeof(*create), tail, tail_size);
-	if (!wm_control("object_create", RUXNPVG_IOCTL_OBJECT_CREATE, in, sizeof(*create) + tail_size, NULL, 0)) {
-		pvg_log("FAILED: that was object %u of kind %lu over nothing of its own", number, kind);
-		return false;
-	}
-	wm_census_made(number, kind, tail, tail_size);
-	return true;
-}
-
-// Every 2,000 submits, how much of the process is alive: its task's object
-// numbers in use, winemetal's handles, the handles that went, its memory
-// (runs rn75, rn76: Edge's GPU process gave nothing back and faulted the
-// GPU with 1,014 of 1,024 numbers taken). It shows whether a process's
-// objects stay flat.
-void wm_say_live_now_and_then(void)
-{
-	static unsigned submits;
-
-	if (++submits % 2000)
-		return;
-	pvg_log("alive after %u submits: %u task object numbers, %u handles in use, %llu handles gone, "
-		"%llu bytes of chunks", submits, next_number - 1 - free_number_count,
-		object_count - 1 - wm_free_handle_count(), (unsigned long long)objects_destroyed,
-		(unsigned long long)wm_allocated_bytes());
-	wm_memory_say_live();
-	wm_residency_say();
-	wm_passprof_say();
-	say_noted();
-}
-
-// Object numbers given back by destroyed objects, used again first.
-uint32_t free_numbers[TASK_NUMBERS_KEPT];
-unsigned free_number_count;
-
-uint32_t wm_numbers_taken(void)
-{
-	return next_number - 1;
-}
-
-uint32_t wm_take_number(void)
-{
-	uint32_t number;
-	bool retried = false;
-
-retry:
-	if (free_number_count) {
-		number = free_numbers[--free_number_count];
-		wm_broken_clear(number);
-		return number;
-	}
-	if (max_objects && next_number >= max_objects) {
-		if (!retried && !wm_on_retire_thread() &&
-		    (wm_in_flight_active() || wm_has_deferred_destroys())) {
-			wm_drain_in_flight();
-			retried = true;
-			goto retry;
-		}
-		{
-			char census[400];
-
-			wm_census(census, sizeof(census));
-			pvg_log("FAILED: out of object numbers (%llu): %s", max_objects, census);
-		}
-		return 0;
-	}
-	// How near the task's table is to full, said when it passes these
-	// marks (runs rn75, rn76: Edge's GPU process faulted the GPU with its
-	// numbers at about 1,014 of 1,024 and none given back).
-	if (max_objects && (next_number == max_objects / 2 || next_number == max_objects - max_objects / 8 ||
-			    next_number == max_objects - 24 || next_number == max_objects - 4))
-		pvg_log("object numbers: %u taken, %u given back and free", next_number, free_number_count);
-	return next_number++;
+	connected = wm_kosm_try_open();
+	return connected;
 }
 
 // ---------------------------------------------------------------------
@@ -574,18 +306,14 @@ uint64_t MTLDevice_recommendedMaxWorkingSetSize(obj_handle_t dev)
 {
 	CALLED();
 	(void)dev;
-	if (wm_kosm_on)
-		return wm_kosm_working_set();
-	return wm_task_bytes ? wm_task_bytes : (4ull << 30);
+	return wm_kosm_working_set();
 }
 
 uint64_t MTLDevice_currentAllocatedSize(obj_handle_t dev)
 {
 	CALLED();
 	(void)dev;
-	if (wm_kosm_on)
-		return wm_kosm_allocated_bytes();
-	return wm_allocated_bytes();
+	return wm_kosm_allocated_bytes();
 }
 
 obj_handle_t MTLDevice_name(obj_handle_t dev)

@@ -8,7 +8,7 @@ Files: usr/src/pvg-*/driver/*
 Copyright: 2026 Guesthouse contributors
 License: GPL-2.0-only
 
-Files: usr/src/pvg-*/driver/ruxnpvg_proto.h usr/src/pvg-*/uapi/*
+Files: usr/src/pvg-*/driver/kosm_protocol.h usr/src/pvg-*/uapi/*
 Copyright: 2026 Guesthouse contributors
 License: MIT
 

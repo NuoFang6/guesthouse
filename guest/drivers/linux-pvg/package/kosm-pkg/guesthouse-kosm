@@ -12,7 +12,7 @@
 # the same.
 #
 # Up is what the pvg driver's sysfs file kosm says: "up", not "off" (no
-# Kosmodrom on this device, or the module's kosm=0) and not "gone" (the
+# Kosmodrom on this device) and not "gone" (the
 # Mac's graphics process has gone since the boot).
 #
 # An x86-64 program under FEX that draws through FEX's Vulkan thunk does so

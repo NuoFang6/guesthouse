@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //
-// The framebuffer the desktop is copied into for milestone 1, and nothing
-// else: the early framebuffer that the firmware's pvgfb set up in reserved
-// guest memory and that the device shows on its own, about ten times a
-// second. Windows' basic display driver writes the same pages today.
+// The firmware's framebuffer, in reserved guest memory, which the device
+// shows on its own until the driver takes the display and again at a
+// bugcheck: it is mapped here for the bugcheck screen (present.c), and its
+// size is the mode offered until the display names its own.
 //
-// Two ways to find it. Windows may hand it over (the POST display) when
-// this driver takes the device; failing that, the early framebuffer's
-// bank names its first page and its mode. Either way the device is told
-// nothing: it keeps showing those pages as it did since boot.
-//
-// This is the stepping stone the design allows: the display-only model
-// gives the driver a picture in system memory, so every present is a CPU
-// copy. Milestone 2 replaces it.
+// The device's framebuffer bank on BAR 4 (adapter.c) names its first page
+// and its mode. Windows may hand a framebuffer over as well (the POST
+// display), but in a guest with several adapters that one may be another
+// adapter's, so only the bank is believed.
 
 #include "ruxnwddm.h"
 
@@ -40,15 +36,7 @@ static void choose(RUXNWDDM_ADAPTER *a)
 {
 	RUXNWDDM_SCANOUT *s = &a->scanout;
 
-	// The Kosm bank identifies the framebuffer exported by this function.
-	// POST may describe another display in a multi-adapter guest.
-	if (!a->kosm_only && post_usable(a)) {
-		s->kind = RUXNWDDM_SCANOUT_POST;
-		s->phys = a->post.PhysicAddress;
-		s->width = a->post.Width;
-		s->height = a->post.Height;
-		s->pitch = a->post.Pitch;
-	} else if (efb_usable(a)) {
+	if (efb_usable(a)) {
 		s->kind = RUXNWDDM_SCANOUT_EFB;
 		s->phys.QuadPart = (LONGLONG)a->efb_page << RUXNWDDM_PAGE_SHIFT;
 		s->width = EFB_WIDTH(a->efb_mode);
@@ -58,7 +46,7 @@ static void choose(RUXNWDDM_ADAPTER *a)
 		s->kind = RUXNWDDM_SCANOUT_NONE;
 		return;
 	}
-	// pvgfb's pixels are blue, green, red and a spare byte in memory,
+	// The firmware's pixels are blue, green, red and a spare byte in memory,
 	// which is what Windows calls X8R8G8B8.
 	s->format = D3DDDIFMT_X8R8G8B8;
 	s->bytes = ROUND_TO_PAGES((SIZE_T)s->pitch * s->height);

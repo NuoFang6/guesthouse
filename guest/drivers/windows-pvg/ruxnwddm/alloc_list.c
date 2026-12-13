@@ -41,7 +41,7 @@ void ruxnwddm_alloc_unlisted(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 	al->link.Flink = al->link.Blink = NULL;
 }
 
-// The surface's holder count is read without the mapper's lock: a number
+// The surface's holder count is read without the surfaces' lock: a number
 // for a person to read, which may be a moment old. The surface itself
 // cannot go while the allocation is listed, as the allocation holds it.
 void ruxnwddm_alloc_list_fill(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_allocations *out)

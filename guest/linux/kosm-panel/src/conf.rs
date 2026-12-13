@@ -37,7 +37,7 @@ impl Route {
         }
     }
 
-    /// route.c's `route_of`: the device's own way is gone, so `pvg` means `kosm`.
+    /// route.c's `route_of`: `pvg` is an older file's word for `kosm`.
     fn of(word: &str) -> Option<Route> {
         match word {
             "kosm" | "pvg" => Some(Route::Kosm),

@@ -60,7 +60,8 @@ struct stage_entry {
 	uint64_t ring_pos;
 };
 
-bool wm_kosm_on;
+// Whether this process has its context: set once, by wm_kosm_try_open.
+static bool connected;
 
 static const struct kosm_device_page *dp;
 static struct kosm_ctx_header *hdr;
@@ -143,7 +144,7 @@ uint32_t wm_kosm_cs_table(void) { return cs_table_id; }
 uint32_t wm_kosm_os_table(void) { return os_table_id; }
 uint32_t wm_kosm_ms_table(void) { return ms_table_id; }
 uint32_t wm_kosm_resolve_fence(void) { return resolve_fence_id; }
-const struct kosm_device_page *wm_kosm_device_page(void) { return dp; }
+const struct kosm_device_page *wm_kosm_device_page(void) { return connected ? dp : NULL; }
 uint32_t wm_kosm_version(void) { return kosm_version; }
 
 uint32_t wm_kosm_next_serial(void)
@@ -934,10 +935,8 @@ bool wm_kosm_try_open(void)
 	struct ruxnwddm_escape_kosm_open esc = {0};
 	LONG st = 0;
 
-	if (wm_kosm_on)
+	if (connected)
 		return true;
-	if (!pvg_kmt_kosm_only() && (wm_kosm_env_is("RUXN_KOSM", '0') || wm_kosm_process_skipped()))
-		return false;
 	esc.version = KOSM_VERSION;
 	esc.queues = 1;
 #ifdef _WIN64
@@ -990,7 +989,7 @@ bool wm_kosm_try_open(void)
 		}
 	}
 	wm_kosm_publish();
-	wm_kosm_on = true;
+	connected = true;
 	pvg_log("kosm: connected protocol %u.%u, ctx %u, device '%s', doorbell %s",
 		esc.version >> 16, esc.version & 0xffffu, esc.ctx_index,
 		dp->caps.name, doorbell ? "bar4" : "escape");

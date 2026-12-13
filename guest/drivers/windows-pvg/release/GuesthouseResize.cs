@@ -87,8 +87,7 @@ public static class GhDispCfg {
 
     static bool IsOurs(uint low, int high) {
         string path = AdapterPath(low, high);
-        return path.IndexOf(@"PCI#VEN_106B&DEV_EEEE", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            path.IndexOf(@"PCI#VEN_1AF4&DEV_10F1", StringComparison.OrdinalIgnoreCase) >= 0;
+        return path.IndexOf(@"PCI#VEN_1AF4&DEV_10F1", StringComparison.OrdinalIgnoreCase) >= 0;
     }
 
     static void Check(int result, string operation) {

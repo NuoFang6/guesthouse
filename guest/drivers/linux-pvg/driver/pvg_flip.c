@@ -2,7 +2,7 @@
 /*
  * When a page flip ends: the commit's event, held until the device says it
  * has shown the frame, or left to the vblank timer (pvg_kms.c's flush hands
- * it here). The scanout path calls pvg_kms_frame_kicked() as it tells the
+ * it here). The scanout calls pvg_kms_frame_kicked() as it tells the
  * device of a frame and pvg_kms_frame_shown() when the device says so.
  * Adaptive sync, where the compositor asks for it, is here too.
  */
@@ -24,18 +24,18 @@
 #include "pvg.h"
 
 /*
- * What ends a page flip where the device reports its frames. The device has
- * no vblank: it shows a frame when it is told of one and says so at once.
- * Taken alone that word lets user space flip as fast as the device answers,
- * so the default holds the flip's event until the vblank timer's next tick,
- * which is the pace a program that flips in a loop expects. The frame counts
- * as taken at the first tick after the device was told of it, as a display
- * latches a commit at the next vblank: a word that comes after that tick
- * ends the flip at once, stamped with it, instead of waiting a whole period
- * more. A compositor commits a moment before the tick it aims at, and the
- * word takes about half a millisecond, so at 240 Hz a third of the flips
- * would otherwise slip a tick. With adaptive sync on (vrr below) none of
- * this applies: there is no tick a late word could belong to.
+ * What ends a page flip. The device has no vblank: it shows a frame when it
+ * is told of one and says so at once. Taken alone that word lets user space
+ * flip as fast as the device answers, so the default holds the flip's event
+ * until the vblank timer's next tick, which is the pace a program that flips
+ * in a loop expects. The frame counts as taken at the first tick after the
+ * device was told of it, as a display latches a commit at the next vblank: a
+ * word that comes after that tick ends the flip at once, stamped with it,
+ * instead of waiting a whole period more. A compositor commits a moment
+ * before the tick it aims at, and the word takes about half a millisecond,
+ * so at 240 Hz a third of the flips would otherwise slip a tick. With
+ * adaptive sync on (vrr below) none of this applies: there is no tick a late
+ * word could belong to.
  */
 enum {
 	PVG_FLIP_TIMER,		/* the vblank timer, as if the device said nothing */
@@ -104,7 +104,7 @@ MODULE_PARM_DESC(vrr_floor,
 
 static bool pvg_vrr_now(struct pvg_device *pvg, const struct drm_crtc_state *crtc_state)
 {
-	return vrr && pvg->scanout.ops->reports_frames && crtc_state->vrr_enabled;
+	return vrr && crtc_state->vrr_enabled;
 }
 
 /*
@@ -203,7 +203,7 @@ static void pvg_vrr_shown(struct pvg_device *pvg)
 }
 
 /*
- * Called by the scanout path right before it tells the device of a frame,
+ * Called by the scanout right before it tells the device of a frame,
  * after it has cleared away what the device said of earlier frames.
  */
 void pvg_kms_frame_kicked(struct pvg_device *pvg)
@@ -237,7 +237,7 @@ void pvg_kms_frame_kicked(struct pvg_device *pvg)
 }
 
 /* Called when the device has said that it has shown a frame. */
-void pvg_kms_frame_shown(struct pvg_device *pvg, bool from_irq)
+void pvg_kms_frame_shown(struct pvg_device *pvg)
 {
 	unsigned long flags;
 
@@ -245,10 +245,7 @@ void pvg_kms_frame_shown(struct pvg_device *pvg, bool from_irq)
 	if (pvg->flip_event && pvg->flip_kicked) {
 		bool hold = flip == PVG_FLIP_SHOWN_PACED;
 
-		if (from_irq)
-			pvg->flips.by_irq++;
-		else
-			pvg->flips.by_look++;
+		pvg->flips.by_irq++;
 		if (pvg->flip_vrr && vrr_floor) {
 			pvg_vrr_shown(pvg);
 			spin_unlock_irqrestore(&pvg->drm.event_lock, flags);
@@ -301,14 +298,13 @@ static void pvg_flip_timeout(struct timer_list *timer)
 
 /*
  * Takes the commit's event to end with the device's word for its frame,
- * where the device reports its frames and flip or adaptive sync asks for
- * that word. An event left in the state goes to the vblank timer.
+ * where flip or adaptive sync asks for that word. An event left in the state goes to the vblank timer.
  */
 void pvg_flip_take(struct pvg_device *pvg, struct drm_crtc_state *state)
 {
 	bool vrr_now = pvg_vrr_now(pvg, state);
 
-	if (!pvg->scanout.ops->reports_frames || (flip == PVG_FLIP_TIMER && !vrr_now))
+	if (flip == PVG_FLIP_TIMER && !vrr_now)
 		return;
 	spin_lock_irq(&pvg->drm.event_lock);
 	if (state->event && !pvg->flip_event && !drm_crtc_vblank_get(&pvg->crtc)) {
@@ -337,8 +333,7 @@ void pvg_flip_cancel(struct pvg_device *pvg)
  */
 bool pvg_flip_commit_waits(struct pvg_device *pvg, const struct drm_crtc_state *state)
 {
-	return pvg->scanout.ops->reports_frames &&
-	       (flip == PVG_FLIP_SHOWN || pvg_vrr_now(pvg, state));
+	return flip == PVG_FLIP_SHOWN || pvg_vrr_now(pvg, state);
 }
 
 /* With vrr on, the connector says it can do adaptive sync. Before the device is registered. */
@@ -346,7 +341,7 @@ int pvg_flip_offer_vrr(struct pvg_device *pvg)
 {
 	int ret;
 
-	if (!vrr || !pvg->scanout.ops->reports_frames)
+	if (!vrr)
 		return 0;
 	ret = drm_connector_attach_vrr_capable_property(&pvg->connector);
 	if (ret)
