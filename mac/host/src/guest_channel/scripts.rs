@@ -177,13 +177,11 @@ function Write-AgentLog([string]$msg) {
 function Get-RuxnDriverVersion {
     try {
         $vc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object {
-            $_.PNPDeviceID -like 'PCI\VEN_106B&DEV_EEEE*' -or
-                $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_10F1*'
+            $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_10F1*'
         } | Select-Object -First 1
         if ($vc -and $vc.DriverVersion) { return [string]$vc.DriverVersion }
         $device = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
-            $_.InstanceId -like 'PCI\VEN_106B&DEV_EEEE*' -or
-                $_.InstanceId -like 'PCI\VEN_1AF4&DEV_10F1*'
+            $_.InstanceId -like 'PCI\VEN_1AF4&DEV_10F1*'
         } | Select-Object -First 1
         if ($device) {
             $version = Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue

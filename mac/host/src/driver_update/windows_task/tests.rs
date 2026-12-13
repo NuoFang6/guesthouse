@@ -71,7 +71,8 @@ fn the_drivers_entry_checks_the_store_and_the_running_version_before_it_says_ok(
     );
     assert!(script.contains("-Filter 'ruxnwddm-full.inf_*'"));
     assert!(script.contains("DriverVer"));
-    assert!(script.contains("VEN_106B&DEV_EEEE"));
+    assert!(script.contains("VEN_1AF4&DEV_10F1"));
+    assert!(!script.contains("VEN_106B"));
     assert!(script.contains(&format!("$problem -eq {NEEDS_RESTART_PROBLEM}")));
     assert!(script.contains(&format!("$code -ne {RESTART_PENDING_EXIT}")));
     let ok = script.find(r#""$Result ok $Want""#).unwrap();

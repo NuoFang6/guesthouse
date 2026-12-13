@@ -41,8 +41,8 @@ const TASK_LIMIT_MINUTES: u32 = 30;
 /// task from the stick and runs it once, so the driver waiting there goes in at once.
 pub const ONE_TIME_COMMAND: &str = r#"powershell -ExecutionPolicy Bypass -File "$((Get-Volume -FileSystemLabel RUXN).DriveLetter):\guesthouse-start.ps1" -Register"#;
 
-/// PCI identifiers of the hybrid and standalone display devices (PowerShell regex).
-const DISPLAY_IDS: &str = r"^PCI\\(?:VEN_106B&DEV_EEEE|VEN_1AF4&DEV_10F1)(?:&|\\)";
+/// PCI identifier of Kosmodrom's display device (PowerShell regex).
+const DISPLAY_IDS: &str = r"^PCI\\VEN_1AF4&DEV_10F1(?:&|\\)";
 
 /// Windows' error for a device that runs its old driver until a restart (`CM_PROB_NEED_RESTART`),
 /// and `pnputil`'s exit code that says the same (`ERROR_SUCCESS_REBOOT_REQUIRED`).

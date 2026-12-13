@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Wraps a UEFI driver in a PCI expansion ROM for the PV graphics device.
 
-Usage: mkrom.py IN.efi OUT.rom
+Usage: mkrom.py IN.efi OUT.rom [VENDOR:DEVICE]
+
+The device is Kosmodrom's, 1af4:10f1, unless VENDOR:DEVICE names another.
 
 The ROM holds one image: a PCI expansion ROM header with the EFI fields, a
 PCI data structure (PCIR, revision 3) naming the device, and the driver
@@ -14,8 +16,8 @@ chapter on PCI option ROMs.
 import struct
 import sys
 
-VENDOR_ID = 0x106B
-DEVICE_ID = 0xEEEE
+VENDOR_ID = 0x1AF4
+DEVICE_ID = 0x10F1
 CLASS_CODE = 0x038000  # display controller, other
 
 ROM_SIGNATURE = 0xAA55

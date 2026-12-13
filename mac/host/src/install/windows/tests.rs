@@ -119,8 +119,8 @@ fn the_second_start_saves_our_display_alone_and_reports_ready() {
     assert!(!text.contains("first start ok"));
     let first = first_start_script();
     assert!(first.contains("SetDisplayConfig"));
-    assert!(first.contains("VEN_106B&DEV_EEEE"));
     assert!(first.contains("VEN_1AF4&DEV_10F1"));
+    assert!(!first.contains("VEN_106B"));
     assert!(first.contains("SDC_SAVE_TO_DATABASE"));
     assert!(first.contains(STATUS_FILE));
     let success = first.find(marker::FIRST_START).unwrap();
