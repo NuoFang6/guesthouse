@@ -4,6 +4,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <Security/Security.h>
+#include <stdlib.h>
+#include <string.h>
 
 static NSString *const kAgentMachService = @"com.ruxn.guesthouse.agent";
 
@@ -114,7 +116,8 @@ void gh_screen_xpc_send(void *raw, const char *line) {
 
 void gh_screen_xpc_fetch_sync_event(void *raw, const char *service, gh_screen_xpc_event_cb cb, void *ctx) {
     if (!cb) return;
-    if (!raw || !service) {
+    const char *disabled = getenv("GUESTHOUSE_NO_FRAME_SYNC_BROKER");
+    if (!raw || !service || (disabled && strcmp(disabled, "1") == 0)) {
         cb(ctx, NULL);
         return;
     }
