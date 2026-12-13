@@ -19,7 +19,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
     let ram_gb = (m.memory_mb / 1024).max(1);
     let max_ram_gb = (host_mem_mb / 1024).saturating_sub(2).max(2);
 
-    area.processor = Some(CardVm {
+    let mut processor = CardVm {
         title: "Processor & Memory".into(),
         note: if off { String::new() } else { "Shut the VM down to change cores or memory.".into() },
         rows: vec![
@@ -42,7 +42,11 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
                 can_more: off && ram_gb < max_ram_gb,
             }),
         ],
-    });
+    };
+    if m.kind == guesthouse_core::launch::LINUX {
+        processor.rows.extend(linux_start_switches(entry));
+    }
+    area.processor = Some(processor);
 
     area.sound = Some(CardVm {
         title: "Sound".into(),
@@ -227,6 +231,41 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
         }));
     }
     area.machine = Some(CardVm { title: "Machine".into(), note: String::new(), rows: machine_rows });
+}
+
+/// A Linux machine's two switches that QEMU is started with (`machine.json`'s `tso` and
+/// `memory_give_back`). The file can be written while the machine runs, as the agent reads it only
+/// when it starts one, so the rows say the change waits for the next start; not while the agent
+/// installs, as its steps write the same file.
+fn linux_start_switches(entry: &MachineEntry) -> [DevicesRow; 2] {
+    let m = &entry.machine;
+    let can_edit = !entry.is_installing();
+    let when = |text: &str| {
+        if entry.is_busy() { format!("{text}. Takes effect at the next start.") } else { text.to_string() }
+    };
+    [
+        switch_row(
+            DevicesSwitch::Tso,
+            "x86 Memory Ordering (TSO)",
+            &when("x86 programs under FEX run faster"),
+            "The Mac runs this machine's processors in x86's order of memory accesses (total store \
+             order) and tells the guest so when it starts. Guesthouse's Linux driver package then turns \
+             off the ordering FEX adds to every x86 program, which costs it time. Arm programs run as \
+             before. A QEMU without the option starts the machine without it.",
+            m.tso,
+            can_edit,
+        ),
+        switch_row(
+            DevicesSwitch::MemoryGiveBack,
+            "Give Free Memory Back",
+            &when("Memory the guest does not use goes back to the Mac"),
+            "The machine gets a memory balloon with free page reporting: Linux reports the memory it \
+             has free and the Mac takes it back, so the machine holds less of the Mac's memory than its \
+             size. When the guest needs memory again it takes it back first, up to its size.",
+            m.memory_give_back,
+            can_edit,
+        ),
+    ]
 }
 
 fn switch_row(

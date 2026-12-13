@@ -143,6 +143,10 @@ pub enum DevicesSwitch {
     Tpm,
     /// Secure Boot UEFI firmware.
     SecureBoot,
+    /// Mac: a Linux machine's processors in x86's memory ordering (TSO), for x86 programs under FEX.
+    Tso,
+    /// Mac: a Linux machine gives the memory its guest has free back to the Mac.
+    MemoryGiveBack,
 }
 
 /// The Devices area's rows of chips.

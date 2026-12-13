@@ -5,7 +5,7 @@ use std::thread;
 
 use guesthouse_core::protocol::Op;
 use guesthouse_core::usb::UsbDevice;
-use guesthouse_core::{create, lean, scan_exclusions, security, sound, startup, usb};
+use guesthouse_core::{create, lean, scan_exclusions, security, sound, startup, store, usb};
 use guesthouse_ui::areas::devices::{DevicesAction, DevicesStepper, DevicesSwitch};
 
 use crate::app::App;
@@ -60,6 +60,17 @@ pub fn act(app: &mut App, action: DevicesAction) {
             },
             DevicesSwitch::StartWithPc => {
                 match startup::set_start_with_pc(&dir, &id, !entry.machine.start_with_pc) {
+                    Ok(()) => app.reload_machines(),
+                    Err(e) => app.set_toast(e, true),
+                }
+            }
+            DevicesSwitch::Tso | DevicesSwitch::MemoryGiveBack if !entry.is_installing() => {
+                let set = if sw == DevicesSwitch::Tso {
+                    store::set_tso(&dir, &id, !entry.machine.tso)
+                } else {
+                    store::set_memory_give_back(&dir, &id, !entry.machine.memory_give_back)
+                };
+                match set {
                     Ok(()) => app.reload_machines(),
                     Err(e) => app.set_toast(e, true),
                 }

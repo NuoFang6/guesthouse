@@ -463,3 +463,5 @@ fn a_running_guest_shows_host_advice_on_automatic_and_manual_checks() {
     assert_eq!(row.buttons[0].label, "Update Driver Anyway");
     assert!(!row.buttons[0].enabled);
 }
+
+mod windows;

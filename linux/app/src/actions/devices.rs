@@ -216,7 +216,10 @@ fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
             save(app, id, "start without a jail", move |machine| machine.start_without_jail = on);
         }
         DevicesSwitch::AppWindows => apps::switch(app, machine),
-        DevicesSwitch::Tpm | DevicesSwitch::SecureBoot => {}
+        DevicesSwitch::Tpm
+        | DevicesSwitch::SecureBoot
+        | DevicesSwitch::Tso
+        | DevicesSwitch::MemoryGiveBack => {}
     }
 }
 

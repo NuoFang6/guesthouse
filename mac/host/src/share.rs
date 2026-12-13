@@ -273,6 +273,7 @@ mod tests {
             sound: true,
             start_with_pc: false,
             memory_give_back: false,
+            tso: false,
             remote_port: None,
             shared_folder: None,
             shared_folder_read_only: false,

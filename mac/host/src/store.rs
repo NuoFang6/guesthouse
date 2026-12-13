@@ -107,12 +107,13 @@ struct Settings {
     #[serde(default)]
     remote_port: Option<u16>,
     /// A Linux machine's processors in x86's memory ordering (`launch::ACCEL_TSO`), which FEX's
-    /// x86 programs then run without ordering of their own. Off without the key; no window sets
-    /// it yet.
+    /// x86 programs then run without ordering of their own. Off without the key; the app's
+    /// Processor & Memory card sets it (`set_tso`).
     #[serde(default)]
     tso: bool,
     /// A Linux machine gives the memory its guest has free back to the Mac
-    /// (`launch::BALLOON_DEVICE`). Off without the key; no window sets it yet.
+    /// (`launch::BALLOON_DEVICE`). Off without the key; the app's Processor & Memory card sets it
+    /// (`set_memory_give_back`).
     #[serde(default)]
     memory_give_back: bool,
     /// Host folder shared with this machine, or absent for none.
@@ -184,6 +185,8 @@ pub struct Machine {
     /// Whether a Linux machine gives its guest's free memory back to the Mac (`memory_give_back`):
     /// its start then needs less memory free than its whole size.
     pub memory_give_back: bool,
+    /// Whether a Linux machine's processors run in x86's memory ordering from its next start (`tso`).
+    pub tso: bool,
     /// The port the screen is shared on, once one has been chosen for this machine.
     pub remote_port: Option<u16>,
     /// Host folder shared with this machine, if set.
@@ -274,6 +277,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         None => (settings.frames, settings.qmp),
     };
     let memory_give_back = settings.kind == crate::launch::LINUX && settings.memory_give_back;
+    let tso = settings.kind == crate::launch::LINUX && settings.tso;
     let shared_folder = settings.shared_folder.filter(|path| !path.is_empty());
     let share_address = if shared_folder.is_some() && settings.kind == crate::launch::WINDOWS {
         crate::share::existing_share_key(folder).map(|key| guesthouse_share_core::share_address(&key))
@@ -318,6 +322,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         sound: settings.sound,
         start_with_pc: settings.start_with_pc,
         memory_give_back,
+        tso,
         remote_port: settings.remote_port,
         shared_folder,
         shared_folder_read_only: settings.shared_folder_read_only,
@@ -360,6 +365,9 @@ pub fn set_allow_mcp(machines: &Path, id: &str, on: bool) -> Result<(), String> 
         Ok(())
     })
 }
+
+mod linux_switches;
+pub use linux_switches::{set_memory_give_back, set_tso};
 
 /// Updates machine `id`'s shared folder and read-only flag in `machine.json`. On Windows machines,
 /// ensures `share.key` exists so the in-guest WebDAV address is known immediately.
@@ -885,6 +893,44 @@ mod tests {
         assert_eq!(both("off"), (false, false));
         assert_eq!(both("none"), (false, false));
         assert_eq!(both("win"), (false, false));
+    }
+
+    #[test]
+    fn the_two_linux_switches_are_written_read_back_and_refused_for_windows() {
+        let store = scratch();
+        let machines = store.join("Machines");
+        for (id, kind) in [("lin", "linux"), ("win", "windows")] {
+            add_machine(
+                &machines,
+                id,
+                &format!(
+                    r#"{{"name": "{id}", "kind": "{kind}", "cores": 1, "memory_mb": 1, "disk": "d",
+                        "firmware_code": "c", "firmware_vars": "v", "sound": false}}"#
+                ),
+            );
+        }
+        let both = |id: &str| {
+            let machine = find(&machines, id).unwrap();
+            let launch = machine.launch.unwrap();
+            ((machine.tso, launch.tso), (machine.memory_give_back, launch.memory_give_back))
+        };
+        assert_eq!(both("lin"), ((false, false), (false, false)), "off without the keys");
+        set_tso(&machines, "lin", true).unwrap();
+        assert_eq!(both("lin"), ((true, true), (false, false)));
+        set_memory_give_back(&machines, "lin", true).unwrap();
+        assert_eq!(both("lin"), ((true, true), (true, true)));
+        set_tso(&machines, "lin", false).unwrap();
+        assert_eq!(both("lin"), ((false, false), (true, true)));
+        let file: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(machines.join("lin").join(MACHINE_FILE)).unwrap())
+                .unwrap();
+        assert_eq!((file["tso"].as_bool(), file["memory_give_back"].as_bool()), (Some(false), Some(true)));
+        assert_eq!(file["sound"], false, "every other setting stays");
+        assert!(set_tso(&machines, "win", true).unwrap_err().contains("Linux"));
+        assert!(set_memory_give_back(&machines, "win", true).is_err());
+        let win = fs::read_to_string(machines.join("win").join(MACHINE_FILE)).unwrap();
+        assert!(!win.contains("tso") && !win.contains("memory_give_back"), "nothing written for Windows");
+        assert!(set_tso(&machines, "nobody", true).is_err());
     }
 
     #[test]
