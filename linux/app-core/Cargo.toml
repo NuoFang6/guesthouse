@@ -108,6 +108,8 @@ guesthouse-sensors.workspace = true
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 # Reading C headers for the tables a guest's modules are built with.
 regex = "1"
+# Match a requested Windows Server image to its own WIM metadata.
+quick-xml = { version = "0.41", features = ["serialize"] }
 # Machine files, task files and QMP are all JSON.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

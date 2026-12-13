@@ -155,6 +155,9 @@ pub struct Machine {
     /// Windows hasn't finished installing here.
     #[serde(default)]
     pub installing: bool,
+    /// The image requested by --windows-server-index. Cleared when the install finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_server: Option<crate::iso::WindowsServerImage>,
     /// A privacy choice, so it's the user's to turn on.
     #[serde(default)]
     pub clipboard: bool,
@@ -376,6 +379,7 @@ impl Machine {
             kind: Kind::Windows,
             iso: String::new(),
             installing: false,
+            windows_server: None,
             clipboard: false,
             share: String::new(),
             share_read_only: false,
@@ -651,6 +655,9 @@ impl Machine {
             found.push("The machine needs a name.".to_owned());
         }
         found.extend(account::name_problem(self.kind, &self.user));
+        if self.windows_server.is_some() && (self.kind != Kind::Windows || !self.installing) {
+            found.push("A Windows Server image is only for a pending Windows install.".to_owned());
+        }
         // Windows has its limits, and the daemon needs its share. A plain machine only needs to boot.
         let (least_cores, least_ram) =
             if self.kind == Kind::Windows { (MIN_CORES, MIN_RAM_GIB) } else { (1, 1) };
@@ -891,8 +898,19 @@ pub fn sorted_names(folder: &Path) -> Vec<String> {
 }
 
 /// Fields a machine has from how it's made, which settings chosen before it's made don't replace.
-const MADE_FIELDS: [&str; 10] =
-    ["name", "disk", "vars", "iso", "installing", "kind", "opencore", "android_data", "disk_folder", "user"];
+const MADE_FIELDS: [&str; 11] = [
+    "name",
+    "disk",
+    "vars",
+    "iso",
+    "installing",
+    "windows_server",
+    "kind",
+    "opencore",
+    "android_data",
+    "disk_folder",
+    "user",
+];
 
 /// What changed between two versions of a machine's settings, field by field: a new value, or `None` for
 /// a field gone back to its default, which the file leaves out. Fields a machine gets from how it's made

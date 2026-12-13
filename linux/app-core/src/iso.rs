@@ -4,8 +4,10 @@
 use crate::failure::{Failure, Result};
 use crate::machine::Kind;
 use crate::vm_args::on_path;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
+use std::num::NonZeroU32;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -88,23 +90,24 @@ impl Iso {
     }
 }
 
-fn wim_images(path: &str, entry: &str) -> Vec<(String, String, u32, String)> {
+fn wim_metadata(path: &str, entry: &str) -> Option<String> {
     let child = Command::new("7z")
-        .args(["x", "-so", path, entry])
+        .args(["x", "-so", "-spd", "--", path, entry])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn();
-    let Ok(mut child) = child else { return Vec::new() };
+    let mut child = child.ok()?;
     let found = child.stdout.take().and_then(|mut stream| wim_xml(&mut stream));
     let _ = child.kill();
     let _ = child.wait();
-    found.as_deref().map(images_in).unwrap_or_default()
+    found
 }
 
 /// 7z's listing of a disc, held to a time limit as a damaged file can take for ever.
 fn list_disc(path: &str) -> Result<String> {
     let child = Command::new("7z")
-        .args(["l", "-slt", path])
+        .args(["l", "-slt", "--", path])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -169,7 +172,7 @@ fn read_disc(path: &str, look: Look) -> Result<Iso> {
     if look == Look::Names {
         return Ok(Iso::plain_windows("Windows"));
     }
-    let images = wim_images(path, entry);
+    let images = wim_metadata(path, entry).as_deref().map(images_in).unwrap_or_default();
     // The best edition the disc has, not the first image on it: a disc that carries Home and Pro
     // installs Pro, as it did when Pro was the only one looked for. The answer file names the image
     // by its own name, which is what Setup's /IMAGE/NAME matches. The display name can be in the
@@ -186,6 +189,120 @@ fn read_disc(path: &str, look: Look) -> Result<Iso> {
     Ok(Iso::plain_windows("Windows, but not 64-bit Windows 11 Pro or IoT Enterprise LTSC"))
 }
 
+/// Kept with the pending install so a later task can check the same index and edition again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsServerImage {
+    pub index: NonZeroU32,
+    pub edition: String,
+}
+
+impl WindowsServerImage {
+    /// A retry must still point at the edition picked when the machine was made.
+    pub(crate) fn check_disc(&self, path: &str) -> Result<()> {
+        if read_windows_server(path, self.index)? != *self {
+            return Err(Failure::new("The selected Windows Server edition has changed since creation."));
+        }
+        Ok(())
+    }
+}
+
+/// The same positive decimal number on the command line, in the WIM and in the answer file.
+pub fn server_index(value: &str) -> Option<NonZeroU32> {
+    let index = value.parse::<NonZeroU32>().ok()?;
+    (value == index.to_string()).then_some(index)
+}
+
+/// Only an explicit request for Server takes this path. Setup chooses its own install file when
+/// given an index, so refuse media on which that file would be ambiguous.
+pub fn read_windows_server(path: &str, index: NonZeroU32) -> Result<WindowsServerImage> {
+    let listing = list_disc(path)?;
+    // The header's Path is the ISO itself, not a member of the disc.
+    let (_, members) = listing
+        .split_once("\n----------\n")
+        .ok_or_else(|| Failure::new("Could not list the Windows Server install disc."))?;
+    let mut entries = members.lines().filter_map(|line| line.strip_prefix("Path = ")).filter(|entry| {
+        entry.eq_ignore_ascii_case("sources/install.wim") || entry.eq_ignore_ascii_case("sources/install.esd")
+    });
+    let Some(entry) = entries.next().filter(|_| entries.next().is_none()) else {
+        return Err(Failure::new("Windows Server needs exactly one sources/install.wim or install.esd."));
+    };
+    let xml = wim_metadata(path, entry)
+        .ok_or_else(|| Failure::new("Could not read the Windows Server install image."))?;
+    server_image(&xml, index)
+}
+
+/// WIM indices are explicit. Neither an image's position nor its localized display name identifies
+/// Desktop Experience. Core has its own installation type even when the edition ID is the same.
+fn server_image(xml: &str, index: NonZeroU32) -> Result<WindowsServerImage> {
+    #[derive(Deserialize)]
+    enum Metadata {
+        #[serde(rename = "WIM")]
+        Wim {
+            #[serde(rename = "IMAGE")]
+            images: Vec<Image>,
+        },
+    }
+    #[derive(Deserialize)]
+    struct Image {
+        #[serde(rename = "@INDEX")]
+        index: String,
+        #[serde(rename = "WINDOWS")]
+        windows: Option<Windows>,
+    }
+    // Other images on a mixed disc may lack these fields. Empty values never qualify below.
+    #[derive(Default, Deserialize)]
+    #[serde(default, rename_all = "UPPERCASE")]
+    struct Windows {
+        arch: String,
+        editionid: String,
+        installationtype: String,
+        version: Version,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(default, rename_all = "UPPERCASE")]
+    struct Version {
+        major: String,
+        minor: String,
+        build: String,
+    }
+
+    let invalid = || Failure::new("Invalid Windows Server WIM metadata or duplicate image index.");
+    if xml.contains("<!DOCTYPE") {
+        return Err(invalid());
+    }
+    let mut reader = quick_xml::de::Deserializer::from_str(xml.trim_start_matches('\u{feff}').trim());
+    let Metadata::Wim { images } = Metadata::deserialize(&mut reader).map_err(|_| invalid())?;
+    if !reader.is_empty() {
+        return Err(invalid());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut selected = None;
+    for image in images {
+        let number = server_index(&image.index).ok_or_else(invalid)?;
+        if !seen.insert(number) {
+            return Err(invalid());
+        }
+        if number == index {
+            selected = image.windows;
+        }
+    }
+    let editions = ["ServerStandard", "ServerDatacenter", "ServerStandardEval", "ServerDatacenterEval"];
+    if let Some(windows) = selected
+        && windows.arch.trim() == WIM_AMD64
+        && windows.version.major.trim() == "10"
+        && windows.version.minor.trim() == "0"
+        && windows.version.build.trim() == "26100"
+        && windows.installationtype.trim().eq_ignore_ascii_case("Server")
+        && let Some(edition) = editions.iter().find(|id| id.eq_ignore_ascii_case(windows.editionid.trim()))
+    {
+        return Ok(WindowsServerImage { index, edition: (*edition).to_owned() });
+    }
+    Err(Failure(format!(
+        "Image {index} must be x64 Windows Server 2025 Standard or Datacenter with Desktop Experience."
+    )))
+}
+
 #[cfg(test)]
 pub mod stand_in {
     use super::*;
@@ -194,7 +311,6 @@ pub mod stand_in {
 
     /// Enough of a WIM for `read_iso`: its header, then the XML block where the header says.
     pub fn wim(names: &[&str], build: u32, architecture: u32) -> Vec<u8> {
-        const XML_AT: usize = 4096;
         let images: String = names
             .iter()
             .enumerate()
@@ -205,7 +321,12 @@ pub mod stand_in {
                 )
             })
             .collect();
-        let xml: Vec<u8> = format!("<WIM>{images}</WIM>").encode_utf16().flat_map(u16::to_le_bytes).collect();
+        wim_with_xml(&format!("<WIM>{images}</WIM>"))
+    }
+
+    pub fn wim_with_xml(xml: &str) -> Vec<u8> {
+        const XML_AT: usize = 4096;
+        let xml: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let mut file = vec![0; XML_AT];
         file[..8].copy_from_slice(WIM_MAGIC);
         file[WIM_XML_ENTRY..WIM_XML_ENTRY + 8].copy_from_slice(&(xml.len() as u64 | 1 << 56).to_le_bytes());
@@ -236,6 +357,68 @@ mod tests {
     use super::stand_in::{make_iso, wim};
     use super::*;
     use crate::testing::Scratch;
+
+    #[test]
+    fn a_server_index_is_a_canonical_positive_wim_index() {
+        for invalid in ["", "0", "00", "04", "+4", "-1", "4 ", " 4", "4294967296"] {
+            assert_eq!(server_index(invalid), None, "{invalid:?}");
+        }
+        assert_eq!(server_index("4294967295"), Some(NonZeroU32::MAX));
+    }
+
+    #[test]
+    fn a_server_retry_checks_the_saved_edition_and_leaves_client_detection_alone() {
+        let scratch = Scratch::new();
+        let xml = r#"<WIM><IMAGE INDEX="1"><NAME>Windows 11 Pro</NAME><WINDOWS><ARCH>9</ARCH>
+            <VERSION><BUILD>26100</BUILD></VERSION></WINDOWS></IMAGE>
+            <IMAGE INDEX="2"><WINDOWS><ARCH>9</ARCH><EDITIONID>ServerStandard</EDITIONID>
+            <INSTALLATIONTYPE>Server</INSTALLATIONTYPE>
+            <VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>26100</BUILD></VERSION>
+            </WINDOWS></IMAGE></WIM>"#;
+        let disc = |name: &str, xml: &str| {
+            let wim = stand_in::wim_with_xml(xml);
+            make_iso(&scratch, name, &[("sources/install.wim", &wim)])
+        };
+        let iso = disc("mixed", xml);
+        assert_eq!(read_iso(&iso).unwrap().edition, "Windows 11 Pro");
+        let image = read_windows_server(&iso, NonZeroU32::new(2).unwrap()).unwrap();
+        let saved = serde_json::to_string(&image).unwrap();
+        let retry: WindowsServerImage = serde_json::from_str(&saved).unwrap();
+        retry.check_disc(&iso).unwrap();
+        let changed = disc("changed", &xml.replace("ServerStandard", "ServerDatacenter"));
+        assert!(retry.check_disc(&changed).is_err());
+        let moved = disc("moved", &xml.replace("INDEX=\"2\"", "INDEX=\"3\""));
+        assert!(retry.check_disc(&moved).is_err());
+        assert_eq!(retry, image);
+    }
+
+    #[test]
+    fn server_uses_the_requested_index_and_only_desktop_experience() {
+        let xml = r#"<WIM><IMAGE INDEX="4"><NAME>Localized</NAME><WINDOWS><ARCH>9</ARCH>
+            <EDITIONID>ServerDatacenterEval</EDITIONID><INSTALLATIONTYPE>Server</INSTALLATIONTYPE>
+            <VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>26100</BUILD></VERSION></WINDOWS></IMAGE>
+            <IMAGE INDEX="1"><WINDOWS><ARCH>9</ARCH><EDITIONID>ServerStandard</EDITIONID>
+            <INSTALLATIONTYPE>Server Core</INSTALLATIONTYPE>
+            <VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>26100</BUILD></VERSION>
+            </WINDOWS></IMAGE></WIM>"#;
+        let index = NonZeroU32::new(4).unwrap();
+        let image = server_image(xml, index).unwrap();
+        assert_eq!((image.index, image.edition.as_str()), (index, "ServerDatacenterEval"));
+        assert!(server_image(xml, NonZeroU32::MIN).is_err());
+        for (from, to) in [
+            ("INDEX=\"4\"", "INDEX=\"2\""),
+            ("INDEX=\"1\"", "INDEX=\"4\""),
+            ("<ARCH>9", "<ARCH>12"),
+            ("26100", "20348"),
+            ("ServerDatacenterEval", "Professional"),
+            ("<EDITIONID>ServerDatacenterEval</EDITIONID>", ""),
+            ("<BUILD>26100</BUILD>", ""),
+            ("<BUILD>26100</BUILD>", "<BUILD>26100</BUILD><BUILD>26100</BUILD>"),
+            ("<INSTALLATIONTYPE>Server<", "<INSTALLATIONTYPE>Client<"),
+        ] {
+            assert!(server_image(&xml.replace(from, to), index).is_err(), "{to}");
+        }
+    }
 
     #[test]
     fn a_windows_11_pro_disc_is_known_from_inside() {

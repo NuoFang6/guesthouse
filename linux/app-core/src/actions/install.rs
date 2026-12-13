@@ -30,6 +30,7 @@ use crate::zones;
 use guesthouse_answers_core::linux_host::windows_guest::{self, PASSWORD_MARK, USER_MARK};
 use serde_json::json;
 use std::fs;
+use std::num::NonZeroU32;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -100,6 +101,34 @@ pub fn answer_file(
     let name = zones::windows_zone(zone);
     let template = guest_script(context, "autounattend.xml")?;
     Ok(windows_guest::fill(&template, &name, user, password, edition))
+}
+
+/// Keep the same partition layout, local administrator, automatic sign-in and SetupComplete script.
+/// Server also wants a password for its built-in Administrator. Give it a separate random password,
+/// never the password used to sign in. Media requiring a product key are outside this experiment.
+fn server_answer(
+    template: &str,
+    zone_name: &str,
+    user: &str,
+    password: &str,
+    index: NonZeroU32,
+) -> Result<String> {
+    const BY_NAME: &str = "<Key>/IMAGE/NAME</Key><Value>@EDITION@</Value>";
+    const BY_INDEX: &str = "<Key>/IMAGE/INDEX</Key><Value>@EDITION@</Value>";
+    const ACCOUNTS: &str = "<UserAccounts>";
+    if [BY_NAME, "/IMAGE/", ACCOUNTS, "@PRODUCT_KEY@"].iter().any(|mark| template.matches(*mark).count() != 1)
+        || template.contains("<ProductKey")
+    {
+        return Err(Failure::new("This answer template cannot select a Windows Server image by index."));
+    }
+    let admin = format!(
+        "{ACCOUNTS}<AdministratorPassword><Value>{}Aa1!</Value>\
+         <PlainText>true</PlainText></AdministratorPassword>",
+        crate::random::random_hex::<16>()
+    );
+    let template = template.replace(BY_NAME, BY_INDEX).replace(ACCOUNTS, &admin);
+    // A numeric selector can never match a Windows 11 edition in the product key table.
+    Ok(windows_guest::fill(&template, zone_name, user, password, Some(&index.to_string())))
 }
 
 /// The edition of the disc this machine installs from, when the disc can be read and has one a guest
@@ -197,10 +226,25 @@ fn fill_answer_disc(context: &Context, machine: &Machine, files: &Path) -> Resul
             copy_writable(serial_driver.join(name), on_disc.join(name))?;
         }
     }
-    let password = make_password(context, machine)?;
     let zone = zones::host_zone(zones::HOST_ZONE_LINK);
-    let mut answers =
-        answer_file(context, &zone, machine.account(), &password, disc_edition(machine).as_deref())?;
+    let mut answers = if let Some(server) = &machine.windows_server {
+        // The ISO may have changed since 'new'. Never fall back to the default Windows 11 image.
+        server.check_disc(&machine.iso)?;
+        let password = fs::read_to_string(machine.password_file(context))?;
+        if password.trim().is_empty() {
+            return Err(Failure::new(steps::NO_PASSWORD));
+        }
+        server_answer(
+            &guest_script(context, "autounattend.xml")?,
+            &zones::windows_zone(&zone),
+            machine.account(),
+            password.trim(),
+            server.index,
+        )?
+    } else {
+        let password = make_password(context, machine)?;
+        answer_file(context, &zone, machine.account(), &password, disc_edition(machine).as_deref())?
+    };
     // Only a lean machine's disc has these, and only its answer file the line that runs them.
     if lean::is_lean(context, machine) {
         copy_writable(context.paths.guest_files().join(lean::SCRIPT), files.join(lean::SCRIPT))?;
@@ -301,6 +345,16 @@ fn count_files(folder: &Path) -> usize {
 /// Looks at the finished guest, so that anything missing is found here and not at first boot.
 fn check_guest(task: &Task) -> Result<()> {
     task.step(steps::CHECKING);
+    if let Some(server) = &task.machine.windows_server {
+        let installed = task.ask_guest(
+            r#"$os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+               "$($os.CurrentBuild):$($os.InstallationType):$($os.EditionID)""#,
+            CHECK_SCRIPT_SECONDS,
+        );
+        if !installed.trim().eq_ignore_ascii_case(&format!("26100:Server:{}", server.edition)) {
+            return Err(Failure::new("The guest did not confirm the requested Windows Server edition."));
+        }
+    }
     let driver = guest_driver(task.context, &task.machine).map_err(Failure::new)?;
     let expected = count_files(&driver.folder);
     let check = account_script(task, "check.ps1")?;
@@ -374,6 +428,7 @@ pub fn install(task: &mut Task) -> Result<()> {
     }
     fs::remove_file(&answer)?;
     task.machine.installing = false;
+    task.machine.windows_server = None;
     task.machine.iso.clear();
     task.machine.save(context)?;
     crate::throwaway::installed(task.context, &task.machine)?;
@@ -383,6 +438,23 @@ pub fn install(task: &mut Task) -> Result<()> {
     // Last, and after all of it has succeeded: what a recipe's steps do can't undo the install.
     recipe::after_install(task);
     Ok(())
+}
+
+#[test]
+fn server_setup_uses_an_index_without_a_client_key() {
+    let template = windows_guest::TEMPLATE;
+    let index = NonZeroU32::new(4).unwrap();
+    let answers = server_answer(template, "UTC", "gpupv", "a&b", index).unwrap();
+    assert!(answers.contains("<Key>/IMAGE/INDEX</Key><Value>4</Value>"));
+    assert!(!answers.contains("/IMAGE/NAME") && !answers.contains("<ProductKey>"));
+    assert_eq!(answers.matches("<Value>a&amp;b</Value>").count(), 2);
+    assert!(answers.contains("<AdministratorPassword>"));
+    assert!(server_answer(&template.replace("/IMAGE/NAME", "other"), "UTC", "gpupv", "x", index).is_err());
+    let ambiguous = format!("{template}<Key>/IMAGE/INDEX</Key><Value>1</Value>");
+    assert!(server_answer(&ambiguous, "UTC", "gpupv", "x", index).is_err());
+    let client = windows_guest::fill(template, "UTC", "gpupv", "a&b", None);
+    assert!(client.contains("<Key>/IMAGE/NAME</Key><Value>Windows 11 Pro</Value>"));
+    assert!(client.contains("<ProductKey>") && !client.contains("<AdministratorPassword>"));
 }
 
 #[cfg(test)]

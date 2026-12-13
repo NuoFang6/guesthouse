@@ -283,6 +283,8 @@ pub fn create(context: &Context, new: &NewMachine) -> Result<Machine> {
 /// lean Windows.
 #[derive(Debug, Clone, Default)]
 pub struct Extras {
+    /// The explicit Windows Server choice for this install, including when a recipe was picked.
+    pub windows_server: Option<crate::iso::WindowsServerImage>,
     /// The most video memory it may use, in GiB. 0 is no cap.
     pub vram_gib: u32,
     /// The recipe it is made for. Its steps run after the install.
@@ -314,7 +316,11 @@ pub fn create_with(context: &Context, new: &NewMachine, extras: &Extras) -> Resu
     if let Some(problem) = crate::scan_exclusions::list_problem(&extras.scan_exclusions) {
         return Err(Failure(problem));
     }
-    let machine = Machine { vram_gib: extras.vram_gib, ..planned(context, new) };
+    let machine = Machine {
+        vram_gib: extras.vram_gib,
+        windows_server: extras.windows_server.clone(),
+        ..planned(context, new)
+    };
     let folder = context.paths.machines.join(&machine.id);
     if let Some(problem) = create_problems(context, new, &machine)?.into_iter().next() {
         return Err(Failure(problem));

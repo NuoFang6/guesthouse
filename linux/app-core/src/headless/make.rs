@@ -13,7 +13,7 @@ use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
 use crate::gpu_support::{kind_offered, plain_reason, read_disc, ubuntu_note};
 use crate::host::{RamField, physical_cores};
-use crate::iso::Iso;
+use crate::iso::{Iso, read_windows_server, server_index};
 use crate::library::{
     Extras, NewMachine, create_with, delete, folders_text, refuse_before_its_driver, remove_entry,
 };
@@ -286,6 +286,11 @@ pub(super) fn new_machine(
     options: &NewOptions,
     out: &mut dyn Write,
 ) -> Result<()> {
+    if options.windows_server_index.is_some()
+        && options.kind.is_some_and(|kind| !kind.eq_ignore_ascii_case("windows"))
+    {
+        return Err(Failure::new("--windows-server-index is only for --kind windows."));
+    }
     if options.kind.is_some_and(|kind| kind.eq_ignore_ascii_case(MACOS_KIND)) {
         return new_mac(context, name, options, out);
     }
@@ -296,7 +301,21 @@ pub(super) fn new_machine(
         return Err(Failure::new("--play is for an Android machine."));
     }
     let iso = options.iso.ok_or_else(|| Failure::new("new needs --iso PATH, the disc to install from."))?;
-    let disc = disc_offered(context, iso, options.kind, out)?;
+    let (disc, server) = if let Some(value) = options.windows_server_index {
+        let index = server_index(value)
+            .ok_or_else(|| Failure::new("--windows-server-index needs a positive decimal index."))?;
+        let reason = plain_reason(context, Kind::Windows);
+        if !reason.is_empty() {
+            return Err(Failure::new(reason));
+        }
+        let image = read_windows_server(iso, index)?;
+        let title = format!("Windows Server 2025 Desktop Experience, {} (image {index})", image.edition);
+        writeln!(out, "{title}. Experimental GPU-PV. The driver and guest tools are unverified.")?;
+        let disc = Iso { kind: Kind::Windows, title, edition: image.edition.clone(), windows_disc: true };
+        (disc, Some(image))
+    } else {
+        (disc_offered(context, iso, options.kind, out)?, None)
+    };
     let kind = disc.kind;
     let windows = kind == Kind::Windows;
     if kind == Kind::Plain && options.user.is_some() {
@@ -334,6 +353,7 @@ pub(super) fn new_machine(
         return Err(Failure::new("--yes goes with --set-up-for."));
     }
     extras.lean = lean_for(windows, options, &extras, out)?;
+    extras.windows_server = server;
     extras.scan_exclusions = skipped_folders(options, &extras, out)?;
     let new = NewMachine {
         name: name.to_owned(),
@@ -345,7 +365,12 @@ pub(super) fn new_machine(
         disk_gib: number("--disk", options.disk, usual.disk_gib)?,
         refresh_hz: None,
         user: account_name(kind, options.user.unwrap_or_default().trim()),
-        password: String::new(),
+        // Server enforces password complexity. Keep the actual sign-in password in the usual file.
+        password: if extras.windows_server.is_some() {
+            format!("{}Aa1!", crate::random::random_hex::<16>())
+        } else {
+            String::new()
+        },
         amd_gpu: card.as_ref().map(|(pci, _)| pci.clone()),
         disk_place: options.disk_folder.unwrap_or_default().to_owned(),
         gpu_maker: card.as_ref().map(|(_, maker)| *maker),

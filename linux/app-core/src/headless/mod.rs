@@ -102,7 +102,10 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              [--amd-driver PATH] [--intel-driver PATH]
                              [--remote-desktop on|off] [--ssh on|off]
                              [--set-up-for RECIPE [--yes]] [--lean on|off]
-                             [--skip-scanning on|off]
+                             [--skip-scanning on|off] [--windows-server-index INDEX]
+                             --windows-server-index opts into experimental GPU-PV for a specific
+                             x64 Windows Server 2025 Desktop Experience image (Standard or Datacenter).
+                             Use media that installs without a product key. GPU support is unverified.
   new NAME --kind macos [--disk GIB] [--cores N] [--ram GIB]
   new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB]
   install MACHINE [--no-wait]

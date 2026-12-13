@@ -28,7 +28,7 @@ guesthouse-vm new NAME --iso PATH [--kind windows|ubuntu|plain] [--disk GIB] [--
                        [--amd-driver PATH] [--intel-driver PATH]
                        [--remote-desktop on|off] [--ssh on|off]
                        [--set-up-for RECIPE [--yes]] [--lean on|off]
-                       [--skip-scanning on|off]
+                       [--skip-scanning on|off] [--windows-server-index INDEX]
 guesthouse-vm new NAME --kind macos [--disk GIB] [--cores N] [--ram GIB]
 guesthouse-vm new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB]
 guesthouse-vm install NAME [--no-wait]
@@ -106,6 +106,10 @@ The file's name is also the app id that the program's windows carry in the viewe
 ## Making a machine
 
 The disc decides what the machine is, as it does in the app's New Machine dialog: a disc with Windows 11 Pro or Windows 11 IoT Enterprise LTSC is a Windows machine with GPU-PV, an Ubuntu server disc is Ubuntu, and anything else is a plain VM that you install by hand. `new` says which it found. `--kind` is there to say what you expect, and it refuses if the disc is something else here. A disc that would be Windows or Ubuntu on a PC with the GPU part is a plain VM on a PC without it, and `new` says so.
+
+To try **Windows Server 2025** with GPU-PV, pass `--windows-server-index INDEX` to `new` with `--iso PATH` and `--kind windows`. Use the numeric WIM image index for x64 Standard or Datacenter with Desktop Experience, including Evaluation. Server Core is outside this path. Supply trusted media that can install without an interactive product key. The selected image must be build 26100.
+
+This is experimental. The installer records the index and edition, checks them again on retry and asks the guest agent to confirm the installed edition. The Windows 11 selection stays the default. Server drivers and the unattended installation still need testing on actual media.
 
 An Android machine, a [preview](android.md), needs no disc. Without `--iso` it downloads Guesthouse's Android image, or uses the one downloaded before. `--iso` takes an image you built yourself, and `--play on` gives it Play services through microG.
 

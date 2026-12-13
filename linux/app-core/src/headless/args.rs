@@ -9,8 +9,9 @@ const NAME: &str = "--name";
 const THROWAWAY: &str = "--throwaway";
 const DELETE_WHEN_STOPPED: &str = "--delete-when-stopped";
 /// The options of `new` that take a value.
-const NEW_OPTIONS: [&str; 16] = [
+const NEW_OPTIONS: [&str; 17] = [
     "--iso",
+    "--windows-server-index",
     "--kind",
     "--disk",
     "--disk-folder",
@@ -38,6 +39,7 @@ const START_MENU: &str = "--start-menu";
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct NewOptions<'a> {
     pub iso: Option<&'a str>,
+    pub windows_server_index: Option<&'a str>,
     pub kind: Option<&'a str>,
     pub disk: Option<&'a str>,
     pub disk_folder: Option<&'a str>,
@@ -412,9 +414,18 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Pr
         }
         "new" => {
             let split = Split::new(command, rest, &NEW_OPTIONS, &[YES])?;
+            let windows_server_index = split.value("--windows-server-index");
+            if windows_server_index.is_some() {
+                for option in ["--windows-server-index", "--iso", "--kind"] {
+                    if split.values.iter().filter(|(key, _)| *key == option).count() > 1 {
+                        return Err(mistake(format!("Give {option} only once.")));
+                    }
+                }
+            }
             let name = split.exactly(command, "a name for the machine", 1)?[0];
             let options = NewOptions {
                 iso: split.value("--iso"),
+                windows_server_index,
                 kind: split.value("--kind"),
                 disk: split.value("--disk"),
                 disk_folder: split.value("--disk-folder"),
@@ -484,5 +495,18 @@ fn parse_disk(rest: &[String]) -> std::result::Result<Command<'_>, Problem> {
         _ => Err(mistake(
             "disk needs a machine and list, add GIB [--folder PATH], attach PATH, grow PATH GIB, or remove PATH [--delete].",
         )),
+    }
+}
+
+#[test]
+fn server_selection_requires_one_unambiguous_disc_kind_and_index() {
+    let args =
+        ["new", "vm", "--iso", "a.iso", "--kind", "windows", "--windows-server-index", "4"].map(String::from);
+    let Command::New { options, .. } = parse(&args).unwrap() else { panic!() };
+    assert_eq!(options.windows_server_index, Some("4"));
+    for (key, value) in [("--windows-server-index", "2"), ("--iso", "b.iso"), ("--kind", "plain")] {
+        let mut repeated = args.to_vec();
+        repeated.extend([key.to_owned(), value.to_owned()]);
+        assert!(parse(&repeated).is_err(), "{key}");
     }
 }
