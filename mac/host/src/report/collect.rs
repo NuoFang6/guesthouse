@@ -69,15 +69,16 @@ const UNIFIED_LOG_WINDOW: &str = "2h";
 const MOST_CRASH_REPORTS: usize = 3;
 const CRASH_REPORT_DAYS: u64 = 14;
 const CRASH_REPORT_LINES: usize = 200;
-/// What a crash report's file name starts with: the process's own name, which for the graphics process is
-/// `guesthouse-pvg-host` (and `guesthouse-daemon` once there is one).
-const CRASH_NAMES: [&str; 4] = ["Guesthouse", "qemu", "guesthouse-pvg-host", "guesthouse-daemon"];
+/// What a crash report's file name starts with: the process's own name. The app is `Guesthouse`;
+/// every helper of ours, the agent, the window and the graphics process among them, starts with
+/// `guesthouse-`; then QEMU and the remote view's host.
+const CRASH_NAMES: [&str; 4] = ["Guesthouse", "guesthouse-", "qemu", "rmhost"];
 
 pub fn collect(request: &Request, places: &Places) -> Collection {
     let mut found = Collection::default();
     found.add_file(
         "app/agent.log",
-        &places.support.join("agent.log"),
+        &crate::agent_log::path(&places.support),
         "the agent has not been run from this app, or its log was removed",
     );
     unified_log(&mut found);
@@ -140,6 +141,16 @@ fn guest_logs(found: &mut Collection, request: &Request, places: &Places, id: &s
     }
     let machines_dir = places.support.join("Machines");
     let socket = crate::guest_channel::socket_path(&machines_dir, id);
+    match crate::guest_channel::run_report(&socket) {
+        Ok(said) => return add_report(found, &said),
+        // An agent from before the report knows only its own two logs; they are still worth having.
+        Err(why) if why.starts_with("Unknown operation") => found.notes.push(
+            "The guest's agent is older than this report, so only its own logs came from the guest: no \
+             events, crashed programs, adapters or dumps."
+                .to_owned(),
+        ),
+        Err(why) => return found.miss("guest/logs", &why),
+    }
     match crate::guest_channel::collect_logs(&socket) {
         Ok(entries) if entries.is_empty() => {
             found.miss("guest/logs", "the guest agent had no log files to return");
@@ -151,6 +162,27 @@ fn guest_logs(found: &mut Collection, request: &Request, places: &Places, id: &s
             }
         }
         Err(why) => found.miss("guest/logs", &why),
+    }
+}
+
+/// Whether a file in the crash reports' folder is a crash report of ours.
+fn is_ours(name: &str) -> bool {
+    CRASH_NAMES.iter().any(|start| name.starts_with(start))
+        && (name.ends_with(".ips") || name.ends_with(".crash"))
+}
+
+/// The guest's report, its parts under `guest/` with the guest's computer and accounts taken out.
+fn add_report(found: &mut Collection, said: &str) {
+    let answer = guesthouse_report_core::guest_answer::read_answer(said);
+    if answer.parts.is_empty() {
+        return found.miss("guest/logs", "the guest's report came back empty");
+    }
+    found.has_run_logs = true;
+    for (name, text) in answer.without_names() {
+        found.add(&format!("guest/{name}"), text);
+    }
+    if !answer.whole {
+        found.notes.push("The guest's report stopped before its end, so part of it is missing.".to_owned());
     }
 }
 
@@ -224,11 +256,7 @@ fn crashes(found: &mut Collection, home: &Path) {
     let oldest = SystemTime::now() - Duration::from_secs(CRASH_REPORT_DAYS * 86_400);
     let mut recent: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
-        .filter(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            CRASH_NAMES.iter().any(|start| name.starts_with(start))
-                && (name.ends_with(".ips") || name.ends_with(".crash"))
-        })
+        .filter(|entry| is_ours(&entry.file_name().to_string_lossy()))
         .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
         .filter(|(time, _)| *time >= oldest)
         .collect();
@@ -288,3 +316,25 @@ fn run_limited(program: &str, args: &[&str]) -> Option<String> {
 
 /// How much of one part the first report keeps.
 pub const FIRST_PER_FILE: usize = FIRST_LIMIT;
+
+#[cfg(test)]
+mod crash_names {
+    use super::is_ours;
+
+    #[test]
+    fn every_process_of_ours_is_taken_and_no_other() {
+        for name in [
+            "Guesthouse-2026-12-12-101010.ips",
+            "guesthouse-agent-2026-12-12-101010.ips",
+            "guesthouse-screen-2026-12-12-101010.ips",
+            "guesthouse-pvg-host-2026-12-12-101010.ips",
+            "qemu-system-aarch64-2026-12-12-101010.ips",
+            "rmhost-2026-12-12-101010.crash",
+        ] {
+            assert!(is_ours(name), "{name}");
+        }
+        for name in ["mediaanalysisd-2026-12-12-101010.ips", "guesthouse-agent-2026-12-12-101010.diag"] {
+            assert!(!is_ours(name), "{name}");
+        }
+    }
+}

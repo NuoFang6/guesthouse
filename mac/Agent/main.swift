@@ -15,19 +15,23 @@ import GuesthouseCore
 setvbuf(stdout, nil, _IOLBF, 0)
 setvbuf(stderr, nil, _IOLBF, 0)
 
+let arguments = CommandLine.arguments
+let bundleInfo = Bundle.main.infoDictionary
+let version = bundleInfo?["CFBundleShortVersionString"] as? String ?? "0"
+let build = bundleInfo?["CFBundleVersion"] as? String ?? "0"
+// launchd gives the agent no output of its own: from the start, what it says about the machines
+// (adopting them included) goes to Run/agent.log, which the log window and a problem report read.
+if arguments.contains("--xpc"), !guesthouse_agent_log_to_file("\(version) (\(build))") {
+    fputs("guesthouse-agent: its log could not be opened\n", stderr)
+}
+
 let signed = isSignedBuild()
 guard let agent = guesthouse_agent_new(signed) else {
     fputs("guesthouse-agent: no home folder\n", stderr)
     exit(1)
 }
 // Which build this is, so the app can tell its own agent from one an older app left running.
-let bundleInfo = Bundle.main.infoDictionary
-guesthouse_agent_set_build(
-    agent,
-    bundleInfo?["CFBundleShortVersionString"] as? String ?? "0",
-    bundleInfo?["CFBundleVersion"] as? String ?? "0"
-)
-let arguments = CommandLine.arguments
+guesthouse_agent_set_build(agent, version, build)
 
 if arguments.contains("--print-state") {
     if let answer = guesthouse_agent_handle(agent, #"{"v":1,"id":1,"op":"list"}"#) {

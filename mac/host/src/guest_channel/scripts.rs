@@ -246,6 +246,17 @@ function Handle-Request($req) {
             }
             return @{ ok = $true; logs = $out }
         }
+        'report' {
+            # A problem report: the host sends guest/windows/report.ps1, the one every host has its
+            # guest run, and takes its parts apart itself, so a newer host's script runs here as it is.
+            $text = ''
+            if ($req.script) {
+                $text = & ([scriptblock]::Create([string]$req.script)) 2>$null | Out-String -Width 4096
+            }
+            # Within what the host reads of one answer, once JSON has escaped it.
+            if ($text.Length -gt 300000) { $text = $text.Substring(0, 300000) }
+            return @{ ok = $true; text = $text }
+        }
         'idle' {
             $secs = [GhVioPort]::IdleSeconds()
             $power = try { (powercfg /requests | Out-String) } catch { '' }

@@ -23,6 +23,9 @@ $logs = [ordered]@{
     # The window app's timeline: the host's link, the display driver and GPU resets, with no names.
     'timeline.1.log' = 'C:\ProgramData\Guesthouse\timeline.1.log'
     'timeline.log' = 'C:\ProgramData\Guesthouse\timeline.log'
+    # On a Mac host: what the display driver and the guest agent write.
+    'guesthouse-driver.log' = 'C:\Windows\Temp\guesthouse-driver.log'
+    'agent.log' = 'C:\ProgramData\Guesthouse\agent.log'
 }
 # Who writes about the display stack in the System log. 4101 is a driver that stopped answering and
 # was recovered, the timeout and reset a device-removed error follows from.
@@ -39,6 +42,14 @@ $usualPnp = 'WUDFRd*ROOT\DISPLAY\*0xC0000365'
 # adapter. Every event in them is about the display stack. They're named with a hyphen where Event
 # Viewer shows a slash.
 $graphicsLogs = @('Microsoft-Windows-DxgKrnl-Admin', 'Microsoft-Windows-DxgKrnl-Operational')
+# A program that crashed names its faulting module and the exception (Application Error 1000), one
+# that stopped answering is Application Hang 1002, and Windows Error Reporting 1001 says what it did
+# with either. They are what a game's crash leaves.
+$programEvents = @(
+    @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000 },
+    @{ LogName = 'Application'; ProviderName = 'Application Hang'; Id = 1002 },
+    @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001 }
+)
 $dumps = @('C:\Windows\MEMORY.DMP', 'C:\Windows\Minidump\*.dmp', 'C:\Windows\LiveKernelReports\*\*.dmp')
 
 '=== names'
@@ -86,6 +97,18 @@ $graphics = foreach ($log in $graphicsLogs) {
         $message = $lines -join ' | '
         if ($message.Length -gt $mostMessage) { $message = $message.Substring(0, $mostMessage) }
         "$($record.TimeCreated.ToString('s')) $($record.ProviderName) $($record.Id) $($record.LevelDisplayName): $message"
+    }
+
+'=== programs'
+$crashes = foreach ($filter in $programEvents) {
+    try { Get-WinEvent -FilterHashtable ($filter + @{ StartTime = $since }) -MaxEvents $mostEvents } catch { }
+}
+@($crashes) | Where-Object { $_ } | Sort-Object TimeCreated -Descending | Select-Object -First $mostEvents |
+    ForEach-Object {
+        $lines = $_.Message -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+        $message = $lines -join ' | '
+        if ($message.Length -gt $mostMessage) { $message = $message.Substring(0, $mostMessage) }
+        "$($_.TimeCreated.ToString('s')) $($_.ProviderName) $($_.Id): $message"
     }
 
 '=== adapter'

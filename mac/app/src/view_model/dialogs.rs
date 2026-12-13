@@ -23,7 +23,7 @@ pub fn fill(app: &App, area: &mut DialogsArea) {
             icon_svg: None,
         })),
         Some(OpenSheet::Log) => Some(DialogsSheet::Log(LogVm {
-            path: app.support_dir.join("Run").join("agent.log").to_string_lossy().into_owned(),
+            path: guesthouse_core::agent_log::path(&app.support_dir).to_string_lossy().into_owned(),
             text: Some(app.logs.join("\n")),
             read: st.log_read,
         })),

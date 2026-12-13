@@ -38,7 +38,8 @@ fn world(name: &str) -> (PathBuf, Places) {
         .unwrap();
     fs::write(run.join("serial.log"), "guesthouse: system installed\n").unwrap();
     fs::write(run.join("rmhost.log"), format!("rmhost: paired {} Phone\n", "9f2c41ab".repeat(8))).unwrap();
-    fs::write(support.join("agent.log"), "agent up\n").unwrap();
+    fs::create_dir_all(support.join("Run")).unwrap();
+    fs::write(crate::agent_log::path(&support), "agent up\n").unwrap();
     let home = root.clone();
     (root, Places { support, home })
 }
@@ -175,9 +176,6 @@ fn a_machine_folder_cannot_name_a_way_out() {
 
 #[test]
 fn guest_logs_are_collected_over_agent_socket_when_asked_and_noted_when_declined() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
-
     let root = scratch("gl");
     let support = root.clone();
     fs::create_dir_all(support.join("Machines/win")).unwrap();
@@ -190,25 +188,59 @@ fn guest_logs_are_collected_over_agent_socket_when_asked_and_noted_when_declined
     assert!(found.missing.iter().any(|(name, _)| name == "guest/logs"));
 
     let sock = support.join("Run/win/agent.sock");
-    let listener = UnixListener::bind(&sock).unwrap();
-    let handle = std::thread::spawn(move || {
-        if let Ok((stream, _)) = listener.accept() {
-            let mut line = String::new();
-            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
-            let mut writer = stream;
-            writeln!(
-                writer,
-                r#"{{"ok":true,"logs":[{{"name":"guesthouse-driver.log","text":"wddm ok\n"}}]}}"#
-            )
-            .unwrap();
-        }
+    // An agent from before the report: it answers that it doesn't know it, then gives its own logs.
+    let old = stand_in_agent(&sock, |op| match op {
+        "report" => r#"{"ok":false,"error":"Unknown operation: report"}"#.to_owned(),
+        _ => r#"{"ok":true,"logs":[{"name":"guesthouse-driver.log","text":"wddm ok\n"}]}"#.to_owned(),
     });
-
     opted_out.include_guest_logs = true;
     let found = collect::collect(&opted_out, &places);
-    handle.join().unwrap();
+    old.join().unwrap();
     assert!(
         found.items.iter().any(|(name, text)| name == "guest/guesthouse-driver.log" && text == "wddm ok\n")
     );
+    assert!(found.notes.iter().any(|note| note.contains("older than this report")));
+
+    // A newer one runs the report script and the guest's names come out of its answer.
+    let said = "=== names\r\nDESKTOP-QUILL7\r\nquillon\r\n=== log agent.log\r\nstarted for quillon\r\n\
+                === programs\r\n2026-12-12T10:00:00 Application Error 1000: Faulting application name: \
+                b1-Win64-Shipping.exe | Faulting module name: d3d12.dll\r\n=== end\r\n";
+    let reply = serde_json::json!({ "ok": true, "text": said }).to_string();
+    let new = stand_in_agent(&sock, move |op| {
+        assert_eq!(op, "report");
+        reply.clone()
+    });
+    let found = collect::collect(&opted_out, &places);
+    new.join().unwrap();
+    let text = |part: &str| found.items.iter().find(|(name, _)| name == part).map(|(_, text)| text.clone());
+    assert_eq!(text("guest/agent.log").as_deref(), Some("started for <guest-user>\n"));
+    assert!(text("guest/programs.txt").unwrap().contains("Faulting module name: d3d12.dll"));
+    assert!(!found.items.iter().any(|(_, text)| text.contains("QUILL7") || text.contains("quillon")));
     let _ = fs::remove_dir_all(root);
+}
+
+/// Answers the requests on `socket` with what `answer` makes of each `op`, until an answer that
+/// is not "unknown operation": an old agent is asked twice, a new one once.
+fn stand_in_agent(
+    socket: &std::path::Path,
+    answer: impl Fn(&str) -> String + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead, BufReader, Write};
+    let _ = fs::remove_file(socket);
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((stream, _)) = listener.accept() else { return };
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let op = request["op"].as_str().unwrap_or_default().to_owned();
+            let reply = answer(&op);
+            let mut writer = stream;
+            writeln!(writer, "{reply}").unwrap();
+            if !reply.contains("Unknown operation") {
+                return;
+            }
+        }
+    })
 }

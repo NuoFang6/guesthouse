@@ -113,6 +113,23 @@ pub fn ping_and_sync(machines: &Path, id: &str) -> Result<HelloReply, String> {
     sync_driver_version_with_timeout(&socket, Path::new(&machine.folder), RPC_TIMEOUT)
 }
 
+/// What a problem report asks a Windows guest: `guest/windows/report.ps1`, the script every host
+/// has its guest run, whose answer `guesthouse_report_core::guest_answer` takes apart.
+pub const REPORT_SCRIPT: &str = include_str!("../../../guest/windows/report.ps1");
+/// Long enough for the event log on a slow guest, short enough not to hold up a report for long.
+pub const REPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Has the guest run the report script and returns what it said. An agent installed before it knew
+/// the request answers that it doesn't, which `collect_logs` is then for.
+pub fn run_report(socket: &Path) -> Result<String, String> {
+    let reply = call(socket, &json!({ "op": "report", "script": REPORT_SCRIPT }), REPORT_TIMEOUT)?;
+    reply
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "The guest agent's report had no text.".to_owned())
+}
+
 /// Fetches recent guest-side logs for bug reports, keeping filenames safe and total bytes bounded.
 pub fn collect_logs(socket: &Path) -> Result<Vec<(String, String)>, String> {
     let reply = call(socket, &json!({ "op": "logs" }), RPC_TIMEOUT)?;

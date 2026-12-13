@@ -2792,6 +2792,7 @@ name = "guesthouse-report-core"
 version = "0.20.0"
 dependencies = [
  "guesthouse-basics",
+ "regex",
  "serde",
  "serde_json",
 ]

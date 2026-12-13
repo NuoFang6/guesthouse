@@ -321,6 +321,10 @@ void guesthouse_clipboard_close(GuesthouseClipboard *clipboard);
  * NULL when HOME is not set. */
 char *guesthouse_agent_socket_path(void);
 
+/* Sends the agent's standard output and error to Run/agent.log in the support folder, for an agent
+   launchd started. `build` goes on the log's first line. False when it could not be opened. */
+bool guesthouse_agent_log_to_file(const char *build);
+
 /* The agent itself, for the agent's own process. */
 typedef struct GuesthouseAgent GuesthouseAgent;
 
