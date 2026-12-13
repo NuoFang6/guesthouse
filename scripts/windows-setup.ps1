@@ -108,20 +108,27 @@ function Build-DisplayDriver {
     $built.DirectoryName
 }
 
-# The display driver's two files and its licences into the payload's guest\display-driver, which the
-# service gives every Windows guest.
+# The display driver's two files, its optional signed catalog, and its licences into the payload's
+# guest\display-driver, which the service gives every Windows guest.
 function Add-DisplayDriver([string]$From, [string]$Payload) {
     $to = Join-Path $Payload 'guest\display-driver'
     New-Item -ItemType Directory -Force $to | Out-Null
+    $copied = @()
     foreach ($name in $displayDriverFiles) {
         $file = Join-Path $From $name
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "$From has no $name" }
         Copy-Item -LiteralPath $file $to
+        $copied += $name
+    }
+    $catalog = Join-Path $From 'GuesthouseDisplay.cat'
+    if (Test-Path -LiteralPath $catalog -PathType Leaf) {
+        Copy-Item -LiteralPath $catalog $to
+        $copied += 'GuesthouseDisplay.cat'
     }
     foreach ($name in 'LICENSE', 'LICENSE-MS-PL') {
         Copy-Item -LiteralPath (Join-Path $root "guest\drivers\windows-display\$name") $to
     }
-    Write-Output "The display driver comes from $From ($(($displayDriverFiles | ForEach-Object { Get-Sha256 (Join-Path $to $_) }) -join ', '))."
+    Write-Output "The display driver comes from $From ($(($copied | ForEach-Object { Get-Sha256 (Join-Path $to $_) }) -join ', '))."
 }
 
 # shared\remote-view\remoteman.json: the version of remoteman this installer carries, where its release files

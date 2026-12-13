@@ -27,6 +27,9 @@ const HELPER: &str = r"guest\guesthouse-screen-helper.exe";
 /// The folder of a build of the driver, from the program's folder, and the two files it's made of.
 const DRIVER_FOLDER: &str = r"guest\display-driver";
 const DRIVER_FILES: [&str; 2] = ["GuesthouseDisplay.dll", "GuesthouseDisplay.inf"];
+/// The catalog a release makes and signs for those two, optional: without one, the guest signs the
+/// build itself (`sign-and-install.ps1`).
+const CATALOG_FILE: &str = "GuesthouseDisplay.cat";
 /// Where the guest has it all, from the root of its Windows volume: `display.ps1` names it as
 /// `C:\Guesthouse\display`, and `report.ps1` the script in it.
 pub(crate) const GUEST_FOLDER: &str = r"Guesthouse\display";
@@ -69,18 +72,31 @@ fn give_from(beside: Option<&Path>, guest: &GuestVolume, sink: &dyn Sink) -> Res
     }
     let driver: Vec<_> =
         DRIVER_FILES.iter().map(|name| source(&format!(r"{DRIVER_FOLDER}\{name}"))).collect();
+    let catalog = source(&format!(r"{DRIVER_FOLDER}\{CATALOG_FILE}"));
     let installed_driver = DRIVER_FILES.iter().zip(&driver).all(|(name, from)| {
         from.as_deref().is_some_and(|from| {
             installed_is(guest, from, &Path::new(INSTALLED_DRIVER).join(PACKAGE).join(name))
         })
+    }) && catalog.as_deref().is_none_or(|from| {
+        installed_is(guest, from, &Path::new(INSTALLED_DRIVER).join(PACKAGE).join(CATALOG_FILE))
     });
     if installed_driver {
-        let given: Vec<_> = DRIVER_FILES.iter().map(|name| folder.join(PACKAGE).join(name)).collect();
+        let mut given: Vec<_> = DRIVER_FILES.iter().map(|name| folder.join(PACKAGE).join(name)).collect();
+        given.push(folder.join(PACKAGE).join(CATALOG_FILE));
         installed_instead(guest, &given, "Guesthouse's display driver", sink);
     } else if driver.iter().all(Option::is_some) {
         for (name, from) in DRIVER_FILES.iter().zip(driver) {
             let named = format!(r"{DRIVER_FOLDER}\{name}");
             copies.push((from, folder.join(PACKAGE).join(name), named, "Guesthouse's display driver"));
+        }
+        let guest_catalog = folder.join(PACKAGE).join(CATALOG_FILE);
+        if let Some(from) = catalog {
+            let named = format!(r"{DRIVER_FOLDER}\{CATALOG_FILE}");
+            copies.push((Some(from), guest_catalog, named, "Guesthouse's display driver catalog"));
+        } else if guest.is_file(&guest_catalog)
+            && let Err(error) = guest.remove_file(&guest_catalog)
+        {
+            sink.problem(format!("The guest's screen: an older display driver catalog stays: {error}"));
         }
     } else {
         // Half a build is no build, and one the guest was given before stays.
@@ -216,6 +232,28 @@ mod tests {
         assert_eq!(std::fs::read_to_string(folder.join(PACKAGE).join(DRIVER_FILES[0])).unwrap(), "newer");
         assert!(folder.join(PACKAGE).join(DRIVER_FILES[1]).is_file(), "a build goes whole");
         assert!(!folder.join(HELPER_NAME).exists());
+        assert_eq!(problems(&sink), 0);
+        let _ = std::fs::remove_dir_all(program.parent().unwrap());
+    }
+
+    #[test]
+    fn signed_catalog_goes_with_the_driver_and_leaves_when_absent() {
+        let (program, volume) = scratch("catalog");
+        std::fs::write(program.join(HELPER), "helper").unwrap();
+        for name in DRIVER_FILES {
+            std::fs::write(program.join(DRIVER_FOLDER).join(name), name).unwrap();
+        }
+        std::fs::write(program.join(DRIVER_FOLDER).join(CATALOG_FILE), "signed-cat").unwrap();
+        let guest = GuestVolume::open(&volume).unwrap();
+        let sink = Kept::default();
+        give_from(Some(&program), &guest, &sink).unwrap();
+        let pkg = volume.join(GUEST_FOLDER).join(PACKAGE);
+        assert_eq!(std::fs::read_to_string(pkg.join(CATALOG_FILE)).unwrap(), "signed-cat");
+        assert_eq!(problems(&sink), 0);
+        // Without a catalog beside the service, a stale one in the guest goes away.
+        std::fs::remove_file(program.join(DRIVER_FOLDER).join(CATALOG_FILE)).unwrap();
+        give_from(Some(&program), &guest, &sink).unwrap();
+        assert!(!pkg.join(CATALOG_FILE).exists());
         assert_eq!(problems(&sink), 0);
         let _ = std::fs::remove_dir_all(program.parent().unwrap());
     }
