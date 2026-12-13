@@ -40,6 +40,7 @@ pub struct Connection {
     pub screen: Option<Link>,
     pub helper: Option<Link>,
     pub later: Option<Later>,
+    pub card: Option<String>,
 }
 
 impl Connection {
@@ -49,7 +50,7 @@ impl Connection {
         let screen = Link::connect(vm)?;
         // A Linux guest has no helper, and says so quickly.
         let helper = Link::connect_to(vm, SESSION_PORT, Duration::from_millis(500)).ok();
-        Ok(Self { screen: Some(screen), helper, later: None })
+        Ok(Self { screen: Some(screen), helper, later: None, card: None })
     }
 }
 
@@ -66,7 +67,8 @@ pub fn run(
     measure: bool,
     report: Report,
 ) -> Result<(), String> {
-    let mut device = Device::on_largest_card().map_err(|error| format!("d3d11: {error}"))?;
+    let mut device =
+        Device::on_preferred_card(connection.card.as_deref()).map_err(|error| format!("d3d11: {error}"))?;
     report(&format!("drawing on {}", device.adapter));
     let settings =
         std::env::var_os("LOCALAPPDATA").map(|base| std::path::PathBuf::from(base).join("Guesthouse"));
@@ -93,7 +95,7 @@ pub fn run(
     // out for.
     TOLD.with(|told| told.kept.set(settings.as_deref().is_some_and(|folder| bar::read_kept(folder, title))));
     let mut laid_out = (0u32, 0.0f32);
-    let Connection { screen: mut link, mut helper, later } = connection;
+    let Connection { screen: mut link, mut helper, later, .. } = connection;
     // A Windows guest's session helper: the keyboard, the pointer and the window's size go there,
     // as only the user's session can use them. It's there from the start: a Windows guest's driver
     // sends its first frame only once Windows draws, which the helper has it do when a viewer comes.

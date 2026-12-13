@@ -38,6 +38,8 @@ pub const SESSION_PORT: u32 = 0x4749;
 pub const WIRE_VERSION: u16 = 1;
 /// The longest packet a peer may send: a cursor's picture is the largest thing that travels.
 pub const MOST_PACKET: u32 = 1 << 20;
+/// The longest UTF-8 clipboard text carried on the stream.
+pub const MOST_CLIPBOARD_BYTES: usize = 256 * 1024;
 const MAGIC: [u8; 4] = *b"GHGW";
 const MESSAGE: u16 = 1;
 const HANDLES: u16 = 2;
@@ -46,6 +48,7 @@ const MODE: u16 = 4;
 const CURSOR_IMAGE: u16 = 5;
 const INPUT: u16 = 6;
 const SLOTS_WANTED: u16 = 7;
+const CLIPBOARD: u16 = 8;
 const HEADER: usize = 8;
 
 /// The buffers of a ring's slots, in slot order, as handle values in the process that opens them.
@@ -97,6 +100,7 @@ pub enum Packet {
     CursorImage(CursorImage),
     Input(Input),
     SlotsWanted(SlotsWanted),
+    Clipboard(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +170,7 @@ impl Packet {
                 body.extend(wanted.process_id.to_le_bytes());
                 (SLOTS_WANTED, body)
             }
+            Self::Clipboard(text) => (CLIPBOARD, text.as_bytes().to_vec()),
         };
         let length = (HEADER + body.len()) as u32;
         let mut bytes = Vec::with_capacity(4 + length as usize);
@@ -231,7 +236,10 @@ impl Packet {
                     process_id: u64::from_le_bytes(body[20..28].try_into().expect("eight bytes")),
                 }))
             }
-            NO_PICTURE | MODE | CURSOR_IMAGE | SLOTS_WANTED => Err(WireError::Malformed),
+            CLIPBOARD if body.len() <= MOST_CLIPBOARD_BYTES => std::str::from_utf8(body)
+                .map(|text| Self::Clipboard(text.to_owned()))
+                .map_err(|_| WireError::Malformed),
+            NO_PICTURE | MODE | CURSOR_IMAGE | SLOTS_WANTED | CLIPBOARD => Err(WireError::Malformed),
             other => Err(WireError::UnknownKind(other)),
         }
     }

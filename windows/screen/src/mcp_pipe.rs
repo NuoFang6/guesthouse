@@ -11,12 +11,13 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
 use guesthouse_frames_core::guest_view::{Change, GuestView};
-use guesthouse_frames_core::wire::{Mode, Packet};
+use guesthouse_frames_core::wire::{MOST_CLIPBOARD_BYTES, Mode, Packet};
 use guesthouse_frames_core::{Format, Frame};
 use guesthouse_mcp_core::encode::{EncodeOptions, EncodedImage, FrameView, PixelFormat, encode_screenshot};
 use guesthouse_mcp_core::keys::{EvdevStep, to_evdev};
 use guesthouse_mcp_core::wire::{
-    CapturedFrame, InputAsk, LocalScreenBackend, ResizeAsk, RpcError, ScreenshotAsk, serve_stdio,
+    CapturedFrame, ClipboardAsk, InputAsk, LocalScreenBackend, ResizeAsk, RpcError, ScreenshotAsk,
+    serve_stdio,
 };
 use serde_json::{Value, json};
 use windows::Win32::Foundation::{
@@ -29,7 +30,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
     DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
     DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_TYPELESS,
+    DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_TYPELESS,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -57,6 +59,8 @@ const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 800;
 const DEFAULT_REFRESH_MHZ: u32 = 60_000;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const SLOT_KEY_RETRIES: u32 = 50;
+const SLOT_KEY_RETRY_WAIT: Duration = Duration::from_millis(1);
 
 struct Wake(HANDLE);
 // SAFETY: Win32 event handles can be signaled and closed from any thread.
@@ -73,6 +77,7 @@ enum PumpCmd {
     Screenshot { ask: ScreenshotAsk, reply: SyncSender<Result<CapturedFrame, RpcError>> },
     Input { ask: InputAsk, reply: SyncSender<Result<usize, RpcError>> },
     Resize { ask: ResizeAsk, reply: SyncSender<Result<(u32, u32), RpcError>> },
+    Clipboard { ask: ClipboardAsk, reply: SyncSender<Result<(), RpcError>> },
     Status { reply: SyncSender<Result<Value, RpcError>> },
     Stop,
 }
@@ -132,16 +137,25 @@ fn pixel_format(fmt: DXGI_FORMAT) -> Result<PixelFormat, String> {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_R8G8B8A8_TYPELESS => {
             Ok(PixelFormat::Rgba8)
         }
+        DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_TYPELESS => {
+            Ok(PixelFormat::Xbgr2101010Pq { sdr_white_nits: 0 })
+        }
         DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => Ok(PixelFormat::Rgba16F),
         other => Err(format!("unsupported DXGI format {} for screenshot", other.0)),
     }
 }
 
 /// Runs the headless named-pipe server for `pipe_name` until the client disconnects.
-pub fn run(vm: u128, connection: Connection, pipe_name: &str, report: Report) -> Result<(), String> {
+pub fn run(
+    vm: u128,
+    connection: Connection,
+    pipe_name: &str,
+    linux: bool,
+    report: Report,
+) -> Result<(), String> {
     let pipe = create_restricted_pipe(pipe_name)?;
-    let device = Device::on_largest_card().map_err(|e| format!("d3d11: {e}"))?;
-    report(&format!("mcp-pipe on {} ({pipe_name})", device.adapter));
+    let device = Device::on_preferred_card(connection.card.as_deref()).map_err(|e| format!("d3d11: {e}"))?;
+    report(&format!("mcp-pipe on {} ({pipe_name}, linux={linux})", device.adapter));
 
     let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| e.to_string())?;
     let wake = std::sync::Arc::new(Wake(event));
@@ -150,7 +164,7 @@ pub fn run(vm: u128, connection: Connection, pipe_name: &str, report: Report) ->
     let pump_wake = std::sync::Arc::clone(&wake);
     let pump = std::thread::Builder::new()
         .name("mcp frame pump".into())
-        .spawn(move || run_pump(vm, device, connection, cmd_rx, pump_wake))
+        .spawn(move || run_pump(vm, device, connection, linux, cmd_rx, pump_wake))
         .map_err(|e| e.to_string())?;
 
     // Wait for one MCP client on the pipe.
@@ -187,25 +201,27 @@ pub fn snapshot_once(
         report("preview snapshot skipped: live viewer window is already open");
         return Ok(());
     }
-    let device = Device::on_largest_card().map_err(|e| format!("d3d11: {e}"))?;
+    let device = Device::on_preferred_card(connection.card.as_deref()).map_err(|e| format!("d3d11: {e}"))?;
     report(&format!("snapshot on {}", device.adapter));
-    let asked =
-        Mode { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, refresh_millihertz: DEFAULT_REFRESH_MHZ };
     let mut state = PumpState {
         vm,
         device,
+        linux: false,
         link: connection.screen,
+        link_closed: false,
         helper: connection.helper,
         later: connection.later,
-        view: new_guest_view(asked),
-        asked,
+        view: new_guest_view(None),
+        asked: None,
         pictures: Vec::new(),
         guest_slots: None,
         current: None,
         frame_number: 0,
         pending_shot: None,
     };
-    let _ = flush_outgoing(&mut state);
+    if state.link.is_some() {
+        let _ = flush_outgoing(&mut state);
+    }
 
     let ask = ScreenshotAsk { format: "jpeg".into(), quality: 85, max_width: Some(1280), out_path: None };
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -275,6 +291,10 @@ impl LocalScreenBackend for PipeBackend {
         self.ask(|reply| PumpCmd::Resize { ask, reply })
     }
 
+    fn clipboard(&mut self, ask: ClipboardAsk) -> Result<(), RpcError> {
+        self.ask(|reply| PumpCmd::Clipboard { ask, reply })
+    }
+
     fn status(&mut self) -> Result<Value, RpcError> {
         self.ask(|reply| PumpCmd::Status { reply })
     }
@@ -289,11 +309,13 @@ struct PendingShot {
 struct PumpState {
     vm: u128,
     device: Device,
+    linux: bool,
     link: Option<Link>,
+    link_closed: bool,
     helper: Option<Link>,
     later: Option<Later>,
     view: GuestView,
-    asked: Mode,
+    asked: Option<Mode>,
     pictures: Vec<Option<ID3D11Texture2D>>,
     guest_slots: Option<HeadlessSlots>,
     current: Option<Frame>,
@@ -301,53 +323,59 @@ struct PumpState {
     pending_shot: Option<PendingShot>,
 }
 
-fn new_guest_view(asked: Mode) -> GuestView {
+fn new_guest_view(asked: Option<Mode>) -> GuestView {
     let xrgb = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
     let argb = Format { fourcc: u32::from_le_bytes(*b"AR24"), modifier: 0 };
-    GuestView::new(vec![xrgb, argb], asked.refresh_millihertz.max(1), Some(asked))
+    let refresh = asked.map_or(DEFAULT_REFRESH_MHZ, |m| m.refresh_millihertz).max(1);
+    GuestView::new(vec![xrgb, argb], refresh, asked)
 }
 
 fn run_pump(
     vm: u128,
     device: Device,
     connection: Connection,
+    linux: bool,
     cmd_rx: Receiver<PumpCmd>,
     wake: std::sync::Arc<Wake>,
 ) {
-    let asked =
-        Mode { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, refresh_millihertz: DEFAULT_REFRESH_MHZ };
     let mut state = PumpState {
         vm,
         device,
+        linux,
         link: connection.screen,
+        link_closed: false,
         helper: connection.helper,
         later: connection.later,
-        view: new_guest_view(asked),
-        asked,
+        view: new_guest_view(None),
+        asked: None,
         pictures: Vec::new(),
         guest_slots: None,
         current: None,
         frame_number: 0,
         pending_shot: None,
     };
-    let _ = flush_outgoing(&mut state);
+    if state.link.is_some() {
+        let _ = flush_outgoing(&mut state);
+    }
 
     loop {
-        drain_later(&mut state);
-        drain_packets(&mut state);
-        if let Some(frame) = state.view.next_frame() {
-            if let Some(prev) = state.current.replace(frame) {
-                release_frame(&mut state, prev);
-            }
-            state.frame_number = state.frame_number.wrapping_add(1);
-        }
+        drain_incoming(&mut state);
         try_fulfill_pending_shot(&mut state);
 
         while let Ok(cmd) = cmd_rx.try_recv() {
+            drain_incoming(&mut state);
             match cmd {
-                PumpCmd::Stop => return,
+                PumpCmd::Stop => {
+                    if let Some(cur) = state.current.take() {
+                        release_frame(&mut state, cur);
+                        let _ = flush_outgoing(&mut state);
+                    }
+                    return;
+                }
                 PumpCmd::Screenshot { ask, reply } => {
-                    if state.current.is_some() {
+                    if state.link.is_none() && state.link_closed {
+                        let _ = reply.send(Err(RpcError::transport("guest screen disconnected")));
+                    } else if state.current.is_some() {
                         let _ = reply.send(capture_current(&mut state, &ask));
                     } else {
                         state.pending_shot =
@@ -360,11 +388,15 @@ fn run_pump(
                 PumpCmd::Resize { ask, reply } => {
                     let _ = reply.send(send_resize(&mut state, ask));
                 }
+                PumpCmd::Clipboard { ask, reply } => {
+                    let _ = reply.send(send_clipboard(&mut state, ask));
+                }
                 PumpCmd::Status { reply } => {
                     let (w, h) = current_dimensions(&state);
                     let _ = reply.send(Ok(json!({
                         "connected": state.link.is_some(),
                         "has_helper": state.helper.is_some(),
+                        "linux": state.linux,
                         "width": w,
                         "height": h,
                         "frame_number": state.frame_number,
@@ -372,7 +404,9 @@ fn run_pump(
                 }
             }
         }
-        let _ = flush_outgoing(&mut state);
+        if state.link.is_some() || state.helper.is_some() {
+            let _ = flush_outgoing(&mut state);
+        }
 
         let timeout = match &state.pending_shot {
             Some(shot) => shot.deadline.saturating_duration_since(Instant::now()).as_millis().min(50) as u32,
@@ -386,6 +420,17 @@ fn run_pump(
     }
 }
 
+fn drain_incoming(state: &mut PumpState) {
+    drain_later(state);
+    drain_packets(state);
+    if let Some(frame) = state.view.next_frame() {
+        if let Some(prev) = state.current.replace(frame) {
+            release_frame(state, prev);
+        }
+        state.frame_number = state.frame_number.wrapping_add(1);
+    }
+}
+
 fn drain_later(state: &mut PumpState) {
     for record in state.later.as_ref().map(Later::take).unwrap_or_default() {
         let Ok(record) = record else { continue };
@@ -393,13 +438,16 @@ fn drain_later(state: &mut PumpState) {
             && let Ok(screen) = handed::link(&shared)
         {
             state.link = Some(screen);
+            state.link_closed = false;
             state.view = new_guest_view(state.asked);
         }
         if let Some(shared) = record.helper.filter(|_| state.helper.is_none())
             && let Ok(session) = handed::link(&shared)
         {
             state.helper = Some(session);
-            state.view.resize(state.asked);
+            if let Some(mode) = state.asked {
+                state.view.resize(mode);
+            }
         }
     }
 }
@@ -409,6 +457,10 @@ fn drain_packets(state: &mut PumpState) {
     for pkt in packets {
         let Ok(packet) = pkt else {
             state.link = None;
+            state.link_closed = true;
+            if let Some(prev) = state.current.take() {
+                release_frame(state, prev);
+            }
             break;
         };
         match state.view.take(packet) {
@@ -469,13 +521,16 @@ fn release_frame(state: &mut PumpState, frame: Frame) {
 
 fn try_fulfill_pending_shot(state: &mut PumpState) {
     let ready = state.current.is_some();
+    let disconnected = state.link.is_none() && state.link_closed;
     let expired = state.pending_shot.as_ref().is_some_and(|shot| Instant::now() >= shot.deadline);
-    if !ready && !expired {
+    if !ready && !disconnected && !expired {
         return;
     }
     if let Some(PendingShot { ask, reply, .. }) = state.pending_shot.take() {
         let res = if ready {
             capture_current(state, &ask)
+        } else if disconnected {
+            Err(RpcError::transport("guest screen disconnected"))
         } else {
             Err(RpcError::timeout("timed out waiting for guest frame"))
         };
@@ -489,10 +544,24 @@ fn capture_current(state: &mut PumpState, ask: &ScreenshotAsk) -> Result<Capture
     let started = Instant::now();
     let image = if mine {
         let slots = state.guest_slots.as_mut().ok_or_else(|| RpcError::transport("missing slots"))?;
+        // Keep the keyed mutex held while `state.current` owns this frame so repeated screenshots
+        // on a still screen succeed; `release_frame` gives the slot back when a newer frame arrives.
+        let mut acquired = false;
+        for attempt in 0..SLOT_KEY_RETRIES {
+            if slots.take(frame.slot).is_some() {
+                acquired = true;
+                break;
+            }
+            if attempt + 1 < SLOT_KEY_RETRIES {
+                std::thread::sleep(SLOT_KEY_RETRY_WAIT);
+            }
+        }
+        if !acquired {
+            return Err(RpcError::timeout("guest still holds frame slot"));
+        }
         let tex = slots.take(frame.slot).ok_or_else(|| RpcError::timeout("guest still holds frame slot"))?;
-        let res = readback_texture(&state.device, tex, &ask.format, ask.quality, ask.max_width);
-        slots.give_back(frame.slot);
-        res.map_err(RpcError::transport)?
+        readback_texture(&state.device, tex, &ask.format, ask.quality, ask.max_width)
+            .map_err(RpcError::transport)?
     } else {
         let tex = state
             .pictures
@@ -519,7 +588,7 @@ fn current_dimensions(state: &PumpState) -> (u32, u32) {
         unsafe { tex.GetDesc(&mut desc) };
         return (desc.Width, desc.Height);
     }
-    (state.asked.width, state.asked.height)
+    state.asked.map_or((DEFAULT_WIDTH, DEFAULT_HEIGHT), |m| (m.width, m.height))
 }
 
 fn send_input(state: &mut PumpState, ask: InputAsk) -> Result<usize, RpcError> {
@@ -530,40 +599,98 @@ fn send_input(state: &mut PumpState, ask: InputAsk) -> Result<usize, RpcError> {
         match step {
             EvdevStep::Input(input) => state.view.input(input),
             EvdevStep::Sleep(ms) => {
-                let _ = flush_outgoing(state);
-                std::thread::sleep(Duration::from_millis(ms));
+                flush_outgoing(state).map_err(RpcError::transport)?;
+                sleep_pumping(state, Duration::from_millis(ms));
             }
         }
     }
-    let _ = flush_outgoing(state);
+    flush_outgoing(state).map_err(RpcError::transport)?;
     Ok(count)
 }
 
+/// Waits for `duration` while continuing to drain incoming guest frames and send slot releases,
+/// so `wait_ms` actions never starve the guest's 3-slot ring and the next screenshot sees the
+/// settled frame.
+fn sleep_pumping(state: &mut PumpState, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    loop {
+        drain_incoming(state);
+        if state.link.is_some() || state.helper.is_some() {
+            let _ = flush_outgoing(state);
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let wait_ms = (remaining.as_millis().min(50) as u32).max(1);
+        let mut events = Vec::new();
+        events.extend(state.link.as_ref().map(Link::arrived));
+        events.extend(state.later.as_ref().map(Later::arrived));
+        if events.is_empty() {
+            std::thread::sleep(Duration::from_millis(u64::from(wait_ms)));
+        } else {
+            // SAFETY: valid event handles owned by `link` and `later`.
+            unsafe { WaitForMultipleObjects(&events, false, wait_ms) };
+        }
+    }
+}
+
 fn send_resize(state: &mut PumpState, ask: ResizeAsk) -> Result<(u32, u32), RpcError> {
-    let refresh = ask.refresh.map(|hz| hz * 1000).unwrap_or(state.asked.refresh_millihertz);
+    let refresh = ask
+        .refresh
+        .map(|hz| hz * 1000)
+        .unwrap_or_else(|| state.asked.map_or(DEFAULT_REFRESH_MHZ, |m| m.refresh_millihertz));
     let mode = Mode { width: ask.width, height: ask.height, refresh_millihertz: refresh };
-    state.asked = mode;
+    state.asked = Some(mode);
     state.view.resize(mode);
-    let _ = flush_outgoing(state);
+    flush_outgoing(state).map_err(RpcError::transport)?;
     Ok((ask.width, ask.height))
 }
 
-fn flush_outgoing(state: &mut PumpState) -> Result<(), String> {
-    let Some(link) = &mut state.link else {
-        state.view.outgoing();
-        return Ok(());
-    };
-    let (for_helper, for_guest): (Vec<Packet>, Vec<Packet>) = state
-        .view
-        .outgoing()
+fn send_clipboard(state: &mut PumpState, ask: ClipboardAsk) -> Result<(), RpcError> {
+    let action = ask.action.trim();
+    if !action.is_empty() && !action.eq_ignore_ascii_case("set") {
+        return Err(RpcError::unsupported("only clipboard 'set' is supported"));
+    }
+    if state.linux {
+        return Err(RpcError::unsupported("clipboard is only supported for Windows guests"));
+    }
+    if ask.text.len() > MOST_CLIPBOARD_BYTES {
+        return Err(RpcError::invalid(format!("clipboard text exceeds {MOST_CLIPBOARD_BYTES} bytes")));
+    }
+    state.view.clipboard(ask.text);
+    flush_outgoing(state).map_err(RpcError::transport)?;
+    Ok(())
+}
+
+fn route_outgoing(packets: Vec<Packet>, linux: bool) -> (Vec<Packet>, Vec<Packet>) {
+    packets
         .into_iter()
-        .partition(|pkt| state.helper.is_some() && matches!(pkt, Packet::Input(_) | Packet::Mode(_)));
-    link.send(for_guest).map_err(|e| format!("writing to guest: {e}"))?;
-    if let Some(helper) = &mut state.helper
-        && let Err(e) = helper.send(for_helper)
-    {
-        state.helper = None;
-        return Err(format!("session helper closed: {e}"));
+        .partition(|pkt| !linux && matches!(pkt, Packet::Input(_) | Packet::Mode(_) | Packet::Clipboard(_)))
+}
+
+fn flush_outgoing(state: &mut PumpState) -> Result<(), String> {
+    let (for_helper, for_guest) = route_outgoing(state.view.outgoing(), state.linux);
+    if !for_guest.is_empty() {
+        let Some(link) = &mut state.link else {
+            return Err("guest screen is not connected".into());
+        };
+        if let Err(e) = link.send(for_guest) {
+            state.link = None;
+            state.link_closed = true;
+            return Err(format!("writing to guest screen: {e}"));
+        }
+    }
+    if !for_helper.is_empty() {
+        let Some(helper) = &mut state.helper else {
+            return Err("guest session helper is not connected".into());
+        };
+        if let Err(e) = helper.send(for_helper) {
+            state.helper = None;
+            return Err(format!("writing to guest session helper: {e}"));
+        }
     }
     Ok(())
 }
@@ -648,5 +775,38 @@ mod tests {
         assert_eq!((encoded.width, encoded.height), (4, 4));
         assert_eq!(encoded.format, "png");
         assert!(encoded.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn initial_mcp_view_does_not_force_resize() {
+        let mut view = new_guest_view(None);
+        let packets = view.outgoing();
+        assert!(!packets.iter().any(|p| matches!(p, Packet::Mode(_))));
+    }
+
+    #[test]
+    fn route_outgoing_sends_windows_input_mode_and_clipboard_to_helper_only() {
+        let input = Packet::Input(guesthouse_frames_core::input::Input::Key { code: 28, down: true });
+        let mode = Packet::Mode(Mode { width: 1600, height: 900, refresh_millihertz: 60_000 });
+        let clip = Packet::Clipboard("café".into());
+        let hello = new_guest_view(None).outgoing().into_iter().next().unwrap();
+
+        let (win_helper, win_guest) =
+            route_outgoing(vec![hello.clone(), input.clone(), mode.clone(), clip.clone()], false);
+        assert_eq!(win_helper.len(), 3);
+        assert_eq!(win_guest.len(), 1);
+
+        let (lin_helper, lin_guest) = route_outgoing(vec![hello, input, mode, clip], true);
+        assert!(lin_helper.is_empty());
+        assert_eq!(lin_guest.len(), 4);
+    }
+
+    #[test]
+    fn pixel_format_accepts_hdr_10bit_and_fp16() {
+        assert_eq!(
+            pixel_format(DXGI_FORMAT_R10G10B10A2_UNORM).unwrap(),
+            PixelFormat::Xbgr2101010Pq { sdr_white_nits: 0 }
+        );
+        assert_eq!(pixel_format(DXGI_FORMAT_R16G16B16A16_FLOAT).unwrap(), PixelFormat::Rgba16F);
     }
 }

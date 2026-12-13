@@ -38,6 +38,9 @@ pub const REPORT_PATH: &str = r"Guesthouse\report.ps1";
 /// screen's, from the root of its Windows volume. `report.ps1` names it as `C:\Guesthouse\hosts.txt`.
 /// Written before each start; with none, the guest lets nobody in by those rules.
 pub const HOSTS_PATH: &str = r"Guesthouse\hosts.txt";
+/// Present on a Windows guest's disk when this boot has no GPU assigned (the first setup boot or a
+/// CPU-only machine), so `report.ps1` skips waiting for a non-Microsoft GPU driver.
+pub const NO_GPU_PATH: &str = r"Guesthouse\no-gpu.txt";
 
 /// What [`HOSTS_PATH`] holds: the network the machine is on, `shared` or `bridged`, then this PC's
 /// addresses, a line each. On the shared network the guest also lets in its default gateway, which

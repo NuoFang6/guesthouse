@@ -20,6 +20,45 @@ pub struct Device {
 }
 
 impl Device {
+    /// A device on the hardware card matching `preferred` (case-insensitive exact or substring),
+    /// falling back to [`Self::on_largest_card`] when `preferred` is `None` or not found.
+    pub fn on_preferred_card(preferred: Option<&str>) -> windows::core::Result<Self> {
+        if let Some(wanted) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+            let needle = wanted.to_lowercase();
+            // SAFETY: COM calls on interfaces this owns.
+            unsafe {
+                if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                    let mut fallback: Option<(IDXGIAdapter1, String)> = None;
+                    let mut index = 0;
+                    while let Ok(adapter) = factory.EnumAdapters1(index) {
+                        index += 1;
+                        let Ok(description) = adapter.GetDesc1() else { continue };
+                        if (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                            continue;
+                        }
+                        let name = String::from_utf16_lossy(&description.Description)
+                            .trim_end_matches('\0')
+                            .to_owned();
+                        let lower = name.to_lowercase();
+                        if lower == needle {
+                            if let Ok(dev) = Self::on(&adapter, name) {
+                                return Ok(dev);
+                            }
+                        } else if fallback.is_none() && lower.contains(&needle) {
+                            fallback = Some((adapter, name));
+                        }
+                    }
+                    if let Some((adapter, name)) = fallback
+                        && let Ok(dev) = Self::on(&adapter, name)
+                    {
+                        return Ok(dev);
+                    }
+                }
+            }
+        }
+        Self::on_largest_card()
+    }
+
     /// A device on the card with the most memory of its own, the one a VM gets by default.
     pub fn on_largest_card() -> windows::core::Result<Self> {
         // SAFETY: COM calls on interfaces this owns.

@@ -352,6 +352,15 @@ impl Main {
         let names: Vec<String> = status.machines.iter().map(|machine| machine.name.clone()).collect();
         let preferred = view_model::preferred_machine_name(&status.machines);
         self.end_stopped_console();
+        if let Some(wanted) = self.pending_open.clone()
+            && names.contains(&wanted)
+        {
+            self.pending_open = None;
+            self.enter(wanted, Section::Overview);
+            self.follow_draft();
+            self.refresh_selected_preview(true);
+            return;
+        }
         match &self.selected {
             Some(name) if !names.contains(name) => {
                 self.select(preferred);

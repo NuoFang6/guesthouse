@@ -214,6 +214,7 @@ pub(crate) fn volumes(disk: &VirtualDisk) -> Result<Vec<Volume>, String> {
 fn refresh_windows_disk(
     disk: &Path,
     card: Option<&Card>,
+    has_gpu_this_boot: bool,
     nvapi_wrapper: bool,
     shares: &[Share],
     hosts: Option<&str>,
@@ -230,6 +231,11 @@ fn refresh_windows_disk(
         .ok_or_else(|| format!("{} has no volume with Windows on it.", disk.display()))?;
     // Before anything is written in it, at every start, so a guest made before it has it too.
     give_guest_folder(&windows)?;
+    if has_gpu_this_boot {
+        let _ = windows.remove_file(crate::guest::NO_GPU_PATH);
+    } else {
+        windows.write(crate::guest::NO_GPU_PATH, "no gpu this boot\n").map_err(|error| error.to_string())?;
+    }
     if let Some(card) = card {
         let folder = card.driver_folder.as_ref().ok_or_else(|| {
             format!(

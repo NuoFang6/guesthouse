@@ -39,8 +39,23 @@ impl Main {
                 }
             }
             Message::Created(ended) => {
-                if let Some(making) = &mut self.making {
-                    making.ended = Some(ended);
+                if ended.is_some() {
+                    if let Some(making) = &mut self.making {
+                        making.ended = Some(ended);
+                    }
+                } else if let Some(making) = self.making.take() {
+                    self.form = Form::default();
+                    let name = making.name;
+                    let exists =
+                        self.status().is_some_and(|status| status.machines.iter().any(|m| m.name == name));
+                    if exists {
+                        self.pending_open = None;
+                        self.enter(name, Section::Overview);
+                    } else {
+                        self.pending_open = Some(name);
+                        self.page = Page::Home;
+                        self.retry_service();
+                    }
                 }
             }
             Message::Navigate(Some(tag)) if tag == NEW_TAG => self.go(Page::New),

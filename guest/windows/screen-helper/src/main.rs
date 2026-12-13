@@ -12,6 +12,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod clipboard;
+#[cfg(windows)]
 mod display;
 #[cfg(windows)]
 mod inject;
@@ -170,6 +172,11 @@ fn serve(mut stream: impl std::io::Read) {
                     log!("screen helper: {}x{} asked: {said}", mode.width, mode.height);
                     injector.forget_monitor();
                     nudge::frames_soon();
+                }
+                Packet::Clipboard(text) => {
+                    if let Err(error) = clipboard::set_text(&text) {
+                        log!("screen helper: clipboard: {error}");
+                    }
                 }
                 _ => {}
             }

@@ -224,13 +224,17 @@ if ($port) {
     [void]$listener.BeginInvoke()
 }
 
-# The card's driver can take a while to start after Windows does.
-$waitedSeconds = 0
-while ($waitedSeconds -lt 120) {
-    $cards = @(Get-CimInstance -ClassName Win32_VideoController | Where-Object { $_.Name -notlike 'Microsoft*' })
-    if ($cards.Count -gt 0) { break }
-    Start-Sleep -Seconds 5
-    $waitedSeconds += 5
+# The card's driver can take a while to start after Windows does. Skip the wait on boots the host
+# started without a GPU (the first setup boot or a CPU-only machine).
+$noGpu = Test-Path -LiteralPath 'C:\Guesthouse\no-gpu.txt' -PathType Leaf
+if (-not $noGpu) {
+    $waitedSeconds = 0
+    while ($waitedSeconds -lt 120) {
+        $cards = @(Get-CimInstance -ClassName Win32_VideoController | Where-Object { $_.Name -notlike 'Microsoft*' })
+        if ($cards.Count -gt 0) { break }
+        Start-Sleep -Seconds 5
+        $waitedSeconds += 5
+    }
 }
 
 foreach ($card in Get-CimInstance -ClassName Win32_VideoController) {
@@ -636,6 +640,11 @@ if (Test-Path -LiteralPath $screenScript) {
 }
 
 Send-Line 'report done'
+# Watch remoteman's host logs after signalling report done so setup completion and the first-boot
+# reboot never wait 3 minutes behind diagnostic log tailing.
+if (-not $noGpu -and (Get-Command Watch-ScreenHost -ErrorAction SilentlyContinue)) {
+    try { Watch-ScreenHost } catch { }
+}
 # The port stays open for the listener, so the host can still ask the guest to shut down. The task
 # has no time limit, and this ends with the guest.
 while ($listener) { Start-Sleep -Seconds 3600 }

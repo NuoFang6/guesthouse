@@ -4,6 +4,17 @@
 use super::*;
 
 impl<W: Work> Service<W> {
+    /// The GPU name assigned to `name` (`Card::Named` or the host's default card for `Card::Default`),
+    /// so `guesthouse-viewer.exe` opens on the machine's own adapter on multi-GPU PCs.
+    pub(super) fn viewer_card(&self, name: &str) -> Option<String> {
+        let chosen = self.machines.lock().get(name)?.settings.card.clone();
+        match chosen {
+            Card::Named(card) => Some(card),
+            Card::Default => self.cards().into_iter().find(|c| c.default).map(|c| c.name),
+            Card::None => None,
+        }
+    }
+
     pub(super) fn view(&self, asked: &str) -> Answer {
         let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
         if self.machines.lock()[&name].stop.is_none() {
@@ -22,7 +33,8 @@ impl<W: Work> Service<W> {
                 ),
             };
         }
-        match self.work.open_viewer(&vm_id(&name), &name, linux) {
+        let card = self.viewer_card(&name);
+        match self.work.open_viewer(&vm_id(&name), &name, linux, card.as_deref()) {
             Ok(()) => Answer::Ok,
             Err(reason) => Answer::Refused { reason },
         }

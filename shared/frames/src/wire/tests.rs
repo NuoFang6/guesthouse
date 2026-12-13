@@ -241,3 +241,17 @@ fn the_cursor_is_the_bytes_the_driver_writes() {
         )
     );
 }
+
+#[test]
+fn clipboard_packet_roundtrips_utf8_and_rejects_oversized_or_bad_utf8() {
+    let text = "café — 日本語\nline2".to_owned();
+    let encoded = Packet::Clipboard(text.clone()).encode();
+    assert_eq!(Packet::decode(&encoded[4..]), Ok(Packet::Clipboard(text)));
+
+    let mut bad_utf8 = Packet::Clipboard("a".into()).encode();
+    *bad_utf8.last_mut().unwrap() = 0xff;
+    assert_eq!(Packet::decode(&bad_utf8[4..]), Err(WireError::Malformed));
+
+    let too_big = Packet::Clipboard("x".repeat(MOST_CLIPBOARD_BYTES + 1)).encode();
+    assert_eq!(Packet::decode(&too_big[4..]), Err(WireError::Malformed));
+}

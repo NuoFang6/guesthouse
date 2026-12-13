@@ -72,7 +72,8 @@ impl<W: Work> Service<W> {
                 reason: format!("{name} is still setting Windows up; its screen isn't ready yet."),
             };
         }
-        match self.work.open_mcp_screen(&vm_id(&name), &name, linux) {
+        let card = self.viewer_card(&name);
+        match self.work.open_mcp_screen(&vm_id(&name), &name, linux, card.as_deref()) {
             Ok(pipe) => Answer::McpScreen { pipe },
             Err(reason) => Answer::Refused { reason },
         }
@@ -94,7 +95,8 @@ impl<W: Work> Service<W> {
                 reason: format!("{name} is still setting Windows up; its screen isn't ready yet."),
             };
         }
-        match self.work.capture_preview(&vm_id(&name), &name, linux) {
+        let card = self.viewer_card(&name);
+        match self.work.capture_preview(&vm_id(&name), &name, linux, card.as_deref()) {
             Ok(()) => Answer::Ok,
             Err(reason) => Answer::Refused { reason },
         }

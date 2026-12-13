@@ -176,6 +176,7 @@ fn run(
         Guest::Windows => refresh_windows_disk(
             &disk,
             card.as_ref(),
+            card.is_some() && record.installed,
             settings.nvapi_wrapper,
             &shares,
             hosts.as_deref(),

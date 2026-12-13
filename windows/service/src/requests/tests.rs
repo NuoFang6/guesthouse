@@ -245,7 +245,7 @@ impl Work for Pretend {
         self.ended.lock().unwrap().push(id.to_owned());
     }
 
-    fn open_viewer(&self, id: &str, _name: &str, linux: bool) -> Result<(), String> {
+    fn open_viewer(&self, id: &str, _name: &str, linux: bool, _card: Option<&str>) -> Result<(), String> {
         self.viewers.lock().unwrap().push((id.to_owned(), linux));
         Ok(())
     }
@@ -330,7 +330,13 @@ impl Work for Pretend {
         self.downloads.as_deref()
     }
 
-    fn open_mcp_screen(&self, id: &str, _name: &str, _linux: bool) -> Result<String, String> {
+    fn open_mcp_screen(
+        &self,
+        id: &str,
+        _name: &str,
+        _linux: bool,
+        _card: Option<&str>,
+    ) -> Result<String, String> {
         Ok(format!(r"\\.\pipe\guesthouse-mcp-{id}"))
     }
 }

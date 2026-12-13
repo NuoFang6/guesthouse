@@ -83,14 +83,16 @@ fn has_live_viewer(name: &str) -> bool {
 /// Shows the running machine HCS knows by `id` in a viewer of its own, titled `name`, even when the
 /// guest's screen hasn't answered yet, which it gets once it does. Only a Windows guest (not
 /// `linux`) has a session helper.
-pub fn open(id: &str, name: &str, linux: bool) -> Result<(), String> {
-    let pid = open_with_args(id, name, linux, &[])?;
+pub fn open(id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
+    let mut args = Vec::new();
+    push_card_arg(&mut args, card);
+    let pid = open_with_args(id, name, linux, &args)?;
     record_live_viewer(name, pid);
     Ok(())
 }
 
 /// Saves a one-shot preview JPEG for `name` when no live viewer window is open for it.
-pub fn capture_preview(id: &str, name: &str, linux: bool) -> Result<(), String> {
+pub fn capture_preview(id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
     if has_live_viewer(name) {
         return Ok(());
     }
@@ -102,8 +104,17 @@ pub fn capture_preview(id: &str, name: &str, linux: bool) -> Result<(), String> 
         }
         map.insert(name.to_owned(), Instant::now());
     }
-    open_with_args(id, name, linux, &["--snapshot"])?;
+    let mut args = vec!["--snapshot"];
+    push_card_arg(&mut args, card);
+    open_with_args(id, name, linux, &args)?;
     Ok(())
+}
+
+pub(super) fn push_card_arg<'a>(args: &mut Vec<&'a str>, card: Option<&'a str>) {
+    if let Some(card) = card.map(str::trim).filter(|c| !c.is_empty() && !c.contains('"')) {
+        args.push("--card");
+        args.push(card);
+    }
 }
 
 pub(super) fn open_with_args(id: &str, name: &str, linux: bool, args: &[&str]) -> Result<u32, String> {

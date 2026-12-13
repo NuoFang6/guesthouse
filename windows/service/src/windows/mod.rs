@@ -187,8 +187,8 @@ impl Work for HostWork {
         log(text);
     }
 
-    fn open_viewer(&self, id: &str, name: &str, linux: bool) -> Result<(), String> {
-        let opened = viewer::open(id, name, linux);
+    fn open_viewer(&self, id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
+        let opened = viewer::open(id, name, linux, card);
         log(&format!(
             "{name}'s viewer: {}",
             opened.as_ref().map_or_else(|error| error.as_str(), |()| "started")
@@ -196,8 +196,14 @@ impl Work for HostWork {
         opened
     }
 
-    fn open_mcp_screen(&self, id: &str, name: &str, linux: bool) -> Result<String, String> {
-        let opened = mcp_screen::open(id, name, linux);
+    fn open_mcp_screen(
+        &self,
+        id: &str,
+        name: &str,
+        linux: bool,
+        card: Option<&str>,
+    ) -> Result<String, String> {
+        let opened = mcp_screen::open(id, name, linux, card);
         log(&format!(
             "{name}'s mcp screen: {}",
             opened.as_ref().map_or_else(|error| error.as_str(), String::as_str)
@@ -205,8 +211,8 @@ impl Work for HostWork {
         opened
     }
 
-    fn capture_preview(&self, id: &str, name: &str, linux: bool) -> Result<(), String> {
-        viewer::capture_preview(id, name, linux)
+    fn capture_preview(&self, id: &str, name: &str, linux: bool, card: Option<&str>) -> Result<(), String> {
+        viewer::capture_preview(id, name, linux, card)
     }
 
     fn end(&self, id: &str) {

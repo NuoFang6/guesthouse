@@ -40,6 +40,9 @@ impl Main {
             UiAction::CloseMoreMenu => self.more_menu_open = false,
             UiAction::OpenNewMachine => {
                 self.more_menu_open = false;
+                if !self.busy() {
+                    self.making = None;
+                }
                 self.go(Page::New);
                 if self.form.choice.is_none() {
                     self.choose(CHOICES[0]);
@@ -315,7 +318,7 @@ impl Main {
         }
     }
 
-    fn retry_service(&self) {
+    pub(super) fn retry_service(&self) {
         if !self.live {
             return;
         }

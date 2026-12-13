@@ -133,7 +133,8 @@ impl GuestView {
                 Message::Release(_) | Message::Hello(_) | Message::CursorWanted | Message::SyncWanted,
             )
             | Packet::Mode(_)
-            | Packet::Input(_) => Err(Refused::ViewerPacket),
+            | Packet::Input(_)
+            | Packet::Clipboard(_) => Err(Refused::ViewerPacket),
         }
     }
 
@@ -196,6 +197,11 @@ impl GuestView {
     /// The person's keyboard or pointer, for the guest.
     pub fn input(&mut self, input: Input) {
         self.outgoing.push(Packet::Input(input));
+    }
+
+    /// Plain text to place on a Windows guest's clipboard.
+    pub fn clipboard(&mut self, text: String) {
+        self.outgoing.push(Packet::Clipboard(text));
     }
 
     /// What to send the guest now.
