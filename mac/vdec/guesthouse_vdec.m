@@ -118,12 +118,16 @@ static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCo
 	size_t y_bytes = w * h;
 	size_t uv_bytes = w * uv_h;
 	size_t total = y_bytes + uv_bytes;
-	uint8_t *packed = malloc(total);
+	const uint8_t *y_src = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+	size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+	const uint8_t *uv_src = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+	size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+	/* The rows below are read by the buffer's width and height; read them only from two planes
+	 * that hold that many rows of at least that many bytes. */
+	bool fits = CVPixelBufferGetPlaneCount(pb) == 2 && y_src && uv_src && y_stride >= w && uv_stride >= w &&
+		    CVPixelBufferGetHeightOfPlane(pb, 0) >= h && CVPixelBufferGetHeightOfPlane(pb, 1) >= uv_h;
+	uint8_t *packed = fits ? malloc(total) : NULL;
 	if (packed) {
-		const uint8_t *y_src = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
-		size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
-		const uint8_t *uv_src = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
-		size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 		for (size_t row = 0; row < h; row++)
 			memcpy(packed + row * w, y_src + row * y_stride, w);
 		for (size_t row = 0; row < uv_h; row++)
@@ -238,7 +242,9 @@ static size_t find_start_code(const uint8_t *buf, size_t len, size_t off, size_t
 }
 
 static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t len, uint64_t pts, bool decode_vcl) {
-	uint8_t *avcc = decode_vcl ? malloc(len + 64) : NULL;
+	/* A unit behind a 3-byte start code grows by one byte (its 4-byte length), and every unit
+	 * takes at least 4 bytes of the input, so the AVCC copy is at most len + len / 4. */
+	uint8_t *avcc = decode_vcl ? malloc(len + len / 4 + 4) : NULL;
 	size_t avcc_len = 0;
 	size_t pos = 0, sc_len = 0;
 
