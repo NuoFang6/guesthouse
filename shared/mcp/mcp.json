@@ -1,11 +1,11 @@
 {
-  "version": "0.1.0",
+  "version": "0.1.1",
   "base": "https://files.ruxn.com/p/ruxn-mcp/",
   "targets": {
     "windows_x86_64": {
       "mcp": {
-        "file": "ruxn-mcp-0.1.0-windows-x86_64.exe",
-        "sha256": "96eefd872a1a91cc77393a1af3004574ff88910f757c4e9cf763b7513818ae13"
+        "file": "ruxn-mcp-0.1.1-windows-x86_64.exe",
+        "sha256": "ebadaeae146461338c1413c300fbf13b4ce7f914f19fdf696f1efbeed9e7e99e"
       },
       "remoteman_ctl": {
         "file": "remoteman-ctl-0.1.0-windows-x86_64.exe",
@@ -14,8 +14,8 @@
     },
     "linux_x86_64": {
       "mcp": {
-        "file": "ruxn-mcp-0.1.0-linux-x86_64",
-        "sha256": "9693de60545e8f26580567c7972c2b3c79f7d50a245f3a2325912ad4d01c892c"
+        "file": "ruxn-mcp-0.1.1-linux-x86_64",
+        "sha256": "7d532b041874ddc5ae7a3b3c09d53e28a586910b463133a72d1e55f20d8dbdc3"
       },
       "remoteman_ctl": {
         "file": "remoteman-ctl-0.1.0-linux-x86_64",
