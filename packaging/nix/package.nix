@@ -18,8 +18,8 @@
   libgbm,
   libglvnd,
   libcap_ng,
+  libxcb,
   libxkbcommon,
-  xorg,
   wayland,
   vulkan-loader,
   fontconfig,
@@ -109,8 +109,8 @@ stdenvNoCC.mkDerivation {
     libdrm
     libgbm
     libcap_ng
+    libxcb
     libxkbcommon
-    xorg.libxcb
     stdenv.cc.cc.lib
   ];
 
