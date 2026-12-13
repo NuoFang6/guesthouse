@@ -287,6 +287,24 @@ fn apfs_snapshots_duplicate_carry_report_and_modals() {
 }
 
 #[test]
+fn a_hidden_tick_leaves_telemetry_due_when_the_window_returns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut shell = MockShell::new();
+    shell.window_hidden = true;
+    shell.metal = Some(Default::default());
+    let mut app = make_test_app(tmp.path(), Arc::new(shell));
+    app.gpu_info = None;
+    app.handle_message(AppMsg::Tick);
+    assert!(app.gpu_info.is_none());
+
+    let mut shown = MockShell::new();
+    shown.metal = Some(Default::default());
+    app.shell = Arc::new(shown);
+    app.handle_message(AppMsg::Tick);
+    assert!(app.gpu_info.is_some());
+}
+
+#[test]
 fn decodes_rmfs_snapshot_into_png() {
     let mut raw = Vec::new();
     raw.extend_from_slice(&0x5346_4D52u32.to_le_bytes()); // RMFS

@@ -53,6 +53,7 @@ unsafe extern "C" {
     fn gh_mac_open_url(url: *const c_char);
     fn gh_mac_activate_app();
     fn gh_mac_activate_pid(pid: c_int) -> bool;
+    fn gh_mac_window_visible() -> bool;
     fn gh_mac_request_redraw();
     fn gh_mac_set_window_blur(blur_radius: c_int);
     fn gh_mac_notify(identifier: *const c_char, title: *const c_char, body: *const c_char);
@@ -309,6 +310,10 @@ impl Shell for NativeShell {
         unsafe { gh_mac_activate_pid(pid as c_int) }
     }
 
+    fn window_visible(&self) -> bool {
+        unsafe { gh_mac_window_visible() }
+    }
+
     fn request_redraw(&self) {
         unsafe { gh_mac_request_redraw() };
     }
@@ -378,6 +383,7 @@ pub struct MockShell {
     pub defaults_str: Mutex<HashMap<String, String>>,
     pub defaults_str_arr: Mutex<HashMap<String, Vec<String>>>,
     pub defaults_int: Mutex<HashMap<String, i64>>,
+    pub window_hidden: bool,
     pub window_blur: Mutex<Option<i32>>,
     pub notifications: Mutex<Vec<(String, String, String)>>,
     pub revealed: Mutex<Vec<String>>,
@@ -472,6 +478,9 @@ impl Shell for MockShell {
         self.urls.lock().unwrap().push(url.into());
     }
     fn activate_app(&self) {}
+    fn window_visible(&self) -> bool {
+        !self.window_hidden
+    }
     fn request_redraw(&self) {}
     fn set_window_blur(&self, blur_radius: i32) {
         *self.window_blur.lock().unwrap() = Some(blur_radius);

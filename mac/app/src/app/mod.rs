@@ -118,6 +118,7 @@ pub struct App {
     pub pending_import: Option<PathBuf>,
     last_telemetry_at: Instant,
     last_thumb_at: Instant,
+    thumbnail_frames: thumbnails::Frames,
 }
 
 impl App {
@@ -206,6 +207,7 @@ impl App {
             pending_import: opts.import_path.clone(),
             last_telemetry_at: Instant::now() - Duration::from_secs(10),
             last_thumb_at: Instant::now() - Duration::from_secs(10),
+            thumbnail_frames: Default::default(),
         };
         app.reload_machines();
         app.sync_menu_bar();
@@ -799,25 +801,16 @@ impl App {
     fn on_tick(&mut self) -> bool {
         self.check_driver_releases(false);
         let mut changed = self.screen.reap();
-        if self.last_telemetry_at.elapsed() >= Duration::from_secs(2) {
+        let visible = self.shell.window_visible();
+        if visible && self.last_telemetry_at.elapsed() >= Duration::from_secs(2) {
             self.last_telemetry_at = Instant::now();
-            let dir = self.machines_dir();
-            let tx = self.tx.clone();
-            thread::Builder::new()
-                .name("telemetry-tick".into())
-                .spawn(move || {
-                    if let Ok(snap) = telemetry::collect(&dir) {
-                        let _ = tx.send(AppMsg::Telemetry(snap));
-                    }
-                })
-                .ok();
-            self.gpu_info = self.shell.metal_gpu_info();
+            self.refresh_telemetry_now();
         }
-        if self.last_thumb_at.elapsed() >= Duration::from_secs(3) {
+        if visible && self.last_thumb_at.elapsed() >= Duration::from_secs(3) {
             self.last_thumb_at = Instant::now();
             let running: Vec<String> =
                 self.machines.iter().filter(|m| m.is_running()).map(|m| m.machine.id.clone()).collect();
-            thumbnails::fetch_async(running, self.support_dir.clone(), self.tx.clone());
+            self.thumbnail_frames.fetch_async(running, self.support_dir.clone(), self.tx.clone());
         }
         if self.machines.iter().any(|m| {
             m.state == "starting" && m.starting_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(12))

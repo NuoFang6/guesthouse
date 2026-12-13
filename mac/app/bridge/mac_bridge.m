@@ -9,6 +9,7 @@
 #import <UserNotifications/UserNotifications.h>
 #import <dlfcn.h>
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -291,6 +292,25 @@ void gh_mac_set_window_blur(int blur_radius) {
     } else {
         dispatch_async(dispatch_get_main_queue(), apply);
     }
+}
+
+// The event loop is off the main thread. Observe AppKit there on its own queue,
+// without making a tick wait for the UI (which joins the loop on quit).
+bool gh_mac_window_visible(void) {
+    static atomic_bool visible = true;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            void (^update)(NSNotification *) = ^(NSNotification *note) {
+                (void)note;
+                atomic_store(&visible, (NSApp.occlusionState & NSApplicationOcclusionStateVisible) != 0);
+            };
+            [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeOcclusionStateNotification
+                                                            object:NSApp queue:nil usingBlock:update];
+            update(nil);
+        });
+    });
+    return atomic_load(&visible);
 }
 
 void gh_mac_request_redraw(void) {

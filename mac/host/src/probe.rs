@@ -175,6 +175,8 @@ fn parse_status(line: &str) -> serde_json::Value {
             numbers.insert(pair[0].to_string(), n.into());
         } else if let Ok(flag) = pair[1].parse::<bool>() {
             numbers.insert(pair[0].to_string(), flag.into());
+        } else if pair[0] == "kosm" && matches!(pair[1], "on" | "off") {
+            numbers.insert("kosm".into(), (pair[1] == "on").into());
         } else if pair[0] == "picture" {
             numbers.insert("picture".into(), pair[1].into());
         }
@@ -263,6 +265,10 @@ mod tests {
         assert_eq!(status["picture"], "1024x768");
         assert_eq!(status["spoiled"], false);
         assert_eq!(parse_status("ok spoiled true")["spoiled"], true);
+        let desktop = parse_status("ok published 10 kosm on shown 42 cursor 5");
+        assert_eq!(desktop["kosm"], true);
+        assert_eq!(desktop["shown"], 42);
+        assert_eq!(parse_status("ok kosm off shown 42")["kosm"], false);
     }
 
     #[test]
