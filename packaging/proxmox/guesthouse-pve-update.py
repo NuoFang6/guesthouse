@@ -17,6 +17,13 @@ PACKAGE_DAEMON = "/usr/libexec/guesthouse/guesthouse-daemon"
 HOME_DAEMON = ".local/lib/guesthouse/current/guesthouse-daemon"
 SET = ("guesthouse", "guesthouse-pve", "pve-qemu-kvm")
 VIRGL = "libvirglrenderer1"
+# Match the native-context arguments and build suffixes recognized by guesthouse-pve-native.sh.
+NATIVE_CONTEXT_ARGS = re.compile(
+    r"""(?:^|[\s'"])name=opt/guesthouse/amd-mode,string=native(?:[,\s'"]|$)"""
+    r"""|(?:^|[.,\s'"])(?:drm_native_context|property=drm_native_context,value)=(?:on|yes|true|1)(?:[,\s'"]|$)"""
+)
+PRIVATE_VIRGL = re.compile(r"\+virgl130(?:~test.*)?$")
+SYSTEM_AMD_VIRGL = re.compile(r"\+virgl1(?:\+|$)")
 APT = ("-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=",
        "-o", "Debug::NoLocking=true")
 VERSION = r"[0-9][A-Za-z0-9.+:~\-]*"
@@ -181,7 +188,7 @@ def vm_settings(text):
     section = current
     for line in text.splitlines():
         if line.startswith("["):
-            section = pending if line.strip() == "[PENDING]" else None
+            section = pending if line.rstrip().upper() in ("[PENDING]", "[PVE:PENDING]") else None
         elif section is not None and ": " in line:
             key, value = line.split(": ", 1)
             if key in ("args", "hookscript", "delete"):
@@ -302,7 +309,7 @@ def snippet(vmid, volume, gpupv):
 def gpu_devices(config):
     args = config.get("args", "")
     return (re.search(r"(?:^|\s)-device\s+gpupv-[\w-]+(?:,|\s|$)", args),
-            re.search(r"\bdrm_native_context=(?:on|true|1)(?:[,\s]|$)", args))
+            NATIVE_CONTEXT_ARGS.search(args))
 
 
 def active_daemon(vmid):
@@ -338,7 +345,13 @@ def effects(changes, packages, gpupv, native, hook, daemon, state):
         print(f"  This plan keeps the installed QEMU{why}." if packages[qemu].version else
               "  No installed pve-qemu-kvm in this plan.")
     if native:
-        if VIRGL in changes:
+        target = changes.get(qemu, packages[qemu].version) or ""
+        private_virgl = PRIVATE_VIRGL.search(target)
+        if qemu in changes and not (private_virgl or SYSTEM_AMD_VIRGL.search(target)):
+            print("  Warning: replacement QEMU lacks a known AMD native context build marker.")
+        if private_virgl:
+            print("  The selected QEMU uses its private virglrenderer, which is updated with the QEMU package.")
+        elif VIRGL in changes:
             print(f"  This plan replaces virglrenderer with {changes[VIRGL]} for the next start.")
             affected = True
         else:

@@ -1,7 +1,8 @@
 # Builds Proxmox VE's QEMU package with the GPU-PV devices, the way packaging/proxmox/build-pve-qemu-kvm.sh
 # does on a PC, from the pve-qemu-kvm that Proxmox's repository has that day. So a patch that stops
 # applying to a new release of Proxmox's fails here, not on someone's host. QEMU takes a long time, so a
-# PR only runs it when the patch or the script changes, and a PR or a push publishes nothing.
+# PR only runs it for changes to the patches, build scripts or this workflow. A PR also builds the
+# variant with a private virglrenderer for AMD native context. A PR or a push publishes nothing.
 #
 # The nightly run and a manual one put a new package in the testing suite of pkg.ruxn.com/proxmox, signed,
 # with a build attestation. The nightly builds when Proxmox has a new release, or when the patches aren't
@@ -25,7 +26,12 @@ on:
   schedule:
     - cron: "43 3 * * *"
   pull_request:
-    paths: [qemu/qemu-gpupv.patch, qemu/qemu-host-loopback.patch, packaging/proxmox/build-pve-qemu-kvm.sh, .github/workflows/proxmox.yml]
+    paths:
+      - qemu/qemu-gpupv.patch
+      - qemu/qemu-host-loopback.patch
+      - packaging/proxmox/build-pve-qemu-kvm.sh
+      - packaging/proxmox/private-virgl.sh
+      - .github/workflows/proxmox.yml
   push:
     branches: [main]
     paths: [qemu/qemu-gpupv.patch, qemu/qemu-host-loopback.patch, packaging/proxmox/build-pve-qemu-kvm.sh, .github/workflows/proxmox.yml]
@@ -98,6 +104,31 @@ jobs:
             build/proxmox/SHA256SUMS
           retention-days: 30
           compression-level: 0
+
+  private-virgl:
+    name: pve-qemu-kvm with GPU-PV and AMD native context
+    needs: plan
+    if: github.event_name == 'pull_request' && needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and check the package with its own virglrenderer
+        env:
+          REF: ${{ needs.plan.outputs.ref }}
+          SUFFIX: ${{ needs.plan.outputs.suffix }}
+        run: sh packaging/proxmox/build-pve-qemu-kvm.sh --private-virgl --suffix "$SUFFIX" "$REF"
+      - name: Show more of the log
+        if: failure()
+        run: |
+          for log in build/proxmox-private-virgl/submodule.log build/proxmox-private-virgl/build.log; do
+            [ -f "$log" ] || continue
+            echo "::group::$log"
+            tail -n 300 "$log"
+            echo "::endgroup::"
+          done
 
   publish:
     name: publish in testing

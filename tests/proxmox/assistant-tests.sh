@@ -58,7 +58,7 @@ EOF_STUB
 # say exactly which words it received, including spaces in paths. The subcommands have their own tests.
 make_assistant() {
     mkdir -p "$R/run" "$T/scripts" "$R/media" "$R/etc/pve/lxc"
-    cp "$REPO/packaging/proxmox/guesthouse-pve"{,-host,-setup}.sh "$T/scripts/"
+    cp "$REPO/packaging/proxmox/guesthouse-pve"{,-host,-setup,-native}.sh "$T/scripts/"
     cat >>"$T/scripts/guesthouse-pve-host.sh" <<EOF_STUB
 host() { echo "host \$*" >>"$T/parts"; }
 EOF_STUB

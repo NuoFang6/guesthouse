@@ -103,9 +103,9 @@ It runs as root and puts in the `pve-qemu-kvm` with the GPU-PV devices from [the
 
 It writes the pin below in `/etc/apt/preferences.d/guesthouse-gpupv`, in place of `host`'s, and keeps what was there beside it as `guesthouse-gpupv.guesthouse-pve.save`, or with the time in its name when that's there already, as the plan says. apt passes over either without a word. It takes a hold off `pve-qemu-kvm`, as apt can't change a held package, and the pin keeps it from then on. Then `apt-get update`, and `apt-get install --no-remove --allow-downgrades pve-qemu-kvm` once a dry run of it removes nothing and takes a build with `+gpupv`. It names nothing else, and `--no-remove` refuses rather than removes. The suite's build may sort below what's installed, a build of your own or `testing`'s after a change to `stable`, hence `--allow-downgrades`, and the plan says so before it asks. When a step fails, as when apt would have to remove `qemu-server` and `proxmox-ve` for the suite's build, it puts back what it changed before, last first: the hold, the pin, the suite or the file it added, then `apt-get update`. The key stays. So a refusal leaves nothing that a later `apt full-upgrade` would act on. A dry run that takes nothing for a QEMU that lacks something counts as a failure too. When apt's run fails after dpkg has put the new package in, as when its script or another package's fails, nothing goes back: the pin belongs to what's installed then. It says so, and names `dpkg --configure -a` and `dpkg --audit`. Last, it reads the new QEMU's devices again, and says the `Guesthouse-Patches` of what it got.
 
-It does nothing when the QEMU that Proxmox starts has the GPU-PV devices and what `setup-vm.sh` gives them, and a hold or a pin keeps it, as `apt-cache policy` has it. When the pin keeps `pve-qemu-kvm` to the repository's builds but apt would put another in place of the one installed at the next `apt upgrade`, as for a build of your own without a hold, it says so, and so does `check`. QEMU ends with 0 for `-device NAME,help` whatever the name, so it reads what QEMU lists. A build of your own that's held stays, also with `--suite`, which then changes only the suite, and it says how to take the repository's in its place: `apt-mark unhold pve-qemu-kvm`, then `qemu` again. A held build that lacks something, such as `owner=`, is replaced. It doesn't compare `Guesthouse-Patches` with the Guesthouse that's installed, as Guesthouse's package doesn't say which patches its daemon was made with. The suite's set is what pairs the two, and the devices and their properties are what a VM needs to start, which the hookscript checks again at each start.
+It does nothing when the QEMU that Proxmox starts has the GPU-PV devices and what `setup-vm.sh` gives them, and a hold or a pin keeps it, as `apt-cache policy` has it. When the pin keeps `pve-qemu-kvm` to the repository's builds but apt would put another in place of the one installed at the next `apt upgrade`, as for a build of your own without a hold, it says so, and so does `check`. QEMU ends with 0 for `-device NAME,help` whatever the name, so it reads what QEMU lists. A build of your own that's held stays, also with `--suite`, which then changes only the suite, and it says how to take the repository's in its place: `apt-mark unhold pve-qemu-kvm`, then `qemu` again. On a host without AMD native context VMs, a held build that lacks something, such as `owner=`, is replaced. It doesn't compare `Guesthouse-Patches` with the Guesthouse that's installed, as Guesthouse's package doesn't say which patches its daemon was made with. The suite's set is what pairs the two, and the devices and their properties are what a VM needs to start, which the hookscript checks again at each start.
 
-VMs that run keep the QEMU they started with until they're next started, by a stop and start or `qm reboot`, not a restart inside the guest. It names those with the GPU. A Linux VM on AMD's native context needs a build against virglrenderer with AMD's part, which the repository's isn't, and it says so. It shows the plan with each step's undo, asks, and logs as `host` does, and stops on the same hosts, but needs no `/dev/kvm`. It ends with 1 when the QEMU it got still lacks something.
+VMs that run keep the QEMU they started with until they're next started, by a stop and start or `qm reboot`, not a restart inside the guest. It names those with the GPU. When a current or pending VM configuration asks for AMD native context, `qemu` refuses to replace QEMU with the repository build or lift a hold. Keep a [compatible build](#building-for-amd-native-context) on hold. This guard applies to the command. Check APT pins and holds before a separate system upgrade. It shows the plan with each step's undo, asks, and logs as `host` does, and stops on the same hosts, but needs no `/dev/kvm`. It ends with 1 when the QEMU it got still lacks something.
 
 To go back to Proxmox's own, put `host`'s pin back with `mv /etc/apt/preferences.d/guesthouse-gpupv.guesthouse-pve.save /etc/apt/preferences.d/guesthouse-gpupv`, or the `.save` with the time in its name that the plan named, then `apt update && apt install --allow-downgrades pve-qemu-kvm=VERSION` with Proxmox's version. With `host`'s pin, `apt full-upgrade` takes Proxmox's next release. The source stays, as Guesthouse's package comes from there too. Where there's no `.save`, as when `qemu` wrote the pin to no file, `host`'s pin goes there instead. The source may bring Guesthouse by then, as `host`, run after `qemu`, keeps both files and writes no pin of its own:
 
@@ -220,6 +220,28 @@ At the end it unpacks the package and looks in its QEMU's list for each device t
 The workflow `.github/workflows/proxmox.yml` runs the script for a pull request that changes the patch or the script, so a patch that stops applying fails there and names the patch and the file, and each night. At night `packaging/packages/proxmox-plan.sh` decides: it builds Proxmox's newest version when the repository has no package of it, or when the newest one's `Guesthouse-Patches` isn't the checkout's, and otherwise builds nothing. A build there goes into `testing`. A run by hand does the same for a version, or builds the suffix it's given. For a commit or a branch of `pve-qemu.git` it builds `+gpupv1`, and the publish step refuses it if that's published already. An index the plan can't read stops the night's run, rather than count from nothing.
 
 `11.1.3-2+gpupv1` and the `11.1.3-4+gpupv1` that runs here were built with the same steps, by hand, before the script. The script has built `11.1.3-4+gpupv1` too, in 11 minutes with three jobs, and its package has the same files, version and dependencies as the one that runs.
+
+### Building for AMD native context
+
+To run a Windows GPU-PV guest alongside a Linux VM using AMD native context, build
+QEMU with a private copy of virglrenderer. From a clone, for example:
+
+```sh
+packaging/proxmox/build-pve-qemu-kvm.sh --private-virgl --suffix +gpupv4 11.1.3-4
+```
+
+This puts `pve-qemu-kvm_11.1.3-4+gpupv4+virgl130~test1_amd64.deb` under
+`build/proxmox-private-virgl/`. It builds against virglrenderer 1.3.0 with the
+experimental AMD renderer and checks that the packaged QEMU loads its own copy
+from `/usr/lib/x86_64-linux-gnu/pve-qemu-kvm/`. The system library stays in place.
+The package records the source commit in `Guesthouse-Virgl`. With this option the
+fingerprint covers the private build recipe too.
+
+Use the local package with the hold described below. Run `guesthouse-pve check` and
+`guesthouse-pve update --dry-run` before restarting guests. Rebuild the package for
+updates to QEMU **and** the private renderer. Updating Debian's `libvirglrenderer1`
+alone leaves the bundled copy unchanged. Relevant pull requests build both variants.
+The nightly job still publishes the ordinary GPU-PV build only.
 
 ## Installing a build of your own
 
@@ -355,7 +377,7 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 - `setup-vm.sh` for more than one VM, and for a VM that isn't a copy of a Guesthouse machine.
 - GPU-PV on Proxmox with an NVIDIA or Intel card.
 - Live migration, HA and clusters, snapshots with or without RAM, suspend to disk, memory hotplug and the balloon.
-- Linux guests this way.
+- Linux guests with the Windows GPU-PV devices. Linux on AMD native context uses virtio-gpu instead.
 - A release's daemon between 0.7.1 and 0.7.4, and any `pve-qemu-kvm` other than the ones above.
 - A remote desktop session on 0.7.5's daemon with the video switches. Its codec probe ran, a session hasn't yet.
 - More than a few days' running.

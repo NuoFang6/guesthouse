@@ -4,9 +4,14 @@
 # package, so a Proxmox VM only gets the GPU-PV devices if this package has them. docs/proxmox.md says
 # how the package is used, and what has run with it.
 #
-# Usage: packaging/proxmox/build-pve-qemu-kvm.sh [--out FOLDER] [--suffix SUFFIX] REF
+# Usage: packaging/proxmox/build-pve-qemu-kvm.sh [--out FOLDER] [--suffix SUFFIX] [--private-virgl] REF
 #        packaging/proxmox/build-pve-qemu-kvm.sh [--out FOLDER] --patches-only
-#        packaging/proxmox/build-pve-qemu-kvm.sh [--out FOLDER] --fingerprint
+#        packaging/proxmox/build-pve-qemu-kvm.sh [--out FOLDER] [--private-virgl] --fingerprint
+#
+# --private-virgl is for local hardware trials of AMD native context. It appends +virgl130~test1
+# to SUFFIX, defaults to build/proxmox-private-virgl and includes the private library's recipe in
+# the fingerprint. Pull requests check this build separately. The nightly builds the regular package.
+# For a repeatable source selection pass a pve-qemu commit as REF.
 #
 # REF is what to build of Proxmox's pve-qemu.git: a version such as 11.1.3-4, which is the commit called
 # "bump version to 11.1.3-4", or a commit or a branch, or the word newest, which is the version of
@@ -36,7 +41,7 @@ SUFFIX=+gpupv1
 DEVICES='vmbus-bridge hv-timesync gpupv-global gpupv-vgpu gpupv-render'
 
 REPO=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
-OUT=$REPO/build/proxmox
+OUT=
 
 say() {
     printf '%s\n' "$*"
@@ -114,6 +119,15 @@ host_loopback_patch() {
 # them and without git's index lines. A patch file written again from the same code, with other commit
 # ids or dates, gives the same fingerprint, and a change to the code a new one.
 fingerprint() {
+    if [ -n "$private_virgl" ]; then
+        recipe=$(sha256sum "$REPO/packaging/proxmox/private-virgl.sh")
+        { say "${recipe%% *}"; patch_fingerprint "$1"; } | sha256sum | cut -c 1-16
+        return
+    fi
+    patch_fingerprint "$1"
+}
+
+patch_fingerprint() {
     for patch in "$1"/*.patch; do
         say "${patch##*/}"
         awk '/^diff --git / { diff = 1 } diff && !/^index [0-9a-f]+\.\.[0-9a-f]+/' "$patch"
@@ -153,6 +167,9 @@ check_devices() {
     rm -rf /tmp/gpupv-check
     dpkg-deb -x "$1" /tmp/gpupv-check
     qemu=/tmp/gpupv-check/usr/bin/qemu-system-x86_64
+    if [ -n "$private_virgl" ]; then
+        check_private_virgl "$1" "$qemu"
+    fi
     "$qemu" --version | head -n 1 | grep . || die "the package's QEMU doesn't start here."
     list=$("$qemu" -device help)
     for device in $DEVICES; do
@@ -204,6 +221,13 @@ inside() {
     version=$(dpkg-parsechangelog -S Version)$suffix
 
     mk-build-deps -i -r -t 'apt-get -y -qq --no-install-recommends' debian/control >/dev/null
+    if [ -n "$private_virgl" ]; then
+        # shellcheck source=packaging/proxmox/private-virgl.sh
+        . /script/private-virgl.sh
+        # Reject changed Proxmox rules before fetching or compiling the renderer.
+        private_virgl_rules
+        build_private_virgl
+    fi
     say "fetching QEMU's source and its subprojects"
     make submodule </dev/null >/build/submodule.log 2>&1 || {
         tail -n 20 /build/submodule.log
@@ -237,10 +261,12 @@ inside() {
 main() {
     patches_only=
     fingerprint_only=
+    private_virgl=
     while [ $# -gt 0 ]; do
         case $1 in
             --out) OUT=$2 && shift 2 ;;
             --suffix) SUFFIX=$2 && shift 2 ;;
+            --private-virgl) private_virgl=1 && shift ;;
             --patches-only) patches_only=1 && shift ;;
             --fingerprint) fingerprint_only=1 && shift ;;
             --inside)
@@ -257,6 +283,11 @@ main() {
         +[a-z0-9]*) ;;
         *) die "the suffix has to start with + and a letter or a digit, as $SUFFIX doesn't." ;;
     esac
+    if [ -n "$private_virgl" ]; then
+        SUFFIX=$SUFFIX+virgl130~test1
+        OUT=${OUT:-$REPO/build/proxmox-private-virgl}
+    fi
+    OUT=${OUT:-$REPO/build/proxmox}
     mkdir -p "$OUT"
     OUT=$(CDPATH='' cd -- "$OUT" && pwd)
     if [ -n "$fingerprint_only" ]; then
@@ -278,7 +309,7 @@ main() {
     image=${IMAGE:-$(sh "$REPO/packaging/images/image-of.sh" debian)}
     "$ENGINE" run --rm --security-opt label=disable -e "OWNER=$OWNER" -e DEBFULLNAME -e DEBEMAIL -e DEB_BUILD_OPTIONS \
         -v "$OUT:/build" -v "$REPO/packaging/proxmox:/script:ro" "$image" \
-        sh /script/build-pve-qemu-kvm.sh --inside "$1" "$SUFFIX" "$patches"
+        sh /script/build-pve-qemu-kvm.sh ${private_virgl:+"--private-virgl"} --inside "$1" "$SUFFIX" "$patches"
     say "the packages are in $OUT"
 }
 

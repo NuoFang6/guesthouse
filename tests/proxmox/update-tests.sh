@@ -266,3 +266,44 @@ test_update_requires_dry_run_and_rejects_apply_options() {
         'that applying updates is unsupported'
     [ ! -s "$T/dry-runs" ] || fail "it ran APT with an unsupported option"
 }
+
+test_update_distinguishes_private_virgl_from_the_system_library() {
+    make_update_host
+    echo 0.20.0-1 >"$S/candidate"
+    sed -i 's/^libvirglrenderer1 hi /libvirglrenderer1 ii /;
+        s/^pve-qemu-kvm .*/pve-qemu-kvm hi 11.1.3-4+gpupv4+virgl130~test1/' "$S/packages"
+    printf 'vga: virtio-gl\nargs: -fw_cfg name=opt/guesthouse/amd-mode,string=native\n' >"$R/etc/pve/qemu-server/144.conf"
+    cat >"$S/apt-plan" <<'EOF'
+2 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst guesthouse [0.19.2-1] (0.20.0-1 pkg.ruxn.com:testing [amd64])
+Inst libvirglrenderer1 [1.3.0-1+amd1] (1.3.0-2+amd1 local:testing [amd64])
+EOF
+    run_update --dry-run
+    exit_was 0
+    update_vm_said 144 'private virglrenderer.*updated with the QEMU package' 'how the library bundled in QEMU is updated'
+    update_vm_said 144 'no restart required' 'that a system library upgrade does not affect the private renderer'
+
+    sed -i 's/^pve-qemu-kvm .*/pve-qemu-kvm hi 11.1.3-4+virgl1+gpupv4/' "$S/packages"
+    run_update --dry-run
+    exit_was 0
+    update_vm_said 144 'replaces virglrenderer with 1\.3\.0-2\+amd1' 'the planned system library upgrade'
+    update_vm_did_not_say 144 'private virglrenderer' 'a bundled renderer for the legacy build'
+}
+
+test_update_warns_when_replacement_lacks_native_context_marker() {
+    make_update_host
+    echo 0.19.2-1 >"$S/candidate"
+    sed -i 's/^pve-qemu-kvm hi /pve-qemu-kvm ii /' "$S/packages"
+    printf 'vga: virtio-gl\n[PENDING]\nargs: -global driver=virtio-vga-gl,property=drm_native_context,value=yes\n' \
+        >"$R/etc/pve/qemu-server/144.conf"
+    printf 'vga: virtio-gl\n[snapshot]\nargs: -global virtio-vga-gl.drm_native_context=on\n' \
+        >"$R/etc/pve/qemu-server/145.conf"
+    cat >"$S/apt-plan" <<'EOF'
+1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst pve-qemu-kvm [11.1.3-4+virgl1+gpupv4] (11.1.3-5+gpupv1 pkg.ruxn.com:testing [amd64])
+EOF
+    run_update --dry-run
+    exit_was 0
+    update_vm_said 144 'replacement QEMU lacks a known AMD native context build marker' 'the incompatible QEMU replacement'
+    not_said 'VM 145:'
+}

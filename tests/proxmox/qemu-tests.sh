@@ -144,6 +144,7 @@ test_qemu_plans_the_repository_s_build_in_a_dry_run_and_changes_nothing() {
 
 test_qemu_puts_the_build_in_and_a_second_run_does_nothing() {
     make_qemu_host
+    printf 'args: -global virtio-vga-gl.drm_native_context=off\n[old]\nargs: -global virtio-vga-gl.drm_native_context=on\n' >"$R/etc/pve/qemu-server/144.conf"
     run_qemu --yes
     exit_was 0
     called "apt-get update"
@@ -360,11 +361,96 @@ test_qemu_names_the_vms_with_the_gpu_that_run() {
     said "VM 101 still runs on the QEMU it started with. A stop and start takes the new one, or qm reboot."
 }
 
-test_qemu_notes_a_vm_on_amd_s_native_context() {
+test_qemu_refuses_the_repository_for_native_context() {
     make_qemu_host
     printf 'args: -fw_cfg name=opt/guesthouse/amd-mode,string=native\nvga: virtio-gl\n' >"$R/etc/pve/qemu-server/144.conf"
     run_qemu --dry-run
-    said "VM 144 asks for AMD's native context, which needs a pve-qemu-kvm built against virglrenderer with AMD's part. pkg.ruxn.com/proxmox's isn't"
+    exit_was 2
+    said "VM 144 requires AMD native context"
+    not_said "Write /etc/apt/preferences.d"
+    run_qemu --yes
+    exit_was 2
+    said "--private-virgl"
+    [ ! -s "$T/calls" ] || fail "it ran: $(cat "$T/calls")"
+    [ "$(cat "$R/etc/apt/preferences.d/guesthouse-gpupv")" = "$HOST_PIN" ] || fail "the pin changed"
+}
+
+test_qemu_rechecks_native_context_after_planning() {
+    make_qemu_host
+    mv "$T/bin/curl" "$T/bin/curl.base"
+    cat >"$T/bin/curl" <<EOF
+#!/bin/sh
+printf 'args: -global virtio-vga-gl.drm_native_context=on\n' >"$R/etc/pve/qemu-server/144.conf"
+exec "$T/bin/curl.base" "\$@"
+EOF
+    chmod +x "$T/bin/curl"
+    run_qemu --yes
+    exit_was 2
+    said "VM 144 requires AMD native context"
+    [ ! -s "$T/calls" ] || fail "it ran: $(cat "$T/calls")"
+    [ "$(cat "$R/etc/apt/preferences.d/guesthouse-gpupv")" = "$HOST_PIN" ] || fail "the pin changed"
+}
+
+test_qemu_keeps_the_hold_for_pending_native_context_even_without_owner() {
+    make_qemu_host
+    sed -i 's/^pve-qemu-kvm .*/pve-qemu-kvm hi 11.1.3-4+virgl1+gpupv1/' "$S/packages"
+    cp "$S/new/devices" "$S/devices"
+    qemu_properties "$S" without-owner
+    printf 'vga: virtio-gl\n[PENDING]\nargs: -global virtio-vga-gl.drm_native_context=on\n' >"$R/etc/pve/qemu-server/144.conf"
+    run_qemu --yes --suite stable
+    exit_was 2
+    said "VM 144 requires AMD native context"
+    said "owner= on gpupv-global"
+    not_said "Take the hold off"
+    [ ! -s "$T/calls" ] || fail "it ran: $(cat "$T/calls")"
+    grep -q '^Suites: testing$' "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources" || fail "the suite changed"
+}
+
+test_qemu_needs_a_hold_to_keep_the_private_build_for_native_context() {
+    make_qemu_host
+    cp "$S/new/devices" "$S/devices"
+    qemu_properties "$S"
+    printf 'args: -device virtio-vga-gl,drm_native_context=true,blob=on\n' >"$R/etc/pve/qemu-server/144.conf"
+    sed -i 's/^pve-qemu-kvm .*/pve-qemu-kvm ii 11.1.3-4+gpupv4+virgl130~test1/' "$S/packages"
+    run_qemu --yes
+    exit_was 2
+    said "VM 144 requires AMD native context"
+    sed -i 's/^pve-qemu-kvm ii /pve-qemu-kvm hi /' "$S/packages"
+    run_qemu --yes
+    exit_was 0
+    said "Keep the hold for AMD native context on VM 144."
+    not_said "apt-mark unhold"
+    [ ! -s "$T/calls" ] || fail "it ran: $(cat "$T/calls")"
+}
+
+test_check_native_context_verifies_qemu_loads_private_virgl_with_amd() {
+    local directory=$R/usr/lib/x86_64-linux-gnu/pve-qemu-kvm
+    mkdir -p "$directory"
+    sed -i '/^libvirglrenderer1 /d; s/^pve-qemu-kvm .*/pve-qemu-kvm hi 11.1.3-4+gpupv4+virgl130~test1/' "$S/packages"
+    printf 'vga: virtio-gl\nargs: -global virtio-vga-gl.drm_native_context=on\n' >"$R/etc/pve/qemu-server/144.conf"
+    cat >"$T/bin/ldd" <<EOF
+#!/bin/sh
+[ "\$1" = "$R/usr/bin/qemu-system-x86_64" ] || exit 1
+printf '\tlibvirglrenderer.so.1 => %s (0x1234)\n' "\$(cat "$S/loaded-virgl")"
+EOF
+    chmod +x "$T/bin/ldd"
+
+    printf '%s\n' "$R/usr/lib/x86_64-linux-gnu/libvirglrenderer.so.1" >"$S/loaded-virgl"
+    printf 'amdgpu_ccmd_bo_va_op\n' >"$directory/libvirglrenderer.so.1"
+    run_check
+    exit_was 1
+    said "failed   VM 144: QEMU does not resolve its private virglrenderer."
+
+    printf '%s\n' "$directory/libvirglrenderer.so.1" >"$S/loaded-virgl"
+    printf 'virtio-gpu\n' >"$directory/libvirglrenderer.so.1"
+    run_check
+    exit_was 1
+    said "failed   VM 144: A Linux guest on AMD's native context, with virglrenderer 1.3.0, built without AMD's part."
+
+    printf 'amdgpu_ccmd_bo_va_op\n' >"$directory/libvirglrenderer.so.1"
+    run_check
+    exit_was 0
+    said "ok       VM 144: A Linux guest on AMD's native context, with QEMU's private virglrenderer 1.3.0 and AMD's part."
 }
 
 test_qemu_leaves_a_repository_file_that_is_off_by_hand() {
@@ -430,6 +516,7 @@ test_check_with_the_pin_says_the_suite_brings_proxmox_s_newest() {
 
 test_qemu_with_suite_only_changes_the_suite_of_a_held_build_with_everything() {
     make_qemu_host
+    printf 'args: -global virtio-vga-gl.drm_native_context=on\n' >"$R/etc/pve/qemu-server/144.conf"
     sed -i 's/^pve-qemu-kvm .*/pve-qemu-kvm hi 11.1.3-4+virgl1+gpupv3/' "$S/packages"
     cp "$S/new/devices" "$S/devices"
     qemu_properties "$S"
@@ -437,6 +524,7 @@ test_qemu_with_suite_only_changes_the_suite_of_a_held_build_with_everything() {
     run_qemu --suite stable --yes
     exit_was 0
     said "and a hold keeps it, so it stays as it is, and only the suite changes."
+    not_said "apt-mark unhold"
     said "Change /etc/apt/sources.list.d/guesthouse-gpupv.sources from testing to stable."
     said "apt-get update, so apt reads stable. It installs nothing."
     not_said "Write /etc/apt/preferences.d"
@@ -608,6 +696,13 @@ EOF
     run_check
     said "note     pve-qemu-kvm, kept: A pin keeps pve-qemu-kvm to builds with GPU-PV, and apt upgrade puts in 11.1.3-4+gpupv2 in its place."
     not_said "at priority 100"
+
+    printf 'args: -global driver=virtio-vga-gl,property=drm_native_context,value=on\n' >"$R/etc/pve/qemu-server/144.conf"
+    run_qemu --yes
+    exit_was 2
+    said "Check existing apt pins before upgrading."
+    not_said "Nothing to do."
+    [ ! -s "$T/calls" ] || fail "it ran: $(cat "$T/calls")"
 }
 
 # What qemu checks QEMU for is what setup-vm.sh always writes, read from the words it checks.

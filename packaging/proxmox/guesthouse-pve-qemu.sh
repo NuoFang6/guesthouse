@@ -169,14 +169,28 @@ qemu_vms_running() {
     done
 }
 
-# Linux VMs on AMD's native context need a build against a newer virglrenderer than Debian's, with AMD's part,
-# which the repository's isn't.
+# Protect both the current and pending args, even on a stopped VM. Ignore snapshots.
 qemu_native_vms() {
-    for conf in "$(file /etc/pve/qemu-server)"/*.conf; do
+    directory=$(file /etc/pve/qemu-server)
+    [ -d "$directory" ] && [ -r "$directory" ] && [ -x "$directory" ] || return 1
+    for conf in "$directory"/*.conf; do
         [ -f "$conf" ] || continue
         id=${conf##*/}
-        vm_line args "$(vm_config "$conf")" | grep -q 'amd-mode' && printf ' %s' "${id%.conf}"
+        id=${id%.conf}
+        case $id in *[!0-9]*) continue ;; esac
+        awk -v id="$id" -v native="$NATIVE_CONTEXT_ARGS" '
+            /^\[/ { snapshot = tolower($0) !~ /^\[(pve:)?pending\][[:space:]]*$/ }
+            !snapshot && /^args:/ && $0 ~ native {
+                printf " %s", id
+                exit
+            }
+        ' "$conf" || return 1
     done
+}
+
+refuse_native_replacement() {
+    [ -z "$lacks" ] || say "pve-qemu-kvm $version lacks: $lacks."
+    die "VM$natives requires AMD native context. $repo's GPU-PV build lacks it. Use a held pve-qemu-kvm with both GPU-PV and AMD support ($BUILD_SELF --private-virgl REF). Check existing apt pins before upgrading. Nothing was changed."
 }
 
 do_qemu_sources() {
@@ -387,6 +401,14 @@ qemu_command() {
         die "pve-qemu-kvm isn't installed, and Proxmox VE has it from the start. Put one back with apt install pve-qemu-kvm, then run this again."
     lacks=$(qemu_lacks) || die "$lacks, so what it lacks isn't known, and nothing is changed. Run that by hand to see why."
     has_all="pve-qemu-kvm $version has the GPU-PV devices and what setup-vm.sh gives them"
+    natives=$(qemu_native_vms) || die "Cannot read the local VM configurations. Nothing was changed."
+    hold_hint="For $repo's builds in its place: apt-mark unhold pve-qemu-kvm, then qemu again."
+    if [ -n "$natives" ]; then
+        # A pin can replace even a working local build at the next apt upgrade.
+        [ "${status%% *}" = hi ] && [ -z "$lacks" ] || refuse_native_replacement
+        native_renderer_kind "$version" >/dev/null || refuse_native_replacement
+        hold_hint="Keep the hold for AMD native context on VM$natives."
+    fi
     held_stays=''
     if [ -z "$lacks" ]; then
         # What keeps it is what apt says, not what a file says.
@@ -396,7 +418,7 @@ qemu_command() {
                 if suite_change_asked; then
                     held_stays=1
                 else
-                    say "$has_all, and a hold keeps it, so it stays as it is. For $repo's builds in its place: apt-mark unhold pve-qemu-kvm, then qemu again."
+                    say "$has_all, and a hold keeps it, so it stays as it is. $hold_hint"
                     say "Nothing to do."
                     return 0
                 fi ;;
@@ -420,7 +442,7 @@ qemu_command() {
         return 1
     }
     if [ -n "$held_stays" ]; then
-        host_note "$has_all, and a hold keeps it, so it stays as it is, and only the suite changes. For $repo's builds in its place: apt-mark unhold pve-qemu-kvm, then qemu again."
+        host_note "$has_all, and a hold keeps it, so it stays as it is, and only the suite changes. $hold_hint"
     elif [ -n "$lacks" ]; then
         host_note "pve-qemu-kvm $version lacks: $lacks."
     elif [ -z "$suite_changed" ]; then
@@ -440,9 +462,6 @@ qemu_command() {
         say "Done. $GPUPV_SOURCES has $suite, and pve-qemu-kvm $version stays, held. $HOST_LOG has each step and how to undo it."
         return 0
     fi
-    natives=$(qemu_native_vms)
-    [ -z "$natives" ] ||
-        host_note "VM$natives asks for AMD's native context, which needs a pve-qemu-kvm built against virglrenderer with AMD's part. $repo's isn't, so it won't start that way on it."
     plan_qemu_pin
     [ "${status%% *}" != hi ] ||
         step unhold "Take the hold off pve-qemu-kvm, as apt can't change a held package, and the hold would keep each new build out. The pin keeps it from then on." \
@@ -459,6 +478,9 @@ qemu_command() {
     [ -z "$version" ] || ! older "$newest" "$version" || down=" That's lower than $version, and apt goes down to it."
     step qemu_package "apt-get update, then apt-get install --no-remove --allow-downgrades pve-qemu-kvm, from $suite, once a dry run of it removes nothing. $suite's newest is $newest.$down$keep" "$undo"
     qemu_go_ahead || return 2
+    # VM settings may have changed while the plan was on screen.
+    natives=$(qemu_native_vms) || die "Cannot read the local VM configurations. Nothing was changed."
+    [ -z "$natives" ] || refuse_native_replacement
     qemu_carry_out || return 1
     status=$(package_status pve-qemu-kvm)
     version=${status#?? }

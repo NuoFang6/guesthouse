@@ -41,6 +41,8 @@ jobs:
         run: bash tests/packages/publish-repo.sh
       - name: The Proxmox nightly's plan, on made-up repositories
         run: bash tests/packages/proxmox-plan.sh
+      - name: Both Proxmox QEMU build plans and the private renderer checks
+        run: sh tests/packages/proxmox-private-virgl.sh
       - name: Guesthouse's packages in Proxmox's repository, on made-up repositories
         run: bash tests/packages/proxmox-set.sh
       - name: The guesthouse-pve package, built from this checkout's scripts

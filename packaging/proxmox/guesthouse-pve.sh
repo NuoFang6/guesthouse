@@ -34,7 +34,8 @@
 # 2 means dry run or declined. A kernel-line change counts from the next boot. host never reboots.
 #
 # qemu checks the QEMU Proxmox starts for the GPU-PV devices and properties. A working pinned or held
-# build stays. Otherwise qemu fetches the suite's index, updates the pins, removes a hold and installs
+# build stays. AMD native context VMs require a held build with AMD support. For other VMs,
+# qemu fetches the suite's index, updates the pins, removes a hold and installs
 # only pve-qemu-kvm after an apt simulation, with --no-remove. It restores its changes except the key
 # if a step fails. Then it looks at the installed devices again. Running VMs keep their QEMU until
 # they're next started, and it names those with the GPU. It shows the plan and
@@ -69,8 +70,6 @@ BUILD_SELF=packaging/proxmox/build-pve-qemu-kvm.sh
 PROXMOX_RAN_CARDS='1002:15bf'
 # What the host needs left of its RAM beside a guest's, as the hookscript has it.
 RESERVE_MIB=2048
-# The first virglrenderer that QEMU turns its async fences on for, which native context needs.
-VIRGL_NATIVE=1.1.2
 # The devices setup-vm.sh puts in a VM's args:, and what it always gives them, as DEVICE.PROPERTY.
 QEMU_DEVICES='vmbus-bridge hv-timesync gpupv-global gpupv-vgpu gpupv-render'
 QEMU_PROPERTIES='vmbus-bridge.mmio-base vmbus-bridge.mmio-size gpupv-global.chardev gpupv-global.instanceid
@@ -724,9 +723,10 @@ check_vms() {
         case $args in
             *gpupv-render*) any=1 && check_windows_vm ;;
         esac
-        case $args in
-            *amd-mode*) any=1 && check_linux_vm ;;
-        esac
+        if printf '%s\n' "$args" | grep -Eq "$NATIVE_CONTEXT_ARGS"; then
+            any=1
+            check_native_vm
+        fi
     done
     for file in "$(file /etc/guesthouse/proxmox)"/*.conf; do
         [ -f "$file" ] || continue
@@ -856,32 +856,6 @@ check_hook_conf() {
     done
 }
 
-check_linux_vm() {
-    title="VM $vmid"
-    vga=$(vm_line vga "$config")
-    virgl=$(installed libvirglrenderer1)
-    case $vga in
-        virtio-gl*) ;;
-        *) fail "$title" "It asks for AMD's native context, with vga: ${vga:-std}." "It needs vga: virtio-gl." && return ;;
-    esac
-    case $(installed pve-qemu-kvm) in
-        *+virgl*) qemu_virgl=1 ;;
-        *) qemu_virgl='' ;;
-    esac
-    if [ -z "$virgl" ] || older "$virgl" "$VIRGL_NATIVE" || [ -z "$qemu_virgl" ]; then
-        fail "$title" "A Linux guest on AMD's native context, with virglrenderer ${virgl:-none} and pve-qemu-kvm $(installed pve-qemu-kvm)." \
-            "It needs virglrenderer $VIRGL_NATIVE or newer with AMD's part, and a pve-qemu-kvm built against it. No package of Guesthouse's has that yet."
-        return
-    fi
-    # The AMD part is a build option, and only a library built with it has its commands, named amdgpu_ccmd.
-    if ! grep -qs amdgpu_ccmd "$(file /usr/lib/x86_64-linux-gnu/libvirglrenderer.so.1)"; then
-        fail "$title" "A Linux guest on AMD's native context, with virglrenderer $virgl, built without AMD's part." \
-            "It needs virglrenderer built with -Ddrm-renderers=amdgpu-experimental."
-        return
-    fi
-    ok "$title" "A Linux guest on AMD's native context, with virglrenderer $virgl and AMD's part."
-}
-
 # --- Printing ---
 
 # What --report leaves out beyond what's printed as USER: the homes and names of all ordinary users and the
@@ -963,6 +937,8 @@ check() {
         esac
     done
     [ -n "$ROOT" ] || [ "$(id -u)" = 0 ] || die "this runs as root, as /etc/pve and the users' homes are root's to read."
+    # shellcheck source=packaging/proxmox/guesthouse-pve-native.sh
+    . "$HERE/guesthouse-pve-native.sh" || return 2
     check_proxmox
     check_cluster
     check_sources
@@ -989,7 +965,10 @@ main() {
         check) check "$@" ;;
         update) exec python3 -IB "$HERE/guesthouse-pve-update.py" "$(sources_of "$PROXMOX_REPO_PATTERN")" "$@" ;;
         host) . "$HERE/guesthouse-pve-host.sh" && host "$@" ;;
-        qemu) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-qemu.sh" && qemu_command "$@" ;;
+        qemu)
+            # shellcheck source=packaging/proxmox/guesthouse-pve-native.sh
+            . "$HERE/guesthouse-pve-native.sh" &&
+                . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-qemu.sh" && qemu_command "$@" ;;
         vm) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-vm.sh" && vm "$@" ;;
         -h | --help | help) sed -n '2,/^set -u$/ { /^#/ s/^# \{0,1\}//p }' "$0" | sed "s|packaging/proxmox/guesthouse-pve.sh|$SELF|" ;;
         *) die "there's no $command. There are setup, check, update, host, qemu and vm." ;;

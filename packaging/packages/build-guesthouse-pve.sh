@@ -12,7 +12,7 @@
 # docker and no root, and publishes nothing.
 #
 # What goes in: each script of packaging/proxmox in /usr/share/guesthouse-pve, executable when it starts with
-# #!, but build-pve-qemu-kvm.sh and setup.sh, which aren't for the host; /usr/sbin/guesthouse-pve, a link to
+# #!, except the QEMU build scripts and setup.sh, which aren't for the host; /usr/sbin/guesthouse-pve, a link to
 # guesthouse-pve.sh there; and the licence. It's built in a container of the image Guesthouse's own deb is,
 # with no network, and comes out the same file each time: every file's time is the newest of the source's
 # packaging/proxmox, which is the tag's commit's, as git archive gives every file that, unless
@@ -25,7 +25,7 @@ HOMEPAGE=https://github.com/ruxnlabs/guesthouse
 SHARE=/usr/share/guesthouse-pve
 # What isn't for the host: the build of pve-qemu-kvm, which needs the whole repository, and the one line,
 # which installs this package.
-LEFT_OUT='build-pve-qemu-kvm.sh setup.sh'
+LEFT_OUT='build-pve-qemu-kvm.sh private-virgl.sh setup.sh'
 # What has to be there.
 NEEDED='guesthouse-pve.sh guesthouse-pve-host.sh guesthouse-pve-qemu.sh guesthouse-pve-vm.sh setup-vm.sh hookscript.sh hookscript-snippet.sh'
 # Proxmox VE 9's, which has qm and runs the hookscript, and curl, which host and qemu read the suites with.
@@ -81,6 +81,9 @@ inside() {
     # This builder also packages earlier tags. Only a source that dispatches setup needs its part.
     if grep -Fq 'guesthouse-pve-setup.sh' "$STAGE$SHARE/guesthouse-pve.sh"; then
         NEEDED="$NEEDED guesthouse-pve-setup.sh"
+    fi
+    if grep -Fq 'guesthouse-pve-native.sh' "$STAGE$SHARE/guesthouse-pve.sh"; then
+        NEEDED="$NEEDED guesthouse-pve-native.sh"
     fi
     for name in $NEEDED; do
         [ -f "$STAGE$SHARE/$name" ] || die "the source has no packaging/proxmox/$name."

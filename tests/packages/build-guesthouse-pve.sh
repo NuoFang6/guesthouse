@@ -53,6 +53,7 @@ wanted=$(cat <<'EOF'
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-update.py
 -rw-r--r-- ./usr/share/doc/guesthouse-pve/copyright
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-host.sh
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-native.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-qemu.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-setup.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-vm.sh
@@ -76,7 +77,7 @@ EOF
 dpkg-deb -x "$deb" "$WORK/x"
 for script in "$SRC"/packaging/proxmox/*.sh; do
     name=${script##*/}
-    case $name in build-pve-qemu-kvm.sh | setup.sh) continue ;; esac
+    case $name in build-pve-qemu-kvm.sh | private-virgl.sh | setup.sh) continue ;; esac
     cmp -s "$script" "$WORK/x/usr/share/guesthouse-pve/$name" || fail "$name isn't the source's."
 done
 cmp -s "$SRC/LICENSE" "$WORK/x/usr/share/doc/guesthouse-pve/copyright" || fail "the copyright isn't the licence."
@@ -92,6 +93,13 @@ dpkg-deb -e "$deb" "$WORK/control"
 touch "$SRC"/packaging/proxmox/*
 (umask 077 && inside "$WORK/elsewhere/stage" "$WORK/b") || fail "the second build stopped: $(cat "$WORK/said")"
 cmp -s "$deb" "$WORK/b/$DEB" || fail "a second build isn't the same file."
+
+# Only a dispatcher that loads the native context check needs that file.
+scripts=$SRC/packaging/proxmox
+mv "$scripts/guesthouse-pve-native.sh" "$WORK/native"
+inside "$WORK/no-native" "$WORK/incomplete-native" && fail "it packaged a missing native context check."
+grep -q 'the source has no packaging/proxmox/guesthouse-pve-native.sh' "$WORK/said" || fail "wrong failure: $(cat "$WORK/said")"
+mv "$WORK/native" "$scripts/guesthouse-pve-native.sh"
 
 # A script that has to be there and isn't stops it.
 mv "$SRC/packaging/proxmox/hookscript.sh" "$WORK/hookscript.sh"
