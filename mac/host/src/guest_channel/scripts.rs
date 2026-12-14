@@ -29,13 +29,17 @@ Start-ScheduledTask -TaskName 'GuesthouseAgent' -ErrorAction SilentlyContinue
 'guesthouse: agent installed ok'
 "#;
 
+/// Sent to helper 1 through apply_lean. A separate SYSTEM task owns both swap and rollback.
+pub const WIN_HELPER_UPDATE_SCRIPT: &str = include_str!("Update-GuesthouseHelper.ps1");
+
 pub const WIN_AGENT_SCRIPT: &str = concat!(
     r#"# Guesthouse: lightweight virtio-serial guest agent (no listening network ports).
 param([switch]$GpuBusy)
 $ErrorActionPreference = 'Continue'
 # 2: hello with clock answers clock_ms, adjust_clock. 3: sync, before a snapshot of the running
-# machine.
+# machine. The Mac's update reads the next line.
 $helperVersion = 3
+$script:confirmedHere = $false
 $portName = '\\.\Global\com.ruxn.guesthouse.agent'
 $dropRoot = 'C:\ProgramData\Guesthouse\DropStaging'
 $drops = @{}
@@ -239,6 +243,20 @@ function Handle-Request($req) {
             if ($drv) { $r['driver_version'] = $drv }
             return $r
         }
+        'confirm_helper' {
+            # Only the Mac that received the new clock hello asks us to commit.
+            $dir = 'C:\Program Files\GuesthouseAgentUpdate'
+            # A reply may be lost after the atomic rename. Only the same running
+            # process may repeat its acknowledgement of this completed update.
+            if (!$script:confirmedHere) {
+                [IO.File]::Move("$dir\pending", "$dir\confirmed")
+                $script:confirmedHere = $true
+            } elseif (![IO.File]::Exists("$dir\confirmed") -or
+                      [IO.File]::Exists("$dir\pending") -or [IO.File]::Exists("$dir\cancelled")) {
+                throw 'No confirmed update for this helper'
+            }
+            return @{ ok = $true; confirmed = $true }
+        }
         'adjust_clock' {
             # A delayed request or a clock already stepped by the time service is stale.
             $age = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [long]$req.sample_ms
@@ -383,7 +401,7 @@ function Handle-Request($req) {
             $ps = Join-Path $dir 'lean.ps1'
             Set-Content -Path $ps -Value $script -Encoding UTF8
             & powershell -NoProfile -ExecutionPolicy Bypass -File $ps -Data $dataFile -Status $statusFile | Out-Null
-            $out = if (Test-Path $statusFile) { Get-Content -Raw -ErrorAction SilentlyContinue $statusFile } else { '' }
+            $out = if (Test-Path $statusFile) { [IO.File]::ReadAllText($statusFile) } else { '' }
             return @{ ok = $true; output = $out }
         }
         'set_scan_exclusions' {

@@ -12,7 +12,8 @@ guesthouse-basics.workspace = true
 jiff = { version = "1", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "net"] }
+roxmltree = "0.21"
+rustix = { version = "1", features = ["fs", "net", "stdio"] }
 
 [lints]
 workspace = true

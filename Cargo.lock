@@ -2909,6 +2909,7 @@ version = "0.20.1"
 dependencies = [
  "guesthouse-basics",
  "jiff 1.1.0",
+ "roxmltree",
  "rustix",
 ]
 

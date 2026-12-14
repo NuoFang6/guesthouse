@@ -11,7 +11,7 @@ use rustix::fs::{
     unlinkat,
 };
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
+use std::fs::{File, FileTimes};
 use std::io::{self, ErrorKind, copy};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -31,7 +31,13 @@ pub struct Info {
     pub is_file: bool,
     pub size: u64,
     pub modified: i64,
-    pub changed: i64,
+    pub created: i64,
+    pub version: (u64, u32, i64, u32),
+}
+
+pub enum Child {
+    Entry(Info),
+    Link,
 }
 
 pub struct Root {
@@ -105,14 +111,13 @@ fn copy_at(from: &OwnedFd, name: &OsStr, to: &OwnedFd, new_name: &OsStr) -> io::
         }
         FileType::RegularFile => {
             let read = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | FILE_OPEN;
-            let write = OFlags::WRONLY
-                | OFlags::CREATE
-                | OFlags::TRUNC
-                | OFlags::NOFOLLOW
-                | OFlags::CLOEXEC
-                | FILE_OPEN;
+            let write = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | FILE_OPEN;
             let mut source = plain_file(openat(from, name, read, Mode::empty())?)?;
             let mut target = plain_file(openat(to, new_name, write, NEW_FILE)?)?;
+            if same_entry(&fstat(&source)?, &fstat(&target)?) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            target.set_len(0)?;
             copy(&mut source, &mut target).map(|_| ())
         }
         _ => Err(ErrorKind::PermissionDenied.into()),
@@ -148,12 +153,19 @@ pub(super) fn same_entry(one: &rustix::fs::Stat, other: &rustix::fs::Stat) -> bo
 
 pub(super) fn info_from_stat(found: rustix::fs::Stat) -> Info {
     let kind = FileType::from_raw_mode(found.st_mode);
+    #[cfg(target_os = "macos")]
+    let created = found.st_birthtime;
+    #[cfg(not(target_os = "macos"))]
+    let created = found.st_ctime;
     Info {
         is_folder: kind == FileType::Directory,
         is_file: kind == FileType::RegularFile,
         size: found.st_size as u64,
         modified: found.st_mtime,
-        changed: found.st_ctime,
+        created,
+        // The fractional seconds are always below one billion. Stat uses
+        // signed fields on macOS and unsigned fields on Linux.
+        version: (found.st_ino, found.st_mtime_nsec as u32, found.st_ctime, found.st_ctime_nsec as u32),
     }
 }
 
@@ -165,13 +177,27 @@ impl Root {
         Ok((self.open(parent, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?, name))
     }
 
-    pub fn read(&self, path: &Path) -> io::Result<File> {
-        plain_file(self.open(path, OFlags::RDONLY | FILE_OPEN, Mode::empty())?)
+    pub fn read(&self, path: &Path) -> io::Result<(File, Info)> {
+        let file = self.open(path, OFlags::RDONLY | FILE_OPEN, Mode::empty())?;
+        let info = info_from_stat(fstat(&file)?);
+        if !info.is_file {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok((File::from(file), info))
     }
 
     pub fn create(&self, path: &Path) -> io::Result<File> {
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | FILE_OPEN;
         plain_file(self.open(path, flags, NEW_FILE)?)
+    }
+
+    pub fn set_times(&self, path: &Path, times: FileTimes) -> io::Result<()> {
+        let file = self.open(path, OFlags::RDONLY | FILE_OPEN, Mode::empty())?;
+        let info = info_from_stat(fstat(&file)?);
+        if !info.is_folder && !info.is_file {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        File::from(file).set_times(times)
     }
 
     /// Makes an empty file, and leaves one that's there as it is.
@@ -180,9 +206,26 @@ impl Root {
             .map(|_| ())
     }
 
-    pub fn names(&self, path: &Path) -> io::Result<Vec<OsString>> {
+    pub fn children(&self, path: &Path) -> io::Result<Vec<(OsString, Child)>> {
         let folder = self.open(path, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
-        Ok(names_in(&folder)?.into_iter().map(|(name, _)| name).collect())
+        let mut children = Vec::new();
+        for (name, _) in names_in(&folder)? {
+            if name.as_bytes().contains(&b'\\') {
+                continue;
+            }
+            // Read ordinary entries directly from this directory. Links go back through
+            // the URL resolver so out-of-share links stay hidden.
+            if let Ok(stat) = statat(&folder, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                let info = if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink {
+                    Child::Link
+                } else {
+                    Child::Entry(info_from_stat(stat))
+                };
+                children.push((name, info));
+            }
+        }
+        children.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        Ok(children)
     }
 
     pub fn make_folder(&self, path: &Path) -> io::Result<()> {

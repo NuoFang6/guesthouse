@@ -35,18 +35,28 @@ impl Folder {
 
     /// The path of a URL from the folder's root, or `None` if it leads out of the folder.
     pub fn path_of(&self, target: &str) -> Option<PathBuf> {
-        let url = url_path(target);
-        let parts: Vec<&[u8]> =
-            url.split(|byte| *byte == b'/').filter(|part| !matches!(*part, b"" | b".")).collect();
-        let bad = |part: &&[u8]| *part == b".." || part.contains(&0) || part.contains(&b'\\');
-        if parts.iter().any(bad) {
+        self.checked_paths(target).map(|(path, _)| path)
+    }
+
+    fn checked_paths(&self, target: &str) -> Option<(PathBuf, PathBuf)> {
+        if raw_url_path(target).windows(3).any(|bytes| bytes.eq_ignore_ascii_case(b"%2f")) {
             return None;
         }
-        let path = parts.iter().fold(self.root.clone(), |path, part| path.join(OsStr::from_bytes(part)));
-        let parent_inside =
-            parts.is_empty() || real_path(path.parent()?).is_some_and(|real| self.holds(&real));
-        let inside = parent_inside && real_path(&path).is_some_and(|real| self.holds(&real));
-        inside.then(|| path.strip_prefix(&self.root).unwrap_or(&path).to_owned())
+        let url = url_path(target);
+        let mut path = PathBuf::new();
+        for part in url.split(|byte| *byte == b'/').filter(|part| !matches!(*part, b"" | b".")) {
+            if part == b".." || part.contains(&0) || part.contains(&b'\\') {
+                return None;
+            }
+            path.push(OsStr::from_bytes(part));
+        }
+        let Some(name) = path.file_name() else { return Some((path, PathBuf::new())) };
+        let parent = real_path_from(self.root.clone(), path.parent()?)?;
+        if !self.holds(&parent) {
+            return None;
+        }
+        let real = real_path_from(parent, Path::new(name))?;
+        Some((path, real.strip_prefix(&self.root).ok()?.to_owned()))
     }
 
     /// Whether every link at or under `from` still leads inside the folder once it is at `to`, as a link
@@ -69,9 +79,7 @@ impl Folder {
     /// Where a URL really leads, for what follows links. An absolute link means nothing to `anchored`,
     /// which treats the folder as the root of everything, so it gets the path with its links undone.
     pub fn followed_path_of(&self, target: &str) -> Option<PathBuf> {
-        let path = self.path_of(target)?;
-        let real = real_path(&self.root.join(path))?;
-        Some(real.strip_prefix(&self.root).ok()?.to_owned())
+        self.checked_paths(target).map(|(_, resolved)| resolved)
     }
 }
 
@@ -108,18 +116,29 @@ fn unquote(text: &[u8]) -> Vec<u8> {
 
 /// A path as a URL holds it.
 pub fn quote(text: &[u8]) -> String {
-    let safe = |byte: u8| byte.is_ascii_alphanumeric() || b"/_.-~".contains(&byte);
-    text.iter()
-        .map(|&byte| if safe(byte) { char::from(byte).to_string() } else { format!("%{byte:02X}") })
-        .collect()
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut quoted = String::with_capacity(text.len());
+    for &byte in text {
+        if byte.is_ascii_alphanumeric() || b"/_.-~".contains(&byte) {
+            quoted.push(char::from(byte));
+        } else {
+            quoted.push('%');
+            quoted.push(char::from(HEX[usize::from(byte >> 4)]));
+            quoted.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    quoted
 }
 
 /// Where a path really leads, following links through parts that exist and keeping the rest as it
 /// is. `None` for a loop of links. `fs::canonicalize` won't do, as it refuses a path that doesn't
 /// exist, and a link to nowhere is what a guest would write through.
 fn real_path(path: &Path) -> Option<PathBuf> {
+    real_path_from(PathBuf::from("/"), path)
+}
+
+fn real_path_from(mut done: PathBuf, path: &Path) -> Option<PathBuf> {
     let mut pending: VecDeque<OsString> = names(path).into();
-    let mut done = PathBuf::from("/");
     let mut links = 0;
     while let Some(name) = pending.pop_front() {
         if name == ".." {

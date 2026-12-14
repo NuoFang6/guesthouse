@@ -4,11 +4,12 @@
 use crate::anchored::Info;
 use crate::inside::quote;
 use jiff::Timestamp;
+use std::fmt::Write as _;
 
 /// File times Windows sets, and is told it has, which it needs to finish a copy.
-const WINDOWS_TIMES: [&str; 4] =
-    ["Win32CreationTime", "Win32LastAccessTime", "Win32LastModifiedTime", "Win32FileAttributes"];
+pub const WINDOWS: &str = "urn:schemas-microsoft-com:";
 const XML_HEADER: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>";
+const MULTISTATUS: &str = "<D:multistatus xmlns:D=\"DAV:\">";
 
 pub fn http_date(seconds: i64) -> String {
     // A time jiff can't hold is none a file has, so it becomes the start of 1970.
@@ -20,34 +21,79 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-pub fn entry(info: Info, href: &[u8]) -> String {
-    let folder = info.is_folder;
-    let kind = if folder { "<D:collection/>" } else { "" };
-    let size = if folder {
-        String::new()
-    } else {
-        format!("<D:getcontentlength>{}</D:getcontentlength>", info.size)
-    };
-    let slash = if folder && !href.ends_with(b"/") { "/" } else { "" };
-    format!(
-        "<D:response><D:href>{}{slash}</D:href><D:propstat><D:prop>\
-         <D:resourcetype>{kind}</D:resourcetype>{size}\
-         <D:getlastmodified>{}</D:getlastmodified>\
-         <D:creationdate>{}</D:creationdate>\
-         </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
-        escape(&quote(href)),
-        http_date(info.modified),
-        http_date(info.changed),
-    )
+pub fn etag(info: Info) -> String {
+    let (inode, modified_ns, changed, changed_ns) = info.version;
+    format!("W/\"{inode:x}-{:x}-{:x}-{modified_ns:x}-{changed:x}-{changed_ns:x}\"", info.size, info.modified)
+}
+
+#[derive(Default)]
+struct Date {
+    seconds: Option<i64>,
+    text: String,
+}
+
+impl Date {
+    fn format(&mut self, seconds: i64, format: impl FnOnce(i64) -> String) -> &str {
+        if self.seconds != Some(seconds) {
+            self.seconds = Some(seconds);
+            self.text = format(seconds);
+        }
+        &self.text
+    }
+}
+
+pub struct Listing {
+    xml: String,
+    modified: Date,
+    created: Date,
+}
+
+impl Listing {
+    pub fn new() -> Self {
+        Self { xml: [XML_HEADER, MULTISTATUS].concat(), modified: Date::default(), created: Date::default() }
+    }
+
+    pub fn entry(&mut self, info: Info, href: &[u8]) {
+        let kind = if info.is_folder { "<D:collection/>" } else { "" };
+        let slash = if info.is_folder && !href.ends_with(b"/") { "/" } else { "" };
+        // quote() emits only URL-safe ASCII and escapes XML metacharacters.
+        write!(
+            self.xml,
+            "<D:response><D:href>{}{slash}</D:href><D:propstat><D:prop>\
+             <D:resourcetype>{kind}</D:resourcetype>",
+            quote(href),
+        )
+        .unwrap();
+        if !info.is_folder {
+            write!(self.xml, "<D:getcontentlength>{}</D:getcontentlength>", info.size).unwrap();
+        }
+        if info.is_file {
+            write!(self.xml, "<D:getetag>{}</D:getetag>", etag(info)).unwrap();
+        }
+        let modified = self.modified.format(info.modified, http_date);
+        let created = self.created.format(info.created, |seconds| {
+            Timestamp::from_second(seconds).unwrap_or(Timestamp::UNIX_EPOCH).to_string()
+        });
+        write!(
+            self.xml,
+            "<D:getlastmodified>{modified}</D:getlastmodified><D:creationdate>{created}</D:creationdate>\
+             </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+        )
+        .unwrap();
+    }
+
+    pub fn finish(mut self) -> String {
+        self.xml.push_str("</D:multistatus>");
+        self.xml
+    }
 }
 
 pub fn xml_response(entries: &str) -> String {
-    format!("{XML_HEADER}<D:multistatus xmlns:D=\"DAV:\">{entries}</D:multistatus>")
+    format!("{XML_HEADER}{MULTISTATUS}{entries}</D:multistatus>")
 }
 
-pub fn proppatch_body(href: &str, request: &str) -> String {
-    let named = WINDOWS_TIMES.iter().filter(|name| request.contains(**name));
-    let names: String = named.map(|name| format!("<{name} xmlns=\"urn:schemas-microsoft-com:\"/>")).collect();
+pub fn proppatch_body(href: &str, names: &[&str]) -> String {
+    let names: String = names.iter().map(|name| format!("<{name} xmlns=\"{WINDOWS}\"/>")).collect();
     xml_response(&format!(
         "<D:response><D:href>{}</D:href><D:propstat><D:prop>{names}</D:prop>\
          <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",

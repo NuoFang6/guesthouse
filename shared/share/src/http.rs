@@ -20,6 +20,8 @@ pub struct Request {
     headers: Vec<(String, String)>,
     /// The client said this is its last request.
     pub close: bool,
+    /// A header line was not `name: value`, so where the request ends is not known.
+    malformed: bool,
 }
 
 fn read_line(input: &mut impl BufRead) -> io::Result<String> {
@@ -36,22 +38,29 @@ impl Request {
         let (method, target) = (method.to_owned(), target.to_owned());
         let mut headers = Vec::new();
         let mut bytes = 0;
+        let mut malformed = false;
         loop {
             let line = read_line(input)?;
-            let Some((name, value)) = line.split_once(':') else { break };
+            if line.is_empty() {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap_or_default();
+            malformed |= name.is_empty() || name.contains([' ', '\t']);
             bytes += line.len();
             if headers.len() == MOST_HEADERS || bytes > MOST_HEADER_BYTES {
                 return Ok(None);
             }
             headers.push((name.to_owned(), value.trim().to_owned()));
         }
-        let mut request = Self { method, target, headers, close: version != "HTTP/1.1" };
+        let mut request = Self { method, target, headers, close: version != "HTTP/1.1", malformed };
         match request.header("Connection").map(str::to_ascii_lowercase).as_deref() {
             Some("close") => request.close = true,
             Some("keep-alive") => request.close = false,
             _ => {}
         }
-        if request.header("Expect").is_some_and(|text| text.eq_ignore_ascii_case("100-continue")) {
+        if request.length_is_valid()
+            && request.header("Expect").is_some_and(|text| text.eq_ignore_ascii_case("100-continue"))
+        {
             output.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             output.flush()?;
         }
@@ -67,11 +76,15 @@ impl Request {
 
     /// What follows a length that isn't one can't be told from a body.
     pub fn length_is_valid(&self) -> bool {
-        self.header("Content-Length").is_none_or(|text| {
-            !text.is_empty()
-                && text.len() <= MOST_LENGTH_DIGITS
-                && text.bytes().all(|byte| byte.is_ascii_digit())
-        })
+        let mut lengths = self.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("Content-Length"));
+        !self.malformed
+            && self.header("Transfer-Encoding").is_none()
+            && lengths.next().is_none_or(|(_, text)| {
+                !text.is_empty()
+                    && text.len() <= MOST_LENGTH_DIGITS
+                    && text.bytes().all(|byte| byte.is_ascii_digit())
+                    && lengths.next().is_none()
+            })
     }
 
     pub fn length(&self) -> u64 {
@@ -88,6 +101,7 @@ fn reason(code: u16) -> &'static str {
         200 => "OK",
         201 => "Created",
         204 => "No Content",
+        206 => "Partial Content",
         207 => "Multi-Status",
         400 => "Bad Request",
         403 => "Forbidden",
@@ -95,6 +109,7 @@ fn reason(code: u16) -> &'static str {
         409 => "Conflict",
         412 => "Precondition Failed",
         413 => "Request Entity Too Large",
+        416 => "Range Not Satisfiable",
         _ => "Not Implemented",
     }
 }
@@ -111,6 +126,9 @@ pub fn headers(output: &mut impl Write, code: u16, fields: &[(&str, &str)]) -> i
 
 /// A whole reply.
 pub fn reply(output: &mut impl Write, code: u16, body: &[u8], fields: &[(&str, &str)]) -> io::Result<()> {
+    if code == 204 {
+        return headers(output, code, fields);
+    }
     let size = body.len().to_string();
     let mut all = fields.to_vec();
     all.push(("Content-Length", &size));

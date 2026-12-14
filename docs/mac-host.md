@@ -21,6 +21,7 @@ These programs run for one machine. The app, the viewer and the agent are the pe
   The lightning button opens a movable card with Mac and guest GPU, CPU and RAM readings. Drag the card to move it. Click its close button or the lightning button to dismiss it. The guest agent supplies guest CPU and memory. Where those counters are unavailable, the card labels the QEMU process figures separately. The Kosmodrom GPU figure measures completed Metal execution for that VM.
   In a Linux guest with the updated agent, run the installed agent with `--gpu-busy` for one reading. On Windows, run the installed agent with `-GpuBusy`. To install the standalone monitor, copy `guest/windows/gpu-monitor` into the guest and run `Install.cmd` there.
 - The agent, `mac/Agent` on the core in `mac/host`, owns the running machines, so they carry on when the app quits. It starts QEMU and the graphics process for each machine and talks to both over sockets.
+  On wake or resume, the agent checks the guest clock. By default it only reports an old Windows helper that cannot set the clock. For testing, start the agent with `GUESTHOUSE_REPLACE_WINDOWS_HELPER=1` to let it offer the bundled helper to version 1 once per run. The Mac allows 60 seconds from the clock check to confirm the new helper. Windows keeps a backup and restores it if the replacement exits or remains unconfirmed for 60 seconds after starting. The update requires the original GuesthouseAgent scheduled task and runs inside the guest.
 
 With the person's whole account, as any program of theirs:
 
@@ -51,7 +52,7 @@ The graphics process is s3k000's work.
 
 ### Windows shared folders
 
-For a Windows machine with a shared folder on NAT, the agent starts one `guesthouse-share` WebDAV server before QEMU. Patch `0023` gives each guest connection to `10.0.2.4:80` a new stream to `share.sock` in the machine's private run folder. No TCP port opens on the Mac. The server takes at most 128 connections at a time and times out stalled reads and writes after 60 seconds. The agent that started it can replace it up to three times in a minute. Clients must reconnect after a restart. Older QEMU or helper builds still use one command per connection.
+For a Windows machine with a shared folder on NAT, the agent starts one `guesthouse-share` WebDAV server before QEMU. Patch `0023` gives each guest connection to `10.0.2.4:80` a new stream to `share.sock` in the machine's private run folder. No TCP port opens on the Mac. The server takes at most 128 connections at a time and times out stalled reads and writes after 60 seconds. The agent that started it can replace it up to three times in a minute. Clients must reconnect after a restart. Older QEMU or helper builds still use one command per connection. The server supports byte ranges and closes idle connections promptly after a response. Windows WebClient still applies its file size and directory limits. A read-only mapping refuses changes with HTTP 403, which Windows may report as error 1920.
 
 ### Kosmodrom
 

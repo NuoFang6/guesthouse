@@ -24,6 +24,12 @@ pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HELPER_VERSION: u64 = 4;
 /// Windows helper 3 flushes the guest's disks before a running snapshot (`sync`).
 pub const WINDOWS_HELPER_VERSION: u64 = 3;
+/// One deadline covers detection, scheduling and confirmation after resume.
+pub(crate) const WINDOWS_UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The first probe waits three seconds, subsequent ones at least one second.
+pub(crate) const MAX_RESTART_PROBES: usize = WINDOWS_UPDATE_TIMEOUT.as_secs() as usize - 2;
+// Two earlier clock retries and one apply_lean reply can also be queued.
+const MAX_LATE_REPLIES: usize = MAX_RESTART_PROBES + 3;
 /// The first helper version that sets the clock.
 pub const CLOCK_HELPER: u64 = 2;
 /// The version the machine's helper last said, beside `driver-version.txt`.
@@ -73,7 +79,7 @@ pub(crate) fn connect(socket: &Path, timeout: Duration) -> Result<BufReader<Unix
 }
 
 pub(crate) fn exchange(reader: &mut BufReader<UnixStream>, request: &Value) -> Result<Value, String> {
-    let reply = ask(reader, request)?;
+    let reply = ask(reader, request, false).map_err(|e| e.to_string())?;
     if reply.get("ok").and_then(Value::as_bool) != Some(true) {
         let reason =
             reply.get("error").and_then(Value::as_str).unwrap_or("The guest agent refused the request.");
@@ -82,29 +88,60 @@ pub(crate) fn exchange(reader: &mut BufReader<UnixStream>, request: &Value) -> R
     Ok(reply)
 }
 
+pub(crate) fn clock_hello(reader: &mut BufReader<UnixStream>, confirming: bool) -> std::io::Result<Value> {
+    ask(reader, &json!({"op":"hello","clock":true}), confirming)
+}
+
 /// The serial port outlives each socket connection. Discard delayed snapshot replies
 /// without issuing another request or granting each stale line a fresh timeout.
-pub(crate) fn ask(reader: &mut BufReader<UnixStream>, request: &Value) -> Result<Value, String> {
+fn ask(reader: &mut BufReader<UnixStream>, request: &Value, confirming: bool) -> std::io::Result<Value> {
+    use std::io::Error;
     let stream = reader.get_mut();
-    let payload = format!("{}\n", serde_json::to_string(request).map_err(|e| e.to_string())?);
+    let payload = format!("{}\n", serde_json::to_string(request)?);
     stream
         .write_all(payload.as_bytes())
-        .map_err(|e| format!("Could not send request to guest agent: {e}"))?;
+        .map_err(|e| Error::other(format!("Could not send request to guest agent: {e}")))?;
     let _ = stream.flush();
-    let timeout = stream.read_timeout().map_err(|e| e.to_string())?;
+    let timeout = stream.read_timeout()?;
     let started = Instant::now();
     let mut skipped = false;
+    let mut late_replies = 0;
     loop {
         let line = read_capped_line(reader, LINE_CAP)
-            .map_err(|e| format!("Guest agent response failed: {e}"))?
-            .ok_or("Guest agent closed the connection without answering.")?;
-        let reply: Value = serde_json::from_str(&line).map_err(|_| "Guest agent sent a malformed reply.")?;
+            .map_err(|e| Error::new(e.kind(), format!("Guest agent response failed: {e}")))?
+            .ok_or_else(|| Error::other("Guest agent closed the connection without answering."))?;
+        let reply: Value =
+            serde_json::from_str(&line).map_err(|_| Error::other("Guest agent sent a malformed reply."))?;
         // A helper predating tagged sync replies may leave a bare success before hello.
         // Real hello replies, even version 1, identify the guest.
         let bare = request["op"] == "hello" && reply == json!({"ok": true});
-        if !bare && (reply.get("sync_id").is_none() || reply["sync_id"] == request["sync_id"]) {
+        // A probe that timed out during the Windows task restart can arrive
+        // before the acknowledgement. Keep the same request and deadline.
+        let late_clock = request["op"] == "confirm_helper"
+            && reply["ok"] == true
+            && reply["confirmed"].is_null()
+            && reply["guest"] == "windows"
+            && reply["version"] == WINDOWS_HELPER_VERSION
+            && reply["clock_ms"].as_u64().is_some();
+        // The retiring process can still answer apply_lean or an earlier hello.
+        // Dropping the reader here would also discard the new clock behind it.
+        // A normal clock probe must still see version 1 to offer the upgrade.
+        let retiring = confirming
+            && reply["ok"] == true
+            && (reply.get("output").is_some() || (reply["guest"] == "windows" && reply["version"] == 1));
+        if late_clock || retiring {
+            late_replies += 1;
+            if late_replies > MAX_LATE_REPLIES {
+                return Err(Error::other("Too many late Windows helper replies."));
+            }
+        }
+        if !bare
+            && !late_clock
+            && !retiring
+            && (reply.get("sync_id").is_none() || reply["sync_id"] == request["sync_id"])
+        {
             if skipped {
-                reader.get_ref().set_read_timeout(timeout).map_err(|e| e.to_string())?;
+                reader.get_ref().set_read_timeout(timeout)?;
             }
             return Ok(reply);
         }
@@ -112,8 +149,8 @@ pub(crate) fn ask(reader: &mut BufReader<UnixStream>, request: &Value) -> Result
         let left = timeout
             .and_then(|limit| limit.checked_sub(started.elapsed()))
             .filter(|left| !left.is_zero())
-            .ok_or("Guest agent response timed out.")?;
-        reader.get_ref().set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
+            .ok_or_else(|| Error::other("Guest agent response timed out."))?;
+        reader.get_ref().set_read_timeout(Some(left))?;
     }
 }
 
@@ -253,6 +290,19 @@ mod tests {
     }
 
     #[test]
+    fn more_replies_than_the_restart_can_queue_abort_the_probe() {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut reader = BufReader::new(host);
+        let old = json!({"ok":true,"guest":"windows","version":1});
+        for _ in 0..=MAX_LATE_REPLIES {
+            writeln!(guest, "{old}").unwrap();
+        }
+        let error = clock_hello(&mut reader, true).unwrap_err();
+        assert_eq!(error.to_string(), "Too many late Windows helper replies.");
+    }
+
+    #[test]
     fn late_flush_replies_do_not_shift_the_clock_or_the_next_request() {
         let (host, mut guest) = UnixStream::pair().unwrap();
         host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
@@ -260,7 +310,7 @@ mod tests {
         for stale in [json!({"ok": true}), json!({"ok": false, "sync_id": 7, "error": "late"})] {
             writeln!(guest, "{stale}").unwrap();
             writeln!(guest, "{}", json!({"ok": true, "guest": "windows", "clock_ms": 42})).unwrap();
-            let hello = ask(&mut reader, &json!({"op":"hello","clock":true})).unwrap();
+            let hello = clock_hello(&mut reader, false).unwrap();
             assert_eq!(hello["clock_ms"], 42);
         }
         writeln!(guest, "{}", json!({"ok": true, "sync_id": 8})).unwrap();

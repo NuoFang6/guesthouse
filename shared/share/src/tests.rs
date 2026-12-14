@@ -96,8 +96,13 @@ fn dav_as(root: &Path, access: Access, requests: &[Vec<u8>]) -> Vec<(u16, Vec<u8
         let head = String::from_utf8_lossy(&data[..end]).into_owned();
         data = &data[end + 4..];
         let code = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-        let size: usize =
-            head.lines().find_map(|line| line.strip_prefix("Content-Length: ")).unwrap().parse().unwrap();
+        let length = head.lines().find_map(|line| line.strip_prefix("Content-Length: "));
+        let size: usize = if code == 204 {
+            assert!(length.is_none());
+            0
+        } else {
+            length.unwrap().parse().unwrap()
+        };
         replies.push((code, data[..size].to_vec()));
         data = &data[size..];
     }
@@ -147,6 +152,7 @@ fn nothing_outside_the_folder_can_be_read() {
         "/leak.txt",
         "/leak/secret.txt",
         "/..%5csecret.txt",
+        "/%2e%2e%2fsecret.txt",
     ] {
         assert_eq!(dav(&root, &[get(path)]), [(404, Vec::new())], "{path} leads out of the folder");
     }
@@ -204,7 +210,7 @@ fn a_copy_as_windows_makes_it_goes_through() {
     let requests = [
         request("MKCOL", "/new%20folder", &[], b""),
         request("PUT", "/new%20folder/f%C3%BC.txt", &[], b"data"),
-        request("PROPPATCH", "/new%20folder/f%C3%BC.txt", &[], b"<Win32LastModifiedTime/>"),
+        request("PROPPATCH", "/new%20folder/f%C3%BC.txt", &[], WINDOWS_PATCH),
         request("LOCK", "/new%20folder/f%C3%BC.txt", &[], b""),
         request("UNLOCK", "/new%20folder/f%C3%BC.txt", &[], b""),
         request("MOVE", "/new%20folder/f%C3%BC.txt", &[("Destination", "http://x/new%20folder/b.txt")], b""),
@@ -405,6 +411,52 @@ fn a_quiet_connection_ends() {
 }
 
 #[test]
+fn shared_socket_releases_an_idle_worker_after_the_last_response() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let scratch = Scratch::new();
+    let share = Share::new(&shared(&scratch), KEY, Access::ReadOnly).unwrap();
+    let (ours, mut guest) = UnixStream::pair().unwrap();
+    guest.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let worker = std::thread::spawn(move || share.serve_socket(&ours));
+    guest.write_all(b"GET /k3y/hello.txt HTTP/1.1\r\n\r\n").unwrap();
+    let response = io::read_to_string(guest).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    assert!(response.ends_with("hi"));
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn idle_connections_end_but_an_upload_can_pause_and_pipeline_another_request() {
+    use std::io::{BufReader, Write};
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    let (ours, mut guest) = UnixStream::pair().unwrap();
+    guest.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let share = Share::new(&root, KEY, Access::ReadWrite).unwrap();
+    let worker = std::thread::spawn(move || {
+        share.serve_inner(BufReader::new(&ours), &ours, Some((ours.as_fd(), Duration::from_millis(150))))
+    });
+    write!(guest, "PUT /k3y/slow HTTP/1.1\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n").unwrap();
+    let mut reader = BufReader::new(&guest);
+    let line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 128).unwrap().unwrap();
+    assert_eq!(line, "HTTP/1.1 100 Continue\r");
+    std::thread::sleep(Duration::from_millis(350));
+    write!(&guest, "dataGET /k3y/slow HTTP/1.1\r\n\r\n").unwrap();
+    let response = io::read_to_string(reader).unwrap();
+    assert!(response.contains("HTTP/1.1 201 Created"));
+    assert!(response.contains("HTTP/1.1 200 OK"));
+    assert!(response.ends_with("data"));
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
 fn nothing_is_served_without_the_key() {
     let scratch = Scratch::new();
     let root = shared(&scratch);
@@ -454,6 +506,7 @@ fn a_read_only_share_refuses_every_change() {
         request("MKCOL", "/made", &[], b""),
         request("MOVE", "/hello.txt", &[("Destination", "http://x/moved.txt")], b""),
         request("COPY", "/hello.txt", &[("Destination", "http://x/copied.txt")], b""),
+        request("PROPPATCH", "/hello.txt", &[], WINDOWS_PATCH),
         request("LOCK", "/locked.txt", &[], b""),
         request("LOCK", "/hello.txt", &[], b""),
         get("/hello.txt"),
@@ -461,10 +514,140 @@ fn a_read_only_share_refuses_every_change() {
     ];
     let answered: Vec<u16> =
         dav_as(&root, Access::ReadOnly, &requests).into_iter().map(|reply| reply.0).collect();
-    assert_eq!(answered, [403, 403, 403, 403, 403, 403, 403, 200, 200, 207]);
+    assert_eq!(answered, [403, 403, 403, 403, 403, 403, 403, 403, 200, 200, 207]);
     let names = sorted_names(&root);
     assert_eq!(names, ["hello.txt", "inside.txt", "leak", "leak.txt", "sub"]);
     assert_eq!(fs::read_to_string(root.join("hello.txt")).unwrap(), "hi");
+}
+
+const WINDOWS_PATCH: &[u8] = br#"<D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:schemas-microsoft-com:">
+<D:set><D:prop><Z:Win32LastModifiedTime>Sun, 06 Nov 1994 08:49:37 GMT</Z:Win32LastModifiedTime>
+<Z:Win32LastAccessTime>1994-11-06T09:49:37Z</Z:Win32LastAccessTime></D:prop></D:set></D:propertyupdate>"#;
+
+#[test]
+fn windows_timestamp_patch_updates_the_file() {
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    let patch = |path| request("PROPPATCH", path, &[], WINDOWS_PATCH);
+    assert_eq!(codes(&root, &[patch("/inside.txt"), patch("/missing"), patch("/leak.txt")]), [207, 404, 403]);
+    let metadata = fs::metadata(root.join("hello.txt")).unwrap();
+    let seconds =
+        |value: std::time::SystemTime| value.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert_eq!(seconds(metadata.modified().unwrap()), 784_111_777);
+    assert_eq!(seconds(metadata.accessed().unwrap()), 784_115_377);
+}
+
+#[test]
+fn a_patch_that_cannot_be_applied_is_still_acknowledged() {
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    let before = fs::metadata(&root).unwrap().modified().unwrap();
+    let patch = |path, body: &[u8]| request("PROPPATCH", path, &[], body);
+    let bad_date =
+        String::from_utf8_lossy(WINDOWS_PATCH).replace("Sun, 06 Nov 1994 08:49:37 GMT", "129876543210000000");
+    let requests = [
+        // The shared folder itself keeps its times, also through a link that leads to it.
+        patch("/", WINDOWS_PATCH),
+        patch("/inside.txt", bad_date.as_bytes()),
+        patch("/inside.txt", b""),
+        patch("/inside.txt", b"not xml"),
+        patch("/missing", b"not xml"),
+    ];
+    assert_eq!(codes(&root, &requests), [207, 207, 207, 207, 404]);
+    assert_eq!(fs::metadata(&root).unwrap().modified().unwrap(), before);
+}
+
+#[test]
+fn listings_return_finite_depth_and_round_trip_quoted_names() {
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    scratch.write("shared/sub/ü &%.txt", "child");
+    let list = |path, depth| request("PROPFIND", path, &[("Depth", depth)], b"");
+    let replies = dav(&root, &[list("/", "0"), list("/", "1"), list("/sub/", "1"), list("/", "infinity")]);
+    assert_eq!(replies.iter().map(|reply| reply.0).collect::<Vec<_>>(), [207, 207, 207, 403]);
+    let xml = |index: usize| String::from_utf8_lossy(&replies[index].1);
+    assert!(!xml(0).contains("hello.txt"));
+    assert!(xml(1).contains("inside.txt") && !xml(1).contains("leak"));
+    assert!(!xml(1).contains("%25.txt"));
+    assert!(xml(2).contains("%20%26%25.txt</D:href>"));
+    assert!(xml(2).contains("<D:getetag>W/\""));
+    assert_eq!(dav(&root, &[get("/sub/%C3%BC%20%26%25.txt")])[0].1, b"child");
+    assert_eq!(codes(&root, &[get("/sub%2f%C3%BC%20%26%25.txt")]), [404]);
+}
+
+#[test]
+fn a_copy_onto_the_same_file_preserves_its_contents() {
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    fs::hard_link(root.join("hello.txt"), root.join("alias.txt")).unwrap();
+    let copy = request("COPY", "/hello.txt", &[("Destination", "http://x/alias.txt")], b"");
+    assert_eq!(codes(&root, &[copy]), [409]);
+    assert_eq!(fs::read(root.join("hello.txt")).unwrap(), b"hi");
+}
+
+#[test]
+fn ranges_and_head_use_the_size_from_the_open_file() {
+    use std::io::{Seek, SeekFrom, Write};
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    let mut file = fs::File::create(root.join("large")).unwrap();
+    file.seek(SeekFrom::Start(1 << 32)).unwrap();
+    file.write_all(b"abc").unwrap();
+    let range = |path, value| request("GET", path, &[("Range", value)], b"");
+    assert_eq!(
+        dav(
+            &root,
+            &[
+                range("/large", "bytes=4294967297-"),
+                range("/large", "bytes=-1"),
+                range("/large", "bytes=4294967299-"),
+                range("/hello.txt", "bytes=0-0,1-1")
+            ]
+        ),
+        [(206, b"bc".to_vec()), (206, b"c".to_vec()), (416, Vec::new()), (200, b"hi".to_vec())]
+    );
+    let mut out = Vec::new();
+    let first = request("HEAD", "/large", &[("Range", "bytes=0-0")], b"");
+    let second = range("/large", "bytes=4294967298-");
+    Share::new(&root, KEY, Access::ReadWrite)
+        .unwrap()
+        .serve(Cursor::new([first, second].concat()), &mut out)
+        .unwrap();
+    let text = std::str::from_utf8(&out).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200 OK"));
+    assert!(text.contains("Content-Length: 4294967299\r\n\r\nHTTP/1.1 206 Partial Content"));
+    assert!(text.contains("Content-Range: bytes 4294967298-4294967298/4294967299"));
+    assert!(text.ends_with("\r\n\r\nc"));
+}
+
+#[test]
+fn request_framing_keeps_the_next_request_separate() {
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    for fields in
+        [&[("Transfer-Encoding", "chunked")][..], &[("Content-Length", "0"), ("content-length", "0")][..]]
+    {
+        assert_eq!(codes(&root, &[request("PUT", "/bad", fields, b""), get("/hello.txt")]), [400]);
+    }
+    // A name with a space before its colon, or a line that is no header, must not hide a length.
+    let spaced = request("PUT", "/bad", &[("Transfer-Encoding ", "chunked")], b"");
+    assert_eq!(codes(&root, &[spaced, get("/hello.txt")]), [400]);
+    let hidden = format!("PUT /{KEY}/bad HTTP/1.1\r\nX\r\nContent-Length: 4\r\n\r\nabcd").into_bytes();
+    assert_eq!(codes(&root, &[hidden, get("/hello.txt")]), [400]);
+    assert!(!root.join("bad").exists());
+    let first = request("GET", "/hello.txt", &[], b"body");
+    assert_eq!(codes(&root, &[first, get("/hello.txt")]), [200, 200]);
+    let truncated = request("PUT", "/partial", &[("Content-Length", "2")], b"1");
+    assert_eq!(codes(&root, &[truncated]), [400]);
+}
+
+#[test]
+fn only_a_socket_counts_as_the_guests_connection() {
+    let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    assert!(crate::server::is_socket(&ours));
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    assert!(!crate::server::is_socket(fs::File::open(root.join("hello.txt")).unwrap()));
 }
 
 #[test]

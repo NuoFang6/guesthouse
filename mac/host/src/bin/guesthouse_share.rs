@@ -6,7 +6,7 @@
 fn listen(socket: &std::ffi::OsStr) -> std::io::Result<()> {
     use guesthouse_share_core::{Access, MOST_QUIET, Share};
     use std::env;
-    use std::io::{BufReader, Error, ErrorKind};
+    use std::io::{Error, ErrorKind};
     use std::os::unix::net::UnixListener;
     use std::sync::Arc;
 
@@ -42,7 +42,7 @@ fn listen(socket: &std::ffi::OsStr) -> std::io::Result<()> {
         let share = Arc::clone(&share);
         let _ = std::thread::Builder::new().spawn(move || {
             // A disconnected client ends this request only. Never log URLs with the share key.
-            let _ = share.serve(BufReader::new(&stream), &stream);
+            let _ = share.serve_socket(&stream);
         });
     }
     Ok(())
