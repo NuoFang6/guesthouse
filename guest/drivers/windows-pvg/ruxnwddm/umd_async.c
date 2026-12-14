@@ -206,9 +206,9 @@ BOOL umd_async_wait_idle(UMD_DEVICE *dev)
 	umd_lock(dev);
 	ID3D11DeviceContext3_Flush1(a->ctx3, D3D11_CONTEXT_TYPE_ALL, ev);
 	umd_unlock(dev);
-	WaitForSingleObject(ev, UMD_ASYNC_TIMEOUT_MS);
+	DWORD result = WaitForSingleObject(ev, UMD_ASYNC_TIMEOUT_MS);
 	CloseHandle(ev);
-	return TRUE;
+	return result == WAIT_OBJECT_0;
 }
 
 BOOL umd_async_order_present(UMD_DEVICE *dev)

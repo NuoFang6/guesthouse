@@ -11,6 +11,7 @@
 // Software LLC).
 
 #include "umd_inner.h"
+#include "umd_compose.h"
 
 static UMD_VIEW *view_of(void *h)
 {
@@ -132,6 +133,8 @@ static void make(UMD_DEVICE *dev, UMD_VIEW *v, UMD_RESOURCE *r, UINT kind, const
 	umd_lock(dev);
 	link_view(v, r, kind);
 	hr = umd_view_remake(dev, v);
+	if (SUCCEEDED(hr) && kind == UMD_VIEW_RENDER_TARGET && r && r->surface_token)
+		umd_compose_note(&r->surface_token);
 	umd_unlock(dev);
 	if (FAILED(hr))
 		umd_error(dev, hr, what);

@@ -102,7 +102,7 @@ struct ruxnwddm_escape_blt_dest {
 	unsigned long long src_token;	// in: the presented surface's token
 	unsigned long long dst_token;	// out: 0 if no blt of it was seen
 	unsigned int width, height, format;	// out: the destination's
-	unsigned int reserved;
+	unsigned int cpu_read;	// out: a standard CPU target without an exported surface
 	int src_left, src_top, src_right, src_bottom;
 	int dst_left, dst_top, dst_right, dst_bottom;
 };
@@ -120,6 +120,13 @@ struct ruxnwddm_escape_pvg {
 	unsigned int out_length;	// out
 	unsigned int capacity;		// in: bytes of data
 	unsigned char data[];
+};
+
+// Admin diagnostics: correlate Kosm mappings across contexts. Never return
+// an export capability here. The low word only identifies a sample in a run.
+#define RUXNWDDM_MAPPING_SAMPLES 64
+struct ruxnwddm_mapping_sample {
+	unsigned int process, context, mapping, token_low, width, height;
 };
 
 // What the clients, the surfaces and the flips have done since the driver
@@ -164,6 +171,10 @@ struct ruxnwddm_escape_pvg_info {
 	unsigned long long power_downs, power_ups;
 	unsigned long long reserved5[2];
 	unsigned long long flip_failures_before_power_up;
+	unsigned long long flips_copied;	// primary snapshots completed before submission
+	unsigned long long standard_shows;
+	unsigned int mapping_count;
+	struct ruxnwddm_mapping_sample mappings[RUXNWDDM_MAPPING_SAMPLES];
 };
 
 // RUXNWDDM_ESCAPE_ALLOCATIONS: the first RUXNWDDM_ALLOCATIONS_MOST live
@@ -284,7 +295,7 @@ struct ruxnwddm_escape_kosm_open {
 	unsigned int compl_count;	// in/out
 	unsigned int regions_count;	// out
 	unsigned int ctx_index;		// out
-	unsigned int block_size;	// out
+	unsigned int block_size;	// out: also returned on contiguous block allocation failure
 	unsigned long long block_va;	// out: RW user mapping of context block
 	unsigned long long device_va;	// out: RO user mapping of device page
 	unsigned long long device_size;	// out

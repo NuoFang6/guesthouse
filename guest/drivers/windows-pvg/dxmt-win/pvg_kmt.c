@@ -13,6 +13,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -103,14 +104,21 @@ static BOOL send_escape(D3DKMT_HANDLE on_adapter, D3DKMT_HANDLE on_device, void 
 }
 
 // Whether ruxnwddm answers on this adapter.
-static BOOL is_ours(D3DKMT_HANDLE candidate)
+static BOOL is_ours(D3DKMT_HANDLE candidate, pvg_kmt_log_fn log)
 {
 	struct ruxnwddm_escape_kosm_info kosm = {0};
+	NTSTATUS st;
+	char line[128];
 
 	fill_header(&kosm.header, RUXNWDDM_ESCAPE_KOSM_INFO);
 	kosm.header.status = STATUS_NOT_SUPPORTED_CODE;
-	return send_escape(candidate, 0, &kosm, sizeof(kosm), NULL) && kosm.header.status == 0 &&
-	       kosm.header.magic == RUXNWDDM_ESCAPE_MAGIC;
+	if (send_escape(candidate, 0, &kosm, sizeof(kosm), &st) && kosm.header.status == 0 &&
+	    kosm.header.magic == RUXNWDDM_ESCAPE_MAGIC)
+		return TRUE;
+	snprintf(line, sizeof(line), "KMT skip adapter %u: KOSM_INFO nt=0x%08lx header=0x%08x",
+		 candidate, (ULONG)st, kosm.header.status);
+	log(line);
+	return FALSE;
 }
 
 LUID pvg_kmt_adapter_luid(void)
@@ -129,12 +137,17 @@ bool pvg_kmt_open(pvg_kmt_log_fn log)
 	KMT_CREATEDEVICE create;
 	KMT_ADAPTERINFO selected = {0};
 	ULONG i;
+	NTSTATUS st;
+	char line[128];
 
 	if (device)
 		return true;
 	gdi = LoadLibraryW(L"gdi32.dll");
-	if (!gdi)
+	if (!gdi) {
+		snprintf(line, sizeof(line), "FAILED: LoadLibrary gdi32 error=%lu", GetLastError());
+		log(line);
 		return false;
+	}
 	enum_fn = (ENUMADAPTERS2)(void *)GetProcAddress(gdi, "D3DKMTEnumAdapters2");
 	close_fn = (CLOSEADAPTER)(void *)GetProcAddress(gdi, "D3DKMTCloseAdapter");
 	create_fn = (CREATEDEVICE)(void *)GetProcAddress(gdi, "D3DKMTCreateDevice");
@@ -147,12 +160,15 @@ bool pvg_kmt_open(pvg_kmt_log_fn log)
 	memset(&en, 0, sizeof(en));
 	en.NumAdapters = MOST_ADAPTERS;
 	en.pAdapters = adapters;
-	if (enum_fn(&en) < 0) {
-		log("FAILED: D3DKMTEnumAdapters2");
+	st = enum_fn(&en);
+	if (st < 0 || en.NumAdapters > MOST_ADAPTERS) {
+		snprintf(line, sizeof(line), "FAILED: D3DKMTEnumAdapters2 nt=0x%08lx count=%lu",
+			 (ULONG)st, en.NumAdapters);
+		log(line);
 		goto fail;
 	}
 	for (i = 0; i < en.NumAdapters; i++) {
-		if (!selected.hAdapter && is_ours(adapters[i].hAdapter)) {
+		if (!selected.hAdapter && is_ours(adapters[i].hAdapter, log)) {
 			selected = adapters[i];
 			continue;
 		}
@@ -165,10 +181,13 @@ bool pvg_kmt_open(pvg_kmt_log_fn log)
 	}
 	memset(&create, 0, sizeof(create));
 	create.hAdapter = selected.hAdapter;
-	if (create_fn(&create) < 0 || !create.hDevice) {
+	st = create_fn(&create);
+	if (st < 0 || !create.hDevice) {
 		KMT_CLOSEADAPTER close = { selected.hAdapter };
 		close_fn(&close);
-		log("FAILED: D3DKMTCreateDevice on our adapter");
+		snprintf(line, sizeof(line), "FAILED: D3DKMTCreateDevice adapter=%u nt=0x%08lx device=%u",
+			 selected.hAdapter, (ULONG)st, create.hDevice);
+		log(line);
 		goto fail;
 	}
 	// The adapter, the device and gdi32 stay for as long as the process does.

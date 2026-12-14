@@ -236,6 +236,8 @@ static NTSTATUS show_owned(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 	status = ruxnwddm_primary_snapshot(al, address);
 	if (!NT_SUCCESS(status))
 		return status;
+	if (al->standard_primary)
+		a->flip.copied_count++;
 	refused = *(volatile ULONG64 *)&kosm->kb->show_refused;
 	if (!kosm_display_show(a, al->surface))
 		return STATUS_DEVICE_DATA_ERROR;

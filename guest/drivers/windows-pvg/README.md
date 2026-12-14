@@ -27,6 +27,28 @@ It's early. It's test signed, so the guest runs with test signing on, and it has
 - Some programs fail to make a swap chain with "Failed to find an output". I'm looking at that now.
 - No Direct3D 9 driver of its own. Direct3D 9 goes through Windows' Direct3D 9 on 12. The package also carries a Direct3D 12 runtime (`ruxnd3d12.dll`), a Vulkan 1.4 driver (`ruxnvk.dll`) and an OpenGL 4.6 driver (`ruxngl.dll`), which [BUILDING.md](BUILDING.md) says how to build. Browsers get OpenGL ES through ANGLE on Direct3D 11.
 
+## Legacy Direct3D 11 windows
+
+Some Blt swap chains draw a frame but present to a CPU-readable destination
+with no shareable surface. To try GPU presentation for one such game, set
+`RUXNUMD_GPU_WINDOW=1` in the game's environment before launching it.
+The driver attaches a DirectComposition visual to the foreground window
+of that process. The game draws directly into two alternating BGRA buffers
+shared with the desktop compositor. A separate device presents a buffer
+after the game's GPU work completes. If the compositor is busy, the game
+can draw an intervening frame to its original target without displaying it.
+
+This experiment assumes a single window and one discardable, single-sample
+RGBA8 render target. It scales the visual to the client area, including
+borderless fullscreen. Applications that read back their backbuffer or
+preserve its contents across frames should leave the option off.
+
+For comparison, `RUXNUMD_BLT_WINDOW=1` uses a staging readback and GDI.
+Both switches default to off. The readback option takes precedence if
+both are set. An administrator can use `wddmtool.exe pvg` to correlate
+the recent imported surfaces of a game and the desktop compositor by
+process, context, mapping, dimensions and low token bits.
+
 ## How it fits together
 
 The machine needs a Kosmodrom-capable QEMU, the corresponding Mac helper and

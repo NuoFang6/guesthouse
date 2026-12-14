@@ -314,6 +314,26 @@ static int pvg(void)
 	PUT(in, holders_now);
 	PUT(in, outlived_maker);
 	PUT(in, flips_shown);
+	PUT(in, standard_shows);
+	PUT(in, mapping_count);
+	for (UINT i = 0; i < RUXNWDDM_MAPPING_SAMPLES && i < in.mapping_count; ++i) {
+		const struct ruxnwddm_mapping_sample *s = &in.mappings[i];
+
+		put_str("surface pid ");
+		put_dec(s->process);
+		put_str(" ctx ");
+		put_dec(s->context);
+		put_str(" mapping ");
+		put_hex(s->mapping, 8);
+		put_str(" token_low ");
+		put_hex(s->token_low, 8);
+		put_str(" size ");
+		put_dec(s->width);
+		put_char('x');
+		put_dec(s->height);
+		put_str("\r\n");
+	}
+	PUT(in, flips_copied);
 	PUT(in, flip_failures);
 	PUT(in, surface_allocations);
 	PUT(in, surface_imports_failed);

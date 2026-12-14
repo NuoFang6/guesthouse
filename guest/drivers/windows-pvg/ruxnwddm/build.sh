@@ -152,6 +152,18 @@ umd_version=$(sed -n 's/^DriverVer *= *[^,]*,\([0-9.]*\).*/\1/p' "$src/ruxnwddm-
 umd_objects=
 umd_ec_objects=
 umd_x86_objects=
+# DirectComposition exposes its interfaces through C++ in the SDK.
+compose_flags="-fno-exceptions -fno-rtti -std=c++17"
+"$umd_cc" $umd_arm64 $compose_flags -c "$src/umd_compose.cpp" -o "$out/umd-arm64/umd_compose.o"
+umd_objects="$out/umd-arm64/umd_compose.o"
+if [ "$arm64x" = 1 ]; then
+	"$umd_cc" $umd_arm64ec $compose_flags -c "$src/umd_compose.cpp" -o "$out/umd-arm64ec/umd_compose.o"
+	umd_ec_objects="$out/umd-arm64ec/umd_compose.o"
+fi
+if [ "$wow64" = 1 ]; then
+	"$umd_cc" $umd_x86 $compose_flags -c "$src/umd_compose.cpp" -o "$out/umd-x86/umd_compose.o"
+	umd_x86_objects="$out/umd-x86/umd_compose.o"
+fi
 # shellcheck disable=SC2086
 for file in umd_adapter umd_device umd_format umd_resource umd_present umd_async umd_stubs umd_log umd_util \
 		$umd_capture umd_inner umd_resource_inner umd_view umd_state umd_shader umd_draw umd_compute umd_blt umd_dxbc umd_md5 \
@@ -217,13 +229,14 @@ if [ "$arm64x" = 1 ]; then
 	"$umd_link" /nologo /machine:arm64x /dll /subsystem:windows /nodefaultlib /release /force:multiple \
 		/entry:DllMain /export:OpenAdapter10_2 /export:OpenAdapter12 /out:"$out/ruxnumd-unsigned.dll" \
 		$umd_objects $umd_ec_objects "$out/ruxnumd.res" \
-		"$mingw_lib/libkernel32.a" "$mingw_lib/libadvapi32.a" "$mingw_lib/libdxguid.a" "$mingw_lib/libmingwex.a"
+		"$mingw_lib/libkernel32.a" "$mingw_lib/libadvapi32.a" "$mingw_lib/libdxguid.a" "$mingw_lib/libmingwex.a" \
+		"$mingw_lib/libuser32.a" "$mingw_lib/libgdi32.a" "$mingw_lib/libdwmapi.a"
 else
 	# shellcheck disable=SC2086
 	"$umd_link" /nologo /machine:arm64 /dll /subsystem:windows /nodefaultlib /release /force:multiple \
 		/entry:DllMain /export:OpenAdapter10_2 /export:OpenAdapter12 /out:"$out/ruxnumd-unsigned.dll" \
 		$umd_objects "$out/ruxnumd.res" \
-		"$sdk_lib/kernel32.Lib" "$sdk_lib/AdvAPI32.Lib" "$sdk_lib/dxguid.lib"
+		"$sdk_lib/kernel32.Lib" "$sdk_lib/AdvAPI32.Lib" "$sdk_lib/dxguid.lib" "$sdk_lib/User32.Lib" "$sdk_lib/Gdi32.Lib" "$sdk_lib/dwmapi.lib"
 fi
 sign "$out/ruxnumd-unsigned.dll" "$out/ruxnumd.dll"
 
@@ -232,7 +245,8 @@ if [ "$wow64" = 1 ]; then
 	"$umd_link" /nologo /machine:x86 /safeseh:no /dll /subsystem:windows /nodefaultlib /release /force:multiple \
 		/entry:DllMain /export:OpenAdapter10_2=_OpenAdapter10_2@4 /export:OpenAdapter12=_OpenAdapter12@4 /out:"$out/ruxnumd32-unsigned.dll" \
 		$umd_x86_objects "$out/ruxnumd.res" \
-		"$mingw_x86_lib/libkernel32.a" "$mingw_x86_lib/libadvapi32.a" "$mingw_x86_lib/libdxguid.a" "$mingw_x86_lib/libmingwex.a" "$clang_rt_i386"
+		"$mingw_x86_lib/libkernel32.a" "$mingw_x86_lib/libadvapi32.a" "$mingw_x86_lib/libdxguid.a" "$mingw_x86_lib/libmingwex.a" "$clang_rt_i386" \
+		"$mingw_x86_lib/libuser32.a" "$mingw_x86_lib/libgdi32.a" "$mingw_x86_lib/libdwmapi.a"
 	sign "$out/ruxnumd32-unsigned.dll" "$out/ruxnumd32.dll"
 	"$mingw_bin/llvm-readobj" --file-headers --coff-exports "$out/ruxnumd32.dll" > "$out/ruxnumd32-inspect.txt"
 	grep -q "IMAGE_FILE_MACHINE_I386" "$out/ruxnumd32-inspect.txt" || {

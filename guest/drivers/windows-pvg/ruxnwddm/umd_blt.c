@@ -4,17 +4,14 @@
 // model presents by a kernel blt from its back buffer into the compositor's
 // surface for the window, which the user-mode driver is not told (run rn43).
 // The kernel driver notes where each blt went (blt_present.c); this file
-// asks it, then before each present draws the program's back buffer into
-// that surface with a second DXMT device of its own, so the program's
-// state is untouched. A draw, not a copy: the two differ in format
-// (Tutorial 7's back buffer is RGBA, the compositor's surface BGRA) and
-// sampling turns one into the other. No CPU touches the pixels.
-//
-// The shaders are compiled from the HLSL below by Windows' own
-// d3dcompiler_47.dll at the first such present.
+// asks it, then draws into an exported target with isolated context state.
+// Sampling can convert RGBA to BGRA. With RUXNUMD_BLT_WINDOW=1 and a
+// CPU-only target, umd_blt_window uses a staging readback after PresentCb.
 
 #include "umd_inner.h"
+#include "umd_compose.h"
 #include "umd_blt_shaders.h"
+#include <dwmapi.h>
 
 // How often the destination is asked again, in presents: a window that
 // changes size gets a new surface.
@@ -57,7 +54,18 @@ struct umd_blt {
 	struct umd_blt_pair *copy_pair;
 	RECT last_src, last_dst;
 	ULONG use_clock;
-	ULONG presents;
+	ULONG presents, draws;
+	BOOL cpu_window, gpu_window, attempted;
+	struct umd_compose *composition;
+	HWND target;
+	ULONG64 game_token, tokens[2];
+	ID3D11RenderTargetView *targets[2];
+	ID3D11View *saved;
+	UINT active, start_draws;
+	ID3D11Texture2D *staging;
+	UINT staging_width, staging_height, staging_format;
+	UINT *pixels;
+	ULONG window_frames;
 };
 
 static UINT concrete_format(UINT fmt)
@@ -124,13 +132,14 @@ static void drop_surfaces(struct umd_blt *b)
 }
 
 // The kernel driver's note of where this surface was last blt to.
-static BOOL ask(UMD_DEVICE *dev, ULONG64 src_token, struct ruxnwddm_escape_blt_dest *q)
+static HRESULT ask(UMD_DEVICE *dev, ULONG64 src_token, struct ruxnwddm_escape_blt_dest *q)
 {
 	D3DDDICB_ESCAPE esc;
 
-	if (!dev->kt || !dev->kt->pfnEscapeCb)
-		return FALSE;
 	umd_zero(q, sizeof(*q));
+	q->header.status = ~0u;
+	if (!dev->kt || !dev->kt->pfnEscapeCb)
+		return E_NOTIMPL;
 	q->header.magic = RUXNWDDM_ESCAPE_MAGIC;
 	q->header.version = RUXNWDDM_ESCAPE_VERSION;
 	q->header.command = RUXNWDDM_ESCAPE_BLT_DEST;
@@ -138,7 +147,7 @@ static BOOL ask(UMD_DEVICE *dev, ULONG64 src_token, struct ruxnwddm_escape_blt_d
 	umd_zero(&esc, sizeof(esc));
 	esc.pPrivateDriverData = q;
 	esc.PrivateDriverDataSize = sizeof(*q);
-	return SUCCEEDED(dev->kt->pfnEscapeCb(dev->adapter->runtime.handle, &esc)) && q->dst_token;
+	return dev->kt->pfnEscapeCb(dev->adapter->runtime.handle, &esc);
 }
 
 // The copier's isolated context state, shaders, constant buffer and sampler, once.
@@ -178,10 +187,17 @@ static struct umd_blt *ensure_copier(UMD_DEVICE *dev)
 	struct umd_blt *b = dev->blt;
 
 	if (!b) {
+		char value[2];
+
 		b = dev->blt = umd_alloc(sizeof(*b));
 		if (!b)
 			return NULL;
 		umd_zero(b, sizeof(*b));
+		b->cpu_window = GetEnvironmentVariableA("RUXNUMD_BLT_WINDOW", value, sizeof(value)) == 1 &&
+				value[0] == '1';
+		b->gpu_window = !b->cpu_window && !umd_compose_worker() &&
+				GetEnvironmentVariableA("RUXNUMD_GPU_WINDOW", value, sizeof(value)) == 1 &&
+				value[0] == '1';
 		if (FAILED(make_copier(dev, b))) {
 			umd_log("blt: the copier could not be made", 0);
 			b->broken = TRUE;
@@ -327,13 +343,13 @@ void umd_blt_copy(UMD_DEVICE *dev, UMD_RESOURCE *src)
 		umd_unlock(dev);
 		return;
 	}
-	if (!b->copy_pair || b->copy_pair->src_token != src_tok || ++b->presents % ASK_EVERY == 0) {
-		static BOOL ask_logged;
+	b->presents++;
+	if (!b->copy_pair || b->copy_pair->src_token != src_tok || b->presents % ASK_EVERY == 0) {
+		HRESULT hr = ask(dev, src->surface_token, &q);
 
-		if (ask(dev, src->surface_token, &q)) {
-			if (!ask_logged) {
-				ask_logged = TRUE;
-				umd_log("blt: destination token, and the result of taking it", q.dst_token);
+		if (SUCCEEDED(hr) && q.dst_token) {
+			if (!b->copy_pair || b->copy_pair->dst_token != q.dst_token) {
+				umd_log("blt: destination token", q.dst_token);
 				umd_log("blt: destination format, width, height",
 					(ULONG64)q.format << 32 | q.width << 16 | q.height);
 			}
@@ -346,9 +362,17 @@ void umd_blt_copy(UMD_DEVICE *dev, UMD_RESOURCE *src)
 			}
 			b->last_src = (RECT){ q.src_left, q.src_top, q.src_right, q.src_bottom };
 			b->last_dst = (RECT){ q.dst_left, q.dst_top, q.dst_right, q.dst_bottom };
-		} else if (!ask_logged && ++b->presents > 2) {
-			ask_logged = TRUE;
-			umd_log("blt: ask returned 0 for src token", src->surface_token);
+		} else {
+			// A lookup for a different back buffer must never draw the previous pair.
+			b->copy_pair = NULL;
+			if (SUCCEEDED(hr) && q.cpu_read) {
+				if (b->presents == 2 || b->presents == 120)
+					umd_log("blt: CPU target format, width, height",
+						(ULONG64)q.format << 32 | q.width << 16 | q.height);
+			} else if (b->presents == 1 || b->presents == 3 || b->presents % 120 == 0) {
+				umd_log("blt: missing destination for source", src->surface_token);
+				umd_log("blt: escape HRESULT, status", (ULONG64)(UINT)hr << 32 | q.header.status);
+			}
 		}
 	}
 	if (b->copy_pair) {
@@ -377,8 +401,253 @@ void umd_blt_copy(UMD_DEVICE *dev, UMD_RESOURCE *src)
 		}
 		b->copy_pair->last_used = ++b->use_clock;
 		draw_rect(dev, b, b->copy_pair, u0, v0, u1, v1, dx, dy, dw, dh);
+		b->draws++;
+		if (b->draws == 1 || b->presents % 120 == 0)
+			umd_log("blt: presents, window draws", (ULONG64)b->presents << 32 | b->draws);
 	}
 	umd_unlock(dev);
+}
+
+// Optional bridge for legacy Blt windows on a CPU-composited desktop.
+// Query the just-submitted present. There is no shared texture to import.
+// Only a foreground client of this process with the exact source dimensions
+// is eligible. DXGI does not give the UMD an HWND. Never borrow a screen DC.
+static HRESULT read_window(UMD_DEVICE *dev, struct umd_blt *b, UMD_RESOURCE *src)
+{
+	UINT w = src->width, h = src->height, fmt = concrete_format(src->format);
+	D3D11_MAPPED_SUBRESOURCE map;
+	HRESULT hr;
+	UINT x, y;
+
+	if (!b->staging || w != b->staging_width || h != b->staging_height || fmt != b->staging_format) {
+		D3D11_TEXTURE2D_DESC desc = { w, h, 1, 1, (DXGI_FORMAT)fmt, { 1, 0 },
+					     D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
+
+		release((IUnknown **)&b->staging);
+		umd_free(b->pixels);
+		b->pixels = umd_alloc((SIZE_T)w * h * sizeof(UINT));
+		if (!b->pixels)
+			return E_OUTOFMEMORY;
+		hr = ID3D11Device1_CreateTexture2D(dev->inner, &desc, NULL, &b->staging);
+		if (FAILED(hr) || !b->staging)
+			return FAILED(hr) ? hr : E_FAIL;
+		b->staging_width = w;
+		b->staging_height = h;
+		b->staging_format = fmt;
+	}
+	ID3D11DeviceContext1_CopyResource(dev->context_inner, (ID3D11Resource *)b->staging, src->inner);
+	hr = ID3D11DeviceContext1_Map(dev->context_inner, (ID3D11Resource *)b->staging, 0, D3D11_MAP_READ, 0, &map);
+	if (FAILED(hr))
+		return hr;
+	if (!map.pData || map.RowPitch < w * sizeof(UINT))
+		hr = E_FAIL;
+	else for (y = 0; y < h; y++) {
+		const UINT *row = (const UINT *)((const BYTE *)map.pData + (SIZE_T)y * map.RowPitch);
+		UINT *out = b->pixels + y * w;
+
+		for (x = 0; x < w; x++) {
+			UINT p = row[x];
+
+			out[x] = fmt == DXGI_FORMAT_R8G8B8A8_UNORM ?
+				0xff000000u | ((p & 255) << 16) | (p & 0xff00) | ((p >> 16) & 255) : p | 0xff000000u;
+		}
+	}
+	ID3D11DeviceContext1_Unmap(dev->context_inner, (ID3D11Resource *)b->staging, 0);
+	return hr;
+}
+
+static void stop_window(struct umd_blt *b)
+{
+	umd_compose_stop(b->composition);
+	b->composition = NULL;
+	release((IUnknown **)&b->saved);
+	for (UINT i = 0; i < 2; i++) {
+		release((IUnknown **)&b->targets[i]);
+		b->tokens[i] = 0;
+	}
+	b->game_token = 0;
+	b->attempted = FALSE;
+}
+
+// The original PresentCb has completed and the game's GPU writes are done.
+// Look up the view again because the runtime can destroy views between frames.
+static void finish_frame(UMD_DEVICE *dev, struct umd_blt *b, UMD_RESOURCE *src)
+{
+	UINT draws = 0;
+
+	umd_lock(dev);
+	for (UMD_VIEW *v = src->views; v; v = v->next) {
+		if (v->inner != (ID3D11View *)b->targets[b->active])
+			continue;
+		ID3D11View_Release(v->inner);
+		v->inner = b->saved;
+		b->saved = NULL;
+		umd_view_rebind(dev);
+		draws = dev->draws - b->start_draws;
+		break;
+	}
+	release((IUnknown **)&b->saved);
+	umd_unlock(dev);
+	if (draws)
+		umd_log("compose: draws, token low", (ULONG64)draws << 32 | (UINT)b->tokens[b->active]);
+	umd_compose_submit(b->composition, draws != 0);
+}
+
+// A single, non-preserving legacy render target. Bind the available
+// composition buffer for the next frame, keeping the game's depth view.
+static HRESULT bind_frame(UMD_DEVICE *dev, struct umd_blt *b, UMD_RESOURCE *src, ULONG64 token)
+{
+	UMD_VIEW *rt = NULL;
+	UINT i;
+
+	for (UMD_VIEW *v = src->views; v; v = v->next) {
+		if (v->kind != UMD_VIEW_RENDER_TARGET)
+			continue;
+		if (rt || !v->inner || v->desc.rtv.Format != DXGI_FORMAT_R8G8B8A8_UNORM)
+			return E_FAIL;
+		rt = v;
+	}
+	if (!rt)
+		return S_FALSE;
+	for (i = 0; i < 2 && b->tokens[i] && b->tokens[i] != token; i++)
+		;
+	if (i == 2)
+		return E_FAIL;
+	if (!b->targets[i]) {
+		ID3D11Texture2D *tex = NULL;
+		HRESULT hr = surface_texture(dev->inner, token, src->width, src->height,
+					     DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET, &tex);
+
+		if (SUCCEEDED(hr) && tex)
+			hr = ID3D11Device1_CreateRenderTargetView(dev->inner, (ID3D11Resource *)tex, NULL,
+								  &b->targets[i]);
+		release((IUnknown **)&tex);
+		if (FAILED(hr) || !b->targets[i]) {
+			umd_log("compose: import failed", (UINT)hr);
+			return E_FAIL;
+		}
+		b->tokens[i] = token;
+		umd_log("compose: imported surface", token);
+	}
+	b->active = i;
+	b->start_draws = dev->draws;
+	b->saved = rt->inner;
+	rt->inner = (ID3D11View *)b->targets[i];
+	ID3D11View_AddRef(rt->inner);
+	umd_view_rebind(dev);
+	return S_OK;
+}
+
+static void prepare_frame(UMD_DEVICE *dev, struct umd_blt *b, UMD_RESOURCE *src, HWND hwnd)
+{
+	ULONG64 token;
+	HRESULT bound;
+
+	if (!b->attempted) {
+		BOOL busy;
+		b->composition = umd_compose_start(hwnd, src->width, src->height, &busy);
+		if (busy)
+			return;
+		b->attempted = TRUE;
+		b->game_token = src->surface_token;
+		b->target = hwnd;
+		umd_log("compose: started, game source", b->composition ? b->game_token : 0);
+	}
+	if (hwnd != b->target || b->game_token != src->surface_token)
+		return;
+	token = umd_compose_acquire(b->composition);
+	if (!token)
+		return;
+	umd_lock(dev);
+	bound = bind_frame(dev, b, src, token);
+	umd_unlock(dev);
+	// A ResizeBuffers client can create its RTV lazily on the next frame.
+	if (bound != S_OK)
+		umd_compose_submit(b->composition, FALSE);
+	if (FAILED(bound)) {
+		umd_log("compose: no matching render target", token);
+		stop_window(b);
+		b->gpu_window = FALSE;
+	}
+}
+
+void umd_blt_window(UMD_DEVICE *dev, UMD_RESOURCE *src)
+{
+	struct umd_blt *b = dev->blt;
+	struct ruxnwddm_escape_blt_dest q;
+	UINT fmt = concrete_format(src->format);
+	BITMAPINFO info = { 0 };
+	HWND hwnd;
+	DWORD owner = 0;
+	RECT client;
+	HDC dc;
+	HRESULT hr;
+	int lines;
+	BOOL report;
+
+	if (b && b->saved && b->game_token == src->surface_token)
+		finish_frame(dev, b, src);
+	if (!b || (!b->cpu_window && !b->gpu_window) || !src->inner || !src->width || !src->height ||
+	    src->width > 8192 || src->height > 8192 || src->samples > 1 || src->mip_levels != 1 ||
+	    src->array_size != 1 || (fmt != DXGI_FORMAT_R8G8B8A8_UNORM && fmt != DXGI_FORMAT_B8G8R8A8_UNORM))
+		return;
+	if (FAILED(ask(dev, src->surface_token, &q)) || q.header.status || !q.cpu_read ||
+	    q.dst_token || !q.width || !q.height)
+		return;
+	report = dev->presents == 1 || dev->presents == 119;
+	hwnd = GetForegroundWindow();
+	if (!hwnd || !GetWindowThreadProcessId(hwnd, &owner) || owner != GetCurrentProcessId() ||
+	    !IsWindowVisible(hwnd) || IsIconic(hwnd) || !GetClientRect(hwnd, &client) ||
+	    client.right <= 0 || client.bottom <= 0) {
+		if (report)
+			umd_log("blt: no matching foreground client, owner", owner);
+		return;
+	}
+	if (b->gpu_window) {
+		// Redirection surfaces can include row padding. Match the actual
+		// destination rectangle or the visible client, never its pitch.
+		BOOL covers = q.dst_left == 0 && q.dst_top == 0 && q.dst_right == client.right &&
+			      q.dst_bottom == client.bottom;
+		if (fmt == DXGI_FORMAT_R8G8B8A8_UNORM &&
+		    (covers || (q.width == (UINT)client.right && q.height == (UINT)client.bottom) ||
+		     (src->width == (UINT)client.right && src->height == (UINT)client.bottom &&
+		      q.width >= src->width && q.width - src->width < 64 && q.height == src->height)))
+			prepare_frame(dev, b, src, hwnd);
+		return;
+	}
+	if (q.width != src->width || q.height != src->height ||
+	    client.right != (LONG)src->width || client.bottom != (LONG)src->height)
+		return;
+	umd_lock(dev);
+	hr = read_window(dev, b, src);
+	umd_unlock(dev);
+	if (FAILED(hr)) {
+		if (report)
+			umd_log("blt: window readback failed", (UINT)hr);
+		return;
+	}
+	info.bmiHeader.biSize = sizeof(info.bmiHeader);
+	info.bmiHeader.biWidth = (LONG)src->width;
+	info.bmiHeader.biHeight = -(LONG)src->height;
+	info.bmiHeader.biPlanes = 1;
+	info.bmiHeader.biBitCount = 32;
+	info.bmiHeader.biCompression = BI_RGB;
+	if (hwnd != GetForegroundWindow() || !GetWindowThreadProcessId(hwnd, &owner) ||
+	    owner != GetCurrentProcessId() || !(dc = GetDC(hwnd)))
+		return;
+	lines = SetDIBitsToDevice(dc, 0, 0, src->width, src->height, 0, 0, 0, src->height,
+				  b->pixels, &info, DIB_RGB_COLORS);
+	GdiFlush();
+	ReleaseDC(hwnd, dc);
+	if (lines == (int)src->height) {
+		// Let the compositor consume the GDI update before DXGI resumes.
+		hr = DwmFlush();
+		if (report && FAILED(hr))
+			umd_log("blt: window composition flush failed", (UINT)hr);
+		b->window_frames++;
+	}
+	if (report)
+		umd_log("blt: window frames, DIB lines", (ULONG64)b->window_frames << 32 | (UINT)lines);
 }
 
 // Before flipping a non-BGRA primary: GPU-only format conversion into its BGRA8 display surface.
@@ -410,6 +679,8 @@ void umd_blt_forget(UMD_DEVICE *dev, ULONG64 tok1, ULONG64 tok2)
 	umd_lock(dev);
 	b = dev->blt;
 	if (b) {
+		if (b->game_token && (tok1 == b->game_token || tok2 == b->game_token))
+			stop_window(b);
 		for (i = 0; i < UMD_BLT_CACHE; i++) {
 			struct umd_blt_pair *p = &b->pairs[i];
 
@@ -511,7 +782,10 @@ void umd_blt_destroy(UMD_DEVICE *dev)
 
 	if (!b)
 		return;
+	stop_window(b);
 	drop_surfaces(b);
+	release((IUnknown **)&b->staging);
+	umd_free(b->pixels);
 	release((IUnknown **)&b->cb);
 	release((IUnknown **)&b->sampler);
 	release((IUnknown **)&b->vs);

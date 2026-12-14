@@ -243,6 +243,8 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	total = (ULONG)KOSM_ALIGN_UP(ring_off + ring, KOSM_HOST_PAGE);
 
 	if (!NT_SUCCESS(ruxnwddm_alloc_pages(&ctx->block, total))) {
+		// On this failure alone report the contiguous block we could not get.
+		req->block_size = total;
 		ObDereferenceObject(ctx->process);
 		ExFreePoolWithTag(ctx, POOL_TAG_CTX);
 		return STATUS_INSUFFICIENT_RESOURCES;
@@ -468,6 +470,18 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	req->width = surface->width;
 	req->height = surface->height;
 	req->pitch = surface->pitch;
+	if (req->surface_token && (req->flags & KOSM_REGION_IMPORTED)) {
+		RUXNWDDM_BLT_DESTS *t = &kosm->adapter->blt_dests;
+		struct ruxnwddm_mapping_sample sample = {
+			HandleToULong(PsGetCurrentProcessId()), ctx->index, mapping, (ULONG)req->surface_token,
+			surface->width, surface->height
+		};
+		KIRQL irql;
+
+		KeAcquireSpinLock(&t->lock, &irql);
+		t->mappings[t->mapping_count++ % RUXNWDDM_MAPPING_SAMPLES] = sample;
+		KeReleaseSpinLock(&t->lock, irql);
+	}
 	ruxnwddm_unlock(&ctx->lock);
 	return STATUS_SUCCESS;
 }

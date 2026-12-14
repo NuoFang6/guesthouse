@@ -6,6 +6,7 @@
 #include "wm_internal.h"
 #include "wm_kosm.h"
 #include "ruxnwddm_escape.h"
+#include "wm_kosm_open.h"
 
 #ifdef _WIN64
 #define SLAB_BYTES		(16u << 20)
@@ -899,25 +900,17 @@ static bool create_arg_table(uint32_t *id_out)
 
 bool wm_kosm_try_open(void)
 {
-	struct ruxnwddm_escape_kosm_open esc = {0};
-	LONG st = 0;
+	struct ruxnwddm_escape_kosm_open esc;
 
 	if (connected)
 		return true;
-	esc.version = KOSM_VERSION;
-	esc.queues = 1;
-#ifdef _WIN64
-	esc.ring_size = 262144u; esc.values_count = 262144u;
-#else
-	esc.ring_size = 131072u; esc.values_count = 65536u;
-#endif
-	esc.events_count = 2048u; esc.compl_count = 256u;
-	if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_OPEN, &esc, sizeof(esc), &st)) {
-		pvg_log("kosm: OPEN failed (status 0x%08lx)", (unsigned long)st);
+	if (!wm_open_context(&esc))
 		return false;
-	}
+	wm_open_log_line("KOSM_OPEN ok ctx=%u version=0x%x values=%u block=%u ring=%u",
+		      esc.ctx_index, esc.version, esc.values_count, esc.block_size, esc.ring_size);
 	if (esc.version < ((KOSM_VERSION_MAJOR << 16) | 4u) || !esc.block_va || !esc.device_va) {
-		pvg_log("kosm: unusable context with negotiated version 0x%x", esc.version);
+		wm_open_log_line("KOSM_OPEN unusable ctx=%u block_mapped=%d device_mapped=%d",
+			      esc.ctx_index, !!esc.block_va, !!esc.device_va);
 		return false;
 	}
 	hdr = (struct kosm_ctx_header *)(uintptr_t)esc.block_va;
@@ -931,17 +924,20 @@ bool wm_kosm_try_open(void)
 	wm_kosm_ids_init(values_count);
 
 	if (!create_arg_table(&vs_table_id) || !create_arg_table(&fs_table_id) ||
-	    !create_arg_table(&cs_table_id) ||
-	    !wm_kosm_region_alloc_guest(STAGE_BYTES, false, false, &stage_region_id,
+	    !create_arg_table(&cs_table_id)) {
+		pvg_log("FAILED: kosm ctx %u initial argument tables", esc.ctx_index);
+		return false;
+	}
+	if (!wm_kosm_region_alloc_guest(STAGE_BYTES, false, false, &stage_region_id,
 					&stage_region_serial, NULL, (void **)&stage_va)) {
-		pvg_log("FAILED: kosm initial table/staging setup");
+		pvg_log("FAILED: kosm ctx %u initial staging", esc.ctx_index);
 		return false;
 	}
 	kosm_version = esc.version;
 	if (kosm_version >= ((KOSM_VERSION_MAJOR << 16) | 10u)) {
 		if ((dp->caps.features & KOSM_FEATURE_MESH) &&
 		    (!create_arg_table(&os_table_id) || !create_arg_table(&ms_table_id))) {
-			pvg_log("FAILED: kosm 1.10 object/mesh arg table setup");
+			pvg_log("FAILED: kosm ctx %u object/mesh arg table setup", esc.ctx_index);
 			return false;
 		}
 		if (dp->caps.features & KOSM_FEATURE_TIMESTAMPS) {

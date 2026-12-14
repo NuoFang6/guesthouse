@@ -264,6 +264,8 @@ BOOL wm_control(const char *what, DWORD code, const void *in, DWORD in_size, voi
 
 static void log_line(const char *line)
 {
+	// Before adapter selection the kernel log has nowhere to send this.
+	wm_umd_line(line);
 	pvg_log("%s", line);
 }
 

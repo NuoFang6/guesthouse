@@ -76,7 +76,7 @@ typedef struct _RUXNWDDM_FLIP {
 	ULONG resize_width, resize_height, resize_hz;
 	BOOLEAN deferred_modeset, waiting_for_frame;
 	struct pvg_surface *resize_surface;	// protected by display_client->lock
-	ULONG64 standard_shows;
+	ULONG64 standard_shows, copied_count;
 	volatile LONG monitor_pending;
 	// Written at the interrupt's level, so with interlocked stores only.
 	RUXNWDDM_ALLOCATION *volatile shown;
@@ -159,7 +159,7 @@ typedef struct _RUXNWDDM_FULL_COUNTS {
 typedef struct _RUXNWDDM_BLT_DEST {
 	ULONG process;
 	ULONG64 src_token, dst_token;
-	UINT width, height, format;
+	UINT width, height, format, cpu_read;
 	int src_left, src_top, src_right, src_bottom;
 	int dst_left, dst_top, dst_right, dst_bottom;
 	ULONG64 presents;
@@ -176,6 +176,8 @@ typedef struct _RUXNWDDM_ALLOC_LIST {
 typedef struct _RUXNWDDM_BLT_DESTS {
 	KSPIN_LOCK lock;
 	RUXNWDDM_BLT_DEST dest[RUXNWDDM_BLT_DEST_COUNT];
+	struct ruxnwddm_mapping_sample mappings[RUXNWDDM_MAPPING_SAMPLES];
+	UINT mapping_count;
 	UINT next;			// the entry taken next when none matches
 	volatile LONG noted;		// blts noted, for the first few records
 	volatile LONG seen;		// blt presents seen, likewise

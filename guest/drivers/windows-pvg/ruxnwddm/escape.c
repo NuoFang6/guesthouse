@@ -117,6 +117,16 @@ static void fill_pvg_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_pvg_info *
 	info->holders_now = (ULONG64)c->holders_now;
 	info->outlived_maker = (ULONG64)c->outlived_maker;
 	info->flips_shown = a->flip.shown_count;
+	info->standard_shows = a->flip.standard_shows;
+	{
+		KIRQL irql;
+
+		KeAcquireSpinLock(&a->blt_dests.lock, &irql);
+		info->mapping_count = a->blt_dests.mapping_count;
+		RtlCopyMemory(info->mappings, a->blt_dests.mappings, sizeof(info->mappings));
+		KeReleaseSpinLock(&a->blt_dests.lock, irql);
+	}
+	info->flips_copied = a->flip.copied_count;
 	info->flip_failures = a->flip.failures;
 	info->surface_allocations = (unsigned long long)a->counts.surface_allocations;
 	info->surface_imports_failed = (unsigned long long)a->counts.surface_imports_failed;

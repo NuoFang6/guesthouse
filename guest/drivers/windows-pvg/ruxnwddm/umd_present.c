@@ -16,6 +16,7 @@
 // tritonDxgi.c (MIT, Copyright Turing Software LLC); the code is ours.
 
 #include "umd_inner.h"
+#include "umd_compose.h"
 
 static UMD_DEVICE *device_of(DXGI_DDI_HDEVICE h)
 {
@@ -66,6 +67,8 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 
 		if (shown && shown->display && shown->inner_token && shown->surface_token)
 			umd_blt_convert_primary(dev, shown);
+		if (blt && !dev->presents)
+			umd_log("first blt: before inner wait, draws", dev->draws);
 		if (blt || !umd_async_order_present(dev))
 			umd_inner_wait(dev);
 	}
@@ -74,7 +77,16 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 	cb.hDstAllocation = dst ? dst->allocation : 0;
 	cb.pDXGIContext = dxgi_context;
 	cb.hContext = dev->context;
+	if (blt && dev->inner && !dev->presents)
+		umd_log("first blt: entering PresentCb, draws", dev->draws);
+	ULONG64 source_token = src ? src->surface_token : 0;
 	hr = dev->dxgi->pfnPresentCb(dev->runtime.handle, &cb);
+	if (blt && dev->inner && !dev->presents)
+		umd_log("first blt: PresentCb returned", (UINT)hr);
+	if (hr == S_OK && src && !dst)
+		umd_compose_presented(source_token);
+	if (hr == S_OK && blt && !dst && dev->inner && src && src->surface_token && !umd_compose_worker())
+		umd_blt_window(dev, src);
 	dev->presents++;
 	if (dev->stats.id && (dev->presents == 1 || dev->presents % 120 == 0))
 		umd11_stats_log(dev, "present");
@@ -138,10 +150,19 @@ static HRESULT APIENTRY present1(DXGI_DDI_ARG_PRESENT1 *args)
 		src = (UMD_RESOURCE *)args->phSurfacesToPresent[0].hSurface;
 		// A blt with no destination given: the kernel's, copied on the
 		// inner device and ordered behind the frame before PresentCb.
-		if (args->Flags.Blt && !args->hDstResource && dev->inner)
+		if (args->Flags.Blt && !args->hDstResource && dev->inner && !umd_compose_worker())
 			umd_blt_copy(dev, src);
 		copy_to_destination(dev, src, args->phSurfacesToPresent[0].SubResourceIndex,
 				    dst, args->DstSubResourceIndex);
+	}
+	if ((dev->presents < 3 || (dev->presents + 1) % 120 == 0) && umd_log_on()) {
+		UINT token_low = src ? (UINT)src->surface_token : 0;
+		UINT flags = args->Flags.Value;
+		HRESULT hr = submit_present(dev, src, dst, args->pDXGIContext, args->Flags.Blt);
+
+		umd_log("present1: flags, source token low", (ULONG64)flags << 32 | token_low);
+		umd_log("present1: count, callback result", (ULONG64)dev->presents << 32 | (UINT)hr);
+		return hr;
 	}
 	return submit_present(dev, src, dst, args->pDXGIContext, args->Flags.Blt);
 }

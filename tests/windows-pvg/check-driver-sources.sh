@@ -79,5 +79,17 @@ if [ "$(grep -c 'esc->in_length' "$drv/ruxnwddm/pvg_client.c")" != 1 ]; then
 	fail=1
 fi
 
+# Only an initial contiguous allocation failure can select the smaller context.
+for win64 in -D_WIN64 -U_WIN64; do
+	cc -std=c11 -Wall -Wextra -Werror "$win64" -I "$drv/ruxnwddm" -I "$drv/dxmt-win" \
+		-idirafter "$work/stubs" "$root/tests/windows-pvg/open-context.c" -o "$work/open-context"
+	"$work/open-context"
+done
+
+# Client coordinates, monitor coverage and transform failure recovery.
+c++ -std=c++17 -Wall -Wextra -Werror -I "$drv/ruxnwddm" \
+	"$root/tests/windows-pvg/compose-client.cpp" -o "$work/compose-client"
+"$work/compose-client"
+
 [ "$fail" = 0 ] && echo "ok"
 exit "$fail"

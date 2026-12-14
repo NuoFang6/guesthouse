@@ -7,9 +7,9 @@
 // rn43: "first present1: destination 0, flags Blt"). This driver copies
 // nothing itself: it notes, for the presenting process and its back
 // buffer's surface, which surface the blt went to, and the user-mode
-// driver asks for it (RUXNWDDM_ESCAPE_BLT_DEST) and copies on the device
-// before its next presents (umd_blt.c). The first present of a window
-// shows nothing new; every later one shows its frame.
+// driver asks for it (RUXNWDDM_ESCAPE_BLT_DEST). An exported destination
+// permits a GPU copy before the next present. For a standard CPU target,
+// report the target kind and dimensions without exporting a token.
 
 #include "ruxnwddm.h"
 
@@ -44,6 +44,8 @@ void ruxnwddm_blt_note(RUXNWDDM_ADAPTER *a, const RUXNWDDM_ALLOCATION *src, cons
 		static volatile LONG app_noted;
 
 		if (InterlockedIncrement(&app_noted) <= 4) {
+			ruxnwddm_record_ulong(L"BltAppProcess", process);
+			ruxnwddm_record_ulong(L"BltAppSrcProcess", src->maker_process);
 			ruxnwddm_record_ulong(L"BltAppSrcFlags", src->info.flags);
 			ruxnwddm_record_ulong(L"BltAppDstFlags", dst->info.flags);
 			ruxnwddm_record_ulong64(L"BltAppDstSize",
@@ -52,7 +54,8 @@ void ruxnwddm_blt_note(RUXNWDDM_ADAPTER *a, const RUXNWDDM_ALLOCATION *src, cons
 			ruxnwddm_record_ulong64(L"BltAppDstToken", dst->info.surface_token);
 		}
 	}
-	if (!(src->info.flags & RUXNWDDM_ALLOC_SURFACE) || !(dst->info.flags & RUXNWDDM_ALLOC_SURFACE))
+	if (!(src->info.flags & RUXNWDDM_ALLOC_SURFACE) ||
+	    (!(dst->info.flags & RUXNWDDM_ALLOC_SURFACE) && dst->info.flags != RUXNWDDM_ALLOC_CPU_READ))
 		return;
 	KeAcquireSpinLock(&t->lock, &irql);
 	for (i = 0; i < RUXNWDDM_BLT_DEST_COUNT; i++)
@@ -65,7 +68,8 @@ void ruxnwddm_blt_note(RUXNWDDM_ADAPTER *a, const RUXNWDDM_ALLOCATION *src, cons
 		d->process = process;
 		d->src_token = src->info.surface_token;
 	}
-	d->dst_token = dst->info.surface_token;
+	d->cpu_read = dst->info.flags == RUXNWDDM_ALLOC_CPU_READ;
+	d->dst_token = d->cpu_read ? 0 : dst->info.surface_token;
 	d->width = dst->info.width;
 	d->height = dst->info.height;
 	d->format = dst->info.format;
@@ -97,6 +101,7 @@ NTSTATUS ruxnwddm_blt_dest(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_blt_dest 
 	KIRQL irql;
 	UINT i;
 
+	q->cpu_read = 0;
 	q->dst_token = 0;
 	q->width = q->height = q->format = 0;
 	q->src_left = q->src_top = q->src_right = q->src_bottom = 0;
@@ -106,6 +111,7 @@ NTSTATUS ruxnwddm_blt_dest(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_blt_dest 
 		const RUXNWDDM_BLT_DEST *d = &t->dest[i];
 
 		if (d->process == process && d->src_token == q->src_token && q->src_token) {
+			q->cpu_read = d->cpu_read;
 			q->dst_token = d->dst_token;
 			q->width = d->width;
 			q->height = d->height;
