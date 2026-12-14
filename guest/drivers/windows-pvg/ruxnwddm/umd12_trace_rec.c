@@ -10,6 +10,7 @@
 // record needs no lock; the frame's sets are merged at execution
 // (umd12_trace.c).
 
+#include <stddef.h>
 #include "umd12_trace_internal.h"
 
 static struct umd12_tr_list *list_of(UMD12_COMMAND_LIST *cl)
@@ -144,18 +145,23 @@ UMD12_TR_TARGET *umd12_tr_target_add(UMD12_TR_TARGET *set, UINT *count, UINT roo
 
 void umd12_tr_reset(UMD12_COMMAND_LIST *cl)
 {
-	struct umd12_tr_list *t = list_of(cl);
-	char *text;
-	UINT room;
+	LONG window = umd12_trace_window;
+	struct umd12_tr_list *t;
 
+	// Outside a trace, allocate only once a call needs target tracking.
+	if (!cl || (!window && !cl->trace))
+		return;
+	t = list_of(cl);
 	if (!t)
 		return;
-	text = t->text;
-	room = t->room;
-	umd_zero(t, sizeof(*t));
-	t->text = text;
-	t->room = room;
-	t->window = umd12_trace_window;
+	// A trace can grow to 8 MiB per list. Reuse it for consecutive traced
+	// recordings, then release it at the first reset outside the window.
+	if (!window && (t->text || t->drawn)) {
+		umd12_tr_list_gone(cl);
+		return;
+	}
+	umd_zero(t, offsetof(struct umd12_tr_list, targets));
+	t->window = window;
 }
 
 void umd12_tr_list_gone(UMD12_COMMAND_LIST *cl)
@@ -163,6 +169,7 @@ void umd12_tr_list_gone(UMD12_COMMAND_LIST *cl)
 	if (cl && cl->trace) {
 		if (cl->trace->text)
 			umd_free(cl->trace->text);
+		umd_free(cl->trace->drawn);
 		umd_free(cl->trace);
 		cl->trace = NULL;
 	}
@@ -275,6 +282,11 @@ void umd12_tr_draw(UMD12_COMMAND_LIST *cl, BOOL indexed, UINT count, UINT instan
 	for (i = 0; i < t->drawn_count; i++)
 		if (t->drawn[i].pso == t->pso)
 			return;
+	if (!t->drawn) {
+		t->drawn = umd_alloc(TR_PIPELINES * sizeof(*t->drawn));
+		if (!t->drawn)
+			return;
+	}
 	if (t->drawn_count < TR_PIPELINES) {
 		UMD12_TR_DRAWN *d = &t->drawn[t->drawn_count++];
 		const struct umd12_tr_pso *p = t->pso ? t->pso->trace : NULL;
@@ -492,9 +504,9 @@ void umd12_tr_copy_resource(UMD12_COMMAND_LIST *cl, const char *what, UMD12_RESO
 void umd12_tr_copy_buffer(UMD12_COMMAND_LIST *cl, UMD12_RESOURCE *dst, UINT64 dst_offset, UMD12_RESOURCE *src,
 			  UINT64 src_offset, UINT64 bytes)
 {
-	struct umd12_tr_list *t = list_of(cl);
+	struct umd12_tr_list *t = cl ? cl->trace : NULL;
 
-	if (t)
+	if (umd12_tr_recording(t))
 		TR(t, "CopyBufferRegion %u bytes to res %X inner %X at %X from res %X inner %X at %X", bytes,
 		   (ULONG64)(ULONG_PTR)dst, (ULONG64)(ULONG_PTR)(dst ? dst->inner : NULL), dst_offset,
 		   (ULONG64)(ULONG_PTR)src, (ULONG64)(ULONG_PTR)(src ? src->inner : NULL), src_offset);
@@ -504,7 +516,7 @@ void umd12_tr_copy_buffer(UMD12_COMMAND_LIST *cl, UMD12_RESOURCE *dst, UINT64 ds
 // rest counted on one line.
 void umd12_tr_barriers(UMD12_COMMAND_LIST *cl, UINT count, const D3D12DDIARG_RESOURCE_BARRIER_0022 *barriers)
 {
-	struct umd12_tr_list *t = list_of(cl);
+	struct umd12_tr_list *t = cl ? cl->trace : NULL;
 	UINT i, others = 0;
 
 	if (!t || !umd12_tr_recording(t) || !barriers)
@@ -529,7 +541,7 @@ void umd12_tr_barriers(UMD12_COMMAND_LIST *cl, UINT count, const D3D12DDIARG_RES
 
 void umd12_tr_note(UMD12_COMMAND_LIST *cl, const char *what)
 {
-	struct umd12_tr_list *t = list_of(cl);
+	struct umd12_tr_list *t = cl ? cl->trace : NULL;
 
 	if (t)
 		TR(t, "%s", UMD_S(what));

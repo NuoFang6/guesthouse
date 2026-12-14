@@ -608,6 +608,8 @@ static void APIENTRY destroy_heap_res12(D3D12DDI_HDEVICE h, D3D12DDI_HHEAP hheap
 
 	if (r) {
 		umd12_tr_resource_gone(r);
+		if (r->tiles)
+			umd12_tiles_free(r);
 		if (r->allocation && dev && dev->core && dev->core->pfnDeallocateCb) {
 			D3D12DDICB_DEALLOCATE_0022 de;
 			D3D12DDI_HRTDEVICE hrt = { dev->runtime.handle };

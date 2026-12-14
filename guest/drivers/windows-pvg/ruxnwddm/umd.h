@@ -42,6 +42,13 @@ typedef struct umd_adapter {
 	D3DDDI_ADAPTERCALLBACKS callbacks;
 } UMD_ADAPTER;
 
+// Cumulative DDI counts for RUXNUMD_FRAME_STATS. A zero id disables them.
+typedef struct umd11_stats {
+	ULONG id;
+	volatile LONG maps, unmaps, copies, updates, resolves, dispatches, indirect, queries;
+	volatile LONG query_reports;
+} UMD11_STATS;
+
 typedef struct umd_device {
 	UMD_ADAPTER *adapter;
 	D3D10DDI_HRTDEVICE runtime;
@@ -59,6 +66,7 @@ typedef struct umd_device {
 	struct ID3D11DeviceContext1 *context_inner;
 	CRITICAL_SECTION lock;		// the inner context is used from one thread at a time
 	BOOL lock_ready;
+	BOOL count_occlusion;		// opt in to DXMT visibility results
 	D3DKMT_HANDLE paging_queue;	// for residency requests (umd_residency.c)
 	const void *paging_fence;
 	BOOL paging_queue_failed;
@@ -73,6 +81,7 @@ typedef struct umd_device {
 	void *video;			// video processor shader/state cache (umd_video.c)
 	struct umd_shader *vs;		// bound vertex shader and element layout
 	struct umd_layout *layout;
+	UMD11_STATS stats;
 } UMD_DEVICE;
 
 // A resource: its description and, when Windows needs one, its kernel
@@ -91,6 +100,7 @@ typedef struct umd_resource {
 	// The drawing way: the inner resource, its shape, and its views.
 	struct ID3D11Resource *inner;
 	struct ID3D11Resource *inner_uv;	// UV plane (R8G8) for planar NV12
+	struct umd_nv12_readback *readback;	// lazy staging planes for NV12 downloads
 	struct ID3D11Resource *display;	// BGRA8 surface copy for non-BGRA primaries
 	UINT mip_levels, array_size, depth, samples;
 	ULONG64 surface_token;		// displayed surface (ruxnwddm_umd.h)
@@ -105,6 +115,8 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *
 // umd_device.c
 HRESULT umd_create_device(UMD_ADAPTER *adapter, D3D10DDIARG_CREATEDEVICE *args);
 void umd_note(UMD_DEVICE *dev, unsigned int what, unsigned int value);
+void umd11_stats_log(UMD_DEVICE *dev, const char *phase);
+void umd11_profile_maps(D3DWDDM2_0DDI_DEVICEFUNCS *f);
 
 // umd_resource.c
 SIZE_T APIENTRY umd_calc_resource_size(D3D10DDI_HDEVICE, const D3D11DDIARG_CREATERESOURCE *);
@@ -176,7 +188,12 @@ BOOL umd_multisamples(DXGI_FORMAT format, UINT samples);
 // umd_util.c
 void *umd_alloc(SIZE_T bytes);
 void umd_free(void *p);
-void umd_zero(void *p, SIZE_T bytes);
 void umd_copy(void *to, const void *from, SIZE_T bytes);
+
+static __forceinline void umd_zero(void *p, SIZE_T bytes)
+{
+	if (bytes)
+		__builtin_memset(p, 0, bytes);
+}
 
 #endif

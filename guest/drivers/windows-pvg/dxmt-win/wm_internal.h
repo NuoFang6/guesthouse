@@ -39,7 +39,7 @@
 #define CALLED()                                         \
 	do {                                             \
 		static LONG once;                        \
-		if (!InterlockedExchange(&once, 1))      \
+		if (wm_first_call(&once))                \
 			pvg_log("called: %s", __func__); \
 	} while (0)
 

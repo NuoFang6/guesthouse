@@ -347,7 +347,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		if (!e->has_pipeline)
 			break;
 		flush_render_tables(e);
-		struct kosm_s_draw *d = wm_kosm_stream_emit(cb, sizeof(*d));
+		struct kosm_s_draw *d = wm_kosm_stream_emit_fixed(cb, sizeof(*d));
 		if (!d)
 			break;
 		d->hdr = KOSM_HDR(KOSM_OP_S_DRAW, KOSM_WORDS(*d), KOSM_DRAW_ARG(c->primitive_type, 0, 0));
@@ -365,7 +365,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 						 NULL, &idx_gpu, &idx_avail, NULL))
 			break;
 		flush_render_tables(e);
-		struct kosm_s_draw_indexed *d = wm_kosm_stream_emit(cb, sizeof(*d));
+		struct kosm_s_draw_indexed *d = wm_kosm_stream_emit_fixed(cb, sizeof(*d));
 		if (!d)
 			break;
 		d->hdr = KOSM_HDR(KOSM_OP_S_DRAW_INDEXED, KOSM_WORDS(*d),
@@ -386,7 +386,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 						 NULL, &ind_gpu, NULL, NULL))
 			break;
 		flush_render_tables(e);
-		struct kosm_s_indirect *d = wm_kosm_stream_emit(cb, sizeof(*d));
+		struct kosm_s_indirect *d = wm_kosm_stream_emit_fixed(cb, sizeof(*d));
 		if (!d)
 			break;
 		d->hdr = KOSM_HDR(KOSM_OP_S_DRAW_INDIRECT, KOSM_WORDS(*d), c->primitive_type & 7u);
@@ -402,7 +402,7 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		    !wm_kosm_buf_info(c->indirect_args_buffer, c->indirect_args_offset, NULL, &ind_gpu, NULL, NULL))
 			break;
 		flush_render_tables(e);
-		struct kosm_s_draw_indexed_indirect *d = wm_kosm_stream_emit(cb, sizeof(*d));
+		struct kosm_s_draw_indexed_indirect *d = wm_kosm_stream_emit_fixed(cb, sizeof(*d));
 		if (!d)
 			break;
 		d->hdr = KOSM_HDR(KOSM_OP_S_DRAW_INDEXED_INDIRECT, KOSM_WORDS(*d),

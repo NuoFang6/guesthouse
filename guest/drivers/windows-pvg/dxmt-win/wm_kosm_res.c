@@ -662,7 +662,9 @@ obj_handle_t wm_kosm_new_buffer(struct WMTBufferInfo *info, bool visibility_next
 	bool own_reg = false;
 	uint64_t need = info->length ? info->length : 16;
 
-	if (need <= (4u << 20) &&
+	// A render pass binds the whole visibility region. Keep its result
+	// window at offset zero and other allocations outside that window.
+	if (!visibility_next && need <= (4u << 20) &&
 	    wm_kosm_shared_alloc(need, 256, gpu64k, &slab, &reg, &off, &alloc_sz, &gpu, &va)) {
 		if (gpu64k)
 			memset(va, 0, (size_t)need);

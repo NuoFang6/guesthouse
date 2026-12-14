@@ -16,12 +16,29 @@ void umd_free(void *p)
 		HeapFree(GetProcessHeap(), 0, p);
 }
 
-void umd_zero(void *p, SIZE_T bytes)
-{
-	volatile UCHAR *b = p;
+// Only ordinary UMD data passes through here. Align before writing full
+// words, and keep stores volatile so Clang cannot fold memset into itself.
+typedef SIZE_T UMD_FILL_WORD __attribute__((may_alias));
 
-	while (bytes--)
-		*b++ = 0;
+void *memset(void *p, int c, size_t n)
+{
+	UCHAR value = (UCHAR)c;
+	volatile UCHAR *b = p;
+	SIZE_T pattern = ((SIZE_T)-1 / 255) * value;
+
+#pragma clang loop unroll(disable)
+	while (n && !__builtin_is_aligned(b, sizeof(UMD_FILL_WORD))) {
+		*b++ = value;
+		n--;
+	}
+	while (n >= sizeof(UMD_FILL_WORD)) {
+		*(volatile UMD_FILL_WORD *)b = pattern;
+		b += sizeof(UMD_FILL_WORD);
+		n -= sizeof(UMD_FILL_WORD);
+	}
+	while (n--)
+		*b++ = value;
+	return p;
 }
 
 void umd_copy(void *to, const void *from, SIZE_T bytes)
@@ -33,17 +50,7 @@ void umd_copy(void *to, const void *from, SIZE_T bytes)
 		*t++ = *f++;
 }
 
-// The compiler may turn loops into calls to these, which the C runtime
-// would provide.
-void *memset(void *p, int c, size_t n)
-{
-	volatile UCHAR *b = p;
-
-	while (n--)
-		*b++ = (UCHAR)c;
-	return p;
-}
-
+// Clang may also turn copies into calls to memcpy.
 void *memcpy(void *to, const void *from, size_t n)
 {
 	umd_copy(to, from, n);

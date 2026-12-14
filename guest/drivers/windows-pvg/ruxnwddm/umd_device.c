@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: MIT
 //
-// The device side of ruxnumd.dll: CreateDevice and the table of Direct3D 11.1
-// device functions.
-//
-// Milestone 2 does not draw, so almost every entry of the table is a stub
-// that does nothing and returns zero (umd_stubs.c), which is a correct
-// answer for each of them: S_OK where an HRESULT is returned, FALSE where a
-// BOOL is, nothing where nothing is. On arm64 a function may ignore the
-// arguments it is called with. Only the entries whose answer the runtime or the
-// compositor uses are real: the private sizes, resources and their maps,
-// the format checks, queries, the device's end, and counting draws.
+// The device side of ruxnumd.dll: CreateDevice and the Direct3D device
+// tables. The counting device handles resources, mapping, format checks
+// and queries. A drawing device replaces its rendering callbacks below.
 
 #include "umd_inner.h"
 
@@ -22,14 +15,119 @@ static UMD_DEVICE *device_of(D3D10DDI_HDEVICE h)
 	return h.pDrvPrivate;
 }
 
-static SIZE_T APIENTRY small_size(void)
+// Even callbacks that ignore every argument must pop the right number of
+// bytes on x86. Keep the table assignments checked against the WDK types.
+#define SMALL_SIZE(name, desc)						\
+	static SIZE_T APIENTRY name(D3D10DDI_HDEVICE h, const desc *args) \
+	{								\
+		(void)h;						\
+		(void)args;						\
+		return PRIVATE_OBJECT_BYTES;				\
+	}
+
+SMALL_SIZE(srv_size, D3D11DDIARG_CREATESHADERRESOURCEVIEW)
+SMALL_SIZE(rtv_size, D3D10DDIARG_CREATERENDERTARGETVIEW)
+SMALL_SIZE(uav_size, D3D11DDIARG_CREATEUNORDEREDACCESSVIEW)
+SMALL_SIZE(query_size, D3D10DDIARG_CREATEQUERY)
+SMALL_SIZE(srv_size_2_0, D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW)
+SMALL_SIZE(rtv_size_2_0, D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW)
+SMALL_SIZE(uav_size_2_0, D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW)
+SMALL_SIZE(query_size_2_0, D3DWDDM2_0DDIARG_CREATEQUERY)
+SMALL_SIZE(dsv_size, D3D11DDIARG_CREATEDEPTHSTENCILVIEW)
+SMALL_SIZE(layout_size, D3D10DDIARG_CREATEELEMENTLAYOUT)
+SMALL_SIZE(blend_size, D3D10_1_DDI_BLEND_DESC)
+SMALL_SIZE(blend_size_11_1, D3D11_1_DDI_BLEND_DESC)
+SMALL_SIZE(depth_size, D3D10_DDI_DEPTH_STENCIL_DESC)
+SMALL_SIZE(raster_size, D3D10_DDI_RASTERIZER_DESC)
+SMALL_SIZE(raster_size_11_1, D3D11_1_DDI_RASTERIZER_DESC)
+SMALL_SIZE(raster_size_2_0, D3DWDDM2_0DDI_RASTERIZER_DESC)
+SMALL_SIZE(sampler_size, D3D10_DDI_SAMPLER_DESC)
+SMALL_SIZE(deferred_size, D3D11DDIARG_CALCPRIVATEDEFERREDCONTEXTSIZE)
+SMALL_SIZE(command_list_size, D3D11DDIARG_CREATECOMMANDLIST)
+#undef SMALL_SIZE
+
+#define SHADER_SIZE(name, desc, signature)				\
+	static SIZE_T APIENTRY name(D3D10DDI_HDEVICE h, const desc *args, const signature *io) \
+	{								\
+		(void)h;						\
+		(void)args;						\
+		(void)io;						\
+		return PRIVATE_OBJECT_BYTES;				\
+	}
+
+SHADER_SIZE(shader_size, UINT, D3D10DDIARG_STAGE_IO_SIGNATURES)
+SHADER_SIZE(tess_size, UINT, D3D11DDIARG_TESSELLATION_IO_SIGNATURES)
+SHADER_SIZE(geometry_size, D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT, D3D10DDIARG_STAGE_IO_SIGNATURES)
+SHADER_SIZE(shader_size_11_1, UINT, D3D11_1DDIARG_STAGE_IO_SIGNATURES)
+SHADER_SIZE(tess_size_11_1, UINT, D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES)
+SHADER_SIZE(geometry_size_11_1, D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT, D3D11_1DDIARG_STAGE_IO_SIGNATURES)
+#undef SHADER_SIZE
+
+static SIZE_T APIENTRY deferred_handle_size(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE type, void *handle)
 {
+	UNREFERENCED_PARAMETER(h);
+	UNREFERENCED_PARAMETER(type);
+	UNREFERENCED_PARAMETER(handle);
 	return PRIVATE_OBJECT_BYTES;
 }
 
-static void APIENTRY count_draw(D3D10DDI_HDEVICE h)
+static void APIENTRY count_draw_auto(D3D10DDI_HDEVICE h)
 {
 	device_of(h)->draws++;
+}
+
+static void APIENTRY count_draw(D3D10DDI_HDEVICE h, UINT vertices, UINT start)
+{
+	UNREFERENCED_PARAMETER(vertices);
+	UNREFERENCED_PARAMETER(start);
+	count_draw_auto(h);
+}
+
+static void APIENTRY count_indexed(D3D10DDI_HDEVICE h, UINT indices, UINT start, INT base)
+{
+	UNREFERENCED_PARAMETER(base);
+	count_draw(h, indices, start);
+}
+
+static void APIENTRY count_instanced(D3D10DDI_HDEVICE h, UINT vertices, UINT instances, UINT start, UINT first)
+{
+	UNREFERENCED_PARAMETER(instances);
+	UNREFERENCED_PARAMETER(first);
+	count_draw(h, vertices, start);
+}
+
+static void APIENTRY count_indexed_instanced(D3D10DDI_HDEVICE h, UINT indices, UINT instances,
+					     UINT start, INT base, UINT first)
+{
+	UNREFERENCED_PARAMETER(instances);
+	UNREFERENCED_PARAMETER(first);
+	count_indexed(h, indices, start, base);
+}
+
+static void APIENTRY count_dispatch(D3D10DDI_HDEVICE h, UINT x, UINT y, UINT z)
+{
+	UNREFERENCED_PARAMETER(x);
+	UNREFERENCED_PARAMETER(y);
+	UNREFERENCED_PARAMETER(z);
+	count_draw_auto(h);
+}
+
+static void APIENTRY count_clear_target(D3D10DDI_HDEVICE h, D3D10DDI_HRENDERTARGETVIEW target, FLOAT color[4])
+{
+	UNREFERENCED_PARAMETER(target);
+	UNREFERENCED_PARAMETER(color);
+	count_draw_auto(h);
+}
+
+static void APIENTRY count_clear_view(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE type, void *view,
+				      const FLOAT color[4], const D3D10_DDI_RECT *rects, UINT count)
+{
+	UNREFERENCED_PARAMETER(type);
+	UNREFERENCED_PARAMETER(view);
+	UNREFERENCED_PARAMETER(color);
+	UNREFERENCED_PARAMETER(rects);
+	UNREFERENCED_PARAMETER(count);
+	count_draw_auto(h);
 }
 
 static void APIENTRY check_multisample(D3D10DDI_HDEVICE h, DXGI_FORMAT format, UINT samples,
@@ -44,6 +142,12 @@ static void APIENTRY check_multisample(D3D10DDI_HDEVICE h, DXGI_FORMAT format, U
 	if (InterlockedIncrement(&logged) <= 32)
 		umd_log("CheckMultisampleQualityLevels format, samples, levels",
 			(ULONG64)format << 32 | samples << 8 | *levels);
+}
+
+// The flags argument was added in WDDM 1.3.
+static void APIENTRY check_multisample_11(D3D10DDI_HDEVICE h, DXGI_FORMAT format, UINT samples, UINT *levels)
+{
+	check_multisample(h, format, samples, 0, levels);
 }
 
 static void APIENTRY check_counter_info(D3D10DDI_HDEVICE h, D3D10DDI_COUNTER_INFO *info)
@@ -89,10 +193,41 @@ static void APIENTRY check_direct_flip(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE a,
 		app->width == desktop->width && app->height == desktop->height;
 }
 
+// Take snapshots so that a process which exits without destroying its
+// devices still leaves a useful trace. The counting path only maintains
+// the original counters, with clears and dispatches folded into draws.
+void umd11_stats_log(UMD_DEVICE *dev, const char *phase)
+{
+	UMD11_STATS *s = &dev->stats;
+
+	umd_logf("umd11 stats v=1 pid=%u device=%u phase=%s mode=%s presents=%u blts=%u draws=%u resources=%u "
+		 "maps=%u unmaps=%u copies=%u updates=%u resolves=%u dispatches=%u indirect=%u queries=%u",
+		 GetCurrentProcessId(), s->id, UMD_S(phase), UMD_S(dev->inner ? "drawing" : "counting"),
+		 dev->presents, dev->blt_presents, dev->draws, dev->resources,
+		 (ULONG)s->maps, (ULONG)s->unmaps, (ULONG)s->copies, (ULONG)s->updates, (ULONG)s->resolves,
+		 (ULONG)s->dispatches, (ULONG)s->indirect, (ULONG)s->queries);
+}
+
+static void stats_start(UMD_DEVICE *dev, D3D10DDIARG_CREATEDEVICE *args)
+{
+	static volatile LONG next_id;
+	char value[4];
+
+	if (!umd_log_on() || GetEnvironmentVariableA("RUXNUMD_FRAME_STATS", value, sizeof(value)) != 1 ||
+	    value[0] != '1')
+		return;
+	dev->stats.id = (ULONG)InterlockedIncrement(&next_id);
+	if (dev->inner && args->Interface == D3DWDDM2_0_DDI_INTERFACE_VERSION)
+		umd11_profile_maps(args->pWDDM2_0DeviceFuncs);
+	umd11_stats_log(dev, "start");
+}
+
 static void APIENTRY destroy_device(D3D10DDI_HDEVICE h)
 {
 	UMD_DEVICE *dev = device_of(h);
 
+	if (dev->stats.id)
+		umd11_stats_log(dev, "end");
 	if (dev->inner)
 		umd_inner_destroy(dev);
 	umd_log("DestroyDevice draws", dev->draws);
@@ -105,7 +240,7 @@ static void APIENTRY destroy_device(D3D10DDI_HDEVICE h)
 	}
 }
 
-// The entries every device table (Direct3D 11.1, WDDM 1.3, 2.0) has under
+// The entries every device table (Direct3D 11.0 through WDDM 2.0) has under
 // the same names; the rest of each table stays "nothing".
 #define FILL_COMMON(f)							\
 	do {								\
@@ -120,52 +255,59 @@ static void APIENTRY destroy_device(D3D10DDI_HDEVICE h)
 		(f)->pfnDynamicIABufferMapDiscard = umd_map;		\
 		(f)->pfnDynamicIABufferMapNoOverwrite = umd_map;	\
 		(f)->pfnDynamicConstantBufferMapDiscard = umd_map;	\
-		(f)->pfnDynamicConstantBufferMapNoOverwrite = umd_map;	\
 		(f)->pfnResourceUnmap = umd_unmap;			\
 		(f)->pfnStagingResourceUnmap = umd_unmap;		\
 		(f)->pfnDynamicResourceUnmap = umd_unmap;		\
 		(f)->pfnDynamicIABufferUnmap = umd_unmap;		\
 		(f)->pfnDynamicConstantBufferUnmap = umd_unmap;		\
-		(f)->pfnCalcPrivateShaderResourceViewSize = (void *)small_size; \
-		(f)->pfnCalcPrivateRenderTargetViewSize = (void *)small_size; \
-		(f)->pfnCalcPrivateDepthStencilViewSize = (void *)small_size; \
-		(f)->pfnCalcPrivateElementLayoutSize = (void *)small_size; \
-		(f)->pfnCalcPrivateBlendStateSize = (void *)small_size;	\
-		(f)->pfnCalcPrivateDepthStencilStateSize = (void *)small_size; \
-		(f)->pfnCalcPrivateRasterizerStateSize = (void *)small_size; \
-		(f)->pfnCalcPrivateShaderSize = (void *)small_size;	\
-		(f)->pfnCalcPrivateGeometryShaderWithStreamOutput = (void *)small_size; \
-		(f)->pfnCalcPrivateSamplerSize = (void *)small_size;	\
-		(f)->pfnCalcPrivateQuerySize = (void *)small_size;	\
-		(f)->pfnCalcPrivateTessellationShaderSize = (void *)small_size; \
-		(f)->pfnCalcPrivateUnorderedAccessViewSize = (void *)small_size; \
-		(f)->pfnCalcDeferredContextHandleSize = (void *)small_size; \
-		(f)->pfnCalcPrivateDeferredContextSize = (void *)small_size; \
-		(f)->pfnCalcPrivateCommandListSize = (void *)small_size; \
+		(f)->pfnCalcPrivateDepthStencilViewSize = dsv_size;	\
+		(f)->pfnCalcPrivateElementLayoutSize = layout_size;	\
+		(f)->pfnCalcPrivateDepthStencilStateSize = depth_size;	\
+		(f)->pfnCalcPrivateSamplerSize = sampler_size;		\
+		(f)->pfnCalcDeferredContextHandleSize = deferred_handle_size; \
+		(f)->pfnCalcPrivateDeferredContextSize = deferred_size;	\
+		(f)->pfnCalcPrivateCommandListSize = command_list_size;	\
 		(f)->pfnCheckFormatSupport = umd_check_format_support;	\
-		(f)->pfnCheckMultisampleQualityLevels = (void *)check_multisample; \
 		(f)->pfnCheckCounterInfo = check_counter_info;		\
 		(f)->pfnQueryGetData = query_get_data;			\
 		(f)->pfnCheckDeferredContextHandleSizes = check_handle_sizes; \
-		(f)->pfnCheckDirectFlipSupport = check_direct_flip;	\
 		(f)->pfnDestroyDevice = destroy_device;			\
-		(f)->pfnDraw = (void *)count_draw;			\
-		(f)->pfnDrawIndexed = (void *)count_draw;		\
-		(f)->pfnDrawInstanced = (void *)count_draw;		\
-		(f)->pfnDrawIndexedInstanced = (void *)count_draw;	\
-		(f)->pfnDrawAuto = (void *)count_draw;			\
-		(f)->pfnDispatch = (void *)count_draw;			\
-		(f)->pfnClearRenderTargetView = (void *)count_draw;	\
-		(f)->pfnClearView = (void *)count_draw;			\
+		(f)->pfnDraw = count_draw;				\
+		(f)->pfnDrawIndexed = count_indexed;			\
+		(f)->pfnDrawInstanced = count_instanced;			\
+		(f)->pfnDrawIndexedInstanced = count_indexed_instanced;	\
+		(f)->pfnDrawAuto = count_draw_auto;			\
+		(f)->pfnDispatch = count_dispatch;			\
+		(f)->pfnClearRenderTargetView = count_clear_target;	\
+	} while (0)
+
+// These four descriptors changed in WDDM 2.0.
+#define FILL_PRE_WDDM2(f)						\
+	do {								\
+		(f)->pfnCalcPrivateShaderResourceViewSize = srv_size;	\
+		(f)->pfnCalcPrivateRenderTargetViewSize = rtv_size;	\
+		(f)->pfnCalcPrivateUnorderedAccessViewSize = uav_size;	\
+		(f)->pfnCalcPrivateQuerySize = query_size;		\
+	} while (0)
+
+#define FILL_11_1_AND_LATER(f)						\
+	do {								\
+		(f)->pfnDynamicConstantBufferMapNoOverwrite = umd_map;	\
+		(f)->pfnCalcPrivateBlendStateSize = blend_size_11_1;	\
+		(f)->pfnCalcPrivateShaderSize = shader_size_11_1;	\
+		(f)->pfnCalcPrivateGeometryShaderWithStreamOutput = geometry_size_11_1; \
+		(f)->pfnCalcPrivateTessellationShaderSize = tess_size_11_1; \
+		(f)->pfnCheckDirectFlipSupport = check_direct_flip;	\
+		(f)->pfnClearView = count_clear_view;			\
 		FILL_CAPTURE(f);					\
 	} while (0)
 
 #ifdef RUXN_LAB_LOG
 #define FILL_CAPTURE(f)							\
 	do {								\
-		(f)->pfnCreateVertexShader = (void *)umd_capture_vertex; \
-		(f)->pfnCreateGeometryShader = (void *)umd_capture_geometry; \
-		(f)->pfnCreatePixelShader = (void *)umd_capture_pixel;	\
+		(f)->pfnCreateVertexShader = umd_capture_vertex; \
+		(f)->pfnCreateGeometryShader = umd_capture_geometry; \
+		(f)->pfnCreatePixelShader = umd_capture_pixel;	\
 	} while (0)
 #else
 #define FILL_CAPTURE(f) do { } while (0)
@@ -178,24 +320,50 @@ static void fill_nothing(void *table, SIZE_T bytes)
 	umd_fill_stubs(table, bytes, 0);
 }
 
+static void fill_device_funcs_11_0(D3D11DDI_DEVICEFUNCS *f)
+{
+	fill_nothing(f, sizeof(*f));
+	FILL_COMMON(f);
+	FILL_PRE_WDDM2(f);
+	f->pfnCalcPrivateBlendStateSize = blend_size;
+	f->pfnCalcPrivateRasterizerStateSize = raster_size;
+	f->pfnCalcPrivateShaderSize = shader_size;
+	f->pfnCalcPrivateGeometryShaderWithStreamOutput = geometry_size;
+	f->pfnCalcPrivateTessellationShaderSize = tess_size;
+	f->pfnCheckMultisampleQualityLevels = check_multisample_11;
+}
+
 static void fill_device_funcs_11_1(D3D11_1DDI_DEVICEFUNCS *f)
 {
 	fill_nothing(f, sizeof(*f));
 	FILL_COMMON(f);
+	FILL_PRE_WDDM2(f);
+	FILL_11_1_AND_LATER(f);
+	f->pfnCalcPrivateRasterizerStateSize = raster_size_11_1;
+	f->pfnCheckMultisampleQualityLevels = check_multisample_11;
 }
 
 static void fill_device_funcs_wddm1_3(D3DWDDM1_3DDI_DEVICEFUNCS *f)
 {
 	fill_nothing(f, sizeof(*f));
 	FILL_COMMON(f);
+	FILL_PRE_WDDM2(f);
+	FILL_11_1_AND_LATER(f);
+	f->pfnCalcPrivateRasterizerStateSize = raster_size_11_1;
+	f->pfnCheckMultisampleQualityLevels = check_multisample;
 }
 
 static void fill_device_funcs_wddm2_0(D3DWDDM2_0DDI_DEVICEFUNCS *f, BOOL drawing)
 {
 	fill_nothing(f, sizeof(*f));
-	// Same names, some with WDDM 2.0 argument types; the answers are the
-	// same.
 	FILL_COMMON(f);
+	FILL_11_1_AND_LATER(f);
+	f->pfnCalcPrivateShaderResourceViewSize = srv_size_2_0;
+	f->pfnCalcPrivateRenderTargetViewSize = rtv_size_2_0;
+	f->pfnCalcPrivateUnorderedAccessViewSize = uav_size_2_0;
+	f->pfnCalcPrivateQuerySize = query_size_2_0;
+	f->pfnCalcPrivateRasterizerStateSize = raster_size_2_0;
+	f->pfnCheckMultisampleQualityLevels = check_multisample;
 	if (drawing)
 		umd_fill_drawing(f);
 }
@@ -243,8 +411,9 @@ HRESULT umd_create_device(UMD_ADAPTER *adapter, D3D10DDIARG_CREATEDEVICE *args)
 
 	switch (args->Interface) {
 	case D3D11_0_DDI_INTERFACE_VERSION:
+		fill_device_funcs_11_0(args->p11DeviceFuncs);
+		break;
 	case D3D11_1_DDI_INTERFACE_VERSION:
-		// The 11.0 table is the 11.1 table's first part.
 		fill_device_funcs_11_1(args->p11_1DeviceFuncs);
 		break;
 	case D3DWDDM1_3_DDI_INTERFACE_VERSION:
@@ -254,8 +423,16 @@ HRESULT umd_create_device(UMD_ADAPTER *adapter, D3D10DDIARG_CREATEDEVICE *args)
 		// Only the WDDM 2.0 table, which the runtime asks for on this
 		// build, has the drawing way; a process that does not get it,
 		// or whose inner device cannot be made, counts.
-		if (umd_inner_wanted() && SUCCEEDED(umd_inner_create(dev)))
-			umd_log("CreateDevice drawing", 1);
+		if (umd_inner_wanted()) {
+			hr = umd_inner_create(dev);
+			if (SUCCEEDED(hr))
+				umd_log("CreateDevice drawing", 1);
+			else if (umd_log_on())
+				umd_logf("CreateDevice pid=%u counting after inner creation failed hr=%x",
+					 GetCurrentProcessId(), (ULONG)hr);
+		} else if (umd_log_on()) {
+			umd_logf("CreateDevice pid=%u counting with drawing disabled", GetCurrentProcessId());
+		}
 		fill_device_funcs_wddm2_0(args->pWDDM2_0DeviceFuncs, dev->inner != NULL);
 		break;
 	default:
@@ -283,6 +460,8 @@ HRESULT umd_create_device(UMD_ADAPTER *adapter, D3D10DDIARG_CREATEDEVICE *args)
 			      sizeof(*args->DXGIBaseDDI.pDXGIDDIBaseFunctions));
 
 	hr = umd_create_kernel_context(dev);
+	if (SUCCEEDED(hr))
+		stats_start(dev, args);
 	if (SUCCEEDED(hr) && dev->inner && dev->context)
 		umd_async_start(dev);
 	umd_log("CreateDevice kernel context", (ULONG)hr);

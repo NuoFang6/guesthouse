@@ -56,37 +56,45 @@ static void APIENTRY reset_pool(D3D12DDI_HDEVICE h, D3D12DDI_HCOMMANDPOOL_0040 h
 {
 	UMD12_COMMAND_POOL *pool = hpool.pDrvPrivate;
 	UINT i;
-	HRESULT hr;
+	HRESULT first = S_OK;
 
-	UNREFERENCED_PARAMETER(h);
 	if (!pool)
 		return;
 	for (i = 0; i < UMD12_LIST_TYPES; i++) {
+		HRESULT hr;
+
 		if (!pool->by_type[i])
 			continue;
 		hr = ID3D12CommandAllocator_Reset(pool->by_type[i]);
-		if (FAILED(hr))
+		if (FAILED(hr)) {
 			umd_logf("umd12 FAIL ResetCommandPool type %u hr=%x", (ULONG64)i, (ULONG64)(ULONG)hr);
+			if (SUCCEEDED(first))
+				first = hr;
+		}
 	}
+	if (FAILED(first))
+		umd12_error(dev_of(h), first, "umd12 ResetCommandPool");
 }
 
 // The pool's inner allocator for a list type, made on first use.
-static ID3D12CommandAllocator *pool_allocator(UMD12_DEVICE *dev, UMD12_COMMAND_POOL *pool,
-					      D3D12_COMMAND_LIST_TYPE type)
+static HRESULT pool_allocator(UMD12_DEVICE *dev, UMD12_COMMAND_POOL *pool, D3D12_COMMAND_LIST_TYPE type,
+			      ID3D12CommandAllocator **out)
 {
+	ID3D12CommandAllocator *alloc;
 	HRESULT hr;
 
 	if (!pool || (UINT)type >= UMD12_LIST_TYPES)
-		return NULL;
-	if (!pool->by_type[type]) {
+		return E_INVALIDARG;
+	alloc = pool->by_type[type];
+	if (!alloc) {
 		hr = ID3D12Device_CreateCommandAllocator(dev->inner, type, &IID_ID3D12CommandAllocator,
-							 (void **)&pool->by_type[type]);
-		if (FAILED(hr)) {
-			umd12_error(dev, hr, "umd12 command pool: CreateCommandAllocator");
-			return NULL;
-		}
+							 (void **)&alloc);
+		if (FAILED(hr))
+			return umd12_error(dev, hr, "umd12 command pool: CreateCommandAllocator");
+		pool->by_type[type] = alloc;
 	}
-	return pool->by_type[type];
+	*out = alloc;
+	return S_OK;
 }
 
 // --- Recorders ---
@@ -172,24 +180,23 @@ static void APIENTRY reset_cl(D3D12DDI_HCOMMANDLIST hcl, const D3D12DDIARG_RESET
 	ID3D12CommandAllocator *alloc;
 	HRESULT hr;
 
-	if (!cl || !args)
+	if (!cl)
 		return;
-	rec = args->hDrvCommandRecorder.pDrvPrivate;
-	alloc = pool_allocator(cl->dev, rec ? rec->pool : NULL, cl->type);
-	if (!alloc) {
-		umd_logf("umd12 FAIL ResetCommandList: no pool for list type %u", (ULONG64)cl->type);
-		hr = E_FAIL;
-	} else if (!cl->inner) {
-		hr = ID3D12Device_CreateCommandList(cl->dev->inner, cl->node_mask, cl->type, alloc, NULL,
-						    &IID_ID3D12GraphicsCommandList, (void **)&cl->inner);
-	} else {
-		hr = ID3D12GraphicsCommandList_Reset(cl->inner, alloc, NULL);
-	}
-	cl->has_present = FALSE;
-	cl->closed = FALSE;
-	if (umd12_views_on)
-		umd12_tr_reset(cl);
+	rec = args ? args->hDrvCommandRecorder.pDrvPrivate : NULL;
+	hr = pool_allocator(cl->dev, rec ? rec->pool : NULL, cl->type, &alloc);
 	if (SUCCEEDED(hr)) {
+		if (!cl->inner)
+			hr = ID3D12Device_CreateCommandList(cl->dev->inner, cl->node_mask, cl->type, alloc, NULL,
+							    &IID_ID3D12GraphicsCommandList, (void **)&cl->inner);
+		else
+			hr = ID3D12GraphicsCommandList_Reset(cl->inner, alloc, NULL);
+	}
+	if (SUCCEEDED(hr)) {
+		// The prior recording and its trace survive a rejected reset.
+		cl->has_present = FALSE;
+		cl->closed = FALSE;
+		if (umd12_views_on)
+			umd12_tr_reset(cl);
 		set_cl_table(cl);
 		return;
 	}

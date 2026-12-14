@@ -3,15 +3,11 @@
 // The drawing device's work: draws, copies, uploads, mipmaps, resolves,
 // flushes and queries, each the inner context's own call.
 //
-// Queries are answered at once. Every command buffer winemetal commits is
-// waited for, so once the inner context is flushed all work before a query
-// is done: an event query flushes and says done; a timestamp is the
-// performance counter's time in nanoseconds, never disjoint; occlusion and
-// statistics queries count nothing.
+// Events follow the inner device. Timestamps measure CPU recording time
+// in performance counter ticks. Visibility goes to DXMT with
+// RUXNUMD_OCCLUSION=real and a dedicated Winemetal visibility region.
 
 #include "umd_inner.h"
-
-#define NANOSECONDS		1000000000ull
 
 static UMD_RESOURCE *resource_of(D3D10DDI_HRESOURCE h)
 {
@@ -75,6 +71,8 @@ static void APIENTRY draw_instanced_indirect(D3D10DDI_HDEVICE h, D3D10DDI_HRESOU
 
 	if (!inner)
 		return;
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.indirect);
 	umd_lock(dev);
 	ID3D11DeviceContext1_DrawInstancedIndirect(dev->context_inner, inner, offset);
 	dev->draws++;
@@ -88,25 +86,32 @@ static void APIENTRY draw_indexed_instanced_indirect(D3D10DDI_HDEVICE h, D3D10DD
 
 	if (!inner)
 		return;
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.indirect);
 	umd_lock(dev);
 	ID3D11DeviceContext1_DrawIndexedInstancedIndirect(dev->context_inner, inner, offset);
 	dev->draws++;
 	umd_unlock(dev);
 }
 
+// Read each inner resource once under the context lock. A DXGI rotation
+// can change the object behind a resource handle between calls.
 static void APIENTRY copy(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, D3D10DDI_HRESOURCE src)
 {
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_RESOURCE *dr = resource_of(dst), *sr = resource_of(src);
 
-	if (dr && sr && (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12)) {
+	if (!dr || !sr)
+		return;
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.copies);
+	if (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12) {
 		umd_nv12_copy(dev, dr, sr);
 		return;
 	}
-	if (!inner_of(dst) || !inner_of(src))
-		return;
 	umd_lock(dev);
-	ID3D11DeviceContext1_CopyResource(dev->context_inner, inner_of(dst), inner_of(src));
+	if (dr->inner && sr->inner)
+		ID3D11DeviceContext1_CopyResource(dev->context_inner, dr->inner, sr->inner);
 	umd_unlock(dev);
 }
 
@@ -117,16 +122,19 @@ static void APIENTRY copy_region(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UIN
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_RESOURCE *dr = resource_of(dst), *sr = resource_of(src);
 
-	if (dr && sr && (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12)) {
+	if (!dr || !sr)
+		return;
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.copies);
+	if (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12) {
 		umd_nv12_copy_region(dev, dr, dst_sub, x, y, sr, src_sub, box, flags);
 		return;
 	}
-	if (!inner_of(dst) || !inner_of(src))
-		return;
 	umd_lock(dev);
 	// The DDI's box is the API's; so are the copy flags.
-	ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner, inner_of(dst), dst_sub, x, y, z,
-						    inner_of(src), src_sub, (const D3D11_BOX *)box, flags);
+	if (dr->inner && sr->inner)
+		ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner, dr->inner, dst_sub, x, y, z,
+							    sr->inner, src_sub, (const D3D11_BOX *)box, flags);
 	umd_unlock(dev);
 }
 
@@ -136,15 +144,18 @@ static void APIENTRY update(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT sub
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_RESOURCE *dr = resource_of(dst);
 
-	if (dr && dr->format == DXGI_FORMAT_NV12) {
+	if (!dr)
+		return;
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.updates);
+	if (dr->format == DXGI_FORMAT_NV12) {
 		umd_nv12_update(dev, dr, sub, box, data, row_pitch, flags);
 		return;
 	}
-	if (!inner_of(dst))
-		return;
 	umd_lock(dev);
-	ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, inner_of(dst), sub, (const D3D11_BOX *)box,
-						data, row_pitch, depth_pitch, flags);
+	if (dr->inner)
+		ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, dr->inner, sub, (const D3D11_BOX *)box,
+							data, row_pitch, depth_pitch, flags);
 	umd_unlock(dev);
 }
 
@@ -164,12 +175,16 @@ static void APIENTRY resolve(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT ds
 			     UINT src_sub, DXGI_FORMAT format)
 {
 	UMD_DEVICE *dev = umd_device(h);
+	UMD_RESOURCE *dr = resource_of(dst), *sr = resource_of(src);
 
-	if (!inner_of(dst) || !inner_of(src))
+	if (!dr || !sr)
 		return;
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.resolves);
 	umd_lock(dev);
-	ID3D11DeviceContext1_ResolveSubresource(dev->context_inner, inner_of(dst), dst_sub, inner_of(src), src_sub,
-						format);
+	if (dr->inner && sr->inner)
+		ID3D11DeviceContext1_ResolveSubresource(dev->context_inner, dr->inner, dst_sub, sr->inner, src_sub,
+							format);
 	umd_unlock(dev);
 }
 
@@ -195,7 +210,7 @@ static BOOL APIENTRY flush(D3D10DDI_HDEVICE h, UINT context_type, UINT flags)
 	return TRUE;
 }
 
-static SIZE_T APIENTRY query_size(D3D10DDI_HDEVICE h, const void *args)
+static SIZE_T APIENTRY query_size(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CREATEQUERY *args)
 {
 	UNREFERENCED_PARAMETER(h);
 	UNREFERENCED_PARAMETER(args);
@@ -209,15 +224,32 @@ static void APIENTRY create_query(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CRE
 	UMD_QUERY *q = hq.pDrvPrivate;
 
 	UNREFERENCED_PARAMETER(rt);
-	umd_zero(q, sizeof(*q));
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.queries);
 	q->type = args->Query;
-	if (q->type == D3D10DDI_QUERY_EVENT && dev->inner) {
+	q->inner = NULL;
+	q->timestamp.QuadPart = 0;
+	q->resolved = FALSE;
+	if (dev->inner && (q->type == D3D10DDI_QUERY_EVENT ||
+	    (dev->count_occlusion && (q->type == D3D10DDI_QUERY_OCCLUSION ||
+				     q->type == D3D10DDI_QUERY_OCCLUSIONPREDICATE)))) {
 		D3D11_QUERY_DESC desc = { D3D11_QUERY_EVENT, 0 };
+		HRESULT hr;
 
+		if (q->type == D3D10DDI_QUERY_OCCLUSION)
+			desc.Query = D3D11_QUERY_OCCLUSION;
+		else if (q->type == D3D10DDI_QUERY_OCCLUSIONPREDICATE)
+			desc.Query = D3D11_QUERY_OCCLUSION_PREDICATE;
 		umd_lock(dev);
-		if (FAILED(ID3D11Device1_CreateQuery(dev->inner, &desc, &q->inner)))
-			q->inner = NULL;
+		hr = ID3D11Device1_CreateQuery(dev->inner, &desc, &q->inner);
 		umd_unlock(dev);
+		if (FAILED(hr)) {
+			q->inner = NULL;
+			// Only events have a synchronous equivalent on failure.
+			if (q->type != D3D10DDI_QUERY_EVENT)
+				umd_error(dev, hr, q->type == D3D10DDI_QUERY_OCCLUSION ?
+					  "CreateQuery occlusion" : "CreateQuery occlusion predicate");
+		}
 	}
 }
 
@@ -236,8 +268,15 @@ static void APIENTRY destroy_query(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 
 static void APIENTRY query_begin(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 {
-	UNREFERENCED_PARAMETER(h);
-	UNREFERENCED_PARAMETER(hq);
+	UMD_DEVICE *dev = umd_device(h);
+	UMD_QUERY *q = hq.pDrvPrivate;
+
+	if (q && q->inner && q->type != D3D10DDI_QUERY_EVENT && dev->context_inner) {
+		umd_lock(dev);
+		q->resolved = FALSE;
+		ID3D11DeviceContext1_Begin(dev->context_inner, (ID3D11Asynchronous *)q->inner);
+		umd_unlock(dev);
+	}
 }
 
 static void APIENTRY query_end(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
@@ -245,7 +284,13 @@ static void APIENTRY query_end(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_QUERY *q = hq.pDrvPrivate;
 
-	if (q && q->type == D3D10DDI_QUERY_EVENT && q->inner && dev->context_inner) {
+	if (!q)
+		return;
+	if (q->type == D3D10DDI_QUERY_TIMESTAMP) {
+		// Reading this query later, even repeatedly, must give the
+		// same sample until the next End.
+		QueryPerformanceCounter(&q->timestamp);
+	} else if (q->inner && dev->context_inner) {
 		umd_lock(dev);
 		ID3D11DeviceContext1_End(dev->context_inner, (ID3D11Asynchronous *)q->inner);
 		umd_unlock(dev);
@@ -255,14 +300,19 @@ static void APIENTRY query_end(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 // What an occlusion query answers: many samples passed.
 #define OCCLUSION_VISIBLE_SAMPLES	0x10000ull
 
-static ULONG64 now_ns(void)
-{
-	LARGE_INTEGER t, f;
+// Report each path once per device when the runtime consumes an answer
+// or binds a predicate. Creating or polling a query alone says neither.
+enum {
+	FALLBACK_OCCLUSION = 1, FALLBACK_PREDICATE = 2, FALLBACK_ZERO = 4, FALLBACK_PREDICATION = 8,
+	COUNTED_OCCLUSION = 16, COUNTED_PREDICATE = 32
+};
 
-	QueryPerformanceCounter(&t);
-	QueryPerformanceFrequency(&f);
-	return (ULONG64)t.QuadPart / (ULONG64)f.QuadPart * NANOSECONDS +
-	       (ULONG64)t.QuadPart % (ULONG64)f.QuadPart * NANOSECONDS / (ULONG64)f.QuadPart;
+static void query_report(UMD_DEVICE *dev, LONG mask, const char *feature)
+{
+	if (dev->stats.id && !(dev->stats.query_reports & mask) && !(InterlockedOr(&dev->stats.query_reports, mask) & mask))
+		umd_logf(mask == COUNTED_OCCLUSION || mask == COUNTED_PREDICATE ?
+			 "umd11 counted pid=%u device=%u feature=%s" : "umd11 fallback pid=%u device=%u feature=%s",
+			 GetCurrentProcessId(), dev->stats.id, UMD_S(feature));
 }
 
 static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void *data, UINT bytes, UINT flags)
@@ -270,6 +320,40 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_QUERY *q = hq.pDrvPrivate;
 
+	if (q->inner && dev->context_inner && q->type != D3D10DDI_QUERY_EVENT) {
+		BOOL predicate = q->type == D3D10DDI_QUERY_OCCLUSIONPREDICATE;
+		UINT size = predicate ? sizeof(BOOL) : sizeof(UINT64);
+		UINT inner_flags = (flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH) ? D3D11_ASYNC_GETDATA_DONOTFLUSH : 0;
+		HRESULT hr = S_OK;
+		BOOL delivered;
+
+		// A readiness-only poll may complete the query. Save the answer
+		// once, including zero, for later reads until the object is reused.
+		umd_lock(dev);
+		if (!q->resolved) {
+			hr = ID3D11DeviceContext1_GetData(dev->context_inner, (ID3D11Asynchronous *)q->inner,
+							  &q->samples, size, inner_flags);
+			q->resolved = hr == S_OK;
+		}
+		delivered = q->resolved && data && bytes >= size;
+		if (delivered) {
+			if (predicate)
+				*(BOOL *)data = q->visible;
+			else
+				*(UINT64 *)data = q->samples;
+		}
+		umd_unlock(dev);
+		if (delivered)
+			query_report(dev, predicate ? COUNTED_PREDICATE : COUNTED_OCCLUSION,
+				     predicate ? "occlusion_predicate" : "occlusion");
+		else if (hr == S_FALSE) {
+			if (dev->core && dev->core->pfnSetErrorCb)
+				dev->core->pfnSetErrorCb(dev->core_layer, DXGI_DDI_ERR_WASSTILLDRAWING);
+		} else if (FAILED(hr)) {
+			umd_error(dev, hr, "GetData visibility");
+		}
+		return;
+	}
 	if (q->type == D3D10DDI_QUERY_EVENT) {
 		if (q->inner && dev->context_inner) {
 			UINT inner_flags = (flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH)
@@ -298,35 +382,78 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 	}
 	if (!data || !bytes)
 		return;
-	umd_zero(data, bytes);
 	switch (q->type) {
-	case D3D10DDI_QUERY_TIMESTAMP:
-		if (bytes >= sizeof(ULONG64))
-			*(ULONG64 *)data = now_ns();
-		break;
 	// Occlusion: always visible, the stand-in Direct3D 12 uses too, so
 	// occlusion culling draws everything rather than hiding what is in
 	// view (until 0.3.127 every occlusion query here read 0, "occluded").
 	case D3D10DDI_QUERY_OCCLUSION:
-		if (bytes >= sizeof(ULONG64))
-			*(ULONG64 *)data = OCCLUSION_VISIBLE_SAMPLES;
+	case D3D10DDI_QUERY_TIMESTAMP:
+		if (bytes != sizeof(ULONG64))
+			umd_zero(data, bytes);
+		if (bytes >= sizeof(ULONG64)) {
+			*(ULONG64 *)data = q->type == D3D10DDI_QUERY_TIMESTAMP
+					    ? (ULONG64)q->timestamp.QuadPart : OCCLUSION_VISIBLE_SAMPLES;
+			if (q->type == D3D10DDI_QUERY_OCCLUSION)
+				query_report(dev, FALLBACK_OCCLUSION, "occlusion");
+		}
 		break;
 	case D3D10DDI_QUERY_OCCLUSIONPREDICATE:
-		if (bytes >= sizeof(BOOL))
+		if (bytes != sizeof(BOOL))
+			umd_zero(data, bytes);
+		if (bytes >= sizeof(BOOL)) {
 			*(BOOL *)data = TRUE;
+			query_report(dev, FALLBACK_PREDICATE, "occlusion_predicate");
+		}
 		break;
 	case D3D10DDI_QUERY_TIMESTAMPDISJOINT:
-		if (bytes >= sizeof(D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT))
-			((D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT *)data)->Frequency = NANOSECONDS;
+		umd_zero(data, bytes);
+		if (bytes >= sizeof(D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT)) {
+			D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT *result = data;
+			LARGE_INTEGER frequency;
+
+			if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0)
+				result->Frequency = (ULONG64)frequency.QuadPart;
+			else
+				result->Disjoint = TRUE;
+		}
 		break;
 	default:
+		umd_zero(data, bytes);
+		query_report(dev, FALLBACK_ZERO, "query_zero");
 		break;
 	}
 }
 
-// Hints the inner device has no use for.
-static void APIENTRY nothing(void)
+// Even unused callbacks must pop their own arguments on 32-bit x86.
+static void APIENTRY discard(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE type, void *object,
+			      const D3D10_DDI_RECT *rects, UINT count)
 {
+	UNREFERENCED_PARAMETER(h);
+	UNREFERENCED_PARAMETER(type);
+	UNREFERENCED_PARAMETER(object);
+	UNREFERENCED_PARAMETER(rects);
+	UNREFERENCED_PARAMETER(count);
+}
+
+static void APIENTRY set_predication(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY query, BOOL value)
+{
+	UNREFERENCED_PARAMETER(value);
+	if (query.pDrvPrivate)
+		query_report(umd_device(h), FALLBACK_PREDICATION, "predication");
+}
+
+static void APIENTRY srv_hazard(D3D10DDI_HDEVICE h, D3D10DDI_HSHADERRESOURCEVIEW view,
+				 D3D10DDI_HRESOURCE resource)
+{
+	UNREFERENCED_PARAMETER(h);
+	UNREFERENCED_PARAMETER(view);
+	UNREFERENCED_PARAMETER(resource);
+}
+
+static void APIENTRY resource_hazard(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE resource)
+{
+	UNREFERENCED_PARAMETER(h);
+	UNREFERENCED_PARAMETER(resource);
 }
 
 void umd_fill_draws(D3DWDDM2_0DDI_DEVICEFUNCS *f)
@@ -346,14 +473,14 @@ void umd_fill_draws(D3DWDDM2_0DDI_DEVICEFUNCS *f)
 	f->pfnGenMips = gen_mips;
 	f->pfnResourceResolveSubresource = resolve;
 	f->pfnFlush = flush;
-	f->pfnCalcPrivateQuerySize = (void *)query_size;
+	f->pfnCalcPrivateQuerySize = query_size;
 	f->pfnCreateQuery = create_query;
 	f->pfnDestroyQuery = destroy_query;
 	f->pfnQueryBegin = query_begin;
 	f->pfnQueryEnd = query_end;
 	f->pfnQueryGetData = query_get_data;
-	f->pfnDiscard = (void *)nothing;
-	f->pfnSetPredication = (void *)nothing;
-	f->pfnShaderResourceViewReadAfterWriteHazard = (void *)nothing;
-	f->pfnResourceReadAfterWriteHazard = (void *)nothing;
+	f->pfnDiscard = discard;
+	f->pfnSetPredication = set_predication;
+	f->pfnShaderResourceViewReadAfterWriteHazard = srv_hazard;
+	f->pfnResourceReadAfterWriteHazard = resource_hazard;
 }

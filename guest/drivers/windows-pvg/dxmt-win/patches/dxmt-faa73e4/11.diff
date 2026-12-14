@@ -1,0 +1,15 @@
+diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
+index 0e790c0..93a9b76 100644
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -115,6 +115,10 @@ public:
+   ~MTLD3D12CommandAllocatorImpl() {
+     if (visibility_scratch_)
+       device_->UnregisterResidency(visibility_scratch_);
++    // A final recording can outlive the last Reset. Release its older
++    // CPU blocks as well as the current block. Reset empties this vector.
++    for (auto ptr : spilled_cpu_heap_)
++      free(ptr);
+     free(cpu_heap_);
+     cpu_heap_ = nullptr;
+     gpu_heap_buffer_ = {};

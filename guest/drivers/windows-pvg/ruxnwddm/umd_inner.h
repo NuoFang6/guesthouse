@@ -77,6 +77,12 @@ typedef struct umd_state {
 typedef struct umd_query {
 	D3D10DDI_QUERY type;
 	ID3D11Query *inner;
+	union {
+		LARGE_INTEGER timestamp;	// CPU performance counter at End
+		UINT64 samples;			// stable until the next Begin
+		BOOL visible;
+	};
+	BOOL resolved;
 } UMD_QUERY;
 
 // umd_inner.c: the inner device.

@@ -19,6 +19,8 @@ static void APIENTRY dispatch(D3D10DDI_HDEVICE h, UINT x, UINT y, UINT z)
 {
 	UMD_DEVICE *dev = umd_device(h);
 
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.dispatches);
 	umd_lock(dev);
 	ID3D11DeviceContext1_Dispatch(dev->context_inner, x, y, z);
 	umd_unlock(dev);
@@ -31,6 +33,10 @@ static void APIENTRY dispatch_indirect(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE ar
 
 	if (!buffer)
 		return;
+	if (dev->stats.id) {
+		InterlockedIncrement(&dev->stats.dispatches);
+		InterlockedIncrement(&dev->stats.indirect);
+	}
 	umd_lock(dev);
 	ID3D11DeviceContext1_DispatchIndirect(dev->context_inner, buffer, offset);
 	umd_unlock(dev);

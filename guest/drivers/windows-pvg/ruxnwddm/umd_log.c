@@ -2,7 +2,9 @@
 //
 // A log for ruxnumd.dll, for the lab only: when the process that loads the
 // driver has RUXNUMD_LOG set to a file name, each step of the adapter and
-// device appends a line there. umdtest sets it. Otherwise, if the lab's
+// device appends a line there. umdtest sets it. RUXNUMD_PROFILE_DIR
+// takes precedence and separates launchers and child processes by file.
+// Otherwise, if the lab's
 // folder C:\ruxnlog exists (wddm.ps1 makes it), each process writes
 // umd-PID.txt there, the compositor included.
 
@@ -11,16 +13,72 @@
 #define LOG_PATH_CHARS	260
 
 static HANDLE log_file = INVALID_HANDLE_VALUE;
-static BOOL log_tried;
+static INIT_ONCE log_once = INIT_ONCE_STATIC_INIT;
+static LONG log_tried;
 
-static HANDLE open_log(void)
+// Use a new file even when Windows recycles a PID or reloads this DLL.
+// Capture the basename only. Never include the command line.
+static HANDLE open_profile(WCHAR *path, DWORD n)
+{
+#if defined(_ARM64EC_)
+	const char *machine = "arm64ec";
+#elif defined(_X86_)
+	const char *machine = "x86";
+#else
+	const char *machine = "arm64";
+#endif
+	DWORD pid = GetCurrentProcessId(), i, len, written;
+	char suffix[64], line[1024];
+	WCHAR image[LOG_PATH_CHARS];
+	FILETIME now;
+	HANDLE file;
+	int bytes;
+
+	GetSystemTimeAsFileTime(&now);
+	len = umd_sformat(suffix, sizeof(suffix), "\\umd-%u-%X.log", pid,
+			  ((ULONG64)now.dwHighDateTime << 32) | now.dwLowDateTime);
+	if (n >= LOG_PATH_CHARS || n + len >= LOG_PATH_CHARS)
+		return INVALID_HANDLE_VALUE;
+	for (i = 0; i <= len; ++i)
+		path[n + i] = (WCHAR)suffix[i];
+	file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (file == INVALID_HANDLE_VALUE)
+		return file;
+
+	n = umd_sformat(line, sizeof(line), "umd process v=1 pid=%u umd=%s exe=", pid, UMD_S(machine));
+	len = GetModuleFileNameW(NULL, image, LOG_PATH_CHARS);
+	bytes = 0;
+	if (len && len < LOG_PATH_CHARS) {
+		i = len;
+		while (i && image[i - 1] != L'\\' && image[i - 1] != L'/')
+			--i;
+		bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, image + i, len - i,
+					    line + n, sizeof(line) - n - 2, NULL, NULL);
+	}
+	if (bytes > 0)
+		n += bytes;
+	else
+		line[n++] = '?';
+	line[n++] = '\r';
+	line[n++] = '\n';
+	if (!WriteFile(file, line, n, &written, NULL) || written != n) {
+		CloseHandle(file);
+		return INVALID_HANDLE_VALUE;
+	}
+	return file;
+}
+
+static HANDLE create_log(void)
 {
 	WCHAR path[LOG_PATH_CHARS];
+	DWORD n = GetEnvironmentVariableW(L"RUXNUMD_PROFILE_DIR", path, LOG_PATH_CHARS);
 
-	if (log_tried)
-		return log_file;
-	log_tried = TRUE;
-	if (!GetEnvironmentVariableW(L"RUXNUMD_LOG", path, LOG_PATH_CHARS)) {
+	if (n)
+		return open_profile(path, n);
+	n = GetEnvironmentVariableW(L"RUXNUMD_LOG", path, LOG_PATH_CHARS);
+	if (n >= LOG_PATH_CHARS)
+		return INVALID_HANDLE_VALUE;
+	if (!n) {
 #ifdef RUXN_LAB_LOG
 		static const WCHAR digits[] = L"0123456789";
 		static const WCHAR prefix[] = L"C:\\ruxnlog\\umd-";
@@ -47,8 +105,24 @@ static HANDLE open_log(void)
 		return INVALID_HANDLE_VALUE;
 #endif
 	}
-	log_file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-			       OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	return CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+			   OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+static BOOL CALLBACK init_log(INIT_ONCE *once, void *arg, void **context)
+{
+	UNREFERENCED_PARAMETER(once);
+	UNREFERENCED_PARAMETER(arg);
+	UNREFERENCED_PARAMETER(context);
+	log_file = create_log();
+	__atomic_store_n(&log_tried, 1, __ATOMIC_RELEASE);
+	return TRUE;
+}
+
+static HANDLE open_log(void)
+{
+	if (!__atomic_load_n(&log_tried, __ATOMIC_ACQUIRE))
+		InitOnceExecuteOnce(&log_once, init_log, NULL, NULL);
 	return log_file;
 }
 

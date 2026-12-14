@@ -15,6 +15,13 @@ void wm_umd_line(const char *line);
 // compiler (RUXN_SHADERS=standin).
 bool wm_shader_standin(void);
 
+// Each flag guards only a diagnostic line. After the first call, avoid
+// writing the cache line again on every retain, release or encoder call.
+static inline bool wm_first_call(LONG *once)
+{
+	return !__atomic_load_n(once, __ATOMIC_RELAXED) && !InterlockedExchange(once, 1);
+}
+
 // One of the driver's controls of a surface (ruxnpvg_ioctl.h), sent on this
 // process's kernel device.
 BOOL wm_control(const char *what, DWORD code, const void *in, DWORD in_size, void *out, DWORD out_size);

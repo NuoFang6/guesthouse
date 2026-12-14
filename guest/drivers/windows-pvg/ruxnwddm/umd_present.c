@@ -76,6 +76,8 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 	cb.hContext = dev->context;
 	hr = dev->dxgi->pfnPresentCb(dev->runtime.handle, &cb);
 	dev->presents++;
+	if (dev->stats.id && (dev->presents == 1 || dev->presents % 120 == 0))
+		umd11_stats_log(dev, "present");
 	// The first present and every sixty-fourth are reported, with the
 	// draws counted so far on this device; a failed one is reported as a
 	// failure.
@@ -144,40 +146,43 @@ static HRESULT APIENTRY present1(DXGI_DDI_ARG_PRESENT1 *args)
 	return submit_present(dev, src, dst, args->pDXGIContext, args->Flags.Blt);
 }
 
+// Keep the runtime handle and the list of views with their resource.
+// Both NV12 planes and any pending readback belong to the backing.
+static void copy_identity(UMD_RESOURCE *to, const UMD_RESOURCE *from)
+{
+	to->allocation = from->allocation;
+	to->kernel_resource = from->kernel_resource;
+	to->cpu = from->cpu;
+	to->inner = from->inner;
+	to->inner_uv = from->inner_uv;
+	to->readback = from->readback;
+	to->display = from->display;
+	to->surface_token = from->surface_token;
+	to->inner_token = from->inner_token;
+}
+
 // Resource i takes the identity of resource i + 1, the last that of the
-// first; the runtime's own handle of each stays where it is.
+// first. Serialize both the backing change and the view update with make().
 static HRESULT APIENTRY rotate_identities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *args)
 {
-	UMD_RESOURCE first;
-	UINT i;
-
 	UMD_DEVICE *dev = device_of(args->hDevice);
+	UMD_RESOURCE first, *to;
+	UINT i;
 
 	if (args->Resources < 2)
 		return S_OK;
-	first = *(UMD_RESOURCE *)args->pResources[0];
-	for (i = 0; i + 1 < args->Resources; i++) {
-		UMD_RESOURCE *to = (UMD_RESOURCE *)args->pResources[i];
-		const UMD_RESOURCE *from = (UMD_RESOURCE *)args->pResources[i + 1];
-
-		to->allocation = from->allocation;
-		to->kernel_resource = from->kernel_resource;
-		to->cpu = from->cpu;
-		to->inner = from->inner;
-		to->display = from->display;
-		to->surface_token = from->surface_token;
-		to->inner_token = from->inner_token;
-	}
-	((UMD_RESOURCE *)args->pResources[i])->allocation = first.allocation;
-	((UMD_RESOURCE *)args->pResources[i])->kernel_resource = first.kernel_resource;
-	((UMD_RESOURCE *)args->pResources[i])->cpu = first.cpu;
-	((UMD_RESOURCE *)args->pResources[i])->inner = first.inner;
-	((UMD_RESOURCE *)args->pResources[i])->display = first.display;
-	((UMD_RESOURCE *)args->pResources[i])->surface_token = first.surface_token;
-	((UMD_RESOURCE *)args->pResources[i])->inner_token = first.inner_token;
-	// Each resource's views follow its new inner resource.
-	if (dev->inner) {
+	to = (UMD_RESOURCE *)args->pResources[0];
+	if (dev->inner)
 		umd_lock(dev);
+	copy_identity(&first, to);
+	for (i = 1; i < args->Resources; i++) {
+		UMD_RESOURCE *from = (UMD_RESOURCE *)args->pResources[i];
+
+		copy_identity(to, from);
+		to = from;
+	}
+	copy_identity(to, &first);
+	if (dev->inner) {
 		for (i = 0; i < args->Resources; i++) {
 			UMD_VIEW *v;
 

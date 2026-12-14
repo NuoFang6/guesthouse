@@ -237,7 +237,7 @@ static void forget(struct umd12_async *a)
 	umd_free(a);
 }
 
-static void list_add(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q)
+static BOOL list_add(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q)
 {
 	UINT i;
 
@@ -249,8 +249,7 @@ static void list_add(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q)
 		}
 	}
 	ReleaseSRWLockExclusive(&dev->async_lock);
-	if (i == UMD12_ASYNC_QUEUES)
-		umd_logf("umd12 async: more than %u queues; a present on another queue drains", (ULONG64)UMD12_ASYNC_QUEUES);
+	return i < UMD12_ASYNC_QUEUES;
 }
 
 static void list_remove(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q)
@@ -314,7 +313,14 @@ void umd12_async_queue_start(UMD12_COMMAND_QUEUE *q)
 		return;
 	}
 	q->async = a;
-	list_add(q->dev, q);
+	if (!list_add(q->dev, q)) {
+		// Other contexts cannot wait on an unlisted queue. Complete its
+		// submissions synchronously before returning to the application.
+		umd12_async_queue_stop(q);
+		umd_logf("umd12 async: more than %u queues; this queue drains after every submit",
+			 (ULONG64)UMD12_ASYNC_QUEUES);
+		return;
+	}
 	umd_logf("umd12 async: queue %X completes its fences on its own (at most %u marks outstanding)",
 		 (ULONG64)(ULONG_PTR)q, (ULONG64)ASYNC_MOST_MARKS);
 }
@@ -343,12 +349,30 @@ void umd12_async_queue_stop(UMD12_COMMAND_QUEUE *q)
 
 // Waits on the CPU until the queue's internal fence reaches value, at most
 // the drain's 10 s. event: the caller's own auto-reset event.
-void umd12_async_wait(UMD12_COMMAND_QUEUE *q, UINT64 value, HANDLE event)
+BOOL umd12_async_wait(UMD12_COMMAND_QUEUE *q, UINT64 value, HANDLE event)
 {
-	if (!q || !q->internal_fence || !event || ID3D12Fence_GetCompletedValue(q->internal_fence) >= value)
-		return;
-	if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(q->internal_fence, value, event)))
-		WaitForSingleObject(event, ASYNC_TIMEOUT_MS);
+	UINT64 done;
+	DWORD start;
+
+	if (!q || !q->internal_fence)
+		return FALSE;
+	done = ID3D12Fence_GetCompletedValue(q->internal_fence);
+	if (done >= value)
+		return done != ~0ull;	// device removed
+	start = GetTickCount();
+	if (!event || FAILED(ID3D12Fence_SetEventOnCompletion(q->internal_fence, value, event)))
+		return FALSE;
+	// A registration from a timed-out wait can signal late. The target
+	// stays registered, so keep the original deadline and check the fence.
+	for (;;) {
+		DWORD elapsed = GetTickCount() - start;
+
+		if (elapsed >= ASYNC_TIMEOUT_MS || WaitForSingleObject(event, ASYNC_TIMEOUT_MS - elapsed) != WAIT_OBJECT_0)
+			return FALSE;
+		done = ID3D12Fence_GetCompletedValue(q->internal_fence);
+		if (done >= value)
+			return done != ~0ull;
+	}
 }
 
 // At the end of an ExecuteCommandLists, in place of the drain: the value
@@ -400,8 +424,9 @@ UINT64 umd12_async_mark(UMD12_COMMAND_QUEUE *q)
 
 // Before a present on q's kernel context: that context waits on the GPU for
 // every mark of the device's queues (the frame may have been drawn on
-// another queue than the one the present names). FALSE: q has no marks of
-// its own, the caller drains as before.
+// another queue than the one the present names). FALSE: the caller drains.
+// Each mark already queued its wait on its own context before publishing
+// issued. Only other queues with published marks need another wait here.
 BOOL umd12_async_order_present(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q)
 {
 	D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU w;
@@ -416,22 +441,27 @@ BOOL umd12_async_order_present(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q)
 	for (i = 0; i < UMD12_ASYNC_QUEUES; i++) {
 		struct umd12_async *a = dev->async_queues[i] ? dev->async_queues[i]->async : NULL;
 
-		if (a) {
-			fences[n] = a->fence;
-			values[n++] = (UINT64)InterlockedCompareExchange64(&a->issued, 0, 0) + 1;
+		if (a && dev->async_queues[i] != q) {
+			UINT64 issued = (UINT64)InterlockedCompareExchange64(&a->issued, 0, 0);
+
+			// The trial signal reached 1 before this queue joined the list.
+			if (issued) {
+				fences[n] = a->fence;
+				values[n++] = issued + 1;
+			}
 		}
 	}
 	ReleaseSRWLockShared(&dev->async_lock);
-	if (!n)
-		return TRUE;
-	umd_zero(&w, sizeof(w));
-	w.hContext = q->kernel_ctx;
-	w.ObjectCount = n;
-	w.ObjectHandleArray = fences;
-	w.MonitoredFenceValueArray = values;
-	hr = dev->kt->pfnWaitForSynchronizationObjectFromGpuCb(runtime_of(q), &w);
-	if (FAILED(hr))
-		return FALSE;
+	if (n) {
+		umd_zero(&w, sizeof(w));
+		w.hContext = q->kernel_ctx;
+		w.ObjectCount = n;
+		w.ObjectHandleArray = fences;
+		w.MonitoredFenceValueArray = values;
+		hr = dev->kt->pfnWaitForSynchronizationObjectFromGpuCb(runtime_of(q), &w);
+		if (FAILED(hr))
+			return FALSE;
+	}
 	umd12_count(UMD12_ST_PRESENT_ORDERS, 1);
 	return TRUE;
 }

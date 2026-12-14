@@ -176,7 +176,7 @@ wm_ec_objs=
 wm_x86_objs=
 for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" \
 		"$src/wm_commands.c" "$src/wm_residency.c" "$src/wm_heap.c" "$src/pvg_kmt.c" "$src/wm_shader.c" \
-		"$src/wm_aircache.c" "$src/wm_surface.c" "$src/wm_trace.c" "$src/wm_kosm.c" "$src/wm_kosm_res.c" \
+		"$src/wm_aircache.c" "$src/wm_surface.c" "$src/wm_trace.c" "$src/wm_kosm.c" "$src/wm_kosm_ids.c" "$src/wm_kosm_res.c" \
 		"$src/wm_kosm_state.c" "$src/wm_kosm_cb.c" "$src/wm_kosm_enc.c" "$src/wm_kosm_enc_bc.c" "$out/gen/stubs.c"; do
 	base=$(basename "$file" .c)
 	# shellcheck disable=SC2086
@@ -501,6 +501,17 @@ EOF_X86_CROSS
 fi
 
 # The test programs.
+build_d3d12more() {
+	"$1" -O2 -Wall -Wextra -Werror -mconsole -I"$src" -I"$out/gen" \
+		"$src/d3d12more.c" "$src/d3d12more_sync.c" "$src/d3d12more_occlusion.c" \
+		"$src/d3d12more_visibility.c" "$src/d3d12more_layered.c" "$src/d3d12more_draws.c" \
+		"$src/d3d12more_textures.c" "$src/d3d12more_placed.c" "$src/d3d12more_pool.c" \
+		"$src/d3d12more_bufva.c" "$src/d3d12more_route.c" "$src/d3d12more_churn.c" \
+		"$src/d3d12more_pipechurn.c" "$src/d3d12more_present.c" "$src/d3d12more_zero.c" \
+		"$src/d3d12more_tess.c" "$src/d3d12more_fence.c" \
+		-o "$out/obj/d3d12more$2.exe" -ldxgi -ld3d12 -ldxguid
+}
+
 "$cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" "$src/d3d11occl.c" -o "$out/obj/d3d11tri.exe" \
 	-ldxgi -ld3d11 -ldxguid
 "$x64_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" "$src/d3d11occl.c" -o "$out/obj/d3d11tri-x64.exe" \
@@ -519,8 +530,7 @@ for arch in arm64 x64; do
 		-ldxgi -ld3d12 -ldxguid
 	[ "$arch" != arm64 ] || "$arch_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" "$src/d3d12cs.c" -o "$out/obj/d3d12cs.exe" \
 		-ldxgi -ld3d12 -ldxguid
-	"$arch_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" -I"$out/gen" "$src/d3d12more.c" "$src/d3d12more_sync.c" "$src/d3d12more_occlusion.c" "$src/d3d12more_layered.c" "$src/d3d12more_draws.c" "$src/d3d12more_textures.c" "$src/d3d12more_placed.c" "$src/d3d12more_pool.c" "$src/d3d12more_bufva.c" "$src/d3d12more_route.c" "$src/d3d12more_churn.c" "$src/d3d12more_pipechurn.c" "$src/d3d12more_present.c" "$src/d3d12more_zero.c" "$src/d3d12more_tess.c" "$src/d3d12more_fence.c" \
-		-o "$out/obj/d3d12more$suffix.exe" -ldxgi -ld3d12 -ldxguid
+	build_d3d12more "$arch_cc" "$suffix"
 done
 "$cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri.exe" \
 	-ld3d9 -lgdi32 -luser32
@@ -536,8 +546,7 @@ if [ "$wow64" = 1 ]; then
 		-ldxgi -ld3d12 -ldxguid
 	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" "$src/d3d12sm6.c" "$src/d3d12sm6_66.c" \
 		-o "$out/obj/d3d12sm6-x86.exe" -ldxgi -ld3d12 -ldxguid
-	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" -I"$out/gen" "$src/d3d12more.c" "$src/d3d12more_sync.c" \
-		"$src/d3d12more_occlusion.c" "$src/d3d12more_layered.c" "$src/d3d12more_draws.c" "$src/d3d12more_textures.c" "$src/d3d12more_placed.c" "$src/d3d12more_pool.c" "$src/d3d12more_bufva.c" "$src/d3d12more_route.c" "$src/d3d12more_churn.c" "$src/d3d12more_pipechurn.c" "$src/d3d12more_present.c" "$src/d3d12more_zero.c" "$src/d3d12more_tess.c" "$src/d3d12more_fence.c" -o "$out/obj/d3d12more-x86.exe" -ldxgi -ld3d12 -ldxguid
+	build_d3d12more "$x86_cc" -x86
 	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri-x86.exe" \
 		-ld3d9 -lgdi32 -luser32
 fi

@@ -24,6 +24,26 @@ void wm_kosm_fail_cb(struct wm_kosm_cb *cb, const char *why)
 	}
 }
 
+// Move the embedded first entry to a heap array on the second append.
+// Subsequent growth uses realloc. Leave the old storage intact on failure.
+static void *grow_records(void *records, const void *first, unsigned *cap, unsigned initial, size_t stride)
+{
+	bool embedded = records == first;
+	unsigned ncap = *cap > 1 ? *cap * 2 : initial;
+	size_t bytes;
+	void *more;
+
+	if (ncap <= *cap || __builtin_mul_overflow(ncap, stride, &bytes))
+		return NULL;
+	more = realloc(embedded ? NULL : records, bytes);
+	if (!more)
+		return NULL;
+	if (embedded)
+		memcpy(more, first, stride);
+	*cap = ncap;
+	return more;
+}
+
 static bool append_chunk(struct wm_kosm_cb *cb)
 {
 	uint32_t reg = 0, off = 0, cap = 0;
@@ -34,8 +54,8 @@ static bool append_chunk(struct wm_kosm_cb *cb)
 		return false;
 	}
 	if (cb->chunk_count == cb->chunk_cap) {
-		unsigned ncap = cb->chunk_cap ? cb->chunk_cap * 2 : MAX_STREAM_CHUNKS_INIT;
-		struct kosm_stream_chunk *more = realloc(cb->chunks, ncap * sizeof(*more));
+		struct kosm_stream_chunk *more = grow_records(cb->chunks, &cb->first_chunk, &cb->chunk_cap,
+							     MAX_STREAM_CHUNKS_INIT, sizeof(*more));
 
 		if (!more) {
 			wm_kosm_stream_chunk_retire(reg, off, cap, wm_kosm_last_commit());
@@ -43,7 +63,6 @@ static bool append_chunk(struct wm_kosm_cb *cb)
 			return false;
 		}
 		cb->chunks = more;
-		cb->chunk_cap = ncap;
 	}
 	struct kosm_stream_chunk *ch = &cb->chunks[cb->chunk_count++];
 
@@ -77,6 +96,8 @@ void *wm_kosm_stream_emit(struct wm_kosm_cb *cb, uint32_t bytes)
 		if (!append_chunk(cb))
 			return NULL;
 		struct kosm_stream_chunk *nxt = &cb->chunks[cb->chunk_count - 1];
+		// Appending may have moved the previous chunk's descriptor.
+		cur = nxt - 1;
 		struct kosm_s_jump *jmp = (void *)(cur->va + cur->used);
 
 		jmp->hdr = KOSM_HDR(KOSM_OP_S_JUMP, KOSM_WORDS(struct kosm_s_jump), 0);
@@ -102,7 +123,7 @@ void *wm_kosm_stream_emit(struct wm_kosm_cb *cb, uint32_t bytes)
 
 void wm_kosm_stream_emit_hdr(struct wm_kosm_cb *cb, uint32_t op, uint32_t arg)
 {
-	uint32_t *w = wm_kosm_stream_emit(cb, 4);
+	uint32_t *w = wm_kosm_stream_emit_fixed(cb, 4);
 
 	if (w)
 		*w = KOSM_HDR(op, 1, arg);
@@ -114,7 +135,7 @@ void wm_kosm_stream_emit_obj(struct wm_kosm_cb *cb, uint32_t op, uint32_t id)
 		wm_kosm_stream_emit_hdr(cb, op, id);
 		return;
 	}
-	struct kosm_s_object *o = wm_kosm_stream_emit(cb, sizeof(*o));
+	struct kosm_s_object *o = wm_kosm_stream_emit_fixed(cb, sizeof(*o));
 
 	if (!o)
 		return;
@@ -124,7 +145,7 @@ void wm_kosm_stream_emit_obj(struct wm_kosm_cb *cb, uint32_t op, uint32_t id)
 
 void wm_kosm_emit_barrier(struct wm_kosm_cb *cb, uint32_t arg, uint32_t after, uint32_t before)
 {
-	struct kosm_s_barrier *b = wm_kosm_stream_emit(cb, sizeof(*b));
+	struct kosm_s_barrier *b = wm_kosm_stream_emit_fixed(cb, sizeof(*b));
 
 	if (!b)
 		return;
@@ -300,7 +321,7 @@ static obj_handle_t get_no_attach_target(uint32_t w, uint32_t h)
 
 void wm_kosm_emit_set_addr(struct wm_kosm_enc *e, uint32_t table, uint32_t slot, uint64_t addr)
 {
-	struct kosm_s_addr *a = wm_kosm_stream_emit(e->cb, sizeof(*a));
+	struct kosm_s_addr *a = wm_kosm_stream_emit_fixed(e->cb, sizeof(*a));
 
 	if (!a)
 		return;
@@ -311,7 +332,7 @@ void wm_kosm_emit_set_addr(struct wm_kosm_enc *e, uint32_t table, uint32_t slot,
 
 void wm_kosm_emit_set_table(struct wm_kosm_enc *e, uint32_t op, uint32_t stages, uint32_t table)
 {
-	struct kosm_s_table *t = wm_kosm_stream_emit(e->cb, sizeof(*t));
+	struct kosm_s_table *t = wm_kosm_stream_emit_fixed(e->cb, sizeof(*t));
 
 	if (!t)
 		return;
@@ -326,7 +347,7 @@ void wm_kosm_emit_set_tex(struct wm_kosm_enc *e, uint32_t table, uint32_t idx, o
 
 	if (!t || t->u.kosm.subkind != WK_TEXTURE || idx >= KOSM_ARG_MAX_TEXTURES)
 		return;
-	s = wm_kosm_stream_emit(e->cb, sizeof(*s));
+	s = wm_kosm_stream_emit_fixed(e->cb, sizeof(*s));
 	if (!s)
 		return;
 	s->hdr = KOSM_HDR(KOSM_OP_S_TEXTURE, KOSM_WORDS(*s), idx);
@@ -355,6 +376,10 @@ obj_handle_t wm_kosm_new_command_buffer(obj_handle_t queue)
 	cb = calloc(1, sizeof(*cb));
 	if (!cb)
 		goto out;
+	cb->chunks = &cb->first_chunk;
+	cb->waits = &cb->first_wait;
+	cb->signals = &cb->first_signal;
+	cb->chunk_cap = cb->wait_cap = cb->signal_cap = 1;
 	cb->pending_for_render = KOSM_MTL_STAGE_ALL;
 	cb->pending_for_compute = KOSM_MTL_STAGE_ALL;
 	h = new_object(K_COMMAND_BUFFER);
@@ -389,10 +414,13 @@ void wm_kosm_free_cb(struct wm_kosm_cb *cb)
 	if (cb->has_work && !cb->committed)
 		wm_kosm_uncommitted_dec();
 	retire_cb_allocations(cb, cb->commit_no ? cb->commit_no : wm_kosm_destroy_commit_no());
-	free(cb->chunks);
+	if (cb->chunks != &cb->first_chunk)
+		free(cb->chunks);
 	free(cb->inlines);
-	free(cb->waits);
-	free(cb->signals);
+	if (cb->waits != &cb->first_wait)
+		free(cb->waits);
+	if (cb->signals != &cb->first_signal)
+		free(cb->signals);
 	free(cb);
 }
 
@@ -672,7 +700,7 @@ void wm_kosm_end_encoding(obj_handle_t encoder)
 	LeaveCriticalSection(&lock);
 }
 
-static bool append_sync(struct kosm_sync_rec **arr, unsigned *cnt, unsigned *cap,
+static bool append_sync(struct kosm_sync_rec **arr, struct kosm_sync_rec *first, unsigned *cnt, unsigned *cap,
 			obj_handle_t event, uint64_t value)
 {
 	struct object *e = get(event, K_EVENT);
@@ -680,12 +708,10 @@ static bool append_sync(struct kosm_sync_rec **arr, unsigned *cnt, unsigned *cap
 	if (!e || e->u.kosm.subkind != WK_EVENT)
 		return false;
 	if (*cnt == *cap) {
-		unsigned ncap = *cap ? *cap * 2 : MAX_SYNC_RECS_INIT;
-		struct kosm_sync_rec *more = realloc(*arr, ncap * sizeof(*more));
+		struct kosm_sync_rec *more = grow_records(*arr, first, cap, MAX_SYNC_RECS_INIT, sizeof(*more));
 		if (!more)
 			return false;
 		*arr = more;
-		*cap = ncap;
 	}
 	(*arr)[*cnt].event_id = e->u.kosm.id;
 	(*arr)[*cnt].value = value;
@@ -698,7 +724,7 @@ void wm_kosm_cb_signal_event(obj_handle_t cmdbuf, obj_handle_t event, uint64_t v
 	EnterCriticalSection(&lock);
 	struct object *c = get(cmdbuf, K_COMMAND_BUFFER);
 	if (c && c->u.kosm_cb)
-		append_sync(&c->u.kosm_cb->signals, &c->u.kosm_cb->signal_count,
+		append_sync(&c->u.kosm_cb->signals, &c->u.kosm_cb->first_signal, &c->u.kosm_cb->signal_count,
 			    &c->u.kosm_cb->signal_cap, event, value);
 	LeaveCriticalSection(&lock);
 }
@@ -708,7 +734,7 @@ void wm_kosm_cb_wait_event(obj_handle_t cmdbuf, obj_handle_t event, uint64_t val
 	EnterCriticalSection(&lock);
 	struct object *c = get(cmdbuf, K_COMMAND_BUFFER);
 	if (c && c->u.kosm_cb)
-		append_sync(&c->u.kosm_cb->waits, &c->u.kosm_cb->wait_count,
+		append_sync(&c->u.kosm_cb->waits, &c->u.kosm_cb->first_wait, &c->u.kosm_cb->wait_count,
 			    &c->u.kosm_cb->wait_cap, event, value);
 	LeaveCriticalSection(&lock);
 }

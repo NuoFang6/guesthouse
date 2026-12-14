@@ -66,7 +66,8 @@ static ID3D12CommandAllocator *own_next(UMD12_DEVICE *dev)
 	if (own_queue[s]) {
 		if (!own_event)
 			own_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-		umd12_async_wait(own_queue[s], own_value[s], own_event);
+		if (!umd12_async_wait(own_queue[s], own_value[s], own_event))
+			return NULL;
 		own_queue[s] = NULL;
 	}
 	return own_alloc[s];
@@ -204,7 +205,7 @@ void umd12_probe_present(UMD12_COMMAND_LIST *cl, UMD12_COMMAND_QUEUE *q, UMD12_R
 	UINT i, block = 1, texel_bytes;
 	LONG frame;
 
-	if (!umd12_stats_on)
+	if (!umd12_stats_on || umd12_profile_on)
 		return;
 	frame = InterlockedIncrement(&presents);
 	if (frame % PROBE_EVERY != 1 || !src || !src->inner || !cl || !cl->dev)

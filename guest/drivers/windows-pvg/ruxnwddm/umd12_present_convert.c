@@ -457,8 +457,11 @@ static struct umd12_blt_hint *query_blt_hint(UMD12_DEVICE *dev, ULONG64 src_tok)
 		umd_zero(&esc, sizeof(esc));
 		esc.pPrivateDriverData = &q;
 		esc.PrivateDriverDataSize = sizeof(q);
-		if (SUCCEEDED(dev->kt->pfnEscapeCb(dev->adapter->runtime.handle, &esc)) && q.dst_token) {
+		if (SUCCEEDED(dev->kt->pfnEscapeCb(dev->adapter->runtime.handle, &esc))) {
+			// A successful lookup can also report that the mapping is gone.
 			h->dst_token = q.dst_token;
+			if (!q.dst_token)
+				return NULL;
 			h->width = q.width;
 			h->height = q.height;
 			h->format = concrete_blt_format(q.format);
@@ -487,11 +490,8 @@ static ID3D12Resource *get_blt_dst(UMD12_DEVICE *dev, ULONG64 dst_tok, UINT w, U
 			blt_dsts[i].last_used = ++blt_clock;
 			return blt_dsts[i].res;
 		}
-		if (!blt_dsts[i].res) {
-			slot = &blt_dsts[i];
-			break;
-		}
-		if (blt_dsts[i].last_used < slot->last_used)
+		// Forgetting a destination can leave a hole before a cache hit.
+		if (slot->res && (!blt_dsts[i].res || blt_dsts[i].last_used < slot->last_used))
 			slot = &blt_dsts[i];
 	}
 	old_res = slot->res;
@@ -670,8 +670,12 @@ BOOL umd12_blt_copy_queue(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q, UMD12_RESOU
 		dst_res = get_blt_dst(dev, h->dst_token, h->width, h->height, h->format);
 		if (dst_res && (l = umd12_own_list_begin(dev))) {
 			ok = record_blt(dev, l, src, h, dst_res);
-			if (ok)
+			if (ok) {
 				ok = umd12_own_list_run(q);
+			} else {
+				// Reset requires a closed list even when the blt was clipped away.
+				ID3D12GraphicsCommandList_Close(l);
+			}
 		}
 	}
 	ReleaseSRWLockExclusive(&blt_lock);

@@ -17,7 +17,7 @@ static void emit_copy_buf_tex(struct wm_kosm_enc *e, uint32_t op, uint32_t opt,
 			      uint32_t tex_id, uint32_t slice, uint32_t level,
 			      const uint32_t org[3], const uint32_t sz[3])
 {
-	struct kosm_s_copy_buffer_texture *cp = wm_kosm_stream_emit(e->cb, sizeof(*cp));
+	struct kosm_s_copy_buffer_texture *cp = wm_kosm_stream_emit_fixed(e->cb, sizeof(*cp));
 
 	if (!cp)
 		return;
@@ -37,12 +37,57 @@ static void emit_copy_buf_tex(struct wm_kosm_enc *e, uint32_t op, uint32_t opt,
 	e->sub_ops++;
 }
 
-static void handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd)
+// DXMT emits a separate copy for each word of WriteBufferImmediate.
+// Adjacent words can share one copy if the whole source and destination
+// ranges are disjoint. Private buffer IDs can alias via a placed heap.
+static const struct wmtcmd_base *copy_run(const struct wmtcmd_base *cmd, struct kosm_s_copy_buffer *cp)
+{
+	const struct wmtcmd_blit_copy_from_buffer_to_buffer *first = (const void *)cmd;
+	uint64_t src_left, dst_left, limit;
+	uint32_t src = cp->src.offset, dst = cp->dst.offset;
+	uint32_t wire_limit = UINT32_MAX - (src > dst ? src : dst);
+
+	if (!first->copy_length ||
+	    first->src_offset > UINT32_MAX || first->dst_offset > UINT32_MAX ||
+	    first->src_offset > src || first->dst_offset > dst)
+		return cmd;
+	if (!wm_kosm_buf_info(first->src, first->src_offset, NULL, NULL, &src_left, NULL) ||
+	    !wm_kosm_buf_info(first->dst, first->dst_offset, NULL, NULL, &dst_left, NULL))
+		return cmd;
+	limit = src_left < dst_left ? src_left : dst_left;
+	if (limit > wire_limit)
+		limit = wire_limit;
+	if (cp->src.region == cp->dst.region) {
+		uint32_t distance = src > dst ? src - dst : dst - src;
+
+		if (limit > distance)
+			limit = distance;
+	}
+	if (first->copy_length > limit)
+		return cmd;
+	while (cp->size < limit && cmd->next.ptr) {
+		const struct wmtcmd_base *base = cmd->next.ptr;
+		if (base->type != WMTBlitCommandCopyFromBufferToBuffer)
+			break;
+		const struct wmtcmd_blit_copy_from_buffer_to_buffer *next = (const void *)base;
+
+		if (next->src != first->src ||
+		    next->dst != first->dst || next->src_offset != first->src_offset + cp->size ||
+		    next->dst_offset != first->dst_offset + cp->size || !next->copy_length ||
+		    next->copy_length > limit - cp->size)
+			break;
+		cp->size += (uint32_t)next->copy_length;
+		cmd = (const void *)next;
+	}
+	return cmd;
+}
+
+static const struct wmtcmd_base *handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd)
 {
 	struct wm_kosm_cb *cb = e->cb;
 
 	if (cmd->type == WMTBlitCommandNop)
-		return;
+		return cmd;
 	if (e->sub_ops > 0 && cmd->type != WMTBlitCommandWaitForFence &&
 	    cmd->type != WMTBlitCommandUpdateFence &&
 	    cmd->type != WMTBlitCommandWriteTimestamp)
@@ -56,13 +101,21 @@ static void handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd
 		if (!wm_kosm_buf_info(c->src, c->src_offset, &sref, NULL, NULL, NULL) ||
 		    !wm_kosm_buf_info(c->dst, c->dst_offset, &dref, NULL, NULL, NULL))
 			break;
-		cp = wm_kosm_stream_emit(cb, sizeof(*cp));
+		cp = wm_kosm_stream_emit_fixed(cb, sizeof(*cp));
 		if (!cp)
 			break;
 		cp->hdr = KOSM_HDR(KOSM_OP_S_COPY_BUFFER, KOSM_WORDS(*cp), 0);
 		cp->src = sref;
 		cp->dst = dref;
 		cp->size = (uint32_t)c->copy_length;
+		const struct wmtcmd_base *base = cmd->next.ptr;
+		if (base && base->type == WMTBlitCommandCopyFromBufferToBuffer) {
+			const struct wmtcmd_blit_copy_from_buffer_to_buffer *next = (const void *)base;
+			if (next->dst_offset - c->dst_offset == c->copy_length &&
+			    !(sref.region & dref.region & KOSM_REF_BUFFER_BIT) &&
+			    next->src_offset - c->src_offset == c->copy_length)
+				cmd = copy_run(cmd, cp);
+		}
 		e->sub_ops++;
 		break;
 	}
@@ -74,7 +127,7 @@ static void handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd
 			break;
 		if (c->value == 0 && bo->fresh)
 			break;
-		struct kosm_s_fill_buffer *fb = wm_kosm_stream_emit(cb, sizeof(*fb));
+		struct kosm_s_fill_buffer *fb = wm_kosm_stream_emit_fixed(cb, sizeof(*fb));
 		if (!fb)
 			break;
 		fb->hdr = KOSM_HDR(KOSM_OP_S_FILL_BUFFER, KOSM_WORDS(*fb), c->value & 0xffu);
@@ -184,7 +237,7 @@ static void handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd
 					  (uint32_t)img_bytes, dt->u.kosm.id, d_slice, (uint32_t)c->dst_level, dorg, dsz);
 			break;
 		}
-		struct kosm_s_copy_texture *cp = wm_kosm_stream_emit(cb, sizeof(*cp));
+		struct kosm_s_copy_texture *cp = wm_kosm_stream_emit_fixed(cb, sizeof(*cp));
 		if (!cp)
 			break;
 		cp->hdr = KOSM_HDR(KOSM_OP_S_COPY_TEXTURE, KOSM_WORDS(*cp), 0);
@@ -217,7 +270,7 @@ static void handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd
 		if (!lvls)
 			lvls = 1;
 		for (uint32_t lvl = 0; lvl < lvls; lvl++) {
-			struct kosm_s_copy_texture *cp = wm_kosm_stream_emit(cb, sizeof(*cp));
+			struct kosm_s_copy_texture *cp = wm_kosm_stream_emit_fixed(cb, sizeof(*cp));
 			if (!cp)
 				break;
 			uint32_t w = st->u.kosm.tex_info.width >> lvl;
@@ -338,6 +391,7 @@ static void handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd
 		wm_kosm_fail_cb(cb, "unsupported blit command");
 		break;
 	}
+	return cmd;
 }
 
 static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd)
@@ -404,7 +458,7 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		if (!e->concurrent && e->sub_ops > 0)
 			wm_kosm_emit_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, KOSM_MTL_STAGE_DISPATCH, KOSM_MTL_STAGE_DISPATCH);
 		flush_compute_table(e);
-		struct kosm_s_dispatch *d = wm_kosm_stream_emit(cb, sizeof(*d));
+		struct kosm_s_dispatch *d = wm_kosm_stream_emit_fixed(cb, sizeof(*d));
 		if (!d)
 			break;
 		bool by_threads = cmd->type == WMTComputeCommandDispatchThreads;
@@ -436,7 +490,7 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		if (!e->concurrent && e->sub_ops > 0)
 			wm_kosm_emit_barrier(cb, KOSM_BARRIER_ENCODER_STAGES, KOSM_MTL_STAGE_DISPATCH, KOSM_MTL_STAGE_DISPATCH);
 		flush_compute_table(e);
-		struct kosm_s_dispatch_indirect *d = wm_kosm_stream_emit(cb, sizeof(*d));
+		struct kosm_s_dispatch_indirect *d = wm_kosm_stream_emit_fixed(cb, sizeof(*d));
 		if (!d)
 			break;
 		d->hdr = KOSM_HDR(KOSM_OP_S_DISPATCH_INDIRECT, KOSM_WORDS(*d), 0);
@@ -495,7 +549,7 @@ void wm_kosm_encode_blit(obj_handle_t encoder, const struct wmtcmd_base *cmd_hea
 
 	if (e && !e->ended && e->kind == 1) {
 		for (; cmd_head && !e->cb->failed; cmd_head = (const struct wmtcmd_base *)cmd_head->next.ptr)
-			handle_blit_cmd(e, cmd_head);
+			cmd_head = handle_blit_cmd(e, cmd_head);
 	}
 	LeaveCriticalSection(&lock);
 }

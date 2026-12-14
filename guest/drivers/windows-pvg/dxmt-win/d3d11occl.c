@@ -13,7 +13,7 @@
 //                                          others lit or "visible" (2^24),
 //                                          never less
 // Those counts are checked under RUXNUMD_OCCLUSION=real only (the counting
-// path, parked); by default the driver answers every query visible, and
+// path); by default the driver answers every query visible, and
 // the test checks that every answer is non-zero.
 
 #define COBJMACROS
@@ -21,6 +21,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "d3d11occl.h"
 
@@ -36,6 +37,91 @@ static ID3D11Query *new_query(ID3D11Device *device)
 	if (FAILED(ID3D11Device_CreateQuery(device, &desc, &q)))
 		return NULL;
 	return q;
+}
+
+// Poll readiness without consuming the answer, then require two identical
+// reads. Use different initial bytes so unwritten results cannot pass.
+static int visibility_read(ID3D11DeviceContext *context, ID3D11Asynchronous *query, DWORD start,
+			   void *answer, UINT size)
+{
+	const UINT flags = D3D11_ASYNC_GETDATA_DONOTFLUSH;
+	UINT64 again = ~0ull;
+	HRESULT hr;
+
+	ID3D11DeviceContext_Flush(context);
+	while ((hr = ID3D11DeviceContext_GetData(context, query, NULL, 0, flags)) == S_FALSE) {
+		if (GetTickCount() - start >= 5000) {
+			printf("d3d11tri: visibility readiness timeout\n");
+			return 1;
+		}
+		Sleep(1);
+	}
+	memset(answer, 0xa5, size);
+	if (hr != S_OK || ID3D11DeviceContext_GetData(context, query, answer, size, flags) != S_OK ||
+	    ID3D11DeviceContext_GetData(context, query, &again, size, flags) != S_OK ||
+	    memcmp(answer, &again, size)) {
+		printf("d3d11tri: visibility poll or repeated read failed\n");
+		return 1;
+	}
+	return 0;
+}
+
+// The short system probe reuses one count and one predicate. An empty
+// query separates positive results so a stale cached answer is observable.
+int d3d11_visibility(ID3D11Device *device, ID3D11DeviceContext *context, ID3D11Resource *target,
+		     ID3D11Resource *staging, ULONG lit, ULONG clear)
+{
+	D3D11_QUERY_DESC desc = { D3D11_QUERY_OCCLUSION_PREDICATE, 0 };
+	ID3D11Query *count = NULL;
+	ID3D11Predicate *pred = NULL;
+	char value[8];
+	BOOL counted = GetEnvironmentVariableA("RUXNUMD_OCCLUSION", value, sizeof(value)) == 4 &&
+		       !lstrcmpiA(value, "real");
+	UINT64 samples[3];
+	BOOL visible[3];
+	DWORD start = GetTickCount();
+	UINT i;
+	int failed = 1;
+
+	printf("d3d11tri: visibility v=1 mode=%s pixels=%lu lit=%lu clear=%lu\n",
+	       counted ? "counted" : "standin", lit + clear, lit, clear);
+	if (!lit || !clear)
+		goto done;
+	count = new_query(device);
+	if (!count || FAILED(ID3D11Device_CreatePredicate(device, &desc, &pred)))
+		goto done;
+	for (i = 0; i < 3; i++) {
+		ID3D11DeviceContext_Begin(context, (ID3D11Asynchronous *)count);
+		if (i != 1)
+			ID3D11DeviceContext_Draw(context, 3, 0);
+		if (i == 2) {
+			ID3D11DeviceContext_CopyResource(context, staging, target);
+			ID3D11DeviceContext_Draw(context, 3, 0);
+		}
+		ID3D11DeviceContext_End(context, (ID3D11Asynchronous *)count);
+		if (visibility_read(context, (ID3D11Asynchronous *)count, start, &samples[i], sizeof(samples[i])))
+			goto done;
+		ID3D11DeviceContext_Begin(context, (ID3D11Asynchronous *)pred);
+		if (i != 1)
+			ID3D11DeviceContext_Draw(context, 3, 0);
+		ID3D11DeviceContext_End(context, (ID3D11Asynchronous *)pred);
+		if (visibility_read(context, (ID3D11Asynchronous *)pred, start, &visible[i], sizeof(visible[i])))
+			goto done;
+	}
+	printf("d3d11tri: visibility one=%llu empty=%llu across=%llu pred_visible=%d pred_empty=%d pred_reuse=%d polls=6 reads=12\n",
+	       (unsigned long long)samples[0], (unsigned long long)samples[1], (unsigned long long)samples[2],
+	       visible[0], visible[1], visible[2]);
+	failed = samples[0] != (counted ? lit : 65536u) || samples[1] != (counted ? 0u : 65536u) ||
+		 samples[2] != (counted ? 2 * lit : 65536u) || visible[0] != TRUE ||
+		 visible[1] != (counted ? FALSE : TRUE) || visible[2] != TRUE ||
+		 FAILED(ID3D11Device_GetDeviceRemovedReason(device));
+done:
+	if (pred)
+		ID3D11Predicate_Release(pred);
+	if (count)
+		ID3D11Query_Release(count);
+	printf("d3d11tri: visibility %s\n", failed ? "FAIL" : "PASS");
+	return failed;
 }
 
 static UINT64 result(ID3D11DeviceContext *context, ID3D11Query *q)

@@ -84,44 +84,39 @@ static UMD12_DEVICE *dxgi_dev12(DXGI_DDI_HDEVICE h)
 	return (UMD12_DEVICE *)h;
 }
 
-static HRESULT APIENTRY dxgi_present12(DXGI_DDI_ARG_PRESENT *args)
+static HRESULT dxgi_submit_present(UMD12_DEVICE *dev, UMD12_RESOURCE *src, UMD12_RESOURCE *dst)
 {
-	UMD12_DEVICE *dev = dxgi_dev12(args->hDevice);
-	UMD12_RESOURCE *src = (UMD12_RESOURCE *)args->hSurfaceToPresent;
-	UMD12_RESOURCE *dst = (UMD12_RESOURCE *)args->hDstResource;
+	UMD12_COMMAND_QUEUE *q;
 	D3DDDICB_PRESENT cb;
 
 	if (!dev || !dev->kt || !dev->kt->pfnPresentCb)
 		return E_FAIL;
-	present_ready(dev, dev->last_queue);
+	// Order the work and present on the same context even if another
+	// queue is created while the callbacks run.
+	q = dev->last_queue;
+	present_ready(dev, q);
 	if (!dst && src && src->surface_token)
-		umd12_blt_copy_queue(dev, dev->last_queue, src);
+		umd12_blt_copy_queue(dev, q, src);
 	umd_zero(&cb, sizeof(cb));
 	cb.hSrcAllocation = src ? src->allocation : 0;
 	cb.hDstAllocation = dst ? dst->allocation : 0;
-	cb.hContext = dev->last_queue ? dev->last_queue->kernel_ctx : NULL;
+	cb.hContext = q ? q->kernel_ctx : NULL;
 	return dev->kt->pfnPresentCb((HANDLE)dev->runtime.handle, &cb);
+}
+
+static HRESULT APIENTRY dxgi_present12(DXGI_DDI_ARG_PRESENT *args)
+{
+	return dxgi_submit_present(dxgi_dev12(args->hDevice), (UMD12_RESOURCE *)args->hSurfaceToPresent,
+				   (UMD12_RESOURCE *)args->hDstResource);
 }
 
 static HRESULT APIENTRY dxgi_present1_12(DXGI_DDI_ARG_PRESENT1 *args)
 {
-	UMD12_DEVICE *dev = dxgi_dev12(args->hDevice);
 	UMD12_RESOURCE *src = NULL;
-	UMD12_RESOURCE *dst = (UMD12_RESOURCE *)args->hDstResource;
-	D3DDDICB_PRESENT cb;
 
-	if (!dev || !dev->kt || !dev->kt->pfnPresentCb)
-		return E_FAIL;
 	if (args->SurfacesToPresent && args->phSurfacesToPresent)
 		src = (UMD12_RESOURCE *)args->phSurfacesToPresent[0].hSurface;
-	present_ready(dev, dev->last_queue);
-	if (!dst && src && src->surface_token)
-		umd12_blt_copy_queue(dev, dev->last_queue, src);
-	umd_zero(&cb, sizeof(cb));
-	cb.hSrcAllocation = src ? src->allocation : 0;
-	cb.hDstAllocation = dst ? dst->allocation : 0;
-	cb.hContext = dev->last_queue ? dev->last_queue->kernel_ctx : NULL;
-	return dev->kt->pfnPresentCb((HANDLE)dev->runtime.handle, &cb);
+	return dxgi_submit_present(dxgi_dev12(args->hDevice), src, (UMD12_RESOURCE *)args->hDstResource);
 }
 
 static HRESULT APIENTRY dxgi_rotate12(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *args)

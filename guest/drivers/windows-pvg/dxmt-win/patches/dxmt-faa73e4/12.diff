@@ -1,0 +1,29 @@
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 50a7c90..9b720ad 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1899,11 +1899,10 @@ public:
+     visibility_passes_ = 0;
+   };
+
+-  // The result into the heap: what one pass counted; visible for a query
+-  // that counted in more than one pass (whether the device adds a later
+-  // pass's count or overwrites it is not measured; RUXNUMD_OCCLUSION=raw
+-  // copies the last pass's count, to measure it) or that found no result
+-  // left to count into.
++  // With a dedicated Kosmodrom visibility buffer, d3d12more multipass
++  // verified accumulation through three passes for counts and binary
++  // queries. Keep longer queries visible unless raw results were requested.
++  // Without a scratch slot there is no measurement in either mode.
+   void STDMETHODCALLTYPE
+   EndQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
+     auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
+@@ -1933,7 +1932,7 @@ public:
+         !visibility_unmeasured_)
+       SetVisibility(WMTVisibilityResultModeDisabled, 0);
+     visibility_active_ = false;
+-    if (visibility_unmeasured_ || (visibility_passes_ > 1 && PvgOcclusionMode() != 2)) {
++    if (visibility_unmeasured_ || (visibility_passes_ > 3 && PvgOcclusionMode() != 2)) {
+       WriteVisibilityResult(visibility_target_, visibility_target_offset_, kPvgUnmeasuredVisible);
+       return;
+     }

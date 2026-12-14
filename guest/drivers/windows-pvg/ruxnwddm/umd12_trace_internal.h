@@ -39,8 +39,7 @@ typedef struct umd12_tr_drawn {
 } UMD12_TR_DRAWN;
 
 struct umd12_tr_list {
-	char *text;		// the recorded lines, each ending in CR LF
-	UINT used, room;
+	UINT used;
 	BOOL overflow;
 	LONG window;		// the traced frame it was reset in, 0 if none
 	UINT calls;
@@ -53,10 +52,12 @@ struct umd12_tr_list {
 	UMD12_ROOT_SIGNATURE *rs[2];	// graphics, compute
 	UINT64 table[2][TR_TABLES];
 	// What its calls drew, copied into and sampled.
+	UINT target_count, drawn_count;
+	// Reset clears through the counts. Entries are initialized on insertion.
 	UMD12_TR_TARGET targets[TR_TARGETS];
-	UINT target_count;
-	UMD12_TR_DRAWN drawn[TR_PIPELINES];
-	UINT drawn_count;
+	UMD12_TR_DRAWN *drawn;	// only needed by a draw in a traced frame
+	char *text;		// the recorded lines, each ending in CR LF
+	UINT room;
 };
 
 struct umd12_tr_range {

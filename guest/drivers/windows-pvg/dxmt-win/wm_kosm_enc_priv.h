@@ -59,6 +59,10 @@ struct wm_kosm_cb {
 	bool retired;
 	bool failed;
 	char why[192];
+
+	// Most submissions need only one stream chunk and one event per direction.
+	struct kosm_stream_chunk first_chunk;
+	struct kosm_sync_rec first_wait, first_signal;
 };
 
 struct wm_kosm_enc {
@@ -97,6 +101,26 @@ struct wm_kosm_enc {
 
 void wm_kosm_fail_cb(struct wm_kosm_cb *cb, const char *why);
 void *wm_kosm_stream_emit(struct wm_kosm_cb *cb, uint32_t bytes);
+
+// Keep the zero fill next to the fixed-size record stores. This lets the
+// compiler discard overwritten zeros while still clearing all wire padding.
+// The regular emitter owns the first record, jumps and allocation failures.
+static inline __attribute__((always_inline)) void *wm_kosm_stream_emit_fixed(struct wm_kosm_cb *cb, uint32_t bytes)
+{
+	if (cb && !cb->failed && cb->has_work && cb->chunk_count && !(bytes & 3u)) {
+		struct kosm_stream_chunk *cur = &cb->chunks[cb->chunk_count - 1];
+
+		if ((uint64_t)cur->used + bytes + sizeof(struct kosm_s_jump) <= cur->cap) {
+			void *p = cur->va + cur->used;
+
+			cur->used += bytes;
+			memset(p, 0, bytes);
+			return p;
+		}
+	}
+	return wm_kosm_stream_emit(cb, bytes);
+}
+
 void wm_kosm_stream_emit_hdr(struct wm_kosm_cb *cb, uint32_t op, uint32_t arg);
 void wm_kosm_stream_emit_obj(struct wm_kosm_cb *cb, uint32_t op, uint32_t id);
 void wm_kosm_emit_barrier(struct wm_kosm_cb *cb, uint32_t arg, uint32_t after, uint32_t before);

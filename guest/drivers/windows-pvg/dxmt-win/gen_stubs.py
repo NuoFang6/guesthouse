@@ -49,7 +49,7 @@ def main():
         lines.append(decl)
         lines.append('{')
         lines.append('\tstatic LONG once;')
-        lines.append('\tif (!InterlockedExchange(&once, 1))')
+        lines.append('\tif (wm_first_call(&once))')
         lines.append('\t\tpvg_log("STUB: %s (not answered: fails)", "' + name + '");')
         if ret == 'void':
             pass

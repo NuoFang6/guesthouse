@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// WDDM Direct3D 12 command lists, command queues, and fence synchronization.
+// WDDM Direct3D 12 command list creation and recording.
 
 #include "umd12_trace.h"
 
@@ -73,6 +73,10 @@ void APIENTRY umd12_destroy_cl(D3D12DDI_HDEVICE h, D3D12DDI_HCOMMANDLIST hcl)
 
 	UNREFERENCED_PARAMETER(h);
 	umd12_tr_list_gone(cl);
+	if (cl && cl->inner2) {
+		ID3D12GraphicsCommandList2_Release(cl->inner2);
+		cl->inner2 = NULL;
+	}
 	if (cl && cl->inner) {
 		ID3D12GraphicsCommandList_Release(cl->inner);
 		cl->inner = NULL;
@@ -108,19 +112,23 @@ static void APIENTRY cl_reset12(D3D12DDI_HCOMMANDLIST hcl,
 	UMD12_COMMAND_ALLOCATOR *ca;
 	HRESULT hr;
 
-	if (!cl || !cl->inner || !args)
+	if (!cl)
 		return;
-	ca = args->hDrvCommandAllocator.pDrvPrivate;
+	ca = args ? args->hDrvCommandAllocator.pDrvPrivate : NULL;
+	hr = cl->inner && ca && ca->inner ? ID3D12GraphicsCommandList_Reset(cl->inner, ca->inner, NULL)
+					   : E_INVALIDARG;
+	if (FAILED(hr)) {
+		if (cl->dev && cl->dev->core && cl->dev->core->pfnSetCommandListErrorCb)
+			cl->dev->core->pfnSetCommandListErrorCb(cl->runtime, hr);
+		return;
+	}
 	cl->has_present = FALSE;
 	cl->closed = FALSE;
 	if (umd12_views_on)
 		umd12_tr_reset(cl);
-	hr = ID3D12GraphicsCommandList_Reset(cl->inner, ca ? ca->inner : NULL, NULL);
-	if (SUCCEEDED(hr) && cl->dev && cl->dev->core && cl->dev->core->pfnSetCommandListDDITableCb &&
+	if (cl->dev && cl->dev->core && cl->dev->core->pfnSetCommandListDDITableCb &&
 	    cl->dev->adapter && cl->dev->adapter->cl_table.handle)
 		cl->dev->core->pfnSetCommandListDDITableCb(cl->runtime, cl->dev->adapter->cl_table);
-	if (FAILED(hr) && cl->dev && cl->dev->core && cl->dev->core->pfnSetCommandListErrorCb)
-		cl->dev->core->pfnSetCommandListErrorCb(cl->runtime, hr);
 }
 
 static void APIENTRY cl_draw12(D3D12DDI_HCOMMANDLIST hcl, UINT vtx_count, UINT inst_count,
@@ -229,7 +237,7 @@ static void fill_copy_loc(const D3D12DDIARG_BUFFER_PLACEMENT *bp, D3D12DDIARG_PL
 {
 	UMD12_RESOURCE *r = bp ? bp->BaseAddress.UMD.hResource.pDrvPrivate : NULL;
 
-	umd_zero(loc, sizeof(*loc));
+	*loc = (D3D12_TEXTURE_COPY_LOCATION){ 0 };
 	loc->pResource = r ? r->inner : NULL;
 	if (pr.Layout == D3D12DDI_RL_SELECT_SUBRESOURCE) {
 		// d3d12umddi.h: for D3D12DDI_RL_SELECT_SUBRESOURCE the placement's
@@ -263,6 +271,95 @@ static void fill_copy_loc(const D3D12DDIARG_BUFFER_PLACEMENT *bp, D3D12DDIARG_PL
 	}
 }
 
+// A pair of buffer footprints has no texture for DXMT to copy. Keep the
+// DDI's slice pitch, which D3D12_TEXTURE_COPY_LOCATION does not carry.
+struct footprint_rows {
+	UINT64 start;
+	UINT pitch, slice;
+};
+
+static BOOL footprint_rows(const D3D12DDIARG_BUFFER_PLACEMENT *bp, D3D12DDIARG_PLACED_RESOURCE pr,
+			   const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *placed, UINT x, UINT y, UINT z,
+			   UINT w, UINT h, UINT d, UINT bytes, struct footprint_rows *out)
+{
+	const D3D12_SUBRESOURCE_FOOTPRINT *f = &placed->Footprint;
+	UMD12_RESOURCE *r = bp->BaseAddress.UMD.hResource.pDrvPrivate;
+	UINT64 end;
+
+	if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+	    x >= f->Width || w > f->Width - x || y >= f->Height || h > f->Height - y ||
+	    z >= f->Depth || d > f->Depth - z || (UINT64)f->Width * bytes > f->RowPitch)
+		return FALSE;
+	out->pitch = f->RowPitch;
+	if (pr.Layout == D3D12DDI_RL_PLACED_PHYSICAL_SUBRESOURCE_PITCHED)
+		out->slice = ((const D3D12DDIARG_PHYSICAL_SUBRESOURCE_PITCHED_LAYOUT *)pr.pLayout)->SlicePitch;
+	else
+		out->slice = ((const D3D12DDIARG_VIRTUAL_SUBRESOURCE_PITCHED_LAYOUT *)pr.pLayout)->SlicePitch;
+	// Each row fits its pitch and each addressed slice fits its stride.
+	// This bounds end by a product of two 32-bit values even for large boxes.
+	if (z + d > 1 && (UINT64)f->Height * out->pitch > out->slice)
+		return FALSE;
+	end = (UINT64)(z + d - 1) * out->slice + (UINT64)(y + h - 1) * out->pitch + (UINT64)(x + w) * bytes;
+	if (placed->Offset > 0xffffffffu || end > 0xffffffffu - placed->Offset ||
+	    placed->Offset + end > r->desc.Width)
+		return FALSE;
+	out->start = placed->Offset + (UINT64)z * out->slice + (UINT64)y * out->pitch + (UINT64)x * bytes;
+	return TRUE;
+}
+
+static BOOL copy_footprints(UMD12_COMMAND_LIST *cl, const D3D12DDIARG_BUFFER_PLACEMENT *dst_bp,
+			    D3D12DDIARG_PLACED_RESOURCE dst_pr, const D3D12_TEXTURE_COPY_LOCATION *dst,
+			    UINT x, UINT y, UINT z, const D3D12DDIARG_BUFFER_PLACEMENT *src_bp,
+			    D3D12DDIARG_PLACED_RESOURCE src_pr, const D3D12_TEXTURE_COPY_LOCATION *src,
+			    const D3D12_BOX *box)
+{
+	static volatile LONG logged;
+	const D3D12_SUBRESOURCE_FOOTPRINT *f = &src->PlacedFootprint.Footprint;
+	D3D12_BOX full = { 0, 0, 0, f->Width, f->Height, f->Depth };
+	struct footprint_rows s, t;
+	UINT w, h, d, bytes, block, rows, slices, i, j;
+	UINT64 length;
+
+	if (!box)
+		box = &full;
+	if (box->left >= box->right || box->top >= box->bottom || box->front >= box->back)
+		return TRUE; // An empty box copies nothing.
+	// Equal, single-plane colour formats with a known whole-word size.
+	if (src->pResource == dst->pResource || f->Format != dst->PlacedFootprint.Footprint.Format ||
+	    !((f->Format >= DXGI_FORMAT_R32G32B32A32_TYPELESS && f->Format <= DXGI_FORMAT_R32G32_SINT) ||
+	      (f->Format >= DXGI_FORMAT_R10G10B10A2_TYPELESS && f->Format <= DXGI_FORMAT_R32_SINT &&
+	       f->Format != DXGI_FORMAT_D32_FLOAT) ||
+	      (f->Format >= DXGI_FORMAT_B8G8R8A8_UNORM && f->Format <= DXGI_FORMAT_B8G8R8X8_UNORM_SRGB)))
+		return FALSE;
+	bytes = umd12_element_bytes(f->Format, &block);
+	w = box->right - box->left;
+	h = box->bottom - box->top;
+	d = box->back - box->front;
+	if (!footprint_rows(src_bp, src_pr, &src->PlacedFootprint, box->left, box->top, box->front, w, h, d, bytes, &s) ||
+	    !footprint_rows(dst_bp, dst_pr, &dst->PlacedFootprint, x, y, z, w, h, d, bytes, &t))
+		return FALSE;
+	// Join only contiguous runs on both sides. Padding belongs to the caller.
+	rows = h;
+	slices = d;
+	length = (UINT64)w * bytes;
+	if (length == s.pitch && length == t.pitch) {
+		length *= h;
+		rows = 1;
+		if (length == s.slice && length == t.slice) {
+			length *= d;
+			slices = 1;
+		}
+	}
+	for (i = 0; i < slices; i++)
+		for (j = 0; j < rows; j++)
+			ID3D12GraphicsCommandList_CopyBufferRegion(cl->inner,
+				dst->pResource, t.start + (UINT64)i * t.slice + (UINT64)j * t.pitch,
+				src->pResource, s.start + (UINT64)i * s.slice + (UINT64)j * s.pitch, length);
+	if (!logged && umd_log_on() && !InterlockedExchange(&logged, 1))
+		umd_logf("umd12 first CopyTextureRegion footprint rows, copies: %u %u", (ULONG64)h * d, (ULONG64)rows * slices);
+	return TRUE;
+}
+
 static void APIENTRY cl_copy_tex12(D3D12DDI_HCOMMANDLIST hcl,
 				   const D3D12DDIARG_BUFFER_PLACEMENT *dst_bp,
 				   D3D12DDIARG_PLACED_RESOURCE dst_pr,
@@ -277,11 +374,6 @@ static void APIENTRY cl_copy_tex12(D3D12DDI_HCOMMANDLIST hcl,
 	umd12_count(UMD12_ST_COPY_TEXTURE, 1);
 	fill_copy_loc(dst_bp, dst_pr, &dloc);
 	fill_copy_loc(src_bp, src_pr, &sloc);
-	// Both sides placed footprints (buffer to buffer) is an abort in DXMT
-	// (IMPLEMENT_ME): the first such copy is named here before it.
-	if (dloc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT && sloc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
-		umd12_first(UMD12_ST_COPY_BUFFER, "CopyTextureRegion between two footprints (DXMT aborts)",
-			    dloc.PlacedFootprint.Footprint.Format, sloc.PlacedFootprint.Footprint.Format);
 	umd12_first(UMD12_ST_COPY_TEXTURE, "CopyTextureRegion dst layout/type, src layout/type",
 		    ((ULONG64)dst_pr.Layout << 32) | dloc.Type, ((ULONG64)src_pr.Layout << 32) | sloc.Type);
 	if (src_box) {
@@ -298,11 +390,12 @@ static void APIENTRY cl_copy_tex12(D3D12DDI_HCOMMANDLIST hcl,
 				      src_box ? &box : NULL);
 	if (!dloc.pResource || !sloc.pResource)
 		return;
-	// Footprint to footprint is a buffer copy with pitches, which DXMT's
-	// CopyTextureRegion aborts on; logged and left out.
+	// DXMT's CopyTextureRegion aborts on two placed footprints.
 	if (dloc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
 	    sloc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
-		umd_logf("umd12 CopyTextureRegion: buffer footprint to buffer footprint left out");
+		if (!copy_footprints(cl_of(hcl), dst_bp, dst_pr, &dloc, dst_x, dst_y, dst_z,
+				     src_bp, src_pr, &sloc, src_box ? &box : NULL))
+			umd_logf("umd12 CopyTextureRegion: buffer footprint to buffer footprint left out");
 		return;
 	}
 	ID3D12GraphicsCommandList_CopyTextureRegion(cl_of(hcl)->inner, &dloc, dst_x, dst_y, dst_z,
@@ -335,6 +428,141 @@ static void APIENTRY cl_copy_buf12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDIARG_BUFFER
 		ID3D12GraphicsCommandList_CopyBufferRegion(
 			cl_of(hcl)->inner, dr->inner, dst.BaseAddress.UMD.Offset,
 			sr->inner, src.BaseAddress.UMD.Offset, bytes);
+}
+
+// The texture's inner resource has committed backing. Let the usual
+// texture copy path handle the linear buffer footprints.
+// Check the entire region before recording any part of it.
+static BOOL copy_texture_tiles(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hres,
+			       const D3D12DDI_TILED_RESOURCE_COORDINATE *start,
+			       const D3D12DDI_TILE_REGION_SIZE *size, D3D12DDI_HRESOURCE hbuf,
+			       UINT64 offset, D3D12DDI_TILE_COPY_FLAGS flags)
+{
+	UMD12_RESOURCE *r = hres.pDrvPrivate, *buf = hbuf.pDrvPrivate;
+	const D3D12_RESOURCE_DESC *d = &r->desc;
+	D3D12DDIARG_PHYSICAL_SUBRESOURCE_PITCHED_LAYOUT layout;
+	D3D12DDIARG_PLACED_RESOURCE footprint = { D3D12DDI_RL_PLACED_PHYSICAL_SUBRESOURCE_PITCHED, &layout };
+	D3D12DDIARG_PLACED_RESOURCE sub = { D3D12DDI_RL_SELECT_SUBRESOURCE, NULL };
+	D3D12DDIARG_BUFFER_PLACEMENT tiled, linear;
+	UINT mip, w, h, tw, th, cols, rows, copies, i, x, y;
+	UINT direction = flags & ~D3D12DDI_TILE_COPY_FLAG_NO_HAZARD;
+
+	if (direction != D3D12DDI_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE &&
+	    direction != D3D12DDI_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER)
+		return FALSE;
+	if (!buf->inner || !size->NumTiles || offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT ||
+	    offset > buf->desc.Width || size->NumTiles > (buf->desc.Width - offset) / D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES)
+		return FALSE;
+	if (!r->inner || d->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d->SampleDesc.Count != 1 ||
+	    !d->MipLevels || d->MipLevels > D3D12_REQ_MIP_LEVELS ||
+	    start->Subresource >= (UINT)d->MipLevels * d->DepthOrArraySize ||
+	    d->Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || d->Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+		return FALSE;
+	mip = start->Subresource % d->MipLevels;
+	w = (UINT)d->Width >> mip;
+	h = d->Height >> mip;
+	if (!umd12_tile_footprint(d->Format, w, h, &layout))
+		return FALSE;
+	tw = layout.PhysicalWidth;
+	th = layout.PhysicalHeight;
+	cols = (w + tw - 1) / tw;
+	rows = (h + th - 1) / th;
+	if (start->X >= cols || start->Y >= rows || start->Z)
+		return FALSE;
+	// Both traversal modes stay in one subresource here.
+	if (size->UseBox) {
+		if (size->Depth != 1 || size->Width > cols - start->X || size->Height > rows - start->Y ||
+		    size->NumTiles != size->Width * size->Height)
+			return FALSE;
+	} else if (size->NumTiles > (rows - start->Y) * cols - start->X) {
+		return FALSE;
+	}
+	// In a single column the next tile starts exactly one tile-height
+	// farther down in both layouts. Keep the original th for start->Y.
+	copies = size->NumTiles;
+	if ((size->UseBox ? size->Width : cols) == 1) {
+		layout.PhysicalHeight *= copies;
+		layout.SlicePitch *= copies;
+		copies = 1;
+	}
+	tiled.BaseAddress.UMD.hResource = hres;
+	tiled.BaseAddress.UMD.Offset = start->Subresource;
+	linear.BaseAddress.UMD.hResource = hbuf;
+	x = start->X;
+	y = start->Y;
+	for (i = 0; i < copies; i++) {
+		UINT left = x * tw, top = y * th;
+		// At an edge only the copy box shrinks. Keep the full row pitch.
+		UINT width = min(tw, w - left), height = min(layout.PhysicalHeight, h - top);
+		D3D12DDI_BOX box = { 0, 0, 0, (LONG)width, (LONG)height, 1 };
+
+		linear.BaseAddress.UMD.Offset = offset + (UINT64)i * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+		if (direction == D3D12DDI_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE) {
+			cl_copy_tex12(hcl, &tiled, sub, left, top, 0, &linear, footprint, &box);
+		} else {
+			box.Left = (LONG)left;
+			box.Top = (LONG)top;
+			box.Right += box.Left;
+			box.Bottom += box.Top;
+			cl_copy_tex12(hcl, &linear, footprint, 0, 0, 0, &tiled, sub, &box);
+		}
+		if (++x == (size->UseBox ? start->X + size->Width : cols)) {
+			x = size->UseBox ? start->X : 0;
+			y++;
+		}
+	}
+	return TRUE;
+}
+
+// Reserved buffers have committed backing (umd12_tiled.c), so a run of
+// buffer tiles is a single byte range.
+static void APIENTRY cl_copy_tiles12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hres,
+				     const D3D12DDI_TILED_RESOURCE_COORDINATE *start,
+				     const D3D12DDI_TILE_REGION_SIZE *size, D3D12DDI_HRESOURCE hbuf,
+				     UINT64 offset, D3D12DDI_TILE_COPY_FLAGS flags)
+{
+	static volatile LONG texture_logged;
+	UMD12_RESOURCE *r = hres.pDrvPrivate;
+	UMD12_RESOURCE *buf = hbuf.pDrvPrivate;
+	D3D12DDIARG_BUFFER_PLACEMENT tiled, linear;
+	UINT64 first, bytes;
+
+	if (!r || !buf || !start || !size || buf->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+		return;
+	if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+		umd12_first(UMD12_ST_TEXTURE_TILES, "CopyTiles format, flags", r->desc.Format, flags);
+		umd12_count(UMD12_ST_TEXTURE_TILES, 1);
+		if (!copy_texture_tiles(hcl, hres, start, size, hbuf, offset, flags) &&
+		    !InterlockedExchange(&texture_logged, 1))
+			umd_logf("umd12 CopyTiles for textures left out");
+		return;
+	}
+	umd12_first(UMD12_ST_BUFFER_TILES, "CopyTiles start, flags", start->X, flags);
+	umd12_count(UMD12_ST_BUFFER_TILES, 1);
+	first = (UINT64)start->X * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+	bytes = (UINT64)(size->UseBox ? size->Width : size->NumTiles) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+	if (!bytes || first >= r->desc.Width || offset >= buf->desc.Width)
+		return;
+	// A committed buffer may end partway through its last tile.
+	if (bytes > r->desc.Width - first) {
+		if (bytes - (r->desc.Width - first) >= D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES)
+			return;
+		bytes = r->desc.Width - first;
+	}
+	if (bytes > buf->desc.Width - offset)
+		return;
+	tiled.BaseAddress.UMD.hResource = hres;
+	tiled.BaseAddress.UMD.Offset = first;
+	linear.BaseAddress.UMD.hResource = hbuf;
+	linear.BaseAddress.UMD.Offset = offset;
+	switch (flags & ~D3D12DDI_TILE_COPY_FLAG_NO_HAZARD) {
+	case D3D12DDI_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE:
+		cl_copy_buf12(hcl, tiled, linear, bytes);
+		break;
+	case D3D12DDI_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER:
+		cl_copy_buf12(hcl, linear, tiled, bytes);
+		break;
+	}
 }
 
 static void APIENTRY cl_resolve12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hdst, UINT dst_sub,
@@ -382,56 +610,62 @@ static void APIENTRY cl_exec_indirect12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOM
 		cr ? cr->inner : NULL, cnt_bp.BaseAddress.UMD.Offset);
 }
 
+static BOOL fill_barrier(D3D12_RESOURCE_BARRIER *d, const D3D12DDIARG_RESOURCE_BARRIER_0022 *s)
+{
+	*d = (D3D12_RESOURCE_BARRIER){ 0 };
+	d->Flags = (D3D12_RESOURCE_BARRIER_FLAGS)(s->Flags & 0x3);
+	if (s->Type == D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION) {
+		UMD12_RESOURCE *r = s->Transition.hResource.pDrvPrivate;
+
+		if (!r || !r->inner)
+			return FALSE;
+		d->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		d->Transition.pResource = r->inner;
+		d->Transition.Subresource = s->Transition.Subresource;
+		d->Transition.StateBefore = umd12_res_states(s->Transition.StateBefore);
+		d->Transition.StateAfter = umd12_res_states(s->Transition.StateAfter);
+	} else if (s->Type == D3D12DDI_RESOURCE_BARRIER_TYPE_UAV) {
+		UMD12_RESOURCE *r = s->UAV.hResource.pDrvPrivate;
+
+		d->Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+		d->UAV.pResource = r ? r->inner : NULL;
+	} else {
+		return FALSE;
+	}
+	return TRUE;
+}
+
 static void APIENTRY cl_barrier12(D3D12DDI_HCOMMANDLIST hcl, UINT count,
 				  const D3D12DDIARG_RESOURCE_BARRIER_0022 *barriers)
 {
-	D3D12_RESOURCE_BARRIER stack_b[16], *b = stack_b;
-	UINT i, valid = 0;
+	D3D12_RESOURCE_BARRIER batch[16];
+	UINT i, pending = 0, dropped = 0;
 
 	if (!count || !barriers)
 		return;
 	if (umd12_views_on)
 		umd12_tr_barriers(cl_of(hcl), count, barriers);
-	if (count > ARRAYSIZE(stack_b)) {
-		b = umd_alloc(count * sizeof(*b));
-		if (!b)
-			return;
-	}
+	// ResourceBarrier consumes its array in order before returning.
+	// Flush full batches in place so even a long list needs no allocation.
 	for (i = 0; i < count; i++) {
 		const D3D12DDIARG_RESOURCE_BARRIER_0022 *s = &barriers[i];
-		D3D12_RESOURCE_BARRIER *d = &b[valid];
 
-		umd_zero(d, sizeof(*d));
-		d->Flags = (D3D12_RESOURCE_BARRIER_FLAGS)(s->Flags & 0x3);
-		if (s->Type == D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION) {
-			UMD12_RESOURCE *r = s->Transition.hResource.pDrvPrivate;
-
-			if (!r || !r->inner)
-				continue;
-			d->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-			d->Transition.pResource = r->inner;
-			d->Transition.Subresource = s->Transition.Subresource;
-			d->Transition.StateBefore = umd12_res_states(s->Transition.StateBefore);
-			d->Transition.StateAfter = umd12_res_states(s->Transition.StateAfter);
-			valid++;
-		} else if (s->Type == D3D12DDI_RESOURCE_BARRIER_TYPE_UAV) {
-			UMD12_RESOURCE *r = s->UAV.hResource.pDrvPrivate;
-
-			d->Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-			d->UAV.pResource = r ? r->inner : NULL;
-			valid++;
+		if (!fill_barrier(&batch[pending], s)) {
+			if (!dropped)
+				umd12_first(UMD12_ST_BARRIERS_DROPPED, "barrier type, flags", s->Type, s->Flags);
+			dropped++;
+			continue;
+		}
+		if (++pending == ARRAYSIZE(batch)) {
+			ID3D12GraphicsCommandList_ResourceBarrier(cl_of(hcl)->inner, pending, batch);
+			pending = 0;
 		}
 	}
+	if (pending)
+		ID3D12GraphicsCommandList_ResourceBarrier(cl_of(hcl)->inner, pending, batch);
 	umd12_count(UMD12_ST_BARRIERS, count);
-	if (valid < count) {
-		// Aliasing barriers, and transitions of resources without an inner one.
-		umd12_count(UMD12_ST_BARRIERS_DROPPED, count - valid);
-		umd12_first(UMD12_ST_BARRIERS_DROPPED, "barrier type, flags", barriers[0].Type, barriers[0].Flags);
-	}
-	if (valid)
-		ID3D12GraphicsCommandList_ResourceBarrier(cl_of(hcl)->inner, valid, b);
-	if (b != stack_b)
-		umd_free(b);
+	if (dropped)
+		umd12_count(UMD12_ST_BARRIERS_DROPPED, dropped);
 }
 
 static void APIENTRY cl_set_predication12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hres,
@@ -686,6 +920,7 @@ void umd12_fill_cmdlist_3d(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f)
 	f->pfnDiscardResource = cl_discard12;
 	f->pfnCopyTextureRegion = cl_copy_tex12;
 	f->pfnResourceCopy = cl_res_copy12;
+	f->pfnCopyTiles = cl_copy_tiles12;
 	f->pfnCopyBufferRegion = cl_copy_buf12;
 	f->pfnAtomicCopyBufferRegion = cl_copy_buf12;
 	f->pfnResourceResolveSubresource = cl_resolve12;
@@ -723,125 +958,4 @@ void umd12_fill_cmdlist_3d(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f)
 	f->pfnOMSetRenderTargets = cl_om_rtvs12;
 	f->pfnSetMarker = cl_set_marker12;
 	f->pfnClearRootArguments = cl_clear_root_args12;
-}
-
-// --- Command Queue ---
-
-// Every ExecuteCommandLists and Signal waits here until the queue is idle
-// (the CPU waits on the GPU): RUXNUMD_FRAME_STATS counts the time.
-void umd12_queue_drain(UMD12_COMMAND_QUEUE *q)
-{
-	LARGE_INTEGER start = { 0 };
-	UINT64 v;
-
-	if (!q || !q->inner || !q->internal_fence || !q->internal_event)
-		return;
-	if (umd12_stats_on)
-		QueryPerformanceCounter(&start);
-	v = ++q->internal_value;
-	if (FAILED(ID3D12CommandQueue_Signal(q->inner, q->internal_fence, v)))
-		return;
-	if (ID3D12Fence_GetCompletedValue(q->internal_fence) < v) {
-		if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(q->internal_fence, v,
-							       q->internal_event)))
-			WaitForSingleObject(q->internal_event, 10000);
-	}
-	if (umd12_stats_on) {
-		LARGE_INTEGER end, f;
-
-		QueryPerformanceCounter(&end);
-		QueryPerformanceFrequency(&f);
-		// MulDiv: no 64-bit division in the 32-bit build (no CRT helpers).
-		umd12_count(UMD12_ST_DRAIN_US, (UINT)MulDiv((int)(end.QuadPart - start.QuadPart), 1000000,
-							      (int)f.QuadPart));
-	}
-}
-
-static BOOL traced_execute(UMD12_COMMAND_QUEUE *q, UINT count, const D3D12DDI_HCOMMANDLIST *lists)
-{
-	UMD12_COMMAND_LIST *stack_l[16], **cls = stack_l;
-	BOOL done;
-	UINT i;
-
-	if (count > ARRAYSIZE(stack_l)) {
-		cls = umd_alloc(count * sizeof(*cls));
-		if (!cls)
-			return FALSE;
-	}
-	for (i = 0; i < count; i++)
-		cls[i] = cl_of(lists[i]);
-	done = umd12_tr_execute(q, count, cls);
-	if (cls != stack_l)
-		umd_free(cls);
-	return done;
-}
-
-static void APIENTRY q_execute12(D3D12DDI_HCOMMANDQUEUE hq, UINT count,
-				 const D3D12DDI_HCOMMANDLIST *lists)
-{
-	UMD12_COMMAND_QUEUE *q = hq.pDrvPrivate;
-	ID3D12CommandList *stack_l[16], **inner = stack_l;
-	UINT i, n = 0;
-
-	if (!q || !q->inner || !count || !lists)
-		return;
-	if (count > ARRAYSIZE(stack_l)) {
-		inner = umd_alloc(count * sizeof(*inner));
-		if (!inner)
-			return;
-	}
-	for (i = 0; i < count; i++) {
-		UMD12_COMMAND_LIST *cl = cl_of(lists[i]);
-
-		if (cl && cl->inner)
-			inner[n++] = (ID3D12CommandList *)cl->inner;
-	}
-	umd12_count(UMD12_ST_EXECUTE, 1);
-	umd12_count(UMD12_ST_LISTS, n);
-	// The lists' targets into the frame's; in a traced frame they are
-	// written and executed one by one there (umd12_trace.c).
-	if (umd12_views_on && traced_execute(q, count, lists))
-		n = 0;
-	if (n)
-		ID3D12CommandQueue_ExecuteCommandLists(q->inner, n, inner);
-	if (inner != stack_l)
-		umd_free(inner);
-	// The runtime signals its fences through the queue's kernel context,
-	// which this work does not pass through: drained here, or, under
-	// RUXNUMD_ASYNC_SUBMIT=1, marked in that context (umd12_async.c).
-	if (!umd12_async_mark(q))
-		umd12_queue_drain(q);
-}
-
-static void APIENTRY q_signal_fence12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDIARG_FENCE_OPERATION *op)
-{
-	UMD12_COMMAND_QUEUE *q = hq.pDrvPrivate;
-
-	umd12_count(UMD12_ST_SIGNALS, 1);
-	umd12_queue_drain(q);
-	if (op) {
-		UMD12_FENCE *f = op->Fence.pDrvPrivate;
-
-		if (f)
-			f->last_value = op->Value;
-		op->PhysicalAdapterMask = 1;
-	}
-}
-
-// Nothing to wait for: every queue is idle after each submit and signal
-// (umd12_queue_drain), so a wait on another queue's fence is already met.
-static void APIENTRY q_wait_fence12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDIARG_FENCE_OPERATION *op)
-{
-	UNREFERENCED_PARAMETER(hq);
-	umd12_count(UMD12_ST_WAITS, 1);
-	if (op)
-		op->PhysicalAdapterMask = 1;
-}
-
-void umd12_fill_cmdqueue_core(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *f)
-{
-	f->pfnExecuteCommandLists = q_execute12;
-	f->pfnSignalFence = q_signal_fence12;
-	f->pfnWaitForFence = q_wait_fence12;
-	umd12_fill_tiled_queue(f);
 }

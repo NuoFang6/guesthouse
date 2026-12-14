@@ -34,7 +34,7 @@ void umd12_views_init(void)
 	char value[16];
 
 	umd12_trace_on = GetEnvironmentVariableA("RUXNUMD_TRACE_FRAME", value, sizeof(value)) > 0 && value[0] != '0';
-	umd12_views_on = umd12_trace_on || umd12_stats_on;
+	umd12_views_on = umd12_trace_on || (umd12_stats_on && !umd12_profile_on);
 }
 
 void umd12_views_heap_made(const UMD12_DESCRIPTOR_HEAP *dh, UINT count, BOOL shader_visible)

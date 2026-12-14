@@ -2,17 +2,16 @@
 //
 // Queries and the smaller command-list calls of the newer tables.
 //
-// Queries are stand-ins written by ResolveQueryData here with a GPU copy
-// from a buffer of fixed answers made once per device: occlusion queries
-// answer visible (many samples, binary 1), so occlusion culling draws
-// everything; pipeline and stream-output statistics are zeros. With
+// The first heap needing fixed answers creates the shared upload buffer
+// that ResolveQueryData copies from. Occlusion queries answer visible
+// (many samples, binary 1), so occlusion culling draws everything.
+// Pipeline and stream-output statistics are zeros. With
 // RUXNUMD_OCCLUSION=real occlusion queries go to the inner DXMT device,
-// which counts samples into visibility result buffers (parked: not right
-// yet). Timestamps are the
-// guest's performance counter when the command list recorded EndQuery,
-// written by WriteBufferImmediate at the resolve: they increase, so an
-// engine dividing by their differences is safe, but they time recording,
-// not the GPU (the wire carries no GPU time).
+// which counts samples into dedicated visibility result buffers. Queries
+// spanning render passes can still return a conservative visible answer.
+// Timestamps use DXMT's counter heap when supported. Otherwise
+// WriteBufferImmediate writes the guest's performance counter values
+// collected when recording EndQuery.
 //
 // WriteBufferImmediate goes to DXMT's own (a blit of the values; markers
 // are written like plain values). ResolveSubresourceRegion of a whole
@@ -34,11 +33,12 @@ static UMD12_COMMAND_LIST *cl_of(D3D12DDI_HCOMMANDLIST h)
 }
 
 // The buffer of fixed answers, in an upload heap, written once.
-HRESULT umd12_query_init(UMD12_DEVICE *dev)
+static HRESULT create_answers(UMD12_DEVICE *dev)
 {
 	D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
 				     D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
 	D3D12_RESOURCE_DESC rd;
+	ID3D12Resource *answers = NULL;
 	UINT64 *words;
 	UINT i, per_region = REGION_BYTES / sizeof(UINT64);
 	HRESULT hr;
@@ -53,18 +53,21 @@ HRESULT umd12_query_init(UMD12_DEVICE *dev)
 	rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 	hr = ID3D12Device_CreateCommittedResource(dev->inner, &hp, D3D12_HEAP_FLAG_NONE, &rd,
 						  D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource,
-						  (void **)&dev->query_answers);
+						  (void **)&answers);
 	if (FAILED(hr))
 		return umd12_ret("query answers buffer", hr);
-	hr = ID3D12Resource_Map(dev->query_answers, 0, NULL, (void **)&words);
-	if (FAILED(hr))
+	hr = ID3D12Resource_Map(answers, 0, NULL, (void **)&words);
+	if (FAILED(hr)) {
+		ID3D12Resource_Release(answers);
 		return umd12_ret("query answers map", hr);
+	}
 	for (i = 0; i < per_region; i++) {
 		words[REGION_OCCLUSION * per_region + i] = OCCLUSION_SAMPLES;
 		words[REGION_BINARY * per_region + i] = 1;
 		words[REGION_ZERO * per_region + i] = 0;
 	}
-	ID3D12Resource_Unmap(dev->query_answers, 0, NULL);
+	ID3D12Resource_Unmap(answers, 0, NULL);
+	dev->query_answers = answers;
 	return S_OK;
 }
 
@@ -104,37 +107,58 @@ static UINT element_bytes(D3D12DDI_QUERY_TYPE type, UINT *region)
 
 // Occlusion queries answer "visible" (many samples, binary 1) by default,
 // the stand-in. RUXNUMD_OCCLUSION=real (or =raw) counts them through DXMT
-// instead: parked, it is not yet right (pkg126 and pkg127 runs).
-static BOOL is_occlusion(D3D12DDI_QUERY_TYPE type)
+// instead. This requires Winemetal to isolate the visibility region.
+static BOOL count_occlusion(void)
 {
-	static int real = -1;
+	char value[16];
+	DWORD n = GetEnvironmentVariableA("RUXNUMD_OCCLUSION", value, sizeof(value));
 
-	if (real < 0) {
-		char value[16];
-		DWORD n = GetEnvironmentVariableA("RUXNUMD_OCCLUSION", value, sizeof(value));
-
-		real = (n == 4 && !lstrcmpiA(value, "real")) || (n == 3 && !lstrcmpiA(value, "raw"));
-		umd_logf("umd12 occlusion queries: %s", UMD_S(real ? "counted (DXMT)" : "always visible (stand-in)"));
-	}
-	return real && (type == D3D12DDI_QUERY_TYPE_OCCLUSION || type == D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION);
+	return (n == 4 && !lstrcmpiA(value, "real")) || (n == 3 && !lstrcmpiA(value, "raw"));
 }
 
-static BOOL is_hw_timestamp(D3D12DDI_QUERY_TYPE type)
+// Select the backing store once. In particular a fixed visibility answer
+// needs no DXMT visibility buffers, even for a large occlusion heap.
+HRESULT umd12_query_heap_init(UMD12_DEVICE *dev, UMD12_QUERY_HEAP *qh, const D3D12_QUERY_HEAP_DESC *desc)
 {
-	static int hw = -1;
+	BOOL hw;
+	HRESULT hr;
 
-	if (hw < 0) {
-		typedef unsigned char (*fn_t)(void);
-#ifdef _WIN64
-		HMODULE mod = GetModuleHandleW(L"winemetal.dll");
-#else
-		HMODULE mod = GetModuleHandleW(L"winemetal32.dll");
-#endif
-		fn_t f = mod ? (fn_t)(void *)GetProcAddress(mod, "RuxnKosmHasTimestamps") : NULL;
-		hw = f && f() ? 1 : 0;
+	if (!desc->Count)
+		return E_INVALIDARG;
+	qh->count = desc->Count;
+	switch (desc->Type) {
+	case D3D12_QUERY_HEAP_TYPE_TIMESTAMP:
+	case D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP:
+		hw = umd12_inner_timestamps();
 		umd_logf("umd12 timestamp queries: %s", UMD_S(hw ? "MTL4CounterHeap (DXMT)" : "CPU QPC (stand-in)"));
+		if (!hw) {
+			SIZE_T bytes = (SIZE_T)qh->count * sizeof(UINT64);
+
+			if (bytes / sizeof(UINT64) != qh->count)
+				return E_OUTOFMEMORY;
+			qh->stamps = umd_alloc(bytes);
+			return qh->stamps ? S_OK : E_OUTOFMEMORY;
+		}
+		break;
+	case D3D12_QUERY_HEAP_TYPE_OCCLUSION:
+		hw = count_occlusion();
+		umd_logf("umd12 occlusion queries: %s", UMD_S(hw ? "counted (DXMT)" : "always visible (stand-in)"));
+		break;
+	case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
+	case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1:
+	case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS:
+		hw = FALSE;
+		break;
+	default:
+		return E_INVALIDARG;
 	}
-	return hw && type == D3D12DDI_QUERY_TYPE_TIMESTAMP;
+	if (hw)
+		return ID3D12Device_CreateQueryHeap(dev->inner, desc, &IID_ID3D12QueryHeap, (void **)&qh->inner);
+
+	umd12_lock(dev);
+	hr = dev->query_answers ? S_OK : create_answers(dev);
+	umd12_unlock(dev);
+	return hr;
 }
 
 static void APIENTRY begin_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEAP hqh, D3D12DDI_QUERY_TYPE type,
@@ -143,7 +167,8 @@ static void APIENTRY begin_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEAP 
 	UMD12_COMMAND_LIST *cl = cl_of(hcl);
 	UMD12_QUERY_HEAP *qh = hqh.pDrvPrivate;
 
-	if (is_occlusion(type) && cl && cl->inner && qh && qh->inner)
+	if (cl && cl->inner && qh && qh->inner &&
+	    (type == D3D12DDI_QUERY_TYPE_OCCLUSION || type == D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION))
 		ID3D12GraphicsCommandList_BeginQuery(cl->inner, qh->inner, (D3D12_QUERY_TYPE)type, index);
 }
 
@@ -153,14 +178,31 @@ static void APIENTRY end_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEAP hq
 	UMD12_QUERY_HEAP *qh = hqh.pDrvPrivate;
 	LARGE_INTEGER now;
 
-	if ((is_occlusion(type) || is_hw_timestamp(type)) && cl_of(hcl) && cl_of(hcl)->inner && qh && qh->inner) {
+	if (!qh || index >= qh->count)
+		return;
+	if (cl_of(hcl) && cl_of(hcl)->inner && qh->inner) {
 		ID3D12GraphicsCommandList_EndQuery(cl_of(hcl)->inner, qh->inner, (D3D12_QUERY_TYPE)type, index);
 		return;
 	}
-	if (!qh || !qh->stamps || index >= qh->count)
+	if (!qh->stamps)
 		return;
 	QueryPerformanceCounter(&now);
 	qh->stamps[index] = (UINT64)now.QuadPart;
+}
+
+// Both command-list DDIs reset the same inner object. A recording has a
+// single writer, so it can retain one successful query until destruction.
+static ID3D12GraphicsCommandList2 *immediate_list(UMD12_COMMAND_LIST *cl)
+{
+	ID3D12GraphicsCommandList2 *list;
+
+	if (cl->inner2)
+		return cl->inner2;
+	if (FAILED(ID3D12GraphicsCommandList_QueryInterface(cl->inner, &IID_ID3D12GraphicsCommandList2,
+							    (void **)&list)))
+		return NULL;
+	cl->inner2 = list;
+	return list;
 }
 
 // Timestamps: two 32-bit immediate writes per query, through DXMT's
@@ -168,33 +210,31 @@ static void APIENTRY end_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEAP hq
 static void resolve_stamps(UMD12_COMMAND_LIST *cl, UMD12_QUERY_HEAP *qh, UINT start, UINT count,
 			   UMD12_RESOURCE *dst, UINT64 offset)
 {
-	D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *params;
-	ID3D12GraphicsCommandList2 *cl2 = NULL;
+	D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[64];
+	ID3D12GraphicsCommandList2 *cl2 = immediate_list(cl);
 	D3D12_GPU_VIRTUAL_ADDRESS va;
-	UINT i;
 
-	if (start >= qh->count)
+	if (!cl2) {
+		umd_logf("umd12 FAIL ResolveQueryData: no WriteBufferImmediate for CPU timestamps");
 		return;
-	if (count > qh->count - start)
-		count = qh->count - start;
-	params = umd_alloc((SIZE_T)count * 2 * sizeof(*params));
-	if (!params)
-		return;
+	}
 	va = ID3D12Resource_GetGPUVirtualAddress(dst->inner) + offset;
-	for (i = 0; i < count; i++) {
-		UINT64 v = qh->stamps[start + i];
+	while (count) {
+		UINT i, n = count < ARRAYSIZE(params) / 2 ? count : ARRAYSIZE(params) / 2;
 
-		params[2 * i].Dest = va + (UINT64)i * 8;
-		params[2 * i].Value = (UINT)v;
-		params[2 * i + 1].Dest = va + (UINT64)i * 8 + 4;
-		params[2 * i + 1].Value = (UINT)(v >> 32);
+		for (i = 0; i < n; i++) {
+			UINT64 v = qh->stamps[start + i];
+
+			params[2 * i].Dest = va;
+			params[2 * i].Value = (UINT)v;
+			params[2 * i + 1].Dest = va + 4;
+			params[2 * i + 1].Value = (UINT)(v >> 32);
+			va += sizeof(UINT64);
+		}
+		ID3D12GraphicsCommandList2_WriteBufferImmediate(cl2, n * 2, params, NULL);
+		start += n;
+		count -= n;
 	}
-	if (SUCCEEDED(ID3D12GraphicsCommandList_QueryInterface(cl->inner, &IID_ID3D12GraphicsCommandList2,
-							       (void **)&cl2))) {
-		ID3D12GraphicsCommandList2_WriteBufferImmediate(cl2, count * 2, params, NULL);
-		ID3D12GraphicsCommandList2_Release(cl2);
-	}
-	umd_free(params);
 }
 
 static void APIENTRY resolve_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEAP hqh, D3D12DDI_QUERY_TYPE type,
@@ -204,23 +244,38 @@ static void APIENTRY resolve_query(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEA
 	UMD12_QUERY_HEAP *qh = hqh.pDrvPrivate;
 	UMD12_RESOURCE *dst = hdst.pDrvPrivate;
 	UINT region, bytes = element_bytes(type, &region);
-	UINT64 left = (UINT64)bytes * count;
+	UINT64 left;
 
-	if (!cl || !cl->inner || !dst || !dst->inner || !cl->dev->query_answers)
+	if (!cl || !cl->inner || !dst || !dst->inner || !qh || !count || start >= qh->count)
 		return;
+	if (count > qh->count - start)
+		count = qh->count - start;
 	if (!bytes) {
 		umd_logf("umd12 ResolveQueryData: query type %u not answered", (ULONG64)type);
 		return;
 	}
-	if ((is_occlusion(type) || is_hw_timestamp(type)) && qh && qh->inner) {
+	if (qh->inner) {
 		ID3D12GraphicsCommandList_ResolveQueryData(cl->inner, qh->inner, (D3D12_QUERY_TYPE)type, start, count,
 							   dst->inner, offset);
 		return;
 	}
-	if (type == D3D12DDI_QUERY_TYPE_TIMESTAMP && qh && qh->stamps) {
+	// Allocating a heap alone does not mean the application resolved
+	// a query. Record the first use of each substitute answer separately.
+	if (umd12_profile_on) {
+		static volatile LONG seen;
+		LONG bit = qh->stamps ? 1 : (2 << region);
+		const char *kind = qh->stamps ? "cpu_timestamp" :
+			region == REGION_OCCLUSION ? "occlusion" :
+			region == REGION_BINARY ? "binary_occlusion" : "zero_statistics";
+
+		if (!(seen & bit) && !(InterlockedOr(&seen, bit) & bit))
+			umd_logf("umd12 fallback ResolveQueryData %s", UMD_S(kind));
+	}
+	if (qh->stamps) {
 		resolve_stamps(cl, qh, start, count, dst, offset);
 		return;
 	}
+	left = (UINT64)bytes * count;
 	while (left) {
 		UINT64 chunk = left < REGION_BYTES ? left : REGION_BYTES;
 
@@ -236,21 +291,20 @@ static void APIENTRY write_buffer_immediate(D3D12DDI_HCOMMANDLIST hcl, UINT coun
 					    const D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_0032 *modes)
 {
 	UMD12_COMMAND_LIST *cl = cl_of(hcl);
-	ID3D12GraphicsCommandList2 *cl2 = NULL;
+	ID3D12GraphicsCommandList2 *cl2;
 
 	_Static_assert(sizeof(D3D12DDI_WRITEBUFFERIMMEDIATE_PARAMETER_0032) ==
 		       sizeof(D3D12_WRITEBUFFERIMMEDIATE_PARAMETER), "write-immediate layout");
 	if (!cl || !cl->inner || !params)
 		return;
-	if (FAILED(ID3D12GraphicsCommandList_QueryInterface(cl->inner, &IID_ID3D12GraphicsCommandList2,
-							     (void **)&cl2))) {
+	cl2 = immediate_list(cl);
+	if (!cl2) {
 		umd_logf("umd12 WriteBufferImmediate: inner list has no ID3D12GraphicsCommandList2");
 		return;
 	}
 	ID3D12GraphicsCommandList2_WriteBufferImmediate(cl2, count,
 							(const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *)params,
 							(const D3D12_WRITEBUFFERIMMEDIATE_MODE *)modes);
-	ID3D12GraphicsCommandList2_Release(cl2);
 }
 
 static void APIENTRY resolve_region(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hdst, UINT dst_sub,

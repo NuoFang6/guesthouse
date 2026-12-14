@@ -22,6 +22,7 @@
 // tritonTranslateUsage (tritonResource.c, MIT, Copyright Turing Software
 // LLC); the code is ours.
 
+#include <stddef.h>
 #include "umd_inner.h"
 
 #define BYTES_PER_PIXEL		4
@@ -170,6 +171,105 @@ static SIZE_T nv12_slice_bytes(const UMD_RESOURCE *r)
 	return (SIZE_T)nv12_pitch(r->width) * (r->height + nv12_uv_dim(r->height));
 }
 
+static void nv12_copy_rows(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch, UINT width, UINT rows)
+{
+	UINT row;
+
+	if (width == spitch && width == dpitch) {
+		umd_copy(dst, src, (SIZE_T)width * rows);
+		return;
+	}
+	for (row = 0; row < rows; row++)
+		umd_copy(dst + (SIZE_T)row * dpitch, src + (SIZE_T)row * spitch, width);
+}
+
+// DXMT reads back separate R8 and RG8 textures. Keep them only on staging
+// resources that receive GPU copies. A pending box describes where to put
+// the packed rows in the CPU slice once Map or another copy needs them.
+struct umd_nv12_readback {
+	ID3D11Resource *y, *uv;
+	D3D11_BOX pending[];
+};
+
+static void nv12_release_readback(struct umd_nv12_readback *rb)
+{
+	if (rb->uv)
+		ID3D11Resource_Release(rb->uv);
+	if (rb->y)
+		ID3D11Resource_Release(rb->y);
+	umd_free(rb);
+}
+
+// Called with the context lock held. The caller queues both planes before
+// either is mapped so a full array copy can complete in one submission.
+static HRESULT nv12_make_readback(UMD_DEVICE *dev, UMD_RESOURCE *r)
+{
+	struct umd_nv12_readback *rb;
+	D3D11_TEXTURE2D_DESC d = { r->width, r->height, 1, r->array_size, DXGI_FORMAT_R8_UNORM,
+				   { 1, 0 }, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
+	HRESULT hr;
+
+	if (r->readback)
+		return S_OK;
+	rb = umd_alloc(sizeof(*rb) + (SIZE_T)r->array_size * sizeof(*rb->pending));
+	if (!rb)
+		return E_OUTOFMEMORY;
+	umd_inner_clear_failures();
+	hr = umd_inner_checked(ID3D11Device1_CreateTexture2D(dev->inner, &d, NULL, (ID3D11Texture2D **)&rb->y),
+			       (void **)&rb->y);
+	if (SUCCEEDED(hr)) {
+		d.Width = nv12_uv_dim(r->width);
+		d.Height = nv12_uv_dim(r->height);
+		d.Format = DXGI_FORMAT_R8G8_UNORM;
+		umd_inner_clear_failures();
+		hr = umd_inner_checked(ID3D11Device1_CreateTexture2D(dev->inner, &d, NULL,
+							     (ID3D11Texture2D **)&rb->uv), (void **)&rb->uv);
+	}
+	if (FAILED(hr))
+		nv12_release_readback(rb);
+	else
+		r->readback = rb;
+	return hr;
+}
+
+static BOOL nv12_collect(UMD_DEVICE *dev, UMD_RESOURCE *r, UINT sub, UINT flags)
+{
+	struct umd_nv12_readback *rb = r->readback;
+	D3D11_MAPPED_SUBRESOURCE y, uv;
+	D3D11_BOX *box;
+	HRESULT hr;
+
+	if (!rb || !rb->pending[sub].right)
+		return TRUE;
+	box = &rb->pending[sub];
+	umd_lock(dev);
+	hr = ID3D11DeviceContext1_Map(dev->context_inner, rb->y, sub, D3D11_MAP_READ, flags, &y);
+	if (SUCCEEDED(hr)) {
+		hr = ID3D11DeviceContext1_Map(dev->context_inner, rb->uv, sub, D3D11_MAP_READ, flags, &uv);
+		if (SUCCEEDED(hr)) {
+			UINT pitch = nv12_pitch(r->width);
+			BYTE *out = (BYTE *)r->cpu + (SIZE_T)sub * nv12_slice_bytes(r);
+			UINT w = box->right - box->left, h = box->bottom - box->top;
+
+			nv12_copy_rows(out + (SIZE_T)box->top * pitch + box->left, pitch, y.pData, y.RowPitch, w, h);
+			nv12_copy_rows(out + (SIZE_T)(r->height + box->top / 2u) * pitch + box->left,
+				       pitch, uv.pData, uv.RowPitch, w, h / 2u);
+			ID3D11DeviceContext1_Unmap(dev->context_inner, rb->uv, sub);
+			box->right = 0;
+		}
+		ID3D11DeviceContext1_Unmap(dev->context_inner, rb->y, sub);
+	}
+	umd_unlock(dev);
+	if (FAILED(hr)) {
+		if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+			dev->core->pfnSetErrorCb(dev->core_layer, DXGI_DDI_ERR_WASSTILLDRAWING);
+		else
+			umd_error(dev, hr, "NV12 readback Map failed");
+		return FALSE;
+	}
+	return TRUE;
+}
+
 static void nv12_copy_init(UMD_RESOURCE *r, const D3D11_SUBRESOURCE_DATA *data)
 {
 	UINT spitch = nv12_pitch(r->width), uv_h = nv12_uv_dim(r->height), i, row;
@@ -184,6 +284,11 @@ static void nv12_copy_init(UMD_RESOURCE *r, const D3D11_SUBRESOURCE_DATA *data)
 
 		if (!src || !src_pitch)
 			continue;
+		// With no row padding, the Y and UV planes form one span.
+		if (src_pitch == spitch && spitch == r->width) {
+			umd_copy(dst, src, sbytes);
+			continue;
+		}
 		for (row = 0; row < r->height; row++)
 			umd_copy(dst + (SIZE_T)row * spitch, src + (SIZE_T)row * src_pitch, r->width);
 		for (row = 0; row < uv_h; row++)
@@ -525,8 +630,12 @@ static void APIENTRY destroy_resource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hre
 
 	if (r->inner_token || r->surface_token)
 		umd_blt_forget(dev, r->inner_token, r->surface_token);
-	if (r->inner || r->inner_uv || r->display) {
+	if (r->inner || r->inner_uv || r->display || r->readback) {
 		umd_lock(dev);
+		if (r->readback) {
+			nv12_release_readback(r->readback);
+			r->readback = NULL;
+		}
 		if (r->display) {
 			ID3D11Resource_Release(r->display);
 			r->display = NULL;
@@ -572,16 +681,27 @@ static void APIENTRY map(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub, 
 	HRESULT hr;
 
 	if (r->format == DXGI_FORMAT_NV12 && r->cpu) {
-		UINT pitch = nv12_pitch(r->width);
-		SIZE_T sbytes = nv12_slice_bytes(r);
-		UINT slice = sub < r->array_size ? sub : 0;
+		SIZE_T sbytes;
+		UINT pitch;
 
-		mapped->pData = (BYTE *)r->cpu + (SIZE_T)slice * sbytes;
+		if (sub >= r->array_size) {
+			umd_zero(mapped, sizeof(*mapped));
+			umd_error(dev, E_INVALIDARG, "NV12 Map: invalid slice");
+			return;
+		}
+		if (!nv12_collect(dev, r, sub, flags) || umd_inner_work_lost(dev)) {
+			umd_zero(mapped, sizeof(*mapped));
+			return;
+		}
+		pitch = nv12_pitch(r->width);
+		sbytes = nv12_slice_bytes(r);
+		mapped->pData = (BYTE *)r->cpu + (SIZE_T)sub * sbytes;
 		mapped->RowPitch = pitch;
 		mapped->DepthPitch = (UINT)sbytes;
 		return;
 	}
 	if (!r->inner) {
+		umd_zero(mapped, sizeof(*mapped));
 		umd_error(dev, E_INVALIDARG, "Map: no inner resource");
 		return;
 	}
@@ -593,18 +713,27 @@ static void APIENTRY map(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub, 
 		umd_lock(dev);
 		ID3D11DeviceContext1_Unmap(dev->context_inner, r->inner, sub);
 		umd_unlock(dev);
-		mapped->pData = NULL;
+		umd_zero(mapped, sizeof(*mapped));
 		return;
 	}
 	if (FAILED(hr)) {
-		if (hr != DXGI_ERROR_WAS_STILL_DRAWING)
+		umd_zero(mapped, sizeof(*mapped));
+		// A nonblocking Map that would wait uses a different HRESULT
+		// on the inner D3D11 API and the runtime's DDI.
+		if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+			hr = DXGI_DDI_ERR_WASSTILLDRAWING;
+		else
 			umd_log("Map failed", (ULONG)hr);
 		dev->core->pfnSetErrorCb(dev->core_layer, umd_runtime_error(hr));
 		return;
 	}
-	mapped->pData = m.pData;
-	mapped->RowPitch = m.RowPitch;
-	mapped->DepthPitch = m.DepthPitch;
+	// Publish the result after the work-loss check in one 16-byte copy on ARM64.
+	_Static_assert(sizeof(*mapped) == sizeof(m) &&
+		       offsetof(D3D10DDI_MAPPED_SUBRESOURCE, pData) == offsetof(D3D11_MAPPED_SUBRESOURCE, pData) &&
+		       offsetof(D3D10DDI_MAPPED_SUBRESOURCE, RowPitch) == offsetof(D3D11_MAPPED_SUBRESOURCE, RowPitch) &&
+		       offsetof(D3D10DDI_MAPPED_SUBRESOURCE, DepthPitch) == offsetof(D3D11_MAPPED_SUBRESOURCE, DepthPitch),
+		       "mapped subresource layout");
+	__builtin_memcpy(mapped, &m, sizeof(m));
 }
 
 static void APIENTRY unmap(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub)
@@ -612,6 +741,15 @@ static void APIENTRY unmap(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_RESOURCE *r = resource_of(hres);
 
+	// Our pinned DXMT (faa73e4, d3d11_context_imm.cpp) renames dynamic
+	// buffers at Map. Its Unmap acts only on staging resources and
+	// dynamic textures. Keep the CPU store barrier for mapped writes
+	// without taking both context locks on every buffer upload.
+	if (r->usage == D3D10_DDI_USAGE_DYNAMIC &&
+	    (r->type == D3D10DDIRESOURCE_BUFFER || r->type == D3D11DDIRESOURCE_BUFFEREX)) {
+		MemoryBarrier();
+		return;
+	}
 	if (r->format == DXGI_FORMAT_NV12 && r->cpu) {
 		if (r->inner && r->inner_uv) {
 			UINT pitch = nv12_pitch(r->width);
@@ -657,13 +795,36 @@ void umd_nv12_copy(UMD_DEVICE *dev, UMD_RESOURCE *dst, UMD_RESOURCE *src)
 {
 	UINT i, count;
 
-	if (!dst || !src)
+	if (!dst || !src || dst->format != DXGI_FORMAT_NV12 || src->format != DXGI_FORMAT_NV12 ||
+	    dst->width != src->width || dst->height != src->height || dst->array_size != src->array_size)
 		return;
+	count = src->array_size;
+	if (src->readback)
+		for (i = 0; i < count; i++)
+			if (!nv12_collect(dev, src, i, 0))
+				return;
+	if (!src->cpu && src->inner && src->inner_uv && dst->cpu && !dst->inner) {
+		HRESULT hr;
+
+		umd_lock(dev);
+		hr = nv12_make_readback(dev, dst);
+		if (SUCCEEDED(hr)) {
+			struct umd_nv12_readback *rb = dst->readback;
+
+			ID3D11DeviceContext1_CopyResource(dev->context_inner, rb->y, src->inner);
+			ID3D11DeviceContext1_CopyResource(dev->context_inner, rb->uv, src->inner_uv);
+			for (i = 0; i < count; i++)
+				rb->pending[i] = (D3D11_BOX){ 0, 0, 0, dst->width, dst->height, 1 };
+		}
+		umd_unlock(dev);
+		if (FAILED(hr))
+			umd_error(dev, hr, "NV12 readback allocation failed");
+		return;
+	}
 	if (src->cpu && dst->inner && dst->inner_uv) {
 		UINT pitch = nv12_pitch(src->width);
 		SIZE_T sbytes = nv12_slice_bytes(src);
 
-		count = min(dst->array_size, src->array_size);
 		umd_lock(dev);
 		for (i = 0; i < count; i++)
 			nv12_upload_slice(dev, dst, i * dst->mip_levels, NULL,
@@ -679,10 +840,9 @@ void umd_nv12_copy(UMD_DEVICE *dev, UMD_RESOURCE *dst, UMD_RESOURCE *src)
 		return;
 	}
 	if (src->cpu && dst->cpu) {
-		SIZE_T sa = nv12_slice_bytes(src) * src->array_size;
-		SIZE_T da = nv12_slice_bytes(dst) * dst->array_size;
-
-		umd_copy(dst->cpu, src->cpu, min(sa, da));
+		if (dst->readback)
+			umd_zero(dst->readback->pending, (SIZE_T)count * sizeof(D3D11_BOX));
+		umd_copy(dst->cpu, src->cpu, nv12_slice_bytes(src) * count);
 	}
 }
 
@@ -690,63 +850,97 @@ void umd_nv12_copy_region(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT dst_sub, UINT
 			  UMD_RESOURCE *src, UINT src_sub, const D3D10_DDI_BOX *box, UINT flags)
 {
 	D3D11_BOX ybox, uvbox;
+	UINT l, t, r, b, w, h, ul, ut, uw, uh;
 
-	if (!dst || !src)
+	// NV12 has one mip level. Each subresource selects a whole Y/UV pair.
+	if (!dst || !src || dst->format != DXGI_FORMAT_NV12 || src->format != DXGI_FORMAT_NV12 ||
+	    src_sub >= src->array_size || dst_sub >= dst->array_size ||
+	    (box && (box->front != 0 || box->back != 1)))
 		return;
-	if (src->cpu && dst->inner && dst->inner_uv) {
-		UINT spitch = nv12_pitch(src->width);
-		SIZE_T sbytes = nv12_slice_bytes(src);
-		UINT slice = src_sub < src->array_size ? src_sub : 0;
-		const BYTE *src_slice = (const BYTE *)src->cpu + (SIZE_T)slice * sbytes;
-		UINT l = box ? box->left : 0, t = box ? box->top : 0;
-		UINT r = box ? (UINT)box->right : src->width, b = box ? (UINT)box->bottom : src->height;
-		UINT w, h, ul, ut, uw, uh;
+	l = box ? box->left : 0;
+	t = box ? box->top : 0;
+	r = box ? (UINT)box->right : src->width;
+	b = box ? (UINT)box->bottom : src->height;
+	if (r <= l || b <= t || r > src->width || b > src->height)
+		return;
+	w = r - l;
+	h = b - t;
+	if (x >= dst->width || y >= dst->height || w > dst->width - x || h > dst->height - y)
+		return;
+	ul = l / 2u;
+	ut = t / 2u;
+	uw = (r + 1u) / 2u - ul;
+	uh = (b + 1u) / 2u - ut;
+	if (uw > nv12_uv_dim(dst->width) - x / 2u || uh > nv12_uv_dim(dst->height) - y / 2u)
+		return;
+	if (!src->cpu && (!src->inner || !src->inner_uv))
+		return;
+	if (!dst->inner ? !dst->cpu : !dst->inner_uv)
+		return;
+	if (!src->cpu && !dst->inner && ((l | t | r | b | x | y) & 1u))
+		return;
+	if (src->readback && !nv12_collect(dev, src, src_sub, 0))
+		return;
+	if (dst->readback) {
+		D3D11_BOX *old = &dst->readback->pending[dst_sub];
 
-		if (r <= l || b <= t)
+		// If the new rectangle covers every pending pixel, no wait is needed.
+		if (old->right && x <= old->left && y <= old->top && x + w >= old->right && y + h >= old->bottom)
+			old->right = 0;
+		else if (!nv12_collect(dev, dst, dst_sub, 0))
 			return;
-		w = r - l;
-		h = b - t;
-		ybox.left = x;
-		ybox.top = y;
-		ybox.front = 0;
-		ybox.right = x + w;
-		ybox.bottom = y + h;
-		ybox.back = 1;
-		ul = l / 2u;
-		ut = t / 2u;
-		uw = (r + 1u) / 2u - ul;
-		uh = (b + 1u) / 2u - ut;
-		uvbox.left = x / 2u;
-		uvbox.top = y / 2u;
-		uvbox.front = 0;
-		uvbox.right = x / 2u + uw;
-		uvbox.bottom = y / 2u + uh;
-		uvbox.back = 1;
+	}
+	if (src->cpu) {
+		UINT spitch = nv12_pitch(src->width);
+		const BYTE *src_slice, *ysrc, *uvsrc;
+
+		src_slice = (const BYTE *)src->cpu + (SIZE_T)src_sub * nv12_slice_bytes(src);
+		ysrc = src_slice + (SIZE_T)t * spitch + l;
+		uvsrc = src_slice + (SIZE_T)(src->height + ut) * spitch + ul * 2u;
+		// Staging textures have no inner planes. Each UV texel holds two bytes.
+		if (!dst->inner) {
+			UINT dpitch = nv12_pitch(dst->width);
+			BYTE *out = (BYTE *)dst->cpu + (SIZE_T)dst_sub * nv12_slice_bytes(dst);
+
+			if (w == spitch && w == dpitch && h == src->height && h == dst->height) {
+				umd_copy(out, src_slice, nv12_slice_bytes(src));
+				return;
+			}
+			nv12_copy_rows(out + (SIZE_T)y * dpitch + x, dpitch, ysrc, spitch, w, h);
+			nv12_copy_rows(out + (SIZE_T)(dst->height + y / 2u) * dpitch + x / 2u * 2u,
+				       dpitch, uvsrc, spitch, uw * 2u, uh);
+			return;
+		}
+		ybox = (D3D11_BOX){ x, y, 0, x + w, y + h, 1 };
+		uvbox = (D3D11_BOX){ x / 2u, y / 2u, 0, x / 2u + uw, y / 2u + uh, 1 };
 		umd_lock(dev);
 		ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, dst->inner, dst_sub, &ybox,
-							src_slice + (SIZE_T)t * spitch + l, spitch, 0, flags);
-		ID3D11DeviceContext1_UpdateSubresource1(
-			dev->context_inner, dst->inner_uv, dst_sub, &uvbox,
-			src_slice + (SIZE_T)spitch * src->height + (SIZE_T)ut * spitch + (SIZE_T)ul * 2u,
-			spitch, 0, flags);
+							ysrc, spitch, 0, flags);
+		ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, dst->inner_uv, dst_sub, &uvbox,
+							uvsrc, spitch, 0, flags);
 		umd_unlock(dev);
 		return;
 	}
-	if (!src->inner || !src->inner_uv || !dst->inner || !dst->inner_uv)
+	ybox = (D3D11_BOX){ l, t, 0, r, b, 1 };
+	uvbox = (D3D11_BOX){ ul, ut, 0, ul + uw, ut + uh, 1 };
+	if (!dst->inner) {
+		HRESULT hr;
+
+		umd_lock(dev);
+		hr = nv12_make_readback(dev, dst);
+		if (SUCCEEDED(hr)) {
+			struct umd_nv12_readback *rb = dst->readback;
+
+			ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner, rb->y, dst_sub, 0, 0, 0,
+								    src->inner, src_sub, &ybox, flags);
+			ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner, rb->uv, dst_sub, 0, 0, 0,
+								    src->inner_uv, src_sub, &uvbox, flags);
+			rb->pending[dst_sub] = (D3D11_BOX){ x, y, 0, x + w, y + h, 1 };
+		}
+		umd_unlock(dev);
+		if (FAILED(hr))
+			umd_error(dev, hr, "NV12 region readback allocation failed");
 		return;
-	if (box) {
-		ybox.left = box->left;
-		ybox.top = box->top;
-		ybox.front = box->front;
-		ybox.right = box->right;
-		ybox.bottom = box->bottom;
-		ybox.back = box->back;
-		uvbox.left = box->left / 2u;
-		uvbox.top = box->top / 2u;
-		uvbox.front = 0;
-		uvbox.right = (box->right + 1u) / 2u;
-		uvbox.bottom = (box->bottom + 1u) / 2u;
-		uvbox.back = 1;
 	}
 	umd_lock(dev);
 	ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner, dst->inner, dst_sub, x, y, 0,
@@ -757,22 +951,48 @@ void umd_nv12_copy_region(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT dst_sub, UINT
 	umd_unlock(dev);
 }
 
+// Select wrappers once per device to keep the ordinary Map and Unmap
+// paths, including the fast dynamic-buffer Unmap, free of profiling work.
+static void APIENTRY profile_map(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub, D3D10_DDI_MAP type,
+				 UINT flags, D3D10DDI_MAPPED_SUBRESOURCE *mapped)
+{
+	InterlockedIncrement(&umd_device(h)->stats.maps);
+	map(h, hres, sub, type, flags, mapped);
+}
+
+static void APIENTRY profile_unmap(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub)
+{
+	InterlockedIncrement(&umd_device(h)->stats.unmaps);
+	unmap(h, hres, sub);
+}
+
+static void fill_maps(D3DWDDM2_0DDI_DEVICEFUNCS *f, PFND3D10DDI_RESOURCEMAP map_fn,
+		      PFND3D10DDI_RESOURCEUNMAP unmap_fn)
+{
+	f->pfnResourceMap = map_fn;
+	f->pfnStagingResourceMap = map_fn;
+	f->pfnDynamicResourceMapDiscard = map_fn;
+	f->pfnDynamicIABufferMapDiscard = map_fn;
+	f->pfnDynamicIABufferMapNoOverwrite = map_fn;
+	f->pfnDynamicConstantBufferMapDiscard = map_fn;
+	f->pfnDynamicConstantBufferMapNoOverwrite = map_fn;
+	f->pfnResourceUnmap = unmap_fn;
+	f->pfnStagingResourceUnmap = unmap_fn;
+	f->pfnDynamicResourceUnmap = unmap_fn;
+	f->pfnDynamicIABufferUnmap = unmap_fn;
+	f->pfnDynamicConstantBufferUnmap = unmap_fn;
+}
+
+void umd11_profile_maps(D3DWDDM2_0DDI_DEVICEFUNCS *f)
+{
+	fill_maps(f, profile_map, profile_unmap);
+}
+
 void umd_fill_resources(D3DWDDM2_0DDI_DEVICEFUNCS *f)
 {
 	f->pfnCreateResource = create_resource;
 	f->pfnOpenResource = open_resource;
 	f->pfnDestroyResource = destroy_resource;
-	f->pfnResourceMap = map;
-	f->pfnStagingResourceMap = map;
-	f->pfnDynamicResourceMapDiscard = map;
-	f->pfnDynamicIABufferMapDiscard = map;
-	f->pfnDynamicIABufferMapNoOverwrite = map;
-	f->pfnDynamicConstantBufferMapDiscard = map;
-	f->pfnDynamicConstantBufferMapNoOverwrite = map;
-	f->pfnResourceUnmap = unmap;
-	f->pfnStagingResourceUnmap = unmap;
-	f->pfnDynamicResourceUnmap = unmap;
-	f->pfnDynamicIABufferUnmap = unmap;
-	f->pfnDynamicConstantBufferUnmap = unmap;
+	fill_maps(f, map, unmap);
 	f->pfnResourceIsStagingBusy = is_staging_busy;
 }

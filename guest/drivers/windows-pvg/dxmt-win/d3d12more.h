@@ -20,9 +20,16 @@ int upload(struct ctx *c, const void *data, UINT bytes, ID3D12Resource **out);
 
 int test_queries(struct ctx *c);
 int test_immediate(struct ctx *c);
+int test_queue_overflow(struct ctx *c);
 int test_resolve(struct ctx *c);
 int test_queues(struct ctx *c);
+int test_copy_tiles(struct ctx *c);
+int test_tile_texture(struct ctx *c, BOOL columns);
+int test_tile_remap(struct ctx *c);
+int test_footprints(struct ctx *c);
 int test_occlusion(struct ctx *c);
+int test_multipass(struct ctx *c);
+int test_visibility(struct ctx *c);
 int test_pipeline_library(struct ctx *c);
 int test_layered(struct ctx *c);
 int test_draws(struct ctx *c, const char *name);
@@ -41,6 +48,7 @@ int test_tessellation(struct ctx *c, const char *name);
 HRESULT more_serialize_rs(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc, ID3DBlob **blob, ID3DBlob **err);
 int more_root_sig_ia(struct ctx *c, ID3D12RootSignature **out);
 HRESULT more_create_factory(REFIID riid, void **out);
+unsigned long long more_ns(LARGE_INTEGER start, LARGE_INTEGER end, LARGE_INTEGER hz);
 int test_present(struct ctx *c, const char *mode, const char *name);
 int test_fences(struct ctx *c, const char *mode, const char *name);
 

@@ -118,6 +118,7 @@ bool wm_kosm_has_timestamps(void);
 uint64_t wm_kosm_timestamp_frequency(void);
 bool wm_kosm_clock_calibration(uint64_t *gpu_ts, uint64_t *cpu_qpc);
 
+void wm_kosm_ids_init(uint32_t value_slots);
 uint32_t wm_kosm_alloc_id(bool need_value_slot);
 void wm_kosm_free_id(uint32_t id);
 uint32_t wm_kosm_next_serial(void);

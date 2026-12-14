@@ -16,11 +16,12 @@
 //                the 32768 one visibility buffer holds: 4096
 // The counts are exact: no multisampling, rectangle edges on pixel edges.
 // They are checked under RUXNUMD_OCCLUSION=real (or =raw), the counting
-// path, parked; by default the driver answers every query visible, and the
+// path. By default the driver answers every query visible, and the
 // test checks that: every count non-zero, every binary answer 1.
 
 #include "d3d12more.h"
 #include "sm6/sm6_shaders.h"
+#include <stddef.h>
 
 #define SIZE 64
 
@@ -190,4 +191,194 @@ int test_occlusion(struct ctx *c)
 	       (unsigned long long)got[0], (unsigned long long)got[1], (unsigned long long)got[2],
 	       (unsigned long long)got[3], (unsigned long long)got[4], (unsigned long long)got[5]);
 	return wrong != 0 || got[4] < 2048 || got[5] != 4096;
+}
+
+// Each signed width is a separate render pass. Negative strips lie behind
+// the cleared depth. Unequal widths distinguish a first-pass result from
+// an overwrite even when both passes draw visible geometry.
+static const int strips[][3] = {
+	{ 16, 32 }, { 32, 16 }, { 16, -32 }, { -16, 32 }, { -16, -32 }, { 8, 16, 32 }
+};
+enum { CASES = ARRAYSIZE(strips), QUERIES = CASES * 2 };
+static const UINT64 markers[2] = { 0x13572468abcdef01ull, 0xfedcba9876543210ull };
+
+struct multipass_record {
+	UINT64 left, result, right, split[2];
+};
+
+struct multipass_readback {
+	UINT pixels[QUERIES][SIZE * SIZE];
+	struct multipass_record records[QUERIES];
+};
+
+static int check_multipass(const struct multipass_readback *rb, BOOL real)
+{
+	// Each bit covers eight consecutive columns of the 64-pixel image.
+	static const UINT masks[CASES] = { 0x3f, 0x3f, 0x03, 0x3c, 0, 0x7f };
+	static const UINT counts[][CASES] = {
+		{ 3072, 3072, 1024, 2048, 0, 3584 },
+		{ 2048, 1024, 0, 2048, 0, 2048 },
+		{ 1024, 2048, 1024, 0, 0, 512 }
+	};
+	static const char *names[] = { "ADD", "LAST", "FIRST" };
+	const UINT64 guard = 0xa5a5a5a5a5a5a5a5ull;
+	UINT pixels = 0, guards = 0, splits = 0, i, j;
+
+	for (i = 0; i < QUERIES; i++) {
+		const struct multipass_record *record = &rb->records[i];
+		for (j = 0; j < SIZE * SIZE; j++) {
+			UINT mask = 1u << ((j % SIZE) / 8);
+			pixels += rb->pixels[i][j] != ((masks[i / 2] & mask) ? 0xffffffffu : 0xff000000u);
+		}
+		guards += record->left != guard;
+		guards += record->right != guard;
+		splits += record->split[0] != markers[0];
+		splits += record->split[1] != (i / 2 == CASES - 1 ? markers[1] : guard);
+	}
+	printf("multipass v=1 mode=%s cases=%u pixels=%u pixel_errors=%u guard_errors=%u split_errors=%u\n",
+	       real ? "real" : "raw", (UINT)CASES, (UINT)(QUERIES * SIZE * SIZE), pixels, guards, splits);
+	for (i = 0; i < CASES; i++)
+		printf("multipass case=%u count=%llu binary=%llu\n", i + 1,
+		       (unsigned long long)rb->records[2 * i].result, (unsigned long long)rb->records[2 * i + 1].result);
+	if (pixels || guards || splits)
+		return 1;
+	for (j = 0; j < ARRAYSIZE(counts); j++) {
+		for (i = 0; i < CASES; i++)
+			if (rb->records[2 * i].result != counts[j][i] ||
+			    rb->records[2 * i + 1].result != (counts[j][i] != 0))
+				break;
+		if (i == CASES) {
+			// Raw classifies the device. Real must add every pass.
+			if (real && j != 0)
+				return 1;
+			printf("multipass result=%s\n", names[j]);
+			return 0;
+		}
+	}
+	return 1;
+}
+
+struct multipass_scene {
+	ID3D12DescriptorHeap *rtv_heap, *dsv_heap;
+	ID3D12Resource *rt, *ds, *rb, *source;
+	ID3D12QueryHeap *queries;
+	ID3D12RootSignature *rs;
+	ID3D12PipelineState *pso;
+	ID3D12CommandAllocator *alloc;
+	ID3D12GraphicsCommandList *cl;
+};
+
+static int run_multipass(struct ctx *c, struct multipass_scene *s, BOOL real)
+{
+	D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0, 0 };
+	D3D12_QUERY_HEAP_DESC qd = { D3D12_QUERY_HEAP_TYPE_OCCLUSION, QUERIES, 0 };
+	D3D12_VIEWPORT vp = { 0, 0, SIZE, SIZE, 0, 1 };
+	D3D12_RECT sc = { 0, 0, SIZE, SIZE };
+	const float black[4] = { 0, 0, 0, 1 };
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv, dsv;
+	D3D12_TEXTURE_COPY_LOCATION src = { 0 }, dst = { 0 };
+	D3D12_RANGE empty = { 0, 0 };
+	ID3D12GraphicsCommandList *cl;
+	UINT i, j;
+	void *p;
+	int result;
+
+	CHECK("RTV heap", ID3D12Device_CreateDescriptorHeap(c->dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&s->rtv_heap));
+	hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+	CHECK("DSV heap", ID3D12Device_CreateDescriptorHeap(c->dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&s->dsv_heap));
+	CHECK("query heap", ID3D12Device_CreateQueryHeap(c->dev, &qd, &IID_ID3D12QueryHeap, (void **)&s->queries));
+	if (target(c, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+		   D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, &s->rt) ||
+	    target(c, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+		   NULL, &s->ds) ||
+	    util_buffer(c, &util_readback_heap, sizeof(struct multipass_readback), D3D12_RESOURCE_FLAG_NONE,
+			D3D12_RESOURCE_STATE_COPY_DEST, &s->rb) ||
+	    upload(c, markers, sizeof(markers), &s->source) || make_pipeline(c, &s->rs, &s->pso) ||
+	    util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &s->alloc, &s->cl))
+		return 1;
+	CHECK("seed", ID3D12Resource_Map(s->rb, 0, &empty, &p));
+	memset(p, 0xa5, sizeof(struct multipass_readback));
+	ID3D12Resource_Unmap(s->rb, 0, NULL);
+	rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(s->rtv_heap);
+	dsv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(s->dsv_heap);
+	ID3D12Device_CreateRenderTargetView(c->dev, s->rt, NULL, rtv);
+	ID3D12Device_CreateDepthStencilView(c->dev, s->ds, NULL, dsv);
+	src.pResource = s->rt;
+	src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	dst.pResource = s->rb;
+	dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	dst.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){ DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, SIZE, 1, SIZE * 4 };
+	cl = s->cl;
+	ID3D12GraphicsCommandList_SetPipelineState(cl, s->pso);
+	ID3D12GraphicsCommandList_SetGraphicsRootSignature(cl, s->rs);
+	ID3D12GraphicsCommandList_RSSetViewports(cl, 1, &vp);
+	ID3D12GraphicsCommandList_RSSetScissorRects(cl, 1, &sc);
+	ID3D12GraphicsCommandList_IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+	for (i = 0; i < QUERIES; i++) {
+		D3D12_QUERY_TYPE type = i & 1 ? D3D12_QUERY_TYPE_BINARY_OCCLUSION : D3D12_QUERY_TYPE_OCCLUSION;
+		UINT64 base = offsetof(struct multipass_readback, records) + i * sizeof(struct multipass_record);
+		float x = -1;
+
+		if (i)
+			util_transition(cl, s->rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		ID3D12GraphicsCommandList_OMSetRenderTargets(cl, 1, &rtv, FALSE, &dsv);
+		ID3D12GraphicsCommandList_ClearRenderTargetView(cl, rtv, black, 0, NULL);
+		ID3D12GraphicsCommandList_ClearDepthStencilView(cl, dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0, 0, NULL);
+		ID3D12GraphicsCommandList_BeginQuery(cl, s->queries, type, i);
+		for (j = 0; j < ARRAYSIZE(strips[0]) && strips[i / 2][j]; j++) {
+			int width = strips[i / 2][j];
+			struct rect r = { x, -1, x + abs(width) * (2.0f / SIZE), 1, width > 0 ? 0.25f : 0.75f };
+
+			if (j) {
+				UINT64 offset = (j - 1) * sizeof(UINT64);
+				// The intervening blit ends the render pass and leaves a marker.
+				ID3D12GraphicsCommandList_CopyBufferRegion(cl, s->rb,
+					base + offsetof(struct multipass_record, split) + offset, s->source, offset, sizeof(UINT64));
+			}
+			draw(cl, &r);
+			x = r.x1;
+		}
+		ID3D12GraphicsCommandList_EndQuery(cl, s->queries, type, i);
+		ID3D12GraphicsCommandList_ResolveQueryData(cl, s->queries, type, i, 1, s->rb,
+							 base + offsetof(struct multipass_record, result));
+		util_transition(cl, s->rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		dst.PlacedFootprint.Offset = i * SIZE * SIZE * sizeof(UINT);
+		ID3D12GraphicsCommandList_CopyTextureRegion(cl, &dst, 0, 0, 0, &src, NULL);
+	}
+	if (util_run(c, cl))
+		return 1;
+	CHECK("multipass device", ID3D12Device_GetDeviceRemovedReason(c->dev));
+	CHECK("map", ID3D12Resource_Map(s->rb, 0, NULL, &p));
+	result = check_multipass(p, real);
+	ID3D12Resource_Unmap(s->rb, 0, &empty);
+	return result;
+}
+
+int test_multipass(struct ctx *c)
+{
+	struct multipass_scene s = { 0 };
+	char value[16];
+	DWORD n = GetEnvironmentVariableA("RUXNUMD_OCCLUSION", value, sizeof(value));
+	BOOL real = n == 4 && !lstrcmpiA(value, "real");
+	int failed;
+
+	if (!real && (n != 3 || lstrcmpiA(value, "raw"))) {
+		printf("multipass requires RUXNUMD_OCCLUSION=raw or real\n");
+		return 1;
+	}
+	failed = run_multipass(c, &s, real);
+	if (s.cl) ID3D12GraphicsCommandList_Release(s.cl);
+	if (s.alloc) ID3D12CommandAllocator_Release(s.alloc);
+	if (s.pso) ID3D12PipelineState_Release(s.pso);
+	if (s.rs) ID3D12RootSignature_Release(s.rs);
+	if (s.queries) ID3D12QueryHeap_Release(s.queries);
+	if (s.source) ID3D12Resource_Release(s.source);
+	if (s.rt) ID3D12Resource_Release(s.rt);
+	if (s.ds) ID3D12Resource_Release(s.ds);
+	if (s.rb) ID3D12Resource_Release(s.rb);
+	if (s.rtv_heap) ID3D12DescriptorHeap_Release(s.rtv_heap);
+	if (s.dsv_heap) ID3D12DescriptorHeap_Release(s.dsv_heap);
+	if (failed)
+		printf("multipass result=FAIL\n");
+	return failed;
 }

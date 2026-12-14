@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: MIT
 //
-// Tiled (reserved) resources, tier 2, as a stand-in: Metal over the wire
-// has no sparse textures we can use, so a reserved resource is made fully
-// committed, every tile backed by memory from the start. Tile mappings then
-// change nothing and are only counted in the log; GetMipPacking answers
-// from the standard tile shapes so the runtime's GetResourceTiling sums are
-// right. What an application cannot tell apart: a tile it never mapped
-// reads as whatever was last written there rather than zero, and
-// CheckAccessFullyMapped is always true. What it can: memory use is the
-// whole resource's, however little is mapped.
+// Reserved resources still have committed backing. The optional mapping
+// path in umd12_remap.c handles a limited set of NULL transitions.
+// All other mappings retain the committed fallback. GetMipPacking uses
+// the standard tile shapes for the runtime's GetResourceTiling sums.
 
 #include "umd12.h"
 
@@ -60,6 +55,43 @@ static void tile_shape(UINT bytes, UINT *w, UINT *h)
 	}
 }
 
+// CopyTiles uses a linear 64 KiB footprint per tile in the buffer. Use
+// the same shape as GetMipPacking. Only single-plane colour formats with
+// known element sizes can use this path.
+BOOL umd12_tile_footprint(DXGI_FORMAT format, UINT w, UINT h,
+			  D3D12DDIARG_PHYSICAL_SUBRESOURCE_PITCHED_LAYOUT *layout)
+{
+	UINT block, bytes = umd12_element_bytes(format, &block);
+	UINT tw, th;
+
+	switch (format) {
+	case DXGI_FORMAT_R8_UNORM:
+	case DXGI_FORMAT_R8G8_UNORM:
+	case DXGI_FORMAT_R8G8B8A8_UNORM:
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8A8_UNORM:
+	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+	case DXGI_FORMAT_R16G16B16A16_FLOAT:
+	case DXGI_FORMAT_R32G32B32A32_FLOAT:
+		break;
+	default:
+		// BC1 through BC7. Both sides must end on block boundaries
+		// even when the last tile of the mip is only partly filled.
+		if (block != 4 || w % block || h % block)
+			return FALSE;
+	}
+	tile_shape(bytes, &tw, &th);
+	if (w < tw * block || h < th * block)
+		return FALSE; // Packed mip tail.
+	layout->Format = format;
+	layout->PhysicalWidth = tw * block;
+	layout->PhysicalHeight = th * block;
+	layout->PhysicalDepth = 1;
+	layout->Pitch = tw * bytes;
+	layout->SlicePitch = TILE_BYTES;
+	return TRUE;
+}
+
 // Mips smaller than a tile in either direction are packed together at the
 // end (3D textures are taken by their width and height only).
 static void APIENTRY get_mip_packing12(D3D12DDI_HDEVICE h, D3D12DDI_HRESOURCE hres,
@@ -108,8 +140,10 @@ HRESULT umd12_create_reserved(UMD12_DEVICE *dev, UMD12_RESOURCE *r,
 	hr = ID3D12Device_CreateCommittedResource(dev->inner, &hp, D3D12_HEAP_FLAG_NONE, &r->desc,
 						  umd12_res_states(res_args->InitialResourceState),
 						  NULL, &IID_ID3D12Resource, (void **)&r->inner);
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
 		r->owns_inner = TRUE;
+		umd12_tiles_init(r);
+	}
 	umd_logf("umd12 reserved resource %ux%ux%u format %u made committed (stand-in) hr=%x",
 		 (ULONG64)r->desc.Width, (ULONG64)r->desc.Height, (ULONG64)r->desc.DepthOrArraySize,
 		 (ULONG64)r->desc.Format, (ULONG64)(ULONG)hr);
@@ -127,18 +161,32 @@ static void APIENTRY update_tile_mappings12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDI_
 					    const UINT *heap_offsets, const UINT *tile_counts,
 					    D3D12DDI_TILE_MAPPING_FLAGS flags)
 {
-	UNREFERENCED_PARAMETER(hq);
-	UNREFERENCED_PARAMETER(hres);
-	UNREFERENCED_PARAMETER(starts);
-	UNREFERENCED_PARAMETER(sizes);
-	UNREFERENCED_PARAMETER(heap);
-	UNREFERENCED_PARAMETER(range_flags);
-	UNREFERENCED_PARAMETER(heap_offsets);
-	UNREFERENCED_PARAMETER(tile_counts);
-	UNREFERENCED_PARAMETER(flags);
-	if (InterlockedIncrement(&mappings_logged) <= 16)
+	UMD12_RESOURCE *r = hres.pDrvPrivate;
+
+	if (r && r->tiles && hq.pDrvPrivate &&
+	    umd12_tiles_update(hq.pDrvPrivate, r, regions, starts, sizes, heap.pDrvPrivate,
+				ranges, range_flags, heap_offsets, tile_counts, flags))
+		return;
+	if (umd_log_on() && InterlockedIncrement(&mappings_logged) <= 16) {
+		UINT i, mask = 0;
+
+		// Record requested range kinds even when emulation is off.
+		// A zero flag is the ordinary sequential heap mapping.
+		for (i = 0; i < ranges; i++) {
+			UINT kind = range_flags ? range_flags[i] : D3D12DDI_TILE_RANGE_FLAG_NONE;
+
+			switch (kind) {
+			case D3D12DDI_TILE_RANGE_FLAG_NONE: mask |= 1; break;
+			case D3D12DDI_TILE_RANGE_FLAG_NULL: mask |= 2; break;
+			case D3D12DDI_TILE_RANGE_FLAG_SKIP: mask |= 4; break;
+			case D3D12DDI_TILE_RANGE_FLAG_REUSE_SINGLE_TILE: mask |= 8; break;
+			default: mask |= 16; break;
+			}
+		}
+		umd_logf("umd12 tile request range mask %u", (ULONG64)mask);
 		umd_logf("umd12 UpdateTileMappings regions %u ranges %u (all committed, nothing to do)",
 			 (ULONG64)regions, (ULONG64)ranges);
+	}
 }
 
 static void APIENTRY copy_tile_mappings12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDI_HRESOURCE dst,
@@ -148,14 +196,13 @@ static void APIENTRY copy_tile_mappings12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDI_HR
 					  const D3D12DDI_TILE_REGION_SIZE *size,
 					  D3D12DDI_TILE_MAPPING_FLAGS flags)
 {
-	UNREFERENCED_PARAMETER(hq);
-	UNREFERENCED_PARAMETER(dst);
+	umd12_tiles_invalidate(hq.pDrvPrivate, dst.pDrvPrivate);
+	umd12_tiles_invalidate(hq.pDrvPrivate, src.pDrvPrivate);
 	UNREFERENCED_PARAMETER(dst_start);
-	UNREFERENCED_PARAMETER(src);
 	UNREFERENCED_PARAMETER(src_start);
 	UNREFERENCED_PARAMETER(size);
 	UNREFERENCED_PARAMETER(flags);
-	if (InterlockedIncrement(&mappings_logged) <= 16)
+	if (umd_log_on() && InterlockedIncrement(&mappings_logged) <= 16)
 		umd_logf("umd12 CopyTileMappings (all committed, nothing to do)");
 }
 
