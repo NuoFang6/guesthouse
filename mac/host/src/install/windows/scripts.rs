@@ -139,8 +139,6 @@ pub(super) fn first_logon_command() -> String {
 const DISPLAY_STAYS_ON: &str = "\
 powercfg /change monitor-timeout-ac 0
 powercfg /change monitor-timeout-dc 0
-# The answer file signs in by itself for its first 3 logons only; without the count it keeps doing so.
-Remove-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name AutoLogonCount -ErrorAction SilentlyContinue
 # Fast startup resumes the last session at the next start, and the start-time task then does not run.
 Set-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power' -Name HiberbootEnabled -Value 0 -Type DWord";
 
@@ -159,6 +157,18 @@ pub fn first_logon_script() -> String {
 }
 
 pub fn first_logon_script_with(access: crate::install::remote_access::RemoteAccess) -> String {
+    logon_script(access, false)
+}
+
+pub(crate) fn logon_script(access: crate::install::remote_access::RemoteAccess, express: bool) -> String {
+    let sign_in = if express {
+        ""
+    } else {
+        "\
+# The answer file signs in by itself for its first 3 logons only; without the count it keeps doing so.
+Remove-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name AutoLogonCount -ErrorAction SilentlyContinue
+"
+    };
     let remote = crate::install::remote_access::windows_script(access);
     let remote_block = if remote.is_empty() { String::new() } else { format!("\n{remote}") };
     format!(
@@ -166,9 +176,12 @@ pub fn first_logon_script_with(access: crate::install::remote_access::RemoteAcce
 $d = [string](Get-Volume -FileSystemLabel {label}).DriveLetter
 if (-not $d) {{ Say '' '{failed} 0xstick'; exit 1 }}
 Say $d '{installed}'
-{display_stays_on}{remote_block}
+{sign_in}{display_stays_on}{remote_block}
 # The start-time task, which later puts newer drivers in from a stick the Mac attaches.
 & powershell -NoProfile -ExecutionPolicy Bypass -File ("{{0}}:\{start_task}" -f $d) -Register
+# Check registration in the elevated session. A failed registration can still print a task version.
+$task = Get-ScheduledTask -TaskName GuesthouseStart -ErrorAction SilentlyContinue
+if ($task -and $task.State -ne 'Disabled') {{ Say $d 'guesthouse: update task ready' }}
 # The driver's setup: it trusts a test-signed package's certificate and turns test signing on by
 # itself, and says the driver's own failure code on the serial port.
 $code = (Start-Process -FilePath ("{{0}}:\{setup}" -f $d) -ArgumentList '--silent' -Wait -PassThru).ExitCode
@@ -259,6 +272,9 @@ try {{
 }}
 {version_function}$version = Get-GuesthouseDriverVersion
 if ($version) {{ Say $d ('{version_line} ' + $version) }}
+if (Get-CimInstance Win32_NetworkAdapter -Filter "ServiceName='netkvm' AND ConfigManagerErrorCode=0" -ErrorAction SilentlyContinue) {{
+  Say $d 'guesthouse: network ready'
+}}
 Say $d '{first_start}' -Required
 Remove-ItemProperty -Path '{run_key}' -Name GuesthouseFirstStart -ErrorAction Stop
 Remove-Item -LiteralPath $PSCommandPath -Force

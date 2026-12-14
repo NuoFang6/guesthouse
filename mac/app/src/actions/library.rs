@@ -90,6 +90,10 @@ fn console_command(run: &Path) -> io::Result<PathBuf> {
 }
 
 pub fn handle_install_choice(app: &mut App, machine_id: &str, choice: &str) {
+    if choice == "open_screen" {
+        app.open_screen(machine_id);
+        return;
+    }
     if choice == "choose_installer" {
         app.choose_paths(
             PathRequest::new(

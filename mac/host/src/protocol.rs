@@ -131,6 +131,9 @@ pub enum Op {
         /// Ubuntu's desktop: `gnome`, `plasma` or `weston`; left out, weston.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         desktop: Option<String>,
+        /// Keep the licence and account prompts in Windows Setup. No credentials are sent.
+        #[serde(default)]
+        windows_express: bool,
         /// Custom guest account name; left out, derived from the Mac user.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,

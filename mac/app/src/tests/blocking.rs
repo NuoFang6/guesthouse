@@ -752,3 +752,22 @@ fn large_mtu_probe_controls_the_linux_nat_switch_and_it_takes_effect_on_start() 
     assert_eq!(work::of(&rig.app, "vm"), None);
     assert!(guesthouse_core::store::set_large_mtu(&machines, "vm", true).is_err());
 }
+
+#[test]
+fn windows_express_checks_the_iso_off_the_ui_thread_and_rejects_bad_media() {
+    use crate::actions::new_machine::{self, PathFor};
+    use guesthouse_ui::areas::new_machine::NewMachineAction;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(tmp.path());
+    rig.act(UiAction::OpenNewMachine);
+    rig.act(UiAction::NewMachine(NewMachineAction::Pick(0)));
+    let file = tmp.path().join("partial.iso");
+    std::fs::write(&file, b"incomplete").unwrap();
+    new_machine::chosen_path(&mut rig.app, PathFor::Disc, vec![file]);
+    let sheet = rig.app.build_model().areas.new_machine.dialog.unwrap();
+    assert!(!sheet.can_create && !sheet.details.unwrap().disc.unwrap().can_choose);
+    rig.finish();
+    let sheet = rig.app.build_model().areas.new_machine.dialog.unwrap();
+    assert!(!sheet.can_create && sheet.note.unwrap().contains("too small"));
+    assert!(sheet.details.unwrap().disc.unwrap().can_choose);
+}

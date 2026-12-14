@@ -1,7 +1,9 @@
 //! A WIM's XML block, which lists the images in a Windows disc's `install.wim` or `install.esd`, read
 //! from a stream of the file as the Linux host gets it from 7z.
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+
+pub const WIM_ARM64: &str = "12";
 
 pub const FIRST_WINDOWS_11_BUILD: u32 = 22000;
 pub const WIM_AMD64: &str = "9";
@@ -44,17 +46,36 @@ pub fn utf16_text(data: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// The XML block of a WIM or ESD, which is near its end. 7z can only stream the file, which takes
-/// seconds. `None` if this isn't a WIM.
-pub fn wim_xml(stream: &mut impl Read) -> Option<String> {
+fn xml_location(stream: &mut impl Read) -> Option<(u64, u64)> {
     let mut header = [0; WIM_HEADER_SIZE];
     stream.read_exact(&mut header).ok()?;
     if &header[..WIM_MAGIC.len()] != WIM_MAGIC {
         return None;
     }
     let number = |at: usize| Some(u64::from_le_bytes(header[at..at + 8].try_into().ok()?));
-    let size = (number(WIM_XML_ENTRY)? & WIM_SIZE_MASK).min(MOST_WIM_XML);
-    let mut left = number(WIM_XML_ENTRY + 8)?.checked_sub(WIM_HEADER_SIZE as u64)?;
+    let size = number(WIM_XML_ENTRY)? & WIM_SIZE_MASK;
+    let offset = number(WIM_XML_ENTRY + 8)?;
+    (offset >= WIM_HEADER_SIZE as u64 && size > 0 && size <= MOST_WIM_XML && size.is_multiple_of(2))
+        .then_some((offset, size))
+}
+
+/// A mounted disc allows seeking straight to the image list, even on a multi-GiB installer.
+pub fn seek_wim_xml(file: &mut (impl Read + Seek)) -> Option<String> {
+    let (offset, size) = xml_location(file)?;
+    if offset.checked_add(size)? > file.seek(SeekFrom::End(0)).ok()? {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut xml = vec![0; size as usize];
+    file.read_exact(&mut xml).ok()?;
+    Some(utf16_text(&xml))
+}
+
+/// The XML block of a WIM or ESD, which is near its end. 7z can only stream the file, which takes
+/// seconds. `None` if this isn't a WIM.
+pub fn wim_xml(stream: &mut impl Read) -> Option<String> {
+    let (offset, size) = xml_location(stream)?;
+    let mut left = offset - WIM_HEADER_SIZE as u64;
     let mut chunk = vec![0; SKIP_CHUNK];
     while left > 0 {
         let wanted = left.min(SKIP_CHUNK as u64) as usize;

@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use guesthouse_core::install::plan::{Guest, Step};
 use guesthouse_core::install::state::{Choice, InstallInfo, Phase as InstallPhase, StepStatus};
 use guesthouse_core::{auto_snapshot, network, rules};
 use guesthouse_ui::areas::dialogs::PowerAsk;
@@ -176,7 +177,10 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     let install_view = entry
         .install
         .as_ref()
-        .filter(|i| i.state != InstallPhase::Cancelled && !app.seen_installs.contains(&m.id))
+        .filter(|i| {
+            i.state != InstallPhase::Cancelled
+                && (i.state != InstallPhase::Done || !app.seen_installs.contains(&m.id))
+        })
         .map(|i| build_install_vm(app, m.name.as_str(), i));
 
     // What the machine wrote, read only for the machine whose Overview is shown (#997).
@@ -292,6 +296,11 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
             let mut code = None;
             if let Some(f) = &info.failure {
                 code = f.code.clone();
+                if info.windows_express
+                    && matches!(f.step, Step::InstallSystem | Step::InstallDriver | Step::FirstStart)
+                {
+                    choices.push(("open_screen".into(), "Open Screen".into()));
+                }
                 if f.choices.contains(&Choice::TryAgain) {
                     choices.push(("try_again".into(), "Try Again".into()));
                 }
@@ -307,7 +316,8 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
         InstallPhase::Done | InstallPhase::Cancelled => InstallProgressPhase::Done {
             account: info.account.clone(),
             password,
-            test_mode_note: app.custom_support_dir,
+            test_mode_note: info.guest == Guest::Windows
+                && info.status_of(Step::InstallDriver) == StepStatus::Done,
         },
     };
 
@@ -317,9 +327,15 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
         .steps
         .iter()
         .filter_map(|s| {
-            let label = s.step.label(info.guest)?;
+            let label = match (info.windows_express, s.step) {
+                (true, Step::Fetch) => "Check Windows ISO and download verified drivers".into(),
+                (true, Step::InstallSystem) => "Install Windows 11 Pro and complete sign-in".into(),
+                (true, Step::InstallDriver) => "Install Kosmodrom and Guesthouse Tools".into(),
+                (true, Step::FirstStart) => "Verify display, network and Tools after restart".into(),
+                _ => s.step.label(info.guest)?,
+            };
             step_count += 1;
-            percent_sum += if s.status == StepStatus::Done {
+            percent_sum += if matches!(s.status, StepStatus::Done | StepStatus::Skipped) {
                 1.0
             } else if s.status == StepStatus::Running {
                 s.progress.fraction.clamp(0.0, 1.0)
@@ -338,6 +354,7 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
                 StepStatus::Skipped => "Skipped".into(),
                 StepStatus::Failed => "Failed".into(),
                 StepStatus::Pending => "Waiting".into(),
+                StepStatus::Running if info.windows_express => "In progress".into(),
                 StepStatus::Running => format!("{}%", (s.progress.fraction * 100.0).round() as u64),
             };
             Some(InstallStepVm { label, detail, state })
@@ -354,6 +371,20 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
         InstallPhase::Failed => {
             info.failure.as_ref().map(|f| f.reason.clone()).unwrap_or_else(|| "Install failed.".into())
         }
+        InstallPhase::Done if info.windows_express && info.status_of(Step::InstallDriver) == StepStatus::Skipped =>
+            "Windows is installed without verified drivers. Use Display to install Kosmodrom.".into(),
+        InstallPhase::Done if info.windows_express =>
+            "Kosmodrom, networking and Guesthouse Tools verified. Manage driver updates in Display.".into(),
+        InstallPhase::Running if info.windows_express => match info.current {
+            Some(Step::InstallSystem) => match info.quiet_minutes {
+                Some(minutes) => format!("No disk writes for {minutes} min. Open the screen to check for Windows prompts."),
+                None => "Choose Watch It Install to review the licence, enter your key and set up your own account.".into(),
+            },
+            Some(Step::InstallDriver) => "Keep Windows running. It will restart automatically.".into(),
+            Some(Step::FirstStart) => "Sign in again on the Windows screen to finish checking the display and Tools.".into(),
+            Some(Step::MakeDisk) => "Preparing the disk and firmware…".into(),
+            _ => "Checking the installer and preparing drivers…".into(),
+        },
         InstallPhase::Done => "Installation finished and the machine is ready.".into(),
         _ => info
             .quiet_minutes
@@ -363,11 +394,20 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
 
     InstallProgressVm {
         phase,
-        title: format!("Installing {machine_name}"),
+        title: if info.state == InstallPhase::Done {
+            machine_name.to_owned()
+        } else {
+            format!("Installing {machine_name}")
+        },
         subtitle,
         percent: pct,
         steps,
-        can_cancel: info.state == InstallPhase::Running,
-        can_watch_screen: info.state == InstallPhase::Running,
+        can_cancel: info.can_cancel(),
+        can_watch_screen: info.state == InstallPhase::Running
+            && (!info.windows_express
+                || matches!(
+                    info.current,
+                    Some(Step::InstallSystem | Step::InstallDriver | Step::FirstStart)
+                )),
     }
 }

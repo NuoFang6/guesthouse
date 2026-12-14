@@ -100,6 +100,9 @@ pub struct InstallInfo {
     /// For the whole install, in seconds.
     pub seconds_left: Option<u64>,
     pub source: Source,
+    /// Express leaves the licence and sign-in to Windows, including after an agent restart.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub windows_express: bool,
     /// The guest account's name, for the screens that say how to sign in. The password is not
     /// here or anywhere on disk: it is in the Mac's Keychain, kept by the app.
     #[serde(default)]
@@ -173,6 +176,7 @@ impl InstallInfo {
             failure: None,
             seconds_left: None,
             source,
+            windows_express: false,
             account: String::new(),
             disk_gb: None,
             desktop: None,
@@ -273,11 +277,19 @@ impl InstallInfo {
         let Some(failure) = self.failure.take() else {
             return false;
         };
+        // The signed package was changed or removed before Windows booted. Fetch it
+        // again without asking for the same ISO or touching an installed system.
+        if self.windows_express
+            && failure.step == Step::InstallSystem
+            && failure.code.as_deref() == Some("driver_cache")
+        {
+            self.step_mut(Step::Fetch).status = StepStatus::Pending;
+        }
         let state = self.step_mut(failure.step);
         state.status = StepStatus::Pending;
         state.progress = Progress::default();
         self.state = Phase::Running;
-        self.current = Some(failure.step);
+        self.current = self.next_step();
         self.refresh();
         true
     }
@@ -304,6 +316,13 @@ impl InstallInfo {
         self.current = self.next_step();
         self.refresh();
         true
+    }
+
+    /// Once Windows owns the installation, stopping the runner alone would leave
+    /// Setup running and hide its recovery controls. Shut down the guest to pause it.
+    pub fn can_cancel(&self) -> bool {
+        self.state == Phase::Running
+            && (!self.windows_express || matches!(self.current, Some(Step::Fetch | Step::MakeDisk)))
     }
 
     pub fn cancel(&mut self) {

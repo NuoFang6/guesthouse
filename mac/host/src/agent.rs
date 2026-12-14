@@ -349,6 +349,7 @@ impl Agent {
                 name,
                 guest,
                 file,
+                windows_express,
                 qemu,
                 pvg_host,
                 driver_dir,
@@ -367,6 +368,7 @@ impl Agent {
                 &guest,
                 file,
                 Tools {
+                    windows_express,
                     qemu: requested(signed, qemu),
                     pvg_host: requested(signed, pvg_host),
                     driver_dir: requested(signed, driver_dir).map(PathBuf::from),
@@ -431,6 +433,7 @@ impl Agent {
                         ssh: ssh.unwrap_or(false),
                     },
                     disk_folder: None,
+                    windows_express: false,
                     lean: lean.unwrap_or(false),
                     sizes: Sizes { cores, memory_mb, disk_gb },
                 },

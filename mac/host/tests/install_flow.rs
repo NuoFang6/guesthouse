@@ -299,3 +299,24 @@ fn start_over_erases_the_machine_and_reinstalls_in_place() {
     assert_eq!(next.account, "reuser");
     assert!(next.ssh);
 }
+
+#[test]
+fn windows_express_from_the_app_checks_sizes_declines_credentials_and_finishes_without_a_password() {
+    let support = Support::new("express");
+    let agent = support.agent();
+    let mut op = serde_json::json!({"v":1, "id":1, "op":"install", "name":"Express", "guest":"windows",
+        "windows_express":true, "file":support.iso(), "memory_mb":2048});
+    assert!(!request(&agent, &op.to_string()).ok);
+    op["memory_mb"] = 4096.into();
+    op["account"] = "unexpected".into();
+    assert!(!request(&agent, &op.to_string()).ok);
+    op["account"] = serde_json::Value::Null;
+    let id = request(&agent, &op.to_string()).machine.unwrap();
+    let info = wait_for(&agent, &id, "express setup", |info| info.state != state::Phase::Running);
+    assert_eq!(info.state, state::Phase::Done, "{:?}", info.failure);
+    assert!(info.windows_express && info.account.is_empty());
+    assert!(!info.remote_desktop && !info.ssh);
+    let folder = support.0.join("Machines").join(id);
+    assert!(state::load(&folder).unwrap().windows_express);
+    assert!(!folder.join("stick.img").exists());
+}

@@ -16,13 +16,16 @@ use guesthouse_answers_core::linux_host::zones;
 use guesthouse_answers_core::windows_host::escape;
 use std::path::{Path, PathBuf};
 
+mod media;
 mod scripts;
-pub(crate) use scripts::say_helper;
+pub use guesthouse_answers_core::linux_host::editions::WINDOWS_EDITION as EDITION;
+pub use media::{Installer, inspect_installer};
 pub use scripts::{
     CLIPBOARD_INSTALL_FILE, CLIPBOARD_SOURCE_FILE, FIRST_LOGON_FILE, FIRST_START_FILE, STATUS_BYTES,
     STATUS_FILE, clipboard_files, clipboard_helper_files, first_logon_script, first_logon_script_with,
     first_start_script,
 };
+pub(crate) use scripts::{logon_script, say_helper};
 
 /// Microsoft's own page for the ARM installer, which the app opens for the person.
 pub const INSTALLER_PAGE: &str = "https://www.microsoft.com/software-download/windows11arm64";
@@ -210,7 +213,66 @@ pub const MOST_COMMAND_CHARS: usize = 1024;
 /// checks for a TPM and Secure Boot waived (the machine has neither), one administrator, with the password it was given,
 /// who signs in by itself, and the first logon's commands.
 pub fn autounattend(answers: &Answers) -> String {
-    let account = escape(answers.account);
+    answer_file(answers, false)
+}
+
+/// Windows Setup collects the product key, licence consent and account. The installed OS
+/// needs NetKVM before OOBE, since the inbox image has no driver for our network device.
+pub fn express_answers(answers: &Answers) -> String {
+    answer_file(answers, true)
+}
+
+fn answer_file(answers: &Answers, express: bool) -> String {
+    let (user_data, sign_in, network, ram) = if express {
+        (
+            "<UserData><AcceptEula>false</AcceptEula></UserData>".into(),
+            String::new(),
+            r#"<Path>powershell -NoProfile -Command "for ($i=0; $i -lt 15; $i++) { $d = (Get-Volume -FileSystemLabel RUXN -ErrorAction SilentlyContinue).DriveLetter; if ($d) { pnputil /add-driver ('{0}:\netkvm.inf' -f $d) /install; break }; Start-Sleep -Seconds 2 }"</Path>"#,
+            "",
+        )
+    } else {
+        let account = escape(answers.account);
+        let password = escape(answers.password);
+        let key = product_key(answers.edition);
+        (
+            format!(
+                r#"<UserData>{key}<AcceptEula>true</AcceptEula><FullName>{account}</FullName><Organization>Guesthouse</Organization></UserData>"#
+            ),
+            format!(
+                r#"      <OOBE>
+        <HideEULAPage>true</HideEULAPage>
+        <HideLocalAccountScreen>true</HideLocalAccountScreen>
+        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
+        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        <ProtectYourPC>3</ProtectYourPC>
+      </OOBE>
+      <UserAccounts>
+        <LocalAccounts>
+          <LocalAccount wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+            <Name>{account}</Name>
+            <DisplayName>{account}</DisplayName>
+            <Group>Administrators</Group>
+            <Password><Value>{password}</Value><PlainText>true</PlainText></Password>
+          </LocalAccount>
+        </LocalAccounts>
+      </UserAccounts>
+      <AutoLogon>
+        <Enabled>true</Enabled>
+        <LogonCount>3</LogonCount>
+        <Username>{account}</Username>
+        <Password><Value>{password}</Value><PlainText>true</PlainText></Password>
+      </AutoLogon>
+"#
+            ),
+            r#"<Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path>"#,
+            r#"        <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+          <Order>3</Order>
+          <Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path>
+        </RunSynchronousCommand>
+"#,
+        )
+    };
     let script = escape(&scripts::first_logon_command());
     let time_zone = escape(answers.time_zone.unwrap_or(zones::FALLBACK));
     let lean_step = if answers.lean {
@@ -236,11 +298,7 @@ pub fn autounattend(answers: &Answers) -> String {
           <Order>2</Order>
           <Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path>
         </RunSynchronousCommand>
-        <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
-          <Order>3</Order>
-          <Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path>
-        </RunSynchronousCommand>
-      </RunSynchronous>
+{ram}      </RunSynchronous>
       <DiskConfiguration>
         <Disk wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
           <DiskID>0</DiskID>
@@ -262,7 +320,7 @@ pub fn autounattend(answers: &Answers) -> String {
           <InstallFrom><MetaData wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State"><Key>/IMAGE/NAME</Key><Value>{edition}</Value></MetaData></InstallFrom>
         </OSImage>
       </ImageInstall>
-      <UserData>{key}<AcceptEula>true</AcceptEula><FullName>{account}</FullName><Organization>Guesthouse</Organization></UserData>
+      {user_data}
     </component>
   </settings>
   <settings pass="specialize">
@@ -274,7 +332,7 @@ pub fn autounattend(answers: &Answers) -> String {
       <RunSynchronous>
         <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
           <Order>1</Order>
-          <Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path>
+          {network}
         </RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
           <Order>2</Order>
@@ -285,31 +343,7 @@ pub fn autounattend(answers: &Answers) -> String {
   </settings>
   <settings pass="oobeSystem">
     {oobe_international}<component name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <OOBE>
-        <HideEULAPage>true</HideEULAPage>
-        <HideLocalAccountScreen>true</HideLocalAccountScreen>
-        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
-        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
-        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
-        <ProtectYourPC>3</ProtectYourPC>
-      </OOBE>
-      <UserAccounts>
-        <LocalAccounts>
-          <LocalAccount wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
-            <Name>{account}</Name>
-            <DisplayName>{account}</DisplayName>
-            <Group>Administrators</Group>
-            <Password><Value>{password}</Value><PlainText>true</PlainText></Password>
-          </LocalAccount>
-        </LocalAccounts>
-      </UserAccounts>
-      <AutoLogon>
-        <Enabled>true</Enabled>
-        <LogonCount>3</LogonCount>
-        <Username>{account}</Username>
-        <Password><Value>{password}</Value><PlainText>true</PlainText></Password>
-      </AutoLogon>
-      <FirstLogonCommands>
+{sign_in}      <FirstLogonCommands>
         <SynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
           <Order>1</Order>
           <CommandLine>powershell -NoProfile -ExecutionPolicy Bypass -Command "{script}"</CommandLine>
@@ -321,8 +355,6 @@ pub fn autounattend(answers: &Answers) -> String {
 "#,
         international = international_core(answers.ui_language),
         oobe_international = oobe_international_core(answers.ui_language),
-        key = product_key(answers.edition),
-        password = escape(answers.password),
         edition = escape(answers.edition),
         computer = escape(answers.computer_name),
     )

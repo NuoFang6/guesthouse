@@ -294,6 +294,18 @@ impl App {
                 .get(&m.id)
                 .cloned()
                 .or_else(|| install_state::load(&machines_dir.join(&m.id)));
+            // A new installation can reuse the ID of a machine whose ready page was dismissed.
+            if install
+                .as_ref()
+                .is_some_and(|i| matches!(i.state, InstallPhase::Running | InstallPhase::Failed))
+                && self.seen_installs.remove(&m.id)
+            {
+                crate::shell::prefs::Prefs::set_seen_installs(
+                    self.shell.as_ref(),
+                    self.custom_support_dir,
+                    &self.seen_installs,
+                );
+            }
             let (state, reason) = match live {
                 Some(s) => (s.state.clone(), s.reason.clone()),
                 None => ("stopped".to_string(), None),
@@ -655,6 +667,20 @@ impl App {
                         );
                     } else if prev.as_deref() != Some("failed") || st.state != "failed" {
                         self.tell_what_died(before.as_ref(), &st);
+                    }
+                    // Windows needs the person to review the licence and complete OOBE.
+                    // Open once as Setup starts, never on a background machine or a progress tick.
+                    let show_setup = st.state == "running"
+                        && prev.as_deref() != Some("running")
+                        && !self.at_login
+                        && self.selected.as_ref() == Some(&st.machine)
+                        && self.install_states.get(&st.machine).is_some_and(|info| {
+                            info.windows_express
+                                && info.state == InstallPhase::Running
+                                && info.current == Some(guesthouse_core::install::plan::Step::InstallSystem)
+                        });
+                    if show_setup && !self.screen.is_open(&st.machine) {
+                        self.open_screen(&st.machine);
                     }
                     self.agent_states.insert(st.machine.clone(), st);
                     self.reload_machines();

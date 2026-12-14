@@ -47,7 +47,7 @@ If the kernel does not match the bundled module, the guest can keep using `simpl
 ## What doesn't work yet
 
 - There is no stable release yet, only nightly builds. The nightly builds are signed with a Developer ID and notarised. Automatic installs download the published Windows or Linux guest driver packages.
-- Windows needs an installer you download yourself. Microsoft's page can't be automated.
+- Windows 11 Pro ARM64 Express opens Microsoft’s download page and checks the ISO you select. Complete licence and account prompts inside Windows. See [the Windows install guide](../docs/mac-host.md#a-windows-install).
 - There is no video encode for a guest, and the Windows driver offers Direct3D 11 no video decoder (it reports no decoder profiles), so only Media Foundation reaches the decode.
 - A snapshot of a running machine. A machine has to be turned off to take one or go back to one, and its disk has to be on an APFS volume with its folder.
 - An install doesn't set a guest up for sound yet. A Fedora guest sees the card and has no driver for it until `kernel-modules` is installed for its kernel, as Fedora's cloud image leaves the sound drivers out, and it has no sound server.

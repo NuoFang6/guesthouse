@@ -33,6 +33,7 @@ use std::time::Duration;
 /// The programs one install is run with, as the request named them.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Tools {
+    pub windows_express: bool,
     pub qemu: Option<String>,
     pub pvg_host: Option<String>,
     pub driver_dir: Option<PathBuf>,
@@ -107,8 +108,18 @@ impl MachineControl for AgentControl {
         crate::install::stick::make(image, files)
     }
 
-    fn read_windows_disc(&mut self, image: &Path, name: &str) -> Result<Vec<u8>, String> {
-        read_mounted(image, name)
+    fn windows_language(&mut self, image: &Path) -> Result<Option<String>, String> {
+        crate::install::windows::inspect_installer(image).map(|disc| disc.language)
+    }
+
+    fn windows_helper(&mut self, id: &str) -> Result<u64, String> {
+        use crate::guest_channel;
+        let socket = guest_channel::socket_path(&self.agent.shared.config.machines, id);
+        let reply = guest_channel::hello_with_timeout(&socket, Duration::from_secs(2))?;
+        if reply.guest != "windows" {
+            return Err("Unexpected guest on the Tools channel.".into());
+        }
+        reply.helper_version.ok_or_else(|| "No Guesthouse Tools version was reported.".into())
     }
 
     fn extract(&mut self, image: &Path, names: &[&str], folder: &Path) -> Result<(), String> {
@@ -232,6 +243,18 @@ impl MachineControl for AgentControl {
 }
 
 pub(super) fn validate_tools(guest: Guest, tools: &Tools) -> Result<Option<String>, String> {
+    if tools.windows_express {
+        if guest != Guest::Windows || tools.account.is_some() || tools.password.is_some() {
+            return Err("Windows Express takes no account or password.".into());
+        }
+        let sizes = tools.sizes;
+        if sizes.cores.is_some_and(|n| n < 2)
+            || sizes.memory_mb.is_some_and(|n| n < 4096)
+            || sizes.disk_gb.is_some_and(|n| !(64..=1024).contains(&n))
+        {
+            return Err("Windows needs at least 2 cores, 4 GiB RAM and a 64–1024 GiB disk.".into());
+        }
+    }
     if let Some(password) = &tools.password {
         password::check(&password.0)?;
     }
@@ -256,8 +279,11 @@ pub(super) fn prepare_install_info(
     tools: &Tools,
 ) -> InstallInfo {
     let mut info = InstallInfo::new(id, &Plan::for_guest(guest), source);
-    info.account = custom_account
-        .unwrap_or_else(|| crate::install::windows::account_name(&crate::install::windows::mac_user()));
+    info.windows_express = tools.windows_express;
+    if !info.windows_express {
+        info.account = custom_account
+            .unwrap_or_else(|| crate::install::windows::account_name(&crate::install::windows::mac_user()));
+    }
     info.disk_gb = Some(disk_gb);
     info.desktop = tools.desktop.clone();
     info.remote_desktop = guest == Guest::Windows && tools.remote_access.remote_desktop;
@@ -320,6 +346,9 @@ impl Agent {
         password: Option<Secret>,
     ) -> Result<(), String> {
         let mut info = self.install_info(id).ok_or("There is no install for this machine.")?;
+        if info.windows_express && password.is_some() {
+            return Err("Windows Express takes no password on retry.".into());
+        }
         let done = match choice {
             "try_again" => info.retry(),
             "choose_installer" => path.is_some_and(|path| info.choose_installer(&path)),
@@ -341,6 +370,12 @@ impl Agent {
 
     pub(super) fn install_cancel(&self, id: &str) -> Result<(), String> {
         let slots = lock(&self.shared.slots);
+        if let Some(info) = slots.get(id).and_then(|slot| slot.install.info.as_ref())
+            && info.windows_express
+            && !info.can_cancel()
+        {
+            return Err("Shut down Windows to pause setup. Choose Try Again to resume it.".into());
+        }
         let cancel = slots
             .get(id)
             .and_then(|slot| slot.install.cancel.clone())
@@ -378,6 +413,13 @@ impl Agent {
                 continue;
             };
             if info.state != Phase::Running {
+                if info.windows_express
+                    && info.state == Phase::Done
+                    && entry.path().join("stick.img").is_file()
+                    && let Err(error) = crate::install::steps::finish_express_cleanup(&entry.path())
+                {
+                    eprintln!("Cannot detach the Windows setup stick: {}", error.message);
+                }
                 // Kept for the screens: done, failed or stopped installs are still listed.
                 lock(&self.shared.slots).entry(id).or_default().install.info = Some(info);
                 continue;
@@ -536,32 +578,6 @@ fn serial_end(path: &Path, most: u64) -> String {
     let mut bytes = Vec::new();
     let _ = file.take(most).read_to_end(&mut bytes);
     String::from_utf8_lossy(&bytes).into_owned()
-}
-
-/// One file of a disc image, read with the image mounted read-only where nothing else sees it,
-/// and the image detached again whatever the read found.
-fn read_mounted(image: &Path, name: &str) -> Result<Vec<u8>, String> {
-    static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let read_number = READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mount = std::env::temp_dir().join(format!("guesthouse-disc-{}-{read_number}", std::process::id()));
-    fs::create_dir_all(&mount).map_err(|e| format!("Cannot make {}: {e}", mount.display()))?;
-    let attached = Command::new("hdiutil")
-        .args(["attach", "-readonly", "-nobrowse", "-noverify", "-noautoopen", "-quiet", "-mountpoint"])
-        .arg(&mount)
-        .arg(image)
-        .status()
-        .map_err(|e| format!("hdiutil could not be started: {e}"))?;
-    if !attached.success() {
-        let _ = fs::remove_dir(&mount);
-        return Err(format!("{} could not be opened to read {name}.", image.display()));
-    }
-    let read = fs::read(mount.join(name)).map_err(|e| format!("{name} on {}: {e}", image.display()));
-    let detached = Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mount).status();
-    if !detached.is_ok_and(|status| status.success()) {
-        let _ = Command::new("hdiutil").args(["detach", "-force", "-quiet"]).arg(&mount).status();
-    }
-    let _ = fs::remove_dir(&mount);
-    read
 }
 
 #[cfg(test)]

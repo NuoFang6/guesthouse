@@ -327,3 +327,16 @@ fn the_first_logon_registers_the_start_time_task_before_the_driver_and_the_first
     let version = start.find(&format!("'{} '", report::version_line_start())).unwrap();
     assert!(version < start.find(marker::FIRST_START).unwrap(), "said before the install stops listening");
 }
+
+#[test]
+fn express_leaves_the_licence_and_credentials_to_windows_and_stages_network_before_sign_in() {
+    let xml = express_answers(&sample(EDITION, Some("de-DE"), None));
+    assert!(xml.contains("<AcceptEula>false</AcceptEula>"));
+    assert!(!xml.contains("nick") && !xml.contains("k7mn") && !xml.contains("ProductKey"));
+    let specialize = xml.split("pass=\"specialize\"").nth(1).unwrap().split("</settings>").next().unwrap();
+    assert!(specialize.contains("netkvm.inf"));
+    let logon = logon_script(Default::default(), true);
+    assert!(!logon.contains("AutoLogonCount"));
+    assert!(logon.contains("Get-ScheduledTask -TaskName GuesthouseStart"));
+    assert!(first_start_script().contains("guesthouse: network ready"));
+}

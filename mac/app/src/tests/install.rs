@@ -181,13 +181,17 @@ fn a_desktop_the_chosen_system_does_not_take_is_not_offered_and_windows_has_none
     ui(&mut app, NewMachineAction::ChooseSystem(Guest::LINUX.len()));
     assert_eq!(details(&app).system.unwrap().chosen, Guest::LINUX.len() - 1, "no system past the core's");
 
-    // Windows: no System or Desktop row, and its Install as before.
+    // Windows leaves the account to OOBE. Even a direct Create action needs verified media.
     open_kind(&mut app, MacNewKind::Windows);
     let vm = details(&app);
     assert!(vm.system.is_none() && vm.desktop.is_none());
     assert!(Guest::Windows.desktops().is_empty());
     ui(&mut app, NewMachineAction::ChooseDesktop(0));
     ui(&mut app, NewMachineAction::ChooseSystem(1));
+    assert!(vm.account.is_none());
+    ui(&mut app, NewMachineAction::Create);
+    assert!(!app.build_model().areas.new_machine.dialog.unwrap().can_create);
+    ready_iso(&mut app);
     ui(&mut app, NewMachineAction::Create);
     let (guest, desktop, name, _) = install_of(agent.next_install());
     assert_eq!((guest.as_str(), desktop, name.as_str()), ("windows", None, "Windows 11"));
@@ -248,4 +252,88 @@ fn the_first_step_names_the_cores_linux_guests() {
     for guest in Guest::LINUX {
         assert!(note.contains(guest.title()), "{note} names {}", guest.title());
     }
+}
+
+fn ready_iso(app: &mut App) {
+    use crate::actions::new_machine::WindowsDisc;
+    app.areas.new_machine.source_path = "/tmp/windows.iso".into();
+    app.areas.new_machine.windows_disc = WindowsDisc::Ready(guesthouse_core::install::windows::Installer {
+        build: 26100,
+        language: Some("de-DE".into()),
+    });
+}
+
+#[test]
+fn windows_express_opens_microsoft_and_sends_only_verified_media_without_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut agent = StandInAgent::listen(tmp.path());
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+    open_kind(&mut app, MacNewKind::Windows);
+    ui(&mut app, NewMachineAction::DownloadDisc);
+    assert_eq!(*shell.urls.lock().unwrap(), [guesthouse_core::install::windows::INSTALLER_PAGE]);
+    ui(&mut app, NewMachineAction::ChooseDisc);
+    assert_eq!(app.path.as_ref().unwrap().0.filters[0].suffixes, ["iso"]);
+    let vm = details(&app);
+    assert!(!vm.access.unwrap().remote_desktop);
+    assert!(vm.account.is_none() && vm.disc.unwrap().subtitle.contains("Microsoft"));
+    ui(&mut app, NewMachineAction::Cores(-100));
+    ui(&mut app, NewMachineAction::Ram(-100));
+    ui(&mut app, NewMachineAction::Disk(-100));
+    ready_iso(&mut app);
+    let vm = details(&app);
+    assert_eq!((vm.cores.value, vm.ram.value, vm.disk.value), (2, 4, 64));
+    assert!(!vm.cores.can_less && !vm.ram.can_less && !vm.disk.can_less);
+    assert!(vm.disc.unwrap().subtitle.contains("26100"));
+    assert!(app.build_model().areas.new_machine.dialog.unwrap().can_create);
+    ui(&mut app, NewMachineAction::Create);
+    let Op::Install { windows_express, account, password, file, cores, memory_mb, disk_gb, .. } =
+        agent.next_install()
+    else {
+        unreachable!()
+    };
+    assert!(windows_express && account.is_none() && password.is_none());
+    assert_eq!((cores, memory_mb, disk_gb), (Some(2), Some(4096), Some(64)));
+    assert_eq!(file.as_deref(), Some("/tmp/windows.iso"));
+    assert!(shell.keychain.lock().unwrap().is_empty());
+}
+
+#[test]
+fn windows_express_progress_distinguishes_interactive_setup_failure_and_skipped_drivers() {
+    use guesthouse_core::install::{
+        plan::{Plan, Step},
+        state::{InstallInfo, Source},
+    };
+    use guesthouse_ui::model::InstallProgressPhase;
+    let tmp = tempfile::tempdir().unwrap();
+    super::write_test_machine(tmp.path(), "win", "Windows", "windows");
+    let (mut app, _agent) = new_app(tmp.path());
+    let mut info = InstallInfo::new("win", &Plan::for_guest(Guest::Windows), Source::Download);
+    info.windows_express = true;
+    app.seen_installs.insert("win".into());
+    info.start_step(Step::Fetch, 0);
+    app.install_states.insert("win".into(), info.clone());
+    app.reload_machines();
+    assert!(!app.seen_installs.contains("win"));
+    let mut view = |info: &InstallInfo| {
+        app.machines[0].install = Some(info.clone());
+        app.build_model().machines.remove(0).install_view.unwrap()
+    };
+    assert!(view(&info).can_cancel && !view(&info).can_watch_screen);
+    info.finish_step(Step::Fetch);
+    info.finish_step(Step::MakeDisk);
+    info.start_step(Step::InstallSystem, 10);
+    assert!(!view(&info).can_cancel);
+    assert!(view(&info).subtitle.contains("licence") && view(&info).can_watch_screen);
+    info.quiet_minutes = Some(6);
+    assert!(view(&info).subtitle.contains("6 min"));
+    info.finish_step(Step::InstallSystem);
+    info.fail(Step::InstallDriver, Some("driver".into()), "driver failed");
+    let failed = view(&info);
+    assert_eq!(failed.subtitle, "driver failed");
+    let InstallProgressPhase::Failed { choices, .. } = failed.phase else { panic!() };
+    assert!(choices.iter().any(|(key, _)| key == "open_screen"));
+    assert!(info.open_without_driver());
+    info.finish_step(Step::FirstStart);
+    assert!(view(&info).subtitle.contains("without verified drivers"));
 }

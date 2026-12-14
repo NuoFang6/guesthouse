@@ -25,10 +25,12 @@ const FILES_TO_WIPE: [&str; 8] = [
 
 const DIRS_TO_WIPE: [&str; 3] = ["installer-boot", "snapshots", "answers"];
 
-const TRANSIENT_KEYS: [&str; 9] = [
+const TRANSIENT_KEYS: [&str; 11] = [
     "disc",
     "manual_linux",
     "installer",
+    "installer_driver",
+    "installer_language",
     "answer_disc",
     "installer_kernel",
     "installer_initrd",

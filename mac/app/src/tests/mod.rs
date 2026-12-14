@@ -253,6 +253,8 @@ fn display_network_sharing_devices_and_storage_actions_update_model() {
         value: "Lab Win".into(),
     }));
     app.handle_message(AppMsg::Ui(UiAction::NewMachine(NewMachineAction::Create)));
+    assert!(!app.build_model().areas.new_machine.dialog.unwrap().can_create, "a Windows ISO is required");
+    app.handle_message(AppMsg::Ui(UiAction::NewMachine(NewMachineAction::Cancel)));
     assert!(app.build_model().areas.new_machine.dialog.is_none());
 
     app.handle_message(AppMsg::Ui(UiAction::SetTheme(ThemeFlavor::Light)));

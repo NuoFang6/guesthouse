@@ -218,6 +218,7 @@ impl Transport for FakeSite {
 #[derive(Default)]
 pub struct FakeGuest {
     pub now: u64,
+    pub helper_offline: bool,
     /// What the guest says on its serial port, and from when.
     pub says: Vec<(u64, String)>,
     pub started: Vec<String>,
@@ -244,7 +245,7 @@ pub struct FakeGuest {
     pub written: Vec<(u64, u64)>,
     /// The bytes read from the installer disc, from when, as `written`.
     pub read: Vec<(u64, u64)>,
-    /// What the Windows installer disc holds, by path, for `read_windows_disc`.
+    /// What the Windows installer disc holds, by path, for the language check.
     pub windows_disc: Vec<(String, Vec<u8>)>,
 }
 
@@ -273,13 +274,19 @@ impl FakeGuest {
             super::plan::Guest::Windows => vec![
                 (30_000, marker::SYSTEM_INSTALLED.to_string()),
                 (60_000, marker::DRIVER_INSTALLED.to_string()),
+                (85_000, "guesthouse: start task 1\nguesthouse: update task ready\nguesthouse: agent installed ok\nguesthouse: network ready\nguesthouse: virtio-serial ok 0.1.302\nguesthouse: clipboard-helper ok ready\nguesthouse: graphics-driver version 0.3.240".into()),
                 (90_000, marker::FIRST_START.to_string()),
             ],
             super::plan::Guest::Ubuntu | super::plan::Guest::Debian | super::plan::Guest::Fedora => {
                 vec![(30_000, ubuntu::FINISHED.to_string())]
             }
         };
-        FakeGuest { says, stops_at: Some(45_000), real_pause_ms: 20, ..FakeGuest::default() }
+        FakeGuest {
+            says,
+            stops_at: guest.is_linux().then_some(45_000),
+            real_pause_ms: 20,
+            ..FakeGuest::default()
+        }
     }
 }
 
@@ -304,12 +311,31 @@ impl MachineControl for FakeGuest {
         fs::write(image, b"stick").map_err(|e| e.to_string())
     }
 
-    fn read_windows_disc(&mut self, image: &Path, name: &str) -> Result<Vec<u8>, String> {
-        self.windows_disc
+    fn windows_language(&mut self, _: &Path) -> Result<Option<String>, String> {
+        Ok(self
+            .windows_disc
             .iter()
-            .find(|(path, _)| path == name)
-            .map(|(_, bytes)| bytes.clone())
-            .ok_or_else(|| format!("{name} is not on {}.", image.display()))
+            .find(|(path, _)| path == super::windows::LANGUAGES_FILE)
+            .and_then(|(_, bytes)| super::windows::disc_ui_language(bytes)))
+    }
+
+    fn windows_helper(&mut self, _: &str) -> Result<u64, String> {
+        if self.helper_offline {
+            Err("Tools offline".into())
+        } else {
+            Ok(crate::guest_channel::WINDOWS_HELPER_VERSION)
+        }
+    }
+
+    fn windows_virtio(
+        &mut self,
+        downloads: &Path,
+        _: &mut dyn Transport,
+    ) -> Result<Vec<PathBuf>, super::runner::StepError> {
+        Ok(super::virtio_win::DRIVERS
+            .iter()
+            .flat_map(|driver| driver.files.iter().map(|file| downloads.join(file.name)))
+            .collect())
     }
 
     fn extract(&mut self, image: &Path, names: &[&str], folder: &Path) -> Result<(), String> {

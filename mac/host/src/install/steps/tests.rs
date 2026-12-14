@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #![allow(clippy::field_reassign_with_default)]
+mod express;
+
 use super::*;
 use crate::install::fake::{FakeGuest as Control, FakeNetwork as Network};
 use crate::install::plan::Plan;

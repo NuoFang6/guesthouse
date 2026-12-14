@@ -39,6 +39,7 @@ pub enum Kind {
     Export,
     Create,
     CheckStart,
+    CheckInstaller,
 }
 
 impl Kind {
@@ -60,6 +61,7 @@ impl Kind {
             Self::Duplicate => "Copying for the duplicate…",
             Self::Export => "Exporting…",
             Self::Create => "Creating…",
+            Self::CheckInstaller => "Checking the Windows ISO…",
             Self::CheckStart => "Checking memory and disk…",
         }
     }
@@ -67,7 +69,10 @@ impl Kind {
     /// Work that writes holds the window open: cut short, it leaves half a copy behind. USB work
     /// only asks QEMU and the Mac, and the checks before a start only read, so quitting may cut it.
     fn holds_close(self) -> bool {
-        !matches!(self, Self::LookAtUsb | Self::AttachUsb | Self::DetachUsb | Self::CheckStart)
+        !matches!(
+            self,
+            Self::LookAtUsb | Self::AttachUsb | Self::DetachUsb | Self::CheckStart | Self::CheckInstaller
+        )
     }
 }
 

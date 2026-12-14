@@ -4,7 +4,7 @@ This is the Mac app: `mac/app/` is the GPUI desktop app (on `shared/ui`), `mac/s
 
 It is a preview, and both guest driver packages are published and downloaded automatically during an install:
 
-- The Windows guest driver package (test-signed for Windows 11 ARM) is published at `https://files.ruxn.com/p/guesthouse-windows-driver/`. If it cannot be reached, an install offers to go on without it.
+- The Windows guest driver package (test-signed for Windows 11 ARM) is published at `https://files.ruxn.com/p/guesthouse-windows-driver/`. Express requires the package before Windows Setup starts.
 - The Ubuntu guest's driver package is built from `guest/drivers/linux-pvg/` and our Mesa branch in [ruxnlabs/mesa](https://github.com/ruxnlabs/mesa), and published on files.ruxn.com by `.github/workflows/linux-package.yml`. If it cannot be reached, an Ubuntu install offers to go on without it.
 
 The graphics process and the QEMU it needs are here: `mac/pvg-host` and `qemu/mac/`, below. The nightly build carries them, and rmhost: QEMU with its firmware and libraries, the graphics process and rmhost are inside the app (`Contents/Helpers`, `Contents/Frameworks` and `Contents/Resources/qemu`), each signed with the hardened runtime, QEMU with the hypervisor entitlement and nothing else. `Contents/Resources/NOTICE.txt` says what is in the app, under what licence and where its source is. The app finds them there first, and otherwise through its Settings or an environment variable (`GUESTHOUSE_QEMU`, `GUESTHOUSE_PVG_HOST`, `GUESTHOUSE_RMHOST`). A build signed with a Developer ID runs only the copies inside its own bundle, takes no program path from Settings, the environment or a request, and the app and the agent talk over XPC only. Ad hoc and development builds keep the lookup above and the Unix socket.
@@ -72,7 +72,15 @@ A guest's firmware and installer show only if the device carries a driver for th
 
 ### A Windows install
 
-The install step starts the machine with the installer disc and an answer disc. Windows' disc boots only when a key is pressed during the firmware's "Press any key to boot from CD or DVD", so the agent presses the space bar over the machine's control socket for as long as that prompt stands, which the serial log says, and stops when the installer has started. The answer file picks the edition with Microsoft's generic key for it (no product key page) and settles the keyboard and region pages. While Windows installs, the bar only guesses at the time left; when the disk has written nothing for five minutes a line under it says so, as a hint.
+In **New Machine → Install Windows**, use **Download** to open [Microsoft’s ARM64 download page](https://www.microsoft.com/software-download/windows11arm64). Select the multi-edition ISO and a language there. Compare its SHA-256 with Microsoft’s value. **Choose** also takes an ISO you already have. The app checks the ARM64 boot file, Windows Setup and the Windows 11 Pro image in the WIM or ESD. These checks identify the image but do not authenticate the ISO. Allow about 30 GB free after downloading it.
+
+Express suggests 4–8 GiB of RAM and up to eight cores, depending on the Mac. The virtual disk starts at 64 GiB and grows as Windows writes to it. This VM lacks TPM and Secure Boot and uses the existing test-signed Windows driver. Microsoft support and Windows updates are not guaranteed on this configuration.
+
+The agent checks the signed Kosmodrom package and pinned VirtIO files before booting. It answers the DVD prompt, partitions the new disk, selects Pro and loads the network driver before Windows asks for sign-in. Review the licence, supply your own product key and set up your own account on the Windows screen. Use **Watch It Install** to return to that screen. Express never supplies account details, a key or licence consent. The old agent request without the Express flag retains its original unattended behaviour.
+
+After the first administrator sign-in the installer runs the graphics package and sets up Guesthouse Tools. Sign in again after the automatic restart. Guesthouse checks the display, driver version, network, update task, serial driver and clipboard helper, and asks the running guest agent for its version. The progress bar is an estimate. If the disk goes quiet for five minutes, check the Windows screen for prompts.
+
+Once Windows Setup starts, shut down the guest to pause it. Choose **Try Again** to resume with the existing disk and firmware. A failed Tools check keeps the RUXN drive attached for repair. Follow the error on screen before retrying. For later driver updates shut down the guest and use **Display**. The existing updater checks the signed release, applies it on the next boot and verifies the active driver, including after a required restart.
 
 See `mac/README.md` for how to build it.
 

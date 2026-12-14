@@ -20,6 +20,13 @@ pub fn default_sizes(guest: Guest, host_cores: u32) -> (u32, u64, u64) {
     }
 }
 
+/// Leave at least half the Mac's RAM for macOS at the suggested size on 8–16 GiB Macs.
+/// The UI refuses installation when even 4 GiB would leave less than 2 GiB for macOS.
+pub fn windows_sizes(host_cores: u32, host_memory_mb: u64) -> (u32, u32, u32) {
+    let (cores, memory, disk) = default_sizes(Guest::Windows, host_cores);
+    (cores.max(2), (host_memory_mb / 2048).clamp(4, memory / 1024) as u32, disk as u32)
+}
+
 /// Half the Mac's processors, an even number as the app's choices are, at least 4 (all of a
 /// smaller Mac's) and at most 8: an install on 4 of a big Mac's processors took twice as long
 /// as the lab's on 8. The app's `InstallGuest.cores` says the same.
@@ -123,6 +130,9 @@ mod tests {
 
     #[test]
     fn the_sizes_follow_the_design_and_the_macs_processors() {
+        assert_eq!(windows_sizes(8, 8192), (4, 4, 64));
+        assert_eq!(windows_sizes(10, 16384), (4, 8, 64));
+        assert_eq!(windows_sizes(16, 32768), (8, 8, 64));
         assert_eq!(default_sizes(Guest::Windows, 10), (4, 8192, 64));
         assert_eq!(default_cores(12), 6);
         assert_eq!(default_cores(14), 6);

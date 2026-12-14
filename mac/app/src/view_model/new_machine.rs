@@ -10,7 +10,7 @@ use guesthouse_ui::areas::new_machine::{
     SourceRowVm,
 };
 
-use crate::actions::new_machine::{LinuxChoice, MacNewKind, NewMachineState};
+use crate::actions::new_machine::{LinuxChoice, MacNewKind, NewMachineState, WindowsDisc};
 use crate::app::App;
 use crate::view_model::devices::host_limits;
 
@@ -29,19 +29,26 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
     let max_ram = ((host_mem_mb / 1024).saturating_sub(2) as u32).max(2);
 
     let details = st.kind.map(|kind| {
+        let windows = kind == MacNewKind::Windows;
         let linux = (kind == MacNewKind::Linux).then_some(st.linux);
         let needs_disc =
             matches!(kind, MacNewKind::Windows | MacNewKind::Linux | MacNewKind::LinuxIso | MacNewKind::Disk);
         let subtitle = if st.source_path.is_empty() {
             match kind {
-                MacNewKind::Windows => "Choose a Windows 11 ARM64 ISO (or leave empty to download)".into(),
+                MacNewKind::Windows => {
+                    "Download from Microsoft, pick a language, then choose the saved ARM64 ISO.".into()
+                }
                 MacNewKind::Linux => download_line(st.linux.guest),
                 MacNewKind::LinuxIso => "Choose a bootable ARM64 UEFI Linux ISO".into(),
                 MacNewKind::Disk => "Choose an existing raw/qcow2 disk image".into(),
                 MacNewKind::Import => "Choose a .guesthouse machine bundle".into(),
             }
         } else {
-            st.source_path.clone()
+            match &st.windows_disc {
+                WindowsDisc::Checking => "Checking Windows edition, architecture and build…".into(),
+                WindowsDisc::Ready(disc) => format!("ARM64 · Build {} · {}", disc.build, st.source_path),
+                _ => st.source_path.clone(),
+            }
         };
         DetailsVm {
             verdict_title: kind.title().into(),
@@ -56,7 +63,7 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             disc: needs_disc.then_some(SourceRowVm {
                 subtitle,
                 can_download: matches!(kind, MacNewKind::Windows | MacNewKind::Linux),
-                can_choose: !st.creating,
+                can_choose: !st.creating && !matches!(st.windows_disc, WindowsDisc::Checking),
             }),
             image: None,
             play: None,
@@ -66,24 +73,31 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             name: st.name.clone(),
             cores: NumberVm {
                 value: st.cores,
-                can_less: st.cores > 1,
+                can_less: st.cores > if windows { 2 } else { 1 },
                 can_more: st.cores < host_cores.max(2),
                 subtitle: format!("Up to {host_cores} cores"),
             },
             ram: NumberVm {
                 value: st.ram_gb,
-                can_less: st.ram_gb > 2,
+                can_less: st.ram_gb > if windows { 4 } else { 2 },
                 can_more: st.ram_gb < max_ram,
                 subtitle: format!("Up to {max_ram} GB"),
             },
             disk: NumberVm {
                 value: st.disk_gb,
-                can_less: st.disk_gb > 16,
+                can_less: st.disk_gb > if windows { 64 } else { 16 },
                 can_more: st.disk_gb < 1024,
                 subtitle: match linux {
                     Some(linux) => format!(
                         "Sparse APFS / raw image; the install needs about {} GB free on this Mac",
                         space_needed_gb(linux.guest, u64::from(st.disk_gb))
+                    ),
+                    None if windows => format!(
+                        "Grows as needed. Allow {} GB free for Windows after downloading the ISO.",
+                        guesthouse_core::install::plan::space_needed_after_installer_gb(
+                            Guest::Windows,
+                            u64::from(st.disk_gb)
+                        )
                     ),
                     None => "Sparse APFS / raw image".into(),
                 },
@@ -97,12 +111,8 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             show_all_settings: false,
             cards: None,
             driver: None,
-            account: matches!(kind, MacNewKind::Windows | MacNewKind::Linux).then(|| AccountVm {
-                note: if linux.is_some() {
-                    "The password is saved in macOS Keychain.".into()
-                } else {
-                    "Windows signs in automatically; password is saved in macOS Keychain.".into()
-                },
+            account: linux.map(|_| AccountVm {
+                note: "The password is saved in macOS Keychain.".into(),
                 user: st.user.clone(),
                 password: Secret(st.password.clone()),
                 revealed: st.show_password,
@@ -125,7 +135,8 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
     });
 
     let can_create = st.kind.is_some_and(|k| {
-        !st.name.trim().is_empty()
+        (k != MacNewKind::Windows || st.windows_ready((host_cores, host_mem_mb)))
+            && !st.name.trim().is_empty()
             && !st.creating
             && (!matches!(k, MacNewKind::Disk | MacNewKind::LinuxIso) || !st.source_path.is_empty())
     });
@@ -133,7 +144,11 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
     area.dialog = Some(NewMachineDialogVm {
         kinds: st.kind.is_none().then_some(kinds),
         details,
-        note: None,
+        note: (st.kind == Some(MacNewKind::Windows)).then(|| match &st.windows_disc {
+            WindowsDisc::Invalid(why) => why.clone(),
+            _ if max_ram < 4 => "Windows needs 4 GiB RAM plus 2 GiB for macOS.".into(),
+            _ => "Review the licence and sign in yourself on the Windows screen. Kosmodrom uses test signing. This VM lacks TPM and Secure Boot, so Microsoft support and updates are not guaranteed.".into(),
+        }),
         can_create,
         creating: st.creating,
     });

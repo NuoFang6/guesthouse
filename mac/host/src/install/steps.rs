@@ -4,8 +4,7 @@
 //!
 //! What touches the system outside this file is behind two traits: `Transport` (the network) and
 //! `MachineControl` (making a disc, starting the machine, reading its serial port, the clock). The
-//! tests give them stand-ins, so the whole sequence runs with no network and no guest. What cannot
-//! be proved this way is a real guest's side of it, which has not been run.
+//! tests give them stand-ins, so the whole sequence runs with no network and no guest.
 
 use super::fetch::{self, FetchError, Outcome, Request, Transport};
 use super::plan::{Guest, Step, space_needed_after_installer_gb};
@@ -32,9 +31,30 @@ pub trait MachineControl {
     fn unpack_disk(&mut self, archive: &Path, name: &str, out: &Path) -> Result<(), String>;
     /// A qcow2 image copied into the raw disk `out` by QEMU, its zeros left as holes.
     fn convert_disk(&mut self, image: &Path, out: &Path) -> Result<(), String>;
-    /// One file of a Windows installer disc, by its path on it. Those discs are UDF, which
-    /// `extract`'s tar does not read.
-    fn read_windows_disc(&mut self, image: &Path, name: &str) -> Result<Vec<u8>, String>;
+    /// Inspect the UDF image before creating the disk. Language is optional.
+    fn windows_language(&mut self, image: &Path) -> Result<Option<String>, String>;
+    fn windows_helper(&mut self, id: &str) -> Result<u64, String>;
+    /// Express needs networking for OOBE and serial for the guest agent.
+    fn windows_virtio(
+        &mut self,
+        downloads: &Path,
+        site: &mut dyn Transport,
+    ) -> Result<Vec<PathBuf>, StepError> {
+        let mut files = Vec::new();
+        for driver in virtio_win::DRIVERS {
+            let folder = driver.fetch(site, downloads).map_err(|why| {
+                StepError::coded(
+                    "virtio_download",
+                    format!(
+                        "Cannot prepare the Windows {} driver. Check your connection and try again. {}",
+                        driver.purpose, why.message
+                    ),
+                )
+            })?;
+            files.extend(driver.files.iter().map(|file| folder.join(file.name)));
+        }
+        Ok(files)
+    }
     /// Starts the machine as its file says.
     fn start(&mut self, id: &str) -> Result<(), String>;
     /// Where the machine stands (`running`, `stopped`, `failed`, ...) and why, if it failed.
@@ -85,6 +105,8 @@ pub struct Setup {
 
 mod linux;
 mod windows_boot;
+mod windows_express;
+pub(crate) use windows_express::finish_express_cleanup;
 
 /// How often the serial port is read while waiting for the guest, and how long each wait may last.
 const POLL_MS: u64 = 5_000;
@@ -110,7 +132,6 @@ const DEBIAN_DRIVER_USUAL_MS: u64 = 8 * 60_000;
 /// Not `installer`, which a start puts in the machine as a disc to boot from.
 const DISK_IMAGE_KEY: &str = "disk_image";
 const WINDOWS_COMPUTER_NAME: &str = "GUESTHOUSE";
-const WINDOWS_EDITION: &str = "Windows 11 Pro";
 
 pub struct RealSteps<'a> {
     pub setup: Setup,
@@ -147,9 +168,13 @@ fn installer_of(folder: &Path) -> Option<PathBuf> {
 
 /// A path the machine's file holds under `key`.
 fn path_key(folder: &Path, key: &str) -> Option<PathBuf> {
+    setting(folder, key).map(PathBuf::from)
+}
+
+fn setting(folder: &Path, key: &str) -> Option<String> {
     let text = fs::read_to_string(folder.join(MACHINE_FILE)).ok()?;
     let settings: serde_json::Value = serde_json::from_str(&text).ok()?;
-    settings[key].as_str().map(PathBuf::from)
+    settings[key].as_str().map(str::to_owned)
 }
 
 /// Reads a firmware file, which QEMU's own folder may keep compressed.
@@ -224,7 +249,14 @@ impl RealSteps<'_> {
     fn fetch(&mut self, info: &InstallInfo, progress: Progress) -> Result<Ended, StepError> {
         let installer = match (self.setup.guest, &info.source) {
             (Guest::Windows, Source::File { path }) => {
-                windows::check_installer(Path::new(path)).map_err(|m| StepError::coded("bad_installer", m))?
+                let iso = windows::check_installer(Path::new(path))
+                    .map_err(|m| StepError::coded("bad_installer", m))?;
+                let language = self
+                    .control
+                    .windows_language(&iso)
+                    .map_err(|why| StepError::coded("bad_installer", why))?;
+                set_keys(&self.folder(), &[("installer_language", language.as_deref())])?;
+                iso
             }
             (Guest::Windows, Source::Download) => {
                 return Err(StepError::coded(
@@ -286,11 +318,21 @@ impl RealSteps<'_> {
         // The driver comes with the installer, so a missing package stops the install here and
         // not an hour in. A folder named by the lab takes its place.
         if self.setup.guest == Guest::Windows && self.lab_folder(driver::SETUP).is_none() {
-            driver::fetch_package(self.transport, &self.setup.downloads).map_err(from_fetch)?;
+            let package = driver::fetch_package(self.transport, &self.setup.downloads).map_err(from_fetch)?;
+            if info.windows_express {
+                // Pick exactly the version we fetched, also after the agent has restarted.
+                let version = package
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| StepError::new("Invalid driver version."))?;
+                set_keys(&self.folder(), &[("installer_driver", Some(version))])?;
+            }
         }
-        // Best-effort fetch of the WHQL-signed VirtIO drivers for Windows 11 ARM64: without the
-        // network's the guest has no network, without the serial ports' no clipboard.
-        if self.setup.guest == Guest::Windows {
+        // Older unattended installs can continue offline. Express needs the network
+        // before sign-in and the serial port for the final Tools check.
+        if info.windows_express {
+            self.control.windows_virtio(&self.setup.downloads, self.transport)?;
+        } else if self.setup.guest == Guest::Windows {
             for virtio in virtio_win::DRIVERS {
                 if let Err(err) = virtio.fetch(self.transport, &self.setup.downloads) {
                     eprintln!(
@@ -346,45 +388,48 @@ impl RealSteps<'_> {
     }
 
     /// The answers on a disc, and for Windows the driver on a stick, then the machine started.
-    fn start_installer(&mut self) -> Result<(), StepError> {
+    fn start_installer(&mut self, express: bool) -> Result<(), StepError> {
         let folder = self.folder();
         let answers = folder.join("answers");
         let _ = fs::remove_dir_all(&answers);
         fs::create_dir_all(&answers).map_err(|e| StepError::new(e.to_string()))?;
-        let account = self
-            .setup
-            .account
-            .clone()
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| windows::account_name(&self.setup.mac_user));
-        let secret = self.setup.password.clone().ok_or_else(|| {
-            StepError::coded(
-                "password_missing",
-                "Guesthouse no longer has the password it was to give this machine's account. Try again from the app, which has it.",
-            )
-        })?;
-        password::check(&secret).map_err(|m| StepError::coded("password_invalid", m))?;
-        // Setup's language, from the disc's own list: with none named Setup asks for it and
-        // for the keyboard, and naming one the disc does not carry stops it.
-        let ui_language = match self.setup.guest {
-            Guest::Windows => installer_of(&folder)
-                .and_then(|disc| self.control.read_windows_disc(&disc, windows::LANGUAGES_FILE).ok())
-                .and_then(|text| windows::disc_ui_language(&text)),
-            Guest::Ubuntu | Guest::Debian | Guest::Fedora => None,
+        let (account, secret) = if express {
+            (String::new(), String::new())
+        } else {
+            let account = self
+                .setup
+                .account
+                .clone()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| windows::account_name(&self.setup.mac_user));
+            let secret = self.setup.password.clone().ok_or_else(|| {
+                StepError::coded(
+                    "password_missing",
+                    "Guesthouse no longer has the guest password. Try again from the app, which has it.",
+                )
+            })?;
+            password::check(&secret).map_err(|m| StepError::coded("password_invalid", m))?;
+            (account, secret)
         };
         let label = match self.setup.guest {
             Guest::Windows => {
-                let text = windows::autounattend(&windows::Answers {
+                let language = setting(&folder, "installer_language");
+                let answers_data = windows::Answers {
                     account: &account,
                     password: &secret,
                     computer_name: WINDOWS_COMPUTER_NAME,
-                    edition: WINDOWS_EDITION,
-                    ui_language: ui_language.as_deref(),
+                    edition: windows::EDITION,
+                    ui_language: language.as_deref(),
                     time_zone: Some(windows::host_time_zone()),
                     lean: self.setup.lean,
-                });
-                fs::write(answers.join("autounattend.xml"), text)
-                    .map_err(|e| StepError::new(e.to_string()))?;
+                };
+                let text = if express {
+                    windows::express_answers(&answers_data)
+                } else {
+                    windows::autounattend(&answers_data)
+                };
+                let answer_file = answers.join("autounattend.xml");
+                fs::write(&answer_file, text).map_err(|e| StepError::new(e.to_string()))?;
                 if self.setup.lean {
                     fs::write(answers.join(crate::lean::SCRIPT), crate::lean::LEAN_SCRIPT)
                         .and_then(|()| {
@@ -393,18 +438,30 @@ impl RealSteps<'_> {
                         .map_err(|e| StepError::new(e.to_string()))?;
                     crate::lean::write_lean(&folder, true).map_err(|e| StepError::new(e.to_string()))?;
                 }
-                let dir = self
-                    .lab_folder(driver::SETUP)
-                    .or_else(|| driver::kept_package(&self.setup.downloads))
-                    .ok_or_else(|| {
-                        StepError::coded(
-                            "no_driver",
-                            "The driver's files were not found. Download them again.",
-                        )
-                    })?;
-                let mut files = driver::package_files(&dir).map_err(|m| StepError::coded("no_driver", m))?;
-                for virtio in virtio_win::DRIVERS {
-                    files.extend(virtio.kept_files(&self.setup.downloads).unwrap_or_default());
+                let mut files = if express && self.lab_folder(driver::SETUP).is_none() {
+                    self.express_package()?
+                } else {
+                    let dir = self
+                        .lab_folder(driver::SETUP)
+                        .or_else(|| driver::kept_package(&self.setup.downloads))
+                        .ok_or_else(|| {
+                            StepError::coded(
+                                "no_driver",
+                                "The driver's files were not found. Download them again.",
+                            )
+                        })?;
+                    driver::package_files(&dir).map_err(|m| StepError::coded("no_driver", m))?
+                };
+                if express {
+                    // Setup on ARM64 can miss the second DVD during its initial scan.
+                    // It also checks the root of removable media. Only the credential-free
+                    // Express answer file may stay on the repair stick after first logon.
+                    files.push(answer_file);
+                    files.extend(self.control.windows_virtio(&self.setup.downloads, self.transport)?);
+                } else {
+                    for virtio in virtio_win::DRIVERS {
+                        files.extend(virtio.kept_files(&self.setup.downloads).unwrap_or_default());
+                    }
                 }
                 // The first logon's script, the first start's display/ready script, the
                 // start-time task's script and the pre-allocated status file go on the stick
@@ -413,7 +470,7 @@ impl RealSteps<'_> {
                 let first_start = folder.join(windows::FIRST_START_FILE);
                 let start_task = folder.join(windows_task::START_TASK_FILE);
                 let status_file = folder.join(windows::STATUS_FILE);
-                fs::write(&first_logon, windows::first_logon_script_with(self.setup.remote_access))
+                fs::write(&first_logon, windows::logon_script(self.setup.remote_access, express))
                     .map_err(|e| StepError::new(format!("Cannot write the first logon's script: {e}")))?;
                 fs::write(&first_start, windows::first_start_script())
                     .map_err(|e| StepError::new(format!("Cannot write the first start's script: {e}")))?;
@@ -528,6 +585,12 @@ impl RealSteps<'_> {
                 ));
             }
             let elapsed = self.control.now_ms() - began;
+            if self.setup.guest == Guest::Windows && state == "off" && elapsed >= 15_000 {
+                return Err(StepError::coded(
+                    "windows_off",
+                    "Windows stopped before setup finished. Try again to continue.",
+                ));
+            }
             if elapsed >= max_ms {
                 return Err(StepError::coded(
                     "timeout",
@@ -545,12 +608,14 @@ impl RealSteps<'_> {
         }
     }
 
-    /// The system installed from the installer and the answers disc. However the step ends, the
-    /// disc is gone afterwards: the answers hold the account's password, nothing after this step
-    /// reads them, and doing the step again makes a new disc.
-    fn install_system(&mut self, progress: Progress) -> Result<Ended, StepError> {
-        let ended = self.install_system_from_answers(progress);
-        self.forget_answers()?;
+    /// Always remove a disc containing a password, even if the install fails.
+    fn install_system(&mut self, express: bool, progress: Progress) -> Result<Ended, StepError> {
+        let ended = self.install_system_from_answers(express, progress);
+        // An Express disc contains no credentials. Keep it through an interrupted
+        // Setup until the runner has durably advanced to the driver step.
+        if !express || matches!(ended, Ok(Ended::Stopped)) {
+            self.forget_answers()?;
+        }
         ended
     }
 
@@ -583,17 +648,29 @@ impl RealSteps<'_> {
         Ok(())
     }
 
-    fn install_system_from_answers(&mut self, progress: Progress) -> Result<Ended, StepError> {
-        self.fresh_disk()?;
-        self.start_installer()?;
+    fn install_system_from_answers(&mut self, express: bool, progress: Progress) -> Result<Ended, StepError> {
+        let prepared = express && setting(&self.folder(), "answer_disc").is_some();
+        // A failed launch leaves the DVD attached. It is safe to answer its boot
+        // prompt again only on a fresh start with a provably unwritten sparse disk.
+        let boot_disc = !express || self.can_boot_express_disc(prepared)?;
+        if prepared {
+            self.resume_windows()?;
+        } else {
+            // MakeDisk already made a blank disk and variables. Never truncate an Express
+            // disk or reset its boot order when rejoining Windows Setup.
+            if !express {
+                self.fresh_disk()?;
+            }
+            self.start_installer(express)?;
+        }
         let guest = self.setup.guest;
         let id = self.setup.id.clone();
         let usual = match guest {
-            Guest::Windows => SYSTEM_INSTALL_MAX_MS,
+            Guest::Windows => 25 * 60_000,
             Guest::Ubuntu => UBUNTU_INSTALL_USUAL_MS,
             Guest::Debian | Guest::Fedora => DEBIAN_INSTALL_USUAL_MS,
         };
-        if guest == Guest::Windows {
+        if guest == Guest::Windows && boot_disc {
             self.pass_boot_prompt()?;
         }
         let heard = self.wait_for_watching(
@@ -642,40 +719,63 @@ impl RealSteps<'_> {
         Ok(Ended::Done)
     }
 
-    fn install_driver(&mut self, progress: Progress) -> Result<Ended, StepError> {
+    fn install_driver(&mut self, express: bool, progress: Progress) -> Result<Ended, StepError> {
         if self.setup.guest.is_linux() {
             return self.linux_driver(progress);
         }
-        let heard = self.wait_for(DRIVER_MAX_MS, DRIVER_MAX_MS, 0, progress, |text| {
-            if let Some(line) = text.lines().find(|l| l.contains(windows::marker::DRIVER_FAILED)) {
+        if express {
+            self.forget_answers()?;
+            set_keys(&self.folder(), &[("installer", None)])?;
+            self.resume_windows()?;
+        }
+        let heard = self.wait_for(DRIVER_MAX_MS, 2 * 60_000, 0, progress, |text| {
+            let text = if express { windows_express::latest_logon(text) } else { text };
+            let last = text.lines().rev().map(str::trim).find(|line| {
+                *line == windows::marker::DRIVER_INSTALLED || line.starts_with(windows::marker::DRIVER_FAILED)
+            })?;
+            if let Some(line) = last.strip_prefix(windows::marker::DRIVER_FAILED) {
                 let code = line.rsplit(' ').next().unwrap_or("").trim().to_string();
                 return Some(Err(StepError {
-                    message: format!("Windows turned the driver away with error {code}."),
+                    message: format!("Windows could not install Kosmodrom ({code}). Run guesthouse-first-logon.ps1 from the RUXN drive in an administrator PowerShell window, then try again."),
                     code: Some(code),
                 }));
             }
-            text.contains(windows::marker::DRIVER_INSTALLED).then_some(Ok(()))
+            Some(Ok(()))
         })?;
         Ok(if heard.is_some() { Ended::Done } else { Ended::Stopped })
     }
 
     fn first_start(&mut self, info: &InstallInfo, progress: Progress) -> Result<Ended, StepError> {
         let folder = self.folder();
-        set_keys(&folder, &[("installer", None), (DISK_IMAGE_KEY, None)])?;
+        set_keys(&folder, &[("installer", None), ("installer_language", None), (DISK_IMAGE_KEY, None)])?;
         self.forget_answers()?;
         match self.setup.guest {
             Guest::Windows => {
                 if info.status_of(Step::InstallDriver) == StepStatus::Skipped {
-                    set_keys(&folder, &[("stick", None)])?;
+                    if info.windows_express {
+                        self.keep_update_task();
+                        return self.complete_express(info);
+                    }
+                    set_keys(&folder, &[("stick", None), ("installer_driver", None)])?;
                     let _ = fs::remove_file(folder.join("stick.img"));
                     return Ok(Ended::Done);
+                }
+                if info.windows_express {
+                    self.resume_windows()?;
                 }
                 // On Try Again the stick still has the preceding failure. Wait for the next
                 // sign-in's result, but accept a verified success even if it is already there.
                 let previous = self.control.serial(&self.setup.id);
-                let seen = display_failures(&previous).count();
+                let previous = if info.windows_express {
+                    windows_express::latest_logon(&previous)
+                } else {
+                    previous.as_str()
+                };
+                let seen = display_failures(previous).count();
                 let heard = self
-                    .wait_for(FIRST_START_MAX_MS, FIRST_START_MAX_MS, 0, progress, |text| {
+                    .wait_for(FIRST_START_MAX_MS, 90_000, 0, progress, |text| {
+                        let text =
+                            if info.windows_express { windows_express::latest_logon(text) } else { text };
                         if text.lines().any(|line| line.trim() == windows::marker::FIRST_START) {
                             return Some(Ok(text.to_owned()));
                         }
@@ -683,15 +783,21 @@ impl RealSteps<'_> {
                     })
                     .map_err(|error| {
                         if error.code.as_deref() == Some("timeout") {
-                            display_failures(&previous).next_back().map(display_error).unwrap_or(error)
+                            display_failures(previous).next_back().map(display_error).unwrap_or(error)
                         } else {
                             error
                         }
                     })?;
                 if let Some(said) = heard {
+                    if info.windows_express && !self.verify_express(&said, progress)? {
+                        return Ok(Ended::Stopped);
+                    }
                     // Its driver's version and its start-time task, as it reported them.
                     driver_update::note_install(&folder, &said);
-                    set_keys(&folder, &[("stick", None)])?;
+                    if info.windows_express {
+                        return self.complete_express(info);
+                    }
+                    set_keys(&folder, &[("stick", None), ("installer_driver", None)])?;
                     let _ = fs::remove_file(folder.join("stick.img"));
                     Ok(Ended::Done)
                 } else {
@@ -712,8 +818,8 @@ impl Steps for RealSteps<'_> {
         match step {
             Step::Fetch => self.fetch(info, progress),
             Step::MakeDisk => self.make_disk(),
-            Step::InstallSystem => self.install_system(progress),
-            Step::InstallDriver => self.install_driver(progress),
+            Step::InstallSystem => self.install_system(info.windows_express, progress),
+            Step::InstallDriver => self.install_driver(info.windows_express, progress),
             Step::FirstStart => self.first_start(info, progress),
         }
     }
