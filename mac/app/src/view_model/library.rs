@@ -84,6 +84,33 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
             is_error: false,
         });
     }
+    if entry.serial_console_dir().is_some() {
+        let detail = if entry.linux_iso().is_some() {
+            "If the installer has no picture, try the serial console. \
+             After installation, shut down and eject the ISO in Storage."
+        } else {
+            "Use Terminal to access the guest if it has a serial login prompt."
+        };
+        banners.push(OverviewBannerVm {
+            id: "linux_serial".into(),
+            title: "Linux serial console".into(),
+            detail: detail.into(),
+            action_label: "Open Serial Console".into(),
+            action_id: "open_serial".into(),
+            is_error: false,
+        });
+    } else if entry.linux_iso().is_some() {
+        banners.push(OverviewBannerVm {
+            id: "linux_iso".into(),
+            title: "Linux installer ISO attached".into(),
+            detail: "After installation, shut down and eject the ISO in Storage. \
+                     Start the machine again to boot from disk."
+                .into(),
+            action_label: "Open Storage".into(),
+            action_id: "open_storage".into(),
+            is_error: false,
+        });
+    }
     if !busy && auto_snapshot::latest(&app.machines_dir(), &m.id).ok().flatten().is_some() {
         banners.push(OverviewBannerVm {
             id: "auto_snapshot".into(),

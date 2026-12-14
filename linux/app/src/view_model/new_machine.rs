@@ -126,6 +126,7 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
         },
         place: place_line(dialog),
         can_keep_place: !dialog.place.is_empty(),
+        show_all_settings: true,
         cards,
         driver: driver_row(dialog),
         account: kind.filter(|kind| *kind != Kind::Plain).map(|kind| AccountVm {

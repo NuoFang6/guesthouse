@@ -1,6 +1,6 @@
 # Guesthouse for macOS
 
-A Mac app that runs a Windows or Ubuntu virtual machine on Apple silicon, with the machine drawing on the Mac's own GPU. The desktop window (`mac/app`) uses the shared GPUI UI (`shared/ui`), the viewer (`mac/screen`) is a standalone AppKit/Metal window with a floating top pill, and a background agent (`mac/Agent`) owns the running machines so they carry on when the app quits. It shares its rules with the Linux and Windows hosts through the crates in `shared/`, and the Mac's part of it is `mac/host`.
+A Mac app that runs Windows and Linux virtual machines on Apple silicon. Guests with a matching Kosmodrom driver can use the Mac's GPU. The desktop window (`mac/app`) uses the shared GPUI UI (`shared/ui`), the viewer (`mac/screen`) is a standalone AppKit/Metal window with a floating top pill, and a background agent (`mac/Agent`) owns the running machines so they carry on when the app quits. It shares its rules with the Linux and Windows hosts through the crates in `shared/`, and the Mac's part of it is `mac/host`.
 
 I'm saying the awkward parts first, because you should know them before you build it.
 
@@ -10,9 +10,25 @@ I'm saying the awkward parts first, because you should know them before you buil
 - It is not on the App Store and won't be. The App Store's sandbox would not let it do this. You build it, or you take a build signed with a Developer ID.
 - It needs macOS 27 and a Mac with Apple silicon.
 
+## Installing Linux
+
+In **New Machine**, choose **Express Linux Install** for Ubuntu 26.04, Fedora 45 or Debian 13 with GNOME, KDE Plasma or Minimal (Weston). Guesthouse downloads the image, checks it against the distribution's published checksum and sets up the account, desktop and drivers. You can also supply a local image for the selected release. Use the ARM64 live-server ISO for Ubuntu, the generic ARM64 cloud archive for Debian or the generic aarch64 cloud image for Fedora.
+
+Choose **Custom Linux ISO** to run a distribution's own installer. Use an ARM64 (aarch64) ISO that boots via UEFI and supports the virtual hardware, including NVMe and USB. Choose the CPU count, memory and disk size, then click **Create**. Guesthouse starts the machine with a blank disk and the ISO attached read-only. Keep the ISO at its original location until you eject it.
+
+For a recognized Alpine Standard aarch64 ISO, Guesthouse attaches a temporary read-only configuration disc. It tells Alpine to load `simpledrm` when its modules become available, so the login prompt appears in the viewer. The original ISO stays unchanged. Guesthouse skips this step if the ISO already contains an Alpine configuration overlay.
+
+If the screen stays on the boot menu or goes blank, open **Overview → Open Serial Console** and press Return. This connects Terminal to the guest's serial port. As a fallback on Alpine, sign in as `root` and run `modprobe simpledrm`.
+
+When installation finishes, shut down the guest, choose **Storage → Linux installer ISO → Eject** and start the machine from disk. The serial console remains available while the machine runs. With a custom ISO, install your preferred desktop in the guest.
+
+On **Alpine Standard 3.25 aarch64**, builds that include the [Alpine graphics packages](../guest/drivers/linux-pvg/package/alpine/README.md) also prepare Kosmodrom for a normal `setup-alpine` installation in `sys` mode. Keep networking enabled and choose a package mirror. On the first disk boot OpenRC checks the LTS kernel version and package signatures, downloads dependencies from Alpine and loads the driver. Kosmodrom takes over the display automatically when ready. Other distributions need their own compatible driver.
+
+If the kernel does not match the bundled module, the guest can keep using `simpledrm`. Check `/var/log/guesthouse-kosm.log` in the guest. If a mirror was unavailable, reboot with networking or run `rc-service guesthouse-kosm start` before starting the desktop. An existing installation does not receive APKs just by starting it with a newer Guesthouse app.
+
 ## What works
 
-- Making a machine from a disk image, or installing Windows 11 for ARM from an ISO you give it, or Ubuntu, which it downloads and checks against Ubuntu's checksums. The app installs Ubuntu with GNOME. The agent's install request also takes Debian 13 and Fedora 45, each downloaded and checked against the sums its project publishes (`mac/host/src/install/debian.rs`, `fedora.rs`); the app doesn't offer them.
+- Making a machine from a disk image, installing Windows 11 for ARM from an ISO you give it, or installing Linux as described above.
 - Starting, shutting down and turning off a machine, with the machine's screen in a window, the keyboard and the mouse.
 - Copied text shared between the Mac and a Linux or Windows machine while its window is open: what you copy on the Mac can be pasted in the machine once you are at its window, and what is copied there on the Mac. Text only, up to 1 MiB, with a switch for each machine under Sharing, off until you turn it on (`clipboard` in its machine.json). The guest's end is a helper in the Linux driver package's desktop (`guest/drivers/linux-pvg/package/desktop/clipboard`), which needs `wl-clipboard`. The way back to the Mac needs a desktop with Wayland's data-control protocol, which Plasma has; it has been tried with Fedora and Plasma only. A Windows machine's end is `guest/drivers/windows-pvg/clipboard/`, which its install compiles in the guest and starts at every sign-in; it needs virtio-win's serial driver (`vioser`), which the install takes from virtio-win's pinned ISO and puts in at the first logon. The helper runs with the person's ordinary rights, and vioser's ports let only SYSTEM and administrators open them, so the helper's install also gives vioser's port class read and write for the people signed in at the machine (and no one else) and restarts the serial device; a helper that is in but whose port is still shut to them is reported as not in (`0xportclosed`). It has been tried both ways on a Windows 11 ARM machine, with the helper started at sign-in by an administrator's account with UAC on; a standard account has not been tried.
 - Linux and Windows machines have Intel HD Audio with a line out. It plays through the Mac when QEMU has CoreAudio support and `sound` in the machine's `machine.json` is on (the default). Otherwise the card is still present and silent.
@@ -30,7 +46,7 @@ I'm saying the awkward parts first, because you should know them before you buil
 
 ## What doesn't work yet
 
-- There is no stable release yet, only nightly builds. The nightly builds are signed with a Developer ID and notarised. The Windows and Linux guest driver packages are published, and an install downloads them.
+- There is no stable release yet, only nightly builds. The nightly builds are signed with a Developer ID and notarised. Automatic installs download the published Windows or Linux guest driver packages.
 - Windows needs an installer you download yourself. Microsoft's page can't be automated.
 - There is no video encode for a guest, and the Windows driver offers Direct3D 11 no video decoder (it reports no decoder profiles), so only Media Foundation reaches the decode.
 - A snapshot of a running machine. A machine has to be turned off to take one or go back to one, and its disk has to be on an APFS volume with its folder.

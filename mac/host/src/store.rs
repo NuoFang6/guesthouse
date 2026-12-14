@@ -77,6 +77,9 @@ struct Settings {
     firmware_vars: Option<String>,
     #[serde(default)]
     stick: Option<String>,
+    /// Keep a serial console available after a manual Linux install, even without the ISO.
+    #[serde(default)]
+    manual_linux: bool,
     /// Set only while a machine is being installed.
     #[serde(default)]
     installer: Option<String>,
@@ -562,6 +565,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         firmware_vars: resolve(folder, vars),
         stick: settings.stick.as_deref().map(|path| resolve(folder, path)),
         disc: settings.disc.as_deref().map(|path| resolve(folder, path)),
+        manual_linux: settings.kind == crate::launch::LINUX && settings.manual_linux,
         installer: settings.installer.as_deref().map(|path| resolve(folder, path)),
         answer_disc: settings.answer_disc.as_deref().map(|path| resolve(folder, path)),
         installer_boot: installer_boot(folder, settings),

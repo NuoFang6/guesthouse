@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Making a machine from files the person already has, and renaming one.
 //!
-//! A new machine is a folder in the machines folder holding clones (or, off APFS, copies) of
-//! the disk image and firmware files, and a `machine.json` in the format `store.rs` reads.
+//! A new machine gets the firmware files and either a copy of an existing disk or an empty
+//! disk for an installation from an ISO. Its `machine.json` is in the format `store.rs` reads.
 //! Everything is checked first, and every problem comes back as a plain sentence, so the sheet
 //! can show them all at once instead of one at a time.
 
@@ -13,6 +13,9 @@ use serde::Deserialize;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+mod manual;
+pub use manual::{create_linux_iso, eject_linux_iso, linux_iso};
 
 /// Windows 11 asks for 4 GB; below 2 GB it does not get through setup or start reliably.
 pub const MIN_MEMORY_MB: u64 = 2048;
@@ -64,7 +67,7 @@ pub fn hardware_problems(cores: u32, memory_mb: u64, host_cores: u32, host_memor
     }
     let most = host_memory_mb.saturating_sub(HOST_RESERVE_MB);
     if memory_mb < MIN_MEMORY_MB {
-        found.push(format!("Memory: at least {} GB, or Windows will not run well.", MIN_MEMORY_MB / 1024));
+        found.push(format!("Memory: choose at least {} GB.", MIN_MEMORY_MB / 1024));
     } else if memory_mb > most {
         found.push(format!(
             "Memory: this Mac has {} GB, and {} GB stay with macOS, so at most {} GB.",
@@ -79,6 +82,18 @@ pub fn hardware_problems(cores: u32, memory_mb: u64, host_cores: u32, host_memor
 /// Every reason `request` cannot be made into a machine in `machines`, in plain words. Empty
 /// means it can.
 pub fn problems(machines: &Path, request: &NewMachine) -> Vec<String> {
+    let mut found = common_problems(machines, request);
+    found.extend(file_problem("The disk image", &request.disk));
+    if request.disk.is_file() && is_qcow2(&request.disk) {
+        found.push(
+            "The disk image is in qcow2 format. Guesthouse starts raw images (usually .img); convert it with qemu-img first."
+                .into(),
+        );
+    }
+    found
+}
+
+fn common_problems(machines: &Path, request: &NewMachine) -> Vec<String> {
     let mut found = Vec::new();
     found.extend(name_problem(machines, None, &request.name));
     found.extend(hardware_problems(
@@ -87,13 +102,6 @@ pub fn problems(machines: &Path, request: &NewMachine) -> Vec<String> {
         request.host_cores,
         request.host_memory_mb,
     ));
-    found.extend(file_problem("The disk image", &request.disk));
-    if request.disk.is_file() && is_qcow2(&request.disk) {
-        found.push(
-            "The disk image is in qcow2 format. Guesthouse starts raw images (usually .img); convert it with qemu-img first."
-                .into(),
-        );
-    }
     found.extend(file_problem("The firmware code file", &request.firmware_code));
     found.extend(file_problem("The firmware variables file", &request.firmware_vars));
     if let Some(dir) = request.disk_folder.as_deref().filter(|p| !p.as_os_str().is_empty()) {
@@ -184,6 +192,15 @@ pub fn create(machines: &Path, request: &NewMachine) -> Result<String, Vec<Strin
     if !found.is_empty() {
         return Err(found);
     }
+    make_machine(machines, request, None)
+}
+
+struct LinuxIso {
+    path: PathBuf,
+    disk_bytes: u64,
+}
+
+fn make_machine(machines: &Path, request: &NewMachine, iso: Option<LinuxIso>) -> Result<String, Vec<String>> {
     let id = pick_id(machines, &request.name).map_err(|problem| vec![problem])?;
     let folder = machines.join(&id);
     fs::create_dir_all(machines).map_err(|e| vec![format!("Cannot make {}: {e}", machines.display())])?;
@@ -200,23 +217,21 @@ pub fn create(machines: &Path, request: &NewMachine) -> Result<String, Vec<Strin
         let _ = fs::remove_dir_all(&folder);
         return Err(vec![format!("A disk image already exists at {}", target.display())]);
     }
-    if let Err(problem) = fill(&folder, request, custom_disk.as_deref()) {
+    if let Err(problem) = fill(&folder, request, custom_disk.as_deref(), iso) {
         let _ = fs::remove_dir_all(&folder);
-        if let Some(ref target) = custom_disk {
-            let _ = fs::remove_file(target);
-        }
         return Err(vec![problem]);
     }
     Ok(id)
 }
 
-fn fill(folder: &Path, request: &NewMachine, custom_disk: Option<&Path>) -> Result<(), String> {
-    let mut files = vec![
-        (&request.firmware_code, folder.join(CODE_FILE)),
-        (&request.firmware_vars, folder.join(VARS_FILE)),
-    ];
-    let disk_dest = custom_disk.map_or_else(|| folder.join(DISK_FILE), Path::to_path_buf);
-    files.insert(0, (&request.disk, disk_dest));
+fn fill(
+    folder: &Path,
+    request: &NewMachine,
+    custom_disk: Option<&Path>,
+    iso: Option<LinuxIso>,
+) -> Result<(), String> {
+    let files =
+        [(&request.firmware_code, folder.join(CODE_FILE)), (&request.firmware_vars, folder.join(VARS_FILE))];
     for (from, to) in files {
         clone_or_copy(from, &to)
             .map_err(|e| format!("Cannot copy {} into the machine's folder: {e}", from.display()))?;
@@ -224,7 +239,7 @@ fn fill(folder: &Path, request: &NewMachine, custom_disk: Option<&Path>) -> Resu
     let disk_entry = custom_disk.map_or_else(|| DISK_FILE.to_string(), |p| p.display().to_string());
     let mut settings = serde_json::json!({
         "name": request.name.trim(),
-        "kind": "windows",
+        "kind": if iso.is_some() { crate::launch::LINUX } else { crate::launch::WINDOWS },
         "cores": request.cores,
         "memory_mb": request.memory_mb,
         "disk": disk_entry,
@@ -235,7 +250,25 @@ fn fill(folder: &Path, request: &NewMachine, custom_disk: Option<&Path>) -> Resu
         let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         settings["disk_folder"] = real_dir.display().to_string().into();
     }
-    write_settings(folder, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
+    let disk_dest = custom_disk.map_or_else(|| folder.join(DISK_FILE), Path::to_path_buf);
+    let disk_result = if let Some(iso) = iso {
+        settings["manual_linux"] = true.into();
+        settings["installer"] = iso.path.display().to_string().into();
+        // Only clean up a disk we created. Another machine may have taken the name in the meantime.
+        fs::File::create_new(&disk_dest)
+            .map_err(|e| format!("Cannot create {}: {e}", disk_dest.display()))?
+            .set_len(iso.disk_bytes)
+    } else {
+        clone_or_copy(&request.disk, &disk_dest)
+    };
+    let result =
+        disk_result.map_err(|e| format!("Cannot make {}: {e}", disk_dest.display())).and_then(|()| {
+            write_settings(folder, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
+        });
+    if result.is_err() && custom_disk.is_some() {
+        let _ = fs::remove_file(disk_dest);
+    }
+    result
 }
 
 /// An APFS clone: instant, and no space used until one side changes. A copy where the folder

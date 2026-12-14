@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Maintainer: Guesthouse contributors <144541403+s3k000@users.noreply.github.com>
+# Use stage.sh to supply version, Mesa pin, and local sources.
+pkgname=guesthouse-kosm-mesa
+pkgver=@VERSION@
+pkgrel=7
+_commit=@MESA_COMMIT@
+pkgdesc="Kosmodrom Vulkan driver for Guesthouse with OpenGL through Zink"
+url="https://github.com/ruxnlabs/guesthouse"
+arch="aarch64"
+license="MIT AND GPL-2.0-or-later"
+depends="vulkan-loader mesa-dri-gallium"
+subpackages="$pkgname-openrc"
+depends_openrc="$pkgname=$pkgver-r$pkgrel"
+makedepends="
+	bison clang23-dev expat-dev flex libclc libclc-dev libdisplay-info-dev
+	libdrm-dev libx11-dev libxcb-dev libxext-dev libxfixes-dev
+	libxrandr-dev libxshmfence-dev linux-headers llvm23-dev
+	meson py3-mako py3-packaging py3-yaml python3 samurai spirv-llvm-translator-dev
+	spirv-tools-dev wayland-dev zlib-dev zstd-dev
+	"
+source="
+	mesa-$_commit.tar.gz
+	wayland-protocols-1.50.tar.xz
+	kosm.sh
+	10-guesthouse-kosm.conf
+	20-guesthouse-kosm.conf
+	xfwm4.xml
+	guesthouse-xfce.initd
+	guesthouse-udev.initd
+	push-descriptor-template.patch
+	"
+builddir="$srcdir/mesa"
+
+prepare() {
+	default_prepare
+	# Alpine 3.25 ships 1.49. Keep Mesa's own pinned release local.
+	mv "$srcdir/wayland-protocols-1.50" subprojects/
+}
+
+build() {
+	# Only mesa_clc needs LLVM to compile the driver's OpenCL kernels.
+	export PATH="/usr/lib/llvm23/bin:$PATH"
+	meson setup build --prefix=/usr --libdir=lib --buildtype=release \
+		--wrap-mode=nodownload -Db_ndebug=true -Db_lto=false \
+		-Dgallium-drivers= -Dvulkan-drivers=kosmickrisp \
+		-Dkosmickrisp-bridge=kosm -Dvulkan-manifest-per-architecture=true \
+		-Dplatforms=x11,wayland -Dvideo-codecs= \
+		-Degl=disabled -Dgbm=disabled -Dglx=disabled -Dglvnd=disabled \
+		-Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+		-Dllvm=enabled -Dshared-llvm=enabled -Dmesa-clc=enabled \
+		-Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled \
+		-Dc_args=-Wno-error=nonnull -Dcpp_args=-Wno-error=nonnull
+	ninja -C build -j"${JOBS:-2}" \
+		src/kosmickrisp/vulkan/libvulkan_kosmickrisp.so \
+		src/kosmickrisp/vulkan/kosmickrisp_mesa_icd.aarch64.json
+}
+
+check() {
+	sh -n "$srcdir/guesthouse-xfce.initd"
+	sh -n "$srcdir/guesthouse-udev.initd"
+	cd build/src/kosmickrisp/vulkan
+	grep -q '/usr/lib/libvulkan_kosmickrisp.so' kosmickrisp_mesa_icd.aarch64.json
+	readelf --dyn-syms -W libvulkan_kosmickrisp.so | grep -qw vk_icdGetInstanceProcAddr
+}
+
+package() {
+	local vk=build/src/kosmickrisp/vulkan
+	install -Dm755 "$vk/libvulkan_kosmickrisp.so" -t "$pkgdir/usr/lib"
+	install -Dm644 "$vk/kosmickrisp_mesa_icd.aarch64.json" -t "$pkgdir/usr/share/vulkan/icd.d"
+	install -Dm644 "$srcdir/kosm.sh" "$pkgdir/etc/profile.d/guesthouse-kosm.sh"
+	install -Dm644 "$srcdir/10-guesthouse-kosm.conf" "$pkgdir/usr/share/drirc.d/10-guesthouse-kosm.conf"
+	install -Dm644 "$srcdir/20-guesthouse-kosm.conf" "$pkgdir/usr/share/X11/xorg.conf.d/20-guesthouse-kosm.conf"
+	# Xfwm's auto mode tries GLX on native Xorg. Use XPresent for fresh
+	# sessions without overriding a user's existing xfconf settings.
+	install -Dm644 "$srcdir/xfwm4.xml" "$pkgdir/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
+	install -Dm755 "$srcdir/guesthouse-xfce.initd" "$pkgdir/etc/init.d/guesthouse-xfce"
+	install -Dm755 "$srcdir/guesthouse-udev.initd" "$pkgdir/etc/init.d/guesthouse-udev"
+	mkdir -p "$pkgdir/etc/runlevels/default" "$pkgdir/etc/runlevels/sysinit"
+	ln -s ../../init.d/guesthouse-xfce "$pkgdir/etc/runlevels/default/guesthouse-xfce"
+	ln -s ../../init.d/guesthouse-udev "$pkgdir/etc/runlevels/sysinit/guesthouse-udev"
+	install -Dm644 docs/license.rst "$pkgdir/usr/share/licenses/$pkgname/license.rst"
+	cp -R licenses/. "$pkgdir/usr/share/licenses/$pkgname/"
+	echo "$_commit" > "$pkgdir/usr/share/licenses/$pkgname/mesa-commit"
+}
+
+openrc() {
+	default_openrc
+	# Keep the boot links and the services they enable in the same package.
+	amove etc/runlevels
+}

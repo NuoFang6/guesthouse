@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! New Machine modal actions: Install Windows/Linux (`Op::Install`), Use Disk (`create`), Import (`carry`).
+//! New Machine modal actions: Install Windows/Linux (`Op::Install`), Custom Linux ISO / Use Disk (`create`), Import (`carry`).
 
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -22,17 +22,19 @@ use crate::view_model::devices::host_limits;
 pub enum MacNewKind {
     Windows,
     Linux,
+    LinuxIso,
     Disk,
     Import,
 }
 
 impl MacNewKind {
-    pub const ALL: [Self; 4] = [Self::Windows, Self::Linux, Self::Disk, Self::Import];
+    pub const ALL: [Self; 5] = [Self::Windows, Self::Linux, Self::LinuxIso, Self::Disk, Self::Import];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Windows => "Install Windows",
-            Self::Linux => "Install Linux",
+            Self::Linux => "Express Linux Install",
+            Self::LinuxIso => "Custom Linux ISO",
             Self::Disk => "Use an Existing Disk",
             Self::Import => "Import .guesthouse Machine",
         }
@@ -41,7 +43,10 @@ impl MacNewKind {
     pub fn note(self) -> &'static str {
         match self {
             Self::Windows => "Windows 11 ARM64 with automatic setup & Guesthouse display driver",
-            Self::Linux => "Ubuntu, Debian or Fedora ARM64 with Paravirtual Metal GPU",
+            Self::Linux => "Ubuntu, Debian or Fedora ARM64 with automatic setup and a graphics driver",
+            Self::LinuxIso => {
+                "Use the installer on an ARM64 UEFI ISO. Driver support varies by distribution."
+            }
             Self::Disk => "Create a VM from an existing .img / .raw / .qcow2 disk image",
             Self::Import => "Import an exported .guesthouse bundle",
         }
@@ -150,9 +155,11 @@ pub fn act(app: &mut App, action: NewMachineAction) {
                     return;
                 }
                 app.areas.new_machine.kind = Some(kind);
+                app.areas.new_machine.source_path.clear();
                 app.areas.new_machine.name = match kind {
                     MacNewKind::Windows => "Windows 11".into(),
                     MacNewKind::Linux => app.areas.new_machine.linux.guest.title().into(),
+                    MacNewKind::LinuxIso => "Linux".into(),
                     MacNewKind::Disk => "Custom VM".into(),
                     MacNewKind::Import => unreachable!(),
                 };
@@ -175,13 +182,23 @@ pub fn act(app: &mut App, action: NewMachineAction) {
         NewMachineAction::Back => app.areas.new_machine.kind = None,
         NewMachineAction::Cancel => app.areas.new_machine.open = false,
         NewMachineAction::ChooseDisc => {
-            app.choose_paths(
-                PathRequest::new(
-                    0,
-                    PathKind::Open { folders: false, multiple: false, accept: Some("Choose".into()) },
-                ),
-                super::PathFor::NewMachine(PathFor::Disc),
+            let mut request = PathRequest::new(
+                0,
+                PathKind::Open { folders: false, multiple: false, accept: Some("Choose".into()) },
             );
+            let st = &app.areas.new_machine;
+            let title = match st.kind {
+                Some(MacNewKind::LinuxIso) => Some("Choose a bootable ARM64 UEFI Linux ISO"),
+                Some(MacNewKind::Linux) if st.linux.guest == Guest::Ubuntu => {
+                    Some("Choose an Ubuntu ARM64 live server ISO")
+                }
+                _ => None,
+            };
+            if let Some(title) = title {
+                request.title = Some(title.into());
+                request.filters.push(FileFilter::new("Disc images", "iso"));
+            }
+            app.choose_paths(request, super::PathFor::NewMachine(PathFor::Disc));
         }
         NewMachineAction::ChoosePlace => {
             app.choose_paths(
@@ -287,7 +304,11 @@ fn submit_create(app: &mut App) {
             app.areas.new_machine.open = false;
             app.set_toast("Starting installation…", false);
         }
-        MacNewKind::Disk => {
+        MacNewKind::Disk | MacNewKind::LinuxIso => {
+            if st.source_path.is_empty() {
+                return;
+            }
+            let disk_gb = u64::from(st.disk_gb);
             let (host_cores, host_mem_mb) = host_limits(app);
             let firmware = firmware_dirs_for(app);
             let mut req = create::NewMachine {
@@ -310,16 +331,25 @@ fn submit_create(app: &mut App) {
                 move || {
                     (req.firmware_code, req.firmware_vars) =
                         find_firmware_files(&firmware).map_err(|why| vec![why])?;
-                    create::create(&dir, &req)
+                    if kind == MacNewKind::LinuxIso {
+                        create::create_linux_iso(&dir, &req, disk_gb)
+                    } else {
+                        create::create(&dir, &req)
+                    }
                 },
-                |app, res| {
+                move |app, res| {
                     app.areas.new_machine.creating = false;
                     match res {
                         Ok(id) => {
                             app.areas.new_machine.open = false;
-                            app.selected = Some(id);
+                            app.selected = Some(id.clone());
                             app.reload_machines();
-                            app.set_toast("Created machine", false);
+                            if kind == MacNewKind::LinuxIso {
+                                app.start_machine(&id);
+                                app.open_screen(&id);
+                            } else {
+                                app.set_toast("Created machine", false);
+                            }
                         }
                         Err(errs) => app.set_toast(errs.join("; "), true),
                     }

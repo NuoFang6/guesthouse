@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Maintainer: Guesthouse contributors <144541403+s3k000@users.noreply.github.com>
+# stage.sh fills in the driver version and the exact Alpine kernel ABI.
+_kver=@KVER@
+_krel=@KREL@
+_abi="$_kver-$_krel-lts"
+pkgname=guesthouse-kosm-lts
+pkgver=@VERSION@.$_kver.$_krel
+pkgrel=2
+pkgdesc="Kosmodrom graphics driver for Guesthouse on Alpine's LTS kernel"
+url="https://github.com/ruxnlabs/guesthouse"
+arch="aarch64"
+license="GPL-2.0-only AND MIT"
+# A newer kernel must be free to boot with simpledrm until its APK is ready.
+depends="linux-lts kmod"
+makedepends="linux-lts-dev=$_kver-r$_krel pahole"
+# Keep the module in linux-lts's own /lib/modules tree on Alpine 3.25.
+options="!strip !usrmerge"
+source="kosm.tar.gz"
+builddir="$srcdir"
+
+build() {
+	unset CFLAGS CPPFLAGS CXXFLAGS LDFLAGS
+	make -C "/lib/modules/$_abi/build" M="$builddir/driver" modules
+	strip --strip-debug driver/pvg.ko
+}
+
+check() {
+	test "$(modinfo -F vermagic driver/pvg.ko | cut -d' ' -f1)" = "$_abi"
+	modinfo -F alias driver/pvg.ko | grep -qi '^pci:v00001af4d000010f1'
+}
+
+package() {
+	# Alpine's kmod trigger indexes this kernel's PCI aliases. Both OpenRC's
+	# hwdrivers and udev load pvg only for a matching device and kernel.
+	install -Dm644 driver/pvg.ko "$pkgdir/lib/modules/$_abi/extra/pvg.ko"
+	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

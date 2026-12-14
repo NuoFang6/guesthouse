@@ -12,7 +12,7 @@ pub mod thumbnails;
 pub mod updates;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -63,6 +63,23 @@ impl MachineEntry {
 
     pub fn is_installing(&self) -> bool {
         self.state == "installing" || self.install.as_ref().is_some_and(|i| i.state == InstallPhase::Running)
+    }
+
+    pub fn linux_iso(&self) -> Option<&Path> {
+        if self.install.is_some() {
+            return None;
+        }
+        guesthouse_core::create::linux_iso(&self.machine)
+    }
+
+    pub fn can_eject_linux_iso(&self) -> bool {
+        matches!(self.state.as_str(), "off" | "stopped" | "failed") && self.linux_iso().is_some()
+    }
+
+    pub fn serial_console_dir(&self) -> Option<&Path> {
+        let launch = self.machine.launch.as_ref()?;
+        (self.is_running() && self.install.is_none() && launch.manual_linux)
+            .then_some(launch.run_dir.as_path())
     }
 }
 

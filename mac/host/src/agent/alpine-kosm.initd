@@ -1,0 +1,99 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Usage: rc-service guesthouse-kosm start. Enabled until the first successful
+# disk boot, so an offline installation can finish when networking is ready.
+
+description="Install the Guesthouse graphics driver"
+
+depend() {
+	need localmount
+	after networking
+	before display-manager lightdm gdm sddm greetd
+}
+
+# alpine-conf 3.23.0 strips only ttyS from the Linux console name. GRUB
+# expects a number after --unit, not ttyAMA0. Use the firmware console
+# for GRUB and leave the kernel's serial console argument alone.
+prepare_live_installer() (
+	src=$1
+	dest=$2
+	[ ! -e "$dest" ] && [ ! -L "$dest" ] || exit 0
+	mkdir -p "${dest%/*}" || exit 1
+	tmp=$(mktemp "$dest.XXXXXX") || exit 1
+	trap 'rm -f "$tmp"' EXIT
+	sed '/^grub_serial_config() {$/,/^}$/ {
+		/^[[:space:]]*unit="${unit#ttyS}"$/i\
+	if [ "$unit" = ttyAMA0 ]; then echo GRUB_TERMINAL=console; return 0; fi
+	}' "$src" > "$tmp" || exit 1
+	cmp -s "$src" "$tmp" && exit 0
+	sh -n "$tmp" && chmod 755 "$tmp" && mv "$tmp" "$dest"
+)
+
+install_kosm() (
+	cd /etc/guesthouse-kosm || exit 1
+	set -- ./guesthouse-kosm-lts-[0-9]*.apk ./guesthouse-kosm-mesa-[0-9]*.apk \
+		./guesthouse-kosm-mesa-openrc-[0-9]*.apk
+	[ "$#" -eq 3 ] && [ -f "$1" ] && [ -f "$2" ] && [ -f "$3" ] || exit 1
+
+	# The kernel package's version ends in the LTS ABI. Never let the
+	# solver change the installed kernel to match the supplied module.
+	release=$(uname -r)
+	abi=${release%-lts}
+	case "$1" in
+		*."${abi%-*}.${abi##*-}"-r*.apk) ;;
+		*) echo "No Guesthouse module for $release"; exit 1 ;;
+	esac
+	apk info --installed "linux-lts=${abi%-*}-r${abi##*-}" || exit 1
+
+	# Trust the bundled key only for this installation. Check all APKs
+	# against that key alone before adding the distribution keys for deps.
+	keys=$(mktemp -d /run/guesthouse-keys.XXXXXX) || exit 1
+	trap 'rm -rf "$keys"' EXIT
+	cp ./*.rsa.pub "$keys/" || exit 1
+	apk verify --keys-dir "$keys" "$@" || exit 1
+	for key in /lib/apk/keys/*.pub /etc/apk/keys/*.pub; do
+		if [ -f "$key" ]; then
+			cp "$key" "$keys/" || exit 1
+		fi
+	done
+	apk add --keys-dir "$keys" --timeout 10 --cache-predownload "$@" || exit 1
+	# pvg takes the framebuffer from simpledrm itself. Keeping simpledrm
+	# available also covers a later boot with a different kernel ABI.
+	modprobe pvg || exit 1
+	for dev in /sys/bus/pci/drivers/pvg/*; do
+		[ -f "$dev/kosm" ] && grep -qx up "$dev/kosm" || continue
+		for card in "$dev"/drm/card*/dev; do
+			[ -f "$card" ] && exit 0
+		done
+	done
+	echo "Kosmodrom has no active display"
+	exit 1
+)
+
+start() {
+	# setup-disk removes the live ISO's modloop service from its target.
+	if [ -L /etc/runlevels/sysinit/modloop ]; then
+		# /usr/local/sbin precedes /usr/sbin in the live login path.
+		# Only /etc is transferred to disk by lbu.
+		if apk info --installed 'alpine-conf=3.23.0-r0' >/dev/null; then
+			prepare_live_installer /usr/sbin/setup-disk /usr/local/sbin/setup-disk ||
+				ewarn "Could not prepare the Alpine serial console for GRUB"
+		fi
+		return 0
+	fi
+	rm -f /etc/profile.d/guesthouse-kosm-live.sh /etc/apk/protected_paths.d/guesthouse-kosm.list
+	case "$(cat /etc/alpine-release)" in
+		3.25.*) ;;
+		*) return 0 ;;
+	esac
+	log=/var/log/guesthouse-kosm.log
+	if install_kosm >>"$log" 2>&1; then
+		einfo "Guesthouse graphics ready"
+		rm -f /etc/runlevels/default/guesthouse-kosm /etc/init.d/guesthouse-kosm
+		rm -f /etc/guesthouse-kosm/guesthouse-kosm-*.apk /etc/guesthouse-kosm/*.rsa.pub
+		rmdir /etc/guesthouse-kosm
+	else
+		ewarn "Guesthouse graphics unavailable, see $log"
+	fi
+	return 0
+}

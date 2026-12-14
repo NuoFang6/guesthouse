@@ -411,7 +411,9 @@ fn use_an_existing_disk_creates_off_the_loop_and_the_sheet_waits() {
     std::fs::write(&disk, vec![0u8; 4096]).unwrap();
     let mut rig = Rig::new(tmp.path());
     rig.act(UiAction::OpenNewMachine);
-    rig.act(UiAction::NewMachine(guesthouse_ui::areas::new_machine::NewMachineAction::Pick(2)));
+    use crate::actions::new_machine::MacNewKind;
+    let disk_index = MacNewKind::ALL.iter().position(|&k| k == MacNewKind::Disk).unwrap();
+    rig.act(UiAction::NewMachine(guesthouse_ui::areas::new_machine::NewMachineAction::Pick(disk_index)));
     rig.app.areas.new_machine.source_path = disk.display().to_string();
     rig.act(UiAction::NewMachine(guesthouse_ui::areas::new_machine::NewMachineAction::Create));
 

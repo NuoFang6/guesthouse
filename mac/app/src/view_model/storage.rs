@@ -44,7 +44,19 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
 
     let choose_controller =
         off && entry.state != "paused" && !entry.is_installing() && m.kind == guesthouse_core::launch::LINUX;
-    if let Some(launch) = &m.launch {
+    if let Some(iso) = entry.linux_iso() {
+        let can_eject = entry.can_eject_linux_iso() && working.is_none();
+        area.disc = Some(DiscVm {
+            title: "Linux installer ISO".into(),
+            subtitle: iso.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            eject_label: "Eject".into(),
+            can_eject,
+            why_not: working
+                .or((!can_eject).then_some("Shut down the machine before ejecting the ISO."))
+                .map(String::from),
+            ..Default::default()
+        });
+    } else if let Some(launch) = &m.launch {
         let path = launch.disc.as_deref().or(launch.installer.as_deref());
         let blocked = working.or_else(|| crate::actions::storage::disc_blocked(app, entry));
         let locked = st.can_force(entry);

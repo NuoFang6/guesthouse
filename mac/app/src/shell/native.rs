@@ -301,6 +301,18 @@ impl Shell for NativeShell {
         }
     }
 
+    fn open_in_terminal(&self, command: &std::path::Path) -> std::io::Result<()> {
+        let status = std::process::Command::new("/usr/bin/open")
+            .args(["-a", "Terminal"])
+            .arg(std::path::absolute(command)?)
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("Terminal could not open the console ({status})")))
+        }
+    }
+
     fn activate_app(&self) {
         unsafe { gh_mac_activate_app() };
     }
@@ -382,6 +394,7 @@ pub struct MockShell {
     pub notifications: Mutex<Vec<(String, String, String)>>,
     pub revealed: Mutex<Vec<String>>,
     pub urls: Mutex<Vec<String>>,
+    pub terminal_commands: Mutex<Vec<std::path::PathBuf>>,
     pub menu_items: Mutex<Option<(bool, Vec<MenuBarItem>)>>,
 }
 
@@ -470,6 +483,10 @@ impl Shell for MockShell {
     }
     fn open_url(&self, url: &str) {
         self.urls.lock().unwrap().push(url.into());
+    }
+    fn open_in_terminal(&self, command: &std::path::Path) -> std::io::Result<()> {
+        self.terminal_commands.lock().unwrap().push(command.to_path_buf());
+        Ok(())
     }
     fn activate_app(&self) {}
     fn request_redraw(&self) {}

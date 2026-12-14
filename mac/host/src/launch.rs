@@ -252,6 +252,8 @@ pub struct Launch {
     pub firmware_code: PathBuf,
     pub firmware_vars: PathBuf,
     pub stick: Option<PathBuf>,
+    /// Linux installed from a custom ISO, with an interactive serial console.
+    pub manual_linux: bool,
     /// An installer disc to boot from, while a machine is being installed.
     pub installer: Option<PathBuf>,
     /// The user's removable CD. Never a setup disc and never first in the boot order.
@@ -306,6 +308,18 @@ impl Launch {
     /// Why this cannot be started as it stands, if it cannot.
     pub fn problem(&self) -> Option<String> {
         let mut sockets = vec![&self.control_socket, &self.input_socket, &self.remote_socket];
+        let serial = self.run_dir.join("serial.sock");
+        if self.manual_linux {
+            sockets.push(&serial);
+            if let Some(iso) = &self.installer
+                && !iso.is_file()
+            {
+                return Some(format!(
+                    "The installer ISO {} is missing. Restore it or eject it in Storage.",
+                    iso.display()
+                ));
+            }
+        }
         if has_clipboard_port(&self.kind) {
             sockets.push(&self.clipboard_socket);
             sockets.push(&self.guest_agent_socket);
@@ -401,8 +415,19 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     add(&["-drive", &format!("if=pflash,format=raw,file={}", value(&launch.firmware_vars))]);
     add(&["-display", "none"]);
     add(&["-qmp", &format!("unix:{},server,nowait", value(&launch.control_socket))]);
-    // QEMU takes all after `file:` as the path, commas too.
-    add(&["-serial", &format!("file:{}", path(&launch.run_dir.join("serial.log")))]);
+    if launch.manual_linux {
+        // Some installers start only a serial console. Do not record interactive sessions.
+        let serial = value(&launch.run_dir.join("serial.sock"));
+        add(&[
+            "-chardev",
+            &format!("socket,id=console,path={serial},server=on,wait=off"),
+            "-serial",
+            "chardev:console",
+        ]);
+    } else {
+        // QEMU takes all after `file:` as the path, commas too.
+        add(&["-serial", &format!("file:{}", path(&launch.run_dir.join("serial.log")))]);
+    }
     add(&["-pidfile", &path(&launch.run_dir.join(QEMU_PID_FILE))]);
     // Networking: user-mode NAT with host loopback disabled by default, vmnet bridged, or disabled.
     let linux = launch.kind == LINUX;
@@ -500,7 +525,7 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         // A Linux guest's cloud-init decides early in the start whether it has a seed, before a
         // USB disc is there, and turns itself off when it finds none (Debian's cloud image does).
         // The firmware's serial number says it is NoCloud's; cloud-init then finds the disc.
-        if linux {
+        if linux && !launch.manual_linux {
             add(&["-smbios", NOCLOUD_SMBIOS]);
         }
     }

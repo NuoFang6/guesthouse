@@ -53,7 +53,7 @@ static int pvg_get_param_ioctl(struct drm_device *drm, void *data,
 		break;
 	case PVG_PARAM_FEATURES:
 		args->value = PVG_FEATURE_BO_INFO | PVG_FEATURE_PITCH_ALIGN;
-		if (pvg->firmware)
+		if (READ_ONCE(pvg->firmware))
 			args->value |= PVG_FEATURE_FIRMWARE_SCREEN;
 		break;
 	case PVG_PARAM_PITCH_ALIGN:

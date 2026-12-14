@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Library & Overview action handlers (banners, auto-snapshot revert, Connect, Install choices).
 
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 use guesthouse_core::protocol::{Op, Secret as WireSecret};
 use guesthouse_core::{auto_snapshot, snapshots};
-use guesthouse_ui::{PathKind, PathRequest};
+use guesthouse_ui::{PathKind, PathRequest, TabId, UiAction};
 
 use crate::app::App;
 use crate::shell::prefs::keychain_service;
@@ -13,6 +15,15 @@ use crate::shell::prefs::keychain_service;
 pub fn handle_banner_action(app: &mut App, machine_id: &str, action_id: &str) {
     match action_id {
         "open_settings" => app.settings_open = true,
+        "open_storage" => super::act(app, UiAction::SelectTab(TabId::Storage)),
+        "open_serial" => {
+            let Some(run) = app.entry(machine_id).and_then(|entry| entry.serial_console_dir()) else {
+                return;
+            };
+            if let Err(e) = console_command(run).and_then(|path| app.shell.open_in_terminal(&path)) {
+                app.set_toast(format!("Could not open the serial console. {e}"), true);
+            }
+        }
         "dismiss_failed" => {
             app.agent_states.remove(machine_id);
             app.reload_machines();
@@ -51,6 +62,31 @@ pub fn handle_banner_action(app: &mut App, machine_id: &str, action_id: &str) {
         }
         other => app.push_log(format!("Unhandled banner action '{other}' for '{machine_id}'")),
     }
+}
+
+// Keep machine names and paths out of the script. The serial socket is beside it.
+const CONSOLE: &str = r#"#!/bin/sh
+cd "$(/usr/bin/dirname "$0")" || exit 1
+saved=$(/bin/stty -g) || exit 1
+trap '/bin/stty "$saved"' EXIT
+trap 'exit 1' HUP INT TERM
+printf '%s\n' 'Press Return to show the guest prompt. Close this window to disconnect.'
+/bin/stty raw -echo || exit 1
+/usr/bin/nc -U ./serial.sock
+"#;
+
+fn console_command(run: &Path) -> io::Result<PathBuf> {
+    let socket = run.join("serial.sock");
+    if !socket.symlink_metadata().is_ok_and(|m| m.file_type().is_socket()) {
+        return Err(io::Error::other("The machine’s serial socket is unavailable."));
+    }
+    guesthouse_core::store::make_run_folder_private(run)?;
+    let command = run.join("Serial Console.command");
+    let mut tmp = tempfile::NamedTempFile::new_in(run)?;
+    tmp.write_all(CONSOLE.as_bytes())?;
+    tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    tmp.persist(&command)?;
+    Ok(command)
 }
 
 pub fn handle_install_choice(app: &mut App, machine_id: &str, choice: &str) {

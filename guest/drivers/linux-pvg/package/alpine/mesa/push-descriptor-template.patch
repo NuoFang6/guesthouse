@@ -1,0 +1,25 @@
+Push descriptor sets have no tail allocation for dynamic buffer addresses.
+Skip those entries just as the non-template push path does. Keep the
+non-null check local so this also holds when compiling without LTO.
+
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -1419,5 +1419,9 @@ kk_descriptor_set_write_template(
+       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
++         /* VUID-VkDescriptorSetLayoutCreateInfo-flags-00280 */
++         if (push_set)
++            break;
++
+          for (uint32_t j = 0; j < entry->array_count; j++) {
+             const VkDescriptorBufferInfo *info =
+                data + entry->offset + j * entry->stride;
+@@ -1460,5 +1464,8 @@ kk_push_descriptor_set_update_template(
+    const struct vk_descriptor_update_template *template, const void *data)
+ {
++   if (unlikely(push_set == NULL))
++      return;
++
+    struct kk_descriptor_set tmp_set = {
+       .layout = layout,
+       .size = sizeof(push_set->data),

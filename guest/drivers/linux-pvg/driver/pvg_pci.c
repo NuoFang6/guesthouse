@@ -6,6 +6,7 @@
 
 #include <linux/aperture.h>
 #include <linux/gfp.h>
+#include <linux/io.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 
@@ -46,6 +47,26 @@ void pvg_free_pages(struct page *pages, size_t bytes)
 }
 
 /*
+ * Leave simpledrm in charge until the helper has answered and KMS has
+ * registered a replacement. The firmware's picture lives in guest RAM,
+ * outside the device's BARs, so probing the device can run alongside it.
+ * Once sysfb lets go, tell the helper to stop reading those pages.
+ */
+void pvg_take_over_firmware(struct pvg_device *pvg)
+{
+	int ret;
+
+	if (!firmware)
+		return;
+	ret = aperture_remove_conflicting_pci_devices(pvg->pdev, KBUILD_MODNAME);
+	if (ret)
+		pvg_report(pvg, PVG_FIRMWARE_STAYS, ret, 0, 0,
+			   "the firmware's framebuffer was not removed: %d\n", ret);
+	writel(0, pvg->kosm->bar + KOSM_REG_FB_ON);
+	WRITE_ONCE(pvg->firmware, true);
+}
+
+/*
  * The device is BAR 4 and its vectors (QEMU's pvg-fwd): page 0 the doorbell,
  * page 1 Kosmodrom's registers and the early framebuffer's. All of the
  * driver's work goes through Kosmodrom, so without it there is nothing to
@@ -67,23 +88,7 @@ static int pvg_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = pcim_enable_device(pdev);
 	if (ret)
 		return ret;
-	pvg->firmware = firmware;
 
-	/*
-	 * The firmware may have left a picture: an option ROM such as
-	 * Guesthouse's pvgfb turns the early framebuffer on and hands the
-	 * firmware a framebuffer in guest memory, which Linux then shows its
-	 * console on through simpledrm. That framebuffer lies in no BAR of this
-	 * device, so the aperture helper finds it by the firmware's
-	 * screen_info, which names no PCI device: sysfb's device goes, with
-	 * simpledrm on it, and pvg_kosm_probe() turns the framebuffer off.
-	 */
-	if (firmware) {
-		ret = aperture_remove_conflicting_pci_devices(pdev, KBUILD_MODNAME);
-		if (ret)
-			pvg_report(pvg, PVG_FIRMWARE_STAYS, ret, 0, 0,
-				   "the firmware's framebuffer was not removed: %d\n", ret);
-	}
 	/*
 	 * The device has no other interrupt than MSI, and QEMU delivers MSI
 	 * through the device's bus-master address space.

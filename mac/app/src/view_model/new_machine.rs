@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! New Machine modal view model (Install Windows, Install Linux, Use Existing Disk, Import).
+//! New Machine modal view model (Install Windows, Install Linux, Custom Linux ISO, Use Existing Disk, Import).
 
 use guesthouse_core::driver_update::package_of;
 use guesthouse_core::install::plan::{Guest, space_needed_gb};
@@ -30,11 +30,13 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
 
     let details = st.kind.map(|kind| {
         let linux = (kind == MacNewKind::Linux).then_some(st.linux);
-        let needs_disc = matches!(kind, MacNewKind::Windows | MacNewKind::Linux | MacNewKind::Disk);
+        let needs_disc =
+            matches!(kind, MacNewKind::Windows | MacNewKind::Linux | MacNewKind::LinuxIso | MacNewKind::Disk);
         let subtitle = if st.source_path.is_empty() {
             match kind {
                 MacNewKind::Windows => "Choose a Windows 11 ARM64 ISO (or leave empty to download)".into(),
                 MacNewKind::Linux => download_line(st.linux.guest),
+                MacNewKind::LinuxIso => "Choose a bootable ARM64 UEFI Linux ISO".into(),
                 MacNewKind::Disk => "Choose an existing raw/qcow2 disk image".into(),
                 MacNewKind::Import => "Choose a .guesthouse machine bundle".into(),
             }
@@ -43,7 +45,12 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
         };
         DetailsVm {
             verdict_title: kind.title().into(),
-            verdict_text: kind.note().into(),
+            verdict_text: if kind == MacNewKind::LinuxIso {
+                "After installation, shut down and eject the ISO in Storage. Start again to boot from disk."
+                    .into()
+            } else {
+                kind.note().into()
+            },
             system: linux.map(system_choice),
             desktop: linux.map(desktop_choice),
             disc: needs_disc.then_some(SourceRowVm {
@@ -87,6 +94,7 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
                 st.place.clone()
             },
             can_keep_place: !st.place.is_empty(),
+            show_all_settings: false,
             cards: None,
             driver: None,
             account: matches!(kind, MacNewKind::Windows | MacNewKind::Linux).then(|| AccountVm {
@@ -117,7 +125,9 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
     });
 
     let can_create = st.kind.is_some_and(|k| {
-        !st.name.trim().is_empty() && !st.creating && (k != MacNewKind::Disk || !st.source_path.is_empty())
+        !st.name.trim().is_empty()
+            && !st.creating
+            && (!matches!(k, MacNewKind::Disk | MacNewKind::LinuxIso) || !st.source_path.is_empty())
     });
 
     area.dialog = Some(NewMachineDialogVm {

@@ -21,6 +21,7 @@ fn launch() -> Launch {
         stick: None,
         installer: None,
         disc: None,
+        manual_linux: false,
         answer_disc: None,
         installer_boot: None,
         modes: vec!["1024x768@60".into()],
@@ -464,6 +465,21 @@ fn an_installer_kernel_comes_right_after_the_installer_disc() {
     let mut after = installing.clone();
     after.answer_disc = None;
     assert!(!qemu_args(&after).contains(&"-smbios".to_string()));
+}
+
+#[test]
+fn a_manual_linux_overlay_is_read_only_and_does_not_request_cloud_init() {
+    let vm = Launch {
+        kind: LINUX.into(),
+        manual_linux: true,
+        installer: Some("/m/a/alpine.iso".into()),
+        answer_disc: Some("/m/a/display.iso".into()),
+        ..launch()
+    };
+    let args = qemu_args(&vm);
+    assert!(args.iter().any(|a| a.ends_with("media=cdrom,readonly=on,file=/m/a/display.iso")));
+    assert!(args.iter().any(|a| a == "usb-storage,drive=cd,bootindex=0"));
+    assert!(!args.iter().any(|a| a == NOCLOUD_SMBIOS || a == "-kernel"));
 }
 
 #[test]

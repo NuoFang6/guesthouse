@@ -239,6 +239,13 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-GPL-2.0.txt"
     echo "Guesthouse itself (the app, its agent and, if they are here, guesthouse-pvg-host and guesthouse-share) is free software"
     echo "under GPL-2.0-or-later. That repository at that commit is its source: mac/, mac/host,"
     echo "mac/pvg-host and shared/share. The licence is Contents/Resources/licences/Guesthouse-GPL-2.0.txt."
+    if [ -d "$app/Contents/Resources/alpine/3.25/aarch64" ]; then
+        echo
+        echo "The Alpine APKs in Contents/Resources/alpine contain the Linux graphics driver from"
+        echo "guest/drivers/linux-pvg at this commit and KosmicKrisp from the Mesa tree pinned by"
+        echo "mac/build-kosm-host.sh. The kernel and Mesa APKs include licences under usr/share/licenses."
+        echo "The build instructions are in guest/drivers/linux-pvg/package/alpine/README.md."
+    fi
     if [ -f "$app/Contents/Helpers/rmhost" ]; then
         remoteman_version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$here/rmhost/remoteman-source.json")
         remoteman_commit=$(sed -n 's/^ *"commit": *"\([^"]*\)".*/\1/p' "$here/rmhost/remoteman-source.json")

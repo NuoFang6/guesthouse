@@ -134,6 +134,7 @@ pub struct DetailsVm {
     pub disk: NumberVm,
     pub place: String,
     pub can_keep_place: bool,
+    pub show_all_settings: bool,
     /// Which card a Windows machine runs on, when there is more than one, with the row's note.
     pub cards: Option<(Vec<String>, usize, String)>,
     pub driver: Option<DriverRowVm>,

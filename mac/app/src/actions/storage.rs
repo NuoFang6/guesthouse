@@ -97,6 +97,15 @@ pub fn act(app: &mut App, action: StorageAction) {
                 super::PathFor::Storage(PathFor::Iso(id)),
             );
         }
+        StorageAction::Eject if entry.can_eject_linux_iso() => {
+            match create::eject_linux_iso(&app.machines_dir(), &id) {
+                Ok(()) => {
+                    app.reload_machines();
+                    app.set_toast("ISO ejected. Start the machine to boot from disk.", false);
+                }
+                Err(e) => app.set_toast(e, true),
+            }
+        }
         StorageAction::Eject => change_disc(app, id, None),
         StorageAction::AskGrowDisk => {
             let cur_gb =

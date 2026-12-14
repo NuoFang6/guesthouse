@@ -152,7 +152,15 @@ impl RealSteps<'_> {
         let _ = fs::remove_dir_all(&boot);
         self.control
             .extract(installer, &[ubuntu::INSTALLER_KERNEL, ubuntu::INSTALLER_INITRD], &boot)
-            .map_err(|m| StepError::coded("installer_boot", m))?;
+            .map_err(|m| {
+                StepError::coded(
+                    "installer_boot",
+                    format!(
+                        "Express Linux Install needs an Ubuntu ARM64 live-server ISO. \
+                         For another distribution, choose Custom Linux ISO in New Machine. {m}"
+                    ),
+                )
+            })?;
         let kernel = format!("{BOOT_FOLDER}/{}", ubuntu::INSTALLER_KERNEL);
         let initrd = format!("{BOOT_FOLDER}/{}", ubuntu::INSTALLER_INITRD);
         set_keys(

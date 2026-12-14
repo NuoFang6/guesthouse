@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfwm4" version="1.0">
+  <property name="general" type="empty">
+    <!-- Supply Xfwm's own default before it connects the xfconf change
+         handler. Writing the missing setting can start the compositor twice. -->
+    <property name="use_compositing" type="bool" value="true"/>
+    <property name="vblank_mode" type="string" value="xpresent"/>
+  </property>
+</channel>

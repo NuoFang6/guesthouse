@@ -524,13 +524,6 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 	kosm->doorbell_phys = pci_resource_start(pdev, KOSM_BAR);
 	if (readl(kosm->bar + KOSM_REG_ID) != KOSM_ID_VALUE)
 		return 0;
-	/*
-	 * The firmware's picture lies in guest memory the helper reads: turned
-	 * off, so that the helper reads no more of memory that is the kernel's
-	 * again.
-	 */
-	if (pvg->firmware)
-		writel(0, kosm->bar + KOSM_REG_FB_ON);
 	status = readl(kosm->bar + KOSM_REG_STATUS);
 	if (!(status & KOSM_STATUS_READY) || (status & KOSM_STATUS_GONE)) {
 		dev_info(&pdev->dev, "kosm: the helper does not take it (status %#x)\n", status);

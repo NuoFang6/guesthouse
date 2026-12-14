@@ -274,6 +274,7 @@ static inline struct pvg_device *to_pvg(struct drm_device *drm)
 /* A block of the Mac's pages: zeroed, contiguous, aligned to 16 KiB. */
 struct page *pvg_alloc_pages(size_t bytes);
 void pvg_free_pages(struct page *pages, size_t bytes);
+void pvg_take_over_firmware(struct pvg_device *pvg);
 
 extern const struct drm_driver pvg_drm_driver;
 extern const struct pvg_scanout_ops pvg_kosm_scanout_ops;

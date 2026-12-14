@@ -25,8 +25,9 @@ const FILES_TO_WIPE: [&str; 8] = [
 
 const DIRS_TO_WIPE: [&str; 3] = ["installer-boot", "snapshots", "answers"];
 
-const TRANSIENT_KEYS: [&str; 8] = [
+const TRANSIENT_KEYS: [&str; 9] = [
     "disc",
+    "manual_linux",
     "installer",
     "answer_disc",
     "installer_kernel",
@@ -153,6 +154,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(folder.join(MACHINE_FILE)).unwrap()).unwrap();
         settings["start_with_pc"] = true.into();
         settings["installer"] = "/tmp/old.iso".into();
+        settings["manual_linux"] = true.into();
         write_json(&folder.join(MACHINE_FILE), &settings).unwrap();
         fs::write(folder.join("disk.img"), "old").unwrap();
         fs::create_dir_all(folder.join("snapshots")).unwrap();
@@ -169,6 +171,7 @@ mod tests {
         assert_eq!(updated["kind"], "linux");
         assert_eq!(updated["cores"], 2);
         assert!(updated.get("installer").is_none());
+        assert!(updated.get("manual_linux").is_none());
         let _ = fs::remove_dir_all(&root);
     }
 

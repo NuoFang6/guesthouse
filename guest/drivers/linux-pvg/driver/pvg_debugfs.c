@@ -59,7 +59,7 @@ static int pvg_info_show(struct seq_file *m, void *unused)
 	seq_printf(m, "events: %llu\n", events);
 	seq_printf(m, "vectors: %u\n", pvg->vectors);
 	seq_printf(m, "kms: %u\n", pvg->kms);
-	seq_printf(m, "firmware: %u\n", pvg->firmware);
+	seq_printf(m, "firmware: %u\n", READ_ONCE(pvg->firmware));
 	/* The modes' lock is there once the display is, see pvg_kms_init(). */
 	modes = 0;
 	preferred = (struct pvg_mode){};

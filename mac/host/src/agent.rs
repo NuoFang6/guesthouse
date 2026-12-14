@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod alpine;
 mod clock;
 mod disc;
 mod ending;
@@ -654,6 +655,7 @@ impl Agent {
             &launch.remote_socket,
             &launch.clipboard_socket,
             &launch.guest_agent_socket,
+            &run_dir.join("serial.sock"),
             &run_dir.join(PID_FILE),
             &run_dir.join(launch::QEMU_PID_FILE),
             &run_dir.join(crate::security::TPM_PID_FILE),
@@ -666,14 +668,14 @@ impl Agent {
         }
         crate::throwaway::prepare_run(machine, &mut launch)?;
         let agent = self.clone();
-        let (id, launch) = (id.to_string(), launch);
+        let id = id.to_string();
         thread::spawn(move || {
             let started = agent.start_host(&id, run, &launch, &host).and_then(|()| {
                 agent
                     .start_tpm(&launch)
                     .and_then(|()| {
                         agent
-                            .spawn_qemu(&id, run, &launch, &qemu)
+                            .spawn_qemu(&id, run, &mut launch, &qemu)
                             .inspect(|()| agent.start_vdec(&id, &launch))
                             .inspect_err(|_| {
                                 agent.stop_tpm(&launch.run_dir);
@@ -695,7 +697,8 @@ impl Agent {
     }
 
     /// Starts the QEMU process and the threads that watch it.
-    fn spawn_qemu(&self, id: &str, run: u64, launch: &Launch, qemu: &Path) -> Result<(), String> {
+    fn spawn_qemu(&self, id: &str, run: u64, launch: &mut Launch, qemu: &Path) -> Result<(), String> {
+        let overlay = alpine::prepare(launch);
         let run_dir = &launch.run_dir;
         let log = File::create(run_dir.join(LOG_FILE))
             .map_err(|error| format!("cannot write {}: {error}", run_dir.join(LOG_FILE).display()))?;
@@ -722,7 +725,10 @@ impl Agent {
         }
         let agent = self.clone();
         let (watch_id, watch_dir) = (id.to_string(), run_dir.clone());
-        thread::spawn(move || agent.watch_child(&watch_id, run, child, &watch_dir, webdav));
+        thread::spawn(move || {
+            agent.watch_child(&watch_id, run, child, &watch_dir, webdav);
+            drop(overlay);
+        });
         let agent = self.clone();
         let (ready_id, socket) = (id.to_string(), launch.control_socket.clone());
         thread::spawn(move || agent.wait_until_ready(&ready_id, run, &socket));

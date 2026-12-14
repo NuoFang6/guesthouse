@@ -1,0 +1,30 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Usage: enabled in sysinit, between Alpine's trigger and settle services.
+
+description="Recover device discovery if Alpine's eudevd exits during coldplug"
+
+depend() {
+	after udev-trigger
+	before udev-settle
+	keyword -containers
+}
+
+start() {
+	# eudev 3.2.15 can lose its main process while handling concurrent
+	# events (eudev-project/eudev#304). Leave mdev and fixed builds alone.
+	service_started udev-trigger || return 0
+	apk info --installed 'eudev=3.2.15-r0' >/dev/null || return 0
+
+	# Give pending events a chance to finish. A slow queue alone is no
+	# reason to restart a healthy daemon. The regular settle still follows.
+	udevadm settle --timeout=3 || :
+	service_crashed udev || return 0
+
+	# Starting the daemon alone leaves input and DRM devices unassigned.
+	# Repeat Alpine's own trigger once, respecting its coldplug settings.
+	einfo "Restarting eudev and repeating device discovery"
+	rc-service --nodeps udev zap &&
+		rc-service --nodeps udev start &&
+		rc-service --nodeps udev-trigger restart
+}

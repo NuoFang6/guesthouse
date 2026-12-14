@@ -54,6 +54,36 @@ fn make_test_app(support: &std::path::Path, shell: Arc<MockShell>) -> App {
 }
 
 #[test]
+fn linux_install_choices_keep_the_manual_iso_out_of_express_setup() {
+    use crate::actions::new_machine::{MacNewKind, PathFor, act, chosen_path, open};
+    use NewMachineAction as A;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    let pick = |kind| A::Pick(MacNewKind::ALL.iter().position(|k| *k == kind).unwrap());
+    let dialog = |app: &App| app.build_model().areas.new_machine.dialog.unwrap();
+    open(&mut app);
+    act(&mut app, pick(MacNewKind::LinuxIso));
+    act(&mut app, A::Create);
+    let manual = dialog(&app);
+    assert!(!manual.can_create);
+    let details = manual.details.unwrap();
+    assert!(details.account.is_none() && details.system.is_none() && details.desktop.is_none());
+    assert!(!details.disc.unwrap().can_download);
+    chosen_path(&mut app, PathFor::Disc, vec![tmp.path().join("alpine.iso")]);
+    assert!(dialog(&app).can_create);
+
+    act(&mut app, A::Back);
+    act(&mut app, pick(MacNewKind::Linux));
+    let ubuntu = dialog(&app).details.unwrap();
+    assert_eq!(ubuntu.name, "Ubuntu");
+    assert!(ubuntu.account.is_some());
+    assert!(ubuntu.system.is_some() && ubuntu.desktop.is_some());
+    assert!(ubuntu.disc.unwrap().can_download);
+    assert!(app.areas.new_machine.source_path.is_empty());
+}
+
+#[test]
 fn parses_all_cli_flags_and_psn() {
     let opts = LaunchOptions::parse_from([
         "-psn_0_12345",
@@ -227,6 +257,109 @@ fn display_network_sharing_devices_and_storage_actions_update_model() {
 
     app.handle_message(AppMsg::Ui(UiAction::SetTheme(ThemeFlavor::Light)));
     assert_eq!(app.prefs.theme, AppThemeMode::Light);
+}
+
+#[test]
+fn manual_linux_iso_stays_attached_until_ejected_while_off() {
+    use guesthouse_core::install::{
+        plan::{Guest, Plan},
+        state::{InstallInfo, Source},
+    };
+    use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction};
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "alpine", "Alpine", "linux");
+    let file = tmp.path().join("Machines/alpine/machine.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    config["installer"] = serde_json::json!(tmp.path().join("alpine-aarch64.iso"));
+    config["manual_linux"] = serde_json::json!(true);
+    std::fs::write(&file, config.to_string()).unwrap();
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    // An automatic installation may attach the ISO before its answer disc is ready.
+    app.machines[0].install =
+        Some(InstallInfo::new("alpine", &Plan::for_guest(Guest::Ubuntu), Source::Download));
+    assert!(!app.build_model().machines[0].areas.storage.disc.as_ref().unwrap().can_eject);
+    app.handle_message(AppMsg::Ui(UiAction::Storage(StorageAction::Eject)));
+    assert!(app.current().unwrap().machine.launch.as_ref().unwrap().installer.is_some());
+    app.machines[0].install = None;
+    let model = app.build_model();
+    let banner = model.machines[0].overview_banners.iter().find(|b| b.id == "linux_iso").unwrap();
+    let open = MacUiAction::OverviewBanner(banner.action_id.clone());
+    app.handle_message(AppMsg::Ui(UiAction::Dialogs(DialogsAction::Mac(open))));
+    assert_eq!(app.tab, TabId::Storage);
+
+    for state in ["starting", "running", "stopping", "paused"] {
+        app.machines[0].state = state.into();
+        let model = app.build_model();
+        let disc = model.machines[0].areas.storage.disc.as_ref().unwrap();
+        assert_eq!(disc.subtitle, "alpine-aarch64.iso");
+        assert!(!disc.can_eject);
+        let banners = &model.machines[0].overview_banners;
+        assert_eq!(
+            banners.iter().any(|b| b.id == "linux_serial" && b.detail.contains("eject the ISO")),
+            state == "running"
+        );
+        assert_eq!(banners.iter().any(|b| b.id == "linux_iso"), state != "running");
+        app.handle_message(AppMsg::Ui(UiAction::Storage(StorageAction::Eject)));
+        assert!(app.current().unwrap().linux_iso().is_some());
+    }
+
+    app.machines[0].state = "off".into();
+    assert!(app.build_model().machines[0].areas.storage.disc.as_ref().unwrap().can_eject);
+    app.handle_message(AppMsg::Ui(UiAction::Storage(StorageAction::Eject)));
+    let model = app.build_model();
+    let disc = model.machines[0].areas.storage.disc.as_ref().unwrap();
+    assert!(disc.can_choose && !disc.can_eject);
+    assert!(model.machines[0].overview_banners.iter().all(|b| b.id != "linux_iso"));
+    assert!(app.current().unwrap().machine.launch.as_ref().unwrap().installer.is_none());
+}
+
+#[test]
+fn manual_linux_serial_console_uses_a_private_launcher_after_iso_eject() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction};
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "alpine", "Alpine", "linux");
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+    let open = |app: &mut App| {
+        let action = MacUiAction::OverviewBanner("open_serial".into());
+        app.handle_message(AppMsg::Ui(UiAction::Dialogs(DialogsAction::Mac(action))));
+    };
+    app.machines[0].state = "running".into();
+    open(&mut app);
+    assert!(shell.terminal_commands.lock().unwrap().is_empty());
+
+    let dir = app.machines_dir();
+    let file = dir.join("alpine/machine.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    config["manual_linux"] = serde_json::json!(true);
+    std::fs::write(&file, config.to_string()).unwrap();
+    app.reload_machines();
+    let run = guesthouse_core::store::run_folder(&dir, "alpine");
+    std::fs::create_dir_all(&run).unwrap();
+    let _socket = UnixListener::bind(run.join("serial.sock")).unwrap();
+    open(&mut app);
+    assert!(shell.terminal_commands.lock().unwrap().is_empty(), "the guest is off");
+
+    app.machines[0].state = "running".into();
+    let model = app.build_model();
+    let banners = &model.machines[0].overview_banners;
+    assert!(banners.iter().any(|b| b.action_id == "open_serial"));
+    open(&mut app);
+    let commands = shell.terminal_commands.lock().unwrap();
+    assert_eq!(commands.len(), 1);
+    let path = &commands[0];
+    assert_eq!(path.parent(), Some(run.as_path()));
+    assert_eq!(path.extension().unwrap(), "command");
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    let script = std::fs::read_to_string(path).unwrap();
+    assert!(!script.contains("alpine"));
+    assert!(script.contains("/usr/bin/nc -U ./serial.sock"));
+    assert!(script.contains("Press Return"));
 }
 
 #[test]

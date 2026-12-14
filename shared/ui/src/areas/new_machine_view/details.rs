@@ -236,15 +236,17 @@ fn hardware(details: &DetailsVm, can_create: bool, cx: &PageCx) -> Div {
         NewMachineAction::ChoosePlace,
     ));
     rows.push(setting_row("Disk Location", &details.place, buttons(place), cx.p));
-    let open = on_monitor_button(
-        cx,
-        "nm-all-settings",
-        "Open",
-        BtnKind::Secondary,
-        can_create,
-        NewMachineAction::AllSettings,
-    );
-    rows.push(setting_row("All Settings", ALL_SETTINGS, buttons(vec![open]), cx.p));
+    if details.show_all_settings {
+        let open = on_monitor_button(
+            cx,
+            "nm-all-settings",
+            "Open",
+            BtnKind::Secondary,
+            can_create,
+            NewMachineAction::AllSettings,
+        );
+        rows.push(setting_row("All Settings", ALL_SETTINGS, buttons(vec![open]), cx.p));
+    }
     if let Some((labels, chosen, note)) = &details.cards {
         let chips =
             cx.choices("nm-card", labels, *chosen, ready, |n| super::act(NewMachineAction::ChooseCard(n)));

@@ -17,6 +17,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_state_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_damage_helper.h>
@@ -695,6 +696,12 @@ int pvg_kms_init(struct pvg_device *pvg)
 	if (ret)
 		goto err_scanout;
 	drm_plane_helper_add(&pvg->plane, &pvg_plane_helper_funcs);
+	/* With black behind the primary plane, premultiplied and opaque
+	 * pixels both show the stored RGB unchanged. */
+	ret = drm_plane_create_blend_mode_property(&pvg->plane,
+			BIT(DRM_MODE_BLEND_PREMULTI) | BIT(DRM_MODE_BLEND_PIXEL_NONE));
+	if (ret)
+		goto err_scanout;
 	drm_plane_enable_fb_damage_clips(&pvg->plane);
 
 	ret = drm_universal_plane_init(drm, &pvg->cursor, 1, &pvg_plane_funcs,
@@ -704,6 +711,11 @@ int pvg_kms_init(struct pvg_device *pvg)
 	if (ret)
 		goto err_scanout;
 	drm_plane_helper_add(&pvg->cursor, &pvg_cursor_helper_funcs);
+	/* The host composites the cursor as premultiplied BGRA. */
+	ret = drm_plane_create_blend_mode_property(&pvg->cursor,
+			BIT(DRM_MODE_BLEND_PREMULTI));
+	if (ret)
+		goto err_scanout;
 	drm->mode_config.cursor_width = 64;
 	drm->mode_config.cursor_height = 64;
 
@@ -744,6 +756,7 @@ int pvg_kms_init(struct pvg_device *pvg)
 	if (ret)
 		goto err_scanout;
 
+	pvg_take_over_firmware(pvg);
 	mutex_lock(&scanout->modes_lock);
 	if (scanout->mode_count)
 		pvg->preferred = scanout->modes[0];

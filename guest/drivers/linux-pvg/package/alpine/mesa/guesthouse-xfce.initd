@@ -1,0 +1,43 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Usage: rc-service guesthouse-xfce start after setup-desktop xfce.
+
+description="Complete Alpine's Xfce desktop setup before the first login"
+
+depend() {
+	need localmount
+	after networking guesthouse-kosm
+	before display-manager lightdm greetd gdm sddm
+}
+
+start() {
+	# The graphics driver is normally installed before a desktop is chosen.
+	# Only setup-desktop's Xfce profile needs these community packages.
+	apk info --installed xfce4 >/dev/null || return 0
+
+	set --
+	# Xfce's xinitrc invokes this before xfdesktop reads the desktop folder.
+	if ! command -v xdg-user-dirs-update >/dev/null; then
+		set -- "$@" xdg-user-dirs
+	fi
+	# xfce4-session starts this agent by default.
+	if ! command -v gpg-agent >/dev/null; then
+		set -- "$@" gpg-agent
+	fi
+	# Respect other notification providers installed by the administrator.
+	if ! grep -qs '^Name=org\.freedesktop\.Notifications$' \
+		/usr/local/share/dbus-1/services/*.service /usr/share/dbus-1/services/*.service; then
+		set -- "$@" xfce4-notifyd
+	fi
+	if [ "$#" -gt 0 ]; then
+		einfo "Installing Xfce desktop support ($*)"
+		if ! apk add --no-interactive --timeout 5 --cache-predownload "$@"; then
+			ewarn "Xfce setup incomplete, retry with rc-service guesthouse-xfce restart"
+			return 0
+		fi
+	fi
+	# Do not undo later package removals or changes of notification daemon.
+	if [ -L /etc/runlevels/default/guesthouse-xfce ]; then
+		rc-update del guesthouse-xfce default
+	fi
+}

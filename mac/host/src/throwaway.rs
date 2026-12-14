@@ -156,6 +156,7 @@ mod tests {
             stick: None,
             installer: None,
             disc: None,
+            manual_linux: false,
             answer_disc: None,
             installer_boot: None,
             modes: vec![],
