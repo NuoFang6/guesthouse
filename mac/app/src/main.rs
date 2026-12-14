@@ -108,9 +108,10 @@ mod mac_main {
             msg_tx.clone(),
             running_count.clone(),
         );
+        let working = app.areas.work.holding();
         let initial = app.build_model();
         let closing = app.closing.clone();
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = flume::unbounded();
         let quit_after = opts.quit_after_secs;
 
         let loop_handle = thread::Builder::new()
@@ -129,6 +130,11 @@ mod mac_main {
         let close_dir = support_dir.clone();
         let close_tx = msg_tx.clone();
         let on_should_close = Arc::new(move || {
+            // A copy or a snapshot cut short leaves half of it behind: the loop says what waits.
+            if working.load(Ordering::Relaxed) > 0 && !closing.load(Ordering::Relaxed) {
+                let _ = close_tx.send(AppMsg::Work(guesthouse_app_mac::actions::work::Msg::CloseHeld));
+                return false;
+            }
             let busy = running_count.load(Ordering::Relaxed);
             if busy == 0 || closing.load(Ordering::Relaxed) {
                 return true;
@@ -172,11 +178,15 @@ mod mac_main {
             blur_shell.set_window_blur(radius);
         });
 
+        let visibility_tx = msg_tx.clone();
         run_window(WindowLaunch {
             initial,
             updates: ui_rx,
             on_action,
             on_should_close: Some(on_should_close),
+            on_visibility: Some(Arc::new(move |visible| {
+                let _ = visibility_tx.send(AppMsg::WindowVisible(visible));
+            })),
             on_backdrop: Some(on_backdrop),
         });
 

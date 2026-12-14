@@ -41,7 +41,6 @@ void gh_mac_show_in_finder(const char *path);
 bool gh_mac_move_to_trash(const char *path);
 void gh_mac_open_url(const char *url);
 void gh_mac_activate_app(void);
-bool gh_mac_window_visible(void);
 void gh_mac_request_redraw(void);
 void gh_mac_set_window_blur(int blur_radius);
 void gh_mac_notify(const char *identifier, const char *title, const char *body);

@@ -32,7 +32,8 @@ cargo metadata --format-version 1 --manifest-path "$manifest" \
 cp "$(cat build/wording.path)" build/wording.json
 rm build/wording.path
 
-cargo build --release --manifest-path ../Cargo.toml --target "$target" -p guesthouse-app-mac --bin Guesthouse -p guesthouse-screen-mac --bin guesthouse-screen
+cargo build --release --manifest-path ../Cargo.toml --target "$target" -p guesthouse-app-mac --bin Guesthouse -p guesthouse-screen-mac --bin guesthouse-screen \
+    -p guesthouse-vdec-mac --bin guesthouse-vdec
 cp "../target/$target/release/Guesthouse" build/Guesthouse
 chmod +x build/Guesthouse
 cp "../target/$target/release/guesthouse-screen" build/guesthouse-screen
@@ -49,7 +50,8 @@ clang -O2 -Wall -Wextra -Irmframes \
     -framework CoreFoundation -framework IOSurface -framework Security \
     -o build/guesthouse-frame-snap
 chmod +x build/guesthouse-frame-snap
-sh vdec/build.sh build
+# The decoder that puts itself in its sandbox; vdec/build.sh builds the same decoder without one.
+cp "../target/$target/release/guesthouse-vdec" build/guesthouse-vdec
 chmod +x build/guesthouse-vdec
 xcodebuild -create-xcframework \
     -library "../target/$target/release/libguesthouse_core.a" -headers "$headers" \

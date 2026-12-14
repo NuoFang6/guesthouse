@@ -286,7 +286,10 @@ fn answered(app: &mut App, yes: bool) {
 }
 
 pub fn typed(_app: &mut App, field: DevicesField, _value: String) {
-    match field {}
+    match field {
+        // The Mac app's Name row; this app shows none.
+        DevicesField::Name => {}
+    }
 }
 
 pub fn chosen(_app: &mut App, what: PathFor, _paths: Vec<PathBuf>) {

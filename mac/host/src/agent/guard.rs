@@ -18,7 +18,7 @@
 use super::{Agent, REASON_LIMIT, lock};
 use crate::launch::{self, Launch};
 use crate::process::{self, Pid};
-use crate::state::{Event, Status};
+use crate::state::{Ending, Event, Status};
 use crate::tools::{self, Tool};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileTypeExt;
@@ -174,8 +174,14 @@ impl Agent {
         }
         let line = last_line(&run_dir.join(HOST_LOG)).unwrap_or_else(|| "it ended".into());
         eprintln!("guesthouse-agent: {id}: the graphics process ended first: {line}");
-        let reason = format!("The graphics process ended: {line}");
-        let status = self.apply(id, Some(run), Event::Exited { clean: false, reason });
+        // Told with the failure that follows.
+        self.note_graphics(id, run, false, |news| {
+            news.lost = true;
+            news.said = Some(line.clone());
+        });
+        let mut ending = Ending::new(false, format!("The graphics process ended: {line}"));
+        ending.log = Some(run_dir.join(HOST_LOG));
+        let status = self.apply(id, Some(run), Event::Exited(ending));
         if matches!(status, Status::Failed { .. }) {
             process::terminate(&qemu);
         }
@@ -246,6 +252,10 @@ impl Agent {
         if let Some(slot) = lock(&self.shared.slots).get_mut(id) {
             slot.host = Some(pid);
         }
+        self.note_graphics(id, run, true, |news| {
+            news.restarts += 1;
+            news.said = Some(line);
+        });
         let agent = self.clone();
         let (watch_id, watch_dir) = (id.to_string(), run_dir.to_path_buf());
         thread::spawn(move || {

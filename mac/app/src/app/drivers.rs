@@ -78,19 +78,37 @@ impl DriverChecks {
         self.checks.get(&guest).is_some_and(|(_, err)| err.is_some())
     }
 
+    fn next_check(&self, guest: Guest) -> Instant {
+        self.checks.get(&guest).map_or_else(Instant::now, |(t, err)| {
+            *t + if err.is_some() { RETRY_INTERVAL } else { CHECK_INTERVAL }
+        })
+    }
+
     fn due(&self, guest: Guest) -> bool {
-        self.checks
-            .get(&guest)
-            .is_none_or(|(t, err)| t.elapsed() >= if err.is_some() { RETRY_INTERVAL } else { CHECK_INTERVAL })
+        self.next_check(guest) <= Instant::now()
     }
 }
 
 impl App {
+    fn automatic_driver_checks(&self) -> bool {
+        self.prefs.auto_check_updates && !self.custom_support_dir
+    }
+
+    pub(super) fn next_driver_check(&self) -> Option<Instant> {
+        if self.driver_checks.checking || !self.automatic_driver_checks() {
+            return None;
+        }
+        self.machines
+            .iter()
+            .filter_map(|m| m.install.as_ref())
+            .filter(|i| matches!(i.guest, Guest::Windows | Guest::Fedora))
+            .map(|i| self.driver_checks.next_check(i.guest))
+            .min()
+    }
+
     pub fn check_driver_releases(&mut self, manual: bool) {
         self.driver_checks.repeat_host_notice |= manual;
-        if self.driver_checks.checking
-            || (!manual && (!self.prefs.auto_check_updates || self.custom_support_dir))
-        {
+        if self.driver_checks.checking || (!manual && !self.automatic_driver_checks()) {
             return;
         }
         let guests: Vec<_> = [Guest::Windows, Guest::Fedora]

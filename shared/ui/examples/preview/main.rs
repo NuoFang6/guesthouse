@@ -19,7 +19,6 @@ mod fixture;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn main() {
     use std::sync::Arc;
-    use std::sync::mpsc;
 
     if let Err(why) = guesthouse_ui::check_window() {
         eprintln!("The window can't open: {why}");
@@ -27,7 +26,10 @@ fn main() {
     }
     let initial = fixture::model_from_env();
     // The sender stays alive for as long as the window: a closed channel ends the window's updates.
-    let (_keep, updates) = mpsc::channel();
+    #[cfg(target_os = "macos")]
+    let (_keep, updates) = flume::unbounded();
+    #[cfg(not(target_os = "macos"))]
+    let (_keep, updates) = std::sync::mpsc::channel();
     let on_action = Arc::new(|action| eprintln!("action: {action:?}"));
     guesthouse_ui::run_window(guesthouse_ui::WindowLaunch {
         initial,
@@ -41,6 +43,8 @@ fn main() {
         on_window_bounds: None,
         #[cfg(target_os = "macos")]
         on_should_close: None,
+        #[cfg(target_os = "macos")]
+        on_visibility: None,
         #[cfg(target_os = "macos")]
         on_backdrop: None,
     });

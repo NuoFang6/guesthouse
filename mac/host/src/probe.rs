@@ -108,10 +108,27 @@ pub fn qemu_has_virtfs(program: &Path) -> bool {
     qemu_has_device(program, "virtio-9p-pci")
 }
 
+/// Older QEMU builds only forward to a command or a single shared chardev.
+/// Probe both ends so an older helper can still serve one connection on stdio.
+pub(crate) fn webdav_socket(qemu: &Path, helper: &Path) -> bool {
+    cached(qemu, "guestfwd unix-connect", || {
+        say(qemu, &["-help"]).is_some_and(|text| text.contains("guestfwd=tcp:server:port-unix-connect:path"))
+    }) && cached(helper, "share socket", || {
+        say(helper, &["--help"]).is_some_and(|text| text.contains("guesthouse-share --socket"))
+    })
+}
+
 /// Whether QEMU supports network backend `backend` from `-netdev help`.
 pub fn qemu_has_netdev(program: &Path, backend: &str) -> bool {
     cached(program, &format!("netdev {backend}"), || {
         say(program, &["-netdev", "help"]).is_some_and(|text| text.lines().any(|line| line.trim() == backend))
+    })
+}
+
+/// Only the user backend's own help counts. Other backends also have an MTU.
+pub fn qemu_has_user_mtu(program: &Path) -> bool {
+    cached(program, "netdev user mtu", || {
+        say(program, &["-help"]).is_some_and(|text| text.contains("-netdev user,id=str[,mtu=bytes]"))
     })
 }
 
@@ -226,6 +243,17 @@ mod tests {
         assert!(!qemu_has_audio(&plays, "audio"));
         assert!(!qemu_has_audio(Path::new("/no/such/program"), "coreaudio"));
         let _ = (std::fs::remove_file(plays), std::fs::remove_file(silent));
+    }
+
+    #[test]
+    fn only_a_user_network_mtu_enables_large_mtu() {
+        let with = script("mtu", r#"echo '-netdev user,id=str[,mtu=bytes][,ipv4=on|off]'"#);
+        let without =
+            script("nomtu", r#"echo '-netdev passt,id=str[,mtu=bytes]'; echo '-netdev user,id=str'"#);
+        assert!(qemu_has_user_mtu(&with));
+        assert!(!qemu_has_user_mtu(&without));
+        assert!(!qemu_has_user_mtu(Path::new("/no/such/program")));
+        let _ = (std::fs::remove_file(with), std::fs::remove_file(without));
     }
 
     #[test]

@@ -309,6 +309,14 @@ static void do_cancel(void *opaque)
     free(sub);
 }
 
+/* Take the source by value: do_cancel may free the reader as soon as
+ * cancellation starts. */
+static void cancel_source(dispatch_source_t source)
+{
+    dispatch_source_cancel(source);
+    dispatch_release(source);
+}
+
 /* Our two receive rights and the set. On failure nothing of them is left. */
 static kern_return_t make_ports(rmf_sub *sub)
 {
@@ -424,8 +432,7 @@ rmf_sub *rmf_sub_open_cursor(const char *service, dispatch_queue_t queue,
     if (kr != MACH_MSG_SUCCESS) {
         snprintf(err, err_len, "hello to %s: %s", service,
                  mach_error_string(kr));
-        dispatch_source_cancel(sub->source);
-        dispatch_release(sub->source);
+        cancel_source(sub->source);
         return NULL;
     }
     /* The hello gave the publisher the one send right to our port there is.
@@ -457,6 +464,5 @@ void rmf_sub_close(rmf_sub *sub)
     msg.header.msgh_id = RMF_MSG_BYE;
     msg.reader = atomic_load(&sub->number);
     send_simple(sub, &msg.header, sizeof(msg), 0);
-    dispatch_source_cancel(sub->source);
-    dispatch_release(sub->source);
+    cancel_source(sub->source);
 }

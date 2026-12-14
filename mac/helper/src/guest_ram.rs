@@ -7,7 +7,7 @@
 //! this process and the guest see the same pages.
 
 use crate::guest_memory::{GuestMemory, PAGE_BYTES, Range};
-use crate::wire::MESSAGE_BYTES;
+use crate::link::MESSAGE_BYTES;
 use std::io::{self, Read};
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

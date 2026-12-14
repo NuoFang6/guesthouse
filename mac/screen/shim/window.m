@@ -102,6 +102,8 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 - (void)buildOverlaysWithTitle:(NSString *)title {
     _emptyOverlay = [[NSView alloc] initWithFrame:NSZeroRect];
     _emptyOverlay.translatesAutoresizingMaskIntoConstraints = NO;
+    _emptyOverlay.wantsLayer = YES;
+    _emptyOverlay.layer.cornerRadius = 10;
     _emptyLabel = make_label(18, NSFontWeightRegular, [NSColor colorWithWhite:1.0 alpha:0.65]);
     _emptyLabel.alignment = NSTextAlignmentCenter;
     _emptyActionBtn = [NSButton buttonWithTitle:@"Start" target:self action:@selector(onEmptyAction:)];
@@ -138,12 +140,12 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
         [_emptyOverlay.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
         [_emptyOverlay.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
         [_emptyOverlay.widthAnchor constraintLessThanOrEqualToAnchor:self.widthAnchor constant:-48],
-        [_emptyLabel.topAnchor constraintEqualToAnchor:_emptyOverlay.topAnchor],
-        [_emptyLabel.leadingAnchor constraintEqualToAnchor:_emptyOverlay.leadingAnchor],
-        [_emptyLabel.trailingAnchor constraintEqualToAnchor:_emptyOverlay.trailingAnchor],
+        [_emptyLabel.topAnchor constraintEqualToAnchor:_emptyOverlay.topAnchor constant:14],
+        [_emptyLabel.leadingAnchor constraintEqualToAnchor:_emptyOverlay.leadingAnchor constant:18],
+        [_emptyLabel.trailingAnchor constraintEqualToAnchor:_emptyOverlay.trailingAnchor constant:-18],
         [_emptyActionBtn.topAnchor constraintEqualToAnchor:_emptyLabel.bottomAnchor constant:14],
         [_emptyActionBtn.centerXAnchor constraintEqualToAnchor:_emptyOverlay.centerXAnchor],
-        [_emptyActionBtn.bottomAnchor constraintEqualToAnchor:_emptyOverlay.bottomAnchor],
+        [_emptyActionBtn.bottomAnchor constraintEqualToAnchor:_emptyOverlay.bottomAnchor constant:-14],
 
         [_statsPill.topAnchor constraintEqualToAnchor:self.topAnchor constant:58],
         [_statsPill.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:14],
@@ -178,6 +180,7 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 - (void)onEmptyAction:(id)sender {
     (void)sender;
     if (_emptyActionKind == 1 && _cb.on_start_machine) _cb.on_start_machine(_cb.ctx);
+    else if (_emptyActionKind == 3 && _cb.on_continue_machine) _cb.on_continue_machine(_cb.ctx);
     else if (_emptyActionKind == 2 && _cb.on_report_problem) _cb.on_report_problem(_cb.ctx);
 }
 

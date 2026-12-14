@@ -12,6 +12,7 @@ name = "Guesthouse"
 path = "src/main.rs"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+flume = { version = "0.12", default-features = false, features = ["select"] }
 guesthouse-ui.workspace = true
 guesthouse_core = { package = "guesthouse-host-mac", path = "../host" }
 guesthouse-remote-view-core.workspace = true

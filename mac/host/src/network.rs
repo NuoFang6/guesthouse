@@ -305,6 +305,31 @@ mod tests {
     }
 
     #[test]
+    fn large_mtu_is_opt_in_for_linux_nat() {
+        let root = scratch();
+        let machines = root.0.join("Machines");
+        for (id, kind, extra, enabled) in [
+            ("default", "linux", "", false),
+            ("on", "linux", r#", "large_mtu": true"#, true),
+            ("off", "linux", r#", "large_mtu": false"#, false),
+            ("none", "linux", r#", "large_mtu": true, "network": {"mode": "none"}"#, false),
+            ("win", "windows", r#", "large_mtu": true"#, false),
+        ] {
+            let dir = machines.join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join(store::MACHINE_FILE),
+                format!(
+                    r#"{{"name": "{id}", "kind": "{kind}", "cores": 1, "memory_mb": 1, "disk": "d",
+                        "firmware_code": "c", "firmware_vars": "v"{extra}}}"#
+                ),
+            )
+            .unwrap();
+            assert_eq!(store::find(&machines, id).unwrap().launch.unwrap().large_mtu, enabled, "{id}");
+        }
+    }
+
+    #[test]
     fn set_network_round_trips_through_store() {
         let root = scratch();
         let machines = root.0.join("Machines");

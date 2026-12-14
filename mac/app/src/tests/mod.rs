@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Unit tests covering CLI flags, single-instance handoff, `ScreenPrefs`, and all 7 Mac UI tabs/modals.
 
+mod issues;
+
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, mpsc};
@@ -287,20 +289,60 @@ fn apfs_snapshots_duplicate_carry_report_and_modals() {
 }
 
 #[test]
+fn the_loop_waits_for_a_message_or_the_next_deadline() {
+    use crate::app::wait_for_message;
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    let idle = app.next_tick(Instant::now());
+    assert!(idle.is_none());
+    app.set_toast("Saved", false);
+    let deadline = app.next_tick(Instant::now()).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let (reply, result) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        for end in [Some(deadline), Some(deadline), idle] {
+            reply.send(wait_for_message(&rx, end)).unwrap();
+        }
+        assert!(wait_for_message(&rx, None).is_none());
+        assert!(wait_for_message(&rx, Some(deadline)).is_none());
+    });
+    let receive = || result.recv_timeout(Duration::from_secs(2)).unwrap();
+    tx.send(AppMsg::WindowVisible(false)).unwrap();
+    assert!(matches!(receive(), Some(AppMsg::WindowVisible(false))));
+    assert!(matches!(receive(), Some(AppMsg::Tick)));
+    assert!(Instant::now() >= deadline);
+    // Stay idle longer than the ordinary one-second tick, then wake on a message.
+    assert!(matches!(result.recv_timeout(Duration::from_millis(1100)), Err(mpsc::RecvTimeoutError::Timeout)));
+    tx.send(AppMsg::QuitAfterFired).unwrap();
+    assert!(matches!(receive(), Some(AppMsg::QuitAfterFired)));
+    drop(tx);
+    worker.join().unwrap();
+}
+
+#[test]
 fn a_hidden_tick_leaves_telemetry_due_when_the_window_returns() {
     let tmp = tempfile::tempdir().unwrap();
     let mut shell = MockShell::new();
-    shell.window_hidden = true;
     shell.metal = Some(Default::default());
     let mut app = make_test_app(tmp.path(), Arc::new(shell));
     app.gpu_info = None;
+    let now = std::time::Instant::now();
+    assert!(app.next_tick(now).is_none());
     app.handle_message(AppMsg::Tick);
     assert!(app.gpu_info.is_none());
 
-    let mut shown = MockShell::new();
-    shown.metal = Some(Default::default());
-    app.shell = Arc::new(shown);
-    app.handle_message(AppMsg::Tick);
+    app.handle_message(AppMsg::WindowVisible(true));
+    assert!(app.gpu_info.is_some());
+    app.gpu_info = None;
+    app.handle_message(AppMsg::WindowVisible(true));
+    assert!(app.gpu_info.is_none());
+    assert!(app.next_tick(now).is_some());
+    app.handle_message(AppMsg::WindowVisible(false));
+    assert!(app.next_tick(now).is_none());
+    app.handle_message(AppMsg::WindowVisible(true));
     assert!(app.gpu_info.is_some());
 }
 
@@ -464,4 +506,8 @@ fn a_running_guest_shows_host_advice_on_automatic_and_manual_checks() {
     assert!(!row.buttons[0].enabled);
 }
 
+mod blocking;
+mod install;
+mod rename;
+mod startchecks;
 mod windows;

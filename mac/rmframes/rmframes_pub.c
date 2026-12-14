@@ -470,6 +470,11 @@ static void do_cancel_source(void *opaque)
                        MACH_PORT_RIGHT_RECEIVE, -1);
     mach_port_mod_refs(mach_task_self(), pub->set,
                        MACH_PORT_RIGHT_PORT_SET, -1);
+    free(pub->cursor_pixels);
+    for (uint32_t i = 0; i < pub->count; i++) {
+        CFRelease(pub->surfaces[i]);
+    }
+    free(pub);
 }
 
 /* The notify port and the set. On failure nothing of them is left. */
@@ -743,21 +748,19 @@ void rmf_pub_set_cursor_state(rmf_pub *pub, int32_t x, int32_t y, bool shown)
     dispatch_async_f(pub->queue, job, do_set_cursor_state);
 }
 
-static void do_free(void *opaque)
+static void do_close(void *opaque)
 {
-    rmf_pub *pub = opaque;
+    dispatch_source_t source = opaque;
 
-    free(pub->cursor_pixels);
-    for (uint32_t i = 0; i < pub->count; i++) {
-        CFRelease(pub->surfaces[i]);
-    }
-    free(pub);
+    dispatch_source_cancel(source);
+    dispatch_release(source);
 }
 
 void rmf_pub_close(rmf_pub *pub)
 {
-    dispatch_source_cancel(pub->source);
-    dispatch_release(pub->source);
-    dispatch_async_f(pub->queue, pub, do_free);
-    dispatch_release(pub->queue);
+    /* Cancel after the queued publishes. Only the source's cancel handler
+     * knows when the last receive has finished and can free pub. */
+    dispatch_queue_t queue = pub->queue;
+    dispatch_async_f(queue, pub->source, do_close);
+    dispatch_release(queue);
 }

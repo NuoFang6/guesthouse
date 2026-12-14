@@ -1,6 +1,6 @@
 [package]
 name = "guesthouse-jail"
-description = "What a process that faces a guest may still do: on Linux Landlock, seccomp and no new privileges, set up from inside; on Windows an AppContainer, process mitigations and a job, set up at its start."
+description = "What a process that faces a guest may still do: on Linux Landlock, seccomp and no new privileges, set up from inside; on Windows an AppContainer, process mitigations and a job, set up at its start; on macOS a sandbox profile, entered from inside."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,10 @@ license.workspace = true
 
 # The raw system calls for Landlock and seccomp, which the standard library does not offer.
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+# Looking up the sandbox's call, which no header of the SDK declares.
+[target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
 # AppContainers, job objects and a jailed process's start, which the standard library does not offer.

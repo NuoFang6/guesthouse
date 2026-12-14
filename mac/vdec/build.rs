@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The same decoder as build.sh, with its entry called after the sandbox is in place.
+
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn run(command: &mut Command) {
+    let status = command.status().unwrap_or_else(|error| panic!("{command:?} did not start: {error}"));
+    assert!(status.success(), "{command:?} failed");
+}
+
+fn main() {
+    for file in ["build.rs", "guesthouse_vdec.m", "vdec_proto.h"] {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let object = out.join("guesthouse_vdec.o");
+    run(Command::new("xcrun")
+        .args(["clang", "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc"])
+        .args(["-Dmain=guesthouse_vdec_main", "-c", "guesthouse_vdec.m", "-o"])
+        .arg(&object));
+    run(Command::new("xcrun").args(["ar", "crs"]).arg(out.join("libvdec.a")).arg(object));
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=vdec");
+    for framework in ["Foundation", "CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox"] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+}

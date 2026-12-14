@@ -83,7 +83,6 @@ pub trait Shell: Send + Sync {
     fn activate_pid(&self, _pid: u32) -> bool {
         false
     }
-    fn window_visible(&self) -> bool;
     fn request_redraw(&self);
     fn set_window_blur(&self, blur_radius: i32);
     fn notify(&self, identifier: &str, title: &str, body: &str);

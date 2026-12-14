@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Shared folder constants and the WebDAV server used by hosts that serve a folder to a guest
-//! over HTTP on stdin/stdout.
+//! over HTTP on a local socket or stdin/stdout.
 
 use std::time::Duration;
 
@@ -27,10 +27,10 @@ pub const SHARE_ADDRESS: &str = "10.0.2.4";
 /// File inside a machine's folder holding its persistent random WebDAV share key.
 pub const SHARE_KEY_FILE: &str = "share.key";
 
-/// Binary name of the stdin/stdout WebDAV share helper.
+/// Binary name of the WebDAV share helper.
 pub const SHARE_PROGRAM: &str = "guesthouse-share";
 
-/// How long a connection may say nothing before its program ends. The guest's client opens a new
+/// How long a connection may say nothing before it ends. The guest's client opens a new
 /// one when it wants the share again.
 pub const MOST_QUIET: Duration = Duration::from_secs(60);
 

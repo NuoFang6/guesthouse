@@ -7,6 +7,33 @@ use serde_json::{Value, json};
 use std::io::{self, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// A stop drains outstanding disk I/O. Only its reply needs longer than the handshake.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) enum Stop {
+    Held,
+    /// The command reached the socket but we could not establish whether QEMU stopped.
+    Unconfirmed(io::Error),
+}
+
+/// Never retry a lost stop reply blindly. A subsequent status request runs after QEMU
+/// finishes draining its disks, even if the original client has already disconnected.
+pub(crate) fn stop(socket: &Path) -> io::Result<Stop> {
+    let session = Session::open(socket)?;
+    session.stream.set_read_timeout(Some(STOP_TIMEOUT))?;
+    match session.stop()? {
+        Stop::Held => Ok(Stop::Held),
+        Stop::Unconfirmed(error) => {
+            match call(socket, "query-status", None).ok().and_then(|v| v["running"].as_bool()) {
+                Some(false) => Ok(Stop::Held),
+                Some(true) => Err(error),
+                None => Ok(Stop::Unconfirmed(error)),
+            }
+        }
+    }
+}
 
 /// Connects, does the handshake, and runs `command` (a QMP command name such as
 /// `system_powerdown`) if there is one. With `None` it only proves the socket answers.
@@ -80,6 +107,16 @@ impl Session {
         Ok(Self { stream, reader })
     }
 
+    /// Distinguish a refused stop from a lost reply. During sleep preparation
+    /// the caller has a single short session and must defer recovery until wake.
+    pub(crate) fn stop(mut self) -> io::Result<Stop> {
+        self.stream.write_all(b"{\"execute\":\"stop\"}\r\n")?;
+        match response(&mut self.reader) {
+            Ok(line) => parse_answer(&line).map(|_| Stop::Held),
+            Err(error) => Ok(Stop::Unconfirmed(error)),
+        }
+    }
+
     /// Runs `command` with optional `arguments` and returns its `return` value.
     pub fn call(&mut self, command: &str, arguments: Option<Value>) -> io::Result<Value> {
         let request = match arguments {
@@ -92,6 +129,93 @@ impl Session {
     fn send(&mut self, request: &Value) -> io::Result<Value> {
         (&self.stream).write_all(format!("{request}\r\n").as_bytes())?;
         answer(&mut self.reader)
+    }
+}
+
+/// A distinct refusal the app can offer to override on a second click.
+pub const DISC_LOCKED: &str = "The guest has locked the disc. Unmount it in the guest or choose Force Eject.";
+
+impl Session {
+    /// Fedora's optical driver polls for the eject button every two seconds.
+    /// A successful QMP reply only means the request reached the drive.
+    pub(crate) fn ask_guest_to_eject(&mut self) -> Result<(), String> {
+        self.call("blockdev-open-tray", Some(json!({"id":"disc", "force":false}))).map_err(disc_error)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let blocks = self.call("query-block", None).map_err(disc_error)?;
+            let drive = disc_drive(&blocks)?.ok_or("The live disc drive is missing.")?;
+            if drive["tray_open"] == true {
+                return self
+                    .call("blockdev-remove-medium", Some(json!({"id":"disc"})))
+                    .map(|_| ())
+                    .map_err(disc_error);
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(DISC_LOCKED.into());
+            };
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+    }
+
+    /// A USB mass-storage bridge is invisible on hotplug until its CD is ready. Keep the
+    /// drive after eject so the guest receives a media change and can lock its tray.
+    pub(crate) fn change_disc(&mut self, path: Option<&str>, force: bool) -> Result<(), String> {
+        let blocks = self.call("query-block", None).map_err(disc_error)?;
+        let drive = disc_drive(&blocks)?;
+        if !force && drive.is_some_and(|block| block["locked"] == true) {
+            return Err(DISC_LOCKED.into());
+        }
+        let Some(path) = path else {
+            if drive.is_none() {
+                return Err("The live disc drive is missing.".into());
+            }
+            return self
+                .call("eject", Some(json!({"id":"disc", "force":force})))
+                .map(|_| ())
+                .map_err(disc_error);
+        };
+        let medium = json!({"id":"disc", "filename":path, "format":"raw", "read-only-mode":"read-only"});
+        if drive.is_some() {
+            return self.call("blockdev-change-medium", Some(medium)).map(|_| ()).map_err(disc_error);
+        }
+        self.call("device_add", Some(json!({"driver":"usb-bot", "bus":"xhci.0", "id":"disc-usb"})))
+            .map_err(disc_error)?;
+        let result = (|| {
+            self.call(
+                "device_add",
+                Some(json!({
+                    "driver":"scsi-cd", "bus":"disc-usb.0", "id":"disc", "lun":0
+                })),
+            )?;
+            self.call("blockdev-change-medium", Some(medium))?;
+            self.call(
+                "qom-set",
+                Some(json!({
+                    "path":"/machine/peripheral/disc-usb", "property":"attached", "value":true
+                })),
+            )?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.call("device_del", Some(json!({"id":"disc-usb"})));
+        }
+        result.map_err(disc_error)
+    }
+}
+
+fn disc_drive(blocks: &Value) -> Result<Option<&Value>, String> {
+    let drives = blocks.as_array().ok_or("QEMU did not list its drives.")?;
+    Ok(drives.iter().find(|block| block["qdev"] == "disc"))
+}
+
+fn disc_error(error: io::Error) -> String {
+    let detail = error.to_string();
+    let answer = serde_json::from_str::<Value>(&detail).unwrap_or_default();
+    let why = answer["error"]["desc"].as_str().unwrap_or(&detail);
+    if why.contains("is locked and force") {
+        DISC_LOCKED.into()
+    } else {
+        format!("Cannot change the disc: {why}")
     }
 }
 
@@ -112,15 +236,24 @@ fn exchange(socket: &Path, request: Option<Value>) -> io::Result<Option<Value>> 
 
 /// Reads until QEMU's `return` or `error`, skipping the events it sends meanwhile.
 fn answer(reader: &mut impl io::BufRead) -> io::Result<Value> {
+    parse_answer(&response(reader)?)
+}
+
+fn response(reader: &mut impl io::BufRead) -> io::Result<String> {
     loop {
         let line = read_line(reader)?;
-        if line.contains("\"return\"") {
-            let value: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-            return Ok(value.get("return").cloned().unwrap_or(Value::Null));
+        if line.contains("\"return\"") || line.contains("\"error\"") {
+            return Ok(line);
         }
-        if line.contains("\"error\"") {
-            return Err(refused(line.trim()));
-        }
+    }
+}
+
+fn parse_answer(line: &str) -> io::Result<Value> {
+    if line.contains("\"return\"") {
+        let value: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+        Ok(value.get("return").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(refused(line.trim()))
     }
 }
 

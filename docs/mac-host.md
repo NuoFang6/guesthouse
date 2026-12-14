@@ -13,7 +13,7 @@ The guest's GPU is Kosmodrom, below: the guest's drivers send their work to the 
 
 ## How the pieces fit
 
-Six programs can run for one machine.
+These programs run for one machine. The app, the viewer and the agent are the person's own. The rest serve the guest, and are listed by what they may touch.
 
 - The app, `mac/app`, shows the machines and their settings. It doesn't run a machine itself.
 - The viewer, `mac/screen` (`guesthouse-screen`), runs in its own window per machine with a floating top pill, reading the guest's `IOSurface` frames from `rmframes` with no copy and displaying `BGRA8` or HDR `'RGhA'` surfaces on Metal.
@@ -21,9 +21,20 @@ Six programs can run for one machine.
   The lightning button opens a movable card with Mac and guest GPU, CPU and RAM readings. Drag the card to move it. Click its close button or the lightning button to dismiss it. The guest agent supplies guest CPU and memory. Where those counters are unavailable, the card labels the QEMU process figures separately. The Kosmodrom GPU figure measures completed Metal execution for that VM.
   In a Linux guest with the updated agent, run the installed agent with `--gpu-busy` for one reading. On Windows, run the installed agent with `-GpuBusy`. To install the standalone monitor, copy `guest/windows/gpu-monitor` into the guest and run `Install.cmd` there.
 - The agent, `mac/Agent` on the core in `mac/host`, owns the running machines, so they carry on when the app quits. It starts QEMU and the graphics process for each machine and talks to both over sockets.
-- `guesthouse-pvg-host`, the graphics process in `mac/pvg-host`, one per machine. It serves the machine's graphics device, Kosmodrom's, with `libkosm_host.dylib`: the guest's work runs on Metal 4 in this process, so if it fails, it's this process that goes, not QEMU or the agent. It hands the guest's picture to the viewer as IOSurfaces, through `rmframes`, with no copy on the way.
-- QEMU, with the `pvg-fwd` device from `qemu/mac/`, made with `kosm-only=on`. The machine's RAM is shared memory. `pvg-fwd` shows the guest a PCI device with Kosmodrom's BAR 4 and hands the graphics process the guest's memory and Kosmodrom's doorbell over a socket. The interrupts come back the same way.
-- `guesthouse-vdec`, the VideoToolbox hardware decode helper in `mac/vdec/`. The agent starts it with each Windows machine, and it decodes H.264 and HEVC for the guest over the virtio-serial port `com.ruxn.guesthouse.vdec`. The guest's end is a Media Foundation decoder, `ruxnmft` (`guest/drivers/windows-pvg/ruxnmft/`), which the Windows driver package doesn't carry yet. The Windows driver reports no Direct3D 11 video decoder profiles, and there is no video encode for a guest.
+
+With the person's whole account, as any program of theirs:
+
+- `guesthouse-pvg-host`, the graphics process in `mac/pvg-host`, one per machine. It serves the machine's graphics device, Kosmodrom's, with `libkosm_host.dylib`: the guest's work runs on Metal 4 in this process, so if it fails, it's this process that goes, not QEMU or the agent. It hands the guest's picture to the viewer as IOSurfaces, through `rmframes`, with no copy on the way. It maps all of the guest's memory and uses the Mac's GPU.
+- QEMU, with the `pvg-fwd` device from `qemu/mac/`, made with `kosm-only=on`. The machine's RAM is shared memory. `pvg-fwd` shows the guest a PCI device with Kosmodrom's BAR 4 and hands the graphics process the guest's memory and Kosmodrom's doorbell over a socket. The interrupts come back the same way. QEMU has the hypervisor entitlement.
+- `guesthouse-share`, the WebDAV server for a Windows machine's shared folder (`shared/share`). QEMU forwards connections from the guest to `10.0.2.4` on port 80. The server applies the folder's read-only or read-write setting.
+- `rmhost`, while a machine may be seen from another device. It listens on the network, on the machine's port, and has a QEMU monitor socket of its own.
+
+In a sandbox each enters by itself, once it has opened what it needs:
+
+- The keeper, `guesthouse-pvg-host --keep` (`guesthouse-pvg-keep` in a list of processes), a child of the graphics process that holds QEMU's connection and the guest's memory, so that another graphics process can take over when one ends. It can open nothing, reach no network or service and start no program; it may only remove its own socket.
+- `guesthouse-vdec`, the VideoToolbox hardware decode helper in `mac/vdec/`. The agent starts it with each Windows machine, and it decodes H.264 and HEVC for the guest over the virtio-serial port `com.ruxn.guesthouse.vdec`. The guest's end is a Media Foundation decoder, `ruxnmft` (`guest/drivers/windows-pvg/ruxnmft/`), which the Windows driver package doesn't carry yet. The Windows driver reports no Direct3D 11 video decoder profiles, and there is no video encode for a guest. The decoder reads nothing in the home folder, writes no file, reaches no network but the socket it connects to, and starts no program. It can still read the rest of the disk and look up the system's services, as VideoToolbox decodes in one of them. When it ends while its machine runs, the agent starts another, at most three in a minute; after that the machine runs on without one.
+
+[Keeping guests apart](security.md#on-a-mac) says what a guest gets if it takes one of them over.
 
 To build the two programs for the app:
 
@@ -37,6 +48,10 @@ sh mac/build-kosm-host.sh
 That leaves QEMU, the libraries it needs, its firmware and licences, the graphics process and `libkosm_host.dylib` (Kosmodrom, below) in `target/mac-helpers/`, laid out for `mac/nightly.sh --helpers` (below). [qemu/mac/README.md](../qemu/mac/README.md) says what the patches are.
 
 The graphics process is s3k000's work.
+
+### Windows shared folders
+
+For a Windows machine with a shared folder on NAT, the agent starts one `guesthouse-share` WebDAV server before QEMU. Patch `0023` gives each guest connection to `10.0.2.4:80` a new stream to `share.sock` in the machine's private run folder. No TCP port opens on the Mac. The server takes at most 128 connections at a time and times out stalled reads and writes after 60 seconds. The agent that started it can replace it up to three times in a minute. Clients must reconnect after a restart. Older QEMU or helper builds still use one command per connection.
 
 ### Kosmodrom
 
@@ -82,4 +97,15 @@ A nightly is the release's major and minor with the date as the patch (`0.1.2026
 - `Resources/` goes to `Contents/Resources`: QEMU's firmware (`edk2-aarch64-code.fd`, `edk2-aarch64-vars.fd`) and the firmware option ROM (`kosmfb.rom`, built by `mac/kosmfb/build.sh`, which the helpers job runs) in `Resources/qemu`, which a QEMU in the app finds beside itself;
 - `Frameworks/` goes to `Contents/Frameworks`: libraries QEMU needs.
 
-`sh mac/rmhost/build.sh --helpers FOLDER` puts `rmhost` in such a folder. QEMU needs the hypervisor entitlement and has its file; the graphics process needs no entitlement, so it has none in a signed build, and in an ad hoc build only the one that lets it load `libkosm_host.dylib`. `sh qemu/mac/build.sh`, `sh mac/build-pvg-host.sh` and `sh mac/build-kosm-host.sh` put QEMU, its libraries and firmware, the graphics process and its `libkosm_host.dylib` in such a folder too.
+`sh mac/rmhost/build.sh --helpers FOLDER` puts `rmhost` in such a folder. QEMU needs the hypervisor entitlement and has its file; the graphics process needs no entitlement, so it has none in a signed build, and in an ad hoc build only the one that lets it load `libkosm_host.dylib`. `guesthouse-vdec` and `guesthouse-share` have none. The decoder `mac/build.sh` puts in the app is `mac/vdec`'s program, the one that enters its sandbox; `mac/vdec/build.sh` builds the same decoder without one. `sh qemu/mac/build.sh`, `sh mac/build-pvg-host.sh` and `sh mac/build-kosm-host.sh` put QEMU, its libraries and firmware, the graphics process and its `libkosm_host.dylib` in such a folder too.
+
+`sh mac/Nightly/check-bundle.sh APP_OR_DMG` looks at such an app and changes nothing: each program is in `Contents/Helpers` (`guesthouse-vdec` and `guesthouse-share` among them, and `libkosm_host.dylib` beside the graphics process), every Mach-O file has the hardened runtime and the app's identity, QEMU, the graphics process, rmhost, the decoder and the share helper have the entitlements above and no others, and the decoder is the one that enters its sandbox. `--lookup` also runs the app's own lookup on it.
+
+The helpers that serve a machine, the graphics process and the decoder, keep these conventions, which the agent relies on:
+
+- **Arguments.** `--socket PATH` is QEMU's end. The graphics process also takes `--frames NAME`, `--control PATH` and `--resume PATH`. Nothing the guest can influence is an argument. A wrong command line gets the usage line on standard error, byte for byte as before: `pvg-host: usage: …` and exit status 1 from the graphics process, `usage: … --socket /path/to/vdec.sock` and 2 from the decoder (`mac/pvg-host/tests/usage.rs`, `mac/vdec/tests/decoder.rs`).
+- **The log and last words.** A helper writes lines that start with its name and a colon (`pvg-host: `, `guesthouse-vdec: `) to standard error. The agent puts its standard output and error in its log in the machine's run folder, and adds to that log when it starts another in its place. The last line that isn't blank and isn't the agent's own is the helper's last words: the reason the app shows when the graphics process ends first, and the words in the agent's line when the decoder ends.
+- **Exit.** The graphics process leaves with 0 when QEMU has gone, a machine's ordinary end, and with 1 and its reason as its last line on any failure. The decoder connects again whenever QEMU drops it, and leaves only when it is ended. The agent reads neither's exit status.
+- **Files in the run folder.** A pid file (`host.pid`, `vdec.pid`) holds the process's id and start time, by which an agent that starts again finds it running, and the log is beside it (`host.out`, `vdec.out`). The graphics process also has `host.args` (what it was started with, for one in its place), `host.sock` (QEMU's end), `host.keep` (the keeper's) and `control.sock`. The decoder connects to `vdec.sock`, which QEMU listens on.
+- **Readiness is the socket.** The graphics process does everything that can fail before it binds `host.sock`, and the agent starts QEMU once that socket is there; it gives it 5 seconds. The decoder has nothing to wait for: it connects to QEMU's socket once QEMU is up, and again after QEMU drops it.
+- **`GUESTHOUSE_JAIL`.** The keeper and the decoder enter their sandbox by themselves. With `GUESTHOUSE_JAIL=off` in their environment they don't, and say so in one line (`guesthouse-vdec: running without a sandbox (GUESTHOUSE_JAIL=off)`). When the sandbox can't be entered they say why in one line and run on without it. The keeper says nothing when it went in, as its line would become the graphics process's last words.

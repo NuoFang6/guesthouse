@@ -9,15 +9,18 @@ fn launch() -> Launch {
         sound: false,
         sound_on: true,
         tso: false,
+        large_mtu: false,
         memory_give_back: false,
         kosm_rom: Some("/m/win/kosmfb.rom".into()),
         cores: 4,
         memory_mb: 6144,
         disk: "/m/win/win.img".into(),
+        disk_flush: DiskFlush::default(),
         firmware_code: "/m/win/code.fd".into(),
         firmware_vars: "/m/win/vars.fd".into(),
         stick: None,
         installer: None,
+        disc: None,
         answer_disc: None,
         installer_boot: None,
         modes: vec!["1024x768@60".into()],
@@ -136,6 +139,9 @@ fn expected_like_run_sh() -> Vec<&'static str> {
         "unix:/s/Run/win/qmp.sock,server,nowait",
         "-serial",
         "file:/s/Run/win/serial.log",
+        // Not run.sh's: QEMU's own pid file, which tells a crash from a clean end.
+        "-pidfile",
+        "/s/Run/win/qemu.pid",
         "-netdev",
         "user,id=net,host-loopback=off",
         "-device",
@@ -485,6 +491,7 @@ fn windows_shared_folder_adds_guestfwd_keeps_loopback_off_and_passes_key_in_env(
         way: ShareWay::WebDav {
             program: PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-share"),
             key: "secretkey123".into(),
+            socket: false,
         },
     });
     let args = qemu_args(&win);
@@ -502,6 +509,26 @@ fn windows_shared_folder_adds_guestfwd_keeps_loopback_off_and_passes_key_in_env(
             ("SHARE_ACCESS", "read-only".to_string()),
         ]
     );
+}
+
+#[test]
+fn windows_shared_folder_server_keeps_the_key_and_folder_out_of_qemu() {
+    let mut win = launch();
+    win.shared_folder = Some(SharedFolder {
+        path: "/Users/alex/My Shared Files".into(),
+        read_only: false,
+        way: ShareWay::WebDav {
+            program: "/helpers/guesthouse-share".into(),
+            key: "secretkey123".into(),
+            socket: true,
+        },
+    });
+    let args = qemu_args(&win);
+    let net = &args.windows(2).find(|p| p[0] == "-netdev").unwrap()[1];
+    assert!(net.contains("host-loopback=off"));
+    assert!(net.contains("guestfwd=tcp:10.0.2.4:80-unix-connect:share.sock"));
+    assert!(!args.iter().any(|a| a.contains("secretkey123") || a.contains("My Shared Files")));
+    assert!(qemu_env(&win).is_empty());
 }
 
 #[test]
@@ -527,8 +554,16 @@ fn linux_shared_folder_adds_fw_cfg_and_virtio_9p_device() {
 fn extra_disks_append_nvme_drives_after_existing_devices() {
     let mut vm = launch();
     vm.extra_disks = vec![
-        ExtraDiskLaunch { path: PathBuf::from("/Volumes/Fast,SSD/games.img"), read_only: false },
-        ExtraDiskLaunch { path: PathBuf::from("/m/win/archive.img"), read_only: true },
+        ExtraDiskLaunch {
+            path: PathBuf::from("/Volumes/Fast,SSD/games.img"),
+            read_only: false,
+            controller: DiskController::Nvme,
+        },
+        ExtraDiskLaunch {
+            path: PathBuf::from("/m/win/archive.img"),
+            read_only: true,
+            controller: DiskController::Nvme,
+        },
     ];
     let args = qemu_args(&vm);
     let n = args.len();
@@ -545,6 +580,116 @@ fn extra_disks_append_nvme_drives_after_existing_devices() {
             "nvme,drive=extra2,serial=extra2",
         ]
     );
+}
+
+#[test]
+fn disk_controller_shares_one_thread_only_for_opted_in_linux_disks() {
+    let mut vm = Launch { kind: LINUX.into(), cores: 8, ..launch() };
+    let extra = |controller| ExtraDiskLaunch { path: "/m/d,isk".into(), read_only: true, controller };
+    vm.extra_disks = vec![extra(DiskController::Nvme), extra(DiskController::VirtioBlk)];
+    let plain = qemu_args(&vm);
+    assert!(!plain.iter().any(|a| a.contains("iothread")));
+    assert!(plain.contains(&"nvme,drive=extra1,serial=extra1".into()));
+    assert!(plain.contains(&"virtio-blk-pci,id=extra2-blk,drive=extra2,serial=extra2,num-queues=4".into()));
+    vm.extra_disks.push(extra(DiskController::VirtioBlkIoThread));
+    vm.extra_disks.push(extra(DiskController::VirtioBlkIoThread));
+    let args = qemu_args(&vm);
+    assert!(args.contains(&"nvme,drive=hd,serial=win0,bootindex=1".into()));
+    assert_eq!(args.iter().filter(|a| *a == "iothread,id=extra-io,poll-max-ns=0").count(), 1);
+    assert!(args.contains(&"if=none,id=extra3,format=raw,file=/m/d,,isk,discard=unmap,readonly=on".into()));
+    assert_eq!(args.iter().filter(|a| a.ends_with("num-queues=4,iothread=extra-io")).count(), 2);
+    vm.cores = 1;
+    assert!(qemu_args(&vm).iter().any(|a| a.ends_with("num-queues=1,iothread=extra-io")));
+    vm.kind = WINDOWS.into();
+    assert!(!qemu_args(&vm).iter().any(|a| a.contains("iothread") || a.contains("virtio-blk")));
+}
+
+/// Only a data disk's own arguments change with its controller, and an IOThread comes just before
+/// the first disk that uses it: the system disk on NVMe, every device before the data disks and
+/// every one after them stay as they were.
+#[test]
+fn a_virtio_data_disk_changes_only_its_own_arguments() {
+    let nvme =
+        ExtraDiskLaunch { path: "/m/l/data.img".into(), read_only: false, controller: DiskController::Nvme };
+    let on = |controller| ExtraDiskLaunch { controller, ..nvme.clone() };
+    let linux = Launch {
+        kind: LINUX.into(),
+        tpm_socket: Some("/s/Run/win/tpm.sock".into()),
+        memory_give_back: true,
+        extra_disks: vec![nvme.clone()],
+        ..launch()
+    };
+    let before = qemu_args(&linux);
+    let at = before.iter().position(|a| a.starts_with("if=none,id=extra1,")).unwrap() - 1;
+    assert_eq!(
+        &before[at..at + 4],
+        [
+            "-drive",
+            "if=none,id=extra1,format=raw,file=/m/l/data.img,discard=unmap",
+            "-device",
+            "nvme,drive=extra1,serial=extra1"
+        ]
+    );
+    let system = [
+        "-drive",
+        "if=none,id=hd,format=raw,file=/m/win/win.img,discard=unmap",
+        "-device",
+        "nvme,drive=hd,serial=win0,bootindex=1",
+    ];
+    assert!(before[..at].windows(4).any(|w| w == system));
+
+    let plain = qemu_args(&Launch { extra_disks: vec![on(DiskController::VirtioBlk)], ..linux.clone() });
+    assert_eq!(before[..at], plain[..at]);
+    assert_eq!(plain[at + 3], "virtio-blk-pci,id=extra1-blk,drive=extra1,serial=extra1,num-queues=4");
+    assert_eq!(before[at + 4..], plain[at + 4..]);
+
+    let threaded =
+        qemu_args(&Launch { extra_disks: vec![on(DiskController::VirtioBlkIoThread)], ..linux.clone() });
+    assert_eq!(before[..at], threaded[..at]);
+    assert_eq!(
+        &threaded[at..at + 6],
+        [
+            "-object",
+            "iothread,id=extra-io,poll-max-ns=0",
+            "-drive",
+            "if=none,id=extra1,format=raw,file=/m/l/data.img,discard=unmap",
+            "-device",
+            "virtio-blk-pci,id=extra1-blk,drive=extra1,serial=extra1,num-queues=4,iothread=extra-io",
+        ]
+    );
+    assert_eq!(before[at + 4..], threaded[at + 6..]);
+    assert_eq!(threaded.iter().filter(|a| a.contains("id=hd,")).count(), 1);
+}
+
+/// A Windows machine has no VirtIO block driver on the Mac's install path: whatever its file says,
+/// its line has the data disk on NVMe, and a start is refused with the reason.
+#[test]
+fn a_windows_machine_keeps_its_data_disk_on_nvme_and_a_start_says_why() {
+    let folder = std::env::temp_dir().join(format!("gh-launch-disk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    for file in ["win.img", "code.fd", "vars.fd", "data.img"] {
+        std::fs::write(folder.join(file), b"").unwrap();
+    }
+    let data =
+        ExtraDiskLaunch { path: folder.join("data.img"), read_only: false, controller: DiskController::Nvme };
+    let windows = Launch {
+        disk: folder.join("win.img"),
+        firmware_code: folder.join("code.fd"),
+        firmware_vars: folder.join("vars.fd"),
+        extra_disks: vec![data.clone()],
+        ..launch()
+    };
+    assert_eq!(windows.problem(), None);
+    for controller in [DiskController::VirtioBlk, DiskController::VirtioBlkIoThread] {
+        let asked =
+            Launch { extra_disks: vec![ExtraDiskLaunch { controller, ..data.clone() }], ..windows.clone() };
+        assert_eq!(qemu_args(&asked), qemu_args(&windows));
+        assert_eq!(asked.problem().as_deref(), Some("Extra disk 1 requires a Linux guest for VirtIO block."));
+        let linux = Launch { kind: LINUX.into(), ..asked };
+        assert_eq!(linux.problem(), None);
+    }
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 #[test]
@@ -588,6 +733,24 @@ fn network_modes_forwards_and_custom_mac_build_expected_args() {
 }
 
 #[test]
+fn large_mtu_changes_both_ends_only_for_linux_nat() {
+    use crate::network::NetworkMode;
+    for kind in [LINUX, WINDOWS] {
+        let mut vm = Launch { kind: kind.into(), ..launch() };
+        for mode in [NetworkMode::Nat, NetworkMode::Bridged, NetworkMode::None] {
+            vm.network.mode = mode;
+            let mut expected = qemu_args(&vm);
+            assert!(!expected.iter().any(|arg| arg.contains("mtu=")));
+            if kind == LINUX && mode == NetworkMode::Nat {
+                expected.iter_mut().find(|arg| *arg == NETWORK).unwrap().push_str(",mtu=32768");
+                expected.iter_mut().find(|arg| *arg == NETWORK_DEVICE).unwrap().push_str(",host_mtu=32768");
+            }
+            assert_eq!(qemu_args(&Launch { large_mtu: true, ..vm.clone() }), expected);
+        }
+    }
+}
+
+#[test]
 fn tpm_adds_emulator_chardev_and_tis_device_last() {
     let mut with_tpm = launch();
     with_tpm.tpm_socket = Some("/s/Run/win/tpm.sock".into());
@@ -628,7 +791,11 @@ fn a_linux_machine_that_gives_memory_back_gets_the_balloon_last_and_nothing_move
         kind: LINUX.into(),
         tso: true,
         tpm_socket: Some("/s/Run/win/tpm.sock".into()),
-        extra_disks: vec![ExtraDiskLaunch { path: "/m/win/extra.img".into(), read_only: false }],
+        extra_disks: vec![ExtraDiskLaunch {
+            path: "/m/win/extra.img".into(),
+            read_only: false,
+            controller: DiskController::Nvme,
+        }],
         ..launch()
     };
     let plain = qemu_args(&linux);
@@ -688,4 +855,19 @@ fn a_start_needs_a_qemu_that_knows_and_the_dylib_beside_the_graphics_process() {
     assert_eq!(kosm_cannot_start(true, &host), None);
     assert!(kosm_cannot_start(false, &host).unwrap().contains("kosm-only"));
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_saved_disc_has_one_usb_cd_and_does_not_take_boot_priority() {
+    for kind in [LINUX, WINDOWS] {
+        let mut machine = Launch { kind: kind.into(), ..launch() };
+        let bare = qemu_args(&machine);
+        assert!(!bare.iter().any(|arg| arg.contains("disc-usb")));
+        machine.disc = Some("/m/a,b.iso".into());
+        let args = qemu_args(&machine);
+        assert_eq!(args.len(), bare.len() + 6);
+        assert!(args.contains(&"if=none,id=iso,format=raw,media=cdrom,readonly=on,file=/m/a,,b.iso".into()));
+        assert!(args.contains(&"scsi-cd,id=disc,bus=disc-usb.0,lun=0,drive=iso".into()));
+        assert!(!args.iter().any(|arg| arg.contains("bootindex=0") || arg.contains("cd-sata")));
+    }
 }

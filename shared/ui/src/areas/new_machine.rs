@@ -102,11 +102,23 @@ pub struct RecipesVm {
     pub can_show: bool,
 }
 
+/// A choice among a few, drawn as chips: their labels, the one chosen, and a line about it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChoiceVm {
+    pub labels: Vec<String>,
+    pub chosen: usize,
+    pub subtitle: String,
+}
+
 /// The second step: what the disc or system makes, and the machine's details.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetailsVm {
     pub verdict_title: String,
     pub verdict_text: String,
+    /// Which system to install, for a kind that installs one of several (Install Linux).
+    pub system: Option<ChoiceVm>,
+    /// The desktop the installed system starts to.
+    pub desktop: Option<ChoiceVm>,
     pub disc: Option<SourceRowVm>,
     pub image: Option<SourceRowVm>,
     /// Play services, for Android: on or off, and its longer words behind the row's info button, open
@@ -191,6 +203,10 @@ pub struct RecipeViewerVm {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NewMachineAction {
     Pick(usize),
+    /// One of `DetailsVm::system`'s choices.
+    ChooseSystem(usize),
+    /// One of `DetailsVm::desktop`'s choices.
+    ChooseDesktop(usize),
     Back,
     Cancel,
     ChooseDisc,

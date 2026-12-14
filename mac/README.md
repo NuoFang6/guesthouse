@@ -16,9 +16,11 @@ I'm saying the awkward parts first, because you should know them before you buil
 - Starting, shutting down and turning off a machine, with the machine's screen in a window, the keyboard and the mouse.
 - Copied text shared between the Mac and a Linux or Windows machine while its window is open: what you copy on the Mac can be pasted in the machine once you are at its window, and what is copied there on the Mac. Text only, up to 1 MiB, with a switch for each machine under Sharing, off until you turn it on (`clipboard` in its machine.json). The guest's end is a helper in the Linux driver package's desktop (`guest/drivers/linux-pvg/package/desktop/clipboard`), which needs `wl-clipboard`. The way back to the Mac needs a desktop with Wayland's data-control protocol, which Plasma has; it has been tried with Fedora and Plasma only. A Windows machine's end is `guest/drivers/windows-pvg/clipboard/`, which its install compiles in the guest and starts at every sign-in; it needs virtio-win's serial driver (`vioser`), which the install takes from virtio-win's pinned ISO and puts in at the first logon. The helper runs with the person's ordinary rights, and vioser's ports let only SYSTEM and administrators open them, so the helper's install also gives vioser's port class read and write for the people signed in at the machine (and no one else) and restarts the serial device; a helper that is in but whose port is still shut to them is reported as not in (`0xportclosed`). It has been tried both ways on a Windows 11 ARM machine, with the helper started at sign-in by an administrator's account with UAC on; a standard account has not been tried.
 - Linux and Windows machines have Intel HD Audio with a line out. It plays through the Mac when QEMU has CoreAudio support and `sound` in the machine's `machine.json` is on (the default). Otherwise the card is still present and silent.
+- With the machine off, use `guesthouse-vm set MACHINE disk-flush full`, `fsync` or `none`. Check the saved choice with `guesthouse-vm show MACHINE`. The `disk_flush` setting in `machine.json` applies to the main image, writable extra disks and the USB stick. The default `fsync` keeps the existing macOS sync behaviour, which can leave data in the drive's write cache. `full` also asks the drive to empty that cache, which can slow frequent writes. It requires QEMU patch 0022 and a filesystem that supports `F_FULLFSYNC`. A failed full flush reports an I/O error. **Only use `none` for disposable data.** It ignores guest flushes and a crash can corrupt the disk.
 - The screen viewer can share the Mac's default microphone or camera with a running Linux or Windows machine. Each input starts off. Use its button in the screen window's top controls and grant Guesthouse Microphone or Camera access when macOS asks. These controls are per viewer and are not saved in `machine.json`. QEMU needs its Guesthouse USB microphone and camera patches (0016 and 0017). It plugs in a USB Audio Class microphone or a USB Video Class camera until you turn the input off or close the viewer. The Rust viewer's media path has fixture coverage and the USB devices were exercised in Fedora. End-to-end capture on Windows with the Rust viewer has not been verified.
 - Shared folders for Linux (`virtio-9p` with mount tag `guesthouse-share`) and Windows (`guesthouse-share` WebDAV over NAT networking).
 - Hardware video decode for Windows guests, H.264 and HEVC, through VideoToolbox in `guesthouse-vdec` (`mac/vdec/`). The agent starts it with each Windows machine when the helper binary is available, and the guest reaches it over the virtio-serial port `com.ruxn.guesthouse.vdec`. The guest's end is a Media Foundation decoder, `ruxnmft` (`guest/drivers/windows-pvg/ruxnmft/`), that takes H.264 or HEVC and gives NV12. The Windows driver package doesn't carry it yet, so a guest has it only once it is built and registered there by hand.
+- For a Linux machine on NAT, the Large MTU switch in Network (off by default) sets the size at the next start. `"large_mtu": true` in `machine.json` asks for a 32768-byte MTU on the link to QEMU. The agent leaves the usual MTU in place unless QEMU advertises `mtu=` for `-netdev user` (patch 0020). TCP to the outside uses separate Mac sockets. Large UDP datagrams can still fragment or fail on the outside network.
 - A Linux machine's processors in x86's memory ordering, for x86 programs under FEX: `"tso": true` in the machine's `machine.json` (no window sets it yet). The QEMU must have `-accel hvf,tso=on` (`qemu/mac/patches/0013-hvf-tso.patch`); the agent asks it and starts the machine without the mode, with a line in its log, when it does not know it. The guest learns it at every boot from the firmware file `opt/com.ruxn.guesthouse/tso`, which is there only when the mode is on; FEX's own ordering can be turned off in the guest then, and only then (`FEX_TSOENABLED=0`). The Linux driver package's desktop does that at every boot before anyone signs in (`guest/drivers/linux-pvg/package/desktop/fex-ordering`): `FEX_TSOENABLED=0` for every session while the file says 1, `1` otherwise. Tried with Fedora 45 and Plasma.
 - Every machine's graphics device is Kosmodrom's: QEMU's `pvg-fwd` with `kosm-only=on`, a PCI function of its own (1af4:10f1), and the graphics process `guesthouse-pvg-host`, which loads `libkosm_host.dylib` and runs the guest's work on Metal 4. The guest's programs, its buffers and its whole display go through Kosmodrom (protocol 1.9), so a guest needs a driver package that knows this device: Windows 0.3.239 or newer, Linux 0.1.16 or newer. A guest with an older one starts with the firmware's picture only, until its driver is updated. The firmware's picture comes from `kosmfb.rom` (`mac/kosmfb`), beside QEMU's firmware in the app. Every Linux guest is told `kosm` at every start as the firmware file `opt/com.ruxn.guesthouse/graphics`. The `graphics`, `graphics_device`, `default_graphics_device`, `guest_graphics` and `option_rom` keys of an older `machine.json` are ignored.
 - The Windows graphics driver and the Ubuntu one, installed at the end of an install. The Windows driver is test signed, so a Windows guest runs with test signing on.
@@ -35,6 +37,35 @@ I'm saying the awkward parts first, because you should know them before you buil
 - An install doesn't set a guest up for sound yet. A Fedora guest sees the card and has no driver for it until `kernel-modules` is installed for its kernel, as Fedora's cloud image leaves the sound drivers out, and it has no sound server.
 - The screen window doesn't pass every key to the guest. Command-Tab, Mission Control, and the Globe key stay with the Mac.
 - It has been tried on one Mac and one kind of GPU. Expect rough edges.
+
+## Choosing an extra disk controller on Linux
+
+The boot disk and new data disks use NVMe. For a Linux guest with the
+`virtio_pci` and `virtio_blk` drivers, you can change the controller of
+an individual data disk. Shut the machine down first. In Storage under Virtual Disks,
+choose NVMe or VirtIO block with an I/O thread below the disk's path.
+For the command line, check the disk number
+against its path each time, as removing a disk renumbers later entries.
+
+```sh
+guesthouse-vm disk Fedora list
+guesthouse-vm disk Fedora controller 1 virtio-blk-iothread
+```
+
+The app shows the controller next to each disk not on NVMe. Use `virtio-blk`
+for QEMU's main event loop or `virtio-blk-iothread` for one non-polling
+IOThread shared by the disks using that setting. Each VirtIO disk gets
+one queue per virtual CPU up to four. The raw image and its read-only
+setting stay the same. To switch back, run
+`guesthouse-vm disk Fedora controller 1 nvme` while the machine is off.
+
+Linux device names and by-id links change with the controller. Check
+`/etc/fstab` and use filesystem UUIDs or partition UUIDs before switching.
+The selection travels with a duplicate or export. An app from before
+this setting ignores it and starts the disk on NVMe, so the guest sees
+the same data under a different device name. Machine snapshots do not
+back up extra disk data. Windows guests keep NVMe: the Mac's Windows
+install does not bring virtio-win's disk driver (viostor).
 
 ## Build
 
@@ -55,6 +86,7 @@ cargo test -p guesthouse-host-mac
 ## Where things are
 
 - `mac/host/` is the Rust core: machines, the agent, installs, reports, the rules of the app's pages. The agent's Swift shell calls it through `mac/host/include/guesthouse_core.h`.
+- `mac/helper/` (`guesthouse-helper-mac`) is what the helpers that serve a machine share: the guest's memory, QEMU's messages, the keeper, their sandboxes.
 - `mac/app/` is the GPUI desktop app (`shared/ui`), `mac/screen/` is the standalone Rust + AppKit/Metal screen viewer, `mac/vdec/` is the VideoToolbox H.264/HEVC decode helper, `mac/Agent/` is the background agent, `mac/Shared/` is what the bundled Swift targets share, and `mac/Launchd/` holds the agent's launchd plist.
 - `mac/Tests/` are the Swift tests of how the app and the agent hold each other to a code requirement. `mac/rmframes/` is how the graphics process hands the screen to the viewer as IOSurfaces, MIT. `mac/kosmfb/` is the MIT-licensed UEFI driver that gives a guest's firmware its screen on the graphics device. The helpers carry `kosmfb.rom`.
 

@@ -3,7 +3,8 @@
 
 use crate::guest_channel::{self, RPC_TIMEOUT};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
@@ -14,6 +15,7 @@ use std::time::Duration;
 pub const MAX_FILES: usize = 100;
 pub const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 pub const CHUNK_RAW_BYTES: usize = 48 * 1024;
+const STREAM_CHUNK_BYTES: usize = 192 * 1024;
 const DROP_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -138,33 +140,63 @@ fn collect_entries(paths: &[PathBuf]) -> Result<Vec<Entry>, String> {
 /// Sends `paths` onto the guest's Desktop over `socket`.
 pub fn send_files(socket: &Path, paths: &[PathBuf]) -> Result<TransferReport, String> {
     let entries = collect_entries(paths)?;
+    let mut connection = guest_channel::connect(socket, RPC_TIMEOUT)?;
+    let hello = guest_channel::exchange(&mut connection, &json!({ "op": "hello" }))?;
+    if hello["drop_stream"].as_u64() == Some(1) {
+        connection
+            .get_ref()
+            .set_read_timeout(Some(DROP_TIMEOUT))
+            .map_err(|e| format!("Could not set the guest transfer timeout: {e}"))?;
+        return transfer_files(entries, true, |request, _| guest_channel::exchange(&mut connection, request));
+    }
+
+    drop(connection);
+    transfer_files(entries, false, |request, timeout| guest_channel::call(socket, request, timeout))
+}
+
+fn transfer_files(
+    entries: Vec<Entry>,
+    stream: bool,
+    mut exchange: impl FnMut(&Value, Duration) -> Result<Value, String>,
+) -> Result<TransferReport, String> {
     let mut sent = Vec::with_capacity(entries.len());
     let mut total_sent = 0u64;
-    let mut buf = vec![0u8; CHUNK_RAW_BYTES];
+    let mut buf = vec![0u8; if stream { STREAM_CHUNK_BYTES } else { CHUNK_RAW_BYTES }];
 
     for entry in entries {
-        let tid = format!("drop-{}", NEXT_TRANSFER_ID.fetch_add(1, Ordering::Relaxed));
-        guest_channel::call(
-            socket,
-            &json!({ "op": "drop_begin", "id": tid, "name": entry.guest_name }),
-            RPC_TIMEOUT,
-        )?;
         let mut file =
             File::open(&entry.source).map_err(|e| format!("Cannot read {}: {e}", entry.source.display()))?;
-        loop {
-            let n =
-                file.read(&mut buf).map_err(|e| format!("Failed reading {}: {e}", entry.source.display()))?;
-            if n == 0 {
-                break;
-            }
-            guest_channel::call(
-                socket,
-                &json!({ "op": "drop_chunk", "id": tid, "data": encode_base64(&buf[..n]) }),
-                DROP_TIMEOUT,
-            )?;
+        let tid = format!("drop-{}-{}", std::process::id(), NEXT_TRANSFER_ID.fetch_add(1, Ordering::Relaxed));
+        let mut begin = json!({ "op": "drop_begin", "id": tid, "name": entry.guest_name });
+        if stream {
+            begin["bytes"] = json!(entry.bytes);
         }
-        guest_channel::call(socket, &json!({ "op": "drop_end", "id": tid }), DROP_TIMEOUT)?;
-        sent.push(entry.guest_name);
+        exchange(&begin, RPC_TIMEOUT)?;
+
+        let mut remaining = entry.bytes;
+        let mut hasher = Sha256::new();
+        while remaining != 0 {
+            let n = remaining.min(buf.len() as u64) as usize;
+            let chunk = &mut buf[..n];
+            file.read_exact(chunk).map_err(|e| format!("Failed reading {}: {e}", entry.source.display()))?;
+            if stream {
+                hasher.update(&*chunk);
+            }
+            exchange(&json!({ "op": "drop_chunk", "id": tid, "data": encode_base64(chunk) }), DROP_TIMEOUT)?;
+            remaining -= n as u64;
+        }
+        if file.read(&mut buf[..1]).map_err(|e| format!("Failed reading {}: {e}", entry.source.display()))?
+            != 0
+        {
+            return Err(format!("Dropped file grew while being sent: {}", entry.source.display()));
+        }
+        let mut end = json!({ "op": "drop_end", "id": tid });
+        if stream {
+            let checksum: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            end["sha256"] = json!(checksum);
+        }
+        let reply = exchange(&end, DROP_TIMEOUT)?;
+        sent.push(reply["name"].as_str().map(str::to_owned).unwrap_or(entry.guest_name));
         total_sent += entry.bytes;
     }
 
@@ -190,11 +222,10 @@ pub(crate) fn encode_base64(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::symlink;
-    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::thread;
 
     struct Scratch(PathBuf);
@@ -280,7 +311,12 @@ mod tests {
                 BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
                 let req: Value = serde_json::from_str(&line).unwrap();
                 match req["op"].as_str().unwrap() {
+                    "hello" => {
+                        writeln!(&stream, r#"{{"ok":true,"guest":"linux","version":2}}"#).unwrap();
+                        continue;
+                    }
                     "drop_begin" => {
+                        assert!(req.get("bytes").is_none());
                         active.insert(
                             req["id"].as_str().unwrap().to_owned(),
                             (req["name"].as_str().unwrap().to_owned(), Vec::new()),
@@ -288,13 +324,15 @@ mod tests {
                     }
                     "drop_chunk" => {
                         let data = decode_base64(req["data"].as_str().unwrap());
+                        assert!(data.len() <= CHUNK_RAW_BYTES);
                         active.get_mut(req["id"].as_str().unwrap()).unwrap().1.extend(data);
                     }
                     "drop_end" => {
+                        assert!(req.get("sha256").is_none());
                         let done = active.remove(req["id"].as_str().unwrap()).unwrap();
                         finished.push(done);
                     }
-                    _ => {}
+                    op => panic!("unexpected operation: {op}"),
                 }
                 let mut writer = stream;
                 writeln!(writer, r#"{{"ok":true}}"#).unwrap();
@@ -313,5 +351,80 @@ mod tests {
         assert_eq!(done[0].1, payload);
         assert_eq!(done[1].0, "note (2).txt");
         assert_eq!(done[1].1, b"second copy");
+    }
+
+    #[test]
+    fn streams_all_files_on_the_hello_connection_with_sizes_and_checksums() {
+        let dir = scratch();
+        let sock = dir.0.join("agent.sock");
+        let paths = [dir.0.join("data.bin"), dir.0.join("empty")];
+        let data: Vec<u8> = (0..STREAM_CHUNK_BYTES * 2 + 17).map(|i| (i % 251) as u8).collect();
+        fs::write(&paths[0], &data).unwrap();
+        fs::write(&paths[1], []).unwrap();
+        let expected = [data, Vec::new()];
+        let bytes = expected[0].len();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let helper = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let (req, stream) = receive(&mut reader);
+            assert_eq!(req, json!({"op":"hello"}));
+            writeln!(stream, r#"{{"ok":true,"guest":"linux","version":4,"drop_stream":1}}"#).unwrap();
+            let digests = [
+                "8141bc5d3c59f47710c85160191cd4ed4a158eb8e4dba755babddfe19e58bd28",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ];
+            for ((file, name), digest) in expected.iter().zip(["data (2).bin", "empty"]).zip(digests) {
+                let (req, stream) = receive(&mut reader);
+                assert_eq!(req["op"], "drop_begin");
+                assert_eq!(req["bytes"], file.len());
+                let id = req["id"].clone();
+                writeln!(stream, r#"{{"ok":true}}"#).unwrap();
+                for chunk in file.chunks(STREAM_CHUNK_BYTES) {
+                    let (req, stream) = receive(&mut reader);
+                    assert_eq!(req["op"], "drop_chunk");
+                    assert_eq!(req["id"], id);
+                    assert_eq!(decode_base64(req["data"].as_str().unwrap()), chunk);
+                    writeln!(stream, r#"{{"ok":true}}"#).unwrap();
+                }
+                let (req, stream) = receive(&mut reader);
+                assert_eq!(req["op"], "drop_end");
+                assert_eq!(req["id"], id);
+                assert_eq!(req["sha256"], digest);
+                writeln!(stream, "{}", json!({"ok":true,"name":name})).unwrap();
+            }
+        });
+        let report = send_files(&sock, &paths).unwrap();
+        assert_eq!(report.sent, ["data (2).bin", "empty"]);
+        assert_eq!(report.bytes, bytes as u64);
+        helper.join().unwrap();
+    }
+
+    fn receive(stream: &mut BufReader<UnixStream>) -> (Value, &mut UnixStream) {
+        let mut line = String::new();
+        stream.read_line(&mut line).unwrap();
+        (serde_json::from_str(&line).unwrap(), stream.get_mut())
+    }
+
+    #[test]
+    fn mid_file_disconnect_reports_failure() {
+        let dir = scratch();
+        let sock = dir.0.join("agent.sock");
+        let path = dir.0.join("data");
+        fs::write(&path, vec![1; STREAM_CHUNK_BYTES + 1]).unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let helper = thread::spawn(move || {
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            let (_, stream) = receive(&mut reader);
+            writeln!(stream, r#"{{"ok":true,"drop_stream":1}}"#).unwrap();
+            let (begin, stream) = receive(&mut reader);
+            assert_eq!(begin["bytes"], STREAM_CHUNK_BYTES + 1);
+            writeln!(stream, r#"{{"ok":true}}"#).unwrap();
+            let (chunk, _) = receive(&mut reader);
+            assert_eq!(chunk["op"], "drop_chunk");
+            // Lose the guest after the first chunk, before the file can be committed.
+        });
+        assert!(send_files(&sock, &[path]).is_err());
+        helper.join().unwrap();
     }
 }

@@ -7,7 +7,7 @@
 //! default width and up) the titlebar is drawn as it always was.
 
 use super::{Chrome, SIDEBAR_WIDTH};
-use crate::model::AppModel;
+use crate::model::{AppModel, MachineStatus};
 
 /// Space left between the tabs and the actions, which is also where the window is dragged.
 pub const DRAG_GAP: f32 = 24.0;
@@ -48,6 +48,11 @@ fn text_w(text: &str, size: f32) -> f32 {
     text.chars().count() as f32 * size * 0.6
 }
 
+/// The traffic lights and sidebar toggle leave room for one word.
+pub fn brand(status: Option<&MachineStatus>) -> &'static str {
+    if status == Some(&MachineStatus::Paused) { "Paused" } else { "Guesthouse" }
+}
+
 fn buttons_w(n: usize) -> f32 {
     match n {
         0 => 0.0,
@@ -63,7 +68,8 @@ pub fn tabs_w(model: &AppModel, tight: bool) -> f32 {
     8.0 + labels + 2.0 * tabs.len().saturating_sub(1) as f32
 }
 
-/// Search and, with a machine chosen, Start or Stop, Open Screen and ···.
+/// Search and, with a machine chosen, Start or Stop, Open Screen and ···. Counted on Overview too,
+/// whose card has the two in their place: the tabs keep theirs from tab to tab.
 fn actions_w(model: &AppModel, tight: bool) -> f32 {
     let (gap, pad) = if tight { (GAP_TIGHT, BUTTON_PAD_TIGHT) } else { (GAP, BUTTON_PAD) };
     let search = if tight {
@@ -105,7 +111,12 @@ fn left_w(model: &AppModel, chrome: &Chrome, left_buttons: bool) -> f32 {
     let version =
         if model.title_version.is_empty() { 0.0 } else { 8.0 + 12.0 + text_w(&model.title_version, 10.5) };
     let left_pad = if cfg!(target_os = "macos") { 88.0 } else { 24.0 };
-    left_pad + buttons + 26.0 + 8.0 + text_w("Guesthouse", 13.0) + version
+    left_pad
+        + buttons
+        + 26.0
+        + 8.0
+        + text_w(brand(model.current_machine().map(|m| &m.status)), 13.0)
+        + version
 }
 
 /// The layout for a window this wide (its content, inside any shadow).
@@ -127,6 +138,15 @@ mod tests {
     use super::*;
     use crate::model::MachineVm;
     use crate::window_buttons::{ButtonLayout, WindowButton};
+
+    #[test]
+    fn paused_fits_beside_the_mac_sidebar_toggle() {
+        let title = brand(Some(&MachineStatus::Paused));
+        assert!(title.contains("Paused"));
+        assert!(text_w(title, 13.0) <= SIDEBAR_WIDTH - 88.0 - 26.0 - 8.0);
+        assert_eq!(brand(Some(&MachineStatus::Running)), "Guesthouse");
+        assert_eq!(brand(None), "Guesthouse");
+    }
 
     fn linux_model(sidebar: bool) -> AppModel {
         let mut model = AppModel {

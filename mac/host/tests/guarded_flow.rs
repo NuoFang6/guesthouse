@@ -192,15 +192,28 @@ fn a_graphics_process_that_left_a_keeper_is_followed_by_another_and_the_machine_
         fs::read_to_string(run.join("fake-pvg-host.args")).is_ok_and(|args| args.contains(&resumed))
     });
     wait_state(&agent, "hostkeep", "running");
+    // The app is told, though the machine runs on.
+    wait_for("the restart to be told", || {
+        state_of(&agent, "hostkeep").graphics.is_some_and(|news| news.restarts == 1 && !news.lost)
+    });
     let (host, qemu) = (pid_of(&run, "host.pid"), pid_of(&run, "machine.pid"));
     assert!(!gone(&host) && !gone(&qemu));
     let started = fs::read_to_string(run.join("host.args")).unwrap();
     let program = support.graphics_process().display().to_string();
     assert!(started.starts_with(&program) && !started.contains("--resume"), "{started}");
 
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _subscription = agent.subscribe(tx);
     assert!(op(&agent, "shutdown", "hostkeep").ok);
     wait_state(&agent, "hostkeep", "off");
     wait_for("the second graphics process to go", || gone(&host));
+    let off = rx
+        .try_iter()
+        .filter_map(|line| serde_json::from_str::<MachineState>(&line).ok())
+        .find(|state| state.state == "off")
+        .unwrap();
+    assert_eq!(off.graphics, None);
+    assert_eq!(state_of(&agent, "hostkeep").graphics, None);
 }
 
 #[test]
@@ -210,8 +223,11 @@ fn a_graphics_process_that_dies_while_the_machine_runs_fails_it_and_stops_qemu()
     let agent = support.agent();
     assert!(op(&agent, "start", "hostdie").ok);
     wait_state(&agent, "hostdie", "failed");
-    let reason = state_of(&agent, "hostdie").reason.unwrap();
+    let state = state_of(&agent, "hostdie");
+    let reason = state.reason.clone().unwrap();
     assert!(reason.contains("The graphics process ended"), "{reason}");
+    assert!(state.graphics.as_ref().is_some_and(|news| news.lost), "{state:?}");
+    assert!(state.log.as_deref().is_some_and(|log| log.ends_with("host.out")), "{state:?}");
     let qemu = process::read_file(&support.run("hostdie").join("machine.pid"));
     if let Some(qemu) = qemu {
         wait_for("QEMU to be stopped", || gone(&qemu));

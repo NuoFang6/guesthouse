@@ -4,7 +4,7 @@
 //! a wake on their existing idle ticks, even without an AppKit run loop.
 
 use super::{Agent, Status, lock};
-use crate::guest_channel::{self, HELPER_VERSION};
+use crate::guest_channel::{self, HELPER_VERSION, WINDOWS_HELPER_VERSION};
 use crate::store;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +19,7 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// in all. Never after an answer.
 const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
 
-fn slept_ms() -> u64 {
+pub(super) fn slept_ms() -> u64 {
     fn millis(clock: libc::clockid_t) -> u64 {
         let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // SAFETY: both clock ids are valid on macOS and time is writable.
@@ -37,7 +37,7 @@ impl Wake {
         Self(AtomicU64::new(slept_ms()))
     }
 
-    fn noticed(&self, slept: u64) -> bool {
+    pub(super) fn noticed(&self, slept: u64) -> bool {
         let previous = self.0.fetch_max(slept, Ordering::Relaxed);
         slept.saturating_sub(previous) > THRESHOLD_MS
     }
@@ -50,15 +50,13 @@ enum Look {
     Done,
     /// Nothing answered yet: a busy port or a slow helper.
     Silent,
-    /// It answered without a clock sample: a helper from before `HELPER_VERSION` 2.
+    /// It answered without a clock sample: a helper from before `CLOCK_HELPER`.
     Old,
 }
 
 impl Agent {
     pub(crate) fn check_for_wake(&self) {
-        if self.shared.wake.noticed(slept_ms()) {
-            self.sync_clock(None);
-        }
+        self.wake(false, slept_ms());
     }
 
     /// Check all running guests on wake, or one after an external continue.
@@ -112,13 +110,10 @@ impl Agent {
             return Look::Silent;
         };
         let before = SystemTime::now();
-        let Ok(line) = guest_channel::ask(&mut port, &json!({"op":"hello","clock":true})) else {
+        let Ok(reply) = guest_channel::ask(&mut port, &json!({"op":"hello","clock":true})) else {
             return Look::Silent;
         };
         let after = SystemTime::now();
-        let Ok(reply) = serde_json::from_str::<Value>(line.trim()) else {
-            return Look::Done;
-        };
         if reply["ok"] != true {
             return Look::Done;
         }
@@ -146,8 +141,9 @@ impl Agent {
             _ => return,
         }
         let version = reply["version"].as_u64().unwrap_or(1);
+        let needed = if reply["guest"] == "windows" { WINDOWS_HELPER_VERSION } else { HELPER_VERSION };
         eprintln!(
-            "guesthouse-agent: {id}: guest helper {version} cannot set the clock after the Mac sleeps. Update to helper {HELPER_VERSION} or later."
+            "guesthouse-agent: {id}: guest helper {version} cannot set the clock after the Mac sleeps. Update to helper {needed} or later."
         );
     }
 }
@@ -368,11 +364,11 @@ mod tests {
     }
 
     #[test]
-    fn both_helpers_say_the_version_that_sets_the_clock() {
+    fn both_helpers_report_their_current_version_with_clock_support() {
         let line = format!("\nHELPER_VERSION = {HELPER_VERSION}\n");
         assert!(LINUX_AGENT_SCRIPT.contains(&line));
         assert!(LINUX_AGENT_SCRIPT.contains(r#""version": HELPER_VERSION,"#));
-        assert!(WIN_AGENT_SCRIPT.contains(&format!("\n$helperVersion = {HELPER_VERSION}\n")));
+        assert!(WIN_AGENT_SCRIPT.contains(&format!("\n$helperVersion = {WINDOWS_HELPER_VERSION}\n")));
         assert_eq!(WIN_AGENT_SCRIPT.matches("version = $helperVersion").count(), 2);
     }
 

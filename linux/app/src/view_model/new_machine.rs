@@ -97,6 +97,8 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
     DetailsVm {
         verdict_title: dialog.verdict.0.clone(),
         verdict_text: dialog.verdict.1.clone(),
+        system: None,
+        desktop: None,
         disc,
         image,
         play: (pick == Pick::Android).then_some(dialog.play),

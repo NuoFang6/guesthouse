@@ -373,7 +373,7 @@ pub fn status(m: &Machine, running: bool) -> Value {
 
 /// The machine's helper said a version before the one that sets the clock after the Mac sleeps.
 fn helper_is_old(folder: &Path) -> bool {
-    crate::guest_channel::reported_helper(folder).is_some_and(|v| v < crate::guest_channel::HELPER_VERSION)
+    crate::guest_channel::reported_helper(folder).is_some_and(|v| v < crate::guest_channel::CLOCK_HELPER)
 }
 
 fn pending_json(pending: &Pending, stage: &str) -> Value {
@@ -409,7 +409,7 @@ pub mod words {
         }
     }
 
-    /// A helper from before `guest_channel::HELPER_VERSION` 2: what happens and what brings the new one.
+    /// A helper from before `guest_channel::CLOCK_HELPER`: what happens and what brings the new one.
     pub fn old_helper(guest: Guest) -> String {
         let how = match guest {
             Guest::Windows => "A newer Guesthouse brings the new one",

@@ -2,9 +2,10 @@
 #![cfg(target_os = "macos")]
 //! The app finds its helpers inside its bundle, by the same call the app makes: with
 //! GUESTHOUSE_BUNDLE_APP naming a Guesthouse.app that mac/nightly.sh made with --helpers, QEMU (the
-//! one with pvg-fwd), the graphics process and rmhost are found in Contents/Helpers, and QEMU's
-//! firmware and Kosmodrom's option ROM in Contents/Resources/qemu. Without the variable there is
-//! nothing to look in, and the test says so and passes. mac/Nightly/check-bundle.sh --lookup runs it.
+//! one with pvg-fwd), the graphics process, rmhost, the share helper and the decoder are found in
+//! Contents/Helpers, and QEMU's firmware and Kosmodrom's option ROM in Contents/Resources/qemu.
+//! Without the variable there is nothing to look in, and the test says so and passes.
+//! mac/Nightly/check-bundle.sh --lookup runs it.
 
 use guesthouse_core::install::steps::{find_firmware, firmware_dirs_of};
 use guesthouse_core::launch::KOSM_ROM_FILE;
@@ -18,7 +19,7 @@ fn the_helpers_and_the_firmware_are_found_inside_the_bundle() {
         return;
     };
     let helpers = app.join("Contents/Helpers");
-    for tool in [Tool::Qemu, Tool::PvgQemu, Tool::PvgHost, Tool::Rmhost] {
+    for tool in [Tool::Qemu, Tool::PvgQemu, Tool::PvgHost, Tool::Rmhost, Tool::Share, Tool::Vdec] {
         let bundled = helpers.join(tool.file_name());
         // Nothing else offered: no setting, no environment, and no developer's place.
         let places = Places { bundled: Some(bundled.clone()), ..Places::default() };

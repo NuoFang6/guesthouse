@@ -89,7 +89,7 @@ impl GuestMemory {
 }
 
 /// Zeroed memory of this process's own as one range at a guest address, for tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-memory"))]
 pub fn for_test(guest_address: u64, length: u64) -> GuestMemory {
     use std::alloc::{Layout, alloc_zeroed, dealloc};
     struct Owned(*mut u8, Layout);

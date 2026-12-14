@@ -128,6 +128,71 @@ fn args_of(support: &Support, id: &str) -> Vec<String> {
 }
 
 #[test]
+fn webdav_serves_parallel_connections_restarts_and_stops_with_qemu() {
+    use guesthouse_core::{process, store};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    fn request(mut stream: UnixStream, method: &str, key: &str) -> String {
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(stream, "{method} /{key}/file HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    let support = Support::new();
+    support.machine("win", "plain");
+    let folder = tempfile::tempdir_in("/tmp").unwrap();
+    fs::write(folder.path().join("file"), b"guest contents").unwrap();
+    let mut config = support.config(Some(FAKE_QEMU));
+    config.share = Some(env!("CARGO_BIN_EXE_guesthouse-share").into());
+    config.vdec = Some("/usr/bin/true".into());
+    store::set_shared_folder(&config.machines, "win", folder.path().to_str(), true).unwrap();
+    let key = guesthouse_core::share::existing_share_key(&config.machines.join("win")).unwrap();
+    let agent = Agent::new(config);
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    let dir = support.run_folder("win");
+    let pid = dir.join("share.pid");
+    let socket = dir.join("share.sock");
+    let first = process::read_file(&pid).unwrap();
+    assert!(args_of(&support, "win").iter().any(|a| a.contains("-unix-connect:share.sock")));
+
+    // Keep an idle connection open. A different client can finish first.
+    let idle = UnixStream::connect(&socket).unwrap();
+    let get = |key| request(UnixStream::connect(&socket).unwrap(), "GET", key);
+    assert!(get(&key).ends_with("guest contents"));
+    assert!(get("wrong").starts_with("HTTP/1.1 404"));
+    assert!(request(idle, "DELETE", &key).starts_with("HTTP/1.1 403"));
+    assert_eq!(process::read_file(&pid).unwrap(), first);
+
+    assert!(process::terminate(&first));
+    let deadline = Instant::now() + WAIT;
+    let second = loop {
+        if let Some(next) = process::read_file(&pid)
+            && next != first
+            && socket.exists()
+        {
+            break next;
+        }
+        assert!(Instant::now() < deadline, "server did not restart");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(get(&key).ends_with("guest contents"));
+    assert!(op(&agent, "force_off", "win").ok);
+    expect(&events, "win", "off");
+    assert!(!socket.exists() && !pid.exists());
+    let deadline = Instant::now() + WAIT;
+    while process::is_running(&second) {
+        assert!(Instant::now() < deadline, "server outlived QEMU");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn start_run_and_shut_down() {
     let support = Support::new();
     support.machine("win", "plain");
@@ -329,8 +394,80 @@ fn a_machine_that_exits_by_itself_is_stopped_and_a_crash_is_failed() {
     assert!(op(&agent, "start", "self").ok);
     assert_eq!(expect(&events, "self", "off"), ["starting", "running", "off"]);
     assert!(op(&agent, "start", "boom").ok);
-    expect(&events, "boom", "failed");
-    assert_eq!(state_of(&agent, "boom").reason.unwrap(), "QEMU exited with status 3");
+    assert_eq!(expect(&events, "boom", "failed"), ["starting", "running", "failed"]);
+    let boom = state_of(&agent, "boom");
+    assert_eq!(boom.reason.unwrap(), "QEMU exited with status 3");
+    assert_eq!(boom.failure.as_deref(), Some("run"));
+}
+
+/// Sends `signal` to the QEMU of machine `id`.
+fn signal_qemu(support: &Support, id: &str, signal: i32) {
+    let pid = guesthouse_core::process::read_file(&support.run_folder(id).join("machine.pid")).unwrap();
+    // SAFETY: kill has no memory effects; the pid is the stand-in's, read just above.
+    assert_eq!(unsafe { libc::kill(pid.pid, signal) }, 0);
+}
+
+#[test]
+fn a_qemu_killed_in_the_middle_of_a_run_is_failed_as_unexpected_with_the_signal_and_its_log() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    signal_qemu(&support, "win", libc::SIGKILL);
+    assert_eq!(expect(&events, "win", "failed"), ["failed"]);
+    let state = state_of(&agent, "win");
+    assert_eq!(state.failure.as_deref(), Some("run"));
+    assert!(
+        state.reason.as_deref().unwrap().starts_with("QEMU was ended by signal 9 (SIGKILL)"),
+        "{state:?}"
+    );
+    let log = support.run_folder("win").join("qemu.log");
+    assert_eq!(state.log.as_deref(), Some(log.to_str().unwrap()));
+    // A start that fails says so as a start.
+    support.machine("bad", "failstart");
+    assert!(op(&agent, "start", "bad").ok);
+    expect(&events, "bad", "failed");
+    assert_eq!(state_of(&agent, "bad").failure.as_deref(), Some("start"));
+}
+
+#[test]
+fn a_found_qemu_that_is_killed_is_failed_not_stopped() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let first = support.agent();
+    let (events, _keep) = listen(&first);
+    assert!(op(&first, "start", "win").ok);
+    expect(&events, "win", "running");
+    assert!(support.run_folder("win").join("qemu.pid").is_file());
+
+    // Another agent over the same folders, as after the first one died, finds it.
+    let second = support.agent();
+    let (found, _keep_found) = listen(&second);
+    signal_qemu(&support, "win", libc::SIGKILL);
+    expect(&found, "win", "failed");
+    let state = state_of(&second, "win");
+    assert_eq!(state.failure.as_deref(), Some("run"));
+    assert!(state.reason.as_deref().unwrap().contains("crashes or is killed"), "{state:?}");
+}
+
+#[test]
+fn a_found_qemu_whose_guest_powers_off_by_itself_is_stopped() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let first = support.agent();
+    let (events, _keep) = listen(&first);
+    assert!(op(&first, "start", "win").ok);
+    expect(&events, "win", "running");
+
+    let second = support.agent();
+    let (found, _keep_found) = listen(&second);
+    // The guest powers off from inside: no one asked the agent.
+    let socket = support.run_folder("win").join("qmp.sock");
+    guesthouse_core::control::talk(&socket, Some("system_powerdown")).unwrap();
+    expect(&found, "win", "off");
+    assert_eq!(state_of(&second, "win").failure, None);
 }
 
 #[test]
@@ -447,4 +584,218 @@ fn a_listing_says_which_build_the_agent_is_once_it_was_told() {
     // It is the program running the test, which is what the agent says it is.
     let own = std::env::current_exe().unwrap().canonicalize().unwrap();
     assert_eq!(said.path, own.to_str().unwrap());
+}
+
+/// How many times the fake QEMU of machine `id` was reset over QMP.
+fn resets(support: &Support, id: &str) -> usize {
+    let file = support.run_folder(id).join("fake-qemu.resets");
+    fs::read_to_string(file).map(|text| text.lines().count()).unwrap_or(0)
+}
+
+#[test]
+fn a_restart_presses_the_power_button_and_starts_the_machine_again_once_it_is_off() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    let first = fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap();
+
+    assert!(op(&agent, "restart", "win").ok);
+    assert_eq!(expect(&events, "win", "running"), ["stopping", "off", "starting", "running"]);
+    // The guest was asked (ACPI), not reset, and a new QEMU runs.
+    assert_eq!(presses(&support, "win"), 1);
+    assert_eq!(resets(&support, "win"), 0);
+    let second = fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap();
+    assert_ne!(first, second);
+
+    // A restart is refused where a shutdown is.
+    assert!(op(&agent, "shutdown", "win").ok);
+    expect(&events, "win", "off");
+    assert!(!op(&agent, "restart", "win").ok);
+}
+
+#[test]
+fn a_force_off_lets_go_of_a_restart_whose_guest_did_not_go() {
+    let support = Support::new();
+    support.machine("slow", "stubborn");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "slow").ok);
+    expect(&events, "slow", "running");
+    assert!(op(&agent, "restart", "slow").ok);
+    expect(&events, "slow", "stopping_stalled");
+    assert!(op(&agent, "force_off", "slow").ok);
+    expect(&events, "slow", "off");
+    // It stays off: the force off was the last word.
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        if let Ok(line) = events.recv_timeout(left) {
+            assert!(!line.contains("\"starting\""), "started again after a force off: {line}");
+        }
+    }
+    assert_eq!(state_of(&agent, "slow").state, "off");
+}
+
+#[test]
+fn a_force_restart_resets_a_running_machine_over_qmp_and_it_stays_running() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    // Only a running machine is reset.
+    let refused = op(&agent, "reset", "win");
+    assert!(!refused.ok);
+    assert_eq!(refused.error.as_deref(), Some("the machine is not running"));
+
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    let pid = fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap();
+    assert!(op(&agent, "reset", "win").ok);
+    assert_eq!(resets(&support, "win"), 1);
+    assert_eq!(presses(&support, "win"), 0);
+    assert_eq!(state_of(&agent, "win").state, "running");
+    assert_eq!(fs::read_to_string(support.run_folder("win").join("machine.pid")).unwrap(), pid);
+}
+
+#[test]
+fn live_disc_changes_only_after_qemu_accepts_it() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    let folder = support.0.join("Machines/win");
+    let iso = support.0.join("demo, one.iso");
+    fs::write(&iso, [0; 2048]).unwrap();
+    let insert = serde_json::json!({"v":1, "op":"disc", "machine":"win", "path":iso}).to_string();
+    let force = r#"{"v":1,"op":"disc","machine":"win","force":true}"#;
+    let settings = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(folder.join("machine.json")).unwrap()).unwrap()
+    };
+    assert!(!request(&agent, &insert).ok);
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    let run = support.run_folder("win");
+    let other = support.0.join("other.ISO");
+    let swap = serde_json::json!({"v":1, "op":"disc", "machine":"win", "path":other}).to_string();
+    assert!(!request(&agent, &swap).ok);
+    assert!(!run.join("fake-qemu.disc").exists());
+    fs::write(&other, [1; 2048]).unwrap();
+    assert!(request(&agent, &swap).ok);
+    assert_eq!(settings()["disc"], other.to_str().unwrap());
+    assert!(request(&agent, &insert).ok);
+    assert_eq!(settings()["disc"], iso.to_str().unwrap());
+    fs::write(run.join("disc-error"), "").unwrap();
+    let failed = op(&agent, "disc", "win");
+    assert_eq!(failed.error.as_deref(), Some("Cannot change the disc: tray failed"));
+    assert_eq!(settings()["disc"], iso.to_str().unwrap());
+    fs::remove_file(run.join("disc-error")).unwrap();
+    assert!(!request(&agent, force).ok);
+    fs::write(run.join("tray-locked"), "").unwrap();
+    let locked = op(&agent, "disc", "win");
+    assert!(locked.error.unwrap().contains("locked"));
+    assert_eq!(settings()["disc"], iso.to_str().unwrap());
+    assert!(request(&agent, force).ok);
+    assert!(settings().get("disc").is_none());
+    fs::remove_file(run.join("tray-locked")).unwrap();
+    assert!(request(&agent, &insert).ok);
+    assert!(op(&agent, "disc", "win").ok);
+    assert!(settings().get("disc").is_none());
+    let lines = fs::read_to_string(run.join("fake-qemu.disc")).unwrap();
+    let commands: Vec<serde_json::Value> = lines.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let calls = |name: &str| {
+        commands.iter().filter(|c| c["execute"] == name).map(|c| &c["arguments"]).collect::<Vec<_>>()
+    };
+    let add = calls("device_add");
+    assert_eq!(add.len(), 2);
+    assert_eq!(add[0]["driver"], "usb-bot");
+    assert_eq!(add[1]["driver"], "scsi-cd");
+    assert_eq!(calls("qom-set")[0]["value"], true);
+    let changes = calls("blockdev-change-medium");
+    assert_eq!(changes.len(), 3);
+    assert_eq!(changes[0]["filename"], other.to_str().unwrap());
+    assert_eq!(changes[1]["filename"], iso.to_str().unwrap());
+    assert_eq!(changes[0]["format"], "raw");
+    assert_eq!(changes[0]["read-only-mode"], "read-only");
+    let ejects = calls("eject");
+    assert_eq!(ejects.len(), 3);
+    assert_eq!(ejects[0]["force"], false);
+    assert_eq!(ejects[1]["force"], true);
+    assert_eq!(ejects[2]["force"], false);
+    assert!(op(&agent, "force_off", "win").ok);
+    expect(&events, "win", "off");
+}
+
+#[test]
+fn ordinary_eject_waits_for_the_guest_to_open_its_locked_tray() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    let iso = support.0.join("demo.iso");
+    fs::write(&iso, [0; 2048]).unwrap();
+    let insert = serde_json::json!({"v":1, "op":"disc", "machine":"win", "path":iso}).to_string();
+    assert!(request(&agent, &insert).ok);
+    let run = support.run_folder("win");
+    fs::write(run.join("tray-locked"), "").unwrap();
+    fs::write(run.join("guest-ejects"), "").unwrap();
+    fs::write(run.join("fake-qemu.disc"), "").unwrap();
+    assert!(op(&agent, "disc", "win").ok);
+    let lines = fs::read_to_string(run.join("fake-qemu.disc")).unwrap();
+    let calls: Vec<serde_json::Value> = lines.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let names: Vec<_> = calls.iter().map(|c| c["execute"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        ["query-block", "blockdev-open-tray", "query-block", "query-block", "blockdev-remove-medium"]
+    );
+    assert_eq!(calls[1]["arguments"], serde_json::json!({"id":"disc","force":false}));
+    assert_eq!(calls[4]["arguments"], serde_json::json!({"id":"disc"}));
+    let settings = fs::read(support.0.join("Machines/win/machine.json")).unwrap();
+    assert!(serde_json::from_slice::<serde_json::Value>(&settings).unwrap().get("disc").is_none());
+    assert!(op(&agent, "force_off", "win").ok);
+    expect(&events, "win", "off");
+}
+
+#[test]
+fn the_disc_action_leaves_setup_media_alone() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let file = support.0.join("Machines/win/machine.json");
+    let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    settings["installer"] = "setup.iso".into();
+    fs::write(file.parent().unwrap().join("setup.iso"), [0; 2048]).unwrap();
+    let before = settings.to_string();
+    fs::write(&file, &before).unwrap();
+    assert!(guesthouse_core::store::set_disc(&support.0.join("Machines"), "win", None).is_err());
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    let reply = op(&agent, "disc", "win");
+    assert!(reply.error.unwrap().contains("installation"));
+    assert!(!support.run_folder("win").join("fake-qemu.disc").exists());
+    assert_eq!(fs::read_to_string(file).unwrap(), before);
+    assert!(op(&agent, "force_off", "win").ok);
+    expect(&events, "win", "off");
+}
+
+#[test]
+fn large_mtu_probe_uses_the_start_binary_and_respects_the_signed_bundle() {
+    let support = Support::new();
+    let agent = support.agent();
+    let ask = r#"{"v":1,"id":80,"op":"check_user_mtu","qemu":"/missing/qemu"}"#;
+    let reply: serde_json::Value = serde_json::from_str(&agent.handle(ask)).unwrap();
+    assert_eq!(reply["user_mtu"], false);
+    let fallback = r#"{"v":1,"id":81,"op":"check_user_mtu"}"#;
+    assert_eq!(request(&agent, fallback).user_mtu, Some(true));
+    let mut config = support.config(Some(FAKE_QEMU));
+    config.signed = true;
+    let signed = Agent::new(config);
+    assert_eq!(request(&signed, ask).user_mtu, Some(true));
+    let old: Response = serde_json::from_str(r#"{"v":1,"id":5,"ok":true}"#).unwrap();
+    assert_eq!(old.user_mtu, None);
+    assert!(!old.to_line().contains("user_mtu"));
 }

@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: s3k000 <144541403+s3k000@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 14:37:44 +0100
+Subject: net/slirp: set the user network MTU in both directions
+
+Let the host choose a larger MTU for the virtual link to the guest.
+Pass the same value to libslirp for transmit and receive. Leave both
+at zero when omitted so libslirp supplies its usual defaults.
+---
+ net/slirp.c     | 11 ++++++++++-
+ qapi/net.json   |  3 +++
+ qemu-options.hx |  7 ++++++-
+ 3 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/net/slirp.c b/net/slirp.c
+index c48e6009b..b368b0346 100644
+--- a/net/slirp.c
++++ b/net/slirp.c
+@@ -466,7 +466,7 @@ static SaveVMHandlers savevm_slirp_state = {
+ 
+ static int net_slirp_init(NetClientState *peer, const char *model,
+                           const char *name, int restricted,
+-                          bool host_loopback,
++                          bool host_loopback, uint16_t mtu,
+                           bool ipv4, const char *vnetwork, const char *vhost,
+                           bool ipv6, const char *vprefix6, int vprefix6_len,
+                           const char *vhost6,
+@@ -684,6 +684,8 @@ static int net_slirp_init(NetClientState *peer, const char *model,
+          SLIRP_CHECK_VERSION(4, 7, 0) ? 4 : 1;
+     cfg.restricted = restricted;
+     cfg.disable_host_loopback = !host_loopback;
++    cfg.if_mtu = mtu;
++    cfg.if_mru = mtu;
+     cfg.in_enabled = ipv4;
+     cfg.vnetwork = net;
+     cfg.vnetmask = mask;
+@@ -1348,6 +1350,12 @@ int net_init_slirp(const Netdev *netdev, const char *name,
+     assert(netdev->type == NET_CLIENT_DRIVER_USER);
+     user = &netdev->u.user;
+ 
++    /* IF_MTU_MIN/MAX and IF_MRU_MIN/MAX are private to libslirp. */
++    if (user->has_mtu && (user->mtu < 68 || user->mtu > 65521)) {
++        error_setg(errp, "User network MTU must be between 68 and 65521");
++        return -1;
++    }
++
+     if ((user->has_ipv6 && user->ipv6 && !user->has_ipv4) ||
+         (user->has_ipv4 && !user->ipv4)) {
+         ipv4 = 0;
+@@ -1370,6 +1378,7 @@ int net_init_slirp(const Netdev *netdev, const char *name,
+ 
+     ret = net_slirp_init(peer, "user", name, user->q_restrict,
+                          user->has_host_loopback ? user->host_loopback : true,
++                         user->has_mtu ? user->mtu : 0,
+                          ipv4, vnet, user->host,
+                          ipv6, user->ipv6_prefix, user->ipv6_prefixlen,
+                          user->ipv6_host, user->hostname, user->tftp,
+diff --git a/qapi/net.json b/qapi/net.json
+index 8c9febf4a..76282effc 100644
+--- a/qapi/net.json
++++ b/qapi/net.json
+@@ -309,6 +309,8 @@
+ #     unspecified addresses are dropped, and forwards from the host
+ #     still work.
+ #
++# @mtu: link MTU in both directions, 68 to 65521 bytes (default 1500)
++#
+ # @ipv4: whether to support IPv4, default true for enabled (since 2.6)
+ #
+ # @ipv6: whether to support IPv6, default true for enabled (since 2.6)
+@@ -367,6 +369,7 @@
+     '*hostname':  'str',
+     '*restrict':  'bool',
+     '*host-loopback': 'bool',
++    '*mtu':       'uint16',
+     '*ipv4':      'bool',
+     '*ipv6':      'bool',
+     '*ip':        'str',
+diff --git a/qemu-options.hx b/qemu-options.hx
+index a3cc0d1b1..f9036dea7 100644
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -2998,7 +2998,7 @@ DEF("netdev", HAS_ARG, QEMU_OPTION_netdev,
+     "                'param' allows to pass any option defined by passt(1)\n"
+ #endif
+ #ifdef CONFIG_SLIRP
+-    "-netdev user,id=str[,ipv4=on|off][,net=addr[/mask]][,host=addr]\n"
++    "-netdev user,id=str[,mtu=bytes][,ipv4=on|off][,net=addr[/mask]][,host=addr]\n"
+     "         [,ipv6=on|off][,ipv6-net=addr[/int]][,ipv6-host=addr]\n"
+     "         [,restrict=on|off][,host-loopback=on|off][,hostname=host][,dhcpstart=addr]\n"
+     "         [,dns=addr][,ipv6-dns=addr][,dnssearch=domain][,domainname=domain]\n"
+@@ -3397,6 +3397,11 @@ SRST
+         will be routed over the host to the outside. This option does
+         not affect any explicitly set forwarding rules.
+ 
++    ``mtu=bytes``
++        Set the MTU of the user network in both directions (68 to
++        65521 bytes, default 1500). Set the guest interface MTU to
++        match, for example with virtio-net's host_mtu property.
++
+     ``host-loopback=on|off``
+         Off, the guest can't reach services on the host's loopback
+         through the host's guest-visible addresses (10.0.2.2 and the

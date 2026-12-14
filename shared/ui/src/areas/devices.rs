@@ -63,6 +63,24 @@ pub enum DevicesRow {
     Note(NoteVm<DevicesAction>),
     /// A question asked in the card it is about, answered with `DevicesAction::Answer`.
     Question(QuestionVm),
+    /// A text field with a button that takes what is typed, such as the machine's name.
+    Field(FieldVm),
+}
+
+/// A text field on a row, with the button that takes what is typed (Enter does the same) and the
+/// problem with it, said under the row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldVm {
+    pub field: DevicesField,
+    pub title: String,
+    pub subtitle: String,
+    pub info: String,
+    /// What the field holds: what was typed, else what is saved.
+    pub value: String,
+    pub placeholder: String,
+    pub button: ButtonVm<DevicesAction>,
+    /// Why what was typed was not taken, in the host's words.
+    pub error: Option<String>,
 }
 
 /// A number with a minus and a plus.
@@ -209,23 +227,93 @@ pub enum DevicesAction {
     ShowInFinder,
     /// Mac: reinstall the machine in place.
     StartOver,
+    /// Mac: give the machine the name typed in `DevicesField::Name`.
+    Rename,
 }
 
 /// The area's text fields, as `TextFieldId::Devices`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DevicesField {}
+pub enum DevicesField {
+    /// Mac: the machine's name, on the Machine card.
+    Name,
+}
+
+/// The row with `field`, on whichever of the area's cards it is.
+fn field_row(area: &DevicesArea, field: DevicesField) -> Option<&FieldVm> {
+    [&area.machine, &area.guest, &area.startup, &area.security]
+        .into_iter()
+        .flatten()
+        .flat_map(|card| card.rows.iter())
+        .find_map(|row| match row {
+            DevicesRow::Field(vm) if vm.field == field => Some(vm),
+            _ => None,
+        })
+}
+
+fn field_row_mut(area: &mut DevicesArea, field: DevicesField) -> Option<&mut FieldVm> {
+    [&mut area.machine, &mut area.guest, &mut area.startup, &mut area.security]
+        .into_iter()
+        .flatten()
+        .flat_map(|card| card.rows.iter_mut())
+        .find_map(|row| match row {
+            DevicesRow::Field(vm) if vm.field == field => Some(vm),
+            _ => None,
+        })
+}
 
 /// The value a field shows.
-pub(crate) fn read_field(_model: &AppModel, field: DevicesField) -> String {
-    match field {}
+pub(crate) fn read_field(model: &AppModel, field: DevicesField) -> String {
+    model
+        .current_machine()
+        .and_then(|m| field_row(&m.areas.devices, field))
+        .map(|vm| vm.value.clone())
+        .unwrap_or_default()
 }
 
 /// Keeps what was typed in a field until the host's next model says it too.
-pub(crate) fn write_field(_model: &mut AppModel, field: DevicesField, _value: String) {
-    match field {}
+pub(crate) fn write_field(model: &mut AppModel, field: DevicesField, value: String) {
+    if let Some(vm) = model.current_machine_mut().and_then(|m| field_row_mut(&mut m.areas.devices, field)) {
+        vm.value = value;
+    }
 }
 
 /// What Enter in a field asks for, if anything.
 pub(crate) fn submit(field: DevicesField) -> Option<UiAction> {
-    match field {}
+    match field {
+        DevicesField::Name => Some(UiAction::Devices(DevicesAction::Rename)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::MachineVm;
+
+    #[test]
+    fn the_name_field_reads_and_keeps_what_is_typed_and_enter_renames() {
+        let name_row = DevicesRow::Field(FieldVm {
+            field: DevicesField::Name,
+            title: "Name".into(),
+            subtitle: String::new(),
+            info: String::new(),
+            value: "Fedora".into(),
+            placeholder: String::new(),
+            button: ButtonVm {
+                label: "Rename".into(),
+                action: DevicesAction::Rename,
+                enabled: false,
+                destructive: false,
+            },
+            error: None,
+        });
+        let mut machine = MachineVm { id: "lin".into(), ..Default::default() };
+        machine.areas.devices.machine =
+            Some(CardVm { title: "Machine".into(), note: String::new(), rows: vec![name_row] });
+        let mut model =
+            AppModel { machines: vec![machine], selected_machine: Some("lin".into()), ..Default::default() };
+        assert_eq!(read_field(&model, DevicesField::Name), "Fedora");
+        write_field(&mut model, DevicesField::Name, "Fedora Work".into());
+        assert_eq!(read_field(&model, DevicesField::Name), "Fedora Work");
+        assert_eq!(submit(DevicesField::Name), Some(UiAction::Devices(DevicesAction::Rename)));
+    }
 }

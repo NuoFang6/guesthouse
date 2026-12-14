@@ -61,3 +61,16 @@ fn the_json_answers_use_the_shared_names() {
     assert_eq!(answer(r#"{"rule":"start_check_order"}"#), r#"{"order":["memory","disk","driver"]}"#);
     assert!(answer(r#"{"rule":"next_step","state":"stopped"}"#).contains("error"));
 }
+
+#[test]
+fn paused_keeps_the_screen_and_offers_continue_instead_of_start() {
+    for (rule, expected) in [
+        (r#""rule":"next_step""#, r#"{"step":"continue"}"#),
+        (r#""rule":"is_alive""#, r#"{"yes":true}"#),
+        (r#""rule":"can_force_off""#, r#"{"yes":true}"#),
+        (r#""rule":"can_open_screen","has_screen":true,"startable":true"#, r#"{"yes":true}"#),
+        (r#""rule":"can_start","startable":true,"agent_connected":true,"problem":false"#, r#"{"yes":false}"#),
+    ] {
+        assert_eq!(answer(&format!(r#"{{{rule},"state":"paused"}}"#)), expected);
+    }
+}

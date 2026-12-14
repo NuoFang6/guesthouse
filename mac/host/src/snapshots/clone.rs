@@ -34,6 +34,40 @@ pub fn clone_file(from: &Path, to: &Path, what: &str) -> Result<(), String> {
     })
 }
 
+/// A folder of clones of the regular files in `from` and the folders in it, at `to`, which must not
+/// be there yet: the vTPM's state. Anything else (a link, a socket) is passed over. `what` names it
+/// for the sentence that says why a clone could not be made.
+pub fn clone_folder(from: &Path, to: &Path, what: &str) -> Result<(), String> {
+    std::fs::create_dir(to).map_err(|e| format!("Cannot make {}: {e}", to.display()))?;
+    let entries = std::fs::read_dir(from).map_err(|e| format!("Cannot read {}: {e}", from.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Cannot read {}: {e}", from.display()))?;
+        let kind = entry.file_type().map_err(|e| format!("Cannot read {}: {e}", entry.path().display()))?;
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        if kind.is_dir() {
+            clone_folder(&source, &target, what)?;
+        } else if kind.is_file() {
+            clone_file(&source, &target, what)?;
+        }
+    }
+    Ok(())
+}
+
+/// What the regular files in `folder` and the folders in it hold that nothing else shares, added
+/// up; `None` where the volume doesn't say for one of them.
+pub fn private_bytes_within(folder: &Path) -> Option<u64> {
+    let mut sum = 0;
+    for entry in std::fs::read_dir(folder).ok()?.flatten() {
+        let kind = entry.file_type().ok()?;
+        if kind.is_dir() {
+            sum += private_bytes_within(&entry.path())?;
+        } else if kind.is_file() {
+            sum += private_bytes(&entry.path())?;
+        }
+    }
+    Some(sum)
+}
+
 /// The bytes `path` holds that no other file shares with it, which deleting it would free: none
 /// just after it is cloned, and more as one side or the other changes. `None` where the volume
 /// doesn't say, as one without clones doesn't.

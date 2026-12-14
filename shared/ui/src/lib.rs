@@ -100,13 +100,15 @@ pub use theme::{Palette, resolve_flavor};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use view::GuesthouseView;
 
+#[cfg(target_os = "macos")]
+use flume as mpsc;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use gpui::{AppContext, Focusable, Size, TitlebarOptions, WindowBounds, WindowOptions, px};
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::mpsc;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux"))]
 use std::time::Duration;
 
 /// Options controlling the native GPUI window creation and callbacks.
@@ -132,6 +134,8 @@ pub struct WindowLaunch {
     pub on_window_bounds: Option<Arc<dyn Fn(SavedWindow) + Send + Sync>>,
     #[cfg(target_os = "macos")]
     pub on_should_close: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    #[cfg(target_os = "macos")]
+    pub on_visibility: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     #[cfg(target_os = "macos")]
     pub on_backdrop: Option<Arc<dyn Fn(BackdropMode) + Send + Sync>>,
 }
@@ -182,7 +186,7 @@ pub fn run_window(launch: WindowLaunch) {
     #[cfg(windows)]
     let WindowLaunch { initial, updates, on_action, mut on_hwnd } = launch;
     #[cfg(target_os = "macos")]
-    let WindowLaunch { initial, updates, on_action, on_should_close, on_backdrop } = launch;
+    let WindowLaunch { initial, updates, on_action, on_should_close, on_visibility, on_backdrop } = launch;
     #[cfg(target_os = "linux")]
     let WindowLaunch { initial, updates, on_action, initial_window, on_window_bounds } = launch;
 
@@ -299,6 +303,18 @@ pub fn run_window(launch: WindowLaunch) {
                 }
                 #[cfg(target_os = "macos")]
                 {
+                    if let Some(report) = on_visibility {
+                        report(window.is_visible());
+                        window
+                            .observe_window_visibility(move |state, window, _| {
+                                // A decoded image may still be waiting for its first frame.
+                                if state.is_visible() {
+                                    window.refresh();
+                                }
+                                report(state.is_visible());
+                            })
+                            .detach();
+                    }
                     let guard = on_should_close.clone();
                     let on_quit = on_action.clone();
                     window.on_window_should_close(cx, move |_, _| {
@@ -311,11 +327,17 @@ pub fn run_window(launch: WindowLaunch) {
                         true
                     });
                 }
-                // The host's newest model, looked for every 16 ms.
+                // Wait for the first update on the Mac, then coalesce queued models on every platform.
                 let entity = view.clone();
                 window
                     .spawn(cx, async move |cx| {
                         loop {
+                            #[cfg(target_os = "macos")]
+                            let mut latest = match updates.recv_async().await {
+                                Ok(model) => Some(model),
+                                Err(_) => break,
+                            };
+                            #[cfg(not(target_os = "macos"))]
                             let mut latest = None;
                             let mut disconnected = false;
                             loop {
@@ -342,6 +364,7 @@ pub fn run_window(launch: WindowLaunch) {
                             if disconnected {
                                 break;
                             }
+                            #[cfg(not(target_os = "macos"))]
                             cx.background_executor().timer(Duration::from_millis(16)).await;
                         }
                     })

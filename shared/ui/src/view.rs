@@ -150,11 +150,11 @@ impl GuesthouseView {
             }
         }
 
-        // A field its area took away lets go of the caret, and what was typed in it goes.
-        if self.active_field.is_some_and(|field| !areas::shows_field(&next, field)) {
+        // The host can also change the selection, for example when it removes a machine.
+        if self.active_field.is_some_and(|field| !fields::still_shown(&self.model, &next, field)) {
             self.end_edit();
         }
-        // What was typed stays until the field loses the caret; until then the host's value shows.
+        // Keep a draft until the field loses the caret or the host takes over after a rename.
         if let Some(field) = self.active_field {
             if self.dirty {
                 fields::write(&mut next, field, self.edit.text.clone());
@@ -352,6 +352,7 @@ impl GuesthouseView {
                 cx.notify();
             }
             UiAction::SelectMachine(key) => {
+                self.end_edit();
                 self.model.selected_machine = Some(key.clone());
                 self.model.more_menu_open = false;
                 cx.notify();
@@ -396,6 +397,9 @@ impl GuesthouseView {
                 self.end_edit();
                 cx.notify();
             }
+            // Enter and the Rename button both come here. The host returns the trimmed
+            // name on success, or the original draft and an explanation on failure.
+            _ if fields::submitted_name(self.active_field, &action) => self.dirty = false,
             _ => {}
         }
         (self.on_action)(action);

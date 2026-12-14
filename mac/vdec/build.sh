@@ -1,5 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
+# Builds the decoder as a plain program, without its sandbox: the base the benchmark compares with.
+# The app's decoder is mac/vdec's cargo program, which mac/build-core.sh builds. The default folder
+# is the one mac/nightly.sh --helpers takes, where this one would take that one's place, so give a
+# folder of its own.
+#
+#   sh mac/vdec/build.sh [FOLDER]
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)

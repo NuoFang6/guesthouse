@@ -33,8 +33,9 @@ pub const WIN_AGENT_SCRIPT: &str = concat!(
     r#"# Guesthouse: lightweight virtio-serial guest agent (no listening network ports).
 param([switch]$GpuBusy)
 $ErrorActionPreference = 'Continue'
-# 2: hello with clock answers clock_ms, adjust_clock.
-$helperVersion = 2
+# 2: hello with clock answers clock_ms, adjust_clock. 3: sync, before a snapshot of the running
+# machine.
+$helperVersion = 3
 $portName = '\\.\Global\com.ruxn.guesthouse.agent'
 $dropRoot = 'C:\ProgramData\Guesthouse\DropStaging'
 $drops = @{}
@@ -62,6 +63,19 @@ public static class GhVioPort {
     static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool CancelIoEx(SafeFileHandle handle, IntPtr overlapped);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool GetVolumeInformation(string root, IntPtr name, uint size, IntPtr serial,
+        IntPtr maxComponent, out uint flags, IntPtr fileSystem, uint fileSystemSize);
+
+    public static bool ReadOnlyVolume(string letter) {
+        const uint FILE_READ_ONLY_VOLUME = 0x00080000;
+        uint flags;
+        if (!GetVolumeInformation(letter + @":\", IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero,
+                                  out flags, IntPtr.Zero, 0))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return (flags & FILE_READ_ONLY_VOLUME) != 0;
+    }
 
     static int Win32Error(IOException e) { return e.HResult & 0xFFFF; }
 
@@ -233,6 +247,28 @@ function Handle-Request($req) {
             }
             return @{ ok = $true }
         }
+        'sync' {
+            # A read-only disk or volume has nothing to flush. A failure on one
+            # writable drive must not keep the remaining drives from being flushed.
+            $failure = $null
+            $volumes = Get-Volume -ErrorAction Stop
+            foreach ($volume in $volumes) {
+                if ($volume.DriveType -ne 'Fixed' -or -not $volume.DriveLetter) { continue }
+                $letter = $volume.DriveLetter
+                try {
+                    $partition = Get-Partition -DriveLetter $letter -ErrorAction Stop
+                    $disk = Get-Disk -Number $partition.DiskNumber -ErrorAction Stop
+                    if ($disk.IsReadOnly -or $partition.IsReadOnly -or [GhVioPort]::ReadOnlyVolume($letter)) {
+                        continue
+                    }
+                    Write-VolumeCache -DriveLetter $letter -ErrorAction Stop
+                } catch {
+                    $failure = $_.Exception.Message
+                }
+            }
+            if ($failure) { throw $failure }
+            return @{ ok = $true }
+        }
         'resources' {
             $sample = @{ ok = $true }
             $cpu = Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction SilentlyContinue
@@ -385,12 +421,14 @@ while ($true) {
         while ($true) {
             $line = [GhVioPort]::ReadLine($stream, $pending, 500)
             if (-not $line.Trim()) { continue }
+            $obj = $null
             $resp = try {
                 $obj = ConvertFrom-Json $line
                 Handle-Request $obj
             } catch {
                 @{ ok = $false; error = $_.Exception.Message }
             }
+            if ($null -ne $obj.sync_id) { $resp['sync_id'] = $obj.sync_id }
             [GhVioPort]::WriteLine($stream, (ConvertTo-Json $resp -Depth 6 -Compress))
         }
     } catch {

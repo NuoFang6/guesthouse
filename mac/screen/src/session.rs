@@ -147,6 +147,7 @@ impl ScreenSession {
                 on_resources_visible: Some(cb_resources_visible),
                 on_toggle_stats: Some(cb_toggle_stats),
                 on_start_machine: Some(cb_start_machine),
+                on_continue_machine: Some(cb_continue_machine),
                 on_report_problem: Some(cb_report_problem),
                 on_open_preferences: None,
                 on_capture_device: Some(cb_capture_device),
@@ -484,7 +485,8 @@ impl ScreenSession {
                 if me.stopping.load(Ordering::Acquire) {
                     break;
                 }
-                {
+                let paused = me.status.lock().unwrap().state == "paused";
+                if !paused {
                     let mut inp = me.input.lock().unwrap();
                     inp.sync_clipboard(me.ui, &me.machine.folder, me.machine.clipboard.as_deref());
                     if inp.pointer_taken && !inp.conn.as_ref().is_some_and(|c| c.link.has_mouse()) {
@@ -495,7 +497,9 @@ impl ScreenSession {
                 if tick.is_multiple_of(2) && !me.stopping.load(Ordering::Acquire) {
                     me.ask_sync_event();
                     let fps = me.on_second_tick();
-                    resources::refresh(&me.resources, me.ui, fps);
+                    if !paused {
+                        resources::refresh(&me.resources, me.ui, fps);
+                    }
                 }
                 tick += 1;
                 let guard = stop_lock.lock().unwrap();
@@ -589,16 +593,28 @@ impl ScreenSession {
         let act = match emp.action {
             Some(EmptyAction::Start) => 1,
             Some(EmptyAction::ReportProblem) => 2,
+            Some(EmptyAction::Continue) => 3,
             None => 0,
         };
         let enabled = match emp.action {
             Some(EmptyAction::Start) => {
-                self.machine.startable && self.agent.is_connected() && st.state == "off"
+                self.machine.startable
+                    && self.agent.is_connected()
+                    && matches!(st.state.as_str(), "off" | "failed")
             }
             Some(EmptyAction::ReportProblem) => true,
+            Some(EmptyAction::Continue) => self.agent.is_connected(),
             None => false,
         };
-        unsafe { gh_screen_ui_set_empty(self.ui, !showing, cstr(&emp.message).as_ptr(), act, enabled) };
+        unsafe {
+            gh_screen_ui_set_empty(
+                self.ui,
+                !showing || st.state == "paused",
+                cstr(&emp.message).as_ptr(),
+                act,
+                enabled,
+            )
+        };
 
         if sh.state == "listening"
             && let Some(viewer) = sh.viewer.as_deref()
@@ -608,7 +624,11 @@ impl ScreenSession {
         } else {
             unsafe { gh_screen_ui_set_viewer_pill(self.ui, std::ptr::null()) };
         }
-        self.input.lock().unwrap().sync_toolbar(self.ui, st.state == "running", self.machine.sound);
+        let mut input = self.input.lock().unwrap();
+        if st.state == "paused" {
+            input.handle_release(self.ui, false);
+        }
+        input.sync_toolbar(self.ui, st.state == "running", self.machine.sound);
     }
 
     fn send_wanted_screen(self: &Arc<Self>, wanted: WantedScreen) {
@@ -714,7 +734,7 @@ impl AgentEvents for SessionAgentEvents {
         }
         if status.is_alive() {
             s.was_alive.store(true, Ordering::Relaxed);
-        } else if s.was_alive.load(Ordering::Relaxed) {
+        } else if status.closes_window(s.was_alive.load(Ordering::Relaxed)) {
             unsafe { gh_screen_app_terminate() };
         }
         *s.status.lock().unwrap() = status;

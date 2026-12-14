@@ -117,6 +117,20 @@ fn network_card(network: &NetworkVm, cx: &PageCx) -> Div {
         .child(setting_row("Mode", &network.mode_short, modes.into_any_element(), cx.p))
         // GTK has the rest of what the mode means behind an info button.
         .children((!network.mode_long.is_empty()).then(|| note(&network.mode_long, cx)));
+    if let Some(mtu) = &network.large_mtu {
+        let toggle = switch(
+            "network-large-mtu",
+            mtu.on,
+            mtu.unavailable.is_none(),
+            act(NetworkAction::ToggleLargeMtu),
+            cx,
+        );
+        card = card.child(setting_row("Large MTU", "32,768 bytes on the link to QEMU. Takes effect at the next start.", toggle, cx.p))
+            .child(note("Guest apps such as WireGuard that size UDP packets to the link may lose packets on other networks.", cx));
+        if let Some(reason) = &mtu.unavailable {
+            card = card.child(note(reason, cx));
+        }
+    }
     if let Some(through) = &network.through {
         let names = cx.choices("network-through", &through.names, through.chosen, edit, |n| {
             act(NetworkAction::ChooseThrough(n))

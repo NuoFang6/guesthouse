@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Command Palette items (`Cmd+K`) mirroring `shared/ui` `PaletteVm` entries.
 
-use guesthouse_ui::{PaletteEntryVm, PaletteVm};
+use guesthouse_ui::{MachineStatus, MachineVm, PaletteEntryVm, PaletteVm};
 
 /// Context passed into `build_palette` so each item reflects current app/machine state.
 pub struct PaletteInput<'a> {
     pub query: &'a str,
     pub open: bool,
     pub selected: usize,
-    pub machines: &'a [(String, String, bool)],
-    pub active_machine: Option<(&'a str, &'a str, bool)>,
+    pub machines: &'a [MachineVm],
+    pub active_machine: Option<&'a MachineVm>,
 }
 
 /// Builds filtered command palette entries for `AppModel::palette`.
@@ -18,16 +18,25 @@ pub fn build_palette(input: PaletteInput<'_>) -> PaletteVm {
         return PaletteVm::default();
     }
     let mut entries = Vec::new();
-    if let Some((id, name, running)) = input.active_machine {
-        let act = if running { "Shut Down" } else { "Start" };
-        entries.push(entry(
-            &format!("toggle:{id}"),
-            "Active Machine",
-            &format!("{act} {name}"),
-            "",
-            if running { "Cmd+Shift+Q" } else { "Cmd+Return" },
-        ));
-        if running {
+    if let Some(m) = input.active_machine {
+        let id = m.key();
+        let name = &m.name;
+        let power = match m.status {
+            MachineStatus::Paused => Some(("continue", "Continue", "")),
+            MachineStatus::Running => Some(("toggle", "Shut Down", "Cmd+Shift+Q")),
+            _ if m.can_start => Some(("toggle", "Start", "Cmd+Return")),
+            _ => None,
+        };
+        if let Some((key, act, shortcut)) = power {
+            entries.push(entry(
+                &format!("{key}:{id}"),
+                "Active Machine",
+                &format!("{act} {name}"),
+                "",
+                shortcut,
+            ));
+        }
+        if m.can_screen {
             entries.push(entry(
                 &format!("screen:{id}"),
                 "Active Machine",
@@ -48,14 +57,8 @@ pub fn build_palette(input: PaletteInput<'_>) -> PaletteVm {
     ] {
         entries.push(entry(&format!("tab:{tab_id}"), "Tabs", label, "Switch tab", ""));
     }
-    for (id, name, running) in input.machines {
-        entries.push(entry(
-            &format!("machine:{id}"),
-            "Machines",
-            name,
-            if *running { "Running" } else { "Stopped" },
-            "",
-        ));
+    for m in input.machines {
+        entries.push(entry(&format!("machine:{}", m.key()), "Machines", &m.name, &m.status.label(), ""));
     }
     for (id, title, sub, sc) in [
         ("cmd:new", "New Machine…", "Install Windows, Linux, or open disk", "Cmd+N"),

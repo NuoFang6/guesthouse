@@ -6,10 +6,11 @@ use std::thread;
 use guesthouse_core::protocol::Op;
 use guesthouse_core::usb::UsbDevice;
 use guesthouse_core::{create, lean, scan_exclusions, security, sound, startup, store, usb};
-use guesthouse_ui::areas::devices::{DevicesAction, DevicesStepper, DevicesSwitch};
+use guesthouse_ui::areas::devices::{DevicesAction, DevicesField, DevicesStepper, DevicesSwitch};
 
-use crate::app::App;
+use super::work::{self, Key, Kind};
 use crate::app::message::AppMsg;
+use crate::app::{App, MachineEntry};
 use crate::view_model::devices::host_limits;
 
 #[derive(Default)]
@@ -17,6 +18,60 @@ pub struct DevicesState {
     pub explained: Option<String>,
     pub usb_devices: Vec<UsbDevice>,
     pub confirm_remove: Option<String>,
+    /// The name typed on the Machine card, by the machine it is for, until it is taken.
+    pub rename: Option<(String, String)>,
+    /// Why the name typed for a machine was not taken, by that machine.
+    pub rename_error: Option<(String, String)>,
+}
+
+/// Keeps what is typed in a field of the area's cards.
+pub fn set_field(app: &mut App, field: DevicesField, value: String) {
+    let Some(id) = app.current_id() else {
+        return;
+    };
+    match field {
+        DevicesField::Name => {
+            app.areas.devices.rename_error = None;
+            app.areas.devices.rename = Some((id, value));
+        }
+    }
+}
+
+/// Gives the current machine the name typed for it, with the core's rules (not empty, at most 60
+/// characters, no other machine's). Only `name` in its `machine.json` changes: its id, folder,
+/// run folder, snapshots and the app's settings for it are by id and stay. A running machine can
+/// be renamed; while the agent installs it, its steps write the same file, so not then.
+fn rename(app: &mut App, entry: &MachineEntry) {
+    let id = entry.machine.id.clone();
+    let Some(typed) = app.areas.devices.rename.as_ref().filter(|(of, _)| *of == id).map(|(_, t)| t.clone())
+    else {
+        return;
+    };
+    if typed.trim() == entry.machine.name {
+        app.areas.devices.rename = None;
+        return;
+    }
+    if entry.is_installing() {
+        app.areas.devices.rename_error = Some((id, "Wait until the install has finished.".into()));
+        return;
+    }
+    match create::rename(&app.machines_dir(), &id, &typed) {
+        Ok(()) => {
+            app.areas.devices.rename = None;
+            app.areas.devices.rename_error = None;
+            app.set_toast(format!("Renamed to {}", typed.trim()), false);
+            app.reload_machines();
+        }
+        Err(problem) => app.areas.devices.rename_error = Some((id, problem)),
+    }
+}
+
+/// Shows the USB list asked for machine `id`, unless another machine is shown by now: the list
+/// marks what is attached to the machine it was asked for.
+fn show_usb(app: &mut App, id: &str, list: Vec<UsbDevice>) {
+    if app.current_id().as_deref() == Some(id) {
+        app.areas.devices.usb_devices = list;
+    }
 }
 
 pub fn act(app: &mut App, action: DevicesAction) {
@@ -89,32 +144,54 @@ pub fn act(app: &mut App, action: DevicesAction) {
             }
             _ => {}
         },
-        DevicesAction::LookAtUsb => match usb::list_for_machine(&dir, &id) {
-            Ok(list) => app.areas.devices.usb_devices = list,
-            Err(e) => app.set_toast(e, true),
-        },
+        // `system_profiler` takes 0.1 to 0.3 s, and QMP waits up to 2 s a line for a busy QEMU.
+        DevicesAction::LookAtUsb => {
+            work::run(
+                app,
+                Key::Machine(id.clone()),
+                Kind::LookAtUsb,
+                move || usb::list_for_machine(&dir, &id),
+                move |app, res| match res {
+                    Ok(list) => show_usb(app, &entry.machine.id, list),
+                    Err(e) => app.set_toast(e, true),
+                },
+            );
+        }
         DevicesAction::AttachUsb(dev_id) if running => {
             if let Some(dev) = app.areas.devices.usb_devices.iter().find(|d| d.id == dev_id).cloned() {
-                match usb::attach(&dir, &id, dev.vendor_id, dev.product_id, &dev.id) {
-                    Ok(()) => {
-                        app.set_toast(format!("Attached {}", dev.name), false);
-                        if let Ok(list) = usb::list_for_machine(&dir, &id) {
-                            app.areas.devices.usb_devices = list;
+                work::run(
+                    app,
+                    Key::Machine(id.clone()),
+                    Kind::AttachUsb,
+                    move || {
+                        usb::attach(&dir, &id, dev.vendor_id, dev.product_id, &dev.id)
+                            .map(|()| (dev.name, usb::list_for_machine(&dir, &id).ok()))
+                    },
+                    move |app, res| match res {
+                        Ok((name, list)) => {
+                            app.set_toast(format!("Attached {name}"), false);
+                            list.into_iter().for_each(|list| show_usb(app, &entry.machine.id, list));
                         }
-                    }
-                    Err(e) => app.set_toast(e, true),
-                }
+                        Err(e) => app.set_toast(e, true),
+                    },
+                );
             }
         }
-        DevicesAction::DetachUsb(dev_id) if running => match usb::detach(&dir, &id, &dev_id) {
-            Ok(()) => {
-                app.set_toast("Detached USB device", false);
-                if let Ok(list) = usb::list_for_machine(&dir, &id) {
-                    app.areas.devices.usb_devices = list;
-                }
-            }
-            Err(e) => app.set_toast(e, true),
-        },
+        DevicesAction::DetachUsb(dev_id) if running => {
+            work::run(
+                app,
+                Key::Machine(id.clone()),
+                Kind::DetachUsb,
+                move || usb::detach(&dir, &id, &dev_id).map(|()| usb::list_for_machine(&dir, &id).ok()),
+                move |app, res| match res {
+                    Ok(list) => {
+                        app.set_toast("Detached USB device", false);
+                        list.into_iter().for_each(|list| show_usb(app, &entry.machine.id, list));
+                    }
+                    Err(e) => app.set_toast(e, true),
+                },
+            );
+        }
         DevicesAction::RunLeanAgain if running => {
             let tx = app.tx.clone();
             thread::Builder::new()
@@ -147,10 +224,11 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 })
                 .ok();
         }
+        DevicesAction::Rename => rename(app, &entry),
         DevicesAction::ShowInFinder => {
             app.shell.show_in_finder(&entry.machine.folder);
         }
-        DevicesAction::StartOver if off => {
+        DevicesAction::StartOver if off && !work::refuse(app, &id) => {
             let qemu =
                 app.resolved_tool(guesthouse_core::tools::Tool::PvgQemu).or_else(|| app.resolved_qemu());
             let pvg_host = app.resolved_tool(guesthouse_core::tools::Tool::PvgHost);
@@ -172,7 +250,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 lean: None,
             });
         }
-        DevicesAction::Remove if off => {
+        DevicesAction::Remove if off && !work::refuse(app, &id) => {
             app.areas.devices.confirm_remove = Some(id);
         }
         DevicesAction::Answer(yes) => {
@@ -180,6 +258,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
             if yes
                 && let Some(mid) = target
                 && let Some(e) = app.entry(&mid).cloned()
+                && !work::refuse(app, &mid)
             {
                 if app.shell.move_to_trash(&e.machine.folder) {
                     app.set_toast(format!("Moved '{}' to Trash", e.machine.name), false);

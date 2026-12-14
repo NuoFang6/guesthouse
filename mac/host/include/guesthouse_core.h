@@ -334,7 +334,10 @@ typedef struct GuesthouseAgent GuesthouseAgent;
  * path from the environment or a request, and does not answer on a socket. NULL without HOME. */
 GuesthouseAgent *guesthouse_agent_new(bool signed_build);
 
-/* Answers one request line with one answer line. Does not wait on QEMU. */
+/* Delivers an IOKit system power message. The core acknowledges sleep on root with token. */
+void guesthouse_agent_power(const GuesthouseAgent *agent, uint32_t message, uint32_t root, intptr_t token);
+
+/* Answers one request line with one answer line. */
 char *guesthouse_agent_handle(const GuesthouseAgent *agent, const char *line);
 
 /* Tells the agent which build it is: the bundle's version and build number. It makes its identity

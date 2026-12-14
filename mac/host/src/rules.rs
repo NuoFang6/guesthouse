@@ -19,6 +19,7 @@ pub const START_CHECK_ORDER: [&str; 3] = ["memory", "disk", "driver"];
 pub enum Step {
     Start,
     OpenScreen,
+    Continue,
     ForceOff,
 }
 
@@ -27,41 +28,75 @@ impl Step {
         match self {
             Step::Start => "start",
             Step::OpenScreen => "open_screen",
+            Step::Continue => "continue",
             Step::ForceOff => "force_off",
         }
     }
 }
 
+/// The Mac agent adds a pause to the states shared with other hosts.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+pub enum PageState {
+    #[serde(rename = "paused")]
+    Paused,
+    #[serde(untagged)]
+    Shared(State),
+}
+
+impl From<State> for PageState {
+    fn from(state: State) -> Self {
+        Self::Shared(state)
+    }
+}
+
+impl PageState {
+    pub fn from_agent(word: &str) -> Self {
+        serde_json::from_value(serde_json::Value::String(word.into())).unwrap_or(Self::Shared(State::Off))
+    }
+
+    pub fn can_pause(self, installing: bool) -> bool {
+        !installing && self == Self::Shared(State::Running)
+    }
+}
+
 /// Whether a process for the machine is, or may be, there.
-pub fn is_alive(state: State) -> bool {
-    matches!(state, State::Starting | State::Running | State::Stopping | State::StoppingStalled)
+pub fn is_alive(state: impl Into<PageState>) -> bool {
+    matches!(
+        state.into(),
+        PageState::Paused
+            | PageState::Shared(State::Starting | State::Running | State::Stopping | State::StoppingStalled)
+    )
 }
 
 /// The action that makes sense next: open the screen of a running machine, turn off a shutdown
 /// that has stalled, start one that is off or failed.
-pub fn next_step(state: State) -> Option<Step> {
-    match state {
-        State::Running => Some(Step::OpenScreen),
-        State::StoppingStalled => Some(Step::ForceOff),
-        State::Off | State::Failed => Some(Step::Start),
+pub fn next_step(state: impl Into<PageState>) -> Option<Step> {
+    match state.into() {
+        PageState::Paused => Some(Step::Continue),
+        PageState::Shared(State::Running) => Some(Step::OpenScreen),
+        PageState::Shared(State::StoppingStalled) => Some(Step::ForceOff),
+        PageState::Shared(State::Off | State::Failed) => Some(Step::Start),
         _ => None,
     }
 }
 
 /// Force Off is for a machine that is coming up or running, and for a shutdown that has stalled.
-pub fn can_force_off(state: State) -> bool {
-    matches!(state, State::Starting | State::Running | State::StoppingStalled)
+pub fn can_force_off(state: impl Into<PageState>) -> bool {
+    matches!(
+        state.into(),
+        PageState::Paused | PageState::Shared(State::Starting | State::Running | State::StoppingStalled)
+    )
 }
 
 /// A machine the app runs shows its screen while it is up; one run by hand shows it whenever it
 /// has one.
-pub fn can_open_screen(has_screen: bool, startable: bool, state: State) -> bool {
+pub fn can_open_screen(has_screen: bool, startable: bool, state: impl Into<PageState>) -> bool {
     has_screen && (!startable || is_alive(state))
 }
 
 /// Start works for a machine the app can start, with nothing in the way, while the agent is there
 /// and the machine is off or failed.
-pub fn can_start(startable: bool, problem: bool, agent_connected: bool, state: State) -> bool {
+pub fn can_start(startable: bool, problem: bool, agent_connected: bool, state: impl Into<PageState>) -> bool {
     startable && !problem && agent_connected && next_step(state) == Some(Step::Start)
 }
 
@@ -78,11 +113,11 @@ pub fn shows_install(install_state: &str, seen: bool) -> bool {
 #[derive(Deserialize)]
 #[serde(tag = "rule", rename_all = "snake_case")]
 enum Rule {
-    NextStep { state: State },
-    IsAlive { state: State },
-    CanForceOff { state: State },
-    CanOpenScreen { has_screen: bool, startable: bool, state: State },
-    CanStart { startable: bool, problem: bool, agent_connected: bool, state: State },
+    NextStep { state: PageState },
+    IsAlive { state: PageState },
+    CanForceOff { state: PageState },
+    CanOpenScreen { has_screen: bool, startable: bool, state: PageState },
+    CanStart { startable: bool, problem: bool, agent_connected: bool, state: PageState },
     ShowsInstall { install_state: String, seen: bool },
     StartCheckOrder,
 }

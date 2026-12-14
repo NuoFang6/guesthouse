@@ -10,9 +10,11 @@ members = [
     "windows/service",
     "windows/setup",
     "mac/app",
+    "mac/helper",
     "mac/host",
     "mac/pvg-host",
     "mac/screen",
+    "mac/vdec",
     "guest/linux/kosm-panel",
     "guest/linux/presenter",
     "guest/nvapi-shim",
@@ -138,7 +140,8 @@ guesthouse-guest-names-core = { path = "shared/guest-names" }
 guesthouse-recipes-core = { path = "shared/recipes" }
 guesthouse-window-cells-core = { path = "shared/window-cells" }
 guesthouse-ui = { path = "shared/ui" }
-# The Mac host's graphics process and the guard in front of the framework it calls.
+# What the Mac's per-machine helpers are built on.
+guesthouse-helper-mac = { path = "mac/helper" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

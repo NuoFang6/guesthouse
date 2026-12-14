@@ -78,22 +78,29 @@ fn populate_copy(
     if source_tpm.is_dir() {
         crate::security::copy_tpm_state(&source_tpm, &dest.join(crate::security::TPM_DIR))?;
     }
-    let mut cloned_extras = Vec::with_capacity(source.extra_disks.len());
-    for (idx, extra) in source.extra_disks.iter().enumerate() {
-        let filename = format!("extra-{}.img", idx + 1);
-        create::clone_or_copy(Path::new(&extra.path), &dest.join(&filename))
-            .map_err(|e| format!("Cannot copy extra disk {} for the duplicate: {e}", idx + 1))?;
-        cloned_extras.push(serde_json::json!({
-            "path": filename,
-            "label": extra.label,
-            "read_only": extra.read_only,
-        }));
-    }
-
     let raw = fs::read_to_string(Path::new(&source.folder).join(MACHINE_FILE))
         .map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
+    // Each copied entry keeps every key of the source's own (its controller, and any a newer
+    // version wrote); only the file it names is the copy's.
+    let stored =
+        settings.get("extra_disks").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+    if stored.len() != source.extra_disks.len() {
+        return Err("The extra disk list changed while copying.".into());
+    }
+    let mut cloned_extras = Vec::with_capacity(source.extra_disks.len());
+    for (idx, (extra, mut entry)) in source.extra_disks.iter().zip(stored).enumerate() {
+        let filename = format!("extra-{}.img", idx + 1);
+        create::clone_or_copy(Path::new(&extra.path), &dest.join(&filename))
+            .map_err(|e| format!("Cannot copy extra disk {} for the duplicate: {e}", idx + 1))?;
+        let Some(object) = entry.as_object_mut() else {
+            return Err(format!("extra_disks[{idx}] in {MACHINE_FILE} must be a JSON object."));
+        };
+        object.insert("path".into(), filename.into());
+        cloned_extras.push(entry);
+    }
+
     let Some(map) = settings.as_object_mut() else {
         return Err(format!("{MACHINE_FILE} must be a JSON object."));
     };

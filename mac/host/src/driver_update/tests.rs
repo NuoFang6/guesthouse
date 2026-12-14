@@ -289,6 +289,10 @@ fn a_helper_too_old_for_the_clock_is_said_on_the_driver_page_until_a_new_one_rep
         status(&world.machine(), true)["message"],
         "This machine's guest helper is older than this Guesthouse, so Fedora's clock can stay behind after the Mac sleeps. A newer driver package brings the new one."
     );
+    // A helper that sets the clock but cannot write the disks out before a snapshot is not named:
+    // the snapshot says that itself.
+    crate::guest_channel::record_helper(&world.folder, crate::guest_channel::CLOCK_HELPER);
+    assert!(status(&world.machine(), true)["message"].is_null());
     crate::guest_channel::record_helper(&world.folder, crate::guest_channel::HELPER_VERSION);
     assert!(status(&world.machine(), true)["message"].is_null());
     assert!(words::old_helper(Guest::Windows).ends_with("A newer Guesthouse brings the new one."));

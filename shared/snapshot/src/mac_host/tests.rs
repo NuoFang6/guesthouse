@@ -1,7 +1,7 @@
 use super::*;
 
 fn entry(id: u64, name: &str, taken: u64) -> Entry {
-    Entry { id, name: name.to_owned(), taken }
+    Entry { id, name: name.to_owned(), taken, ..Entry::default() }
 }
 
 #[test]
@@ -83,4 +83,24 @@ fn leftovers_are_unlisted_snapshot_folders_and_half_made_ones() {
     let names = ["1", "2", "3.taking", "1.taking", INDEX, LOCK, "index.json.new", "notes", "", ".taking"];
     assert_eq!(leftovers(&index, names), ["2", "3.taking", "1.taking"]);
     assert_eq!(folder_name(12), "12");
+}
+
+#[test]
+fn an_entry_from_before_running_snapshots_reads_as_disk_and_firmware_and_a_new_one_round_trips() {
+    let old = read_index(r#"{"snapshots":[{"id":3,"name":"Clean","taken":9}],"next_id":4}"#).unwrap();
+    assert_eq!(old.snapshots, [entry(3, "Clean", 9)]);
+    let text = serde_json::to_string(&old).unwrap();
+    assert!(!text.contains("running") && !text.contains("tpm") && !text.contains("extra"), "{text}");
+
+    let new = Entry {
+        running: Some(Running { flushed: true, held_ms: Some(156) }),
+        extra_disks: vec![KeptDisk { path: "extra.img".into(), kept_as: extra_disk_name(1) }],
+        tpm: true,
+        left_out: vec![LeftOut { path: "/Volumes/Data/win-extra.img".into(), why: LeftOutWhy::OtherVolume }],
+        ..entry(4, "While running", 10)
+    };
+    let text = serde_json::to_string(&new).unwrap();
+    assert!(text.contains(r#""running":{"flushed":true,"held_ms":156}"#), "{text}");
+    assert!(text.contains(r#""kept_as":"extra-1.img""#) && text.contains(r#""why":"other_volume""#));
+    assert_eq!(serde_json::from_str::<Entry>(&text).unwrap(), new);
 }

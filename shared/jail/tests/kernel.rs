@@ -4,6 +4,9 @@
 #[cfg(target_os = "linux")]
 #[path = "kernel/linux.rs"]
 mod linux;
+#[cfg(target_os = "macos")]
+#[path = "kernel/macos.rs"]
+mod macos;
 #[cfg(windows)]
 #[path = "kernel/windows.rs"]
 mod windows;
@@ -11,6 +14,8 @@ mod windows;
 fn main() {
     #[cfg(target_os = "linux")]
     linux::main();
+    #[cfg(target_os = "macos")]
+    macos::main();
     #[cfg(windows)]
     windows::main();
 }

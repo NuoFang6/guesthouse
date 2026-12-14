@@ -1,0 +1,453 @@
+//! macOS: a process puts itself in a sandbox profile once its setup is done, and the profile covers
+//! the whole process, every thread it has and every one it starts later, and can't be taken off.
+//!
+//! What it may do is a [`Plan`], as data: which paths it may read or change, and how; whether it
+//! may use the network, start programs, and which Mach services it may look up by name. [`apply`]
+//! turns the plan into a profile and enters it through `sandbox_init_with_parameters`, as
+//! `guesthouse-fsd` does. Every path and every service name goes in as a parameter, so no text of a
+//! path is ever read as part of the profile, whatever it holds.
+//!
+//! The call is libSystem's own and is not in the SDK's headers, so it is looked up when it is
+//! needed. When it is missing or the profile is refused, the caller gets an [`Error`] and decides:
+//! nothing here starts the process without one.
+//!
+//! Each path is spelled as the system resolves it (`/private/var` for `/var`) before it goes in,
+//! because the sandbox matches the resolved spelling. A process that reaches a path through a
+//! symbolic link after it is in also needs to read that link, which no plan here grants: it should
+//! use the spelling [`resolve`] gives.
+
+pub mod plans;
+
+use std::ffi::{CStr, CString, c_char, c_int};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+/// `off` disables the sandbox, as it does for the Linux daemon. Otherwise the helper
+/// attempts to enter its sandbox and decides how to handle an error.
+pub const VARIABLE: &str = "GUESTHOUSE_JAIL";
+pub const OFF: &str = "off";
+
+/// Whether this process should be put in its sandbox: unless [`VARIABLE`] is [`OFF`].
+pub fn wanted() -> bool {
+    std::env::var(VARIABLE).as_deref() != Ok(OFF)
+}
+
+/// What a process may do that no rule names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Otherwise {
+    /// Nothing: every helper that can be described in full.
+    Refused,
+    /// Everything: for a process whose needs aren't known in full yet, which the rules then take
+    /// things away from.
+    Allowed,
+}
+
+/// What a rule is about. Each is a fixed set of the sandbox's operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Connect to a Unix socket at this path.
+    Connect,
+    /// Every kind of reading, extended attributes included.
+    AnyRead,
+    /// Read files and their metadata, and list folders.
+    Read,
+    /// Write files, make them, and remove or rename them: not their metadata.
+    Change,
+    /// Remove a file and nothing else.
+    Unlink,
+    /// Every kind of writing, metadata included.
+    AnyWrite,
+    /// A file's access control list, flags, owner, extended attributes and set-id bits.
+    Metadata,
+}
+
+impl Access {
+    fn operations(self) -> &'static str {
+        match self {
+            Self::Connect => "network-outbound",
+            Self::AnyRead => "file-read*",
+            Self::Read => "file-read-data file-read-metadata",
+            Self::Change => "file-write-data file-write-create file-write-unlink",
+            Self::Unlink => "file-write-unlink",
+            Self::AnyWrite => "file-write*",
+            Self::Metadata => {
+                "file-write-acl file-write-flags file-write-owner file-write-xattr file-write-setugid"
+            }
+        }
+    }
+}
+
+/// Where a rule holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// This path and everything under it.
+    Under(PathBuf),
+    /// Everything under this path, but not the path itself.
+    Below(PathBuf),
+    /// This path only.
+    Exactly(PathBuf),
+    /// Every path.
+    Anywhere,
+}
+
+impl Place {
+    fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Under(path) | Self::Below(path) | Self::Exactly(path) => Some(path),
+            Self::Anywhere => None,
+        }
+    }
+
+    fn with_path(&self, path: PathBuf) -> Self {
+        match self {
+            Self::Under(_) => Self::Under(path),
+            Self::Below(_) => Self::Below(path),
+            Self::Exactly(_) => Self::Exactly(path),
+            Self::Anywhere => Self::Anywhere,
+        }
+    }
+}
+
+/// One allowance or refusal. A later rule wins over an earlier one where both hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub allow: bool,
+    pub access: Access,
+    pub place: Place,
+}
+
+impl Rule {
+    pub fn allow(access: Access, place: Place) -> Self {
+        Self { allow: true, access, place }
+    }
+
+    pub fn deny(access: Access, place: Place) -> Self {
+        Self { allow: false, access, place }
+    }
+}
+
+/// The Mach services a process may look up by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Services {
+    None,
+    Only(Vec<String>),
+    Any,
+}
+
+/// Everything a sandboxed process may do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub otherwise: Otherwise,
+    /// In their order: a later rule wins.
+    pub rules: Vec<Rule>,
+    /// Any network, unix sockets by path included. Sockets the process already has stay usable.
+    pub network: bool,
+    /// Starting programs: fork and exec.
+    pub programs: bool,
+    pub services: Services,
+}
+
+impl Plan {
+    /// Nothing at all beyond what the process already holds.
+    pub fn nothing() -> Self {
+        Self {
+            otherwise: Otherwise::Refused,
+            rules: Vec::new(),
+            network: false,
+            programs: false,
+            services: Services::None,
+        }
+    }
+
+    /// The profile's text and its parameters, with the paths as they are written here.
+    pub fn profile(&self) -> Profile {
+        let mut profile = Profile { text: String::from("(version 1)\n"), parameters: Vec::new() };
+        let refused = self.otherwise == Otherwise::Refused;
+        profile.line(if refused { "(deny default)" } else { "(allow default)" });
+        // A path rule may let a client connect to one socket within a general network refusal.
+        if self.network == refused {
+            profile.line(if self.network { "(allow network*)" } else { "(deny network*)" });
+        }
+        for rule in &self.rules {
+            let filter = match &rule.place {
+                Place::Anywhere => String::new(),
+                Place::Under(path) => {
+                    format!(" (subpath {})", profile.parameter("PATH", path.as_os_str().as_bytes()))
+                }
+                Place::Exactly(path) => {
+                    format!(" (literal {})", profile.parameter("PATH", path.as_os_str().as_bytes()))
+                }
+                Place::Below(path) => {
+                    let name = profile.parameter("PATH", path.as_os_str().as_bytes());
+                    format!(" (require-all (subpath {name}) (require-not (literal {name})))")
+                }
+            };
+            let verb = if rule.allow { "allow" } else { "deny" };
+            profile.line(&format!("({verb} {}{filter})", rule.access.operations()));
+        }
+        // Only what differs from the default needs a rule.
+        if self.programs == refused {
+            let verb = if self.programs { "allow" } else { "deny" };
+            profile.line(&format!("({verb} process-fork process-exec*)"));
+        }
+        match &self.services {
+            Services::Any if refused => profile.line("(allow mach-lookup)"),
+            Services::None if !refused => profile.line("(deny mach-lookup)"),
+            Services::Only(names) => {
+                if !refused {
+                    profile.line("(deny mach-lookup)");
+                }
+                let names: Vec<String> = names
+                    .iter()
+                    .map(|name| format!("(global-name {})", profile.parameter("SERVICE", name.as_bytes())))
+                    .collect();
+                if !names.is_empty() {
+                    profile.line(&format!("(allow mach-lookup {})", names.join(" ")));
+                }
+            }
+            Services::Any | Services::None => {}
+        }
+        profile
+    }
+
+    /// The same plan with each path spelled as the system resolves it.
+    pub fn resolved(&self) -> Result<Self, Error> {
+        let mut plan = self.clone();
+        for rule in &mut plan.rules {
+            if let Some(path) = rule.place.path() {
+                let real = resolve(path).map_err(|error| Error::Path(path.to_owned(), error))?;
+                rule.place = rule.place.with_path(real);
+            }
+        }
+        Ok(plan)
+    }
+}
+
+/// A profile's text, which names no path, and the parameters that do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub text: String,
+    /// Names and values, in their order.
+    pub parameters: Vec<(String, Vec<u8>)>,
+}
+
+impl Profile {
+    fn line(&mut self, line: &str) {
+        self.text.push_str(line);
+        self.text.push('\n');
+    }
+
+    /// The parameter for this value, made once a value however often it is used.
+    fn parameter(&mut self, kind: &str, value: &[u8]) -> String {
+        let found = self.parameters.iter().find(|(name, known)| name.starts_with(kind) && known == value);
+        let name = match found {
+            Some((name, _)) => name.clone(),
+            None => {
+                let count = self.parameters.iter().filter(|(name, _)| name.starts_with(kind)).count();
+                let name = format!("{kind}{count}");
+                self.parameters.push((name.clone(), value.to_vec()));
+                name
+            }
+        };
+        format!("(param \"{name}\")")
+    }
+}
+
+/// A path as the system resolves it: links followed, `/var` as `/private/var`. A path that isn't
+/// there yet is its folder's resolved path and its own name.
+pub fn resolve(path: &Path) -> io::Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a sandbox's path must be absolute"));
+    }
+    match fs::canonicalize(path) {
+        Ok(real) => Ok(real),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(error);
+            };
+            Ok(fs::canonicalize(folder)?.join(name))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Why a process is not in its sandbox.
+#[derive(Debug)]
+pub enum Error {
+    /// This macOS has no `sandbox_init_with_parameters`.
+    NoCall,
+    /// A path of the plan can't be resolved.
+    Path(PathBuf, io::Error),
+    /// A path or name holds a zero byte, which no parameter can carry.
+    ZeroByte,
+    /// The system refused the profile, with its reason.
+    Refused(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::NoCall => formatter.write_str("this macOS can't sandbox a process with parameters"),
+            Self::Path(path, error) => write!(formatter, "{}: {error}", path.display()),
+            Self::ZeroByte => formatter.write_str("a path or a service's name holds a zero byte"),
+            Self::Refused(reason) => write!(formatter, "the sandbox refused the profile: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// What a sandbox holds, for the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub otherwise: Otherwise,
+    pub rules: usize,
+    /// The resolved paths the rules name.
+    pub paths: Vec<PathBuf>,
+    pub network: bool,
+    pub programs: bool,
+    pub services: usize,
+}
+
+impl fmt::Display for Applied {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        let rest = match self.otherwise {
+            Otherwise::Refused => "refused",
+            Otherwise::Allowed => "allowed",
+        };
+        let yes = |allowed: bool| if allowed { "allowed" } else { "refused" };
+        write!(
+            formatter,
+            "sandboxed, everything else {rest}: {} rules on {} paths, network {}, programs {}, {} Mach services",
+            self.rules,
+            self.paths.len(),
+            yes(self.network),
+            yes(self.programs),
+            self.services
+        )
+    }
+}
+
+type InitWithParameters =
+    unsafe extern "C" fn(*const c_char, u64, *const *const c_char, *mut *mut c_char) -> c_int;
+
+unsafe extern "C" {
+    /// In `<sandbox.h>`: frees the reason a refused profile comes with.
+    fn sandbox_free_error(errorbuf: *mut c_char);
+}
+
+/// libSystem's `sandbox_init_with_parameters`, if this macOS has it.
+fn init_with_parameters() -> Option<InitWithParameters> {
+    // SAFETY: dlsym only looks a name up in the libraries already loaded, and says null if it isn't.
+    let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"sandbox_init_with_parameters".as_ptr()) };
+    // SAFETY: the symbol has had this signature since macOS 10.5, the one guesthouse-fsd declares.
+    (!found.is_null()).then(|| unsafe { std::mem::transmute::<*mut libc::c_void, InitWithParameters>(found) })
+}
+
+/// Puts this process, all of it, in the sandbox the plan describes. There is no way out again.
+pub fn apply(plan: &Plan) -> Result<Applied, Error> {
+    let init = init_with_parameters().ok_or(Error::NoCall)?;
+    let plan = plan.resolved()?;
+    let profile = plan.profile();
+    let text = CString::new(profile.text.as_str()).map_err(|_| Error::ZeroByte)?;
+    let mut strings = Vec::new();
+    for (name, value) in &profile.parameters {
+        strings.push(CString::new(name.as_str()).map_err(|_| Error::ZeroByte)?);
+        strings.push(CString::new(value.as_slice()).map_err(|_| Error::ZeroByte)?);
+    }
+    let mut pointers: Vec<*const c_char> = strings.iter().map(|string| string.as_ptr()).collect();
+    pointers.push(std::ptr::null());
+    let mut reason: *mut c_char = std::ptr::null_mut();
+    // SAFETY: the text and every parameter are strings that end in a zero and live for the call,
+    // the list of parameters ends in a null, and `reason` is a place for the system to put its own.
+    let refused = unsafe { init(text.as_ptr(), 0, pointers.as_ptr(), &raw mut reason) };
+    if refused != 0 {
+        let why = if reason.is_null() {
+            io::Error::last_os_error().to_string()
+        } else {
+            // SAFETY: the system wrote a string that ends in a zero, which is freed after it is copied.
+            unsafe {
+                let why = CStr::from_ptr(reason).to_string_lossy().into_owned();
+                sandbox_free_error(reason);
+                why
+            }
+        };
+        return Err(Error::Refused(why));
+    }
+    let services = profile.parameters.iter().filter(|(name, _)| name.starts_with("SERVICE")).count();
+    Ok(Applied {
+        otherwise: plan.otherwise,
+        rules: plan.rules.len(),
+        paths: profile
+            .parameters
+            .iter()
+            .filter(|(name, _)| name.starts_with("PATH"))
+            .map(|(_, value)| PathBuf::from(std::ffi::OsStr::from_bytes(value)))
+            .collect(),
+        network: plan.network,
+        programs: plan.programs,
+        services,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_a_parameter_and_never_part_of_the_text() {
+        let odd = PathBuf::from("/tmp/Shared, \"Files\" (test))(allow default)");
+        let mut plan = Plan::nothing();
+        plan.rules.push(Rule::allow(Access::Read, Place::Under(odd.clone())));
+        plan.rules.push(Rule::allow(Access::Change, Place::Below(odd.clone())));
+        let profile = plan.profile();
+        assert!(!profile.text.contains("Shared") && !profile.text.contains("(allow default)"));
+        assert_eq!(profile.parameters, [("PATH0".to_owned(), odd.as_os_str().as_bytes().to_vec())]);
+        assert_eq!(profile.text.matches("(param \"PATH0\")").count(), 3, "one parameter, used three times");
+    }
+
+    #[test]
+    fn one_socket_can_be_reached_after_the_network_is_refused() {
+        let plan = Plan {
+            otherwise: Otherwise::Allowed,
+            rules: vec![Rule::allow(Access::Connect, Place::Exactly("/tmp/one.sock".into()))],
+            ..Plan::nothing()
+        };
+        let profile = plan.profile();
+        assert!(
+            profile.text.contains("(deny network*)\n(allow network-outbound (literal (param \"PATH0\")))\n")
+        );
+        assert_eq!(profile.parameters, [("PATH0".to_owned(), b"/tmp/one.sock".to_vec())]);
+    }
+
+    #[test]
+    fn only_what_differs_from_the_default_gets_a_rule() {
+        assert_eq!(Plan::nothing().profile().text, "(version 1)\n(deny default)\n");
+        let open = Plan { otherwise: Otherwise::Allowed, ..Plan::nothing() };
+        assert_eq!(
+            open.profile().text,
+            "(version 1)\n(allow default)\n(deny network*)\n(deny process-fork process-exec*)\n(deny mach-lookup)\n"
+        );
+        let services = Plan { services: Services::Only(vec!["a.b".into(), "c.d".into()]), ..Plan::nothing() };
+        let profile = services.profile();
+        assert!(profile.text.ends_with(
+            "(allow mach-lookup (global-name (param \"SERVICE0\")) (global-name (param \"SERVICE1\")))\n"
+        ));
+        assert_eq!(profile.parameters[1], ("SERVICE1".to_owned(), b"c.d".to_vec()));
+    }
+
+    #[test]
+    fn a_path_is_resolved_and_one_not_there_yet_by_its_folder() {
+        let folder = std::env::temp_dir().join(format!("gh-jail-resolve-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let real = fs::canonicalize(&folder).unwrap();
+        assert_eq!(resolve(&folder.join("not-yet")).unwrap(), real.join("not-yet"));
+        assert_eq!(resolve(&folder).unwrap(), real);
+        assert!(resolve(Path::new("relative")).is_err());
+        assert!(resolve(&folder.join("none/not-yet")).is_err());
+        fs::remove_dir_all(folder).unwrap();
+    }
+}

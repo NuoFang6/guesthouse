@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! New Machine modal actions: Install Windows/Linux (`Op::Install`), Use Disk (`create`), Import (`carry`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 
+use guesthouse_core::install::plan::Guest;
+use guesthouse_core::install::steps::firmware_dirs_of;
+use guesthouse_core::install::ubuntu::Desktop;
 use guesthouse_core::protocol::{Op, Secret as WireSecret};
-use guesthouse_core::{carry, create};
+use guesthouse_core::tools::{self, Tool};
+use guesthouse_core::{carry, create, lab};
 use guesthouse_ui::areas::new_machine::{NewMachineAction, NewMachineField};
 use guesthouse_ui::{FileFilter, PathKind, PathRequest};
 
@@ -37,10 +41,25 @@ impl MacNewKind {
     pub fn note(self) -> &'static str {
         match self {
             Self::Windows => "Windows 11 ARM64 with automatic setup & Guesthouse display driver",
-            Self::Linux => "Ubuntu / Linux ARM64 with Paravirtual Metal GPU",
+            Self::Linux => "Ubuntu, Debian or Fedora ARM64 with Paravirtual Metal GPU",
             Self::Disk => "Create a VM from an existing .img / .raw / .qcow2 disk image",
             Self::Import => "Import an exported .guesthouse bundle",
         }
+    }
+}
+
+/// What Install Linux installs: one of the core's Linux guests (`Guest::LINUX`) and one of the
+/// desktops the core takes for it (`Guest::desktops`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxChoice {
+    pub guest: Guest,
+    pub desktop: Desktop,
+}
+
+impl Default for LinuxChoice {
+    /// Ubuntu with GNOME, what the sheet installed before it offered a choice.
+    fn default() -> Self {
+        Self { guest: Guest::LINUX[0], desktop: Desktop::Gnome }
     }
 }
 
@@ -48,6 +67,7 @@ impl MacNewKind {
 pub struct NewMachineState {
     pub open: bool,
     pub kind: Option<MacNewKind>,
+    pub linux: LinuxChoice,
     pub name: String,
     pub source_path: String,
     pub place: String,
@@ -71,10 +91,15 @@ pub enum PathFor {
 }
 
 pub fn open(app: &mut App) {
+    if app.areas.new_machine.creating {
+        app.areas.new_machine.open = true;
+        return;
+    }
     let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
     app.areas.new_machine = NewMachineState {
         open: true,
         kind: None,
+        linux: LinuxChoice::default(),
         name: "Windows 11".into(),
         source_path: String::new(),
         place: String::new(),
@@ -92,6 +117,10 @@ pub fn open(app: &mut App) {
 }
 
 pub fn act(app: &mut App, action: NewMachineAction) {
+    // The sheet stays as it is while it creates, as its greyed buttons say.
+    if app.areas.new_machine.creating {
+        return;
+    }
     let (host_cores, host_mem_mb) = host_limits(app);
     let max_ram = ((host_mem_mb / 1024).saturating_sub(2) as u32).max(2);
 
@@ -123,11 +152,25 @@ pub fn act(app: &mut App, action: NewMachineAction) {
                 app.areas.new_machine.kind = Some(kind);
                 app.areas.new_machine.name = match kind {
                     MacNewKind::Windows => "Windows 11".into(),
-                    MacNewKind::Linux => "Ubuntu".into(),
+                    MacNewKind::Linux => app.areas.new_machine.linux.guest.title().into(),
                     MacNewKind::Disk => "Custom VM".into(),
                     MacNewKind::Import => unreachable!(),
                 };
             }
+        }
+        NewMachineAction::ChooseSystem(n) => choose_system(&mut app.areas.new_machine, n),
+        NewMachineAction::ChooseDesktop(n) => {
+            let st = &mut app.areas.new_machine;
+            if st.kind == Some(MacNewKind::Linux)
+                && !st.creating
+                && let Some(&desktop) = st.linux.guest.desktops().get(n)
+            {
+                st.linux.desktop = desktop;
+            }
+        }
+        // Linux is downloaded when no file is chosen: Download goes back to that.
+        NewMachineAction::DownloadDisc if app.areas.new_machine.kind == Some(MacNewKind::Linux) => {
+            app.areas.new_machine.source_path.clear();
         }
         NewMachineAction::Back => app.areas.new_machine.kind = None,
         NewMachineAction::Cancel => app.areas.new_machine.open = false,
@@ -179,6 +222,24 @@ pub fn act(app: &mut App, action: NewMachineAction) {
     }
 }
 
+/// Install Linux's system: the name follows it until the person typed one of their own, a file
+/// chosen for another system is let go, and a desktop the new one does not take becomes its first.
+fn choose_system(st: &mut NewMachineState, n: usize) {
+    let Some(&guest) = Guest::LINUX.get(n) else { return };
+    if st.kind != Some(MacNewKind::Linux) || st.creating || guest == st.linux.guest {
+        return;
+    }
+    if st.name.trim() == st.linux.guest.title() {
+        st.name = guest.title().into();
+    }
+    st.source_path.clear();
+    st.linux.guest = guest;
+    let desktops = guest.desktops();
+    if !desktops.contains(&st.linux.desktop) {
+        st.linux.desktop = desktops[0];
+    }
+}
+
 fn submit_create(app: &mut App) {
     let dir = app.machines_dir();
     let st = &app.areas.new_machine;
@@ -201,13 +262,13 @@ fn submit_create(app: &mut App) {
             }
             let file = (!st.source_path.is_empty()).then(|| st.source_path.clone());
             let disk_folder = (!st.place.is_empty()).then(|| st.place.clone());
-            let guest = if kind == MacNewKind::Windows { "windows" } else { "ubuntu" };
+            let guest = if kind == MacNewKind::Windows { Guest::Windows } else { st.linux.guest };
             let qemu =
                 app.resolved_tool(guesthouse_core::tools::Tool::PvgQemu).or_else(|| app.resolved_qemu());
             let pvg_host = app.resolved_tool(guesthouse_core::tools::Tool::PvgHost);
             app.agent.send(Op::Install {
                 name: st.name.trim().to_string(),
-                guest: guest.into(),
+                guest: guest.name().into(),
                 file,
                 qemu,
                 pvg_host,
@@ -215,7 +276,7 @@ fn submit_create(app: &mut App) {
                 cores: Some(st.cores),
                 memory_mb: Some(u64::from(st.ram_gb) * 1024),
                 disk_gb: Some(u64::from(st.disk_gb)),
-                desktop: (kind == MacNewKind::Linux).then(|| "gnome".into()),
+                desktop: (kind == MacNewKind::Linux).then(|| st.linux.desktop.word().into()),
                 account: (!st.user.trim().is_empty()).then(|| st.user.trim().to_string()),
                 password: (!pw.is_empty()).then(|| WireSecret(pw.to_string())),
                 remote_desktop: Some(st.remote_desktop),
@@ -228,31 +289,107 @@ fn submit_create(app: &mut App) {
         }
         MacNewKind::Disk => {
             let (host_cores, host_mem_mb) = host_limits(app);
-            let fw_code = PathBuf::from("/opt/homebrew/share/qemu/edk2-aarch64-code.fd");
-            let fw_vars = PathBuf::from("/opt/homebrew/share/qemu/edk2-arm-vars.fd");
-            let req = create::NewMachine {
+            let firmware = firmware_dirs_for(app);
+            let mut req = create::NewMachine {
                 name: st.name.trim().to_string(),
                 cores: st.cores,
                 memory_mb: u64::from(st.ram_gb) * 1024,
                 disk: PathBuf::from(&st.source_path),
-                firmware_code: fw_code,
-                firmware_vars: fw_vars,
+                firmware_code: PathBuf::new(),
+                firmware_vars: PathBuf::new(),
                 disk_folder: (!st.place.is_empty()).then(|| PathBuf::from(&st.place)),
                 host_memory_mb: host_mem_mb,
                 host_cores,
             };
-            match create::create(&dir, &req) {
-                Ok(id) => {
-                    app.areas.new_machine.open = false;
-                    app.selected = Some(id);
-                    app.reload_machines();
-                    app.set_toast("Created machine", false);
-                }
-                Err(errs) => app.set_toast(errs.join("; "), true),
-            }
+            // A clone on the same APFS volume; from another volume a full copy of the disk, at
+            // 2.4 to 2.9 GB/s on this Mac's SSD and slower from an external one.
+            let started = super::work::run(
+                app,
+                super::work::Key::NewMachine,
+                super::work::Kind::Create,
+                move || {
+                    (req.firmware_code, req.firmware_vars) =
+                        find_firmware_files(&firmware).map_err(|why| vec![why])?;
+                    create::create(&dir, &req)
+                },
+                |app, res| {
+                    app.areas.new_machine.creating = false;
+                    match res {
+                        Ok(id) => {
+                            app.areas.new_machine.open = false;
+                            app.selected = Some(id);
+                            app.reload_machines();
+                            app.set_toast("Created machine", false);
+                        }
+                        Err(errs) => app.set_toast(errs.join("; "), true),
+                    }
+                },
+            );
+            app.areas.new_machine.creating = started;
         }
         MacNewKind::Import => {}
     }
+}
+
+/// Homebrew's QEMU keeps its firmware here; the last place looked in.
+pub const HOMEBREW_FIRMWARE: &str = "/opt/homebrew/share/qemu";
+
+/// Where QEMU's firmware for ARM is looked for, in order, as the agent's install looks for it:
+/// beside the QEMU the app starts (`firmware_dirs_of`: its prefix's `share/qemu`, `pc-bios`, and
+/// for the app's own QEMU the bundle's `Contents/Resources/qemu`), the app bundle's own
+/// `Resources/qemu`, `GUESTHOUSE_FIRMWARE_DIR` for a build that is not signed (`env_dir`), the
+/// lab's folder, and Homebrew's last.
+pub fn firmware_dirs(
+    qemu: Option<&Path>,
+    exe: Option<&Path>,
+    env_dir: Option<PathBuf>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = qemu.map(firmware_dirs_of).unwrap_or_default();
+    dirs.extend(
+        exe.and_then(tools::helpers_beside)
+            .and_then(|helpers| helpers.parent().map(|contents| contents.join("Resources/qemu"))),
+    );
+    dirs.extend(env_dir);
+    dirs.extend(home.and_then(lab::firmware_dir));
+    dirs.push(PathBuf::from(HOMEBREW_FIRMWARE));
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|dir| seen.insert(dir.clone()));
+    dirs
+}
+
+/// `firmware_dirs` for this app: the QEMU a start would take, its own program, the environment.
+pub fn firmware_dirs_for(app: &App) -> Vec<PathBuf> {
+    let qemu = app.resolved_tool(Tool::PvgQemu).or_else(|| app.resolved_tool(Tool::Qemu)).map(PathBuf::from);
+    let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    let env_dir = (!app.shell.is_signed_build())
+        .then(|| std::env::var_os("GUESTHOUSE_FIRMWARE_DIR"))
+        .flatten()
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    firmware_dirs(qemu.as_deref(), exe.as_deref(), env_dir, home.as_deref())
+}
+
+/// The code and variables files from the first folder in `dirs` that has both: the variables as
+/// `edk2-aarch64-vars.fd` (the app bundle's name) or `edk2-arm-vars.fd` (QEMU's and Homebrew's).
+/// The error names the files and every folder looked in.
+pub fn find_firmware_files(dirs: &[PathBuf]) -> Result<(PathBuf, PathBuf), String> {
+    for dir in dirs {
+        let code = dir.join("edk2-aarch64-code.fd");
+        let vars = ["edk2-aarch64-vars.fd", "edk2-arm-vars.fd"]
+            .map(|name| dir.join(name))
+            .into_iter()
+            .find(|p| p.is_file());
+        if let (true, Some(vars)) = (code.is_file(), vars) {
+            return Ok((code, vars));
+        }
+    }
+    let looked: Vec<String> = dirs.iter().map(|dir| dir.display().to_string()).collect();
+    Err(format!(
+        "QEMU's firmware for ARM was not found: edk2-aarch64-code.fd with edk2-aarch64-vars.fd or edk2-arm-vars.fd. Looked in {}.",
+        looked.join(", ")
+    ))
 }
 
 pub fn set_field(app: &mut App, field: NewMachineField, value: String) {

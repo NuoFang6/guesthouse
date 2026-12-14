@@ -58,7 +58,7 @@ guesthouse-mcp-core.workspace = true
 name = "guesthouse-report"
 path = "src/bin/guesthouse_report.rs"
 
-# The WebDAV helper QEMU runs for each guest connection to a Windows shared folder.
+# The WebDAV server for a Windows shared folder.
 [[bin]]
 name = "guesthouse-share"
 path = "src/bin/guesthouse_share.rs"

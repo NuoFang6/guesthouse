@@ -6,15 +6,20 @@
 #   sh mac/Nightly/check-bundle.sh APP_OR_DMG [--lookup]
 #
 # It checks that
-#   - Contents/Helpers has qemu-system-aarch64, guesthouse-pvg-host and rmhost, Contents/Frameworks has
-#     the libraries QEMU loads, and Contents/Resources/qemu has the firmware, the framebuffer ROM and the licences;
+#   - Contents/Helpers has qemu-system-aarch64, guesthouse-pvg-host with libkosm_host.dylib beside it,
+#     rmhost, guesthouse-screen, guesthouse-vdec and guesthouse-share, Contents/Frameworks has the
+#     libraries QEMU loads, and Contents/Resources/qemu has the firmware, the framebuffer ROM and the licences;
 #   - codesign --verify --deep --strict passes, every Mach-O file has the hardened runtime and all have
 #     the identity the app has (the Team ID, or ad hoc together), so library validation lets QEMU load
 #     its libraries;
 #   - QEMU has the hypervisor entitlement and nothing else (in an ad hoc build also the one that
-#     lets it load its libraries with no team), and the graphics process and rmhost have no entitlements;
+#     lets it load its libraries with no team), and the graphics process, rmhost, guesthouse-vdec and
+#     guesthouse-share have no entitlements;
 #   - the bundled QEMU starts and lists the pvg-fwd device, and the graphics process says --frames
 #     and carries its own identity (mac/pvg-host/Info.plist), by which Metal keeps its cache;
+#   - guesthouse-vdec is the decoder that confines itself (mac/vdec), not the plain one vdec/build.sh
+#     makes: it says the plain one's usage line, and, given a socket that listens, connects to it from
+#     inside its sandbox, or, with GUESTHOUSE_JAIL=off, outside it and says so first. Nothing is decoded;
 #   - if ruxn-mcp is in Contents/Helpers, it has no entitlements and says its version;
 #   - with --lookup, the app's own lookup (the core's tools and firmware search, the one the app calls)
 #     finds all of it inside the bundle.
@@ -50,9 +55,15 @@ check() { # DESCRIPTION, then a command
 helpers=$app/Contents/Helpers
 qemu=$helpers/qemu-system-aarch64
 
-for program in qemu-system-aarch64 guesthouse-pvg-host rmhost guesthouse-screen; do
+for program in qemu-system-aarch64 guesthouse-pvg-host rmhost guesthouse-screen guesthouse-vdec guesthouse-share; do
     check "$program is in Contents/Helpers" test -x "$helpers/$program"
 done
+for program in guesthouse-vdec guesthouse-share; do
+    check "$program is an arm64 Mach-O" sh -c 'file -b "$1" | grep -q "Mach-O.*arm64"' sh "$helpers/$program"
+done
+# The graphics process loads Kosmodrom from beside itself and serves no machine without it.
+check "libkosm_host.dylib is beside guesthouse-pvg-host, an arm64 library" \
+    sh -c 'file -b "$1" | grep -q "Mach-O.*dynamically linked shared library.*arm64"' sh "$helpers/libkosm_host.dylib"
 check "main executable is arm64 Mach-O without SwiftUI" sh -c '
     bin="$1/Contents/MacOS/Guesthouse"
     test -x "$bin" && file -b "$bin" | grep -q "Mach-O.*arm64" && ! otool -L "$bin" | grep -q "SwiftUI"
@@ -104,6 +115,15 @@ if [ -z "$(entitlements_of "$helpers/rmhost" | grep -o '<key>[^<]*</key>' || tru
 else
     echo "FAIL: rmhost has entitlements"; failed=1
 fi
+for program in guesthouse-vdec guesthouse-share; do
+    if [ ! -e "$helpers/$program" ]; then
+        echo "FAIL: $program is not there to look at its entitlements"; failed=1
+    elif [ -z "$(entitlements_of "$helpers/$program" | grep -o '<key>[^<]*</key>' || true)" ]; then
+        echo "ok: $program has no entitlements"
+    else
+        echo "FAIL: $program has entitlements"; failed=1
+    fi
+done
 screen_ent=$(entitlements_of "$helpers/guesthouse-screen")
 case "$screen_ent" in
     *'<key>com.apple.security.device.audio-input</key><true/>'*) ;;
@@ -127,6 +147,56 @@ check "guesthouse-screen has its own identity" sh -c 'codesign -dv "$1" 2>&1 | g
 check "the bundled QEMU starts and has the pvg-fwd device" sh -c '"$1" -device help | grep -q "\"pvg-fwd\""' sh "$qemu"
 check "the graphics process says --frames" sh -c '"$1" 2>&1 | grep -q -- --frames' sh "$helpers/guesthouse-pvg-host"
 check "the graphics process has its own identity (Info.plist in the program)" sh -c 'codesign -dv "$1" 2>&1 | grep -q "^Identifier=com.ruxn.guesthouse.pvg-host$"' sh "$helpers/guesthouse-pvg-host"
+check "guesthouse-vdec says the decoder's usage line, byte for byte" sh -c '
+    said=$("$1" 2>&1); status=$?
+    [ "$status" = 2 ] && [ "$said" = "usage: $1 --socket /path/to/vdec.sock" ]' sh "$helpers/guesthouse-vdec"
+# The decoder connects only once it has entered its sandbox (or was told not to), so the connection
+# is the moment to ask the system, by the call the decoder's own test asks it with. No sleeping, and
+# no frame: the socket never says a word. The plain decoder connects too, but unconfined and silent.
+confines='
+import ctypes, os, socket, subprocess, sys, tempfile
+program = sys.argv[1]
+check = ctypes.CDLL(None).sandbox_check
+check.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
+folder = tempfile.mkdtemp(prefix="gh-vdec.", dir="/tmp")
+path = os.path.join(folder, "vdec.sock")
+opt_out = "guesthouse-vdec: running without a sandbox (GUESTHOUSE_JAIL=off)\n"
+try:
+    for off in (False, True):
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(path)
+        listener.listen(1)
+        listener.settimeout(5)
+        env = {k: v for k, v in os.environ.items() if k != "GUESTHOUSE_JAIL"}
+        if off:
+            env["GUESTHOUSE_JAIL"] = "off"
+        child = subprocess.Popen([program, "--socket", path], env=env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            listener.accept()[0].close()
+            confined = check(child.pid, None, 0)
+        except OSError:
+            confined = None
+        child.kill()
+        said = child.communicate()[1].decode(errors="replace")
+        listener.close()
+        os.unlink(path)
+        if confined is None:
+            sys.exit("it did not connect within 5 s")
+        if off and (confined != 0 or not said.startswith(opt_out)):
+            sys.exit("with GUESTHOUSE_JAIL=off it did not say so first")
+        if not off and (confined != 1 or "without a sandbox" in said):
+            sys.exit("it connected from outside a sandbox: " + (said.strip().splitlines() or ["silent"])[0])
+finally:
+    os.rmdir(folder)
+'
+if [ ! -x "$helpers/guesthouse-vdec" ]; then
+    echo "FAIL: guesthouse-vdec is not there to see that it confines itself"; failed=1
+elif why=$(python3 -I -c "$confines" "$helpers/guesthouse-vdec" 2>&1); then
+    echo "ok: guesthouse-vdec puts itself in its sandbox before it connects, and says so when told not to"
+else
+    echo "FAIL: guesthouse-vdec is not the decoder that confines itself: $why"; failed=1
+fi
 check "rmhost says what it is" sh -c '"$1" 2>&1 | grep -qi rmhost' sh "$helpers/rmhost"
 if [ -e "$helpers/ruxn-mcp" ]; then
     if [ -z "$(entitlements_of "$helpers/ruxn-mcp" | grep -o '<key>[^<]*</key>' || true)" ]; then

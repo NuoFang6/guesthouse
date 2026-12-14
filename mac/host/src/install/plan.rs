@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::ubuntu::Desktop;
+
 /// Which guest is being installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -15,6 +17,10 @@ pub enum Guest {
 }
 
 impl Guest {
+    /// The Linux systems this installs, in the order the install sheet offers them; the first is
+    /// the one it starts on.
+    pub const LINUX: [Guest; 3] = [Guest::Ubuntu, Guest::Debian, Guest::Fedora];
+
     pub fn from_name(name: &str) -> Option<Guest> {
         match name {
             "windows" => Some(Guest::Windows),
@@ -22,6 +28,40 @@ impl Guest {
             "debian" => Some(Guest::Debian),
             "fedora" => Some(Guest::Fedora),
             _ => None,
+        }
+    }
+
+    /// The word the app sends and `from_name` reads.
+    pub fn name(self) -> &'static str {
+        match self {
+            Guest::Windows => "windows",
+            Guest::Ubuntu => "ubuntu",
+            Guest::Debian => "debian",
+            Guest::Fedora => "fedora",
+        }
+    }
+
+    /// The system with the release this installs, as a choice names it: "Debian 13". The
+    /// releases are those of the downloads (`ubuntu::RELEASE_URL`, `debian::IMAGE_NAME`,
+    /// `fedora::RELEASE_URL`).
+    pub fn release(self) -> &'static str {
+        match self {
+            Guest::Windows => "Windows 11",
+            Guest::Ubuntu => "Ubuntu 26.04",
+            Guest::Debian => "Debian 13",
+            Guest::Fedora => "Fedora 45",
+        }
+    }
+
+    /// The desktops an install of this guest can be given (`Op::Install`'s `desktop`), in the
+    /// order the install sheet offers them; none for Windows. Each Linux guest's setup takes
+    /// every one: GNOME and Plasma are written for the driver package, weston needs nothing.
+    pub fn desktops(self) -> &'static [Desktop] {
+        match self {
+            Guest::Windows => &[],
+            Guest::Ubuntu | Guest::Debian | Guest::Fedora => {
+                &[Desktop::Gnome, Desktop::Plasma, Desktop::Weston]
+            }
         }
     }
 
@@ -193,5 +233,24 @@ mod tests {
         assert_eq!(serde_json::to_string(&Guest::Debian).unwrap(), "\"debian\"");
         assert_eq!(Guest::from_name("fedora"), Some(Guest::Fedora));
         assert!(Guest::Fedora.is_linux() && Guest::Fedora.machine_kind() == "linux");
+    }
+
+    #[test]
+    fn every_guest_is_named_as_it_is_read_and_its_desktops_are_ones_the_install_takes() {
+        for guest in [Guest::Windows, Guest::Ubuntu, Guest::Debian, Guest::Fedora] {
+            assert_eq!(Guest::from_name(guest.name()), Some(guest));
+            assert_eq!(serde_json::to_string(&guest).unwrap(), format!("\"{}\"", guest.name()));
+            assert_eq!(guest.release().split(' ').next(), Some(guest.title()));
+            assert_eq!(guest.desktops().is_empty(), !guest.is_linux());
+            for desktop in guest.desktops() {
+                assert_eq!(Desktop::parse(desktop.word()), Some(*desktop));
+            }
+        }
+        assert!(Guest::LINUX.iter().all(|guest| guest.is_linux()));
+        assert_eq!(Guest::LINUX[0], Guest::Ubuntu);
+        // The releases named are the ones downloaded.
+        assert!(super::super::ubuntu::RELEASE_URL.contains("/26.04/"));
+        assert!(super::super::debian::IMAGE_NAME.starts_with("debian-13-"));
+        assert!(super::super::fedora::RELEASE_URL.contains("/45/"));
     }
 }

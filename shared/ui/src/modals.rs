@@ -1,5 +1,6 @@
 //! Command palette, Settings, Problem Report, Confirmation Dialog, and More menu overlays.
 
+use crate::areas::dialogs::{DialogsAction, MacUiAction};
 use crate::areas::dialogs_view;
 use crate::components::{BtnKind, DivWhenExt, clickable_btn, setting_row, text_field_box, toggle_switch};
 use crate::model::{AppModel, DialogVm, PaletteVm, SettingsVm, UiAction};
@@ -583,6 +584,22 @@ pub fn render_more_menu(
 
     let mut menu = popover(p);
 
+    // Shut Down, Restart and the forced two, where the host offers them; Delete below a line.
+    for (n, entry) in m.power_menu.iter().enumerate() {
+        let emit = emit_clone();
+        let action = UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power(m.key().to_owned(), entry.ask)));
+        menu = menu.child(clickable_btn(
+            SharedString::from(format!("more-power-{n}")),
+            &entry.label,
+            BtnKind::Ghost,
+            entry.enabled,
+            p,
+            move |_, w, cx| emit(action.clone(), w, cx),
+        ));
+    }
+    if !m.power_menu.is_empty() && m.can_delete {
+        menu = menu.child(div().h(px(1.0)).mx(px(4.0)).my(px(2.0)).bg(p.border));
+    }
     if m.can_delete {
         menu = menu.child(clickable_btn(
             "more-delete",
@@ -596,7 +613,7 @@ pub fn render_more_menu(
     if model.areas.dialogs.menu {
         // The host's main menu (the Linux or Mac app's), in place of the two entries below.
         return div().child(menu.children(dialogs_view::menu_entries(
-            m.can_delete,
+            m.can_delete || !m.power_menu.is_empty(),
             model.areas.dialogs.hide_run_setup,
             p,
             emit_clone,

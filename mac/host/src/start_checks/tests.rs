@@ -169,3 +169,31 @@ fn a_machine_that_gives_memory_back_is_not_held_to_what_is_free_now() {
     assert!(before["problem"].is_object());
     assert!(!before["problem"]["message"].as_str().unwrap().contains("gives back"));
 }
+
+#[test]
+fn the_typed_problem_carries_the_words_and_the_buttons_flag() {
+    let held = problem(&Check::Memory {
+        machine: "W".into(),
+        wanted_mb: 8192,
+        host_mb: 16384,
+        running: vec![Running { name: "U".into(), memory_mb: 8192 }],
+        give_back: false,
+    })
+    .unwrap();
+    assert_eq!(held.title, "Not enough memory to start W");
+    assert_eq!(held.running.as_deref(), Some("U"));
+    assert!(!held.start_anyway && held.message.contains("because U is running with 8 GB"));
+    let now = problem(&Check::MemoryNow {
+        machine: "W".into(),
+        wanted_mb: 6144,
+        available_mb: Some(4000),
+        running_mb: 0,
+        give_back: false,
+    })
+    .unwrap();
+    assert!(now.start_anyway && now.running.is_none());
+    let disk =
+        Check::Disk { machine: "W".into(), size_bytes: 1, on_disk_bytes: 1, free_bytes: 50_000_000_000 };
+    assert_eq!(problem(&disk), None);
+    assert_eq!(problem(&Check::Advice { new_mb: 8192, running_mb: 8192, host_mb: 16384 }), None);
+}

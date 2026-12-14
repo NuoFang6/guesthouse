@@ -2,10 +2,11 @@
 //! Hardware (CPU/RAM/Sound/USB) & Advanced (Guest Tools/Security/Startup/Machine) view models.
 
 use guesthouse_ui::areas::devices::{
-    ButtonVm, CardVm, DevicesAction, DevicesArea, DevicesRow, DevicesStepper, DevicesSwitch, NoteVm,
-    QuestionVm, StepperVm, SwitchVm,
+    ButtonVm, CardVm, DevicesAction, DevicesArea, DevicesField, DevicesRow, DevicesStepper, DevicesSwitch,
+    FieldVm, NoteVm, QuestionVm, StepperVm, SwitchVm,
 };
 
+use crate::actions::work;
 use crate::app::{App, MachineEntry};
 
 pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
@@ -13,6 +14,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
     let off = !entry.is_busy();
     let running = entry.is_running();
     let st = &app.areas.devices;
+    let working = work::of(app, &m.id);
     area.explained = st.explained.clone();
 
     let (host_cores, host_mem_mb) = host_limits(app);
@@ -87,14 +89,18 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
                 } else {
                     DevicesAction::AttachUsb(dev.id.clone())
                 },
-                enabled: running,
+                enabled: running && working.is_none(),
                 destructive: false,
             }],
         }));
     }
     area.usb = Some(CardVm {
         title: "USB Devices".into(),
-        note: if running {
+        note: if let Some(kind) = working
+            .filter(|k| matches!(k, work::Kind::LookAtUsb | work::Kind::AttachUsb | work::Kind::DetachUsb))
+        {
+            kind.doing().into()
+        } else if running {
             "Attach or detach USB devices live.".into()
         } else {
             "Start the machine to hot-plug USB devices.".into()
@@ -181,6 +187,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
     }
 
     let mut machine_rows = vec![
+        name_row(st, entry),
         DevicesRow::Note(NoteVm {
             id: "tech-details".into(),
             title: "Machine Folder".into(),
@@ -203,7 +210,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
             buttons: vec![ButtonVm {
                 label: "Start Over…".into(),
                 action: DevicesAction::StartOver,
-                enabled: off && entry.install.is_some(),
+                enabled: off && working.is_none() && entry.install.is_some(),
                 destructive: true,
             }],
         }),
@@ -216,7 +223,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
             buttons: vec![ButtonVm {
                 label: "Delete to Trash…".into(),
                 action: DevicesAction::Remove,
-                enabled: off,
+                enabled: off && working.is_none(),
                 destructive: true,
             }],
         }),
@@ -266,6 +273,31 @@ fn linux_start_switches(entry: &MachineEntry) -> [DevicesRow; 2] {
             can_edit,
         ),
     ]
+}
+
+/// The Name row: the name typed for this machine, else its own, and Rename while they differ.
+fn name_row(st: &crate::actions::devices::DevicesState, entry: &MachineEntry) -> DevicesRow {
+    let m = &entry.machine;
+    let typed = st.rename.as_ref().filter(|(of, _)| *of == m.id).map(|(_, typed)| typed.clone());
+    let changed = typed.as_ref().is_some_and(|typed| typed.trim() != m.name);
+    DevicesRow::Field(FieldVm {
+        field: DevicesField::Name,
+        title: "Name".into(),
+        subtitle: "As the library, the menu bar and the screen's window show it".into(),
+        info: "Only the name changes. The machine keeps its folder and its ID, so its disk, snapshots \
+               and settings stay as they are. A window already open shows the new name when it opens \
+               again."
+            .into(),
+        value: typed.unwrap_or_else(|| m.name.clone()),
+        placeholder: m.name.clone(),
+        button: ButtonVm {
+            label: "Rename".into(),
+            action: DevicesAction::Rename,
+            enabled: changed && !entry.is_installing(),
+            destructive: false,
+        },
+        error: st.rename_error.as_ref().filter(|(of, _)| *of == m.id).map(|(_, error)| error.clone()),
+    })
 }
 
 fn switch_row(

@@ -2,6 +2,7 @@
 //! Command-line argument parser for `guesthouse-vm`.
 
 use crate::cli::Problem;
+use crate::extra_disks::DiskController;
 use crate::network::Protocol;
 
 /// Parsed `guesthouse-vm` subcommand and options.
@@ -63,6 +64,7 @@ pub enum ForwardAction {
 #[derive(Debug, PartialEq, Eq)]
 pub enum DiskAction {
     List,
+    Controller { index: usize, controller: DiskController },
     Add { size_gb: u64, folder: Option<String>, label: Option<String> },
     Attach { path: String, read_only: bool, label: Option<String> },
     Grow { size_gb: u64 },
@@ -376,10 +378,20 @@ fn parse_disk(rest: &[String]) -> Result<Command, Problem> {
             ensure_consumed(args, 1)?;
             DiskAction::Grow { size_gb }
         }
-        "remove" => {
+        "remove" | "controller" => {
             let pos = parse_u64(need(args, 0, "extra disk number (1-based)")?, "disk number")?;
             if pos == 0 {
                 return Err(usage_err("Extra disk numbers start at 1 (see `disk MACHINE list`)."));
+            }
+            if sub == "controller" {
+                let name = need(args, 1, "controller")?;
+                ensure_consumed(args, 2)?;
+                let controller = serde_json::from_value(name.into())
+                    .map_err(|_| usage_err("Expected nvme, virtio-blk or virtio-blk-iothread."))?;
+                return Ok(Command::Disk {
+                    machine,
+                    action: DiskAction::Controller { index: (pos - 1) as usize, controller },
+                });
             }
             let mut delete_file = false;
             for flag in &args[1..] {

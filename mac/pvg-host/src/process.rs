@@ -8,6 +8,7 @@ use crate::picture::{self, ModeText};
 use crate::wire::Answer;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
+#[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -94,20 +95,9 @@ pub(crate) fn send(to_qemu: &Mutex<UnixStream>, answer: Answer) -> io::Result<()
     stream.write_all(&answer.write())
 }
 
-/// Binds a socket in the place of any file there, one only this process's user may connect to,
-/// whatever the folder's mode: QEMU's and the control socket both. A socket
-/// takes its mode from the umask at the bind, so the mask is narrowed for the bind and the mode
-/// set after: the socket is never open to others. The mask is the process's; a file another
-/// thread makes meanwhile is made private too, never more open.
+/// A socket only this process's user may connect to: QEMU's and the control socket both.
 pub(crate) fn bind_private(path: &Path) -> io::Result<UnixListener> {
-    let _ = fs::remove_file(path);
-    // SAFETY: umask only swaps the process's mask, and the old one is put back.
-    let before = unsafe { libc::umask(0o077) };
-    let bound = UnixListener::bind(path);
-    unsafe { libc::umask(before) };
-    let listener = bound?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    guesthouse_helper_mac::socket::bind_private(path)
 }
 
 /// Writes a picture to a PPM file, whole or not at all.

@@ -43,6 +43,7 @@ typedef struct {
     void (*on_resources_visible)(void *ctx, bool visible);
     void (*on_toggle_stats)(void *ctx);
     void (*on_start_machine)(void *ctx);
+    void (*on_continue_machine)(void *ctx);
     void (*on_report_problem)(void *ctx);
     void (*on_open_preferences)(void *ctx);
     void (*on_capture_device)(void *ctx, bool camera);

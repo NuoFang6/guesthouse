@@ -35,3 +35,17 @@ What a guest can do:
 A Linux guest:
 
 - **Trust a Linux guest like you trust yourself.** A Linux guest gets the GPU the way a program of yours does. It can do what your user can do to the card, it sees whole-card sensor and memory readings, and it can slow or crash your GPU session, which takes your desktop with it. It only gets calls on the list, it can only name its own GPU clients, and QEMU is in the same jail as a Windows guest's, plus the chosen card's device files, as that's how the GPU gets to the guest. As far as I could test, it can't reach QEMU's memory or anyone else's GPU work. A bug in this device only gets a guest QEMU's jail, but a bug in NVIDIA's driver is a bug in your kernel. Treat a guest as being as trusted as you, and don't run one you don't trust.
+
+## On a Mac
+
+The Mac app has none of the jails above. What's in place:
+
+- **Two of the Mac's helpers are in a sandbox.** Each puts itself in a sandbox profile of its own once it has opened what it needs, and can't leave it again. The keeper, which holds QEMU's connection and the guest's memory so that another graphics process can take over after a crash, can open no file, reach no network and no service of the system's, and start no program: all it may do is remove its own socket. The video decoder of a Windows machine, `guesthouse-vdec`, reads nothing in your home folder, writes no file, reaches no network but the one socket QEMU gives it, and starts no program. It can still read the rest of the disk and look up any of the system's services, since VideoToolbox's hardware decode runs in one of them.
+- **The sandbox is a private interface of macOS.** The helpers enter it through `sandbox_init_with_parameters`, which macOS has but doesn't publish; there is no public way to do this. If the call is missing, or macOS refuses the profile, the keeper or the decoder says why in its log and runs on without a sandbox. `GUESTHOUSE_JAIL=off` keeps them out of it on purpose.
+- **The rest have your whole account.** QEMU, with the hypervisor entitlement, the graphics process, the shared folder's WebDAV server `guesthouse-share` and `rmhost` run with no sandbox. A build signed with a Developer ID runs only the copies inside its own bundle.
+
+What a guest can do on a Mac:
+
+- **Have your account, through most helpers.** A bug in QEMU, the graphics process, `guesthouse-share` or `rmhost` that hands a guest one of them hands it what your user can do: your files, the network, your other programs. The graphics process also has all of the guest's memory and the Mac's GPU, and `libkosm_host.dylib`, which reads the guest's work in it, doesn't keep everything apart yet: section 14 of Kosmodrom's `PROTOCOL.md` in Mesa lists what. `rmhost` listens on your network and has a QEMU monitor of its own.
+- **Have less, through the decoder.** A Windows guest that takes `guesthouse-vdec` over gets its socket to QEMU, VideoToolbox, the system's services and whatever else the profile doesn't take away, but not your home folder, a file to write, the network or a program to start. A bug in one of the services it can still reach would be a way further.
+- **Reach the keeper only through the graphics process.** The keeper reads nothing on QEMU's connection; it hears only from the graphics process, and has nothing that process doesn't already have.

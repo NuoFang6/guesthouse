@@ -105,6 +105,7 @@ fn network_vm(state: &NetworkState, entry: &Entry, facts: Option<&facts::Facts>,
         }
     });
     NetworkVm {
+        large_mtu: None,
         modes: Mode::ALL.iter().map(|mode| mode.name().to_owned()).collect(),
         mode: Mode::ALL.iter().position(|mode| *mode == machine.network_mode).unwrap_or(0),
         mode_short: short,

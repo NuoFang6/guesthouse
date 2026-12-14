@@ -14,6 +14,10 @@
 //! they come ([`Feed`]). It reads nothing from QEMU's connection itself; twice a second it looks
 //! whether QEMU has closed it, and then ends.
 //!
+//! Its order at the start matters: it takes QEMU's connection from the feed first, then binds its
+//! socket, then enters its sandbox ([`crate::jail`]), and takes the rest of the greeting inside
+//! it. A process that comes for its place before the greeting is whole waits until it is.
+//!
 //! A process started with `--resume PATH` connects to the keeper's socket and is handed all of
 //! that ([`resume`]), then serves QEMU's connection where the one before it stopped, and feeds
 //! the keeper in its turn. It sends no READY: QEMU had one. What it does with the SETUP it is
@@ -22,16 +26,14 @@
 //! The words between the two are QEMU's own messages, with their files, and two of the keeper's.
 
 use crate::guest_ram::{self, Shared};
-use crate::process::bind_private;
-use crate::wire::MESSAGE_BYTES;
+use crate::link::{MESSAGE_BYTES, Message, send};
+use crate::socket::bind_private;
 use std::io;
-use std::mem;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::ptr;
 
 // QEMU's kinds that are kept (`wire` and `bypass::transport` have them).
 const HELLO: u32 = 1;
@@ -50,8 +52,6 @@ pub const EXTENSION: &str = "keep";
 /// What the keeper is called in a process list, so that it is not taken for the process it keeps for.
 const KEEPER_NAME: &str = "guesthouse-pvg-keep";
 
-type Message = [u8; MESSAGE_BYTES];
-
 fn kind(message: &Message) -> u32 {
     u32::from_le_bytes(message[0..4].try_into().expect("four bytes"))
 }
@@ -60,44 +60,6 @@ fn word(kind: u32) -> Message {
     let mut message = [0; MESSAGE_BYTES];
     message[0..4].copy_from_slice(&kind.to_le_bytes());
     message
-}
-
-/// One message, with a file if it has one.
-fn send(stream: &UnixStream, message: &Message, file: Option<BorrowedFd>) -> io::Result<()> {
-    let room = unsafe { libc::CMSG_SPACE(mem::size_of::<libc::c_int>() as u32) } as usize;
-    let mut control = [0u64; 8];
-    let mut part = libc::iovec { iov_base: message.as_ptr().cast_mut().cast(), iov_len: MESSAGE_BYTES };
-    // SAFETY: a zeroed header is one with no parts, which the lines below fill.
-    let mut header: libc::msghdr = unsafe { mem::zeroed() };
-    header.msg_iov = &raw mut part;
-    header.msg_iovlen = 1;
-    if let Some(file) = file {
-        header.msg_control = control.as_mut_ptr().cast();
-        header.msg_controllen = room as _;
-        // SAFETY: the control buffer has room for one header and one descriptor, as CMSG_SPACE
-        // says, and is aligned as a header wants.
-        unsafe {
-            let entry = libc::CMSG_FIRSTHDR(&raw const header);
-            (*entry).cmsg_level = libc::SOL_SOCKET;
-            (*entry).cmsg_type = libc::SCM_RIGHTS;
-            (*entry).cmsg_len = libc::CMSG_LEN(mem::size_of::<libc::c_int>() as u32) as _;
-            ptr::write_unaligned(libc::CMSG_DATA(entry).cast::<libc::c_int>(), file.as_raw_fd());
-        }
-    }
-    loop {
-        // SAFETY: the header names one part of MESSAGE_BYTES bytes and the control buffer above.
-        let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &raw const header, 0) };
-        if sent == MESSAGE_BYTES as isize {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        if sent >= 0 {
-            return Err(io::Error::other("a message to the keeper went out in part"));
-        }
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
 }
 
 /// The serving process's line to the keeper. Without a keeper it is nothing, and the process
@@ -233,14 +195,29 @@ fn keep(kept: &mut Vec<(Message, Option<OwnedFd>)>, message: Message, file: Opti
 /// The keeper: runs until QEMU closes the connection it holds. Its standard input is the line
 /// from the process that started it.
 pub fn run(path: &Path) -> io::Result<()> {
-    let listener = bind_private(path)?;
     // SAFETY: the process was started with a socket as its standard input, which nothing else
     // here uses.
-    let mut feed = Some(UnixStream::from(unsafe { OwnedFd::from_raw_fd(0) }));
-    let mut kept: Vec<(Message, Option<OwnedFd>)> = Vec::new();
+    let mut feed = UnixStream::from(unsafe { OwnedFd::from_raw_fd(0) });
+    // Hold QEMU's connection before the socket says a replacement can come: macOS shuts a unix
+    // socket for reading when it is still queued on the feed and its sender, the only other
+    // holder, dies.
+    let first = guest_ram::receive(&mut feed);
+    let listener = bind_private(path)?;
+    let path = crate::jail::keeper(path);
+    let Ok((message, file)) = first else {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    };
+    let mut kept = Vec::new();
+    keep(&mut kept, message, file);
+    let mut feed = Some(feed);
+    // A replacement may already be waiting when the sandbox goes on. Let the greeting
+    // queued on the feed reach its doorbell (or EOF) before handing it over.
+    let mut greeting = true;
     loop {
+        let accept = if greeting && feed.is_some() { -1 } else { listener.as_raw_fd() };
         let mut waiting = [
-            libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: accept, events: libc::POLLIN, revents: 0 },
             libc::pollfd {
                 fd: feed.as_ref().map_or(-1, AsRawFd::as_raw_fd),
                 events: libc::POLLIN,
@@ -253,7 +230,12 @@ pub fn run(path: &Path) -> io::Result<()> {
             && let Some(stream) = &mut feed
         {
             match guest_ram::receive(stream) {
-                Ok((message, file)) => keep(&mut kept, message, file),
+                Ok((message, file)) => {
+                    if kind(&message) == DOORBELL {
+                        greeting = false;
+                    }
+                    keep(&mut kept, message, file);
+                }
                 // The serving process has ended. The next one connects.
                 Err(_) => feed = None,
             }

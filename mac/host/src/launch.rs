@@ -20,6 +20,7 @@
 //! Keys older versions wrote to `machine.json` for a choice of graphics device (`graphics`,
 //! `graphics_device`, `default_graphics_device`, `guest_graphics`, `option_rom`) are ignored.
 
+use crate::extra_disks::DiskController;
 use guesthouse_basics::text::qemu_value;
 use std::path::{Path, PathBuf};
 
@@ -45,6 +46,10 @@ pub const SCALE_FILE: &str = "opt/com.ruxn.guesthouse/scale";
 /// The firmware file a Linux guest reads its keyboard's layout from, as XKB names it: the layout,
 /// and the variant after a space (`de`, `ch fr`). Only when the Mac's is known.
 pub const KEYBOARD_FILE: &str = "opt/com.ruxn.guesthouse/keyboard";
+/// QEMU's own pid file in the run folder (`-pidfile`). QEMU removes it on its way out, so one left
+/// behind by a QEMU that is gone tells it never got there: it crashed or was killed. That is how
+/// an agent that found the machine running tells such an end from a guest powering off.
+pub const QEMU_PID_FILE: &str = "qemu.pid";
 
 /// The clipboard's port: a serial port of virtio's with this name, which the Mac has as a socket
 /// in the run folder (`clipboard`). A Linux guest has it as `/dev/virtio-ports/NAME`, a Windows
@@ -58,6 +63,8 @@ pub const VDEC_PORT: &str = "com.ruxn.guesthouse.vdec";
 pub const SHARE_FILE: &str = "opt/com.ruxn.guesthouse/share";
 /// Mount tag used for `virtio-9p-pci` in Linux guests.
 pub const SHARE_MOUNT_TAG: &str = "guesthouse-share";
+/// Relative to the machine's private run folder, the working directory of QEMU and the server.
+pub const WEBDAV_SOCKET: &str = "share.sock";
 
 /// The firmware file a Linux guest learns from that its processors run in x86's memory ordering:
 /// `1`, there only when they do. Only then may the guest turn off the ordering FEX makes for x86
@@ -154,8 +161,8 @@ pub struct InstallerBoot {
 /// How a host folder is exposed to the guest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShareWay {
-    /// Windows guest: WebDAV over QEMU user-mode `guestfwd=tcp:10.0.2.4:80-cmd:...`.
-    WebDav { program: PathBuf, key: String },
+    /// With a capable QEMU and helper, forward every stream to one server in the run folder.
+    WebDav { program: PathBuf, key: String, socket: bool },
     /// Linux guest: QEMU `virtio-9p-pci` + `-fsdev local`.
     Virtio9p { mount_tag: String },
 }
@@ -168,11 +175,43 @@ pub struct SharedFolder {
     pub way: ShareWay,
 }
 
-/// An extra NVMe disk image attached to a VM launch.
+/// An extra raw disk image attached to a VM launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtraDiskLaunch {
     pub path: PathBuf,
     pub read_only: bool,
+    pub controller: DiskController,
+}
+
+/// What a guest flush asks of the Mac for each writable disk image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskFlush {
+    /// Ask the drive to empty its write cache too (QEMU patch 0022).
+    Full,
+    /// QEMU's usual host sync. Keep existing machines on the same path.
+    #[default]
+    Fsync,
+    /// Ignore guest flushes. A crash can corrupt the image.
+    None,
+}
+
+impl DiskFlush {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Fsync => "fsync",
+            Self::None => "none",
+        }
+    }
+
+    fn drive_option(self) -> &'static str {
+        match self {
+            Self::Full => ",file.full-fsync=on",
+            Self::Fsync => "",
+            Self::None => ",cache.no-flush=on",
+        }
+    }
 }
 
 /// Everything the command line is made of.
@@ -198,6 +237,8 @@ pub struct Launch {
     /// `machine.json`'s `tso`; the agent turns it off again when its QEMU does not know the option.
     /// Not passed to other guests.
     pub tso: bool,
+    /// The agent checks that QEMU knows the user network MTU before enabling it.
+    pub large_mtu: bool,
     /// Whether a Linux machine gets the balloon (`BALLOON_DEVICE`) that gives the memory its guest
     /// has free back to the Mac, from `machine.json`'s `memory_give_back`. Not passed to other
     /// guests.
@@ -207,11 +248,14 @@ pub struct Launch {
     pub cores: u32,
     pub memory_mb: u64,
     pub disk: PathBuf,
+    pub disk_flush: DiskFlush,
     pub firmware_code: PathBuf,
     pub firmware_vars: PathBuf,
     pub stick: Option<PathBuf>,
     /// An installer disc to boot from, while a machine is being installed.
     pub installer: Option<PathBuf>,
+    /// The user's removable CD. Never a setup disc and never first in the boot order.
+    pub disc: Option<PathBuf>,
     /// The answers the installer reads, on a disc of their own.
     pub answer_disc: Option<PathBuf>,
     /// The installer's kernel, when the installer disc is not to be booted by its own menu.
@@ -239,7 +283,7 @@ pub struct Launch {
     pub host_control: PathBuf,
     /// Shared folder exposed to the guest for this run, if configured.
     pub shared_folder: Option<SharedFolder>,
-    /// Extra virtual NVMe disks attached after the main system disk.
+    /// Extra virtual disks attached after the main system disk.
     pub extra_disks: Vec<ExtraDiskLaunch>,
     /// Networking mode, port forwards, and optional custom MAC.
     pub network: crate::network::NetworkSettings,
@@ -278,7 +322,7 @@ impl Launch {
             if !share.path.is_dir() {
                 return Some(format!("the shared folder {} is not there", share.path.display()));
             }
-            if let ShareWay::WebDav { program, key } = &share.way {
+            if let ShareWay::WebDav { program, key, .. } = &share.way {
                 if self.network.mode != crate::network::NetworkMode::Nat {
                     return Some("Windows shared folders require NAT networking.".into());
                 }
@@ -314,7 +358,18 @@ impl Launch {
                 return Some(format!("the {what} {} is not there", file.display()));
             }
         }
+        if let Some(path) = &self.disc
+            && !path.is_file()
+        {
+            return Some(format!(
+                "ISO not found: {}. Eject it in Storage or choose another.",
+                path.display()
+            ));
+        }
         for (idx, disk) in self.extra_disks.iter().enumerate() {
+            if self.kind != LINUX && disk.controller != DiskController::Nvme {
+                return Some(format!("Extra disk {} requires a Linux guest for VirtIO block.", idx + 1));
+            }
             if !disk.path.is_file() {
                 return Some(format!("extra disk {} is not there: {}", idx + 1, disk.path.display()));
             }
@@ -348,6 +403,7 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     add(&["-qmp", &format!("unix:{},server,nowait", value(&launch.control_socket))]);
     // QEMU takes all after `file:` as the path, commas too.
     add(&["-serial", &format!("file:{}", path(&launch.run_dir.join("serial.log")))]);
+    add(&["-pidfile", &path(&launch.run_dir.join(QEMU_PID_FILE))]);
     // Networking: user-mode NAT with host loopback disabled by default, vmnet bridged, or disabled.
     let linux = launch.kind == LINUX;
     let mut nic_device = NETWORK_DEVICE.to_string();
@@ -358,16 +414,25 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         crate::network::NetworkMode::None => add(&["-nic", "none"]),
         crate::network::NetworkMode::Nat => {
             let mut net = NETWORK.to_string();
+            if linux && launch.large_mtu {
+                // Slirp terminates TCP on the Mac. Only the guest link uses this MTU.
+                const MTU: u16 = 32768;
+                net += &format!(",mtu={MTU}");
+                nic_device += &format!(",host_mtu={MTU}");
+            }
             for fwd in &launch.network.forwards {
                 net += &format!(",hostfwd={}:127.0.0.1:{}-:{}", fwd.protocol.name(), fwd.host, fwd.guest);
             }
-            if let Some(SharedFolder { way: ShareWay::WebDav { program, .. }, .. }) = &launch.shared_folder {
-                let quoted = guesthouse_basics::text::shell_quote(&program.to_string_lossy());
-                net += &format!(
-                    ",guestfwd=tcp:{}:80-cmd:{}",
-                    guesthouse_share_core::SHARE_ADDRESS,
-                    qemu_value(&quoted)
-                );
+            if let Some(SharedFolder { way: ShareWay::WebDav { program, socket, .. }, .. }) =
+                &launch.shared_folder
+            {
+                let target = if *socket {
+                    format!("unix-connect:{WEBDAV_SOCKET}")
+                } else {
+                    let quoted = guesthouse_basics::text::shell_quote(&program.to_string_lossy());
+                    format!("cmd:{}", qemu_value(&quoted))
+                };
+                net += &format!(",guestfwd=tcp:{}:80-{target}", guesthouse_share_core::SHARE_ADDRESS);
             }
             add(&["-netdev", &net, "-device", &nic_device]);
         }
@@ -399,7 +464,8 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     let (backend, id) = if launch.sound { (SOUND_BACKEND, "sound") } else { ("none", "silent") };
     add(&["-audiodev", &format!("{backend},id={id}")]);
     add(&["-device", SOUND_CARD, "-device", &format!("{SOUND_OUTPUT},audiodev={id}")]);
-    add(&["-drive", &format!("if=none,id=hd,format=raw,file={},discard=unmap", value(&launch.disk))]);
+    let flush = launch.disk_flush.drive_option();
+    add(&["-drive", &format!("if=none,id=hd,format=raw,file={},discard=unmap{flush}", value(&launch.disk))]);
     add(&["-device", "nvme,drive=hd,serial=win0,bootindex=1"]);
     // No ramfb: the firmware and the guest draw into Kosmodrom's device's own framebuffer.
     // The installer boots first, as run.sh's WIN_ISO does; the answers are a second disc.
@@ -409,6 +475,16 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
             &format!("if=none,id=cd,format=raw,media=cdrom,readonly=on,file={}", value(installer)),
         ]);
         add(&["-device", "usb-storage,drive=cd,bootindex=0"]);
+    }
+    if let Some(disc) = &launch.disc {
+        add(&[
+            "-drive",
+            &format!("if=none,id=iso,format=raw,media=cdrom,readonly=on,file={}", value(disc)),
+            "-device",
+            "usb-bot,id=disc-usb,bus=xhci.0",
+            "-device",
+            "scsi-cd,id=disc,bus=disc-usb.0,lun=0,drive=iso",
+        ]);
     }
     // The firmware starts a kernel it is handed before it looks at any disk.
     if let Some(boot) = &launch.installer_boot {
@@ -429,7 +505,7 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         }
     }
     if let Some(stick) = &launch.stick {
-        add(&["-drive", &format!("if=none,id=stick,format=raw,file={}", value(stick))]);
+        add(&["-drive", &format!("if=none,id=stick,format=raw,file={}{flush}", value(stick))]);
         add(&["-device", "usb-storage,drive=stick,removable=on"]);
     }
     add(&["-qmp", &format!("unix:{},server,nowait", value(&launch.input_socket))]);
@@ -463,14 +539,30 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         add(&["-fsdev", &fsdev]);
         add(&["-device", &format!("virtio-9p-pci,fsdev=share,mount_tag={}", qemu_value(mount_tag))]);
     }
+    // Share a single non-polling IOThread among the disks that explicitly request it.
+    if linux && launch.extra_disks.iter().any(|d| d.controller == DiskController::VirtioBlkIoThread) {
+        add(&["-object", "iothread,id=extra-io,poll-max-ns=0"]);
+    }
     for (idx, disk) in launch.extra_disks.iter().enumerate() {
         let drive_id = format!("extra{}", idx + 1);
         let mut drive = format!("if=none,id={drive_id},format=raw,file={},discard=unmap", value(&disk.path));
         if disk.read_only {
             drive += ",readonly=on";
+        } else {
+            drive += flush;
         }
         add(&["-drive", &drive]);
-        add(&["-device", &format!("nvme,drive={drive_id},serial={drive_id}")]);
+        let device = if linux && disk.controller != DiskController::Nvme {
+            let queues = launch.cores.clamp(1, 4);
+            let thread =
+                if disk.controller == DiskController::VirtioBlkIoThread { ",iothread=extra-io" } else { "" };
+            format!(
+                "virtio-blk-pci,id={drive_id}-blk,drive={drive_id},serial={drive_id},num-queues={queues}{thread}"
+            )
+        } else {
+            format!("nvme,drive={drive_id},serial={drive_id}")
+        };
+        add(&["-device", &device]);
     }
     if let Some(tpm_socket) = &launch.tpm_socket {
         let sock = value(tpm_socket);
@@ -507,20 +599,25 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     args
 }
 
-/// Environment variables passed to the QEMU process for its `guestfwd` share helper.
+/// Only legacy command forwarding requires handing the folder and key to QEMU.
 pub fn qemu_env(launch: &Launch) -> Vec<(&'static str, String)> {
-    let Some(SharedFolder { path, read_only, way: ShareWay::WebDav { key, .. } }) = &launch.shared_folder
-    else {
-        return Vec::new();
-    };
-    let access = if *read_only {
+    match &launch.shared_folder {
+        Some(share @ SharedFolder { way: ShareWay::WebDav { socket: false, key, .. }, .. }) => {
+            share_env(share, key)
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn share_env(share: &SharedFolder, key: &str) -> Vec<(&'static str, String)> {
+    let access = if share.read_only {
         guesthouse_share_core::Access::ReadOnly
     } else {
         guesthouse_share_core::Access::ReadWrite
     };
     vec![
-        ("SHARE", path.display().to_string()),
-        ("SHARE_KEY", key.clone()),
+        ("SHARE", share.path.display().to_string()),
+        ("SHARE_KEY", key.to_owned()),
         ("SHARE_ACCESS", access.word().to_string()),
     ]
 }

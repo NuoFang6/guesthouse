@@ -41,6 +41,8 @@ if arguments.contains("--print-state") {
     exit(0)
 }
 
+SystemPower.listen(agent)
+
 if arguments.contains("--xpc") {
     serveXPC(agent: agent)
 }

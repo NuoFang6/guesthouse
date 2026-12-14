@@ -25,7 +25,8 @@ const FILES_TO_WIPE: [&str; 8] = [
 
 const DIRS_TO_WIPE: [&str; 3] = ["installer-boot", "snapshots", "answers"];
 
-const TRANSIENT_KEYS: [&str; 7] = [
+const TRANSIENT_KEYS: [&str; 8] = [
+    "disc",
     "installer",
     "answer_disc",
     "installer_kernel",

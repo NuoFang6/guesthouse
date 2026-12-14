@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Manages the per-VM `guesthouse-vdec` VideoToolbox decode helper for Windows guests.
+//! Manages the per-VM `guesthouse-vdec` VideoToolbox decode helper for Windows guests, a helper
+//! record (`helper`). It connects to QEMU's socket by itself and tries again while it waits, so
+//! when it ends while its machine runs another takes its place, at most `RESTARTS_MOST` in
+//! `RESTART_WINDOW`. Past that video decode is off until the machine starts again; the machine
+//! runs on either way.
 
-use super::{Agent, lock};
+use super::helper::{Ends, Failed, Grace, Helper, Tracked};
+use super::{Agent, Slot};
 use crate::launch::{self, Launch};
-use crate::process::{self, Pid};
 use crate::tools::{self, Places, Tool};
-use std::fs::{self, File};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
+use std::sync::Arc;
+use std::time::Duration;
 
 pub(super) const VDEC_PID_FILE: &str = "vdec.pid";
 pub(super) const VDEC_LOG_FILE: &str = "vdec.out";
 pub(super) const VDEC_SOCKET_FILE: &str = "vdec.sock";
+/// A decoder that keeps ending is not started for ever: as many as the graphics process gets.
+const RESTARTS_MOST: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
 
 pub(super) fn should_spawn(kind: &str) -> bool {
     kind == launch::WINDOWS
@@ -28,100 +33,66 @@ fn resolve_vdec(configured: Option<&Path>, signed: bool) -> Option<PathBuf> {
         .map(|found| found.path)
 }
 
+fn tracked(slot: &mut Slot) -> &mut Tracked {
+    &mut slot.vdec
+}
+
 impl Agent {
+    /// The decoder of machine `id` with run folder `run_dir`.
+    fn decoder(&self, id: &str, run_dir: &Path) -> Helper {
+        let (configured, signed) = (self.shared.config.vdec.clone(), self.shared.config.signed);
+        Helper {
+            name: "guesthouse-vdec",
+            machine: id.to_owned(),
+            run_dir: run_dir.to_path_buf(),
+            program: Arc::new(move || resolve_vdec(configured.as_deref(), signed)),
+            args: vec!["--socket".into(), run_dir.join(VDEC_SOCKET_FILE).into()],
+            log: VDEC_LOG_FILE,
+            pid_file: VDEC_PID_FILE,
+            // QEMU listens; the decoder connects.
+            socket: None,
+            leaves: vec![run_dir.join(VDEC_SOCKET_FILE)],
+            in_run_dir: true,
+            own_group: true,
+            grace: Grace::TERM,
+            ends: Ends::Replaced { most: RESTARTS_MOST, window: RESTART_WINDOW },
+            slot: Some(tracked),
+        }
+    }
+
     /// Starts `guesthouse-vdec` for Windows machines when the helper binary is available.
     pub(super) fn start_vdec(&self, id: &str, launch: &Launch) {
         if !should_spawn(&launch.kind) {
             return;
         }
-        self.stop_vdec(id, &launch.run_dir);
-        let Some(vdec) = resolve_vdec(self.shared.config.vdec.as_deref(), self.shared.config.signed) else {
-            eprintln!("guesthouse-agent: {id}: guesthouse-vdec not found; skipping video decode helper");
-            return;
-        };
-
-        let run_dir = &launch.run_dir;
-        let log_path = run_dir.join(VDEC_LOG_FILE);
-        let pid_file = run_dir.join(VDEC_PID_FILE);
-        let socket_path = run_dir.join(VDEC_SOCKET_FILE);
-        let log = match File::create(&log_path) {
-            Ok(file) => file,
-            Err(error) => {
-                eprintln!("guesthouse-agent: {id}: cannot write {}: {error}", log_path.display());
-                return;
+        match self.start_helper(&self.decoder(id, &launch.run_dir)) {
+            Ok(_) | Err(Failed::Ended(..) | Failed::NoSocket) => {}
+            Err(Failed::NotFound) => {
+                eprintln!("guesthouse-agent: {id}: guesthouse-vdec not found; skipping video decode helper");
             }
-        };
-        let Ok(err_log) = log.try_clone() else {
-            return;
-        };
-
-        let mut command = Command::new(&vdec);
-        command
-            .arg("--socket")
-            .arg(&socket_path)
-            .current_dir(run_dir)
-            .stdin(Stdio::null())
-            .stdout(log)
-            .stderr(err_log)
-            .process_group(0);
-
-        match command.spawn() {
-            Ok(mut child) => {
-                let pid = process::identify(child.id() as i32)
-                    .unwrap_or(Pid { pid: child.id() as i32, started: "0.000000".into() });
-                let _ = process::write_file(&pid_file, &pid);
-                if let Some(slot) = lock(&self.shared.slots).get_mut(id) {
-                    slot.vdec = Some(pid);
-                }
-                thread::spawn(move || {
-                    let _ = child.wait();
-                });
+            Err(Failed::Log(path, error)) => {
+                eprintln!("guesthouse-agent: {id}: cannot write {}: {error}", path.display());
             }
-            Err(error) => {
-                eprintln!("guesthouse-agent: {id}: cannot start {}: {error}", vdec.display());
+            Err(Failed::Spawn(path, error)) => {
+                eprintln!("guesthouse-agent: {id}: cannot start {}: {error}", path.display());
             }
         }
     }
 
     /// Stops any `guesthouse-vdec` helper tracked for `id` or recorded in `run_dir`.
     pub(super) fn stop_vdec(&self, id: &str, run_dir: &Path) {
-        let slot_pid = lock(&self.shared.slots).get_mut(id).and_then(|slot| slot.vdec.take());
-        let pid_file = run_dir.join(VDEC_PID_FILE);
-        let file_pid = process::read_file(&pid_file);
-        for pid in slot_pid.into_iter().chain(file_pid) {
-            if process::is_running(&pid) {
-                let _ = process::terminate(&pid);
-            }
-        }
-        let _ = fs::remove_file(&pid_file);
-        let _ = fs::remove_file(run_dir.join(VDEC_SOCKET_FILE));
+        self.stop_helper(&self.decoder(id, run_dir));
     }
 
-    /// Re-attaches to a `guesthouse-vdec` helper of a running machine after an agent restart.
+    /// Re-attaches to a `guesthouse-vdec` helper of a running machine after an agent restart,
+    /// and watches it as one the agent started.
     pub(super) fn adopt_vdec(&self, id: &str, run_dir: &Path) {
-        let pid_file = run_dir.join(VDEC_PID_FILE);
-        let Some(pid) = process::read_file(&pid_file) else {
-            return;
-        };
-        if !process::is_running(&pid) {
-            let _ = fs::remove_file(&pid_file);
-            return;
-        }
-        if let Some(slot) = lock(&self.shared.slots).get_mut(id) {
-            slot.vdec = Some(pid);
-        }
+        self.adopt_helper(&self.decoder(id, run_dir));
     }
 
     /// Cleans up a `guesthouse-vdec` process left behind without its QEMU.
     pub(super) fn end_leftover_vdec(&self, id: &str, run_dir: &Path) {
-        let pid_file = run_dir.join(VDEC_PID_FILE);
-        if let Some(pid) = process::read_file(&pid_file)
-            && process::is_running(&pid)
-        {
-            eprintln!("guesthouse-agent: {id}: ending a guesthouse-vdec left without its QEMU");
-            let _ = process::terminate(&pid);
-        }
-        let _ = fs::remove_file(&pid_file);
+        self.end_leftover_helper(&self.decoder(id, run_dir));
     }
 }
 

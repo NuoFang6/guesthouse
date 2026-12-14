@@ -62,6 +62,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
     });
 
     area.network = Some(NetworkVm {
+        large_mtu: crate::actions::network::large_mtu(app, entry),
         modes,
         mode: mode_idx,
         mode_short,

@@ -131,3 +131,29 @@ fn a_start_finishes_a_going_back_a_crash_cut_short() {
     assert!(op(&agent, "shutdown").ok);
     wait_for(&agent, "off");
 }
+
+#[test]
+fn the_agent_takes_a_snapshot_of_the_machine_it_runs_and_going_back_waits_for_it_to_be_off() {
+    let support = Support::new();
+    let machines = support.machines();
+    let agent = support.agent();
+    assert!(op(&agent, "start").ok);
+    wait_for(&agent, "running");
+    let line = r#"{"v":1,"id":2,"op":"snapshot","machine":"win","name":"While running"}"#;
+    let answer: Response = serde_json::from_str(&agent.handle(line)).unwrap();
+    assert!(answer.ok, "{answer:?}");
+    let taken = answer.snapshot.unwrap();
+    // fake_qemu has no guest helper, so the guest was not asked to write its disks out.
+    let running = taken.running.unwrap();
+    assert!(!running.flushed && running.held_ms.is_some_and(|ms| ms < 1000), "{running:?}");
+    wait_for(&agent, "running");
+    let listed = snapshots::list(&machines, "win").unwrap();
+    assert_eq!((listed[0].id, listed[0].running), (taken.id, Some(running)));
+
+    fs::write(support.file("disk.img"), "written after the snapshot").unwrap();
+    assert_eq!(snapshots::go_back(&machines, "win", taken.id), Err("Shut win down first.".into()));
+    assert!(op(&agent, "shutdown").ok);
+    wait_for(&agent, "off");
+    snapshots::go_back(&machines, "win", taken.id).unwrap();
+    assert_eq!(read(&support.file("disk.img")), "clean");
+}

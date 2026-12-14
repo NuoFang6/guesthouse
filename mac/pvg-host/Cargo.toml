@@ -16,13 +16,19 @@ path = "src/lib.rs"
 name = "guesthouse-pvg-host"
 path = "src/main.rs"
 
+[dependencies]
+# The message size is part of the wire format on every host.
+guesthouse-helper-mac.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # One line a client sends, read to a limit.
 guesthouse-basics.workspace = true
-# recvmsg for the files QEMU hands over, mmap for the guest's memory in them, and poll.
+guesthouse-daemon-shell.workspace = true
+# Poll for QEMU and the control socket.
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+guesthouse-helper-mac = { workspace = true, features = ["test-memory"] }
 libc = "0.2"
 
 [lints]

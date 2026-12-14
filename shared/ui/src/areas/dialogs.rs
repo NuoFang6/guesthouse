@@ -193,6 +193,23 @@ pub enum MacUiAction {
     ShowMachinesInFinder,
     ChooseQemu,
     CopyCliPath,
+    /// One of the more menu's power entries (`MachineVm::power_menu`) for the machine of that key.
+    Power(String, PowerAsk),
+}
+
+/// How a machine is stopped or restarted from the more menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerAsk {
+    Pause,
+    Continue,
+    /// The guest is asked to power off (ACPI power button).
+    ShutDown,
+    /// The guest is asked to power off, and the machine is started again once it has.
+    Restart,
+    /// The machine is reset at once, the guest not asked.
+    ForceRestart,
+    /// The machine is ended at once, the guest not asked.
+    ForceOff,
 }
 
 /// The area's text fields, as `TextFieldId::Dialogs`.

@@ -2,8 +2,25 @@
 //! for. An area's fields are its own (`areas/`); this file hands them over.
 
 use crate::areas;
+use crate::areas::devices::{DevicesAction, DevicesField};
 use crate::model::{AppModel, UiAction};
 use crate::text_input::TextFieldId;
+
+/// A name field with the same id on another machine is a different editor.
+pub(crate) fn still_shown(before: &AppModel, after: &AppModel, field: TextFieldId) -> bool {
+    if let TextFieldId::Devices(DevicesField::Name) = field {
+        return before
+            .current_machine()
+            .zip(after.current_machine())
+            .is_some_and(|(a, b)| a.key() == b.key());
+    }
+    areas::shows_field(after, field)
+}
+
+pub(crate) fn submitted_name(active: Option<TextFieldId>, action: &UiAction) -> bool {
+    active == Some(TextFieldId::Devices(DevicesField::Name))
+        && matches!(action, UiAction::Devices(DevicesAction::Rename))
+}
 
 pub(crate) fn read(model: &AppModel, field: TextFieldId) -> String {
     match field {
@@ -80,6 +97,37 @@ pub(crate) fn submit(field: TextFieldId) -> Option<UiAction> {
 mod tests {
     use super::*;
     use crate::model::MachineVm;
+
+    #[test]
+    fn a_name_draft_does_not_follow_the_selection_or_a_removed_machine() {
+        let name = TextFieldId::Devices(DevicesField::Name);
+        let before = AppModel {
+            machines: vec![
+                MachineVm { id: "a".into(), ..MachineVm::default() },
+                MachineVm { id: "b".into(), ..MachineVm::default() },
+            ],
+            selected_machine: Some("a".into()),
+            ..AppModel::default()
+        };
+        let mut after = before.clone();
+        after.machines[0].name = "Trimmed".into();
+        assert!(still_shown(&before, &after, name));
+        after.selected_machine = Some("b".into());
+        assert!(!still_shown(&before, &after, name));
+        after.selected_machine = Some("a".into());
+        after.machines.remove(0);
+        assert!(!still_shown(&before, &after, name));
+    }
+
+    #[test]
+    fn enter_and_the_button_both_let_the_host_replace_the_name_draft() {
+        let name = TextFieldId::Devices(DevicesField::Name);
+        let button = UiAction::Devices(DevicesAction::Rename);
+        assert!(submitted_name(Some(name), &submit(name).unwrap()));
+        assert!(submitted_name(Some(name), &button));
+        assert!(!submitted_name(Some(name), &UiAction::ToggleSidebar));
+        assert!(!submitted_name(Some(TextFieldId::SnapshotName), &button));
+    }
 
     #[test]
     fn a_field_reads_what_was_written_on_the_shown_machine() {

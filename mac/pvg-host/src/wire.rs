@@ -5,7 +5,7 @@
 //! guest memory comes with its file as ancillary data. QEMU's end is its `pvg-fwd` device, which
 //! has the same numbers.
 
-pub const MESSAGE_BYTES: usize = 32;
+pub use guesthouse_helper_mac::link::MESSAGE_BYTES;
 /// What both ends have to agree on before anything else.
 pub const PROTOCOL: u32 = 1;
 /// More ranges than any machine's RAM comes in.

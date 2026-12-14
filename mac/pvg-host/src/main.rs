@@ -13,19 +13,13 @@ fn main() -> std::process::ExitCode {
         };
         return match outcome {
             Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(why) => {
-                eprintln!("pvg-host: keeper: {why}");
-                std::process::ExitCode::FAILURE
-            }
+            Err(why) => guesthouse_daemon_shell::fail("pvg-host: keeper: ", why),
         };
     }
     let outcome = guesthouse_pvg_host::options(std::env::args().skip(1)).and_then(guesthouse_pvg_host::serve);
     match outcome {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(why) => {
-            eprintln!("pvg-host: {why}");
-            std::process::ExitCode::FAILURE
-        }
+        Err(why) => guesthouse_daemon_shell::fail("pvg-host: ", why),
     }
 }
 

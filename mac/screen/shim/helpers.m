@@ -135,7 +135,8 @@ void gh_screen_ui_set_empty(GHScreenUI *ui, bool show_empty, const char *msg, in
         v.emptyLabel.stringValue = text;
         v.emptyActionKind = action_kind;
         v.emptyActionBtn.hidden = (action_kind == 0);
-        v.emptyActionBtn.title = (action_kind == 2) ? @"Report a Problem…" : @"Start";
+        v.emptyOverlay.layer.backgroundColor = action_kind == 3 ? [NSColor colorWithWhite:0 alpha:0.83].CGColor : NULL;
+        v.emptyActionBtn.title = action_kind == 3 ? @"Continue" : (action_kind == 2 ? @"Report a Problem…" : @"Start");
         v.emptyActionBtn.enabled = action_enabled;
     });
 }

@@ -11,31 +11,39 @@
 use crate::control;
 use crate::launch::{self, Launch};
 use crate::process::{self, Pid};
-use crate::protocol::{self, MachineState, Op, Response, StateChange};
+use crate::protocol::{self, GraphicsNews, MachineState, Op, Response, StateChange};
 use crate::state::{self, Event, Refused, Status};
 use crate::store;
 use crate::tools::{Programs, requested};
 use guesthouse_remote_view_core::pairing::Event as PairEvent;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 mod clock;
+mod disc;
+mod ending;
 mod guard;
+mod helper;
 mod install;
 use install::{Sizes, Tools};
 mod pairing;
+mod pause;
+mod power;
 mod share;
 mod shared_folder;
+mod shutdown;
+mod snapshot;
 mod start_over;
 mod tpm;
 mod vdec;
+mod webdav;
 
 /// The pid file in a machine's run folder, which also tells snapshots the machine runs.
 pub const PID_FILE: &str = "machine.pid";
@@ -44,12 +52,12 @@ const LOG_FILE: &str = "qemu.log";
 const POLL: Duration = Duration::from_millis(200);
 /// How often a QEMU the agent did not start itself is looked at.
 const ADOPTED_POLL: Duration = Duration::from_millis(500);
-/// How long after `quit` QEMU has to go before it is sent SIGTERM, and then how long after.
 /// How long a guest has to react to the power button press before it is pressed once more. The
 /// first press may only have woken a guest whose display was off (measured on Windows 11 ARM:
 /// Windows woke the display and carried on, and the next press shut it down in about 4 s). A
 /// press during a shutdown already under way is ignored by Windows, so the second one does no harm.
 const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
+/// How long after `quit` QEMU has to go before it is sent SIGTERM, and then how long after.
 const QUIT_WAIT: Duration = Duration::from_secs(3);
 const TERM_WAIT: Duration = Duration::from_secs(5);
 /// A reason is one line; longer ones are cut.
@@ -64,6 +72,18 @@ pub(crate) struct StartAsk<'a> {
     pub refresh_hz: Option<u16>,
     /// The `guesthouse-share` binary for Windows shared folders.
     pub share_program: Option<&'a str>,
+}
+
+/// What a restart starts the machine with once the guest has powered off: a `Start`'s inputs,
+/// kept for that start.
+#[derive(Debug, Default, Clone)]
+struct StartAgain {
+    qemu: Option<String>,
+    rmhost: Option<String>,
+    pvg_host: Option<String>,
+    scale: Option<u32>,
+    refresh_hz: Option<u16>,
+    share_program: Option<String>,
 }
 
 /// What installing a guest needs that a request does not name.
@@ -151,22 +171,42 @@ struct Slot {
     old_helper: Option<u64>,
     /// Counts what the user asked since: a shutdown timer does nothing once a force off began.
     ticket: u64,
+    /// Continue was requested, but QEMU has not yet acknowledged it.
+    resume_pending: bool,
+    /// Serialize pause, continue and snapshots per QEMU. One silent machine must not
+    /// take the other machines' entire sleep budget.
+    run_state: Arc<Mutex<()>>,
     pid: Option<Pid>,
     /// The machine's graphics process.
     host: Option<Pid>,
     /// The VideoToolbox decode helper of a Windows machine.
-    vdec: Option<Pid>,
+    vdec: helper::Tracked,
     /// When a graphics process was started in the place of one that ended (`guard`).
     host_restarts: Vec<Instant>,
+    /// What happened to the graphics process in this run, for the app to say.
+    graphics: GraphicsNews,
+    snapshotting: bool,
+    /// Serializes disc changes for this run and remembers a refused eject.
+    disc: Arc<Mutex<bool>>,
     /// The machine's screen sharing, when there is any.
     share: share::ShareSlot,
     /// The machine's install, when it has one.
     install: install::InstallSlot,
+    /// A restart the user asked for: the machine is started again with this once it stopped.
+    again: Option<StartAgain>,
 }
 
 impl Slot {
     fn status(&self) -> Status {
         self.status.clone().unwrap_or(Status::Stopped)
+    }
+
+    /// The slot as the app is told it, with `status` as its state.
+    fn told(&self, id: &str, status: &Status) -> MachineState {
+        let mut state = MachineState::new(id, status);
+        state.snapshotting = self.snapshotting;
+        state.graphics = self.graphics.is_news().then(|| self.graphics.clone());
+        state
     }
 }
 
@@ -174,6 +214,8 @@ struct Shared {
     config: Config,
     wake: clock::Wake,
     slots: Mutex<BTreeMap<String, Slot>>,
+    sleep: Mutex<Option<power::Sleep>>,
+    debug_power: bool,
     /// Each machine's pairing, the shared host-timed one (`pairing.rs`).
     pairing: guesthouse_remote_view_core::session::Sessions,
     subscribers: Mutex<Vec<(u64, Sender<String>)>>,
@@ -203,11 +245,17 @@ impl Drop for Subscription {
 impl Agent {
     /// An agent for `config`, which first finds the machines still running from before.
     pub fn new(config: Config) -> Agent {
+        Self::with_power_option(config, std::env::var("GUESTHOUSE_DEBUG_POWER").ok().as_deref())
+    }
+
+    fn with_power_option(config: Config, debug: Option<&str>) -> Agent {
         let agent = Agent {
             shared: Arc::new(Shared {
+                debug_power: !config.signed && debug == Some("1"),
                 config,
                 wake: clock::Wake::new(),
                 slots: Mutex::new(BTreeMap::new()),
+                sleep: Mutex::new(None),
                 pairing: guesthouse_remote_view_core::session::Sessions::default(),
                 subscribers: Mutex::new(Vec::new()),
                 next_subscriber: Mutex::new(0),
@@ -230,7 +278,7 @@ impl Agent {
         }
     }
 
-    /// Answers one request line with one answer line. Never waits on QEMU.
+    /// Snapshots, simulated sleep and disc changes can wait for QEMU before answering.
     pub fn handle(&self, line: &str) -> String {
         let request = match protocol::parse_request(line) {
             Ok(request) => request,
@@ -239,6 +287,12 @@ impl Agent {
         let id = request.id;
         let signed = self.shared.config.signed;
         let result = match request.op {
+            Op::CheckUserMtu { qemu } => {
+                let mut response = Response::ok(id);
+                let binary = self.start_qemu(requested(signed, qemu.as_deref()));
+                response.user_mtu = Some(binary.as_deref().is_some_and(crate::probe::qemu_has_user_mtu));
+                return response.to_line();
+            }
             Op::List => {
                 let mut response = Response::ok(id);
                 response.machines = Some(self.list());
@@ -260,12 +314,36 @@ impl Agent {
                 pairing.then(|| pairing_seconds.unwrap_or(crate::remote::PAIRING_SECONDS)),
                 requested(signed, rmhost.as_deref()),
             ),
-            Op::Shutdown { machine } => self.shut_down(&machine),
+            Op::Disc { machine, path, force } => self.change_disc(&machine, path.as_deref(), force),
+            Op::Shutdown { machine } => self.shut_down(&machine, None),
             Op::SyncClock { machine } => {
                 self.sync_clock(Some(&machine));
                 Ok(())
             }
             Op::ForceOff { machine } => self.force_off(&machine),
+            Op::Restart { machine, qemu, rmhost, pvg_host, scale, refresh_hz, share_program } => {
+                let again = StartAgain {
+                    qemu: requested(signed, qemu),
+                    rmhost: requested(signed, rmhost),
+                    pvg_host: requested(signed, pvg_host),
+                    scale,
+                    refresh_hz,
+                    share_program: requested(signed, share_program),
+                };
+                self.shut_down(&machine, Some(again))
+            }
+            Op::Reset { machine } => self.reset(&machine),
+            Op::Pause { machine } => self.pause(&machine),
+            Op::Continue { machine } => self.resume(&machine, None),
+            Op::DebugPower { event } => self.debug_power(&event),
+            Op::Snapshot { machine, name } => match self.snapshot(&machine, &name) {
+                Ok(taken) => {
+                    let mut response = Response::ok(id);
+                    response.snapshot = Some(taken);
+                    return response.to_line();
+                }
+                Err(why) => Err(why),
+            },
             Op::Install {
                 name,
                 guest,
@@ -389,9 +467,9 @@ impl Agent {
         }
         ids.sort();
         ids.iter()
-            .map(|id| {
-                let status = slots.get(id).map_or(Status::Stopped, Slot::status);
-                MachineState::new(id, &status)
+            .map(|id| match slots.get(id) {
+                Some(slot) => slot.told(id, &slot.status()),
+                None => MachineState::new(id, &Status::Stopped),
             })
             .collect()
     }
@@ -469,92 +547,11 @@ impl Agent {
         Ok(())
     }
 
-    fn shut_down(&self, id: &str) -> Result<(), String> {
-        let ticket = self.ask(id, Event::ShutDown)?;
-        let agent = self.clone();
-        let id = id.to_string();
-        thread::spawn(move || agent.power_off(&id, ticket));
-        Ok(())
-    }
-
-    fn force_off(&self, id: &str) -> Result<(), String> {
-        let ticket = self.ask(id, Event::ForceOff)?;
-        let agent = self.clone();
-        let id = id.to_string();
-        thread::spawn(move || agent.quit(&id, ticket));
-        Ok(())
-    }
-
-    /// Asks the guest to power off, then waits for it; marks the shutdown stalled if it does
-    /// not go in time.
-    fn power_off(&self, id: &str, ticket: u64) {
-        let socket = self.control_socket(id);
-        let mut result = Err(std::io::Error::other("not tried"));
-        for _ in 0..3 {
-            result = control::talk(&socket, Some("system_powerdown"));
-            if result.is_ok() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(500));
-        }
-        if let Err(error) = result {
-            eprintln!("guesthouse-agent: {id}: system_powerdown: {error}");
-            self.stall(id, ticket);
-            return;
-        }
-        let config = &self.shared.config;
-        if self.wait_while(id, ticket, config.second_press_after) {
-            return;
-        }
-        // Exactly one more press, not a loop. It is sent only if this shutdown is still the one
-        // the user asked for, and its failure is not worth more than the wait that follows.
-        if let Err(error) = control::talk(&socket, Some("system_powerdown")) {
-            eprintln!("guesthouse-agent: {id}: second system_powerdown: {error}");
-        }
-        let left = config.shutdown_timeout.saturating_sub(config.second_press_after);
-        if !self.wait_while(id, ticket, left) {
-            self.stall(id, ticket);
-        }
-    }
-
-    /// Force off: QMP `quit`, then SIGTERM if the process is still there.
-    fn quit(&self, id: &str, ticket: u64) {
-        if let Err(error) = control::talk(&self.control_socket(id), Some("quit")) {
-            eprintln!("guesthouse-agent: {id}: quit: {error}");
-        }
-        if self.wait_while(id, ticket, QUIT_WAIT) {
-            return;
-        }
-        let pid = lock(&self.shared.slots).get(id).and_then(|slot| slot.pid.clone());
-        if let Some(pid) = pid {
-            eprintln!("guesthouse-agent: {id}: still there after quit, sending SIGTERM to {}", pid.pid);
-            process::terminate(&pid);
-        }
-        if !self.wait_while(id, ticket, TERM_WAIT) {
-            self.stall(id, ticket);
-        }
-    }
-
-    /// Waits up to `limit` while the machine stays in the shutdown the user asked for under
-    /// `ticket`. True when it left that, because it stopped or because the user asked again.
-    fn wait_while(&self, id: &str, ticket: u64, limit: Duration) -> bool {
-        let deadline = Instant::now() + limit;
-        loop {
-            {
-                let slots = lock(&self.shared.slots);
-                let slot = slots.get(id);
-                let waiting = slot.is_some_and(|slot| {
-                    slot.ticket == ticket && matches!(slot.status(), Status::ShuttingDown { .. })
-                });
-                if !waiting {
-                    return true;
-                }
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::sleep(POLL);
-        }
+    fn start_qemu(&self, requested: Option<&str>) -> Option<PathBuf> {
+        requested
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.shared.config.qemu.clone())
     }
 
     /// The shutdown did not work in time. Does nothing if the user has asked something since.
@@ -584,12 +581,7 @@ impl Agent {
         if let Some(problem) = launch.problem() {
             return Err(problem);
         }
-        let qemu = match qemu.filter(|path| !path.is_empty()) {
-            Some(path) => PathBuf::from(path),
-            None => {
-                self.shared.config.qemu.clone().ok_or("No QEMU is set. Choose it in Settings, General.")?
-            }
-        };
+        let qemu = self.start_qemu(qemu).ok_or("No QEMU is set. Choose it in Settings, General.")?;
         if !qemu.is_file() {
             return Err(format!("QEMU is not at {}", qemu.display()));
         }
@@ -613,7 +605,14 @@ impl Agent {
                 qemu.display()
             );
         }
-        let mut launch = Launch { sound, tso, ..launch.clone() };
+        let large_mtu = launch.large_mtu && crate::probe::qemu_has_user_mtu(&qemu);
+        if launch.large_mtu && !large_mtu {
+            eprintln!(
+                "guesthouse-agent: {id}: {} does not advertise an MTU for user networking, using the default",
+                qemu.display()
+            );
+        }
+        let mut launch = Launch { sound, tso, large_mtu, ..launch.clone() };
         if launch.secure_boot {
             let mut dirs = Vec::new();
             if let Some(qdir) = qemu.parent() {
@@ -648,6 +647,7 @@ impl Agent {
         let run_dir = launch.run_dir.clone();
         store::make_run_folder_private(&run_dir)
             .map_err(|error| format!("cannot make {}: {error}", run_dir.display()))?;
+        webdav::stop_leftover(&run_dir);
         for stale in [
             &launch.control_socket,
             &launch.input_socket,
@@ -655,6 +655,7 @@ impl Agent {
             &launch.clipboard_socket,
             &launch.guest_agent_socket,
             &run_dir.join(PID_FILE),
+            &run_dir.join(launch::QEMU_PID_FILE),
             &run_dir.join(crate::security::TPM_PID_FILE),
             &run_dir.join(crate::security::TPM_SOCKET),
             &run_dir.join(vdec::VDEC_SOCKET_FILE),
@@ -708,6 +709,7 @@ impl Agent {
             .stderr(log)
             // Its own process group, so a signal meant for the agent does not reach it.
             .process_group(0);
+        let webdav = webdav::start(launch)?;
         let child = command.spawn().map_err(|error| format!("cannot run {}: {error}", qemu.display()))?;
         let pid = process::identify(child.id() as i32).unwrap_or(Pid {
             pid: child.id() as i32,
@@ -720,7 +722,7 @@ impl Agent {
         }
         let agent = self.clone();
         let (watch_id, watch_dir) = (id.to_string(), run_dir.clone());
-        thread::spawn(move || agent.watch_child(&watch_id, run, child, &watch_dir));
+        thread::spawn(move || agent.watch_child(&watch_id, run, child, &watch_dir, webdav));
         let agent = self.clone();
         let (ready_id, socket) = (id.to_string(), launch.control_socket.clone());
         thread::spawn(move || agent.wait_until_ready(&ready_id, run, &socket));
@@ -728,14 +730,18 @@ impl Agent {
     }
 
     /// Waits for QEMU, our own child, and tells how it ended.
-    fn watch_child(&self, id: &str, run: u64, mut child: std::process::Child, run_dir: &Path) {
+    fn watch_child(
+        &self,
+        id: &str,
+        run: u64,
+        mut child: std::process::Child,
+        run_dir: &Path,
+        webdav: Option<webdav::Server>,
+    ) {
         let status = child.wait();
+        drop(webdav);
         let _ = fs::remove_file(run_dir.join(PID_FILE));
-        let event = match status {
-            Ok(status) if status.success() => Event::Exited { clean: true, reason: String::new() },
-            Ok(status) => Event::Exited { clean: false, reason: failure_reason(run_dir, status) },
-            Err(error) => Event::Exited { clean: false, reason: format!("cannot wait for QEMU: {error}") },
-        };
+        let event = Event::Exited(ending::of_child(run_dir, status));
         self.share_stop(id);
         self.stop_vdec(id, run_dir);
         self.stop_host(id);
@@ -783,6 +789,9 @@ impl Agent {
         for entry in entries.flatten() {
             let file = entry.path().join(PID_FILE);
             let Some(pid) = process::read_file(&file) else {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    webdav::stop_leftover(&entry.path());
+                }
                 continue;
             };
             let id = entry.file_name().to_string_lossy().into_owned();
@@ -791,14 +800,17 @@ impl Agent {
                 // A graphics process left without its QEMU is of no use to anyone.
                 self.end_leftover_host(&id_of(&entry.path()), &entry.path());
                 self.end_leftover_vdec(&id_of(&entry.path()), &entry.path());
+                webdav::stop_leftover(&entry.path());
                 continue;
             }
             eprintln!("guesthouse-agent: {id}: found running again, pid {}", pid.pid);
+            let found = ending::Found::now(&entry.path());
+            let status = pause::found(&id, &entry.path().join("qmp.sock"));
             let run = {
                 let mut slots = lock(&self.shared.slots);
                 let slot = slots.entry(id.clone()).or_default();
                 slot.run += 1;
-                slot.status = Some(Status::Running);
+                slot.status = Some(status);
                 slot.pid = Some(pid.clone());
                 slot.run
             };
@@ -812,27 +824,30 @@ impl Agent {
                 thread::spawn(move || agent.share_when_ready(&id));
             }
             let agent = self.clone();
-            thread::spawn(move || agent.watch_found(&id, run, &pid, &file));
+            thread::spawn(move || agent.watch_found(&id, run, &pid, &file, &found));
         }
     }
 
-    /// Watches a QEMU that is not our child, by looking for it.
-    fn watch_found(&self, id: &str, run: u64, pid: &Pid, pid_file: &Path) {
+    /// Watches a QEMU that is not our child, by looking for it. The exit status of a process
+    /// that is not our child is not ours to know; how it ended is judged from what it left
+    /// (`ending::Found`), and said as not known when nothing tells.
+    fn watch_found(&self, id: &str, run: u64, pid: &Pid, pid_file: &Path, found: &ending::Found) {
         while process::is_running(pid) {
             thread::sleep(ADOPTED_POLL);
         }
         let _ = fs::remove_file(pid_file);
-        // The exit status of a process that is not our child is not ours to know.
+        let ending = pid_file.parent().map(|run_dir| found.ending(run_dir)).unwrap_or_default();
         self.share_stop(id);
         if let Some(run_dir) = pid_file.parent() {
             self.stop_vdec(id, run_dir);
+            webdav::stop_leftover(run_dir);
         }
         self.stop_host(id);
         if let Some(run_dir) = pid_file.parent() {
             self.stop_tpm(run_dir);
             crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
         }
-        self.apply(id, Some(run), Event::Exited { clean: true, reason: String::new() });
+        self.apply(id, Some(run), Event::Exited(ending));
     }
 
     /// A start: applies it and opens a new run.
@@ -841,32 +856,50 @@ impl Agent {
         let slot = slots.entry(id.to_string()).or_default();
         let new = state::next(&slot.status(), &event)?;
         slot.run += 1;
+        slot.resume_pending = false;
         slot.ticket += 1;
         slot.pid = None;
+        slot.graphics = GraphicsNews::default();
+        slot.snapshotting = false;
+        slot.again = None;
+        slot.disc = Arc::default();
         self.set(id, slot, new);
         Ok(slot.run)
     }
 
-    /// A shutdown or force off the user asked for: applies it and returns its ticket.
-    fn ask(&self, id: &str, event: Event) -> Result<u64, String> {
+    /// A shutdown or force off the user asked for: applies it and returns its ticket. `again` is
+    /// what to start the machine with once it stopped (a restart); any other ask lets go of one
+    /// asked for before.
+    fn ask(&self, id: &str, event: Event, again: Option<StartAgain>) -> Result<(u64, bool), String> {
         let mut slots = lock(&self.shared.slots);
         let slot = slots.entry(id.to_string()).or_default();
-        let new = state::next(&slot.status(), &event).map_err(|refused| refused.0)?;
+        let before = slot.status();
+        let new = state::next(&before, &event).map_err(|refused| refused.0)?;
         slot.ticket += 1;
+        slot.again = again;
         self.set(id, slot, new);
-        Ok(slot.ticket)
+        Ok((slot.ticket, before == Status::Paused || slot.resume_pending))
     }
 
-    /// Applies something that happened, for the run it belongs to (or any run with `None`).
+    /// Applies something that happened, for the run it belongs to (or any run with `None`). A
+    /// machine that stopped with a restart asked for is started again.
     fn apply(&self, id: &str, run: Option<u64>, event: Event) -> Status {
-        let mut slots = lock(&self.shared.slots);
-        let slot = slots.entry(id.to_string()).or_default();
-        if run.is_some_and(|run| run != slot.run) {
-            return slot.status();
+        let (new, again) = {
+            let mut slots = lock(&self.shared.slots);
+            let slot = slots.entry(id.to_string()).or_default();
+            if run.is_some_and(|run| run != slot.run) {
+                return slot.status();
+            }
+            // Only what the user asks can be refused; the rest changes nothing when it does not fit.
+            let new = state::next(&slot.status(), &event).unwrap_or_else(|_| slot.status());
+            self.set(id, slot, new.clone());
+            let ended = matches!(event, Event::Exited(_));
+            let again = if ended { slot.again.take() } else { None };
+            (new.clone(), again.filter(|_| new == Status::Stopped))
+        };
+        if let Some(again) = again {
+            self.start_again(id, again);
         }
-        // Only what the user asks can be refused; the rest changes nothing when it does not fit.
-        let new = state::next(&slot.status(), &event).unwrap_or_else(|_| slot.status());
-        self.set(id, slot, new.clone());
         new
     }
 
@@ -880,9 +913,36 @@ impl Agent {
             new.name(),
             new.reason().map(|r| format!(": {r}")).unwrap_or_default()
         );
-        let line = StateChange::line(MachineState::new(id, &new));
+        if new == Status::Stopped {
+            slot.graphics = GraphicsNews::default();
+        }
+        let line = StateChange::line(slot.told(id, &new));
         slot.status = Some(new);
         lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
+    }
+
+    /// Storage changes leave the power state alone. Tell other windows to refresh their cards.
+    fn storage_changed(&self, id: &str, slot: &Slot) {
+        let line = StateChange::line(slot.told(id, &slot.status()));
+        lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
+    }
+
+    /// Notes what happened to the graphics process of `run`, and tells everyone the machine's
+    /// state again when `tell`: news that changes no status is news all the same.
+    fn note_graphics(&self, id: &str, run: u64, tell: bool, change: impl FnOnce(&mut GraphicsNews)) {
+        let mut slots = lock(&self.shared.slots);
+        let Some(slot) = slots.get_mut(id).filter(|slot| slot.run == run) else {
+            return;
+        };
+        // A graphics watcher can finish after the shutdown or QEMU's own exit.
+        if !slot.status().is_alive() || matches!(slot.status, Some(Status::ShuttingDown { .. })) {
+            return;
+        }
+        change(&mut slot.graphics);
+        if tell {
+            let line = StateChange::line(slot.told(id, &slot.status()));
+            lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
+        }
     }
 }
 
@@ -894,18 +954,6 @@ fn id_of(run_dir: &Path) -> String {
 /// A lock that a panicking thread did not poison for good: the data is plain state.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Why QEMU ended badly: the first line it printed, else how it ended.
-fn failure_reason(run_dir: &Path, status: ExitStatus) -> String {
-    if let Some(line) = first_line(&run_dir.join(LOG_FILE)) {
-        return line;
-    }
-    match (status.code(), status.signal()) {
-        (Some(code), _) => format!("QEMU exited with status {code}"),
-        (None, Some(signal)) => format!("QEMU was stopped by signal {signal}"),
-        (None, None) => "QEMU ended".into(),
-    }
 }
 
 /// The first line of a file that is not blank, cut to a reasonable length.

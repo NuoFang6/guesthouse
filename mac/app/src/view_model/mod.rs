@@ -52,14 +52,12 @@ pub fn build(app: &App) -> AppModel {
         AppSurface::Solid => BackdropMode::Solid,
     };
 
-    let pal_machines: Vec<(String, String, bool)> =
-        app.machines.iter().map(|m| (m.machine.id.clone(), m.machine.name.clone(), m.is_running())).collect();
-    let active = app.current().map(|m| (m.machine.id.as_str(), m.machine.name.as_str(), m.is_running()));
+    let active = app.current().and_then(|current| machines.iter().find(|m| m.id == current.machine.id));
     let palette = build_palette(PaletteInput {
         query: &app.palette_query,
         open: app.palette_open,
         selected: app.palette_selected,
-        machines: &pal_machines,
+        machines: &machines,
         active_machine: active,
     });
 

@@ -1,7 +1,7 @@
 //! Overview tab showing the hero status card, 4 summary tiles, and live activity log.
 
 use crate::areas::SharedEmit;
-use crate::areas::dialogs::{DialogsAction, MacUiAction};
+use crate::areas::dialogs::{DialogsAction, MacUiAction, PowerAsk};
 use crate::components::{
     BtnKind, DivWhenExt, card, card_header, clickable_btn, notice_banner, pill_badge, setting_row,
 };
@@ -259,6 +259,18 @@ pub fn render_overview(
 
     let e_watch = emit_clone();
     let mut act_right = div().flex().items_center().gap(px(8.0));
+    for (n, (label, action_id)) in m.activity_buttons.iter().enumerate() {
+        let emit = emit_clone();
+        let action = UiAction::Dialogs(DialogsAction::Mac(MacUiAction::OverviewBanner(action_id.clone())));
+        act_right = act_right.child(clickable_btn(
+            SharedString::from(format!("ov-log-btn-{n}")),
+            label,
+            BtnKind::Secondary,
+            true,
+            p,
+            move |_, w, cx| emit(action.clone(), w, cx),
+        ));
+    }
     if let Some((lines, _)) = cached_activity {
         let e_all = emit_clone();
         act_right = act_right.child(clickable_btn(
@@ -480,7 +492,28 @@ fn console_row(
 
 /// The screen preview the Overview draws for `m`: only an active machine's shows.
 pub(crate) fn drawn_preview(m: &MachineVm) -> Option<&Arc<gpui::Image>> {
-    m.preview_image.as_ref().filter(|_| m.status.is_active())
+    m.preview_image.as_ref().filter(|_| m.status.is_active() || m.status == MachineStatus::Paused)
+}
+
+// The guest may be waiting for confirmation of the power button press.
+fn stopping_screen(m: &MachineVm) -> Option<UiAction> {
+    (m.status == MachineStatus::Stopping && m.can_screen).then(|| UiAction::OpenScreen(m.key().to_owned()))
+}
+
+#[test]
+fn a_stopping_machine_can_still_show_the_guests_shutdown_prompt() {
+    let mut m = MachineVm {
+        id: "guest".into(),
+        status: MachineStatus::Stopping,
+        can_screen: true,
+        ..MachineVm::default()
+    };
+    assert_eq!(stopping_screen(&m), Some(UiAction::OpenScreen("guest".into())));
+    m.can_screen = false;
+    assert_eq!(stopping_screen(&m), None);
+    m.status = MachineStatus::Off;
+    m.can_screen = true;
+    assert_eq!(stopping_screen(&m), None);
 }
 
 fn render_hero_preview(
@@ -499,12 +532,13 @@ fn render_hero_preview(
     let e_card = emit_clone();
     let e_cancel = emit_clone();
 
-    if m.status.is_active() {
+    let paused = m.status == MachineStatus::Paused;
+    if m.status.is_active() || paused {
         let mut status_row = div().flex().items_center().flex_wrap().gap(px(8.0)).child(pill_badge(
             &m.status.label(),
-            p.green,
-            p.green_bg,
-            true,
+            if paused { p.amber } else { p.green },
+            if paused { p.amber_bg } else { p.green_bg },
+            !paused,
         ));
         if let Some(age) = &m.preview_age {
             status_row = status_row.child(
@@ -580,7 +614,9 @@ fn render_hero_preview(
                                     .child(m.compute_summary.clone()),
                             ),
                     )
-                    .child(div().text_size(px(11.0)).text_color(rgba(0x9095a5ff)).child(if m.can_screen {
+                    .child(div().text_size(px(11.0)).text_color(rgba(0x9095a5ff)).child(if paused {
+                        "Paused"
+                    } else if m.can_screen {
                         "Waiting for screen preview…"
                     } else {
                         "Screen connects once guest setup finishes"
@@ -588,14 +624,26 @@ fn render_hero_preview(
             );
         }
 
-        let action_row = div()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
+        let mut action_row = div().flex().flex_wrap().items_center().gap(px(8.0));
+        if let Some(entry) =
+            m.power_menu.iter().find(|e| matches!(e.ask, PowerAsk::Pause | PowerAsk::Continue))
+        {
+            let emit = emit_clone();
+            let action = UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power(m.key().into(), entry.ask)));
+            action_row = action_row.child(clickable_btn(
+                "ov-pause",
+                &entry.label,
+                if paused { BtnKind::Primary } else { BtnKind::Secondary },
+                entry.enabled,
+                p,
+                move |_, w, cx| emit(action.clone(), w, cx),
+            ));
+        }
+        let action_row = action_row
             .child(clickable_btn(
                 "ov-open-screen",
                 "Open Screen",
-                BtnKind::Primary,
+                if paused { BtnKind::Secondary } else { BtnKind::Primary },
                 m.can_screen,
                 p,
                 move |_, w, cx| e_screen(UiAction::OpenScreen(name_screen.clone()), w, cx),
@@ -639,13 +687,11 @@ fn render_hero_preview(
                             .child(format!("{} · {}", m.system_label, m.graphics_summary)),
                     )
                     .when(m.can_screen, |d| {
-                        d.child(
-                            div()
-                                .pt(px(2.0))
-                                .text_size(px(11.5))
-                                .text_color(p.muted)
-                                .child("Click preview or Open Screen to interact"),
-                        )
+                        d.child(div().pt(px(2.0)).text_size(px(11.5)).text_color(p.muted).child(if paused {
+                            "Continue to interact with this machine"
+                        } else {
+                            "Click preview or Open Screen to interact"
+                        }))
                     }),
             )
             .child(action_row);
@@ -781,6 +827,21 @@ fn render_hero_preview(
                                 .child(format!("{} · {}", m.system_label, m.graphics_summary)),
                         ),
                 )
-                .child(hero_btn),
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .children(stopping_screen(m).map(|action| {
+                            clickable_btn(
+                                "ov-open-screen",
+                                "Open Screen",
+                                BtnKind::Primary,
+                                true,
+                                p,
+                                move |_, w, cx| e_screen(action.clone(), w, cx),
+                            )
+                        }))
+                        .child(hero_btn),
+                ),
         )
 }

@@ -46,10 +46,11 @@ impl Agent {
                 };
                 let key = crate::share::share_key(Path::new(&machine.folder))
                     .map_err(|e| format!("cannot prepare shared folder key: {e}"))?;
+                let socket = crate::probe::webdav_socket(qemu, &program);
                 launch.shared_folder = Some(SharedFolder {
                     path: PathBuf::from(folder),
                     read_only: machine.shared_folder_read_only,
-                    way: ShareWay::WebDav { program, key: key.clone() },
+                    way: ShareWay::WebDav { program, key: key.clone(), socket },
                 });
                 if launch.stick.is_none() {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();

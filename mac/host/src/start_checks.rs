@@ -200,6 +200,27 @@ pub fn judge(check: &Check) -> Value {
     }
 }
 
+/// One check's problem as a host shows it: the core's title and sentence, the one machine that
+/// holds the memory (if one does), and whether Start Anyway is offered.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Problem {
+    pub key: String,
+    pub kind: String,
+    pub machine: String,
+    pub title: String,
+    pub message: String,
+    #[serde(default)]
+    pub running: Option<String>,
+    #[serde(default)]
+    pub start_anyway: bool,
+}
+
+/// `judge`'s problem, typed, for a host that calls the core directly: none when the check finds
+/// nothing (and for `advice`, which only warns).
+pub fn problem(check: &Check) -> Option<Problem> {
+    serde_json::from_value(judge(check).get("problem")?.clone()).ok()
+}
+
 /// From the app's JSON request to the answer's.
 pub fn answer(request: &str) -> String {
     match serde_json::from_str::<Check>(request) {

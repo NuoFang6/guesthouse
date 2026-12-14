@@ -76,6 +76,7 @@ pub struct GHScreenCallbacks {
     pub on_resources_visible: Option<unsafe extern "C" fn(*mut c_void, bool)>,
     pub on_toggle_stats: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_start_machine: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub on_continue_machine: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_report_problem: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_open_preferences: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_capture_device: Option<unsafe extern "C" fn(*mut c_void, bool)>,

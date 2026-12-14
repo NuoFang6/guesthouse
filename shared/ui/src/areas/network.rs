@@ -67,6 +67,14 @@ pub struct NetworkVm {
     pub dns: Option<EntryVm>,
     /// The bridge, for Bridged.
     pub bridge: Option<BridgeVm>,
+    /// A Linux guest's link to QEMU on a Mac.
+    pub large_mtu: Option<LargeMtuVm>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LargeMtuVm {
+    pub on: bool,
+    pub unavailable: Option<String>,
 }
 
 /// A list to choose one of.
@@ -191,6 +199,7 @@ pub enum NetworkAction {
     /// Show or hide what to do about the bridge.
     BridgeHelp,
     TogglePasst,
+    ToggleLargeMtu,
     /// A new MAC address no other machine has.
     NewMac,
     StartAddingForward,

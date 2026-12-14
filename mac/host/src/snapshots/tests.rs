@@ -329,3 +329,296 @@ fn going_back_leaves_a_windows_machines_reported_driver_version_alone() {
     go_back(&scratch.machines, "win", snapshot).unwrap();
     assert_eq!(driver_version::reported_version(&scratch.folder()).as_deref(), Some("0.3.220"));
 }
+
+/// Holds the machine for a running snapshot as the agent would, saying what it was asked in order.
+struct FakeHold {
+    said: Vec<&'static str>,
+    /// The guest's helper writes its disks out when asked.
+    flushes: bool,
+    /// The machine stands paused already.
+    paused: bool,
+    refuse_stop: bool,
+    /// Done while the machine is held, before the clones.
+    while_held: Option<Box<dyn FnMut()>>,
+    snapshots: PathBuf,
+}
+
+impl FakeHold {
+    fn new(scratch: &Scratch) -> FakeHold {
+        FakeHold {
+            said: Vec::new(),
+            flushes: true,
+            paused: false,
+            refuse_stop: false,
+            while_held: None,
+            snapshots: scratch.snapshots(),
+        }
+    }
+
+    /// The disk's clone is in a snapshot being made.
+    fn cloned(&self) -> bool {
+        fs::read_dir(&self.snapshots).unwrap().flatten().any(|entry| {
+            entry.file_name().to_string_lossy().ends_with(TAKING_SUFFIX) && entry.path().join(DISK).is_file()
+        })
+    }
+}
+
+impl Hold for FakeHold {
+    fn flush(&mut self) -> bool {
+        self.said.push("flush");
+        self.flushes
+    }
+
+    fn stop(&mut self) -> Result<bool, String> {
+        self.said.push("stop");
+        if self.refuse_stop {
+            return Err("QEMU said no".into());
+        }
+        if let Some(act) = self.while_held.as_mut() {
+            act();
+        }
+        Ok(!self.paused)
+    }
+
+    fn cont(&mut self) {
+        self.said.push(if self.cloned() { "cont after the clones" } else { "cont" });
+    }
+}
+
+impl Scratch {
+    fn take_running(&self, name: &str, hold: &mut FakeHold) -> Result<Taken, String> {
+        take_running(&self.machines, "win", name, 7, hold)
+    }
+
+    fn index_entry(&self, id: u64) -> Entry {
+        self.index().snapshots.into_iter().find(|entry| entry.id == id).unwrap()
+    }
+
+    fn tpm(&self) -> PathBuf {
+        self.folder().join(TPM)
+    }
+
+    fn set_tpm_state(&self, text: &str) {
+        fs::create_dir_all(self.tpm()).unwrap();
+        fs::write(self.tpm().join("tpm2-00.permall"), text).unwrap();
+    }
+
+    fn tpm_state(&self) -> String {
+        fs::read_to_string(self.tpm().join("tpm2-00.permall")).unwrap()
+    }
+
+    /// Attaches the extra disks `disks` (path, read-only) and writes each with `byte`.
+    fn attach(&self, disks: &[(&str, bool)], byte: u8) {
+        let listed: Vec<_> = disks
+            .iter()
+            .map(|(path, read_only)| serde_json::json!({"path": path, "read_only": read_only}))
+            .collect();
+        self.set_setting("extra_disks", listed.into());
+        for (path, _) in disks {
+            self.write_extra(path, byte);
+        }
+    }
+
+    fn write_extra(&self, path: &str, byte: u8) {
+        fs::write(self.folder().join(path), vec![byte; MIB as usize]).unwrap();
+    }
+
+    fn extra_holds(&self, path: &str, byte: u8) -> bool {
+        fs::read(self.folder().join(path)).unwrap().iter().all(|held| *held == byte)
+    }
+}
+
+#[test]
+fn a_running_machine_is_flushed_held_cloned_and_let_go_in_that_order() {
+    let scratch = Scratch::new();
+    scratch.mark_running();
+    let mut hold = FakeHold::new(&scratch);
+    let taken = scratch.take_running("While running", &mut hold).unwrap();
+    assert_eq!(hold.said, ["flush", "stop", "cont after the clones"]);
+    let running = taken.running.unwrap();
+    assert!(running.flushed && running.held_ms.is_some_and(|ms| ms < 1000), "{running:?}");
+    assert_eq!(scratch.index_entry(taken.id).running, Some(running));
+    let shown = &list(&scratch.machines, "win").unwrap()[0];
+    assert_eq!((shown.name.as_str(), shown.running), ("While running", Some(running)));
+    assert!(shown.own_bytes.unwrap() < MIB, "a fresh clone holds next to nothing of its own");
+
+    // Written after it, then gone back to with the machine off: the disk of that moment.
+    scratch.fill_disk(0x22);
+    fs::remove_file(store::run_folder(&scratch.machines, "win").join(PID_FILE)).unwrap();
+    go_back(&scratch.machines, "win", taken.id).unwrap();
+    assert!(scratch.disk_holds(0x11) && scratch.vars_say() == "first");
+}
+
+#[test]
+fn a_running_snapshot_without_the_guests_flush_says_so() {
+    let scratch = Scratch::new();
+    let mut hold = FakeHold { flushes: false, ..FakeHold::new(&scratch) };
+    let taken = scratch.take_running("No helper", &mut hold).unwrap();
+    assert_eq!(taken.running.map(|running| running.flushed), Some(false));
+    assert_eq!(hold.said, ["flush", "stop", "cont after the clones"]);
+}
+
+#[test]
+fn a_clone_that_fails_while_held_still_lets_the_machine_go_on_and_leaves_nothing() {
+    let scratch = Scratch::new();
+    let disk = scratch.disk();
+    let mut hold = FakeHold {
+        while_held: Some(Box::new(move || fs::remove_file(&disk).unwrap())),
+        ..FakeHold::new(&scratch)
+    };
+    assert!(scratch.take_running("Broken", &mut hold).unwrap_err().contains("is not there"));
+    assert_eq!(hold.said, ["flush", "stop", "cont"]);
+    assert!(scratch.names().is_empty());
+    let left: Vec<_> =
+        fs::read_dir(scratch.snapshots()).unwrap().flatten().map(|entry| entry.file_name()).collect();
+    assert_eq!(left, [LOCK], "only the lock is left");
+}
+
+#[test]
+fn a_machine_that_cannot_be_held_is_not_cloned_and_not_let_go() {
+    let scratch = Scratch::new();
+    let mut hold = FakeHold { refuse_stop: true, ..FakeHold::new(&scratch) };
+    assert_eq!(scratch.take_running("Unheld", &mut hold), Err("QEMU said no".into()));
+    assert_eq!(hold.said, ["flush", "stop"]);
+    assert!(scratch.names().is_empty());
+}
+
+#[test]
+fn a_paused_machine_is_cloned_as_it_stands_and_left_paused() {
+    let scratch = Scratch::new();
+    let mut hold = FakeHold { flushes: false, paused: true, ..FakeHold::new(&scratch) };
+    let taken = scratch.take_running("Paused", &mut hold).unwrap();
+    assert_eq!(hold.said, ["flush", "stop"], "no cont for a machine that stood paused");
+    assert_eq!(taken.running, Some(Running { flushed: false, held_ms: None }));
+}
+
+#[test]
+fn a_running_snapshot_is_refused_during_an_install_and_while_a_going_back_is_marked() {
+    let scratch = Scratch::new();
+    scratch.set_setting("installer", "installer.iso".into());
+    let mut hold = FakeHold::new(&scratch);
+    assert_eq!(
+        scratch.take_running("Installing", &mut hold),
+        Err("Windows 11 has not finished installing.".into())
+    );
+    assert!(hold.said.is_empty(), "nothing asked of the guest or QEMU");
+
+    let scratch = Scratch::new();
+    let id = scratch.take("Clean", 1).unwrap();
+    write_index(&scratch.snapshots(), &Index { going_back: Some(id), ..scratch.index() }).unwrap();
+    let mut hold = FakeHold::new(&scratch);
+    assert!(scratch.take_running("Mid-way", &mut hold).unwrap_err().contains("still being put back"));
+    assert!(hold.said.is_empty());
+}
+
+#[test]
+fn extra_disks_and_the_vtpm_state_go_into_a_snapshot_and_back_with_the_disk() {
+    let scratch = Scratch::new();
+    scratch.attach(&[("extra.img", false), ("ro.img", true)], 0x11);
+    scratch.set_tpm_state("keys of the first boot");
+    let stopped = scratch.take("Stopped", 1).unwrap();
+    let mut hold = FakeHold::new(&scratch);
+    let running = scratch.take_running("Running", &mut hold).unwrap().id;
+    for id in [stopped, running] {
+        let entry = scratch.index_entry(id);
+        assert_eq!(entry.extra_disks, [KeptDisk { path: "extra.img".into(), kept_as: "extra-1.img".into() }]);
+        assert!(entry.tpm && entry.left_out.is_empty(), "{entry:?}");
+        let folder = scratch.snapshots().join(id.to_string());
+        assert!(folder.join("extra-1.img").is_file() && folder.join(TPM).join("tpm2-00.permall").is_file());
+        assert!(!folder.join("extra-2.img").exists(), "a read-only disk never changes: not kept");
+    }
+    let shown = &list(&scratch.machines, "win").unwrap()[0];
+    assert_eq!((shown.extra_disks.clone(), shown.tpm), (vec!["extra.img".to_owned()], true));
+
+    scratch.fill_disk(0x22);
+    scratch.write_extra("extra.img", 0x22);
+    scratch.write_extra("ro.img", 0x33);
+    scratch.set_tpm_state("keys after BitLocker was turned on");
+    go_back(&scratch.machines, "win", running).unwrap();
+    assert!(scratch.disk_holds(0x11) && scratch.extra_holds("extra.img", 0x11));
+    assert_eq!(scratch.tpm_state(), "keys of the first boot");
+    assert!(scratch.extra_holds("ro.img", 0x33), "a read-only disk is not touched");
+    let beside =
+        |name: &str| fs::read_dir(scratch.folder()).unwrap().flatten().any(|e| e.file_name() == name);
+    assert!(!beside("extra.img.back") && !beside("tpm.back") && !beside("tpm.old"));
+    // The machine's state is its own again: changing it leaves the snapshot as it was.
+    scratch.set_tpm_state("changed again");
+    go_back(&scratch.machines, "win", stopped).unwrap();
+    assert_eq!(scratch.tpm_state(), "keys of the first boot");
+}
+
+#[test]
+fn an_older_snapshot_without_extra_disks_or_vtpm_state_puts_back_the_disk_and_leaves_them() {
+    let scratch = Scratch::new();
+    let old = scratch.take("From before", 1).unwrap();
+    // As an index written before extra disks and the vTPM were kept reads.
+    let text = fs::read_to_string(scratch.snapshots().join(INDEX)).unwrap();
+    assert!(!text.contains("tpm") && !text.contains("extra") && !text.contains("running"), "{text}");
+    scratch.attach(&[("extra.img", false)], 0x44);
+    scratch.set_tpm_state("today's keys");
+    scratch.fill_disk(0x22);
+    go_back(&scratch.machines, "win", old).unwrap();
+    assert!(scratch.disk_holds(0x11));
+    assert!(scratch.extra_holds("extra.img", 0x44));
+    assert_eq!(scratch.tpm_state(), "today's keys");
+}
+
+#[test]
+fn a_disk_detached_since_is_not_put_back_and_one_shared_with_another_machine_is_left_out() {
+    let scratch = Scratch::new();
+    scratch.attach(&[("extra.img", false)], 0x11);
+    let id = scratch.take("With extra", 1).unwrap();
+    scratch.set_setting("extra_disks", serde_json::json!([]));
+    scratch.write_extra("extra.img", 0x22);
+    go_back(&scratch.machines, "win", id).unwrap();
+    assert!(scratch.extra_holds("extra.img", 0x22), "no longer this machine's to change");
+
+    // Another machine has the same file attached, writable.
+    let shared = scratch.folder().join("extra.img");
+    let other = scratch.machines.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let settings = serde_json::json!({
+        "name": "Other", "kind": "linux", "cores": 2, "memory_mb": 2048, "disk": "disk.img",
+        "firmware_code": "c", "firmware_vars": "v",
+        "extra_disks": [{"path": shared.display().to_string()}],
+    });
+    fs::write(other.join(store::MACHINE_FILE), settings.to_string()).unwrap();
+    scratch.attach(&[("extra.img", false)], 0x33);
+    scratch.fill_disk(0x44);
+    go_back(&scratch.machines, "win", id).unwrap();
+    assert!(scratch.disk_holds(0x11));
+    assert!(scratch.extra_holds("extra.img", 0x33), "shared after the snapshot");
+    // A restore interrupted after staging must not replace a now shared disk on restart.
+    let back = with_suffix(&shared, GOING_BACK_SUFFIX);
+    fs::write(&back, b"staged").unwrap();
+    let mut index = read_index(&scratch.snapshots()).unwrap();
+    index.going_back = Some(id);
+    write_index(&scratch.snapshots(), &index).unwrap();
+    finish_going_back(&store::find(&scratch.machines, "win").unwrap()).unwrap();
+    assert!(scratch.extra_holds("extra.img", 0x33));
+    assert_eq!(fs::read(&back).unwrap(), b"staged");
+    let id = scratch.take("Shared", 2).unwrap();
+    let entry = scratch.index_entry(id);
+    assert!(entry.extra_disks.is_empty());
+    assert_eq!(entry.left_out, [LeftOut { path: "extra.img".into(), why: LeftOutWhy::Shared }]);
+    assert!(!scratch.snapshots().join(id.to_string()).join("extra-1.img").exists());
+}
+
+#[test]
+fn a_going_back_cut_short_while_the_vtpm_folders_were_swapped_is_finished() {
+    let scratch = Scratch::new();
+    scratch.set_tpm_state("then");
+    let id = scratch.take("Clean", 1).unwrap();
+    scratch.set_tpm_state("now");
+    // As a crash leaves it after the machine's folder went aside and before the snapshot's came in.
+    let kept = scratch.snapshots().join(id.to_string()).join(TPM);
+    let back = with_suffix(&scratch.tpm(), GOING_BACK_SUFFIX);
+    clone::clone_folder(&kept, &back, "test").unwrap();
+    fs::rename(scratch.tpm(), with_suffix(&scratch.tpm(), OLD_SUFFIX)).unwrap();
+    write_index(&scratch.snapshots(), &Index { going_back: Some(id), ..scratch.index() }).unwrap();
+
+    finish_going_back(&scratch.machine()).unwrap();
+    assert_eq!(scratch.tpm_state(), "then");
+    assert!(!back.exists() && !with_suffix(&scratch.tpm(), OLD_SUFFIX).exists());
+    assert_eq!(scratch.index().going_back, None);
+}

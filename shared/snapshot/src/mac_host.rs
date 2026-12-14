@@ -1,7 +1,9 @@
 //! The Mac host's snapshot rules. A stopped machine's snapshot is a folder of APFS clones of the files
 //! that hold its state, the disk and the firmware variables, in `Snapshots/<id>/` inside the machine's
 //! folder, and `Snapshots/index.json` lists them: each one's ID, name and when it was taken, the next
-//! ID, and a snapshot being gone back to until that is done. Here are the index as it is kept, the
+//! ID, and a snapshot being gone back to until that is done. Since 2026-12 a snapshot may also keep
+//! the machine's writable extra disks and its vTPM's state folder, and may be taken while the
+//! machine runs; each entry says which, and an older entry, without them, means disk and firmware. Here are the index as it is kept, the
 //! name and count rules and the folder names; the clones and the files stay with the host.
 //!
 //! Names follow the Linux host's, as a Mac snapshot is named by the person the same way, and the
@@ -24,6 +26,10 @@ pub const LOCK: &str = "lock";
 /// own are called.
 pub const DISK: &str = "disk.img";
 pub const FIRMWARE_VARS: &str = "vars.fd";
+/// The vTPM's state folder, kept under the name it has in the machine's folder.
+pub const TPM: &str = "tpm";
+/// Beside the machine's vTPM folder while going back puts the snapshot's in its place.
+pub const OLD_SUFFIX: &str = ".old";
 /// A snapshot's folder while its clones are made, renamed to its ID once they all are.
 pub const TAKING_SUFFIX: &str = ".taking";
 /// Beside each of the machine's files, the snapshot's clone that goes in its place when going back.
@@ -42,12 +48,68 @@ pub struct Index {
     pub going_back: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub id: u64,
     pub name: String,
     /// When it was taken, in seconds since 1970 in UTC.
     pub taken: u64,
+    /// Set when it was taken while the machine ran: its disks are as a power cut at that moment
+    /// would have left them, and going back starts the machine from there. Left out by a snapshot
+    /// of a stopped machine and by every one taken before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<Running>,
+    /// The machine's extra disks it keeps, each with the name of its clone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_disks: Vec<KeptDisk>,
+    /// It keeps the vTPM's state folder (as [`TPM`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tpm: bool,
+    /// Writable extra disks it could not keep, and why, so the app can say what going back leaves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
+}
+
+/// How a snapshot of a running machine was taken.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Running {
+    /// The guest wrote what it held in memory to its disks first (its helper's `sync`). False when
+    /// it could not be asked: an older helper, no answer, or a machine already paused.
+    pub flushed: bool,
+    /// How long the machine was held for the clones, in milliseconds; none when it stood paused
+    /// already and was left so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_ms: Option<u64>,
+}
+
+/// An extra disk a snapshot keeps: where the machine has it (relative to the machine's folder when
+/// it is inside it, else whole) and its clone's name in the snapshot's folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptDisk {
+    pub path: String,
+    pub kept_as: String,
+}
+
+/// A writable extra disk a snapshot does not keep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftOut {
+    pub path: String,
+    pub why: LeftOutWhy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftOutWhy {
+    /// On another volume than the machine's folder, or one that makes no clones: a snapshot of it
+    /// would be a full copy.
+    OtherVolume,
+    /// Attached, writable, to another machine too: going back would change that machine's disk.
+    Shared,
+}
+
+/// The name of the clone of the `n`th extra disk kept (from 1), in a snapshot's folder.
+pub fn extra_disk_name(n: usize) -> String {
+    format!("extra-{n}.img")
 }
 
 /// The index from its file's text. A field it doesn't know is passed over, and one it lacks is empty.
@@ -80,7 +142,7 @@ pub fn add(index: &mut Index, machine: &str, name: &str, taken: u64) -> Result<u
     }
     // An index written by hand may name an ID at or past the next one; a new ID is never one in use.
     let id = index.snapshots.iter().map(|entry| entry.id + 1).fold(index.next_id, u64::max);
-    index.snapshots.push(Entry { id, name: name.to_owned(), taken });
+    index.snapshots.push(Entry { id, name: name.to_owned(), taken, ..Entry::default() });
     index.next_id = id + 1;
     Ok(id)
 }

@@ -2318,6 +2318,7 @@ dependencies = [
 name = "guesthouse-app-mac"
 version = "0.20.1"
 dependencies = [
+ "flume",
  "guesthouse-basics",
  "guesthouse-host-mac",
  "guesthouse-mcp-core",
@@ -2594,6 +2595,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-helper-mac"
+version = "0.20.1"
+dependencies = [
+ "guesthouse-jail",
+ "libc",
+]
+
+[[package]]
 name = "guesthouse-host-mac"
 version = "0.20.1"
 dependencies = [
@@ -2739,6 +2748,8 @@ name = "guesthouse-pvg-host"
 version = "0.20.1"
 dependencies = [
  "guesthouse-basics",
+ "guesthouse-daemon-shell",
+ "guesthouse-helper-mac",
  "libc",
 ]
 
@@ -2931,6 +2942,7 @@ name = "guesthouse-ui"
 version = "0.20.1"
 dependencies = [
  "ashpd 0.13.13",
+ "flume",
  "futures",
  "gpui",
  "gpui_platform",
@@ -2954,6 +2966,14 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "guesthouse-vdec-mac"
+version = "0.20.1"
+dependencies = [
+ "guesthouse-helper-mac",
+ "libc",
 ]
 
 [[package]]

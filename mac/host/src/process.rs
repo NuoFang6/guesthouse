@@ -65,10 +65,72 @@ pub fn read_file(path: &Path) -> Option<Pid> {
     Some(Pid { pid: pid.parse().ok()?, started: started.to_string() })
 }
 
+/// The name of a signal a process can end by, as people look it up (`SIGKILL`).
+pub fn signal_name(signal: i32) -> Option<&'static str> {
+    Some(match signal {
+        libc::SIGHUP => "SIGHUP",
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGILL => "SIGILL",
+        libc::SIGTRAP => "SIGTRAP",
+        libc::SIGABRT => "SIGABRT",
+        libc::SIGFPE => "SIGFPE",
+        libc::SIGKILL => "SIGKILL",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGSYS => "SIGSYS",
+        libc::SIGPIPE => "SIGPIPE",
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGXCPU => "SIGXCPU",
+        libc::SIGXFSZ => "SIGXFSZ",
+        _ => return None,
+    })
+}
+
+/// How a process ended, in words, `what` being its name ("QEMU"): "QEMU exited with status 3",
+/// "QEMU was ended by signal 9 (SIGKILL)", "QEMU crashed (signal 11, SIGSEGV)". A signal the
+/// process raises on itself when something is wrong in it counts as a crash.
+pub fn how_ended(what: &str, status: &std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => format!("{what} exited with status {code}"),
+        (None, Some(signal)) => {
+            let name = signal_name(signal).map(|name| format!(", {name}")).unwrap_or_default();
+            let crash = matches!(
+                signal,
+                libc::SIGSEGV | libc::SIGBUS | libc::SIGABRT | libc::SIGILL | libc::SIGTRAP | libc::SIGFPE
+            );
+            if crash {
+                format!("{what} crashed (signal {signal}{name})")
+            } else {
+                let name = signal_name(signal).map(|name| format!(" ({name})")).unwrap_or_default();
+                format!("{what} was ended by signal {signal}{name}")
+            }
+        }
+        (None, None) => format!("{what} ended"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn says_how_a_process_ended() {
+        use std::os::unix::process::ExitStatusExt;
+        let exit = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+        let signal = |signal: i32| std::process::ExitStatus::from_raw(signal);
+        assert_eq!(how_ended("QEMU", &exit(3)), "QEMU exited with status 3");
+        assert_eq!(how_ended("QEMU", &signal(libc::SIGKILL)), "QEMU was ended by signal 9 (SIGKILL)");
+        assert_eq!(how_ended("QEMU", &signal(libc::SIGTERM)), "QEMU was ended by signal 15 (SIGTERM)");
+        assert_eq!(
+            how_ended("The screen", &signal(libc::SIGSEGV)),
+            "The screen crashed (signal 11, SIGSEGV)"
+        );
+        assert_eq!(how_ended("QEMU", &signal(libc::SIGABRT)), "QEMU crashed (signal 6, SIGABRT)");
+        assert_eq!(signal_name(1000), None);
+    }
 
     #[test]
     fn knows_itself_and_nothing_at_a_free_pid() {

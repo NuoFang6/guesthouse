@@ -1,7 +1,7 @@
 //! The Devices, apps and advanced area, drawn: its cards, on the tabs `placement.rs` gives them.
 
 use super::devices::{
-    AppsVm, CardVm, DevicesAction, DevicesArea, DevicesRow, IconPickerVm, ProgramVm, StepperVm,
+    AppsVm, CardVm, DevicesAction, DevicesArea, DevicesRow, FieldVm, IconPickerVm, ProgramVm, StepperVm,
 };
 use super::display_view::rows::{
     Explain, RowText, buttons, card_line, choice_row, first_row, note_row, question, row, switch_row,
@@ -12,6 +12,7 @@ use super::{Cards, PageCx, SharedEmit};
 use crate::components::{BtnKind, DivWhenExt, card, clickable_btn, stepper, toggle_switch};
 use crate::icon_tiles;
 use crate::model::{MachineGlyph, MachineIcon, MachineTint, TabId, UiAction};
+use crate::text_input::TextFieldId;
 use crate::theme::Palette;
 use gpui::{
     AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, ObjectFit,
@@ -27,6 +28,9 @@ const ICON_BUTTON: f32 = 34.0;
 const ICON_GLYPH: f32 = 18.0;
 const TINT_HOLDER: f32 = 28.0;
 const TINT_DOT: f32 = 20.0;
+
+/// A row's text field, as wide as the Network area's.
+const FIELD_WIDTH: f32 = 220.0;
 
 /// App lists longer than this render inside a virtualized viewport so "Show All" stays smooth.
 const VIRTUAL_APPS_THRESHOLD: usize = 12;
@@ -212,7 +216,24 @@ fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
         DevicesRow::Question(vm) => {
             question(cx, vm, act(DevicesAction::Answer(true)), act(DevicesAction::Answer(false)))
         }
+        DevicesRow::Field(vm) => field_row(vm, cx, explain),
     }
+}
+
+/// A text field and its button at the row's end, and the problem with what was typed under it.
+fn field_row(vm: &FieldVm, cx: &PageCx, explain: &Explain) -> Div {
+    let id = format!("{:?}", vm.field);
+    let input =
+        cx.text_field(format!("devices-{id}"), TextFieldId::Devices(vm.field), &vm.value, &vm.placeholder);
+    let end = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(div().w(px(FIELD_WIDTH)).child(input))
+        .child(buttons(cx, &id, std::slice::from_ref(&vm.button), act));
+    let below = vm.error.as_deref().map(|error| card_line(cx, error, true).into_any_element());
+    let text = RowText { id: &id, title: &vm.title, subtitle: &vm.subtitle, info: &vm.info };
+    row(cx, text, explain, Some(end.into_any_element()), below)
 }
 
 fn stepper_row(vm: &StepperVm, cx: &PageCx, explain: &Explain) -> Div {

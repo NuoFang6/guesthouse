@@ -215,10 +215,9 @@ impl AgentClient {
                 return;
             };
             if ev == "state"
-                && let Some(state) = obj.get("state").and_then(Value::as_str)
+                && let Some(status) = MachineStatus::from_line(&obj)
             {
-                let reason = obj.get("reason").and_then(Value::as_str).map(str::to_string);
-                self.events.on_state_changed(machine, MachineStatus { state: state.into(), reason });
+                self.events.on_state_changed(machine, status);
                 return;
             }
             if ev == "share"
@@ -240,11 +239,10 @@ impl AgentClient {
         let mut statuses = HashMap::new();
         if let Some(arr) = obj.get("machines").and_then(Value::as_array) {
             for e in arr {
-                if let (Some(id), Some(state)) =
-                    (e.get("machine").and_then(Value::as_str), e.get("state").and_then(Value::as_str))
+                if let (Some(id), Some(status)) =
+                    (e.get("machine").and_then(Value::as_str), MachineStatus::from_line(e))
                 {
-                    let reason = e.get("reason").and_then(Value::as_str).map(str::to_string);
-                    statuses.insert(id.to_string(), MachineStatus { state: state.into(), reason });
+                    statuses.insert(id.to_string(), status);
                 }
             }
         }

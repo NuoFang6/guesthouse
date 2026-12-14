@@ -16,9 +16,13 @@
 //! process there it fails as QEMU does. `-device help` lists `pvg-fwd`, `-device pvg-fwd,help` its
 //! `kosm-only`, and `-audiodev help` lists no backend that plays.
 //!
+//! With `-pidfile PATH` it writes its pid there and removes the file on each way out it takes by
+//! itself, as QEMU does on its way out; a signal that ends it leaves the file behind.
+//!
 //! It writes the arguments it was given, one a line, to `fake-qemu.args` in its folder, a line
-//! for every `system_powerdown` to `fake-qemu.presses`, and one for every `send-key` to
-//! `fake-qemu.keys`. `query-blockstats` has the installer disc `cd` as a Windows disc's: its boot
+//! for every `system_powerdown` to `fake-qemu.presses`, one for every `send-key` to
+//! `fake-qemu.keys`, and one for every `system_reset` (which it answers and carries on) to
+//! `fake-qemu.resets`. `query-blockstats` has the installer disc `cd` as a Windows disc's: its boot
 //! loader read (a few MB) until a key answers its prompt, then Windows PE (hundreds of MB).
 #![allow(clippy::disallowed_methods)] // a stand-in for trying the agent, reading its own sockets
 
@@ -28,7 +32,8 @@ mod fake_parent;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::exit;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -42,14 +47,31 @@ struct Quirks {
     first_press_ignored: bool,
 }
 
+/// A stop and a subsequent status query can arrive on different connections.
+static RUNNING: AtomicBool = AtomicBool::new(true);
 /// How many times `system_powerdown` has been asked, over all connections.
 static PRESSES: AtomicUsize = AtomicUsize::new(0);
 /// How many keys have been sent, over all connections.
 static KEYS: AtomicUsize = AtomicUsize::new(0);
+/// The `-pidfile` it was given.
+static PID_FILE: OnceLock<String> = OnceLock::new();
+
+/// Leaves as QEMU does by itself: its pid file goes first.
+fn leave(code: i32) -> ! {
+    if let Some(path) = PID_FILE.get() {
+        let _ = std::fs::remove_file(path);
+    }
+    exit(code)
+}
 
 pub fn main() {
     fake_parent::end_with_parent();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["-help"] {
+        println!("-netdev user,id=str[,mtu=bytes]");
+        println!("guestfwd=tcp:server:port-unix-connect:path");
+        return;
+    }
     if args == ["-device", "help"] {
         println!("Misc devices:\nname \"pvg-fwd\", bus PCI, desc \"forwards to the graphics process\"");
         return;
@@ -69,11 +91,15 @@ pub fn main() {
         .map(|pair| pair[1].clone())
         .unwrap_or_default();
     let has = |word: &str| disk.contains(word);
+    if let Some(pair) = args.windows(2).find(|pair| pair[0] == "-pidfile") {
+        let _ = std::fs::write(&pair[1], format!("{}\n", std::process::id()));
+        let _ = PID_FILE.set(pair[1].clone());
+    }
 
     if has("failstart") {
         eprintln!("fake-qemu: could not open the disk image: Operation not permitted");
         eprintln!("a second line the agent must not use");
-        exit(1);
+        leave(1);
     }
     let quirks = Quirks {
         stubborn: has("stubborn") || has("deaf"),
@@ -89,7 +115,7 @@ pub fn main() {
             let path = pair[1].split(',').find_map(|part| part.strip_prefix("socket=")).unwrap_or("");
             UnixStream::connect(path).unwrap_or_else(|error| {
                 eprintln!("fake-qemu: pvg-fwd cannot reach the graphics process at {path}: {error}");
-                exit(1);
+                leave(1);
             })
         })
         .collect();
@@ -106,11 +132,11 @@ pub fn main() {
     }
     if has("selfexit") {
         thread::sleep(Duration::from_secs(2));
-        exit(0);
+        leave(0);
     }
     if has("crash") {
         thread::sleep(Duration::from_secs(2));
-        exit(3);
+        leave(3);
     }
     loop {
         thread::sleep(Duration::from_secs(3600));
@@ -123,15 +149,67 @@ fn answer(stream: UnixStream, quirks: Quirks) {
         return;
     };
     let _ = writeln!(output, "{GREETING}");
+    let mut guest_opening = false;
     for line in BufReader::new(stream).lines().map_while(Result::ok) {
-        if line.contains("query-blockstats") {
+        // Noted before the answer, so whoever got the answer finds it.
+        if line.contains("system_reset") {
+            append_line("fake-qemu.resets", "system_reset");
+        }
+        if line.contains("\"stop\"") {
+            RUNNING.store(false, Ordering::SeqCst);
+        } else if line.contains("\"cont\"") {
+            RUNNING.store(true, Ordering::SeqCst);
+        }
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+        let command = request["execute"].as_str().unwrap_or("");
+        // A second connection can ask for block stats as soon as the first gets OK.
+        // Publish the recorded key before either the counter or the reply.
+        if command == "send-key" {
+            append_line("fake-qemu.keys", "send-key");
+            KEYS.fetch_add(1, Ordering::SeqCst);
+        }
+        if matches!(
+            command,
+            "query-block"
+                | "device_add"
+                | "qom-set"
+                | "blockdev-change-medium"
+                | "eject"
+                | "blockdev-open-tray"
+                | "blockdev-remove-medium"
+        ) {
+            append_line("fake-qemu.disc", &line);
+        }
+        if command == "blockdev-open-tray" && std::path::Path::new("guest-ejects").exists() {
+            guest_opening = true;
+        }
+        if command == "query-status" {
+            let running = RUNNING.load(Ordering::SeqCst);
+            let status = if running { "running" } else { "paused" };
+            let _ =
+                writeln!(output, "{}", serde_json::json!({"return": {"running":running, "status":status}}));
+        } else if command == "device_add" && request["arguments"]["driver"] == "scsi-cd" {
+            let _ = std::fs::write("fake-qemu.drive", "");
+        }
+        if command == "query-block" {
+            let locked = std::path::Path::new("tray-locked").exists();
+            let drives = if std::path::Path::new("fake-qemu.drive").exists() {
+                serde_json::json!([{"qdev":"disc", "locked":locked, "tray_open":!locked}])
+            } else {
+                serde_json::json!([])
+            };
+            let _ = writeln!(output, "{}", serde_json::json!({"return":drives}));
+            // The first query after the button press still sees the closed tray.
+            if guest_opening {
+                let _ = std::fs::remove_file("tray-locked");
+                guest_opening = false;
+            }
+        } else if command == "eject" && std::path::Path::new("disc-error").exists() {
+            let _ = output.write_all(b"{\"error\":{\"desc\":\"tray failed\"}}\n");
+        } else if line.contains("query-blockstats") {
             let _ = writeln!(output, "{}", block_stats());
         } else {
             let _ = output.write_all(OK.as_bytes());
-        }
-        if line.contains("send-key") {
-            KEYS.fetch_add(1, Ordering::SeqCst);
-            append_line("fake-qemu.keys", "send-key");
         }
         let press = line.contains("system_powerdown").then(|| PRESSES.fetch_add(1, Ordering::SeqCst));
         if press.is_some() {
@@ -141,10 +219,10 @@ fn answer(stream: UnixStream, quirks: Quirks) {
         let ignored = quirks.stubborn || (quirks.first_press_ignored && press == Some(0));
         if press.is_some() && !ignored {
             thread::sleep(Duration::from_millis(500));
-            exit(0);
+            leave(0);
         }
         if line.contains("\"quit\"") && !quirks.deaf {
-            exit(0);
+            leave(0);
         }
     }
 }

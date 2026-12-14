@@ -193,9 +193,9 @@ pub(super) fn drive_access(body: &str, command: &str, cx: &PageCx) -> Div {
         .child(div().w_full().flex().justify_end().gap(px(8.0)).child(copy).child(close))
 }
 
-pub(super) fn take_snapshot(name: &str, cx: &PageCx) -> Div {
-    let ok = !name.trim().is_empty();
-    frame("Take a Snapshot", "This keeps the disk and the firmware settings as they are now.", cx)
+pub(super) fn take_snapshot(name: &str, snaps: &crate::areas::storage::SnapshotsVm, cx: &PageCx) -> Div {
+    let ok = snaps.can_take && !name.trim().is_empty();
+    frame("Take a Snapshot", &snaps.take_body, cx)
         .child(field("Name", text(cx, "st-snapshot-name", StorageField::SnapshotName, name, ""), cx))
         .child(answers(
             cx,

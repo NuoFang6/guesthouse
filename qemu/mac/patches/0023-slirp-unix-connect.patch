@@ -1,0 +1,62 @@
+Subject: [PATCH] net/slirp: open one Unix stream per guest TCP connection
+
+Forward to a listening Unix socket without launching a command for each
+connection. Keep the existing unix: chardev semantics and advertise the
+new syntax in -help only with a libslirp that can use it.
+
+diff --git a/meson.build b/meson.build
+index 4d267e1..49a8275 100644
+--- a/meson.build
++++ b/meson.build
+@@ -2498,4 +2498,6 @@ config_host_data.set('CONFIG_PIXMAN', pixman.found())
+ config_host_data.set('CONFIG_PASST', enable_passt)
+ config_host_data.set('CONFIG_SLIRP', slirp.found())
++config_host_data.set('CONFIG_SLIRP_UNIX', slirp.found() and host_os != 'windows' and
++                     slirp.version().version_compare('>=4.2'))
+ config_host_data.set('CONFIG_SNAPPY', snappy.found())
+ config_host_data.set('CONFIG_SOLARIS', host_os == 'sunos')
+diff --git a/net/slirp.c b/net/slirp.c
+index c48e600..2d8f56f 100644
+--- a/net/slirp.c
++++ b/net/slirp.c
+@@ -1196,4 +1196,18 @@ static int slirp_guestfwd(SlirpState *s, const char *config_str, Error **errp)
+             return -1;
+         }
++#ifdef CONFIG_SLIRP_UNIX
++    } else if (g_str_has_prefix(p, "unix-connect:")) {
++        /* Unlike a unix: chardev, open a fresh stream per connection. */
++        const char *path = p + strlen("unix-connect:");
++
++        if (!*path || strlen(path) >= sizeof_field(struct sockaddr_un, sun_path)) {
++            goto fail_syntax;
++        }
++        if (slirp_add_unix(s->slirp, path, &server, port) < 0) {
++            error_setg(errp, "Conflicting/invalid host:port in guest "
++                       "forwarding rule '%s'", config_str);
++            return -1;
++        }
++#endif
+     } else {
+         Error *err = NULL;
+diff --git a/qemu-options.hx b/qemu-options.hx
+index a3cc0d1..1140df8 100644
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -3009,4 +3009,7 @@ DEF("netdev", HAS_ARG, QEMU_OPTION_netdev,
+     "                configure a user mode network backend with ID 'str',\n"
+     "                its DHCP server and optional services\n"
++#ifdef CONFIG_SLIRP_UNIX
++    "                guestfwd=tcp:server:port-unix-connect:path opens a socket per connection\n"
++#endif
+ #endif
+ #ifdef _WIN32
+@@ -3543,4 +3546,9 @@ SRST
+         can be given multiple times.
+
++        With libslirp 4.2 or newer on Unix, use
++        ``guestfwd=tcp:server:port-unix-connect:path`` for a new connection
++        to a Unix domain socket for each TCP connection from the guest.
++        The existing ``unix:`` character device still uses one connection.
++
+         You can either use a chardev directly and have that one used
+         throughout QEMU's lifetime, like in the following example:

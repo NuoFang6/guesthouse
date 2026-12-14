@@ -277,9 +277,24 @@ pub fn list_snapshots(machines: &Path, machine: &Machine, out: &mut dyn Write) -
             .own_bytes
             .map(|b| format!("{:.1} GiB", b as f64 / (1024.0 * 1024.0 * 1024.0)))
             .unwrap_or_else(|| "unknown size".to_owned());
-        writeln!(out, "{:<6} {}  (taken {}, {size})", snap.id, snap.name, snap.taken)?;
+        let how = match snap.running {
+            Some(running) if running.flushed => ", taken while running",
+            Some(_) => ", taken while running, not flushed by the guest",
+            None => "",
+        };
+        writeln!(out, "{:<6} {}  (taken {}, {size}{how})", snap.id, snap.name, snap.taken)?;
+        for left in &snap.left_out {
+            writeln!(out, "       not kept: {} ({})", left.path, left_out_words(left.why))?;
+        }
     }
     Ok(())
+}
+
+fn left_out_words(why: snapshots::LeftOutWhy) -> &'static str {
+    match why {
+        snapshots::LeftOutWhy::OtherVolume => "on another volume",
+        snapshots::LeftOutWhy::Shared => "another machine has it too",
+    }
 }
 
 pub fn take_snapshot(
@@ -465,7 +480,7 @@ pub(crate) fn status_state_label(machines: &Path, machine: &Machine) -> MachineS
     let pid_file = store::run_folder(machines, &machine.id).join(crate::agent::PID_FILE);
     let running = process::read_file(&pid_file).is_some_and(|p| process::is_running(&p));
     let state = if running { "running" } else { "off" };
-    MachineState { machine: machine.id.clone(), state: state.to_owned(), reason: None }
+    MachineState { machine: machine.id.clone(), state: state.to_owned(), ..MachineState::default() }
 }
 
 #[cfg(test)]

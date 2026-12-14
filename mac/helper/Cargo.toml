@@ -1,0 +1,19 @@
+[package]
+name = "guesthouse-helper-mac"
+description = "What a Mac helper needs to serve one machine over QEMU's socket and take over from a helper that ended."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# A range of memory for a helper's own tests, without QEMU.
+test-memory = []
+
+[target.'cfg(target_os = "macos")'.dependencies]
+guesthouse-jail.workspace = true
+libc = "0.2"
+
+[lints]
+workspace = true

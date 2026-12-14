@@ -17,12 +17,19 @@ The Mac host runs its machines in QEMU on Hypervisor.framework, with the guest's
 | `0017` | Guesthouse | Adds `guesthouse-usb-camera`, a high-speed USB Video Class webcam. Its `chardev` receives tight 640 × 480 YUY2 frames at 10 fps from the viewer. The controller has eight USB 2 root ports alongside its four USB 3 ports. At full speed, the camera offers 160 × 120. |
 | `0018` | Guesthouse | Preserves high-speed xHCI ASAP isochronous transfer cadence across host poll delays of up to 2 ms. |
 | `0019` | Guesthouse | Exposes per-backend playback volume and mute over QMP and applies them after the guest codec gain. |
+| `0020` | s3k000 | `mtu=` on `-netdev user` sets libslirp’s transmit and receive MTU together. A Linux machine with `"large_mtu": true` gets the same MTU on its VirtIO network card. |
 
 Each of the list's patches is as its author sent it, with his name, date, message and sign-off, and none of them is in QEMU yet. Patches 5 to 10 of the series are about QEMU's `apple-gfx` and its machine for macOS guests, which the Mac host doesn't use, so they aren't here. Nor is `apple-gfx` built: the Mac host has no device of Apple's ParavirtualizedGraphics framework. `0005`, `0009` and `0010` were for it and are gone; the numbers of the others stay.
 
 The first four are here because the Windows guest has only ever been run on a QEMU that has them. A Linux guest with our driver runs without them: its register accesses are all single loads and stores.
 
 None of this goes to QEMU. `pvg-fwd`, `0007`, `0008`, `0011`, `0012`, `0013`, `0014` and `0015` have no Signed-off-by for that reason.
+
+## Disk flushes on macOS
+
+Patch `0022` adds `file.full-fsync=on` to `-drive format=raw,...`. A flush for that file asks the drive to empty its write cache with `F_FULLFSYNC`. A failed or unsupported full flush reports an I/O error. The raw format also handles force-unit-access writes in this mode, so the file sees the completed write before deciding whether it needs a flush.
+
+The Mac host leaves the option out for the default `fsync` mode. It uses QEMU's existing `cache.no-flush=on` for `none`, which risks data loss. See the [Mac host settings](../../mac/README.md).
 
 ## Building it
 
@@ -43,3 +50,7 @@ In the app, QEMU is signed with the hardened runtime and the one entitlement Hyp
 `--configure-only` stops after QEMU's configure. `QEMU_SLIRP=disabled` builds without the network, if you don't have libslirp and don't want QEMU to fetch it.
 
 The patches are GPL-2.0-or-later, as the parts of QEMU they change are. QEMU itself is under its own licences, in its `COPYING` and `LICENSE`.
+
+## WebDAV connections
+
+Patch `0023` adds `guestfwd=tcp:server:port-unix-connect:path` on Unix with libslirp 4.2 or newer. Each guest TCP connection opens a separate stream to the same Unix socket. The Mac agent checks for this option in QEMU’s help before starting a shared folder server.

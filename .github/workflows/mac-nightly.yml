@@ -104,8 +104,6 @@ jobs:
         run: sh mac/rmhost/build.sh --helpers target/mac-helpers
       - name: Build the framebuffer ROM
         run: sh mac/kosmfb/build.sh --helpers target/mac-helpers
-      - name: Build guesthouse-vdec
-        run: sh mac/vdec/build.sh target/mac-helpers
       - name: Pack the helpers
         run: |
           set -eu

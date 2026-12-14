@@ -460,6 +460,11 @@ pub unsafe extern "C" fn cb_on_cursor_state(ctx: *mut c_void, _x: i32, _y: i32, 
     inp.update_cursor(s.ui, showing, pic);
 }
 
+// A held guest cannot take input. The window and its Continue button stay responsive.
+unsafe fn input_session(ctx: *mut c_void) -> Option<Arc<ScreenSession>> {
+    unsafe { weak_session(ctx) }.filter(|s| s.status.lock().unwrap().state != "paused")
+}
+
 pub unsafe extern "C" fn cb_mouse_move(
     ctx: *mut c_void,
     x: c_double,
@@ -467,7 +472,7 @@ pub unsafe extern "C" fn cb_mouse_move(
     vw: c_double,
     vh: c_double,
 ) {
-    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let Some(s) = (unsafe { input_session(ctx) }) else { return };
     let (showing, pic) = {
         let f = s.frames.lock().unwrap();
         (f.showing, f.picture_size)
@@ -484,13 +489,13 @@ pub unsafe extern "C" fn cb_mouse_move(
 }
 
 pub unsafe extern "C" fn cb_mouse_button(ctx: *mut c_void, btn: c_int, down: bool) {
-    if let Some(s) = unsafe { weak_session(ctx) } {
+    if let Some(s) = unsafe { input_session(ctx) } {
         s.input.lock().unwrap().on_button(btn, down);
     }
 }
 
 pub unsafe extern "C" fn cb_mouse_motion(ctx: *mut c_void, dx: c_double, dy: c_double) {
-    if let Some(s) = unsafe { weak_session(ctx) }
+    if let Some(s) = unsafe { input_session(ctx) }
         && let Some(conn) = s.input.lock().unwrap().conn.as_mut()
     {
         conn.motion(dx, dy);
@@ -504,19 +509,19 @@ pub unsafe extern "C" fn cb_scroll(
     precise: bool,
     gesture: u32,
 ) {
-    if let Some(s) = unsafe { weak_session(ctx) } {
+    if let Some(s) = unsafe { input_session(ctx) } {
         s.input.lock().unwrap().on_scroll(dx, dy, precise, gesture);
     }
 }
 
 pub unsafe extern "C" fn cb_key(ctx: *mut c_void, code: u16, down: bool, is_repeat: bool) {
-    if let Some(s) = unsafe { weak_session(ctx) } {
+    if let Some(s) = unsafe { input_session(ctx) } {
         s.input.lock().unwrap().on_key(code, down, is_repeat);
     }
 }
 
 pub unsafe extern "C" fn cb_flags_changed(ctx: *mut c_void, code: u16, flags: u64) {
-    if let Some(s) = unsafe { weak_session(ctx) } {
+    if let Some(s) = unsafe { input_session(ctx) } {
         s.input.lock().unwrap().on_flags_changed(s.ui, code, flags);
     }
 }
@@ -527,13 +532,13 @@ pub unsafe extern "C" fn cb_key_equivalent(
     flags: u64,
     key: *const c_char,
 ) -> bool {
-    let Some(s) = (unsafe { weak_session(ctx) }) else { return false };
+    let Some(s) = (unsafe { input_session(ctx) }) else { return false };
     let k = if key.is_null() { "" } else { unsafe { CStr::from_ptr(key) }.to_str().unwrap_or("") };
     s.input.lock().unwrap().on_key_equivalent(code, flags, k)
 }
 
 pub unsafe extern "C" fn cb_capture_keyboard(ctx: *mut c_void) {
-    if let Some(s) = unsafe { weak_session(ctx) } {
+    if let Some(s) = unsafe { input_session(ctx) } {
         s.input.lock().unwrap().handle_capture(s.ui);
     }
 }
@@ -545,7 +550,7 @@ pub unsafe extern "C" fn cb_release_keyboard(ctx: *mut c_void, resigning: bool) 
 }
 
 pub unsafe extern "C" fn cb_toggle_pointer(ctx: *mut c_void) {
-    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let Some(s) = (unsafe { input_session(ctx) }) else { return };
     let mut inp = s.input.lock().unwrap();
     if inp.pointer_taken {
         inp.give_pointer_back(s.ui);
@@ -615,7 +620,7 @@ pub unsafe extern "C" fn cb_size_settled(
 }
 
 pub unsafe extern "C" fn cb_drop_files(ctx: *mut c_void, paths_json: *const c_char) {
-    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let Some(s) = (unsafe { input_session(ctx) }) else { return };
     if paths_json.is_null() {
         return;
     }
@@ -661,17 +666,26 @@ pub unsafe extern "C" fn cb_release_leaving(ctx: *mut c_void) {
 }
 
 pub unsafe extern "C" fn cb_send_keys_index(ctx: *mut c_void, idx: c_int) {
-    if let Some(s) = unsafe { weak_session(ctx) } {
+    if let Some(s) = unsafe { input_session(ctx) } {
         s.input.lock().unwrap().on_send_keys_index(idx);
+    }
+}
+
+pub unsafe extern "C" fn cb_continue_machine(ctx: *mut c_void) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        ask_power(s, "continue");
     }
 }
 
 pub unsafe extern "C" fn cb_shut_down(ctx: *mut c_void) {
     let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    ask_power(s, "shutdown");
+}
+
+fn ask_power(s: Arc<ScreenSession>, op: &'static str) {
     let id = s.machine.id.clone();
     thread::spawn(move || {
-        let reply =
-            s.agent.ask(serde_json::json!({ "op": "shutdown", "machine": id }), Duration::from_secs(5));
+        let reply = s.agent.ask(serde_json::json!({ "op": op, "machine": id }), Duration::from_secs(5));
         if let Some(err) = reply.get("error").and_then(serde_json::Value::as_str) {
             unsafe { gh_screen_ui_alert(s.ui, cstr("Could Not Do That").as_ptr(), cstr(err).as_ptr()) };
         }

@@ -5,15 +5,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::thread;
 
+use super::work::{self, Key, Kind};
 use guesthouse_core::network::{NetworkMode, NetworkSettings, PortForward, Protocol};
-use guesthouse_core::protocol::Op;
+use guesthouse_core::protocol::{Op, Response};
 use guesthouse_core::{clipboard, guest_manage, network, remote, store};
 use guesthouse_ui::areas::network::remote::RemoteViewAction;
 use guesthouse_ui::areas::network::{NetworkAction, NetworkField};
 use guesthouse_ui::{PathKind, PathRequest};
 
-use crate::app::App;
 use crate::app::message::AppMsg;
+use crate::app::{App, MachineEntry};
 
 #[derive(Default, Clone)]
 pub struct ForwardDraft {
@@ -24,6 +25,7 @@ pub struct ForwardDraft {
 
 #[derive(Default)]
 pub struct NetworkState {
+    pub(crate) mtu: Option<MtuProbe>,
     pub typed: HashMap<(String, NetworkField), String>,
     pub adding_forward: Option<(String, ForwardDraft)>,
     pub host_interfaces: Vec<String>,
@@ -34,6 +36,68 @@ pub struct NetworkState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathFor {
     SharedFolder(String),
+}
+
+pub(crate) enum MtuProbe {
+    Waiting(u64),
+    Available,
+    Unsupported,
+    Unknown,
+}
+
+fn linux_nat(entry: &MachineEntry) -> bool {
+    entry.machine.kind == guesthouse_core::launch::LINUX
+        && entry.machine.network.mode == NetworkMode::Nat
+        && entry.machine.launch.is_some()
+}
+
+/// Ask once when the Network tab becomes relevant. Leaving it, opening settings or
+/// losing the connection invalidates the answer. The agent also knows its fallback
+/// QEMU and whether it must ignore the app's choice.
+pub fn refresh_mtu(app: &mut App) {
+    if app.tab != guesthouse_ui::TabId::Network
+        || app.settings_open
+        || !app.agent_connected
+        || !app.current().is_some_and(linux_nat)
+    {
+        app.areas.network.mtu = None;
+    } else if app.areas.network.mtu.is_none() {
+        let id = app.agent.send(Op::CheckUserMtu { qemu: app.launch_qemu() });
+        app.areas.network.mtu = Some(MtuProbe::Waiting(id));
+    }
+}
+
+pub fn mtu_reply(app: &mut App, reply: &Response) -> bool {
+    if matches!(app.areas.network.mtu, Some(MtuProbe::Waiting(id)) if id == reply.id) {
+        app.areas.network.mtu = Some(match reply.user_mtu.filter(|_| reply.ok) {
+            Some(true) => MtuProbe::Available,
+            Some(false) => MtuProbe::Unsupported,
+            None => MtuProbe::Unknown,
+        });
+        return true;
+    }
+    // A reply from a previous visit carries no new machine state.
+    reply.user_mtu.is_some()
+}
+
+pub fn large_mtu(app: &App, entry: &MachineEntry) -> Option<guesthouse_ui::areas::network::LargeMtuVm> {
+    if !linux_nat(entry) {
+        return None;
+    }
+    let unavailable = match app.areas.network.mtu {
+        _ if !app.agent_connected => Some("Waiting for the agent to reconnect."),
+        Some(MtuProbe::Unsupported) => {
+            Some("The selected QEMU does not advertise an MTU for user networking. Patch 0020 is required.")
+        }
+        Some(MtuProbe::Unknown) => Some("This agent cannot check QEMU for Large MTU support."),
+        Some(MtuProbe::Available) if entry.is_installing() => Some("Wait for installation to finish."),
+        Some(MtuProbe::Available) => work::of(app, &entry.machine.id).map(Kind::doing),
+        _ => Some("Checking QEMU for Large MTU support…"),
+    };
+    Some(guesthouse_ui::areas::network::LargeMtuVm {
+        on: entry.machine.launch.as_ref()?.large_mtu,
+        unavailable: unavailable.map(String::from),
+    })
 }
 
 pub fn refresh_interfaces(app: &mut App) {
@@ -51,6 +115,22 @@ pub fn act(app: &mut App, action: NetworkAction) {
     let dir = app.machines_dir();
 
     match action {
+        NetworkAction::ToggleLargeMtu => {
+            let Some(mtu) = large_mtu(app, &entry).filter(|m| m.unavailable.is_none()) else { return };
+            work::run(
+                app,
+                Key::Machine(id.clone()),
+                Kind::LargeMtu,
+                move || store::set_large_mtu(&dir, &id, !mtu.on),
+                |app, result| match result {
+                    Ok(()) => {
+                        app.reload_machines();
+                        app.set_toast("Network saved. Takes effect at the next start.", false);
+                    }
+                    Err(error) => app.set_toast(error, true),
+                },
+            );
+        }
         NetworkAction::ChooseMode(idx) if !entry.is_busy() => {
             let mut net = entry.machine.network.clone();
             net.mode = match idx {

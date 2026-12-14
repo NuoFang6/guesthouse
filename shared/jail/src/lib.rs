@@ -13,6 +13,9 @@
 //!
 //! On Windows a process can't jail itself, so [`windows`] starts it jailed, with the same three
 //! promises kept by an AppContainer, process mitigations and a job.
+//!
+//! On macOS a process puts itself in a sandbox profile after its setup, made by [`macos`] from a
+//! plan with the paths as parameters.
 
 #[cfg(target_os = "linux")]
 pub mod filters;
@@ -20,6 +23,8 @@ pub mod filters;
 pub mod landlock;
 #[cfg(target_os = "linux")]
 pub mod launch;
+#[cfg(target_os = "macos")]
+pub mod macos;
 #[cfg(target_os = "linux")]
 mod plan;
 #[cfg(target_os = "linux")]

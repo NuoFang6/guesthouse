@@ -21,7 +21,7 @@ pub use host::HostText;
 pub use icon::{GuestKind, MachineGlyph, MachineIcon, MachineTint, glyph_svg};
 pub use library::{
     ConsoleVm, CredentialsVm, InstallProgressPhase, InstallProgressVm, InstallStepVm, MachineStatus,
-    MachineVm, OverviewBannerVm, ResourceMonitorVm, ServiceView, UseRowVm,
+    MachineVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm, ServiceView, UseRowVm,
 };
 pub use modals::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm, ToastVm};
 pub use network::{NetworkDraftVm, PortForwardVm};
@@ -118,6 +118,18 @@ impl AppModel {
         } else {
             tabs.first().copied().unwrap_or_default()
         }
+    }
+
+    /// The titlebar offers the shown machine's Start or Stop and Show Screen. Overview's own card
+    /// has them already, so there they are left out of the titlebar, as Settings and Report are
+    /// kept in one place (#1049). A machine that installs has neither on that card, and keeps them.
+    pub fn titlebar_has_machine_buttons(&self) -> bool {
+        let Some(m) = self.current_machine() else { return false };
+        let card_has_them = self.service == ServiceView::Ready
+            && m.install_view.is_none()
+            && self.shown_tab() == TabId::Overview
+            && !matches!(m.status, MachineStatus::Installing { .. });
+        !card_has_them
     }
 
     /// Count of actively running or starting machines.
