@@ -13,3 +13,17 @@ A report holds the app's log, that machine's logs from its last runs and its set
 The Windows app has it too: Report a problem in its title bar. See Reporting a bug in `windows-host.md` for what a Windows report holds.
 
 On a Mac it's Send Report in the same log window. A Mac report has the app's and its agent's logs, the machine's logs and settings, crash reports of Guesthouse's own programs and QEMU from the last two weeks, and from a running Windows guest the same as above, asked of the guest's agent. A guest installed before the agent knew how to answer gives only its agent's own logs, and the report says so.
+
+## If a Windows guest restarts into Recovery on Linux
+
+Write down what prompted the restart, the time and time zone, and any error code or file name on the Recovery screen. Say whether you chose to turn the machine off or it went off by itself.
+
+If the machine is off, you can save the available logs before another start replaces them. Replace `NAME` with the machine's name.
+
+```sh
+~/.local/lib/guesthouse/current/guesthouse-report --machine NAME --kind wont-start --save-only
+```
+
+This saves a local report without starting the machine or sending anything. It can include the guest's serial log even while the machine is off. Guesthouse can only ask Windows for events while the guest is running.
+
+If you later start the machine from Off, say whether it reached the desktop and whether you changed anything in between.
