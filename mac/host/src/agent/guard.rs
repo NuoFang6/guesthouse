@@ -306,9 +306,7 @@ impl Agent {
         let agent = self.clone();
         let (id, dir) = (id.to_string(), run_dir.to_path_buf());
         thread::spawn(move || {
-            while process::is_running(&pid) {
-                thread::sleep(Duration::from_millis(500));
-            }
+            process::wait_for_exit(&pid);
             agent.host_ended(&id, run, &dir);
         });
     }

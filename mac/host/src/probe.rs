@@ -63,6 +63,7 @@ pub(crate) fn run_briefly(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -
         .ok()?;
     let readers = [reader_of(child.stdout.take()?), reader_of(child.stderr.take()?)];
     let deadline = Instant::now() + ANSWER_WAIT;
+    let mut exit = crate::watch::Watch::exit(child.id() as i32).ok();
     let status = loop {
         if let Some(status) = child.try_wait().ok()? {
             break status;
@@ -72,7 +73,12 @@ pub(crate) fn run_briefly(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -
             let _ = child.wait();
             return None;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Some(watch) = exit.take() {
+            let _ = watch.wait(left);
+        } else {
+            std::thread::sleep(left.min(Duration::from_millis(20)));
+        }
     };
     let [stdout, stderr] =
         readers.map(|reader| reader.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok());

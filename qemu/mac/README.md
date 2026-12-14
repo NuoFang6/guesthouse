@@ -54,3 +54,15 @@ The patches are GPL-2.0-or-later, as the parts of QEMU they change are. QEMU its
 ## WebDAV connections
 
 Patch `0023` adds `guestfwd=tcp:server:port-unix-connect:path` on Unix with libslirp 4.2 or newer. Each guest TCP connection opens a separate stream to the same Unix socket. The Mac agent checks for this option in QEMU’s help before starting a shared folder server.
+
+## NVMe transfers
+
+Patch `0024` counts the pages left after the first, possibly partial, page of an NVMe transfer. QEMU reserves the scatter-gather entries once and reads only the physical region page (PRP) entries it needs. For an aligned 32 KiB transfer with 4 KiB pages, PRP1 names the first page and the list supplies seven more addresses (56 bytes). A list that starts partway through a page can still link to a longer list on the next page. Lists of up to 32 entries use a local buffer. The patch leaves the data transfers, disk cache and flush policy unchanged.
+
+## Idle time on Apple silicon
+
+Patch `0025` handles a PSCI CPU_SUSPEND call directly in HVF's X0 and X1 when the vCPU state is current. The controller still returns the same status, and HVC and SMC retain their different rules for advancing the program counter. Tracing the call, single stepping, guest debugging, nested virtualization, TSO and pending register updates use the existing full register transfer.
+
+With the in-kernel interrupt controller, Hypervisor.framework handles ordinary WFI waits. The patch leaves these waits, interrupt delivery and timer deadlines unchanged. A guest using only WFI gets no saving from the PSCI change.
+
+To measure a quiet interval, issue QMP `x-accel-stats` once at each end. It calls each vCPU thread once per query. Compare counters by vCPU index within one run. `thread-cpu-ns` is the host CPU time charged to that thread. `psci-suspend-fast` counts calls handled directly, including rejected parameters. `wfi-ns` is time waiting for interrupts, reported only when supported by the macOS 27 SDK, runtime and virtual interrupt controller. A missing value means unavailable. To express a thread's CPU use as a percentage of one core, divide its CPU time delta by elapsed wall time in the same units and multiply by 100. Do not subtract WFI time from thread CPU time.

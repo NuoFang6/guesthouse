@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 
 /// A fresh agent that nobody has talked to, and one left with nothing to do, goes after this.
 const IDLE_LIMIT: Duration = Duration::from_secs(10);
-const ACCEPT_POLL: Duration = Duration::from_millis(100);
+/// As in the XPC agent, check for system wake and idle exit once a second.
+/// A connection wakes poll immediately.
+const HOUSEKEEPING_MS: libc::c_int = 1000;
 
 /// Why `serve` did not run.
 #[derive(Debug)]
@@ -44,20 +46,33 @@ pub fn serve(agent: &Agent, path: &Path) -> Result<(), ServeError> {
     listener.set_nonblocking(true)?;
     let mut idle_since = Instant::now();
     loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                // Only this user's own programs may talk to the agent, whatever the file's mode.
-                if !peer_is_this_user(&stream) {
-                    continue;
-                }
-                // A socket accepted from a non-blocking listener is non-blocking on macOS too.
-                stream.set_nonblocking(false)?;
-                let agent = agent.clone();
-                thread::spawn(move || talk(&agent, stream));
-                idle_since = Instant::now();
+        let mut fd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: listener owns the descriptor and fd has room for one result.
+        let ready = unsafe { libc::poll(&raw mut fd, 1, HOUSEKEEPING_MS) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(ACCEPT_POLL),
-            Err(error) => return Err(error.into()),
+            return Err(error.into());
+        }
+        if ready > 0 {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    // Only this user's own programs may talk to the agent, whatever the file's mode.
+                    if !peer_is_this_user(&stream) {
+                        continue;
+                    }
+                    // A socket accepted from a non-blocking listener is non-blocking on macOS too.
+                    stream.set_nonblocking(false)?;
+                    let agent = agent.clone();
+                    thread::spawn(move || talk(&agent, stream));
+                    idle_since = Instant::now();
+                }
+                Err(error)
+                    if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         agent.check_for_wake();
         if !agent.is_idle() {

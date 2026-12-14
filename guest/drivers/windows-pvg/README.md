@@ -27,6 +27,22 @@ It's early. It's test signed, so the guest runs with test signing on, and it has
 - Some programs fail to make a swap chain with "Failed to find an output". I'm looking at that now.
 - No Direct3D 9 driver of its own. Direct3D 9 goes through Windows' Direct3D 9 on 12. The package also carries a Direct3D 12 runtime (`ruxnd3d12.dll`), a Vulkan 1.4 driver (`ruxnvk.dll`) and an OpenGL 4.6 driver (`ruxngl.dll`), which [BUILDING.md](BUILDING.md) says how to build. Browsers get OpenGL ES through ANGLE on Direct3D 11.
 
+## VSync while idle
+
+Windows controls the virtual display's VSync timer through ControlInterrupt.
+When Windows disables VSync, one pending callback can still run. The timer
+then stays idle until Windows enables VSync again, even if the application
+has not submitted another frame. Flips still wake the display worker directly
+or through a DPC.
+
+To check a quiet interval, run `wddmtool.exe pvg` as administrator before
+and after it. Compare the changes in `vsyncs` (timer callbacks),
+`vsync_reports` (notifications to Windows), `vsync_parks` (entries into
+timer idle, including startup without a request), and `vsync_parked_100ns`
+(time spent idle while the display worker is running, in 100 ns units).
+These counters describe the display timer. Measuring vCPU load also requires
+host thread CPU times.
+
 ## Legacy Direct3D 11 windows
 
 Some Blt swap chains draw a frame but present to a CPU-readable destination

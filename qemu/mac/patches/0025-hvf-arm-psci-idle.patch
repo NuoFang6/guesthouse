@@ -1,0 +1,197 @@
+Subject: [PATCH] hvf/arm: avoid a full register round trip for PSCI CPU_SUSPEND
+
+Handle the two input registers and result directly on the owning thread
+when HVF holds the current state. Keep the existing paths for tracing,
+stepping, debugging, TSO, nested virtualization and dirty QEMU state.
+Keep the original return status and PC handling for both conduits.
+
+Report thread CPU time, fast-path uses and, when available, time waiting
+for interrupts in x-accel-stats. Reuse its existing run_on_cpu call.
+Neither WFI handling nor interrupt delivery changes.
+
+diff --git a/include/system/hvf_int.h b/include/system/hvf_int.h
+--- a/include/system/hvf_int.h
++++ b/include/system/hvf_int.h
+@@ -51,6 +51,7 @@
+     hvf_vcpuid fd;
+ #ifdef __aarch64__
+     hv_vcpu_exit_t *exit;
++    uint64_t psci_suspend_fast;
+     bool vtimer_masked;
+     bool guest_debug_enabled;
+     struct QEMUTimer *wfi_timer;
+diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -1618,12 +1618,46 @@
+     }
+     return 1;
+ }
++
++static int32_t hvf_psci_suspend(uint64_t state, int *excp_ret)
++{
++    /* Affinity levels are not supported in QEMU. */
++    if (state & 0xfffe0000) {
++        return QEMU_PSCI_RET_INVALID_PARAMS;
++    }
++    *excp_ret = EXCP_HLT;
++    return 0;
++}
++
+ /*
+- * Handle a PSCI call.
+- *
+- * Returns 0 on success
+- *         -1 when the PSCI call is unknown,
++ * CPU_SUSPEND only consumes X0 and X1 and returns its status in X0.
++ * Leave the register file with HVF when it is authoritative. The caller
++ * still handles the PC, single stepping and the normal exit path.
+  */
++static bool hvf_try_psci_suspend(CPUState *cpu, int *excp_ret)
++{
++    int32_t status;
++
++    if (cpu->vcpu_dirty || cpu->accel->guest_debug_enabled ||
++        cpu_single_stepping(cpu) || hvf_state->tso || hvf_nested_virt_enabled() ||
++        trace_event_get_state_backends(TRACE_ARM_PSCI_CALL)) {
++        return false;
++    }
++
++    switch (hvf_get_reg(cpu, 0)) {
++    case QEMU_PSCI_0_1_FN_CPU_SUSPEND:
++    case QEMU_PSCI_0_2_FN_CPU_SUSPEND:
++    case QEMU_PSCI_0_2_FN64_CPU_SUSPEND:
++        status = hvf_psci_suspend(hvf_get_reg(cpu, 1), excp_ret);
++        hvf_set_reg(cpu, 0, status);
++        cpu->accel->psci_suspend_fast++;
++        return true;
++    default:
++        return false;
++    }
++}
++
++/* Return false for an unknown PSCI call. */
+ static bool hvf_handle_psci_call(CPUState *cpu, int *excp_ret)
+ {
+     ARMCPU *arm_cpu = ARM_CPU(cpu);
+@@ -1701,13 +1735,7 @@
+     case QEMU_PSCI_0_1_FN_CPU_SUSPEND:
+     case QEMU_PSCI_0_2_FN_CPU_SUSPEND:
+     case QEMU_PSCI_0_2_FN64_CPU_SUSPEND:
+-        /* Affinity levels are not supported in QEMU */
+-        if (param[1] & 0xfffe0000) {
+-            ret = QEMU_PSCI_RET_INVALID_PARAMS;
+-            break;
+-        }
+-        env->xregs[0] = 0;
+-        *excp_ret = EXCP_HLT;
++        ret = hvf_psci_suspend(param[1], excp_ret);
+         break;
+     case QEMU_PSCI_0_1_FN_MIGRATE:
+     case QEMU_PSCI_0_2_FN_MIGRATE:
+@@ -2631,6 +2659,10 @@
+         }
+         break;
+     case EC_AA64_HVC:
++        if (arm_cpu->psci_conduit == QEMU_PSCI_CONDUIT_HVC &&
++            hvf_try_psci_suspend(cpu, &ret)) {
++            break;
++        }
+         cpu_synchronize_state(cpu);
+         if (arm_cpu->psci_conduit == QEMU_PSCI_CONDUIT_HVC) {
+             /* Do NOT advance $pc for HVC */
+@@ -2645,6 +2677,11 @@
+         }
+         break;
+     case EC_AA64_SMC:
++        if (arm_cpu->psci_conduit == QEMU_PSCI_CONDUIT_SMC &&
++            hvf_try_psci_suspend(cpu, &ret)) {
++            advance_pc = true;
++            break;
++        }
+         cpu_synchronize_state(cpu);
+         if (arm_cpu->psci_conduit == QEMU_PSCI_CONDUIT_SMC) {
+             /* Secure Monitor Call exception, we need to advance $pc */
+diff --git a/accel/hvf/hvf-accel-ops.c b/accel/hvf/hvf-accel-ops.c
+--- a/accel/hvf/hvf-accel-ops.c
++++ b/accel/hvf/hvf-accel-ops.c
+@@ -59,6 +59,7 @@
+ #include "system/hvf.h"
+ #include "system/hvf_int.h"
+ #include "qemu/error-report.h"
++#include "qemu/host-utils.h"
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
+ #include <mach/thread_policy.h>
+@@ -106,10 +107,33 @@
+ {
+ }
+ 
+-static void do_hvf_get_vcpu_exec_time(CPUState *cpu, run_on_cpu_data arg)
+-{
+-    int r = hv_vcpu_get_exec_time(cpu->accel->fd, arg.host_ptr);
+-    assert_hvf_ok(r);
++typedef struct HVFVcpuTimes {
++    uint64_t exec;
++#ifdef __aarch64__
++    uint64_t thread_ns;
++    uint64_t suspend_fast;
++    uint64_t wfi;
++    bool has_wfi;
++#endif
++} HVFVcpuTimes;
++
++/* Both HVF queries must run on the owning vCPU thread. */
++static void do_hvf_get_vcpu_times(CPUState *cpu, run_on_cpu_data arg)
++{
++    HVFVcpuTimes *times = arg.host_ptr;
++
++    assert_hvf_ok(hv_vcpu_get_exec_time(cpu->accel->fd, &times->exec));
++#ifdef __aarch64__
++    times->thread_ns = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++    times->suspend_fast = cpu->accel->psci_suspend_fast;
++#if defined(__MAC_27_0)
++    if (__builtin_available(macOS 27.0, *)) {
++        times->has_wfi = hv_vcpu_get_wait_for_interrupt_time(cpu->accel->fd,
++                                                            &times->wfi)
++                         == HV_SUCCESS;
++    }
++#endif
++#endif
+ }
+ 
+ static void hvf_vcpu_destroy(CPUState *cpu)
+@@ -392,17 +416,28 @@
+ 
+ static void hvf_get_vcpu_stats(CPUState *cpu, GString *buf)
+ {
+-    uint64_t time_mach; /* units of mach_absolute_time() */
+-
+-    run_on_cpu(cpu, do_hvf_get_vcpu_exec_time, RUN_ON_CPU_HOST_PTR(&time_mach));
+-
++    HVFVcpuTimes times = { 0 };
+     mach_timebase_info_data_t timebase;
++    uint64_t time_ns;
++
++    run_on_cpu(cpu, do_hvf_get_vcpu_times, RUN_ON_CPU_HOST_PTR(&times));
+     mach_timebase_info(&timebase);
+-    uint64_t time_ns = time_mach * timebase.numer / timebase.denom;
++    time_ns = muldiv64(times.exec, timebase.numer, timebase.denom);
+ 
+     g_string_append_printf(buf, "HVF cumulative execution time: %llu.%.3llus\n",
+                                  time_ns / 1000000000,
+                                 (time_ns % 1000000000) / 1000000);
++#ifdef __aarch64__
++    g_string_append_printf(buf, "HVF vCPU %d: thread-cpu-ns=%" PRIu64
++                           " psci-suspend-fast=%" PRIu64,
++                           cpu->cpu_index, times.thread_ns, times.suspend_fast);
++    if (times.has_wfi) {
++        g_string_append_printf(buf, " wfi-ns=%" PRIu64,
++                               muldiv64(times.wfi, timebase.numer,
++                                        timebase.denom));
++    }
++    g_string_append_c(buf, '\n');
++#endif
+ }
+ 
+ static void hvf_accel_ops_class_init(ObjectClass *oc, const void *data)

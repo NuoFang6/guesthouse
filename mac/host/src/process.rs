@@ -47,6 +47,22 @@ pub fn is_running(pid: &Pid) -> bool {
     identify(pid.pid).is_some_and(|now| now.started == pid.started)
 }
 
+/// Wait for a process inherited from a previous agent, without reaping it.
+/// Check the start time *after* registration too, in case the pid was reused.
+pub(crate) fn wait_for_exit(pid: &Pid) {
+    use std::time::Duration;
+    const RECHECK: Duration = Duration::from_secs(60);
+    const RETRY: Duration = Duration::from_millis(500);
+    if let Ok(watch) = crate::watch::Watch::exit(pid.pid) {
+        while is_running(pid) && matches!(watch.wait(RECHECK), Ok(false)) {}
+    }
+    // NOTE_EXIT is one-shot. If the process is still visible, or kqueue
+    // wasn't available, keep checking its identity as before.
+    while is_running(pid) {
+        std::thread::sleep(RETRY);
+    }
+}
+
 /// Sends SIGTERM to the process, but only if it is still the one `pid` names.
 pub fn terminate(pid: &Pid) -> bool {
     // SAFETY: kill has no memory effects.

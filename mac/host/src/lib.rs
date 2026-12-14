@@ -67,6 +67,7 @@ pub mod tools;
 pub mod updates;
 pub mod usb;
 mod usb_capture;
+mod watch;
 
 use input::{Button, Fit, Input, Pointer};
 use link::Link;

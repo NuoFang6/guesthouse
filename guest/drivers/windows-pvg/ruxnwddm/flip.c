@@ -6,7 +6,7 @@
 // SetVidPnSourceAddress and waits for a vertical-blank interrupt that names
 // the address now on screen; until it comes, no queued flip completes and
 // the compositor stalls. The device has no vertical blank to give, so a
-// timer stands in for one at 60 Hz, as viogpu3d's flip thread does.
+// timer stands in for one at the active rate while Windows requests it.
 //
 // A primary the user-mode driver made over a surface (allocation.c) is
 // shown as it is: a worker thread has the Kosmodrom display show the
@@ -15,14 +15,13 @@
 // standard primary instead takes a snapshot of the VidMm mapping before
 // submitting the same display command. SetVidPnSourceAddress may come at
 // the interrupt's level, where nothing can wait, so it only records the
-// allocation; the vertical blank's DPC wakes the worker.
+// allocation and queues a DPC to wake the worker even with VSync off.
 
 #include "pvg_kosm.h"
 
 // Declared in ntifs.h, which cannot be included with the display headers.
 NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(HANDLE handle, BOOLEAN alertable, PLARGE_INTEGER timeout);
 
-#define VSYNC_PERIOD_MS		16
 #define VSYNC_CATCH_UP_100NS	10000LL		// the soonest the timer is re-armed for, 1 ms
 #define TICKS_PER_MS		10000LL
 enum { ADDRESS_MODE_CHANGE = 1, ADDRESS_FROM_CONTEXT = 2 };
@@ -45,6 +44,8 @@ static BOOLEAN report_vsync(PVOID context)
 	DXGKARGCB_NOTIFY_INTERRUPT_DATA note;
 	DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 plane = {0};
 
+	if (!a->flip.vsync_enabled || a->flip.stopping)
+		return FALSE;
 	RtlZeroMemory(&note, sizeof(note));
 	note.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
 	note.CrtcVsync.VidPnTargetId = RUXNWDDM_TARGET_ID;
@@ -60,6 +61,7 @@ static BOOLEAN report_vsync(PVOID context)
 			InterlockedCompareExchange64(&a->flip.presented_address, 0, 0);
 	}
 	a->dxgk.DxgkCbNotifyInterrupt(a->dxgk.DeviceHandle, &note);
+	a->flip.vsync_reports++;
 	a->dxgk.DxgkCbQueueDpc(a->dxgk.DeviceHandle);
 	return TRUE;
 }
@@ -77,11 +79,12 @@ static void note_vsync(RUXNWDDM_ADAPTER *a)
 
 	if (!a->flip.first_vsync) {
 		a->flip.first_vsync = now;
-	} else {
+	} else if (!a->flip.vsync_after_idle) {
 		ms = ms_of(a, now - a->flip.last_vsync, 1000);
 		a->flip.vsync_gaps[ms < 12 ? 0 : ms < 20 ? 1 : ms < 28 ? 2 : 3]++;
 	}
 	a->flip.last_vsync = now;
+	a->flip.vsync_after_idle = FALSE;
 }
 
 // Each vertical blank, from the KTIMER's DPC or the high-resolution timer.
@@ -103,40 +106,36 @@ static void vsync_tick(RUXNWDDM_ADAPTER *a)
 		KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
 }
 
-static KDEFERRED_ROUTINE vsync_dpc;
-
-static void vsync_dpc(PKDPC dpc, PVOID context, PVOID arg1, PVOID arg2)
-{
-	UNREFERENCED_PARAMETER(dpc);
-	UNREFERENCED_PARAMETER(arg1);
-	UNREFERENCED_PARAMETER(arg2);
-	vsync_tick(context);
-}
-
-static EXT_CALLBACK vsync_high_res;
-
-// Arms the one-shot timer for the next slot of an absolute VSync schedule at the active refresh rate.
+// With vsync_lock held, arm either one-shot for the next absolute slot.
 // A periodic timer re-arms from its own late expiry, so under the
 // hypervisor every lateness added up (expiries every 17.1 to 17.4 ms, about
 // 52 vertical blanks a second, rn20); here a late callback only shortens
 // the next gap, as viogpu3d does. A callback more than a period late gets
 // one more blank about a catch-up delay later rather than losing the slot;
 // more than two periods late (or shifted across a rate change) moves the schedule on.
-static void vsync_arm(RUXNWDDM_ADAPTER *a)
+static void vsync_arm(RUXNWDDM_ADAPTER *a, BOOLEAN resume)
 {
 	LONGLONG now = (LONGLONG)KeQueryInterruptTime();
+	LONG reset = InterlockedExchange(&a->flip.rate_reset, 0);
 	LONGLONG period = vsync_period_100ns(a);
+	LONGLONG next_due = a->flip.next_due;
 	LONGLONG catch_up = min(VSYNC_CATCH_UP_100NS, period / 4);
 	LONGLONG wait;
 
-	if (InterlockedExchange(&a->flip.rate_reset, 0)) {
-		a->flip.next_due = now + period;
+	if (reset) {
+		next_due = now + period;
+	} else if (resume) {
+		// Keep GetScanLine's phase across idle without replaying missed blanks.
+		wait = (next_due - now) % period;
+		if (wait <= 0)
+			wait += period;
+		next_due = now + wait;
 	} else {
 		LONGLONG last_done = InterlockedCompareExchange64(&a->flip.last_swap_done_it, 0, 0);
 
-		a->flip.next_due += period;
+		next_due += period;
 		if (last_done > 0 && now - last_done < 10 * period) {
-			LONGLONG phase = (a->flip.next_due - last_done) % period;
+			LONGLONG phase = (next_due - last_done) % period;
 			LONGLONG nudge;
 
 			if (phase < 0)
@@ -148,19 +147,61 @@ static void vsync_arm(RUXNWDDM_ADAPTER *a)
 				nudge = period / 32;
 			else if (nudge < -(period / 32))
 				nudge = -(period / 32);
-			a->flip.next_due -= nudge;
+			next_due -= nudge;
 		}
-		if (a->flip.next_due + 2 * period <= now || a->flip.next_due > now + 2 * period) {
-			a->flip.next_due = now + period;
+		if (next_due + 2 * period <= now || next_due > now + 2 * period) {
+			next_due = now + period;
 			a->flip.vsyncs_resynced++;
-		} else if (a->flip.next_due <= now) {
+		} else if (next_due <= now) {
 			a->flip.vsyncs_late++;
 		}
 	}
-	wait = a->flip.next_due - now;
+	a->flip.next_due = next_due;
+	wait = next_due - now;
 	if (wait < catch_up)
 		wait = catch_up;
-	ExSetTimer(a->flip.high_res_timer, -wait, 0, NULL);
+	a->flip.vsync_armed = TRUE;
+	if (a->flip.high_res_timer) {
+		ExSetTimer(a->flip.high_res_timer, -wait, 0, NULL);
+	} else {
+		LARGE_INTEGER due;
+		LONGLONG tick = KeQueryTimeIncrement();
+
+		// A relative KTIMER shorter than a clock tick can fire immediately.
+		if (wait <= tick)
+			wait = tick + 1;
+		due.QuadPart = -wait;
+		KeSetTimer(&a->flip.timer, due, &a->flip.dpc);
+	}
+}
+
+static void vsync_end_idle(RUXNWDDM_ADAPTER *a)
+{
+	if (a->flip.vsync_parked_since) {
+		a->flip.vsync_parked_100ns += KeQueryInterruptTime() - a->flip.vsync_parked_since;
+		a->flip.vsync_parked_since = 0;
+	}
+}
+
+// Called with vsync_lock held. Let an outstanding one-shot drain on disable.
+// The callback owns it through vsync_tick, so a concurrent enable cannot
+// start a second chain or lose the restart to a late cancellation.
+static void vsync_update(RUXNWDDM_ADAPTER *a, BOOLEAN resume)
+{
+	if (!a->flip.running || a->flip.stopping || a->flip.vsync_armed)
+		return;
+	if (!a->flip.vsync_enabled) {
+		if (!a->flip.vsync_parked_since) {
+			a->flip.vsync_parked_since = KeQueryInterruptTime();
+			a->flip.vsync_parks++;
+		}
+		return;
+	}
+	if (resume) {
+		vsync_end_idle(a);
+		a->flip.vsync_after_idle = TRUE;
+	}
+	vsync_arm(a, resume);
 }
 
 void ruxnwddm_flip_rate_changed(RUXNWDDM_ADAPTER *a)
@@ -178,15 +219,36 @@ void ruxnwddm_flip_arm_resize(RUXNWDDM_ADAPTER *a)
 	KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
 }
 
-static void vsync_high_res(PEX_TIMER timer, PVOID context)
+static void vsync_expired(RUXNWDDM_ADAPTER *a)
 {
-	RUXNWDDM_ADAPTER *a = context;
+	KIRQL irql;
 
-	UNREFERENCED_PARAMETER(timer);
 	if (a->flip.stopping)
 		return;
+	// Never hold the timer lock across DxgkCbSynchronizeExecution.
 	vsync_tick(a);
-	vsync_arm(a);
+	KeAcquireSpinLock(&a->flip.vsync_lock, &irql);
+	a->flip.vsync_armed = FALSE;
+	vsync_update(a, FALSE);
+	KeReleaseSpinLock(&a->flip.vsync_lock, irql);
+}
+
+static EXT_CALLBACK vsync_high_res;
+
+static void vsync_high_res(PEX_TIMER timer, PVOID context)
+{
+	UNREFERENCED_PARAMETER(timer);
+	vsync_expired(context);
+}
+
+static KDEFERRED_ROUTINE vsync_dpc;
+
+static void vsync_dpc(PKDPC dpc, PVOID context, PVOID arg1, PVOID arg2)
+{
+	UNREFERENCED_PARAMETER(dpc);
+	UNREFERENCED_PARAMETER(arg1);
+	UNREFERENCED_PARAMETER(arg2);
+	vsync_expired(context);
 }
 
 // DWM can destroy its old primary before a new one is ready. Keep only the
@@ -409,7 +471,8 @@ static void copy_thread(PVOID context)
 
 NTSTATUS ruxnwddm_flip_start(RUXNWDDM_ADAPTER *a)
 {
-	LARGE_INTEGER due, freq;
+	LARGE_INTEGER freq;
+	KIRQL irql;
 	NTSTATUS status;
 
 	KeInitializeEvent(&a->flip.copy_wake, SynchronizationEvent, FALSE);
@@ -423,32 +486,34 @@ NTSTATUS ruxnwddm_flip_start(RUXNWDDM_ADAPTER *a)
 
 	KeQueryPerformanceCounter(&freq);
 	a->flip.qpc_frequency = freq.QuadPart;
-	// A one-shot high-resolution timer on an absolute schedule (vsync_arm).
-	// Only if none can be had, a KTIMER of 16 ms, which fires on the system
-	// clock's ticks (15.6 ms unless something asks for finer), so its gaps
-	// go 15.6 and 31.2 ms.
+	// Both timers use the same schedule. The KTIMER has coarser resolution.
 	a->flip.vsyncs_late = 0;
 	a->flip.vsyncs_resynced = 0;
 	a->flip.high_res_timer = ExAllocateTimer(vsync_high_res, a, EX_TIMER_HIGH_RESOLUTION);
-	if (a->flip.high_res_timer) {
-		a->flip.next_due = (LONGLONG)KeQueryInterruptTime();
-		vsync_arm(a);
-	} else {
+	if (!a->flip.high_res_timer) {
 		KeInitializeDpc(&a->flip.dpc, vsync_dpc, a);
 		KeInitializeTimerEx(&a->flip.timer, NotificationTimer);
-		due.QuadPart = -VSYNC_PERIOD_MS * TICKS_PER_MS;
-		KeSetTimerEx(&a->flip.timer, due, VSYNC_PERIOD_MS, &a->flip.dpc);
 	}
+	KeAcquireSpinLock(&a->flip.vsync_lock, &irql);
+	a->flip.next_due = (LONGLONG)KeQueryInterruptTime();
 	a->flip.running = TRUE;
+	vsync_update(a, TRUE);
+	KeReleaseSpinLock(&a->flip.vsync_lock, irql);
 	return STATUS_SUCCESS;
 }
 
 void ruxnwddm_flip_stop(RUXNWDDM_ADAPTER *a)
 {
+	KIRQL irql;
+
 	if (!a->flip.running)
 		return;
-	// First, so that the one-shot timer's callback re-arms no more.
+	// Exclude all new arms before draining callbacks outside the lock.
+	KeAcquireSpinLock(&a->flip.vsync_lock, &irql);
 	a->flip.stopping = TRUE;
+	a->flip.vsync_armed = FALSE;
+	vsync_end_idle(a);
+	KeReleaseSpinLock(&a->flip.vsync_lock, irql);
 	KeSetEvent(&a->flip.show_wake, IO_NO_INCREMENT, FALSE);
 	if (a->flip.high_res_timer) {
 		ExDeleteTimer(a->flip.high_res_timer, TRUE, TRUE, NULL);
@@ -488,7 +553,9 @@ void ruxnwddm_flip_stop(RUXNWDDM_ADAPTER *a)
 		a->flip.presented_id = 0;
 		a->flip.shown = a->flip.swapped = NULL;
 	}
+	KeAcquireSpinLock(&a->flip.vsync_lock, &irql);
 	a->flip.running = FALSE;
+	KeReleaseSpinLock(&a->flip.vsync_lock, irql);
 }
 
 // DXGI surface formats the display scans out directly: BGRA8/BGRX8 (4 BPP),
@@ -633,8 +700,14 @@ NTSTATUS ruxnwddm_control_interrupt(RUXNWDDM_ADAPTER *a, DXGK_INTERRUPT_TYPE typ
 {
 	// Only the vertical blank is ours to give; other kinds are accepted and
 	// never raised.
-	if (type == DXGK_INTERRUPT_CRTC_VSYNC || type == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2)
+	if (type == DXGK_INTERRUPT_CRTC_VSYNC || type == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
+		KIRQL irql;
+
+		KeAcquireSpinLock(&a->flip.vsync_lock, &irql);
 		a->flip.vsync_enabled = enable;
+		vsync_update(a, TRUE);
+		KeReleaseSpinLock(&a->flip.vsync_lock, irql);
+	}
 	return STATUS_SUCCESS;
 }
 
@@ -658,10 +731,9 @@ NTSTATUS ruxnwddm_get_scan_line(RUXNWDDM_ADAPTER *a, DXGKARG_GETSCANLINE *args)
 		args->ScanLine = 0;
 		return STATUS_SUCCESS;
 	}
-	elapsed = period - (due - now);
-	while (elapsed < 0)
+	elapsed = (now - due) % period;
+	if (elapsed < 0)
 		elapsed += period;
-	elapsed %= period;
 	active = period - period / 20;
 	if (elapsed >= active) {
 		args->InVerticalBlank = TRUE;

@@ -52,6 +52,7 @@ static void fill_caps(RUXNWDDM_ADAPTER *a, DXGK_DRIVERCAPS *caps, UINT size)
 	caps->FlipCaps.FlipIndependent = 1;
 	caps->MaxQueuedFlipOnVSync = 1;
 	caps->SchedulingCaps.MultiEngineAware = 1;
+	caps->SchedulingCaps.VSyncPowerSaveAware = 1;
 	caps->SchedulingCaps.PreemptionAware = 1;
 	caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
 	// Means "implements StopDeviceAndReleasePostDisplayOwnership".

@@ -31,8 +31,6 @@ use std::time::{Duration, Instant};
 
 /// How often a starting helper's socket is looked for.
 const POLL: Duration = Duration::from_millis(50);
-/// How often a helper the agent found running, and so not its child, is looked at.
-const FOUND_POLL: Duration = Duration::from_millis(500);
 /// How the agent's own lines begin, in its log and in a helper's: they are not the helper's words.
 const AGENT_SAYS: &str = "guesthouse-agent: ";
 
@@ -263,11 +261,7 @@ impl Agent {
                 Some(mut child) => {
                     let _ = child.wait();
                 }
-                None => {
-                    while process::is_running(&pid) {
-                        thread::sleep(FOUND_POLL);
-                    }
-                }
+                None => process::wait_for_exit(&pid),
             }
             agent.helper_ended(&helper, run, epoch, &pid);
         });

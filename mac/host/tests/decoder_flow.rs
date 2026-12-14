@@ -192,7 +192,9 @@ fn the_fourth_decoder_that_ends_in_a_minute_is_not_followed_and_the_machine_runs
     wait_state(&agent, "dec4", "running");
     let run = support.run("dec4");
     let mut last = decoder(&run, None);
-    for _ in 0..3 {
+    for count in 1..=3 {
+        // The agent can publish the pid before the stand-in records its start.
+        started(&run, count);
         assert!(process::terminate(&last));
         last = decoder(&run, Some(&last));
     }

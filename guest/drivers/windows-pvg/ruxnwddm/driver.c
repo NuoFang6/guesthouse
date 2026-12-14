@@ -125,6 +125,7 @@ static NTSTATUS add_device(PDEVICE_OBJECT pdo, PVOID *context)
 	a->monitor_power = PowerDeviceD0;
 	a->source_visible = TRUE;
 	KeInitializeSpinLock(&a->mode_lock);
+	KeInitializeSpinLock(&a->flip.vsync_lock);
 	ruxnwddm_blt_init(a);
 	ruxnwddm_alloc_list_init(a);
 	a->pvg = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*a->pvg), POOL_TAG);

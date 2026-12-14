@@ -68,6 +68,11 @@ typedef struct _RUXNWDDM_FLIP {
 	BOOLEAN running;
 	volatile BOOLEAN stopping;
 	volatile BOOLEAN vsync_enabled;
+	KSPIN_LOCK vsync_lock;		// serializes arming, ControlInterrupt and teardown
+	BOOLEAN vsync_armed;		// includes a callback in progress
+	BOOLEAN vsync_after_idle;	// exclude the deliberate pause from frame gaps
+	ULONG64 vsync_parked_since, vsync_parked_100ns;
+	ULONG64 vsync_parks, vsync_reports;
 	volatile LONG64 presented_address;	// Kosm K_SHOW acknowledged by the helper
 	volatile LONG mpo_primary;
 	volatile LONG64 presented_id;
@@ -91,7 +96,7 @@ typedef struct _RUXNWDDM_FLIP {
 	KTIMER timer;
 	KDPC dpc;
 	PEX_TIMER high_res_timer;	// one-shot, re-armed against next_due (flip.c)
-	LONGLONG next_due;		// the next vertical blank, in interrupt time (100 ns)
+	volatile LONGLONG next_due;	// also the scanline phase while the timer is idle
 	volatile LONG rate_reset;	// refresh rate changed; re-seed next_due on next tick
 	ULONG64 vsyncs_late;		// callbacks a period or more late
 	ULONG64 vsyncs_resynced;	// times the schedule was moved on

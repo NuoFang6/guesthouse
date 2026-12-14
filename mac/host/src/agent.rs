@@ -51,8 +51,6 @@ pub const PID_FILE: &str = "machine.pid";
 /// QEMU's own output, and so the reason it did not start.
 const LOG_FILE: &str = "qemu.log";
 const POLL: Duration = Duration::from_millis(200);
-/// How often a QEMU the agent did not start itself is looked at.
-const ADOPTED_POLL: Duration = Duration::from_millis(500);
 /// How long a guest has to react to the power button press before it is pressed once more. The
 /// first press may only have woken a guest whose display was off (measured on Windows 11 ARM:
 /// Windows woke the display and carried on, and the next press shut it down in about 4 s). A
@@ -762,6 +760,7 @@ impl Agent {
     /// Calls the machine running once QEMU answers on its control socket.
     fn wait_until_ready(&self, id: &str, run: u64, socket: &Path) {
         let deadline = Instant::now() + self.shared.config.start_timeout;
+        let mut directory = crate::watch::Watch::parent(socket);
         while Instant::now() < deadline {
             if !self.is_starting(id, run) {
                 return;
@@ -771,7 +770,16 @@ impl Agent {
                 self.share_when_ready(id);
                 return;
             }
-            thread::sleep(POLL);
+            // Creation can precede listen(). Only a QMP handshake counts,
+            // and the usual retry stays in place if nothing else is written.
+            let left = POLL.min(deadline.saturating_duration_since(Instant::now()));
+            if let Some((_, watch)) = &directory {
+                if watch.wait(left).is_err() {
+                    directory = None;
+                }
+            } else {
+                thread::sleep(left);
+            }
         }
         if matches!(self.apply(id, Some(run), Event::StartTimedOut), Status::Failed { .. }) {
             let pid = lock(&self.shared.slots).get(id).and_then(|slot| slot.pid.clone());
@@ -841,9 +849,7 @@ impl Agent {
     /// that is not our child is not ours to know; how it ended is judged from what it left
     /// (`ending::Found`), and said as not known when nothing tells.
     fn watch_found(&self, id: &str, run: u64, pid: &Pid, pid_file: &Path, found: &ending::Found) {
-        while process::is_running(pid) {
-            thread::sleep(ADOPTED_POLL);
-        }
+        process::wait_for_exit(pid);
         let _ = fs::remove_file(pid_file);
         let ending = pid_file.parent().map(|run_dir| found.ending(run_dir)).unwrap_or_default();
         self.share_stop(id);

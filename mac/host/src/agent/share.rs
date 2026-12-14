@@ -14,6 +14,8 @@
 //! standard input is a named pipe in the run folder (`rmhost.in`), so a later agent can send
 //! the same lines to an rmhost it found running.
 
+mod log;
+
 use super::{Agent, Slot, lock};
 use crate::process::{self, Pid};
 use crate::protocol::{ShareInfo, ShareState, share_event_line};
@@ -32,7 +34,6 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const LOG_POLL: Duration = Duration::from_millis(200);
 /// How long rmhost has to go after SIGTERM before it is killed.
 const STOP_WAIT: Duration = Duration::from_secs(3);
 /// How long rmhost has to say it is listening before the share counts as failed to start.
@@ -224,7 +225,7 @@ impl Agent {
         let agent = self.clone();
         let (watch_id, watch_dir) = (id.to_string(), run_dir.clone());
         thread::spawn(move || agent.watch_rmhost_child(&watch_id, generation, child, &watch_dir));
-        self.spawn_log_reader(id, generation, &run_dir);
+        self.spawn_log_reader(id, generation, &run_dir, log::Log::default());
         Ok(())
     }
 
@@ -281,25 +282,23 @@ impl Agent {
     }
 
     /// Reads the log as it grows, and follows what it says.
-    fn spawn_log_reader(&self, id: &str, generation: u64, run_dir: &Path) {
+    fn spawn_log_reader(&self, id: &str, generation: u64, run_dir: &Path, mut reader: log::Log) {
         let agent = self.clone();
         let (id, log) = (id.to_string(), run_dir.join(remote::LOG_FILE));
         thread::spawn(move || {
-            let started = Instant::now();
-            let mut seen = 0;
+            let deadline = Instant::now() + LISTEN_WAIT;
             while agent.share_generation(&id) == generation {
-                let text = fs::read_to_string(&log).unwrap_or_default();
-                for line in text.lines().skip(seen) {
-                    if let Some(event) = remote::parse_line(line) {
-                        agent.follow(&id, generation, event);
+                let _ = reader.read(&log, |event| agent.follow(&id, generation, event));
+                if agent.share_state(&id) == Some(ShareState::Starting) {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        agent.fail_share(&id, generation, "rmhost did not start listening.".into());
+                        return;
                     }
+                    reader.wait(left);
+                } else {
+                    reader.wait(Duration::MAX);
                 }
-                seen = text.lines().count();
-                if started.elapsed() > LISTEN_WAIT && agent.share_state(&id) == Some(ShareState::Starting) {
-                    agent.fail_share(&id, generation, "rmhost did not start listening.".into());
-                    return;
-                }
-                thread::sleep(LOG_POLL);
             }
         });
     }
@@ -396,14 +395,14 @@ impl Agent {
             ShareInfo { machine: id.to_string(), state: ShareState::Starting, ..ShareInfo::default() };
         // What it said earlier says where it stands now. Pairing may have been open: it is
         // reported as it was said, and not given a new time.
-        let log = fs::read_to_string(run_dir.join(remote::LOG_FILE)).unwrap_or_default();
+        let mut reader = log::Log::default();
         self.pairing_restart(id);
-        for event in log.lines().filter_map(remote::parse_line) {
+        let _ = reader.read(&run_dir.join(remote::LOG_FILE), |event| {
             if let Some(said) = remote::pairing_event(&event) {
                 self.pairing_says(id, &said);
             }
             apply(&mut info, event);
-        }
+        });
         let info = self.with_pairing_shown(id, info);
         let generation = {
             let mut slots = lock(&self.shared.slots);
@@ -418,12 +417,10 @@ impl Agent {
         let agent = self.clone();
         let (watch_id, dir) = (id.to_string(), run_dir.to_path_buf());
         thread::spawn(move || {
-            while process::is_running(&pid) {
-                thread::sleep(Duration::from_millis(500));
-            }
+            process::wait_for_exit(&pid);
             agent.share_ended(&watch_id, generation, &dir, None);
         });
-        self.spawn_log_reader(id, generation, run_dir);
+        self.spawn_log_reader(id, generation, run_dir, reader);
     }
 }
 

@@ -175,6 +175,9 @@ struct ruxnwddm_escape_pvg_info {
 	unsigned long long standard_shows;
 	unsigned int mapping_count;
 	struct ruxnwddm_mapping_sample mappings[RUXNWDDM_MAPPING_SAMPLES];
+	// Appended for older callers. vsyncs counts timer callbacks, including
+	// the last one draining after Windows has disabled notifications.
+	unsigned long long vsync_reports, vsync_parks, vsync_parked_100ns;
 };
 
 // RUXNWDDM_ESCAPE_ALLOCATIONS: the first RUXNWDDM_ALLOCATIONS_MOST live

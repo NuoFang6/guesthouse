@@ -141,6 +141,17 @@ static void fill_pvg_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_pvg_info *
 	info->qpc_frequency = a->flip.qpc_frequency;
 	info->vsyncs = a->flip.vsyncs;
 	info->flips = a->flip.flips;
+	info->vsync_reports = a->flip.vsync_reports;
+	{
+		KIRQL irql;
+
+		KeAcquireSpinLock(&a->flip.vsync_lock, &irql);
+		info->vsync_parks = a->flip.vsync_parks;
+		info->vsync_parked_100ns = a->flip.vsync_parked_100ns;
+		if (a->flip.vsync_parked_since)
+			info->vsync_parked_100ns += KeQueryInterruptTime() - a->flip.vsync_parked_since;
+		KeReleaseSpinLock(&a->flip.vsync_lock, irql);
+	}
 	RtlCopyMemory(info->vsync_gaps, a->flip.vsync_gaps, sizeof(info->vsync_gaps));
 	RtlCopyMemory(info->swap_times, a->flip.swap_times, sizeof(info->swap_times));
 	info->swap_most_us = a->flip.swap_most_us;

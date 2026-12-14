@@ -298,6 +298,8 @@ static int pvg(void)
 
 	zero(&in, sizeof(in));
 	header(&in.header, RUXNWDDM_ESCAPE_PVG_INFO);
+	// Older drivers only copy the prefix they know.
+	in.vsync_reports = ~0ULL;
 	status = escape(&in, sizeof(in));
 	if (status != 0)
 		return 1;
@@ -346,6 +348,11 @@ static int pvg(void)
 	PUT(in, power_ups);
 	PUT(in, flip_failures_before_power_up);
 	PUT(in, vsyncs);
+	if (in.vsync_reports != ~0ULL) {
+		PUT(in, vsync_reports);
+		PUT(in, vsync_parks);
+		PUT(in, vsync_parked_100ns);
+	}
 	PUT(in, flips);
 	PUT(in, superseded);
 	PUT(in, swap_most_us);
