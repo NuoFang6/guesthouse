@@ -27,14 +27,57 @@ impl ScreenSession {
         if !self.shows_qemu() {
             return;
         }
-        if self.qemu_display.as_ref().is_some_and(|q| !q.alive()) {
-            self.qemu_display = None;
+        let want_dmabuf = self.qemu_dmabuf_allowed && !self.memory_frames;
+        if let Some(q) = &self.qemu_display {
+            if let Some((w, h, reason)) = q.dmabuf_unsupported() {
+                self.qemu_dmabuf_fallback_size = Some((w, h));
+                self.log(&format!(
+                    "frames: QEMU dmabuf scanout unsupported ({reason}); reconnecting with CPU readback"
+                ));
+                self.qemu_display = None;
+            } else if !q.alive()
+                || (q.allows_dmabuf() && !want_dmabuf)
+                || (!q.allows_dmabuf() && want_dmabuf && q.dmabuf_retry())
+            {
+                if !q.allows_dmabuf() && q.dmabuf_retry() {
+                    self.qemu_dmabuf_fallback_size = None;
+                    self.log("frames: QEMU display mode changed; retrying dmabuf scanout");
+                }
+                self.qemu_display = None;
+            }
         }
         if self.qemu_display.is_none() {
             let path = self.run_folder.join(DISPLAY_SOCKET);
             if path.exists() {
-                self.qemu_display = Some(DbusFrames::connect(path, wake));
+                let allow_dmabuf = want_dmabuf && self.qemu_dmabuf_fallback_size.is_none();
+                self.qemu_display =
+                    Some(DbusFrames::connect(path, wake, allow_dmabuf, self.qemu_dmabuf_fallback_size));
             }
+        }
+    }
+
+    /// Whether QEMU's active display listener is advertising `ScanoutDMABUF2`.
+    pub fn qemu_uses_dmabuf(&self) -> bool {
+        self.shows_qemu() && self.qemu_display.as_ref().is_some_and(DbusFrames::allows_dmabuf)
+    }
+
+    /// Whether QEMU's active display listener needs to reconnect (unsupported dmabuf or mode-change retry).
+    pub fn qemu_dmabuf_unsupported(&self) -> bool {
+        let want_dmabuf = self.qemu_dmabuf_allowed && !self.memory_frames;
+        self.qemu_display.as_ref().is_some_and(|q| {
+            q.dmabuf_unsupported().is_some() || (!q.allows_dmabuf() && want_dmabuf && q.dmabuf_retry())
+        })
+    }
+
+    /// Disables QEMU D-Bus dmabuf scanouts and drops the current listener so `follow_qemu`
+    /// reconnects without `ScanoutDMABUF2` (falling back to CPU readback).
+    pub fn disable_qemu_dmabuf(&mut self, reason: &str) {
+        if self.qemu_dmabuf_allowed {
+            self.qemu_dmabuf_allowed = false;
+            self.log(reason);
+        }
+        if self.qemu_display.as_ref().is_some_and(DbusFrames::allows_dmabuf) {
+            self.qemu_display = None;
         }
     }
 
@@ -51,6 +94,16 @@ impl ScreenSession {
             self.qemu_display = None;
             self.log("frames: the guest's own frames came, so they take over from QEMU's picture");
         }
+        Some(slot)
+    }
+
+    /// QEMU's newest dmabuf scanout, if its picture is the one to show and it changed.
+    pub fn newest_qemu_slot(&mut self) -> Option<SlotFrame> {
+        if !self.shows_qemu() {
+            return None;
+        }
+        let slot = self.qemu_display.as_mut().and_then(FrameSource::newest_slot)?;
+        self.last_cpu_frame = None;
         Some(slot)
     }
 
