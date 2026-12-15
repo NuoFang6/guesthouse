@@ -29,6 +29,7 @@ mod picture;
 mod place;
 mod popups;
 mod scan;
+pub(super) mod serial;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -37,5 +38,5 @@ mod xml;
 
 pub fn run() -> i32 {
     let Some(key) = super::read_key() else { return 1 };
-    form::run(key)
+    form::run(key, None)
 }

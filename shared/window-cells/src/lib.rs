@@ -11,8 +11,7 @@
 //!
 //! The name is the cells' and not the feature's, as `windows/app` is the Windows host's app.
 //! Keeping the link to the helper, starting it through the guest's agent, the Linux launcher's entries,
-//! the machine's switch and its Apps page stay with the host. Only the Linux host shows app windows
-//! today, so the crate has no module per host.
+//! the machine's switch and its Apps page stay with the host. The Linux and macOS viewers use the same cells.
 
 pub mod describe;
 pub mod geometry;

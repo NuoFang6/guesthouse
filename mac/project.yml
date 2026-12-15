@@ -101,6 +101,14 @@ targets:
           - $(SRCROOT)/build/guesthouse-frame-snap
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-frame-snap
+      - name: Bundle optional Osmose helper
+        basedOnDependencyAnalysis: false
+        script: |
+          dst="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/GuesthouseOsmose.exe"
+          rm -f "$dst" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/GuesthouseAppWindows.exe"
+          if [ -f "$SRCROOT/build/GuesthouseOsmose.exe" ]; then
+            cp "$SRCROOT/build/GuesthouseOsmose.exe" "$dst"
+          fi
       - name: Copy optional ruxn-mcp helper
         script: |
           if [ -f "$SRCROOT/build/ruxn-mcp" ]; then

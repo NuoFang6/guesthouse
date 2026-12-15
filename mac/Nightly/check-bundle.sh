@@ -20,6 +20,7 @@
 #   - guesthouse-vdec is the decoder that confines itself (mac/vdec), not the plain one vdec/build.sh
 #     makes: it says the plain one's usage line, and, given a socket that listens, connects to it from
 #     inside its sandbox, or, with GUESTHOUSE_JAIL=off, outside it and says so first. Nothing is decoded;
+#   - with GUESTHOUSE_WINDOWS_APP_HELPER set, the app contains the same Windows ARM64 executable;
 #   - if ruxn-mcp is in Contents/Helpers, it has no entitlements and says its version;
 #   - with --lookup, the app's own lookup (the core's tools and firmware search, the one the app calls)
 #     finds all of it inside the bundle.
@@ -54,6 +55,12 @@ check() { # DESCRIPTION, then a command
 }
 helpers=$app/Contents/Helpers
 qemu=$helpers/qemu-system-aarch64
+
+if [ -n "${GUESTHOUSE_WINDOWS_APP_HELPER:-}" ]; then
+    osmose=$app/Contents/Resources/GuesthouseOsmose.exe
+    check "Osmose is a Windows ARM64 executable" sh -c 'file -b "$1" | grep -Eiq "PE32[+].*(aarch64|arm64)"' sh "$osmose"
+    check "Osmose matches the Windows build" cmp "$GUESTHOUSE_WINDOWS_APP_HELPER" "$osmose"
+fi
 
 for program in qemu-system-aarch64 guesthouse-pvg-host rmhost guesthouse-screen guesthouse-vdec guesthouse-share; do
     check "$program is in Contents/Helpers" test -x "$helpers/$program"

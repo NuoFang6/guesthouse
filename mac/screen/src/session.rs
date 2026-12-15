@@ -18,6 +18,7 @@ use crate::ffi::{
     rmf_sub_open_cursor, rmf_sub_release, take_libc_string,
 };
 use crate::input_bridge::{InputConn, InputState};
+mod apps;
 mod callbacks;
 use crate::pipeline::{
     CommitLatencyStats, FrameSlotRing, FrameSlotToken, FrameSync, GpuSlotTracker, MetalPresentMailbox,
@@ -44,6 +45,7 @@ struct MetalState {
     mailbox: MetalPresentMailbox,
     gpu_slots: GpuSlotTracker,
     active_generation: u32,
+    redraw: bool,
     stop: bool,
 }
 
@@ -95,6 +97,10 @@ pub struct ScreenSession {
     frames: Mutex<FrameState>,
     layer_idle: Condvar,
     visible: AtomicBool,
+    apps: AtomicBool,
+    // Keep ownership of the displayed GPU slot on one route after switching back.
+    use_metal: AtomicBool,
+    cells: Mutex<guesthouse_window_cells_core::Model>,
     metal: Arc<(Mutex<MetalState>, Condvar)>,
     ticker_stop: Arc<(Mutex<bool>, Condvar)>,
     present_thread: Mutex<Option<thread::JoinHandle<()>>>,
@@ -122,6 +128,7 @@ impl ScreenSession {
         let initial_sub = subtitle(MachineStatus::off().title(), None, false);
         let input_conn = machine.qmp.as_deref().map(|p| InputConn::open(PathBuf::from(p)));
 
+        let initial_app = apps::initial(&machine);
         let session = Arc::new_cyclic(|weak| {
             let ui_cb = GHScreenCallbacks {
                 ctx: Box::into_raw(Box::new(weak.clone())) as *mut c_void,
@@ -163,6 +170,7 @@ impl ScreenSession {
                     cstr(&initial_sub).as_ptr(),
                     suite.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()),
                     ui_cb,
+                    initial_app.is_some(),
                 )
             };
             let sk_titles: String = send_keys_for_kind(&machine.kind)
@@ -184,6 +192,9 @@ impl ScreenSession {
                 sub: Mutex::new(0),
                 layer_idle: Condvar::new(),
                 visible: AtomicBool::new(false),
+                use_metal: AtomicBool::new(initial_app.is_some()),
+                apps: AtomicBool::new(initial_app.is_some()),
+                cells: Mutex::default(),
                 frames: Mutex::new(FrameState {
                     slots: Vec::new(),
                     generation: 0,
@@ -239,6 +250,7 @@ impl ScreenSession {
             }
         });
 
+        apps::start(&session, initial_app);
         session.start_present_thread();
         session.attach_frames();
         session.start_ticker();
@@ -258,19 +270,26 @@ impl ScreenSession {
     fn present_loop(self: &Arc<Self>) {
         let (lock, cv) = &*self.metal;
         loop {
-            let step = {
+            let (step, replay) = {
                 let mut m = lock.lock().unwrap();
                 loop {
                     if m.stop || self.stopping.load(Ordering::Acquire) {
                         return;
                     }
-                    if let Some(frame) = m.mailbox.take_next() {
+                    let redraw = std::mem::take(&mut m.redraw);
+                    let pending = m.mailbox.take_next();
+                    let replay = pending.is_none();
+                    let next = pending.or_else(|| {
+                        let token = m.gpu_slots.shown?;
+                        redraw.then_some(PendingMetalFrame { token, host_time: 0, signal_value: 0 })
+                    });
+                    if let Some(frame) = next {
                         if frame.token.generation != m.active_generation {
                             continue;
                         }
                         m.gpu_slots.begin_presenting(frame.token);
                         m.gpu_slots.add_gpu_read(frame.token);
-                        break frame;
+                        break (frame, replay);
                     }
                     m = cv.wait(m).unwrap();
                 }
@@ -302,6 +321,9 @@ impl ScreenSession {
                 for r in m.gpu_slots.finish_presenting(step.token, ok) {
                     self.release_slot(r.generation, r.slot);
                 }
+            }
+            if replay {
+                continue;
             }
             let mut f = self.frames.lock().unwrap();
             let tb = f.timebase;
@@ -656,6 +678,7 @@ impl ScreenSession {
         if self.stopping.swap(true, Ordering::AcqRel) {
             return;
         }
+        apps::stop(self);
         self.resources.lock().unwrap().stop();
         {
             let mut s = self.ticker_stop.0.lock().unwrap();

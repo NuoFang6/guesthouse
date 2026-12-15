@@ -58,7 +58,7 @@ typedef struct GHScreenUI GHScreenUI;
 void gh_screen_app_run(double quit_after_secs, void (*on_ready)(void *), void *ctx);
 void gh_screen_app_terminate(void);
 
-GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const char *defaults_suite, GHScreenCallbacks cb);
+GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const char *defaults_suite, GHScreenCallbacks cb, bool hidden);
 void gh_screen_ui_destroy(GHScreenUI *ui);
 void gh_screen_ui_set_media_state(GHScreenUI *ui, bool camera, bool enabled, bool pending, const char *notice);
 void gh_screen_ui_set_volume(GHScreenUI *ui, int level, bool muted, const char *notice);

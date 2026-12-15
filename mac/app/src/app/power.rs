@@ -21,24 +21,29 @@ impl App {
     /// Starts once memory and disk are judged (`actions::start`), leaving out the checks in
     /// `passed`, which the person said to start without.
     pub fn start_machine_past(&mut self, machine_id: &str, passed: Vec<actions::start::StartCheck>) {
+        if self.can_start(machine_id) {
+            actions::start::check(self, machine_id, passed);
+        } else {
+            actions::apps::cancel(self, machine_id);
+        }
+    }
+
+    fn can_start(&mut self, machine_id: &str) -> bool {
         let Some(entry) = self.entry(machine_id).cloned() else {
-            return;
+            return false;
         };
         if self.driver_checks.preparing.as_deref() == Some(&entry.machine.id) {
             self.set_toast("Wait until the driver is ready for the next start", false);
-            return;
+            return false;
         }
         if actions::work::refuse(self, &entry.machine.id) {
-            return;
+            return false;
         }
         if entry.state == "paused" {
             self.set_toast("The machine is paused. Choose Continue to resume it.", false);
-            return;
+            return false;
         }
-        if entry.is_busy() {
-            return;
-        }
-        actions::start::check(self, &entry.machine.id, passed);
+        !entry.is_busy()
     }
 
     /// Sends the start, the checks done.

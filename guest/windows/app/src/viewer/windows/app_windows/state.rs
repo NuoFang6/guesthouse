@@ -356,9 +356,14 @@ struct Outbox {
     closed: bool,
 }
 
+pub enum Output {
+    Tcp(TcpStream),
+    Serial(super::serial::Port),
+}
+
 // The host's connection. The UI thread only puts lines in; the writer thread sends them, so a host that stops reading cannot stop the parking.
 pub struct Link {
-    stream: TcpStream,
+    stream: Output,
     gate: Mutex<Outbox>,
     wake: Condvar,
     // a short look or job beside the host's driving connection: never the current link
@@ -368,7 +373,7 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn new(stream: TcpStream, side: bool) -> Link {
+    pub fn new(stream: Output, side: bool) -> Link {
         Link {
             stream,
             gate: Mutex::new(Outbox::default()),
@@ -400,17 +405,22 @@ impl Link {
         self.greeted.store(true, Ordering::SeqCst);
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.outbox().closed
+    }
+
     pub fn close(&self) {
         self.outbox().closed = true;
         self.wake.notify_all();
-        let _ = self.stream.shutdown(Shutdown::Both);
+        match &self.stream {
+            Output::Tcp(stream) => {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            Output::Serial(port) => port.cancel(),
+        }
     }
 
     pub fn write_loop(&self) {
-        let Ok(mut stream) = self.stream.try_clone() else {
-            self.close();
-            return;
-        };
         loop {
             let next = {
                 let mut outbox = self.outbox();
@@ -425,7 +435,14 @@ impl Link {
                     None => outbox.latest_layout.take().unwrap_or_default(),
                 }
             };
-            if stream.write_all(format!("{next}\n").as_bytes()).and_then(|()| stream.flush()).is_err() {
+            let result = match &self.stream {
+                Output::Tcp(stream) => {
+                    let mut writer = stream;
+                    writer.write_all(format!("{next}\n").as_bytes())
+                }
+                Output::Serial(port) => port.line(&next),
+            };
+            if result.is_err() {
                 self.close();
                 return;
             }

@@ -23,6 +23,7 @@ pub fn run(name: &str) -> i32 {
         "clipboard" => clipboard::run(),
         "window-size" => window_size::run(),
         "files" => files::run(),
+        "app-windows-serial" => app_windows::serial::run(),
         "app-windows" => app_windows::run(),
         "idle-input" => idle_input::run(),
         _ => 64,

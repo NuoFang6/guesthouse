@@ -259,6 +259,19 @@ fn apps_page(vm: &AppsVm, cx: &PageCx, explain: &Explain, out: &mut Vec<AnyEleme
     if let Some(note) = &vm.note {
         top = top.child(card_line(cx, note, false));
     }
+    if let Some(advice) = &vm.graphics_advice {
+        top = top.child(card_line(cx, advice, false)).child(div().flex().child(clickable_btn(
+            "apps-display",
+            "Open Display Settings",
+            BtnKind::Secondary,
+            true,
+            p,
+            cx.on(UiAction::SelectTab(TabId::Display)),
+        )));
+    }
+    if let Some(setup) = &vm.setup {
+        top = top.child(buttons(cx, "apps-setup", std::slice::from_ref(setup), act));
+    }
     out.push(top.into_any_element());
     let mut list = card(p).child(
         div()
@@ -411,6 +424,10 @@ fn program_row(vm: &ProgramVm, p: &Palette, emit: &SharedEmit) -> Div {
                 .child(div().text_size(px(11.5)).text_color(p.subtext).child(vm.subtitle.clone())),
         )
         .child(open)
-        .child(div().text_size(px(11.5)).text_color(p.subtext).child("In Launcher"))
+        .child(div().text_size(px(11.5)).text_color(p.subtext).child(if cfg!(target_os = "macos") {
+            "In Dock Menu"
+        } else {
+            "In Launcher"
+        }))
         .child(launcher)
 }

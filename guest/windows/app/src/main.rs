@@ -41,6 +41,7 @@ fn main() {
         Some("service") => run_service(&words[1..]),
         Some("session") if mode_by_name().is_some() => run_helper(&words),
         Some("session") => run_helper(&words[1..]),
+        Some("app-windows-serial") => run_viewer("app-windows-serial"),
         Some("viewer") => run_viewer(words.get(1).map_or("", String::as_str)),
         Some("agent") => match agent::Options::parse(&words[1..]) {
             Ok(options) => run_agent(options),
@@ -82,7 +83,9 @@ fn mode_by_name() -> Option<&'static str> {
 
 fn mode_of(stem: &str) -> Option<&'static str> {
     let stem = stem.to_ascii_lowercase();
-    if stem.starts_with("guesthouse-agent-") {
+    if matches!(stem.as_str(), "guesthouseosmose" | "guesthouseappwindows") {
+        Some("app-windows-serial")
+    } else if stem.starts_with("guesthouse-agent-") {
         Some("service")
     } else if stem.starts_with("guesthouse-session-") {
         Some("session")
@@ -130,6 +133,8 @@ mod tests {
     fn a_copy_goes_by_its_name() {
         assert_eq!(super::mode_of("guesthouse-agent-c809b77f4319"), Some("service"));
         assert_eq!(super::mode_of("Guesthouse-Session-d95ee88f3c82"), Some("session"));
+        assert_eq!(super::mode_of("GuesthouseOsmose"), Some("app-windows-serial"));
+        assert_eq!(super::mode_of("GuesthouseAppWindows"), Some("app-windows-serial"));
         assert_eq!(super::mode_of("guesthouse-guest"), None);
         assert_eq!(super::mode_of("guesthouse-agent"), None);
     }

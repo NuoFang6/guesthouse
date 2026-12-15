@@ -31,6 +31,7 @@ fn launch() -> Launch {
         input_socket: "/s/Run/win/input.sock".into(),
         remote_socket: "/s/Run/win/remote.sock".into(),
         clipboard_socket: "/s/Run/win/clip.sock".into(),
+        app_windows_socket: None,
         guest_agent_socket: "/s/Run/win/agent.sock".into(),
         host_socket: "/s/Run/win/host.sock".into(),
         host_control: "/s/Run/win/control.sock".into(),
@@ -911,4 +912,16 @@ fn a_saved_disc_has_one_usb_cd_and_does_not_take_boot_priority() {
         assert!(args.contains(&"scsi-cd,id=disc,bus=disc-usb.0,lun=0,drive=iso".into()));
         assert!(!args.iter().any(|arg| arg.contains("bootindex=0") || arg.contains("cd-sata")));
     }
+}
+
+#[test]
+fn app_windows_port_is_local_and_opt_in_for_windows_only() {
+    let mut vm = launch();
+    assert!(!qemu_args(&vm).iter().any(|a| a.contains("chardev=apps")));
+    vm.app_windows_socket = Some("/s/Run/win/apps.sock".into());
+    let args = qemu_args(&vm);
+    assert!(args.contains(&"socket,id=apps,path=/s/Run/win/apps.sock,server=on,wait=off".into()));
+    assert!(args.contains(&"virtserialport,chardev=apps,name=com.ruxn.guesthouse.apps".into()));
+    vm.kind = LINUX.into();
+    assert!(!qemu_args(&vm).iter().any(|a| a.contains("chardev=apps")));
 }

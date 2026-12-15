@@ -283,6 +283,8 @@ pub struct Launch {
     pub clipboard_socket: PathBuf,
     /// The guest agent's virtio-serial port of a Linux or Windows machine (`run_dir/agent.sock`).
     pub guest_agent_socket: PathBuf,
+    /// Dedicated, private connection to the interactive Windows session, when enabled.
+    pub app_windows_socket: Option<PathBuf>,
     /// Where QEMU's `pvg-fwd` finds the graphics process, and the socket that
     /// process is controlled and asked its `status` through.
     pub host_socket: PathBuf,
@@ -327,6 +329,9 @@ impl Launch {
         if has_clipboard_port(&self.kind) {
             sockets.push(&self.clipboard_socket);
             sockets.push(&self.guest_agent_socket);
+            if self.kind == WINDOWS {
+                sockets.extend(self.app_windows_socket.iter());
+            }
         }
         sockets.extend([&self.host_socket, &self.host_control]);
         if let Some(tpm_socket) = &self.tpm_socket {
@@ -566,6 +571,10 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
             let vdec_socket = value(&launch.run_dir.join("vdec.sock"));
             add(&["-chardev", &format!("socket,id=vdec,path={vdec_socket},server=on,wait=off")]);
             add(&["-device", &format!("virtserialport,chardev=vdec,name={VDEC_PORT}")]);
+            if let Some(path) = &launch.app_windows_socket {
+                add(&["-chardev", &format!("socket,id=apps,path={},server=on,wait=off", value(path))]);
+                add(&["-device", "virtserialport,chardev=apps,name=com.ruxn.guesthouse.apps"]);
+            }
         }
     }
     if let Some(SharedFolder { path: share_path, read_only, way: ShareWay::Virtio9p { mount_tag } }) =

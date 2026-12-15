@@ -166,6 +166,7 @@ mod tests {
             input_socket: PathBuf::from("/tmp/in.sock"),
             remote_socket: PathBuf::from("/tmp/rem.sock"),
             clipboard_socket: PathBuf::from("/tmp/clip.sock"),
+            app_windows_socket: None,
             guest_agent_socket: PathBuf::from("/tmp/agent.sock"),
             host_socket: PathBuf::from("/tmp/host.sock"),
             host_control: PathBuf::from("/tmp/hc.sock"),

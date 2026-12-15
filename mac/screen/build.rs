@@ -3,7 +3,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const OBJECTIVE_C: [&str; 10] = [
+const OBJECTIVE_C: [&str; 11] = [
+    "shim/apps.m",
     "shim/presenter.m",
     "shim/window.m",
     "shim/pill.m",

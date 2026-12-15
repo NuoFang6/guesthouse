@@ -10,6 +10,7 @@ pub mod agent;
 pub mod agent_api;
 pub mod agent_build;
 pub mod agent_log;
+pub mod app_windows;
 pub mod auto_snapshot;
 pub mod carry;
 pub mod cli;

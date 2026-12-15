@@ -25,6 +25,7 @@ pub enum AppMsg {
         id: String,
     },
     WindowVisible(bool),
+    Programs(String, Result<Vec<guesthouse_window_cells_core::App>, String>),
     Tick,
     Telemetry(TelemetrySnapshot),
     DriverInfo(HashMap<String, CachedDriverInfo>),

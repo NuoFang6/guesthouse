@@ -18,7 +18,15 @@ void GHTestMessage(NSString *text);
 static inline NSPasteboard *GHSessionBoard(void) { return NSPasteboard.generalPasteboard; }
 #endif
 
+@interface GHAppTarget : NSObject
+@property(nonatomic,strong) CAMetalLayer *layer;
+@property(nonatomic) CGRect crop;
+@property(nonatomic) CGSize screen;
+@end
+
 @interface GHMetalPresenter : NSObject
+@property (atomic, copy, nullable) NSArray<GHAppTarget *> *appTargets;
++ (void)configureMetalLayer:(CAMetalLayer *)layer device:(id<MTLDevice>)device format:(GHPixelFormat)fmt;
 @property (nonatomic, strong, nullable) CAMetalLayer *metalLayer;
 @property (nonatomic, strong) CALayer *pictureLayer;
 @property (atomic, strong, nullable) id<MTLSharedEvent> sharedEvent;
@@ -65,6 +73,8 @@ void GHToggleFullscreen(NSWindow *window, NSString * _Nullable monitor);
 - (void)invalidateTimers;
 @end
 
+NSMenu * _Nullable GHAppsDockMenu(void);
+BOOL GHAppsActive(void);
 @interface GHAppDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic, assign) double quitAfterSecs;
 @property (nonatomic, assign, nullable) void (*onReady)(void * _Nullable);

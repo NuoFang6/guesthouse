@@ -35,7 +35,12 @@ static GHAppDelegate *gAppDelegate = nil;
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
     (void)sender;
-    return YES;
+    return !GHAppsActive();
+}
+
+- (NSMenu *)applicationDockMenu:(NSApplication *)sender {
+    (void)sender;
+    return GHAppsDockMenu();
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {

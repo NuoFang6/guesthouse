@@ -89,9 +89,18 @@ impl ScreenManager {
         force_socket: bool,
         shell: &dyn crate::shell::Shell,
         tx: &Sender<AppMsg>,
+        program: Option<&str>,
     ) -> Result<(), String> {
+        let run = store::run_folder(&support_dir.join("Machines"), machine_id);
+        let sent = guesthouse_core::app_windows::send(&run, program.unwrap_or("desktop")).is_ok();
         if self.is_open(machine_id) {
+            if !sent && program.is_some() {
+                return Err("Viewer is starting. Try opening the program again.".into());
+            }
             let _ = shell.activate_pid(self.children[machine_id].child.id());
+            return Ok(());
+        }
+        if sent {
             return Ok(());
         }
         let bin = locate_screen_binary().ok_or_else(|| {
@@ -102,6 +111,9 @@ impl ScreenManager {
         let log = store::run_folder(&support_dir.join("Machines"), machine_id).join(SCREEN_LOG);
         let mut cmd = Command::new(&bin);
         cmd.args(["--machine", machine_id]).env("GUESTHOUSE_SUPPORT_DIR", support_dir).stdin(Stdio::null());
+        if let Some(key) = program {
+            cmd.env(guesthouse_core::app_windows::INITIAL, key);
+        }
         if force_socket {
             cmd.env("GUESTHOUSE_AGENT", "socket");
         }

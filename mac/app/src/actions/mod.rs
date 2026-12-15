@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Top-level `UiAction` dispatcher routing GPUI intents to `App` and area modules.
 
+pub mod apps;
 pub mod devices;
 pub mod dialogs;
 pub mod display;
@@ -20,6 +21,7 @@ use crate::shell::prefs::{AppSurface, AppThemeMode};
 
 #[derive(Default)]
 pub struct AreaState {
+    pub apps: apps::State,
     pub display: display::DisplayState,
     pub storage: storage::StorageState,
     pub network: network::NetworkState,
@@ -53,6 +55,9 @@ pub fn act(app: &mut App, action: UiAction) {
             if app.entry(&id).is_some() {
                 app.selected = Some(id.clone());
                 crate::view_model::keep_to_offered_tabs(app);
+                if app.tab == TabId::Apps {
+                    apps::look(app);
+                }
                 storage::refresh_snapshots(app, &id);
                 network::refresh_interfaces(app);
             }
@@ -62,6 +67,7 @@ pub fn act(app: &mut App, action: UiAction) {
             app.tab = tab;
             if let Some(id) = app.current_id() {
                 match tab {
+                    TabId::Apps => apps::look(app),
                     TabId::Storage => storage::refresh_snapshots(app, &id),
                     TabId::Network | TabId::Sharing => network::refresh_interfaces(app),
                     _ => {}
@@ -155,7 +161,9 @@ pub fn act(app: &mut App, action: UiAction) {
             app.palette_open = false;
             app.settings_open = false;
             app.dialog = None;
-            app.areas.start.asked = None;
+            if app.areas.start.asked.is_some() {
+                start::answered(app, false);
+            }
             app.more_menu_open = false;
             app.areas.dialogs.open = None;
             app.areas.new_machine.open &= app.areas.new_machine.creating;

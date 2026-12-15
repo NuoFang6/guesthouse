@@ -32,6 +32,7 @@ fn launch() -> Launch {
         input_socket: "/s/Run/w/input.sock".into(),
         remote_socket: "/s/Run/w/remote.sock".into(),
         clipboard_socket: "/s/Run/w/clip.sock".into(),
+        app_windows_socket: None,
         guest_agent_socket: "/s/Run/w/agent.sock".into(),
         host_socket: "/s/Run/w/host.sock".into(),
         host_control: "/s/Run/w/control.sock".into(),

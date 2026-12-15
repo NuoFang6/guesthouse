@@ -50,7 +50,7 @@ void gh_screen_app_terminate(void) {
 
 static NSUserDefaults *defaults_for(const char *suite_or_null);
 
-GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const char *defaults_suite, GHScreenCallbacks cb) {
+GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const char *defaults_suite, GHScreenCallbacks cb, bool hidden) {
     NSString *titleStr = title ? [NSString stringWithUTF8String:title] : @"Screen";
     GHScreenView *view = [[GHScreenView alloc] initWithTitle:titleStr callbacks:cb];
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
@@ -76,7 +76,7 @@ GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const c
     [win standardWindowButton:NSWindowZoomButton].hidden = YES;
 
     [win center];
-    [win makeKeyAndOrderFront:nil];
+    if (!hidden) [win makeKeyAndOrderFront:nil];
 
     GHAppDelegate *del = (GHAppDelegate *)NSApp.delegate;
     if ([del respondsToSelector:@selector(setOnWillTerminate:)]) {

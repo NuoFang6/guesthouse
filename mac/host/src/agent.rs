@@ -662,6 +662,7 @@ impl Agent {
             &run_dir.join(launch::QEMU_PID_FILE),
             &run_dir.join(crate::security::TPM_PID_FILE),
             &run_dir.join(crate::security::TPM_SOCKET),
+            &run_dir.join("apps.sock"),
             &run_dir.join(vdec::VDEC_SOCKET_FILE),
             &run_dir.join(vdec::VDEC_PID_FILE),
             &run_dir.join(vdec::VDEC_LOG_FILE),

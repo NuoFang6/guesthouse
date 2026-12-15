@@ -84,6 +84,11 @@ pub fn act(app: &mut App, action: DevicesAction) {
     let running = entry.is_running();
 
     match action {
+        DevicesAction::Toggle(DevicesSwitch::AppWindows) => super::apps::toggle(app, &entry),
+        DevicesAction::OpenApp(key) => super::apps::open(app, &entry, key),
+        DevicesAction::LookAtApps => super::apps::look(app),
+        DevicesAction::Launcher(key, on) => super::apps::pin(app, &entry, key, on),
+        DevicesAction::ShowAllApps => super::apps::show_all(app, id),
         DevicesAction::Explain(row) => {
             app.areas.devices.explained =
                 if app.areas.devices.explained.as_deref() == Some(&row) { None } else { Some(row) };

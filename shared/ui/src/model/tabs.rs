@@ -32,6 +32,7 @@ impl TabId {
             Self::Storage => "Storage",
             Self::Display => "Display",
             Self::Devices => "Devices",
+            Self::Apps if cfg!(target_os = "macos") => "Osmose",
             Self::Apps => "Apps",
             Self::Advanced => "Advanced",
         }

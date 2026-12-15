@@ -5,7 +5,7 @@ use super::*;
 use crate::ffi::gh_screen_presenter_update_slots;
 use std::sync::Weak;
 
-unsafe fn weak_session(ctx: *mut c_void) -> Option<Arc<ScreenSession>> {
+pub(super) unsafe fn weak_session(ctx: *mut c_void) -> Option<Arc<ScreenSession>> {
     if ctx.is_null() {
         return None;
     }
@@ -187,7 +187,7 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
         }
         // A sync reader can still receive a completed frame (the initial
         // replay, for example). Keep it on the pass across that transition.
-        let route = if f.sync.imported {
+        let route = if f.sync.imported || s.use_metal.load(Ordering::Acquire) {
             PresentRoute::MetalLayer
         } else {
             select_present_route(frame.signal_value, fmt)
@@ -285,6 +285,9 @@ unsafe extern "C" fn cb_resume_layer(ctx: *mut c_void) {
 }
 
 fn on_became_showing(s: &ScreenSession) {
+    if s.apps.load(Ordering::Acquire) {
+        return;
+    }
     s.refresh_ui();
     let (mut w, mut h, mut hz, mut scale) = (0.0, 0.0, 60, 2.0);
     unsafe { gh_screen_ui_query_view_metrics(s.ui, &mut w, &mut h, &mut hz, &mut scale) };
@@ -309,6 +312,9 @@ fn on_became_showing(s: &ScreenSession) {
 }
 
 fn send_settled_or_fixed(s: &ScreenSession, w: f64, h: f64, hz: i32, scale: f64) {
+    if s.apps.load(Ordering::Acquire) {
+        return;
+    }
     if w > 0.0 && h > 0.0 {
         *s.settled.lock().unwrap() = Some((w, h, hz, scale));
     }

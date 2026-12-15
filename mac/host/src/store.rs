@@ -736,6 +736,8 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         remote_socket: run_dir.join("remote.sock"),
         clipboard_socket: run_dir.join("clip.sock"),
         guest_agent_socket: run_dir.join("agent.sock"),
+        app_windows_socket: (settings.kind == crate::launch::WINDOWS && folder.join("app-windows").is_file())
+            .then(|| run_dir.join("apps.sock")),
         shared_folder: None,
         extra_disks: settings
             .extra_disks

@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 guesthouse_core = { package = "guesthouse-host-mac", path = "../host" }
+guesthouse-window-cells-core.workspace = true
+guesthouse-basics.workspace = true
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

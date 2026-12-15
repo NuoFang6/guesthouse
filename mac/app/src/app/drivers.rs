@@ -24,6 +24,7 @@ pub struct CachedDriverInfo {
     pub disabled_reason: Option<String>,
     pub subtitle: String,
     pub host_advice: Option<String>,
+    pub installed: Option<String>,
     pub command: Option<String>,
     available: Option<String>,
 }
@@ -52,6 +53,7 @@ impl CachedDriverInfo {
             disabled_reason,
             subtitle: lines.join(". "),
             host_advice: None,
+            installed: installed.map(str::to_owned),
             command: status["command"].as_str().map(String::from),
             available: (action == Some(Action::Update) && status["pending"].is_null())
                 .then_some(published)

@@ -286,7 +286,7 @@ impl Helper {
     }
 
     // On the UI thread, so that what the host is told first is what the helper is in.
-    fn greet(&mut self, link: &Arc<Link>) {
+    pub(super) fn greet(&mut self, link: &Arc<Link>) {
         // The host's own connection hears of the windows once its scale is theirs (Held); a command's looks at what there is.
         if !link.side {
             let now = now();
@@ -319,7 +319,7 @@ impl Helper {
         self.cells.get(handle).filter(|c| c.active).map(|c| c.src)
     }
 
-    fn on_request(&mut self, link: &Arc<Link>, line: &str) {
+    pub(super) fn on_request(&mut self, link: &Arc<Link>, line: &str) {
         let Some(r) = parse_object(line) else { return };
         let n = num(&r, "n", -1);
         let done = catch_unwind(AssertUnwindSafe(|| self.request(link, n, &r)));
@@ -773,7 +773,7 @@ fn serve_inner(
     }
     *waiting = false;
     shared.unauthenticated.fetch_sub(1, Ordering::SeqCst);
-    let mine = Arc::new(Link::new(client.try_clone().ok()?, side));
+    let mine = Arc::new(Link::new(super::state::Output::Tcp(client.try_clone().ok()?), side));
     *link = Some(mine.clone());
     if side {
         let mut links = shared.links();

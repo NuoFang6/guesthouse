@@ -6,6 +6,10 @@
 set -e
 cd "$(dirname "$0")"
 ./build-core.sh
+rm -f build/GuesthouseAppWindows.exe build/GuesthouseOsmose.exe
+if [ -n "${GUESTHOUSE_WINDOWS_APP_HELPER:-}" ]; then
+    cp "$GUESTHOUSE_WINDOWS_APP_HELPER" build/GuesthouseOsmose.exe
+fi
 rm -f build/ruxn-mcp
 if [ -n "${GUESTHOUSE_MCP_DIR:-}" ]; then
     [ -f "$GUESTHOUSE_MCP_DIR/ruxn-mcp" ] || { echo "GUESTHOUSE_MCP_DIR has no ruxn-mcp binary" >&2; exit 1; }

@@ -268,6 +268,9 @@ fn decide(app: &mut App, id: &str, passed: Vec<StartCheck>, facts: &HostFacts) {
 pub fn answered(app: &mut App, yes: bool) {
     let Some(asked) = app.areas.start.asked.take() else { return };
     app.dialog = None;
+    if !yes || asked.answer != Answer::StartAnyway {
+        super::apps::cancel(app, &asked.machine);
+    }
     if !yes {
         app.push_log(format!("Start of '{}' cancelled", asked.machine));
         return;

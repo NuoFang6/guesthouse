@@ -2,6 +2,8 @@
 
 This is the Mac app: `mac/app/` is the GPUI desktop app (on `shared/ui`), `mac/screen/` is the standalone Rust + AppKit/Metal viewer, `mac/Agent/` is the background agent, and `mac/host/` is the Rust core. It runs Windows 11 for ARM or Ubuntu on Apple silicon, with the guest drawing on the Mac's GPU.
 
+For Windows guests, [Osmose](app-windows.md#macos-on-apple-silicon) can show each program in a separate Mac window.
+
 It is a preview, and both guest driver packages are published and downloaded automatically during an install:
 
 - The Windows guest driver package (test-signed for Windows 11 ARM) is published at `https://files.ruxn.com/p/guesthouse-windows-driver/`. Express requires the package before Windows Setup starts.

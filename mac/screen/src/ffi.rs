@@ -128,6 +128,7 @@ unsafe extern "C" {
         subtitle: *const c_char,
         defaults_suite: *const c_char,
         cb: GHScreenCallbacks,
+        hidden: bool,
     ) -> GHScreenUIPtr;
     pub fn gh_screen_ui_destroy(ui: GHScreenUIPtr);
     pub fn gh_screen_ui_set_media_state(

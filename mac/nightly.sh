@@ -26,6 +26,8 @@
 #   GUESTHOUSE_NOTARY_KEY_ID, GUESTHOUSE_NOTARY_ISSUER_ID, GUESTHOUSE_NOTARY_KEY_PATH
 #                                  the App Store Connect key that notarises. With none of the three
 #                                  the build is not notarised, and says so.
+#   GUESTHOUSE_WINDOWS_APP_HELPER  absolute path to the Windows ARM64 guesthouse-guest.exe to bundle
+#                                  as Contents/Resources/GuesthouseOsmose.exe at build time.
 #   GUESTHOUSE_HELPERS_DIR         (or --helpers) a folder of the programs the app runs, laid out as
 #                                  the app wants them: the programs (guesthouse-pvg-host,
 #                                  qemu-system-aarch64, rmhost) go to Contents/Helpers, Resources/
@@ -252,6 +254,11 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-GPL-2.0.txt"
         echo "guest/drivers/linux-pvg at this commit and Mesa's KosmicKrisp Vulkan driver."
         echo "See /usr/share/doc/guesthouse-kosm-* in the guest for licences, including SPIRV-Tools"
         echo "when bundled. Build instructions are in guest/drivers/linux-pvg/package/kali/README.md."
+    fi
+    if [ -f "$app/Contents/Resources/GuesthouseOsmose.exe" ]; then
+        echo
+        echo "The Windows session helper (Contents/Resources/GuesthouseOsmose.exe) is also under"
+        echo "GPL-2.0-or-later. Its source is guest/windows/app at the same commit."
     fi
     if [ -f "$app/Contents/Helpers/rmhost" ]; then
         remoteman_version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$here/rmhost/remoteman-source.json")

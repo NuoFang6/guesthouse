@@ -255,7 +255,7 @@ pub fn apps(link: Arc<Link>, n: i64, icons: bool) {
     });
 }
 
-fn apps_line(n: i64, icons: bool) -> Result<String, String> {
+pub(super) fn apps_line(n: i64, icons: bool) -> Result<String, String> {
     let mut found: BTreeMap<NoCase, String> = BTreeMap::new();
     for folder in start_menu_folders() {
         if !std::path::Path::new(&folder).is_dir() {

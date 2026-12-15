@@ -111,6 +111,10 @@ pub struct QuestionVm {
 /// The Apps tab: the machine's switch for app windows, and its programs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppsVm {
+    /// Optional guidance with a shortcut to this machine's Display tab.
+    pub graphics_advice: Option<String>,
+    /// Optional host-specific setup action.
+    pub setup: Option<ButtonVm<DevicesAction>>,
     pub switch: SwitchVm<DevicesSwitch>,
     /// Why the switch counts only from the next start, when it does.
     pub note: Option<String>,

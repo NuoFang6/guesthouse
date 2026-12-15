@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Unit tests covering CLI flags, single-instance handoff, `ScreenPrefs`, and all 7 Mac UI tabs/modals.
+//! Unit tests covering CLI flags, single-instance handoff, `ScreenPrefs`, and the Mac UI tabs and dialogs.
 
 mod issues;
 
@@ -193,8 +193,8 @@ fn display_network_sharing_devices_and_storage_actions_update_model() {
 
     let model = app.build_model();
     let tabs = model.tabs.as_ref().expect("mac tabs");
-    assert_eq!(tabs.len(), 7);
-    assert!(!tabs.contains(&TabId::Apps));
+    assert_eq!(tabs.len(), 8);
+    assert!(tabs.contains(&TabId::Apps));
 
     // Display: toggle MatchWindow + SharpRetina + Fixed Resolution
     app.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Display)));
@@ -727,3 +727,69 @@ mod install;
 mod rename;
 mod startchecks;
 mod windows;
+
+#[test]
+fn app_windows_offer_display_settings_only_for_older_reported_drivers() {
+    use crate::app::drivers::CachedDriverInfo;
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win", "win", "windows");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("win".into())));
+    let page = |app: &App| crate::actions::apps::page(app, app.current().unwrap()).unwrap();
+    let driver = |v| CachedDriverInfo::from_status(&serde_json::json!({"installed": v}));
+    app.driver_cache.insert("win".into(), driver("0.3.229.2"));
+    assert!(page(&app).graphics_advice.is_none());
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Toggle(DevicesSwitch::AppWindows))));
+    assert!(page(&app).graphics_advice.unwrap().contains("0.3.242"));
+    assert!(page(&app).programs.iter().any(|p| p.id == "notepad.exe" && p.can_open));
+    for v in ["0.3.241", "0.3.242", "0.3.242.0", "0.4.0", "unknown"] {
+        app.driver_cache.insert("win".into(), driver(v));
+        assert_eq!(page(&app).graphics_advice.is_some(), v == "0.3.241", "{v}");
+    }
+    app.driver_cache.clear();
+    assert!(page(&app).graphics_advice.is_none());
+}
+
+#[test]
+fn app_windows_are_per_windows_machine_and_keep_dock_choices() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (id, kind) in [("win", "windows"), ("other", "windows"), ("linux", "linux")] {
+        write_test_machine(tmp.path(), id, id, kind);
+    }
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("win".into())));
+    app.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Apps)));
+    let toggle = || AppMsg::Ui(UiAction::Devices(DevicesAction::Toggle(DevicesSwitch::AppWindows)));
+    assert!(app.current().unwrap().machine.launch.as_ref().unwrap().app_windows_socket.is_none());
+    app.handle_message(toggle());
+    assert!(app.current().unwrap().machine.launch.as_ref().unwrap().app_windows_socket.is_some());
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Launcher("notepad.exe".into(), true))));
+    let page = crate::actions::apps::page(&app, app.current().unwrap()).unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(TabId::Apps.label(), "Osmose");
+    assert_eq!(page.switch.title, "Enable Osmose");
+    assert!(page.programs.iter().any(|p| p.id == "notepad.exe" && p.can_open && p.in_launcher));
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("other".into())));
+    assert!(!crate::actions::apps::page(&app, app.current().unwrap()).unwrap().switch.on);
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("linux".into())));
+    assert_ne!(app.tab, TabId::Apps);
+    assert!(!app.build_model().tabs.unwrap().contains(&TabId::Apps));
+    app.handle_message(toggle());
+    assert!(!tmp.path().join("Machines/linux/app-windows").exists());
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("win".into())));
+    app.handle_message(toggle());
+    assert!(app.current().unwrap().machine.launch.as_ref().unwrap().app_windows_socket.is_none());
+}
+
+#[test]
+fn app_windows_drop_a_launch_when_the_machine_cannot_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win", "win", "windows");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("win".into())));
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Toggle(DevicesSwitch::AppWindows))));
+    app.driver_checks.preparing = Some("win".into());
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::OpenApp("notepad.exe".into()))));
+    let page = crate::actions::apps::page(&app, app.current().unwrap()).unwrap();
+    assert!(page.programs.iter().any(|p| p.id == "notepad.exe" && !p.opening));
+}

@@ -15,6 +15,9 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
     let running = entry.is_running();
     let st = &app.areas.devices;
     let working = work::of(app, &m.id);
+    if app.tab == guesthouse_ui::TabId::Apps {
+        area.apps = crate::actions::apps::page(app, entry);
+    }
     area.explained = st.explained.clone();
 
     let (host_cores, host_mem_mb) = host_limits(app);

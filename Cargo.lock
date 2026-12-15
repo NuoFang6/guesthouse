@@ -2327,6 +2327,7 @@ dependencies = [
  "guesthouse-settings-core",
  "guesthouse-state-core",
  "guesthouse-ui",
+ "guesthouse-window-cells-core",
  "libc",
  "serde",
  "serde_json",
@@ -2849,7 +2850,9 @@ dependencies = [
 name = "guesthouse-screen-mac"
 version = "0.20.1"
 dependencies = [
+ "guesthouse-basics",
  "guesthouse-host-mac",
+ "guesthouse-window-cells-core",
  "libc",
  "serde",
  "serde_json",
