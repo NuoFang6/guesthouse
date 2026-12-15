@@ -10,10 +10,8 @@
 #   vs_4_0:  corner and colour from the vertex's index, no vertex buffer
 #   ps_4_0:  the colour, alpha 1
 #
-# Every token is written below with what it means. The container's checksum
-# is left zero: DXMT does not check it (Microsoft's runtime would). The
-# bytes are checked on the Mac by dxbccheck, built from DXMT's own DXBC
-# parser.
+# dxbccheck reads the triangle shaders on the Mac with DXMT's parser.
+# The separate input_masks.h holds unsigned SM 6.0 test shaders for DXMT.
 #
 # Usage: make_dxbc.py OUT_DIR
 # Writes OUT_DIR/triangle_dxbc.h (C arrays for d3d11tri and winemetal) and
@@ -25,6 +23,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dxbc_checksum import dxbc_checksum  # noqa: E402
+from sm6.input_masks import input_masks  # noqa: E402
 
 # Opcodes (D3D10_SB_OPCODE_TYPE), as d3d12tokenizedprogramformat.hpp numbers them.
 IADD = 30
@@ -316,7 +315,7 @@ def signature(elements):
     return out
 
 
-def container(chunks):
+def container(chunks, checksum=True):
     """DXBC: 'DXBC', 16 bytes of checksum, version 1, the total size, the
     chunk count and each chunk's offset; a chunk is its four letters, its
     size and its data. Windows' Direct3D runtime refuses a container whose
@@ -331,6 +330,8 @@ def container(chunks):
     out = b'DXBC' + b'\0' * 16 + struct.pack('<III', 1, total, len(chunks))
     out += b''.join(struct.pack('<I', o) for o in offsets)
     out += body
+    if not checksum:
+        return out
     return out[:4] + dxbc_checksum(out) + out[20:]
 
 
@@ -415,6 +416,9 @@ def main():
         f.write(c_array('compute_cs_dxbc', COMPUTE) + '\n')
         f.write(c_array('layered_vs_dxbc', LAYERED_VERTEX) + '\n')
         f.write(c_array('red_ps_dxbc', RED_PIXEL) + '\n')
+    with open(out + '/input_masks.h', 'w') as f:
+        for name, shader in input_masks(container):
+            f.write(c_array(name, shader) + '\n')
     with open(out + '/quad-vs.dxbc', 'wb') as f:
         f.write(QUAD_VERTEX)
     with open(out + '/quad-ps.dxbc', 'wb') as f:

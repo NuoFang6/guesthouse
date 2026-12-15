@@ -25,6 +25,8 @@ Microsoft's packages are under Microsoft's licence, which you accept when you fe
 
         sh dxmt-win/airconv-build.sh ROOT
 
+   After changing the airconv patches, use a fresh build root. The fetch step applies the patches when it first creates `ROOT/.tools/airconv-src`.
+
 2. The kernel driver, the user-mode driver and the tools:
 
         sh ruxnwddm/build.sh ROOT
@@ -47,6 +49,15 @@ Microsoft's packages are under Microsoft's licence, which you accept when you fe
         sh gl-win/build.sh ROOT
 
 The output is in `ROOT/build/ruxnwddm`, `ROOT/build/dxmt-win`, `ROOT/build/vk-win`, and `ROOT/build/gl-win`. `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, and `ruxngl.dll` are built as ARM64X hybrid DLLs so both native arm64 and x64 apps under Prism load them, alongside 32-bit x86 companion DLLs (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxngl32.dll`) for 32-bit x86 WoW64 processes.
+
+## Check DXIL shader inputs
+
+On a Windows ARM64 test guest with Kosmodrom, put `d3d12more-x64.exe` from the DXMT build beside its `ruxndxgi.dll`, `ruxnd3d12.dll` and `winemetal.dll`. In a command prompt run
+
+    set RUXN_AIR_CACHE=0
+    d3d12more-x64.exe dxmt inputmask
+
+The two controls and three partial-mask cases should each report `wrong=0/256` for both colour patterns. The vertex and pixel shaders read all four components even when the input usage mask reports only X. This test runs only when named in direct DXMT mode because the modified shaders are unsigned.
 
 ## Signing
 

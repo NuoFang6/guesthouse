@@ -30,6 +30,7 @@
 //   layered      slice 2 of a 4-slice array and of a 3D target, the index
 //                from the vertex shader (d3d12more_layered.c)
 //   baseinstance, cubecopy, noattach, depthcopy: d3d12more_draws.c
+//   inputmask    dxmt only, explicit: VS and PS input components beyond UsageCompMask
 //   textures     BC1/3/7, a level view, a slice view, a cube: d3d12more_textures.c
 //   fenceorder, fencerefused, fencemany: fences without a drain, d3d12more_fence.c
 //
@@ -743,6 +744,14 @@ static int run_named(struct ctx *c, const char *name)
 		return test_pipeline_library(c);
 	if (!strcmp(name, "layered"))
 		return test_layered(c);
+	if (!strcmp(name, "inputmask")) {
+		// Only direct DXMT accepts these unsigned DXIL containers.
+		if (strcmp(more_mode, "dxmt")) {
+			printf("inputmask requires dxmt mode\n");
+			return 1;
+		}
+		return test_draws(c, name);
+	}
 	if (!strcmp(name, "baseinstance") || !strcmp(name, "cubecopy") || !strcmp(name, "noattach") ||
 	    !strcmp(name, "depthcopy") || !strcmp(name, "gssprite") || !strcmp(name, "gsrows") ||
 	    !strcmp(name, "gsbig"))
@@ -794,7 +803,7 @@ int main(int argc, char **argv)
 	int i, failed = 0;
 
 	if (argc < 2 || (strcmp(argv[1], "system") && strcmp(argv[1], "dxmt") && strcmp(argv[1], "warp"))) {
-		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; arch, tiletexture, tileremap, copyregions, footprints, frametimes, visibility, multipass, queuedframes, pacing, queueoverflow, listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
+		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; inputmask (dxmt only), arch, tiletexture, tileremap, copyregions, footprints, frametimes, visibility, multipass, queuedframes, pacing, queueoverflow, listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
 		return 2;
 	}
 	// A line for dbwin.exe, to see that debug output is captured.

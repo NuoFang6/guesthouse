@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Some DXIL producers report X alone even when loadInput reads Y and Z.
+# Use the declared input width and offset. Leave output masks unchanged.
+diff --git a/src/airconv/dxil_converter.cpp b/src/airconv/dxil_converter.cpp
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -333,3 +333,3 @@
+     uint32_t reg = element.start_row;
+-    uint32_t mask = element_register_mask(element);
++    uint32_t mask = ((1u << element.cols) - 1u) << element.start_col;
+     max_input_register = std::max(max_input_register, reg + element.rows);
+@@ -469,3 +469,3 @@
+     uint32_t reg = (uint32_t)element.start_row;
+-    uint32_t mask = element_register_mask(element);
++    uint32_t mask = ((1u << element.cols) - 1u) << element.start_col;
+     max_input_register = std::max(max_input_register, reg + element.rows);

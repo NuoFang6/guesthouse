@@ -114,10 +114,9 @@ static volatile LONG cache_hits;
 static volatile LONG cache_misses;
 
 #define AIR_CACHE_MAGIC		0x43415852u	// "RXAC"
-// Raised with every change to what the translator makes of the same shader
-// (2: DXIL shift amounts taken modulo the width, 2026-12-02): a cached
-// library of an older translator must not be used.
-#define AIR_CACHE_VERSION	3u
+// Raise this and the key schema whenever translation changes. Version 4
+// keeps all declared DXIL vertex and pixel input components.
+#define AIR_CACHE_VERSION	4u
 #define AIR_CACHE_MAX_BYTES	(64u * 1024u * 1024u)
 
 static void ensure_cache_dir(void)
@@ -537,7 +536,7 @@ static bool hash_compile_key(const char *tag, const struct wm_shader_wrap *s1,
 			     struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *args,
 			     const char *fn, char key_hex[33])
 {
-	static const char schema[] = "ruxn-air-cache-v3";	// with AIR_CACHE_VERSION
+	static const char schema[] = "ruxn-air-cache-v4";	// with AIR_CACHE_VERSION
 	struct wm_sha256 ctx;
 	uint8_t digest[32];
 	uint32_t fn_len;

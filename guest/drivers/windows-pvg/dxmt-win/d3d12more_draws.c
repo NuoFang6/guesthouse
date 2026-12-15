@@ -5,6 +5,7 @@
 //   baseinstance  one instance at StartInstanceLocation 3: the triangle
 //                 takes element 3 of a per-instance colour buffer (blue),
 //                 and SV_InstanceID is 0 (else it is drawn off the target)
+//   inputmask   vertex and pixel shader inputs with partial usage masks
 //   cubecopy      two instances (left and right half) through a geometry
 //                 shader that copies each triangle to all 6 slices of an
 //                 array: every slice all red (the N-layer fold, N = 6)
@@ -21,6 +22,7 @@
 
 #include "d3d12more.h"
 #include "sm6/sm6_draws.h"
+#include "input_masks.h"
 
 #define SIDE 16
 #define ROW_PITCH 256
@@ -165,6 +167,125 @@ static int test_base_instance(struct ctx *c, ID3D12RootSignature *rs)
 	printf("base instance: %u of %u pixels blue (element 3, SV_InstanceID 0); first pixel %08x\n", blue,
 	       SIDE * SIDE, *(UINT *)pixels);
 	return blue != SIDE * SIDE;
+}
+
+// Both shaders load all four COLOR0 components. In the X variants only the
+// input usage metadata changes. Swap the two halves to catch stale readback.
+struct input_pair {
+	const char *name;
+	D3D12_SHADER_BYTECODE vs, ps;
+};
+
+static int draw_inputs(struct ctx *c, ID3D12RootSignature *rs, const struct input_pair *pair, UINT flip, UINT *wrong)
+{
+	static const BYTE colours[2][4] = { { 17, 85, 170, 221 }, { 204, 153, 51, 102 } };
+	static const D3D12_INPUT_ELEMENT_DESC input = { "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0,
+							 D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc;
+	D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0, 0 };
+	ID3D12PipelineState *pso;
+	ID3D12DescriptorHeap *heap;
+	ID3D12Resource *rt, *vb, *rb;
+	ID3D12CommandAllocator *alloc;
+	ID3D12GraphicsCommandList *list;
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+	const float clear[4] = { 0, 0, 0, 0 };
+	float vertices[2][3][4];
+	BYTE pixels[SLICE_PITCH];
+	UINT errors[4] = { 0 };
+
+	pipeline_base(&desc, rs);
+	desc.VS = pair->vs;
+	desc.PS = pair->ps;
+	desc.InputLayout.pInputElementDescs = &input;
+	desc.InputLayout.NumElements = 1;
+	CHECK("PSO", ID3D12Device_CreateGraphicsPipelineState(c->dev, &desc, &IID_ID3D12PipelineState,
+								  (void **)&pso));
+	CHECK("RTV", ID3D12Device_CreateDescriptorHeap(c->dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&heap));
+	for (UINT half = 0; half < 2; half++)
+		for (UINT i = 0; i < 3; i++)
+			for (UINT k = 0; k < 4; k++)
+				vertices[half][i][k] = colours[half ^ flip][k] / 255.0f;
+	if (texture(c, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+		    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &rt) ||
+	    upload(c, vertices, sizeof(vertices), &vb) ||
+	    util_buffer(c, &util_readback_heap, SLICE_PITCH, D3D12_RESOURCE_FLAG_NONE,
+			D3D12_RESOURCE_STATE_COPY_DEST, &rb) ||
+	    util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &list))
+		return 1;
+	rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap);
+	ID3D12Device_CreateRenderTargetView(c->dev, rt, NULL, rtv);
+	ID3D12GraphicsCommandList_SetPipelineState(list, pso);
+	ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, rs);
+	ID3D12GraphicsCommandList_RSSetViewports(list, 1, &whole_vp);
+	ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &rtv, FALSE, NULL);
+	ID3D12GraphicsCommandList_ClearRenderTargetView(list, rtv, clear, 0, NULL);
+	ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	for (UINT half = 0; half < 2; half++) {
+		D3D12_RECT rect = { (LONG)(half * SIDE / 2), 0, (LONG)((half + 1) * SIDE / 2), SIDE };
+		D3D12_VERTEX_BUFFER_VIEW view = {
+			ID3D12Resource_GetGPUVirtualAddress(vb) + half * sizeof(vertices[0]),
+			sizeof(vertices[0]), sizeof(vertices[0][0])
+		};
+		ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &rect);
+		ID3D12GraphicsCommandList_IASetVertexBuffers(list, 0, 1, &view);
+		ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
+	}
+	util_transition(list, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	copy_out(list, rt, 0, rb, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+	if (util_run(c, list))
+		return 1;
+	CHECK("device after draw", ID3D12Device_GetDeviceRemovedReason(c->dev));
+	if (map_read(rb, pixels, sizeof(pixels)))
+		return 1;
+	ID3D12GraphicsCommandList_Release(list);
+	ID3D12CommandAllocator_Release(alloc);
+	ID3D12Resource_Release(rb);
+	ID3D12Resource_Release(vb);
+	ID3D12Resource_Release(rt);
+	ID3D12DescriptorHeap_Release(heap);
+	ID3D12PipelineState_Release(pso);
+
+	*wrong = 0;
+	for (UINT y = 0; y < SIDE; y++) {
+		for (UINT x = 0; x < SIDE; x++) {
+			const BYTE *pixel = pixels + y * ROW_PITCH + x * 4;
+			const BYTE *want = colours[(x >= SIDE / 2) ^ flip];
+
+			*wrong += memcmp(pixel, want, 4) != 0;
+			for (UINT k = 0; k < 4; k++)
+				errors[k] += pixel[k] != want[k];
+		}
+	}
+	printf("inputmask %s flip=%u wrong=%u/%u RGBA=%u,%u,%u,%u\n", pair->name, flip, *wrong, SIDE * SIDE,
+	       errors[0], errors[1], errors[2], errors[3]);
+	return 0;
+}
+
+static int test_input_mask(struct ctx *c, ID3D12RootSignature *rs)
+{
+	static const struct input_pair pairs[] = {
+		{ "original", CODE(sm6_draws_vs_inst), CODE(sm6_draws_ps_colour) },
+		{ "full", CODE(input_vs_full), CODE(input_ps_full) },
+		{ "vs-x", CODE(input_vs_x), CODE(input_ps_full) },
+		{ "ps-x", CODE(input_vs_full), CODE(input_ps_x) },
+		{ "both-x", CODE(input_vs_x), CODE(input_ps_x) },
+	};
+	int failed = 0;
+
+	for (UINT i = 0; i < ARRAYSIZE(pairs); i++) {
+		for (UINT flip = 0; flip < 2; flip++) {
+			UINT wrong;
+
+			if (draw_inputs(c, rs, &pairs[i], flip, &wrong))
+				return 1;
+			// A broken control makes the stage comparison inconclusive.
+			if (wrong && i < 2)
+				return 1;
+			failed |= wrong != 0;
+		}
+	}
+	return failed;
 }
 
 static int test_cube_copy(struct ctx *c, ID3D12RootSignature *rs)
@@ -413,6 +534,11 @@ int test_draws(struct ctx *c, const char *name)
 		return test_depth_copy(c);
 	if (more_root_sig_ia(c, &rs))
 		return 1;
+	if (!strcmp(name, "inputmask")) {
+		int failed = test_input_mask(c, rs);
+		ID3D12RootSignature_Release(rs);
+		return failed;
+	}
 	if (!strcmp(name, "baseinstance"))
 		return test_base_instance(c, rs);
 	if (!strcmp(name, "gssprite") || !strcmp(name, "gsrows") || !strcmp(name, "gsbig"))
