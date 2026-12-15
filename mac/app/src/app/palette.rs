@@ -65,6 +65,7 @@ pub fn build_palette(input: PaletteInput<'_>) -> PaletteVm {
         ("cmd:settings", "Settings…", "Appearance, QEMU path, Updates", "Cmd+,"),
         ("cmd:report", "Send Bug Report…", "Create diagnostic report bundle", ""),
         ("cmd:shortcuts", "Keyboard Shortcuts", "View all shortcuts", "Cmd+?"),
+        ("cmd:kosm-monitor", "Kosmodrom Monitor", "Show profiling tools in Finder", ""),
         ("cmd:log", "App Log", "Show agent & app events", ""),
         ("cmd:about", "About Guesthouse", "Build and version info", ""),
     ] {

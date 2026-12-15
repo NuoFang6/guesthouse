@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Usage: kosm-live watch SHARE NEW_RUN [--seconds 360] | stop SHARE | compare RUN ... > games.html
+"""Follow a bounded Windows game profile export on a Mac. No network listener."""
+import argparse
+from collections import Counter, deque
+from html import escape
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+apps = runpy.run_path(str(HERE / 'kosm-apps'))
+LOG = re.compile(r'umd-([1-9][0-9]{0,9})-0x[0-9a-fA-F]{1,16}\.log')
+ISSUES = ('failure', 'stub', 'fallback')
+LIMIT = 64 * 1024 * 1024
+NOTICE = ('Live-Auswahl · AllocationInfo und D3D12-Ressourcen nur als Erstbeleg je Merkmal. '
+          'Zähler stammen aus Stichproben. Eine Abfrage belegt keine Nutzung. '
+          'Treiberfehler belegen keine Bildursache.')
+
+
+def atomic(path, content):
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_text(content, encoding='utf-8')
+    tmp.replace(path)
+
+
+def stop(share):
+    (share / 'STOP').touch(exist_ok=False)
+    # WebClient can cache a missing STOP for the whole run. Close the
+    # producer's scratch directory as well. Published packets stay put.
+    pending = share / 'kosm-pending'
+    closed = share / 'kosm-closed'
+    if (share / '000001.tsv').is_file() and pending.is_dir() and not pending.is_symlink() and not closed.exists():
+        pending.rename(closed)
+
+
+def read_packet(path):
+    # The producer closes and renames complete packets. Never follow a link
+    # or block on a pipe in a guest-writable directory.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('expected a regular packet file')
+        data = f.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024 or not data.endswith(b'\n'):
+        raise ValueError('oversize or incomplete packet')
+    return data
+
+
+def activity(parser):
+    c = parser.counters
+    draws = c.get('draws', 0) + c.get('indexed draws', 0)
+    devices = [dict(device=d['device'], draws=d['counters']['draws'],
+                    dispatches=d['counters']['dispatches'])
+               for d in parser.devices.values() if d['mode'] == 'drawing']
+    drawing = []
+    if any(d['draws'] for d in devices):
+        drawing.append('D3D11')
+    if draws and c.get('execute'):
+        drawing.append('D3D12')
+    return dict(drawing=drawing, devices11=devices, samples12=parser.frames,
+                last_frame12=parser.last_frame, draws12=draws, dispatches12=c.get('dispatches', 0))
+
+
+class Session:
+    def __init__(self, events):
+        self.events = events
+        self.streams = {}
+        self.root = self.started = self.end = None
+        self.ms = self.packets = self.size = self.event_count = 0
+        self.recent = deque(maxlen=8)
+        self.history = {name: deque(maxlen=90) for name in ('cpu', 'ram', 'fps', 'gpu')}
+        self.present = {}
+        self.scene = {}
+        self.engine = None
+        self.last = {}
+        self.alerts = {}
+
+    def emit(self, item, now):
+        event = dict(item, mac_unix_ms=now)
+        data = json.dumps(event, ensure_ascii=False) + '\n'
+        if self.events.tell() + len(data.encode()) > LIMIT:
+            raise ValueError('event limit reached')
+        self.events.write(data)
+        self.event_count += 1
+        if item['kind'] == 'engine' and 'engine_fps' in item and item['pid'] == self.root:
+            self.history['fps'].append(item['engine_fps'])
+        if item['kind'] in (*ISSUES, 'image', 'engine', 'process', 'use', 'recovery'):
+            self.recent.append(event)
+        # A manually assigned file and the launcher's stdout can coexist.
+        if item['kind'] in ('image', 'engine') and item.get('attribution') != 'stdout':
+            self.scene[item['kind']] = event
+        if item['kind'] in (*ISSUES, 'recovery'):
+            self.alerts.setdefault(item['log'], deque(maxlen=5)).append(event)
+
+    def sidecar(self, items, now):
+        for item in items:
+            pid = self.root if item['pid'] == 'root' else item['pid']
+            # No extrapolation across machines. The last received guest
+            # sample is context only, including when a packet was delayed.
+            self.emit(dict(item, pid=pid, last_received_guest_ms=self.ms), now)
+
+    def packet(self, data, now):
+        self.size += len(data)
+        if self.size > LIMIT or self.packets >= 10000:
+            raise ValueError('transport limit reached')
+        self.packets += 1
+        for raw in data.split(b'\n')[:-1]:
+            if len(raw) > 16384:
+                raise ValueError('oversize record')
+            fields = raw.removesuffix(b'\r').decode('utf-8').split('\t', 3)
+            if len(fields) != 4 or not all(re.fullmatch('[0-9]{1,12}', fields[i]) for i in (0, 2)):
+                raise ValueError('invalid record')
+            stamp, log, line, text = fields
+            ms, number = int(stamp), int(line)
+            if self.end or ms < self.ms or '\r' in text or '\x00' in text:
+                raise ValueError('invalid record order or content')
+            self.ms = ms
+            if log == '-' and not number:
+                self.control(text, now)
+                continue
+            match = LOG.fullmatch(log)
+            if not self.root or not match:
+                raise ValueError('missing start or invalid log identity')
+            if log not in self.streams:
+                if len(self.streams) >= 128:
+                    raise ValueError('profile limit reached')
+                parser = apps['ProfileStream'](log, repeat_findings=True)
+                items = parser.feed(number, text)
+                if parser.header[0] != match[1]:
+                    raise ValueError('PID mismatch')
+                self.streams[log] = parser
+            else:
+                parser = self.streams[log]
+                items = parser.feed(number, text)
+            self.last[log] = ms
+            frame = apps['FRAME'].fullmatch(text)
+            if frame and 0 < int(frame[2]) < 0xffffffff:
+                self.present.setdefault(log, deque(maxlen=90)).append(int(frame[2]) / 1000)
+            if text.startswith('umd11 stats ') or frame:
+                # Preserve progression even where all features were seen earlier.
+                items.append(dict(kind='sample', api='D3D12' if text.startswith('umd12') else 'D3D11',
+                                  **activity(parser)))
+            for item in items:
+                self.emit(dict(item, guest_ms=ms, pid=int(match[1]), log=log, line=number), now)
+        self.events.flush()
+
+    def control(self, text, now):
+        if not self.root:
+            m = re.fullmatch(r'start ([0-9]{1,16}) ([1-9][0-9]{0,9})', text)
+            if not m or self.ms or int(m[2]) > 0xffffffff:
+                raise ValueError('expected start')
+            self.started, self.root = map(int, m.groups())
+            self.emit(dict(kind='start', guest_ms=0, guest_unix_ms=self.started, pid=self.root), now)
+        elif m := re.fullmatch(r'gpu ([1-9][0-9]{0,9}) (-1|[0-9]{1,3})', text):
+            pid, peak = map(int, m.groups())
+            if pid != self.root or peak > 100:
+                raise ValueError('invalid GPU sample')
+            self.history['gpu'].append(None if peak < 0 else peak)
+            self.emit(dict(kind='gpu', guest_ms=self.ms, pid=pid, peak_percent=self.history['gpu'][-1]), now)
+        elif m := re.fullmatch(r'cost ([1-9][0-9]{0,9}) ([0-9]{1,4}) ([0-9]{1,15})', text):
+            pid, cpu, memory = map(int, m.groups())
+            if pid != self.root or cpu > 1000:
+                raise ValueError('invalid process cost')
+            self.history['cpu'].append(cpu / 10)
+            self.history['ram'].append(round(memory / 1048576, 1))
+            self.emit(dict(kind='cost', guest_ms=self.ms, pid=pid, cpu_permille=cpu, working_set=memory), now)
+        elif text == 'tick':
+            self.emit(dict(kind='tick', guest_ms=self.ms), now)
+        elif text == f'engine godot_fps {self.root} started':
+            if self.engine is not None:
+                raise ValueError('duplicate engine source')
+            self.engine = dict(pid=self.root, feature='godot_fps', attribution='stdout',
+                               started_guest_ms=self.ms, samples=0)
+            self.emit(dict(kind='engine_start', feature='godot_stdout', pid=self.root,
+                           attribution='stdout', guest_ms=self.ms), now)
+        elif m := re.fullmatch(r'engine godot_fps ([1-9][0-9]{0,9}) ([0-9]{1,12}) ([0-9]{1,5})', text):
+            pid, observed, fps = map(int, m.groups())
+            if self.engine is None or pid != self.root:
+                raise ValueError('unexpected engine source')
+            # A queued value may predate the last UMD packet. Compare only
+            # with earlier reads of this stream and its own publication time.
+            if not self.engine.get('observed_guest_ms', self.engine['started_guest_ms']) <= observed <= self.ms:
+                raise ValueError('invalid engine observation time')
+            self.emit(dict(kind='engine', feature='godot_fps', pid=pid, attribution='stdout',
+                           guest_ms=self.ms, observed_guest_ms=observed, engine_fps=fps), now)
+            self.engine.update(samples=self.engine['samples'] + 1, engine_fps=fps,
+                               guest_ms=self.ms, observed_guest_ms=observed)
+        elif m := re.fullmatch(r'end ([a-z_]+) ([0-9]{1,16}) ([0-9]{1,8})', text):
+            self.end = dict(reason=m[1], raw_bytes=int(m[2]), partial_lines=int(m[3]))
+            self.emit(dict(kind='end', guest_ms=self.ms, **self.end), now)
+        else:
+            raise ValueError('unknown control record')
+
+    def summary(self, state):
+        profiles = []
+        for log, parser in self.streams.items():
+            row = parser.snapshot()
+            counts = Counter()
+            for hit in row['findings']:
+                counts[hit['kind']] += hit['occurrences']
+            declined = [q for q in row['capability_queries']
+                        if q.startswith('D3D12 unhandled ') or re.match(r'D3D12 \w+ 0x[89a-fA-F][0-9a-fA-F]{7}$', q)]
+            profiles.append(dict(present_ms=list(self.present.get(log, ())), log=log, pid=row['pid'], exe=row['exe'], last_guest_ms=self.last[log],
+                                 observed=[api for api in ('D3D11', 'D3D12') if api in row['observed']],
+                                 queries=len(row['capability_queries']), declined_queries=declined[:6],
+                                 shaders=sorted(row['shaders']),
+                                 alerts=list(self.alerts.get(log, ())), findings=dict(counts), **activity(parser)))
+        info = dict(version=1, state=state, root_pid=self.root, guest_start_unix_ms=self.started,
+                    guest_ms=self.ms, packets=self.packets, transport_bytes=self.size, events=self.event_count,
+                    end=self.end, profiles=profiles, recent=list(self.recent), scene=self.scene)
+        info['history'] = {name: list(samples) for name, samples in self.history.items()}
+        if self.engine:
+            info['engine'] = self.engine.copy()
+            if self.engine['samples']:
+                info['engine']['age_ms'] = self.ms - self.engine['observed_guest_ms']
+        return info
+
+
+def engine_status(engine, final):
+    source = f'Godot · PID {engine["pid"]} · stdout'
+    if not engine['samples']:
+        return source + (' · keine Messwerte' if final else ' · wartet auf Messwerte')
+    return (f'{source} · zuletzt {engine["engine_fps"]} Engine-FPS · {engine["samples"]} Proben'
+            f' · gelesen bei Gast +{engine["observed_guest_ms"]} ms · {engine["age_ms"]} ms vor letzter Gastmarke')
+
+
+def chart(label, values, unit):
+    if values[-1] is None:
+        return f'<figure><figcaption>{label}<br>Kein Messwert verfügbar</figcaption></figure>'
+    peak = max(v for v in values if v is not None)
+    bars = []
+    for i, value in enumerate(values):
+        if value is None:
+            continue
+        h = round(60 * value / max(peak, .001), 2)
+        bars.append(f'<rect x="{4*i}" y="{60-h}" height="{h}" width="3" rx="1" fill="#08786d">'
+                    f'<title>{value:g} {unit}</title></rect>')
+    return (f'<figure><figcaption>{label}<br><b>{values[-1]:g} {unit}</b>'
+            f' &nbsp; <small>Maximum {peak:g}</small></figcaption>'
+            f'<svg role="img" aria-label="{label}" viewBox="0 0 {max(80, 4*len(values))} 60" '
+            f'preserveAspectRatio="none">{"".join(bars)}</svg></figure>')
+
+
+def dashboard(info, refresh):
+    out = ['<!doctype html><html lang="de"><meta charset="utf-8"><title>Kosmodrom · Live</title>',
+           '<meta name="viewport" content="width=device-width,initial-scale=1">',
+           '<style>body{font:15px/1.5 system-ui;color:#163333;background:#f4f7f6;margin:4% auto;'
+           'max-width:68em;padding:1em}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(23em,100%),1fr));gap:1em}'
+           'article{padding:1em;border-radius:12px;background:white;border-left:4px solid #08786d}'
+           'h1,h2,p{margin:0 0 .45em}h2{font-size:1.15em}small{color:#4b6568}strong{color:#ab390c}'
+           'article,li{overflow-wrap:anywhere}li{margin:.35em 0}</style>']
+    if refresh:
+        out.append('<meta http-equiv="refresh" content="2">')
+    out.append('<style>body{max-width:72rem;color:#17344a;background:#f1f5f8}'
+               'header{font-weight:650;color:#08786d;letter-spacing:.08em}h1{font-size:1.75rem}'
+               'figure{background:white;border-radius:12px;padding:1rem;margin:0 0 1rem}'
+               'figure b{font-size:1.45rem;font-variant-numeric:tabular-nums}'
+               'svg{width:100%;height:64px;display:block;margin-top:.7rem}'
+               '.metrics{grid-template-columns:repeat(auto-fit,minmax(min(15rem,100%),1fr))}'
+               'article article,article figure{padding:0}li{font-variant-numeric:tabular-nums}</style>'
+               '<header>GUESTHOUSE &nbsp; / &nbsp; KOSMODROM MONITOR</header>')
+    out.append(f'<h1>Kosmodrom · {escape(info["state"])}</h1>'
+               f'<p>Gast +{info["guest_ms"]/1000:.3f} s · {info["packets"]} Pakete · '
+               f'{info["transport_bytes"]:,} Byte · {info["events"]} Ereignisse</p>')
+    if info['end']:
+        end = info['end']
+        out.append(f'<p>Ende · {escape(end["reason"])} · {end["partial_lines"]} offene Zeilen</p>')
+    if info.get('engine'):
+        out.append(f'<p><b>{escape(engine_status(info["engine"], not refresh))}</b></p>')
+    series = info.get('history', {})
+    out.append('<section class="metrics">')
+    for key, label, unit in [('fps', 'Godot · Engine', 'FPS'), ('cpu', 'CPU · Anteil im Gast', '%'),
+                             ('gpu', 'GPU · aktivste Windows-Engine', '%'),
+                             ('ram', 'Arbeitsspeicher · Prozess', 'MiB')]:
+        if series.get(key):
+            out.append(chart(label, series[key], unit))
+    out.append('</section>')
+    if any(series.values()):
+        out.append(f'<p>Letzte Messwerte für PID {info["root_pid"]} · bis zu 90 Stichproben je Verlauf</p>')
+    if not info['profiles']:
+        out.append('<p>Kein Prozessprofil empfangen.</p>')
+    out.append('<section>')
+    for p in info['profiles']:
+        work = ', '.join(p['drawing']) or 'noch kein Beleg'
+        out.append(f'<article><h2>{escape(p["exe"])} · PID {p["pid"]}</h2><small>{escape(p["log"])}'
+                   f' · +{p["last_guest_ms"]/1000:.3f} s</small><p>Zeichnet · <b>{work}</b></p>'
+                   f'<p>Beobachtet · {", ".join(p["observed"]) or "–"} · {p["queries"]} Abfragemuster</p>')
+        for d in p['devices11']:
+            out.append(f'<p>D3D11 Gerät {d["device"]} · {d["draws"]} Draws · {d["dispatches"]} Dispatches</p>')
+        if p['samples12']:
+            out.append(f'<p>D3D12 · {p["samples12"]} Proben · {p["draws12"]} Draws · {p["dispatches12"]} Dispatches</p>')
+        if p.get('present_ms'):
+            out.append(chart('D3D12 · Abstand zum vorherigen Present', p['present_ms'], 'ms'))
+        if p['shaders']:
+            out.append('<p>' + escape(' · '.join(p['shaders'][:8])) + '</p>')
+        if p['declined_queries']:
+            out.append('<p>Abfragen ohne Unterstützung oder mit Fehlercode · ' +
+                       escape(' · '.join(p['declined_queries'])) + '</p>')
+        counts = p['findings']
+        out.append(f'<strong>{counts.get("failure",0)} Fehler · {counts.get("stub",0)} Stubs · '
+                   f'{counts.get("fallback",0)} Ersatzmeldungen</strong>')
+        for e in p['alerts']:
+            out.append(f'<p>+{e["guest_ms"]} ms · Z. {e["line"]} · {escape(e["kind"])} · {escape(e["feature"])}</p>')
+        out.append('</article>')
+    out.append('</section>')
+    if info['profiles']:
+        out.append('<p><a href="profiles.json">Anwendungsdaten (JSON)</a> · '
+                   '<a href="events.jsonl">Ereignisse (JSONL)</a></p>')
+    for e in info['scene'].values():
+        value = f' · {e["engine_fps"]} Engine-FPS' if 'engine_fps' in e else ''
+        if 'hresult' in e:
+            value = ' · ' + escape(e['hresult'])
+        out.append(f'<p>PID {e["pid"]} (manuell) · {escape(e["feature"])}{value} · '
+                   f'letzte empfangene Gastmarke +{e["last_received_guest_ms"]} ms</p>')
+    out.append('<h2>Letzte Hinweise</h2><ul>')
+    for e in reversed(info['recent']):
+        stamp = f'Gast +{e["guest_ms"]} ms' if 'guest_ms' in e else f'Mac {e["mac_unix_ms"]} ms'
+        detail = escape(e['feature'])
+        if 'engine_fps' in e:
+            detail += f' · {e["engine_fps"]} Engine-FPS'
+            if e.get('attribution') == 'stdout':
+                stamp = f'Gast +{e["observed_guest_ms"]} ms · stdout'
+        out.append(f'<li>{stamp} · PID {e["pid"]} · {escape(e["kind"])} · {detail}</li>')
+    out.append(f'</ul><small>{NOTICE} Gastzeit beim Lesen, Mac-Zeit beim Empfang.</small></html>')
+    return '\n'.join(out)
+
+
+def publish(session, out, state, final=False, scene_only=False):
+    info = session.summary(state)
+    atomic(out / 'live.json', json.dumps(info, indent=2, ensure_ascii=False))
+    atomic(out / 'live.html', dashboard(info, not final))
+    brief = [f'{state} +{session.ms} ms · {session.packets} packets']
+    if info.get('engine'):
+        brief.append(engine_status(info['engine'], final))
+    for p in info['profiles']:
+        brief.append(f'{p["exe"]}({p["pid"]}) draw={",".join(p["drawing"]) or "-"} {p["findings"]}')
+    # The matrix can also be requested while a game is running.
+    if not scene_only:
+        rows = [s.snapshot() for s in session.streams.values() if s.header]
+        atomic(out / 'profiles.json', json.dumps(dict(version=1, state=state, end=session.end,
+                                                      notice=NOTICE, processes=rows), ensure_ascii=False))
+    print(' | '.join(brief), flush=True)
+
+
+def watch(args):
+    share, out = args.share.resolve(), args.out.resolve()
+    if share == out or share in out.parents or out in share.parents:
+        raise ValueError('keep the new local run outside the shared session directory')
+    if not args.recorded:
+        share.mkdir(mode=0o700, exist_ok=True)
+        if any(share.iterdir()):
+            raise ValueError('use a fresh empty exchange directory or --recorded')
+    elif args.frame_log or args.engine_log or args.scene_pid:
+        raise ValueError('cannot attach live evidence to a recording')
+    scene = scenes['Scene'](args)
+    out.mkdir(mode=0o700, parents=True)
+    deadline = time.monotonic() + args.seconds
+    last_packet = time.monotonic()
+    with (out / 'events.jsonl').open('x', encoding='utf-8') as events:
+        s = Session(events)
+        state, code = 'Warte auf Windows', 1
+        publish(s, out, state)
+        try:
+            if args.open_dashboard:
+                subprocess.run(['/usr/bin/open', str(out / 'live.html')], check=True)
+            while not s.end:
+                if time.monotonic() >= deadline:
+                    state = 'Mac-Zeitlimit'
+                    break
+                data = read_packet(share / f'{s.packets+1:06}.tsv')
+                now = time.time_ns() // 1_000_000
+                if data:
+                    s.packet(data, now)
+                    last_packet = time.monotonic()
+                elif args.recorded or (s.packets and time.monotonic() - last_packet > args.idle):
+                    state = f'Abbruch · Paket {s.packets+1} fehlt'
+                    break
+                if not args.recorded and s.root:
+                    items = scene.poll()
+                    if items:
+                        s.sidecar(items, now)
+                        events.flush()
+                else:
+                    items = []
+                if s.end:
+                    if (s.end['reason'] == 'staging_closed' and (share / 'STOP').is_file()
+                            and (share / 'kosm-closed').is_dir() and not (share / 'kosm-pending').exists()):
+                        s.end.update(reason='stop', confirmation='staging_closed')
+                    complete = s.end['reason'] in ('stop', 'time_limit', 'replay') and not s.end['partial_lines']
+                    state = 'Beendet' if complete else 'Unvollständig'
+                    code = 0 if complete and s.streams else 2
+                elif not args.recorded and (data or items):
+                    publish(s, out, 'Live', scene_only=not data)
+                if not data:
+                    time.sleep(.1)
+        except KeyboardInterrupt:
+            state, code = 'Mac-Stopp', 130
+        except (ValueError, OSError):
+            state = 'Abbruch · ungültige oder unlesbare Daten'
+            raise
+        finally:
+            if not s.end and not args.recorded:
+                try:
+                    stop(share)
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    print(f'Could not request STOP: {exc}', file=sys.stderr)
+            publish(s, out, state, final=True)
+    return code
+
+
+def compare(runs):
+    rows = []
+    statuses = []
+    for i, run in enumerate(runs, 1):
+        with apps['stream']['regular_file'](run / 'profiles.json', LIMIT) as f:
+            report = json.loads(f.read(LIMIT).decode('utf-8'))
+        label = f'{i} · {run.name}'
+        statuses.append(f'{label} ({report["state"]})')
+        # A session may contain several executables and multiple driver loads
+        # of one executable. Only the former are distinct comparison scenes.
+        rows.extend(dict(r, scene=f'{label} · {Path(r["exe"]).stem}') for r in report['processes'])
+    if not rows:
+        raise ValueError('no profile data')
+    page = apps['html_report'](rows, apps['build_matrix'](rows))
+    print(page.replace('</h1>', '</h1><p class="warn">' + NOTICE + '</p><p>' +
+                       escape(' · '.join(statuses)) + '</p>', 1))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    follow = commands.add_parser('watch', help='start before Profile-App.ps1 -LiveDirectory')
+    follow.add_argument('share', type=Path, help='new or empty session directory on a writable share')
+    follow.add_argument('out', type=Path, help='new private local output directory')
+    follow.add_argument('--seconds', type=int, default=360, help='Mac wall time limit including setup (1..3900)')
+    follow.add_argument('--idle', type=int, default=15, help='seconds without a packet after start (1..240)')
+    follow.add_argument('--open-dashboard', action='store_true', help='open live.html on macOS')
+    follow.add_argument('--recorded', action='store_true', help='read closed packets offline, never write STOP')
+    scenes['add_scene_args'](follow)
+    commands.add_parser('stop', help='request exporter stop without closing game').add_argument('share', type=Path)
+    commands.add_parser('compare', help='write HTML evidence matrix to stdout').add_argument('runs', type=Path, nargs='+')
+    args = parser.parse_args()
+    try:
+        if args.command == 'watch':
+            if not 1 <= args.seconds <= 3900 or not 1 <= args.idle <= 240:
+                parser.error('invalid time limit')
+            signal.signal(signal.SIGTERM, signal.default_int_handler)
+            return watch(args)
+        if args.command == 'stop':
+            stop(args.share)
+        else:
+            compare(args.runs)
+    except (OSError, ValueError, KeyError) as exc:
+        parser.exit(1, f'kosm-live: {exc}\n')
+
+
+scenes = runpy.run_path(str(HERE / 'live_scene.py'))
+if __name__ == '__main__':
+    sys.exit(main())

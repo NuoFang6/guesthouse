@@ -4,6 +4,10 @@ A Mac app that runs Windows and Linux virtual machines on Apple silicon. Guests 
 
 I'm saying the awkward parts first, because you should know them before you build it.
 
+## Kosmodrom Monitor
+
+Press **Command-K**, choose **Kosmodrom Monitor** and double-click the selected launcher in Finder. The [profiling guide](../tools/kosm-monitor/kit/README.md) explains how to start a Windows game with the bundled scripts, follow driver activity and compare reports. The tools require Python 3.9 or later on the Mac. They run only on request.
+
 ## What you should know
 
 - Guesthouse isn't made, endorsed or supported by Apple. macOS and Apple silicon are theirs.

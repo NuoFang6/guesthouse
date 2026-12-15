@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Usage: kosm-bench report LOG | fps RUN --frames FIRST LAST | game-diagnose PROFILE
+"""Validate Linux or Windows logs and measure changes observed on the Mac."""
+import argparse
+import json
+from pathlib import Path
+import re
+import runpy
+import statistics
+
+HERE = Path(__file__).resolve().parent
+apps = runpy.run_path(str(HERE / "kosm-apps"))
+
+MODES = {"single": 64, "packed": 8, "growth": 32}
+WINDOWS = {"d3d11-single": 64, "d3d11-batched": 1}
+WINDOWS_UPLOAD = {"d3d11-discard": 64, "d3d11-append": 64}
+DRIVERS = ("driver", "fast")
+AB = ("default", "replay", "small", "multi", "linked", "readback", "limit", *DRIVERS)
+
+
+ATLAS = "96b87c5c8d4ff800a7aa90e8c49e1418f6becdd902598386f9aa4d0155968507"
+GROWTH = "7b829013bde5e8ba75bff5ab942a2792b159968075c976cffd49daea4ebcff49"
+BOUNDARY = "3e01f73f4ce59d6eaba1a7072156d765dad39373ae9830906b60d6f3149cb147"
+QUADS = {
+    "indexed": (18, "a547ac02d8f7e23c785e1a629fe222925ef9fa560b6f4f18e6ee423d64bb2a0e"),
+    "strips": (16, "2b6c28adb3e2aba0c89b13d0663a5d36f3e200dff8e2f9f700e236d7946acf02"),
+    "xfb": (18, "326640c55262c7d63f5c1dcf2b511882224083c8b038004855245088efba7161"),
+}
+
+
+class Log:
+    """Parse in order. Never pool partial, repeated or mixed-device sessions."""
+    def __init__(self, text):
+        self.lines = text.splitlines()
+        self.pos = 0
+        self.device = None
+        self.groups = {}
+        self.runs = {}
+        self.warmups = {}
+        self.counters = {}
+        self.counter = False
+        self.detailed = False
+        self.pipelines = []
+
+    def take(self, pattern):
+        line = self.lines[self.pos] if self.pos < len(self.lines) else "<end>"
+        self.pos += 1
+        match = re.fullmatch(pattern, line)
+        if not match:
+            raise ValueError(f"line {self.pos}: expected {pattern}, got {line[:160]}")
+        return match.groups()
+
+    def sample(self, variant, cases, counts, run=None, warmup=False):
+        extra = (r" submit_ns=(\d+) record_cpu_ns=(\d+) submit_cpu_ns=(\d+) wait_cpu_ns=(\d+)"
+                 if self.detailed else "")
+        tag = "kosm-warmup" if warmup else "kosm-sample"
+        case, index, calls, *times = self.take(
+            tag + r" case=([a-z0-9-]+) sample=(\d+) draws=(\d+) record_ns=(\d+) total_ns=(\d+)" + extra)
+        if case not in cases or int(calls) != cases[case] or int(index) != counts[case] + 1:
+            raise ValueError(f"line {self.pos}: wrong case, call count or sample number")
+        record, total, *detail = map(int, times)
+        if not 0 < record < total:
+            raise ValueError(f"line {self.pos}: timings out of order")
+        values = dict(record=record, total=total)
+        if self.detailed:
+            submit, cpu, submit_cpu, wait_cpu = detail
+            if not 0 < submit < total - record or not cpu:
+                raise ValueError(f"line {self.pos}: invalid submit or recording CPU time")
+            values.update(submit=submit, wait=total-record-submit, record_cpu=cpu,
+                          submit_cpu=submit_cpu, wait_cpu=wait_cpu)
+        if self.counter:
+            ticks = tuple(map(int, self.take(
+                r"kosm-counter hz=([1-9]\d*) send=(\d+) wait=(\d+) awake=(\d+)")))
+            hz, send, wait, awake = ticks
+            if not 0 < send <= wait < awake or (awake-send)*10**9//hz > total-record:
+                raise ValueError(f"line {self.pos}: inconsistent guest counter interval")
+            self.counters.setdefault((variant, case, run), []).append(ticks)
+        counts[case] += 1
+        if warmup:
+            self.warmups.setdefault((variant, case, run), []).append(values)
+            return
+        self.groups.setdefault((variant, case), []).append(values)
+        if run is not None:
+            self.runs.setdefault((variant, case, run), []).append(values)
+
+    def windows(self):
+        suites = [WINDOWS]
+        samples, experiment = 9, "default"
+        if self.lines[0].startswith("kosm-windows v=3 "):
+            self.take("kosm-windows v=3 samples=21 warmup=3 tiles=1024")
+            suites = [dict.fromkeys(WINDOWS_UPLOAD, 1024)]
+            samples, experiment = 21, "uploads"
+        elif self.lines[0].startswith("kosm-windows "):
+            self.take("kosm-windows v=2 samples=9 warmup=2")
+            suites.append(WINDOWS_UPLOAD)
+        self.device, = self.take(
+            r"kosm-device (adapter=Guesthouse-Kosmodrom pci=1af4:10f1 driver=\d+\.\d+\.\d+\.\d+ api=d3d11 arch=arm64)")
+        if "driver=0.0.0.0 " in self.device:
+            raise ValueError("invalid driver version")
+        for suite in suites:
+            counts = dict.fromkeys(suite, 0)
+            for pair in range(samples):
+                for case in (reversed(suite) if pair % 2 else suite):
+                    self.sample("A", {case: suite[case]}, counts)
+        self.take("kosm-bench PASS")
+        return "windows11", experiment
+
+    def linux(self):
+        version, n, experiment, order = self.take(
+            r"kosm-linux v=([1234]) samples=(\d+) experiment=([a-z]+)(?: order=([AB]+))?")
+        self.detailed = version != "1"
+        self.counter = version == "4"
+        if experiment in ("linked", "readback", "limit") and version not in ("3", "4"):
+            raise ValueError(f"{experiment} requires a v3 or newer capture")
+        if not self.detailed:
+            if order or experiment in DRIVERS:
+                raise ValueError("unexpected v1 options")
+            order = "A" if experiment == "default" else "ABBA"
+        orders = ("A",) if experiment == "default" else ("ABBA", "BAAB")
+        if order not in orders:
+            raise ValueError("invalid run order")
+        if not 1 <= int(n) <= 1000 or experiment not in AB:
+            raise ValueError("invalid experiment or sample count")
+        self.take("Linux .+")
+        for name in (r"(?:.*/)?(?:libvulkan_kosmickrisp|driver)\.so",
+                     r"(?:.*/)?libgallium-27\.0\.0-devel\.so", "geometry", "quad",
+                     r"geometry\.frag\.spv", r"geometry\.vert\.spv"):
+            self.take("[0-9a-f]{64}  " + name)
+        if experiment in DRIVERS:
+            self.take(r"[0-9a-f]{64}  candidate\.so")
+        for run, variant in enumerate(order, 1):
+            for mode, calls in MODES.items():
+                self.take(f"kosm-run run={run} variant={variant} mode={mode}")
+                self.take(f"mode={mode} calls={calls} stride=" + str({"single": 0, "packed": 8, "growth": 24}[mode]))
+                device, = self.take(r"kosm-device (.+, driver KosmicKrisp, version \d+, .*)")
+                if self.device and self.device != device:
+                    raise ValueError("device changed during benchmark")
+                self.device = device
+                extra = r" process_ns=([1-9]\d*) pid=([1-9]\d*)" if self.detailed else ""
+                ns, *info = self.take(r"kosm-pipeline count=4 create_ns=([1-9]\d*)" + extra)
+                pipeline = dict(run=run, variant=variant, mode=mode, create_ns=int(ns))
+                if self.detailed:
+                    pipeline.update(process_ns=int(info[0]), pid=int(info[1]))
+                if experiment == "readback" and variant == "B":
+                    self.take(f"kosm-readback final-only samples={n}")
+                    pipeline["final_readback"] = True
+                self.pipelines.append(pipeline)
+                case = "vk-" + mode
+                if version in ("3", "4"):
+                    counts = {case: 0}
+                    for _ in range(2):
+                        self.sample(variant, {case: calls}, counts, run, warmup=True)
+                counts = {case: 0}
+                for i in range(int(n)):
+                    if i == int(n) - 1:
+                        self.take("geometry PASS tests=64 failed=0 pixels=1048576 mismatches=0")
+                    self.sample(variant, {case: calls}, counts, run)
+                self.take("kosm-bench PASS")
+                self.take((GROWTH if mode == "growth" else ATLAS) + r"  atlas\.rgba")
+            if run <= 2:
+                for mode, (rows, digest) in QUADS.items():
+                    self.take("kosm-check mode=" + mode)
+                    self.take("renderer=zink .*MESA_KOSMICKRISP.*")
+                    for i in range(rows):
+                        self.take(f"row={i} case=.+ mismatches=0")
+                    if mode == "xfb":
+                        self.take("feedback 4 5 7 5 6 7 -1 -1")
+                    self.take(f"quad PASS rows={rows} mismatches=0 xfb=" + ("PASS" if mode == "xfb" else "off"))
+                    self.take(digest + r"  quad\.rgba")
+        if experiment == "limit":
+            parse = runpy.run_path(str(HERE / "passes.py"))["parse"]
+            for limit, fast, splits in ((128, 24, 20), (256, 56, 4)):
+                self.take(f"kosm-boundary limit={limit}")
+                self.take("geometry PASS tests=64 failed=0 pixels=1048576 mismatches=0")
+                row = parse(self.take("kosm-pass-v1 (.+)")[0])
+                if (row["seq"] != 1 or not row["end"] or row["submits"] != 1 or
+                        row.get("fast_draws") != fast or row.get("split_compute") != splits):
+                    raise ValueError(f"boundary counters do not match limit {limit}")
+                self.take(BOUNDARY + r"  boundary\.rgba")
+        self.take("kosm-linux PASS")
+        return "linux", experiment
+
+    def summary(self):
+        if not self.lines:
+            raise ValueError("empty capture")
+        platform, experiment = self.linux() if self.lines[0].startswith("kosm-linux ") else self.windows()
+        if self.pos != len(self.lines):
+            raise ValueError("unexpected data after end of capture")
+        result = dict(platform=platform, experiment=experiment, device=self.device,
+                      rows=self.stats(self.groups), runs=self.stats(self.runs), pipelines=self.pipelines)
+        if platform == "windows11" and experiment == "uploads":
+            result.update(uploads_per_frame=1024, bytes_per_upload=72)
+        if self.warmups:
+            result["warmups"] = self.frames(self.warmups)
+        return result
+
+    @staticmethod
+    def frames(groups):
+        return [dict(variant=v, case=c, run=r, sample=i,
+                     **{k + "_ns": t for k, t in s.items()})
+                for (v, c, r), samples in groups.items()
+                for i, s in enumerate(samples, 1)]
+
+    @staticmethod
+    def stats(groups):
+        rows = []
+        for (variant, case, *run), values in groups.items():
+            n = len(values)
+            row = dict(variant=variant, case=case, samples=n)
+            if run:
+                row["run"] = run[0]
+            for key in values[0]:
+                times = [v[key] for v in values]
+                row[key + "_median_ns"] = statistics.median(times)
+                row[key + "_p95_ns"] = sorted(times)[(95*n - 1)//100]
+                row[key + "_max_ns"] = max(times)
+            rows.append(row)
+        return rows
+
+
+def read_log(path):
+    limit = 32 << 20
+    with apps["stream"]["regular_file"](path, limit) as f:
+        raw = f.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("log exceeds 32 MiB")
+    return raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
+
+
+def mac_samples(folder, frames):
+    first, last = frames
+    if not 0 < first < last:
+        raise ValueError("Expected increasing positive desktop sequences")
+    samples = []
+    previous = 0
+    for line in read_log(folder / "window.log").splitlines():
+        if not line.startswith("fps "):
+            continue
+        row = re.fullmatch(r"fps uptime_ns=(\d+) seq=(\d+) generation=(\d+) hash=([0-9a-f]{16}|invalid)", line)
+        if not row:
+            raise ValueError(f"Malformed FPS record: {line}")
+        now, seq, generation = map(int, row.groups()[:3])
+        if seq <= previous:
+            raise ValueError(f"Duplicate or out-of-order FPS sequence {seq}")
+        previous = seq
+        if first <= seq <= last:
+            if not now or row[4] == "invalid":
+                raise ValueError(f"Invalid Mac sample at sequence {seq}")
+            if samples and (generation != samples[-1][2] or now <= samples[-1][1]):
+                raise ValueError(f"Generation or timestamp discontinuity at sequence {seq}")
+            samples.append((seq, now, generation, row[4]))
+    if not samples or samples[0][0] != first or samples[-1][0] != last:
+        raise ValueError("Missing FPS records for the selected desktop pair")
+    return samples
+
+
+def fps_report(folder, frames):
+    """Count observed changes in (first, last] using Mac receipt times."""
+    first, last = frames
+    samples = mac_samples(folder, frames)
+    start = samples[0][1]
+    elapsed = samples[-1][1] - start
+    second = 1_000_000_000
+    if elapsed > 3600 * second:
+        raise ValueError("limit each measurement to one hour")
+    buckets = [dict(second=i + 1, elapsed_ns=min(second, elapsed - t),
+                    changes=0, duplicates=0, missing_sequences=0)
+               for i, t in enumerate(range(0, elapsed, second))]
+    changed, gaps = [], []
+    for before, after in zip(samples, samples[1:]):
+        seq, now, _, digest = after
+        bucket = buckets[(now - start - 1) // second]
+        missing = seq - before[0] - 1
+        if missing:
+            # At most one change is observable across a gap. Account for
+            # missing sequences in the bucket where delivery resumes.
+            gaps.append(dict(after_seq=before[0], before_seq=seq, missing=missing, elapsed_ns=now-before[1]))
+            bucket["missing_sequences"] += missing
+        if digest != before[3]:
+            changed.append(now)
+            bucket["changes"] += 1
+        else:
+            bucket["duplicates"] += 1
+    # The initial reference has no known change time. Exclude it from both
+    # the number of changes and the distribution of inter-change intervals.
+    intervals = sorted(b-a for a, b in zip(changed, changed[1:]))
+    return dict(first_seq=first, last_seq=last, generation=samples[0][2], elapsed_ns=elapsed,
+                samples=len(samples), changes=len(changed), duplicates=len(samples)-1-len(changed),
+                fps=len(changed)*second/elapsed, complete=not gaps, missing_sequences=last-first+1-len(samples),
+                sequence_gaps=gaps, change_intervals=len(intervals),
+                p50_ms=statistics.median(intervals)/1e6 if intervals else None,
+                p95_ms=intervals[(95*len(intervals)-1)//100]/1e6 if intervals else None,
+                per_second=buckets, source="Mac centre hashes",
+                max_ms=max(intervals)/1e6 if intervals else None)
+
+
+def frame_page(data):
+    warning = (f'{data["missing_sequences"]} samples missing. This measurement is incomplete.'
+               if not data['complete'] else 'No missing samples.')
+    points = data['per_second']
+    peak = max(1, max(row['changes'] for row in points))
+    bars = []
+    for row in points:
+        height = round(100 * row['changes'] / peak, 2)
+        colour = '#b54708' if row['missing_sequences'] else '#08786d'
+        bars.append(f'<rect x="{row["second"]-1}" y="{100-height}" width=".9" height="{height}" fill="{colour}">'
+                    f'<title>Second {row["second"]} · {row["changes"]} changes · '
+                    f'{row["elapsed_ns"]/1e9:.3f} s measured</title></rect>')
+    timing = (f'95th percentile {data["p95_ms"]:.1f} ms · Longest interval {data["max_ms"]:.1f} ms'
+              if data['change_intervals'] else 'Fewer than two observed changes.')
+    return (f'<!doctype html><meta charset="utf-8"><title>Kosmodrom · Mac capture</title>'
+            '<style>body{font:16px/1.6 system-ui;color:#183748;max-width:54rem;margin:6% auto;padding:1rem}'
+            'svg{width:100%;height:13rem}h1{font-size:2rem}</style><b>GUESTHOUSE / KOSMODROM</b>'
+            f'<h1>{data["fps"]:.2f} Mac centre changes/s</h1><p>{warning} {timing}</p>'
+            f'<svg viewBox="0 0 {len(points)} 100" preserveAspectRatio="none">{"".join(bars)}</svg>'
+            f'<p>Changes per second · frames {data["first_seq"]}–{data["last_seq"]} · '
+            f'{data["elapsed_ns"]/1e9:.3f} s. The last bar may span a partial second.</p>'
+            '<p>Measures the centre only. Check the scene for overlays or a static view before interpreting it.</p>')
+
+
+def diagnose(path):
+    rows = apps["read_profiles"]([path / "GameProfile" if (path / "GameProfile").is_dir() else path])
+    result = []
+    for row in rows:
+        draws = row["d3d12"]["counters"]
+        work = []
+        if any(d["mode"] == "drawing" and d["counters"]["draws"] for d in row["d3d11_devices"]):
+            work.append("D3D11")
+        if draws.get("execute") and (draws.get("draws") or draws.get("indexed draws")):
+            work.append("D3D12")
+        rejected = [q for q in row["capability_queries"] if q.startswith("D3D12 unhandled ")
+                    or re.match(r"D3D12 \w+ 0x[89a-fA-F][0-9a-fA-F]{7}$", q)]
+        result.append(dict(exe=row["exe"], pid=row["pid"], drawing=work,
+                           incomplete=row["truncated_line"], findings=row["findings"],
+                           samples=row["d3d12"]["sampled_frames"], declined_queries=rejected))
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, usage in (("report", "check a Windows or Linux benchmark log"),
+                        ("fps", "count changes in an existing Mac window.log"),
+                        ("game-still", "check for a continuous unchanged centre"),
+                        ("game-diagnose", "identify drawing APIs and rejected requests in a profile")):
+        cmd = commands.add_parser(name, help=usage)
+        cmd.add_argument("path", type=Path)
+        cmd.add_argument("--json", action="store_true", help="print machine-readable JSON")
+        if name in ("fps", "game-still"):
+            cmd.add_argument("--frames", type=int, nargs=2, required=True, metavar=("FIRST", "LAST"))
+    args = parser.parse_args()
+    try:
+        if args.command == "report":
+            result = Log(read_log(args.path)).summary()
+        elif args.command == "game-diagnose":
+            result = diagnose(args.path)
+        else:
+            result = fps_report(args.path, args.frames)
+            result["unchanged"] = result["changes"] == 0 if result["complete"] else None
+            if args.command == "game-still" and not result["unchanged"]:
+                parser.error("the centre changed or samples are missing")
+            if not args.json:
+                print(f'{result["fps"]:.2f} Mac centre changes/s, {result["missing_sequences"]} missing, '
+                      f'p95 {result["p95_ms"]} ms, longest interval {result["max_ms"]} ms')
+                return
+        print(json.dumps(result, indent=2))
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

@@ -48,6 +48,17 @@ targets:
         inputFiles:
           - $(SRCROOT)/build/Guesthouse
         basedOnDependencyAnalysis: false
+      - name: Bundle Kosmodrom Monitor
+        script: |
+          set -eu
+          src="$SRCROOT/../tools/kosm-monitor/kit"
+          dest="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Kosmodrom"
+          mkdir -p "$dest/windows"
+          cd "$src"
+          cp "Kosmodrom Monitor.command" monitor.py library.py kosm-apps kosm-live kosm-bench live_scene.py passes.py profile_stream.py README.md "$dest/"
+          cp windows/Profile-App.ps1 windows/LiveProfile.cs windows/README.md "$dest/windows/"
+          chmod +x "$dest/Kosmodrom Monitor.command" "$dest"/kosm-*
+        basedOnDependencyAnalysis: false
       - name: Copy the agent launchd plist
         script: |
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Library/LaunchAgents"

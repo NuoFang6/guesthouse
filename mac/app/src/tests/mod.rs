@@ -947,3 +947,19 @@ fn windows_share_previews_each_mac_folder_and_changes_access_only_while_stopped(
     assert!(show(&app).drive.is_none());
     assert!(app.current().unwrap().machine.share_address.is_none());
 }
+
+#[test]
+fn kosmodrom_monitor_reveals_the_bundled_launcher() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+    app.handle_message(AppMsg::Ui(UiAction::OpenPalette));
+    app.palette_query = "Kosmodrom Monitor".into();
+    let items = app.build_model().palette.entries;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].key, "cmd:kosm-monitor");
+    app.handle_message(AppMsg::Ui(UiAction::PaletteRunSelected));
+    let shown = shell.revealed.lock().unwrap();
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].ends_with("/Resources/Kosmodrom/Kosmodrom Monitor.command"));
+}

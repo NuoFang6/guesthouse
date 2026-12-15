@@ -313,6 +313,13 @@ fn run_palette_command(app: &mut App, id: &str) {
         new_machine::open(app);
     } else if id == "cmd:settings" {
         app.settings_open = true;
+    } else if id == "cmd:kosm-monitor" {
+        if let Some(contents) =
+            std::env::current_exe().ok().and_then(|exe| exe.ancestors().nth(2).map(std::path::Path::to_owned))
+        {
+            let launcher = contents.join("Resources/Kosmodrom/Kosmodrom Monitor.command");
+            app.shell.show_in_finder(&launcher.to_string_lossy());
+        }
     } else if id == "cmd:log" {
         app.areas.dialogs.log_read += 1;
         app.areas.dialogs.open = Some(crate::view_model::dialogs::OpenSheet::Log);

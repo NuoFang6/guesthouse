@@ -1,0 +1,788 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Usage: kosm-apps [--compare | --renderer] PROFILE_DIRECTORY_OR_LOG [...] [--json | --html]
+"""Summarize what Windows applications asked the Kosmodrom D3D driver to do."""
+import argparse
+from collections import Counter, defaultdict
+from html import escape
+import json
+from pathlib import Path
+import re
+import sys
+
+import runpy
+
+stream = runpy.run_path(str(Path(__file__).with_name("profile_stream.py")))
+ProfileStream = stream["ProfileStream"]
+FRAME = stream["FRAME"]
+REQUESTS = stream["REQUESTS"]
+FIELDS = stream["FIELDS"]
+PEAKS = stream["PEAKS"]
+fmt = stream["fmt"]
+profile = stream["profile"]
+read_profiles = stream["read_profiles"]
+
+
+def build_matrix(rows):
+    """Index positive evidence by feature, retaining every process and device."""
+    groups = defaultdict(list)
+    for index, row in enumerate(rows):
+        def add(kind, feature, line, value=None, **extra):
+            groups[kind, feature].append(dict(process=index, line=line, value=value, **extra))
+
+        for hit in row["findings"]:
+            feature = hit["feature"]
+            device = re.fullmatch(r"(D3D11 \w+) \(device (\d+)\)", feature)
+            if hit["kind"] == "fallback" and device:
+                add("fallback", device[1], hit["first_line"], hit["occurrences"], device=int(device[2]))
+            else:
+                extra = {"first_details": hit["first_details"]} if "first_details" in hit else {}
+                add(hit["kind"], feature, hit["first_line"], hit["occurrences"], **extra)
+        for dev in row["d3d11_devices"]:
+            prefix = "D3D11 counting " if dev["mode"] == "counting" else "D3D11 "
+            for name, value in dev["counters"].items():
+                if value:
+                    add("call", prefix + name, dev["line"], value, device=dev["device"])
+        lines = row["evidence_lines"]
+        for group, (kind, _) in REQUESTS.items():
+            for name, value in row[group].items():
+                add(kind, name, lines[group][name], value)
+
+        # A first-call marker may be the only evidence before Present.
+        # It never adds one to the sampled counter.
+        first = row["first_lines"].copy()
+        for name, value in row["d3d12"]["counters"].items():
+            if value:
+                label = "D3D12 " + name
+                marker = first.pop(label, None)
+                add("peak" if name in PEAKS else "call", label, lines["d3d12"][name], value,
+                    **({"first_line": marker} if marker else {}))
+        for name, line in first.items():
+            counted = re.fullmatch(r"(D3D11 \w+ · counted \(DXMT\)) \(device (\d+)\)", name)
+            if counted:
+                add("call", counted[1], line, device=int(counted[2]))
+                continue
+            kind = "observation" if name in ("D3D11", "D3D12") or " heap · " in name else "call"
+            add(kind, name, line)
+
+    matrix = []
+    for (kind, feature), evidence in groups.items():
+        sources = [rows[item["process"]] for item in evidence]
+        matrix.append(dict(kind=kind, feature=feature, evidence=evidence,
+                           scenes=sorted({r["scene"] for r in sources}),
+                           applications=sorted({r["exe"] for r in sources})))
+    order = ("failure", "stub", "fallback", "call", "peak", "resource", "resource12", "shader", "observation")
+    return sorted(matrix, key=lambda m: (order.index(m["kind"]), -len(m["scenes"]), m["feature"]))
+
+
+def evidence_values(hits):
+    # Keep the first reported parameters with their own count. Both comparisons
+    # use these keys. Local IDs, log positions and display labels can change.
+    values = []
+    for hit in hits:
+        value = "+" if hit["value"] is None else str(hit["value"])
+        for key, number in sorted(hit.get("first_details", {}).items()):
+            value += f"|{key}={number}"
+        values.append(value)
+    return sorted(values)
+
+
+def comparison_warnings(rows, app, signatures, changed, late_markers):
+    """Describe limits of the evidence independently of feature changes."""
+    before, after = app["before"], app["after"]
+    indices = before + after
+    warnings = []
+
+    def warn(code, processes):
+        if processes:
+            warnings.append(dict(code=code, processes=processes))
+
+    warn("truncated_line", [i for i in indices if rows[i]["truncated_line"]])
+    warn("no_activity", [i for i in indices if not rows[i]["d3d12"]["sampled_frames"]
+                         and not any(kind != "observation" for kind, _, _ in signatures[i])])
+    warn("open_device", [i for i in indices if any(d["phase"] != "end" for d in rows[i]["d3d11_devices"])])
+    warn("late_marker", [i for i in indices if i in late_markers])
+    frames = {i: sorted(rows[i]["d3d12"]["frame_numbers"]) for i in indices}
+    warn("repeated_frame", [i for i in indices if len(set(frames[i])) != len(frames[i])])
+    if not before or not after:
+        return warnings
+    if len(before) != len(after):
+        warn("different_process_count", indices)
+    elif not changed and sorted(signatures[i] for i in before) != sorted(signatures[i] for i in after):
+        warn("different_process_mix", indices)
+
+    def windows(side):
+        return sorted(frames[i] for i in side if frames[i])
+
+    if windows(before) != windows(after):
+        warn("different_sampling", indices)
+    return warnings
+
+
+def compare_scenes(rows, matrix):
+    """Compare evidence within one EXE and driver slice, ignoring local IDs."""
+    before, after = rows[0]["scene"], rows[-1]["scene"]
+    apps = {}
+    sources = []
+    for i, row in enumerate(rows):
+        key = row["exe"], row["umd"]
+        app = apps.setdefault(key, dict(exe=key[0], umd=key[1], before=[], after=[]))
+        side = "before" if row["scene"] == before else "after"
+        app[side].append(i)
+        sources.append((key, side))
+
+    changes = []
+    changed_apps = set()
+    signatures = [[] for _ in rows]
+    late_markers = set()
+    ends = {(i, d["device"]): d["line"] for i, row in enumerate(rows)
+            for d in row["d3d11_devices"] if d["phase"] == "end"}
+    for item in matrix:
+        pairs = defaultdict(lambda: {"before": {}, "after": {}})
+        by_process = defaultdict(list)
+        for hit in item["evidence"]:
+            i = hit["process"]
+            by_process[i].append(hit)
+            end = ends.get((i, hit.get("device")))
+            if end is not None and hit["line"] > end:
+                late_markers.add(i)
+        # Matrix order is shared by all profiles. Retain feature combinations
+        # within a log without matching across runs by PID or device number.
+        for i, hits in by_process.items():
+            values = evidence_values(hits)
+            signatures[i].append((item["kind"], item["feature"], values))
+            key, side = sources[i]
+            if apps[key]["before"] and apps[key]["after"]:
+                pairs[key][side][i] = values
+        for (exe, umd), pair in pairs.items():
+            left, right = pair["before"], pair["after"]
+            if sorted(left.values()) == sorted(right.values()):
+                continue
+            changed_apps.add((exe, umd))
+            status = "changed" if left and right else "before_only" if left else "after_only"
+            evidence = {side: [hit for i in indices for hit in by_process[i]] for side, indices in pair.items()}
+            changes.append(dict(exe=exe, umd=umd, kind=item["kind"], feature=item["feature"],
+                                status=status, **evidence))
+    for key, app in apps.items():
+        app["warnings"] = comparison_warnings(rows, app, signatures, key in changed_apps, late_markers)
+    return dict(before=before, after=after, applications=list(apps.values()), changes=changes)
+
+
+SUMMARY_FIELDS = {
+    "failure": ("failures", "Fehler"), "stub": ("stubs", "Stubs"), "fallback": ("fallbacks", "Ersatzpfade"),
+    "observation": ("observations", "API und Query-Heaps"), "call": ("calls", "Aufrufe und Zähler"),
+    "peak": ("peaks", "Erfasste Höchstwerte"), "resource": ("d3d11_resource_requests", "D3D11-Ressourcenanfragen"),
+    "resource12": ("d3d12_resource_requests", "D3D12-Ressourcenanfragen"),
+    "shader": ("shaders", "Shader-Eingaben"),
+}
+
+
+EXPLANATIONS = {
+    "D3D11 occlusion · counted (DXMT)": "Die Anwendung hat einen gemessenen Sichtbarkeitswert ausgelesen.",
+    "D3D11 occlusion_predicate · counted (DXMT)": "Die Anwendung hat ein gemessenes Sichtbarkeitsprädikat ausgelesen. Die bedingte Zeichenfunktion wird separat erfasst.",
+    "D3D11 occlusion": "Die Anwendung erhielt einen festen Sichtbarkeitswert. Verdeckte Objekte gelten damit als sichtbar.",
+    "D3D11 occlusion_predicate": "Die Anwendung erhielt beim Auslesen des Prädikats immer „sichtbar“. Ob sie es zum Zeichnen bindet, wird separat erfasst.",
+    "D3D11 predication": "Der Treiber ignoriert die gebundene Bedingung für die Befehlsausführung.",
+    "D3D11 query_zero": "Der Treiber beantwortet eine Abfrage mit Nullen.",
+    "D3D11 counting device without rendering": "D3D11 zählt Aufrufe ohne Bildberechnung.",
+    "D3D12 committed backing for reserved resource": "Der Treiber hat für eine reservierte Ressource den Speicher vollständig zugewiesen. Den tatsächlichen Speicherverbrauch separat messen.",
+    "D3D12 UpdateTileMappings skipped (all committed)": "Der Treiber überspringt die Kachelzuordnung, weil der Speicher bereits vollständig zugewiesen ist. Nach einem Wechsel die betroffenen Bereiche prüfen.",
+    "D3D12 UpdateTileMappings emulated (identity)": "Die Textur bleibt vollständig im Speicher. Die Kacheln behalten ihre Position im Heap.",
+    "D3D12 UpdateTileMappings emulated (NULL)": "Der Treiber setzt abgemeldete Kacheln auf null. Spätere Schreibzugriffe auf diese Bereiche werden weiterhin ausgeführt.",
+    "D3D12 UpdateTileMappings emulated (restore)": "Der Treiber hat das Zurückkopieren gesicherter Kacheln veranlasst. Bildinhalt nach dem Wechsel prüfen.",
+    "D3D12 tile remap disabled": "Der Treiber hat die Emulation für diese Textur beendet. Zuordnungsmodus, Bereichsgrenzen und Fehlermeldungen prüfen.",
+    "D3D12 CopyTileMappings skipped (all committed)": "Der Treiber kopiert die Kachelzuordnungen nicht. Das Kopieren der Kacheldaten mit CopyTiles ist ein eigener Vorgang.",
+    "D3D12 CopyTiles texture omitted": "Der Treiber hat eine angeforderte Kopie von Texturkacheln ausgelassen.",
+    "D3D12 CopyTextureRegion footprints omitted": "Der Treiber hat eine Kopie zwischen zwei Texturbereichen in Puffern ausgelassen.",
+    "D3D12 CopyTextureRegion footprint rows, copies": "Der Treiber hat eine Kopie zwischen zwei Texturbereichen in Puffern aufgezeichnet. Die erste Meldung im Rohprotokoll nennt die Zahl der Zeilen und der internen Kopierbefehle.",
+    "D3D12 ExecuteBundle omitted": "Der Treiber hat die im Bundle aufgezeichneten Befehle ausgelassen.",
+    "D3D12 SetPredication ignored": "Der Treiber ignoriert die gesetzte Bedingung. Nachfolgende Befehle können unabhängig vom Prädikat ausgeführt werden.",
+    "D3D12 partial resolve or mode omitted": "Der Treiber hat die angeforderte Multisample-Auflösung für diesen Bereich oder Modus ausgelassen.",
+    "D3D12 ResolveQueryData occlusion": "ResolveQueryData · Fester Sichtbarkeitswert. Diese Abfrage kann verdeckte Geometrie nicht erkennen.",
+    "D3D12 ResolveQueryData binary_occlusion": "ResolveQueryData · Binary Occlusion meldet auch verdeckte Geometrie als sichtbar.",
+    "D3D12 occlusion heap · counted (DXMT)": "Zählmodus gewählt. Bei mehreren Renderdurchgängen kann DXMT weiterhin sichtbar melden.",
+    "D3D12 occlusion heap · always visible (stand-in)": "Fester Sichtbarkeitswert eingerichtet. Erst ResolveQueryData belegt das Auslesen.",
+    "D3D12 ResolveQueryData cpu_timestamp": "ResolveQueryData · Zeitstempel von der CPU",
+    "D3D12 ResolveQueryData zero_statistics": "ResolveQueryData · Statistik liefert Nullwerte",
+}
+
+
+def check_explanation(kind, feature):
+    if kind == "stub":
+        return "Die Anwendung hat eine Platzhalterfunktion aufgerufen. Das Ergebnis im Programm prüfen."
+    if kind == "failure":
+        if feature.startswith("D3D12 committed backing for reserved resource failed "):
+            return "Die vollständige Speicherzuweisung für eine reservierte Ressource ist fehlgeschlagen."
+        return "Der Treiber meldet einen Fehler. Im Folgeprotokoll prüfen, wie die Anwendung darauf reagiert hat."
+    return EXPLANATIONS.get(feature, "Der Treiber meldet einen Ersatzpfad. Das Ergebnis in dieser Szene prüfen.")
+
+
+def application_summaries(rows, matrix):
+    """Keep process references, but never sum counters from distinct devices or runs."""
+    groups = defaultdict(dict)
+    by_process = []
+    for index, row in enumerate(rows):
+        scenes = groups[row["exe"], row["umd"]]
+        name = row["scene"]
+        if name not in scenes:
+            scenes[name] = dict(scene=name, processes=[], truncated_processes=[], capability_query_entries=0, checks=[],
+                                **{key: [] for key, _ in SUMMARY_FIELDS.values()})
+        scene = scenes[name]
+        scene["processes"].append(index)
+        if row["truncated_line"]:
+            scene["truncated_processes"].append(index)
+        scene["capability_query_entries"] += len(row["capability_queries"])
+        by_process.append(scene)
+    for item in matrix:
+        key, _ = SUMMARY_FIELDS[item["kind"]]
+        issue = item["kind"] in ("failure", "stub", "fallback")
+        # A feature can have several device or process records in one scene.
+        for hit in item["evidence"]:
+            scene = by_process[hit["process"]]
+            features = scene[key]
+            if not features or features[-1] != item["feature"]:
+                features.append(item["feature"])
+                if issue:
+                    scene["checks"].append(dict(kind=item["kind"], feature=item["feature"],
+                                                explanation=check_explanation(item["kind"], item["feature"]), evidence=[]))
+            if issue:
+                citation = {k: hit[k] for k in ("process", "line", "device", "first_details") if k in hit}
+                scene["checks"][-1]["evidence"].append(citation)
+    return [dict(exe=exe, umd=umd, scenes=[scenes[name] for name in sorted(scenes)])
+            for (exe, umd), scenes in sorted(groups.items())]
+
+
+def first_parameters(detail, german=True):
+    if not german:
+        return "  ".join(f"{key}={value}" for key, value in detail.items())
+    if "block_bytes" in detail:
+        return f"Kontextblock {detail['block_bytes']} Byte"
+    if "width" in detail:
+        return f"{detail['width']}×{detail['height']}×{detail['depth_or_array']} · {fmt(detail['format'])}"
+    if "tiles" in detail:
+        return (f"Ab Kachel {detail['first']} · Anzahl {detail['tiles']} · gesichert {detail['saved']} · "
+                f"genullt {detail['cleared']} · wiederhergestellt {detail['restored']}")
+    mode = f"Modus {detail['mode']} · " if "mode" in detail else ""
+    return mode + f"Regionen {detail['regions']} · Bereiche {detail['ranges']}"
+
+
+def check_reference(hit):
+    parts = [f"P{hit['process']+1}", f"Zeile {hit['line']}"]
+    if "device" in hit:
+        parts.append(f"Gerät {hit['device']}")
+    if "first_details" in hit:
+        parts.append(first_parameters(hit["first_details"]))
+    return " · ".join(parts)
+
+
+def device_work(row):
+    """Keep the numerator and Present count on the same drawing device."""
+    for dev in row["d3d11_devices"]:
+        counters = dev["counters"]
+        presents = counters["presents"]
+        if dev["mode"] != "drawing" or not presents:
+            continue
+        parts = []
+        for key in ("draws", "maps", "unmaps", "copies", "updates", "resolves", "dispatches", "indirect", "queries"):
+            if counters[key]:
+                hundredths = (100 * counters[key] + presents // 2) // presents
+                rate = f"{hundredths // 100}.{hundredths % 100:02d}" if hundredths else "<0.01"
+                parts.append(f"{key} {rate}")
+        if parts:
+            yield dev, presents, " · ".join(parts)
+
+
+def html_overview(applications, rows):
+    out = ['<details class="overview"' + (' open' if len(applications) <= 4 else '') + '>',
+           '<summary>Was braucht dieses Programm?</summary>',
+           '<p>Beobachtungen je EXE-Name und Treiberarchitektur. Gleiche Dateinamen können zu verschiedenen '
+           'Programmen gehören. Die Filter darunter gelten für die Vergleichstabelle.</p>']
+    for app in applications:
+        n = len(app["scenes"])
+        labels = [escape(app["exe"]), app["umd"], "1 Szene" if n == 1 else f"{n} Szenen"]
+        for kind in ("failure", "stub", "fallback"):
+            key, title = SUMMARY_FIELDS[kind]
+            if any(scene[key] for scene in app["scenes"]):
+                labels.append(f'<span class="{kind}">{title}</span>')
+        out.append(f'<details><summary>{" · ".join(labels)}</summary>')
+        for scene in app["scenes"]:
+            profiles = ", ".join(f"P{i+1}" for i in scene["processes"])
+            out.append(f'<section><strong>{escape(scene["scene"])}</strong> · {profiles}')
+            if scene["truncated_processes"]:
+                incomplete = ", ".join(f"P{i+1}" for i in scene["truncated_processes"])
+                out.append(f'<div class="warn">Unvollständige letzte Zeile in {incomplete}</div>')
+            work = [(i, *record) for i in scene["processes"] for record in device_work(rows[i])]
+            if work:
+                out.append('<h2>D3D11-Aufrufe pro Present</h2><dl>')
+                for i, dev, presents, rates in work:
+                    phase = "Abschluss" if dev["phase"] == "end" else "Zwischenstand"
+                    out.append(f'<dt>P{i+1} · Gerät {dev["device"]} · {presents} Presents</dt>'
+                               f'<dd>{escape(rates.replace(".", ","))}'
+                               f'<small>{phase} · Zeile {dev["line"]}</small></dd>')
+                out.append('</dl><p>Mittelwerte je Gerät einschließlich der Startphase. '
+                           'Die Zähler messen weder Laufzeit noch Bilder pro Sekunde.</p>')
+            if scene["checks"]:
+                out.append('<h2>Prüfpunkte</h2><dl>')
+                for check in scene["checks"]:
+                    kind = check["kind"]
+                    title = SUMMARY_FIELDS[kind][1]
+                    out.append(f'<dt class="{kind}">{title} · {escape(check["feature"])}</dt>'
+                               f'<dd>{escape(check["explanation"])}')
+                    for hit in check["evidence"]:
+                        out.append(f'<small>Erste Meldung · {escape(check_reference(hit))}</small>')
+                    out.append('</dd>')
+                out.append('</dl>')
+            entries = []
+            for kind, (key, title) in SUMMARY_FIELDS.items():
+                if kind not in ("failure", "stub", "fallback") and scene[key]:
+                    entries.append(f'<dt class="{kind}">{title}</dt><dd>{escape(", ".join(scene[key]))}</dd>')
+            if entries:
+                out.extend(['<dl>', *entries, '</dl>'])
+            elif not scene["checks"]:
+                out.append('<p>Keine weiteren D3D-Belege in dieser Szene.</p>')
+            out.append(f'<p>Separate Abfrageeinträge · {scene["capability_query_entries"]}. '
+                       'Eine Abfrage allein belegt keine Nutzung.</p></section>')
+        out.append('</details>')
+    out.append('</details>')
+    return "\n".join(out)
+
+
+def comparison_groups(comparison):
+    changes = defaultdict(list)
+    for change in comparison["changes"]:
+        changes[change["exe"], change["umd"]].append(change)
+    for app in comparison["applications"]:
+        yield app, changes[app["exe"], app["umd"]]
+
+
+def hit_refs(hits, german=False):
+    refs = []
+    for hit in hits:
+        value = "+" if hit["value"] is None else hit["value"]
+        source = f"P{hit['process']+1}"
+        if "device" in hit:
+            source += f" · {'Gerät' if german else 'device'} {hit['device']}"
+        ref = f"{value} ({source} · {'Zeile' if german else 'line'} {hit['line']})"
+        if "first_details" in hit:
+            title = "Erste Meldung" if german else "First entry"
+            ref += f" · {title} · {first_parameters(hit['first_details'], german)}"
+        refs.append(ref)
+    return ", ".join(refs) or "–"
+
+
+WARNING_TEXT = {
+    "truncated_line": ("Incomplete last line ignored.", "Unvollständige letzte Zeile ausgelassen."),
+    "no_activity": ("No recorded calls, samples, resources, shaders or findings.",
+                    "Keine Aufrufe, Stichproben, Ressourcen, Shader oder Befunde erkannt."),
+    "open_device": ("No final D3D11 snapshot. Later calls may be missing.",
+                    "D3D11-Abschlussmeldung fehlt. Spätere Aufrufe können fehlen."),
+    "late_marker": ("A D3D11 marker follows the device's final snapshot. Check log ordering.",
+                    "D3D11-Meldung nach dem letzten Gerätestand. Reihenfolge im Log prüfen."),
+    "repeated_frame": ("Repeated D3D12 frame numbers. Totals include each sample.",
+                       "D3D12-Frame mehrfach erfasst. Jede Stichprobe geht in die Summe ein."),
+    "different_process_count": ("Different numbers of process logs.",
+                                "Die Szenen enthalten unterschiedlich viele Prozessprotokolle."),
+    "different_process_mix": ("The same features occur in different combinations across logs.",
+                              "Gleiche Einzelmerkmale treten in anderen Kombinationen pro Prozess auf."),
+    "different_sampling": ("D3D12 samples cover different frames. Totals are not directly comparable.",
+                           "Die D3D12-Stichproben erfassen unterschiedliche Frames. Summen sind nur bedingt vergleichbar."),
+}
+
+
+def frame_ranges(numbers):
+    """Keep gaps and repeats visible without enumerating every consecutive frame."""
+    ranges = []
+    for n in sorted(numbers):
+        if ranges and n == ranges[-1][1] + 1:
+            ranges[-1][1] = n
+        else:
+            ranges.append([n, n])
+    labels = [str(a) if a == b else f"{a}–{b}" for a, b in ranges]
+    if len(labels) > 10:
+        labels = labels[:5] + ["…"] + labels[-4:]
+    return ", ".join(labels)
+
+
+def warning_text(warning, rows, german=False):
+    code = warning["code"]
+    refs = []
+    for i in warning["processes"]:
+        ref = f"P{i+1}"
+        if code == "open_device":
+            device, line = ("Gerät", "Zeile") if german else ("device", "line")
+            ref += " (" + ", ".join(f"{device} {d['device']} · {d['phase']} · {line} {d['line']}"
+                                   for d in rows[i]["d3d11_devices"] if d["phase"] != "end") + ")"
+        elif code in ("different_sampling", "repeated_frame"):
+            frames = rows[i]["d3d12"]["frame_numbers"]
+            label = "Stichproben" if german else "samples"
+            details = f" · Frames {frame_ranges(frames)}" if frames else ""
+            ref += f" ({len(frames)} {label}{details})"
+        refs.append(ref)
+    return WARNING_TEXT[code][int(german)] + " " + ", ".join(refs)
+
+
+def show_comparison(rows, comparison):
+    print(f"{comparison['before']} -> {comparison['after']}")
+    for i, row in enumerate(rows, 1):
+        warning = " [incomplete final line]" if row["truncated_line"] else ""
+        print(f"P{i}  {row['scene']}/{row['log']}  {row['exe']}  {row['umd']}  PID {row['pid']}{warning}")
+    for app, changes in comparison_groups(comparison):
+        print(f"{app['exe']}  {app['umd']}")
+        for warning in app["warnings"]:
+            print("  WARNING  " + warning_text(warning, rows))
+        if not app["before"] or not app["after"]:
+            print("  No matching profile in the other scene")
+        elif not changes and not app["warnings"]:
+            print("  No differences in recorded features and values.")
+        for change in changes:
+            print(f"  {change['status']}  {change['kind']}  {change['feature']}  "
+                  f"{hit_refs(change['before'])} -> {hit_refs(change['after'])}")
+    print("Resource and mapping fallback parameters refer to the first entry per feature and process.")
+    print("+ = observed without count. – = no evidence. Different workloads or sampling can change counts.")
+
+
+def html_comparison(rows, comparison, categories):
+    labels = {"before_only": "Nur vorher", "after_only": "Nur nachher", "changed": "Andere Werte oder Belege"}
+    out = ['<details class="overview" open>',
+           f'<summary>{escape(comparison["before"])} → {escape(comparison["after"])}</summary>',
+           '<p>Vergleich pro EXE und Treiberarchitektur. Nur belegte Unterschiede, ohne Funktionsabfragen. '
+           'Bei Ersatzpfaden für reservierte Ressourcen und Kachelzuordnungen zählen die Parameter der '
+           'ersten Meldung je Merkmal und Prozess. '
+           'Fehlende Belege allein zeigen keine Fehlerbehebung.</p>']
+    for app, changes in comparison_groups(comparison):
+        out.append(f'<section><strong>{escape(app["exe"])} · {app["umd"]}</strong>')
+        for side in ("before", "after"):
+            refs = []
+            for i in app[side]:
+                warning = ' <span class="warn">unvollständig</span>' if rows[i]["truncated_line"] else ""
+                refs.append(f'P{i+1} · PID {rows[i]["pid"]}{warning}')
+            out.append(f'<small>{escape(comparison[side])} · {", ".join(refs) or "kein Profil"}</small>')
+        for warning in app["warnings"]:
+            out.append(f'<p class="warn">{escape(warning_text(warning, rows, german=True))}</p>')
+        if not app["before"] or not app["after"]:
+            out.append('<p>Kein passendes Gegenprofil. Kein Vergleich möglich.</p>')
+        elif not changes and not app["warnings"]:
+            out.append('<p>Keine Unterschiede in den erfassten Merkmalen und Werten.</p>')
+        elif changes:
+            out.append('<dl>')
+            for change in changes:
+                kind = change["kind"]
+                out.append(f'<dt class="{kind}">{labels[change["status"]]}<small>{categories[kind]}</small></dt>'
+                           f'<dd>{escape(change["feature"])}<small>{escape(hit_refs(change["before"], True))} → '
+                           f'{escape(hit_refs(change["after"], True))}</small></dd>')
+            out.append('</dl>')
+        out.append('</section>')
+    out.append('</details>')
+    return "\n".join(out)
+
+
+def show_matrix(matrix):
+    print("Observed features by profile (P = process log, L = line, + = observed without count)")
+    for item in matrix:
+        cells = []
+        for hit in item["evidence"]:
+            value = hit["value"] if hit["value"] is not None else "+"
+            cells.append(f"P{hit['process'] + 1}={value}@L{hit['line']}")
+        print(f"  {item['kind']}  {item['feature']}  " + "  ".join(cells))
+    print("Missing entries mean no evidence in this capture.")
+
+
+def show(row):
+    print(f"{row['scene']}  {row['exe']}  PID {row['pid']}  {row['umd']}  ({row['log']})")
+    if row["truncated_line"]:
+        print("  Incomplete final line ignored")
+    if not row["findings"]:
+        print("  No recognized failure, stub or fallback in this capture")
+    for item in row["findings"]:
+        print(f"  {item['kind'].upper()}  {item['feature']}  ({item['occurrences']} log entries, first line {item['first_line']})")
+        if "first_details" in item:
+            print("    First entry  " + first_parameters(item["first_details"], german=False))
+    print("  Observed ", ", ".join(row["observed"]) or "no recognized calls")
+    for dev in row["d3d11_devices"]:
+        print(f"  D3D11 device {dev['device']}  {dev['mode']}  {dev['phase']} ",
+              ", ".join(f"{key} {n}" for key, n in dev["counters"].items() if n) or "no counts")
+    for dev, presents, rates in device_work(row):
+        print(f"  D3D11 device {dev['device']} per Present ({presents} presents, {dev['phase']}, line {dev['line']})  {rates}")
+    d12 = row["d3d12"]
+    groups = [(title, row[key]) for key, (_, title) in REQUESTS.items()]
+    groups.append((f"D3D12 samples {d12['sampled_frames']} through frame {d12['last_sample']}", d12["counters"]))
+    groups.append(("Capability queries only", row["capability_queries"]))
+    for title, group in groups:
+        if group:
+            print("  " + title)
+            for name, count in sorted(group.items()):
+                print(f"    {count:8}  {name}")
+
+
+def evidence_cell(row, hits):
+    if not hits:
+        return '<td>–</td>'
+    # Device observations can lack a numeric counter.
+    value = "+" if hits[0]["value"] is None else str(sum(h["value"] for h in hits))
+    values = escape(",".join(evidence_values(hits)))
+    parts = [f'<td data-value="{value}" data-values="{values}"><details><summary>{value}</summary>']
+    for hit in hits:
+        device = f"Gerät {hit['device']} · " if "device" in hit else ""
+        if device and hit["value"] is not None:
+            device += f"{hit['value']} · "
+        parts.append(f'<small>{device}Zeile {hit["line"]}</small>')
+        if "first_details" in hit:
+            parts.append(f'<small>Erste Meldung · {escape(first_parameters(hit["first_details"]))}</small>')
+        if "first_line" in hit:
+            parts.append(f'<small>Erstmeldung · Zeile {hit["first_line"]}</small>')
+    parts.append(f'<small>{escape(row["scene"])}/{escape(row["log"])}</small></details></td>')
+    return "".join(parts)
+
+
+def html_report(rows, matrix, comparison=None):
+    """Render a static comparison. Search and filters run locally on its text."""
+    scenes = {name: i for i, name in enumerate(sorted({row["scene"] for row in rows}))}
+    apps = Counter(row["exe"] for row in rows)
+    queries = defaultdict(list)
+    for index, row in enumerate(rows):
+        for name, value in row["capability_queries"].items():
+            queries[name].append(dict(process=index, line=row["evidence_lines"]["capability_queries"][name], value=value))
+    categories = {"failure": "Fehler", "stub": "Stub", "fallback": "Ersatz", "call": "Aufrufe und Zähler",
+                  "peak": "Höchstwert", "resource": "D3D11-Ressource", "resource12": "D3D12-Ressource", "shader": "Shader",
+                  "observation": "API und Query-Heaps", "query": "Abfrage"}
+    out = ['''<!doctype html><html lang="de"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kosmodrom · Anwendungsprofile</title>
+<style>
+:root{color-scheme:light dark;--bg:#fafbf9;--ink:#172b32;--muted:#52666e;--line:#cdd8da;--accent:#00776a;--warn:#994500;--bad:#ba342c;--panel:#edf3f2}
+@media(prefers-color-scheme:dark){:root{--bg:#151a20;--ink:#eef3f6;--muted:#a3b6c3;--line:#35414f;--accent:#56d4bb;--warn:#ffc078;--bad:#ff8f86;--panel:#202b34}}
+body{margin:auto;padding:24px;max-width:1280px;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,sans-serif}
+h1{font-size:23px;margin:0}p,small,td,#count{color:var(--muted)}p{max-width:100ch;margin:6px 0 14px}
+nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:18px 0 10px}
+input,select{background:var(--bg);color:inherit;border:1px solid var(--line);border-radius:7px;padding:8px;font:inherit;min-width:0;max-width:100%}
+input{flex:1;min-width:12em}select{max-width:min(100%,25em)}small,#count{font-size:12px;font-weight:400}small{display:block}
+.results{max-height:64vh;overflow:auto;border:1px solid var(--line);border-radius:8px}#empty{text-align:center}
+table{width:100%;border-spacing:0;font-variant-numeric:tabular-nums}th,td{text-align:left;vertical-align:top;padding:9px 12px;border-bottom:1px solid var(--line);overflow-wrap:anywhere;min-width:10em}
+th{position:sticky;background:var(--bg);font-weight:550}thead th{top:0;z-index:2;background:var(--panel)}tr th:first-child{left:0;min-width:16em;max-width:22em;border-right:1px solid var(--line)}
+thead th:first-child{z-index:3}tbody tr:hover>*{background:var(--panel)}
+summary{cursor:pointer;color:var(--accent);font-weight:600}details small{max-width:15em}
+.overview{border-radius:8px;padding:12px;background:var(--panel);overflow-wrap:anywhere}
+.overview>summary{font-size:16px}.overview details{border-top:1px solid var(--line);padding:7px 0}
+.overview section{padding:10px 12px;background:var(--bg);border-radius:6px;margin-top:8px}
+.overview section p{margin-bottom:0;font-size:12px}.overview dl{margin:6px 0;display:grid;grid-template-columns:14em 1fr;gap:4px}
+.overview dt{font-weight:600}.overview dd{margin:0}.overview .failure{color:var(--bad)}
+.overview h2{margin:10px 0 0;font-size:14px}.overview small{max-width:none}
+.overview .fallback,.overview .stub{color:var(--warn)}
+@media(max-width:650px){.overview dl{display:block}.overview dt{margin-top:7px}}
+b{color:var(--accent);font-size:12px}tr[data-k="failure"] b,.warn{color:var(--bad)}
+tr[data-k="fallback"] b,tr[data-k="stub"] b{color:var(--warn)}
+@media(max-width:650px){body{padding:10px}h1{font-size:20px}input{flex-basis:100%}th,td{padding:7px;min-width:9em}tr th:first-child{min-width:8em;max-width:36vw}}
+</style>
+<h1>Kosmodrom · Anwendungsprofile</h1>''']
+    out.append(f'<p>Szenen {len(scenes)} · Profile {len(rows)} · EXE-Namen {len(apps)} · '
+               f'Abfrageeinträge {sum(map(len, queries.values()))}</p>')
+    if comparison:
+        out.append(html_comparison(rows, comparison, categories))
+    out.append(html_overview(application_summaries(rows, matrix), rows))
+    out.append('''<nav><input id="q" type="search" aria-label="Profile filtern" placeholder="Szene, EXE, Format oder Funktion suchen">
+<select id="app" aria-label="Anwendung oder Prozess"><option value="">Alle Profile</option>''')
+    for exe, count in apps.items():
+        if count > 1:
+            out.append(f'<option value="exe-{escape(exe)}">{escape(exe)} · {count} Profile</option>')
+    for i, row in enumerate(rows):
+        out.append(f'<option value="{i}">P{i+1} · {escape(row["scene"])} · {escape(row["exe"])} · {row["pid"]}</option>')
+    out.append('''</select><select id="kind" aria-label="Kategorie">
+<option value="activity">Ohne Funktionsabfragen</option><option value="shared">Gemeinsame Ersatzpfade</option>
+<option value="different">Szenenunterschiede</option><option value="issues">Fehler, Stubs und Ersatzpfade</option>
+<option value="">Alle Kategorien</option>''')
+    for key, label in categories.items():
+        out.append(f'<option value="{key}">{label}</option>')
+    out.append('''</select><span id="count" aria-live="polite"></span></nav>
+<p>Wert aufklappen für Belege. <strong>+</strong> belegt eine Beobachtung ohne Zählwert. <strong>–</strong> bedeutet, dass im Profil ein Beleg fehlt.</p>
+<div class="results" tabindex="0" role="region" aria-label="Profilvergleich">
+<table id="matrix"><thead><tr><th scope="col">Beobachtung</th>''')
+    for i, row in enumerate(rows):
+        out.append(f'<th scope="col" data-scene="{scenes[row["scene"]]}" data-umd="{row["umd"]}" data-exe="exe-{escape(row["exe"])}">'
+                   f'<b>P{i+1} · {escape(row["scene"])}</b><br>{escape(row["exe"])}'
+                   f'<small>PID {row["pid"]} · {row["umd"]}</small>')
+        if "D3D12" in row["observed"]:
+            out.append(f'<small>{row["d3d12"]["sampled_frames"]} D3D12-Stichproben</small>')
+        if row["truncated_line"]:
+            out.append('<small class="warn">Letzte Zeile unvollständig</small>')
+        if not row["observed"] and not row["findings"]:
+            out.append('<small>Keine bekannten Aufrufe im Profil</small>')
+            out.append(f'<small>{escape(row["log"])}</small>')
+        out.append('</th>')
+    out.append('</tr></thead><tbody>')
+    def render(kind, label, evidence):
+        by_process = defaultdict(list)
+        for hit in evidence:
+            by_process[hit["process"]].append(hit)
+        note = f'<small>{escape(EXPLANATIONS[label])}</small>' if label in EXPLANATIONS else ""
+        hidden = " hidden" if kind == "query" else ""
+        out.append(f'<tr data-k="{kind}"{hidden}><th scope="row"><b>{categories[kind]}</b><br>{escape(label)}{note}</th>')
+        for i, row in enumerate(rows):
+            out.append(evidence_cell(row, by_process.get(i)))
+        out.append('</tr>')
+
+    for item in matrix:
+        render(item["kind"], item["feature"], item["evidence"])
+    for name in sorted(queries):
+        render("query", name, queries[name])
+    out.append('''</tbody></table><p id="empty" hidden>Keine passenden Einträge</p></div>
+<p>Gemeinsame Ersatzpfade sind in mindestens zwei ausgewählten Szenen belegt. Szenenunterschiede zeigen abweichende Belege oder Werte pro Szene. Unterschiedliche Stichproben und Laufzeiten können die Werte verändern.</p>
+<p>D3D11 summiert die letzten Gerätestände je Profil. D3D12 zeigt Stichproben oder Höchstwerte. Bei Fehlern, Stubs und Ersatzpfaden zählen Logmeldungen. Manche erscheinen nur beim ersten Aufruf.</p>
+<p>Eine Funktionsabfrage allein belegt keinen Bedarf. Die Aufnahmen belegen weder Spielbarkeit noch vollständige Kompatibilität.</p>
+<script>
+const q=document.querySelector('#q'), kind=document.querySelector('#kind'), app=document.querySelector('#app');
+const columns=[...document.querySelectorAll('thead th')].slice(1);
+const items=[...document.querySelectorAll('tbody tr')];
+function filter(){
+  const terms=q.value.toLowerCase().split(/\\s+/);
+  const selected=[];
+  columns.forEach((column,i)=>{
+    column.hidden=!!app.value && app.value!==String(i) && app.value!==column.dataset.exe;
+    if(!column.hidden) selected.push(i);
+  });
+  let count=0;
+  for(const tr of items){
+    const category=tr.dataset.k, mode=kind.value;
+    const label=tr.cells[0].textContent.toLowerCase();
+    const scenes=new Map();
+    let found=false;
+    for(let i=0;i<columns.length;i++) tr.cells[i+1].hidden=columns[i].hidden;
+    for(const i of selected){
+      const cell=tr.cells[i+1], scene=columns[i].dataset.scene;
+      if(!scenes.has(scene)) scenes.set(scene,[]);
+      if(!cell.dataset.value) continue;
+      const {exe,umd}=columns[i].dataset;
+      scenes.get(scene).push(JSON.stringify([exe,umd,cell.dataset.values]));
+      const text=label+' '+columns[i].textContent.toLowerCase()+' '+cell.textContent.toLowerCase();
+      if(terms.every(s=>text.includes(s))) found=true;
+    }
+    const values=[...scenes.values()];
+    const match=mode==='activity' ? category!=='query' :
+      mode==='issues' ? ['failure','stub','fallback'].includes(category) :
+      mode==='shared' ? category==='fallback' && values.filter(v=>v.length).length>1 :
+      mode==='different' ? category!=='query' && new Set(values.map(v=>JSON.stringify(v.sort()))).size>1 :
+      !mode || category===mode;
+    tr.hidden=!found || !match;
+    if(!tr.hidden) count++;
+  }
+  document.querySelector('#empty').hidden=count>0;
+  document.querySelector('.results').scrollTop=0;
+  document.querySelector('#count').textContent=count+' von '+items.length+' Zeilen';
+}
+q.addEventListener('input',filter);kind.addEventListener('change',filter);app.addEventListener('change',filter);filter();
+</script></html>''')
+    return "\n".join(out)
+
+
+GRAPHICS_DLL = re.compile(r"(?:ruxnumd(?:32)?|winemetal(?:32)?|d3d(?:9|10|10warp|11|12)|dxgi|sdl[23]|opengl32|vulkan-1)\.dll")
+MODULE_NOTE = ("Geladene DLLs belegen weder eine aktive Rendertechnik noch deren Laufzeit. "
+               "d3d10warp.dll weist auf einen möglichen Softwarepfad hin. "
+               "Für Kosmodrom-Aufrufe das Prozessprofil derselben PID prüfen.")
+
+
+def renderer_samples(path):
+    """Keep process and sample boundaries even when the driver produced no log."""
+    source = path / "APPS.TXT" if path.is_dir() else path
+    with stream["regular_file"](source, 4 << 20) as f:
+        text = f.read(4 << 20).decode("utf-8-sig").replace("\r\n", "\n")
+    groups = {}
+    for block in re.split(r"(?m)(?=^Sample \d+$)", text):
+        if not block.strip():
+            continue
+        lines = block.splitlines()
+        names = re.findall(r"^ProcessName[ \t]*:[ \t]*([^\\/\x00-\x1f]+)$", block, re.M)
+        pids = re.findall(r"^Id[ \t]*:[ \t]*([1-9]\d*)$", block, re.M)
+        if not re.fullmatch(r"Sample \d+", lines[0]) or len(names) != 1 or len(pids) != 1:
+            raise ValueError(f"{source}: expected a single process name and PID per sample")
+        key = (names[0].rstrip() + ".exe", int(pids[0]))
+        index = int(lines[0].split()[1])
+        samples = groups.setdefault(key, {})
+        if index in samples:
+            raise ValueError(f"{source}: duplicate process sample")
+        samples[index] = sorted({s.lower() for s in lines if GRAPHICS_DLL.fullmatch(s.lower())})
+    if not groups:
+        raise ValueError(f"{source}: no process samples")
+    return [dict(exe=exe, pid=pid, samples=[dict(index=i, modules=modules) for i, modules in samples.items()])
+            for (exe, pid), samples in groups.items()]
+
+
+def show_renderer(rows, args):
+    if args.json:
+        print(json.dumps(dict(version=1, module_samples=rows), indent=2))
+        return
+    title = "Grafikmodule im Prozess"
+    if args.html:
+        sys.stdout.reconfigure(encoding="utf-8")
+        print(f'<!doctype html><html lang="de"><meta charset="utf-8"><title>{title}</title>'
+              '<meta name="viewport" content="width=device-width,initial-scale=1">'
+              '<style>body{font:1rem/1.5 system-ui;max-width:54rem;margin:3rem auto;padding:0 1rem;color:#17344a}'
+              'li{padding:.5rem;border-top:1px solid #ccc}strong{color:#8f4605}</style>'
+              f'<h1>{title}</h1><p>{MODULE_NOTE}</p>')
+    else:
+        print(MODULE_NOTE)
+    for row in rows:
+        heading = f'{row["exe"]} · PID {row["pid"]}'
+        print(f"<h2>{escape(heading)}</h2><ul>" if args.html else heading)
+        for sample in row["samples"]:
+            value = ", ".join(sample["modules"]) or "Keine bekannten Grafikmodule erfasst"
+            label = f'Stichprobe {sample["index"]} · {value}'
+            if args.html:
+                label = escape(label).replace("d3d10warp.dll", "<strong>d3d10warp.dll</strong>")
+                print(f"<li>{label}</li>")
+            else:
+                print(label)
+        if args.html:
+            print("</ul>")
+    if args.html:
+        print("</html>")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("paths", type=Path, nargs="+")
+    analysis = parser.add_mutually_exclusive_group()
+    analysis.add_argument("--compare", action="store_true", help="compare two scenes in order BEFORE AFTER by EXE and driver slice")
+    analysis.add_argument("--renderer", action="store_true", help="show graphics module samples in one folder or APPS.TXT")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--json", action="store_true")
+    mode.add_argument("--html", action="store_true", help="write a filterable offline report to stdout")
+    parser.add_argument("--html-file", type=Path, help="with --json, save the same profile analysis as a new HTML file")
+    args = parser.parse_args()
+    if args.html_file and (not args.json or args.renderer):
+        parser.error("--html-file requires --json and a driver profile")
+    try:
+        if args.renderer:
+            if len(args.paths) != 1:
+                parser.error("--renderer needs one capture folder or APPS.TXT")
+            return show_renderer(renderer_samples(args.paths[0]), args)
+        rows = read_profiles(args.paths, args.compare)
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.error(str(exc))
+    matrix = build_matrix(rows)
+    comparison = compare_scenes(rows, matrix) if args.compare else None
+    if args.html:
+        sys.stdout.reconfigure(encoding="utf-8")
+        print(html_report(rows, matrix, comparison))
+    elif args.json:
+        report = dict(version=1, processes=rows, matrix=matrix, applications=application_summaries(rows, matrix))
+        if comparison:
+            report["comparison"] = comparison
+        if args.html_file:
+            try:
+                with args.html_file.open("x", encoding="utf-8") as output:
+                    print(html_report(rows, matrix, comparison), file=output)
+            except OSError as exc:
+                parser.error(str(exc))
+        print(json.dumps(report, indent=2))
+    elif comparison:
+        show_comparison(rows, comparison)
+    else:
+        for index, row in enumerate(rows, 1):
+            print(f"P{index}  ", end="")
+            show(row)
+        if len(rows) > 1:
+            show_matrix(matrix)
+        print("Only observed D3D activity. Queries alone do not establish requirements or compatibility.")
+
+
+if __name__ == "__main__":
+    main()
