@@ -109,3 +109,25 @@ The peers negotiate display order and LZ4 independently. The Windows reader init
 ## The package of loose files
 
 Mac apps from before the setup program fetch the driver as loose files. With the files signed, `release/package.sh SIGNED_DIR OUT_DIR` lays that package out: each file under the name it's published by, a `.sha256` beside each, and `guesthouse-windows-driver-latest.json`. `SIGNED_DIR` holds `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`, `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, `ruxnvk_icd.json`, `ruxngl.dll`, the 32-bit x86 WoW64 files (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxnvk32_icd.json`, `ruxngl32.dll`), `guesthouse-kosm-panel.exe`, and the public certificate as `ruxn-driver.cer`.
+
+## Checking D3D12 logic operations
+
+Build DXMT and winemetal together when changing the pipeline interface.
+On a Windows guest with the driver installed, run the two commands from
+the test programs directory.
+
+```bat
+d3d12logic-x64.exe
+d3d12logic-x64.exe warp
+```
+
+The first selects Kosmodrom through system D3D12. The second selects
+WARP. Use `d3d12logic.exe` for native ARM64. The test compiles shader
+model 5.0 shaders with the system D3DCompiler_47 DLL. The pixel shader
+reads the background and source colours from two aligned offsets in an
+upload buffer through a root CBV at b0. The test requires
+RGBA8_UINT and compares the 16 operations, partial channel masks,
+ordinary writes, a second XOR and an untouched control against CPU
+results. It also checks RGBA8_UNORM and BGRA8_UNORM. For each of those
+formats the test expects either correct pixels when advertised or
+E_INVALIDARG on the first logic pipeline when unsupported.

@@ -113,6 +113,7 @@ uint32_t wm_kosm_resolve_fence(void);
 // The device page, once this process has its context; NULL before.
 const struct kosm_device_page *wm_kosm_device_page(void);
 uint32_t wm_kosm_version(void);
+bool wm_kosm_has_logic_op(void);
 bool wm_kosm_has_mesh(void);
 bool wm_kosm_has_timestamps(void);
 uint64_t wm_kosm_timestamp_frequency(void);

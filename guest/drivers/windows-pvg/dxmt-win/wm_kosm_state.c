@@ -468,6 +468,25 @@ static void fill_kosm_color_blend(const struct WMTColorAttachmentBlendInfo color
 	*blending_out = blending;
 }
 
+bool wm_kosm_has_logic_op(void)
+{
+	const struct kosm_device_page *dp = wm_kosm_device_page();
+	return dp && (dp->caps.features & KOSM_FEATURE_LOGIC_OP) != 0;
+}
+
+static bool pipeline_logic_arg(bool enabled, enum WMTLogicOperation op,
+			       uint32_t *arg, obj_handle_t *err_out)
+{
+	if (!enabled)
+		return true;
+	if (op > WMTLogicOperationOrInverted || !wm_kosm_has_logic_op()) {
+		set_error(err_out, "unsupported pipeline logic operation");
+		return false;
+	}
+	*arg |= KOSM_PL_LOGIC_ENABLE | ((uint32_t)op << KOSM_PL_LOGIC_SHIFT);
+	return true;
+}
+
 obj_handle_t wm_kosm_new_render_pipeline(const struct WMTRenderPipelineInfo *info, obj_handle_t *err_out)
 {
 	struct object *vs = get(info->vertex_function, K_FUNCTION);
@@ -488,6 +507,11 @@ obj_handle_t wm_kosm_new_render_pipeline(const struct WMTRenderPipelineInfo *inf
 		set_error(err_out, "newRenderPipelineState: missing function");
 		return 0;
 	}
+	uint32_t arg = KOSM_PL_WRITE_MASK;
+	if (info->logic_operation_enabled && info->alpha_to_coverage_enabled)
+		arg |= KOSM_PL_ALPHA_TO_COVERAGE;
+	if (!pipeline_logic_arg(info->logic_operation_enabled, info->logic_operation, &arg, err_out))
+		return 0;
 	pid = wm_kosm_alloc_id(false);
 	if (!pid) {
 		set_error(err_out, "newRenderPipelineState: out of kosm ids");
@@ -495,7 +519,7 @@ obj_handle_t wm_kosm_new_render_pipeline(const struct WMTRenderPipelineInfo *inf
 	}
 	memset(&r, 0, sizeof(r));
 	r.hdr = KOSM_HDR(KOSM_OP_CREATE_RENDER_PIPELINE,
-			 KOSM_WORDS(struct kosm_create_render_pipeline), 1);
+			 KOSM_WORDS(struct kosm_create_render_pipeline), arg);
 	r.id = pid;
 	r.vertex = vs->u.kosm.id;
 	r.fragment = fs ? fs->u.kosm.id : 0;
@@ -539,24 +563,30 @@ obj_handle_t wm_kosm_new_mesh_render_pipeline(const struct WMTMeshRenderPipeline
 		set_error(err_out, "newMeshRenderPipelineState: missing function");
 		return 0;
 	}
+	arg = KOSM_PL_WRITE_MASK;
+	if (!pipeline_logic_arg(info->logic_operation_enabled, info->logic_operation, &arg, err_out))
+		return 0;
 	pid = wm_kosm_alloc_id(false);
 	if (!pid) {
 		set_error(err_out, "newMeshRenderPipelineState: out of kosm ids");
 		return 0;
 	}
-	arg = 1u;
 	if (info->object_tgsize_is_multiple_of_sgwidth)
 		arg |= 2u;
 	if (info->mesh_tgsize_is_multiple_of_sgwidth)
 		arg |= 4u;
 	if (info->alpha_to_coverage_enabled)
-		arg |= 8u;
+		arg |= KOSM_PL_ALPHA_TO_COVERAGE;
 	memset(&r, 0, sizeof(r));
 	r.hdr = KOSM_HDR(KOSM_OP_CREATE_MESH_PIPELINE,
 			 KOSM_WORDS(struct kosm_create_mesh_pipeline), arg);
 	r.id = pid;
 	r.object_fn = os ? os->u.kosm.id : 0;
 	r.mesh_fn = ms->u.kosm.id;
+	if (info->logic_operation_enabled) {
+		r.logic_depth = (uint8_t)wm_depth_format(info->depth_pixel_format);
+		r.logic_stencil = (uint8_t)wm_stencil_format(info->stencil_pixel_format);
+	}
 	r.fragment_fn = fs ? fs->u.kosm.id : 0;
 	r.payload_bytes = info->payload_memory_length;
 	r.raster_samples = info->raster_sample_count ? info->raster_sample_count : 1;

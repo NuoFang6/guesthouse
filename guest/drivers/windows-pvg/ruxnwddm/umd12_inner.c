@@ -23,8 +23,9 @@ static PFN_D3D12_CREATE_DEVICE create_d3d12_device;
 static PFN_D3D12_SERIALIZE_VERSIONED_RS serialize_rs;
 typedef BOOL (WINAPI *HDR10_SUPPORTED)(void);
 static HDR10_SUPPORTED hdr10_supported;
-typedef _Bool (__cdecl *HAS_TIMESTAMPS)(void);
-static HAS_TIMESTAMPS has_timestamps;
+typedef _Bool (__cdecl *HAS_KOSM_FEATURE)(void);
+static HAS_KOSM_FEATURE has_timestamps;
+static HAS_KOSM_FEATURE has_logic_op;
 static SURFACE_NEXT surface_next;
 static SURFACE_IMPORT_NEXT surface_import_next;
 static SURFACE_TOKEN surface_token;
@@ -94,7 +95,8 @@ static BOOL CALLBACK load12(PINIT_ONCE once, PVOID param, PVOID *context)
 	serialize_rs = (PFN_D3D12_SERIALIZE_VERSIONED_RS)(void *)
 		GetProcAddress(d3d12, "D3D12SerializeVersionedRootSignature");
 	hdr10_supported = (HDR10_SUPPORTED)(void *)GetProcAddress(wm, "RuxnSurfaceHdr10");
-	has_timestamps = (HAS_TIMESTAMPS)(void *)GetProcAddress(wm, "RuxnKosmHasTimestamps");
+	has_logic_op = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmHasLogicOp");
+	has_timestamps = (HAS_KOSM_FEATURE)(void *)GetProcAddress(wm, "RuxnKosmHasTimestamps");
 	surface_next = (SURFACE_NEXT)(void *)GetProcAddress(wm, "RuxnSurfaceNext");
 	surface_import_next = (SURFACE_IMPORT_NEXT)(void *)
 		GetProcAddress(wm, "RuxnSurfaceImportNext");
@@ -149,6 +151,11 @@ HRESULT umd12_inner_serialize_rootsig(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC 
 BOOL umd12_inner_hdr10(void)
 {
 	return hdr10_supported && hdr10_supported();
+}
+
+BOOL umd12_inner_logic_op(void)
+{
+	return has_logic_op && has_logic_op();
 }
 
 BOOL umd12_inner_timestamps(void)

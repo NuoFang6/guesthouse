@@ -250,6 +250,11 @@ obj_handle_t MTLDevice_newMeshRenderPipelineState(obj_handle_t dev, const struct
 	return h;
 }
 
+bool RuxnKosmHasLogicOp(void)
+{
+	return wm_kosm_has_logic_op();
+}
+
 bool RuxnKosmHasMesh(void)
 {
 	return wm_kosm_has_mesh();

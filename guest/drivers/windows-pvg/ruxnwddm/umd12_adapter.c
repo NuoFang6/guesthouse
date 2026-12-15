@@ -10,8 +10,7 @@
 // Feature level 12_0: resource binding tier 2, tiled resources tier 2 (a
 // stand-in over fully committed memory, umd12_tiled.c) and typed UAV loads
 // of the additional formats (Metal's read-write texture tier 2 is exactly
-// that set). It inherits 11_1's output-merger logic ops, which Metal does
-// not have; OutputMergerLogicOp stays FALSE and is reported as such.
+// that set). The host advertises output-merger logic ops via winemetal.
 #define FEATURE_LEVEL		D3D12DDI_3DPIPELINELEVEL_12_0
 #define SIMD_WIDTH		32	// Host GPU SIMD group
 
@@ -237,7 +236,7 @@ static HRESULT answer_caps12(const D3D12DDIARG_GETCAPS *args)
 			c->TiledResourcesTier = D3D12DDI_TILED_RESOURCES_TIER_2;
 			c->CrossNodeSharingTier = D3D12DDI_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
 			c->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = TRUE;
-			c->OutputMergerLogicOp = FALSE;
+			c->OutputMergerLogicOp = umd12_inner_logic_op();
 			c->ResourceHeapTier = D3D12DDI_RESOURCE_HEAP_TIER_2;
 		}
 		// WriteBufferImmediate, on every queue (DDI 0032 and later).

@@ -142,11 +142,9 @@ static HRESULT APIENTRY get_caps(D3D10DDI_HADAPTER adapter, const D3D10_2DDIARG_
 	case D3D11_1DDICAPS_D3D11_OPTIONS: {
 		D3D11_1DDI_D3D11_OPTIONS_DATA *caps = args->pData;
 
-		// Logic ops are an optional cap below 11.1. Reported at every
-		// level so that a blend state with one can be made (Unreal's
-		// renderer makes an XOR one and fails start-up without it);
-		// winemetal draws such pipelines as COPY, the wire having no
-		// logic operation. A stand-in.
+		// This query precedes the Kosmodrom connection. Keep accepting
+		// the blend states used at startup. DXMT selects hardware logic
+		// or the legacy copy path once it knows the host's capabilities.
 		caps->OutputMergerLogicOp = TRUE;
 		umd_log("GetCaps logic op", caps->OutputMergerLogicOp);
 		break;
