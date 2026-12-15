@@ -10,6 +10,7 @@
 
 #include "umd_inner.h"
 #include "umd_compose.h"
+#include "umd_monitor.h"
 #include "umd_blt_shaders.h"
 #include <dwmapi.h>
 
@@ -347,6 +348,38 @@ static void draw_rect(UMD_DEVICE *dev, struct umd_blt *b, struct umd_blt_pair *p
 		ID3D11DeviceContext1_SwapDeviceContextState(dev->context_inner, prev, NULL);
 		ID3DDeviceContextState_Release(prev);
 	}
+}
+
+// Before any copy or conversion, while the frame is still in the game's
+// target. bind_frame may have redirected the render target to a BGRA8
+// composition buffer for this frame. UpdateSubresource consumes the CPU
+// data before returning and leaves the pipeline bindings alone.
+void umd_blt_overlay(UMD_DEVICE *dev, UMD_RESOURCE *src, UINT sub)
+{
+	struct umd_overlay overlay;
+	struct umd_blt *b;
+	ID3D11Resource *redirect = NULL;
+	DXGI_FORMAT format;
+
+	if (!dev->context_inner || !src || !src->inner || sub || src->type != D3D10DDIRESOURCE_TEXTURE2D ||
+	    src->samples != 1 || src->mip_levels != 1 || src->array_size != 1)
+		return;
+	umd_lock(dev);
+	b = dev->blt;
+	if (b && b->saved && b->game_token == src->surface_token)
+		ID3D11RenderTargetView_GetResource(b->targets[b->active], &redirect);
+	format = redirect ? DXGI_FORMAT_B8G8R8A8_UNORM : (DXGI_FORMAT)src->format;
+	if (umd_monitor_read(KOSM_FEED_API_D3D11, src->width, src->height, format, &overlay)) {
+		const struct kosm_overlay_picture *p = overlay.picture;
+		D3D11_BOX box = { p->x, p->y, 0, p->x + p->width, p->y + p->height, 1 };
+
+		ID3D11DeviceContext1_UpdateSubresource(dev->context_inner, redirect ? redirect : src->inner,
+						      0, &box, overlay.data, overlay.stride, 0);
+		umd_monitor_drop(&overlay);
+	}
+	if (redirect)
+		ID3D11Resource_Release(redirect);
+	umd_unlock(dev);
 }
 
 // Before a blt present of src: its frame into the compositor's surface,

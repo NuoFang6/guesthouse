@@ -5,6 +5,7 @@
 // and queries. A drawing device replaces its rendering callbacks below.
 
 #include "umd_inner.h"
+#include "umd_monitor.h"
 
 // The size of every private object but resources: they keep nothing yet.
 #define PRIVATE_OBJECT_BYTES	64
@@ -460,8 +461,10 @@ HRESULT umd_create_device(UMD_ADAPTER *adapter, D3D10DDIARG_CREATEDEVICE *args)
 			      sizeof(*args->DXGIBaseDDI.pDXGIDDIBaseFunctions));
 
 	hr = umd_create_kernel_context(dev);
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
 		stats_start(dev, args);
+		umd_monitor_device(KOSM_FEED_API_D3D11, args->Interface);
+	}
 	if (SUCCEEDED(hr) && dev->inner && dev->context)
 		umd_async_start(dev);
 	umd_log("CreateDevice kernel context", (ULONG)hr);

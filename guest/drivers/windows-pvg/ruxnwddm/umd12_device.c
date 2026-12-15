@@ -5,6 +5,7 @@
 // command signatures.
 
 #include "umd12_trace.h"
+#include "umd_monitor.h"
 
 static UMD12_DEVICE *dev_of(D3D12DDI_HDEVICE h)
 {
@@ -51,6 +52,7 @@ HRESULT APIENTRY umd12_create_device(D3D12DDI_HADAPTER adapter,
 		dev->lock_ready = FALSE;
 		return umd12_ret("CreateDevice", hr);
 	}
+	umd_monitor_device(KOSM_FEED_API_D3D12, args->Interface);
 	return S_OK;
 }
 
@@ -290,6 +292,9 @@ static void APIENTRY destroy_queue12(D3D12DDI_HDEVICE h, D3D12DDI_HCOMMANDQUEUE 
 		return;
 	umd12_queue_drain(q);
 	umd12_async_queue_stop(q);
+	for (UINT i = 0; i < UMD12_OWN_SLOTS; i++)
+		if (q->overlay[i].upload)
+			ID3D12Resource_Release(q->overlay[i].upload);
 	if (q->tiles)
 		umd12_tiles_queue_free(q);
 	if (dev && dev->last_queue == q)

@@ -7,12 +7,13 @@ use crate::conf::{Conf, Route, Rule, pattern_problem};
 use crate::fex::{self, Home};
 use crate::field::{Field, OnPress, field_box};
 use crate::guest::{self, CONF, Seen};
+use crate::monitor::page::Monitor;
 use crate::root::{self, Ask};
 use crate::window::TITLE;
 use crate::{pages, steam};
 use gpui::{
-    ClipboardItem, Context, Div, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Render, SharedString, Stateful, Styled, Window, div, px,
+    AppContext, ClipboardItem, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, SharedString, Stateful, Styled, Window, div, px,
 };
 use guesthouse_ui::line_edit::{EditMods, KeyEditOutcome, LineEdit};
 use guesthouse_ui::setup::{self, OnClose, framed, linux_titlebar};
@@ -20,20 +21,22 @@ use guesthouse_ui::window_buttons::ButtonLayout;
 use guesthouse_ui::{BackdropMode, Palette};
 use std::rc::Rc;
 
-/// The window's three pages.
+/// The window's pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Status,
+    Monitor,
     Programs,
     X86,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Status, Tab::Programs, Tab::X86];
+    pub const ALL: [Tab; 4] = [Tab::Status, Tab::Monitor, Tab::Programs, Tab::X86];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Status => "Status",
+            Tab::Monitor => "Monitor",
             Tab::Programs => "Programs",
             Tab::X86 => "x86-64 programs",
         }
@@ -59,6 +62,8 @@ pub struct Panel {
     pub buttons: Option<ButtonLayout>,
     focus: FocusHandle,
     pub tab: Tab,
+    /// The Monitor page, a view of its own.
+    pub monitor: Entity<Monitor>,
     pub seen: Seen,
     /// The file's own line for every program not named, which the Status page shows.
     pub file_default: Route,
@@ -83,13 +88,18 @@ fn trimmed(text: &str) -> &str {
 }
 
 impl Panel {
-    pub fn new(seen: Seen, backdrop: BackdropMode, cx: &mut Context<Self>) -> Self {
+    /// The window's view, on the Monitor page when it was asked for.
+    pub fn new(seen: Seen, backdrop: BackdropMode, monitor_first: bool, cx: &mut Context<Self>) -> Self {
         let conf = seen.conf();
+        let monitor = cx.new(|cx| Monitor::new(backdrop, cx));
+        let tab = if monitor_first { Tab::Monitor } else { Tab::Status };
+        monitor.update(cx, |monitor, cx| monitor.set_visible(monitor_first, cx));
         let mut panel = Self {
             backdrop,
             buttons: None,
             focus: cx.focus_handle(),
-            tab: Tab::Status,
+            tab,
+            monitor,
             file_default: conf.default.route,
             conf,
             seen,
@@ -115,11 +125,15 @@ impl Panel {
     pub fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
         self.end_edit();
+        self.monitor.update(cx, |monitor, cx| monitor.set_visible(tab == Tab::Monitor, cx));
         cx.notify();
     }
 
     /// Looks at the guest again; what it finds replaces what the pages show.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.tab == Tab::Monitor {
+            self.monitor.update(cx, |monitor, cx| monitor.look_at_driver(cx));
+        }
         cx.spawn(async move |this, cx| {
             let seen = cx.background_executor().spawn(async { guest::look() }).await;
             let _ = this.update(cx, |panel, cx| {

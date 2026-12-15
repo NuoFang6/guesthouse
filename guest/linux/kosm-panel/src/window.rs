@@ -33,7 +33,7 @@ const MIN_WIDTH: f32 = 600.0;
 const MIN_HEIGHT: f32 = 420.0;
 
 /// Runs the window until it closes. `Err` says why none opened.
-pub fn run(#[cfg(target_os = "linux")] seen: Seen) -> Result<(), String> {
+pub fn run(#[cfg(target_os = "linux")] seen: Seen, monitor_first: bool) -> Result<(), String> {
     let failed = Arc::new(Mutex::new(None));
     let no_window = failed.clone();
     gpui_platform::application().run(move |cx| {
@@ -74,9 +74,9 @@ pub fn run(#[cfg(target_os = "linux")] seen: Seen) -> Result<(), String> {
                 window.set_window_title(TITLE);
                 window_placement::place_window_centered_on_cursor_monitor(window, WIDTH, HEIGHT);
                 #[cfg(target_os = "linux")]
-                let view = cx.new(|cx| Panel::new(seen, backdrop, cx));
+                let view = cx.new(|cx| Panel::new(seen, backdrop, monitor_first, cx));
                 #[cfg(windows)]
-                let view = cx.new(|cx| Panel::new(backdrop, cx));
+                let view = cx.new(|cx| Panel::new(backdrop, monitor_first, cx));
                 view.update(cx, |_, cx| {
                     cx.observe_window_appearance(window, |_, window, _| window.refresh()).detach();
                 });

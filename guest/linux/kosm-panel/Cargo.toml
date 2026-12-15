@@ -11,8 +11,13 @@ license.workspace = true
 # FEX's Config.json and a program's AppConfig are JSON, compared as values.
 serde_json = "1"
 
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+fontdue = "0.9"
+
 # Desktop backends match the host application's shared GPUI components.
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+x11rb = "0.13"
 guesthouse-ui.workspace = true
 # The window is a view of its own, built from guesthouse-ui's pieces, with the same GPUI and features.
 gpui = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
@@ -24,8 +29,18 @@ gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit"] }
 serde = { version = "1", features = ["derive"] }
 windows-sys = { version = "0.61", features = [
+    "Wdk_Graphics_Direct3D",
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

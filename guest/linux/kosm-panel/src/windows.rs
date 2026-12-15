@@ -1,8 +1,12 @@
 //! Kosmodrom inside a Windows guest. Read the actual Plug and Play device, driver and
 //! video mode, then hand display changes to the Settings pages that own those choices.
 
+use crate::monitor::page::Monitor;
+use crate::tabs;
 use crate::window::{TITLE, palette};
-use gpui::{AnyElement, Context, IntoElement, ParentElement, Render, Styled, Window, div, px};
+use gpui::{
+    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px,
+};
 use guesthouse_ui::components::pill_badge;
 use guesthouse_ui::setup::{self, NoticeKind, button, card, notice_banner, plain_row};
 use guesthouse_ui::{BackdropMode, Palette};
@@ -112,18 +116,49 @@ fn probe() -> Result<Vec<Adapter>, String> {
         .map_err(|why| format!("Could not read the Windows device list: {why}"))
 }
 
+/// The window's pages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Graphics,
+    Monitor,
+}
+
+impl Tab {
+    const ALL: [Tab; 2] = [Tab::Graphics, Tab::Monitor];
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Graphics => "Graphics",
+            Tab::Monitor => "Monitor",
+        }
+    }
+}
+
 pub struct Panel {
     backdrop: BackdropMode,
+    tab: Tab,
+    /// The Monitor page, a view of its own.
+    monitor: Entity<Monitor>,
     devices: Option<Result<Vec<Adapter>, String>>,
     refreshing: bool,
     launch_error: Option<String>,
 }
 
 impl Panel {
-    pub fn new(backdrop: BackdropMode, cx: &mut Context<Self>) -> Self {
-        let mut panel = Self { backdrop, devices: None, refreshing: false, launch_error: None };
+    /// The window's view, on the Monitor page when it was asked for.
+    pub fn new(backdrop: BackdropMode, monitor_first: bool, cx: &mut Context<Self>) -> Self {
+        let monitor = cx.new(|cx| Monitor::new(backdrop, cx));
+        monitor.update(cx, |monitor, cx| monitor.set_visible(monitor_first, cx));
+        let tab = if monitor_first { Tab::Monitor } else { Tab::Graphics };
+        let mut panel = Self { backdrop, tab, monitor, devices: None, refreshing: false, launch_error: None };
         panel.refresh(cx);
         panel
+    }
+
+    fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        self.monitor.update(cx, |monitor, cx| monitor.set_visible(tab == Tab::Monitor, cx));
+        cx.notify();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -132,6 +167,9 @@ impl Panel {
         }
         self.refreshing = true;
         self.launch_error = None;
+        if self.tab == Tab::Monitor {
+            self.monitor.update(cx, |monitor, cx| monitor.look_at_driver(cx));
+        }
         cx.spawn(async move |this, cx| {
             let devices = cx.background_executor().spawn(async { probe() }).await;
             let _ = this.update(cx, |panel, cx| {
@@ -155,23 +193,22 @@ impl Panel {
     }
 }
 
-impl Render for Panel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette(self.backdrop, window);
-        let mut parts =
-            vec![setup::heading("Graphics adapter", "Device and driver status from Windows.", &p)];
+impl Panel {
+    /// The Graphics page: the adapter as Windows has it, and the ways into Windows Settings.
+    fn graphics(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut parts = vec![setup::heading("Graphics adapter", "Device and driver status from Windows.", p)];
         match &self.devices {
-            None => parts.push(setup::caption("Reading the guest’s graphics devices…", &p)),
+            None => parts.push(setup::caption("Reading the guest’s graphics devices…", p)),
             Some(Err(why)) => {
-                parts.push(notice_banner(NoticeKind::Error, Some("Device query failed"), why, &p))
+                parts.push(notice_banner(NoticeKind::Error, Some("Device query failed"), why, p))
             }
             Some(Ok(devices)) if devices.is_empty() => parts.push(notice_banner(
                 NoticeKind::Warning,
                 Some("No Kosmodrom adapter found"),
                 "Check the graphics device selected for this Windows guest in Guesthouse on the Mac.",
-                &p,
+                p,
             )),
-            Some(Ok(devices)) => parts.extend(devices.iter().map(|device| device.card(&p))),
+            Some(Ok(devices)) => parts.extend(devices.iter().map(|device| device.card(p))),
         }
         let settings = [
             (
@@ -199,18 +236,35 @@ impl Render for Panel {
                             "Open settings",
                             false,
                             true,
-                            &p,
+                            p,
                             cx.listener(move |panel, _, _, cx| panel.open_settings(uri, cx)),
                         )),
-                        &p,
+                        p,
                     )
                 })
                 .collect(),
-            &p,
+            p,
         ));
         if let Some(why) = &self.launch_error {
-            parts.push(notice_banner(NoticeKind::Error, None, why, &p));
+            parts.push(notice_banner(NoticeKind::Error, None, why, p));
         }
+        parts
+    }
+}
+
+impl Render for Panel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(self.backdrop, window);
+        let names = Tab::ALL.map(|tab| (tab.label(), self.tab == tab));
+        let strip = tabs::strip("Kosmodrom pages", &names, &p, |at| {
+            let tab = Tab::ALL[at];
+            cx.listener(move |panel, _, _, cx| panel.show(tab, cx))
+        });
+        let header = div().flex_shrink_0().child(setup::titlebar(TITLE, &p)).child(strip);
+        let parts = match self.tab {
+            Tab::Graphics => self.graphics(&p, cx),
+            Tab::Monitor => vec![self.monitor.clone().into_any_element()],
+        };
         let body = div().flex().flex_col().gap(px(14.0)).children(parts);
         let refresh = button(
             "refresh-devices",
@@ -220,6 +274,33 @@ impl Render for Panel {
             &p,
             cx.listener(|panel, _, _, cx| panel.refresh(cx)),
         );
-        setup::page(setup::titlebar(TITLE, &p), vec![body.into_any_element()], vec![refresh], &p)
+        setup::page(header, vec![body.into_any_element()], vec![refresh], &p)
     }
+}
+
+/// The Kosmodrom adapter's driver for the Monitor page, from the same device query as the cards:
+/// its service and version ("ruxnwddm 0.3.242.0"), its state in the cards' words, and whether that
+/// state is the ready one. Waits for PowerShell, so it is asked seldom and off the window's thread.
+pub(crate) fn driver_summary() -> (Option<String>, String, bool) {
+    let adapters = match probe() {
+        Ok(adapters) => adapters,
+        Err(_) => return (None, "Device query failed".into(), false),
+    };
+    let service = |a: &Adapter| a.service.clone().filter(|service| !service.is_empty());
+    let ready =
+        |a: &Adapter| a.problem == Some(0) && service(a).is_some_and(|s| s.eq_ignore_ascii_case("ruxnwddm"));
+    let Some(adapter) = adapters.iter().find(|a| ready(a)).or(adapters.first()) else {
+        return (None, "No Kosmodrom adapter found".into(), false);
+    };
+    let version = match (service(adapter), adapter.driver.as_deref()) {
+        (Some(service), Some(version)) => Some(format!("{service} {version}")),
+        (service, _) => service,
+    };
+    let state = match adapter.problem {
+        Some(code @ 1..) => format!("Device error {code}"),
+        Some(0) if ready(adapter) => "Ready".into(),
+        Some(0) => "Kosmodrom driver inactive".into(),
+        None => "Status unavailable".into(),
+    };
+    (version, state, ready(adapter))
 }

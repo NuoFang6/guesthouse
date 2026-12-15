@@ -151,6 +151,14 @@ typedef struct umd12_command_recorder {
 	UMD12_COMMAND_POOL *pool;
 } UMD12_COMMAND_RECORDER;
 
+#define UMD12_OWN_SLOTS	3	// own lists in flight under RUXNUMD_ASYNC_SUBMIT=1, one otherwise
+
+struct umd12_overlay_slot {
+	ID3D12Resource *upload;
+	UINT capacity;
+	UINT64 submitted;
+};
+
 typedef struct umd12_command_queue {
 	ID3D12CommandQueue *inner;
 	ID3D12Fence *internal_fence;
@@ -162,6 +170,7 @@ typedef struct umd12_command_queue {
 	D3D12_COMMAND_LIST_TYPE type;
 	struct tile_commands *tiles;
 	struct umd12_async *async;	// NULL: drained after every submit (umd12_async.c)
+	struct umd12_overlay_slot overlay[UMD12_OWN_SLOTS];
 } UMD12_COMMAND_QUEUE;
 
 typedef struct umd12_fence {
@@ -230,7 +239,6 @@ BOOL umd12_own_list_run(struct umd12_command_queue *q);
 BOOL umd12_own_list_run_marked(struct umd12_command_queue *q);
 UINT umd12_own_list_slot(void);
 void umd12_own_list_forget_queue(struct umd12_command_queue *q);
-#define UMD12_OWN_SLOTS	3	// own lists in flight under RUXNUMD_ASYNC_SUBMIT=1, one otherwise
 
 static inline void umd12_count(enum umd12_stat s, UINT n)
 {

@@ -1,11 +1,12 @@
-//! The window's three pages, in the shared window's pieces: Status (what the guest is), Programs
-//! (graphics.conf's lines) and x86-64 programs (FEX's rule, Plasma's Steam switch, FEX's Vulkan
-//! thunk for single programs). The line along the bottom says how the last thing went, beside the
-//! page's buttons.
+//! The window's pages, in the shared window's pieces: Status (what the guest is), Monitor (how a
+//! running 3D program draws: `monitor::page`), Programs (graphics.conf's lines) and x86-64 programs
+//! (FEX's rule, Plasma's Steam switch, FEX's Vulkan thunk for single programs). The line along the
+//! bottom says how the last thing went, beside the page's buttons.
 
 use crate::conf::Route;
 use crate::fex::{self, Rule};
 use crate::guest::Kosmodrom;
+use crate::tabs;
 use crate::view::{Input, Panel, Tab};
 use gpui::{
     AnyElement, Context, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -33,6 +34,7 @@ pub fn build(panel: &Panel, p: &Palette, parts: &mut Parts, footer: &mut Parts, 
     );
     match panel.tab {
         Tab::Status => status(panel, p, parts),
+        Tab::Monitor => parts.push(panel.monitor.clone().into_any_element()),
         Tab::Programs => programs(panel, p, parts, footer, cx),
         Tab::X86 => x86(panel, p, parts, cx),
     }
@@ -50,45 +52,11 @@ pub fn build(panel: &Panel, p: &Palette, parts: &mut Parts, footer: &mut Parts, 
 
 /// The pages' names in a strip, as the app's window has its tabs.
 pub fn tabs(panel: &Panel, p: &Palette, cx: &mut Context<Panel>) -> AnyElement {
-    let mut strip = div()
-        .id("panel-tabs")
-        .role(gpui::Role::TabList)
-        .aria_label("Kosmodrom settings")
-        .h(px(30.0))
-        .p(px(3.0))
-        .rounded(px(8.0))
-        .bg(p.surface0)
-        .border_1()
-        .border_color(p.border)
-        .flex()
-        .items_center()
-        .gap(px(2.0));
-    for tab in Tab::ALL {
-        let active = panel.tab == tab;
-        let (hover_bg, hover_text) = (p.hover_bg, p.text);
-        let name = div()
-            .id(SharedString::from(format!("tab-{}", tab.label())))
-            .role(gpui::Role::Tab)
-            .aria_label(tab.label())
-            .aria_selected(active)
-            .flex_shrink_0()
-            .h(px(22.0))
-            .px(px(10.0))
-            .rounded(px(6.0))
-            .flex()
-            .items_center()
-            .cursor(CursorStyle::PointingHand)
-            .text_size(px(12.0))
-            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-            .on_click(cx.listener(move |panel, _, _, cx| panel.show(tab, cx)))
-            .child(tab.label());
-        strip = strip.child(if active {
-            name.bg(p.card_bg).text_color(p.text)
-        } else {
-            name.text_color(p.subtext).hover(move |s| s.bg(hover_bg).text_color(hover_text))
-        });
-    }
-    div().flex().px(px(28.0)).pt(px(12.0)).pb(px(6.0)).child(strip).into_any_element()
+    let names = Tab::ALL.map(|tab| (tab.label(), panel.tab == tab));
+    tabs::strip("Kosmodrom settings", &names, p, |at| {
+        let tab = Tab::ALL[at];
+        cx.listener(move |panel, _, _, cx| panel.show(tab, cx))
+    })
 }
 
 /// What the guest is: each row's name, what is the case on its right (Kosmodrom's state in a pill),

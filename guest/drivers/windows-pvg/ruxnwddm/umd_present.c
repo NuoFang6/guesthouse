@@ -17,6 +17,7 @@
 
 #include "umd_inner.h"
 #include "umd_compose.h"
+#include "umd_monitor.h"
 
 static UMD_DEVICE *device_of(DXGI_DDI_HDEVICE h)
 {
@@ -52,7 +53,13 @@ void umd_inner_wait(UMD_DEVICE *dev)
 // present waits for the kernel context to reach it while it holds the device,
 // so the completer could never signal the fence it waits behind (run of
 // outprobe, 2026-12-12: PresentCb and the completer's signal both stood still).
-static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *dst, void *dxgi_context, BOOL blt)
+//
+// Every present of a swap chain, of either DXGI entry, passes here once:
+// the picture is counted for the monitor (umd_monitor.c) when PresentCb
+// took it. Blt and Blt1 are not presents (copies and resolves the runtime
+// asks for, none or several a frame) and are not counted.
+static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *dst, void *dxgi_context, BOOL blt,
+			      UINT flip_interval)
 {
 	DXGIDDICB_PRESENT cb;
 	HRESULT hr;
@@ -83,6 +90,12 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 	hr = dev->dxgi->pfnPresentCb(dev->runtime.handle, &cb);
 	if (blt && dev->inner && !dev->presents)
 		umd_log("first blt: PresentCb returned", (UINT)hr);
+	if (SUCCEEDED(hr)) {
+		const UMD_RESOURCE *sized = src ? src : dst;
+
+		umd_monitor_shown(KOSM_FEED_API_D3D11, sized ? sized->width : 0, sized ? sized->height : 0,
+				  flip_interval);
+	}
 	if (hr == S_OK && src && !dst)
 		umd_compose_presented(source_token);
 	if (hr == S_OK && blt && !dst && dev->inner && src && src->surface_token && !umd_compose_worker())
@@ -124,10 +137,12 @@ static HRESULT APIENTRY present(DXGI_DDI_ARG_PRESENT *args)
 
 	if (!dev->presents)
 		umd_log("first present: a destination given", args->hDstResource != 0);
+	if (umd_monitor_active(KOSM_FEED_API_D3D11))
+		umd_blt_overlay(dev, (UMD_RESOURCE *)args->hSurfaceToPresent, args->SrcSubResourceIndex);
 	copy_to_destination(dev, (UMD_RESOURCE *)args->hSurfaceToPresent, args->SrcSubResourceIndex,
 			    (UMD_RESOURCE *)args->hDstResource, args->DstSubResourceIndex);
 	return submit_present(dev, (UMD_RESOURCE *)args->hSurfaceToPresent, (UMD_RESOURCE *)args->hDstResource,
-			      args->pDXGIContext, args->Flags.Blt);
+			      args->pDXGIContext, args->Flags.Blt, args->FlipInterval);
 }
 
 // The newer present: several surfaces, of which the first is shown.
@@ -148,6 +163,8 @@ static HRESULT APIENTRY present1(DXGI_DDI_ARG_PRESENT1 *args)
 	}
 	if (args->SurfacesToPresent && args->phSurfacesToPresent) {
 		src = (UMD_RESOURCE *)args->phSurfacesToPresent[0].hSurface;
+		if (umd_monitor_active(KOSM_FEED_API_D3D11))
+			umd_blt_overlay(dev, src, args->phSurfacesToPresent[0].SubResourceIndex);
 		// A blt with no destination given: the kernel's, copied on the
 		// inner device and ordered behind the frame before PresentCb.
 		if (args->Flags.Blt && !args->hDstResource && dev->inner && !umd_compose_worker())
@@ -158,13 +175,13 @@ static HRESULT APIENTRY present1(DXGI_DDI_ARG_PRESENT1 *args)
 	if ((dev->presents < 3 || (dev->presents + 1) % 120 == 0) && umd_log_on()) {
 		UINT token_low = src ? (UINT)src->surface_token : 0;
 		UINT flags = args->Flags.Value;
-		HRESULT hr = submit_present(dev, src, dst, args->pDXGIContext, args->Flags.Blt);
+		HRESULT hr = submit_present(dev, src, dst, args->pDXGIContext, args->Flags.Blt, args->FlipInterval);
 
 		umd_log("present1: flags, source token low", (ULONG64)flags << 32 | token_low);
 		umd_log("present1: count, callback result", (ULONG64)dev->presents << 32 | (UINT)hr);
 		return hr;
 	}
-	return submit_present(dev, src, dst, args->pDXGIContext, args->Flags.Blt);
+	return submit_present(dev, src, dst, args->pDXGIContext, args->Flags.Blt, args->FlipInterval);
 }
 
 // Keep the runtime handle and the list of views with their resource.

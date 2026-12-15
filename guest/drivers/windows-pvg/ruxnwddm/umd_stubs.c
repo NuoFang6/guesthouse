@@ -4,8 +4,12 @@
 // that the lab log (umd_log.c) can say which entry the runtime called, the
 // first time it calls each: a table slot's number is its place among the
 // table's function pointers. Each returns zero (S_OK, FALSE or nothing).
+// A device table's first call of a slot is told to the monitor too
+// (umd_monitor.c), by its number; the DXGI table's are not, as Direct3D 12
+// devices share them.
 
 #include "umd.h"
+#include "umd_monitor.h"
 
 #define MOST_SLOTS	256
 
@@ -13,8 +17,13 @@ static volatile LONG called[MOST_SLOTS];
 
 static ULONG_PTR slot_called(ULONG slot)
 {
-	if (slot < MOST_SLOTS && !InterlockedExchange(&called[slot], 1))
+	char note[32];
+
+	if (slot < MOST_SLOTS && !InterlockedExchange(&called[slot], 1)) {
 		umd_log("first call of table slot", slot);
+		umd_sformat(note, sizeof(note), "table slot %u", (ULONG64)slot);
+		umd_monitor_note(KOSM_FEED_API_D3D11, KOSM_FEED_NOTE_UNIMPLEMENTED, note);
+	}
 	return 0;
 }
 

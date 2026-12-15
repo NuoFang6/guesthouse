@@ -3,12 +3,14 @@
 // The "nothing" entries of the Direct3D 12 tables. Every slot of a table
 // the driver does not implement gets a function of its own, which logs the
 // table, the slot and the slot's field name the first time the runtime
-// calls it, and returns zero (S_OK, FALSE or nothing). The D3D11 tables keep
+// calls it, tells the monitor the same (umd_monitor.c), and returns zero
+// (S_OK, FALSE or nothing). The D3D11 tables keep
 // their own stubs (umd_stubs.c), so a process with both devices logs each
 // under its own name.
 
 #include "umd12.h"
 #include "umd12_ddi_names.h"
+#include "umd_monitor.h"
 
 #define MOST_SLOTS	512
 
@@ -33,6 +35,7 @@ static volatile LONG called[MOST_SLOTS];
 
 static ULONG_PTR slot_called(ULONG slot)
 {
+	char note[56];
 	ULONG r, index;
 
 	if (slot >= MOST_SLOTS || InterlockedExchange(&called[slot], 1))
@@ -42,6 +45,11 @@ static ULONG_PTR slot_called(ULONG slot)
 	index = slot - regions[r].first;
 	umd_logf("umd12 STUB first called: %s[%u] %s", UMD_S(regions[r].table), (ULONG64)index,
 		 UMD_S(names[r] && index < name_count[r] ? names[r][index] : "(no name)"));
+	if (names[r] && index < name_count[r])
+		umd_sformat(note, sizeof(note), "%s", UMD_S(names[r][index]));
+	else
+		umd_sformat(note, sizeof(note), "%s[%u]", UMD_S(regions[r].table), (ULONG64)index);
+	umd_monitor_note(KOSM_FEED_API_D3D12, KOSM_FEED_NOTE_UNIMPLEMENTED, note);
 	return 0;
 }
 

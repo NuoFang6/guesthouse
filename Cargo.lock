@@ -2700,13 +2700,16 @@ dependencies = [
 name = "guesthouse-kosm-panel"
 version = "0.20.1"
 dependencies = [
+ "fontdue",
  "gpui",
  "gpui_platform",
  "guesthouse-ui",
+ "libc",
  "serde",
  "serde_json",
  "windows-sys 0.61.2",
  "winresource",
+ "x11rb",
 ]
 
 [[package]]

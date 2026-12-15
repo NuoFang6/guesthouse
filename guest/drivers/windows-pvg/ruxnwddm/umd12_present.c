@@ -5,6 +5,7 @@
 // kernel allocations to d3d12core/dxgkrnl.
 
 #include "umd12_trace.h"
+#include "umd_monitor.h"
 
 // Before a present: the work it shows done, so the kernel shows a finished
 // frame. A drain; or, when the queue marks its submits (umd12_async.c), its
@@ -29,6 +30,109 @@ void APIENTRY umd12_cl_blt(D3D12DDI_HCOMMANDLIST hcl, const D3D12DDIARG_BLT *arg
 		ID3D12GraphicsCommandList_CopyResource(cl->inner, dst->inner, src->inner);
 }
 
+// One upload per in-flight slot, owned by the queue. The list's allocator
+// and the pixels it reads must both have finished before reuse. Check
+// this queue's fence too, since changing devices can reset the list slots.
+static BOOL upload_overlay(UMD12_COMMAND_QUEUE *q, struct umd12_overlay_slot *slot,
+			   const struct umd_overlay *overlay, UINT pitch)
+{
+	D3D12_RANGE no_reads = { 0, 0 };
+	UINT size = pitch * overlay->picture->height;
+	BYTE *bytes;
+
+	if (slot->submitted && !umd12_async_wait(q, slot->submitted, q->internal_event))
+		return FALSE;
+	if (slot->capacity < size) {
+		D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1 };
+		D3D12_RESOURCE_DESC desc;
+		ID3D12Resource *upload = NULL;
+
+		umd_zero(&desc, sizeof(desc));
+		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		desc.Width = size;
+		desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		if (FAILED(ID3D12Device_CreateCommittedResource(q->dev->inner, &heap, D3D12_HEAP_FLAG_NONE,
+								&desc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+								&IID_ID3D12Resource, (void **)&upload)) || !upload)
+			return FALSE;
+		if (slot->upload)
+			ID3D12Resource_Release(slot->upload);
+		slot->upload = upload;
+		slot->capacity = size;
+	}
+	if (FAILED(ID3D12Resource_Map(slot->upload, 0, &no_reads, (void **)&bytes)))
+		return FALSE;
+	for (UINT y = 0; y < overlay->picture->height; y++)
+		umd_copy(bytes + y * pitch, overlay->data + y * overlay->stride, overlay->row_bytes);
+	ID3D12Resource_Unmap(slot->upload, 0, NULL);
+	return TRUE;
+}
+
+// A flip without a destination may never execute the runtime's present
+// list. Use the same queue and driver-owned list as present conversion,
+// ahead of that conversion or any windowed copy.
+static void draw_overlay(UMD12_COMMAND_QUEUE *q, UMD12_RESOURCE *src)
+{
+	struct umd_overlay overlay;
+	struct umd12_overlay_slot *slot;
+	const struct kosm_overlay_picture *p;
+	ID3D12GraphicsCommandList *list;
+	D3D12_TEXTURE_COPY_LOCATION dst, from;
+	D3D12_RESOURCE_BARRIER barrier;
+	UINT pitch;
+
+	if (!q || !q->inner || !q->dev || q->type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+	    !src || !src->inner || src->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+	    src->desc.Width > UINT32_MAX || src->desc.SampleDesc.Count != 1 || src->desc.MipLevels != 1 ||
+	    src->desc.DepthOrArraySize != 1 ||
+	    !umd_monitor_read(KOSM_FEED_API_D3D12, (UINT)src->desc.Width, src->desc.Height,
+			      src->desc.Format, &overlay))
+		return;
+	list = umd12_own_list_begin(q->dev);
+	if (!list)
+		goto done;
+	slot = &q->overlay[umd12_own_list_slot()];
+	pitch = (overlay.row_bytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) &
+		~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
+	if (!upload_overlay(q, slot, &overlay, pitch)) {
+		ID3D12GraphicsCommandList_Close(list);
+		goto done;
+	}
+	p = overlay.picture;
+	umd_zero(&dst, sizeof(dst));
+	dst.pResource = src->inner;
+	dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	umd_zero(&from, sizeof(from));
+	from.pResource = slot->upload;
+	from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	from.PlacedFootprint.Footprint.Format = src->desc.Format;
+	from.PlacedFootprint.Footprint.Width = p->width;
+	from.PlacedFootprint.Footprint.Height = p->height;
+	from.PlacedFootprint.Footprint.Depth = 1;
+	from.PlacedFootprint.Footprint.RowPitch = pitch;
+	umd_zero(&barrier, sizeof(barrier));
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	barrier.Transition.pResource = src->inner;
+	barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+	barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+	ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
+	ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, p->x, p->y, 0, &from, NULL);
+	barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+	barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+	ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
+	if (umd12_own_list_run_marked(q))
+		slot->submitted = q->internal_value;
+done:
+	umd_monitor_drop(&overlay);
+}
+
+// The runtime's present of a swap chain, once a picture (by itself or by
+// DDI 0082's present, umd12_ddi0082.c): counted for the monitor
+// (umd_monitor.c) at its end, after the wait or ordering before the
+// kernel's present, where the D3D11 side counts too (umd_present.c). The
+// DXGI table's present entries below are not counted: a Direct3D 12 swap
+// chain presents through this one.
 void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE hq,
 			       const D3D12DDIARG_PRESENT_0001 *args,
 			       D3D12DDI_PRESENT_0003 *out)
@@ -56,6 +160,8 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 			    ((ULONG64)src->desc.Height << 32) | src->desc.Format);
 
 	umd12_probe_present(cl, q, src);
+	if (umd_monitor_active(KOSM_FEED_API_D3D12))
+		draw_overlay(q, src);
 	// A buffer of a format the display cannot show: drawn into its BGRA8
 	// texture over the surface first (umd12_present_convert.c).
 	if (src && src->display && cl && umd12_present_convertible(&src->desc))
@@ -77,6 +183,9 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 		((ULONG64)(src ? src->allocation : 0) << 32) |
 		((ULONG64)(dst ? dst->allocation : 0) << 8) |
 		(out->AddedGpuWork ? 1ULL : 0ULL));
+	if (args)
+		umd_monitor_shown(KOSM_FEED_API_D3D12, src ? (UINT)src->desc.Width : 0, src ? src->desc.Height : 0,
+				  args->FlipInterval);
 }
 
 static UMD12_DEVICE *dxgi_dev12(DXGI_DDI_HDEVICE h)

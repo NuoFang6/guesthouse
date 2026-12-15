@@ -121,6 +121,8 @@ mingw_x86_lib=$root/.tools/llvm-mingw/i686-w64-mingw32/lib
 umd_cc=$mingw_bin/clang
 umd_link=$mingw_bin/lld-link
 clang_rt_i386=$("$umd_cc" -print-resource-dir)/lib/windows/libclang_rt.builtins-i386.a
+# The monitor feed's header (umd_monitor.c), shared with the Linux driver.
+feed_include=$(cd "$src/.." && pwd)
 umd_common="-fms-extensions -fms-compatibility
 	-fms-compatibility-version=19.40 -ffreestanding -nostdinc
 	-fno-stack-protector
@@ -134,7 +136,8 @@ umd_common="-fms-extensions -fms-compatibility
 	-isystem $sdk/Include/$version/shared
 	-isystem $wdk/Include/$version/km/crt
 	-isystem $wdk/Include/$version/um
-	-isystem $wdk/Include/$version/shared"
+	-isystem $wdk/Include/$version/shared
+	-I$feed_include"
 umd_arm64="$umd_common --target=aarch64-pc-windows-msvc -D_ARM64_ -DARM64 -D_WIN64"
 umd_arm64ec="$umd_common --target=arm64ec-pc-windows-msvc -D_ARM64EC_ -D_AMD64_ -D_WIN64"
 umd_x86="$umd_common --target=i686-pc-windows-msvc -D_X86_ -D_M_IX86=600"
@@ -165,7 +168,7 @@ if [ "$wow64" = 1 ]; then
 	umd_x86_objects="$out/umd-x86/umd_compose.o"
 fi
 # shellcheck disable=SC2086
-for file in umd_adapter umd_device umd_format umd_resource umd_present umd_async umd_stubs umd_log umd_util \
+for file in umd_adapter umd_device umd_format umd_resource umd_present umd_async umd_stubs umd_log umd_util umd_monitor \
 		$umd_capture umd_inner umd_resource_inner umd_view umd_state umd_shader umd_draw umd_compute umd_blt umd_dxbc umd_md5 \
 		umd_residency umd_video umd_video_stubs \
 		umd12_inner umd12_adapter umd12_device umd12_resource umd12_state umd12_cmdlist umd12_cmdqueue umd12_present \
