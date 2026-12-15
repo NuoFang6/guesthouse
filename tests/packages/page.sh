@@ -73,9 +73,12 @@ for file in docs/proxmox.md packaging/proxmox/setup.sh; do
     [ "$urls" = "https://pkg.ruxn.com/$key" ] || fail "$file names $urls for the one line, and publish-page.sh puts it at $key"
 done
 
-# Self-contained: no script, and nothing fetched from another host.
-grep -qi '<script' "$WORK/index.html" && fail "the page has a script"
-grep -Eqi '<(link|img|iframe|source)[^>]*(src|href)="https?://' "$WORK/index.html" && fail "the page loads something from another host"
+# Self-contained: no script, and nothing fetched from another host. JSON-LD
+# is data for search engines and never runs, so it is the one script tag let through.
+grep -i '<script' "$WORK/index.html" | grep -qvi '<script type="application/ld+json">' && fail "the page has a script"
+# A canonical link names the page's own address and isn't fetched.
+grep -Ei '<(link|img|iframe|source)[^>]*(src|href)="https?://' "$WORK/index.html" | grep -qvi '<link rel="canonical" href="https://pkg.ruxn.com/">' &&
+    fail "the page loads something from another host"
 grep -Eqi '@import|url\(https?:' "$WORK/index.html" && fail "the page's CSS loads something from another host"
 
 [ "$failed" = 0 ] && echo "page: ok"

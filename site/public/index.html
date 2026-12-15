@@ -3,14 +3,59 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Guesthouse: share your GPU with virtual machines</title>
-  <meta name="description" content="Run Windows, Ubuntu, Android, and macOS guests with real hardware GPU acceleration while keeping your host desktop intact. Open source, GPL-2.0-or-later.">
+  <title>Guesthouse: GPU Sharing &amp; GPU-PV for Virtual Machines</title>
+  <meta name="description" content="Run Windows, Ubuntu, Android, and macOS virtual machines with real hardware GPU acceleration (Direct3D 12, Vulkan, CUDA) without VFIO passthrough. Open source, GPL-2.0-or-later.">
   <meta name="theme-color" content="#06060a" media="(prefers-color-scheme: dark)">
   <meta name="theme-color" content="#eff1f5" media="(prefers-color-scheme: light)">
   <meta name="color-scheme" content="dark light">
+  <link rel="canonical" href="https://guesthouse.ruxn.com/">
+  <link rel="icon" href="/favicon.ico" sizes="48x48">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/site.webmanifest">
   <link rel="preload" href="/fonts/space-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <meta property="og:site_name" content="Guesthouse · ruxn labs">
+  <meta property="og:title" content="Guesthouse: GPU Sharing &amp; GPU-PV for Virtual Machines">
+  <meta property="og:description" content="Run Windows, Ubuntu, Android, and macOS VMs with real Direct3D 12, Vulkan, and CUDA GPU acceleration while keeping your host desktop intact. Open source, no VFIO needed.">
+  <meta property="og:url" content="https://guesthouse.ruxn.com/">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://guesthouse.ruxn.com/og-image.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Guesthouse desktop app sharing an NVIDIA GeForce RTX 5090 across host and virtual machines without VFIO passthrough.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Guesthouse: GPU Sharing &amp; GPU-PV for Virtual Machines">
+  <meta name="twitter:description" content="Real hardware GPU acceleration (Direct3D 12, Vulkan, CUDA) inside Windows, Linux, Android, and macOS VMs without VFIO passthrough.">
+  <meta name="twitter:image" content="https://guesthouse.ruxn.com/og-image.jpg">
+  <meta name="twitter:image:alt" content="Guesthouse desktop app sharing an NVIDIA GeForce RTX 5090 across host and virtual machines without VFIO passthrough.">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Guesthouse",
+    "url": "https://guesthouse.ruxn.com/",
+    "downloadUrl": "https://files.ruxn.com/p/guesthouse/",
+    "codeRepository": "https://github.com/ruxnlabs/guesthouse",
+    "applicationCategory": "UtilitiesApplication",
+    "operatingSystem": "Linux, Windows 11, macOS",
+    "softwareVersion": "0.20.1",
+    "license": "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html",
+    "description": "Open-source GPU virtualization (GPU-PV) for running Windows, Ubuntu, Android, and macOS virtual machines with hardware Direct3D 12, Vulkan, and CUDA acceleration without VFIO passthrough.",
+    "screenshot": "https://guesthouse.ruxn.com/shots/windows-app.jpg",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    },
+    "author": {
+      "@type": "Organization",
+      "name": "ruxn labs",
+      "legalName": "RUXN LLC",
+      "url": "https://ruxn.com/"
+    }
+  }
+  </script>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -91,23 +136,26 @@
     </div>
     <div class="frame">
       <figure class="panel p1">
-        <img src="/shots/windows-app.jpg" width="1368" height="874" alt="Guesthouse native Windows GPUI app running a Windows 11 guest on an NVIDIA GeForce RTX 5090.">
+        <picture>
+          <source srcset="/shots/windows-app.avif" type="image/avif">
+          <img src="/shots/windows-app.jpg" width="1368" height="874" fetchpriority="high" alt="Guesthouse native Windows GPUI app running a Windows 11 guest on an NVIDIA GeForce RTX 5090.">
+        </picture>
         <figcaption><strong>Guesthouse native Windows desktop app</strong>Hardware GPU partitioning, system status tiles, and activity log</figcaption>
       </figure>
       <figure class="panel p2">
-        <img src="/shots/mac-windows-screen.jpg" width="1280" height="760" alt="Windows 11 ARM running inside Guesthouse's floating-pill Metal screen viewer on Apple silicon with 2x Retina DPI.">
+        <img src="/shots/mac-windows-screen.jpg" width="1280" height="760" loading="lazy" alt="Windows 11 ARM running inside Guesthouse's floating-pill Metal screen viewer on Apple silicon with 2x Retina DPI.">
         <figcaption><strong>Windows 11 ARM inside Guesthouse on Apple silicon</strong>Floating pill Metal viewer, 2x Retina DPI scaling, and Kosmodrom acceleration on Metal 4</figcaption>
       </figure>
       <figure class="panel p3">
-        <img src="/shots/mac-app-hardware.jpg" width="1160" height="740" alt="Native Guesthouse macOS GPUI app with machine sidebar, top tab bar, and Hardware settings for Windows 11 on ARM.">
+        <img src="/shots/mac-app-hardware.jpg" width="1160" height="740" loading="lazy" alt="Native Guesthouse macOS GPUI app with machine sidebar, top tab bar, and Hardware settings for Windows 11 on ARM.">
         <figcaption><strong>Native macOS GPUI app managing Windows 11 ARM</strong>Per-VM CPU and memory sizing, Kosmodrom graphics, and CoreAudio output</figcaption>
       </figure>
       <figure class="panel p4">
-        <img src="/shots/superposition-running.jpg" width="1600" height="900" alt="Unigine Superposition benchmarking inside a Windows guest at 122 FPS.">
+        <img src="/shots/superposition-running.jpg" width="1600" height="900" loading="lazy" alt="Unigine Superposition benchmarking inside a Windows guest at 122 FPS.">
         <figcaption><strong>Unigine Superposition at 122 FPS inside Windows on Linux</strong>Unmodified NVIDIA driver talking GPU-PV over VMBus</figcaption>
       </figure>
       <figure class="panel p5">
-        <img src="/shots/nvidia-smi-in-ubuntu.jpg" width="1920" height="1080" alt="nvidia-smi reporting an RTX 5090 and passing a CUDA check inside an Ubuntu guest.">
+        <img src="/shots/nvidia-smi-in-ubuntu.jpg" width="1920" height="1080" loading="lazy" alt="nvidia-smi reporting an RTX 5090 and passing a CUDA check inside an Ubuntu guest.">
         <figcaption><strong>CUDA and NVIDIA tooling inside an Ubuntu guest</strong>Forwarded over nvfwd on Linux with RTX 5090 compute access</figcaption>
       </figure>
     </div>

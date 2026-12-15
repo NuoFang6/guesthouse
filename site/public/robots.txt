@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://guesthouse.ruxn.com/sitemap.xml
