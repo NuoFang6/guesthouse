@@ -19,6 +19,7 @@
 //   d3d11tri nv12copy         check both planes of staging and GPU copies
 //   d3d11tri arch             check the process, driver and pixels on ARM64 Windows
 //   d3d11tri visibility       check reused queries against the triangle's pixel count
+//   d3d11tri counter          read back APPEND and COUNTER UAV counts
 //
 // With "quad" after the mode, the triangle's target is then sampled by a
 // second draw: a quad from a vertex buffer, with an input layout, a
@@ -301,6 +302,7 @@ static HRESULT system_device(ID3D11Device **device, D3D_FEATURE_LEVEL *level, ID
 }
 
 #include "probe_arch.h"
+#include "probe_counter.h"
 
 static int arch_driver(ID3D11Device *device)
 {
@@ -810,13 +812,17 @@ int main(int argc, char **argv)
 	const char *out;
 
 	if (argc == 2 && (!strcmp(argv[1], "timestamps") || !strcmp(argv[1], "uploads") || !strcmp(argv[1], "nv12") ||
-			  !strcmp(argv[1], "copies") || !strcmp(argv[1], "nv12copy") || !strcmp(argv[1], "arch"))) {
+			  !strcmp(argv[1], "copies") || !strcmp(argv[1], "nv12copy") || !strcmp(argv[1], "arch") ||
+			  !strcmp(argv[1], "counter"))) {
 		int failed;
 
 		CHECK("D3D11CreateDevice", system_device(&device, &level, &context));
 		if (!strcmp(argv[1], "arch"))
 			failed = run_arch(device, context);
-		else if (!strcmp(argv[1], "copies") || !strcmp(argv[1], "nv12copy"))
+		else if (!strcmp(argv[1], "counter")) {
+			failed = run_counter(device, context);
+			printf("d3d11tri: counter %s\n", failed ? "FAIL" : "PASS");
+		} else if (!strcmp(argv[1], "copies") || !strcmp(argv[1], "nv12copy"))
 			failed = run_copies(device, context, !strcmp(argv[1], "nv12copy"));
 		else if (!strcmp(argv[1], "nv12"))
 			failed = run_nv12(device, context);
@@ -836,7 +842,7 @@ int main(int argc, char **argv)
 	compute = argc == 4 && !strcmp(argv[2], "compute");
 	if (!visibility && ((argc != 3 && !quad && !clearview && !compute) ||
 			    (strcmp(argv[1], "dxmt") && strcmp(argv[1], "system")))) {
-		printf("usage: d3d11tri arch | visibility | timestamps | uploads | nv12 | copies | nv12copy | dxmt|system [quad|clearview|compute] OUT.ppm\n");
+		printf("usage: d3d11tri arch | visibility | timestamps | uploads | nv12 | copies | nv12copy | counter | dxmt|system [quad|clearview|compute] OUT.ppm\n");
 		return 2;
 	}
 	out = visibility ? NULL : argv[argc - 1];

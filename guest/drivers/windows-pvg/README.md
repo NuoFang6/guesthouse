@@ -43,6 +43,18 @@ timer idle, including startup without a request), and `vsync_parked_100ns`
 These counters describe the display timer. Measuring vCPU load also requires
 host thread CPU times.
 
+## Direct3D 11 buffer counters
+
+Games can use `CopyStructureCount` to fill an indirect draw argument with
+the number of elements in an append buffer. The counter belongs to the
+unordered access view, so two views of one buffer can have different counts.
+
+Run `d3d11tri.exe counter` in the guest to check the system driver. The
+test sets two counts, binds the views again with the counts preserved,
+then resets them. It checks all six results at different byte offsets
+and verifies that the words on either side stayed intact. A successful
+run prints `d3d11tri: counter PASS` and exits with code 0.
+
 ## Legacy Direct3D 11 windows
 
 Some Blt swap chains draw a frame but present to a CPU-readable destination
