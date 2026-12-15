@@ -1,21 +1,20 @@
 #!/bin/sh
-# Sets a Proxmox VE host up for Windows guests with Guesthouse's GPU, and says what it has and lacks.
+# Sets up GPU access for Windows VMs and unprivileged containers on Proxmox VE.
 # docs/proxmox.md says what each part is for.
 # Usage: packaging/proxmox/guesthouse-pve.sh check [--report]
-#        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--suite stable|testing] [--no-subscription] [--dry-run]
-#                [--yes]
+#        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--suite stable|testing] [--no-subscription] [--dry-run] [--yes]
 #        packaging/proxmox/guesthouse-pve.sh update --dry-run
 #        packaging/proxmox/guesthouse-pve.sh qemu [--suite stable|testing] [--dry-run] [--yes]
 #        packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID [--user NAME] [--iso PATH] [--driver PATH]
 #                [--card PCI] [--cores N] [--ram GIB] [--disk GIB] [--storage STORAGE] [--network nat|bridge]
 #                [--rdp-port PORT] [--agent-port PORT] [--bridge BRIDGE] [--prepare|--finish]
 #                [--pool-full-ok] [--dry-run] [--yes]
-#
+#        packaging/proxmox/guesthouse-pve.sh lxc --ctid ID --device /dev/dri/renderD128 --gid GID [--dry-run|--confirm|--apply]
 #        packaging/proxmox/guesthouse-pve.sh setup
 #
-# setup asks at the terminal and runs check, host, qemu and vm new for one Windows VM.
-# Run it again after a reboot or an interrupted install to continue with the same VM ID.
+# setup asks before preparing one Windows VM. Run it again after a reboot or interruption to resume.
 # They run as root on the host, as /etc/pve and the users' homes are root's to read.
+# lxc previews sharing a render node with a stopped, unprivileged CT. Use its render group ID.
 # update --dry-run shows APT's local plan and the next start of each GPU VM.
 # check only reads: it changes nothing and opens no device, and of other programs it runs only
 # guesthouse-check, as its user, and QEMU, to list its devices. It says what the host has and lacks, in the
@@ -52,7 +51,7 @@
 # Storage 85 % full needs --pool-full-ok. An unrelated VM ID is refused. It shows the plan and asks as host does.
 #
 # GUESTHOUSE_PVE_ROOT puts a folder in front of every file it reads or writes and of QEMU, so the tests can
-# give it a host of their own. The other programs it runs come from PATH.
+# give it a host of their own. lxc refuses a test root. The other programs it runs come from PATH.
 set -u
 export LC_ALL=C
 
@@ -957,10 +956,11 @@ check() {
 }
 
 main() {
-    [ $# -gt 0 ] || die "name what to do: setup, check, update, host, qemu or vm."
+    [ $# -gt 0 ] || die "name what to do: setup, check, update, host, lxc, qemu or vm."
     command=$1
     shift
     case $command in
+        lxc) exec python3 -IB "$HERE/guesthouse-pve-lxc.py" "$@" ;;
         setup) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-setup.sh" && setup "$@" ;;
         check) check "$@" ;;
         update) exec python3 -IB "$HERE/guesthouse-pve-update.py" "$(sources_of "$PROXMOX_REPO_PATTERN")" "$@" ;;
@@ -971,7 +971,7 @@ main() {
                 . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-qemu.sh" && qemu_command "$@" ;;
         vm) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-vm.sh" && vm "$@" ;;
         -h | --help | help) sed -n '2,/^set -u$/ { /^#/ s/^# \{0,1\}//p }' "$0" | sed "s|packaging/proxmox/guesthouse-pve.sh|$SELF|" ;;
-        *) die "there's no $command. There are setup, check, update, host, qemu and vm." ;;
+        *) die "there's no $command. There are setup, check, update, host, lxc, qemu and vm." ;;
     esac
 }
 

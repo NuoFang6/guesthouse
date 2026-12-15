@@ -65,6 +65,31 @@ The package has the scripts of `packaging/proxmox` in `/usr/share/guesthouse-pve
 
 The one line and the package have run in a Debian 13 container, with Proxmox's own `pve-qemu-kvm`, Proxmox's enterprise repository failing beside it, and a signed repository of their own in place of pkg.ruxn.com: `guesthouse-pve` alone came in, and `apt upgrade` left Proxmox's `pve-qemu-kvm` as it was, both with `pve-no-subscription` on and with the enterprise repository alone. In the second case, `host`'s pin from before, at 100, let `apt upgrade` take the repository's build, and the one line put it right. And on made-up hosts in `tests/proxmox/run.sh`. Not on a Proxmox host yet.
 
+## Sharing a render node with an LXC container
+
+An unprivileged container can use a render node directly through the host's GPU driver.
+This works independently of the QEMU build and Guesthouse's Windows daemon. Use a trusted
+container. Other users of the card share the load and can be affected by a GPU reset.
+
+On a standalone Proxmox VE 9 host without HA, choose the render node under `/dev/dri`.
+Before shutting down the container, run `getent group render` inside it and check that
+the application user belongs to that group. Use the container's numeric GID, which can
+differ from the host's. Install the user-space graphics libraries in the container.
+
+Keep the container stopped while you preview and apply the change. Replace the ID,
+device and group below with the values for your machine.
+
+```sh
+guesthouse-pve lxc --ctid 303 --device /dev/dri/renderD128 --gid 992
+guesthouse-pve lxc --ctid 303 --device /dev/dri/renderD128 --gid 992 --apply
+```
+
+The first command prints a plan. The second adds one free `devN` entry with UID 0 and
+mode 0660. It checks the configuration digest before writing and leaves a matching
+entry alone. Start the container yourself and check the renderer as the application
+user. To undo, stop the container and verify the entry with `pct config 303`. If this
+command added `dev0` and it still maps the same node, run `pct set 303 --delete dev0`.
+
 ## Checking a host
 
 ```

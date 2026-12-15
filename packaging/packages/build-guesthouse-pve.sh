@@ -64,12 +64,16 @@ inside() {
     [ -n "${SOURCE_DATE_EPOCH:-}" ] || die "SOURCE_DATE_EPOCH is the files' time, and isn't set."
     rm -rf "$STAGE"
     mkdir -p "$STAGE$SHARE" "$STAGE/usr/sbin" "$STAGE/usr/share/doc/guesthouse-pve" "$STAGE/DEBIAN"
-    # This builder also runs on older release archives. Their dispatcher has no update command.
-    if grep -Fq guesthouse-pve-update.py "$SRC/packaging/proxmox/guesthouse-pve.sh"; then
-        [ -f "$SRC/packaging/proxmox/guesthouse-pve-update.py" ] || die "the source has no packaging/proxmox/guesthouse-pve-update.py."
-        install -m 0644 "$SRC/packaging/proxmox/guesthouse-pve-update.py" "$STAGE$SHARE/"
-        DEPENDS="$DEPENDS, python3"
-    fi
+    # Older release archives need only the Python helpers their dispatcher calls.
+    python=
+    for name in guesthouse-pve-update.py guesthouse-pve-lxc.py; do
+        if grep -Fq "$name" "$SRC/packaging/proxmox/guesthouse-pve.sh"; then
+            [ -f "$SRC/packaging/proxmox/$name" ] || die "the source has no packaging/proxmox/$name."
+            install -m 0644 "$SRC/packaging/proxmox/$name" "$STAGE$SHARE/"
+            python=', python3'
+        fi
+    done
+    DEPENDS="$DEPENDS$python"
     for script in "$SRC"/packaging/proxmox/*.sh; do
         name=${script##*/}
         case " $LEFT_OUT " in *" $name "*) continue ;; esac
@@ -108,6 +112,9 @@ Description: Guesthouse's GPU for Windows VMs on Proxmox VE
  such a VM, each after a yes. Its hookscript starts Guesthouse's daemon beside
  each VM. Its scripts are the ones of the Guesthouse release of its version.
 EOF
+    if [ -f "$STAGE$SHARE/guesthouse-pve-lxc.py" ]; then
+        echo ' It can also share a render node with an unprivileged container.' >>"$STAGE/DEBIAN/control"
+    fi
     chmod 0644 "$STAGE/DEBIAN/control"
     (cd "$STAGE" && find . -path ./DEBIAN -prune -o -type f -print | LC_ALL=C sort | sed 's|^\./||' | xargs md5sum) \
         >"$STAGE/DEBIAN/md5sums"

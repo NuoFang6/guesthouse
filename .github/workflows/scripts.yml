@@ -29,6 +29,8 @@ jobs:
       # Ubuntu's sh is dash, as Proxmox VE's is.
       - name: Proxmox's check and the one line, on made-up hosts
         run: bash tests/proxmox/run.sh
+      - name: Proxmox render devices for unprivileged containers
+        run: python3 -IB tests/proxmox/lxc.py
       - name: Proxmox's setup, on made-up printed scripts
         run: bash tests/proxmox/setup-vm.sh
       - name: Proxmox's hookscript, against a stand-in QEMU

@@ -50,6 +50,7 @@ printf '%s\n' "$listing" | awk -v when="$when" '$2 != "root/root" || $4 " " $5 !
     fail "files that aren't root's or of the tag's time: $(cat "$WORK/odd")"
 names=$(printf '%s\n' "$listing" | awk '{ print substr($1, 1, 10), $6, $7, $8 }' | sed 's/ *$//' | sort)
 wanted=$(cat <<'EOF'
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-lxc.py
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-update.py
 -rw-r--r-- ./usr/share/doc/guesthouse-pve/copyright
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-host.sh
@@ -75,7 +76,7 @@ EOF
 
 # Each script is the source's, the licence too, and the link leads to guesthouse-pve.sh, which runs through it.
 dpkg-deb -x "$deb" "$WORK/x"
-for script in "$SRC"/packaging/proxmox/*.sh; do
+for script in "$SRC"/packaging/proxmox/*.{sh,py}; do
     name=${script##*/}
     case $name in build-pve-qemu-kvm.sh | private-virgl.sh | setup.sh) continue ;; esac
     cmp -s "$script" "$WORK/x/usr/share/guesthouse-pve/$name" || fail "$name isn't the source's."
@@ -85,6 +86,8 @@ cmp -s "$SRC/LICENSE" "$WORK/x/usr/share/doc/guesthouse-pve/copyright" || fail "
     fail "/usr/sbin/guesthouse-pve leads to $(readlink -f "$WORK/x/usr/sbin/guesthouse-pve")"
 "$WORK/x/usr/sbin/guesthouse-pve" help 2>&1 | grep -q '^Usage: packaging/proxmox/guesthouse-pve.sh check' ||
     fail "guesthouse-pve help, through the link, says: $("$WORK/x/usr/sbin/guesthouse-pve" help 2>&1 | head -n 2)"
+"$WORK/x/usr/sbin/guesthouse-pve" lxc --help >"$WORK/help" && grep -q 'guesthouse-pve lxc' "$WORK/help" ||
+    fail "the packaged lxc command does not show its help."
 dpkg-deb -e "$deb" "$WORK/control"
 (cd "$WORK/x" && md5sum -c --quiet "$WORK/control/md5sums") || fail "md5sums doesn't match the files."
 [ "$(wc -l <"$WORK/control/md5sums")" = "$(grep -c '^-' <<<"$wanted")" ] || fail "md5sums lacks a packaged file."
@@ -118,6 +121,16 @@ cp "$scripts/guesthouse-pve.sh" "$WORK/dispatch"
 sed -i '/guesthouse-pve-setup.sh/d' "$scripts/guesthouse-pve.sh"
 inside "$WORK/previous" "$WORK/older" || fail "it couldn't build an older release: $(cat "$WORK/said")"
 mv "$WORK/assistant" "$scripts/guesthouse-pve-setup.sh"
+mv "$WORK/dispatch" "$scripts/guesthouse-pve.sh"
+
+mv "$scripts/guesthouse-pve-lxc.py" "$WORK/lxc"
+inside "$WORK/no-lxc" "$WORK/incomplete" && fail "it packaged a missing lxc implementation."
+grep -q 'the source has no packaging/proxmox/guesthouse-pve-lxc.py' "$WORK/said" || fail "wrong failure: $(cat "$WORK/said")"
+cp "$scripts/guesthouse-pve.sh" "$WORK/dispatch"
+sed -i '/guesthouse-pve-lxc.py/d' "$scripts/guesthouse-pve.sh"
+inside "$WORK/pre-lxc" "$WORK/older" || fail "it couldn't build a release before lxc: $(cat "$WORK/said")"
+[ -f "$WORK/pre-lxc/usr/share/guesthouse-pve/guesthouse-pve-update.py" ] || fail "the older release lost update."
+mv "$WORK/lxc" "$scripts/guesthouse-pve-lxc.py"
 mv "$WORK/dispatch" "$scripts/guesthouse-pve.sh"
 
 # Outside: a stand-in podman records how it's run. The files' time comes from the source, as git archive has it.
