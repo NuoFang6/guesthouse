@@ -102,6 +102,57 @@ static void unmap_user(PMDL *mdl, PVOID *user, PEPROCESS owner)
 	}
 }
 
+// A context has one linear view in each of the kernel, process and helper.
+// Only the GUEST wire form also needs one linear guest physical range.
+static NTSTATUS ctx_alloc_block(RUXNWDDM_KOSM_CTX *ctx, ULONG total, ULONG minor,
+				struct ruxnwddm_escape_kosm_open *req)
+{
+	NTSTATUS st = ruxnwddm_alloc_pages(&ctx->block, total);
+
+	if (NT_SUCCESS(st)) {
+		ctx->hdr = ctx->block.va;
+		return STATUS_SUCCESS;
+	}
+	if (st == STATUS_INSUFFICIENT_RESOURCES && minor >= 5 && ctx->kosm->pages_enabled) {
+		st = kosm_pages_alloc(total, MmCached, &ctx->block_pages,
+				      &ctx->block_table, &ctx->block_pieces);
+		if (NT_SUCCESS(st)) {
+			ctx->hdr = MmGetSystemAddressForMdlSafe(ctx->block_pages,
+							       NormalPagePriority | MdlMappingNoExecute);
+			if (!ctx->hdr)
+				return STATUS_INSUFFICIENT_RESOURCES;
+			RtlZeroMemory(ctx->hdr, total);
+			return STATUS_SUCCESS;
+		}
+	}
+	// Only allocation failure, before mapping or publishing anything, may
+	// request a smaller layout from winemetal.
+	if (st == STATUS_INSUFFICIENT_RESOURCES)
+		req->block_size = total;
+	return st;
+}
+
+static void ctx_unmap_block(RUXNWDDM_KOSM_CTX *ctx)
+{
+	if (ctx->block_pages)
+		kosm_pages_unmap_user(ctx->block_pages, &ctx->block_va, ctx->process);
+	else
+		unmap_user(&ctx->block_mdl, &ctx->block_va, ctx->process);
+}
+
+// The process mapping can be gone while the kernel still needs the header
+// and the helper still owns the block. Drop those only at the last reference.
+static void ctx_free_block(RUXNWDDM_KOSM_CTX *ctx)
+{
+	if (ctx->block_pages) {
+		if (ctx->hdr)
+			MmUnmapLockedPages(ctx->hdr, ctx->block_pages);
+		kosm_pages_free(&ctx->block_pages, &ctx->block_table, ctx->block_va != NULL);
+	} else {
+		ruxnwddm_free_pages(&ctx->block);
+	}
+}
+
 void kosm_ctx_hold(RUXNWDDM_KOSM_CTX *ctx)
 {
 	InterlockedIncrement(&ctx->refs);
@@ -114,7 +165,7 @@ void kosm_ctx_drop(RUXNWDDM_KOSM_CTX *ctx)
 	if (InterlockedDecrement(&ctx->refs) > 0)
 		return;
 	kosm = ctx->kosm;
-	ruxnwddm_free_pages(&ctx->block);
+	ctx_free_block(ctx);
 	ruxnwddm_lock(&kosm->lock);
 	kosm->used[ctx->index / 32u] &= ~(1u << (ctx->index % 32u));
 	ruxnwddm_unlock(&kosm->lock);
@@ -200,6 +251,7 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 
 	if (kosm_helper_gone(kosm))
 		return STATUS_DEVICE_REMOVED;
+	req->block_size = 0;
 	if (req->flags)
 		return STATUS_INVALID_PARAMETER;
 	if ((req->version >> 16) != KOSM_VERSION_MAJOR)
@@ -242,16 +294,11 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	ring_off = (ULONG)KOSM_ALIGN_UP(values_off + values * sizeof(struct kosm_value_slot), KOSM_HOST_PAGE);
 	total = (ULONG)KOSM_ALIGN_UP(ring_off + ring, KOSM_HOST_PAGE);
 
-	if (!NT_SUCCESS(ruxnwddm_alloc_pages(&ctx->block, total))) {
-		// On this failure alone report the contiguous block we could not get.
-		req->block_size = total;
-		ObDereferenceObject(ctx->process);
-		ExFreePoolWithTag(ctx, POOL_TAG_CTX);
-		return STATUS_INSUFFICIENT_RESOURCES;
-	}
+	st = ctx_alloc_block(ctx, total, minor, req);
+	if (!NT_SUCCESS(st))
+		goto err_free_block;
 	ctx->block_size = total;
 	ctx->events_offset = events_off;
-	ctx->hdr = ctx->block.va;
 	ctx->hdr->ring_offset = ring_off;
 	ctx->hdr->ring_size = ring;
 	ctx->hdr->compl_offset = compl_off;
@@ -289,7 +336,10 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	KeMemoryBarrier();
 	*(volatile ULONG *)&ctx->hdr->magic = KOSM_MAGIC;
 
-	st = map_nonpaged_user(ctx->block.va, total, MmCached, FALSE, &ctx->block_mdl, &ctx->block_va);
+	if (ctx->block_pages)
+		st = kosm_pages_map_user(ctx->block_pages, MmCached, &ctx->block_va);
+	else
+		st = map_nonpaged_user(ctx->block.va, total, MmCached, FALSE, &ctx->block_mdl, &ctx->block_va);
 	if (NT_SUCCESS(st))
 		st = map_nonpaged_user(kosm->dev_pages.va, KOSM_HOST_PAGE, MmCached, TRUE,
 				       &ctx->dev_mdl, &ctx->dev_va);
@@ -305,7 +355,14 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	RtlZeroMemory(&rec, sizeof(rec));
 	rec.hdr = KOSM_HDR(KOSM_OP_K_CTX_OPEN, KOSM_WORDS(rec), idx);
 	rec.version = ctx->hdr->version;
-	rec.gpa = kosm_u64_make((ULONG64)ctx->block.phys.QuadPart);
+	if (ctx->block_pages) {
+		rec.kind = KOSM_REGION_PAGES;
+		rec.gpa = kosm_u64_make((ULONG64)ctx->block_table.phys.QuadPart);
+		rec.pad = ctx->block_pieces;
+	} else {
+		rec.kind = KOSM_REGION_GUEST;
+		rec.gpa = kosm_u64_make((ULONG64)ctx->block.phys.QuadPart);
+	}
 	rec.size = total;
 	rec.pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
 	rec.open_serial = ctx->open_serial;
@@ -320,7 +377,6 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	rec.events_count = events;
 	rec.regions_offset = regions_off;
 	rec.regions_count = KOSM_REGIONS;
-	rec.kind = KOSM_REGION_GUEST;
 	st = kosm_kring_put(kosm, &rec, sizeof(rec));
 	if (!NT_SUCCESS(st)) {
 		KeAcquireSpinLock(&kosm->ctx_lock, &irql);
@@ -328,7 +384,7 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 		KeReleaseSpinLock(&kosm->ctx_lock, irql);
 		unmap_user(&ctx->db_mdl, &ctx->db_va, ctx->process);
 		unmap_user(&ctx->dev_mdl, &ctx->dev_va, ctx->process);
-		unmap_user(&ctx->block_mdl, &ctx->block_va, ctx->process);
+		ctx_unmap_block(ctx);
 		// DPC or stop may have taken a reference before unregistering.
 		kosm_ctx_drop(ctx);
 		return st;
@@ -353,12 +409,12 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 err_unmap:
 	unmap_user(&ctx->db_mdl, &ctx->db_va, ctx->process);
 	unmap_user(&ctx->dev_mdl, &ctx->dev_va, ctx->process);
-	unmap_user(&ctx->block_mdl, &ctx->block_va, ctx->process);
+	ctx_unmap_block(ctx);
 	ruxnwddm_lock(&kosm->lock);
 	kosm->used[idx / 32u] &= ~(1u << (idx % 32u));
 	ruxnwddm_unlock(&kosm->lock);
 err_free_block:
-	ruxnwddm_free_pages(&ctx->block);
+	ctx_free_block(ctx);
 	ObDereferenceObject(ctx->process);
 	ExFreePoolWithTag(ctx, POOL_TAG_CTX);
 	return st;
@@ -686,7 +742,7 @@ static void close_ctx(RUXNWDDM_KOSM_CTX *ctx)
 
 	unmap_user(&ctx->db_mdl, &ctx->db_va, ctx->process);
 	unmap_user(&ctx->dev_mdl, &ctx->dev_va, ctx->process);
-	unmap_user(&ctx->block_mdl, &ctx->block_va, ctx->process);
+	ctx_unmap_block(ctx);
 
 	*(volatile ULONG *)&ctx->hdr->state = KOSM_STATE_CLOSED;
 	*(volatile ULONG *)&kosm->kb->ctx_wait[ctx->index] = KOSM_WAIT_CLOSE;

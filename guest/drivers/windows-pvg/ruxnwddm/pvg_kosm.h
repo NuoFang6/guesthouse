@@ -129,8 +129,13 @@ struct _RUXNWDDM_KOSM_CTX {
 	ULONG bind_event_count;
 	ULONG reaping;
 	PEPROCESS process;
+	// Either a contiguous block with a temporary user MDL, or an owning
+	// MDL shared by both mappings and a kernel-only table for the helper.
 	RUXNWDDM_PAGES block;
 	PMDL block_mdl;
+	PMDL block_pages;
+	RUXNWDDM_PAGES block_table;
+	ULONG block_pieces;
 	PVOID block_va;
 	PMDL dev_mdl;
 	PVOID dev_va;

@@ -38,7 +38,7 @@ static bool wm_open_context(struct ruxnwddm_escape_kosm_open *esc)
 			return true;
 		wm_open_log_line("KOSM_OPEN failed values=%u status=0x%08x header=0x%08x block=%u",
 			         request.values_count, (unsigned)st, esc->header.status, esc->block_size);
-		// Only the miniport's contiguous allocation failure reports a size.
+		// Only failure to allocate the context backing reports a size.
 		// No context has been registered or mapped yet. Try the protocol
 		// default once, keeping the ring and the other tables unchanged.
 		if (request.values_count <= KOSM_VALUES_DEFAULT || (ULONG)st != WM_STATUS_INSUFFICIENT_RESOURCES ||
