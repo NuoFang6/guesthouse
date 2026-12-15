@@ -132,6 +132,15 @@ struct kosm_blend {
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_blend) == 8, "blend");
 
+/* KOSM_FEATURE_LOGIC_OP: common render and mesh pipeline arg bits.
+ * The four-bit D3D logic op applies to all attachments, after conversion
+ * to the target format. Logic and arithmetic blending are exclusive. */
+#define KOSM_PL_WRITE_MASK   (1u << 0)
+#define KOSM_PL_ALPHA_TO_COVERAGE (1u << 3)
+#define KOSM_PL_LOGIC_ENABLE (1u << 4)
+#define KOSM_PL_LOGIC_SHIFT  5u
+#define KOSM_PL_LOGIC_MASK   (15u << KOSM_PL_LOGIC_SHIFT)
+
 /* KOSM_OP_CREATE_RENDER_PIPELINE: the whole render pipeline descriptor. The
  * helper builds it asynchronously; the id is usable at once. */
 struct kosm_create_render_pipeline {
@@ -706,7 +715,8 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_s_resolve_counters) == 40, "s resolve coun
 
 /* KOSM_OP_CREATE_MESH_PIPELINE (0x88): built asynchronously like render pipelines.
  * arg bit 0: use blend[i].pad & 0xf as write_mask; bit 1: object_tg_mult;
- * bit 2: mesh_tg_mult; bit 3: alpha_to_coverage. */
+ * bit 2: mesh_tg_mult; bit 3: alpha_to_coverage.
+ * Bits 4..8 use the common KOSM_PL_LOGIC_* encoding above. */
 struct kosm_create_mesh_pipeline {
    uint32_t hdr;
    uint32_t id;
@@ -717,11 +727,16 @@ struct kosm_create_mesh_pipeline {
    uint8_t raster_samples;
    uint8_t rasterization;     /* 0 off */
    uint8_t max_amplification;
-   uint8_t pad[3];
+   uint8_t logic_depth, logic_stencil; /* split Metal formats, zero without logic */
+   uint8_t pad;
    uint16_t color_format[KOSM_MAX_COLOR];
    struct kosm_blend blend[KOSM_MAX_COLOR];
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_create_mesh_pipeline) == 108, "cmp");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_create_mesh_pipeline, logic_depth) == 25, "cmp logic_depth");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_create_mesh_pipeline, logic_stencil) == 26, "cmp logic_stencil");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_create_mesh_pipeline, pad) == 27, "cmp pad");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_create_mesh_pipeline, color_format) == 28, "cmp color_format");
 
 /* KOSM_OP_S_DRAW_MESH (0x89), arg 0 */
 struct kosm_s_draw_mesh {

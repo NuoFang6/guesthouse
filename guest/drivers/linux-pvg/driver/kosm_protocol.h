@@ -355,6 +355,7 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 /* Variable-geometry acceleration structure builds and inline ray queries. */
 #define KOSM_FEATURE_RAY_QUERY         (1u << 18)
 #define KOSM_FEATURE_MESH_RANGE        (1u << 19)
+#define KOSM_FEATURE_LOGIC_OP          (1u << 23) /* render/mesh arg bits 4..8 */
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
