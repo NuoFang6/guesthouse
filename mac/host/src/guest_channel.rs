@@ -107,7 +107,14 @@ impl Reply<'_> {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "Guest agent response timed out."));
         }
         if self.port.buffer().is_empty() {
-            self.port.get_ref().set_read_timeout(Some(left))?;
+            // On macOS, setsockopt(SO_RCVTIMEO) returns EINVAL once the peer has closed the Unix
+            // socket even while its reply is still buffered to read (and the read will not block).
+            let limit = left.max(Duration::from_micros(1));
+            if let Err(err) = self.port.get_ref().set_read_timeout(Some(limit))
+                && err.kind() != io::ErrorKind::InvalidInput
+            {
+                return Err(err);
+            }
         }
         Ok(())
     }

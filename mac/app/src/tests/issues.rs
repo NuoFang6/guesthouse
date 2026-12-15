@@ -10,7 +10,7 @@ use crate::app::message::AppMsg;
 use crate::shell::native::MockShell;
 
 #[test]
-fn overview_alone_offers_start_and_show_screen_and_the_other_tabs_keep_them_in_the_titlebar() {
+fn the_titlebar_never_duplicates_start_or_show_screen() {
     let tmp = tempfile::tempdir().unwrap();
     write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
     let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
@@ -21,7 +21,7 @@ fn overview_alone_offers_start_and_show_screen_and_the_other_tabs_keep_them_in_t
         app.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Overview)));
         assert!(!app.build_model().titlebar_has_machine_buttons(), "{state} on Overview");
         app.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Storage)));
-        assert!(app.build_model().titlebar_has_machine_buttons(), "{state} on Storage");
+        assert!(!app.build_model().titlebar_has_machine_buttons(), "{state} on Storage");
     }
 }
 
