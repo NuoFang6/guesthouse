@@ -11,12 +11,13 @@
 #include "vdec_proto.h"
 
 struct vdec_conn;
-typedef void (*vdec_frame_cb)(void *ctx, uint32_t w, uint32_t h, uint64_t pts,
-			      const BYTE *nv12, uint32_t nv12_bytes);
+typedef BOOL (*vdec_frame_cb)(void *ctx, uint32_t w, uint32_t h, uint64_t pts,
+			      BYTE *nv12, uint32_t nv12_bytes);
 struct vdec_conn *vdec_open(uint32_t codec, uint32_t width, uint32_t height,
 			    const void *extradata, uint32_t extra_len);
-BOOL vdec_decode(struct vdec_conn *c, const void *au, uint32_t len, uint64_t pts,
+BOOL vdec_decode(struct vdec_conn *c, const void *au, uint32_t len, uint64_t pts, uint64_t dur,
 		 vdec_frame_cb on_frame, void *ctx);
+BOOL vdec_drain(struct vdec_conn *c, vdec_frame_cb on_frame, void *ctx);
 BOOL vdec_flush(struct vdec_conn *c);
 void vdec_close(struct vdec_conn *c);
 
@@ -31,9 +32,22 @@ struct decoded_frame {
 	uint32_t w;
 	uint32_t h;
 	uint64_t pts;
+	LONGLONG duration;
 };
 
+/* Input is taken while fewer than MAX_OUT_QUEUE frames wait. One input, or a drain, can bring up
+ * to 17 frames at once when the Mac side keeps display order (up to 16 held back for reordering,
+ * see mac/vdec), so the queue holds more than that beyond the limit and never drops a frame. */
 #define MAX_OUT_QUEUE 8
+#define OUT_QUEUE_CAP 32
+/* Durations of the inputs whose frames have not come out yet, by sample time. */
+#define MAX_PENDING 64
+
+struct pending_input {
+	BOOL valid;
+	LONGLONG time;
+	LONGLONG duration;
+};
 
 struct ruxn_mft {
 	IMFTransform iface;
@@ -45,9 +59,13 @@ struct ruxn_mft {
 	uint32_t width;
 	uint32_t height;
 	struct vdec_conn *conn;
-	struct decoded_frame queue[MAX_OUT_QUEUE];
+	struct decoded_frame queue[OUT_QUEUE_CAP];
 	uint32_t q_head;
 	uint32_t q_count;
+	struct pending_input pending[MAX_PENDING];
+	uint32_t p_next;
+	/* After MFT_MESSAGE_COMMAND_DRAIN: no input until every frame went out. */
+	BOOL draining;
 };
 
 static inline struct ruxn_mft *mft_of(IMFTransform *p) { return (struct ruxn_mft *)p; }
@@ -57,30 +75,51 @@ static void free_queue(struct ruxn_mft *m)
 	while (m->q_count > 0) {
 		free(m->queue[m->q_head].data);
 		m->queue[m->q_head].data = NULL;
-		m->q_head = (m->q_head + 1) % MAX_OUT_QUEUE;
+		m->q_head = (m->q_head + 1) % OUT_QUEUE_CAP;
 		m->q_count--;
 	}
+	memset(m->pending, 0, sizeof(m->pending));
+	m->p_next = 0;
+	m->draining = FALSE;
 }
 
-static void on_vdec_frame(void *ctx, uint32_t w, uint32_t h, uint64_t pts,
-			  const BYTE *nv12, uint32_t nv12_bytes)
+static void pending_add(struct ruxn_mft *m, LONGLONG time, LONGLONG duration)
+{
+	m->pending[m->p_next] = (struct pending_input){ TRUE, time, duration };
+	m->p_next = (m->p_next + 1) % MAX_PENDING;
+}
+
+/* The duration its input had, 0 if none was given. */
+static LONGLONG pending_take(struct ruxn_mft *m, LONGLONG time)
+{
+	for (uint32_t j = 0; j < MAX_PENDING; j++) {
+		uint32_t i = (m->p_next + j) % MAX_PENDING;
+		if (m->pending[i].valid && m->pending[i].time == time) {
+			LONGLONG d = m->pending[i].duration;
+			m->pending[i].valid = FALSE;
+			return d;
+		}
+	}
+	return 0;
+}
+
+static BOOL on_vdec_frame(void *ctx, uint32_t w, uint32_t h, uint64_t pts,
+			  BYTE *nv12, uint32_t nv12_bytes)
 {
 	struct ruxn_mft *m = (struct ruxn_mft *)ctx;
-	if (m->q_count >= MAX_OUT_QUEUE)
-		return;
-	BYTE *copy = (BYTE *)malloc(nv12_bytes);
-	if (!copy)
-		return;
-	memcpy(copy, nv12, nv12_bytes);
-	uint32_t tail = (m->q_head + m->q_count) % MAX_OUT_QUEUE;
-	m->queue[tail].data = copy;
+	if (m->q_count >= OUT_QUEUE_CAP)
+		return FALSE;
+	uint32_t tail = (m->q_head + m->q_count) % OUT_QUEUE_CAP;
+	m->queue[tail].data = nv12;
 	m->queue[tail].bytes = nv12_bytes;
 	m->queue[tail].w = w;
 	m->queue[tail].h = h;
 	m->queue[tail].pts = pts;
+	m->queue[tail].duration = pending_take(m, (LONGLONG)pts);
 	m->q_count++;
 	m->width = w;
 	m->height = h;
+	return TRUE;
 }
 
 static HRESULT STDMETHODCALLTYPE mft_qi(IMFTransform *This, REFIID riid, void **ppv)
@@ -209,6 +248,7 @@ static HRESULT STDMETHODCALLTYPE mft_set_in(IMFTransform *T, DWORD id, IMFMediaT
 	if (!type) {
 		if (flags & MFT_SET_TYPE_TEST_ONLY) return S_OK;
 		EnterCriticalSection(&m->lock);
+		free_queue(m);
 		if (m->in_type) { IMFMediaType_Release(m->in_type); m->in_type = NULL; }
 		if (m->conn) { vdec_close(m->conn); m->conn = NULL; }
 		LeaveCriticalSection(&m->lock);
@@ -223,21 +263,22 @@ static HRESULT STDMETHODCALLTYPE mft_set_in(IMFTransform *T, DWORD id, IMFMediaT
 	if (IsEqualGUID(&sub, &MFVideoFormat_H264)) codec = VDEC_CODEC_H264;
 	else if (IsEqualGUID(&sub, &MFVideoFormat_HEVC) || IsEqualGUID(&sub, &MFVideoFormat_HEVC_ES)) codec = VDEC_CODEC_HEVC;
 	else return MF_E_INVALIDMEDIATYPE;
-	if (flags & MFT_SET_TYPE_TEST_ONLY)
-		return S_OK;
-
 	UINT32 w = 0, h = 0;
 	UINT64 wh = 0;
 	if (SUCCEEDED(IMFMediaType_GetUINT64(type, &MF_MT_FRAME_SIZE, &wh))) {
 		w = (UINT32)(wh >> 32);
 		h = (UINT32)(wh & 0xffffffffu);
+		if (!w || !h || w > VDEC_MAX_SIDE || h > VDEC_MAX_SIDE) return MF_E_INVALIDMEDIATYPE;
 	}
+	if (flags & MFT_SET_TYPE_TEST_ONLY) return S_OK;
 	EnterCriticalSection(&m->lock);
 	if (m->in_type) IMFMediaType_Release(m->in_type);
+	free_queue(m);
 	m->in_type = type;
 	IMFMediaType_AddRef(type);
 	m->codec = codec;
-	if (w && h) { m->width = w; m->height = h; }
+	m->width = w;
+	m->height = h;
 	if (m->conn) { vdec_close(m->conn); m->conn = NULL; }
 	m->conn = vdec_open(codec, m->width, m->height, NULL, 0);
 	HRESULT hr = m->conn ? S_OK : MF_E_UNEXPECTED;
@@ -296,7 +337,7 @@ static HRESULT STDMETHODCALLTYPE mft_get_in_status(IMFTransform *T, DWORD id, DW
 	struct ruxn_mft *m = mft_of(T);
 	if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
 	if (!flags) return E_POINTER;
-	*flags = (m->q_count < MAX_OUT_QUEUE) ? MFT_INPUT_STATUS_ACCEPT_DATA : 0;
+	*flags = (m->q_count < MAX_OUT_QUEUE && !(m->draining && m->q_count > 0)) ? MFT_INPUT_STATUS_ACCEPT_DATA : 0;
 	return S_OK;
 }
 
@@ -314,14 +355,28 @@ static HRESULT STDMETHODCALLTYPE mft_proc_event(IMFTransform *T, DWORD id, IMFMe
 static HRESULT STDMETHODCALLTYPE mft_proc_msg(IMFTransform *T, MFT_MESSAGE_TYPE msg, ULONG_PTR param)
 {
 	struct ruxn_mft *m = mft_of(T);
+	HRESULT hr = S_OK;
 	(void)param;
 	EnterCriticalSection(&m->lock);
 	if (msg == MFT_MESSAGE_COMMAND_FLUSH) {
 		free_queue(m);
-		if (m->conn) vdec_flush(m->conn);
+		if (m->conn && !vdec_flush(m->conn)) hr = MF_E_UNEXPECTED;
+	} else if (msg == MFT_MESSAGE_COMMAND_DRAIN) {
+		/* End of stream: the frames still held for display order come out now; ProcessOutput
+		 * hands them on and answers MF_E_TRANSFORM_NEED_MORE_INPUT after the last. */
+		if (m->conn && !vdec_drain(m->conn, on_vdec_frame, m))
+			hr = MF_E_UNEXPECTED;
+		m->draining = m->q_count > 0;
+		memset(m->pending, 0, sizeof(m->pending));
+		m->p_next = 0;
+	}
+	if (FAILED(hr)) {
+		free_queue(m);
+		vdec_close(m->conn);
+		m->conn = NULL;
 	}
 	LeaveCriticalSection(&m->lock);
-	return S_OK;
+	return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE mft_proc_input(IMFTransform *T, DWORD id, IMFSample *sample, DWORD flags)
@@ -332,10 +387,11 @@ static HRESULT STDMETHODCALLTYPE mft_proc_input(IMFTransform *T, DWORD id, IMFSa
 	if (!sample) return E_POINTER;
 	if (!m->in_type || !m->out_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
 	EnterCriticalSection(&m->lock);
-	if (m->q_count >= MAX_OUT_QUEUE) {
+	if (m->q_count >= MAX_OUT_QUEUE || (m->draining && m->q_count > 0)) {
 		LeaveCriticalSection(&m->lock);
 		return MF_E_NOTACCEPTING;
 	}
+	m->draining = FALSE;
 	if (!m->conn) {
 		m->conn = vdec_open(m->codec, m->width, m->height, NULL, 0);
 		if (!m->conn) { LeaveCriticalSection(&m->lock); return MF_E_UNEXPECTED; }
@@ -346,11 +402,25 @@ static HRESULT STDMETHODCALLTYPE mft_proc_input(IMFTransform *T, DWORD id, IMFSa
 	BYTE *ptr = NULL; DWORD cur_len = 0;
 	hr = IMFMediaBuffer_Lock(buf, &ptr, NULL, &cur_len);
 	if (SUCCEEDED(hr)) {
-		LONGLONG pts = 0;
-		IMFSample_GetSampleTime(sample, &pts);
-		BOOL ok = vdec_decode(m->conn, ptr, cur_len, (uint64_t)pts, on_vdec_frame, m);
+		LONGLONG pts = 0, dur = 0;
+		if (FAILED(IMFSample_GetSampleTime(sample, &pts))) {
+			IMFMediaBuffer_Unlock(buf);
+			IMFMediaBuffer_Release(buf);
+			LeaveCriticalSection(&m->lock);
+			return MF_E_NO_SAMPLE_TIMESTAMP;
+		}
+		if (FAILED(IMFSample_GetSampleDuration(sample, &dur)) || dur < 0)
+			dur = 0;
+		pending_add(m, pts, dur);
+		/* Its frame may come back now, later, or (display order) after frames of later input. */
+		BOOL ok = vdec_decode(m->conn, ptr, cur_len, (uint64_t)pts, (uint64_t)dur, on_vdec_frame, m);
 		IMFMediaBuffer_Unlock(buf);
-		hr = ok ? S_OK : MF_E_UNEXPECTED;
+		if (!ok) {
+			free_queue(m);
+			vdec_close(m->conn);
+			m->conn = NULL;
+			hr = MF_E_UNEXPECTED;
+		}
 	}
 	IMFMediaBuffer_Release(buf);
 	LeaveCriticalSection(&m->lock);
@@ -364,8 +434,10 @@ static HRESULT STDMETHODCALLTYPE mft_proc_output(IMFTransform *T, DWORD flags, D
 	(void)flags;
 	if (!samples || !status || count < 1) return E_INVALIDARG;
 	*status = 0;
+	samples[0].dwStatus = 0;
 	EnterCriticalSection(&m->lock);
 	if (m->q_count == 0) {
+		m->draining = FALSE;
 		LeaveCriticalSection(&m->lock);
 		return MF_E_TRANSFORM_NEED_MORE_INPUT;
 	}
@@ -384,8 +456,9 @@ static HRESULT STDMETHODCALLTYPE mft_proc_output(IMFTransform *T, DWORD flags, D
 				hr = MF_E_BUFFERTOOSMALL;
 			} else {
 				memcpy(dst, f.data, f.bytes);
-				IMFMediaBuffer_SetCurrentLength(buf, f.bytes);
-				IMFSample_SetSampleTime(samples[0].pSample, (LONGLONG)f.pts);
+				hr = IMFMediaBuffer_SetCurrentLength(buf, f.bytes);
+				if (SUCCEEDED(hr)) hr = IMFSample_SetSampleTime(samples[0].pSample, (LONGLONG)f.pts);
+				if (SUCCEEDED(hr)) hr = IMFSample_SetSampleDuration(samples[0].pSample, f.duration);
 			}
 			IMFMediaBuffer_Unlock(buf);
 		}
@@ -394,8 +467,11 @@ static HRESULT STDMETHODCALLTYPE mft_proc_output(IMFTransform *T, DWORD flags, D
 	if (SUCCEEDED(hr)) {
 		free(f.data);
 		m->queue[m->q_head].data = NULL;
-		m->q_head = (m->q_head + 1) % MAX_OUT_QUEUE;
+		m->q_head = (m->q_head + 1) % OUT_QUEUE_CAP;
 		m->q_count--;
+		/* more frames wait: the caller should take them before it sends input */
+		if (m->q_count > 0)
+			samples[0].dwStatus |= MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
 	}
 	LeaveCriticalSection(&m->lock);
 	return hr;
@@ -466,6 +542,19 @@ HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **ppv)
 
 HRESULT WINAPI DllCanUnloadNow(void) { return g_dll_refs == 0 ? S_OK : S_FALSE; }
 
+// ARM64 and x64 share a registry view and the same ARM64X DLL. The x86 DLL
+// uses its own redirected view. MFTRegister alone does not install a COM server.
+extern IMAGE_DOS_HEADER __ImageBase;
+static const WCHAR server_key[] =
+	L"SOFTWARE\\Classes\\CLSID\\{9D7A2F10-6B22-4C11-8810-5255584E5601}\\InprocServer32";
+
+static HRESULT module_path(WCHAR *path)
+{
+	DWORD n = GetModuleFileNameW((HMODULE)&__ImageBase, path, MAX_PATH);
+	if (!n) return HRESULT_FROM_WIN32(GetLastError());
+	return n < MAX_PATH ? S_OK : HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+}
+
 HRESULT WINAPI DllRegisterServer(void)
 {
 	MFT_REGISTER_TYPE_INFO in[2] = {
@@ -473,8 +562,31 @@ HRESULT WINAPI DllRegisterServer(void)
 		{ MFMediaType_Video, MFVideoFormat_HEVC },
 	};
 	MFT_REGISTER_TYPE_INFO out[1] = { { MFMediaType_Video, MFVideoFormat_NV12 } };
+	WCHAR path[MAX_PATH];
+	HRESULT hr = module_path(path);
+	if (FAILED(hr)) return hr;
+	LSTATUS rc = RegSetKeyValueW(HKEY_LOCAL_MACHINE, server_key, L"ThreadingModel",
+				     REG_SZ, L"Both", sizeof(L"Both"));
+	if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
+	rc = RegSetKeyValueW(HKEY_LOCAL_MACHINE, server_key, NULL,
+			     REG_SZ, path, (lstrlenW(path) + 1) * sizeof(WCHAR));
+	if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
 	return MFTRegister(CLSID_RuxnVdecMft, MFT_CATEGORY_VIDEO_DECODER, L"Guesthouse VideoToolbox MFT",
 			   MFT_ENUM_FLAG_SYNCMFT, 2, in, 1, out, NULL);
 }
 
-HRESULT WINAPI DllUnregisterServer(void) { return MFTUnregister(CLSID_RuxnVdecMft); }
+HRESULT WINAPI DllUnregisterServer(void)
+{
+	WCHAR path[MAX_PATH], current[MAX_PATH];
+	HRESULT hr = module_path(path);
+	if (FAILED(hr)) return hr;
+	DWORD bytes = sizeof(current);
+	LSTATUS rc = RegGetValueW(HKEY_LOCAL_MACHINE, server_key, NULL, RRF_RT_REG_SZ, NULL, current, &bytes);
+	if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) return S_OK;
+	if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
+	if (lstrcmpiW(path, current)) return S_OK; // A newer package owns it.
+	hr = MFTUnregister(CLSID_RuxnVdecMft);
+	if (FAILED(hr)) return hr;
+	rc = RegDeleteKeyW(HKEY_LOCAL_MACHINE, server_key);
+	return HRESULT_FROM_WIN32(rc);
+}

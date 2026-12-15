@@ -10,7 +10,7 @@
 # Usage: payload.sh SIGNED_DIR OUT_DIR
 #   SIGNED_DIR  holds the driver's files as the release build signed them (ruxnwddm-full.inf, its
 #               catalog and every file the INF names), GuesthouseResize.exe (built from
-#               GuesthouseResize.csproj), and optionally guesthouse-kosm-panel.exe, uninstall.exe and ruxnmft*.dll.
+#               GuesthouseResize.csproj), ruxnmft.dll, ruxnmft32.dll and optionally guesthouse-kosm-panel.exe and uninstall.exe.
 #               With ruxn-driver.cer, the PUBLIC certificate, the package is a test-signed one and
 #               setup.ps1 trusts it and turns test signing on; without it the catalog must be
 #               Microsoft's.
@@ -20,7 +20,7 @@
 #                 uninstall.exe             when SIGNED_DIR has one
 #                 driver\                   the INF, the catalog, the INF's files, the certificate
 #                 Kosmodrom\guesthouse-kosm-panel.exe
-#                 media\ruxnmft*.dll        when SIGNED_DIR has them
+#                 media\ruxnmft*.dll        ARM64X and x86
 #                 LICENSE ...               the licences beside the driver's source
 # It prints the version (the first three numbers of the INF's DriverVer) on its last line.
 set -eu
@@ -40,6 +40,9 @@ for file in "$signed"/*; do
 	esac
 done
 
+for media in ruxnmft.dll ruxnmft32.dll; do
+	[ -s "$signed/$media" ] || die "$signed/$media is missing (ruxnmft/build.sh)."
+done
 inf=$signed/ruxnwddm-full.inf
 [ -f "$inf" ] || die "$inf is not there."
 [ -f "$signed/ruxnwddm-full.cat" ] || die "$signed/ruxnwddm-full.cat is not there: the catalog is made and signed before this."
@@ -76,14 +79,9 @@ fi
 if [ -f "$signed/uninstall.exe" ]; then
 	cp "$signed/uninstall.exe" "$out/uninstall.exe"
 fi
-# The video decoder's Media Foundation DLLs (ruxnmft/build.sh), one for each kind of program. They
-# are carried and signed; setup.ps1 does not register them yet.
-for media in ruxnmft.dll ruxnmft-x64.dll ruxnmft32.dll; do
-	if [ -f "$signed/$media" ]; then
-		mkdir -p "$out/media"
-		cp "$signed/$media" "$out/media/$media"
-	fi
-done
+mkdir -p "$out/media"
+cp "$here/media.ps1" "$out/"
+cp "$signed/ruxnmft.dll" "$signed/ruxnmft32.dll" "$out/media/"
 if [ -f "$signed/guesthouse-kosm-panel.exe" ]; then
 	mkdir -p "$out/Kosmodrom"
 	cp "$signed/guesthouse-kosm-panel.exe" "$out/Kosmodrom/guesthouse-kosm-panel.exe"

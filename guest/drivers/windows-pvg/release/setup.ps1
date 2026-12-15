@@ -175,6 +175,8 @@ function Install {
     Say 'Windows has the driver'
 
     try { Start-DisplayResize } catch { Fail 0xe0000004 "The display helper could not be set up: $($_.Exception.Message)" }
+    try { & (Join-Path $app 'media.ps1') install } catch { Fail 0xe0000005 "Video decoder setup failed: $($_.Exception.Message)" }
+    Say 'Media Foundation has the Guesthouse H.264 and HEVC decoder'
     Remove-EarlierCopies
 
     Tell-Host 'guesthouse: driver installed'
@@ -185,6 +187,8 @@ function Install {
 }
 
 function Uninstall {
+    try { & (Join-Path $app 'media.ps1') uninstall } catch { Fail 0xe0000005 "Video decoder removal failed: $($_.Exception.Message)" }
+    Say 'The Guesthouse video decoder is unregistered'
     Remove-DisplayResize
     $restart = $false
     foreach ($name in Get-PublishedInfs) {

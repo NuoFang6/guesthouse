@@ -1,0 +1,41 @@
+Subject: [PATCH] Batch host-to-guest reads on the Windows video decoder port
+
+--- a/chardev/char-socket.c
++++ b/chardev/char-socket.c
+@@ -489,14 +489,20 @@
+ {
+     Chardev *chr = CHARDEV(opaque);
+     SocketChardev *s = SOCKET_CHARDEV(opaque);
+-    QEMU_UNINITIALIZED uint8_t buf[CHR_READ_BUF_LEN];
++    QEMU_UNINITIALIZED uint8_t local[CHR_READ_BUF_LEN];
++    g_autofree uint8_t *bulk = NULL;
++    uint8_t *buf = local;
+     int len, size;
+
+     if ((s->state != TCP_CHARDEV_STATE_CONNECTED) ||
+         s->max_size <= 0) {
+         return TRUE;
+     }
+-    len = sizeof(buf);
++    len = sizeof(local);
++    if (s->max_size > len && !g_strcmp0(chr->label, "vdec")) {
++        len = MIN(s->max_size, 64 * 1024);
++        buf = bulk = g_malloc(len);
++    }
+     if (len > s->max_size) {
+         len = s->max_size;
+     }
+--- a/hw/char/virtio-serial-bus.c
++++ b/hw/char/virtio-serial-bus.c
+@@ -381,6 +381,10 @@
+     if (use_multiport(port->vser) && !port->guest_connected) {
+         return 0;
+     }
+-    virtqueue_get_avail_bytes(vq, &bytes, NULL, 4096, 0);
++    /* Video replies span many receive buffers. Keep the queue capacity
++     * check and a single notification per batch, including short reads. */
++    unsigned limit = !g_strcmp0(port->name, "com.ruxn.guesthouse.vdec")
++                     ? 64 * 1024 : 4096;
++    virtqueue_get_avail_bytes(vq, &bytes, NULL, limit, 0);
+     return bytes;
+ }

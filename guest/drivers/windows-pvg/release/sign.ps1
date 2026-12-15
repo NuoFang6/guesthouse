@@ -23,7 +23,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$signed = 'ruxnwddm.sys', 'ruxnumd.dll', 'ruxnumd32.dll', 'guesthouse-kosm-panel.exe'
+$signed = 'ruxnwddm.sys', 'ruxnumd.dll', 'ruxnumd32.dll', 'ruxnmft.dll', 'ruxnmft32.dll', 'guesthouse-kosm-panel.exe'
+if (Test-Path -LiteralPath (Join-Path $Folder 'GuesthouseResize.exe')) { $signed += 'GuesthouseResize.exe' }
 $catalog = Join-Path $Folder 'ruxnwddm-full.cat'
 
 function Get-Signer {

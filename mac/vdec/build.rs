@@ -26,6 +26,7 @@ fn main() {
     run(Command::new("xcrun").args(["ar", "crs"]).arg(out.join("libvdec.a")).arg(object));
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=vdec");
+    println!("cargo:rustc-link-lib=compression");
     for framework in ["Foundation", "CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

@@ -4,15 +4,36 @@
 // backed by Mac VideoToolbox hardware decoding over com.ruxn.guesthouse.vdec),
 // checks NV12 pixels, then converts NV12 -> BGRA8 on the GPU via Track 7a's
 // ID3D11VideoProcessor::VideoProcessorBlt and checks final RGB quadrant accuracy.
+//
+//   vtprobe.exe [H264_FILE HEVC_FILE]           one picture each, as above
+//   vtprobe.exe --cadence [N]                   N numbered 1080p frames without decoder input (default 60)
+//   vtprobe.exe --play STREAM h264|hevc W H [N]  registered COM, draw presentation frames 0..N-1 in a numbered GDI window
+//   vtprobe.exe --order STREAM h264|hevc W H    a stream of many access units (STREAM.idx: offset, size and
+//                                                presentation time in 1/60 s per line, as tools/mac-cost/vdec-bench
+//                                                writes them) fed one at a time with times and durations, output
+//                                                taken after each, drained at the end: every frame once, in
+//                                                presentation order, with its duration
 
 #include <windows.h>
+#include <dwmapi.h>
+#include <stdint.h>
+#include <initializer_list>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <initguid.h>
 #include <d3d11.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mftransform.h>
+#include <mferror.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 DEFINE_GUID(CLSID_RuxnVdecMft, 0x9d7a2f10, 0x6b22, 0x4c11, 0x88, 0x10, 0x52, 0x55, 0x58, 0x4e, 0x56, 0x01);
 
@@ -170,6 +191,12 @@ static int run_codec(PFN_DLL_GET_CLASS_OBJECT get_co, const char *label, const G
 	MFT_OUTPUT_DATA_BUFFER odb = {}; odb.pSample = out_samp;
 	DWORD status = 0;
 	hr = mft->ProcessOutput(0, 1, &odb, &status);
+	if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+		// the decoder may hold a frame back for display order until the end of the stream
+		mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+		mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+		hr = mft->ProcessOutput(0, 1, &odb, &status);
+	}
 	printf("  ProcessOutput: 0x%08lx\n", (unsigned long)hr);
 	int rc = 1;
 	if (SUCCEEDED(hr)) {
@@ -184,15 +211,533 @@ static int run_codec(PFN_DLL_GET_CLASS_OBJECT get_co, const char *label, const G
 	return rc;
 }
 
+static BYTE clip(int v) { return v < 0 ? 0 : v > 255 ? 255 : (BYTE)v; }
+
+#if defined(__aarch64__)
+// Each chroma term applies to two adjacent pixels. Keep the scalar coefficients
+// at full precision, rounding and clipping only after adding luma.
+static inline uint8x8_t channel(int32x4_t lo, int32x4_t hi, int32x4_t chroma)
+{
+	lo = vaddq_s32(lo, vzip1q_s32(chroma, chroma));
+	hi = vaddq_s32(hi, vzip2q_s32(chroma, chroma));
+	return vqmovn_u16(vcombine_u16(vqrshrun_n_s32(lo, 8), vqrshrun_n_s32(hi, 8)));
+}
+
+static inline int16x8_t centered(const BYTE *src, int offset)
+{
+	return vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src))), vdupq_n_s16(offset));
+}
+
+static void nv12_bgrx(const BYTE *nv, DWORD *pixels, UINT w, UINT h, UINT columns)
+{
+	const BYTE *uv = nv + w * h;
+	for (UINT y = 0; y < h; y += 2, uv += w) {
+		for (UINT x = 0; x < columns; x += 8) {
+			int16x8_t pairs = centered(uv + x, 128);
+			int16x4x2_t c = vuzp_s16(vget_low_s16(pairs), vget_high_s16(pairs));
+			int32x4_t b = vmull_n_s16(c.val[0], 541);
+			int32x4_t g = vmlal_n_s16(vmull_n_s16(c.val[0], -55), c.val[1], -136);
+			int32x4_t r = vmull_n_s16(c.val[1], 459);
+			for (UINT row = y; row < y + 2; ++row) {
+				UINT i = row * w + x;
+				int16x8_t l = centered(nv + i, 16);
+				int32x4_t lo = vmull_n_s16(vget_low_s16(l), 298);
+				int32x4_t hi = vmull_n_s16(vget_high_s16(l), 298);
+				uint8x8x4_t out = {{ channel(lo, hi, b), channel(lo, hi, g),
+						     channel(lo, hi, r), vdup_n_u8(0) }};
+				vst4_u8((BYTE *)(pixels + i), out);
+			}
+		}
+	}
+}
+#endif
+
+static void convert_frame(const BYTE *nv, UINT w, UINT h, DWORD *pixels, UINT width, UINT height)
+{
+	UINT first = 0;
+#if defined(__aarch64__)
+	if (w == width && h == height) {
+		first = w & ~7u;
+		nv12_bgrx(nv, pixels, w, h, first);
+		if (first == w) return;
+	}
+#endif
+	// Scaled windows, non-ARM64 builds and any remaining columns.
+	for (UINT y = 0; y < height; ++y) {
+		UINT row = y * h / height;
+		const BYTE *uv = nv + w * h + (row / 2) * w;
+		for (UINT x = first; x < width; ++x) {
+			UINT col = x * w / width;
+			int l = 298 * (nv[row * w + col] - 16) + 128;
+			int u = uv[col & ~1u] - 128, v = uv[col | 1u] - 128;
+			pixels[y * width + x] = (clip((l + 459 * v) >> 8) << 16) |
+				(clip((l - 55 * u - 136 * v) >> 8) << 8) | clip((l + 541 * u) >> 8);
+		}
+	}
+}
+
+class PlaybackClock {
+	LARGE_INTEGER freq, start;
+public:
+	void start_clock() {
+		QueryPerformanceFrequency(&freq);
+		QueryPerformanceCounter(&start);
+	}
+	double seconds() const {
+		LARGE_INTEGER now;
+		QueryPerformanceCounter(&now);
+		return (double)(now.QuadPart - start.QuadPart) / freq.QuadPart;
+	}
+};
+
+constexpr int MAX_AU = 32768;
+
+// A GDI window works even if no default D3D video adapter is present. The marker
+// belongs to the same bitmap as the frame. Count it independently on the Mac.
+class Playback : public PlaybackClock {
+	HWND window = NULL;
+	HDC dc = NULL;
+	DWORD *pixels = NULL;
+	int width, height;
+	HANDLE timer = NULL;
+	bool synchronized = false;
+	double min_spacing = 0;
+	struct Stamp { double target, ready, drawn; };
+	std::vector<Stamp> trace;
+	double pts_origin = 0, first_gdi = 0, last_gdi = 0, min_gap = 0, max_gap = 0;
+
+	static void pump_messages() {
+		MSG msg;
+		while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
+			TranslateMessage(&msg);
+			DispatchMessage(&msg);
+		}
+	}
+
+	bool blit() {
+		BITMAPINFO info = {};
+		info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+		info.bmiHeader.biWidth = width;
+		info.bmiHeader.biHeight = -height;
+		info.bmiHeader.biPlanes = 1;
+		info.bmiHeader.biBitCount = 32;
+		return SetDIBitsToDevice(dc, 0, 0, width, height, 0, 0, 0, height, pixels, &info, DIB_RGB_COLORS) == height
+			&& GdiFlush();
+	}
+
+	void wait_until(double target) {
+		// Sleep through most of the gap, then use QPC for the final fraction
+		// of a millisecond. Keep the original PTS origin through a stall.
+		const double spin = 0.0003;
+		for (;;) {
+			double left = target - seconds();
+			if (left <= 0) return;
+			if (timer && left > spin) {
+				LARGE_INTEGER due;
+				due.QuadPart = -1 - (LONGLONG)((left - spin) * 10000000);
+				if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE) &&
+				    WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0) continue;
+			}
+			if (left >= 0.002) Sleep((DWORD)(left * 1000) - 1);
+			else YieldProcessor();
+		}
+	}
+public:
+	int submitted = 0, by_deadline = 0;
+	explicit Playback(const PlaybackClock &clock) : PlaybackClock(clock) {}
+	bool open(UINT w, UINT h) {
+		SetProcessDPIAware();
+		width = GetSystemMetrics(SM_CXSCREEN); if (width > (int)w) width = (int)w;
+		height = GetSystemMetrics(SM_CYSCREEN); if (height > (int)h) height = (int)h;
+		if (width < 256 || height < 128) return false;
+		window = CreateWindowExW(WS_EX_TOPMOST, L"STATIC", L"Guesthouse VideoToolbox", WS_POPUP | WS_VISIBLE,
+					 0, 0, width, height, NULL, NULL, GetModuleHandle(NULL), NULL);
+		if (!window) return false;
+		UpdateWindow(window);
+		dc = GetDC(window);
+		pixels = (DWORD *)malloc((size_t)width * height * 4);
+		timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+					       TIMER_MODIFY_STATE | SYNCHRONIZE);
+		if (!dc || !pixels) return false;
+		const int hz = GetDeviceCaps(dc, VREFRESH);
+		printf("desktop output %dx%d refresh_hz=%d\n", width, height, hz);
+		char stats[2];
+		if (GetEnvironmentVariableA("GUESTHOUSE_VDEC_STATS", stats, sizeof(stats)) == 1 && stats[0] == '1')
+			trace.reserve(MAX_AU);
+		// Prime the actual blit path while the decoder fills the ring. Drain
+		// deferred window setup before the first timestamp, including on fast
+		// desktops where subsequent presentation uses the PTS clock alone.
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+		memset(pixels, 0, (size_t)width * height * 4);
+		bool composed = true;
+		int warmup = hz > 60 ? (hz + 14) / 15 : 3;
+		for (int i = 0; i < warmup && composed; ++i) {
+			pump_messages();
+			if (!blit()) return false;
+			composed = SUCCEEDED(DwmFlush());
+		}
+		synchronized = composed && hz == 60;
+		if (composed && hz >= 90) min_spacing = 0.75 / 60;
+		return true;
+	}
+	void prepare(const BYTE *nv, UINT w, UINT h, unsigned id) {
+		pump_messages();
+		convert_frame(nv, w, h, pixels, width, height);
+		// Keep the original clip and low byte on top. A second signature
+		// carries the high byte so long runs have unique desktop markers.
+		for (int y = 0; y < 48; ++y) {
+			unsigned stamp = y < 24 ? 0xa000 | (id & 0xfff) : 0x5a00 | (id >> 16);
+			for (int x = 0; x < 256; ++x)
+				pixels[y * width + x] = (stamp >> (x / 16)) & 1 ? 0xffffff : 0;
+		}
+	}
+	bool show(LONGLONG pts, double deadline) {
+		// Anchor PTS at the first prepared bitmap. The deadline clock still
+		// includes decoder startup and conversion of that bitmap.
+		double timestamp = pts / 10000000.0;
+		double ready = seconds();
+		if (!submitted) {
+			if (synchronized && FAILED(DwmFlush())) synchronized = false;
+			pts_origin = seconds() - timestamp;
+		} else if (!synchronized || timestamp + pts_origin > seconds() + 0.024) {
+			// Do not overwrite a late bitmap immediately with the next one.
+			// Recover at most a quarter of a frame per tick on a fast screen.
+			double target = pts_origin + timestamp;
+			if (min_spacing && target < last_gdi + min_spacing) target = last_gdi + min_spacing;
+			wait_until(target);
+		}
+		if (!blit()) return false;
+		if (synchronized && FAILED(DwmFlush())) synchronized = false;
+		double now = seconds();
+		// A slow first blit must not shift every later PTS on a fast screen.
+		if (trace.size() < trace.capacity()) trace.push_back({pts_origin + timestamp, ready, now});
+		if (!submitted) {
+			first_gdi = now;
+			if (synchronized) pts_origin = now - timestamp;
+		} else {
+			double gap = now - last_gdi;
+			if (submitted == 1 || gap < min_gap) min_gap = gap;
+			if (gap > max_gap) max_gap = gap;
+		}
+		last_gdi = now;
+		submitted++;
+		if (now <= deadline) by_deadline++;
+		return true;
+	}
+	void report(double elapsed) const {
+		if (!submitted) return;
+		double span = last_gdi - first_gdi;
+		printf("  dwm_sync=%d first_gdi_seconds=%.6f seconds_from_first_gdi=%.6f gdi_span_seconds=%.6f gdi_intervals=%d",
+		       synchronized, first_gdi, elapsed - first_gdi, span, submitted - 1);
+		if (submitted > 1)
+			printf(" gdi_interval_ms_min=%.3f gdi_interval_ms_avg=%.3f gdi_interval_ms_max=%.3f",
+			       min_gap * 1000, span * 1000 / (submitted - 1), max_gap * 1000);
+		printf("\n");
+		// Emit after the last frame to keep log writes off the presentation path.
+		for (size_t i = 0; i < trace.size(); ++i)
+			printf("GDI %zu %.6f %.6f %.6f\n", i + 1, trace[i].target, trace[i].ready, trace[i].drawn);
+	}
+	~Playback() {
+		if (timer) CloseHandle(timer);
+		if (dc) ReleaseDC(window, dc);
+		if (window) DestroyWindow(window);
+		free(pixels);
+	}
+};
+
+// Keep a small, bounded NV12 queue so B-frame bursts do not dictate the
+// presentation cadence. The display thread owns its window and its GDI DC.
+class Presenter {
+	struct Frame {
+		std::vector<BYTE> bytes;
+		unsigned id;
+		LONGLONG pts;
+	};
+	Frame ring[6];
+	unsigned capacity = 6;
+	std::mutex mutex;
+	std::condition_variable changed;
+	std::thread thread;
+	unsigned head = 0, count = 0;
+	bool done = false, failed = false;
+public:
+	PlaybackClock clock;
+	int submitted = 0, by_deadline = 0;
+	void start(UINT w, UINT h, double deadline) {
+		// Limit the additional storage on large surfaces.
+		if ((uint64_t)w * h > 1920u * 1080u) capacity = 2;
+		clock.start_clock();
+		thread = std::thread([this, w, h, deadline]() {
+			Playback view(clock);
+			bool ok = view.open(w, h);
+			std::unique_lock<std::mutex> lock(mutex);
+			while (ok) {
+				changed.wait(lock, [&]{ return done || count >= (view.submitted ? 1u : capacity); });
+				if (!count) break;
+				Frame &f = ring[head];
+				lock.unlock();
+				view.prepare(f.bytes.data(), w, h, f.id);
+				ok = view.show(f.pts, deadline);
+				lock.lock();
+				head = (head + 1) % capacity;
+				count--;
+				changed.notify_one();
+			}
+			failed = !ok;
+			submitted = view.submitted;
+			by_deadline = view.by_deadline;
+			changed.notify_one();
+			lock.unlock();
+			view.report(view.seconds());
+			if (submitted) Sleep(100);
+		});
+	}
+	bool push(const BYTE *data, size_t bytes, unsigned id, LONGLONG pts) {
+		std::unique_lock<std::mutex> lock(mutex);
+		changed.wait(lock, [&]{ return failed || count < capacity; });
+		if (failed) return false;
+		// There is only one producer. Until count advances the consumer
+		// cannot reach this slot, even if it drains every preceding frame.
+		Frame &f = ring[(head + count) % capacity];
+		lock.unlock();
+		f.bytes.assign(data, data + bytes);
+		f.id = id;
+		f.pts = pts;
+		lock.lock();
+		if (failed) return false;
+		count++;
+		changed.notify_one();
+		return true;
+	}
+	bool finish() {
+		if (thread.joinable()) {
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				done = true;
+				changed.notify_one();
+			}
+			thread.join();
+		}
+		return !failed;
+	}
+	~Presenter() { finish(); }
+};
+
+static int cadence(int frames)
+{
+	std::vector<BYTE> nv(1920 * 1080 * 3 / 2, 128);
+	Presenter screen;
+	screen.start(1920, 1080, frames / 60.0);
+	for (int k = 0; k < frames; ++k) {
+		memset(nv.data(), 32 + (k % 60) * 3, 1920 * 1080);
+		if (!screen.push(nv.data(), nv.size(), 0x300 + k + 1, k * 10000000LL / 60)) return 1;
+	}
+	return !screen.finish() || screen.submitted != frames;
+}
+
+static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const char *codec, UINT W, UINT H, bool display, int limit = 0)
+{
+	printf("=== order %s (%s %ux%u) ===\n", path, codec, W, H);
+	const GUID *subtype = !strcmp(codec, "hevc") ? &MFVideoFormat_HEVC : &MFVideoFormat_H264;
+	DWORD bs_len = 0;
+	BYTE *bs = read_file(path, &bs_len);
+	char idx_path[MAX_PATH];
+	snprintf(idx_path, sizeof(idx_path), "%s.idx", path);
+	FILE *idx = fopen(idx_path, "r");
+	if (!bs || !idx) { printf("  cannot read %s or %s\n", path, idx_path); return 1; }
+	static unsigned long off[MAX_AU], len[MAX_AU], pts[MAX_AU];
+	static int seen[MAX_AU];
+	int n = 0, needed = limit;
+	// B-frames in the requested interval can depend on a later presentation time.
+	// Keep the reference input but do not count it towards the display deadline.
+	bool indexed[MAX_AU] = {};
+	DWORD largest = 0;
+	while (n < MAX_AU && fscanf(idx, "%lu %lu %lu", &off[n], &len[n], &pts[n]) == 3) {
+		if (off[n] > bs_len || len[n] > bs_len - off[n] || pts[n] >= MAX_AU) { printf("  bad index line %d\n", n); return 1; }
+		if (len[n] > largest) largest = len[n];
+		if (indexed[pts[n]]) { printf("  duplicate presentation index\n"); return 1; }
+		indexed[pts[n]] = true;
+		if (limit && pts[n] < (unsigned)limit) needed--;
+		n++;
+		if (limit && !needed) break;
+	}
+	fclose(idx);
+	if (needed) { printf("  incomplete presentation interval\n"); return 1; }
+
+	if (!n || !W || !H || (W | H) & 1 || W > 8192 || H > 8192) return 1;
+	Presenter playback;
+	IClassFactory *cf = NULL; IMFTransform *mft = NULL;
+	HRESULT hr = get_co ? get_co(CLSID_RuxnVdecMft, IID_IClassFactory, (void **)&cf) :
+		CoGetClassObject(CLSID_RuxnVdecMft, CLSCTX_INPROC_SERVER, NULL, IID_PPV_ARGS(&cf));
+	if (FAILED(hr) || !cf) { printf("  DllGetClassObject failed: 0x%08lx\n", (unsigned long)hr); return 1; }
+	hr = cf->CreateInstance(NULL, __uuidof(IMFTransform), (void **)&mft);
+	cf->Release();
+	if (FAILED(hr) || !mft) { printf("  CreateInstance failed: 0x%08lx\n", (unsigned long)hr); return 1; }
+	for (int i = 0; i < 2; i++) {
+		IMFMediaType *mt = NULL;
+		MFCreateMediaType(&mt);
+		mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+		mt->SetGUID(MF_MT_SUBTYPE, i ? MFVideoFormat_NV12 : *subtype);
+		MFSetAttributeSize(mt, MF_MT_FRAME_SIZE, W, H);
+		hr = i ? mft->SetOutputType(0, mt, 0) : mft->SetInputType(0, mt, 0);
+		mt->Release();
+		if (FAILED(hr)) { printf("  Set%sType failed: 0x%08lx\n", i ? "Output" : "Input", (unsigned long)hr); mft->Release(); return 1; }
+	}
+	const LONGLONG step = 10000000LL / 60;
+	const DWORD out_bytes = W * H + W * ((H + 1) / 2);
+	IMFSample *in_samp = NULL, *out_samp = NULL;
+	IMFMediaBuffer *in_buf = NULL, *out_buf = NULL;
+	MFCreateSample(&in_samp); MFCreateMemoryBuffer(largest, &in_buf); in_samp->AddBuffer(in_buf);
+	MFCreateSample(&out_samp); MFCreateMemoryBuffer(out_bytes, &out_buf); out_samp->AddBuffer(out_buf);
+
+
+	int ready = 0;
+	double deadline = (limit ? limit : n) / 60.0;
+	if (display) playback.start(W, H, deadline);
+	else playback.clock.start_clock();
+	int got = 0, backwards = 0, doubled = 0, foreign = 0, bad_duration = 0, bad_size = 0, lag_max = 0, sent = 0;
+	LONGLONG prev = -1;
+	HRESULT err = S_OK;
+	auto pull = [&]() {
+		for (;;) {
+			MFT_OUTPUT_DATA_BUFFER odb = {}; odb.pSample = out_samp;
+			DWORD status = 0;
+			HRESULT h = mft->ProcessOutput(0, 1, &odb, &status);
+			if (h == MF_E_TRANSFORM_NEED_MORE_INPUT) return;
+			if (FAILED(h)) { err = h; return; }
+			LONGLONG t = 0, d = 0;
+			DWORD used = 0;
+			if (FAILED(out_samp->GetSampleTime(&t))) { err = MF_E_NO_SAMPLE_TIMESTAMP; return; }
+			if (FAILED(out_samp->GetSampleDuration(&d))) d = 0;
+			out_buf->GetCurrentLength(&used);
+			if (used != out_bytes) bad_size++;
+			int k = -1;
+			if (t >= 0 && t < MAX_AU * 10000000LL / 60)
+				k = (int)((t * 60 + 5000000) / 10000000);
+			if (t < prev) backwards++;
+			prev = t;
+			bool known = k >= 0 && k < MAX_AU && indexed[k];
+			if (!known) foreign++;
+			else if (seen[k]++) doubled++;
+			if (d < step - 1 || d > step + 1) bad_duration++;
+			if (known && sent - k > lag_max) lag_max = sent - k;
+			got++;
+			if (!known || (limit && k >= limit) || used != out_bytes) continue;
+			if (playback.clock.seconds() <= deadline) ready++;
+			if (display) {
+				BYTE *nv = NULL;
+				if (FAILED(out_buf->Lock(&nv, NULL, NULL))) { err = E_FAIL; return; }
+				unsigned base = (H > 1080 ? 512 : 0) + (!strcmp(codec, "hevc") ? 256 : 0);
+				unsigned ordinal = limit ? (unsigned)k + 1 : (unsigned)got;
+				unsigned mark = base | (ordinal & 255) | ((ordinal >> 8) << 16);
+				bool ok = playback.push(nv, used, mark, t);
+				out_buf->Unlock();
+				if (!ok) { err = E_FAIL; return; }
+			}
+		}
+	};
+	for (int i = 0; i < n && err == S_OK; i++) {
+		BYTE *p = NULL;
+		in_buf->Lock(&p, NULL, NULL);
+		memcpy(p, bs + off[i], len[i]);
+		in_buf->Unlock();
+		in_buf->SetCurrentLength(len[i]);
+		in_samp->SetSampleTime((LONGLONG)pts[i] * 10000000LL / 60);
+		in_samp->SetSampleDuration(step);
+		hr = mft->ProcessInput(0, in_samp, 0);
+		if (hr == MF_E_NOTACCEPTING) {
+			pull();
+			if (FAILED(err)) break;
+			hr = mft->ProcessInput(0, in_samp, 0);
+		}
+		if (FAILED(hr)) { printf("  ProcessInput %d failed: 0x%08lx\n", i, (unsigned long)hr); err = hr; break; }
+		sent++;
+		pull();
+	}
+	int before_drain = got;
+	if (err == S_OK) {
+		mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+		hr = mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+		if (FAILED(hr)) err = hr;
+		else pull();
+	}
+	double elapsed = playback.clock.seconds();
+	if (!playback.finish()) err = E_FAIL;
+	printf("  decoder_seconds=%.5f decoded=%d ready_by_deadline=%d gdi_submitted=%d gdi_by_deadline=%d\n",
+	       elapsed, got, ready, playback.submitted, playback.by_deadline);
+
+	int missing = 0;
+	for (int i = 0; i < n; i++)
+		if (!seen[pts[i]]) missing++;
+	in_buf->Release(); in_samp->Release(); out_buf->Release(); out_samp->Release(); mft->Release(); free(bs);
+	bool pass = err == S_OK && got == n && !backwards && !missing && !doubled && !foreign && !bad_duration && !bad_size;
+	if (display && playback.submitted != (limit ? limit : n)) pass = false;
+	printf("  frames %d/%d, after drain %d, backwards %d, missing %d, doubled %d, foreign %d, wrong duration %d, "
+	       "wrong size %d, lag max %d access units, error 0x%08lx\n",
+	       got, n, got - before_drain, backwards, missing, doubled, foreign, bad_duration, bad_size, lag_max,
+	       (unsigned long)err);
+	printf("  order: %s\n", pass ? "PASS" : "FAIL");
+	return pass ? 0 : 1;
+}
+
+// Require both codec registrations and a creatable COM server in this process.
+static int registered(bool expected)
+{
+	for (const GUID *sub : { &MFVideoFormat_H264, &MFVideoFormat_HEVC }) {
+		MFT_REGISTER_TYPE_INFO in = { MFMediaType_Video, *sub }, out = { MFMediaType_Video, MFVideoFormat_NV12 };
+		CLSID *ids = NULL;
+		UINT32 n = 0;
+		HRESULT hr = MFTEnum(MFT_CATEGORY_VIDEO_DECODER, 0, &in, &out, NULL, &ids, &n);
+		bool found = false;
+		if (SUCCEEDED(hr)) for (UINT32 i = 0; i < n; ++i)
+			if (IsEqualGUID(ids[i], CLSID_RuxnVdecMft)) found = true;
+		CoTaskMemFree(ids);
+		printf("codec=%08lx enumerated=%d hr=%08lx\n", sub->Data1, found, (unsigned long)hr);
+		if (FAILED(hr) || found != expected) return 1;
+	}
+	IMFTransform *mft = NULL;
+	HRESULT hr = CoCreateInstance(CLSID_RuxnVdecMft, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft));
+	printf("CoCreateInstance=%08lx\n", (unsigned long)hr);
+	if (mft) mft->Release();
+	return expected ? FAILED(hr) : hr != REGDB_E_CLASSNOTREG;
+}
+
+int synthetic();
+
 int main(int argc, char **argv)
 {
-	const char *h264 = argc > 1 ? argv[1] : "C:\\m1\\test_h264.h264";
+	const char *h264 = argc > 1 && strcmp(argv[1], "--order") ? argv[1] : "C:\\m1\\test_h264.h264";
 	const char *hevc = argc > 2 ? argv[2] : "C:\\m1\\test_hevc.hevc";
-	MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-	HMODULE dll = LoadLibraryW(L"C:\\m1\\ruxnmft.dll");
-	if (!dll) dll = LoadLibraryW(L"ruxnmft.dll");
+	setvbuf(stdout, NULL, _IONBF, 0);
+	if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--cadence")) {
+		int frames = argc == 3 ? atoi(argv[2]) : 60;
+		return frames > 0 && frames <= 255 ? cadence(frames) : 1;
+	}
+	if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) return 1;
+	if (argc == 2 && (!strcmp(argv[1], "--synthetic") || !strcmp(argv[1], "--registered") || !strcmp(argv[1], "--unregistered"))) {
+		if (FAILED(CoInitializeEx(NULL, COINIT_MULTITHREADED))) return 1;
+		int rc = !strcmp(argv[1], "--synthetic") ? synthetic() : registered(!strcmp(argv[1], "--registered"));
+		MFShutdown();
+		CoUninitialize();
+		return rc;
+	}
+	if ((argc == 6 || argc == 7) && !strcmp(argv[1], "--play")) {
+		int limit = argc == 7 ? atoi(argv[6]) : 0;
+		if (argc == 7 && (limit < 1 || limit > MAX_AU)) return 1;
+		if (FAILED(CoInitializeEx(NULL, COINIT_MULTITHREADED))) return 1;
+		int rc = run_order(NULL, argv[2], argv[3], (UINT)atoi(argv[4]), (UINT)atoi(argv[5]), true, limit);
+		MFShutdown();
+		CoUninitialize();
+		return rc;
+	}
+	HMODULE dll = LoadLibraryExW(L"ruxnmft.dll", NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 	PFN_DLL_GET_CLASS_OBJECT get_co = dll ? (PFN_DLL_GET_CLASS_OBJECT)(void *)GetProcAddress(dll, "DllGetClassObject") : NULL;
 	if (!get_co) { printf("FAIL: cannot load ruxnmft.dll\n"); return 1; }
+	if (argc == 6 && (!strcmp(argv[1], "--order") || !strcmp(argv[1], "--local-play"))) {
+		int rc = run_order(get_co, argv[2], argv[3], (UINT)atoi(argv[4]), (UINT)atoi(argv[5]), !strcmp(argv[1], "--local-play"));
+		MFShutdown();
+		return rc;
+	}
 	int fail = 0;
 	fail |= run_codec(get_co, "H264", &MFVideoFormat_H264, h264);
 	fail |= run_codec(get_co, "HEVC", &MFVideoFormat_HEVC, hevc);

@@ -18,6 +18,7 @@ The Mac host runs its machines in QEMU on Hypervisor.framework, with the guest's
 | `0018` | Guesthouse | Preserves high-speed xHCI ASAP isochronous transfer cadence across host poll delays of up to 2 ms. |
 | `0019` | Guesthouse | Exposes per-backend playback volume and mute over QMP and applies them after the guest codec gain. |
 | `0020` | s3k000 | `mtu=` on `-netdev user` sets libslirp’s transmit and receive MTU together. A Linux machine with `"large_mtu": true` gets the same MTU on its VirtIO network card. |
+| `0026` | Guesthouse | Batches socket reads for the Windows VideoToolbox port up to 64 KiB when the guest has posted enough receive buffers. The other serial channels keep their original limits. |
 
 Each of the list's patches is as its author sent it, with his name, date, message and sign-off, and none of them is in QEMU yet. Patches 5 to 10 of the series are about QEMU's `apple-gfx` and its machine for macOS guests, which the Mac host doesn't use, so they aren't here. Nor is `apple-gfx` built: the Mac host has no device of Apple's ParavirtualizedGraphics framework. `0005`, `0009` and `0010` were for it and are gone; the numbers of the others stay.
 

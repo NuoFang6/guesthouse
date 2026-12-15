@@ -106,3 +106,55 @@ fn the_program_is_confined_before_it_connects_unless_explicitly_disabled() {
         assert_eq!(said.matches("without a sandbox").count(), usize::from(off), "{said}");
     }
 }
+
+#[test]
+fn the_guest_and_host_share_the_wire_format() {
+    assert_eq!(
+        include_str!("../vdec_proto.h"),
+        include_str!("../../../guest/drivers/windows-pvg/ruxnmft/vdec_proto.h")
+    );
+}
+
+#[test]
+fn display_order_and_compression_are_negotiated_per_session() {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let path = env::temp_dir().join(format!("vdec-open-{}.sock", std::process::id()));
+    let listener = UnixListener::bind(&path).unwrap();
+    let mut child =
+        Command::new(env!("CARGO_BIN_EXE_guesthouse-vdec")).arg("--socket").arg(&path).spawn().unwrap();
+    let mut poll = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: listener owns the descriptor for the whole call.
+    let ready = unsafe { libc::poll(&raw mut poll, 1, 5000) };
+    fs::remove_file(path).unwrap();
+    assert_eq!(ready, 1);
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut request = |command: u32, session: u32, extra: u32, expected: u32| {
+        let message = [0x43454456, command, session, 0, 0, 0, 0, 0, extra];
+        stream.write_all(&message.map(u32::to_le_bytes).concat()).unwrap();
+        let mut reply = [0u8; 36];
+        stream.read_exact(&mut reply).unwrap();
+        let word = |n: usize| u32::from_le_bytes(reply[4 * n..4 * n + 4].try_into().unwrap());
+        assert_eq!((word(0), word(1), word(3)), (0x43454456, expected, 0));
+        (word(2), word(8))
+    };
+    let (legacy, old) = request(1, 0, 1, 0x81);
+    let (ordered, features) = request(1, 0x80000003, 2, 0x81);
+    assert_eq!((old, features), (0, 3));
+    assert_ne!(legacy, ordered);
+    assert_eq!(request(5, ordered, 0, 0x83).0, ordered);
+    assert_eq!(request(3, ordered, 0, 0x83).0, ordered);
+    assert_eq!(request(4, ordered, 0, 0x83).0, ordered);
+    assert_eq!(request(4, legacy, 0, 0x83).0, legacy);
+    // An unsupported command ends in ERR. Close the session after the reply
+    // and repeat beyond the host's 16 slots to check that they are reusable.
+    for _ in 0..20 {
+        let (id, _) = request(1, 0, 1, 0x81);
+        assert_eq!(request(u32::MAX, id, 0, 0x84).0, id);
+        assert_eq!(request(4, id, 0, 0x83).0, id);
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+}

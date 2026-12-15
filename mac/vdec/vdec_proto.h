@@ -16,12 +16,42 @@ enum vdec_cmd {
 	VDEC_CMD_DECODE = 2,
 	VDEC_CMD_FLUSH = 3,
 	VDEC_CMD_CLOSE = 4,
+	/* Only after VDEC_FEAT_DISPLAY_ORDER was granted: every frame still held for reordering,
+	 * as FRAME* then DONE (end of stream, or before a seek that keeps them). An older vdec
+	 * does not answer it, so a guest sends it only when the feature bit came back. */
+	VDEC_CMD_DRAIN = 5,
 
 	VDEC_RSP_OK = 0x81,
 	VDEC_RSP_FRAME = 0x82,
 	VDEC_RSP_DONE = 0x83,
 	VDEC_RSP_ERR = 0x84,
+	VDEC_RSP_LZ4 = 0x85,
 };
+
+/*
+ * OPEN: session_id carries the guest's VDEC_OPEN_* flags (0 from older guests, and ignored by an
+ * older vdec); the OK reply's extra carries the VDEC_FEAT_* it granted (0 from an older vdec).
+ *
+ * VDEC_OPEN_DISPLAY_ORDER: frames come back in presentation order. A DECODE then answers with
+ * zero or more FRAMEs before its DONE (a frame waits until no frame decoded later can come
+ * before it), DRAIN returns the rest, FLUSH drops them. Without it a DECODE answers with the
+ * frames of that access unit, in decode order, as before.
+ *
+ * DECODE: pts is the access unit's presentation time, extra its duration in the same unit (0 if
+ * unknown; read only with display order, where a frame that starts where the last one ended
+ * need not wait).
+ */
+#define VDEC_OPEN_DISPLAY_ORDER 0x1u
+#define VDEC_FEAT_DISPLAY_ORDER 0x1u
+/* With this bit a FRAME may instead be LZ4, one raw block of exactly the same NV12
+ * bytes. Strides and PTS are unchanged. Each frame can fall back independently. */
+#define VDEC_OPEN_LZ4 0x2u
+#define VDEC_FEAT_LZ4 0x2u
+/* Only with LZ4 negotiated: DECODE.w bit 0 requests raw replies for this call.
+ * The guest measures actual payload reads, excluding decode and presentation. */
+#define VDEC_DECODE_RAW 0x1u
+#define VDEC_MAX_SIDE 8192u
+#define VDEC_MAX_AU (16u << 20)
 
 struct vdec_msg_hdr {
 	uint32_t magic;
