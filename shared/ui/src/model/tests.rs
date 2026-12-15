@@ -181,28 +181,17 @@ fn a_tile_is_its_colour_with_its_glyph_in_white_but_dark_on_yellow() {
 }
 
 #[test]
-fn the_titlebar_leaves_start_and_show_screen_to_the_overview_card() {
+fn the_titlebar_never_duplicates_machine_buttons() {
     let mut model = AppModel {
         service: ServiceView::Ready,
         machines: vec![machine("a", MachineStatus::Running)],
         ..AppModel::default()
     };
-    // Overview's card has Open Screen and Shut Down (or Start Machine): not the titlebar too.
-    assert_eq!(model.shown_tab(), TabId::Overview);
+    assert!(!model.titlebar_has_machine_buttons());
+    model.active_tab = TabId::Storage;
     assert!(!model.titlebar_has_machine_buttons());
     model.machines[0].status = MachineStatus::Off;
     assert!(!model.titlebar_has_machine_buttons());
-    // Every other tab has no such card, so the titlebar keeps them.
-    model.active_tab = TabId::Storage;
-    assert!(model.titlebar_has_machine_buttons());
-    // Nor has Overview while the machine installs, or before the service is there.
-    model.active_tab = TabId::Overview;
-    model.machines[0].status = MachineStatus::Installing { percent: Some(5), label: String::new() };
-    assert!(model.titlebar_has_machine_buttons());
-    model.machines[0].status = MachineStatus::Running;
-    model.service = ServiceView::Connecting;
-    assert!(model.titlebar_has_machine_buttons());
-    // With no machine there is nothing to offer.
     model.machines.clear();
     assert!(!model.titlebar_has_machine_buttons());
 }

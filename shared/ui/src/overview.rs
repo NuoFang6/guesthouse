@@ -1,15 +1,17 @@
-//! Overview tab showing the hero status card, 4 summary tiles, and live activity log.
+//! Overview tab uniting the GPU Stage (masthead, lit monitor, 1px hairline telemetry spine),
+//! live Resources strip, Connect & Access, and monospace Activity Log.
 
 use crate::areas::SharedEmit;
-use crate::areas::dialogs::{DialogsAction, MacUiAction, PowerAsk};
+use crate::areas::dialogs::{DialogsAction, MacUiAction};
 use crate::components::{
-    BtnKind, DivWhenExt, card, card_header, clickable_btn, notice_banner, pill_badge, setting_row,
+    BtnKind, DivWhenExt, card, card_header, clickable_btn, eyebrow, notice_banner, pill_badge, setting_row,
 };
 use crate::model::{AppModel, ConsoleVm, MachineStatus, MachineVm, ResourceMonitorVm, UiAction};
-use crate::theme::{Palette, with_alpha};
+use crate::overview_stage::{render_masthead, render_stage};
+use crate::theme::{Palette, monospace_family};
 use gpui::{
-    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, ObjectFit,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img, list, px, rgba,
+    ClickEvent, Div, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, list, px,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -53,56 +55,115 @@ fn cached_activity_lines(machine_id: &str, lines: &[String]) -> (Arc<Vec<String>
     })
 }
 
-fn stat_tile(label: &str, value: &str, detail: &str, p: &Palette) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .overflow_hidden()
-        .rounded(px(10.0))
-        .bg(p.card_bg)
-        .border_1()
-        .border_color(p.border)
-        .p(px(12.0))
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .child(div().text_size(px(11.0)).text_color(p.muted).child(label.to_string()))
-        .child(
-            div()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text)
-                .child(value.to_string()),
-        )
-        .child(div().text_size(px(11.5)).text_color(p.subtext).child(detail.to_string()))
-}
-
 /// Renders the Overview tab for the selected machine.
 pub fn render_overview(
     _model: &AppModel,
     m: &MachineVm,
     p: &Palette,
+    power_menu_open: bool,
+    on_toggle_power: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
-    let hero = render_hero_preview(m, p, emit_clone);
+    let masthead = render_masthead(m, p, power_menu_open, on_toggle_power, emit_clone);
+    let stage = render_stage(m, p, emit_clone);
+    let connect = render_connect_card(m, p, emit_clone);
+    let activity = render_activity_card(m, p, emit_clone);
 
-    let grid = div()
+    let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(16.0));
+    for (idx, banner) in m.overview_banners.iter().enumerate() {
+        col = col.child(render_overview_banner(idx, banner, p, emit_clone));
+    }
+    if let Some(banner) = &m.needs_restart_banner {
+        col = col.child(notice_banner(banner, false, p));
+    }
+    let taking = (!m.use_rows.is_empty()).then(|| crate::overview_use::render_use(&m.use_rows, p));
+
+    col = col.child(masthead).child(stage).children(taking).children(connect).child(activity);
+    if let Some(mon) = &m.resource_monitor {
+        col = col.child(render_resource_monitor(mon, p, emit_clone));
+    }
+    col
+}
+
+fn render_overview_banner(
+    idx: usize,
+    banner: &crate::model::OverviewBannerVm,
+    p: &Palette,
+    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
+) -> gpui::Stateful<Div> {
+    let e_banner = emit_clone();
+    let action_id = banner.action_id.clone();
+    let mut row = div()
+        .id(SharedString::from(format!("ov-banner-{idx}")))
         .w_full()
+        .rounded(px(12.0))
+        .bg(if banner.is_error { p.red_bg } else { p.amber_bg })
+        .border_1()
+        .border_color(if banner.is_error { p.red } else { p.amber })
+        .px(px(14.0))
+        .py(px(10.0))
         .flex()
-        .gap(px(10.0))
-        .child(stat_tile("Graphics", &m.graphics_summary, &m.graphics_detail, p))
-        .child(stat_tile("Compute", &m.compute_summary, &m.compute_detail, p))
-        .child(stat_tile("Network", &m.network_summary, &m.network_detail, p))
-        .child(stat_tile("Access", &m.access_summary, &m.access_detail, p));
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child(banner.title.clone()),
+                )
+                .when(!banner.detail.is_empty(), |d| {
+                    d.child(div().text_size(px(12.0)).text_color(p.subtext).child(banner.detail.clone()))
+                }),
+        );
+    if !banner.action_label.is_empty() {
+        row = row.child(clickable_btn(
+            SharedString::from(format!("ov-banner-btn-{idx}")),
+            &banner.action_label,
+            BtnKind::Secondary,
+            true,
+            p,
+            move |_, w, cx| {
+                e_banner(
+                    UiAction::Dialogs(DialogsAction::Mac(MacUiAction::OverviewBanner(action_id.clone()))),
+                    w,
+                    cx,
+                )
+            },
+        ));
+    }
+    row
+}
+
+fn render_connect_card(
+    m: &MachineVm,
+    p: &Palette,
+    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
+) -> Option<Div> {
+    let has_connect = m.console.is_some()
+        || (m.is_windows && (m.can_rdp || !m.rdp_note.is_empty()))
+        || (!m.is_windows && !m.ssh_lines.is_empty())
+        || m.credentials.is_some()
+        || !m.no_account;
+    if !has_connect {
+        return None;
+    }
 
     let e_rdp = emit_clone();
     let e_signin = emit_clone();
-
     let mut connect_card = card(p).child(card_header("Connect & Access", None, p));
+
     if let Some(console) = &m.console {
         connect_card = connect_card.child(console_row(console, p, emit_clone));
     }
-
     if m.is_windows && (m.can_rdp || !m.rdp_note.is_empty()) {
         connect_card = connect_card.child(setting_row(
             "Remote Desktop",
@@ -169,7 +230,14 @@ pub fn render_overview(
             p,
         ));
     }
+    Some(connect_card)
+}
 
+fn render_activity_card(
+    m: &MachineVm,
+    p: &Palette,
+    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
+) -> Div {
     let cached_activity =
         (!m.activity_lines.is_empty()).then(|| cached_activity_lines(m.key(), &m.activity_lines));
 
@@ -183,12 +251,12 @@ pub fn render_overview(
                 .id("activity-log-scroll")
                 .w_full()
                 .min_w_0()
-                .h(px(200.0))
+                .h(px(220.0))
                 .overflow_hidden()
-                .rounded(px(8.0))
+                .rounded(px(10.0))
                 .bg(p.well_bg)
                 .border_1()
-                .border_color(p.border)
+                .border_color(p.rule)
                 .p(px(12.0))
                 .child(
                     list(list_state.clone(), move |ix, _, _| {
@@ -201,8 +269,9 @@ pub fn render_overview(
                             &palette,
                             move |_, w, cx| emit_line(UiAction::CopyText(copied.clone()), w, cx),
                         )
-                        .mb(px(4.0))
-                        .text_size(px(12.0))
+                        .mb(px(3.0))
+                        .font_family(monospace_family())
+                        .text_size(px(11.5))
                         .text_color(palette.text)
                         .into_any_element()
                     })
@@ -213,18 +282,17 @@ pub fn render_overview(
                 .id("activity-log-scroll")
                 .w_full()
                 .min_w_0()
-                .max_h(px(200.0))
+                .max_h(px(220.0))
                 .overflow_y_scroll()
                 .overflow_x_hidden()
-                .rounded(px(8.0))
+                .rounded(px(10.0))
                 .bg(p.well_bg)
                 .border_1()
-                .border_color(p.border)
+                .border_color(p.rule)
                 .p(px(12.0))
                 .flex()
                 .flex_col()
-                .gap(px(4.0));
-            // A click on a line copies it; Copy in the header copies them all.
+                .gap(px(3.0));
             for (n, line) in lines.iter().enumerate() {
                 let e_line = emit_clone();
                 let copied = line.clone();
@@ -232,7 +300,8 @@ pub fn render_overview(
                     crate::components::copy_line(("activity-line", n), line, p, move |_, w, cx| {
                         e_line(UiAction::CopyText(copied.clone()), w, cx)
                     })
-                    .text_size(px(12.0))
+                    .font_family(monospace_family())
+                    .text_size(px(11.5))
                     .text_color(p.text),
                 );
             }
@@ -243,18 +312,21 @@ pub fn render_overview(
             .id("activity-log-scroll")
             .w_full()
             .min_w_0()
-            .h(px(200.0))
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .rounded(px(8.0))
+            .h(px(120.0))
+            .rounded(px(10.0))
             .bg(p.well_bg)
             .border_1()
-            .border_color(p.border)
+            .border_color(p.rule)
             .p(px(12.0))
             .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(div().text_size(px(12.0)).text_color(p.muted).child("No recent machine activity yet."))
+            .items_center()
+            .child(
+                div()
+                    .font_family(monospace_family())
+                    .text_size(px(11.5))
+                    .text_color(p.muted)
+                    .child("No runtime log entries yet."),
+            )
     };
 
     let e_watch = emit_clone();
@@ -300,11 +372,10 @@ pub fn render_overview(
             move |_, w, cx| e_watch(UiAction::WatchAgainLog, w, cx),
         ));
     } else {
-        act_right =
-            act_right.child(div().text_size(px(11.0)).text_color(p.muted).child("Live session state"));
+        act_right = act_right.child(eyebrow("Live runtime log", p.muted));
     }
 
-    let activity = card(p)
+    card(p)
         .child(
             div()
                 .w_full()
@@ -313,88 +384,14 @@ pub fn render_overview(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
                         .child("Activity Log"),
                 )
                 .child(act_right),
         )
-        .child(log_body);
-
-    let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
-    for (idx, banner) in m.overview_banners.iter().enumerate() {
-        let e_banner = emit_clone();
-        let action_id = banner.action_id.clone();
-        let mut row = div()
-            .id(SharedString::from(format!("ov-banner-{idx}")))
-            .w_full()
-            .rounded(px(10.0))
-            .bg(if banner.is_error { p.red_bg } else { p.amber_bg })
-            .border_1()
-            .border_color(if banner.is_error { p.red } else { p.amber })
-            .px(px(14.0))
-            .py(px(10.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child(banner.title.clone()),
-                    )
-                    .when(!banner.detail.is_empty(), |d| {
-                        d.child(div().text_size(px(12.0)).text_color(p.subtext).child(banner.detail.clone()))
-                    }),
-            );
-        if !banner.action_label.is_empty() {
-            row = row.child(clickable_btn(
-                SharedString::from(format!("ov-banner-btn-{idx}")),
-                &banner.action_label,
-                BtnKind::Secondary,
-                true,
-                p,
-                move |_, w, cx| {
-                    e_banner(
-                        UiAction::Dialogs(DialogsAction::Mac(MacUiAction::OverviewBanner(action_id.clone()))),
-                        w,
-                        cx,
-                    )
-                },
-            ));
-        }
-        col = col.child(row);
-    }
-    if let Some(banner) = &m.needs_restart_banner {
-        col = col.child(notice_banner(banner, false, p));
-    }
-    // A machine with nothing to connect with (a plain VM on Linux) has no card for it.
-    let has_connect = m.console.is_some()
-        || (m.is_windows && (m.can_rdp || !m.rdp_note.is_empty()))
-        || (!m.is_windows && !m.ssh_lines.is_empty())
-        || m.credentials.is_some()
-        || !m.no_account;
-    let taking = (!m.use_rows.is_empty()).then(|| crate::overview_use::render_use(&m.use_rows, p));
-    col = col
-        .child(hero)
-        .child(grid)
-        .children(taking)
-        .children(has_connect.then_some(connect_card))
-        .child(activity);
-    if let Some(mon) = &m.resource_monitor {
-        col = col.child(render_resource_monitor(mon, p, emit_clone));
-    }
-    col
+        .child(log_body)
 }
 
 fn render_resource_monitor(
@@ -427,7 +424,8 @@ fn render_resource_monitor(
                 "GPU",
                 &mon.gpu_name,
                 div()
-                    .text_size(px(12.5))
+                    .font_family(monospace_family())
+                    .text_size(px(12.0))
                     .text_color(p.subtext)
                     .child(mon.gpu_memory.clone())
                     .into_any_element(),
@@ -437,12 +435,16 @@ fn render_resource_monitor(
         .child(setting_row(
             "Host memory",
             mon.pvg_memory.as_deref().unwrap_or(""),
-            div().text_size(px(12.5)).text_color(p.subtext).child(mon.host_memory.clone()).into_any_element(),
+            div()
+                .font_family(monospace_family())
+                .text_size(px(12.0))
+                .text_color(p.subtext)
+                .child(mon.host_memory.clone())
+                .into_any_element(),
             p,
         ))
 }
 
-/// The Console row: open the machine's console in a window of its own, show it, or reconnect.
 fn console_row(
     console: &ConsoleVm,
     p: &Palette,
@@ -490,13 +492,13 @@ fn console_row(
     setting_row("Console", &console_sub, console_ctrl, p)
 }
 
-/// The screen preview the Overview draws for `m`: only an active machine's shows.
+/// The screen preview the Overview draws for `m`: only an active or paused machine's shows.
 pub(crate) fn drawn_preview(m: &MachineVm) -> Option<&Arc<gpui::Image>> {
     m.preview_image.as_ref().filter(|_| m.status.is_active() || m.status == MachineStatus::Paused)
 }
 
-// The guest may be waiting for confirmation of the power button press.
-fn stopping_screen(m: &MachineVm) -> Option<UiAction> {
+/// The guest may be waiting for confirmation of the power button press.
+pub(crate) fn stopping_screen(m: &MachineVm) -> Option<UiAction> {
     (m.status == MachineStatus::Stopping && m.can_screen).then(|| UiAction::OpenScreen(m.key().to_owned()))
 }
 
@@ -514,334 +516,4 @@ fn a_stopping_machine_can_still_show_the_guests_shutdown_prompt() {
     m.status = MachineStatus::Off;
     m.can_screen = true;
     assert_eq!(stopping_screen(&m), None);
-}
-
-fn render_hero_preview(
-    m: &MachineVm,
-    p: &Palette,
-    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
-) -> Div {
-    let name_stop = m.key().to_owned();
-    let name_start = m.key().to_owned();
-    let name_screen = m.key().to_owned();
-    let name_card = m.key().to_owned();
-    let name_cancel = m.key().to_owned();
-    let e_stop = emit_clone();
-    let e_start = emit_clone();
-    let e_screen = emit_clone();
-    let e_card = emit_clone();
-    let e_cancel = emit_clone();
-
-    let paused = m.status == MachineStatus::Paused;
-    if m.status.is_active() || paused {
-        let mut status_row = div().flex().items_center().flex_wrap().gap(px(8.0)).child(pill_badge(
-            &m.status.label(),
-            if paused { p.amber } else { p.green },
-            if paused { p.amber_bg } else { p.green_bg },
-            !paused,
-        ));
-        if let Some(age) = &m.preview_age {
-            status_row = status_row.child(
-                div()
-                    .px(px(9.0))
-                    .py(px(3.0))
-                    .rounded_full()
-                    .bg(p.surface0)
-                    .border_1()
-                    .border_color(p.border)
-                    .text_size(px(11.0))
-                    .text_color(p.subtext)
-                    .child(age.clone()),
-            );
-        }
-
-        let mut screen_frame = div()
-            .id("hero-preview-frame")
-            .w(px(368.0))
-            .h(px(207.0))
-            .flex_shrink_0()
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(p.border_strong)
-            .overflow_hidden()
-            .bg(if m.is_windows { rgba(0x0b1020ff) } else { rgba(0x0d1720ff) })
-            .when(m.can_screen, |d| {
-                d.cursor(CursorStyle::PointingHand)
-                    .hover(|s| s.border_color(p.accent).opacity(0.95))
-                    .on_click(move |_, w, cx| e_card(UiAction::OpenScreen(name_card.clone()), w, cx))
-            });
-
-        if let Some(preview) = drawn_preview(m) {
-            screen_frame = screen_frame.child(
-                div()
-                    .size_full()
-                    .bg(rgba(0x050608ff))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(img(preview.clone()).size_full().object_fit(ObjectFit::Cover)),
-            );
-        } else {
-            screen_frame = screen_frame.child(
-                div()
-                    .size_full()
-                    .p(px(14.0))
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .child(
-                        div()
-                            .w(px(180.0))
-                            .rounded(px(7.0))
-                            .bg(rgba(0x161824d8))
-                            .border_1()
-                            .border_color(rgba(0xffffff22))
-                            .p(px(10.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgba(0xf2f4f8ff))
-                                    .child(m.graphics_summary.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(rgba(0xb8bcc8ff))
-                                    .child(m.compute_summary.clone()),
-                            ),
-                    )
-                    .child(div().text_size(px(11.0)).text_color(rgba(0x9095a5ff)).child(if paused {
-                        "Paused"
-                    } else if m.can_screen {
-                        "Waiting for screen preview…"
-                    } else {
-                        "Screen connects once guest setup finishes"
-                    })),
-            );
-        }
-
-        let mut action_row = div().flex().flex_wrap().items_center().gap(px(8.0));
-        if let Some(entry) =
-            m.power_menu.iter().find(|e| matches!(e.ask, PowerAsk::Pause | PowerAsk::Continue))
-        {
-            let emit = emit_clone();
-            let action = UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power(m.key().into(), entry.ask)));
-            action_row = action_row.child(clickable_btn(
-                "ov-pause",
-                &entry.label,
-                if paused { BtnKind::Primary } else { BtnKind::Secondary },
-                entry.enabled,
-                p,
-                move |_, w, cx| emit(action.clone(), w, cx),
-            ));
-        }
-        let action_row = action_row
-            .child(clickable_btn(
-                "ov-open-screen",
-                "Open Screen",
-                if paused { BtnKind::Secondary } else { BtnKind::Primary },
-                m.can_screen,
-                p,
-                move |_, w, cx| e_screen(UiAction::OpenScreen(name_screen.clone()), w, cx),
-            ))
-            .when(m.can_stop, |d| {
-                d.child(clickable_btn(
-                    "ov-stop",
-                    &m.stop_label,
-                    BtnKind::Secondary,
-                    true,
-                    p,
-                    move |_, w, cx| e_stop(UiAction::StopMachine(name_stop.clone()), w, cx),
-                ))
-            });
-
-        let info_col = div()
-            .flex_1()
-            .min_w_0()
-            .h(px(207.0))
-            .py(px(4.0))
-            .flex()
-            .flex_col()
-            .justify_between()
-            .child(status_row)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(24.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text)
-                            .child(m.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(p.subtext)
-                            .child(format!("{} · {}", m.system_label, m.graphics_summary)),
-                    )
-                    .when(m.can_screen, |d| {
-                        d.child(div().pt(px(2.0)).text_size(px(11.5)).text_color(p.muted).child(if paused {
-                            "Continue to interact with this machine"
-                        } else {
-                            "Click preview or Open Screen to interact"
-                        }))
-                    }),
-            )
-            .child(action_row);
-
-        return card(p)
-            .child(div().w_full().flex().items_center().gap(px(20.0)).child(screen_frame).child(info_col));
-    }
-
-    if let MachineStatus::Installing { percent, label } = &m.status {
-        let pct = percent.unwrap_or(20).clamp(4, 100);
-        let step = m.install_step.clone().unwrap_or_else(|| label.clone());
-        return card(p)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(pill_badge(&m.status.label(), p.amber, p.amber_bg, true))
-                    .when(m.can_cancel_install, |d| {
-                        d.child(clickable_btn(
-                            "ov-cancel-install",
-                            "Cancel Install",
-                            BtnKind::Danger,
-                            true,
-                            p,
-                            move |_, w, cx| e_cancel(UiAction::CancelInstall(name_cancel.clone()), w, cx),
-                        ))
-                    }),
-            )
-            .child(
-                div()
-                    .rounded(px(8.0))
-                    .bg(p.surface0)
-                    .p(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child(step),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(p.surface1)
-                            .overflow_hidden()
-                            .child(div().h_full().w(gpui::relative(f32::from(pct) / 100.0)).bg(p.accent)),
-                    ),
-            )
-            .child(
-                div().w_full().flex().items_end().justify_between().child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(22.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(p.text)
-                                .child(m.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(p.subtext)
-                                .child(format!("{} · {}", m.system_label, m.graphics_summary)),
-                        ),
-                ),
-            );
-    }
-
-    let status_fg = if m.status.is_busy_or_warning() { p.amber } else { p.muted };
-    let status_bg = if m.status.is_busy_or_warning() { p.amber_bg } else { p.surface0 };
-    let hero_btn = if m.can_stop {
-        clickable_btn("ov-stop", &m.stop_label, BtnKind::Secondary, true, p, move |_, w, cx| {
-            e_stop(UiAction::StopMachine(name_stop.clone()), w, cx)
-        })
-    } else {
-        clickable_btn("ov-start", "Start Machine", BtnKind::Primary, m.can_start, p, move |_, w, cx| {
-            e_start(UiAction::StartMachine(name_start.clone()), w, cx)
-        })
-    };
-
-    card(p)
-        .child(
-            div()
-                .w_full()
-                .h(px(74.0))
-                .rounded(px(9.0))
-                .bg(with_alpha(if p.is_dark { 0x050507 } else { 0xdce0e8 }, 0.65))
-                .border_1()
-                .border_color(p.border)
-                .px(px(14.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(pill_badge(&m.status.label(), status_fg, status_bg, false))
-                .child(div().text_size(px(12.0)).text_color(p.muted).child(match m.status {
-                    MachineStatus::Stopping => "The screen preview ends as the machine stops",
-                    _ => "Start this machine to open its screen preview",
-                })),
-        )
-        .child(
-            div()
-                .w_full()
-                .pt(px(4.0))
-                .flex()
-                .items_end()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(22.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(p.text)
-                                .child(m.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(p.subtext)
-                                .child(format!("{} · {}", m.system_label, m.graphics_summary)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.0))
-                        .children(stopping_screen(m).map(|action| {
-                            clickable_btn(
-                                "ov-open-screen",
-                                "Open Screen",
-                                BtnKind::Primary,
-                                true,
-                                p,
-                                move |_, w, cx| e_screen(action.clone(), w, cx),
-                            )
-                        }))
-                        .child(hero_btn),
-                ),
-        )
 }

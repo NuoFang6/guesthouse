@@ -1,44 +1,49 @@
-//! Overview's card for what a running machine takes of this PC now: a line each for its processor,
-//! memory, storage and card, as the host has read them. A figure that is a share has a bar.
+//! Overview's 1px hairline Resources strip: what a running machine takes of this PC now
+//! (processor, memory, storage, and graphics card). Calm single-accent bars: a guest holding its
+//! allotted memory is normal, not a fault.
 
-use crate::components::{card, card_header, setting_row};
+use crate::components::{DivWhenExt, eyebrow, monolith, monolith_cell};
 use crate::model::UseRowVm;
-use crate::theme::Palette;
-use gpui::{Div, IntoElement, ParentElement, Styled, div, px, relative};
+use crate::theme::{Palette, monospace_family};
+use gpui::{Div, FontWeight, ParentElement, Styled, div, px, relative};
 
-const BAR_WIDTH: f32 = 150.0;
 const BAR_HEIGHT: f32 = 4.0;
 
-/// One colour whatever it reads: a guest that holds all its memory, as most do, is not a fault.
 fn bar(percent: u8, p: &Palette) -> Div {
     let full = percent.min(100);
-    let colour = p.accent;
     div()
-        .w(px(BAR_WIDTH))
+        .w_full()
         .h(px(BAR_HEIGHT))
         .rounded_full()
-        .bg(p.well_bg)
+        .bg(p.rule)
         .overflow_hidden()
-        .child(div().h_full().w(relative(f32::from(full) / 100.0)).rounded_full().bg(colour))
-}
-
-fn figure(row: &UseRowVm, p: &Palette) -> Div {
-    let mut column = div()
-        .flex()
-        .flex_col()
-        .items_end()
-        .gap(px(5.0))
-        .child(div().text_size(px(12.5)).text_color(p.subtext).child(row.value.clone()));
-    if let Some(percent) = row.percent {
-        column = column.child(bar(percent, p));
-    }
-    column
+        .child(div().h_full().w(relative(f32::from(full) / 100.0)).rounded_full().bg(p.accent))
 }
 
 pub fn render_use(rows: &[UseRowVm], p: &Palette) -> Div {
-    let mut shown = card(p).child(card_header("Resources", Some("What this machine takes now"), p));
-    for row in rows {
-        shown = shown.child(setting_row(&row.label, &row.note, figure(row, p).into_any_element(), p));
+    let mut strip = monolith(p).flex_wrap();
+    for (idx, row) in rows.iter().enumerate() {
+        let mut cell = monolith_cell(p)
+            .flex_1()
+            .min_w(px(170.0))
+            .when(idx > 0, |d| d.border_l_1().border_color(p.rule))
+            .gap(px(6.0))
+            .child(eyebrow(&row.label, p.muted))
+            .child(
+                div()
+                    .font_family(monospace_family())
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.text)
+                    .child(row.value.clone()),
+            );
+        if let Some(percent) = row.percent {
+            cell = cell.child(bar(percent, p));
+        }
+        if !row.note.is_empty() {
+            cell = cell.child(div().text_size(px(11.0)).text_color(p.muted).child(row.note.clone()));
+        }
+        strip = strip.child(cell);
     }
-    shown
+    strip
 }

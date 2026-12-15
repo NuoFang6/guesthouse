@@ -9,6 +9,7 @@
 
 mod jobs;
 mod library;
+pub(crate) mod logs;
 mod message;
 mod palette;
 mod questions;
@@ -51,6 +52,8 @@ pub struct Entry {
     pub taking: Option<Use>,
     /// What its next start brings it that this PC got while it ran, in a sentence.
     pub waiting: Option<String>,
+    /// Recent lines from this machine's QEMU and Guesthouse daemon logs (#997).
+    pub logs: Vec<String>,
 }
 
 impl Entry {
@@ -63,6 +66,7 @@ impl Entry {
             counters: None,
             taking: None,
             waiting: None,
+            logs: Vec::new(),
         }
     }
 }

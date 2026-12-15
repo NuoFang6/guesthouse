@@ -133,6 +133,10 @@ pub fn act(app: &mut App, action: DialogsAction) {
         | DialogsAction::SaveReport
         | DialogsAction::SendReport
         | DialogsAction::OpenReportIssue => report::act(app, action),
+        DialogsAction::Mac(guesthouse_ui::areas::dialogs::MacUiAction::Power(id, ask)) => {
+            app.more_menu_open = false;
+            app.power_machine(&id, ask);
+        }
         DialogsAction::Mac(_) => {}
     }
 }

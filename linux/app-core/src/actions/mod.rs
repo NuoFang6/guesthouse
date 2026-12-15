@@ -661,6 +661,22 @@ fn stop(task: &mut Task) -> Result<()> {
     Ok(())
 }
 
+/// Graceful restart: shuts the guest down via ACPI/guest agent, then starts it again (#1003).
+fn restart(task: &mut Task) -> Result<()> {
+    stop(task)?;
+    start(task).map(|()| recipe::after_start(task))
+}
+
+/// Immediate hard reset via QMP `system_reset`, without waiting on guest ACPI (#1003).
+fn force_restart(task: &mut Task) -> Result<()> {
+    task.step("Force restarting the VM");
+    let _ = write_log(task.context, "force_restart: sending QMP system_reset");
+    if task.context.ask_monitor(None, &Qmp::bare("system_reset")).is_none() {
+        return Err(Failure::new("Could not reach QEMU to force restart the machine."));
+    }
+    Ok(())
+}
+
 fn signal(pid: u32, sent: Signal) {
     if let Some(pid) = Pid::from_raw(pid as i32) {
         let _ = kill_process(pid, sent);
@@ -750,6 +766,8 @@ fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
             start(task).map(|()| recipe::after_start(task))
         }
         "stop" => stop(task),
+        "restart" => restart(task),
+        "force_restart" => force_restart(task),
         "force" => force(task, first),
         "grow" => grow(task, text.parse().map_err(|_| Failure::new("That is not a size."))?),
         "resume" => resume(task),

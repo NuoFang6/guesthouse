@@ -4,16 +4,19 @@ use crate::areas::{self, PageCx};
 #[cfg(target_os = "linux")]
 use crate::client_frame::framed;
 use crate::components::{BtnKind, DivWhenExt, card, clickable_btn, notice_banner};
+use crate::dock::render_dock;
 use crate::fields;
+use crate::fleet::render_fleet;
 use crate::install_view::render_install_view;
 use crate::line_edit::{EditMods, KeyEditOutcome, LineEdit};
 use crate::modals::{render_confirm_dialog, render_more_menu, render_palette_modal, render_settings_modal};
 use crate::model::{AppModel, PathRequest, ServiceView, TabId, UiAction};
 use crate::new_machine_modal::render_new_machine_modal;
 use crate::overview::{drawn_preview, render_overview};
+use crate::overview_stage::render_subtab_header;
+use crate::power_menu::render_power_popover;
 use crate::preview_release::{self, DrawnPreviews};
 use crate::report_modal::render_report_modal;
-use crate::sidebar::render_sidebar;
 use crate::tabs::{render_hardware, render_network, render_sharing, render_storage};
 use crate::text_field::FieldLayout;
 use crate::text_input::{FieldFocus, TextFieldId};
@@ -77,6 +80,10 @@ pub struct GuesthouseView {
     page_scroll: ScrollHandle,
     /// The screen previews drawn, let go of in GPUI when the host replaces them (`preview_release.rs`).
     previews: DrawnPreviews,
+    /// Showing the All Machines live Fleet Wall instead of a single machine stage.
+    fleet_open: bool,
+    /// Showing the split power popover (Shut Down, Restart, Force Restart, Force Off).
+    power_menu_open: bool,
 }
 
 impl GuesthouseView {
@@ -113,6 +120,8 @@ impl GuesthouseView {
             path_asked: None,
             page_scroll: ScrollHandle::new(),
             previews: DrawnPreviews::default(),
+            fleet_open: false,
+            power_menu_open: false,
         };
         if let Some(request) = asked {
             view.path_asked = Some(request.id);
@@ -356,11 +365,15 @@ impl GuesthouseView {
                 self.end_edit();
                 self.model.selected_machine = Some(key.clone());
                 self.model.more_menu_open = false;
+                self.fleet_open = false;
+                self.power_menu_open = false;
                 cx.notify();
             }
             UiAction::SelectTab(tab) => {
                 self.model.active_tab = *tab;
                 self.model.more_menu_open = false;
+                self.fleet_open = false;
+                self.power_menu_open = false;
                 cx.notify();
             }
             UiAction::SetTheme(t) => {
@@ -395,6 +408,7 @@ impl GuesthouseView {
                 self.model.report.open = false;
                 self.model.dialog = None;
                 self.model.more_menu_open = false;
+                self.power_menu_open = false;
                 self.end_edit();
                 cx.notify();
             }
@@ -545,7 +559,33 @@ impl Render for GuesthouseView {
             corner: r,
             width: crate::titlebar::content_width(window),
         };
-        let titlebar = render_titlebar(&self.model, &p, &chrome, emit_factory);
+        let ent_fleet_tb = entity.clone();
+        let ent_fleet_dock = entity.clone();
+        let ent_select_dock = entity.clone();
+        let ent_select_fleet = entity.clone();
+        let ent_tab = entity.clone();
+        let ent_power_ov = entity.clone();
+        let ent_power_sub = entity.clone();
+        let ent_power_close = entity.clone();
+        let ent_power_pick = entity.clone();
+
+        let titlebar = render_titlebar(
+            &self.model,
+            self.fleet_open,
+            &p,
+            &chrome,
+            move |_, _, app| {
+                ent_fleet_tb.update(app, |view, view_cx| {
+                    view.fleet_open = !view.fleet_open;
+                    view.power_menu_open = false;
+                    view_cx.notify();
+                });
+            },
+            move |tab, win, app| {
+                ent_tab.update(app, |view, view_cx| view.emit_action(UiAction::SelectTab(tab), win, view_cx));
+            },
+            emit_factory,
+        );
 
         let mut content = div()
             .id("main-scroll")
@@ -553,14 +593,15 @@ impl Render for GuesthouseView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .h_full()
+            .w_full()
             .bg(p.main_bg)
             .overflow_y_scroll()
             .overflow_x_hidden()
-            .p(px(20.0))
+            .px(px(24.0))
+            .py(px(20.0))
             .flex()
             .flex_col()
-            .gap(px(14.0));
+            .gap(px(16.0));
 
         if let Some(news) = &self.model.news {
             let e_news = emit_factory();
@@ -621,17 +662,48 @@ impl Render for GuesthouseView {
                 )))
             }
             ServiceView::Ready => {
-                if let Some(m) = self.model.current_machine() {
+                if self.fleet_open && !self.model.machines.is_empty() {
+                    for m in &self.model.machines {
+                        if let Some(img) = drawn_preview(m) {
+                            self.previews.drawn(img);
+                        }
+                    }
+                    content.child(render_fleet(
+                        &self.model,
+                        &p,
+                        move |key, win, app| {
+                            ent_select_fleet.update(app, |view, view_cx| {
+                                view.fleet_open = false;
+                                view.emit_action(UiAction::SelectMachine(key), win, view_cx);
+                            });
+                        },
+                        emit_factory,
+                    ))
+                } else if let Some(m) = self.model.current_machine() {
                     if let Some(install) = &m.install_view {
                         content.child(render_install_view(m, install, &p, emit_factory))
                     } else {
                         let tab = self.model.shown_tab();
                         let areas_only = self.model.areas_only && tab != TabId::Overview;
+                        let power_open = self.power_menu_open;
                         let tab_el = match tab {
                             _ if areas_only => page_column(),
                             TabId::Overview => {
                                 shown_preview = drawn_preview(m).cloned();
-                                render_overview(&self.model, m, &p, emit_factory)
+                                render_overview(
+                                    &self.model,
+                                    m,
+                                    &p,
+                                    power_open,
+                                    move |_, _, app| {
+                                        ent_power_ov.update(app, |view, view_cx| {
+                                            view.power_menu_open = !view.power_menu_open;
+                                            view.model.more_menu_open = false;
+                                            view_cx.notify();
+                                        });
+                                    },
+                                    emit_factory,
+                                )
                             }
                             TabId::Sharing => render_sharing(&self.model.host, m, &p, emit_factory),
                             TabId::Hardware => render_hardware(m, &p, emit_factory),
@@ -644,10 +716,25 @@ impl Render for GuesthouseView {
                         };
                         let sections = areas::machine_sections(tab, m, &page_cx);
                         let own_page = !areas_only && TabId::ALL.contains(&tab);
+                        let subtab_hdr = (tab != TabId::Overview).then(|| {
+                            render_subtab_header(
+                                m,
+                                &p,
+                                power_open,
+                                move |_, _, app| {
+                                    ent_power_sub.update(app, |view, view_cx| {
+                                        view.power_menu_open = !view.power_menu_open;
+                                        view.model.more_menu_open = false;
+                                        view_cx.notify();
+                                    });
+                                },
+                                emit_factory,
+                            )
+                        });
                         if sections.is_empty() && !own_page {
-                            content.child(tab_el.child(empty_page(&p)))
+                            content.children(subtab_hdr).child(tab_el.child(empty_page(&p)))
                         } else {
-                            content.child(tab_el.children(sections))
+                            content.children(subtab_hdr).child(tab_el.children(sections))
                         }
                     }
                 } else {
@@ -711,13 +798,33 @@ impl Render for GuesthouseView {
             .min_h_0()
             .w_full()
             .flex()
+            .flex_col()
             .overflow_hidden()
+            .child(content.when(r > px(0.) && !self.model.sidebar_open, |c| c.rounded_b(r)))
             .when(self.model.sidebar_open, |d| {
-                d.child(render_sidebar(&self.model, &p, emit_factory).when(r > px(0.), |s| s.rounded_bl(r)))
-            })
-            .child(content.when(r > px(0.), |c| {
-                if self.model.sidebar_open { c.rounded_br(r) } else { c.rounded_b(r) }
-            }));
+                d.child(
+                    render_dock(
+                        &self.model,
+                        self.fleet_open,
+                        &p,
+                        move |key, win, app| {
+                            ent_select_dock.update(app, |view, view_cx| {
+                                view.fleet_open = false;
+                                view.emit_action(UiAction::SelectMachine(key), win, view_cx);
+                            });
+                        },
+                        move |_, _, app| {
+                            ent_fleet_dock.update(app, |view, view_cx| {
+                                view.fleet_open = !view.fleet_open;
+                                view.power_menu_open = false;
+                                view_cx.notify();
+                            });
+                        },
+                        emit_factory,
+                    )
+                    .when(r > px(0.), |s| s.rounded_b(r)),
+                )
+            });
 
         // Keep `titlebar` outside `track_focus` so GPUI does not mark titlebar clicks handled.
         let mut workspace = div()
@@ -755,6 +862,33 @@ impl Render for GuesthouseView {
             );
         }
 
+        if self.power_menu_open
+            && let Some(m) = self.model.current_machine()
+            && !m.power_menu.is_empty()
+        {
+            workspace = workspace.child(
+                div()
+                    .id("power-scrim")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_click(move |_, _, app| {
+                        ent_power_close.update(app, |view, view_cx| {
+                            view.power_menu_open = false;
+                            view_cx.notify();
+                        });
+                    })
+                    .child(div().w_full().flex().justify_end().pr(px(24.0)).pt(px(74.0)).child(
+                        render_power_popover(m, &p, move |action, win, app| {
+                            ent_power_pick.update(app, |view, view_cx| {
+                                view.power_menu_open = false;
+                                view.emit_action(action, win, view_cx);
+                            });
+                        }),
+                    )),
+            );
+        }
+
         if let Some(sheet) = modal_node {
             let e_scrim = emit_factory();
             workspace = workspace.child(
@@ -783,19 +917,27 @@ impl Render for GuesthouseView {
                     .right(px(18.0))
                     .max_w(px(420.0))
                     .rounded(px(10.0))
-                    .bg(if toast.is_error { p.red_bg } else { p.surface0 })
+                    .bg(p.modal_bg)
+                    .shadow_lg()
                     .border_1()
                     .border_color(if toast.is_error { p.red } else { p.border_strong })
                     .px(px(14.0))
                     .py(px(10.0))
                     .text_size(px(12.5))
-                    .text_color(p.text)
+                    .text_color(if toast.is_error { p.red } else { p.text })
                     .on_click(move |_, w, cx| e_toast(UiAction::DismissToast, w, cx))
                     .child(toast.message.clone()),
             );
         }
 
-        let root = div().size_full().flex().flex_col().text_color(p.text).child(titlebar).child(workspace);
+        let root = div()
+            .size_full()
+            .font_family(crate::theme::ui_font_family())
+            .flex()
+            .flex_col()
+            .text_color(p.text)
+            .child(titlebar)
+            .child(workspace);
         #[cfg(target_os = "linux")]
         self.activation.prepare(window);
         framed(root, &p, window)

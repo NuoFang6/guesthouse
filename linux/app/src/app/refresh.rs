@@ -71,6 +71,8 @@ pub struct Report {
     pub waiting: BTreeMap<String, String>,
     /// The running Windows machines with no task whose tools may be older than this build's.
     pub tools_owed: BTreeSet<String>,
+    /// Recent QEMU and Guesthouse daemon log lines for each machine (#997).
+    pub logs: BTreeMap<String, Vec<String>>,
     pub writes_at_look: u64,
 }
 
@@ -118,6 +120,13 @@ pub fn look(context: &Context, asked: Asked) -> Report {
         let said = guesthouse_app_core::started_on::waiting(context, machine).filter(|_| running)?;
         Some((machine.id.clone(), said))
     };
+    let logs: BTreeMap<String, Vec<String>> = machines
+        .iter()
+        .map(|machine| {
+            let found = &statuses[&machine.id];
+            (machine.id.clone(), super::logs::tail_for_machine(context, machine, found))
+        })
+        .collect();
     Report {
         counters: statuses.iter().filter_map(counted).collect(),
         waiting: machines.iter().filter_map(waiting).collect(),
@@ -126,6 +135,7 @@ pub fn look(context: &Context, asked: Asked) -> Report {
             .filter(|machine| owed(context, machine))
             .map(|machine| machine.id.clone())
             .collect(),
+        logs,
         pictures: machines.iter().filter_map(new_picture).collect(),
         open_windows,
         paused: running.iter().filter(paused).map(|machine| (**machine).clone()).collect(),

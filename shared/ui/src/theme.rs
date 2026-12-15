@@ -57,6 +57,10 @@ pub struct Palette {
     pub surface1: Rgba,
     pub border: Rgba,
     pub border_strong: Rgba,
+    /// Crisp 1px hairline rule for monolith grids and stage dividers (`ruxn.com` `--rule`).
+    pub rule: Rgba,
+    /// Focused accent border for the active monitor bezel and selected blade (`ruxn.com` `--hot`).
+    pub hot: Rgba,
     pub text: Rgba,
     pub subtext: Rgba,
     pub muted: Rgba,
@@ -99,8 +103,9 @@ impl Palette {
         os: WindowAppearance,
     ) -> Self {
         let os_is_dark = !matches!(os, WindowAppearance::Light | WindowAppearance::VibrantLight);
-        let opaque_modals = cfg!(any(target_os = "linux", target_os = "macos"));
-        let p = ThemePalette::build(flavor, accent, backdrop, custom, os_is_dark, opaque_modals);
+        // Window backdrop blur applies behind the window, not behind in-window overlays, so
+        // popups and sheets stay opaque on every OS to avoid unblurred text bleeding through.
+        let p = ThemePalette::build(flavor, accent, backdrop, custom, os_is_dark, true);
         Self {
             is_dark: p.is_dark,
             sidebar_bg: to_gpui(p.sidebar_bg),
@@ -111,6 +116,8 @@ impl Palette {
             surface1: to_gpui(p.surface1),
             border: to_gpui(p.border),
             border_strong: to_gpui(p.border_strong),
+            rule: to_gpui(p.rule),
+            hot: to_gpui(p.hot),
             well_bg: to_gpui(p.well_bg),
             text: to_gpui(p.text),
             subtext: to_gpui(p.subtext),
@@ -130,42 +137,15 @@ impl Palette {
     }
 }
 
-/// The family fixed-width text is drawn in (a command to copy, a recipe's script), resolved once.
+/// The geometric UI font family bundled with the app (`Space Grotesk`).
+pub fn ui_font_family() -> &'static str {
+    "Space Grotesk"
+}
+
+/// The fixed-width font family bundled with the app (`JetBrains Mono`), for telemetry, eyebrows,
+/// commands, and runtime logs.
 pub fn monospace_family() -> &'static str {
-    static FAMILY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    FAMILY.get_or_init(resolve_monospace)
-}
-
-#[cfg(target_os = "linux")]
-fn resolve_monospace() -> String {
-    use std::process::Command;
-    let output = |program: &str, args: &[&str]| {
-        let out = Command::new(program).args(args).output().ok().filter(|out| out.status.success())?;
-        Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
-    let chosen = output("gsettings", &["get", "org.gnome.desktop.interface", "monospace-font-name"])
-        .map(|line| {
-            let name = line.trim_matches('\'');
-            name.rsplit_once(' ')
-                .filter(|(_, size)| size.parse::<f32>().is_ok())
-                .map_or(name, |(name, _)| name)
-                .to_owned()
-        })
-        .filter(|name| !name.is_empty() && !name.contains(','));
-    let pattern = chosen.map_or_else(|| "monospace".to_owned(), |name| format!("{name},monospace"));
-    output("fc-match", &["-f", "%{family[0]}", &pattern])
-        .filter(|family| !family.is_empty())
-        .unwrap_or_else(|| "monospace".to_owned())
-}
-
-#[cfg(target_os = "macos")]
-fn resolve_monospace() -> String {
-    "SF Mono".to_owned()
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn resolve_monospace() -> String {
-    "Consolas".to_owned()
+    "JetBrains Mono"
 }
 
 #[cfg(test)]
@@ -196,9 +176,9 @@ mod tests {
         assert_eq!(resolve_flavor(ThemeFlavor::Custom, WindowAppearance::Light), ThemeFlavor::Custom);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
-    fn sheets_are_opaque_over_a_see_through_window_on_linux() {
+    fn sheets_are_opaque_over_a_see_through_window() {
         for backdrop in [BackdropMode::FrostedGlass, BackdropMode::Subtle] {
             for flavor in [ThemeFlavor::Dark, ThemeFlavor::Light] {
                 let p = Palette::build(

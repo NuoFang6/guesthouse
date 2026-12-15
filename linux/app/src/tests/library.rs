@@ -91,6 +91,7 @@ fn a_failed_start_says_why_on_the_machine_and_in_a_toast() {
         counters: Default::default(),
         waiting: Default::default(),
         tools_owed: Default::default(),
+        logs: Default::default(),
         writes_at_look: app.writes,
     })));
     let model = crate::view_model::build(&app);
@@ -284,6 +285,7 @@ fn a_running_machine_gets_this_builds_tools_once_for_its_run() {
             counters: Default::default(),
             waiting: Default::default(),
             tools_owed: ["w11".to_owned()].into(),
+            logs: Default::default(),
             writes_at_look: app.writes,
         })));
         app.jobs.take().into_iter().map(|job| job.what).collect::<Vec<_>>()
@@ -312,4 +314,63 @@ fn a_running_machine_gets_this_builds_tools_once_for_its_run() {
     assert_eq!(look(&mut app, second, false), ["guest tools w11"], "a new run of the VM");
     app.look_only = true;
     assert!(look(&mut app, seen(42, 3000), false).is_empty());
+}
+
+#[test]
+fn power_menu_offers_graceful_and_forced_options_and_dispatches_each() {
+    use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction, PowerAsk};
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    // Stopped machine has no power menu.
+    assert!(crate::view_model::build(&app).machines[0].power_menu.is_empty());
+
+    app.entry_mut("w11").unwrap().status = Status { state: State::Running, ..Status::default() };
+    let model = crate::view_model::build(&app);
+    let asks: Vec<PowerAsk> = model.machines[0].power_menu.iter().map(|i| i.ask).collect();
+    assert_eq!(asks, [PowerAsk::ShutDown, PowerAsk::Restart, PowerAsk::ForceRestart, PowerAsk::ForceOff]);
+
+    act(&mut app, UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power("w11".into(), PowerAsk::Restart))));
+    assert!(app.jobs.whats().contains(&"restart w11".to_owned()));
+
+    act(
+        &mut app,
+        UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power("w11".into(), PowerAsk::ForceRestart))),
+    );
+    assert!(app.jobs.whats().contains(&"force_restart w11".to_owned()));
+
+    let model = act(
+        &mut app,
+        UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power("w11".into(), PowerAsk::ForceOff))),
+    );
+    assert_eq!(app.question, Some(Question::ForceOff("w11".into())));
+    assert_eq!(model.dialog.expect("force off confirm").confirm_label, "Force Off");
+}
+
+#[test]
+fn gpu_info_lives_in_graphics_box_and_activity_log_reads_real_logs() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.entry_mut("w11").unwrap().status = Status {
+        state: State::Running,
+        guest_gpu: "GPU: AMD Radeon AI PRO R9700 · Driver 32.0".into(),
+        ..Status::default()
+    };
+    let kept = guesthouse_app_core::kept_logs::kept_folder(&app.context, "w11");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("qemu.log"), "char device redirected to /dev/pts/4\n").unwrap();
+    std::fs::write(kept.join(guesthouse_app_core::daemon::OUTPUT_FILE), "guesthouse-gpu ready\n").unwrap();
+
+    let tailed = crate::app::logs::tail_for_machine(
+        &app.context,
+        &app.entry("w11").unwrap().machine,
+        &app.entry("w11").unwrap().status,
+    );
+    assert!(tailed.iter().any(|l| l.contains("[qemu] char device redirected")));
+    assert!(tailed.iter().any(|l| l.contains("[daemon] guesthouse-gpu ready")));
+
+    app.entry_mut("w11").unwrap().logs = tailed;
+    let model = crate::view_model::build(&app);
+    assert!(model.machines[0].graphics_detail.contains("AMD Radeon AI PRO R9700"));
+    assert!(model.machines[0].activity_lines.iter().any(|l| l.contains("[qemu]")));
+    assert!(model.machines[0].activity_lines.iter().any(|l| l.contains("[daemon]")));
 }

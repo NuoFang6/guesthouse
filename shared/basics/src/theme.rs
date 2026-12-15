@@ -54,12 +54,12 @@ pub struct CustomThemeColors {
 }
 
 impl CustomThemeColors {
-    /// Default OLED dark starter hex palette.
+    /// Default obsidian dark starter hex palette.
     pub fn dark_preset() -> Self {
         Self {
-            bg: "#050507".into(),
-            surface: "#111116".into(),
-            text: "#f2f4f8".into(),
+            bg: "#06060b".into(),
+            surface: "#0a0b12".into(),
+            text: "#f3f5fc".into(),
             accent: "#89b4fa".into(),
         }
     }
@@ -69,7 +69,7 @@ impl CustomThemeColors {
         Self {
             bg: "#eff1f5".into(),
             surface: "#ffffff".into(),
-            text: "#4c4f69".into(),
+            text: "#181a28".into(),
             accent: "#1e66f5".into(),
         }
     }
@@ -120,7 +120,7 @@ pub enum BackdropMode {
     FrostedGlass,
     /// Blurred backdrop with higher surface opacity.
     Subtle,
-    /// Opaque surface without blur.
+    /// Opaque obsidian or light surface without blur.
     Solid,
 }
 
@@ -222,21 +222,21 @@ struct FlavorTokens {
 
 const DARK: FlavorTokens = FlavorTokens {
     is_dark: true,
-    mantle: 0x050507,
-    base: 0x09090c,
-    card: 0x111116,
-    surface0: 0x191920,
-    surface1: 0x24242e,
-    text: 0xf2f4f8,
-    subtext: 0xc8ccd8,
-    muted: 0x9095a5,
+    mantle: 0x040407,
+    base: 0x06060b,
+    card: 0x0a0b12,
+    surface0: 0x11131f,
+    surface1: 0x1a1d2d,
+    text: 0xf3f5fc,
+    subtext: 0xc4c9d8,
+    muted: 0x888ea3,
     blue: 0x89b4fa,
     mauve: 0xcba6f7,
     lavender: 0xb4befe,
     green: 0xa6e3a1,
     amber: 0xf9e2af,
     red: 0xf38ba8,
-    on_accent: 0x050507,
+    on_accent: 0x040508,
 };
 
 const LIGHT: FlavorTokens = FlavorTokens {
@@ -244,16 +244,16 @@ const LIGHT: FlavorTokens = FlavorTokens {
     mantle: 0xe6e9ef,
     base: 0xeff1f5,
     card: 0xffffff,
-    surface0: 0xdce0e8,
-    surface1: 0xccd0da,
-    text: 0x4c4f69,
-    subtext: 0x5c5f77,
-    muted: 0x6c6f85,
+    surface0: 0xe4e7ef,
+    surface1: 0xd4d9e4,
+    text: 0x181a28,
+    subtext: 0x464962,
+    muted: 0x676b82,
     blue: 0x1e66f5,
     mauve: 0x8839ef,
     lavender: 0x7287fd,
-    green: 0x40a02b,
-    amber: 0xdf8e1d,
+    green: 0x268018,
+    amber: 0xb36b00,
     red: 0xd20f39,
     on_accent: 0xffffff,
 };
@@ -270,6 +270,10 @@ pub struct ThemePalette {
     pub surface1: Color,
     pub border: Color,
     pub border_strong: Color,
+    /// Crisp 1px hairline divider used in monolith grids and stage seams (`ruxn.com` `--rule`).
+    pub rule: Color,
+    /// Focused accent rim for the live monitor bezel and active blade (`ruxn.com` `--hot`).
+    pub hot: Color,
     pub text: Color,
     pub subtext: Color,
     pub muted: Color,
@@ -363,10 +367,15 @@ impl ThemePalette {
             (BackdropMode::Solid, _) => (1.0, 1.0, 1.0, 1.0, 1.0),
         };
         let modal_a = if opaque_modals { 1.0 } else { modal_a };
-        let (border_rgb, border_a, border_strong_a, hover_rgb, hover_a) = if t.is_dark {
-            (0xffffff, 0.10, 0.18, 0xffffff, 0.08)
+        let (border_rgb, border_a, border_strong_a, hover_rgb, hover_a, rule_rgb) = if t.is_dark {
+            (0xffffff, 0.09, 0.17, 0xffffff, 0.06, 0x181a26)
         } else {
-            (0x000000, 0.10, 0.18, 0x000000, 0.06)
+            (0x141724, 0.10, 0.18, 0x141724, 0.055, 0xd5d9e3)
+        };
+        let hot_rgb = if t.is_dark {
+            blend_rgb(accent_rgb, 0x06060b, 0.45)
+        } else {
+            blend_rgb(accent_rgb, 0xffffff, 0.30)
         };
 
         Self {
@@ -379,22 +388,24 @@ impl ThemePalette {
             surface1: Color::from_rgb_alpha(t.surface1, surf0_a),
             border: Color::from_rgb_alpha(border_rgb, border_a),
             border_strong: Color::from_rgb_alpha(border_rgb, border_strong_a),
-            well_bg: Color::from_rgb_alpha(t.mantle, 0.8),
+            rule: Color::from_rgb_alpha(rule_rgb, 1.0),
+            hot: Color::from_rgb_alpha(hot_rgb, 1.0),
+            well_bg: Color::from_rgb_alpha(t.mantle, if t.is_dark { 0.96 } else { 0.85 }),
             text: Color::from_rgb_alpha(t.text, 1.0),
             subtext: Color::from_rgb_alpha(t.subtext, 1.0),
             muted: Color::from_rgb_alpha(t.muted, 1.0),
             accent: Color::from_rgb_alpha(accent_rgb, 1.0),
-            accent_bg: Color::from_rgb_alpha(accent_rgb, if t.is_dark { 0.18 } else { 0.14 }),
+            accent_bg: Color::from_rgb_alpha(accent_rgb, if t.is_dark { 0.14 } else { 0.12 }),
             on_accent: Color::from_rgb_alpha(t.on_accent, 1.0),
             green: Color::from_rgb_alpha(t.green, 1.0),
-            green_bg: Color::from_rgb_alpha(t.green, if t.is_dark { 0.16 } else { 0.14 }),
+            green_bg: Color::from_rgb_alpha(t.green, if t.is_dark { 0.14 } else { 0.12 }),
             amber: Color::from_rgb_alpha(t.amber, 1.0),
-            amber_bg: Color::from_rgb_alpha(t.amber, if t.is_dark { 0.16 } else { 0.14 }),
+            amber_bg: Color::from_rgb_alpha(t.amber, if t.is_dark { 0.15 } else { 0.13 }),
             red: Color::from_rgb_alpha(t.red, 1.0),
-            red_bg: Color::from_rgb_alpha(t.red, if t.is_dark { 0.18 } else { 0.14 }),
+            red_bg: Color::from_rgb_alpha(t.red, if t.is_dark { 0.16 } else { 0.13 }),
             modal_scrim: Color::from_rgb_alpha(
-                if t.is_dark { 0x040406 } else { 0x1e2030 },
-                if t.is_dark { 0.58 } else { 0.36 },
+                if t.is_dark { 0x030306 } else { 0x181a28 },
+                if t.is_dark { 0.70 } else { 0.36 },
             ),
             hover_bg: Color::from_rgb_alpha(hover_rgb, hover_a),
         }

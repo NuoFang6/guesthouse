@@ -3,7 +3,7 @@
 use crate::model::{AppModel, UiAction};
 use crate::text_field::FieldText;
 use crate::text_input::{FieldFocus, TextFieldId};
-use crate::theme::Palette;
+use crate::theme::{Palette, monospace_family, with_alpha};
 use gpui::{
     AnyElement, ClickEvent, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
@@ -21,46 +21,93 @@ pub enum BtnKind {
 /// Callback signature invoked by shared stateless helper widgets.
 pub type Emit<'a> = &'a dyn Fn(UiAction);
 
-/// Standard padded surface card.
+/// Standard padded surface card with crisp `ruxn.com` hairline border.
 pub fn card(p: &Palette) -> Div {
     div()
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .rounded(px(12.0))
+        .rounded(px(16.0))
         .bg(p.card_bg)
         .border_1()
-        .border_color(p.border)
-        .p(px(16.0))
+        .border_color(p.rule)
+        .p(px(18.0))
         .flex()
         .flex_col()
         .gap(px(12.0))
 }
 
-/// Compact section header with uppercase or medium label and optional right note.
+/// Signature 1px hairline grid container (`ruxn.com` `.gridline` / monolith).
+///
+/// The background is painted on the rounded outer container itself rather than on square child
+/// cells, because GPUI clips `overflow_hidden()` to a rectangle and square child backgrounds
+/// would otherwise bleed into the four outer corners.
+pub fn monolith(p: &Palette) -> Div {
+    div().w_full().min_w_0().rounded(px(16.0)).bg(p.card_bg).border_1().border_color(p.rule).flex()
+}
+
+/// One transparent cell inside a [`monolith`] 1px hairline container.
+pub fn monolith_cell(_p: &Palette) -> Div {
+    div().min_w_0().p(px(14.0)).flex().flex_col().gap(px(4.0))
+}
+
+/// Tracked monospace uppercase eyebrow label (`ruxn.com` `.eyebrow`).
+pub fn eyebrow(label: &str, color: Rgba) -> Div {
+    div()
+        .font_family(monospace_family())
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(color)
+        .child(label.to_uppercase())
+}
+
+/// Compact section header with title and optional mono right note.
 pub fn card_header(title: &str, right: Option<&str>, p: &Palette) -> Div {
-    let mut row = div().w_full().flex().items_center().justify_between();
+    let mut row = div().w_full().flex().items_center().justify_between().gap(px(8.0));
     row = row.child(
         div()
-            .text_size(px(13.0))
+            .text_size(px(13.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(p.text)
             .child(title.to_string()),
     );
     if let Some(hint) = right {
-        row = row.child(div().text_size(px(11.0)).text_color(p.muted).child(hint.to_string()));
+        row = row.child(
+            div()
+                .font_family(monospace_family())
+                .text_size(px(11.0))
+                .text_color(p.muted)
+                .child(hint.to_string()),
+        );
     }
     row
 }
 
 /// Rounded status pill with an optional colored dot.
 pub fn pill_badge(label: &str, fg: Rgba, bg: Rgba, with_dot: bool) -> Div {
-    let mut row = div().px(px(9.0)).py(px(3.0)).rounded_full().bg(bg).flex().items_center().gap(px(6.0));
+    let mut row = div()
+        .px(px(10.0))
+        .py(px(3.5))
+        .rounded_full()
+        .bg(bg)
+        .border_1()
+        .border_color(with_alpha(
+            ((fg.r * 255.0) as u32) << 16 | ((fg.g * 255.0) as u32) << 8 | ((fg.b * 255.0) as u32),
+            0.35,
+        ))
+        .flex()
+        .items_center()
+        .gap(px(6.0));
     if with_dot {
         row = row.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(fg));
     }
     row.child(
-        div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(fg).child(label.to_string()),
+        div()
+            .font_family(monospace_family())
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(fg)
+            .child(label.to_string()),
     )
 }
 
@@ -68,9 +115,9 @@ pub fn pill_badge(label: &str, fg: Rgba, bg: Rgba, with_dot: bool) -> Div {
 pub fn setting_row(title: &str, subtitle: &str, right: AnyElement, p: &Palette) -> Div {
     div()
         .w_full()
-        .py(px(8.0))
+        .py(px(9.0))
         .border_t_1()
-        .border_color(p.border)
+        .border_color(p.rule)
         .flex()
         .items_center()
         .justify_between()
@@ -100,9 +147,9 @@ pub fn setting_row(title: &str, subtitle: &str, right: AnyElement, p: &Palette) 
 pub fn setting_block(title: &str, subtitle: &str, below: AnyElement, p: &Palette) -> Div {
     div()
         .w_full()
-        .py(px(8.0))
+        .py(px(9.0))
         .border_t_1()
-        .border_color(p.border)
+        .border_color(p.rule)
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -169,7 +216,7 @@ pub fn action_btn(
     btn
 }
 
-/// Click-capable pill/button using an explicit `on_click` callback.
+/// Click-capable button: full-pill (`999px`) on Primary CTAs, crisp `9px` radius on dense controls.
 pub fn clickable_btn(
     id: impl Into<SharedString>,
     label: &str,
@@ -179,19 +226,20 @@ pub fn clickable_btn(
     on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     let (bg, fg, border) = match (kind, enabled) {
-        (_, false) => (p.surface0, p.muted, p.border),
+        (_, false) => (p.surface0, p.muted, p.rule),
         (BtnKind::Primary, true) => (p.accent, p.on_accent, p.accent),
         (BtnKind::Secondary, true) => (p.surface0, p.text, p.border_strong),
         (BtnKind::Danger, true) => (p.red_bg, p.red, p.red),
         (BtnKind::Ghost, true) => (gpui::rgba(0x00000000), p.subtext, gpui::rgba(0x00000000)),
     };
-
+    let is_primary = kind == BtnKind::Primary;
     let mut btn = div()
         .id(id.into())
         .flex_shrink_0()
-        .h(px(30.0))
-        .px(px(11.0))
-        .rounded(px(7.0))
+        .h(px(if is_primary { 34.0 } else { 31.0 }))
+        .px(px(if is_primary { 16.0 } else { 12.0 }))
+        .when(is_primary, |d| d.rounded_full())
+        .when(!is_primary, |d| d.rounded(px(9.0)))
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -200,12 +248,46 @@ pub fn clickable_btn(
         .justify_center()
         .whitespace_nowrap()
         .text_size(px(12.5))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(if is_primary { FontWeight::BOLD } else { FontWeight::MEDIUM })
         .text_color(fg)
         .child(label.to_string());
 
     if enabled {
-        btn = btn.cursor(CursorStyle::PointingHand).hover(move |s| s.opacity(0.88)).on_click(on_click);
+        btn = btn.cursor(CursorStyle::PointingHand).hover(move |s| s.opacity(0.9)).on_click(on_click);
+    }
+    btn
+}
+
+/// Full-pill secondary outline button for hero stage actions (`Shut Down`, `Pause`, etc.).
+pub fn pill_btn(
+    id: impl Into<SharedString>,
+    label: &str,
+    enabled: bool,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let (bg, fg, border) =
+        if enabled { (p.card_bg, p.text, p.border_strong) } else { (p.surface0, p.muted, p.rule) };
+    let hover_bg = p.hover_bg;
+    let mut btn = div()
+        .id(id.into())
+        .flex_shrink_0()
+        .h(px(34.0))
+        .px(px(15.0))
+        .rounded_full()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .whitespace_nowrap()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .child(label.to_string());
+    if enabled {
+        btn = btn.cursor(CursorStyle::PointingHand).hover(move |s| s.bg(hover_bg)).on_click(on_click);
     }
     btn
 }

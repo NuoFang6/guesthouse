@@ -58,9 +58,11 @@ impl App {
             let open = report.open_windows.get(id).cloned().unwrap_or_default();
             let counted = report.counters.get(id).copied();
             let waiting = report.waiting.get(id).cloned();
+            let logs = report.logs.get(id).cloned().unwrap_or_default();
             if let Some(entry) = self.entry_mut(id) {
                 entry.open = open;
                 entry.waiting = waiting;
+                entry.logs = logs;
                 entry.taking = counted.map(|(at, now)| {
                     let before = entry.counters.as_ref();
                     let elapsed = before.map_or_else(Default::default, |(then, _)| at.duration_since(*then));
@@ -204,6 +206,23 @@ impl App {
             self.launch_on(id, "stop");
         } else if entry.status.state != State::Off {
             self.ask(Question::ForceOff(id.to_owned()));
+        }
+    }
+
+    /// Answers the split power menu's ACPI shutdown, ACPI restart, force restart, and force off (#1003).
+    pub fn power_machine(&mut self, id: &str, ask: guesthouse_ui::areas::dialogs::PowerAsk) {
+        use guesthouse_ui::areas::dialogs::PowerAsk;
+        let Some(entry) = self.entry(id) else { return };
+        let state = entry.status.state;
+        let busy = entry.status.busy;
+        match ask {
+            PowerAsk::ShutDown => self.stop_machine(id),
+            PowerAsk::Restart if state == State::Running && !busy => self.launch_on(id, "restart"),
+            PowerAsk::ForceRestart if matches!(state, State::Running | State::Starting) => {
+                self.launch_on(id, "force_restart");
+            }
+            PowerAsk::ForceOff if state != State::Off => self.ask(Question::ForceOff(id.to_owned())),
+            _ => {}
         }
     }
 

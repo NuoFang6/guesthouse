@@ -17,7 +17,8 @@ use guesthouse_ui::{
     HostText, MachineGlyph, MachineIcon, MachineStatus, MachineTint, MachineVm, NetworkDraftVm, NewMachineVm,
     NewSystemOption, PaletteEntryVm, PaletteVm, PathKind, PathRequest, PortForwardVm, RemoteDeviceVm,
     ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ThemeFlavor,
-    ToastVm, areas::devices::IconPickerVm, areas::display::ScreenSizeVm,
+    ToastVm, areas::devices::IconPickerVm, areas::dialogs::PowerAsk, areas::display::ScreenSizeVm,
+    model::PowerEntryVm,
 };
 
 const STATE: &str = "GUESTHOUSE_APP_PREVIEW";
@@ -48,7 +49,7 @@ pub fn model_from_env() -> AppModel {
         _ => ThemeFlavor::System,
     };
     model.backdrop = match std::env::var(BACKDROP).as_deref() {
-        Ok("solid") => BackdropMode::Solid,
+        Ok("frosted") => BackdropMode::FrostedGlass,
         Ok("subtle") => BackdropMode::Subtle,
         _ => BackdropMode::FrostedGlass,
     };
@@ -160,10 +161,20 @@ fn base(name: &str, system: &str, tag: &str, status: MachineStatus) -> MachineVm
         access_summary: if on { "Ready".to_owned() } else { "Off".to_owned() },
         access_detail: "Screen and Remote Desktop".to_owned(),
         activity_lines: vec![
-            "13:02 Started.".to_owned(),
-            "13:02 The guest's driver answered.".to_owned(),
-            "13:03 Screen 2560 x 1440 at 144 Hz.".to_owned(),
+            "[qemu] qmp: RESUME guest_state=running acpi_pm=ready".to_owned(),
+            "[daemon] gpu-pv attached RTX 5090 (0 faults, zero-copy)".to_owned(),
+            "[daemon] swapchain 2560x1440 @ 144 Hz active".to_owned(),
         ],
+        power_menu: if on {
+            vec![
+                PowerEntryVm { label: "Shut Down".into(), ask: PowerAsk::ShutDown, enabled: true },
+                PowerEntryVm { label: "Restart".into(), ask: PowerAsk::Restart, enabled: true },
+                PowerEntryVm { label: "Force Restart".into(), ask: PowerAsk::ForceRestart, enabled: true },
+                PowerEntryVm { label: "Force Off".into(), ask: PowerAsk::ForceOff, enabled: true },
+            ]
+        } else {
+            Vec::new()
+        },
         hardware: hardware(),
         network: network(),
         storage: storage(),

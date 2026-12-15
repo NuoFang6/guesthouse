@@ -120,16 +120,10 @@ impl AppModel {
         }
     }
 
-    /// The titlebar offers the shown machine's Start or Stop and Show Screen. Overview's own card
-    /// has them already, so there they are left out of the titlebar, as Settings and Report are
-    /// kept in one place (#1049). A machine that installs has neither on that card, and keeps them.
+    /// Machine actions (`Open Screen`, `Start`, `Shut Down`) live once in the page masthead
+    /// (Overview and sub-tab header), never duplicated in the titlebar (#1049).
     pub fn titlebar_has_machine_buttons(&self) -> bool {
-        let Some(m) = self.current_machine() else { return false };
-        let card_has_them = self.service == ServiceView::Ready
-            && m.install_view.is_none()
-            && self.shown_tab() == TabId::Overview
-            && !matches!(m.status, MachineStatus::Installing { .. });
-        !card_has_them
+        false
     }
 
     /// Count of actively running or starting machines.
