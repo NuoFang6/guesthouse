@@ -107,6 +107,14 @@ linear FP16 and BT.2100 PQ output slots.
 
 The user-mode driver hands Direct3D 11 to DXMT, which turns it into Metal. Metal here isn't macOS's: it's `winemetal.dll`, which writes what the Mac's GPU should do as Kosmodrom's records, into memory the kernel driver shares with the host. The kernel driver sets that up and shows the frames.
 
+## Experimental shared heap pool
+
+Set `RUXN_HEAP_POOL=1` for a 64-bit guest process to reuse shared heaps of 4 to 8 MiB.
+The pool is off by default. It can hold up to eight 36 MiB regions per process.
+Below 256 MiB of available guest RAM it stops growing and releases empty regions
+on the next periodic check during GPU retirement. Other allocations can still use
+dedicated regions outside this limit.
+
 ## Build
 
 See [BUILDING.md](BUILDING.md). In short: it builds on a Mac, with llvm-mingw for the user-mode parts and clang with Microsoft's driver kit for the kernel driver. The kit can't be in this repo, so you fetch it yourself.

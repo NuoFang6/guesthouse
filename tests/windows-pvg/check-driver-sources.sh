@@ -11,6 +11,8 @@
 # 3. INFO and PVG_INFO answer only an administrator with their counters, and
 #    UMD_NOTE records the caller's own process id.
 #
+# 4. Shared heaps respect alignment, retirement, pressure and pool limits.
+#
 # Usage: check-driver-sources.sh
 set -eu
 
@@ -19,6 +21,26 @@ drv=$root/guest/drivers/windows-pvg
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fail=0
+
+# Exercise the driver's actual allocator, object lifetime and buffer offsets.
+# Omit Windows-only dependencies and supply the platform calls in shared-heaps.c.
+wm="$drv/dxmt-win"
+sed -n '/^enum wm_kosm_subkind {/,/^};/p; /^struct wm_kosm_slab;$/p; /^struct wm_kosm_obj {/,/^};/p' \
+	"$wm/wm_kosm.h" > "$work/pool-types.inc"
+{
+	sed -n '/^#ifdef _WIN64$/,/^struct stage_entry {/p; /^struct stage_entry {/q' "$wm/wm_kosm.c" | sed '$d'
+	sed -n '/^static struct wm_kosm_slab slabs/,/^static uint64_t retire_earliest/p
+		/^static ULONG64 align_up_u64(/,/^}/p
+		/^uint64_t wm_kosm_last_commit(/,/^uint32_t wm_kosm_vs_table(/ { /^uint32_t wm_kosm_vs_table(/!p; }' "$wm/wm_kosm.c"
+	cat "$wm/wm_kosm_slabs.inc"
+	sed -n '/^static ULONG64 align_up(/,/^}/p' "$wm/wm_kosm_res.c"
+	sed -n '/^obj_handle_t wm_kosm_new_heap(/,/^}/p
+		/^obj_handle_t wm_kosm_heap_new_buffer(/,/^}/p' "$wm/wm_kosm_heaps.inc"
+	sed -n '/^obj_handle_t wm_kosm_destroy_object(/,/^}/p' "$wm/wm_kosm_state.c"
+	sed -n '/^bool wm_kosm_buf_info(/,/^}/p' "$wm/wm_kosm_cb.c"
+} > "$work/pool.inc"
+cc -std=c17 -Wall -Wextra -Werror -I "$work" "$root/tests/windows-pvg/shared-heaps.c" -o "$work/shared-heaps"
+"$work/shared-heaps"
 
 # Headers the sources include that are not in the repo (Windows', the C
 # library's) become empty files, so that the preprocessor can run without

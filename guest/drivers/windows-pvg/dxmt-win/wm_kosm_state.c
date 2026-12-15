@@ -860,7 +860,9 @@ obj_handle_t wm_kosm_destroy_object(obj_handle_t h)
 	case WK_HEAP:
 		if (k->owns_id && k->id)
 			wm_kosm_defer_id_destroy(k->id, after);
-		if (k->own_region && k->region_id)
+		if (k->slab)
+			wm_kosm_shared_free_deferred(k->slab, k->slab_offset, k->slab_alloc_size, after);
+		else if (k->own_region && k->region_id)
 			wm_kosm_region_free_deferred(k->region_id, k->region_serial, after);
 		break;
 	case WK_BUFFER:
