@@ -3,11 +3,12 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const OBJECTIVE_C: [&str; 9] = [
+const OBJECTIVE_C: [&str; 10] = [
     "shim/presenter.m",
     "shim/window.m",
     "shim/pill.m",
     "shim/helpers.m",
+    "shim/pasteboard.m",
     "shim/xpc.m",
     "shim/resources.m",
     "shim/resource_card.m",
@@ -65,12 +66,20 @@ fn compile(source: &str, arc: bool, out: &Path) -> PathBuf {
     ]);
     if arc {
         command.arg("-fobjc-arc");
+        if live_drag_test() {
+            command.arg("-DGH_TEST_FULL_DRAG");
+        }
     }
     run(command.args(["-c", source, "-o"]).arg(&object));
     object
 }
 
+fn live_drag_test() -> bool {
+    env::var("PROFILE").as_deref() == Ok("debug") && env::var("GH_TEST_FULL_DRAG").as_deref() == Ok("1")
+}
+
 fn main() {
+    println!("cargo:rerun-if-env-changed=GH_TEST_FULL_DRAG");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Info.plist");
     for file in OBJECTIVE_C.iter().chain(&C_SOURCES).chain(&HEADERS) {
@@ -82,6 +91,11 @@ fn main() {
 
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let mut objects: Vec<PathBuf> = OBJECTIVE_C.iter().map(|s| compile(s, true, &out)).collect();
+    if live_drag_test() {
+        println!("cargo:rerun-if-changed=tests/finder_drag.m");
+        println!("cargo:rustc-link-lib=framework=ApplicationServices");
+        objects.push(compile("tests/finder_drag.m", true, &out));
+    }
     objects.extend(C_SOURCES.iter().map(|s| compile(s, false, &out)));
 
     let library = out.join("libscreen_shim.a");

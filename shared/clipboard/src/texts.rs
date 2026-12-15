@@ -45,6 +45,13 @@ impl Texts {
         None
     }
 
+    /// The other kind took the clipboard (an image, at either end): no text is shared now, so the
+    /// next one goes even if it is the last one again, and what the guest copied before is older.
+    pub fn forget(&mut self) {
+        self.last = None;
+        self.for_host = None;
+    }
+
     /// The connection ended: the guest must say hello again before it is sent anything.
     pub fn hung_up(&mut self) {
         self.listening = false;

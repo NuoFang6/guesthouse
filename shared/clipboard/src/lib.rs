@@ -2,18 +2,24 @@
 //! The rules of sharing copied text between a host's clipboard and a guest's, whichever host and
 //! guest they are. What may pass (some text, not too much, no NUL from the guest), the wire format
 //! (one JSON object a line: `{"text":"..."}` and `{"hello":1}`), the state that keeps a text from
-//! going round twice, and the conversion between Linux and Windows line ends.
+//! going round twice, and the conversion between Linux and Windows line ends. Version 2 negotiates PNG,
+//! rich text, file copies and drag transfers. Binary bodies follow a JSON header.
+//! `Session` tracks both versions for a single port.
 //!
 //! Reaching the guest (a socket, an agent), the threads and the clock, and the setting that turns
 //! sharing on stay with each host, as they call the system.
 
 mod line_ends;
+mod session;
 #[cfg(test)]
 mod tests;
 mod texts;
+pub mod wire;
 
 pub use line_ends::{to_linux_line_ends, to_windows_line_ends};
+pub use session::{Arrival, FetchError, GuestOffer, Out, Session};
 pub use texts::Texts;
+pub use wire::ImageRefused;
 
 use guesthouse_basics::capped_line::read_capped_line;
 use std::io::{self, BufRead};

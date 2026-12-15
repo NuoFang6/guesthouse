@@ -6,13 +6,12 @@ use crate::chord::{
 };
 use crate::cursor::{CursorAppearance, GuestCursorGlyph, appearance};
 use crate::ffi::{
-    GHScreenUIPtr, cstr, gh_screen_pasteboard_change_count, gh_screen_pasteboard_get_string,
-    gh_screen_pasteboard_set_string, gh_screen_prefs_bool, gh_screen_ui_capture_pointer,
+    GHScreenUIPtr, cstr, gh_screen_prefs_bool, gh_screen_ui_capture_pointer,
     gh_screen_ui_make_first_responder, gh_screen_ui_query_view_metrics, gh_screen_ui_set_capture_badge,
-    gh_screen_ui_set_cursor, gh_screen_ui_set_pointer_note, gh_screen_ui_set_toolbar_state, take_libc_string,
+    gh_screen_ui_set_cursor, gh_screen_ui_set_pointer_note, gh_screen_ui_set_toolbar_state,
 };
+use crate::pasteboard::Bridge;
 use crate::sizing::ScreenPrefs;
-use guesthouse_core::clipboard::Clipboard;
 use guesthouse_core::input::{self, Button, Fit, Input, Pointer};
 use guesthouse_core::link::Link;
 use guesthouse_core::scroll::Gesture;
@@ -67,8 +66,7 @@ impl InputConn {
 
 pub struct InputState {
     pub conn: Option<InputConn>,
-    pub clipboard: Option<Clipboard>,
-    pub pasteboard_seen: Option<i64>,
+    pub clipboard: Option<Bridge>,
     pub captured: bool,
     pub pointer_taken: bool,
     pub pointer_inside: bool,
@@ -183,6 +181,11 @@ impl InputState {
             return;
         }
         if down {
+            if code == 53
+                && let Some(bridge) = self.clipboard.as_mut()
+            {
+                bridge.cancel();
+            }
             self.release_chord.key_down();
             if is_repeat {
                 return;
@@ -297,35 +300,24 @@ impl InputState {
     }
 
     pub fn sync_clipboard(&mut self, ui: GHScreenUIPtr, machine_folder: &str, clipboard_sock: Option<&str>) {
-        let Some(sock) = clipboard_sock else {
-            return;
-        };
-        if self.clipboard.is_none() {
-            let settings = PathBuf::from(machine_folder).join(guesthouse_core::store::MACHINE_FILE);
-            self.clipboard = Some(Clipboard::open(PathBuf::from(sock), settings));
+        let key = self.key_window;
+        if let Some(bridge) = self.shared_clipboard(machine_folder, clipboard_sock) {
+            bridge.sync(ui, key);
         }
-        let Some(cb) = self.clipboard.as_ref() else {
-            return;
-        };
-        if !cb.enabled() {
+    }
+
+    pub fn shared_clipboard(
+        &mut self,
+        machine_folder: &str,
+        clipboard_sock: Option<&str>,
+    ) -> Option<&mut Bridge> {
+        let sock = clipboard_sock?;
+        let settings = PathBuf::from(machine_folder).join(guesthouse_core::store::MACHINE_FILE);
+        if !guesthouse_core::store::clipboard_enabled(&settings) {
             self.clipboard = None;
-            return;
+            return None;
         }
-        if let Some(taken) = cb.take() {
-            let ctext = cstr(&taken);
-            unsafe { gh_screen_pasteboard_set_string(ctext.as_ptr()) };
-            self.pasteboard_seen = Some(unsafe { gh_screen_pasteboard_change_count() });
-        }
-        if self.key_window {
-            let cc = unsafe { gh_screen_pasteboard_change_count() };
-            if self.pasteboard_seen != Some(cc) {
-                self.pasteboard_seen = Some(cc);
-                if let Some(mac_text) = unsafe { take_libc_string(gh_screen_pasteboard_get_string()) } {
-                    cb.offer(&mac_text);
-                }
-            }
-        }
-        let _ = ui;
+        Some(self.clipboard.get_or_insert_with(|| Bridge::open(sock, settings)))
     }
 
     pub fn sync_toolbar(&self, ui: GHScreenUIPtr, running: bool, sound: bool) {

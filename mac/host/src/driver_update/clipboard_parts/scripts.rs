@@ -99,7 +99,7 @@ if ($named -ne ('"{0}"' -f $program)) { "$Result @FAILED@ 0xnorunkey"; exit 0 }
 # Someone signed in before it was named does not have it until they sign in again.
 $signedIn = @(Get-Process -Name explorer -ErrorAction SilentlyContinue).Count -gt 0
 $running = @(Get-Process -Name guesthouse-clipboard -ErrorAction SilentlyContinue).Count -gt 0
-if ($signedIn -and -not $running) { "$Result @OK@ @SIGN_IN@" } else { "$Result @OK@ @READY@" }
+if ($signedIn -and -not $running) { "$Result @OK@ @SIGN_IN@-v2" } else { "$Result @OK@ @READY@-v2" }
 "#
     .replace("@RESULT@", &CLIPBOARD_HELPER.result_line())
     .replace("@INSTALL@", CLIPBOARD_INSTALL_FILE)

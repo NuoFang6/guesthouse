@@ -4,10 +4,8 @@
 // The Mac app gives the machine a serial port of virtio's named com.ruxn.guesthouse.clipboard, which
 // virtio-win's serial driver (vioser) makes \\.\Global\<name>; this is its end in the guest, one in
 // each signed-in person's session, as the clipboard is the session's. Each way a line is one JSON
-// object: {"text":"..."} is what was just copied, and this end says {"hello":1} each time the Mac's
-// end is there, which the Mac answers with what its clipboard holds. Text only (CF_UNICODETEXT), of
-// at most 1 MiB in UTF-8, with no NUL: the rules of the Mac's core and of the Linux guest's helper
-// (guest/drivers/linux-pvg/package/desktop/clipboard), which this mirrors.
+// object. Old peers exchange text as before. After both advertise v2, bounded binary bodies
+// follow their JSON headers. See shared/clipboard/src/wire.rs and transfer.cs.
 //
 // Changes are heard with AddClipboardFormatListener, never looked for. Without the port (a machine
 // started by an app from before it, or no serial driver) it waits quietly and tries again.
@@ -54,7 +52,9 @@ static class ClipboardText
 // The lines that go over the port.
 static class Protocol
 {
-    public static readonly byte[] Hello = Encoding.ASCII.GetBytes("{\"hello\":1}\n");
+    const string Kinds = "\"kinds\":[\"text\",\"image/png\",\"text/rtf+plain\",\"files\",\"drop\",\"drag\"]}\n";
+    public static readonly byte[] Start = Encoding.ASCII.GetBytes("{\"hello\":2,\"start\":true," + Kinds);
+    public static readonly byte[] Hello = Encoding.ASCII.GetBytes("{\"hello\":2," + Kinds);
     static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
     public static byte[] TextLine(string text)
@@ -63,46 +63,134 @@ static class Protocol
         return Encoding.UTF8.GetBytes(Json().Serialize(message) + "\n");
     }
 
-    // The text a line from the Mac carries, or null when it is not a text line.
-    public static string TextOf(byte[] line)
+    public static byte[] Line(object value)
     {
-        try
-        {
-            var message = Json().DeserializeObject(StrictUtf8.GetString(line)) as IDictionary<string, object>;
-            object text;
-            return message != null && message.TryGetValue("text", out text) ? text as string : null;
-        }
-        catch (ArgumentException) { return null; }     // not JSON, or not UTF-8
+        return Encoding.UTF8.GetBytes(Json().Serialize(value) + "\n");
+    }
+
+    public static IDictionary<string, object> Parse(byte[] line)
+    {
+        try { return Json().DeserializeObject(StrictUtf8.GetString(line)) as IDictionary<string, object>; }
+        catch (ArgumentException) { return null; }
         catch (InvalidOperationException) { return null; }
+    }
+
+    public static bool TryGetDict(IDictionary<string, object> map, string key, out IDictionary<string, object> value)
+    {
+        object raw;
+        value = map != null && map.TryGetValue(key, out raw) ? raw as IDictionary<string, object> : null;
+        return value != null;
+    }
+
+    public static bool TryGetString(IDictionary<string, object> map, string key, out string value)
+    {
+        object raw;
+        value = map != null && map.TryGetValue(key, out raw) ? raw as string : null;
+        return value != null;
+    }
+
+    public static bool TryGetArray(IDictionary<string, object> map, string key, out object[] value)
+    {
+        object raw;
+        value = map != null && map.TryGetValue(key, out raw) ? raw as object[] : null;
+        return value != null;
+    }
+
+    public static bool TryGetInt64(IDictionary<string, object> map, string key, out long value)
+    {
+        value = 0;
+        object raw;
+        if (map == null || !map.TryGetValue(key, out raw) || raw == null) return false;
+        if (raw is int) { value = (int)raw; return true; }
+        if (raw is long) { value = (long)raw; return true; }
+        if (raw is decimal)
+        {
+            decimal d = (decimal)raw;
+            if (d == Math.Truncate(d) && d >= long.MinValue && d <= long.MaxValue) { value = (long)d; return true; }
+        }
+        return false;
+    }
+
+    public static bool TryGetInt32(IDictionary<string, object> map, string key, out int value)
+    {
+        value = 0;
+        long wide;
+        if (!TryGetInt64(map, key, out wide) || wide < int.MinValue || wide > int.MaxValue) return false;
+        value = (int)wide;
+        return true;
     }
 
     static JavaScriptSerializer Json()
     {
-        return new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        return new JavaScriptSerializer { MaxJsonLength = ClipboardText.MostLineBytes };
     }
 }
 
-// Cuts what the port gives into lines.
-sealed class LineSplitter
+// One read can end in a header or body, or contain the end of one item and the next.
+sealed class Frames
 {
-    readonly MemoryStream partial = new MemoryStream();
+    const int BodyIdleMs = 5000;
+    const int BodyWholeMs = 30000;
+    readonly MemoryStream line = new MemoryStream();
+    Item item;
+    int offset;
+    string checksum;
+    readonly Stopwatch age = new Stopwatch();
+    readonly Stopwatch idle = new Stopwatch();
 
-    public List<byte[]> Add(byte[] data, int count)
+    public bool Pending { get { return item != null || line.Length > 0; } }
+
+    public void CheckTime()
     {
-        var lines = new List<byte[]>();
-        int start = 0;
-        for (int i = 0; i < count; i++)
+        if (item != null && age.ElapsedMilliseconds > BodyWholeMs) throw new IOException("Incomplete body");
+        if (Pending && idle.ElapsedMilliseconds > BodyIdleMs) throw new IOException("Incomplete frame");
+    }
+
+    public void Add(byte[] bytes, int count, Action<IDictionary<string, object>> message, Action<Item, bool> put)
+    {
+        int at = 0;
+        while (at < count)
         {
-            if (data[i] != (byte)'\n') continue;
-            partial.Write(data, start, i - start);
-            lines.Add(partial.ToArray());
-            partial.SetLength(0);
-            start = i + 1;
+            if (item != null)
+            {
+                int n = Math.Min(item.Body.Length - offset, count - at);
+                Buffer.BlockCopy(bytes, at, item.Body, offset, n);
+                at += n;
+                offset += n;
+                if (offset == item.Body.Length)
+                {
+                    put(item, Item.Hash(item.Body) == checksum);
+                    item = null;
+                }
+                continue;
+            }
+            int end = Array.IndexOf(bytes, (byte)10, at, count - at);
+            int length = (end < 0 ? count : end) - at;
+            if (line.Length + length > ClipboardText.MostLineBytes) throw new IOException("Long header");
+            line.Write(bytes, at, length);
+            if (end < 0) break;
+            at = end + 1;
+            var header = Protocol.Parse(line.ToArray());
+            line.SetLength(0);
+            if (header == null) continue;
+            if (!header.ContainsKey("data")) { message(header); continue; }
+            IDictionary<string, object> data;
+            int size;
+            long id;
+            string kind, sum;
+            if (!Protocol.TryGetDict(header, "data", out data) ||
+                !Protocol.TryGetInt32(data, "bytes", out size) || size <= 0 || size > Item.Limit ||
+                !Protocol.TryGetString(data, "kind", out kind) || kind.Length == 0 ||
+                !Protocol.TryGetInt64(data, "id", out id) || id < 0 ||
+                !Protocol.TryGetString(data, "sha256", out sum) || sum.Length == 0)
+                throw new IOException("Invalid data header");
+            item = new Item { Kind = kind, Id = id, Body = new byte[size] };
+            if (item.Kind == Item.Drop) item.Target = ExplorerTarget.Capture();
+            checksum = sum;
+            offset = 0;
+            age.Restart();
         }
-        partial.Write(data, start, count - start);
-        // A line longer than any the Mac sends ends the conversation, as on Linux.
-        if (partial.Length > ClipboardText.MostLineBytes) throw new IOException("a line too long");
-        return lines;
+        if (count > 0 && Pending) idle.Restart();
     }
 }
 
@@ -128,25 +216,43 @@ sealed class MacPort
     const int ErrorCantWait = 554;
     const int ErrorOperationAborted = 995;
 
-    readonly Action<string> fromMac;
+    readonly Func<Item, bool> fromMac;
     readonly AutoResetEvent wake = new AutoResetEvent(false);
     readonly object gate = new object();
-    // Under `gate`: the text both ends have (in the Mac's form), what was copied here and is not
-    // sent yet, and whether the Mac has had this connection's hello.
-    string shared;
-    string waiting;
+    Item waiting, offered;
+    long nextId, withdrawn;
     bool talking;
+    readonly HashSet<string> kinds = new HashSet<string>();
 
-    public MacPort(Action<string> fromMac) { this.fromMac = fromMac; }
+    public MacPort(Func<Item, bool> fromMac) { this.fromMac = fromMac; }
+    public bool Supports(string kind) { lock (gate) return talking && kinds.Contains(kind); }
 
-    // Something was copied here. It goes when the Mac listens and does not have it already.
-    public void Copied(string macText)
+    public void Copied(Item item)
     {
         lock (gate)
         {
-            if (!talking || !ClipboardText.Passes(macText) || macText == shared) return;
-            shared = macText;
-            waiting = macText;
+            if (!talking || item == null) return;
+            if (item.Kind != null && !kinds.Contains(item.Kind)) item = new Item { Text = item.Text };
+            if (item.Kind == null && !ClipboardText.Passes(item.Text)) return;
+            Item last = waiting ?? offered;
+            if (last != null && item.Kind != null && item.Kind != Item.Drag &&
+                item.Kind == last.Kind && item.Body.Length == last.Body.Length &&
+                Item.Hash(item.Body) == Item.Hash(last.Body)) return;
+            item.Id = ++nextId;
+            waiting = item;
+            offered = null;
+        }
+        wake.Set();
+    }
+
+    public void CancelDrag()
+    {
+        lock (gate)
+        {
+            if (waiting != null && waiting.Kind == Item.Drag) waiting = null;
+            if (offered == null || offered.Kind != Item.Drag) return;
+            withdrawn = offered.Id;
+            offered = null;
         }
         wake.Set();
     }
@@ -183,7 +289,7 @@ sealed class MacPort
             try { Converse(port); }
             catch (IOException) { } // the Mac's end went: say hello again once it is back
             catch (OperationCanceledException) { }
-            lock (gate) { talking = false; waiting = null; }
+            finally { lock (gate) { talking = false; waiting = offered = null; withdrawn = 0; kinds.Clear(); } }
         }
     }
 
@@ -195,8 +301,8 @@ sealed class MacPort
         {
             try
             {
-                port.Write(Protocol.Hello, 0, Protocol.Hello.Length);
-                lock (gate) { talking = true; shared = null; waiting = null; }
+                port.Write(Protocol.Start, 0, Protocol.Start.Length);
+                lock (gate) { talking = true; waiting = offered = null; withdrawn = 0; kinds.Clear(); }
                 return;
             }
             catch (IOException e)
@@ -209,13 +315,14 @@ sealed class MacPort
 
     void Converse(FileStream port)
     {
-        var lines = new LineSplitter();
+        var lines = new Frames();
         var buffer = new byte[ReadBufferBytes];
         IAsyncResult reading = null;
         try
         {
             while (true)
             {
+                lines.CheckTime();
                 if (reading == null) reading = port.BeginRead(buffer, 0, buffer.Length, null, null);
                 int woke = WaitHandle.WaitAny(new WaitHandle[] { reading.AsyncWaitHandle, wake }, ProbeMs);
                 if (woke == 1)
@@ -225,18 +332,29 @@ sealed class MacPort
                 }
                 bool probed = woke == WaitHandle.WaitTimeout;
                 if (probed) Native.CancelIoEx(port.SafeFileHandle, IntPtr.Zero);
-                int count = FinishRead(port, reading);
+                int count = FinishRead(port, reading, probed);
                 reading = null;
-                // A read that ends by itself with nothing is the port saying it has no more.
-                if (count == 0 && !probed) throw new IOException("the port ended");
-                if (probed && count == 0)
+                // EndRead returning 0 bytes means the host disconnected, even if a probe raced with it.
+                // Exit Converse so Serve discards partial Frames and starts fresh with Protocol.Start.
+                if (count == 0) throw new IOException("the port ended");
+                if (count < 0)
                 {
-                    // Probe the write side: throws ErrorCantWait (554) if the Mac closed the socket,
-                    // or wakes a freshly reconnected Mac viewer that missed our initial hello.
-                    port.Write(Protocol.Hello, 0, Protocol.Hello.Length);
+                    if (!lines.Pending)
+                    {
+                        // Probe the write side only on a clean frame boundary so a reconnected host's
+                        // hello can never be swallowed as body bytes of a cancelled transfer.
+                        port.Write(Protocol.Hello, 0, Protocol.Hello.Length);
+                    }
                     continue;
                 }
-                foreach (byte[] line in lines.Add(buffer, count)) Received(line);
+                lines.Add(buffer, count, h => Received(port, h), (item, valid) => {
+                    if (item.Kind != Item.Drop && valid && Supports(item.Kind))
+                        lock (gate) { waiting = offered = null; }
+                    string error = !valid ? "Checksum mismatch" : !Supports(item.Kind) ? "Unsupported format" :
+                        fromMac(item) ? null : item.Refusal ?? "Invalid or busy clipboard";
+                    Write(port, error == null ? Protocol.Line(new { took = item.Id }) :
+                        Protocol.Line(new { refuse = new { id = item.Id, why = error } }));
+                });
             }
         }
         finally
@@ -252,31 +370,85 @@ sealed class MacPort
         }
     }
 
-    static int FinishRead(FileStream port, IAsyncResult reading)
+    static int FinishRead(FileStream port, IAsyncResult reading, bool probed)
     {
         try { return port.EndRead(reading); }
-        catch (OperationCanceledException) { return 0; }
+        catch (OperationCanceledException)
+        {
+            if (probed) return -1;
+            throw;
+        }
         catch (IOException e)
         {
-            if (Win32Error(e) == ErrorOperationAborted) return 0;
+            if (probed && Win32Error(e) == ErrorOperationAborted) return -1;
             throw;
         }
     }
 
-    void Received(byte[] line)
+    void Received(FileStream port, IDictionary<string, object> message)
     {
-        string text = Protocol.TextOf(line);
-        if (!ClipboardText.Passes(text)) return;
-        // What the Mac sent is newer than anything copied here and not sent yet.
-        lock (gate) { shared = text; waiting = null; }
-        fromMac(text);
+        if (message.ContainsKey("hello"))
+        {
+            long version;
+            object[] advertised;
+            lock (gate)
+            {
+                kinds.Clear();
+                if (Protocol.TryGetInt64(message, "hello", out version) && version >= 2 &&
+                    Protocol.TryGetArray(message, "kinds", out advertised))
+                {
+                    foreach (object entry in advertised)
+                    {
+                        var kind = entry as string;
+                        if (!string.IsNullOrEmpty(kind)) kinds.Add(kind);
+                    }
+                }
+            }
+        }
+        else if (message.ContainsKey("text"))
+        {
+            string text;
+            if (!Protocol.TryGetString(message, "text", out text) || !ClipboardText.Passes(text)) return;
+            lock (gate) { waiting = offered = null; }
+            fromMac(new Item { Text = text });
+        }
+        else if (message.ContainsKey("want"))
+        {
+            IDictionary<string, object> want;
+            long id;
+            string kind;
+            if (!Protocol.TryGetDict(message, "want", out want) ||
+                !Protocol.TryGetInt64(want, "id", out id) ||
+                !Protocol.TryGetString(want, "kind", out kind)) return;
+            Item current;
+            lock (gate) { current = offered; }
+            if (current == null || current.Id != id || current.Kind != kind)
+            {
+                Write(port, Protocol.Line(new { refuse = new { id, why = "No longer available" } }));
+                return;
+            }
+            Write(port, Protocol.Line(new { data = new { id, kind = current.Kind,
+                bytes = current.Body.Length, sha256 = Item.Hash(current.Body) } }));
+            Write(port, current.Body);
+        }
     }
 
     void SendWaiting(FileStream port)
     {
-        string text;
-        lock (gate) { text = waiting; waiting = null; }
-        if (text != null) Write(port, Protocol.TextLine(text));
+        Item item;
+        long gone;
+        lock (gate)
+        {
+            gone = withdrawn;
+            withdrawn = 0;
+            item = waiting;
+            waiting = null;
+            if (item != null && item.Kind != null) offered = item;
+        }
+        if (gone != 0) Write(port, Protocol.Line(new { gone }));
+        if (item == null) return;
+        Write(port, item.Kind == null ? Protocol.TextLine(item.Text) :
+            Protocol.Line(new { offer = new { id = item.Id, kind = item.Kind } }));
     }
 
     static void Write(FileStream port, byte[] line)
@@ -313,12 +485,14 @@ sealed class ClipboardWatcher : NativeWindow
     const int SetTries = 10;
     const int SetRetryMs = 100;
 
-    readonly Action<string> copied;
+    readonly MacPort port;
+    string stage;
+    uint sequence;
     readonly uint ourProcess = (uint)Process.GetCurrentProcess().Id;
 
-    public ClipboardWatcher(Action<string> copied)
+    public ClipboardWatcher(MacPort port)
     {
-        this.copied = copied;
+        this.port = port;
         CreateHandle(new CreateParams { Parent = MessageOnly });
         if (!Native.AddClipboardFormatListener(Handle)) throw new Win32Exception();
     }
@@ -331,16 +505,33 @@ sealed class ClipboardWatcher : NativeWindow
 
     void Changed()
     {
-        // Putting the Mac's text on the clipboard is heard here too: that is no copy.
-        if (SetHere()) return;
-        string text;
+        // OLE may issue several notifications for the same clipboard contents,
+        // including one while delayed formats are being rendered.
+        uint now = Native.GetClipboardSequenceNumber();
+        if (SetHere() || now == sequence) return;
+        sequence = now;
         try
         {
-            if (!Clipboard.ContainsText(TextDataFormat.UnicodeText)) return;
-            text = Clipboard.GetText(TextDataFormat.UnicodeText);
+            if (port.Supports(Item.Files) && Clipboard.ContainsFileDropList())
+            {
+                var files = Clipboard.GetFileDropList();
+                var paths = new string[files.Count];
+                files.CopyTo(paths, 0);
+                port.Copied(FileTree.Pack(paths, Item.Files));
+            }
+            else if (Clipboard.ContainsText())
+            {
+                string text = ClipboardText.ForMac(Clipboard.GetText());
+                if (!ClipboardText.Passes(text)) return;
+                port.Copied(port.Supports(Item.Rich) && Clipboard.ContainsText(TextDataFormat.Rtf)
+                    ? Item.Formatted(text, Clipboard.GetText(TextDataFormat.Rtf)) : new Item { Text = text });
+            }
+            else if (port.Supports(Item.Png) && Clipboard.ContainsImage())
+            {
+                using (var picture = Clipboard.GetImage()) port.Copied(Item.Picture(picture));
+            }
         }
-        catch (ExternalException) { return; } // another program held it; the next copy is heard
-        copied(ClipboardText.ForMac(text));
+        catch (Exception) { } // Busy clipboard, unsupported data or unreadable local file.
     }
 
     bool SetHere()
@@ -352,17 +543,71 @@ sealed class ClipboardWatcher : NativeWindow
         return process == ourProcess;
     }
 
-    public void Put(string macText)
+    public bool Put(Item item)
     {
-        var data = new DataObject(DataFormats.UnicodeText, ClipboardText.ForWindows(macText));
-        // Copied, so the text stays on the clipboard if this program ends.
-        try { Clipboard.SetDataObject(data, true, SetTries, SetRetryMs); }
-        catch (ExternalException) { }
+        string next = null;
+        System.Drawing.Bitmap picture = null;
+        try
+        {
+            var data = new DataObject();
+            if (item.Kind == Item.Drop)
+            {
+                item.Refusal = "Keep the target Explorer tab open and selected";
+                string target = item.Target.Folder();
+                item.Refusal = "Could not copy files to Windows";
+                FileTree.Place(item.Body, target, item.Target);
+                return true;
+            }
+            if (item.Kind == Item.Files)
+                data.SetData(DataFormats.FileDrop, FileTree.Unpack(item.Body, Path.GetTempPath(), out next));
+            else if (item.Kind == Item.Png)
+            {
+                picture = item.BitmapFromPng();
+                data.SetImage(picture);
+                data.SetData("PNG", false, new MemoryStream(item.Body));
+            }
+            else
+            {
+                if (item.Kind == Item.Rich)
+                {
+                    int split = Array.IndexOf(item.Body, (byte)0);
+                    if (split < 1 || item.Body.Length - split - 1 > 4 << 20) return false;
+                    item.Text = Item.Utf8.GetString(item.Body, 0, split);
+                    string rtf = Encoding.Default.GetString(item.Body, split + 1, item.Body.Length - split - 1);
+                    if (!rtf.StartsWith(@"{\rtf", StringComparison.Ordinal)) return false;
+                    data.SetData(DataFormats.Rtf, false, rtf);
+                }
+                if (!ClipboardText.Passes(item.Text)) return false;
+                data.SetText(ClipboardText.ForWindows(item.Text), TextDataFormat.UnicodeText);
+            }
+            Clipboard.SetDataObject(data, true, SetTries, SetRetryMs);
+            sequence = Native.GetClipboardSequenceNumber();
+            FileTree.Remove(stage);
+            stage = next;
+            next = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            // Diagnostics must not reveal guest paths or clipboard content.
+            if (item.Refusal != null)
+                item.Refusal += " (" + ex.GetBaseException().HResult.ToString("X8") + ")";
+            return false;
+        }
+        finally
+        {
+            if (picture != null) picture.Dispose();
+            FileTree.Remove(next);
+        }
     }
 }
 
 static class Native
 {
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+
     public const uint GenericRead = 0x80000000;
     public const uint GenericWrite = 0x40000000;
     public const uint OpenExisting = 3;
@@ -399,10 +644,17 @@ static class Program
             if (!first) return;
             var windowThread = new WindowsFormsSynchronizationContext();
             ClipboardWatcher watcher = null;
-            var port = new MacPort(text => windowThread.Post(_ => watcher.Put(text), null));
-            watcher = new ClipboardWatcher(port.Copied);
-            new Thread(port.Run) { IsBackground = true, Name = "Mac port" }.Start();
-            Application.Run();
+            var port = new MacPort(item => {
+                bool accepted = false;
+                windowThread.Send(_ => accepted = watcher.Put(item), null);
+                return accepted;
+            });
+            watcher = new ClipboardWatcher(port);
+            using (var edge = new MacEdge(port))
+            {
+                new Thread(port.Run) { IsBackground = true, Name = "Mac port" }.Start();
+                Application.Run();
+            }
         }
     }
 }

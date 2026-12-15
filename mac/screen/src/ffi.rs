@@ -260,7 +260,13 @@ unsafe extern "C" {
     ) -> *mut c_char;
 
     pub fn gh_screen_pasteboard_change_count() -> i64;
-    pub fn gh_screen_pasteboard_get_string() -> *mut c_char;
+    pub fn gh_screen_read_item(rich: bool, images: bool, kind: *mut c_int, len: *mut usize) -> *mut u8;
+    pub fn gh_screen_put_item(kind: c_int, bytes: *const u8, len: usize) -> bool;
+    pub fn gh_screen_confirm_files(ui: GHScreenUIPtr, change: i64);
+    pub fn gh_screen_drag_id(ui: GHScreenUIPtr) -> u64;
+    pub fn gh_screen_receive_files(ui: GHScreenUIPtr, json: *const c_char, drag: u64) -> bool;
+    #[cfg(test)]
+    pub fn gh_screen_test_pasteboard() -> c_int;
     pub fn gh_screen_pasteboard_set_string(text: *const c_char);
 
     pub fn guesthouse_agent_socket_path() -> *mut c_char;

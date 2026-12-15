@@ -210,7 +210,6 @@ impl ScreenSession {
                 input: Mutex::new(InputState {
                     conn: input_conn,
                     clipboard: None,
-                    pasteboard_seen: None,
                     captured: false,
                     pointer_taken: false,
                     pointer_inside: false,
@@ -680,6 +679,9 @@ impl ScreenSession {
         if let Some(h) = self.ticker_thread.lock().unwrap().take() {
             let _ = h.join();
         }
+        // The app owns the session until process exit. Release staged Finder
+        // files explicitly once the clipboard ticker can no longer use them.
+        self.input.lock().unwrap().clipboard = None;
         self.media.shutdown();
         // Serialize with the last frame. BYE frees all holds just like RELEASE.
         unsafe {

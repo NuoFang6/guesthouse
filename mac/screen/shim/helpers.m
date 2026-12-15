@@ -88,6 +88,9 @@ GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const c
     ui->view = view;
     ui->window = win;
     ui->presenter = view.presenter;
+#ifdef GH_TEST_FULL_DRAG
+    GHTestAttach(ui);
+#endif
     return ui;
 }
 
@@ -490,17 +493,17 @@ char *gh_screen_bundle_wording_path(void) {
 }
 
 int64_t gh_screen_pasteboard_change_count(void) {
-    return (int64_t)NSPasteboard.generalPasteboard.changeCount;
-}
-
-char *gh_screen_pasteboard_get_string(void) {
-    return dup_nsstring([NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString]);
+    return (int64_t)GHSessionBoard().changeCount;
 }
 
 void gh_screen_pasteboard_set_string(const char *text) {
     if (!text) return;
-    [NSPasteboard.generalPasteboard clearContents];
-    [NSPasteboard.generalPasteboard setString:[NSString stringWithUTF8String:text] forType:NSPasteboardTypeString];
+    [GHSessionBoard() clearContents];
+    NSString *value = [NSString stringWithUTF8String:text];
+    [GHSessionBoard() setString:value forType:NSPasteboardTypeString];
+#ifdef GH_TEST_FULL_DRAG
+    dispatch_async(dispatch_get_main_queue(), ^{ GHTestMessage(value); });
+#endif
 }
 
 int gh_screen_test_cursor_builder(void) {

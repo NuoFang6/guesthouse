@@ -25,6 +25,8 @@ mod ffi;
 #[cfg(target_os = "macos")]
 mod input_bridge;
 #[cfg(target_os = "macos")]
+mod pasteboard;
+#[cfg(target_os = "macos")]
 mod session;
 
 #[cfg(not(target_os = "macos"))]

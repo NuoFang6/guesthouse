@@ -9,8 +9,8 @@
 //! guesthouse: virtio-serial ok 0.1.302          in the store, and the port's device runs it
 //! guesthouse: virtio-serial later 0.1.302       in the store; the device takes it at the next start
 //! guesthouse: virtio-serial failed 0xnostore
-//! guesthouse: clipboard-helper ok ready         in Program Files, named in the Run key, port open
-//! guesthouse: clipboard-helper ok sign-in       the same, but whoever is signed in must sign in again
+//! guesthouse: clipboard-helper ok ready-v2      in Program Files, named in the Run key, port open
+//! guesthouse: clipboard-helper ok sign-in-v2    the same, but whoever is signed in must sign in again
 //! guesthouse: clipboard-helper failed exit-1
 //! guesthouse: clipboard-helper failed 0xportclosed  in, but the port is shut to a person's rights
 //! ```
@@ -100,6 +100,7 @@ pub enum Said {
     /// The helper is in; `sign_in` when whoever is signed in must sign in again for it to start.
     HelperIn {
         sign_in: bool,
+        version: u8,
     },
     Failed {
         code: String,
@@ -146,8 +147,10 @@ pub fn parse(text: &str) -> Heard {
             heard.serial = Some(said);
         } else if let Some(rest) = line.strip_prefix(&helper) {
             let said = match rest.split(' ').collect::<Vec<_>>().as_slice() {
-                [OK, READY] => Said::HelperIn { sign_in: false },
-                [OK, SIGN_IN] => Said::HelperIn { sign_in: true },
+                [OK, READY] => Said::HelperIn { sign_in: false, version: 1 },
+                [OK, SIGN_IN] => Said::HelperIn { sign_in: true, version: 1 },
+                [OK, "ready-v2"] => Said::HelperIn { sign_in: false, version: 2 },
+                [OK, "sign-in-v2"] => Said::HelperIn { sign_in: true, version: 2 },
                 ["failed", code] if is_code(code) => Said::Failed { code: (*code).into() },
                 _ => continue,
             };
@@ -164,6 +167,9 @@ pub struct Record {
     pub serial: Option<String>,
     /// The guest said the helper is in.
     pub helper: bool,
+    /// Records written before binary transfers only recorded presence.
+    #[serde(default)]
+    pub helper_version: u8,
     /// Each part's last failure, until it goes in.
     pub serial_failed: Option<String>,
     pub helper_failed: Option<String>,
@@ -213,7 +219,8 @@ pub fn keep_heard(machine: &Path, heard: &Heard) {
         _ => {}
     }
     match &heard.helper {
-        Some(Said::HelperIn { sign_in }) => {
+        Some(Said::HelperIn { sign_in, version }) => {
+            now.helper_version = *version;
             now.helper = true;
             now.helper_failed = None;
             now.sign_in = *sign_in;
@@ -251,7 +258,10 @@ pub fn wanted(machine: &Path, guest: Option<Guest>) -> Vec<Part> {
         return Vec::new();
     }
     let record = record(machine);
-    Part::ALL.into_iter().filter(|part| !record.has(*part)).collect()
+    Part::ALL
+        .into_iter()
+        .filter(|part| !record.has(*part) || (*part == Part::ClipboardHelper && record.helper_version < 2))
+        .collect()
 }
 
 /// Why Install Clipboard Support is off, in the words the app shows under it.
@@ -379,14 +389,19 @@ pub fn status(
     if let (Some(code), None) = (&record.serial_failed, &record.serial) {
         said.push(words::failed(Part::VirtioSerial, code));
     }
-    if let (Some(code), false) = (&record.helper_failed, record.helper) {
+    if let (Some(code), true) = (&record.helper_failed, wanted.contains(&Part::ClipboardHelper)) {
         said.push(words::failed(Part::ClipboardHelper, code));
     }
     if record.sign_in && facts.running {
         said.push(words::SIGN_IN_AGAIN.into());
     }
     if said.is_empty() && !wanted.is_empty() {
-        said.push(words::MISSING.into());
+        said.push(if record.helper && record.helper_version < 2 {
+            "Install Clipboard Support to update the Windows helper for images, formatted text and files."
+                .into()
+        } else {
+            words::MISSING.into()
+        });
     }
     let parts: Vec<Value> = Part::ALL
         .into_iter()

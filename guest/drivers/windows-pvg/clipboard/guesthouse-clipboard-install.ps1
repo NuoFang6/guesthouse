@@ -17,7 +17,7 @@ try {
     # A helper that runs holds its file. An update stops it; the next sign-in starts the new one.
     Get-Process -Name guesthouse-clipboard -ErrorAction SilentlyContinue | Stop-Process -Force
     Remove-Item -LiteralPath $program -Force -ErrorAction SilentlyContinue
-    $references = 'System.Windows.Forms', 'System.Drawing', 'System.Web.Extensions.dll'
+    $references = 'System.Windows.Forms', 'System.Drawing', 'System.Web.Extensions.dll', 'System.Core.dll', 'Microsoft.CSharp.dll'
     Add-Type -TypeDefinition $source -ReferencedAssemblies $references -OutputAssembly $program `
         -OutputType WindowsApplication -IgnoreWarnings
     Set-ItemProperty -Path $runKey -Name GuesthouseClipboard -Value ('"{0}"' -f $program)

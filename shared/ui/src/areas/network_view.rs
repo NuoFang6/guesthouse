@@ -318,7 +318,12 @@ fn sharing_card(sharing: &SharingVm, cx: &PageCx) -> Div {
     let mut card = group("Sharing", None, cx);
     if let Some(on) = sharing.clipboard {
         let toggle = switch("network-clipboard", on, true, act(NetworkAction::ToggleClipboard), cx);
-        card = card.child(setting_row("Clipboard", "Copied text, both ways", toggle, cx.p));
+        let description = if cfg!(target_os = "macos") {
+            "Text, images and files with a compatible helper"
+        } else {
+            "Copied text, both ways"
+        };
+        card = card.child(setting_row("Clipboard", description, toggle, cx.p));
     }
     if let Some(on) = sharing.drag_files {
         let toggle = switch("network-drag-files", on, true, act(NetworkAction::ToggleDragFiles), cx);

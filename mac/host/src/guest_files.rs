@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Drag-and-drop file transfer over the virtio-serial guest agent (`run_dir/agent.sock`).
 
+pub mod bundle;
+
 use crate::guest_channel::{self, RPC_TIMEOUT};
 use serde::Serialize;
 use serde_json::{Value, json};

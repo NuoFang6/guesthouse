@@ -625,17 +625,48 @@ pub unsafe extern "C" fn cb_drop_files(ctx: *mut c_void, paths_json: *const c_ch
         return;
     }
     let Ok(raw) = unsafe { CStr::from_ptr(paths_json) }.to_str() else { return };
-    let Ok(list) = serde_json::from_str::<Vec<String>>(raw) else { return };
-    let paths: Vec<PathBuf> = list.into_iter().map(PathBuf::from).collect();
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Selection {
+        Drop(Vec<PathBuf>),
+        Copy { clipboard: Vec<PathBuf>, change: i64 },
+    }
+    let Ok(selection) = serde_json::from_str::<Selection>(raw) else { return };
+    let (paths, copy) = match selection {
+        Selection::Drop(paths) => (paths, None),
+        Selection::Copy { clipboard, change } => (clipboard, Some(change)),
+    };
+    let mut input = s.input.lock().unwrap();
+    let windows = input.machine_kind == "windows";
+    let bridge = input.shared_clipboard(&s.machine.folder, s.machine.clipboard.as_deref());
+    let pending = windows && bridge.as_ref().is_some_and(|c| c.negotiating());
+    let job = bridge.and_then(|bridge| bridge.prepare(paths.clone(), copy));
+    drop(input);
+    if job.is_none() && copy.is_some() {
+        return;
+    }
     let sock = s.machine.guest_agent.as_deref().map(PathBuf::from);
-    let Some(sock_path) = sock else { return };
-
-    unsafe { gh_screen_ui_set_pointer_note(s.ui, cstr("Sending files to guest Desktop…").as_ptr()) };
+    let note = if pending {
+        "Connecting to Windows clipboard…"
+    } else if job.is_some() {
+        "Copying to Windows…"
+    } else {
+        "Sending files to guest Desktop…"
+    };
+    unsafe { gh_screen_ui_set_pointer_note(s.ui, cstr(note).as_ptr()) };
     let clone = Arc::clone(&s);
     thread::spawn(move || {
-        let msg = match guesthouse_core::guest_files::send_files(&sock_path, &paths) {
-            Ok(report) => drop_summary(&report.sent, report.bytes),
-            Err(err) => err,
+        let msg = if pending {
+            "Clipboard is connecting. Drop the files again when ready.".into()
+        } else if let Some(send) = job {
+            send().unwrap_or_else(|e| e)
+        } else if let Some(sock_path) = sock {
+            match guesthouse_core::guest_files::send_files(&sock_path, &paths) {
+                Ok(report) => drop_summary(&report.sent, report.bytes),
+                Err(err) => err,
+            }
+        } else {
+            "Guest file transfer is unavailable".into()
         };
         unsafe { gh_screen_ui_set_pointer_note(clone.ui, cstr(&msg).as_ptr()) };
         thread::sleep(Duration::from_secs(4));

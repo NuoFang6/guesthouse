@@ -10,6 +10,14 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+#ifdef GH_TEST_FULL_DRAG
+NSPasteboard *GHSessionBoard(void);
+void GHTestAttach(GHScreenUI *ui);
+void GHTestMessage(NSString *text);
+#else
+static inline NSPasteboard *GHSessionBoard(void) { return NSPasteboard.generalPasteboard; }
+#endif
+
 @interface GHMetalPresenter : NSObject
 @property (nonatomic, strong, nullable) CAMetalLayer *metalLayer;
 @property (nonatomic, strong) CALayer *pictureLayer;

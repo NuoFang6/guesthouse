@@ -32,8 +32,10 @@ pub const STATUS_BYTES: usize = 4096;
 /// beside the first logon's script, which runs the install from there.
 pub const CLIPBOARD_SOURCE_FILE: &str = "guesthouse-clipboard.cs";
 pub const CLIPBOARD_INSTALL_FILE: &str = "guesthouse-clipboard-install.ps1";
-const CLIPBOARD_SOURCE: &str =
-    include_str!("../../../../../guest/drivers/windows-pvg/clipboard/guesthouse-clipboard.cs");
+const CLIPBOARD_SOURCE: &str = concat!(
+    include_str!("../../../../../guest/drivers/windows-pvg/clipboard/guesthouse-clipboard.cs"),
+    include_str!("../../../../../guest/drivers/windows-pvg/clipboard/transfer.cs"),
+);
 const CLIPBOARD_INSTALL: &str =
     include_str!("../../../../../guest/drivers/windows-pvg/clipboard/guesthouse-clipboard-install.ps1");
 

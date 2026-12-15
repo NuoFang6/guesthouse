@@ -1,6 +1,6 @@
 [package]
 name = "guesthouse-clipboard-core"
-description = "The rules of sharing copied text between a host and a guest: what may pass, the one-line-a-message wire format, which text each end already has, and the line ends Windows wants. Nothing here calls the system, so every host can build on it."
+description = "Portable clipboard and drag transfer protocol for hosts and guests, including text, images, rich text and files."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ license.workspace = true
 
 [dependencies]
 serde_json = "1"
+# Verify each binary transfer against the digest in its header.
+sha2 = "0.11"
 # Reading a line with a cap, so a guest cannot make the host hold an endless one.
 guesthouse-basics.workspace = true
 

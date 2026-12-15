@@ -24,10 +24,10 @@ fn each_result_shape_is_read_and_the_last_one_of_each_part_counts() {
                 guesthouse: clipboard-helper ok sign-in\n\0\0";
     let heard = parse(said);
     assert_eq!(heard.serial, Some(Said::SerialIn { version: "0.1.302".into() }));
-    assert_eq!(heard.helper, Some(Said::HelperIn { sign_in: true }));
+    assert_eq!(heard.helper, Some(Said::HelperIn { sign_in: true, version: 1 }));
     assert_eq!(
         parse("guesthouse: clipboard-helper ok ready").helper,
-        Some(Said::HelperIn { sign_in: false })
+        Some(Said::HelperIn { sign_in: false, version: 1 })
     );
     assert_eq!(
         parse("guesthouse: virtio-serial failed 0xproblem28").serial,
@@ -186,6 +186,8 @@ fn only_a_windows_machine_with_the_port_wants_the_parts_it_has_not_reported() {
     assert!(wanted(&dir, Some(Guest::Ubuntu)).is_empty());
     assert!(wanted(&dir, None).is_empty());
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready"));
+    assert_eq!(wanted(&dir, Some(Guest::Windows)), Part::ALL);
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v2"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::VirtioSerial]);
     keep_heard(&dir, &parse("guesthouse: virtio-serial ok 0.1.302"));
     assert!(wanted(&dir, Some(Guest::Windows)).is_empty());
@@ -222,4 +224,21 @@ fn the_driver_buttons_say_when_the_clipboard_is_what_waits() {
     assert!(offers.iter().all(|o| o.off_because == Some(offer::CLIPBOARD_WAITING)));
     assert_eq!(Action::from_name("clipboard"), Some(Action::Clipboard));
     assert!(!offers.iter().any(|o| o.action == Action::Clipboard), "never a driver button");
+}
+
+#[test]
+fn old_install_records_offer_only_the_new_helper_until_its_own_confirmation() {
+    let dir = scratch("old-helper", "windows");
+    fs::write(
+        dir.join(RECORD_FILE),
+        r#"{"serial":"0.1.302","helper":true,"serial_next_start":false,"sign_in":false}"#,
+    )
+    .unwrap();
+    assert!(record(&dir).helper);
+    assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::ClipboardHelper]);
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready"));
+    assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::ClipboardHelper]);
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v2"));
+    assert!(record(&dir).sign_in && wanted(&dir, Some(Guest::Windows)).is_empty());
+    let _ = fs::remove_dir_all(&dir);
 }

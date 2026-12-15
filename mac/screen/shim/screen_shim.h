@@ -153,7 +153,12 @@ char *gh_screen_prefs_string(const char *suite_or_null, const char *key, const c
 char *gh_screen_bundle_wording_path(void);
 
 int64_t gh_screen_pasteboard_change_count(void);
-char *gh_screen_pasteboard_get_string(void);
+uint8_t *gh_screen_read_item(bool rich, bool images, int *kind, size_t *len);
+bool gh_screen_put_item(int kind, const uint8_t *bytes, size_t len);
+void gh_screen_confirm_files(GHScreenUI *ui, int64_t change);
+uint64_t gh_screen_drag_id(GHScreenUI *ui);
+bool gh_screen_receive_files(GHScreenUI *ui, const char *json, uint64_t drag);
+int gh_screen_test_pasteboard(void);
 void gh_screen_pasteboard_set_string(const char *text);
 
 /* Native self-tests called by Rust cargo test */
