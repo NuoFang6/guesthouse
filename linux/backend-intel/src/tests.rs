@@ -417,11 +417,10 @@ fn past_listening_the_trait_makes_real_things_and_runs_a_batch() {
 }
 
 #[test]
-fn past_listening_the_card_sets_the_cap_and_slots_may_be_guest_pages() {
+fn past_listening_the_card_allows_guest_pages_and_leaves_cap_to_memory_limits() {
     let xe = xe::fake::FakeXe::default();
     let (backend, _) = started((Stage::Everything, None), &xe);
-    // The test card: 12216 MiB, of which a quarter is kept for the host's desktop.
-    assert_eq!(backend.video_memory_cap(), Some((12216 - 3054) << 20));
+    assert_eq!(backend.video_memory_cap(), None);
     assert!(backend.slots_may_be_guest_pages());
     let (listening, _) = started((Stage::Listen, None), &xe);
     assert_eq!(listening.video_memory_cap(), None);
@@ -698,21 +697,6 @@ fn a_new_queues_data_goes_back_as_it_came_with_no_token_written() {
     let sent = data.clone();
     backend.finish_queue_data(0x40, &mut data, 1).unwrap();
     assert_eq!(data, sent, "the qword at +8 is written only for a native fence, which is never offered");
-}
-
-#[test]
-fn a_card_the_hosts_desktop_has_filled_leaves_the_guest_listening() {
-    let mut busy = card::tests::battlemage();
-    for region in busy.regions.iter_mut().filter(|region| region.class == xe_query::MemoryRegion::VRAM) {
-        region.used = region.total - (3200 << 20);
-    }
-    let mut backend = IntelBackend::from_card(busy).unwrap();
-    let xe = xe::fake::FakeXe::default();
-    let open = || Ok(Box::new(xe.clone()) as Box<dyn Xe + Send>);
-    backend.start_work_on_card(Stage::asked(None), open, None);
-    assert_eq!(backend.stage(), Stage::Listen, "146 MiB past the reserve is no room for a guest");
-    assert_eq!(backend.video_memory_cap(), None);
-    assert_eq!(xe.live(), 0);
 }
 
 #[test]

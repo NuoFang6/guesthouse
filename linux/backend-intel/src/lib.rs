@@ -334,10 +334,8 @@ impl IntelBackend {
             Ok((work, compressed_copy)) => {
                 self.listening = None;
                 log::info!(
-                    "{PREFIX} stage={:?}: the guest's work runs on the card, with at most {} MiB of video \
-                     memory; {}=0 turns that off",
+                    "{PREFIX} stage={:?}: the guest's work runs on the card; {}=0 turns that off",
                     work.stage(),
-                    work.cap() >> 20,
                     stage::RUN_VARIABLE
                 );
                 self.compressed_copy = compressed_copy;
@@ -413,13 +411,8 @@ impl IntelBackend {
             }
         }
         self_test_verdict(&summary)?;
-        let shared = self.card.system_memory() / SHARED_MEMORY_PART;
-        let cap = work::cap::video_cap(&self.card.regions, shared);
-        if cap < work::cap::LEAST_FOR_A_GUEST {
-            return Err(Fallback::TooLittleMemory(cap));
-        }
         let keying = render_keying(&self.card, &summary);
-        let work = CardWork::new(xe, &self.card, asked, cap, keying).ok_or(Fallback::NoMemoryRegion)?;
+        let work = CardWork::new(xe, &self.card, asked, keying).ok_or(Fallback::NoMemoryRegion)?;
         Ok((work, summary.compressed_copy))
     }
 }
@@ -694,11 +687,6 @@ impl Backend for IntelBackend {
     /// them, so once work runs the slots are looked for in the guest's pages too.
     fn slots_may_be_guest_pages(&self) -> bool {
         self.work.is_some()
-    }
-
-    /// Once work runs on the card, what it can spare beside the host's own desktop.
-    fn video_memory_cap(&self) -> Option<u64> {
-        self.work.as_ref().map(CardWork::cap)
     }
 
     fn create_address_space(&mut self, ranges: &[GpuRange]) -> Result<SpaceId, BackendError> {
