@@ -209,7 +209,7 @@ static void kosm_mark_gone(struct pvg_kosm *kosm)
 		kosm_ctx_wake(ctx, -ENODEV);
 	}
 	spin_unlock_irqrestore(&kosm->ctx_lock, flags);
-	mod_delayed_work(system_wq, &kosm->reap_work, 0);
+	mod_delayed_work(PVG_SYSTEM_WQ, &kosm->reap_work, 0);
 }
 
 /*
@@ -232,7 +232,7 @@ static irqreturn_t pvg_kosm_irq(int irq, void *data)
 	pvg_kosm_display_irq(kosm);
 	pvg_kosm_surfaces_irq(kosm);
 	if (!list_empty(&kosm->reap))
-		mod_delayed_work(system_wq, &kosm->reap_work, 0);
+		mod_delayed_work(PVG_SYSTEM_WQ, &kosm->reap_work, 0);
 	spin_lock(&kosm->ctx_lock);
 	for (i = 0; i < KOSM_MAX_CONTEXTS; i++) {
 		struct pvg_kosm_ctx *ctx = kosm->ctx[i];

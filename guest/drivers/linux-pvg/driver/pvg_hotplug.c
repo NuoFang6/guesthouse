@@ -34,10 +34,10 @@ enum drm_connector_status pvg_hotplug_detect(struct drm_connector *connector, bo
 		pvg->gone_seen = true;
 		mutex_lock(&pvg->blank_lock);
 		pvg->replug_hold = true;
-		mod_delayed_work(system_wq, &pvg->blank_work,
+		mod_delayed_work(PVG_SYSTEM_WQ, &pvg->blank_work,
 				 msecs_to_jiffies(PVG_BACK_AFTER_PROBE_MS + PVG_MODE_GRACE_MS));
 		mutex_unlock(&pvg->blank_lock);
-		mod_delayed_work(system_wq, &pvg->back_work,
+		mod_delayed_work(PVG_SYSTEM_WQ, &pvg->back_work,
 				 msecs_to_jiffies(PVG_BACK_AFTER_PROBE_MS));
 	}
 	mutex_unlock(&scanout->modes_lock);
@@ -79,7 +79,7 @@ void pvg_kms_modes_changed(struct pvg_device *pvg)
 {
 	if (!READ_ONCE(pvg->kms))
 		return;
-	mod_delayed_work(system_wq, &pvg->settle_work, msecs_to_jiffies(READ_ONCE(settle_ms)));
+	mod_delayed_work(PVG_SYSTEM_WQ, &pvg->settle_work, msecs_to_jiffies(READ_ONCE(settle_ms)));
 }
 
 static bool same_mode(const struct pvg_mode *a, const struct pvg_mode *b)
@@ -102,7 +102,7 @@ static void pvg_kms_settled(struct work_struct *work)
 			unsigned long grace = msecs_to_jiffies(PVG_MODE_GRACE_MS);
 
 			pvg->replug_after = jiffies + grace;
-			mod_delayed_work(system_wq, &pvg->replug_work, grace);
+			mod_delayed_work(PVG_SYSTEM_WQ, &pvg->replug_work, grace);
 		}
 		pvg->preferred = scanout->modes[0];
 	}
@@ -132,7 +132,7 @@ static void pvg_replug(struct work_struct *work)
 	if (!same_mode(&pvg->preferred, &scanout->modes[0])) {
 		/* If the intermediate request returns to the settled one before
 		 * settle_work runs, that work has no change to announce. */
-		mod_delayed_work(system_wq, &pvg->replug_work,
+		mod_delayed_work(PVG_SYSTEM_WQ, &pvg->replug_work,
 				 msecs_to_jiffies(READ_ONCE(settle_ms)) + msecs_to_jiffies(PVG_MODE_GRACE_MS));
 	} else {
 		const struct pvg_mode active = {
@@ -145,7 +145,7 @@ static void pvg_replug(struct work_struct *work)
 			WRITE_ONCE(pvg->gone, true);
 			pvg->gone_seen = false;
 			pulse = true;
-			mod_delayed_work(system_wq, &pvg->back_work,
+			mod_delayed_work(PVG_SYSTEM_WQ, &pvg->back_work,
 					 msecs_to_jiffies(PVG_BACK_AT_LATEST_MS));
 		}
 	}

@@ -235,7 +235,7 @@ void pvg_kosm_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surfac
 	list_move_tail(&surface->link, &kosm->surfaces_dying);
 	kosm_surfaces_reap(kosm);
 	mutex_unlock(&kosm->surfaces_lock);
-	mod_delayed_work(system_wq, &kosm->surfaces_work,
+	mod_delayed_work(PVG_SYSTEM_WQ, &kosm->surfaces_work,
 			 msecs_to_jiffies(KOSM_SURFACE_REAP_MS));
 }
 
@@ -291,7 +291,7 @@ void pvg_kosm_surface_show_again(struct pvg_device *pvg)
 void pvg_kosm_surfaces_irq(struct pvg_kosm *kosm)
 {
 	if (kosm->surfaces && !list_empty(&kosm->surfaces_dying))
-		mod_delayed_work(system_wq, &kosm->surfaces_work, 0);
+		mod_delayed_work(PVG_SYSTEM_WQ, &kosm->surfaces_work, 0);
 }
 
 /* At probe, once the helper has said what it can. */

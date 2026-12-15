@@ -18,9 +18,13 @@ Choose **Custom Linux ISO** to run a distribution's own installer. Use an ARM64 
 
 For a recognized Alpine Standard aarch64 ISO, Guesthouse attaches a temporary read-only configuration disc. It tells Alpine to load `simpledrm` when its modules become available, so the login prompt appears in the viewer. The original ISO stays unchanged. Guesthouse skips this step if the ISO already contains an Alpine configuration overlay.
 
+For the official **Kali Linux 2026.3 ARM64 installer** (`kali-linux-2026.3-installer-arm64.iso`), Guesthouse checks the image against its published SHA-256 and starts **Graphical install** directly. You still choose the disk, account and desktop. The installer uses the viewer and adds a [display rule](host/src/agent/kali-display.finish) so LightDM can start on the EFI framebuffer. The ISO stays unchanged. Other Kali images, including customized images, keep their own boot menu.
+
+With the [Kali graphics packages](../guest/drivers/linux-pvg/package/kali/README.md) in the app, choose Xfce for automatic Kosmodrom setup. The first disk boot installs both packages offline before login. The installer kernel (`7.1.5+kali-arm64`) has a prebuilt module. On the first kernel update a separate service uses Kali's configured repositories to install DKMS and matching headers. Allow the build to finish before rebooting. If the first boot already uses a newer kernel, reboot after DKMS finishes. The EFI desktop uses software rendering until a compatible module is available.
+
 If the screen stays on the boot menu or goes blank, open **Overview → Open Serial Console** and press Return. This connects Terminal to the guest's serial port. As a fallback on Alpine, sign in as `root` and run `modprobe simpledrm`.
 
-When installation finishes, shut down the guest, choose **Storage → Linux installer ISO → Eject** and start the machine from disk. The serial console remains available while the machine runs. With a custom ISO, install your preferred desktop in the guest.
+When installation finishes, shut down the guest, choose **Storage → Linux installer ISO → Eject** and start the machine from disk. If Kali reboots to the installer's language selection after reporting completion, turn the machine off there and eject the ISO before restarting. The serial console remains available while the machine runs. With a custom ISO, install your preferred desktop in the guest.
 
 On **Alpine Standard 3.25 aarch64**, builds that include the [Alpine graphics packages](../guest/drivers/linux-pvg/package/alpine/README.md) also prepare Kosmodrom for a normal `setup-alpine` installation in `sys` mode. Keep networking enabled and choose a package mirror. On the first disk boot OpenRC checks the LTS kernel version and package signatures, downloads dependencies from Alpine and loads the driver. Kosmodrom takes over the display automatically when ready. Other distributions need their own compatible driver.
 

@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Usage: called by dpkg before removing guesthouse-kosm-kmod.
+set -e
+case "$1" in
+remove|upgrade|deconfigure) ;;
+*) exit 0 ;;
+esac
+
+unit=guesthouse-kosm-dkms.service
+if command -v systemctl >/dev/null; then
+    if [ -d /run/systemd/system ]; then
+        systemctl stop "$unit" || true
+    fi
+    systemctl disable "$unit" || true
+fi
+
+# Keep other packages' registrations and any other module versions intact.
+if command -v dkms >/dev/null && dkms status -m guesthouse-kosm -v @VERSION@ | grep -q .; then
+    dkms remove -m guesthouse-kosm -v @VERSION@ --all
+fi

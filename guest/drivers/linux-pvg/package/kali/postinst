@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Usage: called by dpkg after unpacking guesthouse-kosm-kmod.
+set -e
+case "$1" in
+configure|abort-upgrade|abort-remove|abort-deconfigure) ;;
+*) exit 0 ;;
+esac
+
+if [ -d /lib/modules/@ABI@/kernel ]; then
+    depmod -a @ABI@
+fi
+
+# Enable boot recovery before rebuilding, in case the upgrade is interrupted.
+unit=guesthouse-kosm-dkms.service
+if command -v systemctl >/dev/null; then
+    systemctl enable "$unit"
+fi
+
+# Rebuild synchronously for installed headers on package upgrades so dpkg sees
+# any build error before marking the replacement configured. Never nest APT
+# inside dpkg; the service below fetches missing headers after dpkg exits.
+if [ -n "${2:-}" ] && command -v dkms >/dev/null; then
+    /usr/lib/guesthouse-kosm/setup-dkms.sh --offline
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl --no-block start "$unit" || true
+fi

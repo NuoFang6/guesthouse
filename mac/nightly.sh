@@ -246,6 +246,13 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-GPL-2.0.txt"
         echo "mac/build-kosm-host.sh. The kernel and Mesa APKs include licences under usr/share/licenses."
         echo "The build instructions are in guest/drivers/linux-pvg/package/alpine/README.md."
     fi
+    if [ -d "$app/Contents/Resources/kali/2026.3/arm64" ]; then
+        echo
+        echo "The Kali Debian packages in Contents/Resources/kali contain the Linux driver from"
+        echo "guest/drivers/linux-pvg at this commit and Mesa's KosmicKrisp Vulkan driver."
+        echo "See /usr/share/doc/guesthouse-kosm-* in the guest for licences, including SPIRV-Tools"
+        echo "when bundled. Build instructions are in guest/drivers/linux-pvg/package/kali/README.md."
+    fi
     if [ -f "$app/Contents/Helpers/rmhost" ]; then
         remoteman_version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$here/rmhost/remoteman-source.json")
         remoteman_commit=$(sed -n 's/^ *"commit": *"\([^"]*\)".*/\1/p' "$here/rmhost/remoteman-source.json")

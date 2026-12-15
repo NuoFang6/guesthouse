@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Usage: invoked by Kali's kernel postinst with the new release.
+case "$1" in
+	@ABI@) exit 0 ;;
+	*+kali-arm64) ;;
+	*) exit 0 ;;
+esac
+# Registered DKMS modules normally get built by the distribution's hooks.
+# On the first update, let a separate job fetch the headers after dpkg exits.
+[ -d /run/systemd/system ] || exit 0
+modinfo -k "$1" -n pvg >/dev/null 2>&1 && exit 0
+systemctl --no-block start guesthouse-kosm-dkms.service || true

@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Usage: run from finish-install.d while the installed system is mounted at /target.
+set -e
+
+rules=/target/etc/udev/rules.d
+dest=$rules/72-guesthouse-efi.rules
+[ -d "$rules" ] || exit 0
+grep -qsxE 'ID=(kali|"kali")' /target/etc/os-release || exit 0
+[ "$(chroot /target /usr/bin/dpkg --print-architecture)" = arm64 ] || exit 0
+grep -qsx PCI_ID=1AF4:10F1 /sys/bus/pci/devices/*/uevent || exit 0
+
+# Without a DRM driver, logind leaves LightDM waiting for a graphical seat.
+# Check for Kosmodrom again at boot in case the disk moves to another machine.
+umask 022
+set -C
+if [ ! -e "$dest" ] && [ ! -L "$dest" ] && ! cat > "$dest" <<'RULE'
+SUBSYSTEM=="graphics", KERNEL=="fb0", ATTR{name}=="EFI VGA", PROGRAM=="/bin/sh -c 'grep -qsx PCI_ID=1AF4:10F1 /sys/bus/pci/devices/*/uevent'", TAG+="master-of-seat"
+RULE
+then
+	echo "Guesthouse: cannot install $dest, the desktop may need manual setup" >&2
+fi
+
+# The app supplies this directory only for a complete, verified driver set.
+# Enable last so an interrupted copy cannot run on the next boot.
+src=/guesthouse-kosm
+stage=/target/var/lib/guesthouse-kosm
+units=/target/etc/systemd/system
+service=guesthouse-kosm.service
+wants=$units/multi-user.target.wants
+[ -d "$src" ] && [ -d "$units" ] || exit 0
+for path in "$stage" "$units/$service" "$wants/$service"; do
+	[ ! -e "$path" ] && [ ! -L "$path" ] || exit 0
+done
+if mkdir -p "$wants" && mkdir "$stage"; then
+	if cp "$src/"*.deb "$src/SHA256SUMS" "$src/install.sh" "$stage/" &&
+		cp "$src/$service" "$units/$service" &&
+		ln -s "../$service" "$wants/$service"; then
+		exit 0
+	fi
+	# Leave the installer free to retry after an incomplete copy.
+	rm -f "$units/$service" "$stage/"*.deb "$stage/SHA256SUMS" "$stage/install.sh" || :
+	rmdir "$stage" || :
+fi
+echo "Guesthouse: could not stage graphics packages, keeping the EFI display" >&2
+exit 0

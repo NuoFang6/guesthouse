@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Prepare Guesthouse graphics for Kali kernel updates
+After=guesthouse-kosm.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/usr/lib/guesthouse-kosm/setup-dkms.sh
+
+[Service]
+Type=exec
+ExecStart=/bin/sh /usr/lib/guesthouse-kosm/setup-dkms.sh
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

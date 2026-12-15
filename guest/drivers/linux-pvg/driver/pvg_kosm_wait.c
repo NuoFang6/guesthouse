@@ -225,7 +225,7 @@ int pvg_kosm_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *fi
 	smp_mb();
 	kosm_ctx_wake(ctx, kosm_ctx_gone(ctx) ? -ENODEV : 0);
 	if (first)
-		mod_delayed_work(system_wq, &ctx->kosm->fence_work, msecs_to_jiffies(1000));
+		mod_delayed_work(PVG_SYSTEM_WQ, &ctx->kosm->fence_work, msecs_to_jiffies(1000));
 	kosm_count(ctx->kosm, &ctx->kosm->counts.fences, 1);
 
 	dma_fence_put(&fence->base);

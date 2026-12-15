@@ -34,6 +34,7 @@ mod guard;
 mod helper;
 mod install;
 use install::{Sizes, Tools};
+mod kali;
 mod pairing;
 mod pause;
 mod power;
@@ -699,7 +700,7 @@ impl Agent {
 
     /// Starts the QEMU process and the threads that watch it.
     fn spawn_qemu(&self, id: &str, run: u64, launch: &mut Launch, qemu: &Path) -> Result<(), String> {
-        let overlay = alpine::prepare(launch);
+        let overlay = alpine::prepare(launch).or_else(|| kali::prepare(launch));
         let run_dir = &launch.run_dir;
         let log = File::create(run_dir.join(LOG_FILE))
             .map_err(|error| format!("cannot write {}: {error}", run_dir.join(LOG_FILE).display()))?;

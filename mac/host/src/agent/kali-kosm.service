@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Install Guesthouse graphics for Kali
+ConditionPathExists=/var/lib/guesthouse-kosm/install.sh
+After=systemd-udevd.service systemd-udev-trigger.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /var/lib/guesthouse-kosm/install.sh
+PrivateNetwork=yes
+TimeoutStartSec=90s
+
+[Install]
+WantedBy=multi-user.target

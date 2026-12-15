@@ -10,6 +10,9 @@ ccflags-y += -I$(src)/../uapi -I$(srctree)/include/uapi/drm
 # <linux/types.h> and <linux/stddef.h>.
 # Newer kernels call DRM's atomic state struct drm_atomic_commit (pvg_kms.c).
 ccflags-y += $(if $(shell grep -s "^struct drm_atomic_commit {" $(srctree)/include/drm/drm_atomic.h),-DPVG_DRM_ATOMIC_COMMIT)
+# Match the per-CPU queue used by schedule_delayed_work on both sides of
+# the system_wq rename. New kernels warn when work uses the old queue.
+ccflags-y += $(if $(shell grep -s 'extern .*\*system_percpu_wq;' $(srctree)/include/linux/workqueue.h),-DPVG_SYSTEM_WQ=system_percpu_wq,-DPVG_SYSTEM_WQ=system_wq)
 # What debugfs' info says of the build: the package's version, from
 # version.txt beside the sources or else from DKMS's folder
 # (.../pvg/VERSION/build/driver), and the start of a SHA-256 of the sources,

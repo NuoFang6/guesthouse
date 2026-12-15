@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! A manual Linux installation starts through the ISO's own EFI boot loader. The ISO
-//! stays attached read-only until the user shuts the machine down and ejects it.
+//! A manual Linux installation normally starts through the ISO's EFI boot loader.
+//! The agent can start a recognized installer kernel directly for display support.
+//! The ISO stays attached read-only until the user shuts the machine down and ejects it.
 
 use super::{GIB, LinuxIso, MAX_DISK_GB, NewMachine, common_problems, file_problem, make_machine};
 use crate::{agent::PID_FILE, install::state::STATE_FILE, process, store};

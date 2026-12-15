@@ -384,6 +384,8 @@ struct Export {
     copied: Arc<Mutex<Option<(i32, u32, u32)>>>,
     /// The firmware's framebuffer while it is on, and when it was last copied (`early`).
     early: Option<(early::Picture, Option<std::time::Instant>)>,
+    /// Keep track of the first announcement across driver takeover and warm restarts.
+    early_seen: bool,
 }
 
 impl Drop for Export {
@@ -751,6 +753,7 @@ pub fn start(
         untold: None,
         copied: Arc::new(Mutex::new(None)),
         early: None,
+        early_seen: false,
     };
     let thread = std::thread::spawn(move || export.run(&shown));
     (counts, thread)
