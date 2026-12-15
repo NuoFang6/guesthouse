@@ -58,3 +58,30 @@ void umd_make_resident(UMD_DEVICE *dev, D3DKMT_HANDLE allocation)
 		umd_log("MakeResident failed", (ULONG)hr);
 	}
 }
+
+static HRESULT trim_residency(DXGI_DDI_ARG_TRIMRESIDENCYSET *args, BOOL d3d12)
+{
+	UINT dropped;
+
+	if (!args || !args->hDevice || args->TrimFlags.Reserved ||
+	    (args->TrimFlags.PeriodicTrim && args->TrimFlags.RestartPeriodicTrim))
+		return E_INVALIDARG;
+	if (d3d12)
+		dropped = umd12_blt_trim((struct umd12_device *)args->hDevice, args);
+	else
+		dropped = umd_blt_trim((UMD_DEVICE *)args->hDevice, args);
+	umd_logf("DXGI TrimResidencySet D3D%u flags %x budget bytes %X cache entries released %u",
+		 (ULONG64)(d3d12 ? 12 : 11), (ULONG64)args->TrimFlags.Value,
+		 args->TrimFlags.TrimToBudget ? args->NumBytesToTrim : 0, (ULONG64)dropped);
+	return S_OK;
+}
+
+HRESULT APIENTRY umd_trim_residency(DXGI_DDI_ARG_TRIMRESIDENCYSET *args)
+{
+	return trim_residency(args, FALSE);
+}
+
+HRESULT APIENTRY umd12_trim_residency(DXGI_DDI_ARG_TRIMRESIDENCYSET *args)
+{
+	return trim_residency(args, TRUE);
+}

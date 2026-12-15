@@ -40,7 +40,7 @@ struct umd_blt_pair {
 	ID3D11RenderTargetView *rtv;
 	UINT src_width, src_height, src_format;
 	UINT width, height, dst_format;
-	ULONG last_used;
+	ULONG last_used, previous_trim;
 };
 
 struct umd_blt {
@@ -129,6 +129,30 @@ static void drop_surfaces(struct umd_blt *b)
 
 	for (i = 0; i < UMD_BLT_CACHE; i++)
 		drop_pair(b, &b->pairs[i]);
+}
+
+// The same lock covers get_pair, drawing and resource destruction. Release
+// just the cache's references, as on replacement. Commands retain their own.
+UINT umd_blt_trim(UMD_DEVICE *dev, const DXGI_DDI_ARG_TRIMRESIDENCYSET *args)
+{
+	struct umd_blt *b;
+	UINT i, dropped = 0;
+
+	if (!dev->lock_ready || !TryEnterCriticalSection(&dev->lock))
+		return 0;
+	b = dev->blt;
+	if (b) {
+		for (i = 0; i < UMD_BLT_CACHE; i++) {
+			struct umd_blt_pair *p = &b->pairs[i];
+
+			if (p->dst && umd_trim_import(args, p->last_used, &p->previous_trim)) {
+				drop_pair(b, p);
+				dropped++;
+			}
+		}
+	}
+	LeaveCriticalSection(&dev->lock);
+	return dropped;
 }
 
 // The kernel driver's note of where this surface was last blt to.

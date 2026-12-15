@@ -330,6 +330,7 @@ void umd_fill_dxgi(void *table, SIZE_T bytes)
 	// Present1 came with DXGI 1.3, at the same place in every later tier.
 	if (bytes >= RTL_SIZEOF_THROUGH_FIELD(DXGI1_3_DDI_BASE_FUNCTIONS, pfnPresent1))
 		((DXGI1_3_DDI_BASE_FUNCTIONS *)table)->pfnPresent1 = present1;
+	umd_install_trim(table, bytes, umd_trim_residency);
 	if (bytes >= RTL_SIZEOF_THROUGH_FIELD(DXGI1_4_DDI_BASE_FUNCTIONS, pfnCheckMultiplaneOverlayColorSpaceSupport))
 		((DXGI1_4_DDI_BASE_FUNCTIONS *)table)->pfnCheckMultiplaneOverlayColorSpaceSupport = overlay_color_space;
 	// The overlay entries came with DXGI 1.2 and 1.3, at the same places after.

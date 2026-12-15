@@ -27,6 +27,7 @@ typedef LONG NTSTATUS;
 
 #include "ruxnwddm_umd.h"
 #include "ruxnwddm_escape.h"
+#include "umd_trim.h"
 
 // What the user-mode driver tells the kernel driver, through the
 // UMD_NOTE escape, so a run can see which processes made devices.
@@ -146,6 +147,11 @@ void APIENTRY umd_capture_pixel(D3D10DDI_HDEVICE, const UINT *, D3D10DDI_HSHADER
 
 // umd_residency.c
 void umd_make_resident(UMD_DEVICE *dev, D3DKMT_HANDLE allocation);
+HRESULT APIENTRY umd_trim_residency(DXGI_DDI_ARG_TRIMRESIDENCYSET *args);
+HRESULT APIENTRY umd12_trim_residency(DXGI_DDI_ARG_TRIMRESIDENCYSET *args);
+UINT umd_blt_trim(UMD_DEVICE *dev, const DXGI_DDI_ARG_TRIMRESIDENCYSET *args);
+struct umd12_device;
+UINT umd12_blt_trim(struct umd12_device *dev, const DXGI_DDI_ARG_TRIMRESIDENCYSET *args);
 
 // umd_format.c
 void APIENTRY umd_check_format_support(D3D10DDI_HDEVICE h, DXGI_FORMAT format, UINT *caps);

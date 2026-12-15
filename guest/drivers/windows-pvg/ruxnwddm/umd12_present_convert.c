@@ -36,7 +36,8 @@ struct umd12_blt_dst {
 	ULONG64 token;
 	UINT width, height, format;
 	ID3D12Resource *res;
-	ULONG last_used;
+	UMD12_DEVICE *owner;
+	ULONG last_used, previous_trim;
 };
 
 struct umd12_blt_hint {
@@ -485,7 +486,7 @@ static ID3D12Resource *get_blt_dst(UMD12_DEVICE *dev, ULONG64 dst_tok, UINT w, U
 	UINT i;
 
 	for (i = 0; i < UMD12_BLT_CACHE; i++) {
-		if (blt_dsts[i].token == dst_tok && blt_dsts[i].res &&
+		if (blt_dsts[i].owner == dev && blt_dsts[i].token == dst_tok && blt_dsts[i].res &&
 		    blt_dsts[i].width == w && blt_dsts[i].height == h && blt_dsts[i].format == fmt) {
 			blt_dsts[i].last_used = ++blt_clock;
 			return blt_dsts[i].res;
@@ -521,6 +522,7 @@ static ID3D12Resource *get_blt_dst(UMD12_DEVICE *dev, ULONG64 dst_tok, UINT w, U
 	slot->height = h;
 	slot->format = fmt;
 	slot->res = res;
+	slot->owner = dev;
 	slot->last_used = ++blt_clock;
 	return res;
 }
@@ -635,6 +637,32 @@ static BOOL record_blt(UMD12_DEVICE *dev, ID3D12GraphicsCommandList *l, UMD12_RE
 		ID3D12GraphicsCommandList_ResourceBarrier(l, nb, b);
 	}
 	return TRUE;
+}
+
+// A blt holds the lock through its queue drain. Do not wait on a busy
+// copier from a trim callback. Destruction (NULL args) must forget the
+// device before the runtime can reuse its address.
+UINT umd12_blt_trim(UMD12_DEVICE *dev, const DXGI_DDI_ARG_TRIMRESIDENCYSET *args)
+{
+	UINT i, dropped = 0;
+
+	if (!args)
+		AcquireSRWLockExclusive(&blt_lock);
+	else if (!TryAcquireSRWLockExclusive(&blt_lock))
+		return 0;
+	for (i = 0; i < UMD12_BLT_CACHE; i++) {
+		struct umd12_blt_dst *p = &blt_dsts[i];
+
+		if (p->owner != dev || !p->res)
+			continue;
+		if (!args || umd_trim_import(args, p->last_used, &p->previous_trim)) {
+			ID3D12Resource_Release(p->res);
+			umd_zero(p, sizeof(*p));
+			dropped++;
+		}
+	}
+	ReleaseSRWLockExclusive(&blt_lock);
+	return dropped;
 }
 
 void umd12_blt_forget(ULONG64 token)

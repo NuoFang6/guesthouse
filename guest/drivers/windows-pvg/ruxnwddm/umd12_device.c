@@ -61,6 +61,7 @@ void APIENTRY umd12_destroy_device(D3D12DDI_HDEVICE h)
 	if (!dev)
 		return;
 	umd_log("umd12 DestroyDevice", 0);
+	umd12_blt_trim(dev, NULL);
 	umd12_query_destroy(dev);
 	if (dev->inner) {
 		ID3D12Device_Release(dev->inner);

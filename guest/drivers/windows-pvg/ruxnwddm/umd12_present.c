@@ -240,6 +240,7 @@ void umd12_fill_dxgi(void *table, SIZE_T bytes)
 		((DXGI1_3_DDI_BASE_FUNCTIONS *)table)->pfnGetMultiplaneOverlayGroupCaps =
 			dxgi_overlay_group_caps12;
 	}
+	umd_install_trim(table, bytes, umd12_trim_residency);
 	if (bytes >= RTL_SIZEOF_THROUGH_FIELD(DXGI1_4_DDI_BASE_FUNCTIONS, pfnCheckMultiplaneOverlayColorSpaceSupport))
 		((DXGI1_4_DDI_BASE_FUNCTIONS *)table)->pfnCheckMultiplaneOverlayColorSpaceSupport =
 			dxgi_overlay_colour_space12;
