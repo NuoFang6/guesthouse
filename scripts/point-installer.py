@@ -74,10 +74,10 @@ def point_windows(argv: list[str]) -> int:
 
     site = Path("site/public/index.html").read_text()
     site = sub_once(site, r'(<span class="pill pill-green"><span class="pill-dot"></span>Linux \d+\.\d+\.\d+ · Windows )\d+\.\d+\.\d+(</span>)', rf"\g<1>{version}\g<2>", "the Windows version in the site's top line")
-    site = sub_once(site, r'(<div class="cmd-well">https://files\.ruxn\.com/p/guesthouse/guesthouse-setup-)\d+\.\d+\.\d+(\.exe</div>)', rf"\g<1>{version}\g<2>", "the Windows quick-install link")
+    site = sub_once(site, r'(<code class="cmd url">https://files\.ruxn\.com/p/guesthouse/guesthouse-setup-)\d+\.\d+\.\d+(\.exe</code>)', rf"\g<1>{version}\g<2>", "the Windows quick-install link")
     site = sub_exact(site, r'(<h3>Windows 11</h3>\s*<span class="pill pill-amber">)\d+\.\d+\.\d+( Preview</span>)', rf"\g<1>{version}\g<2>", 2, "the Windows card version pills")
     site = sub_once(site, r"(files\.ruxn\.com/p/guesthouse/guesthouse-setup-)\d+\.\d+\.\d+(\.exe\")", rf"\g<1>{version}\g<2>", "the installer's link")
-    site = sub_once(site, r'(<span class="name">Guesthouse )\d+\.\d+\.\d+(</span><span class="meta">Installer · )\d+(?:\.\d+)? MB', rf"\g<1>{version}\g<2>{size}", "the installer's name and size")
+    site = sub_once(site, r'(<span class="name">Guesthouse )\d+\.\d+\.\d+(</span><span class="meta-r">Installer · )\d+(?:\.\d+)? MB', rf"\g<1>{version}\g<2>{size}", "the installer's name and size")
     site = sub_once(site, r"(files\.ruxn\.com/p/guesthouse/guesthouse-setup-)\d+\.\d+\.\d+(\.exe\.sha256\")", rf"\g<1>{version}\g<2>", "the installer's hash link")
     Path("site/public/index.html").write_text(site)
     print(f"version={version}\nsha256={parts[0]}\nsize={size}")
@@ -115,10 +115,10 @@ def main(argv: list[str]) -> int:
     site = sub_exact(site, r'(<h3>Linux</h3>\s*<span class="pill pill-green"><span class="pill-dot"></span>)\d+\.\d+\.\d+(</span>)', rf"\g<1>{version}\g<2>", 2, "the Linux card version pills")
     # The installer's download, its name and size, the hash link, and the release's link, name and size.
     site = sub_once(site, r"(files\.ruxn\.com/p/guesthouse/guesthouse-installer-)\d+\.\d+\.\d+(\.AppImage\")", rf"\g<1>{version}\g<2>", "the AppImage link")
-    site = sub_once(site, r'(<span class="name">Installer )\d+\.\d+\.\d+(</span><span class="meta">AppImage · )\d+ MB', rf"\g<1>{version}\g<2>{appimage_mb}", "the AppImage's name and size")
+    site = sub_once(site, r'(<span class="name">Installer )\d+\.\d+\.\d+(</span><span class="meta-r">AppImage · )\d+ MB', rf"\g<1>{version}\g<2>{appimage_mb}", "the AppImage's name and size")
     site = sub_once(site, r"(files\.ruxn\.com/p/guesthouse/guesthouse-installer-)\d+\.\d+\.\d+(\.AppImage\.sha256\")", rf"\g<1>{version}\g<2>", "the AppImage's hash link")
     site = sub_once(site, r"(/releases/tag/v)\d+\.\d+\.\d+(\"><svg)", rf"\g<1>{version}\g<2>", "the release link")
-    site = sub_once(site, r'(<span class="name">Release )\d+\.\d+\.\d+(</span><span class="meta">x86_64 · )\d+ MB', rf"\g<1>{version}\g<2>{payload_mb}", "the release's name and size")
+    site = sub_once(site, r'(<span class="name">Release )\d+\.\d+\.\d+(</span><span class="meta-r">x86_64 · )\d+ MB', rf"\g<1>{version}\g<2>{payload_mb}", "the release's name and size")
 
     Path("install.sh").write_text(install)
     Path("packaging/nix/package.nix").write_text(nix)
