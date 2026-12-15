@@ -37,7 +37,7 @@ ash = "0.38"
 tiny-skia = "0.11"
 fontdue = "0.9"
 # Keyboard state for host shortcuts and keymap handling.
-xkbcommon = { version = "0.8", features = ["wayland", "x11"] }
+xkbcommon = { version = "0.9", features = ["wayland", "x11"] }
 # Pure-Rust D-Bus for single-instance handoff, portals, Mutter HDR fallback, and QEMU display.
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api", "p2p"] }
 # Shared memory, PNG thumbnails, serialization, and OS primitives.
