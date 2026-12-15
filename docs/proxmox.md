@@ -28,6 +28,58 @@ curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh
 
 The bootstrap adds [the signed repository](#the-repository), checks its key and installs `guesthouse-pve`. When the installed package provides `guesthouse-pve setup` and the command has a terminal, it starts the assistant. Each step shows its changes and asks before applying them. With an older package, without a terminal, or with `sh -s -- --check-only`, the bootstrap runs `check` and prints the manual steps.
 
+### Choosing a guest
+
+With a package that includes the guest menu, run `guesthouse-pve setup` at a terminal. An unfinished Windows plan takes priority. A completed plan shows the connection details again. Windows 11 and Server use separate plan directories. Use `guesthouse-pve setup --menu` to choose another task without discarding it. **Windows → Windows 11** continues the automated GPU-PV flow below. Host preparation, the Windows-oriented compatibility report and the update preview are separate menu entries.
+
+For manual ISO creation and Linux, the menu previews the change and asks for `yes` on a standalone Proxmox VE 9 host. The commands `create` and `linux` default to a preview. Add `--apply` after reviewing the plan. They never start or stop a guest. Use trusted guests and installation media. A shared card can reset under load and interrupt all its users.
+
+#### Linux workstation or server
+
+Choose **Linux → Workstation / Desktop** or **Server**, then a distribution. The distribution labels the new VM and is checked against the installed OS before guest setup. Supply an ISO volume already listed by Proxmox, choose disk storage and, if needed, a Linux bridge. Without a bridge the VM has no network adapter. For example, to preview a Debian server and later configure its display, use these commands at different stages.
+
+```sh
+guesthouse-pve create --vmid 301 --profile server --distro debian --iso local:iso/debian.iso --storage local-lvm --bridge vmbr0
+# Install the OS, install and enable qemu-guest-agent inside the VM, then shut it down.
+guesthouse-pve linux --vmid 301 --profile server --distro debian
+# After applying the display settings, start the VM and preview the guest-side step.
+guesthouse-pve linux --vmid 301 --profile server --distro debian --guest
+```
+
+For an existing x86-64 Linux VM with OS type `l26`, go straight to the second command. It sets `vga` and `args` for AMD native context using virtio-gl. Keep SSH or serial access for headless use. This requires a single amdgpu render node, a compatible QEMU and an AMD-enabled virglrenderer. The standard GPU-PV package alone is insufficient. Both profiles use the installed system and leave desktop installation to the operator. ROCm, HIP and /dev/kfd are outside this path.
+
+The optional **Set up Mesa** step requires a running, writable x86-64 systemd guest with virtio_gpu and network access to its package repositories. Enable the QEMU Guest Agent on both sides. New Linux VMs get the Proxmox agent channel automatically. The guest OS and agent installation remain manual.
+
+The preview inspects the host only. With `--guest --apply`, the guest agent receives a bundle from this release. A transient service runs as guest root, checks the distribution and native context, installs dependencies, replaces the Guesthouse scripts under `/usr/lib/nvfwd` and sets up power-button handling, boot checks and a Mesa update hook. Take a recovery point first. A failed build can leave partial changes. The command confirms service startup only. Follow `journalctl -fu guesthouse-pve-amd-setup.service` in the guest and verify radeonsi and RADV with the intended user after setup.
+
+Fedora, Ubuntu and Debian can build matching 64-bit Mesa packages if necessary. Allow at least 8 GiB for the build plus dependencies and time for a potentially long compilation. Debian-family setup may enable source repositories. Arch and CachyOS require Mesa packages that already enable amdgpu-virtio. Other distributions need manual setup. No automatic reboot or fallback to Venus is provided.
+
+Use an existing QEMU built with AMD native context support. The helper checks the QEMU properties and the renderer it actually loads. It accepts known local builds with a system or private renderer. Keep the compatible QEMU package on hold and review APT changes before upgrading. A replacement with the regular GPU-PV package can leave the Linux VM unable to start.
+
+#### Windows Server
+
+**Windows → Windows Server** can inspect a local ISO with `7z` or `7zz` and list x64 images, including Server Core and Desktop Experience when identified. Install the optional Debian package `7zip` if needed. To create a VM, supply a Proxmox ISO volume. The VM uses the `win11` hardware defaults with UEFI, TPM 2.0 and SATA. Select the Server edition and install manually from the console. This manual route leaves GPU-PV off and also covers Server Core.
+
+```sh
+guesthouse-pve windows-server --iso /var/lib/vz/template/iso/server.iso
+guesthouse-pve create --vmid 302 --profile windows-server --iso local:iso/server.iso --storage local-lvm
+```
+
+For a separate **experimental GPU-PV installation**, choose **Windows → Windows Server → Experimental GPU-PV**. This path requires matching builds of Guesthouse and the Proxmox scripts. A user-installed Guesthouse takes precedence over the package. Verify that its `guesthouse-vm help` lists `--windows-server-index`. Prepare a trusted x64 Windows Server 2025 ISO, the matching Windows GPU driver and a license. Use media that can install without an interactive product key.
+
+Select the numeric image index from your own ISO. Only Standard and Datacenter with Desktop Experience, including Evaluation, are eligible. The installer checks WIM metadata for build 26100 and passes the index to Windows Setup. An image name alone cannot qualify. The plan in `/var/lib/guesthouse-pve/setup-server` retains that choice across a host reboot. The installer checks the edition again inside Windows. Driver and guest tool compatibility still need hardware testing.
+
+For example, if the listing shows the intended edition at index 4, validate the media first. The second command previews the usual Windows VM workflow. The interactive assistant can prepare the host for it.
+
+```sh
+guesthouse-pve windows-server --iso /srv/server.iso --windows-server-index 4
+guesthouse-pve vm new server-test --vmid 304 --iso /srv/server.iso --windows-server-index 4 --card 0000:c4:00.0 --driver /srv/driver.exe --dry-run
+```
+
+#### LXC
+
+If the installed package provides `guesthouse-pve lxc`, the menu offers it for an existing stopped, unprivileged container. Use the render group ID from inside the container. Run `guesthouse-pve lxc --help` for the available options.
+
 ### Setting up Windows from the terminal
 
 1. Put a Windows 11 x64 ISO on the host. You can get it from [Microsoft](https://www.microsoft.com/en-us/software-download/windows11). Bring the manufacturer's Windows driver installer for the Guesthouse release you're using. For AMD you can also paste an HTTPS link of your choice and the host downloads it. An existing NVIDIA setup can reuse its Windows driver. The selected GPU needs its Linux driver running on the host. [Card and driver support](card-support.md).

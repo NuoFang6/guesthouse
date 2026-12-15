@@ -1,5 +1,5 @@
 #!/bin/sh
-# Sets up GPU access for Windows VMs and unprivileged containers on Proxmox VE.
+# Sets up guests and shared GPU access on Proxmox VE 9.
 # docs/proxmox.md says what each part is for.
 # Usage: packaging/proxmox/guesthouse-pve.sh check [--report]
 #        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--suite stable|testing] [--no-subscription] [--dry-run] [--yes]
@@ -8,11 +8,20 @@
 #        packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID [--user NAME] [--iso PATH] [--driver PATH]
 #                [--card PCI] [--cores N] [--ram GIB] [--disk GIB] [--storage STORAGE] [--network nat|bridge]
 #                [--rdp-port PORT] [--agent-port PORT] [--bridge BRIDGE] [--prepare|--finish]
-#                [--pool-full-ok] [--dry-run] [--yes]
+#                [--windows-server-index INDEX] [--pool-full-ok] [--dry-run] [--yes]
 #        packaging/proxmox/guesthouse-pve.sh lxc --ctid ID --device /dev/dri/renderD128 --gid GID [--dry-run|--confirm|--apply]
 #        packaging/proxmox/guesthouse-pve.sh setup
+#        packaging/proxmox/guesthouse-pve.sh setup --menu
+#        packaging/proxmox/guesthouse-pve.sh create --vmid ID --profile desktop|server|windows-server
+#                [--distro NAME] --iso STORAGE:iso/FILE.iso --storage STORAGE [--dry-run|--confirm|--apply]
+#        packaging/proxmox/guesthouse-pve.sh linux --vmid ID --profile desktop|server --distro NAME
+#                [--guest] [--dry-run|--confirm|--apply]
+#        packaging/proxmox/guesthouse-pve.sh windows-server --iso PATH [--windows-server-index INDEX]
 #
-# setup asks before preparing one Windows VM. Run it again after a reboot or interruption to resume.
+# setup resumes a saved Windows plan. Use --menu to choose another task.
+# create prepares a stopped VM for manual ISO installation. linux configures AMD native context
+# on a stopped VM. With --guest it prepares Mesa via the QEMU Guest Agent on a running VM.
+# Windows Server 2025 GPU-PV is experimental and needs a matching Guesthouse runtime.
 # They run as root on the host, as /etc/pve and the users' homes are root's to read.
 # lxc previews sharing a render node with a stopped, unprivileged CT. Use its render group ID.
 # update --dry-run shows APT's local plan and the next start of each GPU VM.
@@ -115,9 +124,7 @@ note() { result note "$@"; }
 warning() { result warning "$@"; }
 fail() { result failed "$@"; }
 
-file() {
-    printf '%s%s' "$ROOT" "$1"
-}
+file() { printf '%s%s' "$ROOT" "$1"; }
 
 # A user's name as it's printed: USER for --report.
 shown() {
@@ -128,37 +135,25 @@ shown() {
     fi
 }
 
-has() {
-    command -v "$1" >/dev/null 2>&1
-}
+has() { command -v "$1" >/dev/null 2>&1; }
 
 # A package's status and installed version, such as "hi 1.0": what was asked for (h for one on hold) and i.
 package_status() {
     dpkg-query -W -f='${db:Status-Abbrev}${Version}\n' "$1" 2>/dev/null | sed -n 's/^\([a-z]\)i *\(.*\)/\1i \2/p' | head -n 1
 }
 
-installed() {
-    package_status "$1" | sed 's/^[a-z]i //'
-}
+installed() { package_status "$1" | sed 's/^[a-z]i //'; }
 
 # Whether version $1 is lower than $2, as Debian sorts them.
-older() {
-    dpkg --compare-versions "$1" lt "$2"
-}
+older() { dpkg --compare-versions "$1" lt "$2"; }
 
 # Proxmox's version of a build of ours: what comes before +virgl or +gpupv.
-base_version() {
-    printf '%s\n' "$1" | sed -e 's/+virgl.*//' -e 's/+gpupv.*//'
-}
+base_version() { printf '%s\n' "$1" | sed -e 's/+virgl.*//' -e 's/+gpupv.*//'; }
 
 # A VM's config without its snapshots, which follow in sections of their own.
-vm_config() {
-    sed '/^\[/,$d' "$1"
-}
+vm_config() { sed '/^\[/,$d' "$1"; }
 
-vm_line() {
-    printf '%s\n' "$2" | sed -n "s/^$1: //p" | head -n 1
-}
+vm_line() { printf '%s\n' "$2" | sed -n "s/^$1: //p" | head -n 1; }
 
 # --- The host ---
 
@@ -956,12 +951,15 @@ check() {
 }
 
 main() {
-    [ $# -gt 0 ] || die "name what to do: setup, check, update, host, lxc, qemu or vm."
+    [ $# -gt 0 ] || die "name what to do: setup, create, linux, windows-server, lxc, check, update, host, qemu or vm."
     command=$1
     shift
     case $command in
         lxc) exec python3 -IB "$HERE/guesthouse-pve-lxc.py" "$@" ;;
         setup) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-setup.sh" && setup "$@" ;;
+        create) exec python3 -IB "$HERE/guesthouse-pve-create.py" "$@" ;;
+        linux) exec python3 -IB "$HERE/guesthouse-pve-linux.py" "$@" ;;
+        windows-server) exec python3 -IB "$HERE/guesthouse-pve-windows-server.py" "$@" ;;
         check) check "$@" ;;
         update) exec python3 -IB "$HERE/guesthouse-pve-update.py" "$(sources_of "$PROXMOX_REPO_PATTERN")" "$@" ;;
         host) . "$HERE/guesthouse-pve-host.sh" && host "$@" ;;
@@ -971,7 +969,7 @@ main() {
                 . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-qemu.sh" && qemu_command "$@" ;;
         vm) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-vm.sh" && vm "$@" ;;
         -h | --help | help) sed -n '2,/^set -u$/ { /^#/ s/^# \{0,1\}//p }' "$0" | sed "s|packaging/proxmox/guesthouse-pve.sh|$SELF|" ;;
-        *) die "there's no $command. There are setup, check, update, host, lxc, qemu and vm." ;;
+        *) die "there's no $command. There are setup, create, linux, windows-server, lxc, check, update, host, qemu and vm." ;;
     esac
 }
 

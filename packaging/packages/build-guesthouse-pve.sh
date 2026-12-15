@@ -76,12 +76,29 @@ inside() {
     DEPENDS="$DEPENDS$python"
     for script in "$SRC"/packaging/proxmox/*.sh; do
         name=${script##*/}
+        [ "$name" != guesthouse-pve-guest.sh ] || continue  # Sent only inside linux-guest.tar.
         case " $LEFT_OUT " in *" $name "*) continue ;; esac
         mode=0644
         [ "$(head -c 2 "$script")" != '#!' ] || mode=0755
         cp "$script" "$STAGE$SHARE/$name"
         chmod "$mode" "$STAGE$SHARE/$name"
     done
+    if grep -Fq 'guesthouse-pve-menu.sh' "$STAGE$SHARE/guesthouse-pve-setup.sh" 2>/dev/null; then
+        NEEDED="$NEEDED guesthouse-pve-menu.sh"
+        for part in create linux windows-server; do
+            name=guesthouse-pve-$part.py
+            [ -f "$SRC/packaging/proxmox/$name" ] || die "the source has no packaging/proxmox/$name."
+            install -m 0644 "$SRC/packaging/proxmox/$name" "$STAGE$SHARE/"
+        done
+    fi
+    if grep -Fq 'linux-guest.tar' "$STAGE$SHARE/guesthouse-pve-linux.py" 2>/dev/null; then
+        [ -f "$SRC/guest/linux/setup/guest/amd/setup-amd.sh" ] || die "the source lacks Linux guest setup."
+        # The guest receives the helper and its matching release scripts as one unit.
+        tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+            --mode='u+rwX,go+rX,go-w' --transform='s,^guest/,setup/,' -cf "$STAGE$SHARE/linux-guest.tar" \
+            -C "$SRC/packaging/proxmox" guesthouse-pve-guest.sh -C "$SRC/guest/linux/setup" guest/
+        chmod 0644 "$STAGE$SHARE/linux-guest.tar"
+    fi
     # This builder also packages earlier tags. Only a source that dispatches setup needs its part.
     if grep -Fq 'guesthouse-pve-setup.sh' "$STAGE$SHARE/guesthouse-pve.sh"; then
         NEEDED="$NEEDED guesthouse-pve-setup.sh"
@@ -114,6 +131,11 @@ Description: Guesthouse's GPU for Windows VMs on Proxmox VE
 EOF
     if [ -f "$STAGE$SHARE/guesthouse-pve-lxc.py" ]; then
         echo ' It can also share a render node with an unprivileged container.' >>"$STAGE/DEBIAN/control"
+    fi
+    if [ -f "$STAGE$SHARE/guesthouse-pve-windows-server.py" ]; then
+        sed -i '/^Depends:/a Suggests: 7zip' "$STAGE/DEBIAN/control"
+        sed -i 's/^Description:.*/Description: Guesthouse and shared GPU setup on Proxmox VE/' "$STAGE/DEBIAN/control"
+        echo ' It prepares manual ISO installations and AMD native context for Linux VMs.' >>"$STAGE/DEBIAN/control"
     fi
     chmod 0644 "$STAGE/DEBIAN/control"
     (cd "$STAGE" && find . -path ./DEBIAN -prune -o -type f -print | LC_ALL=C sort | sed 's|^\./||' | xargs md5sum) \
@@ -161,6 +183,10 @@ main() {
     if [ ! -f "$work/$top/packaging/proxmox/hookscript-snippet.sh" ]; then
         say "$version's source is from before guesthouse-pve, with no packaging/proxmox/hookscript-snippet.sh, so there's no package of it."
         return 0
+    fi
+    if grep -Fq 'linux-guest.tar' "$work/$top/packaging/proxmox/guesthouse-pve-linux.py" 2>/dev/null; then
+        tar -xJf "$source" -C "$work" --no-same-owner "$top/guest/linux/setup/guest" ||
+            die "this release needs guest/linux/setup/guest."
     fi
     epoch=${SOURCE_DATE_EPOCH:-$(find "$work/$top/packaging/proxmox" -type f -printf '%T@\n' | sort -n | tail -n 1 | cut -d . -f 1)}
     mkdir -p "$OUT"

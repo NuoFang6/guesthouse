@@ -62,6 +62,7 @@ make_assistant() {
     cat >>"$T/scripts/guesthouse-pve-host.sh" <<EOF_STUB
 host() { echo "host \$*" >>"$T/parts"; }
 EOF_STUB
+    cp "$REPO/packaging/proxmox/guesthouse-pve-menu.sh" "$T/scripts/"
     cat >"$T/scripts/guesthouse-pve-qemu.sh" <<EOF_STUB
 qemu_command() { echo "qemu \$*" >>"$T/parts"; }
 EOF_STUB
@@ -104,7 +105,12 @@ assistant_answers() {
 }
 
 run_assistant() {
+    cp "$T/answers" "$T/windows-answers"
+    if [ ! -f "$R/var/lib/guesthouse-pve/setup/plan" ]; then
+        { printf '%s\n' windows 11; cat "$T/windows-answers"; } >"$T/answers"
+    fi
     terminal_run '"$SHELL_UNDER_TEST" "$ASSISTANT" setup'
+    mv "$T/windows-answers" "$T/answers"
 }
 
 test_assistant_cancel_and_foreign_vmid() {
@@ -254,6 +260,7 @@ EOF_STUB
     chmod +x "$T/bin/pvesm"
     local -x GUESTHOUSE_PVE_SETUP_VM="$T/bin/setup-vm.sh"
     {
+        printf '%s\n' windows 11
         if [ "$maker" != amd ]; then printf '%s\n' "$pci"; fi
         printf '%s\n' '' "$name" alice /srv/iso/win.iso "$installer" '' '' '' yes yes yes yes
     } >"$T/answers"
@@ -298,4 +305,126 @@ test_assistant_uses_the_machine_id_for_a_mixed_case_name() {
 
 test_assistant_uses_the_suffixed_id_and_a_valid_proxmox_name() {
     public_line_vm amd 0000:c4:00.0 Win11-Test- win11-test-2 win11-test
+}
+
+test_assistant_routes_other_guests_without_a_windows_plan() {
+    make_assistant
+    cat >"$T/bin/python3" <<'STUB'
+#!/bin/sh
+echo "$*"
+exit 2
+STUB
+    chmod +x "$T/bin/python3"
+    printf '%s\n' linux server debian existing 302 >"$T/answers"
+    terminal_run '"$SHELL_UNDER_TEST" "$ASSISTANT" setup'
+    exit_was 2
+    said "guesthouse-pve-linux.py --profile server --distro debian --vmid 302 --confirm"
+    printf '%s\n' linux desktop ubuntu new 306 local:iso/ubuntu.iso 2 4 64 none >"$T/answers"
+    terminal_run '"$SHELL_UNDER_TEST" "$ASSISTANT" setup'
+    exit_was 2
+    said "guesthouse-pve-create.py --vmid 306 --profile desktop --distro ubuntu --storage ssd --iso local:iso/ubuntu.iso"
+    printf '%s\n' windows server inspect /media/server.iso >"$T/answers"
+    terminal_run '"$SHELL_UNDER_TEST" "$ASSISTANT" setup'
+    exit_was 2
+    said "guesthouse-pve-windows-server.py --iso /media/server.iso"
+    [ ! -e "$R/var/lib/guesthouse-pve/setup/plan" ] && [ ! -s "$T/parts" ] || fail "created a Windows plan or ran host setup"
+    mkdir -p "$R/var/lib/guesthouse-pve/setup"
+    echo saved >"$R/var/lib/guesthouse-pve/setup/plan"
+    printf '%s\n' lxc 405 /dev/dri/renderD128 104 >"$T/answers"
+    terminal_run '"$SHELL_UNDER_TEST" "$ASSISTANT" setup --menu'
+    exit_was 2
+    not_said "lxc Share a render device"
+    said "choose one of the identifiers shown above"
+    not_said "guesthouse-pve-lxc.py"
+    if [ -f "$REPO/packaging/proxmox/guesthouse-pve-lxc.py" ]; then
+        cp "$REPO/packaging/proxmox/guesthouse-pve-lxc.py" "$T/scripts/"
+        terminal_run '"$SHELL_UNDER_TEST" "$ASSISTANT" setup --menu'
+        exit_was 2
+        said "lxc Share a render device"
+        said "guesthouse-pve-lxc.py --ctid 405 --device /dev/dri/renderD128 --gid 104 --confirm"
+    fi
+    [ "$(cat "$R/var/lib/guesthouse-pve/setup/plan")" = saved ] || fail "changed the saved plan"
+}
+
+test_assistant_resumes_the_server_image_after_landlock() {
+    make_assistant
+    echo 'lockdown,apparmor' >"$R/sys/kernel/security/lsm"
+    touch "$R/media/server.iso"
+    cat >"$T/bin/python3" <<'STUB'
+#!/bin/sh
+case "$*" in
+    *guesthouse-pve-windows-server.py*"--windows-server-index 4") echo "validated image 4" ;;
+    *guesthouse-pve-windows-server.py*"server.iso") echo "Index 4" ;;
+    *) exit 98 ;;
+esac
+STUB
+    chmod +x "$T/bin/python3"
+    printf '%s\n' windows server gpu '' '' '' /media/server.iso 4 /media/driver.exe '' '' '' yes no >"$T/answers"
+    terminal_run '"$SHELL_UNDER_TEST" "$ASSISTANT" setup'
+    exit_was 2
+    said "validated image 4"
+    said "Paused until the host reboots"
+    [ ! -e "$R/var/lib/guesthouse-pve/setup/plan" ] || fail "overwrote the client plan"
+    echo 'landlock,lockdown,apparmor' >"$R/sys/kernel/security/lsm"
+    printf 'yes\n' >"$T/answers"
+    terminal_run '"$SHELL_UNDER_TEST" "$ASSISTANT" setup'
+    exit_was 0
+    grep -A1 -x -- --windows-server-index "$T/vm-args" | grep -qx 4 || fail "lost the Server index"
+}
+
+test_assistant_defers_server_media_check_until_host_installs_7zip() {
+    make_assistant
+    touch "$R/media/server.iso"
+    cat >>"$T/scripts/guesthouse-pve-host.sh" <<EOF_STUB
+host() { echo "host \$*" >>"$T/parts"; touch "$T/has-7zip"; }
+EOF_STUB
+    cat >"$T/bin/python3" <<EOF_STUB
+#!/bin/sh
+if [ ! -f "$T/has-7zip" ]; then
+    echo "Error: 7-Zip (7z or 7zz) is required." >&2
+    exit 3
+fi
+case "\$*" in
+    *guesthouse-pve-windows-server.py*"--windows-server-index 4") echo "validated after host" ;;
+    *) exit 98 ;;
+esac
+EOF_STUB
+    chmod +x "$T/bin/python3"
+    printf '%s\n' windows server gpu '' '' '' /media/server.iso 4 /media/driver.exe '' '' '' yes >"$T/answers"
+    terminal_run '"$SHELL_UNDER_TEST" "$ASSISTANT" setup'
+    exit_was 0
+    said "skipping ISO edition listing for now"
+    said "validated after host"
+    grep -A1 -x -- --windows-server-index "$T/vm-args" | grep -qx 4 || fail "lost the Server index after deferred check"
+}
+
+test_vm_prepare_forwards_only_a_validated_server_index() {
+    make_vm_stand_ins
+    local -a args
+    mapfile -t args < <(vm_args)
+    run_vm "${args[@]}" --iso /srv/iso/other.iso --windows-server-index 4 --prepare --yes
+    exit_was 2
+    said "give only one --iso"
+    not_called "guesthouse-vm new"
+    run_vm "${args[@]}" --windows-server-index 4 --prepare --yes
+    exit_was 2
+    said "lacks Windows Server support"
+    not_called "guesthouse-vm new"
+    sed -i '2i if [ "$1" = help ]; then echo --windows-server-index; exit 0; fi' \
+        "$R/home/alice/.local/lib/guesthouse/0.10.0/guesthouse-vm"
+    cat >"$T/bin/python3" <<'STUB'
+#!/bin/sh
+case "$*" in
+    *guesthouse-pve-windows-server.py*"--windows-server-index 4") exit 0 ;;
+    *guesthouse-pve-windows-server.py*) exit 1 ;;
+    *) exec /usr/bin/python3 "$@" ;;
+esac
+STUB
+    chmod +x "$T/bin/python3"
+    run_vm "${args[@]}" --windows-server-index 2 --prepare --yes
+    exit_was 2
+    not_called "guesthouse-vm new"
+    run_vm "${args[@]}" --windows-server-index 4 --prepare --yes
+    exit_was 0
+    called "guesthouse-vm new win --iso /srv/iso/win.iso --kind windows --amd-card 0000:c4:00.0 --windows-server-index 4"
 }

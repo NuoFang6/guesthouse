@@ -33,6 +33,12 @@ jobs:
         run: python3 -IB tests/proxmox/lxc.py
       - name: Proxmox's setup, on made-up printed scripts
         run: bash tests/proxmox/setup-vm.sh
+      - name: Proxmox guest selection, VM profiles and Server media
+        run: |
+          sh tests/proxmox/guest-menu.sh
+          python3 -IB tests/proxmox/guest-profiles.py
+          python3 -IB tests/proxmox/server-media.py
+          sh tests/proxmox/guest-setup.sh
       - name: Proxmox's hookscript, against a stand-in QEMU
         run: bash tests/proxmox/hookscript.sh
       - name: The package page, against the docs

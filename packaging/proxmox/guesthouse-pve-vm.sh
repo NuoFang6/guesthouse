@@ -283,6 +283,7 @@ do_machine() {
         return 1
     fi
     set -- new "$name" --iso "$iso" --kind windows --amd-card "$card"
+    [ -z "$server_index" ] || set -- "$@" --windows-server-index "$server_index"
     [ -z "$new_driver_option" ] || set -- "$@" "$new_driver_option" "$driver"
     run as_user "$(file "$program/guesthouse-vm")" "$@" --cores "$cores" --ram "$ram" --disk "$disk" \
         --remote-desktop on --set-up-for "$SATA_RECIPE" --yes || return 1
@@ -445,6 +446,7 @@ say_access() {
 
 vm_new() {
     name='' vmid='' user=guesthouse iso='' driver='' card='' cores=4 ram='' disk=64 storage=local-lvm network=nat
+    iso_count=0 server_index='' server_args='' windows_title="Windows 11"
     driver_option='' new_driver_option='' driver_copy='' iso_copy='' maker=''
     rdp_port='' agent_port='' bridge=vmbr0 part='' dry_run='' yes='' pool_ok=''
     case ${1:-} in
@@ -454,12 +456,17 @@ vm_new() {
     shift
     while [ $# -gt 0 ]; do
         case $1 in
-            --vmid | --user | --iso | --driver | --amd-driver | --card | --cores | --ram | --disk | --storage | --network | --rdp-port | --agent-port | --bridge)
+            --vmid | --user | --windows-server-index | --iso | --driver | --amd-driver | --card | --cores | --ram | --disk | --storage | --network | --rdp-port | --agent-port | --bridge)
                 [ $# -gt 1 ] || die "$1 takes a value."
                 case $1 in
                     --vmid) vmid=$2 ;;
                     --user) user=$2 ;;
-                    --iso) iso=$2 ;;
+                    --iso) iso=$2 iso_count=$((iso_count + 1)) ;;
+                    --windows-server-index)
+                        [ -z "$server_index" ] || die "give --windows-server-index only once."
+                        case $2 in '' | 0* | *[!0-9]* | ??????????*) die "choose a positive Server image index." ;; esac
+                        server_index=$2 server_args=" --windows-server-index $2"
+                        windows_title="experimental Windows Server 2025 Desktop Experience (index $2)" ;;
                     --driver | --amd-driver)
                         [ -z "$driver_option" ] || die "give the Windows driver once, with --driver or --amd-driver."
                         driver_option=$1 driver=$2 ;;
@@ -482,6 +489,9 @@ vm_new() {
             *) die "vm new has no option $1." ;;
         esac
     done
+    if [ -n "$server_index" ] && [ "$iso_count" -gt 1 ]; then
+        die "give only one --iso for the selected Server image."
+    fi
     case $name$iso$driver in *[[:cntrl:]]*) die "paths in the plan must fit on one line without control characters." ;; esac
     printf '%s\n' "$name" | grep -Eqx '[A-Za-z0-9][A-Za-z0-9_.-]{0,39}' || die "$name isn't a name for a machine: letters, digits and _ . -"
     printf '%s\n' "$user" | grep -Eqx '[a-z_][a-z0-9_-]{0,31}' && [ "$user" != root ] || die "$user isn't an ordinary user's name."
@@ -534,6 +544,14 @@ vm_new() {
         made=1
         machine_card
         [ "$(machine_value installing)" = true ] || installed=1
+        if [ -z "$installed" ] && [ -n "$server_index" ]; then
+            as_user python3 -IB -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    server = json.load(f).get("windows_server") or {}
+sys.exit(0 if server.get("index") == int(sys.argv[2]) else 1)
+' "$(file "$machine_dir/machine.json")" "$server_index" || die "the pending Windows image differs from the selected Server index."
+        fi
         # The machine's own cores and RAM, so the VM gets what Guesthouse installed with.
         cores=$(machine_value cores)
         ram=$(machine_value ram_gib)
@@ -567,6 +585,13 @@ vm_new() {
         [ "$(qm status "$vmid" 2>/dev/null)" != "status: running" ] || vm_running=1
     fi
 
+    if [ -n "$server_index" ] && [ -z "$installed" ]; then
+        host_note "Experimental Windows Server 2025 GPU-PV. Driver and guest tools are unverified."
+        if [ -x "$(file "$program/guesthouse-vm")" ]; then
+            as_user "$(file "$program/guesthouse-vm")" help | grep -F -- '--windows-server-index' >/dev/null ||
+                die "the selected Guesthouse installation lacks Windows Server support. Check the user installation too."
+        fi
+    fi
     if [ "$part" != finish ] && [ -z "$made" ]; then
         [ -n "$card" ] || die "making the machine takes --card, the display card's PCI address."
         vm_card
@@ -581,6 +606,15 @@ vm_new() {
                 fi ;;
         esac
         [ -n "$iso" ] && [ -f "$(file "$iso")" ] || die "making the machine takes --iso PATH to a Windows ISO."
+        if [ -n "$server_index" ]; then
+            rc=0
+            python3 -IB "$HERE/guesthouse-pve-windows-server.py" --iso "$(file "$iso")" --windows-server-index "$server_index" || rc=$?
+            if [ "$rc" = 3 ]; then
+                die "7-Zip (7z or 7zz) is required to validate the Server 2025 ISO. Install the 7zip package (apt install 7zip)."
+            elif [ "$rc" != 0 ]; then
+                die "the ISO does not have the requested Server 2025 Desktop Experience image."
+            fi
+        fi
         if [ "$maker" != NVIDIA ] || [ "$default_card" = unset ]; then
             [ -n "$driver" ] && [ -f "$(file "$driver")" ] || die "making the machine takes --driver PATH to $maker's Windows installer."
         fi
@@ -600,7 +634,7 @@ vm_new() {
                 "rm $home/.config/guesthouse/recipes/$SATA_RECIPE.toml"
         [ "$((ram * 1024))" -le "$spare" ] ||
             host_note "This host has $((spare / 1024)) GiB of RAM to spare now, beside 2 GiB for itself, and the VM takes $ram GiB whole at each start. Its hookscript won't start it until that's free."
-        step machine "As $user: guesthouse-vm new $name --iso ${iso##*/} --kind windows --amd-card $card${new_driver_option:+ $new_driver_option ${driver##*/}} --cores $cores --ram $ram --disk $disk --remote-desktop on --set-up-for $SATA_RECIPE --yes. It makes the disk in $machine_dir." \
+        step machine "As $user: guesthouse-vm new $name --iso ${iso##*/} --kind windows --amd-card $card$server_args${new_driver_option:+ $new_driver_option ${driver##*/}} --cores $cores --ram $ram --disk $disk --remote-desktop on --set-up-for $SATA_RECIPE --yes. It makes the disk in $machine_dir." \
             "as $user: guesthouse-vm remove $machine_id --yes"
     elif [ "$part" = prepare ]; then
         host_note "The machine $name of $user is made already."
@@ -649,7 +683,7 @@ vm_new() {
                     [ -z "$agent_port" ] || net="$net, and Guesthouse's agent at 127.0.0.1:$agent_port" ;;
                 bridge) net="a network card on $bridge, where Remote Desktop is shut until a rule in Windows lets it in" ;;
             esac
-            step create "qm create $vmid --name $pve_name: Windows 11, OVMF with Microsoft's keys, q35, cpu host, $cores cores, $ram GiB, balloon 0, onboot 0, a new EFI disk and TPM, $net, and the machine's disk imported from $disk_path to $storage as sata0. Its notes say it needs Guesthouse." \
+            step create "qm create $vmid --name $pve_name: $windows_title, OVMF with Microsoft's keys, q35, cpu host, $cores cores, $ram GiB, balloon 0, onboot 0, a new EFI disk and TPM, $net, and the machine's disk imported from $disk_path to $storage as sata0. Its notes say it needs Guesthouse." \
                 "qm destroy $vmid --purge"
         fi
         [ -n "$vm_set_up" ] ||
