@@ -39,9 +39,12 @@
 
 #define RUXNWDDM_BYTES_PER_PIXEL	4
 
-// Guest GPU addresses assigned to the single VidMm aperture.
+// Guest GPU addresses assigned to the VidMm aperture and local VRAM segments.
 #define RUXNWDDM_APERTURE_BASE		0xC0000000ULL
 #define RUXNWDDM_APERTURE_BYTES		(8ULL << 30)
+#define RUXNWDDM_VRAM_BASE		0x400000000ULL
+#define RUXNWDDM_VRAM_DEFAULT_BYTES	(4ULL << 30)
+#define RUXNWDDM_VRAM_MIN_BYTES		(256ULL << 20)
 
 // The default refresh rate when none is offered, and the dynamic cap.
 #define RUXNWDDM_REFRESH_HZ		60
@@ -161,10 +164,11 @@ struct _RUXNWDDM_ADAPTER {
 	RUXNWDDM_ALLOC_LIST allocs;
 };
 
-// Negotiated scRGB scanout and the modes its backing can hold.
+// Negotiated scRGB scanout, modes, and host GPU memory budget.
 BOOLEAN kosm_hdr10_scanout(const RUXNWDDM_ADAPTER *a);
 BOOLEAN kosm_fp16_scanout(const RUXNWDDM_ADAPTER *a);
 BOOLEAN kosm_fp16_mode(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height);
+ULONG64 kosm_recommended_vram_bytes(const RUXNWDDM_ADAPTER *a);
 
 // adapter.c: start, stop, power, adapter and child queries.
 BOOLEAN ruxnwddm_show_boot_frame(RUXNWDDM_ADAPTER *a);

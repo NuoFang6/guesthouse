@@ -26,6 +26,9 @@
 #define REGION_BINARY		1	// UINT64 1 each
 #define REGION_ZERO		2
 #define OCCLUSION_SAMPLES	0x10000ull
+// Apple AGX MTL4CounterHeap rejects heaps larger than 4096 entries and
+// fails the Kosmodrom ring; fall back to CPU QPC timestamps above that.
+#define MTL4_COUNTER_HEAP_MAX	4096u
 
 static UMD12_COMMAND_LIST *cl_of(D3D12DDI_HCOMMANDLIST h)
 {
@@ -129,8 +132,9 @@ HRESULT umd12_query_heap_init(UMD12_DEVICE *dev, UMD12_QUERY_HEAP *qh, const D3D
 	switch (desc->Type) {
 	case D3D12_QUERY_HEAP_TYPE_TIMESTAMP:
 	case D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP:
-		hw = umd12_inner_timestamps();
-		umd_logf("umd12 timestamp queries: %s", UMD_S(hw ? "MTL4CounterHeap (DXMT)" : "CPU QPC (stand-in)"));
+		hw = umd12_inner_timestamps() && qh->count <= MTL4_COUNTER_HEAP_MAX;
+		umd_logf("umd12 timestamp queries: %s (count %u)",
+			 UMD_S(hw ? "MTL4CounterHeap (DXMT)" : "CPU QPC (stand-in)"), (ULONG64)qh->count);
 		if (!hw) {
 			SIZE_T bytes = (SIZE_T)qh->count * sizeof(UINT64);
 

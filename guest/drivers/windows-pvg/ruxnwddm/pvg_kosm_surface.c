@@ -39,6 +39,15 @@ BOOLEAN kosm_hdr10_scanout(const RUXNWDDM_ADAPTER *a)
 	       (a->kosm->dev->caps.features & KOSM_FEATURE_SURFACE_HDR10);
 }
 
+ULONG64 kosm_recommended_vram_bytes(const RUXNWDDM_ADAPTER *a)
+{
+	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
+
+	if (!kosm || kosm->stopping || !kosm->dev || kosm->dev->magic != KOSM_MAGIC)
+		return 0;
+	return kosm->dev->caps.recommended_working_set >> 1;
+}
+
 // The surface's visible width is independent of Metal's row alignment.
 ULONG kosm_scanout_pitch(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height, ULONG format)
 {

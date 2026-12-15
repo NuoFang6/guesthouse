@@ -87,45 +87,81 @@ static void fill_caps(RUXNWDDM_ADAPTER *a, DXGK_DRIVERCAPS *caps, UINT size)
 		(d)->Flags.DirectFlip = 1;				\
 	} while (0)
 
+// Non-aperture local VRAM segment reported so DXGI exposes non-zero
+// DedicatedVideoMemory (allocations stay pinned to segment 1 in allocation.c).
+#define FILL_VRAM(d, bytes)						\
+	do {								\
+		(d)->BaseAddress.QuadPart = RUXNWDDM_VRAM_BASE;		\
+		(d)->Size = (bytes);					\
+		(d)->CommitLimit = 0;					\
+		(d)->Flags.Aperture = 0;				\
+		(d)->Flags.CpuVisible = 0;				\
+	} while (0)
+
+static SIZE_T local_vram_bytes(const RUXNWDDM_ADAPTER *a)
+{
+	ULONG64 bytes = kosm_recommended_vram_bytes(a);
+
+	if (!bytes)
+		bytes = RUXNWDDM_VRAM_DEFAULT_BYTES;
+	bytes &= ~((1ULL << 20) - 1ULL);
+	if (bytes < RUXNWDDM_VRAM_MIN_BYTES)
+		bytes = RUXNWDDM_VRAM_MIN_BYTES;
+	return (SIZE_T)bytes;
+}
+
 static void fill_aperture(DXGK_SEGMENTDESCRIPTOR4 *d)
 {
 	FILL_APERTURE(d);
 }
 
+static void fill_vram(DXGK_SEGMENTDESCRIPTOR4 *d, SIZE_T bytes)
+{
+	FILL_VRAM(d, bytes);
+}
+
 // The older form of the same answer, one call with a plain array.
-static NTSTATUS query_segments3(const DXGKARG_QUERYADAPTERINFO *args)
+static NTSTATUS query_segments3(const RUXNWDDM_ADAPTER *a, const DXGKARG_QUERYADAPTERINFO *args)
 {
 	DXGK_QUERYSEGMENTOUT3 *out = args->pOutputData;
 
 	if (args->OutputDataSize < sizeof(*out))
 		return STATUS_BUFFER_TOO_SMALL;
-	out->NbSegment = 1;
-	if (out->pSegmentDescriptor) {
-		RtlZeroMemory(out->pSegmentDescriptor, sizeof(*out->pSegmentDescriptor));
-		FILL_PAGING(out);
-		FILL_APERTURE(out->pSegmentDescriptor);
+	if (!out->pSegmentDescriptor) {
+		out->NbSegment = 2;
+		return STATUS_SUCCESS;
 	}
+	if (out->NbSegment < 2)
+		return STATUS_BUFFER_TOO_SMALL;
+	out->NbSegment = 2;
+	FILL_PAGING(out);
+	RtlZeroMemory(out->pSegmentDescriptor, 2 * sizeof(*out->pSegmentDescriptor));
+	FILL_APERTURE(&out->pSegmentDescriptor[0]);
+	FILL_VRAM(&out->pSegmentDescriptor[1], local_vram_bytes(a));
 	return STATUS_SUCCESS;
 }
 
 // The two-call contract: first the count only, then the descriptors in
 // Windows' own stride, which must not be second-guessed.
-static NTSTATUS query_segments(const DXGKARG_QUERYADAPTERINFO *args)
+static NTSTATUS query_segments(const RUXNWDDM_ADAPTER *a, const DXGKARG_QUERYADAPTERINFO *args)
 {
 	DXGK_QUERYSEGMENTOUT4 *out = args->pOutputData;
+	UCHAR *base;
 
 	if (args->OutputDataSize < sizeof(*out))
 		return STATUS_BUFFER_TOO_SMALL;
 	if (out->NbSegment == 0 || !out->pSegmentDescriptor) {
-		out->NbSegment = 1;
+		out->NbSegment = 2;
 		return STATUS_SUCCESS;
 	}
-	if (out->SegmentDescriptorStride < sizeof(DXGK_SEGMENTDESCRIPTOR4))
+	if (out->NbSegment < 2 || out->SegmentDescriptorStride < sizeof(DXGK_SEGMENTDESCRIPTOR4))
 		return STATUS_INVALID_PARAMETER;
-	out->NbSegment = 1;
+	out->NbSegment = 2;
 	FILL_PAGING(out);
-	RtlZeroMemory(out->pSegmentDescriptor, out->SegmentDescriptorStride);
-	fill_aperture((DXGK_SEGMENTDESCRIPTOR4 *)out->pSegmentDescriptor);
+	base = (UCHAR *)out->pSegmentDescriptor;
+	RtlZeroMemory(base, 2 * out->SegmentDescriptorStride);
+	fill_aperture((DXGK_SEGMENTDESCRIPTOR4 *)base);
+	fill_vram((DXGK_SEGMENTDESCRIPTOR4 *)(base + out->SegmentDescriptorStride), local_vram_bytes(a));
 	return STATUS_SUCCESS;
 }
 
@@ -203,9 +239,9 @@ NTSTATUS ruxnwddm_query_adapter_info_full(RUXNWDDM_ADAPTER *a, const DXGKARG_QUE
 		fill_caps(a, args->pOutputData, args->OutputDataSize);
 		return STATUS_SUCCESS;
 	case DXGKQAITYPE_QUERYSEGMENT3:
-		return query_segments3(args);
+		return query_segments3(a, args);
 	case DXGKQAITYPE_QUERYSEGMENT4:
-		return query_segments(args);
+		return query_segments(a, args);
 	case DXGKQAITYPE_GPUMMUCAPS:
 		return query_gpummu(args);
 	case DXGKQAITYPE_PAGETABLELEVELDESC:
