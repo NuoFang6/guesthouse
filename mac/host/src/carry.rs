@@ -19,6 +19,9 @@ const DROP_KEYS: &[&str] = &[
     "disk_folder",
     "shared_folder",
     "shared_folder_read_only",
+    "shared_folder_virtiofs",
+    "shared_folder_virtiofs_write",
+    "shared_folder_virtiofs_project",
     "allow_remote_view",
     "remote_port",
     "start_with_pc",
@@ -381,7 +384,9 @@ mod tests {
                 "disk": DISK_FILE,
                 "firmware_code": CODE_FILE,
                 "firmware_vars": VARS_FILE,
-                "shared_folder": "/Users/test/Desktop",
+                "shared_folder": machines.join("Shared"),
+                "shared_folder_virtiofs_write": {"path": machines.join("Shared"), "device": 1, "inode": 2},
+                "shared_folder_virtiofs_project": {"path": machines.join("Shared"), "device": 1, "inode": 2},
                 "allow_remote_view": true,
                 "remote_port": 5955,
                 "network": { "mode": "bridged", "bridge_interface": "en0", "mac": "52:54:00:aa:bb:cc" }
@@ -414,6 +419,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(raw["network"]["mode"], "nat");
+        assert!(raw.get("shared_folder_virtiofs_write").is_none());
+        assert!(raw.get("shared_folder_virtiofs_project").is_none());
         assert!(raw["network"]["bridge_interface"].is_null());
         assert_ne!(raw["network"]["mac"].as_str(), Some("52:54:00:aa:bb:cc"));
     }

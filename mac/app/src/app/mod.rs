@@ -420,6 +420,11 @@ impl App {
         tools::locate(tool, &places).ok().map(|f| f.path.to_string_lossy().into_owned())
     }
 
+    /// Use the same search order as start_machine, without spawning QEMU during rendering.
+    pub fn has_virtiofs_helper(&self) -> bool {
+        self.launch_qemu().is_some_and(|path| tools::has_virtiofs_helper(Path::new(&path)))
+    }
+
     /// Returns the resolved QEMU binary path if present.
     pub fn resolved_qemu(&self) -> Option<String> {
         self.resolved_tool(Tool::Qemu)

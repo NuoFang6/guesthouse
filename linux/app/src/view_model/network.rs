@@ -223,6 +223,7 @@ fn sharing_vm(machine: &Machine, facts: Option<&facts::Facts>, stopped: bool, of
         has_folder: !share.is_empty(),
         read_only: machine.share_read_only,
         can_edit: off,
+        virtiofs: None,
     }
 }
 

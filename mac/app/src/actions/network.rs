@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::thread;
 
 use super::work::{self, Key, Kind};
+use guesthouse_core::launch::LINUX;
 use guesthouse_core::network::{NetworkMode, NetworkSettings, PortForward, Protocol};
 use guesthouse_core::protocol::{Op, Response};
 use guesthouse_core::{clipboard, guest_manage, network, remote, store};
@@ -104,6 +105,23 @@ pub fn refresh_interfaces(app: &mut App) {
     if app.areas.network.host_interfaces.is_empty() {
         app.areas.network.host_interfaces = network::list_host_interfaces();
     }
+}
+
+/// Whether the VirtIO-FS switch can be used, or `None` when it is hidden.
+pub fn virtiofs_toggle_enabled(app: &App, entry: &MachineEntry) -> Option<bool> {
+    let machine = &entry.machine;
+    let stopped = !entry.is_busy() && !entry.is_installing();
+    if machine.shared_folder_virtiofs {
+        return Some(stopped);
+    }
+    (machine.kind == LINUX && machine.shared_folder.is_some() && app.has_virtiofs_helper())
+        .then_some(stopped && machine.shared_folder_read_only)
+}
+
+pub fn project_files(entry: &MachineEntry) -> Option<bool> {
+    let m = &entry.machine;
+    (m.kind == LINUX && m.shared_folder.is_some() && m.shared_folder_virtiofs)
+        .then_some(m.shared_folder_project_files)
 }
 
 pub fn act(app: &mut App, action: NetworkAction) {
@@ -215,13 +233,21 @@ pub fn act(app: &mut App, action: NetworkAction) {
                 Err(e) => app.set_toast(e, true),
             }
         }
-        NetworkAction::ToggleReadOnly if !entry.is_busy() => {
-            match store::set_shared_folder(
-                &dir,
-                &id,
-                entry.machine.shared_folder.as_deref(),
-                !entry.machine.shared_folder_read_only,
-            ) {
+        NetworkAction::ToggleReadOnly if !entry.is_busy() && !entry.is_installing() => {
+            match store::set_share_read_only(&dir, &entry.machine, !entry.machine.shared_folder_read_only) {
+                Ok(()) => app.reload_machines(),
+                Err(e) => app.set_toast(e, true),
+            }
+        }
+        NetworkAction::ToggleVirtioFs if virtiofs_toggle_enabled(app, &entry) == Some(true) => {
+            match store::set_share_virtiofs(&dir, &id, !entry.machine.shared_folder_virtiofs) {
+                Ok(()) => app.reload_machines(),
+                Err(e) => app.set_toast(e, true),
+            }
+        }
+        NetworkAction::ToggleProjectFiles if !entry.is_busy() && !entry.is_installing() => {
+            let Some(on) = project_files(&entry) else { return };
+            match store::set_share_project_files(&dir, &entry.machine, !on) {
                 Ok(()) => app.reload_machines(),
                 Err(e) => app.set_toast(e, true),
             }

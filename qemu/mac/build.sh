@@ -6,6 +6,7 @@
 # for a machine's sound, and the arm64 firmware. It writes them into a helpers folder laid out as mac/nightly.sh --helpers takes it:
 #
 #   qemu-system-aarch64   with the pvg-fwd device; goes to Contents/Helpers
+#   guesthouse-fsd        sandboxed Linux folder service (omit with QEMU_VIRTIOFS=disabled)
 #   Frameworks/           the libraries it links that macOS doesn't have, found through its rpaths
 #                         both in the app (../Frameworks) and in this folder (Frameworks)
 #   Resources/qemu/       the firmware (edk2-aarch64-code.fd and edk2-aarch64-vars.fd), where a
@@ -40,10 +41,15 @@ while [ $# -gt 0 ]; do
         --helpers) out=${2:?--helpers wants a folder}; shift 2 ;;
         --work) work=${2:?--work wants a folder}; shift 2 ;;
         --configure-only) configure_only=yes; shift ;;
-        -h | --help) sed -n 3,24p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h | --help) sed -n '3,/^set -eu$/ { /^#/p; }' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
     esac
 done
+virtiofs=${QEMU_VIRTIOFS:-enabled}
+case "$virtiofs" in
+    enabled|disabled) ;;
+    *) echo "build.sh: unknown QEMU_VIRTIOFS=$virtiofs (want enabled|disabled)" >&2; exit 2 ;;
+esac
 [ "$(uname -s)" = Darwin ] || { echo "build.sh: QEMU for the Mac host builds on a Mac" >&2; exit 1; }
 for tool in git python3 ninja pkg-config xcrun; do
     command -v "$tool" >/dev/null || { echo "build.sh: $tool is missing" >&2; exit 1; }
@@ -83,6 +89,22 @@ for patch in "$here"/patches/*.patch; do
     echo "applying $(basename "$patch"): $(subject "$patch")"
     git -C "$src" apply --whitespace=nowarn "$patch"
 done
+if [ "$virtiofs" = enabled ]; then
+    echo "adding experimental guesthouse-fs-pci"
+    cp "$here/virtiofs/guesthouse-fs.c" "$here/virtiofs/wire.h" "$src/hw/virtio/"
+    # Register with the PCI source set on this QEMU pin.
+    python3 - "$src/hw/virtio/meson.build" <<'PY'
+from pathlib import Path
+import sys
+
+meson = Path(sys.argv[1])
+source = meson.read_text()
+anchor = "system_virtio_ss.add_all(when: 'CONFIG_VIRTIO_PCI', if_true: virtio_pci_ss)"
+if source.count(anchor) != 1:
+    sys.exit(f"build.sh: expected exactly one {anchor} in {meson}")
+meson.write_text(source.replace(anchor, "virtio_pci_ss.add(files('guesthouse-fs.c'))\n" + anchor))
+PY
+fi
 
 # --- Configure ---------------------------------------------------------------------------------
 # Nothing that isn't asked for: no default features, so a library that happens to be on the
@@ -137,6 +159,13 @@ ninja -C "$build" qemu-system-aarch64 pc-bios/edk2-aarch64-code.fd pc-bios/edk2-
     || { echo "build.sh: the build has no guesthouse-usb-camera device" >&2; exit 1; }
 "$build/qemu-system-aarch64" -device help | grep -q '"virtio-9p-pci"' \
     || { echo "build.sh: the build has no virtio-9p-pci device" >&2; exit 1; }
+if [ "$virtiofs" = enabled ]; then
+    "$build/qemu-system-aarch64" -device help | grep -q '"guesthouse-fs-pci"' \
+        || { echo "build.sh: the build has no guesthouse-fs-pci device" >&2; exit 1; }
+    xcrun clang -std=gnu11 -O2 -Wall -Wextra -Werror -I "$src/include" -mmacosx-version-min=27.0 \
+        "$here/virtiofs/guesthouse-fsd.c" -o "$build/guesthouse-fsd"
+    codesign --force --options runtime --sign - "$build/guesthouse-fsd"
+fi
 "$build/qemu-system-aarch64" -device help | grep -q '"tpm-tis-device"' \
     || { echo "build.sh: the build has no tpm-tis-device" >&2; exit 1; }
 if [ "$libusb" = --enable-libusb ]; then
@@ -151,6 +180,17 @@ helpers=$out
 frameworks=$helpers/Frameworks
 mkdir -p "$frameworks"
 cp "$build/qemu-system-aarch64" "$helpers/"
+if [ "$virtiofs" = enabled ]; then
+    cp "$build/guesthouse-fsd" "$helpers/"
+    # Existing guests can install the same mount service as new Linux guests.
+    mkdir -p "$helpers/Resources/virtiofs"
+    cp "$repo/mac/host/src/install/guesthouse-share.sh" \
+        "$repo/mac/host/src/install/guesthouse-share.service" "$helpers/Resources/virtiofs/"
+else
+    # nightly.sh packages every program in this folder, including those from previous builds.
+    rm -f "$helpers/guesthouse-fsd" "$helpers/Resources/virtiofs/guesthouse-share.sh" \
+        "$helpers/Resources/virtiofs/guesthouse-share.service"
+fi
 
 # Every library outside macOS that QEMU needs, and those they need, goes into Frameworks/, and each
 # reference to one is pointed at that copy: QEMU's by @rpath, which it finds in ../Frameworks
@@ -241,6 +281,9 @@ done <"$work/copied.txt"
         echo "  $(basename "$patch"): $(subject "$patch")"
     done
     echo "The patches and the script that built it are in qemu/mac/ of Guesthouse's source."
+    if [ "$virtiofs" = enabled ]; then
+        echo "The experimental guesthouse-fs-pci device and guesthouse-fsd come from qemu/mac/virtiofs/."
+    fi
     echo "edk2-aarch64-code.fd and edk2-aarch64-vars.fd are QEMU's edk2 firmware from that tree,"
     echo "under the licences in licences/edk2-licenses.txt."
     echo "QEMU was built with glib $(pkg-config --modversion glib-2.0) and, for the network,"

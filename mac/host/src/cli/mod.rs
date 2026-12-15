@@ -43,8 +43,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   allow-mcp                  (via set MACHINE allow-mcp on|off)
   mcp-screen MACHINE         local stdio screenshot & input handler for ruxn-mcp
   set MACHINE KEY VALUE      cores, ram, network, bridge, mac, sound, start-with-pc,
-                             auto-snapshot, throwaway, share, share-read-only, tpm,
-                             secure-boot, remote-desktop, ssh, allow-mcp, disk-flush
+                             auto-snapshot, throwaway, share, share-read-only,
+                             share-virtiofs, share-project-files, tpm, secure-boot,
+                             remote-desktop, ssh, allow-mcp, disk-flush
   set MACHINE disk-flush full|fsync|none
                              default fsync. none ignores flushes and risks data loss
   forward MACHINE add|remove tcp|udp HOST GUEST
@@ -59,6 +60,14 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   usb attach|detach MACHINE ID
   telemetry                  show host memory, GPU share, and per-VM metrics
   check-update [--nightly]   check for newer Guesthouse releases
+
+For Linux VirtIO-FS, shut down, choose a share, set share-read-only on, then
+share-virtiofs on. Only set share-read-only off to allow changes and deletions
+in that folder. While shut down, set share-project-files on|off independently.
+Turning it on exposes all dotfiles, including .env and .git, to the guest.
+With write access the guest can change Git configuration, hooks, owner
+permissions and timestamps. Choosing a folder or switching back to 9p
+restores Read Only and turns off Project Files.
 
 MACHINE may be a machine ID or name (case-insensitive).";
 
@@ -262,28 +271,39 @@ fn find_share_program() -> Option<std::path::PathBuf> {
     crate::tools::locate(crate::tools::Tool::Share, &places).ok().map(|f| f.path)
 }
 
-fn populate_share_for_command(machine: &Machine, launch: &mut launch::Launch) {
+fn populate_share_for_command(machine: &Machine, launch: &mut launch::Launch) -> Result<(), Problem> {
     if launch.shared_folder.is_some() {
-        return;
+        return Ok(());
     }
     let Some(folder) = machine.shared_folder.as_deref().filter(|p| !p.is_empty()) else {
-        return;
+        return Ok(());
     };
     let way = match launch.kind.as_str() {
+        launch::LINUX if machine.shared_folder_virtiofs => {
+            launch::ShareWay::VirtioFs { project_files: machine.shared_folder_project_files }
+        }
+        _ if machine.shared_folder_virtiofs => {
+            return Err(Problem::Failed("VirtIO-FS requires a Linux guest.".into()));
+        }
         launch::LINUX => launch::ShareWay::Virtio9p { mount_tag: launch::SHARE_MOUNT_TAG.to_owned() },
         launch::WINDOWS => {
-            let Some(program) = find_share_program() else { return };
-            let Ok(key) = crate::share::share_key(Path::new(&machine.folder)) else { return };
+            let Some(program) = find_share_program() else { return Ok(()) };
+            let Ok(key) = crate::share::share_key(Path::new(&machine.folder)) else { return Ok(()) };
             // A standalone QEMU command has no agent to run a socket server.
             launch::ShareWay::WebDav { program, key, socket: false }
         }
-        _ => return,
+        _ => return Ok(()),
     };
     launch.shared_folder = Some(launch::SharedFolder {
-        path: std::path::PathBuf::from(folder),
+        path: if matches!(way, launch::ShareWay::VirtioFs { .. }) {
+            machine.virtiofs_path(folder).map_err(Problem::Failed)?
+        } else {
+            folder.into()
+        },
         read_only: machine.shared_folder_read_only,
         way,
     });
+    Ok(())
 }
 
 fn show_command(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
@@ -291,7 +311,7 @@ fn show_command(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
         .launch
         .clone()
         .ok_or_else(|| Problem::Failed(format!("{} has no launch configuration.", machine.name)))?;
-    populate_share_for_command(machine, &mut launch);
+    populate_share_for_command(machine, &mut launch)?;
     let quoted: Vec<String> = launch::qemu_args(&launch).into_iter().map(|a| shell_quote(&a)).collect();
     writeln!(out, "qemu-system-aarch64 \\")?;
     for (idx, arg) in quoted.iter().enumerate() {
@@ -463,6 +483,83 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&fs::read(config).unwrap()).unwrap(),
             settings
         );
+    }
+
+    #[test]
+    fn virtiofs_writes_are_explicit_and_limited_to_the_selected_folder() {
+        let dir = scratch();
+        let machines = dir.0.join("Support/Machines");
+        let vm = machines.join("lin");
+        let first = dir.0.join("First");
+        let second = dir.0.join("Second");
+        for folder in [&vm, &first, &second] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(
+            vm.join(store::MACHINE_FILE),
+            serde_json::json!({
+                "name": "lin", "kind": "linux", "cores": 2, "memory_mb": 2048,
+                "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let set = |key, value| run_str(&machines, &["set", "lin", key, value]);
+        let command = || run_str(&machines, &["command", "lin"]).unwrap();
+        let show = || run_str(&machines, &["show", "lin"]).unwrap();
+        set("share", first.to_str().unwrap()).unwrap();
+        assert!(command().contains("virtio-9p-pci"));
+        assert!(set("share-project-files", "on").is_err());
+        assert!(set("share-virtiofs", "on").is_err());
+        set("share-read-only", "on").unwrap();
+        set("share-virtiofs", "on").unwrap();
+        assert!(command().contains("guesthouse-fs-pci"));
+        assert!(!command().contains("writable="));
+        assert!(!command().contains("project="));
+        assert!(show().contains("Share project files: off"));
+        assert!(set("share-project-files", "maybe").is_err());
+        set("share-project-files", "on").unwrap();
+        assert!(command().contains("First,project=on"));
+        assert!(show().contains("Share project files: on"));
+        assert!(show().contains("Share read-only: on"));
+        let run = store::run_folder(&machines, "lin");
+        fs::create_dir_all(&run).unwrap();
+        let pid = run.join(crate::agent::PID_FILE);
+        let me = crate::process::identify(std::process::id() as i32).unwrap();
+        crate::process::write_file(&pid, &me).unwrap();
+        assert!(set("share-read-only", "off").is_err());
+        assert!(set("share-project-files", "off").is_err());
+        assert!(set("share", second.to_str().unwrap()).is_err());
+        assert!(set("share-virtiofs", "off").is_err());
+        fs::remove_file(pid).unwrap();
+
+        set("share-read-only", "off").unwrap();
+        let rw = command();
+        assert!(rw.contains("string=guesthouse-fs-rw") && rw.contains("First,writable=on,project=on"));
+        set("share-project-files", "off").unwrap();
+        assert!(!command().contains("project="));
+        assert!(show().contains("Share read-only: off"));
+        set("share-project-files", "on").unwrap();
+        assert_eq!(command(), rw);
+        let previous = store::find(&machines, "lin").unwrap();
+        set("share", second.to_str().unwrap()).unwrap();
+        assert!(store::set_share_read_only(&machines, &previous, false).is_err());
+        assert!(store::set_share_project_files(&machines, &previous, true).is_err());
+        assert!(show().contains("Share read-only: on"));
+        assert!(show().contains("Share project files: off"));
+        let ro = command();
+        assert!(ro.contains("guesthouse-fs-pci") && ro.contains("Second") && !ro.contains("writable="));
+        set("share-read-only", "off").unwrap();
+        assert!(command().contains("Second,writable=on"));
+        set("share-read-only", "on").unwrap();
+        assert_eq!(command(), ro);
+        set("share-read-only", "off").unwrap();
+        set("share-project-files", "on").unwrap();
+        set("share-virtiofs", "off").unwrap();
+        let nine_p = command();
+        assert!(nine_p.contains("virtio-9p-pci") && nine_p.contains("readonly=on"));
+        set("share-virtiofs", "on").unwrap();
+        assert_eq!(command(), ro);
     }
 
     #[test]

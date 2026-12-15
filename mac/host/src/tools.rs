@@ -254,6 +254,14 @@ pub fn locate(tool: Tool, places: &Places) -> Result<Found, String> {
     Err(format!("{prefix}Guesthouse cannot find {}.{choose}", tool.described()))
 }
 
+/// Check the companion next to the executable QEMU will actually run.
+pub fn has_virtiofs_helper(qemu: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    qemu.canonicalize()
+        .and_then(|path| path.with_file_name("guesthouse-fsd").symlink_metadata())
+        .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+}
+
 /// `locate`, and then a look at what the program found can do: a QEMU with no `pvg-fwd` is
 /// refused with a sentence that says so, since starting with it would give a message nobody can
 /// act on.

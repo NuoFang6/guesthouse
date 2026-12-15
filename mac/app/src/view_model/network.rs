@@ -12,10 +12,10 @@ use guesthouse_remote_view_core::wording::{self, headline, pairing_seconds_left,
 use guesthouse_ui::areas::network::remote::{ConnectVm, DeviceVm, PairingVm, PermissionVm, RemoteViewVm};
 use guesthouse_ui::areas::network::{
     AddForwardVm, BridgeVm, ChoiceVm, EntryVm, ForwardsVm, McpVm, NetworkAdvancedVm, NetworkArea,
-    NetworkField, NetworkVm, RemoteAccessVm, ServiceVm, SharingVm,
+    NetworkField, NetworkVm, RemoteAccessVm, ServiceVm, SharingVm, VirtioFsVm,
 };
 
-use crate::actions::network::NetworkState;
+use crate::actions::network::{NetworkState, project_files, virtiofs_toggle_enabled};
 use crate::app::{App, MachineEntry};
 
 pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
@@ -136,7 +136,12 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
         folder_place,
         has_folder: m.shared_folder.is_some(),
         read_only: m.shared_folder_read_only,
-        can_edit: off,
+        can_edit: off && !entry.is_installing(),
+        virtiofs: virtiofs_toggle_enabled(app, entry).map(|can_toggle| VirtioFsVm {
+            on: m.shared_folder_virtiofs,
+            can_toggle,
+            project_files: project_files(entry),
+        }),
     });
 
     if m.kind == "windows" || m.kind == "linux" {

@@ -32,6 +32,109 @@ Patch `0022` adds `file.full-fsync=on` to `-drive format=raw,...`. A flush for t
 
 The Mac host leaves the option out for the default `fsync` mode. It uses QEMU's existing `cache.no-flush=on` for `none`, which risks data loss. See the [Mac host settings](../../mac/README.md).
 
+## Experimental VirtIO-FS
+
+Run `sh qemu/mac/build.sh` from the repository root to
+build `guesthouse-fs-pci` alongside 9p. This adds `guesthouse-fsd` beside QEMU
+and the [Linux mount service](../../mac/README.md#experimental-virtio-fs-for-linux)
+under `Resources/virtiofs/` in the helpers folder. To omit the device and
+remove these files from a reused helpers folder, set `QEMU_VIRTIOFS=disabled`.
+Guesthouse continues to select 9p by default.
+
+The Linux VirtIO-FS driver mounts the tag `guesthouse-fs`. By default the
+device starts `guesthouse-fsd --sandbox PATH` and the service rejects mutations
+with EROFS, even if a guest asks for a writable mount. Only the host device
+property `writable=on` enables writes (`--sandbox-rw PATH`). In that case the host also
+sets the share hint in fw_cfg to `guesthouse-fs-rw` so the updated guest script
+mounts the same tag read-write. Keep QEMU and the helper together. An old
+read-only helper rejects the new argument.
+
+The independent device property `project=on` selects `--sandbox-project` or
+`--sandbox-project-rw`. Both expose dot names and present the Mac owner's bits
+with guest UID and GID 1000. The host settings bind each grant to the selected
+path, device and inode. These choices leave the mount tag unchanged.
+
+QEMU keeps the virtqueues and sends up to four FUSE requests over private
+pipes. It can read several replies at once and drains up to four per callback.
+It validates each reply in a private buffer before copying it into the guest.
+Both ends retain incomplete frames between reads.
+The helper has no mapping of guest RAM. The dispatcher serializes
+mutations and binds each open file handle to a node and its access mode.
+File and directory handles identify a table slot. The service checks the
+full handle and owning node so that stale handles cannot reuse a freed slot.
+Reads of up to 64 KiB use the dispatcher's buffer and open descriptor.
+Workers read larger requests from duplicated descriptors. With FUSE_MAX_PAGES
+the helper offers up to 128 pages per request (512 KiB with 4 KiB pages).
+Both ends accept read replies up to 8 MiB for guests with 64 KiB pages.
+Always upgrade QEMU and the helper together.
+Writable shares use direct I/O with positioned writes of up to 256 KiB per
+request. FLUSH checks the handle. With FUSE 7.35 or later, FOPEN_NOFLUSH
+skips the extra request on close. File and directory FSYNC call the Mac's
+fsync. No crash recovery is promised.
+Entry and attribute timeouts are zero. The service indexes live nodes by
+inode and validates each new lookup against the host file system. Linux can
+queue concurrent lookups and directory reads with FUSE_PARALLEL_DIROPS.
+Each open directory gets a snapshot
+of up to 8,192 entries including dot entries. The service supports 32 open
+directory streams, 1,024 open file handles and 2,048 live nodes, subject to
+the process file descriptor limit. A new mount resets its state.
+After a service failure, a five-second request timeout or a device reset with
+requests in flight, stop the machine and start it again to recreate the service.
+
+### File service sandbox
+
+QEMU starts the helper with an empty environment. Before starting workers or
+reading the first request, the helper checks the inherited descriptors, opens
+the Mac user's directory without following symlinks and applies a deny-by-default
+Seatbelt profile. It passes the path from the open directory as a parameter.
+All profiles allow data and metadata reads under that path. Ordinary writable
+shares allow data writes, creation and removal below the root. Rename uses
+those permissions. Writable projects also need chmod and futimens. On macOS
+27.2.1 futimens needs the general file-write permission, which is scoped to
+descendants of the selected root. The profile explicitly denies changes to
+ownership, ACLs, flags, extended attributes and set-ID bits. The handler
+limits metadata updates to owner mode and access and modification times.
+The helper redirects standard error to `/dev/null` after startup, leaving only
+`/dev/null`, the export and the two QEMU pipes.
+If the private macOS interface `sandbox_init_with_parameters` is missing or
+setup fails, the helper exits and the share fails without a fallback.
+
+Use a dedicated folder and a trusted guest. The sandbox covers the file service
+only. Its permissions cover the whole subtree, including files the FUSE handler
+hides. The handler checks single-component names and both ends of a rename.
+It rechecks the pinned path, owner, volume and link count before opening,
+reading attributes of an unopened node, writing or truncating. It refuses
+further writes to unlinked files. Keep the root in place
+and avoid concurrent changes to the same entries on the Mac. Checks and
+filesystem operations are separate, and already open files may remain readable
+after a move. Mac case and Unicode normalization rules apply.
+
+Run the profiles directly and exercise the built helper over its pipes from
+the repository root. The tests use their own temporary folders. Pass the
+path of the built helper if you chose a custom helpers folder.
+
+```sh
+(
+    set -eu
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    xcrun clang -O2 -Wall -Wextra -Werror qemu/mac/virtiofs/test-sandbox.c -o "$tmp/check"
+    mkdir "$tmp/ro" "$tmp/rw" "$tmp/project"
+    (cd "$tmp/ro" && ../check)
+    (cd "$tmp/rw" && ../check --rw)
+    (cd "$tmp/project" && ../check --project-rw)
+    python3 -IB qemu/mac/virtiofs/test-service.py target/mac-helpers/guesthouse-fsd
+)
+```
+
+For the Linux check, use a disposable writable Project Files mount and
+run [test-project.py](virtiofs/test-project.py) as guest UID 1000 with Git
+installed. Run `python3 -IB test-project.py /mnt/Guesthouse`. The test creates
+a temporary repository, exercises editor saves, timestamps and executable
+bits, verifies Git objects and runs four concurrent writers. It also checks
+large transfers, unaligned I/O and truncation with the reader still open.
+Vectored reads check short replies at EOF and untouched buffer tails.
+
 ## Building it
 
 ```sh

@@ -62,33 +62,12 @@ pub use crate::guest_channel::scripts::{
     LINUX_AGENT_FILE as AGENT_RUNNER_FILE, LINUX_SERVICE_FILE as AGENT_SERVICE_FILE,
 };
 
-/// The service that mounts the 9p shared folder at `/mnt/Guesthouse` when present.
-pub const SHARE_SERVICE: &str = "\
-[Unit]
-Description=Guesthouse shared folder (virtio-9p)
-After=local-fs.target
+/// The service that mounts the shared folder at `/mnt/Guesthouse` when present.
+pub const SHARE_SERVICE: &str = include_str!("guesthouse-share.service");
 
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/bin/sh /usr/local/sbin/guesthouse-share
-
-[Install]
-WantedBy=multi-user.target
-";
-
-/// Mounts the QEMU `virtio-9p` shared folder advertised via `fw_cfg` (`launch::SHARE_FILE`).
-pub const SHARE_RUNNER: &str = r#"#!/bin/sh
-fwcfg=/sys/firmware/qemu_fw_cfg/by_name/opt/com.ruxn.guesthouse/share/raw
-[ -r "$fwcfg" ] || exit 0
-tag=$(tr -d '\0\r\n' < "$fwcfg")
-[ -n "$tag" ] || exit 0
-modprobe 9pnet_virtio 2>/dev/null || true
-modprobe 9p 2>/dev/null || true
-mkdir -p /mnt/Guesthouse
-mountpoint -q /mnt/Guesthouse && exit 0
-exec mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=loose "$tag" /mnt/Guesthouse
-"#;
+/// Ubuntu, Debian and Fedora use the same runner. The Mac selects the transport with
+/// the mount tag in `fw_cfg` (`launch::SHARE_FILE`), even when both devices are present.
+pub const SHARE_RUNNER: &str = include_str!("guesthouse-share.sh");
 
 /// The service that installs the driver from its disk when the system starts.
 pub const DRIVER_SERVICE: &str = "\

@@ -71,6 +71,12 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     writeln!(out, "Secure Boot:     {}", on_off(machine.secure_boot))?;
     writeln!(out, "Shared folder:   {}", machine.shared_folder.as_deref().unwrap_or("none"))?;
     writeln!(out, "Share read-only: {}", on_off(machine.shared_folder_read_only))?;
+    if machine.kind == crate::launch::LINUX {
+        writeln!(out, "Share VirtIO-FS: {}", on_off(machine.shared_folder_virtiofs))?;
+        if machine.shared_folder_virtiofs {
+            writeln!(out, "Share project files: {}", on_off(machine.shared_folder_project_files))?;
+        }
+    }
     if let Some(rdp) = machine.remote_desktop {
         writeln!(out, "Remote Desktop:  {}", on_off(rdp))?;
     }
@@ -157,9 +163,15 @@ pub fn set(
             let folder = if value == "none" { None } else { Some(value) };
             store::set_shared_folder(machines, id, folder, machine.shared_folder_read_only).map_err(fail)?;
         }
+        "share-virtiofs" => {
+            store::set_share_virtiofs(machines, id, parse_bool(value, key)?).map_err(fail)?;
+        }
+        "share-project-files" => {
+            store::set_share_project_files(machines, machine, parse_bool(value, key)?).map_err(fail)?;
+        }
         "share-read-only" => {
             let ro = parse_bool(value, key)?;
-            store::set_shared_folder(machines, id, machine.shared_folder.as_deref(), ro).map_err(fail)?;
+            store::set_share_read_only(machines, machine, ro).map_err(fail)?;
         }
         "tpm" => {
             security::set_security(machines, id, parse_bool(value, key)?, machine.secure_boot)

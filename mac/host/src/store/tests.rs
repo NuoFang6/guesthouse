@@ -398,6 +398,81 @@ fn find_takes_a_folder_name_and_nothing_that_climbs_out() {
 }
 
 #[test]
+fn virtiofs_defaults_to_read_only_without_a_matching_explicit_grant() {
+    let root = scratch();
+    let machines = root.join("Support/Machines");
+    let folder = root.join("Shared");
+    fs::create_dir_all(&folder).unwrap();
+    let mut settings = serde_json::json!({
+        "name": "lin", "kind": "linux", "cores": 2, "memory_mb": 2048, "disk": "disk.img",
+        "shared_folder": folder, "shared_folder_virtiofs": true,
+    });
+    let read = || find(&machines, "lin").unwrap();
+    add_machine(&machines, "lin", &settings.to_string());
+    assert!(read().shared_folder_read_only);
+    settings["shared_folder_read_only"] = false.into();
+    add_machine(&machines, "lin", &settings.to_string());
+    assert!(read().shared_folder_read_only);
+
+    set_share_read_only(&machines, &read(), false).unwrap();
+    assert!(!read().shared_folder_read_only);
+    update_settings_json(&machines, "lin", |json| {
+        json.as_object_mut().unwrap().remove("shared_folder_virtiofs");
+        Ok(())
+    })
+    .unwrap();
+    assert!(read().shared_folder_read_only);
+    update_settings_json(&machines, "lin", |json| {
+        json["shared_folder_virtiofs"] = true.into();
+        json.as_object_mut().unwrap().remove("shared_folder_read_only");
+        Ok(())
+    })
+    .unwrap();
+    assert!(read().shared_folder_read_only);
+    set_share_read_only(&machines, &read(), false).unwrap();
+    assert!(!read().shared_folder_project_files);
+    set_share_project_files(&machines, &read(), true).unwrap();
+    assert!(read().shared_folder_project_files);
+    let original = read();
+    fs::rename(&folder, root.join("Original")).unwrap();
+    fs::create_dir(&folder).unwrap();
+    assert!(read().shared_folder_read_only);
+    assert!(!read().shared_folder_project_files);
+    assert!(original.virtiofs_path(folder.to_str().unwrap()).is_err());
+    assert!(set_share_read_only(&machines, &original, false).is_err());
+    assert!(set_share_project_files(&machines, &original, true).is_err());
+}
+
+#[test]
+fn virtiofs_project_files_do_not_follow_a_retargeted_symlink() {
+    use std::os::unix::fs::symlink;
+    let root = scratch();
+    let machines = root.join("Support/Machines");
+    let link = root.join("Shared");
+    let first = root.join("First");
+    let second = root.join("Second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    symlink(&first, &link).unwrap();
+    let settings = serde_json::json!({
+        "name": "lin", "kind": "linux", "cores": 2, "memory_mb": 2048, "disk": "disk.img",
+        "shared_folder": link, "shared_folder_virtiofs": true, "shared_folder_read_only": true,
+    });
+    add_machine(&machines, "lin", &settings.to_string());
+    let read = || find(&machines, "lin").unwrap();
+    set_share_project_files(&machines, &read(), true).unwrap();
+    let original = read();
+    assert!(original.shared_folder_project_files && original.shared_folder_read_only);
+    fs::remove_file(&link).unwrap();
+    symlink(&second, &link).unwrap();
+    assert!(!read().shared_folder_project_files);
+    assert!(original.virtiofs_path(link.to_str().unwrap()).is_err());
+    assert!(set_share_project_files(&machines, &original, true).is_err());
+    set_shared_folder(&machines, "lin", first.to_str(), true).unwrap();
+    assert!(!read().shared_folder_project_files);
+}
+
+#[test]
 fn shared_folder_round_trips_and_creates_key_for_windows() {
     let root = scratch();
     let machines = root.join("Support/Machines");

@@ -1,0 +1,11 @@
+[Unit]
+Description=Guesthouse shared folder
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh /usr/local/sbin/guesthouse-share
+
+[Install]
+WantedBy=multi-user.target

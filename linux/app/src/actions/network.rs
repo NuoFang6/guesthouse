@@ -188,6 +188,7 @@ pub fn act(app: &mut App, action: NetworkAction) {
                 machine.share_read_only = !machine.share_read_only
             });
         }
+        NetworkAction::ToggleVirtioFs | NetworkAction::ToggleProjectFiles => {}
         NetworkAction::ToggleMcp => {
             app.change_machine(&id, "mcp", |machine| machine.allow_mcp = !machine.allow_mcp);
         }

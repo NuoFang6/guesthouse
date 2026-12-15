@@ -255,7 +255,93 @@ fn ssh_is_enabled_only_when_requested() {
     let on = user_data_with_ssh("nick", "guesthouse", "Europe/Berlin", Desktop::Weston, None, true);
     assert!(on.contains("install-server: true"));
     assert!(on.contains("allow-pw: true"));
-    assert!(on.contains("systemctl enable guesthouse-share.service"));
-    assert!(SHARE_RUNNER.contains("/sys/firmware/qemu_fw_cfg/by_name/opt/com.ruxn.guesthouse/share/raw"));
-    assert!(SHARE_RUNNER.contains("mount -t 9p"));
+}
+
+#[test]
+fn all_three_linux_installers_enable_the_shared_folder() {
+    for answers in [
+        user_data("nick", "guesthouse", "Europe/Berlin", Desktop::Weston, None),
+        crate::install::debian::setup_script(),
+        crate::install::fedora::setup_script(),
+    ] {
+        assert!(answers.contains(SHARE_RUNNER_FILE));
+        assert!(answers.contains("/usr/local/sbin/guesthouse-share"));
+        assert!(answers.contains("systemctl enable guesthouse-share.service"));
+    }
+}
+
+#[test]
+fn the_firmware_selects_the_share_and_virtiofs_never_falls_back_to_9p() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fwcfg = root.join("sys/firmware/qemu_fw_cfg/by_name/opt/com.ruxn.guesthouse/share/raw");
+    fs::create_dir_all(fwcfg.parent().unwrap()).unwrap();
+    let devices = root.join("sys/bus/virtio/devices");
+    fs::create_dir_all(devices.join("virtio0")).unwrap();
+    fs::write(devices.join("virtio0/device"), "0x0009\n").unwrap();
+
+    // Run the installed shell code with a private sysfs tree and a stand-in for mount.
+    let stub = root.join("mount");
+    fs::write(&stub, "#!/bin/sh\necho \"$@\"\nexit \"$mount_status\"\n").unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let runner = SHARE_RUNNER
+        .replace("/sys/", "./sys/")
+        .replace("/mnt/", "./mnt/")
+        .replace("/proc/self/mounts", "./mounts");
+    let script = format!("modprobe() {{ :; }}\nmountpoint() {{ [ -s ./mounts ]; }}\n{runner}");
+    let run = |mounts: &str, status: &str| {
+        fs::write(root.join("mounts"), mounts).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .current_dir(root)
+            .env("PATH", ".:/usr/bin:/bin")
+            .env("mount_status", status)
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .unwrap();
+        (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
+    };
+    assert_eq!(run("", "0"), (0, String::new()));
+    fs::write(&fwcfg, "guesthouse-fs\0").unwrap();
+    assert_eq!(run("", "0"), (1, String::new()));
+    fs::create_dir_all(devices.join("virtio1")).unwrap();
+    fs::write(devices.join("virtio1/device"), "0x001a\n").unwrap();
+    let mount = "-t virtiofs -o ro,nosuid,nodev guesthouse-fs ./mnt/Guesthouse\n";
+    assert_eq!(run("", "0"), (0, mount.to_string()));
+    let tag = root.join("sys/fs/virtiofs/1/tag");
+    fs::create_dir_all(tag.parent().unwrap()).unwrap();
+    fs::write(&tag, "other\n").unwrap();
+    assert_eq!(run("", "0"), (1, String::new()));
+    fs::write(&tag, "guesthouse-fs\n").unwrap();
+    assert_eq!(run("", "32"), (32, mount.to_string()));
+    let active = "guesthouse-fs ./mnt/Guesthouse virtiofs ro,nodev,nosuid,relatime 0 0\n";
+    let old = "guesthouse-share ./mnt/Guesthouse 9p rw 0 0\n";
+    assert_eq!(run(active, "0"), (0, String::new()));
+    assert_eq!(run(&active.replace("ro,", "rw,"), "0"), (1, String::new()));
+    assert_eq!(run(&format!("{active}{old}"), "0"), (1, String::new()));
+    fs::write(&fwcfg, "guesthouse-fs-rw\0").unwrap();
+    let writable = mount.replace("ro,", "rw,");
+    assert_eq!(run("", "0"), (0, writable.clone()));
+    assert_eq!(run("", "32"), (32, writable));
+    let rw = active.replace("ro,", "rw,");
+    assert_eq!(run(&rw, "0"), (0, String::new()));
+    for conflict in [
+        active.to_owned(),
+        rw.replace("nodev,", ""),
+        rw.replace("nosuid,", ""),
+        rw.replace("rw,", "ro,rw,"),
+        format!("{rw}{old}"),
+    ] {
+        assert_eq!(run(&conflict, "0"), (1, String::new()));
+    }
+    fs::write(&tag, "guesthouse-fs-rw\n").unwrap();
+    assert_eq!(run("", "0"), (1, String::new()));
+    fs::write(&fwcfg, "guesthouse-fs-unknown\0").unwrap();
+    assert_eq!(run("", "0"), (0, String::new()));
+    fs::write(&fwcfg, "guesthouse-share\0").unwrap();
+    let options = "trans=virtio,version=9p2000.L,msize=1048576,cache=loose";
+    assert_eq!(run("", "0"), (0, format!("-t 9p -o {options} guesthouse-share ./mnt/Guesthouse\n")));
 }

@@ -135,7 +135,16 @@ struct Settings {
     shared_folder: Option<String>,
     /// Whether the guest can only read the shared folder.
     #[serde(default)]
-    shared_folder_read_only: bool,
+    shared_folder_read_only: Option<bool>,
+    /// Opt in to the experimental Mac VirtIO-FS device.
+    #[serde(default)]
+    shared_folder_virtiofs: bool,
+    /// Only an explicit Read Only change on an existing VirtIO-FS share sets this.
+    #[serde(default)]
+    shared_folder_virtiofs_write: Option<VirtioFsFolder>,
+    /// Access to dotfiles is independent of permission to write.
+    #[serde(default)]
+    shared_folder_virtiofs_project: Option<VirtioFsFolder>,
     /// Whether each start runs on disposable APFS clones without keeping changes.
     #[serde(default)]
     throwaway: bool,
@@ -160,6 +169,29 @@ struct Settings {
     /// Allows `ruxn-mcp` to list and control this machine (`guesthouse-vm mcp-screen`).
     #[serde(default)]
     allow_mcp: bool,
+}
+
+/// Bind permission to the selected directory even if a symlink is retargeted or the
+/// directory is replaced while the machine is off.
+#[derive(Deserialize, Serialize, Debug, PartialEq, Eq)]
+pub(crate) struct VirtioFsFolder {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl VirtioFsFolder {
+    fn resolve(folder: &str) -> Result<Self, String> {
+        use std::os::unix::fs::MetadataExt;
+        let path = fs::canonicalize(folder).map_err(|e| e.to_string())?;
+        let metadata = path.metadata().map_err(|e| e.to_string())?;
+        // SAFETY: getuid reads the calling process's real user ID without arguments.
+        let owner = unsafe { libc::getuid() };
+        if !metadata.is_dir() || path.to_str().is_none() || metadata.uid() != owner {
+            return Err("Choose a folder owned by your Mac account with a UTF-8 path.".into());
+        }
+        Ok(Self { path, device: metadata.dev(), inode: metadata.ino() })
+    }
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -209,6 +241,12 @@ pub struct Machine {
     pub shared_folder: Option<String>,
     /// Whether the shared folder is read-only to the guest.
     pub shared_folder_read_only: bool,
+    /// Whether a Linux guest uses VirtIO-FS instead of 9p.
+    pub shared_folder_virtiofs: bool,
+    /// Whether this VirtIO-FS folder exposes project files to the guest.
+    pub shared_folder_project_files: bool,
+    #[serde(skip)]
+    pub(crate) virtiofs_folder: Option<VirtioFsFolder>,
     /// WebDAV URL inside Windows (`http://10.0.2.4/<key>/`) when sharing is set up.
     pub share_address: Option<String>,
     /// Whether each start runs on disposable clones so disk/NVRAM changes are discarded on stop.
@@ -235,6 +273,17 @@ pub struct Machine {
     pub allow_mcp: bool,
     #[serde(skip)]
     pub launch: Option<Launch>,
+}
+
+impl Machine {
+    /// Check the directory again when applying a choice made against an earlier listing.
+    pub(crate) fn virtiofs_path(&self, folder: &str) -> Result<PathBuf, String> {
+        let current = VirtioFsFolder::resolve(folder)?;
+        if self.virtiofs_folder.as_ref() != Some(&current) {
+            return Err("The shared folder changed. Check the folder and try again.".into());
+        }
+        Ok(current.path)
+    }
 }
 
 /// A folder that looked like a machine but could not be read, and why.
@@ -295,6 +344,20 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
     let memory_give_back = settings.kind == crate::launch::LINUX && settings.memory_give_back;
     let tso = settings.kind == crate::launch::LINUX && settings.tso;
     let shared_folder = settings.shared_folder.filter(|path| !path.is_empty());
+    let virtiofs_folder = shared_folder
+        .as_deref()
+        .filter(|_| settings.shared_folder_virtiofs && settings.kind == crate::launch::LINUX)
+        .and_then(|path| VirtioFsFolder::resolve(path).ok());
+    let shared_folder_project_files =
+        virtiofs_folder.is_some() && virtiofs_folder == settings.shared_folder_virtiofs_project;
+    let shared_folder_read_only = if settings.shared_folder_virtiofs {
+        settings.shared_folder_read_only != Some(false)
+            || virtiofs_folder.is_none()
+            || virtiofs_folder != settings.shared_folder_virtiofs_write
+    } else {
+        // A leftover VirtIO-FS grant cannot authorize a different transport.
+        settings.shared_folder_virtiofs_write.is_some() || settings.shared_folder_read_only.unwrap_or(false)
+    };
     let share_address = if shared_folder.is_some() && settings.kind == crate::launch::WINDOWS {
         crate::share::existing_share_key(folder).map(|key| guesthouse_share_core::share_address(&key))
     } else {
@@ -339,7 +402,10 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         pause_on_sleep: settings.pause_on_sleep,
         remote_port: settings.remote_port,
         shared_folder,
-        shared_folder_read_only: settings.shared_folder_read_only,
+        shared_folder_read_only,
+        shared_folder_virtiofs: settings.shared_folder_virtiofs,
+        shared_folder_project_files,
+        virtiofs_folder,
         share_address,
         throwaway: settings.throwaway,
         delete_when_stopped,
@@ -402,6 +468,92 @@ pub fn set_large_mtu(machines: &Path, id: &str, on: bool) -> Result<(), String> 
     })
 }
 
+/// Select the transport without changing the existing folder or increasing its permissions.
+pub fn set_share_virtiofs(machines: &Path, id: &str, enabled: bool) -> Result<(), String> {
+    let machine = find(machines, id)?;
+    crate::snapshots::refuse_unless_stopped(machines, &machine)?;
+    update_settings_json(machines, id, |settings| {
+        if enabled {
+            if settings["kind"] != crate::launch::LINUX
+                || settings["shared_folder_read_only"] != true
+                || settings["shared_folder"].as_str().is_none_or(str::is_empty)
+            {
+                return Err("Choose a shared folder on a Linux machine and turn on Read Only first.".into());
+            }
+            settings["shared_folder_virtiofs"] = true.into();
+        } else if settings["shared_folder_virtiofs"] == true
+            || !settings["shared_folder_virtiofs_write"].is_null()
+        {
+            // A VirtIO-FS grant does not authorize writes through 9p.
+            settings["shared_folder_read_only"] = true.into();
+        }
+        if let Some(fields) = settings.as_object_mut() {
+            if !enabled {
+                fields.remove("shared_folder_virtiofs");
+            }
+            if !enabled || !machine.shared_folder_virtiofs {
+                fields.remove("shared_folder_virtiofs_project");
+            }
+            fields.remove("shared_folder_virtiofs_write");
+        }
+        Ok(())
+    })
+}
+
+/// Change access for the folder shown to the user. Choosing a folder never grants
+/// VirtIO-FS writes, even when the previous folder was writable.
+pub fn set_share_read_only(machines: &Path, machine: &Machine, read_only: bool) -> Result<(), String> {
+    if !machine.shared_folder_virtiofs {
+        return set_shared_folder(machines, &machine.id, machine.shared_folder.as_deref(), read_only);
+    }
+    set_virtiofs_grant(machines, machine, Grant::Write, !read_only)
+}
+
+/// Expose dotfiles only on an existing VirtIO-FS share, without changing Read Only.
+pub fn set_share_project_files(machines: &Path, machine: &Machine, enabled: bool) -> Result<(), String> {
+    if !machine.shared_folder_virtiofs {
+        return Err("Turn on VirtIO-FS before changing Project Files.".into());
+    }
+    set_virtiofs_grant(machines, machine, Grant::ProjectFiles, enabled)
+}
+
+enum Grant {
+    Write,
+    ProjectFiles,
+}
+
+fn set_virtiofs_grant(machines: &Path, machine: &Machine, grant: Grant, enabled: bool) -> Result<(), String> {
+    let key = match grant {
+        Grant::Write => "shared_folder_virtiofs_write",
+        Grant::ProjectFiles => "shared_folder_virtiofs_project",
+    };
+    let folder = machine.shared_folder.as_deref().ok_or("Choose a shared folder first.")?;
+    let current = find(machines, &machine.id)?;
+    crate::snapshots::refuse_unless_stopped(machines, &current)?;
+    update_settings_json(machines, &machine.id, |settings| {
+        if settings["kind"] != crate::launch::LINUX
+            || settings["shared_folder_virtiofs"] != true
+            || settings["shared_folder"] != folder
+        {
+            return Err("The shared folder settings changed. Check the folder and try again.".into());
+        }
+        if enabled {
+            machine.virtiofs_path(folder)?;
+            let all = list(machines).map_err(|e| e.to_string())?;
+            if let Some(problem) = crate::share::share_problem(machines.parent(), &all.machines, folder) {
+                return Err(problem);
+            }
+            settings[key] = serde_json::to_value(&machine.virtiofs_folder).map_err(|e| e.to_string())?;
+        } else if let Some(fields) = settings.as_object_mut() {
+            fields.remove(key);
+        }
+        if matches!(grant, Grant::Write) {
+            settings["shared_folder_read_only"] = (!enabled).into();
+        }
+        Ok(())
+    })
+}
+
 /// Updates machine `id`'s shared folder and read-only flag in `machine.json`. On Windows machines,
 /// ensures `share.key` exists so the in-guest WebDAV address is known immediately.
 pub fn set_shared_folder(
@@ -422,11 +574,19 @@ pub fn set_shared_folder(
     let text = fs::read_to_string(&file).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
-    match clean {
-        Some(folder) => settings["shared_folder"] = folder.into(),
-        None => settings["shared_folder"] = serde_json::Value::Null,
+    let virtiofs = settings["shared_folder_virtiofs"] == true;
+    if virtiofs {
+        crate::snapshots::refuse_unless_stopped(machines, &machine)?;
     }
-    settings["shared_folder_read_only"] = read_only.into();
+    settings["shared_folder"] = clean.into();
+    if let Some(fields) = settings.as_object_mut() {
+        if clean.is_none() {
+            fields.remove("shared_folder_virtiofs");
+        }
+        fields.remove("shared_folder_virtiofs_write");
+        fields.remove("shared_folder_virtiofs_project");
+    }
+    settings["shared_folder_read_only"] = (virtiofs || read_only).into();
     guesthouse_basics::json_file::write_json(&file, &settings)
         .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))?;
     if clean.is_some() && machine.kind == crate::launch::WINDOWS {

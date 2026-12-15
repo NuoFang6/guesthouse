@@ -1,0 +1,205 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#pragma once
+
+static bool component(const char *name, size_t len)
+{
+    return len >= 2 && len <= 256 && !memchr(name, '/', len) &&
+           memchr(name, 0, len) == name + len - 1 && visible(name);
+}
+
+static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
+{
+    const struct fuse_create_in *in = arg;
+    const struct fuse_mkdir_in *mkdir_in = arg;
+    size_t prefix = dir ? sizeof(*mkdir_in) : sizeof(*in);
+    if (len <= prefix || !inside(parent)) {
+        return -22;
+    }
+    const char *name = (const char *)arg + prefix;
+    if (!component(name, len - prefix) || (!dir && (in->flags & 3) == 3)) {
+        return -22;
+    }
+    /* Git creates immutable objects with mode 0444, keeping the creating
+     * descriptor writable. Only owner bits are ever granted on the Mac. */
+    unsigned mode = dir ? mkdir_in->mode : in->mode;
+    unsigned required = project ? (dir ? 0500 : 0400) : (dir ? 0700 : 0600);
+    if ((mode & (07000 | required)) != required) {
+        return -95;
+    }
+    mode = project ? mode & 0700 : required;
+    Node *child = free_node();
+    Handle *f = dir ? NULL : free_handle();
+    if (!child || (!dir && !f)) {
+        return -24;
+    }
+    int fd;
+    if (dir) {
+        if (mkdirat(parent->fd, name, mode)) {
+            return file_error();
+        }
+        fd = openat(parent->fd, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    } else {
+        fd = openat(parent->fd, name, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode);
+    }
+    if (fd < 0) {
+        return file_error();
+    }
+    struct stat st;
+    if (fstat(fd, &st) || !allowed(&st) || !inside(parent)) {
+        close(fd);
+        return -5;
+    }
+    pin_node(child, fd, &st);
+    struct fuse_entry_out entry = { .nodeid = child->id, .generation = 1 };
+    fill_attributes(child, &st, &entry.attr);
+    child->refs++;
+    memcpy(reply.data, &entry, sizeof(entry));
+    if (dir) {
+        return sizeof(entry);
+    }
+    struct fuse_open_out opened = {0};
+    bind_handle(f, child, in->flags & 3, fd, &opened);
+    memcpy(reply.data + sizeof(entry), &opened, sizeof(opened));
+    return sizeof(entry) + sizeof(opened);
+}
+
+static int check_name(Node *parent, const char *name, size_t len, bool allow_missing)
+{
+    struct stat st;
+    if (!component(name, len) || !inside(parent)) {
+        return -22;
+    }
+    if (fstatat(parent->fd, name, &st, AT_SYMLINK_NOFOLLOW)) {
+        return allow_missing && errno == ENOENT ? 0 : file_error();
+    }
+    return allowed(&st) ? 0 : -2;
+}
+
+static int rename_entry(Node *parent, const void *arg, size_t len, bool extended)
+{
+    const struct fuse_rename2_in *in = arg;
+    size_t prefix = extended ? sizeof(*in) : sizeof(struct fuse_rename_in);
+    if (len <= prefix || (extended && in->flags > 1)) {
+        return -22;
+    }
+    const char *src = (const char *)arg + prefix;
+    size_t names = len - prefix;
+    size_t first = strnlen(src, names) + 1;
+    if (first >= names) {
+        return -22;
+    }
+    Node *target = find_node(in->newdir);
+    int err = check_name(parent, src, first, false);
+    if (!err) {
+        err = check_name(target, src + first, names - first, true);
+    }
+    if (err) {
+        return err;
+    }
+    /* Linux RENAME_NOREPLACE maps to Darwin RENAME_EXCL. */
+    unsigned flags = extended && in->flags ? RENAME_EXCL : 0;
+    return renameatx_np(parent->fd, src, target->fd, src + first, flags) ? file_error() : 0;
+}
+
+static int write_file(Node *node, const struct fuse_write_in *in, size_t len)
+{
+    if (len < sizeof(*in) || in->size != len - sizeof(*in) || in->size > GHFS_MAX_WRITE) {
+        return -22;
+    }
+    Handle *f = handle(node, in->fh);
+    if (!f || !f->access) {
+        return -9;
+    }
+    if (in->offset > INT64_MAX - in->size) {
+        return -27;
+    }
+    char path[PATH_MAX];
+    int fd = handle_fd(node, f);
+    if (!current_path(node, path) || !same_file(node, fd)) {
+        return -13;
+    }
+    const uint8_t *data = (const void *)(in + 1);
+    struct fuse_write_out out = {0};
+    while (out.size < in->size) {
+        ssize_t n = pwrite(fd, data + out.size, in->size - out.size, in->offset + out.size);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            if (!out.size) {
+                return n ? file_error() : -5;
+            }
+            break;
+        }
+        out.size += n;
+    }
+    memcpy(reply.data, &out, sizeof(out));
+    return sizeof(out);
+}
+
+/* SETATTR carries either a truncate, a chmod or a timestamp update.
+ * Validate the complete request before changing any host state. */
+static int set_attributes(Node *node, const struct fuse_setattr_in *in)
+{
+    uint32_t mask = in->valid & ~FATTR_FH;
+    Handle *f = NULL;
+    if (in->valid & FATTR_FH) {
+        f = handle(node, in->fh);
+        if (node->dir ? !listing(node, in->fh) : !f) {
+            return -9;
+        }
+    }
+    if (mask & FATTR_SIZE) {
+        if (node->dir || (mask & ~(FATTR_SIZE | FATTR_LOCKOWNER | FATTR_KILL_SUIDGID))) {
+            return -95;
+        }
+        if (f && !f->access) {
+            return -9;
+        }
+        int fd = f ? handle_fd(node, f) : open_writer(node);
+        if (fd < 0) {
+            return fd;
+        }
+        int err = resize_file(node, fd, in->size);
+        if (!f) {
+            close(fd);
+        }
+        return err;
+    }
+    if (!project || node == nodes) {
+        return -95;
+    }
+    char path[PATH_MAX];
+    if (node->dir ? !inside(node) :
+        (!current_path(node, path) || !same_file(node, node->fd))) {
+        return -13;
+    }
+    if (mask == FATTR_MODE) {
+        /* Retain enough access to reopen the pinned entry. Never grant
+         * special, group or other bits, even for an existing host file. */
+        mode_t required = node->dir ? 0500 : 0400;
+        if ((in->mode & (07000 | required)) != required) {
+            return -95;
+        }
+        return fchmod(node->fd, in->mode & 0700) ? file_error() : 0;
+    }
+    if (!(mask & (FATTR_ATIME | FATTR_MTIME)) ||
+        (mask & ~(FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW))) {
+        return -95;
+    }
+    struct timespec times[2] = {
+        { .tv_sec = (int64_t)in->atime, .tv_nsec = in->atimensec },
+        { .tv_sec = (int64_t)in->mtime, .tv_nsec = in->mtimensec },
+    };
+    for (unsigned i = 0; i < 2; i++) {
+        bool set = mask & (i ? FATTR_MTIME : FATTR_ATIME);
+        bool now = mask & (i ? FATTR_MTIME_NOW : FATTR_ATIME_NOW);
+        if ((!set && now) || (set && !now && times[i].tv_nsec >= 1000000000)) {
+            return -22;
+        }
+        if (!set || now) {
+            times[i].tv_nsec = now ? UTIME_NOW : UTIME_OMIT;
+        }
+    }
+    return futimens(node->fd, times) ? file_error() : 0;
+}

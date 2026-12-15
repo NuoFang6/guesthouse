@@ -641,6 +641,87 @@ fn a_running_guest_shows_host_advice_on_automatic_and_manual_checks() {
     assert!(!row.buttons[0].enabled);
 }
 
+#[test]
+fn virtiofs_project_files_and_writes_toggle_independently_while_stopped_and_reset_together() {
+    use crate::actions::network::virtiofs_toggle_enabled;
+    let project = |app: &App| {
+        let mut area = guesthouse_ui::areas::network::NetworkArea::default();
+        crate::view_model::network::fill(app, app.current().unwrap(), &mut area);
+        let sharing = area.sharing.unwrap();
+        sharing.virtiofs?.project_files.map(|on| (on, sharing.can_edit))
+    };
+    let toggle_project = |app: &mut App| {
+        app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleProjectFiles)));
+    };
+    let support = tempfile::tempdir().unwrap();
+    let share = tempfile::tempdir().unwrap();
+    write_test_machine(support.path(), "fedora", "Fedora", "linux");
+    guesthouse_core::store::set_shared_folder(
+        &support.path().join("Machines"),
+        "fedora",
+        share.path().to_str(),
+        false,
+    )
+    .unwrap();
+    let mut app = make_test_app(support.path(), Arc::new(MockShell::default()));
+    let enabled = |app: &App| virtiofs_toggle_enabled(app, app.current().unwrap());
+    use std::os::unix::fs::PermissionsExt;
+    let qemu = support.path().join("qemu-system-aarch64");
+    let helper = support.path().join("guesthouse-fsd");
+    std::fs::write(&qemu, "").unwrap();
+    app.prefs.qemu_path_override = qemu.display().to_string();
+    assert_eq!(enabled(&app), None);
+    std::fs::write(&helper, "").unwrap();
+    assert_eq!(enabled(&app), None);
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(enabled(&app), Some(false));
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleReadOnly)));
+    assert_eq!(enabled(&app), Some(true));
+    toggle_project(&mut app);
+    assert_eq!(project(&app), None);
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleVirtioFs)));
+    assert!(app.current().unwrap().machine.shared_folder_virtiofs);
+    assert_eq!(project(&app), Some((false, true)));
+    toggle_project(&mut app);
+    assert_eq!(project(&app), Some((true, true)));
+    assert!(app.current().unwrap().machine.shared_folder_read_only);
+    app.machines[0].state = "running".into();
+    assert_eq!(enabled(&app), Some(false));
+    toggle_project(&mut app);
+    assert_eq!(project(&app), Some((true, false)));
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleReadOnly)));
+    assert!(app.current().unwrap().machine.shared_folder_read_only);
+    app.machines[0].state = "off".into();
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleReadOnly)));
+    assert_eq!(project(&app), Some((true, true)));
+    toggle_project(&mut app);
+    assert_eq!(project(&app), Some((false, true)));
+    assert!(!app.current().unwrap().machine.shared_folder_read_only);
+    toggle_project(&mut app);
+    let other = tempfile::tempdir().unwrap();
+    crate::actions::network::chosen_path(
+        &mut app,
+        crate::actions::network::PathFor::SharedFolder("fedora".into()),
+        vec![other.path().to_owned()],
+    );
+    assert_eq!(app.current().unwrap().machine.shared_folder.as_deref(), other.path().to_str());
+    assert_eq!(project(&app), Some((false, true)));
+    assert!(app.current().unwrap().machine.shared_folder_read_only);
+    assert!(app.current().unwrap().machine.shared_folder_virtiofs);
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleReadOnly)));
+    assert!(!app.current().unwrap().machine.shared_folder_read_only);
+    toggle_project(&mut app);
+    assert_eq!(project(&app), Some((true, true)));
+    std::fs::remove_file(helper).unwrap();
+    assert_eq!(enabled(&app), Some(true));
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleVirtioFs)));
+    assert_eq!(enabled(&app), None);
+    assert!(!app.current().unwrap().machine.shared_folder_virtiofs);
+    assert!(!app.current().unwrap().machine.shared_folder_project_files);
+    assert_eq!(project(&app), None);
+    assert!(app.current().unwrap().machine.shared_folder_read_only);
+}
+
 mod blocking;
 mod install;
 mod rename;
