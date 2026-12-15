@@ -84,6 +84,7 @@ class Fuse:
         self.process = process
         self.writable = option.endswith("-rw")
         self.project = option.startswith("--sandbox-project")
+        self.quarantine = "quarantine" in option
         self.unique = 0
         flags = (1 << 3) | (1 << 5) | (1 << 22)  # ATOMIC_O_TRUNC, BIG_WRITES, MAX_PAGES
         if requested_minor >= 35:
@@ -116,6 +117,20 @@ class Fuse:
         assert len(body) == size - REPLY.size and (not status or not body), label
         return body
 
+    def raw(self, opcode, ino, data=b"", *, length=None):
+        """Any frame at all. Only the reply's framing is checked, and its status is returned."""
+        self.unique += 1
+        size = REQUEST.size + len(data) if length is None else length
+        self.process.stdin.write(REQUEST.pack(size, opcode, self.unique, ino, 0, 0, os.getpid(), 0) + data)
+        self.process.stdin.flush()
+        header = self.process.stdout.read(REPLY.size)
+        assert len(header) == REPLY.size, f"opcode {opcode} unique={self.unique}: service ended"
+        size, status, token = REPLY.unpack(header)
+        assert token == self.unique and REPLY.size <= size <= REPLY.size + MAX_READ and status <= 0
+        body = self.process.stdout.read(size - REPLY.size)
+        assert len(body) == size - REPLY.size and (not status or not body)
+        return status, body
+
     def file_handle(self, reply):
         fh, flags = unpack("=QI4x", reply)
         assert bool(flags & NOFLUSH) == self.noflush, flags
@@ -133,9 +148,9 @@ class Fuse:
         result = self("WRITE", ino, io(fh, offset, len(data), flags) + data)
         assert unpack("=I4x", result) == (len(data),), "short write"
 
-    def listing(self, ino, sync=False):
+    def listing(self, ino, sync=False, size=4096):
         fh, = unpack("=Q8x", self("OPENDIR", ino, bytes(8)))
-        data = self("READDIR", ino, io(fh, 0, 4096))
+        data = self("READDIR", ino, io(fh, 0, size))
         names = set()
         pos = 0
         while pos < len(data):
@@ -333,18 +348,31 @@ def project_files(fs, root, ino):
     fs.write(obj, fh, 0, b"object", WRONLY)
     fs.release(obj, fh, WRONLY)
     temp = root / ".git" / ".tmp"
-    assert temp.stat().st_mode & 0o7777 == 0o400
+    assert temp.stat().st_mode & 0o7777 == 0o600
+    attribute = subprocess.run(["/usr/bin/xattr", "-p", "com.apple.quarantine", temp], capture_output=True)
+    assert (attribute.returncode == 0) == fs.quarantine
+    if fs.quarantine:
+        assert attribute.stdout.strip().endswith(b";Guesthouse;")
     assert fs.listing(git) == {b"HEAD", b".tmp"}
     assert node(fs("LOOKUP", git, b".tmp\0")) == obj
     fs("RENAME", git, pack("=Q", git) + b".tmp\0object\0")
     assert (temp.parent / "object").read_bytes() == b"object"
     fs("UNLINK", git, b"object\0")
+    exe = pack("=IIII", WRONLY | EXCLUSIVE, 0o100755, 0, 0) + b"tool\0"
+    created = fs("CREATE", git, exe)
+    project_attr(created[:ENTRY_SIZE], 0o700)
+    tool = node(created[:ENTRY_SIZE])
+    fs.release(tool, fs.file_handle(created[ENTRY_SIZE:]), WRONLY)
+    assert (root / ".git/tool").stat().st_mode & 0o7777 == 0o600
+    project_attr(fs("GETATTR", tool, bytes(16)), 0o700)
+    fs("UNLINK", git, b"tool\0")
 
     path = root / "file"
+    host_mode = path.stat().st_mode
     for mode in (0o755, 0o644):
         reply = fs("SETATTR", ino, setattr_in(MODE, mode=mode))
         project_attr(reply, mode & 0o700)
-        assert path.stat().st_mode & 0o7777 == mode & 0o700
+        assert path.stat().st_mode == host_mode
     before = metadata(path)
     for bit in (0o4000, 0o2000, 0o1000):
         fs("SETATTR", ino, setattr_in(MODE, mode=bit | 0o755), error=None)
@@ -359,9 +387,10 @@ def project_files(fs, root, ino):
     assert metadata(path) == before and fs.listing(git) == {b"HEAD"}
     project_times(fs, ino, path)
     fs("SETATTR", git, setattr_in(MODE, mode=0o600), error=None)
+    host_mode = (root / ".git").stat().st_mode
     for mode in (0o555, 0o755):
         project_attr(fs("SETATTR", git, setattr_in(MODE, mode=mode)), mode & 0o700)
-        assert (root / ".git").stat().st_mode & 0o7777 == mode & 0o700
+        assert (root / ".git").stat().st_mode == host_mode
     project_times(fs, git, root / ".git")
 
 
@@ -475,6 +504,48 @@ def mixed_reads(fs, root):
     fs("LOOKUP", ROOT, b"mixed\0", error=-2)
 
 
+def paged_listing(fs, root):
+    """Reassemble one snapshot in small pages while the host renames a file."""
+    folder = root / "empty"
+    ino = node(fs("LOOKUP", ROOT, b"empty\0"))
+    names = {f"{i:03d}-" + "x" * (i % 41) for i in range(130)}
+    names.update({"a" * 255, "old"})
+    for name in names:
+        (folder / name).touch()
+    fh, = unpack("=Q8x", fs("OPENDIR", ino, bytes(8)))
+    (folder / "old").rename(folder / "new")
+    whole = fs("READDIR", ino, io(fh, 0, 16384))
+    seen = set()
+    cookie = 0
+    pages = bytearray()
+    while True:
+        page = fs("READDIR", ino, io(fh, cookie, 320))
+        if not page:
+            break
+        assert len(page) <= 320
+        pages.extend(page)
+        pos = 0
+        while pos < len(page):
+            _, next_cookie, length, kind = DIRENT.unpack_from(page, pos)
+            pos += DIRENT.size
+            name = page[pos:pos + length]
+            assert next_cookie == cookie + 1 and len(name) == length and name not in seen
+            assert kind == (4 if name in (b".", b"..") else 8)
+            end = pos + ((length + 7) & ~7)
+            assert not any(page[pos + length:end])
+            seen.add(name)
+            cookie, pos = next_cookie, end
+        assert pos == len(page)
+    assert pages == whole
+    assert seen - {b".", b".."} == {name.encode() for name in names}
+    fs("RELEASEDIR", ino, pack("=Q16x", fh))
+    current = (names - {"old"}) | {"new"}
+    assert fs.listing(ino, size=16384) == {name.encode() for name in current}
+    for name in current:
+        (folder / name).unlink()
+    assert not fs.listing(ino)
+
+
 def exercise(fs, root):
     node_reuse(fs, root)
     mixed_reads(fs, root)
@@ -486,6 +557,7 @@ def exercise(fs, root):
     assert fs.listing(ROOT) == visible | {b"file"}
     ino = node(fs("LOOKUP", ROOT, b"file\0"))
     if fs.project and fs.writable and fs.noflush:
+        paged_listing(fs, root)
         handle_reuse(fs, ino)
     reader = fs.open(ino, RDONLY)
     assert fs("READ", ino, io(reader, 0, 32)) == b"original"
@@ -590,6 +662,132 @@ def disconnect(helper):
         print("Interrupted write, read-only restart and data check passed")
 
 
+# Fixed argument sizes of FUSE 7.31 requests, by opcode.
+FIXED = {3: 16, 4: 88, 14: 8, 15: 40, 16: 40, 18: 24, 20: 16, 25: 24, 27: 8, 28: 40, 29: 24,
+         30: 16, 2: 8, 42: 8, 35: 16, 9: 8, 12: 8, 45: 16}
+NAMES = (b"", b"\0", b"x", b"x\0y\0", b"a/b\0", b".\0", b"..\0", b"../outside\0", b"/\0",
+         b"n" * 255 + b"\0", b"n" * 256 + b"\0", b"n" * 300, b"symbolic\0", b"hard\0", b"\xff\xfe\0")
+HUGE = (0, 1, 2**31, 2**32 - 1, 2**63 - 1, 2**63, 2**64 - 1)
+
+
+def malformed_frames(fs, root, ino, folder):
+    """What a guest kernel never sends. Every frame gets one bounded reply and changes nothing
+    outside the folder. A sanitizer build ends the service on the first bad access."""
+    sent = fs.unique
+    fh = fs.open(ino, RDWR if fs.writable else RDONLY)
+    dh, = unpack("=Q8x", fs("OPENDIR", ROOT, bytes(8)))
+    stale = (0, 2, ino + 2048, ino ^ 1, 2**64 - 1)
+    for opcode, need in FIXED.items():
+        for cut in {0, 1, need // 2, need - 1}:
+            for target in (ROOT, ino, folder):
+                status, _ = fs.raw(opcode, target, bytes(cut))
+                assert status < 0 or opcode in (2, 42), (opcode, cut, status)
+        for target in stale:
+            assert fs.raw(opcode, target, bytes(need))[0] < 0 or opcode == 42
+    # Names with no end, two ends, separators and more than 255 bytes, wherever a name is read.
+    prefixes = {1: b"", 10: b"", 11: b"", 9: MKDIR, 35: CREATE, 12: pack("=Q", ROOT),
+                45: pack("=QII", ROOT, 0, 0), 6: b"", 13: pack("=Q", ino), 8: bytes(16)}
+    for opcode, prefix in prefixes.items():
+        for name in NAMES:
+            for body in (prefix + name, prefix + b"file\0" + name, prefix + name + b"file\0"):
+                fs.raw(opcode, ROOT, body)
+                fs.raw(opcode, ino, body)
+    for count in HUGE:
+        fs.raw(42, 0, pack("=II", count & 0xffffffff, 0) + bytes(16))
+        fs.raw(2, ino ^ 1, pack("=Q", count))
+        for handle in (fh, dh, fh + 1024, 0, count):
+            for size in (0, 1, 4096, MAX_READ, MAX_READ + 1, 2**32 - 1):
+                for opcode in (15, 28):
+                    for target in (ino, ROOT):
+                        status, body = fs.raw(opcode, target, io(handle, count, size))
+                        assert len(body) <= size
+            # A write whose length field disagrees with the bytes that follow, or leaves the file.
+            fs.raw(16, ino, io(handle, count, 2**32 - 1, RDWR) + b"x")
+            fs.raw(16, ino, io(handle, count, 0, RDWR) + b"x")
+            status, _ = fs.raw(16, ino, io(handle, count, 1, RDWR) + b"x")
+            assert status < 0 or (fs.writable and handle == fh and count < 2**31)
+            for valid in (SIZE, SIZE | FH, MODE, UID | GID, ATIME | MTIME, 2**32 - 1):
+                fs.raw(4, ino, setattr_in(valid, fh=handle, size=count, mode=0o7777 | 0o100000,
+                                          atime=count % 2**62, mtime=(count % 2**62) * 3 + 2 * SECOND))
+            for opcode in (18, 29, 20, 30, 25, 3):
+                fs.raw(opcode, ROOT, pack("=QQQ", count, count, count))
+                fs.raw(opcode, ino, pack("=QQQ", handle ^ count, 0, 0))
+    for opcode in (0, 5, 7, 8, 19, 21, 22, 23, 24, 31, 32, 33, 34, 36, 37, 39, 40, 43, 44, 46,
+                   47, 48, 52, 4096, 2**32 - 1):
+        for target in (ROOT, ino, 0, 2**64 - 1):
+            assert fs.raw(opcode, target, bytes(64))[0] < 0, (opcode, target)
+    # The same shapes with bytes drawn from one seed, so a failure can be run again.
+    random = Random(1215)
+    live = [ROOT, ino, folder, 0, ino + 2048]
+    for _ in range(1500):
+        opcode = random.choice((random.randrange(53), random.choice(list(FIXED) + [1, 10, 11])))
+        if opcode in (26, 38):  # INIT and DESTROY forget every node. They end this run below.
+            continue
+        body = bytearray(random.randbytes(random.choice((0, 8, 16, 24, 40, 41, 88, 96, 300))))
+        if body and random.random() < 0.5:
+            pack_into = min(len(body), 8)
+            body[:pack_into] = pack("=Q", random.choice((fh, dh, ROOT, ino)))[:pack_into]
+        if len(body) > 20 and opcode in (15, 28):
+            body[16:20] = pack("=I", random.choice((0, 512, 2**20, MAX_READ)))
+        status, reply = fs.raw(opcode, random.choice(live), bytes(body))
+        if not status and len(body) >= 8 and (opcode == 1 or opcode == 9 and reply):
+            live.append(unpack_from("=Q", reply)[0])
+    assert fs.raw(26, 0, bytes(15))[0] < 0 and fs.raw(26, 0, pack("=IIII", 8, 0, 0, 0))[0] < 0
+    assert fs.raw(26, 0, pack("=IIII", 7, 30, 0, 0))[0] < 0
+    fs.raw(38, 0)
+    assert fs.raw(3, ROOT, bytes(16))[0] == 0, "the root must outlive DESTROY"
+    assert fs.raw(3, ino, bytes(16))[0] < 0, "DESTROY must forget every node"
+    return fs.unique - sent
+
+
+def malformed(helper):
+    total = 0
+    for option in ("--sandbox", "--sandbox-rw", "--sandbox-project", "--sandbox-project-rw"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "Shared Files"
+            (root / "folder").mkdir(parents=True)
+            (root / "folder" / "inner").write_bytes(b"inner")
+            (root / "file").write_bytes(b"original")
+            outside = root.parent / "outside"
+            outside.write_bytes(b"private")
+            (root / "symbolic").symlink_to(outside)
+            os.link(outside, root / "hard")
+            with subprocess.Popen([helper, option, root], cwd="/", env={},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                try:
+                    fs = Fuse(proc, option)
+                    ino = node(fs("LOOKUP", ROOT, b"file\0"))
+                    folder = node(fs("LOOKUP", ROOT, b"folder\0"))
+                    total += malformed_frames(fs, root, ino, folder)
+                    proc.stdin.close()
+                    assert proc.wait(timeout=5) == 0
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+            assert outside.read_bytes() == b"private" and outside.samefile(root / "hard")
+            assert (root / "symbolic").is_symlink() and outside.stat().st_mode & 0o7777 == 0o644
+            assert {p.name for p in root.parent.iterdir()} == {"Shared Files", "outside"}
+            if not fs.writable:
+                assert (root / "file").read_bytes() == b"original"
+                assert {p.name for p in root.iterdir()} == {"file", "folder", "symbolic", "hard"}
+    # A frame shorter than its own header, or longer than any request, ends the service with
+    # no reply: nothing after it can be told from data.
+    for length in (0, 1, REQUEST.size - 1, REQUEST.size + 40 + MAX_WRITE + 1, 2**32 - 1):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            with subprocess.Popen([helper, "--sandbox-rw", root], cwd="/", env={},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                try:
+                    fs = Fuse(proc, "--sandbox-rw")
+                    proc.stdin.write(REQUEST.pack(length, OP["GETATTR"], 99, ROOT, 0, 0, 0, 0) + bytes(64))
+                    proc.stdin.close()
+                    assert proc.wait(timeout=5) == 1 and not proc.stdout.read(), length
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+    print(f"Malformed frames passed ({total} requests, five bad lengths)")
+
+
 def timeout(signum, frame):
     raise TimeoutError("guesthouse-fsd did not finish in time")
 
@@ -598,9 +796,12 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or not __debug__:
         sys.exit(__doc__)
     signal.signal(signal.SIGALRM, timeout)
-    signal.alarm(15)
+    signal.alarm(60)
     helper = Path(sys.argv[1]).resolve(strict=True)
     for option in ("--sandbox", "--sandbox-rw", "--sandbox-project", "--sandbox-project-rw"):
         check(helper, option)
     check(helper, "--sandbox-project-rw", 31)
+    check(helper, "--sandbox-quarantine-rw")
+    check(helper, "--sandbox-project-quarantine-rw")
     disconnect(helper)
+    malformed(helper)

@@ -181,12 +181,40 @@ mod version_2 {
             Some("{\"text\":\"t\"}\n"),
             "after an image the same text goes again"
         );
-        // Reconnect while an image is the Mac's: the hello gets it.
+        // A new helper needs a fresh action even for the same image.
         assert!(matches!(session.offered_image(9, png(4, 50)), Ok(Some(_))));
         session.hung_up();
         let answer = lines(session.arrived(NEW_HELLO, true));
-        assert_eq!(answer.len(), 2);
-        assert!(answer[1].ends_with("<50 bytes>"), "{answer:?}");
+        assert_eq!(answer, [wire::hello_line()]);
+        assert!(matches!(session.delivery(9), Some(Err(_))));
+        assert!(matches!(session.offered_image(10, png(4, 50)), Ok(Some(_))));
+    }
+
+    #[test]
+    fn restart_expires_text_completed_fetches_and_pending_receipts() {
+        let mut session = Session::default();
+        let start = r#"{"hello":2,"kinds":["text","image/png","drop"],"start":true}"#;
+        session.arrived(start, true);
+        let epoch = session.epoch();
+        assert!(session.offered("sample").is_some());
+        assert_eq!(lines(session.arrived(start, true)), [wire::extended_hello()]);
+        assert_ne!(session.epoch(), epoch);
+        let offer = r#"{"offer":{"id":2,"kind":"image/png"}}"#;
+        session.arrived(offer, true);
+        let old = session.take_offer().unwrap();
+        session.want(2).unwrap();
+        let bytes = png(3, 32);
+        session.arrived(&header(2, &bytes), true);
+        session.body_read(2, Ok(bytes.to_vec()), true);
+        session.extended(13, wire::DROP, Arc::new(vec![1])).unwrap();
+        session.arrived(start, true);
+        session.arrived(offer, true);
+        assert_ne!(old, session.take_offer().unwrap());
+        assert_eq!(session.take_fetched(2), Some(Err(FetchError::Ended)));
+        session.arrived(r#"{"took":13}"#, true);
+        assert!(matches!(session.delivery(13), Some(Err(_))));
+        session.arrived(r#"{"took":14}"#, true);
+        assert_eq!(session.delivery(14), None);
     }
 
     #[test]
@@ -268,6 +296,34 @@ mod version_2 {
         }
         // A header with no length is no header: ignored like any line without meaning.
         assert_eq!(lines(session.arrived(r#"{"data":{"id":1}}"#, true)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn rich_text_has_its_own_budget_and_late_replies_keep_the_requested_kind() {
+        let mut session = Session::default();
+        session.arrived(&wire::extended_hello(), true);
+        session.arrived(r#"{"offer":{"id":8,"kind":"text/rtf+plain"}}"#, true);
+        session.want(8).unwrap();
+        let limit = (5 << 20) + 1;
+        let line = |size| wire::data_line(8, wire::RICH, size, &[0; 32]);
+        assert_eq!(session.arrived(&line(limit + 1), true), Arrival::Broken);
+        session.gave_up(8);
+        assert_eq!(session.want(8), Err(FetchError::NoOffer));
+        assert_eq!(session.arrived(&header(8, &png(4, 20)), true), Arrival::Broken);
+        assert_eq!(session.arrived(&line(limit), true), Arrival::Body { id: 8, bytes: limit });
+    }
+
+    #[test]
+    fn body_length_must_agree_with_the_header_as_well_as_its_digest() {
+        let mut session = Session::default();
+        session.arrived(NEW_HELLO, true);
+        session.arrived(r#"{"offer":{"id":4,"kind":"image/png"}}"#, true);
+        session.want(4).unwrap();
+        let image = png(3, 32);
+        let line = wire::data_line(4, PNG, 33, &wire::sha256(&image));
+        assert_eq!(session.arrived(&line, true), Arrival::Body { id: 4, bytes: 33 });
+        session.body_read(4, Ok(image.to_vec()), true);
+        assert_eq!(session.take_fetched(4), Some(Err(FetchError::Ended)));
     }
 
     #[test]
@@ -475,4 +531,49 @@ fn interleaved_extended_and_image_deliveries_do_not_clobber_each_other() {
     }
     assert_eq!(session.delivery(300), None);
     assert_eq!(session.delivery(349), Some(Ok(())));
+}
+
+#[test]
+fn mac_offers_are_negotiated_single_use_and_bound_to_kind_and_session() {
+    use crate::{Out, Session, wire};
+    let mut s = Session::default();
+    s.arrived(r#"{"hello":2,"kinds":["text","image/png"]}"#, true);
+    assert_eq!(s.announce(1, vec!["text"]), None);
+    s.hung_up();
+    s.arrived(&wire::extended_hello(), true);
+    assert_eq!(s.announce(1, vec![wire::DRAG]), None);
+    assert!(matches!(s.announce(1, vec!["text"]), Some(Out::Line(_))));
+    assert!(s.announce(2, vec!["text", wire::RICH]).is_some());
+    for (id, kind) in [(1, "text"), (2, wire::FILES)] {
+        s.arrived(&wire::want_line(id, kind), true);
+        assert!(s.take_request(2).is_none());
+    }
+    s.arrived(&wire::want_line(2, "text"), true);
+    s.arrived(&wire::want_line(2, wire::RICH), true);
+    assert_eq!(s.take_request(2), Some("text"));
+    s.arrived(&wire::want_line(2, "text"), true);
+    assert_eq!(s.take_request(2), None);
+    s.announce(3, vec!["text"]);
+    s.arrived(&wire::want_line(3, "text"), true);
+    s.hung_up();
+    assert_eq!(s.take_request(3), None);
+}
+
+#[test]
+fn long_lines_accept_only_bounded_text_without_building_a_control_tree() {
+    use wire::Word;
+    let large = "x".repeat(4096);
+    let control = format!(r#"{{"hello":2,"kinds":["{large}"]}}"#);
+    assert_eq!(wire::word(&control), Word::Other);
+    assert_eq!(wire::word(&format!(r#"["{large}"]"#)), Word::Other);
+    let mut s = Session::default();
+    s.arrived(&control, true);
+    assert_eq!(s.version(), 0);
+    let escaped = "\u{1}".repeat(MOST_CLIPBOARD_TEXT);
+    let line = text_line(&escaped);
+    assert!(line.len() <= MOST_LINE);
+    s.arrived(&line, true);
+    assert_eq!(s.take_text(), Some(escaped));
+    assert_eq!(wire::word(&text_line(&"a".repeat(MOST_CLIPBOARD_TEXT + 1))), Word::Other);
+    assert_eq!(wire::word(&format!(r#"{{"text":"{large}","reply":7}}"#)), Word::Text(large));
 }

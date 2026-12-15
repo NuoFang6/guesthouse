@@ -189,6 +189,27 @@ fn deleting_removes_the_snapshot_and_its_files_and_is_allowed_while_running() {
 }
 
 #[test]
+fn start_and_stopped_snapshot_exclude_each_other_until_the_pid_is_visible() {
+    let scratch = Scratch::new();
+    let machine = scratch.machine();
+    let starting = lock_stopped(&scratch.machines, &machine).unwrap();
+    // Another client reads the settings afresh, as guesthouse-vm does.
+    let other = std::thread::scope(|scope| scope.spawn(|| scratch.take("During startup", 1)).join().unwrap());
+    assert!(other.unwrap_err().contains("starting or taking a snapshot"));
+    assert!(scratch.names().is_empty());
+    scratch.mark_running();
+    drop(starting);
+    assert_eq!(scratch.take("After startup", 2), Err("Shut Windows 11 down first.".into()));
+    fs::remove_file(store::run_folder(&scratch.machines, "win").join(PID_FILE)).unwrap();
+    let copying = lock_stopped(&scratch.machines, &machine).unwrap();
+    assert!(lock_stopped(&scratch.machines, &machine).is_err());
+    let independent = Scratch::new();
+    assert!(lock_stopped(&independent.machines, &independent.machine()).is_ok());
+    drop(copying);
+    assert!(scratch.take("After exit", 3).is_ok());
+}
+
+#[test]
 fn a_running_machine_or_an_unfinished_install_is_refused_and_nothing_changes() {
     let scratch = Scratch::new();
     let id = scratch.take("Clean", 1).unwrap();

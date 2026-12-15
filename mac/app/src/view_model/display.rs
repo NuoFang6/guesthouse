@@ -55,7 +55,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DisplayArea) {
         let preparing = app.driver_checks.preparing.as_deref() == Some(&m.id);
         let mut subtitle = cached.map_or_else(|| "Reading driver status…".into(), |d| d.subtitle.clone());
         if preparing {
-            subtitle = "Preparing the driver for the next start…".into();
+            subtitle = "Preparing the update for the next start…".into();
         } else if let Some(reason) = cached.and_then(|d| d.disabled_reason.as_ref()) {
             subtitle.push_str(". ");
             subtitle.push_str(reason);
@@ -93,6 +93,57 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DisplayArea) {
             block: cached.and_then(|d| d.command.clone()),
             buttons,
         }));
+        let tools_offer = cached.and_then(|d| d.tools_offer);
+        let pending = cached.is_some_and(|d| d.tools_pending);
+        let command = cached.and_then(|d| d.tools_command.clone());
+        if m.kind == "windows"
+            && !entry.is_installing()
+            && (entry.is_running() || tools_offer.is_some() || pending || command.is_some())
+        {
+            let mut lines = Vec::new();
+            if command.is_some() {
+                lines.push(
+                    "This older guest needs the command below once in an administrator PowerShell window."
+                        .into(),
+                );
+            } else if pending {
+                lines.push("Windows Tools are queued. Start or restart Windows to finish.".into());
+            } else if tools_offer.is_some() {
+                lines.push(if entry.is_busy() {
+                    "Shut down Windows to update the guest tools.".into()
+                } else {
+                    "Update the guest agent and session helpers at the next start.".into()
+                });
+            }
+            if entry.is_running() {
+                lines.push(cached.and_then(|d| d.windows_tools).map_or_else(
+                    || "No report yet. Sign in and reopen Display.".into(),
+                    |tools| super::library::tools_summary(tools, entry.install.as_ref()),
+                ));
+            }
+            let buttons = tools_offer
+                .filter(|_| !pending)
+                .map(|enabled| ButtonVm {
+                    label: "Update Windows Tools".into(),
+                    action: DisplayAction::UpdateWindowsTools,
+                    enabled: enabled
+                        && app.agent_connected
+                        && !entry.is_busy()
+                        && app.driver_checks.preparing.is_none(),
+                    destructive: false,
+                })
+                .into_iter()
+                .collect();
+            drv_rows.push(DisplayRow::Note(NoteVm {
+                id: "mac_windows_tools".into(),
+                title: "Guesthouse Tools".into(),
+                subtitle: lines.join("\n"),
+                info: "Windows reports its state when you open Display. Registration does not test playback."
+                    .into(),
+                block: command,
+                buttons,
+            }));
+        }
     }
     area.display_rows = drv_rows;
 

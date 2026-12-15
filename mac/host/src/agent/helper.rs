@@ -19,7 +19,7 @@
 use super::{Agent, Slot, lock};
 use crate::process::{self, Pid};
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
@@ -121,7 +121,7 @@ impl Helper {
     }
 
     fn command(&self, program: &Path, out: File, err: File) -> Command {
-        let mut command = Command::new(program);
+        let mut command = crate::environment::Child::Helper.command(program);
         command.args(&self.args).stdin(Stdio::null()).stdout(out).stderr(err);
         if self.in_run_dir {
             command.current_dir(&self.run_dir);
@@ -135,7 +135,7 @@ impl Helper {
     /// A line in the agent's log, and in the helper's beside what it said itself.
     fn say(&self, line: &str) {
         eprintln!("{AGENT_SAYS}{}: {line}", self.machine);
-        if let Ok(mut log) = OpenOptions::new().append(true).open(self.path(self.log)) {
+        if let Ok(mut log) = crate::agent_log::output(&self.path(self.log), true) {
             let _ = writeln!(log, "{AGENT_SAYS}{line}");
         }
     }
@@ -153,7 +153,8 @@ impl Agent {
             let _ = fs::remove_file(stale);
         }
         let program = (helper.program)().ok_or(Failed::NotFound)?;
-        let log = File::create(&log_path).map_err(|error| Failed::Log(log_path.clone(), error))?;
+        let log = crate::agent_log::output(&log_path, false)
+            .map_err(|error| Failed::Log(log_path.clone(), error))?;
         let out = log.try_clone().map_err(|error| Failed::Log(log_path.clone(), error))?;
         let mut child =
             helper.command(&program, out, log).spawn().map_err(|error| Failed::Spawn(program, error))?;
@@ -321,10 +322,7 @@ impl Agent {
     fn replace_helper(&self, helper: &Helper, run: u64, epoch: u64) -> Result<Pid, String> {
         let program = (helper.program)().ok_or("it is not found")?;
         let log_path = helper.path(helper.log);
-        let log = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&log_path)
+        let log = crate::agent_log::output(&log_path, true)
             .map_err(|error| format!("cannot write {}: {error}", log_path.display()))?;
         let out = log.try_clone().map_err(|error| error.to_string())?;
         let mut child = helper
@@ -407,10 +405,7 @@ fn wait_gone(pid: &Pid, limit: Duration) {
 
 /// The last line in a helper's log that is not blank and not the agent's.
 fn last_words(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    let line =
-        text.lines().rev().map(str::trim).find(|line| !line.is_empty() && !line.starts_with(AGENT_SAYS))?;
-    Some(line.to_owned())
+    super::diagnostics::last(path, 0, Some(AGENT_SAYS), "")
 }
 
 /// Whether another may take the place of one that ended `now`, at most `most` in `window`; if
@@ -440,6 +435,13 @@ mod tests {
         assert_eq!(restarts.len(), 3);
         assert!(may_replace(&mut restarts, start + Duration::from_secs(60), 3, window));
         assert_eq!(restarts.len(), 3);
+    }
+
+    #[test]
+    fn a_long_helper_diagnostic_is_shortened_on_a_character_boundary() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), "ä".repeat(300)).unwrap();
+        assert_eq!(last_words(file.path()).unwrap().chars().count(), 200);
     }
 
     #[test]

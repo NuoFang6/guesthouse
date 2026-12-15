@@ -91,6 +91,13 @@ fn next(reader: &mut BufReader<Port>) -> Option<String> {
 }
 
 pub fn run() -> i32 {
+    // The Local namespace is per interactive session. Keep the handle even
+    // while reconnecting, so a second launch cannot take over a closed port.
+    let _one = match crate::helper::windows::one_a_session("Osmose") {
+        Ok(Some(handle)) => handle,
+        Ok(None) => return 0,
+        Err(()) => return 1,
+    };
     loop {
         let file = OpenOptions::new()
             .read(true)
@@ -98,6 +105,11 @@ pub fn run() -> i32 {
             .share_mode(0)
             .custom_flags(FILE_FLAG_OVERLAPPED)
             .open(r"\\.\Global\com.ruxn.guesthouse.apps");
+        // The user can leave Osmose disabled. No port will be added until reboot.
+        if file.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            std::thread::sleep(Duration::from_secs(15));
+            continue;
+        }
         if let Ok(file) = file {
             let port = Port(Arc::new(file));
             if port.line("ready").is_ok() {

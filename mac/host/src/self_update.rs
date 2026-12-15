@@ -15,7 +15,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const EXPECTED_BUNDLE_ID: &str = "com.ruxn.guesthouse";
 const DOWNLOAD_TIMEOUT_SECS: &str = "600";
@@ -36,7 +36,8 @@ struct MountGuard {
 
 impl Drop for MountGuard {
     fn drop(&mut self) {
-        let _ = Command::new("/usr/bin/hdiutil")
+        let _ = crate::environment::Child::Tool
+            .command("/usr/bin/hdiutil")
             .args(["detach"])
             .arg(&self.mount_point)
             .arg("-force")
@@ -162,26 +163,45 @@ pub fn build_replace_script() -> &'static str {
     )
 }
 
-fn check_bundle_identifier(app_bundle: &Path) -> Result<(), String> {
+/// One string of the bundle's `Info.plist`.
+fn bundle_string(app_bundle: &Path, key: &str) -> Result<String, String> {
     let plist = app_bundle.join("Contents/Info.plist");
-    let out = Command::new("/usr/bin/plutil")
-        .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
+    let out = crate::environment::Child::Tool
+        .command("/usr/bin/plutil")
+        .args(["-extract", key, "raw", "-o", "-"])
         .arg(&plist)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("Cannot inspect {}: {e}", plist.display()))?;
     if !out.status.success() {
-        return Err(format!("Cannot read CFBundleIdentifier from {}", plist.display()));
+        return Err(format!("Cannot read {key} from {}", plist.display()));
     }
-    let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn check_bundle_identifier(app_bundle: &Path) -> Result<(), String> {
+    let id = bundle_string(app_bundle, "CFBundleIdentifier")?;
     if id != EXPECTED_BUNDLE_ID {
         return Err(format!("Unexpected application bundle identifier: {id}"));
     }
     Ok(())
 }
 
+/// Refuses a bundle that is not newer than the running app, whatever the release file said. That
+/// file comes over TLS alone, and an older release carries the same team's valid signature, so
+/// without this whoever can answer for the file site could put an old, known-faulty build back.
+pub fn refuse_downgrade(current_version: &str, candidate_version: &str) -> Result<(), String> {
+    if guesthouse_update_check::newer(candidate_version, current_version) {
+        return Ok(());
+    }
+    Err(format!(
+        "The downloaded update is version {candidate_version}, which is not newer than {current_version}."
+    ))
+}
+
 fn codesign_team(app_bundle: &Path) -> Option<String> {
-    let out = Command::new("/usr/bin/codesign")
+    let out = crate::environment::Child::Tool
+        .command("/usr/bin/codesign")
         .args(["-dv", "--verbose=4"])
         .arg(app_bundle)
         .stdin(Stdio::null())
@@ -197,7 +217,8 @@ fn verify_candidate_bundle(candidate: &Path, expected_team: Option<&str>) -> Res
         return Err("Downloaded disk image does not contain Guesthouse.app.".to_owned());
     }
     check_bundle_identifier(candidate)?;
-    let verify = Command::new("/usr/bin/codesign")
+    let verify = crate::environment::Child::Tool
+        .command("/usr/bin/codesign")
         .args(["--verify", "--deep", "--strict"])
         .arg(candidate)
         .stdin(Stdio::null())
@@ -212,7 +233,8 @@ fn verify_candidate_bundle(candidate: &Path, expected_team: Option<&str>) -> Res
         if candidate_team.as_deref() != Some(team) {
             return Err("Downloaded update signing team does not match this app.".to_owned());
         }
-        let assess = Command::new("/usr/sbin/spctl")
+        let assess = crate::environment::Child::Tool
+            .command("/usr/sbin/spctl")
             .args(["--assess", "--type", "execute"])
             .arg(candidate)
             .stdin(Stdio::null())
@@ -233,13 +255,16 @@ fn download_dmg(info: &DownloadInfo, dest: &Path) -> Result<(), String> {
     let part = dest.with_extension("dmg.part");
     let _ = fs::remove_file(&part);
     let max_bytes = info.size.unwrap_or(DEFAULT_MAX_DMG_BYTES).min(MAX_DMG_BYTES).to_string();
-    let out = Command::new("curl")
+    let out = crate::environment::Child::Tool
+        .command(updates::CURL)
         .args([
             "--fail",
             "--silent",
             "--show-error",
             "--location",
             "--proto",
+            "=https",
+            "--proto-redir",
             "=https",
             "--max-time",
             DOWNLOAD_TIMEOUT_SECS,
@@ -264,7 +289,8 @@ fn download_dmg(info: &DownloadInfo, dest: &Path) -> Result<(), String> {
 }
 
 fn attach_dmg(dmg: &Path) -> Result<MountGuard, String> {
-    let out = Command::new("/usr/bin/hdiutil")
+    let out = crate::environment::Child::Tool
+        .command("/usr/bin/hdiutil")
         .args(["attach", "-nobrowse", "-readonly", "-plist"])
         .arg(dmg)
         .stdin(Stdio::null())
@@ -312,11 +338,13 @@ pub fn install_update(
     let mount = attach_dmg(&dmg_path)?;
     let candidate = mount.mount_point.join("Guesthouse.app");
     verify_candidate_bundle(&candidate, expected_team.as_deref())?;
+    refuse_downgrade(current_version, &bundle_string(&candidate, "CFBundleShortVersionString")?)?;
 
     let parent = target.parent().ok_or_else(|| "Missing target parent folder.".to_owned())?;
     let staged = parent.join(format!(".Guesthouse.app.update.{current_pid}"));
     let _ = fs::remove_dir_all(&staged);
-    let copy = Command::new("/usr/bin/ditto")
+    let copy = crate::environment::Child::Tool
+        .command("/usr/bin/ditto")
         .arg(&candidate)
         .arg(&staged)
         .stdin(Stdio::null())
@@ -329,7 +357,7 @@ pub fn install_update(
     }
     drop(mount);
 
-    let mut swap = Command::new("/bin/sh");
+    let mut swap = crate::environment::Child::Tool.command("/bin/sh");
     swap.args(["-c", build_replace_script(), "guesthouse-updater"])
         .arg(current_pid.to_string())
         .arg(&target)
@@ -359,6 +387,17 @@ mod tests {
 </dict></array></dict></plist>"#;
         assert_eq!(parse_hdiutil_mount_point(xml), Some(PathBuf::from("/Volumes/Guesthouse & Nightly")));
         assert_eq!(parse_hdiutil_mount_point("<plist></plist>"), None);
+    }
+
+    #[test]
+    fn a_bundle_that_is_not_newer_than_the_running_app_is_refused() {
+        assert!(refuse_downgrade("0.1.20261213", "0.1.20261214").is_ok());
+        assert!(refuse_downgrade("0.20.1", "0.21.0").is_ok());
+        // The same build again, an older one, and a version that cannot be read.
+        for candidate in ["0.20.1", "0.19.9", "0.1.20261101", "", "9.9", "newest"] {
+            let error = refuse_downgrade("0.20.1", candidate).unwrap_err();
+            assert!(error.contains("not newer than 0.20.1"), "{candidate}: {error}");
+        }
     }
 
     #[test]

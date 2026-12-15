@@ -6,7 +6,7 @@
 use super::lock;
 use crate::launch::{self, Launch, ShareWay, WEBDAV_SOCKET};
 use crate::process::{self, Pid};
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
@@ -84,20 +84,33 @@ fn spawn(command: &mut Command, dir: &Path) -> io::Result<(Child, Pid)> {
 
 pub(super) fn start(launch: &Launch) -> Result<Option<Server>, String> {
     let Some(share) = &launch.shared_folder else { return Ok(None) };
-    let ShareWay::WebDav { program, key, socket: true } = &share.way else { return Ok(None) };
+    let ShareWay::WebDav { program, key, socket: true, folders, .. } = &share.way else { return Ok(None) };
     let dir = launch.run_dir.clone();
-    let log = File::create(dir.join(LOG)).map_err(|error| format!("cannot write {LOG}: {error}"))?;
-    let mut command = Command::new(program);
+    let log = crate::agent_log::output(&dir.join(LOG), false)
+        .map_err(|error| format!("cannot write {LOG}: {error}"))?;
+    let mut command = crate::environment::Child::Tool.command(program);
     command
         .args(["--socket", WEBDAV_SOCKET])
-        .envs(launch::share_env(share, key))
+        .envs(launch::share_env(share, key, &dir))
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log)
         .process_group(0);
-    let (mut child, pid) = spawn(&mut command, &dir)
-        .map_err(|e| format!("Cannot start the shared folder server: {e}. See {LOG}."))?;
+    if !folders.is_empty() {
+        // An older helper must fail closed instead of exporting the first folder writable.
+        command
+            .env_remove("SHARE")
+            .env("SHARE_MAC_FOLDERS", serde_json::to_string(folders).map_err(|e| e.to_string())?);
+    } else {
+        command.env_remove("SHARE_MAC_FOLDERS");
+    }
+    let (mut child, pid) = spawn(&mut command, &dir).map_err(|e| {
+        if !folders.is_empty() {
+            return format!("Cannot open Mac Folders: {e}. Check Guesthouse in System Settings → Privacy & Security → Files and Folders, or deselect the folder. See {LOG}.");
+        }
+        format!("Cannot start the shared folder server: {e}. See {LOG}.")
+    })?;
     let current = Arc::new(Mutex::new(Some(pid)));
     let server = Server { dir: dir.clone(), current: Arc::clone(&current) };
     thread::spawn(move || {

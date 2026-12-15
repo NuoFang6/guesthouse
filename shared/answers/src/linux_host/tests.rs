@@ -53,6 +53,67 @@ fn the_wim_reader_takes_the_images_a_block_lists() {
     assert_eq!(wim_xml(&mut &b"not a wim"[..]), None);
 }
 
+/// A WIM header that says its XML block is `size` bytes at `offset`, with `after` following the header.
+fn wim_saying(size: u64, offset: u64, after: &[u8]) -> Vec<u8> {
+    let mut file = vec![0; WIM_HEADER_SIZE];
+    file[..8].copy_from_slice(WIM_MAGIC);
+    file[WIM_XML_ENTRY..WIM_XML_ENTRY + 8].copy_from_slice(&size.to_le_bytes());
+    file[WIM_XML_ENTRY + 8..WIM_XML_ENTRY + 16].copy_from_slice(&offset.to_le_bytes());
+    file.extend_from_slice(after);
+    file
+}
+
+#[test]
+fn a_wim_whose_header_lies_about_its_image_list_is_refused_and_nothing_large_is_read() {
+    use std::io::Cursor;
+    let header = WIM_HEADER_SIZE as u64;
+    let text: Vec<u8> = "<WIM></WIM>".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let good = wim_saying(text.len() as u64, header, &text);
+    assert_eq!(seek_wim_xml(&mut Cursor::new(&good)).as_deref(), Some("<WIM></WIM>"));
+    let lies = [
+        ("a block past the end", text.len() as u64, header + 2),
+        ("a block that starts past the end", text.len() as u64, 1 << 40),
+        ("an offset and size that wrap around", 16, u64::MAX - 7),
+        ("a block inside the header", text.len() as u64, 0x48),
+        ("no block", 0, header),
+        ("half a UTF-16 unit", text.len() as u64 - 1, header),
+        ("more than a list ever is", MOST_WIM_XML + 2, header),
+        ("the most a size can say", (1 << 56) - 2, header),
+    ];
+    for (what, size, offset) in lies {
+        let file = wim_saying(size, offset, &text);
+        assert_eq!(seek_wim_xml(&mut Cursor::new(&file)), None, "{what}");
+        // Read as a stream it ends too, with whatever the stream held and never more than the cap.
+        assert!(wim_xml(&mut file.as_slice()).is_none_or(|read| read.len() <= text.len()), "{what}");
+    }
+    // A header cut short, and one that is not a WIM's.
+    assert_eq!(seek_wim_xml(&mut Cursor::new(&good[..WIM_HEADER_SIZE - 1])), None);
+    let mut other = good.clone();
+    other[0] = b'X';
+    assert_eq!(seek_wim_xml(&mut Cursor::new(&other)), None);
+    // A stream that ends before the block it promises ends too, and is not waited for.
+    assert_eq!(wim_xml(&mut wim_saying(16, u64::MAX, &[]).as_slice()), None);
+}
+
+#[test]
+fn an_image_list_that_is_cut_short_or_malformed_names_no_image_and_ends() {
+    for xml in [
+        "<IMAGE INDEX=\"1\"><NAME>Windows 11 Pro</NAME><ARCH>12</ARCH><BUILD>26100</BUILD>",
+        "<IMAGE INDEX=\"1\"><NAME>Windows 11 Pro<ARCH>12</ARCH><BUILD>26100</BUILD></IMAGE>",
+        "<IMAGE INDEX=\"1\"><NAME>x</NAME><ARCH>12</ARCH><BUILD>99999999999999999999</BUILD></IMAGE>",
+        "<IMAGE INDEX=\"1\"><NAME>x</NAME><ARCH>12</ARCH><BUILD>-1</BUILD></IMAGE>",
+        "</IMAGE><IMAGE ",
+        "<IMAGE <IMAGE <IMAGE ",
+    ] {
+        assert!(images_in(xml).is_empty(), "{xml}");
+    }
+    // What is not UTF-16 is read as text all the same, and an odd byte at the end is dropped.
+    assert_eq!(utf16_text(&[0x00, 0xd8, 0x41]), "\u{fffd}");
+    // Many images end in time linear to the text: 20,000 here, each read once.
+    let many = "<IMAGE INDEX=\"1\"><NAME>n</NAME><ARCH>12</ARCH><BUILD>26100</BUILD></IMAGE>".repeat(20_000);
+    assert_eq!(images_in(&many).len(), 20_000);
+}
+
 #[test]
 fn the_zone_table_is_whole_and_holds_plain_names() {
     let table = table();

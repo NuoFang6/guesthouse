@@ -109,14 +109,13 @@ impl ScreenManager {
         })?;
 
         let log = store::run_folder(&support_dir.join("Machines"), machine_id).join(SCREEN_LOG);
-        let mut cmd = Command::new(&bin);
-        cmd.args(["--machine", machine_id]).env("GUESTHOUSE_SUPPORT_DIR", support_dir).stdin(Stdio::null());
-        if let Some(key) = program {
-            cmd.env(guesthouse_core::app_windows::INITIAL, key);
+        let mut cmd = guesthouse_core::environment::Child::Viewer {
+            support: support_dir,
+            socket: force_socket,
+            program,
         }
-        if force_socket {
-            cmd.env("GUESTHOUSE_AGENT", "socket");
-        }
+        .command(&bin);
+        cmd.args(["--machine", machine_id]).stdin(Stdio::null());
         let viewer = Viewer::spawn(&mut cmd, log, tx)
             .map_err(|e| format!("failed to start guesthouse-screen ({}): {e}", bin.display()))?;
         self.children.insert(machine_id.to_string(), viewer);
@@ -164,7 +163,7 @@ pub fn keep_capped(log: &Path, cap: u64) -> io::Result<()> {
 
 /// Locates `guesthouse-screen` checking `GUESTHOUSE_SCREEN_BIN`, `<bundle>/Contents/Helpers/`, and sibling build dirs.
 pub fn locate_screen_binary() -> Option<PathBuf> {
-    if let Some(env) = std::env::var_os("GUESTHOUSE_SCREEN_BIN") {
+    if let Some(env) = guesthouse_core::environment::development("GUESTHOUSE_SCREEN_BIN") {
         let p = PathBuf::from(env);
         if p.is_file() {
             return Some(p);
@@ -183,6 +182,9 @@ pub fn locate_screen_binary() -> Option<PathBuf> {
                 return Some(sibling);
             }
         }
+    }
+    if guesthouse_core::environment::isolated() {
+        return None;
     }
     let app_helper = PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-screen");
     app_helper.is_file().then_some(app_helper)

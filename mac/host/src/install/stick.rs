@@ -50,7 +50,8 @@ fn format(image: &Path, megabytes: u64) -> Result<(), String> {
         .and_then(|file| file.set_len(megabytes * 1_048_576))
         .map_err(|e| format!("The driver's disk could not be made: {e}"))?;
     let attached = run(
-        Command::new(HDIUTIL)
+        crate::environment::Child::Tool
+            .command(HDIUTIL)
             .args(["attach", "-nomount", "-imagekey", "diskimage-class=CRawDiskImage"])
             .arg(image),
         "attach the driver's disk",
@@ -63,7 +64,7 @@ fn format(image: &Path, megabytes: u64) -> Result<(), String> {
         .ok_or("hdiutil did not name the driver's disk.")?
         .to_owned();
     let made = run(
-        Command::new(NEWFS_MSDOS).args(["-F", "16", "-v", LABEL]).arg(&device),
+        crate::environment::Child::Tool.command(NEWFS_MSDOS).args(["-F", "16", "-v", LABEL]).arg(&device),
         "make the driver's disk's volume",
     );
     let detached = detach(&device);
@@ -82,7 +83,8 @@ fn copy_in(image: &Path, files: &[PathBuf]) -> Result<(), String> {
     let _ = fs::remove_dir_all(&mount);
     fs::create_dir_all(&mount).map_err(|e| format!("Cannot make {}: {e}", mount.display()))?;
     let attached = run(
-        Command::new(HDIUTIL)
+        crate::environment::Child::Tool
+            .command(HDIUTIL)
             .args(["attach", "-quiet", "-nobrowse", "-imagekey", "diskimage-class=CRawDiskImage"])
             .arg("-mountpoint")
             .arg(&mount)
@@ -108,8 +110,11 @@ fn copy_in(image: &Path, files: &[PathBuf]) -> Result<(), String> {
 fn detach(target: &str) -> Result<(), String> {
     let mut last = Ok(());
     for _ in 0..DETACH_TRIES {
-        last = run(Command::new(HDIUTIL).args(["detach", "-quiet", target]), "let go of the driver's disk")
-            .map(|_| ());
+        last = run(
+            crate::environment::Child::Tool.command(HDIUTIL).args(["detach", "-quiet", target]),
+            "let go of the driver's disk",
+        )
+        .map(|_| ());
         if last.is_ok() {
             return Ok(());
         }

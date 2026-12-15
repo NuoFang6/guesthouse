@@ -202,6 +202,8 @@ fn a_device_declined_or_left_to_run_out_or_stopped_gives_the_switches_back() {
 fn devices_are_changed_by_their_fingerprint_and_guesthouses_own_viewer_never() {
     let setup = running("pair-devices");
     let service = &setup.service;
+    // The keeper asks for status once after the view starts listening.
+    wait_until(service, "the initial status request", |_| asked_count(service) > 0);
     service.work.remoteman.model.lock().unwrap().devices.push((PHONE.into(), "Phone".into(), false, false));
     let before = asked_count(service);
     let viewer = viewer();

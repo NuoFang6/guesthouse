@@ -49,17 +49,20 @@ function Stop-With([long]$Code) {
 	exit ([BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$bits), 0))
 }
 
-# The certificate may name what it is for. If it does, it is for signing code and nothing else.
+# The certificate names what it is for: signing code and nothing else. One that names no use is
+# good for every use once it is a trusted root (a web server's too), so it is not trusted either.
 function Test-CodeSigningOnly([string]$Path) {
 	$certificate = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $Path
+	$named = $false
 	foreach ($extension in $certificate.Extensions) {
 		if ($extension -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) {
 			foreach ($use in $extension.EnhancedKeyUsages) {
 				if ($use.Value -ne '1.3.6.1.5.5.7.3.3') { return $false }
+				$named = $true
 			}
 		}
 	}
-	return $true
+	return $named
 }
 
 function Install-KosmodromPanel([string]$Source) {

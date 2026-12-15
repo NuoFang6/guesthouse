@@ -13,7 +13,7 @@ jiff = { version = "1", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 roxmltree = "0.21"
-rustix = { version = "1", features = ["fs", "net", "stdio"] }
+rustix = { version = "1", features = ["fs", "net", "process", "stdio"] }
 
 [lints]
 workspace = true

@@ -13,6 +13,10 @@
 //                                                writes them) fed one at a time with times and durations, output
 //                                                taken after each, drained at the end: every frame once, in
 //                                                presentation order, with its duration
+//   vtprobe.exe --restart STREAM h264|hevc W H KEY   pause before input 15 for a helper restart,
+//                                                expect one discontinuity at presentation index KEY
+//   vtprobe.exe --sets STREAM h264|hevc W H BYTES   as --order with this prefix only in the media type
+//   vtprobe.exe --resize STREAM h264|hevc W H NEW_W NEW_H   as --order, expect one format change
 
 #include <windows.h>
 #include <dwmapi.h>
@@ -535,7 +539,8 @@ static int cadence(int frames)
 	return !screen.finish() || screen.submitted != frames;
 }
 
-static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const char *codec, UINT W, UINT H, bool display, int limit = 0)
+static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const char *codec, UINT W, UINT H,
+		     bool display, int limit = 0, UINT new_w = 0, UINT new_h = 0, UINT header = 0, int restart = -1)
 {
 	printf("=== order %s (%s %ux%u) ===\n", path, codec, W, H);
 	const GUID *subtype = !strcmp(codec, "hevc") ? &MFVideoFormat_HEVC : &MFVideoFormat_H264;
@@ -578,13 +583,22 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 		MFCreateMediaType(&mt);
 		mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
 		mt->SetGUID(MF_MT_SUBTYPE, i ? MFVideoFormat_NV12 : *subtype);
+		if (!i && header) {
+			if (header >= len[0] || FAILED(mt->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, bs + off[0], header))) {
+				mt->Release(); mft->Release(); free(bs); return 1;
+			}
+			off[0] += header;
+			len[0] -= header;
+		}
+		if (!i && new_w) mt->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
 		MFSetAttributeSize(mt, MF_MT_FRAME_SIZE, W, H);
 		hr = i ? mft->SetOutputType(0, mt, 0) : mft->SetInputType(0, mt, 0);
 		mt->Release();
 		if (FAILED(hr)) { printf("  Set%sType failed: 0x%08lx\n", i ? "Output" : "Input", (unsigned long)hr); mft->Release(); return 1; }
 	}
 	const LONGLONG step = 10000000LL / 60;
-	const DWORD out_bytes = W * H + W * ((H + 1) / 2);
+	DWORD out_bytes = W * H + W * ((H + 1) / 2);
+	bool resized = false;
 	IMFSample *in_samp = NULL, *out_samp = NULL;
 	IMFMediaBuffer *in_buf = NULL, *out_buf = NULL;
 	MFCreateSample(&in_samp); MFCreateMemoryBuffer(largest, &in_buf); in_samp->AddBuffer(in_buf);
@@ -595,6 +609,8 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 	double deadline = (limit ? limit : n) / 60.0;
 	if (display) playback.start(W, H, deadline);
 	else playback.clock.start_clock();
+	int gaps = 0, resumed = -1;
+	ULONGLONG longest = 0;
 	int got = 0, backwards = 0, doubled = 0, foreign = 0, bad_duration = 0, bad_size = 0, lag_max = 0, sent = 0;
 	LONGLONG prev = -1;
 	HRESULT err = S_OK;
@@ -604,6 +620,46 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 			DWORD status = 0;
 			HRESULT h = mft->ProcessOutput(0, 1, &odb, &status);
 			if (h == MF_E_TRANSFORM_NEED_MORE_INPUT) return;
+			if (h == MF_E_TRANSFORM_STREAM_CHANGE && new_w && !resized && got &&
+			    odb.dwStatus == MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE) {
+				DWORD input = 0, output = 0;
+				if (FAILED(mft->GetInputStatus(0, &input)) || input ||
+				    FAILED(mft->GetOutputStatus(&output)) || output) {
+					err = E_FAIL; return;
+				}
+				IMFMediaType *mt = NULL;
+				UINT w = 0, hgt = 0;
+				err = mft->GetOutputAvailableType(0, 0, &mt);
+				if (FAILED(err)) return;
+				err = MFGetAttributeSize(mt, MF_MT_FRAME_SIZE, &w, &hgt);
+				if (w != new_w || hgt != new_h) err = MF_E_INVALIDMEDIATYPE;
+				if (MFGetAttributeUINT32(mt, MF_MT_VIDEO_NOMINAL_RANGE, 0) != MFNominalRange_16_235 ||
+				    MFGetAttributeUINT32(mt, MF_MT_YUV_MATRIX, 0) != MFVideoTransferMatrix_BT709)
+					err = MF_E_INVALIDMEDIATYPE;
+				if (SUCCEEDED(err)) err = mft->SetOutputType(0, mt, MFT_SET_TYPE_TEST_ONLY);
+				if (SUCCEEDED(err)) err = mft->SetOutputType(0, mt, 0);
+				mt->Release();
+				if (FAILED(err)) return;
+				if (FAILED(mft->GetOutputStatus(&output)) || output != MFT_OUTPUT_STATUS_SAMPLE_READY) {
+					err = E_FAIL; return;
+				}
+				MFT_OUTPUT_STREAM_INFO info = {};
+				out_bytes = w * hgt * 3 / 2;
+				if (FAILED(mft->GetOutputStreamInfo(0, &info)) || info.cbSize != out_bytes) {
+					err = E_FAIL; return;
+				}
+				IMFMediaBuffer *next = NULL;
+				err = MFCreateMemoryBuffer(out_bytes, &next);
+				if (FAILED(err)) return;
+				out_buf->Release();
+				out_buf = next;
+				err = out_samp->RemoveAllBuffers();
+				if (SUCCEEDED(err)) err = out_samp->AddBuffer(next);
+				if (FAILED(err)) return;
+				resized = true;
+				printf("  format change after %d frames to %ux%u\n", got, w, hgt);
+				continue;
+			}
 			if (FAILED(h)) { err = h; return; }
 			LONGLONG t = 0, d = 0;
 			DWORD used = 0;
@@ -614,6 +670,10 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 			int k = -1;
 			if (t >= 0 && t < MAX_AU * 10000000LL / 60)
 				k = (int)((t * 60 + 5000000) / 10000000);
+			if (restart >= 0 && MFGetAttributeUINT32(out_samp, MFSampleExtension_Discontinuity, FALSE)) {
+				gaps++;
+				resumed = k;
+			}
 			if (t < prev) backwards++;
 			prev = t;
 			bool known = k >= 0 && k < MAX_AU && indexed[k];
@@ -644,12 +704,20 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 		in_buf->SetCurrentLength(len[i]);
 		in_samp->SetSampleTime((LONGLONG)pts[i] * 10000000LL / 60);
 		in_samp->SetSampleDuration(step);
+		if (restart >= 0 && i == 15) {
+			printf("  restart the lane decoder now (10 seconds)\n");
+			fflush(stdout);
+			Sleep(10000);
+		}
+		ULONGLONG start = restart >= 0 ? GetTickCount64() : 0;
 		hr = mft->ProcessInput(0, in_samp, 0);
 		if (hr == MF_E_NOTACCEPTING) {
 			pull();
 			if (FAILED(err)) break;
 			hr = mft->ProcessInput(0, in_samp, 0);
 		}
+		ULONGLONG elapsed_ms = restart >= 0 ? GetTickCount64() - start : 0;
+		if (elapsed_ms > longest) longest = elapsed_ms;
 		if (FAILED(hr)) { printf("  ProcessInput %d failed: 0x%08lx\n", i, (unsigned long)hr); err = hr; break; }
 		sent++;
 		pull();
@@ -671,6 +739,15 @@ static int run_order(PFN_DLL_GET_CLASS_OBJECT get_co, const char *path, const ch
 		if (!seen[pts[i]]) missing++;
 	in_buf->Release(); in_samp->Release(); out_buf->Release(); out_samp->Release(); mft->Release(); free(bs);
 	bool pass = err == S_OK && got == n && !backwards && !missing && !doubled && !foreign && !bad_duration && !bad_size;
+	if (restart >= 0) {
+		printf("  discontinuities=%d resumed=%d longest_input_ms=%llu\n", gaps, resumed, longest);
+		// Frames in the old decoder and the dependent pictures are lost.
+		pass = err == S_OK && gaps == 1 && resumed == restart && missing && seen[0] &&
+		       !backwards && !doubled && !foreign && !bad_duration && !bad_size && longest < 11000;
+		for (int i = 0; i < n; ++i)
+			if (pts[i] >= (unsigned)restart && !seen[pts[i]]) pass = false;
+	}
+	if (new_w && !resized) pass = false;
 	if (display && playback.submitted != (limit ? limit : n)) pass = false;
 	printf("  frames %d/%d, after drain %d, backwards %d, missing %d, doubled %d, foreign %d, wrong duration %d, "
 	       "wrong size %d, lag max %d access units, error 0x%08lx\n",
@@ -733,6 +810,27 @@ int main(int argc, char **argv)
 	HMODULE dll = LoadLibraryExW(L"ruxnmft.dll", NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 	PFN_DLL_GET_CLASS_OBJECT get_co = dll ? (PFN_DLL_GET_CLASS_OBJECT)(void *)GetProcAddress(dll, "DllGetClassObject") : NULL;
 	if (!get_co) { printf("FAIL: cannot load ruxnmft.dll\n"); return 1; }
+	if (argc == 7 && !strcmp(argv[1], "--restart")) {
+		int key = atoi(argv[6]);
+		if (key <= 15 || key >= MAX_AU) return 1;
+		int rc = run_order(get_co, argv[2], argv[3], (UINT)atoi(argv[4]), (UINT)atoi(argv[5]), false, 0, 0, 0, 0, key);
+		MFShutdown();
+		return rc;
+	}
+	if (argc == 7 && !strcmp(argv[1], "--sets")) {
+		int header = atoi(argv[6]);
+		if (header <= 0) return 1;
+		int rc = run_order(get_co, argv[2], argv[3], (UINT)atoi(argv[4]), (UINT)atoi(argv[5]), false, 0, 0, 0, (UINT)header);
+		MFShutdown();
+		return rc;
+	}
+	if (argc == 8 && !strcmp(argv[1], "--resize")) {
+		UINT w = (UINT)atoi(argv[6]), h = (UINT)atoi(argv[7]);
+		if (!w || !h || (w | h) & 1 || w > 8192 || h > 8192) return 1;
+		int rc = run_order(get_co, argv[2], argv[3], (UINT)atoi(argv[4]), (UINT)atoi(argv[5]), false, 0, w, h);
+		MFShutdown();
+		return rc;
+	}
 	if (argc == 6 && (!strcmp(argv[1], "--order") || !strcmp(argv[1], "--local-play"))) {
 		int rc = run_order(get_co, argv[2], argv[3], (UINT)atoi(argv[4]), (UINT)atoi(argv[5]), !strcmp(argv[1], "--local-play"));
 		MFShutdown();

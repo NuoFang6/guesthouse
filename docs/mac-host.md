@@ -35,7 +35,7 @@ With the person's whole account, as any program of theirs:
 In a sandbox each enters by itself, once it has opened what it needs:
 
 - The keeper, `guesthouse-pvg-host --keep` (`guesthouse-pvg-keep` in a list of processes), a child of the graphics process that holds QEMU's connection and the guest's memory, so that another graphics process can take over when one ends. It can open nothing, reach no network or service and start no program; it may only remove its own socket.
-- `guesthouse-vdec`, the VideoToolbox hardware decode helper in `mac/vdec/`. The agent starts it with each Windows machine, and it decodes H.264 and HEVC for the guest over the virtio-serial port `com.ruxn.guesthouse.vdec`. The guest's end is a Media Foundation decoder, `ruxnmft` (`guest/drivers/windows-pvg/ruxnmft/`), registered by Guesthouse Graphics setup for ARM64, x64 and x86 programs. It accepts Annex B access units and returns packed NV12. Updated peers negotiate presentation order, end-of-stream drain and lossless compression of individual frames. The Windows driver reports no Direct3D 11 video decoder profiles, and there is no video encode for a guest. The decoder reads nothing in the home folder, writes no file, reaches no network but the socket it connects to, and starts no program. It can still read the rest of the disk and look up the system's services, as VideoToolbox decodes in one of them. When it ends while its machine runs, the agent starts another, at most three in a minute; after that the machine runs on without one.
+- `guesthouse-vdec`, the VideoToolbox hardware decode helper in `mac/vdec/`. The agent starts it with each Windows machine, and it decodes H.264 and HEVC for the guest over the virtio-serial port `com.ruxn.guesthouse.vdec`. The guest's end is a Media Foundation decoder, `ruxnmft` (`guest/drivers/windows-pvg/ruxnmft/`), registered by Guesthouse Graphics setup for ARM64, x64 and x86 programs. It accepts Annex B access units with parameter sets in the stream or in the media type and returns packed NV12. The transform gives each port command five seconds (250 ms for CLOSE). After losing its session it waits for a clean point, reopens with the media type header and marks the first new output as discontinuous. Updated peers negotiate presentation order, end-of-stream drain and lossless compression of individual frames. The Windows driver reports no Direct3D 11 video decoder profiles, and there is no video encode for a guest. The decoder sandbox denies access by default. It allows the QEMU socket, system library and ICU reads, metadata on /var and /tmp, the virtualization status query, the named CoreMedia video decoder service and its IOSurface clients. When it ends while its machine runs, the agent starts another, at most three in a minute; after that the machine runs on without one.
 
 [Keeping guests apart](security.md#on-a-mac) says what a guest gets if it takes one of them over.
 
@@ -84,6 +84,47 @@ After the first administrator sign-in the installer runs the graphics package an
 
 Once Windows Setup starts, shut down the guest to pause it. Choose **Try Again** to resume with the existing disk and firmware. A failed Tools check keeps the RUXN drive attached for repair. Follow the error on screen before retrying. For later driver updates shut down the guest and use **Display**. The existing updater checks the signed release, applies it on the next boot and verifies the active driver, including after a required restart.
 
+Express shows a Windows report after sign-in. Open **Display** to check again. The report checks helper processes in the active session, both decoder registrations, the shared drive and selected services. It does not play a video or try a network login.
+
+Windows serial ports use the prefix `com.ruxn.guesthouse.`. The installer grants interactive users read and write access to the clipboard device alone. The SYSTEM agent renews device permissions when it opens its port. It never grants interactive access to a whole class. A migration from the old class rule restarts Windows once.
+
+| Port | Who uses it |
+| --- | --- |
+| `agent` | GuesthouseAgent, SYSTEM. No interactive access. |
+| `clipboard` | The signed-in user's clipboard and drag and drop helper. |
+| `apps` | The signed-in user's Osmose helper, only when Osmose is enabled. |
+| `vdec` | The Media Foundation decoder loaded into a user's player. |
+
+Shared drives use WebDAV through the Windows WebClient service. They have no serial port.
+
+To remove the Mac guest tools and Guesthouse Graphics, finish any pending update, close Windows applications and run this in an administrator PowerShell window inside the guest.
+
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Guesthouse\guesthouse-remove.ps1"
+
+Restart Windows afterwards. The script lists what was removed and what remains. To also remove the current package's driver certificate or turn off test signing, append `-RemoveCertificate` or `-DisableTestSigning` to the same command **before** uninstalling. Other test drivers may stop working. VirtIO drivers, personal files and Windows settings without a saved previous value stay in place.
+
+### Updating Windows Tools
+
+Shut Windows down and choose **Display → Update Windows Tools**. Start Windows
+and sign in after any required restart. Display shows the agent's report when
+you reopen it. A graphics driver update also carries the session helpers.
+Guests predating the startup task need the one-time administrator command shown
+in Display. App bundles with GuesthouseOsmose.exe install it for each sign-in.
+
+### Unattended Windows sign-in
+
+For new non-Express Windows installations, the first sign-in installs the driver.
+The reboot signs in once more to finish desktop setup. Windows asks for credentials
+on subsequent starts. The elevated cleanup task removes the Winlogon password,
+the LSA secret and the cached answer file. It disables automatic sign-in even if
+the desktop script fails to finish within 150 seconds.
+
+Only automation that needs a desktop after every reboot should include
+`"keep_windows_auto_logon": true` in its `install` or `start_over` request. Windows
+then keeps the password as an LSA secret. Anyone with console access can use the
+account after a restart. The app leaves this off. Express and Linux reject the
+option. Updating the tools on an existing machine leaves its sign-in settings alone.
+
 See `mac/README.md` for how to build it.
 
 ## Nightly builds
@@ -119,4 +160,4 @@ The helpers that serve a machine, the graphics process and the decoder, keep the
 - **Exit.** The graphics process leaves with 0 when QEMU has gone, a machine's ordinary end, and with 1 and its reason as its last line on any failure. The decoder connects again whenever QEMU drops it, and leaves only when it is ended. The agent reads neither's exit status.
 - **Files in the run folder.** A pid file (`host.pid`, `vdec.pid`) holds the process's id and start time, by which an agent that starts again finds it running, and the log is beside it (`host.out`, `vdec.out`). The graphics process also has `host.args` (what it was started with, for one in its place), `host.sock` (QEMU's end), `host.keep` (the keeper's) and `control.sock`. The decoder connects to `vdec.sock`, which QEMU listens on.
 - **Readiness is the socket.** The graphics process does everything that can fail before it binds `host.sock`, and the agent starts QEMU once that socket is there; it gives it 5 seconds. The decoder has nothing to wait for: it connects to QEMU's socket once QEMU is up, and again after QEMU drops it.
-- **`GUESTHOUSE_JAIL`.** The keeper and the decoder enter their sandbox by themselves. With `GUESTHOUSE_JAIL=off` in their environment they don't, and say so in one line (`guesthouse-vdec: running without a sandbox (GUESTHOUSE_JAIL=off)`). When the sandbox can't be entered they say why in one line and run on without it. The keeper says nothing when it went in, as its line would become the graphics process's last words.
+- **`GUESTHOUSE_JAIL`.** The keeper and the decoder enter their sandbox by themselves. With `GUESTHOUSE_JAIL=off` in their environment they don't, and say so in one line (`guesthouse-vdec: running without a sandbox (GUESTHOUSE_JAIL=off)`). If entry fails, both log why. The decoder exits before it connects, and the keeper continues without confinement. The keeper says nothing when it went in, as its line would become the graphics process's last words.

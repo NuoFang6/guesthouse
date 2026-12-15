@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 /// The default refresh rate when none is named or 0 is passed.
 pub const DEFAULT_REFRESH_HZ: u16 = 60;
-/// The highest refresh rate offered to a guest (`store::is_mode` accepts 1..=240).
-pub const MAX_REFRESH_HZ: u16 = 240;
+/// The highest refresh rate offered to a guest.
+pub use guesthouse_helper_mac::modes::MAX_REFRESH_HZ;
 
 /// What the app asks the machine's screen to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +68,7 @@ pub fn last(id: &str) -> Option<Wanted> {
 pub const PACE: Duration = Duration::from_secs(1);
 
 /// The largest screen sent to a graphics process: the largest its own window offers a guest.
-pub const MOST_PIXELS: (u32, u32) = (5120, 2880);
+pub use guesthouse_helper_mac::modes::MOST_PIXELS;
 
 /// How long the graphics process gets to answer `modes`: it answers once the device has the
 /// new list, which is quick, but it serves its guest first.

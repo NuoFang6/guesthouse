@@ -19,7 +19,7 @@
 #     and carries its own identity (mac/pvg-host/Info.plist), by which Metal keeps its cache;
 #   - guesthouse-vdec is the decoder that confines itself (mac/vdec), not the plain one vdec/build.sh
 #     makes: it says the plain one's usage line, and, given a socket that listens, connects to it from
-#     inside its sandbox, or, with GUESTHOUSE_JAIL=off, outside it and says so first. Nothing is decoded;
+#     inside its sandbox even with GUESTHOUSE_JAIL=off. Nothing is decoded;
 #   - with GUESTHOUSE_WINDOWS_APP_HELPER set, the app contains the same Windows ARM64 executable;
 #   - if ruxn-mcp is in Contents/Helpers, it has no entitlements and says its version;
 #   - with --lookup, the app's own lookup (the core's tools and firmware search, the one the app calls)
@@ -157,7 +157,7 @@ check "the graphics process has its own identity (Info.plist in the program)" sh
 check "guesthouse-vdec says the decoder's usage line, byte for byte" sh -c '
     said=$("$1" 2>&1); status=$?
     [ "$status" = 2 ] && [ "$said" = "usage: $1 --socket /path/to/vdec.sock" ]' sh "$helpers/guesthouse-vdec"
-# The decoder connects only once it has entered its sandbox (or was told not to), so the connection
+# The decoder connects only once it has entered its sandbox, so the connection
 # is the moment to ask the system, by the call the decoder's own test asks it with. No sleeping, and
 # no frame: the socket never says a word. The plain decoder connects too, but unconfined and silent.
 confines='
@@ -167,7 +167,6 @@ check = ctypes.CDLL(None).sandbox_check
 check.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
 folder = tempfile.mkdtemp(prefix="gh-vdec.", dir="/tmp")
 path = os.path.join(folder, "vdec.sock")
-opt_out = "guesthouse-vdec: running without a sandbox (GUESTHOUSE_JAIL=off)\n"
 try:
     for off in (False, True):
         listener = socket.socket(socket.AF_UNIX)
@@ -190,9 +189,7 @@ try:
         os.unlink(path)
         if confined is None:
             sys.exit("it did not connect within 5 s")
-        if off and (confined != 0 or not said.startswith(opt_out)):
-            sys.exit("with GUESTHOUSE_JAIL=off it did not say so first")
-        if not off and (confined != 1 or "without a sandbox" in said):
+        if confined != 1 or "without a sandbox" in said:
             sys.exit("it connected from outside a sandbox: " + (said.strip().splitlines() or ["silent"])[0])
 finally:
     os.rmdir(folder)
@@ -200,7 +197,7 @@ finally:
 if [ ! -x "$helpers/guesthouse-vdec" ]; then
     echo "FAIL: guesthouse-vdec is not there to see that it confines itself"; failed=1
 elif why=$(python3 -I -c "$confines" "$helpers/guesthouse-vdec" 2>&1); then
-    echo "ok: guesthouse-vdec puts itself in its sandbox before it connects, and says so when told not to"
+    echo "ok: guesthouse-vdec connects from its sandbox even with GUESTHOUSE_JAIL=off"
 else
     echo "FAIL: guesthouse-vdec is not the decoder that confines itself: $why"; failed=1
 fi

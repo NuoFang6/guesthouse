@@ -161,6 +161,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
             machine.icon_color = None;
         }),
         DevicesAction::Step(stepper, by) => step(app, &machine, stepper, by),
+        DevicesAction::Choose(DevicesChoice::OnClose, _) => {}
         DevicesAction::Choose(DevicesChoice::Profile, n) => choose_profile(app, &machine, n),
         DevicesAction::Explain(row) => {
             let state = &mut app.areas.devices;
@@ -217,6 +218,7 @@ fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
         }
         DevicesSwitch::AppWindows => apps::switch(app, machine),
         DevicesSwitch::Tpm
+        | DevicesSwitch::PauseOnSleep
         | DevicesSwitch::SecureBoot
         | DevicesSwitch::Tso
         | DevicesSwitch::MemoryGiveBack => {}

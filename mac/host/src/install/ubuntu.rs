@@ -17,6 +17,9 @@
 /// Ubuntu's release folder for arm64 and its checksum list.
 pub const RELEASE_URL: &str = "https://cdimage.ubuntu.com/ubuntu/releases/26.04/release/";
 pub const SUMS_FILE: &str = "SHA256SUMS";
+/// The list's detached signature by Ubuntu's CD image key, which signs the ARM64 list on
+/// cdimage.ubuntu.com as it does the x86-64 one the other hosts check.
+pub const SUMS_SIGNATURE_FILE: &str = "SHA256SUMS.gpg";
 /// The server image's name begins and ends so; the `+largemem` kernel's image shares the ending
 /// and is left out.
 const PREFIX: &str = "ubuntu-26.04";
@@ -173,6 +176,21 @@ pub struct Image {
 /// (`ubuntu-26.04-...` and `ubuntu-26.04.1-...`, and a `.2` when it comes), so the highest point
 /// number wins, and the `+largemem` image and every other architecture are left out. A line is
 /// `SHA256 *NAME` (binary) or `SHA256  NAME`.
+/// Whether Ubuntu's pinned CD image key signed this list of checksums. HTTPS says which server
+/// sent the list; only the signature says Ubuntu made it, whatever mirror or proxy it came through.
+pub fn check_sums_signature(sums: &str, signature: &str) -> Result<(), String> {
+    use guesthouse_catalog_core::ubuntu_amd64::{UBUNTU_SIGNING_FINGERPRINT, UBUNTU_SIGNING_KEY};
+    guesthouse_update_check::openpgp::verify(
+        UBUNTU_SIGNING_KEY,
+        UBUNTU_SIGNING_FINGERPRINT,
+        sums.as_bytes(),
+        signature.as_bytes(),
+    )
+    .map_err(|_| {
+        "Ubuntu's list of checksums is not signed by Ubuntu's image key, so nothing was downloaded. Try again later, or choose an installer you downloaded yourself.".to_owned()
+    })
+}
+
 pub fn pick_image(sums: &str) -> Result<Image, String> {
     let mut best: Option<(u32, Image)> = None;
     for line in sums.lines() {
@@ -286,13 +304,11 @@ pub fn user_data_with_ssh(
     keyboard: Option<crate::keyboard_layout::Xkb>,
     ssh: bool,
 ) -> String {
-    let keyboard = keyboard.map_or_else(
-        || "    layout: us\n".to_string(),
-        |xkb| match xkb.variant {
-            "" => format!("    layout: {}\n", xkb.layout),
-            variant => format!("    layout: {}\n    variant: {variant}\n", xkb.layout),
-        },
-    );
+    let (layout, variant) = keyboard.map_or(("us", ""), |xkb| (xkb.layout, xkb.variant));
+    let mut keyboard = format!("    layout: {}\n", yaml(layout));
+    if !variant.is_empty() {
+        keyboard.push_str(&format!("    variant: {}\n", yaml(variant)));
+    }
     let desktop_lines = match desktop {
         Desktop::Weston => String::new(),
         chosen => format!(
@@ -348,8 +364,8 @@ autoinstall:
     - umount /run/guesthouse-answers
 {desktop_lines}    - echo {finished} > /dev/ttyAMA0
 ",
-        host = hostname,
-        user = account,
+        host = yaml(hostname),
+        user = yaml(account),
         zone = yaml(time_zone),
         account_file = ACCOUNT_FILE,
         failed = FAILED,
@@ -367,7 +383,7 @@ autoinstall:
 
 /// The seed disc's second file: it names the instance.
 pub fn meta_data(machine: &str) -> String {
-    format!("instance-id: guesthouse-{}\nlocal-hostname: {}\n", machine, yaml(machine).trim_matches('\''))
+    format!("instance-id: guesthouse-{}\nlocal-hostname: {}\n", machine, yaml(machine))
 }
 
 #[cfg(test)]

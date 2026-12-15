@@ -8,6 +8,14 @@ use super::{STICK_LABEL, driver, marker};
 use crate::driver_update::clipboard_parts::Part;
 use crate::install::virtio_win;
 
+pub(crate) const SIGN_IN_FILE: &str = "guesthouse-logon.ps1";
+pub(crate) const SIGN_IN_SCRIPT: &str = concat!(
+    "#Requires -RunAsAdministrator\nparam([switch]$Keep, [string]$FinishSid)\n",
+    include_str!("../../../../../guest/windows/logon-secret.ps1"),
+    "\n",
+    include_str!("guesthouse-logon.ps1"),
+);
+
 /// The first logon's script, on the stick beside the driver's files. Windows takes at most 1024
 /// characters in a first logon command, and the script is longer: put in the command whole, it
 /// made Setup 26300 stop with "Windows could not complete the installation".
@@ -31,6 +39,8 @@ pub const STATUS_BYTES: usize = 4096;
 /// compiles, and the script that compiles it and has it start at every sign-in. Both go on the stick
 /// beside the first logon's script, which runs the install from there.
 pub const CLIPBOARD_SOURCE_FILE: &str = "guesthouse-clipboard.cs";
+pub const OSMOSE_LOGON_FILE: &str = "guesthouse-osmose-logon.ps1";
+pub const REMOVE_FILE: &str = "guesthouse-remove.ps1";
 pub const CLIPBOARD_INSTALL_FILE: &str = "guesthouse-clipboard-install.ps1";
 const CLIPBOARD_SOURCE: &str = concat!(
     include_str!("../../../../../guest/drivers/windows-pvg/clipboard/guesthouse-clipboard.cs"),
@@ -40,11 +50,16 @@ const CLIPBOARD_INSTALL: &str =
     include_str!("../../../../../guest/drivers/windows-pvg/clipboard/guesthouse-clipboard-install.ps1");
 
 /// The clipboard helper's files as they go on the stick: each one's name there and its text.
-pub fn clipboard_helper_files() -> [(&'static str, &'static str); 2] {
-    [(CLIPBOARD_SOURCE_FILE, CLIPBOARD_SOURCE), (CLIPBOARD_INSTALL_FILE, CLIPBOARD_INSTALL)]
+pub fn clipboard_helper_files() -> [(&'static str, &'static str); 4] {
+    [
+        (CLIPBOARD_SOURCE_FILE, CLIPBOARD_SOURCE),
+        (CLIPBOARD_INSTALL_FILE, CLIPBOARD_INSTALL),
+        (REMOVE_FILE, include_str!("guesthouse-remove.ps1")),
+        (OSMOSE_LOGON_FILE, include_str!("guesthouse-osmose-logon.ps1")),
+    ]
 }
 
-/// Everything the clipboard needs on the install stick: the helper's two files and the scripts of
+/// Everything the clipboard needs on the install stick: the helper's files and the scripts of
 /// the clipboard's two update entries, which the first logon runs so the Mac hears that both went
 /// in (`driver_update::clipboard_parts`).
 pub fn clipboard_files() -> Vec<(&'static str, String)> {
@@ -159,17 +174,24 @@ pub fn first_logon_script() -> String {
 }
 
 pub fn first_logon_script_with(access: crate::install::remote_access::RemoteAccess) -> String {
-    logon_script(access, false)
+    logon_script(access, false, false)
 }
 
-pub(crate) fn logon_script(access: crate::install::remote_access::RemoteAccess, express: bool) -> String {
+pub(crate) fn logon_script(
+    access: crate::install::remote_access::RemoteAccess,
+    express: bool,
+    keep: bool,
+) -> String {
     let sign_in = if express {
-        ""
+        String::new()
     } else {
-        "\
-# The answer file signs in by itself for its first 3 logons only; without the count it keeps doing so.
-Remove-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name AutoLogonCount -ErrorAction SilentlyContinue
-"
+        let option = if keep { " -Keep" } else { "" };
+        format!(
+            r#"& powershell -NoProfile -ExecutionPolicy Bypass -File ("{{0}}:\{SIGN_IN_FILE}" -f $d){option}
+if ($LASTEXITCODE -ne 0) {{ Say $d '{} 0xlogon'; exit 1 }}
+"#,
+            marker::DRIVER_FAILED
+        )
     };
     let remote = crate::install::remote_access::windows_script(access);
     let remote_block = if remote.is_empty() { String::new() } else { format!("\n{remote}") };

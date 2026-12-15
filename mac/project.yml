@@ -127,6 +127,9 @@ targets:
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Guesthouse shares the Mac microphone with this virtual machine when you turn on its microphone.
         INFOPLIST_KEY_NSCameraUsageDescription: Guesthouse shares the Mac camera with this virtual machine when you turn on its camera.
         INFOPLIST_KEY_CFBundleDisplayName: Guesthouse
+        INFOPLIST_KEY_NSDesktopFolderUsageDescription: Guesthouse needs access to Desktop to share it with the virtual machine you selected.
+        INFOPLIST_KEY_NSDocumentsFolderUsageDescription: Guesthouse needs access to Documents to share it with the virtual machine you selected.
+        INFOPLIST_KEY_NSDownloadsFolderUsageDescription: Guesthouse needs access to Downloads to share it with the virtual machine you selected.
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
         INFOPLIST_KEY_NSHumanReadableCopyright: Copyright (C) 2026 RUXN LLC and contributors. GPL-2.0-or-later.
         ENABLE_HARDENED_RUNTIME: YES
@@ -156,6 +159,9 @@ targets:
         # The identifier the app checks the agent by, which comes from this embedded Info.plist.
         GENERATE_INFOPLIST_FILE: YES
         CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        INFOPLIST_KEY_NSDesktopFolderUsageDescription: Guesthouse needs access to Desktop to share it with the virtual machine you selected.
+        INFOPLIST_KEY_NSDocumentsFolderUsageDescription: Guesthouse needs access to Documents to share it with the virtual machine you selected.
+        INFOPLIST_KEY_NSDownloadsFolderUsageDescription: Guesthouse needs access to Downloads to share it with the virtual machine you selected.
         SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
         ENABLE_HARDENED_RUNTIME: YES
         ENABLE_APP_SANDBOX: NO

@@ -143,15 +143,30 @@ pub struct ServiceVm {
 pub struct SharingVm {
     /// The clipboard and dragged files, Windows machines only.
     pub clipboard: Option<bool>,
+    #[cfg(target_os = "macos")]
+    pub clipboard_policy: guesthouse_clipboard_core::policy::Policy,
     pub drag_files: Option<bool>,
     /// The folder, or "None", and that the machine must be off to change it.
     pub folder: String,
     /// Where the guest finds it.
     pub folder_place: String,
+    #[cfg(target_os = "macos")]
+    pub drive: Option<EntryVm>,
+    #[cfg(target_os = "macos")]
+    pub mac_folders: Option<MacFoldersVm>,
+    #[cfg(target_os = "macos")]
+    pub quarantine: bool,
     pub has_folder: bool,
     pub read_only: bool,
     pub can_edit: bool,
     pub virtiofs: Option<VirtioFsVm>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MacFoldersVm {
+    pub enabled: bool,
+    pub folders: Vec<(String, ChoiceVm)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -219,8 +234,18 @@ pub enum NetworkAction {
     /// Remote Access's row `n` turned.
     ToggleService(usize),
     ToggleClipboard,
+    #[cfg(target_os = "macos")]
+    ClipboardMode(guesthouse_clipboard_core::policy::ToGuest),
+    #[cfg(target_os = "macos")]
+    ClipboardSwitch(guesthouse_clipboard_core::policy::Switch, bool),
     ToggleDragFiles,
     ChooseFolder,
+    #[cfg(target_os = "macos")]
+    ToggleMacFolders,
+    #[cfg(target_os = "macos")]
+    ToggleShareQuarantine,
+    #[cfg(target_os = "macos")]
+    MacFolderMode(usize, usize),
     ClearFolder,
     ToggleReadOnly,
     ToggleVirtioFs,
@@ -232,6 +257,8 @@ pub enum NetworkAction {
 /// The area's text fields, as `TextFieldId::Network`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NetworkField {
+    #[cfg(target_os = "macos")]
+    Drive,
     Dns,
     Bridge,
     Mac,
@@ -241,6 +268,8 @@ pub enum NetworkField {
 
 fn entry(area: &mut NetworkArea, field: NetworkField) -> Option<&mut String> {
     match field {
+        #[cfg(target_os = "macos")]
+        NetworkField::Drive => area.sharing.as_mut()?.drive.as_mut().map(|entry| &mut entry.value),
         NetworkField::Dns => area.network.as_mut()?.dns.as_mut().map(|entry| &mut entry.value),
         NetworkField::Bridge => area.network.as_mut()?.bridge.as_mut().map(|bridge| &mut bridge.name.value),
         NetworkField::Mac => area.advanced.as_mut().map(|advanced| &mut advanced.mac.value),

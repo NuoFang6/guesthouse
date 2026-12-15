@@ -19,7 +19,7 @@ using System.Runtime.InteropServices;
 public class TransferProbe : NativeWindow {
     [DllImport("user32.dll")] static extern bool AddClipboardFormatListener(IntPtr window);
     string log;
-    int step;
+    int step = -1;
     public TransferProbe(string path) {
         log = path;
         CreateHandle(new CreateParams { Parent = new IntPtr(-3) });
@@ -33,7 +33,12 @@ public class TransferProbe : NativeWindow {
         base.WndProc(ref m);
     }
     void Check() {
-        if (step == 0 && Clipboard.ContainsImage()) {
+        if (step == -1 && Clipboard.ContainsText()) {
+            if (Clipboard.GetText() != "Mac\r\nclipboard") throw new Exception("text or line endings");
+            step++;
+            File.AppendAllText(log, "Mac text OK\r\n");
+            Clipboard.SetText("Guest\r\nclipboard");
+        } else if (step == 0 && Clipboard.ContainsImage()) {
             using (Image img = Clipboard.GetImage()) {
                 if (img.Width != 31 || img.Height != 23) throw new Exception("PNG size");
                 using (var b = new Bitmap(img))

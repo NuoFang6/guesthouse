@@ -17,6 +17,8 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 #include "fsd-sandbox.h"
 #include "wire.h"
@@ -25,6 +27,8 @@
 #define MAX_DIRS 32
 #define MAX_HANDLES 1024
 #define MAX_ENTRIES 8192
+#define MAX_NAME_BYTES 255
+#define MAX_LISTING_BYTES (MAX_ENTRIES * FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET + MAX_NAME_BYTES))
 
 typedef struct Node {
     uint64_t id, refs, opens;
@@ -35,15 +39,10 @@ typedef struct Node {
 } Node;
 
 typedef struct {
-    ino_t ino;
-    uint8_t type, namelen;
-    char name[255]; /* Counted bytes, as in fuse_dirent. */
-} Entry;
-
-typedef struct {
     uint64_t fh, node;
     size_t count;
-    Entry *entries;
+    uint32_t *offsets; /* Byte position of each cookie, including EOF. */
+    uint8_t *data;     /* Complete, aligned fuse_dirent records. */
 } Listing;
 
 typedef struct {
@@ -52,7 +51,7 @@ typedef struct {
     int writer; /* -1 borrows the pinned node FD, kept alive by opens. */
 } Handle;
 
-static bool writable, project, noflush;
+static bool writable, project, noflush, quarantine;
 static char export_path[PATH_MAX];
 static Handle handles[MAX_HANDLES];
 static size_t first_handle;
@@ -107,6 +106,13 @@ static void forget(Node *n, uint64_t count)
     }
 }
 
+static void clear_listing(Listing *s)
+{
+    free(s->data);
+    free(s->offsets);
+    *s = (Listing){0};
+}
+
 static void reset_nodes(void)
 {
     for (size_t i = 0; i < MAX_HANDLES; i++) {
@@ -118,8 +124,7 @@ static void reset_nodes(void)
         }
     }
     for (size_t i = 0; i < MAX_DIRS; i++) {
-        free(dirs[i].entries);
-        dirs[i] = (Listing){0};
+        clear_listing(&dirs[i]);
     }
     for (size_t i = 1; i < MAX_NODES; i++) {
         if (nodes[i].id) {
@@ -209,11 +214,22 @@ static int lookup(Node *parent, const char *name, Node **result, struct stat *st
     return 0;
 }
 
+static int set_project_mode(int fd, unsigned mode)
+{
+    uint8_t owner_bits = (mode >> 6) & 7;
+    return fsetxattr(fd, GHFS_MODE, &owner_bits, sizeof(owner_bits), 0, 0);
+}
+
 static void fill_attributes(Node *n, const struct stat *st, struct fuse_attr *a)
 {
-    /* Project shares present the Mac owner's bits to the first Linux user.
-     * Keep the original synthetic permissions for ordinary shares. */
+    /* Existing Mac files keep presenting their owner bits until the guest
+     * chooses a mode. Guest chmod never changes the real Mac permissions. */
     unsigned mode = project ? st->st_mode & 0700 : n->dir ? 0777 : 0666;
+    uint8_t bits;
+    if (project && n != nodes && fgetxattr(n->fd, GHFS_MODE, &bits, 1, 0, 0) == 1 &&
+        bits <= 7 && (bits & 4) && (!n->dir || (bits & 1))) {
+        mode = (unsigned)bits << 6;
+    }
     if (!writable) {
         mode &= ~0222u;
     }
@@ -271,8 +287,9 @@ static int snapshot(Node *n, uint64_t *fh)
         }
         return -5;
     }
-    size_t count = 0, cap = 0;
-    Entry *items = NULL;
+    Listing s = {0};
+    size_t cap = 0, bytes = 0, used = 0;
+    _Static_assert(MAX_LISTING_BYTES <= UINT32_MAX, "snapshot offsets must fit");
     int error = 0;
     for (;;) {
         errno = 0;
@@ -284,41 +301,64 @@ static int snapshot(Node *n, uint64_t *fh)
         const char *name = d->d_name;
         struct stat st;
         bool dot = !strcmp(name, ".") || !strcmp(name, "..");
-        if (d->d_namlen > sizeof(items->name) || (!dot && !visible(name))) {
+        if (d->d_namlen > MAX_NAME_BYTES || (!dot && !visible(name))) {
             continue;
         }
         if (!dot && (fstatat(n->fd, name, &st, AT_SYMLINK_NOFOLLOW) || !allowed(&st))) {
             continue;
         }
-        if (count == MAX_ENTRIES) {
+        if (s.count == MAX_ENTRIES) {
             error = -75;
             break;
         }
-        if (count == cap) {
+        if (s.count == cap) {
             cap = cap ? cap * 2 : 32;
-            Entry *grown = realloc(items, cap * sizeof(*items));
+            uint32_t *grown = realloc(s.offsets, (cap + 1) * sizeof(*grown));
             if (!grown) {
                 error = -12;
                 break;
             }
-            items = grown;
+            s.offsets = grown;
+            s.offsets[0] = 0;
         }
-        Entry *item = &items[count++];
-        item->ino = dot ? (!strcmp(name, ".") ? n->ino : 0) : st.st_ino;
-        item->type = dot || S_ISDIR(st.st_mode) ? DT_DIR : DT_REG;
-        item->namelen = d->d_namlen;
-        memcpy(item->name, name, item->namelen);
+        size_t size = FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET + d->d_namlen);
+        if (used + size > bytes) {
+            bytes = bytes ? bytes * 2 : 1024;
+            if (bytes < used + size) {
+                bytes = used + size;
+            }
+            if (bytes > MAX_LISTING_BYTES) {
+                bytes = MAX_LISTING_BYTES;
+            }
+            uint8_t *grown = realloc(s.data, bytes);
+            if (!grown) {
+                error = -12;
+                break;
+            }
+            s.data = grown;
+        }
+        struct fuse_dirent *entry = (void *)(s.data + used);
+        memset(entry, 0, size);
+        entry->ino = dot ? (!strcmp(name, ".") ? n->ino : 0) : st.st_ino;
+        entry->off = ++s.count;
+        entry->type = dot || S_ISDIR(st.st_mode) ? DT_DIR : DT_REG;
+        entry->namelen = d->d_namlen;
+        memcpy(entry->name, name, d->d_namlen);
+        used += size;
+        s.offsets[s.count] = used;
     }
     closedir(dir);
     if (!error && !inside(n)) {
         error = -2;
     }
     if (error) {
-        free(items);
+        clear_listing(&s);
         return error;
     }
-    *fh = next_handle(i);
-    dirs[i] = (Listing){ .fh = *fh, .node = n->id, .entries = items, .count = count };
+    s.fh = next_handle(i);
+    *fh = s.fh;
+    s.node = n->id;
+    dirs[i] = s;
     return 0;
 }
 
@@ -328,24 +368,17 @@ static int list_dir(Node *n, const struct fuse_read_in *in)
     if (!s || in->offset > s->count) {
         return -22;
     }
-    size_t pos = 0;
-    for (size_t i = in->offset; i < s->count; i++) {
-        Entry *item = &s->entries[i];
-        size_t len = item->namelen;
-        size_t size = FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET + len);
-        if (pos + size > in->size) {
-            break;
-        }
-        struct fuse_dirent *d = (void *)(reply.data + pos);
-        memset(d, 0, size);
-        d->ino = item->ino;
-        d->off = i + 1;
-        d->namelen = len;
-        d->type = item->type;
-        memcpy(d->name, item->name, len);
-        pos += size;
+    if (in->offset == s->count) {
+        return 0;
     }
-    return pos;
+    uint32_t start = s->offsets[in->offset];
+    size_t end = in->offset;
+    while (end < s->count && s->offsets[end + 1] - start <= in->size) {
+        end++;
+    }
+    size_t size = s->offsets[end] - start;
+    memcpy(reply.data, s->data + start, size);
+    return size;
 }
 
 /* Translate Darwin errors to Linux wire values. */
@@ -412,6 +445,16 @@ static int open_reader(Node *n)
     return n->fd;
 }
 
+static int mark_guest_file(int fd)
+{
+    if (!quarantine) {
+        return 0;
+    }
+    char mark[64];
+    int len = snprintf(mark, sizeof(mark), "0083;%08llx;Guesthouse;", (unsigned long long)time(NULL));
+    return fsetxattr(fd, GHFS_QUARANTINE, mark, len, 0, 0);
+}
+
 /* Never truncate on open(2). Reopen the current path without symlinks,
  * then match the pinned inode before modifying any data. */
 static int open_writer(Node *n)
@@ -424,7 +467,7 @@ static int open_writer(Node *n)
     if (fd < 0) {
         return file_error();
     }
-    if (!same_file(n, fd)) {
+    if (!same_file(n, fd) || mark_guest_file(fd)) {
         close(fd);
         return -13;
     }
@@ -634,8 +677,7 @@ static int request(const struct fuse_in_header *h, const void *arg,
             if (!s) {
                 return -9;
             }
-            free(s->entries);
-            *s = (Listing){0};
+            clear_listing(s);
         } else {
             Handle *f = handle(node, in->fh);
             if (!f) {
@@ -876,8 +918,11 @@ int main(int argc, char **argv)
         return 1;
     }
     umask(0077);
-    project = !strcmp(argv[1], "--sandbox-project") || !strcmp(argv[1], "--sandbox-project-rw");
-    writable = !strcmp(argv[1], "--sandbox-rw") || !strcmp(argv[1], "--sandbox-project-rw");
+    quarantine = !strcmp(argv[1], "--sandbox-quarantine-rw") ||
+                 !strcmp(argv[1], "--sandbox-project-quarantine-rw");
+    project = !strcmp(argv[1], "--sandbox-project") || !strcmp(argv[1], "--sandbox-project-rw") ||
+              !strcmp(argv[1], "--sandbox-project-quarantine-rw");
+    writable = quarantine || !strcmp(argv[1], "--sandbox-rw") || !strcmp(argv[1], "--sandbox-project-rw");
     if (!project && !writable && strcmp(argv[1], "--sandbox")) {
         return 1;
     }
@@ -898,7 +943,7 @@ int main(int argc, char **argv)
     if (devnull < 0) {
         return 1;
     }
-    if (!sandbox_export(fd, writable, project, export_path)) {
+    if (!sandbox_export(fd, writable, project, quarantine, export_path)) {
         fprintf(stderr, "guesthouse-fsd: cannot sandbox the shared folder\n");
         return 1;
     }

@@ -39,6 +39,7 @@ pub enum AppMsg {
     QuitAfterFired,
     /// Work run off the loop thread finished, or the window was asked to close meanwhile.
     Work(crate::actions::work::Msg),
+    WindowsProgress(guesthouse_core::install::windows::get::Progress),
     JobFinished {
         label: String,
         machine: Option<String>,

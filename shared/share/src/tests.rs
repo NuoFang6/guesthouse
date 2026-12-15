@@ -87,8 +87,12 @@ fn dav(root: &Path, requests: &[Vec<u8>]) -> Vec<(u16, Vec<u8>)> {
 }
 
 fn dav_as(root: &Path, access: Access, requests: &[Vec<u8>]) -> Vec<(u16, Vec<u8>)> {
+    serve(&Share::new(root, KEY, access).unwrap(), requests)
+}
+
+fn serve(share: &Share, requests: &[Vec<u8>]) -> Vec<(u16, Vec<u8>)> {
     let mut output = Vec::new();
-    Share::new(root, KEY, access).unwrap().serve(Cursor::new(requests.concat()), &mut output).unwrap();
+    share.serve(Cursor::new(requests.concat()), &mut output).unwrap();
     let mut replies = Vec::new();
     let mut data = &output[..];
     while !data.is_empty() {
@@ -268,6 +272,40 @@ fn a_refused_put_does_not_leave_its_body_to_be_read_as_a_request() {
 }
 
 #[test]
+fn copy_depth_selects_the_folder_or_its_whole_tree() {
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    scratch.write("shared/sub/nested/file", "data");
+    let copy =
+        |source, target, depth| request("COPY", source, &[("Destination", target), ("Depth", depth)], b"");
+    let requests = [
+        copy("/sub", "http://x/empty", "0"),
+        copy("/sub", "http://x/full", "infinity"),
+        copy("/hello.txt", "http://x/file", "0"),
+        copy("/sub", "http://x/one", "1"),
+        copy("/sub", "http://x/full", "0"),
+    ];
+    let statuses = codes(&root, &requests);
+    assert_eq!(sorted_names(&root.join("empty")), Vec::<String>::new());
+    assert_eq!(statuses, [201, 201, 201, 400, 409]);
+    assert_eq!(fs::read(root.join("full/nested/file")).unwrap(), b"data");
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"hi");
+    assert!(!root.join("one").exists());
+}
+
+#[test]
+fn move_and_copy_need_a_destination() {
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    for method in ["MOVE", "COPY"] {
+        let missing = request(method, "/hello.txt", &[], b"");
+        let empty = request(method, "/hello.txt", &[("Destination", "")], b"");
+        assert_eq!(codes(&root, &[missing, empty]), [400, 400], "{method}");
+    }
+    assert_eq!(fs::read(root.join("hello.txt")).unwrap(), b"hi");
+}
+
+#[test]
 fn a_folder_cannot_be_copied_into_itself() {
     let scratch = Scratch::new();
     let root = shared(&scratch);
@@ -394,69 +432,6 @@ fn a_folder_cannot_be_copied_into_itself_through_a_link() {
 }
 
 #[test]
-fn a_quiet_connection_ends() {
-    let scratch = Scratch::new();
-    let root = shared(&scratch);
-    let (ours, guest) = std::os::unix::net::UnixStream::pair().unwrap();
-    limit_quiet(&ours, std::time::Duration::from_millis(200)).unwrap();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let ended =
-            Share::new(&root, KEY, Access::ReadWrite).unwrap().serve(io::BufReader::new(&ours), &ours);
-        sender.send(ended.is_ok())
-    });
-    let ended = receiver.recv_timeout(std::time::Duration::from_secs(5));
-    assert_eq!(ended, Ok(true), "a connection that says nothing must end by itself");
-    drop(guest);
-}
-
-#[test]
-fn shared_socket_releases_an_idle_worker_after_the_last_response() {
-    use std::io::Write;
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
-
-    let scratch = Scratch::new();
-    let share = Share::new(&shared(&scratch), KEY, Access::ReadOnly).unwrap();
-    let (ours, mut guest) = UnixStream::pair().unwrap();
-    guest.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-    let worker = std::thread::spawn(move || share.serve_socket(&ours));
-    guest.write_all(b"GET /k3y/hello.txt HTTP/1.1\r\n\r\n").unwrap();
-    let response = io::read_to_string(guest).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200 OK"));
-    assert!(response.ends_with("hi"));
-    worker.join().unwrap().unwrap();
-}
-
-#[test]
-fn idle_connections_end_but_an_upload_can_pause_and_pipeline_another_request() {
-    use std::io::{BufReader, Write};
-    use std::os::fd::AsFd;
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
-
-    let scratch = Scratch::new();
-    let root = shared(&scratch);
-    let (ours, mut guest) = UnixStream::pair().unwrap();
-    guest.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-    let share = Share::new(&root, KEY, Access::ReadWrite).unwrap();
-    let worker = std::thread::spawn(move || {
-        share.serve_inner(BufReader::new(&ours), &ours, Some((ours.as_fd(), Duration::from_millis(150))))
-    });
-    write!(guest, "PUT /k3y/slow HTTP/1.1\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n").unwrap();
-    let mut reader = BufReader::new(&guest);
-    let line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 128).unwrap().unwrap();
-    assert_eq!(line, "HTTP/1.1 100 Continue\r");
-    std::thread::sleep(Duration::from_millis(350));
-    write!(&guest, "dataGET /k3y/slow HTTP/1.1\r\n\r\n").unwrap();
-    let response = io::read_to_string(reader).unwrap();
-    assert!(response.contains("HTTP/1.1 201 Created"));
-    assert!(response.contains("HTTP/1.1 200 OK"));
-    assert!(response.ends_with("data"));
-    worker.join().unwrap().unwrap();
-}
-
-#[test]
 fn nothing_is_served_without_the_key() {
     let scratch = Scratch::new();
     let root = shared(&scratch);
@@ -558,6 +533,29 @@ fn a_patch_that_cannot_be_applied_is_still_acknowledged() {
 }
 
 #[test]
+fn directory_listing_limits_count_entries_and_the_complete_encoded_xml() {
+    use crate::listing::Listing;
+    let scratch = Scratch::new();
+    scratch.write("folder/one", "1");
+    scratch.write("folder/two", "2");
+    let folder = inside::Folder::new(scratch.root()).unwrap();
+    let files = &folder.files;
+    let path = Path::new("folder");
+    assert_eq!(files.children(path, 2).unwrap().len(), 2);
+    assert!(matches!(files.children(path, 1), Err(e) if e.kind() == io::ErrorKind::FileTooLarge));
+
+    let info = files.info(path).unwrap();
+    let href = b"/folder & more";
+    let mut listing = Listing::new();
+    listing.entry(info, href, 1024).unwrap();
+    let xml = listing.finish();
+    let mut exact = Listing::new();
+    assert_eq!(exact.entry(info, href, xml.len() - 1).unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+    exact.entry(info, href, xml.len()).unwrap();
+    assert_eq!(exact.finish(), xml);
+}
+
+#[test]
 fn listings_return_finite_depth_and_round_trip_quoted_names() {
     let scratch = Scratch::new();
     let root = shared(&scratch);
@@ -621,6 +619,41 @@ fn ranges_and_head_use_the_size_from_the_open_file() {
 }
 
 #[test]
+fn a_large_range_keeps_the_open_version_across_a_host_rename() {
+    use guesthouse_basics::capped_line::read_capped_line;
+    use std::io::{BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    let original: Vec<u8> = (0..=255).cycle().take((1 << 20) + 37).collect();
+    fs::write(root.join("download"), &original).unwrap();
+    fs::write(root.join("saved"), b"new").unwrap();
+    let share = Share::new(&root, KEY, Access::ReadOnly).unwrap();
+    let (ours, mut guest) = UnixStream::pair().unwrap();
+    guest.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let worker = std::thread::spawn(move || share.serve_socket(&ours));
+    guest.write_all(&request("GET", "/download", &[("Range", "bytes=7-")], b"")).unwrap();
+    let mut reader = BufReader::new(&guest);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        headers.push_str(&read_capped_line(&mut reader, 1024).unwrap().unwrap());
+        headers.push('\n');
+    }
+    assert!(headers.starts_with("HTTP/1.1 206 "));
+    assert!(headers.contains(&format!("Content-Length: {}\r\n", original.len() - 7)));
+    fs::rename(root.join("saved"), root.join("download")).unwrap();
+    (&guest).write_all(&request("GET", "/download", &[("Connection", "close")], b"")).unwrap();
+    let mut body = vec![0; original.len() - 7];
+    reader.read_exact(&mut body).unwrap();
+    assert_eq!(body.as_slice(), &original[7..]);
+    let next = io::read_to_string(reader).unwrap();
+    assert!(next.starts_with("HTTP/1.1 200 OK") && next.ends_with("\r\n\r\nnew"));
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
 fn request_framing_keeps_the_next_request_separate() {
     let scratch = Scratch::new();
     let root = shared(&scratch);
@@ -661,3 +694,150 @@ fn a_key_must_be_given() {
     assert_eq!(Access::from_word(Access::ReadWrite.word()), Some(Access::ReadWrite));
     assert_eq!(Access::from_word(""), None);
 }
+
+#[test]
+fn names_only_a_mac_gives_a_meaning_lead_nowhere() {
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    // A file's other fork and its attributes are reached through names under the file on a Mac.
+    let fork = Command::new("xattr")
+        .args(["-w", "com.apple.ResourceFork", "fork"])
+        .arg(root.join("hello.txt"))
+        .status()
+        .is_ok_and(|status| status.success());
+    for path in [
+        "/hello.txt/..namedfork/rsrc",
+        "/hello.txt/..namedfork/data",
+        "/hello.txt/rsrc",
+        "/hello.txt/",
+        "/hello.txt/.",
+        "/hello.txt%00.png",
+        "/%00",
+        "/sub%2f..%2f..%2fsecret.txt",
+        "/%252e%252e/secret.txt",
+        "/%2e%2e%5csecret.txt",
+        "/sub/%2e%2e/%2e%2e/secret.txt",
+        "/.%2e/secret.txt",
+        "/leak%2fsecret.txt",
+    ] {
+        let replies = dav(&root, &[get(path), request("PUT", path, &[], b"changed")]);
+        let codes: Vec<u16> = replies.iter().map(|reply| reply.0).collect();
+        if path == "/hello.txt/" || path == "/hello.txt/." {
+            // The same file, as a trailing slash names nothing more.
+            assert_eq!(codes, [200, 204], "{path}");
+            fs::write(root.join("hello.txt"), "hi").unwrap();
+            continue;
+        }
+        assert!(matches!(codes[..], [404, 403 | 404 | 409]), "{path} answered {codes:?}");
+    }
+    assert_eq!(fs::read_to_string(scratch.path("secret.txt")).unwrap(), "secret");
+    assert_eq!(fs::read_to_string(root.join("hello.txt")).unwrap(), "hi");
+    if fork {
+        let kept = Command::new("xattr")
+            .args(["-p", "com.apple.ResourceFork"])
+            .arg(root.join("hello.txt"))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&kept.stdout).trim(), "fork");
+    }
+    assert_eq!(sorted_names(&root), ["hello.txt", "inside.txt", "leak", "leak.txt", "sub"]);
+}
+
+#[test]
+fn a_deleted_or_overwritten_tree_leaves_what_its_links_point_at() {
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    scratch.write("outside/kept.txt", "kept");
+    scratch.write("shared/tree/file.txt", "new");
+    scratch.write("shared/old/deep/file.txt", "old");
+    symlink(scratch.path("outside"), root.join("old/out")).unwrap();
+    symlink(scratch.path("secret.txt"), root.join("old/file.txt")).unwrap();
+    // A copy onto a tree that holds a link where a file would go: the link is not written through.
+    let copy = request("COPY", "/tree", &[("Destination", "http://x/old")], b"");
+    assert_eq!(codes(&root, &[copy]), [409]);
+    assert_eq!(fs::read_to_string(scratch.path("secret.txt")).unwrap(), "secret");
+    assert_eq!(codes(&root, &[request("DELETE", "/old", &[], b"")]), [204]);
+    assert!(!root.join("old").exists());
+    assert_eq!(fs::read_to_string(scratch.path("outside/kept.txt")).unwrap(), "kept");
+    assert_eq!(fs::read_to_string(scratch.path("secret.txt")).unwrap(), "secret");
+}
+
+#[test]
+fn methods_this_server_does_not_know_change_nothing() {
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    for method in ["POST", "PATCH", "TRACE", "CONNECT", "put", "Delete", "MKCALENDAR", "BMOVE"] {
+        for access in [Access::ReadWrite, Access::ReadOnly] {
+            let sent = request(method, "/hello.txt", &[("Destination", "http://x/gone.txt")], b"");
+            assert_eq!(dav_as(&root, access, &[sent]), [(501, Vec::new())], "{method}");
+        }
+    }
+    assert_eq!(sorted_names(&root), ["hello.txt", "inside.txt", "leak", "leak.txt", "sub"]);
+    assert_eq!(fs::read_to_string(root.join("hello.txt")).unwrap(), "hi");
+}
+
+#[test]
+fn a_body_with_no_stated_length_is_refused_and_the_connection_ends() {
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    let chunked = request(
+        "PUT",
+        "/hello.txt",
+        &[("Transfer-Encoding", "chunked"), ("Content-Length", "0")],
+        b"7\r\nchanged\r\n0\r\n\r\n",
+    );
+    let smuggled = request("DELETE", "/hello.txt", &[], b"");
+    for first in [
+        chunked,
+        request("PUT", "/hello.txt", &[("Content-Length", "-1")], b""),
+        request("PUT", "/hello.txt", &[("Content-Length", "1, 1")], b"x"),
+        request("PUT", "/hello.txt", &[("Content-Length", "0x10")], b"x"),
+        request("PUT", "/hello.txt", &[("Content-Length", "99999999999999999999")], b"x"),
+        request("PUT", "/hello.txt", &[("Content-Length", "1"), ("content-length", "1")], b"x"),
+    ] {
+        assert_eq!(codes(&root, &[first, smuggled.clone()]), [400]);
+        assert_eq!(fs::read_to_string(root.join("hello.txt")).unwrap(), "hi");
+    }
+    // A request line past the limit ends the connection with no answer at all.
+    let long = get(&format!("/{}", "a".repeat(70_000)));
+    let mut output = Vec::new();
+    let share = Share::new(&root, KEY, Access::ReadWrite).unwrap();
+    assert!(share.serve(Cursor::new([long, smuggled].concat()), &mut output).is_err());
+    assert!(output.is_empty() && root.join("hello.txt").exists());
+}
+
+#[test]
+fn a_patch_of_nothing_but_elements_is_not_held_as_a_tree() {
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    let before = fs::metadata(root.join("hello.txt")).unwrap().modified().unwrap();
+    // As deep and as wide as the size limit allows, with a real property at the end of each.
+    let set = "<D:set><D:prop><Z:Win32LastModifiedTime>Sun, 06 Nov 1994 08:49:37 GMT\
+               </Z:Win32LastModifiedTime></D:prop></D:set>";
+    let open = "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:Z=\"urn:schemas-microsoft-com:\">";
+    let deep = format!("{open}{}{}{set}</D:propertyupdate>", "<a>".repeat(35_000), "</a>".repeat(35_000));
+    let wide = format!("{open}{}{set}</D:propertyupdate>", "<a/>".repeat(60_000));
+    for body in [deep, wide] {
+        assert!(body.len() < 256 << 10);
+        let replies = dav(&root, &[request("PROPPATCH", "/hello.txt", &[], body.as_bytes())]);
+        assert_eq!(replies[0].0, 207);
+        assert!(!String::from_utf8_lossy(&replies[0].1).contains("Win32LastModifiedTime"));
+    }
+    assert_eq!(fs::metadata(root.join("hello.txt")).unwrap().modified().unwrap(), before);
+}
+
+#[test]
+fn a_lock_makes_no_file_through_a_link_that_leads_out() {
+    let scratch = Scratch::new();
+    let root = shared(&scratch);
+    symlink(scratch.path("not-yet"), root.join("dangling")).unwrap();
+    let lock = |path| request("LOCK", path, &[], b"");
+    let requests = [lock("/leak.txt"), lock("/leak/made.txt"), lock("/dangling"), lock("/../made.txt")];
+    assert_eq!(codes(&root, &requests), [403; 4]);
+    assert!(!scratch.path("not-yet").exists() && !scratch.path("made.txt").exists());
+    assert_eq!(fs::read_to_string(scratch.path("secret.txt")).unwrap(), "secret");
+    assert_eq!(sorted_names(scratch.root()), ["secret.txt", "shared"]);
+}
+
+include!("tests/connections.rs");
+include!("tests/mounts.rs");

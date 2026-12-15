@@ -2,12 +2,8 @@
 //! Windows 11 for ARM: where the installer comes from, the answers its setup is given, and what
 //! the first logon runs.
 //!
-//! **The installer is chosen by the person.** Microsoft's download page for Windows 11 on ARM makes
-//! its links in a browser session, for a day, behind a check that a person is there. The other
-//! hosts (`docs/windows-host.md` of the public repo, the Linux app) take a Windows ISO the person
-//! has, and so does this: Guesthouse opens Microsoft's own page and the person saves the file
-//! (`INSTALLER_PAGE`). Automating the page would mean answering its check as a browser, which is
-//! not done.
+//! The person uses Microsoft's own form in their browser. Guesthouse can take the resulting
+//! temporary link or check an ISO already on the Mac. It never submits that form.
 
 use super::driver;
 use guesthouse_account_core::common::{MOST_WINDOWS_NAME_CHARS, WINDOWS_RESERVED};
@@ -16,16 +12,31 @@ use guesthouse_answers_core::linux_host::zones;
 use guesthouse_answers_core::windows_host::escape;
 use std::path::{Path, PathBuf};
 
+/// Both the app and its agent have the signed app's Resources folder as a sibling.
+pub fn osmose_helper() -> Option<PathBuf> {
+    osmose_in(&std::env::current_exe().ok()?)
+}
+
+fn osmose_in(executable: &Path) -> Option<PathBuf> {
+    let contents = executable.parent()?.parent()?;
+    if contents.file_name()? != "Contents" {
+        return None;
+    }
+    let file = contents.join("Resources/GuesthouseOsmose.exe");
+    std::fs::symlink_metadata(&file).ok()?.is_file().then_some(file)
+}
+
+pub mod get;
 mod media;
 mod scripts;
 pub use guesthouse_answers_core::linux_host::editions::WINDOWS_EDITION as EDITION;
 pub use media::{Installer, inspect_installer};
 pub use scripts::{
-    CLIPBOARD_INSTALL_FILE, CLIPBOARD_SOURCE_FILE, FIRST_LOGON_FILE, FIRST_START_FILE, STATUS_BYTES,
-    STATUS_FILE, clipboard_files, clipboard_helper_files, first_logon_script, first_logon_script_with,
-    first_start_script,
+    CLIPBOARD_INSTALL_FILE, CLIPBOARD_SOURCE_FILE, FIRST_LOGON_FILE, FIRST_START_FILE, OSMOSE_LOGON_FILE,
+    REMOVE_FILE, STATUS_BYTES, STATUS_FILE, clipboard_files, clipboard_helper_files, first_logon_script,
+    first_logon_script_with, first_start_script,
 };
-pub(crate) use scripts::{logon_script, say_helper};
+pub(crate) use scripts::{SIGN_IN_FILE, SIGN_IN_SCRIPT, logon_script, say_helper};
 
 /// Microsoft's own page for the ARM installer, which the app opens for the person.
 pub const INSTALLER_PAGE: &str = "https://www.microsoft.com/software-download/windows11arm64";
@@ -259,7 +270,7 @@ fn answer_file(answers: &Answers, express: bool) -> String {
       </UserAccounts>
       <AutoLogon>
         <Enabled>true</Enabled>
-        <LogonCount>3</LogonCount>
+        <LogonCount>2</LogonCount>
         <Username>{account}</Username>
         <Password><Value>{password}</Value><PlainText>true</PlainText></Password>
       </AutoLogon>

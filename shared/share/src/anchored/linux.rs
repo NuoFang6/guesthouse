@@ -28,17 +28,22 @@ fn walk<T>(mut attempt: impl FnMut() -> rustix::io::Result<T>) -> rustix::io::Re
 impl Root {
     pub fn new(folder: &Path) -> io::Result<Self> {
         let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        Ok(Self { handle: openat(CWD, folder, flags, Mode::empty())? })
+        Ok(Self {
+            handle: openat(CWD, folder, flags | OFlags::NOFOLLOW, Mode::empty())?,
+            strict: false,
+            quarantine: false,
+        })
     }
 
     pub(super) fn open(&self, path: &Path, flags: OFlags, mode: Mode) -> io::Result<OwnedFd> {
-        Ok(walk(|| openat2(&self.handle, named(path), flags | OFlags::CLOEXEC, mode, IN_ROOT))?)
+        let resolve = if self.strict { IN_ROOT | ResolveFlags::NO_SYMLINKS } else { IN_ROOT };
+        Ok(walk(|| openat2(&self.handle, named(path), flags | OFlags::CLOEXEC, mode, resolve))?)
     }
 
     /// What's at this path, following links. `None` if there's nothing.
     pub fn info(&self, path: &Path) -> Option<Info> {
         let found = fstat(self.open(path, OFlags::PATH, Mode::empty()).ok()?).ok()?;
-        Some(info_from_stat(found))
+        (!self.strict || super::visible(&found)).then(|| info_from_stat(found))
     }
 
     /// Whether `folder` is `at` or one of the folders above it, up to the root.

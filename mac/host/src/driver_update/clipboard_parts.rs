@@ -34,7 +34,7 @@ use super::windows_task::ONE_TIME_COMMAND;
 use crate::install::fetch::Transport;
 use crate::install::plan::Guest;
 use crate::install::virtio_win::VirtioDriver;
-use crate::install::windows::clipboard_helper_files;
+use crate::install::windows::{clipboard_helper_files, osmose_helper};
 use crate::store::MACHINE_FILE;
 use guesthouse_update_check::is_version;
 use serde::{Deserialize, Serialize};
@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The words after an entry's result line. `restart` is never one: the task restarts Windows for it.
+/// The words after an entry's result line.
 const OK: &str = "ok";
 const LATER: &str = "later";
 const READY: &str = "ready";
@@ -97,6 +97,8 @@ pub enum Said {
     SerialLater {
         version: String,
     },
+    /// The legacy port policy was removed. Windows must recreate its devices.
+    RestartPorts,
     /// The helper is in; `sign_in` when whoever is signed in must sign in again for it to start.
     HelperIn {
         sign_in: bool,
@@ -110,7 +112,7 @@ pub enum Said {
 impl Said {
     /// Whether the start-time task counts it as done, and so whether a request can end on it.
     pub fn is_final(&self) -> bool {
-        !matches!(self, Said::SerialLater { .. })
+        !matches!(self, Said::SerialLater { .. } | Said::RestartPorts)
     }
 }
 
@@ -147,8 +149,13 @@ pub fn parse(text: &str) -> Heard {
             heard.serial = Some(said);
         } else if let Some(rest) = line.strip_prefix(&helper) {
             let said = match rest.split(' ').collect::<Vec<_>>().as_slice() {
+                ["restart", "ports"] => Said::RestartPorts,
                 [OK, READY] => Said::HelperIn { sign_in: false, version: 1 },
                 [OK, SIGN_IN] => Said::HelperIn { sign_in: true, version: 1 },
+                [OK, "ready-v3"] => Said::HelperIn { sign_in: false, version: 3 },
+                [OK, "sign-in-v3"] => Said::HelperIn { sign_in: true, version: 3 },
+                [OK, "ready-v4"] => Said::HelperIn { sign_in: false, version: 4 },
+                [OK, "sign-in-v4"] => Said::HelperIn { sign_in: true, version: 4 },
                 [OK, "ready-v2"] => Said::HelperIn { sign_in: false, version: 2 },
                 [OK, "sign-in-v2"] => Said::HelperIn { sign_in: true, version: 2 },
                 ["failed", code] if is_code(code) => Said::Failed { code: (*code).into() },
@@ -258,9 +265,18 @@ pub fn wanted(machine: &Path, guest: Option<Guest>) -> Vec<Part> {
         return Vec::new();
     }
     let record = record(machine);
+    // v3 is the tools update without the optional executable (development builds).
+    // Only v4 confirms the sign-in task and the managed copy of Osmose.
+    let required = if osmose_helper().is_some() { 4 } else { 3 };
+    let old_agent = crate::guest_channel::reported_helper(machine)
+        .is_some_and(|version| version < crate::guest_channel::WINDOWS_HELPER_VERSION);
     Part::ALL
         .into_iter()
-        .filter(|part| !record.has(*part) || (*part == Part::ClipboardHelper && record.helper_version < 2))
+        .filter(|part| {
+            !record.has(*part)
+                || (*part == Part::ClipboardHelper
+                    && (record.helper_version < required || old_agent || record.helper_failed.is_some()))
+        })
         .collect()
 }
 
@@ -338,6 +354,12 @@ pub fn stick_files(ready: &Ready, staging: &Path) -> Result<Vec<PathBuf>, String
         match part {
             Part::VirtioSerial => files.extend(ready.serial_files.iter().cloned()),
             Part::ClipboardHelper => {
+                use crate::guest_channel::scripts::{
+                    WIN_AGENT_FILE, WIN_AGENT_SCRIPT, WIN_INSTALL_FILE, WIN_INSTALL_SCRIPT,
+                };
+                written.push((WIN_AGENT_FILE, WIN_AGENT_SCRIPT.to_owned()));
+                written.push((WIN_INSTALL_FILE, WIN_INSTALL_SCRIPT.to_owned()));
+                files.extend(osmose_helper());
                 written.extend(clipboard_helper_files().map(|(name, text)| (name, text.to_owned())))
             }
         }
@@ -396,8 +418,8 @@ pub fn status(
         said.push(words::SIGN_IN_AGAIN.into());
     }
     if said.is_empty() && !wanted.is_empty() {
-        said.push(if record.helper && record.helper_version < 2 {
-            "Install Clipboard Support to update the Windows helper for images, formatted text and files."
+        said.push(if record.helper && wanted.contains(&Part::ClipboardHelper) {
+            "Install Clipboard Support to update the Windows session helpers, including Osmose when bundled."
                 .into()
         } else {
             words::MISSING.into()

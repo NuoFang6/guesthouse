@@ -185,6 +185,27 @@ fn prefs_sync_writes_exact_screen_prefs_keys() {
 }
 
 #[test]
+fn clipboard_choices_persist_for_the_selected_machine() {
+    use guesthouse_core::clipboard::{Policy, Switch, ToGuest};
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    let policy =
+        |app: &App| app.build_model().machines[0].areas.network.sharing.as_ref().unwrap().clipboard_policy;
+    assert_eq!(policy(&app), Policy::default());
+    assert_eq!(policy(&app).clipboard_to_guest, ToGuest::Automatic);
+    for switch in Switch::ALL {
+        let on = !switch.on(policy(&app));
+        app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ClipboardSwitch(switch, on))));
+        assert_eq!(switch.on(policy(&app)), on);
+    }
+    for mode in [ToGuest::Automatic, ToGuest::Off, ToGuest::Command] {
+        app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ClipboardMode(mode))));
+        assert_eq!(policy(&app).clipboard_to_guest, mode);
+    }
+}
+
+#[test]
 fn display_network_sharing_devices_and_storage_actions_update_model() {
     let tmp = tempfile::tempdir().unwrap();
     write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
@@ -555,6 +576,42 @@ fn updates_accent_custom_colors_and_backdrop_in_model_and_prefs() {
 }
 
 #[test]
+fn windows_tools_offer_is_independent_of_the_graphics_package_and_requires_a_stopped_vm() {
+    use crate::app::drivers::CachedDriverInfo;
+    use guesthouse_ui::areas::display::{DisplayAction, DisplayRow};
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win", "Windows", "windows");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.agent_connected = true;
+    for (state, pending, command) in
+        [("stopped", false, None), ("running", false, None), ("running", true, Some("once"))]
+    {
+        app.machines[0].state = state.into();
+        app.driver_cache.insert("win".into(), CachedDriverInfo::from_status(&serde_json::json!({
+            "offers": [], "clipboard": {"offer": {"enabled": true}, "pending": pending, "command": command}
+        })));
+        let model = app.build_model();
+        let tools = model.machines[0]
+            .areas
+            .display
+            .display_rows
+            .iter()
+            .find_map(|r| match r {
+                DisplayRow::Note(note) if note.id == "mac_windows_tools" => Some(note),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(tools.block.as_deref(), command);
+        if pending {
+            assert!(tools.buttons.is_empty());
+        } else {
+            assert_eq!(tools.buttons[0].action, DisplayAction::UpdateWindowsTools);
+            assert_eq!(tools.buttons[0].enabled, state == "stopped");
+        }
+    }
+}
+
+#[test]
 fn driver_update_button_uses_the_package_offer_and_requires_a_stopped_vm() {
     use crate::app::drivers::CachedDriverInfo;
     use guesthouse_core::install::{
@@ -665,6 +722,9 @@ fn virtiofs_project_files_and_writes_toggle_independently_while_stopped_and_rese
     .unwrap();
     let mut app = make_test_app(support.path(), Arc::new(MockShell::default()));
     let enabled = |app: &App| virtiofs_toggle_enabled(app, app.current().unwrap());
+    assert!(!app.current().unwrap().machine.share_quarantine);
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleShareQuarantine)));
+    assert!(app.current().unwrap().machine.share_quarantine);
     use std::os::unix::fs::PermissionsExt;
     let qemu = support.path().join("qemu-system-aarch64");
     let helper = support.path().join("guesthouse-fsd");
@@ -705,6 +765,7 @@ fn virtiofs_project_files_and_writes_toggle_independently_while_stopped_and_rese
         vec![other.path().to_owned()],
     );
     assert_eq!(app.current().unwrap().machine.shared_folder.as_deref(), other.path().to_str());
+    assert!(!app.current().unwrap().machine.share_quarantine);
     assert_eq!(project(&app), Some((false, true)));
     assert!(app.current().unwrap().machine.shared_folder_read_only);
     assert!(app.current().unwrap().machine.shared_folder_virtiofs);
@@ -751,6 +812,28 @@ fn app_windows_offer_display_settings_only_for_older_reported_drivers() {
 }
 
 #[test]
+fn app_windows_only_promise_automatic_start_for_a_confirmed_managed_install() {
+    use guesthouse_core::driver_update::clipboard_parts::{keep_heard, parse};
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win", "win", "windows");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("win".into())));
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Toggle(DevicesSwitch::AppWindows))));
+    let folder = tmp.path().join("Machines/win");
+    for (report, automatic) in
+        [("ok ready-v2", false), ("ok ready-v3", false), ("ok ready-v4", true), ("failed 0xosmose", false)]
+    {
+        keep_heard(&folder, &parse(&format!("guesthouse: clipboard-helper {report}")));
+        let page = crate::actions::apps::page(&app, app.current().unwrap()).unwrap();
+        let note = page.note.unwrap();
+        assert_eq!(note.contains("starts Osmose automatically"), automatic, "{note}");
+        if automatic {
+            assert!(page.setup.is_none());
+        }
+    }
+}
+
+#[test]
 fn app_windows_are_per_windows_machine_and_keep_dock_choices() {
     let tmp = tempfile::tempdir().unwrap();
     for (id, kind) in [("win", "windows"), ("other", "windows"), ("linux", "linux")] {
@@ -792,4 +875,75 @@ fn app_windows_drop_a_launch_when_the_machine_cannot_start() {
     app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::OpenApp("notepad.exe".into()))));
     let page = crate::actions::apps::page(&app, app.current().unwrap()).unwrap();
     assert!(page.programs.iter().any(|p| p.id == "notepad.exe" && !p.opening));
+}
+
+#[test]
+fn windows_share_keeps_the_preference_separate_from_the_report() {
+    let support = tempfile::tempdir().unwrap();
+    let share = tempfile::tempdir().unwrap();
+    write_test_machine(support.path(), "win", "Windows", "windows");
+    let machines = support.path().join("Machines");
+    guesthouse_core::store::set_shared_folder(&machines, "win", share.path().to_str(), true).unwrap();
+    let mut app = make_test_app(support.path(), Arc::new(MockShell::default()));
+    let sharing = |app: &App| {
+        let mut area = guesthouse_ui::areas::network::NetworkArea::default();
+        crate::view_model::network::fill(app, app.current().unwrap(), &mut area);
+        area.sharing.unwrap()
+    };
+    for (typed, expected) in [("s", "S"), ("A:", "S"), ("", ""), ("D", "D")] {
+        crate::actions::network::set_field(&mut app, NetworkField::Drive, typed.into());
+        app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::Apply(NetworkField::Drive))));
+        assert_eq!(sharing(&app).drive.unwrap().saved, expected);
+    }
+    app.machines[0].state = "running".into();
+    assert_eq!(sharing(&app).folder_place, "connecting…");
+    let run = guesthouse_core::store::run_folder(&machines, "win");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("share.drive"), "E:M").unwrap();
+    assert_eq!(sharing(&app).folder_place, "Windows could not map the drive");
+    std::fs::write(run.join("share.drive"), b"!\x00\x35").unwrap();
+    assert_eq!(sharing(&app).folder_place, "drive mapping failed (Windows error 53)");
+    std::fs::write(run.join("share.drive"), "1:Q").unwrap();
+    assert_eq!(sharing(&app).folder_place, "on Q:");
+    assert_eq!(sharing(&app).drive.unwrap().saved, "D");
+}
+
+#[test]
+fn windows_share_previews_each_mac_folder_and_changes_access_only_while_stopped() {
+    use NetworkAction::{MacFolderMode, ToggleMacFolders};
+    let support = tempfile::tempdir().unwrap();
+    write_test_machine(support.path(), "win", "Windows", "windows");
+    let mut app = make_test_app(support.path(), Arc::new(MockShell::default()));
+    let show = |app: &App| {
+        let mut area = guesthouse_ui::areas::network::NetworkArea::default();
+        crate::view_model::network::fill(app, app.current().unwrap(), &mut area);
+        area.sharing.unwrap()
+    };
+    let act = |app: &mut App, action| {
+        app.handle_message(AppMsg::Ui(UiAction::Network(action)));
+    };
+    let preview = show(&app).mac_folders.unwrap();
+    assert!(!preview.enabled);
+    assert_eq!(preview.folders.len(), 3);
+    assert!(preview.folders.iter().all(|(_, c)| c.chosen == 1));
+    act(&mut app, MacFolderMode(0, 0));
+    act(&mut app, MacFolderMode(2, 2));
+    act(&mut app, ToggleMacFolders);
+    let enabled = show(&app);
+    let mac = enabled.mac_folders.unwrap();
+    assert!(mac.enabled && enabled.drive.is_some());
+    assert!(!enabled.quarantine);
+    act(&mut app, NetworkAction::ToggleShareQuarantine);
+    assert!(show(&app).quarantine);
+    assert_eq!(mac.folders.iter().map(|(_, c)| c.chosen).collect::<Vec<_>>(), [0, 1, 2]);
+    app.machines[0].state = "running".into();
+    act(&mut app, ToggleMacFolders);
+    assert!(!show(&app).can_edit);
+    act(&mut app, NetworkAction::ToggleShareQuarantine);
+    assert!(show(&app).quarantine);
+    assert!(show(&app).mac_folders.unwrap().enabled);
+    app.machines[0].state = "stopped".into();
+    act(&mut app, ToggleMacFolders);
+    assert!(show(&app).drive.is_none());
+    assert!(app.current().unwrap().machine.share_address.is_none());
 }

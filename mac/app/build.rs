@@ -9,7 +9,26 @@ fn main() {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let sources = ["bridge/mac_bridge.m", "bridge/xpc_bridge.m"];
+    println!("cargo:rerun-if-changed=bridge/osmose_launcher.m");
+    println!("cargo:rerun-if-changed=../screen/shim/osmose_icon.h");
+    println!("cargo:rerun-if-changed=../Resources/Assets.xcassets/AppIcon.appiconset/icon_32x32@2x.png");
+    let status = Command::new("clang")
+        .args([
+            "-fobjc-arc",
+            "-Os",
+            "-Wall",
+            "-Wextra",
+            "-mmacosx-version-min=27.0",
+            "bridge/osmose_launcher.m",
+            "-framework",
+            "AppKit",
+            "-o",
+        ])
+        .arg(out_dir.join("Osmose"))
+        .status()
+        .expect("compile Osmose launcher");
+    assert!(status.success(), "clang failed compiling Osmose launcher");
+    let sources = ["bridge/mac_bridge.m", "bridge/xpc_bridge.m", "bridge/osmose_icon.m"];
     println!("cargo:rerun-if-changed=bridge/mac_bridge.h");
     for src in &sources {
         println!("cargo:rerun-if-changed={src}");
@@ -45,9 +64,16 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=mac_bridge");
-    for fw in
-        ["Foundation", "AppKit", "Security", "Metal", "UserNotifications", "ServiceManagement", "Carbon"]
-    {
+    for fw in [
+        "CoreServices",
+        "Foundation",
+        "AppKit",
+        "Security",
+        "Metal",
+        "UserNotifications",
+        "ServiceManagement",
+        "Carbon",
+    ] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }
 }

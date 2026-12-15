@@ -94,9 +94,11 @@ register_event_later(PVGExport *export)
 static void
 register_event(PVGExport *export)
 {
+#ifdef GH_DEVELOPMENT
    const char *disabled = getenv("GUESTHOUSE_NO_FRAME_SYNC_BROKER");
    if (disabled && strcmp(disabled, "1") == 0)
       return;
+#endif
    MTLSharedEventHandle *handle = [export->shared_event newSharedEventHandle];
    if (!handle)
       return;

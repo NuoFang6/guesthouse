@@ -88,9 +88,77 @@ fn expect(heard: &Receiver<(String, UnixStream)>, command: &str) -> UnixStream {
     stream
 }
 
+#[test]
+fn closing_uses_the_current_setting_once_and_only_wake_releases_sleep_holds() {
+    use store::OnClose;
+    let (_dir, agent) = world();
+    let machines = &agent.shared.config.machines;
+    let held = machine(&agent, "held", Status::Running, Some(true));
+    let heard = qmp(&held, 2);
+    let command = r#"{"v":1,"id":1,"op":"close","machine":"held"}"#;
+    assert!(agent.handle(command).contains(r#""ok":true"#));
+    assert_eq!(state(&agent, "held"), Status::Running);
+    store::set_on_close(machines, "held", OnClose::Pause).unwrap();
+    assert!(agent.handle(command).contains(r#""ok":true"#));
+    reply(&mut expect(&heard, "stop"));
+    agent.close_machine("held", true).unwrap();
+    notify(&agent, WILL_SLEEP, WAIT).recv_timeout(WAIT).unwrap();
+    agent.power(Simulated(DID_WAKE), WAIT);
+    assert_eq!(state(&agent, "held"), Status::Paused);
+    agent.resume("held", None).unwrap();
+    reply(&mut expect(&heard, "cont"));
+    assert_eq!(state(&agent, "held"), Status::Running);
+}
+
+#[test]
+fn closing_respects_a_manual_pause_and_overrides_the_app_default_per_machine() {
+    use store::OnClose;
+    let (_dir, agent) = world();
+    for (id, status, action, default, stop) in [
+        ("manual", Status::Paused, OnClose::Shutdown, true, false),
+        ("silent", Status::Unresponsive, OnClose::Shutdown, true, false),
+        ("keep", Status::Running, OnClose::Keep, true, false),
+        ("global", Status::Running, OnClose::Default, true, true),
+        ("window", Status::Running, OnClose::Shutdown, false, true),
+    ] {
+        let listener = machine(&agent, id, status.clone(), None);
+        store::set_on_close(&agent.shared.config.machines, id, action).unwrap();
+        agent.close_machine(id, default).unwrap();
+        if stop {
+            let heard = qmp(&listener, 1);
+            reply(&mut expect(&heard, "system_powerdown"));
+            assert!(matches!(state(&agent, id), Status::ShuttingDown { .. }));
+        } else {
+            assert_eq!(state(&agent, id), status);
+            untouched(&listener);
+        }
+    }
+}
+
 fn untouched(listener: &UnixListener) {
     listener.set_nonblocking(true).unwrap();
     assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn a_running_machine_picks_up_each_saved_sleep_setting_without_restarting() {
+    let (_dir, agent) = world();
+    let listener = machine(&agent, "m", Status::Running, None);
+    let machines = &agent.shared.config.machines;
+    store::set_pause_on_sleep(machines, "m", true).unwrap();
+    let heard = qmp(&listener, 2);
+    let allowed = notify(&agent, WILL_SLEEP, BUDGET);
+    reply(&mut expect(&heard, "stop"));
+    allowed.recv_timeout(WAIT).unwrap();
+    assert_eq!(state(&agent, "m"), Status::Paused);
+    // Disabling it now applies to the next sleep. This hold must still be released.
+    store::set_pause_on_sleep(machines, "m", false).unwrap();
+    agent.power(Simulated(DID_WAKE), BUDGET);
+    reply(&mut expect(&heard, "cont"));
+    notify(&agent, WILL_SLEEP, BUDGET).recv_timeout(WAIT).unwrap();
+    agent.power(Simulated(DID_WAKE), BUDGET);
+    assert_eq!(state(&agent, "m"), Status::Running);
+    untouched(&listener);
 }
 
 #[test]

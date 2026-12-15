@@ -54,7 +54,7 @@ impl Drop for Exporter {
 /// A size's smallest side, what a guest's desktop can still use, and its largest: the largest mode
 /// a display has been given so far (5120x2880, on 2026-11-27).
 const SIZE_SMALLEST: u32 = 320;
-const SIZE_LARGEST: (u32, u32) = (5120, 2880);
+const SIZE_LARGEST: (u32, u32) = guesthouse_helper_mac::modes::MOST_PIXELS;
 const SIZE_HERTZ: u16 = 60;
 /// A mode for a size is a whole number of these pixels wide: a picture whose width is no multiple
 /// of 4 was seen sheared (macOS 27.2.1, by our Linux guest driver's tests); 8 keeps clear of that
@@ -76,7 +76,7 @@ fn modes_for_size(width: u32, height: u32, list: &[ModeText]) -> Vec<Mode> {
             && mode.height <= first.height
             && (mode.width, mode.height) != (first.width, first.height)
     });
-    std::iter::once(first).chain(rest).collect()
+    std::iter::once(first).chain(rest).take(guesthouse_helper_mac::modes::MAX_MODES).collect()
 }
 
 pub(crate) fn modes(list: &[ModeText]) -> Vec<Mode> {

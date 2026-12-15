@@ -32,7 +32,7 @@ pub const OFF: &str = "off";
 
 /// Whether this process should be put in its sandbox: unless [`VARIABLE`] is [`OFF`].
 pub fn wanted() -> bool {
-    std::env::var(VARIABLE).as_deref() != Ok(OFF)
+    !cfg!(debug_assertions) || std::env::var(VARIABLE).as_deref() != Ok(OFF)
 }
 
 /// What a process may do that no rule names.
@@ -134,6 +134,8 @@ impl Rule {
 pub enum Services {
     None,
     Only(Vec<String>),
+    /// Every one but these.
+    AnyBut(Vec<String>),
     Any,
 }
 
@@ -147,6 +149,11 @@ pub struct Plan {
     pub network: bool,
     /// Starting programs: fork and exec.
     pub programs: bool,
+    /// Acting on what is not its own: signals to other processes, programs started for it by
+    /// Launch Services or launchd, Apple events, the microphone and the camera.
+    pub others: bool,
+    /// The system video decoder XPC service and its IOSurface clients.
+    pub video_decode: bool,
     pub services: Services,
 }
 
@@ -158,6 +165,8 @@ impl Plan {
             rules: Vec::new(),
             network: false,
             programs: false,
+            others: false,
+            video_decode: false,
             services: Services::None,
         }
     }
@@ -193,6 +202,24 @@ impl Plan {
             let verb = if self.programs { "allow" } else { "deny" };
             profile.line(&format!("({verb} process-fork process-exec*)"));
         }
+        if self.others == refused {
+            let verb = if self.others { "allow" } else { "deny" };
+            // "(target others)" leaves the parent in reach: refuse all, then allow its own.
+            profile.line(&format!("({verb} signal)"));
+            if !self.others {
+                profile.line("(allow signal (target self))");
+            }
+            profile.line(&format!(
+                "({verb} lsopen job-creation appleevent-send device-microphone device-camera)"
+            ));
+        }
+        if self.video_decode {
+            profile.line(r#"(allow mach-lookup (xpc-service-name "com.apple.coremedia.videodecoder"))"#);
+            profile.line(r#"(allow iokit-open-service (iokit-registry-entry-class "IOSurfaceRoot"))"#);
+            profile.line(r#"(allow iokit-open-user-client (iokit-user-client-class "IOSurfaceRootUserClient" "IOSurfaceSendRight"))"#);
+            profile.line(r#"(allow sysctl-read (sysctl-name "kern.hv_vmm_present"))"#);
+            profile.line(r#"(allow file-read-metadata (literal "/var") (literal "/tmp"))"#);
+        }
         match &self.services {
             Services::Any if refused => profile.line("(allow mach-lookup)"),
             Services::None if !refused => profile.line("(deny mach-lookup)"),
@@ -206,6 +233,18 @@ impl Plan {
                     .collect();
                 if !names.is_empty() {
                     profile.line(&format!("(allow mach-lookup {})", names.join(" ")));
+                }
+            }
+            Services::AnyBut(names) => {
+                if refused {
+                    profile.line("(allow mach-lookup)");
+                }
+                let names: Vec<String> = names
+                    .iter()
+                    .map(|name| format!("(global-name {})", profile.parameter("SERVICE", name.as_bytes())))
+                    .collect();
+                if !names.is_empty() {
+                    profile.line(&format!("(deny mach-lookup {})", names.join(" ")));
                 }
             }
             Services::Any | Services::None => {}
@@ -398,6 +437,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_development_build_can_opt_out() {
+        assert_eq!(wanted(), !cfg!(debug_assertions) || std::env::var(VARIABLE).as_deref() != Ok(OFF));
+    }
+
+    #[test]
     fn a_path_is_a_parameter_and_never_part_of_the_text() {
         let odd = PathBuf::from("/tmp/Shared, \"Files\" (test))(allow default)");
         let mut plan = Plan::nothing();
@@ -429,7 +473,21 @@ mod tests {
         let open = Plan { otherwise: Otherwise::Allowed, ..Plan::nothing() };
         assert_eq!(
             open.profile().text,
-            "(version 1)\n(allow default)\n(deny network*)\n(deny process-fork process-exec*)\n(deny mach-lookup)\n"
+            "(version 1)\n(allow default)\n(deny network*)\n(deny process-fork process-exec*)\n\
+             (deny signal)\n(allow signal (target self))\n\
+             (deny lsopen job-creation appleevent-send device-microphone device-camera)\n(deny mach-lookup)\n"
+        );
+        let but =
+            Plan { otherwise: Otherwise::Allowed, services: Services::AnyBut(vec!["a.b".into()]), ..open };
+        assert!(
+            but.profile().text.ends_with("camera)\n(deny mach-lookup (global-name (param \"SERVICE0\")))\n")
+        );
+        let others = Plan { others: true, services: Services::AnyBut(vec!["a.b".into()]), ..Plan::nothing() };
+        assert_eq!(
+            others.profile().text,
+            "(version 1)\n(deny default)\n(allow signal)\n\
+             (allow lsopen job-creation appleevent-send device-microphone device-camera)\n\
+             (allow mach-lookup)\n(deny mach-lookup (global-name (param \"SERVICE0\")))\n"
         );
         let services = Plan { services: Services::Only(vec!["a.b".into(), "c.d".into()]), ..Plan::nothing() };
         let profile = services.profile();

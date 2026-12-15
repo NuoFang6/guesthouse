@@ -162,7 +162,8 @@ fn download_dmg_sync(info: &UpdateOffer) -> Result<PathBuf, String> {
     let dest_dir = std::env::temp_dir().join("guesthouse-updates");
     std::fs::create_dir_all(&dest_dir).map_err(|e| format!("create update dir failed: {e}"))?;
     let dest = dest_dir.join(format!("Guesthouse-{}.dmg", info.version));
-    let out = std::process::Command::new("/usr/bin/curl")
+    let out = guesthouse_core::environment::Child::Tool
+        .command("/usr/bin/curl")
         .args(["-fsSL", "--max-time", "600", "-o"])
         .arg(&dest)
         .arg(&info.url)

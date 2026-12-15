@@ -23,6 +23,7 @@ use windows_sys::Win32::Storage::Packaging::Appx::{
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows_sys::Win32::System::Threading::OpenProcess;
 use windows_sys::Win32::UI::Shell::{
     ExtractAssociatedIconW, FOLDERID_CommonStartMenu, FOLDERID_StartMenu, SHELLEXECUTEINFOW,
@@ -324,6 +325,27 @@ fn shell_error(code: isize) -> u32 {
         32 => 1157,
         other => other as u32,
     }
+}
+
+/// Windows' own copy of a program named by its file name alone, as the Mac names Notepad, Calculator
+/// and Explorer. The shell would look in the helper's own folder and its current one first, which is
+/// the desktop for a helper started from there, and run a file of that name found there. None for
+/// a name with a folder and for a program Windows does not have, which the shell then looks up as before.
+pub fn system_program(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains(['\\', '/', ':']) || has_invalid_path_chars(name) {
+        return None;
+    }
+    type Folder = unsafe extern "system" fn(*mut u16, u32) -> u32;
+    [GetSystemDirectoryW as Folder, GetWindowsDirectoryW as Folder].into_iter().find_map(|folder| {
+        let mut buffer = [0u16; 260];
+        // SAFETY: the buffer holds as many units as said.
+        let length = unsafe { folder(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if length == 0 || length >= buffer.len() {
+            return None;
+        }
+        let path = combine(&String::from_utf16_lossy(&buffer[..length]), name);
+        std::path::Path::new(&path).is_file().then_some(path)
+    })
 }
 
 /// Starts a program as Process.Start with UseShellExecute does: by the shell, from its folder, on a

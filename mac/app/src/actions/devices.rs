@@ -6,7 +6,9 @@ use std::thread;
 use guesthouse_core::protocol::Op;
 use guesthouse_core::usb::UsbDevice;
 use guesthouse_core::{create, lean, scan_exclusions, security, sound, startup, store, usb};
-use guesthouse_ui::areas::devices::{DevicesAction, DevicesField, DevicesStepper, DevicesSwitch};
+use guesthouse_ui::areas::devices::{
+    DevicesAction, DevicesChoice, DevicesField, DevicesStepper, DevicesSwitch,
+};
 
 use super::work::{self, Key, Kind};
 use crate::app::message::AppMsg;
@@ -86,6 +88,9 @@ pub fn act(app: &mut App, action: DevicesAction) {
     match action {
         DevicesAction::Toggle(DevicesSwitch::AppWindows) => super::apps::toggle(app, &entry),
         DevicesAction::OpenApp(key) => super::apps::open(app, &entry, key),
+        DevicesAction::MacShortcut(machine, key, add) => {
+            super::apps::shortcuts::change(app, &entry, machine, key, add)
+        }
         DevicesAction::LookAtApps => super::apps::look(app),
         DevicesAction::Launcher(key, on) => super::apps::pin(app, &entry, key, on),
         DevicesAction::ShowAllApps => super::apps::show_all(app, id),
@@ -113,12 +118,42 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 Err(errs) => app.set_toast(errs.join("; "), true),
             }
         }
+        DevicesAction::Choose(DevicesChoice::OnClose, index)
+            if !entry.is_installing() && work::of(app, &id).is_none() =>
+        {
+            let Some(&action) = store::OnClose::ALL.get(index) else { return };
+            work::run(
+                app,
+                Key::Machine(id.clone()),
+                Kind::OnClose,
+                move || store::set_on_close(&dir, &id, action),
+                |app, result| match result {
+                    Ok(()) => app.reload_machines(),
+                    Err(error) => app.set_toast(error, true),
+                },
+            );
+        }
         DevicesAction::Toggle(sw) => match sw {
             DevicesSwitch::Sound if off => match sound::set_enabled(&dir, &id, !entry.machine.sound) {
                 Ok(()) => app.reload_machines(),
                 Err(e) => app.set_toast(e, true),
             },
-            DevicesSwitch::StartWithPc => {
+            DevicesSwitch::PauseOnSleep if !entry.is_installing() && work::of(app, &id).is_none() => {
+                let on = !entry.machine.pause_on_sleep;
+                work::run(
+                    app,
+                    Key::Machine(id.clone()),
+                    Kind::PauseOnSleep,
+                    move || store::set_pause_on_sleep(&dir, &id, on),
+                    |app, result| match result {
+                        Ok(()) => app.reload_machines(),
+                        Err(error) => app.set_toast(error, true),
+                    },
+                );
+            }
+            DevicesSwitch::StartWithPc
+                if !matches!(work::of(app, &id), Some(Kind::PauseOnSleep | Kind::OnClose)) =>
+            {
                 match startup::set_start_with_pc(&dir, &id, !entry.machine.start_with_pc) {
                     Ok(()) => app.reload_machines(),
                     Err(e) => app.set_toast(e, true),
@@ -238,6 +273,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 app.resolved_tool(guesthouse_core::tools::Tool::PvgQemu).or_else(|| app.resolved_qemu());
             let pvg_host = app.resolved_tool(guesthouse_core::tools::Tool::PvgHost);
             app.agent.send(Op::StartOver {
+                keep_windows_auto_logon: false,
                 machine: id,
                 guest: Some(entry.machine.kind.clone()),
                 file: None,
@@ -265,8 +301,11 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 && let Some(e) = app.entry(&mid).cloned()
                 && !work::refuse(app, &mid)
             {
+                let cleanup = super::apps::shortcuts::cleanup(app, &mid);
                 if app.shell.move_to_trash(&e.machine.folder) {
                     app.set_toast(format!("Moved '{}' to Trash", e.machine.name), false);
+                    cleanup(app);
+                    super::apps::cancel(app, &mid);
                     app.selected = None;
                     app.reload_machines();
                 } else {

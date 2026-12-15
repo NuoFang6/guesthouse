@@ -288,14 +288,45 @@ pub fn kept_package(downloads: &Path) -> Option<PathBuf> {
 }
 
 /// The same for any guest's package.
-pub fn kept_package_of(package: &Package, downloads: &Path) -> Option<PathBuf> {
+fn cached_versions(package: &Package, downloads: &Path) -> Option<impl Iterator<Item = PathBuf>> {
     let versions = fs::read_dir(downloads.join(package.folder)).ok()?;
     let mut found: Vec<PathBuf> =
         versions.flatten().map(|e| e.path()).filter(|p| p.join(package.manifest).is_file()).collect();
     // By version number (0.3.36 is newer than 0.3.9), not by the folder's text. A folder whose
     // name is not three numbers sorts before every version, so it is only used when it is all there is.
     found.sort_by_key(|folder| folder.file_name().and_then(|n| n.to_str()).and_then(version_numbers));
-    found.into_iter().rev().find(|folder| {
+    Some(found.into_iter().rev())
+}
+
+/// Only signed release files go on the install stick. The cache may also contain local
+/// notes, older package contents or an interrupted download.
+pub(super) fn release_files(package: &Package, folder: &Path, keys: &[&str]) -> Option<Vec<PathBuf>> {
+    let path = folder.join(package.manifest);
+    let text = fs::read_to_string(&path).ok()?;
+    let manifest = Manifest::parse_signed(package, &text, keys).ok()?;
+    if folder.file_name()?.to_str()? != manifest.version {
+        return None;
+    }
+    let mut files = Vec::new();
+    for entry in manifest.files {
+        let file = folder.join(entry.package_name);
+        if !fetch::sha256_of(&file).ok()?.eq_ignore_ascii_case(&entry.sha256) {
+            return None;
+        }
+        files.push(file);
+    }
+    if package.manifest_in_guest {
+        files.push(path);
+    }
+    Some(files)
+}
+
+pub(super) fn kept_release_files(package: &Package, downloads: &Path, keys: &[&str]) -> Option<Vec<PathBuf>> {
+    cached_versions(package, downloads)?.find_map(|dir| release_files(package, &dir, keys))
+}
+
+pub fn kept_package_of(package: &Package, downloads: &Path) -> Option<PathBuf> {
+    cached_versions(package, downloads)?.find(|folder| {
         let Ok(text) = fs::read_to_string(folder.join(package.manifest)) else {
             return false;
         };

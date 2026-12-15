@@ -64,14 +64,39 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     return tf;
 }
 
+static BOOL focusedViewer(NSWindow *window) {
+    return NSApp.active && window.keyWindow && !window.attachedSheet;
+}
+
+void GHSendClipboard(NSWindow *window, GHScreenCallbacks cb) {
+    if (focusedViewer(window) && cb.on_send_clipboard) cb.on_send_clipboard(cb.ctx);
+}
+
 @interface GHScreenView () <NSDraggingSource>
 @property (nonatomic, strong, nullable) NSEvent *lastDrag;
 @property (atomic) uint64_t activeDrag;
+@property (atomic) uint64_t outsideDrag;
 @property (nonatomic) uint64_t nextDrag;
 @property (nonatomic) BOOL resumeKeyboard;
 @property (nonatomic, strong) NSMutableIndexSet *guestButtons;
 @property (nonatomic, strong, nullable) id hoverMonitor;
 @end
+
+// Require the same physical drag to leave the right edge, even if an offer arrived earlier.
+static uint64_t crossedRightEdge(uint64_t drag, NSPoint p, NSRect bounds) {
+    return p.x >= NSMaxX(bounds) && p.y >= NSMinY(bounds) && p.y < NSMaxY(bounds) ? drag : 0;
+}
+
+#ifdef GH_TEST_FULL_DRAG
+bool gh_screen_test_drag_boundary(void) {
+    NSRect bounds = NSMakeRect(0, 0, 800, 600);
+    return !crossedRightEdge(7, NSMakePoint(500, 300), bounds) &&
+           !crossedRightEdge(7, NSMakePoint(799, 300), bounds) &&
+           !crossedRightEdge(7, NSMakePoint(810, 601), bounds) &&
+           !crossedRightEdge(0, NSMakePoint(810, 300), bounds) &&
+           crossedRightEdge(7, NSMakePoint(810, 300), bounds) == 7;
+}
+#endif
 
 @implementation GHScreenView
 
@@ -217,9 +242,15 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     _displayLink = link;
 
     __weak GHScreenView *weakSelf = self;
-    _hoverMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *event) {
+    _hoverMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved | NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
         GHScreenView *v = weakSelf;
         if (v && event.window == v.window) {
+            if (event.type == NSEventTypeKeyDown) {
+                // A Finder drop can focus the window before the guest owns the keyboard.
+                if (!v.captured && event.keyCode == 53 && focusedViewer(v.window) && v.cb.on_key)
+                    v.cb.on_key(v.cb.ctx, event.keyCode, true, event.isARepeat);
+                return event;
+            }
             NSPoint p = [v convertPoint:event.locationInWindow fromView:nil];
             [v.pillView updatePointer:p inside:NSPointInRect(p, v.bounds) pointerLocked:v.pointerTaken];
             if ([v.pillView containsWindowPoint:p]) [NSCursor.arrowCursor set];
@@ -238,9 +269,28 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     watch(NSWindowDidChangeOcclusionStateNotification, ^(GHScreenView *v) {
         [v reportVisibility];
     });
-    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf reportVisibility]; });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        GHScreenView *v = weakSelf;
+        [v reportVisibility];
+        // The first notification can arrive before Rust finishes constructing the session.
+        if (v && focusedViewer(v.window) && v.cb.on_window_key_changed)
+            v.cb.on_window_key_changed(v.cb.ctx, true);
+    });
+    // Key changes and activation can arrive in either order. The screen process
+    // owns the desktop and individual application windows of just this machine.
+    for (NSNotificationName name in @[NSApplicationDidBecomeActiveNotification,
+                                       NSApplicationWillResignActiveNotification]) {
+        id token = [NSNotificationCenter.defaultCenter addObserverForName:name object:NSApp
+            queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *notification) {
+                GHScreenView *v = weakSelf;
+                if (!v || !v.cb.on_window_key_changed) return;
+                BOOL active = [notification.name isEqual:NSApplicationDidBecomeActiveNotification];
+                v.cb.on_window_key_changed(v.cb.ctx, active && (focusedViewer(v.window) || GHAppWindowFocused()));
+            }];
+        [_windowObservers addObject:token];
+    }
     watch(NSWindowDidBecomeKeyNotification, ^(GHScreenView *v) {
-        if (v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, true);
+        if (v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, focusedViewer(v.window));
         if (v.resumeKeyboard && v.cb.on_capture_keyboard) v.cb.on_capture_keyboard(v.cb.ctx);
         v.resumeKeyboard = NO;
     });
@@ -367,7 +417,14 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 }
 
 - (void)mouseMoved:(NSEvent *)event { [self emitMove:event]; }
-- (void)mouseDragged:(NSEvent *)event { if (self.activeDrag) _lastDrag = event; [self emitMove:event]; }
+- (void)mouseDragged:(NSEvent *)event {
+    if (self.activeDrag) {
+        _lastDrag = event;
+        NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+        self.outsideDrag = crossedRightEdge(self.activeDrag, p, self.bounds);
+    }
+    [self emitMove:event];
+}
 - (void)rightMouseDragged:(NSEvent *)event { [self emitMove:event]; }
 - (void)otherMouseDragged:(NSEvent *)event { [self emitMove:event]; }
 
@@ -429,6 +486,10 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     if (self.window.keyWindow && event.type == NSEventTypeKeyDown &&
         mods == (NSEventModifierFlagControl | NSEventModifierFlagCommand)) {
         NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+        if (GHClipboardShortcut(mods, key) && _cb.on_send_clipboard) {
+            if (!event.isARepeat) GHSendClipboard(self.window, _cb);
+            return YES;
+        }
         if ([key isEqualToString:@"g"] && _cb.on_toggle_pointer) {
             if (!event.isARepeat) _cb.on_toggle_pointer(_cb.ctx);
             return YES;
@@ -462,7 +523,8 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     if (!event || !self.window.keyWindow || ![_guestButtons containsIndex:0] ||
         !(NSEvent.pressedMouseButtons & 1) || _pointerTaken) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    if (p.x < NSMidX(self.bounds)) return;
+    if (!focusedViewer(self.window) || !self.activeDrag || self.outsideDrag != self.activeDrag ||
+        !crossedRightEdge(self.activeDrag, p, self.bounds)) return;
     NSMutableArray *items = [NSMutableArray array];
     for (NSURL *url in urls) {
         NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:url];
@@ -478,14 +540,18 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 }
 
 - (NSArray<NSURL *> *)droppedURLs:(id<NSDraggingInfo>)sender {
+    NSInteger change = sender.draggingPasteboard.changeCount;
+    if (!GHShareableBoard(sender.draggingPasteboard)) return @[];
     NSArray *urls = [sender.draggingPasteboard readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (change != sender.draggingPasteboard.changeCount) return @[];
     NSMutableArray<NSURL *> *out = [[NSMutableArray alloc] init];
     for (NSURL *u in urls) if (u.isFileURL) [out addObject:u];
     return out;
 }
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
     if (sender.draggingSource == self || !(sender.draggingSourceOperationMask & NSDragOperationCopy) ||
-        !_cb.on_drop_files || ![self droppedURLs:sender].count) return NSDragOperationNone;
+        !_cb.on_drop_files || ![sender.draggingPasteboard.types containsObject:NSPasteboardTypeFileURL])
+        return NSDragOperationNone;
     return NSDragOperationCopy;
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
@@ -497,17 +563,32 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     NSData *json = [NSJSONSerialization dataWithJSONObject:paths options:0 error:nil];
     if (!json) return NO;
     NSString *s = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
-    _cb.on_drop_files(_cb.ctx, s.UTF8String);
+    // Finder owns focus while dragging. Only the completed drop may activate this window.
+    if (!focusedViewer(self.window)) {
+        [NSApp activate];
+        [self.window makeKeyAndOrderFront:nil];
+    }
+    __weak GHScreenView *weakView = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        GHScreenView *view = weakView;
+        if (!focusedViewer(view.window)) return;
+        GHScreenCallbacks cb = view.cb;
+        if (cb.on_drop_files) cb.on_drop_files(cb.ctx, s.UTF8String);
+    });
     return YES;
 }
 @end
 
 void gh_screen_confirm_files(GHScreenUI *ui, int64_t change) {
+    if (!ui) return;
     __weak GHScreenView *weakView = ui->view;
+    // Automatic requests can arrive on the session ticker. Consult AppKit on main.
     dispatch_async(dispatch_get_main_queue(), ^{
-        GHScreenView *view = weakView;
+        NSWindow *window = NSApp.keyWindow;
+        __weak NSWindow *commandWindow = window;
         NSPasteboard *p = GHSessionBoard();
-        if (!view.window.keyWindow || view.window.attachedSheet || change != p.changeCount) return;
+        if (!weakView || !focusedViewer(window) || (window != weakView.window && !GHAppWindowFocused()) ||
+            change != p.changeCount || !GHShareableBoard(p)) return;
         NSArray *urls = [p readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
         if (!urls.count || change != p.changeCount) return;
         NSAlert *alert = [NSAlert new];
@@ -516,20 +597,27 @@ void gh_screen_confirm_files(GHScreenUI *ui, int64_t change) {
             (unsigned long)urls.count];
         [alert addButtonWithTitle:@"Copy"];
         [alert addButtonWithTitle:@"Cancel"];
-        [alert beginSheetModalForWindow:view.window completionHandler:^(NSModalResponse result) {
-            GHScreenView *source = weakView;
-            if (result != NSAlertFirstButtonReturn || !source.window || change != p.changeCount) return;
+        [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse result) {
+            if (result != NSAlertFirstButtonReturn || change != p.changeCount) return;
             NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"clipboard":[urls valueForKey:@"path"],
                 @"change":@(change)} options:0 error:nil];
             NSString *args = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
-            GHScreenCallbacks cb = source.cb;
-            if (args && cb.on_drop_files) cb.on_drop_files(cb.ctx, args.UTF8String);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                GHScreenView *source = weakView;
+                if (!source || !focusedViewer(commandWindow) || change != p.changeCount || !GHShareableBoard(p)) return;
+                GHScreenCallbacks cb = source.cb;
+                if (args && cb.on_drop_files) cb.on_drop_files(cb.ctx, args.UTF8String);
+            });
         }];
     });
 }
 
 uint64_t gh_screen_drag_id(GHScreenUI *ui) {
-    return ui->view.activeDrag;
+    return ui ? ui->view.activeDrag : 0;
+}
+
+bool gh_screen_drag_outside(GHScreenUI *ui, uint64_t drag) {
+    return drag && gh_screen_drag_id(ui) == drag && ui->view.outsideDrag == drag;
 }
 
 bool gh_screen_receive_files(GHScreenUI *ui, const char *json, uint64_t drag) {
@@ -541,7 +629,7 @@ bool gh_screen_receive_files(GHScreenUI *ui, const char *json, uint64_t drag) {
         if (!urls.count) return false;
         if (drag) {
             __weak GHScreenView *view = ui->view;
-            if (view.activeDrag != drag) return false;
+            if (!gh_screen_drag_outside(ui, drag)) return false;
             dispatch_async(dispatch_get_main_queue(), ^{
                 GHScreenView *target = view;
                 if (target.activeDrag == drag) [target exportFiles:urls];
@@ -549,7 +637,14 @@ bool gh_screen_receive_files(GHScreenUI *ui, const char *json, uint64_t drag) {
             return true;
         }
         NSPasteboard *p = GHSessionBoard();
+        NSMutableArray *items = [NSMutableArray array];
+        for (NSURL *url in urls) {
+            NSPasteboardItem *item = [NSPasteboardItem new];
+            [item setString:url.absoluteString forType:NSPasteboardTypeFileURL];
+            [item setData:[NSData data] forType:GHGuestCopyType];
+            [items addObject:item];
+        }
         [p clearContents];
-        return [p writeObjects:urls];
+        return [p writeObjects:items];
     }
 }

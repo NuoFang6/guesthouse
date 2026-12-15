@@ -6,6 +6,9 @@
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
+    if !guesthouse_helper_mac::environment::support_allowed() {
+        return guesthouse_daemon_shell::fail("pvg-host: ", "required support folder unavailable".to_owned());
+    }
     if std::env::args().nth(1).as_deref() == Some("--keep") {
         let outcome = match std::env::args_os().nth(2) {
             Some(path) => guesthouse_pvg_host::keep(std::path::Path::new(&path)),

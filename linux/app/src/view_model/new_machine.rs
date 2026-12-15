@@ -95,6 +95,7 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
         (labels, dialog.card, CARD_NOTE.to_owned())
     });
     DetailsVm {
+        windows_iso: None,
         verdict_title: dialog.verdict.0.clone(),
         verdict_text: dialog.verdict.1.clone(),
         system: None,

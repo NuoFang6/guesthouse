@@ -2,7 +2,7 @@
 //! Windows Express can stop at an interactive Windows page for a long time. Resume the
 //! existing machine and require evidence from the running system before discarding its stick.
 
-use super::{Ended, InstallInfo, POLL_MS, RealSteps, driver, driver_update, fetch, set_keys, setting};
+use super::{Ended, InstallInfo, POLL_MS, RealSteps, driver, driver_update, set_keys, setting};
 use crate::guest_channel;
 use crate::install::runner::{Progress, Report, StepError};
 use crate::install::{plan::Step, state};
@@ -75,24 +75,7 @@ impl RealSteps<'_> {
         let version =
             setting(&self.folder(), "installer_driver").filter(|v| is_version(v)).ok_or_else(invalid)?;
         let folder = self.setup.downloads.join(driver::WINDOWS.folder).join(&version);
-        let text = fs::read_to_string(folder.join(driver::MANIFEST_NAME)).map_err(|_| invalid())?;
-        let manifest =
-            driver::Manifest::parse_signed(&driver::WINDOWS, &text, &self.transport.release_keys())
-                .map_err(|_| invalid())?;
-        if manifest.version != version {
-            return Err(invalid());
-        }
-        manifest
-            .files
-            .iter()
-            .map(|entry| {
-                let path = folder.join(&entry.package_name);
-                if !fetch::sha256_of(&path).is_ok_and(|sum| sum.eq_ignore_ascii_case(&entry.sha256)) {
-                    return Err(invalid());
-                }
-                Ok(path)
-            })
-            .collect()
+        driver::release_files(&driver::WINDOWS, &folder, &self.transport.release_keys()).ok_or_else(invalid)
     }
 
     /// Keep a confirmed update task available for a later repair through Display, without

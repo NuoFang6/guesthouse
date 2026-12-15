@@ -164,7 +164,7 @@ pub struct InstallerBoot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShareWay {
     /// With a capable QEMU and helper, forward every stream to one server in the run folder.
-    WebDav { program: PathBuf, key: String, socket: bool },
+    WebDav { program: PathBuf, key: String, socket: bool, folders: Vec<crate::share::folders::Grant> },
     /// Linux guest: QEMU `virtio-9p-pci` + `-fsdev local`.
     Virtio9p { mount_tag: String },
     /// Linux guest, with a separate file helper next to QEMU.
@@ -176,6 +176,7 @@ pub enum ShareWay {
 pub struct SharedFolder {
     pub path: PathBuf,
     pub read_only: bool,
+    pub quarantine: bool,
     pub way: ShareWay,
 }
 
@@ -311,6 +312,24 @@ pub fn socket_problem(sockets: &[&Path]) -> Option<String> {
 }
 
 impl Launch {
+    /// Every file of the Mac this start hands to QEMU for the guest to read, write or run:
+    /// disks, discs, firmware and an installer's kernel. A new field that names one belongs here,
+    /// since importing a machine checks this list (`carry::import`).
+    pub fn host_files(&self) -> Vec<&Path> {
+        let mut files = vec![self.disk.as_path(), &self.firmware_code, &self.firmware_vars];
+        files.extend(
+            [&self.stick, &self.installer, &self.disc, &self.answer_disc, &self.kosm_rom]
+                .into_iter()
+                .flatten()
+                .map(PathBuf::as_path),
+        );
+        if let Some(boot) = &self.installer_boot {
+            files.extend([boot.kernel.as_path(), &boot.initrd]);
+        }
+        files.extend(self.extra_disks.iter().map(|disk| disk.path.as_path()));
+        files
+    }
+
     /// Why this cannot be started as it stands, if it cannot.
     pub fn problem(&self) -> Option<String> {
         let mut sockets = vec![&self.control_socket, &self.input_socket, &self.remote_socket];
@@ -492,13 +511,21 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         add(&["-fw_cfg", &format!("name={GRAPHICS_FILE},string={GRAPHICS_KOSM}")]);
         if let Some(SharedFolder { way: ShareWay::Virtio9p { mount_tag }, .. }) = &launch.shared_folder {
             add(&["-fw_cfg", &format!("name={SHARE_FILE},string={}", qemu_value(mount_tag))]);
-        } else if let Some(SharedFolder { way: ShareWay::VirtioFs { project_files }, path, read_only }) =
-            &launch.shared_folder
+        } else if let Some(SharedFolder {
+            way: ShareWay::VirtioFs { project_files },
+            path,
+            read_only,
+            quarantine,
+        }) = &launch.shared_folder
         {
             let (mode, writable) = if *read_only { ("", "") } else { ("-rw", ",writable=on") };
+            let mark = if *quarantine && !*read_only { ",quarantine=on" } else { "" };
             let project = if *project_files { ",project=on" } else { "" };
             add(&["-fw_cfg", &format!("name={SHARE_FILE},string={VIRTIOFS_TAG}{mode}")]);
-            add(&["-device", &format!("guesthouse-fs-pci,id=share,path={}{writable}{project}", value(path))]);
+            add(&[
+                "-device",
+                &format!("guesthouse-fs-pci,id=share,path={}{writable}{project}{mark}", value(path)),
+            ]);
         }
     }
     add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);
@@ -577,10 +604,18 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
             }
         }
     }
-    if let Some(SharedFolder { path: share_path, read_only, way: ShareWay::Virtio9p { mount_tag } }) =
-        &launch.shared_folder
+    if let Some(SharedFolder {
+        path: share_path,
+        read_only,
+        quarantine,
+        way: ShareWay::Virtio9p { mount_tag },
+    }) = &launch.shared_folder
     {
-        let mut fsdev = format!("local,id=share,path={},security_model=none", value(share_path));
+        // Keep the existing 9p tag and mount. Guest ownership, modes and symlink types belong
+        // in user.virtfs.* attributes, never in the Mac file's mode or owner.
+        let model = if *quarantine && !*read_only { "mapped-xattr-quarantine" } else { "mapped-xattr" };
+        let mut fsdev =
+            format!("local,id=share,path={},security_model={model},fmode=0600,dmode=0700", value(share_path));
         if *read_only {
             fsdev += ",readonly=on";
         }
@@ -651,23 +686,28 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
 pub fn qemu_env(launch: &Launch) -> Vec<(&'static str, String)> {
     match &launch.shared_folder {
         Some(share @ SharedFolder { way: ShareWay::WebDav { socket: false, key, .. }, .. }) => {
-            share_env(share, key)
+            share_env(share, key, &launch.run_dir)
         }
         _ => Vec::new(),
     }
 }
 
-pub(crate) fn share_env(share: &SharedFolder, key: &str) -> Vec<(&'static str, String)> {
+pub(crate) fn share_env(share: &SharedFolder, key: &str, run_dir: &Path) -> Vec<(&'static str, String)> {
     let access = if share.read_only {
         guesthouse_share_core::Access::ReadOnly
     } else {
         guesthouse_share_core::Access::ReadWrite
     };
-    vec![
-        ("SHARE", share.path.display().to_string()),
-        ("SHARE_KEY", key.to_owned()),
-        ("SHARE_ACCESS", access.word().to_string()),
-    ]
+    let mut policy = access.word().to_owned();
+    if share.quarantine {
+        policy.push_str("-quarantine");
+    }
+    let mut env = crate::environment::share(&share.path, key, &policy);
+    env.push((
+        "SHARE_DRIVE_STATUS",
+        run_dir.join(guesthouse_share_core::drive::STATUS).display().to_string(),
+    ));
+    env
 }
 
 /// Rewrites each `WxH@R` entry in `modes` to advertise `refresh_hz` (clamped to `1..=240`),

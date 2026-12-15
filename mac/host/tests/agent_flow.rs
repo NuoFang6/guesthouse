@@ -160,6 +160,20 @@ fn webdav_serves_parallel_connections_restarts_and_stops_with_qemu() {
     let socket = dir.join("share.sock");
     let first = process::read_file(&pid).unwrap();
     assert!(args_of(&support, "win").iter().any(|a| a.contains("-unix-connect:share.sock")));
+    let report = |letter: char| {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            stream,
+            "GHDRIVE /{key}/ HTTP/1.1\r\nConnection: close\r\nContent-Length: 3\r\n\r\n1:{letter}"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 204"));
+        assert_eq!(guesthouse_core::share::connected_drive(&support.0.join("Machines"), "win"), Some(letter));
+    };
+    report('S');
 
     // Keep an idle connection open. A different client can finish first.
     let idle = UnixStream::connect(&socket).unwrap();
@@ -182,6 +196,7 @@ fn webdav_serves_parallel_connections_restarts_and_stops_with_qemu() {
         thread::sleep(Duration::from_millis(20));
     };
     assert!(get(&key).ends_with("guest contents"));
+    report('T');
     assert!(op(&agent, "force_off", "win").ok);
     expect(&events, "win", "off");
     assert!(!socket.exists() && !pid.exists());

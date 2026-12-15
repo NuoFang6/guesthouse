@@ -16,6 +16,9 @@ use std::path::Path;
 const DROP_KEYS: &[&str] = &[
     "disk_folder",
     "shared_folder",
+    "mac_folders",
+    "share_drive",
+    "share_quarantine",
     "shared_folder_read_only",
     "shared_folder_virtiofs",
     "shared_folder_virtiofs_write",
@@ -81,7 +84,7 @@ fn populate_copy(
     if source_tpm.is_dir() {
         crate::security::copy_tpm_state(&source_tpm, &dest.join(crate::security::TPM_DIR))?;
     }
-    let raw = fs::read_to_string(Path::new(&source.folder).join(MACHINE_FILE))
+    let raw = store::read_settings(&Path::new(&source.folder).join(MACHINE_FILE))
         .map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
@@ -182,6 +185,9 @@ mod tests {
                 "firmware_code": CODE_FILE,
                 "firmware_vars": VARS_FILE,
                 "shared_folder": root.0.join("Shared"),
+                "mac_folders": {"enabled": true},
+                "share_drive": "G",
+                "share_quarantine": true,
                 "shared_folder_read_only": true,
                 "shared_folder_virtiofs_write": {"path": root.0.join("Shared"), "device": 1, "inode": 2},
                 "shared_folder_virtiofs_project": {"path": root.0.join("Shared"), "device": 1, "inode": 2},
@@ -210,6 +216,9 @@ mod tests {
                 .unwrap();
         assert!(raw_copy["network"]["forwards"].is_null());
         assert!(raw_copy.get("shared_folder_virtiofs_write").is_none());
+        assert!(raw_copy.get("mac_folders").is_none());
+        assert!(raw_copy.get("share_drive").is_none());
+        assert!(raw_copy.get("share_quarantine").is_none());
         assert!(raw_copy.get("shared_folder_virtiofs_project").is_none());
         assert_ne!(raw_copy["network"]["mac"].as_str(), Some("52:54:00:11:22:33"));
 

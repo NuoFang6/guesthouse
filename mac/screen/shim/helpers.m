@@ -496,14 +496,18 @@ int64_t gh_screen_pasteboard_change_count(void) {
     return (int64_t)GHSessionBoard().changeCount;
 }
 
-void gh_screen_pasteboard_set_string(const char *text) {
-    if (!text) return;
+bool gh_screen_pasteboard_set_string(const char *text) {
+    if (!text) return false;
     [GHSessionBoard() clearContents];
     NSString *value = [NSString stringWithUTF8String:text];
-    [GHSessionBoard() setString:value forType:NSPasteboardTypeString];
+    NSPasteboardItem *item = [NSPasteboardItem new];
+    [item setString:value forType:NSPasteboardTypeString];
+    [item setData:[NSData data] forType:GHGuestCopyType];
+    if (![GHSessionBoard() writeObjects:@[item]]) return false;
 #ifdef GH_TEST_FULL_DRAG
     dispatch_async(dispatch_get_main_queue(), ^{ GHTestMessage(value); });
 #endif
+    return true;
 }
 
 int gh_screen_test_cursor_builder(void) {

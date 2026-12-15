@@ -46,6 +46,7 @@ serde_json = "1"
 
 # On macOS GPUI draws with Metal and opens native AppKit windows.
 [target.'cfg(target_os = "macos")'.dependencies]
+guesthouse-clipboard-core.workspace = true
 flume = { version = "0.12", default-features = false, features = ["async"] }
 gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit"] }

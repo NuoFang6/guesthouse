@@ -43,6 +43,15 @@ fn the_task_waits_a_bounded_time_for_the_stick_and_otherwise_does_nothing() {
 }
 
 #[test]
+fn the_task_never_takes_a_mounted_disc_image_for_the_stick() {
+    // Anyone signed in to Windows may mount an ISO, whatever its label, and the task is SYSTEM.
+    let script = start_task_script();
+    let find = script.split("function Find-Stick").nth(1).unwrap().split("\n}\n").next().unwrap();
+    assert!(find.contains("Where-Object { $_.DriveLetter -and $_.DriveType -ne 'CD-ROM' }"), "{find}");
+    assert_eq!(script.matches("Get-Volume -FileSystemLabel").count(), 1, "one way to find the stick");
+}
+
+#[test]
 fn the_task_runs_each_listed_entry_once_and_passes_on_only_that_entrys_result() {
     let script = start_task_script();
     assert!(script.contains(r"$runFile = '{0}:\GHRUN.TXT' -f $d"));
@@ -114,4 +123,19 @@ fn the_version_function_keeps_three_of_the_inf_versions_four_numbers() {
     assert!(function.starts_with("function Get-GuesthouseDriverVersion {"));
     assert!(function.contains(r"'^(\d+)\.(\d+)\.(\d+)'"));
     assert!(function.contains("Win32_PnPSignedDriver"));
+}
+
+#[test]
+fn the_task_keeps_its_folder_for_system_and_administrators_before_it_looks_for_a_stick() {
+    // ProgramData lets every account add files to a new folder, and SYSTEM runs this one's scripts.
+    let script = start_task_script();
+    let lock = script.find("icacls.exe $dir /inheritance:r").expect("the folder is locked");
+    assert!(script.contains(crate::guest_channel::scripts::WIN_LOCK_FOLDER));
+    assert!(lock < script.find("Copy-Item").unwrap());
+    assert!(lock < script.find("$d = Find-Stick").unwrap(), "also at a start with no stick");
+    assert!(lock > script.find("if ($Register) {").unwrap(), "after the folder is made");
+    for rule in ["'*S-1-5-18:(OI)(CI)F'", "'*S-1-5-32-544:(OI)(CI)F'", "'*S-1-5-32-545:(OI)(CI)RX'"] {
+        assert!(script.contains(rule), "{rule}");
+    }
+    assert!(!script.contains("S-1-1-0") && !script.contains("Everyone"), "nobody else is named");
 }

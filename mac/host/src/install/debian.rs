@@ -120,7 +120,7 @@ pub(super) fn cloud_config(
         "#cloud-config
 hostname: {host}
 users:
-  - name: {user}
+  - name: {yaml_user}
     groups: [{groups}]
     shell: /bin/bash
     lock_passwd: false
@@ -134,7 +134,8 @@ power_state:
   delay: now
   condition: true
 ",
-        host = hostname,
+        host = yaml(hostname),
+        yaml_user = yaml(account),
         user = account,
         ssh_pwauth = if ssh { "true" } else { "false" },
         zone = yaml(time_zone),
@@ -150,10 +151,7 @@ power_state:
 /// `attempt`, so that cloud-init takes them for a new instance and runs the setup script once
 /// more after a Try Again.
 pub fn meta_data(machine: &str, attempt: u64) -> String {
-    format!(
-        "instance-id: guesthouse-{machine}-{attempt}\nlocal-hostname: {}\n",
-        yaml(machine).trim_matches('\'')
-    )
+    format!("instance-id: guesthouse-{machine}-{attempt}\nlocal-hostname: {}\n", yaml(machine))
 }
 
 /// The script cloud-init runs at the first start, from the seed disc, as root: `ACCOUNT DESKTOP

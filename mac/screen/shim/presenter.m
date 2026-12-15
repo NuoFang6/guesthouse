@@ -283,7 +283,9 @@ static id<MTLRenderPipelineState> make_pipeline(
                     rect.origin.x < 0 || rect.origin.y < 0 || rect.size.width < 1 || rect.size.height < 1 ||
                     CGRectGetMaxX(rect) > tex.width || CGRectGetMaxY(rect) > tex.height) continue;
                 id<CAMetalDrawable> draw = [target.layer nextDrawable];
-                if (!draw) continue;
+                // The main thread can resize this layer after we take the target snapshot.
+                if (!draw || draw.texture.width > rect.size.width || draw.texture.height > rect.size.height)
+                    continue;
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 pass.colorAttachments[0].texture = draw.texture;
                 pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;

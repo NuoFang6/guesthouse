@@ -7,6 +7,23 @@
 use super::plan::Guest;
 use guesthouse_account_core::common::{linux_name_problem, password_problem, windows_name_problem};
 
+/// Four groups in the format recognized by the Mac report scrubber.
+pub fn generate() -> String {
+    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    let mut password = String::with_capacity(19);
+    for group in 0..4 {
+        if group != 0 {
+            password.push('-');
+        }
+        for _ in 0..4 {
+            // SAFETY: macOS supplies a uniform index below this nonzero bound.
+            let index = unsafe { libc::arc4random_uniform(ALPHABET.len() as u32) };
+            password.push(char::from(ALPHABET[index as usize]));
+        }
+    }
+    password
+}
+
 /// Shared password rules (`password_problem`: at most 127 characters, no control characters), plus
 /// non-empty and without `:` so Linux `chpasswd` (`account:password`) never splits the password.
 pub fn check(password: &str) -> Result<(), String> {

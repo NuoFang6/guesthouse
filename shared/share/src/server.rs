@@ -15,6 +15,7 @@
 use crate::anchored::{Child, Info};
 use crate::http::{Request, reply};
 use crate::inside::{Folder, url_path};
+use crate::listener::Gate;
 use crate::listing::{Listing, WINDOWS, etag, http_date, lock_body, proppatch_body};
 use crate::{Access, MOST_QUIET};
 use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
@@ -30,11 +31,22 @@ use std::time::{Duration, SystemTime};
 
 /// Windows sends a few hundred bytes. This is the only body held whole.
 const MOST_PROPPATCH: u64 = 256 << 10;
+/// Windows sends about ten. A body of nothing but tags would otherwise become a tree many times
+/// its size, once for every connection.
+const MOST_PROPPATCH_NODES: u32 = 1024;
+// Keep Content-Length for WebClient. Bound both the sorted metadata and the
+// encoded response, which repeats the parent URL for every child.
+const MOST_CHILDREN: usize = 65_536;
+const MOST_LISTING_BYTES: usize = 16 << 20;
+/// A folder's listing is held whole, up to the two limits above, until its last byte is sent.
+/// Every connection asking for one at once would hold some gigabytes, so only this many do and the
+/// rest wait.
+const MOST_LISTINGS: usize = 8;
 // Windows can leave over a hundred guestfwd connections idle each second.
 // Each one owns a process. Only wait this long for the start of a request.
 const FIRST_REQUEST: Duration = Duration::from_secs(2);
 const IDLE_BETWEEN_REQUESTS: Duration = Duration::from_millis(500);
-const UPLOAD_BUFFER: usize = 128 << 10;
+const TRANSFER_BUFFER: usize = 128 << 10;
 const ALLOWED_METHODS: &str = "OPTIONS,GET,HEAD,PUT,DELETE,MKCOL,MOVE,COPY,PROPFIND,PROPPATCH,LOCK,UNLOCK";
 const READ_ONLY_METHODS: &str = "OPTIONS,GET,HEAD,PROPFIND,LOCK,UNLOCK";
 /// What changes the folder, which a read-only share refuses. A lock that would make a file is
@@ -59,7 +71,7 @@ pub fn run_stdio() -> ExitCode {
         return ExitCode::from(2);
     };
     let key = env::var("SHARE_KEY").unwrap_or_default();
-    let Some(access) = env::var("SHARE_ACCESS").ok().as_deref().and_then(Access::from_word) else {
+    let Some((access, quarantine)) = env::var("SHARE_ACCESS").ok().as_deref().and_then(Access::policy) else {
         eprintln!("SHARE_ACCESS must be read-write or read-only");
         return ExitCode::from(2);
     };
@@ -68,13 +80,17 @@ pub fn run_stdio() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let stdin = io::stdin();
-    let reader = BufReader::with_capacity(UPLOAD_BUFFER, stdin.lock());
+    let reader = BufReader::with_capacity(TRANSFER_BUFFER, stdin.lock());
     let idle = is_socket(&stdin).then_some((stdin.as_fd(), FIRST_REQUEST));
     // stdout is line buffered. Send the headers and short listings together.
     // serve_inner flushes each response and Request::read flushes 100 Continue.
-    let writer = io::BufWriter::with_capacity(16 * 1024, io::stdout().lock());
-    match Share::new(folder.as_ref(), &key, access).and_then(|share| share.serve_inner(reader, writer, idle))
-    {
+    let writer = io::BufWriter::with_capacity(TRANSFER_BUFFER, io::stdout().lock());
+    match Share::new(folder.as_ref(), &key, access).and_then(|share| {
+        share
+            .with_quarantine(quarantine)
+            .with_drive_status(env::var_os("SHARE_DRIVE_STATUS").map(Into::into))
+            .serve_inner(reader, writer, idle)
+    }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -119,9 +135,41 @@ fn is_quiet(error: &io::Error) -> bool {
 }
 
 pub struct Share {
-    folder: Folder,
     key: Vec<u8>,
+    mounts: Vec<Mount>,
+    listings: Gate,
+    drive_status: Option<std::path::PathBuf>,
+}
+
+struct Mount {
+    name: String,
+    folder: Folder,
     access: Access,
+}
+
+struct Location<'a> {
+    share: &'a Share,
+    mount: &'a Mount,
+}
+
+impl Mount {
+    fn relative(&self, target: &str) -> Option<String> {
+        if self.name.is_empty() {
+            return Some(target.to_owned());
+        }
+        let rest = target.strip_prefix('/')?;
+        let (first, rest) = rest.split_once('/').unwrap_or((rest, ""));
+        (url_path(first) == self.name.as_bytes()).then(|| format!("/{rest}"))
+    }
+}
+
+/// One selected folder, with the identity checked by the process granting access.
+pub struct SelectedFolder<'a> {
+    pub name: &'a str,
+    pub path: &'a Path,
+    pub device: u64,
+    pub inode: u64,
+    pub access: Access,
 }
 
 /// Compares every byte, so how long it takes says nothing of how much of the key was right.
@@ -133,13 +181,54 @@ fn same_key(given: &[u8], key: &[u8]) -> bool {
 impl Share {
     /// A share of `root` under `key`, which must not be empty.
     pub fn new(root: &Path, key: &str, access: Access) -> io::Result<Self> {
+        Self::from_mounts(key, vec![Mount { name: String::new(), folder: Folder::new(root)?, access }])
+    }
+
+    /// The drive root has no filesystem counterpart. Only the selected directories are opened.
+    pub fn selected(key: &str, folders: &[SelectedFolder<'_>]) -> io::Result<Self> {
+        let mut mounts = Vec::new();
+        for selected in folders {
+            if !matches!(selected.name, "Desktop" | "Documents" | "Downloads")
+                || mounts.iter().any(|m: &Mount| m.name == selected.name)
+            {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            let folder = Folder::selected(selected.path, selected.device, selected.inode)?;
+            mounts.push(Mount { name: selected.name.into(), folder, access: selected.access });
+        }
+        if mounts.is_empty() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Self::from_mounts(key, mounts)
+    }
+
+    fn from_mounts(key: &str, mounts: Vec<Mount>) -> io::Result<Self> {
         if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "the share's key must be letters and digits",
             ));
         }
-        Ok(Self { folder: Folder::new(root)?, key: key.as_bytes().to_vec(), access })
+        Ok(Self {
+            mounts,
+            key: key.as_bytes().to_vec(),
+            listings: Gate::new(MOST_LISTINGS),
+            drive_status: None,
+        })
+    }
+
+    /// Applies to all folders on this drive. Off for existing machines.
+    pub fn with_quarantine(mut self, enabled: bool) -> Self {
+        for mount in &mut self.mounts {
+            mount.folder.files.quarantine = enabled;
+        }
+        self
+    }
+
+    /// Only the launching host can choose the private status file.
+    pub fn with_drive_status(mut self, status: Option<std::path::PathBuf>) -> Self {
+        self.drive_status = status;
+        self
     }
 
     /// The path in the folder of a URL under the key, as a URL's path: `/KEY/a/b` is `/a/b`. `None`
@@ -165,8 +254,8 @@ impl Share {
     /// own buffers and the same idle limits as the stdio fallback.
     pub fn serve_socket(&self, stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
         self.serve_inner(
-            BufReader::with_capacity(UPLOAD_BUFFER, stream),
-            io::BufWriter::with_capacity(16 * 1024, stream),
+            BufReader::with_capacity(TRANSFER_BUFFER, stream),
+            io::BufWriter::with_capacity(TRANSFER_BUFFER, stream),
             Some((stream.as_fd(), FIRST_REQUEST)),
         )
     }
@@ -183,11 +272,11 @@ impl Share {
                 // Peek through the buffer so pipelined bytes are never lost. Keep the
                 // full timeout for the remaining headers, uploads and all writes.
                 set_socket_timeout(socket, Timeout::Recv, Some(wait))?;
-                let first = input.fill_buf();
-                set_socket_timeout(socket, Timeout::Recv, Some(MOST_QUIET))?;
-                match first {
+                match input.fill_buf() {
                     Ok([]) => return Ok(()),
-                    Ok(_) => (),
+                    // Darwin can return EINVAL for setsockopt after the peer closes.
+                    // Only a new request needs the longer timeout.
+                    Ok(_) => set_socket_timeout(socket, Timeout::Recv, Some(MOST_QUIET))?,
                     Err(error) if is_quiet(&error) => return Ok(()),
                     Err(error) => return Err(error),
                 }
@@ -240,15 +329,97 @@ impl Share {
                     version: (0, 0, 0, 0),
                 };
                 let mut listing = Listing::new();
-                listing.entry(nothing, b"/");
+                listing.entry(nothing, b"/", MOST_LISTING_BYTES)?;
                 reply(output, 207, listing.finish().as_bytes(), &[("Content-Type", XML)])?;
             } else {
                 reply(output, 404, b"", &[])?;
             }
             return Ok(true);
         };
-        request.target = target;
-        if self.access == Access::ReadOnly && CHANGES.contains(&method.as_str()) {
+        if method == "GHDRIVE"
+            && target == "/"
+            && let Some(path) = &self.drive_status
+        {
+            if request.length() != 3 {
+                reply(output, 400, b"", &CLOSE)?;
+                return Ok(false);
+            }
+            let mut report = [0; 3];
+            input.read_exact(&mut report)?;
+            reply(output, crate::drive::record(path, &report)?, b"", &[])?;
+            return Ok(true);
+        }
+        for mount in &self.mounts {
+            if let Some(relative) = mount.relative(&target) {
+                request.target = relative;
+                return Location { share: self, mount }.answer(request, input, output);
+            }
+        }
+        request.discard_body(input)?;
+        if target != "/" {
+            reply(output, 404, b"", &[])?;
+        } else if method != "PROPFIND" || request.header("Depth").is_some_and(|d| !matches!(d, "0" | "1")) {
+            reply(output, 403, b"", &[])?;
+        } else {
+            let mut listing = Listing::new();
+            let base = self.base();
+            let root = Info {
+                is_folder: true,
+                is_file: false,
+                size: 0,
+                modified: 0,
+                created: 0,
+                version: (0, 0, 0, 0),
+            };
+            listing.entry(root, &base, MOST_LISTING_BYTES)?;
+            if request.header("Depth") != Some("0") {
+                for mount in &self.mounts {
+                    if let Some(info) = mount.folder.files.info(Path::new("")) {
+                        let href = [base.as_slice(), b"/", mount.name.as_bytes()].concat();
+                        listing.entry(info, &href, MOST_LISTING_BYTES)?;
+                    }
+                }
+            }
+            reply(output, 207, listing.finish().as_bytes(), &[("Content-Type", XML)])?;
+        }
+        Ok(true)
+    }
+
+    fn options(
+        &self,
+        request: &Request,
+        input: &mut impl BufRead,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        request.discard_body(input)?;
+        let target = self.under_key(&request.target);
+        let write = self.mounts.iter().any(|m| {
+            m.access == Access::ReadWrite
+                && target.as_deref().is_none_or(|t| t == "/" || m.relative(t).is_some())
+        });
+        let allowed = if write { ALLOWED_METHODS } else { READ_ONLY_METHODS };
+        reply(output, 200, b"", &[("DAV", "1,2"), ("MS-Author-Via", "DAV"), ("Allow", allowed)])
+    }
+}
+
+impl Location<'_> {
+    fn base(&self) -> Vec<u8> {
+        let mut base = self.share.base();
+        if !self.mount.name.is_empty() {
+            base.push(b'/');
+            base.extend_from_slice(self.mount.name.as_bytes());
+        }
+        base
+    }
+
+    fn answer(
+        &self,
+        request: &mut Request,
+        input: &mut impl BufRead,
+        output: &mut impl Write,
+    ) -> io::Result<bool> {
+        let method = request.method.clone();
+        if self.mount.access == Access::ReadOnly && CHANGES.contains(&method.as_str()) {
             request.discard_body(input)?;
             reply(output, 403, b"", &[])?;
             return Ok(true);
@@ -263,8 +434,17 @@ impl Share {
             "PUT" => return self.put(request, input, output),
             "DELETE" => self.delete(request, input, output)?,
             "MKCOL" => self.make_folder(request, input, output)?,
-            "MOVE" => self.move_entry(request, input, output)?,
-            "COPY" => self.copy_entry(request, input, output)?,
+            "MOVE" | "COPY" if request.header("Destination").is_none_or(str::is_empty) => {
+                request.discard_body(input)?;
+                reply(output, 400, b"", &[])?;
+            }
+            "MOVE" | "COPY" => {
+                request.discard_body(input)?;
+                match self.transfer(request) {
+                    Ok(code) => reply(output, code, b"", &[])?,
+                    Err(error) => reply_error(output, &error)?,
+                }
+            }
             "LOCK" => self.lock(request, input, output)?,
             "UNLOCK" => {
                 request.discard_body(input)?;
@@ -278,17 +458,6 @@ impl Share {
         Ok(true)
     }
 
-    fn options(
-        &self,
-        request: &Request,
-        input: &mut impl BufRead,
-        output: &mut impl Write,
-    ) -> io::Result<()> {
-        request.discard_body(input)?;
-        let allowed = if self.access == Access::ReadOnly { READ_ONLY_METHODS } else { ALLOWED_METHODS };
-        reply(output, 200, b"", &[("DAV", "1,2"), ("MS-Author-Via", "DAV"), ("Allow", allowed)])
-    }
-
     fn propfind(
         &self,
         request: &Request,
@@ -296,15 +465,15 @@ impl Share {
         output: &mut impl Write,
     ) -> io::Result<()> {
         request.discard_body(input)?;
-        let files = &self.folder.files;
-        let found =
-            self.folder.followed_path_of(&request.target).and_then(|path| Some((files.info(&path)?, path)));
+        let files = &self.mount.folder.files;
+        let found = self
+            .mount
+            .folder
+            .followed_path_of(&request.target)
+            .and_then(|path| Some((files.info(&path)?, path)));
         let Some((info, path)) = found else {
             return reply(output, 404, b"", &[]);
         };
-        let (base, href) = (self.base(), url_path(&request.target));
-        let mut listing = Listing::new();
-        listing.entry(info, &[base.as_slice(), &href].concat());
         if request.header("Depth").is_some_and(|depth| !matches!(depth, "0" | "1")) {
             return reply(
                 output,
@@ -313,26 +482,42 @@ impl Share {
                 &[("Content-Type", XML)],
             );
         }
+        // Held until the reply is written, which is when the listing's memory is given back.
+        let _turn =
+            (info.is_folder && request.header("Depth") != Some("0")).then(|| self.share.listings.enter());
+        match self.listing(request, info, &path) {
+            Ok(xml) => reply(output, 207, xml.as_bytes(), &[("Content-Type", XML)]),
+            Err(error) if error.kind() == ErrorKind::FileTooLarge => reply(output, 507, b"", &[]),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn listing(&self, request: &Request, info: Info, path: &Path) -> io::Result<String> {
+        let files = &self.mount.folder.files;
+        let (base, href) = (self.base(), url_path(&request.target));
+        let mut listing = Listing::new();
+        listing.entry(info, &[base.as_slice(), &href].concat(), MOST_LISTING_BYTES)?;
         if info.is_folder && request.header("Depth") != Some("0") {
             let parent = href.strip_suffix(b"/").unwrap_or(&href);
             let mut child_href = [base.as_slice(), parent, b"/"].concat();
             let prefix = child_href.len();
-            for (name, child) in files.children(&path)? {
+            for (name, child) in files.children(path, MOST_CHILDREN)? {
                 child_href.truncate(prefix);
                 child_href.extend_from_slice(name.as_bytes());
                 let info = match child {
                     Child::Entry(info) => Some(info),
                     Child::Link => self
+                        .mount
                         .folder
                         .followed_path_of(&crate::inside::quote(&child_href[base.len()..]))
                         .and_then(|path| files.info(&path)),
                 };
                 if let Some(info) = info {
-                    listing.entry(info, &child_href);
+                    listing.entry(info, &child_href, MOST_LISTING_BYTES)?;
                 }
             }
         }
-        reply(output, 207, listing.finish().as_bytes(), &[("Content-Type", XML)])
+        Ok(listing.finish())
     }
 
     /// Windows sets file times this way, and a refusal fails the whole copy.
@@ -353,13 +538,16 @@ impl Share {
             reply(output, 400, b"", &CLOSE)?;
             return Ok(false);
         }
-        let Some(path) = self.folder.followed_path_of(&request.target) else {
+        let Some(path) = self.mount.folder.followed_path_of(&request.target) else {
             reply(output, 403, b"", &[])?;
             return Ok(true);
         };
         // Windows fails the whole copy when this is refused, so what cannot be read or set is
         // skipped and the answer stays 207, as it was before the times were honoured.
-        let document = std::str::from_utf8(&body).ok().and_then(|text| roxmltree::Document::parse(text).ok());
+        let limits = roxmltree::ParsingOptions { nodes_limit: MOST_PROPPATCH_NODES, ..Default::default() };
+        let document = std::str::from_utf8(&body)
+            .ok()
+            .and_then(|text| roxmltree::Document::parse_with_options(text, limits).ok());
         let properties = document
             .iter()
             .map(roxmltree::Document::root_element)
@@ -391,9 +579,9 @@ impl Share {
             }
             names.push(name);
         }
-        let files = &self.folder.files;
+        let files = &self.mount.folder.files;
         // The shared folder's own times are the user's, not the guest's.
-        if change_times && !self.folder.is_root(&path) {
+        if change_times && !self.mount.folder.is_root(&path) {
             match files.set_times(&path, times) {
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     reply_error(output, &error)?;
@@ -413,8 +601,11 @@ impl Share {
     }
 
     fn get(&self, request: &Request, output: &mut impl Write, send: bool) -> io::Result<()> {
-        let found =
-            self.folder.followed_path_of(&request.target).and_then(|path| self.folder.files.read(&path).ok());
+        let found = self
+            .mount
+            .folder
+            .followed_path_of(&request.target)
+            .and_then(|path| self.mount.folder.files.read(&path).ok());
         let Some((mut file, info)) = found else {
             return reply(output, 404, b"", &[]);
         };
@@ -455,20 +646,19 @@ impl Share {
     }
 
     fn put(&self, request: &Request, input: &mut impl BufRead, output: &mut impl Write) -> io::Result<bool> {
-        let files = &self.folder.files;
-        let Some(path) = self.folder.followed_path_of(&request.target) else {
-            request.discard_body(input)?;
-            reply(output, 403, b"", &[])?;
-            return Ok(true);
+        let open = || -> io::Result<_> {
+            let files = &self.mount.folder.files;
+            let _guard = files.mutation()?;
+            let path =
+                self.mount.folder.followed_path_of(&request.target).ok_or(ErrorKind::PermissionDenied)?;
+            let info = files.info(&path);
+            if info.is_some_and(|info| !info.is_file) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            Ok((files.create(&path)?, info))
         };
-        let info = files.info(&path);
-        if info.is_some_and(|info| !info.is_file) {
-            request.discard_body(input)?;
-            reply(output, 403, b"", &[])?;
-            return Ok(true);
-        }
-        match files.create(&path) {
-            Ok(mut file) => {
+        match open() {
+            Ok((mut file, info)) => {
                 let mut remaining = request.length();
                 while remaining != 0 {
                     let buffer = input.fill_buf()?;
@@ -493,11 +683,12 @@ impl Share {
 
     fn delete(&self, request: &Request, input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()> {
         request.discard_body(input)?;
-        let Some(path) = self.folder.path_of(&request.target).filter(|path| !self.folder.is_root(path))
+        let Some(path) =
+            self.mount.folder.path_of(&request.target).filter(|path| !self.mount.folder.is_root(path))
         else {
             return reply(output, 403, b"", &[]);
         };
-        answered(output, self.folder.files.remove(&path), 204)
+        answered(output, self.mount.folder.files.remove(&path), 204)
     }
 
     fn make_folder(
@@ -507,78 +698,72 @@ impl Share {
         output: &mut impl Write,
     ) -> io::Result<()> {
         request.discard_body(input)?;
-        let Some(path) = self.folder.path_of(&request.target) else { return reply(output, 403, b"", &[]) };
-        answered(output, self.folder.files.make_folder(&path), 201)
+        let make = || -> io::Result<()> {
+            let _guard = self.mount.folder.files.mutation()?;
+            let path = self.mount.folder.path_of(&request.target).ok_or(ErrorKind::PermissionDenied)?;
+            self.mount.folder.files.make_folder(&path)
+        };
+        answered(output, make(), 201)
     }
 
     fn destination(&self, request: &Request) -> Option<std::path::PathBuf> {
-        let target = match request.header("Destination").filter(|text| !text.is_empty()) {
-            Some(text) => self.under_key(text)?,
-            None => request.target.clone(),
-        };
-        self.folder.path_of(&target).filter(|path| !self.folder.is_root(path))
+        let target = self.mount.relative(&self.share.under_key(request.header("Destination")?)?)?;
+        self.mount.folder.path_of(&target).filter(|path| !self.mount.folder.is_root(path))
     }
 
-    fn move_entry(
-        &self,
-        request: &Request,
-        input: &mut impl BufRead,
-        output: &mut impl Write,
-    ) -> io::Result<()> {
-        request.discard_body(input)?;
-        let path = self.folder.path_of(&request.target).filter(|path| !self.folder.is_root(path));
-        let (Some(path), Some(target)) = (path, self.destination(request)) else {
-            return reply(output, 403, b"", &[]);
+    fn transfer(&self, request: &Request) -> io::Result<u16> {
+        let copy = request.method == "COPY";
+        let recursive = match request.header("Depth") {
+            _ if !copy => true,
+            None => true,
+            Some("0") => false,
+            Some(depth) if depth.eq_ignore_ascii_case("infinity") => true,
+            _ => return Ok(400),
         };
-        if !self.folder.links_stay_inside(&path, &target) {
-            return reply(output, 403, b"", &[]);
-        }
-        let replaced = self.folder.files.info(&target).is_some();
-        if replaced && request.header("Overwrite") == Some("F") {
-            return reply(output, 412, b"", &[]);
-        }
-        answered(output, self.folder.files.rename(&path, &target), if replaced { 204 } else { 201 })
-    }
-
-    fn copy_entry(
-        &self,
-        request: &Request,
-        input: &mut impl BufRead,
-        output: &mut impl Write,
-    ) -> io::Result<()> {
-        request.discard_body(input)?;
-        let (Some(path), Some(target)) = (self.folder.path_of(&request.target), self.destination(request))
-        else {
-            return reply(output, 403, b"", &[]);
+        let folder = &self.mount.folder;
+        // Don't wait on a network read or write while holding the directory lock.
+        let _guard = folder.files.mutation()?;
+        let source = folder.path_of(&request.target).filter(|path| !folder.is_root(path));
+        let (Some(path), Some(target)) = (source, self.destination(request)) else {
+            return Ok(403);
         };
-        // A folder copied into itself would go on until the disk was full. `copy` checks that again on
-        // the folders themselves, links and all.
-        let files = &self.folder.files;
-        if target.starts_with(&path) && files.info(&path).is_some_and(|info| info.is_folder) {
-            return reply(output, 403, b"", &[]);
+        let transfer = folder.files.transfer(&path, &target)?;
+        let links = transfer.links(recursive)?;
+        if !folder.links_stay_inside(&path, &target, &links) {
+            return Ok(403);
         }
-        if !self.folder.links_stay_inside(&path, &target) {
-            return reply(output, 403, b"", &[]);
-        }
-        let replaced = files.info(&target).is_some();
+        let replaced = transfer.exists()?;
         if replaced && request.header("Overwrite") == Some("F") {
-            return reply(output, 412, b"", &[]);
+            return Ok(412);
         }
-        answered(output, files.copy(&path, &target), if replaced { 204 } else { 201 })
+        if copy {
+            transfer.copy(recursive)?;
+        } else {
+            transfer.rename()?;
+        }
+        Ok(if replaced { 204 } else { 201 })
     }
 
     fn lock(&self, request: &Request, input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()> {
         request.discard_body(input)?;
-        let Some(path) = self.folder.followed_path_of(&request.target) else {
-            return reply(output, 403, b"", &[]);
+        let touch = || -> io::Result<bool> {
+            let files = &self.mount.folder.files;
+            let _guard = (self.mount.access == Access::ReadWrite).then(|| files.mutation()).transpose()?;
+            let path =
+                self.mount.folder.followed_path_of(&request.target).ok_or(ErrorKind::PermissionDenied)?;
+            let created = files.info(&path).is_none();
+            if created {
+                if self.mount.access == Access::ReadOnly {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                files.touch(&path)?;
+            }
+            Ok(created)
         };
-        let created = self.folder.files.info(&path).is_none();
-        if created && self.access == Access::ReadOnly {
-            return reply(output, 403, b"", &[]);
-        }
-        if created && let Err(error) = self.folder.files.touch(&path) {
-            return reply_error(output, &error);
-        }
+        let created = match touch() {
+            Ok(created) => created,
+            Err(error) => return reply_error(output, &error),
+        };
         let token = format!("<{LOCK_TOKEN}>");
         let headers = [("Lock-Token", token.as_str()), ("Content-Type", XML)];
         reply(output, if created { 201 } else { 200 }, lock_body(LOCK_TOKEN).as_bytes(), &headers)
@@ -628,6 +813,7 @@ fn reply_error(output: &mut impl Write, error: &io::Error) -> io::Result<()> {
     let code = match error.kind() {
         ErrorKind::NotFound => 404,
         ErrorKind::PermissionDenied => 403,
+        ErrorKind::FileTooLarge => 507,
         _ => 409,
     };
     reply(output, code, b"", &[])

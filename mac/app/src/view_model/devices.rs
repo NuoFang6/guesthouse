@@ -2,8 +2,8 @@
 //! Hardware (CPU/RAM/Sound/USB) & Advanced (Guest Tools/Security/Startup/Machine) view models.
 
 use guesthouse_ui::areas::devices::{
-    ButtonVm, CardVm, DevicesAction, DevicesArea, DevicesField, DevicesRow, DevicesStepper, DevicesSwitch,
-    FieldVm, NoteVm, QuestionVm, StepperVm, SwitchVm,
+    ButtonVm, CardVm, ChoiceVm, DevicesAction, DevicesArea, DevicesChoice, DevicesField, DevicesRow,
+    DevicesStepper, DevicesSwitch, FieldVm, NoteVm, QuestionVm, StepperVm, SwitchVm,
 };
 
 use crate::actions::work;
@@ -138,16 +138,39 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
     });
 
     area.startup = Some(CardVm {
-        title: "Startup".into(),
-        note: String::new(),
-        rows: vec![switch_row(
-            DevicesSwitch::StartWithPc,
-            "Start With This Mac",
-            "Automatically boot this machine when Guesthouse starts at login",
-            "",
-            m.start_with_pc,
-            true,
-        )],
+        title: "Startup & Sleep".into(),
+        note: working
+            .filter(|k| matches!(k, work::Kind::PauseOnSleep | work::Kind::OnClose))
+            .map(|k| k.doing().into())
+            .unwrap_or_default(),
+        rows: vec![
+            switch_row(
+                DevicesSwitch::StartWithPc,
+                "Start With This Mac",
+                "Automatically boot this machine when Guesthouse starts at login",
+                "",
+                m.start_with_pc,
+                !matches!(working, Some(work::Kind::PauseOnSleep | work::Kind::OnClose)),
+            ),
+            switch_row(
+                DevicesSwitch::PauseOnSleep,
+                "Pause When This Mac Sleeps",
+                "Resume automatically when the Mac wakes",
+                "Applies the next time this Mac sleeps. The machine stays in memory. \
+                 If you paused it yourself, it stays paused. Installations keep their current state.",
+                m.pause_on_sleep,
+                !entry.is_installing() && working.is_none(),
+            ),
+            DevicesRow::Choice(ChoiceVm {
+                key: DevicesChoice::OnClose,
+                title: "When Closing the Screen or Quitting".into(),
+                subtitle: "Pause keeps memory in use. Choose Continue to resume.".into(),
+                info: "Default keeps the machine running when its screen closes and uses the app setting on quit. Shut Down asks the guest to turn off. Installations and paused machines stay as they are.".into(),
+                labels: ["Default", "Keep Running", "Pause", "Shut Down"].map(String::from).to_vec(),
+                chosen: guesthouse_core::store::OnClose::ALL.iter().position(|a| *a == m.on_close).unwrap_or_default(),
+                can_edit: !entry.is_installing() && working.is_none(),
+            }),
+        ],
     });
 
     if m.kind == "windows" {

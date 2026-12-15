@@ -398,7 +398,7 @@ fn program_row(vm: &ProgramVm, p: &Palette, emit: &SharedEmit) -> Div {
             launcher_emit(act(DevicesAction::Launcher(launcher_id.clone(), next_in_launcher)), w, cx)
         },
     );
-    div()
+    let row = div()
         .w_full()
         .py(px(8.0))
         .border_t_1()
@@ -423,11 +423,28 @@ fn program_row(vm: &ProgramVm, p: &Palette, emit: &SharedEmit) -> Div {
                 )
                 .child(div().text_size(px(11.5)).text_color(p.subtext).child(vm.subtitle.clone())),
         )
-        .child(open)
-        .child(div().text_size(px(11.5)).text_color(p.subtext).child(if cfg!(target_os = "macos") {
-            "In Dock Menu"
-        } else {
-            "In Launcher"
-        }))
-        .child(launcher)
+        .child(open);
+    #[cfg(target_os = "macos")]
+    let row = if let Some((machine, installed)) = vm.mac_shortcut.clone() {
+        let emit = Rc::clone(emit);
+        let id = vm.id.clone();
+        row.child(clickable_btn(
+            SharedString::from(format!("app-mac-{id}")),
+            if installed { "Remove from Mac" } else { "Add to Mac" },
+            BtnKind::Secondary,
+            true,
+            p,
+            move |_, w, cx| {
+                emit(act(DevicesAction::MacShortcut(machine.clone(), id.clone(), !installed)), w, cx)
+            },
+        ))
+    } else {
+        row
+    };
+    row.child(div().text_size(px(11.5)).text_color(p.subtext).child(if cfg!(target_os = "macos") {
+        "In Dock Menu"
+    } else {
+        "In Launcher"
+    }))
+    .child(launcher)
 }

@@ -1,0 +1,21 @@
+Subject: [PATCH] 9p: refuse host hard links on mapped Mac shares
+
+The mapped backend represents guest symlinks as plain files, but local_link
+would still create real hard links, including aliases for native links left
+by an older share. Keep one Mac name per new guest file.
+
+--- a/hw/9pfs/9p-local.c
++++ b/hw/9pfs/9p-local.c
+@@ -971,6 +971,12 @@ static int local_link(FsContext *ctx, V9fsPath *oldpath,
+     int ret = -1;
+     int odirfd, ndirfd;
+
++#ifdef CONFIG_DARWIN
++    if (ctx->export_flags & V9FS_SM_MAPPED) {
++        errno = EPERM;
++        goto out;
++    }
++#endif
+     if (ctx->export_flags & V9FS_SM_MAPPED_FILE &&
+         local_is_mapped_file_metadata(ctx, name)) {
+         errno = EINVAL;

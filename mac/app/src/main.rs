@@ -23,9 +23,8 @@ mod mac_main {
     use guesthouse_app_mac::app::message::AppMsg;
     use guesthouse_app_mac::args::LaunchOptions;
     use guesthouse_app_mac::instance;
+    use guesthouse_app_mac::shell::Shell;
     use guesthouse_app_mac::shell::native::NativeShell;
-    use guesthouse_app_mac::shell::prefs::{Prefs, QuitBehavior};
-    use guesthouse_app_mac::shell::{QuitChoice, Shell};
     use guesthouse_core::store;
     use guesthouse_ui::{UiAction, WindowLaunch, run_window};
 
@@ -44,6 +43,15 @@ mod mac_main {
             return;
         }
 
+        if guesthouse_core::environment::isolated()
+            && (opts.unregister_agent
+                || opts.fake_agent.is_some()
+                || opts.support_dir.is_none()
+                || opts.agent_mode != Some(guesthouse_app_mac::args::AgentMode::Socket))
+        {
+            eprintln!("An isolated launch requires --support-dir and --agent socket.");
+            std::process::exit(2);
+        }
         if opts.unregister_agent {
             let shell = NativeShell;
             match shell.unregister_launch_agent() {
@@ -56,10 +64,15 @@ mod mac_main {
             return;
         }
 
+        if !cfg!(debug_assertions) && (opts.support_dir.is_some() || opts.fake_agent.is_some()) {
+            eprintln!("--support-dir and --fake-agent require a development build.");
+            std::process::exit(2);
+        }
         if let Some(dir) = &opts.support_dir {
             unsafe { std::env::set_var("GUESTHOUSE_SUPPORT_DIR", dir) };
         }
-        let custom_support_dir = std::env::var_os("GUESTHOUSE_SUPPORT_DIR").is_some();
+        let custom_support_dir =
+            guesthouse_core::environment::development("GUESTHOUSE_SUPPORT_DIR").is_some();
         let Some(support_dir) = store::support_folder() else {
             eprintln!("error: cannot locate support folder");
             std::process::exit(1);
@@ -108,7 +121,6 @@ mod mac_main {
             msg_tx.clone(),
             running_count.clone(),
         );
-        let working = app.areas.work.holding();
         let initial = app.build_model();
         let closing = app.closing.clone();
         let (ui_tx, ui_rx) = flume::unbounded();
@@ -126,45 +138,11 @@ mod mac_main {
             let _ = tx_actions.send(AppMsg::Ui(action));
         });
 
-        let close_shell = shell.clone();
-        let close_dir = support_dir.clone();
+        // The loop owns the machine settings, work guard and outstanding
+        // replies. Keep GPUI alive until its final model says to close.
         let close_tx = msg_tx.clone();
         let on_should_close = Arc::new(move || {
-            // A copy or a snapshot cut short leaves half of it behind: the loop says what waits.
-            if working.load(Ordering::Relaxed) > 0 && !closing.load(Ordering::Relaxed) {
-                let _ = close_tx.send(AppMsg::Work(guesthouse_app_mac::actions::work::Msg::CloseHeld));
-                return false;
-            }
-            let busy = running_count.load(Ordering::Relaxed);
-            if busy == 0 || closing.load(Ordering::Relaxed) {
-                return true;
-            }
-            let mut prefs = Prefs::load(&close_dir, close_shell.as_ref(), custom_support_dir);
-            match prefs.quit_behavior {
-                QuitBehavior::KeepRunning => true,
-                QuitBehavior::ShutDownAll => {
-                    let _ = close_tx.send(AppMsg::Ui(UiAction::CloseWindow));
-                    true
-                }
-                QuitBehavior::Ask => match close_shell.quit_confirm(busy) {
-                    QuitChoice::Cancel => false,
-                    QuitChoice::KeepRunning { remember } => {
-                        if remember {
-                            prefs.quit_behavior = QuitBehavior::KeepRunning;
-                            prefs.save(&close_dir, close_shell.as_ref(), custom_support_dir);
-                        }
-                        true
-                    }
-                    QuitChoice::ShutDownAll { remember } => {
-                        if remember {
-                            prefs.quit_behavior = QuitBehavior::ShutDownAll;
-                            prefs.save(&close_dir, close_shell.as_ref(), custom_support_dir);
-                        }
-                        let _ = close_tx.send(AppMsg::Ui(UiAction::CloseWindow));
-                        true
-                    }
-                },
-            }
+            closing.load(Ordering::Relaxed) || close_tx.send(AppMsg::Ui(UiAction::CloseWindow)).is_err()
         });
 
         let blur_shell = shell.clone();

@@ -94,7 +94,7 @@ pub enum Taker {
 /// Whether this process offers Kosmodrom, and with what: the stub if the environment asks for it,
 /// else a `libkosm_host` that loads and speaks this helper's interface. Asked once, before READY.
 pub fn offered() -> Option<Taker> {
-    if std::env::var("GUESTHOUSE_KOSM").is_ok_and(|value| value == "stub") {
+    if guesthouse_helper_mac::environment::text("GUESTHOUSE_KOSM").is_some_and(|value| value == "stub") {
         return Some(Taker::Stub);
     }
     let path = dylib::wanted()?;

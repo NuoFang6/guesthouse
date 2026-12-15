@@ -558,6 +558,9 @@ impl Helper {
             answer(link, n, false, "launch needs a path or an app");
             return;
         }
+        if let Some(own) = super::apps::system_program(&path) {
+            path = own;
+        }
         let go = LaunchJob { link: link.clone(), n, path, args };
         // The first program of a helper's life waits for the host's scale (Held), which the host that shows it sets as its
         // link comes up: a program that Windows starts at one scale and that does not follow a change of it is drawn at that

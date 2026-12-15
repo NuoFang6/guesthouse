@@ -607,9 +607,10 @@ pub unsafe extern "C" fn cb_window_key_changed(ctx: *mut c_void, is_key: bool) {
     };
     let mut inp = s.input.lock().unwrap();
     inp.key_window = is_key;
-    if is_key {
-        inp.sync_clipboard(s.ui, &s.machine.folder, s.machine.clipboard.as_deref());
+    if !is_key {
+        inp.transfers.cancel();
     }
+    inp.sync_clipboard(s.ui, &s.machine.folder, s.machine.clipboard.as_deref());
     inp.update_cursor(s.ui, showing, pic);
 }
 
@@ -622,6 +623,23 @@ pub unsafe extern "C" fn cb_size_settled(
 ) {
     if let Some(s) = unsafe { weak_session(ctx) } {
         send_settled_or_fixed(&s, w, h, hz, scale);
+    }
+}
+
+pub unsafe extern "C" fn cb_send_clipboard(ctx: *mut c_void) {
+    let Some(s) = (unsafe { input_session(ctx) }) else { return };
+    let mut input = s.input.lock().unwrap();
+    if !input.transfers.can_start(input.key_window) {
+        return;
+    }
+    let Some(bridge) = input.shared_clipboard(&s.machine.folder, s.machine.clipboard.as_deref()) else {
+        input.transfers.note(s.ui, "Enable Clipboard in Sharing for this machine");
+        return;
+    };
+    match bridge.send_mac(s.ui) {
+        Ok(Some(job)) => input.transfers.start(s.ui, job),
+        Ok(None) => {}
+        Err(msg) => input.transfers.note(s.ui, &msg),
     }
 }
 
@@ -643,41 +661,42 @@ pub unsafe extern "C" fn cb_drop_files(ctx: *mut c_void, paths_json: *const c_ch
         Selection::Copy { clipboard, change } => (clipboard, Some(change)),
     };
     let mut input = s.input.lock().unwrap();
-    let windows = input.machine_kind == "windows";
-    let bridge = input.shared_clipboard(&s.machine.folder, s.machine.clipboard.as_deref());
-    let pending = windows && bridge.as_ref().is_some_and(|c| c.negotiating());
-    let job = bridge.and_then(|bridge| bridge.prepare(paths.clone(), copy));
-    drop(input);
-    if job.is_none() && copy.is_some() {
+    if !input.transfers.can_start(input.key_window) {
         return;
     }
-    let sock = s.machine.guest_agent.as_deref().map(PathBuf::from);
-    let note = if pending {
-        "Connecting to Windows clipboard…"
-    } else if job.is_some() {
-        "Copying to Windows…"
+    let settings = PathBuf::from(&s.machine.folder).join(guesthouse_core::store::MACHINE_FILE);
+    let policy = guesthouse_core::clipboard::policy(&settings);
+    if !policy.sends(if copy.is_some() {
+        guesthouse_core::clipboard::FILES
     } else {
-        "Sending files to guest Desktop…"
+        guesthouse_core::clipboard::DROP
+    }) {
+        input.transfers.note(s.ui, "File sharing in this direction is off");
+        return;
+    }
+    let windows = input.machine_kind == "windows";
+    let bridge = input.shared_clipboard(&s.machine.folder, s.machine.clipboard.as_deref());
+    let job = match bridge {
+        Some(b) if windows && b.negotiating() => {
+            Err("Clipboard is connecting. Drop the files again when ready.".into())
+        }
+        Some(b) if copy.is_some() || b.supports_drop() => b.prepare(paths, copy),
+        _ if copy.is_some() => Err("Clipboard sharing unavailable".into()),
+        _ => {
+            let sock = s.machine.guest_agent.as_deref().map(PathBuf::from);
+            Ok(crate::pasteboard::Job::desktop(move |cancelled| {
+                let path = sock.ok_or("Guest file transfer is unavailable")?;
+                let report = guesthouse_core::guest_files::send_files_while(&path, &paths, || {
+                    !cancelled() && guesthouse_core::clipboard::policy(&settings) == policy
+                })?;
+                Ok(drop_summary(&report.sent, report.bytes))
+            }))
+        }
     };
-    unsafe { gh_screen_ui_set_pointer_note(s.ui, cstr(note).as_ptr()) };
-    let clone = Arc::clone(&s);
-    thread::spawn(move || {
-        let msg = if pending {
-            "Clipboard is connecting. Drop the files again when ready.".into()
-        } else if let Some(send) = job {
-            send().unwrap_or_else(|e| e)
-        } else if let Some(sock_path) = sock {
-            match guesthouse_core::guest_files::send_files(&sock_path, &paths) {
-                Ok(report) => drop_summary(&report.sent, report.bytes),
-                Err(err) => err,
-            }
-        } else {
-            "Guest file transfer is unavailable".into()
-        };
-        unsafe { gh_screen_ui_set_pointer_note(clone.ui, cstr(&msg).as_ptr()) };
-        thread::sleep(Duration::from_secs(4));
-        unsafe { gh_screen_ui_set_pointer_note(clone.ui, std::ptr::null()) };
-    });
+    match job {
+        Ok(job) => input.transfers.start(s.ui, job),
+        Err(msg) => input.transfers.note(s.ui, &msg),
+    }
 }
 
 pub unsafe extern "C" fn cb_detach_layer(ctx: *mut c_void) {

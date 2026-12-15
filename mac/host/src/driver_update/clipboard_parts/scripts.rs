@@ -2,8 +2,7 @@
 //! The two clipboard entries' scripts, which the start-time task runs from the stick as it runs the
 //! graphics driver's (`-Drive` is the stick's letter, found by its label, never assumed). Each says
 //! exactly one line beginning with its own result line, in the words `clipboard_parts::parse`
-//! reads, and neither ever restarts Windows: neither says `restart`, the one word the task restarts
-//! for.
+//! reads. Only migration from the old class-wide port policy calls for a restart.
 
 use super::{LATER, OK, READY, SIGN_IN};
 use crate::driver_update::carrier::{CLIPBOARD_HELPER, VIRTIO_SERIAL};
@@ -82,13 +81,20 @@ else { "$Result @FAILED@ 0xproblem$problem" }
 /// `sign-in`.
 pub fn helper_script() -> String {
     r#"# Guesthouse: installs the clipboard's helper from this disk, for the start-time task.
-param([string]$Drive)
+param([string]$Drive, [switch]$AfterRestart)
 $Result = '@RESULT@'
 $Install = '{0}:\@INSTALL@' -f $Drive
 if (-not $Drive -or -not (Test-Path $Install)) { "$Result @FAILED@ 0xnoscript"; exit 0 }
+# FirstLogon already installs the agent separately. Update sticks have a run list.
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'GHRUN.TXT')) {
+    $agent = Join-Path $PSScriptRoot 'guesthouse-agent-install.ps1'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $agent -Drive $Drive | Out-Null
+    if ($LASTEXITCODE -ne 0) { "$Result @FAILED@ 0xagent"; exit 0 }
+}
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Install | Out-Null
 $code = $LASTEXITCODE
 # In, but a person's helper could not open the port: not in, as far as the Mac is concerned.
+if ($code -eq 3 -and !$AfterRestart) { "$Result restart ports"; exit 0 }
 if ($code -eq @PORT_CLOSED@) { "$Result @FAILED@ 0xportclosed"; exit 0 }
 if ($code -ne 0) { "$Result @FAILED@ exit-$code"; exit 0 }
 # The install script's word is not taken alone: the program must be there and named to start.
@@ -96,10 +102,18 @@ $program = Join-Path $env:ProgramFiles '@PROGRAM@'
 if (-not (Test-Path $program)) { "$Result @FAILED@ 0xnoprogram"; exit 0 }
 $named = (Get-ItemProperty -Path '@RUN_KEY@' -Name '@RUN_NAME@' -ErrorAction SilentlyContinue).'@RUN_NAME@'
 if ($named -ne ('"{0}"' -f $program)) { "$Result @FAILED@ 0xnorunkey"; exit 0 }
+$version = 3
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'GuesthouseOsmose.exe')) {
+    $osmose = Join-Path $env:ProgramFiles 'Guesthouse\GuesthouseOsmose.exe'
+    $task = Get-ScheduledTask -TaskName 'Guesthouse Osmose' -ErrorAction SilentlyContinue
+    if (!(Test-Path -LiteralPath $osmose) -or !$task -or $task.Actions[-1].Execute -ne $osmose -or
+        $task.Principal.RunLevel -ne 'Limited') { "$Result @FAILED@ 0xosmose"; exit 0 }
+    $version = 4
+}
 # Someone signed in before it was named does not have it until they sign in again.
 $signedIn = @(Get-Process -Name explorer -ErrorAction SilentlyContinue).Count -gt 0
 $running = @(Get-Process -Name guesthouse-clipboard -ErrorAction SilentlyContinue).Count -gt 0
-if ($signedIn -and -not $running) { "$Result @OK@ @SIGN_IN@-v2" } else { "$Result @OK@ @READY@-v2" }
+if ($signedIn -and -not $running) { "$Result @OK@ @SIGN_IN@-v$version" } else { "$Result @OK@ @READY@-v$version" }
 "#
     .replace("@RESULT@", &CLIPBOARD_HELPER.result_line())
     .replace("@INSTALL@", CLIPBOARD_INSTALL_FILE)

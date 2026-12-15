@@ -7,7 +7,10 @@
 //! network door: it looks for the disk labelled `RUXN`, and when that holds `GHRUN.TXT` it runs
 //! each entry once and writes the entry's result line into `GHSTAT.TXT` beside it, where the Mac
 //! reads it. With no disk it waits a while for one (a USB disk can come up after the task starts)
-//! and then does nothing. An install from this version registers it at the first logon; a machine
+//! and then does nothing. The label is all that names the stick, so a volume from a mounted disc
+//! image never counts: a person without administrator rights can mount an ISO labelled `RUXN`, and
+//! the task would run its entries as SYSTEM. A USB disk passed through to the machine with that
+//! label still counts; only a signed run list would tell the Mac's stick from it. An install from this version registers it at the first logon; a machine
 //! installed before it gets it from `ONE_TIME_COMMAND`, run once by the person.
 //!
 //! **The graphics driver's entry** (`graphics_driver_script`) runs the package's own
@@ -84,8 +87,10 @@ $StickWaitSeconds = @WAIT@
 @SAY@
 function Find-Stick {
   for ($i = 0; $i -lt $StickWaitSeconds; $i++) {
+    # The Mac attaches the stick as a USB disk. A disc image is not it: anyone signed in may mount
+    # an ISO of any label, and what this task runs, it runs as SYSTEM.
     $volume = Get-Volume -FileSystemLabel '@LABEL@' -ErrorAction SilentlyContinue |
-      Where-Object { $_.DriveLetter } | Select-Object -First 1
+      Where-Object { $_.DriveLetter -and $_.DriveType -ne 'CD-ROM' } | Select-Object -First 1
     if ($volume) { return [string]$volume.DriveLetter }
     Start-Sleep -Seconds 1
   }
@@ -93,7 +98,12 @@ function Find-Stick {
 }
 
 if ($Register) {
-  New-Item -ItemType Directory -Force -Path $Folder | Out-Null
+  New-Item -ItemType Directory -Force -Path $Folder -ErrorAction Stop | Out-Null
+}
+# Apply the same protection on every start, even with no stick attached.
+$dir = $Folder
+@LOCK@
+if ($Register) {
   if ($PSCommandPath -ne $Self) { Copy-Item -Force $PSCommandPath $Self }
   $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $Self)
   $trigger = New-ScheduledTaskTrigger -AtStartup
@@ -135,6 +145,7 @@ foreach ($entry in Get-Content $runFile) {
 if ($restart) { shutdown.exe /r /t 10 /c 'Guesthouse restarts Windows to finish putting a driver in.' }
 "#
     .replace("@SAY@", &crate::install::windows::say_helper())
+    .replace("@LOCK@", crate::guest_channel::scripts::WIN_LOCK_FOLDER)
     .replace("@SELF@", START_TASK_FILE)
     .replace("@WAIT@", &STICK_WAIT_SECONDS.to_string())
     .replace("@LIMIT@", &TASK_LIMIT_MINUTES.to_string())

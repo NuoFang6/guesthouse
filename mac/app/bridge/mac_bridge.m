@@ -344,9 +344,9 @@ int gh_mac_quit_confirm(int running_count) {
         alert.messageText = running_count == 1
             ? @"A machine is still running."
             : [NSString stringWithFormat:@"%d machines are still running.", running_count];
-        alert.informativeText = @"They can keep running without the app, and the app will find them again when it opens.";
+        alert.informativeText = @"This choice applies to machines set to Default. Other machines follow their own close settings.";
         [alert addButtonWithTitle:@"Keep Running"];
-        [alert addButtonWithTitle:@"Shut Down All"];
+        [alert addButtonWithTitle:@"Shut Down"];
         [alert addButtonWithTitle:@"Cancel"];
         alert.showsSuppressionButton = YES;
         alert.suppressionButton.title = @"Don't ask again";

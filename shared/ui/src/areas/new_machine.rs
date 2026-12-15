@@ -110,6 +110,14 @@ pub struct ChoiceVm {
     pub subtitle: String,
 }
 
+/// Windows Arm64 on a Mac. The host owns the transfer and the decision about unrecognized media.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowsIsoVm {
+    pub paste: bool,
+    pub confirm: bool,
+    pub progress: Option<f32>,
+}
+
 /// The second step: what the disc or system makes, and the machine's details.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetailsVm {
@@ -120,6 +128,7 @@ pub struct DetailsVm {
     /// The desktop the installed system starts to.
     pub desktop: Option<ChoiceVm>,
     pub disc: Option<SourceRowVm>,
+    pub windows_iso: Option<WindowsIsoVm>,
     pub image: Option<SourceRowVm>,
     /// Play services, for Android: on or off, and its longer words behind the row's info button, open
     /// with `play_open`.
@@ -212,6 +221,8 @@ pub enum NewMachineAction {
     Cancel,
     ChooseDisc,
     DownloadDisc,
+    PasteWindowsLink(Secret),
+    TrustWindowsIso,
     ChooseImage,
     DownloadImage,
     TogglePlay,

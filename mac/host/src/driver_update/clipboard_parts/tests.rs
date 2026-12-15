@@ -119,8 +119,9 @@ fn every_line_the_helpers_entry_can_say_is_one_the_mac_reads() {
     let script = helper_script();
     assert!(script.contains(&format!(r"$Install = '{{0}}:\{CLIPBOARD_INSTALL_FILE}' -f $Drive")));
     assert!(!has_placeholder(&script));
-    let said = results(&script, &[("$Result", "guesthouse: clipboard-helper"), ("$code", "1")]);
-    assert_eq!(said.len(), 7, "{said:?}");
+    let said =
+        results(&script, &[("$Result", "guesthouse: clipboard-helper"), ("$code", "1"), ("$version", "4")]);
+    assert_eq!(said.len(), 10, "{said:?}");
     assert!(said.contains(&"guesthouse: clipboard-helper failed 0xportclosed".to_owned()));
     for line in said {
         assert!(parse(&line).helper.is_some(), "{line} is read");
@@ -146,14 +147,28 @@ fn the_install_script_opens_the_port_the_machine_has_to_the_people_signed_in_onl
     let port = format!(r"\\.\Global\{}", crate::launch::CLIPBOARD_PORT);
     assert!(install.contains(&format!("$port = '{port}'")), "the port the helper opens");
     assert!(helper.contains(&format!("PortPath = @\"{port}\"")), "the helper opens the same port");
-    // virtio-win's serial ports' device setup class (GUID_DEVCLASS_PORT_DEVICE in its source).
-    assert!(install.contains("[Guid]'6FDE7547-1B65-48ae-B628-80BE62016026'"));
-    // SYSTEM and administrators as the driver had them, read and write for INTERACTIVE, and no
-    // one else: not everyone, anonymous or the network.
-    assert!(install.contains("$portSecurity = 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)'"));
-    assert!(install.contains("$interactive = 'S-1-5-4'"));
-    // A port made before the change is made again, so the person need not restart Windows for it.
-    assert!(install.contains("pnputil.exe /restart-device"));
+    assert!(install.contains("$portSecurity = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFW;;;IU)'"));
+    assert!(install.contains("SetKernelObjectSecurity($handle"));
+    assert!(install.contains("GetKernelObjectSecurity($handle"));
+    assert!(!install.contains("SetClassRegistryProperty"));
+    assert!(!install.contains(crate::guest_channel::PORT_NAME));
+    assert_eq!(install.matches("com.ruxn.guesthouse.").count(), 1);
+    let agent = crate::guest_channel::scripts::WIN_AGENT_SCRIPT;
+    let grants = agent
+        .split("void GrantSessionPorts()")
+        .nth(1)
+        .unwrap()
+        .split("public static FileStream")
+        .next()
+        .unwrap();
+    assert!(grants.contains(r#"new string[] { "clipboard", "apps", "vdec" }"#));
+    assert!(!grants.contains("agent"));
+    let reset = clipboard_helper_files()[2].1;
+    assert!(reset.contains("D:P(A;;GA;;;SY)(A;;GA;;;BA)' + [char]0"));
+    assert!(reset.contains("$descriptor.GetSddlForm('Access') -ne $legacy.GetSddlForm('Access')"));
+    assert!(install.contains("-ResetPortClassOnly"));
+    assert!(helper_script().contains("$code -eq 3 -and !$AfterRestart"));
+    assert!(!parse("guesthouse: clipboard-helper restart ports").helper.unwrap().is_final());
 }
 
 #[test]
@@ -187,7 +202,7 @@ fn only_a_windows_machine_with_the_port_wants_the_parts_it_has_not_reported() {
     assert!(wanted(&dir, None).is_empty());
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), Part::ALL);
-    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v2"));
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v4"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::VirtioSerial]);
     keep_heard(&dir, &parse("guesthouse: virtio-serial ok 0.1.302"));
     assert!(wanted(&dir, Some(Guest::Windows)).is_empty());
@@ -239,6 +254,66 @@ fn old_install_records_offer_only_the_new_helper_until_its_own_confirmation() {
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::ClipboardHelper]);
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v2"));
+    assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::ClipboardHelper]);
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v4"));
     assert!(record(&dir).sign_in && wanted(&dir, Some(Guest::Windows)).is_empty());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_late_tools_update_restarts_the_clipboard_in_the_interactive_session() {
+    let install = clipboard_helper_files()[1].1;
+    let resume = install.split_once("if ($reset -eq 0 -and").unwrap().1;
+    assert!(install.find("Grant-Clipboard) -eq").unwrap() < install.find("$resume =").unwrap());
+    assert!(resume.contains("GHRUN.TXT"));
+    assert!(resume.contains("-UserId $desktop.UserName -LogonType Interactive -RunLevel Limited"));
+    assert!(resume.contains("New-ScheduledTaskAction -Execute $program"));
+    assert!(resume.contains("$_.SessionId -eq $desktop.SessionId -and $_.Path -eq $program"));
+    assert!(resume.contains("finally { Unregister-ScheduledTask -TaskName $resume"));
+    assert!(!resume.contains("-AtLogOn"));
+    assert!(clipboard_helper_files()[0].1.contains("new Mutex(true, OneASession"));
+}
+
+#[test]
+fn only_a_limited_desktop_task_can_retire_plain_legacy_osmose_shortcuts() {
+    let files = clipboard_helper_files();
+    let script = files[3].1;
+    assert!(files[1].1.contains("-Action @($prepare,$action) -Trigger"));
+    assert!(helper_script().contains("$task.Actions[-1].Execute -ne $osmose"));
+    for guard in [
+        "WindowsBuiltInRole]::Administrator",
+        "GetFolderPath('Startup')",
+        "GetFolderPath('DesktopDirectory')",
+        "'GuesthouseOsmose.exe'",
+        "'GuesthouseAppWindows.exe'",
+        "ReparsePoint",
+        "$link.Arguments -or $target -notin $targets",
+        r"Guesthouse\Previous Startup",
+    ] {
+        assert!(script.find(guard).unwrap() < script.find("[IO.File]::Move").unwrap(), "{guard}");
+    }
+    assert!(script.contains("$old.SessionId -eq $session -and $old.Path -eq $target"));
+    assert!(!script.contains("Remove-Item"));
+    assert!(!script.contains("Start-Process"));
+}
+
+#[test]
+fn osmose_is_replaced_and_runs_only_as_a_signed_in_user() {
+    let install = clipboard_helper_files()[1].1;
+    let stop = install.find("Stop-ScheduledTask").unwrap();
+    let copy = install.find("Copy-Item -LiteralPath $sourceExe -Destination $exe").unwrap();
+    let start = install.find("Register-ScheduledTask").unwrap();
+    assert!(stop < copy && copy < start);
+    for text in [
+        "$exe = Join-Path $folder 'GuesthouseOsmose.exe'",
+        "Get-FileHash -LiteralPath $exe",
+        "New-ScheduledTaskTrigger -AtLogOn",
+        "-GroupId 'S-1-5-32-545' -RunLevel Limited",
+        "New-ScheduledTaskAction -Execute $exe",
+    ] {
+        assert!(install.contains(text), "{text}");
+    }
+    assert!(!install.contains("Start-Process"));
+    assert!(helper_script().contains("$task.Principal.RunLevel -ne 'Limited'"));
+    assert!(parse("guesthouse: clipboard-helper ok ready-v40").helper.is_none());
 }

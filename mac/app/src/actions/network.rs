@@ -162,6 +162,23 @@ pub fn act(app: &mut App, action: NetworkAction) {
             let val = app.areas.network.typed.get(&(id.clone(), field)).cloned().unwrap_or_default();
             let mut net = entry.machine.network.clone();
             match field {
+                NetworkField::Drive if !entry.is_installing() && entry.machine.kind == "windows" => {
+                    let drive = match val.as_bytes() {
+                        [] => None,
+                        [letter] if letter.is_ascii_alphabetic() => {
+                            Some(char::from(letter.to_ascii_uppercase()))
+                        }
+                        _ => return app.set_toast("Enter A–Z or leave the drive letter blank.", true),
+                    };
+                    match guesthouse_core::share::set_drive(&dir, &id, drive) {
+                        Ok(()) => {
+                            app.areas.network.typed.remove(&(id, field));
+                            app.reload_machines();
+                        }
+                        Err(error) => app.set_toast(error, true),
+                    }
+                    return;
+                }
                 NetworkField::Bridge => {
                     net.bridge_interface = (!val.trim().is_empty()).then(|| val.trim().to_string());
                 }
@@ -212,13 +229,55 @@ pub fn act(app: &mut App, action: NetworkAction) {
                 save_network(app, &id, net);
             }
         }
+        NetworkAction::ClipboardMode(mode) => match clipboard::set_to_guest(&dir, &id, mode) {
+            Ok(()) => app.reload_machines(),
+            Err(e) => app.set_toast(e, true),
+        },
+        NetworkAction::ClipboardSwitch(switch, on) => match clipboard::set_switch(&dir, &id, switch, on) {
+            Ok(()) => app.reload_machines(),
+            Err(e) => app.set_toast(e, true),
+        },
         NetworkAction::ToggleClipboard => {
             match clipboard::set_enabled(&dir, &id, !entry.machine.clipboard_shared) {
                 Ok(()) => app.reload_machines(),
                 Err(e) => app.set_toast(e, true),
             }
         }
-        NetworkAction::ChooseFolder if !entry.is_busy() => {
+        NetworkAction::ToggleShareQuarantine
+            if matches!(entry.machine.kind.as_str(), "windows" | "linux")
+                && !entry.is_busy()
+                && !entry.is_installing() =>
+        {
+            match guesthouse_core::share::set_quarantine(&dir, &id, !entry.machine.share_quarantine) {
+                Ok(()) => app.reload_machines(),
+                Err(e) => app.set_toast(e, true),
+            }
+        }
+        NetworkAction::ToggleMacFolders | NetworkAction::MacFolderMode(_, _)
+            if entry.machine.kind == "windows"
+                && !entry.is_busy()
+                && !entry.is_installing()
+                && entry.machine.shared_folder.is_none() =>
+        {
+            use guesthouse_core::share::folders::{Mode, save};
+            let mut choice = entry.machine.mac_folders;
+            if let NetworkAction::MacFolderMode(index, mode) = action {
+                let Some(slot) = choice.modes.get_mut(index) else { return };
+                *slot = match mode {
+                    0 => Mode::Hidden,
+                    1 => Mode::ReadOnly,
+                    2 => Mode::Writable,
+                    _ => return,
+                };
+            } else {
+                choice.enabled = !choice.enabled;
+            }
+            match save(&dir, &id, choice) {
+                Ok(()) => app.reload_machines(),
+                Err(e) => app.set_toast(e, true),
+            }
+        }
+        NetworkAction::ChooseFolder if !entry.is_busy() && !entry.machine.mac_folders.enabled => {
             app.choose_paths(
                 PathRequest::new(
                     0,

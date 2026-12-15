@@ -36,6 +36,7 @@ typedef struct {
     void (*on_window_key_changed)(void *ctx, bool is_key);
     void (*on_size_settled)(void *ctx, double width, double height, int refresh_hz, double scale);
     void (*on_drop_files)(void *ctx, const char *paths_json);
+    void (*on_send_clipboard)(void *ctx);
     void (*on_visible)(void *ctx, bool visible);
     void (*on_release_leaving)(void *ctx);
     void (*on_send_keys_index)(void *ctx, int index);
@@ -51,6 +52,7 @@ typedef struct {
     void (*on_output_gain)(void *ctx, int level, bool muted);
     void (*on_output_retry)(void *ctx);
     void (*on_will_terminate)(void *ctx);
+    char *(*app_pins)(const char *folder); // JSON, freed by the caller.
 } GHScreenCallbacks;
 
 typedef struct GHScreenUI GHScreenUI;
@@ -153,13 +155,15 @@ char *gh_screen_prefs_string(const char *suite_or_null, const char *key, const c
 char *gh_screen_bundle_wording_path(void);
 
 int64_t gh_screen_pasteboard_change_count(void);
-uint8_t *gh_screen_read_item(bool rich, bool images, int *kind, size_t *len);
+unsigned gh_screen_board_formats(void);
+uint8_t *gh_screen_read_item(bool rich, bool images, bool imageOnly, int *kind, size_t *len);
 bool gh_screen_put_item(int kind, const uint8_t *bytes, size_t len);
 void gh_screen_confirm_files(GHScreenUI *ui, int64_t change);
 uint64_t gh_screen_drag_id(GHScreenUI *ui);
+bool gh_screen_drag_outside(GHScreenUI *ui, uint64_t drag);
 bool gh_screen_receive_files(GHScreenUI *ui, const char *json, uint64_t drag);
 int gh_screen_test_pasteboard(void);
-void gh_screen_pasteboard_set_string(const char *text);
+bool gh_screen_pasteboard_set_string(const char *text);
 
 /* Native self-tests called by Rust cargo test */
 int gh_screen_test_rgha_edr_and_metal(void);

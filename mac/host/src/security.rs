@@ -48,7 +48,7 @@ pub fn find_swtpm(exe: Option<&Path>, signed: bool) -> Option<PathBuf> {
         }
     }
     if !signed {
-        if let Some(env_path) = std::env::var_os("GUESTHOUSE_SWTPM")
+        if let Some(env_path) = crate::environment::development("GUESTHOUSE_SWTPM")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .filter(|p| p.is_file())
@@ -82,7 +82,7 @@ pub fn find_secure_boot_firmware(
         }
     }
     if !signed
-        && let Some(env_path) = std::env::var_os("GUESTHOUSE_SECURE_BOOT_CODE")
+        && let Some(env_path) = crate::environment::development("GUESTHOUSE_SECURE_BOOT_CODE")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .filter(|p| p.is_file())
@@ -100,8 +100,9 @@ fn default_firmware_dirs(exe: Option<&Path>, signed: bool) -> Vec<PathBuf> {
         dirs.push(contents.join("Resources/qemu"));
     }
     if !signed
-        && let Some(dir) =
-            std::env::var_os("GUESTHOUSE_FIRMWARE_DIR").filter(|s| !s.is_empty()).map(PathBuf::from)
+        && let Some(dir) = crate::environment::development("GUESTHOUSE_FIRMWARE_DIR")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
     {
         dirs.push(dir);
     }

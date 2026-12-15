@@ -4,8 +4,8 @@
 //! given QEMU's silent backend (`launch::qemu_args`) the next time the machine starts.
 
 use crate::store::{self, MACHINE_FILE};
-use guesthouse_basics::json_file::write_json;
 use serde_json::Value;
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 
@@ -13,11 +13,12 @@ use std::path::Path;
 pub fn set_enabled(machines: &Path, id: &str, on: bool) -> Result<(), String> {
     let machine = store::find(machines, id)?;
     let path = Path::new(&machine.folder).join(MACHINE_FILE);
-    let text = fs::read_to_string(&path).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
+    let text = store::read_settings(&path).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: Value =
         serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
     settings["sound"] = on.into();
-    write_json(&path, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
+    crate::create::write_settings(Path::new(&machine.folder), &settings)
+        .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
 }
 
 #[cfg(test)]

@@ -10,6 +10,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// Guest copies may be sent explicitly, but are never automatically offered to another machine.
+#define GHGuestCopyType @"com.ruxn.guesthouse.guest-copy"
+BOOL GHShareableBoard(NSPasteboard *board);
+BOOL GHClipboardShortcut(NSEventModifierFlags flags, NSString *key);
+void GHSendClipboard(NSWindow *window, GHScreenCallbacks cb);
+
 #ifdef GH_TEST_FULL_DRAG
 NSPasteboard *GHSessionBoard(void);
 void GHTestAttach(GHScreenUI *ui);
@@ -75,6 +81,7 @@ void GHToggleFullscreen(NSWindow *window, NSString * _Nullable monitor);
 
 NSMenu * _Nullable GHAppsDockMenu(void);
 BOOL GHAppsActive(void);
+BOOL GHAppWindowFocused(void);
 @interface GHAppDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic, assign) double quitAfterSecs;
 @property (nonatomic, assign, nullable) void (*onReady)(void * _Nullable);

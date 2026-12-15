@@ -5,7 +5,7 @@
 # Gives Windows the password it signs in with by itself as the LSA secret DefaultPassword, which only
 # SYSTEM can read, as Sysinternals' Autologon does. Winlogon takes it from there when its registry
 # key has no DefaultPassword value. Says whether Windows took it.
-function Save-LogonSecret([string]$Secret) {
+function Save-LogonSecret([string]$Secret, [switch]$Clear) {
     if (-not ('Guesthouse.LogonSecret' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -18,6 +18,7 @@ public struct UnicodeText { public ushort Length; public ushort MaximumLength; p
 public struct ObjectAttributes { public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }
 [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr system, ref ObjectAttributes attributes, uint access, out IntPtr policy);
 [DllImport("advapi32.dll")] static extern uint LsaStorePrivateData(IntPtr policy, ref UnicodeText key, ref UnicodeText data);
+[DllImport("advapi32.dll")] static extern uint LsaStorePrivateData(IntPtr policy, ref UnicodeText key, IntPtr data);
 [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr policy);
 const uint CreateSecret = 0x20;
 static UnicodeText Text(string value) {
@@ -28,18 +29,25 @@ static UnicodeText Text(string value) {
     return text;
 }
 // 0 once Windows has it, or the status it said.
-public static uint Store(string name, string value) {
+public static uint Store(string name, string value, bool clear) {
     ObjectAttributes attributes = new ObjectAttributes();
     attributes.Length = Marshal.SizeOf(typeof(ObjectAttributes));
     IntPtr policy;
     uint status = LsaOpenPolicy(IntPtr.Zero, ref attributes, CreateSecret, out policy);
     if (status != 0) return status;
     UnicodeText key = Text(name);
-    UnicodeText data = Text(value);
-    try { return LsaStorePrivateData(policy, ref key, ref data); }
+    UnicodeText data = new UnicodeText();
+    try {
+        if (clear) {
+            uint result = LsaStorePrivateData(policy, ref key, IntPtr.Zero);
+            return result == 0xC0000034 ? 0u : result; // STATUS_OBJECT_NAME_NOT_FOUND
+        }
+        data = Text(value);
+        return LsaStorePrivateData(policy, ref key, ref data);
+    }
     finally {
         Marshal.FreeHGlobal(key.Buffer);
-        Marshal.ZeroFreeGlobalAllocUnicode(data.Buffer);
+        if (data.Buffer != IntPtr.Zero) Marshal.ZeroFreeGlobalAllocUnicode(data.Buffer);
         LsaClose(policy);
     }
 }
@@ -47,7 +55,7 @@ public static uint Store(string name, string value) {
 }
 '@
     }
-    [Guesthouse.LogonSecret]::Store('DefaultPassword', $Secret) -eq 0
+    [Guesthouse.LogonSecret]::Store('DefaultPassword', $Secret, $Clear.IsPresent) -eq 0
 }
 
 # A DefaultPassword value in Winlogon's key, $Key, which every account may read, as Windows' own

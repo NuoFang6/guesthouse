@@ -66,6 +66,11 @@ impl Transport for FakeNetwork {
         vec![stand_in_key().1.as_str()]
     }
 
+    /// Its lists of checksums are made up here, so no publisher signed them.
+    fn checks_publisher_signatures(&self) -> bool {
+        false
+    }
+
     fn head(&mut self, url: &str) -> Result<Head, FetchError> {
         Ok(Head { length: Some(Self::body(url).len() as u64), ranges: true })
     }
@@ -155,6 +160,11 @@ impl Transport for FakeSite {
     /// The stand-in key, which its manifests are signed with: it never reaches the network.
     fn release_keys(&self) -> Vec<&'static str> {
         vec![stand_in_key().1.as_str()]
+    }
+
+    /// Its lists of checksums are made up here, so no publisher signed them.
+    fn checks_publisher_signatures(&self) -> bool {
+        false
     }
 
     fn head(&mut self, url: &str) -> Result<Head, FetchError> {
@@ -317,6 +327,18 @@ impl MachineControl for FakeGuest {
             .iter()
             .find(|(path, _)| path == super::windows::LANGUAGES_FILE)
             .and_then(|(_, bytes)| super::windows::disc_ui_language(bytes)))
+    }
+
+    fn windows_tools(&mut self, _: &str) -> Option<crate::guest_channel::health::Tools> {
+        use crate::guest_channel::health::{State, Tools};
+        Some(Tools {
+            version: [0, 3, 240, 0],
+            graphics: State::Ready,
+            clipboard: State::Ready,
+            osmose: State::Installed,
+            ssh: State::Missing,
+            ..Tools::default()
+        })
     }
 
     fn windows_helper(&mut self, _: &str) -> Result<u64, String> {

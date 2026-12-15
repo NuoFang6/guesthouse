@@ -7,7 +7,7 @@ use std::thread;
 use guesthouse_core::install::plan::Guest;
 use guesthouse_core::install::steps::firmware_dirs_of;
 use guesthouse_core::install::ubuntu::Desktop;
-use guesthouse_core::install::{machine, windows};
+use guesthouse_core::install::{machine, password, windows};
 use guesthouse_core::protocol::{Op, Secret as WireSecret};
 use guesthouse_core::tools::{self, Tool};
 use guesthouse_core::{carry, create, lab};
@@ -69,14 +69,8 @@ impl Default for LinuxChoice {
     }
 }
 
-#[derive(Default)]
-pub enum WindowsDisc {
-    #[default]
-    Empty,
-    Checking,
-    Invalid(String),
-    Ready(windows::Installer),
-}
+mod windows_iso;
+pub use windows_iso::WindowsDisc;
 
 #[derive(Default)]
 pub struct NewMachineState {
@@ -86,6 +80,7 @@ pub struct NewMachineState {
     pub name: String,
     pub source_path: String,
     pub windows_disc: WindowsDisc,
+    pub microsoft: Option<&'static str>,
     pub place: String,
     pub cores: u32,
     pub ram_gb: u32,
@@ -107,8 +102,30 @@ pub enum PathFor {
 }
 
 impl NewMachineState {
+    pub fn close(&mut self) {
+        self.open = false;
+        self.windows_disc = WindowsDisc::Empty;
+        self.microsoft = None;
+        self.password = String::new();
+        self.show_password = false;
+    }
+
+    pub fn linux_account_problems(&self) -> (Option<String>, Option<String>) {
+        (
+            password::check_account(self.linux.guest, self.user.trim()).err(),
+            password::check(&self.password).err(),
+        )
+    }
+
+    pub fn linux_size_problem(&self, (cores, memory): (u32, u64)) -> Option<String> {
+        if !matches!(self.kind, Some(MacNewKind::Linux | MacNewKind::LinuxIso)) {
+            return None;
+        }
+        create::hardware_problems(self.cores, u64::from(self.ram_gb) * 1024, cores, memory).into_iter().next()
+    }
+
     pub fn windows_ready(&self, (cores, memory): (u32, u64)) -> bool {
-        matches!(self.windows_disc, WindowsDisc::Ready(_))
+        matches!(self.windows_disc, WindowsDisc::Ready(..))
             && !self.source_path.is_empty()
             && (2..=cores).contains(&self.cores)
             && (4..=memory.saturating_sub(2048) / 1024).contains(&u64::from(self.ram_gb))
@@ -128,6 +145,7 @@ pub fn open(app: &mut App) {
         name: "Windows 11".into(),
         source_path: String::new(),
         windows_disc: WindowsDisc::Empty,
+        microsoft: None,
         place: String::new(),
         cores: 4,
         ram_gb: 8,
@@ -155,7 +173,7 @@ pub fn act(app: &mut App, action: NewMachineAction) {
         NewMachineAction::Pick(idx) => {
             if let Some(&kind) = MacNewKind::ALL.get(idx) {
                 if kind == MacNewKind::Import {
-                    app.areas.new_machine.open = false;
+                    app.areas.new_machine.close();
                     app.choose_paths(
                         PathRequest {
                             title: Some("Import Machine (.guesthouse)".into()),
@@ -179,10 +197,22 @@ pub fn act(app: &mut App, action: NewMachineAction) {
                 let st = &mut app.areas.new_machine;
                 st.source_path.clear();
                 st.windows_disc = WindowsDisc::Empty;
+                st.microsoft = None;
                 st.kind = Some(kind);
+                st.remote_desktop = false;
+                st.ssh = false;
+                st.lean = false;
+                if matches!(kind, MacNewKind::Linux | MacNewKind::LinuxIso) {
+                    (st.cores, st.ram_gb, st.disk_gb) = machine::linux_sizes(host_cores, host_mem_mb);
+                }
                 if kind == MacNewKind::Linux && st.user.is_empty() && st.password.is_empty() {
-                    st.user = std::env::var("USER").unwrap_or_else(|_| "user".into());
-                    st.password = format!("gh-{}", std::process::id());
+                    let name = windows::mac_user().to_ascii_lowercase();
+                    st.user = if password::check_account(st.linux.guest, &name).is_ok() {
+                        name
+                    } else {
+                        "user".into()
+                    };
+                    st.password = password::generate();
                 }
                 if kind == MacNewKind::Windows {
                     st.user.clear();
@@ -191,9 +221,6 @@ pub fn act(app: &mut App, action: NewMachineAction) {
                     st.cores = cores;
                     st.ram_gb = ram;
                     st.disk_gb = disk;
-                    st.remote_desktop = false;
-                    st.ssh = false;
-                    st.lean = false;
                 }
                 app.areas.new_machine.name = match kind {
                     MacNewKind::Windows => "Windows 11".into(),
@@ -218,9 +245,23 @@ pub fn act(app: &mut App, action: NewMachineAction) {
         NewMachineAction::DownloadDisc if app.areas.new_machine.kind == Some(MacNewKind::Linux) => {
             app.areas.new_machine.source_path.clear();
         }
-        NewMachineAction::DownloadDisc if windows => app.shell.open_url(windows::INSTALLER_PAGE),
-        NewMachineAction::Back => app.areas.new_machine.kind = None,
-        NewMachineAction::Cancel => app.areas.new_machine.open = false,
+        NewMachineAction::DownloadDisc
+        | NewMachineAction::PasteWindowsLink(_)
+        | NewMachineAction::TrustWindowsIso
+            if windows =>
+        {
+            windows_iso::act(app, action)
+        }
+        NewMachineAction::Back => {
+            let st = &mut app.areas.new_machine;
+            st.kind = None;
+            st.windows_disc = WindowsDisc::Empty;
+            st.microsoft = None;
+            st.password = String::new();
+            st.user.clear();
+            st.show_password = false;
+        }
+        NewMachineAction::Cancel => app.areas.new_machine.close(),
         NewMachineAction::ChooseDisc => {
             let mut request = PathRequest::new(
                 0,
@@ -270,16 +311,16 @@ pub fn act(app: &mut App, action: NewMachineAction) {
             let st = &mut app.areas.new_machine;
             st.disk_gb = st.disk_gb.saturating_add_signed(delta).clamp(if windows { 64 } else { 16 }, 1024);
         }
-        NewMachineAction::ToggleRemoteDesktop => {
+        NewMachineAction::ToggleRemoteDesktop if windows => {
             app.areas.new_machine.remote_desktop = !app.areas.new_machine.remote_desktop;
         }
-        NewMachineAction::ToggleSsh => {
+        NewMachineAction::ToggleSsh if windows => {
             app.areas.new_machine.ssh = !app.areas.new_machine.ssh;
         }
         NewMachineAction::TogglePassword => {
             app.areas.new_machine.show_password = !app.areas.new_machine.show_password;
         }
-        NewMachineAction::ToggleLean => {
+        NewMachineAction::ToggleLean if windows => {
             app.areas.new_machine.lean = !app.areas.new_machine.lean;
         }
         NewMachineAction::Create => submit_create(app),
@@ -313,6 +354,10 @@ fn submit_create(app: &mut App) {
         app.set_toast("Check the Windows ISO and the machine sizes before continuing.", true);
         return;
     }
+    if let Some(problem) = st.linux_size_problem(host_limits(app)) {
+        app.set_toast(problem, true);
+        return;
+    }
     if let Some(err) = create::name_problem(&dir, None, st.name.trim()) {
         app.set_toast(err, true);
         return;
@@ -321,15 +366,33 @@ fn submit_create(app: &mut App) {
     match kind {
         MacNewKind::Windows | MacNewKind::Linux => {
             let express = kind == MacNewKind::Windows;
-            let pw = if express { "" } else { st.password.trim() };
-            if !pw.is_empty() && !st.user.trim().is_empty() {
-                app.shell.keychain_save(
-                    keychain_service(app.custom_support_dir),
+            if !express {
+                let (user, password) = st.linux_account_problems();
+                if let Some(problem) = user.or(password) {
+                    app.set_toast(problem, true);
+                    return;
+                }
+            }
+            let keychain_id = if express {
+                None
+            } else {
+                let mut id = [0u8; 16];
+                // SAFETY: the buffer is writable for exactly id.len() bytes.
+                unsafe { libc::arc4random_buf(id.as_mut_ptr().cast(), id.len()) };
+                if !app.shell.keychain_save(
+                    &keychain_service(app.custom_support_dir, Some(id)),
                     st.user.trim(),
                     &format!("Guesthouse — {}", st.name.trim()),
-                    pw,
-                );
-            }
+                    &st.password,
+                ) {
+                    app.set_toast(
+                        "Could not save the password. Unlock your Mac keychain and try again.",
+                        true,
+                    );
+                    return;
+                }
+                Some(id)
+            };
             let file = (!st.source_path.is_empty()).then(|| st.source_path.clone());
             let disk_folder = (!st.place.is_empty()).then(|| st.place.clone());
             let guest = if kind == MacNewKind::Windows { Guest::Windows } else { st.linux.guest };
@@ -348,14 +411,17 @@ fn submit_create(app: &mut App) {
                 disk_gb: Some(u64::from(st.disk_gb)),
                 desktop: (kind == MacNewKind::Linux).then(|| st.linux.desktop.word().into()),
                 windows_express: express,
-                account: (!express && !st.user.trim().is_empty()).then(|| st.user.trim().to_string()),
-                password: (!pw.is_empty()).then(|| WireSecret(pw.to_string())),
-                remote_desktop: Some(st.remote_desktop),
-                ssh: Some(st.ssh),
+                keep_windows_auto_logon: false,
+                windows_sha256: st.windows_disc.approved(),
+                account: (!express).then(|| st.user.trim().to_string()),
+                keychain_id,
+                password: (!express).then(|| WireSecret(st.password.clone())),
+                remote_desktop: Some(express && st.remote_desktop),
+                ssh: Some(express && st.ssh),
                 disk_folder,
-                lean: Some(st.lean),
+                lean: Some(express && st.lean),
             });
-            app.areas.new_machine.open = false;
+            app.areas.new_machine.close();
             app.set_toast("Starting installation…", false);
         }
         MacNewKind::Disk | MacNewKind::LinuxIso => {
@@ -395,7 +461,7 @@ fn submit_create(app: &mut App) {
                     app.areas.new_machine.creating = false;
                     match res {
                         Ok(id) => {
-                            app.areas.new_machine.open = false;
+                            app.areas.new_machine.close();
                             app.selected = Some(id.clone());
                             app.reload_machines();
                             if kind == MacNewKind::LinuxIso {
@@ -447,7 +513,7 @@ pub fn firmware_dirs_for(app: &App) -> Vec<PathBuf> {
     let qemu = app.resolved_tool(Tool::PvgQemu).or_else(|| app.resolved_tool(Tool::Qemu)).map(PathBuf::from);
     let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
     let env_dir = (!app.shell.is_signed_build())
-        .then(|| std::env::var_os("GUESTHOUSE_FIRMWARE_DIR"))
+        .then(|| guesthouse_core::environment::development("GUESTHOUSE_FIRMWARE_DIR"))
         .flatten()
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from);
@@ -490,32 +556,7 @@ pub fn chosen_path(app: &mut App, target: PathFor, paths: Vec<PathBuf>) {
     };
     match target {
         PathFor::Disc if app.areas.new_machine.kind == Some(MacNewKind::Windows) => {
-            let path = first.to_string_lossy().into_owned();
-            let st = &mut app.areas.new_machine;
-            st.source_path = path.clone();
-            st.windows_disc = WindowsDisc::Checking;
-            let started = super::work::run(
-                app,
-                super::work::Key::NewMachine,
-                super::work::Kind::CheckInstaller,
-                move || windows::inspect_installer(&first),
-                move |app, result| {
-                    let st = &mut app.areas.new_machine;
-                    if st.kind == Some(MacNewKind::Windows)
-                        && st.source_path == path
-                        && matches!(st.windows_disc, WindowsDisc::Checking)
-                    {
-                        st.windows_disc = match result {
-                            Ok(disc) => WindowsDisc::Ready(disc),
-                            Err(why) => WindowsDisc::Invalid(why),
-                        };
-                    }
-                },
-            );
-            if !started {
-                app.areas.new_machine.windows_disc =
-                    WindowsDisc::Invalid("Choose the ISO again once the previous check finishes.".into());
-            }
+            windows_iso::choose(app, first);
         }
         PathFor::Disc => {
             app.areas.new_machine.source_path = first.to_string_lossy().into_owned();

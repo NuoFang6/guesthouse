@@ -420,7 +420,7 @@ fn symbol<T: Copy>(handle: *mut c_void, name: &CStr) -> Result<T, String> {
 /// A tuning number of kosm_host_config from the environment (the ring thread's spin and naps);
 /// unset or not a number: 0, the dylib's default.
 fn tuning(name: &str) -> u32 {
-    std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(0)
+    guesthouse_helper_mac::environment::text(name).and_then(|value| value.parse().ok()).unwrap_or(0)
 }
 
 /// The file name of the dylib when it comes beside this program.
@@ -429,7 +429,7 @@ pub const BUNDLED: &str = "libkosm_host.dylib";
 /// The dylib's path: the environment's if it names one (set but empty: none), else the one beside
 /// this program if it is there.
 pub fn wanted() -> Option<std::ffi::OsString> {
-    choose(std::env::var_os(ENV), bundled)
+    choose(guesthouse_helper_mac::environment::development(ENV), bundled)
 }
 
 /// The variable's value if it is set (empty: none), else what `beside` finds.
@@ -455,13 +455,17 @@ fn bundled() -> Option<std::path::PathBuf> {
 /// (the dylib's own default). The dylib keeps its archives in the folder of that name without the
 /// extension (`kosm/kosm-pipelines/`), capped and cleaned by itself.
 fn archive(path: &std::ffi::OsStr) -> Option<CString> {
-    if let Some(value) = std::env::var_os(ENV_ARCHIVE) {
+    if let Some(value) = guesthouse_helper_mac::environment::development(ENV_ARCHIVE) {
         return CString::new(value.as_bytes()).ok();
     }
-    if std::env::var_os(ENV).is_some() || bundled().is_none_or(|beside| beside.as_os_str() != path) {
+    if guesthouse_helper_mac::environment::development(ENV).is_some()
+        || bundled().is_none_or(|beside| beside.as_os_str() != path)
+    {
         return None;
     }
-    let support = match std::env::var_os("GUESTHOUSE_SUPPORT_DIR").filter(|dir| !dir.is_empty()) {
+    let support = match guesthouse_helper_mac::environment::development("GUESTHOUSE_SUPPORT_DIR")
+        .filter(|dir| !dir.is_empty())
+    {
         Some(dir) => std::path::PathBuf::from(dir),
         None => {
             std::path::PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/Guesthouse")
@@ -583,7 +587,8 @@ pub fn start(
         display: modes.map(|_| display as DisplayFn),
         // The exporter owns its slots.
         owned_scanout_flags: if shows && own_texture.is_some() {
-            let hdr10 = std::env::var("GUESTHOUSE_KOSM_HDR10").as_deref() == Ok("1");
+            let hdr10 =
+                guesthouse_helper_mac::environment::text("GUESTHOUSE_KOSM_HDR10").as_deref() == Some("1");
             KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16 | (u64::from(hdr10) << 1)
         } else {
             0
@@ -601,7 +606,9 @@ pub fn start(
         let whole = if modes.is_some() { ", whole (frames, cursor, modes)" } else { "" };
         eprintln!("pvg-host: kosm: the display is offered{whole}");
     }
-    let every = std::env::var(ENV_STATS_MS).ok().and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+    let every = guesthouse_helper_mac::environment::text(ENV_STATS_MS)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
     let reporter = (every > 0).then(|| {
         let flag = Arc::new(AtomicBool::new(false));
         let thread = report(Handle(host), stats, Duration::from_millis(every), Arc::clone(&flag));

@@ -39,7 +39,14 @@ build `guesthouse-fs-pci` alongside 9p. This adds `guesthouse-fsd` beside QEMU
 and the [Linux mount service](../../mac/README.md#experimental-virtio-fs-for-linux)
 under `Resources/virtiofs/` in the helpers folder. To omit the device and
 remove these files from a reused helpers folder, set `QEMU_VIRTIOFS=disabled`.
-Guesthouse continues to select 9p by default.
+Guesthouse selects 9p with `security_model=mapped-xattr` by default. Keep the
+extended attributes when moving the share. New guest symlinks are regular
+files containing the target on the Mac. Existing Mac symlinks and permissions
+are left in place. Patch 0027 refuses hard links for this backend.
+With Quarantine Guest Files enabled for a writable share, patch 0028 adds
+`security_model=mapped-xattr-quarantine`. The equivalent VirtIO-FS property
+is `quarantine=on`. Both require the matching QEMU build. They mark files on
+creation and on opening for writing, including files used for build output.
 
 The Linux VirtIO-FS driver mounts the tag `guesthouse-fs`. By default the
 device starts `guesthouse-fsd --sandbox PATH` and the service rejects mutations
@@ -50,7 +57,8 @@ mounts the same tag read-write. Keep QEMU and the helper together. An old
 read-only helper rejects the new argument.
 
 The independent device property `project=on` selects `--sandbox-project` or
-`--sandbox-project-rw`. Both expose dot names and present the Mac owner's bits
+`--sandbox-project-rw`. Both expose dot names and present guest owner bits
+(the Mac owner's bits until the guest sets its own)
 with guest UID and GID 1000. The host settings bind each grant to the selected
 path, device and inode. These choices leave the mount tag unchanged.
 
@@ -89,11 +97,13 @@ the Mac user's directory without following symlinks and applies a deny-by-defaul
 Seatbelt profile. It passes the path from the open directory as a parameter.
 All profiles allow data and metadata reads under that path. Ordinary writable
 shares allow data writes, creation and removal below the root. Rename uses
-those permissions. Writable projects also need chmod and futimens. On macOS
+those permissions. Writable projects also need futimens. On macOS
 27.2.1 futimens needs the general file-write permission, which is scoped to
 descendants of the selected root. The profile explicitly denies changes to
-ownership, ACLs, flags, extended attributes and set-ID bits. The handler
-limits metadata updates to owner mode and access and modification times.
+ownership, ACLs, flags, modes and set-ID bits. Writable projects may set the
+single extended attribute `com.ruxn.guesthouse.project-mode` below the root.
+The handler uses it for the guest's owner bits.
+Quarantine mode also allows writing `com.apple.quarantine` under the root.
 The helper redirects standard error to `/dev/null` after startup, leaving only
 `/dev/null`, the export and the two QEMU pipes.
 If the private macOS interface `sandbox_init_with_parameters` is missing or

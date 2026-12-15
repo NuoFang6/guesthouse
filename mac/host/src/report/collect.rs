@@ -11,7 +11,7 @@ use super::Request;
 use guesthouse_report_core::trim::FIRST_LIMIT;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 
 /// What a report has found so far.
@@ -284,7 +284,8 @@ fn crashes(found: &mut Collection, home: &Path) {
 
 /// Runs a program and returns what it wrote, or none if it could not run or took too long.
 fn run_limited(program: &str, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(program)
+    let mut child = crate::environment::Child::Tool
+        .command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

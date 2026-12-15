@@ -71,7 +71,7 @@ pub fn run(args: &[String]) -> i32 {
 
 /// The mutex `Local\GuesthouseSession-SID`, owned, when this made it; nothing when another helper of
 /// this account's has it in this session.
-fn one_a_session(sid: &str) -> Result<Option<HANDLE>, ()> {
+pub(crate) fn one_a_session(sid: &str) -> Result<Option<HANDLE>, ()> {
     let name: Vec<u16> = format!(r"Local\GuesthouseSession-{sid}").encode_utf16().chain([0]).collect();
     // SAFETY: clears the calling thread's last error, which says below whether the mutex was there.
     unsafe { SetLastError(0) };
@@ -88,6 +88,18 @@ fn one_a_session(sid: &str) -> Result<Option<HANDLE>, ()> {
         return Ok(None);
     }
     Ok(Some(mutex))
+}
+
+#[test]
+fn the_osmose_mutex_excludes_a_second_launch_until_exit() {
+    let name = format!("Osmose-Test-{}", std::process::id());
+    let first = one_a_session(&name).unwrap().unwrap();
+    assert!(one_a_session(&name).unwrap().is_none());
+    // SAFETY: this test owns the only open handle.
+    unsafe { CloseHandle(first) };
+    let next = one_a_session(&name).unwrap().unwrap();
+    // SAFETY: this test owns the new handle.
+    unsafe { CloseHandle(next) };
 }
 
 /// Where the service said its pipe is, or nothing while it hasn't.

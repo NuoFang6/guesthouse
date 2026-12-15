@@ -66,17 +66,20 @@ function Fail([long]$code, [string]$why) {
     throw $why
 }
 
-# The certificate may name what it is for. If it does, it is for signing code and nothing else.
+# The certificate names what it is for: signing code and nothing else. One that names no use is
+# good for every use once it is a trusted root (a web server's too), so it is not trusted either.
 function Test-CodeSigningOnly([string]$path) {
     $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $path
+    $named = $false
     foreach ($extension in $cert.Extensions) {
         if ($extension -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) {
             foreach ($use in $extension.EnhancedKeyUsages) {
                 if ($use.Value -ne '1.3.6.1.5.5.7.3.3') { return $false }
+                $named = $true
             }
         }
     }
-    return $true
+    return $named
 }
 
 # A test-signed package: its certificate trusted, test signing on. Says whether a restart is owed.

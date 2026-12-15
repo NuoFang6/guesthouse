@@ -39,6 +39,8 @@ impl Step {
 pub enum PageState {
     #[serde(rename = "paused")]
     Paused,
+    #[serde(rename = "unresponsive")]
+    Unresponsive,
     #[serde(untagged)]
     Shared(State),
 }
@@ -64,6 +66,7 @@ pub fn is_alive(state: impl Into<PageState>) -> bool {
     matches!(
         state.into(),
         PageState::Paused
+            | PageState::Unresponsive
             | PageState::Shared(State::Starting | State::Running | State::Stopping | State::StoppingStalled)
     )
 }
@@ -74,7 +77,7 @@ pub fn next_step(state: impl Into<PageState>) -> Option<Step> {
     match state.into() {
         PageState::Paused => Some(Step::Continue),
         PageState::Shared(State::Running) => Some(Step::OpenScreen),
-        PageState::Shared(State::StoppingStalled) => Some(Step::ForceOff),
+        PageState::Unresponsive | PageState::Shared(State::StoppingStalled) => Some(Step::ForceOff),
         PageState::Shared(State::Off | State::Failed) => Some(Step::Start),
         _ => None,
     }
@@ -84,14 +87,17 @@ pub fn next_step(state: impl Into<PageState>) -> Option<Step> {
 pub fn can_force_off(state: impl Into<PageState>) -> bool {
     matches!(
         state.into(),
-        PageState::Paused | PageState::Shared(State::Starting | State::Running | State::StoppingStalled)
+        PageState::Paused
+            | PageState::Unresponsive
+            | PageState::Shared(State::Starting | State::Running | State::StoppingStalled)
     )
 }
 
 /// A machine the app runs shows its screen while it is up; one run by hand shows it whenever it
 /// has one.
 pub fn can_open_screen(has_screen: bool, startable: bool, state: impl Into<PageState>) -> bool {
-    has_screen && (!startable || is_alive(state))
+    let state = state.into();
+    has_screen && state != PageState::Unresponsive && (!startable || is_alive(state))
 }
 
 /// Start works for a machine the app can start, with nothing in the way, while the agent is there

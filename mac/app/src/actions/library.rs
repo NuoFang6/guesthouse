@@ -125,9 +125,19 @@ pub fn chosen_install_installer(app: &mut App, machine_id: &str, path: PathBuf) 
 
 fn install_password_for(app: &App, machine_id: &str) -> Option<WireSecret> {
     let entry = app.entry(machine_id)?;
-    let account = entry.install.as_ref()?.account.as_str();
-    if account.is_empty() {
+    let info = entry.install.as_ref()?;
+    if !info.needs_answer_password() {
         return None;
     }
-    app.shell.keychain_read(keychain_service(app.custom_support_dir), account).map(WireSecret)
+    saved_password(app, info).map(WireSecret)
+}
+
+pub(crate) fn saved_password(
+    app: &App,
+    info: &guesthouse_core::install::state::InstallInfo,
+) -> Option<String> {
+    if info.account.is_empty() || info.windows_express {
+        return None;
+    }
+    app.shell.keychain_read(&keychain_service(app.custom_support_dir, info.keychain_id), &info.account)
 }

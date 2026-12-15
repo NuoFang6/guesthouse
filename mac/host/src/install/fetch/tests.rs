@@ -314,3 +314,37 @@ fn what_curl_is_told_is_read_for_the_size_and_for_ranges() {
     let moved = read_head("HTTP/2 302\r\ncontent-length: 0\r\n\r\nHTTP/2 200\r\ncontent-length: 77\r\n\r\n");
     assert_eq!(moved.length, Some(77));
 }
+
+#[test]
+fn a_cached_image_is_checked_again_and_repaired_after_disk_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    for digest in [sum(CONTENT), crate::install::fake::sha512_hex(CONTENT)] {
+        let mut transport = Fake::new(CONTENT);
+        let req = request(dir.path(), &digest);
+        let image = dir.path().join(req.name);
+        download(&mut transport, &req, &mut |_, _| true).unwrap();
+        fs::write(&image, b"incomplete local copy").unwrap();
+        transport.calls.clear();
+        download(&mut transport, &req, &mut |_, _| true).unwrap();
+        assert_eq!(transport.calls, [0]);
+        assert_eq!(fs::read(&image).unwrap(), CONTENT);
+    }
+}
+
+#[test]
+fn redirects_do_not_supply_the_final_servers_length_or_range_support() {
+    for newline in ["\r\n", "\n"] {
+        let headers = [
+            "HTTP/2 302",
+            "content-length: 0",
+            "accept-ranges: bytes",
+            "",
+            "HTTP/2 200",
+            "transfer-encoding: chunked",
+            "",
+            "",
+        ]
+        .join(newline);
+        assert_eq!(read_head(&headers), Head { length: None, ranges: false });
+    }
+}

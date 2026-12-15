@@ -43,6 +43,9 @@ fn compile(source: &str, arc: bool, out: &Path) -> PathBuf {
     let object = out.join(format!("{stem}.o"));
     let mut command = Command::new("xcrun");
     command.arg("clang").args(WARNINGS).arg("-g").arg("-Ishim");
+    if env::var("PROFILE").as_deref() == Ok("debug") {
+        command.arg("-DGH_DEVELOPMENT");
+    }
     if arc {
         command.arg("-fobjc-arc");
     }

@@ -14,7 +14,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 /// How long QEMU has to open its socket, to answer one command, and to copy the whole image.
@@ -44,14 +44,52 @@ pub fn qemu_args(source: &Path, socket: &Path) -> Vec<String> {
     ]
 }
 
+/// What in a qcow2 image's header makes QEMU open another file of the Mac by a path the image
+/// chose, if anything does: a backing file, or an external data file (the header's incompatible
+/// feature bit 2, from version 3). Either would put that file's bytes on the new disk, where the
+/// guest reads them. The images taken here are whole in one file.
+pub fn names_another_file(header: &[u8]) -> Option<&'static str> {
+    let number = |at: usize, len: usize| {
+        header
+            .get(at..at + len)
+            .map(|bytes| bytes.iter().fold(0u64, |sum, byte| (sum << 8) | u64::from(*byte)))
+    };
+    if number(8, 8)? != 0 || number(16, 4)? != 0 {
+        return Some("a backing file");
+    }
+    if number(4, 4)? >= 3 && number(72, 8).is_none_or(|features| features & 0b100 != 0) {
+        return Some("an external data file");
+    }
+    None
+}
+
+fn refuse_another_file(source: &Path) -> Result<(), String> {
+    let mut header = Vec::new();
+    File::open(source)
+        .and_then(|file| io::Read::read_to_end(&mut io::Read::take(file, 104), &mut header))
+        .map_err(|e| format!("Cannot read {}: {e}", source.display()))?;
+    if header.len() < 20 {
+        return Err(format!("{} is too short for a disk image.", source.display()));
+    }
+    match names_another_file(&header) {
+        Some(what) => Err(format!(
+            "{} names {what}. Guesthouse opens only images that are whole in one file.",
+            source.display()
+        )),
+        None => Ok(()),
+    }
+}
+
 /// The raw disk `target` from the qcow2 image `source`, as large as the image says, through the
 /// QEMU at `qemu`, whose QMP socket is `socket` while it runs. `target` must not be there.
 pub fn qcow2_to_raw(qemu: &Path, source: &Path, target: &Path, socket: &Path) -> Result<(), String> {
     if target.exists() {
         return Err(format!("{} is there already.", target.display()));
     }
+    refuse_another_file(source)?;
     let _ = fs::remove_file(socket);
-    let child = Command::new(qemu)
+    let child = crate::environment::Child::Tool
+        .command(qemu)
         .args(qemu_args(source, socket))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -250,6 +288,42 @@ mod tests {
         let mut head = [0u8; 512 + 8];
         io::Read::read_exact(&mut File::open(&target).unwrap(), &mut head).unwrap();
         assert_eq!(&head[512..520], b"EFI PART", "a GPT disk");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A qcow2 header of `version` with the fields that name another file set as given.
+    fn header(version: u32, backing_offset: u64, backing_size: u32, incompatible: u64) -> Vec<u8> {
+        let mut bytes = vec![0u8; 104];
+        bytes[..4].copy_from_slice(b"QFI\xfb");
+        bytes[4..8].copy_from_slice(&version.to_be_bytes());
+        bytes[8..16].copy_from_slice(&backing_offset.to_be_bytes());
+        bytes[16..20].copy_from_slice(&backing_size.to_be_bytes());
+        bytes[72..80].copy_from_slice(&incompatible.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn an_image_that_names_another_file_is_refused_before_qemu_opens_it() {
+        assert_eq!(names_another_file(&header(3, 0, 0, 0)), None);
+        // Bits 0 and 1 (dirty, corrupt) name no file.
+        assert_eq!(names_another_file(&header(3, 0, 0, 0b011)), None);
+        assert_eq!(names_another_file(&header(2, 0, 0, 0)[..72]), None);
+        assert_eq!(names_another_file(&header(3, 0x200, 17, 0)), Some("a backing file"));
+        assert_eq!(names_another_file(&header(2, 0, 9, 0)), Some("a backing file"));
+        assert_eq!(names_another_file(&header(3, 0, 0, 0b100)), Some("an external data file"));
+        // A version 3 header cut before its feature bits cannot say it has none.
+        assert_eq!(names_another_file(&header(3, 0, 0, 0)[..72]), Some("an external data file"));
+
+        let dir = std::env::temp_dir().join(format!("gh-convert-ref-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("image.qcow2");
+        fs::write(&image, header(3, 0x200, 17, 0)).unwrap();
+        let target = dir.join("disk.img");
+        // The QEMU named does not exist: the refusal comes before it would be started.
+        let error =
+            qcow2_to_raw(Path::new("/nonexistent/qemu"), &image, &target, &dir.join("s")).unwrap_err();
+        assert!(error.contains("a backing file"), "{error}");
+        assert!(!target.exists());
         let _ = fs::remove_dir_all(dir);
     }
 

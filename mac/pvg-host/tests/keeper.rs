@@ -4,7 +4,7 @@
 
 use guesthouse_helper_mac::keep;
 use guesthouse_helper_mac::link::{MESSAGE_BYTES, send};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
@@ -53,18 +53,28 @@ fn hand_over(off: bool) {
         std::thread::sleep(Duration::from_millis(1));
     }
     drop(connection);
-    let mut resumed = keep::resume(&path).unwrap_or_else(|why| {
-        let _ = keeper.kill();
-        let _ = keeper.wait();
-        panic!("handover: {why}");
-    });
+    // bind creates the path just before listen makes it possible to connect.
+    let mut resumed = loop {
+        match keep::resume(&path) {
+            Ok(resumed) => break resumed,
+            Err(why) if why.kind() == ErrorKind::ConnectionRefused && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(why) => {
+                let _ = keeper.kill();
+                let _ = keeper.wait();
+                panic!("handover: {why}");
+            }
+        }
+    };
     let mut word = [0; 4];
     resumed.qemu.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     resumed.qemu.read_exact(&mut word).unwrap();
     assert_eq!(&word, b"next");
     // SAFETY: a null operation only asks whether that process has a sandbox at all.
     let confined = unsafe { sandbox_check(keeper.id().cast_signed(), std::ptr::null(), 0) } == 1;
-    assert_eq!(confined, !off);
+    let disabled = off && cfg!(debug_assertions);
+    assert_eq!(confined, !disabled);
     drop(qemu);
     while keeper.try_wait().unwrap().is_none() {
         if Instant::now() >= until {
@@ -77,7 +87,8 @@ fn hand_over(off: bool) {
     let output = keeper.wait_with_output().unwrap();
     assert!(output.status.success());
     // Nothing is said when the sandbox was entered: the agent reads the log's last line.
-    let said = if off { "pvg-host: keeper: running without a sandbox (GUESTHOUSE_JAIL=off)\n" } else { "" };
+    let said =
+        if disabled { "pvg-host: keeper: running without a sandbox (GUESTHOUSE_JAIL=off)\n" } else { "" };
     assert_eq!(output.stderr, said.as_bytes());
     assert!(!path.exists());
     std::fs::remove_dir(folder).unwrap();
@@ -89,6 +100,6 @@ fn the_keeper_hands_over_from_inside_its_sandbox() {
 }
 
 #[test]
-fn the_keeper_can_be_started_without_its_sandbox() {
+fn only_development_builds_honor_the_keeper_sandbox_override() {
     hand_over(true);
 }

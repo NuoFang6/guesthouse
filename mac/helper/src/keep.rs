@@ -33,7 +33,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 // QEMU's kinds that are kept (`wire` and `bypass::transport` have them).
 const HELLO: u32 = 1;
@@ -71,7 +71,8 @@ impl Feed {
     pub fn start(path: &Path, qemu: &UnixStream, said: &[(Message, Option<OwnedFd>)]) -> Self {
         let started = || -> io::Result<UnixStream> {
             let (ours, theirs) = UnixStream::pair()?;
-            Command::new(std::env::current_exe()?)
+            crate::environment::Child::Helper
+                .command(std::env::current_exe()?)
                 .arg0(KEEPER_NAME)
                 .arg("--keep")
                 .arg(path)

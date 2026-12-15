@@ -138,7 +138,9 @@ pub(super) fn page(dialog: &NewMachineDialogVm, details: &DetailsVm, cx: &PageCx
 /// The disc's row, or Android's image and Play services.
 fn source_rows(details: &DetailsVm, cx: &PageCx) -> Option<Vec<Div>> {
     let mut rows = Vec::new();
-    if let Some(disc) = &details.disc {
+    if let (Some(disc), Some(windows)) = (&details.disc, &details.windows_iso) {
+        rows.push(windows_iso(disc, windows, cx));
+    } else if let Some(disc) = &details.disc {
         let mut items = Vec::new();
         if disc.can_download {
             items.push(button(
@@ -201,6 +203,71 @@ fn source_rows(details: &DetailsVm, cx: &PageCx) -> Option<Vec<Div>> {
         rows.push(row(cx, text, &explain, Some(switch.into_any_element()), None));
     }
     (!rows.is_empty()).then_some(rows)
+}
+
+fn windows_iso(
+    disc: &super::super::new_machine::SourceRowVm,
+    windows: &super::super::new_machine::WindowsIsoVm,
+    cx: &PageCx,
+) -> Div {
+    use crate::areas::new_machine::Secret;
+    use crate::components::clickable_btn;
+    let get = button(
+        cx,
+        "nm-disc-download",
+        "Get Windows 11 from Microsoft",
+        BtnKind::Secondary,
+        disc.can_choose,
+        NewMachineAction::DownloadDisc,
+    );
+    let choose = button(
+        cx,
+        "nm-disc-choose",
+        "Choose an ISO",
+        BtnKind::Secondary,
+        disc.can_choose,
+        NewMachineAction::ChooseDisc,
+    );
+    let mut row = div()
+        .w_full()
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(buttons([get, choose]))
+        .child(dim(&disc.subtitle, cx));
+    if let Some(fraction) = windows.progress {
+        row =
+            row.child(div().w_full().h(px(6.0)).rounded_full().bg(cx.p.surface1).child(
+                div().h_full().rounded_full().bg(cx.p.accent).w(gpui::relative(fraction.clamp(0., 1.))),
+            ));
+    }
+    if windows.paste {
+        let emit = (cx.emit)();
+        let paste = clickable_btn(
+            "nm-windows-paste",
+            "Paste Link and Download",
+            BtnKind::Primary,
+            disc.can_choose,
+            cx.p,
+            move |_, window, app| {
+                let text = app.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+                emit(super::act(NewMachineAction::PasteWindowsLink(Secret(text))), window, app);
+            },
+        );
+        row = row.child(div().flex().child(paste));
+    }
+    if windows.confirm {
+        row = row.child(div().flex().child(button(
+            cx,
+            "nm-windows-own",
+            "Use My Own ISO",
+            BtnKind::Secondary,
+            disc.can_choose,
+            NewMachineAction::TrustWindowsIso,
+        )));
+    }
+    row
 }
 
 /// The name, the sizes, where the disk goes, the card and its driver.

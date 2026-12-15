@@ -20,7 +20,6 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -81,7 +80,8 @@ impl MacScreenBackend {
         let helper = self.snap_helper.as_ref().ok_or("guesthouse-frame-snap not found")?;
         let service = self.frames_service.as_deref().ok_or("no rmframes service")?;
         let out = self.run_dir.join(format!("mcp-snap-{}.raw", std::process::id()));
-        let status = Command::new(helper)
+        let status = crate::environment::Child::Tool
+            .command(helper)
             .arg(service)
             .arg(&out)
             .arg("1500")
@@ -213,13 +213,13 @@ impl LocalScreenBackend for MacScreenBackend {
 fn find_snap_helper() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    [
-        dir.join(SNAP_HELPER),
-        dir.parent()?.join("Helpers").join(SNAP_HELPER),
-        PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers").join(SNAP_HELPER),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
+    [dir.join(SNAP_HELPER), dir.parent()?.join("Helpers").join(SNAP_HELPER)]
+        .into_iter()
+        .chain(
+            (!crate::environment::isolated())
+                .then(|| PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers").join(SNAP_HELPER)),
+        )
+        .find(|candidate| candidate.is_file())
 }
 
 fn initial_dimensions(machine: &Machine) -> (u32, u32) {

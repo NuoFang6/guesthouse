@@ -231,7 +231,9 @@ pub fn start(
 
     let stop = Arc::new(AtomicBool::new(false));
     let spin = Duration::from_micros(
-        std::env::var("GUESTHOUSE_KOSM_SPIN_US").ok().and_then(|value| value.parse().ok()).unwrap_or(200),
+        guesthouse_helper_mac::environment::text("GUESTHOUSE_KOSM_SPIN_US")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(200),
     );
     let (stopping, clocking) = (Arc::clone(&stop), Arc::clone(&clock));
     let thread = std::thread::Builder::new()

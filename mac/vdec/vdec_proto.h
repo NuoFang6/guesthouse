@@ -38,8 +38,8 @@ enum vdec_cmd {
  * frames of that access unit, in decode order, as before.
  *
  * DECODE: pts is the access unit's presentation time, extra its duration in the same unit (0 if
- * unknown; read only with display order, where a frame that starts where the last one ended
- * need not wait).
+ * unknown). Older peers may use duration as an early display hint. Presentation order
+ * must also work with repeated timestamps and nominal durations.
  */
 #define VDEC_OPEN_DISPLAY_ORDER 0x1u
 #define VDEC_FEAT_DISPLAY_ORDER 0x1u
@@ -50,7 +50,22 @@ enum vdec_cmd {
 /* Only with LZ4 negotiated: DECODE.w bit 0 requests raw replies for this call.
  * The guest measures actual payload reads, excluding decode and presentation. */
 #define VDEC_DECODE_RAW 0x1u
+/* The guest's port has one owner at a time. With this bit an OPEN ends every session the
+ * connection still has (those of an owner that went away without CLOSE), and the OK reply carries
+ * VDEC_FEAT_RESET and the OPEN's pts, so that a reply left for the owner before is not taken for
+ * this one. An older vdec ignores the bit and answers pts 0 without the feature. */
+#define VDEC_OPEN_RESET 0x4u
+#define VDEC_FEAT_RESET 0x4u
+/* ERR.extra: 1 OPEN without a free session or with an unknown codec, 2 unknown session, 3 the
+ * access unit was not decoded, 4 unknown command, and with VDEC_ERR_TOO_LARGE the parameter sets
+ * ask for a picture beyond VDEC_MAX_SIDE or beyond what the connection's decoders may hold. */
+#define VDEC_ERR_TOO_LARGE 5u
 #define VDEC_MAX_SIDE 8192u
+/* Optional OPEN payload: Annex B sequence header (VPS, SPS and PPS).
+ * Up to four sets per kind, including at most four start-code bytes each. */
+#define VDEC_PS_COUNT 4u
+#define VDEC_PS_BYTES 2048u
+#define VDEC_MAX_HEADER (3u * VDEC_PS_COUNT * (4u + VDEC_PS_BYTES))
 #define VDEC_MAX_AU (16u << 20)
 
 struct vdec_msg_hdr {

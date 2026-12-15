@@ -17,7 +17,6 @@ use guesthouse_report_core::summary::{self, Summary};
 use guesthouse_report_core::trim::{MOST_REPACKS, halved, keep_end};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const REPORTS_FOLDER: &str = "Reports";
 const NAME_START: &str = "guesthouse-report-";
@@ -98,7 +97,8 @@ fn names(request: &Request, places: &Places) -> Names {
 }
 
 fn host_name() -> String {
-    Command::new("/bin/hostname")
+    crate::environment::Child::Tool
+        .command("/bin/hostname")
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
         .unwrap_or_default()
@@ -248,7 +248,8 @@ fn manifest(files: &[(String, usize)], missing: &[(String, String)], notes: &[St
 }
 
 fn pack(reports: &Path, name: &str, archive: &Path) -> Result<(), String> {
-    let result = Command::new("tar")
+    let result = crate::environment::Child::Tool
+        .command("tar")
         .arg("-czf")
         .arg(archive)
         .arg("-C")

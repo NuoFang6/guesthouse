@@ -132,7 +132,7 @@ impl Places {
         }
         Places {
             setting,
-            environment: std::env::var_os(tool.environment())
+            environment: crate::environment::development(tool.environment())
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from),
             bundled,

@@ -110,6 +110,7 @@ fn reason(code: u16) -> &'static str {
         412 => "Precondition Failed",
         413 => "Request Entity Too Large",
         416 => "Range Not Satisfiable",
+        507 => "Insufficient Storage",
         _ => "Not Implemented",
     }
 }

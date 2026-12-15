@@ -5,7 +5,7 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 /// How long a program gets to answer. They answer at once or not at all.
@@ -54,7 +54,8 @@ fn say(program: &Path, args: &[&str]) -> Option<String> {
 /// may live for hours. The program's own output is complete once it has exited, so a read
 /// that is still going at the deadline is given up on and its thread left to end alone.
 pub(crate) fn run_briefly(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<Ran> {
-    let mut child = Command::new(program)
+    let mut child = crate::environment::Child::Tool
+        .command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

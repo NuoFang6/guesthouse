@@ -5,11 +5,28 @@
 #include "vdec_proto.h"
 #include "nv12_lz4.h"
 
+/* The budget covers a whole command, including all partial transfers.
+ * A DRAIN or a format change can return up to 256 MiB at once. */
+#define COMMAND_MS 5000
+#define CLOSE_MS 250
+
+struct port_io {
+	OVERLAPPED op;
+	BYTE data[65536];
+};
+
+/* Published before closing the exclusive port. A late cancellation must
+ * never write into a caller's sample, stack or a subsequent request. */
+static struct port_io *retired;
+
 struct vdec_conn {
+	struct port_io *io;
+	ULONGLONG deadline;
 	HANDLE pipe;
 	CRITICAL_SECTION lock;
 	uint32_t session_id;
 	BOOL compress;
+	BOOL rejected;
 	BYTE *scratch;
 	DWORD capacity;
 	LARGE_INTEGER frequency;
@@ -17,42 +34,63 @@ struct vdec_conn {
 	uint32_t features; /* VDEC_FEAT_* the Mac side granted at OPEN; 0 from an older one */
 };
 
-static BOOL write_exact(HANDLE h, const void *buf, DWORD len)
+static void free_io(struct port_io *io)
 {
-	const BYTE *p = (const BYTE *)buf;
-	while (len > 0) {
-		DWORD wrote = 0;
-		if (!WriteFile(h, p, len, &wrote, NULL) || wrote == 0)
+	if (!io) return;
+	if (io->op.hEvent) CloseHandle(io->op.hEvent);
+	free(io);
+}
+
+static BOOL transfer(struct vdec_conn *c, const BYTE *src, BYTE *dst, DWORD len, uint64_t *reads)
+{
+	struct port_io *io = c->io;
+	while (len) {
+		/* vioser delivers at most one 4 KiB descriptor per read. */
+		DWORD limit = src ? sizeof(io->data) : 4096;
+		DWORD n = len < limit ? len : limit, done = 0;
+		if (GetTickCount64() >= c->deadline) return FALSE;
+		if (src) memcpy(io->data, src, n);
+		BOOL ok = src ? WriteFile(c->pipe, io->data, n, NULL, &io->op)
+			      : ReadFile(c->pipe, io->data, n, NULL, &io->op);
+		if (!ok) {
+			if (GetLastError() != ERROR_IO_PENDING) return FALSE;
+			ULONGLONG now = GetTickCount64();
+			DWORD left = now < c->deadline ? (DWORD)(c->deadline - now) : 0;
+			if (WaitForSingleObject(io->op.hEvent, left) != WAIT_OBJECT_0) {
+				CancelIoEx(c->pipe, &io->op);
+				/* Cancellation is asynchronous. Leave this single block
+				 * to the next owner instead of waiting without a limit. */
+				retired = io;
+				c->io = NULL;
+				return FALSE;
+			}
+		}
+		/* Read the count from the completed request even if it finished inline. */
+		if (!GetOverlappedResult(c->pipe, &io->op, &done, FALSE) || !done || done > n)
 			return FALSE;
-		p += wrote;
-		len -= wrote;
+		if (src) {
+			src += done;
+		} else {
+			memcpy(dst, io->data, done);
+			dst += done;
+			if (reads) ++*reads;
+		}
+		len -= done;
 	}
 	return TRUE;
 }
 
-static BOOL read_counted(HANDLE h, void *buf, DWORD len, uint64_t *reads)
+static BOOL write_exact(struct vdec_conn *c, const void *buf, DWORD len)
 {
-	BYTE *p = (BYTE *)buf;
-	while (len > 0) {
-		DWORD got = 0;
-		/* vioser returns at most one 4 KiB descriptor per request. Avoid
-		 * mapping the entire remaining multi-megabyte frame on each read. */
-		DWORD request = len < 4096 ? len : 4096;
-		if (!ReadFile(h, p, request, &got, NULL) || got == 0)
-			return FALSE;
-		if (reads) ++*reads;
-		p += got;
-		len -= got;
-	}
-	return TRUE;
+	return transfer(c, buf, NULL, len, NULL);
 }
 
-static BOOL read_exact(HANDLE h, void *buf, DWORD len)
+static BOOL read_exact(struct vdec_conn *c, void *buf, DWORD len)
 {
-	return read_counted(h, buf, len, NULL);
+	return transfer(c, NULL, buf, len, NULL);
 }
 
-static BOOL send_hdr(HANDLE h, uint32_t cmd, uint32_t sid, uint32_t payload_len,
+static BOOL send_hdr(struct vdec_conn *c, uint32_t cmd, uint32_t sid, uint32_t payload_len,
 		     uint64_t pts, uint32_t w, uint32_t hgt, uint32_t extra)
 {
 	struct vdec_msg_hdr hdr = {
@@ -66,55 +104,72 @@ static BOOL send_hdr(HANDLE h, uint32_t cmd, uint32_t sid, uint32_t payload_len,
 		.h = hgt,
 		.extra = extra,
 	};
-	return write_exact(h, &hdr, sizeof(hdr));
+	return write_exact(c, &hdr, sizeof(hdr));
 }
 
-static void close_session(HANDLE pipe, uint32_t session_id)
+static void close_session(struct vdec_conn *c)
 {
 	struct vdec_msg_hdr rsp;
-	if (send_hdr(pipe, VDEC_CMD_CLOSE, session_id, 0, 0, 0, 0, 0))
-		read_exact(pipe, &rsp, sizeof(rsp));
+	if (send_hdr(c, VDEC_CMD_CLOSE, c->session_id, 0, 0, 0, 0, 0))
+		read_exact(c, &rsp, sizeof(rsp));
 }
 
 struct vdec_conn *vdec_open(uint32_t codec, uint32_t width, uint32_t height,
 			    const void *extradata, uint32_t extra_len)
 {
+	if (extra_len > VDEC_MAX_HEADER || (extra_len && !extradata)) return NULL;
 	HANDLE h = CreateFileW(L"\\\\.\\Global\\com.ruxn.guesthouse.vdec",
 			       GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
-			       FILE_ATTRIBUTE_NORMAL, NULL);
+			       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
 	if (h == INVALID_HANDLE_VALUE)
 		return NULL;
-	/* An older vdec ignores the flag and keeps decode order (features 0). */
-	if (!send_hdr(h, VDEC_CMD_OPEN, VDEC_OPEN_DISPLAY_ORDER | VDEC_OPEN_LZ4, extra_len, 0, width, height, codec)) {
+	/* Only the holder of the exclusive handle may access retired. */
+	if (retired && WaitForSingleObject(retired->op.hEvent, 0) != WAIT_OBJECT_0) {
 		CloseHandle(h);
 		return NULL;
 	}
-	if (extra_len > 0 && extradata && !write_exact(h, extradata, extra_len)) {
-		CloseHandle(h);
-		return NULL;
-	}
-	struct vdec_msg_hdr rsp;
-	if (!read_exact(h, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC || rsp.cmd != VDEC_RSP_OK ||
-	    !rsp.session_id || rsp.payload_len) {
-		CloseHandle(h);
-		return NULL;
-	}
-	struct vdec_conn *c = (struct vdec_conn *)calloc(1, sizeof(*c));
-	if (!c) {
-		close_session(h, rsp.session_id);
-		CloseHandle(h);
-		return NULL;
-	}
+	free_io(retired);
+	retired = NULL;
+	struct vdec_conn *c = calloc(1, sizeof(*c));
+	if (!c) { CloseHandle(h); return NULL; }
 	c->pipe = h;
+	c->deadline = GetTickCount64() + COMMAND_MS;
+	c->io = calloc(1, sizeof(*c->io));
+	if (!c->io || !(c->io->op.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL))) goto failed;
+	/* The port has one owner at a time, so whatever sessions the Mac side still has belong to a
+	 * program that is gone: RESET ends them. The number sent as pts comes back with the OK that
+	 * answers this OPEN, and not with a reply that was on its way to that program.
+	 * An older vdec ignores the flags and keeps decode order (features 0). */
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	uint64_t mark = ((uint64_t)GetCurrentProcessId() << 32) ^ (uint64_t)now.QuadPart;
+	if (!send_hdr(c, VDEC_CMD_OPEN, VDEC_OPEN_DISPLAY_ORDER | VDEC_OPEN_LZ4 | VDEC_OPEN_RESET, extra_len, mark,
+		      width, height, codec) || (extra_len && !write_exact(c, extradata, extra_len)))
+		goto failed;
+	struct vdec_msg_hdr rsp;
+	if (!read_exact(c, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC || rsp.cmd != VDEC_RSP_OK ||
+	    !rsp.session_id || rsp.payload_len ||
+	    ((rsp.extra & VDEC_FEAT_RESET) && (((uint64_t)rsp.pts_hi << 32) | rsp.pts_lo) != mark))
+		goto failed;
 	QueryPerformanceFrequency(&c->frequency);
 	c->session_id = rsp.session_id;
 	c->features = rsp.extra & (VDEC_FEAT_DISPLAY_ORDER | VDEC_FEAT_LZ4);
 	InitializeCriticalSection(&c->lock);
 	return c;
+failed:
+	free_io(c->io);
+	free(c);
+	CloseHandle(h);
+	return NULL;
 }
 
 typedef BOOL (*vdec_frame_cb)(void *ctx, uint32_t w, uint32_t h, uint64_t pts,
 			      BYTE *nv12, uint32_t nv12_bytes);
+
+BOOL vdec_rejected(struct vdec_conn *c)
+{
+	return c->rejected;
+}
 
 BOOL vdec_display_order(struct vdec_conn *c)
 {
@@ -126,7 +181,7 @@ static BOOL read_frames(struct vdec_conn *c, vdec_frame_cb on_frame, void *ctx)
 {
 	for (;;) {
 		struct vdec_msg_hdr rsp;
-		if (!read_exact(c->pipe, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC ||
+		if (!read_exact(c, &rsp, sizeof(rsp)) || rsp.magic != VDEC_MAGIC ||
 		    rsp.session_id != c->session_id)
 			return FALSE;
 		if (rsp.cmd == VDEC_RSP_DONE)
@@ -134,7 +189,8 @@ static BOOL read_frames(struct vdec_conn *c, vdec_frame_cb on_frame, void *ctx)
 		/* ERR ends a reply just like DONE. The host still owns the session
 		 * until CLOSE, even when Windows drops its handle to the port. */
 		if (rsp.cmd == VDEC_RSP_ERR && !rsp.payload_len) {
-			close_session(c->pipe, c->session_id);
+			c->rejected = rsp.extra == 3 || rsp.extra == VDEC_ERR_TOO_LARGE;
+			close_session(c);
 			return FALSE;
 		}
 		BOOL compressed = rsp.cmd == VDEC_RSP_LZ4 && (c->features & VDEC_FEAT_LZ4);
@@ -155,7 +211,7 @@ static BOOL read_frames(struct vdec_conn *c, vdec_frame_cb on_frame, void *ctx)
 		BYTE *wire = compressed ? c->scratch : frame;
 		LARGE_INTEGER start, end;
 		QueryPerformanceCounter(&start);
-		BOOL ok = read_counted(c->pipe, wire, rsp.payload_len, &c->reads);
+		BOOL ok = transfer(c, NULL, wire, rsp.payload_len, &c->reads);
 		QueryPerformanceCounter(&end);
 		if (ok && c->frequency.QuadPart > 0) {
 			c->payload += rsp.payload_len;
@@ -195,11 +251,12 @@ BOOL vdec_decode(struct vdec_conn *c, const void *au, uint32_t len, uint64_t pts
 	if (!c || c->pipe == INVALID_HANDLE_VALUE || !au || !len || len > VDEC_MAX_AU)
 		return FALSE;
 	EnterCriticalSection(&c->lock);
+	c->deadline = GetTickCount64() + COMMAND_MS;
 	uint32_t dur32 = dur <= 0xffffffffu ? (uint32_t)dur : 0;
 	uint32_t flags = (c->features & VDEC_FEAT_LZ4) && !c->compress ? VDEC_DECODE_RAW : 0;
-	BOOL ok = send_hdr(c->pipe, VDEC_CMD_DECODE, c->session_id, len, pts, flags, 0, dur32);
+	BOOL ok = send_hdr(c, VDEC_CMD_DECODE, c->session_id, len, pts, flags, 0, dur32);
 	if (ok)
-		ok = write_exact(c->pipe, au, len);
+		ok = write_exact(c, au, len);
 	if (ok)
 		ok = read_frames(c, on_frame, ctx);
 	return finish(c, ok);
@@ -214,7 +271,8 @@ BOOL vdec_drain(struct vdec_conn *c, vdec_frame_cb on_frame, void *ctx)
 	if (!vdec_display_order(c))
 		return TRUE;
 	EnterCriticalSection(&c->lock);
-	BOOL ok = send_hdr(c->pipe, VDEC_CMD_DRAIN, c->session_id, 0, 0, 0, 0, 0) &&
+	c->deadline = GetTickCount64() + COMMAND_MS;
+	BOOL ok = send_hdr(c, VDEC_CMD_DRAIN, c->session_id, 0, 0, 0, 0, 0) &&
 		  read_frames(c, on_frame, ctx);
 	return finish(c, ok);
 }
@@ -225,7 +283,8 @@ BOOL vdec_flush(struct vdec_conn *c)
 	if (!c || c->pipe == INVALID_HANDLE_VALUE)
 		return FALSE;
 	EnterCriticalSection(&c->lock);
-	BOOL ok = send_hdr(c->pipe, VDEC_CMD_FLUSH, c->session_id, 0, 0, 0, 0, 0) &&
+	c->deadline = GetTickCount64() + COMMAND_MS;
+	BOOL ok = send_hdr(c, VDEC_CMD_FLUSH, c->session_id, 0, 0, 0, 0, 0) &&
 		  read_frames(c, NULL, NULL);
 	return finish(c, ok);
 }
@@ -236,7 +295,8 @@ void vdec_close(struct vdec_conn *c)
 		return;
 	if (c->pipe != INVALID_HANDLE_VALUE) {
 		EnterCriticalSection(&c->lock);
-		close_session(c->pipe, c->session_id);
+		c->deadline = GetTickCount64() + CLOSE_MS;
+		close_session(c);
 		CloseHandle(c->pipe);
 		c->pipe = INVALID_HANDLE_VALUE;
 		LeaveCriticalSection(&c->lock);
@@ -266,6 +326,7 @@ void vdec_close(struct vdec_conn *c)
 		DWORD wrote;
 		WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), summary, (DWORD)(p - summary), &wrote, NULL);
 	}
+	free_io(c->io);
 	free(c->scratch);
 	DeleteCriticalSection(&c->lock);
 	free(c);

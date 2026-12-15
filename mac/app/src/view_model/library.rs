@@ -25,6 +25,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         "starting" => MachineStatus::Starting,
         "running" => MachineStatus::Running,
         "paused" => MachineStatus::Paused,
+        "unresponsive" => MachineStatus::NeedsSetup { label: "Not responding".into() },
         "stopping" | "stopping_stalled" => MachineStatus::Stopping,
         "installing" => MachineStatus::Installing { percent: None, label: "Installing".into() },
         _ => match &failed {
@@ -40,11 +41,15 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     let state = rules::PageState::from_agent(&entry.state);
     let can_start =
         rules::can_start(m.startable, false, app.agent_connected, state) && !entry.is_installing();
-    let can_stop = matches!(
-        status,
-        MachineStatus::Running | MachineStatus::Paused | MachineStatus::Starting | MachineStatus::Stopping
-    );
-    let stop_label = if entry.state == "stopping_stalled" || entry.state == "stopping" {
+    let can_stop = entry.state == "unresponsive"
+        || matches!(
+            status,
+            MachineStatus::Running
+                | MachineStatus::Paused
+                | MachineStatus::Starting
+                | MachineStatus::Stopping
+        );
+    let stop_label = if matches!(entry.state.as_str(), "unresponsive" | "stopping_stalled" | "stopping") {
         "Force Off".into()
     } else {
         "Shut Down".into()
@@ -55,6 +60,16 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     let thumb = app.thumbnails.get(&m.id).map(|(_, image)| image.clone());
 
     let mut banners = Vec::new();
+    if entry.state == "unresponsive" {
+        banners.push(OverviewBannerVm {
+            id: "monitor_unresponsive".into(),
+            title: "Not responding".into(),
+            detail: "The machine is still open. Guesthouse will keep checking its status. Forcing it off may lose unsaved work.".into(),
+            action_label: "Show Log".into(),
+            action_id: "show_run_folder".into(),
+            is_error: true,
+        });
+    }
     if app.resolved_qemu().is_none() {
         banners.push(OverviewBannerVm {
             id: "missing_qemu".into(),
@@ -281,14 +296,54 @@ fn build_resource_monitor(app: &App, vm_rss_bytes: Option<u64>) -> Option<Resour
     })
 }
 
-fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> InstallProgressVm {
-    let password = if !info.account.is_empty() {
-        let service = crate::shell::prefs::keychain_service(app.custom_support_dir);
-        app.shell.keychain_read(service, &info.account)
-    } else {
-        None
+/// All labels and advice are local. Only the four numeric version parts are formatted.
+pub(super) fn tools_summary(
+    tools: guesthouse_core::guest_channel::health::Tools,
+    info: Option<&InstallInfo>,
+) -> String {
+    use guesthouse_core::guest_channel::health::State;
+    let mut lines = Vec::new();
+    let mut row = |name: &str, state, ready: &str, remedy: &str| {
+        let detail = match state {
+            State::Ready => ready.to_owned(),
+            State::Installed => format!("not active. {remedy}"),
+            State::Missing => format!("missing. {remedy}"),
+            State::Unknown => format!("not verified. {remedy}"),
+        };
+        lines.push(format!("{name} — {detail}"));
     };
+    let [a, b, c, d] = tools.version;
+    row("Kosmodrom", tools.graphics, &format!("running {a}.{b}.{c}.{d}"), "Reinstall the driver in Display.");
+    row("Clipboard helper", tools.clipboard, "running", "Update Tools and sign in again.");
+    row("Osmose", tools.osmose, "running", "Update Tools or reinstall the driver in Display.");
+    row("Video decoder", tools.decoder, "registered (32/64-bit)", "Reinstall Guesthouse Graphics.");
+    row("Shared drive", tools.share, "mapped", "Choose a shared folder and restart Windows to use it.");
+    if info.is_some_and(|i| i.lean) {
+        row("Lean Windows", tools.lean, "completed", "Check the Lean setup log in Windows.");
+    }
+    if info.is_some_and(|i| i.remote_desktop) {
+        row("Remote Desktop", tools.rdp, "running", "Check Remote Desktop in Windows Settings.");
+    }
+    if info.is_some_and(|i| i.ssh) {
+        row("SSH", tools.ssh, "running", "Check OpenSSH Server in Windows Optional Features.");
+    }
+    lines.join("\n")
+}
 
+fn express_summary(info: &InstallInfo) -> String {
+    if info.status_of(Step::InstallDriver) != StepStatus::Done
+        || info.status_of(Step::FirstStart) != StepStatus::Done
+    {
+        return "Windows is installed without verified drivers. Use Display to install Kosmodrom.".into();
+    }
+    let details = info.windows_tools.map_or_else(
+        || "No component report. Sign in and open Display to check Guesthouse Tools.".into(),
+        |tools| tools_summary(tools, Some(info)),
+    );
+    format!("Windows reported an active network driver, guest agent and update task.\n{details}")
+}
+
+fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> InstallProgressVm {
     let phase = match info.state {
         InstallPhase::Running => InstallProgressPhase::Running,
         InstallPhase::Failed => {
@@ -315,7 +370,11 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
         }
         InstallPhase::Done | InstallPhase::Cancelled => InstallProgressPhase::Done {
             account: info.account.clone(),
-            password,
+            password: if info.state == InstallPhase::Done {
+                crate::actions::library::saved_password(app, info)
+            } else {
+                None
+            },
             test_mode_note: info.guest == Guest::Windows
                 && info.status_of(Step::InstallDriver) == StepStatus::Done,
         },
@@ -371,10 +430,7 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
         InstallPhase::Failed => {
             info.failure.as_ref().map(|f| f.reason.clone()).unwrap_or_else(|| "Install failed.".into())
         }
-        InstallPhase::Done if info.windows_express && info.status_of(Step::InstallDriver) == StepStatus::Skipped =>
-            "Windows is installed without verified drivers. Use Display to install Kosmodrom.".into(),
-        InstallPhase::Done if info.windows_express =>
-            "Kosmodrom, networking and Guesthouse Tools verified. Manage driver updates in Display.".into(),
+        InstallPhase::Done if info.windows_express => express_summary(info),
         InstallPhase::Running if info.windows_express => match info.current {
             Some(Step::InstallSystem) => match info.quiet_minutes {
                 Some(minutes) => format!("No disk writes for {minutes} min. Open the screen to check for Windows prompts."),

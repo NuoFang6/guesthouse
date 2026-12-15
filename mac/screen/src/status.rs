@@ -75,7 +75,7 @@ impl MachineStatus {
     pub fn from_line(line: &serde_json::Value) -> Option<Self> {
         let text = |key: &str| line.get(key).and_then(serde_json::Value::as_str).map(str::to_string);
         Some(Self {
-            state: text("state")?,
+            state: if line["monitor_unresponsive"] == true { "unresponsive".into() } else { text("state")? },
             reason: text("reason"),
             failure: text("failure"),
             log: text("log"),
@@ -85,7 +85,13 @@ impl MachineStatus {
     pub fn is_alive(&self) -> bool {
         matches!(
             self.state.as_str(),
-            "starting" | "installing" | "running" | "paused" | "stopping" | "stopping_stalled"
+            "starting"
+                | "installing"
+                | "running"
+                | "paused"
+                | "unresponsive"
+                | "stopping"
+                | "stopping_stalled"
         )
     }
 
@@ -101,6 +107,7 @@ impl MachineStatus {
             "starting" => "Starting",
             "running" => "Running",
             "paused" => "Paused",
+            "unresponsive" => "Not responding",
             "stopping" => "Stopping",
             "stopping_stalled" => "Still stopping",
             "failed" => "Failed",
@@ -111,6 +118,7 @@ impl MachineStatus {
     pub fn sentence(&self, name: &str) -> String {
         match self.state.as_str() {
             "starting" => format!("{name} is starting. This takes a few seconds."),
+            "unresponsive" => format!("{name} is not responding. Guesthouse will keep checking."),
             "paused" => format!("{name} is paused. Continue to resume the machine."),
             "running" => format!("{name} is running."),
             "stopping_stalled" => format!(
@@ -166,7 +174,7 @@ pub fn empty_screen(
     }
     match status.state.as_str() {
         "off" | "failed" => EmptyScreen { message: status.sentence(name), action: Some(EmptyAction::Start) },
-        "starting" | "stopping" | "stopping_stalled" => {
+        "starting" | "unresponsive" | "stopping" | "stopping_stalled" => {
             EmptyScreen { message: status.sentence(name), action: None }
         }
         "running" if seconds_without_picture >= PICTURE_DELAY_SECS => EmptyScreen {
@@ -371,6 +379,15 @@ mod tests {
         assert_eq!(fill_wording("{name} wants to pair", &[("name", "{name}")]), "{name} wants to pair");
         assert_eq!(fill_wording("Remove {name}?", &[("name", "Pat's iPad")]), "Remove Pat's iPad?");
         assert_eq!(wording_text("remote_view.no_such_sentence", &[], None), "remote_view.no_such_sentence");
+    }
+
+    #[test]
+    fn an_unconfirmed_machine_keeps_the_viewer_without_offering_start() {
+        let line = serde_json::json!({"state":"stopping_stalled","monitor_unresponsive":true});
+        let status = MachineStatus::from_line(&line).unwrap();
+        assert_eq!(status.title(), "Not responding");
+        assert!(!status.closes_window(true));
+        assert_eq!(empty_screen("Work", &status, None, 10).action, None);
     }
 
     #[test]

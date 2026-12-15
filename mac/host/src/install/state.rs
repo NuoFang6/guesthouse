@@ -103,8 +103,17 @@ pub struct InstallInfo {
     /// Express leaves the licence and sign-in to Windows, including after an agent restart.
     #[serde(default, skip_serializing_if = "is_false")]
     pub windows_express: bool,
-    /// The guest account's name, for the screens that say how to sign in. The password is not
-    /// here or anywhere on disk: it is in the Mac's Keychain, kept by the app.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keep_windows_auto_logon: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_tools: Option<crate::guest_channel::health::Tools>,
+    /// Exact Windows image approved in the sheet, also for retries. Absent for older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_sha256: Option<String>,
+    /// Non-secret identifier for this installation's item. Older entries used the account alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_id: Option<[u8; 16]>,
+    /// The guest account's name, for the screens that say how to sign in.
     #[serde(default)]
     pub account: String,
     /// The disk size the person chose (or the guest's default), kept so an install taken up again
@@ -177,7 +186,11 @@ impl InstallInfo {
             seconds_left: None,
             source,
             windows_express: false,
+            keep_windows_auto_logon: false,
+            windows_tools: None,
+            windows_sha256: None,
             account: String::new(),
+            keychain_id: None,
             disk_gb: None,
             desktop: None,
             quiet_minutes: None,
@@ -195,6 +208,13 @@ impl InstallInfo {
 
     pub fn status_of(&self, step: Step) -> StepStatus {
         self.steps.iter().find(|s| s.step == step).map_or(StepStatus::Pending, |s| s.status)
+    }
+
+    /// Only setup and earlier steps can still need a password for the answer disc.
+    pub fn needs_answer_password(&self) -> bool {
+        !self.windows_express
+            && matches!(self.state, Phase::Running | Phase::Failed)
+            && self.status_of(Step::InstallSystem) != StepStatus::Done
     }
 
     /// The next step to do: the first that is neither done nor skipped.

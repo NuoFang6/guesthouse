@@ -57,6 +57,8 @@ pub fn act(app: &mut App, action: UiAction) {
                 crate::view_model::keep_to_offered_tabs(app);
                 if app.tab == TabId::Apps {
                     apps::look(app);
+                } else if app.tab == TabId::Display {
+                    app.refresh_caches_async();
                 }
                 storage::refresh_snapshots(app, &id);
                 network::refresh_interfaces(app);
@@ -68,6 +70,7 @@ pub fn act(app: &mut App, action: UiAction) {
             if let Some(id) = app.current_id() {
                 match tab {
                     TabId::Apps => apps::look(app),
+                    TabId::Display => app.refresh_caches_async(),
                     TabId::Storage => storage::refresh_snapshots(app, &id),
                     TabId::Network | TabId::Sharing => network::refresh_interfaces(app),
                     _ => {}
@@ -83,8 +86,9 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::StopMachine(id) => {
             let target = (!id.is_empty()).then_some(id).or_else(|| app.current_id());
             if let Some(id) = target {
-                let stalled =
-                    app.entry(&id).is_some_and(|e| e.state == "stopping_stalled" || e.state == "stopping");
+                let stalled = app.entry(&id).is_some_and(|e| {
+                    matches!(e.state.as_str(), "unresponsive" | "stopping_stalled" | "stopping")
+                });
                 if stalled {
                     app.force_off_machine(&id);
                 } else {
@@ -120,14 +124,11 @@ pub fn act(app: &mut App, action: UiAction) {
             if let Some(id) = app.current_id()
                 && app.revealed_credentials.remove(&id).is_none()
             {
-                let service = crate::shell::prefs::keychain_service(app.custom_support_dir);
-                let account =
-                    app.entry(&id).and_then(|e| e.install.as_ref()).map(|i| i.account.as_str()).unwrap_or("");
-                let pw = if !account.is_empty() {
-                    app.shell.keychain_read(service, account).unwrap_or_default()
-                } else {
-                    String::new()
-                };
+                let pw = app
+                    .entry(&id)
+                    .and_then(|entry| entry.install.as_ref())
+                    .and_then(|info| library::saved_password(app, info))
+                    .unwrap_or_default();
                 app.revealed_credentials.insert(id, pw);
             }
         }
@@ -166,7 +167,9 @@ pub fn act(app: &mut App, action: UiAction) {
             }
             app.more_menu_open = false;
             app.areas.dialogs.open = None;
-            app.areas.new_machine.open &= app.areas.new_machine.creating;
+            if !app.areas.new_machine.creating {
+                app.areas.new_machine.close();
+            }
         }
         UiAction::SetTheme(flavor) => {
             use guesthouse_ui::ThemeFlavor;

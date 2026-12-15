@@ -3,7 +3,10 @@
 
 // The graphics device's wire tests use the message size on every host.
 pub mod link;
+pub mod modes;
 
+#[cfg(target_os = "macos")]
+pub mod environment;
 #[cfg(target_os = "macos")]
 mod guest_memory;
 #[cfg(target_os = "macos")]

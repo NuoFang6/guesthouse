@@ -43,7 +43,7 @@ fn the_answers_make_the_account_and_run_the_setup_from_the_seed_and_turn_the_mac
         Some(Xkb { layout: "ch", variant: "fr" }),
     );
     assert!(text.starts_with("#cloud-config\n"));
-    assert!(text.contains("  - name: nick\n"));
+    assert!(text.contains("  - name: 'nick'\n"));
     assert!(text.contains("timezone: 'Europe/Berlin'"));
     assert!(text.contains("ssh_pwauth: false"));
     assert!(text.contains(&format!("sh /run/guesthouse-answers/{SETUP_FILE} nick plasma ch fr;")));
@@ -58,7 +58,7 @@ fn the_answers_make_the_account_and_run_the_setup_from_the_seed_and_turn_the_mac
 
 #[test]
 fn each_start_of_the_answers_is_a_new_instance_for_cloud_init() {
-    assert_eq!(meta_data("debian", 7), "instance-id: guesthouse-debian-7\nlocal-hostname: debian\n");
+    assert_eq!(meta_data("debian", 7), "instance-id: guesthouse-debian-7\nlocal-hostname: 'debian'\n");
     assert_ne!(meta_data("debian", 7), meta_data("debian", 8));
 }
 

@@ -9,7 +9,7 @@
 //!   file left behind means it crashed or was killed; and what it printed after it was found.
 //!   When neither tells, the end is said as not known, never as a clean stop.
 
-use super::{LOG_FILE, REASON_LIMIT, first_line};
+use super::{LOG_FILE, diagnostics};
 use crate::launch::QEMU_PID_FILE;
 use crate::process;
 use crate::state::Ending;
@@ -29,8 +29,8 @@ pub(super) fn of_child(run_dir: &Path, status: io::Result<ExitStatus>) -> Ending
         Ok(status) => Ending::new(false, process::how_ended("QEMU", &status)),
         Err(error) => Ending::new(false, format!("cannot wait for QEMU: {error}")),
     };
-    ending.first_line = first_line(&log);
-    ending.last_line = last_line(&fs::read_to_string(&log).unwrap_or_default());
+    ending.first_line = diagnostics::first(&log);
+    ending.last_line = diagnostics::last(&log, 0, None, "");
     if ending.clean && ending.last_line.as_deref().is_some_and(|line| line.contains(SIGNALLED)) {
         ending.clean = false;
         ending.how = "QEMU was ended from outside".into();
@@ -60,15 +60,7 @@ impl Found {
     /// How the QEMU found then ended, by what it left in `run_dir`.
     pub(super) fn ending(&self, run_dir: &Path) -> Ending {
         let log = run_dir.join(LOG_FILE);
-        let said = fs::read(&log)
-            .map(|bytes| {
-                let start = usize::try_from(self.log_len).unwrap_or(0);
-                // A log shorter than before was started anew: all of it is new.
-                let new = bytes.get(start..).unwrap_or(&bytes);
-                String::from_utf8_lossy(new).into_owned()
-            })
-            .unwrap_or_default();
-        let last = last_line(&said);
+        let last = diagnostics::last(&log, self.log_len, None, "");
         let left_pid_file = run_dir.join(QEMU_PID_FILE).is_file();
         let mut ending = match (&last, self.own_pid_file, left_pid_file) {
             (Some(line), _, _) if line.contains(SIGNALLED) => {
@@ -100,12 +92,6 @@ fn fatal_error(line: &str) -> bool {
     line.split(": ")
         .take_while(|part| !part.eq_ignore_ascii_case("warning"))
         .any(|part| part.eq_ignore_ascii_case("fatal error") || part.eq_ignore_ascii_case("fatal"))
-}
-
-/// The last line of `text` that is not blank, cut to a reasonable length.
-fn last_line(text: &str) -> Option<String> {
-    let line = text.lines().rev().map(str::trim).find(|line| !line.is_empty())?;
-    Some(line.chars().take(REASON_LIMIT).collect())
 }
 
 #[cfg(test)]
@@ -180,6 +166,17 @@ mod tests {
                 "QEMU was ended from outside. Its log ends: qemu-system-aarch64: terminating on signal 15 from pid 77 (kill)"
             )
         );
+    }
+
+    #[test]
+    fn a_bad_byte_in_the_middle_does_not_hide_a_signal_or_the_start_message() {
+        let dir = scratch();
+        let log = dir.0.join(LOG_FILE);
+        fs::write(&log, b"qemu: starting\n\xff\nqemu: terminating on signal 15\n").unwrap();
+        let ending = of_child(&dir.0, exit(0));
+        assert_eq!(ending.first_line.as_deref(), Some("qemu: starting"));
+        assert!(!ending.clean);
+        assert_eq!(ending.last_line.as_deref(), Some("qemu: terminating on signal 15"));
     }
 
     #[test]

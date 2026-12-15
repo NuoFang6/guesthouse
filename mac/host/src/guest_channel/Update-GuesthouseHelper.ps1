@@ -67,7 +67,7 @@ try {
 
     # Only this independent task stops the agent or changes its file. An interrupted attempt
     # with a pending marker goes straight to recovery at the next boot.
-    Write-New $restart @'
+    $worker = @'
 $ErrorActionPreference = 'Stop'
 $dir = $PSScriptRoot
 $dst = 'C:\ProgramData\Guesthouse\guesthouse-agent.ps1'
@@ -116,7 +116,10 @@ function Start-Helper {
 }
 try {
     if (!(Test-Path $pending) -and !(Test-Path $cancelled) -and !(Test-Path $confirmed)) {
-        Start-Sleep -Seconds 2
+        # Allow the scheduling process to finish writing its reply. Usually
+        # it has already exited by the time this PowerShell starts.
+        $caller = Get-Process -Id @CALLER@ -ErrorAction SilentlyContinue
+        if ($caller) { [void]$caller.WaitForExit(2000) }
         if ((Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash -ne '@SHA256@') { throw 'helper changed' }
         [IO.File]::Copy($dst, $old, $true)
         [IO.File]::WriteAllText($pending, '@VERSION@')
@@ -151,6 +154,7 @@ try {
     $folder.DeleteTask('GuesthouseAgentRestart', 0)
 }
 '@
+    Write-New $restart ($worker.Replace('@CALLER@', [string]$PID))
     Assert-Private $restart
     $definition = $scheduler.NewTask(0)
     $definition.Settings.DisallowStartIfOnBatteries = $false

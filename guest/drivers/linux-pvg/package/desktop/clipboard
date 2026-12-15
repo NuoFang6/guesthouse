@@ -4,8 +4,8 @@
 
 The Mac app gives a Linux machine a port, /dev/virtio-ports/com.ruxn.guesthouse.clipboard, and
 this is its end in the guest. Each way a line is one JSON object: {"text": "..."} is what was
-just copied, and this end says {"hello": 1} when it starts listening, which the Mac answers with
-what its clipboard holds. Text only, of at most 1 MiB.
+just copied. This helper requests text when the Mac offers it, up to 1 MiB.
+Explicit copies from older hosts still arrive as plain text lines.
 
 The clipboard is set with wl-copy and watched with wl-paste --watch, which needs a desktop with
 the data-control protocol of wlroots. Where wl-paste cannot, Plasma's own clipboard service,
@@ -160,8 +160,9 @@ def serve(port):
     os.set_blocking(port, False)
     echoes = Echoes()
     watcher = watch()
-    # What is on the clipboard already stays here: the Mac answers hello with its own, the newer.
-    write_all(port, b'{"hello":1}\n')
+    # wl-copy needs the bytes before it can own the selection. Request only text.
+    write_all(port, b'{"hello":2,"start":true,"kinds":["text","mac-offer"]}\n')
+    requested = None
     from_mac, from_here = bytearray(), bytearray()
     # The text both ends have, until when it is the Mac's to put back, how often it was, and
     # until when the clipboard is still taking it.
@@ -186,10 +187,23 @@ def serve(port):
                     raise Gone
                 for line in lines_of(from_mac, data or b"", MOST_LINE):
                     try:
-                        text = json.loads(line).get("text")
+                        message = json.loads(line)
+                        text = message.get("text")
                     except (ValueError, AttributeError):
                         continue
+                    offer = message.get("offer")
+                    if isinstance(offer, dict):
+                        kinds = offer.get("kinds")
+                        number = offer.get("id")
+                        if isinstance(kinds, list) and "text" in kinds and type(number) is int and number > 0:
+                            requested = number
+                            want = {"want": {"id": number, "kind": "text"}}
+                            write_all(port, json.dumps(want).encode() + b"\n")
+                        continue
+                    if "reply" in message and (requested is None or message["reply"] != requested):
+                        continue
                     if passes(text):
+                        requested = None
                         shared, again_until, again = text, time.monotonic() + AGAIN_SECONDS, 0
                         put(text)
             if watcher and watcher.stdout in readable:
@@ -214,6 +228,7 @@ def serve(port):
                             again += 1
                             put(shared)
                     elif passes(text):
+                        requested = None
                         shared, again_until = text, 0
                         write_all(port, json.dumps({"text": text}).encode() + b"\n")
     finally:

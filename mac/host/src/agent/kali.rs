@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -62,7 +63,8 @@ fn stage(iso: &Path, run: &Path, bundle: Option<&Path>) -> io::Result<(TempDir, 
     let initrd = root.join("initrd");
     // Write only to fresh regular files. No archive paths are unpacked on the host.
     for (entry, dest) in [(KERNEL, &kernel), (INITRD, &initrd)] {
-        let out = Command::new("/usr/bin/tar")
+        let out = crate::environment::Child::Tool
+            .command("/usr/bin/tar")
             .arg("-xOf")
             .arg(iso)
             .arg(entry)
@@ -86,10 +88,8 @@ fn append_hook(root: &Path, initrd: &Path, bundle: Option<&Path>) -> io::Result<
     fs::create_dir_all(hook.parent().unwrap())?;
     fs::write(&hook, DISPLAY)?;
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
-    let mut tar = Command::new("/usr/bin/tar");
-    tar.current_dir(root)
-        .env("COPYFILE_DISABLE", "1")
-        .args(["-cf", "-", "--format", "newc", "--uid", "0", "--gid", "0", HOOK]);
+    let mut tar = crate::environment::Child::Archive.command("/usr/bin/tar");
+    tar.current_dir(root).args(["-cf", "-", "--format", "newc", "--uid", "0", "--gid", "0", HOOK]);
     if let Some(bundle) = bundle {
         match stage_drivers(bundle, &root.join(PAYLOAD)) {
             Ok(()) => {

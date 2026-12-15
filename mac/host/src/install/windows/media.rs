@@ -6,7 +6,6 @@ use guesthouse_answers_core::linux_host::wim::{FIRST_WINDOWS_11_BUILD, WIM_ARM64
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Installer {
@@ -21,7 +20,8 @@ pub fn inspect_installer(image: &Path) -> Result<Installer, String> {
 fn inspect_image(image: &Path) -> Result<Installer, String> {
     let dir = tempfile::Builder::new().prefix("guesthouse-disc-").tempdir().map_err(|e| e.to_string())?;
     let mount = dir.path();
-    let attached = Command::new("/usr/bin/hdiutil")
+    let attached = crate::environment::Child::Tool
+        .command("/usr/bin/hdiutil")
         .args(["attach", "-readonly", "-nobrowse", "-noautoopen", "-quiet", "-mountpoint"])
         .arg(mount)
         .arg(image)
@@ -34,7 +34,13 @@ fn inspect_image(image: &Path) -> Result<Installer, String> {
     }
     let result = inspect_volume(mount);
     for args in [&["detach", "-quiet"][..], &["detach", "-force", "-quiet"]] {
-        if Command::new("/usr/bin/hdiutil").args(args).arg(mount).status().is_ok_and(|s| s.success()) {
+        if crate::environment::Child::Tool
+            .command("/usr/bin/hdiutil")
+            .args(args)
+            .arg(mount)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
             return result;
         }
     }
@@ -140,7 +146,8 @@ mod tests {
         image(&root, "12", 26100, EDITION, 512);
         let iso = dir.path().join("Windows.iso");
         assert!(
-            Command::new("/usr/bin/hdiutil")
+            crate::environment::Child::Tool
+                .command("/usr/bin/hdiutil")
                 .args(["makehybrid", "-quiet", "-udf", "-o"])
                 .arg(&iso)
                 .arg(&root)

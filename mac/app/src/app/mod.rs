@@ -58,7 +58,13 @@ impl MachineEntry {
     pub fn is_busy(&self) -> bool {
         matches!(
             self.state.as_str(),
-            "starting" | "running" | "paused" | "stopping" | "stopping_stalled" | "installing"
+            "starting"
+                | "running"
+                | "paused"
+                | "unresponsive"
+                | "stopping"
+                | "stopping_stalled"
+                | "installing"
         )
     }
 
@@ -126,6 +132,10 @@ pub struct App {
     pub path: Option<(PathRequest, actions::PathFor)>,
     pub path_ids: u64,
     pub closing: Arc<AtomicBool>,
+    /// Requests the agent must accept before the UI and transport go away.
+    quit_requests: HashSet<u64>,
+    quit_deadline: Option<Instant>,
+    quit_anyway_until: Option<Instant>,
     pub running_count_shared: Arc<AtomicUsize>,
     pub at_login: bool,
     pub seen_installs: HashSet<String>,
@@ -137,6 +147,7 @@ pub struct App {
     pub pending_shut_down: Option<String>,
     pub pending_force_off: Option<String>,
     pub pending_screen: Option<String>,
+    pub pending_osmose: Option<(String, String)>,
     pub pending_share: Option<String>,
     pub pending_pair: Option<String>,
     pub pending_accept: Option<String>,
@@ -218,6 +229,9 @@ impl App {
             path: None,
             path_ids: 0,
             closing: Arc::new(AtomicBool::new(false)),
+            quit_requests: HashSet::new(),
+            quit_deadline: None,
+            quit_anyway_until: None,
             running_count_shared,
             at_login,
             seen_installs,
@@ -228,6 +242,7 @@ impl App {
             pending_shut_down: opts.shut_down_machine.clone(),
             pending_force_off: opts.force_off_machine.clone(),
             pending_screen: opts.screen_machine.clone(),
+            pending_osmose: opts.osmose.clone(),
             pending_share: opts.share_machine.clone(),
             pending_pair: opts.pair_machine.clone(),
             pending_accept: opts.accept_machine.clone(),
@@ -253,7 +268,10 @@ impl App {
     }
 
     pub fn entry(&self, id: &str) -> Option<&MachineEntry> {
-        self.machines.iter().find(|m| m.machine.id == id || m.machine.name == id)
+        self.machines
+            .iter()
+            .find(|m| m.machine.id == id)
+            .or_else(|| self.machines.iter().find(|m| m.machine.name == id))
     }
 
     pub fn current(&self) -> Option<&MachineEntry> {
@@ -308,7 +326,7 @@ impl App {
                 );
             }
             let (state, reason) = match live {
-                Some(s) => (s.state.clone(), s.reason.clone()),
+                Some(s) => (s.display_state().to_owned(), s.reason.clone()),
                 None => ("stopped".to_string(), None),
             };
             let existing_start =
@@ -355,6 +373,10 @@ impl App {
                     e.machine.id.clone(),
                     e.machine.folder.clone(),
                     drivers::supported(e),
+                    self.tab == TabId::Display
+                        && self.selected.as_ref() == Some(&e.machine.id)
+                        && e.machine.kind == "windows"
+                        && !e.is_installing(),
                     e.install.as_ref().map(|i| i.guest),
                     e.is_running(),
                     e.is_busy(),
@@ -364,7 +386,7 @@ impl App {
         let worker = thread::Builder::new().name("machine-cache".into()).spawn(move || {
             let mut drivers = HashMap::new();
             let mut sec = HashMap::new();
-            for (id, folder_str, supported, guest, running, busy) in items {
+            for (id, folder_str, supported, check_tools, guest, running, busy) in items {
                 let m_folder = std::path::Path::new(&folder_str);
                 if supported {
                     let run_dir = store::run_folder(&machines_dir, &id);
@@ -382,6 +404,9 @@ impl App {
                         driver_update::Machine { support: &support, folder: m_folder, run_folder: &run_dir };
                     let status = driver_update::status(&dm, busy);
                     let mut info = CachedDriverInfo::from_status(&status);
+                    if check_tools && running {
+                        info.windows_tools = guest_channel::health::check(&run_dir.join("agent.sock"));
+                    }
                     info.host_advice = guest.and_then(|g| {
                         driver_update::published_host_advice(&support, g, &host_version, &status)
                     });
@@ -487,40 +512,57 @@ impl App {
     }
 
     pub fn should_allow_close(&mut self) -> bool {
-        let busy: Vec<String> =
-            self.machines.iter().filter(|m| m.is_busy()).map(|m| m.machine.id.clone()).collect();
-        if busy.is_empty() {
+        use store::OnClose;
+        if !self.quit_requests.is_empty() {
+            return false;
+        }
+        if self.quit_anyway_until.take().is_some_and(|deadline| Instant::now() < deadline) {
             return true;
         }
-        match self.prefs.quit_behavior {
-            QuitBehavior::KeepRunning => true,
-            QuitBehavior::ShutDownAll => {
-                for id in &busy {
-                    self.shutdown_machine(id);
-                }
-                true
+        let running: Vec<_> = self
+            .machines
+            .iter()
+            .filter(|m| m.is_running() && !m.is_installing())
+            .map(|m| (m.machine.id.clone(), m.machine.on_close))
+            .collect();
+        let defaults = running.iter().filter(|(_, action)| *action == OnClose::Default).count();
+        let mut shutdown = self.prefs.quit_behavior == QuitBehavior::ShutDownAll;
+        if defaults > 0 && self.prefs.quit_behavior == QuitBehavior::Ask {
+            let remember;
+            (shutdown, remember) = match self.shell.quit_confirm(defaults) {
+                QuitChoice::Cancel => return false,
+                QuitChoice::KeepRunning { remember } => (false, remember),
+                QuitChoice::ShutDownAll { remember } => (true, remember),
+            };
+            if remember {
+                self.prefs.quit_behavior =
+                    if shutdown { QuitBehavior::ShutDownAll } else { QuitBehavior::KeepRunning };
+                self.prefs.save(&self.support_dir, self.shell.as_ref(), self.custom_support_dir);
             }
-            QuitBehavior::Ask => match self.shell.quit_confirm(busy.len()) {
-                QuitChoice::Cancel => false,
-                QuitChoice::KeepRunning { remember } => {
-                    if remember {
-                        self.prefs.quit_behavior = QuitBehavior::KeepRunning;
-                        self.prefs.save(&self.support_dir, self.shell.as_ref(), self.custom_support_dir);
-                    }
-                    true
-                }
-                QuitChoice::ShutDownAll { remember } => {
-                    if remember {
-                        self.prefs.quit_behavior = QuitBehavior::ShutDownAll;
-                        self.prefs.save(&self.support_dir, self.shell.as_ref(), self.custom_support_dir);
-                    }
-                    for id in &busy {
-                        self.shutdown_machine(id);
-                    }
-                    true
-                }
-            },
         }
+        for (machine, action) in running {
+            if action == OnClose::Keep || (action == OnClose::Default && !shutdown) {
+                continue;
+            }
+            if !self.agent_connected {
+                self.quit_unconfirmed();
+                return false;
+            }
+            let id = self.agent.send(Op::Close { machine, shutdown_by_default: shutdown });
+            self.quit_requests.insert(id);
+        }
+        if self.quit_requests.is_empty() {
+            return true;
+        }
+        self.quit_deadline = Some(Instant::now() + Duration::from_secs(5));
+        false
+    }
+
+    fn quit_unconfirmed(&mut self) {
+        self.quit_requests.clear();
+        self.quit_deadline = None;
+        self.quit_anyway_until = Some(Instant::now() + Duration::from_secs(5));
+        self.set_toast("The agent did not confirm the close actions. Quit again to leave anyway.", true);
     }
 
     pub fn handle_message(&mut self, msg: AppMsg) -> (bool, bool) {
@@ -603,6 +645,7 @@ impl App {
                     }
                 }
             }
+            AppMsg::WindowsProgress(value) => self.areas.new_machine.windows_disc.update(value),
             AppMsg::Work(msg) => actions::work::handle(self, msg),
             AppMsg::ScreenClosed(closed) => self.tell_screen_closed(closed),
             AppMsg::QuitAfterFired => {
@@ -647,7 +690,7 @@ impl App {
             self.toast = None;
             dirty = true;
         }
-        (true, dirty)
+        (!self.closing.load(Ordering::Relaxed), dirty)
     }
 
     fn handle_agent_event(&mut self, ev: AgentEvent) {
@@ -665,6 +708,9 @@ impl App {
                 self.push_log("Agent needs Login Items approval in System Settings");
             }
             AgentEvent::Disconnected { why } => {
+                if !self.quit_requests.is_empty() {
+                    self.quit_unconfirmed();
+                }
                 actions::storage::disconnected(self);
                 actions::storage::disc_disconnected(self);
                 self.areas.network.mtu = None;
@@ -675,8 +721,8 @@ impl App {
             AgentEvent::Packet(pkt) => match *pkt {
                 AgentPacket::State(st) => {
                     let before = self.agent_states.get(&st.machine).cloned();
-                    let prev = before.as_ref().map(|s| s.state.clone());
-                    if !matches!(prev.as_deref(), Some("running" | "paused"))
+                    let prev = before.as_ref().map(|s| s.display_state().to_owned());
+                    if !matches!(prev.as_deref(), Some("running" | "paused" | "unresponsive"))
                         && st.state == "running"
                         && self.at_login
                     {
@@ -719,6 +765,17 @@ impl App {
                     self.reload_machines();
                 }
                 AgentPacket::Reply(resp) => {
+                    if self.quit_requests.remove(&resp.id) {
+                        if !resp.ok {
+                            self.quit_unconfirmed();
+                        } else if self.quit_requests.is_empty() {
+                            self.quit_deadline = None;
+                            if !actions::work::hold_close(self) {
+                                self.closing.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        return;
+                    }
                     actions::storage::reply(self, &resp);
                     actions::storage::disc_reply(self, &resp);
                     if actions::network::mtu_reply(self, &resp) {
@@ -791,6 +848,10 @@ impl App {
     fn on_tick(&mut self) -> bool {
         self.check_driver_releases(false);
         let mut changed = self.screen.reap();
+        if self.quit_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            self.quit_unconfirmed();
+            changed = true;
+        }
         if self.window_visible {
             self.refresh_visible(false);
         }
@@ -824,6 +885,7 @@ impl App {
     // idle app needs only its next driver check or an incoming message.
     pub(crate) fn next_tick(&self, last: Instant) -> Option<Instant> {
         if self.window_visible
+            || self.quit_deadline.is_some()
             || self.screen.has_children()
             || self.toast.is_some()
             || self.machines.iter().any(|m| m.state == "starting")

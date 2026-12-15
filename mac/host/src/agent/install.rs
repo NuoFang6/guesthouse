@@ -24,7 +24,7 @@ use guesthouse_basics::clock::{Clock, RealClock};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -34,12 +34,15 @@ use std::time::Duration;
 #[derive(Debug, Clone, Default)]
 pub(super) struct Tools {
     pub windows_express: bool,
+    pub keep_windows_auto_logon: bool,
+    pub windows_sha256: Option<String>,
     pub qemu: Option<String>,
     pub pvg_host: Option<String>,
     pub driver_dir: Option<PathBuf>,
     pub sizes: Sizes,
     /// Optional custom account name; empty or `None` uses the Mac user's name.
     pub account: Option<String>,
+    pub keychain_id: Option<[u8; 16]>,
     /// The guest account's password, in memory only.
     pub password: Option<Secret>,
     /// A Linux guest's desktop as the app sent it.
@@ -69,6 +72,15 @@ pub(super) struct InstallSlot {
 }
 
 impl InstallSlot {
+    fn update(&mut self, info: InstallInfo) {
+        // The app can supply its Keychain item again on retry. Older callers may
+        // still rely on an in-memory retry while the system step is incomplete.
+        if !info.needs_answer_password() || (info.state == Phase::Failed && info.keychain_id.is_some()) {
+            self.tools.password = None;
+        }
+        self.info = Some(info);
+    }
+
     /// Whether the install's thread is taking its steps.
     pub(super) fn is_running(&self) -> bool {
         self.running
@@ -92,7 +104,8 @@ struct AgentControl {
 impl MachineControl for AgentControl {
     fn make_disc(&mut self, folder: &Path, label: &str, out: &Path) -> Result<(), String> {
         let _ = fs::remove_file(out);
-        let output = Command::new("hdiutil")
+        let output = crate::environment::Child::Tool
+            .command("hdiutil")
             .args(["makehybrid", "-quiet", "-iso", "-joliet", "-default-volume-name", label, "-o"])
             .arg(out)
             .arg(folder)
@@ -112,6 +125,11 @@ impl MachineControl for AgentControl {
         crate::install::windows::inspect_installer(image).map(|disc| disc.language)
     }
 
+    fn windows_tools(&mut self, id: &str) -> Option<crate::guest_channel::health::Tools> {
+        use crate::guest_channel;
+        guest_channel::health::check(&guest_channel::socket_path(&self.agent.shared.config.machines, id))
+    }
+
     fn windows_helper(&mut self, id: &str) -> Result<u64, String> {
         use crate::guest_channel;
         let socket = guest_channel::socket_path(&self.agent.shared.config.machines, id);
@@ -124,7 +142,8 @@ impl MachineControl for AgentControl {
 
     fn extract(&mut self, image: &Path, names: &[&str], folder: &Path) -> Result<(), String> {
         fs::create_dir_all(folder).map_err(|e| format!("Cannot make {}: {e}", folder.display()))?;
-        let output = Command::new(TAR)
+        let output = crate::environment::Child::Tool
+            .command(TAR)
             .arg("-xf")
             .arg(image)
             .arg("-C")
@@ -143,7 +162,8 @@ impl MachineControl for AgentControl {
     }
 
     fn unpack_disk(&mut self, archive: &Path, name: &str, out: &Path) -> Result<(), String> {
-        let mut child = Command::new(TAR)
+        let mut child = crate::environment::Child::Tool
+            .command(TAR)
             .arg("-xOf")
             .arg(archive)
             .arg(name)
@@ -185,7 +205,8 @@ impl MachineControl for AgentControl {
                     .map(|found| found.path)
             })
             .ok_or("No QEMU was found to make the disk with.")?;
-        fs::create_dir_all(&self.run_dir)
+        // QEMU's control socket for the copy is made here, before the machine's first start.
+        store::make_run_folder_private(&self.run_dir)
             .map_err(|e| format!("Cannot make {}: {e}", self.run_dir.display()))?;
         crate::install::convert::qcow2_to_raw(&qemu, image, out, &self.run_dir.join("convert.sock"))
     }
@@ -243,8 +264,15 @@ impl MachineControl for AgentControl {
 }
 
 pub(super) fn validate_tools(guest: Guest, tools: &Tools) -> Result<Option<String>, String> {
+    if tools.keep_windows_auto_logon && (guest != Guest::Windows || tools.windows_express) {
+        return Err("Automatic sign-in requires unattended Windows setup.".into());
+    }
     if tools.windows_express {
-        if guest != Guest::Windows || tools.account.is_some() || tools.password.is_some() {
+        if guest != Guest::Windows
+            || tools.account.is_some()
+            || tools.password.is_some()
+            || tools.keychain_id.is_some()
+        {
             return Err("Windows Express takes no account or password.".into());
         }
         let sizes = tools.sizes;
@@ -280,7 +308,12 @@ pub(super) fn prepare_install_info(
 ) -> InstallInfo {
     let mut info = InstallInfo::new(id, &Plan::for_guest(guest), source);
     info.windows_express = tools.windows_express;
+    info.keep_windows_auto_logon = tools.keep_windows_auto_logon;
+    if info.windows_express {
+        info.windows_sha256 = tools.windows_sha256.clone();
+    }
     if !info.windows_express {
+        info.keychain_id = tools.keychain_id;
         info.account = custom_account
             .unwrap_or_else(|| crate::install::windows::account_name(&crate::install::windows::mac_user()));
     }
@@ -398,7 +431,7 @@ impl Agent {
 
     pub(super) fn publish_install(&self, id: &str, info: InstallInfo) {
         let line = install_event_line(&info);
-        lock(&self.shared.slots).entry(id.to_string()).or_default().install.info = Some(info);
+        lock(&self.shared.slots).entry(id.to_string()).or_default().install.update(info);
         lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
     }
 
@@ -450,7 +483,7 @@ impl Agent {
         });
     }
 
-    fn run_install(&self, id: &str, cancel: Arc<AtomicBool>, tools: Tools) {
+    fn run_install(&self, id: &str, cancel: Arc<AtomicBool>, mut tools: Tools) {
         let Some(info) = self.install_info(id) else {
             return;
         };
@@ -478,12 +511,13 @@ impl Agent {
             machines: machines.clone(),
             id: id.to_string(),
             guest: info.guest,
+            keep_windows_auto_logon: info.keep_windows_auto_logon,
             // The stand-in install makes a small disk, so it needs no room.
             disk_gb: disk_gb_for(&info, &tools, config.install.fake),
             mac_user: crate::install::windows::mac_user(),
             account: Some(info.account.clone()).filter(|a| !a.is_empty()),
             downloads: support.join("Downloads"),
-            password: tools.password.as_ref().map(|p| p.0.clone()),
+            password: tools.password.take().map(|p| p.0),
             driver_dir: tools.driver_dir.clone().or_else(|| config.install.driver_dir.clone()),
             check_space: !config.install.fake,
             firmware_dirs,
@@ -507,7 +541,7 @@ impl Agent {
             let mut control = FakeGuest::quick(runner.info.guest);
             // Slower on request, so a person can watch the screens go through the steps.
             if let Some(ms) =
-                std::env::var("GUESTHOUSE_INSTALL_FAKE_PAUSE_MS").ok().and_then(|v| v.parse().ok())
+                crate::environment::text("GUESTHOUSE_INSTALL_FAKE_PAUSE_MS").and_then(|v| v.parse().ok())
             {
                 control.real_pause_ms = ms;
             }
@@ -635,6 +669,23 @@ mod tests {
     }
 
     #[test]
+    fn automatic_sign_in_is_an_explicit_unattended_windows_choice_that_survives_resume() {
+        let mut tools = Tools::default();
+        assert!(!tools.keep_windows_auto_logon);
+        tools.keep_windows_auto_logon = true;
+        assert!(validate_tools(Guest::Ubuntu, &tools).is_err());
+        assert!(validate_tools(Guest::Windows, &tools).is_ok());
+        let info =
+            prepare_install_info("m", Guest::Windows, Source::Download, 64, Some("nick".into()), &tools);
+        let mut saved = serde_json::to_value(info).unwrap();
+        assert!(serde_json::from_value::<InstallInfo>(saved.clone()).unwrap().keep_windows_auto_logon);
+        saved.as_object_mut().unwrap().remove("keep_windows_auto_logon");
+        assert!(!serde_json::from_value::<InstallInfo>(saved).unwrap().keep_windows_auto_logon);
+        tools.windows_express = true;
+        assert!(validate_tools(Guest::Windows, &tools).is_err());
+    }
+
+    #[test]
     fn an_agent_that_took_the_install_up_again_makes_the_disk_the_record_kept() {
         let fresh_agent = Tools::default();
         assert_eq!(disk_gb_for(&info(Guest::Windows, Some(96)), &fresh_agent, false), 96);
@@ -649,6 +700,35 @@ mod tests {
             Tools { sizes: Sizes { cores: None, memory_mb: None, disk_gb: Some(40) }, ..Tools::default() };
         assert_eq!(disk_gb_for(&info(Guest::Windows, Some(96)), &asked, false), 40);
         assert_eq!(disk_gb_for(&info(Guest::Windows, Some(96)), &asked, true), FAKE_DISK_GB);
+    }
+
+    #[test]
+    fn the_agent_drops_the_password_after_setup_and_on_cancel_or_keychain_retry() {
+        use crate::install::plan::Step;
+        let slot = || InstallSlot {
+            tools: Tools { password: Some(Secret("sample".into())), ..Default::default() },
+            ..Default::default()
+        };
+        let mut current = slot();
+        let mut state = info(Guest::Debian, None);
+        current.update(state.clone());
+        assert!(current.tools.password.is_some());
+        state.finish_step(Step::InstallSystem);
+        current.update(state);
+        assert!(current.tools.password.is_none());
+
+        let mut current = slot();
+        let mut state = info(Guest::Ubuntu, None);
+        state.fail(Step::Fetch, None, "offline");
+        current.update(state.clone());
+        assert!(current.tools.password.is_some());
+        state.keychain_id = Some([1; 16]);
+        current.update(state.clone());
+        assert!(current.tools.password.is_none());
+        let mut current = slot();
+        state.cancel();
+        current.update(state);
+        assert!(current.tools.password.is_none());
     }
 
     #[test]

@@ -11,6 +11,12 @@ fn script() -> std::path::PathBuf {
 }
 
 fn answer(extra_use: Option<&str>) -> String {
+    answer_for(true, extra_use)
+}
+
+/// What the script says of a certificate made with the code-signing use, or with no extension naming
+/// any use when `named` is false.
+fn answer_for(named: bool, extra_use: Option<&str>) -> String {
     let Some(shell) = shell() else { return "True".to_owned() };
     let scratch = Scratch::new();
     let file = scratch.path("driver.cer");
@@ -28,7 +34,7 @@ fn answer(extra_use: Option<&str>) -> String {
              $uses = New-Object System.Security.Cryptography.OidCollection\n\
              $uses.Add((New-Object System.Security.Cryptography.Oid '1.3.6.1.5.5.7.3.3')) | Out-Null\n\
              {extra_uses}\n\
-             $request.CertificateExtensions.Add((New-Object System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension $uses, $false))\n\
+             {add_uses}\n\
              $made = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(30))\n\
              [IO.File]::WriteAllBytes({}, $made.Export('Cert'))\n\
              Test-CodeSigningOnly {}",
@@ -36,6 +42,11 @@ fn answer(extra_use: Option<&str>) -> String {
             quote(&file),
             quote(&file),
             extra_uses = extra.trim_start_matches("; "),
+            add_uses = if named {
+                "$request.CertificateExtensions.Add((New-Object System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension $uses, $false))"
+            } else {
+                ""
+            },
         ),
     );
     assert_eq!(said.code, Some(0), "{said}");
@@ -53,4 +64,13 @@ fn a_certificate_that_also_serves_tls_is_not() {
         return;
     }
     assert_eq!(answer(Some("1.3.6.1.5.5.7.3.1")), "False");
+}
+
+#[test]
+fn a_certificate_that_names_no_use_is_not() {
+    // As a trusted root it would be good for every use, a web server's too.
+    if shell().is_none() {
+        return;
+    }
+    assert_eq!(answer_for(false, None), "False");
 }

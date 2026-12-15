@@ -673,6 +673,70 @@ fn stopped_disc_uses_the_worker_and_live_eject_waits_for_its_own_reply() {
 }
 
 #[test]
+fn the_close_choice_is_saved_before_quitting() {
+    use guesthouse_ui::areas::devices::{DevicesChoice, DevicesRow};
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "vm", "Work", "linux");
+    let mut rig = Rig::new(tmp.path());
+    let row = |rig: &Rig| {
+        let card = rig.app.build_model().machines.remove(0).areas.devices.startup.unwrap();
+        card.rows
+            .into_iter()
+            .find_map(|r| match r {
+                DevicesRow::Choice(c) if c.key == DevicesChoice::OnClose => Some(c),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(row(&rig).chosen, 0);
+    rig.act(UiAction::Devices(DevicesAction::Choose(DevicesChoice::OnClose, 2)));
+    assert!(!row(&rig).can_edit);
+    rig.act(UiAction::CloseWindow);
+    assert!(!rig.app.closing.load(std::sync::atomic::Ordering::Relaxed));
+    rig.finish();
+    assert_eq!(row(&Rig::new(tmp.path())).chosen, 2);
+}
+
+#[test]
+fn pause_on_sleep_is_saved_in_the_background_for_running_windows_and_linux_machines() {
+    use guesthouse_ui::areas::devices::{DevicesRow, DevicesSwitch};
+    let toggle = UiAction::Devices(DevicesAction::Toggle(DevicesSwitch::PauseOnSleep));
+    let row = |rig: &Rig| {
+        let card = rig.app.build_model().machines.remove(0).areas.devices.startup.unwrap();
+        card.rows
+            .into_iter()
+            .find_map(|r| match r {
+                DevicesRow::Switch(s) if s.key == DevicesSwitch::PauseOnSleep => Some(s),
+                _ => None,
+            })
+            .unwrap()
+    };
+    for kind in ["windows", "linux"] {
+        let tmp = tempfile::tempdir().unwrap();
+        write_test_machine(tmp.path(), "vm", "Work", kind);
+        let mut rig = Rig::new(tmp.path());
+        rig.app.selected = Some("vm".into());
+        assert!(!row(&rig).on);
+        rig.app.machines[0].state = "installing".into();
+        assert!(!row(&rig).can_edit);
+        rig.act(toggle.clone());
+        assert_eq!(work::of(&rig.app, "vm"), None);
+        rig.app.machines[0].state = "running".into();
+        assert!(row(&rig).can_edit);
+        rig.act(toggle.clone());
+        assert_eq!(work::of(&rig.app, "vm"), Some(Kind::PauseOnSleep));
+        assert!(!row(&rig).can_edit);
+        rig.act(toggle.clone());
+        rig.finish();
+        assert!(row(&rig).on && row(&rig).can_edit);
+        assert!(Rig::new(tmp.path()).app.machines[0].machine.pause_on_sleep);
+        rig.act(toggle.clone());
+        rig.finish();
+        assert!(!row(&rig).on);
+    }
+}
+
+#[test]
 fn large_mtu_probe_controls_the_linux_nat_switch_and_it_takes_effect_on_start() {
     let tmp = tempfile::tempdir().unwrap();
     write_test_machine(tmp.path(), "vm", "Work", "linux");
@@ -770,4 +834,32 @@ fn windows_express_checks_the_iso_off_the_ui_thread_and_rejects_bad_media() {
     let sheet = rig.app.build_model().areas.new_machine.dialog.unwrap();
     assert!(!sheet.can_create && sheet.note.unwrap().contains("too small"));
     assert!(sheet.details.unwrap().disc.unwrap().can_choose);
+}
+
+#[test]
+fn a_changed_custom_iso_and_a_bad_link_return_to_the_picker() {
+    use crate::actions::new_machine::WindowsDisc;
+    use guesthouse_ui::areas::new_machine::{NewMachineAction as Action, Secret};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(tmp.path());
+    rig.act(UiAction::OpenNewMachine);
+    rig.act(UiAction::NewMachine(Action::Pick(0)));
+    let file = tmp.path().join("own.iso");
+    std::fs::write(&file, b"new contents").unwrap();
+    rig.app.areas.new_machine.source_path = file.display().to_string();
+    rig.app.areas.new_machine.windows_disc = WindowsDisc::Unknown("a".repeat(64));
+    rig.act(UiAction::NewMachine(Action::TrustWindowsIso));
+    rig.finish();
+    let dialog = rig.app.build_model().areas.new_machine.dialog.unwrap();
+    assert!(!dialog.can_create && dialog.note.unwrap().contains("changed"));
+    rig.act(UiAction::NewMachine(Action::DownloadDisc));
+    let paste = Action::PasteWindowsLink(Secret("https://example.invalid/a?private".into()));
+    assert!(!format!("{paste:?}").contains("private"));
+    rig.act(UiAction::NewMachine(paste));
+    rig.finish();
+    let dialog = rig.app.build_model().areas.new_machine.dialog.unwrap();
+    let note = dialog.note.unwrap();
+    assert!(!dialog.can_create && note.contains("changed its download page") && !note.contains("private"));
+    assert!(dialog.details.unwrap().disc.unwrap().can_choose);
+    assert!(!tmp.path().join("Downloads/Windows").exists());
 }

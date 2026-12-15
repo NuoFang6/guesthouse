@@ -27,6 +27,13 @@ pub fn windows_sizes(host_cores: u32, host_memory_mb: u64) -> (u32, u32, u32) {
     (cores.max(2), (host_memory_mb / 2048).clamp(4, memory / 1024) as u32, disk as u32)
 }
 
+/// Use the desktop defaults for Linux, leaving at least half the memory on small Macs.
+/// The same suggestion works for an ARM64 installer supplied by the user.
+pub fn linux_sizes(host_cores: u32, host_memory_mb: u64) -> (u32, u32, u32) {
+    let (cores, memory, disk) = default_sizes(Guest::Ubuntu, host_cores);
+    (cores, (host_memory_mb / 2048).clamp(2, memory / 1024) as u32, disk as u32)
+}
+
 /// Half the Mac's processors, an even number as the app's choices are, at least 4 (all of a
 /// smaller Mac's) and at most 8: an install on 4 of a big Mac's processors took twice as long
 /// as the lab's on 8. The app's `InstallGuest.cores` says the same.
@@ -130,6 +137,9 @@ mod tests {
 
     #[test]
     fn the_sizes_follow_the_design_and_the_macs_processors() {
+        assert_eq!(linux_sizes(2, 4096), (2, 2, 32));
+        assert_eq!(linux_sizes(8, 8192), (4, 4, 32));
+        assert_eq!(linux_sizes(16, 32768), (8, 4, 32));
         assert_eq!(windows_sizes(8, 8192), (4, 4, 64));
         assert_eq!(windows_sizes(10, 16384), (4, 8, 64));
         assert_eq!(windows_sizes(16, 32768), (8, 8, 64));

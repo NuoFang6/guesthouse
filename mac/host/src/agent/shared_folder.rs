@@ -19,16 +19,33 @@ impl Agent {
         share_program: Option<&str>,
         launch: &mut Launch,
     ) -> Result<(), String> {
-        let Some(folder) = machine.shared_folder.as_deref().filter(|path| !path.is_empty()) else {
+        if !machine.mac_folders.enabled && machine.shared_folder.is_none() {
             return Ok(());
-        };
+        }
         let all = crate::store::list(&self.shared.config.machines)
             .map(|listing| listing.machines)
-            .unwrap_or_default();
-        if let Some(problem) = crate::share::share_problem(self.shared.config.machines.parent(), &all, folder)
-        {
-            return Err(problem);
-        }
+            .map_err(|e| format!("Cannot check machine disks before sharing: {e}"))?;
+        let support = self.shared.config.machines.parent();
+        let folders = if machine.mac_folders.enabled {
+            if launch.kind != launch::WINDOWS || machine.shared_folder.is_some() {
+                return Err("Mac Folders require Windows and a free shared drive.".into());
+            }
+            let home = std::env::var_os("HOME").ok_or("Cannot find the Mac home folder.")?;
+            crate::share::folders::resolve(Path::new(&home), support, &all, machine.mac_folders)?
+        } else {
+            Vec::new()
+        };
+        let folder = if let Some(first) = folders.first() {
+            first.path.to_str().ok_or("Invalid Mac folder path.")?
+        } else {
+            let Some(folder) = machine.shared_folder.as_deref().filter(|path| !path.is_empty()) else {
+                return Ok(());
+            };
+            if let Some(problem) = crate::share::share_problem(support, &all, folder) {
+                return Err(problem);
+            }
+            folder
+        };
         if machine.shared_folder_virtiofs {
             if launch.kind != launch::LINUX {
                 return Err("VirtIO-FS requires a Linux guest.".into());
@@ -42,6 +59,12 @@ impl Agent {
             {
                 return Err("This QEMU cannot write through VirtIO-FS. Turn on Read Only or update QEMU and guesthouse-fsd.".into());
             }
+            if machine.share_quarantine
+                && !machine.shared_folder_read_only
+                && !crate::probe::qemu_has_virtiofs_property(qemu, "quarantine")
+            {
+                return Err("Quarantine Guest Files requires an updated QEMU and guesthouse-fsd.".into());
+            }
             if machine.shared_folder_project_files
                 && !crate::probe::qemu_has_virtiofs_property(qemu, "project")
             {
@@ -50,6 +73,7 @@ impl Agent {
             launch.shared_folder = Some(SharedFolder {
                 path,
                 read_only: machine.shared_folder_read_only,
+                quarantine: machine.share_quarantine,
                 way: ShareWay::VirtioFs { project_files: machine.shared_folder_project_files },
             });
             return Ok(());
@@ -71,15 +95,32 @@ impl Agent {
                 };
                 let key = crate::share::share_key(Path::new(&machine.folder))
                     .map_err(|e| format!("cannot prepare shared folder key: {e}"))?;
+                let status = launch.run_dir.join(guesthouse_share_core::drive::STATUS);
+                if let Err(e) = std::fs::remove_file(status)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(format!("Cannot clear the previous drive letter: {e}"));
+                }
                 let socket = crate::probe::webdav_socket(qemu, &program);
+                if !folders.is_empty() && !socket {
+                    return Err(
+                        "Mac Folders require a QEMU and share server with Unix socket support.".into()
+                    );
+                }
                 launch.shared_folder = Some(SharedFolder {
                     path: PathBuf::from(folder),
                     read_only: machine.shared_folder_read_only,
-                    way: ShareWay::WebDav { program, key: key.clone(), socket },
+                    quarantine: machine.share_quarantine,
+                    way: ShareWay::WebDav { program, key: key.clone(), socket, folders },
                 });
                 if launch.stick.is_none() {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                    match crate::share::prepare_windows_share_stick(&launch.run_dir, &key, now) {
+                    match crate::share::prepare_windows_share_stick(
+                        &launch.run_dir,
+                        &key,
+                        machine.share_drive,
+                        now,
+                    ) {
                         Ok(stick) => launch.stick = Some(stick),
                         Err(err) => {
                             eprintln!("guesthouse-agent: {id}: share stick not created: {err}");
@@ -98,6 +139,7 @@ impl Agent {
                 launch.shared_folder = Some(SharedFolder {
                     path: PathBuf::from(folder),
                     read_only: machine.shared_folder_read_only,
+                    quarantine: machine.share_quarantine,
                     way: ShareWay::Virtio9p { mount_tag: launch::SHARE_MOUNT_TAG.to_string() },
                 });
                 Ok(())
@@ -196,12 +238,24 @@ mod tests {
             win_launch.shared_folder,
             Some(SharedFolder { read_only: true, way: ShareWay::WebDav { .. }, .. })
         ));
-        assert_eq!(launch::qemu_env(&win_launch).len(), 3);
+        assert_eq!(launch::qemu_env(&win_launch).len(), 4);
+        assert!(launch::qemu_env(&win_launch).contains(&("SHARE_ACCESS", "read-only".into())));
+        crate::share::set_quarantine(&machines, "win", true).unwrap();
+        let win = store::find(&machines, "win").unwrap();
+        let mut next = win.launch.clone().unwrap();
+        agent.resolve_shared_folder("win", &win, &no_9p_qemu, None, &mut next).unwrap();
+        assert!(launch::qemu_env(&next).contains(&("SHARE_ACCESS", "read-only-quarantine".into())));
 
         let (_, lin) = setup_machine(&scratch.0, "lin", "linux", &shared);
         let mut lin_launch = lin.launch.clone().unwrap();
         assert!(agent.resolve_shared_folder("lin", &lin, &no_9p_qemu, None, &mut lin_launch).is_err());
         agent.resolve_shared_folder("lin", &lin, &yes_9p_qemu, None, &mut lin_launch).unwrap();
+        let args = launch::qemu_args(&lin_launch);
+        assert!(
+            args.iter()
+                .any(|arg| arg.ends_with(",security_model=mapped-xattr,fmode=0600,dmode=0700,readonly=on"))
+        );
+        assert!(args.iter().any(|arg| arg.ends_with("mount_tag=guesthouse-share")));
         assert!(matches!(
             lin_launch.shared_folder,
             Some(SharedFolder { read_only: true, way: ShareWay::Virtio9p { .. }, .. })

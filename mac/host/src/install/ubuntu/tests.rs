@@ -32,7 +32,7 @@ fn a_list_with_no_such_image_or_a_bad_checksum_is_said_not_guessed() {
 fn the_answers_install_with_no_questions_and_say_how_it_ended_on_the_serial_port() {
     let text = user_data("nick", "guesthouse", "Europe/Berlin", Desktop::Weston, None);
     assert!(text.starts_with("#cloud-config\nautoinstall:"));
-    assert!(text.contains("username: nick"));
+    assert!(text.contains("username: 'nick'"));
     // The password comes from the account file on the disc, so no command the installer prints
     // and no log it keeps holds it.
     assert!(text.contains("chpasswd") && text.contains(ACCOUNT_FILE));
@@ -50,9 +50,9 @@ fn the_keyboard_is_the_mac_s_and_us_when_it_is_not_known() {
     let german = Some(Xkb { layout: "de", variant: "" });
     let swiss = Some(Xkb { layout: "ch", variant: "fr" });
     let text = |keyboard| user_data("nick", "guesthouse", "Europe/Berlin", Desktop::Weston, keyboard);
-    assert!(text(german).contains("  keyboard:\n    layout: de\n  storage:"));
-    assert!(text(swiss).contains("  keyboard:\n    layout: ch\n    variant: fr\n  storage:"));
-    assert!(text(None).contains("  keyboard:\n    layout: us\n  storage:"));
+    assert!(text(german).contains("  keyboard:\n    layout: 'de'\n  storage:"));
+    assert!(text(swiss).contains("  keyboard:\n    layout: 'ch'\n    variant: 'fr'\n  storage:"));
+    assert!(text(None).contains("  keyboard:\n    layout: 'us'\n  storage:"));
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn the_time_zone_is_the_mac_s_as_its_link_names_it_and_utc_otherwise() {
 
 #[test]
 fn the_seed_names_the_instance() {
-    assert_eq!(meta_data("ubuntu"), "instance-id: guesthouse-ubuntu\nlocal-hostname: ubuntu\n");
+    assert_eq!(meta_data("ubuntu"), "instance-id: guesthouse-ubuntu\nlocal-hostname: 'ubuntu'\n");
 }
 
 #[test]
@@ -342,6 +342,30 @@ fn the_firmware_selects_the_share_and_virtiofs_never_falls_back_to_9p() {
     fs::write(&fwcfg, "guesthouse-fs-unknown\0").unwrap();
     assert_eq!(run("", "0"), (0, String::new()));
     fs::write(&fwcfg, "guesthouse-share\0").unwrap();
-    let options = "trans=virtio,version=9p2000.L,msize=1048576,cache=loose";
+    let options = "trans=virtio,version=9p2000.L,msize=1048576,cache=loose,nosuid,nodev";
     assert_eq!(run("", "0"), (0, format!("-t 9p -o {options} guesthouse-share ./mnt/Guesthouse\n")));
+}
+
+/// Ubuntu's list for 26.04 on cdimage.ubuntu.com and its signature, as fetched on 2026-12-15.
+const PUBLISHED_SUMS: &str = include_str!("../testdata/ubuntu-26.04-arm64-SHA256SUMS");
+const PUBLISHED_SIGNATURE: &str = include_str!("../testdata/ubuntu-26.04-arm64-SHA256SUMS.gpg");
+
+#[test]
+fn the_list_of_checksums_counts_only_with_ubuntus_own_signature() {
+    assert_eq!(check_sums_signature(PUBLISHED_SUMS, PUBLISHED_SIGNATURE), Ok(()));
+    assert!(pick_image(PUBLISHED_SUMS).unwrap().name.ends_with("-live-server-arm64.iso"));
+    // One digit of one checksum is another: the list is no longer the one Ubuntu signed.
+    let first = PUBLISHED_SUMS.chars().next().unwrap();
+    let other = if first == '0' { "1" } else { "0" };
+    let changed = format!("{other}{}", &PUBLISHED_SUMS[1..]);
+    assert!(
+        check_sums_signature(&changed, PUBLISHED_SIGNATURE).unwrap_err().contains("not signed by Ubuntu")
+    );
+    // A line added for another image, as a mirror that swaps the image would.
+    let added = format!("{PUBLISHED_SUMS}{} *ubuntu-26.04.9-live-server-arm64.iso\n", "0".repeat(64));
+    assert!(check_sums_signature(&added, PUBLISHED_SIGNATURE).is_err());
+    // No signature, a page in its place, and a signature cut short.
+    for signature in ["", "<html>Not Found</html>", &PUBLISHED_SIGNATURE[..PUBLISHED_SIGNATURE.len() / 2]] {
+        assert!(check_sums_signature(PUBLISHED_SUMS, signature).is_err(), "{signature:?}");
+    }
 }

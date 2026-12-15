@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -112,7 +111,7 @@ impl Frames {
                     // Only a successful live capture can satisfy this frame. A fallback
                     // or failed capture must be retried even when the desktop is still.
                     previous.remove(&id);
-                    if let Some(bytes) = capture_one(&id, &support_dir, snap_bin.as_deref()) {
+                    if let Some(bytes) = capture_one(&id, snap_bin.as_deref()) {
                         if trace {
                             eprintln!(
                                 "preview {id} captured={} shown={:?}",
@@ -156,17 +155,20 @@ fn locate_frame_snap() -> Option<PathBuf> {
             }
         }
     }
+    if guesthouse_core::environment::isolated() {
+        return None;
+    }
     let bundled = PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-frame-snap");
     bundled.is_file().then_some(bundled)
 }
 
-fn capture_one(id: &str, support_dir: &Path, snap_bin: Option<&Path>) -> Option<Vec<u8>> {
+fn capture_one(id: &str, snap_bin: Option<&Path>) -> Option<Vec<u8>> {
     if let Some(bin) = snap_bin {
         let tmp = std::env::temp_dir().join(format!("gh-thumb-{id}-{}.raw", std::process::id()));
         let service = format!("guesthouse.{id}");
-        let status = Command::new(bin)
+        let status = guesthouse_core::environment::Child::Tool
+            .command(bin)
             .args([service.as_str(), &tmp.to_string_lossy(), "1500"])
-            .env("GUESTHOUSE_SUPPORT_DIR", support_dir)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()

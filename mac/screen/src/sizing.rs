@@ -73,7 +73,7 @@ impl ScreenPrefs {
     pub const SHORTCUTS_ON_FOCUS_KEY: &str = "shortcutsOnFocus";
 
     pub fn shared_suite() -> Option<&'static str> {
-        if std::env::var_os("GUESTHOUSE_SUPPORT_DIR").is_some() {
+        if guesthouse_core::environment::development("GUESTHOUSE_SUPPORT_DIR").is_some() {
             Some("com.ruxn.guesthouse.test")
         } else {
             Some("com.ruxn.guesthouse")

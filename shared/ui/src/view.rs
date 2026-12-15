@@ -334,6 +334,7 @@ impl GuesthouseView {
 
     fn emit_action(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
         match &action {
+            #[cfg(not(target_os = "macos"))]
             UiAction::CloseWindow => window.remove_window(),
             // A token from this click, so that the screen comes forward as GTK's did.
             #[cfg(target_os = "linux")]

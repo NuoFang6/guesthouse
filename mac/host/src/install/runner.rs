@@ -46,6 +46,7 @@ pub enum Report {
     /// How many minutes the guest's disk has written nothing, once that has been a while; none
     /// while it is being written to. A hint for the person, not an error.
     Quiet(Option<u64>),
+    WindowsTools(crate::guest_channel::health::Tools),
 }
 
 /// A step's way to say how far it has got. It answers whether to go on.
@@ -107,6 +108,7 @@ impl Runner<'_> {
                     Report::Bytes(done, total) => info.progress(step, done, total, now),
                     Report::Fraction(fraction) => info.progress_fraction(step, fraction),
                     Report::Quiet(minutes) => info.quiet_minutes = minutes,
+                    Report::WindowsTools(tools) => info.windows_tools = Some(tools),
                 }
                 if told_at.is_none_or(|at| now.saturating_sub(at) >= PROGRESS_EVERY_MS) {
                     told_at = Some(now);

@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 const KEY_BYTES: usize = 24;
 const EXPLORER_WAIT_SECONDS: u32 = 90;
 
+pub mod folders;
+
 /// Returns whether `key` is safe to put in a WebDAV URL path (`1..=128` ASCII alphanumerics).
 pub fn is_valid_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= 128 && key.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -120,16 +122,17 @@ pub(crate) fn share_problem_with_home(
 
 /// Builds the PowerShell script run by `GuesthouseStart` to raise WebDAV's 50 MB default limit and
 /// map `http://10.0.2.4/<key>/` as a network drive for the active Explorer user.
-pub fn windows_share_script(key: &str) -> Result<String, String> {
+pub fn windows_share_script(key: &str, preferred: Option<char>) -> Result<String, String> {
+    if preferred.is_some_and(|letter| !letter.is_ascii_uppercase()) {
+        return Err("Choose a drive letter from A to Z.".into());
+    }
     if !is_valid_key(key) {
         return Err("Invalid share key.".to_owned());
     }
     let address = guesthouse_share_core::share_address(key);
     let result = SHARED_FOLDER.result_line();
-    Ok(r#"# Guesthouse: maps the shared WebDAV folder for the signed-in user on Windows.
+    Ok(r#"# @ADDRESS@ @LETTER@
 param([string]$Drive)
-$Address = '@ADDRESS@'
-$Key = '@KEY@'
 $Result = '@RESULT@'
 $Params = 'HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters'
 try {
@@ -146,33 +149,125 @@ for ($i = 0; $i -lt @WAIT@; $i++) {
   if ($User) { break }
   Start-Sleep -Seconds 1
 }
-if (-not $User) {
-  "$Result failed 0xnouser"
-  exit 0
+# Run in the Explorer session. Read only the data line from the current stick.
+# A saved logon task must never execute a file on a different removable disk.
+if ($Drive -cnotmatch '^[A-Z]$') { throw 'Invalid drive' }
+$Map = @'
+$ErrorActionPreference = 'Stop'
+$File = '@DRIVE@:\guesthouse-shared-folder.ps1'
+if (-not (Test-Path -LiteralPath $File)) { exit }
+$Line = Get-Content -LiteralPath $File -TotalCount 1
+if (-not ($Line -cmatch '^# (http://10\.0\.2\.4/([A-Za-z0-9]{1,128})/) ([A-Z]|-)$')) { exit }
+$Address = $Matches[1]
+$Key = $Matches[2]
+$Prefer = $Matches[3]
+# Select WebClient explicitly instead of trying an SMB share first.
+$Remote = "\\10.0.2.4@80\DavWWWRoot\$Key"
+function Find-Drive {
+  $Drives = $Network.EnumNetworkDrives()
+  # WshCollection exposes Count as a method. Length is its numeric property.
+  for ($i = 0; $i -lt $Drives.Length; $i += 2) {
+    $Path = $Drives.Item($i+1).TrimEnd('\')
+    # EnumNetworkDrives can retain @80 but drop DavWWWRoot from a WebClient path.
+    if ($Path -in @($Remote, "\\10.0.2.4@80\$Key", "\\10.0.2.4\$Key", "\\10.0.2.4\DavWWWRoot\$Key", $Address.TrimEnd('/'))) {
+      $Local = $Drives.Item($i).ToUpperInvariant()
+      if ($Local -cmatch '^[A-Z]:$') { return $Local }
+    }
+  }
 }
-
-$Map = "if (-not (net use | Select-String -SimpleMatch '$Key')) { net use * $Address /persistent:no }"
-$Action = New-ScheduledTaskAction -Execute conhost.exe -Argument "--headless powershell.exe -NoProfile -Command `"$Map`""
-$Principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive
-Register-ScheduledTask -TaskName gpupv-share -Action $Action -Principal $Principal -Force | Out-Null
-Start-ScheduledTask -TaskName gpupv-share
-for ($i = 0; $i -lt 40 -and (Get-ScheduledTask gpupv-share).State -ne 'Ready'; $i++) {
-  Start-Sleep -Milliseconds 500
+function Sync-Drive {
+  $Network = New-Object -ComObject WScript.Network
+  $Local = Find-Drive
+  if (-not $Local) {
+    $Used = [IO.DriveInfo]::GetDrives().Name
+    foreach ($Letter in (@($Prefer) + [char[]](90..68))) {
+      if ($Letter -eq '-' -or $Used -contains ("$Letter" + ':\')) { continue }
+      try {
+        $Local = "$Letter" + ':'
+        $Network.MapNetworkDrive($Local, $Remote, $false)
+        break
+      } catch {
+        # Only a letter collision can be resolved by trying another letter.
+        $Code = $_.Exception.GetBaseException().HResult -band 65535
+        if ($Code -ne 85) { return '!' + $Code }
+        $Local = $null
+      }
+    }
+  }
+  if (-not $Local) { return 'E:L' }
+  if (-not [IO.Directory]::Exists("$Local\")) { return 'E:R' }
+  return '1:' + $Local[0]
 }
-$Code = (Get-ScheduledTaskInfo gpupv-share).LastTaskResult
-Unregister-ScheduledTask -TaskName gpupv-share -Confirm:$false -ErrorAction SilentlyContinue
-if ($Code -eq 0) { "$Result ok" } else { "$Result failed $Code" }
+function Send-Report([string]$Report) {
+  # Keep the fixed-size body. A Windows error is ! followed by a big-endian WORD.
+  if ($Report.StartsWith('!')) {
+    $Code = [uint16]$Report.Substring(1)
+    $Bytes = [byte[]]@(33, ($Code -shr 8), ($Code -band 255))
+  } else { $Bytes = [Text.Encoding]::ASCII.GetBytes($Report) }
+  $Request = [Net.HttpWebRequest]::Create($Address)
+  $Request.Proxy = $null
+  $Request.AllowAutoRedirect = $false
+  $Request.Timeout = 2000
+  $Request.ReadWriteTimeout = 2000
+  $Request.KeepAlive = $false
+  $Request.Method = 'GHDRIVE'
+  $Request.ContentLength = $Bytes.Length
+  $Stream = $Request.GetRequestStream()
+  try { $Stream.Write($Bytes, 0, $Bytes.Length) } finally { $Stream.Dispose() }
+  $Response = $Request.GetResponse()
+  try { if ([int]$Response.StatusCode -ne 204) { throw 'Report rejected' } }
+  finally { $Response.Close() }
+}
+do {
+  try { $Report = Sync-Drive } catch { $Report = 'E:M' }
+  $Sent = $false
+  foreach ($Delay in 0,1,2,4) {
+    if ($Delay) {
+      Start-Sleep -Seconds $Delay
+      if ((Get-Content -LiteralPath $File -TotalCount 1 -ErrorAction SilentlyContinue) -cne $Line) { exit }
+    }
+    try { Send-Report $Report; $Sent = $true; break }
+    catch { Write-Warning "Drive report failed ($($_.Exception.HResult))" }
+  }
+  if ($Sent -and $Report.StartsWith('1:')) { Start-Sleep -Seconds 60 }
+  else { Start-Sleep -Seconds 10 }
+} while ((Get-Content -LiteralPath $File -TotalCount 1 -ErrorAction SilentlyContinue) -ceq $Line)
+'@
+$Encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Map.Replace('@DRIVE@',$Drive)))
+$Shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$Action = New-ScheduledTaskAction -Execute $Shell -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $Encoded"
+if ($User) {
+  $Principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
+  $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $User
+} else {
+  # First boot may sit at the login screen for hours. Use the local Users group.
+  $Principal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
+  $Trigger = New-ScheduledTaskTrigger -AtLogOn
+}
+$Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+try {
+  Register-ScheduledTask -TaskName gpupv-share -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force -ErrorAction Stop | Out-Null
+  if ($User -or (Get-Process explorer -ErrorAction SilentlyContinue)) {
+    Start-ScheduledTask -TaskName gpupv-share -ErrorAction Stop
+  }
+  "$Result ok"
+} catch { "$Result failed 0xmap" }
 "#
     .replace("@ADDRESS@", &address)
-    .replace("@KEY@", key)
+    .replace("@LETTER@", &preferred.unwrap_or('-').to_string())
     .replace("@RESULT@", &result)
     .replace("@WAIT@", &EXPLORER_WAIT_SECONDS.to_string()))
 }
 
 /// Builds a fresh `share-stick.img` inside `run_dir` so `GuesthouseStart` maps the Windows share
 /// once for this boot. Never reuse across boots (`GHSTAT.TXT` must start empty).
-pub fn prepare_windows_share_stick(run_dir: &Path, key: &str, now_seconds: u64) -> Result<PathBuf, String> {
-    let script = windows_share_script(key)?;
+pub fn prepare_windows_share_stick(
+    run_dir: &Path,
+    key: &str,
+    preferred: Option<char>,
+    now_seconds: u64,
+) -> Result<PathBuf, String> {
+    let script = windows_share_script(key, preferred)?;
     let run_txt = carrier::text(&carrier::request_id(now_seconds, "share"), &[SHARED_FOLDER])?;
     fs::create_dir_all(run_dir).map_err(|e| format!("Cannot make run folder: {e}"))?;
     let staging = run_dir.join("share-stick-files");
@@ -196,6 +291,42 @@ pub fn prepare_windows_share_stick(run_dir: &Path, key: &str, now_seconds: u64) 
     let made = crate::install::stick::make(&image, &files);
     let _ = fs::remove_dir_all(&staging);
     made.map(|()| image)
+}
+
+pub use guesthouse_share_core::drive::Report as DriveReport;
+
+pub fn drive_report(machines: &Path, id: &str) -> Option<DriveReport> {
+    guesthouse_share_core::drive::last_report(&store::run_folder(machines, id))
+}
+
+/// Only a fresh, per-run report is a connected drive. A preference is not a report.
+pub fn connected_drive(machines: &Path, id: &str) -> Option<char> {
+    guesthouse_share_core::drive::current(&store::run_folder(machines, id))
+}
+
+pub fn set_quarantine(machines: &Path, id: &str, enabled: bool) -> Result<(), String> {
+    let machine = store::find(machines, id)?;
+    crate::snapshots::refuse_unless_stopped(machines, &machine)?;
+    store::update_settings_json(machines, id, |settings| {
+        if settings["kind"] != crate::launch::WINDOWS && settings["kind"] != crate::launch::LINUX {
+            return Err("Quarantine requires a Windows or Linux shared folder.".into());
+        }
+        settings["share_quarantine"] = enabled.into();
+        Ok(())
+    })
+}
+
+pub fn set_drive(machines: &Path, id: &str, letter: Option<char>) -> Result<(), String> {
+    if letter.is_some_and(|letter| !letter.is_ascii_uppercase()) {
+        return Err("Choose a drive letter from A to Z.".into());
+    }
+    store::update_settings_json(machines, id, |settings| {
+        if settings["kind"] != crate::launch::WINDOWS {
+            return Err("Drive letters require a Windows machine.".into());
+        }
+        settings["share_drive"] = letter.map(|ch| ch.to_string()).into();
+        Ok(())
+    })
 }
 
 /// Returns the WebDAV URL base (`10.0.2.4`) re-exported for convenience.
@@ -276,6 +407,7 @@ mod tests {
             memory_give_back: false,
             tso: false,
             pause_on_sleep: false,
+            on_close: Default::default(),
             remote_port: None,
             shared_folder: None,
             shared_folder_read_only: false,
@@ -283,6 +415,9 @@ mod tests {
             shared_folder_project_files: false,
             virtiofs_folder: None,
             share_address: None,
+            share_drive: None,
+            mac_folders: Default::default(),
+            share_quarantine: false,
             throwaway: false,
             delete_when_stopped: false,
             auto_snapshot: false,
@@ -312,13 +447,69 @@ mod tests {
     }
 
     #[test]
+    fn explorer_drive_pairs_use_the_numeric_wsh_collection_length() {
+        let script = windows_share_script("abc123", Some('S')).unwrap();
+        let find = script
+            .split_once("function Find-Drive {")
+            .unwrap()
+            .1
+            .split_once("function Sync-Drive")
+            .unwrap()
+            .0;
+        assert!(find.contains("$Drives = $Network.EnumNetworkDrives()"));
+        assert!(find.contains("$i -lt $Drives.Length; $i += 2"));
+        assert!(find.contains("$Drives.Item($i+1)") && find.contains("$Drives.Item($i)"));
+        assert!(!find.contains("$Drives.Count"));
+    }
+
+    #[test]
+    fn explorer_recognizes_the_webclient_path_on_the_next_refresh() {
+        let script = windows_share_script("abc123", Some('S')).unwrap();
+        let find = script.split_once("function Sync-Drive").unwrap().0;
+        assert!(find.contains(r#"$Path -in @($Remote, "\\10.0.2.4@80\$Key","#));
+        assert!(find.contains("return $Local"));
+    }
+
+    #[test]
+    fn mapping_uses_webclient_and_preserves_the_underlying_error() {
+        let script = windows_share_script("abc123", Some('S')).unwrap();
+        assert!(script.contains(r#"$Remote = "\\10.0.2.4@80\DavWWWRoot\$Key""#));
+        assert!(script.contains("GetBaseException().HResult -band 65535"));
+        assert!(script.contains("if ($Code -ne 85) { return '!' + $Code }"));
+        assert!(script.contains("[byte[]]@(33, ($Code -shr 8), ($Code -band 255))"));
+    }
+
+    #[test]
+    fn report_retries_without_remapping_and_stops_on_a_changed_stick() {
+        let script = windows_share_script("abc123", None).unwrap();
+        let retries = script.split_once("foreach ($Delay in 0,1,2,4)").unwrap().1;
+        assert!(!retries.contains("Sync-Drive"));
+        assert!(retries.find("-cne $Line").unwrap() < retries.find("Send-Report $Report").unwrap());
+        assert!(retries.contains("$Sent = $true; break"));
+        assert!(retries.contains("else { Start-Sleep -Seconds 10 }"));
+        for code in ["E:L", "E:M", "E:R"] {
+            assert!(script.contains(code));
+        }
+    }
+
+    #[test]
     fn windows_share_script_embeds_key_and_webdav_address() {
-        let script = windows_share_script("abc123").unwrap();
+        let script = windows_share_script("abc123", Some('S')).unwrap();
+        assert!(script.starts_with("# http://10.0.2.4/abc123/ S\n"));
+        assert!(script.contains("EnumNetworkDrives") && script.contains("GHDRIVE"));
+        assert!(script.contains("-AtLogOn") && script.contains("Start-Sleep -Seconds 60"));
+        assert!(script.contains("-GroupId 'S-1-5-32-545' -RunLevel Limited"));
+        assert!(!script.contains("0xnouser"));
+        let task = script.split_once("$Map = @'").unwrap().1;
+        assert!(!task.contains("abc123"), "task arguments must not hold the share key");
+        assert!(!script.contains("RemoveNetworkDrive"));
+        assert!(windows_share_script("abc123", Some('s')).is_err());
+        assert!(windows_share_script("abc123", None).unwrap().starts_with("# http://10.0.2.4/abc123/ -\n"));
         assert!(script.contains("http://10.0.2.4/abc123/"));
         assert!(script.contains("FileSizeLimitInBytes"));
         assert!(script.contains("guesthouse: shared-folder"));
         assert!(script.contains("\"$Result ok\""));
-        assert!(windows_share_script("").is_err());
-        assert!(windows_share_script("bad/key").is_err());
+        assert!(windows_share_script("", None).is_err());
+        assert!(windows_share_script("bad/key", None).is_err());
     }
 }

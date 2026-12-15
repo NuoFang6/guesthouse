@@ -17,10 +17,10 @@ use crate::store;
 use crate::tools::{Programs, requested};
 use guesthouse_remote_view_core::pairing::Event as PairEvent;
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 mod alpine;
 mod clock;
+mod diagnostics;
 mod disc;
 mod ending;
 mod guard;
@@ -135,11 +136,11 @@ impl Config {
     /// variable or request names one (`tools::Programs`).
     pub fn from_env(signed: bool) -> Option<Config> {
         let millis = |name: &str, default: u64| {
-            let value = std::env::var(name).ok().and_then(|text| text.parse().ok());
+            let value = crate::environment::text(name).and_then(|text| text.parse().ok());
             Duration::from_millis(value.unwrap_or(default))
         };
         let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
-        let programs = Programs::choose(signed, exe.as_deref(), |name| std::env::var_os(name));
+        let programs = Programs::choose(signed, exe.as_deref(), crate::environment::development);
         Some(Config {
             machines: store::default_folder()?,
             qemu: programs.qemu,
@@ -245,7 +246,7 @@ impl Drop for Subscription {
 impl Agent {
     /// An agent for `config`, which first finds the machines still running from before.
     pub fn new(config: Config) -> Agent {
-        Self::with_power_option(config, std::env::var("GUESTHOUSE_DEBUG_POWER").ok().as_deref())
+        Self::with_power_option(config, crate::environment::text("GUESTHOUSE_DEBUG_POWER").as_deref())
     }
 
     fn with_power_option(config: Config, debug: Option<&str>) -> Agent {
@@ -315,6 +316,7 @@ impl Agent {
                 requested(signed, rmhost.as_deref()),
             ),
             Op::Disc { machine, path, force } => self.change_disc(&machine, path.as_deref(), force),
+            Op::Close { machine, shutdown_by_default } => self.close_machine(&machine, shutdown_by_default),
             Op::Shutdown { machine } => self.shut_down(&machine, None),
             Op::SyncClock { machine } => {
                 self.sync_clock(Some(&machine));
@@ -349,6 +351,8 @@ impl Agent {
                 guest,
                 file,
                 windows_express,
+                keep_windows_auto_logon,
+                windows_sha256,
                 qemu,
                 pvg_host,
                 driver_dir,
@@ -357,6 +361,7 @@ impl Agent {
                 disk_gb,
                 desktop,
                 account,
+                keychain_id,
                 password,
                 remote_desktop,
                 ssh,
@@ -368,10 +373,13 @@ impl Agent {
                 file,
                 Tools {
                     windows_express,
+                    keep_windows_auto_logon,
+                    windows_sha256,
                     qemu: requested(signed, qemu),
                     pvg_host: requested(signed, pvg_host),
                     driver_dir: requested(signed, driver_dir).map(PathBuf::from),
                     account,
+                    keychain_id,
                     password,
                     desktop,
                     remote_access: crate::install::remote_access::RemoteAccess {
@@ -402,6 +410,7 @@ impl Agent {
             Op::InstallCancel { machine } => self.install_cancel(&machine),
             Op::StartOver {
                 machine,
+                keep_windows_auto_logon,
                 guest,
                 file,
                 qemu,
@@ -433,6 +442,9 @@ impl Agent {
                     },
                     disk_folder: None,
                     windows_express: false,
+                    keep_windows_auto_logon,
+                    windows_sha256: None,
+                    keychain_id: None,
                     lean: lean.unwrap_or(false),
                     sizes: Sizes { cores, memory_mb, disk_gb },
                 },
@@ -647,6 +659,7 @@ impl Agent {
         }
         let host = self.check_graphics(&qemu, pvg_host)?;
         self.settle_kosm(&mut launch, &qemu, &host)?;
+        let starting = crate::snapshots::lock_stopped(&self.shared.config.machines, machine)?;
         let run_dir = launch.run_dir.clone();
         store::make_run_folder_private(&run_dir)
             .map_err(|error| format!("cannot make {}: {error}", run_dir.display()))?;
@@ -673,6 +686,9 @@ impl Agent {
         let agent = self.clone();
         let id = id.to_string();
         thread::spawn(move || {
+            // The PID is published by spawn_qemu. Do not lose the lock when
+            // the request returns to the client before this worker starts.
+            let _starting = starting;
             let started = agent.start_host(&id, run, &launch, &host).and_then(|()| {
                 agent
                     .start_tpm(&launch)
@@ -703,9 +719,9 @@ impl Agent {
     fn spawn_qemu(&self, id: &str, run: u64, launch: &mut Launch, qemu: &Path) -> Result<(), String> {
         let overlay = alpine::prepare(launch).or_else(|| kali::prepare(launch));
         let run_dir = &launch.run_dir;
-        let log = File::create(run_dir.join(LOG_FILE))
+        let log = crate::agent_log::output(&run_dir.join(LOG_FILE), false)
             .map_err(|error| format!("cannot write {}: {error}", run_dir.join(LOG_FILE).display()))?;
-        let mut command = Command::new(qemu);
+        let mut command = crate::environment::Child::Tool.command(qemu);
         command
             .args(launch::qemu_args(launch))
             .envs(launch::qemu_env(launch))
@@ -716,13 +732,18 @@ impl Agent {
             // Its own process group, so a signal meant for the agent does not reach it.
             .process_group(0);
         let webdav = webdav::start(launch)?;
-        let child = command.spawn().map_err(|error| format!("cannot run {}: {error}", qemu.display()))?;
+        let mut child = command.spawn().map_err(|error| format!("cannot run {}: {error}", qemu.display()))?;
         let pid = process::identify(child.id() as i32).unwrap_or(Pid {
             pid: child.id() as i32,
             // It was gone before it could be looked at; the watcher is about to say so.
             started: "0.000000".into(),
         });
-        let _ = process::write_file(&run_dir.join(PID_FILE), &pid);
+        if let Err(error) = process::write_file(&run_dir.join(PID_FILE), &pid) {
+            // Another client must never find writable disks with an untracked QEMU.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Cannot record the machine process: {error}"));
+        }
         if let Some(slot) = lock(&self.shared.slots).get_mut(id) {
             slot.pid = Some(pid);
         }
@@ -825,14 +846,17 @@ impl Agent {
             eprintln!("guesthouse-agent: {id}: found running again, pid {}", pid.pid);
             let found = ending::Found::now(&entry.path());
             let status = pause::found(&id, &entry.path().join("qmp.sock"));
-            let run = {
+            let (run, ticket) = {
                 let mut slots = lock(&self.shared.slots);
                 let slot = slots.entry(id.clone()).or_default();
                 slot.run += 1;
-                slot.status = Some(status);
+                slot.status = Some(status.clone().unwrap_or(Status::Unresponsive));
                 slot.pid = Some(pid.clone());
-                slot.run
+                (slot.run, slot.ticket)
             };
+            if status.is_none() {
+                self.recheck_adopted(&id, run, ticket);
+            }
             self.adopt_host(&id, run, &entry.path());
             self.adopt_vdec(&id, &entry.path());
             self.adopt_share(&id, &entry.path());
@@ -971,11 +995,4 @@ fn id_of(run_dir: &Path) -> String {
 /// A lock that a panicking thread did not poison for good: the data is plain state.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// The first line of a file that is not blank, cut to a reasonable length.
-fn first_line(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    Some(line.chars().take(REASON_LIMIT).collect())
 }

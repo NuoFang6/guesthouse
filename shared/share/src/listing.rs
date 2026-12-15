@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 pub const WINDOWS: &str = "urn:schemas-microsoft-com:";
 const XML_HEADER: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>";
 const MULTISTATUS: &str = "<D:multistatus xmlns:D=\"DAV:\">";
+const END: &str = "</D:multistatus>";
 
 pub fn http_date(seconds: i64) -> String {
     // A time jiff can't hold is none a file has, so it becomes the start of 1970.
@@ -44,46 +45,57 @@ impl Date {
 
 pub struct Listing {
     xml: String,
+    record: String,
     modified: Date,
     created: Date,
 }
 
 impl Listing {
     pub fn new() -> Self {
-        Self { xml: [XML_HEADER, MULTISTATUS].concat(), modified: Date::default(), created: Date::default() }
+        let mut xml = String::with_capacity(512);
+        xml.push_str(XML_HEADER);
+        xml.push_str(MULTISTATUS);
+        Self { xml, record: String::new(), modified: Date::default(), created: Date::default() }
     }
 
-    pub fn entry(&mut self, info: Info, href: &[u8]) {
+    /// Append a complete response only if the closing tag will still fit.
+    pub fn entry(&mut self, info: Info, href: &[u8], limit: usize) -> std::io::Result<()> {
+        self.record.clear();
         let kind = if info.is_folder { "<D:collection/>" } else { "" };
         let slash = if info.is_folder && !href.ends_with(b"/") { "/" } else { "" };
         // quote() emits only URL-safe ASCII and escapes XML metacharacters.
         write!(
-            self.xml,
+            self.record,
             "<D:response><D:href>{}{slash}</D:href><D:propstat><D:prop>\
              <D:resourcetype>{kind}</D:resourcetype>",
             quote(href),
         )
         .unwrap();
         if !info.is_folder {
-            write!(self.xml, "<D:getcontentlength>{}</D:getcontentlength>", info.size).unwrap();
+            write!(self.record, "<D:getcontentlength>{}</D:getcontentlength>", info.size).unwrap();
         }
         if info.is_file {
-            write!(self.xml, "<D:getetag>{}</D:getetag>", etag(info)).unwrap();
+            write!(self.record, "<D:getetag>{}</D:getetag>", etag(info)).unwrap();
         }
         let modified = self.modified.format(info.modified, http_date);
         let created = self.created.format(info.created, |seconds| {
             Timestamp::from_second(seconds).unwrap_or(Timestamp::UNIX_EPOCH).to_string()
         });
         write!(
-            self.xml,
+            self.record,
             "<D:getlastmodified>{modified}</D:getlastmodified><D:creationdate>{created}</D:creationdate>\
              </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
         )
         .unwrap();
+        if self.xml.len() + self.record.len() + END.len() > limit {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.xml.push_str(&self.record);
+        Ok(())
     }
 
     pub fn finish(mut self) -> String {
-        self.xml.push_str("</D:multistatus>");
+        self.xml.push_str(END);
         self.xml
     }
 }

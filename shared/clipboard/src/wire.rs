@@ -12,10 +12,14 @@
 //! |---|---|---|
 //! | `{"data":{"id":I,"kind":K,"bytes":N,"sha256":H}}` and N raw bytes | either | what was copied (host → guest), or the answer to `want` (guest → host) |
 //! | `{"offer":{"id":I,"kind":K}}` | guest | its clipboard holds kind K; no bytes |
-//! | `{"want":{"id":I,"kind":K}}` | host | send offer I's bytes now |
+//! | `{"want":{"id":I,"kind":K}}` | either | send offer I's bytes now |
 //! | `{"took":I}` | guest | data I is on its clipboard |
 //! | `{"refuse":{"id":I,"why":W}}` | either | data I or want I is not served |
 //! | `{"gone":I}` | guest | offer I is no longer on its clipboard |
+//!
+//! With "mac-offer" the host can send {"offer":{"id":I,"kinds":[...]}} without contents.
+//! The guest chooses one advertised kind with want. The reply uses the same ID in a data
+//! header or {"text":"...","reply":I}. An expired offer has no reply.
 //!
 //! `bytes` is checked against `MOST_DATA` before a byte of the body is read, and the body against
 //! `sha256` (lowercase hex) when it is all there.
@@ -32,16 +36,22 @@ pub const RICH: &str = "text/rtf+plain";
 pub const FILES: &str = "files";
 pub const DROP: &str = "drop";
 pub const DRAG: &str = "drag";
+pub const MAC_OFFER: &str = "mac-offer";
 pub const EXTRA: [&str; 4] = [RICH, FILES, DROP, DRAG];
 
 pub fn extended_hello() -> String {
-    line(&json!({"hello": VERSION, "kinds": ["text", PNG, RICH, FILES, DROP, DRAG]}))
+    line(&json!({"hello": VERSION, "kinds": ["text", PNG, RICH, FILES, DROP, DRAG, MAC_OFFER]}))
 }
 
 /// The kinds this end knows, as its hello names them.
 pub const KINDS: [&str; 2] = ["text", PNG];
 /// The most bytes one transfer carries, either way.
 pub const MOST_DATA: u64 = 64 << 20;
+
+/// A rich item contains UTF-8 text, one separator byte and the RTF payload.
+pub fn body_limit(kind: &str) -> u64 {
+    if kind == RICH { crate::MOST_CLIPBOARD_TEXT as u64 + 1 + (4 << 20) } else { MOST_DATA }
+}
 
 /// What a line says.
 #[derive(Debug, PartialEq, Eq)]
@@ -93,8 +103,29 @@ fn kind_of(value: &Value) -> Option<String> {
     value.get("kind")?.as_str().map(str::to_string)
 }
 
+// Only small control messages may become a JSON tree. A long line can only be text.
+// Reject other keys before deserializing their values, including arrays of arbitrary size.
+const MOST_CONTROL: usize = 4096;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextLine {
+    text: String,
+    #[serde(rename = "reply")]
+    _reply: Option<u64>,
+}
+
 /// What `line` says. Never fails: what is not understood is `Other`.
 pub fn word(line: &str) -> Word {
+    if line.len() > crate::MOST_LINE || !line.trim_start().starts_with('{') {
+        return Word::Other;
+    }
+    if line.len() > MOST_CONTROL {
+        return match serde_json::from_str::<TextLine>(line) {
+            Ok(item) if crate::passes(&item.text) => Word::Text(item.text),
+            _ => Word::Other,
+        };
+    }
     let Ok(message) = serde_json::from_str::<Value>(line) else { return Word::Other };
     if !message.is_object() {
         return Word::Other;

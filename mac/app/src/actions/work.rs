@@ -32,6 +32,8 @@ pub enum Kind {
     RemoveDisk,
     DiskController,
     LargeMtu,
+    PauseOnSleep,
+    OnClose,
     TakeSnapshot,
     GoBack,
     DeleteSnapshot,
@@ -40,6 +42,7 @@ pub enum Kind {
     Create,
     CheckStart,
     CheckInstaller,
+    MacShortcut,
 }
 
 impl Kind {
@@ -54,6 +57,8 @@ impl Kind {
             Self::GrowDisk => "Growing the disk…",
             Self::DiskController => "Changing the disk controller…",
             Self::LargeMtu => "Saving the network MTU…",
+            Self::OnClose => "Saving the close setting…",
+            Self::PauseOnSleep => "Saving the sleep setting…",
             Self::RemoveDisk => "Removing the extra disk…",
             Self::TakeSnapshot => "Taking a snapshot…",
             Self::GoBack => "Reverting to the snapshot…",
@@ -62,6 +67,7 @@ impl Kind {
             Self::Export => "Exporting…",
             Self::Create => "Creating…",
             Self::CheckInstaller => "Checking the Windows ISO…",
+            Self::MacShortcut => "Updating Mac Applications…",
             Self::CheckStart => "Checking memory and disk…",
         }
     }

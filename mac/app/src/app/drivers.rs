@@ -25,6 +25,10 @@ pub struct CachedDriverInfo {
     pub subtitle: String,
     pub host_advice: Option<String>,
     pub installed: Option<String>,
+    pub windows_tools: Option<guesthouse_core::guest_channel::health::Tools>,
+    pub tools_offer: Option<bool>,
+    pub tools_pending: bool,
+    pub tools_command: Option<String>,
     pub command: Option<String>,
     available: Option<String>,
 }
@@ -53,6 +57,10 @@ impl CachedDriverInfo {
             disabled_reason,
             subtitle: lines.join(". "),
             host_advice: None,
+            windows_tools: None,
+            tools_offer: status["clipboard"]["offer"]["enabled"].as_bool(),
+            tools_pending: status["clipboard"]["pending"].as_bool().unwrap_or(false),
+            tools_command: status["clipboard"]["command"].as_str().map(String::from),
             installed: installed.map(str::to_owned),
             command: status["command"].as_str().map(String::from),
             available: (action == Some(Action::Update) && status["pending"].is_null())

@@ -3,6 +3,7 @@
 
 use crate::cli::Problem;
 use crate::cli::args::{DiskAction, ForwardAction, NewOptions};
+use crate::clipboard::{self, Switch, ToGuest};
 use crate::launch::DiskFlush;
 use crate::network::{self, NetworkMode, NetworkSettings, PortForward};
 use crate::snapshots::refuse_unless_stopped;
@@ -62,8 +63,15 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     for fwd in &machine.network.forwards {
         writeln!(out, "Forward:         {} 127.0.0.1:{} -> {}", fwd.protocol.name(), fwd.host, fwd.guest)?;
     }
+    let policy = clipboard::policy(&Path::new(&machine.folder).join(MACHINE_FILE));
+    writeln!(out, "clipboard-to-guest: {}", policy.clipboard_to_guest.name())?;
+    for switch in Switch::ALL {
+        writeln!(out, "{}: {}", switch.key().replace('_', "-"), on_off(switch.on(policy)))?;
+    }
     writeln!(out, "Sound:           {}", on_off(machine.sound))?;
     writeln!(out, "Start with Mac:  {}", on_off(machine.start_with_pc))?;
+    writeln!(out, "On close:        {}", machine.on_close.name())?;
+    writeln!(out, "Pause on sleep:  {}", on_off(machine.pause_on_sleep))?;
     writeln!(out, "Allow MCP:       {}", on_off(machine.allow_mcp))?;
     writeln!(out, "Auto-snapshot:   {}", on_off(machine.auto_snapshot))?;
     writeln!(out, "Throwaway:       {}", on_off(machine.throwaway))?;
@@ -105,6 +113,19 @@ pub fn set(
     let (host_cores, host_mem_mb) = host_cpu_and_memory_mb();
     let id = &machine.id;
     match key {
+        "clipboard-to-guest" => {
+            let mode = serde_json::from_value::<ToGuest>(value.into()).map_err(|_| {
+                Problem::Usage("clipboard-to-guest expects off, command or automatic.".into())
+            })?;
+            clipboard::set_to_guest(machines, id, mode).map_err(fail)?;
+        }
+        key if key == "clipboard" || key.starts_with("clipboard-") => {
+            let switch = Switch::ALL
+                .into_iter()
+                .find(|s| s.key().replace('_', "-") == key)
+                .ok_or_else(|| Problem::Usage(format!("Unknown setting `{key}`.")))?;
+            clipboard::set_switch(machines, id, switch, parse_bool(value, key)?).map_err(fail)?;
+        }
         "disk-flush" => {
             let mode = serde_json::from_value::<DiskFlush>(value.into())
                 .map_err(|_| Problem::Usage("disk-flush expects full, fsync, or none.".into()))?;
@@ -156,6 +177,14 @@ pub fn set(
         }
         "sound" => sound::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "start-with-pc" => startup::set_start_with_pc(machines, id, parse_bool(value, key)?).map_err(fail)?,
+        "on-close" => {
+            let action = store::OnClose::ALL
+                .into_iter()
+                .find(|action| action.name() == value)
+                .ok_or_else(|| Problem::Usage("on-close expects default, keep, pause or shutdown.".into()))?;
+            store::set_on_close(machines, id, action).map_err(fail)?;
+        }
+        "pause-on-sleep" => store::set_pause_on_sleep(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "allow-mcp" => store::set_allow_mcp(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "auto-snapshot" => auto_snapshot::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "throwaway" => throwaway::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,

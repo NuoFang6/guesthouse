@@ -69,6 +69,7 @@ pub struct GHScreenCallbacks {
     pub on_window_key_changed: Option<unsafe extern "C" fn(*mut c_void, bool)>,
     pub on_size_settled: Option<unsafe extern "C" fn(*mut c_void, c_double, c_double, c_int, c_double)>,
     pub on_drop_files: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
+    pub on_send_clipboard: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_visible: Option<unsafe extern "C" fn(*mut c_void, bool)>,
     pub on_release_leaving: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_send_keys_index: Option<unsafe extern "C" fn(*mut c_void, c_int)>,
@@ -84,6 +85,7 @@ pub struct GHScreenCallbacks {
     pub on_output_gain: Option<unsafe extern "C" fn(*mut c_void, c_int, bool)>,
     pub on_output_retry: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_will_terminate: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub app_pins: Option<unsafe extern "C" fn(*const c_char) -> *mut c_char>,
 }
 
 unsafe extern "C" {
@@ -261,14 +263,22 @@ unsafe extern "C" {
     ) -> *mut c_char;
 
     pub fn gh_screen_pasteboard_change_count() -> i64;
-    pub fn gh_screen_read_item(rich: bool, images: bool, kind: *mut c_int, len: *mut usize) -> *mut u8;
+    pub fn gh_screen_board_formats() -> u32;
+    pub fn gh_screen_read_item(
+        rich: bool,
+        images: bool,
+        image_only: bool,
+        kind: *mut c_int,
+        len: *mut usize,
+    ) -> *mut u8;
     pub fn gh_screen_put_item(kind: c_int, bytes: *const u8, len: usize) -> bool;
     pub fn gh_screen_confirm_files(ui: GHScreenUIPtr, change: i64);
     pub fn gh_screen_drag_id(ui: GHScreenUIPtr) -> u64;
+    pub fn gh_screen_drag_outside(ui: GHScreenUIPtr, drag: u64) -> bool;
     pub fn gh_screen_receive_files(ui: GHScreenUIPtr, json: *const c_char, drag: u64) -> bool;
     #[cfg(test)]
     pub fn gh_screen_test_pasteboard() -> c_int;
-    pub fn gh_screen_pasteboard_set_string(text: *const c_char);
+    pub fn gh_screen_pasteboard_set_string(text: *const c_char) -> bool;
 
     pub fn guesthouse_agent_socket_path() -> *mut c_char;
     pub fn guesthouse_connection_open(path: *const c_char) -> *mut c_void;

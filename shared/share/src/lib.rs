@@ -7,16 +7,22 @@ use std::time::Duration;
 #[cfg(unix)]
 mod anchored;
 #[cfg(unix)]
+pub mod drive;
+#[cfg(unix)]
 mod http;
 #[cfg(unix)]
 mod inside;
+#[cfg(unix)]
+mod listener;
 #[cfg(unix)]
 mod listing;
 #[cfg(unix)]
 mod server;
 
 #[cfg(unix)]
-pub use server::{Share, limit_quiet, run_stdio};
+pub use listener::serve_listener;
+#[cfg(unix)]
+pub use server::{SelectedFolder, Share, limit_quiet, run_stdio};
 
 #[cfg(all(test, unix))]
 mod tests;
@@ -47,6 +53,16 @@ pub enum Access {
 }
 
 impl Access {
+    /// Include the policy in the access word so an older server rejects an unknown grant.
+    #[cfg(unix)]
+    pub fn policy(word: &str) -> Option<(Self, bool)> {
+        #[cfg(target_os = "macos")]
+        if let Some(word) = word.strip_suffix("-quarantine") {
+            return Self::from_word(word).map(|access| (access, true));
+        }
+        Self::from_word(word).map(|access| (access, false))
+    }
+
     /// The words the app and the share's program pass it in.
     pub fn word(self) -> &'static str {
         match self {

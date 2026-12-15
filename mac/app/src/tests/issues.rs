@@ -173,6 +173,83 @@ fn a_machine_that_stopped_unexpectedly_says_so_on_its_status_and_in_its_activity
 }
 
 #[test]
+fn quitting_waits_for_each_close_reply_and_leaves_paused_and_kept_guests_alone() {
+    use crate::agent::{AgentEvent, AgentPacket};
+    use guesthouse_core::{
+        protocol::Response,
+        store::{self, OnClose},
+    };
+    use std::sync::atomic::Ordering;
+    let tmp = tempfile::tempdir().unwrap();
+    for (id, action) in
+        [("a", OnClose::Pause), ("b", OnClose::Shutdown), ("c", OnClose::Keep), ("d", OnClose::Shutdown)]
+    {
+        write_test_machine(tmp.path(), id, id, "windows");
+        store::set_on_close(&tmp.path().join("Machines"), id, action).unwrap();
+    }
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.agent_connected = true;
+    for entry in &mut app.machines {
+        entry.state = if entry.machine.id == "d" { "paused" } else { "running" }.into();
+    }
+    for _ in 0..2 {
+        assert!(app.handle_message(AppMsg::Ui(UiAction::CloseWindow)).0);
+    }
+    let ops: Vec<serde_json::Value> =
+        app.agent.sent.lock().unwrap().iter().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(ops.len(), 2);
+    for (index, op) in ops.iter().enumerate() {
+        assert_eq!(op["op"], "close");
+        assert!(matches!(op["machine"].as_str(), Some("a" | "b")));
+        let reply = AgentPacket::Reply(Arc::new(Response::ok(op["id"].as_u64().unwrap())));
+        let (keep, _) = app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(reply))));
+        assert_eq!(keep, index == 0);
+        assert_eq!(app.closing.load(Ordering::Relaxed), index == 1);
+    }
+}
+
+#[test]
+fn a_disconnected_agent_does_not_trap_the_user_in_the_app() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "m", "Work", "linux");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.prefs.quit_behavior = crate::shell::prefs::QuitBehavior::ShutDownAll;
+    app.machines[0].state = "running".into();
+    assert!(!app.should_allow_close());
+    assert!(app.toast.as_ref().unwrap().0.contains("Quit again"));
+    assert!(app.should_allow_close());
+    assert!(app.agent.sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_unresponsive_monitor_keeps_only_force_off_and_the_log() {
+    use crate::agent::{AgentEvent, AgentPacket};
+    use guesthouse_core::protocol::MachineState;
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "m", "Work", "linux");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.agent_connected = true;
+    let state: MachineState =
+        serde_json::from_str(r#"{"machine":"m","state":"stopping_stalled","monitor_unresponsive":true}"#)
+            .unwrap();
+    app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::State(state)))));
+    let model = app.build_model();
+    let m = &model.machines[0];
+    assert_eq!(m.status.label(), "Not responding");
+    assert!(!m.can_start && !m.can_delete && !m.can_screen && m.can_stop);
+    assert_eq!(m.stop_label, "Force Off");
+    assert!(m.overview_banners.iter().any(|b| b.action_id == "show_run_folder"));
+    assert_eq!(
+        m.power_menu.iter().filter(|e| e.enabled).map(|e| e.label.as_str()).collect::<Vec<_>>(),
+        ["Force Off"]
+    );
+    app.handle_message(AppMsg::Ui(UiAction::StopMachine("m".into())));
+    assert!(app.agent.sent.lock().unwrap()[0].contains("force_off"));
+    let old: MachineState = serde_json::from_str(r#"{"machine":"m","state":"stopping_stalled"}"#).unwrap();
+    assert_eq!(old.display_state(), "stopping_stalled");
+}
+
+#[test]
 fn paused_is_busy_keeps_the_screen_and_continues_through_the_agent() {
     use crate::agent::{AgentEvent, AgentPacket};
     use guesthouse_core::protocol::{MachineState, Response};

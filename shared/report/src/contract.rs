@@ -25,8 +25,9 @@ pub const NEW_ISSUE: &str = "https://github.com/ruxnlabs/guesthouse/issues/new";
 
 /// The address a report is sent to.
 pub fn report_address() -> String {
-    std::env::var(ADDRESS_VARIABLE)
-        .ok()
+    (!cfg!(target_os = "macos") || cfg!(debug_assertions))
+        .then(|| std::env::var(ADDRESS_VARIABLE).ok())
+        .flatten()
         .filter(|address| !address.is_empty())
         .unwrap_or_else(|| format!("{ADDRESS}{PROJECT}"))
 }

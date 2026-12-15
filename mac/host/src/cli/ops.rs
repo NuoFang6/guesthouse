@@ -395,7 +395,7 @@ pub fn import_machine(
     name: Option<&str>,
     out: &mut dyn Write,
 ) -> Result<(), Problem> {
-    let fw_dir = std::env::var_os("GUESTHOUSE_FIRMWARE_DIR").map(PathBuf::from);
+    let fw_dir = crate::environment::development("GUESTHOUSE_FIRMWARE_DIR").map(PathBuf::from);
     let id = carry::import(machines, Path::new(file), name, fw_dir.as_deref()).map_err(fail)?;
     writeln!(out, "Imported machine (id: {id}).")?;
     Ok(())
@@ -479,7 +479,16 @@ fn print_usb(devs: &[usb::UsbDevice], out: &mut dyn Write) -> Result<(), Problem
 pub(crate) fn status_state_label(machines: &Path, machine: &Machine) -> MachineState {
     let pid_file = store::run_folder(machines, &machine.id).join(crate::agent::PID_FILE);
     let running = process::read_file(&pid_file).is_some_and(|p| process::is_running(&p));
-    let state = if running { "running" } else { "off" };
+    let state = if running {
+        let socket = store::run_folder(machines, &machine.id).join("qmp.sock");
+        match control::call(&socket, "query-status", None).ok().and_then(|v| v["running"].as_bool()) {
+            Some(true) => "running",
+            Some(false) => "paused",
+            None => "unresponsive",
+        }
+    } else {
+        "off"
+    };
     MachineState { machine: machine.id.clone(), state: state.to_owned(), ..MachineState::default() }
 }
 

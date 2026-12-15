@@ -43,6 +43,7 @@ fn install_system(name: &str) -> (PathBuf, FakeGuest, serde_json::Value) {
             firmware_dirs: vec![qemu],
             desktop: Default::default(),
             remote_access: Default::default(),
+            keep_windows_auto_logon: false,
             lean: false,
         },
         transport: &mut network,

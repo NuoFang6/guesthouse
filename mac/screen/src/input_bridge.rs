@@ -64,9 +64,12 @@ impl InputConn {
     }
 }
 
+// Default keeps the focus gate closed until AppKit reports an active key window.
+#[derive(Default)]
 pub struct InputState {
     pub conn: Option<InputConn>,
     pub clipboard: Option<Bridge>,
+    pub transfers: crate::pasteboard::TransferStatus,
     pub captured: bool,
     pub pointer_taken: bool,
     pub pointer_inside: bool,
@@ -177,15 +180,16 @@ impl InputState {
     }
 
     pub fn on_key(&mut self, code: u16, down: bool, is_repeat: bool) {
+        if down && code == 53 {
+            self.transfers.cancel();
+            if let Some(bridge) = self.clipboard.as_mut() {
+                bridge.cancel();
+            }
+        }
         if !self.captured {
             return;
         }
         if down {
-            if code == 53
-                && let Some(bridge) = self.clipboard.as_mut()
-            {
-                bridge.cancel();
-            }
             self.release_chord.key_down();
             if is_repeat {
                 return;
@@ -300,9 +304,22 @@ impl InputState {
     }
 
     pub fn sync_clipboard(&mut self, ui: GHScreenUIPtr, machine_folder: &str, clipboard_sock: Option<&str>) {
-        let key = self.key_window;
+        self.transfers.tick(ui);
+        let focused = self.key_window;
+        let idle = self.transfers.can_start(focused);
         if let Some(bridge) = self.shared_clipboard(machine_folder, clipboard_sock) {
-            bridge.sync(ui, key);
+            bridge.sync(ui, focused);
+            if idle {
+                match bridge.requested(ui) {
+                    Ok(Some(job)) => self.transfers.start(ui, job),
+                    Ok(None) => {
+                        if let Some(msg) = bridge.take_notice() {
+                            self.transfers.note(ui, msg);
+                        }
+                    }
+                    Err(msg) => self.transfers.note(ui, &msg),
+                }
+            }
         }
     }
 
@@ -314,10 +331,13 @@ impl InputState {
         let sock = clipboard_sock?;
         let settings = PathBuf::from(machine_folder).join(guesthouse_core::store::MACHINE_FILE);
         if !guesthouse_core::store::clipboard_enabled(&settings) {
+            self.transfers.cancel();
             self.clipboard = None;
             return None;
         }
-        Some(self.clipboard.get_or_insert_with(|| Bridge::open(sock, settings)))
+        let bridge = self.clipboard.get_or_insert_with(|| Bridge::open(sock, settings));
+        bridge.set_focus(self.key_window);
+        Some(bridge)
     }
 
     pub fn sync_toolbar(&self, ui: GHScreenUIPtr, running: bool, sound: bool) {

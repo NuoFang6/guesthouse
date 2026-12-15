@@ -8,9 +8,12 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Verify each binary transfer against the digest in its header.
 sha2 = "0.11"
+# Decoding a guest's image in safe Rust and writing it anew, so no system decoder reads its bytes.
+png = "0.18"
 # Reading a line with a cap, so a guest cannot make the host hold an endless one.
 guesthouse-basics.workspace = true
 

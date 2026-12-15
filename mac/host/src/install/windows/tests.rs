@@ -262,7 +262,14 @@ fn the_first_logon_installs_the_serial_driver_and_the_clipboard_helper_before_it
     let names: Vec<&str> = clipboard_files().iter().map(|(name, _)| *name).collect();
     assert_eq!(
         names,
-        [CLIPBOARD_SOURCE_FILE, CLIPBOARD_INSTALL_FILE, VIRTIO_SERIAL.file, CLIPBOARD_HELPER.file]
+        [
+            CLIPBOARD_SOURCE_FILE,
+            CLIPBOARD_INSTALL_FILE,
+            REMOVE_FILE,
+            OSMOSE_LOGON_FILE,
+            VIRTIO_SERIAL.file,
+            CLIPBOARD_HELPER.file
+        ]
     );
 }
 
@@ -272,7 +279,7 @@ fn the_first_logon_installs_the_serial_driver_and_the_clipboard_helper_before_it
 fn the_clipboard_helper_matches_the_mac_s_port_and_limits_and_is_installed_for_every_sign_in() {
     let files = clipboard_helper_files();
     let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names, [CLIPBOARD_SOURCE_FILE, CLIPBOARD_INSTALL_FILE]);
+    assert_eq!(names, [CLIPBOARD_SOURCE_FILE, CLIPBOARD_INSTALL_FILE, REMOVE_FILE, OSMOSE_LOGON_FILE]);
     let (source, install) = (files[0].1, files[1].1);
     let port = format!(r#"@"\\.\Global\{}""#, crate::clipboard::PORT_NAME);
     assert!(source.contains(&port), "the helper opens {port}");
@@ -313,12 +320,33 @@ fn the_first_logon_keeps_the_display_on_so_a_power_button_press_is_not_spent_wak
 }
 
 #[test]
-fn the_first_logon_keeps_automatic_sign_in_on_past_the_answer_files_three_logons() {
-    let script = first_logon_script();
-    assert!(script.contains(
-        r"Remove-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name AutoLogonCount"
-    ));
-    assert!(script.find("AutoLogonCount").unwrap() < script.find("guesthouse-guest-setup.exe").unwrap());
+fn automatic_sign_in_ends_after_the_first_desktop_unless_automation_opts_in() {
+    assert!(autounattend(&sample(EDITION, None, None)).contains("<LogonCount>2</LogonCount>"));
+    let logon = first_logon_script();
+    let before = |text: &str, a: &str, b: &str| assert!(text.find(a).unwrap() < text.find(b).unwrap());
+    before(&logon, SIGN_IN_FILE, "guesthouse-guest-setup.exe");
+    before(&logon, "0xlogon", "shutdown /r");
+    assert!(!logon.contains("-Keep"));
+    assert!(logon_script(Default::default(), false, true).contains(r#"guesthouse-logon.ps1" -f $d) -Keep"#));
+    assert!(!logon_script(Default::default(), true, false).contains(SIGN_IN_FILE));
+    before(SIGN_IN_SCRIPT, "AutoLogonCount -Value 1", "Move-LeftPassword $key");
+    before(SIGN_IN_SCRIPT, "Move-LeftPassword $key", "Register-ScheduledTask");
+    before(SIGN_IN_SCRIPT, "-User SYSTEM", "if ($Keep) { Remove-ItemProperty");
+    before(&first_start_script(), "guesthouse: first start ok' -Required", "-Name GuesthouseFirstStart");
+    before(SIGN_IN_SCRIPT, "-notcontains 'GuesthouseFirstStart'", "finally { Stop-SetupLogon }");
+    before(SIGN_IN_SCRIPT, "finally { Stop-SetupLogon }", "Unregister-ScheduledTask");
+    for expected in [
+        "if ($FinishSid) {\n    if (!$Keep)",
+        "-AtLogOn -User $user.Name",
+        "-lt 150",
+        "AutoAdminLogon -Value '0'",
+        "'DefaultPassword','AutoLogonCount','DefaultUserName','DefaultDomainName'",
+        "Save-LogonSecret -Clear",
+        "LsaStorePrivateData(policy, ref key, IntPtr.Zero)",
+        r"Panther\unattend.xml",
+    ] {
+        assert!(SIGN_IN_SCRIPT.contains(expected), "{expected}");
+    }
 }
 
 #[test]
@@ -352,8 +380,66 @@ fn express_leaves_the_licence_and_credentials_to_windows_and_stages_network_befo
     assert!(!xml.contains("nick") && !xml.contains("k7mn") && !xml.contains("ProductKey"));
     let specialize = xml.split("pass=\"specialize\"").nth(1).unwrap().split("</settings>").next().unwrap();
     assert!(specialize.contains("netkvm.inf"));
-    let logon = logon_script(Default::default(), true);
+    let logon = logon_script(Default::default(), true, false);
     assert!(!logon.contains("AutoLogonCount"));
     assert!(logon.contains("Get-ScheduledTask -TaskName GuesthouseStart"));
     assert!(first_start_script().contains("guesthouse: network ready"));
+}
+
+#[test]
+fn osmose_comes_only_from_the_app_bundle_for_both_executables() {
+    let dir = std::env::temp_dir().join(format!("gh-osmose-{}", std::process::id()));
+    let contents = dir.join("Guesthouse.app/Contents");
+    let file = contents.join("Resources/GuesthouseOsmose.exe");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"MZ").unwrap();
+    for exe in ["Helpers/guesthouse-agent", "MacOS/Guesthouse"] {
+        assert_eq!(osmose_in(&contents.join(exe)), Some(file.clone()));
+    }
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", &file).unwrap();
+    assert!(osmose_in(&contents.join("Helpers/guesthouse-agent")).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_mac_remover_delegates_graphics_and_only_removes_driver_trust_on_request() {
+    let files = clipboard_helper_files();
+    let remove = files.iter().find(|f| f.0 == REMOVE_FILE).unwrap().1;
+    assert!(files[1].1.contains("Join-Path $folder 'guesthouse-remove.ps1'"));
+    for name in [
+        "GuesthouseStart",
+        "GuesthouseAgentRestart",
+        "GuesthouseAgent",
+        "Guesthouse Osmose",
+        "Guesthouse Clipboard Resume",
+        "guesthouse-osmose-logon.ps1",
+        "Guesthouse Display Resize",
+        "gpupv-share",
+        "GuesthouseClipboard",
+        "GuesthouseFirstStart",
+        "Guesthouse-OpenSSH-In",
+        "DisabledRules",
+        "Reset-PortClass",
+        "--uninstall",
+        "--silent",
+        "media.ps1",
+        "ruxn-driver.cer",
+        "TrustedPublisher",
+        "Thumbprint",
+        "testsigning off",
+        "#Requires -RunAsAdministrator",
+        "Kept",
+        "Removed",
+    ] {
+        assert!(remove.contains(name), "{name}");
+    }
+    assert!(
+        remove.find("if ($RemoveCertificate -and $thumb)").unwrap()
+            < remove.find("Cert:\\LocalMachine").unwrap()
+    );
+    assert!(remove.find("if ($DisableTestSigning)").unwrap() < remove.find("bcdedit.exe").unwrap());
+    assert!(!remove.contains("-Recurse"));
+    assert!(!remove.contains("Subject -like"));
+    assert!(!remove.contains("AutoAdminLogon"));
 }

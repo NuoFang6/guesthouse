@@ -82,13 +82,13 @@ fn reported_both(world: &World) {
     request::keep_heard(
         &world.folder,
         &report::parse(
-            "guesthouse: virtio-serial ok 0.1.302\nguesthouse: clipboard-helper ok ready-v2\n",
+            "guesthouse: virtio-serial ok 0.1.302\nguesthouse: clipboard-helper ok ready-v4\n",
             false,
         ),
     );
 }
 
-const PART_FILES: [&str; 7] = [
+const PART_FILES: [&str; 11] = [
     "vioser.cat",
     "vioser.inf",
     "vioser.sys",
@@ -96,7 +96,23 @@ const PART_FILES: [&str; 7] = [
     "guesthouse-clipboard-helper.ps1",
     "guesthouse-clipboard.cs",
     "guesthouse-clipboard-install.ps1",
+    "guesthouse-remove.ps1",
+    "guesthouse-osmose-logon.ps1",
+    "guesthouse-agent.ps1",
+    "guesthouse-agent-install.ps1",
 ];
+
+#[test]
+fn tools_recheck_the_live_process_before_replacing_the_stick() {
+    let world = World::new("tools-live", Guest::Windows);
+    let this_test = crate::process::identify(std::process::id() as i32).unwrap();
+    crate::process::write_file(&world.run.join(crate::agent::PID_FILE), &this_test).unwrap();
+    let mut sticks = Sticks::default();
+    let refused = ask_for(&world, Action::Clipboard, &mut SiteWithIso { no_iso: false }, &mut sticks);
+    assert_eq!(refused.unwrap_err(), clipboard_parts::RUNNING);
+    assert!(sticks.names.is_empty());
+    assert!(request::pending(&world.folder).is_none());
+}
 
 #[test]
 fn a_guest_that_reported_neither_gets_both_after_the_driver_with_an_update() {
@@ -193,7 +209,7 @@ fn a_serial_driver_that_cannot_be_downloaded_stays_behind_and_the_rest_goes() {
     assert!(!sticks.run_file.contains("virtio-serial"));
     // Alone, the same failure is the answer.
     let world = World::new("clip-no-iso-alone", Guest::Windows);
-    request::keep_heard(&world.folder, &report::parse("guesthouse: clipboard-helper ok ready-v2", false));
+    request::keep_heard(&world.folder, &report::parse("guesthouse: clipboard-helper ok ready-v4", false));
     let mut sticks = Sticks::default();
     let refused = ask_for(&world, Action::Clipboard, &mut SiteWithIso { no_iso: true }, &mut sticks);
     assert!(refused.unwrap_err().starts_with("The serial port driver could not be downloaded"));
@@ -220,7 +236,7 @@ fn the_parts_alone_go_without_a_driver_and_end_once_each_has_a_final_word() {
     // This machine has not reported its start-time task, so it is shown the command.
     assert_eq!(waiting["clipboard"]["message"], words::RUN_COMMAND_NOW);
     assert_eq!(waiting["clipboard"]["command"], windows_task::ONE_TIME_COMMAND);
-    let later = "guesthouse: virtio-serial later 0.1.302\nguesthouse: clipboard-helper ok sign-in-v2\n";
+    let later = "guesthouse: virtio-serial later 0.1.302\nguesthouse: clipboard-helper ok sign-in-v4\n";
     assert_eq!(request::settle(&world.folder, Guest::Windows, &pending, later, false), Stage::Waiting);
     assert_eq!(world.machine_file()["stick"], STICK_IMAGE, "the next start checks the serial driver again");
     let done = format!("{later}guesthouse: virtio-serial ok 0.1.302\n");
@@ -261,11 +277,49 @@ fn the_parts_alone_are_refused_while_running_or_once_in() {
 fn an_install_records_both_parts_from_its_first_logons_own_report() {
     let world = World::new("clip-install", Guest::Windows);
     let said = "guesthouse: system installed\nguesthouse: virtio-serial ok 0.1.302\n\
-                guesthouse: clipboard-helper ok sign-in-v2\nguesthouse: driver installed\n\
+                guesthouse: clipboard-helper ok sign-in-v4\nguesthouse: driver installed\n\
                 guesthouse: start task 1\nguesthouse: first start ok\n";
     note_install(&world.folder, said);
     let record = clipboard_parts::record(&world.folder);
     assert!(record.has(Part::VirtioSerial) && record.has(Part::ClipboardHelper));
     assert!(!record.sign_in, "the first logon restarts Windows");
+    assert!(clipboard_parts::wanted(&world.folder, Some(Guest::Windows)).is_empty());
+}
+
+#[test]
+fn the_stick_stays_for_port_migration_even_when_graphics_is_done() {
+    let world = World::new("clip-migrate", Guest::Windows);
+    let mut sticks = Sticks::default();
+    let pending =
+        ask_for(&world, Action::Reinstall, &mut SiteWithIso { no_iso: false }, &mut sticks).unwrap();
+    let said = "guesthouse: graphics-driver ok 0.0.0\nguesthouse: clipboard-helper restart ports\n";
+    assert_eq!(request::settle(&world.folder, Guest::Windows, &pending, said, false), Stage::NeedsRestart);
+    assert_eq!(world.machine_file()["stick"], STICK_IMAGE);
+    let done = format!("{said}guesthouse: clipboard-helper ok ready-v4\n");
+    assert!(matches!(
+        request::settle(&world.folder, Guest::Windows, &pending, &done, false),
+        Stage::Ended(_)
+    ));
+    assert!(world.machine_file().get("stick").is_none());
+}
+
+#[test]
+fn a_windows_agent_before_four_gets_the_tools_offer_even_with_current_clipboard() {
+    let world = World::new("tools-v3", Guest::Windows);
+    reported_both(&world);
+    for version in 1..crate::guest_channel::WINDOWS_HELPER_VERSION {
+        crate::guest_channel::record_helper(&world.folder, version);
+        assert_eq!(clipboard_parts::wanted(&world.folder, Some(Guest::Windows)), [Part::ClipboardHelper]);
+        assert_eq!(status(&world.machine(), false)["clipboard"]["offer"]["enabled"], true);
+    }
+    let mut sticks = Sticks::default();
+    ask_for(&world, Action::Clipboard, &mut SiteWithIso { no_iso: true }, &mut sticks).unwrap();
+    assert!(sticks.names.iter().any(|name| name == "guesthouse-agent.ps1"));
+    assert!(sticks.names.iter().any(|name| name == "guesthouse-agent-install.ps1"));
+    assert!(clipboard_parts::helper_script().contains("-File $agent -Drive $Drive"));
+    let install = crate::guest_channel::scripts::WIN_INSTALL_SCRIPT;
+    assert!(install.contains("ParseFile($new") && install.contains("[int]$Matches[1] -gt $version"));
+    assert!(install.contains("Replace($old, $dst"));
+    crate::guest_channel::record_helper(&world.folder, crate::guest_channel::WINDOWS_HELPER_VERSION);
     assert!(clipboard_parts::wanted(&world.folder, Some(Guest::Windows)).is_empty());
 }

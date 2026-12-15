@@ -41,7 +41,11 @@ fn push_components(target: &Path, queue: &mut VecDeque<OsString>, front: bool) -
 
 impl Root {
     pub fn new(folder: &Path) -> io::Result<Self> {
-        Ok(Self { handle: openat(CWD, folder, DIR_FLAGS, Mode::empty())? })
+        Ok(Self {
+            handle: openat(CWD, folder, DIR_FLAGS | OFlags::NOFOLLOW, Mode::empty())?,
+            strict: false,
+            quarantine: false,
+        })
     }
 
     /// Resolves `path` strictly within `&self.handle`. Returns the parent directory fd (at least
@@ -99,6 +103,9 @@ impl Root {
         queue: &mut VecDeque<OsString>,
         links: &mut u32,
     ) -> io::Result<()> {
+        if self.strict {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         *links += 1;
         if *links > MOST_LINKS {
             return Err(io::Error::from(Errno::LOOP));
@@ -128,7 +135,7 @@ impl Root {
             Some(name) => statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW).ok()?,
             None => fstat(&parent).ok()?,
         };
-        Some(info_from_stat(found))
+        (!self.strict || super::visible(&found)).then(|| info_from_stat(found))
     }
 
     /// Whether `folder` is `at` or one of the folders above it, up to the root.

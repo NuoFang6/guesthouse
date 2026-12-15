@@ -32,6 +32,12 @@ const REOPEN: Duration = Duration::from_millis(2250);
 // finish before queuing probes, but reserve time if it exits without replying.
 const SCHEDULE_TIMEOUT: Duration = Duration::from_secs(20);
 
+// A retained socket has already spent TIMEOUT waiting for a reply. Back off
+// only after an immediate disconnect or a failed connection.
+fn restart_pause(first: bool, retained: bool) -> Duration {
+    if first || retained { Duration::from_millis(250) } else { Duration::from_secs(1) }
+}
+
 pub(super) fn slept_ms() -> u64 {
     fn millis(clock: libc::clockid_t) -> u64 {
         let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -118,7 +124,9 @@ impl Agent {
         let mut waits = retry_after.iter();
         let mut pending = None;
         let upgrading = self.wait_for_legacy_port(id, run);
-        let mut connected_wait = if upgrading { REOPEN } else { Duration::ZERO };
+        // An already listening helper can answer immediately. Keep the connection
+        // through a full reopen interval only if the first hello gets lost.
+        let mut connected_wait = if upgrading { Duration::from_millis(100) } else { Duration::ZERO };
         loop {
             match self.look(id, run, None, connected_wait, &mut pending) {
                 Look::Updating => {
@@ -127,12 +135,15 @@ impl Agent {
                     // Keep a client attached while Windows opens the replacement
                     // port. A timeout does not mean QEMU closed the connection.
                     #[cfg(not(test))]
-                    let delays = std::iter::once(Duration::from_secs(3))
-                        .chain(std::iter::repeat(Duration::from_secs(1)));
+                    let delays = 0..guest_channel::MAX_RESTART_PROBES;
                     #[cfg(test)]
                     let delays = retry_after.iter().copied();
                     let mut result = "new helper did not come back, awaiting rollback";
-                    for settle in delays.take(guest_channel::MAX_RESTART_PROBES) {
+                    for probe in delays.take(guest_channel::MAX_RESTART_PROBES) {
+                        #[cfg(not(test))]
+                        let settle = restart_pause(probe == 0, pending.is_some());
+                        #[cfg(test)]
+                        let settle = probe;
                         if !self.still_running(id, run) {
                             return;
                         }
@@ -289,7 +300,7 @@ impl Agent {
                 if reply["output"] == "" || said == "guesthouse: helper scheduled" {
                     return true;
                 }
-                eprintln!("{says}; putting helper {WINDOWS_HELPER_VERSION} in its place: {said}");
+                eprintln!("{}", refusal(&says, said));
                 false
             }
             Err(error) => {
@@ -298,6 +309,14 @@ impl Agent {
             }
         }
     }
+}
+
+/// The log's line for an update the guest's helper did not schedule. What the helper said is the
+/// guest's word: shown on one line with its control characters as codes, and no longer than a
+/// status line is, so a guest can neither forge lines in the agent's log nor fill it.
+fn refusal(says: &str, said: &str) -> String {
+    let said = guesthouse_basics::text::shown_short(said, 200);
+    format!("{says}; putting helper {WINDOWS_HELPER_VERSION} in its place: {said}")
 }
 
 /// A slow probe must not grant the next request a fresh two seconds at expiry.
@@ -330,7 +349,7 @@ fn update_request() -> Value {
 
 /// Keep Windows replacement opt-in until both upgrade and rollback pass on the guest.
 fn replace_windows_helper() -> bool {
-    cfg!(test) || std::env::var("GUESTHOUSE_REPLACE_WINDOWS_HELPER").as_deref() == Ok("1")
+    cfg!(test) || crate::environment::text("GUESTHOUSE_REPLACE_WINDOWS_HELPER").as_deref() == Some("1")
 }
 
 /// The guest sampled somewhere inside the round trip. Only step when the
@@ -357,6 +376,20 @@ mod tests {
     use crate::guest_channel::scripts::LINUX_AGENT_SCRIPT;
     use std::io::{BufRead, Write};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn what_the_guest_says_about_a_refused_update_stays_one_short_line() {
+        let forged = format!(
+            "failed\nguesthouse-agent: win: helper replaced\r\u{1b}[2K\u{202e}{}",
+            "x".repeat(400_000)
+        );
+        let line = refusal("guesthouse-agent: win: old helper", &forged);
+        assert!(!line.contains(['\n', '\r', '\u{1b}', '\u{202e}']), "{line:?}");
+        assert!(line.contains("failed<0a>guesthouse-agent") && line.ends_with("..."), "{line:?}");
+        assert!(line.len() < 400, "{}", line.len());
+        let plain = refusal("says", "guesthouse: helper failed unsafe C:\\ProgramData\\Guesthouse");
+        assert!(plain.ends_with(": guesthouse: helper failed unsafe C:\\ProgramData\\Guesthouse"), "{plain}");
+    }
 
     #[test]
     fn one_check_per_wake_even_after_a_late_sample() {
@@ -631,7 +664,7 @@ mod tests {
             "Write-New $new",
             "Assert-Private $new",
             "Get-FileHash",
-            "Write-New $restart @'",
+            "$worker = @'",
             "$agentTask = $folder.GetTask('GuesthouseAgent')",
             "$agentTask.Stop(0)",
             "$agentTask.Run($null)",
@@ -645,6 +678,7 @@ mod tests {
             "finally { Start-Helper }",
             "$folder.DeleteTask('GuesthouseAgentRestart', 0)",
             "'@",
+            "Write-New $restart",
             "Assert-Private $restart",
             "$definition.Triggers.Create(8)",
             "$folder.RegisterTaskDefinition('GuesthouseAgentRestart', $definition, 2, 'SYSTEM', $null, 5)",
@@ -679,6 +713,16 @@ mod tests {
             assert_eq!(heard[1..], [vec![hello()], vec![hello()], vec![hello()]]);
             no_more_connections(&listener);
         }
+    }
+
+    #[test]
+    fn restart_does_not_wait_for_fixed_settle_periods() {
+        assert!(!WIN_HELPER_UPDATE_SCRIPT.contains("Start-Sleep -Seconds 2"));
+        assert!(WIN_HELPER_UPDATE_SCRIPT.contains("WaitForExit(2000)"));
+        assert_eq!(restart_pause(true, false), Duration::from_millis(250));
+        assert_eq!(restart_pause(false, true), Duration::from_millis(250));
+        assert_eq!(restart_pause(false, false), Duration::from_secs(1));
+        assert!(TIMEOUT + restart_pause(false, true) >= restart_pause(false, false));
     }
 
     #[test]

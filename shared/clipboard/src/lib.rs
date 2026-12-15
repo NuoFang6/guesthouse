@@ -9,7 +9,10 @@
 //! Reaching the guest (a socket, an agent), the threads and the clock, and the setting that turns
 //! sharing on stay with each host, as they call the system.
 
+pub mod image;
 mod line_ends;
+pub mod policy;
+pub mod rtf;
 mod session;
 #[cfg(test)]
 mod tests;

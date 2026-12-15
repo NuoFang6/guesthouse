@@ -120,6 +120,34 @@ fn sorts_by_name() {
 }
 
 #[test]
+fn a_large_settings_file_is_skipped_without_hiding_other_machines() {
+    let store = scratch();
+    add_machine(&store, "good", &settings("Good"));
+    add_machine(&store, "big", &settings("Big"));
+    let file = store.join("big").join(MACHINE_FILE);
+    fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(MAX_SETTINGS_BYTES as u64 + 1).unwrap();
+    let listing = list(&store).unwrap();
+    assert_eq!(listing.machines.len(), 1);
+    assert_eq!(listing.machines[0].name, "Good");
+    assert!(listing.skipped[0].reason.contains("4 MiB"));
+    assert!(find(&store, "big").unwrap_err().contains("4 MiB"));
+    assert!(set_pause_on_sleep(&store, "big", true).is_err());
+    assert_eq!(fs::metadata(file).unwrap().len(), MAX_SETTINGS_BYTES as u64 + 1);
+}
+
+#[test]
+fn an_edit_that_would_make_settings_unreadable_preserves_the_original() {
+    let store = scratch();
+    add_machine(&store, "vm", &settings("Original"));
+    let result = update_settings_json(&store, "vm", |settings| {
+        settings["future"] = "x".repeat(MAX_SETTINGS_BYTES).into();
+        Ok(())
+    });
+    assert!(result.unwrap_err().contains(MACHINE_FILE));
+    assert_eq!(find(&store, "vm").unwrap().name, "Original");
+}
+
+#[test]
 fn skips_broken_and_empty_folders_but_keeps_the_rest() {
     let store = scratch();
     add_machine(&store, "good", &settings("Good"));
@@ -218,6 +246,28 @@ fn a_machine_with_firmware_files_can_be_started_and_gets_its_screen_and_input_na
     assert_eq!(launch.modes, ["1024x768@60"]);
     assert_eq!(launch.control_socket, run.join("qmp.sock"));
     assert_eq!(launch.cores, 4);
+}
+
+#[test]
+fn explicit_modes_are_limited_before_the_machine_can_be_launched() {
+    let machines = scratch();
+    let load = |modes: Vec<&str>| {
+        let settings = serde_json::json!({"name":"Example","kind":"linux","disk":"main.img",
+            "cores":2,"memory_mb":2048,"firmware_code":"code","firmware_vars":"vars","modes":modes});
+        add_machine(&machines, "m", &settings.to_string());
+        find(&machines, "m")
+    };
+    assert!(load(vec!["5120x2880@240"; 16]).is_ok());
+    for bad in [
+        vec!["640x480@60"; 17],
+        vec!["65535x65535@60"],
+        vec!["1280x720@241"],
+        vec!["1280x720@60,640x480@60"],
+        vec!["000000000640x480@60"],
+        vec![],
+    ] {
+        assert!(load(bad).unwrap_err().contains("modes"));
+    }
 }
 
 #[test]
@@ -484,9 +534,14 @@ fn shared_folder_round_trips_and_creates_key_for_windows() {
     assert_eq!(updated.shared_folder.as_deref(), Some(shared.to_string_lossy().as_ref()));
     assert!(updated.shared_folder_read_only);
     assert!(updated.share_address.as_deref().is_some_and(|a| a.starts_with("http://10.0.2.4/")));
+    assert!(!updated.share_quarantine);
+    crate::share::set_quarantine(&machines, "win", true).unwrap();
+    set_share_read_only(&machines, &updated, false).unwrap();
+    assert!(find(&machines, "win").unwrap().share_quarantine);
 
     set_shared_folder(&machines, "win", None, false).unwrap();
     let cleared = find(&machines, "win").unwrap();
+    assert!(!cleared.share_quarantine);
     assert_eq!(cleared.shared_folder, None);
     assert!(!cleared.shared_folder_read_only);
     assert_eq!(cleared.share_address, None);

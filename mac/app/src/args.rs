@@ -20,6 +20,7 @@ pub struct LaunchOptions {
     pub shut_down_machine: Option<String>,
     pub force_off_machine: Option<String>,
     pub screen_machine: Option<String>,
+    pub osmose: Option<(String, String)>,
     pub share_machine: Option<String>,
     pub pair_machine: Option<String>,
     pub accept_machine: Option<String>,
@@ -45,7 +46,15 @@ pub enum SecondLaunchAsk {
     ShutDown(String),
     ForceOff(String),
     Screen(String),
+    Osmose(String, String),
     Import(PathBuf),
+}
+
+pub(crate) fn osmose_ids(text: &str) -> Option<(String, String)> {
+    let (machine, program) = text.split_once(':')?;
+    let valid =
+        |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (valid(machine) && valid(program)).then(|| (machine.into(), program.into()))
 }
 
 impl LaunchOptions {
@@ -60,6 +69,9 @@ impl LaunchOptions {
                 "--start" => out.start_machine = Some(next_val(&mut it, arg)?.to_string()),
                 "--shut-down" => out.shut_down_machine = Some(next_val(&mut it, arg)?.to_string()),
                 "--force-off" => out.force_off_machine = Some(next_val(&mut it, arg)?.to_string()),
+                "--osmose" => {
+                    out.osmose = Some(osmose_ids(next_val(&mut it, arg)?).ok_or("invalid Osmose shortcut")?);
+                }
                 "--screen" => out.screen_machine = Some(next_val(&mut it, arg)?.to_string()),
                 "--share" => out.share_machine = Some(next_val(&mut it, arg)?.to_string()),
                 "--pair" => out.pair_machine = Some(next_val(&mut it, arg)?.to_string()),
@@ -128,6 +140,9 @@ impl LaunchOptions {
     pub fn second_launch_ask(&self) -> SecondLaunchAsk {
         if let Some(path) = &self.import_path {
             return SecondLaunchAsk::Import(path.clone());
+        }
+        if let Some((machine, program)) = &self.osmose {
+            return SecondLaunchAsk::Osmose(machine.clone(), program.clone());
         }
         if let Some(name) = &self.screen_machine {
             return SecondLaunchAsk::Screen(name.clone());

@@ -188,6 +188,34 @@ fn windows_asks_for_an_installer_and_goes_on_with_the_one_chosen() {
 }
 
 #[test]
+fn automatic_sign_in_is_opt_in_for_each_unattended_install() {
+    let support = Support::new("sign-in");
+    let agent = support.agent();
+    let mut op = serde_json::json!({"v":1, "id":1, "op":"install", "name":"Test", "guest":"windows",
+        "file":support.iso(), "password":PASSWORD, "keep_windows_auto_logon":true});
+    let id = request(&agent, &op.to_string()).machine.unwrap();
+    let done =
+        wait_for(&agent, &id, "unattended setup", |i| i.state == state::Phase::Done && agent.is_idle());
+    assert!(done.keep_windows_auto_logon);
+    op["op"] = "start_over".into();
+    op["machine"] = id.clone().into();
+    op.as_object_mut().unwrap().remove("name");
+    op.as_object_mut().unwrap().remove("keep_windows_auto_logon");
+    let again = request(&agent, &op.to_string());
+    assert!(again.ok, "{:?}", again.error);
+    let done = wait_for(&agent, &id, "second setup", |i| {
+        i.state == state::Phase::Done && agent.is_idle() && !i.keep_windows_auto_logon
+    });
+    assert!(!done.keep_windows_auto_logon);
+    op["keep_windows_auto_logon"] = true.into();
+    let automation = request(&agent, &op.to_string());
+    assert!(automation.ok, "{:?}", automation.error);
+    wait_for(&agent, &id, "automation setup", |i| {
+        i.state == state::Phase::Done && agent.is_idle() && i.keep_windows_auto_logon
+    });
+}
+
+#[test]
 fn an_install_can_be_stopped_and_what_it_made_is_kept() {
     let support = Support::new("cancel");
     let agent = support.agent();
@@ -261,7 +289,7 @@ fn a_new_agent_takes_up_an_install_that_was_running_and_does_not_fetch_again() {
 fn sizes_chosen_with_customise_are_the_machines_sizes() {
     let support = Support::new("sizes");
     let agent = support.agent();
-    let line = r#"{"v":1,"id":1,"op":"install","name":"Small","guest":"ubuntu","cores":2,"memory_mb":3072,"disk_gb":20,"password":"k7mn-p3xq-ab9d-w4ht"}"#;
+    let line = r#"{"v":1,"id":1,"op":"install","name":"Small","guest":"ubuntu","keychain_id":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"cores":2,"memory_mb":3072,"disk_gb":20,"password":"k7mn-p3xq-ab9d-w4ht"}"#;
     let made = request(&agent, line);
     assert!(made.ok, "{:?}", made.error);
     let id = made.machine.unwrap();
@@ -269,6 +297,7 @@ fn sizes_chosen_with_customise_are_the_machines_sizes() {
     let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
     assert_eq!(settings["cores"], 2);
     assert_eq!(settings["memory_mb"], 3072);
+    assert_eq!(state::load(&support.0.join("Machines").join(&id)).unwrap().keychain_id, Some([1; 16]));
     // Let the stand-in install reach its end, so the test leaves nothing running.
     wait_for(&agent, &id, "the install to stop", |i| i.failure.is_some());
 }
@@ -280,7 +309,8 @@ fn start_over_erases_the_machine_and_reinstalls_in_place() {
     let made = request(&agent, &install_line("Reinstallable", "debian", None));
     assert!(made.ok, "{:?}", made.error);
     let id = made.machine.unwrap();
-    wait_for(&agent, &id, "initial install to stop at driver", |i| i.failure.is_some());
+    // The failure is published before the worker exits. Start over requires both.
+    wait_for(&agent, &id, "initial install to stop at driver", |i| i.failure.is_some() && agent.is_idle());
     let folder = support.0.join("Machines").join(&id);
     fs::create_dir_all(folder.join("snapshots")).unwrap();
     fs::write(folder.join("snapshots/1.img"), "old snap").unwrap();
@@ -308,6 +338,9 @@ fn windows_express_from_the_app_checks_sizes_declines_credentials_and_finishes_w
         "windows_express":true, "file":support.iso(), "memory_mb":2048});
     assert!(!request(&agent, &op.to_string()).ok);
     op["memory_mb"] = 4096.into();
+    op["keep_windows_auto_logon"] = true.into();
+    assert!(!request(&agent, &op.to_string()).ok);
+    op["keep_windows_auto_logon"] = false.into();
     op["account"] = "unexpected".into();
     assert!(!request(&agent, &op.to_string()).ok);
     op["account"] = serde_json::Value::Null;

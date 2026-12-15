@@ -54,6 +54,20 @@ pub struct Image {
 
 /// The generic qcow2 image in Fedora's checksum file, a line `SHA256 (NAME) = SUM` among others
 /// (other images, comments, the signature around them).
+/// The text of Fedora's clearsigned checksum file, if Fedora's pinned key for this release signed
+/// it. Only what is inside the signature comes back, so a line added around it names no image.
+pub fn signed_sums(message: &str) -> Result<String, String> {
+    use guesthouse_catalog_core::fedora_x86_64::{FEDORA_SIGNING_FINGERPRINT, FEDORA_SIGNING_KEY};
+    guesthouse_update_check::openpgp::verify_clearsigned(
+        FEDORA_SIGNING_KEY,
+        FEDORA_SIGNING_FINGERPRINT,
+        message.as_bytes(),
+    )
+    .map_err(|_| {
+        "Fedora's checksum file is not signed by Fedora's key for this release, so nothing was downloaded. Try again later, or choose an image you downloaded yourself.".to_owned()
+    })
+}
+
 pub fn pick_image(sums: &str) -> Result<Image, String> {
     for line in sums.lines() {
         let Some(rest) = line.trim().strip_prefix("SHA256 (") else {
@@ -205,5 +219,32 @@ SHA256 (Fedora-Cloud-Base-UEFI-UKI-45-1.4.aarch64.qcow2) = 222222222222222222222
         assert!(script.contains("systemctl enable guesthouse-driver.service"));
         assert!(!script.contains("linux-image") && !script.contains("dnf"));
         assert!(script.find("say guesthouse-install-finished").unwrap() > script.find("localectl").unwrap());
+    }
+
+    /// Fedora 45's checksum file for the aarch64 cloud images, as fetched on 2026-12-15.
+    const PUBLISHED: &str = include_str!("testdata/fedora-45-aarch64-CHECKSUM");
+
+    #[test]
+    fn the_checksum_file_counts_only_with_fedoras_own_signature() {
+        let signed = signed_sums(PUBLISHED).unwrap();
+        let image = pick_image(&signed).unwrap();
+        assert!(
+            image.name.starts_with("Fedora-Cloud-Base-Generic-45-") && image.name.ends_with(".aarch64.qcow2")
+        );
+        // One digit of the image's checksum is another.
+        let other = if image.sha256.starts_with('0') { "1" } else { "0" };
+        let changed = PUBLISHED.replace(&image.sha256, &format!("{other}{}", &image.sha256[1..]));
+        assert_ne!(changed, PUBLISHED);
+        assert!(signed_sums(&changed).unwrap_err().contains("not signed by Fedora"));
+        // A line put before the signed text names no image: only what was signed comes back.
+        let planted =
+            format!("SHA256 (Fedora-Cloud-Base-Generic-45-9.9.aarch64.qcow2) = {}\n", "0".repeat(64));
+        let around = format!("{planted}{PUBLISHED}{planted}");
+        match signed_sums(&around) {
+            Ok(text) => assert!(!text.contains("45-9.9"), "{text}"),
+            Err(why) => assert!(why.contains("not signed"), "{why}"),
+        }
+        // A list with no signature at all, as the stand-in's is.
+        assert!(signed_sums("SHA256 (Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2) = abc\n").is_err());
     }
 }

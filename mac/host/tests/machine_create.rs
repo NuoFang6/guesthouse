@@ -26,11 +26,25 @@ fn c(text: &str) -> CString {
 
 #[test]
 fn a_machine_is_added_listed_renamed_and_the_search_for_qemu_answers() {
-    let support = std::env::temp_dir().join(format!("gh-ffi-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&support);
+    // Keep HOME short enough for the release store's Unix socket names too.
+    let scratch = tempfile::tempdir_in("/tmp").unwrap();
+    let support = scratch.path().join("isolated");
     fs::create_dir_all(&support).unwrap();
     // SAFETY: this is the only test in this file, so nothing else reads the environment.
-    unsafe { std::env::set_var("GUESTHOUSE_SUPPORT_DIR", &support) };
+    unsafe {
+        std::env::set_var("HOME", scratch.path());
+        std::env::set_var("GUESTHOUSE_REQUIRE_SUPPORT_DIR", &support);
+        std::env::remove_var("GUESTHOUSE_SUPPORT_DIR");
+        assert_eq!(guesthouse_core::store::default_folder(), None);
+        std::env::set_var("GUESTHOUSE_SUPPORT_DIR", support.join("other"));
+        assert_eq!(guesthouse_core::store::default_folder(), None);
+        std::env::set_var("GUESTHOUSE_SUPPORT_DIR", &support);
+        assert_eq!(
+            guesthouse_core::store::default_folder(),
+            cfg!(debug_assertions).then(|| support.join("Machines"))
+        );
+        std::env::remove_var("GUESTHOUSE_REQUIRE_SUPPORT_DIR");
+    }
     for name in ["disk.img", "code.fd", "vars.fd"] {
         fs::write(support.join(name), name).unwrap();
     }
@@ -88,5 +102,4 @@ fn a_machine_is_added_listed_renamed_and_the_search_for_qemu_answers() {
         )
     });
     assert!(signed["error"].as_str().unwrap().contains("cannot find QEMU"));
-    let _ = fs::remove_dir_all(&support);
 }

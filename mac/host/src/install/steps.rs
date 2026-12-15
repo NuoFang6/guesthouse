@@ -14,8 +14,8 @@ use super::state::{InstallInfo, Source, StepStatus};
 use super::{debian, driver, fedora, password, ubuntu, virtio_win, windows};
 use crate::driver_update::{self, windows_task};
 use crate::store::MACHINE_FILE;
-use guesthouse_basics::json_file::write_json;
 use std::fs::{self, File};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// What the steps ask of the Mac that is not the network.
@@ -34,6 +34,7 @@ pub trait MachineControl {
     /// Inspect the UDF image before creating the disk. Language is optional.
     fn windows_language(&mut self, image: &Path) -> Result<Option<String>, String>;
     fn windows_helper(&mut self, id: &str) -> Result<u64, String>;
+    fn windows_tools(&mut self, id: &str) -> Option<crate::guest_channel::health::Tools>;
     /// Express needs networking for OOBE and serial for the guest agent.
     fn windows_virtio(
         &mut self,
@@ -99,6 +100,7 @@ pub struct Setup {
     pub desktop: crate::install::ubuntu::Desktop,
     /// Remote Desktop / SSH options to enable during install.
     pub remote_access: RemoteAccess,
+    pub keep_windows_auto_logon: bool,
     /// Whether to install Lean Windows (debloated apps & policies).
     pub lean: bool,
 }
@@ -106,6 +108,7 @@ pub struct Setup {
 mod linux;
 mod windows_boot;
 mod windows_express;
+mod windows_iso;
 pub(crate) use windows_express::finish_express_cleanup;
 
 /// How often the serial port is read while waiting for the guest, and how long each wait may last.
@@ -146,8 +149,8 @@ fn from_fetch(error: FetchError) -> StepError {
 /// Sets and removes keys in the machine's `machine.json`, keeping every other.
 pub fn set_keys(folder: &Path, changes: &[(&str, Option<&str>)]) -> Result<(), StepError> {
     let path = folder.join(MACHINE_FILE);
-    let text =
-        fs::read_to_string(&path).map_err(|e| StepError::new(format!("Cannot read {MACHINE_FILE}: {e}")))?;
+    let text = crate::store::read_settings(&path)
+        .map_err(|e| StepError::new(format!("Cannot read {MACHINE_FILE}: {e}")))?;
     let mut settings: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| StepError::new(format!("{MACHINE_FILE} is not valid: {e}")))?;
     for (key, value) in changes {
@@ -158,7 +161,8 @@ pub fn set_keys(folder: &Path, changes: &[(&str, Option<&str>)]) -> Result<(), S
             }
         }
     }
-    write_json(&path, &settings).map_err(|e| StepError::new(format!("Cannot write {MACHINE_FILE}: {e}")))
+    crate::create::write_settings(folder, &settings)
+        .map_err(|e| StepError::new(format!("Cannot write {MACHINE_FILE}: {e}")))
 }
 
 /// The installer the fetch named in the machine's file.
@@ -172,7 +176,7 @@ fn path_key(folder: &Path, key: &str) -> Option<PathBuf> {
 }
 
 fn setting(folder: &Path, key: &str) -> Option<String> {
-    let text = fs::read_to_string(folder.join(MACHINE_FILE)).ok()?;
+    let text = crate::store::read_settings(&folder.join(MACHINE_FILE)).ok()?;
     let settings: serde_json::Value = serde_json::from_str(&text).ok()?;
     settings[key].as_str().map(str::to_owned)
 }
@@ -183,7 +187,8 @@ fn read_firmware(path: &Path) -> Option<Vec<u8>> {
         return fs::read(path).ok();
     }
     let compressed = PathBuf::from(format!("{}.bz2", path.display()));
-    let output = std::process::Command::new("bunzip2").arg("-c").arg(&compressed).output().ok()?;
+    let output =
+        crate::environment::Child::Tool.command("bunzip2").arg("-c").arg(&compressed).output().ok()?;
     (compressed.is_file() && output.status.success()).then_some(output.stdout)
 }
 
@@ -279,6 +284,14 @@ impl RealSteps<'_> {
                     .transport
                     .text(&format!("{}{}", ubuntu::RELEASE_URL, ubuntu::SUMS_FILE))
                     .map_err(from_fetch)?;
+                if self.transport.checks_publisher_signatures() {
+                    let signature = self
+                        .transport
+                        .text(&format!("{}{}", ubuntu::RELEASE_URL, ubuntu::SUMS_SIGNATURE_FILE))
+                        .map_err(from_fetch)?;
+                    ubuntu::check_sums_signature(&sums, &signature)
+                        .map_err(|why| StepError::coded("unsigned_checksums", why))?;
+                }
                 let image = ubuntu::pick_image(&sums).map_err(StepError::new)?;
                 match self.download("ubuntu", &image.url, &image.name, &image.sha256, progress)? {
                     Some(path) => path,
@@ -286,6 +299,8 @@ impl RealSteps<'_> {
                 }
             }
             (Guest::Debian, Source::Download) => {
+                // Debian publishes no signature for its cloud images' list (only the installer
+                // discs' lists are signed), so this list has HTTPS and nothing more behind it.
                 let sums = self
                     .transport
                     .text(&format!("{}{}", debian::RELEASE_URL, debian::SUMS_FILE))
@@ -304,6 +319,11 @@ impl RealSteps<'_> {
                     .transport
                     .text(&format!("{}{sums_name}", fedora::RELEASE_URL))
                     .map_err(from_fetch)?;
+                let sums = if self.transport.checks_publisher_signatures() {
+                    fedora::signed_sums(&sums).map_err(|why| StepError::coded("unsigned_checksums", why))?
+                } else {
+                    sums
+                };
                 let image = fedora::pick_image(&sums).map_err(StepError::new)?;
                 match self.download("fedora", &image.url, &image.name, &image.sha256, progress)? {
                     Some(path) => path,
@@ -354,7 +374,7 @@ impl RealSteps<'_> {
 
     fn disk_path(&self) -> PathBuf {
         let folder = self.folder();
-        fs::read_to_string(folder.join(MACHINE_FILE))
+        crate::store::read_settings(&folder.join(MACHINE_FILE))
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|json| json["disk"].as_str().map(|d| folder.join(d)))
@@ -390,9 +410,26 @@ impl RealSteps<'_> {
     /// The answers on a disc, and for Windows the driver on a stick, then the machine started.
     fn start_installer(&mut self, express: bool) -> Result<(), StepError> {
         let folder = self.folder();
-        let answers = folder.join("answers");
-        let _ = fs::remove_dir_all(&answers);
-        fs::create_dir_all(&answers).map_err(|e| StepError::new(e.to_string()))?;
+        // Keep both the source files and hdiutil's output private from creation.
+        // Reuse the staging name so a retry also clears an interrupted preparation.
+        let stage = folder.join("answers");
+        if let Err(e) = fs::remove_dir_all(&stage)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(StepError::new(format!("Cannot clear earlier answers: {e}")));
+        }
+        fs::DirBuilder::new().mode(0o700).create(&stage).map_err(|e| StepError::new(e.to_string()))?;
+        let prepared = self.prepare_answers(express, &stage);
+        fs::remove_dir_all(&stage).map_err(|e| StepError::new(format!("Cannot clear setup files: {e}")))?;
+        prepared?;
+        set_keys(&folder, &[("answer_disc", Some("answers.iso"))])?;
+        self.control.start(&self.setup.id).map_err(StepError::new)
+    }
+
+    fn prepare_answers(&mut self, express: bool, stage: &Path) -> Result<(), StepError> {
+        let folder = self.folder();
+        let answers = stage.join("files");
+        fs::create_dir(&answers).map_err(|e| StepError::new(e.to_string()))?;
         let (account, secret) = if express {
             (String::new(), String::new())
         } else {
@@ -402,7 +439,7 @@ impl RealSteps<'_> {
                 .clone()
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| windows::account_name(&self.setup.mac_user));
-            let secret = self.setup.password.clone().ok_or_else(|| {
+            let secret = self.setup.password.take().ok_or_else(|| {
                 StepError::coded(
                     "password_missing",
                     "Guesthouse no longer has the guest password. Try again from the app, which has it.",
@@ -470,8 +507,15 @@ impl RealSteps<'_> {
                 let first_start = folder.join(windows::FIRST_START_FILE);
                 let start_task = folder.join(windows_task::START_TASK_FILE);
                 let status_file = folder.join(windows::STATUS_FILE);
-                fs::write(&first_logon, windows::logon_script(self.setup.remote_access, express))
-                    .map_err(|e| StepError::new(format!("Cannot write the first logon's script: {e}")))?;
+                fs::write(
+                    &first_logon,
+                    windows::logon_script(
+                        self.setup.remote_access,
+                        express,
+                        self.setup.keep_windows_auto_logon,
+                    ),
+                )
+                .map_err(|e| StepError::new(format!("Cannot write the first logon's script: {e}")))?;
                 fs::write(&first_start, windows::first_start_script())
                     .map_err(|e| StepError::new(format!("Cannot write the first start's script: {e}")))?;
                 fs::write(&start_task, windows_task::start_task_script())
@@ -484,6 +528,12 @@ impl RealSteps<'_> {
                 files.push(status_file.clone());
                 // The clipboard's helper and its entries, plus the guest agent scripts, which first logon runs from the stick.
                 let mut helper = Vec::new();
+                if !express {
+                    let path = folder.join(windows::SIGN_IN_FILE);
+                    fs::write(&path, windows::SIGN_IN_SCRIPT)
+                        .map_err(|e| StepError::new(format!("Cannot write the sign-in script: {e}")))?;
+                    helper.push(path);
+                }
                 for (name, text) in windows::clipboard_files() {
                     let path = folder.join(name);
                     fs::write(&path, text)
@@ -506,6 +556,8 @@ impl RealSteps<'_> {
                     helper.push(path);
                 }
                 files.extend(helper.iter().cloned());
+                // The executable belongs to the bundle, never to the cleanup list.
+                files.extend(windows::osmose_helper());
                 let made = self.control.make_stick(&folder.join("stick.img"), &files);
                 for written in
                     [&first_logon, &first_start, &start_task, &status_file].into_iter().chain(&helper)
@@ -538,12 +590,11 @@ impl RealSteps<'_> {
             };
             crate::guest_manage::write_remote_access(&folder, &state).map_err(StepError::new)?;
         }
-        self.control
-            .make_disc(&answers, label, &folder.join("answers.iso"))
-            .map_err(|m| StepError::coded("disc", m))?;
-        set_keys(&folder, &[("answer_disc", Some("answers.iso"))])?;
-        let _ = fs::remove_dir_all(&answers);
-        self.control.start(&self.setup.id).map_err(StepError::new)
+        let image = stage.join("answers.iso");
+        self.control.make_disc(&answers, label, &image).map_err(|m| StepError::coded("disc", m))?;
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o600))
+            .and_then(|()| fs::rename(&image, folder.join("answers.iso")))
+            .map_err(|e| StepError::coded("disc", format!("Cannot prepare the answer disc: {e}")))
     }
 
     /// Waits for a line the guest says, or the machine to go wrong. `done` reads the serial text.
@@ -643,9 +694,13 @@ impl RealSteps<'_> {
     /// Takes the answers disc out of the machine's file, and its file off the Mac.
     fn forget_answers(&self) -> Result<(), StepError> {
         let folder = self.folder();
-        set_keys(&folder, &[("answer_disc", None)])?;
-        let _ = fs::remove_file(folder.join("answers.iso"));
-        Ok(())
+        let detached = set_keys(&folder, &[("answer_disc", None)]);
+        if let Err(e) = fs::remove_file(folder.join("answers.iso"))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(StepError::new(format!("Cannot remove the answer disc: {e}")));
+        }
+        detached
     }
 
     fn install_system_from_answers(&mut self, express: bool, progress: Progress) -> Result<Ended, StepError> {
@@ -795,7 +850,20 @@ impl RealSteps<'_> {
                     // Its driver's version and its start-time task, as it reported them.
                     driver_update::note_install(&folder, &said);
                     if info.windows_express {
-                        return self.complete_express(info);
+                        let mut checked = info.clone();
+                        // Run keys can fire after FirstStart. Give Explorer one grace period.
+                        if let Some(mut tools) = self.control.windows_tools(&self.setup.id) {
+                            use crate::guest_channel::health::State;
+                            if tools.clipboard == State::Installed || tools.osmose == State::Installed {
+                                self.control.sleep_ms(3000);
+                                tools = self.control.windows_tools(&self.setup.id).unwrap_or(tools);
+                            }
+                            if !progress(Report::WindowsTools(tools)) {
+                                return Ok(Ended::Stopped);
+                            }
+                            checked.windows_tools = Some(tools);
+                        }
+                        return self.complete_express(&checked);
                     }
                     set_keys(&folder, &[("stick", None), ("installer_driver", None)])?;
                     let _ = fs::remove_file(folder.join("stick.img"));
@@ -815,6 +883,12 @@ impl RealSteps<'_> {
 
 impl Steps for RealSteps<'_> {
     fn run(&mut self, step: Step, info: &InstallInfo, progress: Progress) -> Result<Ended, StepError> {
+        if let Some(approved) = info.windows_sha256.as_deref()
+            && matches!(step, Step::Fetch | Step::InstallSystem)
+            && !self.verify_windows_iso(step, info, approved, progress)?
+        {
+            return Ok(Ended::Stopped);
+        }
         match step {
             Step::Fetch => self.fetch(info, progress),
             Step::MakeDisk => self.make_disk(),

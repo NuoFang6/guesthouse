@@ -8,11 +8,12 @@ use crate::install::machine::default_sizes;
 use crate::install::plan::Guest;
 use crate::install::state::{self, Source};
 use crate::store::{self, MACHINE_FILE};
+#[cfg(test)]
 use guesthouse_basics::json_file::write_json;
 use std::fs;
 use std::path::Path;
 
-const FILES_TO_WIPE: [&str; 8] = [
+const FILES_TO_WIPE: [&str; 13] = [
     "disk.img",
     "vars.fd",
     "stick.img",
@@ -20,6 +21,11 @@ const FILES_TO_WIPE: [&str; 8] = [
     "install.json",
     "driver-version.txt",
     "driver-request.json",
+    "driver-update.json",
+    "driver-update-last.json",
+    "start-task.txt",
+    "helper-version.txt",
+    "clipboard-parts.json",
     "screen-mode",
 ];
 
@@ -78,8 +84,7 @@ impl Agent {
             fs::metadata(&existing.disk).ok().map(|meta| (meta.len() / (1024 * 1024 * 1024)).max(32));
         let disk_gb = tools.sizes.disk_gb.or(existing_disk_gb).unwrap_or(default_sizes(guest, 4).2);
 
-        wipe_machine_state(folder)?;
-        reset_machine_json(folder, guest, cores, memory_mb)?;
+        reset_machine(folder, guest, cores, memory_mb)?;
 
         let source = file.map_or(Source::Download, |path| Source::File { path });
         let info = prepare_install_info(id, guest, source, disk_gb, custom_account, &tools);
@@ -113,9 +118,9 @@ fn wipe_machine_state(folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn reset_machine_json(folder: &Path, guest: Guest, cores: u32, memory_mb: u64) -> Result<(), String> {
+fn reset_machine(folder: &Path, guest: Guest, cores: u32, memory_mb: u64) -> Result<(), String> {
     let path = folder.join(MACHINE_FILE);
-    let text = fs::read_to_string(&path).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
+    let text = store::read_settings(&path).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
     let Some(object) = settings.as_object_mut() else {
@@ -134,7 +139,14 @@ fn reset_machine_json(folder: &Path, guest: Guest, cores: u32, memory_mb: u64) -
     object.insert("disk".into(), "disk.img".into());
     object.insert("firmware_code".into(), "code.fd".into());
     object.insert("firmware_vars".into(), "vars.fd".into());
-    write_json(&path, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
+    // Prepare the replacement before deleting a disk. Even a small edit can push
+    // a hand-written file over the limit when it is formatted for saving.
+    let staged = tempfile::tempdir_in(folder).map_err(|e| format!("Cannot prepare {MACHINE_FILE}: {e}"))?;
+    crate::create::write_settings(staged.path(), &settings)
+        .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))?;
+    wipe_machine_state(folder)?;
+    fs::rename(staged.path().join(MACHINE_FILE), path)
+        .map_err(|e| format!("Cannot replace {MACHINE_FILE}: {e}"))
 }
 
 #[cfg(test)]
@@ -162,8 +174,20 @@ mod tests {
         fs::create_dir_all(folder.join("snapshots")).unwrap();
         fs::write(folder.join("snapshots/1.img"), "snap").unwrap();
 
-        wipe_machine_state(&folder).unwrap();
-        reset_machine_json(&folder, Guest::Ubuntu, 2, 4096).unwrap();
+        let tools = [
+            "driver-update.json",
+            "driver-update-last.json",
+            "start-task.txt",
+            "helper-version.txt",
+            "clipboard-parts.json",
+        ];
+        for file in tools {
+            fs::write(folder.join(file), "old").unwrap();
+        }
+        reset_machine(&folder, Guest::Ubuntu, 2, 4096).unwrap();
+        for file in tools {
+            assert!(!folder.join(file).exists(), "{file}");
+        }
 
         assert!(!folder.join("disk.img").exists());
         assert!(!folder.join("snapshots").exists());
@@ -175,6 +199,20 @@ mod tests {
         assert!(updated.get("installer").is_none());
         assert!(updated.get("manual_linux").is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_reinstall_keeps_the_disk_when_the_new_settings_do_not_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("disk.img");
+        let file = dir.path().join(MACHINE_FILE);
+        fs::write(&disk, "original").unwrap();
+        let settings = serde_json::json!({"future": "x".repeat(store::MAX_SETTINGS_BYTES - 64)}).to_string();
+        fs::write(&file, &settings).unwrap();
+        let error = reset_machine(dir.path(), Guest::Ubuntu, 2, 4096).unwrap_err();
+        assert!(error.contains("Cannot write machine.json"));
+        assert_eq!(fs::read_to_string(file).unwrap(), settings);
+        assert_eq!(fs::read_to_string(disk).unwrap(), "original");
     }
 
     #[test]

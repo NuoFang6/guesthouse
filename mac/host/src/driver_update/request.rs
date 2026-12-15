@@ -213,6 +213,11 @@ pub enum Stage {
 pub fn settle(machine: &Path, guest: Guest, pending: &Pending, said: &str, running: bool) -> Stage {
     let heard = report::parse(said, guest.is_linux());
     keep_heard(machine, &heard);
+    if pending.parts.contains(&Part::ClipboardHelper)
+        && heard.parts.helper == Some(clipboard_parts::Said::RestartPorts)
+    {
+        return Stage::NeedsRestart;
+    }
     if pending.action == Action::Clipboard {
         if !clipboard_parts::all_final(pending, &heard.parts) {
             return Stage::Waiting;

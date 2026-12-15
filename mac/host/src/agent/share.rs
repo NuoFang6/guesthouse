@@ -30,7 +30,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -258,10 +258,11 @@ impl Agent {
         let folder = Path::new(&machine.folder);
         fs::create_dir_all(remote::state_folder(folder))
             .map_err(|e| format!("cannot make the sharing folder: {e}"))?;
-        let log = File::create(run_dir.join(remote::LOG_FILE))
+        let log = crate::agent_log::output(&run_dir.join(remote::LOG_FILE), false)
             .map_err(|e| format!("cannot write {}: {e}", remote::LOG_FILE))?;
         let input = open_input_pipe(&run_dir.join(remote::INPUT_FILE))?;
-        Command::new(rmhost)
+        crate::environment::Child::Tool
+            .command(rmhost)
             .args(remote::serve_args(launch, folder, &machine.name, port))
             .current_dir(run_dir)
             // Opened for reading and writing, so rmhost holds a writer itself and never sees
@@ -463,7 +464,5 @@ fn open_input_pipe(path: &Path) -> Result<File, String> {
 
 /// The last line rmhost printed that is a message of its own, which says why it ended.
 fn last_words(log: &Path) -> Option<String> {
-    let text = fs::read_to_string(log).ok()?;
-    let line = text.lines().rev().map(str::trim).find(|line| !line.is_empty())?;
-    Some(line.trim_start_matches("rmhost: ").chars().take(200).collect())
+    super::diagnostics::last(log, 0, None, "rmhost: ")
 }

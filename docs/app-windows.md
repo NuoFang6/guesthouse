@@ -9,10 +9,24 @@ The other way to look at a machine is Show Screen, which is the whole Windows de
 Use a Windows 11 ARM64 machine with Kosmodrom, virtio-win serial (vioser) and a signed-in Windows user. The Mac app, agent and screen viewer must all support Osmose.
 
 1. Select the Windows machine, open **Osmose** and turn on **Enable Osmose**. Start the machine, or restart it if already running. The switch is off by default and adds a private port only at the next boot.
-2. On first use, choose **Copy Osmose Helper to Windows Desktop** if the build includes the helper. Otherwise drag `GuesthouseOsmose.exe` onto **Show Screen**. In Windows, open the file as your ordinary user. For future sign-ins, put a shortcut to it in the folder opened by **Win+R** and `shell:startup`. Keep just one copy running. If you already have a startup shortcut to an older helper, update its target.
+2. Sign in to Windows. Windows Express and driver or clipboard support updates install the bundled helper in Program Files. The Guesthouse Osmose task starts it once in each session with ordinary user rights. For older guests, **Copy Osmose Helper to Windows Desktop** is still available. Open the copy as your ordinary Windows user.
 3. Return to **Osmose** and choose **Open**. Notepad, Calculator and File Explorer are always offered. The page also reads Start menu shortcuts from the signed-in session. **Show All** includes help and uninstall shortcuts. A program must be installed in Windows. Open can start a stopped VM, which requires the helper to start at sign-in.
 4. Use the Mac title bar to move, minimize, resize or close a window. Closing asks the Windows program, so it can still ask to save. The viewer has one Dock tile per machine. Its menu lists windows and programs selected with **In Dock Menu**. The tile follows the active program’s icon when available.
-5. Choose **Show Screen** in Guesthouse or the viewer’s Dock menu to leave the apps running on the Windows desktop. Switching off Osmose also returns to the desktop. To remove the helper, remove its Startup shortcut and exit the process in Windows.
+5. Choose **Show Screen** in Guesthouse or the viewer’s Dock menu to leave the apps running on the Windows desktop. Switching off Osmose also returns to the desktop. To remove managed helpers see [removing Mac guest tools](mac-host.md). On upgrade, the limited logon task moves plain Startup shortcuts to the Desktop copies of `GuesthouseOsmose.exe` and `GuesthouseAppWindows.exe` into `%LOCALAPPDATA%\Guesthouse\Previous Startup`. It preserves those copies. Custom launch commands and shortcuts to other locations remain yours to manage.
+
+### Add a Windows program to Mac Applications
+
+Open the program once in Osmose to get its Windows icon. In Guesthouse, click **Add to Mac** beside that program. Find the shortcut under `~/Applications/Guesthouse/` in the folder for this machine. Drag it to the Dock to keep it there. Spotlight can take time to index a new shortcut. If the Windows icon was unavailable, remove and add the shortcut again after opening the program.
+
+Opening the shortcut asks Guesthouse to start the machine if needed and open that program in Osmose. Sign in to Windows if prompted. The shortcut exits after the handoff. Running windows still share one viewer per machine. A Guesthouse badge marks the shortcut and the viewer’s Dock icon. A thin blue line marks Windows menus and other borderless popups.
+
+**Remove from Mac** removes the shortcut and leaves the Windows program installed. Turning off Osmose or moving the machine to the Trash in Guesthouse removes its shortcuts. You can add up to 128 per machine. Shortcuts belong to this Mac and library. Create new ones after moving to another Mac.
+
+### When Osmose is waiting
+
+If Windows has not answered after five seconds, choose **Show Screen**, sign in and open `GuesthouseOsmose.exe`. Choosing **Show Screen** cancels a program start that is still waiting for the helper. Osmose waits up to 75 seconds for sign-in. After a timeout or a helper restart, check the desktop before opening the program again. Guesthouse never retries the launch automatically.
+
+During a session, five seconds without a reply pauses input to the app windows. If the helper answers, input resumes. After twelve seconds without a reply, the viewer returns to the desktop. Pausing the machine suspends this timer. Resume it in Guesthouse or choose **Show Screen** and then **Continue**.
 
 ### If Notepad accepts typing but stays black
 
@@ -24,15 +38,19 @@ Use the full Windows package, including its **Guesthouse Display Resize** sign-i
 
 ### Building for the Mac
 
-Build the guest program on Windows with `cargo build --locked --release -p guesthouse-guest --target aarch64-pc-windows-msvc`. Set `GUESTHOUSE_WINDOWS_APP_HELPER` to the absolute path of that `guesthouse-guest.exe` when running `mac/build.sh`. The app bundles the copy as `GuesthouseOsmose.exe`. The filename selects the session helper when double-clicked. The Mac nightly workflow currently omits this helper. For a build without it, rename the Windows binary to `GuesthouseOsmose.exe` and copy it to the guest. A separate copy can also run as `guesthouse-guest.exe viewer app-windows-serial`.
+Build the guest program on Windows with `cargo build --locked --release -p guesthouse-guest --target aarch64-pc-windows-msvc`. Set `GUESTHOUSE_WINDOWS_APP_HELPER` to the absolute path of that `guesthouse-guest.exe` when running `mac/build.sh`. The app bundles the copy as `GuesthouseOsmose.exe`. The filename selects the session helper when double-clicked. The Mac nightly builds it from the same commit as the app. For a build without it, rename the Windows binary to `GuesthouseOsmose.exe` and copy it to the guest. A separate copy can also run as `guesthouse-guest.exe viewer app-windows-serial`.
 
 The viewer consumes one rmframes subscription and uses one Metal command buffer for all crops of an incoming frame. Input uses the existing QMP connection. The app talks to the viewer through `apps.ctl` in the private run folder. The guest helper opens `com.ruxn.guesthouse.apps` there through QEMU’s `apps.sock`. A catalog request does not start the DWM overlay. The driving connection starts it and uses the same window messages as Linux. Ending that connection releases the parked windows. No guest network is required.
 
 ### Mac limits
 
+The viewer accepts up to 32 windows including menus and dialogs, with a combined visible area of 16,777,216 guest pixels and a maximum monitor dimension of 8192 pixels. If a layout exceeds these limits, use **Show Screen** to close unused windows before trying again. The Start menu list holds up to 2048 entries and the Dock menu up to 64 pinned shortcuts per machine.
+
 The windows share one guest monitor and a single keyboard focus. Click a window or select its title in the Dock menu to give it the keyboard. During the switch, Osmose holds the first keystrokes until Windows confirms focus. If the window loses focus or Windows does not respond within a second, Osmose discards those keystrokes.
 
-Very large or numerous windows can run out of space. The viewer keeps the current Windows resolution and DPI. If a second window is covered on arrival or you select a covered window from the Dock, Osmose asks resizable windows to fit side by side. A dialog can temporarily prevent an app from resizing. Dismiss the dialog before resizing that window. For more room, set a larger resolution in Show Screen first. Osmose uses SDR. The Windows title bar remains visible inside the Mac frame. Secure and locked desktops temporarily use the whole screen. Separate Dock processes for each Windows program are not provided.
+Very large or numerous windows can run out of space. The viewer keeps the current Windows resolution and DPI. If windows overlap when a program opens, Osmose asks resizable windows to fit side by side. It preserves their heights and leaves small windows and dialogs alone. The Dock menu includes programs that have yet to fit. Select a covered window there to bring it forward and try fitting the row again. Windows may enforce a larger minimum size. For more room, set a larger resolution in Show Screen first.
+
+Osmose uses SDR. The Windows title bar remains visible inside the Mac frame. Secure and locked desktops temporarily use the whole screen. Separate Dock processes for each Windows program are not provided.
 
 ## Linux prerequisites
 

@@ -7,7 +7,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Past this the log starts again, the last one kept beside it as `agent.old.log`.
@@ -18,17 +18,39 @@ pub fn path(support: &Path) -> PathBuf {
     support.join("Run").join("agent.log")
 }
 
+/// Start a fresh log, or keep the earlier output when replacing a helper.
+pub(crate) fn output(path: &Path, append: bool) -> std::io::Result<fs::File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(std::io::Error::other("expected a regular log file with one name"));
+    }
+    // Older runs used the default mode. Check the opened file before truncating it.
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    if !append {
+        file.set_len(0)?;
+    }
+    Ok(file)
+}
+
 /// Opens the log for appending, moving a full one aside first, and writes a line that says when the
 /// agent started and which build it is.
 pub fn open(support: &Path, build: &str) -> std::io::Result<fs::File> {
     let log = path(support);
     if let Some(folder) = log.parent() {
-        fs::create_dir_all(folder)?;
+        // The agent's log is the first thing in `Run` when launchd starts the agent.
+        crate::store::make_private_folder(folder)?;
     }
     if fs::metadata(&log).is_ok_and(|meta| meta.len() > MOST_BYTES) {
         let _ = fs::rename(&log, log.with_file_name("agent.old.log"));
     }
-    let mut file = OpenOptions::new().create(true).append(true).mode(0o600).open(&log)?;
+    let mut file = output(&log, true)?;
     let now = guesthouse_report_core::clock::now();
     writeln!(file, "guesthouse-agent: started {}, build {build}", guesthouse_report_core::clock::utc(now))?;
     Ok(file)
@@ -53,6 +75,45 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("gh-agent-log-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         folder
+    }
+
+    #[test]
+    fn the_agent_s_log_makes_its_folder_private_when_it_is_the_first_thing_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        open(dir.path(), "test").unwrap();
+        let run = dir.path().join("Run");
+        assert_eq!(fs::metadata(&run).unwrap().mode() & 0o777, 0o700);
+        // One an older build made with the default mode is closed too.
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+        open(dir.path(), "test").unwrap();
+        assert_eq!(fs::metadata(&run).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn new_and_reopened_logs_are_private_and_restarts_keep_the_earlier_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("helper.log");
+        writeln!(output(&log, false).unwrap(), "first").unwrap();
+        assert_eq!(fs::metadata(&log).unwrap().mode() & 0o777, 0o600);
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+        writeln!(output(&log, true).unwrap(), "second").unwrap();
+        assert_eq!(fs::metadata(&log).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "first\nsecond\n");
+        assert_eq!(output(&log, false).unwrap().metadata().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn log_output_requires_a_regular_file_with_one_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("agent.log");
+        let other = dir.path().join("other");
+        fs::write(&other, "keep").unwrap();
+        std::os::unix::fs::symlink(&other, &log).unwrap();
+        assert!(output(&log, true).is_err());
+        fs::remove_file(&log).unwrap();
+        fs::hard_link(&other, &log).unwrap();
+        assert!(output(&log, false).is_err());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
     }
 
     #[test]

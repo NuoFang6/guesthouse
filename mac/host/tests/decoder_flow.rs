@@ -227,6 +227,9 @@ fn a_decoder_that_outlives_its_qemu_is_ended_and_not_followed() {
     // QEMU goes from outside, as a crash would; the decoder would wait for it for ever.
     assert!(process::terminate(&qemu));
     wait_for("the decoder to be ended", || gone(&decoder));
+    // watch_child publishes the final state after stop_helper removes both
+    // files. The process can already be gone while end_named is returning.
+    wait_state(&agent, "decq", "failed");
     assert!(!run.join("vdec.pid").exists() && !run.join("vdec.sock").exists());
     thread::sleep(Duration::from_millis(300));
     assert_eq!(starts(&run).len(), 1, "a decoder was started for a machine that is gone");
@@ -264,14 +267,15 @@ fn a_new_agent_finds_the_decoder_again_and_follows_it_as_its_own() {
     let found = decoder(&run, None);
 
     let agent = support.agent();
-    assert_eq!(state_of(&agent, "decfound").state, "running");
+    // The stand-in is sleep and has no QMP monitor. Its live pid still owns the decoder.
+    assert_eq!(state_of(&agent, "decfound").display_state(), "unresponsive");
     // The decoder the agent did not start ends: another takes its place.
     first.kill().unwrap();
     first.wait().unwrap();
     let second = decoder(&run, Some(&found));
     assert_eq!(started(&run, 2).len(), 2);
     log_with(&run, &format!("another takes its place, pid {}", second.pid));
-    assert_eq!(state_of(&agent, "decfound").state, "running");
+    assert_eq!(state_of(&agent, "decfound").display_state(), "unresponsive");
 
     // Simulate QEMU removing its own pid file on a clean exit.
     fs::remove_file(run.join("qemu.pid")).unwrap();

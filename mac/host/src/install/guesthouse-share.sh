@@ -42,4 +42,4 @@ modprobe 9pnet_virtio 2>/dev/null || true
 modprobe 9p 2>/dev/null || true
 mkdir -p "$mnt" || exit 1
 mountpoint -q "$mnt" && exit 0
-exec mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=loose "$tag" "$mnt"
+exec mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=loose,nosuid,nodev "$tag" "$mnt"

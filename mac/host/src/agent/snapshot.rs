@@ -61,6 +61,7 @@ impl Agent {
             Status::Stopped | Status::Failed { .. } => {
                 snapshots::take(machines, id, name, now).map(|id| Taken { id, running: None })
             }
+            Status::Unresponsive => Err("the machine is not responding".into()),
             Status::Starting => Err("the machine is still starting; take the snapshot once it runs".into()),
             Status::ShuttingDown { .. } => Err("the machine is shutting down".into()),
             Status::Running | Status::Paused => {

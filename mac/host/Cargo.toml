@@ -36,6 +36,7 @@ guesthouse-state-core.workspace = true
 # The clipboard's rules every host shares: what may pass, the wire lines and the echo state.
 guesthouse-clipboard-core.workspace = true
 guesthouse-basics.workspace = true
+guesthouse-helper-mac.workspace = true
 # WebDAV shared folder server and constants, shared with the Linux host.
 guesthouse-share-core.workspace = true
 # Portable `.guesthouse` machine export/import format.
@@ -50,6 +51,8 @@ guesthouse-guest-names-core.workspace = true
 guesthouse-snapshot-core.workspace = true
 # Whether a newer Guesthouse is out, for every host.
 guesthouse-update-check.workspace = true
+# The distributions' pinned OpenPGP keys, which sign the checksum lists of the ARM64 images too.
+guesthouse-catalog-core.workspace = true
 # Shared MCP wire/encoding/input contract for `guesthouse-vm mcp-screen`.
 guesthouse-mcp-core.workspace = true
 

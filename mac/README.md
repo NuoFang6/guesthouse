@@ -34,10 +34,14 @@ If the kernel does not match the bundled module, the guest can keep using `simpl
 
 - Making a machine from a disk image, installing Windows 11 for ARM from an ISO you give it, or installing Linux as described above.
 - Starting, shutting down and turning off a machine, with the machine's screen in a window, the keyboard and the mouse.
-- Copied text shared between the Mac and a Linux or Windows machine while its window is open: what you copy on the Mac can be pasted in the machine once you are at its window, and what is copied there on the Mac. Text up to 1 MiB, with a switch for each machine under Sharing, off until you turn it on (`clipboard` in its machine.json). The guest's end is a helper in the Linux driver package's desktop (`guest/drivers/linux-pvg/package/desktop/clipboard`), which needs `wl-clipboard`. The way back to the Mac needs a desktop with Wayland's data-control protocol, which Plasma has; it has been tried with Fedora and Plasma only. A Windows machine's end is `guest/drivers/windows-pvg/clipboard/`, which its install compiles in the guest and starts at every sign-in; it needs virtio-win's serial driver (`vioser`), which the install takes from virtio-win's pinned ISO and puts in at the first logon. The helper runs with the person's ordinary rights, and vioser's ports let only SYSTEM and administrators open them, so the helper's install also gives vioser's port class read and write for the people signed in at the machine (and no one else) and restarts the serial device; a helper that is in but whose port is still shut to them is reported as not in (`0xportclosed`). On Windows 11 ARM the helper started automatically at sign-in for both an administrator with UAC enabled and a local standard user. The standard user copied files in both directions with two tabs open in the same Explorer window.
-- With the Windows v2 helper the same switch shares screenshots (PNG, TIFF on the Mac and bitmap on Windows), RTF with plain text, and file copies. Install Clipboard Support or a driver update offers the new helper on older Windows installations. Sign out and back in if prompted. Copy files in Finder, focus the viewer and confirm before pasting in Explorer. Files copied in Explorer become temporary file URLs on the Mac. Paste before closing the viewer or turning sharing off.
-- For a copy into Windows, bring a local Explorer folder to the foreground and drag Finder items onto the viewer. The helper copies to the selected tab. Keep the same tab and folder open until the copy finishes. If the helper cannot identify the tab or detects a tab change, it cancels the drop. When another application is in front, the destination is the Windows Desktop. It adds a number on conflicts. To copy out, use an unlocked pointer and hold an Explorer drag on the Mac target at the middle of the right edge until the Mac drag takes over, then release over Finder. Escape cancels a pending transfer. A completed copy stays in place. The older explicit drop to the guest Desktop remains available without the new clipboard channel and flattens folders.
-- Each binary item is limited to 64 MiB including the file tree, with up to 100 entries and 32 levels. Links are rejected. Images are limited to 32 million pixels, RTF to 4 MiB plus the text. A copied tree carries names, directories and file contents only. The session helper and Mac verify SHA-256 before publishing. See [the Windows transfer notes](../guest/drivers/windows-pvg/clipboard/README.md).
+- In Advanced → Startup & Sleep, turn on **Pause When This Mac Sleeps** for a Windows or Linux machine. The agent checks this setting each time the Mac goes to sleep. It tries to pause a running machine within three seconds and resumes it on wake. A machine you paused yourself stays paused. Installations are skipped. The machine stays in memory and needs the agent running. The setting is off by default. Use `guesthouse-vm set MACHINE pause-on-sleep on` or `off` and check with `guesthouse-vm show MACHINE`.
+- Turn on **Clipboard** under **Sharing** for each machine you want to share with. It starts off. Once enabled, the default **Mac → Guest** mode is **Automatic**, including on existing machines without a mode setting. While one of this machine's windows has focus, the viewer advertises the available formats to a compatible helper. Any guest program can request the contents before you paste. The Linux text helper requests them immediately. **On Command** requires **Send Mac Clipboard to Guest** from the viewer menu (Control-Command-V). That command also works with older helpers in Automatic mode. **Off** stops sending to the guest. The viewer skips items marked concealed, transient or automatically generated. It never automatically forwards a copy marked as coming from a guest.
+- **Guest → Mac** lets guest copies replace your Mac clipboard only while this machine has focus. A background copy can arrive when you return to its window. **Plain Text Only** limits both directions to text up to 1 MiB. File copies and drags have separate switches for each direction. Turning off a direction or using plain text disables both for that direction. Changes apply while the machine runs.
+- Check settings with `guesthouse-vm show MACHINE`. Use `guesthouse-vm set MACHINE clipboard-to-guest automatic`, `command` or `off`. The other keys take `on` or `off` and are `clipboard`, `clipboard-to-mac`, `clipboard-plain-text`, `clipboard-files-to-guest`, `clipboard-files-to-mac`, `clipboard-drag-to-guest` and `clipboard-drag-to-mac`. In `machine.json` replace hyphens with underscores and use JSON booleans for switches.
+- The guest's end is a helper in the Linux driver package's desktop (`guest/drivers/linux-pvg/package/desktop/clipboard`), which needs `wl-clipboard`. The way back to the Mac needs a desktop with Wayland's data-control protocol, which Plasma has; it has been tried with Fedora and Plasma only. A Windows machine's end is `guest/drivers/windows-pvg/clipboard/`, which its install compiles in the guest and starts at every sign-in; it needs virtio-win's serial driver (`vioser`), which the install takes from virtio-win's pinned ISO and puts in at the first logon. The helper runs with the person's ordinary rights, and vioser's ports let only SYSTEM and administrators open them, so the install grants interactive users read and write access to the clipboard port alone. The SYSTEM agent renews individual grants at boot and after a serial device restart. A helper that is in but whose port is still shut to them is reported as not in (`0xportclosed`). On Windows 11 ARM the helper started automatically at sign-in for both an administrator with UAC enabled and a local standard user. The standard user copied files in both directions with two tabs open in the same Explorer window.
+- With the Windows v2 helper the same switch shares screenshots (PNG, TIFF on the Mac and bitmap on Windows), RTF with plain text, and file copies. Install Clipboard Support or a driver update offers the new helper on older Windows installations. Sign out and back in if prompted. Finder copies always require confirmation on the Mac before the helper receives the files, including when Explorer requests them during a paste. Files copied in Explorer become temporary file URLs on the Mac. Paste before closing the viewer or turning sharing off.
+- For a copy into Windows, bring a local Explorer folder to the foreground and drag Finder items onto the viewer. The helper copies to the selected tab. Keep the same tab and folder open until the copy finishes. If the helper cannot identify the tab or detects a tab change, it cancels the drop. When another application is in front, the destination is the Windows Desktop. It adds a number on conflicts. To copy out, use an unlocked pointer and move an Explorer drag through the Mac target and past the right edge of the viewer window. Keep holding until the Mac drag takes over, then release over Finder. The viewer shows progress for outgoing binary transfers of at least 1 MiB. Escape or leaving the viewer cancels a pending clipboard send. An item already delivered can stay in place. If the helper restarts, send the item again. The older guest agent can still receive a drop on the guest Desktop without the new clipboard channel. This also requires sharing and Drag to Guest, and it flattens folders.
+- Each binary item is limited to 64 MiB including the file tree, with up to 100 entries and 32 levels. Links are rejected. Images are limited to 32 million pixels, RTF to 4 MiB plus the text. A copied tree carries names, directories and file contents only. On the Mac, the viewer stages incoming items privately and adds the macOS quarantine attribute. It skips transfers with .app components or bidirectional formatting controls in names, and those whose top-level items have a name with a leading dot. The session helper and Mac verify SHA-256 before publishing. What the guest sends is rewritten before a Mac program sees it: an image is decoded in the viewer by a decoder in Rust and passed on as a new PNG of its pixels alone, and RTF is reduced to text, formatting and links to web or mail addresses (no pictures, objects, fields or other links); when that fails the plain text is pasted. `"clipboard_plain_text": true` in a machine's machine.json limits its clipboard to plain text in both directions. See [the Windows transfer notes](../guest/drivers/windows-pvg/clipboard/README.md).
 - Linux and Windows machines have Intel HD Audio with a line out. It plays through the Mac when QEMU has CoreAudio support and `sound` in the machine's `machine.json` is on (the default). Otherwise the card is still present and silent.
 - With the machine off, use `guesthouse-vm set MACHINE disk-flush full`, `fsync` or `none`. Check the saved choice with `guesthouse-vm show MACHINE`. The `disk_flush` setting in `machine.json` applies to the main image, writable extra disks and the USB stick. The default `fsync` keeps the existing macOS sync behaviour, which can leave data in the drive's write cache. `full` also asks the drive to empty that cache, which can slow frequent writes. It requires QEMU patch 0022 and a filesystem that supports `F_FULLFSYNC`. A failed full flush reports an I/O error. **Only use `none` for disposable data.** It ignores guest flushes and a crash can corrupt the disk.
 - The screen viewer can share the Mac's default microphone or camera with a running Linux or Windows machine. Each input starts off. Use its button in the screen window's top controls and grant Guesthouse Microphone or Camera access when macOS asks. These controls are per viewer and are not saved in `machine.json`. QEMU needs its Guesthouse USB microphone and camera patches (0016 and 0017). It plugs in a USB Audio Class microphone or a USB Video Class camera until you turn the input off or close the viewer. The Rust viewer's media path has fixture coverage and the USB devices were exercised in Fedora. End-to-end capture on Windows with the Rust viewer has not been verified.
@@ -106,6 +110,30 @@ The core's tests run without a guest:
 cargo test -p guesthouse-host-mac
 ```
 
+## Sharing folders with Windows
+
+With the machine shut down, go to **Sharing**. Choose a folder or turn on
+**Mac Folders** to put Desktop, Documents and Downloads on one drive.
+Each starts read-only. Choose Off to keep a folder private or Read & Write
+to allow changes and deletion. Windows libraries stay where they are.
+Shut down Windows to change or remove these permissions.
+
+The agent opens the selected folders when the machine starts. If macOS asks,
+allow access for each folder you want to share. To change a denial, use
+**System Settings → Privacy & Security → Files and Folders** or deselect
+that folder in Guesthouse.
+
+The drive needs NAT networking and Windows WebClient. With GuesthouseStart
+installed, the mapping task tries **Preferred Drive** first, then a free
+letter. The app shows the letter reported by Windows. Older installations
+can still use the displayed WebDAV address. Mac Folders also requires the
+bundled QEMU and share server with Unix socket support.
+
+On both Windows and Linux, **Quarantine Guest Files** marks files the guest
+writes. macOS may ask before opening programs or scripts from that drive,
+including local builds. The option starts off. Use matching QEMU and helper
+builds, and a Mac volume that supports extended attributes.
+
 ## Experimental VirtIO-FS for Linux
 
 Use a trusted Linux guest and a dedicated folder owned by your Mac account. The
@@ -164,17 +192,18 @@ the effective settings with `guesthouse-vm show NAME`.
 
 ### Git and editors
 
-Ordinary shares expose files to all guest users. New Mac files are private
-(0600) and directories use 0700. Project Files presents the Mac owner's
-permissions to the first Linux user (UID and GID 1000). It does not change
+Ordinary VirtIO-FS shares expose files to all guest users. New Mac files are private
+(0600) and directories use 0700. For existing files, Project Files presents the Mac owner's
+permissions to the first Linux user (UID and GID 1000) until Linux chooses a mode. It does not change
 ownership on the Mac or isolate the files from guest administrators. Use
 `id -u` in Linux to check which account owns the project in the guest.
 
 With both Project Files and writes enabled, Git can create read-only objects
 and track the executable bit. Editors can save via hidden files and atomic
-rename. Linux can set access and modification times and change owner permissions
-below the share root. Creating entries and changing permissions only keeps
-owner bits, so `chmod 755` produces 0700 on the Mac. Files must remain readable
+rename. Linux can set access and modification times below the share root.
+The guest's owner bits live in the `com.ruxn.guesthouse.project-mode` extended
+attribute. For example, `chmod 755` shows 0700 in Linux and leaves Mac permissions
+alone. Files must remain readable
 by the owner and directories must remain readable and searchable. Special
 bits, changing ownership, links, extended attributes and shared writable
 memory mappings are unsupported.

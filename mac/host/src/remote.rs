@@ -11,9 +11,9 @@
 use crate::launch::Launch;
 use crate::protocol::{CloseReason, DeviceInfo, Pending};
 use crate::store::{self, MACHINE_FILE};
-use guesthouse_basics::json_file::write_json;
 use guesthouse_remote_view_core::ctl;
 use guesthouse_remote_view_core::events::PairingEvent;
+#[cfg(test)]
 use std::fs;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
@@ -64,14 +64,15 @@ pub fn set_enabled(machines: &Path, id: &str, on: bool) -> Result<Option<u16>, S
         }
     };
     let path = Path::new(&machine.folder).join(MACHINE_FILE);
-    let text = fs::read_to_string(&path).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
+    let text = store::read_settings(&path).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
     settings["allow_remote_view"] = on.into();
     if let Some(port) = port {
         settings["remote_port"] = port.into();
     }
-    write_json(&path, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))?;
+    crate::create::write_settings(Path::new(&machine.folder), &settings)
+        .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))?;
     Ok(port)
 }
 

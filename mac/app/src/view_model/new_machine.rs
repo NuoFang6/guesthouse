@@ -33,26 +33,26 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
         let linux = (kind == MacNewKind::Linux).then_some(st.linux);
         let needs_disc =
             matches!(kind, MacNewKind::Windows | MacNewKind::Linux | MacNewKind::LinuxIso | MacNewKind::Disk);
-        let subtitle = if st.source_path.is_empty() {
-            match kind {
-                MacNewKind::Windows => {
-                    "Download from Microsoft, pick a language, then choose the saved ARM64 ISO.".into()
-                }
+        let (subtitle, windows_iso) = if windows {
+            let (line, vm) = st.windows_source();
+            (line, Some(vm))
+        } else if st.source_path.is_empty() {
+            (match kind {
+                MacNewKind::Windows => unreachable!(),
                 MacNewKind::Linux => download_line(st.linux.guest),
                 MacNewKind::LinuxIso => "Choose a bootable ARM64 UEFI Linux ISO".into(),
                 MacNewKind::Disk => "Choose an existing raw/qcow2 disk image".into(),
                 MacNewKind::Import => "Choose a .guesthouse machine bundle".into(),
-            }
+            }, None)
         } else {
-            match &st.windows_disc {
-                WindowsDisc::Checking => "Checking Windows edition, architecture and build…".into(),
-                WindowsDisc::Ready(disc) => format!("ARM64 · Build {} · {}", disc.build, st.source_path),
-                _ => st.source_path.clone(),
-            }
+            (st.source_path.clone(), None)
         };
         DetailsVm {
+            windows_iso,
             verdict_title: kind.title().into(),
-            verdict_text: if kind == MacNewKind::LinuxIso {
+            verdict_text: if windows {
+                "Express prepares the new disk and installs Windows 11 Pro, Kosmodrom, Guesthouse Tools and the clipboard helper. You accept the licence and set up your account in Windows. Sign in again after the restart.".into()
+            } else if kind == MacNewKind::LinuxIso {
                 "After installation, shut down and eject the ISO in Storage. Start again to boot from disk."
                     .into()
             } else {
@@ -63,7 +63,7 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             disc: needs_disc.then_some(SourceRowVm {
                 subtitle,
                 can_download: matches!(kind, MacNewKind::Windows | MacNewKind::Linux),
-                can_choose: !st.creating && !matches!(st.windows_disc, WindowsDisc::Checking),
+                can_choose: !st.creating && !st.windows_disc.busy(),
             }),
             image: None,
             play: None,
@@ -111,16 +111,19 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             show_all_settings: false,
             cards: None,
             driver: None,
-            account: linux.map(|_| AccountVm {
-                note: "The password is saved in macOS Keychain.".into(),
-                user: st.user.clone(),
-                password: Secret(st.password.clone()),
-                revealed: st.show_password,
-                user_problem: None,
-                password_problem: None,
+            account: linux.map(|_| {
+                let (user_problem, password_problem) = st.linux_account_problems();
+                AccountVm {
+                    note: "The password is saved in macOS Keychain.".into(),
+                    user: st.user.clone(),
+                    password: Secret(st.password.clone()),
+                    revealed: st.show_password,
+                    user_problem,
+                    password_problem,
+                }
             }),
             access: matches!(kind, MacNewKind::Windows).then(|| AccessVm {
-                note: "Configure guest remote access during Windows setup.".into(),
+                note: "Enabling a service also requests an inbound Windows Firewall rule.".into(),
                 remote_desktop: st.remote_desktop,
                 remote_desktop_note: "Enable RDP on port 3389".into(),
                 ssh: st.ssh,
@@ -134,9 +137,15 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
         }
     });
 
+    let size_problem = st.linux_size_problem((host_cores, host_mem_mb));
     let can_create = st.kind.is_some_and(|k| {
         (k != MacNewKind::Windows || st.windows_ready((host_cores, host_mem_mb)))
+            && size_problem.is_none()
             && !st.name.trim().is_empty()
+            && details
+                .as_ref()
+                .and_then(|d| d.account.as_ref())
+                .is_none_or(|a| a.user_problem.is_none() && a.password_problem.is_none())
             && !st.creating
             && (!matches!(k, MacNewKind::Disk | MacNewKind::LinuxIso) || !st.source_path.is_empty())
     });
@@ -144,11 +153,17 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
     area.dialog = Some(NewMachineDialogVm {
         kinds: st.kind.is_none().then_some(kinds),
         details,
-        note: (st.kind == Some(MacNewKind::Windows)).then(|| match &st.windows_disc {
-            WindowsDisc::Invalid(why) => why.clone(),
-            _ if max_ram < 4 => "Windows needs 4 GiB RAM plus 2 GiB for macOS.".into(),
-            _ => "Review the licence and sign in yourself on the Windows screen. Kosmodrom uses test signing. This VM lacks TPM and Secure Boot, so Microsoft support and updates are not guaranteed.".into(),
-        }),
+        note: if st.kind == Some(MacNewKind::Windows) {
+            Some(match &st.windows_disc {
+                WindowsDisc::Invalid(why) => why.clone(),
+                _ if max_ram < 4 => "Windows needs 4 GiB RAM plus 2 GiB for macOS.".into(),
+                _ => "Guesthouse checks the ISO’s SHA-256. Kosmodrom uses test signing. \
+                      Without TPM and Secure Boot, Microsoft support and updates are not guaranteed."
+                    .into(),
+            })
+        } else {
+            size_problem
+        },
         can_create,
         creating: st.creating,
     });

@@ -1,0 +1,31 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA256
+
+# Fedora-Cloud-Base-AmazonEC2-45-1.4.aarch64.raw.xz: 567490936 bytes
+SHA256 (Fedora-Cloud-Base-AmazonEC2-45-1.4.aarch64.raw.xz) = 37876d647caa2a1bb28e592a6ec576e021433fc70acc21f8e18454e4f3c88187
+# Fedora-Cloud-Base-Azure-45-1.4.aarch64.vhdfixed.xz: 598521216 bytes
+SHA256 (Fedora-Cloud-Base-Azure-45-1.4.aarch64.vhdfixed.xz) = db94728b1c4fc770e3cf2303dbbc2e00f5e9ba4d2adde44d7942dc0a5cea20fe
+# Fedora-Cloud-Base-GCE-45-1.4.aarch64.tar.gz: 583456984 bytes
+SHA256 (Fedora-Cloud-Base-GCE-45-1.4.aarch64.tar.gz) = 24fa97c7d23b7b160f4b1b1cc26aab588de5d924aee416ec48b93b8b2d092623
+# Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2: 596705280 bytes
+SHA256 (Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2) = 1632acc8bc14d45b6c9596a0acc71b070d3748d1abdcf1a519be5c983bb0286c
+# Fedora-Cloud-Base-UEFI-UKI-45-1.4.aarch64.qcow2: 623050752 bytes
+SHA256 (Fedora-Cloud-Base-UEFI-UKI-45-1.4.aarch64.qcow2) = f51f556104434e66df591d647d3e54254cc722378c5ac31c4b1c37b15075e4f1
+# Fedora-Cloud-Base-Vagrant-libvirt-45-1.4.aarch64.vagrant.libvirt.box: 787600356 bytes
+SHA256 (Fedora-Cloud-Base-Vagrant-libvirt-45-1.4.aarch64.vagrant.libvirt.box) = afedd0b6ed8579457deb2808942590c716d05c3780c12141a0b001887213d9ae
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCAAdFiEET1CmEUzVxpdqfxF5ZVpLAvV3hh4FAmrllHUACgkQZVpLAvV3
+hh6PkA//RQK9oGz6NhJ4watVk2p60rYbFJCTDyFXgexulhl9Lf+a90xWhKEkB4wL
+M4MsYNiN3JE2bCpwORkSPs8KxMI6zX92VkgUVGI3aNp7R4SXyJu/3CBKk12cTNTI
+50WjCe5z8WzLJn2cb/9z5Co+xhr1iwk71B9Pg96Vh9D7LIkZEpr91Squ5/H0NgjE
+5sss2RpEBYbpz39Uc3lVK0T/WP4iiXIxO7GHM6/ZSgDVAFekI1gk4Ir/ELnPwUy4
+8BmijgSiNMUEBWg2ZHMyvgywtr5MHPbK+dfUekioQqL7ZRN5ZjORfmnl6722JSdb
+wbcnoEwkISScZmYWsX5W4FHOFwaFVQLkB3pBt7X2W/hYSXuKtqXv8Bjb4XUoiVve
+Q00TqHz5S1/ydsQ5CkqFTDqapPj6hXO8RXhwDItQ0mr8aJCMX7nZNu0amGU+aI8j
+Qtl04DioddFVvbtOnmc0vagZKWQ9OnYvLUAy+jBVPrVnrns0SDuNUFDYxv4GhW0M
+Mw0BnU23ZkzRPvxqosqhjSQ27TJtcQ5wn5R/V4LIQ51GEuI5lpNXwofwamxmoM52
+pcEwMWrIj3ViitkBb3jH3cRe08ySjQwQDrdNM9LUWcPHLd18PfYIFBIfTUN+SE7x
+gcw7NVCGJglhC9innpQZU4A+PDriHs4sD5UXEwmRRIw1l6RcwRc=
+=/m45
+-----END PGP SIGNATURE-----

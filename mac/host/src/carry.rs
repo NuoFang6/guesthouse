@@ -18,6 +18,9 @@ pub const EXTENSION: &str = "guesthouse";
 const DROP_KEYS: &[&str] = &[
     "disk_folder",
     "shared_folder",
+    "mac_folders",
+    "share_drive",
+    "share_quarantine",
     "shared_folder_read_only",
     "shared_folder_virtiofs",
     "shared_folder_virtiofs_write",
@@ -25,15 +28,37 @@ const DROP_KEYS: &[&str] = &[
     "allow_remote_view",
     "remote_port",
     "start_with_pc",
+    "on_close",
     "installer",
     "installer_kernel",
     "installer_initrd",
     "installer_command_line",
     "answer_disc",
     "stick",
+    // A disc is a file of the Mac it was chosen on, and is not carried.
+    "disc",
+    // A machine the app starts gets its own screen name and input socket.
+    "frames",
+    "qmp",
+    // The person's own choices on this Mac. An archive from someone else must not make them.
+    "clipboard",
+    "allow_mcp",
     // A key older versions wrote; its file is not carried.
     "option_rom",
 ];
+
+/// Whether `name` is a file an export writes. An import takes these and passes over the rest, so
+/// an archive cannot put a share key, trusted viewers or a switch file into the machine's folder.
+fn is_carried(name: &Path) -> bool {
+    let Some(name) = name.to_str() else { return false };
+    [MACHINE_FILE, DISK_FILE, VARS_FILE, CODE_FILE].contains(&name)
+        || (1..=crate::extra_disks::MAX_EXTRA_DISKS).any(|n| name == extra_disk_file(n))
+}
+
+/// The name an export gives the machine's `n`th extra disk, counted from one.
+fn extra_disk_file(n: usize) -> String {
+    format!("extra-{n}.img")
+}
 
 /// Exports stopped machine `id` into a `.guesthouse` archive at `destination`.
 /// Writes to a sibling `.part` file first and renames atomically once every file has been hashed.
@@ -52,7 +77,7 @@ pub fn export(machines: &Path, id: &str, destination: &Path) -> Result<(), Strin
     }
 
     let machine_folder = Path::new(&machine.folder);
-    let raw = fs::read_to_string(machine_folder.join(MACHINE_FILE))
+    let raw = store::read_settings(&machine_folder.join(MACHINE_FILE))
         .map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
@@ -61,6 +86,9 @@ pub fn export(machines: &Path, id: &str, destination: &Path) -> Result<(), Strin
     sanitize_settings(&mut settings, launch.firmware_code.is_file(), &extra_sources)?;
     let settings_bytes =
         serde_json::to_vec_pretty(&settings).map_err(|e| format!("Cannot encode {MACHINE_FILE}: {e}"))?;
+    if settings_bytes.len() > store::MAX_SETTINGS_BYTES {
+        return Err(format!("{MACHINE_FILE} exceeds 4 MiB."));
+    }
 
     if let Some(parent) = destination.parent()
         && !parent.as_os_str().is_empty()
@@ -113,7 +141,7 @@ pub fn import(
     let result = (|| -> Result<String, String> {
         extract_archive(archive, &staging)?;
         let settings_path = staging.join(MACHINE_FILE);
-        let raw = fs::read_to_string(&settings_path)
+        let raw = store::read_settings(&settings_path)
             .map_err(|_| format!("The archive does not contain a valid {MACHINE_FILE}."))?;
         let mut settings: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
@@ -157,6 +185,7 @@ pub fn import(
         prepare_imported_settings(machines, &mut settings, &chosen_name, &staging)?;
         create::write_settings(&staging, &settings)
             .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))?;
+        refuse_files_outside(&staging)?;
         let _ = crate::lean::remake_imported(&staging);
 
         let target = machines.join(&new_id);
@@ -197,8 +226,18 @@ fn extract_archive(archive: &Path, staging: &Path) -> Result<(), String> {
     let mut reader = Reader::new(BufReader::new(file)).map_err(|e| e.0)?;
     let mut seen = HashSet::new();
     while let Some(member) = reader.next_file().map_err(|e| e.0)? {
+        if member.path.as_os_str().eq_ignore_ascii_case(MACHINE_FILE)
+            && member.size > store::MAX_SETTINGS_BYTES as u64
+        {
+            return Err(format!("{MACHINE_FILE} exceeds 4 MiB."));
+        }
         if !seen.insert(member.path.clone()) {
             return Err(format!("The archive lists {} twice.", member.path.display()));
+        }
+        if !is_carried(&member.path) {
+            // Read past it, so its digest is still checked and the next entry is found.
+            reader.copy_to(&member, &mut std::io::sink()).map_err(|e| e.0)?;
+            continue;
         }
         let target = staging.join(&member.path);
         if let Some(parent) = target.parent() {
@@ -253,7 +292,7 @@ fn extra_disk_sources(settings: &serde_json::Value, folder: &Path) -> Result<Vec
         if !path.is_file() {
             return Err(format!("Extra disk {} is missing: {}", idx + 1, path.display()));
         }
-        out.push((format!("extra-{}.img", idx + 1), path));
+        out.push((extra_disk_file(idx + 1), path));
     }
     Ok(out)
 }
@@ -300,25 +339,21 @@ fn prepare_imported_settings(
     chosen_name: &str,
     staging: &Path,
 ) -> Result<(), String> {
-    let extra_paths: Vec<(String, PathBuf)> = settings
-        .get("extra_disks")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .enumerate()
-                .filter_map(|(i, d)| {
-                    d["path"].as_str().map(|p| (p.to_owned(), staging.join(format!("extra-{}.img", i + 1))))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    for (rel, _) in &extra_paths {
-        if !staging.join(rel).is_file() {
-            return Err(format!("The archive is missing extra disk {rel}."));
+    // An extra disk is the file the export wrote for it, by that name: a path of the archive's
+    // own choosing could be any file of this Mac, which the guest would then read and write.
+    let mut extra_names = Vec::new();
+    for (idx, disk) in
+        settings.get("extra_disks").and_then(|v| v.as_array()).into_iter().flatten().enumerate()
+    {
+        let name = extra_disk_file(idx + 1);
+        if idx >= crate::extra_disks::MAX_EXTRA_DISKS || disk["path"].as_str() != Some(name.as_str()) {
+            return Err(format!("The archive names extra disk {} as a file outside itself.", idx + 1));
         }
+        if !staging.join(&name).is_file() {
+            return Err(format!("The archive is missing extra disk {name}."));
+        }
+        extra_names.push((name.clone(), staging.join(name)));
     }
-    let extra_names: Vec<(String, PathBuf)> =
-        extra_paths.into_iter().map(|(rel, _)| (rel.clone(), staging.join(rel))).collect();
     sanitize_settings(settings, true, &extra_names)?;
     settings["name"] = chosen_name.into();
     // Drop host-local network MAC collision if another machine already claims it.
@@ -333,6 +368,20 @@ fn prepare_imported_settings(
     Ok(())
 }
 
+/// Refuses a staged machine whose settings hand the guest a file that is not in its own folder.
+/// The keys that name files are dropped or rewritten before this; it holds for a key added later.
+fn refuse_files_outside(staging: &Path) -> Result<(), String> {
+    let machine = store::machine_in(staging)?;
+    let launch = machine.launch.ok_or_else(|| format!("{MACHINE_FILE} names no firmware files."))?;
+    let outside = |file: &Path| {
+        !file.starts_with(staging) || file.components().any(|part| part == std::path::Component::ParentDir)
+    };
+    match launch.host_files().into_iter().find(|file| outside(file)) {
+        Some(file) => Err(format!("The archive names a file outside itself: {}", file.display())),
+        None => Ok(()),
+    }
+}
+
 fn existing_macs(machines: &Path) -> HashSet<String> {
     let Ok(entries) = fs::read_dir(machines) else {
         return HashSet::new();
@@ -340,7 +389,7 @@ fn existing_macs(machines: &Path) -> HashSet<String> {
     entries
         .flatten()
         .filter(|e| e.path().is_dir())
-        .filter_map(|e| fs::read_to_string(e.path().join(MACHINE_FILE)).ok())
+        .filter_map(|e| store::read_settings(&e.path().join(MACHINE_FILE)).ok())
         .filter_map(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
         .filter_map(|v| v["network"]["mac"].as_str().map(str::to_owned))
         .collect()
@@ -385,6 +434,9 @@ mod tests {
                 "firmware_code": CODE_FILE,
                 "firmware_vars": VARS_FILE,
                 "shared_folder": machines.join("Shared"),
+                "mac_folders": {"enabled": true},
+                "share_drive": "G",
+                "share_quarantine": true,
                 "shared_folder_virtiofs_write": {"path": machines.join("Shared"), "device": 1, "inode": 2},
                 "shared_folder_virtiofs_project": {"path": machines.join("Shared"), "device": 1, "inode": 2},
                 "allow_remote_view": true,
@@ -420,9 +472,116 @@ mod tests {
         .unwrap();
         assert_eq!(raw["network"]["mode"], "nat");
         assert!(raw.get("shared_folder_virtiofs_write").is_none());
+        assert!(raw.get("mac_folders").is_none());
+        assert!(raw.get("share_drive").is_none());
+        assert!(raw.get("share_quarantine").is_none());
         assert!(raw.get("shared_folder_virtiofs_project").is_none());
         assert!(raw["network"]["bridge_interface"].is_null());
         assert_ne!(raw["network"]["mac"].as_str(), Some("52:54:00:aa:bb:cc"));
+    }
+
+    /// An archive as someone else could hand it over: the settings and members they chose.
+    fn foreign_archive(to: &Path, settings: &serde_json::Value, members: &[(&str, &[u8])]) {
+        let mut writer = Writer::new(BufWriter::new(File::create(to).unwrap())).unwrap();
+        let text = serde_json::to_vec(settings).unwrap();
+        writer.file(MACHINE_FILE, text.len() as u64, &mut Cursor::new(&text)).unwrap();
+        for (name, bytes) in members {
+            writer.file(name, bytes.len() as u64, &mut Cursor::new(bytes)).unwrap();
+        }
+        writer.end().unwrap();
+    }
+
+    fn foreign_settings() -> serde_json::Value {
+        serde_json::json!({
+            "name": "Shared with you", "kind": "linux", "cores": 2, "memory_mb": 2048,
+            "disk": DISK_FILE, "firmware_code": CODE_FILE, "firmware_vars": VARS_FILE,
+        })
+    }
+
+    const FOREIGN_FILES: [(&str, &[u8]); 3] =
+        [(VARS_FILE, b"vars"), (CODE_FILE, b"code"), (DISK_FILE, b"disk")];
+
+    #[test]
+    fn an_imported_archive_cannot_attach_a_file_of_the_mac_as_a_disk() {
+        let root = scratch();
+        let machines = root.0.join("Machines");
+        let secret = root.0.join("secret-key");
+        fs::write(&secret, b"private").unwrap();
+        // By its full path, and by enough steps up that it is the same from every folder.
+        let climbing =
+            format!("{}{}", "../".repeat(40), secret.display().to_string().trim_start_matches('/'));
+        for path in [secret.display().to_string(), climbing] {
+            let mut settings = foreign_settings();
+            settings["extra_disks"] = serde_json::json!([{ "path": path }]);
+            let archive = root.0.join("extra.guesthouse");
+            foreign_archive(&archive, &settings, &FOREIGN_FILES);
+            let error = import(&machines, &archive, None, None).unwrap_err();
+            assert!(error.contains("extra disk"), "{error}");
+        }
+        for key in ["disc", "stick", "installer", "answer_disc", "installer_kernel"] {
+            let mut settings = foreign_settings();
+            settings[key] = secret.display().to_string().into();
+            settings["installer_initrd"] = secret.display().to_string().into();
+            let archive = root.0.join("key.guesthouse");
+            foreign_archive(&archive, &settings, &FOREIGN_FILES);
+            let id = import(&machines, &archive, None, None).unwrap();
+            let launch = store::find(&machines, &id).unwrap().launch.unwrap();
+            let folder = machines.join(&id);
+            for file in launch.host_files() {
+                assert!(file.starts_with(&folder), "{key} left {} in the machine", file.display());
+            }
+        }
+        assert_eq!(fs::read(&secret).unwrap(), b"private");
+    }
+
+    #[test]
+    fn an_imported_archive_brings_no_choices_of_the_person_and_no_files_but_the_machine() {
+        let root = scratch();
+        let machines = root.0.join("Machines");
+        let mut settings = foreign_settings();
+        settings["clipboard"] = true.into();
+        settings["on_close"] = "shutdown".into();
+        settings["allow_mcp"] = true.into();
+        settings["qmp"] = "/tmp/someone-else.sock".into();
+        settings["frames"] = "guesthouse.another".into();
+        settings["extra_disks"] = serde_json::json!([{ "path": "extra-1.img" }]);
+        let archive = root.0.join("choices.guesthouse");
+        let mut members = FOREIGN_FILES.to_vec();
+        members.push(("extra-1.img", b"second disk"));
+        members.push(("app-windows", b""));
+        members.push(("remote/trusted.json", b"{}"));
+        members.push(("share.key", b"0123456789abcdef"));
+        foreign_archive(&archive, &settings, &members);
+
+        let id = import(&machines, &archive, None, None).unwrap();
+        let machine = store::find(&machines, &id).unwrap();
+        assert!(!machine.clipboard_shared);
+        assert_eq!(machine.on_close, store::OnClose::Default);
+        assert!(!machine.allow_mcp);
+        let folder = machines.join(&id);
+        assert_eq!(
+            machine.qmp.as_deref(),
+            Some(machine.launch.as_ref().unwrap().input_socket.to_str().unwrap())
+        );
+        assert_eq!(machine.frames, Some(format!("guesthouse.{id}")));
+        assert_eq!(machine.extra_disks[0].path, folder.join("extra-1.img").display().to_string());
+        assert_eq!(fs::read(folder.join("extra-1.img")).unwrap(), b"second disk");
+        let mut names: Vec<String> =
+            fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, [CODE_FILE, DISK_FILE, "extra-1.img", MACHINE_FILE, VARS_FILE]);
+    }
+
+    #[test]
+    fn a_settings_entry_over_the_limit_is_refused_before_reading_its_payload() {
+        let root = scratch();
+        let archive = root.0.join("big.guesthouse");
+        let mut bytes = guesthouse_carry_core::MAGIC.to_vec();
+        bytes.extend_from_slice(b"{\"path\":\"machine.json\",\"size\":4194305}\n");
+        fs::write(&archive, bytes).unwrap();
+        let staging = root.0.join("staging");
+        assert!(extract_archive(&archive, &staging).unwrap_err().contains("4 MiB"));
+        assert!(!staging.exists());
     }
 
     #[test]

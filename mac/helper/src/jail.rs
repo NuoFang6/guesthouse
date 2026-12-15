@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! What a helper may still do once it has opened what it needs.
 
-use guesthouse_jail::macos::{self, Access, OFF, Otherwise, Place, Plan, Rule, Services, VARIABLE, plans};
+use guesthouse_jail::macos::{self, Access, OFF, Place, Plan, Rule, Services, VARIABLE, plans};
 use std::path::{Path, PathBuf};
 
 /// The keeper's plan, entered once its socket is bound. Returns the spelling of the socket the
@@ -14,47 +14,51 @@ use std::path::{Path, PathBuf};
 /// its sandbox is no more than every machine had before, and one that left would cost the machine
 /// the process that takes over after a crash.
 pub fn keeper(socket: &Path) -> PathBuf {
-    enter("pvg-host: keeper", socket, plans::keeper)
+    enter("pvg-host: keeper", socket, plans::keeper).unwrap_or_else(|why| {
+        eprintln!("pvg-host: keeper: running without a sandbox: {why}");
+        socket.to_owned()
+    })
 }
 
 /// The decoder connects again at the same path whenever QEMU drops the connection.
+///
+/// Unlike the keeper it does not stay when its sandbox cannot be entered: it reads what a program
+/// in the guest sends, a machine runs without it (Windows then decodes by itself), and the agent
+/// says in its log why it ended. Only the explicit opt-out runs it unconfined.
 pub fn decode(socket: &Path) {
-    enter("guesthouse-vdec", socket, |socket| {
-        let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/Users"));
-        decode_plan(socket, &home)
-    });
+    let entered = enter("guesthouse-vdec", socket, decode_plan);
+    if let Err(why) = entered {
+        eprintln!("guesthouse-vdec: no sandbox, no video decode: {why}");
+        std::process::exit(1);
+    }
 }
 
-// VideoToolbox uses the system's decoder service. Until its needs are known in full, keep
-// system reads and Mach services available, but take away the home folder and all file writes.
-fn decode_plan(socket: &Path, home: &Path) -> Plan {
+// VideoToolbox delegates compressed samples to a named XPC service and
+// receives IOSurfaces. No access to preferences, user data or other sockets.
+fn decode_plan(socket: &Path) -> Plan {
     Plan {
-        otherwise: Otherwise::Allowed,
         rules: vec![
             Rule::allow(Access::Connect, Place::Exactly(socket.to_owned())),
-            Rule::deny(Access::AnyRead, Place::Under(home.to_owned())),
-            Rule::deny(Access::AnyWrite, Place::Anywhere),
+            Rule::allow(Access::AnyRead, Place::Under("/System/Library".into())),
+            Rule::allow(Access::AnyRead, Place::Under("/usr/lib".into())),
+            Rule::allow(Access::AnyRead, Place::Under("/usr/share/icu".into())),
         ],
-        services: Services::Any,
+        video_decode: true,
+        services: Services::Only(vec!["com.apple.coremedia.videodecoder".to_owned()]),
         ..Plan::nothing()
     }
 }
 
-fn enter(name: &str, socket: &Path, plan: fn(&Path) -> Plan) -> PathBuf {
+/// The socket as the sandbox spells it, or why there is no sandbox. The opt-out is said here.
+fn enter(name: &str, socket: &Path, plan: fn(&Path) -> Plan) -> Result<PathBuf, String> {
     if !macos::wanted() {
         eprintln!("{name}: running without a sandbox ({VARIABLE}={OFF})");
-        return socket.to_owned();
+        return Ok(socket.to_owned());
     }
-    let entered = std::path::absolute(socket)
+    let applied = std::path::absolute(socket)
         .map_err(|why| why.to_string())
-        .and_then(|path| macos::apply(&plan(&path)).map_err(|why| why.to_string()));
-    match entered {
-        Ok(applied) => applied.paths.into_iter().next().unwrap_or_else(|| socket.to_owned()),
-        Err(why) => {
-            eprintln!("{name}: running without a sandbox: {why}");
-            socket.to_owned()
-        }
-    }
+        .and_then(|path| macos::apply(&plan(&path)).map_err(|why| why.to_string()))?;
+    Ok(applied.paths.into_iter().next().unwrap_or_else(|| socket.to_owned()))
 }
 
 #[cfg(test)]
@@ -66,22 +70,31 @@ mod tests {
     fn the_decoder_may_connect_only_to_its_socket_and_cannot_read_home_or_write_anywhere() {
         let home = Path::new("/Users/a (test)");
         let socket = home.join("Run/\"decoder\".sock");
-        let profile = decode_plan(&socket, home).profile();
+        let profile = decode_plan(&socket).profile();
         assert_eq!(
             profile.text,
-            "(version 1)\n\
-             (allow default)\n\
-             (deny network*)\n\
-             (allow network-outbound (literal (param \"PATH0\")))\n\
-             (deny file-read* (subpath (param \"PATH1\")))\n\
-             (deny file-write*)\n\
-             (deny process-fork process-exec*)\n"
+            r#"(version 1)
+(deny default)
+(allow network-outbound (literal (param "PATH0")))
+(allow file-read* (subpath (param "PATH1")))
+(allow file-read* (subpath (param "PATH2")))
+(allow file-read* (subpath (param "PATH3")))
+(allow mach-lookup (xpc-service-name "com.apple.coremedia.videodecoder"))
+(allow iokit-open-service (iokit-registry-entry-class "IOSurfaceRoot"))
+(allow iokit-open-user-client (iokit-user-client-class "IOSurfaceRootUserClient" "IOSurfaceSendRight"))
+(allow sysctl-read (sysctl-name "kern.hv_vmm_present"))
+(allow file-read-metadata (literal "/var") (literal "/tmp"))
+(allow mach-lookup (global-name (param "SERVICE0")))
+"#
         );
         assert_eq!(
             profile.parameters,
             [
                 ("PATH0".into(), socket.as_os_str().as_bytes().to_vec()),
-                ("PATH1".into(), home.as_os_str().as_bytes().to_vec()),
+                ("PATH1".into(), b"/System/Library".to_vec()),
+                ("PATH2".into(), b"/usr/lib".to_vec()),
+                ("PATH3".into(), b"/usr/share/icu".to_vec()),
+                ("SERVICE0".into(), b"com.apple.coremedia.videodecoder".to_vec()),
             ]
         );
     }

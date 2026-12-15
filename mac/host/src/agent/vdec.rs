@@ -54,7 +54,9 @@ impl Agent {
             leaves: vec![run_dir.join(VDEC_SOCKET_FILE)],
             in_run_dir: true,
             own_group: true,
-            grace: Grace::TERM,
+            // It ends at SIGTERM wherever it waits; one that does not (stopped, or held in the
+            // system's decoder) is not left behind for the next start of the machine.
+            grace: Grace { leave: Duration::ZERO, kill_after: Some(Duration::from_secs(2)) },
             ends: Ends::Replaced { most: RESTARTS_MOST, window: RESTART_WINDOW },
             slot: Some(tracked),
         }

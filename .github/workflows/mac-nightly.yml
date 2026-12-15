@@ -117,9 +117,29 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+  osmose:
+    name: build the Windows ARM64 session helper
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - run: rustup target add aarch64-pc-windows-msvc
+      - run: cargo build --locked --release --target aarch64-pc-windows-msvc -p guesthouse-guest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guesthouse-macos-osmose
+          path: target/aarch64-pc-windows-msvc/release/guesthouse-guest.exe
+          retention-days: 1
+          if-no-files-found: error
+
   build:
     name: build the app
-    needs: [plan, helpers]
+    needs: [plan, helpers, osmose]
     if: needs.plan.outputs.build == 'true'
     # The runner is one line: the image that has Xcode 27 and macOS 27, as the app's deployment
     # target needs. Self-hosted, it would be a Mac that only ever runs this job. Like the helpers
@@ -169,14 +189,20 @@ jobs:
             "$RUNNER_TEMP/mcp/ruxn-mcp" --version
             echo "dir=$RUNNER_TEMP/mcp" >>"$GITHUB_OUTPUT"
           fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guesthouse-macos-osmose
+          path: ${{ runner.temp }}/osmose
       - name: Build the app and put the helpers in it
         env:
+          GUESTHOUSE_WINDOWS_APP_HELPER: ${{ runner.temp }}/osmose/guesthouse-guest.exe
           # build.sh copies it to build/ruxn-mcp, and the project puts that in Contents/Helpers.
           GUESTHOUSE_MCP_DIR: ${{ steps.mcp.outputs.dir }}
         run: |
           set -eu
           sh mac/nightly.sh --stage "$RUNNER_TEMP/stage" --helpers "$RUNNER_TEMP/helpers"
           [ -z "$GUESTHOUSE_MCP_DIR" ] || [ -x "$RUNNER_TEMP/stage/Guesthouse.app/Contents/Helpers/ruxn-mcp" ]
+          cmp "$GUESTHOUSE_WINDOWS_APP_HELPER" "$RUNNER_TEMP/stage/Guesthouse.app/Contents/Resources/GuesthouseOsmose.exe"
           tar -cf "$RUNNER_TEMP/stage.tar" -C "$RUNNER_TEMP/stage" .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

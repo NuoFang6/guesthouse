@@ -25,6 +25,16 @@ impl Folder {
         Ok(Self { files: Root::new(&root)?, root })
     }
 
+    pub fn selected(root: &Path, device: u64, inode: u64) -> io::Result<Self> {
+        let mut files = Root::new(root)?;
+        let opened = rustix::fs::fstat(&files.handle)?;
+        if opened.st_dev as u64 != device || opened.st_ino != inode {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        files.strict = true;
+        Ok(Self { files, root: root.into() })
+    }
+
     pub fn is_root(&self, path: &Path) -> bool {
         path.as_os_str().is_empty()
     }
@@ -50,20 +60,27 @@ impl Folder {
             }
             path.push(OsStr::from_bytes(part));
         }
+        // A virtual drive never follows links, even for metadata or as a path filter.
+        if self.files.strict {
+            return Some((path.clone(), path));
+        }
         let Some(name) = path.file_name() else { return Some((path, PathBuf::new())) };
         let parent = real_path_from(self.root.clone(), path.parent()?)?;
         if !self.holds(&parent) {
             return None;
         }
+        let entry = parent.strip_prefix(&self.root).ok()?.join(name);
         let real = real_path_from(parent, Path::new(name))?;
-        Some((path, real.strip_prefix(&self.root).ok()?.to_owned()))
+        Some((entry, real.strip_prefix(&self.root).ok()?.to_owned()))
     }
 
     /// Whether every link at or under `from` still leads inside the folder once it is at `to`, as a link
     /// keeps its words and a relative one means something else at another depth. One that already led
     /// out from where it was may go where it leads to the same place.
-    pub fn links_stay_inside(&self, from: &Path, to: &Path) -> bool {
-        let Ok(links) = self.files.links(from) else { return false };
+    pub fn links_stay_inside(&self, from: &Path, to: &Path, links: &[(PathBuf, PathBuf)]) -> bool {
+        if self.files.strict {
+            return links.is_empty();
+        }
         let at = |base: &Path, place: &Path| {
             let base = self.root.join(base);
             if place.as_os_str().is_empty() { base } else { base.join(place) }

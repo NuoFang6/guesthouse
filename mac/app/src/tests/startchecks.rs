@@ -541,3 +541,166 @@ fn use_an_existing_disk_takes_the_firmware_from_the_environment_folder() {
     let made = guesthouse_core::store::find(&machines, &id).unwrap();
     assert!(made.startable, "a machine the agent can start");
 }
+
+#[test]
+fn app_windows_shortcut_opt_in_boot_handoff_and_revocation() {
+    use guesthouse_core::app_windows::{CONTROL, shortcut_id};
+    use guesthouse_ui::areas::devices::{DevicesAction as A, DevicesSwitch};
+    use std::os::unix::net::UnixDatagram;
+    let tmp = tempfile::tempdir().unwrap();
+    let support = tmp.path();
+    machine(support, "work", "Office", "windows", 4096, false);
+    machine(support, "another", "work", "windows", 4096, false);
+    let mut rig = Rig::new(support, roomy());
+    let toggle = || UiAction::Devices(A::Toggle(DevicesSwitch::AppWindows));
+    let shortcut = |yes| UiAction::Devices(A::MacShortcut("work".into(), "notepad.exe".into(), yes));
+    let token = format!("{}:{}", shortcut_id("work"), shortcut_id("notepad.exe"));
+    let opts = LaunchOptions::parse_from(["--osmose", &token]).unwrap();
+    let ask = opts.second_launch_ask();
+    let apps = support.join("Applications/Guesthouse");
+    rig.act(UiAction::SelectMachine("work".into()));
+    rig.act(toggle());
+    rig.act(UiAction::SelectTab(TabId::Apps));
+    assert!(!apps.exists());
+    rig.app.handle_message(AppMsg::SecondLaunch(ask.clone()));
+    assert!(rig.starts().is_empty());
+    assert!(rig.app.toast.as_ref().unwrap().0.contains("no longer"));
+    rig.act(shortcut(true));
+    rig.checked();
+    let path = std::fs::read_dir(&apps).unwrap().next().unwrap().unwrap().path().join("Notepad.app");
+    assert!(path.is_dir(), "{:?}", rig.app.toast);
+    // Exercise the real signed Mach-O inside the temporary bundle. It ignores
+    // extra arguments and forwards exactly the ids in Info.plist.
+    let (tx, rx) = mpsc::channel();
+    let _guard = crate::instance::claim(support, tx).unwrap();
+    let launcher = path.join("Contents/MacOS/Osmose");
+    let mut child = std::process::Command::new(launcher)
+        .env("GUESTHOUSE_SUPPORT_DIR", support)
+        .args(["--start", "another"])
+        .spawn()
+        .unwrap();
+    let forwarded = rx.recv_timeout(Duration::from_secs(5));
+    if forwarded.is_err() {
+        let _ = child.kill();
+    }
+    assert!(child.wait().unwrap().success());
+    assert_eq!(forwarded.unwrap(), ask);
+    let mut rig = Rig::with(support, roomy(), opts);
+    let mut list = Response::ok(1);
+    list.machines = Some(vec![]);
+    rig.app.handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::Reply(Arc::new(list))))));
+    rig.checked();
+    assert_eq!(rig.starts(), ["work"]);
+    assert_eq!(rig.app.tab, TabId::Apps);
+    let run = support.join("Run/work");
+    std::fs::create_dir_all(&run).unwrap();
+    let socket = UnixDatagram::bind(run.join(CONTROL)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    rig.agent_says("work", "running");
+    let mut buf = [0; 128];
+    let n = socket.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"notepad.exe");
+    rig.app.handle_message(AppMsg::SecondLaunch(ask.clone()));
+    let n = socket.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"notepad.exe");
+    rig.act(shortcut(false));
+    rig.checked();
+    assert!(!path.exists());
+    rig.act(shortcut(true));
+    rig.checked();
+    rig.act(toggle());
+    assert!(!path.exists());
+    rig.app.handle_message(AppMsg::SecondLaunch(ask.clone()));
+    assert!(rig.app.toast.as_ref().unwrap().0.contains("turned off"));
+    rig.agent_says("work", "off");
+    rig.act(toggle());
+    rig.act(shortcut(true));
+    rig.checked();
+    assert!(path.exists());
+    rig.act(UiAction::Devices(A::Remove));
+    rig.act(UiAction::Devices(A::Answer(true)));
+    assert!(!path.exists());
+    // MockShell records the Trash operation. Reflect it in the test library.
+    std::fs::remove_dir_all(support.join("Machines/work")).unwrap();
+    rig.app.reload_machines();
+    rig.app.handle_message(AppMsg::SecondLaunch(ask));
+    assert!(rig.app.toast.as_ref().unwrap().0.contains("machine is no longer"));
+}
+
+#[test]
+fn app_windows_shortcut_socket_only_accepts_two_opaque_ids() {
+    use crate::instance;
+    let tmp = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let _guard = instance::claim(tmp.path(), tx).unwrap();
+    let ids = format!("{}:{}", "a".repeat(32), "b".repeat(32));
+    let ask = LaunchOptions::parse_from(["--osmose", &ids]).unwrap().second_launch_ask();
+    assert!(instance::try_forward(tmp.path(), &ask).unwrap());
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), ask);
+    for bad in
+        ["win:calc.exe", "menu:Tools/Editor", &format!("{ids}:other"), &format!("{}:!", "f".repeat(32))]
+    {
+        assert!(LaunchOptions::parse_from(["--osmose", bad]).is_err());
+        assert_eq!(SecondLaunchAsk::decode(&format!("osmose:{bad}")), None);
+    }
+}
+
+#[test]
+fn app_windows_only_the_selected_machine_can_export_a_catalog_entry() {
+    use crate::actions::apps;
+    use guesthouse_core::app_windows::{CONTROL, shortcut_id};
+    use guesthouse_ui::areas::devices::{DevicesAction as A, DevicesSwitch};
+    use guesthouse_window_cells_core::App as Program;
+    use std::os::unix::net::UnixDatagram;
+    let tmp = tempfile::tempdir().unwrap();
+    let support = tmp.path();
+    let mut rig = {
+        machine(support, "a", "One", "windows", 4096, false);
+        machine(support, "b", "Two", "windows", 4096, false);
+        Rig::new(support, roomy())
+    };
+    let key = "menu:Tools/Editor";
+    let add = || UiAction::Devices(A::MacShortcut("a".into(), key.into(), true));
+    let ask = |id| AppMsg::SecondLaunch(SecondLaunchAsk::Osmose(shortcut_id(id), shortcut_id(key)));
+    for id in ["a", "b"] {
+        rig.act(UiAction::SelectMachine(id.into()));
+        rig.act(UiAction::Devices(A::Toggle(DevicesSwitch::AppWindows)));
+    }
+    rig.act(add()); // an old button after switching machines
+    rig.act(UiAction::SelectMachine("a".into()));
+    rig.act(add()); // no such id in the picker
+    assert!(!support.join("Applications").exists());
+    rig.act(UiAction::Devices(A::ShowAllApps));
+    apps::found(
+        &mut rig.app,
+        "a".into(),
+        Ok(vec![Program {
+            id: "Tools/Editor".into(),
+            name: "../Editor".into(),
+            target: "ignored.exe".into(),
+            icon: String::new(),
+            minor: false,
+        }]),
+    );
+    rig.act(add());
+    rig.checked();
+    apps::found(&mut rig.app, "a".into(), Ok(vec![]));
+    // The local shortcut remains removable when Windows no longer lists it.
+    let page = apps::page(&rig.app, rig.app.current().unwrap()).unwrap();
+    assert!(page.programs.iter().any(|p| p.id == key && p.mac_shortcut == Some(("a".into(), true))));
+    rig.app.handle_message(ask("b"));
+    assert!(rig.starts().is_empty());
+    assert!(rig.app.toast.as_ref().unwrap().0.contains("no longer"));
+    let run = support.join("Run/a");
+    std::fs::create_dir_all(&run).unwrap();
+    let socket = UnixDatagram::bind(run.join(CONTROL)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    rig.agent_says("a", "running");
+    rig.app.handle_message(ask("a"));
+    let mut buf = [0; 128];
+    let n = socket.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], key.as_bytes());
+    rig.act(UiAction::Devices(A::MacShortcut("a".into(), key.into(), false)));
+    rig.checked();
+    assert!(!apps::page(&rig.app, rig.app.current().unwrap()).unwrap().programs.iter().any(|p| p.id == key));
+}

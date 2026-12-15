@@ -21,6 +21,8 @@ pub enum Status {
     /// QEMU is started but has not opened its control socket yet.
     Starting,
     Running,
+    /// A live QEMU whose monitor has not confirmed the run state yet.
+    Unresponsive,
     /// QEMU holds the guest (QMP `stop`): its processors stand, its memory and devices stay, its
     /// disk writes are flushed. Only this host has it; see `PAUSED`.
     Paused,
@@ -53,7 +55,7 @@ impl Status {
             Status::Stopped => State::Off,
             Status::Starting => State::Starting,
             Status::Running => State::Running,
-            Status::Paused => return None,
+            Status::Paused | Status::Unresponsive => return None,
             Status::ShuttingDown { stalled: false } => State::Stopping,
             Status::ShuttingDown { stalled: true } => State::StoppingStalled,
             Status::Failed { .. } => State::Failed,
@@ -66,13 +68,18 @@ impl Status {
         match self.shared().map(serde_json::to_value) {
             Some(Ok(serde_json::Value::String(name))) => name,
             Some(_) => String::new(),
+            None if *self == Status::Unresponsive => "unresponsive".into(),
             None => PAUSED.0.into(),
         }
     }
 
     /// The word a state is shown with (Off, Still stopping, Paused...).
     pub fn title(&self) -> &'static str {
-        self.shared().map_or(PAUSED.1, State::name)
+        if *self == Status::Unresponsive {
+            "Not responding"
+        } else {
+            self.shared().map_or(PAUSED.1, State::name)
+        }
     }
 
     pub fn reason(&self) -> Option<&str> {
@@ -104,7 +111,14 @@ impl Status {
 
     /// Whether a QEMU process is, or may be, there.
     pub fn is_alive(&self) -> bool {
-        matches!(self, Status::Starting | Status::Running | Status::Paused | Status::ShuttingDown { .. })
+        matches!(
+            self,
+            Status::Starting
+                | Status::Running
+                | Status::Paused
+                | Status::Unresponsive
+                | Status::ShuttingDown { .. }
+        )
     }
 }
 
@@ -196,23 +210,28 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
         Event::ShutDown => match status {
             // Continued first, so the guest can hear the power button (`agent::pause`).
             Running | Paused => Ok(ShuttingDown { stalled: false }),
+            Unresponsive => Err(refuse("the machine is not responding".into())),
             Starting => Err(refuse("the machine is still starting; use Force Off".into())),
             ShuttingDown { .. } => Err(refuse("the machine is already shutting down".into())),
             Stopped | Failed { .. } => Err(refuse("the machine is not running".into())),
         },
         Event::ForceOff => match status {
             // QMP `quit` ends a held QEMU as well; it is not continued first.
-            Starting | Running | Paused | ShuttingDown { .. } => Ok(ShuttingDown { stalled: false }),
+            Starting | Running | Paused | Unresponsive | ShuttingDown { .. } => {
+                Ok(ShuttingDown { stalled: false })
+            }
             Stopped | Failed { .. } => Err(refuse("the machine is not running".into())),
         },
         Event::Pause => match status {
             Running | Paused => Ok(Paused),
+            Unresponsive => Err(refuse("the machine is not responding".into())),
             Starting => Err(refuse("the machine is still starting".into())),
             ShuttingDown { .. } => Err(refuse("the machine is shutting down".into())),
             Stopped | Failed { .. } => Err(refuse("the machine is not running".into())),
         },
         Event::Continue => match status {
             Paused | Running => Ok(Running),
+            Unresponsive => Err(refuse("the machine is not responding".into())),
             Starting => Err(refuse("the machine is still starting".into())),
             ShuttingDown { .. } => Err(refuse("the machine is shutting down".into())),
             Stopped | Failed { .. } => Err(refuse("the machine is not running".into())),
@@ -241,8 +260,8 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
             Starting => {
                 Ok(Failed { reason: ending.start_reason(), stage: Stage::Start, log: ending.log.clone() })
             }
-            Running | Paused if ending.clean => Ok(Stopped),
-            Running | Paused => {
+            Running | Paused | Unresponsive if ending.clean => Ok(Stopped),
+            Running | Paused | Unresponsive => {
                 Ok(Failed { reason: ending.run_reason(), stage: Stage::Run, log: ending.log.clone() })
             }
             // Whatever the status, it went because it was asked to.
@@ -257,6 +276,7 @@ pub fn next(status: &Status, event: &Event) -> Result<Status, Refused> {
 pub fn can_reset(status: &Status) -> Result<(), Refused> {
     match status {
         Status::Running => Ok(()),
+        Status::Unresponsive => Err(refuse("the machine is not responding".into())),
         Status::Paused => Err(refuse("Continue the machine before a force restart.".into())),
         Status::Starting => Err(refuse("the machine is still starting; use Force Off".into())),
         Status::ShuttingDown { .. } => Err(refuse("the machine is shutting down".into())),
@@ -273,6 +293,7 @@ fn words(status: &Status) -> &'static str {
         Status::Stopped => "stopped",
         Status::Starting => "already starting",
         Status::Running => "already running",
+        Status::Unresponsive => "not responding",
         Status::Paused => "paused; continue it, shut it down or force it off",
         Status::ShuttingDown { .. } => "shutting down",
         Status::Failed { .. } => "failed",

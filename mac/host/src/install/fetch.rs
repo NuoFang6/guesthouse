@@ -63,6 +63,12 @@ pub trait Transport {
     fn release_keys(&self) -> Vec<&'static str> {
         guesthouse_update_check::signed::RELEASE_KEYS.to_vec()
     }
+    /// Whether a distribution's list of checksums fetched through this has to carry its publisher's
+    /// OpenPGP signature: always on the network, where HTTPS alone says only which server answered.
+    /// A stand-in that never reaches the network makes its lists up and has none.
+    fn checks_publisher_signatures(&self) -> bool {
+        true
+    }
 }
 
 /// The room the Mac has on the disk that holds `path`, in bytes.
@@ -106,13 +112,6 @@ pub struct Request<'a> {
     pub size: Option<u64>,
 }
 
-fn checked_marker(file: &Path) -> PathBuf {
-    file.with_file_name(format!(
-        "{}.sha256",
-        file.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
-    ))
-}
-
 /// The SHA-256 of a file, in lower-case hex.
 pub fn sha256_of(path: &Path) -> std::io::Result<String> {
     digest_of::<Sha256>(path)
@@ -154,10 +153,10 @@ pub fn download(
     fs::create_dir_all(request.folder)
         .map_err(|e| FetchError::new(format!("Cannot make {}: {e}", request.folder.display())))?;
     let file = request.folder.join(request.name);
-    let marker = checked_marker(&file);
-    // Fetched and checked before: nothing to do.
+    // A previous download can have changed since it was verified. Check the bytes
+    // again, including Debian's SHA-512 images, before reusing a local copy.
     if file.is_file()
-        && fs::read_to_string(&marker).is_ok_and(|text| text.trim().eq_ignore_ascii_case(request.checksum))
+        && checksum_of(&file, request.checksum).is_ok_and(|sum| sum.eq_ignore_ascii_case(request.checksum))
     {
         return Ok(Outcome::Done(file));
     }
@@ -222,7 +221,6 @@ pub fn download(
         });
     }
     fs::rename(&part, &file).map_err(|e| FetchError::new(e.to_string()))?;
-    let _ = fs::write(&marker, format!("{sum}\n"));
     Ok(Outcome::Done(file))
 }
 
@@ -256,7 +254,7 @@ pub struct CurlTransport;
 
 impl CurlTransport {
     fn curl() -> Command {
-        let mut command = Command::new("curl");
+        let mut command = crate::environment::Child::Tool.command("curl");
         command.args(CURL_ARGS);
         command.stdin(Stdio::null());
         command
@@ -278,8 +276,11 @@ impl CurlTransport {
 /// What a server's headers say of the file: its size from `Content-Length` or, for a part, the
 /// total after the slash in `Content-Range`, and whether it takes ranges. After redirects the last
 /// answer's headers count, so they are read from the end.
-fn read_head(headers: &str) -> Head {
+pub(super) fn read_head(headers: &str) -> Head {
+    // curl emits a status line and a header block per response, including redirects.
+    // An absent final header must stay absent even when an earlier reply supplied it.
     let headers = headers.to_ascii_lowercase();
+    let headers = headers.rsplit_once("\nhttp/").map_or(headers.as_str(), |(_, last)| last);
     let from_range = headers
         .lines()
         .rev()

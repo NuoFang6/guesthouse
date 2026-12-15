@@ -6,7 +6,6 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
-use std::process::Command;
 
 const QEMU_USB_TYPE: &str = "child<usb-host>";
 const QEMU_USB_BUS: &str = "xhci.0";
@@ -146,7 +145,8 @@ pub fn parse_system_profiler_json(json_text: &str) -> Result<Vec<UsbDevice>, Str
 /// Enumerates host USB devices via macOS `system_profiler`.
 pub fn list_host_devices() -> Result<Vec<UsbDevice>, String> {
     for data_type in ["SPUSBHostDataType", "SPUSBDataType"] {
-        let output = Command::new("/usr/sbin/system_profiler")
+        let output = crate::environment::Child::Tool
+            .command("/usr/sbin/system_profiler")
             .args([data_type, "-json"])
             .output()
             .map_err(|e| format!("Could not list USB devices: {e}"))?;

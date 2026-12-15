@@ -122,7 +122,20 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
     });
 
     let folder_label = m.shared_folder.clone().unwrap_or_else(|| "None".to_string());
-    let folder_place = if let Some(addr) = &m.share_address {
+    let folder_place = if running
+        && m.kind == "windows"
+        && (m.shared_folder.is_some() || m.mac_folders.enabled)
+    {
+        use guesthouse_core::share::{DriveReport, drive_report};
+        match drive_report(&app.machines_dir(), &m.id) {
+            Some(DriveReport::Connected(drive)) => format!("on {drive}:"),
+            Some(DriveReport::NoLetter) => "no free drive letter".into(),
+            Some(DriveReport::WindowsError(code)) => format!("drive mapping failed (Windows error {code})"),
+            Some(DriveReport::MappingFailed) => "Windows could not map the drive".into(),
+            Some(DriveReport::Unreachable) => "drive unavailable".into(),
+            None => "connecting…".into(),
+        }
+    } else if let Some(addr) = &m.share_address {
         format!("at {addr}")
     } else if m.shared_folder.is_some() {
         "mounted in the guest".into()
@@ -131,9 +144,41 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut NetworkArea) {
     };
     area.sharing = Some(SharingVm {
         clipboard: Some(m.clipboard_shared),
+        clipboard_policy: guesthouse_core::clipboard::policy(
+            &Path::new(&m.folder).join(guesthouse_core::store::MACHINE_FILE),
+        ),
         drag_files: None,
         folder: folder_label,
         folder_place,
+        quarantine: m.share_quarantine,
+        mac_folders: (m.kind == "windows").then(|| {
+            use guesthouse_core::share::folders::{Mode, NAMES};
+            let folders = NAMES
+                .into_iter()
+                .zip(m.mac_folders.modes)
+                .map(|(name, mode)| {
+                    let chosen = match mode {
+                        Mode::Hidden => 0,
+                        Mode::ReadOnly => 1,
+                        Mode::Writable => 2,
+                    };
+                    (
+                        name.into(),
+                        ChoiceVm {
+                            names: vec!["Off".into(), "Read Only".into(), "Read & Write".into()],
+                            chosen,
+                        },
+                    )
+                })
+                .collect();
+            guesthouse_ui::areas::network::MacFoldersVm { enabled: m.mac_folders.enabled, folders }
+        }),
+        drive: (m.kind == "windows" && (m.shared_folder.is_some() || m.mac_folders.enabled)).then(|| {
+            let saved = m.share_drive.map(|drive| drive.to_string()).unwrap_or_default();
+            let value =
+                st.typed.get(&(m.id.clone(), NetworkField::Drive)).cloned().unwrap_or_else(|| saved.clone());
+            EntryVm { value, saved }
+        }),
         has_folder: m.shared_folder.is_some(),
         read_only: m.shared_folder_read_only,
         can_edit: off && !entry.is_installing(),

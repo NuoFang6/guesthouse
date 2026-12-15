@@ -58,7 +58,38 @@ impl Agent {
         Ok(())
     }
 
-    /// Applies a pause or continue asked for: its ticket, or none when it changes nothing.
+    /// Apply an automatic pause or shutdown only to the same running guest.
+    /// Unlike a sleep hold, closing has no paired wake. Continue stays available
+    /// across app and agent restarts. A concurrent quit and viewer close act once.
+    pub(super) fn close_machine(&self, id: &str, shutdown_by_default: bool) -> Result<(), String> {
+        use crate::store::{self, OnClose};
+        let expected = {
+            let slots = lock(&self.shared.slots);
+            let Some(slot) = slots.get(id) else { return Ok(()) };
+            if slot.status() != Status::Running || slot.install.is_running() || slot.resume_pending {
+                return Ok(());
+            }
+            slot.ticket
+        };
+        let event = match store::find(&self.shared.config.machines, id)?.on_close {
+            OnClose::Default if shutdown_by_default => Event::ShutDown,
+            OnClose::Default | OnClose::Keep => return Ok(()),
+            OnClose::Pause => Event::Pause,
+            OnClose::Shutdown => Event::ShutDown,
+        };
+        let shutdown = event == Event::ShutDown;
+        if let Some(ticket) = self.change(id, event, Some(expected))? {
+            if shutdown {
+                self.begin_power_off(id, ticket, false);
+            } else {
+                let (agent, id) = (self.clone(), id.to_owned());
+                thread::spawn(move || agent.tell(&id, ticket, "stop"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies a pause, continue or automatic shutdown and returns its ticket.
     /// A sleep or wake can only act if no newer request has taken its place.
     pub(super) fn change(
         &self,
@@ -69,6 +100,12 @@ impl Agent {
         let mut slots = lock(&self.shared.slots);
         let slot = slots.entry(id.to_string()).or_default();
         if expected.is_some_and(|ticket| slot.ticket != ticket) {
+            return Ok(None);
+        }
+        if expected.is_some()
+            && event != Event::Continue
+            && (slot.install.is_running() || slot.status() != Status::Running)
+        {
             return Ok(None);
         }
         if event == Event::Pause && slot.install.is_running() {
@@ -166,19 +203,56 @@ fn retry<T>(mut send: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     result
 }
 
-/// Where a QEMU found again after the agent restarted stands: paused when QEMU says its guest
-/// does not run (held by `stop`, or by QEMU itself, say after a write error; `cont` lets either
-/// go on), else running. Running too when QEMU does not answer, as before this was asked.
-pub(super) fn found(id: &str, socket: &Path) -> Status {
-    match control::call(socket, "query-status", None) {
-        Ok(answer) if answer["running"] == false => {
-            eprintln!("guesthouse-agent: {id}: QEMU holds the guest ({}), so it is paused", answer["status"]);
-            Status::Paused
-        }
-        Ok(_) => Status::Running,
-        Err(error) => {
-            eprintln!("guesthouse-agent: {id}: query-status: {error}; taken as running");
-            Status::Running
+/// A busy monitor may not answer yet. Never change the guest state here.
+pub(super) fn found(id: &str, socket: &Path) -> Option<Status> {
+    let status = query_status(socket);
+    if status.is_none() {
+        eprintln!("guesthouse-agent: {id}: no monitor status yet, will keep checking");
+    }
+    status
+}
+
+fn query_status(socket: &Path) -> Option<Status> {
+    let answer = control::call(socket, "query-status", None).ok()?;
+    Some(if answer["running"].as_bool()? { Status::Running } else { Status::Paused })
+}
+
+impl Agent {
+    /// Retry quickly during startup, then only every ten seconds. One worker
+    /// per unconfirmed run, with no locks held between attempts.
+    pub(super) fn recheck_adopted(&self, id: &str, run: u64, ticket: u64) {
+        let (agent, id) = (self.clone(), id.to_owned());
+        thread::spawn(move || {
+            let run_state = agent.run_state(&id);
+            let mut quick = TRIES - 1;
+            loop {
+                thread::sleep(if quick > 0 {
+                    quick -= 1;
+                    AGAIN_AFTER
+                } else {
+                    Duration::from_secs(10)
+                });
+                // A snapshot can temporarily stop QEMU. Wait until it has let go.
+                let _turn = lock(&run_state);
+                if !agent.is_latest(&id, ticket) {
+                    return;
+                }
+                if let Some(status) = query_status(&agent.control_socket(&id)) {
+                    agent.confirm_adopted(&id, run, ticket, status);
+                    return;
+                }
+            }
+        });
+    }
+
+    fn confirm_adopted(&self, id: &str, run: u64, ticket: u64, status: Status) {
+        let mut slots = lock(&self.shared.slots);
+        if let Some(slot) = slots.get_mut(id)
+            && slot.run == run
+            && slot.ticket == ticket
+            && slot.status() == Status::Unresponsive
+        {
+            self.set(id, slot, status);
         }
     }
 }
@@ -459,13 +533,48 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_late_status_cannot_override_a_new_request_an_exit_or_a_new_run() {
+        let (_dir, agent, _heard) = agent_with(Status::Unresponsive, "");
+        agent.confirm_adopted("m", 0, 1, Status::Paused);
+        agent.confirm_adopted("m", 1, 0, Status::Paused);
+        assert_eq!(state(&agent), "unresponsive");
+        agent.apply("m", None, Event::Exited(state::Ending::new(true, "")));
+        agent.confirm_adopted("m", 0, 0, Status::Paused);
+        assert_eq!(state(&agent), "off");
+    }
+
+    #[test]
+    fn a_late_monitor_restores_continue_after_adoption_without_a_second_start() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let run = crate::store::run_folder(&machines, "m");
+        std::fs::create_dir_all(&run).unwrap();
+        let me = process::identify(std::process::id() as i32).unwrap();
+        process::write_file(&run.join(super::super::PID_FILE), &me).unwrap();
+        let agent = Agent::new(config(machines.clone()));
+        assert_eq!(state(&agent), "unresponsive");
+        assert!(!agent.is_idle());
+        for op in ["pause", "continue", "shutdown", "reset", "restart"] {
+            assert_eq!(ask(&agent, op)["ok"], false, "{op}");
+        }
+        let (sender, events) = mpsc::channel();
+        let _subscription = agent.subscribe(sender);
+        let heard = fake_qmp(&machines, "m", r#"{"running": false, "status": "paused"}"#, "");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "query-status");
+        assert!(events.recv_timeout(WAIT).unwrap().contains("paused"));
+        assert_eq!(state(&agent), "paused");
+        assert_eq!(ask(&agent, "continue")["ok"], true);
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
+    }
+
+    #[test]
     fn a_held_qemu_found_again_is_listed_paused() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let machines = dir.path().join("Machines");
         let held = r#"{"running": false, "status": "paused"}"#;
         let heard = fake_qmp(&machines, "held", held, "");
         let _also = fake_qmp(&machines, "going", r#"{"running": true, "status": "running"}"#, "");
-        // One whose QMP does not answer is taken as running, as before.
+        // A silent QMP keeps the machine busy, with Force Off available to old clients.
         std::fs::create_dir_all(crate::store::run_folder(&machines, "deaf")).unwrap();
         // This test's own process stands in for each QEMU: alive, with its start time.
         let me = process::identify(std::process::id() as i32).unwrap();
@@ -475,9 +584,15 @@ pub(super) mod tests {
         }
         let agent = Agent::new(config(machines));
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "query-status");
-        let listed: Vec<(String, String)> =
-            agent.list().into_iter().map(|machine| (machine.machine, machine.state)).collect();
-        let want = [("deaf", "running"), ("going", "running"), ("held", "paused")];
+        let listed: Vec<(String, String)> = agent
+            .list()
+            .into_iter()
+            .map(|machine| {
+                assert_eq!(machine.monitor_unresponsive, machine.machine == "deaf");
+                (machine.machine, machine.state)
+            })
+            .collect();
+        let want = [("deaf", "stopping_stalled"), ("going", "running"), ("held", "paused")];
         assert_eq!(listed, want.map(|(id, state)| (id.to_string(), state.to_string())));
         // And it goes on as any paused machine.
         let answer = agent.handle(r#"{"v":1,"id":1,"op":"continue","machine":"held"}"#);

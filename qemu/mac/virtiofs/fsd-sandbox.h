@@ -8,12 +8,16 @@
 #include <string.h>
 #include <unistd.h>
 
+#define GHFS_MODE "com.ruxn.guesthouse.project-mode"
+
 /* Private libSystem interface. Never substitute an unsandboxed service. */
 extern int sandbox_init_with_parameters(const char *, uint64_t,
                                         const char *const [], char **)
     __attribute__((weak_import));
 
-static bool sandbox_export(int fd, bool writable, bool project, char root[PATH_MAX])
+#define GHFS_QUARANTINE "com.apple.quarantine"
+
+static bool sandbox_export(int fd, bool writable, bool project, bool quarantine, char root[PATH_MAX])
 {
     static const char profile[] =
         "(version 1)"
@@ -28,10 +32,18 @@ static bool sandbox_export(int fd, bool writable, bool project, char root[PATH_M
          * is granted. Restrict it to project descendants and exclude unrelated
          * metadata operations. */
         " (allow file-write* below-root))"
-        "(deny file-write-acl file-write-flags file-write-owner file-write-xattr"
-        " file-write-setugid)";
+        "(deny file-write-acl file-write-flags file-write-owner file-write-mode"
+        " file-write-xattr file-write-setugid)"
+        "(if (string=? (param \"PROJECT\") \"yes\")"
+        " (allow file-read-xattr (require-all below-root (xattr \"" GHFS_MODE "\"))))"
+        "(if (string=? (param \"METADATA\") \"yes\")"
+        " (allow file-write-xattr (require-all below-root (xattr \"" GHFS_MODE "\"))))"
+        "(if (string=? (param \"QUARANTINE\") \"yes\")"
+        " (allow file-write-xattr (require-all below-root (xattr \"" GHFS_QUARANTINE "\"))))";
     const char *const params[] = {
         "ROOT", root, "WRITE", writable ? "yes" : "no",
+        "PROJECT", project ? "yes" : "no",
+        "QUARANTINE", writable && quarantine ? "yes" : "no",
         "METADATA", writable && project ? "yes" : "no", NULL,
     };
 

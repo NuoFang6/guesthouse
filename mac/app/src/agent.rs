@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -128,6 +128,7 @@ pub struct AgentClient {
     transport: AgentTransport,
     next_id: AtomicU64,
     cmd_tx: flume::Sender<OutboundCmd>,
+    msg_tx: Sender<AppMsg>,
     app_identity: Option<Identity>,
     /// Every request line sent, for a test to read.
     #[cfg(test)]
@@ -147,14 +148,17 @@ impl AgentClient {
         let bundle = shell.bundle_info();
         let app_identity =
             agent_build::identity_of(Path::new(&bundle.exe_path), &bundle.version, &bundle.build);
-        let fake_agent =
-            opts.fake_agent.clone().or_else(|| std::env::var_os("GUESTHOUSE_AGENT_BIN").map(PathBuf::from));
+        let fake_agent = opts
+            .fake_agent
+            .clone()
+            .or_else(|| guesthouse_core::environment::development("GUESTHOUSE_AGENT_BIN").map(PathBuf::from));
         let (cmd_tx, cmd_rx) = flume::unbounded::<OutboundCmd>();
+        let worker_tx = msg_tx.clone();
 
         thread::Builder::new()
             .name("agent-client".into())
             .spawn(move || {
-                run_worker(transport, support_dir, fake_agent, shell, msg_tx, cmd_rx);
+                run_worker(transport, support_dir, fake_agent, shell, worker_tx, cmd_rx);
             })
             .expect("spawn agent-client thread");
 
@@ -162,6 +166,7 @@ impl AgentClient {
             transport,
             next_id: AtomicU64::new(1),
             cmd_tx,
+            msg_tx,
             app_identity,
             #[cfg(test)]
             sent: Default::default(),
@@ -180,11 +185,21 @@ impl AgentClient {
     pub fn send(&self, op: Op) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = Request { v: protocol::VERSION, id, op };
-        if let Ok(line) = serde_json::to_string(&req) {
-            #[cfg(test)]
-            self.sent.lock().unwrap().push(line.clone());
-            let _ = self.cmd_tx.send(OutboundCmd::Send(line));
-        }
+        let reason = match serde_json::to_string(&req) {
+            Ok(line) if line.len() <= protocol::MAX_REQUEST_BYTES => {
+                #[cfg(test)]
+                self.sent.lock().unwrap().push(line.clone());
+                if self.cmd_tx.send(OutboundCmd::Send(line)).is_ok() {
+                    return id;
+                }
+                "The agent connection has closed."
+            }
+            Ok(_) => protocol::REQUEST_TOO_LONG,
+            Err(_) => "Could not encode the agent request.",
+        };
+        // Complete the same pending action even if the request never left the app.
+        let packet = AgentPacket::Reply(Arc::new(Response::error(id, reason)));
+        let _ = self.msg_tx.send(AppMsg::Agent(AgentEvent::Packet(Box::new(packet))));
         id
     }
 
@@ -203,7 +218,7 @@ pub fn choose_transport(opts: &LaunchOptions, custom_support_dir: bool, shell: &
     if opts.agent_mode == Some(AgentMode::Socket)
         || opts.fake_agent.is_some()
         || custom_support_dir
-        || std::env::var("GUESTHOUSE_AGENT").ok().as_deref() == Some("socket")
+        || guesthouse_core::environment::text("GUESTHOUSE_AGENT").as_deref() == Some("socket")
         || !shell.is_signed_build()
     {
         return AgentTransport::Socket;
@@ -437,12 +452,8 @@ fn spawn_socket_agent(support_dir: &Path, fake_agent: Option<&Path>) -> Result<(
     } else {
         locate_agent_binary().ok_or_else(|| "guesthouse-agent helper not found".to_string())?
     };
-    let mut cmd = Command::new(&bin);
-    cmd.arg("--socket")
-        .env("GUESTHOUSE_SUPPORT_DIR", support_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut cmd = guesthouse_core::environment::Child::Agent(support_dir).command(&bin);
+    cmd.arg("--socket").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     cmd.spawn().map_err(|e| format!("failed to launch {}: {e}", bin.display()))?;
     Ok(())
 }
@@ -462,6 +473,9 @@ fn locate_agent_binary() -> Option<PathBuf> {
             }
         }
     }
+    if guesthouse_core::environment::isolated() {
+        return None;
+    }
     let app_helper = PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-agent");
     app_helper.is_file().then_some(app_helper)
 }
@@ -471,6 +485,28 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
+
+    #[test]
+    fn an_oversize_request_finishes_its_action_without_disconnect_or_replay() {
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = flume::unbounded();
+        let client = AgentClient {
+            transport: AgentTransport::Xpc,
+            next_id: AtomicU64::new(7),
+            cmd_tx,
+            msg_tx,
+            app_identity: None,
+            sent: Default::default(),
+        };
+        let id = client.send(Op::Pause { machine: "ü".repeat(protocol::MAX_REQUEST_BYTES / 2) });
+        assert!(cmd_rx.is_empty());
+        let AppMsg::Agent(AgentEvent::Packet(packet)) = msg_rx.try_recv().unwrap() else { panic!() };
+        let AgentPacket::Reply(reply) = *packet else { panic!() };
+        assert_eq!(reply.id, id);
+        assert_eq!(reply.error.as_deref(), Some(protocol::REQUEST_TOO_LONG));
+        assert_eq!(client.send(Op::List), id + 1);
+        assert!(matches!(cmd_rx.try_recv(), Ok(OutboundCmd::Send(_))));
+    }
 
     #[test]
     fn shutdown_after_a_request_skips_the_connection_attempt() {

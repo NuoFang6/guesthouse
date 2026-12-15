@@ -8,12 +8,16 @@ use serde::{Deserialize, Serialize};
 
 use super::Shell;
 
-/// Keychain service matching `PasswordKeychain.swift`.
-pub fn keychain_service(custom_support_dir: bool) -> &'static str {
-    if custom_support_dir {
+/// Keep old installs readable, but never fall back to another VM's password for a new one.
+pub fn keychain_service(custom_support_dir: bool, keychain_id: Option<[u8; 16]>) -> String {
+    let base = if custom_support_dir {
         "com.ruxn.guesthouse.guest-account.test"
     } else {
         "com.ruxn.guesthouse.guest-account"
+    };
+    match keychain_id {
+        Some(id) => format!("{base}.{:032x}", u128::from_be_bytes(id)),
+        None => base.into(),
     }
 }
 

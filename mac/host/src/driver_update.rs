@@ -242,7 +242,16 @@ fn ask_with_serial(
     let guest = state::load(m.folder).map(|info| info.guest);
     let published = guest.and_then(|guest| published_version(m.support, guest));
     let facts = facts_of(m, running, installed.as_deref(), published.as_deref());
-    let wanted = clipboard_parts::wanted(m.folder, guest);
+    let mut wanted = clipboard_parts::wanted(m.folder, guest);
+    // Refresh the bundled binary on every Windows driver install, even when
+    // this machine already has the current clipboard protocol.
+    if action != Action::Clipboard
+        && guest == Some(Guest::Windows)
+        && crate::install::windows::osmose_helper().is_some()
+        && !wanted.contains(&clipboard_parts::Part::ClipboardHelper)
+    {
+        wanted.push(clipboard_parts::Part::ClipboardHelper);
+    }
     let offered = if action == Action::Clipboard {
         let carried = request::pending(m.folder).is_some_and(|p| !p.parts.is_empty());
         clipboard_parts::offer(&facts, &wanted, carried)
@@ -254,6 +263,16 @@ fn ask_with_serial(
             let parts = clipboard_parts::gather(&wanted, serial, transport, &downloads(m.support));
             if parts.parts.is_empty() {
                 return Err(parts.left_out.unwrap_or_else(|| "The clipboard's parts are already in.".into()));
+            }
+            // The serial driver may have taken a while to download. Recheck
+            // the machine and its pending stick just as for graphics updates.
+            let live = crate::process::read_file(&m.run_folder.join(crate::agent::PID_FILE))
+                .is_some_and(|pid| crate::process::is_running(&pid));
+            let facts = facts_of(m, live, installed.as_deref(), published.as_deref());
+            let offer = clipboard_parts::offer(&facts, &wanted, false)
+                .ok_or_else(|| offer::NOT_INSTALLED_HERE.to_owned())?;
+            if let Some(reason) = offer.off_because {
+                return Err(reason.into());
             }
             request::prepare(m.folder, guest, None, &parts, action, now_seconds, make_stick)
         }

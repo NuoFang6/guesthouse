@@ -28,7 +28,7 @@ typedef struct Pending {
 typedef struct GuesthouseFS {
     VirtIODevice parent;
     char *path;
-    bool writable, project;
+    bool writable, project, quarantine;
     VirtQueue *queues[2];
     Pending slots[FS_DEPTH], *sending;
     unsigned count;
@@ -348,6 +348,9 @@ static void realize(DeviceState *dev, Error **errp)
     if (fs->project) {
         mode = fs->writable ? "--sandbox-project-rw" : "--sandbox-project";
     }
+    if (fs->writable && fs->quarantine) {
+        mode = fs->project ? "--sandbox-project-quarantine-rw" : "--sandbox-quarantine-rw";
+    }
     g_autofree char *mode_arg = g_strdup(mode);
     char *args[] = { service, mode_arg, fs->path, NULL };
     char *env[] = { NULL };
@@ -390,6 +393,7 @@ static const Property props[] = {
     DEFINE_PROP_STRING("path", GuesthouseFS, path),
     DEFINE_PROP_BOOL("writable", GuesthouseFS, writable, false),
     DEFINE_PROP_BOOL("project", GuesthouseFS, project, false),
+    DEFINE_PROP_BOOL("quarantine", GuesthouseFS, quarantine, false),
 };
 
 static void fs_class(ObjectClass *oc, const void *data)

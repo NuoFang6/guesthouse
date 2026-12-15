@@ -218,9 +218,11 @@ mod tests {
             for response in [reply_idle, reply_busy] {
                 let (stream, _) = listener.accept().unwrap();
                 let mut line = String::new();
-                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
-                let mut writer = stream;
-                writeln!(writer, "{response}").unwrap();
+                let mut reader = BufReader::new(stream);
+                reader.read_line(&mut line).unwrap();
+                writeln!(reader.get_mut(), "{response}").unwrap();
+                // macOS rejects a new read timeout once the peer has closed.
+                assert!(reader.fill_buf().unwrap().is_empty());
             }
         });
 

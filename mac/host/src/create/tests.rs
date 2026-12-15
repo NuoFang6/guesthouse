@@ -97,6 +97,21 @@ fn linux_iso_refuses_invalid_media_or_disk_sizes_before_making_a_machine() {
     assert!(create_linux_iso(&machines, &request, 8).unwrap_err()[0].contains("ISO"));
     request.disk = s.0.join("missing.iso");
     assert!(create_linux_iso(&machines, &request, 8).is_err());
+    // A file that ends before its volume descriptor, one that ends inside it, one whose words are
+    // a sector off, and a folder: each is refused by the five bytes read, and none is read further.
+    let mut early = vec![0u8; 17 * 2048];
+    early[15 * 2048 + 1..15 * 2048 + 6].copy_from_slice(b"CD001");
+    for (name, bytes) in [
+        ("empty.iso", &[][..]),
+        ("short.iso", &[0; 16 * 2048][..]),
+        ("cut.iso", &b"\x01CD0"[..]),
+        ("early.iso", &early[..]),
+    ] {
+        request.disk = s.source(name, bytes);
+        assert!(create_linux_iso(&machines, &request, 8).unwrap_err()[0].contains("ISO"), "{name}");
+    }
+    request.disk = s.0.clone();
+    assert!(create_linux_iso(&machines, &request, 8).is_err(), "a folder is no disc");
     assert_eq!(fs::read_dir(&machines).unwrap().count(), 0);
 }
 

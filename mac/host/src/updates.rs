@@ -11,7 +11,7 @@
 use guesthouse_update_check::{Found, LONGEST, found, parse};
 use serde::Deserialize;
 use serde_json::json;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Where a Mac release publishes the file.
 pub const LATEST_URL: &str = "https://files.ruxn.com/p/guesthouse/guesthouse-macos-latest.json";
@@ -27,6 +27,9 @@ pub const NIGHTLY_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-nightly/
 /// Where to go when the file names no release page.
 pub const WEBSITE: &str = "https://guesthouse.ruxn.com";
 const FETCH_SECONDS: &str = "20";
+/// The system's own curl, by its full path: a `curl` earlier in `PATH` must not fetch what the
+/// app then installs.
+pub(crate) const CURL: &str = "/usr/bin/curl";
 const MAX_FILENAME_LEN: usize = 200;
 
 /// Verified download metadata parsed from a stable or nightly Mac release manifest.
@@ -102,8 +105,10 @@ pub fn parse_download(latest_file: &str, nightly: bool) -> Option<DownloadInfo> 
 /// The latest file, fetched with the system's curl: https only, a time limit, and no more than the
 /// file can be.
 fn fetch_latest(url: &str) -> Option<String> {
-    let output = Command::new("curl")
-        .args(["--fail", "--silent", "--location", "--proto", "=https", "--max-time", FETCH_SECONDS])
+    let output = crate::environment::Child::Tool
+        .command(CURL)
+        .args(["--fail", "--silent", "--location", "--proto", "=https", "--proto-redir", "=https"])
+        .args(["--max-time", FETCH_SECONDS])
         .args(["--max-filesize", &LONGEST.to_string(), url])
         .stdin(Stdio::null())
         .stderr(Stdio::null())

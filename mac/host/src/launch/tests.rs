@@ -505,10 +505,12 @@ fn windows_shared_folder_adds_guestfwd_keeps_loopback_off_and_passes_key_in_env(
     win.shared_folder = Some(SharedFolder {
         path: PathBuf::from("/Users/alex/Shared Files"),
         read_only: true,
+        quarantine: false,
         way: ShareWay::WebDav {
             program: PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-share"),
             key: "secretkey123".into(),
             socket: false,
+            folders: vec![],
         },
     });
     let args = qemu_args(&win);
@@ -524,6 +526,10 @@ fn windows_shared_folder_adds_guestfwd_keeps_loopback_off_and_passes_key_in_env(
             ("SHARE", "/Users/alex/Shared Files".to_string()),
             ("SHARE_KEY", "secretkey123".to_string()),
             ("SHARE_ACCESS", "read-only".to_string()),
+            (
+                "SHARE_DRIVE_STATUS",
+                win.run_dir.join(guesthouse_share_core::drive::STATUS).display().to_string()
+            ),
         ]
     );
 }
@@ -534,10 +540,12 @@ fn windows_shared_folder_server_keeps_the_key_and_folder_out_of_qemu() {
     win.shared_folder = Some(SharedFolder {
         path: "/Users/alex/My Shared Files".into(),
         read_only: false,
+        quarantine: false,
         way: ShareWay::WebDav {
             program: "/helpers/guesthouse-share".into(),
             key: "secretkey123".into(),
             socket: true,
+            folders: vec![],
         },
     });
     let args = qemu_args(&win);
@@ -554,17 +562,35 @@ fn linux_shared_folder_adds_fw_cfg_and_virtio_9p_device() {
     linux.shared_folder = Some(SharedFolder {
         path: PathBuf::from("/Users/alex/Work,Temp"),
         read_only: true,
+        quarantine: false,
         way: ShareWay::Virtio9p { mount_tag: SHARE_MOUNT_TAG.into() },
     });
     let args = qemu_args(&linux);
     assert!(args.contains(&format!("name={SHARE_FILE},string={SHARE_MOUNT_TAG}")));
     assert!(
         args.contains(
-            &"local,id=share,path=/Users/alex/Work,,Temp,security_model=none,readonly=on".to_string()
+            &"local,id=share,path=/Users/alex/Work,,Temp,security_model=mapped-xattr,fmode=0600,dmode=0700,readonly=on".to_string()
         )
     );
     assert!(args.contains(&format!("virtio-9p-pci,fsdev=share,mount_tag={SHARE_MOUNT_TAG}")));
     assert!(qemu_env(&linux).is_empty());
+    linux.shared_folder.as_mut().unwrap().read_only = false;
+    let args = qemu_args(&linux);
+    assert!(
+        args.contains(
+            &"local,id=share,path=/Users/alex/Work,,Temp,security_model=mapped-xattr,fmode=0600,dmode=0700"
+                .to_string()
+        )
+    );
+    assert!(!args.iter().any(|arg| arg.contains("security_model=none")));
+    linux.shared_folder.as_mut().unwrap().quarantine = true;
+    assert!(
+        qemu_args(&linux)
+            .iter()
+            .any(|arg| arg.ends_with(",security_model=mapped-xattr-quarantine,fmode=0600,dmode=0700"))
+    );
+    linux.shared_folder.as_mut().unwrap().read_only = true;
+    assert!(!qemu_args(&linux).iter().any(|arg| arg.contains("quarantine")));
 }
 
 #[test]
@@ -579,6 +605,7 @@ fn virtiofs_project_files_do_not_change_the_mount_tag_or_write_access() {
         vm.shared_folder = Some(SharedFolder {
             path: PathBuf::from("/Users/alex/Shared, Files"),
             read_only,
+            quarantine: false,
             way: ShareWay::VirtioFs { project_files },
         });
         let args = qemu_args(&vm);
@@ -587,6 +614,8 @@ fn virtiofs_project_files_do_not_change_the_mount_tag_or_write_access() {
             args.contains(&format!("guesthouse-fs-pci,id=share,path=/Users/alex/Shared,, Files{options}"))
         );
         assert!(!args.iter().any(|a| a.contains("virtio-9p") || a == "-fsdev"));
+        vm.shared_folder.as_mut().unwrap().quarantine = true;
+        assert_eq!(qemu_args(&vm).iter().any(|arg| arg.ends_with(",quarantine=on")), !read_only);
         let windows = Launch { kind: WINDOWS.into(), ..vm.clone() };
         assert!(!qemu_args(&windows).iter().any(|a| a.contains(VIRTIOFS_TAG)));
     }

@@ -20,6 +20,17 @@ fn the_text_is_pretty_json_and_a_line_end() {
 }
 
 #[test]
+fn a_size_limit_includes_the_newline_and_preserves_the_previous_file() {
+    let folder = folder("limit");
+    let path = folder.join("settings.json");
+    write_json_bounded(&path, &true, 5).unwrap();
+    assert!(write_json_bounded(&path, &false, 5).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "true\n");
+    assert!(!with_suffix(&path, ".new").exists());
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn a_file_there_is_replaced_whole() {
     let folder = folder("replace");
     fs::create_dir_all(&folder).unwrap();

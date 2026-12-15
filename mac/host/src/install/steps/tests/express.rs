@@ -118,6 +118,9 @@ fn express_verifies_tools_before_releasing_the_stick_and_retries_without_reinsta
     );
     assert_eq!(crate::driver_version::reported_version(&folder).as_deref(), Some("0.3.240"));
     assert_eq!(driver_update::request::start_task(&folder), Some(1));
+    let check = done.windows_tools.unwrap();
+    assert_eq!(check.ssh, crate::guest_channel::health::State::Missing);
+    assert_eq!(crate::install::state::load(&folder).unwrap().windows_tools, Some(check));
     assert!(!folder.join("stick.img").exists());
     for key in ["installer", "answer_disc", "installer_language", "installer_driver", "stick"] {
         assert!(machine_file(&world).get(key).is_none());
@@ -220,6 +223,7 @@ fn express_repair_uses_only_the_latest_logon_and_preserves_a_confirmed_update_ta
     assert_eq!(done.state, Phase::Done);
     let folder = world.machines.join("m");
     assert_eq!(driver_update::request::start_task(&folder), Some(1));
+    assert!(done.windows_tools.is_none());
     assert!(crate::driver_version::reported_version(&folder).is_none());
     assert!(crate::guest_channel::reported_helper(&folder).is_none());
     fs::remove_dir_all(world.root).unwrap();

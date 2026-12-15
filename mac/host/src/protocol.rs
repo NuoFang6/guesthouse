@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 /// The protocol's version. A request that names another is refused.
 pub const VERSION: u32 = 1;
 
+/// One UTF-8 request, excluding the socket's newline. XPC carries the same JSON.
+pub const MAX_REQUEST_BYTES: usize = 1 << 20;
+pub const REQUEST_TOO_LONG: &str = "The agent request exceeds 1 MiB. Shorten it and try again.";
+
 /// A guest account's password on its way to the answer files. Its debug form hides it, so a log
 /// line that prints a request never shows it.
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
@@ -61,6 +65,12 @@ pub enum Op {
         /// The guesthouse-share helper binary, for Windows shared folders.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         share_program: Option<String>,
+    },
+    /// Apply this machine's saved close action. A viewer has no global shutdown preference.
+    Close {
+        machine: String,
+        #[serde(default)]
+        shutdown_by_default: bool,
     },
     /// Asks the guest to power off.
     Shutdown { machine: String },
@@ -134,9 +144,18 @@ pub enum Op {
         /// Keep the licence and account prompts in Windows Setup. No credentials are sent.
         #[serde(default)]
         windows_express: bool,
+        /// Keep signing in after unattended Windows setup (automation only).
+        #[serde(default)]
+        keep_windows_auto_logon: bool,
+        /// Exact Windows image approved in the sheet, also for retries. Absent for older clients.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        windows_sha256: Option<String>,
         /// Custom guest account name; left out, derived from the Mac user.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
+        /// Non-secret keychain item identifier scoped to this installation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keychain_id: Option<[u8; 16]>,
         /// The password of the guest's account, made by the app and kept in the Mac's Keychain.
         /// The agent holds it in memory and writes it to the answer files only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,6 +191,8 @@ pub enum Op {
     /// Reinstalls an existing stopped machine in place, erasing its disk and snapshots.
     StartOver {
         machine: String,
+        #[serde(default)]
+        keep_windows_auto_logon: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guest: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,6 +300,10 @@ pub struct MachineState {
     /// A live snapshot is in progress. The machine retains its running or paused state.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snapshotting: bool,
+    /// v1 apps treat unfamiliar states as Off. Give them the live state with
+    /// only Force Off available, and distinguish it here for newer clients.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub monitor_unresponsive: bool,
 }
 
 /// The graphics process of a run: started again in the place of one that ended, or lost.
@@ -303,10 +328,19 @@ impl GraphicsNews {
 }
 
 impl MachineState {
+    pub fn display_state(&self) -> &str {
+        if self.monitor_unresponsive { "unresponsive" } else { &self.state }
+    }
+
     pub fn new(machine: &str, status: &Status) -> MachineState {
         MachineState {
             machine: machine.to_string(),
-            state: status.name(),
+            monitor_unresponsive: *status == Status::Unresponsive,
+            state: if *status == Status::Unresponsive {
+                Status::ShuttingDown { stalled: true }.name()
+            } else {
+                status.name()
+            },
             reason: status.reason().map(String::from),
             failure: status.stage().map(|stage| {
                 match stage {
@@ -411,14 +445,22 @@ impl StateChange {
 /// Reads one request line. On failure the error carries the id when one could be read, so the
 /// answer can still say which request it is for.
 pub fn parse_request(line: &str) -> Result<Request, (u64, String)> {
-    let id = serde_json::from_str::<serde_json::Value>(line)
-        .ok()
-        .and_then(|value| value.get("id").and_then(|id| id.as_u64()))
-        .unwrap_or(0);
-    let request: Request =
-        serde_json::from_str(line).map_err(|error| (id, format!("not a request: {error}")))?;
+    if line.len() > MAX_REQUEST_BYTES {
+        return Err((0, REQUEST_TOO_LONG.into()));
+    }
+    let request: Request = serde_json::from_str(line).map_err(|error| {
+        // Only a failed decode needs a second pass to recover the request number.
+        let id = serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|value| value.get("id").and_then(|id| id.as_u64()))
+            .unwrap_or(0);
+        (id, format!("not a request: {error}"))
+    })?;
     if request.v != VERSION {
-        return Err((id, format!("protocol version {} is not understood, this is {VERSION}", request.v)));
+        return Err((
+            request.id,
+            format!("protocol version {} is not understood, this is {VERSION}", request.v),
+        ));
     }
     Ok(request)
 }
@@ -426,6 +468,15 @@ pub fn parse_request(line: &str) -> Result<Request, (u64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_transports_have_the_same_request_budget_in_bytes() {
+        let mut line = String::from(r#"{"v":1,"id":2,"op":"list","future":"ü"}"#);
+        line.push_str(&" ".repeat(MAX_REQUEST_BYTES - line.len()));
+        assert_eq!(parse_request(&line).unwrap().id, 2);
+        line.push(' ');
+        assert_eq!(parse_request(&line).unwrap_err(), (0, REQUEST_TOO_LONG.into()));
+    }
 
     #[test]
     fn reads_each_request() {

@@ -25,6 +25,9 @@ impl App {
             let id = m.machine.id.clone();
             self.force_off_machine(&id);
         }
+        if let Some((machine, program)) = self.pending_osmose.take() {
+            actions::apps::shortcuts::launch(self, machine, program);
+        }
         if let Some(target) = self.pending_screen.take()
             && let Some(m) = self.entry(&target)
         {
@@ -95,6 +98,9 @@ impl App {
                     let id = m.machine.id.clone();
                     self.force_off_machine(&id);
                 }
+            }
+            SecondLaunchAsk::Osmose(machine, program) => {
+                actions::apps::shortcuts::launch(self, machine, program)
             }
             SecondLaunchAsk::Screen(name) => {
                 if let Some(m) = self.entry(&name) {

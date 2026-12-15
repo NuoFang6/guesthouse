@@ -9,6 +9,11 @@ use super::{
 impl Agent {
     pub(super) fn shut_down(&self, id: &str, again: Option<StartAgain>) -> Result<(), String> {
         let (ticket, needs_cont) = self.ask(id, Event::ShutDown, again)?;
+        self.begin_power_off(id, ticket, needs_cont);
+        Ok(())
+    }
+
+    pub(super) fn begin_power_off(&self, id: &str, ticket: u64, needs_cont: bool) {
         let agent = self.clone();
         let id = id.to_string();
         thread::spawn(move || {
@@ -16,7 +21,6 @@ impl Agent {
                 agent.power_off(&id, ticket);
             }
         });
-        Ok(())
     }
 
     /// Starts a machine whose restart was asked for, now that it has stopped.

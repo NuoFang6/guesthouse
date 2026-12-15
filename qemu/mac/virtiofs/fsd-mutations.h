@@ -26,7 +26,7 @@ static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
     if ((mode & (07000 | required)) != required) {
         return -95;
     }
-    mode = project ? mode & 0700 : required;
+    unsigned host_mode = dir ? 0700 : 0600;
     Node *child = free_node();
     Handle *f = dir ? NULL : free_handle();
     if (!child || (!dir && !f)) {
@@ -34,12 +34,12 @@ static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
     }
     int fd;
     if (dir) {
-        if (mkdirat(parent->fd, name, mode)) {
+        if (mkdirat(parent->fd, name, host_mode)) {
             return file_error();
         }
         fd = openat(parent->fd, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     } else {
-        fd = openat(parent->fd, name, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode);
+        fd = openat(parent->fd, name, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, host_mode);
     }
     if (fd < 0) {
         return file_error();
@@ -48,6 +48,11 @@ static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
     if (fstat(fd, &st) || !allowed(&st) || !inside(parent)) {
         close(fd);
         return -5;
+    }
+    if ((!dir && mark_guest_file(fd)) || (project && set_project_mode(fd, mode))) {
+        int err = file_error();
+        close(fd);
+        return err;
     }
     pin_node(child, fd, &st);
     struct fuse_entry_out entry = { .nodeid = child->id, .generation = 1 };
@@ -181,7 +186,7 @@ static int set_attributes(Node *node, const struct fuse_setattr_in *in)
         if ((in->mode & (07000 | required)) != required) {
             return -95;
         }
-        return fchmod(node->fd, in->mode & 0700) ? file_error() : 0;
+        return set_project_mode(node->fd, in->mode) ? file_error() : 0;
     }
     if (!(mask & (FATTR_ATIME | FATTR_MTIME)) ||
         (mask & ~(FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW))) {

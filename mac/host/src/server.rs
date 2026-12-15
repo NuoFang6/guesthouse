@@ -10,6 +10,7 @@ use guesthouse_basics::capped_line::read_capped_line;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -39,10 +40,7 @@ impl From<io::Error> for ServeError {
 /// Answers on the socket at `path` until the agent has been idle for ten seconds. Takes the
 /// lock `path` + ".lock" first, so two agents never share a socket.
 pub fn serve(agent: &Agent, path: &Path) -> Result<(), ServeError> {
-    let lock = lock_file(&path.with_extension("lock"))?;
-    // The lock is the proof that no other agent owns this socket, so a file left there is stale.
-    let _ = fs::remove_file(path);
-    let listener = bind_owner_only(path)?;
+    let (listener, lock) = listen(path)?;
     listener.set_nonblocking(true)?;
     let mut idle_since = Instant::now();
     loop {
@@ -78,7 +76,7 @@ pub fn serve(agent: &Agent, path: &Path) -> Result<(), ServeError> {
         if !agent.is_idle() {
             idle_since = Instant::now();
         } else if idle_since.elapsed() >= IDLE_LIMIT {
-            let _ = fs::remove_file(path);
+            let _ = remove_socket(path);
             drop(lock);
             return Ok(());
         }
@@ -89,24 +87,32 @@ pub fn serve(agent: &Agent, path: &Path) -> Result<(), ServeError> {
 const SOCKET_MODE: u32 = 0o600;
 const FOLDER_MODE: u32 = 0o700;
 
-/// Binds the socket so that no other user can ever connect: the folder it is in is made owner-only,
-/// the socket is created under a umask that gives no one else anything, and its mode is set again
-/// after, in case the umask was not honoured.
-fn bind_owner_only(path: &Path) -> io::Result<UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
+/// Prepare the folder before opening the lock, including on the first launch.
+fn listen(path: &Path) -> Result<(UnixListener, File), ServeError> {
     if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
         fs::create_dir_all(folder)?;
         fs::set_permissions(folder, fs::Permissions::from_mode(FOLDER_MODE))?;
     }
-    // SAFETY: umask only changes this process's file creation mask; it is put back at once, and the
-    // agent has started no other thread that creates files when it binds.
-    let before = unsafe { libc::umask(0o077) };
-    let bound = UnixListener::bind(path);
-    // SAFETY: as above.
-    unsafe { libc::umask(before) };
-    let listener = bound?;
+    let lock = lock_file(&path.with_extension("lock"))?;
+    remove_socket(path)?;
+    // The private parent protects the socket until chmod. Other threads may already
+    // be watching adopted machines, so leave the process-wide umask alone.
+    let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(SOCKET_MODE))?;
-    Ok(listener)
+    Ok((listener, lock))
+}
+
+/// Only while holding the agent lock. Leave an unrelated entry in place.
+fn remove_socket(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("The agent needs a socket at {}. Move the existing item first.", path.display()),
+        )),
+    }
 }
 
 /// Whether the program on the other end of `stream` runs as the user this agent runs as.
@@ -119,7 +125,17 @@ fn peer_is_this_user(stream: &UnixStream) -> bool {
 }
 
 fn lock_file(path: &Path) -> Result<File, ServeError> {
-    let file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::other("expected a regular agent lock file with one name").into());
+    }
     // SAFETY: flock on a descriptor we own; the lock goes when the file is closed.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = io::Error::last_os_error();
@@ -129,11 +145,12 @@ fn lock_file(path: &Path) -> Result<File, ServeError> {
             error.into()
         });
     }
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(file)
 }
 
-/// The longest line the agent's socket is read for.
-const MOST_LINE: usize = 1 << 20;
+/// The longest response or event read by a socket client.
+const MOST_REPLY: usize = 1 << 20;
 
 /// One connection: a writer thread owns the socket's output, so answers and events never mix
 /// in the middle of a line.
@@ -145,7 +162,7 @@ fn talk(agent: &Agent, stream: UnixStream) {
     let subscription = agent.subscribe(sender.clone());
     thread::spawn(move || write_lines(output, receiver));
     let mut reader = BufReader::new(stream);
-    while let Ok(Some(line)) = read_capped_line(&mut reader, MOST_LINE) {
+    while let Ok(Some(line)) = read_capped_line(&mut reader, crate::protocol::MAX_REQUEST_BYTES) {
         if line.trim().is_empty() {
             continue;
         }
@@ -223,7 +240,7 @@ impl Drop for Connection {
 
 fn read_lines(input: UnixStream, sender: Sender<io::Result<String>>) {
     let mut reader = BufReader::new(input);
-    while let Some(line) = read_capped_line(&mut reader, MOST_LINE).transpose() {
+    while let Some(line) = read_capped_line(&mut reader, MOST_REPLY).transpose() {
         let failed = line.is_err();
         if sender.send(line).is_err() || failed {
             return;
@@ -234,4 +251,33 @@ fn read_lines(input: UnixStream, sender: Sender<io::Result<String>>) {
 
 fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "the agent closed the connection")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_start_competition_and_stale_socket_recovery() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("support/agent.sock");
+        let owner = listen(&path).unwrap();
+        assert_eq!(fs::metadata(path.with_extension("lock")).unwrap().mode() & 0o777, 0o600);
+        assert!(matches!(listen(&path), Err(ServeError::AlreadyRunning)));
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_socket());
+        drop(owner);
+        let _next = listen(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, SOCKET_MODE);
+    }
+
+    #[test]
+    fn a_non_socket_is_preserved_and_named_in_the_error() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("agent.sock");
+        fs::write(&path, "keep").unwrap();
+        let ServeError::Io(e) = listen(&path).unwrap_err() else { panic!("no other agent") };
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert!(e.to_string().contains("agent.sock"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
+    }
 }

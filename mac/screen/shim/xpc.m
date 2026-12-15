@@ -116,7 +116,11 @@ void gh_screen_xpc_send(void *raw, const char *line) {
 
 void gh_screen_xpc_fetch_sync_event(void *raw, const char *service, gh_screen_xpc_event_cb cb, void *ctx) {
     if (!cb) return;
+#ifdef GH_DEVELOPMENT
     const char *disabled = getenv("GUESTHOUSE_NO_FRAME_SYNC_BROKER");
+#else
+    const char *disabled = NULL;
+#endif
     if (!raw || !service || (disabled && strcmp(disabled, "1") == 0)) {
         cb(ctx, NULL);
         return;

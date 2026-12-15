@@ -15,16 +15,16 @@
 //! - It is tracked by pid and start time in `host.pid` in the run folder, like QEMU and rmhost,
 //!   and found again by a new agent. Its output is `host.out`, as run.sh keeps it.
 
-use super::{Agent, REASON_LIMIT, lock};
+use super::{Agent, diagnostics, lock};
 use crate::launch::{self, Launch};
 use crate::process::{self, Pid};
 use crate::state::{Ending, Event, Status};
 use crate::tools::{self, Tool};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -95,9 +95,10 @@ impl Agent {
         ] {
             let _ = fs::remove_file(stale);
         }
-        let log =
-            File::create(run_dir.join(HOST_LOG)).map_err(|e| format!("cannot write {HOST_LOG}: {e}"))?;
-        let mut child = Command::new(host)
+        let log = crate::agent_log::output(&run_dir.join(HOST_LOG), false)
+            .map_err(|e| format!("cannot write {HOST_LOG}: {e}"))?;
+        let mut child = crate::environment::Child::Graphics
+            .command(host)
             .args(launch::host_args(launch))
             .current_dir(run_dir)
             .stdin(Stdio::null())
@@ -222,19 +223,19 @@ impl Agent {
             slot.host_restarts.push(now);
         }
         let line = last_line(&run_dir.join(HOST_LOG)).unwrap_or_else(|| "it ended".into());
-        let spawned =
-            OpenOptions::new().append(true).create(true).open(run_dir.join(HOST_LOG)).and_then(|log| {
-                Command::new(&host)
-                    .args(&args)
-                    .arg("--resume")
-                    .arg(&keeper)
-                    .current_dir(run_dir)
-                    .stdin(Stdio::null())
-                    .stdout(log.try_clone()?)
-                    .stderr(log)
-                    .process_group(0)
-                    .spawn()
-            });
+        let spawned = crate::agent_log::output(&run_dir.join(HOST_LOG), true).and_then(|log| {
+            crate::environment::Child::Graphics
+                .command(&host)
+                .args(&args)
+                .arg("--resume")
+                .arg(&keeper)
+                .current_dir(run_dir)
+                .stdin(Stdio::null())
+                .stdout(log.try_clone()?)
+                .stderr(log)
+                .process_group(0)
+                .spawn()
+        });
         let mut child = match spawned {
             Ok(child) => child,
             Err(error) => {
@@ -338,7 +339,5 @@ fn is_socket(path: &Path) -> bool {
 
 /// The last line of a file that is not blank, cut to a reasonable length.
 fn last_line(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    let line = text.lines().rev().map(str::trim).find(|line| !line.is_empty())?;
-    Some(line.chars().take(REASON_LIMIT).collect())
+    diagnostics::last(path, 0, None, "")
 }

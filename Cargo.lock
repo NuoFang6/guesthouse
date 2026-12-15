@@ -2438,6 +2438,8 @@ name = "guesthouse-clipboard-core"
 version = "0.20.1"
 dependencies = [
  "guesthouse-basics",
+ "png 0.18.1",
+ "serde",
  "serde_json",
  "sha2",
 ]
@@ -2612,8 +2614,10 @@ dependencies = [
  "guesthouse-answers-core",
  "guesthouse-basics",
  "guesthouse-carry-core",
+ "guesthouse-catalog-core",
  "guesthouse-clipboard-core",
  "guesthouse-guest-names-core",
+ "guesthouse-helper-mac",
  "guesthouse-idle-core",
  "guesthouse-mcp-core",
  "guesthouse-recipes-core",
@@ -2856,6 +2860,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2952,6 +2957,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "guesthouse-basics",
+ "guesthouse-clipboard-core",
  "raw-window-handle",
  "serde",
  "serde_json",

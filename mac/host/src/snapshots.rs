@@ -280,6 +280,20 @@ pub fn list(machines: &Path, id: &str) -> Result<Vec<Shown>, String> {
         .collect())
 }
 
+/// Starting and copying a stopped machine must exclude one another even when
+/// guesthouse-vm works without the agent. Lock the stable machine directory:
+/// machine.json is replaced on edits and there may be no snapshots folder yet.
+/// Keep this through the clones or until the new PID is visible to other clients.
+pub(crate) fn lock_stopped(machines: &Path, machine: &Machine) -> Result<File, String> {
+    let dir = File::open(&machine.folder).map_err(|e| format!("Cannot open {}: {e}", machine.folder))?;
+    dir.try_lock().map_err(|e| match e {
+        fs::TryLockError::WouldBlock => format!("{} is starting or taking a snapshot.", machine.name),
+        fs::TryLockError::Error(error) => format!("Cannot lock {}: {error}", machine.folder),
+    })?;
+    refuse_running(machines, machine)?;
+    Ok(dir)
+}
+
 /// Takes a snapshot of the stopped machine `id` called `name`, at `now` in seconds since 1970, and
 /// says its ID. The clones are made in a folder of their own that becomes the snapshot's only once
 /// all of them are there, and the snapshot counts once the index names it.
@@ -297,6 +311,7 @@ fn take_with(
 ) -> Result<Taken, String> {
     let machine = store::find(machines, id)?;
     let place = Place::of(&machine)?;
+    let _stopped = hold.is_none().then(|| lock_stopped(machines, &machine)).transpose()?;
     let _held = lock(&place.snapshots)?;
     if hold.is_some() {
         refuse_installing(&machine)?;
@@ -307,7 +322,7 @@ fn take_with(
         }
         remove_going_back_clones(&place);
     } else {
-        refuse_unless_stopped(machines, &machine)?;
+        refuse_installing(&machine)?;
         finish_going_back_in(&place)?;
     }
     let mut index = read_index(&place.snapshots)?;
@@ -477,11 +492,16 @@ fn remove_going_back_clones(place: &Place) {
 /// whose install hasn't finished: a disk being written can't be cloned whole, and one put back from
 /// under a running guest would be wrecked.
 pub(crate) fn refuse_unless_stopped(machines: &Path, machine: &Machine) -> Result<(), String> {
+    refuse_running(machines, machine)?;
+    refuse_installing(machine)
+}
+
+fn refuse_running(machines: &Path, machine: &Machine) -> Result<(), String> {
     let pid_file = store::run_folder(machines, &machine.id).join(PID_FILE);
     if process::read_file(&pid_file).is_some_and(|pid| process::is_running(&pid)) {
         return Err(format!("Shut {} down first.", machine.name));
     }
-    refuse_installing(machine)
+    Ok(())
 }
 
 /// Refuses a machine whose install hasn't finished: its disk is the installer's to write, and the

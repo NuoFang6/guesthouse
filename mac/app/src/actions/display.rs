@@ -66,13 +66,23 @@ pub fn act(app: &mut App, action: DisplayAction) {
         }
         DisplayAction::Toggle(sw) => toggle(app, &id, sw),
         DisplayAction::Choose(choice, idx) => choose(app, choice, idx),
-        DisplayAction::InstallDriver => {
+        DisplayAction::InstallDriver | DisplayAction::UpdateWindowsTools => {
             let Some(info) = app.driver_cache.get(&id) else { return };
-            let Some(action) = info.action else { return };
+            let tools = action == DisplayAction::UpdateWindowsTools;
+            let action = if tools {
+                if entry.machine.kind != "windows" || info.tools_offer != Some(true) || entry.is_installing()
+                {
+                    return;
+                }
+                driver_update::offer::Action::Clipboard
+            } else {
+                let Some(action) = info.action else { return };
+                action
+            };
             if entry.is_busy()
                 || !app.agent_connected
                 || app.driver_checks.preparing.is_some()
-                || info.disabled_reason.is_some()
+                || (!tools && info.disabled_reason.is_some())
             {
                 return;
             }
@@ -94,7 +104,13 @@ pub fn act(app: &mut App, action: DisplayAction) {
                     now,
                     &mut stick::make,
                 )
-                .map(|p| Some(format!("Driver {} queued for next start", p.version)));
+                .map(|p| {
+                    Some(if tools {
+                        "Windows Tools queued for next start".into()
+                    } else {
+                        format!("Driver {} queued for next start", p.version)
+                    })
+                });
                 let _ = tx.send(AppMsg::JobFinished {
                     label: "Driver Update".into(),
                     machine: None,

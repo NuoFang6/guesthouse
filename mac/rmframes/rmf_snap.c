@@ -136,7 +136,6 @@ static void on_gone(void *ctx) {
 }
 
 static void on_refused(void *ctx, const char *reason) {
-    snap_state *st = (snap_state *)ctx;
     if (reason && *reason) {
         fprintf(stderr, "rmframes refused: %s\n", reason);
     }

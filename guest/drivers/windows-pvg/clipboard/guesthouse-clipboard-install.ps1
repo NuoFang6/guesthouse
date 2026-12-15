@@ -14,33 +14,64 @@ $runKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
 try {
     $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'guesthouse-clipboard.cs'), [Text.Encoding]::UTF8)
     New-Item -ItemType Directory -Force -Path $folder | Out-Null
+    $remove = Join-Path $folder 'guesthouse-remove.ps1'
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'guesthouse-remove.ps1') -Destination $remove -Force
     # A helper that runs holds its file. An update stops it; the next sign-in starts the new one.
-    Get-Process -Name guesthouse-clipboard -ErrorAction SilentlyContinue | Stop-Process -Force
+    foreach ($process in @(Get-Process -Name guesthouse-clipboard -ErrorAction SilentlyContinue)) {
+        if ($process.Path -eq $program) {
+            $process.Kill()
+            if (!$process.WaitForExit(5000)) { throw 'Clipboard is still in use' }
+        }
+    }
     Remove-Item -LiteralPath $program -Force -ErrorAction SilentlyContinue
     $references = 'System.Windows.Forms', 'System.Drawing', 'System.Web.Extensions.dll', 'System.Core.dll', 'Microsoft.CSharp.dll'
     Add-Type -TypeDefinition $source -ReferencedAssemblies $references -OutputAssembly $program `
         -OutputType WindowsApplication -IgnoreWarnings
     Set-ItemProperty -Path $runKey -Name GuesthouseClipboard -Value ('"{0}"' -f $program)
+
+    # Same limited group logon task as Guesthouse Display Resize. Never run
+    # the session executable directly from this elevated installer.
+    $sourceExe = Join-Path $PSScriptRoot 'GuesthouseOsmose.exe'
+    if (Test-Path -LiteralPath $sourceExe -PathType Leaf) {
+        $exe = Join-Path $folder 'GuesthouseOsmose.exe'
+        $task = 'Guesthouse Osmose'
+        $old = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+        if ($old) { Stop-ScheduledTask -InputObject $old }
+        foreach ($process in @(Get-Process GuesthouseOsmose -ErrorAction SilentlyContinue)) {
+            if ($process.Path -eq $exe -and !$process.WaitForExit(1500)) {
+                $process.Kill()
+                if (!$process.WaitForExit(5000)) { throw 'Osmose is still in use' }
+            }
+        }
+        Copy-Item -LiteralPath $sourceExe -Destination $exe -Force
+        if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $sourceExe).Hash) {
+            throw 'Osmose copy failed'
+        }
+        $migration = Join-Path $folder 'guesthouse-osmose-logon.ps1'
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'guesthouse-osmose-logon.ps1') -Destination $migration -Force
+        $options = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $migration
+        $prepare = New-ScheduledTaskAction -Execute "$PSHOME\powershell.exe" -Argument $options
+        $action = New-ScheduledTaskAction -Execute $exe
+        $trigger = New-ScheduledTaskTrigger -AtLogOn
+        $principal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel
+        Register-ScheduledTask -TaskName $task -Action @($prepare,$action) -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+        if (Get-Process explorer -ErrorAction SilentlyContinue) { Start-ScheduledTask -TaskName $task }
+    }
 } catch {
     exit 1
 }
 
-# The port is a device that virtio-win's serial driver makes in its own device setup class (its
-# GUID_DEVCLASS_PORT_DEVICE), and Windows gives each port the security that class names. The
-# driver's own choice, which Windows writes there when the class has none, lets only SYSTEM and
-# administrators in, and an administrator's ordinary programs run without that right, so the
-# helper was refused. This keeps those two and lets the people signed in at the machine
-# (INTERACTIVE, which takes in Remote Desktop) read and write, and nobody else. Windows keeps it
-# across restarts and updates of the serial driver, and each port made after this has it.
-$portClass = [Guid]'6FDE7547-1B65-48ae-B628-80BE62016026'
-$portSecurity = 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)'
+# Only this device, until removal or reboot. The SYSTEM agent renews the
+# individual grants on boot, including when vioser needed a restart.
+$portSecurity = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFW;;;IU)'
 $port = '\\.\Global\com.ruxn.guesthouse.clipboard'
 $interactive = 'S-1-5-4'
 
 Add-Type -Namespace Guesthouse -Name Port -MemberDefinition @'
-[DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-public static extern bool SetupDiSetClassRegistryPropertyW(ref Guid classGuid, uint property,
-    byte[] value, uint size, string machine, IntPtr reserved);
+[DllImport("advapi32.dll", SetLastError = true)]
+public static extern bool SetKernelObjectSecurity(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+    uint wanted, byte[] descriptor);
 [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
 public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name,
     uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
@@ -51,11 +82,16 @@ public static extern bool GetKernelObjectSecurity(Microsoft.Win32.SafeHandles.Sa
 
 # Whether the port, as it is now, lets the people signed in read and write it: $null when there
 # is no port to look at.
-function Test-OpenToPeople {
-    $READ_CONTROL = 0x20000; $OPEN_EXISTING = 3; $DACL_SECURITY_INFORMATION = 4
-    $handle = [Guesthouse.Port]::CreateFileW($port, $READ_CONTROL, 0, [IntPtr]::Zero, $OPEN_EXISTING, 0, [IntPtr]::Zero)
+function Grant-Clipboard {
+    $ACCESS = 0x60000; # READ_CONTROL and WRITE_DAC
+    $OPEN_EXISTING = 3; $DACL_SECURITY_INFORMATION = 4
+    $handle = [Guesthouse.Port]::CreateFileW($port, $ACCESS, 0, [IntPtr]::Zero, $OPEN_EXISTING, 0, [IntPtr]::Zero)
     if ($handle.IsInvalid) { return $null }
     try {
+        $acl = New-Object Security.AccessControl.RawSecurityDescriptor $portSecurity
+        $bytes = New-Object byte[] $acl.BinaryLength
+        $acl.GetBinaryForm($bytes, 0)
+        if (![Guesthouse.Port]::SetKernelObjectSecurity($handle, $DACL_SECURITY_INFORMATION, $bytes)) { return $false }
         $descriptor = New-Object byte[] 4096
         $size = 0
         $read = [Guesthouse.Port]::GetKernelObjectSecurity($handle, $DACL_SECURITY_INFORMATION, $descriptor, 4096, [ref]$size)
@@ -78,31 +114,34 @@ function Test-OpenToPeople {
 }
 
 try {
-    $SPCRP_SECURITY_SDS = 0x18
-    $value = [Text.Encoding]::Unicode.GetBytes($portSecurity + [char]0)
-    $set = [Guesthouse.Port]::SetupDiSetClassRegistryPropertyW([ref]$portClass, $SPCRP_SECURITY_SDS,
-        $value, $value.Length, $null, [IntPtr]::Zero)
-    if (-not $set) { exit 2 }
-
-    # A port made before has the old security until its serial device makes it again, so each
-    # serial device with a port restarts now, while no helper holds the port.
-    $ports = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
-        Where-Object { $_.InstanceId -like ('{{{0}}}\*' -f $portClass) })
-    $serialDevices = @($ports | ForEach-Object {
-        (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_Parent).Data
-    } | Sort-Object -Unique)
-    foreach ($device in $serialDevices) { & pnputil.exe /restart-device $device | Out-Null }
-
-    # The class's word is not taken alone: when there is a port, it must be open to people. It is
-    # made again within moments of the restart. Without one (no serial driver running yet) there
-    # is nothing to look at, and the port gets the class's security when it is made.
-    $open = Test-OpenToPeople
-    for ($try = 1; $try -lt 10 -and $null -eq $open -and $serialDevices.Count -gt 0; $try++) {
-        Start-Sleep -Milliseconds 500
-        $open = Test-OpenToPeople
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $remove -ResetPortClassOnly | Out-Null
+    $reset = $LASTEXITCODE
+    if ($reset -notin 0,3) { exit 2 }
+    if ((Grant-Clipboard) -eq $false) { exit 2 }
+    # A slow update can finish after Explorer already ran the old Run entry.
+    # Start the replacement in that user's session with the same limited rights.
+    # Its per-session mutex also covers a concurrent Run launch. No logon trigger.
+    if ($reset -eq 0 -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'GHRUN.TXT'))) {
+        $resume = 'Guesthouse Clipboard Resume'
+        $desktop = Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue |
+            Where-Object { $_.SessionId -gt 0 -and $_.UserName } | Select-Object -First 1
+        if ($desktop) {
+            $start = New-ScheduledTaskAction -Execute $program
+            $owner = New-ScheduledTaskPrincipal -UserId $desktop.UserName -LogonType Interactive -RunLevel Limited
+            $options = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+            Register-ScheduledTask -TaskName $resume -Action $start -Principal $owner -Settings $options -Force | Out-Null
+            try {
+                Start-ScheduledTask -TaskName $resume
+                for ($i = 0; $i -lt 20; $i++) {
+                    if (Get-Process guesthouse-clipboard -ErrorAction SilentlyContinue | Where-Object {
+                        $_.SessionId -eq $desktop.SessionId -and $_.Path -eq $program
+                    }) { break }
+                    Start-Sleep -Milliseconds 250
+                }
+            } finally { Unregister-ScheduledTask -TaskName $resume -Confirm:$false }
+        }
     }
-    if ($open -eq $false) { exit 2 }
-} catch {
-    exit 2
-}
-exit 0
+    # Recreate every device after undoing the old class-wide policy, including
+    # the agent port which the old agent may still be holding exclusively.
+    exit $reset
+} catch { exit 2 }

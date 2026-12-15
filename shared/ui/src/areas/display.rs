@@ -176,6 +176,9 @@ pub enum DisplayAction {
     Explain(String),
     /// Install Guesthouse's display driver in the running Windows.
     InstallDriver,
+    /// Queue the Windows session tools on the existing update stick.
+    #[cfg(target_os = "macos")]
+    UpdateWindowsTools,
 }
 
 /// The area's text fields, as `TextFieldId::Display`.

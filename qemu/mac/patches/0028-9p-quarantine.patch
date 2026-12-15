@@ -1,0 +1,92 @@
+Subject: [PATCH] 9p: opt into quarantine for files written by Linux on macOS
+
+--- a/hw/9pfs/9p-local.c
++++ b/hw/9pfs/9p-local.c
+@@ -505,6 +505,31 @@
+ static int local_closedir(FsContext *ctx, V9fsFidOpenState *fs)
+ {
+     return closedir(fs->dir.stream);
++}
++
++/* Private export flag outside V9FS_SEC_MASK on the pinned QEMU. */
++#define V9FS_GUESTHOUSE_QUARANTINE 0x00001000
++
++static int local_mark_guest_file(FsContext *ctx, int fd, int dirfd,
++                                 const char *name)
++{
++#ifdef CONFIG_DARWIN
++    char mark[64];
++    int len;
++
++    if (!(ctx->export_flags & V9FS_GUESTHOUSE_QUARANTINE)) {
++        return 0;
++    }
++    len = snprintf(mark, sizeof(mark), "0083;%08llx;Guesthouse;",
++                   (unsigned long long)time(NULL));
++    if (fd >= 0) {
++        return fsetxattr(fd, "com.apple.quarantine", mark, len, 0, 0);
++    }
++    return fsetxattrat_nofollow(dirfd, name, "com.apple.quarantine",
++                                mark, len, 0);
++#else
++    return 0;
++#endif
+ }
+
+ static int local_open(FsContext *ctx, V9fsPath *fs_path,
+@@ -516,6 +541,11 @@
+     if (fd == -1) {
+         return -1;
+     }
++    if ((flags & O_ACCMODE) != O_RDONLY &&
++        local_mark_guest_file(ctx, fd, -1, NULL)) {
++        close_preserve_errno(fd);
++        return -1;
++    }
+     fs->fd = fd;
+     return fs->fd;
+ }
+@@ -689,6 +719,10 @@
+         if (err == -1) {
+             goto out;
+         }
++        err = local_mark_guest_file(fs_ctx, -1, dirfd, name);
++        if (err == -1) {
++            goto err_end;
++        }
+
+         if (fs_ctx->export_flags & V9FS_SM_MAPPED) {
+             err = local_set_xattrat(dirfd, name, credp);
+@@ -850,6 +884,10 @@
+         fs_ctx->export_flags & V9FS_SM_MAPPED_FILE) {
+         fd = openat_file(dirfd, name, flags, fs_ctx->fmode);
+         if (fd == -1) {
++            goto out;
++        }
++        if (local_mark_guest_file(fs_ctx, fd, -1, NULL)) {
++            close_preserve_errno(fd);
+             goto out;
+         }
+         credp->fc_mode = credp->fc_mode | S_IFREG;
+@@ -914,6 +952,10 @@
+                          fs_ctx->fmode);
+         if (fd == -1) {
+             goto out;
++        }
++        if (local_mark_guest_file(fs_ctx, fd, -1, NULL)) {
++            close_preserve_errno(fd);
++            goto err_end;
+         }
+         /* Write the oldpath (target) to the file. */
+         oldpath_size = strlen(oldpath);
+@@ -1556,6 +1598,10 @@
+     } else if (!strcmp(sec_model, "mapped") ||
+                !strcmp(sec_model, "mapped-xattr")) {
+         fse->export_flags |= V9FS_SM_MAPPED;
++#ifdef CONFIG_DARWIN
++    } else if (!strcmp(sec_model, "mapped-xattr-quarantine")) {
++        fse->export_flags |= V9FS_SM_MAPPED | V9FS_GUESTHOUSE_QUARANTINE;
++#endif
+     } else if (!strcmp(sec_model, "none")) {
+         fse->export_flags |= V9FS_SM_NONE;
+     } else if (!strcmp(sec_model, "mapped-file")) {

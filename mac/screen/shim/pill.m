@@ -404,6 +404,11 @@
     if (_cb.on_send_keys_index) _cb.on_send_keys_index(_cb.ctx, (int)item.tag);
 }
 
+- (void)sendClipboard:(id)sender {
+    (void)sender;
+    GHSendClipboard(self.window, _cb);
+}
+
 - (void)onMore:(id)sender {
     (void)sender;
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
@@ -425,6 +430,11 @@
         sendRoot.submenu = sub;
     }
     [menu addItem:sendRoot];
+    NSMenuItem *clip = [menu addItemWithTitle:@"Send Mac Clipboard to Guest"
+                                       action:@selector(sendClipboard:) keyEquivalent:@"v"];
+    clip.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+    clip.target = self;
+    clip.enabled = _hasInput && _cb.on_send_clipboard;
 
     NSMenuItem *displayRoot = [[NSMenuItem alloc] initWithTitle:@"Full Screen Display" action:nil keyEquivalent:@""];
     displayRoot.submenu = [[NSMenu alloc] initWithTitle:displayRoot.title];

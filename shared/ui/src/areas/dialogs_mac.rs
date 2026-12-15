@@ -29,7 +29,7 @@ pub(crate) fn mac_settings_rows(
     };
 
     let mut quit_row = div().flex().items_center().gap(px(4.0));
-    for (idx, label) in ["Ask", "Keep Running", "Shut Down All"].iter().enumerate() {
+    for (idx, label) in ["Ask", "Keep Running", "Shut Down"].iter().enumerate() {
         let active = mac.quit_behavior == idx;
         let e = emit();
         quit_row = quit_row.child(clickable_btn(
@@ -57,7 +57,7 @@ pub(crate) fn mac_settings_rows(
         .into_any_element(),
         setting_row(
             "When quitting Guesthouse",
-            "What to do if virtual machines are still running",
+            "For running machines set to Default in Advanced",
             quit_row.into_any_element(),
             p,
         )

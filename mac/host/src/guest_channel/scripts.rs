@@ -11,23 +11,107 @@ pub const LINUX_AGENT_FILE: &str = "guesthouse-guest-agent.py";
 /// Systemd unit file installed inside Ubuntu, Debian, and Fedora guests.
 pub const LINUX_SERVICE_FILE: &str = "guesthouse-guest-agent.service";
 
-pub const WIN_INSTALL_SCRIPT: &str = r#"# Guesthouse: installs and starts the virtio-serial guest agent task on Windows.
+/// Shared by the agent installer and the start task before either writes a script as SYSTEM.
+pub const WIN_LOCK_FOLDER: &str = include_str!("Protect-GuesthouseFolder.ps1");
+
+pub const WIN_INSTALL_SCRIPT: &str = concat!(
+    r#"# Guesthouse: installs and starts the virtio-serial guest agent task on Windows.
 param([string]$Drive)
 $ErrorActionPreference = 'Stop'
 $dir = 'C:\ProgramData\Guesthouse'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-$src = Join-Path $PSScriptRoot 'guesthouse-agent.ps1'
+"#,
+    include_str!("Protect-GuesthouseFolder.ps1"),
+    r#"$src = Join-Path $PSScriptRoot 'guesthouse-agent.ps1'
 $dst = Join-Path $dir 'guesthouse-agent.ps1'
-Copy-Item -Force $src $dst
+if (Get-ScheduledTask -TaskName GuesthouseAgentRestart -ErrorAction SilentlyContinue) {
+    throw 'Helper recovery in progress'
+}
+$pattern = '(?m)^\$helperVersion = (\d+)\s*$'
+if ([IO.File]::ReadAllText($src) -notmatch $pattern) { throw 'Missing agent version' }
+$version = [int]$Matches[1]
+$existing = Test-Path -LiteralPath $dst -PathType Leaf
+if ($existing) {
+    if (((Get-Item -LiteralPath $dst -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        (Get-Acl -LiteralPath $dst).GetOwner([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-18','S-1-5-32-544') {
+        throw 'Unsafe agent file'
+    }
+    if ([IO.File]::ReadAllText($dst) -match $pattern -and [int]$Matches[1] -gt $version) {
+        'guesthouse: agent installed newer'
+        exit 0
+    }
+}
+$new = Join-Path $dir ([IO.Path]::GetRandomFileName())
+$old = Join-Path $dir ([IO.Path]::GetRandomFileName())
+Copy-Item -LiteralPath $src -Destination $new
+$tokens = $null; $errors = $null
+[void][Management.Automation.Language.Parser]::ParseFile($new, [ref]$tokens, [ref]$errors)
+if ($errors.Count -or (Get-FileHash -LiteralPath $src).Hash -ne (Get-FileHash -LiteralPath $new).Hash) {
+    [IO.File]::Delete($new)
+    throw 'Invalid agent script'
+}
+$task = Get-ScheduledTask -TaskName GuesthouseAgent -ErrorAction SilentlyContinue
+$installed = $null
+$placed = $false
+try {
+    # IgnoreNew can silently drop a start while the previous process retires.
+    # Check the instance list as well as State, just like the restart worker.
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $folder = $scheduler.GetFolder('\')
+    if ($task) {
+        $prior = $folder.GetTask('GuesthouseAgent')
+        if ($prior.State -eq 4 -or $prior.GetInstances(0).Count) { $prior.Stop(0) }
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while ($prior.State -eq 4 -or $prior.GetInstances(0).Count) {
+            if ($watch.Elapsed.TotalSeconds -ge 10) { throw 'Previous helper did not stop' }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    if ($existing) { [IO.File]::Replace($new, $dst, $old) }
+    else { [IO.File]::Move($new, $dst) }
+    $placed = $true
 
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dst`""
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 99 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 3650)
 Register-ScheduledTask -TaskName 'GuesthouseAgent' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-Start-ScheduledTask -TaskName 'GuesthouseAgent' -ErrorAction SilentlyContinue
+$installed = $folder.GetTask('GuesthouseAgent')
+$log = Join-Path $dir 'agent.log'
+$before = [IO.File]::GetLastWriteTimeUtc($log)
+$instance = $installed.Run($null)
+$watch = [Diagnostics.Stopwatch]::StartNew()
+while ($installed.State -ne 4 -or !$installed.GetInstances(0).Count) {
+    if ($watch.Elapsed.TotalSeconds -ge 10) { throw 'Helper task did not start' }
+    Start-Sleep -Milliseconds 100
+}
+# Running can mean PowerShell is still checking the script. Watch for an early
+# exit, allowing a fresh startup message to end the wait. Logging is optional,
+# and on first logon the serial driver may still need a restart.
+$watch.Restart()
+do {
+    Start-Sleep -Milliseconds 200
+    if ($installed.State -ne 4 -or !$installed.GetInstances(0).Count) {
+        'guesthouse: agent failed startup-' + $installed.LastTaskResult
+        throw 'Helper task exited during startup'
+    }
+    if ([IO.File]::GetLastWriteTimeUtc($log) -ne $before -and
+        ((Get-Content -LiteralPath $log -Tail 4 -ErrorAction SilentlyContinue) -match '^\[.+\] agent starting$')) { break }
+} while ($watch.Elapsed.TotalSeconds -lt 10)
+} catch {
+    if ($installed -and !$task) { Unregister-ScheduledTask -TaskName GuesthouseAgent -Confirm:$false }
+    if ([IO.File]::Exists($old)) {
+        if ([IO.File]::Exists($dst)) { [IO.File]::Replace($old, $dst, $new) }
+        else { [IO.File]::Move($old, $dst) }
+    } elseif ($placed -and !$existing) { [IO.File]::Delete($dst) }
+    if ($task) { Start-ScheduledTask -TaskName GuesthouseAgent -ErrorAction SilentlyContinue }
+    throw
+} finally { [IO.File]::Delete($new) }
+[IO.File]::Delete($old)
 'guesthouse: agent installed ok'
-"#;
+"#
+);
 
 /// Sent to helper 1 through apply_lean. A separate SYSTEM task owns both swap and rollback.
 pub const WIN_HELPER_UPDATE_SCRIPT: &str = include_str!("Update-GuesthouseHelper.ps1");
@@ -37,8 +121,8 @@ pub const WIN_AGENT_SCRIPT: &str = concat!(
 param([switch]$GpuBusy)
 $ErrorActionPreference = 'Continue'
 # 2: hello with clock answers clock_ms, adjust_clock. 3: sync, before a snapshot of the running
-# machine. The Mac's update reads the next line.
-$helperVersion = 3
+# machine. 4: tools_health, individual device permissions and Lean directory checks.
+$helperVersion = 4
 $script:confirmedHere = $false
 $portName = '\\.\Global\com.ruxn.guesthouse.agent'
 $dropRoot = 'C:\ProgramData\Guesthouse\DropStaging'
@@ -82,6 +166,27 @@ public static class GhVioPort {
     }
 
     static int Win32Error(IOException e) { return e.HResult & 0xFFFF; }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint information, byte[] descriptor);
+
+    // Per device object, never inherited by a new port. Named constants here
+    // are the complete list. In particular no request supplies a device path.
+    public static void GrantSessionPorts() {
+        var acl = new System.Security.AccessControl.RawSecurityDescriptor(
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFW;;;IU)");
+        var bytes = new byte[acl.BinaryLength];
+        acl.GetBinaryForm(bytes, 0);
+        const uint WRITE_DAC = 0x40000, DACL_SECURITY_INFORMATION = 4;
+        foreach (string name in new string[] { "clipboard", "apps", "vdec" }) {
+            using (var h = CreateFileW(@"\\.\Global\com.ruxn.guesthouse." + name, WRITE_DAC, 0,
+                    IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero)) {
+                if (h.IsInvalid) continue; // optional or already held by its user
+                if (!SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, bytes))
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
+        }
+    }
 
     public static FileStream Open(string path) {
         var h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero);
@@ -164,6 +269,42 @@ public static class GhVioPort {
     [DllImport("wtsapi32.dll")]
     static extern void WTSFreeMemory(IntPtr memory);
 
+    // SYSTEM's own drive table is unrelated to the interactive user's.
+    [DllImport("wtsapi32.dll")]
+    static extern bool WTSQueryUserToken(uint session, out IntPtr token);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+    [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
+    static extern int WNetGetConnectionW(string drive, StringBuilder remote, ref int length);
+
+    public static int ActiveSession() {
+        foreach (string row in Sessions().Split('\n')) {
+            string[] fields = row.Split('|');
+            int id;
+            if (fields.Length >= 2 && fields[1] == "0" && Int32.TryParse(fields[0], out id) && id > 0) return id;
+        }
+        return -1;
+    }
+
+    public static string ShareState(uint session) {
+        IntPtr token;
+        if (!WTSQueryUserToken(session, out token)) return "unknown";
+        try {
+            using (System.Security.Principal.WindowsIdentity.Impersonate(token)) {
+                var remote = new StringBuilder(512);
+                for (char c = 'A'; c <= 'Z'; c++) {
+                    int length = remote.Capacity;
+                    if (WNetGetConnectionW(c + ":", remote, ref length) != 0) continue;
+                    string path = remote.ToString();
+                    if (path.StartsWith(@"\\10.0.2.4\", StringComparison.OrdinalIgnoreCase) ||
+                        path.StartsWith(@"\\10.0.2.4@80\", StringComparison.OrdinalIgnoreCase) ||
+                        path.StartsWith("http://10.0.2.4/", StringComparison.OrdinalIgnoreCase)) return "ready";
+                }
+            }
+        } finally { CloseHandle(token); }
+        return "installed";
+    }
+
     public static string Sessions() {
         IntPtr ptr; uint count;
         if (!WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out ptr, out count)) return "";
@@ -231,9 +372,15 @@ function Active-DesktopDir {
 "#,
     include_str!("Get-GuesthouseGpu.ps1"),
     r#"} -Library
-function Handle-Request($req) {
+"#,
+    include_str!("Get-GuesthouseTools.ps1"),
+    r#"function Handle-Request($req) {
     $op = [string]$req.op
     switch ($op) {
+        'tools_health' {
+            if ($req.health -eq 1) { return Get-GuesthouseTools }
+            return @{ ok = $false }
+        }
         'hello' {
             if ($req.clock) {
                 return @{ ok = $true; guest = 'windows'; version = $helperVersion; clock_ms = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
@@ -362,8 +509,8 @@ function Handle-Request($req) {
             if ($null -ne $req.PSObject.Properties['remote_desktop']) {
                 $on = [bool]$req.remote_desktop
                 Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value ($(if ($on) { 0 } else { 1 }))
-                if ($on) { Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue }
-                else { Disable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue }
+                if ($on) { Enable-NetFirewallRule -Group '@FirewallAPI.dll,-28752' -ErrorAction SilentlyContinue }
+                else { Disable-NetFirewallRule -Group '@FirewallAPI.dll,-28752' -ErrorAction SilentlyContinue }
             }
             if ($null -ne $req.PSObject.Properties['ssh']) {
                 $on = [bool]$req.ssh
@@ -394,6 +541,13 @@ function Handle-Request($req) {
             $data = [string]$req.data
             $dir = 'C:\ProgramData\Guesthouse\Lean'
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            # SYSTEM runs the script written here. A folder someone else made first, or a link in its
+            # place, is not Guesthouse's: nothing is written to it and nothing is run from it.
+            $leanOwner = (Get-Acl -LiteralPath $dir).GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if (((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $leanOwner -notin @('S-1-5-18', 'S-1-5-32-544')) {
+                return @{ ok = $false; error = 'C:\ProgramData\Guesthouse\Lean is not Guesthouse''s own folder. Remove it as an administrator.' }
+            }
             $dataFile = Join-Path $dir 'lean.json'
             $statusFile = Join-Path $dir 'lean-status.log'
             Remove-Item -LiteralPath $statusFile -ErrorAction SilentlyContinue
@@ -434,6 +588,7 @@ while ($true) {
     $stream = $null
     try {
         $stream = [GhVioPort]::Open($portName)
+        try { [GhVioPort]::GrantSessionPorts() } catch { Write-AgentLog 'Session port grant failed' }
         $pending = New-Object 'System.Collections.Generic.List[byte]'
         Write-AgentLog 'port opened'
         while ($true) {
@@ -476,3 +631,75 @@ WantedBy=multi-user.target
 
 /// Also in the Linux driver package, whose `install.sh` puts it in place of an older one.
 pub const LINUX_AGENT_SCRIPT: &str = include_str!("guesthouse-guest-agent.py");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_install_waits_for_retirement_and_checks_the_new_instance() {
+        let steps = [
+            "$prior.Stop(0)",
+            "while ($prior.State -eq 4 -or $prior.GetInstances(0).Count)",
+            "throw 'Previous helper did not stop'",
+            "[IO.File]::Replace($new, $dst, $old)",
+            "Register-ScheduledTask",
+            "$installed.Run($null)",
+            "while ($installed.State -ne 4 -or !$installed.GetInstances(0).Count)",
+            "throw 'Helper task did not start'",
+            "throw 'Helper task exited during startup'",
+            "[IO.File]::Replace($old, $dst, $new)",
+            "'guesthouse: agent installed ok'",
+        ];
+        let mut tail = WIN_INSTALL_SCRIPT;
+        for step in steps {
+            tail = tail.split_once(step).unwrap_or_else(|| panic!("missing step {step}")).1;
+        }
+    }
+
+    #[test]
+    fn windows_install_rejects_an_early_exit_before_discarding_the_backup() {
+        let (_, start) = WIN_INSTALL_SCRIPT.split_once("$watch.Restart()").unwrap();
+        let (monitor, rollback) = start.split_once("} catch {").unwrap();
+        assert!(monitor.contains("$installed.State -ne 4 -or !$installed.GetInstances(0).Count"));
+        assert!(monitor.contains("'guesthouse: agent failed startup-' + $installed.LastTaskResult"));
+        assert!(monitor.contains("GetLastWriteTimeUtc($log) -ne $before"));
+        assert!(monitor.contains(r"^\[.+\] agent starting$"));
+        assert!(monitor.contains("$watch.Elapsed.TotalSeconds -lt 10"));
+        let (restore, success) = rollback.split_once("finally { [IO.File]::Delete($new) }").unwrap();
+        assert!(restore.contains("Replace($old, $dst, $new)") && restore.contains("Move($old, $dst)"));
+        assert!(restore.contains("Start-ScheduledTask") && restore.contains("throw"));
+        assert!(success.contains("[IO.File]::Delete($old)"));
+    }
+
+    #[test]
+    fn the_agents_folder_is_locked_before_anything_is_copied_into_it() {
+        // Users may add files and folders to a new folder under ProgramData; SYSTEM runs this one's.
+        let lock = WIN_INSTALL_SCRIPT.find("icacls.exe $dir /inheritance:r").expect("the folder is locked");
+        assert!(lock > WIN_INSTALL_SCRIPT.find("New-Item -ItemType Directory").unwrap());
+        assert!(lock < WIN_INSTALL_SCRIPT.find("Copy-Item").unwrap());
+        for rule in ["'*S-1-5-18:(OI)(CI)F'", "'*S-1-5-32-544:(OI)(CI)F'", "'*S-1-5-32-545:(OI)(CI)RX'"] {
+            assert!(WIN_INSTALL_SCRIPT.contains(rule), "{rule}");
+            assert!(WIN_LOCK_FOLDER.contains(rule), "{rule}");
+        }
+        assert!(WIN_INSTALL_SCRIPT.contains(WIN_LOCK_FOLDER));
+    }
+
+    #[test]
+    fn lean_scripts_are_never_written_to_a_folder_someone_else_made() {
+        // apply_lean writes a script and runs it as SYSTEM. The check comes before both.
+        let lean = WIN_AGENT_SCRIPT
+            .split("'apply_lean' {")
+            .nth(1)
+            .unwrap()
+            .split("'set_scan_exclusions' {")
+            .next()
+            .unwrap();
+        let check =
+            lean.find("$leanOwner -notin @('S-1-5-18', 'S-1-5-32-544')").expect("the owner is checked");
+        assert!(lean.contains("[IO.FileAttributes]::ReparsePoint"), "a link is refused too");
+        assert!(check < lean.find("Set-Content -Path $dataFile").unwrap());
+        assert!(check < lean.find("Set-Content -Path $ps").unwrap());
+        assert!(check < lean.find("& powershell").unwrap());
+    }
+}

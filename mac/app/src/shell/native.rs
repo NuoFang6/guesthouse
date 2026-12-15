@@ -302,7 +302,8 @@ impl Shell for NativeShell {
     }
 
     fn open_in_terminal(&self, command: &std::path::Path) -> std::io::Result<()> {
-        let status = std::process::Command::new("/usr/bin/open")
+        let status = guesthouse_core::environment::Child::Tool
+            .command("/usr/bin/open")
             .args(["-a", "Terminal"])
             .arg(std::path::absolute(command)?)
             .status()?;
@@ -385,6 +386,7 @@ pub struct MockShell {
     pub quit_choice: Option<QuitChoice>,
     pub trash_ok: bool,
     pub metal: Option<MetalGpuInfo>,
+    pub keychain_locked: bool,
     pub keychain: Mutex<HashMap<(String, String), String>>,
     pub defaults_bool: Mutex<HashMap<String, bool>>,
     pub defaults_str: Mutex<HashMap<String, String>>,
@@ -425,6 +427,9 @@ impl Shell for MockShell {
     }
 
     fn keychain_save(&self, service: &str, account: &str, _label: &str, password: &str) -> bool {
+        if self.keychain_locked {
+            return false;
+        }
         self.keychain.lock().unwrap().insert((service.into(), account.into()), password.into());
         true
     }

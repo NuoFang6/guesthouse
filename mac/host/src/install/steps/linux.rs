@@ -173,11 +173,27 @@ impl RealSteps<'_> {
         )
     }
 
-    /// The Linux package to install: the lab's folder when it holds one (it may hold Windows'
-    /// instead, since one setting names both), else the one fetched with the installer.
-    fn linux_package(&self, package: &Package) -> Option<PathBuf> {
-        self.lab_folder(driver::LINUX_SCRIPT)
-            .or_else(|| driver::kept_package_of(package, &self.setup.downloads))
+    /// A lab folder is explicitly selected. For releases, verify the signature and the
+    /// package contents again, including when a later retry can run from the cache.
+    fn linux_files(&mut self, package: &Package) -> Result<Vec<PathBuf>, StepError> {
+        if let Some(dir) = self.lab_folder(driver::LINUX_SCRIPT) {
+            return driver::package_files_of(package, &dir).map_err(|m| StepError::coded("no_driver", m));
+        }
+        let keys = self.transport.release_keys();
+        if let Some(files) = driver::kept_release_files(package, &self.setup.downloads, &keys) {
+            return Ok(files);
+        }
+        let dir = driver::fetch_package_of(package, self.transport, &self.setup.downloads).map_err(|e| {
+            let message = match self.setup.guest {
+                Guest::Debian => debian::driver_download_failed(&e.message),
+                Guest::Fedora => fedora::driver_download_failed(&e.message),
+                _ => ubuntu::driver_download_failed(&e.message),
+            };
+            StepError::coded(e.code.as_deref().unwrap_or("driver_download"), message)
+        })?;
+        driver::release_files(package, &dir, &keys).ok_or_else(|| {
+            StepError::coded("driver_download", "Could not verify the downloaded Linux driver. Try again.")
+        })
     }
 
     /// The driver on its disk and the machine started from its own disk with it. The service the
@@ -186,22 +202,7 @@ impl RealSteps<'_> {
     pub(super) fn linux_driver(&mut self, progress: Progress) -> Result<Ended, StepError> {
         let guest = self.setup.guest;
         let package = package_of(guest).unwrap_or(&LINUX);
-        let dir = match self.linux_package(package) {
-            Some(dir) => dir,
-            // Not fetched with the installer, or that failed: fetched now, so that Try Again
-            // fetches again, and a failure says why it failed.
-            None => {
-                driver::fetch_package_of(package, self.transport, &self.setup.downloads).map_err(|e| {
-                    let message = match guest {
-                        Guest::Debian => debian::driver_download_failed(&e.message),
-                        Guest::Fedora => fedora::driver_download_failed(&e.message),
-                        _ => ubuntu::driver_download_failed(&e.message),
-                    };
-                    StepError::coded(e.code.as_deref().unwrap_or("driver_download"), message)
-                })?
-            }
-        };
-        let files = driver::package_files_of(package, &dir).map_err(|m| StepError::coded("no_driver", m))?;
+        let files = self.linux_files(package)?;
         let folder = self.folder();
         self.control
             .make_stick(&folder.join("stick.img"), &files)

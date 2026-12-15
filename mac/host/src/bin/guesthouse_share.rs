@@ -4,48 +4,28 @@
 
 #[cfg(target_os = "macos")]
 fn listen(socket: &std::ffi::OsStr) -> std::io::Result<()> {
-    use guesthouse_share_core::{Access, MOST_QUIET, Share};
+    use guesthouse_share_core::{Access, Share, serve_listener};
     use std::env;
-    use std::io::{Error, ErrorKind};
+    use std::io::Error;
     use std::os::unix::net::UnixListener;
-    use std::sync::Arc;
 
-    // Windows Explorer can open dozens of connections in a burst. Bound both
-    // the number of workers and how long a stalled reader or writer holds one.
-    const MAX_CONNECTIONS: usize = 128;
-    let root = env::var_os("SHARE").ok_or_else(|| Error::other("missing SHARE"))?;
     let key = env::var("SHARE_KEY").unwrap_or_default();
-    let access = env::var("SHARE_ACCESS")
+    let (access, quarantine) = env::var("SHARE_ACCESS")
         .ok()
         .as_deref()
-        .and_then(Access::from_word)
+        .and_then(Access::policy)
         .ok_or_else(|| Error::other("invalid SHARE_ACCESS"))?;
-    // Open the folder once, before publishing the socket. Each worker gets
-    // its own HTTP parser, reader and writer, sharing only the immutable root and policy.
-    let share = Arc::new(Share::new(root.as_ref(), &key, access)?);
-    let listener = UnixListener::bind(socket)?;
-    for incoming in listener.incoming() {
-        let stream = match incoming {
-            Ok(stream) => stream,
-            Err(error) if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted) => {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        // Only this loop creates references. One belongs to the listener.
-        if Arc::strong_count(&share) > MAX_CONNECTIONS
-            || stream.set_read_timeout(Some(MOST_QUIET)).is_err()
-            || stream.set_write_timeout(Some(MOST_QUIET)).is_err()
-        {
-            continue;
-        }
-        let share = Arc::clone(&share);
-        let _ = std::thread::Builder::new().spawn(move || {
-            // A disconnected client ends this request only. Never log URLs with the share key.
-            let _ = share.serve_socket(&stream);
-        });
+    // Open the folder once, before publishing the socket.
+    let share = if let Ok(encoded) = env::var("SHARE_MAC_FOLDERS") {
+        let grants: Vec<guesthouse_core::share::folders::Grant> = serde_json::from_str(&encoded)?;
+        guesthouse_core::share::folders::open(&key, &grants)?
+    } else {
+        let root = env::var_os("SHARE").ok_or_else(|| Error::other("missing SHARE"))?;
+        Share::new(root.as_ref(), &key, access)?
     }
-    Ok(())
+    .with_quarantine(quarantine)
+    .with_drive_status(env::var_os("SHARE_DRIVE_STATUS").map(Into::into));
+    serve_listener(share, &UnixListener::bind(socket)?)
 }
 
 #[cfg(target_os = "macos")]

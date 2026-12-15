@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! What the two ends hold, and what to say when a text changes at either.
 
+use crate::wire::{self, Word};
 use crate::{passes, text_line};
-use serde_json::Value;
 
 /// What the two ends hold.
 #[derive(Default)]
@@ -31,18 +31,29 @@ impl Texts {
     /// With sharing `on` off nothing is kept or answered with, but a hello is still noted, as the
     /// guest says it once: whatever is offered once sharing is on goes to it then.
     pub fn arrived(&mut self, line: &str, on: bool) -> Option<String> {
-        let message: Value = serde_json::from_str(line).ok()?;
-        if message.get("hello").is_some() {
-            let first_hello = !self.listening;
-            self.listening = true;
-            return (first_hello && on).then(|| self.last.as_deref().map(text_line)).flatten();
+        match wire::word(line) {
+            Word::Hello { .. } => self.hello(on),
+            Word::Text(text) => {
+                self.copied(text, on);
+                None
+            }
+            _ => None,
         }
-        let text = message.get("text")?.as_str()?;
-        if on && passes(text) && !text.contains('\0') && self.last.as_deref() != Some(text) {
-            self.last = Some(text.to_string());
-            self.for_host = Some(text.to_string());
+    }
+
+    pub(crate) fn hello(&mut self, on: bool) -> Option<String> {
+        let first = !self.listening;
+        self.listening = true;
+        (first && on).then(|| self.last.as_deref().map(text_line)).flatten()
+    }
+
+    pub(crate) fn copied(&mut self, text: String, on: bool) -> bool {
+        if !on || !passes(&text) || text.contains('\0') || self.last.as_deref() == Some(&text) {
+            return false;
         }
-        None
+        self.last = Some(text.clone());
+        self.for_host = Some(text);
+        true
     }
 
     /// The other kind took the clipboard (an image, at either end): no text is shared now, so the

@@ -8,7 +8,6 @@
 
 use crate::launch::socket_problem;
 use crate::store::{self, MACHINE_FILE};
-use guesthouse_basics::json_file::write_json;
 use serde::Deserialize;
 use std::fs;
 use std::io::{self, Read};
@@ -292,7 +291,11 @@ pub(crate) fn clone_or_copy(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Writes `machine.json` in one step, so a crash never leaves half of one.
 pub(crate) fn write_settings(folder: &Path, settings: &serde_json::Value) -> io::Result<()> {
-    write_json(&folder.join(MACHINE_FILE), settings)
+    guesthouse_basics::json_file::write_json_bounded(
+        &folder.join(MACHINE_FILE),
+        settings,
+        store::MAX_SETTINGS_BYTES,
+    )
 }
 
 /// Gives machine `id` another name, keeping every other setting as it is.
@@ -302,7 +305,7 @@ pub fn rename(machines: &Path, id: &str, name: &str) -> Result<(), String> {
     }
     let folder = machines.join(store::find(machines, id)?.id);
     let path = folder.join(MACHINE_FILE);
-    let text = fs::read_to_string(&path).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
+    let text = store::read_settings(&path).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
     settings["name"] = name.trim().into();
@@ -326,7 +329,7 @@ pub fn set_hardware(
     }
     let folder = machines.join(store::find(machines, id).map_err(|e| vec![e])?.id);
     let path = folder.join(MACHINE_FILE);
-    let text = fs::read_to_string(&path).map_err(|e| vec![format!("Cannot read {MACHINE_FILE}: {e}")])?;
+    let text = store::read_settings(&path).map_err(|e| vec![format!("Cannot read {MACHINE_FILE}: {e}")])?;
     let mut settings: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| vec![format!("{MACHINE_FILE} is not valid: {e}")])?;
     settings["cores"] = cores.into();

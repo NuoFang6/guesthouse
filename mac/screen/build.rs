@@ -17,7 +17,9 @@ const OBJECTIVE_C: [&str; 11] = [
     "shim/output_mixer.m",
 ];
 const C_SOURCES: [&str; 2] = ["../rmframes/rmframes_sub.c", "../rmframes/rmframes_peer.c"];
-const HEADERS: [&str; 8] = [
+const HEADERS: [&str; 10] = [
+    "../Resources/Assets.xcassets/AppIcon.appiconset/icon_32x32@2x.png",
+    "shim/osmose_icon.h",
     "shim/screen_shim.h",
     "shim/screen_objc.h",
     "shim/media_shim.h",
@@ -27,10 +29,11 @@ const HEADERS: [&str; 8] = [
     "../rmframes/rmframes_sub.h",
     "../rmframes/rmframes_peer.h",
 ];
-const FRAMEWORKS: [&str; 16] = [
+const FRAMEWORKS: [&str; 17] = [
     "AppKit",
     "QuartzCore",
     "CoreGraphics",
+    "ImageIO",
     "Carbon",
     "Metal",
     "IOSurface",
@@ -65,6 +68,9 @@ fn compile(source: &str, arc: bool, out: &Path) -> PathBuf {
         "-Ishim",
         "-I../rmframes",
     ]);
+    if env::var("PROFILE").as_deref() == Ok("debug") {
+        command.arg("-DGH_DEVELOPMENT");
+    }
     if arc {
         command.arg("-fobjc-arc");
         if live_drag_test() {
@@ -80,6 +86,7 @@ fn live_drag_test() -> bool {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(private_drag_board)");
     println!("cargo:rerun-if-env-changed=GH_TEST_FULL_DRAG");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Info.plist");
@@ -93,6 +100,7 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let mut objects: Vec<PathBuf> = OBJECTIVE_C.iter().map(|s| compile(s, true, &out)).collect();
     if live_drag_test() {
+        println!("cargo:rustc-cfg=private_drag_board");
         println!("cargo:rerun-if-changed=tests/finder_drag.m");
         println!("cargo:rustc-link-lib=framework=ApplicationServices");
         objects.push(compile("tests/finder_drag.m", true, &out));
