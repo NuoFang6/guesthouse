@@ -40,9 +40,11 @@ static HRESULT APIENTRY close_adapter12(D3D12DDI_HADAPTER h)
 	return S_OK;
 }
 
-// Newest first. 0082 is the first with shader model 6.6; 0022 stays for a
-// runtime that does not know 0082.
+// Newest first. 0094 adds release Enhanced Barriers; 0089/0082/0022 stay
+// for older runtimes.
 static UINT64 offered_versions12[] = {
+	D3D12DDI_SUPPORTED_0094,
+	D3D12DDI_SUPPORTED_0089,
 	D3D12DDI_SUPPORTED_0082,
 	D3D12DDI_SUPPORTED_0022,
 };
@@ -246,6 +248,11 @@ static HRESULT answer_caps12(const D3D12DDIARG_GETCAPS *args)
 							    D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE |
 							    D3D12DDI_COMMAND_QUEUE_FLAG_COPY;
 		}
+		if (args->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0089)) {
+			D3D12DDI_D3D12_OPTIONS_DATA_0089 *c = args->pData;
+
+			c->EnhancedBarriersSupported = TRUE;
+		}
 		break;
 	}
 	case D3D12DDICAPS_TYPE_3DPIPELINESUPPORT: {
@@ -271,6 +278,9 @@ static HRESULT answer_caps12(const D3D12DDIARG_GETCAPS *args)
 	case D3D12DDICAPS_TYPE_SAMPLER_FEEDBACK_0073:
 	case D3D12DDICAPS_TYPE_0073_SUPPORT_BATCHED_MARKERS:
 	case D3D12DDICAPS_TYPE_0074_PROTECTED_RESOURCE_SESSION_TYPE_COUNT:
+	case D3D12DDICAPS_TYPE_OPTIONS_0090:
+	case D3D12DDICAPS_TYPE_OPTIONS_0091:
+	case D3D12DDICAPS_TYPE_OPTIONS_0093:
 		break;
 	default:
 		return DXGI_ERROR_UNSUPPORTED;
@@ -360,7 +370,11 @@ static HRESULT APIENTRY fill_ddi_table12(D3D12DDI_HADAPTER adapter, D3D12DDI_TAB
 	// The version agreed is told by the table's size: 0022 or 0082's.
 	case D3D12DDI_TABLE_TYPE_DEVICE_CORE:
 		umd12_fill_stubs(table, size, UMD12_STUBS_CORE);
-		if (size >= sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0080)) {
+		if (a && a->ddi_version >= D3D12DDI_SUPPORTED_0088 &&
+		    size >= sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0088)) {
+			umd12_fill_device_core_0088(table);
+			umd_logf("umd12 device table: 0088 layout (DDI 0089/0094)");
+		} else if (size >= sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0080)) {
 			umd12_fill_device_core_0080(table);
 			umd_logf("umd12 device table: 0080 layout (DDI 0082)");
 		} else if (size >= sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0022)) {
@@ -372,7 +386,13 @@ static HRESULT APIENTRY fill_ddi_table12(D3D12DDI_HADAPTER adapter, D3D12DDI_TAB
 		return S_OK;
 	case D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D:
 		umd12_fill_stubs(table, size, UMD12_STUBS_CL3D);
-		if (size >= sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074))
+		if (a && a->ddi_version >= D3D12DDI_SUPPORTED_0094 &&
+		    size >= sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094))
+			umd12_fill_cmdlist_3d_0094(table);
+		else if (a && a->ddi_version >= D3D12DDI_SUPPORTED_0088 &&
+			 size >= sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0088))
+			umd12_fill_cmdlist_3d_0088(table);
+		else if (size >= sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074))
 			umd12_fill_cmdlist_3d_0074(table);
 		else if (size >= sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022))
 			umd12_fill_cmdlist_3d((D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *)table);

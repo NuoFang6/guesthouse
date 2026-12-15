@@ -284,3 +284,296 @@ void umd12_fill_cmdlist_3d_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f)
 	umd12_fill_cmdlist_extras_0074(f);
 	f->pfnPresent = present;
 }
+
+// --- DDI 0088 / 0089: Enhanced Barriers ---
+
+static D3D12_RESOURCE_STATES barrier_layout_to_state(D3D12DDI_BARRIER_LAYOUT layout)
+{
+	switch (layout) {
+	case D3D12DDI_BARRIER_LAYOUT_GENERIC_READ:
+	case D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ:
+	case D3D12DDI_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ:
+	case D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE:
+		return D3D12_RESOURCE_STATE_GENERIC_READ;
+	case D3D12DDI_BARRIER_LAYOUT_RENDER_TARGET:
+		return D3D12_RESOURCE_STATE_RENDER_TARGET;
+	case D3D12DDI_BARRIER_LAYOUT_UNORDERED_ACCESS:
+	case D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS:
+	case D3D12DDI_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS:
+		return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	case D3D12DDI_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE:
+		return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+	case D3D12DDI_BARRIER_LAYOUT_DEPTH_STENCIL_READ:
+		return D3D12_RESOURCE_STATE_DEPTH_READ;
+	case D3D12DDI_BARRIER_LAYOUT_SHADER_RESOURCE:
+	case D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE:
+	case D3D12DDI_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE:
+	case D3D12DDI_BARRIER_LAYOUT_LEGACY_SHADER_RESOURCE:
+		return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+		       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	case D3D12DDI_BARRIER_LAYOUT_LEGACY_PIXEL_SHADER_RESOURCE:
+		return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	case D3D12DDI_BARRIER_LAYOUT_COPY_SOURCE:
+	case D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE:
+	case D3D12DDI_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE:
+	case D3D12DDI_BARRIER_LAYOUT_LEGACY_COPY_SOURCE:
+		return D3D12_RESOURCE_STATE_COPY_SOURCE;
+	case D3D12DDI_BARRIER_LAYOUT_COPY_DEST:
+	case D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST:
+	case D3D12DDI_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST:
+	case D3D12DDI_BARRIER_LAYOUT_LEGACY_COPY_DEST:
+		return D3D12_RESOURCE_STATE_COPY_DEST;
+	case D3D12DDI_BARRIER_LAYOUT_RESOLVE_SOURCE:
+		return D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+	case D3D12DDI_BARRIER_LAYOUT_RESOLVE_DEST:
+		return D3D12_RESOURCE_STATE_RESOLVE_DEST;
+	default:
+		return D3D12_RESOURCE_STATE_COMMON;
+	}
+}
+
+static void res_0088_to_0003(const D3D12DDIARG_CREATERESOURCE_0088 *in,
+			     D3D12DDIARG_CREATERESOURCE_0003 *out)
+{
+	umd_zero(out, sizeof(*out));
+	out->ReuseBufferGPUVA = in->ReuseBufferGPUVA;
+	out->ResourceType = in->ResourceType;
+	out->Width = in->Width;
+	out->Height = in->Height;
+	out->DepthOrArraySize = in->DepthOrArraySize;
+	out->MipLevels = in->MipLevels;
+	out->Format = in->Format;
+	out->SampleDesc = in->SampleDesc;
+	out->Layout = in->Layout;
+	out->Flags = in->Flags;
+	out->InitialResourceState = (D3D12DDI_RESOURCE_STATES)barrier_layout_to_state(in->InitialBarrierLayout);
+	out->pRowMajorLayout = in->pRowMajorLayout;
+}
+
+static D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY calc_heap_res_sizes_0088(
+	D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP_0001 *heap_args,
+	const D3D12DDIARG_CREATERESOURCE_0088 *res_args, D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session)
+{
+	D3D12DDIARG_CREATERESOURCE_0003 old;
+
+	UNREFERENCED_PARAMETER(session);
+	if (res_args)
+		res_0088_to_0003(res_args, &old);
+	return umd12_calc_heap_res_sizes(h, heap_args, res_args ? &old : NULL);
+}
+
+static HRESULT APIENTRY create_heap_res_0088(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP_0001 *heap_args,
+					     D3D12DDI_HHEAP hheap, D3D12DDI_HRTRESOURCE hrt,
+					     const D3D12DDIARG_CREATERESOURCE_0088 *res_args,
+					     const D3D12DDI_CLEAR_VALUES *cv,
+					     D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session,
+					     D3D12DDI_HRESOURCE hres)
+{
+	D3D12DDIARG_CREATERESOURCE_0003 old;
+
+	if (session.pDrvPrivate)
+		return umd12_ret("CreateHeapAndResource (protected session)", E_INVALIDARG);
+	if (res_args) {
+		res_0088_to_0003(res_args, &old);
+		// Enhanced Barriers has no per-buffer layout; D3D12Core may pass
+		// GENERIC_READ/UNDEFINED for buffers on UPLOAD/READBACK heaps, while
+		// the inner legacy CreateCommittedResource/CreatePlacedResource
+		// requires GENERIC_READ on UPLOAD and COPY_DEST on READBACK.
+		if (heap_args) {
+			if (heap_args->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE)
+				old.InitialResourceState = (D3D12DDI_RESOURCE_STATES)D3D12_RESOURCE_STATE_GENERIC_READ;
+			else if (heap_args->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK)
+				old.InitialResourceState = (D3D12DDI_RESOURCE_STATES)D3D12_RESOURCE_STATE_COPY_DEST;
+		} else {
+			UMD12_HEAP *ph = hheap.pDrvPrivate;
+
+			if (!ph && res_args->ReuseBufferGPUVA.BaseAddress.UMD.hResource.pDrvPrivate) {
+				void *p = res_args->ReuseBufferGPUVA.BaseAddress.UMD.hResource.pDrvPrivate;
+
+				if (((UMD12_HEAP *)p)->magic == UMD12_HEAP_MAGIC)
+					ph = p;
+				else if (((UMD12_RESOURCE *)p)->heap &&
+					 ((UMD12_RESOURCE *)p)->heap->magic == UMD12_HEAP_MAGIC)
+					ph = ((UMD12_RESOURCE *)p)->heap;
+			}
+			if (ph) {
+				if (ph->desc.Properties.Type == D3D12_HEAP_TYPE_UPLOAD)
+					old.InitialResourceState = (D3D12DDI_RESOURCE_STATES)D3D12_RESOURCE_STATE_GENERIC_READ;
+				else if (ph->desc.Properties.Type == D3D12_HEAP_TYPE_READBACK)
+					old.InitialResourceState = (D3D12DDI_RESOURCE_STATES)D3D12_RESOURCE_STATE_COPY_DEST;
+			}
+		}
+	}
+	return umd12_create_heap_res(h, heap_args, hheap, hrt, res_args ? &old : NULL, cv, hres);
+}
+
+static void APIENTRY check_res_alloc_info_0088(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATERESOURCE_0088 *res,
+					       D3D12DDI_RESOURCE_OPTIMIZATION_FLAGS flags, UINT32 align_rest,
+					       UINT node_mask, D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 *out)
+{
+	D3D12DDIARG_CREATERESOURCE_0003 old;
+
+	if (res)
+		res_0088_to_0003(res, &old);
+	umd12_check_res_alloc_info(h, res ? &old : NULL, flags, align_rest, node_mask, out);
+}
+
+static void APIENTRY cl_barrier_0088(D3D12DDI_HCOMMANDLIST hcl, UINT32 count,
+				     const D3D12DDIARG_BARRIER_0088 *barriers)
+{
+	UMD12_COMMAND_LIST *cl = hcl.pDrvPrivate;
+	D3D12_RESOURCE_BARRIER batch[32];
+	UINT pending = 0;
+	UINT32 i;
+
+	if (!cl || !cl->inner || !barriers || !count)
+		return;
+	for (i = 0; i < count; i++) {
+		const D3D12DDIARG_BARRIER_0088 *s = &barriers[i];
+		D3D12_RESOURCE_BARRIER *d = &batch[pending];
+
+		umd_zero(d, sizeof(*d));
+		if (s->Type == D3D12DDI_BARRIER_TYPE_GLOBAL) {
+			if (s->GlobalBarrier.SyncAfter == D3D12DDI_BARRIER_SYNC_NONE)
+				continue;
+			d->Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+			d->UAV.pResource = NULL;
+		} else if (s->Type == D3D12DDI_BARRIER_TYPE_BUFFER) {
+			UMD12_RESOURCE *r = s->BufferBarrier.hResource.pDrvPrivate;
+
+			if (!r || !r->inner || s->BufferBarrier.SyncAfter == D3D12DDI_BARRIER_SYNC_NONE)
+				continue;
+			d->Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+			d->UAV.pResource = r->inner;
+		} else if (s->Type == D3D12DDI_BARRIER_TYPE_TEXTURE) {
+			UMD12_RESOURCE *r = s->TextureBarrier.hResource.pDrvPrivate;
+			D3D12_RESOURCE_STATES before, after;
+
+			if (!r || !r->inner)
+				continue;
+			before = barrier_layout_to_state(s->TextureBarrier.LayoutBefore);
+			after = barrier_layout_to_state(s->TextureBarrier.LayoutAfter);
+			if (before != after) {
+				d->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+				d->Transition.pResource = r->inner;
+				d->Transition.StateBefore = before;
+				d->Transition.StateAfter = after;
+				d->Transition.Subresource =
+					(s->TextureBarrier.Subresources.NumMipLevels == 0 &&
+					 s->TextureBarrier.Subresources.IndexOrFirstMipLevel != 0xffffffffu)
+					? s->TextureBarrier.Subresources.IndexOrFirstMipLevel
+					: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+			} else if (s->TextureBarrier.SyncAfter != D3D12DDI_BARRIER_SYNC_NONE) {
+				d->Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+				d->UAV.pResource = r->inner;
+			} else {
+				continue;
+			}
+		} else if (s->Type == D3D12DDI_BARRIER_TYPE_RANGED) {
+			UMD12_RESOURCE *r = s->RangedBarrier.hResource.pDrvPrivate;
+
+			if (!r || !r->inner || s->RangedBarrier.SyncAfter == D3D12DDI_BARRIER_SYNC_NONE)
+				continue;
+			d->Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+			d->UAV.pResource = r->inner;
+		} else {
+			continue;
+		}
+		if (++pending == ARRAYSIZE(batch)) {
+			ID3D12GraphicsCommandList_ResourceBarrier(cl->inner, pending, batch);
+			pending = 0;
+		}
+	}
+	if (pending)
+		ID3D12GraphicsCommandList_ResourceBarrier(cl->inner, pending, batch);
+}
+
+void umd12_fill_device_core_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 *f)
+{
+	umd12_fill_device_core_0080((D3D12DDI_DEVICE_FUNCS_CORE_0080 *)f);
+	f->pfnCalcPrivateHeapAndResourceSizes = calc_heap_res_sizes_0088;
+	f->pfnCreateHeapAndResource = create_heap_res_0088;
+	f->pfnCheckResourceAllocationInfo = check_res_alloc_info_0088;
+}
+
+void umd12_fill_cmdlist_3d_0088(D3D12DDI_COMMAND_LIST_FUNCS_3D_0088 *f)
+{
+	umd12_fill_cmdlist_3d_0074((D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *)f);
+	f->pfnBarrier = cl_barrier_0088;
+}
+
+static void APIENTRY cl_barrier_0094(D3D12DDI_HCOMMANDLIST hcl, UINT32 count,
+				     const D3D12DDIARG_BARRIER_0094 *barriers)
+{
+	UMD12_COMMAND_LIST *cl = hcl.pDrvPrivate;
+	D3D12_RESOURCE_BARRIER batch[32];
+	UINT pending = 0;
+	UINT32 i;
+
+	if (!cl || !cl->inner || !barriers || !count)
+		return;
+	for (i = 0; i < count; i++) {
+		const D3D12DDIARG_BARRIER_0094 *s = &barriers[i];
+		D3D12_RESOURCE_BARRIER *d = &batch[pending];
+
+		umd_zero(d, sizeof(*d));
+		if (s->Type == D3D12DDI_BARRIER_TYPE_GLOBAL) {
+			if (s->GlobalBarrier.SyncAfter == D3D12DDI_BARRIER_SYNC_NONE)
+				continue;
+			d->Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+			d->UAV.pResource = NULL;
+		} else if (s->Type == D3D12DDI_BARRIER_TYPE_BUFFER) {
+			UMD12_RESOURCE *r = s->BufferBarrier.hResource.pDrvPrivate;
+
+			if (!r || !r->inner || s->BufferBarrier.SyncAfter == D3D12DDI_BARRIER_SYNC_NONE)
+				continue;
+			d->Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+			d->UAV.pResource = r->inner;
+		} else if (s->Type == D3D12DDI_BARRIER_TYPE_TEXTURE) {
+			UMD12_RESOURCE *r = s->TextureBarrier.hResource.pDrvPrivate;
+			D3D12_RESOURCE_STATES before, after;
+
+			if (!r || !r->inner)
+				continue;
+			before = barrier_layout_to_state(s->TextureBarrier.LayoutBefore);
+			after = barrier_layout_to_state(s->TextureBarrier.LayoutAfter);
+			if (before != after) {
+				d->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+				d->Transition.pResource = r->inner;
+				d->Transition.StateBefore = before;
+				d->Transition.StateAfter = after;
+				d->Transition.Subresource =
+					(s->TextureBarrier.Subresources.NumMipLevels == 0 &&
+					 s->TextureBarrier.Subresources.IndexOrFirstMipLevel != 0xffffffffu)
+					? s->TextureBarrier.Subresources.IndexOrFirstMipLevel
+					: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+			} else if (s->TextureBarrier.SyncAfter != D3D12DDI_BARRIER_SYNC_NONE) {
+				d->Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+				d->UAV.pResource = r->inner;
+			} else {
+				continue;
+			}
+		} else if (s->Type == D3D12DDI_BARRIER_TYPE_RANGED) {
+			UMD12_RESOURCE *r = s->RangedBarrier.hResource.pDrvPrivate;
+
+			if (!r || !r->inner)
+				continue;
+			d->Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+			d->UAV.pResource = r->inner;
+		} else {
+			continue;
+		}
+		if (++pending == ARRAYSIZE(batch)) {
+			ID3D12GraphicsCommandList_ResourceBarrier(cl->inner, pending, batch);
+			pending = 0;
+		}
+	}
+	if (pending)
+		ID3D12GraphicsCommandList_ResourceBarrier(cl->inner, pending, batch);
+}
+
+void umd12_fill_cmdlist_3d_0094(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094 *f)
+{
+	umd12_fill_cmdlist_3d_0074((D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *)f);
+	f->pfnBarrier = cl_barrier_0094;
+}

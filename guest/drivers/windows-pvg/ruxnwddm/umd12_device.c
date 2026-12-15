@@ -36,6 +36,7 @@ HRESULT APIENTRY umd12_create_device(D3D12DDI_HADAPTER adapter,
 	dev->core = args->p12UMCallbacks_0022;
 	dev->interface_version = args->Interface;
 	dev->runtime_version = args->Version;
+	a->ddi_version = ((UINT64)args->Interface << 32) | (UINT64)args->Version;
 	InitializeCriticalSection(&dev->lock);
 	dev->lock_ready = TRUE;
 

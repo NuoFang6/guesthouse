@@ -26,6 +26,7 @@ typedef struct umd12_adapter {
 	D3D12DDI_HRTADAPTER runtime;
 	D3DDDI_ADAPTERCALLBACKS callbacks;
 	D3D12DDI_HRTTABLE cl_table;
+	UINT64 ddi_version;
 } UMD12_ADAPTER;
 
 typedef struct umd12_device {
@@ -359,9 +360,12 @@ HRESULT umd12_create_reserved(UMD12_DEVICE *dev, UMD12_RESOURCE *r,
 void umd12_fill_tiled_device(D3D12DDI_DEVICE_FUNCS_CORE_0022 *f);
 void umd12_fill_tiled_queue(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *f);
 
-// umd12_ddi0082.c and umd12_cmdpool.c: the DDI 0082 tables.
+// umd12_ddi0082.c and umd12_cmdpool.c: the DDI 0082, 0088/0089, and 0094 tables.
 void umd12_fill_device_core_0080(D3D12DDI_DEVICE_FUNCS_CORE_0080 *f);
+void umd12_fill_device_core_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 *f);
 void umd12_fill_cmdlist_3d_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f);
+void umd12_fill_cmdlist_3d_0088(D3D12DDI_COMMAND_LIST_FUNCS_3D_0088 *f);
+void umd12_fill_cmdlist_3d_0094(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094 *f);
 void umd12_fill_pools_0080(D3D12DDI_DEVICE_FUNCS_CORE_0080 *f);
 void umd12_fill_reset_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f);
 
