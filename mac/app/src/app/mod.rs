@@ -625,18 +625,17 @@ impl App {
             AppMsg::UpdateChecked(res) => {
                 self.updates.apply_check(res);
             }
-            AppMsg::UpdateDownloaded(res) => {
+            AppMsg::UpdateInstalled(res) => {
                 self.updates.downloading = false;
                 match res {
-                    Ok(dmg) => {
-                        if let Err(err) =
-                            updates::trigger_install(&dmg, self.shell.as_ref(), &self.support_dir)
-                        {
-                            self.updates.error = Some(err.clone());
-                            self.set_toast(err, true);
-                        } else {
-                            self.updates.downloaded_dmg = Some(dmg);
-                            self.set_toast("Update downloaded & staged", false);
+                    Ok(outcome) => {
+                        self.set_toast(
+                            format!("Installing Guesthouse {} — restarting…", outcome.version),
+                            false,
+                        );
+                        if outcome.relaunching {
+                            self.closing.store(true, Ordering::Relaxed);
+                            return (false, true);
                         }
                     }
                     Err(err) => {

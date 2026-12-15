@@ -308,3 +308,36 @@ fn paused_is_busy_keeps_the_screen_and_continues_through_the_agent() {
         assert_eq!(line["machine"], "m");
     }
 }
+
+#[test]
+fn self_update_install_closes_the_app_for_the_swapper_and_surfaces_errors() {
+    use guesthouse_core::self_update::InstallOutcome;
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.updates.downloading = true;
+
+    let (keep, dirty) = app.handle_message(AppMsg::UpdateInstalled(Err("Stop running machines".into())));
+    assert!(keep && dirty);
+    assert!(!app.updates.downloading);
+    assert_eq!(app.updates.error.as_deref(), Some("Stop running machines"));
+    assert_eq!(
+        app.toast.as_ref().map(|(m, err, _)| (m.as_str(), *err)),
+        Some(("Stop running machines", true))
+    );
+    assert!(!app.closing.load(Ordering::Relaxed));
+
+    app.updates.downloading = true;
+    let outcome = InstallOutcome {
+        version: "0.1.20261224".into(),
+        app_bundle: "/Applications/Guesthouse.app".into(),
+        relaunching: true,
+    };
+    let (keep, dirty) = app.handle_message(AppMsg::UpdateInstalled(Ok(outcome)));
+    assert!(!keep && dirty);
+    assert!(!app.updates.downloading);
+    assert!(app.closing.load(Ordering::Relaxed));
+    assert!(app.build_model().should_close);
+    assert!(app.toast.as_ref().unwrap().0.contains("0.1.20261224"));
+}

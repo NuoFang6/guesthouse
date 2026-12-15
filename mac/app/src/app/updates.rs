@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! App self-update checking and verified DMG download/install state.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::thread;
 
@@ -10,7 +10,6 @@ use guesthouse_core::updates;
 use serde::Deserialize;
 
 use crate::app::message::AppMsg;
-use crate::shell::Shell;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct UpdateOffer {
@@ -31,7 +30,6 @@ pub struct UpdateState {
     pub checking: bool,
     pub available: Option<UpdateOffer>,
     pub downloading: bool,
-    pub downloaded_dmg: Option<PathBuf>,
     pub error: Option<String>,
     pub news_banner: Option<String>,
 }
@@ -79,7 +77,7 @@ impl UpdateState {
 
     pub fn status_line(&self, current_version: &str) -> String {
         if self.downloading {
-            return "Downloading update…".into();
+            return "Downloading & installing update…".into();
         }
         if self.checking {
             return "Checking for updates…".into();
@@ -93,20 +91,25 @@ impl UpdateState {
         format!("Up to date (v{current_version})")
     }
 
-    pub fn start_download(&mut self, tx: Sender<AppMsg>) {
-        let Some(info) = self.available.clone() else {
-            return;
-        };
-        if self.downloading {
+    pub fn start_install(
+        &mut self,
+        current_version: String,
+        nightly: bool,
+        app_bundle: PathBuf,
+        machines: PathBuf,
+        tx: Sender<AppMsg>,
+    ) {
+        if self.available.is_none() || self.downloading {
             return;
         }
         self.downloading = true;
         self.error = None;
+        let pid = std::process::id();
         thread::Builder::new()
-            .name("update-download".into())
+            .name("update-install".into())
             .spawn(move || {
-                let res = download_dmg_sync(&info);
-                let _ = tx.send(AppMsg::UpdateDownloaded(res));
+                let res = self_update::install_update(&current_version, nightly, &app_bundle, pid, &machines);
+                let _ = tx.send(AppMsg::UpdateInstalled(res));
             })
             .ok();
     }
@@ -149,42 +152,6 @@ fn offer_from(raw: &str, skipped_version: &str) -> Result<Option<UpdateOffer>, S
         notes: answer.page,
         sha256: answer.sha256,
     }))
-}
-
-fn download_dmg_sync(info: &UpdateOffer) -> Result<PathBuf, String> {
-    if info.url.is_empty() {
-        return Err(format!(
-            "Guesthouse {} has no download here; get it from {}",
-            info.version,
-            updates::WEBSITE
-        ));
-    }
-    let dest_dir = std::env::temp_dir().join("guesthouse-updates");
-    std::fs::create_dir_all(&dest_dir).map_err(|e| format!("create update dir failed: {e}"))?;
-    let dest = dest_dir.join(format!("Guesthouse-{}.dmg", info.version));
-    let out = guesthouse_core::environment::Child::Tool
-        .command("/usr/bin/curl")
-        .args(["-fsSL", "--max-time", "600", "-o"])
-        .arg(&dest)
-        .arg(&info.url)
-        .output()
-        .map_err(|e| format!("curl failed: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    if let Some(expected) = &info.sha256 {
-        self_update::verify_sha256(&dest, expected)?;
-    }
-    Ok(dest)
-}
-
-pub fn trigger_install(dmg: &Path, shell: &dyn Shell, support_dir: &Path) -> Result<(), String> {
-    let info = shell.bundle_info();
-    let app_bundle = PathBuf::from(info.bundle_path);
-    self_update::check_target_bundle(&app_bundle)?;
-    let _running = self_update::running_machines(&support_dir.join("Machines"));
-    let _ = dmg;
-    Ok(())
 }
 
 #[cfg(test)]

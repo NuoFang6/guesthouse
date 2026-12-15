@@ -209,7 +209,14 @@ pub fn act(app: &mut App, action: UiAction) {
             );
         }
         UiAction::ApplyUpdate | UiAction::DownloadUpdate => {
-            app.updates.start_download(app.tx.clone());
+            let bundle = app.shell.bundle_info();
+            app.updates.start_install(
+                bundle.version,
+                app.nightly_updates,
+                std::path::PathBuf::from(bundle.bundle_path),
+                app.machines_dir(),
+                app.tx.clone(),
+            );
         }
         UiAction::RetryService => app.agent.reconnect(),
         UiAction::RunAssignOwner => {

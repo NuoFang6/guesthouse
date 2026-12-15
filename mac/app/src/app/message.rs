@@ -2,12 +2,12 @@
 //! Internal app event-loop messages.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use super::drivers::CachedDriverInfo;
 use guesthouse_core::install::plan::Guest;
 use guesthouse_core::install::state::InstallInfo;
 use guesthouse_core::security::SecurityStatus;
+use guesthouse_core::self_update::InstallOutcome;
 use guesthouse_core::telemetry::TelemetrySnapshot;
 use guesthouse_ui::UiAction;
 
@@ -33,7 +33,7 @@ pub enum AppMsg {
     SecurityInfo(HashMap<String, SecurityStatus>),
     Thumbnails(Vec<(String, Vec<u8>)>),
     UpdateChecked(Result<Option<UpdateOffer>, String>),
-    UpdateDownloaded(Result<PathBuf, String>),
+    UpdateInstalled(Result<InstallOutcome, String>),
     /// A screen window ended by itself.
     ScreenClosed(super::crash::ScreenClosed),
     QuitAfterFired,
