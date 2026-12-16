@@ -28,7 +28,7 @@ use guesthouse_app_core::host_sensors::{HostSensors, sensors_file};
 use guesthouse_app_core::input::{Guest, INPUT_SOCKET, MOUSE, TABLET, TABLET_RANGE};
 use guesthouse_app_core::library::save_thumbnail;
 use guesthouse_app_core::log::write_log;
-use guesthouse_app_core::machine::{Kind, Machine};
+use guesthouse_app_core::machine::{Kind, Machine, load as load_machine};
 use guesthouse_app_core::overlay;
 use guesthouse_app_core::remote_view;
 use guesthouse_app_core::screen::app_request::{AppRequest, ask_app};
@@ -161,6 +161,7 @@ pub struct ScreenSession {
     pub thumb_grabber_tried: bool,
     pub running: bool,
     pub remote_view_checked: Instant,
+    pub settings_checked: Instant,
     pub button_layout: Option<String>,
 }
 
@@ -272,6 +273,7 @@ impl ScreenSession {
             thumb_grabber_tried: false,
             running: true,
             remote_view_checked: Instant::now(),
+            settings_checked: Instant::now(),
             button_layout,
         }
     }
@@ -410,6 +412,23 @@ impl ScreenSession {
     /// Polls machine status; returns `false` if the VM has stopped and the screen should close.
     pub fn check_machine_running(&mut self) -> bool {
         let status = vm_status(&self.context, &self.machine);
+        if self.settings_checked.elapsed() >= Duration::from_secs(1) {
+            self.settings_checked = Instant::now();
+            if let Ok(fresh) = load_machine(&self.context, &self.machine.id)
+                && fresh.window_size_off != self.machine.window_size_off
+            {
+                self.machine.window_size_off = fresh.window_size_off;
+                self.known.window_size_off = fresh.window_size_off;
+                if self.machine.sizes_to_window() {
+                    if self.window_size.is_none() {
+                        let slot = slot_of(&self.context, &self.machine);
+                        self.window_size = WindowSize::new(self.context.clone(), self.machine.clone(), slot);
+                    }
+                } else {
+                    self.window_size = None;
+                }
+            }
+        }
         if let Some(ws) = self.window_size.as_mut() {
             ws.follow_tasks(&status);
         }

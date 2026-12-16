@@ -3,12 +3,14 @@
 
 use crate::frames::guest_cursor::CursorPicture;
 use crate::wayland::input::{HostShortcut, match_keysym};
+use std::collections::HashMap;
 use x11rb::connection::Connection;
 use x11rb::protocol::render::{self, ConnectionExt as RenderExt};
 use x11rb::protocol::xfixes::ConnectionExt as XFixesExt;
 use x11rb::protocol::xinput::{self, ConnectionExt as XInputExt, EventMask as XiEventMask, XIEventMask};
 use x11rb::protocol::xproto::{
-    ConnectionExt, Cursor, EventMask, GrabMode, GrabStatus, ImageFormat, KeyButMask, Window,
+    ChangeWindowAttributesAux, ConnectionExt, Cursor, EventMask, Font, GrabMode, GrabStatus, ImageFormat,
+    KeyButMask, Window,
 };
 use x11rb::xcb_ffi::XCBConnection;
 use xkbcommon::xkb;
@@ -19,6 +21,9 @@ pub struct X11Input {
     pub keyboard_grabbed: bool,
     pub cursor_hidden: bool,
     custom_cursor: Option<Cursor>,
+    cursor_font: Option<Font>,
+    glyph_cursors: HashMap<u16, Cursor>,
+    override_glyph: Option<u16>,
     render_argb32: Option<u32>,
     xkb_ctx: xkb::Context,
     xkb_keymap: Option<xkb::Keymap>,
@@ -68,12 +73,16 @@ impl X11Input {
             xkb::Keymap::new_from_names(&xkb_ctx, "", "", "", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS);
         let xkb_state = xkb_keymap.as_ref().map(xkb::State::new);
 
+        let cursor_font = conn.generate_id().ok().filter(|&font| conn.open_font(font, b"cursor").is_ok());
         Self {
             xi_opcode,
             pointer_grabbed: false,
             keyboard_grabbed: false,
             cursor_hidden: false,
             custom_cursor: None,
+            cursor_font,
+            glyph_cursors: HashMap::new(),
+            override_glyph: None,
             render_argb32,
             xkb_ctx,
             xkb_keymap,
@@ -164,13 +173,46 @@ impl X11Input {
         let _ = conn.flush();
     }
 
-    /// Uploads a custom ARGB guest cursor via XRender `CreateCursor` and applies it to `win`.
+    /// Shows a standard X11 cursor font glyph (resize edge/corner or default UI pointer), or
+    /// restores the active guest cursor when `glyph` is `None`.
+    pub fn set_override_cursor(&mut self, conn: &XCBConnection, win: Window, glyph: Option<u16>) {
+        if self.override_glyph == glyph {
+            return;
+        }
+        self.override_glyph = glyph;
+        let cursor = match glyph {
+            Some(g) => self.glyph_cursor(conn, g).unwrap_or(x11rb::NONE),
+            None => self.custom_cursor.unwrap_or(x11rb::NONE),
+        };
+        let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().cursor(cursor));
+        let _ = conn.flush();
+    }
+
+    fn glyph_cursor(&mut self, conn: &XCBConnection, glyph: u16) -> Option<Cursor> {
+        if let Some(&c) = self.glyph_cursors.get(&glyph) {
+            return Some(c);
+        }
+        let font = self.cursor_font?;
+        let cursor = conn.generate_id().ok()?;
+        if conn
+            .create_glyph_cursor(cursor, font, font, glyph, glyph + 1, 0, 0, 0, 65535, 65535, 65535)
+            .is_ok()
+        {
+            self.glyph_cursors.insert(glyph, cursor);
+            Some(cursor)
+        } else {
+            None
+        }
+    }
+
+    /// Uploads a custom ARGB guest cursor via XRender `CreateCursor` and applies it to `win`
+    /// unless a host UI or resize cursor override is active.
     pub fn apply_guest_cursor(&mut self, conn: &XCBConnection, win: Window, pic: Option<&CursorPicture>) {
         if let Some(old) = self.custom_cursor.take() {
-            let _ = conn.change_window_attributes(
-                win,
-                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().cursor(x11rb::NONE),
-            );
+            if self.override_glyph.is_none() {
+                let _ =
+                    conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().cursor(x11rb::NONE));
+            }
             let _ = conn.free_cursor(old);
         }
         let (Some(pic), Some(fmt)) = (pic, self.render_argb32) else {
@@ -206,10 +248,9 @@ impl X11Input {
                 .render_create_cursor(cursor, picture, pic.hot_x.max(0) as u16, pic.hot_y.max(0) as u16)
                 .is_ok()
         {
-            let _ = conn.change_window_attributes(
-                win,
-                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().cursor(cursor),
-            );
+            if self.override_glyph.is_none() {
+                let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().cursor(cursor));
+            }
             self.custom_cursor = Some(cursor);
         }
         let _ = conn.render_free_picture(picture);

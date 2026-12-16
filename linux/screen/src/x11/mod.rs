@@ -4,51 +4,44 @@
 pub mod clipboard;
 pub mod input;
 pub mod monitors;
+pub mod window;
 
 use crate::bar_paint::Painter;
-use crate::bar_state::MenuAction;
 use crate::frames::screen_frame::{Placement, fit_picture};
 use crate::frames::{CursorUpdate, FrameSource, SlotFrame};
 use crate::gpu_reset;
 use crate::session::ScreenSession;
-use crate::session::capture_state::Step;
 use crate::session::files_worker::FileEvent;
 use crate::session::x11_button_name;
 use crate::size;
 use crate::vulkan::{PresentError, SurfaceTarget, VulkanPresenter};
-use crate::wayland::input::HostShortcut;
 use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use clipboard::{X11Atoms, X11ClipboardDnd, X11DataEvent};
 use guesthouse_app_core::screen::WINDOW_APP_ID;
-use guesthouse_app_core::screen::app_request::AppRequest;
 use guesthouse_app_core::screen::monitors::Monitor;
-use guesthouse_basics::screen_bar::Hit;
 use input::{X11Input, decode_xi_raw_motion};
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, NotifyMode,
-    PropMode, Window, WindowClass,
+    AtomEnum, ConnectionExt, CreateWindowAux, EventMask, NotifyMode, PropMode, Window, WindowClass,
 };
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 use x11rb::xcb_ffi::XCBConnection;
 
-const NET_WM_STATE_REMOVE: u32 = 0;
-const NET_WM_STATE_ADD: u32 = 1;
-const NET_WM_MOVERESIZE_MOVE: u32 = 8;
+use window::UiClick;
 
 pub struct X11Screen {
-    session: ScreenSession,
-    conn: XCBConnection,
-    root: Window,
-    window: Window,
-    atoms: X11Atoms,
-    input: X11Input,
+    pub(super) session: ScreenSession,
+    pub(super) conn: XCBConnection,
+    pub(super) root: Window,
+    pub(super) window: Window,
+    pub(super) atoms: X11Atoms,
+    pub(super) input: X11Input,
     clip: X11ClipboardDnd,
     vulkan: VulkanPresenter,
     painter: Painter,
@@ -57,12 +50,14 @@ pub struct X11Screen {
     release_ping: calloop::ping::Ping,
     qemu_ping: calloop::ping::Ping,
     monitors: Vec<Monitor>,
-    width: i32,
-    height: i32,
-    fullscreen: bool,
-    maximized: bool,
-    placement: Placement,
-    overlay_dirty: bool,
+    pub(super) width: i32,
+    pub(super) height: i32,
+    normal_width: i32,
+    normal_height: i32,
+    pub(super) fullscreen: bool,
+    pub(super) maximized: bool,
+    pub(super) placement: Placement,
+    pub(super) overlay_dirty: bool,
     spinner_phase: f32,
     rel_rem_x: f64,
     rel_rem_y: f64,
@@ -154,6 +149,8 @@ impl X11Screen {
             atoms.motif_wm_hints,
             &[2, 0, 0, 0, 0],
         );
+
+        window::set_min_size_hints(&conn, window, 320, 200);
 
         let clip = X11ClipboardDnd::new();
         clip.advertise_xdnd(&conn, window, &atoms);
@@ -272,6 +269,8 @@ impl X11Screen {
             monitors,
             width: i32::from(init_w),
             height: i32::from(init_h),
+            normal_width: i32::from(init_w),
+            normal_height: i32::from(init_h),
             fullscreen: false,
             maximized: false,
             placement: Placement { x: 0.0, y: 0.0, width: i32::from(init_w), height: i32::from(init_h) },
@@ -329,7 +328,7 @@ impl X11Screen {
             let _ = size::remember(
                 &state.session.context,
                 &state.session.machine.id,
-                (state.width, state.height),
+                (state.normal_width, state.normal_height),
                 state.maximized,
                 state.session.opened,
             );
@@ -346,12 +345,16 @@ impl X11Screen {
 
     fn handle_x11_event(&mut self, ev: XEvent) {
         match ev {
-            XEvent::ConfigureNotify(cfg) => {
+            XEvent::ConfigureNotify(cfg) if cfg.window == self.window => {
                 let w = i32::from(cfg.width).max(1);
                 let h = i32::from(cfg.height).max(1);
                 if w != self.width || h != self.height {
                     self.width = w;
                     self.height = h;
+                    if !self.maximized && !self.fullscreen {
+                        self.normal_width = w;
+                        self.normal_height = h;
+                    }
                     self.placement = fit_picture(self.width, self.height, 1.0, self.session.frame_size);
                     let _ = self.vulkan.recreate_swapchain(self.width as u32, self.height as u32);
                     if let Some(ws) = self.session.window_size.as_mut() {
@@ -417,8 +420,10 @@ impl X11Screen {
                 self.on_pointer_motion(x, y);
             }
             XEvent::LeaveNotify(_) => {
+                self.bar_button_down = false;
                 self.session.bar.hovered = None;
                 self.session.bar.bar.pointer_left(Instant::now());
+                self.input.set_override_cursor(&self.conn, self.window, None);
                 self.overlay_dirty = true;
             }
             XEvent::ButtonPress(b) => {
@@ -431,12 +436,15 @@ impl X11Screen {
                     return;
                 }
                 let (x, y) = (f32::from(b.event_x), f32::from(b.event_y));
-                if !self.session.capture.held()
-                    && b.detail == 1
-                    && self.handle_ui_click(x, y, b.root_x, b.root_y)
-                {
-                    self.bar_button_down = true;
-                    return;
+                if !self.session.capture.held() && b.detail == 1 {
+                    match self.handle_ui_click(x, y, b.root_x, b.root_y) {
+                        UiClick::Consumed => {
+                            self.bar_button_down = true;
+                            return;
+                        }
+                        UiClick::WmAction => return,
+                        UiClick::PassThrough => {}
+                    }
                 }
                 if let Some(name) = x11_button_name(b.detail) {
                     self.session.send_button(name, true);
@@ -472,7 +480,11 @@ impl X11Screen {
                 }
             }
             XEvent::PropertyNotify(pn) => {
-                if let Some(ev) = self.clip.on_property_notify(&self.conn, self.window, &pn, &self.atoms) {
+                if pn.window == self.window && pn.atom == self.atoms.net_wm_state {
+                    self.sync_wm_state();
+                } else if let Some(ev) =
+                    self.clip.on_property_notify(&self.conn, self.window, &pn, &self.atoms)
+                {
                     self.handle_data_event(ev);
                 }
             }
@@ -494,272 +506,6 @@ impl X11Screen {
                 }
             }
         }
-    }
-
-    fn on_pointer_motion(&mut self, x: f32, y: f32) {
-        let sit = self.session.bar.situation();
-        let over_pill = self.session.bar.bar_shown() && self.session.bar.layout.pill.contains(x, y);
-        let over_menu = self.session.bar.menu_open && self.session.bar.menu_rect.contains(x, y);
-        let over_ui = over_pill || over_menu || self.session.bar.confirm_force_off;
-
-        let bar_bottom = self.session.bar.layout.bottom().round() as i32;
-        if self.session.bar.bar.pointer_at(y.round() as i32, bar_bottom, sit, Instant::now()) {
-            self.overlay_dirty = true;
-        }
-        let new_hov = if over_pill {
-            match self.session.bar.layout.hit(x, y) {
-                Some(Hit::Guest | Hit::Drag | Hit::Edge(_)) | None => None,
-                Some(h) => Some(h),
-            }
-        } else {
-            None
-        };
-        if self.session.bar.hovered != new_hov {
-            self.session.bar.hovered = new_hov;
-            self.overlay_dirty = true;
-        }
-        if self.session.bar.menu_open {
-            let hm = self.session.bar.hit_menu(x, y);
-            if self.session.bar.hovered_menu != hm {
-                self.session.bar.hovered_menu = hm;
-                self.overlay_dirty = true;
-            }
-        }
-        if self.session.bar.confirm_force_off {
-            let hc = self.session.bar.hit_confirm(x, y, self.width as f32, self.height as f32);
-            if self.session.bar.hovered_confirm != hc {
-                self.session.bar.hovered_confirm = hc;
-                self.overlay_dirty = true;
-            }
-        }
-        if !over_ui && !self.session.capture.held() {
-            let px = f64::from(x - self.placement.x);
-            let py = f64::from(y - self.placement.y);
-            self.session.send_abs_motion(px, py, self.placement.width, self.placement.height);
-        }
-    }
-
-    fn handle_ui_click(&mut self, x: f32, y: f32, root_x: i16, root_y: i16) -> bool {
-        if self.session.bar.confirm_force_off {
-            if let Some(confirmed) = self.session.bar.hit_confirm(x, y, self.width as f32, self.height as f32)
-            {
-                self.session.bar.confirm_force_off = false;
-                if confirmed {
-                    self.session.launch_task("force-off");
-                }
-                self.overlay_dirty = true;
-            }
-            return true;
-        }
-        if self.session.bar.menu_open {
-            if let Some(idx) = self.session.bar.hit_menu(x, y)
-                && let Some(action) = self.session.bar.menu_items.get(idx).map(|i| i.action.clone())
-            {
-                self.session.bar.menu_open = false;
-                self.handle_menu_action(action);
-                return true;
-            }
-            if !self.session.bar.layout.pill.contains(x, y) {
-                self.session.bar.menu_open = false;
-                self.overlay_dirty = true;
-                return true;
-            }
-        }
-        if self.session.bar.bar_shown()
-            && let Some(hit) = self.session.bar.layout.hit(x, y)
-        {
-            match hit {
-                Hit::Drag => {
-                    if !self.fullscreen {
-                        self.send_wm_moveresize(root_x, root_y, NET_WM_MOVERESIZE_MOVE);
-                    }
-                    return true;
-                }
-                Hit::Capture => {
-                    self.handle_shortcut(HostShortcut::ToggleCapture);
-                    return true;
-                }
-                Hit::Fullscreen => {
-                    self.set_fullscreen(!self.fullscreen);
-                    return true;
-                }
-                Hit::More => {
-                    self.session.bar.menu_open = !self.session.bar.menu_open;
-                    self.overlay_dirty = true;
-                    return true;
-                }
-                Hit::Minimize => {
-                    let _ = self.conn.unmap_window(self.window);
-                    let _ = self.conn.flush();
-                    return true;
-                }
-                Hit::Maximize => {
-                    self.set_maximized(!self.maximized);
-                    return true;
-                }
-                Hit::Close => {
-                    self.session.running = false;
-                    return true;
-                }
-                Hit::Guest | Hit::Edge(_) => {}
-            }
-        }
-        false
-    }
-
-    fn handle_menu_action(&mut self, action: MenuAction) {
-        match action {
-            MenuAction::FullscreenOn(_) => self.set_fullscreen(true),
-            MenuAction::ToggleOverlay => self.session.toggle_overlay(),
-            MenuAction::ToggleBarHides => self.session.toggle_bar_hides(),
-            MenuAction::Settings => {
-                self.session.ask_app(&AppRequest::Settings(self.session.machine.id.clone()), None)
-            }
-            MenuAction::Report => self.session.ask_app(&AppRequest::Report, None),
-            MenuAction::ShutDown => self.session.launch_task("stop"),
-            MenuAction::ForceOff => self.session.bar.confirm_force_off = true,
-        }
-        self.overlay_dirty = true;
-    }
-
-    fn handle_shortcut(&mut self, sc: HostShortcut) {
-        match sc {
-            HostShortcut::ToggleCapture => {
-                let (next, step) = self.session.capture.toggled();
-                self.session.capture = next;
-                self.apply_capture(step);
-            }
-            HostShortcut::ToggleFullscreen => self.set_fullscreen(!self.fullscreen),
-            HostShortcut::ToggleOverlay => {
-                self.session.toggle_overlay();
-                self.overlay_dirty = true;
-            }
-            HostShortcut::ReleaseAndUnfullscreen => {
-                let (next, step) = self.session.capture.dropped();
-                self.session.capture = next;
-                self.apply_capture(step);
-                if self.fullscreen {
-                    self.set_fullscreen(false);
-                }
-                self.input.set_keyboard_grab(&self.conn, self.window, false);
-            }
-        }
-    }
-
-    fn apply_capture(&mut self, step: Step) {
-        match step {
-            Step::Ask => {
-                if self.input.grab_pointer(&self.conn, self.window) {
-                    let alive = self.session.guest_input.as_ref().is_some_and(|g| g.alive());
-                    let (next, s2) = self.session.capture.followed(true, false, alive);
-                    self.session.capture = next;
-                    self.apply_capture(s2);
-                } else {
-                    let (next, s2) = self.session.capture.dropped();
-                    self.session.capture = next;
-                    self.session.apply_capture_step(s2);
-                }
-            }
-            Step::Enter => {
-                self.session.apply_capture_step(Step::Enter);
-                self.input.set_keyboard_grab(
-                    &self.conn,
-                    self.window,
-                    self.session.should_inhibit_shortcuts(),
-                );
-                self.overlay_dirty = true;
-            }
-            Step::Leave { had_mouse } => {
-                self.input.ungrab_pointer(&self.conn, self.window);
-                self.session.apply_capture_step(Step::Leave { had_mouse });
-                self.input.set_keyboard_grab(
-                    &self.conn,
-                    self.window,
-                    self.session.should_inhibit_shortcuts(),
-                );
-                self.overlay_dirty = true;
-            }
-            Step::Nothing => {}
-        }
-    }
-
-    fn send_wm_state(&self, action: u32, prop1: u32, prop2: u32) {
-        let msg = ClientMessageEvent {
-            response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
-            format: 32,
-            sequence: 0,
-            window: self.window,
-            type_: self.atoms.net_wm_state,
-            data: ClientMessageData::from([action, prop1, prop2, 1, 0]),
-        };
-        let _ = self.conn.send_event(
-            false,
-            self.root,
-            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            msg,
-        );
-        let _ = self.conn.flush();
-    }
-
-    fn send_wm_moveresize(&self, rx: i16, ry: i16, dir: u32) {
-        let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
-        let msg = ClientMessageEvent {
-            response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
-            format: 32,
-            sequence: 0,
-            window: self.window,
-            type_: self.atoms.net_wm_moveresize,
-            data: ClientMessageData::from([rx as u32, ry as u32, dir, 1, 1]),
-        };
-        let _ = self.conn.send_event(
-            false,
-            self.root,
-            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            msg,
-        );
-        let _ = self.conn.flush();
-    }
-
-    fn set_fullscreen(&mut self, on: bool) {
-        self.fullscreen = on;
-        self.session.bar.fullscreen = on;
-        self.session.bar.buttons = crate::theme::pill_buttons(self.session.button_layout.as_deref(), on);
-        self.session.bar.bar.dismiss();
-        self.session.bar.hovered = None;
-        self.session.bar.menu_open = false;
-        self.send_wm_state(
-            if on { NET_WM_STATE_ADD } else { NET_WM_STATE_REMOVE },
-            self.atoms.net_wm_state_fullscreen,
-            0,
-        );
-        self.overlay_dirty = true;
-    }
-
-    fn set_maximized(&mut self, on: bool) {
-        self.maximized = on;
-        self.send_wm_state(
-            if on { NET_WM_STATE_ADD } else { NET_WM_STATE_REMOVE },
-            self.atoms.net_wm_state_maximized_vert,
-            self.atoms.net_wm_state_maximized_horz,
-        );
-    }
-
-    fn raise_window(&self) {
-        let msg = ClientMessageEvent {
-            response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
-            format: 32,
-            sequence: 0,
-            window: self.window,
-            type_: self.atoms.net_active_window,
-            data: ClientMessageData::from([1, x11rb::CURRENT_TIME, 0, 0, 0]),
-        };
-        let _ = self.conn.send_event(
-            false,
-            self.root,
-            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            msg,
-        );
-        let _ = self.conn.flush();
     }
 
     fn ensure_sources(&mut self) {
