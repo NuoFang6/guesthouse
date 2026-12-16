@@ -38,9 +38,9 @@ pub fn fill(app: &App, entry: &Entry, area: &mut NetworkArea) {
     if !fixed {
         area.network = Some(network_vm(state, entry, facts, off));
         area.forwards = Some(forwards_vm(state, machine, off));
-        area.sharing = Some(sharing_vm(machine, facts, entry.status.state == State::Off, off));
         area.advanced = Some(advanced_vm(state, machine, facts, off));
     }
+    area.sharing = Some(sharing_vm(machine, facts, entry.status.state == State::Off, off));
     if windows {
         area.remote_access = facts.map(remote_access_vm);
         area.remote_view = remote::fill(state, entry, facts);
@@ -209,18 +209,22 @@ fn place(machine: &Machine, address: Option<&str>) -> String {
 
 fn sharing_vm(machine: &Machine, facts: Option<&facts::Facts>, stopped: bool, off: bool) -> SharingVm {
     let windows = machine.kind == Kind::Windows;
+    let has_clipboard = !machine.android() && !machine.macos();
+    let has_folder_ui = machine.kind != Kind::Linux;
     let share = &machine.share;
     let shown = if share.is_empty() { "None" } else { share.as_str() };
     SharingVm {
-        clipboard: windows.then_some(machine.clipboard),
+        clipboard: has_clipboard.then_some(machine.clipboard),
         drag_files: windows.then_some(!machine.file_drop_off),
-        folder: if stopped {
+        folder: if !has_folder_ui {
+            String::new()
+        } else if stopped {
             shown.to_owned()
         } else {
             format!("{shown}. The VM must be off to change this.")
         },
         folder_place: place(machine, facts.and_then(|facts| facts.share_address.as_deref())),
-        has_folder: !share.is_empty(),
+        has_folder: has_folder_ui && !share.is_empty(),
         read_only: machine.share_read_only,
         can_edit: off,
         virtiofs: None,

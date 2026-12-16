@@ -47,9 +47,11 @@ fn windows_has_every_group_and_ubuntu_only_mcp() {
     assert!(w11.remote_view.is_some() && w11.mcp.is_some());
     let through = w11.network.as_ref().unwrap().through.clone().expect("NAT holds to an interface");
     assert_eq!(through.names, ["Any", "enp5s0", "wg0"]);
-    // Ubuntu's network is fixed, with its SSH port forwarded; it has the MCP switch only.
+    // Ubuntu's network is fixed, with its SSH port forwarded; it has clipboard sharing and MCP.
     let ubuntu = &model.machines[1].areas.network;
-    assert!(ubuntu.network.is_none() && ubuntu.forwards.is_none() && ubuntu.sharing.is_none());
+    assert!(ubuntu.network.is_none() && ubuntu.forwards.is_none() && ubuntu.advanced.is_none());
+    let sharing = ubuntu.sharing.as_ref().expect("Ubuntu shares its clipboard");
+    assert!(sharing.clipboard.is_some() && sharing.drag_files.is_none() && sharing.folder.is_empty());
     assert!(ubuntu.remote_access.is_none() && ubuntu.remote_view.is_none() && ubuntu.mcp.is_some());
 }
 

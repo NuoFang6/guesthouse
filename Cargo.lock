@@ -2828,6 +2828,7 @@ dependencies = [
  "fontdue",
  "guesthouse-app-core",
  "guesthouse-basics",
+ "guesthouse-clipboard-core",
  "guesthouse-daemon",
  "guesthouse-frame-socket",
  "guesthouse-remote-view-core",

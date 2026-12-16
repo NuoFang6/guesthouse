@@ -468,12 +468,19 @@ fn the_forwarded_gpu_gets_every_unix_socket_from_the_launcher_and_makes_none() {
         let command = plan.qemu_command();
         assert!(command.iter().any(|word| word == "--no-new-unix-sockets"));
         let run = |file: &str| plan.run_folder.join(file).display().to_string();
-        let listening: Vec<(String, String)> =
-            ["qmp.sock", "watch.sock", "input.sock", "display.sock", "forwarded-input.sock", "show.sock"]
-                .iter()
-                .zip(20..)
-                .map(|(file, fd)| (run(file), fd.to_string()))
-                .collect();
+        let listening: Vec<(String, String)> = [
+            "qmp.sock",
+            "watch.sock",
+            "input.sock",
+            "display.sock",
+            "forwarded-input.sock",
+            "show.sock",
+            "clipboard.sock",
+        ]
+        .iter()
+        .zip(20..)
+        .map(|(file, fd)| (run(file), fd.to_string()))
+        .collect();
         assert_eq!(opened(&command, "--unix-listen"), listening);
         assert!(opened(&command, "--unix-connect").is_empty(), "no daemon and no TPM");
         let arguments = plan.qemu_arguments();

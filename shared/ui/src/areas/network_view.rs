@@ -463,7 +463,7 @@ fn sharing_card(sharing: &SharingVm, cx: &PageCx) -> Div {
                 cx,
             )
         }));
-    if !mac_on {
+    if !mac_on && !sharing.folder.is_empty() {
         card = card.child(setting_row("Shared Folder", &sharing.folder, buttons.into_any_element(), cx.p));
     }
     if sharing.has_folder || mac_on {

@@ -36,6 +36,7 @@ install_mesa_hook() {
 install_amd_units() {
     install -D -m 644 "$here/units/nvfwd-amd.service" "$units/nvfwd-amd.service"
     install -D -m 644 "$here/units/nvfwd-mesa-build.service" "$units/nvfwd-mesa-build.service"
+    install -D -m 644 "$here/files/70-nvfwd-own.rules" "$root/etc/udev/rules.d/70-nvfwd.rules"
     if selinux_on && command -v semanage > /dev/null; then
         semanage fcontext -a -t bin_t '/usr/lib/nvfwd(/.*)?' 2>/dev/null ||
             semanage fcontext -m -t bin_t '/usr/lib/nvfwd(/.*)?'

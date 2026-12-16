@@ -271,7 +271,8 @@ class SetUp(unittest.TestCase):
         self.assertTrue(os.access(os.path.join(guest.root, "usr/lib/nvfwd/gpu-up.sh"), os.X_OK))
         self.assertTrue(guest.exists("var/lib/nvfwd/own-setup-done"))
         self.assertIn("Reboot", result.stdout)
-        for left_alone in ("etc/default/grub.d", "usr/bin/Xwayland.real", "etc/systemd/user",
+        self.assertTrue(guest.exists("etc/systemd/user/guesthouse-clipboard.service"))
+        for left_alone in ("etc/default/grub.d", "usr/bin/Xwayland.real", "etc/systemd/user/pipewire.service",
                            "etc/systemd/system/nvfwd-desktop.service"):
             self.assertFalse(guest.exists(left_alone), left_alone)
 

@@ -191,6 +191,7 @@ impl VmPlan {
         arguments.extend(self.serial_arguments(SERIAL_LOG));
         arguments.extend(self.monitor_arguments());
         arguments.extend(self.with_gpu_arguments(boot));
+        arguments.extend(self.clipboard_port_arguments());
         arguments.extend(self.qemu_sandbox_arguments());
         arguments
     }

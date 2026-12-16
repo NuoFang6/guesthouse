@@ -316,11 +316,13 @@ impl WaylandScreen {
             }
         });
 
-        // Guest clipboard -> Wayland clipboard.
+        // Guest clipboard -> Wayland clipboard (set immediately when focused, otherwise on Enter).
         let _ = loop_handle.insert_source(clipboard_rx, |ev, _, s: &mut Self| {
             if let calloop::channel::Event::Msg(text) = ev
                 && let Some(cw) = s.session.clipboard.as_mut()
-                && let Some(text) = cw.on_guest_text(text)
+                && cw.on_guest_text(text).is_some()
+                && s.session.focused
+                && let Some(text) = cw.take_pending_for_host()
                 && let Some(mgr) = &s.data_mgr
             {
                 let qh = s.qh.clone();

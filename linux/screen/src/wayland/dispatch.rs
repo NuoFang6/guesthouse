@@ -471,9 +471,16 @@ impl Dispatch<WlKeyboard, ()> for WaylandScreen {
             wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
                 state.seat.kbd.update_modifiers(mods_depressed, mods_latched, mods_locked, group);
             }
-            wl_keyboard::Event::Enter { .. } => {
+            wl_keyboard::Event::Enter { serial, .. } => {
+                state.seat.last_input_serial = serial;
                 state.session.focused = true;
                 state.sync_shortcuts_inhibit(qh);
+                if let Some(cw) = state.session.clipboard.as_mut()
+                    && let Some(text) = cw.take_pending_for_host()
+                    && let Some(mgr) = &state.data_mgr
+                {
+                    state.data.set_clipboard_text(mgr, serial, text, qh);
+                }
             }
             wl_keyboard::Event::Leave { .. } => {
                 state.session.focused = false;

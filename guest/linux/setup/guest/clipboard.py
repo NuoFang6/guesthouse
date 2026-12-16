@@ -1,0 +1,600 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Guesthouse: bidirectional desktop clipboard bridge for Linux guests.
+
+Speaks the shared JSON-line protocol ({"hello":1}, {"text":"..."}) over
+/dev/virtio-ports/com.ruxn.guesthouse.clipboard.
+
+Desktop backends, tried in order:
+  1. GNOME / Mutter Wayland via org.gnome.Mutter.RemoteDesktop.Session
+     (EnableClipboard, SetSelection/SelectionTransfer/SelectionWrite,
+     SelectionOwnerChanged/SelectionRead) -- works without window focus.
+  2. Wayland data-control (wl-copy / wl-paste --watch) with Plasma Klipper D-Bus
+     watch fallback.
+  3. X11 (xclip / xsel).
+"""
+
+import argparse
+import base64
+import json
+import os
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+PORT = "/dev/virtio-ports/com.ruxn.guesthouse.clipboard"
+MOST_TEXT = 1 << 20
+MOST_LINE = 6 * MOST_TEXT + 64
+TEXT_MIMES = (
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "UTF8_STRING",
+    "STRING",
+    "TEXT",
+)
+RD = "org.gnome.Mutter.RemoteDesktop"
+RD_PATH = "/org/gnome/Mutter/RemoteDesktop"
+RD_SESSION = RD + ".Session"
+KEPT = "application/x-kde-onlyReplaceEmpty"
+WL_REPORT = f"""types=$(wl-paste --list-types 2>/dev/null)
+case $types in '') printf -- - ;; *{KEPT}*) printf '!' ;; esac
+base64 -w0; echo"""
+KLIPPER = """command -v qdbus6 >/dev/null && command -v dbus-monitor >/dev/null || exit 1
+report() {
+    text=$(qdbus6 org.kde.klipper /klipper getClipboardContents; echo x) || exit 1
+    text=${text%x}; text=${text%?}
+    [ -n "$text" ] || printf -- -
+    printf %s "$text" | base64 -w0; echo
+}
+report
+dbus-monitor --session "type='signal',path='/klipper',member='clipboardHistoryUpdated'" |
+while read -r line; do case $line in signal*) report ;; esac; done"""
+
+
+class Gone(Exception):
+    """Host end closed or port disconnected."""
+
+
+def passes(text):
+    try:
+        return isinstance(text, str) and 0 < len(text.encode("utf-8")) <= MOST_TEXT and "\0" not in text
+    except UnicodeEncodeError:
+        return False
+
+
+def pick_text_mime(mimes):
+    # Mutter's SelectionOwnerChanged sends mime-types as GVariant '(as)' -> unpacked as ([...],).
+    if isinstance(mimes, tuple) and len(mimes) == 1 and isinstance(mimes[0], (list, tuple)):
+        mimes = mimes[0]
+    for wanted in TEXT_MIMES:
+        if wanted in mimes:
+            return wanted
+    return None
+
+
+def parse_host_line(raw):
+    try:
+        msg = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(msg, dict):
+        return None
+    text = msg.get("text")
+    return text if passes(text) else None
+
+
+def encode_text_line(text):
+    return (json.dumps({"text": text}, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def write_all_fd(fd, data):
+    until = time.monotonic() + 10.0
+    view = memoryview(data)
+    while view:
+        try:
+            n = os.write(fd, view)
+            if n <= 0:
+                raise Gone
+            view = view[n:]
+        except BlockingIOError:
+            p = select.poll()
+            p.register(fd, select.POLLOUT)
+            events = p.poll(1000)
+            if any(ev & (select.POLLHUP | select.POLLERR) for _, ev in events) or time.monotonic() > until:
+                raise Gone from None
+
+
+class PortLink:
+    """Thread-safe JSON-line link over a virtio-serial fd or Unix socket."""
+
+    def __init__(self, fd, sock=None):
+        self.fd = fd
+        self._sock = sock
+        self._write_lock = threading.Lock()
+        self._buf = bytearray()
+        self.closed = False
+
+    def send_raw(self, data):
+        with self._write_lock:
+            if self.closed:
+                return
+            write_all_fd(self.fd, data)
+
+    def send_text(self, text):
+        if passes(text):
+            self.send_raw(encode_text_line(text))
+
+    def read_lines(self):
+        while not self.closed:
+            r, _, _ = select.select([self.fd], [], [], 1.0)
+            if not r:
+                continue
+            try:
+                chunk = os.read(self.fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                raise Gone from exc
+            if not chunk:
+                raise Gone
+            self._buf += chunk
+            while True:
+                nl = self._buf.find(b"\n")
+                if nl < 0:
+                    break
+                line = bytes(self._buf[:nl])
+                del self._buf[: nl + 1]
+                yield line
+            if len(self._buf) > MOST_LINE:
+                raise Gone
+
+    def close(self):
+        self.closed = True
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        else:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+
+
+class MutterBackend:
+    """GNOME / Mutter Wayland backend using org.gnome.Mutter.RemoteDesktop.Session."""
+
+    def __init__(self, on_guest_text):
+        import gi
+
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+
+        self._Gio = Gio
+        self._GLib = GLib
+        self._on_guest_text = on_guest_text
+        self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        owner = self._bus.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "GetNameOwner",
+            GLib.Variant("(s)", (RD,)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        self._owner = owner.unpack()[0]
+        res = self._bus.call_sync(RD, RD_PATH, RD, "CreateSession", None, None, Gio.DBusCallFlags.NONE, 5000, None)
+        self._session = res.unpack()[0]
+        self._subs = [
+            self._bus.signal_subscribe(
+                self._owner, RD_SESSION, "SelectionTransfer", self._session, None, 0, self._on_transfer
+            ),
+            self._bus.signal_subscribe(
+                self._owner, RD_SESSION, "SelectionOwnerChanged", self._session, None, 0, self._on_owner_changed
+            ),
+        ]
+        self._bus.call_sync(RD, self._session, RD_SESSION, "Start", None, None, Gio.DBusCallFlags.NONE, 5000, None)
+        self._bus.call_sync(
+            RD,
+            self._session,
+            RD_SESSION,
+            "EnableClipboard",
+            GLib.Variant("(a{sv})", ({},)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        self._lock = threading.Lock()
+        self._held = None
+        self._last_text = None
+        self._loop = GLib.MainLoop()
+        self._thread = threading.Thread(target=self._loop.run, daemon=True)
+        self._thread.start()
+
+    def set_text(self, text):
+        data = text.encode("utf-8")
+        with self._lock:
+            self._held = data
+            self._last_text = text
+        self._GLib.idle_add(self._apply_selection)
+
+    def _apply_selection(self):
+        GLib = self._GLib
+        Gio = self._Gio
+        opts = {"mime-types": GLib.Variant("as", list(TEXT_MIMES))}
+        try:
+            self._bus.call_sync(
+                RD,
+                self._session,
+                RD_SESSION,
+                "SetSelection",
+                GLib.Variant("(a{sv})", (opts,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+            )
+        except Exception as exc:
+            print(f"guesthouse-clipboard: SetSelection failed: {exc}", file=sys.stderr, flush=True)
+        return False
+
+    def _on_transfer(self, _conn, sender, _path, _iface, _sig, params):
+        if sender != self._owner:
+            return
+        _mime, serial = params.unpack()
+        threading.Thread(target=self._write_transfer, args=(serial,), daemon=True).start()
+
+    def _write_transfer(self, serial):
+        GLib = self._GLib
+        Gio = self._Gio
+        with self._lock:
+            data = self._held
+        ok = False
+        if data is not None:
+            try:
+                res, fd_list = self._bus.call_with_unix_fd_list_sync(
+                    RD,
+                    self._session,
+                    RD_SESSION,
+                    "SelectionWrite",
+                    GLib.Variant("(u)", (serial,)),
+                    GLib.VariantType("(h)"),
+                    Gio.DBusCallFlags.NONE,
+                    5000,
+                    None,
+                    None,
+                )
+                idx = res.unpack()[0]
+                fd = fd_list.get(idx)
+                try:
+                    write_all_fd(fd, data)
+                    ok = True
+                except Gone:
+                    ok = False
+                finally:
+                    os.close(fd)
+            except Exception:
+                ok = False
+        try:
+            self._bus.call(
+                RD,
+                self._session,
+                RD_SESSION,
+                "SelectionWriteDone",
+                GLib.Variant("(ub)", (serial, ok)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                -1,
+                None,
+                None,
+            )
+        except Exception:
+            pass
+
+    def _on_owner_changed(self, _conn, sender, _path, _iface, _sig, params):
+        if sender != self._owner:
+            return
+        opts = params.unpack()[0]
+        if opts.get("session-is-owner", False):
+            return
+        mime = pick_text_mime(opts.get("mime-types", []))
+        if mime:
+            threading.Thread(target=self._read_selection, args=(mime,), daemon=True).start()
+
+    def _read_selection(self, mime):
+        GLib = self._GLib
+        Gio = self._Gio
+        try:
+            res, fd_list = self._bus.call_with_unix_fd_list_sync(
+                RD,
+                self._session,
+                RD_SESSION,
+                "SelectionRead",
+                GLib.Variant("(s)", (mime,)),
+                GLib.VariantType("(h)"),
+                Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+                None,
+            )
+            idx = res.unpack()[0]
+            fd = fd_list.get(idx)
+            chunks = []
+            total = 0
+            try:
+                until = time.monotonic() + 5.0
+                while total <= MOST_TEXT:
+                    rem = until - time.monotonic()
+                    if rem <= 0:
+                        return
+                    r, _, _ = select.select([fd], [], [], rem)
+                    if not r:
+                        return
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+            finally:
+                os.close(fd)
+            if total > MOST_TEXT:
+                return
+            text = b"".join(chunks).decode("utf-8")
+        except Exception:
+            return
+        if not passes(text):
+            return
+        with self._lock:
+            if text == self._last_text:
+                return
+            self._last_text = text
+        self._on_guest_text(text)
+
+    def close(self):
+        for sub in self._subs:
+            try:
+                self._bus.signal_unsubscribe(sub)
+            except Exception:
+                pass
+        try:
+            self._bus.call_sync(RD, self._session, RD_SESSION, "Stop", None, None, self._Gio.DBusCallFlags.NONE, 2000, None)
+        except Exception:
+            pass
+        self._loop.quit()
+
+
+class WaylandToolsBackend:
+    """Fallback for wlroots / KDE Plasma using wl-copy + wl-paste --watch or Klipper D-Bus."""
+
+    def __init__(self, on_guest_text):
+        if not shutil.which("wl-copy"):
+            raise RuntimeError("wl-copy not available")
+        self._on_guest_text = on_guest_text
+        self._lock = threading.Lock()
+        self._last_text = None
+        self._stop = threading.Event()
+        self._watcher = self._start_watcher()
+        if self._watcher is not None:
+            threading.Thread(target=self._watch_loop, daemon=True).start()
+
+    def _start_watcher(self):
+        for cmd in (["wl-paste", "--type", "text", "--watch", "sh", "-c", WL_REPORT], ["sh", "-c", KLIPPER]):
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True
+                )
+            except OSError:
+                continue
+            until = time.monotonic() + 2.0
+            while time.monotonic() < until and select.select([proc.stdout], [], [], 0.3)[0]:
+                if not os.read(proc.stdout.fileno(), 65536):
+                    proc.wait()
+                    proc = None
+                    break
+            if proc is not None and proc.poll() is None:
+                return proc
+        return None
+
+    def set_text(self, text):
+        with self._lock:
+            self._last_text = text
+        try:
+            subprocess.run(
+                ["wl-copy", "--type", TEXT_MIMES[0]],
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def _watch_loop(self):
+        buf = bytearray()
+        fd = self._watcher.stdout.fileno()
+        while not self._stop.is_set():
+            r, _, _ = select.select([fd], [], [], 0.5)
+            if not r:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    break
+                line = bytes(buf[:nl])
+                del buf[: nl + 1]
+                if not line or line[:1] in (b"!", b"-"):
+                    continue
+                try:
+                    text = base64.b64decode(line, validate=True).decode("utf-8")
+                except ValueError:
+                    continue
+                if not passes(text):
+                    continue
+                with self._lock:
+                    if text == self._last_text:
+                        continue
+                    self._last_text = text
+                self._on_guest_text(text)
+
+    def close(self):
+        self._stop.set()
+        if self._watcher is not None:
+            try:
+                os.killpg(self._watcher.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                self._watcher.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+class X11ToolsBackend:
+    """Fallback for X11 sessions using xclip or xsel."""
+
+    def __init__(self, on_guest_text):
+        if not os.environ.get("DISPLAY"):
+            raise RuntimeError("no DISPLAY")
+        if shutil.which("xclip"):
+            self._read_cmd = ["xclip", "-selection", "clipboard", "-o"]
+            self._write_cmd = ["xclip", "-selection", "clipboard", "-i"]
+        elif shutil.which("xsel"):
+            self._read_cmd = ["xsel", "--clipboard", "--output"]
+            self._write_cmd = ["xsel", "--clipboard", "--input"]
+        else:
+            raise RuntimeError("neither xclip nor xsel available")
+        self._on_guest_text = on_guest_text
+        self._lock = threading.Lock()
+        self._last_text = self._read_now()
+        self._stop = threading.Event()
+        threading.Thread(target=self._poll_loop, daemon=True).start()
+
+    def _read_now(self):
+        try:
+            r = subprocess.run(self._read_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2, check=False)
+            if r.returncode != 0:
+                return None
+            text = r.stdout.decode("utf-8")
+            return text if passes(text) else None
+        except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+            return None
+
+    def set_text(self, text):
+        with self._lock:
+            self._last_text = text
+        try:
+            subprocess.run(
+                self._write_cmd,
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def _poll_loop(self):
+        while not self._stop.wait(0.5):
+            text = self._read_now()
+            if text is None:
+                continue
+            with self._lock:
+                if text == self._last_text:
+                    continue
+                self._last_text = text
+            self._on_guest_text(text)
+
+    def close(self):
+        self._stop.set()
+
+
+def open_backend(on_guest_text):
+    for cls in (MutterBackend, WaylandToolsBackend, X11ToolsBackend):
+        try:
+            return cls(on_guest_text)
+        except Exception:
+            continue
+    return None
+
+
+def open_link(port_path, socket_path):
+    if socket_path:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(socket_path)
+        sock.setblocking(False)
+        return PortLink(sock.fileno(), sock=sock)
+    fd = os.open(port_path, os.O_RDWR)
+    os.write(fd, b"\n")
+    os.set_blocking(fd, False)
+    return PortLink(fd)
+
+
+def serve_once(port_path, socket_path):
+    link = open_link(port_path, socket_path)
+    backend = None
+    try:
+        def on_guest_text(text):
+            try:
+                link.send_text(text)
+            except Gone:
+                pass
+
+        for _ in range(30):
+            backend = open_backend(on_guest_text)
+            if backend is not None:
+                break
+            time.sleep(1.0)
+        if backend is None:
+            print("guesthouse-clipboard: no desktop clipboard backend available", file=sys.stderr, flush=True)
+            time.sleep(10.0)
+            return
+
+        link.send_raw(b'{"hello":1}\n')
+        for line in link.read_lines():
+            text = parse_host_line(line)
+            if text is not None:
+                backend.set_text(text)
+    finally:
+        if backend is not None:
+            backend.close()
+        link.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Guesthouse Linux guest clipboard bridge")
+    parser.add_argument("--port", default=os.environ.get("GUESTHOUSE_CLIPBOARD_PORT", PORT))
+    parser.add_argument("--socket", default=os.environ.get("GUESTHOUSE_CLIPBOARD_SOCKET", ""))
+    parser.add_argument("--once", action="store_true", help="Serve one connection and exit")
+    args = parser.parse_args()
+
+    while True:
+        try:
+            serve_once(args.port, args.socket)
+        except (Gone, OSError):
+            pass
+        if args.once:
+            break
+        time.sleep(2.0)
+
+
+if __name__ == "__main__":
+    main()

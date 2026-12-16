@@ -7,6 +7,7 @@
 
 use super::agent_port::AGENT_SOCKET;
 use super::arguments::{MONITOR_SOCKETS, words};
+use super::clipboard_port::CLIPBOARD_SOCKET;
 use super::forwarding_jail::DEVICES as CARD_NODES;
 use super::ubuntu::{FORWARDED_INPUT_SOCKET, FRAMES_SOCKET};
 use super::{Boot, QemuJail, VmPlan};
@@ -497,6 +498,9 @@ impl VmPlan {
         }
         if self.has_agent_port() {
             files.push(listening(AGENT_SOCKET));
+        }
+        if self.has_clipboard_port() {
+            files.push(listening(CLIPBOARD_SOCKET));
         }
         let at_descriptors = files.into_iter().zip(FIRST_UNIX_FD..);
         at_descriptors

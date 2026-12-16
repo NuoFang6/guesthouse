@@ -339,6 +339,7 @@ impl VmPlan {
             ]));
         }
         arguments.extend(self.agent_port_arguments());
+        arguments.extend(self.clipboard_port_arguments());
         arguments.extend(self.second_nic());
         arguments.extend(self.qemu_sandbox_arguments());
         // Last, so the devices the guest was installed with keep their places.

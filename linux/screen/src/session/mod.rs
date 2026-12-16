@@ -37,7 +37,7 @@ use guesthouse_app_core::screen::open_mark::OpenMark;
 use guesthouse_app_core::screen_gpu::{machine_card, memory_frames};
 use guesthouse_app_core::settings::{read_prefs, write_prefs};
 use guesthouse_app_core::tasks::{State, launch, slot_of, status as vm_status};
-use guesthouse_app_core::vm_args::FORWARDED_INPUT_SOCKET;
+use guesthouse_app_core::vm_args::{CLIPBOARD_SOCKET, FORWARDED_INPUT_SOCKET};
 use guesthouse_basics::theme::ThemePalette;
 use guesthouse_basics::window_state::SavedWindow;
 use guesthouse_frame_socket::Format;
@@ -150,6 +150,7 @@ pub struct ScreenSession {
     pub overlay_last: (u64, Instant),
     pub window_size: Option<WindowSize>,
     pub clipboard: Option<ClipboardWorker>,
+    pub clipboard_tx: calloop::channel::Sender<String>,
     pub files: Option<Arc<FileLink>>,
     pub bar: BarState,
     pub palette: ThemePalette,
@@ -208,11 +209,7 @@ impl ScreenSession {
         } else {
             None
         };
-        let clipboard = if machine.clipboard && machine.kind == Kind::Windows {
-            Some(ClipboardWorker::start(context.clone(), machine.clone(), slot, clipboard_tx))
-        } else {
-            None
-        };
+        let clipboard = start_clipboard(&context, &machine, slot, &run_folder, clipboard_tx.clone());
         let files = if machine.kind == Kind::Windows {
             Some(FileLink::new(context.clone(), machine.clone(), slot, files_tx))
         } else {
@@ -262,6 +259,7 @@ impl ScreenSession {
             overlay_last: (0, Instant::now()),
             window_size,
             clipboard,
+            clipboard_tx,
             files,
             bar,
             palette,
@@ -414,18 +412,31 @@ impl ScreenSession {
         let status = vm_status(&self.context, &self.machine);
         if self.settings_checked.elapsed() >= Duration::from_secs(1) {
             self.settings_checked = Instant::now();
-            if let Ok(fresh) = load_machine(&self.context, &self.machine.id)
-                && fresh.window_size_off != self.machine.window_size_off
-            {
-                self.machine.window_size_off = fresh.window_size_off;
-                self.known.window_size_off = fresh.window_size_off;
-                if self.machine.sizes_to_window() {
-                    if self.window_size.is_none() {
-                        let slot = slot_of(&self.context, &self.machine);
-                        self.window_size = WindowSize::new(self.context.clone(), self.machine.clone(), slot);
+            if let Ok(fresh) = load_machine(&self.context, &self.machine.id) {
+                if fresh.window_size_off != self.machine.window_size_off {
+                    self.machine.window_size_off = fresh.window_size_off;
+                    self.known.window_size_off = fresh.window_size_off;
+                    if self.machine.sizes_to_window() {
+                        if self.window_size.is_none() {
+                            let slot = slot_of(&self.context, &self.machine);
+                            self.window_size =
+                                WindowSize::new(self.context.clone(), self.machine.clone(), slot);
+                        }
+                    } else {
+                        self.window_size = None;
                     }
-                } else {
-                    self.window_size = None;
+                }
+                if fresh.clipboard != self.machine.clipboard {
+                    self.machine.clipboard = fresh.clipboard;
+                    self.known.clipboard = fresh.clipboard;
+                    let slot = slot_of(&self.context, &self.machine);
+                    self.clipboard = start_clipboard(
+                        &self.context,
+                        &self.machine,
+                        slot,
+                        &self.run_folder,
+                        self.clipboard_tx.clone(),
+                    );
                 }
             }
         }
@@ -842,6 +853,23 @@ mod tests {
         assert!(rel_flush_due(None, t0));
         assert!(!rel_flush_due(Some(t0), t0 + Duration::from_millis(2)));
         assert!(rel_flush_due(Some(t0), t0 + REL_MIN_INTERVAL));
+    }
+}
+
+fn start_clipboard(
+    context: &Arc<Context>,
+    machine: &Machine,
+    slot: Option<guesthouse_daemon::slot::Slot>,
+    run_folder: &std::path::Path,
+    clipboard_tx: calloop::channel::Sender<String>,
+) -> Option<ClipboardWorker> {
+    if !machine.clipboard || machine.android() || machine.macos() {
+        return None;
+    }
+    if machine.kind == Kind::Windows {
+        Some(ClipboardWorker::start(context.clone(), machine.clone(), slot, clipboard_tx))
+    } else {
+        Some(ClipboardWorker::start_socket(run_folder.join(CLIPBOARD_SOCKET), clipboard_tx))
     }
 }
 

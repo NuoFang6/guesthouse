@@ -239,7 +239,11 @@ mod tests {
             let plan = VmPlan { jail: Some(jail.clone()), ..ubuntu(&scratch, mode) };
             let command = plan.qemu_command();
             assert!(command.iter().any(|word| word == "--no-new-unix-sockets"), "{mode:?}");
-            assert_eq!(command.iter().filter(|word| *word == "--unix-listen").count(), 4, "the monitors");
+            assert_eq!(
+                command.iter().filter(|word| *word == "--unix-listen").count(),
+                5,
+                "the monitors and clipboard"
+            );
             assert!(!command.iter().any(|word| word == "--unix-connect"));
             let arguments = plan.qemu_arguments();
             assert!(!arguments.iter().any(|word| word.starts_with("unix:")), "{arguments:?}");

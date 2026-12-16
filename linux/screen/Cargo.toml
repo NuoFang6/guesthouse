@@ -19,6 +19,7 @@ hdr = []
 [dependencies]
 guesthouse-app-core.workspace = true
 guesthouse-basics.workspace = true
+guesthouse-clipboard-core.workspace = true
 guesthouse-daemon.workspace = true
 guesthouse-frame-socket.workspace = true
 guesthouse-remote-view-core.workspace = true

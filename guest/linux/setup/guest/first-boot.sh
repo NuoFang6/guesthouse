@@ -19,6 +19,7 @@ install_packages() {
 install_rules() {
     install -m 644 "$here/files/70-nvfwd.rules" "$1"
     printf 'SUBSYSTEM=="virtio-ports", ATTR{name}=="nvfwd.input", OWNER="%s", MODE="0600"\n' "$desk_user" >> "$1"
+    printf 'SUBSYSTEM=="virtio-ports", ATTR{name}=="com.ruxn.guesthouse.clipboard", OWNER="%s", MODE="0600"\n' "$desk_user" >> "$1"
 }
 
 install_settings() {

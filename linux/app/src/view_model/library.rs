@@ -229,7 +229,7 @@ fn network_detail(machine: &Machine) -> String {
 /// Under Access: what this PC shares with the guest, as the Sharing and Storage pages have it set.
 fn shared(machine: &Machine) -> String {
     let mut things = Vec::new();
-    if machine.kind == Kind::Windows && machine.clipboard {
+    if !machine.android() && !machine.macos() && machine.clipboard {
         things.push("the clipboard".to_owned());
     }
     if machine.kind != Kind::Linux {

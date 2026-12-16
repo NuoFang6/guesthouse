@@ -31,6 +31,7 @@ if [ "${1:-}" = --inside-bus ]; then
         # The viewer's keys and pointer, once the shell's RemoteDesktop API is up. The frames go by KMS.
         (sleep 10; FWDCAST_INPUT_ONLY=1 exec "$built/fwdcast" 1920 1080 "$input_port") &
     fi
+    (sleep 3; exec python3 "$here/clipboard.py") &
     exec gnome-shell --wayland --display-server --unsafe-mode
 fi
 

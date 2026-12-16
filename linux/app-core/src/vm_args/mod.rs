@@ -7,6 +7,7 @@ mod agent_port;
 mod amd;
 mod android;
 mod arguments;
+mod clipboard_port;
 mod disk_node;
 #[cfg(test)]
 mod drive_rules;
@@ -27,6 +28,7 @@ mod ubuntu;
 pub use agent_port::{AGENT_CHARDEV, AGENT_PORT_NAME, AGENT_SOCKET};
 pub use amd::{AmdBoot, RENDER_SERVER};
 pub use android::{AndroidBoot, AndroidCard, LOGCAT_FILE};
+pub use clipboard_port::{CLIPBOARD_CHARDEV, CLIPBOARD_PORT_NAME, CLIPBOARD_SOCKET};
 pub use disk_node::names_disk_file;
 pub use drives::names_system_drive;
 pub use macos::{MacosBoot, MacosCard, UDMABUF};
