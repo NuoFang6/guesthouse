@@ -9,6 +9,8 @@ pub const DESCRIPTION_LONGEST: usize = 160;
 pub const PACKAGES_MOST: usize = 30;
 /// More than a script of this kind is ever, and little enough to travel as one request to a guest.
 pub const SCRIPT_LONGEST: usize = 32 * 1024;
+/// The longest a recipe may ask to wait for one silent or slow step, in minutes.
+pub const STEP_MINUTES_MOST: u32 = 24 * 60;
 const FILE_LONGEST: usize = 64 * 1024;
 const PACKAGE_LONGEST: usize = 128;
 const PACKAGE_SHORTEST: usize = 2;
@@ -73,6 +75,9 @@ pub struct Steps {
     /// PowerShell for Windows, sh for Ubuntu. It runs after the packages, as the guest's administrator.
     #[serde(default)]
     pub script: Option<String>,
+    /// Minutes a step may stay silent (Windows) or run (Ubuntu) before it is stopped as stuck.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_minutes: Option<u32>,
 }
 
 impl Steps {
@@ -181,6 +186,11 @@ impl Recipe {
             guesthouse_guest_names_core::linux_host::scan_exclusions::list_problem(&self.scan_exclusions)
         {
             return Err(Failure(problem));
+        }
+        if let Some(minutes) = self.steps.step_minutes
+            && (minutes == 0 || minutes > STEP_MINUTES_MOST)
+        {
+            return Err(Failure(format!("step_minutes must be between 1 and {STEP_MINUTES_MOST}.")));
         }
         if self.steps.packages.len() > PACKAGES_MOST {
             return Err(Failure(format!("A recipe lists at most {PACKAGES_MOST} packages.")));

@@ -1,5 +1,5 @@
 use super::super::tests::{machine, plain_task_context, with_vm_running};
-use super::windows::{Progress, STATUS_ASK, read_progress};
+use super::windows::{Progress, STATUS_ASK, STOP_ASK, read_progress};
 use super::*;
 use crate::agent::stand_in::ScriptedAgent;
 use crate::context::Context;
@@ -99,8 +99,8 @@ fn the_steps_write_in_the_accounts_own_folder_and_nothing_of_systems() {
 
 #[test]
 fn the_status_file_is_read_line_by_line() {
-    let progress = read_progress("begin\nwaiting winget\nstart 1\nok 1\nstart 2\n");
-    assert_eq!(progress, Progress { running: Some(2), done: 1, ..Progress::default() });
+    let progress = read_progress("begin\nwaiting winget\nstart 1\nalive 1 1\nalive 1 2\nok 1\nstart 2\n");
+    assert_eq!(progress, Progress { running: Some(2), done: 1, alive: 2, ..Progress::default() });
     let failed = read_progress("begin\nstart 1\nfail 1 winget stopped with 5. No.\nend\n");
     assert_eq!(failed.failed, Some((1, "winget stopped with 5. No.".to_owned())));
     assert!(failed.ended);
@@ -186,18 +186,76 @@ fn a_step_that_fails_stops_the_rest_and_says_which_and_why() {
 }
 
 #[test]
-fn steps_that_say_nothing_for_an_hour_are_stuck() {
+fn steps_that_say_nothing_for_an_hour_are_stuck_and_stopped() {
     let scratch = Scratch::new();
     let mut context = windows_context(&scratch);
     let agent = Arc::new(ScriptedAgent::answering(&["up", "started"]));
-    context.agent = agent;
+    context.agent = agent.clone();
     let recipe = chosen("windows", &["Git.Git"], None);
     let vm = windows_machine(&context, &recipe);
     let host = RecordingHost::default();
     let mut task = Task::new(&context, &host, "install", vm);
     let stopped = stage(&mut task, &recipe).unwrap_err();
     assert_eq!(stopped.step, "Starting the steps");
-    assert!(stopped.why.contains("did not finish in 60 minutes"), "{}", stopped.why);
+    assert!(stopped.why.contains("no progress for 60 minutes and was stopped"), "{}", stopped.why);
+    let requests = agent.requests.lock().unwrap();
+    assert_eq!(requests.last().unwrap().2, STOP_ASK, "timeout stops the runner in the guest");
+}
+
+#[test]
+fn a_long_windows_step_that_reports_activity_runs_past_an_hour() {
+    let scratch = Scratch::new();
+    let mut context = windows_context(&scratch);
+    // 5s polls: 400 polls = 2000s (~33 min) per heartbeat, 3 heartbeats = ~100 min total.
+    let mut answers = vec!["up".to_owned(), "started".to_owned()];
+    let mut status = String::from("begin\nstart 1\n");
+    for beat in 1..=3 {
+        for _ in 0..400 {
+            answers.push(status.clone());
+        }
+        status.push_str(&format!("alive 1 {beat}\n"));
+    }
+    status.push_str("ok 1\nend\n");
+    answers.push(status);
+    let refs: Vec<&str> = answers.iter().map(String::as_str).collect();
+    let agent = Arc::new(ScriptedAgent::answering(&refs));
+    context.agent = agent.clone();
+    let recipe = chosen("windows", &["Microsoft.VisualStudio.2022.BuildTools"], None);
+    let vm = windows_machine(&context, &recipe);
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "install", vm.clone());
+    stage(&mut task, &recipe).unwrap();
+    assert_eq!(crate::recipe::read_outcome(&context, &vm), Outcome::Done);
+    assert!(
+        agent.requests.lock().unwrap().iter().all(|(_, _, s)| s != STOP_ASK),
+        "active step is never killed"
+    );
+}
+
+#[test]
+fn step_minutes_overrides_the_silence_limit_and_stop_only_kills_the_runner() {
+    assert!(STOP_ASK.contains("run.pid"));
+    assert!(STOP_ASK.contains("CommandLine -like \"*-File `\"$runnerFile`\"*\""));
+    assert!(STOP_ASK.contains("taskkill.exe /PID $earlier /T /F"));
+    assert!(!STOP_ASK.contains("Stop-Process -Name") && !STOP_ASK.contains("/IM "));
+
+    let scratch = Scratch::new();
+    let mut context = windows_context(&scratch);
+    let agent = Arc::new(ScriptedAgent::answering(&["up", "started", "begin\nstart 1\n"]));
+    context.agent = agent.clone();
+    let text = "name = \"Box\"\ndescription = \"A box.\"\nguest = \"windows\"\n                [steps]\npackages = [\"Git.Git\"]\nstep_minutes = 5\n";
+    let recipe =
+        Chosen { source: Source::Yours, file: "/x.toml".into(), recipe: Recipe::parse(text).unwrap() };
+    let vm = windows_machine(&context, &recipe);
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "install", vm);
+    let stopped = stage(&mut task, &recipe).unwrap_err();
+    assert_eq!(stopped.step, "Installing Git.Git");
+    assert!(stopped.why.contains("no progress for 5 minutes and was stopped"), "{}", stopped.why);
+    let requests = agent.requests.lock().unwrap();
+    assert_eq!(requests.last().unwrap().2, STOP_ASK);
+    // 5 minutes at 5s poll is ~61 polls (well under 60 minutes = 721 polls).
+    assert!(requests.len() < 100, "stopped after 5 minutes, got {} requests", requests.len());
 }
 
 #[test]

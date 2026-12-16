@@ -26,15 +26,16 @@ const UP_MINUTES: u64 = 90;
 const UP_POLL: Duration = Duration::from_secs(10);
 /// A step that has not ended in this long is taken as stuck. Its guest still has it, and the next run
 /// finds it done or not.
-const STEP_SECONDS: u64 = 3600;
+const STEP_MINUTES: u64 = 60;
 const WAITING: &str = "Waiting for Ubuntu to finish its first boot";
 const COPYING: &str = "Copying the recipe to the guest";
 const UPDATING: &str = "Updating the package lists";
 
-fn answer_text(answer: &ShellAnswer) -> String {
+fn answer_text(answer: &ShellAnswer, limit_minutes: u64) -> String {
     match answer {
         ShellAnswer::Unreachable(said) => format!("The guest could not be reached. {said}"),
-        ShellAnswer::TimedOut => "It did not finish in an hour.".to_owned(),
+        ShellAnswer::TimedOut if limit_minutes == 60 => "It did not finish in an hour.".to_owned(),
+        ShellAnswer::TimedOut => format!("It did not finish in {limit_minutes} minutes."),
         ShellAnswer::Ran { status, output } if output.trim().is_empty() => {
             format!("It stopped with status {status}.")
         }
@@ -60,7 +61,7 @@ fn until(task: &Task, what: &str, command: &str, input: &[u8], end: Duration) ->
         if task.now() >= end {
             return Err(Stopped::new(
                 what,
-                format!("The guest was not ready in {UP_MINUTES} minutes. {}", answer_text(&answer)),
+                format!("The guest was not ready in {UP_MINUTES} minutes. {}", answer_text(&answer, 60)),
             ));
         }
         task.sleep(UP_POLL);
@@ -80,9 +81,9 @@ fn job(chosen: &Chosen) -> String {
     text
 }
 
-fn ask_step(task: &Task, what: &str, command: &str, seconds: u64) -> Result<(), Stopped> {
-    let answer = task.context.ask_shell(&task.machine, command, b"", seconds);
-    if succeeded(&answer) { Ok(()) } else { Err(Stopped::new(what, answer_text(&answer))) }
+fn ask_step(task: &Task, what: &str, command: &str, minutes: u64) -> Result<(), Stopped> {
+    let answer = task.context.ask_shell(&task.machine, command, b"", minutes * 60);
+    if succeeded(&answer) { Ok(()) } else { Err(Stopped::new(what, answer_text(&answer, minutes))) }
 }
 
 pub(super) fn run(task: &mut Task, chosen: &Chosen) -> Result<(), Stopped> {
@@ -102,16 +103,17 @@ pub(super) fn run(task: &mut Task, chosen: &Chosen) -> Result<(), Stopped> {
     task.step(COPYING);
     let put = task.context.ask_shell(&task.machine, PUT_JOB, job(chosen).as_bytes(), QUICK_SECONDS);
     if !succeeded(&put) {
-        return Err(Stopped::new(COPYING, answer_text(&put)));
+        return Err(Stopped::new(COPYING, answer_text(&put, 60)));
     }
+    let step_minutes = u64::from(chosen.recipe.steps.step_minutes.unwrap_or(STEP_MINUTES as u32));
     if !chosen.recipe.steps.packages.is_empty() {
         task.step(UPDATING);
-        ask_step(task, UPDATING, PREPARE, STEP_SECONDS)?;
+        ask_step(task, UPDATING, PREPARE, step_minutes)?;
     }
     for (number, _, _) in numbered_steps(chosen) {
         let name = &names[number - 1];
         show(task, chosen, number, name);
-        ask_step(task, name, &format!("sh {FOLDER}/run.sh run {number}"), STEP_SECONDS)?;
+        ask_step(task, name, &format!("sh {FOLDER}/run.sh run {number}"), step_minutes)?;
     }
     Ok(())
 }

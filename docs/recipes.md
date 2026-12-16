@@ -38,6 +38,7 @@ Write-Output "Anything PowerShell can run."
 - `lean = true` turns on [lean Windows](#lean-windows) for the machine, in a Windows recipe only. The person making the machine can still turn it off.
 - `scan_exclusions` is a list of folders, such as a games library, that Defender's real-time scanning may [leave out](#leaving-folders-out-of-virus-scanning), in a Windows recipe only. The recipe only names them. Whoever makes the machine turns it on, and it's off unless they do.
 - `[steps]` is optional too. `packages` is a list of names, each its own step, and `script` runs after them. On Windows the packages are winget ids and the script is PowerShell. On Ubuntu they are apt packages and the script is run by bash.
+- `step_minutes` in `[steps]` is optional (1 to 1440, default 60). On Windows it is how long a step may go with no activity (CPU, disk/network I/O, new child processes or output) before Guesthouse stops the runner in the guest and marks the step stuck; a slow installer that stays active keeps running past an hour. On Ubuntu it is the per-step time limit.
 - A name can only be letters, digits and `. _ + -`, and never starts with a hyphen. On Ubuntu, only small letters. At most 30 packages, and the script is at most 32 KiB. A file that says anything else, a word the format doesn't have, or a name that isn't a name, is refused with the line it's on.
 
 ## How the steps run

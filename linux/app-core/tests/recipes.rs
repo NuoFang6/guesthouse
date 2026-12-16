@@ -154,7 +154,7 @@ fn every_refusal_of_a_recipe_is_said_as_it_was() {
     );
     assert_eq!(
         said(&windows("[steps]\nrun = \"x\"\n")),
-        "The recipe could not be read, on line 5: unknown field `run`, expected `packages` or `script`"
+        "The recipe could not be read, on line 5: unknown field `run`, expected one of `packages`, `script`, `step_minutes`"
     );
     let named = |name: &str| format!("name = \"{name}\"\ndescription = \"A box.\"\nguest = \"windows\"\n");
     assert_eq!(said(&named(" ")), "The recipe's name is empty.");

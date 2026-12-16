@@ -15,6 +15,18 @@ const RUN_SCRIPT: &str = "recipe-run.ps1";
 /// The status file the steps write, one line at a time, in the run's folder that `work.txt` names.
 pub(super) const STATUS_ASK: &str = "$work = Get-Content -LiteralPath C:\\ProgramData\\Guesthouse\\recipe\\work.txt -ErrorAction SilentlyContinue | \
      Select-Object -First 1; if ($work) { Get-Content -LiteralPath (Join-Path $work 'status.txt') -Raw -ErrorAction SilentlyContinue }";
+/// Ends the scheduled task and the runner's own process tree, matching `recipe-start.ps1`: only if
+/// the process recorded in `run.pid` still has `recipe-run.ps1` on its command line.
+pub(super) const STOP_ASK: &str = "Stop-ScheduledTask -TaskName gpupv-recipe -ErrorAction SilentlyContinue; \
+     $runnerFile = 'C:\\Program Files\\Guesthouse\\recipe-run.ps1'; \
+     $earlierWork = Get-Content -LiteralPath 'C:\\ProgramData\\Guesthouse\\recipe\\work.txt' -ErrorAction SilentlyContinue | Select-Object -First 1; \
+     $earlier = if ($earlierWork) { Get-Content -LiteralPath (Join-Path $earlierWork 'run.pid') -ErrorAction SilentlyContinue | Select-Object -First 1 }; \
+     if (\"$earlier\" -match '\\A\\d+\\z') { \
+         $process = Get-CimInstance Win32_Process -Filter \"ProcessId = $earlier\" -ErrorAction SilentlyContinue; \
+         if ($process -and $process.CommandLine -like \"*-File `\"$runnerFile`\"*\") { \
+             & taskkill.exe /PID $earlier /T /F | Out-Null \
+         } \
+     }";
 const UP_ASK: &str = "'up'";
 const UP_MARK: &str = "up";
 const START_MARK: &str = "started";
@@ -26,7 +38,8 @@ const AGENT_POLL: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_secs(5);
 /// How long the steps wait for winget to be there, which is up to a new Windows 11 to be quick about.
 pub(super) const WINGET_SECONDS: u64 = 600;
-/// A step, such as a big installer, that has said nothing for this long is taken as stuck.
+/// Default silence limit in minutes: a step with no status change or activity heartbeat for this
+/// long is stopped in the guest and reported as stuck. A recipe can override it with `step_minutes`.
 const STEP_MINUTES: u64 = 60;
 const STARTING: &str = "Starting the steps";
 const WAITING: &str = "Waiting for winget";
@@ -37,6 +50,8 @@ pub(super) struct Progress {
     /// The step that has started and not ended, by its number.
     pub running: Option<usize>,
     pub done: usize,
+    /// Number of `alive` heartbeats recorded by the runner while a step is actively doing work.
+    pub alive: usize,
     pub failed: Option<(usize, String)>,
     pub waiting_for_winget: bool,
     pub ended: bool,
@@ -55,6 +70,7 @@ pub(super) fn read_progress(text: &str) -> Progress {
                 progress.running = Some(number);
                 progress.waiting_for_winget = false;
             }
+            ("alive", Ok(number)) if number > 0 => progress.alive += 1,
             ("ok", Ok(_)) => {
                 progress.done += 1;
                 progress.running = None;
@@ -107,8 +123,10 @@ pub(super) fn run(task: &mut Task, chosen: &Chosen) -> Result<(), Stopped> {
         let said = if started.trim().is_empty() { "the agent went quiet" } else { started.trim() };
         return Err(Stopped::new(STARTING, said));
     }
-    let limit = Duration::from_secs(STEP_MINUTES * 60);
-    let (mut shown, mut changed, mut said_waiting) = (None, task.now(), false);
+    let limit_minutes = u64::from(chosen.recipe.steps.step_minutes.unwrap_or(STEP_MINUTES as u32));
+    let limit = Duration::from_secs(limit_minutes * 60);
+    let (mut shown, mut last_done, mut last_alive, mut changed, mut said_waiting) =
+        (None, 0usize, 0usize, task.now(), false);
     loop {
         task.sleep(POLL);
         if task.pid().is_none() {
@@ -134,12 +152,18 @@ pub(super) fn run(task: &mut Task, chosen: &Chosen) -> Result<(), Stopped> {
             (shown, changed) = (Some(number), task.now());
         } else if progress.waiting_for_winget && !said_waiting {
             task.step(WAITING);
-            said_waiting = true;
+            (said_waiting, changed) = (true, task.now());
+        }
+        if progress.done > last_done || progress.alive > last_alive {
+            last_done = progress.done;
+            last_alive = progress.alive;
+            changed = task.now();
         }
         if task.now().saturating_sub(changed) > limit {
+            let _ = task.ask_guest(STOP_ASK, QUICK_SECONDS);
             return Err(Stopped::new(
                 current(&names, shown),
-                format!("It did not finish in {STEP_MINUTES} minutes."),
+                format!("It made no progress for {limit_minutes} minutes and was stopped."),
             ));
         }
     }

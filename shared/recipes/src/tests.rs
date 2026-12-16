@@ -227,3 +227,25 @@ fn the_answer_files_step_runs_what_the_disc_holds() {
     let step = guesthouse_answers_core::linux_host::lean::SPECIALIZE_COMMAND;
     assert!(step.contains(&format!(":\\{} -Data %i:\\{}", lean::SCRIPT, lean::DATA_ON_DISC)), "{step}");
 }
+
+#[test]
+fn step_minutes_is_optional_and_held_to_its_range() {
+    let base =
+        "name = \"Box\"\ndescription = \"A box.\"\nguest = \"windows\"\n[steps]\npackages = [\"Git.Git\"]\n";
+    let default = Recipe::parse(base).unwrap();
+    assert_eq!(default.steps.step_minutes, None);
+    assert!(!serde_json::to_string(&default).unwrap().contains("step_minutes"));
+
+    let with_limit = Recipe::parse(&format!("{base}step_minutes = 120\n")).unwrap();
+    assert_eq!(with_limit.steps.step_minutes, Some(120));
+    assert!(serde_json::to_string(&with_limit).unwrap().contains("\"step_minutes\":120"));
+
+    assert_eq!(
+        Recipe::parse(&format!("{base}step_minutes = 0\n")).unwrap_err().to_string(),
+        "step_minutes must be between 1 and 1440."
+    );
+    assert_eq!(
+        Recipe::parse(&format!("{base}step_minutes = 1441\n")).unwrap_err().to_string(),
+        "step_minutes must be between 1 and 1440."
+    );
+}
