@@ -311,7 +311,13 @@ pub(super) fn new_machine(
         let image = read_windows_server(iso, index)?;
         let title = format!("Windows Server 2025 Desktop Experience, {} (image {index})", image.edition);
         writeln!(out, "{title}. Experimental GPU-PV. The driver and guest tools are unverified.")?;
-        let disc = Iso { kind: Kind::Windows, title, edition: image.edition.clone(), windows_disc: true };
+        let disc = Iso {
+            kind: Kind::Windows,
+            title,
+            edition: image.edition.clone(),
+            windows_disc: true,
+            ui_language: None,
+        };
         (disc, Some(image))
     } else {
         (disc_offered(context, iso, options.kind, out)?, None)

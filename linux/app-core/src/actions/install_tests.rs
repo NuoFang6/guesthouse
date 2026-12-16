@@ -183,6 +183,48 @@ fn on_disc(path: &Path, name: &str) -> Vec<u8> {
 }
 
 #[test]
+fn the_answer_disc_matches_the_windows_discs_setup_ui_language() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    with_install_files(&scratch, &context);
+    scratch.write(
+        "program/guest/autounattend.xml",
+        guesthouse_answers_core::linux_host::windows_guest::TEMPLATE,
+    );
+    let wim_bytes = crate::iso::stand_in::wim(&["Windows 11 Pro"], 26100, 9);
+    let intl = crate::iso::stand_in::make_iso(
+        &scratch,
+        "win11-intl",
+        &[
+            ("sources/install.wim", &wim_bytes),
+            ("sources/lang.ini", b"[Available UI Languages]\r\nen-GB = 3\r\n"),
+        ],
+    );
+    let mut vm = machine(&context);
+    vm.iso = intl;
+    make_answer_disc(&context, &vm).unwrap();
+    let xml = String::from_utf8(on_disc(&answer_disc_path(&context, &vm), "/autounattend.xml")).unwrap();
+    assert!(xml.contains("<SetupUILanguage><UILanguage>en-GB</UILanguage></SetupUILanguage>"), "{xml}");
+    assert!(
+        xml.contains("<InputLocale>en-GB</InputLocale><SystemLocale>en-GB</SystemLocale><UILanguage>en-GB</UILanguage><UserLocale>en-GB</UserLocale>"),
+        "{xml}"
+    );
+
+    let no_lang =
+        crate::iso::stand_in::make_iso(&scratch, "win11-nolang", &[("sources/install.wim", &wim_bytes)]);
+    vm.iso = no_lang;
+    make_answer_disc(&context, &vm).unwrap();
+    let xml = String::from_utf8(on_disc(&answer_disc_path(&context, &vm), "/autounattend.xml")).unwrap();
+    assert!(!xml.contains("<SetupUILanguage>"), "{xml}");
+    assert!(
+        xml.contains(
+            "<InputLocale>en-US</InputLocale><SystemLocale>en-US</SystemLocale><UserLocale>en-US</UserLocale>"
+        ),
+        "{xml}"
+    );
+}
+
+#[test]
 fn the_answer_disc_holds_this_machines_token_and_is_private() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);

@@ -98,9 +98,20 @@ pub fn answer_file(
     password: &str,
     edition: Option<&str>,
 ) -> Result<String> {
+    answer_file_with_language(context, zone, user, password, edition, Some("en-US"))
+}
+
+pub fn answer_file_with_language(
+    context: &Context,
+    zone: &str,
+    user: &str,
+    password: &str,
+    edition: Option<&str>,
+    ui_language: Option<&str>,
+) -> Result<String> {
     let name = zones::windows_zone(zone);
     let template = guest_script(context, "autounattend.xml")?;
-    Ok(windows_guest::fill(&template, &name, user, password, edition))
+    Ok(windows_guest::fill_with_language(&template, &name, user, password, edition, ui_language))
 }
 
 /// Keep the same partition layout, local administrator, automatic sign-in and SetupComplete script.
@@ -112,6 +123,7 @@ fn server_answer(
     user: &str,
     password: &str,
     index: NonZeroU32,
+    ui_language: Option<&str>,
 ) -> Result<String> {
     const BY_NAME: &str = "<Key>/IMAGE/NAME</Key><Value>@EDITION@</Value>";
     const BY_INDEX: &str = "<Key>/IMAGE/INDEX</Key><Value>@EDITION@</Value>";
@@ -128,14 +140,21 @@ fn server_answer(
     );
     let template = template.replace(BY_NAME, BY_INDEX).replace(ACCOUNTS, &admin);
     // A numeric selector can never match a Windows 11 edition in the product key table.
-    Ok(windows_guest::fill(&template, zone_name, user, password, Some(&index.to_string())))
+    Ok(windows_guest::fill_with_language(
+        &template,
+        zone_name,
+        user,
+        password,
+        Some(&index.to_string()),
+        ui_language,
+    ))
 }
 
-/// The edition of the disc this machine installs from, when the disc can be read and has one a guest
-/// runs. A Windows disc with another edition is a plain VM, and its edition is empty.
-fn disc_edition(machine: &Machine) -> Option<String> {
-    let iso = iso::read_iso(&machine.iso).ok()?;
-    (iso.kind == Kind::Windows).then_some(iso.edition)
+/// The edition and Setup UI language of the disc this machine installs from, when the disc can be
+/// read and carries a supported Windows edition.
+fn disc_info(machine: &Machine) -> (Option<String>, Option<String>) {
+    let Ok(iso) = iso::read_iso(&machine.iso) else { return (None, None) };
+    if iso.kind == Kind::Windows { (Some(iso.edition), iso.ui_language) } else { (None, None) }
 }
 
 /// A guest script that names the account, with this machine's name in it.
@@ -240,10 +259,19 @@ fn fill_answer_disc(context: &Context, machine: &Machine, files: &Path) -> Resul
             machine.account(),
             password.trim(),
             server.index,
+            iso::read_ui_language(&machine.iso).as_deref(),
         )?
     } else {
         let password = make_password(context, machine)?;
-        answer_file(context, &zone, machine.account(), &password, disc_edition(machine).as_deref())?
+        let (edition, ui_language) = disc_info(machine);
+        answer_file_with_language(
+            context,
+            &zone,
+            machine.account(),
+            &password,
+            edition.as_deref(),
+            ui_language.as_deref(),
+        )?
     };
     // Only a lean machine's disc has these, and only its answer file the line that runs them.
     if lean::is_lean(context, machine) {
@@ -444,14 +472,16 @@ pub fn install(task: &mut Task) -> Result<()> {
 fn server_setup_uses_an_index_without_a_client_key() {
     let template = windows_guest::TEMPLATE;
     let index = NonZeroU32::new(4).unwrap();
-    let answers = server_answer(template, "UTC", "gpupv", "a&b", index).unwrap();
+    let answers = server_answer(template, "UTC", "gpupv", "a&b", index, Some("en-US")).unwrap();
     assert!(answers.contains("<Key>/IMAGE/INDEX</Key><Value>4</Value>"));
     assert!(!answers.contains("/IMAGE/NAME") && !answers.contains("<ProductKey>"));
     assert_eq!(answers.matches("<Value>a&amp;b</Value>").count(), 2);
     assert!(answers.contains("<AdministratorPassword>"));
-    assert!(server_answer(&template.replace("/IMAGE/NAME", "other"), "UTC", "gpupv", "x", index).is_err());
+    assert!(
+        server_answer(&template.replace("/IMAGE/NAME", "other"), "UTC", "gpupv", "x", index, None).is_err()
+    );
     let ambiguous = format!("{template}<Key>/IMAGE/INDEX</Key><Value>1</Value>");
-    assert!(server_answer(&ambiguous, "UTC", "gpupv", "x", index).is_err());
+    assert!(server_answer(&ambiguous, "UTC", "gpupv", "x", index, None).is_err());
     let client = windows_guest::fill(template, "UTC", "gpupv", "a&b", None);
     assert!(client.contains("<Key>/IMAGE/NAME</Key><Value>Windows 11 Pro</Value>"));
     assert!(client.contains("<ProductKey>") && !client.contains("<AdministratorPassword>"));

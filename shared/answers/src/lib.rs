@@ -11,5 +11,6 @@
 //! Making a password, reading the host's time zone, reading a disc and writing the files stay with
 //! each host, as they draw on the system.
 
+pub mod lang;
 pub mod linux_host;
 pub mod windows_host;

@@ -110,6 +110,7 @@ fn windows(dialog: &mut Dialog) {
         title: "Windows 11 Pro".into(),
         edition: "Pro".into(),
         windows_disc: true,
+        ui_language: None,
     };
     let text = "Installs by itself and starts with GPU-PV. Guesthouse adds its own display driver to Windows, signed \
                 with a certificate made on this machine."
@@ -146,7 +147,13 @@ fn android(dialog: &mut Dialog) {
     dialog.image_line = "guesthouse-android".to_owned();
     let text = "Starts at Android's setup, drawing on the NVIDIA card through the virtio GPU.".to_owned();
     dialog.verdict = ("Android".to_owned(), text.clone());
-    let iso = Iso { kind: Kind::Plain, title: "Android".into(), edition: String::new(), windows_disc: false };
+    let iso = Iso {
+        kind: Kind::Plain,
+        title: "Android".into(),
+        edition: String::new(),
+        windows_disc: false,
+        ui_language: None,
+    };
     let described = Described { title: "Android".into(), text, ..Described::default() };
     let plan = Plan {
         iso,

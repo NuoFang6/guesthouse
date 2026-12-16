@@ -135,45 +135,7 @@ pub fn host_time_zone() -> &'static str {
         .unwrap_or(zones::FALLBACK)
 }
 
-/// The file on a Windows installer disc that lists the languages its Setup carries.
-pub const LANGUAGES_FILE: &str = "sources/lang.ini";
-
-/// The language Setup is to show, from the disc's `sources/lang.ini`: the first of its
-/// "Available UI Languages", written as Setup writes it (`en-US`). None when the file says
-/// none, or something that is not a language's name.
-pub fn disc_ui_language(lang_ini: &[u8]) -> Option<String> {
-    let text = if lang_ini.starts_with(&[0xff, 0xfe]) {
-        let units: Vec<u16> =
-            lang_ini[2..].as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(lang_ini).into_owned()
-    };
-    let mut in_list = false;
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_list = line.eq_ignore_ascii_case("[Available UI Languages]");
-            continue;
-        }
-        if !in_list || line.is_empty() {
-            continue;
-        }
-        let name = line.split('=').next().unwrap_or_default().trim();
-        return language_name(name);
-    }
-    None
-}
-
-/// `en-us` as `en-US`: the language in small letters, the region in capitals. None for anything
-/// that is not two or three letters, a dash and a region of two letters.
-fn language_name(name: &str) -> Option<String> {
-    let (language, region) = name.split_once('-')?;
-    let letters = |part: &str, sizes: &[usize]| {
-        sizes.contains(&part.len()) && part.chars().all(|c| c.is_ascii_alphabetic())
-    };
-    (letters(language, &[2, 3]) && letters(region, &[2]))
-        .then(|| format!("{}-{}", language.to_ascii_lowercase(), region.to_ascii_uppercase()))
-}
+pub use guesthouse_answers_core::lang::{LANGUAGES_FILE, disc_ui_language};
 
 /// The locale Setup and the installed system start with: the same as the Linux host's answer file
 /// gives, which never leaves a language page or a keyboard page to be answered by hand.

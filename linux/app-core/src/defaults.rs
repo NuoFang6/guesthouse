@@ -65,8 +65,13 @@ mod tests {
 
     #[test]
     fn a_windows_disc_installed_by_hand_gets_the_disk_windows_asks_for() {
-        let disc =
-            |kind, windows_disc| Iso { kind, title: String::new(), edition: String::new(), windows_disc };
+        let disc = |kind, windows_disc| Iso {
+            kind,
+            title: String::new(),
+            edition: String::new(),
+            windows_disc,
+            ui_language: None,
+        };
         assert_eq!(sizes_for_disc(&disc(Kind::Plain, true)).disk, 64);
         assert_eq!(sizes_for_disc(&disc(Kind::Plain, false)).disk, PLAIN_SIZES.disk);
         assert_eq!(sizes_for_disc(&disc(Kind::Windows, true)).disk, WINDOWS_SIZES.disk);

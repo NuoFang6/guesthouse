@@ -156,3 +156,21 @@ fn every_mark_in_the_ubuntu_template_is_filled() {
     assert!(!filled.contains("@USER@") && template.contains("@KERNEL_PACKAGE@"));
     assert!(META_DATA.starts_with("instance-id:"));
 }
+
+#[test]
+fn fill_with_language_sets_disc_ui_language_or_omits_winpe_ui_when_unknown() {
+    let en_us = fill_with_language(TEMPLATE, "UTC", "gpupv", "pw", None, Some("en-US"));
+    assert_eq!(en_us, fill(TEMPLATE, "UTC", "gpupv", "pw", None));
+
+    let en_gb = fill_with_language(TEMPLATE, "UTC", "gpupv", "pw", None, Some("en-GB"));
+    assert!(en_gb.contains("<SetupUILanguage><UILanguage>en-GB</UILanguage></SetupUILanguage>"));
+    assert!(en_gb.contains("<InputLocale>en-US</InputLocale><SystemLocale>en-US</SystemLocale><UILanguage>en-GB</UILanguage><UserLocale>en-US</UserLocale>"));
+    assert!(en_gb.contains("<InputLocale>en-GB</InputLocale><SystemLocale>en-GB</SystemLocale><UILanguage>en-GB</UILanguage><UserLocale>en-GB</UserLocale>"));
+
+    let unknown = fill_with_language(TEMPLATE, "UTC", "gpupv", "pw", None, None);
+    assert!(!unknown.contains("<SetupUILanguage>"));
+    assert!(unknown.contains(
+        "<InputLocale>en-US</InputLocale><SystemLocale>en-US</SystemLocale><UserLocale>en-US</UserLocale>"
+    ));
+    assert!(unknown.contains("<InputLocale>en-US</InputLocale><SystemLocale>en-US</SystemLocale><UILanguage>en-US</UILanguage><UserLocale>en-US</UserLocale>"));
+}

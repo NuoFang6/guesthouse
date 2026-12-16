@@ -175,7 +175,13 @@ fn plain_plan(
 ) -> Plan {
     let listing = list_for(context, Kind::Plain);
     Plan {
-        iso: Iso { kind: Kind::Plain, title: title.to_owned(), edition: String::new(), windows_disc: false },
+        iso: Iso {
+            kind: Kind::Plain,
+            title: title.to_owned(),
+            edition: String::new(),
+            windows_disc: false,
+            ui_language: None,
+        },
         described: Described { title: title.to_owned(), text, ..Described::default() },
         cores: sizes.cores.min(physical_cores(&context.cpus)),
         cores_least: 1,
