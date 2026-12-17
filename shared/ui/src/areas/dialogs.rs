@@ -57,6 +57,7 @@ pub struct PreferencesVm {
 pub enum DialogsSheet {
     About(AboutVm),
     Log(LogVm),
+    PluginDetails(PluginDetailsVm),
     Shortcuts(ShortcutsVm),
     Report(ReportSheetVm),
 }
@@ -67,6 +68,14 @@ pub struct AboutVm {
     pub version: String,
     /// The app's icon, an SVG, drawn above its name.
     pub icon_svg: Option<&'static [u8]>,
+}
+
+/// Read-only details from the reviewed package, kept together while the plugin list refreshes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginDetailsVm {
+    pub title: &'static str,
+    pub name: String,
+    pub text: std::sync::Arc<str>,
 }
 
 /// The end of the app's log.

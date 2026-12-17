@@ -3,7 +3,8 @@
 //! screen and learns about it is here, with no toolkit in it, so any front end can use it:
 //!
 //! - [`start`] starts the screen, or brings forward the one that is open: a second start of the same
-//!   machine's screen hands over to the first, which comes to the front.
+//!   machine's screen hands over to the first, which comes to the front. [`start_showing`] does the same
+//!   and has the screen fill a monitor ([`Showing`]), whether it opens or was open.
 //! - [`is_open`] and [`ask_to_close`] go by the screen's mark ([`open_mark`]), a lock the screen holds
 //!   for as long as it runs, with its process id in it.
 //! - [`thumbnail_file`] is where the screen leaves a picture of the guest's screen, every 30 s and as
@@ -51,6 +52,10 @@ pub const FORWARDED: [&str; 2] = ["--app-windows", "--app"];
 pub const PROBE_HDR: &str = "--probe-hdr";
 /// The variables a desktop hands a program it starts, so the program's window may take the focus.
 const ACTIVATION_VARIABLES: [&str; 2] = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"];
+/// The screen's arguments after the machine's id that have it fill a monitor: the one it opens on, or
+/// the one `--output` names by its connector, such as `DP-1`.
+pub const FULLSCREEN: &str = "--fullscreen";
+pub const OUTPUT: &str = "--output";
 /// The key of the answer in the probe's line.
 const HDR_KEY: &str = "screen_hdr";
 /// A probe that hasn't answered by then is taken as one that can't tell: it needs only the
@@ -77,13 +82,67 @@ pub fn program(context: &Context) -> PathBuf {
     context.paths.binary(PROGRAM)
 }
 
+/// How a screen is to show the machine, beyond coming to the front: filling a monitor, and which.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Showing {
+    pub fullscreen: bool,
+    /// The monitor to fill, by its connector's name as the desktop gives it. A screen on a desktop
+    /// with no monitor of that name, or on X11, fills the monitor it is on.
+    pub output: Option<String>,
+}
+
+impl Showing {
+    /// The screen's arguments after the machine's id.
+    pub fn arguments(&self) -> Vec<String> {
+        let mut words = Vec::new();
+        if self.fullscreen {
+            words.push(FULLSCREEN.to_owned());
+        }
+        if let Some(output) = &self.output {
+            words.extend([OUTPUT.to_owned(), output.clone()]);
+        }
+        words
+    }
+
+    /// From the screen's arguments after the machine's id. A monitor is only named to be filled.
+    pub fn from_arguments(words: &[String]) -> std::result::Result<Self, String> {
+        let mut showing = Self::default();
+        let mut words = words.iter();
+        while let Some(word) = words.next() {
+            match word.as_str() {
+                FULLSCREEN => showing.fullscreen = true,
+                OUTPUT => match words.next().filter(|name| !name.is_empty() && !name.starts_with("--")) {
+                    Some(name) => showing.output = Some(name.clone()),
+                    None => return Err(format!("{OUTPUT} takes a monitor's name, such as DP-1.")),
+                },
+                other => return Err(format!("The screen doesn't know {other}.")),
+            }
+        }
+        if showing.output.is_some() && !showing.fullscreen {
+            return Err(format!("{OUTPUT} names the monitor {FULLSCREEN} fills, so it comes with it."));
+        }
+        Ok(showing)
+    }
+}
+
 /// Starts the screen of the machine with this id in a process of its own, or brings the open one
 /// forward. `activation_token` is the desktop's token for the window to take the focus with, if the
 /// caller has one (on Wayland, from its own window). Nothing waits for the screen: it says what goes
 /// wrong in its own window, and in the log.
 pub fn start(context: &Context, machine_id: &str, activation_token: Option<&str>) -> Result<()> {
+    start_showing(context, machine_id, activation_token, &Showing::default())
+}
+
+/// The same, with the screen showing the machine as `showing` says, whether it opens now or was open.
+pub fn start_showing(
+    context: &Context,
+    machine_id: &str,
+    activation_token: Option<&str>,
+    showing: &Showing,
+) -> Result<()> {
     let mut command = Command::new(program(context));
-    command.arg(machine_id).stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
+    command.arg(machine_id).args(showing.arguments()).stdin(Stdio::null()).stdout(Stdio::null());
+    command.process_group(0);
     for name in ACTIVATION_VARIABLES {
         match activation_token {
             Some(token) => command.env(name, token),

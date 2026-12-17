@@ -14,6 +14,7 @@ pub enum TabId {
     Display,
     Devices,
     Apps,
+    Plugins,
     Advanced,
 }
 
@@ -34,6 +35,7 @@ impl TabId {
             Self::Devices => "Devices",
             Self::Apps if cfg!(target_os = "macos") => "Osmose",
             Self::Apps => "Apps",
+            Self::Plugins => "Plugins",
             Self::Advanced => "Advanced",
         }
     }

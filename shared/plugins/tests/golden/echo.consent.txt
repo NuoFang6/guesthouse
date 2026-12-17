@@ -1,0 +1,4 @@
+Its program, bin/echo, runs on this PC as you, and can do anything you can.
+What you allow here is what Guesthouse hands it. It doesn't limit what its program can do on this PC.
+It sees when the machine starts, restarts and stops.
+It can talk to its own program in the guest, over echo (a serial port).

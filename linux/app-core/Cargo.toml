@@ -37,6 +37,10 @@ name = "guesthouse-remote-view"
 path = "src/bin/remote_view.rs"
 
 [[bin]]
+name = "guesthouse-plugin-host"
+path = "src/bin/plugin_host.rs"
+
+[[bin]]
 name = "guesthouse-partitions"
 path = "src/bin/partitions.rs"
 
@@ -86,6 +90,8 @@ guesthouse-guest-names-core.workspace = true
 guesthouse-idle-core.workspace = true
 # Recipes and lean Windows: the format, the shelf, the words, the fit and the files a machine keeps.
 guesthouse-recipes-core.workspace = true
+# Plugins: the manifest, the shelf, the consent, what a machine keeps and the link's messages.
+guesthouse-plugins-core.workspace = true
 # App windows' lines with the guest's helper, the model of its cells, their geometry and their words.
 guesthouse-window-cells-core.workspace = true
 # What a guest says on its serial port and how it is read, as each host has them.
@@ -115,8 +121,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Telling whether a guest already has this program's copy of a file, without sending it.
 sha2 = "0.11"
-# Safe calls for statvfs, flock, kill, access, getxattr and a send that never waits, which keeps `unsafe` out of this crate.
-rustix = { version = "1", features = ["fs", "mm", "net", "process"] }
+# Safe calls for statvfs, flock, kill, access, getxattr, poll and a send that never waits, which keeps `unsafe` out of this crate.
+rustix = { version = "1", features = ["event", "fs", "mm", "net", "process"] }
 # The helper's mDNS responder, which announces a shared machine as remoteman's viewers look for it.
 mdns-sd = { version = "0.22", default-features = false }
 # Reads Intel's driver installer, which keeps its files in a RAR5 archive inside an exe.

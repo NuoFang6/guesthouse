@@ -374,3 +374,260 @@ fn an_icon_picked_on_its_card_is_saved_shown_in_the_sidebar_and_reset_to_the_kin
     assert_eq!((machine.icon, machine.icon_color), (None, None));
     assert_eq!(crate::view_model::build(&app).machines[0].icon, windows);
 }
+
+const WATCHER: &str = "api = 1\nid = \"watcher\"\nname = \"Watcher\"\nversion = \"1.0.0\"\nrun = \"external\"\n\
+                       capabilities = [\"events\"]\n";
+
+fn plugins_card(app: &App) -> CardVm<DevicesRow> {
+    area(app, 0).plugins.expect("the Plugins card once the shelf is read")
+}
+
+fn question(card: &CardVm<DevicesRow>) -> Option<guesthouse_ui::areas::devices::QuestionVm> {
+    card.rows.iter().find_map(|row| match row {
+        DevicesRow::Question(vm) | DevicesRow::PluginReview { question: vm, .. } => Some(vm.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_plugin_is_added_from_a_folder_and_turned_on_only_once_the_user_says_yes() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::SelectTab(TabId::Plugins));
+    app.update(Message::Tick);
+    assert!(app.jobs.whats().contains(&"plugins w11".to_owned()), "{:?}", app.jobs.whats());
+    run_jobs(&mut app);
+    let card = plugins_card(&app);
+    assert_eq!(card.rows.len(), 1, "only the row that adds one");
+    act(&mut app, devices(DevicesAction::AddPlugin));
+    let request = crate::view_model::build(&app).path_request.expect("a chooser");
+    assert!(matches!(request.kind, guesthouse_ui::PathKind::Open { folders: true, .. }));
+    let folder = scratch.write("download/watcher/plugin.toml", WATCHER).parent().unwrap().to_owned();
+    let model = act(&mut app, UiAction::PathsChosen { id: request.id, paths: vec![folder] });
+    assert!(model.path_request.is_none());
+    run_jobs(&mut app);
+    run_jobs(&mut app);
+    let row = note(&plugins_card(&app), "plugin-watcher").expect("its row");
+    assert_eq!((row.title.as_str(), row.subtitle.as_str()), ("Watcher 1.0.0", "Off for this machine."));
+    assert_eq!(
+        row.buttons.iter().map(|button| button.label.as_str()).collect::<Vec<_>>(),
+        ["Turn On", "Log", "Remove"]
+    );
+
+    act(&mut app, devices(DevicesAction::PluginOn("watcher".into())));
+    let asked = question(&plugins_card(&app)).expect("it asks first");
+    assert_eq!(asked.title, "Turn On Watcher for Windows 11?");
+    read_permission(&mut app);
+    assert!(asked.body.contains("runs as you"), "{}", asked.body);
+    assert!(app.jobs.whats().is_empty(), "nothing changes until the user says yes");
+    act(&mut app, devices(DevicesAction::Answer(true)));
+    run_jobs(&mut app);
+    run_jobs(&mut app);
+    let row = note(&plugins_card(&app), "plugin-watcher").unwrap();
+    assert_eq!(row.subtitle, "On. It runs while the machine does.");
+    assert_eq!(row.buttons[0].label, "Turn Off");
+
+    act(&mut app, devices(DevicesAction::PluginOff("watcher".into())));
+    run_jobs(&mut app);
+    run_jobs(&mut app);
+    act(&mut app, devices(DevicesAction::PluginOn("watcher".into())));
+    assert!(question(&plugins_card(&app)).is_none(), "what was agreed to is kept");
+    run_jobs(&mut app);
+    run_jobs(&mut app);
+    assert_eq!(note(&plugins_card(&app), "plugin-watcher").unwrap().buttons[0].label, "Turn Off");
+
+    act(&mut app, devices(DevicesAction::RemovePlugin("watcher".into())));
+    assert_eq!(question(&plugins_card(&app)).unwrap().title, "Remove Watcher?");
+    act(&mut app, devices(DevicesAction::Answer(true)));
+    run_jobs(&mut app);
+    run_jobs(&mut app);
+    assert!(note(&plugins_card(&app), "plugin-watcher").is_none());
+}
+
+const SETTINGS: &str = "[[setting]]\nkey = \"sound\"\nlabel = \"Sound\"\nkind = \"toggle\"\ndefault = true\n\
+                        [[setting]]\nkey = \"look\"\nlabel = \"Look\"\nkind = \"choice\"\nchoices = [\"plain\", \"bold\"]\n\
+                        default = \"plain\"\nscope = \"app\"\n\
+                        [[setting]]\nkey = \"every\"\nlabel = \"Every\"\nkind = \"number\"\nmin = 1\nmax = 60\ndefault = 5\n";
+
+#[test]
+fn a_plugin_that_is_on_has_a_row_for_each_setting_which_sets_it() {
+    use guesthouse_plugins_core::{AppPlugins, MachinePlugins, SettingValue};
+    use guesthouse_ui::areas::devices::DevicesField;
+    use guesthouse_ui::text_input::TextFieldId;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::SelectTab(TabId::Plugins));
+    app.update(Message::Tick);
+    run_jobs(&mut app);
+    let folder = scratch.write("download/watcher/plugin.toml", format!("{WATCHER}{SETTINGS}"));
+    guesthouse_app_core::plugins::install(&app.context, folder.parent().unwrap()).unwrap();
+    app.areas.devices.plugins.facts = None;
+    crate::actions::devices::plugins::read(&mut app);
+    run_jobs(&mut app);
+    let rows = |app: &App| plugins_card(app).rows.len();
+    assert_eq!(rows(&app), 2, "one that is off has no setting rows");
+    act(&mut app, devices(DevicesAction::PluginOn("watcher".into())));
+    act(&mut app, devices(DevicesAction::Answer(true)));
+    run_jobs(&mut app);
+    run_jobs(&mut app);
+    let card = plugins_card(&app);
+    assert_eq!(switch(&card, DevicesSwitch::PluginSetting(0)), Some((true, true)));
+    let chips = card.rows.iter().find_map(|row| match row {
+        DevicesRow::Choice(vm) if vm.key == DevicesChoice::PluginSetting(1) => Some(vm.clone()),
+        _ => None,
+    });
+    assert_eq!(chips.map(|vm| (vm.labels, vm.chosen)), Some((vec!["plain".into(), "bold".into()], 0)));
+    let field = |app: &App| {
+        plugins_card(app).rows.iter().find_map(|row| match row {
+            DevicesRow::Field(vm) if vm.field == DevicesField::PluginSetting(2) => Some(vm.value.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(field(&app).as_deref(), Some("5"));
+
+    let machine = app.current().unwrap().machine.clone();
+    let saved = |app: &App, key: &str| {
+        MachinePlugins::read(&machine.folder(&app.context)).plugins["watcher"].settings.get(key).cloned()
+    };
+    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::PluginSetting(0))));
+    run_jobs(&mut app);
+    run_jobs(&mut app);
+    assert_eq!(saved(&app, "sound"), Some(SettingValue::Toggle(false)));
+    assert_eq!(switch(&plugins_card(&app), DevicesSwitch::PluginSetting(0)), Some((false, true)));
+    act(&mut app, devices(DevicesAction::Choose(DevicesChoice::PluginSetting(1), 1)));
+    run_jobs(&mut app);
+    run_jobs(&mut app);
+    let app_file = AppPlugins::read(&app.context.paths.plugin_settings());
+    assert_eq!(app_file.settings["watcher"]["look"], SettingValue::Text("bold".into()));
+    let typed = TextFieldId::Devices(DevicesField::PluginSetting(2));
+    act(&mut app, UiAction::TextChanged { field: typed, value: "12".into() });
+    assert_eq!(field(&app).as_deref(), Some("12"), "what is typed shows until it is taken");
+    act(&mut app, devices(DevicesAction::Take(DevicesField::PluginSetting(2))));
+    run_jobs(&mut app);
+    run_jobs(&mut app);
+    assert_eq!(saved(&app, "every"), Some(SettingValue::Number(12)));
+    assert_eq!(field(&app).as_deref(), Some("12"));
+}
+
+fn read_permission(app: &mut App) {
+    use guesthouse_ui::areas::dialogs::DialogsSheet;
+    let card = plugins_card(app);
+    let Some(DevicesRow::PluginReview { permissions, .. }) = card.rows.first() else { panic!("review") };
+    assert_eq!(permissions, &["Machine events"]);
+    let view = act(app, devices(DevicesAction::PluginPermission(0)));
+    let Some(DialogsSheet::PluginDetails(info)) = view.areas.dialogs.open else { panic!("details") };
+    assert!(info.text.contains("starts, restarts and stops"));
+    act(app, UiAction::CloseModal);
+    assert_eq!(plugins_card(app), card);
+    assert!(act(app, devices(DevicesAction::PluginPermission(1))).areas.dialogs.open.is_none());
+}
+
+fn read_license(app: &mut App, action: DevicesAction) {
+    use guesthouse_ui::areas::dialogs::DialogsSheet;
+
+    let card = plugins_card(app);
+    let view = act(app, devices(action));
+    let Some(DialogsSheet::PluginDetails(terms)) = view.areas.dialogs.open else {
+        panic!("expected a separate license dialog");
+    };
+    assert_eq!(terms.title, "License and notices");
+    assert_eq!(terms.name, "Watcher 1.0.0");
+    assert_eq!(&*terms.text, "LICENSE\nTerms for Watcher\n\nNOTICE\nAcknowledgements");
+    assert!(act(app, UiAction::CloseModal).areas.dialogs.open.is_none());
+    assert_eq!(plugins_card(app), card, "closing the license leaves the same controls and consent");
+}
+
+#[test]
+fn zip_install_reviews_first_and_enables_only_the_selected_machine() {
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::SelectTab(TabId::Plugins));
+    app.update(Message::Tick);
+    run_jobs(&mut app);
+    for yes in [false, true] {
+        let file = scratch.path("watcher.zip");
+        let mut w = ZipWriter::new(std::fs::File::create(&file).unwrap());
+        w.start_file("plugin.toml", SimpleFileOptions::default()).unwrap();
+        w.write_all(WATCHER.as_bytes()).unwrap();
+        w.start_file("LICENSE", SimpleFileOptions::default()).unwrap();
+        w.write_all(b"Terms for Watcher").unwrap();
+        w.start_file("NOTICE", SimpleFileOptions::default()).unwrap();
+        w.write_all(b"Acknowledgements").unwrap();
+        w.finish().unwrap();
+        act(&mut app, devices(DevicesAction::AddPluginZip));
+        let request = crate::view_model::build(&app).path_request.unwrap();
+        assert!(matches!(request.kind, guesthouse_ui::PathKind::Open { folders: false, .. }));
+        act(&mut app, UiAction::PathsChosen { id: request.id, paths: vec![file.clone()] });
+        run_jobs(&mut app);
+        let ask = question(&plugins_card(&app)).expect("review before import");
+        assert!(ask.title.contains("Watcher") && ask.body.contains("runs as you"));
+        assert!(guesthouse_app_core::plugins::listing(&app.context).find("watcher").is_none());
+        std::fs::remove_file(file).unwrap();
+        assert!(matches!(
+            plugins_card(&app).rows.first(),
+            Some(DevicesRow::PluginReview { license: Some(_), .. })
+        ));
+        assert!(ask.block.is_none());
+        if !yes {
+            read_permission(&mut app);
+            read_license(&mut app, DevicesAction::PluginZipLicense);
+        }
+        // Installing directly requires no visit to the license or scroll to its end.
+        act(&mut app, devices(DevicesAction::Answer(yes)));
+        run_jobs(&mut app);
+        run_jobs(&mut app);
+        assert_eq!(guesthouse_app_core::plugins::listing(&app.context).find("watcher").is_some(), yes);
+    }
+    let row = note(&plugins_card(&app), "plugin-watcher").unwrap();
+    assert_eq!(row.buttons[0].label, "Turn Off");
+    assert!(row.block.is_none());
+    let license = row.buttons.iter().find(|b| b.label == "License").unwrap();
+    read_license(&mut app, license.action.clone());
+    act(&mut app, UiAction::SelectMachine("ubuntu".into()));
+    act(&mut app, UiAction::SelectTab(TabId::Plugins));
+    crate::actions::devices::plugins::read(&mut app);
+    run_jobs(&mut app);
+    assert_eq!(note(&area(&app, 1).plugins.unwrap(), "plugin-watcher").unwrap().buttons[0].label, "Turn On");
+}
+
+#[test]
+fn a_zip_for_another_guest_cannot_replace_the_installed_copy() {
+    use guesthouse_app_core::plugins;
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let folder = scratch.path("old");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("plugin.toml"), WATCHER).unwrap();
+    let old = plugins::install(&app.context, &folder).unwrap();
+    let path = scratch.path("upgrade.zip");
+    let mut w = ZipWriter::new(std::fs::File::create(&path).unwrap());
+    w.start_file("plugin.toml", SimpleFileOptions::default()).unwrap();
+    writeln!(w, "{WATCHER}targets=['ubuntu']").unwrap();
+    w.finish().unwrap();
+    act(&mut app, UiAction::SelectTab(TabId::Plugins));
+    app.update(Message::Tick);
+    run_jobs(&mut app);
+    let open = || guesthouse_plugins_core::archive::open(&path).map(Box::new).map_err(|e| e.0);
+    use crate::actions::devices::plugins::{install_zip, review_zip};
+    review_zip(&mut app, "ubuntu".into(), open());
+    assert!(app.areas.devices.question.is_none());
+    review_zip(&mut app, "w11".into(), open());
+    assert!(app.areas.devices.question.is_none());
+    assert_eq!(app.toast.as_ref().unwrap().text, "Requires Ubuntu.");
+    let package = open().unwrap();
+    let digest = package.sha256.clone();
+    let machine = app.current().unwrap().machine.clone();
+    act(&mut app, UiAction::SelectMachine("ubuntu".into()));
+    act(&mut app, UiAction::SelectTab(TabId::Plugins));
+    review_zip(&mut app, "ubuntu".into(), Ok(package));
+    assert!(app.areas.devices.question.take().is_some());
+    // Even an approval delivered against a different guest must leave the shelf alone.
+    install_zip(&mut app, &machine, &digest);
+    run_jobs(&mut app);
+    assert_eq!(std::fs::read_to_string(old.folder.join("plugin.toml")).unwrap(), WATCHER);
+    assert_eq!(app.toast.as_ref().unwrap().text, "Requires Ubuntu.");
+}

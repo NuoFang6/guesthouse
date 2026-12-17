@@ -1,0 +1,16 @@
+api = 1
+id = "echo"
+name = "Echo"
+version = "0.1.0"
+run = "bin/echo"
+capabilities = ["events", "guest-port"]
+
+[[guest_port]]
+name = "echo"
+kind = "serial"
+
+[[setting]]
+key = "greeting"
+label = "Greeting"
+kind = "text"
+default = "hello"

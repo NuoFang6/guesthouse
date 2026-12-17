@@ -72,6 +72,12 @@ pub(super) const START_SIGN_IN_NOTE: &str = "Windows is waiting for someone to s
 pub(super) const RESTART_SIGN_IN_NOTE: &str = "Windows restarted and is waiting for someone to sign in. Its \
      display and shared folder are set up once someone has.";
 
+/// Whether a machine's note says Windows is up and waits for someone to sign in, as a start or a
+/// restart leaves it until someone has.
+pub fn waits_for_sign_in(note: &str) -> bool {
+    note.contains(START_SIGN_IN_NOTE) || note.contains(RESTART_SIGN_IN_NOTE)
+}
+
 /// How many times the guest has booted in this VM run.
 pub fn boots(context: &Context, slot: Option<Slot>) -> usize {
     let data = fs::read(context.run_folder(slot).join(SERIAL_FILE)).unwrap_or_default();

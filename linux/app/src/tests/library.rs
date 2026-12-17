@@ -16,7 +16,7 @@ fn the_store_s_machines_are_listed_and_the_first_is_shown() {
     assert_eq!(names, ["Windows 11", "Ubuntu"]);
     assert_eq!(model.selected_machine.as_deref(), Some("w11"));
     assert_eq!(model.tabs(), crate::view_model::tabs(), "a Windows machine has every tab");
-    assert_eq!(model.tabs().len(), 8);
+    assert_eq!(model.tabs().len(), 9);
     // Linux has no service, so the sidebar has no dot for one.
     assert_eq!(model.host.service_pill, None);
     assert!(model.machines[0].console.is_none());
@@ -137,11 +137,11 @@ fn a_machine_is_offered_only_the_tabs_it_has_cards_on_and_overview_takes_over() 
     let mut app = app_with(&scratch, machines(&scratch));
     act(&mut app, UiAction::SelectTab(Network));
     let model = act(&mut app, UiAction::SelectMachine("ubuntu".into()));
-    assert_eq!(model.tabs(), [Overview, Hardware, Display, Storage, Sharing, Advanced]);
+    assert_eq!(model.tabs(), [Overview, Hardware, Display, Storage, Sharing, Plugins, Advanced]);
     // Network isn't Ubuntu's: Overview shows, and stays when Windows is chosen again.
     assert_eq!((app.tab, model.shown_tab()), (Overview, Overview));
     let model = act(&mut app, UiAction::SelectMachine("w11".into()));
-    assert_eq!((model.tabs().len(), model.shown_tab()), (8, Overview));
+    assert_eq!((model.tabs().len(), model.shown_tab()), (9, Overview));
     // A tab both have is kept.
     act(&mut app, UiAction::SelectTab(Display));
     let model = act(&mut app, UiAction::SelectMachine("ubuntu".into()));

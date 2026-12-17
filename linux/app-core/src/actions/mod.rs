@@ -51,7 +51,7 @@ use desktop::{
     RESTART_SIGN_IN_NOTE, START_SIGN_IN_NOTE, note_boot, set_up_desktop, wait_for_windows,
     wait_for_windows_while_on,
 };
-pub use desktop::{apply_share, boots, rebooted};
+pub use desktop::{apply_share, boots, rebooted, waits_for_sign_in};
 pub use diagnose::{API_FILE, GATHERED_FOLDER, PROBE_FILE, REPORT_FILE};
 use gpu_check::{Gpu, confirm_gpu};
 use guest_files::{
@@ -484,6 +484,7 @@ fn finish_on_desktop(task: &mut Task) -> Result<()> {
     apply_window_speed(task)?;
     apply_remote_access(task)?;
     apply_remote_view(task);
+    apply_plugins(task);
     place_files_for_maker(task)
 }
 
@@ -499,6 +500,21 @@ fn apply_remote_view(task: &mut Task) {
     if let Err(failure) = crate::remote_view::bring_up(task.context, &task.machine, slot, &ask) {
         let _ = crate::log::write_log(task.context, &format!("remote view: {}", failure.0));
         let note = format!("The screen is not shared with other devices: {}", failure.0);
+        task.error = if task.error.is_empty() { note } else { format!("{} {note}", task.error) };
+    }
+}
+
+/// A machine with a plugin to run gets the plugins' program, once its final desktop is up, so the
+/// start's launches of QEMU before it don't make it come and go. A start that ends some other way, as
+/// every kind of machine but a Windows one with GPU-PV does, gets it at the start's end, where this
+/// does nothing for a machine that has it already. What goes wrong is said, and the machine runs on.
+fn apply_plugins(task: &mut Task) {
+    if task.pid().is_none() {
+        return;
+    }
+    if let Err(failure) = crate::plugins::apply(task.context, &task.machine, task.context.slot) {
+        let _ = crate::log::write_log(task.context, &format!("plugins: {}", failure.0));
+        let note = format!("The machine's plugins did not start: {}", failure.0);
         task.error = if task.error.is_empty() { note } else { format!("{} {note}", task.error) };
     }
 }
@@ -712,6 +728,7 @@ fn force(task: &mut Task, other: Option<&str>) -> Result<()> {
     }
     crate::remote_view::end(task.context, None);
     crate::remote_view::sweep_clocks(task.context, &task.machine);
+    crate::plugins::end(task.context, None);
     if task.machine.has_gpu() { task.host.release() } else { Ok(()) }
 }
 
@@ -720,6 +737,7 @@ fn clean_up(task: &mut Task) -> Result<()> {
     if task.pid().is_none() {
         crate::remote_view::end(task.context, None);
         crate::remote_view::sweep_clocks(task.context, &task.machine);
+        crate::plugins::end(task.context, None);
     }
     task.host.release()
 }
@@ -781,6 +799,7 @@ fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
             // Each start is a look at the library, as the app's is.
             crate::throwaway::delete_finished(task.context);
             start(task).map(|()| {
+                apply_plugins(task);
                 recipe::after_start(task);
                 crate::idle::ensure_watcher(task.context, &task.machine, task.context.slot);
             })

@@ -19,6 +19,7 @@ mod open;
 mod pause;
 mod pick;
 mod plain;
+mod plugins;
 mod programs;
 mod recipes;
 mod setup;
@@ -58,6 +59,24 @@ const LOG_LINES: usize = 40;
 pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
 
   list [--json]              each machine and what it is doing
+  plugins list [MACHINE] [--json]
+                             the plugins on this PC, and with a machine, whether each is on for it
+                             and how it runs
+  plugins install ZIP_OR_FOLDER
+                             install or replace a plugin from a ZIP or folder
+  plugins enable MACHINE PLUGIN [--yes --sha256 HASH]
+                             turn a plugin on for a machine. It says what the plugin asks for and
+                             the SHA-256 of its folder, and goes ahead only with --yes and that
+                             SHA-256. A running machine starts it at once
+  plugins disable MACHINE PLUGIN
+                             turn it off for the machine, which ends it if the machine runs
+  plugins set MACHINE PLUGIN KEY VALUE
+                             set one of a plugin's settings, for the machine or for every machine
+                             as the setting says. A running machine's plugin is told at once
+  plugins remove PLUGIN [--yes]
+                             take one of your plugins off every machine and delete it
+  plugins logs MACHINE PLUGIN
+                             where the plugin's program writes on a machine, and the end of it
   status MACHINE             one machine in full
   start MACHINE [--no-wait]  start it, saying each step until it is ready
   stop MACHINE               ask the guest to shut down, and wait for it
@@ -183,6 +202,7 @@ pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std:
     let out: &mut dyn Write = &mut plain;
     match parse(arguments)? {
         Command::Help => writeln!(out, "{USAGE}")?,
+        Command::Plugins(change) => plugins::run(context, &change, out)?,
         Command::List { json } => list(context, json, out)?,
         Command::Share => share::run(context, out)?,
         Command::McpScreen(name) => mcp_screen::run(context, &find(context, name)?)?,

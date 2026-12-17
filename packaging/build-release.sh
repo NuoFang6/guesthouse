@@ -559,7 +559,7 @@ stage_app() {
     mkdir -p "$OUT/stage"
     stage_intel_probe
     for program in guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm guesthouse-partitions \
-        guesthouse-report guesthouse-remote-view guesthouse-clock-helper; do
+        guesthouse-report guesthouse-remote-view guesthouse-plugin-host guesthouse-clock-helper; do
         cp "$target_folder/release/$program" "$OUT/stage/"
     done
     if [ -n "${GUESTHOUSE_MCP_DIR:-}" ]; then

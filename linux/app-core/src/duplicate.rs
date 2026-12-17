@@ -41,9 +41,9 @@ const OTHER_DRIVE_NOTE: &str = "other-drive";
 /// A disk being built on another drive, beside where it goes.
 const OTHER_DRIVE_PREFIX: &str = ".duplicate-";
 /// What stays with the original: what an install or a report left, caches the guest makes again, a
-/// token change that's the original's own, and the remote view's switch, whose port two machines
-/// can't both listen on.
-pub(crate) const NOT_COPIED: [&str; 13] = [
+/// token change that's the original's own, the remote view's switch, whose port two machines
+/// can't both listen on, and the plugins the original agreed to, which a copy asks for itself.
+pub(crate) const NOT_COPIED: [&str; 14] = [
     crate::token_change::LOCK_FILE,
     crate::token_change::REFUSED_FILE,
     crate::throwaway::DELETE_MARK,
@@ -57,6 +57,7 @@ pub(crate) const NOT_COPIED: [&str; 13] = [
     "intel-hardware-desktop-daemon.out",
     "thumbnail.png.new",
     guesthouse_remote_view_core::switch::SWITCH_FILE,
+    guesthouse_plugins_core::MACHINE_FILE,
 ];
 /// Larger files go through `cp`, which can share their blocks with the original's.
 const BIG_FILE_BYTES: u64 = 1 << 20;

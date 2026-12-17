@@ -133,10 +133,14 @@ impl VmPlan {
     }
 
     /// What QEMU's user network listens on: the forwards, and a port it picks for each of the agent's
-    /// and the helpers', or for Ubuntu its SSH.
+    /// and the helpers', or for Ubuntu its SSH. A plugin's TCP port is one QEMU picks too.
     fn listened_ports(&self) -> Vec<u16> {
         if !self.has_machine_line() {
-            return vec![self.ssh_port()];
+            let mut ports = vec![self.ssh_port()];
+            if !self.plugin_forwards().is_empty() {
+                ports.push(EPHEMERAL_PORT);
+            }
+            return ports;
         }
         let mut ports = self.forwarded_ports(Protocol::Tcp);
         ports.push(EPHEMERAL_PORT);
@@ -473,14 +477,15 @@ impl VmPlan {
 
     /// The unix sockets the launcher opens for QEMU, if it opens them, each at its descriptor. All are
     /// in the run folder: the monitors, the daemon's for a Windows guest, the virtual TPM's, for
-    /// the forwarded GPU the guest's input and the socket its frames are offered on, and the Windows
-    /// agent's port.
+    /// the forwarded GPU the guest's input and the socket its frames are offered on, the Windows
+    /// agent's port, and the plugins' serial ports.
     fn unix_sockets(&self) -> Vec<UnixSocket> {
         if !self.passes_unix_sockets() {
             return Vec::new();
         }
         let listening = |file: &'static str| (file, true);
         let connecting = |file: &'static str| (file, false);
+        let plugin_sockets = self.plugin_serial_sockets();
         let mut files: Vec<(&str, bool)> = MONITOR_SOCKETS.into_iter().map(listening).collect();
         if self.is_gpu() {
             files.extend(DAEMON_SOCKETS.map(connecting));
@@ -502,6 +507,7 @@ impl VmPlan {
         if self.has_clipboard_port() {
             files.push(listening(CLIPBOARD_SOCKET));
         }
+        files.extend(plugin_sockets.iter().map(|file| (file.as_str(), true)));
         let at_descriptors = files.into_iter().zip(FIRST_UNIX_FD..);
         at_descriptors
             .map(|((file, listen), fd)| UnixSocket { path: self.run_folder.join(file), fd, listen })

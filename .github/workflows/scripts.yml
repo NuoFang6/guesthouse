@@ -76,6 +76,9 @@ jobs:
       - name: The guest modules' copies of what the QEMU device shares
         run: python3 guest/linux/setup/tests/test_device_copy.py
 
+      - name: Example plugin lifecycle on the Linux link
+        run: python3 plugins/example/tests/test_example.py
+
   file-size:
     name: File size
     runs-on: ubuntu-24.04

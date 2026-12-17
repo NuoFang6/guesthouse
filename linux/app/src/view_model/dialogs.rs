@@ -41,6 +41,7 @@ pub fn fill(app: &App, area: &mut DialogsArea) {
             text: text.clone(),
             read: *read,
         }),
+        Open::PluginDetails(details) => DialogsSheet::PluginDetails(details.clone()),
         Open::Shortcuts => DialogsSheet::Shortcuts(shortcuts()),
         Open::Report(report) => DialogsSheet::Report(report_vm(report)),
     });

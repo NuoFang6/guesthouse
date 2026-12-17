@@ -1,0 +1,7 @@
+api = 1
+id = "example"
+name = "Machine events"
+description = "Shows the latest machine event in the Plugins tab."
+version = "0.1.0"
+run = "bin/example"
+capabilities = ["events"]

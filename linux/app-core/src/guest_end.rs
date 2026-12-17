@@ -83,6 +83,13 @@ impl GuestEnd {
         Ok((pid, answer))
     }
 
+    /// The port on this PC that the machine's QEMU forwards to the guest's port, or `None` when that
+    /// QEMU has no such forward.
+    pub(crate) fn forwarded_from(&self) -> io::Result<Option<u16>> {
+        let (_, answer) = self.ask_qemu(&usernet())?;
+        Ok(forwarded_port(answer["return"].as_str().unwrap_or_default(), self.guest_port))
+    }
+
     /// The slot's run folder, which has QEMU's sockets.
     pub fn run_folder(&self) -> &Path {
         self.monitor.parent().unwrap_or(Path::new("/"))

@@ -1,4 +1,4 @@
-//! The Devices, apps and advanced area: USB, processors and memory, app windows, the recipe, the jail, lean machines, Defender exclusions, macOS, Android, the account, starting with the PC, and removing a machine.
+//! The Devices, apps and advanced area: USB, processors and memory, app windows, the recipe, the jail, lean machines, Defender exclusions, macOS, Android, the account, starting with the PC, plugins, and removing a machine.
 //!
 //! GTK source to match: `linux/app-gtk/src/settings/` usb, hardware, apps, recipe, jail, lean, scan_exclusions, macos, android, account, starting, remove. The view is `devices_view.rs`; `shared/ui/README.md` says how to add to
 //! both.
@@ -36,6 +36,8 @@ pub struct DevicesArea {
     pub machine: Option<CardVm<DevicesRow>>,
     /// USB Devices.
     pub usb: Option<CardVm<DevicesRow>>,
+    /// Plugins: the plugins on this PC, and which the machine runs.
+    pub plugins: Option<CardVm<DevicesRow>>,
     /// App windows.
     pub apps: Option<AppsVm>,
     /// The row whose longer explanation is open (`DevicesAction::Explain`), by its id.
@@ -63,6 +65,12 @@ pub enum DevicesRow {
     Note(NoteVm<DevicesAction>),
     /// A question asked in the card it is about, answered with `DevicesAction::Answer`.
     Question(QuestionVm),
+    /// A single decision for the whole plugin. The permission buttons only show details.
+    PluginReview {
+        question: QuestionVm,
+        license: Option<DevicesAction>,
+        permissions: Vec<&'static str>,
+    },
     /// A text field with a button that takes what is typed, such as the machine's name.
     Field(FieldVm),
 }
@@ -173,6 +181,9 @@ pub enum DevicesSwitch {
     Tso,
     /// Mac: a Linux machine gives the memory its guest has free back to the Mac.
     MemoryGiveBack,
+    /// The plugin setting row of the Plugins card with this index, a toggle: see
+    /// [`DevicesField::PluginSetting`].
+    PluginSetting(u16),
 }
 
 /// The Devices area's rows of chips.
@@ -183,6 +194,8 @@ pub enum DevicesChoice {
     Profile,
     /// Mac viewer close and app quit.
     OnClose,
+    /// The plugin setting row of the Plugins card with this index, a choice.
+    PluginSetting(u16),
 }
 
 /// The Devices area's numbers.
@@ -241,6 +254,24 @@ pub enum DevicesAction {
     StartOver,
     /// Mac: give the machine the name typed in `DevicesField::Name`.
     Rename,
+    /// Add a plugin from a folder; the host opens a chooser.
+    AddPlugin,
+    /// Choose a standard ZIP and review it for this machine.
+    AddPluginZip,
+    /// Turn the plugin with this id on for the machine, which asks first when it hasn't agreed to it as
+    /// it is, or off.
+    PluginOn(String),
+    PluginOff(String),
+    /// Open the log of the plugin with this id's program on this machine.
+    PluginLog(String),
+    /// Review the terms without changing the pending installation or the plugin.
+    PluginLicense(String),
+    PluginZipLicense,
+    PluginPermission(usize),
+    /// Take one of the user's plugins off every machine and delete it; asks first.
+    RemovePlugin(String),
+    /// Take what is typed in this field, from its button or Enter.
+    Take(DevicesField),
 }
 
 /// The area's text fields, as `TextFieldId::Devices`.
@@ -248,11 +279,15 @@ pub enum DevicesAction {
 pub enum DevicesField {
     /// Mac: the machine's name, on the Machine card.
     Name,
+    /// The plugin setting row of the Plugins card with this index, a number or a line of text. A
+    /// plugin's settings are rows its manifest declares, so the host counts them, in the order the card
+    /// shows them, and finds the plugin and the key again by the index.
+    PluginSetting(u16),
 }
 
 /// The row with `field`, on whichever of the area's cards it is.
 fn field_row(area: &DevicesArea, field: DevicesField) -> Option<&FieldVm> {
-    [&area.machine, &area.guest, &area.startup, &area.security]
+    [&area.machine, &area.guest, &area.startup, &area.security, &area.plugins]
         .into_iter()
         .flatten()
         .flat_map(|card| card.rows.iter())
@@ -263,7 +298,7 @@ fn field_row(area: &DevicesArea, field: DevicesField) -> Option<&FieldVm> {
 }
 
 fn field_row_mut(area: &mut DevicesArea, field: DevicesField) -> Option<&mut FieldVm> {
-    [&mut area.machine, &mut area.guest, &mut area.startup, &mut area.security]
+    [&mut area.machine, &mut area.guest, &mut area.startup, &mut area.security, &mut area.plugins]
         .into_iter()
         .flatten()
         .flat_map(|card| card.rows.iter_mut())
@@ -293,6 +328,7 @@ pub(crate) fn write_field(model: &mut AppModel, field: DevicesField, value: Stri
 pub(crate) fn submit(field: DevicesField) -> Option<UiAction> {
     match field {
         DevicesField::Name => Some(UiAction::Devices(DevicesAction::Rename)),
+        DevicesField::PluginSetting(_) => Some(UiAction::Devices(DevicesAction::Take(field))),
     }
 }
 

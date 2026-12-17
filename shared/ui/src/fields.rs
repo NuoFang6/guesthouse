@@ -6,9 +6,9 @@ use crate::areas::devices::{DevicesAction, DevicesField};
 use crate::model::{AppModel, UiAction};
 use crate::text_input::TextFieldId;
 
-/// A name field with the same id on another machine is a different editor.
+/// A field of the Devices area with the same id on another machine is a different editor.
 pub(crate) fn still_shown(before: &AppModel, after: &AppModel, field: TextFieldId) -> bool {
-    if let TextFieldId::Devices(DevicesField::Name) = field {
+    if let TextFieldId::Devices(_) = field {
         return before
             .current_machine()
             .zip(after.current_machine())

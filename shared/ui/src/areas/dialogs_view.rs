@@ -33,6 +33,7 @@ pub(crate) fn modal(area: &DialogsArea, cx: &PageCx) -> Option<Div> {
     let sheet = match area.open.as_ref()? {
         DialogsSheet::About(about) => sheets::about(about, cx),
         DialogsSheet::Log(log) => sheets::log(log, cx),
+        DialogsSheet::PluginDetails(details) => sheets::plugin_details(details, cx),
         DialogsSheet::Shortcuts(keys) => sheets::shortcuts(keys, cx),
         DialogsSheet::Report(report) => report::report(report, cx),
     };

@@ -1,0 +1,10 @@
+hello {"granted":["events","guest-port"],"machine":{"id":"games","name":"Games","os":"windows"},"plugin":"pad-bridge","settings":{"pads":"auto","poll_hz":250,"rumble":true},"t":"hello","v":1}
+answer {"id":1,"ok":true,"t":"answer"}
+answer {"fds":1,"id":2,"ok":true,"t":"answer"}
+answer {"id":3,"ok":true,"port":40123,"t":"answer"}
+answer {"devices":[{"attached":false,"id":"usb-2-9","name":"Controller","product":"028e","vendor":"045e"}],"id":5,"ok":true,"t":"answer"}
+answer {"error":"The plugin wasn't granted move-vcpus.","id":4,"ok":false,"t":"answer"}
+event {"kind":"start-finished","t":"event"}
+event {"kind":"stopped","reason":"Windows shut down.","t":"event"}
+settings {"settings":{"pads":"auto","poll_hz":250,"rumble":true},"t":"settings"}
+revoked {"capability":"guest-port","t":"revoked"}

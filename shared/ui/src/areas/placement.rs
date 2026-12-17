@@ -66,6 +66,8 @@ pub enum CardId {
     Security,
     /// Devices area: Start With This PC.
     Startup,
+    /// Devices area: the plugins on this PC, and which the machine runs.
+    Plugins,
     /// Devices area: Delete, or Remove From Library. Last, as dangerous things are.
     Machine,
 }
@@ -81,6 +83,7 @@ pub const PLACEMENT: &[(TabId, &[CardId])] = &[
     (TabId::Network, &[NetworkMode, Forwards, NetworkAdvanced]),
     (TabId::Sharing, &[Sharing, RemoteView, RemoteAccess, Mcp]),
     (TabId::Apps, &[Apps]),
+    (TabId::Plugins, &[Plugins]),
     (TabId::Advanced, &[Icon, Guest, Security, Startup, Machine]),
 ];
 
@@ -134,6 +137,7 @@ pub fn has(m: &MachineVm, card: CardId) -> bool {
         Guest => devices.guest.is_some(),
         Security => devices.security.is_some(),
         Startup => devices.startup.is_some(),
+        Plugins => devices.plugins.is_some(),
         Machine => devices.machine.is_some(),
     }
 }
@@ -186,6 +190,7 @@ mod tests {
             assert_eq!(tabs.iter().filter(|found| *found == tab).count(), 1, "{tab:?}");
         }
         assert_eq!(placed(Icon), Some((TabId::Advanced, 0)));
-        assert_eq!(placed(Machine), Some((TabId::Advanced, 4)));
+        assert_eq!(placed(Plugins), Some((TabId::Plugins, 0)));
+        assert_eq!(placed(Machine), Some((TabId::Advanced, 4)), "dangerous things come last");
     }
 }

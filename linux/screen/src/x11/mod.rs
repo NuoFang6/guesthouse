@@ -72,7 +72,7 @@ impl X11Screen {
     pub fn run(
         mut session: ScreenSession,
         signals: Option<Signals>,
-        activate_rx: calloop::channel::Channel<Option<String>>,
+        activate_rx: calloop::channel::Channel<crate::bus::Activation>,
         clipboard_rx: calloop::channel::Channel<String>,
         files_rx: calloop::channel::Channel<FileEvent>,
     ) -> Result<(), String> {
@@ -197,7 +197,11 @@ impl X11Screen {
             s.session.running = false;
         });
         let _ = loop_handle.insert_source(activate_rx, |ev, _, s: &mut Self| {
-            if let calloop::channel::Event::Msg(_) = ev {
+            // X11 has no monitor to name here, so the window fills the one it is on.
+            if let calloop::channel::Event::Msg(asked) = ev {
+                if asked.showing.fullscreen {
+                    s.set_fullscreen(true);
+                }
                 s.raise_window();
             }
         });
@@ -248,7 +252,7 @@ impl X11Screen {
                 TimeoutAction::ToDuration(Duration::from_secs(1))
             });
 
-        let start_fs = session.machine.opens_fullscreen;
+        let start_fs = session.machine.opens_fullscreen || session.showing.fullscreen;
         let start_max = session.opened.maximized && !start_fs;
         let wants_tiles = !session.memory_frames && vulkan.supports_dmabuf;
 

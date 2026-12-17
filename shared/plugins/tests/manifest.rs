@@ -1,0 +1,238 @@
+//! A manifest is read as the goldens have it, said to the user as they have it, and refused in the same
+//! words every time.
+
+mod common;
+
+use guesthouse_plugins_core::{Capability, Manifest, Run, SettingValue, sentences};
+
+fn said(text: &str) -> String {
+    Manifest::parse(text).unwrap_err().to_string()
+}
+
+const HEAD: &str = "api = 1\nid = \"echo\"\nname = \"Echo\"\nversion = \"0.1.0\"\nrun = \"bin/echo\"\n";
+
+#[test]
+fn the_golden_manifests_read_and_ask_as_the_goldens_have_them() {
+    for name in common::MANIFESTS {
+        let manifest = Manifest::parse(&common::read(&format!("{name}.plugin.toml"))).unwrap();
+        let json = serde_json::to_string_pretty(&manifest).unwrap() + "\n";
+        common::holds(&format!("{name}.read.json"), &json);
+        let consent = sentences(&manifest).join("\n") + "\n";
+        common::holds(&format!("{name}.consent.txt"), &consent);
+    }
+}
+
+#[test]
+fn a_manifest_says_what_runs_and_what_it_asks_for() {
+    let full = Manifest::parse(&common::read("full.plugin.toml")).unwrap();
+    assert_eq!(full.run(), Run::Program("bin/pad-bridge"));
+    let mut asked = full.capabilities();
+    asked.sort();
+    assert_eq!(asked, Capability::ALL.to_vec());
+    assert_eq!(full.setting("rumble").unwrap().default, SettingValue::Toggle(true));
+    assert_eq!(full.guest_port("bulk").unwrap().guest, Some(43241));
+    let control = full.guest_port("control").unwrap();
+    assert_eq!(control.serial_name(&full.id), "com.ruxn.guesthouse.plugin.pad-bridge.control");
+    assert!(full.usb_devices[0].matches(0x045e, 0x028e));
+    assert!(!full.usb_devices[1].matches(0x28de, 0x1143));
+    assert_eq!(full.fits_guesthouse("0.21.0"), Ok(()));
+    assert_eq!(
+        full.fits_guesthouse("0.20.1").unwrap_err().to_string(),
+        "Pad bridge needs Guesthouse 0.21.0 or newer, and this is 0.20.1."
+    );
+    let external = Manifest::parse(&common::read("external.plugin.toml")).unwrap();
+    assert_eq!(external.run(), Run::External);
+}
+
+#[test]
+fn another_api_is_refused_before_anything_else_is_read() {
+    assert_eq!(
+        said("api = 2\nid = \"echo\"\nsandbox = \"landlock\"\n"),
+        "The plugin is made for plugin API 2, and this Guesthouse speaks 1."
+    );
+    assert_eq!(
+        said("id = \"echo\"\n"),
+        "The plugin's manifest has no api, the version of the plugin API it is made for. This Guesthouse \
+         speaks 1."
+    );
+}
+
+#[test]
+fn a_key_or_a_word_it_does_not_know_is_refused_with_its_name() {
+    assert_eq!(
+        said(&format!("{HEAD}colour = \"red\"\n")),
+        "The plugin's manifest could not be read, on line 6: it has colour, which is not a key this \
+         Guesthouse knows there."
+    );
+    assert_eq!(
+        said(&format!(
+            "{HEAD}capabilities = [\"guest-port\"]\n[[guest_port]]\nname = \"a\"\nkind = \"udp\"\n"
+        )),
+        "The plugin's manifest could not be read, on line 9: \"udp\" is not a word it takes there, which is \
+         serial or tcp."
+    );
+    assert_eq!(
+        said(&format!("{HEAD}capabilities = [\"read-disk\"]\n")),
+        "\"read-disk\" is not a capability this Guesthouse knows. A newer Guesthouse may know it."
+    );
+    assert_eq!(
+        said("api = 1\nid = \"echo\"\nname = \"Echo\"\n"),
+        "The plugin's manifest could not be read, on line 1: it has no version, which it needs."
+    );
+    assert_eq!(
+        said(&format!("{HEAD}[[setting]]\nkey = \"a\"\nlabel = \"A\"\nkind = \"number\"\ndefault = 1.5\n")),
+        "The plugin's manifest could not be read, on line 10: a setting's value is true or false, a whole \
+         number, or text in quotes."
+    );
+    assert_eq!(
+        said(&format!("{HEAD}\"\\u001b]0;x\\u0007\" = 1\n")),
+        "The plugin's manifest could not be read, on line 6: it has <1b>]0;x<07>, which is not a key this \
+         Guesthouse knows there.",
+        "what a terminal would obey is shown"
+    );
+}
+
+#[test]
+fn names_paths_and_versions_are_held_to_their_shapes() {
+    let with = |line: &str| said(&format!("{}{line}\n", HEAD.replace("id = \"echo\"\n", "")));
+    assert_eq!(
+        with("id = \"Echo_1\""),
+        "\"Echo_1\" is not an id a plugin can have. An id is 2 to 40 lowercase letters, digits and \
+         hyphens, starting with a letter."
+    );
+    let run = said(&HEAD.replace("bin/echo", "../echo"));
+    assert_eq!(
+        run,
+        "The plugin's run, \"../echo\", is not a path inside its folder. A path is letters, digits and . _ - \
+         between forward slashes, at most 200 characters."
+    );
+    assert!(
+        said(&HEAD.replace("bin/echo", "/usr/bin/echo")).starts_with("The plugin's run, \"/usr/bin/echo\"")
+    );
+    assert_eq!(
+        said(&HEAD.replace("0.1.0", "1.2")),
+        "The plugin's version, \"1.2\", is not a version such as 1.2.0."
+    );
+    assert_eq!(
+        said(&HEAD.replace("\"Echo\"", "\"Echo\\u202e\"")),
+        "The plugin's name must be one line of plain text."
+    );
+}
+
+#[test]
+fn what_it_asks_for_and_what_it_declares_go_together() {
+    assert_eq!(
+        said(&format!("{HEAD}capabilities = [\"guest-port\"]\n")),
+        "The plugin asks for guest-port, and has no [[guest_port]] for it."
+    );
+    assert_eq!(
+        said(&format!("{HEAD}[[usb_devices]]\nmatch = \"045e:*\"\n")),
+        "The plugin has [[usb_devices]], which is used only with usb-devices."
+    );
+    assert_eq!(
+        said(&format!("{HEAD}capabilities = [\"events\", \"events\"]\n")),
+        "The plugin asks for events twice."
+    );
+    assert_eq!(
+        said("api = 1\nid = \"echo\"\nname = \"Echo\"\nversion = \"0.1.0\"\ncapabilities = [\"events\"]\n"),
+        "The plugin asks for events, which only its program can use, and it has no run."
+    );
+}
+
+#[test]
+fn ports_and_usb_matches_are_checked() {
+    let ports = |body: &str| said(&format!("{HEAD}capabilities = [\"guest-port\"]\n{body}"));
+    assert_eq!(
+        ports("[[guest_port]]\nname = \"bulk\"\nkind = \"tcp\"\n"),
+        "The guest port bulk is a TCP port, so it says which port the guest listens on, from 1 to 65535, as guest."
+    );
+    assert_eq!(
+        ports("[[guest_port]]\nname = \"bulk\"\nkind = \"serial\"\nguest = 5\n"),
+        "The guest port bulk is a serial port, which has no guest port number."
+    );
+    assert_eq!(
+        ports(
+            "[[guest_port]]\nname = \"bulk\"\nkind = \"serial\"\n[[guest_port]]\nname = \"bulk\"\nkind = \"serial\"\n"
+        ),
+        "The plugin declares the guest port bulk twice."
+    );
+    assert_eq!(
+        ports("[[guest_port]]\nname = \"agent\"\nkind = \"tcp\"\nguest = 8765\n"),
+        "TCP port 8765 in the guest is Guesthouse's own, so the guest port agent can't be it."
+    );
+    let usb = |pattern: &str| {
+        said(&format!("{HEAD}capabilities = [\"usb-devices\"]\n[[usb_devices]]\nmatch = \"{pattern}\"\n"))
+    };
+    let shape = "is not a USB match. A match is a vendor id and a product id in lowercase hex, such as \
+                 045e:028e, or a vendor id and *, such as 045e:*.";
+    assert_eq!(usb("*:*"), format!("\"*:*\" {shape}"));
+    assert_eq!(usb("045E:028E"), format!("\"045E:028E\" {shape}"));
+}
+
+#[test]
+fn settings_rows_are_checked_and_take_typed_values() {
+    let row = |body: &str| said(&format!("{HEAD}[[setting]]\nkey = \"pads\"\nlabel = \"Pads\"\n{body}"));
+    assert_eq!(
+        row("kind = \"choice\"\nchoices = [\"auto\"]\ndefault = \"auto\"\n"),
+        "pads is a choice, so it has 2 to 16 choices."
+    );
+    assert_eq!(
+        row("kind = \"choice\"\nchoices = [\"auto\", \"off\"]\ndefault = \"on\"\n"),
+        "pads's default must be one of its choices, auto, off."
+    );
+    assert_eq!(
+        row("kind = \"toggle\"\nmin = 1\ndefault = true\n"),
+        "pads has min or max, which only a number setting has."
+    );
+    assert_eq!(row("kind = \"number\"\nmin = 5\nmax = 1\ndefault = 3\n"), "pads's min is more than its max.");
+    let full = Manifest::parse(&common::read("full.plugin.toml")).unwrap();
+    let setting =
+        |key: &str, text: &str| full.setting(key).unwrap().value_from_text(text).map_err(|e| e.to_string());
+    assert_eq!(setting("rumble", "off"), Ok(SettingValue::Toggle(false)));
+    assert_eq!(setting("rumble", "maybe"), Err("rumble is on or off.".into()));
+    assert_eq!(setting("poll_hz", "500"), Ok(SettingValue::Number(500)));
+    assert_eq!(setting("poll_hz", "5"), Err("poll_hz is from 60 to 1000.".into()));
+    assert_eq!(setting("pads", "always"), Ok(SettingValue::Text("always".into())));
+    assert_eq!(setting("pads", "never"), Err("pads is one of auto, always, off.".into()));
+    assert_eq!(
+        setting("greeting", "two\nlines"),
+        Err("greeting is one line of plain text of at most 40 characters.".into())
+    );
+}
+
+#[test]
+fn v1_rejects_deferred_features() {
+    for field in ["nvidia_gpu_pv", "macos"] {
+        assert!(said(&format!("{HEAD}[{field}]\n")).contains(field));
+    }
+    for word in ["guest-install", "virtual-media", "adjust-memory"] {
+        assert!(said(&format!("{HEAD}capabilities = ['{word}']\n")).contains(word));
+    }
+    for kind in ["button", "usb"] {
+        let row = format!("[[setting]]\nkey='action'\nlabel='Action'\nkind='{kind}'\ndefault=''");
+        assert!(said(&format!("{HEAD}{row}")).contains(kind));
+    }
+}
+
+#[test]
+fn targets_are_optional_distinct_guest_systems() {
+    let any = Manifest::parse(HEAD).unwrap();
+    let two = Manifest::parse(&format!("{HEAD}targets=['windows','macos']")).unwrap();
+    for os in ["windows", "ubuntu", "macos", "android", "plain"] {
+        assert!(any.fits_guest(os).is_ok());
+        let one = Manifest::parse(&format!("{HEAD}targets=['{os}']")).unwrap();
+        assert!(one.fits_guest(os).is_ok());
+        assert_eq!(two.fits_guest(os).is_ok(), matches!(os, "windows" | "macos"));
+    }
+    assert_eq!(two.fits_guest("ubuntu").unwrap_err().0, "Requires Windows or macOS.");
+    for bad in [
+        "target='windows'",
+        "targets=[]",
+        "targets='windows'",
+        "targets=['windows','windows']",
+        "targets=['Windows']",
+        "targets=['ubuntu','unknown']",
+    ] {
+        assert!(Manifest::parse(&format!("{HEAD}{bad}")).is_err(), "{bad}");
+    }
+}

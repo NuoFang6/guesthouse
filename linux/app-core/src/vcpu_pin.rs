@@ -5,6 +5,8 @@
 //! thread by, so each is looked up among QEMU's threads in `/proc`, whose `status` has both
 //! (`NSpid`). `taskset` then moves the thread, as it put the whole of QEMU where it started.
 //!
+//! A running machine's vCPUs are moved again by [`crate::vcpu_move`].
+//!
 //! None of this may stop a start: a vCPU that can't be moved stays on the CPUs QEMU started on,
 //! and the log says so.
 
@@ -21,8 +23,11 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// What a QEMU whose monitor didn't answer leaves unknown.
+pub(crate) const NO_THREADS: &str = "QEMU's monitor did not say which threads its vCPUs are";
+
 /// Each thread of a process: the number it has in its own namespace, and the one this PC has for it.
-fn host_threads(tasks: &Path) -> BTreeMap<u64, u64> {
+pub(crate) fn host_threads(tasks: &Path) -> BTreeMap<u64, u64> {
     let mut threads = BTreeMap::new();
     for name in sorted_names(tasks) {
         let Ok(host) = name.parse::<u64>() else { continue };
@@ -38,17 +43,36 @@ fn host_threads(tasks: &Path) -> BTreeMap<u64, u64> {
     threads
 }
 
-/// What to move where: the thread, as this PC numbers it, of each vCPU that has a CPU in `pins`,
-/// and that CPU. A vCPU whose thread isn't found is left out.
-fn moves(answer: &Value, pins: &[u32], threads: &BTreeMap<u64, u64>) -> Vec<(u64, u32)> {
+/// Each vCPU in `answer` to `query-cpus-fast`, as its index in the guest and its thread as this PC
+/// numbers it, in the order QEMU gave them. A vCPU whose thread isn't found is left out.
+pub(crate) fn vcpu_threads(answer: &Value, threads: &BTreeMap<u64, u64>) -> Vec<(usize, u64)> {
     let cpus = answer["return"].as_array().map(Vec::as_slice).unwrap_or_default();
     cpus.iter()
         .filter_map(|cpu| {
             let index = usize::try_from(cpu["cpu-index"].as_u64()?).ok()?;
-            let host = threads.get(&cpu["thread-id"].as_u64()?)?;
-            Some((*host, *pins.get(index)?))
+            Some((index, *threads.get(&cpu["thread-id"].as_u64()?)?))
         })
         .collect()
+}
+
+/// What to move where: the thread, as this PC numbers it, of each vCPU that has a CPU in `pins`,
+/// and that CPU. A vCPU whose thread isn't found is left out.
+fn moves(answer: &Value, pins: &[u32], threads: &BTreeMap<u64, u64>) -> Vec<(u64, u32)> {
+    vcpu_threads(answer, threads)
+        .into_iter()
+        .filter_map(|(index, host)| Some((host, *pins.get(index)?)))
+        .collect()
+}
+
+/// Lets a thread of this PC run on `cpus` only, as `taskset` takes them: `5`, or `8-15,24-31`.
+pub(crate) fn taskset(thread: u64, cpus: &str) -> bool {
+    let done = Command::new("taskset")
+        .args(["-cp", cpus, &thread.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    done.is_ok_and(|status| status.success())
 }
 
 /// Pins the vCPUs of this slot's QEMU as `plan` has them, and writes what came of it to the log.
@@ -71,7 +95,7 @@ pub fn pin(context: &Context, plan: &VmPlan) {
 }
 
 /// The CPUs as given, which for pairs is not in rising order: `0,8,1,9`.
-fn cpu_list_in_order(cpus: &[u32]) -> String {
+pub(crate) fn cpu_list_in_order(cpus: &[u32]) -> String {
     let mut sorted = cpus.to_vec();
     sorted.sort_unstable();
     if sorted == cpus {
@@ -81,9 +105,7 @@ fn cpu_list_in_order(cpus: &[u32]) -> String {
 }
 
 fn pinned(context: &Context, pins: &[u32]) -> Result<(), String> {
-    let answer = context
-        .ask_monitor(None, &Qmp::bare("query-cpus-fast"))
-        .ok_or("QEMU's monitor did not say which threads its vCPUs are")?;
+    let answer = context.ask_monitor(None, &Qmp::bare("query-cpus-fast")).ok_or(NO_THREADS)?;
     let qemu = qemu_pid(context, None).ok_or("QEMU was not found")?;
     let threads = host_threads(&context.processes.join(qemu.to_string()).join("task"));
     let moves = moves(&answer, pins, &threads);
@@ -91,13 +113,7 @@ fn pinned(context: &Context, pins: &[u32]) -> Result<(), String> {
         return Err(format!("{} of {} vCPU threads were found", moves.len(), pins.len()));
     }
     for (thread, cpu) in moves {
-        let done = Command::new("taskset")
-            .args(["-cp", &cpu.to_string(), &thread.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !done.is_ok_and(|status| status.success()) {
+        if !taskset(thread, &cpu.to_string()) {
             return Err(format!("taskset could not move thread {thread} to CPU {cpu}"));
         }
     }

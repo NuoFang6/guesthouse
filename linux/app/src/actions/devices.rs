@@ -1,4 +1,4 @@
-//! The Devices area's actions (USB, hardware, apps (app windows), recipe, jail, lean, Defender, macOS, Android, account, start at login, remove): what its controls ask, what is typed in its fields, the
+//! The Devices area's actions (USB, hardware, apps (app windows), recipe, jail, lean, Defender, macOS, Android, account, start at login, plugins, remove): what its controls ask, what is typed in its fields, the
 //! files chosen for it, and its jobs' answers. Its view-model is `view_model/devices.rs`; the window's
 //! side is `shared/ui/src/areas/devices.rs`. `linux/app/README.md` says how to add to it.
 //!
@@ -8,6 +8,7 @@
 
 pub mod apps;
 pub mod facts;
+pub mod plugins;
 pub mod usb;
 
 use crate::app::{App, Message};
@@ -45,6 +46,7 @@ pub struct DevicesState {
     remove_asked: Option<String>,
     pub usb: usb::UsbState,
     pub apps: apps::AppsState,
+    pub plugins: plugins::PluginsState,
 }
 
 /// A question the area asks in a card.
@@ -56,6 +58,24 @@ pub enum Asked {
     RootStep { body: String, commands: String },
     /// Attach a device this PC is using.
     AttachInUse(guesthouse_app_core::usb::UsbDevice),
+    /// Turn on a plugin the machine hasn't agreed to as it is: what it may do, in sentences, and the
+    /// SHA-256 of the folder they were made from, which the yes is for.
+    InstallZip {
+        license: Option<std::sync::Arc<str>>,
+        name: String,
+        sentences: Vec<String>,
+        permissions: Vec<guesthouse_ui::areas::dialogs::PluginDetailsVm>,
+        sha256: String,
+    },
+    PluginConsent {
+        id: String,
+        name: String,
+        sentences: Vec<String>,
+        permissions: Vec<guesthouse_ui::areas::dialogs::PluginDetailsVm>,
+        sha256: String,
+    },
+    /// Take one of the user's plugins off every machine and delete it.
+    RemovePlugin { id: String, name: String },
 }
 
 /// Its jobs' answers, as `Message::Devices`.
@@ -73,11 +93,19 @@ pub enum DevicesMsg {
     AppOpened(String, Result<(), String>),
     /// A line went to the log; nothing to do.
     Logged,
+    Plugins(Box<plugins::PluginFacts>),
+    /// A plugin was added, turned on or off, or removed: what to say, or why it wasn't.
+    PluginChanged(Result<String, String>),
+    PluginZip(String, Result<Box<guesthouse_plugins_core::archive::Package>, String>),
 }
 
 /// What a chooser it opened was for (`App::choose_paths`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PathFor {}
+pub enum PathFor {
+    /// A plugin's folder, to add.
+    AddPlugin,
+    AddPluginZip(String),
+}
 
 /// The cards whose rows need the facts: they are read while a tab with one of them shows.
 const NEED_FACTS: [CardId; 4] = [CardId::Processor, CardId::VideoMemory, CardId::Guest, CardId::Machine];
@@ -87,6 +115,7 @@ const NEED_FACTS: [CardId; 4] = [CardId::Processor, CardId::VideoMemory, CardId:
 pub fn tick(app: &mut App) {
     usb::tick(app);
     apps::tick(app);
+    plugins::tick(app);
     let Some(machine) = app.current().map(|entry| entry.machine.clone()) else { return };
     if !shows_any(app.tab, &NEED_FACTS) || !app.window.open {
         app.areas.devices.asked_for = None;
@@ -142,6 +171,15 @@ pub fn act(app: &mut App, action: DevicesAction) {
     let running = status.state == State::Running && !status.busy;
     let off = status.state == State::Off && !status.busy;
     match action {
+        // A plugin's settings change at any time, one change at a time, each read back before the next.
+        DevicesAction::Toggle(DevicesSwitch::PluginSetting(_))
+        | DevicesAction::Choose(DevicesChoice::PluginSetting(_), _)
+        | DevicesAction::Take(DevicesField::PluginSetting(_))
+            if app.areas.devices.plugins.changing => {}
+        DevicesAction::Choose(DevicesChoice::PluginSetting(n), chosen) => {
+            plugins::choose_setting(app, &machine, n, chosen)
+        }
+        DevicesAction::Take(DevicesField::PluginSetting(n)) => plugins::take_setting(app, &machine, n),
         // What QEMU is started with changes only while the VM is off, as the GTK rows were greyed.
         DevicesAction::Toggle(DevicesSwitch::Sound | DevicesSwitch::VcachePin)
         | DevicesAction::Step(..)
@@ -188,6 +226,22 @@ pub fn act(app: &mut App, action: DevicesAction) {
         DevicesAction::Launcher(app_id, add) => apps::launcher(app, &machine, &app_id, add),
         DevicesAction::AttachUsb(device) if running => usb::attach(app, &machine, &device),
         DevicesAction::DetachUsb(device) if running => usb::detach(app, &machine, &device),
+        // One change at a time, each read back before the next.
+        DevicesAction::AddPlugin
+        | DevicesAction::AddPluginZip
+        | DevicesAction::PluginOn(_)
+        | DevicesAction::PluginOff(_)
+        | DevicesAction::RemovePlugin(_)
+            if app.areas.devices.plugins.changing => {}
+        DevicesAction::AddPluginZip => plugins::choose_zip(app, &machine),
+        DevicesAction::AddPlugin => plugins::choose_folder(app),
+        DevicesAction::PluginOn(plugin) => plugins::turn_on(app, &machine, &plugin),
+        DevicesAction::PluginOff(plugin) => plugins::switch(app, &machine, &plugin, false, None),
+        DevicesAction::PluginLicense(plugin) => plugins::show_license(app, &machine, Some(&plugin)),
+        DevicesAction::PluginPermission(index) => plugins::show_permission(app, &machine, index),
+        DevicesAction::PluginZipLicense => plugins::show_license(app, &machine, None),
+        DevicesAction::PluginLog(plugin) => plugins::open_log(app, &machine, &plugin),
+        DevicesAction::RemovePlugin(plugin) => plugins::ask_remove(app, &machine, &plugin),
         _ => {}
     }
 }
@@ -230,6 +284,7 @@ fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
             save(app, id, "start without a jail", move |machine| machine.start_without_jail = on);
         }
         DevicesSwitch::AppWindows => apps::switch(app, machine),
+        DevicesSwitch::PluginSetting(n) => plugins::toggle_setting(app, machine, n),
         DevicesSwitch::Tpm
         | DevicesSwitch::SecureBoot
         | DevicesSwitch::Tso
@@ -282,6 +337,7 @@ fn step(app: &mut App, machine: &Machine, stepper: DevicesStepper, by: i32) {
 fn answered(app: &mut App, yes: bool) {
     let Some((id, asked)) = app.areas.devices.question.take() else { return };
     if !yes {
+        app.areas.devices.plugins.package = None;
         return;
     }
     let Some(machine) = app.entry(&id).map(|entry| entry.machine.clone()) else { return };
@@ -296,18 +352,33 @@ fn answered(app: &mut App, yes: bool) {
         }
         Asked::RootStep { .. } => {}
         Asked::AttachInUse(device) => usb::change(app, &machine, device, true),
+        Asked::InstallZip { sha256, .. } => plugins::install_zip(app, &machine, &sha256),
+        Asked::PluginConsent { id, sha256, .. } => plugins::switch(app, &machine, &id, true, Some(sha256)),
+        Asked::RemovePlugin { id, .. } => plugins::remove(app, id),
     }
 }
 
-pub fn typed(_app: &mut App, field: DevicesField, _value: String) {
+pub fn typed(app: &mut App, field: DevicesField, value: String) {
     match field {
         // The Mac app's Name row; this app shows none.
         DevicesField::Name => {}
+        DevicesField::PluginSetting(n) => plugins::typed(app, n, value),
     }
 }
 
-pub fn chosen(_app: &mut App, what: PathFor, _paths: Vec<PathBuf>) {
-    match what {}
+pub fn chosen(app: &mut App, what: PathFor, paths: Vec<PathBuf>) {
+    match what {
+        PathFor::AddPluginZip(id) => {
+            if let Some(file) = paths.into_iter().next() {
+                plugins::open_zip(app, id, file);
+            }
+        }
+        PathFor::AddPlugin => {
+            if let Some(folder) = paths.into_iter().next() {
+                plugins::add(app, folder);
+            }
+        }
+    }
 }
 
 pub fn took(app: &mut App, msg: DevicesMsg) {
@@ -331,6 +402,9 @@ pub fn took(app: &mut App, msg: DevicesMsg) {
         DevicesMsg::LauncherChanged(done) => apps::launcher_changed(app, done),
         DevicesMsg::AppOpened(app_id, done) => apps::opened(app, &app_id, done),
         DevicesMsg::Logged => {}
+        DevicesMsg::Plugins(facts) => plugins::took(app, *facts),
+        DevicesMsg::PluginZip(id, result) => plugins::review_zip(app, id, result),
+        DevicesMsg::PluginChanged(done) => plugins::changed(app, done),
         DevicesMsg::UsbChanged(done) => {
             if let Err(problem) = done {
                 app.problem(problem);

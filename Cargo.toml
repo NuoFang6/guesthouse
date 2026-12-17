@@ -63,6 +63,7 @@ default-members = [
     "shared/mcp",
     "shared/nbd-server",
     "linux/messages",
+    "shared/plugins",
     "guest/linux/presenter",
     "guest/p9",
     "shared/recipes",
@@ -138,6 +139,7 @@ guesthouse-share-core = { path = "shared/share" }
 guesthouse-idle-core = { path = "shared/idle" }
 guesthouse-guest-names-core = { path = "shared/guest-names" }
 guesthouse-recipes-core = { path = "shared/recipes" }
+guesthouse-plugins-core = { path = "shared/plugins" }
 guesthouse-window-cells-core = { path = "shared/window-cells" }
 guesthouse-ui = { path = "shared/ui" }
 # What the Mac's per-machine helpers are built on.

@@ -46,6 +46,7 @@ pub enum Open {
     About,
     /// `None` while it is read; the read's number.
     Log(Option<String>, u64),
+    PluginDetails(guesthouse_ui::areas::dialogs::PluginDetailsVm),
     Shortcuts,
     Report(Box<Report>),
 }
@@ -96,7 +97,7 @@ fn has_dialog(app: &App) -> bool {
         || new_machine.viewer.is_some()
 }
 
-fn show(app: &mut App, open: Open) {
+pub(super) fn show(app: &mut App, open: Open) {
     app.more_menu_open = false;
     app.settings_open = false;
     app.areas.dialogs.open = Some(open);

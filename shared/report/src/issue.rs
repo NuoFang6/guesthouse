@@ -16,7 +16,7 @@ pub const MOST_LINK_CHARS: usize = 6000;
 const FACTS: [&str; 6] =
     [summary::KIND, summary::VERSION, summary::HOST, summary::OS, summary::CARD, summary::MACHINE];
 /// The facts worth a line in the Linux host's issue, in the order they read best.
-const FACTS_WITH_WORDS: [&str; 8] = [
+const FACTS_WITH_WORDS: [&str; 9] = [
     summary::KIND,
     summary::VERSION,
     summary::CARD,
@@ -25,6 +25,7 @@ const FACTS_WITH_WORDS: [&str; 8] = [
     summary::KERNEL,
     summary::SESSION,
     summary::MACHINE,
+    summary::ENABLED_PLUGINS,
 ];
 
 /// The link, with the report's `id` as its title and in its body, and `summary`'s facts under it.

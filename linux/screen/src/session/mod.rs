@@ -31,6 +31,7 @@ use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::{Kind, Machine, load as load_machine};
 use guesthouse_app_core::overlay;
 use guesthouse_app_core::remote_view;
+use guesthouse_app_core::screen::Showing;
 use guesthouse_app_core::screen::app_request::{AppRequest, ask_app};
 use guesthouse_app_core::screen::keys::{CAPTURE_KEYS, FULLSCREEN_KEYS, shortcuts_on_focus};
 use guesthouse_app_core::screen::open_mark::OpenMark;
@@ -111,6 +112,8 @@ pub struct ScreenSession {
     pub machine: Machine,
     pub known: Machine,
     pub opened: SavedWindow,
+    /// How this start was asked to show the machine, beyond what the machine's settings say.
+    pub showing: Showing,
     pub _open_mark: Option<OpenMark>,
     pub _screen_mark: Option<ScreenMark>,
     pub run_folder: PathBuf,
@@ -221,6 +224,7 @@ impl ScreenSession {
             machine,
             known,
             opened,
+            showing: Showing::default(),
             _open_mark: open_mark,
             _screen_mark: screen_mark,
             run_folder,

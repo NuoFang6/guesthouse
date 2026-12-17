@@ -50,6 +50,22 @@ guesthouse-vm setup [--driver PATH] [--card PCI]
 
 NAME is a machine's id, or its name in any case. If a name fits two machines, it lists them, and the id picks one.
 
+## Plugins
+
+On Linux, install a ZIP or a folder for this account, then review its permissions separately on each machine. The [plugin guide](plugins.md) covers package layout and the v1 link.
+
+```text
+guesthouse-vm plugins list [MACHINE] [--json]
+guesthouse-vm plugins install ZIP_OR_FOLDER
+guesthouse-vm plugins enable MACHINE ID [--yes --sha256 HASH]
+guesthouse-vm plugins set MACHINE ID KEY VALUE
+guesthouse-vm plugins logs MACHINE ID
+guesthouse-vm plugins disable MACHINE ID
+guesthouse-vm plugins remove ID [--yes]
+```
+
+Run `enable` first without confirmation. After reviewing the permissions, repeat with `--yes --sha256 HASH` using the digest printed by Guesthouse. It covers the unpacked files, including private dependencies. Replacing any file requires a fresh review. Disabling applies to one machine. Removing a package affects every machine using this account's copy.
+
 ## Starting and stopping
 
 - `list` has a line for each machine: its name, id, kind and what it's doing.

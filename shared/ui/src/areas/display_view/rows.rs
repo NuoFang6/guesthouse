@@ -263,6 +263,7 @@ pub(crate) fn question(
     vm: &crate::areas::devices::QuestionVm,
     yes: UiAction,
     no: UiAction,
+    extra: Option<(AnyElement, Option<Div>)>,
 ) -> Div {
     let p = cx.p;
     let destructive = vm.confirm.as_ref().is_some_and(|(_, destructive)| *destructive);
@@ -282,12 +283,29 @@ pub(crate) fn question(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
                 .child(vm.title.clone()),
-        )
-        .child(div().text_size(px(12.5)).text_color(p.text).child(vm.body.clone()));
+        );
+    let body = div().text_size(px(12.5)).text_color(p.text).child(vm.body.clone());
+    let mut answers = div().flex().items_center().justify_end().gap(px(8.0));
+    if let Some((license, permissions)) = extra {
+        // Keep both the optional details and the single decision in the same review.
+        // The wheel stays inside the permission list, including at its ends.
+        let mut list = div().id("plugin-review-permissions").occlude().max_h(px(150.0)).overflow_y_scroll();
+        if let Some(links) = permissions {
+            list = list.child(links.pb(px(8.0)));
+        }
+        out = out.child(list.child(body));
+        let mut review = div().mr_auto().flex().items_center().gap(px(12.0)).child(license);
+        if vm.body.lines().count() > 5 {
+            review = review.child(card_line(cx, "Scroll to review all permissions.", false));
+        }
+        answers = answers.child(review);
+    } else {
+        out = out.child(body);
+    }
     if let Some(text) = &vm.block {
         out = out.child(block(cx, &vm.id, text));
     }
-    let mut answers = div().flex().justify_end().gap(px(8.0)).child(clickable_btn(
+    answers = answers.child(clickable_btn(
         SharedString::from(format!("{}-no", vm.id)),
         if vm.confirm.is_some() { "Cancel" } else { "Close" },
         BtnKind::Secondary,

@@ -3,7 +3,8 @@
 //! - `--probe-monitors` -> JSON monitor list line
 //! - `--app NAME PROGRAM [--start-menu]` -> launch Windows app via Wayland opening dialog
 //! - `--app-windows NAME` -> pure Wayland app-windows hub
-//! - `<machine-id>` -> main screen viewer (Wayland `OwnSurface` direct scanout or X11 `ash` Vulkan)
+//! - `<machine-id> [--fullscreen [--output NAME]]` -> main screen viewer (Wayland `OwnSurface` direct
+//!   scanout or X11 `ash` Vulkan), filling a monitor when asked, or the open one asked to
 
 use calloop::signals::{Signal, Signals};
 use guesthouse_app_core::context::Context;
@@ -11,7 +12,7 @@ use guesthouse_app_core::log::{log_panics, write_log};
 use guesthouse_app_core::machine::load as find_machine;
 use guesthouse_app_core::screen::monitors::PROBE_MONITORS;
 use guesthouse_app_core::screen::open_mark;
-use guesthouse_app_core::screen::{PROBE_HDR, bus_name};
+use guesthouse_app_core::screen::{PROBE_HDR, Showing, bus_name};
 use guesthouse_app_core::settings::read_prefs;
 use guesthouse_screen::{app_windows, bus, probe, screen_id, session, size, wayland, x11};
 use std::env;
@@ -48,15 +49,23 @@ fn main() -> ExitCode {
         };
     }
 
+    const USAGE: &str = "Usage: guesthouse-screen <machine-id> [--fullscreen [--output NAME]]";
     let Some(machine_id) = args.first().filter(|a| !a.starts_with("--")).cloned() else {
-        eprintln!("Usage: guesthouse-screen <machine-id>");
+        eprintln!("{USAGE}");
         return ExitCode::FAILURE;
     };
+    let showing = match Showing::from_arguments(&args[1..]) {
+        Ok(showing) => showing,
+        Err(why) => {
+            eprintln!("{why}\n{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
 
-    run_main_screen(&machine_id)
+    run_main_screen(&machine_id, showing)
 }
 
-fn run_main_screen(machine_id: &str) -> ExitCode {
+fn run_main_screen(machine_id: &str, showing: Showing) -> ExitCode {
     // Mask termination signals BEFORE spawning any background worker threads (D-Bus, clipboard, files)
     // so every thread inherits the mask and calloop's signalfd catches SIGTERM/SIGINT cleanly.
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]).ok();
@@ -81,10 +90,10 @@ fn run_main_screen(machine_id: &str) -> ExitCode {
 
     // Single-instance D-Bus claim: if already open, hand over activation token and exit.
     let name = bus_name(&machine.id);
-    let (activate_tx, activate_rx) = calloop::channel::channel::<Option<String>>();
+    let (activate_tx, activate_rx) = calloop::channel::channel::<bus::Activation>();
     let _bus_guard = match bus::claim(&name) {
         bus::Claim::Theirs(conn) => {
-            let _ = bus::present_there(&conn, &name);
+            let _ = bus::present_there(&conn, &name, &showing);
             return ExitCode::SUCCESS;
         }
         bus::Claim::Ours(conn) => bus::serve_activate(conn, activate_tx),
@@ -101,7 +110,7 @@ fn run_main_screen(machine_id: &str) -> ExitCode {
     let (files_tx, files_rx) = calloop::channel::channel::<session::files_worker::FileEvent>();
 
     let machine_for_close = machine.clone();
-    let sess = session::ScreenSession::new(
+    let mut sess = session::ScreenSession::new(
         context.clone(),
         machine,
         opened,
@@ -110,6 +119,7 @@ fn run_main_screen(machine_id: &str) -> ExitCode {
         clip_tx,
         files_tx,
     );
+    sess.showing = showing;
 
     let prefer_x11 = env::var("GUESTHOUSE_BACKEND").ok().as_deref() == Some("x11")
         || env::var("GDK_BACKEND").ok().as_deref() == Some("x11")

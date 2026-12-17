@@ -600,6 +600,69 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Plugin ZIP archives
+
+The [plugin archive reader](shared/plugins/src/archive.rs) uses the Rust crate [zip 9.9.0](https://crates.io/crates/zip/9.9.0) (MIT) to open and inspect a package before installation. Two more crates come with `zip`.
+
+- [typed-path 0.13.0](https://crates.io/crates/typed-path/0.13.0) parses file paths inside archives. Its licence is `MIT OR Apache-2.0`.
+- [constant_time_eq 0.6.2](https://crates.io/crates/constant_time_eq/0.6.2) provides constant-time byte comparisons for `zip`. Its licence is `CC0-1.0 OR MIT-0 OR Apache-2.0`.
+
+Each `OR` gives a choice of terms for that crate. The MIT notices for `zip` and `typed-path` are reproduced below. The [CC0-1.0 dedication](https://creativecommons.org/publicdomain/zero/1.0/legalcode) for `constant_time_eq` is in its `LICENSE-CC0` file. The source archive includes the crates and their licence files under `vendor/`.
+
+### zip
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2014 Mathijs van de Nes
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### typed-path
+
+```text
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
 ## The Linux app's window: GPUI and what it brings
 
 The Linux app, `guesthouse` (`linux/app`), the shared window it draws (`shared/ui`), and the Linux guests' Kosmodrom window (`guest/linux/kosm-panel`, which the Linux driver package's `kosm-mesa` carries as the program `guesthouse-kosm-panel`) are built on [GPUI](https://github.com/zed-industries/gpui) 0.3.0, Zed Industries' UI framework, under the Apache License 2.0, as published on crates.io. With it come 393 crates nothing else here uses, GPUI's own among them, each as published on crates.io at the version `Cargo.lock` names, and each under the licence its own package gives. `cargo deny` (`deny.toml`) holds every one of them to licences GPL-2.0-or-later can take in. A release's source (`guesthouse-VERSION-source.tar.xz`) carries all of them with their licence files, as `cargo vendor` takes them. By licence, as their packages state it:

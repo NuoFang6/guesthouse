@@ -22,6 +22,7 @@ impl Main {
                 self.more_menu_open = false;
                 self.enter(name, self.section);
             }
+            UiAction::SelectTab(guesthouse_ui::TabId::Plugins) => {}
             UiAction::SelectTab(tab) => {
                 self.more_menu_open = false;
                 self.section = section_for_tab(tab);
@@ -458,6 +459,7 @@ pub(super) fn section_for_tab(tab: guesthouse_ui::TabId) -> Section {
         guesthouse_ui::TabId::Display
         | guesthouse_ui::TabId::Devices
         | guesthouse_ui::TabId::Apps
+        | guesthouse_ui::TabId::Plugins
         | guesthouse_ui::TabId::Advanced => Section::Overview,
     }
 }

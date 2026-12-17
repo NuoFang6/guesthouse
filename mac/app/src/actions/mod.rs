@@ -64,6 +64,7 @@ pub fn act(app: &mut App, action: UiAction) {
                 network::refresh_interfaces(app);
             }
         }
+        UiAction::SelectTab(TabId::Plugins) => {}
         UiAction::SelectTab(tab) => {
             app.more_menu_open = false;
             app.tab = tab;

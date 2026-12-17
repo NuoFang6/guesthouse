@@ -7,6 +7,7 @@ use crate::frames::FrameSource;
 use crate::session::capture_state::Step;
 use crate::size;
 use crate::wayland::input::HostShortcut;
+use guesthouse_app_core::screen::Showing;
 use guesthouse_app_core::screen::app_request::AppRequest;
 use guesthouse_basics::screen_bar::Hit;
 use std::time::Instant;
@@ -329,6 +330,20 @@ impl WaylandScreen {
                 tl.unset_fullscreen();
             }
         }
+    }
+
+    /// Fills the monitor another start asked for, by its connector's name, or the one the window is on.
+    pub(super) fn show(&mut self, showing: &Showing) {
+        if showing.fullscreen {
+            let output = self.output_named(showing.output.as_deref());
+            self.set_fullscreen(true, output.as_ref());
+        }
+    }
+
+    /// The monitor with this connector's name, if the desktop has one.
+    pub(super) fn output_named(&self, name: Option<&str>) -> Option<WlOutput> {
+        let name = name?;
+        self.outputs.values().find(|output| output.connector == name).map(|output| output.wl.clone())
     }
 
     pub(super) fn raise_window(&mut self, token: Option<&str>) {

@@ -154,6 +154,8 @@ impl VmPlan {
 
     fn boot_ubuntu_arguments(&self, boot: &UbuntuBoot) -> Vec<String> {
         let ssh_port = self.ssh_port();
+        let mut forwards = vec![format!("hostfwd=tcp:127.0.0.1:{ssh_port}-:{GUEST_SSH_PORT}")];
+        forwards.extend(self.plugin_forwards());
         let mut arguments = self.qemu_files_arguments();
         arguments.extend(words(&[
             "-name",
@@ -175,7 +177,7 @@ impl VmPlan {
             "-device",
             "virtio-blk-pci,drive=system,bootindex=1",
             "-nic",
-            &self.ubuntu_nic(&format!("hostfwd=tcp:127.0.0.1:{ssh_port}-:{GUEST_SSH_PORT}")),
+            &self.ubuntu_nic(&forwards.join(",")),
             "-device",
             XHCI,
             "-device",
@@ -193,6 +195,7 @@ impl VmPlan {
         arguments.extend(self.with_gpu_arguments(boot));
         arguments.extend(self.clipboard_port_arguments());
         arguments.extend(self.qemu_sandbox_arguments());
+        arguments.extend(self.plugin_serial_arguments());
         arguments
     }
 

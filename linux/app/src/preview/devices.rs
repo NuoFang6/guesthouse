@@ -6,11 +6,15 @@ use super::{Stage, on};
 use crate::actions::devices::Asked;
 use crate::actions::devices::apps::{AppsShown, solid_png};
 use crate::actions::devices::facts::{DevicesFacts, RecipeFacts};
+use crate::actions::devices::plugins::{PluginFact, PluginFacts};
 use crate::actions::devices::usb::UsbFacts;
 use crate::app::App;
 use guesthouse_app_core::app_windows::page::{Found, Row};
+use guesthouse_app_core::plugins::{OnMachine, PluginRun, RunState, Said};
 use guesthouse_app_core::tasks::State;
 use guesthouse_app_core::usb::UsbDevice;
+use guesthouse_plugins_core::link::Level;
+use guesthouse_plugins_core::{AskAgain, Entry, Manifest, Source};
 use guesthouse_ui::areas::placement::CardId;
 
 pub const STAGES: &[Stage] = &[
@@ -146,7 +150,121 @@ pub const STAGES: &[Stage] = &[
         app.areas.devices.apps.shown =
             Some(AppsShown { machine: "w11".into(), on: false, state: State::Off, ..AppsShown::default() });
     }),
+    ("devices-plugin-zip", |app| {
+        app.tab = on(CardId::Plugins);
+        made_up(app, "w11");
+        made_up_plugins(app);
+        let question = Asked::InstallZip {
+            license: Some(include_str!("../../../../LICENSE").into()),
+            name: "Pad bridge 1.2.0".into(),
+            sentences: guesthouse_plugins_core::sentences(&pad_bridge()),
+            permissions: crate::actions::devices::plugins::permissions(&pad_bridge()),
+            sha256: "0".repeat(64),
+        };
+        app.areas.devices.question = Some(("w11".into(), question));
+    }),
+    ("devices-plugins", |app| {
+        app.tab = on(CardId::Plugins);
+        made_up(app, "w11");
+        made_up_plugins(app);
+        let question = Asked::PluginConsent {
+            id: "pad-bridge".into(),
+            name: "Pad bridge".into(),
+            sentences: guesthouse_plugins_core::sentences(&pad_bridge()),
+            permissions: crate::actions::devices::plugins::permissions(&pad_bridge()),
+            sha256: "0".repeat(64),
+        };
+        app.areas.devices.question = Some(("w11".into(), question));
+    }),
 ];
+
+fn pad_bridge() -> Manifest {
+    let text = "api = 1\nid = \"pad-bridge\"\nname = \"Pad bridge\"\nversion = \"1.2.0\"\n\
+                description = \"Game pads in Windows, as this PC sees them.\"\nrun = \"bin/pad-bridge\"\n\
+                capabilities = [\"events\", \"usb-devices\"]\n[[usb_devices]]\nmatch = \"045e:*\"\n";
+    Manifest::parse(text).expect("the made-up manifest")
+}
+
+/// What the Plugins card's job would have read: one plugin running, with a setting of each kind, one
+/// that waits to be agreed to, one on that changed since, and one on that needs a newer Guesthouse.
+fn made_up_plugins(app: &mut App) {
+    let watcher = Manifest::parse(
+        "api = 1\nid = \"watcher\"\nname = \"Watcher\"\nversion = \"2.0.0\"\nrun = \"external\"\n\
+         capabilities = [\"events\"]\n\
+         [[setting]]\nkey = \"sound\"\nlabel = \"Sound on Changes\"\nkind = \"toggle\"\ndefault = true\n\
+         [[setting]]\nkey = \"look\"\nlabel = \"Look\"\nkind = \"choice\"\nchoices = [\"Plain\", \"Bold\"]\n\
+         default = \"Plain\"\nscope = \"app\"\n\
+         [[setting]]\nkey = \"every\"\nlabel = \"Seconds Between Looks\"\nkind = \"number\"\nmin = 1\ndefault = 5\n\
+         [[setting]]\nkey = \"greeting\"\nlabel = \"Greeting\"\nkind = \"text\"\ndefault = \"Hello\"\n",
+    )
+    .expect("the made-up manifest");
+    let plain = Manifest { settings: Vec::new(), ..watcher.clone() };
+    let values = |manifest: &Manifest| {
+        manifest.settings.iter().map(|setting| (setting.key.clone(), setting.default.clone())).collect()
+    };
+    let entry = |manifest: Manifest| Entry {
+        source: Source::Yours,
+        folder: format!("/example/plugins/{}", manifest.id).into(),
+        manifest,
+    };
+    let mut running = PluginRun::new(RunState::Waiting);
+    running.connected = true;
+    running.said = Some(Said { level: Level::Ok, text: "Watching the screen".into() });
+    let plugins = vec![
+        PluginFact {
+            license: Some(include_str!("../../../../LICENSE").into()),
+            on: OnMachine {
+                entry: entry(pad_bridge()),
+                enabled: false,
+                waits: Some(AskAgain::NotAdded),
+                unfit: None,
+                folder_sha256: Some("0".repeat(64)),
+                settings: values(&pad_bridge()),
+            },
+            run: None,
+        },
+        PluginFact {
+            license: None,
+            on: OnMachine {
+                entry: entry(watcher.clone()),
+                enabled: true,
+                waits: None,
+                unfit: None,
+                folder_sha256: Some("1".repeat(64)),
+                settings: values(&watcher),
+            },
+            run: Some(running),
+        },
+        // On, and changed since the yes: Turn On asks again, and Turn Off stays.
+        PluginFact {
+            license: None,
+            on: OnMachine {
+                entry: entry(Manifest { id: "changed".into(), name: "Changed".into(), ..plain.clone() }),
+                enabled: true,
+                waits: Some(AskAgain::Changed),
+                unfit: None,
+                folder_sha256: Some("2".repeat(64)),
+                settings: Default::default(),
+            },
+            run: None,
+        },
+        // On, and made for a newer Guesthouse: only Turn Off.
+        PluginFact {
+            license: None,
+            on: OnMachine {
+                entry: entry(Manifest { id: "newer".into(), name: "Newer".into(), ..plain }),
+                enabled: true,
+                waits: None,
+                unfit: Some("Newer needs Guesthouse 9.0 or newer, and this is 0.20.1.".into()),
+                folder_sha256: Some("3".repeat(64)),
+                settings: Default::default(),
+            },
+            run: None,
+        },
+    ];
+    app.areas.devices.plugins.facts =
+        Some(PluginFacts { machine: "w11".into(), plugins, problems: Vec::new() });
+}
 
 /// What the facts job would have read for a machine made from a recipe, lean, with folders left out
 /// of Defender's scanning.

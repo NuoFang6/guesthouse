@@ -889,6 +889,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2254,6 +2263,7 @@ dependencies = [
  "guesthouse-app-core",
  "guesthouse-basics",
  "guesthouse-mcp-core",
+ "guesthouse-plugins-core",
  "guesthouse-remote-view-core",
  "guesthouse-ui",
  "jiff 1.1.0",
@@ -2264,6 +2274,7 @@ dependencies = [
  "serde_json",
  "uuid",
  "zbus 5.19.0",
+ "zip",
 ]
 
 [[package]]
@@ -2289,6 +2300,7 @@ dependencies = [
  "guesthouse-jail",
  "guesthouse-mcp-core",
  "guesthouse-nbd-server",
+ "guesthouse-plugins-core",
  "guesthouse-recipes-core",
  "guesthouse-relay",
  "guesthouse-remote-view-core",
@@ -2743,6 +2755,20 @@ dependencies = [
 [[package]]
 name = "guesthouse-p9"
 version = "0.21.0"
+
+[[package]]
+name = "guesthouse-plugins-core"
+version = "0.21.0"
+dependencies = [
+ "flate2",
+ "guesthouse-basics",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
+ "zip",
+]
 
 [[package]]
 name = "guesthouse-presenter"
@@ -6223,6 +6249,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "typed-path"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7807,6 +7839,25 @@ dependencies = [
  "quote",
  "syn 3.0.9",
  "zbus_utils",
+]
+
+[[package]]
+name = "zip"
+version = "9.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
+dependencies = [
+ "constant_time_eq",
+ "crc32fast",
+ "flate2",
+ "getrandom 0.4.3",
+ "indexmap",
+ "libc",
+ "memchr",
+ "nix",
+ "typed-path",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

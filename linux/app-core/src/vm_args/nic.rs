@@ -215,6 +215,7 @@ impl VmPlan {
         if self.app_windows_forward {
             words.push(picked_port_forward(GUEST_APP_WINDOWS_PORT));
         }
+        words.extend(self.plugin_forwards());
         words.join(",")
     }
 

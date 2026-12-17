@@ -36,6 +36,8 @@ pub fn set_field(app: &mut App, field: DevicesField, value: String) {
             app.areas.devices.rename_error = None;
             app.areas.devices.rename = Some((id, value));
         }
+        // The Linux app's plugin settings; this app shows no Plugins card.
+        DevicesField::PluginSetting(_) => {}
     }
 }
 

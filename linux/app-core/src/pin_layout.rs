@@ -59,21 +59,43 @@ pub fn layout(
     taken: &BTreeSet<u32>,
     pairs_allowed: bool,
 ) -> Option<Layout> {
+    // Whole cores where there are enough, and pairs only past that.
+    let pairs = vcpus as usize > free_cores(root, set, taken).len();
+    if pairs && !pairs_allowed {
+        return None;
+    }
+    layout_in_shape(root, set, vcpus, taken, pairs)
+}
+
+/// The cores of `set` none of whose threads is taken: a core any thread of which is taken is not
+/// shared with the machine that has it.
+fn free_cores(root: &Path, set: &[u32], taken: &BTreeSet<u32>) -> Vec<Vec<u32>> {
+    cores_of(root, set).into_iter().filter(|core| core.iter().all(|cpu| !taken.contains(cpu))).collect()
+}
+
+/// The same, in the shape given: a whole core for each vCPU, or both threads of a core for each two
+/// with `pairs`. A running machine's guest was told its shape when it started, and keeps it when its
+/// vCPUs move ([`crate::vcpu_move`]). `None` where that shape doesn't fit on `set`.
+pub fn layout_in_shape(
+    root: &Path,
+    set: &[u32],
+    vcpus: u32,
+    taken: &BTreeSet<u32>,
+    pairs: bool,
+) -> Option<Layout> {
     let wanted = vcpus as usize;
-    // A core any thread of which is taken is not shared with the machine that has it.
-    let free: Vec<Vec<u32>> =
-        cores_of(root, set).into_iter().filter(|core| core.iter().all(|cpu| !taken.contains(cpu))).collect();
+    let free = free_cores(root, set, taken);
     if wanted == 0 {
         return None;
     }
-    let (guest, pairs): (Vec<u32>, bool) = if wanted <= free.len() {
-        (free.iter().take(wanted).map(|core| core[0]).collect(), false)
-    } else if pairs_allowed
+    let guest: Vec<u32> = if !pairs && wanted <= free.len() {
+        free.iter().take(wanted).map(|core| core[0]).collect()
+    } else if pairs
         && wanted.is_multiple_of(2)
         && wanted / 2 <= free.len()
         && free.iter().take(wanted / 2).all(|core| core.len() == 2)
     {
-        (free.iter().take(wanted / 2).flatten().copied().collect(), true)
+        free.iter().take(wanted / 2).flatten().copied().collect()
     } else {
         return None;
     };
@@ -174,6 +196,19 @@ mod tests {
         assert_eq!(layout(&root, &HALF, 6, &BTreeSet::new(), false), None, "a guest that can't be told");
         assert_eq!(layout(&root, &HALF, 10, &BTreeSet::new(), true), None, "more than the set runs");
         assert_eq!(layout(&root, &HALF, 0, &BTreeSet::new(), true), None);
+    }
+
+    #[test]
+    fn a_shape_given_is_kept_or_nothing_fits() {
+        let scratch = Scratch::new();
+        let root = amd(&scratch);
+        let none = BTreeSet::new();
+        let pairs = layout_in_shape(&root, &HALF, 2, &none, true).unwrap();
+        assert_eq!(pairs, Layout { vcpus: vec![0, 8], pairs: true, rest: vec![1, 9, 2, 10, 3, 11] });
+        let whole = layout_in_shape(&root, &HALF, 2, &none, false).unwrap();
+        assert_eq!(whole, Layout { vcpus: vec![0, 1], pairs: false, rest: vec![2, 10, 3, 11] });
+        assert_eq!(layout_in_shape(&root, &HALF, 6, &none, false), None, "six cores on four");
+        assert_eq!(layout_in_shape(&root, &HALF, 3, &none, true), None, "an odd number has no pairs");
     }
 
     #[test]

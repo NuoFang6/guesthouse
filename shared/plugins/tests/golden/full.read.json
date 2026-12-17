@@ -1,0 +1,74 @@
+{
+  "api": 1,
+  "id": "pad-bridge",
+  "name": "Pad bridge",
+  "description": "Gives the guest this PC's game pads, as the pads they are.",
+  "version": "1.2.0",
+  "needs_guesthouse": "0.21.0",
+  "run": "bin/pad-bridge",
+  "capabilities": [
+    "events",
+    "guest-port",
+    "usb-devices",
+    "move-vcpus",
+    "show-screen"
+  ],
+  "guest_port": [
+    {
+      "name": "control",
+      "kind": "serial"
+    },
+    {
+      "name": "bulk",
+      "kind": "tcp",
+      "guest": 43241
+    }
+  ],
+  "usb_devices": [
+    {
+      "match": "045e:*",
+      "label": "Xbox pads"
+    },
+    {
+      "match": "28de:1142"
+    }
+  ],
+  "setting": [
+    {
+      "key": "pads",
+      "label": "Pads",
+      "kind": "choice",
+      "choices": [
+        "auto",
+        "always",
+        "off"
+      ],
+      "default": "auto",
+      "scope": "machine"
+    },
+    {
+      "key": "rumble",
+      "label": "Rumble",
+      "kind": "toggle",
+      "default": true,
+      "scope": "app"
+    },
+    {
+      "key": "poll_hz",
+      "label": "Polls a second",
+      "kind": "number",
+      "min": 60,
+      "max": 1000,
+      "default": 250,
+      "scope": "machine"
+    },
+    {
+      "key": "greeting",
+      "label": "Greeting",
+      "kind": "text",
+      "longest": 40,
+      "default": "hello",
+      "scope": "machine"
+    }
+  ]
+}

@@ -82,6 +82,8 @@ pub struct Status {
     pub error: String,
     /// A task for this machine is running.
     pub busy: bool,
+    /// The running task's action, such as `start`, while there is one.
+    pub action: String,
     /// The running task gives the guest's screen the size in the machine's settings, as a start does.
     pub sets_screen: bool,
     /// Which VM it is, if it's running or has a task.
@@ -294,7 +296,18 @@ fn what_is_running(context: &Context, machine: &Machine, before: Option<(u8, See
     };
     let (step, error) = (task.step.clone(), task.error.clone());
     let sets_screen = SCREEN_TASKS.contains(&task.action.as_str());
-    Status { state, step, error, busy: true, sets_screen, slot: Some(number), qemu, ..Status::default() }
+    let action = task.action.clone();
+    Status {
+        state,
+        step,
+        error,
+        busy: true,
+        action,
+        sets_screen,
+        slot: Some(number),
+        qemu,
+        ..Status::default()
+    }
 }
 
 /// Starts a task that will outlive the app, and returns at once. It runs in the machine's slot, or

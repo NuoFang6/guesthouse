@@ -1,0 +1,7 @@
+Its program, bin/pad-bridge, runs on this PC as you, and can do anything you can.
+What you allow here is what Guesthouse hands it. It doesn't limit what its program can do on this PC.
+It sees when the machine starts, restarts and stops.
+It can talk to its own program in the guest, over control (a serial port) and bulk (TCP port 43241 in the guest).
+It gives the machine USB devices from its list, and takes them back: 045e:* (Xbox pads) and 28de:1142.
+It moves the machine's virtual CPUs between this PC's cores.
+It opens the machine's screen, and can make it fill a monitor.

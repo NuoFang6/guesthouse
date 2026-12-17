@@ -39,6 +39,8 @@
 //!   here.
 //! - `remote-view.json`: viewing from other devices opens a port on this PC's network, which another
 //!   machine here may have. It is turned on here, and given a port then.
+//! - `plugins.json`: the plugins the machine agreed to, which are programs of this PC's own shelf, each
+//!   agreed to by its folder's SHA-256 here. Each is added here.
 //! - `scan-exclusions.json` and `scan-exclusions-look`: which folders Defender leaves out is set in
 //!   the guest, whatever a file says. A Windows import is marked for its first start here to ask the
 //!   guest, and its settings and `show` say what the guest answered.

@@ -15,9 +15,9 @@ use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 /// So that no test depends on how much this PC has free. One about the limit sets its own.
@@ -156,12 +156,18 @@ pub struct ActingQemu {
     monitor: PathBuf,
     stop: Arc<AtomicBool>,
     agent_port: Arc<AtomicBool>,
+    chardevs: Arc<Mutex<Vec<String>>>,
 }
 
 impl ActingQemu {
     /// From now on its monitor says the guest has the agent's port open, or that it hasn't.
     pub fn agent_port_open(&self, open: bool) {
         self.agent_port.store(open, Ordering::SeqCst);
+    }
+
+    /// From now on its monitor's list of character devices has this one too.
+    pub fn add_chardev(&self, label: &str) {
+        self.chardevs.lock().unwrap().push(label.to_owned());
     }
 }
 
@@ -188,7 +194,7 @@ fn usernet_table(tcp: &[(u16, u16)], udp: &[(u16, u16)]) -> String {
 /// The longest line the stand-in monitor reads.
 const MOST_MONITOR_LINE: usize = 1 << 16;
 
-fn serve_monitor(stream: UnixStream, table: &str, agent_port: &AtomicBool) {
+fn serve_monitor(stream: UnixStream, table: &str, agent_port: &AtomicBool, chardevs: &Mutex<Vec<String>>) {
     let Ok(mut writer) = stream.try_clone() else { return };
     let _ = writer.write_all(b"{\"QMP\": {\"version\": {}, \"capabilities\": []}}\n");
     let mut reader = BufReader::new(stream);
@@ -200,10 +206,15 @@ fn serve_monitor(stream: UnixStream, table: &str, agent_port: &AtomicBool) {
             serde_json::json!({"return": table})
         } else if request["execute"] == "query-chardev" {
             let open = agent_port.load(Ordering::SeqCst);
-            serde_json::json!({"return": [
-                {"label": "monitor0", "filename": "unix:", "frontend-open": true},
-                {"label": crate::vm_args::AGENT_CHARDEV, "filename": "unix:", "frontend-open": open},
-            ]})
+            let mut devices = vec![
+                serde_json::json!({"label": "monitor0", "filename": "unix:", "frontend-open": true}),
+                serde_json::json!({"label": crate::vm_args::AGENT_CHARDEV, "filename": "unix:", "frontend-open": open}),
+            ];
+            for label in chardevs.lock().unwrap().iter() {
+                devices
+                    .push(serde_json::json!({"label": label, "filename": "unix:", "frontend-open": false}));
+            }
+            serde_json::json!({"return": devices})
         } else {
             serde_json::json!({"return": {}})
         };
@@ -243,17 +254,19 @@ pub fn act_as_qemu_with_udp(
     let listener = UnixListener::bind(&monitor).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let agent_port = Arc::new(AtomicBool::new(false));
+    let chardevs = Arc::new(Mutex::new(Vec::new()));
     let (stopping, table, port) = (stop.clone(), usernet_table(forwards, udp), agent_port.clone());
+    let devices = chardevs.clone();
     thread::spawn(move || {
         for stream in listener.incoming().map_while(Result::ok) {
             if stopping.load(Ordering::SeqCst) {
                 return;
             }
-            let (table, port) = (table.clone(), port.clone());
-            thread::spawn(move || serve_monitor(stream, &table, &port));
+            let (table, port, devices) = (table.clone(), port.clone(), devices.clone());
+            thread::spawn(move || serve_monitor(stream, &table, &port, &devices));
         }
     });
-    ActingQemu { monitor, stop, agent_port }
+    ActingQemu { monitor, stop, agent_port, chardevs }
 }
 
 /// A machine of its own with this test process as its QEMU, which forwards one port of the guest from

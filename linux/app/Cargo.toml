@@ -33,6 +33,8 @@ gpui_platform = { version = "0.3.0", default-features = false, features = ["font
 guesthouse-mcp-core.workspace = true
 # Remote View's state and its words, the same on every host.
 guesthouse-remote-view-core.workspace = true
+# What a plugin asks for, in the words the Plugins card asks the user with, the same on every host.
+guesthouse-plugins-core.workspace = true
 # Lines from the single-instance socket are read capped (clippy.toml).
 guesthouse-basics.workspace = true
 # The icon in the desktop's tray, over D-Bus, as the GTK app has it.
@@ -49,6 +51,9 @@ serde = "1"
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 # The monitor a window is on: GPUI names a Wayland output only by a v5 UUID of its connector's name.
 uuid = { version = "1", features = ["v5"] }
+
+[dev-dependencies]
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 
 [lints]
 workspace = true

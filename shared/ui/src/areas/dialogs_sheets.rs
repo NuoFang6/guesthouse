@@ -2,7 +2,7 @@
 //! `log_dialog.rs`, `window/actions.rs`).
 
 use super::super::PageCx;
-use super::super::dialogs::{AboutVm, DialogsAction, Link, LogVm, ShortcutsVm};
+use super::super::dialogs::{AboutVm, DialogsAction, Link, LogVm, PluginDetailsVm, ShortcutsVm};
 use super::{group_title, sheet};
 use crate::components::{BtnKind, DivWhenExt, clickable_btn, copy_line};
 use crate::model::UiAction;
@@ -132,6 +132,36 @@ pub(super) fn about(about: &AboutVm, cx: &PageCx) -> Stateful<Div> {
         .child(centred(LICENCE).text_size(px(11.5)).text_color(p.muted))
         .child(centred(MARKS).text_size(px(11.5)).text_color(p.muted));
     sheet("dlg-about", "", 500.0, cx).child(column)
+}
+
+/// Only the text scrolls. The plugin name, copy action and close button stay in view.
+pub(super) fn plugin_details(details: &PluginDetailsVm, cx: &PageCx) -> Stateful<Div> {
+    let p = cx.p;
+    let text = Arc::clone(&details.text);
+    let emit = cx.emitter();
+    let header = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .child(div().flex_1().min_w_0().text_size(px(13.0)).text_color(p.subtext).child(details.name.clone()))
+        .child(clickable_btn("plugin-details-copy", "Copy", BtnKind::Secondary, true, p, move |_, w, cx| {
+            emit(UiAction::CopyText(text.to_string()), w, cx);
+        }));
+    let body = div()
+        .id("plugin-details-text")
+        .w_full()
+        .max_h(px(316.0))
+        .overflow_y_scroll()
+        .rounded(px(8.0))
+        .bg(p.surface0)
+        .p(px(14.0))
+        .font_family(crate::theme::monospace_family())
+        .text_size(px(12.0))
+        .line_height(px(18.0))
+        .text_color(p.text)
+        .child(gpui::SharedString::from(&details.text));
+    sheet("plugin-details", details.title, 660.0, cx).child(header).child(body)
 }
 
 pub(super) fn log(log: &LogVm, cx: &PageCx) -> Stateful<Div> {

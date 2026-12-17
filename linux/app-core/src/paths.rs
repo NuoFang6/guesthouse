@@ -52,6 +52,17 @@ const RECIPES_FOLDER: &str = "recipes";
 const RECIPES_MARK: &str = "README.md";
 /// The user's own recipes, in the app's config folder.
 const YOUR_RECIPES_FOLDER: &str = "recipes";
+/// The plugins that come with the app, and the file that tells the repo's folder of them from another.
+const PLUGINS_FOLDER: &str = "plugins";
+const PLUGINS_MARK: &str = "README.md";
+/// The user's own plugins, a folder for each, in the app's config folder.
+const YOUR_PLUGINS_FOLDER: &str = "plugins";
+/// The logs of plugins' programs, a folder for each machine, in the state folder: a machine's folder
+/// is exported and copied, and a slot's notes go with the slot.
+const PLUGIN_LOGS_FOLDER: &str = "plugin-logs";
+/// The folders plugins' programs keep their own files in, one for each plugin, in the state folder, as
+/// a plugin's own folder is what the user agreed to and must not change.
+const PLUGIN_DATA_FOLDER: &str = "plugin-data";
 const SHARED_MEMORY: &str = "/dev/shm";
 /// Where the system makes each user's runtime folder, named by user id.
 const USER_RUN_FOLDERS: &str = "/run/user";
@@ -124,6 +135,8 @@ pub struct Paths {
     linux: PathBuf,
     /// The recipes that come with the app. See [`shipped_folder`].
     recipes: PathBuf,
+    /// The plugins that come with the app. See [`shipped_folder`].
+    plugins: PathBuf,
     pub home: PathBuf,
     /// `$XDG_DATA_HOME`, where the desktop's launcher entries and icons go. It is not the app's own folder.
     pub data_home: PathBuf,
@@ -179,6 +192,7 @@ impl Paths {
             guest: shipped_folder(&program, running_from, PROGRAM_MARK, REPO_GUEST_FOLDER, REPO_GUEST_MARK),
             linux: shipped_folder(&program, running_from, SOURCES_FOLDER, REPO_SOURCES_FOLDER, SOURCES_MARK),
             recipes: shipped_folder(&program, running_from, RECIPES_FOLDER, RECIPES_FOLDER, RECIPES_MARK),
+            plugins: shipped_folder(&program, running_from, PLUGINS_FOLDER, PLUGINS_FOLDER, PLUGINS_MARK),
             home: variables.home(),
             data_home,
             qemu: variables.folder(QEMU_VARIABLE).unwrap_or_else(|| qemu_program(variables, &program)),
@@ -285,6 +299,31 @@ impl Paths {
     /// The user's own recipes, a file for each. The folder is theirs to make.
     pub fn your_recipes(&self) -> PathBuf {
         self.config.join(YOUR_RECIPES_FOLDER)
+    }
+
+    /// The plugins that come with the app, which may not be there.
+    pub fn shipped_plugins(&self) -> PathBuf {
+        self.plugins.clone()
+    }
+
+    /// The user's own plugins, a folder for each. The folder is made when the first is added.
+    pub fn your_plugins(&self) -> PathBuf {
+        self.config.join(YOUR_PLUGINS_FOLDER)
+    }
+
+    /// Where a machine's plugins' programs write, by the machine's id.
+    pub fn plugin_logs(&self, machine: &str) -> PathBuf {
+        self.state.join(PLUGIN_LOGS_FOLDER).join(machine)
+    }
+
+    /// Where a plugin's program keeps its own files, by the plugin's id.
+    pub fn plugin_data(&self, plugin: &str) -> PathBuf {
+        self.state.join(PLUGIN_DATA_FOLDER).join(plugin)
+    }
+
+    /// The values of plugins' settings that are the app's, not a machine's.
+    pub fn plugin_settings(&self) -> PathBuf {
+        self.config.join(guesthouse_plugins_core::APP_FILE)
     }
 
     /// The sources of a Linux guest.

@@ -21,7 +21,10 @@ use crate::shell::prefs::{AppSurface, AppThemeMode};
 
 pub fn tabs(app: &App) -> Vec<TabId> {
     let windows = app.current().is_some_and(|e| e.machine.kind == guesthouse_core::launch::WINDOWS);
-    guesthouse_ui::areas::placement::tabs().into_iter().filter(|t| windows || *t != TabId::Apps).collect()
+    guesthouse_ui::areas::placement::tabs()
+        .into_iter()
+        .filter(|t| *t != TabId::Plugins && (windows || *t != TabId::Apps))
+        .collect()
 }
 
 pub fn keep_to_offered_tabs(app: &mut App) {

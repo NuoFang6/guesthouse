@@ -1,0 +1,297 @@
+# Writing a plugin
+
+Guesthouse runs plugins on a Linux host for machines it starts itself. Each program runs as the current user, with the permissions of that account. The capabilities below govern the operations Guesthouse performs for the plugin. The Plugins tab is available when the host implements it.
+
+## Review and enable
+
+Put `plugin.toml` and any program it names at the root of a ZIP or together in one enclosing folder. Use Deflate or Store. The limit is 4096 files and 512 MiB of uncompressed content. In a machine’s **Plugins** tab, **Choose ZIP** opens a private snapshot and displays its identity and permissions. **Install and Turn On** installs the reviewed contents and grants consent on that machine. Cancelling discards the snapshot. A changed package requires fresh consent.
+
+You can choose a symbolic link to a regular ZIP. Entries inside the ZIP and files in plugin folders must be ordinary files or directories. The reader rejects links inside packages.
+
+Select a permission to inspect its scope, including any declared guest ports or USB devices. This leaves the review open. One confirmation grants the listed permissions together for the selected machine.
+
+Include a plain text `LICENSE`, `LICENSE.txt` or `COPYING` in the plugin folder. You can also include `NOTICE` or `NOTICE.txt`. **License** opens these files in a separate dialog during review and after installation. Files over 64 KiB each are identified by name for reading in the package. Closing the dialog leaves the decision to install pending.
+
+The [Linux CLI](headless.md#plugins) accepts a ZIP or a folder with `guesthouse-vm plugins install ZIP_OR_FOLDER`. Run `guesthouse-vm plugins enable MACHINE ID` to review its permissions. Repeat with `--yes --sha256 SHA256` using the digest it printed. Use `plugins list MACHINE`, `plugins disable MACHINE ID`, `plugins logs MACHINE ID` or `plugins remove ID` to inspect and manage it.
+
+## The manifest
+
+```toml
+api = 1
+id = "pad-bridge"
+name = "Pad Bridge"
+description = "Gives the machine the pads plugged into this PC."
+version = "1.2.0"
+needs_guesthouse = "0.21.0"
+run = "bin/pad-bridge"
+capabilities = ["events", "guest-port", "usb-devices"]
+
+[[guest_port]]
+name = "control"
+kind = "serial"
+
+[[guest_port]]
+name = "bulk"
+kind = "tcp"
+guest = 43241
+
+[[usb_devices]]
+match = "045e:028e"
+label = "Xbox 360 pad"
+
+[[setting]]
+key = "pads"
+label = "Pads"
+kind = "choice"
+choices = ["auto", "always", "off"]
+default = "auto"
+
+```
+
+A key Guesthouse doesn't know is refused with its name and line, and so is anything else that doesn't
+fit what follows. Every text in a manifest is plain text, with no character that draws nothing, as it
+is shown to you before you say yes.
+
+- `api` is the version of the plugin API the plugin is made for, 1 today. A manifest for another is
+  refused with both numbers, and read no further.
+- `id` is 2 to 40 lowercase letters, digits and hyphens, starting with a letter. It names the plugin's
+  folder, its endpoint and its serial ports, so keep it from one
+  version to the next.
+- `name` is at most 40 characters and `description` at most 160, each one line.
+- `version` is the plugin's own, three numbers such as `1.2.0`. `needs_guesthouse` is the oldest
+  Guesthouse it works with, when that is newer than the first to speak its API. An older Guesthouse
+  lists it, and says why it won't turn it on.
+- `targets = ["windows", "macos"]` limits the plugin to those guests. Use one or more distinct
+  `machine.os` values from `windows`, `ubuntu`, `macos`, `android` and `plain`. Omit the field for any guest.
+  This describes the guest OS independently of the host. The ZIP picker checks the selected machine
+  before review and again before installation. An incompatible plugin stays visible in grey with a
+  reason. You can still turn it off or remove it. Folder and CLI installation add to the shared shelf.
+  Enabling and running the plugin check the guest on each machine.
+- `run` is the program Guesthouse starts on this PC, a path in the folder in forward slashes, at most
+  200 characters of letters, digits and `. _ -`. `external` means a program you start yourself, as
+  [below](#a-program-you-start-yourself). Every requested capability requires a program.
+- `capabilities` lists what it asks for, each a word from [the list](#capabilities), once.
+- `[[guest_port]]`, needed with `guest-port` and only with it: at most 8 ports, each a `name` of up to
+  20 lowercase letters, digits and hyphens, and a `kind`, `serial` or `tcp`. A TCP port says which port
+  the guest listens on as `guest`, never one of Guesthouse's own (7791 and 8765 to 8769), and never
+  twice.
+- `[[usb_devices]]`, needed with `usb-devices` and only with it: at most 32, each a `match` of a vendor
+  id and a product id in lowercase hex, `045e:028e`, or a vendor id and `*`, `045e:*`, with an optional
+  `label` of up to 40 characters.
+- `[[setting]]`: at most 24 rows. Each has a `key` of up to 32 lowercase letters, digits and
+  underscores, starting with a letter, a `label` of up to 40 characters, a `kind`, a `default` that
+  fits it, and a `scope`, `machine` (each machine has its own value, the default) or `app` (one value
+  for every machine). A `toggle` is `true` or `false`. A `choice` has 2 to 16 `choices`, and its value
+  is one of them. A `number` is a whole number, with an optional `min` and `max`. A `text` is one line,
+  of at most `longest` characters, 200 unless it says, and at most 1000. The Plugins tab draws the
+  rows under a plugin that is on for the machine: a switch, chips, or a field with Set, which checks
+  what is typed against the row. `guesthouse-vm plugins set MACHINE PLUGIN KEY VALUE` sets one too, a
+  toggle as `on` or `off`. Guesthouse keeps a machine's values in its `plugins.json`, and the app's in
+  `~/.config/guesthouse/plugin-settings.json`, and a value is the row's default until one is set. A
+  plugin of a running machine gets every value again in a `settings` message as soon as one changes.
+
+## Capabilities
+
+Each is something Guesthouse does for the plugin, with its own checks. None hands out what Guesthouse
+keeps to itself: the guest's agent or its token, the helpers' keys, QEMU's monitor, a machine's files or
+the daemon's environment. The second column is what you read before you say yes, after the plugin's
+name.
+
+| Capability | What you read | What Guesthouse does |
+|---|---|---|
+| `events` | sees when the machine starts, restarts and stops | sends the events it subscribes to |
+| `guest-port` | can talk to its own program in the guest | makes its ports at each start and hands them over |
+| `move-vcpus` | moves the machine's virtual CPUs between this PC's cores | changes CPU placement for the current run |
+| `usb-devices` | gives the machine USB devices from its list, and takes them back | lists, attaches and detaches the devices its list matches |
+| `show-screen` | opens the machine's screen, and can make it fill a monitor | starts the screen, or brings it forward, filling a monitor if asked |
+
+Before them, you read that the plugin's program runs as you and can do anything you can, and that what
+you allow is what Guesthouse hands it, not a limit on what the program can do on this PC. The consent lists the ports and USB devices the plugin declares.
+
+The list only grows. A word this Guesthouse doesn't know is refused with that word, never dropped, so a
+plugin made for a newer Guesthouse says so instead of running with less.
+
+## The program and its lifecycle
+
+`guesthouse-plugin-host` runs a machine's plugins, a program of its own for each running machine that
+has one, as `guesthouse-remote-view` is for remote view. It starts once the machine's start is done
+and the desktop is up, so the start's own restarts of QEMU don't make plugins come and go, it outlives
+the app, and it ends once the machine is off. A plugin turned on while the machine runs starts then;
+one turned off or removed ends then, as does one whose folder is installed again, which waits for you
+to say yes to the new one.
+
+It starts the plugin's program in the plugin's folder, in a process group of its own, with no input,
+and with these in its environment:
+
+- `GUESTHOUSE_PLUGIN_SOCKET`, the plugin's socket;
+- `GUESTHOUSE_PLUGIN`, the plugin's id;
+- `GUESTHOUSE_MACHINE`, the machine's id;
+- `GUESTHOUSE_PLUGIN_STATE`, a folder for the program's own files, such as its settings, a cache or
+  what it learns, `~/.local/state/guesthouse/plugin-data/ID`, which only your user may open. It is the
+  plugin's on every machine, so a program that keeps something for one machine keeps it under the
+  machine's id, and it stays when the plugin is removed.
+
+Treat the plugin's own folder as read-only. It is what you said yes to, by its SHA-256, so a program
+that writes there, a file next to itself or Python's `__pycache__` the first time it imports a module
+of its own, changes it, and the plugin stops and waits for you to say yes again. Python can be told
+not to write there with `PYTHONDONTWRITEBYTECODE=1`, or `sys.dont_write_bytecode = True` before the
+first import.
+
+What the program prints, on both outputs, is the plugin's log,
+`~/.local/state/guesthouse/plugin-logs/MACHINE/ID.log`, held to 1 MiB by keeping its start and its
+newest lines. Each start of the machine begins a new one and keeps the last beside it as `ID.log.old`.
+The Plugins tab's Log button and `guesthouse-vm plugins logs` show it.
+
+When the machine stops, Guesthouse tells a plugin that subscribed to `stopped`, and closes its link;
+when the plugin is turned off, it closes the link. The program then has a second to end by itself,
+which is what it should do once its link closes, then its process group is asked to end, and two
+seconds later what is left of it is killed.
+
+A program that ends with status 0 has ended, and is left so until the machine's next start. One that
+fails, or is killed, starts again after 1 second, then 5, then 30 at every stop after, and one that has
+stopped three times in two minutes stays off until the machine's next start, with the reason in its
+row. A run of two minutes starts the waits again from the shortest. A program is started again only
+while its folder still has the SHA-256 you said yes to; one whose files changed stays off and waits
+for you.
+
+## A program you start yourself
+
+With `run = "external"` Guesthouse starts nothing. While the machine runs, the plugin host serves the
+plugin's socket and waits, and a program you run connects to it and says which plugin it is.
+`guesthouse-vm plugins list MACHINE --json` gives the socket's path as `socket`; for the machine in slot
+0 it is `$XDG_RUNTIME_DIR/guesthouse/run-notes/plugins/ID.sock`, and `run-1-notes` to `run-3-notes` for
+slots 1 to 3. The socket is there only while the machine runs, and is made again at each start, so a
+program that outlives a machine connects again when it starts.
+
+Turning off or removing an `external` plugin stops new requests. Its program can keep using a
+serial port descriptor it already received until it closes the connection or the VM stops.
+
+## The link
+
+Link v1 exchanges one JSON object per message, up to 64 KiB, with `t` naming its type. Both peers send `v = 1` in their hello. The field `fds` counts resources delivered with that answer. The plugin sends no resources. The shared codec accepts complete messages and requires no OS socket type. Its golden fixtures in `shared/plugins/tests/golden` apply to every transport.
+
+On Linux, `GUESTHOUSE_PLUGIN_SOCKET` names a private Unix `SOCK_SEQPACKET` endpoint. Each packet is one message and `SCM_RIGHTS` carries the resources in that packet. A future Windows named-pipe or macOS Unix-socket adapter must preserve message boundaries, the 64 KiB limit, peer identity and the association between resources and their answer. A host that cannot supply the requested resource returns the usual refusal for that request ID. Plugins using the Linux socket API directly need a native adapter to run on another host.
+
+Only your user may connect, as the kernel says of the peer. For a plugin whose program Guesthouse
+started, only a process in that program's process group may connect, so no other program takes a
+plugin's place while its own starts again: a helper the program starts in a new process group or
+session can't connect. A connection says who it is within five seconds or is closed, and a plugin has
+one link at a time.
+
+The plugin speaks first:
+
+```json
+{"t":"hello","v":1,"plugin":"pad-bridge"}
+```
+
+`plugin` must be the id the socket is for. Guesthouse answers with its own hello, and sends nothing,
+not even that, before:
+
+```json
+{"granted":["events","guest-port"],"machine":{"id":"games","name":"Games","os":"windows"},"plugin":"pad-bridge","settings":{"pads":"auto"},"t":"hello","v":1}
+```
+
+- `machine.os` is `windows`, `ubuntu`, `macos`, `android` or `plain`.
+- `granted` is what you said yes to on this machine, by its words.
+- `settings` has every row's value, by key: a value that no longer fits its row, as one an older
+  version of the plugin kept, is passed over for the row's default.
+
+A request carries an `id`, a whole number the plugin picks, and its answer the same `id`, with `ok`.
+When `ok` is false, `error` says why in words a person can read; a refusal never ends the link, and the
+plugin may ask again. A request for a capability you didn't grant is refused, as is one the plugin's
+manifest doesn't allow, such as a port it doesn't declare or a device off its list.
+
+What a plugin sends:
+
+| `t` | Fields | What it is |
+|---|---|---|
+| `hello` | `v`, `plugin` | first, and once |
+| `status` | `level` (`ok`, `warn` or `error`), `text` | a line for the plugin's row, cut to 200 characters and shown as plain text |
+| `subscribe` | `id`, `kinds` | the events to send from now on, by name. Those that hold now come at once. |
+| `guest-port` | `id`, `name` | one of its guest ports |
+| `move-vcpus` | `id`, `to` | `vcache`, `other`, `all` or this PC's CPUs, such as `0-7,16-23` |
+| `usb-list` | `id` | the devices plugged in that its list matches |
+| `usb-attach`, `usb-detach` | `id`, `device` | a device by the id `usb-list` gives, such as `usb-2-9` |
+| `show-screen` | `id`, `fullscreen`, and `output` with `fullscreen` | opens the machine's screen, or brings it forward, filling the monitor of that connector's name, such as `DP-1`, or the one it is on |
+
+What Guesthouse sends:
+
+| `t` | Fields | What it is |
+|---|---|---|
+| `hello` | as above | first, once the plugin has said who it is |
+| `answer` | `id`, `ok`, and as it applies `error`, `fds`, `port`, `devices` | `fds` counts the resources that came with it; `port` is a TCP guest port's port on this PC's loopback; `devices` is `usb-list`'s, each with `id`, `vendor`, `product`, `name` and `attached` |
+| `event` | `kind`, and `reason` with `stopped` | something that happened to the machine |
+| `settings` | `settings` | every value again, after one changed |
+| `revoked` | `capability` | a capability you took back, which Guesthouse refuses from then on. This Guesthouse ends the plugin instead when what you granted changes, and starts it with the new grant. |
+
+The events, in the order a start, a restart and a stop go through them: `qemu-up`, `qemu-replaced` (a
+start ran QEMU again, as it can while it sets the machine up), `agent-ready`, `start-finished`,
+`guest-restarting`, `signed-in`, `nobody-signed-in`, `stopping` and `stopped`, whose `reason` says why
+in words.
+
+What each request does:
+
+- `guest-port` hands a serial port over as a connection, `fds` 1, once the process listening on its
+  socket is the machine's own QEMU. A TCP port's answer has `port`, the loopback port QEMU forwards to
+  it.
+- `move-vcpus` changes placement until the machine stops. Use `all` to restore the starting placement.
+- `usb-attach` and `usb-detach` take only a device plugged in that the list matches. One this PC is
+  using, as a keyboard, goes only when the list names its product, not its maker alone, and one this
+  user can't open is refused with where to fix that. Attaching what is attached, or detaching what
+  isn't, is done. What a plugin attached stays attached when the plugin ends, until the machine stops.
+
+Guesthouse does one request at a time, on one thread for all of a machine's plugins.
+`guest-port`, `move-vcpus`, `show-screen` and the `usb-` requests count towards at most 30 a minute
+for each plugin; past that they are refused until a minute has gone. A plugin that stops reading, so
+that its socket fills, loses its link, as does one that sends a packet longer than 64 KiB.
+
+A packet that can't be read is refused when it has an `id` to answer, and logged either way. A request
+of a type this Guesthouse doesn't know is refused with its name; a message without an `id` of a type it
+doesn't know is passed over.
+
+## Guest ports
+
+Ports are made at the machine's start, from what the plugins on it declare, so they're there for
+every QEMU a start runs. Turning on a plugin with a port while the machine runs gives it the port from
+the next start.
+
+- A **serial** port is a virtio serial port of the plugin's own, on the device Guesthouse adds for
+  plugins' ports beside the agent's. In the guest it is `com.ruxn.guesthouse.plugin.ID.PORT`: a
+  Windows program opens it as `\\.\Global\com.ruxn.guesthouse.plugin.ID.PORT`, which only SYSTEM and
+  administrators may do, and a Linux one finds it in `/dev/virtio-ports/`. It needs no network and no
+  firewall rule, so it suits a service. A machine has at most 30 serial ports for its plugins, and a
+  macOS or Android machine has none.
+- A **TCP** port is a forward from a loopback port QEMU picks to the port the guest listens on, as the
+  agent's is. The guest service must configure its own access and authenticate local clients. Two plugins on one
+  machine can't have the same TCP port in the guest: the one first by id has it, and the other is told
+  so.
+
+The guest can't reach this PC's loopback, so a link is always made from this PC to the guest, or over
+the serial port.
+
+## Reports
+
+The diagnostic summary and suggested Linux support issue report how many plugins are enabled on the selected machine. When any are enabled, `machine/enabled-plugins.txt` lists each ID and the version the user approved. This records the machine’s configuration even when it is stopped. Settings, logs and executable paths are omitted from the inventory.
+
+[Try the machine events example](../plugins/example/README.md).
+
+## Extending a plugin
+
+A package can include private libraries, helper programs and data under `components/NAME/`. This is a folder convention. It adds no permission or manifest field. Guesthouse starts the declared program in the plugin directory. Resolve helper paths from that directory and keep writable files in `GUESTHOUSE_PLUGIN_STATE`. For a Linux helper under `components/video/bin`, a runpath of `$ORIGIN/../lib` can locate its private libraries. Include any required licenses. Use real files for library names, since the ZIP reader rejects symlinks.
+
+A plugin can be an executable in any language or a program the user starts separately.
+Keep its own interface, storage and application protocol in that program. For example,
+a plugin can use a declared guest port to speak a protocol agreed with its companion
+in the guest. Guesthouse does not need to understand that protocol.
+
+The manifest and link have independent versions. Additive link fields can be ignored
+by an older reader. New privileged operations require a named capability, a host
+implementation and an updated grant. Declare the minimum compatible host version
+when the plugin depends on a new feature. Keep incompatible manifest changes for a
+new API version and incompatible message changes for a new link version.
+
+A host adapter authenticates its peer and delivers one complete object with its
+resources. Call `parse_delivery` with the owned resources for that message. The
+adapter must discard a failed delivery together with all of its resources. A
+stream adapter must reassemble partial reads and separate coalesced messages
+before decoding. Never put a native handle value in JSON.

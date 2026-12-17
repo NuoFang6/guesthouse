@@ -79,6 +79,7 @@ fn last_change(folder: &Path) -> Option<SystemTime> {
 
 pub fn collect(context: &Context, machine: &Machine, found: &mut Collection) {
     let folder = machine.folder(context);
+    collect_plugins(&folder, found);
     match fs::read_to_string(folder.join(MACHINE_FILE)) {
         Ok(text) => found.add("machine/machine.json", without_private_fields(&text)),
         Err(error) => found.miss("machine/machine.json", &format!("it could not be read: {error}"), None),
@@ -94,6 +95,27 @@ pub fn collect(context: &Context, machine: &Machine, found: &mut Collection) {
         "machine/intel-hardware-desktop-daemon.out",
         &intel_desktop::hardware_log_file(context, machine),
     );
+}
+
+/// Report enabled configuration even if the VM is off or a plugin is waiting for consent again.
+fn collect_plugins(folder: &Path, found: &mut Collection) {
+    use guesthouse_plugins_core::{MACHINE_FILE, MachinePlugins};
+    use guesthouse_report_core::summary::ENABLED_PLUGINS;
+    const ITEM: &str = "machine/enabled-plugins.txt";
+    let records = match super::read_bounded(&folder.join(MACHINE_FILE)) {
+        Ok(text) => serde_json::from_str::<MachinePlugins>(&text).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(MachinePlugins::default()),
+        Err(_) => None,
+    };
+    let Some(records) = records else {
+        found.miss(ITEM, "The machine's enabled plugins could not be read.", None);
+        return;
+    };
+    let enabled: Vec<_> = records.enabled_versions().map(|(id, version)| format!("{id} {version}")).collect();
+    found.summary.set(ENABLED_PLUGINS, &enabled.len().to_string());
+    if !enabled.is_empty() {
+        found.add(ITEM, enabled.join("\n") + "\n");
+    }
 }
 
 /// The settings with each private field marked as left out, so it's still clear whether it was set.
@@ -116,6 +138,47 @@ fn without_private_fields(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enabled_plugins_are_reported_without_private_settings() {
+        use guesthouse_plugins_core::{Agreed, MACHINE_FILE, MachinePlugins};
+        use guesthouse_report_core::summary::ENABLED_PLUGINS;
+
+        let scratch = crate::testing::Scratch::new();
+        let context = crate::testing::scratch_context(&scratch);
+        let machine = Machine::new("test", "Test", "/m/disk.qcow2", "");
+        let folder = machine.folder(&context);
+        fs::create_dir_all(&folder).unwrap();
+        let mut before = Collection::default();
+        collect_plugins(&folder, &mut before);
+        assert_eq!(before.summary.get(ENABLED_PLUGINS), Some("0"));
+
+        let on = Agreed {
+            enabled: true,
+            version: "1.2.3".into(),
+            folder_sha256: "private digest".into(),
+            granted: vec!["events".into()],
+            settings: [("path".into(), guesthouse_plugins_core::SettingValue::Text("private path".into()))]
+                .into(),
+        };
+        let mut records = MachinePlugins::default();
+        records.plugins.insert("on-plugin".into(), on.clone());
+        records.plugins.insert("off-plugin".into(), Agreed { enabled: false, ..on });
+        records.write(&folder).unwrap();
+        let mut found = Collection::default();
+        collect(&context, &machine, &mut found);
+        assert_eq!(found.summary.get(ENABLED_PLUGINS), Some("1"));
+        let item = found.items.iter().find(|item| item.name == "machine/enabled-plugins.txt").unwrap();
+        assert_eq!(item.text, "on-plugin 1.2.3\n");
+        let issue = crate::report::issue_link::issue_link("0123456789", &found.summary, "", &[]);
+        assert!(issue.contains("enabled_plugins%3A%201"));
+
+        fs::write(folder.join(MACHINE_FILE), "{").unwrap();
+        let mut broken = Collection::default();
+        collect_plugins(&folder, &mut broken);
+        assert_eq!(broken.summary.get(ENABLED_PLUGINS), None);
+        assert_eq!(broken.missing.len(), 1);
+    }
 
     #[test]
     fn an_intel_machines_fallback_and_its_failed_hardware_desktops_log_go_in() {

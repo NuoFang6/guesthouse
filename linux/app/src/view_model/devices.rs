@@ -1,4 +1,4 @@
-//! What the Devices area shows for one machine (USB, hardware, apps (app windows), recipe, jail, lean, Defender, macOS, Android, account, start at login, remove), from what the app knows of it. Its actions
+//! What the Devices area shows for one machine (USB, hardware, apps (app windows), recipe, jail, lean, Defender, macOS, Android, account, start at login, plugins, remove), from what the app knows of it. Its actions
 //! are `actions/devices.rs`; the window's side is `shared/ui/src/areas/devices.rs`.
 //!
 //! In the GTK app's words; the tabs its cards are on are `shared/ui/src/areas/placement.rs`'s. What
@@ -6,6 +6,7 @@
 //! waits for them.
 
 mod apps;
+mod plugins;
 
 use crate::actions::devices::Asked;
 use crate::actions::devices::facts::DevicesFacts;
@@ -66,6 +67,7 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     area.machine = facts.map(|facts| remove(machine, status, facts, asked, state.removing.is_some()));
     area.apps = (machine.kind == Kind::Windows).then(|| apps::apps(machine, &state.apps));
     area.usb = Some(usb(machine, status, state.usb.facts.as_ref(), asked));
+    area.plugins = plugins::card(machine, &state.plugins, asked);
     area.security = Some(CardVm {
         title: "Security".to_owned(),
         note: String::new(),

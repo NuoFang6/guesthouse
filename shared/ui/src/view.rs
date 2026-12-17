@@ -712,7 +712,11 @@ impl Render for GuesthouseView {
                             }
                             TabId::Storage => render_storage(m, &focus, &p, focus_cb.clone(), emit_factory),
                             // Pages only other hosts have: what is on them comes from the areas.
-                            TabId::Display | TabId::Devices | TabId::Apps | TabId::Advanced => page_column(),
+                            TabId::Display
+                            | TabId::Devices
+                            | TabId::Apps
+                            | TabId::Plugins
+                            | TabId::Advanced => page_column(),
                         };
                         let sections = areas::machine_sections(tab, m, &page_cx);
                         let own_page = !areas_only && TabId::ALL.contains(&tab);

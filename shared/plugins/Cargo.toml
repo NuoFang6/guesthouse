@@ -1,0 +1,27 @@
+[package]
+name = "guesthouse-plugins-core"
+description = "Plugins: the plugin.toml file and every check on it, the capabilities a plugin asks for and the words that ask the user, what a machine keeps of the plugins it runs, and the messages between a plugin and Guesthouse. Nothing here calls the system but to read plugin folders, copy one in, and read and write a machine's plugin file, so every host can build on it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+# A machine's plugin file is a small JSON file written in one step, the link's messages are compact JSON
+# with their keys in order, and a plugin's text is checked for characters that draw nothing.
+guesthouse-basics.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The SHA-256 a machine keeps of a plugin's folder, so a plugin changed since asks again.
+sha2 = "0.11"
+# A plugin's manifest is a small hand-written file, as a recipe is.
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+
+# Standard ZIP containers from desktop archive managers. No native extractors.
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tempfile = "3"
+
+[lints]
+workspace = true

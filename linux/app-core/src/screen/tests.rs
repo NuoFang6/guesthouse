@@ -50,6 +50,31 @@ fn the_hdr_answer_goes_across_a_line_whole() {
 }
 
 #[test]
+fn a_screen_is_asked_to_fill_a_monitor_by_its_arguments() {
+    let filling = Showing { fullscreen: true, output: Some("DP-1".into()) };
+    assert_eq!(filling.arguments(), ["--fullscreen", "--output", "DP-1"]);
+    assert_eq!(Showing::from_arguments(&filling.arguments()), Ok(filling));
+    assert_eq!(Showing::from_arguments(&[]), Ok(Showing::default()));
+    assert!(Showing::default().arguments().is_empty());
+    for odd in ["--output DP-1", "--fullscreen --output", "--fullscreen --output --fullscreen", "--big"] {
+        assert!(Showing::from_arguments(&words(odd)).is_err(), "{odd}");
+    }
+
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let said = scratch.path("said");
+    let script = format!("#!/bin/sh\necho \"$@\" > {}\n", said.display());
+    scratch.program(&format!("program/{PROGRAM}"), &script);
+    start_showing(&context, "win", None, &Showing { fullscreen: true, output: None }).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(&said).unwrap_or_default().is_empty() {
+        assert!(std::time::Instant::now() < until, "the screen never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fs::read_to_string(&said).unwrap(), "win --fullscreen\n");
+}
+
+#[test]
 fn the_probe_reads_what_the_screen_prints_and_does_not_wait_for_one_that_hangs() {
     let scratch = Scratch::new();
     let answers = scratch.program(

@@ -23,6 +23,8 @@ pub const OS: &str = "os";
 pub const HOST: &str = "host";
 /// The guest's kind, never the machine's name, which is the user's.
 pub const MACHINE: &str = "machine";
+/// Number of plugins enabled for the machine selected for this report.
+pub const ENABLED_PLUGINS: &str = "enabled_plugins";
 pub const KIND: &str = "kind";
 pub const DESCRIPTION: &str = "description";
 pub const CONTACT: &str = "contact";
