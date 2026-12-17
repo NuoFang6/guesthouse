@@ -1,4 +1,7 @@
-//! Permission sentences shown before a plugin is enabled. A host program runs with the current user’s permissions.
+//! What the user is told before a plugin is added to a machine, a sentence each. It is honest about the
+//! three things a capability list can't change: a program on this PC runs as the user, what Guesthouse
+//! hands a plugin doesn't limit what the system lets that program do, and a service in the guest can
+//! run as SYSTEM. Every word of the manifest in it was checked as plain text when it was read.
 
 use crate::capability::Capability;
 use crate::manifest::{Manifest, Run};
@@ -53,7 +56,35 @@ pub fn permission_sentences(manifest: &Manifest, capability: Capability) -> Vec<
             let devices: Vec<String> = manifest.usb_devices.iter().map(|usb| usb.described()).collect();
             said.push(format!("It {what}: {}.", and_list(&devices)));
         }
+        Capability::GuestInstall => {
+            said.push(format!("It {what}."));
+            said.extend(payload_sentences(manifest));
+        }
         _ => said.push(format!("It {what}.")),
+    }
+    said
+}
+
+fn payload_sentences(manifest: &Manifest) -> Vec<String> {
+    let Some(windows) = &manifest.guest.windows else { return Vec::new() };
+    let mut said = Vec::new();
+    if let Some(service) = &windows.service {
+        said.push(format!("{service} runs as a Windows service, as {}.", windows.account().shown()));
+    }
+    if let Some(session) = &windows.session {
+        said.push(format!("{session} runs as whoever signs in to Windows."));
+    }
+    if !windows.firewall.is_empty() {
+        said.push(format!("Windows' firewall lets this PC reach {}.", and_list(&windows.firewall)));
+    }
+    for once in &windows.run_once {
+        said.push(format!("It runs {} once, as SYSTEM, when it installs.", once.described()));
+        if once.may_restart {
+            said.push(format!(
+                "{} may ask for Windows to restart, which Guesthouse leaves to you.",
+                once.program
+            ));
+        }
     }
     said
 }

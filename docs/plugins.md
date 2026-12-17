@@ -69,7 +69,7 @@ is shown to you before you say yes.
   Enabling and running the plugin check the guest on each machine.
 - `run` is the program Guesthouse starts on this PC, a path in the folder in forward slashes, at most
   200 characters of letters, digits and `. _ -`. `external` means a program you start yourself, as
-  [below](#a-program-you-start-yourself). Every requested capability requires a program.
+  [below](#a-program-you-start-yourself). A plugin with only `guest-install` can omit the host program.
 - `capabilities` lists what it asks for, each a word from [the list](#capabilities), once.
 - `[[guest_port]]`, needed with `guest-port` and only with it: at most 8 ports, each a `name` of up to
   20 lowercase letters, digits and hyphens, and a `kind`, `serial` or `tcp`. A TCP port says which port
@@ -100,6 +100,7 @@ name.
 | Capability | What you read | What Guesthouse does |
 |---|---|---|
 | `events` | sees when the machine starts, restarts and stops | sends the events it subscribes to |
+| `guest-install` | installs components in Windows | verifies, provisions and removes an approved Windows component |
 | `guest-port` | can talk to its own program in the guest | makes its ports at each start and hands them over |
 | `move-vcpus` | moves the machine's virtual CPUs between this PC's cores | changes CPU placement for the current run |
 | `usb-devices` | gives the machine USB devices from its list, and takes them back | lists, attaches and detaches the devices its list matches |
@@ -268,6 +269,74 @@ the next start.
 
 The guest can't reach this PC's loopback, so a link is always made from this PC to the guest, or over
 the serial port.
+
+## A Windows payload
+
+Select **Windows installation** in the permission details to see the declared files,
+service accounts, firewall rules and installer commands before deciding. There is one
+approval for the package. Opening this list makes no changes inside Windows.
+
+This optional capability requires a Windows guest. A package with a Windows payload may omit `targets` or set `targets = ["windows"]`. Add `guest-install` to the
+manifest and declare the files below. Review the service account, executable names
+and arguments before approving a package. Installers run as SYSTEM. The host
+program only receives the optional `key` field of its v1 hello when it has an
+active grant and a key for the current start.
+
+```toml
+api = 1
+id = "guest-notifier"
+name = "Guest Notifier"
+version = "1.0.0"
+capabilities = ["guest-install"]
+
+[guest.windows]
+version = "1.0.0"
+session = "notify.exe"
+
+[guest.windows.sha256]
+"notify.exe" = "REPLACE_WITH_THE_64_LOWERCASE_HEX_DIGITS"
+```
+
+Put the executable in `guest/windows/notify.exe`. Run `sha256sum guest/windows/notify.exe`
+and replace the placeholder with the first column before packaging the ZIP.
+A plugin with a host program can request additional capabilities. Declare
+`guest-port` and a named TCP port before referring to it in `firewall`.
+
+- `version` is the payload's own.
+- `service` runs as a Windows service, `GuesthousePlugin_ID`, started with Windows and again after 5,
+  10 and 30 seconds when it stops. It runs as SYSTEM unless `account` is `local-service` or
+  `network-service`, Windows' accounts for a service that needs less, which can't open a serial port.
+- `session` runs as whoever signs in, from the value `GuesthousePlugin_ID` in Windows' Run key for
+  every account, and at once for whoever is at the console when it is installed.
+- `firewall` names the TCP guest ports Windows' firewall lets in, as above.
+- `run_once` is up to 8 installers, such as a driver's own setup, each with up to 16 arguments of up
+  to 260 characters. They run once, in order, as SYSTEM, when the payload is installed. One with
+  `may_restart` may ask for Windows to restart, which Guesthouse says once the start is done, and never
+  does itself.
+- `sha256` lists every file of the payload, 1 to 256, by its path in `guest/windows`, with its SHA-256
+  in lowercase hex. Each program above is one of them, and an `.exe`, and a payload runs at least one.
+
+At each start, once the desktop is up and before the plugins' programs start, Guesthouse asks the
+guest which payloads it has, by a digest of all the manifest says of each, and installs every one
+that differs, so a new version, a changed file, or a snapshot from before either, is put right. Its
+files go to the guest as Guesthouse's own do, through its agent, and Guesthouse's own script installs
+them, with the manifest only as data, once Windows has checked each file's SHA-256. The plugin never
+reaches the agent.
+
+The payload goes in `C:\Program Files\Guesthouse Plugins\ID`. `C:\ProgramData\Guesthouse Plugins\ID`
+holds `key.txt`, the key of this start of the machine, which the plugin's program on this PC is given
+in its hello and which only SYSTEM, administrators and the service's account can read, so read it
+again for each connection; and `state`, a folder for the plugin's own files, which its service may
+change. Only SYSTEM and administrators can change either folder. Neither is one of Guesthouse's own,
+so Guesthouse's updates in the guest leave a plugin's alone.
+
+Turning a plugin off for a machine, or removing it, takes its payload out of the guest at once while
+the machine runs, and at its next start otherwise: the service, the Run value and both folders. Its
+managed firewall rules are removed with it. Guesthouse retries failed cleanup at the next start. What an installer put in Windows stays, for its own uninstaller.
+A plugin that waits for you to say yes again keeps the payload Windows has until you do.
+
+Guesthouse signs nothing for a plugin, adds no certificate to Windows and never turns on test signing.
+A program needs no signature; a driver in a payload needs its own publisher's.
 
 ## Reports
 

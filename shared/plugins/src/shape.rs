@@ -9,9 +9,10 @@ use std::fmt;
 pub const ID_LONGEST: usize = 40;
 pub const NAME_LONGEST: usize = 40;
 pub const DESCRIPTION_LONGEST: usize = 160;
-/// A path inside the plugin's folder.
+/// A path inside the plugin's folder, or inside its payload for a guest.
 pub const PATH_LONGEST: usize = 200;
 const ID_SHORTEST: usize = 2;
+const SHA256_HEX: usize = 64;
 
 /// One line of plain text: nothing that could pass for a second line, or draw over a dialog.
 pub fn plain_line(what: &str, text: &str, longest: usize) -> Result<()> {
@@ -71,6 +72,10 @@ pub fn path_problem(what: &str, path: &str) -> Option<String> {
             shown(path)
         )
     })
+}
+
+pub fn is_sha256(text: &str) -> bool {
+    text.len() == SHA256_HEX && text.chars().all(|c| c.is_ascii_digit() || matches!(c, 'a'..='f'))
 }
 
 /// A version as three numbers, such as `1.2.0`, which is how Guesthouse's own versions are written.

@@ -14,7 +14,8 @@
 //! own, and starts a program that stopped again, a few times, after a wait (`companion`). A plugin is
 //! handed nothing but what the user granted it on this machine, and only through its link (`link`):
 //! it never gets the agent, QEMU's monitor, a token or a machine's files. Its guest ports are made at
-//! the machine's start, and handed out by the program (`ports`).
+//! the machine's start, and handed out by the program (`ports`). Its payload for a Windows guest is
+//! installed by the start itself, through the agent, never by the program.
 //!
 //! What the app calls, and where:
 //!
@@ -24,13 +25,16 @@
 //!   plugins`. A running machine's program sees the change in the machine's file and starts or ends
 //!   the plugin by itself.
 //! - [`pid`] and [`read_state`] to say how each plugin runs.
-//! - [`planned_ports`] for QEMU's words at a start.
+//! - [`planned_ports`] for QEMU's words at a start, and [`firewall_rules`] for Windows' firewall.
+//! - [`keep_payloads`] once a start's desktop is up, before [`apply`], which installs the plugins'
+//!   Windows payloads and takes out the ones no longer wanted (`payloads`).
 
 mod companion;
 mod events;
 mod host;
 mod link;
 mod machine;
+mod payloads;
 mod ports;
 mod process;
 mod shelf;
@@ -44,7 +48,14 @@ pub use machine::{
     Enabling, OnMachine, Runnable, agreed_as_is, apply, compatible, disable, enable, log_file, on_machine,
     os_word, runnable, set_setting,
 };
-pub use ports::{PlannedPort, SERIAL_PORTS_MOST, has_serial_ports, keep_started_ports, planned_ports};
+pub use payloads::{
+    INSTALLER_SECONDS, PlannedPayload, SCRIPT as PAYLOAD_SCRIPT, keep_payloads, key_file, planned_payloads,
+    read_key, take_out_now, touches_guest,
+};
+pub use ports::{
+    FirewallRule, PlannedPort, SERIAL_PORTS_MOST, firewall_rules, has_serial_ports, keep_started_ports,
+    planned_ports,
+};
 pub use process::{end, pid, reap, start, write_pid_file};
 pub use shelf::{install, listing, remove};
 pub use state::{HostState, PluginRun, Process, RunState, Said, read_state, socket_path};

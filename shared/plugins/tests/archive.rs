@@ -67,13 +67,14 @@ fn unsafe_or_ambiguous_archives_are_rejected() {
 }
 
 #[test]
-fn guest_install_packages_are_refused_at_review() {
+fn payload_hash_is_checked_before_install() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("plugin.zip");
     let manifest = format!(
         "api=1\nid='sample'\nname='Sample'\nversion='1.0.0'\ncapabilities=['guest-install']\n[guest.windows]\nversion='1.0.0'\nsession='app.exe'\n[guest.windows.sha256]\n'app.exe'='{}'\n",
         "0".repeat(64)
     );
+    guesthouse_plugins_core::Manifest::parse(&manifest).unwrap();
     zip(&file, &[("plugin.toml", &manifest), ("guest/windows/app.exe", "changed")]);
     assert!(open(&file).is_err());
 }

@@ -8,6 +8,7 @@
         "events",
         "guest-port",
         "usb-devices",
+        "guest-install",
         "move-vcpus",
         "show-screen"
       ],
@@ -16,5 +17,8 @@
         "poll_hz": 5
       }
     }
-  }
+  },
+  "remove_from_guest": [
+    "guest-fonts"
+  ]
 }

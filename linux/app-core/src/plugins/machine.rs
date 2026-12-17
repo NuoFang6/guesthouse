@@ -3,6 +3,7 @@
 //! starting the plugins' program for a running machine. The machine's file is `guesthouse_plugins_core`'s `plugins.json`, beside
 //! `machine.json`, which an import never takes and a copy doesn't keep: each machine asks for itself.
 
+use super::payloads::take_out_now;
 use super::process::{pid, start};
 use super::shelf::listing;
 use crate::context::Context;
@@ -57,6 +58,9 @@ impl OnMachine {
 pub fn compatible(machine: &Machine, manifest: &Manifest) -> Result<()> {
     manifest.fits_guesthouse(VERSION)?;
     manifest.fits_guest(os_word(machine))?;
+    if manifest.guest.windows.is_some() && machine.kind != Kind::Windows {
+        return Err(Failure("This plugin requires a Windows machine.".into()));
+    }
     Ok(())
 }
 
@@ -105,7 +109,7 @@ pub struct Runnable {
 }
 
 /// What a running machine runs here, by the files as they are: each plugin it has on with a program of
-/// its own or one the user starts.
+/// its own or one the user starts. One that only has a payload for the guest has nothing to run here.
 pub fn runnable(context: &Context, machine: &Machine) -> Vec<Runnable> {
     let mut found = agreed_as_is(context, machine);
     found.retain(|run| run.entry.manifest.run() != Run::Nothing);
@@ -181,7 +185,8 @@ pub fn enable(context: &Context, machine: &Machine, id: &str, agreed: Option<&st
     Ok(Enabling::Done)
 }
 
-/// Turns the plugin off for the machine, keeping what the user agreed to. A running machine ends its plugin process.
+/// Turns the plugin off for the machine, keeping what the user agreed to. A running machine ends it,
+/// and its payload is taken out of the guest at once; one that is off has it taken out at its next start.
 pub fn disable(context: &Context, machine: &Machine, id: &str) -> Result<()> {
     let folder = machine.folder(context);
     let mut record = MachinePlugins::read(&folder);
@@ -190,6 +195,7 @@ pub fn disable(context: &Context, machine: &Machine, id: &str) -> Result<()> {
         _ => return Err(Failure(format!("{id} is not on for {}.", machine.name))),
     }
     record.write(&folder)?;
+    take_out_now(context, machine, id);
     Ok(())
 }
 

@@ -1,6 +1,7 @@
 //! Where this host's plugins are: the ones that come with the app, and the user's own in a folder of the
 //! app's config. Reading the folders and copying one in are `guesthouse_plugins_core`'s.
 
+use super::payloads::take_out_now;
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::load_all;
@@ -24,7 +25,8 @@ pub fn install(context: &Context, from: &Path) -> Result<Entry> {
 }
 
 /// Takes the plugin off every machine and deletes the user's copy. One that comes with the app stays,
-/// and is turned off for each machine instead. A machine running it ends it once its file says so.
+/// and is turned off for each machine instead. A machine running it ends it once its file says so, and
+/// takes its payload out of the guest at once; any other, at its next start.
 pub fn remove(context: &Context, id: &str) -> Result<Entry> {
     let listing = listing(context);
     let Some(entry) = listing.find(id).cloned() else {
@@ -43,6 +45,7 @@ pub fn remove(context: &Context, id: &str) -> Result<Entry> {
         if record.plugins.contains_key(id) {
             record.take_off(&entry.manifest);
             record.write(&folder)?;
+            take_out_now(context, &machine, id);
         }
     }
     let file = context.paths.plugin_settings();

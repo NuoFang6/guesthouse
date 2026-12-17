@@ -24,6 +24,8 @@ mod nv_files;
 mod nv_profiles;
 mod nv_store;
 mod pair_answer;
+mod plugin_firewall;
+mod plugin_payload;
 mod release_catalog;
 mod screen;
 mod serial_driver;

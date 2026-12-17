@@ -115,6 +115,22 @@ fn hash_files(found: Vec<File>) -> Result<String> {
     Ok(hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// The SHA-256 of one file, in lowercase hex.
+pub(crate) fn file_sha256(path: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut opened = fs::File::open(path)?;
+    let mut buffer = vec![0; CHUNK];
+    loop {
+        match opened.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(got) => hash.update(&buffer[..got]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 /// Copies the folder's files to `to`, which must not be there yet, keeping which may be run. A folder
 /// that doesn't pass is refused before anything is made.
 pub fn copy_folder(from: &Path, to: &Path) -> Result<()> {

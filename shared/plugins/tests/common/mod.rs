@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const WRITE: &str = "GUESTHOUSE_WRITE_GOLDEN";
-pub const MANIFESTS: [&str; 3] = ["echo", "external", "full"];
+pub const MANIFESTS: [&str; 4] = ["echo", "external", "full", "payload-only"];
 
 pub fn path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden").join(name)

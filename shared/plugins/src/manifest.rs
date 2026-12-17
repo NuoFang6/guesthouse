@@ -5,7 +5,8 @@
 
 use crate::capability::Capability;
 use crate::failure::{Failure, Result};
-use crate::parts::{GuestPort, UsbMatch, check_ports, check_usb};
+use crate::guest::Guest;
+use crate::parts::{GuestPort, PortKind, UsbMatch, check_ports, check_usb};
 use crate::setting::{Setting, check_settings};
 use crate::shape::{
     DESCRIPTION_LONGEST, NAME_LONGEST, Version, id_problem, path_problem, plain_line, shown, version_problem,
@@ -23,7 +24,7 @@ pub(crate) const FILE_LONGEST: usize = 64 * 1024;
 /// What runs on this PC for a plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Run<'a> {
-    /// No host program is declared.
+    /// Nothing: Guesthouse only installs its payload in the guest.
     Nothing,
     /// A program in the plugin's folder, which Guesthouse starts with the machine and stops with it.
     Program(&'a str),
@@ -47,7 +48,7 @@ pub struct Manifest {
     /// Guest systems the plugin supports. Omit for any guest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<Vec<String>>,
-    /// A path in the plugin's folder, or `external`. Optional for manifests without capabilities.
+    /// A path in the plugin's folder, or `external`. Left out for a plugin that only has a payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
     /// Each a word of [`Capability`], checked, so [`Manifest::capabilities`] has them all.
@@ -59,6 +60,8 @@ pub struct Manifest {
     pub usb_devices: Vec<UsbMatch>,
     #[serde(default, rename = "setting", skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<Setting>,
+    #[serde(default, skip_serializing_if = "Guest::is_empty")]
+    pub guest: Guest,
 }
 
 fn guest_name(os: &str) -> Result<&'static str> {
@@ -155,6 +158,7 @@ impl Manifest {
         let declared = [
             (Capability::GuestPort, !self.guest_ports.is_empty(), "[[guest_port]]"),
             (Capability::UsbDevices, !self.usb_devices.is_empty(), "[[usb_devices]]"),
+            (Capability::GuestInstall, self.guest.windows.is_some(), "[guest.windows]"),
         ];
         for (capability, has_list, list) in declared {
             let word = capability.word();
@@ -171,6 +175,18 @@ impl Manifest {
         check_ports(&self.guest_ports)?;
         check_usb(&self.usb_devices)?;
         check_settings(&self.settings)?;
+        if let Some(windows) = &self.guest.windows {
+            if self.targets.as_ref().is_some_and(|targets| targets.iter().any(|os| os != "windows")) {
+                return Err(Failure::new("A Windows payload can only target windows."));
+            }
+            let tcp: BTreeSet<&str> = self
+                .guest_ports
+                .iter()
+                .filter(|port| port.kind == PortKind::Tcp)
+                .map(|port| port.name.as_str())
+                .collect();
+            windows.check(&tcp)?;
+        }
         Ok(())
     }
 
@@ -186,7 +202,7 @@ impl Manifest {
             if !capabilities.insert(capability) {
                 return Err(Failure(format!("The plugin asks for {word} twice.")));
             }
-            if self.run.is_none() {
+            if capability.needs_a_program() && self.run.is_none() {
                 return Err(Failure(format!(
                     "The plugin asks for {word}, which only its program can use, and it has no run."
                 )));

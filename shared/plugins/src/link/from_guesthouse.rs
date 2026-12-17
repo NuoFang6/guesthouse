@@ -75,6 +75,8 @@ pub struct Hello {
     pub granted: Vec<String>,
     /// Every setting's value now, by key.
     pub settings: BTreeMap<String, SettingValue>,
+    /// Per-start guest authentication key, only for an approved Windows component.
+    pub key: Option<String>,
 }
 
 /// A USB device plugged into this PC that the plugin's list matches.
@@ -162,7 +164,7 @@ pub enum GuesthouseMessage {
 
 impl Hello {
     pub fn packet(&self) -> Vec<u8> {
-        let value = json!({
+        let mut value = json!({
             "t": "hello",
             "v": LINK_VERSION,
             "plugin": self.plugin,
@@ -170,6 +172,9 @@ impl Hello {
             "granted": self.granted,
             "settings": self.settings,
         });
+        if let Some(key) = &self.key {
+            value["key"] = json!(key);
+        }
         packet(&value)
     }
 }
@@ -189,6 +194,8 @@ struct RawHello {
     machine: Machine,
     granted: Vec<String>,
     settings: BTreeMap<String, SettingValue>,
+    #[serde(default)]
+    key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -235,6 +242,7 @@ pub fn parse_guesthouse_packet(packet: &[u8]) -> Result<GuesthouseMessage, LinkP
                 machine: hello.machine,
                 granted: hello.granted,
                 settings: hello.settings,
+                key: hello.key,
             })
         }
         "answer" => {

@@ -136,6 +136,9 @@ pub fn open(path: &Path) -> Result<Package> {
             fs::set_permissions(executable, fs::Permissions::from_mode(0o700))?;
         }
     }
+    if let Some(windows) = &manifest.guest.windows {
+        windows.check_files(&folder)?;
+    }
     let sha256 = folder_sha256(&folder)?;
     Ok(Package { _temp: temp, folder, manifest, sha256 })
 }

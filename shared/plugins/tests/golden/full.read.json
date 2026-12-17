@@ -10,6 +10,7 @@
     "events",
     "guest-port",
     "usb-devices",
+    "guest-install",
     "move-vcpus",
     "show-screen"
   ],
@@ -70,5 +71,31 @@
       "default": "hello",
       "scope": "machine"
     }
-  ]
+  ],
+  "guest": {
+    "windows": {
+      "version": "1.2.0",
+      "service": "bin/bridge-service.exe",
+      "account": "system",
+      "session": "bin/notify.exe",
+      "firewall": [
+        "bulk"
+      ],
+      "run_once": [
+        {
+          "program": "deps/usb-driver-setup.exe",
+          "args": [
+            "/S"
+          ],
+          "may_restart": true
+        }
+      ],
+      "sha256": {
+        "bin/bridge-service.exe": "9df6b026a8c6c26e3c3acd2370a16e93fffdc0015ff5bd879218788025db0280",
+        "bin/bridge.dll": "0343b13708cd52d33ecbb1043b5ae145e73a532bdccf7de6925db5cce6054fd3",
+        "bin/notify.exe": "6cd6f41455d78245f1295895838dd1ec14449565a9a8c1c8ea43cb35b592e3ab",
+        "deps/usb-driver-setup.exe": "8fb6d5f37e8055ce720bd0b1d56587f88c0071f285966ba17e72b2b12672aa73"
+      }
+    }
+  }
 }

@@ -371,6 +371,31 @@ fn a_new_guest_gets_the_service_and_the_next_start_changes_nothing() {
     assert!(!did_any(&said, "new service") && !did_any(&said, "start "), "{said}");
 }
 
+/// A plugin's payload, in folders of its own beside Guesthouse's (plugin-payload.ps1), outlives a
+/// hand-over, and nothing of it is named.
+#[test]
+fn a_plugins_payload_outlives_a_hand_over() {
+    if shell().is_none() {
+        return;
+    }
+    let tools = Tools::new();
+    let payload = tools.scratch.path("Program Files/Guesthouse Plugins/echo/bin/svc.exe");
+    let key = tools.scratch.path("pd/Guesthouse Plugins/echo/key.txt");
+    for file in [&payload, &key] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "the plugin's").unwrap();
+    }
+    tools.put_old("agent.ps1", "an older agent");
+    let said = tools.run(&Guest { old_task: true, ..Guest::default() }, &FIRST);
+    assert!(answer(&said).starts_with("handing over"), "{said}");
+    assert!(payload.exists() && key.exists(), "{said}");
+    assert!(
+        !did(&said)
+            .iter()
+            .any(|line| line.contains("Guesthouse Plugins") || line.contains("GuesthousePlugin"))
+    );
+}
+
 /// Marks each copy of the program a run left, so a run that makes it again shows.
 fn mark_copies(tools: &Tools) -> Vec<String> {
     let mut copies = made(tools, "guesthouse-agent");

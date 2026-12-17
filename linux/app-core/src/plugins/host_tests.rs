@@ -80,11 +80,14 @@ fn a_program_the_user_starts_says_hello_and_hears_what_it_subscribed_to() {
     let mut host = Host::new(&context, machine);
     assert!(host.serves_any());
     assert_eq!(read_state(&context.notes_folder(None)).plugins["watcher"].state, RunState::Waiting);
+    // A previous version of this plugin had a guest component.
+    fs::write(crate::plugins::key_file(&context.notes_folder(None), "watcher"), "0123abcd\n").unwrap();
     let plugin = connect(&context, "watcher");
     plugin.send(&plugin_hello_packet("watcher"), &[]).unwrap();
     let GuesthouseMessage::Hello(hello) = heard(&mut host, &plugin) else { panic!("no hello") };
     assert_eq!((hello.machine.id.as_str(), hello.machine.os.as_str()), ("win", "windows"));
     assert_eq!(hello.granted, ["events"]);
+    assert!(hello.key.is_none(), "a stale key never goes to a plugin without guest-install");
     assert!(read_state(&context.notes_folder(None)).plugins["watcher"].connected);
 
     let bogus = Request::Subscribe { kinds: vec!["start-finished".into(), "bogus".into()] };
@@ -546,5 +549,35 @@ fn a_plugin_opens_the_machines_screen_on_the_monitor_it_names() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(fs::read_to_string(&said).unwrap(), "win --fullscreen --output DP-1\n");
+    host.end();
+}
+
+#[test]
+fn the_guest_key_is_delivered_to_the_approved_companion() {
+    let scratch = Scratch::new();
+    let context = context(&scratch);
+    let machine = running_machine(&context);
+    scratch.write("download-pair/guest/windows/svc.exe", "svc");
+    let manifest = r#"
+api = 1
+id = "pair"
+name = "Pair"
+version = "1.0.0"
+run = "external"
+capabilities = ["guest-install"]
+[guest.windows]
+version = "1.0.0"
+service = "svc.exe"
+[guest.windows.sha256]
+"svc.exe" = "348c658682ae8701d3e9d21f191872491cf15e6acbb1681770b1cb787c1cf7ff"
+"#;
+    agreed(&context, &machine, manifest, None, &scratch);
+    let mut host = Host::new(&context, machine);
+    fs::write(crate::plugins::key_file(&context.notes_folder(None), "pair"), "0123abcd\n").unwrap();
+    let plugin = connect(&context, "pair");
+    plugin.send(&plugin_hello_packet("pair"), &[]).unwrap();
+    let GuesthouseMessage::Hello(hello) = heard(&mut host, &plugin) else { panic!("no hello") };
+    assert_eq!(hello.granted, ["guest-install"]);
+    assert_eq!(hello.key.as_deref(), Some("0123abcd"));
     host.end();
 }

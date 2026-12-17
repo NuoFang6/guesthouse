@@ -40,6 +40,7 @@ fn guesthouse_messages() -> Vec<(&'static str, Vec<u8>, GuesthouseMessage)> {
         machine: Machine { id: "games".into(), name: "Games".into(), os: "windows".into() },
         granted: vec!["events".into(), "guest-port".into()],
         settings: settings(),
+        key: None,
     };
     let devices = vec![UsbDevice {
         id: "usb-2-9".into(),

@@ -1,0 +1,4 @@
+It has no program on this PC.
+It installs its own program in Windows.
+fonts-service.exe runs as a Windows service, as LOCAL SERVICE.
+It runs setup.exe /quiet once, as SYSTEM, when it installs.

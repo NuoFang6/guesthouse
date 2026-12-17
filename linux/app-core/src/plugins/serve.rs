@@ -13,14 +13,15 @@
 use super::super::events::present;
 use super::super::link::Received;
 use super::super::machine::os_word;
+use super::super::payloads::read_key;
 use super::super::ports::{NEXT_START, left_out, loopback_port, open_serial, plan, started_ports};
 use super::super::state::Said;
 use super::{Host, Link, Served};
-use guesthouse_plugins_core::PortKind;
 use guesthouse_plugins_core::link::{
     Answer, EventKind, Hello, LinkProblem, Machine as LinkMachine, PluginMessage, Request,
     parse_plugin_packet,
 };
+use guesthouse_plugins_core::{Capability, PortKind};
 use rustix::process::{Pid, getpgid};
 use std::collections::BTreeSet;
 use std::os::fd::AsFd;
@@ -122,6 +123,11 @@ impl Host<'_> {
             },
             granted: served.run.granted.iter().map(|capability| capability.word().to_owned()).collect(),
             settings: served.run.settings.clone(),
+            key: if served.run.granted.contains(&Capability::GuestInstall) {
+                read_key(&self.notes, id)
+            } else {
+                None
+            },
         };
         self.send(id, &hello.packet());
         self.log(id, "its program connected");

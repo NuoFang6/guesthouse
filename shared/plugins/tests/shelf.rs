@@ -101,6 +101,35 @@ fn the_folders_sha256_follows_every_file_and_refuses_a_link() {
 }
 
 #[test]
+fn a_payload_is_added_only_with_the_files_its_manifest_hashes() {
+    let root = common::folder("shelf-payload");
+    let yours = root.join("yours");
+    let download = root.join("guest-fonts");
+    let windows = download.join("guest/windows");
+    fs::create_dir_all(&windows).unwrap();
+    // The golden's setup.exe stands for no file in particular: here it is one that says "setup".
+    let manifest = common::read("payload-only.plugin.toml").replace(
+        "578319c91bf5096d2c04ebe67fa5f6228fb58d50bd4c617b05054710ac4ced9f",
+        "8fb6d5f37e8055ce720bd0b1d56587f88c0071f285966ba17e72b2b12672aa73",
+    );
+    fs::write(download.join("plugin.toml"), manifest).unwrap();
+    fs::write(windows.join("fonts-service.exe"), "fonts").unwrap();
+    let error = install(&download, &yours).unwrap_err();
+    assert_eq!(error.0, "The plugin's Windows payload has no file setup.exe in its guest/windows folder.");
+    fs::write(windows.join("setup.exe"), "set up").unwrap();
+    let error = install(&download, &yours).unwrap_err();
+    assert_eq!(
+        error.0,
+        "The SHA-256 of setup.exe in the plugin's guest/windows folder is not the one its manifest gives."
+    );
+    assert!(!yours.join("guest-fonts").exists(), "nothing was copied");
+    fs::write(windows.join("setup.exe"), "setup").unwrap();
+    let entry = install(&download, &yours).unwrap();
+    let payload = entry.manifest.guest.windows.unwrap();
+    assert_eq!(payload.check_files(&entry.folder), Ok(()));
+}
+
+#[test]
 fn installation_checks_the_manifest_before_creating_the_shelf() {
     let tmp = tempfile::tempdir().unwrap();
     let yours = tmp.path().join("shelf");

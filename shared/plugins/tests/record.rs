@@ -17,20 +17,20 @@ fn manifest(name: &str) -> Manifest {
 fn a_machines_file_is_written_and_read_as_the_golden_has_it() {
     let folder = common::folder("machine");
     let full = manifest("full");
-    let other = manifest("external");
+    let payload = manifest("payload-only");
     let mut record = MachinePlugins::read(&folder);
     assert_eq!(record, MachinePlugins::default());
     record.agree(&full, &"1".repeat(64));
-    record.agree(&other, &"2".repeat(64));
+    record.agree(&payload, &"2".repeat(64));
     let values = &mut record.plugins.get_mut("pad-bridge").unwrap().settings;
     values.insert("pads".into(), SettingValue::Text("off".into()));
     values.insert("poll_hz".into(), SettingValue::Number(5));
-    record.take_off(&other);
+    record.take_off(&payload);
     record.write(&folder).unwrap();
     common::holds(MACHINE_FILE, &fs::read_to_string(folder.join(MACHINE_FILE)).unwrap());
     assert_eq!(MachinePlugins::read(&folder), record);
-    record.agree(&other, &"2".repeat(64));
-    assert!(record.plugins.contains_key(&other.id));
+    record.agree(&payload, &"2".repeat(64));
+    assert!(record.remove_from_guest.is_empty());
     fs::write(folder.join(MACHINE_FILE), "not json").unwrap();
     assert_eq!(MachinePlugins::read(&folder), MachinePlugins::default());
     fs::remove_dir_all(folder).unwrap();
@@ -111,4 +111,21 @@ fn a_capability_a_newer_build_granted_is_kept_and_grants_nothing_here() {
     assert_eq!(machine.plugins["echo"].granted, ["events", "guest-port", "read-minds"]);
     assert_eq!(machine.asks_again(&manifest("echo"), "a"), None);
     fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn switching_to_a_host_only_update_keeps_pending_guest_cleanup() {
+    let guest = manifest("payload-only");
+    let mut host = manifest("echo");
+    host.id.clone_from(&guest.id);
+    let mut machine = MachinePlugins::default();
+    machine.agree(&guest, "a");
+    machine.agree(&host, "b");
+    assert_eq!(machine.remove_from_guest, [guest.id.as_str()]);
+    machine.take_off(&host);
+    assert_eq!(machine.remove_from_guest, [guest.id.as_str()]);
+    machine.agree(&guest, "c");
+    assert!(machine.remove_from_guest.is_empty());
+    machine.take_off(&host);
+    assert_eq!(machine.remove_from_guest, [guest.id.as_str()]);
 }

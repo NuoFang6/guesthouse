@@ -33,6 +33,7 @@ mod nv_store;
 mod nvme_move;
 mod own_linux;
 mod pause;
+mod plugin_firewall;
 mod recipe;
 mod remote_access;
 pub mod running_tools;
@@ -67,6 +68,7 @@ pub use install::{
 };
 use intel_files::complete_intel_driver;
 pub(crate) use nvme_move::{pending as nvme_pending, state_files as nvme_state_files};
+use plugin_firewall::apply_plugin_firewall;
 use remote_access::apply_remote_access;
 pub(crate) use virtio_disk::{
     pending as virtio_disk_pending, scratch_disk as virtio_scratch_disk,
@@ -484,6 +486,8 @@ fn finish_on_desktop(task: &mut Task) -> Result<()> {
     apply_window_speed(task)?;
     apply_remote_access(task)?;
     apply_remote_view(task);
+    apply_plugin_firewall(task);
+    keep_plugin_payloads(task);
     apply_plugins(task);
     place_files_for_maker(task)
 }
@@ -500,6 +504,18 @@ fn apply_remote_view(task: &mut Task) {
     if let Err(failure) = crate::remote_view::bring_up(task.context, &task.machine, slot, &ask) {
         let _ = crate::log::write_log(task.context, &format!("remote view: {}", failure.0));
         let note = format!("The screen is not shared with other devices: {}", failure.0);
+        task.error = if task.error.is_empty() { note } else { format!("{} {note}", task.error) };
+    }
+}
+
+/// The plugins' payloads in Windows, as the machine's plugins want them, before their program starts.
+/// What goes wrong is said, and the machine runs on.
+fn keep_plugin_payloads(task: &mut Task) {
+    let told = {
+        let ask = |script: &str, seconds: u64| task.ask_guest(script, seconds);
+        crate::plugins::keep_payloads(task.context, &task.machine, &task.context.notes_folder(None), &ask)
+    };
+    for note in told {
         task.error = if task.error.is_empty() { note } else { format!("{} {note}", task.error) };
     }
 }

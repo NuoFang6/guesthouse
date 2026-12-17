@@ -3,5 +3,11 @@ What you allow here is what Guesthouse hands it. It doesn't limit what its progr
 It sees when the machine starts, restarts and stops.
 It can talk to its own program in the guest, over control (a serial port) and bulk (TCP port 43241 in the guest).
 It gives the machine USB devices from its list, and takes them back: 045e:* (Xbox pads) and 28de:1142.
+It installs its own program in Windows.
+bin/bridge-service.exe runs as a Windows service, as SYSTEM, which can do anything in Windows.
+bin/notify.exe runs as whoever signs in to Windows.
+Windows' firewall lets this PC reach bulk.
+It runs deps/usb-driver-setup.exe /S once, as SYSTEM, when it installs.
+deps/usb-driver-setup.exe may ask for Windows to restart, which Guesthouse leaves to you.
 It moves the machine's virtual CPUs between this PC's cores.
 It opens the machine's screen, and can make it fill a monitor.

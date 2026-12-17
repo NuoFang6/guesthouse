@@ -4,7 +4,8 @@
 //!
 //! - A TCP port is a forward on QEMU's own network from a loopback port QEMU picks, as the agent's
 //!   and the helpers' are, so two machines never ask for the same port of this PC. The plugin is told
-//!   which port QEMU picked, as QEMU's monitor says, and connects to it itself.
+//!   which port QEMU picked, as QEMU's monitor says, and connects to it itself. Windows' firewall lets
+//!   it in from this PC's end of that network and from nothing else (`actions::plugin_firewall`).
 //! - A serial port is a port of a virtio-serial device of the plugins' own, beside the agent's, which
 //!   QEMU listens for on a socket in the run folder. Guesthouse connects to the socket, checks that
 //!   the machine's own QEMU listens on it, and hands the plugin the connection. QEMU takes one
@@ -108,6 +109,29 @@ pub(super) fn plan<'a>(runs: impl IntoIterator<Item = &'a Runnable>) -> Vec<Plan
         }
     }
     planned
+}
+
+/// A rule Windows' firewall keeps for a plugin's TCP port, which lets this PC's end of QEMU's network
+/// reach it and nothing else. Its name is the plugin's id and the port's, after Guesthouse's own words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct FirewallRule {
+    pub name: String,
+    pub port: u16,
+}
+
+/// The rules for the TCP ports a start gives the machine's plugins, each that the plugin's Windows
+/// payload names in its `firewall`.
+pub fn firewall_rules(context: &Context, machine: &Machine) -> Vec<FirewallRule> {
+    let runs = runnable(context, machine);
+    let rule = |planned: &PlannedPort| {
+        let guest = planned.port.guest?;
+        let run = runs.iter().find(|run| run.entry.manifest.id == planned.plugin)?;
+        let windows = run.entry.manifest.guest.windows.as_ref()?;
+        let named = windows.firewall.contains(&planned.port.name);
+        named.then(|| FirewallRule { name: format!("{}.{}", planned.plugin, planned.port.name), port: guest })
+    };
+    plan(&runs).iter().filter_map(rule).collect()
 }
 
 /// Why a plugin's port isn't among those `plan` gives, in words for the plugin.

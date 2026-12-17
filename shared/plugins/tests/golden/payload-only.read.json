@@ -1,0 +1,28 @@
+{
+  "api": 1,
+  "id": "guest-fonts",
+  "name": "Guest fonts",
+  "version": "1.0.0",
+  "capabilities": [
+    "guest-install"
+  ],
+  "guest": {
+    "windows": {
+      "version": "1.0.0",
+      "service": "fonts-service.exe",
+      "account": "local-service",
+      "run_once": [
+        {
+          "program": "setup.exe",
+          "args": [
+            "/quiet"
+          ]
+        }
+      ],
+      "sha256": {
+        "fonts-service.exe": "8d50c2feb7ab837497cb1244199c19ae6d28256c81d197e7446fd6e55a564f14",
+        "setup.exe": "578319c91bf5096d2c04ebe67fa5f6228fb58d50bd4c617b05054710ac4ced9f"
+      }
+    }
+  }
+}

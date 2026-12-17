@@ -3,7 +3,8 @@
 
 mod common;
 
-use guesthouse_plugins_core::{Capability, Manifest, Run, SettingValue, sentences};
+use guesthouse_plugins_core::{Capability, Manifest, Run, SettingValue, guest_name, payload_file, sentences};
+use std::path::Path;
 
 fn said(text: &str) -> String {
     Manifest::parse(text).unwrap_err().to_string()
@@ -42,6 +43,24 @@ fn a_manifest_says_what_runs_and_what_it_asks_for() {
     );
     let external = Manifest::parse(&common::read("external.plugin.toml")).unwrap();
     assert_eq!(external.run(), Run::External);
+    let payload = Manifest::parse(&common::read("payload-only.plugin.toml")).unwrap();
+    assert_eq!(payload.run(), Run::Nothing);
+}
+
+#[test]
+fn a_payload_has_its_names_in_the_guest_and_one_digest_for_all_it_says() {
+    let payload = Manifest::parse(&common::read("payload-only.plugin.toml")).unwrap();
+    let mut windows = payload.guest.windows.unwrap();
+    assert_eq!(guest_name(&payload.id), "GuesthousePlugin_guest-fonts");
+    assert_eq!(
+        payload_file(Path::new("/plugins/guest-fonts"), "bin/setup.exe"),
+        Path::new("/plugins/guest-fonts/guest/windows/bin/setup.exe")
+    );
+    // What a guest keeps, so it is held here: a change installs every plugin's payload again.
+    let digest = windows.digest();
+    assert_eq!(digest, "1c3cc64aff74fc2de5fbf490accabf72e54d5c40f8368a7e9b952265fcb1abc6");
+    windows.run_once[0].args.push("/norestart".into());
+    assert_ne!(windows.digest(), digest, "every word of it counts");
 }
 
 #[test]
@@ -201,11 +220,55 @@ fn settings_rows_are_checked_and_take_typed_values() {
 }
 
 #[test]
+fn a_windows_payload_names_only_files_it_hashes() {
+    let payload = |body: &str| {
+        said(&format!(
+            "{HEAD}capabilities = [\"guest-install\"]\n[guest.windows]\nversion = \"1.0.0\"\n{body}"
+        ))
+    };
+    let hash = "0".repeat(64);
+    assert_eq!(
+        payload(&format!("service = \"svc.exe\"\n[guest.windows.sha256]\n\"other.exe\" = \"{hash}\"\n")),
+        "The plugin's service, svc.exe, has no SHA-256 in sha256."
+    );
+    assert_eq!(
+        payload(&format!("service = \"svc.bat\"\n[guest.windows.sha256]\n\"svc.bat\" = \"{hash}\"\n")),
+        "The plugin's service, svc.bat, is not an .exe file."
+    );
+    assert_eq!(
+        payload("service = \"svc.exe\"\n[guest.windows.sha256]\n\"svc.exe\" = \"ABC\"\n"),
+        "The SHA-256 of svc.exe is not 64 lowercase hex digits."
+    );
+    assert_eq!(
+        payload(&format!("[guest.windows.sha256]\n\"svc.exe\" = \"{hash}\"\n")),
+        "The plugin's Windows payload has nothing to run: it needs a service, a session program or an \
+         installer to run once."
+    );
+    assert_eq!(
+        payload(&format!(
+            "session = \"s.exe\"\naccount = \"system\"\n[guest.windows.sha256]\n\"s.exe\" = \"{hash}\"\n"
+        )),
+        "The plugin's Windows payload has an account, which only a service has."
+    );
+    assert_eq!(
+        payload(&format!(
+            "service = \"svc.exe\"\nfirewall = [\"bulk\"]\n[guest.windows.sha256]\n\"svc.exe\" = \"{hash}\"\n"
+        )),
+        "The plugin's firewall names bulk, which is not one of its TCP guest ports."
+    );
+    assert_eq!(
+        payload(&format!("service = \"svc.exe\"\n[guest.windows.sha256]\n\"..\\\\svc.exe\" = \"{hash}\"\n")),
+        "The plugin's payload file, \"..\\svc.exe\", is not a path inside its folder. A path is letters, \
+         digits and . _ - between forward slashes, at most 200 characters."
+    );
+}
+
+#[test]
 fn v1_rejects_deferred_features() {
     for field in ["nvidia_gpu_pv", "macos"] {
         assert!(said(&format!("{HEAD}[{field}]\n")).contains(field));
     }
-    for word in ["guest-install", "virtual-media", "adjust-memory"] {
+    for word in ["virtual-media", "adjust-memory"] {
         assert!(said(&format!("{HEAD}capabilities = ['{word}']\n")).contains(word));
     }
     for kind in ["button", "usb"] {
@@ -234,5 +297,16 @@ fn targets_are_optional_distinct_guest_systems() {
         "targets=['ubuntu','unknown']",
     ] {
         assert!(Manifest::parse(&format!("{HEAD}{bad}")).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_windows_payload_cannot_claim_other_guests() {
+    let payload = common::read("payload-only.plugin.toml");
+    for targets in ["", "targets=['windows']"] {
+        Manifest::parse(&format!("{targets}\n{payload}")).unwrap();
+    }
+    for targets in ["targets=['ubuntu']", "targets=['windows','macos']"] {
+        assert_eq!(said(&format!("{targets}\n{payload}")), "A Windows payload can only target windows.");
     }
 }
