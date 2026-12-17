@@ -538,12 +538,15 @@ impl WaylandScreen {
         }
         self.painter.layout_bar(&mut self.session.bar, self.width as f32);
 
+        // The parent is also the Vulkan swapchain surface. Its buffers are in
+        // device pixels, but the compositor configures logical window units.
+        // Keep the destination current even when Vulkan owns the next commit.
+        if let Some(vp) = &self.parent_viewport {
+            vp.set_destination(self.width, self.height);
+        }
         if let (Some(surf), Some(buf)) = (&self.surface, &self.parent_black_buf)
             && !self.use_vulkan
         {
-            if let Some(vp) = &self.parent_viewport {
-                vp.set_destination(self.width, self.height);
-            }
             if let Some(comp) = &self.compositor {
                 let opaque = comp.create_region(qh, ());
                 opaque.add(0, 0, self.width, self.height);
