@@ -10,7 +10,7 @@ use crate::failure::{Failure, Result};
 use crate::gpu_identity::{Shown, maker_name, read_state as read_identity, write_state as write_identity};
 use crate::gpu_maker::GpuMaker;
 use crate::limits::{cores_range, ram_field};
-use crate::machine::{Kind, Machine, SCREENS, read_refresh};
+use crate::machine::{Kind, Machine, SCREENS, macos_rates, read_refresh};
 use crate::network::{Forward, Mode, Protocol, read_port};
 use crate::network_settings::{
     add_forward, read_forward, remove_forward, set_bridge, set_dns, set_network, set_only_through,
@@ -93,6 +93,18 @@ fn start_snapshots(text: &str) -> Result<u32> {
             Failure(format!("{START_SNAPSHOTS} is off, or how many to keep, from 1 to {most}."))
         }),
     }
+}
+
+fn check_display(context: &Context, machine: &Machine, key: &str) -> Result<()> {
+    if machine.macos() {
+        must_be_off(context, machine)?;
+        if !crate::macos_part::supports_display_modes(&context.paths) {
+            return Err(Failure::new("Changing the display needs a newer macOS part."));
+        }
+    } else if machine.kind != Kind::Windows {
+        return Err(Failure(format!("{key} is only for a Windows machine with GPU-PV or a macOS machine.")));
+    }
+    Ok(())
 }
 
 fn only_for_windows(machine: &Machine, key: &str) -> Result<()> {
@@ -329,15 +341,32 @@ pub(super) fn set(
             return Ok(());
         }
         "screen" => {
-            only_for_windows(&machine, key)?;
+            check_display(context, &machine, key)?;
             if !SCREENS.contains(&value) {
                 return Err(Failure(format!("The screen size must be one of {}.", SCREENS.join(", "))));
             }
-            value.clone_into(&mut machine.screen);
+            if machine.macos() {
+                machine.set_macos_screen_size(value);
+            } else {
+                value.clone_into(&mut machine.screen);
+            }
         }
         "refresh" => {
-            only_for_windows(&machine, key)?;
-            machine.refresh_hz = read_refresh(value)?;
+            check_display(context, &machine, key)?;
+            let hz = read_refresh(value)?;
+            if machine.macos() {
+                if !macos_rates(&machine.screen).contains(&hz) {
+                    let rates = macos_rates(&machine.screen)
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(Failure(format!("Available rates for {} are {rates} Hz.", machine.screen)));
+                }
+                machine.macos_refresh_hz = Some(hz);
+            } else {
+                machine.refresh_hz = hz;
+            }
         }
         "network" => {
             not_for_ubuntu(&machine)?;
@@ -445,7 +474,7 @@ pub(super) fn set(
         }
     }
     machine.save(context)?;
-    if matches!(key, "screen" | "refresh") {
+    if machine.kind == Kind::Windows && matches!(key, "screen" | "refresh") {
         apply_display(context, &machine, out)?;
     }
     said(out, key, value)?;
@@ -539,6 +568,10 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
             kept => format!("before every start, keeping the last {kept}"),
         };
         line(out, START_SNAPSHOTS, &kept)?;
+    }
+    if machine.macos() && crate::macos_part::supports_display_modes(&context.paths) {
+        line(out, "screen", &machine.screen)?;
+        line(out, "refresh", &format!("{} Hz", machine.screen_refresh_hz()))?;
     }
     if machine.kind == Kind::Windows {
         let cap =

@@ -142,6 +142,9 @@ pub struct Machine {
     pub screen: String,
     #[serde(default = "default_refresh")]
     pub refresh_hz: u32,
+    /// Older Macs stored the Windows default in refresh_hz but always ran at 60 Hz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_refresh_hz: Option<u32>,
     /// Wanted, that is: Windows only goes to HDR on a screen that can show it.
     #[serde(default)]
     pub hdr: bool,
@@ -374,6 +377,7 @@ impl Machine {
             ram_gib: default_ram(),
             screen: default_screen(),
             refresh_hz: default_refresh(),
+            macos_refresh_hz: None,
             hdr: false,
             vcache_pin: false,
             kind: Kind::Windows,
@@ -553,6 +557,24 @@ impl Machine {
         self.kind == Kind::Plain && !self.opencore.is_empty()
     }
 
+    /// Older Macs have the Windows default in refresh_hz. Also handle a saved
+    /// mode from a machine with different limits, without raising its rate.
+    pub fn screen_refresh_hz(&self) -> u32 {
+        if !self.macos() {
+            return self.refresh_hz;
+        }
+        let requested = self.macos_refresh_hz.unwrap_or(60);
+        macos_rates(&self.screen).iter().rev().copied().find(|&hz| hz <= requested).unwrap_or(60)
+    }
+
+    /// Save the size and any necessary rate reduction together.
+    pub fn set_macos_screen_size(&mut self, size: &str) {
+        size.clone_into(&mut self.screen);
+        if self.macos_refresh_hz.is_some() {
+            self.macos_refresh_hz = Some(self.screen_refresh_hz());
+        }
+    }
+
     /// The AMD card a Linux guest's GPU is to be, by its PCI address, if it has the GPU and it's AMD's.
     pub fn amd_card(&self) -> Option<&str> {
         let linux_gpu = self.wants_forwarded_gpu() || self.own_linux_gpu();
@@ -670,7 +692,10 @@ impl Machine {
         if !SCREENS.contains(&self.screen.as_str()) {
             found.push(format!("The screen size must be one of {}.", SCREENS.join(", ")));
         }
-        if !(MIN_REFRESH_HZ..=MAX_REFRESH_HZ).contains(&self.refresh_hz) {
+        if !(MIN_REFRESH_HZ..=MAX_REFRESH_HZ).contains(&self.refresh_hz)
+            || self.macos()
+                && self.macos_refresh_hz.is_some_and(|hz| !(MIN_REFRESH_HZ..=MAX_REFRESH_HZ).contains(&hz))
+        {
             found.push(refresh_limits());
         }
         for path in [&self.disk, &self.vars, &self.iso, &self.share] {
@@ -818,6 +843,15 @@ pub fn valid_id(id: &str) -> bool {
 
 pub fn refresh_limits() -> String {
     format!("The refresh rate must be a whole number from {MIN_REFRESH_HZ} to {MAX_REFRESH_HZ} Hz.")
+}
+
+/// Only the named presets verified for the headless display at this size.
+pub fn macos_rates(screen: &str) -> &'static [u32] {
+    match screen {
+        "1920x1080" => &[60, 90, 120, 144],
+        "2560x1440" => &[60, 90, 120],
+        _ => &[60],
+    }
 }
 
 /// The rate the user typed.

@@ -23,6 +23,8 @@ pub struct DisplayFacts {
     pub hdr: ScreenHdr,
     /// This build has the display driver to put in Windows.
     pub package: bool,
+    /// The installed macOS part offers the chosen size and rate to the guest.
+    pub macos_display_modes: bool,
     /// This PC's AMD cards, by PCI address, with what to call them. For a Linux guest, its Intel cards
     /// on the xe driver come after them, named as the experiment they are.
     pub amd_cards: Vec<(String, String)>,
@@ -51,6 +53,7 @@ impl DisplayFacts {
             driver: DriverState::default(),
             hdr: ScreenHdr::CantTell,
             package: false,
+            macos_display_modes: false,
             amd_cards: Vec::new(),
             render_cards: Vec::new(),
             windows: None,
@@ -98,6 +101,8 @@ pub fn read(context: &Context, machine: &Machine) -> DisplayFacts {
         },
         hdr: screen_hdr(context),
         package: DriverPackage::find(context).is_some(),
+        macos_display_modes: machine.macos()
+            && guesthouse_app_core::macos_part::supports_display_modes(&context.paths),
         amd_cards: if amd { linux_cards(context, machine) } else { Vec::new() },
         render_cards: if machine.android() {
             render

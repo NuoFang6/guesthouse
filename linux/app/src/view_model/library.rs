@@ -199,7 +199,7 @@ fn graphics(machine: &Machine) -> String {
 }
 
 fn machine_screen(machine: &Machine) -> String {
-    format!("{}, {} Hz", machine.screen, machine.refresh_hz)
+    format!("{}, {} Hz", machine.screen, machine.screen_refresh_hz())
 }
 
 fn network(machine: &Machine) -> &'static str {

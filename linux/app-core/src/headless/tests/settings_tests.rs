@@ -58,7 +58,7 @@ fn a_setting_a_kind_of_machine_does_not_have_is_refused() {
     assert_eq!(refused(&context, "set work vram 1"), "vram is only for a Windows machine with GPU-PV.");
     assert_eq!(
         refused(&context, "set work screen 1920x1080"),
-        "screen is only for a Windows machine with GPU-PV."
+        "screen is only for a Windows machine with GPU-PV or a macOS machine."
     );
     assert_eq!(
         refused(&context, "set desk network none"),
@@ -97,6 +97,54 @@ fn the_network_the_bridge_and_the_shared_folder_are_set_by_the_pages_calls() {
         refused(&context, &format!("set work share {}", scratch.path("home").display()))
             .starts_with("This folder can't be shared.")
     );
+}
+
+#[test]
+fn a_mac_keeps_its_screen_for_the_next_start_and_cannot_change_it_while_running() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let mut machine = make(&context, "mac", "Mac", Kind::Plain);
+    machine.opencore = "/d/opencore.qcow2".into();
+    machine.save(&context).unwrap();
+    let set = "set mac screen 2560x1440";
+    assert!(refused(&context, set).contains("newer macOS part"));
+    assert!(refused(&context, "set mac refresh 165").contains("newer macOS part"));
+    assert_eq!(load(&context, "mac").unwrap().screen, "1920x1080");
+    let part = crate::macos_part::folder(&context.paths);
+    fs::create_dir_all(&part).unwrap();
+    fs::write(part.join("display-modes"), "").unwrap();
+    assert_eq!(said(&context, set).1, Ok(()));
+    let shown = said(&context, "show mac").0;
+    assert!(shown.contains("screen    2560x1440\n"), "{shown}");
+    assert!(shown.contains("refresh   60 Hz\n"), "{shown}");
+    assert!(refused(&context, "set mac screen 800x600").contains("screen size"));
+    for (size, allowed) in
+        [("1920x1080", &[60, 90, 120, 144][..]), ("2560x1440", &[60, 90, 120][..]), ("3840x2160", &[60][..])]
+    {
+        assert_eq!(said(&context, &format!("set mac screen {size}")).1, Ok(()));
+        for hz in [30, 60, 90, 100, 120, 144, 165, 240, 360] {
+            let cmd = format!("set mac refresh {hz}");
+            if allowed.contains(&hz) {
+                assert_eq!(said(&context, &cmd).1, Ok(()));
+                assert_eq!(load(&context, "mac").unwrap().screen_refresh_hz(), hz);
+            } else {
+                let before = load(&context, "mac").unwrap().screen_refresh_hz();
+                assert!(refused(&context, &cmd).contains(size));
+                assert_eq!(load(&context, "mac").unwrap().screen_refresh_hz(), before);
+            }
+        }
+    }
+    assert_eq!(said(&context, set).1, Ok(()));
+    assert_eq!(load(&context, "mac").unwrap().screen_refresh_hz(), 60);
+    for value in ["29", "361", "fast"] {
+        assert_eq!(refused(&context, &format!("set mac refresh {value}")), crate::machine::refresh_limits());
+    }
+    running(&context, &machine, 40);
+    assert_eq!(refused(&context, "set mac screen 3840x2160"), "The VM must be off to change this.");
+    assert_eq!(refused(&context, "set mac refresh 120"), "The VM must be off to change this.");
+    let saved = load(&context, "mac").unwrap();
+    assert_eq!(saved.screen, "2560x1440");
+    assert_eq!(saved.screen_refresh_hz(), 60);
 }
 
 #[test]

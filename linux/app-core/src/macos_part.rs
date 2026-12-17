@@ -46,6 +46,11 @@ pub fn file(paths: &Paths, name: &str) -> PathBuf {
     folder(paths).join(name)
 }
 
+/// Older parts accept the resolution property but ignore it on the D-Bus display.
+pub fn supports_display_modes(paths: &Paths) -> bool {
+    file(paths, "display-modes").is_file()
+}
+
 fn whole(folder: &Path) -> bool {
     [REIMS_UTIL, MACOS_QEMU, MACOS_ROM].iter().all(|name| folder.join(name).exists())
         && folder.join(KEXTS_FOLDER).join(KEXT_SET).exists()

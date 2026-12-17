@@ -1,0 +1,23 @@
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index df4652a..6935fe1 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -5378,3 +5378,3 @@ struct HeadlessScreen {
+ /// (`geometry::offered_mode`, at least 1 by 1), [`FALLBACK_MODE`]'s where it gives none or a 0 in
+-/// either, at [`FALLBACK_MODE`]'s 60 Hz and with no scale.
++/// either. Only the headless presets tested for this size can override 60 Hz.
+ fn headless_mode(asked: Option<(u16, u16)>) -> Mode {
+@@ -5385,2 +5385,9 @@ fn headless_mode(asked: Option<(u16, u16)>) -> Mode {
+     let clamp = |v: u64| u32::try_from(v.max(1)).unwrap_or(u32::MAX);
++    let refresh_mhz = std::env::var("REIMS_VGPU_HEADLESS_HZ")
++        .ok()
++        .and_then(|s| s.parse::<u32>().ok())
++        .filter(|&hz| matches!((width, height, hz),
++            (1920, 1080, 90 | 120 | 144) | (2560, 1440, 90 | 120)))
++        .map_or(FALLBACK_MODE.refresh_mhz, |hz| hz * 1000);
++    log::info!("headless mode {width}x{height} at {refresh_mhz} mHz");
+     Mode {
+@@ -5388,2 +5395,3 @@ fn headless_mode(asked: Option<(u16, u16)>) -> Mode {
+         height: clamp(height),
++        refresh_mhz,
+         ..FALLBACK_MODE

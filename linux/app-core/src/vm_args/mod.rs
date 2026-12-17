@@ -176,6 +176,8 @@ pub struct VmPlan {
     pub cores: u32,
     pub ram: String,
     pub screen: String,
+    /// Reims needs the rate before the guest starts.
+    pub refresh_hz: u32,
     /// The disk image. Empty for a machine that starts from `system_drive`.
     pub disk: String,
     /// The drive of this PC the guest starts from in place of a disk image, which the app opens and
@@ -320,6 +322,7 @@ impl VmPlan {
                 .flatten(),
             cores: machine.cores,
             ram: format!("{}G", machine.ram_gib),
+            refresh_hz: machine.screen_refresh_hz(),
             // Its device takes any size, where the VGA only has the firmware's.
             screen: if machine.macos() || machine.android() {
                 machine.screen.clone()

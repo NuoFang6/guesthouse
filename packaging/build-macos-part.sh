@@ -11,12 +11,13 @@
 # a new one outside any home folder, as build-release.sh's is, and for the same reasons.
 set -eu
 
-PART=3
+PART=4
 ARCH=x86_64
 REIMS_UPSTREAM=https://github.com/steelbrain/reims-vgpu
-REIMS_COMMIT=818868564e31f9023c074f73840de97542592c91
+# This pair passes the requested resolution to the guest even without a native Reims window.
+REIMS_COMMIT=f9a14c1d3aa876be7991d70f436f8f634521db43
 # The QEMU that commit's vendor/qemu names, which is checked.
-REIMS_QEMU_COMMIT=010bf82714f00d0f2758671d4a81402a6d94767f
+REIMS_QEMU_COMMIT=0f7f65aea19155ce8cd3b9500cea69308dd0d64b
 UTIL_UPSTREAM=https://github.com/steelbrain/reims-util
 UTIL_COMMIT=84e5c98ae7fa6b0b68e7be690525dda29697ab34
 # Acidanthera's kexts that keep the guest's cores on one clock. On a host whose TSC Linux found
@@ -87,10 +88,16 @@ fetch_sources() {
         git -C "$tree" submodule update -q --init --depth 1 vendor/qemu
     [ "$(git -C "$tree/vendor/qemu" rev-parse HEAD)" = "$REIMS_QEMU_COMMIT" ] ||
         die "reims-vgpu's QEMU is not the commit it should be"
-    # The app gives every machine on QEMU's own network host-loopback=off, which this patch adds.
+    # Reims otherwise fixes the headless display at 60 Hz.
+    git -C "$tree" apply --reverse --check "$REPO/qemu/reims-headless-refresh.patch" 2>/dev/null ||
+        git -C "$tree" apply "$REPO/qemu/reims-headless-refresh.patch"
+    # The app gives machines on QEMU's network host-loopback=off. The D-Bus listener
+    # also needs to poll Reims at the requested rate rather than every 30 ms.
     # Applied once: a tree that has it already is left alone.
-    git -C "$tree/vendor/qemu" apply --reverse --check "$REPO/qemu/qemu-host-loopback.patch" 2>/dev/null ||
-        git -C "$tree/vendor/qemu" apply "$REPO/qemu/qemu-host-loopback.patch"
+    for patch in qemu-host-loopback reims-dbus-refresh; do
+        git -C "$tree/vendor/qemu" apply --reverse --check "$REPO/qemu/$patch.patch" 2>/dev/null ||
+            git -C "$tree/vendor/qemu" apply "$REPO/qemu/$patch.patch"
+    done
     [ -f "$tree/vendor/qemu/$FIRMWARE_SOURCE/src/Makefile" ] ||
         git -C "$tree/vendor/qemu" submodule update -q --init --depth 1 "$FIRMWARE_SOURCE"
 }
@@ -173,8 +180,8 @@ EOF
 write_version() {
     cat <<EOF
 Guesthouse's macOS part $PART, built from:
-reims-vgpu  $REIMS_UPSTREAM  $REIMS_COMMIT
-its QEMU    vendor/qemu in that tree  $REIMS_QEMU_COMMIT
+reims-vgpu  $REIMS_UPSTREAM  $REIMS_COMMIT with reims-headless-refresh.patch
+its QEMU    vendor/qemu in that tree  $REIMS_QEMU_COMMIT with host-loopback and D-Bus refresh patches
 reims-util  $UTIL_UPSTREAM  $UTIL_COMMIT
 Lilu        https://github.com/acidanthera/Lilu  $LILU_VERSION, its release zip
 CpuTscSync  https://github.com/acidanthera/CpuTscSync  $TSC_VERSION, its release zip
@@ -235,6 +242,8 @@ stage_part() {
     strip "$part/reims-util" "$part/qemu/bin/$QEMU_PROGRAM"
     copy_licences "$part/licences"
     write_version >"$part/VERSION"
+    # Earlier parts accept resolution= but always offer 1920x1080 over the D-Bus display.
+    touch "$part/display-modes"
     "$part/qemu/bin/$QEMU_PROGRAM" -device help | grep -q '"reims-graphics-pci"' ||
         die "the QEMU that was built has no reims-graphics-pci."
 }
@@ -270,10 +279,12 @@ write_sources_note() {
     cat <<EOF
 The source of everything in Guesthouse's macOS part $PART.
 
-reims-vgpu/     $REIMS_UPSTREAM at $REIMS_COMMIT, unmodified. The library in QEMU is built
-                from crates/, ReimsGraphics.rom from firmware/, and the kexts from guest/, whose
+reims-vgpu/     $REIMS_UPSTREAM at $REIMS_COMMIT, with recipes/reims-headless-refresh.patch.
+                The library in QEMU is built from crates/, ReimsGraphics.rom from firmware/,
+                and the kexts from guest/, whose
                 prebuilt/sources.toml names every file they were built from. vendor/qemu is its QEMU, at
-                $REIMS_QEMU_COMMIT, with what its build fetched into subprojects/. Its
+                $REIMS_QEMU_COMMIT, with recipes/qemu-host-loopback.patch,
+                recipes/reims-dbus-refresh.patch and what its build fetched into subprojects/. Its
                 $FIRMWARE_SOURCE is the source of efi-virtio.rom, and pc-bios/optionrom of the other
                 firmware in qemu/share/qemu.
 
@@ -311,7 +322,8 @@ stage_source() {
     mkdir -p "$source/kexts"
     cp "$OUT/clock-kexts/Lilu.zip" "$OUT/clock-kexts/CpuTscSync.zip" "$source/kexts/"
     cp "$REPO/packaging/Containerfile.macos" "$REPO/packaging/macos-configure-flags" \
-        "$REPO/packaging/build-macos-part.sh" "$source/recipes/"
+        "$REPO/packaging/build-macos-part.sh" "$REPO/qemu/reims-headless-refresh.patch" \
+        "$REPO/qemu/reims-dbus-refresh.patch" "$REPO/qemu/qemu-host-loopback.patch" "$source/recipes/"
     write_sources_note >"$source/SOURCES.txt"
 }
 

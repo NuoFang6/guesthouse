@@ -121,6 +121,7 @@ fn machine_from(
         ram_gib: carried.ram_gib,
         screen: carried.screen.clone(),
         refresh_hz: carried.refresh_hz,
+        macos_refresh_hz: if carried.macos() { carried.macos_refresh_hz } else { None },
         hdr: carried.hdr,
         kind: carried.kind,
         vram_gib: carried.vram_gib,

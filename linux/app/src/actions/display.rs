@@ -15,7 +15,7 @@ use guesthouse_app_core::context::Context;
 use guesthouse_app_core::display::{Driver, forget_note};
 use guesthouse_app_core::linux::amd::try_native_again;
 use guesthouse_app_core::machine::{
-    MAX_REFRESH_HZ, MIN_REFRESH_HZ, Machine, REFRESH_RATES, SCREENS, read_refresh,
+    MAX_REFRESH_HZ, MIN_REFRESH_HZ, Machine, REFRESH_RATES, SCREENS, macos_rates, read_refresh,
 };
 use guesthouse_app_core::remote_view::stream_clocks_changed;
 use guesthouse_app_core::settings::max_vram_gib_for;
@@ -99,7 +99,33 @@ pub fn act(app: &mut App, action: DisplayAction) {
     let Some(entry) = app.current() else { return };
     let (machine, slot) = (entry.machine.clone(), entry.status.slot);
     let id = machine.id.clone();
+    if machine.macos()
+        && matches!(
+            action,
+            DisplayAction::ChooseScreenSize(_)
+                | DisplayAction::ChooseRate(_)
+                | DisplayAction::ApplyCustomRate
+        )
+        && (entry.status.state != State::Off
+            || entry.status.busy
+            || !app.areas.display.facts.as_ref().is_some_and(|f| f.machine == id && f.macos_display_modes))
+    {
+        return;
+    }
     match action {
+        DisplayAction::ChooseScreenSize(n) if machine.macos() => {
+            let Some(&size) = SCREENS.get(n) else { return };
+            if size != machine.screen {
+                plain(app, &id, "screen size", move |machine| machine.set_macos_screen_size(size));
+            }
+        }
+        DisplayAction::ChooseRate(n) if machine.macos() => {
+            let Some(&hz) = macos_rates(&machine.screen).get(n) else { return };
+            if hz != machine.screen_refresh_hz() {
+                plain(app, &id, "refresh rate", move |machine| machine.macos_refresh_hz = Some(hz));
+            }
+        }
+        DisplayAction::ApplyCustomRate if machine.macos() => {}
         DisplayAction::ChooseScreenSize(n) => {
             let Some(size) = SCREENS.get(n) else { return };
             if *size != machine.screen {

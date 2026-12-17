@@ -5,9 +5,10 @@
 //! The device shows its screen on QEMU's console, so the viewer gets it through the D-Bus display as
 //! it gets a plain machine's, and the keyboard and pointer are QEMU's.
 
-use super::arguments::{MONITOR_SOCKETS, words};
+use super::arguments::words;
 use super::disk_node::{DiskOptions, disk_node};
 use super::forwarding_jail::{DEVICES, gpu_nodes};
+use super::qemu_jail::PID_FILE;
 use super::{Boot, VmPlan};
 use crate::linux::amd::AmdCard;
 use crate::linux::card::ForwardedCard;
@@ -23,6 +24,8 @@ const CPU: &str = "Skylake-Client-noTSX-IBRS,kvm=on,vendor=GenuineIntel,+invtsc,
                    +ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check";
 /// The key macOS reads from the system management controller of every Mac.
 const SMC: &str = "isa-applesmc,osk=ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc";
+/// Read by the headless display in the macOS part (qemu/reims-headless-refresh.patch).
+const RATE_VARIABLE: &str = "REIMS_VGPU_HEADLESS_HZ";
 const LOG_VARIABLE: &str = "REIMS_VGPU_LOG";
 const LOG_LEVEL: &str = "warn";
 const HOME_VARIABLE: &str = "HOME";
@@ -191,9 +194,9 @@ impl VmPlan {
     /// With a display of QEMU's the device opens no window of its own, and shows on the console.
     fn macos_outputs(&self) -> Vec<String> {
         let mut arguments = words(&["-display", "dbus,p2p=yes"]);
-        for socket in MONITOR_SOCKETS {
-            arguments
-                .extend(words(&["-qmp", &format!("unix:{},server=on,wait=off", self.in_run_folder(socket))]));
+        arguments.extend(self.monitor_arguments());
+        if self.passes_unix_sockets() {
+            arguments.extend(words(&["-pidfile", &self.in_run_folder(PID_FILE)]));
         }
         arguments.extend(words(&[
             "-serial",
@@ -242,7 +245,10 @@ impl VmPlan {
     /// The device's library says what goes wrong on QEMU's output, where a failed start is read from.
     pub(super) fn macos_environment(&self) -> Vec<(String, String)> {
         let Some(boot) = self.macos_boot() else { return Vec::new() };
-        let mut environment = vec![(LOG_VARIABLE.to_owned(), LOG_LEVEL.to_owned())];
+        let mut environment = vec![
+            (LOG_VARIABLE.to_owned(), LOG_LEVEL.to_owned()),
+            (RATE_VARIABLE.to_owned(), self.refresh_hz.to_string()),
+        ];
         // Outside a jail it has the user's own home, as any program does.
         if self.jail.is_some() {
             environment.push((HOME_VARIABLE.to_owned(), boot.home.display().to_string()));
@@ -363,10 +369,13 @@ mod tests {
             mac.qemu_environment(),
             [
                 set(LOG_VARIABLE, LOG_LEVEL),
+                set(RATE_VARIABLE, "60"),
                 set(MESA_CARD_VARIABLE, "10de:2b85"),
                 set(LOADER_CARD_VARIABLE, "0x10de:0x2b85")
             ]
         );
+        let faster = VmPlan { screen: "1920x1080".into(), refresh_hz: 144, ..mac };
+        assert!(faster.qemu_environment().contains(&set(RATE_VARIABLE, "144")));
         let plain = plan(Boot::Plain { iso: String::new() });
         assert!(plain.macos_arguments().is_none());
         assert!(plain.qemu_environment().is_empty());
@@ -405,6 +414,18 @@ mod tests {
         let devices: Vec<&PathBuf> =
             rules.paths.iter().filter(|(grant, _)| *grant == Grant::Device).map(|(_, path)| path).collect();
         assert!(!devices.iter().any(|path| path.ends_with("nvidia1")), "no other card's");
+    }
+
+    #[test]
+    fn a_mac_without_sound_uses_the_monitors_the_jail_already_opened() {
+        let mac = VmPlan { jail: Some(jail()), sound: None, ..plan(boot("")) };
+        let args = mac.qemu_arguments();
+        assert_eq!(args.iter().filter(|arg| *arg == "-mon").count(), 4);
+        assert!(!args.iter().any(|arg| arg == "-qmp"));
+        assert!(value_after(&args, "-pidfile").ends_with("/qemu.pid"));
+        let ordinary = plan(boot("")).qemu_arguments();
+        assert_eq!(ordinary.iter().filter(|arg| *arg == "-qmp").count(), 4);
+        assert!(!ordinary.iter().any(|arg| arg == "-pidfile"));
     }
 
     #[test]

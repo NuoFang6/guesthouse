@@ -1,0 +1,18 @@
+diff --git a/ui/dbus-listener.c b/ui/dbus-listener.c
+index 26ed84d..927db48 100644
+--- a/ui/dbus-listener.c
++++ b/ui/dbus-listener.c
+@@ -1278,2 +1278,4 @@ dbus_display_listener_new(const char *bus_name,
+     const DisplayChangeListenerOps *ops = &dbus_dcl_ops;
++    const char *rate = g_getenv("REIMS_VGPU_HEADLESS_HZ");
++    guint64 hz;
+     DBusDisplayListener *ddl;
+@@ -1315,2 +1317,8 @@ dbus_display_listener_new(const char *bus_name,
+ #endif
++    /* Reims reads the display on listener refresh. The default 30 ms
++     * GUI timer cannot keep up with the headless display. */
++    if (rate && g_ascii_string_to_unsigned(rate, 10, 60, 144, &hz, NULL) &&
++        (hz == 60 || hz == 90 || hz == 120 || hz == 144)) {
++        ddl->dcl.update_interval = 1000 / hz;
++    }
+     qemu_console_register_listener(con, &ddl->dcl, ops);

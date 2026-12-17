@@ -64,6 +64,21 @@ fn nothing_left(context: &Context) {
 }
 
 #[test]
+fn a_mac_keeps_its_display_mode_on_import() {
+    let scratch = Scratch::new();
+    let context = roomy_pc(&scratch);
+    let carried = Machine {
+        opencore: "opencore.qcow2".into(),
+        screen: "1920x1080".into(),
+        macos_refresh_hz: Some(120),
+        ..plain_settings()
+    };
+    let mac = machine_from(&context, &carried, "Mac", &mut Vec::new()).unwrap();
+    assert_eq!(mac.screen, "1920x1080");
+    assert_eq!(mac.screen_refresh_hz(), 120);
+}
+
+#[test]
 fn a_machine_exported_on_one_pc_is_whole_on_another() {
     let (here, there) = (Scratch::new(), Scratch::new());
     let (from, to) = (roomy_pc(&here), roomy_pc(&there));

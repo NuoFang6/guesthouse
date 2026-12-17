@@ -39,8 +39,69 @@ fn a_windows_machine_has_the_screen_size_row_with_its_size() {
     assert_eq!(screen.sizes, ["1920x1080", "2560x1440", "3840x2160"]);
     assert_eq!(screen.sizes[screen.chosen], app.entry("w11").unwrap().machine.screen);
     assert!(screen.can_edit);
-    // The GTK app has the row for Windows machines only.
     assert_eq!(model.machines[1].areas.display.screen, None);
+}
+
+#[test]
+fn macos_display_modes_need_a_capable_part_and_a_stopped_machine() {
+    let scratch = Scratch::new();
+    let mut mac = plain_linux(&scratch);
+    mac.opencore = scratch.path("opencore.qcow2").display().to_string();
+    let mut app = app_with(&scratch, vec![mac]);
+    let mut facts = DisplayFacts::unknown("plain");
+    app.areas.display.facts = Some(facts.clone());
+    assert!(area(&app, 0).screen.is_none() && area(&app, 0).rate.is_none());
+    act(&mut app, display(DisplayAction::ChooseRate(2)));
+    act(&mut app, display(DisplayAction::ChooseScreenSize(2)));
+    assert!(app.jobs.whats().is_empty());
+    facts.macos_display_modes = true;
+    app.areas.display.facts = Some(facts);
+    let shown = area(&app, 0);
+    assert!(shown.screen.unwrap().can_edit);
+    assert!(shown.display_rows.is_empty());
+    let rate = shown.rate.unwrap();
+    assert!(rate.can_edit);
+    assert_eq!(rate.chosen, 0);
+    assert_eq!(rate.labels, ["60 Hz", "90 Hz", "120 Hz", "144 Hz"]);
+    assert!(!rate.info.contains("Windows"));
+    assert_eq!(
+        area(&app, 0).screen.unwrap().sizes,
+        ["1920x1080 · up to 144 Hz", "2560x1440 · up to 120 Hz", "3840x2160 · 60 Hz"]
+    );
+    act(&mut app, display(DisplayAction::ChooseRate(3)));
+    run_jobs(&mut app);
+    assert_eq!(load(&app.context, "plain").unwrap().screen_refresh_hz(), 144);
+    act(&mut app, display(DisplayAction::ChooseScreenSize(1)));
+    run_jobs(&mut app);
+    let rate = area(&app, 0).rate.unwrap();
+    assert_eq!(rate.labels, ["60 Hz", "90 Hz", "120 Hz"]);
+    assert_eq!(rate.chosen, 2);
+    assert_eq!(load(&app.context, "plain").unwrap().macos_refresh_hz, Some(120));
+    act(&mut app, display(DisplayAction::ChooseScreenSize(2)));
+    run_jobs(&mut app);
+    let rate = area(&app, 0).rate.unwrap();
+    assert_eq!(rate.labels, ["60 Hz"]);
+    assert_eq!(rate.chosen, 0);
+    assert!(!rate.can_edit && rate.custom.is_none());
+    assert_eq!(load(&app.context, "plain").unwrap().macos_refresh_hz, Some(60));
+    assert!(crate::view_model::build(&app).machines[0].graphics_detail.contains("3840x2160, 60 Hz"));
+    // Even a queued action from the previous size or a Windows custom field cannot bypass the list.
+    act(&mut app, display(DisplayAction::ChooseRate(2)));
+    act(&mut app, display(DisplayAction::ChooseRate(6)));
+    app.areas.display.custom = Some(("plain".to_owned(), "100".to_owned()));
+    act(&mut app, display(DisplayAction::ApplyCustomRate));
+    assert!(app.jobs.whats().is_empty());
+    assert!(area(&app, 0).rate.unwrap().custom.is_none());
+    for (state, busy) in [(State::Running, false), (State::Off, true)] {
+        let status = &mut app.entry_mut("plain").unwrap().status;
+        status.state = state;
+        status.busy = busy;
+        assert!(!area(&app, 0).screen.unwrap().can_edit);
+        assert!(!area(&app, 0).rate.unwrap().can_edit);
+        act(&mut app, display(DisplayAction::ChooseRate(0)));
+        act(&mut app, display(DisplayAction::ChooseScreenSize(0)));
+        assert!(app.jobs.whats().is_empty());
+    }
 }
 
 #[test]

@@ -15,7 +15,7 @@ use guesthouse_app_core::android_setup::PLAY_NOTE;
 use guesthouse_app_core::card_choice::machines_choice;
 use guesthouse_app_core::display::Driver;
 use guesthouse_app_core::gpu_maker::GpuMaker;
-use guesthouse_app_core::machine::{Kind, Machine, REFRESH_RATES, SCREENS};
+use guesthouse_app_core::machine::{Kind, Machine, REFRESH_RATES, SCREENS, macos_rates};
 use guesthouse_app_core::screen::keys::{FULLSCREEN_KEYS, OVERLAY_KEYS};
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_ui::areas::display::{
@@ -87,6 +87,24 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DisplayArea) {
         area.rate = Some(rate(machine, status, custom, refused));
         area.display_rows = display_rows(machine, status, facts);
     }
+    if machine.macos() && facts.is_some_and(|facts| facts.macos_display_modes) {
+        area.screen = Some(ScreenSizeVm {
+            sizes: SCREENS
+                .iter()
+                .map(|size| {
+                    let rates = macos_rates(size);
+                    if let [only] = rates {
+                        format!("{size} · {only} Hz")
+                    } else {
+                        format!("{size} · up to {} Hz", rates[rates.len() - 1])
+                    }
+                })
+                .collect(),
+            chosen: SCREENS.iter().position(|size| *size == machine.screen).unwrap_or(0),
+            can_edit: is_off(status),
+        });
+        area.rate = Some(macos_rate(machine, status));
+    }
     area.viewer = Some(viewer(machine));
     area.gpu = gpu(machine, status, facts);
     area.graphics = Some(graphics(machine));
@@ -143,6 +161,27 @@ fn choice(
 /// Whether the VM is off, with nothing going on.
 fn is_off(status: &Status) -> bool {
     status.state == State::Off && !status.busy
+}
+
+fn macos_rate(machine: &Machine, status: &Status) -> RateVm {
+    let rates = macos_rates(&machine.screen);
+    let hz = machine.screen_refresh_hz();
+    RateVm {
+        chosen: rates.iter().position(|&rate| rate == hz).unwrap_or(0),
+        labels: rates.iter().map(|rate| format!("{rate} Hz")).collect(),
+        subtitle: if is_off(status) {
+            "The virtual display changes at the next start.".to_owned()
+        } else {
+            VM_MUST_BE_OFF.to_owned()
+        },
+        info:
+            "Changing the screen size can lower the refresh rate. The guest and viewer may draw fewer frames."
+                .to_owned(),
+        can_edit: is_off(status) && rates.len() > 1,
+        note: None,
+        note_is_error: false,
+        custom: None,
+    }
 }
 
 fn rate(machine: &Machine, status: &Status, custom: Option<String>, refused: Option<String>) -> RateVm {
