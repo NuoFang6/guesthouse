@@ -26,10 +26,10 @@
 # pkg-config finds libusb-1.0) for host USB passthrough, and --enable-tpm is always on for vTPM.
 set -eu
 
-# QEMU's master on 2026-11-24, which the patches were made and tried on.
+# QEMU v11.2.0 (2026-12-16), which all 24 Mac host patches apply cleanly on.
 QEMU_URL=https://gitlab.com/qemu-project/qemu.git
-QEMU_COMMIT=6bf90d4fc5027567cb704d7888f5ec792b4ed75a
-QEMU_TREE=eae25a2711be4d920f98d7ff5269e2a355fe88e3
+QEMU_COMMIT=88504569ca0b866453260fbc01f7990bbbf40b47
+QEMU_TREE=29199f00b05fbcda4a907e71076e42b8f9202a23
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)

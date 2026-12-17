@@ -1,6 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+index 5d6bb17..24c3f19 100644
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -53,7 +53,7 @@ public:
+     SM50_SHADER_COMMON_DATA common;
+     common.flags = {};
+     common.type = SM50_SHADER_COMMON;
+-    common.metal_version = SM50_SHADER_METAL_310;
++    common.metal_version = (SM50_SHADER_METAL_VERSION)device_->GetMetalVersion();
+     common.next = &rootsig;
+ 
+     if (HRESULT hr = InitializeShader(pDesc->CS, &shader_cs, &ref_cs); FAILED(hr))
 diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
-index 22b5ea5..368fa16 100644
+index 41ad598..49fba8c 100644
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
 @@ -251,6 +251,40 @@ MTLD3D12PipelineState::InitializeShader(
@@ -44,7 +57,22 @@ index 22b5ea5..368fa16 100644
  class MTLD3D12GraphicsPipelineStateImpl : public MTLD3D12Pageable<MTLD3D12GraphicsPipelineState> {
  protected:
    MTL_SHADER_REFLECTION ref_vs;
-@@ -471,10 +505,19 @@ public:
+@@ -309,6 +343,14 @@ public:
+       if (pDesc->BlendState.IndependentBlendEnable && renderTarget.LogicOpEnable)
+         return E_INVALIDARG;
+ 
++      if (renderTarget.LogicOpEnable) {
++        const auto op = static_cast<unsigned>(renderTarget.LogicOp);
++        if (op >= std::size(kLogicOpMap) || !RuxnKosmHasLogicOp())
++          return E_INVALIDARG;
++        info.logic_operation_enabled = true;
++        info.logic_operation = kLogicOpMap[op];
++      }
++
+       rt.write_mask = kColorWriteMaskMap[renderTarget.RenderTargetWriteMask];
+ 
+       if (rt.pixel_format == WMTPixelFormatRGB9E5Float)
+@@ -479,10 +521,19 @@ public:
        return E_NOTIMPL;
      }
  
@@ -64,7 +92,7 @@ index 22b5ea5..368fa16 100644
  
      if (pDesc->HS.pShaderBytecode || pDesc->DS.pShaderBytecode) {
        ERR("CreatePipelineState: Tess not supported");
-@@ -492,10 +535,16 @@ public:
+@@ -500,10 +551,16 @@ public:
      SM50_SHADER_COMMON_DATA common;
      common.flags = {};
      common.type = SM50_SHADER_COMMON;
@@ -82,7 +110,7 @@ index 22b5ea5..368fa16 100644
        if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs)))
          return hr;
        SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
-@@ -730,7 +779,7 @@ public:
+@@ -741,7 +798,7 @@ public:
      SM50_SHADER_COMMON_DATA common;
      common.flags = {};
      common.type = SM50_SHADER_COMMON;
@@ -91,7 +119,7 @@ index 22b5ea5..368fa16 100644
      common.next = nullptr;
  
      if (pDesc->VS.pShaderBytecode && pDesc->GS.pShaderBytecode) {
-@@ -929,6 +978,11 @@ public:
+@@ -943,6 +1000,11 @@ public:
    }
  };
  
@@ -103,7 +131,7 @@ index 22b5ea5..368fa16 100644
  class MTLD3D12TessellationGraphicsPipelineStateImpl : public MTLD3D12GraphicsPipelineStateImpl {
  protected:
    MTL_SHADER_REFLECTION ref_hs;
-@@ -958,7 +1012,7 @@ public:
+@@ -972,7 +1034,7 @@ public:
      SM50_SHADER_COMMON_DATA common;
      common.flags = {};
      common.type = SM50_SHADER_COMMON;
@@ -112,7 +140,7 @@ index 22b5ea5..368fa16 100644
      common.next = nullptr;
  
      if (pDesc->VS.pShaderBytecode && pDesc->HS.pShaderBytecode && pDesc->DS.pShaderBytecode) {
-@@ -1158,6 +1212,27 @@ CreateGraphicsPipelineState(
+@@ -1175,6 +1237,27 @@ CreateGraphicsPipelineState(
  ) {
    InitReturnPtr(ppPipelineState);
    Com<MTLD3D12GraphicsPipelineStateImpl> pso;
@@ -505,7 +533,7 @@ index 0000000..c350d73
 +  }
 +};
 diff --git a/src/d3d12/d3d12_query_heap.cpp b/src/d3d12/d3d12_query_heap.cpp
-index 904c58f..1c79c54 100644
+index 75fef85..acc99e7 100644
 --- a/src/d3d12/d3d12_query_heap.cpp
 +++ b/src/d3d12/d3d12_query_heap.cpp
 @@ -18,6 +18,7 @@
@@ -516,46 +544,29 @@ index 904c58f..1c79c54 100644
  
  namespace dxmt {
  
-@@ -27,9 +28,39 @@ public:
+@@ -27,7 +28,13 @@ public:
  
    HRESULT
    Initialize(const D3D12_QUERY_HEAP_DESC *pDesc) {
 +    Type = pDesc->Type;
-+    Count = pDesc->Count;
+     query_count = pDesc->Count;
 +    if ((Type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP || Type == D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP) &&
-+        Count && RuxnKosmHasTimestamps()) {
-+      CounterHeap = RuxnNewCounterHeap(Count);
++        query_count && RuxnKosmHasTimestamps()) {
++      CounterHeap = RuxnNewCounterHeap(query_count);
 +      return CounterHeap ? S_OK : E_OUTOFMEMORY;
 +    }
-+    if (Type != D3D12_QUERY_HEAP_TYPE_OCCLUSION || !Count)
-+      return S_OK;
-+    for (uint64_t first = 0; first < Count; first += kPvgVisibilityResults) {
-+      WMTBufferInfo info{};
-+      info.memory.set(nullptr);
-+      info.length = std::min<uint64_t>(Count - first, kPvgVisibilityResults) * sizeof(uint64_t);
-+      info.options = WMTResourceHazardTrackingModeUntracked;
-+      PvgVisibilityBufferNext();
-+      WMT::Reference<WMT::Buffer> buffer = device_->GetMTLDevice().newBuffer(info);
-+      if (!buffer)
-+        return E_OUTOFMEMORY;
-+      if (info.memory.get())
-+        memset(info.memory.get(), 0, info.length);
-+      device_->RegisterResidency(buffer);
-+      Visibility.push_back(std::move(buffer));
-+    }
-     return S_OK;
-   }
  
-+  ~MTLD3D12QueryHeapImpl() {
-+    for (auto &buffer : Visibility)
-+      device_->UnregisterResidency(buffer);
+     /**
+     Two uint64_t are allocated for each occlusion query slot, one for binary occlusion.
+@@ -58,6 +65,8 @@ public:
+     }
+     query_heap = {};
+     query_heap_address = 0;
 +    if (CounterHeap)
 +      NSObject_release(CounterHeap);
-+  }
-+
+   }
+ 
    HRESULT
-   STDMETHODCALLTYPE
-   QueryInterface(REFIID riid, void **ppvObject) {
 diff --git a/src/d3d12/d3d12_root_signature.cpp b/src/d3d12/d3d12_root_signature.cpp
 index 7a24aac..a04af7d 100644
 --- a/src/d3d12/d3d12_root_signature.cpp
@@ -645,10 +656,10 @@ index 5d29ca1..bce88b9 100644
      return S_OK;
    };
 diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
-index ce23ea6..be5b71a 100644
+index 175fb70..a657c7d 100644
 --- a/src/d3d12/meson.build
 +++ b/src/d3d12/meson.build
-@@ -23,13 +23,19 @@ d3d12_src = [
+@@ -24,13 +24,19 @@ d3d12_src = [
  d3d12_ld_args      = ['-L' + windows_native_install_dir] # a nice trick to force relink
  d3d12_link_depends = []
  
@@ -819,122 +830,3 @@ index 7b29f1e..a61bdcf 100644
      }
    }
  }
-diff --git a/src/dxmt/dxmt_occlusion_query.hpp b/src/dxmt/dxmt_occlusion_query.hpp
-index 56e9e76..b01ddf3 100644
---- a/src/dxmt/dxmt_occlusion_query.hpp
-+++ b/src/dxmt/dxmt_occlusion_query.hpp
-@@ -156,6 +156,58 @@ private:
-   std::atomic<uint32_t> refcount_ = {0u};
- };
- 
-+#ifdef DXMT_PVG
-+// Over pvg the device writes visibility results only within 256 KiB of the
-+// start of the object a pass names, so a visibility buffer must start an
-+// object of its own: winemetal's RuxnVisibilityBufferNext makes the calling
-+// thread's next newBuffer one.
-+inline void
-+PvgVisibilityBufferNext() {
-+#ifdef _WIN64
-+  static auto next = (void(WINAPI *)(void))(void *)GetProcAddress(GetModuleHandleW(L"winemetal.dll"),
-+                                                                    "RuxnVisibilityBufferNext");
-+#else
-+  static auto next = (void(WINAPI *)(void))(void *)GetProcAddress(GetModuleHandleW(L"winemetal32.dll"),
-+                                                                    "RuxnVisibilityBufferNext");
-+#endif
-+  if (next)
-+    next();
-+}
-+
-+// What the device writes: 32768 results of 8 bytes.
-+constexpr uint64_t kPvgVisibilityResults = 32768;
-+
-+// Measured (pkg126, d3d12more occlusion): at the end of a render pass the
-+// device writes the results of a visibility buffer from its start up to
-+// the highest offset the pass used, zeros where the pass counted nothing,
-+// so a later pass with a higher offset wipes an earlier pass's results.
-+// Results are therefore handed out from the top of the window down: a
-+// later pass's highest offset is below every earlier one's.
-+inline uint64_t
-+PvgVisibilitySlot(uint64_t k) {
-+  return kPvgVisibilityResults - 1 - k;
-+}
-+
-+// The answer for a query whose samples were not (all) counted: visible, so
-+// nothing vanishes for want of a measurement.
-+constexpr uint64_t kPvgUnmeasuredVisible = 1ull << 24;
-+
-+// 1 (the default): every occlusion query answers visible, the stand-in;
-+// RUXNUMD_OCCLUSION=real, 0: counted (parked, not right yet); =raw, 2: as
-+// real, with no visible answer for queries that span render passes, to
-+// measure what the device does with them.
-+inline int
-+PvgOcclusionMode() {
-+  static int mode = -1;
-+  if (mode < 0) {
-+    char value[16] = {};
-+    DWORD n = GetEnvironmentVariableA("RUXNUMD_OCCLUSION", value, sizeof(value));
-+    mode = (n == 4 && !lstrcmpiA(value, "real")) ? 0 : (n == 3 && !lstrcmpiA(value, "raw")) ? 2 : 1;
-+  }
-+  return mode;
-+}
-+#endif
-+
- class VisibilityResultReadback {
- public:
-   VisibilityResultReadback(
-@@ -166,17 +218,37 @@ public:
-       queries(queries) {
-         visibility_result_heap_info.options = WMTResourceHazardTrackingModeUntracked;
-         visibility_result_heap_info.memory.set(nullptr);
--#ifdef __i386__
-+#if defined(__i386__) && !defined(DXMT_PVG)
-         visibility_result_heap_info.memory.set(wsi::aligned_malloc(num_results * sizeof(uint64_t), DXMT_PAGE_SIZE));
- #endif
-         visibility_result_heap_info.length = num_results * sizeof(uint64_t);
-+#ifdef DXMT_PVG
-+        // The whole window: result k lies at PvgVisibilitySlot(k).
-+        visibility_result_heap_info.length = kPvgVisibilityResults * sizeof(uint64_t);
-+        PvgVisibilityBufferNext();
-+#endif
-         visibility_result_heap = device.newBuffer(visibility_result_heap_info);
-       }
-   ~VisibilityResultReadback() {
-+#ifdef DXMT_PVG
-+    // Back into draw order; results past the window (never counted) and,
-+    // with RUXNUMD_OCCLUSION=visible, all of them answer visible rather than
-+    // reading 0, which would be "occluded".
-+    std::vector<uint64_t> ordered(num_results, kPvgUnmeasuredVisible);
-+    if (auto window = (uint64_t const *)visibility_result_heap_info.memory.get()) {
-+      if (PvgOcclusionMode() != 1)
-+        for (uint64_t k = 0; k < num_results && k < kPvgVisibilityResults; k++)
-+          ordered[k] = window[PvgVisibilitySlot(k)];
-+    }
-+    for (auto query : queries) {
-+      query->issue(seq_id, ordered.data(), num_results);
-+    }
-+#else
-     for (auto query : queries) {
-       query->issue(seq_id, (uint64_t *)visibility_result_heap_info.memory.get(), num_results);
-     }
--#ifdef __i386__
-+#endif
-+#if defined(__i386__) && !defined(DXMT_PVG)
-     wsi::aligned_free(visibility_result_heap_info.memory.get());
- #endif
-   }
-diff --git a/src/dxmt/dxmt_resource_initializer.hpp b/src/dxmt/dxmt_resource_initializer.hpp
-index 187df0b..446e0a9 100644
---- a/src/dxmt/dxmt_resource_initializer.hpp
-+++ b/src/dxmt/dxmt_resource_initializer.hpp
-@@ -26,7 +26,11 @@
- namespace dxmt {
- 
- constexpr size_t kResourceInitializerCpuCommandHeapSize = 0x100000; // 1MB
-+#ifdef DXMT_PVG
-+constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x800000; // 8MB, see kStagingBlockSize
-+#else
- constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x2000000; // 32MB
-+#endif
- constexpr size_t kResourceInitializerGpuUploadHeapAlignment = 256;
- constexpr size_t kResourceInitializerChunks = 2;
- 

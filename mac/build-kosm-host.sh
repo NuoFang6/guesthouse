@@ -20,8 +20,8 @@ set -eu
 # The commit of ruxnlabs/mesa whose Kosmodrom this Guesthouse speaks.
 # tests/kosm/check-protocol.sh checks both guest drivers' headers against this pin.
 MESA_URL=https://github.com/ruxnlabs/mesa.git
-MESA_COMMIT=e1a6b64fa42818947f0774efd2ed9077d2e7d6d0
-MESA_TREE=76d5cdc5276bba1eab5e77cde814bd07abd067ab
+MESA_COMMIT=e4af9b4919e0c5c209a0da4fa0cb86f99e5a1dd7
+MESA_TREE=bfd51fb98f9b0a2558254cc72e6a19ad32b2b9ac
 MAKO=1.3.10
 PYYAML=6.0.2
 
@@ -108,7 +108,7 @@ export MACOSX_DEPLOYMENT_TARGET=27.0
 bridge=$src/src/kosmickrisp/bridge
 host=$bridge/remote/host
 set -- -arch arm64 -std=c11 -O2 -DNDEBUG -fvisibility=hidden -Wall -Wno-unguarded-availability-new \
-    -DHAVE_PTHREAD -DUSE_GCC_ATOMIC_BUILTINS -DHAVE_STRUCT_TIMESPEC -DVK_ENABLE_BETA_EXTENSIONS \
+    -DHAVE_PTHREAD -DUSE_GCC_ATOMIC_BUILTINS -DHAVE___BUILTIN_FFSLL -DHAVE_STRUCT_TIMESPEC -DVK_ENABLE_BETA_EXTENSIONS \
     -I"$host" -I"$bridge" -I"$src/src/kosmickrisp/vulkan" -I"$src/include" -I"$src/src" \
     -I"$src/src/vulkan/runtime" -I"$src/src/vulkan/util" -I"$gen/src" -I"$gen/src/vulkan/util" \
     -I"$gen/src/util" -I"$gen/src/util/format" -ffile-prefix-map="$src/=mesa/"

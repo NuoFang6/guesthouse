@@ -1,0 +1,804 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index 7e07088..5c32b31 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -13,6 +13,8 @@
+ #include "llvm/IR/Instructions.h"
+ #include "llvm/IR/Module.h"
+ #include "llvm/Support/Error.h"
++#include "llvm/ADT/PostOrderIterator.h"
++#include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/Support/raw_ostream.h"
+ 
+ #include <string>
+@@ -55,16 +57,56 @@ Converter::Converter(EntryPoint const &entry, dxmt::dxbc::context &ctx) :
+   }
+ }
+ 
++// Translates the blocks of `F` (already given their AIR blocks and phis) in reverse post order,
++// so every value is translated before its uses even when DXC lays a block out before the block
++// that defines what it uses (loops do this). Unreachable blocks become `unreachable`.
++llvm::Error
++Converter::TranslateBlocks(const llvm::Function &F, llvm::BasicBlock *ReturnBB) {
++  // FIXME: remove const_cast
++  auto &Fn = const_cast<llvm::Function &>(F);
++  llvm::SmallPtrSet<llvm::BasicBlock *, 32> visited;
++  for (auto *BB : llvm::ReversePostOrderTraversal<llvm::Function *>(&Fn)) {
++    visited.insert(BB);
++    ir.SetInsertPoint(block_map_[BB]);
++    for (auto &Inst : *BB) {
++      if (isa<PHINode>(&Inst))
++        continue;
++      if (Inst.isTerminator()) {
++        if (auto err = TranslateTerminator(&Inst, ReturnBB))
++          return err;
++        break;
++      }
++      auto Result = TranslateInstruction(&Inst);
++      if (!Result)
++        return Result.takeError();
++      if (*Result && !(*Result)->getType()->isVoidTy())
++        value_map_[&Inst] = *Result;
++    }
++  }
++  for (auto &BB : Fn)
++    if (!visited.count(&BB)) {
++      ir.SetInsertPoint(block_map_[&BB]);
++      ir.CreateUnreachable();
++    }
++  return llvm::Error::success();
++}
++
+ llvm::Expected<llvm::BasicBlock *>
+ Converter::Run(llvm::BasicBlock *ReturnBB) {
+ 
+   auto PCFStart = pcf_ ? llvm::BasicBlock::Create(air.getContext(), "pcf_start", ctx.function) : nullptr;
+   auto PCFEnd = pcf_ ? llvm::BasicBlock::Create(air.getContext(), "pcf_end", ctx.function) : nullptr;
+ 
++  bool first_block = true;
+   if (entry.function) {
+     for (auto &BB : *entry.function) {
+       auto *NewBB = llvm::BasicBlock::Create(air.getContext(), "", ctx.function);
+       block_map_[&BB] = NewBB;
++      if (first_block) {
++        first_block = false;
++        ir.SetInsertPoint(NewBB);
++        PrepareAtomic64();
++      }
+       ir.SetInsertPoint(NewBB);
+       for (auto &Inst : BB) {
+         auto *PHI = dyn_cast<PHINode>(&Inst);
+@@ -74,24 +116,8 @@ Converter::Run(llvm::BasicBlock *ReturnBB) {
+       }
+     }
+ 
+-    // FIXME: remove const_cast
+-    for (auto &BB : *const_cast<llvm::Function *>(entry.function)) {
+-      ir.SetInsertPoint(block_map_[&BB]);
+-      for (auto &Inst : BB) {
+-        if (isa<PHINode>(&Inst))
+-          continue;
+-        if (Inst.isTerminator()) {
+-          if (auto err = TranslateTerminator(&Inst, pcf_ ? PCFStart : ReturnBB))
+-            return err;
+-          break;
+-        }
+-        auto Result = TranslateInstruction(&Inst);
+-        if (!Result)
+-          return Result.takeError();
+-        if (*Result && !(*Result)->getType()->isVoidTy())
+-          value_map_[&Inst] = *Result;
+-      }
+-    }
++    if (auto err = TranslateBlocks(*entry.function, pcf_ ? PCFStart : ReturnBB))
++      return err;
+   }
+ 
+   if (pcf_) {
+@@ -107,24 +133,8 @@ Converter::Run(llvm::BasicBlock *ReturnBB) {
+       }
+     }
+ 
+-    // FIXME: remove const_cast
+-    for (auto &BB : *const_cast<llvm::Function *>(pcf_)) {
+-      ir.SetInsertPoint(block_map_[&BB]);
+-      for (auto &Inst : BB) {
+-        if (isa<PHINode>(&Inst))
+-          continue;
+-        if (Inst.isTerminator()) {
+-          if (auto err = TranslateTerminator(&Inst, PCFEnd))
+-            return err;
+-          break;
+-        }
+-        auto Result = TranslateInstruction(&Inst);
+-        if (!Result)
+-          return Result.takeError();
+-        if (*Result && !(*Result)->getType()->isVoidTy())
+-          value_map_[&Inst] = *Result;
+-      }
+-    }
++    if (auto err = TranslateBlocks(*pcf_, PCFEnd))
++      return err;
+     ir.SetInsertPoint(PCFStart);
+     ir.CreateCondBr(
+         ir.CreateICmp(llvm::CmpInst::ICMP_EQ, ctx.resource.thread_id_in_patch, ir.getInt32(0)),
+@@ -368,7 +378,10 @@ Converter::Get(llvm::Value *Value) {
+       return Mapped.takeError();
+     return *Mapped;
+   }
+-  return unsupported("dxil: reference to untranslated Value");
++  std::string what;
++  llvm::raw_string_ostream os(what);
++  Value->print(os);
++  return unsupported("dxil: reference to untranslated Value:" + what.substr(0, 160));
+ }
+ 
+ llvm::Error
+@@ -642,8 +655,28 @@ Converter::TranslateInstruction(llvm::Instruction *Inst) {
+   }
+   case llvm::Instruction::Call:
+     return TranslateCall(*llvm::cast<llvm::CallInst>(Inst));
++  case llvm::Instruction::AtomicCmpXchg: {
++    auto *OldAtomic = llvm::cast<llvm::AtomicCmpXchgInst>(Inst);
++    if (OldAtomic->getCompareOperand()->getType()->isIntegerTy(64))
++      return EmitGroupsharedAtomic64(Inst);
++    auto Ptr = operand(0);
++    if (!Ptr)
++      return Ptr.takeError();
++    auto Cmp = operand(1);
++    if (!Cmp)
++      return Cmp.takeError();
++    auto New = operand(2);
++    if (!New)
++      return New.takeError();
++    return ir.CreateAtomicCmpXchg(
++        *Ptr, *Cmp, *New, OldAtomic->getAlign(), OldAtomic->getSuccessOrdering(), OldAtomic->getFailureOrdering(),
++        OldAtomic->getSyncScopeID()
++    );
++  }
+   case llvm::Instruction::AtomicRMW: {
+     auto *OldAtomic = llvm::cast<llvm::AtomicRMWInst>(Inst);
++    if (OldAtomic->getType()->isIntegerTy(64))
++      return EmitGroupsharedAtomic64(Inst);
+     auto Ptr = operand(0);
+     if (!Ptr)
+       return Ptr.takeError();
+@@ -761,6 +794,8 @@ Converter::GetTextureSampleType(Texture::SampleType SampleType) {
+   case Texture::sample_short:
+   case Texture::sample_ushort:
+     return ir.getInt16Ty();
++  case Texture::sample_ulong:
++    return ir.getInt64Ty();
+   }
+ }
+ 
+@@ -897,6 +932,7 @@ Converter::EmitDxilOp(CallInst &Call) {
+   case kOpSampleBias:
+   case kOpSampleCmp:
+   case kOpSampleCmpLevelZero:
++  case kOpSampleCmpLevel:
+   case kOpSampleGrad:
+     return EmitSample(Call, OpId);
+   case kOpTextureGather:
+@@ -1059,7 +1095,7 @@ Converter::EmitDxilOp(CallInst &Call) {
+     if (!Operand)
+       return Operand.takeError();
+     if (Operand.get()->getType()->getScalarType()->isIntOrIntVectorTy(64))
+-      return unsupported("dxil: 64-bit wave ops not supported");
++      return EmitWave64(Call, OpId);
+     auto Op = asU32(Call.getOperand(2));
+     if (!Op || *Op > 4)
+       return unsupported("dxil: invalid waveActiveOp op");
+@@ -1084,7 +1120,7 @@ Converter::EmitDxilOp(CallInst &Call) {
+     if (!Operand)
+       return Operand.takeError();
+     if (Operand.get()->getType()->getScalarType()->isIntOrIntVectorTy(64))
+-      return unsupported("dxil: 64-bit wave ops not supported");
++      return EmitWave64(Call, OpId);
+     auto Op = asU32(Call.getOperand(2));
+     if (!Op || *Op > 2)
+       return unsupported("dxil: invalid waveActiveBit op");
+@@ -1107,11 +1143,33 @@ Converter::EmitDxilOp(CallInst &Call) {
+     if (!Operand)
+       return Operand.takeError();
+     if (Operand.get()->getType()->getScalarType()->isIntOrIntVectorTy(64))
+-      return unsupported("dxil: 64-bit wave ops not supported");
++      return EmitWave64(Call, OpId);
+     return air.CreateSIMDBroadcastFirst(*Operand);
+   }
+   case kOpWaveActiveAllEqual:
+     return EmitWaveActiveAllEqual(Call);
++  case kOpWaveMatch:
++    return EmitWaveMatch(Call);
++  case kOpWaveMultiPrefixOp:
++    return EmitWaveMultiPrefix(Call);
++  case kOpWaveMultiPrefixBitCount:
++    return EmitWaveMultiPrefixBitCount(Call);
++  case kOpIsHelperLane:
++    return EmitIsHelperLane();
++  case kOpDot4AddI8Packed:
++  case kOpDot4AddU8Packed:
++    return EmitDot4AddPacked(Call, OpId == kOpDot4AddI8Packed);
++  case kOpDot2AddHalf:
++    return EmitDot2AddHalf(Call);
++  case kOpPack4x8:
++    return EmitPack4x8(Call);
++  case kOpUnpack4x8:
++    return EmitUnpack4x8(Call);
++  case kOpAttributeAtVertex:
++    return EmitAttributeAtVertex(Call);
++  case kOpInnerCoverage:
++    // fully-covered under conservative rasterization, which these pipelines do not do: never
++    return ir.getInt32(0);
+   case kOpMsad:
+     return EmitMSAD(Call);
+   case kOpBfi:
+@@ -1701,6 +1759,14 @@ Converter::EmitLoadInput(const CallInst &Call) {
+   if (*Element >= entry.inputs.size())
+     return unsupported("dxil: loadInput element index out of range");
+   const auto &signature = entry.inputs[*Element];
++  if (signature.semantic_kind == SemanticKind::ShadingRate)
++    return ir.getInt32(0); // D3D12_SHADING_RATE_1X1: Metal has no per-primitive shading rate
++  if (signature.semantic_kind == SemanticKind::Barycentrics) {
++    // SV_Barycentrics: Metal's barycentric_coord (at the pixel center for every interpolation mode)
++    if (ctx.resource.barycentric_arg == ~0u || *Component > 2)
++      return unsupported("dxil: barycentrics are not available");
++    return ir.CreateExtractElement(ctx.function->getArg(ctx.resource.barycentric_arg), (uint64_t)*Component);
++  }
+   if (signature.start_row < 0 || signature.start_col < 0)
+     return unsupported("dxil: input signature element is not mapped");
+   if (!ctx.resource.input.ptr_int4 || !ctx.resource.input.ptr_float4)
+@@ -1789,6 +1855,8 @@ Converter::EmitStoreOutput(const CallInst &Call) {
+     return unsupported("dxil: missing storeOutput value");
+   const auto &signature = entry.outputs[*Element];
+   auto *Stored = *Value;
++  if (signature.semantic_kind == SemanticKind::ShadingRate)
++    return (llvm::Value *)nullptr; // Metal has no per-primitive shading rate: dropped
+ 
+   switch (signature.semantic_kind) {
+   case SemanticKind::Position:
+@@ -1962,7 +2030,35 @@ Converter::EmitSample(const CallInst &Call, uint32_t OpId) {
+   }
+ 
+   llvm::Value *Value = nullptr, *Residency = nullptr;
+-  if (OpId == kOpSampleLevel) {
++  bool Implicit = OpId == kOpSample || OpId == kOpSampleBias || OpId == kOpSampleCmp;
++  if (Implicit && UsesQuadDerivatives()) {
++    // outside pixel shaders: gradients from the quad (nt/dxil_quad_derivs.cpp)
++    auto Gradients = QuadGradients(Coord);
++    if (!Gradients)
++      return Gradients.takeError();
++    auto [DX, DY] = *Gradients;
++    if (OpId == kOpSampleCmp) {
++      auto Reference = Get(Call.getArgOperand(10));
++      if (!Reference)
++        return Reference.takeError();
++      auto *Lod = LodFromGradients(Texture, TextureDescriptor->ResourceHandle, DX, DY);
++      std::tie(Value, Residency) = air.CreateSampleCmp(
++          Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, *Reference, Offset, sample_level{Lod}
++      );
++    } else {
++      if (OpId == kOpSampleBias) {
++        auto Bias = Get(Call.getArgOperand(10));
++        if (!Bias)
++          return Bias.takeError();
++        auto *Scale = air.CreateFPUnOp(AIRBuilder::exp2, *Bias);
++        auto *Splat = ir.CreateVectorSplat(cast<FixedVectorType>(DX->getType())->getNumElements(), Scale);
++        DX = ir.CreateFMul(DX, Splat);
++        DY = ir.CreateFMul(DY, Splat);
++      }
++      std::tie(Value, Residency) =
++          air.CreateSampleGrad(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, DX, DY, Offset);
++    }
++  } else if (OpId == kOpSampleLevel) {
+     auto Level = Get(Call.getArgOperand(10));
+     if (!Level)
+       return Level.takeError();
+@@ -1975,13 +2071,19 @@ Converter::EmitSample(const CallInst &Call, uint32_t OpId) {
+       return Bias.takeError();
+     std::tie(Value, Residency) =
+         air.CreateSample(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, sample_bias{*Bias});
+-  } else if (OpId == kOpSampleCmpLevelZero) {
++  } else if (OpId == kOpSampleCmpLevelZero || OpId == kOpSampleCmpLevel) {
+     auto Reference = Get(Call.getArgOperand(10));
+     if (!Reference)
+       return Reference.takeError();
++    llvm::Value *Level = air.getFloat(0);
++    if (OpId == kOpSampleCmpLevel) { // SM 6.7
++      auto Lod = Get(Call.getArgOperand(11));
++      if (!Lod)
++        return Lod.takeError();
++      Level = *Lod;
++    }
+     std::tie(Value, Residency) = air.CreateSampleCmp(
+-        Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, *Reference, Offset,
+-        sample_level{air.getFloat(0)}
++        Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, *Reference, Offset, sample_level{Level}
+     );
+   } else if (OpId == kOpSampleCmp) {
+     auto Reference = Get(Call.getArgOperand(10));
+@@ -2171,6 +2273,10 @@ Converter::EmitUnary(const CallInst &Call, uint32_t OpId) {
+   case kOpDerivFineY:
+     if (!(*Operand)->getType()->isFloatingPointTy())
+       return unsupported("dxil: derivative on a non-float operand");
++    if (UsesQuadDerivatives())
++      return QuadDerivative(
++          *Operand, OpId == kOpDerivCoarseY || OpId == kOpDerivFineY, OpId == kOpDerivCoarseX || OpId == kOpDerivCoarseY
++      );
+     return air.CreateDerivative(*Operand, OpId == kOpDerivCoarseY || OpId == kOpDerivFineY);
+   case kOpFAbs:
+     FPUnOp = AIRBuilder::fabs;
+@@ -2364,6 +2470,8 @@ Converter::EmitIsSpecialFloat(const CallInst &Call, uint32_t OpId) {
+ 
+ llvm::Expected<llvm::Value *>
+ Converter::EmitAtomicRMW(const CallInst &Call) {
++  if (Call.getType()->isIntegerTy(64))
++    return EmitAtomic64(Call, false);
+   auto Handle = ResolveHandleOperand(Call.getArgOperand(1));
+   if (!Handle)
+     return Handle.takeError();
+@@ -2462,6 +2570,8 @@ Converter::EmitAtomicRMW(const CallInst &Call) {
+ 
+ llvm::Expected<llvm::Value *>
+ Converter::EmitAtomicCmpXchg(const CallInst &Call) {
++  if (Call.getType()->isIntegerTy(64))
++    return EmitAtomic64(Call, true);
+   auto Handle = ResolveHandleOperand(Call.getArgOperand(1));
+   if (!Handle)
+     return Handle.takeError();
+@@ -2528,13 +2638,55 @@ Converter::EmitAtomicCmpXchg(const CallInst &Call) {
+   return ir.CreateExtractElement(Result, 0ull);
+ }
+ 
++// GetAttributeAtVertex: the input's value at vertex k of the primitive, from Metal's vertex_value
++// (the pixel signature declares the element per vertex, dxil_converter.cpp)
++llvm::Expected<llvm::Value *>
++Converter::EmitAttributeAtVertex(const CallInst &Call) {
++  auto Element = asU32(Call.getArgOperand(1));
++  auto Component = asU32(Call.getArgOperand(3));
++  if (!Element || !Component || *Element >= entry.inputs.size())
++    return unsupported("dxil: non-constant attributeAtVertex element");
++  auto Row = Get(Call.getArgOperand(2));
++  if (!Row)
++    return Row.takeError();
++  auto Vertex = Get(Call.getArgOperand(4));
++  if (!Vertex)
++    return Vertex.takeError();
++  const auto &signature = entry.inputs[*Element];
++  uint32_t Lane = (uint32_t)signature.start_col + *Component;
++  auto *Ty = Call.getType();
++  bool Integer = !Ty->isFloatingPointTy();
++  auto *Vec = Integer ? air.getIntTy(4) : air.getFloatTy(4);
++  auto *VertexIndex = ir.CreateZExt(*Vertex, ir.getInt32Ty());
++  auto at = [&](uint32_t Row) -> llvm::Expected<Value *> {
++    auto Found = ctx.resource.vertex_value_map.find((uint32_t)signature.start_row + Row);
++    if (Found == ctx.resource.vertex_value_map.end())
++      return unsupported("dxil: attributeAtVertex input is not per-vertex");
++    return ir.CreateExtractElement(
++        air.CreateGetVertexValue(ctx.function->getArg(Found->second), Vec, VertexIndex), (uint64_t)Lane
++    );
++  };
++  // a dynamic row picks among the element's rows
++  Value *Result = nullptr;
++  for (uint32_t R = 0; R < signature.rows; R++) {
++    auto V = at(R);
++    if (!V)
++      return V.takeError();
++    Result = Result ? ir.CreateSelect(ir.CreateICmpEQ(*Row, ir.getInt32(R)), *V, Result) : *V;
++  }
++  if (Ty->getScalarSizeInBits() < 32)
++    Result = Integer ? ir.CreateTrunc(Result, Ty) : ir.CreateFPTrunc(Result, Ty);
++  return Result;
++}
++
+ llvm::Expected<llvm::Value *>
+ Converter::EmitDiscard(const CallInst &Call) {
+   auto Cond = Get(Call.getArgOperand(1));
+   if (!Cond)
+     return Cond.takeError();
+-  if (Call.getNextNonDebugInstruction() && !Call.getNextNonDebugInstruction()->isTerminator())
+-    return unsupported("dxil: discard is not the last instruction in a basic block");
++  // discard (and clip) may sit anywhere in a block: what follows goes on in the continue block,
++  // which TranslateTerminator then names as the phi predecessor (it takes the insert block).
++  // The discarded invocation keeps running as a helper, as air.discard_fragment does on host GPUs.
+   auto *DiscardBB = llvm::BasicBlock::Create(air.getContext(), "discard", ctx.function);
+   auto *ContinueBB = llvm::BasicBlock::Create(air.getContext(), "continue", ctx.function);
+   ir.CreateCondBr(*Cond, DiscardBB, ContinueBB);
+@@ -2602,6 +2754,23 @@ Converter::EmitCalculateLOD(const CallInst &Call) {
+     );
+   }
+ 
++  if (UsesQuadDerivatives()) {
++    // outside pixel shaders: the level from the quad's gradients (nt/dxil_quad_derivs.cpp);
++    // clamped means clamped to the view's mip levels (the sampler's LOD range is not applied)
++    auto Gradients = QuadGradients(Coord);
++    if (!Gradients)
++      return Gradients.takeError();
++    auto *Lod = LodFromGradients(Texture, TextureDescriptor->ResourceHandle, Gradients->first, Gradients->second);
++    if (!*Clamped)
++      return Lod;
++    auto *Mips = ir.CreateUIToFP(
++        air.CreateTextureQuery(Texture, TextureDescriptor->ResourceHandle, Texture::num_mip_levels, nullptr),
++        ir.getFloatTy()
++    );
++    auto *Max = ir.CreateFSub(Mips, air.getFloat(1));
++    auto *Low = ir.CreateSelect(ir.CreateFCmpOLT(Lod, air.getFloat(0)), air.getFloat(0), Lod);
++    return ir.CreateSelect(ir.CreateFCmpOGT(Low, Max), Max, Low);
++  }
+   return air.CreateCalculateLOD(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, *Clamped);
+ }
+ 
+@@ -2639,6 +2808,8 @@ Converter::EmitReadLaneAt(const CallInst &Call, bool Quad) {
+   if (!LaneId)
+     return LaneId.takeError();
+ 
++  if (!Quad && (*Value)->getType()->getScalarSizeInBits() == 64)
++    return WaveShuffle(*Value, *LaneId);
+   return air.CreateShuffle(*Value, ir.CreateTrunc(*LaneId, ir.getInt16Ty()), Quad);
+ }
+ 
+@@ -2969,7 +3140,7 @@ Converter::EmitWaveActiveAllEqual(const CallInst &Call) {
+     return Operand.takeError();
+ 
+   if (Operand.get()->getType()->getScalarType()->isIntOrIntVectorTy(64))
+-    return unsupported("dxil: 64-bit wave ops not supported");
++    return EmitWave64(Call, kOpWaveActiveAllEqual);
+ 
+   auto *Value = *Operand;
+ 
+diff --git a/src/airconv/nt/dxil_converter_base.hpp b/src/airconv/nt/dxil_converter_base.hpp
+index f1516a8..d24312c 100644
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -8,6 +8,9 @@
+ #include "../dxil_metadata.hpp"
+ #include "air_builder.hpp"
+ #include "dxbc_binding_map.hpp"
++#include "dxil_atomic64.hpp"
++
++#include <optional>
+ 
+ namespace dxmt::dxbc {
+ struct context;
+@@ -49,6 +52,8 @@ private:
+   llvm::DenseMap<llvm::Constant *, llvm::Constant *> constant_map_;
+   llvm::DenseMap<llvm::GlobalVariable *, llvm::GlobalVariable *> global_map_;
+   llvm::DenseMap<const llvm::Value *, HandleInfo> handles_;
++  Atomic64Plan atomic64_;
++  llvm::GlobalVariable *tg_locks_ = nullptr;
+ 
+   llvm::Type *MapType(llvm::Type *Type);
+   llvm::Expected<llvm::Constant *> MapConstantExpr(llvm::ConstantExpr *Expr);
+@@ -74,6 +79,7 @@ private:
+   llvm::Value *GetSamplePos(llvm::Value *SampleCount, llvm::Value *Index);
+   llvm::Value *CreateGEPInt32WithBoundCheck(dxbc::BufferDescriptor &Buffer, llvm::Value *Index);
+ 
++  llvm::Error TranslateBlocks(const llvm::Function &F, llvm::BasicBlock *ReturnBB);
+   llvm::Error TranslateTerminator(llvm::Instruction *Inst, llvm::BasicBlock *ReturnBB);
+   llvm::Expected<llvm::Value *> TranslateInstruction(llvm::Instruction *Inst);
+   llvm::Expected<llvm::Value *> TranslateCall(llvm::CallInst &Call);
+@@ -106,6 +112,12 @@ private:
+   llvm::Expected<llvm::Value *> EmitAtomicRMW(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitAtomicCmpXchg(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitDiscard(const llvm::CallInst &Call);
++  llvm::Expected<llvm::Value *> EmitAttributeAtVertex(const llvm::CallInst &Call);
++  // packed 8-bit and half dot products, pack/unpack (SM 6.4, 6.6), nt/dxil_packed_ops.cpp
++  llvm::Expected<llvm::Value *> EmitDot4AddPacked(const llvm::CallInst &Call, bool Signed);
++  llvm::Expected<llvm::Value *> EmitDot2AddHalf(const llvm::CallInst &Call);
++  llvm::Expected<llvm::Value *> EmitPack4x8(const llvm::CallInst &Call);
++  llvm::Expected<llvm::Value *> EmitUnpack4x8(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitCalculateLOD(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitGetTextureSamplePos(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitReadLaneAt(const llvm::CallInst &Call, bool Quad);
+@@ -119,6 +131,45 @@ private:
+   llvm::Expected<llvm::Value *> EmitMSAD(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitBitfieldInsert(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitCbufferLoad(const llvm::CallInst &Call);
++
++  // derivatives outside pixel shaders, nt/dxil_quad_derivs.cpp
++  bool UsesQuadDerivatives() const;
++  llvm::Expected<std::pair<llvm::Value *, llvm::Value *>> QuadNeighbours(llvm::Value *V);
++  std::pair<llvm::Value *, llvm::Value *> QuadPosition();
++  llvm::Expected<std::pair<llvm::Value *, llvm::Value *>> QuadGradients(llvm::Value *V);
++  llvm::Expected<llvm::Value *> QuadDerivative(llvm::Value *V, bool YAxis, bool Coarse);
++  llvm::Value *LodFromGradients(const llvm::air::Texture &Tex, llvm::Value *Handle, llvm::Value *DX, llvm::Value *DY);
++
++  // wave operations Metal lacks, nt/dxil_wave_ext.cpp
++  llvm::Value *WordsEqual(llvm::Value *A, llvm::Value *B);
++  llvm::Value *WaveLaneIndex();
++  llvm::Value *WaveShuffle(llvm::Value *V, llvm::Value *Lane);
++  llvm::Value *WaveFoldLanes(llvm::Value *Init, llvm::function_ref<llvm::Value *(llvm::Value *, llvm::Value *)> Step);
++  llvm::Value *WaveCombine(uint32_t Op, bool Bitwise, bool Signed, llvm::Value *A, llvm::Value *B);
++  llvm::Value *WaveIdentity(uint32_t Op, bool Bitwise, bool Signed, llvm::Type *Ty);
++  llvm::Value *WaveReduceByLanes(uint32_t Op, bool Bitwise, bool Signed, bool Prefix, llvm::Value *V);
++  llvm::Expected<llvm::Value *> EmitWave64(const llvm::CallInst &Call, uint32_t OpId);
++  llvm::Expected<llvm::Value *> EmitWaveMatch(const llvm::CallInst &Call);
++  llvm::Expected<llvm::Value *> EmitWaveMultiPrefix(const llvm::CallInst &Call);
++  llvm::Expected<llvm::Value *> EmitWaveMultiPrefixBitCount(const llvm::CallInst &Call);
++  llvm::Expected<llvm::Value *> EmitIsHelperLane();
++
++  // 64-bit atomics, nt/dxil_atomic64.cpp
++  void PrepareAtomic64();
++  llvm::Expected<llvm::Value *> EmitAtomic64(const llvm::CallInst &Call, bool CompareExchange);
++  llvm::Expected<llvm::Value *> EmitGroupsharedAtomic64(llvm::Instruction *Inst);
++  llvm::Value *ApplyAtomic64(
++      std::optional<llvm::AtomicRMWInst::BinOp> Op, llvm::Value *Old, llvm::Value *Val, llvm::Value *Cmp
++  );
++  llvm::Value *WithLock64(
++      llvm::Value *Lock, llvm::air::MemFlags Memory, llvm::air::ThreadScope Scope,
++      llvm::function_ref<llvm::Value *()> Body
++  );
++  llvm::Value *LockIndex64(llvm::Value *Key, uint32_t Count);
++  llvm::Value *LockedHalves64(
++      llvm::Value *Lo, llvm::Value *Hi, llvm::Value *Lock, bool Groupshared,
++      std::optional<llvm::AtomicRMWInst::BinOp> Op, llvm::Value *Val, llvm::Value *Cmp
++  );
+ };
+ 
+ } // namespace dxmt::dxil
+diff --git a/src/airconv/nt/dxil_packed_ops.cpp b/src/airconv/nt/dxil_packed_ops.cpp
+new file mode 100644
+index 0000000..bccc9ac
+--- /dev/null
++++ b/src/airconv/nt/dxil_packed_ops.cpp
+@@ -0,0 +1,107 @@
++/*
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++// Packed arithmetic, all plain integer and float instructions:
++//   dot4add_i8packed / dot4add_u8packed and dot2add (SM 6.4),
++//   pack_u8/pack_s8/pack_clamp_u8/pack_clamp_s8 and unpack_u8u32/unpack_s8s32/... (SM 6.6).
++
++#include "dxil_constants.hpp"
++#include "dxil_converter_base.hpp"
++
++#include "llvm/IR/Constants.h"
++
++using namespace llvm;
++
++namespace dxmt::dxil {
++
++std::optional<uint32_t> asU32(Value *value);
++
++// acc + the dot product of the four bytes of a and b, signed or unsigned, wrapping in 32 bits
++llvm::Expected<Value *>
++Converter::EmitDot4AddPacked(const CallInst &Call, bool Signed) {
++  auto Acc = Get(Call.getArgOperand(1));
++  auto A = Get(Call.getArgOperand(2));
++  auto B = Get(Call.getArgOperand(3));
++  if (!Acc || !A || !B)
++    return unsupported("dxil: dot4AddPacked operands");
++  Value *Sum = *Acc;
++  for (unsigned i = 0; i < 4; i++) {
++    auto byte = [&](Value *V) {
++      auto *Byte = ir.CreateTrunc(ir.CreateLShr(V, 8 * i), ir.getInt8Ty());
++      return Signed ? ir.CreateSExt(Byte, ir.getInt32Ty()) : ir.CreateZExt(Byte, ir.getInt32Ty());
++    };
++    Sum = ir.CreateAdd(Sum, ir.CreateMul(byte(*A), byte(*B)));
++  }
++  return Sum;
++}
++
++// acc + a.x * b.x + a.y * b.y, halves multiplied in float
++llvm::Expected<Value *>
++Converter::EmitDot2AddHalf(const CallInst &Call) {
++  Value *Ops[5];
++  for (unsigned i = 0; i < 5; i++) {
++    auto V = Get(Call.getArgOperand(i + 1));
++    if (!V)
++      return V.takeError();
++    Ops[i] = i ? ir.CreateFPExt(*V, ir.getFloatTy()) : *V;
++  }
++  return ir.CreateFAdd(
++      Ops[0], ir.CreateFAdd(ir.CreateFMul(Ops[1], Ops[3]), ir.CreateFMul(Ops[2], Ops[4]))
++  );
++}
++
++// four values packed into the bytes of an i32: mode 0 truncates, 1 clamps to [0, 255], 2 to [-128, 127]
++llvm::Expected<Value *>
++Converter::EmitPack4x8(const CallInst &Call) {
++  auto Mode = asU32(Call.getArgOperand(1));
++  if (!Mode || *Mode > 2)
++    return unsupported("dxil: invalid pack4x8 mode");
++  Value *Packed = ir.getInt32(0);
++  for (unsigned i = 0; i < 4; i++) {
++    auto V = Get(Call.getArgOperand(2 + i));
++    if (!V)
++      return V.takeError();
++    Value *X = ir.CreateSExtOrTrunc(*V, ir.getInt32Ty());
++    if (*Mode != 0) {
++      auto *Low = ir.getInt32(*Mode == 1 ? 0 : -128), *High = ir.getInt32(*Mode == 1 ? 255 : 127);
++      X = ir.CreateSelect(ir.CreateICmpSLT(X, Low), Low, X);
++      X = ir.CreateSelect(ir.CreateICmpSGT(X, High), High, X);
++    }
++    Packed = ir.CreateOr(Packed, ir.CreateShl(ir.CreateAnd(X, ir.getInt32(0xff)), 8 * i));
++  }
++  return Packed;
++}
++
++// the four bytes of an i32, zero-extended (mode 0) or sign-extended (mode 1) to the result's type
++llvm::Expected<Value *>
++Converter::EmitUnpack4x8(const CallInst &Call) {
++  auto Mode = asU32(Call.getArgOperand(1));
++  if (!Mode || *Mode > 1)
++    return unsupported("dxil: invalid unpack4x8 mode");
++  auto Packed = Get(Call.getArgOperand(2));
++  if (!Packed)
++    return Packed.takeError();
++  auto *Ty = MapType(Call.getType());
++  auto *Element = Ty->getStructElementType(0);
++  Value *Result = UndefValue::get(Ty);
++  for (unsigned i = 0; i < 4; i++) {
++    auto *Byte = ir.CreateTrunc(ir.CreateLShr(*Packed, 8 * i), ir.getInt8Ty());
++    Result = ir.CreateInsertValue(Result, *Mode ? ir.CreateSExt(Byte, Element) : ir.CreateZExt(Byte, Element), i);
++  }
++  return Result;
++}
++
++} // namespace dxmt::dxil
+diff --git a/src/airconv/nt/dxil_quad_derivs.cpp b/src/airconv/nt/dxil_quad_derivs.cpp
+new file mode 100644
+index 0000000..8f9ca6e
+--- /dev/null
++++ b/src/airconv/nt/dxil_quad_derivs.cpp
+@@ -0,0 +1,146 @@
++/*
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++// SM 6.6 derivatives outside pixel shaders (compute): ddx/ddy, implicit-LOD Sample, SampleBias,
++// SampleCmp and CalculateLevelOfDetail.
++//
++// Metal has derivatives and implicit-LOD sampling only in fragment functions: in a kernel
++// air.dfdx is refused ("illegal functions") and an implicit-LOD sample_compare crashes the
++// Metal compiler (XPC_ERROR_CONNECTION_INTERRUPTED). D3D forms quads from the thread group:
++// with a 1D group (Y = Z = 1) from 4 consecutive SV_GroupIndex values, laid out [0 1; 2 3];
++// otherwise from 2x2 blocks of SV_GroupThreadID.xy. Metal's SIMD lanes are the linear thread
++// index, 32 to a group, so a quad's horizontal partner is quad_shuffle_xor 1, and its vertical
++// partner quad_shuffle_xor 2 (1D) or the lane one row away, simd_shuffle (2D, rows of a power of
++// two up to 16 threads, so two rows share a SIMD group). Samples take the gradients so computed
++// (sample_grad), or for comparisons a level computed from them.
++
++#include "dxil_constants.hpp"
++#include "dxil_converter_base.hpp"
++#include "../dxbc_converter.hpp"
++
++#include "llvm/IR/Constants.h"
++
++using namespace llvm;
++using llvm::air::AIRBuilder;
++using llvm::air::Texture;
++
++namespace dxmt::dxil {
++
++bool
++Converter::UsesQuadDerivatives() const {
++  return ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER;
++}
++
++llvm::Expected<std::pair<Value *, Value *>>
++Converter::QuadNeighbours(Value *V) {
++  uint32_t X = 1, Y = 1, Z = 1;
++  for (auto &Property : entry.properties)
++    if (Property.tag == EntryPropertyTag::NumThreads) {
++      X = Property.num_threads.x;
++      Y = Property.num_threads.y;
++      Z = Property.num_threads.z;
++    }
++  auto *Linear = air.CreateGetLocalLinearID();
++  bool Linear1D = Y == 1 && Z == 1;
++  if (Linear1D ? X % 4 != 0 : (X % 2 != 0 || Y % 2 != 0 || !isPowerOf2_32(X) || X > 16))
++    return unsupported(
++        "dxil: derivatives in a thread group of " + std::to_string(X) + "x" + std::to_string(Y) + "x" +
++        std::to_string(Z) + " threads"
++    );
++  auto *HNeighbour = air.CreateQuadShuffleXor(V, 1);
++  Value *VNeighbour;
++  if (Linear1D) {
++    VNeighbour = air.CreateQuadShuffleXor(V, 2);
++  } else {
++    auto *Lane = ir.CreateXor(ir.CreateAnd(Linear, ir.getInt32(31)), ir.getInt32(X));
++    VNeighbour = air.CreateShuffle(V, ir.CreateTrunc(Lane, ir.getInt16Ty()));
++  }
++  return std::make_pair(HNeighbour, VNeighbour);
++}
++
++// whether this thread is the right column (x odd) or the bottom row (y odd) of its quad
++std::pair<Value *, Value *>
++Converter::QuadPosition() {
++  uint32_t X = 1, Y = 1, Z = 1;
++  for (auto &Property : entry.properties)
++    if (Property.tag == EntryPropertyTag::NumThreads) {
++      X = Property.num_threads.x;
++      Y = Property.num_threads.y;
++      Z = Property.num_threads.z;
++    }
++  auto *Linear = air.CreateGetLocalLinearID();
++  auto *Right = ir.CreateICmpNE(ir.CreateAnd(Linear, ir.getInt32(1)), ir.getInt32(0));
++  auto *Bottom =
++      ir.CreateICmpNE(ir.CreateAnd(Linear, ir.getInt32(Y == 1 && Z == 1 ? 2 : X)), ir.getInt32(0));
++  return {Right, Bottom};
++}
++
++// fine derivatives of a float scalar or vector: right minus left column, bottom minus top row
++llvm::Expected<std::pair<Value *, Value *>>
++Converter::QuadGradients(Value *V) {
++  auto Neighbours = QuadNeighbours(V);
++  if (!Neighbours)
++    return Neighbours.takeError();
++  auto [Right, Bottom] = QuadPosition();
++  auto [H, Vert] = *Neighbours;
++  auto *DX = ir.CreateSelect(Right, ir.CreateFSub(V, H), ir.CreateFSub(H, V));
++  auto *DY = ir.CreateSelect(Bottom, ir.CreateFSub(V, Vert), ir.CreateFSub(Vert, V));
++  return std::make_pair(DX, DY);
++}
++
++llvm::Expected<Value *>
++Converter::QuadDerivative(Value *V, bool YAxis, bool Coarse) {
++  auto Gradients = QuadGradients(V);
++  if (!Gradients)
++    return Gradients.takeError();
++  Value *D = YAxis ? Gradients->second : Gradients->first;
++  if (!Coarse)
++    return D;
++  // coarse: the top row's ddx, the left column's ddy, for the whole quad
++  auto Neighbours = QuadNeighbours(D);
++  if (!Neighbours)
++    return Neighbours.takeError();
++  auto [Right, Bottom] = QuadPosition();
++  return ir.CreateSelect(YAxis ? Right : Bottom, YAxis ? Neighbours->first : Neighbours->second, D);
++}
++
++// the level of detail of gradients DX, DY (texture coordinates) on a texture: log2 of the longer
++// footprint in texels, as D3D computes it
++Value *
++Converter::LodFromGradients(const Texture &Tex, Value *Handle, Value *DX, Value *DY) {
++  unsigned N = cast<FixedVectorType>(DX->getType())->getNumElements();
++  Texture::Query Queries[3] = {Texture::width, Texture::height, Texture::depth};
++  bool Cube = Tex.kind == Texture::texturecube || Tex.kind == Texture::texturecube_array ||
++              Tex.kind == Texture::depthcube || Tex.kind == Texture::depthcube_array;
++  Value *LenX = air.getFloat(0), *LenY = air.getFloat(0);
++  for (unsigned i = 0; i < N; i++) {
++    // a cube's faces are width x width; its coordinates are a direction, scaled to the face
++    auto *Size = ir.CreateUIToFP(
++        air.CreateTextureQuery(Tex, Handle, Cube ? Texture::width : Queries[std::min(i, 2u)], ir.getInt32(0)),
++        ir.getFloatTy()
++    );
++    if (Cube)
++      Size = ir.CreateFMul(Size, air.getFloat(0.5f));
++    auto *A = ir.CreateFMul(ir.CreateExtractElement(DX, i), Size);
++    auto *B = ir.CreateFMul(ir.CreateExtractElement(DY, i), Size);
++    LenX = ir.CreateFAdd(LenX, ir.CreateFMul(A, A));
++    LenY = ir.CreateFAdd(LenY, ir.CreateFMul(B, B));
++  }
++  auto *Longest = ir.CreateSelect(ir.CreateFCmpOGT(LenX, LenY), LenX, LenY);
++  return ir.CreateFMul(air.CreateFPUnOp(AIRBuilder::log2, Longest), air.getFloat(0.5f));
++}
++
++} // namespace dxmt::dxil

@@ -117,7 +117,7 @@ index 5561a6c..a819c72 100644
      InputPayload, InputMeshGridProperties, InputMesh,
      /* kernel */
 diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
-index e8bf54a..bb9c61a 100644
+index 9c4b6f3..e08c3fb 100644
 --- a/src/airconv/airconv_public.h
 +++ b/src/airconv/airconv_public.h
 @@ -34,6 +34,22 @@ enum SM50_BINDING_INDEX: uint32_t {

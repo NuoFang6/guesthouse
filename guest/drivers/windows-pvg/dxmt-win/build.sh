@@ -46,7 +46,7 @@ ec_cc=$mingw/arm64ec-w64-mingw32-clang
 x64_cc=$mingw/x86_64-w64-mingw32-clang
 x86_cc=$mingw/i686-w64-mingw32-clang
 dxmt_clone=$root/.tools/src/dxmt
-dxmt_commit=faa73e4
+dxmt_commit=f9bff57
 
 mkdir -p "$out/gen" "$out/obj" "$out/obj-ec" "$out/obj-x86" "$out/arm64x" "$out/host" "$out/stick"
 
@@ -54,7 +54,7 @@ mkdir -p "$out/gen" "$out/obj" "$out/obj-ec" "$out/obj-x86" "$out/arm64x" "$out/
 if [ ! -d "$out/src" ]; then
 	test "$(git -C "$dxmt_clone" rev-parse --short=7 HEAD)" = "$dxmt_commit"
 	cp -c -R "$dxmt_clone" "$out/src"
-	for p in "$src/patches/dxmt-faa73e4/"*.diff "$src/patches/dxmt-windows-sharing.patch"; do
+	for p in "$src/patches/dxmt-f9bff57/"*.diff "$src/patches/dxmt-windows-sharing.patch"; do
 		git -C "$out/src" apply --intent-to-add "$p"
 	done
 fi
@@ -65,7 +65,7 @@ fi
 	export GIT_INDEX_FILE
 	trap 'rm -f "$GIT_INDEX_FILE"' EXIT
 	git -C "$out/src" read-tree "$dxmt_commit"
-	for p in "$src/patches/dxmt-faa73e4/"*.diff "$src/patches/dxmt-windows-sharing.patch"; do
+	for p in "$src/patches/dxmt-f9bff57/"*.diff "$src/patches/dxmt-windows-sharing.patch"; do
 		git -C "$out/src" apply --cached --whitespace=nowarn "$p"
 	done
 	git -C "$out/src" diff --exit-code > "$out/dxmt.diff.now" || {
@@ -110,11 +110,13 @@ fi
 # into a library by our own air2metallib (airconv's library writer, on the
 # Mac) and carried in winemetal as bytes (gen/helper_libraries.h).
 llvm_mac=$root/.tools/llvm15-mac
-# shellcheck disable=SC2046
-clang++ -std=c++17 -O1 -w -I"$llvm_mac/include" -I"$root/.tools/airconv-src/src/airconv" \
-	"$src/helpers/air2metallib.cpp" "$root/.tools/airconv-mac/lib/libairconv.a" -L"$llvm_mac/lib" \
-	$("$llvm_mac/bin/llvm-config" --libs irreader bitwriter core support asmparser bitreader) \
-	-lz -lcurses -lm -o "$out/host/air2metallib"
+if [ ! -x "$out/host/air2metallib" ]; then
+	# shellcheck disable=SC2046
+	clang++ -std=c++17 -O1 -w -I"$llvm_mac/include" -I"$root/.tools/airconv-src/src/airconv" \
+		"$src/helpers/air2metallib.cpp" "$root/.tools/airconv-mac/lib/libairconv.a" -L"$llvm_mac/lib" \
+		$("$llvm_mac/bin/llvm-config" --libs irreader bitwriter core support asmparser bitreader) \
+		-lz -lcurses -lm -o "$out/host/air2metallib"
+fi
 helper_names=
 for helper in "$src"/helpers/*.ll; do
 	"$out/host/air2metallib" "$helper" "$out/gen/$(basename "$helper" .ll).metallib"

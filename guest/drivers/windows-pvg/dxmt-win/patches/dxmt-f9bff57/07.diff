@@ -1,174 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-diff --git a/src/d3d12/d3d12_command_list_gs_compute.inc b/src/d3d12/d3d12_command_list_gs_compute.inc
-new file mode 100644
-index 0000000..0571f7e
---- /dev/null
-+++ b/src/d3d12/d3d12_command_list_gs_compute.inc
-@@ -0,0 +1,158 @@
-+// Included inside the command list class (DXMT_PVG): a draw with a
-+// pipeline whose geometry shader runs in compute
-+// (d3d12_pipeline_gs_compute.inc). A compute pass runs the vertex kernel
-+// over the draw's vertices and instances and the geometry kernel over its
-+// primitives, into scratch from the GPU heap; the render pass that follows
-+// (resumed with load actions, as after any dispatch) draws the result with
-+// one indexed indirect draw whose arguments the geometry kernel wrote. Per
-+// draw, the scratch is: GS_VS_OUTPUT vertices x instances x VS registers x
-+// 16, GS_VERTICES slots x vertices per slot x GS registers x 16,
-+// GS_INDICES slots x indices per slot x 4 (each from the allocator's
-+// temporary GPU blocks, at most 16 MiB a buffer object on the device), and
-+// GS_DRAW 20 bytes from the GPU heap; a draw whose scratch passes 16 MiB in
-+// one buffer is left out with a warning.
-+
-+  // Input primitives of `count` vertices or indices in the current topology;
-+  // 0 for one the kernels do not take (adjacency, patches).
-+  UINT
-+  GeometryInputPrimitives(UINT count) {
-+    switch (topology_) {
-+    case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:
-+      return count;
-+    case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
-+      return count / 2;
-+    case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
-+      return count > 1 ? count - 1 : 0;
-+    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
-+      return count / 3;
-+    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
-+      return count > 2 ? count - 2 : 0;
-+    default:
-+      return 0;
-+    }
-+  }
-+
-+  void
-+  BindComputeScratch(uint64_t offset, uint8_t index) {
-+    BindComputeBuffer(allocator_->gpu_heap_buffer_, offset, index);
-+  }
-+
-+  void
-+  BindComputeBuffer(WMT::Buffer buffer, uint64_t offset, uint8_t index) {
-+    auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-+    cmd.type = WMTComputeCommandSetBuffer;
-+    cmd.buffer = buffer;
-+    cmd.offset = offset;
-+    cmd.index = index;
-+  }
-+
-+  // Scratch of its own for one draw: a temporary GPU block. The device's
-+  // buffer objects are at most 16 MiB.
-+  static constexpr uint64_t kMostScratch = 16u << 20;
-+
-+  void
-+  DispatchKernel(WMT::ComputePipelineState kernel, WMTSize threads) {
-+    auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-+    cmd_setpso.type = WMTComputeCommandSetPSO;
-+    cmd_setpso.pso = kernel;
-+    cmd_setpso.threadgroup_size = {32, 1, 1};
-+    auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
-+    cmd.type = WMTComputeCommandDispatchThreads;
-+    cmd.size = threads;
-+  }
-+
-+  void
-+  DrawGeometryCompute(UINT Count, UINT Instances, UINT Start, INT BaseVertex, UINT StartInstance, bool Indexed) {
-+    auto pso = pso_graphics_.ptr();
-+    UINT primitives = GeometryInputPrimitives(Count);
-+    static bool said_topology, said_room;
-+
-+    if (!primitives || !Instances) {
-+      if (Count && !std::exchange(said_topology, true))
-+        WARN("Draw: a geometry shader in compute takes points, lines and triangles, lists and strips; left out");
-+      return;
-+    }
-+    uint64_t slots = (uint64_t)primitives * pso->gs_instances * Instances;
-+    uint64_t vs_out = (uint64_t)Count * Instances * pso->gs_vs_registers * 16;
-+    uint64_t vertices = slots * pso->gs_vertices_per_slot * pso->gs_registers * 16;
-+    uint64_t indices = slots * pso->gs_indices_per_slot * 4;
-+    if (vs_out > kMostScratch || vertices > kMostScratch || indices > kMostScratch ||
-+        1024 > allocator_->GPUHeapRoom()) {
-+      if (!std::exchange(said_room, true))
-+        WARN("Draw: a geometry shader in compute needs scratch of ", vs_out, ", ", vertices, " and ", indices,
-+             " bytes, past the 16 MiB of a buffer object; draws like it are left out");
-+      return;
-+    }
-+    auto [ArgsPtr, ArgsOffset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
-+    auto *args = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(ArgsPtr);
-+    args->VertexOrIndexCountPerInstance = Count;
-+    args->InstanceCount = Instances;
-+    args->StartVertexOrIndexLocation = Start;
-+    args->BaseVertexLocation = BaseVertex;
-+    args->StartInstanceLocation = StartInstance;
-+    args->IndexFormat = !Indexed ? DXGI_FORMAT_UNKNOWN
-+                        : index_type == WMTIndexTypeUInt16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
-+    args->IndexBuffer = Indexed ? index_buffer_address : 0;
-+    auto [VsOutBuffer, VsOutOffset] = allocator_->AllocateTempBuffer(vs_out ? vs_out : 16, 16);
-+    auto [VertBuffer, VertOffset] = allocator_->AllocateTempBuffer(vertices ? vertices : 16, 16);
-+    auto [IdxBuffer, IdxOffset] = allocator_->AllocateTempBuffer(indices ? indices : 16, 16);
-+    auto [DrawPtr, DrawOffset] = allocator_->AllocateGPUHeap(32, 16);
-+    memset(DrawPtr, 0, 32);  // 32 bytes of draw arguments, not frame data
-+
-+    // The compute pass: the application's next dispatch binds its own again.
-+    allocator_->InvalidateCurrentPass();
-+    auto compute = allocator_->AllocatePass<ComputeEncoderData>();
-+    compute->type = EncoderType::Compute;
-+    compute->cmd_head.type = WMTComputeCommandNop;
-+    compute->cmd_head.reserved[0] = 0;
-+    compute->cmd_head.next.set(0);
-+    compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
-+    compute->exact_residency = false;
-+    dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
-+    dirty_state_.set(DirtyState::ComputePipelineState);
-+    if (rootsig_graphics_) {
-+      BindComputeScratch(EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_),
-+                         SM50_BINDING_INDEX_ROOT_ARGUMENTS);
-+      BindComputeScratch(EncodeStaticSamplers(rootsig_graphics_.ptr()), SM50_BINDING_INDEX_STATIC_SAMPLERS);
-+    }
-+    auto [VbOffset, VbStride] = PopulateVertexBufferTable(1);
-+    if (VbStride)
-+      BindComputeScratch(VbOffset, SM50_BINDING_INDEX_VERTEX_BUFFER);
-+    if (Indexed && index_buffer) {
-+      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-+      cmd.type = WMTComputeCommandSetBuffer;
-+      cmd.buffer = index_buffer;
-+      cmd.offset = index_offset;
-+      cmd.index = 3;
-+    }
-+    BindComputeScratch(ArgsOffset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-+    BindComputeBuffer(VsOutBuffer, VsOutOffset, SM50_BINDING_INDEX_GS_VS_OUTPUT);
-+    BindComputeBuffer(VertBuffer, VertOffset, SM50_BINDING_INDEX_GS_VERTICES);
-+    BindComputeBuffer(IdxBuffer, IdxOffset, SM50_BINDING_INDEX_GS_INDICES);
-+    BindComputeScratch(DrawOffset, SM50_BINDING_INDEX_GS_DRAW);
-+    unsigned strip = is_strip_topology(topology_) ? 1 : 0;
-+    DispatchKernel(pso->gs_vertex_kernel[strip], {Count, Instances, 1});
-+    auto &barrier = allocator_->EncodeComputeCommand<wmtcmd_compute_memory_barrier>();
-+    barrier.type = WMTComputeCommandMemoryBarrier;
-+    barrier.scope = WMTBarrierScopeBuffers;
-+    DispatchKernel(pso->gs_geometry_kernel[strip], {primitives, pso->gs_instances, Instances});
-+
-+    // The draw, in a render pass resumed with load actions.
-+    if (PreDraw() == DrawCallStatus::Invalid)
-+      return;
-+    auto &cmd_vb = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-+    cmd_vb.type = WMTRenderCommandSetVertexBuffer;
-+    cmd_vb.buffer = VertBuffer;
-+    cmd_vb.offset = VertOffset;
-+    cmd_vb.index = SM50_BINDING_INDEX_GS_VERTICES;
-+    auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indexed_indirect>();
-+    cmd.type = WMTRenderCommandDrawIndexedIndirect;
-+    cmd.primitive_type = pso->gs_output_primitive == 3   ? WMTPrimitiveTypeTriangle
-+                         : pso->gs_output_primitive == 1 ? WMTPrimitiveTypeLine
-+                                                         : WMTPrimitiveTypePoint;
-+    cmd.index_type = WMTIndexTypeUInt32;
-+    cmd.index_buffer = IdxBuffer;
-+    cmd.index_buffer_offset = IdxOffset;
-+    cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
-+    cmd.indirect_args_offset = DrawOffset;
-+  }
 diff --git a/src/d3d12/d3d12_command_list_indirect_routes.inc b/src/d3d12/d3d12_command_list_indirect_routes.inc
 new file mode 100644
-index 0000000..79ec0af
+index 0000000..c032518
 --- /dev/null
 +++ b/src/d3d12/d3d12_command_list_indirect_routes.inc
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,343 @@
 +// Included inside the command list class (DXMT_PVG): ExecuteIndirect of
 +// draws with a pipeline that is not drawn as it stands, a geometry shader
 +// folded to N layers, a geometry shader in compute, or hull and domain
@@ -209,13 +45,7 @@ index 0000000..79ec0af
 +
 +  void
 +  BeginHelperComputePass() {
-+    allocator_->InvalidateCurrentPass();
-+    auto compute = allocator_->AllocatePass<ComputeEncoderData>();
-+    compute->type = EncoderType::Compute;
-+    compute->cmd_head.type = WMTComputeCommandNop;
-+    compute->cmd_head.reserved[0] = 0;
-+    compute->cmd_head.next.set(0);
-+    compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
++    auto compute = StartCommandListPass<ComputeEncoderData>();
 +    compute->exact_residency = false;
 +    dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
 +    dirty_state_.set(DirtyState::ComputePipelineState);
@@ -520,10 +350,10 @@ index 0000000..79ec0af
 +  }
 diff --git a/src/d3d12/d3d12_command_list_ts_native.inc b/src/d3d12/d3d12_command_list_ts_native.inc
 new file mode 100644
-index 0000000..ee50460
+index 0000000..f691583
 --- /dev/null
 +++ b/src/d3d12/d3d12_command_list_ts_native.inc
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,106 @@
 +// Included inside the command list class (DXMT_PVG): a draw with hull and
 +// domain shaders on Metal's tessellator (d3d12_pipeline_ts_native.inc). A
 +// compute pass runs the hull kernel over groups of patches and instances,
@@ -567,13 +397,7 @@ index 0000000..ee50460
 +    *reinterpret_cast<uint32_t *>(CountPtr) = patches;  // 4 bytes of draw state, not frame data
 +
 +    // The hull kernel's compute pass.
-+    allocator_->InvalidateCurrentPass();
-+    auto compute = allocator_->AllocatePass<ComputeEncoderData>();
-+    compute->type = EncoderType::Compute;
-+    compute->cmd_head.type = WMTComputeCommandNop;
-+    compute->cmd_head.reserved[0] = 0;
-+    compute->cmd_head.next.set(0);
-+    compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
++    auto compute = StartCommandListPass<ComputeEncoderData>();
 +    compute->exact_residency = false;
 +    dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
 +    dirty_state_.set(DirtyState::ComputePipelineState);
@@ -637,10 +461,14 @@ index 0000000..ee50460
 +    cmd.control_point_index_offset = 0;
 +  }
 diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
-index 57b0332..cbb0736 100644
+index 744adcb..28a549a 100644
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -23,7 +23,10 @@
+@@ -20,10 +20,14 @@
+ #include "com/com_pointer.hpp"
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
++#include "dxmt_occlusion_query.hpp"
  #include "dxgi_interfaces.h"
  #include "log/log.hpp"
  #include "util_env.hpp"
@@ -651,7 +479,7 @@ index 57b0332..cbb0736 100644
  #include "d3d10_1.h"
  #include "d3d11_4.h"
  
-@@ -35,6 +38,99 @@ const GUID kD3D12CommandQueueDownlevelUUID = {
+@@ -35,6 +39,99 @@ const GUID kD3D12CommandQueueDownlevelUUID = {
      0x38a8c5ef, 0x7ccb, 0x4e81, {0x91, 0x4f, 0xa6, 0xe9, 0xd0, 0x72, 0xc4, 0x94}
  };
  
@@ -751,7 +579,7 @@ index 57b0332..cbb0736 100644
  class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory> {
  
    D3D12_COMMAND_QUEUE_DESC desc_;
-@@ -186,7 +282,8 @@ public:
+@@ -196,7 +293,8 @@ public:
        const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_range_offsets, const UINT *range_tile_counts,
        D3D12_TILE_MAPPING_FLAGS flags
    ) {
@@ -761,7 +589,7 @@ index 57b0332..cbb0736 100644
    };
  
    void STDMETHODCALLTYPE CopyTileMappings(
-@@ -194,7 +291,7 @@ public:
+@@ -204,7 +302,7 @@ public:
        ID3D12Resource *src_resource, const D3D12_TILED_RESOURCE_COORDINATE *src_region_start_coordinate,
        const D3D12_TILE_REGION_SIZE *region_size, D3D12_TILE_MAPPING_FLAGS flags
    ) {
@@ -770,14 +598,21 @@ index 57b0332..cbb0736 100644
    };
  
    void STDMETHODCALLTYPE
-@@ -294,10 +391,33 @@ public:
-             render_pass_info.render_target_array_length = data->render_target_array_length;
-             render_pass_info.render_target_width = data->render_target_width;
-             render_pass_info.render_target_height = data->render_target_height;
-+            render_pass_info.visibility_buffer = data->visibility_buffer;
+@@ -219,7 +317,10 @@ public:
+         info.length = pCommandList->visibility_result_count * sizeof(uint64_t);
+         info.memory.set(nullptr);
+         info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
++        PvgVisibilityBufferNext();
+         visibility_buffer = device_->GetMTLDevice().newBuffer(info);
++        if (visibility_buffer && info.memory.get())
++          memset(info.memory.get(), 0, info.length);
+       }
+       EncoderData *current = pCommandList->entry;
+       while (current) {
+@@ -324,7 +425,29 @@ public:
            }
            auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
-           encoder.waitForFence(fence_, WMTRenderStageVertex);
+           encoder.waitForFence(fence_, WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh);
 -          encoder.encodeCommands(&data->cmd_head);
 +          std::vector<std::pair<obj_handle_t, uint32_t>> pass_resources;
 +          if (CollectPassResources(
@@ -805,7 +640,7 @@ index 57b0332..cbb0736 100644
            encoder.updateFence(fence_, WMTRenderStageFragment);
            encoder.endEncoding();
            break;
-@@ -315,7 +435,28 @@ public:
+@@ -342,7 +465,28 @@ public:
            auto data = static_cast<ComputeEncoderData *>(current);
            auto encoder = cmdbuf.computeCommandEncoder(false);
            encoder.waitForFence(fence_);
@@ -835,7 +670,7 @@ index 57b0332..cbb0736 100644
            encoder.updateFence(fence_);
            encoder.endEncoding();
            break;
-@@ -368,15 +509,29 @@ public:
+@@ -435,15 +579,29 @@ public:
  
    HRESULT STDMETHODCALLTYPE
    GetTimestampFrequency(UINT64 *pFrequency) {
@@ -870,18 +705,18 @@ index 57b0332..cbb0736 100644
  
    D3D12_COMMAND_QUEUE_DESC *STDMETHODCALLTYPE
 diff --git a/src/d3d12/d3d12_command_signature.cpp b/src/d3d12/d3d12_command_signature.cpp
-index 0a046e2..7102cd4 100644
+index ce756c7..725f1c7 100644
 --- a/src/d3d12/d3d12_command_signature.cpp
 +++ b/src/d3d12/d3d12_command_signature.cpp
-@@ -17,6 +17,7 @@
-  */
+@@ -18,6 +18,7 @@
  
  #include "com/com_pointer.hpp"
+ #include "d3d12_command_allocator.hpp"
 +#include <string>
  #include "d3d12_device.hpp"
  #include "d3d12_pageable.hpp"
  
-@@ -93,8 +94,84 @@ class MTLD3D12CommandSignatureImpl : public MTLD3D12Pageable<MTLD3D12CommandSign
+@@ -108,8 +109,84 @@ class MTLD3D12CommandSignatureImpl : public MTLD3D12Pageable<MTLD3D12CommandSign
  public:
    MTLD3D12CommandSignatureImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12CommandSignature>(pDevice) {}
  
@@ -966,7 +801,7 @@ index 0a046e2..7102cd4 100644
      std::stringstream source;
      D3D12_INDIRECT_ARGUMENT_TYPE side_effect = ~(D3D12_INDIRECT_ARGUMENT_TYPE){};
      UpdateRootArguments = false;
-@@ -323,8 +400,8 @@ public:
+@@ -418,8 +495,8 @@ public:
      auto lib = device_->GetMTLDevice().newLibraryWithSource(source.view(), err);
  
      if (!lib) {

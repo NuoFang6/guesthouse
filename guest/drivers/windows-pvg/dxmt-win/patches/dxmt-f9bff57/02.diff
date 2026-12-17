@@ -363,7 +363,7 @@ index 6133d85..78eae37 100644
  endif
 \ No newline at end of file
 diff --git a/src/airconv/nt/air_builder.cpp b/src/airconv/nt/air_builder.cpp
-index 60a40c6..e22e073 100644
+index 24c39c0..0d7eaeb 100644
 --- a/src/airconv/nt/air_builder.cpp
 +++ b/src/airconv/nt/air_builder.cpp
 @@ -298,6 +298,8 @@ AIRBuilder::getTexelType(const Texture &Texture) {

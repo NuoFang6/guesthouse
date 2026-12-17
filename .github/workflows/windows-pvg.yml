@@ -47,10 +47,10 @@ env:
   WDK_SHA256: dcd83a77c83ee3163fa07b26421c0b132af0ea446d391bda2e63ac6664a261a5
   SDK_SHA256: be1b419491607eae6f7c57844ebab39face9643c51e2af1d9176a3ba0d0b23fc
   SDK_ARM64_SHA256: f890c85f46cc76c094f30fa555a438a212ee3d36165bcd7afdca96bb52c9bc7a
-  LLVM_MINGW: llvm-mingw-20261117-ucrt-macos-universal
-  LLVM_MINGW_SHA256: 98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
-  DXMT_COMMIT: faa73e4a0686e432ce5d3bb99a02b5363d76885c
-  MESA_COMMIT: e1a6b64fa42818947f0774efd2ed9077d2e7d6d0
+  LLVM_MINGW: llvm-mingw-20261215-ucrt-macos-universal
+  LLVM_MINGW_SHA256: b4351e7d29b9b0a706802a29e9006b0c617e06608d8d781d521d463c783bf46c
+  DXMT_COMMIT: f9bff574266e135291e00099de2268738b1f72ce
+  MESA_COMMIT: e4af9b4919e0c5c209a0da4fa0cb86f99e5a1dd7
 
 jobs:
   build:
@@ -73,7 +73,7 @@ jobs:
           mkdir -p "$ROOT/.tools"
           cd "$ROOT/.tools"
           curl -fsSL --retry 3 -o llvm-mingw.tar.xz \
-            "https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/$LLVM_MINGW.tar.xz"
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/$LLVM_MINGW.tar.xz"
           echo "$LLVM_MINGW_SHA256  llvm-mingw.tar.xz" | shasum -a 256 -c -
           tar -xf llvm-mingw.tar.xz && mv "$LLVM_MINGW" llvm-mingw && rm llvm-mingw.tar.xz
       # Microsoft's packages, under Microsoft's licence: fetched for this build only.

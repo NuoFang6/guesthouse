@@ -408,10 +408,10 @@ index 3d8a1f2..e3ffacd 100644
  
  struct MTL_RENDER_TARGET_DESC {
 diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
-index 039c106..599afb2 100644
+index ef39940..9a40ca0 100644
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -43,12 +43,23 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+@@ -43,12 +43,21 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
    dxmt::mutex residency_lock_;
    WMT::Reference<WMT::ResidencySet> residency_set_;
    std::map<uint64_t, BufferAllocation *> interval_map_;
@@ -426,8 +426,6 @@ index 039c106..599afb2 100644
 +  WMT::Reference<WMT::Buffer> lock_table_;
 +  WMT::Reference<WMT::ComputePipelineState> indirect_expand_;
 +  bool indirect_expand_tried_ = false;
-+  WMT::Reference<WMT::ComputePipelineState> occlusion_binary_;
-+  bool occlusion_binary_tried_ = false;
 +  std::map<std::string, WMT::Reference<WMT::ComputePipelineState>> helper_kernels_;
 +  uint64_t lock_table_address_ = 0;
 +  WMTMetalVersion metal_version_ = WMTMetal310;
@@ -435,7 +433,7 @@ index 039c106..599afb2 100644
  public:
    MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL min_feature_level) :
        adapter_(adapter),
-@@ -66,14 +77,97 @@ public:
+@@ -66,16 +75,84 @@ public:
        return E_FAIL;
      }
      format_inspector_.Inspect(GetMTLDevice());
@@ -465,6 +463,8 @@ index 039c106..599afb2 100644
 +    lock_table_address_ = lock_info.gpu_address;
 +    RegisterResidency(lock_table_);
 +
+     mesh_icb_supported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+ 
      return S_OK;
    };
  
@@ -481,21 +481,6 @@ index 039c106..599afb2 100644
 +  WMTMetalVersion
 +  GetMetalVersion() override {
 +    return metal_version_;
-+  }
-+
-+  WMT::ComputePipelineState
-+  GetOcclusionBinaryPipeline() {
-+    std::unique_lock<dxmt::mutex> lock(residency_lock_);
-+    if (!occlusion_binary_tried_) {
-+      occlusion_binary_tried_ = true;
-+      WMT::Reference<WMT::Error> error;
-+      auto function = command_library.getLibrary().newFunction("dxmt_occlusion_binary");
-+      if (function)
-+        occlusion_binary_ = GetMTLDevice().newComputePipelineState(function, error);
-+      if (!occlusion_binary_)
-+        ERR("ResolveQueryData: no dxmt_occlusion_binary pipeline");
-+    }
-+    return occlusion_binary_;
 +  }
 +
 +  WMT::ComputePipelineState
@@ -533,7 +518,7 @@ index 039c106..599afb2 100644
    WMT::Device
    GetMTLDevice() {
      return adapter_->GetMTLDevice();
-@@ -243,7 +337,7 @@ public:
+@@ -245,7 +322,7 @@ public:
        D3D_FEATURE_LEVEL max_level = {};
        for (unsigned i = 0; i < out->NumFeatureLevels; i++)
          max_level = std::max(out->pFeatureLevelsRequested[i], max_level);
@@ -542,7 +527,7 @@ index 039c106..599afb2 100644
        return S_OK;
      }
      case D3D12_FEATURE_FORMAT_INFO:  {
-@@ -274,9 +368,7 @@ public:
+@@ -276,9 +353,7 @@ public:
        if (DataSize != sizeof(D3D12_FEATURE_DATA_SHADER_MODEL))
          return E_INVALIDARG;
        auto *out = reinterpret_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(pFeatureData);
@@ -553,9 +538,12 @@ index 039c106..599afb2 100644
        return S_OK;
      }
      case D3D12_FEATURE_D3D12_OPTIONS: {
-@@ -286,8 +378,9 @@ public:
+@@ -286,10 +361,11 @@ public:
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS *>(pFeatureData);
        out->DoublePrecisionFloatShaderOps = FALSE;
-       out->OutputMergerLogicOp = FALSE;
+-      out->OutputMergerLogicOp = FALSE;
++      out->OutputMergerLogicOp = RuxnKosmHasLogicOp();
        out->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
 -      out->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
 -      out->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_2;
@@ -565,7 +553,7 @@ index 039c106..599afb2 100644
        out->PSSpecifiedStencilRefSupported = TRUE;
        out->TypedUAVLoadAdditionalFormats = TRUE;
        out->ROVsSupported = TRUE;
-@@ -675,7 +768,17 @@ public:
+@@ -677,7 +753,17 @@ public:
        const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
        const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **resource
    ) {
@@ -584,7 +572,7 @@ index 039c106..599afb2 100644
    };
  
    HRESULT STDMETHODCALLTYPE
-@@ -848,7 +951,32 @@ public:
+@@ -850,7 +936,32 @@ public:
        D3D12_TILE_SHAPE *StandardTileShape, UINT *SubresourceTilingCount, UINT FirstSubresourceTiling,
        D3D12_SUBRESOURCE_TILING *SubresourceTilings
    ) {
@@ -618,7 +606,7 @@ index 039c106..599afb2 100644
    };
  
    LUID *STDMETHODCALLTYPE
-@@ -1147,7 +1275,9 @@ public:
+@@ -1149,7 +1260,9 @@ public:
        const D3D12_CLEAR_VALUE *OptimizedClearValue, ID3D12ProtectedResourceSession *pSession, REFIID riid,
        void **ppResource
    ) {
@@ -629,7 +617,7 @@ index 039c106..599afb2 100644
    }
  
    D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE
-@@ -1267,6 +1397,45 @@ public:
+@@ -1316,6 +1429,45 @@ public:
      return iter->second;
    }
  
@@ -676,10 +664,10 @@ index 039c106..599afb2 100644
    GetLib() {
      return command_library;
 diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
-index 0897a7d..97e4c18 100644
+index b5ef8da..cbd04e9 100644
 --- a/src/d3d12/d3d12_device.hpp
 +++ b/src/d3d12/d3d12_device.hpp
-@@ -104,8 +104,37 @@ public:
+@@ -105,8 +105,37 @@ public:
    uint32_t ParameterSlots;
    uint32_t const *SlotQwordOffsets;
  
@@ -717,7 +705,7 @@ index 0897a7d..97e4c18 100644
  };
  
  class MTLD3D12CommandSignature : public ID3D12CommandSignature {
-@@ -114,6 +143,26 @@ public:
+@@ -115,6 +144,26 @@ public:
    UINT UpdateRootArguments : 1;
    UINT UpdateVertexBuffers : 1;
    UINT UpdateIndexBuffer   : 1;
@@ -742,23 +730,23 @@ index 0897a7d..97e4c18 100644
 +  uint32_t DrawWords;
 +  std::vector<ExpandOp> ExpandOps;
  
-   WMT::Reference<WMT::RenderPipelineState> render_resolver;
-   WMT::Reference<WMT::ComputePipelineState> compute_resolver;
-@@ -124,6 +173,13 @@ public:
+   WMT::Reference<WMT::ComputePipelineState> resolver;
+ 
+@@ -124,9 +173,11 @@ public:
  
  class MTLD3D12QueryHeap : public ID3D12QueryHeap {
  public:
-+  // Occlusion heaps: visibility result buffers of up to 32768 64-bit
-+  // results each (what the device writes of one), query i in buffer
-+  // i / 32768, resident while the heap lives.
 +  D3D12_QUERY_HEAP_TYPE Type;
-+  uint32_t Count;
-+  std::vector<WMT::Reference<WMT::Buffer>> Visibility;
+   WMT::Reference<WMT::Buffer> query_heap;
+-  uint64_t query_heap_address;
+-  size_t query_count;
++  uint64_t query_heap_address = 0;
++  size_t query_count = 0;
 +  obj_handle_t CounterHeap = 0;
  };
  
  class MTLD3D12PipelineState : public ID3D12PipelineState {
-@@ -134,6 +190,8 @@ public:
+@@ -137,6 +188,8 @@ public:
    InitializeShader(D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl);
  };
  
@@ -767,7 +755,7 @@ index 0897a7d..97e4c18 100644
  class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
  public:
    uint32_t slot_mask = 0;
-@@ -147,6 +205,24 @@ public:
+@@ -150,6 +203,24 @@ public:
    uint32_t forced_sample_count;
    bool is_geometry = 0;
    bool is_tess = 0;
@@ -792,7 +780,7 @@ index 0897a7d..97e4c18 100644
    uint32_t tess_threads_per_patch;
  
    virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
-@@ -187,10 +263,37 @@ public:
+@@ -190,10 +261,34 @@ public:
  
    virtual BufferAllocation *LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) = 0;
  
@@ -819,9 +807,6 @@ index 0897a7d..97e4c18 100644
 +  // made on first use; null if this build lacks it.
 +  virtual WMT::ComputePipelineState GetIndirectExpandPipeline() = 0;
 +
-+  // Our binary-occlusion helper (helpers/dxmt_occlusion_binary.ll).
-+  virtual WMT::ComputePipelineState GetOcclusionBinaryPipeline() = 0;
-+
 +  // One of our helper kernels by name (winemetal's helper libraries, e.g.
 +  // helpers/ruxn_indirect_routes.metal), made on first use; null if this
 +  // build lacks it.
@@ -830,7 +815,7 @@ index 0897a7d..97e4c18 100644
    EventListener event_listener;
  
    WMT::Reference<WMT::DepthStencilState> default_depth_stencil_state;
-@@ -278,7 +381,7 @@ void PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_S
+@@ -283,7 +378,7 @@ void PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_S
  
  inline std::tuple<MTLD3D12RenderTargetDescriptorHeap *, UINT>
  GetRenderTargetHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
@@ -839,7 +824,7 @@ index 0897a7d..97e4c18 100644
    EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
    return {impl.extract<MTLD3D12RenderTargetDescriptorHeap>(), (UINT)impl.Descriptor};
  #else
-@@ -289,7 +392,7 @@ GetRenderTargetHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle)
+@@ -294,7 +389,7 @@ GetRenderTargetHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle)
  
  inline D3D12_CPU_DESCRIPTOR_HANDLE
  GetRenderTargetDescriptor(MTLD3D12RenderTargetDescriptorHeap *pHeap, UINT Index) {
@@ -848,7 +833,7 @@ index 0897a7d..97e4c18 100644
    return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
  #else
    IMPLEMENT_ME
-@@ -299,7 +402,7 @@ GetRenderTargetDescriptor(MTLD3D12RenderTargetDescriptorHeap *pHeap, UINT Index)
+@@ -304,7 +399,7 @@ GetRenderTargetDescriptor(MTLD3D12RenderTargetDescriptorHeap *pHeap, UINT Index)
  
  inline std::tuple<MTLD3D12DescriptorHeap *, UINT>
  GetShaderVisibleDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
@@ -857,7 +842,7 @@ index 0897a7d..97e4c18 100644
    EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
    return {impl.extract<MTLD3D12DescriptorHeap>(), (UINT)impl.Descriptor};
  #else
-@@ -310,7 +413,7 @@ GetShaderVisibleDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HAN
+@@ -315,7 +410,7 @@ GetShaderVisibleDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HAN
  
  inline D3D12_CPU_DESCRIPTOR_HANDLE
  GetShaderVisibleDescriptor(MTLD3D12DescriptorHeap *pHeap, UINT Index) {
@@ -866,7 +851,7 @@ index 0897a7d..97e4c18 100644
    return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
  #else
    IMPLEMENT_ME
-@@ -321,7 +424,7 @@ GetShaderVisibleDescriptor(MTLD3D12DescriptorHeap *pHeap, UINT Index) {
+@@ -326,7 +421,7 @@ GetShaderVisibleDescriptor(MTLD3D12DescriptorHeap *pHeap, UINT Index) {
  
  inline std::tuple<MTLD3D12SamplerDescriptorHeap *, UINT>
  GetSamplerDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
@@ -875,7 +860,7 @@ index 0897a7d..97e4c18 100644
    EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
    return {impl.extract<MTLD3D12SamplerDescriptorHeap>(), (UINT)impl.Descriptor};
  #else
-@@ -332,7 +435,7 @@ GetSamplerDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Ha
+@@ -337,7 +432,7 @@ GetSamplerDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Ha
  
  inline D3D12_CPU_DESCRIPTOR_HANDLE
  GetSamplerDescriptor(MTLD3D12SamplerDescriptorHeap *pHeap, UINT Index) {
@@ -904,16 +889,3 @@ index eb910d7..2a25dc6 100644
      info.size = size_aligned;
      info.sparse_page_size = WMTSparsePageSize16;
      info.type = WMTHeapTypePlacement;
-diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
-index 5d6bb17..24c3f19 100644
---- a/src/d3d12/d3d12_pipeline_compute.cpp
-+++ b/src/d3d12/d3d12_pipeline_compute.cpp
-@@ -53,7 +53,7 @@ public:
-     SM50_SHADER_COMMON_DATA common;
-     common.flags = {};
-     common.type = SM50_SHADER_COMMON;
--    common.metal_version = SM50_SHADER_METAL_310;
-+    common.metal_version = (SM50_SHADER_METAL_VERSION)device_->GetMetalVersion();
-     common.next = &rootsig;
- 
-     if (HRESULT hr = InitializeShader(pDesc->CS, &shader_cs, &ref_cs); FAILED(hr))

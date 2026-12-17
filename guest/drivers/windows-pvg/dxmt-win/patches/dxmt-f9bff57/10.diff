@@ -1,4 +1,123 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/dxmt/dxmt_occlusion_query.hpp b/src/dxmt/dxmt_occlusion_query.hpp
+index 56e9e76..b01ddf3 100644
+--- a/src/dxmt/dxmt_occlusion_query.hpp
++++ b/src/dxmt/dxmt_occlusion_query.hpp
+@@ -156,6 +156,58 @@ private:
+   std::atomic<uint32_t> refcount_ = {0u};
+ };
+ 
++#ifdef DXMT_PVG
++// Over pvg the device writes visibility results only within 256 KiB of the
++// start of the object a pass names, so a visibility buffer must start an
++// object of its own: winemetal's RuxnVisibilityBufferNext makes the calling
++// thread's next newBuffer one.
++inline void
++PvgVisibilityBufferNext() {
++#ifdef _WIN64
++  static auto next = (void(WINAPI *)(void))(void *)GetProcAddress(GetModuleHandleW(L"winemetal.dll"),
++                                                                    "RuxnVisibilityBufferNext");
++#else
++  static auto next = (void(WINAPI *)(void))(void *)GetProcAddress(GetModuleHandleW(L"winemetal32.dll"),
++                                                                    "RuxnVisibilityBufferNext");
++#endif
++  if (next)
++    next();
++}
++
++// What the device writes: 32768 results of 8 bytes.
++constexpr uint64_t kPvgVisibilityResults = 32768;
++
++// Measured (pkg126, d3d12more occlusion): at the end of a render pass the
++// device writes the results of a visibility buffer from its start up to
++// the highest offset the pass used, zeros where the pass counted nothing,
++// so a later pass with a higher offset wipes an earlier pass's results.
++// Results are therefore handed out from the top of the window down: a
++// later pass's highest offset is below every earlier one's.
++inline uint64_t
++PvgVisibilitySlot(uint64_t k) {
++  return kPvgVisibilityResults - 1 - k;
++}
++
++// The answer for a query whose samples were not (all) counted: visible, so
++// nothing vanishes for want of a measurement.
++constexpr uint64_t kPvgUnmeasuredVisible = 1ull << 24;
++
++// 1 (the default): every occlusion query answers visible, the stand-in;
++// RUXNUMD_OCCLUSION=real, 0: counted (parked, not right yet); =raw, 2: as
++// real, with no visible answer for queries that span render passes, to
++// measure what the device does with them.
++inline int
++PvgOcclusionMode() {
++  static int mode = -1;
++  if (mode < 0) {
++    char value[16] = {};
++    DWORD n = GetEnvironmentVariableA("RUXNUMD_OCCLUSION", value, sizeof(value));
++    mode = (n == 4 && !lstrcmpiA(value, "real")) ? 0 : (n == 3 && !lstrcmpiA(value, "raw")) ? 2 : 1;
++  }
++  return mode;
++}
++#endif
++
+ class VisibilityResultReadback {
+ public:
+   VisibilityResultReadback(
+@@ -166,17 +218,37 @@ public:
+       queries(queries) {
+         visibility_result_heap_info.options = WMTResourceHazardTrackingModeUntracked;
+         visibility_result_heap_info.memory.set(nullptr);
+-#ifdef __i386__
++#if defined(__i386__) && !defined(DXMT_PVG)
+         visibility_result_heap_info.memory.set(wsi::aligned_malloc(num_results * sizeof(uint64_t), DXMT_PAGE_SIZE));
+ #endif
+         visibility_result_heap_info.length = num_results * sizeof(uint64_t);
++#ifdef DXMT_PVG
++        // The whole window: result k lies at PvgVisibilitySlot(k).
++        visibility_result_heap_info.length = kPvgVisibilityResults * sizeof(uint64_t);
++        PvgVisibilityBufferNext();
++#endif
+         visibility_result_heap = device.newBuffer(visibility_result_heap_info);
+       }
+   ~VisibilityResultReadback() {
++#ifdef DXMT_PVG
++    // Back into draw order; results past the window (never counted) and,
++    // with RUXNUMD_OCCLUSION=visible, all of them answer visible rather than
++    // reading 0, which would be "occluded".
++    std::vector<uint64_t> ordered(num_results, kPvgUnmeasuredVisible);
++    if (auto window = (uint64_t const *)visibility_result_heap_info.memory.get()) {
++      if (PvgOcclusionMode() != 1)
++        for (uint64_t k = 0; k < num_results && k < kPvgVisibilityResults; k++)
++          ordered[k] = window[PvgVisibilitySlot(k)];
++    }
++    for (auto query : queries) {
++      query->issue(seq_id, ordered.data(), num_results);
++    }
++#else
+     for (auto query : queries) {
+       query->issue(seq_id, (uint64_t *)visibility_result_heap_info.memory.get(), num_results);
+     }
+-#ifdef __i386__
++#endif
++#if defined(__i386__) && !defined(DXMT_PVG)
+     wsi::aligned_free(visibility_result_heap_info.memory.get());
+ #endif
+   }
+diff --git a/src/dxmt/dxmt_resource_initializer.hpp b/src/dxmt/dxmt_resource_initializer.hpp
+index 187df0b..446e0a9 100644
+--- a/src/dxmt/dxmt_resource_initializer.hpp
++++ b/src/dxmt/dxmt_resource_initializer.hpp
+@@ -26,7 +26,11 @@
+ namespace dxmt {
+ 
+ constexpr size_t kResourceInitializerCpuCommandHeapSize = 0x100000; // 1MB
++#ifdef DXMT_PVG
++constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x800000; // 8MB, see kStagingBlockSize
++#else
+ constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x2000000; // 32MB
++#endif
+ constexpr size_t kResourceInitializerGpuUploadHeapAlignment = 256;
+ constexpr size_t kResourceInitializerChunks = 2;
+ 
 diff --git a/src/dxmt/dxmt_ring_bump_allocator.hpp b/src/dxmt/dxmt_ring_bump_allocator.hpp
 index 5c92d92..ecf9b76 100644
 --- a/src/dxmt/dxmt_ring_bump_allocator.hpp
@@ -218,7 +337,7 @@ index 96ced95..8fb0b95 100644
    }
  }
 diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
-index 97fffc7..659a5c0 100644
+index 97fffc7..53a68c5 100644
 --- a/src/winemetal/winemetal.h
 +++ b/src/winemetal/winemetal.h
 @@ -120,6 +120,9 @@ enum WMTResourceOptions : uint64_t {
@@ -344,10 +463,11 @@ index 97fffc7..659a5c0 100644
  struct wmtcmd_render_dxmt_tessellation_mesh_draw {
    enum WMTRenderCommandType type;
    uint16_t reserved[3];
-@@ -2148,4 +2215,10 @@ WINEMETAL_API void MTLTexture_getBytes(
+@@ -2148,4 +2215,11 @@ WINEMETAL_API void MTLTexture_getBytes(
      struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
  );
  
++WINEMETAL_API bool RuxnKosmHasLogicOp(void);
 +WINEMETAL_API bool RuxnKosmHasMesh(void);
 +WINEMETAL_API bool RuxnKosmHasTimestamps(void);
 +WINEMETAL_API uint64_t RuxnKosmTimestampFrequency(void);
