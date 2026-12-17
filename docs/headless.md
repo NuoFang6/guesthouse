@@ -58,6 +58,20 @@ NAME is a machine's id, or its name in any case. If a name fits two machines, it
 - A Windows machine with `auto-snapshot` on takes a snapshot first at a start when a change that can leave Windows unable to come up is due, as the app's Start does. See [A snapshot before a risky start](#a-snapshot-before-a-risky-start).
 - `log` says where the log is and shows the end of it. The log is one file for every machine, so the lines aren't sorted by machine.
 
+## Pausing a machine
+
+```
+guesthouse-vm pause NAME
+guesthouse-vm continue NAME
+```
+
+- `pause` holds a running machine where it is: its processors stop, and its memory, QEMU and its GPU's daemon stay as they are, so it takes no time to go on. It is listed as Paused. A second `pause` changes nothing. A machine being installed isn't paused, and nor is one on an NVIDIA or Intel card, as pause has only been tried on AMD's so far. A machine with no GPU and a macOS machine can be paused.
+- A Windows machine's GPU daemon is told it is paused once QEMU holds the guest, so none of the time limits on the guest's GPU work runs out however long it stays paused. On AMD cards, once work already on the card finishes, the daemon moves the guest's video memory into host RAM when enough host RAM is available, and restores its card placement on continue. If the daemon does not answer, the pause fails and the machine runs on, as a guest held with its limits running would have its GPU work stopped.
+- `continue` lets it go on. A Windows machine's GPU daemon is told first; if it does not answer, the machine goes on all the same and `continue` says so in a note, and the app, while it is open, tells the daemon again once it answers. The guest's clock is behind by as long as it was paused, so Guesthouse sets a Windows guest's clock through its agent; if that fails, the machine runs all the same and `continue` says so in a note. Other guests set theirs with their own time service.
+- While a machine is paused, `stop` continues it first so the guest hears the shutdown, and `off` cuts the power as it is. What needs the guest to answer, such as `idle`, `windows`, `app`, `recipe` or a snapshot, says the machine is paused rather than wait.
+- The app leaves a machine paused this way alone. One that QEMU holds for another reason is resumed by the app, as before. A paused machine that was let go some other way, such as `cont` sent to QEMU's monitor by hand, is brought back in line by both the app and `guesthouse-vm`.
+- Per-machine pause triggers can be set with `guesthouse-vm set NAME on-close default|keep|pause|shutdown`, `pause-on-sleep on|off` (holds a systemd-logind delay lock while the app is open), `idle-action off|pause|shutdown` (off by default; runs a detached watcher that outlives the app and never forces a shut down), and `idle-minutes 5..1440`.
+
 ## Reading how busy a machine is
 
 `idle` reads a running machine and says in plain words whether it would count as idle. It acts on nothing: no machine is paused or stopped, and no setting changes. It is the measuring half of stopping or parking a machine nobody uses, which does not exist yet. A reading takes a few seconds.

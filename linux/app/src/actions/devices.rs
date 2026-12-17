@@ -145,7 +145,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
         // What QEMU is started with changes only while the VM is off, as the GTK rows were greyed.
         DevicesAction::Toggle(DevicesSwitch::Sound | DevicesSwitch::VcachePin)
         | DevicesAction::Step(..)
-        | DevicesAction::Choose(..)
+        | DevicesAction::Choose(DevicesChoice::Profile, _)
             if !off => {}
         DevicesAction::Toggle(switch) => toggle(app, &machine, switch),
         DevicesAction::IconGlyph(glyph) => {
@@ -161,7 +161,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
             machine.icon_color = None;
         }),
         DevicesAction::Step(stepper, by) => step(app, &machine, stepper, by),
-        DevicesAction::Choose(DevicesChoice::OnClose, _) => {}
+        DevicesAction::Choose(DevicesChoice::OnClose, n) => choose_on_close(app, &machine, n),
         DevicesAction::Choose(DevicesChoice::Profile, n) => choose_profile(app, &machine, n),
         DevicesAction::Explain(row) => {
             let state = &mut app.areas.devices;
@@ -208,6 +208,19 @@ fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
             let on = !machine.start_with_pc;
             save(app, id, "start with this pc", move |machine| machine.start_with_pc = on);
         }
+        DevicesSwitch::PauseOnSleep => {
+            let current = app
+                .areas
+                .devices
+                .facts
+                .as_ref()
+                .filter(|f| f.machine == machine.id)
+                .map(|f| f.pause)
+                .unwrap_or_else(|| guesthouse_app_core::pause::read_settings(&app.context, machine));
+            let mut next = current;
+            next.pause_on_sleep = !current.pause_on_sleep;
+            save_pause_settings(app, machine, next);
+        }
         DevicesSwitch::VcachePin => {
             let on = !machine.vcache_pin;
             save(app, id, "v-cache pinning", move |machine| machine.vcache_pin = on);
@@ -218,7 +231,6 @@ fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
         }
         DevicesSwitch::AppWindows => apps::switch(app, machine),
         DevicesSwitch::Tpm
-        | DevicesSwitch::PauseOnSleep
         | DevicesSwitch::SecureBoot
         | DevicesSwitch::Tso
         | DevicesSwitch::MemoryGiveBack => {}
@@ -326,4 +338,30 @@ pub fn took(app: &mut App, msg: DevicesMsg) {
             usb::read(app);
         }
     }
+}
+
+fn choose_on_close(app: &mut App, machine: &Machine, index: usize) {
+    let Some(&action) = guesthouse_app_core::pause::OnClose::ALL.get(index) else { return };
+    let mut next = app
+        .areas
+        .devices
+        .facts
+        .as_ref()
+        .filter(|f| f.machine == machine.id)
+        .map(|f| f.pause)
+        .unwrap_or_else(|| guesthouse_app_core::pause::read_settings(&app.context, machine));
+    next.on_close = action;
+    save_pause_settings(app, machine, next);
+}
+
+fn save_pause_settings(app: &mut App, machine: &Machine, next: guesthouse_app_core::pause::PauseSettings) {
+    if let Some(facts) = app.areas.devices.facts.as_mut().filter(|f| f.machine == machine.id) {
+        facts.pause = next;
+    }
+    let machine = machine.clone();
+    app.jobs.spawn(format!("pause settings {}", machine.id), move |context| {
+        let saved =
+            guesthouse_app_core::pause::write_settings(context, &machine, &next).map_err(|failure| failure.0);
+        Message::Done(saved)
+    });
 }

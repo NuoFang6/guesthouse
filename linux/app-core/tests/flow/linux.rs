@@ -3,6 +3,7 @@
 use guesthouse_app_core::actions::run_task;
 use guesthouse_app_core::agent::make_token;
 use guesthouse_app_core::context::Context;
+use guesthouse_app_core::gpu_maker::GpuMaker;
 use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_app_core::processes::qemu_pid;
 use guesthouse_app_core::settings::{driver_folder, write_setup};
@@ -11,6 +12,7 @@ use guesthouse_app_core::text::base64_decode;
 use guesthouse_app_core::vm_args::{PASST_PID_FILE, passt_installed};
 use guesthouse_app_core::vm_host::LocalHost;
 use guesthouse_daemon::handover::Part;
+use guesthouse_daemon::park;
 use guesthouse_daemon::slot::Slot;
 use serde_json::{Value, json};
 use std::env;
@@ -21,7 +23,7 @@ use std::os::fd::FromRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,6 +37,10 @@ const PRETEND_LIFE: Duration = Duration::from_secs(120);
 const AGENT_FORWARD: &str = "hostfwd=tcp:127.0.0.1:0-:8765";
 /// The port the agent's forward was given, once it has one.
 static AGENT_PORT: AtomicU16 = AtomicU16::new(0);
+/// Whether the pretend QEMU holds the guest, after a `stop` and until a `cont`.
+static HELD: AtomicBool = AtomicBool::new(false);
+/// The address of the flow's one pretend card.
+const CARD: &str = "0000:01:00.0";
 /// How the guest's memfds show in `/proc`.
 const GUEST_MEMORY: &str = "/memfd:gpupv-";
 /// What the pretend guest says on its serial port.
@@ -46,7 +52,14 @@ fn serve_monitor(mut stream: UnixStream) {
     for line in reader.lines().map_while(Result::ok) {
         let request: Value = serde_json::from_str(&line).unwrap_or_default();
         let answer = match request["execute"].as_str() {
-            Some("query-status") => json!({"return": {"status": "running"}}),
+            Some("query-status") => {
+                let status = if HELD.load(Ordering::SeqCst) { "paused" } else { "running" };
+                json!({"return": {"status": status}})
+            }
+            Some(command @ ("stop" | "cont")) => {
+                HELD.store(command == "stop", Ordering::SeqCst);
+                json!({"return": {}})
+            }
             Some("system_powerdown") => process::exit(0),
             Some("human-monitor-command") if request["arguments"]["command-line"] == "info usernet" => {
                 let port = AGENT_PORT.load(Ordering::SeqCst);
@@ -88,7 +101,9 @@ fn agent_answer(script: &str) -> &'static str {
     if script.contains("Stop-Computer") {
         process::exit(0);
     }
-    if script.contains("Win32_VideoController") {
+    if script.contains("Set-Date") {
+        "clock set\r\n"
+    } else if script.contains("Win32_VideoController") {
         "gpu working 1\r\n"
     } else if script.contains("Get-Process") {
         "3\r\n"
@@ -232,8 +247,44 @@ fn real_daemon(context: &Context) -> Option<u32> {
     })
 }
 
+/// Pause and Continue as the app runs them, on the running GPU guest. Pause is offered on AMD's cards
+/// only, and this flow's pretend card is NVIDIA's, which only the start reads, so the machine is saved
+/// as AMD's for the two tasks. The real daemon is parked and unparked through its control socket. The
+/// pretend one has none, so the pause fails and the guest runs on.
+fn pause_and_continue(context: &Context, machine: &Machine, slot: Slot) {
+    let mut on_amd = machine.clone();
+    on_amd.use_windows_card(GpuMaker::Amd, CARD);
+    on_amd.save(context).unwrap();
+    let run_folder = slot.run_folder(&context.paths.runtime);
+    collect(launch(context, "pause", &on_amd, &[], None).unwrap());
+    let Some(daemon) = real_daemon(context) else {
+        let refused = |found: &Status| !found.busy && found.error.contains("older version");
+        let found = wait_for(context, &on_amd, refused);
+        assert_eq!(found.state, State::Running, "{found:?}");
+        assert_eq!(park::read_note(&run_folder), None);
+        machine.save(context).unwrap();
+        println!("the pretend daemon has no control socket, so the pause failed and the guest runs on");
+        return;
+    };
+    let paused = wait_for(context, &on_amd, |found| found.state == State::Paused && !found.busy);
+    assert_eq!(paused.error, "", "{paused:?}");
+    assert_eq!(park::read_note(&run_folder), Some(daemon), "the daemon is parked");
+    println!("{} is paused and its daemon parked", machine.name);
+    collect(launch(context, "continue", &on_amd, &[], None).unwrap());
+    let going = wait_for(context, &on_amd, |found| found.state == State::Running && !found.busy);
+    assert_eq!(going.error, "", "{going:?}");
+    assert_eq!(park::read_note(&run_folder), None, "the daemon is unparked");
+    machine.save(context).unwrap();
+    println!("{} goes on and its daemon is unparked", machine.name);
+}
+
 /// Gives the slot the machine ran in, which isn't slot 0 when real VMs are running on this PC.
 fn start_and_stop(context: &Context, machine: &Machine) -> Slot {
+    start_and_stop_with(context, machine, |_, _, _| {})
+}
+
+/// The same, with `up` done while the machine runs.
+fn start_and_stop_with(context: &Context, machine: &Machine, up: impl Fn(&Context, &Machine, Slot)) -> Slot {
     let task = launch(context, "start", machine, &[], None).unwrap();
     collect(task);
     let running = wait_for(context, machine, |found| found.state == State::Running && !found.busy);
@@ -253,6 +304,7 @@ fn start_and_stop(context: &Context, machine: &Machine) -> Slot {
         let note = if running.jail_note.is_empty() { "a whole jail" } else { &running.jail_note };
         println!("QEMU is jailed: {note}");
     }
+    up(context, machine, slot);
     let task = launch(context, "stop", machine, &[], None).unwrap();
     collect(task);
     let off = wait_for(context, machine, |found| found.state == State::Off && !found.busy);
@@ -288,7 +340,7 @@ fn inner() {
     make_token(&context, &windows).unwrap();
     fs::create_dir_all(driver_folder(&context)).unwrap();
     write_setup(&context, json!({"card": {"device": 1}}).as_object().cloned().unwrap()).unwrap();
-    start_and_stop(&context, &windows);
+    start_and_stop_with(&context, &windows, pause_and_continue);
     let shared_memory = fs::read_dir(&context.paths.shared_memory).unwrap().count();
     assert_eq!(shared_memory, 0, "nothing of the guest's is left in shared memory");
     if passt_installed() {
@@ -325,7 +377,7 @@ fn outer() {
     fs::write(program.join("guest/display.ps1"), "what the session sees").unwrap();
     fs::write(folder.join("meminfo"), PLENTY_OF_MEMORY).unwrap();
     // The one NVIDIA card a GPU machine needs, made here so the flow doesn't depend on this PC having one.
-    let card = folder.join("pci/0000:01:00.0");
+    let card = folder.join("pci").join(CARD);
     fs::create_dir_all(&card).unwrap();
     for (name, value) in [("vendor", "0x10de"), ("class", "0x030000"), ("device", "0x2704")] {
         fs::write(card.join(name), format!("{value}\n")).unwrap();
@@ -351,6 +403,7 @@ fn outer() {
         .env(PCI_VARIABLE, folder.join("pci"))
         .env("GUESTHOUSE_PROGRAM", &program)
         .env("QEMU", bin.join("qemu"))
+        // Pause is turned on for the flow's tasks, which inherit it.
         .status()
         .unwrap();
     let _ = fs::remove_dir_all(&folder);

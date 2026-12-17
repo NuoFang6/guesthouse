@@ -22,22 +22,35 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
         lines.push(SECOND_INSTANCE_REFUSAL.to_owned());
     }
     lines.extend(entry.logs.iter().cloned());
-    let has_screen = matches!(status.state, State::Starting | State::Installing | State::Running);
+    // A paused machine keeps its screen, which shows the picture it stopped at.
+    let has_screen =
+        matches!(status.state, State::Starting | State::Installing | State::Running | State::Paused);
     let windows = machine.kind == Kind::Windows;
     let running_idle = status.state == State::Running && !status.busy;
+    let paused = status.state == State::Paused;
+    // Shut Down and Restart of a paused machine continue it first, so the guest hears them.
+    let can_shut_down = (running_idle || paused) && !status.busy;
     let power_menu = if off {
         Vec::new()
     } else {
-        vec![
-            PowerEntryVm { label: "Shut Down".into(), ask: PowerAsk::ShutDown, enabled: running_idle },
-            PowerEntryVm { label: "Restart".into(), ask: PowerAsk::Restart, enabled: running_idle },
-            PowerEntryVm {
-                label: "Force Restart".into(),
-                ask: PowerAsk::ForceRestart,
-                enabled: matches!(status.state, State::Running | State::Starting),
-            },
-            PowerEntryVm { label: "Force Off".into(), ask: PowerAsk::ForceOff, enabled: true },
-        ]
+        let entry = |label: &str, ask, enabled| PowerEntryVm { label: label.into(), ask, enabled };
+        let mut menu = Vec::new();
+        if paused {
+            menu.push(entry("Continue", PowerAsk::Continue, !status.busy));
+        } else if status.state == State::Running {
+            menu.push(entry("Pause", PowerAsk::Pause, running_idle));
+        }
+        menu.extend([
+            entry("Shut Down", PowerAsk::ShutDown, can_shut_down),
+            entry("Restart", PowerAsk::Restart, can_shut_down),
+            entry(
+                "Force Restart",
+                PowerAsk::ForceRestart,
+                matches!(status.state, State::Running | State::Starting),
+            ),
+            entry("Force Off", PowerAsk::ForceOff, true),
+        ]);
+        menu
     };
     let screen_detail =
         if status.screen.is_empty() { machine_screen(machine) } else { status.screen.clone() };
@@ -60,7 +73,7 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
         // The ··· menu's Delete asks in the Machine card, which removes only a machine that is off.
         can_delete: off && !status.busy,
         // A busy machine, or one starting or stopping, can only have its power cut, which asks first.
-        stop_label: if running_idle { "Shut Down" } else { "Force Off" }.to_owned(),
+        stop_label: if can_shut_down { "Shut Down" } else { "Force Off" }.to_owned(),
         can_screen: has_screen,
         // GTK's app opened no Remote Desktop client: the row is left out (Remote Access, on the
         // Sharing tab, turns the guest's Remote Desktop on for a client of the user's own).
@@ -142,6 +155,7 @@ fn machine_status(machine: &Machine, status: &Status) -> MachineStatus {
         State::Starting => MachineStatus::Starting,
         State::Installing => MachineStatus::Installing { percent: None, label: "Installing".to_owned() },
         State::Running => MachineStatus::Running,
+        State::Paused => MachineStatus::Paused,
         State::Stopping | State::StoppingStalled => MachineStatus::Stopping,
     }
 }

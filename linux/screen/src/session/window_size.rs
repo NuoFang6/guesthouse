@@ -6,7 +6,7 @@ use guesthouse_app_core::display::machine_modes;
 use guesthouse_app_core::driver_modes::DriverModes;
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::Machine;
-use guesthouse_app_core::tasks::Status;
+use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_daemon::slot::Slot;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -224,8 +224,9 @@ impl WindowSize {
         Some(Self { watch, sizes })
     }
 
+    /// Held while a task sets the screen, and while the machine is paused, as its guest takes no size.
     pub fn follow_tasks(&mut self, status: &Status) {
-        self.watch.hold(status.sets_screen);
+        self.watch.hold(status.sets_screen || status.state == State::Paused);
     }
 
     pub fn tick(&mut self, picture: Option<Size>, frame: Option<Size>) {

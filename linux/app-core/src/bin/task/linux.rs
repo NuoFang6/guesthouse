@@ -1,6 +1,7 @@
 use guesthouse_app_core::actions::run_task;
 use guesthouse_app_core::capped_log;
 use guesthouse_app_core::context::Context;
+use guesthouse_app_core::idle;
 use guesthouse_app_core::vm_host::LocalHost;
 use std::env;
 use std::process::ExitCode;
@@ -24,6 +25,15 @@ pub fn main() -> ExitCode {
         }
     };
     context.keep_private();
+    if action == idle::WATCH_SUBCOMMAND {
+        return match idle::run_watcher(&context, machine) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run_task(&context, &LocalHost::new(&context), action, machine, rest) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

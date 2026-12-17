@@ -35,6 +35,7 @@ pub(super) fn run(
     let (Some(slot), Some(qemu)) = (found.slot, found.qemu) else {
         return Err(Failure(format!("{name} is not running, so there is nothing to read.")));
     };
+    crate::pause::refuse(found.state)?;
     if found.state != State::Running {
         let text = format!("{name} is {}, so wait for it to be running.", found.state.name().to_lowercase());
         return Err(Failure(text));

@@ -112,6 +112,22 @@ fn a_qemu_that_proc_cannot_show_yet_is_still_a_qemu() {
     assert_eq!(started, Ok(()));
 }
 
+/// A machine paused and then turned off, or whose QEMU ended while it was paused, left its note.
+#[test]
+fn a_start_takes_away_a_pause_an_earlier_run_left() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    let (daemon, qemu) = pretend_programs(&scratch, &mut context);
+    context.agent = Arc::new(ScriptedAgent::answering(&["up"]));
+    let (machine, plan) = windows_plan(&context);
+    crate::pause::write_note(&context, &machine).unwrap();
+    let started = LocalHost::new(&context).start(&plan, &machine);
+    end_pretend_program(&qemu);
+    end_pretend_program(&daemon);
+    assert_eq!(started, Ok(()));
+    assert!(!crate::pause::on_purpose(&context, &machine, None));
+}
+
 #[test]
 fn a_start_that_gives_up_leaves_no_qemu_running() {
     let scratch = Scratch::new();

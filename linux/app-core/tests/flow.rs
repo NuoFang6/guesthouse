@@ -1,4 +1,5 @@
-//! The whole flow, as the app drives it: a machine is started by a real task, runs, and is stopped.
+//! The whole flow, as the app drives it: a machine is started by a real task, runs, and is stopped. The
+//! GPU machine is also paused and continued while it runs, which parks and unparks the real daemon.
 //!
 //! This program also stands in for QEMU and the daemon. The task runs copies of it under their names,
 //! and a copy only answers as they would, so no VM runs. Set `GUESTHOUSE_TEST_DAEMON` to a build of

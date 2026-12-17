@@ -5,6 +5,7 @@ use super::{App, MainAsk, Message, refresh};
 use crate::instance::Asked;
 use crate::shell::notify::Notifier;
 use crate::shell::prefs;
+use crate::shell::sleep::SleepGuard;
 use crate::shell::tray::{Tray, TrayAsk};
 use guesthouse_app_core::display::SCREEN_HDR_PREF;
 use guesthouse_app_core::screen::app_request::AppRequest;
@@ -45,6 +46,7 @@ impl App {
             remote_view::launched(context);
             Message::Done(Ok(()))
         });
+        self.sleep_guard = Some(SleepGuard::start(self.context.clone()));
         if prefs::wants_tray(&self.prefs()) {
             self.put_up_tray();
         }
@@ -94,12 +96,18 @@ impl App {
         });
     }
 
-    /// The app's last acts: the icon taken down, pairing closed, as nobody is left to answer a device.
+    /// The app's last acts: the icon taken down, pairing closed, on-close actions started.
     pub fn stop(&mut self) {
+        if let Some(guard) = self.sleep_guard.take() {
+            guard.stop();
+        }
         if let Some(tray) = self.tray.take() {
             tray.stop();
         }
         if !self.look_only {
+            for entry in &self.machines {
+                guesthouse_app_core::pause::apply_on_close(&self.context, &entry.machine);
+            }
             remote_view::quitting(&self.context);
         }
     }

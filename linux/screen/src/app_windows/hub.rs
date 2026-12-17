@@ -813,10 +813,14 @@ impl AppWindowsHub {
 
     fn tick_2s(&mut self) {
         let status = vm_status(&self.context, &self.machine);
-        if !matches!(status.state, VmState::Running | VmState::Starting)
+        if !matches!(status.state, VmState::Running | VmState::Starting | VmState::Paused)
             || modes::screen_open_settled(&self.context, self.run_slot)
         {
             self.running = false;
+            return;
+        }
+        // A paused guest answers nothing: its windows stay as they are until it goes on.
+        if status.state == VmState::Paused {
             return;
         }
         self.ensure_connections();

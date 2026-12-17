@@ -2,6 +2,7 @@
 
 use super::App;
 use guesthouse_app_core::tasks::State;
+use guesthouse_ui::areas::dialogs::PowerAsk;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Palette {
@@ -46,11 +47,16 @@ impl App {
                 enabled,
             };
             all.push(action("start", "Start", state == State::Off && !busy && !self.vm_running));
-            all.push(action("stop", "Shut Down", state == State::Running && !busy));
+            all.push(action("stop", "Shut Down", matches!(state, State::Running | State::Paused) && !busy));
+            if state == State::Paused {
+                all.push(action("continue", "Continue", !busy));
+            } else {
+                all.push(action("pause", "Pause", state == State::Running && !busy));
+            }
             all.push(action(
                 "screen",
                 "Show Screen",
-                matches!(state, State::Starting | State::Installing | State::Running),
+                matches!(state, State::Starting | State::Installing | State::Running | State::Paused),
             ));
         }
         let app = |key: &str, title: &str| Command {
@@ -95,6 +101,8 @@ impl App {
         match (key, current) {
             ("start", Some(id)) => self.start_machine(&id),
             ("stop", Some(id)) => self.stop_machine(&id),
+            ("pause", Some(id)) => self.power_machine(&id, PowerAsk::Pause),
+            ("continue", Some(id)) => self.power_machine(&id, PowerAsk::Continue),
             ("screen", Some(id)) => self.open_screen(&id),
             ("new", _) => crate::actions::new_machine::open(self),
             ("settings", _) => self.settings_open = true,

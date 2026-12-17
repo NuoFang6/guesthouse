@@ -50,6 +50,7 @@ pub(super) fn run(context: &Context, machine: &Machine) -> Result<()> {
     let Some(slot) = found.slot else {
         return Err(Failure(format!("{} is not running.", machine.name)));
     };
+    crate::pause::refuse(found.state)?;
     if found.state != State::Running {
         return Err(Failure(format!(
             "{} is {}, not running.",

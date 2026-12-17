@@ -9,6 +9,7 @@ use guesthouse_app_core::host::{one_l3_mib, physical_cores};
 use guesthouse_app_core::library::folders_text;
 use guesthouse_app_core::limits::{cores_range, ram_field};
 use guesthouse_app_core::machine::Machine;
+use guesthouse_app_core::pause::{self, PauseSettings};
 use guesthouse_app_core::pin_cores::preferred;
 use guesthouse_app_core::recipe::{origin_and_outcome, read_chosen, what_it_will_run};
 use guesthouse_app_core::settings::max_vram_gib_for;
@@ -42,6 +43,10 @@ pub struct DevicesFacts {
     pub owns_files: bool,
     /// The folders a delete empties.
     pub folders: String,
+    /// Per-machine pause automation settings (`pause.json`).
+    pub pause: PauseSettings,
+    /// Why this machine can't be paused, if its card is not supported yet.
+    pub pause_refusal: Option<String>,
 }
 
 /// The recipe a machine was made for.
@@ -82,6 +87,8 @@ impl DevicesFacts {
             scanning: None,
             owns_files: true,
             folders: String::new(),
+            pause: PauseSettings::default(),
+            pause_refusal: None,
         }
     }
 }
@@ -113,5 +120,7 @@ pub fn read(context: &Context, machine: &Machine) -> DevicesFacts {
         scanning: scan_exclusions::state_text(context, machine),
         owns_files: machine.owns_files(context),
         folders: folders_text(context, machine),
+        pause: pause::read_settings(context, machine),
+        pause_refusal: pause::refusal(context, machine),
     }
 }

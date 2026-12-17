@@ -327,7 +327,10 @@ fn power_menu_offers_graceful_and_forced_options_and_dispatches_each() {
     app.entry_mut("w11").unwrap().status = Status { state: State::Running, ..Status::default() };
     let model = crate::view_model::build(&app);
     let asks: Vec<PowerAsk> = model.machines[0].power_menu.iter().map(|i| i.ask).collect();
-    assert_eq!(asks, [PowerAsk::ShutDown, PowerAsk::Restart, PowerAsk::ForceRestart, PowerAsk::ForceOff]);
+    assert_eq!(
+        asks,
+        [PowerAsk::Pause, PowerAsk::ShutDown, PowerAsk::Restart, PowerAsk::ForceRestart, PowerAsk::ForceOff]
+    );
 
     act(&mut app, UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power("w11".into(), PowerAsk::Restart))));
     assert!(app.jobs.whats().contains(&"restart w11".to_owned()));
@@ -344,6 +347,50 @@ fn power_menu_offers_graceful_and_forced_options_and_dispatches_each() {
     );
     assert_eq!(app.question, Some(Question::ForceOff("w11".into())));
     assert_eq!(model.dialog.expect("force off confirm").confirm_label, "Force Off");
+}
+
+#[test]
+fn pause_is_offered_only_where_it_is_turned_on_and_a_paused_machine_offers_continue() {
+    use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction, PowerAsk};
+    let power = |ask| UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power("w11".into(), ask)));
+    let asks = |app: &crate::app::App| -> Vec<PowerAsk> {
+        crate::view_model::build(app).machines[0].power_menu.iter().map(|entry| entry.ask).collect()
+    };
+    let titles = |app: &crate::app::App| -> Vec<String> {
+        app.palette_commands().into_iter().filter(|c| c.group == "Machine").map(|c| c.title).collect()
+    };
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.entry_mut("w11").unwrap().status = Status { state: State::Running, ..Status::default() };
+    app.palette = Some(Default::default());
+    assert_eq!(asks(&app)[0], PowerAsk::Pause);
+    assert!(titles(&app).contains(&"Pause".to_owned()));
+    act(&mut app, power(PowerAsk::Pause));
+    assert!(app.jobs.whats().contains(&"pause w11".to_owned()), "{:?}", app.jobs.whats());
+
+    app.entry_mut("w11").unwrap().status = Status { state: State::Paused, ..Status::default() };
+    let model = crate::view_model::build(&app);
+    let machine = &model.machines[0];
+    assert_eq!(machine.status, MachineStatus::Paused);
+    assert_eq!(machine.stop_label, "Shut Down");
+    let menu: Vec<(PowerAsk, bool)> =
+        machine.power_menu.iter().map(|entry| (entry.ask, entry.enabled)).collect();
+    assert_eq!(
+        menu,
+        [
+            (PowerAsk::Continue, true),
+            (PowerAsk::ShutDown, true),
+            (PowerAsk::Restart, true),
+            (PowerAsk::ForceRestart, false),
+            (PowerAsk::ForceOff, true),
+        ]
+    );
+    assert!(titles(&app).contains(&"Continue".to_owned()));
+    act(&mut app, power(PowerAsk::Continue));
+    assert!(app.jobs.whats().contains(&"continue w11".to_owned()));
+    // Shut Down of a paused machine is the stop task, which continues it first.
+    act(&mut app, UiAction::StopMachine("Windows 11".into()));
+    assert!(app.jobs.whats().contains(&"stop w11".to_owned()));
 }
 
 #[test]

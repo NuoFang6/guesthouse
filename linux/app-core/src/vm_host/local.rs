@@ -111,6 +111,8 @@ impl LocalHost<'_> {
     fn note_machine(&self, machine: &Machine) -> Result<()> {
         let folder = self.context.notes_folder(None);
         crate::context::make_private_folder(&folder)?;
+        // A pause of an earlier run in this slot, which Force Off or QEMU's end left behind.
+        let _ = fs::remove_file(folder.join(crate::pause::NOTE_FILE));
         let note = folder.join(MACHINE_NOTE);
         if note.is_file() {
             fs::rename(&note, folder.join(format!("{MACHINE_NOTE}.1")))?;

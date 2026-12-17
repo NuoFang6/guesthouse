@@ -25,6 +25,7 @@ pub use questions::Question;
 use crate::actions::AreaState;
 use crate::shell::notify::Notifier;
 use crate::shell::prefs::{self, Look};
+use crate::shell::sleep::SleepGuard;
 use crate::shell::tray::Tray;
 use guesthouse_app_core::app_windows::open_windows::OpenProgram;
 use guesthouse_app_core::context::Context;
@@ -152,6 +153,7 @@ pub struct App {
     pub done: bool,
     pub tray: Option<Tray>,
     notifier: Option<Notifier>,
+    sleep_guard: Option<SleepGuard>,
     /// Where the tray's clicks are sent.
     tray_inbox: Option<Sender<Message>>,
     /// Where the main thread hears `MainAsk`; none in tests.
@@ -215,6 +217,7 @@ impl App {
             done: false,
             tray: None,
             notifier: None,
+            sleep_guard: None,
             tray_inbox: None,
             main: start.main,
             shown: start.shown,

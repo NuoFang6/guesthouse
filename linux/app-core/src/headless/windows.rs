@@ -25,6 +25,7 @@ pub(super) fn running_slot(context: &Context, machine: &Machine, what: &str) -> 
     let Some(slot) = found.slot else {
         return Err(Failure(format!("{name} is not running, so it has no {what}.")));
     };
+    crate::pause::refuse(found.state)?;
     if found.state != State::Running {
         let text = format!("{name} is {}, so wait for it to be running.", found.state.name().to_lowercase());
         return Err(Failure(text));

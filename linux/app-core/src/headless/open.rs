@@ -183,6 +183,7 @@ fn bring_up(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result
     loop {
         match status(context, machine).state {
             State::Running => return Ok(()),
+            State::Paused => return Err(Failure::new(crate::pause::PAUSED)),
             State::Off => {
                 // A start that fails because another one is under way is not a failure: that other
                 // one is waited for. Anything else is.

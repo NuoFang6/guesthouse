@@ -4,6 +4,7 @@
 pub mod login;
 pub mod notify;
 pub mod prefs;
+pub mod sleep;
 pub mod tray;
 
 use std::fs;

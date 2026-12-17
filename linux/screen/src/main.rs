@@ -100,6 +100,7 @@ fn run_main_screen(machine_id: &str) -> ExitCode {
     let (clip_tx, clip_rx) = calloop::channel::channel::<String>();
     let (files_tx, files_rx) = calloop::channel::channel::<session::files_worker::FileEvent>();
 
+    let machine_for_close = machine.clone();
     let sess = session::ScreenSession::new(
         context.clone(),
         machine,
@@ -128,5 +129,6 @@ fn run_main_screen(machine_id: &str) -> ExitCode {
         let _ = write_log(&context, &format!("screen: {err}"));
         return ExitCode::FAILURE;
     }
+    guesthouse_app_core::pause::apply_on_close(&context, &machine_for_close);
     ExitCode::SUCCESS
 }

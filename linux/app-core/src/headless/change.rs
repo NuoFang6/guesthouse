@@ -26,7 +26,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
-const SETTINGS: [&str; 31] = [
+const SETTINGS: [&str; 35] = [
     "cores",
     "ram",
     PROFILE,
@@ -58,6 +58,10 @@ const SETTINGS: [&str; 31] = [
     "backing-files",
     crate::system_drive::SETTING,
     "allow-mcp",
+    "on-close",
+    "pause-on-sleep",
+    "idle-action",
+    "idle-minutes",
 ];
 use guesthouse_remote_view_core::stream_clocks::SETTING as STREAM_CLOCKS;
 const VIRTIO_NET: &str = "virtio-net";
@@ -250,6 +254,51 @@ pub(super) fn set(
         }
         "allow-mcp" => {
             machine.allow_mcp = on_or_off(key, value)?;
+        }
+        "on-close" => {
+            let mut settings = crate::pause::read_settings(context, &machine);
+            settings.on_close = crate::pause::OnClose::parse(value)?;
+            crate::pause::write_settings(context, &machine, &settings)?;
+            return Ok(writeln!(out, "{}: on-close set to {}.", machine.name, settings.on_close.name())?);
+        }
+        "pause-on-sleep" => {
+            let mut settings = crate::pause::read_settings(context, &machine);
+            settings.pause_on_sleep = on_or_off(key, value)?;
+            crate::pause::write_settings(context, &machine, &settings)?;
+            return Ok(writeln!(
+                out,
+                "{}: pause-on-sleep set to {}.",
+                machine.name,
+                switch(settings.pause_on_sleep)
+            )?);
+        }
+        "idle-action" => {
+            let mut settings = crate::pause::read_settings(context, &machine);
+            settings.idle_action = crate::pause::IdleAction::parse(value)?;
+            crate::pause::write_settings(context, &machine, &settings)?;
+            if let Some(slot) = status(context, &machine).slot {
+                crate::idle::ensure_watcher(context, &machine, crate::slots::number(slot));
+            }
+            return Ok(writeln!(
+                out,
+                "{}: idle-action set to {}.",
+                machine.name,
+                settings.idle_action.name()
+            )?);
+        }
+        "idle-minutes" => {
+            let minutes = whole_number(key, value)?;
+            if !(crate::pause::MIN_IDLE_MINUTES..=crate::pause::MAX_IDLE_MINUTES).contains(&minutes) {
+                return Err(Failure(format!(
+                    "{key} must be between {} and {}.",
+                    crate::pause::MIN_IDLE_MINUTES,
+                    crate::pause::MAX_IDLE_MINUTES
+                )));
+            }
+            let mut settings = crate::pause::read_settings(context, &machine);
+            settings.idle_minutes = minutes;
+            crate::pause::write_settings(context, &machine, &settings)?;
+            return Ok(writeln!(out, "{}: idle-minutes set to {minutes}.", machine.name)?);
         }
         "remote-desktop" | "ssh" => {
             let service = if key == "ssh" { Service::Ssh } else { Service::RemoteDesktop };
@@ -531,6 +580,11 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
     }
     line(out, "start-unjailed", &switch(machine.start_without_jail))?;
     line(out, "allow-mcp", &switch(machine.allow_mcp))?;
+    let pause_settings = crate::pause::read_settings(context, machine);
+    line(out, "on-close", &pause_settings.on_close.name())?;
+    line(out, "pause-on-sleep", &switch(pause_settings.pause_on_sleep))?;
+    line(out, "idle-action", &pause_settings.idle_action.name())?;
+    line(out, "idle-minutes", &pause_settings.idle_minutes)?;
     line(out, "throwaway", &switch(machine.throwaway))?;
     if machine.kind == Kind::Plain {
         line(out, VIRTIO_NET, &switch(machine.virtio_net))?;

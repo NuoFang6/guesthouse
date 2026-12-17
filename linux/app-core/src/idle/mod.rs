@@ -8,12 +8,14 @@
 
 mod take;
 mod vcpu;
+pub mod watch;
 
 pub use guesthouse_idle_core::{
     Busy, GuestKind, IdleReading, Input, Limits, PowerKind, PowerRequest, Signal, Unread, Verdict, describe,
     judge, limits_text, parse_power, parse_report, parse_sessions,
 };
 pub use take::take;
+pub use watch::{WATCH_SUBCOMMAND, ensure_watcher, run_watcher};
 
 #[cfg(test)]
 pub use vcpu::stand_in::write_guest_stat;

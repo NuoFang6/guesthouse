@@ -32,6 +32,7 @@ mod macos_install;
 mod nv_store;
 mod nvme_move;
 mod own_linux;
+mod pause;
 mod recipe;
 mod remote_access;
 pub mod running_tools;
@@ -121,6 +122,13 @@ pub const RECIPE_TASK: &str = "recipe";
 pub const LEAN_TASK: &str = "lean";
 /// Has Defender scan the folders a machine left out, as its settings ask.
 pub const SCAN_ALL_TASK: &str = "scan_all";
+/// Holds a running machine: see [`crate::pause`].
+pub const PAUSE_TASK: &str = "pause";
+/// Lets a paused machine go on.
+pub const CONTINUE_TASK: &str = "continue";
+/// What a task can still do to a machine paused on purpose: pause and continue it, and shut it down,
+/// which continues it first, restart it the same way, or cut its power.
+const WHILE_PAUSED: [&str; 6] = [PAUSE_TASK, CONTINUE_TASK, "stop", "restart", "force", "clean_up"];
 
 /// The running side of a task: reports steps, and holds what the actions need.
 pub struct Task<'a> {
@@ -648,6 +656,7 @@ const MACOS_TURNED_OFF: &str = "macOS did not shut down, so the VM was turned of
                                 when asked once someone is logged in, and waits if a document isn't saved.";
 
 fn stop(task: &mut Task) -> Result<()> {
+    pause::before_shutdown(task)?;
     let gpu = task.machine.has_gpu();
     task.step(if gpu { "Shutting down Windows" } else { "Shutting down" });
     if task.host.stop(&task.machine, STOP_WAIT_SECONDS)? == Stopped::TurnedOff {
@@ -759,11 +768,22 @@ pub fn grow(task: &mut Task, gib: u32) -> Result<()> {
 fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
     let first = arguments.first().map(String::as_str);
     let text = first.unwrap_or_default();
+    // A paused guest answers nothing and draws nothing, so what needs it says so rather than wait.
+    if !WHILE_PAUSED.contains(&task.action.as_str())
+        && crate::pause::on_purpose(task.context, &task.machine, None)
+    {
+        return Err(Failure::new(crate::pause::PAUSED));
+    }
     match task.action.as_str() {
+        PAUSE_TASK => pause::pause(task),
+        CONTINUE_TASK => pause::go_on(task),
         "start" => {
             // Each start is a look at the library, as the app's is.
             crate::throwaway::delete_finished(task.context);
-            start(task).map(|()| recipe::after_start(task))
+            start(task).map(|()| {
+                recipe::after_start(task);
+                crate::idle::ensure_watcher(task.context, &task.machine, task.context.slot);
+            })
         }
         "stop" => stop(task),
         "restart" => restart(task),

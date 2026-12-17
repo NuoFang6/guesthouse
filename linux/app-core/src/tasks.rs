@@ -242,6 +242,12 @@ pub fn status_looking(
     if found.state == State::Running {
         found.jail_note = folder.as_deref().and_then(jailing::read_note).unwrap_or_default();
     }
+    // Last, so a paused machine keeps what was found of it running: its screen and its GPU's words.
+    if found.state == State::Running
+        && crate::pause::on_purpose(context, machine, found.slot.map(slots::number))
+    {
+        found.state = State::Paused;
+    }
     found
 }
 

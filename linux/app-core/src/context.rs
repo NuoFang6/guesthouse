@@ -8,6 +8,7 @@ use crate::guest_memory::GuestMemory;
 use crate::guest_shell::{GuestShell, SshShell};
 use crate::jailing::Offer;
 use crate::monitor::{Monitor, QmpMonitor};
+use crate::parking::{ControlSocket, Parking};
 use crate::paths::Paths;
 use crate::vm_args::VmPlan;
 use guesthouse_daemon::slot::Slot;
@@ -99,6 +100,8 @@ pub struct Context {
     pub ram_limit: Option<u64>,
     pub bridge: BridgeHost,
     pub monitor: Arc<dyn Monitor>,
+    /// How the daemon of a GPU machine is parked and unparked: see [`crate::parking`].
+    pub parking: Arc<dyn Parking>,
     pub agent: Arc<dyn GuestAgent>,
     /// A shell in an Ubuntu guest, over its forwarded SSH port.
     pub shell: Arc<dyn GuestShell>,
@@ -147,6 +150,7 @@ impl Context {
             ram_limit: None,
             bridge: BridgeHost::default(),
             monitor: Arc::new(QmpMonitor),
+            parking: Arc::new(ControlSocket),
             agent: Arc::new(PortAgent),
             shell: Arc::new(SshShell::default()),
             clock: Arc::new(RealClock::default()),

@@ -115,6 +115,7 @@ pub(super) fn run_again(context: &Context, machine: &Machine, wait: bool, out: &
         return Err(Failure(format!("{name} has no recipe.")));
     };
     let before = status(context, machine);
+    crate::pause::refuse(before.state)?;
     if before.state != State::Running {
         return Err(Failure(format!("{name} is {}. Start it first.", before.state.name().to_lowercase())));
     }
@@ -139,6 +140,7 @@ pub(super) fn lean_again(
         return Err(Failure(format!("{name} was not made lean.")));
     }
     let before = status(context, machine);
+    crate::pause::refuse(before.state)?;
     if before.state != State::Running {
         return Err(Failure(format!("{name} is {}. Start it first.", before.state.name().to_lowercase())));
     }
@@ -158,6 +160,7 @@ pub(super) fn scan_all(context: &Context, machine: &Machine, wait: bool, out: &m
         return Err(Failure(format!("Defender already scans every folder in {name}.")));
     }
     let before = status(context, machine);
+    crate::pause::refuse(before.state)?;
     if before.state != State::Running {
         return Err(Failure(format!("{name} is {}. Start it first.", before.state.name().to_lowercase())));
     }

@@ -874,9 +874,10 @@ fn start_clipboard(
 }
 
 /// Whether a machine in this state has a screen to show. An install has one: that is where the
-/// guest's own installer is answered. The window closes itself when this turns false.
+/// guest's own installer is answered. A paused machine keeps its window, with the picture it
+/// stopped at. The window closes itself when this turns false.
 fn has_screen(state: State) -> bool {
-    matches!(state, State::Running | State::Starting | State::Installing)
+    matches!(state, State::Running | State::Starting | State::Installing | State::Paused)
 }
 
 #[cfg(test)]
@@ -888,6 +889,7 @@ mod has_screen_tests {
         assert!(has_screen(State::Installing));
         assert!(has_screen(State::Starting));
         assert!(has_screen(State::Running));
+        assert!(has_screen(State::Paused), "a paused machine keeps its window");
         assert!(!has_screen(State::Off));
     }
 }

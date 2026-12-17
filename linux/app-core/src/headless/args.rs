@@ -117,6 +117,9 @@ pub(super) enum Command<'a> {
         wait: bool,
     },
     Stop(&'a str),
+    /// Only where pause is turned on: see `crate::pause`.
+    Pause(&'a str),
+    Continue(&'a str),
     RefreshClean(&'a str),
     Off(&'a str),
     Log(&'a str),
@@ -288,13 +291,15 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Pr
                 ))),
             }
         }
-        "status" | "show" | "stop" | "off" | "log" | "command" | "refresh-clean" => {
+        "status" | "show" | "stop" | "off" | "log" | "command" | "refresh-clean" | "pause" | "continue" => {
             let split = Split::new(command, rest, &[], &[])?;
             let name = split.exactly(command, machine, 1)?[0];
             Ok(match command {
                 "status" => Command::Status(name),
                 "show" => Command::Show(name),
                 "stop" => Command::Stop(name),
+                "pause" => Command::Pause(name),
+                "continue" => Command::Continue(name),
                 "off" => Command::Off(name),
                 "command" => Command::Standalone(name),
                 "refresh-clean" => Command::RefreshClean(name),

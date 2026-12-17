@@ -139,7 +139,9 @@ pub fn attached_usb(context: &Context, machine: &Machine) -> BTreeSet<String> {
 /// The app opens the device and hands it to QEMU, as a jailed QEMU can't open one itself. The bus and
 /// address stay, so a QEMU that can't take a handed device still opens this one and no other.
 pub fn attach_usb(context: &Context, machine: &Machine, device: &UsbDevice) -> Result<()> {
-    if status(context, machine).state != State::Running {
+    let state = status(context, machine).state;
+    crate::pause::refuse(state)?;
+    if state != State::Running {
         return Err(Failure::new("The VM must be running."));
     }
     let opened = device

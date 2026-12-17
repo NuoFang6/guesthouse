@@ -342,6 +342,7 @@ mod launcher_tests;
 mod making_tests;
 mod modes_tests;
 mod open_tests;
+mod pause_tests;
 mod recipes_tests;
 mod settings_tests;
 mod share_tests;

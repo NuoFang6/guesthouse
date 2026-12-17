@@ -7,15 +7,18 @@ use guesthouse_app_core::actions::rebooted;
 use guesthouse_app_core::actions::running_tools::owed;
 use guesthouse_app_core::app_windows::open_windows::{OpenProgram, open_in};
 use guesthouse_app_core::context::Context;
+use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::{Kind, Machine, load_all};
 use guesthouse_app_core::machine_use::{self, Counters};
+use guesthouse_app_core::pause::{left_paused, reconcile};
 use guesthouse_app_core::process_stat::Seen;
 use guesthouse_app_core::processes::all_leftovers;
 use guesthouse_app_core::screen::thumbnail_file;
 use guesthouse_app_core::slots;
-use guesthouse_app_core::tasks::{State, Status, free_slot, is_paused, status_looking};
+use guesthouse_app_core::tasks::{State, Status, free_slot, status_looking};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
 
 /// Seconds between looks at QEMU's run state and at what a VM left behind.
@@ -76,6 +79,32 @@ pub struct Report {
     pub writes_at_look: u64,
 }
 
+/// Puts right what QEMU, the paused-on-purpose note and the daemon say of each machine that is up with
+/// no task working on it ([`reconcile`]). What was done, or a daemon that did not answer, is logged
+/// once, and again only once something else is to be said.
+fn reconcile_all(context: &Context, machines: &[Machine], statuses: &BTreeMap<String, Status>) {
+    static SAID: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    for machine in machines {
+        let found = &statuses[&machine.id];
+        let up = matches!(found.state, State::Running | State::Paused) && !found.busy;
+        let Some(number) = found.slot.filter(|_| up) else { continue };
+        if found.state == State::Running {
+            guesthouse_app_core::idle::ensure_watcher(context, machine, slots::number(number));
+        }
+        let line = match reconcile(context, machine, slots::number(number)) {
+            Ok(done) => done.line().to_owned(),
+            Err(error) => format!("its GPU daemon did not answer: {error}"),
+        };
+        if line.is_empty() {
+            said.remove(&machine.id);
+        } else if said.get(&machine.id) != Some(&line) {
+            let _ = write_log(context, &format!("{}: {line}", machine.name));
+            said.insert(machine.id.clone(), line);
+        }
+    }
+}
+
 pub fn look(context: &Context, asked: Asked) -> Report {
     let Asked { machines, running_before, checked, pictures_before, writes_at_look, tidy } = asked;
     // A look-only run keeps nothing an AMD guest said for its next start.
@@ -83,15 +112,17 @@ pub fn look(context: &Context, asked: Asked) -> Report {
         |machine: &Machine| status_looking(context, machine, running_before.get(&machine.id).copied(), tidy);
     let statuses: BTreeMap<String, Status> =
         machines.iter().map(|machine| (machine.id.clone(), status(machine))).collect();
+    if checked {
+        reconcile_all(context, &machines, &statuses);
+    }
     let slot_of = |machine: &Machine| statuses[&machine.id].slot.map(slots::number);
     let is_idle_gpu = |machine: &&Machine| {
         let found = &statuses[&machine.id];
         found.state == State::Running && !found.busy && machine.has_gpu()
     };
     let running: Vec<&Machine> = machines.iter().filter(is_idle_gpu).collect();
-    let paused = |machine: &&&Machine| {
-        checked && context.run_state(slot_of(machine)).is_some_and(|state| is_paused(&state))
-    };
+    // Held by QEMU without being paused on purpose: one paused on purpose is left alone.
+    let paused = |machine: &&&Machine| checked && left_paused(context, machine, slot_of(machine));
     let restarted = |machine: &&&Machine| checked && rebooted(context, slot_of(machine));
     let idle = !statuses.values().any(|found| found.busy);
     let open_windows = machines

@@ -18,7 +18,8 @@ use crate::remote_view::{PairingShown, pairing_left, proposed, waiting_left};
 pub(super) fn state_sort_rank(state: State) -> u8 {
     match state {
         State::Running => 0,
-        State::Starting | State::Installing | State::Stopping | State::StoppingStalled => 1,
+        // The Windows host never sends a paused machine: see `guesthouse_state_core::common`.
+        State::Starting | State::Installing | State::Stopping | State::StoppingStalled | State::Paused => 1,
         State::Off | State::Failed => 2,
     }
 }
@@ -107,6 +108,7 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         State::Off => MachineStatus::Off,
         State::Starting => MachineStatus::Starting,
         State::Running => MachineStatus::Running,
+        State::Paused => MachineStatus::Paused,
         State::Stopping | State::StoppingStalled => MachineStatus::Stopping,
         State::Installing => MachineStatus::Installing {
             percent: dl.as_ref().map(|d| (d.done * 100.0).round() as u8),

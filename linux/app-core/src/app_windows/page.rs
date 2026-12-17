@@ -69,7 +69,8 @@ pub fn body(situation: &Situation) -> Body {
     match situation.state {
         // This host never has a failed machine or a stalled shutdown, which the common states have.
         State::Off | State::Failed => Body::MachineOff,
-        State::Starting | State::Installing | State::Stopping | State::StoppingStalled => {
+        // A paused guest answers nothing, so its helper isn't asked.
+        State::Starting | State::Installing | State::Stopping | State::StoppingStalled | State::Paused => {
             Body::Waiting(situation.state)
         }
         State::Running if situation.has_forward == Some(false) => Body::NeedsRestart,
@@ -107,6 +108,9 @@ pub fn placeholder(body: Body, machine_name: &str) -> Option<String> {
             format!(
                 "Windows is still being installed on {machine_name}. Its programs are listed here after that."
             )
+        }
+        Body::Waiting(State::Paused) => {
+            format!("{machine_name} is paused. Continue it, and its programs are listed here.")
         }
         Body::Waiting(_) => {
             format!("{machine_name} is shutting down. Its programs are listed here when it runs.")

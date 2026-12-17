@@ -16,6 +16,7 @@ mod mcp_pair;
 mod mcp_pointer;
 mod mcp_screen;
 mod open;
+mod pause;
 mod pick;
 mod plain;
 mod programs;
@@ -195,6 +196,8 @@ pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std:
         Command::Lean { name, wait } => recipes::lean_again(context, &find(context, name)?, wait, out)?,
         Command::ScanAll { name, wait } => recipes::scan_all(context, &find(context, name)?, wait, out)?,
         Command::Stop(name) => stop(context, &find(context, name)?, "stop", out)?,
+        Command::Pause(name) => pause::pause(context, &find(context, name)?, out)?,
+        Command::Continue(name) => pause::go_on(context, &find(context, name)?, out)?,
         Command::RefreshClean(name) => snapshots::refresh_clean(context, &find(context, name)?, out)?,
         Command::Off(name) => stop(context, &find(context, name)?, "force", out)?,
         Command::Log(name) => show_log(context, &find(context, name)?, out)?,
@@ -265,6 +268,9 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
         }
     }
     let (machines, unreadable) = load_all(context);
+    for machine in &machines {
+        pause::reconcile_machine(context, machine);
+    }
     if json {
         let items: Vec<serde_json::Value> = machines
             .iter()
@@ -315,6 +321,7 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
 }
 
 fn show_status(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+    pause::reconcile_machine(context, machine);
     let found = status(context, machine);
     writeln!(out, "Name:  {}", machine.name)?;
     writeln!(out, "Id:    {}", machine.id)?;
@@ -411,6 +418,7 @@ fn start(context: &Context, machine: &Machine, wait: bool, out: &mut dyn Write) 
     let before = status(context, machine);
     match before.state {
         State::Running => return Ok(writeln!(out, "{name} is already running.")?),
+        State::Paused => return Err(Failure(format!("{name} is paused. continue lets it go on."))),
         State::Off => {}
         _ => {
             return Err(Failure(format!("{name} is {}.", before.state.name().to_lowercase())));
@@ -443,7 +451,8 @@ fn stop(context: &Context, machine: &Machine, action: &str, out: &mut dyn Write)
     let before = status(context, machine);
     match (before.state, action) {
         (State::Off, _) => return Ok(writeln!(out, "{name} is already off.")?),
-        (State::Running, _) | (_, "force") => {}
+        // A paused machine is let go first, so its guest hears the shutdown.
+        (State::Running | State::Paused, _) | (_, "force") => {}
         _ => {
             let text = format!("{name} is {}. off turns it off now.", before.state.name().to_lowercase());
             return Err(Failure(text));

@@ -40,10 +40,10 @@ pub enum Status {
     },
 }
 
-/// The wire name of a paused machine, and the word it is shown with. It is not one of the shared
-/// states (`guesthouse_state_core`): no other host pauses, and the Linux and Windows apps match
-/// those states exhaustively. The Mac app reads a state as a string, and one that does not know
-/// this name shows the machine as Off.
+/// The wire name of a paused machine, and the word it is shown with. The shared states
+/// (`guesthouse_state_core`) have the same name and word since the Linux host learned to pause, and
+/// this host keeps its own as it always has. The Mac app reads a state as a string, and one that does
+/// not know this name shows the machine as Off.
 pub const PAUSED: (&str, &str) = ("paused", "Paused");
 
 impl Status {
@@ -439,6 +439,13 @@ mod tests {
     fn pause_holds_a_running_machine_and_continue_lets_it_go_on() {
         assert_eq!(next(&Running, &Event::Pause), Ok(Paused));
         assert_eq!(next(&Paused, &Event::Continue), Ok(Running));
+    }
+
+    #[test]
+    fn a_paused_machine_has_the_name_and_word_every_host_shares() {
+        let wire = serde_json::to_value(State::Paused).unwrap();
+        assert_eq!((wire.as_str().unwrap(), State::Paused.name()), PAUSED);
+        assert_eq!((Paused.name(), Paused.title()), (PAUSED.0.to_owned(), PAUSED.1));
     }
 
     #[test]

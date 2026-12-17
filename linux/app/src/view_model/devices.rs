@@ -60,7 +60,7 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     area.processor = Some(processor(machine, status, facts));
     area.video_memory = video_memory(machine, status, facts);
     area.sound = sound(machine, status);
-    area.startup = Some(startup(machine));
+    area.startup = Some(startup(machine, facts));
     area.icon = Some(icon_picker(machine));
     area.guest = guest(app, machine, status, facts);
     area.machine = facts.map(|facts| remove(machine, status, facts, asked, state.removing.is_some()));
@@ -270,18 +270,42 @@ fn icon_picker(machine: &Machine) -> IconPickerVm {
     }
 }
 
-fn startup(machine: &Machine) -> CardVm<DevicesRow> {
+fn startup(machine: &Machine, facts: Option<&DevicesFacts>) -> CardVm<DevicesRow> {
+    use guesthouse_app_core::pause::OnClose;
+    let pause = facts.map(|f| f.pause).unwrap_or_default();
+    let refusal = facts.and_then(|f| f.pause_refusal.as_deref());
+    let sleep_sub = refusal.unwrap_or("Pause when this PC sleeps and continue on wake");
+    let chosen = OnClose::ALL.iter().position(|&a| a == pause.on_close).unwrap_or(0);
     CardVm {
         title: "Starting".to_owned(),
         note: String::new(),
-        rows: vec![switch(
-            DevicesSwitch::StartWithPc,
-            "Start With This PC",
-            "When Guesthouse starts at login",
-            START_NOTE,
-            machine.start_with_pc,
-            true,
-        )],
+        rows: vec![
+            switch(
+                DevicesSwitch::StartWithPc,
+                "Start With This PC",
+                "When Guesthouse starts at login",
+                START_NOTE,
+                machine.start_with_pc,
+                true,
+            ),
+            switch(
+                DevicesSwitch::PauseOnSleep,
+                "Pause When This PC Sleeps",
+                sleep_sub,
+                "Holds a systemd-logind delay lock so this machine pauses before suspend and continues on wake.",
+                pause.pause_on_sleep,
+                refusal.is_none(),
+            ),
+            DevicesRow::Choice(ChoiceVm {
+                key: DevicesChoice::OnClose,
+                title: "When Closing".to_owned(),
+                subtitle: "What happens when the screen closes or Guesthouse quits".to_owned(),
+                info: "Applies when closing this machine's screen window or quitting Guesthouse.".to_owned(),
+                labels: OnClose::ALL.iter().map(|a| a.label().to_owned()).collect(),
+                chosen,
+                can_edit: true,
+            }),
+        ],
     }
 }
 
