@@ -252,6 +252,8 @@ void APIENTRY umd12_check_res_alloc_info(D3D12DDI_HDEVICE h,
 		out->Layout = D3D12DDI_TL_ROW_MAJOR;
 	else
 		shape_texture_info(out);
+	if (umd12_timeline_on && size && size != ~0ull && res->ResourceType == D3D12DDI_RT_BUFFER)
+		return;
 	umd_logf("umd12 AllocationInfo type %u %X x %u x %u mips %u format %u samples %u flags %x asked %x -> "
 		 "%X bytes align %x layout %x (described %x) (inner %X align %X)",
 		 (ULONG64)res->ResourceType, (ULONG64)res->Width, (ULONG64)res->Height, (ULONG64)res->DepthOrArraySize,
@@ -465,12 +467,17 @@ static HRESULT create_placed_res(UMD12_DEVICE *dev, UMD12_HEAP *heap, UMD12_RESO
 	// of a 64 KiB heap look too big, and the committed fallback then held
 	// the data where a map of the heap never looked (d3d12more "queues").
 	if (heap->inner && (at != ~0ull || off + rai.SizeInBytes <= heap->desc.SizeInBytes)) {
+		LONG64 start = umd12_timeline_on ? umd12_now() : 0;
+
 		hr = ID3D12Device_CreatePlacedResource(
 			dev->inner, heap->inner, off, &r->desc,
 			umd12_res_states(res_args->InitialResourceState), pcv,
 			&IID_ID3D12Resource, (void **)&r->inner);
-		umd_logf("umd12 placed in heap %X at %u (%u bytes) hr=%x", (ULONG64)(ULONG_PTR)heap, (ULONG64)off,
-			 (ULONG64)rai.SizeInBytes, (ULONG64)(ULONG)hr);
+		if (start)
+			umd12_time_placement(start, umd12_now());
+		if (!start || FAILED(hr))
+			umd_logf("umd12 placed in heap %X at %u (%u bytes) hr=%x", (ULONG64)(ULONG_PTR)heap,
+				 (ULONG64)off, (ULONG64)rai.SizeInBytes, (ULONG64)(ULONG)hr);
 		if (SUCCEEDED(hr)) {
 			if (off + rai.SizeInBytes > heap->next_offset)
 				heap->next_offset = off + rai.SizeInBytes;

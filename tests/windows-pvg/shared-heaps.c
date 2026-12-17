@@ -52,19 +52,50 @@ struct WMTHeapInfo {
 struct WMTBufferInfo {
 	uint64_t length, gpu_address;
 	void *memory;
+	uint32_t options;
 };
 #define WMTResourceStorageModePrivate 0x20
 #define WMT_MEMPTR_SET(dst, x) ((dst) = (x))
 #define pvg_log(...) ((void)0)
-#define probe_heap_base(a, b, c, d, ...) ((void)(a), (void)(b), (void)(c), (void)(d), abort(), false)
-#define create_host_buffer(...) (abort(), false)
+static unsigned next_host;
+static bool destroyed[8192], fail_create, fail_write;
+static bool probe_heap_base(uint64_t size, uint64_t align, uint32_t *id, uint64_t *total,
+			    uint64_t *shift, uint64_t *gpu)
+{
+	*id = ++next_host;
+	*total = size + align;
+	*shift = align;
+	*gpu = ((uint64_t)*id << 34) + align;
+	return true;
+}
+
+static bool create_host_buffer(unsigned heap_id, uint64_t offset, uint64_t length,
+			       unsigned options, uint32_t *id, uint64_t *gpu)
+{
+	assert(length && !options);
+	if (fail_create)
+		return false;
+	*id = ++next_host;
+	*gpu = ((uint64_t)heap_id << 34) + offset;
+	return true;
+}
+
+static bool wm_kosm_ring_write(const uint32_t *rec, size_t size)
+{
+	assert(size == 8 && rec[1] && rec[1] <= next_host);
+	if (fail_write)
+		return false;
+	assert(rec[1] < sizeof(destroyed) / sizeof(*destroyed) && !destroyed[rec[1]]);
+	destroyed[rec[1]] = true;
+	return true;
+}
 #define wm_kosm_free_cb(...) abort()
 #define wm_kosm_free_enc(...) abort()
 #define wm_kosm_priv_free_deferred(...) abort()
 #define wm_surface_release(...) abort()
 #define KOSM_HDR(...) 0u
-#define wm_kosm_ring_write(rec, n) ((void)(rec), abort())
-#define wm_kosm_free_id(...) abort()
+#define wm_kosm_free_id(id) assert(destroyed[id])
+#define wm_umd_line(s) assert(strstr((s), "placed_v2 ") == (s))
 static uint64_t next_commit_no, completed, ticks = 1000, avail = 4096ull * M;
 static unsigned uncommitted_work_cbs, waits;
 static void wm_kosm_wait_queue(uint64_t commit, uint64_t timeout)
@@ -84,7 +115,7 @@ typedef struct {
 static const char *opt;
 static unsigned GetEnvironmentVariableA(const char *name, char *out, unsigned cap)
 {
-	assert(!strcmp(name, "RUXN_HEAP_POOL"));
+	assert(!strcmp(name, "RUXN_HEAP_POOL") || !strcmp(name, "RUXN_PLACED_BUFFERS"));
 	if (!opt)
 		return 0;
 	if (strlen(opt) >= cap)
@@ -471,6 +502,108 @@ static void check_full_queue(void)
 	puts("PASS full retirement queue drains before heap retirement");
 }
 
+static unsigned placed_buffer(unsigned h, unsigned off, unsigned bytes)
+{
+	struct WMTBufferInfo b = {.length = bytes};
+	unsigned child = wm_kosm_heap_new_buffer(h, &b, off);
+
+	if (child) {
+		assert(!b.memory && b.gpu_address == K(h).gpu_address + off);
+		assert(!destroyed[K(child).id] && K(child).size == bytes);
+	}
+	return child;
+}
+
+static unsigned place(unsigned h, unsigned off, unsigned bytes)
+{
+	unsigned child = placed_buffer(h, off, bytes);
+	unsigned id = K(child).id;
+
+	assert(child && id);
+	release(child);
+	return id;
+}
+
+static void check_placed_buffers(void)
+{
+	const struct WMTHeapInfo desc = {.options = WMTResourceStorageModePrivate, .size = 128 * M};
+	const unsigned unit = PLACED_UNIT;
+	completed = next_commit_no;
+	for (unsigned mode = 0; mode <= 2; mode++) {
+		opt = mode == 2 ? "2" : mode ? "1" : NULL;
+		placed_checked = false;
+		placed_slots = 0;
+		unsigned h = wm_kosm_new_heap(&desc);
+		unsigned a = place(h, 0, 640);
+		assert((place(h, 0, 640) == a) == (mode != 0));
+		unsigned b = place(h, 0, 61440);
+		assert(a != b && (place(h, 0, 640) == a) == (mode == 2));
+		assert((place(h, 0, 61440) == b) == (mode == 2));
+		release(h);
+		assert(!placed_idle);
+	}
+
+	unsigned h = wm_kosm_new_heap(&desc);
+	unsigned a = place(h, 0, 640), b = place(h, 0, 61440);
+	assert(place(h, 0, 640) == a);
+	unsigned c = place(h, 0, 768);
+	assert(destroyed[b] && !destroyed[a] && !destroyed[c]);
+	assert(place(h, 0, 640) == a);
+	// A later write through the shorter view also gates the longer one.
+	wm_kosm_next_commit_no();
+	assert(place(h, 0, 640) == a);
+	assert(place(h, 0, 768) != c && !destroyed[c]);
+	completed = next_commit_no;
+	step(1);
+	assert(destroyed[c] && destroyed[a]);
+	a = place(h, unit, 640);
+	b = place(h, unit, 768);
+	unsigned x = placed_buffer(h, unit, 640);
+	assert(K(x).id == a);
+	wm_kosm_uncommitted_inc();
+	release(x);
+	assert(!destroyed[a] && !destroyed[b]);
+	wm_kosm_uncommitted_dec();
+	completed = wm_kosm_next_commit_no();
+	step(1);
+	assert(destroyed[a] && destroyed[b]);
+	x = placed_buffer(h, unit, 640);
+	unsigned y = placed_buffer(h, unit, 640);
+	assert(K(x).id != K(y).id);
+	release(x);
+	release(y);
+	a = place(h, 2 * unit, 640);
+	b = place(h, 3 * unit, 640);
+	place(h, 3 * unit - 1, 2);
+	assert(destroyed[a] && destroyed[b]);
+	a = place(h, 0, 640);
+	struct WMTBufferInfo other = {.length = 640, .options = 1};
+	x = wm_kosm_heap_new_buffer(h, &other, 0);
+	assert(K(x).id != a && destroyed[a]);
+	release(x);
+	a = place(h, 0, 640);
+	fail_handle = true;
+	assert(!placed_buffer(h, 0, 640) && destroyed[a]);
+	fail_handle = false;
+	fail_create = true;
+	assert(!placed_buffer(h, 0, 1024));
+	fail_create = false;
+	for (unsigned i = 0; i < PLACED_COUNT; ++i) {
+		place(h, i * unit, 640);
+		place(h, i * unit, 61440);
+	}
+	assert(placed_idle == PLACED_COUNT && placed_peak == PLACED_COUNT);
+	fail_write = true;
+	assert(!wm_kosm_placed_reclaim() && placed_idle == PLACED_COUNT);
+	fail_write = false;
+	assert(wm_kosm_placed_reclaim() && placed_idle == PLACED_COUNT - 1);
+	release(h);
+	assert(!placed_idle && !retire_count);
+	for (unsigned i = 1; i <= next_host; ++i)
+		assert(destroyed[i]);
+	puts("PASS private placed buffers, two lengths, retirement, limits and pressure");
+}
+
 int main(void)
 {
 	check_opt_in();
@@ -486,4 +619,5 @@ int main(void)
 	check_stress();
 	check_full_queue();
 	check_classes();
+	check_placed_buffers();
 }

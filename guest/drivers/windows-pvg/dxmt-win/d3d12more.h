@@ -37,6 +37,8 @@ int test_textures(struct ctx *c);
 int test_placed_textures(struct ctx *c);
 int place_pool(struct ctx *c);
 int test_buffer_addresses(struct ctx *c);
+int test_placed_buffers(struct ctx *c, BOOL upload_heap);
+int test_placed_widths(struct ctx *c);
 int test_indirect_routes(struct ctx *c, const char *name);
 int test_function_churn(struct ctx *c);
 int test_pipeline_churn(struct ctx *c);

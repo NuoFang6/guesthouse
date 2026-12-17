@@ -259,6 +259,8 @@ struct WMTSizeAndAlign wm_kosm_heap_tex_size_align(struct WMTTextureInfo *info)
 	return sa;
 }
 
+#include "wm_kosm_placed.inc"
+
 obj_handle_t wm_kosm_new_heap(const struct WMTHeapInfo *info)
 {
 	bool is_priv = (info->options & 0xf0) == WMTResourceStorageModePrivate;
@@ -271,6 +273,7 @@ obj_handle_t wm_kosm_new_heap(const struct WMTHeapInfo *info)
 		uint32_t hid = 0;
 		uint64_t total = 0, shift = 0, gpu = 0;
 
+		placed_init();
 		if (!probe_heap_base(size, req_align, &hid, &total, &shift, &gpu)) {
 			pvg_log("FAILED: kosm newHeap private %llu", (unsigned long long)size);
 			return 0;
@@ -374,11 +377,15 @@ obj_handle_t wm_kosm_heap_new_buffer(obj_handle_t heap_h, struct WMTBufferInfo *
 		uint32_t bid = 0;
 		uint64_t gpu = 0;
 
-		if (!create_host_buffer(hk->id, hk->heap_shift + offset,
-					info->length ? info->length : 256, 0, &bid, &gpu))
+		struct placed_slot *slot = placed_lookup(hk->id, offset, info->length,
+							info->options, &bid, &gpu);
+		if (!bid && !create_host_buffer(hk->id, hk->heap_shift + offset,
+						info->length ? info->length : 256, 0, &bid, &gpu))
 			return 0;
 		h = new_object(K_BUFFER);
 		if (!h) {
+			if (slot && slot->active)
+				placed_forget(slot);
 			wm_kosm_defer_id_destroy(bid, wm_kosm_last_commit());
 			return 0;
 		}
@@ -390,6 +397,12 @@ obj_handle_t wm_kosm_heap_new_buffer(obj_handle_t heap_h, struct WMTBufferInfo *
 		k->size = info->length;
 		k->gpu_address = gpu;
 		k->over = heap_h;
+		if (slot) {
+			hk->placed_views = k->placed_views = true;
+			k->placed_offset = (uint32_t)offset;
+			placed_tag(slot, hk->id, k->placed_offset, (uint32_t)info->length,
+				   info->options, bid, gpu);
+		}
 		objects[heap_h].references++;
 		WMT_MEMPTR_SET(info->memory, NULL);
 		info->gpu_address = gpu;

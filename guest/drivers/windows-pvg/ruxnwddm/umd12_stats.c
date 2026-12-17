@@ -13,6 +13,7 @@
 
 BOOL umd12_stats_on;
 BOOL umd12_profile_on;
+BOOL umd12_timeline_on;
 volatile LONG umd12_stat_counts[UMD12_STATS];
 static volatile LONG firsts[UMD12_STATS];
 static volatile LONG frames;
@@ -62,7 +63,47 @@ void umd12_stats_init(void)
 	umd12_stats_on = GetEnvironmentVariableA("RUXNUMD_FRAME_STATS", value, sizeof(value)) == 1 &&
 			 value[0] == '1';
 	umd12_profile_on = umd12_stats_on && GetEnvironmentVariableW(L"RUXNUMD_PROFILE_DIR", NULL, 0) > 1;
+	umd12_timeline_on = umd12_profile_on && GetEnvironmentVariableA("RUXNUMD_TIMELINE", value, sizeof(value)) == 1 &&
+			    value[0] == '1';
 	QueryPerformanceFrequency(&frequency);
+}
+
+// Keep count, accumulated call time and the first/last timestamps together
+// across recording threads. Only completed calls enter a sample. The sum
+// can exceed elapsed time when calls overlap. Never log under the lock.
+static SRWLOCK placement_lock = SRWLOCK_INIT;
+static struct placement_times {
+	ULONG64 count;
+	LONG64 ticks, first, last;
+} placements;
+
+void umd12_time_placement(LONG64 start, LONG64 end)
+{
+	AcquireSRWLockExclusive(&placement_lock);
+	if (!placements.count || start < placements.first)
+		placements.first = start;
+	if (end > placements.last)
+		placements.last = end;
+	placements.count++;
+	placements.ticks += end - start;
+	ReleaseSRWLockExclusive(&placement_lock);
+}
+
+static LONG timeline_frame(void)
+{
+	struct placement_times p;
+	LONG frame;
+	LONG64 now;
+
+	AcquireSRWLockExclusive(&placement_lock);
+	now = umd12_now();
+	frame = InterlockedIncrement(&frames);
+	p = placements;
+	placements = (struct placement_times){0};
+	ReleaseSRWLockExclusive(&placement_lock);
+	umd_logf("umd12 timing v=1 n=%u qpc=%u freq=%u count=%u ticks=%u first=%u last=%u",
+		 (ULONG)frame, now, frequency.QuadPart, p.count, p.ticks, p.first, p.last);
+	return frame;
 }
 
 void umd12_stat_most(enum umd12_stat s, UINT value)
@@ -123,7 +164,7 @@ BOOL umd12_stats_frame(LONG *frame_out)
 	*frame_out = 0;
 	if (!umd12_stats_on)
 		return FALSE;
-	frame = InterlockedIncrement(&frames);
+	frame = umd12_timeline_on ? timeline_frame() : InterlockedIncrement(&frames);
 	*frame_out = frame;
 	say_objects(frame);
 	QueryPerformanceCounter(&now);

@@ -858,6 +858,8 @@ obj_handle_t wm_kosm_destroy_object(obj_handle_t h)
 	}
 	switch (k->subkind) {
 	case WK_HEAP:
+		if (k->placed_views)
+			wm_kosm_placed_flush(k->id);
 		if (k->owns_id && k->id)
 			wm_kosm_defer_id_destroy(k->id, after);
 		if (k->slab)
@@ -866,7 +868,7 @@ obj_handle_t wm_kosm_destroy_object(obj_handle_t h)
 			wm_kosm_region_free_deferred(k->region_id, k->region_serial, after);
 		break;
 	case WK_BUFFER:
-		if (k->owns_id && k->id)
+		if (k->owns_id && k->id && !(k->placed_views && wm_kosm_placed_return(k, after)))
 			wm_kosm_defer_id_destroy(k->id, after);
 		if (k->helper_lib_id)
 			wm_kosm_defer_id_destroy(k->helper_lib_id, after);

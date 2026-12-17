@@ -55,6 +55,7 @@ struct wm_kosm_obj {
 
 	// Heaps
 	bool is_private;
+	bool placed_views;		// heap or buffer participating in placed view reuse
 	uint32_t region_id;
 	uint32_t region_serial;
 	uint64_t size;
@@ -64,7 +65,10 @@ struct wm_kosm_obj {
 
 	// Buffers (private via CREATE_BUFFER, or shared subrange in slab / dedicated region)
 	struct wm_kosm_slab *slab;
-	uint32_t slab_offset;
+	union {
+		uint32_t slab_offset;
+		uint32_t placed_offset;
+	};
 	uint32_t slab_alloc_size;
 	bool fresh;
 	bool own_region;		// dedicated guest region freed on destroy
@@ -170,6 +174,9 @@ obj_handle_t wm_kosm_destroy_object(obj_handle_t h);
 uint32_t wm_kosm_bpp(uint32_t fmt);
 uint32_t wm_kosm_bc_bytes(uint32_t fmt);
 void wm_kosm_priv_free_deferred(uint32_t heap_id, uint32_t offset, uint32_t len, uint64_t after_commit);
+bool wm_kosm_placed_return(const struct wm_kosm_obj *k, uint64_t after);
+void wm_kosm_placed_flush(uint32_t heap_id);
+uint32_t wm_kosm_placed_reclaim(void);
 
 // Resource / state / shader / sync API handlers (wm_kosm_res.c).
 struct WMTSizeAndAlign wm_kosm_heap_buf_size_align(uint64_t length, enum WMTResourceOptions options);

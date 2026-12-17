@@ -34,7 +34,7 @@ uint32_t wm_kosm_alloc_id(bool need_value_slot)
 			return free_low_ids[--free_low_count];
 		if (next_low_id < values_count)
 			return next_low_id++;
-		return 0;
+		return wm_kosm_placed_reclaim();
 	}
 	if (free_high_count)
 		return free_high_ids[--free_high_count];
@@ -44,7 +44,7 @@ uint32_t wm_kosm_alloc_id(bool need_value_slot)
 		return free_low_ids[--free_low_count];
 	if (next_low_id < values_count)
 		return next_low_id++;
-	return 0;
+	return wm_kosm_placed_reclaim();
 }
 
 void wm_kosm_free_id(uint32_t id)

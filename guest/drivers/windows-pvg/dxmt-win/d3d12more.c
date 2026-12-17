@@ -19,6 +19,9 @@
 //   footprints   explicit only: pitched buffer copies on the system adapter or WARP
 //   listreuse    explicit only: repeat batches of 1, 16, 17, 64 and 65 lists
 //   listgrow     explicit only: cross 64 recordings on one allocator
+//   placedbuf    explicit only: time and verify repeated and fresh buffer placements
+//   placedupload explicit only: the same placements on an upload heap
+//   placedwidth  explicit only: alternate buffer lengths at fixed private heap offsets
 //   immediate    WriteBufferImmediate of two values
 //   resolve      ResolveSubresource and ResolveSubresourceRegion of 4x MSAA
 //   queues       a compute queue writes, a copy queue waits on its fence
@@ -775,6 +778,10 @@ static int run_named(struct ctx *c, const char *name)
 		return test_present(c, more_mode, name);
 	if (!strcmp(name, "bufva"))
 		return test_buffer_addresses(c);
+	if (!strcmp(name, "placedbuf") || !strcmp(name, "placedupload"))
+		return check_device(c, TRUE) || test_placed_buffers(c, !strcmp(name, "placedupload"));
+	if (!strcmp(name, "placedwidth"))
+		return check_device(c, TRUE) || test_placed_widths(c);
 	if (!strcmp(name, "fenceorder") || !strcmp(name, "fencerefused") || !strcmp(name, "fencemany"))
 		return test_fences(c, more_mode, name);
 	printf("unknown test %s\n", name);
@@ -803,8 +810,14 @@ int main(int argc, char **argv)
 	int i, failed = 0;
 
 	if (argc < 2 || (strcmp(argv[1], "system") && strcmp(argv[1], "dxmt") && strcmp(argv[1], "warp"))) {
-		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; inputmask (dxmt only), arch, tiletexture, tileremap, copyregions, footprints, frametimes, visibility, multipass, queuedframes, pacing, queueoverflow, listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
+		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; inputmask (dxmt only), arch, tiletexture, tileremap, copyregions, footprints, frametimes, visibility, multipass, queuedframes, pacing, queueoverflow, listreuse, listgrow, placedbuf, placedupload, placedwidth, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
 		return 2;
+	}
+	for (i = 2; i < argc; i++) {
+		if (!strcmp(argv[i], "placedwidth") && (argc != 3 || strcmp(argv[1], "system"))) {
+			printf("run placedwidth alone: d3d12more system placedwidth\n");
+			return 2;
+		}
 	}
 	// A line for dbwin.exe, to see that debug output is captured.
 	OutputDebugStringA("ruxn dbwin check: d3d12more started\n");

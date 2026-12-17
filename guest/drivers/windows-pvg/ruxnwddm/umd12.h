@@ -222,6 +222,16 @@ enum umd12_stat {
 };
 extern BOOL umd12_stats_on;
 extern BOOL umd12_profile_on; // Application counters without diagnostic pixel readbacks.
+extern BOOL umd12_timeline_on;
+void umd12_time_placement(LONG64 start, LONG64 end);
+
+static inline LONG64 umd12_now(void)
+{
+	LARGE_INTEGER qpc;
+
+	QueryPerformanceCounter(&qpc);
+	return qpc.QuadPart;
+}
 extern volatile LONG umd12_stat_counts[UMD12_STATS];
 void umd12_stats_init(void);
 void umd12_stat_most(enum umd12_stat s, UINT value);

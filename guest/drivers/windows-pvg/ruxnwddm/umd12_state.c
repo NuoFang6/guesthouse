@@ -295,13 +295,11 @@ void umd12_create_shader(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_001
 
 	if (!sh || !args || !args->pShaderCode)
 		return;
+	LONG64 start = is_pixel && umd12_timeline_on ? umd12_now() : 0;
 	umd_zero(sh, sizeof(*sh));
 	if (args->pShaderCode[0] == UMD12_FOURCC_DXBC) {
 		sh->dxbc = copy_container(args->pShaderCode, &sh->bytes);
-		sh->hash = umd12_note_shader(ddi, args->pShaderCode, sh->dxbc, sh->bytes);
-		if (!sh->dxbc)
-			umd12_error(dev, E_OUTOFMEMORY, "umd12 CreateShader copy failed");
-		return;
+		goto done;
 	}
 	umd_zero(&sig11, sizeof(sig11));
 	if (s) {
@@ -325,9 +323,13 @@ void umd12_create_shader(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_001
 	sh->dxbc = umd_dxbc_build(args->pShaderCode, &sig11, is_pixel, &sh->bytes);
 	umd_free(in_buf);
 	umd_free(out_buf);
+done:
 	sh->hash = umd12_note_shader(ddi, args->pShaderCode, sh->dxbc, sh->bytes);
+	if (start)
+		umd_logf("umd12 pixel v=1 qpc=%u dur=%u ps=%X", start, umd12_now() - start, sh->hash);
 	if (!sh->dxbc)
-		umd12_error(dev, E_OUTOFMEMORY, "umd12 CreateShader dxbc_build failed");
+		umd12_error(dev, E_OUTOFMEMORY, args->pShaderCode[0] == UMD12_FOURCC_DXBC ?
+			    "umd12 CreateShader copy failed" : "umd12 CreateShader dxbc_build failed");
 }
 
 static void APIENTRY create_vs12(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_0010 *args,
@@ -653,8 +655,12 @@ HRESULT APIENTRY umd12_create_pso(D3D12DDI_HDEVICE h,
 			gd.SampleDesc.Count = 1;
 		gd.NodeMask = args->NodeMask;
 
+		LONG64 start = umd12_timeline_on ? umd12_now() : 0;
 		hr = ID3D12Device_CreateGraphicsPipelineState(
 			dev->inner, &gd, &IID_ID3D12PipelineState, (void **)&pso->inner);
+		if (start)
+			umd_logf("umd12 pipeline v=1 qpc=%u dur=%u ps=%X vs=%X hr=%x",
+				 start, umd12_now() - start, ps ? ps->hash : 0, vs ? vs->hash : 0, (ULONG)hr);
 		{
 			const UMD12_SHADER *const stages[5] = { vs, ps, gs, hs, ds };
 

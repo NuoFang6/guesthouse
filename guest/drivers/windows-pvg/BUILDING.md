@@ -59,6 +59,52 @@ On a Windows ARM64 test guest with Kosmodrom, put `d3d12more-x64.exe` from the D
 
 The two controls and three partial-mask cases should each report `wrong=0/256` for both colour patterns. The vertex and pixel shaders read all four components even when the input usage mask reports only X. This test runs only when named in direct DXMT mode because the modified shaders are unsigned.
 
+## Checking private placed buffers
+
+Winemetal can keep a Metal buffer view after the guest releases its
+resource. The heap still owns the storage. The next resource gets a new
+guest object and a reference to the heap. Reuse requires the same private
+heap, 64 KiB aligned offset, options and exact length (1 to 65,536 bytes),
+and completion of the previous submission. Both lengths at one offset
+share the completion mark. Releasing the heap retires its views.
+
+Set `RUXN_PLACED_BUFFERS` before starting the process. It defaults to off.
+Use `1` for one length at each of 2,048 table entries, or `2` for two
+lengths at each of 1,024 entries. Either mode retains at most 2,048 idle
+views. Collisions and work in flight can reduce reuse. Shared heaps keep
+their usual path.
+
+Run these explicit tests with the installed driver on Windows ARM64.
+Use a fresh process for each setting. Leave profiling off for timings.
+
+    set RUXN_PLACED_BUFFERS=1
+    d3d12more.exe system placedwidth
+    set RUXN_PLACED_BUFFERS=2
+    d3d12more.exe system placedwidth
+    d3d12more.exe system placedbuf
+    d3d12more.exe system placedupload
+    set RUXN_PLACED_BUFFERS=
+
+`placedwidth` alternates lengths at 76 fixed offsets, introduces a third
+length and returns to the first two. Each block checks addresses and reads
+back previously written bytes, a full write and a partial overwrite. Look
+for eight completed fences and `placedwidth PASS`. Compare blocks 3 and 4
+after both lengths have been seen. The other tests compare repeated and
+fresh offsets on default and upload heaps.
+
+For a separate diagnostic run set `RUXNUMD_PROFILE_DIR` to an existing
+directory, `RUXNUMD_FRAME_STATS=1` and `RUXNUMD_TIMELINE=1`. The process
+profile replaces verbose buffer and successful placement records with
+per-Present `umd12 timing` lines. Each records the performance counter,
+frequency and the count, summed ticks, earliest start and latest end of
+inner CreatePlacedResource calls reported since the last sample. Calls
+on different threads can overlap. Zero calls give zero timestamps.
+`umd12 pixel` times shader handling in the driver and `umd12 pipeline`
+times the inner graphics pipeline creation. Match them by pixel shader
+hash. These CPU timings exclude work before the driver receives the
+shader and do not measure GPU execution. With reuse enabled,
+`winemetal: placed_v2` reports cumulative lookups, hits and idle views.
+
 ## Signing
 
 Build the Kosmodrom panel on Windows before gathering the files to sign. From the repository root,

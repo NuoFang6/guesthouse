@@ -12,7 +12,8 @@ void umd12_log_heap_res_sizes(const D3D12DDIARG_CREATEHEAP_0001 *heap_args,
 			      const D3D12DDIARG_CREATERESOURCE_0003 *res_args,
 			      D3D12DDI_HEAP_AND_RESOURCE_SIZES sizes)
 {
-	if (!umd_log_on())
+	if (!umd_log_on() || (umd12_timeline_on && !heap_args && res_args &&
+			      res_args->ResourceType == D3D12DDI_RT_BUFFER))
 		return;
 	umd_logf("umd12 raw CalcHeapAndResourceSizes heap args %X res args %X -> heap %u resource %u",
 		 (ULONG64)(ULONG_PTR)heap_args, (ULONG64)(ULONG_PTR)res_args, (ULONG64)sizes.Heap,
@@ -54,7 +55,8 @@ void umd12_log_heap_res_call(const D3D12DDIARG_CREATEHEAP_0001 *heap_args, D3D12
 			     D3D12DDI_HRTRESOURCE hrt, const D3D12DDIARG_CREATERESOURCE_0003 *res_args,
 			     D3D12DDI_HRESOURCE hres)
 {
-	if (!umd_log_on())
+	if (!umd_log_on() || (umd12_timeline_on && !heap_args && res_args &&
+			      res_args->ResourceType == D3D12DDI_RT_BUFFER))
 		return;
 	umd_logf("umd12 raw CreateHeapAndResource heap args %X hheap %X hrt %X res args %X hres %X",
 		 (ULONG64)(ULONG_PTR)heap_args, (ULONG64)(ULONG_PTR)hheap.pDrvPrivate,
@@ -78,6 +80,9 @@ void umd12_log_heap_res_result(const UMD12_HEAP *heap, const UMD12_RESOURCE *r,
 	// runtime may hold it to the placement alignments (64 KiB, the heap's).
 	ULONG64 va = 0;
 
+	if (umd12_timeline_on && !heap && SUCCEEDED(hr) && r && r->inner &&
+	    r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+		return;
 	if (SUCCEEDED(hr) && r && r->inner && r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
 		va = ID3D12Resource_GetGPUVirtualAddress(r->inner);
 	umd_logf("umd12 raw   -> hr=%x %s: heap inner %X heap's committed %X resource inner %X "
