@@ -536,6 +536,12 @@ fn persists_installs_seen_and_avoids_keychain_on_overview_build() {
     std::fs::write(tmp.path().join("Machines/win11/install.json"), install_json.to_string()).unwrap();
 
     let shell = Arc::new(MockShell::new());
+    // A tab chosen on the ready page leaves it too; a new App has not seen it yet.
+    let mut tabbed = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    assert!(tabbed.build_model().machines[0].install_view.is_some());
+    tabbed.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Hardware)));
+    assert!(tabbed.build_model().machines[0].install_view.is_none());
+
     let mut app = make_test_app(tmp.path(), shell.clone());
     assert!(app.build_model().machines[0].install_view.is_some());
 

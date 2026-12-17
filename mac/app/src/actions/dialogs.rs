@@ -122,6 +122,18 @@ fn start_report_bundle(app: &mut App) {
         .ok();
 }
 
+/// Leaves the ready page of the shown machine's finished install for good.
+pub fn mark_install_seen(app: &mut App) {
+    if let Some(id) = app.current_id() {
+        app.seen_installs.insert(id);
+        crate::shell::prefs::Prefs::set_seen_installs(
+            app.shell.as_ref(),
+            app.custom_support_dir,
+            &app.seen_installs,
+        );
+    }
+}
+
 fn act_mac(app: &mut App, action: MacUiAction) {
     match action {
         MacUiAction::OverviewBanner(action_id) => {
@@ -134,16 +146,7 @@ fn act_mac(app: &mut App, action: MacUiAction) {
                 library::handle_install_choice(app, &id, &choice);
             }
         }
-        MacUiAction::MarkInstallSeen => {
-            if let Some(id) = app.current_id() {
-                app.seen_installs.insert(id);
-                crate::shell::prefs::Prefs::set_seen_installs(
-                    app.shell.as_ref(),
-                    app.custom_support_dir,
-                    &app.seen_installs,
-                );
-            }
-        }
+        MacUiAction::MarkInstallSeen => mark_install_seen(app),
         MacUiAction::RefreshTelemetry => {
             app.refresh_telemetry_now();
         }

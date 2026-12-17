@@ -12,6 +12,7 @@ pub mod start;
 pub mod storage;
 pub mod work;
 
+use guesthouse_core::install::state::Phase as InstallPhase;
 use guesthouse_core::protocol::Op;
 use guesthouse_ui::areas::devices::DevicesAction;
 use guesthouse_ui::{TabId, TextFieldId, UiAction};
@@ -68,6 +69,15 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::SelectTab(tab) => {
             app.more_menu_open = false;
             app.tab = tab;
+            // The ready page of a finished install stands in place of every tab until it is left.
+            // Choosing a tab leaves it, as "Show the Machine" does; otherwise the tabs do nothing.
+            let ready_page = app.current().is_some_and(|c| {
+                c.install.as_ref().is_some_and(|i| i.state == InstallPhase::Done)
+                    && !app.seen_installs.contains(&c.machine.id)
+            });
+            if ready_page {
+                dialogs::mark_install_seen(app);
+            }
             if let Some(id) = app.current_id() {
                 match tab {
                     TabId::Apps => apps::look(app),
