@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
-index 93a9b76..e4bc7a8 100644
+index 7a37649..73c62ea 100644
 --- a/src/d3d12/d3d12_command_allocator.hpp
 +++ b/src/d3d12/d3d12_command_allocator.hpp
-@@ -228,11 +228,24 @@ public:
+@@ -241,11 +241,24 @@ public:
      return *storage;
    }
  
@@ -32,26 +32,25 @@ index 93a9b76..e4bc7a8 100644
      encoder->cmd_tail->next.set(storage);
      encoder->cmd_tail = (wmtcmd_base *)storage;
 diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
-index 41a093f..06254ba 100644
+index bb190bc..0419bf3 100644
 --- a/src/d3d12/d3d12_command_encoder.hpp
 +++ b/src/d3d12/d3d12_command_encoder.hpp
-@@ -66,6 +66,7 @@ struct ClearEncoderData : EncoderData {
-   unsigned width;
-   unsigned height;
-   unsigned depth_plane;
-+  bool folded; // the render pass that follows clears this attachment as it loads: no pass of its own
+@@ -67,6 +67,7 @@ struct ClearEncoderData : EncoderData {
+   unsigned width = 0;
+   unsigned height = 0;
+   unsigned depth_plane = 0;
++  bool folded = false; // the render pass that follows clears this attachment as it loads: no pass of its own
  
-   ClearEncoderData() {}
- };
+   ClearEncoderData() {
+     type = EncoderType::Clear;
 diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
-index 9b720ad..9035404 100644
+index cea887b..2e1bd33 100644
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -236,6 +236,123 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
-   bool visibility_active_ = false;
-   bool visibility_unmeasured_ = false;   // no scratch result left
-   uint32_t visibility_passes_ = 0; // render passes the active query has counted in
-+
+@@ -247,6 +247,127 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   VisibilityResultOffsetBumpState vro_state_;
+   CommandListOcclusionQueryState occlusion_query_state_;
+ 
 +  // ExecuteIndirect's expansion pass standing before the open render pass
 +  // (expand_before_), which the next expansions of that pass are added to.
 +  ComputeEncoderData *expand_pass_ = nullptr;
@@ -160,6 +159,10 @@ index 9b720ad..9035404 100644
 +      auto desc = Heap->GetRenderTarget(Index);
 +      if (!desc.Texture)
 +        return false;
++      // A view of the same texture that is read-only where the pass's was
++      // not (or the reverse) needs the pass's depth-stencil state made again.
++      if ((uint8_t)desc.Flags != render->dsv_readonly_flags)
++        return false;
 +      auto planar = DepthStencilPlanarFlags(desc.Texture->pixelFormat(desc.View));
 +      if (planar & 1)
 +        want_depth = &desc.Texture->view(desc.View);
@@ -168,46 +171,47 @@ index 9b720ad..9035404 100644
 +    }
 +    return render->depth.attachment.ptr() == want_depth && render->stencil.attachment.ptr() == want_stencil;
 +  }
-   uint64_t resource_heap_base_ = 0;
-   uint64_t sampler_heap_base_ = 0;
-   obj_handle_t bound_sampler_heap_buf_ = 0;
-@@ -307,6 +424,9 @@ public:
-     visibility_active_ = false;
-     visibility_unmeasured_ = false;
-     visibility_passes_ = 0;
++
+ public:
+   MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice) : MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice) {}
+ 
+@@ -296,6 +417,9 @@ public:
+     index_buffer = {};
+     index_type = {};
+     index_offset = 0;
 +    expand_pass_ = nullptr;
 +    expand_before_ = nullptr;
 +    recent_clear_count_ = 0;
  
      dirty_state_.clrAll();
    }
-@@ -441,6 +561,7 @@ public:
+@@ -469,6 +593,7 @@ public:
    PreDraw(bool SkipResourceBinding = false) {
-     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Render) {
+     if (list_current_encoder_type_ != EncoderType::Render) {
  
 +      unsigned clears = TakeRecentClears();
-       allocator_->InvalidateCurrentPass();
-       auto render = allocator_->AllocatePass<RenderEncoderData>();
-       render->type = EncoderType::Render;
-@@ -505,6 +626,7 @@ public:
+       auto render = StartCommandListPass<RenderEncoderData>();
+       render->render_target_count = num_rtvs;
+ 
+@@ -526,6 +651,7 @@ public:
        if (effective_rtvs == 0) {
          render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
        }
 +      FoldClears(render, clears);
  
-       if (visibility_buffer_) {
-         render->visibility_buffer = visibility_buffer_;
-@@ -1644,7 +1766,8 @@ public:
+       dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
+       dirty_state_.set(DirtyState::Viewport, DirtyState::ScissorRect);
+@@ -1649,7 +1775,8 @@ public:
        UINT NumRTV, const D3D12_CPU_DESCRIPTOR_HANDLE *RTVs, WINBOOL SingleDescriptor,
        const D3D12_CPU_DESCRIPTOR_HANDLE *DSV
    ) {
--    allocator_->InvalidateCurrentPass();
+-    EndCommandListPass();
 +    if (!LeanPasses())
-+      allocator_->InvalidateCurrentPass();
++      EndCommandListPass();
  
      num_rtvs = NumRTV;
      for (unsigned i = 0; i < NumRTV; i++) {
-@@ -1653,6 +1776,11 @@ public:
+@@ -1658,6 +1785,11 @@ public:
        rtvs[i] = RTV;
      }
      dsv = DSV ? *DSV : D3D12_CPU_DESCRIPTOR_HANDLE();
@@ -215,54 +219,50 @@ index 9b720ad..9035404 100644
 +    // a blit or compute pass stays open for what follows.
 +    auto open = allocator_->encoder_current;
 +    if (open && open->type == EncoderType::Render && !TargetsAreThoseOf(static_cast<RenderEncoderData *>(open)))
-+      allocator_->InvalidateCurrentPass();
++      EndCommandListPass();
    };
  
    void STDMETHODCALLTYPE
-@@ -1683,6 +1811,7 @@ public:
+@@ -1688,6 +1820,8 @@ public:
+       allocator_->clear_rtv_.end();
        return;
      }
-     allocator_->InvalidateCurrentPass();
++    EndCommandListPass();
 +    auto last_before = allocator_->encoder_last;
-     auto encoder_info = allocator_->AllocatePass<ClearEncoderData>();
-     encoder_info->type = EncoderType::Clear;
+     auto encoder_info = StartCommandListPass<ClearEncoderData>();
      encoder_info->clear_dsv = CheckedFlags;
-@@ -1694,6 +1823,7 @@ public:
+     encoder_info->depth_stencil = {Depth, Stencil};
+@@ -1698,6 +1832,7 @@ public:
      encoder_info->depth_plane = 0;
  
-     allocator_->InvalidateCurrentPass();
+     EndCommandListPass();
 +    NoteClear(encoder_info, last_before);
    };
  
    void STDMETHODCALLTYPE
-@@ -1723,6 +1853,7 @@ public:
+@@ -1727,6 +1862,8 @@ public:
+       allocator_->clear_rtv_.end();
        return;
      }
-     allocator_->InvalidateCurrentPass();
++    EndCommandListPass();
 +    auto last_before = allocator_->encoder_last;
-     auto encoder_info = allocator_->AllocatePass<ClearEncoderData>();
-     encoder_info->type = EncoderType::Clear;
+     auto encoder_info = StartCommandListPass<ClearEncoderData>();
      encoder_info->clear_dsv = 0;
-@@ -1735,6 +1866,7 @@ public:
+     encoder_info->color = {Color[0], Color[1], Color[2], Color[3]};
+@@ -1737,6 +1874,7 @@ public:
+     encoder_info->height = AttachmentDesc.Height;
      encoder_info->depth_plane = AttachmentDesc.DepthPlane;
- 
-     allocator_->InvalidateCurrentPass();
+     EndCommandListPass();
 +    NoteClear(encoder_info, last_before);
    };
  
    void STDMETHODCALLTYPE
-@@ -2164,22 +2296,45 @@ public:
+@@ -2116,16 +2254,39 @@ public:
      }
  
      // The expansion's own compute pass; the application's compute state
 -    // is bound again by the next PreDispatch.
--    allocator_->InvalidateCurrentPass();
--    auto compute = allocator_->AllocatePass<ComputeEncoderData>();
--    compute->type = EncoderType::Compute;
--    compute->cmd_head.type = WMTComputeCommandNop;
--    compute->cmd_head.reserved[0] = 0;
--    compute->cmd_head.next.set(0);
--    compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
+-    StartCommandListPass<ComputeEncoderData>();
 -    dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature, DirtyState::ComputePipelineState);
 +    // is bound again by the next PreDispatch. A draw's expansion met with a
 +    // render pass open goes before that pass, with the pass's other
@@ -284,15 +284,9 @@ index 9b720ad..9035404 100644
 +      if (before) {
 +        compute = allocator_->InsertComputePassBeforeCurrent();
 +      } else {
-+        allocator_->InvalidateCurrentPass();
-+        compute = allocator_->AllocatePass<ComputeEncoderData>();
++        compute = StartCommandListPass<ComputeEncoderData>();
 +        dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature, DirtyState::ComputePipelineState);
 +      }
-+      compute->type = EncoderType::Compute;
-+      compute->cmd_head.type = WMTComputeCommandNop;
-+      compute->cmd_head.reserved[0] = 0;
-+      compute->cmd_head.next.set(0);
-+      compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
 +      expand_pass_ = compute;
 +      expand_before_ = before ? open : nullptr;
 +    }
@@ -308,7 +302,7 @@ index 9b720ad..9035404 100644
        cmd.type = WMTComputeCommandSetBuffer;
        cmd.buffer = buffer;
        cmd.offset = offset;
-@@ -2193,7 +2348,7 @@ public:
+@@ -2139,7 +2300,7 @@ public:
      bind(allocator_->gpu_heap_buffer_, ParamOffset, 2);
      bind(allocator_->gpu_heap_buffer_, DrawOffset, 3);
      bind(allocator_->gpu_heap_buffer_, roots_offset, 4);
@@ -317,7 +311,7 @@ index 9b720ad..9035404 100644
      cmd_go.type = WMTComputeCommandDispatch;
      cmd_go.size = {(MaxCommandCount + 63) / 64, 1, 1};
  
-@@ -2226,6 +2381,11 @@ public:
+@@ -2172,6 +2333,11 @@ public:
      if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
        return;
      DrawCallStatus status = PreDraw();
@@ -330,10 +324,10 @@ index 9b720ad..9035404 100644
        return;
      if (status != DrawCallStatus::Ordinary) {
 diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
-index abef8df..283b7c6 100644
+index b5b4dc8..62b70cc 100644
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -328,7 +328,7 @@ public:
+@@ -350,7 +350,7 @@ public:
            break;
          case EncoderType::Clear: {
            auto data = static_cast<ClearEncoderData *>(current);

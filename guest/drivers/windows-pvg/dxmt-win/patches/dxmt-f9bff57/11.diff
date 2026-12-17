@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
-index cbb0736..abef8df 100644
+index 28a549a..b5b4dc8 100644
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -46,6 +46,16 @@ CollectPassResources(
+@@ -47,6 +47,16 @@ CollectPassResources(
    if (!exact)
      return false;
    out.clear();
@@ -20,7 +20,7 @@ index cbb0736..abef8df 100644
    if (binding_head) {
      if (obj_handle_t lock_buf = device->GetLockTableBuffer())
        out.emplace_back(lock_buf, WMTResourceUsageRead | WMTResourceUsageWrite);
-@@ -88,31 +98,42 @@ CollectPassResources(
+@@ -89,31 +99,42 @@ CollectPassResources(
            out.emplace_back(sbuf, WMTResourceUsageRead);
            continue;
          }

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
-index 283b7c6..5245fe6 100644
+index 62b70cc..0269125 100644
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -24,6 +24,7 @@
+@@ -25,6 +25,7 @@
  #include "log/log.hpp"
  #include "util_env.hpp"
  #include <algorithm>
@@ -11,7 +11,7 @@ index 283b7c6..5245fe6 100644
  #include <atomic>
  #include <utility>
  #include <vector>
-@@ -38,10 +39,38 @@ const GUID kD3D12CommandQueueDownlevelUUID = {
+@@ -39,10 +40,38 @@ const GUID kD3D12CommandQueueDownlevelUUID = {
      0x38a8c5ef, 0x7ccb, 0x4e81, {0x91, 0x4f, 0xa6, 0xe9, 0xd0, 0x72, 0xc4, 0x94}
  };
  
@@ -51,7 +51,7 @@ index 283b7c6..5245fe6 100644
  ) {
    if (!exact)
      return false;
-@@ -118,24 +147,68 @@ CollectPassResources(
+@@ -119,24 +148,68 @@ CollectPassResources(
      if (obj_handle_t hbuf = heap->GetHeapBuffer())
        out.emplace_back(hbuf, WMTResourceUsageRead);
      UINT heap_count = heap->GetNumDescriptors();
@@ -132,7 +132,7 @@ index 283b7c6..5245fe6 100644
      }
    }
    if (out.size() > 1) {
-@@ -173,6 +246,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+@@ -177,6 +250,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
  
    dxmt::mutex mutex_commit_;
  
@@ -141,8 +141,8 @@ index 283b7c6..5245fe6 100644
    void
    CommandBufferWaitingThread() {
      env::setThreadName("dxmt-cmdbuf-waiting-thread");
-@@ -418,7 +493,8 @@ public:
-           encoder.waitForFence(fence_, WMTRenderStageVertex);
+@@ -448,7 +523,8 @@ public:
+           encoder.waitForFence(fence_, WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh);
            std::vector<std::pair<obj_handle_t, uint32_t>> pass_resources;
            if (CollectPassResources(
 -                  device_, data->exact_residency, data->binding_head, data->extra_res_head, pass_resources
@@ -151,7 +151,7 @@ index 283b7c6..5245fe6 100644
                )) {
              wmtcmd_render_nop use_head{};
              use_head.type = WMTRenderCommandNop;
-@@ -458,7 +534,8 @@ public:
+@@ -488,7 +564,8 @@ public:
            encoder.waitForFence(fence_);
            std::vector<std::pair<obj_handle_t, uint32_t>> pass_resources;
            if (CollectPassResources(
