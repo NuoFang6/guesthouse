@@ -119,6 +119,22 @@ impl Pending {
     pub(crate) fn is_fence_wait(&self) -> bool {
         matches!(self, Self::CpuWait { .. } | Self::Update { .. })
     }
+
+    /// Moves the time this counts from later by `by`, so a pause of the VM doesn't count toward it.
+    pub(crate) fn shift(&mut self, by: Duration) {
+        match self {
+            Self::AfterQueues { deadline, .. } => later(deadline, by),
+            Self::CpuWait { since, .. } | Self::Update { since, .. } => later(since, by),
+            Self::RingRoom { started, .. } | Self::Retry { started, .. } => later(started, by),
+            Self::Watch { rung, .. } => later(rung, by),
+            Self::Gate { .. } => {}
+        }
+    }
+}
+
+/// Moves a time later by `by`, or leaves it where the clock can't go that far.
+pub(crate) fn later(time: &mut Instant, by: Duration) {
+    *time = time.checked_add(by).unwrap_or(*time);
 }
 
 /// What the caller of `Session::poll` should do next.
@@ -176,6 +192,15 @@ pub enum GateStep {
     Pass {
         barrier: u64,
     },
+}
+
+impl GateStep {
+    /// As [`Pending::shift`].
+    pub(crate) fn shift(&mut self, by: Duration) {
+        if let Self::Wait { deadline, .. } = self {
+            later(deadline, by);
+        }
+    }
 }
 
 pub type Gate = VecDeque<GateStep>;

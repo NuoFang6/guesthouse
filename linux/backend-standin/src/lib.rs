@@ -151,6 +151,12 @@ pub struct StandIn {
     pub context_commands: bool,
     /// Spaces whose work the pretend driver saw fault, handed to the core one at a time.
     pub faults: std::collections::VecDeque<SpaceId>,
+    /// How many times video memory release and restore were asked while paused, the last RAM budget
+    /// passed in, and how many bytes a release reports having moved off the card.
+    pub release_calls: u32,
+    pub restore_calls: u32,
+    pub last_ram_budget: Option<u64>,
+    pub release_bytes: u64,
     /// A monitored fence's GPU address each submission asks the host about, and what the last
     /// answer was.
     pub ask_monitored: Option<u64>,
@@ -259,6 +265,10 @@ impl StandIn {
             slots_in_guest_pages: false,
             context_commands: false,
             faults: std::collections::VecDeque::new(),
+            release_calls: 0,
+            restore_calls: 0,
+            last_ram_budget: None,
+            release_bytes: 0,
             ask_monitored: None,
             runs_sent: 0,
             runs_ended: None,
@@ -475,6 +485,16 @@ impl Backend for StandIn {
 
     fn release_memory(&mut self, memory: MemoryId) {
         assert!(self.live_memory.remove(&memory), "{memory:?} was freed twice or never made");
+    }
+
+    fn release_video_memory(&mut self, host_ram_budget: u64) -> u64 {
+        self.release_calls += 1;
+        self.last_ram_budget = Some(host_ram_budget);
+        self.release_bytes.min(host_ram_budget)
+    }
+
+    fn restore_video_memory(&mut self) {
+        self.restore_calls += 1;
     }
 
     fn new_video_memory_is_zero(&self) -> bool {

@@ -197,6 +197,7 @@ mod linux {
     #[cfg(all(feature = "stand-in", not(any(feature = "nvidia", feature = "amd", feature = "intel"))))]
     mod stand_in {
         use super::{OsStr, run, slot, stderr};
+        use guesthouse_daemon::slot::control_beside;
         use std::fs;
         use std::path::{Path, PathBuf};
         use std::process::{Command, Stdio};
@@ -221,6 +222,27 @@ mod linux {
             variables: &[(&str, &OsStr)],
             run_folder: &Path,
         ) -> String {
+            let (mut daemon, log) = start(folder, arguments, variables, run_folder);
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+            for socket in ["global.sock", "vgpu.sock", "frames.sock"] {
+                assert!(run_folder.join(socket).exists(), "{socket}");
+            }
+            let control = control_beside(run_folder);
+            assert!(control.join("control.sock").exists(), "the control socket is beside the run folder");
+            assert!(!run_folder.join("control.sock").exists(), "and not in it, where QEMU writes");
+            assert!(!control.join("parked").exists(), "a daemon starts unparked");
+            super::plain(&fs::read_to_string(&log).unwrap())
+        }
+
+        /// Starts the daemon as [`serve`] does, and gives it running once its last socket is there,
+        /// with the file its log goes to.
+        fn start(
+            folder: &Path,
+            arguments: &[&str],
+            variables: &[(&str, &OsStr)],
+            run_folder: &Path,
+        ) -> (std::process::Child, PathBuf) {
             let log = folder.join("daemon.err");
             let mut daemon = Command::new(super::super::DAEMON)
                 .args(arguments)
@@ -233,7 +255,8 @@ mod linux {
                 .spawn()
                 .unwrap();
             let end = Instant::now() + PATIENCE;
-            while !run_folder.join("frames.sock").exists() {
+            // The control socket is the last one bound.
+            while !control_beside(run_folder).join("control.sock").exists() {
                 let gone = daemon.try_wait().unwrap();
                 assert!(
                     gone.is_none() && Instant::now() < end,
@@ -242,12 +265,33 @@ mod linux {
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
+            (daemon, log)
+        }
+
+        /// The app parks the built daemon and unparks it again over its control socket, and sees
+        /// its note while it is parked.
+        #[test]
+        fn the_app_can_park_and_unpark_it() {
+            use guesthouse_daemon::park::{self, Op, State};
+
+            let folder = scratch("park");
+            let run_folder = folder.join("run");
+            let (mut daemon, log) = start(&folder, &[], &[], &run_folder);
+            let ask = |op| park::ask(&run_folder, op, PATIENCE);
+            let parked = ask(Op::Park);
+            let note = park::read_note(&run_folder);
+            let status = ask(Op::Status);
+            let unparked = ask(Op::Unpark);
+            let note_after = park::read_note(&run_folder);
             let _ = daemon.kill();
             let _ = daemon.wait();
-            for socket in ["global.sock", "vgpu.sock", "frames.sock"] {
-                assert!(run_folder.join(socket).exists(), "{socket}");
-            }
-            super::plain(&fs::read_to_string(&log).unwrap())
+            let lines = fs::read_to_string(&log).unwrap();
+            assert_eq!(parked.unwrap(), State { parked: true, settled: true }, "{lines}");
+            assert_eq!(note, Some(daemon.id()));
+            assert_eq!(status.unwrap(), State { parked: true, settled: true });
+            assert_eq!(unparked.unwrap(), State { parked: false, settled: true });
+            assert_eq!(note_after, None);
+            fs::remove_dir_all(folder).unwrap();
         }
 
         fn started(run_folder: &str) -> String {

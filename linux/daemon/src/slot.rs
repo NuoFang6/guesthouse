@@ -11,11 +11,27 @@ pub const VARIABLE: &str = "GUESTHOUSE_SLOT";
 /// How many VMs one PC can run.
 pub const SLOTS: u8 = 4;
 
+/// The socket in the control folder the app parks and unparks the daemon through: see
+/// [`crate::park`].
+pub const CONTROL_SOCKET: &str = "control.sock";
+/// The note in the control folder that is there while the daemon is parked: see [`crate::park`].
+pub const PARKED_NOTE: &str = "parked";
+/// What a slot's control folder is called after its run folder's name.
+const CONTROL_SUFFIX: &str = "-control";
+
 const SHARED_MEMORY: &str = "/dev/shm";
 const RUN_FOLDER: &str = "run";
 const SHARED_FILE_PREFIX: &str = "gpupv";
 const DEBUG_PORT: u16 = 1234;
 const VNC_DISPLAY: u16 = 77;
+
+/// Beside a run folder, the daemon's control folder, which holds [`CONTROL_SOCKET`] and
+/// [`PARKED_NOTE`]. The run folder is QEMU's to write in as well, so a guest that took QEMU over could
+/// park the daemon, unpark it, or forge its note there. Only the daemon's jail is given this folder.
+pub fn control_beside(run_folder: &Path) -> PathBuf {
+    let name = run_folder.file_name().unwrap_or_default().to_string_lossy();
+    run_folder.with_file_name(format!("{name}{CONTROL_SUFFIX}"))
+}
 
 /// A slot number that cannot be used. It stops the daemon, as guessing could reach another VM's files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +78,16 @@ impl Slot {
         project.join(format!("{RUN_FOLDER}{}", self.suffix()))
     }
 
+    /// The daemon's control folder, inside a project folder: see [`control_beside`].
+    pub fn control_folder(self, project: &Path) -> PathBuf {
+        control_beside(&self.run_folder(project))
+    }
+
+    /// The daemon's control socket, inside a project folder.
+    pub fn control_socket(self, project: &Path) -> PathBuf {
+        self.control_folder(project).join(CONTROL_SOCKET)
+    }
+
     /// The name of this slot's part of the guest's memory, like `ram` or `iomem`.
     pub fn memory_name(self, word: &str) -> String {
         format!("{SHARED_FILE_PREFIX}-{word}{}", self.suffix())
@@ -102,6 +128,9 @@ mod tests {
     fn other_slots_add_their_number() {
         let slot = Slot::parse(Some("2")).unwrap();
         assert_eq!(slot.run_folder(Path::new("/project")), Path::new("/project/run-2"));
+        assert_eq!(slot.control_folder(Path::new("/project")), Path::new("/project/run-2-control"));
+        let socket = slot.control_socket(Path::new("/project"));
+        assert_eq!(socket, Path::new("/project/run-2-control/control.sock"));
         assert_eq!(slot.shared_file("iomem"), Path::new("/dev/shm/gpupv-iomem-2"));
         assert_eq!(slot.debug_port(), 1236);
         assert_eq!(slot.vnc_display(), 79);

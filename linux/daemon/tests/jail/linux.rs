@@ -105,6 +105,7 @@ fn serving_with_memory_files(folder: &Path) {
 
 #[cfg(all(feature = "stand-in", not(feature = "nvidia")))]
 fn serve_jailed(folder: &Path, environment: &[(&str, &str)]) {
+    use guesthouse_daemon::park::Op;
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
@@ -123,7 +124,8 @@ fn serve_jailed(folder: &Path, environment: &[(&str, &str)]) {
         .unwrap();
     let socket = folder.join("run-2/vgpu.sock");
     let end = Instant::now() + PATIENCE;
-    while !folder.join("run-2/global.sock").exists() {
+    // The control socket is in the control folder beside the run folder, which the jail owns too.
+    while !folder.join("run-2-control/control.sock").exists() {
         assert!(Instant::now() < end && daemon.try_wait().unwrap().is_none(), "{}", log_of(folder));
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -131,9 +133,17 @@ fn serve_jailed(folder: &Path, environment: &[(&str, &str)]) {
     // The app's file for the guest's video memory is made after Landlock and mapped before the filter.
     let use_file = guesthouse_sensors::guest_use::SharedGuestUse::open_to_read(&folder.join("run-2"));
     let told = use_file.ok().and_then(|file| file.read_from(daemon.id()));
+    // The app's control socket answers from inside the filter, and the note can be written beside it.
+    let run_folder = folder.join("run-2");
+    let ask = |op| guesthouse_daemon::park::ask(&run_folder, op, Duration::from_secs(5)).ok();
+    let parked = ask(Op::Park).map(|state| state.parked);
+    let note = guesthouse_daemon::park::read_note(&run_folder);
+    let unparked = ask(Op::Unpark).map(|state| state.parked);
     let status = fs::read_to_string(format!("/proc/{}/status", daemon.id())).unwrap();
     let _ = daemon.kill();
     let _ = daemon.wait();
+    assert_eq!((parked, unparked), (Some(true), Some(false)), "{}", log_of(folder));
+    assert_eq!(note, Some(daemon.id()));
     assert!(connected.is_ok(), "QEMU's socket answers");
     assert!(told.is_some(), "the guest's video memory is kept for the app: {}", log_of(folder));
     for wanted in [["NoNewPrivs:", "1"], ["Seccomp:", "2"]] {

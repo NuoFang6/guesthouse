@@ -11,7 +11,6 @@ use guesthouse_messages::address::{
 };
 use guesthouse_messages::wire::{Malformed, align_up, checked_align_up};
 use guesthouse_messages::{MessageHeader, Status};
-use std::time::Instant;
 
 /// From this size an allocation can use 2 MiB pages.
 const LARGE_PAGES_FROM: u64 = 2 << 20;
@@ -594,7 +593,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 "update waits in {space:?} for fence {fence:#x} to reach {value}: {}",
                 describe_operations(&operations)
             );
-            self.pending.push(Pending::Update { fence, value, space, operations, since: Instant::now() });
+            let since = self.clock_now();
+            self.pending.push(Pending::Update { fence, value, space, operations, since });
         }
         answer_status(Status::SUCCESS, out);
         Ok(())

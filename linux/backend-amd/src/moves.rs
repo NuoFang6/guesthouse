@@ -9,7 +9,10 @@
 //! buffer, where no guest mapping can land. A buffer larger than a window goes a window at a time.
 
 use crate::copy_ib;
-use guesthouse_backend::GPU_RANGES;
+use crate::memory::{MapFlags, MemoryType};
+use crate::sdma_copy::LinearCopy;
+use crate::{AmdBackend, Bo};
+use guesthouse_backend::{GPU_RANGES, SpaceId};
 
 /// Where the buffer being moved is mapped for the copy.
 pub const SOURCE_WINDOW: u64 = 0x1_1000_0000;
@@ -47,6 +50,53 @@ pub fn pieces(size: u64) -> impl Iterator<Item = Piece> {
         let bytes = (size - offset).min(WINDOW_BYTES);
         Piece { offset, bytes, mapped: bytes.next_multiple_of(PAGE_BYTES) }
     })
+}
+
+impl AmdBackend {
+    /// Copies what `from` holds into `to` through the DMA engine, a window at a time.
+    pub(crate) fn move_with_dma(
+        &mut self,
+        space: SpaceId,
+        from: Bo,
+        to: Bo,
+        size: u64,
+    ) -> Result<(), String> {
+        let flags =
+            MapFlags { readable: true, writable: true, executable: false, memory_type: MemoryType::Uncached };
+        for piece in pieces(size) {
+            let space_vm = &mut self.spaces.get_mut(&space).ok_or("no such space")?.vm;
+            let (source, target) = (SOURCE_WINDOW, TARGET_WINDOW);
+            space_vm
+                .map(&self.device, from.handle, from.origin, None, source, piece.offset, piece.mapped, flags)
+                .map_err(|error| format!("mapping what moves: {error}"))?;
+            let copied = space_vm
+                .map(&self.device, to.handle, to.origin, None, target, piece.offset, piece.mapped, flags)
+                .map_err(|error| format!("mapping where it goes: {error}"))
+                .and_then(|()| {
+                    let copy =
+                        LinearCopy { source_address: source, target_address: target, bytes: piece.bytes };
+                    self.run_linear_dma(space, &copy)
+                });
+            // The windows are one place each, so a mapping left in one would stop every later move.
+            let space_vm = &mut self.spaces.get_mut(&space).ok_or("no such space")?.vm;
+            for window in [source, target] {
+                if let Err(error) = space_vm.unmap(window) {
+                    log::warn!("GEM_VA unmap at {window:#x}: {error}");
+                }
+            }
+            copied?;
+        }
+        Ok(())
+    }
+
+    /// Copies what `from` holds into `to` with the CPU, for a card whose DMA commands aren't known.
+    pub(crate) fn move_with_cpu(&mut self, from: Bo, to: Bo, size: u64) -> Result<(), String> {
+        let source = self.cpu_reach(from.handle, from.origin, 0, size)?;
+        let target = self.cpu_reach(to.handle, to.origin, 0, size)?;
+        // SAFETY: `cpu_reach` gave addresses good for `size` bytes, in two different buffers.
+        unsafe { std::ptr::copy_nonoverlapping(source.cast_const(), target, size as usize) };
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -26,6 +26,7 @@ mod channel_order;
 mod copy_ib;
 mod device;
 mod engine_time;
+mod evict;
 mod facts;
 mod fault;
 mod fence_ib;
@@ -132,9 +133,11 @@ const PAGE_BYTES: usize = 4096;
 /// One buffer object the backend is holding, on its first open. Where it is mapped is in each
 /// space's [`SpaceVm`].
 #[derive(Debug, Clone, Copy)]
-struct Bo {
-    handle: GemHandle,
-    origin: Origin,
+pub(crate) struct Bo {
+    pub(crate) handle: GemHandle,
+    pub(crate) origin: Origin,
+    pub(crate) vram_bytes: u64,
+    pub(crate) exported: bool,
 }
 
 /// A GPU address space, with a VM of its own on amdgpu. The ranges and mappings are kept here too,
@@ -211,6 +214,8 @@ pub struct AmdBackend {
     hold_freed: Option<Duration>,
     /// Where each space's last encode session had its context buffer, for the log.
     video_starts: video_close::Starts,
+    /// Video memory moved off the card while paused, to restore on resume.
+    evicted: evict::EvictedBuffers,
 }
 
 /// A run ready to send: its command buffers, the fence writer in `slot` last.
@@ -310,6 +315,7 @@ impl AmdBackend {
             video_close: None,
             hold_freed: None,
             video_starts: video_close::Starts::default(),
+            evicted: evict::EvictedBuffers::default(),
         })
     }
 
@@ -542,7 +548,7 @@ impl AmdBackend {
     }
 
     /// Runs a plain copy on the DMA engine, and waits for it.
-    fn run_linear_dma(&mut self, space: SpaceId, copy: &LinearCopy) -> Result<(), String> {
+    pub(crate) fn run_linear_dma(&mut self, space: SpaceId, copy: &LinearCopy) -> Result<(), String> {
         let form = self.dma_form().ok_or(DMA_NOT_WRITTEN)?;
         let reaches = [(copy.source_address, copy.bytes), (copy.target_address, copy.bytes)];
         self.run_dma(space, &reaches, &copy.commands(form))
@@ -550,7 +556,12 @@ impl AmdBackend {
 
     /// Runs commands on the DMA engine in the daemon's space, and waits for them. `reaches` are the
     /// ranges they touch, each of which must be mapped there.
-    fn run_dma(&mut self, space: SpaceId, reaches: &[(u64, u64)], commands: &[u32]) -> Result<(), String> {
+    pub(crate) fn run_dma(
+        &mut self,
+        space: SpaceId,
+        reaches: &[(u64, u64)],
+        commands: &[u32],
+    ) -> Result<(), String> {
         let ib = self.copy_commands(space, reaches, commands)?;
         let space_vm = &mut self.spaces.get_mut(&space).ok_or("no such space")?.vm;
         let ran = space_vm.run(HW_IP_DMA, None, &[ib], self.patience);
@@ -660,46 +671,6 @@ impl AmdBackend {
             .and_then(|plan| LinearCopy::of(&plan, staging.source_address, staging.target_address));
         let Some(linear) = linear else { return self.copy_staging(staging) };
         self.run_linear_dma(staging.own_space, &linear)
-    }
-
-    /// Copies what `from` holds into `to`, a window at a time, by the DMA engine. The work that wrote
-    /// it has retired, as the core waits for the queues that could before it moves an allocation.
-    fn move_with_dma(&mut self, space: SpaceId, from: Bo, to: Bo, size: u64) -> Result<(), String> {
-        let flags =
-            MapFlags { readable: true, writable: true, executable: false, memory_type: MemoryType::Uncached };
-        for piece in moves::pieces(size) {
-            let space_vm = &mut self.spaces.get_mut(&space).ok_or("no such space")?.vm;
-            let (source, target) = (moves::SOURCE_WINDOW, moves::TARGET_WINDOW);
-            space_vm
-                .map(&self.device, from.handle, from.origin, None, source, piece.offset, piece.mapped, flags)
-                .map_err(|error| format!("mapping what moves: {error}"))?;
-            let copied = space_vm
-                .map(&self.device, to.handle, to.origin, None, target, piece.offset, piece.mapped, flags)
-                .map_err(|error| format!("mapping where it goes: {error}"))
-                .and_then(|()| {
-                    let copy =
-                        LinearCopy { source_address: source, target_address: target, bytes: piece.bytes };
-                    self.run_linear_dma(space, &copy)
-                });
-            // The windows are one place each, so a mapping left in one would stop every later move.
-            let space_vm = &mut self.spaces.get_mut(&space).ok_or("no such space")?.vm;
-            for window in [source, target] {
-                if let Err(error) = space_vm.unmap(window) {
-                    log::warn!("GEM_VA unmap at {window:#x}: {error}");
-                }
-            }
-            copied?;
-        }
-        Ok(())
-    }
-
-    /// Copies what `from` holds into `to` with the CPU, for a card whose DMA commands aren't known.
-    fn move_with_cpu(&mut self, from: Bo, to: Bo, size: u64) -> Result<(), String> {
-        let source = self.cpu_reach(from.handle, from.origin, 0, size)?;
-        let target = self.cpu_reach(to.handle, to.origin, 0, size)?;
-        // SAFETY: `cpu_reach` gave addresses good for `size` bytes, in two different buffers.
-        unsafe { std::ptr::copy_nonoverlapping(source.cast_const(), target, size as usize) };
-        Ok(())
     }
 
     /// Puts right what a finished copy wrote to a target whose red and blue lie the other way round.
@@ -1048,7 +1019,8 @@ impl Backend for AmdBackend {
             return Err(BackendError::new(format!("GEM_METADATA: {error}")));
         }
         let id = MemoryId(self.new_id());
-        self.memory.insert(id, Bo { handle, origin: Origin::Made });
+        let vram_bytes = if buffer.domain & DOMAIN_VRAM != 0 { size } else { 0 };
+        self.memory.insert(id, Bo { handle, origin: Origin::Made, vram_bytes, exported: false });
         Ok((id, size))
     }
 
@@ -1070,7 +1042,12 @@ impl Backend for AmdBackend {
         let id = MemoryId(self.new_id());
         self.memory.insert(
             id,
-            Bo { handle, origin: Origin::HostPages { address: host_address, size, as_dma_buf: false } },
+            Bo {
+                handle,
+                origin: Origin::HostPages { address: host_address, size, as_dma_buf: false },
+                vram_bytes: 0,
+                exported: false,
+            },
         );
         Ok(id)
     }
@@ -1086,7 +1063,7 @@ impl Backend for AmdBackend {
         };
         let id = MemoryId(self.new_id());
         let origin = Origin::HostPages { address: host_address, size, as_dma_buf: true };
-        self.memory.insert(id, Bo { handle, origin });
+        self.memory.insert(id, Bo { handle, origin, vram_bytes: 0, exported: false });
         Ok(id)
     }
 
@@ -1112,6 +1089,14 @@ impl Backend for AmdBackend {
             }
         }
         Ok(id)
+    }
+
+    fn release_video_memory(&mut self, host_ram_budget: u64) -> u64 {
+        self.release_vram(host_ram_budget)
+    }
+
+    fn restore_video_memory(&mut self) {
+        self.restore_vram();
     }
 
     fn release_memory(&mut self, memory: MemoryId) {
@@ -1395,10 +1380,12 @@ impl Backend for AmdBackend {
         self.make_plain(memory, "exported").map_err(BackendError::new)?;
         let bo = self
             .memory
-            .get(&memory)
+            .get_mut(&memory)
             .ok_or_else(|| BackendError::new("exporting memory that does not exist"))?;
-        memory::export(&self.device, bo.handle)
-            .map_err(|error| BackendError::new(format!("PRIME export: {error}")))
+        let fd = memory::export(&self.device, bo.handle)
+            .map_err(|error| BackendError::new(format!("PRIME export: {error}")))?;
+        bo.exported = true;
+        Ok(fd)
     }
 
     fn context_allowed(&mut self, node: u32, _client_hint: u32) -> bool {
@@ -1726,6 +1713,12 @@ impl Backend for AmdBackend {
 
     fn poll_staging_copy(&mut self, _host: &mut dyn HostServices, _now: Instant) -> Option<Status> {
         Some(Status::UNSUCCESSFUL)
+    }
+}
+
+impl Drop for AmdBackend {
+    fn drop(&mut self) {
+        self.evicted.destroy(&self.device);
     }
 }
 

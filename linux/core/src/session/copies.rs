@@ -134,7 +134,9 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             sizes.1
         );
         let now = Instant::now();
-        let deadline = now + self.config.frame_wait;
+        // A paused VM's frame waits for its work however long that takes: see `pause`.
+        let start = self.clock_now();
+        let deadline = start + self.config.frame_wait;
         let handles = [request.source, request.target];
         if self.config.copy_order == CopyOrder::Blocking {
             let status = self.copy_now(&copy, handles, &targets, deadline);
@@ -143,7 +145,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             answer_status(status, out);
             return Ok(());
         }
-        if self.copies.is_empty() && (self.targets_reached(&targets) || now >= deadline) {
+        if self.copies.is_empty() && (self.targets_reached(&targets) || start >= deadline) {
             if let StagingStart::Finished(status) =
                 self.backend.start_staging_copy(&mut services!(self), &copy)
             {
@@ -268,6 +270,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         });
     }
 
+    /// Moves each waiting copy's wait for its frame later, after a pause of the VM.
+    pub(super) fn shift_copy_deadlines(&mut self, by: Duration) {
+        self.copies.iter_mut().for_each(|job| crate::pending::later(&mut job.deadline, by));
+    }
+
     pub(crate) fn copy_is_active(&self, id: u64) -> bool {
         self.copies.iter().any(|job| job.id == id)
     }
@@ -281,7 +288,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 // A frame from the display driver goes first, or a guest that copies to its basic
                 // display all the time would keep the engine and no frame would land.
                 None
-            } else if self.targets_reached(&job.targets) || now >= job.deadline {
+            } else if self.targets_reached(&job.targets) || (!self.is_paused() && now >= job.deadline) {
                 job.running = true;
                 match self.backend.start_staging_copy(&mut services!(self), &job.copy) {
                     StagingStart::Finished(status) => Some(status),

@@ -46,6 +46,19 @@ impl FaultRate {
         self.recent.clear();
         self.stopped = false;
     }
+
+    /// The time from `from` to `to` doesn't count, as the VM was paused then. A fault before it moves
+    /// later by that much, and one during it counts as at its end, so they stay in order.
+    pub fn skip(&mut self, from: Instant, to: Instant) {
+        let gap = to.saturating_duration_since(from);
+        for fault in &mut self.recent {
+            if *fault < from {
+                *fault = fault.checked_add(gap).unwrap_or(to);
+            } else if *fault < to {
+                *fault = to;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -79,6 +92,39 @@ mod tests {
         (0..MOST_FAULTS).for_each(|_| _ = rate.note(start));
         rate.note(start + FAULT_WINDOW * 10);
         assert!(rate.stopped());
+    }
+
+    #[test]
+    fn a_pause_does_not_count_toward_the_window() {
+        let start = Instant::now();
+        let mut rate = FaultRate::new();
+        (0..MOST_FAULTS - 1).for_each(|_| _ = rate.note(start));
+        let paused = start + Duration::from_secs(10);
+        let resumed = paused + Duration::from_secs(3600);
+        rate.skip(paused, resumed);
+        assert!(rate.note(resumed + Duration::from_secs(1)), "only 11 seconds of the window have gone");
+    }
+
+    #[test]
+    fn without_the_pause_skipped_the_same_faults_are_too_old() {
+        let start = Instant::now();
+        let mut rate = FaultRate::new();
+        (0..MOST_FAULTS - 1).for_each(|_| _ = rate.note(start));
+        assert!(!rate.note(start + Duration::from_secs(3611)));
+    }
+
+    #[test]
+    fn a_fault_during_a_pause_counts_as_at_its_end() {
+        let start = Instant::now();
+        let resumed = start + Duration::from_secs(3600);
+        let mut rate = FaultRate::new();
+        (0..MOST_FAULTS - 1).for_each(|_| _ = rate.note(start + Duration::from_secs(5)));
+        rate.skip(start, resumed);
+        assert!(!rate.note(resumed + FAULT_WINDOW + Duration::from_secs(1)));
+        let mut rate = FaultRate::new();
+        (0..MOST_FAULTS - 1).for_each(|_| _ = rate.note(start + Duration::from_secs(5)));
+        rate.skip(start, resumed);
+        assert!(rate.note(resumed + FAULT_WINDOW - Duration::from_secs(1)));
     }
 
     #[test]

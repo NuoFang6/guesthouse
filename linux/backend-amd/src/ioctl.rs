@@ -48,6 +48,7 @@ const DRM_AMDGPU_CS: u64 = 0x04;
 const DRM_AMDGPU_INFO: u64 = 0x05;
 const DRM_AMDGPU_GEM_METADATA: u64 = 0x06;
 const DRM_AMDGPU_GEM_VA: u64 = 0x08;
+const DRM_AMDGPU_GEM_OP: u64 = 0x10;
 const DRM_AMDGPU_GEM_USERPTR: u64 = 0x11;
 
 fn number(direction: u64, command: u64, size: usize) -> u64 {
@@ -72,6 +73,9 @@ pub mod call {
     }
     pub fn gem_va() -> u64 {
         number(IOCTL_WRITE, DRM_COMMAND_BASE + DRM_AMDGPU_GEM_VA, 64)
+    }
+    pub fn gem_op() -> u64 {
+        number(IOCTL_READ_WRITE, DRM_COMMAND_BASE + DRM_AMDGPU_GEM_OP, 16)
     }
     pub fn ctx() -> u64 {
         number(IOCTL_READ_WRITE, DRM_COMMAND_BASE + DRM_AMDGPU_CTX, 16)
@@ -215,6 +219,7 @@ fn what(ioctl: u64) -> String {
         (call::gem_userptr(), "a buffer over guest memory"),
         (call::gem_mmap(), "a CPU mapping"),
         (call::gem_va(), "a GPU mapping"),
+        (call::gem_op(), "a buffer's placement"),
         (call::gem_metadata(), "a buffer's metadata"),
         (call::gem_close(), "a buffer's close"),
         (call::ctx(), "a context call"),

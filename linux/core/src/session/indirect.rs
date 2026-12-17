@@ -130,7 +130,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let queues: Vec<u32> = self.queues_in(space);
         let targets = self.queue_targets(queues.into_iter());
         let reply = ReplyWaiting { ticket, bytes: std::mem::take(out) };
-        let deadline = Instant::now() + QUEUE_WAIT;
+        let deadline = self.clock_now() + QUEUE_WAIT;
         self.frames.registering = Some(Registering { reply, process, ring, space, targets, deadline });
         self.hold_reply();
     }
@@ -302,13 +302,14 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let Some(space) = self.spaces.get(&process).copied() else { return false };
         let queues = self.queues_in(space);
         let targets = self.queue_targets(queues.into_iter());
+        let deadline = self.clock_now() + QUEUE_WAIT;
         let Some(ring) = self.frames.indirect.as_mut() else { return false };
         if ring.granted != Some(slot) {
             return false;
         }
         ring.granted = None;
         let light = FrameLight { sdr_white_nits: done.sdr_white_nits, mastering: done.mastering };
-        ring.landing.push_back(Landing { slot, targets, deadline: Instant::now() + QUEUE_WAIT, light });
+        ring.landing.push_back(Landing { slot, targets, deadline, light });
         true
     }
 
@@ -410,7 +411,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     fn finish_waiting_register(&mut self, now: Instant) {
         let Some(registering) = &self.frames.registering else { return };
         let reached = self.targets_reached(&registering.targets);
-        let late = now >= registering.deadline;
+        let late = !self.is_paused() && now >= registering.deadline;
         // Reading a stamp needs the copy engine to itself.
         let engine_free = !self.copy_engine_busy();
         if (reached && engine_free) || late {
@@ -424,7 +425,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             let Some(ring) = self.frames.indirect.as_ref() else { return };
             let Some(front) = ring.landing.front() else { return };
             let reached = self.targets_reached(&front.targets);
-            if !reached && now < front.deadline {
+            if !reached && (self.is_paused() || now < front.deadline) {
                 return;
             }
             let slot = front.slot;

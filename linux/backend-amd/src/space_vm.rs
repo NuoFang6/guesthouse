@@ -163,6 +163,11 @@ pub fn always_valid_key(handle: GemHandle) -> GemHandle {
     GemHandle(handle.0 | ALWAYS_VALID_BIT)
 }
 
+/// The real GEM handle on its space's open, from an always-valid key.
+pub fn always_valid_handle(key: GemHandle) -> GemHandle {
+    GemHandle(key.0 & !ALWAYS_VALID_BIT)
+}
+
 /// One space's open of the render node, and what it holds.
 #[derive(Debug)]
 pub struct SpaceVm {
@@ -771,7 +776,7 @@ impl SpaceVm {
                 memory::adopt_userptr(&self.file, address, size, false)
                     .map_err(|error| step("adopting the pages", error))?
             }
-            (None, Origin::AlwaysValid) => GemHandle(buffer.0 & !ALWAYS_VALID_BIT),
+            (None, Origin::AlwaysValid) => always_valid_handle(buffer),
         };
         let always_valid = origin == Origin::AlwaysValid;
         // Over zero pages the buffer takes their place, in the same call.

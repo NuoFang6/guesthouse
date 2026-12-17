@@ -175,6 +175,16 @@ impl ScreenFrames {
             || self.async_copy.is_some()
     }
 
+    /// Moves the waits for the guest's frames later by `by`, after a pause of the VM.
+    pub fn shift_deadlines(&mut self, by: Duration) {
+        if let Some(registering) = &mut self.registering {
+            crate::pending::later(&mut registering.deadline, by);
+        }
+        if let Some(ring) = &mut self.indirect {
+            ring.landing.iter_mut().for_each(|landing| crate::pending::later(&mut landing.deadline, by));
+        }
+    }
+
     /// The guest is waiting, or a frame is on its way out.
     pub fn is_urgent(&self) -> bool {
         self.registering.is_some()

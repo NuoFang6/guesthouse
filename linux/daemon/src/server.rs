@@ -3,14 +3,16 @@
 //! One thread does everything. That is what keeps the message path free of locks, and it gives the
 //! session one order for the messages of both channels.
 
+use crate::control::{ControlPort, MOST_CLIENTS};
 use crate::display_note::{self, ScreenNote};
 use crate::gpu_note::write_note;
+use crate::park::{self, Op, State};
 use crate::ports::{Connection, Connections, Port, readable, wait};
 use crate::router::{Channel, Router};
 use crate::use_note::UseNote;
 use crate::viewer::ViewerPort;
 use guesthouse_backend::{Backend, GuestMemory};
-use guesthouse_core::Waiting;
+use guesthouse_core::{Session, Waiting};
 use guesthouse_messages::indirect::Look;
 use guesthouse_transport::FrameStream;
 use std::fs::{self, Permissions};
@@ -28,6 +30,9 @@ const SPIN_LIMIT: Duration = Duration::from_micros(200);
 const FENCE_POLL: Duration = Duration::from_micros(20);
 /// How often to look when only the GPU's health is being watched.
 const BACKGROUND_POLL: Duration = Duration::from_millis(1);
+/// How often to look while parked, for the work the card still had. A paused guest waits for none of
+/// it, and parked can last hours.
+const PARKED_POLL: Duration = Duration::from_millis(10);
 /// How often to log where submissions spend their time, when asked to measure that.
 const TIMING_REPORT: Duration = Duration::from_secs(10);
 /// How long to go on looking without sleeping when a read got only part of a frame. QEMU writes a
@@ -48,7 +53,10 @@ const VIEWER_SOCKET: usize = CHANNEL_PLACES + 1;
 /// no dealing-with: whatever it woke the loop for is re-read by the poll below, as every tick
 /// re-reads it.
 const GPU_WAKE: usize = CHANNEL_PLACES + 2;
-const ALL_PLACES: usize = CHANNEL_PLACES + 3;
+/// The control socket's listener, then its clients.
+const CONTROL_LISTENER: usize = CHANNEL_PLACES + 3;
+const CONTROL_CLIENTS: usize = CHANNEL_PLACES + 4;
+const ALL_PLACES: usize = CONTROL_CLIENTS + MOST_CLIENTS;
 /// QEMU runs as the same user, and nobody else has business with these.
 pub(crate) const OWNER_ONLY: u32 = 0o600;
 
@@ -57,6 +65,8 @@ pub struct Server<B, M> {
     router: Router<B, M>,
     ports: Vec<Port>,
     viewers: ViewerPort,
+    /// Where the app parks and unparks this daemon: see [`crate::park`].
+    control: ControlPort,
     waiting: Waiting,
     urgent_since: Option<Instant>,
     /// The descriptor the GPU's interrupts post to, when the backend has one.
@@ -76,6 +86,8 @@ pub struct Server<B, M> {
     said_screen: Option<ScreenNote>,
     /// What the app is told about the guest's video memory.
     use_note: UseNote,
+    /// Video memory currently moved off the card while paused, so changes tell the app.
+    said_released: u64,
 }
 
 impl<B: Backend, M: GuestMemory> Server<B, M> {
@@ -97,12 +109,16 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
             ports.push(Port { channel, listener, connection: None, backlog: false });
         }
         let viewers = ViewerPort::bind(run_folder)?;
+        let control = ControlPort::bind(run_folder)?;
         write_note(run_folder, false)?;
+        // A daemon that started is running, whatever one before it left.
+        park::write_note(run_folder, false)?;
         display_note::write_note(run_folder, None)?;
         Ok(Self {
             router,
             ports,
             viewers,
+            control,
             waiting: Waiting::Nothing,
             urgent_since: None,
             wake: None,
@@ -115,6 +131,7 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
             said_stopped: false,
             said_screen: None,
             use_note,
+            said_released: 0,
         })
     }
 
@@ -148,6 +165,9 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
             self.step(timeout)?;
             if self.qemu_has_gone(Instant::now()) {
                 log::info!("QEMU has gone, so this VM is over");
+                if let Err(error) = park::write_note(&self.run_folder, false) {
+                    log::warn!("taking away the parked note: {error}");
+                }
                 return Ok(());
             }
             let timings = self.router.session().timings();
@@ -173,6 +193,7 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
     /// How long to wait for the next message: what's waiting on fences, or the end of the wait for QEMU.
     fn next_timeout(&mut self, now: Instant) -> Option<Duration> {
         let mut for_fences = shortest(self.fence_timeout(now), self.use_note.due_in(now));
+        for_fences = shortest(for_fences, self.control.due_in(now));
         if self.partial_since.is_some_and(|since| now.saturating_duration_since(since) < PARTIAL_FRAME_LIMIT)
         {
             for_fences = Some(Duration::ZERO);
@@ -183,6 +204,10 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
     }
 
     fn fence_timeout(&mut self, now: Instant) -> Option<Duration> {
+        if self.router.session().is_paused() && self.waiting.any() {
+            self.urgent_since = None;
+            return Some(PARKED_POLL);
+        }
         match self.waiting {
             Waiting::Nothing => {
                 self.urgent_since = None;
@@ -225,6 +250,11 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
         if blocked {
             descriptors[VIEWER_SOCKET].events |= libc::POLLOUT;
         }
+        let (listener, clients) = self.control.wait_on();
+        descriptors[CONTROL_LISTENER].fd = listener;
+        for (place, client) in descriptors[CONTROL_CLIENTS..].iter_mut().zip(clients) {
+            place.fd = client;
+        }
         wait(&mut descriptors, timeout)?;
         for (index, pair) in descriptors[..CHANNEL_PLACES].as_chunks::<2>().0.iter().enumerate() {
             if pair[1].revents != 0 {
@@ -258,6 +288,13 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
         if self.wake.is_some() && descriptors[GPU_WAKE].revents != 0 {
             self.router.session_mut().gpu_woke(Instant::now());
         }
+        // Before the poll, so a park counts for the deadlines it looks at.
+        let connecting = descriptors[CONTROL_LISTENER].revents != 0;
+        if connecting || self.control.has_clients() {
+            let session = self.router.session_mut();
+            let run_folder = &self.run_folder;
+            self.control.serve(connecting, Instant::now(), |op| control(op, session, run_folder));
+        }
         let mut sink = Connections { ports: &mut self.ports, scratch: &mut self.scratch };
         self.waiting = self.router.poll(Instant::now(), &mut sink)?;
         // What a send took in while it waited for room has no readiness left to wake the loop.
@@ -267,6 +304,11 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
         self.router.session_mut().offer_frames(&mut self.viewers);
         self.keep_the_app_told();
         let session = self.router.session();
+        let released = session.released_video_memory();
+        if released != self.said_released {
+            self.said_released = released;
+            self.use_note.guest_spoke();
+        }
         self.use_note.tell(Instant::now(), || session.video_use());
         Ok(())
     }
@@ -342,6 +384,28 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
         self.ports[index].connection = None;
         self.ports[index].backlog = false;
     }
+}
+
+/// Does what the app asked of the control socket, and says how things stand.
+fn control<B: Backend, M: GuestMemory>(op: Op, session: &mut Session<B, M>, run_folder: &Path) -> State {
+    let now = Instant::now();
+    let parked = match op {
+        Op::Park if !session.is_paused() => {
+            session.pause(now);
+            Some(true)
+        }
+        Op::Unpark if session.is_paused() => {
+            session.resume(now);
+            Some(false)
+        }
+        _ => None,
+    };
+    if let Some(parked) = parked
+        && let Err(error) = park::write_note(run_folder, parked)
+    {
+        log::warn!("writing the parked note for the app: {error}");
+    }
+    State { parked: session.is_paused(), settled: session.queues_settled() }
 }
 
 fn shortest(one: Option<Duration>, other: Option<Duration>) -> Option<Duration> {

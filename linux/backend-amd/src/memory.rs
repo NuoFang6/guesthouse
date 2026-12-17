@@ -100,6 +100,12 @@ const PRIME_REQUEST_SIZE: usize = 12;
 
 const GEM_CLOSE_REQUEST_SIZE: usize = 8;
 
+const GEM_OP_SET_PLACEMENT: u32 = 1;
+const GEM_OP_HANDLE: usize = 0;
+const GEM_OP_CODE: usize = 4;
+const GEM_OP_VALUE: usize = 8;
+const GEM_OP_REQUEST_SIZE: usize = 16;
+
 /// A GEM handle on an open render node. It is only a number until it is given an address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GemHandle(pub u32);
@@ -336,6 +342,21 @@ pub fn tiling(file: &impl AsRawFd, handle: GemHandle) -> io::Result<u64> {
     Ok(get64(&request, METADATA_TILING_INFO))
 }
 
+/// Changes a buffer's preferred and allowed domains (`AMDGPU_GEM_OP_SET_PLACEMENT`). This updates
+/// placement rules only; the kernel moves the buffer at the next submission that validates it.
+pub fn set_placement(file: &impl AsRawFd, handle: GemHandle, domains: u64) -> io::Result<()> {
+    let mut request = placement_request(handle, domains);
+    ioctl::drm_ioctl(file, call::gem_op(), &mut request)
+}
+
+fn placement_request(handle: GemHandle, domains: u64) -> [u8; GEM_OP_REQUEST_SIZE] {
+    let mut request = [0u8; GEM_OP_REQUEST_SIZE];
+    put32(&mut request, GEM_OP_HANDLE, handle.0);
+    put32(&mut request, GEM_OP_CODE, GEM_OP_SET_PLACEMENT);
+    put64(&mut request, GEM_OP_VALUE, domains);
+    request
+}
+
 /// Lets a GEM handle go. Any address it held must be taken back first.
 pub fn close(file: &impl AsRawFd, handle: GemHandle) {
     let mut request = [0u8; GEM_CLOSE_REQUEST_SIZE];
@@ -385,6 +406,14 @@ mod tests {
         assert_eq!(word(VA_OPERATION), 3, "AMDGPU_VA_OP_CLEAR");
         assert_eq!(word(VA_FLAGS), 0);
         assert_eq!(u64::from_le_bytes(request[VA_MAP_SIZE..VA_MAP_SIZE + 8].try_into().unwrap()), 0x1_0000);
+    }
+
+    #[test]
+    fn set_placement_request_packs_handle_op_and_domain() {
+        let request = placement_request(GemHandle(42), DOMAIN_GTT);
+        assert_eq!(u32::from_le_bytes(request[0..4].try_into().unwrap()), 42);
+        assert_eq!(u32::from_le_bytes(request[4..8].try_into().unwrap()), GEM_OP_SET_PLACEMENT);
+        assert_eq!(u64::from_le_bytes(request[8..16].try_into().unwrap()), DOMAIN_GTT);
     }
 
     #[test]

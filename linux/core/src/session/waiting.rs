@@ -275,7 +275,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             }
             Some(id)
         };
-        let deadline = Instant::now() + self.queue_timeout();
+        let deadline = self.clock_now() + self.queue_timeout();
         self.pending.push(Pending::AfterQueues { queues, targets, barrier, deadline, action });
     }
 
@@ -284,7 +284,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         if self.targets_reached(&targets) {
             self.run_queue_action(action);
         } else {
-            let deadline = Instant::now() + self.queue_timeout();
+            let deadline = self.clock_now() + self.queue_timeout();
             self.pending.push(Pending::AfterQueues {
                 queues: Vec::new(),
                 targets,
@@ -408,7 +408,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             return Ok(());
         } else {
             let (wake_on_any, event) = (request.wake_on_any, request.event);
-            let since = Instant::now();
+            let since = self.clock_now();
             self.pending.push(Pending::CpuWait { signals, wake_on_any, event, release, since });
         }
         answer_status(Status::SUCCESS, out);
@@ -436,7 +436,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 );
             }
         }
-        let deadline = Instant::now() + GATE_TIMEOUT;
+        let deadline = self.clock_now() + GATE_TIMEOUT;
         let id = self.next_wait;
         self.next_wait += 1;
         // A wait on a context is one wait, however many queues the context has: a mutex it takes is
@@ -477,7 +477,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 GateStep::Wait { signals, deadline, id } => {
                     let went = self.shared_waits.get(&id).is_some_and(|shared| shared.went);
                     let can_go = went || self.wait_can_go(&signals, id);
-                    if !can_go && now < deadline {
+                    if !can_go && (self.is_paused() || now < deadline) {
                         let held = GateStep::Wait { signals, deadline, id };
                         self.gates.get_mut(&queue).expect("just read").push_front(held);
                         return false;
@@ -576,7 +576,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 if let Some(record) = self.queues.get_mut(&queue) {
                     record.stays = false;
                 }
-                self.pending.push(Pending::Watch { queue, fence, value, rung: Instant::now() });
+                let rung = self.clock_now();
+                self.pending.push(Pending::Watch { queue, fence, value, rung });
             }
             // Work that runs until the guest ends it reaches its fence only then. A watch would
             // call that a hang, and take a healthy program off the GPU.
@@ -716,7 +717,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 fence,
                 work,
                 ticket,
-                started: Instant::now(),
+                started: self.clock_now(),
             });
             self.hold_reply();
         }
@@ -757,28 +758,38 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             self.backend.poll_work(&mut services!(self), now);
         }
         self.count_backend_faults(now);
-        if self.pending.is_empty() {
-            return self.how_soon(now);
-        }
-        // The two lists swap places, so polling does not allocate.
-        let spare = std::mem::take(&mut self.pending_spare);
-        let mut items = std::mem::replace(&mut self.pending, spare);
-        for item in items.drain(..) {
-            if let Some(item) = self.try_finish(item, now) {
-                self.pending.push(item);
+        if !self.pending.is_empty() {
+            // The two lists swap places, so polling does not allocate.
+            let spare = std::mem::take(&mut self.pending_spare);
+            let mut items = std::mem::replace(&mut self.pending, spare);
+            for item in items.drain(..) {
+                if let Some(item) = self.try_finish(item, now) {
+                    self.pending.push(item);
+                }
             }
+            self.pending_spare = items;
         }
-        self.pending_spare = items;
+        if self.is_paused() {
+            self.try_release_video_memory();
+        }
         self.how_soon(now)
     }
 
     fn how_soon(&self, now: Instant) -> Waiting {
+        // While paused, only work still running on the card needs polling. Once settled, sleep with
+        // no timer so an hours-long pause costs no wakeups.
+        if self.is_paused() {
+            return if self.paused_work_in_flight() { Waiting::Background } else { Waiting::Nothing };
+        }
         let copies_or_frames = !self.copies.is_empty() || self.frames.is_urgent();
         // A gate held only until a doorbell's time comes needs no hurry.
         let resting = |queue: u32| self.rings_not_before.contains_key(&queue);
         let waiting = Waiting::of(self.pending.iter(), copies_or_frames, resting, now);
         let look_again = self.frames.wants_a_look() || self.backend.needs_polling();
-        if waiting == Waiting::Nothing && look_again { Waiting::Background } else { waiting }
+        match waiting {
+            Waiting::Nothing if look_again => Waiting::Background,
+            waiting => waiting,
+        }
     }
 
     /// The backend's wake descriptor became readable. What the backend writes for the guest then is
@@ -793,7 +804,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         match item {
             Pending::AfterQueues { queues, targets, barrier, deadline, action } => {
                 let barrier_done = barrier.is_none_or(|id| !self.pending_barriers.contains_key(&id));
-                if (barrier_done && self.targets_reached(&targets)) || now > deadline {
+                let late = !self.is_paused() && now > deadline;
+                if (barrier_done && self.targets_reached(&targets)) || late {
                     if let Some(id) = barrier {
                         self.pending_barriers.remove(&id);
                     }
@@ -834,7 +846,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 let limit = self.backend.unfinished_work_limit().unwrap_or(u64::MAX);
                 let room = self.unfinished_work(queue) <= limit.max(u64::from(work));
                 let held = now.duration_since(started);
-                if room || held > RING_ROOM_TIMEOUT {
+                if room || (!self.is_paused() && held > RING_ROOM_TIMEOUT) {
                     if room {
                         log::debug!("queue {queue:#x} was held for {held:?} until the gpu caught up");
                     } else {
@@ -855,7 +867,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 } else if self.fence_value(fence) >= value {
                     self.timings.fence_seen(now.saturating_duration_since(rung));
                     None
-                } else if now.saturating_duration_since(rung) > self.queue_timeout() {
+                } else if !self.is_paused() && now.saturating_duration_since(rung) > self.queue_timeout() {
                     self.queue_timed_out(queue, fence, value, now);
                     None
                 } else {
@@ -868,7 +880,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// Sets a submission aside for another try, as the backend had no room for it.
     pub(super) fn retry_later(&mut self, message: &[u8]) {
         let ticket = self.ticket;
-        self.pending.push(Pending::Retry { message: message.to_vec(), ticket, started: Instant::now() });
+        let started = self.clock_now();
+        self.pending.push(Pending::Retry { message: message.to_vec(), ticket, started });
         self.hold_reply();
     }
 

@@ -1,12 +1,13 @@
 //! The daemon's jail, which it puts itself in. A guest that takes the daemon over gets what's here
-//! and nothing more: the card, this VM's memory and run folder, and the system's libraries. The
-//! memory comes open from the app, or is opened by the daemon first, from the files it is told of, so no
-//! rule names it.
+//! and nothing more: the card, this VM's memory, its run folder and the control folder beside it
+//! ([`crate::slot::control_beside`]), and the system's libraries. The memory comes open from the app,
+//! or is opened by the daemon first, from the files it is told of, so no rule names it.
 //!
 //! It goes on in two steps. The files come first, before any thread exists, as Landlock covers only
 //! the thread that applies it. The calls come once the card is open and the sockets are bound, as
 //! the filter leaves no way to make a socket, and it covers every thread.
 
+use crate::slot::control_beside;
 use guesthouse_jail::seccomp::{self, Threads, trap};
 use guesthouse_jail::{Grant, Plan, Support, filters, landlock, only_thread, system};
 use std::fs::{self, OpenOptions};
@@ -73,7 +74,8 @@ impl Needs {
         for file in &self.read_files {
             plan.grant(Grant::Read, file);
         }
-        plan.grant(Grant::Own, &self.run_folder);
+        // The control folder is its own, and no other jail's: see `slot::control_beside`.
+        plan.grant(Grant::Own, &self.run_folder).grant(Grant::Own, control_beside(&self.run_folder));
         plan
     }
 }
@@ -171,6 +173,7 @@ impl Needs {
     /// The jail names each file, so each must be there before it: see [`make_if_missing`].
     pub fn prepare(&self) -> io::Result<()> {
         fs::create_dir_all(&self.run_folder)?;
+        crate::control::make_control_folder(&self.run_folder)?;
         crate::publisher::make_ready(&self.shared_files)
     }
 }
@@ -370,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn its_own_folder_is_the_only_one_it_can_change() {
+    fn its_own_folders_are_the_only_ones_it_can_change() {
         let needs = Needs {
             run_folder: "/run/user/1000/guesthouse/run-2".into(),
             shared_files: vec!["/dev/shm/gpupv-sensors-1000-2".into()],
@@ -380,7 +383,13 @@ mod tests {
         };
         let plan = needs.plan();
         let owned: Vec<_> = plan.paths.iter().filter(|(grant, _)| *grant == Grant::Own).collect();
-        assert_eq!(owned, [&(Grant::Own, PathBuf::from("/run/user/1000/guesthouse/run-2"))]);
+        assert_eq!(
+            owned,
+            [
+                &(Grant::Own, PathBuf::from("/run/user/1000/guesthouse/run-2")),
+                &(Grant::Own, PathBuf::from("/run/user/1000/guesthouse/run-2-control")),
+            ]
+        );
         assert!(
             plan.paths.contains(&(Grant::Read, "/dev/shm/gpupv-sensors-1000-2".into())),
             "the file, not /dev/shm, and only to read"

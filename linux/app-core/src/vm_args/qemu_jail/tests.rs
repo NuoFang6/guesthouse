@@ -608,6 +608,29 @@ fn qemu_can_write_nothing_in_the_notes_folder() {
     }
 }
 
+/// The daemon's control socket and its parked note are in its control folder beside the run folder,
+/// which neither QEMU's jail nor swtpm's reaches in any way, so a guest that took QEMU over can't park
+/// the daemon, unpark it, replace its socket or forge its note. The daemon's own jail owns it.
+#[test]
+fn qemu_and_its_tpm_reach_nothing_of_the_daemons_control_folder() {
+    use guesthouse_daemon::slot::{CONTROL_SOCKET, PARKED_NOTE, control_beside};
+    for namespaces in [false, true] {
+        let machine = Machine { share: "/home/u/Shared".into(), tpm: true, ..windows() };
+        let (_scratch, plan) = on_passt(machine, namespaces);
+        let control = control_beside(&plan.run_folder);
+        let qemu = plan.qemu_jail_plan(plan.jail.as_ref().unwrap());
+        let tpm = plan.tpm_jail_plan().unwrap();
+        for (grant, path) in qemu.paths.iter().chain(&tpm.paths) {
+            for file in [control.join(CONTROL_SOCKET), control.join(PARKED_NOTE)] {
+                assert!(!file.starts_with(path), "{grant:?} {} covers {}", path.display(), file.display());
+            }
+        }
+        let daemon =
+            guesthouse_daemon::jail::Needs { run_folder: plan.run_folder.clone(), ..Default::default() };
+        assert!(daemon.plan().paths.contains(&(Grant::Own, control)), "the daemon's own");
+    }
+}
+
 /// QEMU in a folder of the user's own, as `~/.local/bin` or `~/bin`, gets that folder and its own
 /// files beside it, and never a folder that holds the machines.
 #[test]

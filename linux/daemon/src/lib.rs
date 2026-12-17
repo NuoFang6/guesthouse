@@ -10,6 +10,7 @@
 #![cfg(target_os = "linux")]
 
 pub mod card_choice;
+mod control;
 pub mod desktop_note;
 pub mod display_note;
 pub mod environment;
@@ -24,6 +25,7 @@ pub use guesthouse_daemon_shell::BUILD_ID;
 pub use guesthouse_daemon_shell::logger;
 pub mod memory_files;
 pub mod note_file;
+pub mod park;
 pub mod ports;
 pub mod publisher;
 pub mod router;

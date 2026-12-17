@@ -12,6 +12,7 @@ mod handle_use;
 mod indirect;
 mod limits;
 mod mapping;
+mod pause;
 mod reserving;
 #[cfg(test)]
 mod reserving_tests;
@@ -231,6 +232,13 @@ pub struct Session<B, M> {
     /// How many queues of each address space have stopped answering since it last came off the GPU.
     pub(crate) failed_queues: HashMap<SpaceId, u32>,
     pub(crate) faults: FaultRate,
+    /// When the VM was paused, while it is. No deadline runs out meanwhile: see [`Session::pause`].
+    pub(crate) paused_at: Option<Instant>,
+    /// Whether guest video memory is waiting to leave the card, or has left it, while paused.
+    pub(crate) vram_hold: pause::VramHold,
+    /// A test's stand-in for `/proc/meminfo`'s available host RAM, in bytes.
+    #[cfg(test)]
+    pub(crate) host_ram_budget: Option<u64>,
 
     /// Where a mapping the host placed sits: address to size and alignment.
     pub(crate) mapped_addresses: HashMap<u64, (u64, u64)>,
@@ -340,6 +348,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             ring_spaces: HashSet::new(),
             failed_queues: HashMap::new(),
             faults: FaultRate::new(),
+            paused_at: None,
+            vram_hold: pause::VramHold::Kept,
+            #[cfg(test)]
+            host_ram_budget: None,
             mapped_addresses: HashMap::new(),
             placed_mappings: HashMap::new(),
             mapped_so_far: 0,
@@ -412,9 +424,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// What the guest's allocations hold, by the same count the cap is checked against. It goes
     /// through every allocation, so it's for now and then, not for each message.
     pub fn video_use(&self) -> VideoUse {
+        let on_card = self.video_in_use();
+        let released = self.released_video_memory().min(on_card);
         VideoUse {
-            on_card: self.video_in_use(),
-            spilled: self.spilled_in_use(),
+            on_card: on_card - released,
+            spilled: self.spilled_in_use().saturating_add(released),
             cap: self.config.limits.video_cap,
         }
     }
