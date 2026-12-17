@@ -91,6 +91,13 @@ struct object {
 };
 
 extern CRITICAL_SECTION lock;
+#ifdef WM_LOCK_TIMES
+// A diagnostic build: who held the lock for 2 ms or more (wm_gaps.c).
+void wm_lock_enter(CRITICAL_SECTION *l);
+void wm_lock_leave(CRITICAL_SECTION *l, const char *who);
+#define EnterCriticalSection(l) wm_lock_enter(l)
+#define LeaveCriticalSection(l) wm_lock_leave(l, __func__)
+#endif
 // wm_trace.c: the driver's frame trace (every FAILED line of the frame).
 bool wm_tracing(void);
 void wm_trace_say(const char *kind, const char *what);

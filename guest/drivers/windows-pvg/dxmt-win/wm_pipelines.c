@@ -153,7 +153,7 @@ uint64_t MTLSharedEvent_signaledValue(obj_handle_t event)
 	uint64_t v;
 
 	CALLED();
-	EnterCriticalSection(&lock);
+	wm_gaps_lock(0);
 	v = wm_kosm_shared_event_value(event);
 	LeaveCriticalSection(&lock);
 	return v;
@@ -191,7 +191,7 @@ void MTLSharedEvent_setWin32EventAtValue(obj_handle_t event, obj_handle_t listen
 {
 	CALLED();
 	(void)listener;
-	EnterCriticalSection(&lock);
+	wm_gaps_lock(1);
 	wm_kosm_shared_event_bind_win32(event, nt_event_handle, at_value);
 	LeaveCriticalSection(&lock);
 }

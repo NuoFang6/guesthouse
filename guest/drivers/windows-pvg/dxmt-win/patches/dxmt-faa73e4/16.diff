@@ -1,0 +1,307 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 283b7c6..5245fe6 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -24,6 +24,7 @@
+ #include "log/log.hpp"
+ #include "util_env.hpp"
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <utility>
+ #include <vector>
+@@ -38,10 +39,38 @@ const GUID kD3D12CommandQueueDownlevelUUID = {
+     0x38a8c5ef, 0x7ccb, 0x4e81, {0x91, 0x4f, 0xa6, 0xe9, 0xd0, 0x72, 0xc4, 0x94}
+ };
+ 
++// What one descriptor table held when it was last walked, kept while the heap's residency number
++// stays the same. BeamNG binds one large table in every pass of a frame and writes to its heap
++// rarely: walking the table for each pass was a quarter of the submitting thread at 94 fps.
++struct TableWalk {
++  struct Item {
++    uint64_t value; // a resource, or a constant buffer's address if cbv
++    uint32_t usage;
++    bool cbv;
++  };
++  MTLD3D12DescriptorHeap *heap = nullptr;
++  uint64_t version = 0;
++  uint64_t ranges = 0; // a hash of the root parameter's ranges
++  uint32_t base = 0;
++  std::vector<Item> items; // each value once
++};
++
++struct TableWalkCache {
++  std::array<TableWalk, 8> walks;
++  unsigned next = 0;
++  bool on = On(); // RUXN_TABLE_WALKS=0: walk every table for every pass, as before
++
++  static bool
++  On() {
++    char value[4] = {};
++    return !(GetEnvironmentVariableA("RUXN_TABLE_WALKS", value, sizeof(value)) == 1 && value[0] == '0');
++  }
++};
++
+ static bool
+ CollectPassResources(
+     MTLD3D12Device *device, bool exact, PassBindingSnapshot *binding_head, PassResourceNode *extra_head,
+-    std::vector<std::pair<obj_handle_t, uint32_t>> &out
++    std::vector<std::pair<obj_handle_t, uint32_t>> &out, TableWalkCache &cache
+ ) {
+   if (!exact)
+     return false;
+@@ -118,24 +147,68 @@ CollectPassResources(
+     if (obj_handle_t hbuf = heap->GetHeapBuffer())
+       out.emplace_back(hbuf, WMTResourceUsageRead);
+     UINT heap_count = heap->GetNumDescriptors();
++    // The number first: a write during the walk leaves this walk with a number that is no longer
++    // the heap's, so it is not used again.
++    uint64_t version = heap->GetResidencyVersion();
++    uint64_t ranges = 1469598103934665603ull;
+     for (uint32_t r = 0; r < pm.range_count; r++) {
+       const auto &rm = ref.rs->Ranges[pm.range_start + r];
+       if ((uint64_t)base_idx + rm.offset + rm.count > heap_count)
+         return false;
+-      uint32_t u = rm.is_uav ? (WMTResourceUsageRead | WMTResourceUsageWrite) : WMTResourceUsageRead;
+-      for (uint32_t k = 0; k < rm.count; k++) {
+-        auto dr = heap->GetDescriptorResidency(base_idx + rm.offset + k);
+-        if (dr.resource)
+-          out.emplace_back(dr.resource, u);
+-        if (dr.counter)
+-          out.emplace_back(dr.counter, WMTResourceUsageRead | WMTResourceUsageWrite);
+-        if (dr.cbv_va) {
+-          obj_handle_t cbuf = device->LookupBufferByVAChecked(dr.cbv_va);
+-          if (!cbuf)
+-            return false;
+-          out.emplace_back(cbuf, WMTResourceUsageRead);
++      for (uint64_t part : {(uint64_t)rm.offset, (uint64_t)rm.count, (uint64_t)rm.is_uav})
++        ranges = (ranges ^ part) * 1099511628211ull;
++    }
++    TableWalk *walk = nullptr;
++    for (auto &w : cache.walks) {
++      if (cache.on && w.heap == heap && w.version == version && w.base == base_idx && w.ranges == ranges) {
++        walk = &w;
++        break;
++      }
++    }
++    if (!walk) {
++      walk = &cache.walks[cache.next++ % cache.walks.size()];
++      walk->heap = nullptr;
++      auto &items = walk->items;
++      items.clear();
++      for (uint32_t r = 0; r < pm.range_count; r++) {
++        const auto &rm = ref.rs->Ranges[pm.range_start + r];
++        uint32_t u = rm.is_uav ? (WMTResourceUsageRead | WMTResourceUsageWrite) : WMTResourceUsageRead;
++        for (uint32_t k = 0; k < rm.count; k++) {
++          auto dr = heap->GetDescriptorResidency(base_idx + rm.offset + k);
++          if (dr.resource)
++            items.push_back({dr.resource, u, false});
++          if (dr.counter)
++            items.push_back({dr.counter, WMTResourceUsageRead | WMTResourceUsageWrite, false});
++          if (dr.cbv_va)
++            items.push_back({dr.cbv_va, WMTResourceUsageRead, true});
+         }
+       }
++      std::sort(items.begin(), items.end(), [](const TableWalk::Item &a, const TableWalk::Item &b) {
++        return a.cbv != b.cbv ? a.cbv < b.cbv : a.value < b.value;
++      });
++      size_t kept = 0;
++      for (size_t i = 0; i < items.size(); i++) {
++        if (kept && items[kept - 1].cbv == items[i].cbv && items[kept - 1].value == items[i].value)
++          items[kept - 1].usage |= items[i].usage;
++        else
++          items[kept++] = items[i];
++      }
++      items.resize(kept);
++      walk->version = version;
++      walk->ranges = ranges;
++      walk->base = base_idx;
++      walk->heap = heap;
++    }
++    for (const auto &item : walk->items) {
++      if (!item.cbv) {
++        out.emplace_back(item.value, item.usage);
++        continue;
++      }
++      // An address is looked up each time: the buffer there may have gone.
++      obj_handle_t cbuf = device->LookupBufferByVAChecked(item.value);
++      if (!cbuf)
++        return false;
++      out.emplace_back(cbuf, item.usage);
+     }
+   }
+   if (out.size() > 1) {
+@@ -173,6 +246,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+ 
+   dxmt::mutex mutex_commit_;
+ 
++  TableWalkCache table_walks_; // used under the lock ExecuteCommandLists encodes under
++
+   void
+   CommandBufferWaitingThread() {
+     env::setThreadName("dxmt-cmdbuf-waiting-thread");
+@@ -418,7 +493,8 @@ public:
+           encoder.waitForFence(fence_, WMTRenderStageVertex);
+           std::vector<std::pair<obj_handle_t, uint32_t>> pass_resources;
+           if (CollectPassResources(
+-                  device_, data->exact_residency, data->binding_head, data->extra_res_head, pass_resources
++                  device_, data->exact_residency, data->binding_head, data->extra_res_head, pass_resources,
++                  table_walks_
+               )) {
+             wmtcmd_render_nop use_head{};
+             use_head.type = WMTRenderCommandNop;
+@@ -458,7 +534,8 @@ public:
+           encoder.waitForFence(fence_);
+           std::vector<std::pair<obj_handle_t, uint32_t>> pass_resources;
+           if (CollectPassResources(
+-                  device_, data->exact_residency, data->binding_head, data->extra_res_head, pass_resources
++                  device_, data->exact_residency, data->binding_head, data->extra_res_head, pass_resources,
++                  table_walks_
+               )) {
+             wmtcmd_compute_nop use_head{};
+             use_head.type = WMTComputeCommandNop;
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index 0589b5d..4290b19 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -23,6 +23,7 @@
+ #include "dxmt_sampler.hpp"
+ #include "log/log.hpp"
+ #include "thread.hpp"
++#include <atomic>
+ 
+ namespace dxmt {
+ 
+@@ -144,7 +145,16 @@ class MTLD3D12DescriptorHeapImpl : public MTLD3D12Pageable<MTLD3D12DescriptorHea
+ 
+   std::vector<ShaderVisibleDescriptorCPUStorage> descriptors_;
+   std::vector<DescriptorResidency> residency_;
++  std::atomic<uint64_t> residency_version_ = 0;
+   Rc<Buffer> buffer_;
++
++  // After every write to residency_ (after: a reader that took the number
++  // before the write then holds a number that is no longer current).
++  void
++  ResidencyChanged() {
++    static std::atomic<uint64_t> last = 0;
++    residency_version_.store(last.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_release);
++  }
+   ShaderVisibleDescriptorGPUStorage *mapped_argument_buffer_ = nullptr;
+   uint64_t argument_buffer_gpu_address_ = 0;
+ 
+@@ -165,6 +175,7 @@ public:
+     }
+     descriptors_.resize(pDesc->NumDescriptors);
+     residency_.resize(pDesc->NumDescriptors);
++    ResidencyChanged();
+ 
+     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+       buffer_ = new Buffer(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage), device_->GetMTLDevice());
+@@ -252,6 +263,7 @@ public:
+     cpu_storage.SRVTexture.texture = Texture;
+     cpu_storage.SRVTexture.view = View;
+     residency_[Index] = {Texture ? Texture->view(View).texture.handle : 0, 0, 0};
++    ResidencyChanged();
+     if (mapped_argument_buffer_) {
+       auto &texture_view = Texture->view(View);
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+@@ -269,6 +281,7 @@ public:
+     cpu_storage.ConstantBuffer.address = VA;
+     cpu_storage.ConstantBuffer.size = SizeInBytes;
+     residency_[Index] = {0, 0, VA};
++    ResidencyChanged();
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ConstantBuffer.address = VA;
+@@ -286,6 +299,7 @@ public:
+     cpu_storage.UAVTexture.texture = Texture; // 
+     cpu_storage.UAVTexture.view = View;
+     residency_[Index] = {Texture ? Texture->view(View).texture.handle : 0, 0, 0};
++    ResidencyChanged();
+     if (mapped_argument_buffer_) {
+       auto &texture_view = Texture->view(View);
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+@@ -305,6 +319,7 @@ public:
+     cpu_storage.UAVTexelBuffer.slice = Slice;
+     cpu_storage.UAVTexelBuffer.view = View;
+     residency_[Index] = {UAVBuffer ? UAVBuffer->view_(View).texture.handle : 0, 0, 0};
++    ResidencyChanged();
+     if (mapped_argument_buffer_) { 
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (UAVBuffer) {
+@@ -332,6 +347,7 @@ public:
+         Counter ? Counter->current()->buffer().handle : 0,
+         0
+     };
++    ResidencyChanged();
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (UAVBuffer) {
+@@ -356,6 +372,7 @@ public:
+     cpu_storage.SRVTexelBuffer.slice = Slice;
+     cpu_storage.SRVTexelBuffer.view = View;
+     residency_[Index] = {Buffer ? Buffer->view_(View).texture.handle : 0, 0, 0};
++    ResidencyChanged();
+     if (mapped_argument_buffer_) { 
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (Buffer) {
+@@ -378,6 +395,7 @@ public:
+     cpu_storage.SRVBuffer.buffer = Buffer;
+     cpu_storage.SRVBuffer.slice = Slice;
+     residency_[Index] = {Buffer ? Buffer->current()->buffer().handle : 0, 0, 0};
++    ResidencyChanged();
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (Buffer) {
+@@ -403,6 +421,7 @@ public:
+     auto &cpu_storage = descriptors_[Index];
+     cpu_storage.type = ShaderVisibleDescriptorType::Null;
+     residency_[Index] = {};
++    ResidencyChanged();
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ZeroFilled = {{}};
+@@ -422,6 +441,7 @@ public:
+     auto &cpu_storage = descriptors_[Index];
+     cpu_storage.type = ShaderVisibleDescriptorType::Null;
+     residency_[Index] = {};
++    ResidencyChanged();
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ZeroFilled = {{}};
+@@ -442,6 +462,7 @@ public:
+       dst->residency_[DescriptorTo + i] = residency_[From + i];
+       dst->mapped_argument_buffer_[DescriptorTo + i] = mapped_argument_buffer_[From + i];
+     }
++    dst->ResidencyChanged();
+   }
+ 
+   virtual DescriptorResidency
+@@ -449,6 +470,11 @@ public:
+     return residency_[Index];
+   }
+ 
++  virtual uint64_t
++  GetResidencyVersion() {
++    return residency_version_.load(std::memory_order_acquire);
++  }
++
+   virtual obj_handle_t
+   GetHeapBuffer() {
+     return buffer_ ? buffer_->current()->buffer().handle : 0;
+diff --git a/src/d3d12/d3d12_descriptor_heap.hpp b/src/d3d12/d3d12_descriptor_heap.hpp
+index e3ffacd..bbbed04 100644
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -195,6 +195,10 @@ public:
+ 
+   virtual DescriptorResidency GetDescriptorResidency(UINT Index) = 0;
+ 
++  // A number no heap had before, new after every change to what
++  // GetDescriptorResidency answers: equal numbers mean equal answers.
++  virtual uint64_t GetResidencyVersion() = 0;
++
+   virtual obj_handle_t GetHeapBuffer() = 0;
+ 
+   virtual UINT GetNumDescriptors() = 0;

@@ -188,26 +188,30 @@ static LONG escape(void *data, UINT size)
 	ULONG count = enum_adapters(), i;
 	LONG status = -1;
 
-	for (i = 0; i < count; i++) {
+	// From the helper's session (session 0, nt authority\system) no adapter
+	// has a source, and the counters are for administrators: a second pass
+	// asks the adapters without one too.
+	for (i = 0; i < 2 * count; i++) {
 		D3DKMT_ESCAPE esc;
+		ULONG n = i % count;
 
-		if (adapters[i].NumOfSources == 0)
+		if ((adapters[n].NumOfSources == 0) != (i >= count))
 			continue;
 		h->magic = RUXNWDDM_ESCAPE_MAGIC;
 		zero(&esc, sizeof(esc));
-		esc.hAdapter = adapters[i].hAdapter;
+		esc.hAdapter = adapters[n].hAdapter;
 		esc.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
 		esc.pPrivateDriverData = data;
 		esc.PrivateDriverDataSize = size;
 		if (D3DKMTEscape(&esc) < 0 || h->magic != RUXNWDDM_ESCAPE_MAGIC)
 			continue;
 		put_str("adapter ");
-		put_dec(i);
+		put_dec(n);
 		put_str(" answered\r\n");
 		status = (LONG)h->status;
 		break;
 	}
-	if (i == count)
+	if (i == 2 * count)
 		put_str("no adapter of ours\r\n");
 	close_adapters(count);
 	return status;

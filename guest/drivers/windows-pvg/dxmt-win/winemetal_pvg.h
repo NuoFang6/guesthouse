@@ -9,6 +9,11 @@
 #include <stdint.h>
 
 void pvg_log(const char *format, ...);
+// wm_gaps.c, the diagnostic RUXN_WM_COMPLETED_GAPS=FILE. wm_gaps_lock takes the lock and, with the
+// diagnostic on, counts how long that took (0: a fence's value is read, 1: an event is bound to a
+// value, 2: a command buffer is waited for or asked its status).
+void wm_gaps_start(void);
+void wm_gaps_lock(unsigned kind);
 // A line for the user-mode driver's log (RUXNUMD_LOG) as well.
 void wm_umd_line(const char *line);
 // wm_shader.c: whether the triangle's stand-in answers for the shader

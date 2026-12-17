@@ -15,9 +15,21 @@
 //     the CPU once the GPU finishes value next.
 // No kernel driver changes needed; at most UMD_ASYNC_MOST_FRAMES presents may
 // be outstanding before the caller waits for the oldest to retire.
+//
+// A blt present (a window, or a game Windows keeps in a borderless window
+// while it believes it is full screen) cannot take step 3 as it stands: its
+// PresentCb holds the device while it waits for the kernel context to reach
+// the present, so a signal through that device never runs and both stand
+// still (seen with outprobe, 2026-12-12). So the fence is
+// made shared, opened on a second kernel device of this process, and
+// signalled there, which PresentCb does not hold; blt presents then take the
+// same path as flips (RUXNUMD_D3D11_ASYNC_BLT=0 opts out: they wait on the
+// CPU again, as they do when the second device cannot be made).
 
 #include "umd_inner.h"
 #include <d3d11_3.h>
+#include <winternl.h>
+#include <d3dkmthk.h>
 
 #define UMD_ASYNC_SLOTS		4
 #define UMD_ASYNC_MOST_FRAMES	3
@@ -28,6 +40,11 @@ struct umd_async {
 	UMD_DEVICE *dev;
 	ID3D11DeviceContext3 *ctx3;
 	D3DKMT_HANDLE kfence;		// monitored fence: frame seq + 1
+	D3DKMT_HANDLE far_adapter;	// the second kernel device, its adapter
+	D3DKMT_HANDLE far_device;	// and the fence as opened on it (0: none)
+	D3DKMT_HANDLE far_fence;
+	const volatile UINT64 *fence_value;	// the fence as the CPU reads it
+	BOOL blt;			// blt presents are ordered on the GPU too
 	UINT64 seq;			// last issued frame sequence
 	volatile LONG64 issued;		// latest seq with a queued GPU wait
 	volatile LONG64 signalled;	// latest seq signalled to kfence
@@ -52,12 +69,127 @@ static BOOL async_enabled(void)
 	return !(n == 1 && value[0] == '0');
 }
 
+static BOOL env_is(const char *name, char want)
+{
+	char value[4];
+
+	return GetEnvironmentVariableA(name, value, sizeof(value)) == 1 && value[0] == want;
+}
+
+// Our adapter among the system's: the one whose driver answers an escape
+// with our magic (wddmtool.c). Every other adapter handle is closed.
+static D3DKMT_HANDLE far_adapter(void)
+{
+	D3DKMT_ADAPTERINFO list[16];
+	D3DKMT_ENUMADAPTERS2 en;
+	D3DKMT_HANDLE ours = 0;
+	ULONG i;
+
+	umd_zero(&en, sizeof(en));
+	en.NumAdapters = 16;
+	en.pAdapters = list;
+	if (D3DKMTEnumAdapters2(&en) < 0)
+		return 0;
+	for (i = 0; i < en.NumAdapters; i++) {
+		struct ruxnwddm_escape_blt_dest q;
+		D3DKMT_CLOSEADAPTER close = { list[i].hAdapter };
+		D3DKMT_ESCAPE esc;
+
+		umd_zero(&q, sizeof(q));
+		q.header.magic = RUXNWDDM_ESCAPE_MAGIC;
+		q.header.version = RUXNWDDM_ESCAPE_VERSION;
+		q.header.command = RUXNWDDM_ESCAPE_BLT_DEST;
+		q.header.status = ~0u;
+		umd_zero(&esc, sizeof(esc));
+		esc.hAdapter = list[i].hAdapter;
+		esc.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+		esc.pPrivateDriverData = &q;
+		esc.PrivateDriverDataSize = sizeof(q);
+		if (!ours && D3DKMTEscape(&esc) >= 0 && q.header.magic == RUXNWDDM_ESCAPE_MAGIC && !q.header.status)
+			ours = list[i].hAdapter;
+		else
+			D3DKMTCloseAdapter(&close);
+	}
+	return ours;
+}
+
+static void far_close(struct umd_async *a)
+{
+	D3DKMT_DESTROYSYNCHRONIZATIONOBJECT so = { a->far_fence };
+	D3DKMT_DESTROYDEVICE dd = { a->far_device };
+	D3DKMT_CLOSEADAPTER close = { a->far_adapter };
+
+	if (a->far_fence)
+		D3DKMTDestroySynchronizationObject(&so);
+	if (a->far_device)
+		D3DKMTDestroyDevice(&dd);
+	if (a->far_adapter)
+		D3DKMTCloseAdapter(&close);
+	a->far_fence = a->far_device = a->far_adapter = 0;
+}
+
+// The shared fence, opened on a kernel device of our own.
+static BOOL far_open(struct umd_async *a)
+{
+	D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 open;
+	D3DKMT_CREATEDEVICE cd;
+	OBJECT_ATTRIBUTES attr;
+	HANDLE nt = NULL;
+	NTSTATUS status;
+
+	InitializeObjectAttributes(&attr, NULL, 0, NULL, NULL);
+	status = D3DKMTShareObjects(1, &a->kfence, &attr, GENERIC_ALL, &nt);
+	if (status < 0) {
+		umd_logf("umd async: the fence could not be shared (status=%x)", (ULONG64)(ULONG)status);
+		return FALSE;
+	}
+	a->far_adapter = far_adapter();
+	umd_zero(&cd, sizeof(cd));
+	cd.hAdapter = a->far_adapter;
+	status = a->far_adapter ? D3DKMTCreateDevice(&cd) : -1;
+	if (status >= 0) {
+		a->far_device = cd.hDevice;
+		umd_zero(&open, sizeof(open));
+		open.hNtHandle = nt;
+		open.hDevice = a->far_device;
+		open.Flags.Shared = 1;
+		open.Flags.NtSecuritySharing = 1;
+		status = D3DKMTOpenSyncObjectFromNtHandle2(&open);
+		if (status >= 0)
+			a->far_fence = open.hSyncObject;
+	}
+	CloseHandle(nt);
+	if (!a->far_fence) {
+		umd_logf("umd async: no second device for the fence (status=%x)", (ULONG64)(ULONG)status);
+		far_close(a);
+		return FALSE;
+	}
+	return TRUE;
+}
+
 static BOOL kernel_signal(struct umd_async *a, UINT64 v)
 {
 	D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU s;
 	UINT64 value = v + 1;
 	HRESULT hr;
 
+	if (a->far_fence) {
+		D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU f;
+		NTSTATUS status;
+
+		umd_zero(&f, sizeof(f));
+		f.hDevice = a->far_device;
+		f.ObjectCount = 1;
+		f.ObjectHandleArray = &a->far_fence;
+		f.FenceValueArray = &value;
+		status = D3DKMTSignalSynchronizationObjectFromCpu(&f);
+		if (status >= 0)
+			return TRUE;
+		if (InterlockedIncrement(&a->signal_failures) <= 4)
+			umd_logf("umd async: FAILED to signal the fence on the second device to %u (status=%x)", v,
+				 (ULONG64)(ULONG)status);
+		return FALSE;
+	}
 	umd_zero(&s, sizeof(s));
 	s.ObjectCount = 1;
 	s.ObjectHandleArray = &a->kfence;
@@ -117,6 +249,7 @@ static void forget(struct umd_async *a)
 	D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT d;
 	UINT i;
 
+	far_close(a);
 	if (a->kfence && dev->kt && dev->kt->pfnDestroySynchronizationObjectCb) {
 		d.hSyncObject = a->kfence;
 		dev->kt->pfnDestroySynchronizationObjectCb(dev->runtime.handle, &d);
@@ -144,10 +277,15 @@ void umd_async_start(UMD_DEVICE *dev)
 	D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 so;
 	struct umd_async *a;
 	HRESULT hr;
+	BOOL shared;
 	UINT i;
 
 	if (!async_enabled() || !dev || !dev->inner || !dev->context_inner || !dev->context)
 		return;
+	// Not with the window bridges of umd_blt.c, which read the frame back
+	// after PresentCb and so need it finished by then.
+	shared = !env_is("RUXNUMD_D3D11_ASYNC_BLT", '0') && !env_is("RUXNUMD_BLT_WINDOW", '1') &&
+		 !env_is("RUXNUMD_GPU_WINDOW", '1');
 	kt = dev->kt;
 	if (!kt || !kt->pfnCreateSynchronizationObject2Cb || !kt->pfnSignalSynchronizationObjectFromCpuCb ||
 	    !kt->pfnWaitForSynchronizationObjectFromGpuCb || !kt->pfnDestroySynchronizationObjectCb)
@@ -163,10 +301,22 @@ void umd_async_start(UMD_DEVICE *dev)
 		umd_zero(&so, sizeof(so));
 		so.Info.Type = D3DDDI_MONITORED_FENCE;
 		so.Info.MonitoredFence.InitialFenceValue = 0;
+		so.Info.Flags.Shared = shared;
+		so.Info.Flags.NtSecuritySharing = shared;
 		hr = kt->pfnCreateSynchronizationObject2Cb(dev->runtime.handle, &so);
-		if (SUCCEEDED(hr))
+		if (FAILED(hr) && shared) {
+			// Flips do not need the fence shared.
+			shared = FALSE;
+			so.Info.Flags.Shared = so.Info.Flags.NtSecuritySharing = 0;
+			hr = kt->pfnCreateSynchronizationObject2Cb(dev->runtime.handle, &so);
+		}
+		if (SUCCEEDED(hr)) {
 			a->kfence = so.hSyncObject;
+			a->fence_value = so.Info.MonitoredFence.FenceValueCPUVirtualAddress;
+		}
 	}
+	if (shared && a->kfence)
+		shared = far_open(a);
 	for (i = 0; i < UMD_ASYNC_SLOTS; i++) {
 		a->slot_ev[i] = CreateEventW(NULL, FALSE, FALSE, NULL);
 		if (!a->slot_ev[i])
@@ -188,9 +338,21 @@ void umd_async_start(UMD_DEVICE *dev)
 		forget(a);
 		return;
 	}
+	// The trial signalled the fence to 1. Blt presents rely on the second
+	// device, so they take this path only if the fence shows that signal.
+	for (i = 0; shared && a->far_fence && a->fence_value && *a->fence_value != 1 && i < 100; i++)
+		Sleep(1);
+	a->blt = shared && a->far_fence && a->fence_value && *a->fence_value == 1;
 	dev->async = a;
 	umd_logf("umd async: D3D11 present runs on the GPU timeline (Flush1, bound %u)",
 		 (ULONG64)UMD_ASYNC_MOST_FRAMES);
+	umd_logf("umd async: blt presents on the GPU timeline too: %u", (ULONG64)a->blt);
+}
+
+// Whether a blt present may be ordered on the GPU like a flip.
+BOOL umd_async_blt(UMD_DEVICE *dev)
+{
+	return dev && dev->async && dev->async->blt;
 }
 
 BOOL umd_async_wait_idle(UMD_DEVICE *dev)

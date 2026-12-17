@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index cbb0736..abef8df 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -46,6 +46,16 @@ CollectPassResources(
+   if (!exact)
+     return false;
+   out.clear();
++  // A descriptor table is the same list of resources for every draw of the pass that binds it, and a
++  // program with one large table for all its textures binds it for each draw. So the tables are only
++  // noted here and each is walked once below: walking it per draw cost 83 % of the submitting thread
++  // in BeamNG (1,722 draws a frame).
++  struct TableRef {
++    uint64_t va;
++    MTLD3D12RootSignature *rs;
++    uint32_t param;
++  };
++  std::vector<TableRef> tables;
+   if (binding_head) {
+     if (obj_handle_t lock_buf = device->GetLockTableBuffer())
+       out.emplace_back(lock_buf, WMTResourceUsageRead | WMTResourceUsageWrite);
+@@ -88,31 +98,42 @@ CollectPassResources(
+           out.emplace_back(sbuf, WMTResourceUsageRead);
+           continue;
+         }
+-        uint32_t base_idx = 0;
+-        auto *heap = device->LookupDescriptorHeapByVA(val, &base_idx);
+-        if (!heap)
+-          return false;
+-        if (obj_handle_t hbuf = heap->GetHeapBuffer())
+-          out.emplace_back(hbuf, WMTResourceUsageRead);
+-        UINT heap_count = heap->GetNumDescriptors();
+-        for (uint32_t r = 0; r < pm.range_count; r++) {
+-          const auto &rm = rs->Ranges[pm.range_start + r];
+-          if ((uint64_t)base_idx + rm.offset + rm.count > heap_count)
++        tables.push_back({val, rs, p});
++      }
++    }
++  }
++  std::sort(tables.begin(), tables.end(), [](const TableRef &a, const TableRef &b) {
++    return a.va != b.va ? a.va < b.va : a.rs != b.rs ? a.rs < b.rs : a.param < b.param;
++  });
++  const TableRef *last = nullptr;
++  for (const auto &ref : tables) {
++    if (last && last->va == ref.va && last->rs == ref.rs && last->param == ref.param)
++      continue;
++    last = &ref;
++    const auto &pm = ref.rs->Params[ref.param];
++    uint32_t base_idx = 0;
++    auto *heap = device->LookupDescriptorHeapByVA(ref.va, &base_idx);
++    if (!heap)
++      return false;
++    if (obj_handle_t hbuf = heap->GetHeapBuffer())
++      out.emplace_back(hbuf, WMTResourceUsageRead);
++    UINT heap_count = heap->GetNumDescriptors();
++    for (uint32_t r = 0; r < pm.range_count; r++) {
++      const auto &rm = ref.rs->Ranges[pm.range_start + r];
++      if ((uint64_t)base_idx + rm.offset + rm.count > heap_count)
++        return false;
++      uint32_t u = rm.is_uav ? (WMTResourceUsageRead | WMTResourceUsageWrite) : WMTResourceUsageRead;
++      for (uint32_t k = 0; k < rm.count; k++) {
++        auto dr = heap->GetDescriptorResidency(base_idx + rm.offset + k);
++        if (dr.resource)
++          out.emplace_back(dr.resource, u);
++        if (dr.counter)
++          out.emplace_back(dr.counter, WMTResourceUsageRead | WMTResourceUsageWrite);
++        if (dr.cbv_va) {
++          obj_handle_t cbuf = device->LookupBufferByVAChecked(dr.cbv_va);
++          if (!cbuf)
+             return false;
+-          uint32_t u = rm.is_uav ? (WMTResourceUsageRead | WMTResourceUsageWrite) : WMTResourceUsageRead;
+-          for (uint32_t k = 0; k < rm.count; k++) {
+-            auto dr = heap->GetDescriptorResidency(base_idx + rm.offset + k);
+-            if (dr.resource)
+-              out.emplace_back(dr.resource, u);
+-            if (dr.counter)
+-              out.emplace_back(dr.counter, WMTResourceUsageRead | WMTResourceUsageWrite);
+-            if (dr.cbv_va) {
+-              obj_handle_t cbuf = device->LookupBufferByVAChecked(dr.cbv_va);
+-              if (!cbuf)
+-                return false;
+-              out.emplace_back(cbuf, WMTResourceUsageRead);
+-            }
+-          }
++          out.emplace_back(cbuf, WMTResourceUsageRead);
+         }
+       }
+     }

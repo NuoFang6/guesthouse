@@ -117,6 +117,7 @@ struct umd12_async {
 	volatile LONG trial_ok;
 	LONG timeouts, signal_failures;
 	LONG64 marks, bound_waits;
+	LARGE_INTEGER issued_at[64];	// RUXNUMD_FRAME_STATS: when value v % 64 was marked
 };
 
 void umd12_async_init(void)
@@ -180,7 +181,27 @@ static DWORD WINAPI completer(void *arg)
 		UINT64 done = ID3D12Fence_GetCompletedValue(inner);
 		DWORD r;
 
+		LARGE_INTEGER before;
+
+		if (umd12_stats_on && done > signalled) {
+			UINT64 v;
+
+			for (v = signalled + 1; v <= done && done - signalled < 64; v++)
+				umd12_stats_gap(UMD12_GAP_INNER_DONE, us_since(&a->issued_at[v & 63]));
+			QueryPerformanceCounter(&before);
+		}
 		if (done > signalled && kernel_signal(a, done)) {
+			if (umd12_stats_on) {
+				static LARGE_INTEGER last;
+				UINT64 v;
+
+				umd12_stats_gap(UMD12_GAP_SIGNAL_CALL, us_since(&before));
+				for (v = signalled + 1; v <= done && done - signalled < 64; v++)
+					umd12_stats_gap(UMD12_GAP_MARK_DONE, us_since(&a->issued_at[v & 63]));
+				if (last.QuadPart)
+					umd12_stats_gap(UMD12_GAP_SIGNALS, us_since(&last));
+				QueryPerformanceCounter(&last);
+			}
 			signalled = done;
 			InterlockedExchange64(&a->signalled, (LONG64)signalled);
 		}
@@ -388,6 +409,8 @@ UINT64 umd12_async_mark(UMD12_COMMAND_QUEUE *q)
 	if (!a)
 		return 0;
 	v = ++q->internal_value;
+	if (umd12_stats_on)
+		QueryPerformanceCounter(&a->issued_at[v & 63]);
 	hr = ID3D12CommandQueue_Signal(q->inner, q->internal_fence, v);
 	if (SUCCEEDED(hr)) {
 		kernel_value = v + 1;

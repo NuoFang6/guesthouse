@@ -53,6 +53,7 @@ void umd_inner_wait(UMD_DEVICE *dev)
 // present waits for the kernel context to reach it while it holds the device,
 // so the completer could never signal the fence it waits behind (run of
 // outprobe, 2026-12-12: PresentCb and the completer's signal both stood still).
+// Unless the completer signals from a second device (umd_async_blt).
 //
 // Every present of a swap chain, of either DXGI entry, passes here once:
 // the picture is counted for the monitor (umd_monitor.c) when PresentCb
@@ -76,7 +77,7 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 			umd_blt_convert_primary(dev, shown);
 		if (blt && !dev->presents)
 			umd_log("first blt: before inner wait, draws", dev->draws);
-		if (blt || !umd_async_order_present(dev))
+		if ((blt && !umd_async_blt(dev)) || !umd_async_order_present(dev))
 			umd_inner_wait(dev);
 	}
 	umd_zero(&cb, sizeof(cb));

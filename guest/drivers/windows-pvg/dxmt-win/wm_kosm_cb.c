@@ -799,7 +799,7 @@ void wm_kosm_cb_wait(obj_handle_t cmdbuf)
 	uint64_t cno = 0;
 	bool need = false;
 
-	EnterCriticalSection(&lock);
+	wm_gaps_lock(2);
 	struct object *c = get(cmdbuf, K_COMMAND_BUFFER);
 	struct wm_kosm_cb *cb = c ? c->u.kosm_cb : NULL;
 	if (cb && cb->committed && cb->commit_no && wm_kosm_completed() < cb->commit_no) {
@@ -810,7 +810,7 @@ void wm_kosm_cb_wait(obj_handle_t cmdbuf)
 
 	if (need) {
 		wm_kosm_wait_queue(cno, 30000000000ULL);
-		EnterCriticalSection(&lock);
+		wm_gaps_lock(2);
 		wm_kosm_reap();
 		LeaveCriticalSection(&lock);
 	}
@@ -818,7 +818,7 @@ void wm_kosm_cb_wait(obj_handle_t cmdbuf)
 
 enum WMTCommandBufferStatus wm_kosm_cb_status(obj_handle_t cmdbuf)
 {
-	EnterCriticalSection(&lock);
+	wm_gaps_lock(2);
 	struct object *c = get(cmdbuf, K_COMMAND_BUFFER);
 	struct wm_kosm_cb *cb = c ? c->u.kosm_cb : NULL;
 	enum WMTCommandBufferStatus status;

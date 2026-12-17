@@ -152,6 +152,45 @@ static void say_objects(LONG frame)
 		umd_logf("umd12 frame %u objects: %s", (ULONG64)frame, UMD_S(text));
 }
 
+// Times by bucket, over the frames one line covers: a mean hides a frame
+// rhythm (BeamNG presented three at a time: two frames 4 to 8 ms after the
+// one before, the third 16 ms or more).
+static const USHORT gap_edges_100us[] = { 20, 40, 60, 80, 100, 120, 160, 240 };
+#define GAP_BUCKETS (sizeof(gap_edges_100us) / sizeof(gap_edges_100us[0]) + 1)
+static volatile LONG gap_counts[UMD12_GAPS][GAP_BUCKETS];
+static const char *const gap_names[UMD12_GAPS] = {
+	[UMD12_GAP_PRESENTS] = "present to present",
+	[UMD12_GAP_MARK_DONE] = "a mark to its signal",
+	[UMD12_GAP_SIGNALS] = "signal to signal",
+	[UMD12_GAP_SIGNAL_CALL] = "inside the kernel's signal call",
+	[UMD12_GAP_INNER_DONE] = "a mark to the inner fence reaching it",
+};
+
+void umd12_stats_gap(enum umd12_gap kind, UINT us)
+{
+	UINT b = 0;
+
+	if (!umd12_stats_on)
+		return;
+	while (b < GAP_BUCKETS - 1 && us >= (UINT)gap_edges_100us[b] * 100)
+		b++;
+	InterlockedIncrement(&gap_counts[kind][b]);
+}
+
+static void say_gaps(LONG frame)
+{
+	UINT k, b;
+
+	for (k = 0; k < UMD12_GAPS; k++) {
+		ULONG64 v[GAP_BUCKETS];
+
+		for (b = 0; b < GAP_BUCKETS; b++)
+			v[b] = (ULONG)InterlockedExchange(&gap_counts[k][b], 0);
+		umd_logf("umd12 frame %u, %s, ms <2 <4 <6 <8 <10 <12 <16 <24 more: %u %u %u %u %u %u %u %u %u",
+			 (ULONG64)frame, UMD_S(gap_names[k]), v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
+	}
+}
+
 // At each present: the counts since the last one, then zero.
 BOOL umd12_stats_frame(LONG *frame_out)
 {
@@ -172,6 +211,10 @@ BOOL umd12_stats_frame(LONG *frame_out)
 		us = (ULONG64)(UINT)MulDiv((int)(now.QuadPart - last_present.QuadPart), 1000000,
 					   (int)frequency.QuadPart);
 	last_present = now;
+	if (us)
+		umd12_stats_gap(UMD12_GAP_PRESENTS, (UINT)us);
+	if (frame > FIRST_FRAMES && frame % FRAME_EVERY == 0)
+		say_gaps(frame);
 	if (frame > FIRST_FRAMES && frame % FRAME_EVERY) {
 		for (i = 0; i < UMD12_STATS; i++)
 			InterlockedExchange(&umd12_stat_counts[i], 0);

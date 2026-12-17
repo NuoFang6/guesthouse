@@ -238,6 +238,9 @@ void umd12_stat_most(enum umd12_stat s, UINT value);
 void umd12_first(enum umd12_stat s, const char *what, ULONG64 a, ULONG64 b);
 // Returns whether this present's line was written; *frame its number.
 BOOL umd12_stats_frame(LONG *frame);
+// A time between two events, counted by bucket in the frame line (umd12_stats.c).
+enum umd12_gap { UMD12_GAP_PRESENTS, UMD12_GAP_MARK_DONE, UMD12_GAP_SIGNALS, UMD12_GAP_SIGNAL_CALL, UMD12_GAP_INNER_DONE, UMD12_GAPS };
+void umd12_stats_gap(enum umd12_gap kind, UINT us);
 // umd12_probe.c: the presented resource and five of its texels, every 60th
 // present (RUXNUMD_FRAME_STATS=1), copied by a command list of the
 // driver's own, which the frame trace's readback uses too.

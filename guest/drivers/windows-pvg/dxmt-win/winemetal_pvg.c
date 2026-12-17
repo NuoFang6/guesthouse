@@ -214,6 +214,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 	if (reason == DLL_PROCESS_ATTACH) {
 		DisableThreadLibraryCalls(instance);
 		InitializeCriticalSection(&lock);
+		wm_gaps_start();
 		open_log(instance);
 		pvg_log("winemetal over Kosmodrom: loaded");
 	} else if (reason == DLL_PROCESS_DETACH) {
