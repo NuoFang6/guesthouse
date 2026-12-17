@@ -13325,3 +13325,85 @@ index 5047a31..1a5b197 100644
 -- 
 2.56.1
 
+From 0bac91114777bde0d628ca6f90ffb3f34e1aaab1 Mon Sep 17 00:00:00 2001
+From: Rodolfo Robles <53988947+the-cave-dweller@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 03:53:41 -0600
+Subject: [PATCH] hw/hyperv: keep the VMBus receive iterator active for each
+ batch
+
+The receive ring's GPADL iterator used to be active only inside
+channel_event_cb(). The dynamic memory device can also drain replies
+from its balloon target and timer callbacks. If a packet is pending,
+ringbuf_seek() then reaches gpadl_iter_seek() with an inactive iterator.
+
+Begin the mapping lifetime once recv_start has validated the write
+index. End it at recv_done, including an empty batch or a failed header
+update. Reuse the mapping across all packets in the batch. Leave the
+index checks, ordering barriers and send path unchanged.
+
+Signed-off-by: Rodolfo Robles <53988947+the-cave-dweller@users.noreply.github.com>
+---
+ hw/hyperv/vmbus.c         | 21 ++++++++++-----------
+ include/hw/hyperv/vmbus.h |  2 ++
+ 2 files changed, 12 insertions(+), 11 deletions(-)
+
+diff --git a/hw/hyperv/vmbus.c b/hw/hyperv/vmbus.c
+index 2a38c1b..3b8eafe 100644
+--- a/hw/hyperv/vmbus.c
++++ b/hw/hyperv/vmbus.c
+@@ -1142,6 +1142,13 @@ int vmbus_channel_recv_start(VMBusChannel *chan)
+
+     /* prevent reorder of the following data operation with write_index read */
+     smp_mb();                   /* barrier pair [C] */
++    /*
++     * A receive batch can start outside channel_event_cb. For example,
++     * hv-balloon also drains replies when a new target arrives or its
++     * initialization timer fires. Keep the iterator active for the batch,
++     * after all checks that can prevent it from starting.
++     */
++    ringbuf_start_io(&ringbuf->common);
+     return 0;
+ }
+
+@@ -1225,6 +1232,9 @@ ssize_t vmbus_channel_recv_done(VMBusChannel *chan)
+     vmbus_ring_buffer *rb;
+     uint32_t read;
+
++    /* Finish even an empty batch or a failed header update. */
++    ringbuf_end_io(&ringbuf->common);
++
+     read = rb_idx_delta(ringbuf->last_rd_idx, ringbuf->rd_idx,
+                         ringbuf->common.len, true);
+     if (!read) {
+@@ -1297,18 +1307,7 @@ static void channel_event_cb(EventNotifier *e)
+ {
+     VMBusChannel *chan = container_of(e, VMBusChannel, notifier);
+     if (event_notifier_test_and_clear(e)) {
+-        /*
+-         * All receives are supposed to happen within the device worker, so
+-         * bracket it with ringbuf_start/end_io on the receive ringbuffer, and
+-         * potentially reuse the cached mapping throughout the worker.
+-         * Can't do this for sends as they may happen outside the device
+-         * worker.
+-         */
+-        VMBusRecvRingBuf *ringbuf = &chan->recv_ringbuf;
+-        ringbuf_start_io(&ringbuf->common);
+         chan->notify_cb(chan);
+-        ringbuf_end_io(&ringbuf->common);
+-
+     }
+ }
+
+diff --git a/include/hw/hyperv/vmbus.h b/include/hw/hyperv/vmbus.h
+index a2a7d7f..e3cddbc 100644
+--- a/include/hw/hyperv/vmbus.h
++++ b/include/hw/hyperv/vmbus.h
+@@ -147,6 +147,8 @@ ssize_t vmbus_channel_send(VMBusChannel *chan, uint16_t pkt_type,
+
+ /*
+  * Prepare to fetch a batch of packets from the receive ring buffer.
++ * Pair each successful start with one vmbus_channel_recv_done(), even
++ * when the batch is empty. Do not start another batch in the meantime.
+  * Return 0 on success, negative errno on failure.
+  */
+ int vmbus_channel_recv_start(VMBusChannel *chan);
