@@ -262,9 +262,10 @@ struct kosm_s_begin {
 /* KOSM_OP_S_END: last record. KOSM_OP_S_END_ENCODER: end of an encoder. Both
  * are the header alone. */
 
-/* KOSM_OP_S_JUMP: the stream goes on at another chunk; the rest of this one
- * is unused. A stream has at most KOSM_MAX_STREAM_CHUNKS chunks; the helper
- * refuses the context at the next jump (KOSM_ERR_STREAM), so a cycle ends. */
+/* KOSM_OP_S_JUMP: the stream goes on at the record the jump names, in
+ * another chunk or in this one. A stream takes at most
+ * KOSM_MAX_STREAM_CHUNKS jumps; the helper refuses the context at the next
+ * one (KOSM_ERR_STREAM), so a cycle ends. */
 struct kosm_s_jump {
    uint32_t hdr;
    struct kosm_ref next;
