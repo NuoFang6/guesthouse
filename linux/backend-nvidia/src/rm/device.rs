@@ -11,7 +11,8 @@ use crate::channel::userd::{USERD_SLAB_SIZE, UserdPool, UserdSlot};
 use crate::guest_clock::GuestClock;
 use crate::profile::{GuestControl, HostBranch};
 use guesthouse_backend::{MemoryKind, PciAddress};
-use std::collections::VecDeque;
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
 
 const DEVICE_HANDLE: Handle = 0xC000_0001;
@@ -104,6 +105,30 @@ enum PageClock {
 /// read microseconds apart; a clock that isn't the card's is off by far more than this.
 const PAGE_CLOCK_SLACK_NANOS: u64 = 1_000_000;
 
+/// A sensor reading includes this device's allocations at the time it was taken.
+/// Between readings only the net growth since that point needs to be charged.
+/// A free can undo that charge, but never raise the estimate above the sensor.
+#[derive(Default)]
+struct CardUsage {
+    local: HashMap<Handle, u64>,
+    held: u64,
+    // The shared snapshot's timestamp advances for fast sensors too. A repeated
+    // free count is not evidence that the slower memory counters have caught up.
+    reading: Cell<Option<(u64, u64)>>,
+}
+
+impl CardUsage {
+    fn free_now(&self, free: u64) -> u64 {
+        match self.reading.get() {
+            Some((sample, held)) if sample == free => free.saturating_sub(self.held.saturating_sub(held)),
+            _ => {
+                self.reading.set(Some((free, self.held)));
+                free
+            }
+        }
+    }
+}
+
 pub struct Device<R> {
     pub rm: R,
     /// How long a graphics channel group may hold the GPU. 0 leaves the RM's own choice.
@@ -127,6 +152,9 @@ pub struct Device<R> {
     /// Handles the RM has been told to free, oldest first, which are made again before any new one.
     freed_handles: VecDeque<Handle>,
     userd: UserdPool,
+    card_usage: Option<CardUsage>,
+    /// Upper bound on physical slots for fallback shader pools, if verified.
+    pub(crate) shader_slots: Option<u32>,
     sizes: &'static HostBranch,
 }
 
@@ -182,6 +210,8 @@ impl<R: Rm> Device<R> {
             next_handle: FIRST_OBJECT,
             freed_handles: VecDeque::new(),
             userd: UserdPool::default(),
+            card_usage: None,
+            shader_slots: None,
             sizes,
         })
     }
@@ -241,7 +271,16 @@ impl<R: Rm> Device<R> {
         }
     }
 
-    /// Makes video memory. Returns it, and the size the RM gave it.
+    /// With a reserve, include local allocations made by channels and the frame
+    /// ring as well as guest resources. System memory never enters this count.
+    pub(crate) fn track_card_usage(&mut self) {
+        self.card_usage.get_or_insert_with(CardUsage::default);
+    }
+
+    pub(crate) fn estimated_free(&self, free: u64) -> u64 {
+        self.card_usage.as_ref().map_or(free, |usage| usage.free_now(free))
+    }
+
     /// Makes video memory. A kind that isn't plain holds the attributes of a depth surface.
     pub fn alloc_video_memory(&mut self, size: u64, kind: MemoryKind) -> Result<(Handle, u64), RmError> {
         let mut params = vec![0; self.sizes.memory_params];
@@ -254,7 +293,12 @@ impl<R: Rm> Device<R> {
         }
         let handle = self.alloc(self.device, MEMORY_LOCAL_USER, &mut params)?;
         let given = params[MEMORY_PARAM_SIZE..MEMORY_PARAM_SIZE + 8].try_into().expect("eight bytes");
-        Ok((handle, u64::from_le_bytes(given)))
+        let given = u64::from_le_bytes(given);
+        if let Some(usage) = &mut self.card_usage {
+            usage.local.insert(handle, given);
+            usage.held = usage.held.saturating_add(given);
+        }
+        Ok((handle, given))
     }
 
     /// Makes system memory the GPU reaches, laid out as `kind` says, for video memory the card has
@@ -370,6 +414,13 @@ impl<R: Rm> Device<R> {
 
     pub fn free(&mut self, handle: Handle) -> Result<(), RmError> {
         self.rm.free(self.device, handle)?;
+        // A guest can destroy a resource while a queue still references it.
+        // Credit the bytes only after the RM has actually released the handle.
+        if let Some(usage) = &mut self.card_usage
+            && let Some(size) = usage.local.remove(&handle)
+        {
+            usage.held = usage.held.saturating_sub(size);
+        }
         self.handle_freed(handle);
         Ok(())
     }

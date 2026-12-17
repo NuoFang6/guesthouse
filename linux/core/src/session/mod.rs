@@ -14,6 +14,7 @@ mod limits;
 mod mapping;
 mod mirror;
 mod pause;
+mod recovery;
 mod reserving;
 #[cfg(test)]
 mod reserving_tests;
@@ -218,6 +219,8 @@ pub struct Session<B, M> {
     pub(crate) node_times: HashMap<u32, (u64, u64)>,
     /// Whether the log has said an allocation went to system memory, which it says once.
     pub(crate) spill_noted: bool,
+    /// Pace optional return copies without a polling thread or a timer.
+    next_spill_copy: Option<Instant>,
     /// Command numbers that were answered as not supported, so that each is worth one warning.
     unknown_commands: HashSet<u32>,
     /// Copies refused so far, as only the first few are worth a warning.
@@ -342,6 +345,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             statistics_refused: HashSet::new(),
             node_times: HashMap::new(),
             spill_noted: false,
+            next_spill_copy: None,
             unknown_commands: HashSet::new(),
             copies_refused: 0,
             work_started: 0,

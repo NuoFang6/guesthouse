@@ -311,6 +311,44 @@ fn put_tables<R: Rm>(
     Ok((graphics, framebuffer))
 }
 
+/// Keep a whole row of TPCs through the highest active GPC, even where
+/// parts of a row have been disabled. A population count can miss holes.
+/// The record is already filled from RM. No extra control is sent on the
+/// submission path. An inconsistent topology leaves the original pool alone.
+pub(crate) fn shader_slots(layout: &RecordLayout, data: &[u8]) -> Option<u32> {
+    // NV0080_CTRL_GR_INFO_INDEX_LITTER_NUM_{TPC_PER_GPC,SM_PER_TPC}.
+    const TPCS: u32 = 0x17;
+    const SMS: u32 = 0x20;
+    let read = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    let dimension = |index: u32| {
+        let at = layout.graphics_table + index as usize * TABLE_ENTRY_SIZE;
+        if read(at)? != index {
+            return None;
+        }
+        read(at + 4)
+    };
+    let rows = dimension(GRAPHICS_GPC_COUNT)?;
+    let columns = dimension(TPCS)?;
+    let sms = dimension(SMS)?;
+    let active = read(layout.gpc_mask)?;
+    let span = u32::BITS - active.leading_zeros();
+    if !(1..=32).contains(&rows)
+        || !(1..=32).contains(&columns)
+        || !(1..=2).contains(&sms)
+        || span == 0
+        || span > rows
+    {
+        return None;
+    }
+    for row in 0..rows {
+        let mask = read(layout.tpc_masks + row as usize * 4)?;
+        if (mask != 0) != (active & (1 << row) != 0) || u32::BITS - mask.leading_zeros() > columns {
+            return None;
+        }
+    }
+    Some(span * columns * sms)
+}
+
 /// Builds the record.
 pub fn build<R: Rm>(
     layout: &RecordLayout,
@@ -436,5 +474,54 @@ mod tests {
     fn an_sm_version_nobody_has_run_refuses() {
         assert!(shader_set(&BLACKWELL, BLACKWELL.shader_sets[0].0).is_ok());
         assert!(shader_set(&BLACKWELL, 0xFFF).is_err());
+    }
+}
+
+#[cfg(test)]
+mod topology_tests {
+    use super::*;
+    use crate::profile::GUEST_617;
+
+    fn topology() -> Record {
+        let layout = &GUEST_617.record;
+        let mut r = Record { data: vec![0; layout.tpc_masks + 12 * 4] };
+        r.table(layout.graphics_table, &[(0x14, 12), (0x17, 8), (0x20, 2)]);
+        r.word(layout.gpc_mask, 0x7f);
+        r.words(layout.tpc_masks, &[0x3f; 7]);
+        r
+    }
+
+    #[test]
+    fn cover_disabled_slots_without_charging_for_unused_rows() {
+        let layout = &GUEST_617.record;
+        let mut r = topology();
+        assert_eq!(shader_slots(layout, &r.data), Some(112));
+        r.word(layout.gpc_mask, 0x7d);
+        r.word(layout.tpc_masks + 4, 0);
+        r.word(layout.tpc_masks + 8, 0x81);
+        assert_eq!(shader_slots(layout, &r.data), Some(112));
+        r.table(layout.graphics_table, &[(0x20, 1)]);
+        assert_eq!(shader_slots(layout, &r.data), Some(56));
+    }
+
+    #[test]
+    fn incomplete_or_conflicting_topology_keeps_the_full_pool() {
+        let l = &GUEST_617.record;
+        assert_eq!(shader_slots(l, &[]), None);
+        for (at, value) in [
+            (l.gpc_mask, 0),
+            (l.gpc_mask, 1 << 12),
+            (l.tpc_masks, 0),
+            (l.tpc_masks, 256),
+            (l.tpc_masks + 28, 1),
+            (l.graphics_table + 0x14 * 8 + 4, 33),
+            (l.graphics_table + 0x17 * 8 + 4, 0),
+            (l.graphics_table + 0x20 * 8 + 4, 3),
+            (l.graphics_table + 0x17 * 8, 0),
+        ] {
+            let mut r = topology();
+            r.word(at, value);
+            assert_eq!(shader_slots(l, &r.data), None);
+        }
     }
 }

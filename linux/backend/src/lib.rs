@@ -92,6 +92,12 @@ pub trait Backend: Sized {
         Err(BackendError::new("this backend can't place video memory in system memory"))
     }
 
+    /// Whether the core may replace this spill with local memory on a new mapping.
+    /// A backend may already depend on the memory's identity before its first map.
+    fn can_promote_spill(&self, _memory: MemoryId) -> bool {
+        true
+    }
+
     /// How much of the card's own memory is free right now, everyone's use counted, if the backend
     /// can tell. The guest's budget follows it, so a game asks for less when the host is using the
     /// card too.

@@ -80,6 +80,11 @@ impl RingMoves {
         }
     }
 
+    /// Until the queue names the handle, releasing this memory would lose its move.
+    pub fn pending(&self, memory: MemoryId) -> bool {
+        self.answered.contains_key(&memory) || self.mapped.values().any(|(owner, _)| *owner == memory)
+    }
+
     /// Memory was freed, whether or not a queue moved to it.
     pub fn released(&mut self, memory: MemoryId) {
         self.answered.remove(&memory);
@@ -148,16 +153,82 @@ mod tests {
     }
 
     #[test]
+    fn a_spilled_ring_keeps_its_move_when_card_memory_returns_before_the_first_map() {
+        use crate::fake_guest::{fake_backend, message, set_io_space};
+        use crate::rm::fake::FakeRm;
+        use crate::sensors::{Snapshot, SnapshotReader};
+        use guesthouse_backend::Backend;
+        use guesthouse_backend_standin::SparseMemory;
+        use guesthouse_core::{Answer, Config, MemoryLimits, ReplyTicket, Session};
+        use guesthouse_messages::allocation::CreateAllocationAnswer;
+        use guesthouse_messages::wire::{u32_at, u64_at};
+        use guesthouse_messages::{Command, Status};
+
+        const WINDOW: u64 = 1 << 40;
+        const TOTAL: u64 = 16 << 30;
+        const RESERVE: u64 = 768 << 20;
+        struct Free(u64);
+        impl SnapshotReader for Free {
+            fn latest(&self) -> Option<Snapshot> {
+                Some(Snapshot {
+                    memory_total_bytes: Some(TOTAL),
+                    memory_used_bytes: Some(TOTAL - self.0),
+                    ..Snapshot::default()
+                })
+            }
+        }
+
+        let mut backend = fake_backend(FakeRm::new());
+        backend.track_card_usage();
+        backend.set_sensors(Box::new(Free(RESERVE)));
+        let mut config = Config::new(MemoryLimits::new(backend.facts(), None, TOTAL));
+        config.card_reserve = RESERVE;
+        let mut session = Session::new(backend, SparseMemory::new(WINDOW + (1 << 30)), config);
+        let ticket = Some(ReplyTicket::default());
+        let mut reply = Vec::new();
+        assert_eq!(session.handle_message(&set_io_space(WINDOW), ticket, &mut reply), Answer::Now);
+        assert_eq!(u32_at(&reply, 0), Ok(Status::SUCCESS.0));
+        reply.clear();
+
+        let private = ring_request();
+        let mut create = message(Command::CreateAllocation, 0x4C);
+        set_word(&mut create, 0x28, 1);
+        set_word(&mut create, 0x44, private.len() as u32);
+        create.extend_from_slice(&private);
+        assert_eq!(session.handle_message(&create, ticket, &mut reply), Answer::Now);
+        assert_eq!(u32_at(&reply, 0), Ok(Status::SUCCESS.0));
+        let allocation = word(&reply, 0x10);
+        let handle = word(&reply, CreateAllocationAnswer::private_data_start(1) + MOVE_HANDLE);
+        assert_ne!(handle, 0);
+        assert_eq!(session.video_use().spilled, u64::from(SMALLEST_RING));
+
+        session.backend_mut().set_sensors(Box::new(Free(TOTAL)));
+        let mut map = message(Command::MapGpuAddresses, 0x50);
+        set_word(&mut map, 0x38, allocation);
+        reply.clear();
+        assert_eq!(session.handle_message(&map, ticket, &mut reply), Answer::Now);
+        assert_eq!(u32_at(&reply, 16), Ok(Status::SUCCESS.0));
+        let address = u64_at(&reply, 0).unwrap();
+        let moves = &mut session.backend_mut().ring_moves;
+        let ring = RingMove { handle, entries: SMALLEST_RING / ENTRY_SIZE as u32 };
+        assert_eq!(moves.take(SPACE, address, handle), Some(ring));
+        assert_eq!(moves.take(SPACE, address, handle), None);
+    }
+
+    #[test]
     fn a_ring_is_found_by_its_address_once_it_has_one() {
         let mut moves = RingMoves::default();
         moves.answered(MemoryId(7), 0xC1D0_0001, 0x8_0000);
         assert_eq!(moves.take(SPACE, 0x4000, 0xC1D0_0001), None);
         moves.mapped(SPACE, MemoryId(8), 0x4000);
+        assert!(!moves.pending(MemoryId(8)));
         moves.mapped(SPACE, MemoryId(7), 0x4000);
+        assert!(moves.pending(MemoryId(7)));
         assert_eq!(
             moves.take(SPACE, 0x4000, 0xC1D0_0001),
             Some(RingMove { handle: 0xC1D0_0001, entries: 0x1_0000 })
         );
+        assert!(!moves.pending(MemoryId(7)));
         assert_eq!(moves.take(SPACE, 0x4000, 0xC1D0_0001), None);
     }
 

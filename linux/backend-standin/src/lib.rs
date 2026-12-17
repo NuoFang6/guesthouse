@@ -82,6 +82,8 @@ pub struct StandIn {
     /// Whether ranges can be put in the zero state, as AMD's can. On by default.
     pub zero_pages: bool,
     pub preserved: Vec<(MemoryId, MemoryId, u64)>,
+    /// Fail a copy before its destination is safe to publish.
+    pub fail_next_preserve: bool,
     /// Set to say that video memory nothing has written reads as zero.
     pub new_memory_is_zero: bool,
     pub copies: Vec<StagingCopy>,
@@ -234,6 +236,7 @@ impl StandIn {
             protections_differ: false,
             zero_pages: true,
             preserved: Vec::new(),
+            fail_next_preserve: false,
             new_memory_is_zero: false,
             copies: Vec::new(),
             slot_copies: Vec::new(),
@@ -521,6 +524,9 @@ impl Backend for StandIn {
         to: MemoryId,
         size: u64,
     ) -> Result<(), BackendError> {
+        if std::mem::take(&mut self.fail_next_preserve) {
+            return Err(BackendError::new("the copy did not finish"));
+        }
         self.preserved.push((from, to, size));
         Ok(())
     }

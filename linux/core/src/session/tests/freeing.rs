@@ -87,3 +87,20 @@ fn a_free_waits_for_runs_sent_while_the_memory_was_still_mapped() {
     session.run_deferred();
     assert_eq!(session.backend().live_memory_blocks(), blocks - 1);
 }
+
+#[test]
+fn a_replacement_reaps_completed_frees_but_does_not_wait_for_work() {
+    let (mut session, _, fence, (resource, allocation)) = one_run_on_the_card();
+    session.set_card_reserve(512 << 20);
+    session.memory_mut().write_u64(fence, 1).unwrap();
+    destroy(&mut session, resource, &[allocation]);
+    let blocks = session.backend().live_memory_blocks();
+    allocate(&mut session, private(0x2000));
+    assert_eq!(session.backend().live_memory_blocks(), blocks + 1);
+    assert_eq!(session.table_sizes().deferred, 1);
+
+    session.backend_mut().runs_ended = None;
+    allocate(&mut session, private(0x2000));
+    assert_eq!(session.backend().live_memory_blocks(), blocks + 1);
+    assert_eq!(session.table_sizes().deferred, 0);
+}

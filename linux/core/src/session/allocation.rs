@@ -225,19 +225,21 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         }
         let wanted = shapes.iter().map(|shape| shape.size).fold(0, u64::saturating_add);
         let too_large = shapes.iter().any(|shape| shape.size > ADDRESSES_END);
-        (too_large || self.over_video_cap(wanted)).then_some(Status::NO_VIDEO_MEMORY)
+        (too_large || self.refuse_over_video_cap(wanted)).then_some(Status::NO_VIDEO_MEMORY)
     }
 
-    /// Whether `wanted` more bytes of video memory would pass the guest's cap, if it has one.
-    pub(super) fn over_video_cap(&self, wanted: u64) -> bool {
-        self.config.limits.video_cap.is_some_and(|cap| {
-            let used = self.video_in_use();
-            let over = used.saturating_add(wanted) > cap;
-            if over {
-                log::warn!("{}", cap_warning(cap, used, wanted));
-            }
-            over
-        })
+    /// The cap and current use if the request would exceed the guest's video cap.
+    pub(super) fn exceeded_video_cap(&self, wanted: u64) -> Option<(u64, u64)> {
+        let cap = self.config.limits.video_cap?;
+        let used = self.video_in_use();
+        (used.saturating_add(wanted) > cap).then_some((cap, used))
+    }
+
+    /// Warn only when refusing a guest request. Optional moves can stay in system memory.
+    pub(super) fn refuse_over_video_cap(&self, wanted: u64) -> bool {
+        let Some((cap, used)) = self.exceeded_video_cap(wanted) else { return false };
+        log::warn!("{}", cap_warning(cap, used, wanted));
+        true
     }
 
     pub(super) fn create_allocation(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
@@ -261,6 +263,12 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             return Ok(());
         }
         let owner = MessageHeader::process_of(message)?;
+        // A settings change often frees one pool just before requesting its
+        // replacement. Reap completed releases once per request, before the
+        // reserve check. Never wait for an unfinished queue to make room.
+        if !guest_backed && self.config.card_reserve != 0 && !self.deferred.is_empty() {
+            self.run_deferred();
+        }
         let resource = self.take_handle()?;
         self.resources.insert(resource, Vec::with_capacity(request.count));
         CreateAllocationAnswer::set_resource(resource, out);
@@ -558,7 +566,15 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let own = if has_mappings { Some(self.own_space()?) } else { None };
         if let (true, false, Some(own)) = (preserve, untouched, own) {
             let host = &mut super::services!(self);
-            self.backend.preserve_contents(host, own, memory, shared, size)?;
+            if let Err(error) = self.backend.preserve_contents(host, own, memory, shared, size) {
+                // No GPU address has changed yet. A retry must see the original data
+                // and be able to use this part of the guest window again.
+                self.backend.release_memory(shared);
+                self.guest_ranges.release(address, size);
+                log::warn!("copying {handle:#x} for a CPU lock: {error}");
+                lock_answer(Status::UNSUCCESSFUL, 0, out);
+                return Ok(());
+            }
         }
         let copied = started.elapsed();
         for mapping in &self.allocations[&handle].mappings {

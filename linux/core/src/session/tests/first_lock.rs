@@ -160,3 +160,22 @@ fn a_restore_qemu_was_never_asked_for_changes_nothing() {
     session.window_restored(0x100_0000_0000);
     assert_eq!(session.window_counts(), (0, 0));
 }
+
+#[test]
+fn a_failed_lock_copy_keeps_the_source_and_gives_back_the_window() {
+    let mut session = session();
+    let (_, handle) = allocate(&mut session, private(0x10000));
+    let (mapped, _) = map(&mut session, handle, 0, 0, 0);
+    let source = session.allocations[&handle].memory;
+    session.work_started = 1;
+    session.backend_mut().fail_next_preserve = true;
+    assert_eq!(lock(&mut session, handle), (Status::UNSUCCESSFUL.0, 0));
+    let allocation = &session.allocations[&handle];
+    assert_eq!(allocation.memory, source);
+    assert_eq!(allocation.guest_address, None);
+    assert_eq!(allocation.mappings[0].address, mapped);
+    assert_eq!(session.backend().live_memory_blocks(), 2);
+    assert_eq!(lock(&mut session, handle), (SUCCESS, IO_SPACE + FENCE_AREA));
+    assert_eq!(session.backend().live_memory_blocks(), 2);
+    assert_eq!(session.backend().preserved.len(), 1);
+}

@@ -295,13 +295,16 @@ fn serve_nvidia(
         backend.watch_queues();
     }
     let limits = MemoryLimits::new(backend.facts(), video_cap(cap.as_deref()), guest_ram(ram.as_deref()));
-    let config = session_config(limits, Vendor::Nvidia);
+    let mut config = session_config(limits, Vendor::Nvidia);
+    config.card_reserve = card_reserve(env::var("GUESTHOUSE_CARD_RESERVE_MIB").ok().as_deref());
+    if config.card_reserve != 0 {
+        backend.track_card_usage();
+    }
     let mut session = Session::new(backend, memory, config);
     session.timings_mut().set_enabled(env::var_os("GUESTHOUSE_TIMING").is_some());
     if env::var_os("GUESTHOUSE_HELD_COPIES").is_some() {
         session.set_copy_order(guesthouse_core::CopyOrder::Held);
     }
-    session.set_card_reserve(card_reserve(env::var("GUESTHOUSE_CARD_RESERVE_MIB").ok().as_deref()));
     let mut server = bind_server(&run_folder, Router::new(session))?;
     lock_calls(locked)?;
     server.run()?;
@@ -319,7 +322,8 @@ fn start_publisher(maker: Maker, card: Option<&guesthouse_backend::PciAddress>) 
 
 /// The video memory kept free on the card, from `GUESTHOUSE_CARD_RESERVE_MIB`. None unless it is
 /// set: an allocation that would leave the card less goes to system memory, so the card's page
-/// tables and the daemon's channels still find room. It has run on no card so far.
+/// tables and the daemon's channels still find room. The reserve is best effort:
+/// the card is tried if spill space is exhausted or sensors are unavailable.
 #[cfg(feature = "nvidia")]
 fn card_reserve(setting: Option<&str>) -> u64 {
     let Some(text) = setting.map(str::trim) else { return 0 };

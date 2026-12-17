@@ -98,7 +98,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             // A vendor's size can be too small, and nothing is stored here yet. Growing is held to
             // the guest's video memory cap like any new allocation.
             let held = if allocation.spilled { 0 } else { allocation.size };
-            if self.over_video_cap(needed - held) {
+            if self.refuse_over_video_cap(needed - held) {
                 map_answer(0, Status::NO_VIDEO_MEMORY, out);
                 return Ok(());
             }
@@ -192,7 +192,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             memory_type: guesthouse_backend::MapMemoryType::Default,
             driver_protection: 0,
         };
-        if let Err(error) = self.backend.map(&map) {
+        if let Err(error) = self.map_with_recovery(handle, &map) {
             log::warn!("mapping {handle:#x}: {error}");
             self.release_address(base, whole, align, usage);
             map_answer(0, Status::UNSUCCESSFUL, out);
@@ -296,7 +296,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             memory_type: guesthouse_backend::MapMemoryType::Default,
             driver_protection: 0,
         };
-        if self.backend.map(&map).is_ok() {
+        if self.map_with_recovery(handle, &map).is_ok() {
             return Ok(());
         }
         self.clear_gpu_addresses(address, length, space)?;
@@ -305,10 +305,15 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
     /// Maps part of an allocation, at an address the guest chose earlier.
     fn map_piece(&mut self, handle: u32, piece: Mapping) -> Result<(), BackendError> {
+        // Splitting or copying an existing mapping must retain its backing.
+        self.bind_piece(handle, piece, false)
+    }
+
+    fn bind_piece(&mut self, handle: u32, piece: Mapping, new_binding: bool) -> Result<(), BackendError> {
         let allocation = self.allocations.get(&handle).ok_or(UNKNOWN_ALLOCATION)?;
         let memory = allocation.memory.ok_or(UNKNOWN_ALLOCATION)?;
         let gpu_cached = allocation.gpu_cached;
-        self.backend.map(&MapRequest {
+        let map = MapRequest {
             space: piece.space,
             memory,
             offset: piece.first,
@@ -321,7 +326,12 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             executable: false,
             memory_type: guesthouse_backend::MapMemoryType::Default,
             driver_protection: piece.driver_protection,
-        })?;
+        };
+        if new_binding {
+            self.map_with_recovery(handle, &map)?;
+        } else {
+            self.backend.map(&map)?;
+        }
         self.add_mapping(handle, piece);
         Ok(())
     }
@@ -466,7 +476,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 // given up, and the driver refuses to map over them.
                 self.clear_gpu_addresses(address, size, space)?;
                 let piece = Mapping { address, first: offset, length: size, space, driver_protection };
-                self.map_piece(allocation, piece)
+                self.bind_piece(allocation, piece, true)
             }
             UpdateOperation::Unmap { address, size, protection } => {
                 self.unmap_gpu_addresses(address, size, space)?;
