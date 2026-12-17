@@ -18,6 +18,11 @@ use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 mod listing;
+mod migration;
+
+/// A gate can hold earlier doorbells. Only this one publishes the last
+/// position on a source ring. The low 32 bits remain the hardware index.
+const MOVE_DOORBELL: u64 = 1 << 32;
 use listing::{
     command_buffers, patch_copy_semaphores, release_host_semaphores, ring_entries_of,
     sets_zero_extended_base, without_zero_extended_bases,
@@ -39,7 +44,7 @@ const RING_BYTES: usize = 0x10000;
 
 /// A new ring starts with one entry, the rest of the commands the move was among, and the guest's
 /// driver counts on from there.
-const FIRST_POSITION_ON_NEW_RING: u32 = 1;
+pub(crate) const FIRST_POSITION_ON_NEW_RING: u32 = 1;
 
 /// How long a queue's later work is held for a move's fence. The core calls a queue stuck when a
 /// fence takes this long, so a move that hasn't gone by then never will.
@@ -101,7 +106,7 @@ pub(crate) struct LiveQueue {
     position: Option<u32>,
     /// The GPU address just past the commands of the last list.
     list_end: Option<u64>,
-    /// A move registered with the GPU, which goes with the next doorbell.
+    /// A registered move waiting for its completion fence.
     pending_move: Option<PendingMove>,
     /// Giving the channel shader local memory is tried once.
     local_memory_tried: bool,
@@ -495,35 +500,6 @@ impl<R: Rm> NvidiaBackend<R> {
         host.write_u64(at, entry).is_ok()
     }
 
-    /// The move submission has retired, so the GPU has run the move. Counting switches to the new
-    /// ring now, and not before: a doorbell for the new ring is a small index, and storing it while
-    /// the GPU is still on the old ring stops it short of the move.
-    ///
-    /// A move whose fence can't be read, or hasn't retired by [`MOVE_TIMEOUT`], fails the queue.
-    fn settle_move(&mut self, host: &dyn HostServices, queue_id: u32, now: Instant) -> Result<(), WorkStart> {
-        let Some(queue) = self.queues.get_mut(&queue_id) else { return Ok(()) };
-        let Some(pending) = queue.pending_move else { return Ok(()) };
-        let fail = |queue: &mut LiveQueue, why: String| {
-            log::warn!("queue {queue_id:#x} gives up its move to ring {:#x}: {why}", pending.ring_address);
-            queue.pending_move = None;
-            Err(WorkStart::QueueFailed)
-        };
-        let seen = match host.fence_value(pending.fence) {
-            Ok(seen) => seen,
-            Err(error) => return fail(queue, format!("its fence can't be read: {error}")),
-        };
-        if seen < pending.reached {
-            if now.saturating_duration_since(pending.registered) > MOVE_TIMEOUT {
-                return fail(queue, format!("its fence is at {seen:#x} and not {:#x}", pending.reached));
-            }
-            return Err(WorkStart::Busy);
-        }
-        queue.pending_move = None;
-        let QueueChannel::Ring { channel, ring_address } = &mut queue.channel else { return Ok(()) };
-        Self::finish_ring_move(channel, ring_address, &mut queue.position, pending);
-        Ok(())
-    }
-
     fn start_on_ring(
         &mut self,
         host: &mut dyn HostServices,
@@ -532,7 +508,17 @@ impl<R: Rm> NvidiaBackend<R> {
         entries: u32,
         end: u32,
     ) -> Result<u32, WorkStart> {
-        self.settle_move(host, work.queue, Instant::now())?;
+        let now = Instant::now();
+        self.settle_move(host, work.queue, now)?;
+        // Only one old control block can be pending. A third ring must wait.
+        if self
+            .queues
+            .get(&work.queue)
+            .and_then(|q| q.pending_move)
+            .is_some_and(|pending| pending.ring_address != ring_address)
+        {
+            return Err(WorkStart::Busy);
+        }
         if self.queue_watch.is_some() {
             let ring = self.queue_ring(work.queue).unwrap_or(ring_address);
             let listing = Self::ring_listing(host, work.space, ring, entries, end);
@@ -558,19 +544,26 @@ impl<R: Rm> NvidiaBackend<R> {
         let QueueChannel::Ring { channel, ring_address: running } = &mut queue.channel else {
             return Err(WorkStart::Finished);
         };
+        // The CPU can be filling the new ring while the GPU is still waiting
+        // for the old ring's last doorbell. Each has its own wrap point.
+        let size = queue
+            .pending_move
+            .filter(|m| m.ring_address == *running)
+            .map_or_else(|| channel.ring_entries(), |m| m.ring_entries);
         if work.may_run && has_no_extended_base(channel_class) {
-            let size = channel.ring_entries();
             Self::clear_zero_extended_bases(host, work.space, *running, size, entries, end);
         }
         let mut invalidated = true;
         if let Some(previous) = queue.position {
+            // A move names the destination, but these indices still belong
+            // to the running ring. A wrapped gap can include slot zero,
+            // where the guest has already put the new ring's continuation.
             let start = end.wrapping_sub(entries);
-            let size = channel.ring_entries();
-            Self::clear_ring_gap(host, work.space, ring_address, size, previous, start, work.may_run);
+            Self::clear_ring_gap(host, work.space, *running, size, previous, start, work.may_run);
             if work.may_run {
                 let entry = channel.entry_ahead();
                 invalidated =
-                    Self::invalidate_in_gap(host, work.space, ring_address, size, previous, start, entry);
+                    Self::invalidate_in_gap(host, work.space, *running, size, previous, start, entry);
                 if invalidated {
                     channel.entry_ahead_placed();
                 }
@@ -613,89 +606,11 @@ impl<R: Rm> NvidiaBackend<R> {
         Ok(())
     }
 
-    /// The ring a queue's channel runs, if it has one.
+    /// The ring accepting submissions. A gated doorbell may still refer to its predecessor.
     fn queue_ring(&self, queue: u32) -> Option<u64> {
         match self.queues.get(&queue)?.channel {
             QueueChannel::Ring { ring_address, .. } => Some(ring_address),
             _ => None,
-        }
-    }
-
-    /// The submission that names a new ring. The guest's driver asked for the ring and got a handle,
-    /// which this submission carries, and put a method naming the handle at the end of its commands.
-    /// The entries are still on the old ring, so they run as usual, and the GPU makes the move when
-    /// it reaches the method. The new ring's first entry holds the commands that followed it.
-    fn begin_ring_move(
-        &mut self,
-        host: &mut dyn HostServices,
-        work: &Work<'_>,
-        old_ring: u64,
-        ring_address: u64,
-        entries: u32,
-        end: u32,
-    ) -> Result<(), WorkStart> {
-        let stop = |why: &str| {
-            log::warn!("queue {:#x} moved to ring {ring_address:#x} and stops: {why}", work.queue);
-            WorkStart::QueueFailed
-        };
-        let named = word(work.private, MOVE_HANDLE);
-        let RingMove { handle, entries: ring_entries } =
-            (self.ring_moves.take(work.space, ring_address, named))
-                .ok_or_else(|| stop("no ring was asked for there under that handle"))?;
-        let queue = self.queues.get_mut(&work.queue).ok_or(WorkStart::Finished)?;
-        let QueueChannel::Ring { channel, .. } = &queue.channel else {
-            return Err(WorkStart::Finished);
-        };
-        if let Err(error) = channel.register_move(&mut self.device, handle, ring_address, ring_entries) {
-            return Err(stop(&format!("the move can't be registered: {error}")));
-        }
-        queue.pending_move = Some(PendingMove {
-            ring_address,
-            ring_entries,
-            fence: work.fence,
-            reached: work.fence_value,
-            registered: Instant::now(),
-        });
-        // The doorbell for the new ring can come before the GPU has moved, and the GPU takes a
-        // position below its own as the ring wrapping. What it would run past the move is the old
-        // ring's stale entries, so those go. What stays is what can still be unfinished: all of this
-        // submission's entries, however many it has, and the limit's worth of earlier ones, since
-        // the guest holds its next submission back once more than that is unfinished.
-        // Holding the new ring's put until the move retires should stop that doorbell. This stays
-        // as a second guard in case one gets through early.
-        let old_entries = channel.ring_entries();
-        let stale = Self::stale_entries(old_entries, entries);
-        Self::clear_entries(host, work.space, old_ring, old_entries, end, stale);
-        log::info!(
-            "queue {:#x} moves to ring {ring_address:#x} of {ring_entries:#x} entries after {entries} entries ending at {end:#x}",
-            work.queue
-        );
-        Ok(())
-    }
-
-    /// How many entries of a ring of `ring_entries` are stale when a submission of `entries` entries
-    /// ends it. The submission's own entries and the `UNFINISHED_ENTRIES_LIMIT` before them can still
-    /// be unfinished, and only what is older than those is stale.
-    fn stale_entries(ring_entries: u32, entries: u32) -> u32 {
-        ring_entries.saturating_sub(entries).saturating_sub(UNFINISHED_ENTRIES_LIMIT as u32)
-    }
-
-    /// Zeroes `count` entries of a ring from `from`, which makes them do nothing.
-    fn clear_entries(
-        host: &mut dyn HostServices,
-        space: SpaceId,
-        ring: u64,
-        size: u32,
-        from: u32,
-        count: u32,
-    ) {
-        let Some(span) = host.shared_span(space, ring) else { return };
-        for index in 0..count {
-            let at = span.guest_address + u64::from(from.wrapping_add(index) % size) * ENTRY_SIZE as u64;
-            if let Err(error) = host.write_u64(at, 0) {
-                log::warn!("a stale ring entry can't be cleared: {error}");
-                return;
-            }
         }
     }
 
@@ -865,7 +780,25 @@ impl<R: Rm> NvidiaBackend<R> {
         let outcome = self.prepare(host, work);
         let start = match outcome {
             Ok(doorbell) if work.may_run => {
-                return WorkStart::Started { doorbell: u64::from(doorbell), work: word(private, ENTRIES) };
+                let mut doorbell = u64::from(doorbell);
+                let mut count = word(private, ENTRIES);
+                if let Some(queue) = self.queues.get_mut(&work.queue)
+                    && let Some(next) = queue.pending_move
+                    && let QueueChannel::Ring { channel, ring_address } = &mut queue.channel
+                    && *ring_address != next.ring_address
+                    && channel.has_separate_destination()
+                {
+                    // Prepare subsequent submissions in the new buffer immediately.
+                    // Only the tagged doorbell can change the hardware put slot.
+                    *ring_address = next.ring_address;
+                    queue.position = Some(FIRST_POSITION_ON_NEW_RING);
+                    // The old ring will never receive another submission. Its
+                    // backlog must not prevent the guest from submitting work
+                    // needed by the move itself. Only slot zero carries over.
+                    doorbell |= MOVE_DOORBELL;
+                    count = FIRST_POSITION_ON_NEW_RING;
+                }
+                return WorkStart::Started { doorbell, work: count };
             }
             Ok(_) => WorkStart::Finished,
             Err(start) => start,
@@ -911,33 +844,23 @@ impl<R: Rm> NvidiaBackend<R> {
 
     pub(crate) fn ring(&mut self, handle: u32, position: u64) {
         let Some(queue) = self.queues.get_mut(&handle) else { return };
+        let publish = position & MOVE_DOORBELL != 0;
         let position = position as u32;
         match &mut queue.channel {
-            // The move itself stays pending until its fence retires. Switching here would let the
-            // next doorbell store a new-ring index over the put the GPU still has to reach.
-            QueueChannel::Ring { channel, .. } => channel.advance(&mut self.device, position),
+            QueueChannel::Ring { channel, ring_address } => {
+                channel.advance(&mut self.device, position);
+                if publish
+                    && let Some(next) = queue.pending_move.as_mut()
+                    && channel.has_separate_destination()
+                {
+                    channel.publish_destination(next.ring_entries);
+                    next.registered = Instant::now();
+                    log::info!("queue {handle:#x} can now submit into ring {ring_address:#x}");
+                }
+            }
             QueueChannel::List(list) => list.channel.advance(&mut self.device, position),
             QueueChannel::Unusable => {}
         }
-    }
-
-    /// The move submission's fence has retired, so the GPU has run the method and is on the new ring.
-    /// GP_GET in the control block never moves, which is why the fence is the signal instead.
-    /// From here the channel counts on the new ring, from the entry the driver left at its start.
-    fn finish_ring_move(
-        channel: &mut Channel,
-        ring_address: &mut u64,
-        position: &mut Option<u32>,
-        pending: PendingMove,
-    ) {
-        channel.follow_ring(pending.ring_entries);
-        *ring_address = pending.ring_address;
-        *position = Some(FIRST_POSITION_ON_NEW_RING);
-        log::info!(
-            "a channel moved to ring {:#x} of {:#x} entries",
-            pending.ring_address,
-            pending.ring_entries
-        );
     }
 
     /// What a list queue has put on its ring, for tests that play the GPU.

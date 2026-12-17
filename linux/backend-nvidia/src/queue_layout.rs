@@ -129,19 +129,32 @@ pub(crate) struct SubchannelUse {
 impl SubchannelUse {
     /// Walks the method headers of the commands a listing of ring entries points at.
     pub(crate) fn of_listing(host: &dyn HostServices, space: SpaceId, listing: &[u8]) -> Self {
+        Self::walk(listing, |address, bytes| host.read_guest_span(space, address, bytes) == Some(bytes.len()))
+    }
+
+    fn walk(listing: &[u8], mut read: impl FnMut(u64, &mut [u8]) -> bool) -> Self {
         let mut found = Self::default();
+        let mut remaining = 0;
         let (entries, _) = listing.as_chunks::<ENTRY_SIZE>();
         for entry in entries {
             let entry = RingEntry::parse(*entry);
-            if entry.length == 0 {
+            let count = entry.length as usize;
+            // A method can gather data from several entries, including an
+            // indirect word in video memory. Its size is known even if its
+            // value isn't. Never decode those words as new method headers.
+            if count <= remaining {
+                remaining -= count;
                 continue;
             }
-            let mut bytes = vec![0; entry.length as usize * 4];
-            if host.read_guest_span(space, entry.address, &mut bytes) != Some(bytes.len()) {
+            let mut bytes = vec![0; count * 4];
+            if read(entry.address, &mut bytes) {
+                remaining = found.scan(&bytes[remaining * 4..]);
+            } else {
+                // An unknown header might start here. Only a known length
+                // can justify skipping words in the next entry.
                 found.unread = true;
-                continue;
+                remaining = 0;
             }
-            found.used |= subchannels_of(&bytes);
         }
         found
     }
@@ -174,17 +187,34 @@ impl Watched {
     }
 }
 
-fn subchannels_of(commands: &[u8]) -> u8 {
-    let (words, _) = commands.as_chunks::<4>();
-    let (mut used, mut at) = (0, 0);
-    while at < words.len() {
-        let header = Header::parse(u32::from_le_bytes(words[at]));
-        if header.has_data() && header.method >= FIRST_OBJECT_METHOD {
-            used |= 1 << header.subchannel;
+impl SubchannelUse {
+    /// Returns the number of data words still owed by the last method.
+    fn scan(&mut self, commands: &[u8]) -> usize {
+        let (words, _) = commands.as_chunks::<4>();
+        let mut at = 0;
+        while at < words.len() {
+            let header = Header::parse(u32::from_le_bytes(words[at]));
+            // END_PB_SEGMENT terminates this entry. Padding can contain
+            // stale commands and must not change the queue's engine.
+            if header.mode == 7 {
+                return 0;
+            }
+            let next = at + header.stride();
+            // A ring entry can start in payload, particularly after indirect
+            // work the host cannot read. Do not infer a different engine from
+            // an incomplete increasing packet whose methods would also run
+            // past the 12-bit method address space. A split alone is normal.
+            if next > words.len() && header.mode == 1 && header.method / 4 + header.count > 1 << 12 {
+                self.unread = true;
+                return 0;
+            }
+            if header.has_data() && header.count != 0 && header.method >= FIRST_OBJECT_METHOD {
+                self.used |= 1 << header.subchannel;
+            }
+            at = next;
         }
-        at += header.stride();
+        at - words.len()
     }
-    used
 }
 
 #[cfg(test)]
@@ -283,7 +313,75 @@ mod tests {
             increasing(5, 0x100, 1),
             7,
         ]);
-        assert_eq!(subchannels_of(&commands), 1 << 1 | 1 << 5);
+        let mut found = SubchannelUse::default();
+        found.scan(&commands);
+        assert_eq!(found.used, 1 << 1 | 1 << 5);
+        assert!(!found.unread);
+    }
+
+    #[test]
+    fn indirect_data_cannot_turn_compute_into_drawing() {
+        for length in [64, 68] {
+            let mut words = vec![0; length];
+            words[0] = increasing(1, 0x2b4, 3);
+            words[4] = increasing(0, 0x400, 0x140c);
+            let mut found = SubchannelUse::default();
+            found.scan(&bytes(&words));
+            assert_eq!(found, SubchannelUse { used: 1 << 1, unread: true });
+            // Other entries in the same submission still need checking.
+            found.scan(&bytes(&[increasing(4, 0x300, 1), 0]));
+            assert!(found.needs(1 << 4));
+        }
+    }
+
+    #[test]
+    fn a_split_packet_alone_does_not_hide_a_real_object_method() {
+        for header in [increasing(0, 0x400, 0xf00), increasing(0, 0x400, 0x140c) | (2 << 29)] {
+            let mut found = SubchannelUse::default();
+            found.scan(&bytes(&[header, 0]));
+            assert!(found.needs(1));
+        }
+    }
+
+    #[test]
+    fn split_compute_data_is_not_a_subchannel_change() {
+        use crate::channel::compute_seat_lacks;
+        use crate::profile::{ADA, AMPERE, BLACKWELL, TURING};
+        use crate::pushbuffer::ring_entry;
+
+        // A 64-word dispatch descriptor starts with 39 words, one
+        // indirect word and 24 more. A real method follows the descriptor.
+        for tail in [1, 4] {
+            let mut first = vec![0; 40];
+            first[0] = increasing(1, 0x320, 64);
+            let mut last = vec![0; 26];
+            last[6] = increasing(3, 0xd20, 0x139);
+            last[24] = increasing(tail, 0x300, 1);
+            let listing: Vec<u8> = [ring_entry(0x1000, 40), ring_entry(0x2000, 1), ring_entry(0x3000, 26)]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect();
+            let found = SubchannelUse::walk(&listing, |address, out| {
+                let source = match address {
+                    0x1000 => &first,
+                    0x3000 => &last,
+                    _ => panic!("the indirect data does not need a CPU mapping"),
+                };
+                out.copy_from_slice(&bytes(source));
+                true
+            });
+            assert_eq!(found.used, 1 << 1 | 1 << tail);
+            for generation in [&TURING, &AMPERE, &ADA, &BLACKWELL] {
+                assert_eq!(found.needs(compute_seat_lacks(generation)), tail == 4, "{}", generation.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_segment_ends_at_its_end_marker_not_the_end_of_the_allocation() {
+        let mut found = SubchannelUse::default();
+        assert_eq!(found.scan(&bytes(&[increasing(1, 0x300, 1), 0, 7 << 29, increasing(0, 0x800, 1), 0])), 0);
+        assert_eq!(found.used, 1 << 1);
     }
 
     #[test]

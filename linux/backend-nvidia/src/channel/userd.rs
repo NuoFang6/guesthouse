@@ -131,7 +131,7 @@ mod tests {
     fn ada_ampere_and_turing_keep_userd_in_video_memory() {
         for generation in [&ADA, &AMPERE, &TURING] {
             let (mut device, space) = device();
-            let ch =
+            let mut ch =
                 Channel::new(&mut device, generation, &HOST_615, &space, place(0x900_0000), Engine::Graphics)
                     .unwrap();
             let slab = device
@@ -159,8 +159,44 @@ mod tests {
                 panic!("expected move control");
             };
             assert_eq!(word_in(move_params, MOVE_PARAM_CONTROL_MEMORY), slab);
-            assert_eq!(long_in(move_params, MOVE_PARAM_CONTROL_OFFSET), 0);
+            assert_eq!(long_in(move_params, MOVE_PARAM_CONTROL_OFFSET), USERD_SLOT_SIZE as u64);
+            assert_eq!(ch.control_offset(), 0);
+            ch.advance(&mut device, 817);
+            let read = |channel: &Channel| {
+                // SAFETY: The in-use channel has a mapped slot in the fake RM.
+                unsafe { std::ptr::read_volatile(vram_slot_ptr(channel).add(GP_PUT).cast::<u32>()) }
+            };
+            assert_eq!(read(&ch), 817);
+            ch.follow_ring(&mut device, 0x1_0000);
+            assert_eq!(read(&ch), 1);
+            ch.register_move(&mut device, 0xC1D0_0043, 0xB00_0000, 0x8_0000).unwrap();
+            ch.close(&mut device, &space).unwrap();
+            let mut offsets = [device.take_userd().unwrap().offset, device.take_userd().unwrap().offset];
+            offsets.sort();
+            assert_eq!(offsets, [0, USERD_SLOT_SIZE as u64]);
         }
+    }
+
+    #[test]
+    fn refusing_a_move_keeps_the_old_put_and_returns_the_spare_slot() {
+        let (mut device, space) = device();
+        let mut channel =
+            Channel::new(&mut device, &ADA, &HOST_615, &space, place(0x900_0000), Engine::Graphics).unwrap();
+        channel.advance(&mut device, 238);
+        device.rm.refuse_control = Some(crate::rm::classes::CONTROL_DEFERRED_API);
+        assert!(channel.register_move(&mut device, 123, 0xA00_0000, 0x1_0000).is_err());
+        assert_eq!(channel.control_offset(), 0);
+        assert!(channel.next_control.is_none());
+        // SAFETY: A refused move leaves the original mapped slot with the channel.
+        assert_eq!(
+            unsafe { std::ptr::read_volatile(vram_slot_ptr(&channel).add(GP_PUT).cast::<u32>()) },
+            238
+        );
+        device.rm.refuse_control = None;
+        channel.register_move(&mut device, 124, 0xA00_0000, 0x1_0000).unwrap();
+        assert!(channel.register_move(&mut device, 125, 0xB00_0000, 0x8_0000).is_err());
+        channel.follow_ring(&mut device, 0x1_0000);
+        assert_eq!(channel.control_offset(), USERD_SLOT_SIZE as u64);
     }
 
     #[test]

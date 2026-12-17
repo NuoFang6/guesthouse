@@ -372,6 +372,7 @@ mod moves {
             let length = match address {
                 OLD_RING => OLD_RING_BYTES,
                 NEW_RING => NEW_RING_BYTES,
+                THIRD_RING => THIRD_BYTES,
                 _ => return None,
             };
             Some(SharedSpan { guest_address: address, offset_in_mapping: 0, mapping_length: length })
@@ -392,7 +393,13 @@ mod moves {
             self.writes.push((address, value));
             Ok(())
         }
-        fn read_guest(&self, _: u64, _: &mut [u8]) -> usize {
+        fn read_guest(&self, address: u64, data: &mut [u8]) -> usize {
+            // A wrapped gap has a stale entry in the old ring. The same
+            // index in the new ring already contains the continuation.
+            if matches!(address, OLD_RING | NEW_RING) && data.len() == ENTRY_SIZE {
+                data.copy_from_slice(&1u64.to_le_bytes());
+                return ENTRY_SIZE;
+            }
             0
         }
         fn fence_value(&self, _: u64) -> Result<u64, MemoryError> {
@@ -439,6 +446,34 @@ mod moves {
 
     fn queue(backend: &NvidiaBackend<FakeRm>) -> &LiveQueue {
         &backend.queues[&QUEUE]
+    }
+
+    #[test]
+    fn a_gap_before_the_move_belongs_to_the_running_ring() {
+        let mut host = MoveHost::new();
+        let (mut backend, space) = on_old_ring(&mut host);
+        host.writes.clear();
+        // The previous put was 3. Entries 3 and 4 are free, then three
+        // entries on the old ring run up to 8, including the move itself.
+        let private = submission(NEW_RING, 3, 8, MOVE);
+        let started = backend.start_work(&mut host, &ring_work(space, &private, MOVED));
+        assert_eq!(started, WorkStart::Started { doorbell: 8, work: 3 });
+        assert!(host.writes.iter().all(|&(at, _)| !(NEW_RING..NEW_RING + NEW_RING_BYTES).contains(&at)));
+        assert!(host.writes.iter().any(|&(at, _)| at == OLD_RING + 4 * ENTRY_SIZE as u64));
+    }
+
+    #[test]
+    fn a_wrapped_move_gap_leaves_the_new_rings_first_entry_intact() {
+        let mut host = MoveHost::new();
+        let (mut backend, space) = on_old_ring(&mut host);
+        let size = (OLD_RING_BYTES / ENTRY_SIZE as u64) as u32;
+        backend.queues.get_mut(&QUEUE).unwrap().position = Some(size - 1);
+        host.writes.clear();
+        let private = submission(NEW_RING, 3, 4, MOVE);
+        let started = backend.start_work(&mut host, &ring_work(space, &private, MOVED));
+        assert_eq!(started, WorkStart::Started { doorbell: 4, work: 3 });
+        assert!(host.writes.contains(&(OLD_RING, 0)));
+        assert!(host.writes.iter().all(|&(at, _)| at != NEW_RING));
     }
 
     #[test]
@@ -537,6 +572,11 @@ mod moves {
         let started = backend.start_work(&mut host, &ring_work(space, &private, MOVED));
         assert_eq!(started, WorkStart::QueueFailed);
     }
+
+    const THIRD_RING: u64 = 0x1_0100_0000;
+    const THIRD_BYTES: u64 = 0x40_0000;
+
+    mod growth;
 
     #[test]
     fn a_short_submission_leaves_the_rest_of_the_ring_stale() {
@@ -856,6 +896,12 @@ mod context_groups {
         lab.queue(2, Some(COMPUTES));
         lab.submit(1, CONTEXT, 2, &drawing_work());
         assert!(matches!(lab.submit(2, CONTEXT, 2, &compute_work()), WorkStart::Started { .. }));
+        // A settings change can introduce an indirect payload after thousands
+        // of compute submissions. Keep the queue alive and its guards intact.
+        let mut indirect = [0; 68];
+        indirect[0] = increasing(1, 0x2b4, 3);
+        indirect[4] = increasing(0, 0x400, 0x140c);
+        assert!(matches!(lab.submit(2, CONTEXT, 2, &indirect), WorkStart::Started { .. }));
         let doorbells = lab.backend.device.rm.doorbells().len();
         // A subchannel no graphics channel has an object on is as it always was.
         let software = [increasing(6, 0x100, 1), 0, increasing(7, 0x100, 1), 0];

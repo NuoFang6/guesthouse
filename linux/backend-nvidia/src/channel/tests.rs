@@ -29,7 +29,7 @@ fn channel(device: &mut Device<FakeRm>, space: &AddressSpace, engine: Engine) ->
 #[test]
 fn a_move_is_a_deferred_control_naming_the_handle_and_the_new_ring() {
     let (mut device, space) = device();
-    let channel = channel(&mut device, &space, Engine::Graphics);
+    let mut channel = channel(&mut device, &space, Engine::Graphics);
     channel.register_move(&mut device, 0xC1D0_0042, 0xA00_0000, 0x1_0000).unwrap();
     let Some(Call::Control { object, command, params }) = device.rm.calls.last() else {
         panic!("no control was sent");
@@ -51,7 +51,7 @@ fn a_move_is_a_deferred_control_naming_the_handle_and_the_new_ring() {
 #[test]
 fn a_copy_channel_has_no_move_to_offer() {
     let (mut device, space) = device();
-    let channel = channel(&mut device, &space, Engine::Copy);
+    let mut channel = channel(&mut device, &space, Engine::Copy);
     assert!(channel.register_move(&mut device, 1, 0xA00_0000, 0x1_0000).is_err());
 }
 

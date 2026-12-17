@@ -77,6 +77,8 @@ impl Channel {
             area_address: place.area_address,
             memory,
             control,
+            next_control: None,
+            retired_control: None,
             group: seated.group,
             channel: seated.channel,
             seat: Some((context, seat.slot())),

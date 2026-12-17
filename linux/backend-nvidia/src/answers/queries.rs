@@ -12,6 +12,7 @@ const QUERY_UPDATE_STATUS_RENDER: u32 = 55;
 const QUERY_UNIQUE_ID: u32 = 60;
 pub(super) const QUERY_NODE_SPEED: u32 = 61;
 pub(super) const QUERY_ADAPTER_SPEED: u32 = 62;
+const QUERY_DRIVER_CAPS_2_7: u32 = 70;
 const QUERY_DRIVER_CAPS_2_9: u32 = 75;
 const QUERY_CROSS_ADAPTER: u32 = 76;
 
@@ -29,6 +30,12 @@ const CAPS_1_3: u32 = 1 << 4 | 1 << 5;
 const CAPS_2_0: u32 = 1 << 0 | 1 << 1 | 1 << 3 | 1 << 4;
 const FEATURE_STABLE: u32 = 2;
 const HARDWARE_SCHEDULING_ON: u32 = 1 << 2;
+// The two queries describe the same scheduler with different bit layouts.
+// In 2.7 support is a single bit and the enable flag immediately follows it.
+// Leave the OS default and unrelated capabilities unspecified.
+const SCHEDULING_2_9: u32 = FEATURE_STABLE | HARDWARE_SCHEDULING_ON;
+const SCHEDULING_2_7: u32 =
+    (SCHEDULING_2_9 & 3 != 0) as u32 | ((SCHEDULING_2_9 & HARDWARE_SCHEDULING_ON) >> 1);
 const CROSS_ADAPTER_COPY: u32 = 1;
 const UNIQUE_ID_SIZE: usize = 80;
 
@@ -78,7 +85,8 @@ pub fn fixed_answers(guid: &str, graphics_hertz: u64, memory_hertz: u64) -> Vec<
         (QUERY_UNIQUE_ID, unique_id(guid)),
         (QUERY_NODE_SPEED, node_speed(graphics_hertz)),
         (QUERY_ADAPTER_SPEED, adapter_speed(memory_hertz)),
-        (QUERY_DRIVER_CAPS_2_9, words(&[FEATURE_STABLE | HARDWARE_SCHEDULING_ON])),
+        (QUERY_DRIVER_CAPS_2_7, words(&[SCHEDULING_2_7])),
+        (QUERY_DRIVER_CAPS_2_9, words(&[SCHEDULING_2_9])),
         (QUERY_CROSS_ADAPTER, words(&[CROSS_ADAPTER_COPY])),
     ]
 }

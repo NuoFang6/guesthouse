@@ -180,6 +180,11 @@ pub struct Channel {
     area_address: u64,
     memory: Handle,
     control: ControlBlock,
+    /// The device may see the next ring before the completion reaches the CPU.
+    /// Keep both USERD slots alive while their ownership is in transit.
+    next_control: Option<UserdSlot>,
+    /// Its last put was published, but the GPU may still be reading it.
+    retired_control: Option<UserdSlot>,
     group: Handle,
     channel: Handle,
     /// The guest context whose group this channel is in, and its subcontext there. `None` for a
@@ -374,6 +379,8 @@ impl Channel {
             area_address: place.area_address,
             memory,
             control,
+            next_control: None,
+            retired_control: None,
             group,
             channel,
             seat: None,
@@ -584,7 +591,7 @@ impl Channel {
     /// that names it, which the guest's driver puts at the end of the old ring. `handle` is what the
     /// driver was given for the new ring, and the move goes once it has run.
     pub fn register_move<R: Rm>(
-        &self,
+        &mut self,
         device: &mut Device<R>,
         handle: Handle,
         ring_address: u64,
@@ -593,6 +600,21 @@ impl Channel {
         let Some(deferred_api) = self.deferred_api else {
             return Err(RmError::System("this channel runs no deferred controls".into()));
         };
+        if self.next_control.is_some() || self.retired_control.is_some() {
+            return Err(RmError::System("another move is still pending".into()));
+        }
+        // A shared put has two meanings during migration. The old channel must
+        // run to its own end, but only entry zero is ready on the destination.
+        let mut next = None;
+        let (memory, offset) = if matches!(self.control, ControlBlock::InVideo(_)) {
+            let slot = device.take_userd()?;
+            Self::write_put(&slot, crate::queue::FIRST_POSITION_ON_NEW_RING);
+            let location = (slot.memory, slot.offset);
+            next = Some(slot);
+            location
+        } else {
+            (self.control_memory(), self.control_offset())
+        };
         let mut params = vec![0; DEFERRED_PARAMS];
         put32(&mut params, DEFERRED_PARAM_HANDLE, handle);
         put32(&mut params, DEFERRED_PARAM_CONTROL, CONTROL_UPDATE_CHANNEL_INFO);
@@ -600,16 +622,50 @@ impl Channel {
         put32(&mut params, DEFERRED_PARAM_DEVICE, device.device);
         put32(&mut params, MOVE_PARAM_CLIENT, device.client);
         put32(&mut params, MOVE_PARAM_CHANNEL, self.channel);
-        put32(&mut params, MOVE_PARAM_CONTROL_MEMORY, self.control_memory());
+        put32(&mut params, MOVE_PARAM_CONTROL_MEMORY, memory);
         put32(&mut params, MOVE_PARAM_RING_ENTRIES, ring_entries);
         put64(&mut params, MOVE_PARAM_RING, ring_address);
-        put64(&mut params, MOVE_PARAM_CONTROL_OFFSET, self.control_offset());
-        device.control(deferred_api, CONTROL_DEFERRED_API, &mut params)
+        put64(&mut params, MOVE_PARAM_CONTROL_OFFSET, offset);
+        if let Err(error) = device.control(deferred_api, CONTROL_DEFERRED_API, &mut params) {
+            if let Some(slot) = next {
+                device.return_userd(slot);
+            }
+            return Err(error);
+        }
+        self.next_control = next;
+        Ok(())
     }
 
-    /// Positions count on the new ring from now on.
-    pub fn follow_ring(&mut self, ring_entries: u32) {
+    pub(crate) fn has_separate_destination(&self) -> bool {
+        self.next_control.is_some()
+    }
+
+    /// Once the move doorbell has been sent, further puts may go to a
+    /// separate slot without changing how far the GPU runs on the old ring.
+    pub(crate) fn publish_destination(&mut self, ring_entries: u32) {
+        if let Some(next) = self.next_control.take()
+            && let ControlBlock::InVideo(old) =
+                std::mem::replace(&mut self.control, ControlBlock::InVideo(next))
+        {
+            self.retired_control = Some(old);
+            self.ring_entries = ring_entries;
+        }
+    }
+
+    /// Only the move fence proves that the old control block can be reused.
+    pub fn follow_ring<R: Rm>(&mut self, device: &mut Device<R>, ring_entries: u32) {
+        self.publish_destination(ring_entries);
+        if let Some(slot) = self.retired_control.take() {
+            device.return_userd(slot);
+        }
         self.ring_entries = ring_entries;
+    }
+
+    fn write_put(slot: &UserdSlot, value: u32) {
+        // SAFETY: The live slot is page aligned and GP_PUT is within the mapping.
+        unsafe { std::ptr::write_volatile(slot.ptr.add(GP_PUT).cast::<u32>(), value) };
+        // The CPU must finish its BAR1 writes before registration or a doorbell.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Tells the GPU the ring is filled up to `position`. This is what starts commands.
@@ -619,12 +675,7 @@ impl Channel {
         let value = position % self.ring_entries;
         match &self.control {
             ControlBlock::InArea => self.area.store(CONTROL_BLOCK + GP_PUT, value),
-            ControlBlock::InVideo(slot) => {
-                // SAFETY: `slot.ptr` points into a mapped USERD slab that outlives `self`.
-                unsafe { std::ptr::write_volatile(slot.ptr.add(GP_PUT).cast::<u32>(), value) };
-                // Flush BAR1 write-combining buffer before ringing the doorbell.
-                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            }
+            ControlBlock::InVideo(slot) => Self::write_put(slot, value),
         }
         device.rm.ring_doorbell(self.token);
     }
@@ -648,6 +699,12 @@ impl Channel {
                     .collect();
                 freed.into_iter().collect::<Result<(), RmError>>()?;
             }
+        }
+        if let Some(slot) = self.retired_control {
+            device.return_userd(slot);
+        }
+        if let Some(slot) = self.next_control {
+            device.return_userd(slot);
         }
         if let ControlBlock::InVideo(slot) = self.control {
             device.return_userd(slot);

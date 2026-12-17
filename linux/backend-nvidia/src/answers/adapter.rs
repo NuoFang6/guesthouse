@@ -203,6 +203,22 @@ mod tests {
     }
 
     #[test]
+    fn scheduling_is_consistent_for_both_wddm_queries() {
+        // Some clients, including Streamline, use the older layout even on WDDM 3.
+        let answers = answers();
+        for (kind, expected) in [(70, 0b11_u32), (75, 0b110)] {
+            let mut out = Vec::new();
+            assert_eq!(answers.answer(&query(kind, 4, &[]), &mut out), Some(Status::SUCCESS));
+            assert_eq!(out, expected.to_le_bytes());
+            for invalid in [0, 3, 5, 8] {
+                out.clear();
+                assert_eq!(answers.answer(&query(kind, invalid, &[]), &mut out), None);
+                assert!(out.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn the_record_fills_the_size_asked_and_sets_the_discovery_word() {
         let mut out = Vec::new();
         let field = GUEST_617.record.gpu_discovery;
