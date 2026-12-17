@@ -146,6 +146,13 @@ pub fn agreed_as_is(context: &Context, machine: &Machine) -> Vec<Runnable> {
     found
 }
 
+/// Whether the machine's daemon serves a mirror for a plugin: a Windows machine that runs a plugin
+/// granted `watch-screen`. It counts from the machine's next start.
+pub fn wants_mirror(context: &Context, machine: &Machine) -> bool {
+    machine.kind == Kind::Windows
+        && runnable(context, machine).iter().any(|run| run.granted.contains(&Capability::WatchScreen))
+}
+
 /// What turning a plugin on did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Enabling {

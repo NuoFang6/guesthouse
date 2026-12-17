@@ -7,4 +7,4 @@ answer {"error":"The plugin wasn't granted move-vcpus.","id":4,"ok":false,"t":"a
 event {"kind":"start-finished","t":"event"}
 event {"kind":"stopped","reason":"Windows shut down.","t":"event"}
 settings {"settings":{"pads":"auto","poll_hz":250,"rumble":true},"t":"settings"}
-revoked {"capability":"guest-port","t":"revoked"}
+revoked {"capability":"watch-screen","t":"revoked"}

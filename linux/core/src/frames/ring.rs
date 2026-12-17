@@ -1,9 +1,15 @@
 //! The frame ring's state: the ring in use, the ones on their way out, and how far behind the
 //! screen it is.
 //!
-//! A ring exists only while a viewer is here, so a guest with nobody watching pays nothing, and each
-//! viewer gets buffers of its own. The ring is made and closed from the main loop, never during a
-//! copy to the screen. So a frame that finds no ring is skipped, and remembered as being behind.
+//! A ring exists only while a viewer or a mirror is here, so a guest with nobody watching pays
+//! nothing, and each viewer gets buffers of its own. The ring is made and closed from the main loop,
+//! never during a copy to the screen. So a frame that finds no ring is skipped, and remembered as
+//! being behind.
+//!
+//! A mirror shares the viewer's ring and frames, and holds one slot at most. It takes that slot only
+//! from a ring with one to spare, so the viewer and the guest have as many as they had without it.
+//! Its buffers are the viewer's, or, when the viewer has slots of its own on the display driver's
+//! ring that the mirror can't take, the guest's own slots, which those are copied from.
 
 use super::Cursor;
 use super::IndirectRing;
@@ -18,6 +24,8 @@ use std::time::{Duration, Instant};
 
 /// A viewer can hold three, one more is the newest, and the next frame needs one to go in.
 pub(crate) const RING_SLOTS: u32 = 5;
+/// What a mirror may hold, on top of [`RING_SLOTS`].
+pub(crate) const MIRROR_SLOTS: u32 = 1;
 /// How long the screen must have been still before the ring catches up by itself. A guest that's
 /// drawing brings the next frame sooner than this, and that's the cheaper way to catch up.
 const STILL_FOR: Duration = Duration::from_millis(20);
@@ -60,10 +68,13 @@ impl RingSyncState {
 }
 
 /// An asynchronous GPU ring copy currently running on the card's copy engine; its acquire point
-/// is signaled as soon as `poll_staging_copy` reports completion.
+/// is signaled as soon as `poll_staging_copy` reports completion. Its frame can leave for the
+/// viewer before that, as the viewer's sync point waits for it, but not for a mirror.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AsyncCopyInFlight {
     pub generation: u32,
+    /// The slot it writes.
+    pub slot: u32,
     pub acquire_point: u64,
 }
 
@@ -81,8 +92,50 @@ pub(crate) struct LiveRing {
     pub slots: Slots,
     /// The buffers, until the sink has taken them.
     pub unsent: Option<Vec<OwnedFd>>,
+    /// The mirror's own descriptors for the same buffers, until it has taken them.
+    pub mirror_unsent: Option<Vec<OwnedFd>>,
+    /// The mirror has this ring's buffers, so its frames can follow.
+    pub mirror_shared: bool,
+    /// The mirror's buffers are the guest's own slots, in rows, as it can't take the viewer's own
+    /// slots in `memory`. A frame is whole in the guest's slot once it has landed.
+    pub mirror_apart: bool,
     /// Explicit sync timelines for this ring generation, when negotiated with the viewer.
     pub sync: Option<RingSyncState>,
+}
+
+impl LiveRing {
+    /// Hands out new buffers: these to the viewer, and descriptors of their own to a mirror.
+    pub fn share(&mut self, buffers: Vec<OwnedFd>, mirror: bool) {
+        self.mirror_shared = false;
+        self.mirror_unsent = None;
+        self.mirror_apart = false;
+        if mirror {
+            match buffers.iter().map(OwnedFd::try_clone).collect() {
+                Ok(copies) => self.mirror_unsent = Some(copies),
+                Err(error) => log::warn!("the mirror gets no frames from this ring: {error}"),
+            }
+        }
+        self.unsent = Some(buffers);
+    }
+
+    /// Hands out new buffers to the viewer, and the guest's own slots to the mirror, which can't
+    /// take the viewer's. Without those the mirror gets no frames from this ring.
+    pub fn share_apart(&mut self, buffers: Vec<OwnedFd>, guest_slots: Option<Vec<OwnedFd>>) {
+        self.mirror_shared = false;
+        self.mirror_unsent = guest_slots;
+        self.mirror_apart = true;
+        self.unsent = Some(buffers);
+    }
+
+    /// The tiles the mirror's frames are laid out in: the viewer's, unless it has the guest's slots.
+    pub fn mirror_tiling(&self) -> Option<RingTiling> {
+        if self.mirror_apart { None } else { self.tiling }
+    }
+
+    /// Whether the slots are in memory here, which a viewer reads as soon as a frame comes.
+    pub fn in_memory(&self) -> bool {
+        self.memory.iter().any(|slot| slot.host_address.is_some())
+    }
 }
 
 /// A slot a copy is writing.
@@ -111,6 +164,8 @@ pub struct FrameCounts {
     pub skipped: u64,
     /// Frames replaced by a newer one before they could leave.
     pub replaced: u64,
+    /// Frames that left for the mirror.
+    pub mirrored: u64,
 }
 
 /// What a viewer said it can do.
@@ -146,6 +201,11 @@ pub(crate) struct ScreenFrames {
     pub viewer_wants_cursor: bool,
     /// The viewer supports `wp_linux_drm_syncobj_v1` explicit sync timelines.
     pub viewer_wants_sync: bool,
+    /// A mirror has said hello: a second viewer, which only watches.
+    pub mirror: bool,
+    pub mirror_facts: ViewerFacts,
+    /// The mirror draws the cursor itself whenever the viewer has it left out of the frames.
+    pub mirror_wants_cursor: bool,
     /// Async GPU copy currently running into a ring slot (signaled on completion).
     pub async_copy: Option<AsyncCopyInFlight>,
     pub ring: Option<LiveRing>,
@@ -166,9 +226,48 @@ pub(crate) struct ScreenFrames {
 }
 
 impl ScreenFrames {
+    /// Whether a viewer or a mirror is here, which is what a ring is made for.
+    pub fn watched(&self) -> bool {
+        self.viewer || self.mirror
+    }
+
+    /// Only the primary viewer chooses placement while connected. A mirror can choose
+    /// host memory for a ring of its own when there is no viewer.
+    pub fn wants_memory(&self) -> bool {
+        self.watched() && self.shown_on().wants_memory
+    }
+
+    /// What the guest is told of the screen it's shown on: the viewer's, or the mirror's when it's alone.
+    pub fn shown_on(&self) -> ViewerFacts {
+        if !self.viewer && self.mirror { self.mirror_facts } else { self.viewer_facts }
+    }
+
+    /// The slots of a ring made here, one more while a mirror may hold one.
+    pub fn ring_slots(&self) -> u32 {
+        if self.mirror { RING_SLOTS + MIRROR_SLOTS } else { RING_SLOTS }
+    }
+
+    /// Whether the mirror may hold a slot of this ring: the slots the viewer and the guest need are
+    /// left whatever it holds, or there's no viewer.
+    pub fn mirror_may_hold(&self, ring: &LiveRing) -> bool {
+        !self.viewer || ring.slots.count() >= RING_SLOTS + MIRROR_SLOTS
+    }
+
+    /// Whether the mirror can show a look.
+    pub fn mirror_can_show(&self, look: Look) -> bool {
+        look == Look::SDR || self.mirror_facts.shows_hdr
+    }
+
+    /// Whether the viewer gets explicit sync for this ring: it asked, and the slots are on the card,
+    /// whatever a mirror wants. A slot in memory is read as soon as its frame comes, and with sync a
+    /// frame can leave before its copy has ended.
+    pub fn sync_wanted(&self, ring: &LiveRing) -> bool {
+        self.viewer_wants_sync && !self.viewer_facts.wants_memory && !ring.in_memory()
+    }
+
     /// Whether the main loop has anything to do here.
     pub fn has_work(&self) -> bool {
-        self.viewer
+        self.watched()
             || !self.retired.is_empty()
             || self.registering.is_some()
             || self.indirect.is_some()
@@ -217,7 +316,7 @@ impl ScreenFrames {
 
     /// The picture a ring should be made for now, if it should.
     pub fn wanted_ring(&self) -> Option<Picture> {
-        if !self.viewer || self.ring.is_some() || self.indirect.is_some() {
+        if !self.watched() || self.ring.is_some() || self.indirect.is_some() {
             return None;
         }
         let picture = Picture::of(&self.screen?.surface)?;
@@ -226,7 +325,7 @@ impl ScreenFrames {
 
     fn can_catch_up(&self) -> bool {
         let free = |ring: &LiveRing| ring.slots.has_free();
-        self.viewer && self.behind && self.indirect.is_none() && self.ring.as_ref().is_some_and(free)
+        self.watched() && self.behind && self.indirect.is_none() && self.ring.as_ref().is_some_and(free)
     }
 
     /// Whether the ring should fetch the picture for itself, as no frame is coming to bring it.
@@ -286,6 +385,9 @@ mod tests {
             tiling: None,
             slots: Slots::new(RING_SLOTS),
             unsent: None,
+            mirror_unsent: None,
+            mirror_shared: false,
+            mirror_apart: false,
             sync: None,
         }
     }
@@ -339,6 +441,33 @@ mod tests {
         assert!(!frames.should_catch_up(start));
         assert!(frames.wants_a_look());
         assert!(frames.should_catch_up(start + STILL_FOR));
+    }
+
+    fn slot_memory(host_address: Option<u64>) -> SlotMemory {
+        SlotMemory { memory: MemoryId(1), size: 0x10000, address: 0x1_0000_0000, host_address }
+    }
+
+    #[test]
+    fn the_viewers_explicit_sync_stays_beside_a_mirror_while_its_slots_are_on_the_card() {
+        let mut frames = ScreenFrames { viewer: true, viewer_wants_sync: true, ..ScreenFrames::default() };
+        let mut card = ring(1, 640);
+        card.memory.push(slot_memory(None));
+        assert!(frames.sync_wanted(&ring(1, 640)), "the guest's own slots");
+        assert!(frames.sync_wanted(&card), "slots of the viewer's own on the card");
+        frames.mirror = true;
+        assert!(frames.sync_wanted(&card), "a mirror changes nothing");
+        frames.viewer_wants_sync = false;
+        assert!(!frames.sync_wanted(&card), "it didn't ask");
+    }
+
+    #[test]
+    fn slots_in_memory_get_no_explicit_sync_whoever_wanted_them() {
+        let mut memory = ring(1, 640);
+        memory.memory.push(slot_memory(Some(0x7000_0000)));
+        let mut frames = ScreenFrames { viewer: true, viewer_wants_sync: true, ..ScreenFrames::default() };
+        assert!(!frames.sync_wanted(&memory), "a mirror wanted them, or one that has gone did");
+        frames.viewer_facts.wants_memory = true;
+        assert!(!frames.sync_wanted(&ring(1, 640)), "the viewer wants them, and will have them");
     }
 
     #[test]

@@ -98,7 +98,7 @@ fn a_yes_is_only_for_the_folder_whose_sentences_were_read() {
     let Err(Problem::Failed(asked)) = said(&context, "plugins enable win watcher").1 else { panic!() };
     let seen = named_sha256(&asked.0).to_owned();
     let copy = context.paths.your_plugins().join("watcher/plugin.toml");
-    let more = WATCHER.replace("[\"events\"]", "[\"events\", \"show-screen\"]");
+    let more = WATCHER.replace("[\"events\"]", "[\"events\", \"watch-screen\"]");
     std::fs::write(&copy, more).unwrap();
     let (_, result) = said(&context, &format!("plugins enable win watcher --yes --sha256 {seen}"));
     let Err(Problem::Failed(again)) = result else { panic!("it took a yes to what it was before") };
@@ -109,7 +109,7 @@ fn a_yes_is_only_for_the_folder_whose_sentences_were_read() {
     assert_ne!(now, seen);
     said(&context, &format!("plugins enable win watcher --yes --sha256 {now}")).1.unwrap();
     let record = MachinePlugins::read(&machine.folder(&context));
-    assert_eq!(record.plugins["watcher"].granted, ["events", "show-screen"]);
+    assert_eq!(record.plugins["watcher"].granted, ["events", "watch-screen"]);
 }
 
 #[test]

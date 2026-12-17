@@ -6,6 +6,7 @@
   "run": "external",
   "capabilities": [
     "events",
+    "watch-screen",
     "show-screen"
   ]
 }

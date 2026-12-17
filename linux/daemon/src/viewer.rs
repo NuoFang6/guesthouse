@@ -1,9 +1,12 @@
-//! The daemon's end of the frame socket.
+//! The daemon's end of the frame socket, and of the mirror's.
 //!
 //! Everything here runs from the main loop and the socket never blocks, so a viewer that stops
 //! reading, or goes, can't hold up the guest. A viewer is only ever a peer that might go away: any
 //! trouble with one drops it and nothing else. The session keeps the books on slots, and this file
 //! only moves messages.
+//!
+//! A mirror speaks the same messages on a socket of its own, and only watches: what it says goes
+//! to the session's mirror, never to the viewer's books, and it has no say in what the guest does.
 
 use crate::server::OWNER_ONLY;
 use guesthouse_backend::{Backend, GuestMemory};
@@ -12,7 +15,7 @@ use guesthouse_core::{
 };
 use guesthouse_frame_socket::{
     Colour, CursorMove, CursorShape, Descriptor, Format, Frame, FrameListener, FrameSocket, FrameSync, Hello,
-    Light, Mastering, Message, Packet, Ring, RingSync, SOCKET_NAME, sealed_bytes,
+    Light, MIRROR_SOCKET_NAME, Mastering, Message, Packet, Ring, RingSync, SOCKET_NAME, sealed_bytes,
 };
 use guesthouse_messages::indirect::{CursorMove as ReadyMove, Look};
 use std::fs::{self, Permissions};
@@ -39,10 +42,36 @@ struct Viewer {
     blocked: bool,
 }
 
+/// Whom a port serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// The viewer, on `frames.sock`: the machine's screen, or whatever else connects there.
+    Viewer,
+    /// A mirror, on `mirror.sock`: a second viewer that shares the viewer's frames.
+    Mirror,
+}
+
+impl Role {
+    fn socket_name(self) -> &'static str {
+        match self {
+            Self::Viewer => SOCKET_NAME,
+            Self::Mirror => MIRROR_SOCKET_NAME,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Mirror => "mirror",
+        }
+    }
+}
+
 /// The listening socket, and the viewer if there is one. A new viewer takes the place of an old one.
 pub struct ViewerPort {
     listener: FrameListener,
     viewer: Option<Viewer>,
+    role: Role,
 }
 
 fn can_show(hello: &Hello) -> bool {
@@ -58,12 +87,12 @@ fn takes_tiles(hello: &Hello, modifier: u64, shows_hdr: bool) -> bool {
 
 impl ViewerPort {
     /// Listens in `run_folder`, replacing a socket a previous daemon left behind.
-    pub fn bind(run_folder: &Path) -> io::Result<Self> {
-        let path = run_folder.join(SOCKET_NAME);
+    pub fn bind(run_folder: &Path, role: Role) -> io::Result<Self> {
+        let path = run_folder.join(role.socket_name());
         let listener = FrameListener::bind(&path)?;
         fs::set_permissions(path, Permissions::from_mode(OWNER_ONLY))?;
         listener.set_nonblocking(true)?;
-        Ok(Self { listener, viewer: None })
+        Ok(Self { listener, viewer: None, role })
     }
 
     /// What to wait on, as (the listener, the viewer's descriptor and whether it matters if it can be
@@ -83,17 +112,20 @@ impl ViewerPort {
         match socket {
             Ok(socket) => {
                 self.drop_viewer(session);
-                log::info!("a viewer connected");
+                log::info!("a {} connected", self.role.word());
                 self.viewer = Some(Viewer { socket, greeted: false, blocked: false });
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-            Err(error) => log::warn!("accepting a viewer: {error}"),
+            Err(error) => log::warn!("accepting a {}: {error}", self.role.word()),
         }
     }
 
     fn drop_viewer<B: Backend, M: GuestMemory>(&mut self, session: &mut Session<B, M>) {
         if self.viewer.take().is_some_and(|viewer| viewer.greeted) {
-            session.viewer_left();
+            match self.role {
+                Role::Viewer => session.viewer_left(),
+                Role::Mirror => session.mirror_left(),
+            }
         }
     }
 
@@ -104,13 +136,17 @@ impl ViewerPort {
             match viewer.socket.receive() {
                 Ok(None) => return,
                 Ok(Some(packet)) => {
-                    if !Self::handle(viewer, packet, session) {
+                    let stays = match self.role {
+                        Role::Viewer => Self::handle(viewer, packet, session),
+                        Role::Mirror => Self::handle_mirror(viewer, packet, session),
+                    };
+                    if !stays {
                         self.drop_viewer(session);
                     }
                 }
                 Err(error) => {
                     if error.kind() != ErrorKind::UnexpectedEof {
-                        log::warn!("dropping the viewer: {error}");
+                        log::warn!("dropping the {}: {error}", self.role.word());
                     }
                     self.drop_viewer(session);
                 }
@@ -172,6 +208,67 @@ impl ViewerPort {
         }
     }
 
+    /// The same for a mirror, which says less: nothing for the guest. The tiles it takes decide
+    /// whether it can share the viewer's slots when those are laid out in them.
+    fn handle_mirror<B: Backend, M: GuestMemory>(
+        mirror: &mut Viewer,
+        packet: Packet,
+        session: &mut Session<B, M>,
+    ) -> bool {
+        match packet.message {
+            Message::Hello(hello) if !mirror.greeted && can_show(&hello) => {
+                log::info!(
+                    "the mirror offers {} formats{}",
+                    hello.formats.len(),
+                    if hello.wants_memory { ", and wants its frames in memory" } else { "" }
+                );
+                let shows_hdr = hello.formats.contains(&HDR_FORMAT);
+                let takes_ring_tiling = session
+                    .ring_tiling()
+                    .is_some_and(|tiling| takes_tiles(&hello, tiling.modifier, shows_hdr));
+                if takes_ring_tiling {
+                    log::info!("the mirror takes the card's tiles too");
+                }
+                mirror.greeted = session.mirror_arrived(ViewerFacts {
+                    shows_hdr,
+                    refresh_millihertz: hello.refresh_millihertz,
+                    peak_nits: hello.peak_nits,
+                    wants_memory: hello.wants_memory,
+                    takes_ring_tiling,
+                });
+                mirror.greeted
+            }
+            Message::Hello(_) if !mirror.greeted => {
+                log::warn!("the mirror can't show XRGB8888, which every viewer must");
+                false
+            }
+            Message::CursorWanted if mirror.greeted => {
+                session.mirror_wants_cursor();
+                true
+            }
+            // A mirror's frames are whole when they come, so there's no sync to give it.
+            Message::SyncWanted if mirror.greeted => true,
+            Message::Release(release) if mirror.greeted => {
+                session.mirror_released(release.generation, release.slot);
+                true
+            }
+            other => {
+                log::warn!("dropping a mirror that sent {other:?} out of turn");
+                false
+            }
+        }
+    }
+
+    /// Only a greeted mirror can have been displaced. Leave a new connection
+    /// waiting for its hello alone.
+    pub fn offer_mirror<B: Backend, M: GuestMemory>(&mut self, session: &mut Session<B, M>) {
+        if session.mirror_active() {
+            session.offer_mirror(self);
+        } else if self.viewer.as_ref().is_some_and(|peer| peer.greeted) {
+            self.viewer = None;
+        }
+    }
+
     /// Sends one message. The session hears of a viewer that has gone from what this returns.
     fn send(&mut self, message: &Message, fds: &[BorrowedFd<'_>]) -> Delivery {
         let Some(viewer) = self.viewer.as_mut() else { return Delivery::Gone };
@@ -183,7 +280,7 @@ impl ViewerPort {
                 Delivery::NotNow
             }
             Err(error) => {
-                log::info!("the viewer has gone: {error}");
+                log::info!("the {} has gone: {error}", self.role.word());
                 self.viewer = None;
                 Delivery::Gone
             }

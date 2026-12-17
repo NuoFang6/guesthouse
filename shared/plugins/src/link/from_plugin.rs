@@ -27,6 +27,9 @@ pub enum Request {
     Subscribe {
         kinds: Vec<String>,
     },
+    /// A connection to the machine's read-only screen feed, which comes with the answer. One plugin holds it at
+    /// a time, and a second is refused with the name of the first.
+    WatchScreen,
     /// One of the manifest's guest ports: a serial port comes with the answer, and a TCP port's answer
     /// says which port on this PC's loopback reaches it.
     GuestPort {
@@ -56,6 +59,7 @@ impl Request {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Subscribe { .. } => "subscribe",
+            Self::WatchScreen => "watch-screen",
             Self::GuestPort { .. } => "guest-port",
             Self::MoveVcpus { .. } => "move-vcpus",
             Self::UsbList => "usb-list",
@@ -69,6 +73,7 @@ impl Request {
     pub fn capability(&self) -> Capability {
         match self {
             Self::Subscribe { .. } => Capability::Events,
+            Self::WatchScreen => Capability::WatchScreen,
             Self::GuestPort { .. } => Capability::GuestPort,
             Self::MoveVcpus { .. } => Capability::MoveVcpus,
             Self::UsbList | Self::UsbAttach { .. } | Self::UsbDetach { .. } => Capability::UsbDevices,
@@ -80,7 +85,7 @@ impl Request {
         let t = self.kind();
         let value = match self {
             Self::Subscribe { kinds } => json!({"t": t, "id": id, "kinds": kinds}),
-            Self::UsbList => json!({"t": t, "id": id}),
+            Self::WatchScreen | Self::UsbList => json!({"t": t, "id": id}),
             Self::GuestPort { name } => json!({"t": t, "id": id, "name": name}),
             Self::MoveVcpus { to } => json!({"t": t, "id": id, "to": to}),
             Self::UsbAttach { device } | Self::UsbDetach { device } => {
@@ -199,6 +204,7 @@ pub fn parse_plugin_packet(packet: &[u8]) -> Result<PluginMessage, LinkProblem> 
             let kinds = kinds.into_iter().map(|kind| word(k, "kinds", kind)).collect::<Result<_, _>>()?;
             Request::Subscribe { kinds }
         }
+        "watch-screen" => Request::WatchScreen,
         "guest-port" => Request::GuestPort { name: word(k, "name", read::<RawName>(k, value)?.name)? },
         "move-vcpus" => Request::MoveVcpus { to: cpus(k, read::<RawTo>(k, value)?.to)? },
         "usb-list" => Request::UsbList,

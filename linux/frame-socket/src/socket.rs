@@ -15,6 +15,9 @@ use std::path::Path;
 
 /// What the socket is called in a VM's run folder.
 pub const SOCKET_NAME: &str = "frames.sock";
+/// What a mirror's socket is called there, when the daemon serves one: the same messages, for a
+/// second viewer that shares the frames and only watches.
+pub const MIRROR_SOCKET_NAME: &str = "mirror.sock";
 /// Larger than any message.
 const MOST_PACKET: usize = 2048;
 const LISTEN_BACKLOG: i32 = 1;

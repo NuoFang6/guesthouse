@@ -4,9 +4,7 @@
 //! reading is dropped rather than waited for.
 
 use guesthouse_plugins_core::link::MOST_PACKET_BYTES;
-use rustix::fs::{Mode, chmod};
-#[cfg(test)]
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::fs::{Mode, OFlags, chmod, fcntl_getfl, fcntl_setfl};
 use rustix::io::Errno;
 use rustix::net::{
     self, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
@@ -95,6 +93,21 @@ impl Connection {
         Ok(Self(socket))
     }
 
+    /// A connection to a socket another program serves, as the host makes one to hand a plugin. A
+    /// server with a full queue is `WouldBlock` rather than waited for, as the host serves every plugin
+    /// on one thread. The connection made blocks, as the plugin expects.
+    pub fn connect_without_waiting(path: &Path) -> io::Result<Self> {
+        let socket = new_socket()?;
+        match net::connect(&socket, &SocketAddrUnix::new(path)?) {
+            Ok(()) => {}
+            Err(Errno::AGAIN) => return Err(ErrorKind::WouldBlock.into()),
+            Err(error) => return Err(error.into()),
+        }
+        let connection = Self(socket);
+        connection.set_nonblocking(false)?;
+        Ok(connection)
+    }
+
     /// Sends one packet, with `fds` beside it. A peer whose side is full has stopped reading, and is
     /// `WouldBlock`.
     pub fn send(&self, packet: &[u8], fds: &[BorrowedFd]) -> io::Result<()> {
@@ -151,7 +164,6 @@ impl Connection {
         Ok(self.receive_with_fds(false)?.0)
     }
 
-    #[cfg(test)]
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         let flags = fcntl_getfl(&self.0)?;
         let flags = if nonblocking { flags | OFlags::NONBLOCK } else { flags - OFlags::NONBLOCK };
@@ -199,6 +211,24 @@ mod tests {
         assert!(matches!(served.receive_with_fds(true).unwrap().0, Received::Gone));
         let mode = fs::metadata(&path).unwrap();
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode.permissions()) & 0o777, SOCKET_MODE);
+    }
+
+    #[test]
+    fn the_host_does_not_wait_for_a_server_whose_queue_is_full() {
+        let scratch = Scratch::new();
+        let path = scratch.path("mirror.sock");
+        let _server = Listener::bind(&path).unwrap();
+        let first = Connection::connect_without_waiting(&path).unwrap();
+        assert!(!fcntl_getfl(&first.0).unwrap().contains(OFlags::NONBLOCK), "the plugin gets it blocking");
+        let mut kept = vec![first];
+        let full = (0..64).find_map(|_| match Connection::connect_without_waiting(&path) {
+            Ok(connection) => {
+                kept.push(connection);
+                None
+            }
+            Err(error) => Some(error),
+        });
+        assert_eq!(full.expect("the queue fills").kind(), ErrorKind::WouldBlock);
     }
 
     #[test]

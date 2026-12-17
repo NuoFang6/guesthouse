@@ -42,6 +42,9 @@ const ENDED: &str = "Guesthouse ended the plugins.";
 pub(super) struct Link {
     pub connection: Connection,
     pub subscribed: BTreeSet<EventKind>,
+    /// It was handed the machine's mirror, which one plugin holds at a time, for as long as its link
+    /// lasts.
+    pub watches_screen: bool,
 }
 
 /// One plugin, as the host serves it.

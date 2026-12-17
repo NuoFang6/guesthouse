@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 pub enum Capability {
     /// The machine's lifecycle, as it happens.
     Events,
+    /// The guest's screen, as a mirror of the machine's frames.
+    WatchScreen,
     /// The serial and TCP ports the manifest declares, between the plugin and its program in the guest.
     GuestPort,
     /// The manifest's Windows payload, installed, kept current and removed by Guesthouse.
@@ -23,8 +25,9 @@ pub enum Capability {
 }
 
 impl Capability {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Events,
+        Self::WatchScreen,
         Self::GuestPort,
         Self::GuestInstall,
         Self::MoveVcpus,
@@ -36,6 +39,7 @@ impl Capability {
     pub fn word(self) -> &'static str {
         match self {
             Self::Events => "events",
+            Self::WatchScreen => "watch-screen",
             Self::GuestPort => "guest-port",
             Self::GuestInstall => "guest-install",
             Self::MoveVcpus => "move-vcpus",
@@ -53,6 +57,7 @@ impl Capability {
     pub fn what_it_may_do(self) -> &'static str {
         match self {
             Self::Events => "sees when the machine starts, restarts and stops",
+            Self::WatchScreen => "sees the guest's screen",
             Self::GuestPort => "can talk to its own program in the guest",
             Self::GuestInstall => "installs its own program in Windows",
             Self::MoveVcpus => "moves the machine's virtual CPUs between this PC's cores",

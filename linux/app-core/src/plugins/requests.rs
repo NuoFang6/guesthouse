@@ -1,4 +1,4 @@
-//! What the host does for a plugin that asks: the machine's vCPUs moved, the USB devices
+//! What the host does for a plugin that asks: the machine's mirror, its vCPUs moved, the USB devices
 //! of the plugin's list given to it or taken back, and its screen opened. The host checks each operation after
 //! `serve.rs` checks the grant for this plugin and machine.
 //!
@@ -8,6 +8,10 @@
 //! requests and its guest-port ones in a minute, which `serve.rs` counts, so a program that asks in a
 //! loop can't keep QEMU's monitor or the desktop busy.
 //!
+//! - `watch-screen` connects to the machine's `mirror.sock` and hands the plugin that connection. The
+//!   daemon serves it for a machine that runs a plugin granted it
+//!   ([`super::super::machine::wants_mirror`]). The mirror has one client, and a new one takes the place
+//!   of the old, so one plugin holds it at a time, for as long as its link lasts.
 //! - `move-vcpus` changes the placement of the running machine's threads.
 //! - `usb-list`, `usb-attach` and `usb-detach` apply only to devices the manifest lists.
 //!   One this PC is using goes only when the
@@ -15,13 +19,17 @@
 //! - `show-screen` starts the machine's screen, or brings the open one forward, as the app does, and
 //!   has it fill a monitor when asked.
 
+use super::super::link::Connection;
 use super::Host;
 use super::serve::shown;
+use crate::machine::Kind;
 use crate::screen::{Showing, start_showing};
 use crate::usb::{UsbDevice, attach_usb, attached_usb, detach_usb, usb_devices};
 use crate::vcpu_move::{Target, move_vcpus};
+use guesthouse_frame_socket::MIRROR_SOCKET_NAME;
 use guesthouse_plugins_core::UsbMatch;
 use guesthouse_plugins_core::link::{Answer, Request, UsbDevice as ListedDevice};
+use std::os::fd::AsFd;
 use std::time::Duration;
 
 /// The most requests a plugin makes that the host acts on, in any [`ASKS_WINDOW`].
@@ -32,6 +40,7 @@ impl Host<'_> {
     /// Does what the plugin asked, which the user granted it, and answers.
     pub(super) fn act(&mut self, id: &str, asked: u64, request: &Request) {
         let done = match request {
+            Request::WatchScreen => return self.watch_screen(id, asked),
             Request::MoveVcpus { to } => self.move_vcpus(to).map(|()| Answer::done(asked)),
             Request::UsbList => {
                 self.usb_list(id).map(|devices| Answer { devices: Some(devices), ..Answer::done(asked) })
@@ -64,6 +73,40 @@ impl Host<'_> {
         }
         served.asked.push_back(now);
         Ok(())
+    }
+
+    fn watch_screen(&mut self, id: &str, asked: u64) {
+        let holder = self.plugins.iter().find(|(other, served)| {
+            other.as_str() != id && served.link.as_ref().is_some_and(|link| link.watches_screen)
+        });
+        if let Some((_, served)) = holder {
+            let said = format!(
+                "{} watches the screen, and one plugin watches it at a time.",
+                served.run.entry.manifest.name
+            );
+            return self.send(id, &Answer::refused(asked, said).packet());
+        }
+        let socket = self.context.run_folder(None).join(MIRROR_SOCKET_NAME);
+        let mirror = match Connection::connect_without_waiting(&socket) {
+            Ok(mirror) => mirror,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let said = "The machine's mirror didn't take the connection, so ask again in a moment.";
+                return self.send(id, &Answer::refused(asked, said).packet());
+            }
+            Err(_) if self.machine.kind != Kind::Windows => {
+                let said = "Only a Windows machine with GPU-PV has a screen to watch.";
+                return self.send(id, &Answer::refused(asked, said).packet());
+            }
+            Err(_) => {
+                let said = "The machine serves its mirror from its next start.";
+                return self.send(id, &Answer::refused(asked, said).packet());
+            }
+        };
+        let answer = Answer { resources: 1, ..Answer::done(asked) };
+        self.send_with(id, &answer.packet(), &[mirror.as_fd()]);
+        let Some(link) = self.plugins.get_mut(id).and_then(|served| served.link.as_mut()) else { return };
+        link.watches_screen = true;
+        self.log(id, "it was handed the machine's mirror");
     }
 
     fn move_vcpus(&self, to: &str) -> Result<(), String> {

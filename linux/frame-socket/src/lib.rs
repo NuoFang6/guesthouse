@@ -11,6 +11,9 @@
 //! Each message is one SEQPACKET packet, so nothing here has to find where a message ends. Nothing
 //! knows where pictures come from: a buffer is a size and a descriptor, and colour is in CICP's terms.
 //! A peer of another protocol version is refused, and the viewer can't be left guessing.
+//!
+//! A daemon may serve a mirror too, on [`MIRROR_SOCKET_NAME`] beside [`SOCKET_NAME`]: a second viewer,
+//! with the same messages, that shares the first one's frames and holds one slot at most.
 
 // Linux only: SEQPACKET sockets and file descriptors. Other systems get an empty crate.
 #![cfg(target_os = "linux")]
@@ -27,4 +30,4 @@ pub use message::{
     MOST_FORMATS, MOST_SLOTS, Mastering, Message, Release, Ring, RingSync, VERSION,
 };
 pub use shared::{sealed_bytes, sized_buffer};
-pub use socket::{FrameListener, FrameSocket, Packet, SOCKET_NAME};
+pub use socket::{FrameListener, FrameSocket, MIRROR_SOCKET_NAME, Packet, SOCKET_NAME};

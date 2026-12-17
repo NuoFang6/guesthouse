@@ -5,6 +5,8 @@ use crate::{CopyOrder, Delivery, Frame, FrameRing, FrameSink, ViewerFacts};
 use guesthouse_backend::FileRange;
 use std::os::fd::BorrowedFd;
 
+mod mirror;
+
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 480;
 const SURFACE_BYTES: u64 = 2 << 20;

@@ -11,6 +11,7 @@
     "guest-port",
     "usb-devices",
     "guest-install",
+    "watch-screen",
     "move-vcpus",
     "show-screen"
   ],

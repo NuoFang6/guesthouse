@@ -15,6 +15,7 @@ fn line(name: &str, packet: &[u8]) -> String {
 fn requests() -> Vec<Request> {
     vec![
         Request::Subscribe { kinds: vec!["start-finished".into(), "stopped".into()] },
+        Request::WatchScreen,
         Request::GuestPort { name: "control".into() },
         Request::MoveVcpus { to: "vcache".into() },
         Request::MoveVcpus { to: "0-7,16-23".into() },
@@ -65,7 +66,7 @@ fn guesthouse_messages() -> Vec<(&'static str, Vec<u8>, GuesthouseMessage)> {
     all.push(("event", started.packet(), GuesthouseMessage::Event(started)));
     all.push(("event", stopped.packet(), GuesthouseMessage::Event(stopped)));
     all.push(("settings", settings_packet(&settings()), GuesthouseMessage::Settings(settings())));
-    all.push(("revoked", revoked_packet("guest-port"), GuesthouseMessage::Revoked("guest-port".into())));
+    all.push(("revoked", revoked_packet("watch-screen"), GuesthouseMessage::Revoked("watch-screen".into())));
     all
 }
 
@@ -102,6 +103,7 @@ fn each_request_needs_its_capability() {
         needs,
         [
             "events",
+            "watch-screen",
             "guest-port",
             "move-vcpus",
             "move-vcpus",
@@ -155,8 +157,8 @@ fn a_type_this_build_does_not_know_is_passed_on() {
     assert_eq!(parse_guesthouse_packet(b"{\"t\":\"later\"}"), Ok(GuesthouseMessage::Other("later".into())));
     // A field this build doesn't name is let be, so a later plugin can add some.
     assert_eq!(
-        parse_plugin_packet(b"{\"t\":\"usb-list\",\"id\":2,\"extra\":true}"),
-        Ok(PluginMessage::Request { id: 2, request: Request::UsbList })
+        parse_plugin_packet(b"{\"t\":\"watch-screen\",\"id\":2,\"hdr\":true}"),
+        Ok(PluginMessage::Request { id: 2, request: Request::WatchScreen })
     );
 }
 

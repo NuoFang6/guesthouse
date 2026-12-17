@@ -1,11 +1,12 @@
 hello {"plugin":"pad-bridge","t":"hello","v":1}
 status {"level":"warn","t":"status","text":"No pad is plugged in."}
 subscribe {"id":1,"kinds":["start-finished","stopped"],"t":"subscribe"}
-guest-port {"id":2,"name":"control","t":"guest-port"}
-move-vcpus {"id":3,"t":"move-vcpus","to":"vcache"}
-move-vcpus {"id":4,"t":"move-vcpus","to":"0-7,16-23"}
-usb-list {"id":5,"t":"usb-list"}
-usb-attach {"device":"usb-2-9","id":6,"t":"usb-attach"}
-usb-detach {"device":"usb-2-9","id":7,"t":"usb-detach"}
-show-screen {"fullscreen":true,"id":8,"output":"DP-1","t":"show-screen"}
-show-screen {"fullscreen":false,"id":9,"t":"show-screen"}
+watch-screen {"id":2,"t":"watch-screen"}
+guest-port {"id":3,"name":"control","t":"guest-port"}
+move-vcpus {"id":4,"t":"move-vcpus","to":"vcache"}
+move-vcpus {"id":5,"t":"move-vcpus","to":"0-7,16-23"}
+usb-list {"id":6,"t":"usb-list"}
+usb-attach {"device":"usb-2-9","id":7,"t":"usb-attach"}
+usb-detach {"device":"usb-2-9","id":8,"t":"usb-detach"}
+show-screen {"fullscreen":true,"id":9,"output":"DP-1","t":"show-screen"}
+show-screen {"fullscreen":false,"id":10,"t":"show-screen"}

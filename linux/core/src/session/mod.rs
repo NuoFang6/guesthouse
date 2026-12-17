@@ -12,6 +12,7 @@ mod handle_use;
 mod indirect;
 mod limits;
 mod mapping;
+mod mirror;
 mod pause;
 mod reserving;
 #[cfg(test)]

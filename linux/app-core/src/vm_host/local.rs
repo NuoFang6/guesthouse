@@ -380,6 +380,9 @@ impl LocalHost<'_> {
         if !choice.daemon_jailed {
             start = start.without_jail();
         }
+        if crate::plugins::wants_mirror(self.context, machine) {
+            start = start.with_mirror();
+        }
         if let Some(maker) = machine.windows_maker() {
             start = start.on_card(maker, &machine.amd_gpu)?;
             if maker == GpuMaker::Amd {

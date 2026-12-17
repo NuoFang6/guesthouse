@@ -87,12 +87,12 @@ fn a_plugin_runs_only_as_the_user_agreed_to_it() {
     assert_eq!(machine.asks_again(&echo, "a"), None);
     assert_eq!(machine.asks_again(&echo, "b"), Some(AskAgain::Changed));
     let mut more = echo.clone();
-    more.capabilities.extend(["move-vcpus".to_owned(), "show-screen".to_owned()]);
+    more.capabilities.extend(["watch-screen".to_owned(), "show-screen".to_owned()]);
     let asks = machine.asks_again(&more, "a").unwrap();
-    assert_eq!(asks, AskAgain::AsksForMore(vec![Capability::MoveVcpus, Capability::ShowScreen]));
+    assert_eq!(asks, AskAgain::AsksForMore(vec![Capability::WatchScreen, Capability::ShowScreen]));
     assert_eq!(
         asks.sentence("Echo"),
-        "Echo now asks for move-vcpus and show-screen as well, so it waits for you to say yes again."
+        "Echo now asks for watch-screen and show-screen as well, so it waits for you to say yes again."
     );
     assert_eq!(
         AskAgain::Changed.sentence("Echo"),

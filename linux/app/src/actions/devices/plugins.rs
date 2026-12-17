@@ -203,6 +203,7 @@ pub fn permissions(manifest: &Manifest) -> Vec<PluginDetailsVm> {
         let (title, note) = match capability {
             Capability::GuestInstall => ("Windows installation", "Review the programs and accounts before approving. Installers can make system-wide changes inside Windows."),
             Capability::Events => ("Machine events", "The plugin receives notifications for this machine, including restarts."),
+            Capability::WatchScreen => ("Screen capture", "Anything visible on the guest display, including private content, can appear in the frames the plugin receives."),
             Capability::GuestPort => ("Guest ports", "Guesthouse connects the plugin to its guest program through the ports listed above."),
             Capability::MoveVcpus => ("CPU placement", "Changing which host cores run the virtual CPUs can affect performance on this PC."),
             Capability::UsbDevices => ("USB devices", "While the guest has a device, apps on this PC may lose access to it."),

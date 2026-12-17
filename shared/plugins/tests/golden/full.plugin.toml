@@ -6,7 +6,7 @@ description = "Gives the guest this PC's game pads, as the pads they are."
 version = "1.2.0"
 needs_guesthouse = "0.21.0"
 run = "bin/pad-bridge"
-capabilities = ["events", "guest-port", "usb-devices", "guest-install", "move-vcpus", "show-screen"]
+capabilities = ["events", "guest-port", "usb-devices", "guest-install", "watch-screen", "move-vcpus", "show-screen"]
 
 [[guest_port]]
 name = "control"

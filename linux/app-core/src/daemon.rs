@@ -7,6 +7,7 @@ use crate::gpu_identity::PciIdentity;
 use crate::gpu_maker::GpuMaker;
 use crate::guest_memory::GuestMemory;
 use guesthouse_backend_intel::stage::{DESKTOP_VARIABLE, Desktop};
+use guesthouse_daemon::environment::MIRROR_VARIABLE;
 use guesthouse_daemon::memory_files::{MemoryFiles, RAM_VARIABLE, WINDOW_VARIABLE};
 use guesthouse_daemon::slot::Slot;
 use guesthouse_daemon::{card_choice, jail};
@@ -102,6 +103,15 @@ impl DaemonStart {
     pub fn with_render_identity(mut self, identity: PciIdentity) -> Self {
         let value = format!("{:04x}:{:04x}", identity.vendor, identity.device);
         self.environment.insert(card_choice::RENDER_ID_VARIABLE.to_owned(), value);
+        self
+    }
+
+    /// For a machine with a screen grant the daemon serves a mirror, a second viewer that only
+    /// watches, for a program of the user's that shows the guest's screen itself. A machine with it
+    /// off says nothing, so `GUESTHOUSE_MIRROR=1` in the app's own environment, which is passed on,
+    /// still turns it on for every machine the app starts.
+    pub fn with_mirror(mut self) -> Self {
+        self.environment.insert(MIRROR_VARIABLE.to_owned(), "1".to_owned());
         self
     }
 
@@ -309,6 +319,18 @@ mod tests {
         let mut named = on_second.environment.clone();
         named.remove("GUESTHOUSE_NVIDIA_CARD");
         assert_eq!(named, start.environment, "no other maker's card and no timings");
+    }
+
+    #[test]
+    fn a_mirror_is_served_when_the_machine_allows_it_or_the_apps_environment_asks() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let start = DaemonStart::new(&context, slots::first(), "16G", None);
+        assert!(!start.environment.contains_key(MIRROR_VARIABLE), "off unless asked for");
+        assert_eq!(start.clone().with_mirror().environment[MIRROR_VARIABLE], "1");
+        let given = [(MIRROR_VARIABLE.into(), "1".into())].into_iter();
+        let kept: Vec<_> = passed_on(given).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(kept, [MIRROR_VARIABLE], "the app's own environment still reaches the daemon");
     }
 
     #[test]

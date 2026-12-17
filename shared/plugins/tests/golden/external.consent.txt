@@ -1,4 +1,5 @@
 It works with a program you run yourself, which runs as you and can do anything you can.
 What you allow here is what Guesthouse hands it. It doesn't limit what its program can do on this PC.
 It sees when the machine starts, restarts and stops.
+It sees the guest's screen.
 It opens the machine's screen, and can make it fill a monitor.

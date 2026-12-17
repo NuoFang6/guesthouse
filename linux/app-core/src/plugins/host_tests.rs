@@ -97,9 +97,9 @@ fn a_program_the_user_starts_says_hello_and_hears_what_it_subscribed_to() {
         (answer.id, answer.ok, answer.error.as_str()),
         (1, false, "\"bogus\" is not an event this Guesthouse sends.")
     );
-    plugin.send(&Request::UsbList.packet(2), &[]).unwrap();
+    plugin.send(&Request::WatchScreen.packet(2), &[]).unwrap();
     let GuesthouseMessage::Answer(answer) = heard(&mut host, &plugin) else { panic!("no answer") };
-    assert_eq!(answer.error, "The plugin was not granted usb-devices on this machine.");
+    assert_eq!(answer.error, "The plugin was not granted watch-screen on this machine.");
     plugin.send(b"{\"t\":\"move-vcpus\",\"id\":3,\"to\":\"/etc\"}", &[]).unwrap();
     let GuesthouseMessage::Answer(answer) = heard(&mut host, &plugin) else { panic!("no answer") };
     assert_eq!(answer.id, 3, "a request that can't be read is still answered");
@@ -429,6 +429,57 @@ fn linked(host: &mut Host, context: &Context, id: &str) -> Connection {
     plugin.send(&plugin_hello_packet(id), &[]).unwrap();
     assert!(matches!(heard(host, &plugin), GuesthouseMessage::Hello(_)));
     plugin
+}
+
+#[test]
+fn one_plugin_at_a_time_watches_the_screen_on_a_machine_that_serves_it_a_mirror() {
+    use crate::plugins::link::Listener;
+    let scratch = Scratch::new();
+    let context = context(&scratch);
+    let machine = running_machine(&context);
+    assert!(!crate::plugins::wants_mirror(&context, &machine));
+    agreed(&context, &machine, &asking("first", "\"watch-screen\"", ""), None, &scratch);
+    agreed(&context, &machine, &asking("second", "\"watch-screen\"", ""), None, &scratch);
+    assert!(crate::plugins::wants_mirror(&context, &machine), "the next start serves a mirror");
+    let mut host = Host::new(&context, machine);
+    let first = linked(&mut host, &context, "first");
+    let second = linked(&mut host, &context, "second");
+
+    first.send(&Request::WatchScreen.packet(1), &[]).unwrap();
+    let (answer, _) = answered(&mut host, &first);
+    assert_eq!(answer.error, "The machine serves its mirror from its next start.");
+    let daemon = Listener::bind(&context.run_folder(None).join("mirror.sock")).unwrap();
+    first.send(&Request::WatchScreen.packet(2), &[]).unwrap();
+    let (answer, mut fds) = answered(&mut host, &first);
+    assert_eq!((answer.ok, answer.resources, fds.len()), (true, 1, 1));
+    let mirror = std::os::unix::net::UnixDatagram::from(fds.remove(0));
+    mirror.send(b"GHFR").unwrap();
+    let (_, there) = daemon.accept().unwrap().expect("the host connected to the mirror");
+    assert!(matches!(there.receive().unwrap(), Received::Packet(bytes) if bytes == b"GHFR"));
+
+    // The daemon can close a host-memory mirror when a GPU viewer arrives. Only the
+    // current holder can request a new frame socket until it releases its plugin link.
+    drop(there);
+    drop(mirror);
+    second.send(&Request::WatchScreen.packet(3), &[]).unwrap();
+    let (answer, _) = answered(&mut host, &second);
+    assert_eq!(answer.error, "first watches the screen, and one plugin watches it at a time.");
+    first.send(&Request::WatchScreen.packet(4), &[]).unwrap();
+    let (answer, mut fds) = answered(&mut host, &first);
+    assert_eq!((answer.ok, answer.resources, fds.len()), (true, 1, 1));
+    let retry = std::os::unix::net::UnixDatagram::from(fds.remove(0));
+    retry.send(b"retry").unwrap();
+    let (_, replacement) = daemon.accept().unwrap().expect("the holder reconnected");
+    assert!(matches!(replacement.receive().unwrap(), Received::Packet(bytes) if bytes == b"retry"));
+
+    drop(first);
+    for _ in 0..5 {
+        host.turn(Duration::from_millis(10));
+    }
+    second.send(&Request::WatchScreen.packet(5), &[]).unwrap();
+    let (answer, fds) = answered(&mut host, &second);
+    assert_eq!((answer.ok, fds.len()), (true, 1), "the first let go with its link");
+    host.end();
 }
 
 #[test]

@@ -44,6 +44,7 @@ pub fn main() {
     let present = copy_to_staging(image, staging, WIDTH, HEIGHT);
 
     let mut server = Server::bind(&folder, Router::new(session)).expect("the run folder can be used");
+    server.serve_mirror().expect("the run folder can be used");
     let pace = Duration::from_micros(1_000_000 / rate);
     let mut next = Instant::now();
     println!("serving {}", folder.display());

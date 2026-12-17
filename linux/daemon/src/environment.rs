@@ -2,6 +2,9 @@
 
 const GIB_SUFFIX: char = 'G';
 const DEFAULT_GUEST_RAM_GIB: u64 = 16;
+/// `1` has the daemon serve a mirror on `mirror.sock` beside the viewer's socket. A [`switch`] that's
+/// off by default.
+pub const MIRROR_VARIABLE: &str = "GUESTHOUSE_MIRROR";
 
 /// Reads a size like `16G`. Anything else is `None`.
 fn gibibytes(text: &str) -> Option<u64> {

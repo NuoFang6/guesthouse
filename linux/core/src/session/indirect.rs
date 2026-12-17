@@ -45,7 +45,7 @@ fn what_was_read(read: &[(u32, [u8; STAMP_SIZE])]) -> String {
 
 impl<B: Backend, M: GuestMemory> Session<B, M> {
     fn reply(&self, outcome: Outcome, next_slot: Option<u32>) -> Reply {
-        let viewer = self.frames.viewer_facts;
+        let viewer = self.frames.shown_on();
         Reply {
             outcome,
             next_slot,
@@ -246,6 +246,9 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             tiling: None,
             slots: states,
             unsent: None,
+            mirror_unsent: None,
+            mirror_shared: false,
+            mirror_apart: false,
             sync: None,
         });
         self.display_driver_seen = true;
@@ -483,9 +486,9 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         in_memory && front.is_some_and(|front| self.targets_reached(&front.targets))
     }
 
-    /// Gives a viewer its own descriptors for the guest's buffers.
+    /// Gives a viewer, and a mirror, its own descriptors for the guest's buffers.
     fn export_for_viewer(&mut self) {
-        let wanted = self.frames.viewer
+        let wanted = self.frames.watched()
             && self.frames.indirect.as_ref().is_some_and(|ring| ring.needs_export && !ring.export_refused);
         if !wanted {
             return;
@@ -498,16 +501,21 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             };
             ring.slots.iter().any(locked)
         });
-        if self.frames.viewer_facts.wants_memory || in_guest_pages {
-            self.make_viewer_slots(None);
+        // A mirror that can't take the viewer's own slots gets the guest's, which those are copied
+        // from. Slots in the guest's pages cannot be exported directly to either client.
+        if self.frames.wants_memory() || in_guest_pages {
+            // With `apart` it's the viewer that wants memory, and the mirror is on the card.
+            let apart = !in_guest_pages && self.frames.mirror && !self.frames.mirror_facts.wants_memory;
+            self.make_viewer_slots(None, apart);
             return;
         }
         // NVIDIA's EGL takes 10-bit frames in rows only as external images, which GNOME can't draw. A
         // viewer that takes the card's tiles gets slots of its own laid out in them, and a copy of
-        // each frame as it lands.
+        // each frame as it lands. A mirror that takes them too shares the slots.
         let tiles_wanted = self.frames.viewer_facts.takes_ring_tiling && !self.frames.tiles_failed;
         if let Some(tiling) = self.backend.ring_tiling().filter(|_| tiles_wanted) {
-            if self.make_viewer_slots(Some(tiling)) {
+            let apart = self.frames.mirror && !self.frames.mirror_facts.takes_ring_tiling;
+            if self.make_viewer_slots(Some(tiling), apart) {
                 return;
             }
             self.give_up_on_tiles("its slots couldn't be made");
@@ -520,7 +528,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let (Some(indirect), Some(ring)) = (frames.indirect.as_mut(), frames.ring.as_mut()) else { return };
         match buffers {
             Ok(buffers) => {
-                ring.unsent = Some(buffers);
+                ring.share(buffers, frames.mirror);
                 indirect.needs_export = false;
             }
             Err(error) => {
@@ -536,9 +544,12 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// pages and so can't be handed out. A frame that's already waiting is copied now, as a
     /// still desktop sends no more.
     ///
+    /// A mirror shares them, or with `apart` gets the guest's own slots, as it can't take these. A
+    /// frame is whole in those once it has landed, so nothing is copied for it.
+    ///
     /// Says whether the viewer has them. Slots in memory that can't be made leave it with nothing,
     /// as there's no other way to it. Tiled ones leave the caller to send the frames in rows.
-    fn make_viewer_slots(&mut self, tiling: Option<RingTiling>) -> bool {
+    fn make_viewer_slots(&mut self, tiling: Option<RingTiling>, apart: bool) -> bool {
         let (Some(indirect), Some(ring)) = (self.frames.indirect.as_ref(), self.frames.ring.as_ref()) else {
             return false;
         };
@@ -586,11 +597,34 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 ring.slots.abandoned(slot);
             }
         }
+        let mirror = self.frames.mirror;
+        let guest_slots = if apart { self.guest_slots_for_mirror() } else { None };
         if let (Some(indirect), Some(ring)) = (self.frames.indirect.as_mut(), self.frames.ring.as_mut()) {
-            ring.unsent = Some(buffers);
+            match (apart, guest_slots) {
+                (true, Some(guest_slots)) => ring.share_apart(buffers, Some(guest_slots)),
+                // Memory here will do for a mirror on the card too, as it did before.
+                (true, None) if tiling.is_none() => ring.share(buffers, mirror),
+                // Tiles it doesn't take would do it no good.
+                (true, None) => ring.share_apart(buffers, None),
+                (false, _) => ring.share(buffers, mirror),
+            }
             indirect.needs_export = false;
         }
         true
+    }
+
+    /// Descriptors of the guest's own slots, for a mirror that can't take the viewer's.
+    fn guest_slots_for_mirror(&mut self) -> Option<Vec<OwnedFd>> {
+        let slots = self.frames.indirect.as_ref()?.slots.clone();
+        let buffers: Result<Vec<OwnedFd>, BackendError> =
+            slots.iter().map(|slot| self.backend.export_memory(slot.memory, slot.size)).collect();
+        match buffers {
+            Ok(buffers) => Some(buffers),
+            Err(error) => {
+                log::warn!("the guest's slots can't be exported for the mirror: {error}");
+                None
+            }
+        }
     }
 
     /// The card's tiles didn't work out, so this viewer and every later one gets its frames in
@@ -601,11 +635,13 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     }
 
     /// A copy into a tiled slot failed with the viewer already holding the tiled buffers. They go,
-    /// and it gets the guest's own in rows under a new generation, as a new viewer would.
+    /// and it gets the guest's own in rows under a new generation, as a new viewer would. A mirror on
+    /// the guest's own slots keeps the one it holds.
     fn fall_back_to_rows(&mut self) -> bool {
         self.give_up_on_tiles("a frame couldn't be copied into them");
+        let lasting = self.lasting_holds(super::frame_ring::Staying::BOTH);
         self.drop_memory_slots();
-        self.keep_ring_for_next_viewer();
+        self.keep_ring_for_next_viewer(lasting);
         true
     }
 

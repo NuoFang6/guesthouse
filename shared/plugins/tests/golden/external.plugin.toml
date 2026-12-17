@@ -3,4 +3,4 @@ id = "screen-watcher"
 name = "Screen watcher"
 version = "2.0.0"
 run = "external"
-capabilities = ["events", "show-screen"]
+capabilities = ["events", "watch-screen", "show-screen"]

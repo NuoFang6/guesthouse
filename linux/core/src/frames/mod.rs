@@ -3,6 +3,7 @@
 //! A sink hears of rings of buffers and the frames in them, and knows nothing of how a frame came to
 //! be. It's offered these from the main loop and never from a message's handler, so a slow viewer
 //! can't reach the guest. What a sink can't take now is offered again, and until then it stays here.
+//! A mirror is a second sink, offered the same rings and frames after the viewer.
 
 mod cursor;
 mod indirect;
@@ -18,9 +19,7 @@ pub(crate) use indirect::{GuestSlot, IndirectRing, Landing, Registering, ReplyWa
 pub use picture::Picture;
 pub use ring::FrameCounts;
 pub use ring::ViewerFacts;
-pub(crate) use ring::{
-    AsyncCopyInFlight, LiveRing, RING_SLOTS, RingSyncState, ScreenFrames, SlotInFlight, SlotMemory,
-};
+pub(crate) use ring::{AsyncCopyInFlight, LiveRing, RingSyncState, ScreenFrames, SlotInFlight, SlotMemory};
 
 use guesthouse_backend::RingTiling;
 use guesthouse_messages::indirect::{CursorMove, Look};

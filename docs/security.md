@@ -40,7 +40,8 @@ A Linux guest:
 
 Plugin programs run as the host user. Review the source and permissions before granting access.
 Turning off or removing an `external` plugin stops new requests. Its program can keep using a
-serial port descriptor it already received until it closes the connection or the VM stops.
+serial port or `mirror.sock` descriptor it already received until the connection closes or the VM stops.
+Stop the VM to end any remaining access.
 
 ## On a Mac
 

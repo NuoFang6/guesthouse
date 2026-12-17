@@ -26,6 +26,12 @@ pub(crate) struct Cursor {
     pub shape_unsent: bool,
     pub position: Option<CursorMove>,
     pub position_unsent: bool,
+    /// The same, for a mirror, which hears of the cursor at its own pace.
+    pub mirror_shape_unsent: bool,
+    pub mirror_position_unsent: bool,
+    /// The mirror was last told the cursor is visible, so it must hear when the cursor goes back
+    /// into the frames.
+    pub mirror_shows: bool,
 }
 
 impl Cursor {
@@ -57,18 +63,34 @@ impl Cursor {
         if self.assembling.as_ref().is_some_and(|shape| shape.pixels.len() == piece.total as usize) {
             self.shape = self.assembling.take();
             self.shape_unsent = true;
+            self.mirror_shape_unsent = true;
         }
     }
 
     pub fn moved(&mut self, position: CursorMove) {
         self.position = Some(position);
         self.position_unsent = true;
+        self.mirror_position_unsent = true;
     }
 
     /// A viewer that has just asked needs what's already known.
     pub fn send_again(&mut self) {
         self.shape_unsent = self.shape.is_some();
         self.position_unsent = self.position.is_some();
+        self.send_again_to_mirror();
+    }
+
+    /// The same for a mirror alone.
+    pub fn send_again_to_mirror(&mut self) {
+        self.mirror_shape_unsent = self.shape.is_some();
+        self.mirror_position_unsent = self.position.is_some();
+    }
+
+    /// Where the cursor was last, hidden: what a mirror is told once the cursor is in the frames.
+    pub fn hidden(&self) -> CursorMove {
+        let last =
+            self.position.unwrap_or(CursorMove { monitor: 0, x: 0, y: 0, visible: false, sdr_white_nits: 0 });
+        CursorMove { visible: false, ..last }
     }
 }
 

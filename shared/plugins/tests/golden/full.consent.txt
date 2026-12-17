@@ -9,5 +9,6 @@ bin/notify.exe runs as whoever signs in to Windows.
 Windows' firewall lets this PC reach bulk.
 It runs deps/usb-driver-setup.exe /S once, as SYSTEM, when it installs.
 deps/usb-driver-setup.exe may ask for Windows to restart, which Guesthouse leaves to you.
+It sees the guest's screen.
 It moves the machine's virtual CPUs between this PC's cores.
 It opens the machine's screen, and can make it fill a monitor.

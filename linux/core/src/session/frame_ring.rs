@@ -8,8 +8,8 @@
 use super::copy_bounds::picture_fits;
 use super::{Session, services};
 use crate::frames::{
-    AsyncCopyInFlight, Delivery, Frame, FrameCounts, FrameRing, FrameSink, LiveRing, Picture, RING_SLOTS,
-    RingSyncState, SlotInFlight, SlotMemory, Slots, ViewerFacts,
+    AsyncCopyInFlight, Delivery, Frame, FrameCounts, FrameRing, FrameSink, LiveRing, Picture, RingSyncState,
+    SlotInFlight, SlotMemory, Slots, ViewerFacts,
 };
 use crate::gpu_addresses::{ALLOCATION_ALIGN, AddressUse};
 use guesthouse_backend::syncobj::RingSyncPair;
@@ -24,6 +24,21 @@ use std::time::Instant;
 
 /// Slots are whole units of this, as the rest of video memory is.
 const SLOT_GRAIN: u64 = 64 << 10;
+
+/// Who stays when the ring goes on under a new generation. A slot that one of them holds in memory
+/// that outlives the ring stays theirs until they give it back under the old generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Staying {
+    pub viewer: bool,
+    pub mirror: bool,
+}
+
+impl Staying {
+    pub const NOBODY: Self = Self { viewer: false, mirror: false };
+    pub const VIEWER: Self = Self { viewer: true, mirror: false };
+    pub const MIRROR: Self = Self { viewer: false, mirror: true };
+    pub const BOTH: Self = Self { viewer: true, mirror: true };
+}
 
 /// Where a copy into the ring reads from.
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +57,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.frames.viewer_wants_cursor = false;
         self.frames.viewer_wants_sync = false;
         self.frames.refused = None;
+        // A mirror's ring has given its buffers out already, so both get new ones.
+        if self.frames.mirror {
+            self.renew_ring(Staying::MIRROR);
+        }
     }
 
     /// The viewer will draw the cursor, which the guest then leaves out of the frames.
@@ -63,6 +82,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// What the viewer that has just arrived can do.
     pub fn viewer_described(&mut self, facts: ViewerFacts) {
         self.frames.viewer_facts = facts;
+        if self.frames.mirror && self.frames.mirror_facts.wants_memory && !facts.wants_memory {
+            log::info!("closing the host-memory mirror for a viewer using GPU buffers");
+            self.mirror_left();
+        }
     }
 
     /// The viewer has gone. Its buffers go too, and the next one gets its own, so that a slot it might
@@ -73,40 +96,87 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.frames.viewer_facts = ViewerFacts::default();
         self.frames.viewer_wants_cursor = false;
         self.frames.viewer_wants_sync = false;
-        if self.frames.indirect.is_some() {
-            self.drop_memory_slots();
-            self.keep_ring_for_next_viewer();
-        } else {
-            self.frames.retire_ring();
+        self.renew_ring(Staying::MIRROR);
+        // A mirror still watching wants the new ring's picture.
+        if !self.frames.mirror {
+            self.frames.behind = false;
         }
-        self.frames.behind = false;
-        self.close_retired_rings();
         log::info!("the viewer has gone: {:?}", self.frames.counts);
     }
 
+    /// Whoever is watching gets new buffers under a new generation, as a new viewer does. Those in
+    /// `staying` are still here. A copy into a slot may still be under way, as explicit sync lets
+    /// its frame leave first: it ends before any slot goes, as a copy into a freed slot would fault
+    /// or land in the next ring's, and its acquire point would never be signalled.
+    pub(super) fn renew_ring(&mut self, staying: Staying) {
+        self.drain_async_ring_copy();
+        if self.frames.indirect.is_some() {
+            let lasting = self.lasting_holds(staying);
+            self.drop_memory_slots();
+            self.keep_ring_for_next_viewer(lasting);
+        } else {
+            self.frames.retire_ring();
+        }
+        self.close_retired_rings();
+    }
+
+    /// Those of `staying` whose slots outlive the generation: whoever reads the guest's own slots on
+    /// the display driver's ring. Slots of the viewer's own go with it, and are never written again.
+    /// Says it before they go.
+    pub(super) fn lasting_holds(&self, staying: Staying) -> Staying {
+        let Some(ring) = self.frames.ring.as_ref().filter(|_| self.frames.indirect.is_some()) else {
+            return Staying::NOBODY;
+        };
+        let guests = ring.memory.is_empty();
+        Staying {
+            viewer: staying.viewer && self.frames.viewer && guests,
+            mirror: staying.mirror && self.frames.mirror && (guests || ring.mirror_apart),
+        }
+    }
+
     /// The guest's memory stays, so the same slots go to the next viewer under a new generation, and
-    /// a release from this one can't touch them.
-    pub(super) fn keep_ring_for_next_viewer(&mut self) {
+    /// a release from this one can't touch them. Those in `lasting` still read the same memory: the
+    /// slots they hold stay theirs until they give them back under the old generation, as the guest
+    /// would otherwise write a slot one of them may still be reading.
+    pub(super) fn keep_ring_for_next_viewer(&mut self, lasting: Staying) {
         self.drain_async_ring_copy();
         self.frames.generation = self.frames.generation.wrapping_add(1);
         let generation = self.frames.generation;
         if let (Some(indirect), Some(ring)) = (self.frames.indirect.as_mut(), self.frames.ring.as_mut()) {
-            ring.generation = generation;
+            let old = std::mem::replace(&mut ring.generation, generation);
             ring.unsent = None;
+            ring.mirror_unsent = None;
+            ring.mirror_shared = false;
             ring.sync = None;
-            ring.slots.viewer_gone();
+            if lasting.viewer {
+                ring.slots.viewer_next_generation(old);
+            } else {
+                ring.slots.viewer_gone();
+            }
+            if lasting.mirror {
+                ring.slots.mirror_next_generation(old);
+            } else {
+                ring.slots.mirror_gone();
+            }
             indirect.needs_export = true;
             indirect.export_refused = false;
         }
     }
 
     /// The viewer is done with a slot. Anything but a slot it has changes nothing: a release from an
-    /// older ring is normal, as a viewer can't know a new ring is on its way.
+    /// older ring is normal, as a viewer can't know a new ring is on its way. One whose slots
+    /// outlived it gives back what the viewer still had of them.
     pub fn slot_released(&mut self, generation: u32, slot: u32) {
-        let Some(ring) = self.frames.ring.as_mut().filter(|ring| ring.generation == generation) else {
+        let Some(ring) = self.frames.ring.as_mut() else {
             log::debug!("a release of slot {slot} from ring {generation}, which has gone");
             return;
         };
+        if ring.generation != generation {
+            if ring.slots.released_from(generation, slot).is_err() {
+                log::debug!("a release of slot {slot} from ring {generation}, which has gone");
+            }
+            return;
+        }
         if ring.slots.released(slot).is_err() {
             log::warn!("the viewer released slot {slot}, which it doesn't have");
         }
@@ -114,6 +184,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
     /// Offers what's waiting to a sink. The main loop calls this, as a sink may touch a socket.
     pub fn offer_frames(&mut self, sink: &mut dyn FrameSink) {
+        // A ring can be the mirror's alone.
+        if !self.frames.viewer {
+            return;
+        }
         if self.deliver_ring(sink) == Delivery::Sent {
             let gone = self.deliver_frame(sink) == Delivery::Gone;
             if gone {
@@ -177,11 +251,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 }
             }
         }
-        // Attach and deliver explicit-sync DRM timeline syncobjs if requested by the viewer.
-        if self.frames.viewer_wants_sync
-            && !self.frames.viewer_facts.wants_memory
-            && self.frames.ring.as_ref().is_some_and(|r| r.sync.is_none())
-        {
+        // Attach and deliver explicit-sync DRM timeline syncobjs if requested by the viewer. A mirror
+        // here changes nothing: it reads a slot as soon as its frame comes, so its frame waits for
+        // the copy the viewer's sync point waits for.
+        if self.frames.ring.as_ref().is_some_and(|r| r.sync.is_none() && self.frames.sync_wanted(r)) {
             self.attach_ring_sync();
         }
         if let Some(ring) = self.frames.ring.as_mut()
@@ -257,7 +330,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             .and_then(|ring| ring.sync.as_mut())
             .map(|sync| sync.alloc_points(slot).0);
         if let Some(acquire_point) = acq {
-            self.frames.async_copy = Some(AsyncCopyInFlight { generation, acquire_point });
+            self.frames.async_copy = Some(AsyncCopyInFlight { generation, slot, acquire_point });
         }
     }
 
@@ -340,7 +413,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let size = align_up(picture.bytes(), SLOT_GRAIN);
         let mut memory = Vec::new();
         let mut buffers = Vec::new();
-        for _ in 0..RING_SLOTS {
+        let count = self.frames.ring_slots();
+        for _ in 0..count {
             match self.make_slot(size, space) {
                 Ok((slot, buffer)) => {
                     memory.push(slot);
@@ -354,9 +428,9 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         }
         self.frames.generation = self.frames.generation.wrapping_add(1);
         let generation = self.frames.generation;
-        let slots = Slots::new(RING_SLOTS);
+        let slots = Slots::new(count);
         let look = Look::SDR;
-        Ok(LiveRing {
+        let mut ring = LiveRing {
             generation,
             picture,
             look,
@@ -365,20 +439,25 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             memory,
             tiling: None,
             slots,
-            unsent: Some(buffers),
+            unsent: None,
+            mirror_unsent: None,
+            mirror_shared: false,
+            mirror_apart: false,
             sync: None,
-        })
+        };
+        ring.share(buffers, self.frames.mirror);
+        Ok(ring)
     }
 
     /// Makes one slot: memory the GPU can reach, and the file a viewer reads it by. It's video memory,
     /// unless the viewer's screen is on another GPU, which can't take the card's buffers. Then it's
-    /// memory here, which the viewer copies from.
+    /// memory here, which the viewer copies from. A mirror cannot change the viewer’s placement.
     pub(super) fn make_slot(
         &mut self,
         size: u64,
         space: SpaceId,
     ) -> Result<(SlotMemory, OwnedFd), BackendError> {
-        if self.frames.viewer_facts.wants_memory {
+        if self.frames.wants_memory() {
             return self.make_host_slot(size, space);
         }
         self.make_card_slot(size, space)
@@ -548,7 +627,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             return None;
         }
         self.frames.screen_copied(handles[1], copy.target, Instant::now());
-        if !self.frames.viewer {
+        if !self.frames.watched() {
             return None;
         }
         let Some(picture) = Picture::of(&copy.target) else {
