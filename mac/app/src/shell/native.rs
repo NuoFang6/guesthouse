@@ -72,6 +72,7 @@ unsafe extern "C" {
     pub(crate) fn gh_mac_xpc_send(conn: *mut c_void, line: *const c_char);
     pub(crate) fn gh_mac_xpc_peer_pid(conn: *mut c_void) -> i32;
     pub(crate) fn gh_mac_xpc_close(conn: *mut c_void);
+    fn gh_mac_agent_checks_out(pid: i32) -> c_int;
 
     fn gh_mac_sm_register_agent(err_buf: *mut c_char, err_cap: c_int) -> c_int;
     fn gh_mac_sm_unregister_agent(err_buf: *mut c_char, err_cap: c_int) -> bool;
@@ -367,6 +368,10 @@ impl Shell for NativeShell {
         }
     }
 
+    fn agent_checks_out(&self, pid: i32) -> bool {
+        unsafe { gh_mac_agent_checks_out(pid) != 0 }
+    }
+
     fn unregister_launch_agent(&self) -> Result<(), String> {
         let mut err = vec![0i8; 512];
         if unsafe { gh_mac_sm_unregister_agent(err.as_mut_ptr(), err.len() as c_int) } {
@@ -512,5 +517,8 @@ impl Shell for MockShell {
     }
     fn unregister_launch_agent(&self) -> Result<(), String> {
         Ok(())
+    }
+    fn agent_checks_out(&self, _pid: i32) -> bool {
+        true
     }
 }

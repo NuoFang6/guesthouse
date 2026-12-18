@@ -59,6 +59,8 @@ void *gh_mac_xpc_connect(gh_xpc_line_cb on_line, gh_xpc_close_cb on_close, void 
 void gh_mac_xpc_send(void *conn, const char *line);
 int32_t gh_mac_xpc_peer_pid(void *conn);
 void gh_mac_xpc_close(void *conn);
+/* 1 when macOS can check process `pid` against the agent's signing rule and it passes. */
+int gh_mac_agent_checks_out(int32_t pid);
 
 /* SMAppService status: 0=ready, 1=needs_approval, 2=failed */
 int gh_mac_sm_register_agent(char *err_buf, int err_cap);

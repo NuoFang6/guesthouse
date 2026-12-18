@@ -92,4 +92,7 @@ pub trait Shell: Send + Sync {
 
     fn register_launch_agent(&self) -> AgentRegistration;
     fn unregister_launch_agent(&self) -> Result<(), String>;
+    /// Whether macOS can check the process against the agent's signing rule, and it passes. It
+    /// cannot for an agent whose program file was deleted or replaced (`agent_left`).
+    fn agent_checks_out(&self, pid: i32) -> bool;
 }

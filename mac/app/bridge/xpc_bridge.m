@@ -56,6 +56,27 @@ static NSString *xpc_peer_requirement(void) {
     return [NSString stringWithFormat:@"%@ and anchor apple generic and certificate leaf[subject.OU] = \"%@\"", base, team];
 }
 
+int gh_mac_agent_checks_out(int32_t pid) {
+    // Not a decision about trust (the connection makes that one, by audit token): this asks
+    // whether macOS can check this process against the agent's rule at all. It cannot once the
+    // process's program file is deleted or replaced, and then no answer of it would arrive.
+    NSDictionary *attributes = @{(__bridge NSString *)kSecGuestAttributePid: @(pid)};
+    SecCodeRef code = NULL;
+    if (SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attributes, kSecCSDefaultFlags, &code)
+            != errSecSuccess || !code) {
+        return 0;
+    }
+    SecRequirementRef requirement = NULL;
+    OSStatus status = SecRequirementCreateWithString((__bridge CFStringRef)xpc_peer_requirement(),
+                                                     kSecCSDefaultFlags, &requirement);
+    if (status == errSecSuccess && requirement) {
+        status = SecCodeCheckValidity(code, kSecCSDefaultFlags, requirement);
+        CFRelease(requirement);
+    }
+    CFRelease(code);
+    return status == errSecSuccess;
+}
+
 void *gh_mac_xpc_connect(gh_xpc_line_cb on_line, gh_xpc_close_cb on_close, void *ctx) {
     GHXPCClient *client = [[GHXPCClient alloc] init];
     client.onLine = on_line;

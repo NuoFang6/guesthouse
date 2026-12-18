@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use guesthouse_basics::capped_line::read_capped_line;
 use guesthouse_core::agent_build::{self, Identity};
+use guesthouse_core::agent_left;
 use guesthouse_core::install::state::InstallInfo;
 use guesthouse_core::protocol::{self, MachineState, Op, Request, Response, ShareInfo};
 use guesthouse_core::tools;
@@ -254,7 +255,9 @@ fn run_worker(
             AgentTransport::Socket => {
                 run_socket_session(&support_dir, fake_agent.as_deref(), &msg_tx, &cmd_rx, &mut early)
             }
-            AgentTransport::Xpc => run_xpc_session(shell.as_ref(), &msg_tx, &cmd_rx, &mut early),
+            AgentTransport::Xpc => {
+                run_xpc_session(shell.as_ref(), &support_dir.join("Machines"), &msg_tx, &cmd_rx, &mut early)
+            }
         };
         match result {
             SessionEnd::Shutdown => return,
@@ -379,10 +382,15 @@ fn run_socket_session(
 
 fn run_xpc_session(
     shell: &dyn Shell,
+    machines: &Path,
     msg_tx: &Sender<AppMsg>,
     cmd_rx: &flume::Receiver<OutboundCmd>,
     early: &mut VecDeque<String>,
 ) -> SessionEnd {
+    // The agent of a replaced copy of the app would take requests and never be heard.
+    if let Err(why) = agent_left::make_way(machines, &|pid| shell.agent_checks_out(pid)) {
+        return SessionEnd::Disconnected(why);
+    }
     match shell.register_launch_agent() {
         AgentRegistration::Ready => {}
         AgentRegistration::NeedsApproval => {

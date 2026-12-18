@@ -10,6 +10,7 @@ pub use guesthouse_helper_mac::environment;
 pub mod agent;
 pub mod agent_api;
 pub mod agent_build;
+pub mod agent_left;
 pub mod agent_log;
 pub mod app_windows;
 pub mod auto_snapshot;
