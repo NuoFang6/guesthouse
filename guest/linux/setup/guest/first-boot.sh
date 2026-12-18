@@ -10,6 +10,7 @@ install_packages() {
     apt-get update
     # shellcheck disable=SC2046  # one package a word
     apt-get install -y "linux-headers-$(uname -r)" $(grep -v '^#' "$here/files/packages.txt")
+    install_display_helper "$(uname -r)"
     # With recommends, GNOME pulls in much that nothing here needs.
     # shellcheck disable=SC2046
     apt-get install -y --no-install-recommends $(grep -v '^#' "$here/files/packages-no-recommends.txt")

@@ -148,6 +148,8 @@ first_check Vulkan vkcompute
 
 # What nvidia-drm leans on. nvidia-drm's options are in /etc/modprobe.d/nvfwd.conf.
 load_nvidia_drm() {
+    # A guest installed before first-boot.sh fetched it. There may be no network yet, so it gives up fast.
+    install_display_helper "$kernel" -o Acquire::Retries=0 -o Acquire::http::Timeout=20 > /dev/null 2>&1 || true
     modprobe -a drm_kms_helper drm_ttm_helper video drm_display_helper
     modprobe nvidia-drm
 }

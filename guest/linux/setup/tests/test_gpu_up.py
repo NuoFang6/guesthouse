@@ -34,6 +34,8 @@ class Guest:
         for name in ("modprobe", "ldconfig", "udevadm", "umount"):
             self.fake(name, "exit 0")
         self.fake("uname", f"echo {KERNEL}")
+        # A kernel with drm_display_helper, as most have: nothing is fetched for nvidia-drm.
+        self.fake("modinfo", "exit 0")
         self.fake("mountpoint", 'test -e "$NVFWD_ROOT/opt/nv/driver/manifest"')
         self.fake("blkid", "echo /dev/vdb")
         self.set_image(V)
@@ -189,6 +191,39 @@ class GpuUp(unittest.TestCase):
         self.guest.add_device()
         self.guest.fake("modprobe", '[ "$1" != nvidia-drm ]')
         self.assert_off("nvidia-drm would not load")
+
+    def test_a_kernel_without_the_display_helper_gets_its_extra_modules(self):
+        self.guest.add_device()
+        self.guest.add_layers()
+        self.guest.fake("modinfo", "exit 1")
+        self.guest.fake("apt-cache", "exit 0")
+        self.guest.fake("apt-get", "exit 0")
+        self.assertEqual(self.guest.run().returncode, 0)
+        with open(self.guest.calls) as f:
+            calls = f.read().splitlines()
+        fetch = [n for n, line in enumerate(calls) if line.startswith("apt-get install") and line.endswith(f"linux-modules-extra-{KERNEL}")]
+        self.assertEqual(len(fetch), 1, calls)
+        self.assertLess(fetch[0], calls.index("modprobe nvidia-drm"))
+        self.assertEqual(self.guest.state()["gpu"], "on")
+
+    def test_no_extra_modules_package_is_no_fault(self):
+        self.guest.add_device()
+        self.guest.add_layers()
+        self.guest.fake("modinfo", "exit 1")
+        self.guest.fake("apt-cache", "exit 100")
+        self.guest.fake("apt-get", "exit 0")
+        self.assertEqual(self.guest.run().returncode, 0)
+        self.assertEqual(self.guest.called("apt-get install"), 0)
+        self.assertEqual(self.guest.state()["gpu"], "on")
+
+    def test_extra_modules_that_cannot_be_fetched_leave_the_rest_to_run(self):
+        self.guest.add_device()
+        self.guest.add_layers()
+        self.guest.fake("modinfo", "exit 1")
+        self.guest.fake("apt-cache", "exit 0")
+        self.guest.fake("apt-get", "exit 100")
+        self.assertEqual(self.guest.run().returncode, 0)
+        self.assertEqual(self.guest.state()["gpu"], "on")
 
     def test_all_good(self):
         self.guest.add_device()

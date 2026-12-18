@@ -89,3 +89,15 @@ guest_files_id() {
     (cd "$1" && find . -type f ! -path '*/__pycache__/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum |
         sha256sum | cut -c1-16)
 }
+
+# nvidia-drm leans on drm_display_helper's symbols. Ubuntu 24.04 keeps that module in
+# linux-modules-extra, which the kernel's own package does not bring. With the module there already,
+# with no apt, or with no such package for this kernel, this does nothing. Further words go to apt-get.
+install_display_helper() {
+    local for_kernel=$1
+    shift
+    ! modinfo -k "$for_kernel" drm_display_helper > /dev/null 2>&1 || return 0
+    command -v apt-get > /dev/null 2>&1 || return 0
+    apt-cache show "linux-modules-extra-$for_kernel" > /dev/null 2>&1 || return 0
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" "linux-modules-extra-$for_kernel"
+}
