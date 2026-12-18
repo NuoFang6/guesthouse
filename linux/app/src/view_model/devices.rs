@@ -455,10 +455,29 @@ fn usb(
         let editor =
             state.editing.as_ref().filter(|edit| edit.machine == machine.id && &edit.device == device);
         let hint = driver.as_ref().filter(|hint| &hint.device == device);
+        let mut help = Vec::new();
         if let Some(hint) = hint {
             notes.push(format!("{} · Attach to use a Windows driver", hint.model));
+            if let Some(text) = &hint.setup_instructions {
+                notes.push("Setup instructions".into());
+                help.push(format!("Setup instructions from {} — {text}", hint.provider));
+            }
+            if let Some(program) = &hint.driver_installer {
+                notes.push("Driver installer included".into());
+                help.push(format!(
+                    "{} lists {program} in its Windows installation. Review it in Plugins. \
+                     It runs during approved setup, even without the device. \
+                     Attach does not run it. Check Device Manager for driver status.",
+                    hint.provider
+                ));
+            }
         }
-        let mut row = note(&format!("usb-{id}"), alias.unwrap_or(&device.name), &notes.join(separator), "");
+        let mut row = note(
+            &format!("usb-{id}"),
+            alias.unwrap_or(&device.name),
+            &notes.join(separator),
+            &help.join("\n"),
+        );
         if !inside && device.instance.is_some() {
             let label = if editor.is_some() { "Close" } else { "Read only" };
             row.buttons.push(button(label, DevicesAction::UsbInfo(id.clone()), !state.saving));

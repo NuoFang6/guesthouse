@@ -1,4 +1,4 @@
-//! A plugin supplies a model label. Only the host can turn a new, explicit decision into Attach.
+//! A plugin supplies a model label and optional setup guidance. Only the host can turn a new, explicit decision into Attach.
 use super::{App, Asked, DevicesMsg, Machine, Message, State, UsbDevice, UsbFacts, UsbState};
 use guesthouse_app_core::machine::Kind;
 use guesthouse_app_core::plugins::provider;
@@ -11,6 +11,8 @@ pub struct Suggestion {
     pub device: UsbDevice,
     pub provider: String,
     pub model: String,
+    pub setup_instructions: Option<String>,
+    pub driver_installer: Option<String>,
     session: Seen,
     generation: String,
     profile: String,
@@ -26,7 +28,10 @@ impl Suggestion {
             self.device.instance,
             self.provider,
             self.profile,
-            self.generation
+            self.generation,
+            self.model,
+            self.setup_instructions,
+            self.driver_installer
         ])
         .to_string()
     }
@@ -58,6 +63,8 @@ fn suggested(machine: &Machine, run: &Status, facts: &UsbFacts, device: &UsbDevi
         device: device.clone(),
         provider: id.clone(),
         model: profile.name.clone(),
+        setup_instructions: profile.setup_instructions.clone(),
+        driver_installer: profile.driver_installer.clone(),
         session: run.qemu?,
         generation: offer.generation.clone(),
         profile: profile.id.clone(),
