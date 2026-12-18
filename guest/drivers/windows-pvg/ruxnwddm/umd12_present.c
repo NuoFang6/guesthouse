@@ -200,9 +200,13 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 		((ULONG64)(src ? src->allocation : 0) << 32) |
 		((ULONG64)(dst ? dst->allocation : 0) << 8) |
 		(out->AddedGpuWork ? 1ULL : 0ULL));
-	if (args)
+	if (args) {
 		umd_monitor_shown(KOSM_FEED_API_D3D12, src ? (UINT)src->desc.Width : 0, src ? src->desc.Height : 0,
 				  args->FlipInterval);
+		// The runtime presents after this returns, so here the cap
+		// holds the frame before it is shown (umd_framecap.c).
+		umd_frame_cap_wait(q ? &q->frame_cap : NULL, args->FlipInterval);
+	}
 }
 
 static UMD12_DEVICE *dxgi_dev12(DXGI_DDI_HDEVICE h)

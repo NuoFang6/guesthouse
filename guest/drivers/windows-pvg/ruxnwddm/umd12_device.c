@@ -293,6 +293,7 @@ static void APIENTRY destroy_queue12(D3D12DDI_HDEVICE h, D3D12DDI_HCOMMANDQUEUE 
 	umd12_queue_drain(q);
 	umd12_q_write_release_all(q);
 	umd12_async_queue_stop(q);
+	umd_frame_cap_end(&q->frame_cap);
 	for (UINT i = 0; i < UMD12_OWN_SLOTS; i++)
 		if (q->overlay[i].upload)
 			ID3D12Resource_Release(q->overlay[i].upload);

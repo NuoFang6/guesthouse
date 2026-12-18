@@ -232,6 +232,7 @@ static void APIENTRY destroy_device(D3D10DDI_HDEVICE h)
 	if (dev->inner)
 		umd_inner_destroy(dev);
 	umd_log("DestroyDevice draws", dev->draws);
+	umd_frame_cap_end(&dev->frame_cap);
 	umd_note(dev, UMD_NOTE_DRAW, dev->draws);
 	if (dev->context && dev->kt->pfnDestroyContextCb) {
 		D3DDDICB_DESTROYCONTEXT destroy = { 0 };

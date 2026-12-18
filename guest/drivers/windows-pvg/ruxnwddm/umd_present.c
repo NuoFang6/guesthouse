@@ -209,6 +209,9 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 
 		umd_monitor_shown(KOSM_FEED_API_D3D11, sized ? sized->width : 0, sized ? sized->height : 0,
 				  flip_interval);
+		// After the kernel took the picture: the frame is shown as
+		// soon as it is done, and the next one starts on its turn.
+		umd_frame_cap_wait(&dev->frame_cap, flip_interval);
 	}
 	if (hr == S_OK && src && !dst)
 		umd_compose_presented(source_token);

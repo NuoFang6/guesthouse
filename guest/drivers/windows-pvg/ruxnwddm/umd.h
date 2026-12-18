@@ -29,6 +29,7 @@ typedef LONG NTSTATUS;
 #include "ruxnwddm_escape.h"
 #include "umd_trim.h"
 #include "umd_surfsync.h"
+#include "umd_framecap.h"
 
 // What the user-mode driver tells the kernel driver, through the
 // UMD_NOTE escape, so a run can see which processes made devices.
@@ -91,6 +92,7 @@ typedef struct umd_device {
 	UINT sync_write_count;
 	ULONG64 bound_opened_ps[16];
 	UINT bound_opened_mask;
+	struct umd_frame_cap frame_cap;	// umd_framecap.c
 } UMD_DEVICE;
 
 // A resource: its description and, when Windows needs one, its kernel
