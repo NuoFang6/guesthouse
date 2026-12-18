@@ -142,24 +142,17 @@ fn stepper(
 /// Processor and Memory: cores, RAM, then V-Cache pinning.
 fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -> CardVm<DevicesRow> {
     let off = is_off(status);
+    let manual = off && !machine.entire_cpu();
     let mut cores = stepper(
         DevicesStepper::Cores,
         "Cores",
         machine.cores.to_string(),
         facts.map(|facts| (machine.cores, facts.least_cores, facts.most_cores)),
-        off,
+        manual,
     );
     cores.subtitle = facts.map(|facts| format!("This PC has {}", facts.host_cores)).unwrap_or_default();
-    if let Some(facts) = facts
-        && machine.cpu_placement.smt
-        && !machine.vcache_pin
-    {
-        cores.subtitle = format!(
-            "{} guest threads · {} complete pairs available",
-            machine.cores.saturating_mul(2),
-            facts.cpu_placement.pairs
-        );
-        cores.can_more &= (machine.cores as usize) < facts.cpu_placement.pairs;
+    if machine.entire_cpu() {
+        cores.subtitle = "Saved count · Restored when full CPU use is off".to_owned();
     }
     let mut ram = stepper(
         DevicesStepper::Ram,
@@ -176,79 +169,70 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         }
     }
     let vcache = facts.map(|facts| facts.vcache.clone()).unwrap_or_default();
-    let said = vcache_said(&vcache, facts.and_then(|facts| facts.one_l3_mib));
+    let said = if machine.entire_cpu() {
+        "Saved setting · Pinning is suspended".to_owned()
+    } else {
+        vcache_said(&vcache, facts.and_then(|facts| facts.one_l3_mib))
+    };
     let pin = switch(
         DevicesSwitch::VcachePin,
         "Core Pinning",
         &said,
         PIN_NOTE,
         machine.vcache_pin,
-        off && !vcache.is_empty(),
+        manual && !vcache.is_empty(),
     );
     let mut rows = vec![DevicesRow::Stepper(cores), DevicesRow::Stepper(ram), pin];
-    if let Some(facts) = facts
-        && !machine.android()
-    {
-        use guesthouse_app_core::cpu_placement::Normal;
-        let cfg = machine.cpu_placement;
-        let host = &facts.cpu_placement;
-        let edit = !machine.vcache_pin && (off || (status.state == State::Running && !status.busy));
-        let can_pair = host.pairs >= machine.cores as usize && cfg.normal != Normal::Physical;
-        let size = if machine.vcache_pin {
-            "Core Pinning controls the topology".to_owned()
+    if !machine.android() {
+        let full = machine.entire_cpu();
+        let host = facts.map(|f| &f.cpu_placement);
+        let label = if full {
+            host.filter(|f| f.threads > 0)
+                .map(|f| format!("{} cores · {} threads · Shared with Linux", f.cores, f.threads))
+                .unwrap_or_else(|| "Shared with Linux · Count threads at startup".to_owned())
         } else {
-            format!("{} complete pairs available on this PC", host.pairs)
+            "Shared with Linux. The VM has no exclusive cores.".to_owned()
         };
         rows.push(switch(
-            DevicesSwitch::GuestSmt,
-            "Two Threads per Guest Core",
-            &size,
-            "Expose two threads per core at the next start. Each core needs an available pair.",
-            cfg.smt,
-            off && edit && (cfg.smt || can_pair),
+            DevicesSwitch::EntireCpu,
+            "Use the entire CPU",
+            &label,
+            concat!(
+                "Guesthouse counts available threads at startup. Linux can use the same cores. ",
+                "Heavy VM workloads can slow the host. Turn off to restore the saved count and pinning."
+            ),
+            full,
+            off,
         ));
-        let mut labels = vec!["Keep startup".to_owned(), "Use the entire CPU".to_owned()];
-        if !cfg.smt && (host.cores >= machine.cores as usize || cfg.normal == Normal::Physical) {
-            labels.push("One per core".to_owned())
+        if full {
+            let automatic = machine.cpu_placement.automatic;
+            let subtitle = if !off {
+                host.and_then(|f| f.effective.clone())
+                    .unwrap_or_else(|| "Placement unverified · Check the machine log".to_owned())
+            } else if automatic && host.is_some_and(|f| f.cache == 0) {
+                "No larger cache group detected. Uses standard placement.".to_owned()
+            } else if automatic {
+                "Prefer 3D V-Cache when the workload fits".to_owned()
+            } else {
+                "Linux can use every available thread".to_owned()
+            };
+            rows.push(DevicesRow::Choice(ChoiceVm {
+                key: DevicesChoice::CpuPlacement,
+                title: "CPU mode".to_owned(),
+                subtitle,
+                info: concat!(
+                    "Automatic prefers 3D V-Cache under light load. ",
+                    "High demand or missing samples restore all available threads."
+                )
+                .to_owned(),
+                labels: vec!["Standard".to_owned(), "Automatic".to_owned()],
+                chosen: usize::from(automatic),
+                can_edit: off || (status.state == State::Running && !status.busy),
+            }));
         }
-        let subtitle = if machine.vcache_pin {
-            "Core Pinning takes precedence".to_owned()
-        } else if !off && (cfg.normal != Normal::Startup || cfg.prefer_cache) {
-            host.effective
-                .clone()
-                .unwrap_or_else(|| "Placement unverified · Check the machine log".to_owned())
-        } else {
-            format!("{} available cores · {} host threads", host.cores, host.threads)
-        };
-        rows.push(DevicesRow::Choice(ChoiceVm {
-            key: DevicesChoice::CpuPlacement,
-            title: "Normal Placement".to_owned(),
-            subtitle,
-            info: concat!(
-                "Share all allowed host threads with Linux, or use one per physical core. ",
-                "Only the guest size changes how many vCPUs the machine sees."
-            )
-            .to_owned(),
-            labels,
-            chosen: Normal::ALL.iter().position(|m| *m == cfg.normal).unwrap_or_default(),
-            can_edit: edit,
-        }));
-        let cache = if host.cache == 0 {
-            "No distinct larger L3 group available".to_owned()
-        } else {
-            format!("{} host threads in the larger L3 group", host.cache)
-        };
-        rows.push(switch(
-            DevicesSwitch::PreferCache,
-            "Prefer 3D V-Cache",
-            &cache,
-            "Use the larger L3 until demand rises or samples are missing.",
-            cfg.prefer_cache,
-            edit && (host.cache > 0 || cfg.prefer_cache),
-        ));
     }
     if let Some(facts) = facts {
-        rows.insert(0, DevicesRow::Choice(profiles(machine, &facts.pc, off)));
+        rows.insert(0, DevicesRow::Choice(profiles(machine, &facts.pc, manual)));
     }
     CardVm {
         title: "Processor and Memory".to_owned(),
@@ -268,7 +252,8 @@ fn profiles(machine: &Machine, pc: &profile::Pc, off: bool) -> ChoiceVm<DevicesC
     let each = |which: profile::Profile| format!("{}: {}", which.name(), profile::sizes(which, pc).said());
     ChoiceVm {
         key: DevicesChoice::Profile,
-        title: "Performance Profile".to_owned(),
+        title: if machine.entire_cpu() { "Saved Performance Profile" } else { "Performance Profile" }
+            .to_owned(),
         subtitle: match has {
             Some(which) => profile::sizes(which, pc).said(),
             None => format!("Custom: {}", profile::of(machine).said()),

@@ -118,7 +118,7 @@ fn set_of(root: &Path, machine: &Machine, target: &Target) -> std::result::Resul
         }
         // A machine pinned to cores goes back on them, and one that isn't, or whose CPU has no cores
         // to pin to any more, back on every CPU.
-        Target::All if machine.vcache_pin => Some(preferred_cpus(root)).filter(|cpus| !cpus.is_empty()),
+        Target::All if machine.fixed_pin() => Some(preferred_cpus(root)).filter(|cpus| !cpus.is_empty()),
         Target::All => None,
     })
 }
@@ -323,13 +323,8 @@ pub(crate) fn move_vcpus_with(
     mover: &mut dyn FnMut(u64, &str) -> bool,
 ) -> Result<String> {
     let name = &machine.name;
-    if !machine.vcache_pin
-        && (machine.cpu_placement.prefer_cache
-            || machine.cpu_placement.normal != crate::cpu_placement::Normal::Startup)
-    {
-        return Err(Failure::new(
-            "Release CPU placement and cache preference in Hardware before moving vCPUs.",
-        ));
+    if machine.entire_cpu() {
+        return Err(Failure::new("Turn off Use the entire CPU before moving vCPUs."));
     }
     let found = status(context, machine);
     let (Some(slot), Some(qemu)) = (found.slot, found.qemu) else {

@@ -234,7 +234,7 @@ pub fn plan_for(context: &Context, machine: &Machine, boot: Boot) -> VmPlan {
     let mates = card_mates(machine, &other_machines(context), &setup_card(context));
     let cap = video_cap(machine, &mates, max_vram_gib_for(context, machine));
     let mut plan = VmPlan::new(context, machine, boot, context.slot, cap);
-    if machine.vcache_pin {
+    if machine.fixed_pin() {
         pin(context, machine, &mut plan);
     }
     plan

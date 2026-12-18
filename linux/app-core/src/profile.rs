@@ -148,9 +148,6 @@ pub fn apply(machine: &mut Machine, sizes: Sizes) {
     machine.cores = sizes.cores;
     machine.ram_gib = sizes.ram_gib;
     machine.vcache_pin = sizes.pinned;
-    if sizes.pinned {
-        machine.cpu_placement = Default::default();
-    }
 }
 
 #[cfg(test)]

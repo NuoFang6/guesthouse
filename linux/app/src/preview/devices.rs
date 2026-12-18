@@ -45,6 +45,20 @@ pub const STAGES: &[Stage] = &[
             facts.vcache = "On the V-Cache cores, CPUs 0-7,16-23".into();
         }
     }),
+    ("devices-full-cpu", |app| {
+        app.tab = on(CardId::Processor);
+        made_up(app, "w11");
+        if let Some(entry) = app.entry_mut("w11") {
+            entry.machine.cpu_placement.entire_cpu = true;
+            entry.machine.cpu_placement.automatic = true;
+        }
+        if let Some(facts) = app.areas.devices.facts.as_mut() {
+            facts.host_cores = 16;
+            facts.cpu_placement.cores = 16;
+            facts.cpu_placement.threads = 32;
+            facts.cpu_placement.cache = 16;
+        }
+    }),
     ("devices-usb", |app| {
         app.tab = on(CardId::Usb);
         if let Some(entry) = app.entry_mut("w11") {

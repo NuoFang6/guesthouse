@@ -49,7 +49,7 @@ pub fn facts_of(machine: &Machine) -> MachineFacts {
         cores: machine.cores,
         ram_gib: machine.ram_gib,
         vram_gib: machine.vram_gib,
-        vcache_pin: machine.vcache_pin,
+        vcache_pin: machine.fixed_pin(),
         own_card: machine.amd_gpu.clone(),
     }
 }
@@ -184,7 +184,7 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let second_instance = machine.has_gpu() && context.second_instance();
     let pc_cores = physical_cores(&context.cpus);
     let ram_limit = ram_limit_for(context, machine)?;
-    let vcache_threads = if machine.vcache_pin { preferred_cpus(&context.cpus).len() } else { 0 };
+    let vcache_threads = if machine.fixed_pin() { preferred_cpus(&context.cpus).len() } else { 0 };
     let others = other_machines(context);
     let own_disks = image
         .map(String::as_str)
@@ -203,8 +203,13 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let memory_taken = slot_taken.is_none() && machine.has_gpu() && memory_taken(context, None);
     let shared = SharedFacts::read(context, machine)?;
     let network_problems = network_start_problems(context, machine, &others);
+    let mut selected = facts_of(machine);
+    if machine.entire_cpu() {
+        // The manual core count may belong to a different host. Check this PC instead.
+        selected.cores = pc_cores;
+    }
     Ok(StartFacts {
-        machine: facts_of(machine),
+        machine: selected,
         settings_problems,
         missing_files,
         missing_disc,

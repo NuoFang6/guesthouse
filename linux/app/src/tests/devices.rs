@@ -633,31 +633,43 @@ fn a_zip_for_another_guest_cannot_replace_the_installed_copy() {
 }
 
 #[test]
-fn topology_changes_only_at_boot_and_placement_preserves_guest_size() {
-    use guesthouse_app_core::cpu_placement::Normal;
+fn entire_cpu_is_one_opt_in_and_only_its_mode_changes_live() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
     let mut facts = DevicesFacts::unknown("w11");
-    facts.cpu_placement.pairs = 16;
-    facts.cpu_placement.cache = 16;
     facts.cpu_placement.threads = 32;
     facts.cpu_placement.cores = 16;
     app.areas.devices.facts = Some(facts);
     let before = load(&app.context, "w11").unwrap();
-    assert!(!before.vcache_pin);
-    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::GuestSmt)));
+    let mode = |app: &App| {
+        area(app, 0).processor.unwrap().rows.into_iter().find_map(|r| match r {
+            DevicesRow::Choice(c) if c.key == DevicesChoice::CpuPlacement => Some(c),
+            _ => None,
+        })
+    };
+    let toggle = || devices(DevicesAction::Toggle(DevicesSwitch::EntireCpu));
+    assert!(mode(&app).is_none());
+    act(&mut app, toggle());
     run_jobs(&mut app);
-    assert!(load(&app.context, "w11").unwrap().cpu_placement.smt);
+    let choice = mode(&app).unwrap();
+    assert_eq!(choice.labels, ["Standard", "Automatic"]);
+    assert_eq!(choice.chosen, 0);
+    act(&mut app, devices(DevicesAction::Step(DevicesStepper::Cores, 1)));
+    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::VcachePin)));
     app.entry_mut("w11").unwrap().status.state = State::Running;
-    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::GuestSmt)));
+    act(&mut app, toggle());
     assert!(app.jobs.whats().is_empty());
     act(&mut app, devices(DevicesAction::Choose(DevicesChoice::CpuPlacement, 1)));
     run_jobs(&mut app);
-    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::PreferCache)));
-    run_jobs(&mut app);
+    assert_eq!(mode(&app).unwrap().chosen, 1);
     let mut expected = before;
-    expected.cpu_placement.smt = true;
-    expected.cpu_placement.normal = Normal::Shared;
-    expected.cpu_placement.prefer_cache = true;
+    expected.cpu_placement.entire_cpu = true;
+    expected.cpu_placement.automatic = true;
+    assert_eq!(load(&app.context, "w11").unwrap(), expected);
+    app.entry_mut("w11").unwrap().status.state = State::Off;
+    act(&mut app, toggle());
+    run_jobs(&mut app);
+    assert!(mode(&app).is_none());
+    expected.cpu_placement.entire_cpu = false;
     assert_eq!(load(&app.context, "w11").unwrap(), expected);
 }

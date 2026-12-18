@@ -14,28 +14,26 @@ use std::time::Duration;
 pub const WATCH: &str = "cpu-placement-watch";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Normal {
-    #[default]
-    Startup,
-    Shared,
-    Physical,
-}
-
-impl Normal {
-    pub const ALL: [Self; 3] = [Self::Startup, Self::Shared, Self::Physical];
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Placement {
-    pub smt: bool,
-    pub normal: Normal,
-    pub prefer_cache: bool,
+    pub entire_cpu: bool,
+    pub automatic: bool,
 }
+
 impl Placement {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+impl Machine {
+    pub fn entire_cpu(&self) -> bool {
+        self.cpu_placement.entire_cpu && !self.android()
+    }
+
+    /// Manual settings remain saved while the full CPU override is active.
+    pub(crate) fn fixed_pin(&self) -> bool {
+        self.vcache_pin && !self.entire_cpu()
     }
 }
 
@@ -43,7 +41,6 @@ impl Placement {
 pub struct Facts {
     pub threads: usize,
     pub cores: usize,
-    pub pairs: usize,
     pub cache: usize,
     pub effective: Option<String>,
 }
@@ -58,6 +55,10 @@ fn allowed(path: &Path) -> Option<Vec<u32>> {
 /// Ignore offline CPUs, IDs outside this process's cpuset and reserved threads.
 fn available(context: &Context) -> Vec<u32> {
     let mut allowed = allowed(&context.processes.join("self")).unwrap_or_default();
+    if let Ok(online) = fs::read_to_string(context.cpus.join("online")) {
+        let online = parse_list(&online);
+        allowed.retain(|cpu| online.contains(cpu));
+    }
     let taken = taken_cpus(context);
     allowed.retain(|cpu| !taken.contains(cpu));
     allowed
@@ -70,38 +71,42 @@ fn capacities(root: &Path, allowed: &[u32]) -> Facts {
     Facts {
         threads: allowed.len(),
         cores: groups.len(),
-        pairs: groups.iter().filter(|group| group.len() == 2).count(),
         cache: if larger < allowed.len() { larger } else { 0 },
         effective: None,
     }
 }
 
 pub fn facts(context: &Context, machine: &Machine) -> Facts {
-    let mut f = capacities(&context.cpus, &available(context));
-    if Controller::enabled(machine) {
-        f.effective = vcpu_control::status::<Controller>(context, machine)
+    if !Controller::enabled(machine) {
+        return Facts::default();
     }
+    let mut f = capacities(&context.cpus, &available(context));
+    f.effective = vcpu_control::status::<Controller>(context, machine);
     f
 }
 
-/// The saved count stays in cores. Expanding it into vCPUs is a boot option only.
+/// Recompute on each boot. A mixed or restricted CPU set cannot be represented
+/// as uniform SMT pairs. Give it one virtual core per allowed logical CPU.
+pub(crate) fn topology(context: &Context, machine: &Machine) -> (u32, bool) {
+    if !machine.entire_cpu() {
+        return (machine.cores, false);
+    }
+    let allowed = available(context);
+    let groups = cores_of(&context.cpus, &allowed);
+    let pairs = !groups.is_empty() && groups.iter().all(|g| g.len() == 2);
+    (allowed.len() as u32, pairs)
+}
+
 pub(crate) fn problem(context: &Context, machine: &Machine) -> Option<String> {
-    let choice = machine.cpu_placement;
-    if machine.android() || machine.vcache_pin || (!choice.smt && choice.normal != Normal::Physical) {
+    if !machine.entire_cpu() {
         return None;
     }
-    let f = capacities(&context.cpus, &available(context));
-    let cores = machine.cores as usize;
-    if choice.smt && (cores > f.pairs || machine.cores.checked_mul(2).is_none()) {
-        return Some(format!(
-            "Only {} cores have two available threads. Reduce Cores or turn off guest SMT.",
-            f.pairs
-        ));
-    }
-    if choice.normal == Normal::Physical && (choice.smt || cores > f.cores) {
-        return Some("One thread per core needs enough separate cores and guest SMT off.".into());
-    }
-    None
+    let least = crate::limits::cores_range(context, machine).0;
+    (topology(context, machine).0 < least).then(|| {
+        format!(
+            "At least {least} available threads are required. Free more threads or turn off full CPU use."
+        )
+    })
 }
 
 pub fn start(context: &Context, machine: &Machine) {
@@ -149,8 +154,6 @@ struct Controller {
     demand: Demand,
     eligible: Vec<u32>,
     cache: Vec<u32>,
-    physical: Vec<u32>,
-    mode: Normal,
     refresh: u8,
 }
 
@@ -158,8 +161,7 @@ impl Policy for Controller {
     type Value = Vec<u32>;
     const NAME: &'static str = WATCH;
     fn enabled(machine: &Machine) -> bool {
-        let choice = machine.cpu_placement;
-        !machine.android() && !machine.vcache_pin && (choice.normal != Normal::Startup || choice.prefer_cache)
+        machine.entire_cpu()
     }
     fn read(path: &Path) -> Option<Self::Value> {
         allowed(path)
@@ -179,34 +181,25 @@ impl Policy for Controller {
         if threads.iter().any(|t| &t.original != first) {
             return Err("Existing per-thread assignments take precedence".into());
         }
-        if self.refresh == 0 || self.mode != choice.normal || elapsed > Duration::from_secs(3) {
+        if self.refresh == 0 || elapsed > Duration::from_secs(3) {
             let mut eligible = available(context);
             eligible.retain(|cpu| first.contains(cpu));
             if eligible.is_empty() {
                 return Err("No eligible host CPUs".into());
             }
-            if eligible != self.eligible || self.mode != choice.normal {
+            if eligible != self.eligible {
                 self.demand = Demand::default();
-                self.mode = choice.normal;
                 self.eligible = eligible;
-                self.physical = cores_of(&context.cpus, &self.eligible)
-                    .into_iter()
-                    .filter_map(|g| g.first().copied())
-                    .collect();
-                self.physical.sort_unstable();
                 let cache = vcache_cpus(&context.cpus);
-                self.cache = cache.into_iter().filter(|cpu| self.normal().contains(cpu)).collect();
-                if self.cache.len() == self.normal().len() {
+                self.cache = cache.into_iter().filter(|cpu| self.eligible.contains(cpu)).collect();
+                if self.cache.len() == self.eligible.len() {
                     self.cache.clear()
                 }
             }
             self.refresh = 5;
         }
         self.refresh -= 1;
-        if choice.normal == Normal::Physical && threads.len() > self.physical.len() {
-            return Err("Not enough separate host cores for these vCPUs".into());
-        }
-        let runtime = if choice.prefer_cache && !self.cache.is_empty() {
+        let runtime = if choice.automatic && !self.cache.is_empty() {
             threads.iter().try_fold(0u64, |sum, t| {
                 let line = fs::read_to_string(t.path.join("schedstat")).ok()?;
                 sum.checked_add(line.split_whitespace().next()?.parse().ok()?)
@@ -215,18 +208,12 @@ impl Policy for Controller {
             None
         };
         let narrow = self.demand.sample(runtime, elapsed, self.cache.len());
-        let mask = if narrow {
-            &self.cache
-        } else if choice.normal == Normal::Startup {
-            first
-        } else {
-            self.normal()
-        };
+        let mask = if narrow { &self.cache } else { &self.eligible };
         let why = if narrow {
             "Larger L3 active"
-        } else if choice.prefer_cache && self.cache.is_empty() {
+        } else if choice.automatic && self.cache.is_empty() {
             "No distinct larger L3"
-        } else if choice.prefer_cache && runtime.is_none() {
+        } else if choice.automatic && runtime.is_none() {
             "No load sample"
         } else {
             "Normal placement"
@@ -235,11 +222,6 @@ impl Policy for Controller {
             vec![mask.clone(); threads.len()],
             format!("{} vCPUs · {} eligible threads · {why}", threads.len(), mask.len()),
         ))
-    }
-}
-impl Controller {
-    fn normal(&self) -> &Vec<u32> {
-        if self.mode == Normal::Physical { &self.physical } else { &self.eligible }
     }
 }
 
@@ -277,9 +259,21 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("core_cpus_list"), group).unwrap();
         }
-        let f = capacities(&ctx.cpus, &[0, 1, 2, 5]);
-        assert_eq!((f.threads, f.cores, f.pairs), (4, 3, 1));
-        let f = capacities(&ctx.cpus, &[0, 1, 2, 4, 5]);
-        assert_eq!((f.threads, f.cores, f.pairs), (5, 3, 2));
+        let mut machine = Machine::new("win", "Win", "disk", "vars");
+        machine.cpu_placement.entire_cpu = true;
+        fs::create_dir_all(ctx.processes.join("self")).unwrap();
+        let set = |ids: &str| {
+            fs::write(ctx.processes.join("self/status"), format!("Cpus_allowed_list: {ids}")).unwrap()
+        };
+        set("0-1,4-5");
+        assert_eq!(topology(&ctx, &machine), (4, true));
+        set("0-2,4-5");
+        assert_eq!(topology(&ctx, &machine), (5, false));
+        fs::write(ctx.cpus.join("online"), "0-2,5").unwrap();
+        assert_eq!(topology(&ctx, &machine), (4, false));
+        set("0");
+        assert!(problem(&ctx, &machine).is_some());
+        machine.cpu_placement.entire_cpu = false;
+        assert_eq!(topology(&ctx, &machine), (machine.cores, false));
     }
 }

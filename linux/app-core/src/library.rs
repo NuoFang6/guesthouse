@@ -271,7 +271,7 @@ fn planned(context: &Context, new: &NewMachine) -> Machine {
 
 /// The cores of the machines pinned to the V-Cache cores.
 fn pinned_cores(context: &Context) -> u32 {
-    load_all(context).0.iter().filter(|machine| machine.vcache_pin).map(|machine| machine.cores).sum()
+    load_all(context).0.iter().filter(|machine| machine.fixed_pin()).map(|machine| machine.cores).sum()
 }
 
 /// Makes a machine's folder, disk and firmware file. Installing Windows is a task of its own.
