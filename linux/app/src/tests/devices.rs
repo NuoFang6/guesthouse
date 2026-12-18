@@ -703,9 +703,25 @@ fn usb_alias_editor_saves_cancels_and_resets_without_attachment() {
     let card = area(&app, 0).usb.unwrap();
     let row = note(&card, "usb-usb-1-3").unwrap();
     assert_eq!(row.title, "Desk sensor");
+    // Even in a narrow row, the full VID:PID comes first beneath the alias.
+    assert!(row.subtitle.starts_with("abcd:0001"));
     assert!(row.subtitle.contains("Sensor"));
     assert!(field(&app).is_none());
-    assert!(app.areas.devices.usb.facts.as_ref().unwrap().attached.is_empty());
+    let check_identity = |app: &App| {
+        let row = note(&area(app, 0).usb.unwrap(), "usb-usb-1-3").unwrap();
+        assert_eq!(row.title, "Desk sensor");
+        assert!(row.subtitle.starts_with("abcd:0001"));
+        assert!(row.subtitle.contains("Sensor"));
+    };
+    let attached = &mut app.areas.devices.usb.facts.as_mut().unwrap().attached;
+    assert!(attached.is_empty());
+    attached.insert("usb-1-3".into());
+    check_identity(&app);
+    app.areas.devices.usb.facts.as_mut().unwrap().attached.clear();
+    open(&mut app);
+    check_identity(&app);
+    open(&mut app);
+    check_identity(&app);
     open(&mut app);
     set(&mut app, "");
     assert_eq!(field(&app).unwrap().button.label, "Reset");
