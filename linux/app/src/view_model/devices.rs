@@ -438,6 +438,9 @@ fn usb(
         }
         let id = device.qemu_id();
         let inside = facts.is_some_and(|facts| facts.attached.contains(&id));
+        if device.instance.is_some() && state.new_device == device.instance {
+            notes.push("Just connected".into());
+        }
         let separator = if device.functions.is_empty() { ". " } else { " · " };
         let alias =
             facts.and_then(|f| f.labels.get(&id)).map(|a| a.text.as_str()).filter(|name| !name.is_empty());
@@ -483,7 +486,43 @@ fn usb(
                 button: button(button_label, DevicesAction::Take(field), changed && !state.saving),
                 error: value.err().map(|err| err.0),
             }));
+            if facts.is_some_and(|facts| facts.available(device)) {
+                use crate::actions::devices::usb::MAX_GROUP;
+                for function in device.functions.iter().copied().map(Some).chain([None]) {
+                    let label = function.map_or("Device info", |f| f.label());
+                    let selected = state.group.iter().find(|m| m.function == function);
+                    let here = selected.is_some_and(|m| m.device == *device);
+                    let mut choice = note(
+                        &format!("usb-role-{instance}-{label}"),
+                        label,
+                        if here {
+                            "In this group"
+                        } else if selected.is_some() {
+                            "Already chosen on another device"
+                        } else {
+                            "Local group"
+                        },
+                        "Group functions from one or more devices. This only selects their details on this PC.",
+                    );
+                    choice.buttons.push(button(
+                        if here { "Remove" } else { "Add" },
+                        DevicesAction::UsbGroupMember { id: device.qemu_id(), instance, role: label.into() },
+                        here || (selected.is_none() && state.group.len() < MAX_GROUP),
+                    ));
+                    rows.push(DevicesRow::Note(choice));
+                }
+            }
         }
+    }
+    if let Some(facts) = facts.filter(|_| !state.group.is_empty()) {
+        let mut group = note(
+            "usb-group",
+            "Local USB group",
+            &facts.summary(&state.group),
+            "Only this selection is kept. Unplugging a member clears the group. No media is captured.",
+        );
+        group.buttons.push(button("Clear", DevicesAction::ClearUsbGroup, true));
+        rows.push(DevicesRow::Note(group));
     }
     if facts.is_some() && rows.is_empty() {
         rows.push(DevicesRow::Note(note("usb-none", "Nothing is plugged in", "", "")));

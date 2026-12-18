@@ -222,6 +222,10 @@ pub fn act(app: &mut App, action: DevicesAction) {
         }
         DevicesAction::LookAtUsb => usb::read(app),
         DevicesAction::UsbInfo(id) => usb::edit(app, &machine, &id),
+        DevicesAction::UsbGroupMember { id, instance, role } => {
+            usb::choose(app, &machine, &id, instance, &role)
+        }
+        DevicesAction::ClearUsbGroup => app.areas.devices.usb.group.clear(),
         DevicesAction::Take(DevicesField::UsbAlias(instance)) => usb::save(app, &machine, instance),
         DevicesAction::LookAtApps => apps::try_again(app),
         DevicesAction::ShowAllApps => app.areas.devices.apps.show_all = true,

@@ -157,11 +157,20 @@ pub fn usb_devices(context: &Context) -> Vec<UsbDevice> {
 
 /// The ids of what is attached to the running VM. They're gone when it stops.
 pub fn attached_usb(context: &Context, machine: &Machine) -> BTreeSet<String> {
+    checked_attached_usb(context, machine).unwrap_or_default()
+}
+
+/// Distinguish an empty list from an unavailable monitor when checking a selection.
+pub fn checked_attached_usb(context: &Context, machine: &Machine) -> Option<BTreeSet<String>> {
     let command = Command::new("qom-list", json!({"path": "/machine/peripheral"}));
-    let answer = context.ask_monitor(slot_of(context, machine), &command);
-    let children = answer.as_ref().and_then(|found| found["return"].as_array().cloned()).unwrap_or_default();
-    let wanted = children.iter().filter(|child| child["type"] == QEMU_USB_TYPE);
-    wanted.filter_map(|child| Some(child["name"].as_str()?.to_owned())).collect()
+    let answer = context.ask_monitor(slot_of(context, machine), &command)?;
+    let mut ids = BTreeSet::new();
+    for child in answer.get("return")?.as_array()? {
+        if child.get("type")?.as_str()? == QEMU_USB_TYPE {
+            ids.insert(child.get("name")?.as_str()?.to_owned());
+        }
+    }
+    Some(ids)
 }
 
 /// The app opens the device and hands it to QEMU, as a jailed QEMU can't open one itself. The bus and

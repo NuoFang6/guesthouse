@@ -7,7 +7,9 @@ use crate::app::{App, Message};
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::tasks::State;
 use guesthouse_app_core::usb::alias::{Alias, aliases, save_alias};
-use guesthouse_app_core::usb::{UsbDevice, attach_usb, attached_usb, detach_usb, usb_devices};
+use guesthouse_app_core::usb::{
+    ReadOnlySelection, UsbDevice, UsbFunction, attach_usb, checked_attached_usb, detach_usb, usb_devices,
+};
 use guesthouse_ui::areas::placement::{CardId, tab_of};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +36,7 @@ pub struct UsbFacts {
     pub labels: BTreeMap<String, Alias>,
     /// The QEMU ids of what is attached.
     pub attached: BTreeSet<String>,
+    pub checked: bool,
 }
 
 /// What the area keeps of USB between messages.
@@ -42,6 +45,9 @@ pub struct UsbState {
     pub facts: Option<UsbFacts>,
     pub editing: Option<Editing>,
     pub saving: bool,
+    /// Local to the displayed machine. A selection confers no access.
+    pub group: Vec<Member>,
+    pub new_device: Option<u64>,
     reading: bool,
     /// The machine, and whether it ran and was busy, at the last read: a change reads again.
     asked_for: Option<(String, bool, bool)>,
@@ -55,7 +61,8 @@ pub fn tick(app: &mut App) {
     }
     let Some(entry) = app.current() else { return };
     let shown = (entry.machine.id.clone(), entry.status.state == State::Running, entry.status.busy);
-    if app.areas.devices.usb.asked_for.as_ref() != Some(&shown) {
+    let state = &app.areas.devices.usb;
+    if state.asked_for.as_ref() != Some(&shown) || !state.group.is_empty() {
         read(app);
     }
 }
@@ -72,7 +79,7 @@ pub fn read(app: &mut App) {
     }
     usb.reading = true;
     app.jobs.spawn(format!("usb devices {}", machine.id), move |context| {
-        let attached = if running { attached_usb(context, &machine) } else { BTreeSet::new() };
+        let attached = if running { checked_attached_usb(context, &machine) } else { Some(BTreeSet::new()) };
         let devices = usb_devices(context);
         let labels = aliases(context, &machine, &devices);
         Message::Devices(DevicesMsg::Usb(Box::new(UsbFacts {
@@ -80,7 +87,8 @@ pub fn read(app: &mut App) {
             running,
             devices,
             labels,
-            attached,
+            checked: attached.is_some(),
+            attached: attached.unwrap_or_default(),
         })))
     });
 }
@@ -92,6 +100,20 @@ pub fn took(app: &mut App, mut facts: UsbFacts) {
         .asked_for
         .as_ref()
         .is_some_and(|(id, running, _)| *id != facts.machine || *running != facts.running);
+    let old = usb.facts.as_ref().filter(|old| old.machine == facts.machine && old.running == facts.running);
+    usb.new_device = old.and_then(|old| {
+        let mut added = facts
+            .devices
+            .iter()
+            .filter(|device| !old.devices.iter().any(|other| other.instance == device.instance));
+        let one = added.next()?.instance?;
+        added.next().is_none().then_some(one)
+    });
+    // A replacement at the same address, a missing member or an unknown
+    // attachment state invalidates the whole group. Never pick a fallback.
+    if old.is_none() || usb.group.iter().any(|member| !facts.available(&member.device)) {
+        usb.group.clear();
+    }
     // Keep a temporary name only while the same enumeration is visible for this VM.
     if let Some(old) = usb.facts.as_ref().filter(|old| old.machine == facts.machine) {
         for device in &facts.devices {
@@ -119,6 +141,64 @@ pub fn took(app: &mut App, mut facts: UsbFacts) {
 fn device(app: &App, machine: &Machine, id: &str) -> Option<UsbDevice> {
     let facts = app.areas.devices.usb.facts.as_ref().filter(|facts| facts.machine == machine.id)?;
     facts.devices.iter().find(|device| device.qemu_id() == id).cloned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub device: UsbDevice,
+    pub function: Option<UsbFunction>,
+}
+
+impl Member {
+    pub fn label(&self) -> &'static str {
+        self.function.map_or("Device info", UsbFunction::label)
+    }
+}
+
+impl UsbFacts {
+    pub fn available(&self, device: &UsbDevice) -> bool {
+        ReadOnlySelection::select(device)
+            .refresh(&self.devices, self.checked.then_some(&self.attached))
+            .is_some()
+    }
+
+    pub fn summary(&self, members: &[Member]) -> String {
+        members
+            .iter()
+            .map(|member| {
+                let device = &member.device;
+                let alias =
+                    self.labels.get(&device.qemu_id()).map(|a| a.text.as_str()).filter(|a| !a.is_empty());
+                format!("{} · {}", member.label(), alias.unwrap_or(&device.name))
+            })
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
+}
+
+pub const MAX_GROUP: usize = 4;
+
+/// Recheck the open row and the observed enumeration before changing a role.
+pub fn choose(app: &mut App, machine: &Machine, id: &str, instance: u64, role: &str) {
+    let state = &mut app.areas.devices.usb;
+    let Some(facts) = state.facts.as_ref().filter(|f| f.machine == machine.id) else { return };
+    let Some(edit) = state.editing.as_ref().filter(|edit| edit.machine == machine.id) else { return };
+    let device = &edit.device;
+    if device.qemu_id() != id || device.instance != Some(instance) || !facts.available(device) {
+        return;
+    }
+    let function = device.functions.iter().copied().find(|f| f.label() == role);
+    let choice = Member { device: device.clone(), function };
+    if choice.label() != role {
+        return;
+    }
+    if let Some(index) = state.group.iter().position(|m| m.function == function) {
+        if state.group[index] == choice {
+            state.group.remove(index);
+        }
+    } else if state.group.len() < MAX_GROUP {
+        state.group.push(choice);
+    }
 }
 
 /// Attach: a device this user can't open first needs a step as root, and one this PC is using asks.

@@ -238,6 +238,14 @@ pub enum DevicesAction {
     LookAtUsb,
     #[cfg(target_os = "linux")]
     UsbInfo(String),
+    #[cfg(target_os = "linux")]
+    UsbGroupMember {
+        id: String,
+        instance: u64,
+        role: String,
+    },
+    #[cfg(target_os = "linux")]
+    ClearUsbGroup,
     /// Attach the USB device with this QEMU id, or detach it.
     AttachUsb(String),
     DetachUsb(String),
