@@ -31,4 +31,5 @@ slots = [{ role = "gamepad", match = "045e:028e", layout = { face = [304, 305, 3
 id = "example-printer"
 name = "Example label printer"
 windows_driver = true
+setup_instructions = "After attaching, open Printers & scanners in Windows and select the label printer. If it is missing, check Windows Update."
 slots = [{ role = "info", match = "abcd:0001" }]

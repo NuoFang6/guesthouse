@@ -369,3 +369,43 @@ fn windows_driver_hints_only_describe_a_single_exact_device() {
         assert!(Manifest::parse(&bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn usb_setup_is_local_and_only_references_a_declared_windows_installer() {
+    let sample = include_str!("../../../plugins/usb-profile-example/plugin.toml");
+    let original = Manifest::parse(sample).unwrap();
+    let profile = original.usb_profiles.last().unwrap();
+    assert!(profile.setup_instructions.as_deref().unwrap().starts_with("After attaching"));
+    assert!(profile.driver_installer.is_none());
+    let linked = sample
+        .replace("windows_driver = true", "windows_driver = true\ndriver_installer = \"bin/setup.exe\"");
+    let package = format!(
+        r#"{}
+[guest.windows]
+version = "1.0.0"
+run_once = [{{ program = "bin/setup.exe", args = [] }}]
+[guest.windows.sha256]
+"bin/setup.exe" = "{}"
+"bin/other.exe" = "{}"
+"#,
+        linked.replace("[\"usb-provider\"]", "[\"usb-provider\", \"guest-install\"]"),
+        "a".repeat(64),
+        "b".repeat(64)
+    );
+    let manifest = Manifest::parse(&package).unwrap();
+    assert_eq!(manifest.usb_profiles.last().unwrap().driver_installer.as_deref(), Some("bin/setup.exe"));
+    assert!(sentences(&manifest).join(" ").contains("Installer: bin/setup.exe"));
+    for invalid in [
+        linked,
+        package.replace("windows_driver = true", "windows_driver = false"),
+        package.replace("driver_installer = \"bin/setup.exe\"", "driver_installer = \"bin/other.exe\""),
+        package.replace("bin/setup.exe", "../setup.exe"),
+        package.replace(&"a".repeat(64), "bad-hash"),
+        package.replace(", \"guest-install\"", ""),
+        package.replace("After attaching", "First\\nSecond"),
+        package.replace("After attaching", &"a".repeat(221)),
+        sample.replace("windows_driver = true", "windows_driver = false"),
+    ] {
+        assert!(Manifest::parse(&invalid).is_err());
+    }
+}

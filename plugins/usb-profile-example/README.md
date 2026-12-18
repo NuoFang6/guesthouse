@@ -25,8 +25,36 @@ Run `python3 -B -m unittest discover -s tests` here to test the program against 
 
 ## Windows driver suggestion
 
-The last profile illustrates an exact device match with example IDs. Change the two IDs
-and the label to a model you have verified before installing your own copy. The host
-matches this profile locally. It does not send the program a device event or allow it
-to install a driver. A host with the Windows driver UI may offer the user a separate
-physical attachment. The generic **Identify device** profile still needs explicit sharing.
+The final profile provides setup instructions only. It needs just `usb-provider`.
+Replace `abcd:0001`, the model and the instructions with details you have verified.
+The host can show this text in **Read only** for a single matching device. Matching
+sends the plugin no event. **Attach** hands the real device to Windows, which
+chooses the driver. The generic **Identify device** profile still needs explicit sharing.
+
+### Optional installer
+
+Use this only if you have a trusted, redistributable driver package with a signed
+driver and an unattended installer. The example ships none. To adapt the manifest,
+
+1. Change the top-level capabilities to `["usb-provider", "guest-install"]`.
+2. Add `driver_installer = "bin/setup.exe"` inside the Windows driver profile.
+3. Place the installer at `guest/windows/bin/setup.exe`. Append these tables,
+   replacing the placeholder with the first column from
+   `sha256sum guest/windows/bin/setup.exe`. List each additional payload file too.
+
+```toml
+[guest.windows]
+version = "1.0.0"
+run_once = [{ program = "bin/setup.exe", args = [] }]
+
+[guest.windows.sha256]
+"bin/setup.exe" = "REPLACE_WITH_64_LOWERCASE_HEX_DIGITS"
+```
+
+Review the arguments and files in **Windows installation** before approving the
+plugin. The installer runs as SYSTEM when Guesthouse provisions the Windows
+payload at VM startup, even if the device is absent. A changed payload can run
+it again. USB matching and **Attach** never launch it. Check Device Manager
+after attachment. **Detach** returns the hardware to Linux. Removing the plugin
+removes its managed files, while installed drivers may need their own uninstaller.
+See [Windows payloads](../../docs/plugins.md#a-windows-payload) for details.
