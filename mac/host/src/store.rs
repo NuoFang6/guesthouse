@@ -192,6 +192,10 @@ struct Settings {
     /// (`set_memory_give_back`).
     #[serde(default)]
     memory_give_back: bool,
+    /// Paravirtual host-swap size in MiB for a Linux machine (`ram-swap` block device).
+    /// Absent or `Some(0)` disables it (`set_host_swap_mb`).
+    #[serde(default)]
+    host_swap_mb: Option<u64>,
     /// Host folder shared with this machine, or absent for none.
     #[serde(default)]
     shared_folder: Option<String>,
@@ -300,6 +304,9 @@ pub struct Machine {
     /// Whether a Linux machine gives its guest's free memory back to the Mac (`memory_give_back`):
     /// its start then needs less memory free than its whole size.
     pub memory_give_back: bool,
+    /// Paravirtual host-swap size in MiB for a Linux machine (`host_swap_mb`), when configured.
+    #[serde(default)]
+    pub host_swap_mb: Option<u64>,
     /// Whether a Linux machine's processors run in x86's memory ordering from its next start (`tso`).
     pub tso: bool,
     pub pause_on_sleep: bool,
@@ -419,6 +426,8 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         None => (settings.frames, settings.qmp),
     };
     let memory_give_back = settings.kind == crate::launch::LINUX && settings.memory_give_back;
+    let host_swap_mb =
+        if settings.kind == crate::launch::LINUX { settings.host_swap_mb.filter(|&mb| mb > 0) } else { None };
     let tso = settings.kind == crate::launch::LINUX && settings.tso;
     let shared_folder = settings.shared_folder.filter(|path| !path.is_empty());
     let virtiofs_folder = shared_folder
@@ -477,6 +486,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         sound: settings.sound,
         start_with_pc: settings.start_with_pc,
         memory_give_back,
+        host_swap_mb,
         tso,
         pause_on_sleep: settings.pause_on_sleep,
         on_close: settings.on_close,
@@ -539,7 +549,7 @@ pub fn set_allow_mcp(machines: &Path, id: &str, on: bool) -> Result<(), String> 
 }
 
 mod linux_switches;
-pub use linux_switches::{set_memory_give_back, set_tso};
+pub use linux_switches::{set_host_swap_mb, set_memory_give_back, set_tso};
 
 pub fn set_on_close(machines: &Path, id: &str, action: OnClose) -> Result<(), String> {
     update_settings_json(machines, id, |settings| {
@@ -828,7 +838,13 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
             && settings.network.mode == crate::network::NetworkMode::Nat
             && settings.large_mtu,
         memory_give_back: settings.kind == crate::launch::LINUX && settings.memory_give_back,
+        host_swap_mb: if settings.kind == crate::launch::LINUX {
+            crate::launch::host_swap_mb_override().or(settings.host_swap_mb).unwrap_or(0)
+        } else {
+            0
+        },
         kosm_rom: Some(folder.join(crate::launch::KOSM_ROM_FILE)).filter(|rom| rom.is_file()),
+        hostmem_mb: 0,
         host_socket: run_dir.join("host.sock"),
         host_control: run_dir.join("control.sock"),
         cores: settings.cores,

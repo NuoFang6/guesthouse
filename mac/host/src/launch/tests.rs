@@ -11,7 +11,9 @@ fn launch() -> Launch {
         tso: false,
         large_mtu: false,
         memory_give_back: false,
+        host_swap_mb: 0,
         kosm_rom: Some("/m/win/kosmfb.rom".into()),
+        hostmem_mb: 0,
         cores: 4,
         memory_mb: 6144,
         disk: "/m/win/win.img".into(),
@@ -953,4 +955,105 @@ fn app_windows_port_is_local_and_opt_in_for_windows_only() {
     assert!(args.contains(&"virtserialport,chardev=apps,name=com.ruxn.guesthouse.apps".into()));
     vm.kind = LINUX.into();
     assert!(!qemu_args(&vm).iter().any(|a| a.contains("chardev=apps")));
+}
+
+#[test]
+fn linux_hostmem_emits_property_without_moving_pci_slots_and_windows_never_does() {
+    let linux_plain = Launch { kind: LINUX.into(), hostmem_mb: 0, ..launch() };
+    let linux_hostmem = Launch { hostmem_mb: DEFAULT_HOSTMEM_MB, ..linux_plain.clone() };
+    let plain_args = qemu_args(&linux_plain);
+    let hm_args = qemu_args(&linux_hostmem);
+
+    // Same argument count and identical order — only pvg-fwd's own property list changes, so every
+    // PCI device keeps its exact slot.
+    assert_eq!(plain_args.len(), hm_args.len());
+    let pvg_idx = plain_args.iter().position(|a| a.starts_with("pvg-fwd")).unwrap();
+    assert_eq!(plain_args[..pvg_idx], hm_args[..pvg_idx]);
+    assert_eq!(plain_args[pvg_idx + 1..], hm_args[pvg_idx + 1..]);
+    assert!(!plain_args[pvg_idx].contains("hostmem-size="));
+    assert_eq!(hm_args[pvg_idx], format!("{},hostmem-size={}M", plain_args[pvg_idx], DEFAULT_HOSTMEM_MB));
+
+    // Windows and non-Linux kinds never emit hostmem-size=, even when hostmem_mb is non-zero.
+    for kind in [WINDOWS, "Linux", "other"] {
+        let vm = Launch { kind: kind.into(), hostmem_mb: DEFAULT_HOSTMEM_MB, ..launch() };
+        assert!(!qemu_args(&vm).iter().any(|a| a.contains("hostmem-size=")), "{kind}");
+    }
+
+    // Resolution helper defaults to 2048 MiB for Linux when supported, honors valid overrides, and
+    // is always 0 for Windows or unsupported QEMU.
+    assert_eq!(hostmem_mb_with_override(LINUX, true, None), DEFAULT_HOSTMEM_MB);
+    assert_eq!(hostmem_mb_with_override(LINUX, true, Some("0")), 0);
+    assert_eq!(hostmem_mb_with_override(LINUX, true, Some("512")), 512);
+    assert_eq!(hostmem_mb_with_override(LINUX, true, Some("4096")), 4096);
+    assert_eq!(hostmem_mb_with_override(LINUX, true, Some("300")), DEFAULT_HOSTMEM_MB);
+    assert_eq!(hostmem_mb_with_override(LINUX, false, Some("2048")), 0);
+    assert_eq!(hostmem_mb_with_override(WINDOWS, true, Some("2048")), 0);
+}
+
+#[test]
+fn host_swap_appends_after_balloon_and_preserves_pci_slots_for_linux_only() {
+    let linux = Launch {
+        kind: LINUX.into(),
+        cores: 8,
+        tso: true,
+        memory_give_back: true,
+        tpm_socket: Some("/s/Run/win/tpm.sock".into()),
+        extra_disks: vec![ExtraDiskLaunch {
+            path: "/m/win/extra.img".into(),
+            read_only: false,
+            controller: DiskController::Nvme,
+        }],
+        ..launch()
+    };
+    let without = qemu_args(&linux);
+    assert!(!without.iter().any(|a| a.contains("ram-swap") || a.contains("hswap")));
+
+    let with_swap = qemu_args(&Launch { host_swap_mb: 2048, ..linux.clone() });
+    let mut want = without.clone();
+    want.extend(
+        [
+            "-object",
+            "iothread,id=hswap-io,poll-max-ns=0",
+            "-blockdev",
+            "driver=ram-swap,node-name=hswap,size=2147483648,discard=unmap",
+            "-device",
+            "virtio-blk-pci,id=hswap-blk,drive=hswap,serial=guesthouse-swap,num-queues=4,iothread=hswap-io,logical_block_size=4096,physical_block_size=16384,discard_granularity=4096,write-cache=off",
+        ]
+        .map(String::from),
+    );
+    assert_eq!(with_swap, want);
+
+    // Every existing device (including BALLOON_DEVICE) stays in its exact position before hswap.
+    let balloon_pos = with_swap.iter().position(|a| a == BALLOON_DEVICE).unwrap();
+    let hswap_pos = with_swap.iter().position(|a| a.contains("id=hswap-blk")).unwrap();
+    assert!(hswap_pos > balloon_pos);
+
+    // Single-core machine clamps num-queues to 1; 0 cores also clamps to 1.
+    let one_core = qemu_args(&Launch { cores: 1, host_swap_mb: 512, ..linux.clone() });
+    assert!(one_core.contains(&"driver=ram-swap,node-name=hswap,size=536870912,discard=unmap".into()));
+    assert!(one_core.iter().any(|a| a.contains("serial=guesthouse-swap,num-queues=1,iothread=hswap-io")));
+
+    // Non-Linux kinds never receive the host-swap device even if host_swap_mb > 0.
+    for kind in [WINDOWS, "Linux", "other"] {
+        let other = Launch { kind: kind.into(), host_swap_mb: 2048, ..launch() };
+        assert!(!qemu_args(&other).iter().any(|a| a.contains("ram-swap") || a.contains("hswap")), "{kind}");
+    }
+}
+
+#[test]
+fn hostmem_and_host_swap_work_together_on_linux_without_moving_existing_slots() {
+    let linux = Launch {
+        kind: LINUX.into(),
+        cores: 4,
+        memory_give_back: true,
+        hostmem_mb: DEFAULT_HOSTMEM_MB,
+        host_swap_mb: 4096,
+        ..launch()
+    };
+    let args = qemu_args(&linux);
+    assert!(args.iter().any(|a| a.starts_with("pvg-fwd") && a.contains("hostmem-size=2048M")));
+    assert!(args.contains(&"driver=ram-swap,node-name=hswap,size=4294967296,discard=unmap".into()));
+    let balloon_pos = args.iter().position(|a| a == BALLOON_DEVICE).unwrap();
+    let hswap_pos = args.iter().position(|a| a.contains("id=hswap-blk")).unwrap();
+    assert!(hswap_pos > balloon_pos);
 }

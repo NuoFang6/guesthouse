@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: s3k000 <144541403+s3k000@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:30:00 +0100
+Subject: hw/display: pvg-fwd: BAR 2 host-backed shared memory aperture
+
+Add an optional hostmem-size property to pvg-fwd (default 0) that, when
+non-zero on a kosm-only=on device whose graphics process advertises
+PVG_FWD_KOSM_HOSTMEM_BIT in READY and whose Hypervisor.framework host
+supports at least 40-bit IPAs, exposes a lazy-faulted anonymous POSIX
+shared memory aperture as 64-bit prefetchable BAR 2.
+
+The backing shm descriptor is sent to the graphics process in a
+PVG_FWD_HOSTMEM message right after PVG_FWD_DOORBELL, and BAR 2's mapped
+GPA is synchronized via PVG_FWD_HOSTMEM_GPA on PCI config writes and
+before each PVG_FWD_SETUP_KOSM. BAR 4 page 1 gains HOSTMEM_SIZE (0x30),
+DISCARD_OFF (0x38), and DISCARD_LEN (0x40) registers so the guest can
+discard unused ranges via ram_block_discard_range(); device reset
+discards the full aperture after PVG_FWD_RESET completes.
+---
+ hw/display/pvg-fwd.c    | 193 +++++++++++++++++++++++++++++++++++++++++++++++-
+ hw/display/trace-events |   2 +
+ target/arm/hvf/hvf.c    |  15 ++++
+ 3 files changed, 209 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/pvg-fwd.c b/hw/display/pvg-fwd.c
+index d8cfe33..937b104 100644
+--- a/hw/display/pvg-fwd.c
++++ b/hw/display/pvg-fwd.c
+@@ -59,10 +59,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(PvgFwdState, PVG_FWD)
+  * process. Page 1 holds the registers below, which QEMU keeps.
+  */
+ #define PVG_FWD_BAR_KOSM        4
++#define PVG_FWD_BAR_HOSTMEM     2
+ #define PVG_FWD_KOSM_PAGE       (16 * KiB)
+ #define PVG_FWD_KOSM_VECTOR     2
+ #define PVG_FWD_KOSM_VECTORS    4
+ #define PVG_FWD_KOSM_READY_BIT  1       /* READY's c: the process takes it */
++#define PVG_FWD_KOSM_HOSTMEM_BIT 4      /* READY's c: the process takes hostmem */
++
++#define PVG_FWD_HOSTMEM_MIN     (256 * MiB)
++#define PVG_FWD_HOSTMEM_MAX     (16 * GiB)
++#define PVG_FWD_HOSTMEM_DISCARD_MAX (64 * MiB)
+ 
+ #define PVG_FWD_KOSM_ID         0x00    /* ro: PVG_FWD_KOSM_ID_VALUE */
+ #define PVG_FWD_KOSM_KBLOCK     0x08    /* rw: the kernel block's address */
+@@ -70,7 +76,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(PvgFwdState, PVG_FWD)
+ #define PVG_FWD_KOSM_DEVPAGE    0x18    /* rw: the device page's address */
+ #define PVG_FWD_KOSM_SETUP      0x20    /* wo: any write sends the three on */
+ #define PVG_FWD_KOSM_STATUS     0x28    /* ro: PVG_FWD_KOSM_STATUS_* */
+-#define PVG_FWD_KOSM_REGS       0x30
++#define PVG_FWD_KOSM_HOSTMEM_SIZE 0x30  /* ro: BAR 2 hostmem size in bytes */
++#define PVG_FWD_KOSM_DISCARD_OFF 0x38   /* rw: byte offset in BAR 2 to discard */
++#define PVG_FWD_KOSM_DISCARD_LEN 0x40   /* wo: length in bytes; write discards */
++#define PVG_FWD_KOSM_REGS       0x48
+ 
+ /*
+  * The device with Kosmodrom's part alone (the property kosm-only): the
+@@ -132,6 +141,8 @@ enum {
+     PVG_FWD_EARLY_FB  = 9,      /* Kosmodrom alone: the firmware's picture.
+                                    a: its guest address, 0 for none;
+                                    b: width | height << 32; c: its bytes */
++    PVG_FWD_HOSTMEM   = 10,     /* Kosmodrom BAR 2 shm: a: bytes; fd attached */
++    PVG_FWD_HOSTMEM_GPA = 11,   /* BAR 2 mapped GPA: a: gpa (0 unmapped); b: bytes */
+     /* From the process. */
+     PVG_FWD_REPLY     = 0x80,   /* b: the value read */
+     PVG_FWD_INTERRUPT = 0x81,   /* arg: the vector */
+@@ -188,6 +199,11 @@ struct PvgFwdState {
+     uint32_t fb_length;
+     uint32_t fb_depth;
+     bool fb_shown;
++
++    /* Kosmodrom BAR 2 host-backed shared memory aperture (hostmem-size). */
++    uint64_t hostmem_size;
++    uint64_t hostmem_gpa;
++    MemoryRegion hostmem_bar;
+ };
+ 
+ typedef struct PvgFwdBar {
+@@ -394,6 +410,77 @@ uint64_t __attribute__((weak)) pvg_fwd_counter_offset(void)
+     return 0;
+ }
+ 
++/*
++ * Maximum IPA width supported by Hypervisor.framework (target/arm/hvf/hvf.c
++ * provides the real one); 40 where there is no hvf.
++ */
++uint32_t pvg_fwd_max_ipa_bits(void);
++uint32_t __attribute__((weak)) pvg_fwd_max_ipa_bits(void)
++{
++    return 40;
++}
++
++static uint64_t pvg_fwd_hostmem_bar_gpa(PvgFwdState *s)
++{
++    PCIDevice *dev = PCI_DEVICE(s);
++    pcibus_t addr;
++
++    if (!s->hostmem_size) {
++        return 0;
++    }
++    addr = dev->io_regions[PVG_FWD_BAR_HOSTMEM].addr;
++    return addr == PCI_BAR_UNMAPPED ? 0 : (uint64_t)addr;
++}
++
++static void pvg_fwd_hostmem_gpa_sync(PvgFwdState *s, bool force)
++{
++    PvgFwdMessage msg;
++    Error *err = NULL;
++    uint64_t gpa;
++
++    if (!s->hostmem_size || !s->ioc || qatomic_read(&s->gone)) {
++        return;
++    }
++    gpa = pvg_fwd_hostmem_bar_gpa(s);
++    if (!force && gpa == s->hostmem_gpa) {
++        return;
++    }
++    s->hostmem_gpa = gpa;
++    trace_pvg_fwd_hostmem_gpa(gpa, s->hostmem_size);
++    msg = (PvgFwdMessage) {
++        .kind = PVG_FWD_HOSTMEM_GPA,
++        .a = gpa,
++        .b = s->hostmem_size,
++        .c = 0,
++    };
++    pvg_fwd_to_wire(&msg);
++    if (qio_channel_write_all(QIO_CHANNEL(s->ioc), (const char *)&msg,
++                              sizeof(msg), &err) < 0) {
++        pvg_fwd_lost(s, err);
++    }
++}
++
++static void pvg_fwd_hostmem_discard(PvgFwdState *s, uint64_t off, uint64_t len)
++{
++    size_t align = MAX((size_t)(16 * KiB), qemu_real_host_page_size());
++
++    assert(bql_locked());
++    if (!s->hostmem_size || !s->hostmem_bar.ram_block) {
++        return;
++    }
++    if (len == 0 || len > PVG_FWD_HOSTMEM_DISCARD_MAX) {
++        return;
++    }
++    if ((off & (align - 1)) || (len & (align - 1))) {
++        return;
++    }
++    if (off > s->hostmem_size || len > s->hostmem_size - off) {
++        return;
++    }
++    trace_pvg_fwd_hostmem_discard(off, len);
++    ram_block_discard_range(s->hostmem_bar.ram_block, off, len);
++}
++
+ /* Tells the process the counter offset, before each SETUP. */
+ static void pvg_fwd_kosm_clock(PvgFwdState *s)
+ {
+@@ -522,8 +609,12 @@ static uint64_t pvg_fwd_kosm_read(void *opaque, hwaddr offset, unsigned size)
+     case PVG_FWD_KOSM_KBLOCK:
+     case PVG_FWD_KOSM_KBLOCK_SIZE:
+     case PVG_FWD_KOSM_DEVPAGE:
++    case PVG_FWD_KOSM_DISCARD_OFF:
+         value = s->kosm_reg[offset / 8];
+         break;
++    case PVG_FWD_KOSM_HOSTMEM_SIZE:
++        value = s->hostmem_size;
++        break;
+     default:
+         value = 0;
+         break;
+@@ -550,6 +641,7 @@ static void pvg_fwd_kosm_write(void *opaque, hwaddr offset, uint64_t value,
+     case PVG_FWD_KOSM_KBLOCK:
+     case PVG_FWD_KOSM_KBLOCK_SIZE:
+     case PVG_FWD_KOSM_DEVPAGE:
++    case PVG_FWD_KOSM_DISCARD_OFF:
+         if (size == 8) {
+             s->kosm_reg[reg / 8] = value;
+         } else if (offset & 4) {
+@@ -558,6 +650,22 @@ static void pvg_fwd_kosm_write(void *opaque, hwaddr offset, uint64_t value,
+             s->kosm_reg[reg / 8] = deposit64(s->kosm_reg[reg / 8], 0, 32, value);
+         }
+         break;
++    case PVG_FWD_KOSM_DISCARD_LEN: {
++        uint64_t len;
++
++        if (size == 8) {
++            s->kosm_reg[reg / 8] = value;
++            len = value;
++        } else if (offset & 4) {
++            s->kosm_reg[reg / 8] = deposit64(s->kosm_reg[reg / 8], 32, 32, value);
++            len = s->kosm_reg[reg / 8];
++        } else {
++            s->kosm_reg[reg / 8] = deposit64(s->kosm_reg[reg / 8], 0, 32, value);
++            break;
++        }
++        pvg_fwd_hostmem_discard(s, s->kosm_reg[PVG_FWD_KOSM_DISCARD_OFF / 8], len);
++        break;
++    }
+     case PVG_FWD_KOSM_SETUP: {
+         PvgFwdMessage msg = {
+             .kind = PVG_FWD_SETUP_KOSM,
+@@ -575,6 +683,10 @@ static void pvg_fwd_kosm_write(void *opaque, hwaddr offset, uint64_t value,
+         if (qatomic_read(&s->gone)) {
+             break;
+         }
++        pvg_fwd_hostmem_gpa_sync(s, true);
++        if (qatomic_read(&s->gone)) {
++            break;
++        }
+         pvg_fwd_to_wire(&msg);
+         if (qio_channel_write_all(QIO_CHANNEL(s->ioc), (const char *)&msg,
+                                   sizeof(msg), &err) < 0) {
+@@ -665,6 +777,38 @@ static bool pvg_fwd_kosm_start(PvgFwdState *s, Error **errp)
+                                        0, errp) == 0;
+ }
+ 
++/* Allocates BAR 2 shared hostmem and sends its descriptor to the process. */
++static bool pvg_fwd_hostmem_start(PvgFwdState *s, PCIDevice *dev, Error **errp)
++{
++    PvgFwdMessage msg = {
++        .kind = PVG_FWD_HOSTMEM,
++        .a = s->hostmem_size,
++    };
++    struct iovec iov = { .iov_base = &msg, .iov_len = sizeof(msg) };
++    int fd;
++
++    fd = qemu_shm_alloc(s->hostmem_size, errp);
++    if (fd < 0) {
++        return false;
++    }
++    if (!memory_region_init_ram_from_fd(&s->hostmem_bar, OBJECT(dev),
++                                        TYPE_PVG_FWD "-hostmem",
++                                        s->hostmem_size, RAM_SHARED,
++                                        fd, 0, errp)) {
++        close(fd);
++        return false;
++    }
++    pci_register_bar(dev, PVG_FWD_BAR_HOSTMEM,
++                     PCI_BASE_ADDRESS_SPACE_MEMORY |
++                     PCI_BASE_ADDRESS_MEM_TYPE_64 |
++                     PCI_BASE_ADDRESS_MEM_PREFETCH,
++                     &s->hostmem_bar);
++    fd = memory_region_get_fd(&s->hostmem_bar);
++    pvg_fwd_to_wire(&msg);
++    return qio_channel_writev_full_all(QIO_CHANNEL(s->ioc), &iov, 1, &fd, 1,
++                                       0, errp) == 0;
++}
++
+ typedef struct PvgFwdRanges {
+     PvgFwdState *state;
+     /* NULL to count the ranges, set to send them. */
+@@ -777,6 +921,19 @@ static void pvg_fwd_realize(PCIDevice *dev, Error **errp)
+         error_setg(errp, "'socket' names the graphics process's socket");
+         return;
+     }
++    if (s->hostmem_size != 0) {
++        if (!s->kosm_only) {
++            error_setg(errp, "hostmem-size requires kosm-only=on");
++            return;
++        }
++        if (!is_power_of_2(s->hostmem_size) ||
++            s->hostmem_size < PVG_FWD_HOSTMEM_MIN ||
++            s->hostmem_size > PVG_FWD_HOSTMEM_MAX) {
++            error_setg(errp, "hostmem-size must be a power of 2 between "
++                       "256 MiB and 16 GiB");
++            return;
++        }
++    }
+     qemu_mutex_init(&s->lock);
+     qemu_cond_init(&s->replied);
+     address.u.q_unix.path = s->socket_path;
+@@ -786,6 +943,20 @@ static void pvg_fwd_realize(PCIDevice *dev, Error **errp)
+         return;
+     }
+ 
++    if (s->hostmem_size != 0) {
++        uint32_t max_ipa;
++
++        if (!(ready.c & PVG_FWD_KOSM_HOSTMEM_BIT)) {
++            warn_report("pvg-fwd: disabling hostmem-size (graphics process "
++                        "does not support hostmem)");
++            s->hostmem_size = 0;
++        } else if ((max_ipa = pvg_fwd_max_ipa_bits()) < 40) {
++            warn_report("pvg-fwd: disabling hostmem-size (host HVF max IPA "
++                        "size %u < 40 bits)", max_ipa);
++            s->hostmem_size = 0;
++        }
++    }
++
+     if (s->kosm_only) {
+         uint32_t width = ready.a & 0xffffffff, height = ready.a >> 32;
+ 
+@@ -815,6 +986,9 @@ static void pvg_fwd_realize(PCIDevice *dev, Error **errp)
+         if (!pvg_fwd_kosm_start(s, errp)) {
+             return;
+         }
++        if (s->hostmem_size != 0 && !pvg_fwd_hostmem_start(s, dev, errp)) {
++            return;
++        }
+         s->kosm = true;
+         s->kosm_status = PVG_FWD_KOSM_STATUS_READY;
+         s->vectors = PVG_FWD_KOSM_VECTORS;
+@@ -846,6 +1020,17 @@ static void pvg_fwd_realize(PCIDevice *dev, Error **errp)
+                        QEMU_THREAD_DETACHED);
+ }
+ 
++static void pvg_fwd_config_write(PCIDevice *dev, uint32_t address,
++                                 uint32_t val, int len)
++{
++    PvgFwdState *s = PVG_FWD(dev);
++
++    pci_default_write_config(dev, address, val, len);
++    if (s->hostmem_size) {
++        pvg_fwd_hostmem_gpa_sync(s, false);
++    }
++}
++
+ static void pvg_fwd_reset(Object *obj, ResetType type)
+ {
+     PvgFwdState *s = PVG_FWD(obj);
+@@ -855,6 +1040,10 @@ static void pvg_fwd_reset(Object *obj, ResetType type)
+         trace_pvg_fwd_reset();
+         pvg_fwd_call(s, msg);
+     }
++    if (s->hostmem_size && s->hostmem_bar.ram_block) {
++        ram_block_discard_range(s->hostmem_bar.ram_block, 0, s->hostmem_size);
++    }
++    s->hostmem_gpa = 0;
+     qatomic_set(&s->irq_pending, 0);
+     /* The guest's kernel sets it up again; the process drops what it had. */
+     memset(s->kosm_reg, 0, sizeof(s->kosm_reg));
+@@ -867,6 +1056,7 @@ static void pvg_fwd_reset(Object *obj, ResetType type)
+ static const Property pvg_fwd_properties[] = {
+     DEFINE_PROP_STRING("socket", PvgFwdState, socket_path),
+     DEFINE_PROP_BOOL("kosm-only", PvgFwdState, kosm_only, false),
++    DEFINE_PROP_SIZE("hostmem-size", PvgFwdState, hostmem_size, 0),
+ };
+ 
+ static void pvg_fwd_class_init(ObjectClass *klass, const void *data)
+@@ -886,6 +1076,7 @@ static void pvg_fwd_class_init(ObjectClass *klass, const void *data)
+     pci->device_id = PVG_FWD_DEVICE_ID;
+     pci->class_id = PCI_CLASS_DISPLAY_OTHER;
+     pci->realize = pvg_fwd_realize;
++    pci->config_write = pvg_fwd_config_write;
+ }
+ 
+ static const TypeInfo pvg_fwd_types[] = {
+diff --git a/hw/display/trace-events b/hw/display/trace-events
+index 4287d2b..fd3f395 100644
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -233,4 +233,6 @@ pvg_fwd_write(uint32_t bar, uint64_t offset, unsigned size, uint64_t value) "bar
+ pvg_fwd_interrupt(uint32_t vector) "vector=%u"
+ pvg_fwd_reset(void) ""
+ pvg_fwd_kosm_setup(uint64_t kblock, uint64_t devpage, uint64_t bytes) "kernel block 0x%"PRIx64" device page 0x%"PRIx64" bytes 0x%"PRIx64
++pvg_fwd_hostmem_gpa(uint64_t gpa, uint64_t bytes) "gpa 0x%"PRIx64" bytes 0x%"PRIx64
++pvg_fwd_hostmem_discard(uint64_t off, uint64_t len) "off 0x%"PRIx64" len 0x%"PRIx64
+ 
+diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
+index 246cc80..4e72582 100644
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -2328,6 +2328,21 @@ uint64_t pvg_fwd_counter_offset(void)
+     return hvf_state->vtimer_offset;
+ }
+ 
++/*
++ * Maximum IPA width supported by Hypervisor.framework, for pvg-fwd's BAR 2
++ * hostmem aperture gate.
++ */
++uint32_t pvg_fwd_max_ipa_bits(void);
++uint32_t pvg_fwd_max_ipa_bits(void)
++{
++    uint32_t max_ipa_size = 0;
++
++    if (hv_vm_config_get_max_ipa_size(&max_ipa_size) != HV_SUCCESS) {
++        return 0;
++    }
++    return max_ipa_size;
++}
++
+ static uint64_t hvf_vtimer_val_raw(void)
+ {
+     /*

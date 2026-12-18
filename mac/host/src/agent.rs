@@ -627,7 +627,25 @@ impl Agent {
                 qemu.display()
             );
         }
-        let mut launch = Launch { sound, tso, large_mtu, ..launch.clone() };
+        let hostmem_supported = launch.kind == launch::LINUX && crate::probe::qemu_has_hostmem(&qemu);
+        let hostmem_mb = if launch.hostmem_mb > 0 {
+            if hostmem_supported { launch.hostmem_mb } else { 0 }
+        } else {
+            launch::hostmem_mb_for(&launch.kind, hostmem_supported)
+        };
+        let host_swap_mb = if launch.host_swap_mb > 0 && crate::probe::qemu_has_ram_swap(&qemu) {
+            launch.host_swap_mb
+        } else {
+            if launch.host_swap_mb > 0 {
+                eprintln!(
+                    "guesthouse-agent: {id}: host_swap_mb={} requested, but {} does not support blockdev ram-swap: started without it",
+                    launch.host_swap_mb,
+                    qemu.display()
+                );
+            }
+            0
+        };
+        let mut launch = Launch { sound, tso, large_mtu, hostmem_mb, host_swap_mb, ..launch.clone() };
         if launch.secure_boot {
             let mut dirs = Vec::new();
             if let Some(qdir) = qemu.parent() {

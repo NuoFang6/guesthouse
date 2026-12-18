@@ -409,6 +409,48 @@ fn the_two_linux_switches_are_written_read_back_and_refused_for_windows() {
 }
 
 #[test]
+fn host_swap_mb_is_linux_only_persisted_and_clearable() {
+    let store = scratch();
+    let machines = store.join("Machines");
+    for (id, kind, extra) in [
+        ("lin", "linux", ""),
+        ("preset", "linux", r#", "host_swap_mb": 4096"#),
+        ("zero", "linux", r#", "host_swap_mb": 0"#),
+        ("win", "windows", r#", "host_swap_mb": 2048"#),
+    ] {
+        add_machine(
+            &machines,
+            id,
+            &format!(
+                r#"{{"name": "{id}", "kind": "{kind}", "cores": 2, "memory_mb": 2048, "disk": "d",
+                    "firmware_code": "c", "firmware_vars": "v"{extra}}}"#
+            ),
+        );
+    }
+    let read_pair = |id: &str| {
+        let m = find(&machines, id).unwrap();
+        (m.host_swap_mb, m.launch.unwrap().host_swap_mb)
+    };
+    assert_eq!(read_pair("lin"), (None, 0));
+    assert_eq!(read_pair("preset"), (Some(4096), 4096));
+    assert_eq!(read_pair("zero"), (None, 0));
+    assert_eq!(read_pair("win"), (None, 0));
+
+    set_host_swap_mb(&machines, "lin", Some(2048)).unwrap();
+    assert_eq!(read_pair("lin"), (Some(2048), 2048));
+    set_host_swap_mb(&machines, "lin", Some(0)).unwrap();
+    assert_eq!(read_pair("lin"), (None, 0));
+    set_host_swap_mb(&machines, "lin", Some(1024)).unwrap();
+    set_host_swap_mb(&machines, "lin", None).unwrap();
+    assert_eq!(read_pair("lin"), (None, 0));
+    let raw = fs::read_to_string(machines.join("lin").join(MACHINE_FILE)).unwrap();
+    assert!(!raw.contains("host_swap_mb"));
+
+    assert!(set_host_swap_mb(&machines, "win", Some(2048)).unwrap_err().contains("Linux"));
+    assert!(set_host_swap_mb(&machines, "nobody", Some(2048)).is_err());
+}
+
+#[test]
 fn a_windows_machine_starts_largest_first_and_remembers_screen_mode_without_duplicate_size() {
     let store = scratch();
     let folder = store.join("win");

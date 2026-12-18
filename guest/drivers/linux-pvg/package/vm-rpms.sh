@@ -148,7 +148,7 @@ kosm_ours=$(own_libraries "$q/opt/kosm-mesa/lib")
 g=$work/desktop
 mkdir -p "$g/usr/lib/systemd/system" "$g/usr/libexec/guesthouse" "$g/etc/guesthouse" "$g/etc/pam.d"
 cp "$t/desktop/guesthouse-desktop@.service" "$g/usr/lib/systemd/system/"
-for f in desktop-prepare weston-session first-start clipboard fex-ordering; do
+for f in desktop-prepare weston-session first-start clipboard fex-ordering guesthouse-hswap.sh; do
 	cp "$t/desktop/$f" "$g/usr/libexec/guesthouse/"
 	chmod 755 "$g/usr/libexec/guesthouse/$f"
 done
@@ -165,6 +165,8 @@ ln -s ../guesthouse-clipboard.service "$g/usr/lib/systemd/user/graphical-session
 mkdir -p "$g/usr/lib/systemd/system/multi-user.target.wants"
 cp "$t/desktop/guesthouse-fex-ordering.service" "$g/usr/lib/systemd/system/"
 ln -s ../guesthouse-fex-ordering.service "$g/usr/lib/systemd/system/multi-user.target.wants/"
+cp "$t/desktop/guesthouse-hswap.service" "$g/usr/lib/systemd/system/"
+ln -s ../guesthouse-hswap.service "$g/usr/lib/systemd/system/multi-user.target.wants/"
 # Steam quiet while a game runs, whichever Plasma: a KWin script for every account (on unless the
 # account turns it off) and the account's switch for it. Without KWin it is never read.
 mkdir -p "$g/usr/share/kwin/scripts" "$g/usr/bin"

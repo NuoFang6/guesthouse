@@ -84,6 +84,14 @@ pub const RNG_DEVICE: &str = "virtio-rng-pci,id=rng";
 /// back from the balloon what it needs before it runs out, so an inflated balloon never starves it.
 pub const BALLOON_DEVICE: &str = "virtio-balloon-pci,id=balloon,free-page-reporting=on,deflate-on-oom=on";
 
+/// Environment variable overriding `Launch::host_swap_mb` in development/lane tests.
+pub const HOST_SWAP_MB_ENV: &str = "GUESTHOUSE_HOST_SWAP_MB";
+
+/// Development-only override for `Launch::host_swap_mb`.
+pub fn host_swap_mb_override() -> Option<u64> {
+    crate::environment::text(HOST_SWAP_MB_ENV)?.trim().parse::<u64>().ok()
+}
+
 /// The option ROM of Kosmodrom's device, built by `mac/kosmfb`: in the machine's folder, or
 /// else beside QEMU's firmware, where the app has it. With neither the machine starts with no
 /// firmware picture, and the screen is dark until the guest's driver is up.
@@ -91,6 +99,28 @@ pub const KOSM_ROM_FILE: &str = "kosmfb.rom";
 
 /// Kosmodrom's half on the Mac, beside `guesthouse-pvg-host` (`mac/build-kosm-host.sh`).
 pub const KOSM_DYLIB: &str = "libkosm_host.dylib";
+
+/// Default BAR 2 shared hostmem size in MiB for Linux machines when QEMU supports `hostmem-size=`.
+pub const DEFAULT_HOSTMEM_MB: u64 = 2048;
+/// Environment variable overriding the Linux BAR 2 hostmem size in MiB (`0` disables it).
+pub const HOSTMEM_ENV: &str = "GUESTHOUSE_HOSTMEM_MB";
+
+/// Resolves the BAR 2 hostmem size in MiB for a machine of `kind` given whether QEMU supports
+/// `hostmem-size=`. Always `0` for non-Linux machines (including Windows).
+pub fn hostmem_mb_for(kind: &str, qemu_supports_hostmem: bool) -> u64 {
+    hostmem_mb_with_override(kind, qemu_supports_hostmem, std::env::var(HOSTMEM_ENV).ok().as_deref())
+}
+
+fn hostmem_mb_with_override(kind: &str, qemu_supports_hostmem: bool, env_override: Option<&str>) -> u64 {
+    if kind != LINUX || !qemu_supports_hostmem {
+        return 0;
+    }
+    match env_override.and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(0) => 0,
+        Some(mb) if mb.is_power_of_two() && (256..=16384).contains(&mb) => mb,
+        _ => DEFAULT_HOSTMEM_MB,
+    }
+}
 
 /// The firmware file (QEMU's `-fw_cfg`) a Linux guest reads its way to the GPU from. The Linux
 /// driver package's `graphics-from-mac` writes it into `/etc/guesthouse/graphics.conf` before the
@@ -248,8 +278,14 @@ pub struct Launch {
     /// has free back to the Mac, from `machine.json`'s `memory_give_back`. Not passed to other
     /// guests.
     pub memory_give_back: bool,
+    /// Paravirtual host-swap size in MiB for a Linux machine (`ram-swap` block device), from
+    /// `machine.json`'s `host_swap_mb` or `GUESTHOUSE_HOST_SWAP_MB`. Always `0` for non-Linux.
+    pub host_swap_mb: u64,
     /// Kosmodrom's option ROM (`KOSM_ROM_FILE`), where there is one.
     pub kosm_rom: Option<PathBuf>,
+    /// Size in MiB of Kosmodrom's BAR 2 shared hostmem aperture for Linux machines (`0` disables
+    /// it; never emitted for Windows).
+    pub hostmem_mb: u64,
     pub cores: u32,
     pub memory_mb: u64,
     pub disk: PathBuf,
@@ -679,6 +715,22 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         ]);
         add(&["-device", "ich9-ahci,id=sata", "-device", "ide-cd,drive=cd-sata,bus=sata.0"]);
     }
+    // Paravirtual host-swap for Linux: appended last, after BALLOON_DEVICE, so every existing PCI
+    // slot stays unchanged.
+    if linux && launch.host_swap_mb > 0 {
+        let bytes = launch.host_swap_mb.saturating_mul(1024 * 1024);
+        let queues = launch.cores.clamp(1, 4);
+        add(&[
+            "-object",
+            "iothread,id=hswap-io,poll-max-ns=0",
+            "-blockdev",
+            &format!("driver=ram-swap,node-name=hswap,size={bytes},discard=unmap"),
+            "-device",
+            &format!(
+                "virtio-blk-pci,id=hswap-blk,drive=hswap,serial=guesthouse-swap,num-queues={queues},iothread=hswap-io,logical_block_size=4096,physical_block_size=16384,discard_granularity=4096,write-cache=off"
+            ),
+        ]);
+    }
     args
 }
 
@@ -747,6 +799,9 @@ fn forwarding_device(launch: &Launch) -> String {
     let mut device = format!("pvg-fwd,id=pvg,socket={},kosm-only=on", value(&launch.host_socket));
     if let Some(rom) = &launch.kosm_rom {
         device += &format!(",romfile={}", value(rom));
+    }
+    if launch.kind == LINUX && launch.hostmem_mb > 0 {
+        device += &format!(",hostmem-size={}M", launch.hostmem_mb);
     }
     device
 }

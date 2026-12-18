@@ -16,13 +16,13 @@ use crate::bypass::{self, Bypass, memory, transport};
 use crate::display::Mode;
 use crate::export::{self, Shown, early};
 use crate::guest_memory::GuestMemory;
-use crate::guest_ram::{self, Shared};
+use crate::guest_ram::{self, HostMem, Shared};
 use crate::keep;
 use crate::process::{Exporter, Options, bind_private, modes, modes_asked, modes_text, save_pixels, send};
 use crate::wire::{self, Answer, MESSAGE_BYTES, Request};
 use guesthouse_basics::capped_line::read_capped_line;
 use std::fs;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -51,15 +51,15 @@ struct Greeted {
 fn greet(options: &Options, to_show: Sender<Shown>, interrupts: &Arc<AtomicU64>) -> io::Result<Greeted> {
     let taker = bypass::offered()
         .ok_or_else(|| io::Error::other("--kosm-only, but no libkosm_host.dylib that could be offered"))?;
-    let (from_qemu, shared, doorbell, later, feed) = match &options.resume {
+    let (from_qemu, shared, doorbell, hostmem, later, feed) = match &options.resume {
         Some(keeper) => {
-            let keep::Resumed { qemu, ranges, doorbell, later, feed } = keep::resume(keeper)?;
+            let keep::Resumed { qemu, ranges, doorbell, hostmem, later, feed } = keep::resume(keeper)?;
             eprintln!(
                 "pvg-host: taking the place of a process that ended: QEMU's connection and {} ranges of guest memory from {}",
                 ranges.len(),
                 keeper.display()
             );
-            (qemu, ranges, doorbell, later, feed)
+            (qemu, ranges, doorbell, hostmem, later, feed)
         }
         None => {
             let listener = bind_private(&options.socket)?;
@@ -101,7 +101,7 @@ fn greet(options: &Options, to_show: Sender<Shown>, interrupts: &Arc<AtomicU64>)
             };
             said.push((message, file.try_clone().ok()));
             let feed = keep::Feed::start(&options.socket.with_extension(keep::EXTENSION), &from_qemu, &said);
-            (from_qemu, shared, file, Vec::new(), feed)
+            (from_qemu, shared, file, None, Vec::new(), feed)
         }
     };
     for range in &shared {
@@ -120,6 +120,11 @@ fn greet(options: &Options, to_show: Sender<Shown>, interrupts: &Arc<AtomicU64>)
         Some(to_show),
     );
     kosm.doorbell(doorbell);
+    if let Some((file, bytes)) = hostmem {
+        let mapped = HostMem::map(file, bytes)?;
+        eprintln!("pvg-host: hostmem BAR 2 resumed, {bytes:#x} bytes");
+        kosm.set_hostmem(mapped);
+    }
     Ok(Greeted { from_qemu, to_qemu, memory, kosm, later, feed })
 }
 
@@ -330,14 +335,23 @@ pub fn run(options: &Options) -> io::Result<()> {
         if waiting[0].revents == 0 {
             continue;
         }
-        let mut message = [0u8; MESSAGE_BYTES];
-        match from_qemu.read_exact(&mut message) {
-            Ok(()) => {}
+        let (message, file) = match guest_ram::receive(&mut from_qemu) {
+            Ok(received) => received,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 eprintln!("pvg-host: QEMU has gone");
                 return Ok(());
             }
             Err(error) => return Err(error),
+        };
+        if let Some(bytes) = transport::hostmem(&message) {
+            let Some(file) = file else {
+                return Err(io::Error::other("QEMU sent HOSTMEM without its shared memory descriptor"));
+            };
+            feed.note_fd(&message, file.try_clone().ok());
+            let mapped = HostMem::map(file, bytes)?;
+            eprintln!("pvg-host: hostmem BAR 2 mapped, {bytes:#x} bytes");
+            kosm.set_hostmem(mapped);
+            continue;
         }
         feed.note(&message);
         if show_early(&message, &memory, &to_export) {

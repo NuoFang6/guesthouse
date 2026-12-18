@@ -405,6 +405,7 @@ mod tests {
             sound: true,
             start_with_pc: false,
             memory_give_back: false,
+            host_swap_mb: None,
             tso: false,
             pause_on_sleep: false,
             on_close: Default::default(),

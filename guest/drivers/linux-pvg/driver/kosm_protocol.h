@@ -367,6 +367,8 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 /* Control-plane IRQ coalescing via kosm_kernel_block.irq_state. */
 #define KOSM_FEATURE_IRQ_ARMED         (1u << 22)
 #define KOSM_FEATURE_LOGIC_OP          (1u << 23) /* render/mesh arg bits 4..8 */
+/* KOSM_REGION_WINDOW backed by PCI BAR 2 host-memory window. */
+#define KOSM_FEATURE_HOSTMEM_BAR       (1u << 24)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
@@ -425,7 +427,8 @@ struct kosm_device_page {
     * low u16: 0..10000 hundredths of a percent, or 0xffff if unavailable.
     * No tag means this optional counter is absent. */
    uint64_t gpu_busy_sample;
-   uint64_t pad2[13];
+   uint64_t hostmem_bytes;    /* BAR 2 host-memory window bytes, 0 if absent */
+   uint64_t pad2[12];
    /* line 3: helper-written: the clock (1.1), a seqlock: clock_seq odd while
     * written. GPU time of a guest counter value c (CNTVCT_EL0):
     *   gpu_ts + (c + counter_offset - host_counter)
@@ -444,6 +447,7 @@ KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, helper_sleeping) == 128,
                   "doorbell word on its own line");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, allocated_bytes) == 256, "dp");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, gpu_busy_sample) == 272, "dp GPU usage");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, hostmem_bytes) == 280, "dp hostmem");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, clock_seq) == 384, "dp");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, counter_frequency) == 416, "dp");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, caps) == 512, "caps at 512");

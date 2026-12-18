@@ -23,7 +23,7 @@ pub mod ram {
     #[cfg(any(test, feature = "test-memory"))]
     pub use crate::guest_memory::for_test;
     pub use crate::guest_memory::{GuestMemory, PAGE_BYTES, Range};
-    pub use crate::guest_ram::{Shared, map, receive};
+    pub use crate::guest_ram::{HostMem, Shared, map, receive};
     pub use crate::memory::{Window, host_pointer};
 }
 #[cfg(target_os = "macos")]

@@ -13,6 +13,7 @@
 #include <linux/bitmap.h>
 #include <linux/dma-fence.h>
 #include <linux/kref.h>
+#include <linux/limits.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/sizes.h>
@@ -32,6 +33,10 @@
 #define KOSM_PCI_VENDOR		0x1af4
 #define KOSM_PCI_DEVICE		0x10f1
 #define KOSM_BAR		4
+#define KOSM_HOSTMEM_BAR	2
+#define KOSM_HOSTMEM_SHIFT	21
+#define KOSM_HOSTMEM_CHUNK	(1ULL << KOSM_HOSTMEM_SHIFT)
+#define KOSM_HOSTMEM_DISCARD_MAX SZ_64M
 #define KOSM_BAR_PAGE		0x4000
 #define KOSM_REG_ID		(KOSM_BAR_PAGE + 0x00)
 #define KOSM_REG_KBLOCK		(KOSM_BAR_PAGE + 0x08)
@@ -39,6 +44,12 @@
 #define KOSM_REG_DEVPAGE	(KOSM_BAR_PAGE + 0x18)
 #define KOSM_REG_SETUP		(KOSM_BAR_PAGE + 0x20)
 #define KOSM_REG_STATUS		(KOSM_BAR_PAGE + 0x28)
+#define PVG_KOSM_REG_HOSTMEM_SIZE	0x30
+#define PVG_KOSM_REG_DISCARD_OFF	0x38
+#define PVG_KOSM_REG_DISCARD_LEN	0x40
+#define KOSM_REG_HOSTMEM_SIZE	(KOSM_BAR_PAGE + PVG_KOSM_REG_HOSTMEM_SIZE)
+#define KOSM_REG_DISCARD_OFF	(KOSM_BAR_PAGE + PVG_KOSM_REG_DISCARD_OFF)
+#define KOSM_REG_DISCARD_LEN	(KOSM_BAR_PAGE + PVG_KOSM_REG_DISCARD_LEN)
 #define KOSM_ID_VALUE		0x424b4b52u
 #define KOSM_STATUS_READY	1
 #define KOSM_STATUS_SET		2
@@ -116,8 +127,11 @@ struct pvg_kosm_counts {
 	atomic64_t fences_late;		/* signalled with an error after the limit */
 	atomic64_t ctx_waits;		/* direct cross-context GPU waits via FENCE_INFO */
 	atomic64_t regions;
+	atomic64_t regions_now;		/* live regions, including reaping */
 	atomic64_t region_bytes;	/* now */
 	atomic64_t region_fails;
+	atomic64_t reaping_regions;	/* regions currently queued on reap list */
+	atomic64_t reaping_bytes;	/* bytes of regions currently on reap list */
 	atomic64_t kring_records;
 	atomic64_t kring_room_waits;
 	atomic64_t alloc_retried;	/* allocations CMA refused at first and tried again */
@@ -128,6 +142,9 @@ struct pvg_kosm_counts {
 	atomic64_t piece_bytes;		/* now */
 	atomic64_t pieces;		/* now */
 	atomic64_t piece_fails;		/* pieces not had: contiguous memory tried instead */
+	atomic64_t hostmem_bytes;	/* BAR 2 bytes currently allocated */
+	atomic64_t hostmem_chunks;	/* BAR 2 2 MiB chunks currently allocated */
+	atomic64_t hostmem_fallbacks;	/* >=2 MiB requests that fell back from BAR 2 */
 };
 
 struct pvg_kosm {
@@ -172,9 +189,24 @@ struct pvg_kosm {
 
 	spinlock_t reap_lock;
 	struct list_head reap;		/* regions and contexts the helper holds */
+	struct list_head pending_close;	/* closed contexts whose K_CTX_CLOSE got -EBUSY */
 	struct delayed_work reap_work;
 	struct delayed_work fence_work;
 	struct work_struct doorbell_work;
+
+	/*
+	 * Host-memory PCI BAR 2 window (pvg_kosm_hostmem.c): 2 MiB slabs mapped
+	 * Normal WB Cacheable (MEMREMAP_WB), discarded via BAR 4 DISCARD_* on free.
+	 */
+	phys_addr_t hostmem_phys;
+	void *hostmem_va;
+	u64 hostmem_size;
+	u32 hostmem_total_chunks;
+	bool hostmem_on;
+	spinlock_t hostmem_lock;	/* protects hostmem_used */
+	unsigned long *hostmem_used;
+	unsigned long *hostmem_dirty;
+	struct mutex discard_lock;	/* serializes DISCARD_OFF + DISCARD_LEN MMIO */
 
 	struct pvg_kosm_counts counts;
 
@@ -264,6 +296,8 @@ struct pvg_kosm_region {
 	struct page *pages;		/* GUEST */
 	dma_addr_t dma;
 	struct kosm_pieces pieces;	/* PAGES */
+	u32 hostmem_chunk;		/* WINDOW: starting 2 MiB chunk */
+	u32 hostmem_chunks;		/* WINDOW: count of 2 MiB chunks (0 = not hostmem) */
 	u64 size;
 	u32 id;
 	u32 serial;
@@ -322,6 +356,7 @@ struct pvg_kosm_ctx {
 	unsigned int fence_count;
 	u64 fence_context;
 	struct kosm_reap reap;		/* when closed: waits for the helper */
+	struct list_head close_link;	/* on kosm->pending_close when K_CTX_CLOSE got -EBUSY */
 
 	/*
 	 * Gates: event slots the kernel writes when a sync_file signals. Their
@@ -389,6 +424,20 @@ static inline bool kosm_ctx_gone(struct pvg_kosm_ctx *ctx)
 	return kosm_helper_gone(ctx->kosm) || ctx->epoch != READ_ONCE(ctx->kosm->helper_epoch);
 }
 void kosm_reap_add(struct pvg_kosm *kosm, struct kosm_reap *entry);
+void kosm_close_retry_add(struct pvg_kosm *kosm, struct pvg_kosm_ctx *ctx);
+
+/* pvg_kosm_hostmem.c: host-memory PCI BAR 2 allocator. */
+void pvg_kosm_hostmem_init(struct pvg_kosm *kosm);
+void pvg_kosm_hostmem_refresh(struct pvg_kosm *kosm, u32 features);
+bool pvg_kosm_hostmem_enabled(struct pvg_kosm *kosm);
+int pvg_kosm_hostmem_alloc(struct pvg_kosm *kosm, u64 size,
+			   u32 *chunk_out, u32 *chunks_out);
+void pvg_kosm_hostmem_free(struct pvg_kosm *kosm, u32 chunk, u32 chunks,
+			   bool discard);
+int pvg_kosm_hostmem_mmap(struct pvg_kosm *kosm,
+			  const struct pvg_kosm_region *region,
+			  struct vm_area_struct *vma,
+			  unsigned long bytes);
 
 /* pvg_kosm_display.c: the display over the kernel ring. */
 void pvg_kosm_display_init(struct pvg_kosm *kosm);

@@ -22,6 +22,7 @@ use super::{Raise, Taken};
 use crate::display::{Glyph, Mode, ShownSurface};
 use crate::export::{Show, ShowTold, Shown};
 use crate::guest_memory::GuestMemory;
+use crate::guest_ram::HostMem;
 use crate::own;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -44,6 +45,7 @@ const ABI: u32 = 2;
 const KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16: u64 = 1 << 0;
 const HOST_PAGE: u64 = 16384;
 const REGION_GUEST: u32 = 1;
+const REGION_WINDOW: u32 = 2;
 
 type MapFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u64, u64) -> *mut c_void;
 type UnmapFn = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_void, u64);
@@ -111,6 +113,9 @@ struct Config {
     /// Optional K_SHOW callback carrying a retained `MTLSharedEvent` to wait on before reading the
     /// surface (`KOSM_FEATURE_SHOW_WAIT`). Older dylibs ignore fields past `owned_scanout_flags`.
     show_wait: Option<ShowWaitFn>,
+    /// Size in bytes of BAR 2 shared hostmem (`0` if disabled). Older dylibs ignore fields past
+    /// `show_wait`.
+    pub hostmem_bytes: u64,
 }
 
 /// `struct kosm_host_stats` of kosm_host.h.
@@ -182,6 +187,7 @@ impl Gate {
 /// What the callbacks reach: kept in a box whose address the dylib holds until it stopped.
 struct Shared {
     memory: GuestMemory,
+    hostmem: Option<HostMem>,
     raise: Raise,
     /// The frame export's thread, which shows a surface, and the way back for its answer.
     export: Option<Mutex<Sender<Shown>>>,
@@ -296,6 +302,7 @@ impl Running {
         let gate = Arc::new(Gate::default());
         let shared = Box::new(Shared {
             memory,
+            hostmem: None,
             raise: Arc::new(|| {}),
             export: None,
             gate: Arc::clone(&gate),
@@ -340,11 +347,20 @@ unsafe extern "C" fn map(
 ) -> *mut c_void {
     // SAFETY: `user` is the `Shared` box `Running` holds while the dylib runs.
     let shared = unsafe { &*(user as *const Shared) };
-    if kind != REGION_GUEST || size == 0 {
-        // WINDOW memory (pattern 2) is not built.
+    if size == 0 {
         return ptr::null_mut();
     }
-    memory::host_pointer(&shared.memory, at, size).map_or(ptr::null_mut(), |place| place.cast())
+    match kind {
+        REGION_GUEST => memory::host_pointer(&shared.memory, at, size)
+            .or_else(|| shared.hostmem.as_ref().and_then(|hm| hm.guest_pointer(at, size)))
+            .map_or(ptr::null_mut(), |place| place.cast()),
+        REGION_WINDOW => shared
+            .hostmem
+            .as_ref()
+            .and_then(|hm| hm.window_pointer(at, size))
+            .map_or(ptr::null_mut(), |place| place.cast()),
+        _ => ptr::null_mut(),
+    }
 }
 
 unsafe extern "C" fn raise_irq(user: *mut c_void) {
@@ -613,6 +629,7 @@ pub fn check(path: &std::ffi::OsStr) -> Result<(), String> {
 pub fn start(
     path: &std::ffi::OsStr,
     memory: &GuestMemory,
+    hostmem: Option<HostMem>,
     setup: Setup,
     doorbell: Option<OwnedFd>,
     raise: Raise,
@@ -637,7 +654,15 @@ pub fn start(
     // The whole display only where frames are shown, the dylib takes a mode list and the device's
     // thread can hear that the guest took it.
     let modes = modes.filter(|_| shows && taken.heard());
-    let shared = Box::new(Shared { memory: memory.clone(), raise, export, gate: Arc::clone(&gate), taken });
+    let hostmem_bytes = hostmem.as_ref().map_or(0, HostMem::len);
+    let shared = Box::new(Shared {
+        memory: memory.clone(),
+        hostmem,
+        raise,
+        export,
+        gate: Arc::clone(&gate),
+        taken,
+    });
     let archive = archive(path);
     let config = Config {
         struct_size: std::mem::size_of::<Config>() as u32,
@@ -672,6 +697,7 @@ pub fn start(
             0
         },
         show_wait: shows.then_some(show_wait as ShowWaitFn),
+        hostmem_bytes,
     };
     // SAFETY: `config` and everything it points to live through the call; the pages stay mapped
     // by `shared.memory`, the doorbell by `Running`, until stop.
@@ -745,8 +771,9 @@ mod tests {
     fn config_is_kosm_host_config() {
         // kosm_host.h (ABI 2) on aarch64 and x86_64 macOS: retain_surface at 120 ends what every
         // dylib reads (128 bytes), show at 128 is the display's, display at 136 the rest of it,
-        // owned_scanout_flags at 144, and show_wait at 152.
-        assert_eq!(std::mem::size_of::<Config>(), 160);
+        // owned_scanout_flags at 144, show_wait at 152, and hostmem_bytes at 160.
+        assert_eq!(std::mem::size_of::<Config>(), 168);
+        assert_eq!(std::mem::offset_of!(Config, hostmem_bytes), 160);
         assert_eq!(std::mem::offset_of!(Config, show_wait), 152);
         assert_eq!(std::mem::offset_of!(Config, owned_scanout_flags), 144);
         assert_eq!(std::mem::offset_of!(Config, display), 136);
@@ -757,6 +784,68 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Config, show), 128);
         assert_eq!(std::mem::offset_of!(Config, user), 48);
         assert_eq!(std::mem::size_of::<Stats>(), 15 * 8);
+    }
+
+    #[test]
+    fn map_callback_handles_region_window_and_region_guest_hostmem_fallback() {
+        let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, 2 * HOST_PAGE);
+        let hostmem = HostMem::for_test(4 * HOST_PAGE);
+        let shared = Box::new(Shared {
+            memory: memory.clone(),
+            hostmem: Some(hostmem.clone()),
+            raise: Arc::new(|| {}),
+            export: None,
+            gate: Arc::new(Gate::default()),
+            taken: Arc::new(Taken::new()),
+        });
+        let user = &*shared as *const Shared as *mut c_void;
+
+        // REGION_WINDOW maps 16 KiB-aligned slices inside hostmem.
+        // SAFETY: `user` points to `shared` for the duration of the calls.
+        unsafe {
+            let p0 = map(user, 0, 0, REGION_WINDOW, 0, HOST_PAGE);
+            let p2 = map(user, 0, 0, REGION_WINDOW, 2 * HOST_PAGE, 2 * HOST_PAGE);
+            assert!(!p0.is_null());
+            assert!(!p2.is_null());
+            assert_eq!(p2 as usize - p0 as usize, (2 * HOST_PAGE) as usize);
+
+            // Reject unaligned, zero-size, out-of-bounds, and overflow REGION_WINDOW requests.
+            assert!(map(user, 0, 0, REGION_WINDOW, 0, 0).is_null());
+            assert!(map(user, 0, 0, REGION_WINDOW, 4096, HOST_PAGE).is_null());
+            assert!(map(user, 0, 0, REGION_WINDOW, 0, 4096).is_null());
+            assert!(map(user, 0, 0, REGION_WINDOW, 3 * HOST_PAGE, 2 * HOST_PAGE).is_null());
+            assert!(map(user, 0, 0, REGION_WINDOW, u64::MAX - HOST_PAGE + 1, HOST_PAGE).is_null());
+            assert!(map(user, 0, 0, 99, 0, HOST_PAGE).is_null());
+
+            // REGION_GUEST resolves guest RAM first, and falls back to hostmem when GPA is set.
+            let ram = map(user, 0, 0, REGION_GUEST, 0x1_0000_0000, HOST_PAGE);
+            assert!(!ram.is_null());
+            assert_ne!(ram, p0);
+
+            let bar_gpa = 0x80_0000_0000;
+            assert!(map(user, 0, 0, REGION_GUEST, bar_gpa, HOST_PAGE).is_null());
+            hostmem.set_gpa(bar_gpa);
+            let via_gpa = map(user, 0, 0, REGION_GUEST, bar_gpa + HOST_PAGE, HOST_PAGE);
+            assert_eq!(via_gpa as usize - p0 as usize, HOST_PAGE as usize);
+            assert!(map(user, 0, 0, REGION_GUEST, bar_gpa + 3 * HOST_PAGE, 2 * HOST_PAGE).is_null());
+
+            // Unmapping BAR 2 GPA (0) immediately disables the GPA fallback.
+            hostmem.set_gpa(0);
+            assert!(map(user, 0, 0, REGION_GUEST, bar_gpa, HOST_PAGE).is_null());
+        }
+
+        // Without hostmem, REGION_WINDOW returns null.
+        let without = Box::new(Shared {
+            memory,
+            hostmem: None,
+            raise: Arc::new(|| {}),
+            export: None,
+            gate: Arc::new(Gate::default()),
+            taken: Arc::new(Taken::new()),
+        });
+        let user_without = &*without as *const Shared as *mut c_void;
+        // SAFETY: `user_without` points to `without` for the duration of the call.
+        assert!(unsafe { map(user_without, 0, 0, REGION_WINDOW, 0, HOST_PAGE) }.is_null());
     }
 
     #[test]
@@ -778,6 +867,7 @@ mod tests {
             let gate = Arc::new(Gate::default());
             let shared = Box::new(Shared {
                 memory: memory.clone(),
+                hostmem: None,
                 raise: Arc::new(|| {}),
                 export: None,
                 gate: Arc::clone(&gate),

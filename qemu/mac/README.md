@@ -19,12 +19,14 @@ The Mac host runs its machines in QEMU on Hypervisor.framework, with the guest's
 | `0019` | Guesthouse | Exposes per-backend playback volume and mute over QMP and applies them after the guest codec gain. |
 | `0020` | s3k000 | `mtu=` on `-netdev user` sets libslirp’s transmit and receive MTU together. A Linux machine with `"large_mtu": true` gets the same MTU on its VirtIO network card. |
 | `0026` | Guesthouse | Batches socket reads for the Windows VideoToolbox port up to 64 KiB when the guest has posted enough receive buffers. The other serial channels keep their original limits. |
+| `0029` | s3k000 | `hostmem-size=` for `pvg-fwd` (`kosm-only=on`): exposes a lazy-faulted anonymous POSIX shared memory aperture (power of 2, 256 MiB to 16 GiB, gated on `PVG_FWD_KOSM_HOSTMEM_BIT` in READY and >= 40-bit HVF IPA support) as 64-bit prefetchable BAR 2. Sends the backing shm descriptor right after DOORBELL (`PVG_FWD_HOSTMEM`), synchronizes BAR 2's mapped GPA (`PVG_FWD_HOSTMEM_GPA`) on config writes and before SETUP, adds BAR 4 page-1 registers `HOSTMEM_SIZE` (`0x30`), `DISCARD_OFF` (`0x38`) and `DISCARD_LEN` (`0x40`) for guest-driven `ram_block_discard_range()`, and discards the aperture on device reset. Default `0` leaves Windows and older guests unchanged. |
+| `0030` | s3k000 | `ram-swap` block driver (`block/ram-swap.c`): anonymous private memory-backed block device for Linux paravirtual host swap (`virtio-blk-pci,serial=guesthouse-swap`), tracking 4 KiB guest sub-page occupancy per 16 KiB host page, zero-eliding writes, and reclaiming empty host pages with batched `MADV_FREE_REUSABLE` / `MADV_FREE_REUSE` on macOS. |
 
 Each of the list's patches is as its author sent it, with his name, date, message and sign-off, and none of them is in QEMU yet. Patches 5 to 10 of the series are about QEMU's `apple-gfx` and its machine for macOS guests, which the Mac host doesn't use, so they aren't here. Nor is `apple-gfx` built: the Mac host has no device of Apple's ParavirtualizedGraphics framework. `0005`, `0009` and `0010` were for it and are gone; the numbers of the others stay.
 
 The first four are here because the Windows guest has only ever been run on a QEMU that has them. A Linux guest with our driver runs without them: its register accesses are all single loads and stores.
 
-None of this goes to QEMU. `pvg-fwd`, `0007`, `0008`, `0011`, `0012`, `0013`, `0014` and `0015` have no Signed-off-by for that reason.
+None of this goes to QEMU. `pvg-fwd`, `0007`, `0008`, `0011`, `0012`, `0013`, `0014`, `0015`, `0029` and `0030` have no Signed-off-by for that reason.
 
 ## Disk flushes on macOS
 

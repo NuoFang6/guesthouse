@@ -119,6 +119,14 @@ pub fn qemu_has_kosm_only(program: &Path) -> bool {
     })
 }
 
+/// Whether QEMU's `pvg-fwd` supports a BAR 2 host-backed shared memory aperture
+/// (`hostmem-size=`, qemu/mac/patches/0029-pvg-fwd-hostmem.patch).
+pub fn qemu_has_hostmem(program: &Path) -> bool {
+    cached(program, "pvg-fwd hostmem-size", || {
+        say(program, &["-device", "pvg-fwd,help"]).is_some_and(|text| text.contains("hostmem-size="))
+    })
+}
+
 /// Whether QEMU was built with virtio-9p support (`--enable-virtfs`).
 pub fn qemu_has_virtfs(program: &Path) -> bool {
     qemu_has_device(program, "virtio-9p-pci")
@@ -159,6 +167,15 @@ pub fn qemu_has_audio(program: &Path, backend: &str) -> bool {
     cached(program, &format!("audio {backend}"), || {
         say(program, &["-audiodev", "help"])
             .is_some_and(|text| text.lines().any(|line| line.trim() == backend))
+    })
+}
+
+/// Whether QEMU supports the `ram-swap` block driver (`-blockdev help`,
+/// qemu/mac/patches/0030-block-ram-swap.patch).
+pub fn qemu_has_ram_swap(program: &Path) -> bool {
+    cached(program, "blockdev ram-swap", || {
+        say(program, &["-blockdev", "help"])
+            .is_some_and(|text| text.lines().any(|line| line.trim() == "ram-swap"))
     })
 }
 
@@ -250,6 +267,20 @@ mod tests {
     }
 
     #[test]
+    fn a_qemu_is_asked_whether_pvg_fwd_supports_hostmem() {
+        let knows = script(
+            "hostmem",
+            r#"printf 'pvg-fwd options:\n  hostmem-size=<size>\n  kosm-only=<bool>\n  socket=<str>\n'"#,
+        );
+        let doesnt =
+            script("nohostmem", r#"printf 'pvg-fwd options:\n  kosm-only=<bool>\n  socket=<str>\n'"#);
+        assert!(qemu_has_hostmem(&knows));
+        assert!(!qemu_has_hostmem(&doesnt));
+        assert!(!qemu_has_hostmem(Path::new("/no/such/program")));
+        let _ = (std::fs::remove_file(knows), std::fs::remove_file(doesnt));
+    }
+
+    #[test]
     fn a_qemu_is_asked_what_it_plays_sound_through() {
         let plays = script("plays", r#"printf 'Available audio drivers:\nnone\ncoreaudio\nwav\n'"#);
         let silent = script("silent", r#"printf 'Available audio drivers:\nnone\nwav\n'"#);
@@ -279,6 +310,16 @@ mod tests {
         assert!(qemu_has_vmnet(&with));
         assert!(!qemu_has_vmnet(&without));
         assert!(!qemu_has_vmnet(Path::new("/no/such/program")));
+        let _ = (std::fs::remove_file(with), std::fs::remove_file(without));
+    }
+
+    #[test]
+    fn a_qemu_is_asked_whether_it_supports_ram_swap() {
+        let with = script("ramswap", r#"printf 'Available blockdev drivers:\nfile\nram-swap\nraw\n'"#);
+        let without = script("noramswap", r#"printf 'Available blockdev drivers:\nfile\nraw\n'"#);
+        assert!(qemu_has_ram_swap(&with));
+        assert!(!qemu_has_ram_swap(&without));
+        assert!(!qemu_has_ram_swap(Path::new("/no/such/program")));
         let _ = (std::fs::remove_file(with), std::fs::remove_file(without));
     }
 
