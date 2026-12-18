@@ -296,14 +296,27 @@ A plugin can suggest that Windows handle a device with its own driver. For examp
 id = "example-printer"
 name = "Example label printer"
 windows_driver = true
+setup_instructions = "After attaching, open Printers & scanners in Windows and select the printer."
 slots = [{ role = "info", match = "abcd:0001" }]
 ```
 
-Replace the illustrative IDs with one verified vendor and product pair. This is a
-static hint for the host. It applies only to a single exact `info` slot. It cannot
-be used for **Share info**, deliver a group, install a driver, supply a command or
-make a USB device appear in a VM. A host may offer a separate physical handoff
-after user confirmation. Other device types use the same format.
+Use a verified vendor and product pair for one exact `info` slot. The host
+matches it locally. Only a separate user action can attach the physical device.
+This profile cannot participate in **Share info** or change the USB identity.
+Windows selects a compatible driver from the actual device descriptors.
+
+- `setup_instructions` is an optional line of plain text (1–220 characters).
+  The host can display it with the plugin ID. It never runs as a command.
+- `driver_installer` optionally names a program such as `bin/setup.exe` already
+  listed in this package's `guest.windows.run_once`. It requires the existing
+  [Windows payload](#a-windows-payload) and `guest-install` approval. The reference
+  describes the package contents. It cannot verify suitability or installation.
+  The installer can run as SYSTEM during provisioning even when the USB device
+  is absent. Viewing a match or attaching the device never runs the installer.
+
+Both fields require `windows_driver = true`. See the
+[plugin example](../plugins/usb-profile-example/README.md#windows-driver-suggestion)
+for a guidance-only profile and how to reference a packaged installer.
 
 A single gamepad slot with an exact match can suggest a static `layout`. The four
 `face` entries are Linux button codes for south, east, west and north. The six `axes`

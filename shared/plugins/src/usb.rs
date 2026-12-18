@@ -70,6 +70,12 @@ pub struct Profile {
     /// Local hint only. It never selects, identifies or opens a device for the plugin.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub windows_driver: bool,
+    /// Plain text for the local USB editor. Never a command, URL action or guest message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_instructions: Option<String>,
+    /// Reference to a run_once program already declared in this plugin's Windows payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_installer: Option<String>,
 }
 
 impl Profile {
@@ -85,7 +91,11 @@ impl Profile {
 
     pub fn description(&self) -> String {
         if let Some(model) = self.driver_model() {
-            return format!("{} — Windows driver suggestion ({model})", self.name);
+            let mut label = format!("{} — Windows driver suggestion ({model})", self.name);
+            if let Some(program) = &self.driver_installer {
+                label.push_str(&format!(" · Installer: {program}"));
+            }
+            return label;
         }
         let roles = self
             .slots
@@ -116,6 +126,16 @@ pub fn check(profiles: &[Profile]) -> Result<()> {
         }
         if profile.windows_driver && profile.driver_model().is_none() {
             return Err(Failure::new("A Windows driver suggestion requires one exact device info match."));
+        }
+        if (profile.setup_instructions.is_some() || profile.driver_installer.is_some())
+            && profile.driver_model().is_none()
+        {
+            return Err(Failure::new(
+                "USB setup instructions and installer references need an exact Windows driver profile.",
+            ));
+        }
+        if let Some(text) = &profile.setup_instructions {
+            plain_line("USB setup instructions", text, 220)?;
         }
         let mut roles = BTreeSet::new();
         for slot in &profile.slots {

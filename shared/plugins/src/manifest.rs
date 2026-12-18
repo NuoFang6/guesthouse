@@ -196,6 +196,17 @@ impl Manifest {
                 .collect();
             windows.check(&tcp)?;
         }
+        for profile in &self.usb_profiles {
+            if let Some(program) = &profile.driver_installer
+                && !self.guest.windows.as_ref().is_some_and(|windows| {
+                    windows.run_once.iter().any(|installer| &installer.program == program)
+                })
+            {
+                return Err(Failure::new(
+                    "A USB driver installer must name a run_once program in the plugin's Windows payload.",
+                ));
+            }
+        }
         Ok(())
     }
 
