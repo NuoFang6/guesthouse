@@ -24,6 +24,117 @@ static UMD_DEVICE *device_of(DXGI_DDI_HDEVICE h)
 	return (UMD_DEVICE *)h;
 }
 
+void umd_sync_read(UMD_DEVICE *dev, ULONG64 token)
+{
+	UINT i;
+
+	if (!dev || !token)
+		return;
+	umd_lock(dev);
+	for (i = 0; i < dev->sync_read_count; i++) {
+		if (dev->sync_reads[i] == token) {
+			umd_unlock(dev);
+			return;
+		}
+	}
+	if (dev->sync_read_count >= UMD_SURFSYNC_FRAME_MAX) {
+		umd_unlock(dev);
+		return;
+	}
+	umd_unlock(dev);
+	umd_surfsync_read_begin(token);
+	umd_lock(dev);
+	for (i = 0; i < dev->sync_read_count; i++) {
+		if (dev->sync_reads[i] == token) {
+			umd_unlock(dev);
+			umd_surfsync_read_end(token);
+			return;
+		}
+	}
+	if (dev->sync_read_count < UMD_SURFSYNC_FRAME_MAX) {
+		dev->sync_reads[dev->sync_read_count++] = token;
+		umd_unlock(dev);
+	} else {
+		umd_unlock(dev);
+		umd_surfsync_read_end(token);
+	}
+}
+
+void umd_sync_write(UMD_DEVICE *dev, ULONG64 token)
+{
+	UINT i;
+
+	if (!dev || !token)
+		return;
+	umd_lock(dev);
+	for (i = 0; i < dev->sync_write_count; i++) {
+		if (dev->sync_writes[i] == token) {
+			umd_unlock(dev);
+			return;
+		}
+	}
+	if (dev->sync_write_count >= UMD_SURFSYNC_FRAME_MAX) {
+		umd_unlock(dev);
+		return;
+	}
+	umd_unlock(dev);
+	umd_surfsync_write_begin(token);
+	umd_lock(dev);
+	for (i = 0; i < dev->sync_write_count; i++) {
+		if (dev->sync_writes[i] == token) {
+			umd_unlock(dev);
+			umd_surfsync_write_end(token);
+			return;
+		}
+	}
+	if (dev->sync_write_count < UMD_SURFSYNC_FRAME_MAX) {
+		dev->sync_writes[dev->sync_write_count++] = token;
+		umd_unlock(dev);
+	} else {
+		umd_unlock(dev);
+		umd_surfsync_write_end(token);
+	}
+}
+
+void umd_sync_rebind_opened(UMD_DEVICE *dev)
+{
+	ULONG64 toks[16];
+	UINT n = 0, i;
+
+	if (!dev)
+		return;
+	umd_lock(dev);
+	for (i = 0; i < 16; i++)
+		if (dev->bound_opened_ps[i])
+			toks[n++] = dev->bound_opened_ps[i];
+	umd_unlock(dev);
+	for (i = 0; i < n; i++)
+		umd_sync_read(dev, toks[i]);
+}
+
+void umd_sync_release_all(UMD_DEVICE *dev)
+{
+	ULONG64 reads[UMD_SURFSYNC_FRAME_MAX], writes[UMD_SURFSYNC_FRAME_MAX];
+	UINT rn = 0, wn = 0, i;
+
+	if (!dev)
+		return;
+	umd_lock(dev);
+	rn = dev->sync_read_count;
+	wn = dev->sync_write_count;
+	if (rn)
+		umd_copy(reads, dev->sync_reads, rn * sizeof(reads[0]));
+	if (wn)
+		umd_copy(writes, dev->sync_writes, wn * sizeof(writes[0]));
+	dev->sync_read_count = 0;
+	dev->sync_write_count = 0;
+	umd_unlock(dev);
+	for (i = 0; i < rn; i++)
+		umd_surfsync_read_end(reads[i]);
+	for (i = 0; i < wn; i++)
+		umd_surfsync_write_end(writes[i]);
+}
+
 // Waits until the inner device has finished everything handed to it: an
 // event query, ended after it, is done only then. Also at every flush
 // (umd_draw.c).
@@ -77,8 +188,10 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 			umd_blt_convert_primary(dev, shown);
 		if (blt && !dev->presents)
 			umd_log("first blt: before inner wait, draws", dev->draws);
-		if ((blt && !umd_async_blt(dev)) || !umd_async_order_present(dev))
+		if ((blt && !umd_async_blt(dev)) || !umd_async_order_present(dev)) {
 			umd_inner_wait(dev);
+			umd_sync_release_all(dev);
+		}
 	}
 	umd_zero(&cb, sizeof(cb));
 	cb.hSrcAllocation = src ? src->allocation : 0;
@@ -126,6 +239,10 @@ static void copy_to_destination(UMD_DEVICE *dev, UMD_RESOURCE *src, UINT src_sub
 		return;
 	if (!dev->blt_presents++)
 		umd_log("blt present: source and destination formats", (ULONG64)src->format << 32 | dst->format);
+	if (src->opened && src->surface_token)
+		umd_sync_read(dev, src->surface_token);
+	if (dst->surface_token)
+		umd_sync_write(dev, dst->surface_token);
 	umd_lock(dev);
 	ID3D11DeviceContext1_CopySubresourceRegion(dev->context_inner, dst->inner, dst_sub, 0, 0, 0, src->inner,
 						   src_sub, NULL);

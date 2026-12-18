@@ -381,6 +381,12 @@ static void APIENTRY set_render_targets(D3D10DDI_HDEVICE h, const D3D10DDI_HREND
 		count = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
 	if (uav_count > D3D11_PS_CS_UAV_REGISTER_COUNT)
 		uav_count = D3D11_PS_CS_UAV_REGISTER_COUNT;
+	for (i = 0; i < count; i++) {
+		UMD_VIEW *v = view_of(rtvs[i].pDrvPrivate);
+
+		if (v && v->resource && !v->resource->opened && v->resource->surface_token)
+			umd_sync_write(dev, v->resource->surface_token);
+	}
 	umd_lock(dev);
 	for (i = 0; i < count; i++)
 		dev->bound_rtvs[i] = view_of(rtvs[i].pDrvPrivate);
@@ -428,9 +434,28 @@ static void set_srvs(D3D10DDI_HDEVICE h, UINT stage, UINT start, UINT count,
 		return;
 	if (count > D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - start)
 		count = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - start;
-	for (i = 0; i < count; i++)
+	for (i = 0; i < count; i++) {
+		UMD_VIEW *v = view_of(srvs[i].pDrvPrivate);
+		ULONG64 tok = (v && v->resource && v->resource->opened) ? v->resource->surface_token : 0;
+
 		views[i] = (ID3D11ShaderResourceView *)inner_of(srvs[i].pDrvPrivate);
+		if (tok)
+			umd_sync_read(dev, tok);
+	}
 	umd_lock(dev);
+	if (stage == UMD_STAGE_PIXEL) {
+		for (i = 0; i < count && start + i < 16; i++) {
+			UMD_VIEW *v = view_of(srvs[i].pDrvPrivate);
+			ULONG64 tok = (v && v->resource && v->resource->opened) ? v->resource->surface_token : 0;
+			UINT slot = start + i;
+
+			dev->bound_opened_ps[slot] = tok;
+			if (tok)
+				dev->bound_opened_mask |= (1u << slot);
+			else
+				dev->bound_opened_mask &= ~(1u << slot);
+		}
+	}
 	if (stage == UMD_STAGE_VERTEX)
 		ID3D11DeviceContext1_VSSetShaderResources(dev->context_inner, start, count, views);
 	else if (stage == UMD_STAGE_GEOMETRY)
@@ -464,10 +489,13 @@ static void APIENTRY ps_srvs(D3D10DDI_HDEVICE h, UINT start, UINT count, const D
 static void APIENTRY clear_rtv(D3D10DDI_HDEVICE h, D3D10DDI_HRENDERTARGETVIEW hv, FLOAT colour[4])
 {
 	UMD_DEVICE *dev = umd_device(h);
+	UMD_VIEW *uv = view_of(hv.pDrvPrivate);
 	ID3D11View *v = inner_of(hv.pDrvPrivate);
 
 	if (!v)
 		return;
+	if (uv && uv->resource && !uv->resource->opened && uv->resource->surface_token)
+		umd_sync_write(dev, uv->resource->surface_token);
 	umd_lock(dev);
 	ID3D11DeviceContext1_ClearRenderTargetView(dev->context_inner, (ID3D11RenderTargetView *)v, colour);
 	umd_unlock(dev);
@@ -494,11 +522,14 @@ static void APIENTRY clear_view(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE type, vo
 			       const D3D10_DDI_RECT *rects, UINT count)
 {
 	UMD_DEVICE *dev = umd_device(h);
+	UMD_VIEW *uv = view_of(hv);
 	ID3D11View *v = inner_of(hv);
 
 	UNREFERENCED_PARAMETER(type);
 	if (!v)
 		return;
+	if (uv && uv->resource && !uv->resource->opened && uv->resource->surface_token)
+		umd_sync_write(dev, uv->resource->surface_token);
 	umd_lock(dev);
 	ID3D11DeviceContext1_ClearView(dev->context_inner, v, colour, (const D3D11_RECT *)rects, count);
 	umd_unlock(dev);

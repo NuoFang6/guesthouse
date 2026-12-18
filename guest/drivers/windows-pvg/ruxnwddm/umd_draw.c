@@ -25,6 +25,8 @@ static void APIENTRY draw(D3D10DDI_HDEVICE h, UINT count, UINT start)
 {
 	UMD_DEVICE *dev = umd_device(h);
 
+	if (dev->bound_opened_mask && !dev->sync_read_count)
+		umd_sync_rebind_opened(dev);
 	umd_lock(dev);
 	ID3D11DeviceContext1_Draw(dev->context_inner, count, start);
 	dev->draws++;
@@ -35,6 +37,8 @@ static void APIENTRY draw_indexed(D3D10DDI_HDEVICE h, UINT count, UINT start, IN
 {
 	UMD_DEVICE *dev = umd_device(h);
 
+	if (dev->bound_opened_mask && !dev->sync_read_count)
+		umd_sync_rebind_opened(dev);
 	umd_lock(dev);
 	ID3D11DeviceContext1_DrawIndexed(dev->context_inner, count, start, base);
 	dev->draws++;
@@ -46,6 +50,8 @@ static void APIENTRY draw_instanced(D3D10DDI_HDEVICE h, UINT count, UINT instanc
 {
 	UMD_DEVICE *dev = umd_device(h);
 
+	if (dev->bound_opened_mask && !dev->sync_read_count)
+		umd_sync_rebind_opened(dev);
 	umd_lock(dev);
 	ID3D11DeviceContext1_DrawInstanced(dev->context_inner, count, instances, start, first_instance);
 	dev->draws++;
@@ -57,6 +63,8 @@ static void APIENTRY draw_indexed_instanced(D3D10DDI_HDEVICE h, UINT count, UINT
 {
 	UMD_DEVICE *dev = umd_device(h);
 
+	if (dev->bound_opened_mask && !dev->sync_read_count)
+		umd_sync_rebind_opened(dev);
 	umd_lock(dev);
 	ID3D11DeviceContext1_DrawIndexedInstanced(dev->context_inner, count, instances, start, base,
 						  first_instance);
@@ -105,6 +113,10 @@ static void APIENTRY copy(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, D3D10DDI_H
 		return;
 	if (dev->stats.id)
 		InterlockedIncrement(&dev->stats.copies);
+	if (sr->opened && sr->surface_token)
+		umd_sync_read(dev, sr->surface_token);
+	if (!dr->opened && dr->surface_token)
+		umd_sync_write(dev, dr->surface_token);
 	if (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12) {
 		umd_nv12_copy(dev, dr, sr);
 		return;
@@ -126,6 +138,10 @@ static void APIENTRY copy_region(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UIN
 		return;
 	if (dev->stats.id)
 		InterlockedIncrement(&dev->stats.copies);
+	if (sr->opened && sr->surface_token)
+		umd_sync_read(dev, sr->surface_token);
+	if (!dr->opened && dr->surface_token)
+		umd_sync_write(dev, dr->surface_token);
 	if (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12) {
 		umd_nv12_copy_region(dev, dr, dst_sub, x, y, sr, src_sub, box, flags);
 		return;
@@ -181,6 +197,10 @@ static void APIENTRY resolve(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT ds
 		return;
 	if (dev->stats.id)
 		InterlockedIncrement(&dev->stats.resolves);
+	if (sr->opened && sr->surface_token)
+		umd_sync_read(dev, sr->surface_token);
+	if (!dr->opened && dr->surface_token)
+		umd_sync_write(dev, dr->surface_token);
 	umd_lock(dev);
 	if (dr->inner && sr->inner)
 		ID3D11DeviceContext1_ResolveSubresource(dev->context_inner, dr->inner, dst_sub, sr->inner, src_sub,

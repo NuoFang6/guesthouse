@@ -168,7 +168,7 @@ if [ "$wow64" = 1 ]; then
 	umd_x86_objects="$out/umd-x86/umd_compose.o"
 fi
 # shellcheck disable=SC2086
-for file in umd_adapter umd_device umd_format umd_resource umd_present umd_async umd_stubs umd_log umd_util umd_monitor \
+for file in umd_adapter umd_device umd_format umd_resource umd_present umd_async umd_surfsync umd_stubs umd_log umd_util umd_monitor \
 		$umd_capture umd_inner umd_resource_inner umd_view umd_state umd_shader umd_draw umd_compute umd_blt umd_dxbc umd_md5 \
 		umd_residency umd_video umd_video_stubs \
 		umd12_inner umd12_adapter umd12_device umd12_resource umd12_state umd12_cmdlist umd12_cmdqueue umd12_present \

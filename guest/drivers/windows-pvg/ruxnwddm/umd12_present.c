@@ -26,8 +26,11 @@ void APIENTRY umd12_cl_blt(D3D12DDI_HCOMMANDLIST hcl, const D3D12DDIARG_BLT *arg
 		return;
 	dst = args->hDstResource.pDrvPrivate;
 	src = args->hSrcResource.pDrvPrivate;
-	if (dst && dst->inner && src && src->inner && dst != src)
+	if (dst && dst->inner && src && src->inner && dst != src) {
+		if (dst->surface_token)
+			umd12_cl_note_write(cl, dst->surface_token);
 		ID3D12GraphicsCommandList_CopyResource(cl->inner, dst->inner, src->inner);
+	}
 }
 
 // One upload per in-flight slot, owned by the queue. The list's allocator
@@ -160,18 +163,32 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 			    ((ULONG64)src->desc.Height << 32) | src->desc.Format);
 
 	umd12_probe_present(cl, q, src);
-	if (umd_monitor_active(KOSM_FEED_API_D3D12))
+	if (umd_monitor_active(KOSM_FEED_API_D3D12)) {
+		if (q && src && src->surface_token)
+			umd12_q_write_acquire(q, src->surface_token);
 		draw_overlay(q, src);
+	}
 	// A buffer of a format the display cannot show: drawn into its BGRA8
 	// texture over the surface first (umd12_present_convert.c).
-	if (src && src->display && cl && umd12_present_convertible(&src->desc))
+	if (src && src->display && cl && umd12_present_convertible(&src->desc)) {
+		if (q && src->surface_token)
+			umd12_q_write_acquire(q, src->surface_token);
 		umd12_present_convert(cl->dev, q, src);
+	}
 	if (dst && dst->inner && src && src->inner && dst != src && cl && cl->inner) {
+		if (dst->surface_token) {
+			umd12_cl_note_write(cl, dst->surface_token);
+			umd12_cl_note_release(cl, dst->surface_token);
+		}
+		if (src->surface_token)
+			umd12_cl_note_release(cl, src->surface_token);
 		ID3D12GraphicsCommandList_CopyResource(cl->inner, dst->inner, src->inner);
 		cl->has_present = TRUE;
 		out->AddedGpuWork = TRUE;
 	} else {
 		present_ready(cl ? cl->dev : NULL, q);
+		if (q && src && src->surface_token)
+			umd12_q_write_release(q, src->surface_token, q->internal_value);
 		if (!dst && src && src->surface_token)
 			umd12_blt_copy_queue(cl ? cl->dev : NULL, q, src);
 		out->AddedGpuWork = FALSE;
@@ -204,6 +221,8 @@ static HRESULT dxgi_submit_present(UMD12_DEVICE *dev, UMD12_RESOURCE *src, UMD12
 	// queue is created while the callbacks run.
 	q = dev->last_queue;
 	present_ready(dev, q);
+	if (q && src && src->surface_token)
+		umd12_q_write_release(q, src->surface_token, q->internal_value);
 	if (!dst && src && src->surface_token)
 		umd12_blt_copy_queue(dev, q, src);
 	umd_zero(&cb, sizeof(cb));

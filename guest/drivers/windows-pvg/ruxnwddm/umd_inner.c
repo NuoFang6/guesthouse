@@ -191,6 +191,7 @@ HRESULT umd_inner_create(UMD_DEVICE *dev)
 void umd_inner_destroy(UMD_DEVICE *dev)
 {
 	umd_async_stop(dev);
+	umd_sync_release_all(dev);
 	umd_video_destroy(dev);
 	umd_blt_destroy(dev);
 	if (dev->context_inner) {
