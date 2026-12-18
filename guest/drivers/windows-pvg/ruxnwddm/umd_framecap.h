@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// An opt-in frame cap (umd_framecap.c): a present that asks for no vertical
+// A frame cap, on by default (umd_framecap.c): a present that asks for no vertical
 // sync waits for its turn at the cap's rate, so a program does not draw
 // frames the display never shows.
 

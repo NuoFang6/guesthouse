@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: MIT
 //
-// An opt-in frame cap. A program with vertical sync off presents as fast as
-// it can draw, and the display shows at most its refresh rate: the rest is
-// processor and GPU time spent on frames nobody sees. On an M5 Pro,
-// CS:Source at its fps_max of 400 held QEMU at 122 % of one core in the menu
-// and 246 % in a map; with FrameCap 1, at 31 % and 66 %, with the same
-// frames shown on the Mac.
+// A frame cap, on by default at the display's rate. A program with vertical
+// sync off presents as fast as it can draw, and the display shows at most its
+// refresh rate: the rest is processor and GPU time spent on frames nobody
+// sees. On an M5 Pro, CS:Source at its fps_max of 400 held QEMU at 122 % of
+// one core in the menu and 246 % in a map; capped, at 31 % and 66 %, with the
+// same frames shown on the Mac.
 //
 // FrameCap, a DWORD under the service's Parameters key, read once a
-// process: 0 or absent, off; 1, the display's refresh rate; 2 to 1000,
+// process: absent or 1, the display's refresh rate; 0, off; 2 to 1000,
 // that many frames a second. RUXNUMD_FRAME_CAP in a process's environment
 // does the same and wins over the key (0 turns the cap off for that
-// process). Only presents at interval 0 (no vertical sync, tearing allowed
+// process, as for a benchmark of how fast a game can draw). Only presents at interval 0 (no vertical sync, tearing allowed
 // or not) wait: one at interval 1 or more is paced by the display already.
 // dwm.exe is never held. The wait is a high-resolution waitable timer, not
 // a spin, so the time goes back to the host.
@@ -26,6 +26,7 @@
 #define CAP_OFF			0
 #define CAP_DISPLAY		1
 #define CAP_MOST		1000
+#define CAP_DEFAULT		CAP_DISPLAY
 // Windows reports 0 or 1 for "the hardware's default"; take the lowest
 // rate a display has.
 #define REFRESH_UNKNOWN		60
@@ -63,7 +64,7 @@ static BOOL is_compositor(void)
 
 static BOOL CALLBACK read_setting(INIT_ONCE *once, void *arg, void **context)
 {
-	DWORD value = CAP_OFF, bytes = sizeof(value);
+	DWORD value = CAP_DEFAULT, bytes = sizeof(value);
 	char text[8];
 	DWORD n, i;
 	LARGE_INTEGER frequency;
@@ -73,7 +74,7 @@ static BOOL CALLBACK read_setting(INIT_ONCE *once, void *arg, void **context)
 	UNREFERENCED_PARAMETER(context);
 	if (RegGetValueW(HKEY_LOCAL_MACHINE, PARAMETERS_KEY, L"FrameCap", RRF_RT_REG_DWORD, NULL, &value,
 			 &bytes) != ERROR_SUCCESS)
-		value = CAP_OFF;
+		value = CAP_DEFAULT;
 	n = GetEnvironmentVariableA("RUXNUMD_FRAME_CAP", text, sizeof(text));
 	if (n && n < sizeof(text)) {
 		value = 0;
