@@ -22,3 +22,11 @@ static suggestion for the host. Input events never go to this program. The host
 remains responsible for the generic mapping and for starting or stopping a stream.
 
 Run `python3 -B -m unittest discover -s tests` here to test the program against a fake host.
+
+## Windows driver suggestion
+
+The last profile illustrates an exact device match with example IDs. Change the two IDs
+and the label to a model you have verified before installing your own copy. The host
+matches this profile locally. It does not send the program a device event or allow it
+to install a driver. A host with the Windows driver UI may offer the user a separate
+physical attachment. The generic **Identify device** profile still needs explicit sharing.

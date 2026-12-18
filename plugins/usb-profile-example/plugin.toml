@@ -25,3 +25,10 @@ slots = [{ role = "info" }]
 id = "controller"
 name = "Standard wired controller"
 slots = [{ role = "gamepad", match = "045e:028e", layout = { face = [304, 305, 307, 308], axes = [0, 1, 3, 4, 2, 5] } }]
+
+# Illustrative IDs only. Replace with a verified device in your own profile.
+[[usb_profile]]
+id = "example-printer"
+name = "Example label printer"
+windows_driver = true
+slots = [{ role = "info", match = "abcd:0001" }]

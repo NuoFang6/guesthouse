@@ -321,7 +321,7 @@ fn usb_profiles_are_explicit_exact_and_separate_from_usb_attachment() {
     use guesthouse_plugins_core::usb::{Group, Member, Role};
     let sample = include_str!("../../../plugins/usb-profile-example/plugin.toml");
     let manifest = Manifest::parse(sample).unwrap();
-    assert_eq!(manifest.usb_profiles.len(), 4);
+    assert_eq!(manifest.usb_profiles.len(), 5);
     assert!(sentences(&manifest).join(" ").contains("Camera (04e8:20d7)"));
     for bad in [
         sample.replace("\"usb-provider\"", ""),
@@ -349,4 +349,23 @@ fn usb_profiles_are_explicit_exact_and_separate_from_usb_attachment() {
     assert!(parse_guesthouse_packet(&group.packet()).is_err());
     group.members.clear();
     assert!(parse_guesthouse_packet(&group.packet()).is_ok());
+}
+
+#[test]
+fn windows_driver_hints_only_describe_a_single_exact_device() {
+    let sample = include_str!("../../../plugins/usb-profile-example/plugin.toml");
+    let manifest = Manifest::parse(sample).unwrap();
+    let profile = manifest.usb_profiles.last().unwrap();
+    assert_eq!(profile.driver_model(), Some("abcd:0001"));
+    assert!(sentences(&manifest).join(" ").contains("Windows driver suggestion (abcd:0001)"));
+    assert!(manifest.usb_profiles[0].driver_model().is_none());
+    for bad in [
+        sample.replace("abcd:0001", "abcd:*"),
+        sample.replace(r#", match = "abcd:0001""#, ""),
+        sample.replace(r#"role = "info", match"#, r#"role = "camera", match"#),
+        sample.replace(r#""abcd:0001" }"#, r#""abcd:0001" }, { role = "camera" }"#),
+        sample.replace("windows_driver = true", "windows_driver = 'setup.exe'"),
+    ] {
+        assert!(Manifest::parse(&bad).is_err(), "{bad}");
+    }
 }

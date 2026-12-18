@@ -67,10 +67,26 @@ pub struct Profile {
     pub id: String,
     pub name: String,
     pub slots: Vec<Slot>,
+    /// Local hint only. It never selects, identifies or opens a device for the plugin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub windows_driver: bool,
 }
 
 impl Profile {
+    /// Only single-device, exact info profiles can advise a physical handoff.
+    pub fn driver_model(&self) -> Option<&str> {
+        match self.slots.as_slice() {
+            [Slot { role: Role::Info, model: Some(model), layout: None }] if self.windows_driver => {
+                Some(model)
+            }
+            _ => None,
+        }
+    }
+
     pub fn description(&self) -> String {
+        if let Some(model) = self.driver_model() {
+            return format!("{} — Windows driver suggestion ({model})", self.name);
+        }
         let roles = self
             .slots
             .iter()
@@ -97,6 +113,9 @@ pub fn check(profiles: &[Profile]) -> Result<()> {
         plain_line("USB profile name", &profile.name, NAME_LONGEST)?;
         if !(1..=MAX_MEMBERS).contains(&profile.slots.len()) {
             return Err(Failure(format!("List one to {MAX_MEMBERS} functions per USB profile.")));
+        }
+        if profile.windows_driver && profile.driver_model().is_none() {
+            return Err(Failure::new("A Windows driver suggestion requires one exact device info match."));
         }
         let mut roles = BTreeSet::new();
         for slot in &profile.slots {

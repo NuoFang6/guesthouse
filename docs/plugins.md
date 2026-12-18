@@ -289,6 +289,22 @@ The roles are `camera`, `gamepad`, `microphone`, `playback`, `serial-port` and `
 These are descriptions of selected functions. A generic video or audio input cannot
 fill a camera or microphone slot. Use `info` to inspect an unknown device.
 
+A plugin can suggest that Windows handle a device with its own driver. For example,
+
+```toml
+[[usb_profile]]
+id = "example-printer"
+name = "Example label printer"
+windows_driver = true
+slots = [{ role = "info", match = "abcd:0001" }]
+```
+
+Replace the illustrative IDs with one verified vendor and product pair. This is a
+static hint for the host. It applies only to a single exact `info` slot. It cannot
+be used for **Share info**, deliver a group, install a driver, supply a command or
+make a USB device appear in a VM. A host may offer a separate physical handoff
+after user confirmation. Other device types use the same format.
+
 A single gamepad slot with an exact match can suggest a static `layout`. The four
 `face` entries are Linux button codes for south, east, west and north. The six `axes`
 entries are left X/Y, right X/Y and the left and right triggers. Each set uses distinct

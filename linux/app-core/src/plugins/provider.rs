@@ -66,7 +66,9 @@ impl Pick {
 
 /// All slots must match exactly once. A subset may never include another role by accident.
 pub fn fits(profile: &Profile, picks: &[Pick]) -> bool {
-    profile.slots.len() == picks.len()
+    // Static suggestions cannot be converted into an information-sharing grant.
+    !profile.windows_driver
+        && profile.slots.len() == picks.len()
         && profile.slots.iter().all(|slot| {
             picks.iter().any(|pick| {
                 pick.role == slot.role && slot.model.as_ref().is_none_or(|model| model == &pick.model)
