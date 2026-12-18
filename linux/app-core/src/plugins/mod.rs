@@ -38,6 +38,7 @@ mod machine;
 mod payloads;
 mod ports;
 mod process;
+pub mod provider;
 mod shelf;
 mod state;
 

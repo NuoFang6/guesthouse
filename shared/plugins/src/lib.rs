@@ -29,6 +29,7 @@ mod record;
 mod setting;
 mod shape;
 mod shelf;
+pub mod usb;
 
 pub use capability::Capability;
 pub use consent::{and_list, permission_sentences, sentences};

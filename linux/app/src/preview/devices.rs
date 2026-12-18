@@ -71,6 +71,7 @@ pub const STAGES: &[Stage] = &[
         app.areas.devices.usb.facts = Some(UsbFacts {
             machine: "w11".into(),
             running: true,
+            providers: Default::default(),
             checked: true,
             attached: [devices[1].qemu_id()].into(),
             labels: Default::default(),

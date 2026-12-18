@@ -29,7 +29,11 @@ fn a_manifest_says_what_runs_and_what_it_asks_for() {
     assert_eq!(full.run(), Run::Program("bin/pad-bridge"));
     let mut asked = full.capabilities();
     asked.sort();
-    assert_eq!(asked, Capability::ALL.to_vec());
+    // The physical and read-only grants are intentionally mutually exclusive.
+    assert_eq!(
+        asked,
+        Capability::ALL.into_iter().filter(|c| *c != Capability::UsbProvider).collect::<Vec<_>>()
+    );
     assert_eq!(full.setting("rumble").unwrap().default, SettingValue::Toggle(true));
     assert_eq!(full.guest_port("bulk").unwrap().guest, Some(43241));
     let control = full.guest_port("control").unwrap();
@@ -309,4 +313,40 @@ fn a_windows_payload_cannot_claim_other_guests() {
     for targets in ["targets=['ubuntu']", "targets=['windows','macos']"] {
         assert_eq!(said(&format!("{targets}\n{payload}")), "A Windows payload can only target windows.");
     }
+}
+
+#[test]
+fn usb_profiles_are_explicit_exact_and_separate_from_usb_attachment() {
+    use guesthouse_plugins_core::link::{GuesthouseMessage, parse_delivery, parse_guesthouse_packet};
+    use guesthouse_plugins_core::usb::{Group, Member, Role};
+    let sample = include_str!("../../../plugins/usb-profile-example/plugin.toml");
+    let manifest = Manifest::parse(sample).unwrap();
+    assert_eq!(manifest.usb_profiles.len(), 4);
+    assert!(sentences(&manifest).join(" ").contains("Camera (04e8:20d7)"));
+    for bad in [
+        sample.replace("\"usb-provider\"", ""),
+        sample.replace("04e8:20d7", "04e8:*"),
+        sample.replace("microphone", "camera"),
+        sample.replace("desk", "calls"),
+        sample.replace("gamepad", "capture"),
+        sample.replace("304, 305", "304, 304"),
+        sample.replace("304, 305", "30, 305"),
+        sample.replace("0, 1, 3, 4, 2, 5", "0, 1, 3, 4, 2, 64"),
+        sample.replace("match = \"045e:028e\", ", ""),
+        sample.replace("role = \"serial-port\"", "path = \"raw\", role = \"serial-port\""),
+        sample.replace("\"usb-provider\"", "\"usb-provider\", \"usb-devices\"")
+            + "\n[[usb_devices]]\nmatch=\"abcd:0001\"\n",
+        format!("{HEAD}capabilities=[\"usb-provider\"]\n"),
+    ] {
+        assert!(Manifest::parse(&bad).is_err(), "{bad}");
+    }
+    let member = Member { role: Role::Info, vendor: 1, product: 2, interface_classes: vec![1, 14] };
+    let mut group = Group { profile: "info".into(), key: "a".repeat(32), members: vec![member.clone()] };
+    let packet = group.packet();
+    assert_eq!(parse_guesthouse_packet(&packet).unwrap(), GuesthouseMessage::UsbGroup(group.clone()));
+    assert!(parse_delivery(&packet, vec![1]).is_err());
+    group.members.push(member);
+    assert!(parse_guesthouse_packet(&group.packet()).is_err());
+    group.members.clear();
+    assert!(parse_guesthouse_packet(&group.packet()).is_ok());
 }

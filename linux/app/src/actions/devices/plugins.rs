@@ -206,6 +206,7 @@ pub fn permissions(manifest: &Manifest) -> Vec<PluginDetailsVm> {
             Capability::WatchScreen => ("Screen capture", "Anything visible on the guest display, including private content, can appear in the frames the plugin receives."),
             Capability::GuestPort => ("Guest ports", "Guesthouse connects the plugin to its guest program through the ports listed above."),
             Capability::MoveVcpus => ("CPU placement", "Changing which host cores run the virtual CPUs can affect performance on this PC."),
+            Capability::UsbProvider => ("USB profiles", "Choose the group separately in USB Devices. Only its IDs, interface classes and selected roles are sent. The plugin can use its own guest port if granted."),
             Capability::UsbDevices => ("USB devices", "While the guest has a device, apps on this PC may lose access to it."),
             Capability::ShowScreen => ("Screen window", "The screen window may cover other windows on the selected monitor."),
         };

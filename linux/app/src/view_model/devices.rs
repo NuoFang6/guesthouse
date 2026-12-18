@@ -438,6 +438,10 @@ fn usb(
         }
         let id = device.qemu_id();
         let inside = facts.is_some_and(|facts| facts.attached.contains(&id));
+        let shared = facts.is_some_and(|facts| facts.shared(&id));
+        if shared {
+            notes.push("Sharing info".to_string());
+        }
         if device.instance.is_some() && state.new_device == device.instance {
             notes.push("Just connected".into());
         }
@@ -457,7 +461,7 @@ fn usb(
         row.buttons.push(if inside {
             button("Detach", DevicesAction::DetachUsb(id), running)
         } else {
-            button("Attach", DevicesAction::AttachUsb(id), running && editor.is_none())
+            button("Attach", DevicesAction::AttachUsb(id), running && editor.is_none() && !shared)
         });
         rows.push(DevicesRow::Note(row));
         if let Some(edit) = editor
@@ -523,6 +527,27 @@ fn usb(
         );
         group.buttons.push(button("Clear", DevicesAction::ClearUsbGroup, true));
         rows.push(DevicesRow::Note(group));
+    }
+    if let Some(facts) = facts.filter(|f| running && f.running) {
+        for (i, (name, choice, stop)) in facts.choices(&state.group).into_iter().enumerate() {
+            let detail = if stop {
+                "Sharing USB details. Stop before attaching."
+            } else {
+                "Share model IDs, classes and roles with this plugin."
+            };
+            let mut row = note(
+                &format!("usb-provider-{i}"),
+                &name,
+                detail,
+                "Includes a stable key for this VM, plugin and profile. No names, serial numbers, audio or video. Stopping cannot erase information already sent.",
+            );
+            row.buttons.push(button(
+                if stop { "Stop sharing" } else { "Share info" },
+                DevicesAction::UsbProvider(choice),
+                true,
+            ));
+            rows.push(DevicesRow::Note(row));
+        }
     }
     if facts.is_some() && rows.is_empty() {
         rows.push(DevicesRow::Note(note("usb-none", "Nothing is plugged in", "", "")));

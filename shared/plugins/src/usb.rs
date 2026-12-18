@@ -1,0 +1,174 @@
+//! Profiles name functions for the user to select. A profile does not grant device access.
+use crate::shape::{ID_LONGEST, NAME_LONGEST, is_word, plain_line};
+use crate::{Failure, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub const MAX_PROFILES: usize = 8;
+pub const MAX_MEMBERS: usize = 4;
+const ID_DIGITS: usize = 4;
+const GROUP_KEY_DIGITS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Role {
+    Camera,
+    Gamepad,
+    Microphone,
+    Playback,
+    SerialPort,
+    Info,
+}
+
+impl Role {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Camera => "Camera",
+            Self::Gamepad => "Gamepad",
+            Self::Microphone => "Microphone",
+            Self::Playback => "Playback",
+            Self::SerialPort => "Serial port",
+            Self::Info => "Device info",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layout {
+    /// Linux button codes in south, east, west and north order.
+    pub face: [u16; 4],
+    /// Left X/Y, right X/Y, left trigger and right trigger.
+    pub axes: [u8; 6],
+}
+
+impl Layout {
+    fn valid(&self) -> bool {
+        self.face.iter().all(|k| matches!(k,256..=271|288..=319|704..=743))
+            && self.face.iter().collect::<BTreeSet<_>>().len() == self.face.len()
+            && self.axes.iter().all(|a| *a < 64)
+            && self.axes.iter().collect::<BTreeSet<_>>().len() == self.axes.len()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slot {
+    pub role: Role,
+    #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional static mapping. No event data goes back to the plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<Layout>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub slots: Vec<Slot>,
+}
+
+impl Profile {
+    pub fn description(&self) -> String {
+        let roles = self
+            .slots
+            .iter()
+            .map(|slot| match &slot.model {
+                None => slot.role.label().to_string(),
+                Some(model) if slot.layout.is_some() => format!("Gamepad layout ({model})"),
+                Some(model) => format!("{} ({model})", slot.role.label()),
+            })
+            .collect::<Vec<_>>()
+            .join(" + ");
+        format!("{} — {roles}", self.name)
+    }
+}
+
+pub fn check(profiles: &[Profile]) -> Result<()> {
+    if profiles.len() > MAX_PROFILES {
+        return Err(Failure(format!("List at most {MAX_PROFILES} USB profiles.")));
+    }
+    let mut ids = BTreeSet::new();
+    for profile in profiles {
+        if !is_word(&profile.id, ID_LONGEST, '-') || !ids.insert(&profile.id) {
+            return Err(Failure::new("USB profiles need unique lowercase IDs."));
+        }
+        plain_line("USB profile name", &profile.name, NAME_LONGEST)?;
+        if !(1..=MAX_MEMBERS).contains(&profile.slots.len()) {
+            return Err(Failure(format!("List one to {MAX_MEMBERS} functions per USB profile.")));
+        }
+        let mut roles = BTreeSet::new();
+        for slot in &profile.slots {
+            if !roles.insert(slot.role) {
+                return Err(Failure::new("List a role once per USB profile."));
+            }
+            if let Some(layout) = &slot.layout
+                && (slot.role != Role::Gamepad
+                    || slot.model.is_none()
+                    || profile.slots.len() != 1
+                    || !layout.valid())
+            {
+                return Err(Failure::new(
+                    "A controller layout requires a single exact gamepad match and distinct control codes.",
+                ));
+            }
+            if let Some(model) = &slot.model {
+                let valid = |part: &str| {
+                    part.len() == ID_DIGITS
+                        && part.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                };
+                if !model.split_once(':').is_some_and(|(v, p)| valid(v) && valid(p)) {
+                    return Err(Failure::new(
+                        "A USB profile match must be an exact lowercase ID such as 1234:abcd.",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Typed metadata, never a device path, serial, capture stream or handle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Member {
+    pub role: Role,
+    pub vendor: u16,
+    pub product: u16,
+    pub interface_classes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    pub profile: String,
+    /// Stable across connections for this VM, provider and profile. Not a hardware identity.
+    pub key: String,
+    pub members: Vec<Member>,
+}
+
+impl Group {
+    pub(crate) fn check(&self) -> std::result::Result<(), &'static str> {
+        if !is_word(&self.profile, ID_LONGEST, '-')
+            || self.key.len() != GROUP_KEY_DIGITS
+            || !self.key.bytes().all(|c| c.is_ascii_hexdigit())
+            || self.members.len() > MAX_MEMBERS
+        {
+            return Err("invalid USB group");
+        }
+        let mut roles = BTreeSet::new();
+        for member in &self.members {
+            if !roles.insert(member.role) || !member.interface_classes.windows(2).all(|w| w[0] < w[1]) {
+                return Err("duplicate USB role or invalid interface classes");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn packet(&self) -> Vec<u8> {
+        let mut value = serde_json::to_value(self).expect("a USB group is plain data");
+        value["t"] = "usb-group".into();
+        serde_json::to_vec(&value).expect("USB group packet")
+    }
+}

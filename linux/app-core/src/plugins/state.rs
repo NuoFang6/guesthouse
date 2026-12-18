@@ -88,6 +88,8 @@ impl PluginRun {
 pub struct HostState {
     /// By plugin id.
     pub plugins: BTreeMap<String, PluginRun>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub usb: BTreeMap<String, super::provider::Offer>,
 }
 
 /// The note in a slot's notes folder. A note that can't be read is no note.

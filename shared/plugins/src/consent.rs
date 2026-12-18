@@ -52,6 +52,10 @@ pub fn permission_sentences(manifest: &Manifest, capability: Capability) -> Vec<
             let ports: Vec<String> = manifest.guest_ports.iter().map(|port| port.described()).collect();
             said.push(format!("It {what}, over {}.", and_list(&ports)));
         }
+        Capability::UsbProvider => {
+            said.push(format!("It {what}. No media, serial numbers or physical USB access are included."));
+            said.extend(manifest.usb_profiles.iter().map(|p| p.description()));
+        }
         Capability::UsbDevices => {
             let devices: Vec<String> = manifest.usb_devices.iter().map(|usb| usb.described()).collect();
             said.push(format!("It {what}: {}.", and_list(&devices)));

@@ -112,7 +112,16 @@ impl Host<'_> {
             return self.log(id, "a second connection was refused while the first is open");
         }
         let served = self.plugins.get_mut(id).expect("served");
-        served.link = Some(Link { connection, subscribed: BTreeSet::new(), watches_screen: false });
+        served.link = Some(Link {
+            connection,
+            subscribed: BTreeSet::new(),
+            watches_screen: false,
+            provider: served
+                .run
+                .granted
+                .contains(&Capability::UsbProvider)
+                .then(super::provider::Session::new),
+        });
         served.state.connected = true;
         let hello = Hello {
             plugin: id.to_owned(),

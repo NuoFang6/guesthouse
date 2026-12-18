@@ -1,0 +1,27 @@
+api = 1
+id = "usb-profile-example"
+name = "USB group example"
+description = "Shows the selected USB roles in the Plugins tab. No capture or physical attachment."
+version = "0.1.0"
+run = "bin/usb-profile"
+capabilities = ["usb-provider"]
+
+[[usb_profile]]
+id = "calls"
+name = "Call setup"
+slots = [{ role = "camera" }, { role = "microphone" }]
+
+[[usb_profile]]
+id = "desk"
+name = "Stereo camera and board"
+slots = [{ role = "camera", match = "04e8:20d7" }, { role = "serial-port", match = "354b:0116" }]
+
+[[usb_profile]]
+id = "info"
+name = "Identify device"
+slots = [{ role = "info" }]
+
+[[usb_profile]]
+id = "controller"
+name = "Standard wired controller"
+slots = [{ role = "gamepad", match = "045e:028e", layout = { face = [304, 305, 307, 308], axes = [0, 1, 3, 4, 2, 5] } }]

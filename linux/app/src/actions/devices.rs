@@ -226,6 +226,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
             usb::choose(app, &machine, &id, instance, &role)
         }
         DevicesAction::ClearUsbGroup => app.areas.devices.usb.group.clear(),
+        DevicesAction::UsbProvider(choice) if running => usb::share(app, &machine, &choice),
         DevicesAction::Take(DevicesField::UsbAlias(instance)) => usb::save(app, &machine, instance),
         DevicesAction::LookAtApps => apps::try_again(app),
         DevicesAction::ShowAllApps => app.areas.devices.apps.show_all = true,

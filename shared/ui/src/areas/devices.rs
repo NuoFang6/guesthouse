@@ -246,6 +246,8 @@ pub enum DevicesAction {
     },
     #[cfg(target_os = "linux")]
     ClearUsbGroup,
+    #[cfg(target_os = "linux")]
+    UsbProvider(String),
     /// Attach the USB device with this QEMU id, or detach it.
     AttachUsb(String),
     DetachUsb(String),

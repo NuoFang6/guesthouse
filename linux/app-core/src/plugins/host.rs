@@ -9,6 +9,7 @@
 //! the host does for a plugin that asks, on the machine, its CPUs, its USB devices and its screen, is
 //! `requests.rs`.
 
+mod provider;
 #[path = "requests.rs"]
 mod requests;
 #[path = "serve.rs"]
@@ -45,6 +46,7 @@ pub(super) struct Link {
     /// It was handed the machine's mirror, which one plugin holds at a time, for as long as its link
     /// lasts.
     pub watches_screen: bool,
+    provider: Option<provider::Session>,
 }
 
 /// One plugin, as the host serves it.
@@ -90,6 +92,8 @@ pub struct Host<'a> {
     next_look: Duration,
     stamp: Stamp,
     written: Option<HostState>,
+    usb_listener: Option<Listener>,
+    usb_waiting: Vec<(Connection, Duration)>,
     /// The plugins were told the machine stopped, which they are told once.
     told_stopped: bool,
 }
@@ -108,6 +112,8 @@ impl<'a> Host<'a> {
             next_look: Duration::ZERO,
             stamp: Vec::new(),
             written: None,
+            usb_listener: None,
+            usb_waiting: Vec::new(),
             told_stopped: false,
         };
         // The program made it with its pid file. Only this user may open it, and it holds the sockets.
@@ -160,12 +166,15 @@ impl<'a> Host<'a> {
             self.supervise(now);
             self.look_again();
         }
+        self.control(now);
         self.write();
         !self.look.as_ref().is_some_and(Look::off)
     }
 
     fn wait_for_something(&self, wait: Duration) {
         let mut fds: Vec<PollFd> = Vec::new();
+        fds.extend(self.usb_listener.as_ref().map(|listener| PollFd::new(listener, PollFlags::IN)));
+        fds.extend(self.usb_waiting.iter().map(|(c, _)| PollFd::new(c, PollFlags::IN)));
         for served in self.plugins.values() {
             fds.extend(served.listener.as_ref().map(|listener| PollFd::new(listener, PollFlags::IN)));
             fds.extend(served.waiting.iter().map(|(connection, _)| PollFd::new(connection, PollFlags::IN)));
@@ -181,7 +190,23 @@ impl<'a> Host<'a> {
         self.seen = found.slot.zip(found.qemu).filter(|_| found.state == State::Running);
         let now = Look::of(self.context, &self.machine, &found);
         let events = self.look.as_ref().map(|before| changes(before, &now)).unwrap_or_default();
+        let reset = now.state != State::Running
+            || now.qemu.is_none()
+            || self
+                .look
+                .as_ref()
+                .is_some_and(|old| old.qemu != now.qemu || old.boots != now.boots || old.state != now.state)
+            || events.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::GuestRestarting
+                        | EventKind::Stopping
+                        | EventKind::Stopped
+                        | EventKind::QemuReplaced
+                )
+            });
         self.look = Some(now);
+        self.check_usb(reset);
         for event in events {
             self.tell(&event);
         }
@@ -382,6 +407,7 @@ impl<'a> Host<'a> {
 
     fn write(&mut self) {
         let state = HostState {
+            usb: self.offers(),
             plugins: self.plugins.iter().map(|(id, served)| (id.clone(), served.state.clone())).collect(),
         };
         if self.written.as_ref() != Some(&state) {

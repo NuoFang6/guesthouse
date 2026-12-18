@@ -632,3 +632,107 @@ service = "svc.exe"
     assert_eq!(hello.key.as_deref(), Some("0123abcd"));
     host.end();
 }
+
+#[test]
+fn usb_provider_accepts_only_a_live_ui_pick_and_expires_the_whole_group() {
+    use crate::monitor::stand_in::RecordingMonitor;
+    use crate::plugins::provider::{CONTROL, Decision, Pick};
+    use crate::usb::usb_devices;
+    use std::os::unix::fs::symlink;
+    let scratch = Scratch::new();
+    let mut ctx = context(&scratch);
+    ctx.monitor = Arc::new(RecordingMonitor::answering(Some(serde_json::json!({"return":[]}))));
+    ctx.usb_devices = scratch.path("usb");
+    ctx.paths.binaries = scratch.path("bin");
+    let exe = std::env::current_exe().unwrap();
+    fs::create_dir_all(&ctx.paths.binaries).unwrap();
+    symlink(&exe, ctx.paths.binary("guesthouse")).unwrap();
+    let proc = ctx.processes.join(std::process::id().to_string());
+    fs::create_dir_all(&proc).unwrap();
+    let machine = running_machine(&ctx);
+    for (file, value) in [
+        ("busnum", "1"),
+        ("devnum", "7"),
+        ("idVendor", "1234"),
+        ("idProduct", "abcd"),
+        ("product", "Private"),
+        ("bDeviceClass", "00"),
+    ] {
+        scratch.write(&format!("usb/1-1/{file}"), value);
+    }
+    scratch.write("usb/1-1:1.0/bInterfaceClass", "ff");
+    agreed(
+        &ctx,
+        &machine,
+        &asking(
+            "sensor",
+            "\"usb-provider\"",
+            "[[usb_profile]]\nid=\"info\"\nname=\"Sensor\"\nslots=[{role=\"info\",match=\"1234:abcd\"}]\n",
+        ),
+        None,
+        &scratch,
+    );
+    agreed(&ctx, &machine, EXTERNAL, None, &scratch);
+    let mut host = Host::new(&ctx, machine.clone());
+    let plugin = linked(&mut host, &ctx, "sensor");
+    let other = linked(&mut host, &ctx, "watcher");
+    let notes = ctx.notes_folder(None);
+    let offer = || read_state(&notes).usb["sensor"].clone();
+    assert!(!read_state(&notes).usb.contains_key("watcher"));
+    assert!(matches!(plugin.receive(), Ok(Received::Nothing)));
+    let device = usb_devices(&ctx).pop().unwrap();
+    let mut choice = Decision {
+        machine: machine.id.clone(),
+        plugin: "sensor".into(),
+        generation: offer().generation,
+        profile: Some("info".into()),
+        picks: vec![Pick::from_device(&device, None).unwrap()],
+    };
+    let submit = |host: &mut Host, choice: &Decision| {
+        let ui = Connection::connect(&notes.join(super::super::FOLDER).join(CONTROL)).unwrap();
+        ui.send(&serde_json::to_vec(choice).unwrap(), &[]).unwrap();
+        host.turn(Duration::ZERO);
+        matches!(ui.receive(),Ok(Received::Packet(bytes)) if bytes==b"ok")
+    };
+    // A peer with this uid but without the app executable cannot share.
+    assert!(!submit(&mut host, &choice));
+    symlink(&exe, proc.join("exe")).unwrap();
+    let mut stale = choice.clone();
+    stale.picks[0].instance += 1;
+    assert!(!submit(&mut host, &stale));
+    assert!(submit(&mut host, &choice));
+    assert!(!submit(&mut host, &choice));
+    let GuesthouseMessage::UsbGroup(start) = heard(&mut host, &plugin) else { panic!("no group") };
+    assert_eq!(start.members[0].vendor, 0x1234);
+    assert_eq!(start.members[0].interface_classes, [255]);
+    assert!(!String::from_utf8(start.packet()).unwrap().contains("Private"));
+    assert!(matches!(other.receive(), Ok(Received::Nothing)));
+    let stop = Decision { generation: offer().generation, profile: None, picks: vec![], ..choice.clone() };
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| crate::plugins::provider::decide(&ctx, &machine, &stop));
+        for _ in 0..100 {
+            host.turn(Duration::from_millis(10));
+            if request.is_finished() {
+                break;
+            }
+        }
+        request.join().unwrap().unwrap();
+    });
+    let GuesthouseMessage::UsbGroup(stopped) = heard(&mut host, &plugin) else { panic!("no stop") };
+    assert!(stopped.members.is_empty());
+    assert_eq!(stopped.key, start.key);
+    choice.generation = offer().generation;
+    assert!(submit(&mut host, &choice));
+    assert_eq!(heard(&mut host, &plugin), GuesthouseMessage::UsbGroup(start));
+    fs::rename(scratch.path("usb/1-1"), scratch.path("gone")).unwrap();
+    ctx.clock.sleep(Duration::from_secs(2));
+    assert_eq!(heard(&mut host, &plugin), GuesthouseMessage::UsbGroup(stopped));
+    assert!(offer().active.is_none());
+    fs::rename(scratch.path("gone"), scratch.path("usb/1-1")).unwrap();
+    choice.generation = offer().generation;
+    drop(plugin);
+    host.turn(Duration::ZERO);
+    let _again = linked(&mut host, &ctx, "sensor");
+    assert!(!submit(&mut host, &choice));
+    assert!(offer().active.is_none());
+}

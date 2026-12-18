@@ -58,6 +58,8 @@ pub struct Manifest {
     pub guest_ports: Vec<GuestPort>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usb_devices: Vec<UsbMatch>,
+    #[serde(default, rename = "usb_profile", skip_serializing_if = "Vec::is_empty")]
+    pub usb_profiles: Vec<crate::usb::Profile>,
     #[serde(default, rename = "setting", skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<Setting>,
     #[serde(default, skip_serializing_if = "Guest::is_empty")]
@@ -157,6 +159,7 @@ impl Manifest {
         let capabilities = self.check_capabilities()?;
         let declared = [
             (Capability::GuestPort, !self.guest_ports.is_empty(), "[[guest_port]]"),
+            (Capability::UsbProvider, !self.usb_profiles.is_empty(), "[[usb_profile]]"),
             (Capability::UsbDevices, !self.usb_devices.is_empty(), "[[usb_devices]]"),
             (Capability::GuestInstall, self.guest.windows.is_some(), "[guest.windows]"),
         ];
@@ -174,6 +177,12 @@ impl Manifest {
         }
         check_ports(&self.guest_ports)?;
         check_usb(&self.usb_devices)?;
+        crate::usb::check(&self.usb_profiles)?;
+        if capabilities.contains(&Capability::UsbProvider) && capabilities.contains(&Capability::UsbDevices) {
+            return Err(Failure::new(
+                "A read-only USB provider cannot also request physical USB attachment.",
+            ));
+        }
         check_settings(&self.settings)?;
         if let Some(windows) = &self.guest.windows {
             if self.targets.as_ref().is_some_and(|targets| targets.iter().any(|os| os != "windows")) {
