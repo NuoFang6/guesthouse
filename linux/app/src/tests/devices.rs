@@ -78,7 +78,7 @@ fn a_running_machine_s_figures_cannot_change_and_say_so() {
     app.areas.devices.facts = Some(DevicesFacts::unknown("w11"));
     app.entry_mut("w11").unwrap().status.state = State::Running;
     let figures = area(&app, 0).processor.unwrap();
-    assert_eq!(figures.note, "The VM must be off to change these.");
+    assert_eq!(figures.note, "Power off to change the CPU size, RAM or pinning.");
     let ram = stepper(&figures, DevicesStepper::Ram);
     assert!(!ram.can_less && !ram.can_more);
     let sound = area(&app, 0).sound.unwrap();
@@ -630,4 +630,34 @@ fn a_zip_for_another_guest_cannot_replace_the_installed_copy() {
     run_jobs(&mut app);
     assert_eq!(std::fs::read_to_string(old.folder.join("plugin.toml")).unwrap(), WATCHER);
     assert_eq!(app.toast.as_ref().unwrap().text, "Requires Ubuntu.");
+}
+
+#[test]
+fn topology_changes_only_at_boot_and_placement_preserves_guest_size() {
+    use guesthouse_app_core::cpu_placement::Normal;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let mut facts = DevicesFacts::unknown("w11");
+    facts.cpu_placement.pairs = 16;
+    facts.cpu_placement.cache = 16;
+    facts.cpu_placement.threads = 32;
+    facts.cpu_placement.cores = 16;
+    app.areas.devices.facts = Some(facts);
+    let before = load(&app.context, "w11").unwrap();
+    assert!(!before.vcache_pin);
+    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::GuestSmt)));
+    run_jobs(&mut app);
+    assert!(load(&app.context, "w11").unwrap().cpu_placement.smt);
+    app.entry_mut("w11").unwrap().status.state = State::Running;
+    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::GuestSmt)));
+    assert!(app.jobs.whats().is_empty());
+    act(&mut app, devices(DevicesAction::Choose(DevicesChoice::CpuPlacement, 1)));
+    run_jobs(&mut app);
+    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::PreferCache)));
+    run_jobs(&mut app);
+    let mut expected = before;
+    expected.cpu_placement.smt = true;
+    expected.cpu_placement.normal = Normal::Shared;
+    expected.cpu_placement.prefer_cache = true;
+    assert_eq!(load(&app.context, "w11").unwrap(), expected);
 }

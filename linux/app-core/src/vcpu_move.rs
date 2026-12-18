@@ -323,6 +323,14 @@ pub(crate) fn move_vcpus_with(
     mover: &mut dyn FnMut(u64, &str) -> bool,
 ) -> Result<String> {
     let name = &machine.name;
+    if !machine.vcache_pin
+        && (machine.cpu_placement.prefer_cache
+            || machine.cpu_placement.normal != crate::cpu_placement::Normal::Startup)
+    {
+        return Err(Failure::new(
+            "Release CPU placement and cache preference in Hardware before moving vCPUs.",
+        ));
+    }
     let found = status(context, machine);
     let (Some(slot), Some(qemu)) = (found.slot, found.qemu) else {
         return Err(Failure(format!("{name} is off, so it has no vCPUs to move.")));

@@ -112,7 +112,11 @@ impl VmPlan {
             "-cpu",
             CPU,
             "-smp",
-            &format!("{0},sockets=1,cores={0},threads=1", self.cores),
+            &if self.thread_pairs {
+                self.smp()
+            } else {
+                format!("{0},sockets=1,cores={0},threads=1", self.cores)
+            },
             "-global",
             "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
             "-global",
@@ -301,6 +305,17 @@ mod tests {
     fn value_after<'a>(arguments: &'a [String], name: &str) -> &'a str {
         let at = arguments.iter().position(|word| word == name).unwrap();
         &arguments[at + 1]
+    }
+
+    #[test]
+    fn guest_smt_exposes_both_threads_per_virtual_core() {
+        let mut vm = plan(boot(""));
+        let previous = vm.qemu_arguments();
+        vm.thread_pairs = true;
+        vm.cores = 32;
+        let args = vm.qemu_arguments();
+        assert_eq!(value_after(&args, "-smp"), "32,sockets=1,cores=16,threads=2");
+        assert_eq!(value_after(&args, "-cpu"), value_after(&previous, "-cpu"));
     }
 
     #[test]

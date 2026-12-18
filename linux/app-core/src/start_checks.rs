@@ -152,7 +152,8 @@ fn card_start_problems(context: &Context, machine: &Machine) -> Vec<String> {
 
 /// What this machine's start is judged on, read from this PC in the order the checks were made.
 fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
-    let settings_problems = machine.problems(max_vram_gib_for(context, machine));
+    let mut settings_problems = machine.problems(max_vram_gib_for(context, machine));
+    settings_problems.extend(crate::cpu_placement::problem(context, machine));
     let missing = |path: &String| !path.is_empty() && !Path::new(path).exists();
     let extra = machine.extra_disks.iter().map(|disk| &disk.path);
     let image = machine.system_drive.is_none().then_some(&machine.disk);

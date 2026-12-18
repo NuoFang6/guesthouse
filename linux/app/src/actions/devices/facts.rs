@@ -20,6 +20,7 @@ use guesthouse_app_core::{lean, profile, scan_exclusions};
 pub struct DevicesFacts {
     pub machine: String,
     pub host_cores: u32,
+    pub cpu_placement: guesthouse_app_core::cpu_placement::Facts,
     pub least_cores: u32,
     pub most_cores: u32,
     pub least_ram: u32,
@@ -66,6 +67,7 @@ impl DevicesFacts {
         Self {
             machine: machine.to_owned(),
             host_cores: 16,
+            cpu_placement: Default::default(),
             least_cores: 2,
             most_cores: 16,
             least_ram: 4,
@@ -101,6 +103,7 @@ pub fn read(context: &Context, machine: &Machine) -> DevicesFacts {
     DevicesFacts {
         machine: machine.id.clone(),
         host_cores: physical_cores(&context.cpus),
+        cpu_placement: guesthouse_app_core::cpu_placement::facts(context, machine),
         least_cores,
         most_cores,
         least_ram: u32::try_from(ram.lower).unwrap_or(u32::MAX),

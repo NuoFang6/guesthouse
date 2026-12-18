@@ -25,6 +25,15 @@ pub fn main() -> ExitCode {
         }
     };
     context.keep_private();
+    if action == guesthouse_app_core::cpu_placement::WATCH {
+        return match guesthouse_app_core::cpu_placement::run(&context, machine, rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                let _ = guesthouse_app_core::log::write_log(&context, &format!("{action}: {error}"));
+                ExitCode::FAILURE
+            }
+        };
+    }
     if action == idle::WATCH_SUBCOMMAND {
         return match idle::run_watcher(&context, machine) {
             Ok(()) => ExitCode::SUCCESS,

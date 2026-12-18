@@ -150,6 +150,17 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         off,
     );
     cores.subtitle = facts.map(|facts| format!("This PC has {}", facts.host_cores)).unwrap_or_default();
+    if let Some(facts) = facts
+        && machine.cpu_placement.smt
+        && !machine.vcache_pin
+    {
+        cores.subtitle = format!(
+            "{} guest threads · {} complete pairs available",
+            machine.cores.saturating_mul(2),
+            facts.cpu_placement.pairs
+        );
+        cores.can_more &= (machine.cores as usize) < facts.cpu_placement.pairs;
+    }
     let mut ram = stepper(
         DevicesStepper::Ram,
         "RAM",
@@ -175,12 +186,77 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         off && !vcache.is_empty(),
     );
     let mut rows = vec![DevicesRow::Stepper(cores), DevicesRow::Stepper(ram), pin];
+    if let Some(facts) = facts
+        && !machine.android()
+    {
+        use guesthouse_app_core::cpu_placement::Normal;
+        let cfg = machine.cpu_placement;
+        let host = &facts.cpu_placement;
+        let edit = !machine.vcache_pin && (off || (status.state == State::Running && !status.busy));
+        let can_pair = host.pairs >= machine.cores as usize && cfg.normal != Normal::Physical;
+        let size = if machine.vcache_pin {
+            "Core Pinning controls the topology".to_owned()
+        } else {
+            format!("{} complete pairs available on this PC", host.pairs)
+        };
+        rows.push(switch(
+            DevicesSwitch::GuestSmt,
+            "Two Threads per Guest Core",
+            &size,
+            "Expose two threads per core at the next start. Each core needs an available pair.",
+            cfg.smt,
+            off && edit && (cfg.smt || can_pair),
+        ));
+        let mut labels = vec!["Keep startup".to_owned(), "Use the entire CPU".to_owned()];
+        if !cfg.smt && (host.cores >= machine.cores as usize || cfg.normal == Normal::Physical) {
+            labels.push("One per core".to_owned())
+        }
+        let subtitle = if machine.vcache_pin {
+            "Core Pinning takes precedence".to_owned()
+        } else if !off && (cfg.normal != Normal::Startup || cfg.prefer_cache) {
+            host.effective
+                .clone()
+                .unwrap_or_else(|| "Placement unverified · Check the machine log".to_owned())
+        } else {
+            format!("{} available cores · {} host threads", host.cores, host.threads)
+        };
+        rows.push(DevicesRow::Choice(ChoiceVm {
+            key: DevicesChoice::CpuPlacement,
+            title: "Normal Placement".to_owned(),
+            subtitle,
+            info: concat!(
+                "Share all allowed host threads with Linux, or use one per physical core. ",
+                "Only the guest size changes how many vCPUs the machine sees."
+            )
+            .to_owned(),
+            labels,
+            chosen: Normal::ALL.iter().position(|m| *m == cfg.normal).unwrap_or_default(),
+            can_edit: edit,
+        }));
+        let cache = if host.cache == 0 {
+            "No distinct larger L3 group available".to_owned()
+        } else {
+            format!("{} host threads in the larger L3 group", host.cache)
+        };
+        rows.push(switch(
+            DevicesSwitch::PreferCache,
+            "Prefer 3D V-Cache",
+            &cache,
+            "Use the larger L3 until demand rises or samples are missing.",
+            cfg.prefer_cache,
+            edit && (host.cache > 0 || cfg.prefer_cache),
+        ));
+    }
     if let Some(facts) = facts {
         rows.insert(0, DevicesRow::Choice(profiles(machine, &facts.pc, off)));
     }
     CardVm {
         title: "Processor and Memory".to_owned(),
-        note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
+        note: if off {
+            String::new()
+        } else {
+            "Power off to change the CPU size, RAM or pinning.".to_owned()
+        },
         rows,
     }
 }

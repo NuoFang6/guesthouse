@@ -150,6 +150,8 @@ pub struct Machine {
     pub hdr: bool,
     #[serde(default)]
     pub vcache_pin: bool,
+    #[serde(default, skip_serializing_if = "crate::cpu_placement::Placement::is_default")]
+    pub cpu_placement: crate::cpu_placement::Placement,
     #[serde(default)]
     pub kind: Kind,
     /// What is in the drive of a plain machine.
@@ -380,6 +382,7 @@ impl Machine {
             macos_refresh_hz: None,
             hdr: false,
             vcache_pin: false,
+            cpu_placement: Default::default(),
             kind: Kind::Windows,
             iso: String::new(),
             installing: false,

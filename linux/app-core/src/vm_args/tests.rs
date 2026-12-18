@@ -936,3 +936,20 @@ fn every_boot_gives_its_files_by_the_drive_rules() {
         drive_rules::check(&run.qemu_arguments());
     }
 }
+
+#[test]
+fn guest_smt_doubles_the_selected_core_count_without_a_pin() {
+    for cores in [3, 6, 8, 12, 16] {
+        let mut machine = windows();
+        machine.cores = cores;
+        machine.cpu_placement.smt = true;
+        let (_scratch, vm) = plan(&machine, Boot::Gpu);
+        assert_eq!(
+            value_after(&vm.qemu_arguments(), "-smp"),
+            format!("{},sockets=1,cores={cores},threads=2", cores * 2)
+        );
+        assert!(vm.vcpu_pins.is_empty());
+        machine.vcache_pin = true;
+        assert_eq!(plan(&machine, Boot::Gpu).1.cores, cores);
+    }
+}

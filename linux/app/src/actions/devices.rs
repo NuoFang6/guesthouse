@@ -181,10 +181,22 @@ pub fn act(app: &mut App, action: DevicesAction) {
         }
         DevicesAction::Take(DevicesField::PluginSetting(n)) => plugins::take_setting(app, &machine, n),
         // What QEMU is started with changes only while the VM is off, as the GTK rows were greyed.
-        DevicesAction::Toggle(DevicesSwitch::Sound | DevicesSwitch::VcachePin)
+        DevicesAction::Toggle(DevicesSwitch::Sound | DevicesSwitch::VcachePin | DevicesSwitch::GuestSmt)
         | DevicesAction::Step(..)
         | DevicesAction::Choose(DevicesChoice::Profile, _)
             if !off => {}
+        DevicesAction::Choose(DevicesChoice::CpuPlacement, n)
+            if (off || running) && !machine.vcache_pin && !machine.android() =>
+        {
+            use guesthouse_app_core::cpu_placement::Normal;
+            if let Some(&mode) = Normal::ALL.get(n)
+                && mode != machine.cpu_placement.normal
+                && (mode != Normal::Physical || !machine.cpu_placement.smt)
+            {
+                save(app, &id, "CPU placement", move |m| m.cpu_placement.normal = mode);
+            }
+        }
+        DevicesAction::Toggle(DevicesSwitch::PreferCache) if !(off || running) => {}
         DevicesAction::Toggle(switch) => toggle(app, &machine, switch),
         DevicesAction::IconGlyph(glyph) => {
             let word = glyph.id().to_owned();
@@ -277,7 +289,31 @@ fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
         }
         DevicesSwitch::VcachePin => {
             let on = !machine.vcache_pin;
-            save(app, id, "v-cache pinning", move |machine| machine.vcache_pin = on);
+            save(app, id, "v-cache pinning", move |machine| {
+                machine.vcache_pin = on;
+                if on {
+                    machine.cpu_placement = Default::default()
+                }
+            });
+        }
+        DevicesSwitch::GuestSmt | DevicesSwitch::PreferCache => {
+            if machine.vcache_pin || machine.android() {
+                return;
+            }
+            let Some(facts) = app.areas.devices.facts.as_ref().filter(|f| f.machine == machine.id) else {
+                return;
+            };
+            let cfg = machine.cpu_placement;
+            if switch == DevicesSwitch::GuestSmt {
+                if cfg.smt
+                    || (facts.cpu_placement.pairs >= machine.cores as usize
+                        && cfg.normal != guesthouse_app_core::cpu_placement::Normal::Physical)
+                {
+                    save(app, id, "guest SMT", move |m| m.cpu_placement.smt = !cfg.smt);
+                }
+            } else if cfg.prefer_cache || facts.cpu_placement.cache > 0 {
+                save(app, id, "cache preference", move |m| m.cpu_placement.prefer_cache = !cfg.prefer_cache);
+            }
         }
         DevicesSwitch::NoJail => {
             let on = !machine.start_without_jail;
@@ -314,7 +350,12 @@ fn step(app: &mut App, machine: &Machine, stepper: DevicesStepper, by: i32) {
     let id = &machine.id;
     match stepper {
         DevicesStepper::Cores => {
-            let cores = within(machine.cores, facts.least_cores, facts.most_cores);
+            let most = if machine.cpu_placement.smt {
+                facts.most_cores.min(facts.cpu_placement.pairs as u32)
+            } else {
+                facts.most_cores
+            };
+            let cores = within(machine.cores, facts.least_cores, most);
             if cores != machine.cores {
                 save(app, id, "cores", move |machine| machine.cores = cores);
             }

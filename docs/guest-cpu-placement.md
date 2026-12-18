@@ -2,6 +2,16 @@
 
 A VM can already have access to every host thread. Show that in Overview before asking someone to change a setting. For example, a VM with 16 virtual CPUs on a host with 32 available threads can run 16 at once, and Linux can choose among all 32.
 
+## What this draft implements
+
+On Linux hosts, open **Hardware → Processor and Memory**. The [placement controller](../linux/app-core/src/cpu_placement.rs) and [vCPU worker](../linux/app-core/src/vcpu_control.rs) are native. Existing machines keep their settings.
+
+1. With the machine off, choose **Cores** and optionally **Two Threads per Guest Core**. For example, eight complete sibling pairs can expose eight cores and sixteen threads. With sixteen pairs the guest can use thirty-two threads. An incomplete pair cannot back a two-thread guest core.
+2. Select **Use the entire CPU** to share the eligible host threads, or **One per core** to avoid siblings. The latter requires guest SMT off and enough separate cores. The worker respects the initial affinity and excludes CPUs reserved by other slots.
+3. Turn on **Prefer 3D V-Cache** to use the VM load rule below. This switch is independent of guest size. Hardware shows the verified placement while the worker is active. Turning off the preference returns to the selected normal placement.
+
+The rest of this document describes the broader proposal. Overview, per-game detection and recovery after an unexpected worker exit remain open. The worker retains the initial thread set and stops if it can no longer verify ownership. It cannot restore settings after it is forcibly killed.
+
 ## Hardware
 
 Keep the current settings on upgrade. Show the saved choice and the effective placement separately.
@@ -27,7 +37,7 @@ Default to **Keep startup settings** and **Off**. Keep existing Core Pinning and
 
 Use the [existing vCPU mapping](../linux/app-core/src/vcpu_move.rs) to identify the current machine's threads. A shared placement needs a verified per-vCPU mask. Avoid changing QEMU helpers or the viewer when the normal pin layout cannot fit. Intersect the preferred group with the selected normal set.
 
-An initial automatic rule could divide the change in summed vCPU runtime by elapsed time to estimate occupied threads. For a preferred group with H eligible threads, try entering after eight consecutive one-second intervals below 0.80 × H and restoring normal placement after two above 0.90 × H. These are trial thresholds. A sibling thread and a full core can contribute different amounts of work. Recheck capacity when the host CPU set changes.
+The automatic rule divides the change in summed vCPU runtime by elapsed time to estimate occupied threads. For a preferred group with H eligible threads, enter after eight consecutive one-second intervals below 0.80 × H and restore normal placement after two above 0.90 × H. These thresholds need testing across more workloads. A sibling thread and a full core can contribute different amounts of work. Recheck capacity when the host CPU set changes.
 
 In Overview, show the effective core and thread counts and the reason for the last change. For example, **Game active · 8 cores** can become **High demand · 16 cores** while the guest still sees 16 virtual CPUs.
 

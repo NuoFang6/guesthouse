@@ -169,6 +169,8 @@ pub enum DevicesSwitch {
     /// Pause a running machine when the Mac sleeps and resume it on wake.
     PauseOnSleep,
     VcachePin,
+    GuestSmt,
+    PreferCache,
     /// Start Without a Jail.
     NoJail,
     /// Show Apps as Their Own Windows.
@@ -192,6 +194,8 @@ pub enum DevicesChoice {
     /// The performance profile: cores, memory and pinning set in one go.
     #[default]
     Profile,
+    /// Which host threads may run this VM's vCPUs.
+    CpuPlacement,
     /// Mac viewer close and app quit.
     OnClose,
     /// The plugin setting row of the Plugins card with this index, a choice.

@@ -203,7 +203,7 @@ pub struct VmPlan {
     /// The host CPU of each vCPU, which it is moved to once QEMU is up: see [`crate::pin_layout`].
     /// Empty leaves the vCPUs where QEMU started.
     pub vcpu_pins: Vec<u32>,
-    /// The guest's cores have two threads each, as its vCPUs are pinned two to a host core.
+    /// Expose two threads per guest core with either paired pins or shared guest SMT.
     pub thread_pairs: bool,
     /// This PC's CPU tells a guest of its threads only when asked to (AMD's `topoext`).
     pub topoext: bool,
@@ -320,7 +320,11 @@ impl VmPlan {
             remote_view_passt_port: (machine.kind == crate::machine::Kind::Windows && passt)
                 .then(remote_view_forward::free_loopback_udp_port)
                 .flatten(),
-            cores: machine.cores,
+            cores: if machine.cpu_placement.smt && !machine.vcache_pin && !machine.android() {
+                machine.cores.saturating_mul(2)
+            } else {
+                machine.cores
+            },
             ram: format!("{}G", machine.ram_gib),
             refresh_hz: machine.screen_refresh_hz(),
             // Its device takes any size, where the VGA only has the firmware's.
@@ -341,8 +345,11 @@ impl VmPlan {
             tpm: machine.tpm.then(|| machine.tpm_folder(context)),
             pin: None,
             vcpu_pins: Vec::new(),
-            thread_pairs: false,
-            topoext: false,
+            thread_pairs: machine.cpu_placement.smt && !machine.vcache_pin && !machine.android(),
+            topoext: machine.cpu_placement.smt
+                && !machine.vcache_pin
+                && !machine.android()
+                && crate::pin_layout::has_topoext(&context.processes),
             share: Some(machine.share.clone()).filter(|share| !share.is_empty()),
             // Without its key the share's program serves nothing, and the guest is told the folder
             // didn't come: see `apply_share`, which makes the key the same way.
