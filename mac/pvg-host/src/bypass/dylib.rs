@@ -226,6 +226,11 @@ fn report(
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        // SAFETY: sets QoS class of this debug telemetry thread only; no invariants affected.
+        unsafe {
+            let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+        }
         let host = host;
         let mut last = Stats::default();
         while !stop.load(Ordering::Relaxed) {

@@ -148,7 +148,7 @@ kosm_ours=$(own_libraries "$q/opt/kosm-mesa/lib")
 g=$work/desktop
 mkdir -p "$g/usr/lib/systemd/system" "$g/usr/libexec/guesthouse" "$g/etc/guesthouse" "$g/etc/pam.d"
 cp "$t/desktop/guesthouse-desktop@.service" "$g/usr/lib/systemd/system/"
-for f in desktop-prepare weston-session first-start clipboard fex-ordering guesthouse-hswap.sh; do
+for f in desktop-prepare weston-session first-start clipboard fex-ordering guesthouse-hswap.sh bg-cpus-generator; do
 	cp "$t/desktop/$f" "$g/usr/libexec/guesthouse/"
 	chmod 755 "$g/usr/libexec/guesthouse/$f"
 done
@@ -173,6 +173,30 @@ mkdir -p "$g/usr/share/kwin/scripts" "$g/usr/bin"
 cp -R "$t/desktop/steam-quiet" "$g/usr/share/kwin/scripts/guesthouse-steam-quiet"
 cp "$t/desktop/steam-quiet.sh" "$g/usr/bin/guesthouse-steam-quiet"
 chmod 755 "$g/usr/bin/guesthouse-steam-quiet"
+# Non-GPU background housekeeping CPU quarantine (guesthouse-bg.slice + generator + CLI).
+mkdir -p "$g/usr/lib/systemd/system-generators" "$g/usr/lib/systemd/user-generators" \
+	"$g/usr/lib/systemd/system/user@.service.d"
+ln -s /usr/libexec/guesthouse/bg-cpus-generator "$g/usr/lib/systemd/system-generators/guesthouse-bg-cpus-generator"
+ln -s /usr/libexec/guesthouse/bg-cpus-generator "$g/usr/lib/systemd/user-generators/guesthouse-bg-cpus-generator"
+cp "$t/desktop/guesthouse-bg.slice" "$g/usr/lib/systemd/system/"
+cp "$t/desktop/guesthouse-bg.slice" "$g/usr/lib/systemd/user/"
+cp "$t/desktop/user-cpuset.conf" "$g/usr/lib/systemd/system/user@.service.d/50-guesthouse-cpuset.conf"
+for u in dnf-makecache.service dnf5-makecache.service packagekit.service \
+	apt-daily.service apt-daily-upgrade.service unattended-upgrades.service \
+	fwupd.service fwupd-refresh.service fstrim.service \
+	plocate-updatedb.service mlocate-updatedb.service man-db.service \
+	systemd-coredump@.service btrfs-scrub@.service btrfs-balance@.service; do
+	mkdir -p "$g/usr/lib/systemd/system/$u.d"
+	cp "$t/desktop/bg-cpus-dropin.conf" "$g/usr/lib/systemd/system/$u.d/50-guesthouse-bg.conf"
+done
+for u in kde-baloo.service localsearch-3.service tracker-miner-fs-3.service \
+	tracker-extract-3.service tinysparql-3.service; do
+	mkdir -p "$g/usr/lib/systemd/user/$u.d"
+	cp "$t/desktop/bg-cpus-dropin.conf" "$g/usr/lib/systemd/user/$u.d/50-guesthouse-bg.conf"
+done
+cp "$t/desktop/bg-cpus.conf" "$g/etc/guesthouse/bg-cpus.conf"
+cp "$t/desktop/bg-cpus.sh" "$g/usr/bin/guesthouse-bg-cpus"
+chmod 755 "$g/usr/bin/guesthouse-bg-cpus"
 cp "$t/desktop/weston.ini" "$g/etc/guesthouse/weston.ini"
 cp "$(script "$t/desktop" pam)" "$g/etc/pam.d/guesthouse-desktop"
 copyright "$g" guesthouse-desktop
@@ -293,7 +317,7 @@ spec() {
 spec "$t/dkms" "$d" noarch driver /etc/modprobe.d/pvg.conf
 spec "$t/mesa-pkg" "$m" aarch64 mesa /etc/guesthouse/mesa.env /etc/guesthouse/graphics.conf
 spec "$t/kosm-pkg" "$q" aarch64 kosm
-spec "$t/desktop" "$g" noarch - /etc/guesthouse/weston.ini /etc/pam.d/guesthouse-desktop
+spec "$t/desktop" "$g" noarch - /etc/guesthouse/weston.ini /etc/guesthouse/bg-cpus.conf /etc/pam.d/guesthouse-desktop
 spec "$t/gnome" "$n" noarch - /etc/dconf/db/guesthouse.d/10-guesthouse
 spec "$t/plasma" "$k" noarch - /etc/xdg/kscreenlockerrc
 ls -l "$out"
