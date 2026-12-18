@@ -319,6 +319,36 @@ mod tests {
     }
 
     #[test]
+    fn only_the_confirmed_printer_is_handed_to_qemu() {
+        let scratch = Scratch::new();
+        let mut context = scratch_context(&scratch);
+        let monitor = Arc::new(RecordingMonitor::answering(Some(json!({"return": {}}))));
+        context.monitor = monitor.clone();
+        context.usb_nodes = scratch.path("nodes");
+        context.usb_devices = scratch.path("usb");
+        let machine = Machine::new("vm", "VM", "/d", "/v");
+        let qemu = context.paths.qemu.display().to_string();
+        let socket =
+            format!("unix:{}/qmp.sock,server=on", context.paths.run_folder(slots::first()).display());
+        fake_process(&context, 70, &[&qemu, "-qmp", &socket, "-drive", "file=/d,format=qcow2"], &[], "");
+        scratch.write("nodes/002/009", "");
+        let plug =
+            || fake_usb(&scratch, "2-1", (2, 9), ("abcd", "0001"), "Label printer", "00", &[("07", "02")]);
+        plug();
+        let first = usb_devices(&context).pop().unwrap();
+        assert!(first.functions.is_empty());
+        assert_eq!(first.interface_classes, [7]);
+        fs::rename(scratch.path("usb/2-1"), scratch.path("detached")).unwrap();
+        plug();
+        let second = usb_devices(&context).pop().unwrap();
+        assert_ne!(first.instance, second.instance);
+        assert!(attach_usb(&context, &machine, &first).unwrap_err().0.contains("device changed"));
+        assert!(monitor.asked().is_empty());
+        attach_usb(&context, &machine, &second).unwrap();
+        assert_eq!(monitor.asked()[1].name, "device_add");
+    }
+
+    #[test]
     fn a_device_is_only_passed_on_when_it_can_work() {
         let scratch = Scratch::new();
         let mut context = scratch_context(&scratch);
