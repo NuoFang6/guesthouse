@@ -7,8 +7,8 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsbFunction {
     Camera,
-    StereoCamera,
-    DimencoStatus,
+    Gamepad,
+    SerialPort,
     VideoInput,
     Microphone,
     AudioInput,
@@ -19,8 +19,8 @@ impl UsbFunction {
     pub fn label(self) -> &'static str {
         match self {
             Self::Camera => "Camera",
-            Self::StereoCamera => "Stereo camera",
-            Self::DimencoStatus => "Serial status",
+            Self::Gamepad => "Gamepad",
+            Self::SerialPort => "Serial port",
             Self::VideoInput => "Video input",
             Self::Microphone => "Microphone",
             Self::AudioInput => "Audio input",
@@ -32,7 +32,8 @@ impl UsbFunction {
 #[derive(Default)]
 pub(super) struct Ports {
     video: bool,
-    status_ports: usize,
+    serial_ports: usize,
+    gamepads: usize,
     capture: bool,
     playback: bool,
 }
@@ -41,10 +42,37 @@ fn numbered(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The kernel prints 64-bit bitmap words from most to least significant.
+/// Require a joystick or gamepad key, absolute controls and a dedicated
+/// event node. Never mistake a keyboard, mouse or raw HID interface for a pad.
+fn gamepad(input: &Path) -> bool {
+    let keys = sysfs_text(&input.join("capabilities/key"));
+    let Ok(words) =
+        keys.split_whitespace().rev().map(|s| u64::from_str_radix(s, 16)).collect::<Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    words.get(4).is_some_and(|word| word >> 32 != 0)
+        && words[..4].iter().all(|word| *word == 0)
+        && sysfs_text(&input.join("capabilities/abs"))
+            .split_whitespace()
+            .any(|w| u64::from_str_radix(w, 16).is_ok_and(|mask| mask != 0))
+        && sorted_names(input).iter().any(|name| numbered(name, "event"))
+}
+
+fn pads(folder: &Path) -> usize {
+    sorted_names(folder).iter().filter(|name| numbered(name, "input") && gamepad(&folder.join(name))).count()
+}
+
 impl Ports {
     // Search only inside this USB interface. Never use the default source,
     // a sibling under the same hub or a global ALSA or video node number.
     pub(super) fn add(&mut self, interface: &Path, class: &str) {
+        // Some kernel drivers expose input directly, others below a HID child.
+        self.gamepads += pads(&interface.join("input"));
+        for child in sorted_names(interface).iter().filter(|s| s.starts_with("0003:")) {
+            self.gamepads += pads(&interface.join(child).join("input"));
+        }
         if !matches!(class, "0e" | "01" | "02") {
             return;
         }
@@ -57,7 +85,7 @@ impl Ports {
                 });
             }
             ("02", Some("cdc_acm")) if sysfs_text(&interface.join("bInterfaceSubClass")) == "02" => {
-                self.status_ports += sorted_names(&interface.join("tty"))
+                self.serial_ports += sorted_names(&interface.join("tty"))
                     .iter()
                     .filter(|node| numbered(node, "ttyACM"))
                     .count();
@@ -76,7 +104,7 @@ impl Ports {
         }
     }
 
-    pub(super) fn functions(self, device: &Path, ids: (&str, &str)) -> Vec<UsbFunction> {
+    pub(super) fn functions(self, device: &Path) -> Vec<UsbFunction> {
         let mut result = Vec::new();
         let inputs = (self.video || self.capture)
             .then(|| fs::read(device.join("descriptors")).ok())
@@ -85,11 +113,10 @@ impl Ports {
             .and_then(terminals)
             .unwrap_or_default();
         if self.video {
-            result.push(match (ids, inputs.camera) {
-                (("04e8", "20d7"), true) => UsbFunction::StereoCamera,
-                (_, true) => UsbFunction::Camera,
-                _ => UsbFunction::VideoInput,
-            });
+            result.push(if inputs.camera { UsbFunction::Camera } else { UsbFunction::VideoInput });
+        }
+        if self.gamepads == 1 {
+            result.push(UsbFunction::Gamepad);
         }
         if self.capture {
             result.push(if inputs.microphone { UsbFunction::Microphone } else { UsbFunction::AudioInput });
@@ -97,10 +124,10 @@ impl Ports {
         if self.playback {
             result.push(UsbFunction::Playback);
         }
-        // Limit the status profile to the tested board with one bound ACM port.
-        // This does not grant raw serial access to the guest.
-        if ids == ("354b", "0116") && self.status_ports == 1 {
-            result.push(UsbFunction::DimencoStatus);
+        // This identifies a port. Only a device-specific plugin could
+        // interpret its protocol, and it would need separate permission.
+        if self.serial_ports == 1 {
+            result.push(UsbFunction::SerialPort);
         }
         result
     }
@@ -253,29 +280,47 @@ mod tests {
     }
 
     #[test]
-    fn the_stereo_profile_needs_a_real_video_interface_and_camera_terminal() {
+    fn a_camera_needs_a_video_interface_and_a_camera_terminal() {
         let s = Scratch::new();
-        device(&s, "1", ("04e8", "20d7"), &[(14, 0x201)]);
+        device(&s, "1", ("abcd", "1234"), &[(14, 0x201)]);
         assert!(read(&s)[0].functions.is_empty());
         interface(&s, "1:1.0", "0e", "uvcvideo");
         s.write("usb/1-1:1.0/video4linux/video4/index", "0");
-        assert_eq!(read(&s)[0].functions, [StereoCamera]);
+        assert_eq!(read(&s)[0].functions, [Camera]);
         s.write("usb/1-1/descriptors", descriptors(&[(14, 0x401)]));
         assert_eq!(read(&s)[0].functions, [VideoInput]);
     }
 
     #[test]
-    fn status_needs_the_exact_board_and_one_acm_port() {
+    fn serial_identification_uses_the_interface_alone() {
         let s = Scratch::new();
-        device(&s, "1", ("354b", "0116"), &[]);
+        device(&s, "1", ("0001", "0002"), &[]);
         interface(&s, "1:1.0", "02", "cdc_acm");
         assert!(read(&s)[0].functions.is_empty());
         s.write("usb/1-1:1.0/tty/ttyACM17/dev", "1:5");
-        assert_eq!(read(&s)[0].functions, [DimencoStatus]);
-        s.write("usb/1-1/idProduct", "0117");
-        assert!(read(&s)[0].functions.is_empty());
-        s.write("usb/1-1/idProduct", "0116");
+        assert_eq!(read(&s)[0].functions, [SerialPort]);
+        s.write("usb/1-1/idProduct", "1234");
+        assert_eq!(read(&s)[0].functions, [SerialPort]);
         s.write("usb/1-1:1.0/tty/ttyACM18/dev", "1:6");
+        assert!(read(&s)[0].functions.is_empty());
+    }
+
+    #[test]
+    fn gamepads_need_dedicated_buttons_axes_and_one_event_source() {
+        let s = Scratch::new();
+        device(&s, "1", ("1234", "5678"), &[]);
+        let base = "usb/1-1:1.0/0003:0001:0002.0001/input/input2";
+        s.write(&format!("{base}/event7/dev"), "1:1");
+        s.write(&format!("{base}/capabilities/abs"), "3003f");
+        for keys in ["10000 0 0 0 0", "100000000 0 0 0 1", "bad-data", "0"] {
+            s.write(&format!("{base}/capabilities/key"), keys);
+            assert!(read(&s)[0].functions.is_empty());
+        }
+        s.write(&format!("{base}/capabilities/key"), "1000000000000 0 0 0 0");
+        assert_eq!(read(&s)[0].functions, [Gamepad]);
+        s.write("usb/1-1:1.1/input/input3/event8/dev", "1:2");
+        s.write("usb/1-1:1.1/input/input3/capabilities/key", "100000000 0 0 0 0");
+        s.write("usb/1-1:1.1/input/input3/capabilities/abs", "3");
         assert!(read(&s)[0].functions.is_empty());
     }
 

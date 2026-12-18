@@ -101,7 +101,7 @@ fn role_of(class: &str, protocol: &str) -> Option<&'static str> {
     }
 }
 
-fn usb_roles(root: &Path, name: &str, ids: (&str, &str)) -> (Vec<String>, Vec<UsbFunction>, Vec<u8>) {
+fn usb_roles(root: &Path, name: &str) -> (Vec<String>, Vec<UsbFunction>, Vec<u8>) {
     let mut classes = BTreeSet::new();
     let mut ports = functions::Ports::default();
     let mut roles = Vec::new();
@@ -117,7 +117,7 @@ fn usb_roles(root: &Path, name: &str, ids: (&str, &str)) -> (Vec<String>, Vec<Us
             roles.push(role.to_owned());
         }
     }
-    (roles, ports.functions(&root.join(name), ids), classes.into_iter().collect())
+    (roles, ports.functions(&root.join(name)), classes.into_iter().collect())
 }
 
 /// Everything plugged in but hubs, which QEMU can't pass on.
@@ -134,7 +134,7 @@ pub fn usb_devices(context: &Context) -> Vec<UsbDevice> {
         let (vendor, product) = (text("idVendor"), text("idProduct"));
         let words = [text("manufacturer"), text("product")];
         let title = words.iter().filter(|word| !word.is_empty()).cloned().collect::<Vec<_>>().join(" ");
-        let (roles, functions, interface_classes) = usb_roles(root, &name, (&vendor, &product));
+        let (roles, functions, interface_classes) = usb_roles(root, &name);
         let bus = text("busnum").parse().unwrap_or(0);
         let address = text("devnum").parse().unwrap_or(0);
         if instance.is_none() || instance != fs::metadata(&folder).ok().map(|m| m.ino()) {
