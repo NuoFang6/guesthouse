@@ -369,6 +369,7 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 #define KOSM_FEATURE_LOGIC_OP          (1u << 23) /* render/mesh arg bits 4..8 */
 /* KOSM_REGION_WINDOW backed by PCI BAR 2 host-memory window. */
 #define KOSM_FEATURE_HOSTMEM_BAR       (1u << 24)
+#define KOSM_FEATURE_VK_SPLIT          (1u << 25) /* native host KosmicKrisp Split-ICD */
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
