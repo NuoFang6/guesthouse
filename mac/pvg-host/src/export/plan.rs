@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+use std::time::{Duration, Instant};
+
+/// Keep the last picture reasonably recent even if nobody is watching.
+pub(super) const IDLE_INTERVAL: Duration = Duration::from_millis(100);
+
 /// How a try at handing the picture out went.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
     /// Drawn into a slot, and sent to every reader there is.
     Published,
-    /// The readers hold every slot.
+    /// No reader yet. The last surface still needs a copy, even if the guest stops.
+    Deferred,
+    /// No slot available yet, including while a resize must wait for an old copy.
     NoSlot,
     /// The display drew nothing: the picture changed size, or there is none yet.
     NotDrawn,
@@ -18,8 +25,10 @@ pub(super) enum Outcome {
 pub(super) struct Plan {
     /// The display has a picture of the slots' size to give.
     picture: bool,
-    /// The newest picture found no free slot, and has reached nobody.
+    /// The newest picture has not been submitted yet.
     owed: bool,
+    /// Only set when unwatched exports may be deferred.
+    last_submit: Option<Instant>,
 }
 
 impl Plan {
@@ -32,14 +41,26 @@ impl Plan {
         self.picture && self.owed
     }
 
+    pub(super) fn submitted(&mut self, now: Instant) {
+        self.last_submit = Some(now);
+    }
+
+    pub(super) fn defer(&self, now: Instant, readers: u32, snapshot: bool, resize: bool) -> bool {
+        readers == 0
+            && !snapshot
+            && !resize
+            && self.last_submit.is_some_and(|last| now.duration_since(last) < IDLE_INTERVAL)
+    }
+
     pub(super) fn tried(&mut self, outcome: &Outcome) {
         match outcome {
             Outcome::Published => self.owed = false,
-            Outcome::NoSlot => self.owed = true,
+            Outcome::NoSlot | Outcome::Deferred => self.owed = true,
             Outcome::NotDrawn | Outcome::Refused => {
                 // Not again until the guest shows something: the display would say no again.
                 self.picture = false;
                 self.owed = false;
+                self.last_submit = None;
             }
         }
     }
@@ -48,6 +69,47 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_flips_do_not_push_out_the_last_copy_or_delay_a_reader() {
+        let mut plan = Plan::default();
+        let start = Instant::now();
+        plan.frame();
+        assert!(!plan.defer(start, 0, false, false));
+        plan.submitted(start);
+        for ms in [4, 8, 92, 99] {
+            plan.frame();
+            let now = start + Duration::from_millis(ms);
+            assert!(plan.defer(now, 0, false, false));
+            plan.tried(&Outcome::Deferred);
+            assert!(plan.try_again());
+            assert!(!plan.defer(now, 0, true, false));
+            assert!(!plan.defer(now, 0, false, true));
+            for readers in [1, 2, 4, 1] {
+                assert!(!plan.defer(now, readers, false, false));
+            }
+        }
+        assert!(!plan.defer(start + IDLE_INTERVAL, 0, false, false));
+        plan.tried(&Outcome::NoSlot);
+        assert!(plan.try_again());
+        plan.tried(&Outcome::Published);
+        assert!(!plan.try_again());
+    }
+
+    #[test]
+    fn a_forgotten_or_refused_picture_never_gets_a_delayed_copy() {
+        for outcome in [Outcome::NotDrawn, Outcome::Refused] {
+            let mut plan = Plan::default();
+            let now = Instant::now();
+            plan.frame();
+            plan.submitted(now);
+            plan.tried(&Outcome::Deferred);
+            plan.tried(&outcome);
+            assert!(!plan.try_again());
+            plan.frame();
+            assert!(!plan.defer(now, 0, false, false));
+        }
+    }
 
     #[test]
     fn nothing_is_tried_again_before_the_guest_shows_a_picture() {

@@ -74,6 +74,7 @@ static inline u32 pvg_surface_pitch(u32 width)
 
 struct dentry;
 struct dma_buf;
+struct dma_fence;
 struct drm_file;
 struct drm_gem_object;
 struct drm_mode_create_dumb;
@@ -124,6 +125,15 @@ struct pvg_event {
 
 #define PVG_MAX_MODES	32
 
+/* Optional producer GPU commit dependency carried on K_SHOW (KOSM_FEATURE_SHOW_WAIT). */
+struct pvg_show_wait {
+	u32 ctx_index;
+	u32 open_serial;
+	u32 epoch;
+	u32 queue;
+	u64 commit_no;
+};
+
 /*
  * How a picture gets to the device (pvg_kosm_scanout.c). The DRM side
  * either copies pixels into memory the scanout hands out, or has it show a
@@ -147,7 +157,8 @@ struct pvg_scanout_ops {
 	 * the frame is shown on with pvg_kms_frame_kicked() and
 	 * pvg_kms_frame_shown().
 	 */
-	int (*flush)(struct pvg_device *pvg, struct pvg_surface *surface);
+	int (*flush)(struct pvg_device *pvg, struct pvg_surface *surface,
+		     const struct pvg_show_wait *wait);
 };
 
 struct pvg_scanout {
@@ -223,6 +234,7 @@ struct pvg_device {
 	 * flip ended or is to end. Under drm.event_lock.
 	 */
 	bool flip_vrr;
+	bool flip_async;
 	s64 vrr_period_ns;
 	ktime_t vrr_last_end;
 	/*
@@ -235,6 +247,7 @@ struct pvg_device {
 	/* What this commit's frame is, between the plane's update and the flush. */
 	bool frame_dirty;
 	struct pvg_surface *frame_surface;
+	struct pvg_show_wait frame_wait;
 	struct pvg_flip_counts flips;
 	struct pvg_frame_counts frames;
 
@@ -313,7 +326,7 @@ struct pvg_surface {
 	size_t bytes;		/* a whole number of the Mac's pages */
 	unsigned int page_count;	/* of the guest's pages */
 	struct page **pages;
-	void *vaddr;		/* all of it in one piece, for the kernel */
+	void *vaddr;		/* lazy vmap, when the kernel needs a CPU pointer */
 	/*
 	 * The id the helper knows it by, with KOSM_SURFACE_OWN (bit 31) set,
 	 * or 0 while the helper was not told of it.
@@ -338,6 +351,7 @@ struct pvg_surface {
 
 struct pvg_surface *pvg_surface_create(struct pvg_device *pvg, u32 width,
 				       u32 height, u32 format);
+void *pvg_surface_vmap(struct pvg_surface *surface);
 void pvg_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surface);
 void pvg_surface_release(struct pvg_surface *surface);
 int pvg_surface_map(struct pvg_device *pvg, struct pvg_surface *surface);
@@ -368,7 +382,7 @@ struct pvg_file {
 #endif
 };
 
-#define PVG_IOCTL_COUNT	(DRM_PVG_BYPASS_GATE + 1)
+#define PVG_IOCTL_COUNT	(DRM_PVG_KOSM_FENCE_INFO + 1)
 extern const struct drm_ioctl_desc pvg_ioctls[PVG_IOCTL_COUNT];
 int pvg_file_open(struct drm_device *drm, struct drm_file *file);
 void pvg_file_postclose(struct drm_device *drm, struct drm_file *file);
@@ -390,7 +404,10 @@ void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg);
 void pvg_kosm_display_attach(struct pvg_device *pvg);
 void pvg_kosm_display_detach(struct pvg_device *pvg);
 bool pvg_kosm_display_all(struct pvg_device *pvg);
-int pvg_kosm_display_show(struct pvg_device *pvg, struct pvg_surface *surface);
+int pvg_kosm_display_show(struct pvg_device *pvg, struct pvg_surface *surface,
+			  const struct pvg_show_wait *wait);
+bool pvg_kosm_fence_extract(struct pvg_device *pvg, struct dma_fence *fence,
+			    struct pvg_show_wait *out);
 int pvg_kosm_display_cursor(struct pvg_device *pvg, bool shown, s32 x, s32 y,
 			    const void *pixels, unsigned int pitch, u32 width,
 			    u32 height, u32 hot_x, u32 hot_y);
@@ -406,6 +423,7 @@ int pvg_kosm_region_free_ioctl(struct drm_device *drm, void *data, struct drm_fi
 int pvg_kosm_wait_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int pvg_kosm_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int pvg_kosm_gate_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int pvg_kosm_fence_info_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 
 /*
  * Notes an event, see pvg_events.h: in the ring, and for a fault in the

@@ -10,6 +10,8 @@ ccflags-y += -I$(src)/../uapi -I$(srctree)/include/uapi/drm
 # <linux/types.h> and <linux/stddef.h>.
 # Newer kernels call DRM's atomic state struct drm_atomic_commit (pvg_kms.c).
 ccflags-y += $(if $(shell grep -s "^struct drm_atomic_commit {" $(srctree)/include/drm/drm_atomic.h),-DPVG_DRM_ATOMIC_COMMIT)
+# Linux 6.15+ adds a bool flip parameter to drm_plane_helper_funcs.atomic_async_check.
+ccflags-y += $(if $(shell grep -A2 '(\*atomic_async_check)' $(srctree)/include/drm/drm_modeset_helper_vtables.h 2>/dev/null | grep -s 'bool flip'),-DPVG_DRM_ASYNC_CHECK_FLIP)
 # Match the per-CPU queue used by schedule_delayed_work on both sides of
 # the system_wq rename. New kernels warn when work uses the old queue.
 ccflags-y += $(if $(shell grep -s 'extern .*\*system_percpu_wq;' $(srctree)/include/linux/workqueue.h),-DPVG_SYSTEM_WQ=system_percpu_wq,-DPVG_SYSTEM_WQ=system_wq)

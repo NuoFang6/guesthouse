@@ -38,6 +38,7 @@ typedef struct rmf_reader {
     bool armed;         /* a dead-name request on port, to notify, is set */
     bool gpu_sync;      /* reader waits on shared GPU event instead of CPU completion */
     bool cursor_cap;    /* reader advertised RMF_HELLO_CURSOR */
+    uint64_t gpu_offered; /* last sequence offered early to this subscription */
 } rmf_reader;
 
 struct rmf_pub {
@@ -80,6 +81,7 @@ struct rmf_pub {
     _Atomic uint32_t drawn[RMF_MAX_SLOTS];   /* times handed out for drawing */
     _Atomic uint32_t next;      /* where acquire starts looking, so slots take turns */
     _Atomic uint64_t sequence;
+    _Atomic uint32_t stale_slots; /* one bit per slot acquired before a deferred picture */
     _Atomic uint32_t reader_count;
     _Atomic uint64_t sent, dropped;
     _Atomic uint64_t ignored;   /* messages taken and not acted on */

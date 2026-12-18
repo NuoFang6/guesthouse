@@ -165,8 +165,12 @@ impl Bypass {
     pub fn message(&mut self, message: &[u8; MESSAGE_BYTES]) -> bool {
         if let Some(offset) = transport::clock(message) {
             self.counter_offset = offset;
-            if let Some(Consumer::Stub(running)) = &self.running {
-                running.clock(offset);
+            match &self.running {
+                Some(Consumer::Stub(running)) => running.clock(offset),
+                Some(Consumer::Dylib(running)) => {
+                    running.set_clock(offset);
+                }
+                None => {}
             }
             return true;
         }
@@ -267,5 +271,92 @@ impl Bypass {
             Some(Consumer::Dylib(running)) if self.taken.get() => running.modes(list),
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn wire_message(kind: u32, a: u64, b: u64, c: u64) -> [u8; MESSAGE_BYTES] {
+        let mut msg = [0u8; MESSAGE_BYTES];
+        msg[0..4].copy_from_slice(&kind.to_le_bytes());
+        msg[8..16].copy_from_slice(&a.to_le_bytes());
+        msg[16..24].copy_from_slice(&b.to_le_bytes());
+        msg[24..32].copy_from_slice(&c.to_le_bytes());
+        msg
+    }
+
+    #[test]
+    fn clock_before_setup_and_live_clock_update_after_setup() {
+        const BASE: u64 = 0x1_0000_0000;
+        const DEV_PAGE: u64 = BASE;
+        const KBLOCK: u64 = BASE + 0x4000;
+        const KBLOCK_BYTES: u64 = 0x2_0000;
+        const KRING_OFFSET: u32 = 0x1_0600;
+        const KRING_SIZE: u32 = 0x4000;
+        const DP_CLOCK_SEQ: usize = 384;
+        const DP_COUNTER_OFFSET: usize = 408;
+
+        let memory = guesthouse_helper_mac::ram::for_test(BASE, 0x3_0000);
+        let kblock = memory::Window::new(&memory, KBLOCK, KBLOCK_BYTES).expect("kblock window");
+        kblock.word(8).expect("kring_offset").store(KRING_OFFSET, Ordering::Relaxed);
+        kblock.word(12).expect("kring_size").store(KRING_SIZE, Ordering::Relaxed);
+
+        let devpage = memory::Window::new(&memory, DEV_PAGE, 0x4000).expect("devpage window");
+        let mut bypass = Bypass::new(Taker::Stub, memory, Arc::new(|| {}), None);
+
+        // CLOCK arriving before SETUP is stored and applied when SETUP starts the consumer.
+        let initial_offset: u64 = 0x1234_5678_9abc_def0;
+        assert!(bypass.message(&wire_message(8, initial_offset, 0, 0)));
+        assert_eq!(bypass.counter_offset, initial_offset);
+
+        assert!(bypass.message(&wire_message(7, KBLOCK, DEV_PAGE, KBLOCK_BYTES)));
+        let seq0 = devpage.word(DP_CLOCK_SEQ).expect("clock_seq").load(Ordering::Acquire);
+        assert!(seq0 >= 2 && seq0 % 2 == 0, "expected initialized even clock_seq, got {seq0}");
+        assert_eq!(
+            devpage.word64(DP_COUNTER_OFFSET).expect("counter_offset").load(Ordering::Acquire),
+            initial_offset
+        );
+
+        // A subsequent CLOCK arriving after SETUP updates the running consumer live.
+        let updated_offset: u64 = 0x0fed_cba9_8765_4321;
+        assert!(bypass.message(&wire_message(8, updated_offset, 0, 0)));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let got = devpage.word64(DP_COUNTER_OFFSET).expect("counter_offset").load(Ordering::Acquire);
+            let seq = devpage.word(DP_CLOCK_SEQ).expect("clock_seq").load(Ordering::Acquire);
+            if got == updated_offset && seq > seq0 && seq % 2 == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "live CLOCK update did not reach device page (got {got:#x}, seq {seq})"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn clock_after_setup_forwards_to_running_dylib_consumer() {
+        use std::ffi::c_void;
+        use std::sync::atomic::AtomicI64;
+
+        static FORWARDED: AtomicI64 = AtomicI64::new(0);
+        unsafe extern "C" fn noop_stop(_host: *mut c_void) {}
+        unsafe extern "C" fn record_clock(_host: *mut c_void, offset: i64) {
+            FORWARDED.store(offset, Ordering::SeqCst);
+        }
+
+        let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, 0x1_0000);
+        let mut bypass = Bypass::new(Taker::Stub, memory.clone(), Arc::new(|| {}), None);
+        bypass.running =
+            Some(Consumer::Dylib(dylib::Running::for_clock_test(memory, noop_stop, Some(record_clock))));
+
+        let live_offset: u64 = 0x2468_ace0_1357_9bdf;
+        assert!(bypass.message(&wire_message(8, live_offset, 0, 0)));
+        assert_eq!(bypass.counter_offset, live_offset);
+        assert_eq!(FORWARDED.load(Ordering::SeqCst), live_offset as i64);
     }
 }

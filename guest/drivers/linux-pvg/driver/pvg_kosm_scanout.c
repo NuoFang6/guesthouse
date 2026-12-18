@@ -21,20 +21,39 @@
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
 #include "pvg_kosm.h"
 
 /* How long the scanout waits at its start for the helper's first mode list. */
 #define KOSM_SCANOUT_MODES_MS	500
+/* How long an unused copy surface stays cached across direct frames. */
+#define KOSM_COPY_IDLE_MS	5000
 /* What the display is until the helper's list is there. */
 #define KOSM_SCANOUT_WIDTH	1280
 #define KOSM_SCANOUT_HEIGHT	800
 
 struct pvg_kosm_scanout {
-	struct mutex lock;		/* a flush */
+	struct pvg_device *pvg;
+	struct mutex lock;		/* a flush, and backend->copy lifetime */
 	struct pvg_mode mode;		/* what the display was last turned to */
 	struct pvg_surface *copy;	/* the scanout's own surface, if there is one */
+	struct delayed_work copy_idle_work;
 };
+
+static void pvg_kosm_scanout_drop_copy(struct pvg_device *pvg);
+
+static void pvg_kosm_scanout_copy_idle(struct work_struct *work)
+{
+	struct pvg_kosm_scanout *backend =
+		container_of(to_delayed_work(work), struct pvg_kosm_scanout, copy_idle_work);
+	struct pvg_device *pvg = backend->pvg;
+
+	mutex_lock(&backend->lock);
+	if (backend->copy && READ_ONCE(pvg->kosm_shown) != backend->copy->id)
+		pvg_kosm_scanout_drop_copy(pvg);
+	mutex_unlock(&backend->lock);
+}
 
 static int pvg_kosm_scanout_init(struct pvg_device *pvg)
 {
@@ -51,7 +70,9 @@ static int pvg_kosm_scanout_init(struct pvg_device *pvg)
 	backend = kzalloc(sizeof(*backend), GFP_KERNEL);
 	if (!backend)
 		return -ENOMEM;
+	backend->pvg = pvg;
 	mutex_init(&backend->lock);
+	INIT_DELAYED_WORK(&backend->copy_idle_work, pvg_kosm_scanout_copy_idle);
 	scanout->backend = backend;
 
 	/*
@@ -81,6 +102,7 @@ static void pvg_kosm_scanout_fini(struct pvg_device *pvg)
 	struct pvg_kosm_scanout *backend = pvg->scanout.backend;
 
 	pvg_kosm_display_detach(pvg);
+	cancel_delayed_work_sync(&backend->copy_idle_work);
 	pvg_surface_destroy(pvg, backend->copy);
 	kfree(backend);
 	pvg->scanout.backend = NULL;
@@ -101,7 +123,14 @@ static int pvg_kosm_scanout_enable(struct pvg_device *pvg, const struct pvg_mode
 {
 	struct pvg_kosm_scanout *backend = pvg->scanout.backend;
 
+	cancel_delayed_work_sync(&backend->copy_idle_work);
+	mutex_lock(&backend->lock);
 	backend->mode = *mode;
+	if (backend->copy &&
+	    (backend->copy->width != mode->width ||
+	     backend->copy->height != mode->height))
+		pvg_kosm_scanout_drop_copy(pvg);
+	mutex_unlock(&backend->lock);
 	return 0;
 }
 
@@ -109,9 +138,12 @@ static int pvg_kosm_scanout_pixels(struct pvg_device *pvg)
 {
 	struct pvg_scanout *scanout = &pvg->scanout;
 	struct pvg_kosm_scanout *backend = scanout->backend;
-	struct pvg_surface *surface = backend->copy;
+	struct pvg_surface *surface;
+	void *vaddr;
 	int ret;
 
+	cancel_delayed_work_sync(&backend->copy_idle_work);
+	surface = backend->copy;
 	if (surface && surface->width == backend->mode.width &&
 	    surface->height == backend->mode.height)
 		return 0;
@@ -126,14 +158,20 @@ static int pvg_kosm_scanout_pixels(struct pvg_device *pvg)
 		pvg_surface_destroy(pvg, surface);
 		return ret;
 	}
+	vaddr = pvg_surface_vmap(surface);
+	if (!vaddr) {
+		pvg_surface_destroy(pvg, surface);
+		return -ENOMEM;
+	}
 	backend->copy = surface;
-	scanout->pixels = surface->vaddr;
+	scanout->pixels = vaddr;
 	scanout->pitch = surface->pitch;
 	scanout->pixels_fresh = true;
 	return 0;
 }
 
-static int pvg_kosm_scanout_flush(struct pvg_device *pvg, struct pvg_surface *surface)
+static int pvg_kosm_scanout_flush(struct pvg_device *pvg, struct pvg_surface *surface,
+				  const struct pvg_show_wait *wait)
 {
 	struct pvg_kosm_scanout *backend = pvg->scanout.backend;
 	struct pvg_surface *target;
@@ -145,12 +183,15 @@ static int pvg_kosm_scanout_flush(struct pvg_device *pvg, struct pvg_surface *su
 		mutex_unlock(&backend->lock);
 		return -ENODEV;
 	}
-	ret = pvg_kosm_display_show(pvg, target);
+	ret = pvg_kosm_display_show(pvg, target, surface ? wait : NULL);
 	if (!ret) {
 		WRITE_ONCE(pvg->kosm_shown, target->id);
-		/* The scanout's own is of no use while a buffer's is shown. */
-		if (surface)
-			pvg_kosm_scanout_drop_copy(pvg);
+		/* Keep a cached copy surface across alternating frames; reap once idle. */
+		if (surface && backend->copy) {
+			pvg->scanout.pixels_fresh = true;
+			schedule_delayed_work(&backend->copy_idle_work,
+					      msecs_to_jiffies(KOSM_COPY_IDLE_MS));
+		}
 	}
 	mutex_unlock(&backend->lock);
 	return ret;
@@ -166,9 +207,9 @@ static void pvg_kosm_scanout_disable(struct pvg_device *pvg)
 			   "no memory for a black picture\n");
 		return;
 	}
-	memset(backend->copy->vaddr, 0, backend->copy->bytes);
+	memset(pvg->scanout.pixels, 0, backend->copy->bytes);
 	pvg->scanout.pixels_fresh = true;
-	pvg_kosm_scanout_flush(pvg, NULL);
+	pvg_kosm_scanout_flush(pvg, NULL, NULL);
 }
 
 /*

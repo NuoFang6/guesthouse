@@ -110,17 +110,21 @@ void pvg_kosm_display_detach(struct pvg_device *pvg)
  * cannot or has gone, or the ring had no room. A frame the helper did not
  * show is counted and followed by the next as a record again.
  */
-int pvg_kosm_display_show(struct pvg_device *pvg, struct pvg_surface *surface)
+int pvg_kosm_display_show(struct pvg_device *pvg, struct pvg_surface *surface,
+			  const struct pvg_show_wait *wait)
 {
 	struct pvg_kosm *kosm = pvg->kosm;
-	struct kosm_k_show record = {
-		.hdr = KOSM_HDR(KOSM_OP_K_SHOW, KOSM_WORDS(struct kosm_k_show), 0),
-		.mapping_id = surface->id,
-		.width = surface->width,
-		.height = surface->height,
-		.pitch = surface->pitch,
-		.format = surface->format,
+	struct kosm_k_show_wait record = {
+		.show = {
+			.mapping_id = surface->id,
+			.width = surface->width,
+			.height = surface->height,
+			.pitch = surface->pitch,
+			.format = surface->format,
+		},
 	};
+	bool use_wait;
+	u32 bytes;
 	u64 refused, seq;
 	int ret;
 
@@ -134,17 +138,50 @@ int pvg_kosm_display_show(struct pvg_device *pvg, struct pvg_surface *surface)
 		kosm->shows_refused++;
 	}
 
+	use_wait = wait && wait->commit_no && READ_ONCE(kosm->show_wait) &&
+		   wait->epoch == READ_ONCE(kosm->helper_epoch);
 	seq = kosm->show_seq + 1;
-	record.seq = kosm_u64_make(seq);
+	record.show.seq = kosm_u64_make(seq);
+	if (use_wait) {
+		record.show.hdr = KOSM_HDR(KOSM_OP_K_SHOW,
+					   KOSM_WORDS(struct kosm_k_show_wait),
+					   KOSM_SHOW_WAIT_COMMIT);
+		record.wait_ctx = wait->ctx_index;
+		record.wait_queue = wait->queue;
+		record.wait_commit_no = kosm_u64_make(wait->commit_no);
+		record.wait_open_serial = wait->open_serial;
+		record.pad = 0;
+		bytes = sizeof(record);
+	} else {
+		record.show.hdr = KOSM_HDR(KOSM_OP_K_SHOW,
+					   KOSM_WORDS(struct kosm_k_show), 0);
+		bytes = sizeof(record.show);
+	}
 	/* Before the record: the answer is compared with it. */
 	WRITE_ONCE(kosm->show_seq, seq);
 	pvg_kms_frame_kicked(pvg);
-	ret = kosm_kring_put(kosm, &record, sizeof(record), NULL);
+	if (use_wait) {
+		ret = kosm_kring_put_for(kosm, wait->epoch, &record, bytes, NULL);
+		if (ret == -ENODEV && !kosm_helper_gone(kosm)) {
+			/* Helper restarted across our check: fall back to the
+			 * base K_SHOW record so we never send SHOW_WAIT to a
+			 * new helper that might not advertise it. */
+			use_wait = false;
+			record.show.hdr = KOSM_HDR(KOSM_OP_K_SHOW,
+						   KOSM_WORDS(struct kosm_k_show), 0);
+			ret = kosm_kring_put(kosm, &record.show,
+					     sizeof(record.show), NULL);
+		}
+	} else {
+		ret = kosm_kring_put(kosm, &record.show, sizeof(record.show), NULL);
+	}
 	if (ret) {
 		kosm->shows_failed++;
 		return ret;
 	}
 	kosm->shows++;
+	if (use_wait)
+		kosm->shows_wait++;
 	return 0;
 }
 
@@ -303,6 +340,7 @@ void pvg_kosm_display_init(struct pvg_kosm *kosm)
 	INIT_WORK(&kosm->modes_work, kosm_display_modes_work);
 	kosm->display = features & KOSM_FEATURE_DISPLAY;
 	kosm->display_all = kosm->display && (features & KOSM_FEATURE_DISPLAY_ALL);
+	kosm->show_wait = kosm->display && (features & KOSM_FEATURE_SHOW_WAIT);
 	kosm->show_refused = READ_ONCE(kosm->kb->show_refused);
 	/* The largest picture of the cursor. Without the page there is no cursor. */
 	if (kosm->display_all)
@@ -319,10 +357,12 @@ void pvg_kosm_display_exit(struct pvg_kosm *kosm)
 /* debugfs' lines (the file kosm). */
 void pvg_kosm_display_debug(struct seq_file *m, struct pvg_kosm *kosm)
 {
-	seq_printf(m, "kosm: display %s (the helper %s), shows %llu answered %llu, not sent %llu, refused by the helper %llu, seq %llu answered to %llu\n",
+	seq_printf(m, "kosm: display %s (the helper %s, show_wait %s), shows %llu (gpu-wait %llu) answered %llu, not sent %llu, refused by the helper %llu, seq %llu answered to %llu\n",
 		   kosm->display ? "on" : "off",
 		   kosm->display_all ? "can be all of it" : kosm->display ? "can" : "cannot",
-		   kosm->shows, kosm->shown, kosm->shows_failed, kosm->shows_refused,
+		   READ_ONCE(kosm->show_wait) ? "on" : "off",
+		   kosm->shows, kosm->shows_wait, kosm->shown, kosm->shows_failed,
+		   kosm->shows_refused,
 		   READ_ONCE(kosm->show_seq), READ_ONCE(kosm->kb->shown_seq));
 	seq_printf(m, "kosm: display all %s: cursor records %llu with a picture %llu, mode lists read %llu (seq %u, the helper's %u)\n",
 		   READ_ONCE(kosm->taken) ? "taken" : "not taken",

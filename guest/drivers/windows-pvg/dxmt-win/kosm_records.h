@@ -240,6 +240,33 @@ struct kosm_queue_event {
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_queue_event) == 16, "queue event");
 
+/* KOSM_OP_QUEUE_WAIT_CTX, arg = consumer queue (KOSM_FEATURE_QUEUE_WAIT_CTX):
+ * orders the consumer queue's subsequent Metal commits after the named
+ * producer context/queue reaches producer_commit_no on the host GPU without
+ * a guest completion IRQ or kernel gate slot. If producer_commit_no is 0, or
+ * the producer context is gone, reopened (open_serial mismatch), refused,
+ * already completed through producer_commit_no, or names the same
+ * (context, queue) as the consumer, the record is a no-op. */
+struct kosm_queue_wait_ctx {
+   uint32_t hdr;
+   uint32_t producer_ctx;
+   uint32_t producer_queue;
+   uint32_t producer_open_serial;
+   struct kosm_u64 producer_commit_no;
+   uint32_t pad;              /* must be 0 */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_queue_wait_ctx) == 28, "queue wait ctx");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_queue_wait_ctx, producer_ctx) == 4, "qwc");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_queue_wait_ctx, producer_queue) == 8, "qwc");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_queue_wait_ctx, producer_open_serial) == 12, "qwc");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_queue_wait_ctx, producer_commit_no) == 16, "qwc");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_queue_wait_ctx, pad) == 24, "qwc");
+#ifdef __cplusplus
+KOSM_STATIC_ASSERT(alignof(struct kosm_queue_wait_ctx) == 4, "qwc align");
+#else
+KOSM_STATIC_ASSERT(_Alignof(struct kosm_queue_wait_ctx) == 4, "qwc align");
+#endif
+
 /* KOSM_OP_EVENT_SET: mtl_shared_event_set_signaled_value from the CPU */
 struct kosm_event_set {
    uint32_t hdr;

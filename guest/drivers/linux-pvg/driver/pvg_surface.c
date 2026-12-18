@@ -6,11 +6,18 @@
  * address. How the helper is told of one is pvg_kosm_surface.c.
  */
 
+#include <linux/atomic.h>
+#include <linux/log2.h>
 #include <linux/mm.h>
+#include <linux/sched/signal.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 
 #include "pvg.h"
+
+/* Largest contiguous run asked for per allocation, matching kosm_pieces_alloc(). */
+#define PVG_SURFACE_BLOCK_MOST	SZ_2M
 
 static void pvg_surface_free_pages(struct pvg_surface *surface)
 {
@@ -26,16 +33,19 @@ static void pvg_surface_free_pages(struct pvg_surface *surface)
 /*
  * Makes a surface of zeroed memory: four bytes a pixel, or RGBA16Float,
  * eight, with rows aligned as the helper said it takes them
- * (pvg_kosm_fp16_pitch_align(), which is 0 where it cannot show them). Each
- * page of the Mac's is a block of the page allocator, which aligns a block
- * to its own size, split into the guest's pages so that each can be mapped
- * by itself.
+ * (pvg_kosm_fp16_pitch_align(), which is 0 where it cannot show them). Pages
+ * are taken in large contiguous runs (up to 2 MiB, falling back down to the
+ * Mac's 16 KiB page) so the helper's piece table stays compact, then split
+ * into the guest's order-0 pages so each can be mapped individually. Kernel
+ * vmap() is deferred until pvg_surface_vmap() is called.
  */
 struct pvg_surface *pvg_surface_create(struct pvg_device *pvg, u32 width,
 				       u32 height, u32 format)
 {
+	const unsigned int least = PVG_PAGE_ORDER;
+	unsigned int most = max_t(unsigned int, get_order(PVG_SURFACE_BLOCK_MOST), least);
 	struct pvg_surface *surface;
-	unsigned int blocks, i, j;
+	unsigned int blocks, at = 0, left, j;
 	u32 pitch, align;
 
 	if (!width || !height || width > U16_MAX || height > U16_MAX)
@@ -75,21 +85,28 @@ struct pvg_surface *pvg_surface_create(struct pvg_device *pvg, u32 width,
 	if (!surface->pages)
 		goto err;
 
-	for (i = 0; i < blocks; i++) {
-		struct page *block = alloc_pages(GFP_KERNEL | __GFP_ZERO,
-						 PVG_PAGE_ORDER);
+	left = surface->page_count;
+	while (left) {
+		unsigned int order = min_t(unsigned int, most, ilog2(left));
+		gfp_t gfp = GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN;
+		unsigned int run;
+		struct page *block;
 
-		if (!block)
-			goto err;
-		split_page(block, PVG_PAGE_ORDER);
-		for (j = 0; j < PVG_PAGE_PAGES; j++)
-			surface->pages[i * PVG_PAGE_PAGES + j] = block + j;
+		gfp |= order > least ? __GFP_NORETRY : __GFP_RETRY_MAYFAIL;
+		block = alloc_pages(gfp, order);
+		if (!block) {
+			if (order <= least || fatal_signal_pending(current))
+				goto err;
+			most = order - 1;
+			continue;
+		}
+		split_page(block, order);
+		run = 1U << order;
+		for (j = 0; j < run; j++)
+			surface->pages[at++] = block + j;
+		left -= run;
 	}
 
-	surface->vaddr = vmap(surface->pages, surface->page_count, VM_MAP,
-			      PAGE_KERNEL);
-	if (!surface->vaddr)
-		goto err;
 	INIT_LIST_HEAD(&surface->link);
 	return surface;
 
@@ -100,10 +117,30 @@ err:
 	return ERR_PTR(-ENOMEM);
 }
 
+/* Maps the surface's pages into kernel virtual space on first CPU access. */
+void *pvg_surface_vmap(struct pvg_surface *surface)
+{
+	void *vaddr = smp_load_acquire(&surface->vaddr);
+	void *mapped;
+
+	if (vaddr)
+		return vaddr;
+	mapped = vmap(surface->pages, surface->page_count, VM_MAP, PAGE_KERNEL);
+	if (!mapped)
+		return NULL;
+	vaddr = cmpxchg(&surface->vaddr, NULL, mapped);
+	if (vaddr) {
+		vunmap(mapped);
+		return vaddr;
+	}
+	return mapped;
+}
+
 /* Gives the memory back: for a surface the helper knows nothing of (any more). */
 void pvg_surface_release(struct pvg_surface *surface)
 {
-	vunmap(surface->vaddr);
+	if (surface->vaddr)
+		vunmap(surface->vaddr);
 	pvg_surface_free_pages(surface);
 	kfree(surface);
 }

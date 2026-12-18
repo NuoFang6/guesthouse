@@ -50,6 +50,7 @@ type UnmapFn = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_void, u64);
 type IrqFn = unsafe extern "C" fn(*mut c_void);
 type LogFn = unsafe extern "C" fn(*mut c_void, c_int, *const c_char);
 type ShowFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, u64);
+type ShowWaitFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, u64, *mut c_void, u64);
 type DisplayFn = unsafe extern "C" fn(*mut c_void, *const DisplayEvent);
 
 /// `struct kosm_host_display_event` of kosm_host.h: what the guest's kernel says of the display
@@ -107,6 +108,9 @@ struct Config {
     display: Option<DisplayFn>,
     /// Host exporter formats for owned surfaces. Older dylibs read only their known prefix.
     owned_scanout_flags: u64,
+    /// Optional K_SHOW callback carrying a retained `MTLSharedEvent` to wait on before reading the
+    /// surface (`KOSM_FEATURE_SHOW_WAIT`). Older dylibs ignore fields past `owned_scanout_flags`.
+    show_wait: Option<ShowWaitFn>,
 }
 
 /// `struct kosm_host_stats` of kosm_host.h.
@@ -138,6 +142,7 @@ type GpuBusyFn = unsafe extern "C" fn(*const c_void) -> f64;
 type ShownFn = unsafe extern "C" fn(*mut c_void, u64, c_int);
 type ModesFn = unsafe extern "C" fn(*mut c_void, *const u64, u32);
 type OwnTextureFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32) -> *mut c_void;
+type SetClockFn = unsafe extern "C" fn(*mut c_void, i64);
 
 /// The way an answer to a shown surface takes to the dylib (`kosm_host_shown`), open while the
 /// dylib runs. The export's thread answers through it, and may still hold it when the dylib has
@@ -192,6 +197,8 @@ pub struct Running {
     gpu_busy: Option<GpuBusyFn>,
     /// `kosm_host_modes`, if the dylib has it and the display is offered whole.
     modes: Option<ModesFn>,
+    /// `kosm_host_set_clock`, optional for live clock updates after SETUP.
+    set_clock: Option<SetClockFn>,
     _shared: Box<Shared>,
     _doorbell: Option<OwnedFd>,
     _archive: Option<CString>,
@@ -274,6 +281,39 @@ impl Running {
         unsafe { modes(self.host, words.as_ptr(), words.len() as u32) };
         true
     }
+
+    /// Updates the running dylib's clock calibration when a CLOCK message arrives after SETUP.
+    /// Returns `true` if the dylib exports `kosm_host_set_clock` and was updated.
+    pub fn set_clock(&self, counter_offset: u64) -> bool {
+        let Some(set_clock) = self.set_clock else { return false };
+        // SAFETY: the host is live until `self` drops; `kosm_host_set_clock` is thread-safe.
+        unsafe { set_clock(self.host, counter_offset as i64) };
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_clock_test(memory: GuestMemory, stop: StopFn, set_clock: Option<SetClockFn>) -> Self {
+        let gate = Arc::new(Gate::default());
+        let shared = Box::new(Shared {
+            memory,
+            raise: Arc::new(|| {}),
+            export: None,
+            gate: Arc::clone(&gate),
+            taken: Arc::new(Taken::new()),
+        });
+        Self {
+            host: ptr::dangling_mut(),
+            stop,
+            gpu_busy: None,
+            modes: None,
+            set_clock,
+            _shared: shared,
+            _doorbell: None,
+            _archive: None,
+            reporter: None,
+            gate,
+        }
+    }
 }
 
 impl Drop for Running {
@@ -328,6 +368,38 @@ fn show_format(mtl_format: u32) -> Option<u32> {
     }
 }
 
+fn show_inner(
+    shared: &Shared,
+    mapping: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    format: u32,
+    seq: u64,
+    wait: Option<(own::WaitEvent, u64)>,
+) {
+    let gate = Arc::clone(&shared.gate);
+    let Some(format) = show_format(format) else {
+        gate.tell(seq, false);
+        return;
+    };
+    let surface = ShownSurface { mapping, width, height, pitch };
+    // One the dylib keeps itself comes with the dylib's texture over it; without that texture
+    // there is nothing to show it from.
+    let texture = (mapping & own::OWN != 0).then(|| gate.texture(surface).map(Arc::new));
+    let told: ShowTold = Arc::new(move |seq, shown| gate.tell(seq, shown));
+    let sent = !matches!(texture, Some(None))
+        && shared.export.as_ref().is_some_and(|export| {
+            let export = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let show =
+                Show { surface, format, seq, told: Arc::clone(&told), texture: texture.flatten(), wait };
+            export.send(Shown::Surface(show)).is_ok()
+        });
+    if !sent {
+        told(seq, false);
+    }
+}
+
 /// `kosm_host_show_fn`: the guest's kernel says the display shows this surface from now on. The
 /// words are the guest's; the export's thread checks them against the library's texture before it reads
 /// anything, and answers through the gate. With no export thread left the answer is "not shown".
@@ -342,25 +414,28 @@ unsafe extern "C" fn show(
 ) {
     // SAFETY: as in `map`.
     let shared = unsafe { &*(user as *const Shared) };
-    let gate = Arc::clone(&shared.gate);
-    let Some(format) = show_format(format) else {
-        gate.tell(seq, false);
-        return;
-    };
-    let surface = ShownSurface { mapping, width, height, pitch };
-    // One the dylib keeps itself comes with the dylib's texture over it; without that texture
-    // there is nothing to show it from.
-    let texture = (mapping & own::OWN != 0).then(|| gate.texture(surface).map(Arc::new));
-    let told: ShowTold = Arc::new(move |seq, shown| gate.tell(seq, shown));
-    let sent = !matches!(texture, Some(None))
-        && shared.export.as_ref().is_some_and(|export| {
-            let export = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let show = Show { surface, format, seq, told: Arc::clone(&told), texture: texture.flatten() };
-            export.send(Shown::Surface(show)).is_ok()
-        });
-    if !sent {
-        told(seq, false);
-    }
+    show_inner(shared, mapping, width, height, pitch, format, seq, None);
+}
+
+/// `kosm_host_show_wait_fn`: like `show`, plus an optional retained `MTLSharedEvent` and value
+/// that the export queue waits on before reading the surface.
+unsafe extern "C" fn show_wait(
+    user: *mut c_void,
+    mapping: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    format: u32,
+    seq: u64,
+    wait_event: *mut c_void,
+    wait_value: u64,
+) {
+    // SAFETY: as in `map`; `wait_event`, if non-null, is retained once for us by the dylib.
+    let wait = unsafe { own::WaitEvent::from_retained(wait_event) }
+        .filter(|_| wait_value > 0)
+        .map(|event| (event, wait_value));
+    let shared = unsafe { &*(user as *const Shared) };
+    show_inner(shared, mapping, width, height, pitch, format, seq, wait);
 }
 
 /// `kosm_host_display_fn`: the guest's kernel says whose the display is, where its cursor is, or
@@ -492,6 +567,8 @@ struct Symbols {
     /// `kosm_host_own_surface_texture`, which a dylib has since protocol 1.9: without it a surface
     /// the dylib keeps itself cannot be shown.
     own_texture: Option<OwnTextureFn>,
+    /// `kosm_host_set_clock`, optional for live clock updates on a running dylib.
+    set_clock: Option<SetClockFn>,
 }
 
 /// Loads the dylib at `path` (again: the loader hands back the same one) and checks its interface.
@@ -519,6 +596,7 @@ fn load(path: &std::ffi::OsStr) -> Result<Symbols, String> {
         shown: symbol(handle, c"kosm_host_shown").ok(),
         modes: symbol(handle, c"kosm_host_modes").ok(),
         own_texture: symbol(handle, c"kosm_host_own_surface_texture").ok(),
+        set_clock: symbol(handle, c"kosm_host_set_clock").ok(),
     })
 }
 
@@ -551,7 +629,7 @@ pub fn start(
     let kernel_block = memory::host_pointer(memory, setup.kernel_block, setup.kernel_block_bytes)
         .ok_or("the kernel block is no guest memory")?;
 
-    let Symbols { start, stop, stats, gpu_busy, shown, modes, own_texture } = load(path)?;
+    let Symbols { start, stop, stats, gpu_busy, shown, modes, own_texture, set_clock } = load(path)?;
     let gate = Arc::new(Gate::default());
     // Only with both ends: someone to show a surface, and a dylib that takes the answer.
     let export = export.filter(|_| shown.is_some()).map(Mutex::new);
@@ -593,6 +671,7 @@ pub fn start(
         } else {
             0
         },
+        show_wait: shows.then_some(show_wait as ShowWaitFn),
     };
     // SAFETY: `config` and everything it points to live through the call; the pages stay mapped
     // by `shared.memory`, the doorbell by `Running`, until stop.
@@ -619,6 +698,7 @@ pub fn start(
         stop,
         gpu_busy,
         modes,
+        set_clock,
         _shared: shared,
         _doorbell: doorbell,
         _archive: archive,
@@ -664,8 +744,10 @@ mod tests {
     #[test]
     fn config_is_kosm_host_config() {
         // kosm_host.h (ABI 2) on aarch64 and x86_64 macOS: retain_surface at 120 ends what every
-        // dylib reads (128 bytes), show at 128 is the display's and display at 136 the rest of it.
-        assert_eq!(std::mem::size_of::<Config>(), 152);
+        // dylib reads (128 bytes), show at 128 is the display's, display at 136 the rest of it,
+        // owned_scanout_flags at 144, and show_wait at 152.
+        assert_eq!(std::mem::size_of::<Config>(), 160);
+        assert_eq!(std::mem::offset_of!(Config, show_wait), 152);
         assert_eq!(std::mem::offset_of!(Config, owned_scanout_flags), 144);
         assert_eq!(std::mem::offset_of!(Config, display), 136);
         assert_eq!(std::mem::size_of::<DisplayEvent>(), 48);
@@ -675,5 +757,56 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Config, show), 128);
         assert_eq!(std::mem::offset_of!(Config, user), 48);
         assert_eq!(std::mem::size_of::<Stats>(), 15 * 8);
+    }
+
+    #[test]
+    fn running_set_clock_calls_optional_symbol_and_handles_absence() {
+        use std::sync::atomic::{AtomicI64, AtomicUsize};
+
+        static STOPPED: AtomicUsize = AtomicUsize::new(0);
+        static LAST_OFFSET: AtomicI64 = AtomicI64::new(0);
+
+        unsafe extern "C" fn fake_stop(_host: *mut c_void) {
+            STOPPED.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn fake_set_clock(_host: *mut c_void, offset: i64) {
+            LAST_OFFSET.store(offset, Ordering::SeqCst);
+        }
+
+        let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, 32768);
+        let make_running = |set_clock: Option<SetClockFn>| {
+            let gate = Arc::new(Gate::default());
+            let shared = Box::new(Shared {
+                memory: memory.clone(),
+                raise: Arc::new(|| {}),
+                export: None,
+                gate: Arc::clone(&gate),
+                taken: Arc::new(Taken::new()),
+            });
+            Running {
+                host: ptr::dangling_mut(),
+                stop: fake_stop,
+                gpu_busy: None,
+                modes: None,
+                set_clock,
+                _shared: shared,
+                _doorbell: None,
+                _archive: None,
+                reporter: None,
+                gate,
+            }
+        };
+
+        let with_sym = make_running(Some(fake_set_clock));
+        assert!(with_sym.set_clock(0x55aa_1234_5678_9abc));
+        assert_eq!(LAST_OFFSET.load(Ordering::SeqCst), 0x55aa_1234_5678_9abcu64 as i64);
+        drop(with_sym);
+
+        let without_sym = make_running(None);
+        assert!(!without_sym.set_clock(0x1111_2222_3333_4444));
+        assert_eq!(LAST_OFFSET.load(Ordering::SeqCst), 0x55aa_1234_5678_9abcu64 as i64);
+        drop(without_sym);
+
+        assert_eq!(STOPPED.load(Ordering::SeqCst), 2);
     }
 }

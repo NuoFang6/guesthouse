@@ -368,6 +368,13 @@ pvg_export_readers(void *opaque)
    return rmf_pub_readers(export->publisher);
 }
 
+void
+pvg_export_defer(void *opaque)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   rmf_pub_defer(export->publisher);
+}
+
 // Copies a slot's picture out, for the control socket's `frame` while Kosmodrom's display shows:
 // the slot's own pixels (four bytes, blue first, or eight for an RGhA slot: four halves, red
 // first), rows from the top with no gap; *bytes_per_pixel says which. Returns false, with nothing
@@ -488,16 +495,20 @@ draw_packed(id<MTLCommandQueue> queue, id<MTLCommandBuffer> commands,
 
 // Copies `from`, a texture over a surface the library keeps, into a slot's texture on `queue`, on
 // the GPU, without waiting, as the display's frame is drawn into one. Both textures are checked
-// first; nothing is touched otherwise. `ready` and `event` may be NULL. Returns OWN_COMMITTED if
-// the copy was committed; otherwise neither `ready` nor `done` is called.
+// first; nothing is touched otherwise. `wait_event`, `ready` and `event` may be NULL. When
+// `wait_event` is non-NULL and `wait_value > 0`, the command buffer waits on the GPU for that
+// shared event value before reading `from`. Returns OWN_COMMITTED if the copy was committed;
+// otherwise neither `ready` nor `done` is called.
 int
-pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture, void *opaque_event,
+pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture,
+                     void *opaque_wait_event, uint64_t wait_value, void *opaque_event,
                      uint64_t signal_value, void (*ready)(void *context), void *ready_context,
                      void (*done)(void *context, bool completed), void *done_context)
 {
    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)opaque_queue;
    id<MTLTexture> from = (__bridge id<MTLTexture>)opaque_from;
    id<MTLTexture> texture = (__bridge id<MTLTexture>)opaque_texture;
+   id<MTLSharedEvent> wait_event = (__bridge id<MTLSharedEvent>)opaque_wait_event;
    id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>)opaque_event;
    @autoreleasepool {
       @try {
@@ -511,9 +522,15 @@ pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture
          if (!queue || !from || !texture || from.width != texture.width || from.height != texture.height ||
              from.textureType != MTLTextureType2D || texture.textureType != MTLTextureType2D ||
              !compatible ||
-             from.device != texture.device || queue.device != texture.device)
+             from.device != texture.device || queue.device != texture.device ||
+             (wait_event && (![wait_event conformsToProtocol:@protocol(MTLSharedEvent)] ||
+                             (wait_event.device && wait_event.device != queue.device))))
             return OWN_MISMATCH;
          id<MTLCommandBuffer> commands = [queue commandBuffer];
+         if (!commands)
+            return OWN_FAILED;
+         if (wait_event && wait_value > 0)
+            [commands encodeWaitForEvent:wait_event value:wait_value];
          if (from.pixelFormat != texture.pixelFormat) {
             if (!draw_packed(queue, commands, from, texture))
                return OWN_FAILED;
