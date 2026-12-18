@@ -248,6 +248,9 @@ pub enum DevicesAction {
     ClearUsbGroup,
     #[cfg(target_os = "linux")]
     UsbProvider(String),
+    /// Review a host-side suggestion for the open USB row.
+    #[cfg(target_os = "linux")]
+    UseWindowsDriver(String),
     /// Attach the USB device with this QEMU id, or detach it.
     AttachUsb(String),
     DetachUsb(String),

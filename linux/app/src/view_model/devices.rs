@@ -428,6 +428,7 @@ fn usb(
     let running = status.state == State::Running;
     let facts = state.facts.as_ref().filter(|facts| facts.machine == machine.id);
     let mut rows: Vec<DevicesRow> = Vec::new();
+    let driver = crate::actions::devices::usb::driver::for_editor(machine, status, state);
     for device in facts.map(|facts| facts.devices.as_slice()).unwrap_or_default() {
         let mut notes = vec![format!("{}:{}", device.vendor, device.product)];
         if !device.functions.is_empty() {
@@ -453,6 +454,10 @@ fn usb(
         }
         let editor =
             state.editing.as_ref().filter(|edit| edit.machine == machine.id && &edit.device == device);
+        let hint = driver.as_ref().filter(|hint| &hint.device == device);
+        if let Some(hint) = hint {
+            notes.push(format!("{} · Attach to use a Windows driver", hint.model));
+        }
         let mut row = note(&format!("usb-{id}"), alias.unwrap_or(&device.name), &notes.join(separator), "");
         if !inside && device.instance.is_some() {
             let label = if editor.is_some() { "Close" } else { "Read only" };
@@ -460,6 +465,8 @@ fn usb(
         }
         row.buttons.push(if inside {
             button("Detach", DevicesAction::DetachUsb(id), running)
+        } else if let Some(hint) = hint {
+            button("Attach", DevicesAction::UseWindowsDriver(hint.key()), true)
         } else {
             button("Attach", DevicesAction::AttachUsb(id), running && editor.is_none() && !shared)
         });
@@ -560,6 +567,24 @@ fn usb(
             block: Some(commands.clone()),
             confirm: None,
         }),
+        Some(Asked::WindowsDriver(hint)) if driver.as_ref() == Some(hint.as_ref()) => {
+            let dev = &hint.device;
+            let use_now = if dev.roles.is_empty() {
+                String::new()
+            } else {
+                format!(" This PC uses it for {}. Unmount any volumes first.", dev.roles.join(", "))
+            };
+            Some(QuestionVm {
+                id: "usb-windows-driver".into(),
+                title: format!("Attach {} to Windows?", dev.name),
+                body: format!(
+                    "{} suggests {} for {}:{}. Windows gets the entire USB device until you detach it. Linux loses access during that time.{} Windows chooses the driver.",
+                    hint.provider, hint.model, dev.vendor, dev.product, use_now
+                ),
+                block: None,
+                confirm: Some(("Attach".into(), false)),
+            })
+        }
         Some(Asked::AttachInUse(device)) => Some(QuestionVm {
             id: "usb-in-use".to_owned(),
             title: format!("Attach {}?", device.name),

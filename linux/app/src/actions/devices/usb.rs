@@ -2,6 +2,7 @@
 //! plugged in, and what the running VM has, are read on a job's thread when the USB card's tab shows,
 //! when the machine starts or stops, on Look Again, and after an attach or detach.
 
+pub mod driver;
 use super::{Asked, DevicesMsg};
 use crate::app::{App, Message};
 use guesthouse_app_core::machine::Machine;
@@ -65,6 +66,7 @@ pub fn tick(app: &mut App) {
     let shown = (entry.machine.id.clone(), entry.status.state == State::Running, entry.status.busy);
     let state = &app.areas.devices.usb;
     if state.asked_for.as_ref() != Some(&shown)
+        || state.editing.is_some()
         || !state.group.is_empty()
         || state.facts.as_ref().is_some_and(|f| f.providers.values().any(|p| p.active.is_some()))
     {

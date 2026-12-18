@@ -187,6 +187,11 @@ pub fn attach_usb(context: &Context, machine: &Machine, device: &UsbDevice) -> R
     let Some(Ok(node)) = opened else {
         return Err(Failure(format!("This user cannot open {}.", device.name)));
     };
+    // Verify the physical connection again after opening its node. A replacement at
+    // the same bus and address must never inherit the previous confirmation.
+    if device.instance.is_some() && !usb_devices(context).contains(device) {
+        return Err(Failure::new("The USB device changed. Look again before attaching it."));
+    }
     let set = device.file_set();
     let commands = [
         Command::new("add-fd", json!({"fdset-id": set})),

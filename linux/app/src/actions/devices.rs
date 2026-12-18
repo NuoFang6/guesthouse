@@ -53,9 +53,15 @@ pub struct DevicesState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Asked {
     /// Delete the machine with its disk (`owned`), or forget its entry.
-    Remove { owned: bool },
+    Remove {
+        owned: bool,
+    },
     /// A device this user can't open: the commands that give it, run as root.
-    RootStep { body: String, commands: String },
+    RootStep {
+        body: String,
+        commands: String,
+    },
+    WindowsDriver(Box<usb::driver::Suggestion>),
     /// Attach a device this PC is using.
     AttachInUse(guesthouse_app_core::usb::UsbDevice),
     /// Turn on a plugin the machine hasn't agreed to as it is: what it may do, in sentences, and the
@@ -75,7 +81,10 @@ pub enum Asked {
         sha256: String,
     },
     /// Take one of the user's plugins off every machine and delete it.
-    RemovePlugin { id: String, name: String },
+    RemovePlugin {
+        id: String,
+        name: String,
+    },
 }
 
 /// Its jobs' answers, as `Message::Devices`.
@@ -220,6 +229,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 app.areas.devices.question = Some((id, Asked::Remove { owned }));
             }
         }
+        DevicesAction::UseWindowsDriver(key) if running => usb::driver::ask(app, &key),
         DevicesAction::LookAtUsb => usb::read(app),
         DevicesAction::UsbInfo(id) => usb::edit(app, &machine, &id),
         DevicesAction::UsbGroupMember { id, instance, role } => {
@@ -359,6 +369,7 @@ fn answered(app: &mut App, yes: bool) {
             });
         }
         Asked::RootStep { .. } => {}
+        Asked::WindowsDriver(hint) => usb::driver::confirm(app, &machine, *hint),
         Asked::AttachInUse(device) => usb::change(app, &machine, device, true),
         Asked::InstallZip { sha256, .. } => plugins::install_zip(app, &machine, &sha256),
         Asked::PluginConsent { id, sha256, .. } => plugins::switch(app, &machine, &id, true, Some(sha256)),
