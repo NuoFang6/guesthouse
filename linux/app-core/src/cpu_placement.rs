@@ -1,6 +1,7 @@
 //! Separate guest topology from host placement. The running VM keeps its vCPU count.
 use crate::context::Context;
 use crate::host::{cpu_list, vcache_cpus};
+use crate::limits::most_cores;
 use crate::machine::Machine;
 use crate::pin_cores::parse_list;
 use crate::pin_layout::{cores_of, taken_cpus};
@@ -15,6 +16,10 @@ pub const WATCH: &str = "cpu-placement-watch";
 
 /// The threads of a core that SMT splits in two.
 const PAIR: usize = 2;
+/// XNU on x86_64 runs at most 64 CPUs (MAX_CPUS in its osfmk/i386/mp.h).
+const MACOS_MOST_VCPUS: u32 = 64;
+/// Past 255 vCPUs QEMU needs x2APIC with interrupt remapping, which the machine lines don't set up.
+const MOST_VCPUS: u32 = 255;
 /// A sample is taken this long after the one before. Shorter or longer is stale, as across suspend.
 const SHORTEST_SAMPLE: Duration = Duration::from_millis(500);
 const LONGEST_SAMPLE: Duration = Duration::from_secs(3);
@@ -56,6 +61,8 @@ pub struct Facts {
     pub threads: usize,
     pub cores: usize,
     pub cache: usize,
+    /// Why the VM gets fewer vCPUs than there are threads, when it does.
+    pub cap: Option<String>,
     pub effective: Option<String>,
 }
 
@@ -86,6 +93,7 @@ fn capacities(root: &Path, allowed: &[u32]) -> Facts {
         threads: allowed.len(),
         cores: groups.len(),
         cache: if larger < allowed.len() { larger } else { 0 },
+        cap: None,
         effective: None,
     }
 }
@@ -94,21 +102,59 @@ pub fn facts(context: &Context, machine: &Machine) -> Facts {
     if !Controller::enabled(machine) {
         return Facts::default();
     }
-    let mut f = capacities(&context.cpus, &available(context));
+    let allowed = available(context);
+    let mut f = capacities(&context.cpus, &allowed);
+    f.cap = size(context, machine, &allowed).cap;
     f.effective = vcpu_control::status::<Controller>(context, machine);
     f
 }
 
-/// Recompute on each boot. A mixed or restricted CPU set cannot be represented
-/// as uniform SMT pairs. Give it one virtual core per allowed logical CPU.
+struct Size {
+    vcpus: u32,
+    pairs: bool,
+    cap: Option<String>,
+}
+
+/// A mixed or restricted CPU set cannot be represented as uniform SMT pairs. Give it one virtual
+/// core per allowed logical CPU. Either way a guest core stands for a core of this PC, so there are
+/// no more of them than it has, and no more vCPUs than the guest or QEMU runs. A cap keeps pairs whole.
+fn size(context: &Context, machine: &Machine, allowed: &[u32]) -> Size {
+    let groups = cores_of(&context.cpus, allowed);
+    let pairs = !groups.is_empty() && groups.iter().all(|g| g.len() == PAIR);
+    let per_core = if pairs { PAIR as u32 } else { 1 };
+    let pc_cores = most_cores(context);
+    let on_cores = pc_cores.saturating_mul(per_core);
+    let (most, why) = if machine.macos() {
+        (MACOS_MOST_VCPUS, "the most macOS runs")
+    } else {
+        (MOST_VCPUS, "the most a VM can have")
+    };
+    let (most, why) = if on_cores < most {
+        (on_cores, format!("as this PC has {pc_cores} cores"))
+    } else {
+        (most, why.to_owned())
+    };
+    let threads = allowed.len() as u32;
+    if threads <= most {
+        return Size { vcpus: threads, pairs, cap: None };
+    }
+    let vcpus = most - most % per_core;
+    Size { vcpus, pairs, cap: Some(format!("Capped at {vcpus} vCPUs, {why}")) }
+}
+
+/// Recompute on each boot: the vCPUs, and whether they come as pairs of threads.
 pub(crate) fn topology(context: &Context, machine: &Machine) -> (u32, bool) {
     if !machine.entire_cpu() {
         return (machine.cores, false);
     }
-    let allowed = available(context);
-    let groups = cores_of(&context.cpus, &allowed);
-    let pairs = !groups.is_empty() && groups.iter().all(|g| g.len() == PAIR);
-    (allowed.len() as u32, pairs)
+    let size = size(context, machine, &available(context));
+    (size.vcpus, size.pairs)
+}
+
+/// The guest's cores, which are this PC's to check: a pair of threads is one.
+pub(crate) fn guest_cores(context: &Context, machine: &Machine) -> u32 {
+    let (vcpus, pairs) = topology(context, machine);
+    if pairs { vcpus / PAIR as u32 } else { vcpus }
 }
 
 pub(crate) fn problem(context: &Context, machine: &Machine) -> Option<String> {
@@ -272,6 +318,8 @@ mod tests {
             let dir = ctx.cpus.join(format!("cpu{id}/topology"));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("core_cpus_list"), group).unwrap();
+            fs::write(dir.join("core_id"), &group[..1]).unwrap();
+            fs::write(dir.join("physical_package_id"), "0").unwrap();
         }
         let mut machine = Machine::new("win", "Win", "disk", "vars");
         machine.cpu_placement.entire_cpu = true;
@@ -281,13 +329,55 @@ mod tests {
         };
         set("0-1,4-5");
         assert_eq!(topology(&ctx, &machine), (4, true));
+        assert_eq!(guest_cores(&ctx, &machine), 2);
+        // Single threads are a core each, and this PC has three.
         set("0-2,4-5");
-        assert_eq!(topology(&ctx, &machine), (5, false));
-        fs::write(ctx.cpus.join("online"), "0-2,5").unwrap();
-        assert_eq!(topology(&ctx, &machine), (4, false));
+        assert_eq!(topology(&ctx, &machine), (3, false));
+        assert_eq!(facts(&ctx, &machine).cap.as_deref(), Some("Capped at 3 vCPUs, as this PC has 3 cores"));
+        fs::write(ctx.cpus.join("online"), "0-1,5").unwrap();
+        assert_eq!(topology(&ctx, &machine), (3, false));
+        assert_eq!(facts(&ctx, &machine).cap, None);
         set("0");
         assert!(problem(&ctx, &machine).is_some());
         machine.cpu_placement.entire_cpu = false;
         assert_eq!(topology(&ctx, &machine), (machine.cores, false));
+    }
+
+    /// `cores` cores of two threads, CPU `n` and `n + cores` being one core, all of them allowed.
+    fn paired(scratch: &crate::testing::Scratch, cores: u32) -> Context {
+        let mut ctx = crate::testing::scratch_context(scratch);
+        ctx.cpus = scratch.path("cpus");
+        for cpu in 0..cores * PAIR as u32 {
+            let core = cpu % cores;
+            scratch
+                .write(&format!("cpus/cpu{cpu}/topology/core_cpus_list"), format!("{core},{}", core + cores));
+            scratch.write(&format!("cpus/cpu{cpu}/topology/core_id"), core.to_string());
+            scratch.write(&format!("cpus/cpu{cpu}/topology/physical_package_id"), "0");
+        }
+        let last = cores * PAIR as u32 - 1;
+        scratch.write("proc/self/status", format!("Cpus_allowed_list: 0-{last}"));
+        ctx
+    }
+
+    #[test]
+    fn a_mac_has_at_most_64_vcpus_and_any_guest_at_most_255_in_whole_pairs() {
+        let mut windows = Machine::new("win", "Win", "disk", "vars");
+        windows.cpu_placement.entire_cpu = true;
+        let mac = Machine { kind: crate::machine::Kind::Plain, opencore: "/oc".into(), ..windows.clone() };
+        let scratch = crate::testing::Scratch::new();
+        let big = paired(&scratch, 64);
+        assert_eq!((topology(&big, &windows), facts(&big, &windows).cap), ((128, true), None));
+        assert_eq!(topology(&big, &mac), (64, true));
+        assert_eq!(guest_cores(&big, &mac), 32);
+        assert_eq!(facts(&big, &mac).cap.as_deref(), Some("Capped at 64 vCPUs, the most macOS runs"));
+        let scratch = crate::testing::Scratch::new();
+        let huge = paired(&scratch, 256);
+        assert_eq!(topology(&huge, &windows), (254, true), "255 would split a pair");
+        assert_eq!(guest_cores(&huge, &windows), 127);
+        assert_eq!(
+            facts(&huge, &windows).cap.as_deref(),
+            Some("Capped at 254 vCPUs, the most a VM can have")
+        );
+        assert_eq!(topology(&huge, &mac), (64, true));
     }
 }

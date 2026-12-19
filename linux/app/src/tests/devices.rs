@@ -673,3 +673,27 @@ fn entire_cpu_is_one_opt_in_and_only_its_mode_changes_live() {
     expected.cpu_placement.entire_cpu = false;
     assert_eq!(load(&app.context, "w11").unwrap(), expected);
 }
+
+#[test]
+fn a_capped_vcpu_count_says_so_beside_the_switch() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let mut facts = DevicesFacts::unknown("w11");
+    facts.cpu_placement.threads = 128;
+    facts.cpu_placement.cores = 64;
+    app.areas.devices.facts = Some(facts.clone());
+    app.entry_mut("w11").unwrap().machine.cpu_placement.entire_cpu = true;
+    let said = |app: &App| {
+        area(app, 0).processor.unwrap().rows.into_iter().find_map(|row| match row {
+            DevicesRow::Switch(vm) if vm.key == DevicesSwitch::EntireCpu => Some(vm.subtitle),
+            _ => None,
+        })
+    };
+    assert_eq!(said(&app).unwrap(), "64 cores · 128 threads · Shared with Linux");
+    facts.cpu_placement.cap = Some("Capped at 64 vCPUs, the most macOS runs".to_owned());
+    app.areas.devices.facts = Some(facts);
+    assert_eq!(
+        said(&app).unwrap(),
+        "64 cores · 128 threads · Shared with Linux · Capped at 64 vCPUs, the most macOS runs"
+    );
+}

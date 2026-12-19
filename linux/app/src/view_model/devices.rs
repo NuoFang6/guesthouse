@@ -188,7 +188,13 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         let host = facts.map(|f| &f.cpu_placement);
         let label = if full {
             host.filter(|f| f.threads > 0)
-                .map(|f| format!("{} cores · {} threads · Shared with Linux", f.cores, f.threads))
+                .map(|f| {
+                    let shared = format!("{} cores · {} threads · Shared with Linux", f.cores, f.threads);
+                    match &f.cap {
+                        Some(cap) => format!("{shared} · {cap}"),
+                        None => shared,
+                    }
+                })
                 .unwrap_or_else(|| "Shared with Linux · Count threads at startup".to_owned())
         } else {
             "Shared with Linux. The VM has no exclusive cores.".to_owned()

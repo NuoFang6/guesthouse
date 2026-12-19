@@ -205,8 +205,8 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let network_problems = network_start_problems(context, machine, &others);
     let mut selected = facts_of(machine);
     if machine.entire_cpu() {
-        // The manual core count may belong to a different host. Check this PC instead.
-        selected.cores = pc_cores;
+        // The saved count waits for the switch to go off. What this PC gives is checked instead.
+        selected.cores = crate::cpu_placement::guest_cores(context, machine);
     }
     Ok(StartFacts {
         machine: selected,
