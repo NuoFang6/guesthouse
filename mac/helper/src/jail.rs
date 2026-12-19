@@ -26,7 +26,15 @@ pub fn keeper(socket: &Path) -> PathBuf {
 /// in the guest sends, a machine runs without it (Windows then decodes by itself), and the agent
 /// says in its log why it ended. Only the explicit opt-out runs it unconfined.
 pub fn decode(socket: &Path) {
-    let entered = enter("guesthouse-vdec", socket, decode_plan);
+    decode_with_service(socket, None);
+}
+
+/// Like [`decode`], additionally allowing Mach bootstrap lookup to one VM-scoped `pvg-host`
+/// video-import service (e.g. `guesthouse.<id>.vdec`) for zero-copy IOSurface handoff.
+pub fn decode_with_service(socket: &Path, vdec_service: Option<&str>) {
+    let entered = enter_with("guesthouse-vdec", socket, |resolved| {
+        decode_plan_with_service(resolved, vdec_service)
+    });
     if let Err(why) = entered {
         eprintln!("guesthouse-vdec: no sandbox, no video decode: {why}");
         std::process::exit(1);
@@ -35,7 +43,16 @@ pub fn decode(socket: &Path) {
 
 // VideoToolbox delegates compressed samples to a named XPC service and
 // receives IOSurfaces. No access to preferences, user data or other sockets.
+#[cfg(test)]
 fn decode_plan(socket: &Path) -> Plan {
+    decode_plan_with_service(socket, None)
+}
+
+fn decode_plan_with_service(socket: &Path, vdec_service: Option<&str>) -> Plan {
+    let mut services = vec!["com.apple.coremedia.videodecoder".to_owned()];
+    if let Some(name) = vdec_service.filter(|s| !s.is_empty()) {
+        services.push(name.to_owned());
+    }
     Plan {
         rules: vec![
             Rule::allow(Access::Connect, Place::Exactly(socket.to_owned())),
@@ -44,13 +61,17 @@ fn decode_plan(socket: &Path) -> Plan {
             Rule::allow(Access::AnyRead, Place::Under("/usr/share/icu".into())),
         ],
         video_decode: true,
-        services: Services::Only(vec!["com.apple.coremedia.videodecoder".to_owned()]),
+        services: Services::Only(services),
         ..Plan::nothing()
     }
 }
 
 /// The socket as the sandbox spells it, or why there is no sandbox. The opt-out is said here.
 fn enter(name: &str, socket: &Path, plan: fn(&Path) -> Plan) -> Result<PathBuf, String> {
+    enter_with(name, socket, plan)
+}
+
+fn enter_with(name: &str, socket: &Path, plan: impl FnOnce(&Path) -> Plan) -> Result<PathBuf, String> {
     if !macos::wanted() {
         eprintln!("{name}: running without a sandbox ({VARIABLE}={OFF})");
         return Ok(socket.to_owned());
@@ -97,5 +118,16 @@ mod tests {
                 ("SERVICE0".into(), b"com.apple.coremedia.videodecoder".to_vec()),
             ]
         );
+    }
+
+    #[test]
+    fn the_decoder_with_vdec_service_grants_only_that_vm_mach_name() {
+        let socket = Path::new("/private/tmp/run/vdec.sock");
+        let profile = decode_plan_with_service(socket, Some("guesthouse.fedora.vdec")).profile();
+        assert!(profile.text.contains("(deny default)\n"));
+        assert!(profile.text.contains(
+            "(allow mach-lookup (global-name (param \"SERVICE0\")) (global-name (param \"SERVICE1\")))\n"
+        ));
+        assert_eq!(profile.parameters.last(), Some(&("SERVICE1".into(), b"guesthouse.fedora.vdec".to_vec())));
     }
 }

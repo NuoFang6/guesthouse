@@ -161,6 +161,38 @@ fn the_confined_decoder_cannot_reach_other_processes_the_pasteboard_or_the_users
 }
 
 #[test]
+fn vdec_service_flag_allows_only_that_vm_mach_service_in_sandbox() {
+    const NO_REPORT: libc::c_int = 0x4000_0000;
+    const GLOBAL_NAME: libc::c_int = 2;
+    let path = env::temp_dir().join(format!("vdec-svc-{}.sock", std::process::id()));
+    let listener = UnixListener::bind(&path).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_guesthouse-vdec"))
+        .args(["--socket"])
+        .arg(&path)
+        .args(["--vdec-service", "guesthouse.vm42.vdec"])
+        .env_remove("GUESTHOUSE_JAIL")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _stream = Guest::accept(&listener);
+    let pid = child.id().cast_signed();
+    // SAFETY: sandbox_check queries the confined child's Seatbelt policy.
+    let confined = unsafe { sandbox_check(pid, std::ptr::null(), 0) };
+    assert_eq!(confined, 1, "decoder with --vdec-service must remain sandboxed");
+    let refused = |name: &std::ffi::CStr| unsafe {
+        sandbox_check(pid, c"mach-lookup".as_ptr(), GLOBAL_NAME | NO_REPORT, name.as_ptr()) != 0
+    };
+    assert!(!refused(c"com.apple.coremedia.videodecoder"));
+    assert!(!refused(c"guesthouse.vm42.vdec"));
+    assert!(refused(c"guesthouse.other.vdec"));
+    assert!(refused(c"com.apple.pasteboard.1"));
+    assert!(refused(c"com.apple.windowserver.active"));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn without_its_sandbox_the_decoder_does_not_run() {
     // A socket in a folder that is not there cannot be named in the sandbox's rules.
     let path = env::temp_dir().join(format!("vdec-none-{}/vdec.sock", std::process::id()));

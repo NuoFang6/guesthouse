@@ -15,7 +15,7 @@ mkdir -p "$out"
 xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -fobjc-arc \
     "$here/guesthouse_vdec.m" \
     -framework Foundation -framework CoreFoundation -framework CoreMedia \
-    -framework CoreVideo -framework VideoToolbox -lcompression \
+    -framework CoreVideo -framework IOSurface -framework VideoToolbox -lcompression \
     -o "$out/guesthouse-vdec"
 
 codesign --force --options runtime --sign - "$out/guesthouse-vdec"
