@@ -169,7 +169,7 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 
 | Setting | Value | Machines |
 |---|---|---|
-| `cores`, `ram` | a whole number, within what this PC allows | all |
+| `cores`, `ram` | a whole number, within what this PC allows. While [Use the entire CPU](guest-cpu-placement.md) is on, the cores follow this PC and `set` refuses `cores`, and `show` says so with the count kept for when it's off | all |
 | `vram` | the video memory cap in GiB, 0 for none | Windows |
 | `sound` | on or off | Windows |
 | `window-speed` | on or off: whether programs in a window are shown without a copy of every frame, and on NVIDIA whether Vulkan and OpenGL present through DXGI | Windows |
@@ -196,7 +196,7 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 | `backing-files` | the files a disk built by hand on another file is built on, nearest first, with a colon between them, or `none`. See [A disk built on another file](#a-disk-built-on-another-file) | all |
 | `system-drive` | a whole drive of this PC for Windows to start from in place of the disk image, by its name under `/dev/disk/by-id` or a path to the drive's device, or `none`. See [Starting from a drive of this PC](#starting-from-a-drive-of-this-pc) | Windows |
 
-These are the settings pages' own checks, and a running machine refuses what the page greys out, which is all of them except `screen` and `refresh` on Windows, `window-speed`, `dlss`, `remote-desktop`, `ssh`, `app-windows`, `remote-view`, `stream-clocks` and `vendor-id`. `app-windows` can be changed at any time, and a running machine has it from its next start. The first two take effect at once if Windows is up on the display driver, as they do in the app, and `window-speed` and `dlss` at the next start. `remote-desktop` and `ssh` reach Windows at once if it's running, and `set` waits for that and says how it went. Otherwise they reach it at the next start, or at the install of a machine that hasn't been installed yet. Everything else in a machine's settings is still the app's, such as HDR, core pinning, the clipboard, USB devices and snapshots.
+These are the settings pages' own checks, and a running machine refuses what the page greys out, which is all of them except `screen` and `refresh` on Windows, `window-speed`, `dlss`, `remote-desktop`, `ssh`, `app-windows`, `remote-view`, `stream-clocks` and `vendor-id`. `app-windows` can be changed at any time, and a running machine has it from its next start. The first two take effect at once if Windows is up on the display driver, as they do in the app, and `window-speed` and `dlss` at the next start. `remote-desktop` and `ssh` reach Windows at once if it's running, and `set` waits for that and says how it went. Otherwise they reach it at the next start, or at the install of a machine that hasn't been installed yet. Everything else in a machine's settings is still the app's, such as HDR, core pinning, Use the entire CPU, the clipboard, USB devices and snapshots.
 
 `auto-snapshot` can be changed at any time, and it counts from the next start. A machine that was never told is off, and `show` says which. A throwaway takes none, whatever it says, and `show` says so.
 
@@ -238,7 +238,7 @@ If that start then fails, `start` says so and tells you the snapshot, and `go-ba
 
 ## A performance profile
 
-`set NAME profile light`, `balanced` or `gaming` sets the machine's cores, its RAM and Core Pinning in one go, sized for this PC, and says what they came to. The machine must be off. Light is a quarter of the cores (2 to 4) and an eighth of the memory (4 to 8 GiB), for a machine that runs beside your work. Balanced is half the cores (up to 8) and a quarter of the memory (8 to 16 GiB). Gaming pins the machine to the cores Core Pinning uses on this CPU, one core each, which on a CPU whose cores are all alike is every core but the two this PC keeps; it has half the memory (8 to 32 GiB). Each is held within what the machine may have on this PC. The app has it as Performance Profile in the machine's Hardware settings.
+`set NAME profile light`, `balanced` or `gaming` sets the machine's cores, its RAM and Core Pinning in one go, sized for this PC, and says what they came to. The machine must be off. Light is a quarter of the cores (2 to 4) and an eighth of the memory (4 to 8 GiB), for a machine that runs beside your work. Balanced is half the cores (up to 8) and a quarter of the memory (8 to 16 GiB). Gaming pins the machine to the cores Core Pinning uses on this CPU, one core each, which on a CPU whose cores are all alike is every core but the two this PC keeps; it has half the memory (8 to 32 GiB). Each is held within what the machine may have on this PC. The app has it as Performance Profile in the machine's Hardware settings. While Use the entire CPU is on, the cores follow this PC, so `profile` is refused until it is turned off in the app.
 
 Nothing is kept of the choice. `show NAME` says `profile` with the one whose three settings the machine has, and `custom` once `cores` or `ram` was set to something else.
 

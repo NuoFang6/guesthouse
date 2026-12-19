@@ -583,3 +583,27 @@ fn a_profile_sets_cores_memory_and_pinning_for_this_pc() {
     assert_eq!(said(&context, "set plain profile Light").0, "profile is now light: 4 cores, 8 GiB.\n");
     assert_eq!(refused(&context, "set plain profile fast"), "profile is one of light, balanced, gaming.");
 }
+
+#[test]
+fn with_the_entire_cpu_the_cores_follow_this_pc_and_are_not_set_here() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let mut machine = make(&context, "work", "Office PC", Kind::Plain);
+    machine.cpu_placement.entire_cpu = true;
+    machine.save(&context).unwrap();
+    for words in ["set work cores 2", "set work profile light"] {
+        assert_eq!(
+            refused(&context, words),
+            "Use the entire CPU is on, so the cores follow this PC. Turn it off first, in the app's Hardware \
+             settings under Processor and Memory.",
+            "{words}"
+        );
+    }
+    assert_eq!(load(&context, "work").unwrap().cores, 8, "a refusal changes nothing");
+    assert_eq!(said(&context, "set work ram 2").1, Ok(()), "RAM is still set here");
+    let shown = said(&context, "show work").0;
+    assert!(
+        shown.contains("cores     follow this PC (Use the entire CPU is on; 8 when it is off)\n"),
+        "{shown}"
+    );
+}
