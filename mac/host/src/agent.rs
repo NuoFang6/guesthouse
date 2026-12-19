@@ -506,6 +506,13 @@ impl Agent {
                 {
                     kosm_bus_services.fs = true;
                 }
+                if kosm_bus
+                    && launch.kind == launch::LINUX
+                    && sound
+                    && std::env::var_os(launch::KOSM_BUS_SERVICES_ENV).is_none()
+                {
+                    kosm_bus_services.audio = true;
+                }
                 if matches!(
                     &launch.shared_folder,
                     Some(launch::SharedFolder { way: launch::ShareWay::VirtioFs { .. }, .. })
@@ -1214,7 +1221,8 @@ while True:
             ["--balloon", "1"],
             ["--pvg-slot", "0x10"],
             ["--pvg-kosm-only", "1"],
-            ["--kosm-bus", "input+stream"],
+            ["--kosm-bus", "input+stream+audio"],
+            ["--audio-rate", "48000"],
         ] {
             assert!(emitted.windows(2).any(|w| w == pair), "missing {pair:?} in {emitted:?}");
         }
@@ -1493,8 +1501,10 @@ while True:
             fs::write(vm.join(store::MACHINE_FILE), obj.to_string()).unwrap();
         };
 
-        // Existing Fedora VM with NO "vmm" key at all (implicit "auto").
+        // Existing Fedora VM with NO "vmm" key at all (implicit "auto", default sound on).
         make_vm("fed-legacy", serde_json::json!({}));
+        // Existing Fedora VM with sound explicitly off -> omits Kosm-Audio service.
+        make_vm("fed-muted", serde_json::json!({ "sound": false }));
         // Explicit QEMU override even when guesthouse-vmm is bundled.
         make_vm("fed-qemu", serde_json::json!({ "vmm": "qemu" }));
         // Remote View enabled without "vmm" key -> must fall back to QEMU.
@@ -1615,11 +1625,47 @@ while True:
             fs::read_to_string(run_dir.join("fake-vmm.args")).unwrap().lines().map(str::to_owned).collect();
         assert!(emitted.windows(2).any(|w| w == ["--disk-controller", "nvme"]), "{emitted:?}");
         assert!(
+            emitted.windows(2).any(|w| w == ["--kosm-bus", "input+stream+audio"]),
+            "expected Kosm-Audio enabled when sound is on: {emitted:?}"
+        );
+        assert!(
+            emitted.windows(2).any(|w| w == ["--audio-rate", "48000"]),
+            "expected --audio-rate 48000 when sound is on: {emitted:?}"
+        );
+        assert!(
             agent_native
                 .handle(r#"{"v":1,"id":2,"op":"shutdown","machine":"fed-legacy"}"#)
                 .contains(r#""ok":true"#)
         );
         wait_for_state(&rx, "fed-legacy", "off");
+
+        // 1b. Fedora with sound=false omits Kosm-Audio.
+        let r_muted: serde_json::Value = serde_json::from_str(
+            &agent_native.handle(r#"{"v":1,"id":21,"op":"start","machine":"fed-muted"}"#),
+        )
+        .unwrap();
+        assert_eq!(r_muted["ok"], true, "{r_muted}");
+        wait_for_state(&rx, "fed-muted", "running");
+        let muted_run = store::run_folder(&machines, "fed-muted");
+        let muted_emitted: Vec<String> = fs::read_to_string(muted_run.join("fake-vmm.args"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            muted_emitted.windows(2).any(|w| w == ["--kosm-bus", "input+stream"]),
+            "expected Kosm-Audio omitted when sound is off: {muted_emitted:?}"
+        );
+        assert!(
+            !muted_emitted.iter().any(|a| a == "--audio-rate"),
+            "unexpected --audio-rate when sound is off: {muted_emitted:?}"
+        );
+        assert!(
+            agent_native
+                .handle(r#"{"v":1,"id":22,"op":"shutdown","machine":"fed-muted"}"#)
+                .contains(r#""ok":true"#)
+        );
+        wait_for_state(&rx, "fed-muted", "off");
 
         // 2. Explicit vmm="qemu", allow_remote_view, allow_mcp, and read-only extra disk all route to QEMU
         //    (rejected by sentinel QEMU's pvg-fwd probe, never invoking fake-vmm).

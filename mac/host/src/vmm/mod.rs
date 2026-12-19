@@ -392,7 +392,9 @@ pub fn find_native_vmm_binary_for(qemu: Option<&Path>, signed: bool) -> Option<P
     if is_custom_qemu_standin {
         return env_bin.filter(|p| is_executable_file(p));
     }
-    find_native_vmm_binary_in(env_bin.as_deref(), qemu, exe.as_deref(), !crate::environment::isolated())
+    // Only fall back to /Applications/Guesthouse.app when no explicit qemu bundle path was given.
+    let allow_app_bundle = qemu.is_none() && !crate::environment::isolated();
+    find_native_vmm_binary_in(env_bin.as_deref(), qemu, exe.as_deref(), allow_app_bundle)
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
