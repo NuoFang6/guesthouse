@@ -2,13 +2,17 @@
 # Sets up guests and shared GPU access on Proxmox VE 9.
 # docs/proxmox.md says what each part is for.
 # Usage: packaging/proxmox/guesthouse-pve.sh check [--report]
+#        packaging/proxmox/guesthouse-pve.sh status [--urgent-only | --json]
 #        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--suite stable|testing] [--no-subscription] [--dry-run] [--yes]
 #        packaging/proxmox/guesthouse-pve.sh update --dry-run
-#        packaging/proxmox/guesthouse-pve.sh qemu [--suite stable|testing] [--dry-run] [--yes]
+#        packaging/proxmox/guesthouse-pve.sh qemu [--suite stable|testing] [--no-apt-hook] [--dry-run] [--yes]
+#        packaging/proxmox/guesthouse-pve.sh guard enable|disable [--dry-run] [--yes] | status
 #        packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID [--user NAME] [--iso PATH] [--driver PATH]
 #                [--card PCI] [--cores N] [--ram GIB] [--disk GIB] [--storage STORAGE] [--network nat|bridge]
 #                [--rdp-port PORT] [--agent-port PORT] [--bridge BRIDGE] [--prepare|--finish]
 #                [--windows-server-index INDEX] [--pool-full-ok] [--dry-run] [--yes]
+#        packaging/proxmox/guesthouse-pve.sh vm refresh [VMID | --all] [--dry-run] [--yes]
+#        packaging/proxmox/guesthouse-pve.sh vm cleanup [--dry-run] [--yes]
 #        packaging/proxmox/guesthouse-pve.sh lxc --ctid ID --device /dev/dri/renderD128 --gid GID [--dry-run|--confirm|--apply]
 #        packaging/proxmox/guesthouse-pve.sh setup
 #        packaging/proxmox/guesthouse-pve.sh setup --menu
@@ -25,6 +29,8 @@
 # They run as root on the host, as /etc/pve and the users' homes are root's to read.
 # lxc previews sharing a render node with a stopped, unprivileged CT. Use its render group ID.
 # update --dry-run shows APT's local plan and the next start of each GPU VM.
+# status prints a read-only summary of packages, protection, kernel, repo signatures and GPU VMs.
+# guard enables, disables or checks the APT pre-install QEMU hook in /etc/apt/apt.conf.d/90guesthouse-pve.
 # check only reads: it changes nothing and opens no device, and of other programs it runs only
 # guesthouse-check, as its user, and QEMU, to list its devices. It says what the host has and lacks, in the
 # order to put it right. --report prints the same without the names of users, the host and VMs, and without
@@ -43,10 +49,10 @@
 #
 # qemu checks the QEMU Proxmox starts for the GPU-PV devices and properties. A working pinned or held
 # build stays. AMD native context VMs require a held build with AMD support. For other VMs,
-# qemu fetches the suite's index, updates the pins, removes a hold and installs
-# only pve-qemu-kvm after an apt simulation, with --no-remove. It restores its changes except the key
-# if a step fails. Then it looks at the installed devices again. Running VMs keep their QEMU until
-# they're next started, and it names those with the GPU. It shows the plan and
+# qemu fetches the suite's index, updates the pins, enables the APT QEMU guard unless --no-apt-hook,
+# removes a hold and installs only pve-qemu-kvm after an apt simulation, with --no-remove. It restores its
+# changes except the key if a step fails. Then it looks at the installed devices again. Running VMs keep
+# their QEMU until they're next started, and it names those with the GPU. It shows the plan and
 # asks, and ends, as host does, and with 1 when the QEMU it got still lacks something.
 #
 # vm new makes a Proxmox VM of a new Guesthouse machine, in two parts with a reboot between them if need
@@ -973,7 +979,7 @@ check() {
 }
 
 main() {
-    [ $# -gt 0 ] || die "name what to do: setup, create, linux, windows-server, lxc, check, update, host, qemu or vm."
+    [ $# -gt 0 ] || die "name what to do: setup, create, linux, windows-server, lxc, check, status, update, guard, host, qemu or vm."
     command=$1
     shift
     case $command in
@@ -983,7 +989,14 @@ main() {
         linux) exec python3 -IB "$HERE/guesthouse-pve-linux.py" "$@" ;;
         windows-server) exec python3 -IB "$HERE/guesthouse-pve-windows-server.py" "$@" ;;
         check) check "$@" ;;
+        status) exec python3 -IB "$HERE/guesthouse-pve-status.py" "$(sources_of "$PROXMOX_REPO_PATTERN")" "$@" ;;
         update) exec python3 -IB "$HERE/guesthouse-pve-update.py" "$(sources_of "$PROXMOX_REPO_PATTERN")" "$@" ;;
+        guard)
+            [ $# -gt 0 ] || die "guard takes enable, disable or status."
+            case $1 in
+                enable | disable | status) act="--$1"; shift; exec "$HERE/guesthouse-pve-apt-hook.sh" "$act" "$@" ;;
+                *) exec "$HERE/guesthouse-pve-apt-hook.sh" "$@" ;;
+            esac ;;
         host) . "$HERE/guesthouse-pve-host.sh" && host "$@" ;;
         qemu)
             # shellcheck source=packaging/proxmox/guesthouse-pve-native.sh
@@ -991,7 +1004,7 @@ main() {
                 . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-qemu.sh" && qemu_command "$@" ;;
         vm) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-vm.sh" && vm "$@" ;;
         -h | --help | help) sed -n '2,/^set -u$/ { /^#/ s/^# \{0,1\}//p }' "$0" | sed "s|packaging/proxmox/guesthouse-pve.sh|$SELF|" ;;
-        *) die "there's no $command. There are setup, create, linux, windows-server, lxc, check, update, host, qemu and vm." ;;
+        *) die "there's no $command. There are setup, create, linux, windows-server, lxc, check, status, update, guard, host, qemu and vm." ;;
     esac
 }
 

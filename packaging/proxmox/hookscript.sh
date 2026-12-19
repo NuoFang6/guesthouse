@@ -9,8 +9,10 @@
 #   user=NAME        the user that installed Guesthouse and ran its setup. The daemon runs as that user.
 #   slot=N           the daemon's slot, 0 to 3, which names its run folder.
 #   ram=SIZE         the guest's RAM, like 8G. It has to match the VM's memory: and its RAM backend's size=.
+#   machine=NAME     the Guesthouse machine's ID, used by vm refresh (ignored here).
 #   daemon=PATH      the daemon, if it isn't the one in the user's install, or with none there Guesthouse's package's.
 #   daemon_env=...   more of the daemon's environment, as NAME=VALUE words, such as GUESTHOUSE_AMD_CARD.
+#   extra_daemon_env=... user-defined GUESTHOUSE_NAME=VALUE words kept across setup-vm.sh runs, set after daemon_env.
 #   memory_mode=shm|memfd optional; memfd uses sealed memfds via guesthouse-pve-memfd.py for /dev/udmabuf.
 #
 # A VM without the file doesn't start, as QEMU would wait for sockets nothing makes.
@@ -34,13 +36,26 @@ die() {
     exit 1
 }
 
+# Each word of the line named $1, of words $2, is a plain GUESTHOUSE_NAME=VALUE, and none is one this sets for
+# the VM itself. Called with globbing off.
+env_words() {
+    for word in $2; do
+        printf '%s\n' "$word" | grep -Eqx 'GUESTHOUSE_[A-Z0-9_]+=[A-Za-z0-9_@%+=:,./-]*' ||
+            die "$1 has $word, and only GUESTHOUSE_NAME=VALUE words, with no quotes or spaces, go there."
+        case $word in
+            GUESTHOUSE_SLOT=* | GUESTHOUSE_RAM=* | GUESTHOUSE_RAM_FILE=* | GUESTHOUSE_WINDOW_FILE=* | GUESTHOUSE_PVE_*)
+                die "$1 cannot set reserved variable ${word%%=*}." ;;
+        esac
+    done
+}
+
 load() {
     case $vmid in
         '' | *[!0-9]*) die "Proxmox gave no VM ID." ;;
     esac
     [ -r "$conf" ] || die "$conf isn't there, so the VM isn't set up for the GPU. setup-vm.sh writes it."
     # Read, not sourced, as some of it came from what the user's own program printed.
-    user='' slot='' ram='' daemon='' daemon_env='' memory_mode=shm
+    user='' slot='' ram='' daemon='' daemon_env='' extra_daemon_env='' memory_mode=shm
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in
             user=*) user=${line#user=} ;;
@@ -48,6 +63,7 @@ load() {
             ram=*) ram=${line#ram=} ;;
             daemon=*) daemon=${line#daemon=} ;;
             daemon_env=*) daemon_env=${line#daemon_env=} ;;
+            extra_daemon_env=*) extra_daemon_env=${line#extra_daemon_env=} ;;
             memory_mode=*) memory_mode=${line#memory_mode=} ;;
         esac
     done <"$conf"
@@ -62,14 +78,8 @@ load() {
         -* | *[!A-Za-z0-9_.-]*) die "$user isn't a user's name." ;;
     esac
     set -f
-    for word in $daemon_env; do
-        printf '%s\n' "$word" | grep -Eqx 'GUESTHOUSE_[A-Z0-9_]+=[A-Za-z0-9_@%+=:,./-]*' ||
-            die "daemon_env has $word, and only GUESTHOUSE_NAME=VALUE words, with no quotes or spaces, go there."
-        case $word in
-            GUESTHOUSE_SLOT=* | GUESTHOUSE_RAM=* | GUESTHOUSE_RAM_FILE=* | GUESTHOUSE_WINDOW_FILE=* | GUESTHOUSE_PVE_*)
-                die "daemon_env cannot set reserved variable ${word%%=*}." ;;
-        esac
-    done
+    env_words daemon_env "$daemon_env"
+    env_words extra_daemon_env "$extra_daemon_env"
     set +f
     uid=$(id -u "$user" 2>/dev/null) || die "there's no user $user."
     gid=$(id -g "$user")
@@ -234,7 +244,7 @@ start_daemon() {
     runuser -u "$user" -- mkdir -p "$run" || die "$run can't be made."
     set --
     set -f
-    for word in $daemon_env; do
+    for word in $daemon_env $extra_daemon_env; do
         set -- "$@" "--setenv=$word"
     done
     set +f

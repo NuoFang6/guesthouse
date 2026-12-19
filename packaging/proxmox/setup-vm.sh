@@ -22,8 +22,9 @@
 # what it would do.
 #
 # It can run again, after an update of Guesthouse or with other options. It only changes the GPU's words in
-# args:, and leaves the rest of the line as it was. Any memory_mode=memfd already in
-# /etc/guesthouse/proxmox/VMID.conf is preserved unless --shm is passed.
+# args:, and leaves the rest of the line as it was. Any extra_daemon_env=, custom daemon= and memory_mode=memfd
+# already in /etc/guesthouse/proxmox/VMID.conf are preserved, memory_mode unless --shm is passed, and a word on
+# daemon_env= that guesthouse-vm command no longer prints moves to extra_daemon_env=.
 set -eu
 
 CONF_DIR=/etc/guesthouse/proxmox
@@ -135,15 +136,15 @@ main() {
     user=${SUDO_USER:-} slot='' ram='' storage=local render_address=0x6 agent_address=0x8 memory_mode='' dry_run=''
     while [ $# -gt 0 ]; do
         case $1 in
-            --user) user=$2 && shift 2 ;;
-            --slot) slot=$2 && shift 2 ;;
-            --ram) ram=$2 && shift 2 ;;
-            --storage) storage=$2 && shift 2 ;;
-            --render-address) render_address=$2 && shift 2 ;;
-            --agent-address) agent_address=$2 && shift 2 ;;
-            --memfd) memory_mode=memfd && shift ;;
-            --shm) memory_mode=shm && shift ;;
-            --dry-run) dry_run=1 && shift ;;
+            --user) [ $# -gt 1 ] || die "$1 needs a value."; user=$2; shift 2 ;;
+            --slot) [ $# -gt 1 ] || die "$1 needs a value."; slot=$2; shift 2 ;;
+            --ram) [ $# -gt 1 ] || die "$1 needs a value."; ram=$2; shift 2 ;;
+            --storage) [ $# -gt 1 ] || die "$1 needs a value."; storage=$2; shift 2 ;;
+            --render-address) [ $# -gt 1 ] || die "$1 needs a value."; render_address=$2; shift 2 ;;
+            --agent-address) [ $# -gt 1 ] || die "$1 needs a value."; agent_address=$2; shift 2 ;;
+            --memfd) memory_mode=memfd; shift ;;
+            --shm) memory_mode=shm; shift ;;
+            --dry-run) dry_run=1; shift ;;
             -*) die "there's no option $1." ;;
             *) break ;;
         esac
@@ -153,6 +154,9 @@ main() {
     machine=$2
     case $vmid in
         '' | *[!0-9]*) die "$vmid isn't a VM ID." ;;
+    esac
+    case $machine in
+        -* | '' | *[[:cntrl:]]*) die "the machine name can't be empty, start with -, or have control characters." ;;
     esac
     [ "$(id -u)" = 0 ] || die "this runs as root, on the Proxmox host."
     command -v qm >/dev/null || die "there's no qm, so this isn't a Proxmox VE host."
@@ -208,6 +212,7 @@ main() {
         XDG_RUNTIME_DIR="/run/user/$uid" GUESTHOUSE_PROGRAM="$program" "$program/guesthouse-vm" command "$machine") ||
         die "guesthouse-vm command $machine failed."
     make_words
+    carry_daemon_env
     write_conf
     make_args
 
@@ -384,13 +389,20 @@ EOF
         die "guesthouse-vm command printed other GPU words than the ten this knows. Guesthouse may be newer than this script."
 }
 
-# Preserves memory_mode= from an existing VMID.conf across re-runs.
+# Keeps what the user set in an existing VMID.conf across re-runs: extra_daemon_env=, a custom daemon=, and
+# memory_mode=. daemon_env= is read for carry_daemon_env.
 read_existing_conf() {
+    existing_daemon=''
+    extra_daemon_env=''
+    old_daemon_env=''
     existing_memory_mode=''
     [ -f "$CONF_DIR/$vmid.conf" ] || return 0
     [ -r "$CONF_DIR/$vmid.conf" ] || die "cannot read $CONF_DIR/$vmid.conf."
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in
+            daemon=*) existing_daemon=${line#daemon=} ;;
+            daemon_env=*) old_daemon_env=${line#daemon_env=} ;;
+            extra_daemon_env=*) extra_daemon_env=${line#extra_daemon_env=} ;;
             memory_mode=*) existing_memory_mode=${line#memory_mode=} ;;
         esac
     done <"$CONF_DIR/$vmid.conf"
@@ -398,6 +410,65 @@ read_existing_conf() {
         '' | shm | memfd) ;;
         *) die "$CONF_DIR/$vmid.conf has memory_mode=$existing_memory_mode, expected shm or memfd." ;;
     esac
+    if [ -n "$existing_daemon" ]; then
+        case $existing_daemon in
+            /*) ;;
+            *) die "$CONF_DIR/$vmid.conf has daemon=$existing_daemon, which must be an absolute path." ;;
+        esac
+        case $existing_daemon in
+            *[!A-Za-z0-9_./:-]*)
+                die "$CONF_DIR/$vmid.conf has daemon=$existing_daemon, which can only have letters, digits and _ . / : -." ;;
+        esac
+        say "note: preserving custom daemon=$existing_daemon from $CONF_DIR/$vmid.conf."
+    fi
+    case $extra_daemon_env in
+        *[![:space:]]*)
+            set -f
+            for word in $extra_daemon_env; do
+                word_rc=0
+                env_word "$word" || word_rc=$?
+                case $word_rc in
+                    1) die "$CONF_DIR/$vmid.conf has extra_daemon_env with $word, and only GUESTHOUSE_NAME=VALUE words, with no quotes or spaces, go there." ;;
+                    2) die "$CONF_DIR/$vmid.conf has extra_daemon_env with reserved variable ${word%%=*}." ;;
+                esac
+            done
+            set +f
+            ;;
+        *) extra_daemon_env='' ;;
+    esac
+}
+
+# Whether $1 is a word the hookscript passes on to the daemon: a plain GUESTHOUSE_NAME=VALUE, with no quotes or
+# spaces. It ends with 2 for a name the hookscript sets for each VM itself.
+env_word() {
+    printf '%s\n' "$1" | grep -Eqx 'GUESTHOUSE_[A-Z0-9_]+=[A-Za-z0-9_@%+=:,./-]*' || return 1
+    case $1 in
+        GUESTHOUSE_SLOT=* | GUESTHOUSE_RAM=* | GUESTHOUSE_RAM_FILE=* | GUESTHOUSE_WINDOW_FILE=* | GUESTHOUSE_PVE_*) return 2 ;;
+    esac
+}
+
+# Switches of the user's on daemon_env=, where the docs put them before there was extra_daemon_env=, move to
+# extra_daemon_env=, as daemon_env= is written anew from what guesthouse-vm command prints. A name it prints, or
+# that extra_daemon_env= has already, keeps the value that one has.
+carry_daemon_env() {
+    carried=''
+    set -f
+    for word in $old_daemon_env; do
+        case " $daemon_env $extra_daemon_env " in
+            *" ${word%%=*}="*) continue ;;
+        esac
+        word_rc=0
+        env_word "$word" || word_rc=$?
+        case $word_rc in
+            1) die "$CONF_DIR/$vmid.conf has $word on daemon_env=, which can't move to extra_daemon_env=, as only GUESTHOUSE_NAME=VALUE words, with no quotes or spaces, go there. Take it out or put it right, and run this again." ;;
+            2) die "$CONF_DIR/$vmid.conf has ${word%%=*} on daemon_env=, which the hookscript sets for each VM. Take it out, and run this again." ;;
+        esac
+        carried="${carried:+$carried }$word"
+    done
+    set +f
+    [ -n "$carried" ] || return 0
+    extra_daemon_env="${extra_daemon_env:+$extra_daemon_env }$carried"
+    say "note: moving $carried from daemon_env= to extra_daemon_env=, as guesthouse-vm command doesn't print it."
 }
 
 write_conf() {
@@ -406,7 +477,12 @@ write_conf() {
 user=$user
 slot=$slot
 ram=$ram
+machine=$machine
 daemon_env=$daemon_env"
+    [ -z "${existing_daemon:-}" ] || conf_text="$conf_text
+daemon=$existing_daemon"
+    [ -z "${extra_daemon_env:-}" ] || conf_text="$conf_text
+extra_daemon_env=$extra_daemon_env"
     [ "${memory_mode:-shm}" != memfd ] || conf_text="$conf_text
 memory_mode=memfd"
 }

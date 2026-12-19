@@ -848,6 +848,8 @@ test_check_validates_memory_mode_and_memfd_helper() {
 # vm new's tests, on the same made-up hosts.
 # shellcheck source=tests/proxmox/vm-tests.sh
 . "$HERE/vm-tests.sh"
+# shellcheck source=tests/proxmox/vm-refresh-tests.sh
+. "$HERE/vm-refresh-tests.sh"
 # shellcheck source=tests/proxmox/vm-hardware-tests.sh
 . "$HERE/vm-hardware-tests.sh"
 # setup.sh's tests, on the same made-up hosts.
@@ -858,6 +860,9 @@ test_check_validates_memory_mode_and_memfd_helper() {
 # sealed memfd helper tests.
 # shellcheck source=tests/proxmox/memfd-tests.sh
 . "$HERE/memfd-tests.sh"
+# status and APT hook tests.
+# shellcheck source=tests/proxmox/status-and-hook-tests.sh
+. "$HERE/status-and-hook-tests.sh"
 
 # --- Running them ---
 

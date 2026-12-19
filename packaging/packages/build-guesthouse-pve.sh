@@ -66,7 +66,7 @@ inside() {
     mkdir -p "$STAGE$SHARE" "$STAGE/usr/sbin" "$STAGE/usr/share/doc/guesthouse-pve" "$STAGE/DEBIAN"
     # Older release archives need only the Python helpers their dispatcher calls.
     python=
-    for name in guesthouse-pve-update.py guesthouse-pve-lxc.py; do
+    for name in guesthouse-pve-update.py guesthouse-pve-lxc.py guesthouse-pve-status.py; do
         if grep -Fq "$name" "$SRC/packaging/proxmox/guesthouse-pve.sh"; then
             [ -f "$SRC/packaging/proxmox/$name" ] || die "the source has no packaging/proxmox/$name."
             install -m 0644 "$SRC/packaging/proxmox/$name" "$STAGE$SHARE/"
@@ -111,6 +111,12 @@ inside() {
     fi
     if grep -Fq 'guesthouse-pve-native.sh' "$STAGE$SHARE/guesthouse-pve.sh"; then
         NEEDED="$NEEDED guesthouse-pve-native.sh"
+    fi
+    if grep -Fq 'guesthouse-pve-apt-hook.sh' "$STAGE$SHARE/guesthouse-pve.sh"; then
+        NEEDED="$NEEDED guesthouse-pve-apt-hook.sh"
+    fi
+    if grep -Fq 'guesthouse-pve-vm-refresh.sh' "$STAGE$SHARE/guesthouse-pve-vm.sh" 2>/dev/null; then
+        NEEDED="$NEEDED guesthouse-pve-vm-refresh.sh"
     fi
     for name in $NEEDED; do
         [ -f "$STAGE$SHARE/$name" ] || die "the source has no packaging/proxmox/$name."
