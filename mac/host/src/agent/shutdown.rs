@@ -2,9 +2,10 @@
 //! Shutdown, restart and reset, including a machine held at pause.
 
 use super::{
-    Agent, Duration, Event, Instant, POLL, QUIT_WAIT, Slot, StartAgain, StartAsk, Status, TERM_WAIT, control,
-    lock, process, state, thread,
+    Agent, Duration, Event, Instant, POLL, QUIT_WAIT, Slot, StartAgain, StartAsk, Status, TERM_WAIT, lock,
+    process, state, thread,
 };
+use crate::vmm;
 
 impl Agent {
     pub(super) fn shut_down(&self, id: &str, again: Option<StartAgain>) -> Result<(), String> {
@@ -47,7 +48,8 @@ impl Agent {
     pub(super) fn reset(&self, id: &str) -> Result<(), String> {
         let status = lock(&self.shared.slots).get(id).map(Slot::status).unwrap_or(Status::Stopped);
         state::can_reset(&status).map_err(|refused| refused.0)?;
-        control::talk(&self.control_socket(id), Some("system_reset"))
+        vmm::control_for_socket(&self.control_socket(id))
+            .reset()
             .map_err(|error| format!("Could not reset the machine: {error}"))?;
         eprintln!("guesthouse-agent: {id}: reset");
         Ok(())
@@ -64,10 +66,10 @@ impl Agent {
     /// Asks the guest to power off, then waits for it; marks the shutdown stalled if it does
     /// not go in time.
     fn power_off(&self, id: &str, ticket: u64) {
-        let socket = self.control_socket(id);
+        let ctrl = vmm::control_for_socket(&self.control_socket(id));
         let mut result = Err(std::io::Error::other("not tried"));
         for _ in 0..3 {
-            result = control::talk(&socket, Some("system_powerdown"));
+            result = ctrl.powerdown();
             if result.is_ok() {
                 break;
             }
@@ -84,7 +86,7 @@ impl Agent {
         }
         // Exactly one more press, not a loop. It is sent only if this shutdown is still the one
         // the user asked for, and its failure is not worth more than the wait that follows.
-        if let Err(error) = control::talk(&socket, Some("system_powerdown")) {
+        if let Err(error) = ctrl.powerdown() {
             eprintln!("guesthouse-agent: {id}: second system_powerdown: {error}");
         }
         let left = config.shutdown_timeout.saturating_sub(config.second_press_after);
@@ -93,9 +95,9 @@ impl Agent {
         }
     }
 
-    /// Force off: QMP `quit`, then SIGTERM if the process is still there.
+    /// Force off: VMM `quit`, then SIGTERM if the process is still there.
     fn quit(&self, id: &str, ticket: u64) {
-        if let Err(error) = control::talk(&self.control_socket(id), Some("quit")) {
+        if let Err(error) = vmm::control_for_socket(&self.control_socket(id)).quit() {
             eprintln!("guesthouse-agent: {id}: quit: {error}");
         }
         if self.wait_while(id, ticket, QUIT_WAIT) {

@@ -20,6 +20,7 @@ use crate::control;
 use crate::guest_channel;
 use crate::snapshots::{self, Hold, Taken};
 use crate::state::Event;
+use crate::vmm;
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -129,11 +130,13 @@ impl Hold for AgentHold<'_> {
 
     fn stop(&mut self) -> Result<bool, String> {
         let turn = lock(self.run_state);
-        let socket = self.agent.control_socket(self.id);
-        let status = control::call(&socket, "query-status", None).map_err(|error| {
-            format!("QEMU did not answer, so the machine was not held for a snapshot: {error}")
-        })?;
-        let runs = status["running"].as_bool().ok_or("QEMU did not report whether the machine runs")?;
+        let ctrl = vmm::control_for_socket(&self.agent.control_socket(self.id));
+        let runs = ctrl
+            .is_running()
+            .map_err(|error| {
+                format!("QEMU did not answer, so the machine was not held for a snapshot: {error}")
+            })?
+            .ok_or("QEMU did not report whether the machine runs")?;
         if runs {
             match self.agent.stop_guest(self.id) {
                 Ok(control::Stop::Held) => {}

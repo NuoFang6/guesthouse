@@ -2668,6 +2668,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-hvf-sys"
+version = "0.22.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "guesthouse-idle-core"
 version = "0.22.0"
 dependencies = [
@@ -2707,6 +2714,10 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "guesthouse-kosm-bus-proto"
+version = "0.22.0"
 
 [[package]]
 name = "guesthouse-kosm-panel"

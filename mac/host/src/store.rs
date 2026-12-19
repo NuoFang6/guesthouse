@@ -248,6 +248,9 @@ struct Settings {
     /// Allows `ruxn-mcp` to list and control this machine (`guesthouse-vm mcp-screen`).
     #[serde(default)]
     allow_mcp: bool,
+    /// Preferred VMM backend (`"auto"`, `"qemu"`, or `"guesthouse-vmm"`).
+    #[serde(default)]
+    vmm: crate::vmm::VmmPreference,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -340,6 +343,9 @@ pub struct Machine {
     pub secure_boot: bool,
     /// Whether `ruxn-mcp` is allowed to list and control this machine.
     pub allow_mcp: bool,
+    /// Preferred VMM backend (`"auto"`, `"qemu"`, or `"guesthouse-vmm"`).
+    #[serde(default)]
+    pub vmm: crate::vmm::VmmPreference,
     #[serde(skip)]
     pub launch: Option<Launch>,
 }
@@ -529,6 +535,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         tpm: settings.tpm,
         secure_boot: settings.secure_boot,
         allow_mcp: settings.allow_mcp,
+        vmm: settings.vmm,
         launch,
     })
 }
@@ -559,6 +566,19 @@ pub(crate) fn update_settings_json(
 pub fn set_allow_mcp(machines: &Path, id: &str, on: bool) -> Result<(), String> {
     update_settings_json(machines, id, |settings| {
         settings["allow_mcp"] = on.into();
+        Ok(())
+    })
+}
+
+/// Returns the VMM backend preference configured in `machine.json` (`VmmPreference::Auto` when absent).
+pub fn vmm_preference(machines: &Path, id: &str) -> Result<crate::vmm::VmmPreference, String> {
+    find(machines, id).map(|machine| machine.vmm)
+}
+
+/// Saves the VMM backend preference (`"auto"`, `"qemu"`, or `"guesthouse-vmm"`) in `machine.json`.
+pub fn set_vmm(machines: &Path, id: &str, vmm: crate::vmm::VmmPreference) -> Result<(), String> {
+    update_settings_json(machines, id, |settings| {
+        settings["vmm"] = vmm.name().into();
         Ok(())
     })
 }
@@ -772,6 +792,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         tpm_state: settings.tpm.then(|| folder.join(crate::security::TPM_DIR)),
         tpm_socket: settings.tpm.then(|| run_dir.join(crate::security::TPM_SOCKET)),
         secure_boot: settings.secure_boot,
+        vmm: settings.vmm,
         run_dir,
     })
 }

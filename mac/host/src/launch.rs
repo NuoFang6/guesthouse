@@ -298,6 +298,8 @@ pub struct Launch {
     pub tpm_socket: Option<PathBuf>,
     /// Whether to boot using Secure Boot firmware (`edk2-aarch64-secure-code.fd`).
     pub secure_boot: bool,
+    /// Preferred VMM backend from `machine.json` (`"auto"`, `"qemu"`, or `"guesthouse-vmm"`).
+    pub vmm: crate::vmm::VmmPreference,
 }
 
 /// The arguments for QEMU, in run.sh's order.

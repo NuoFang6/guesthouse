@@ -597,3 +597,48 @@ fn shared_folder_round_trips_and_creates_key_for_windows() {
     assert!(!cleared.shared_folder_read_only);
     assert_eq!(cleared.share_address, None);
 }
+
+#[test]
+fn vmm_preference_defaults_to_auto_and_round_trips_in_machine_json() {
+    use crate::vmm::VmmPreference;
+
+    let store = scratch();
+    let machines = store.join("Machines");
+    for (id, extra) in [
+        ("defaulted", ""),
+        ("auto", r#", "vmm": "auto""#),
+        ("qemu", r#", "vmm": "qemu""#),
+        ("native", r#", "vmm": "guesthouse-vmm""#),
+    ] {
+        add_machine(
+            &machines,
+            id,
+            &format!(
+                r#"{{"name": "{id}", "kind": "linux", "cores": 2, "memory_mb": 2048, "disk": "d",
+                    "firmware_code": "c", "firmware_vars": "v"{extra}}}"#
+            ),
+        );
+    }
+
+    assert_eq!(vmm_preference(&machines, "defaulted").unwrap(), VmmPreference::Auto);
+    assert_eq!(find(&machines, "defaulted").unwrap().launch.unwrap().vmm, VmmPreference::Auto);
+    assert_eq!(vmm_preference(&machines, "auto").unwrap(), VmmPreference::Auto);
+    assert_eq!(vmm_preference(&machines, "qemu").unwrap(), VmmPreference::Qemu);
+    assert_eq!(find(&machines, "qemu").unwrap().launch.unwrap().vmm, VmmPreference::Qemu);
+    assert_eq!(vmm_preference(&machines, "native").unwrap(), VmmPreference::GuesthouseVmm);
+    assert_eq!(find(&machines, "native").unwrap().launch.unwrap().vmm, VmmPreference::GuesthouseVmm);
+
+    set_vmm(&machines, "defaulted", VmmPreference::GuesthouseVmm).unwrap();
+    assert_eq!(vmm_preference(&machines, "defaulted").unwrap(), VmmPreference::GuesthouseVmm);
+    let raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(machines.join("defaulted").join(MACHINE_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(raw["vmm"], "guesthouse-vmm");
+
+    add_machine(
+        &machines,
+        "invalid",
+        r#"{"name": "bad", "kind": "linux", "cores": 2, "memory_mb": 2048, "disk": "d", "vmm": "bogus"}"#,
+    );
+    assert!(find(&machines, "invalid").is_err());
+}

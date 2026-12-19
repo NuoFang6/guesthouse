@@ -180,6 +180,7 @@ mod tests {
             tpm_state: None,
             tpm_socket: None,
             secure_boot: false,
+            vmm: Default::default(),
         };
 
         prepare_run(&machine, &mut launch).unwrap();

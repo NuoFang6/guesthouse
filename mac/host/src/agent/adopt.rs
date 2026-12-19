@@ -36,7 +36,7 @@ impl Agent {
             }
             eprintln!("guesthouse-agent: {id}: found running again, pid {}", pid.pid);
             let found = ending::Found::now(&entry.path());
-            let status = pause::found(&id, &entry.path().join("qmp.sock"));
+            let status = pause::found(&id, &crate::vmm::control_socket_for_run_dir(&entry.path()));
             let (run, ticket) = {
                 let mut slots = lock(&self.shared.slots);
                 let slot = slots.entry(id.clone()).or_default();

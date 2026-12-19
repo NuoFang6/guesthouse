@@ -433,6 +433,7 @@ mod tests {
             tpm: false,
             secure_boot: false,
             allow_mcp: false,
+            vmm: Default::default(),
             launch: None,
         }];
 

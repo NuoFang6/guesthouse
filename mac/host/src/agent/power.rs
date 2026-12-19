@@ -150,8 +150,35 @@ impl Agent {
         if Instant::now() >= deadline {
             return;
         }
-        // Check QEMU itself too: an external stop or an I/O error is not our hold.
-        let Ok(mut qmp) = Session::open(&self.control_socket(id)) else { return };
+        // Check the VMM itself too: an external stop or an I/O error is not our hold.
+        let socket = self.control_socket(id);
+        if crate::vmm::kind_for_socket(&socket) == crate::vmm::VmmKind::GuesthouseVmm {
+            use crate::vmm::{NativeControl, VmmControl};
+            let native = NativeControl::new(socket);
+            if native.is_running().ok().flatten() != Some(true) {
+                return;
+            }
+            let ticket = {
+                let mut sleep = lock(&self.shared.sleep);
+                let Some(sleep) =
+                    sleep.as_mut().filter(|s| s.deadline == deadline && Instant::now() < deadline)
+                else {
+                    return;
+                };
+                let Ok(Some(ticket)) = self.change(id, Event::Pause, Some(ticket)) else { return };
+                sleep.held.push((id.to_owned(), ticket));
+                ticket
+            };
+            match native.stop_once() {
+                Ok(Stop::Held) => {}
+                Ok(Stop::Unconfirmed(error)) => {
+                    eprintln!("guesthouse-agent: {id}: no answer to stop before sleep: {error}");
+                }
+                Err(error) => self.finish_change(id, ticket, "stop", Err(error)),
+            }
+            return;
+        }
+        let Ok(mut qmp) = Session::open(&socket) else { return };
         if !qmp.call("query-status", None).is_ok_and(|s| s["running"] == true) {
             return;
         }

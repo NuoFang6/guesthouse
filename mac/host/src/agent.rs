@@ -8,7 +8,6 @@
 //! and the notices sent for it never disagree. Watchers carry the run they belong to and do
 //! nothing once a newer run has started.
 
-use crate::control;
 use crate::launch::{self, Launch};
 use crate::process::{self, Pid};
 use crate::protocol::{GraphicsNews, MachineState, StateChange};
@@ -30,7 +29,7 @@ mod alpine;
 mod clock;
 mod diagnostics;
 mod disc;
-mod ending;
+pub(crate) mod ending;
 mod guard;
 mod handle;
 mod helper;
@@ -402,7 +401,7 @@ impl Agent {
     }
 
     fn control_socket(&self, id: &str) -> PathBuf {
-        store::run_folder(&self.shared.config.machines, id).join("qmp.sock")
+        crate::vmm::control_socket_for_run_dir(&store::run_folder(&self.shared.config.machines, id))
     }
 
     /// Checks what starting needs, and starts it. The graphics process is started first, and a
@@ -513,6 +512,9 @@ impl Agent {
         webdav::stop_leftover(&run_dir);
         for stale in [
             &launch.control_socket,
+            &run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET),
+            &run_dir.join(crate::vmm::NATIVE_PID_FILE),
+            &run_dir.join(crate::vmm::BACKEND_MARKER_FILE),
             &launch.input_socket,
             &run_dir.join(launch::INPUT_RING_FILE),
             &run_dir.join(launch::INPUT_WAKE_FILE),
@@ -639,7 +641,7 @@ impl Agent {
             if !self.is_starting(id, run) {
                 return;
             }
-            if control::talk(socket, None).is_ok() {
+            if crate::vmm::control_for_socket(socket).ping().is_ok() {
                 self.apply(id, Some(run), Event::Ready);
                 self.share_when_ready(id);
                 return;

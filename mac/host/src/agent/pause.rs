@@ -23,6 +23,7 @@
 use super::{Agent, Status, lock};
 use crate::control;
 use crate::state::{self, Event};
+use crate::vmm;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -181,13 +182,13 @@ impl Agent {
     }
 
     pub(super) fn stop_guest(&self, id: &str) -> io::Result<control::Stop> {
-        let socket = self.control_socket(id);
-        retry(|| control::stop(&socket))
+        let ctrl = vmm::control_for_socket(&self.control_socket(id));
+        retry(|| ctrl.stop())
     }
 
     pub(super) fn continue_guest(&self, id: &str) -> io::Result<()> {
-        let socket = self.control_socket(id);
-        retry(|| control::talk(&socket, Some("cont")))
+        let ctrl = vmm::control_for_socket(&self.control_socket(id));
+        retry(|| ctrl.cont())
     }
 }
 
@@ -213,8 +214,8 @@ pub(super) fn found(id: &str, socket: &Path) -> Option<Status> {
 }
 
 fn query_status(socket: &Path) -> Option<Status> {
-    let answer = control::call(socket, "query-status", None).ok()?;
-    Some(if answer["running"].as_bool()? { Status::Running } else { Status::Paused })
+    let running = vmm::control_for_socket(socket).is_running().ok()??;
+    Some(if running { Status::Running } else { Status::Paused })
 }
 
 impl Agent {

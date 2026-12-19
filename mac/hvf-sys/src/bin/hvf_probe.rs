@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Live diagnostic probe for Apple's ARM64 `Hypervisor.framework` (macOS 15–27).
+//!
+//! Usage:
+//!   hvf-probe [--json]
+
+use std::process::ExitCode;
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn main() -> ExitCode {
+    eprintln!("hvf-probe: requires macOS on Apple Silicon (arm64)");
+    ExitCode::FAILURE
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn main() -> ExitCode {
+    darwin_main::run()
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod darwin_main {
+    use std::fmt::Write as _;
+    use std::process::ExitCode;
+
+    use guesthouse_hvf_sys::{
+        Capabilities, GicConfig, GicParams, HvError, IpaGranule, MemoryFlags, Vm, VmAllocation, VmConfig, sys,
+    };
+
+    const GICD_BASE: u64 = 0x0800_0000;
+    const GICM_BASE: u64 = 0x0802_0000;
+    const GICR_BASE: u64 = 0x080A_0000;
+    const MSI_INTID_BASE: u32 = 256;
+    const MSI_INTID_COUNT: u32 = 256; // SPIs 256..=511
+    const MSI_DOORBELL_IPA: u64 = GICM_BASE + sys::HV_GIC_REG_GICM_SET_SPI_NSR as u64;
+    const RAM_IPA: u64 = 0x4000_0000;
+    const RAM_SIZE: usize = 16 * 1024;
+
+    #[derive(Default)]
+    struct ProbeReport {
+        ok: bool,
+        error: Option<String>,
+        capabilities: Option<Capabilities>,
+        configured_ipa_size: Option<u32>,
+        configured_ipa_granule: Option<IpaGranule>,
+        gic_params: Option<GicParams>,
+        gic_created: bool,
+        ram_mapped: bool,
+        vcpu_id: Option<u64>,
+        redistributor_base: Option<u64>,
+        tso_enabled: Option<bool>,
+        simd_q0_roundtrip: Option<bool>,
+        msi_sent: bool,
+        wfi_time_ticks: Option<u64>,
+        gic_state_size: Option<usize>,
+        ram_unmapped: bool,
+        vcpu_destroyed: bool,
+        vm_destroyed: bool,
+    }
+
+    pub fn run() -> ExitCode {
+        let mut json_mode = false;
+        for arg in std::env::args().skip(1) {
+            match arg.as_str() {
+                "--json" => json_mode = true,
+                "-h" | "--help" => {
+                    println!("Usage: hvf-probe [--json]");
+                    return ExitCode::SUCCESS;
+                }
+                other => {
+                    eprintln!("hvf-probe: unknown option: {other}");
+                    eprintln!("Usage: hvf-probe [--json]");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+
+        let mut report = ProbeReport::default();
+        match execute_probe(&mut report) {
+            Ok(()) => {
+                report.ok = report.gic_created
+                    && report.ram_mapped
+                    && report.tso_enabled == Some(true)
+                    && report.simd_q0_roundtrip == Some(true)
+                    && report.msi_sent
+                    && report.gic_state_size.is_some_and(|n| n > 0)
+                    && report.ram_unmapped
+                    && report.vcpu_destroyed
+                    && report.vm_destroyed;
+                if !report.ok && report.error.is_none() {
+                    report.error = Some("one or more diagnostic assertions failed".to_string());
+                }
+            }
+            Err(msg) => {
+                report.ok = false;
+                report.error = Some(msg);
+            }
+        }
+
+        if json_mode {
+            println!("{}", format_json(&report));
+        } else {
+            print_human(&report);
+        }
+
+        if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    }
+
+    fn execute_probe(report: &mut ProbeReport) -> Result<(), String> {
+        let caps = Capabilities::query().map_err(|e| format!("Capabilities::query: {e}"))?;
+        report.capabilities = Some(caps);
+
+        let mut vm_cfg = VmConfig::new().map_err(|e| format!("VmConfig::new: {e}"))?;
+        vm_cfg
+            .set_ipa_size(caps.max_ipa_size)
+            .map_err(|e| format!("set_ipa_size({}): {e}", caps.max_ipa_size))?;
+        report.configured_ipa_size = Some(vm_cfg.ipa_size().map_err(|e| format!("ipa_size readback: {e}"))?);
+
+        if caps.has_ipa_granule_api {
+            match vm_cfg.set_ipa_granule(IpaGranule::Kb16) {
+                Ok(()) => {
+                    let granule = vm_cfg.ipa_granule().map_err(|e| format!("ipa_granule readback: {e}"))?;
+                    report.configured_ipa_granule = Some(granule);
+                }
+                Err(HvError::Unsupported) => {
+                    report.configured_ipa_granule = None;
+                }
+                Err(e) => return Err(format!("set_ipa_granule(16KB): {e}")),
+            }
+        }
+
+        // Declare host RAM backing before `vm` so Drop always tears down `vm` before `ram`.
+        let ram = VmAllocation::new(RAM_SIZE).map_err(|e| format!("hv_vm_allocate: {e}"))?;
+        let vm = Vm::create(Some(&vm_cfg)).map_err(|e| format!("hv_vm_create: {e}"))?;
+
+        let gic_params = GicParams::query().map_err(|e| format!("GicParams::query: {e}"))?;
+        report.gic_params = Some(gic_params);
+
+        let mut gic_cfg = GicConfig::new().map_err(|e| format!("hv_gic_config_create: {e}"))?;
+        gic_cfg.set_distributor_base(GICD_BASE).map_err(|e| format!("set_distributor_base: {e}"))?;
+        gic_cfg.set_msi_region_base(GICM_BASE).map_err(|e| format!("set_msi_region_base: {e}"))?;
+        gic_cfg
+            .set_msi_interrupt_range(MSI_INTID_BASE, MSI_INTID_COUNT)
+            .map_err(|e| format!("set_msi_interrupt_range: {e}"))?;
+        gic_cfg.set_redistributor_base(GICR_BASE).map_err(|e| format!("set_redistributor_base: {e}"))?;
+
+        let gic = vm.create_gic(&gic_cfg).map_err(|e| format!("hv_gic_create: {e}"))?;
+        report.gic_created = true;
+
+        // SAFETY: `ram` stays allocated until after `vm.unmap` (and after `vm` drops on error).
+        unsafe { vm.map(ram.as_ptr().cast(), RAM_IPA, RAM_SIZE, MemoryFlags::READ_WRITE_EXEC) }
+            .map_err(|e| format!("hv_vm_map: {e}"))?;
+        report.ram_mapped = true;
+
+        let mut vcpu = vm.create_vcpu(None).map_err(|e| format!("hv_vcpu_create: {e}"))?;
+        report.vcpu_id = Some(vcpu.id());
+
+        vcpu.set_sys_reg(sys::HV_SYS_REG_MPIDR_EL1, 0).map_err(|e| format!("set MPIDR_EL1=0: {e}"))?;
+
+        let gicr_base =
+            gic.redistributor_base(&vcpu).map_err(|e| format!("hv_gic_get_redistributor_base: {e}"))?;
+        report.redistributor_base = Some(gicr_base);
+
+        let tso = vcpu.enable_tso().map_err(|e| format!("ACTLR_EL1.EnTSO: {e}"))?;
+        report.tso_enabled = Some(tso);
+
+        let pattern =
+            [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10];
+        vcpu.set_simd_fp_reg(sys::HV_SIMD_FP_REG_Q0, pattern)
+            .map_err(|e| format!("hv_vcpu_set_simd_fp_reg(Q0): {e}"))?;
+        let readback = vcpu
+            .simd_fp_reg(sys::HV_SIMD_FP_REG_Q0)
+            .map_err(|e| format!("hv_vcpu_get_simd_fp_reg(Q0): {e}"))?;
+        report.simd_q0_roundtrip = Some(readback == pattern);
+
+        gic.send_msi(MSI_DOORBELL_IPA, MSI_INTID_BASE)
+            .map_err(|e| format!("hv_gic_send_msi(0x{MSI_DOORBELL_IPA:08x}, {MSI_INTID_BASE}): {e}"))?;
+        report.msi_sent = true;
+
+        if caps.has_wfi_time_api {
+            let wfi_ticks = vcpu
+                .wait_for_interrupt_time()
+                .map_err(|e| format!("hv_vcpu_get_wait_for_interrupt_time: {e}"))?;
+            report.wfi_time_ticks = Some(wfi_ticks);
+        }
+
+        let gic_state = gic.save_state().map_err(|e| format!("hv_gic_state_create: {e}"))?;
+        let gic_state_size = gic_state.size().map_err(|e| format!("hv_gic_state_get_size: {e}"))?;
+        report.gic_state_size = Some(gic_state_size);
+        drop(gic_state);
+
+        vm.unmap(RAM_IPA, RAM_SIZE).map_err(|e| format!("hv_vm_unmap: {e}"))?;
+        report.ram_unmapped = true;
+
+        vcpu.destroy().map_err(|e| format!("hv_vcpu_destroy: {e}"))?;
+        report.vcpu_destroyed = true;
+
+        vm.destroy().map_err(|e| format!("hv_vm_destroy: {e}"))?;
+        report.vm_destroyed = true;
+        drop(ram);
+
+        Ok(())
+    }
+
+    fn granule_name(g: Option<IpaGranule>) -> &'static str {
+        match g {
+            Some(IpaGranule::Kb4) => "4KB",
+            Some(IpaGranule::Kb16) => "16KB",
+            None => "unavailable",
+        }
+    }
+
+    fn print_human(r: &ProbeReport) {
+        println!("hvf-probe: {}", if r.ok { "PASS" } else { "FAIL" });
+        if let Some(err) = &r.error {
+            println!("  error: {err}");
+        }
+        if let Some(c) = r.capabilities {
+            println!(
+                "  caps: max_vcpus={} ipa={}/{}b el2={} default_granule={}",
+                c.max_vcpu_count,
+                c.default_ipa_size,
+                c.max_ipa_size,
+                c.el2_supported,
+                granule_name(c.default_ipa_granule),
+            );
+            println!(
+                "  symbols: ipa_granule(26)={} wfi_time(27)={} tlbi(27)={} serror(27)={}",
+                c.has_ipa_granule_api, c.has_wfi_time_api, c.has_invalidate_tlb_api, c.has_serror_api,
+            );
+        }
+        if let Some(bits) = r.configured_ipa_size {
+            println!("  vm: ipa={}b granule={}", bits, granule_name(r.configured_ipa_granule),);
+        }
+        if let Some(g) = r.gic_params {
+            println!(
+                "  gic_params: dist=0x{:x}(align 0x{:x}) redist=0x{:x}/0x{:x}(align 0x{:x}) msi=0x{:x}(align 0x{:x})",
+                g.distributor_size,
+                g.distributor_base_alignment,
+                g.redistributor_size,
+                g.redistributor_region_size,
+                g.redistributor_base_alignment,
+                g.msi_region_size,
+                g.msi_region_base_alignment,
+            );
+            println!(
+                "  gic_intids: spi={}..{} pmu={} vtimer={} ptimer={} maint={:?} el2_ptimer={:?}",
+                g.spi_intid_base,
+                g.spi_intid_base + g.spi_intid_count.saturating_sub(1),
+                g.intid_pmu,
+                g.intid_el1_virtual_timer,
+                g.intid_el1_physical_timer,
+                g.intid_maintenance,
+                g.intid_el2_physical_timer,
+            );
+        }
+        if r.gic_created {
+            println!(
+                "  gic_layout: gicd=0x{GICD_BASE:08x} gicm=0x{GICM_BASE:08x} (msi {MSI_INTID_BASE}..={}) gicr=0x{GICR_BASE:08x}",
+                MSI_INTID_BASE + MSI_INTID_COUNT - 1,
+            );
+        }
+        if let Some(vcpu_id) = r.vcpu_id {
+            println!(
+                "  vcpu[{vcpu_id}]: gicr_base=0x{:08x} EnTSO={:?} simd_q0_ok={:?} msi_sent={} wfi_ticks={:?} gic_state_bytes={:?}",
+                r.redistributor_base.unwrap_or(0),
+                r.tso_enabled,
+                r.simd_q0_roundtrip,
+                r.msi_sent,
+                r.wfi_time_ticks,
+                r.gic_state_size,
+            );
+        }
+        println!(
+            "  cleanup: unmap={} vcpu_destroy={} vm_destroy={}",
+            r.ram_unmapped, r.vcpu_destroyed, r.vm_destroyed,
+        );
+    }
+
+    fn json_escape(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    fn json_opt_u64(v: Option<u64>) -> String {
+        v.map_or_else(|| "null".to_string(), |n| n.to_string())
+    }
+
+    fn json_opt_u32(v: Option<u32>) -> String {
+        v.map_or_else(|| "null".to_string(), |n| n.to_string())
+    }
+
+    fn json_opt_usize(v: Option<usize>) -> String {
+        v.map_or_else(|| "null".to_string(), |n| n.to_string())
+    }
+
+    fn json_opt_bool(v: Option<bool>) -> &'static str {
+        match v {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "null",
+        }
+    }
+
+    fn json_opt_granule(v: Option<IpaGranule>) -> &'static str {
+        match v {
+            Some(IpaGranule::Kb4) => "\"4KB\"",
+            Some(IpaGranule::Kb16) => "\"16KB\"",
+            None => "null",
+        }
+    }
+
+    fn format_json(r: &ProbeReport) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "{{");
+        let _ = writeln!(s, "  \"ok\": {},", r.ok);
+        match &r.error {
+            Some(e) => {
+                let _ = writeln!(s, "  \"error\": {},", json_escape(e));
+            }
+            None => {
+                let _ = writeln!(s, "  \"error\": null,");
+            }
+        }
+
+        match r.capabilities {
+            Some(c) => {
+                let _ = writeln!(s, "  \"capabilities\": {{");
+                let _ = writeln!(s, "    \"max_vcpu_count\": {},", c.max_vcpu_count);
+                let _ = writeln!(s, "    \"default_ipa_size\": {},", c.default_ipa_size);
+                let _ = writeln!(s, "    \"max_ipa_size\": {},", c.max_ipa_size);
+                let _ = writeln!(s, "    \"el2_supported\": {},", c.el2_supported);
+                let _ =
+                    writeln!(s, "    \"default_ipa_granule\": {},", json_opt_granule(c.default_ipa_granule));
+                let _ = writeln!(s, "    \"has_ipa_granule_api\": {},", c.has_ipa_granule_api);
+                let _ = writeln!(s, "    \"has_wfi_time_api\": {},", c.has_wfi_time_api);
+                let _ = writeln!(s, "    \"has_invalidate_tlb_api\": {},", c.has_invalidate_tlb_api);
+                let _ = writeln!(s, "    \"has_serror_api\": {}", c.has_serror_api);
+                let _ = writeln!(s, "  }},");
+            }
+            None => {
+                let _ = writeln!(s, "  \"capabilities\": null,");
+            }
+        }
+
+        let _ = writeln!(s, "  \"vm\": {{");
+        let _ = writeln!(s, "    \"configured_ipa_size\": {},", json_opt_u32(r.configured_ipa_size));
+        let _ =
+            writeln!(s, "    \"configured_ipa_granule\": {},", json_opt_granule(r.configured_ipa_granule));
+        let _ = writeln!(s, "    \"ram_ipa\": {RAM_IPA},");
+        let _ = writeln!(s, "    \"ram_size\": {RAM_SIZE},");
+        let _ = writeln!(s, "    \"ram_mapped\": {},", r.ram_mapped);
+        let _ = writeln!(s, "    \"ram_unmapped\": {},", r.ram_unmapped);
+        let _ = writeln!(s, "    \"vm_destroyed\": {}", r.vm_destroyed);
+        let _ = writeln!(s, "  }},");
+
+        match r.gic_params {
+            Some(g) => {
+                let _ = writeln!(s, "  \"gic\": {{");
+                let _ = writeln!(s, "    \"created\": {},", r.gic_created);
+                let _ = writeln!(s, "    \"distributor_base\": {GICD_BASE},");
+                let _ = writeln!(s, "    \"distributor_size\": {},", g.distributor_size);
+                let _ = writeln!(s, "    \"distributor_base_alignment\": {},", g.distributor_base_alignment);
+                let _ = writeln!(s, "    \"redistributor_base\": {GICR_BASE},");
+                let _ = writeln!(s, "    \"redistributor_region_size\": {},", g.redistributor_region_size);
+                let _ = writeln!(s, "    \"redistributor_size\": {},", g.redistributor_size);
+                let _ =
+                    writeln!(s, "    \"redistributor_base_alignment\": {},", g.redistributor_base_alignment);
+                let _ = writeln!(s, "    \"msi_region_base\": {GICM_BASE},");
+                let _ = writeln!(s, "    \"msi_region_size\": {},", g.msi_region_size);
+                let _ = writeln!(s, "    \"msi_region_base_alignment\": {},", g.msi_region_base_alignment);
+                let _ = writeln!(s, "    \"msi_intid_base\": {MSI_INTID_BASE},");
+                let _ = writeln!(s, "    \"msi_intid_count\": {MSI_INTID_COUNT},");
+                let _ = writeln!(s, "    \"spi_intid_base\": {},", g.spi_intid_base);
+                let _ = writeln!(s, "    \"spi_intid_count\": {},", g.spi_intid_count);
+                let _ = writeln!(s, "    \"intid_pmu\": {},", g.intid_pmu);
+                let _ = writeln!(s, "    \"intid_el1_virtual_timer\": {},", g.intid_el1_virtual_timer);
+                let _ = writeln!(s, "    \"intid_el1_physical_timer\": {},", g.intid_el1_physical_timer);
+                let _ = writeln!(s, "    \"intid_maintenance\": {},", json_opt_u32(g.intid_maintenance));
+                let _ = writeln!(
+                    s,
+                    "    \"intid_el2_physical_timer\": {},",
+                    json_opt_u32(g.intid_el2_physical_timer)
+                );
+                let _ = writeln!(s, "    \"msi_sent\": {},", r.msi_sent);
+                let _ = writeln!(s, "    \"state_size\": {}", json_opt_usize(r.gic_state_size));
+                let _ = writeln!(s, "  }},");
+            }
+            None => {
+                let _ = writeln!(s, "  \"gic\": null,");
+            }
+        }
+
+        let _ = writeln!(s, "  \"vcpu\": {{");
+        let _ = writeln!(s, "    \"id\": {},", json_opt_u64(r.vcpu_id));
+        let _ = writeln!(s, "    \"redistributor_base\": {},", json_opt_u64(r.redistributor_base));
+        let _ = writeln!(s, "    \"tso_enabled\": {},", json_opt_bool(r.tso_enabled));
+        let _ = writeln!(s, "    \"simd_q0_roundtrip\": {},", json_opt_bool(r.simd_q0_roundtrip));
+        let _ = writeln!(s, "    \"wfi_time_ticks\": {},", json_opt_u64(r.wfi_time_ticks));
+        let _ = writeln!(s, "    \"destroyed\": {}", r.vcpu_destroyed);
+        let _ = writeln!(s, "  }}");
+        let _ = write!(s, "}}");
+        s
+    }
+}

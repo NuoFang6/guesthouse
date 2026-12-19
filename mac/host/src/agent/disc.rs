@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! One removable CD per machine. The installer's boot and answer discs are separate.
 
-use super::{Agent, Status, control, lock, store};
+use super::{Agent, Status, lock, store};
+use crate::control;
 use crate::install::state::Phase;
+use crate::vmm;
 
 impl Agent {
     pub(super) fn change_disc(&self, id: &str, path: Option<&str>, force: bool) -> Result<(), String> {
@@ -38,9 +40,9 @@ impl Agent {
         if launch.installer.is_some() || launch.answer_disc.is_some() {
             return Err("Wait for installation to finish before changing the disc.".into());
         }
-        let mut session = control::Session::open(&self.control_socket(id))
-            .map_err(|error| format!("The disc drive is not ready: {error}"))?;
-        // Never send an old request to a newly started QEMU on the same socket path.
+        let ctrl = vmm::control_for_socket(&self.control_socket(id));
+        ctrl.ping().map_err(|error| format!("The disc drive is not ready: {error}"))?;
+        // Never send an old request to a newly started VMM on the same socket path.
         if !lock(&self.shared.slots).get(id).is_some_and(|slot| {
             slot.run == run
                 && slot.status() == Status::Running
@@ -49,11 +51,9 @@ impl Agent {
         }) {
             return Err("The machine is no longer ready for a disc change.".into());
         }
-        let changed = match session.change_disc(path, force) {
+        let changed = match ctrl.change_disc(path, force) {
             // Ask the guest only on an explicit eject, never on a replacement or rollback.
-            Err(why) if why == control::DISC_LOCKED && path.is_none() && !force => {
-                session.ask_guest_to_eject()
-            }
+            Err(why) if why == control::DISC_LOCKED && path.is_none() && !force => ctrl.ask_guest_to_eject(),
             result => result,
         };
         if let Err(why) = changed {
@@ -62,7 +62,7 @@ impl Agent {
         }
         if let Err(why) = store::remember_disc(machines, id, path) {
             let previous = launch.disc.as_ref().and_then(|p| p.to_str());
-            return match session.change_disc(previous, false) {
+            return match ctrl.change_disc(previous, false) {
                 Ok(()) => Err(why),
                 Err(undo) => Err(format!("{why} The live drive changed and could not be restored: {undo}")),
             };

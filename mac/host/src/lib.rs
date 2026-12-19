@@ -71,6 +71,7 @@ pub mod tools;
 pub mod updates;
 pub mod usb;
 mod usb_capture;
+pub mod vmm;
 mod watch;
 
 use input::{Button, Fit, Input, ModifierChange, Pointer};

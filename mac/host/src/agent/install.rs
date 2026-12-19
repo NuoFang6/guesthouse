@@ -242,16 +242,17 @@ impl MachineControl for AgentControl {
     }
 
     fn press_key(&mut self, _: &str, qcode: &str) -> Result<(), String> {
-        crate::control::send_key(&self.run_dir.join("qmp.sock"), qcode)
+        crate::vmm::control_for_run_dir(&self.run_dir)
+            .send_key(qcode)
             .map_err(|e| format!("Could not press a key in the machine: {e}"))
     }
 
     fn disk_written(&mut self, _: &str) -> Option<u64> {
-        crate::control::bytes_written(&self.run_dir.join("qmp.sock")).ok().flatten()
+        crate::vmm::control_for_run_dir(&self.run_dir).bytes_written().ok().flatten()
     }
 
     fn disc_read(&mut self, _: &str) -> Option<u64> {
-        crate::control::disc_bytes_read(&self.run_dir.join("qmp.sock")).ok().flatten()
+        crate::vmm::control_for_run_dir(&self.run_dir).disc_bytes_read().ok().flatten()
     }
 
     fn now_ms(&mut self) -> u64 {

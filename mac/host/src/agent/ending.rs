@@ -9,81 +9,95 @@
 //!   file left behind means it crashed or was killed; and what it printed after it was found.
 //!   When neither tells, the end is said as not known, never as a clean stop.
 
-use super::{LOG_FILE, diagnostics};
-use crate::launch::QEMU_PID_FILE;
+use super::diagnostics;
 use crate::process;
 use crate::state::Ending;
+use crate::vmm::{FoundProcess, VmmKind};
 use std::fs;
 use std::io;
 use std::path::Path;
 use std::process::ExitStatus;
 
-/// What QEMU prints when it leaves because of SIGTERM, SIGINT or SIGHUP (`qemu_kill_report`).
+/// What a VMM prints when it leaves because of SIGTERM, SIGINT or SIGHUP (`qemu_kill_report`).
 const SIGNALLED: &str = "terminating on signal";
 
-/// How our own QEMU child ended, with the run folder it ran in.
+/// How our own VMM child ended, with the run folder it ran in.
 pub(super) fn of_child(run_dir: &Path, status: io::Result<ExitStatus>) -> Ending {
-    let log = run_dir.join(LOG_FILE);
+    crate::vmm::backend_for_run_dir(run_dir).diagnose_child_exit(run_dir, status)
+}
+
+/// Backend-generalized child exit diagnosis using `kind`'s display name and log filename.
+pub(crate) fn diagnose_child_exit(kind: VmmKind, run_dir: &Path, status: io::Result<ExitStatus>) -> Ending {
+    let name = kind.display_name();
+    let log = run_dir.join(kind.log_file_name());
     let mut ending = match status {
         Ok(status) if status.success() => Ending::new(true, ""),
-        Ok(status) => Ending::new(false, process::how_ended("QEMU", &status)),
-        Err(error) => Ending::new(false, format!("cannot wait for QEMU: {error}")),
+        Ok(status) => Ending::new(false, process::how_ended(name, &status)),
+        Err(error) => Ending::new(false, format!("cannot wait for {name}: {error}")),
     };
     ending.first_line = diagnostics::first(&log);
     ending.last_line = diagnostics::last(&log, 0, None, "");
     if ending.clean && ending.last_line.as_deref().is_some_and(|line| line.contains(SIGNALLED)) {
         ending.clean = false;
-        ending.how = "QEMU was ended from outside".into();
+        ending.how = format!("{name} was ended from outside");
     }
     ending.log = log.is_file().then_some(log);
     ending
 }
 
-/// What the agent saw of a QEMU it found running, to judge its end by.
-#[derive(Debug, Clone, Default)]
-pub(super) struct Found {
-    /// How long QEMU's log was then: what comes after was said since.
-    log_len: u64,
-    /// QEMU's own pid file was there, so its absence later means QEMU took its own way out.
-    own_pid_file: bool,
+/// Captures run-folder state for an adopted VMM process of `kind`.
+pub(crate) fn snapshot_found(kind: VmmKind, run_dir: &Path) -> FoundProcess {
+    let log_len = fs::metadata(run_dir.join(kind.log_file_name())).map(|meta| meta.len()).unwrap_or(0);
+    let own_pid_file = run_dir.join(kind.pid_file_name()).is_file();
+    FoundProcess::new(kind, log_len, own_pid_file)
 }
+
+/// Backend-generalized exit diagnosis for an adopted VMM process.
+pub(crate) fn diagnose_found_exit(found: &FoundProcess, run_dir: &Path) -> Ending {
+    let kind = found.kind();
+    let name = kind.display_name();
+    let log = run_dir.join(kind.log_file_name());
+    let last = diagnostics::last(&log, found.log_len, None, "");
+    let left_pid_file = run_dir.join(kind.pid_file_name()).is_file();
+    let mut ending = match (&last, found.own_pid_file, left_pid_file) {
+        (Some(line), _, _) if line.contains(SIGNALLED) => {
+            Ending::new(false, format!("{name} was ended from outside"))
+        }
+        (_, true, true) => Ending::new(
+            false,
+            format!(
+                "{name} ended without being asked and without its own way out, as when it crashes or is killed"
+            ),
+        ),
+        // Removing its pid file is evidence of a normal exit. Only an explicit fatal
+        // diagnostic overrides it, since harmless warnings may be hours old.
+        (Some(line), true, false) if fatal_error(line) => {
+            Ending::new(false, format!("{name} ended without being asked"))
+        }
+        (_, true, false) => Ending::new(true, ""),
+        (_, false, _) => Ending::new(
+            false,
+            format!("{name} ended without being asked; how is not known, as the agent found it running"),
+        ),
+    };
+    ending.last_line = last;
+    ending.log = log.is_file().then_some(log);
+    ending
+}
+
+/// What the agent saw of a VMM it found running, to judge its end by.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Found(FoundProcess);
 
 impl Found {
     /// What the run folder `run_dir` holds now.
     pub(super) fn now(run_dir: &Path) -> Found {
-        Found {
-            log_len: fs::metadata(run_dir.join(LOG_FILE)).map(|meta| meta.len()).unwrap_or(0),
-            own_pid_file: run_dir.join(QEMU_PID_FILE).is_file(),
-        }
+        Found(crate::vmm::backend_for_run_dir(run_dir).snapshot_found(run_dir))
     }
 
-    /// How the QEMU found then ended, by what it left in `run_dir`.
+    /// How the VMM found then ended, by what it left in `run_dir`.
     pub(super) fn ending(&self, run_dir: &Path) -> Ending {
-        let log = run_dir.join(LOG_FILE);
-        let last = diagnostics::last(&log, self.log_len, None, "");
-        let left_pid_file = run_dir.join(QEMU_PID_FILE).is_file();
-        let mut ending = match (&last, self.own_pid_file, left_pid_file) {
-            (Some(line), _, _) if line.contains(SIGNALLED) => {
-                Ending::new(false, "QEMU was ended from outside")
-            }
-            (_, true, true) => Ending::new(
-                false,
-                "QEMU ended without being asked and without its own way out, as when it crashes or is killed",
-            ),
-            // Removing its pid file is evidence of a normal exit. Only an explicit fatal
-            // diagnostic overrides it, since harmless warnings may be hours old.
-            (Some(line), true, false) if fatal_error(line) => {
-                Ending::new(false, "QEMU ended without being asked")
-            }
-            (_, true, false) => Ending::new(true, ""),
-            (_, false, _) => Ending::new(
-                false,
-                "QEMU ended without being asked; how is not known, as the agent found it running",
-            ),
-        };
-        ending.last_line = last;
-        ending.log = log.is_file().then_some(log);
-        ending
+        crate::vmm::backend_for_kind(self.0.kind()).diagnose_found_exit(&self.0, run_dir)
     }
 }
 
@@ -97,6 +111,8 @@ fn fatal_error(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::LOG_FILE;
+    use crate::launch::QEMU_PID_FILE;
     use crate::state::{Event, Stage, Status, next};
     use std::os::unix::process::ExitStatusExt;
     use std::path::PathBuf;
@@ -239,5 +255,32 @@ mod tests {
             status.reason(),
             Some("QEMU ended without being asked; how is not known, as the agent found it running")
         );
+    }
+
+    #[test]
+    fn native_vmm_backend_diagnoses_child_and_found_exits_with_its_own_files_and_name() {
+        let dir = scratch();
+        fs::write(dir.0.join(crate::vmm::NATIVE_LOG_FILE), "guesthouse-vmm: warning: early\n").unwrap();
+        fs::write(dir.0.join(crate::vmm::NATIVE_PID_FILE), "456\n").unwrap();
+        let status = after_running(of_child(&dir.0, signal(libc::SIGKILL)));
+        assert_eq!(status.stage(), Some(Stage::Run));
+        assert_eq!(
+            status.reason(),
+            Some(
+                "guesthouse-vmm was ended by signal 9 (SIGKILL). Its log ends: guesthouse-vmm: warning: early"
+            )
+        );
+        assert_eq!(status.log(), Some(dir.0.join(crate::vmm::NATIVE_LOG_FILE).as_path()));
+
+        let found = Found::now(&dir.0);
+        let crashed = after_running(found.ending(&dir.0));
+        assert_eq!(
+            crashed.reason(),
+            Some(
+                "guesthouse-vmm ended without being asked and without its own way out, as when it crashes or is killed"
+            )
+        );
+        fs::remove_file(dir.0.join(crate::vmm::NATIVE_PID_FILE)).unwrap();
+        assert_eq!(after_running(found.ending(&dir.0)), Status::Stopped);
     }
 }
