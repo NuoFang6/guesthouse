@@ -628,6 +628,38 @@ def check(helper, option, minor=35):
         print(f"{option} with client 7.{minor} passed ({fs.unique} requests)")
 
 
+def cache_lifetime(helper):
+    option = "--sandbox-project-rw"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        (root / "file").touch()
+        (root / "dir").mkdir()
+        for value, expected in [(None, (0, 0)), ("0", (0, 0)), ("1000", (1, 0)),
+                                ("1234", (1, 234000000)), ("5000", (5, 0))]:
+            args = [helper, option, root] + ([] if value is None else [value])
+            with subprocess.Popen(args, cwd="/", env={}, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE) as proc:
+                fs = Fuse(proc, option)
+                for name in (b"file\0", b"dir\0"):
+                    entry = fs("LOOKUP", ROOT, name)
+                    sec, nsec = expected
+                    assert unpack_from("=QQII", entry, 16) == (sec, sec, nsec, nsec)
+                    ino = node(entry)
+                    assert unpack_from("=QI", fs("GETATTR", ino, bytes(16))) == expected
+                assert unpack_from("=QI", fs("GETATTR", ROOT, bytes(16))) == expected
+                fs("LOOKUP", ROOT, b"missing\0", error=-2)
+                (root / "missing").touch()
+                assert node(fs("LOOKUP", ROOT, b"missing\0"))
+                (root / "missing").unlink()
+                proc.stdin.close()
+                assert proc.wait(timeout=3) == 0
+        for invalid in ("", "5001", "-1", "1.5", "1ms", " 1", "99999999999999999999"):
+            result = subprocess.run([helper, option, root, invalid], cwd="/", env={},
+                                    input=b"", stdout=subprocess.PIPE, timeout=3)
+            assert result.returncode == 1 and not result.stdout
+    print("Default, explicit zero, 1000 ms, fractional seconds, upper bound and uncached misses passed")
+
+
 def disconnect(helper):
     """A broken pipe in the middle of WRITE must leave earlier data intact."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -676,7 +708,7 @@ def malformed_frames(fs, root, ino, folder):
     sent = fs.unique
     fh = fs.open(ino, RDWR if fs.writable else RDONLY)
     dh, = unpack("=Q8x", fs("OPENDIR", ROOT, bytes(8)))
-    stale = (0, 2, ino + 2048, ino ^ 1, 2**64 - 1)
+    stale = (0, 2, ino + 2048, ino + 32768, ino ^ 1, 2**64 - 1)
     for opcode, need in FIXED.items():
         for cut in {0, 1, need // 2, need - 1}:
             for target in (ROOT, ino, folder):
@@ -718,7 +750,7 @@ def malformed_frames(fs, root, ino, folder):
             assert fs.raw(opcode, target, bytes(64))[0] < 0, (opcode, target)
     # The same shapes with bytes drawn from one seed, so a failure can be run again.
     random = Random(1215)
-    live = [ROOT, ino, folder, 0, ino + 2048]
+    live = [ROOT, ino, folder, 0, ino + 2048, ino + 32768]
     for _ in range(1500):
         opcode = random.choice((random.randrange(53), random.choice(list(FIXED) + [1, 10, 11])))
         if opcode in (26, 38):  # INIT and DESTROY forget every node. They end this run below.
@@ -803,5 +835,6 @@ if __name__ == "__main__":
     check(helper, "--sandbox-project-rw", 31)
     check(helper, "--sandbox-quarantine-rw")
     check(helper, "--sandbox-project-quarantine-rw")
+    cache_lifetime(helper)
     disconnect(helper)
     malformed(helper)

@@ -1,19 +1,114 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Native-endian FUSE frames on two private pipes. QEMU supplies its own
- * correlation token in unique. Only the pipe acknowledges FORGET. */
+/* Native-endian FUSE framing between QEMU and guesthouse-fsd.
+ *
+ * In shared-memory ring mode (--shm, inherited POSIX shm on fd GHFS_SHM_FD),
+ * bulk FUSE requests and replies live in bounded per-slot buffers inside
+ * struct ghfs_shm while the two private pipes carry only 24-byte
+ * struct ghfs_doorbell descriptors (and FSEvents invalidation / FUSE_NOTIFY
+ * control doorbells). Legacy pipe mode (no --shm) keeps the original
+ * stream framing for offline tests and standalone tooling. */
 #pragma once
+
+#include <stddef.h>
+#include <stdint.h>
 #include "standard-headers/linux/fuse.h"
 
-#define FS_DEPTH 4
+#define FS_DEPTH 32
+#define GHFS_WORKERS 8
+#define GHFS_MAX_CACHE_MS 5000
 /* FUSE negotiates pages, not bytes. Support up to 64 KiB guest pages. */
 #define GHFS_MAX_PAGES 128
 #define MAX_READ (GHFS_MAX_PAGES * 64 * 1024)
 #define GHFS_MAX_WRITE (256 * 1024)
+
+/* Shared-memory transfer ring geometry (all sections 16 KiB host-page aligned). */
+#define GHFS_SHM_FD 3
+#define GHFS_SHM_MAGIC 0x4b4f534d46533032ULL /* "KOSMFS02" */
+#define GHFS_SHM_VERSION 2U
+#define GHFS_PAGE_ALIGN (16 * 1024)
+
+/* Each slot holds a full 512 KiB 4K-page read reply + header (or 256 KiB write
+ * request + header). Stride is 528 KiB (33 x 16 KiB). */
+#define GHFS_SLOT_MAX_READ (512 * 1024)
+#define GHFS_SLOT_BYTES (528 * 1024)
+/* Lazy-faulted jumbo reply buffer for 64 KiB-page guests (>512 KiB, <=8 MiB).
+ * Untouched (0 bytes RSS) on 4 KiB-page guests. */
+#define GHFS_JUMBO_BYTES (MAX_READ + GHFS_PAGE_ALIGN)
+
+/* Bounded host->fsd FSEvents path ring and fsd->QEMU FUSE_NOTIFY ring. */
+#define GHFS_INVAL_RING 64
+#define GHFS_INVAL_PATH_MAX 1024
+#define GHFS_NOTIFY_RING 64
+#define GHFS_NOTIFY_BYTES 512
+
 struct ghfs_request {
     struct fuse_in_header h;
     uint64_t args[(sizeof(struct fuse_write_in) + GHFS_MAX_WRITE) / sizeof(uint64_t)];
 };
+
 struct ghfs_reply {
     struct fuse_out_header h;
     uint8_t data[MAX_READ];
 };
+
+enum ghfs_db_kind {
+    GHFS_DB_REQ    = 1, /* QEMU -> fsd: FUSE request in shm->slots[slot] */
+    GHFS_DB_REP    = 2, /* fsd -> QEMU: FUSE reply in shm->slots[slot] (or jumbo) */
+    GHFS_DB_INVAL  = 3, /* QEMU -> fsd: host FSEvents change in shm->inval_paths[slot] */
+    GHFS_DB_NOTIFY = 4, /* fsd -> QEMU: FUSE_NOTIFY_* frame in shm->notify_bufs[slot] */
+};
+
+#define GHFS_DB_FLAG_JUMBO      (1u << 0) /* Reply stored in shm->jumbo */
+#define GHFS_DB_FLAG_FORGET     (1u << 1) /* FUSE_FORGET / BATCH_FORGET */
+#define GHFS_DB_FLAG_FULL_INVAL (1u << 2) /* Root / MustScanSubDirs invalidation */
+#define GHFS_DB_FLAG_REMOVED    (1u << 3) /* Host deleted or renamed entry */
+
+struct ghfs_doorbell {
+    uint64_t token;  /* Correlation token (REQ/REP), host_epoch (INVAL), or seq (NOTIFY) */
+    uint32_t len;    /* Byte length of FUSE frame (REQ/REP/NOTIFY) or path len (INVAL) */
+    int32_t  error;  /* 0 or negative Linux errno (REP), positive fuse_notify_code (NOTIFY) */
+    uint16_t slot;   /* Slot index in slots[] / inval_paths[] / notify_bufs[] */
+    uint8_t  kind;   /* enum ghfs_db_kind */
+    uint8_t  flags;  /* GHFS_DB_FLAG_* */
+    uint32_t aux;    /* Reply capacity hint (REQ) or watch flags (INVAL) */
+};
+
+struct ghfs_shm_header {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t depth;
+    uint32_t slot_bytes;
+    uint32_t jumbo_bytes;
+    uint64_t host_epoch;      /* Atomic: bumped by host watcher on every FSEvents batch */
+    uint64_t fsd_epoch;       /* Atomic: latest host_epoch processed by fsd */
+    uint64_t inval_consumed;  /* Atomic: number of GHFS_DB_INVAL slots consumed by fsd */
+    uint64_t inval_dropped;   /* Atomic: dropped host events (coalesced into full inval) */
+    uint64_t notify_consumed; /* Atomic: number of GHFS_DB_NOTIFY slots consumed by QEMU */
+    uint64_t notify_emitted;  /* Atomic: total FUSE_NOTIFY_* frames emitted by fsd */
+    uint64_t notify_dropped;  /* Atomic: notify frames dropped due to full notify ring */
+};
+
+struct ghfs_shm_slot {
+    uint8_t data[GHFS_SLOT_BYTES];
+};
+
+struct ghfs_shm {
+    union {
+        struct ghfs_shm_header hdr;
+        uint8_t pad[GHFS_PAGE_ALIGN];
+    };
+    char inval_paths[GHFS_INVAL_RING][GHFS_INVAL_PATH_MAX];
+    uint8_t notify_bufs[GHFS_NOTIFY_RING][GHFS_NOTIFY_BYTES];
+    struct ghfs_shm_slot slots[FS_DEPTH];
+    uint8_t jumbo[GHFS_JUMBO_BYTES];
+};
+
+_Static_assert(sizeof(struct ghfs_doorbell) == 24, "doorbell must stay 24 bytes");
+_Static_assert(sizeof(struct ghfs_shm_header) <= GHFS_PAGE_ALIGN, "header exceeds one page");
+_Static_assert(sizeof(struct ghfs_request) <= GHFS_SLOT_BYTES, "request exceeds slot buffer");
+_Static_assert(sizeof(struct fuse_out_header) + GHFS_SLOT_MAX_READ <= GHFS_SLOT_BYTES,
+               "512 KiB read reply exceeds slot buffer");
+_Static_assert(sizeof(struct fuse_out_header) + MAX_READ <= GHFS_JUMBO_BYTES,
+               "8 MiB jumbo reply exceeds jumbo buffer");
+_Static_assert(sizeof(struct ghfs_shm) % GHFS_PAGE_ALIGN == 0,
+               "shm size must be a multiple of 16 KiB");

@@ -7,7 +7,8 @@ static bool component(const char *name, size_t len)
            memchr(name, 0, len) == name + len - 1 && visible(name);
 }
 
-static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
+static int create_entry(Node *parent, const void *arg, size_t len, bool dir,
+                        uint8_t *out_data)
 {
     const struct fuse_create_in *in = arg;
     const struct fuse_mkdir_in *mkdir_in = arg;
@@ -16,7 +17,8 @@ static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
         return -22;
     }
     const char *name = (const char *)arg + prefix;
-    if (!component(name, len - prefix) || (!dir && (in->flags & 3) == 3)) {
+    unsigned access = dir ? 0 : (in->flags & 3);
+    if (!component(name, len - prefix) || (!dir && access == 3)) {
         return -22;
     }
     /* Git creates immutable objects with mode 0444, keeping the creating
@@ -55,16 +57,18 @@ static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
         return err;
     }
     pin_node(child, fd, &st);
-    struct fuse_entry_out entry = { .nodeid = child->id, .generation = 1 };
-    fill_attributes(child, &st, &entry.attr);
-    child->refs++;
-    memcpy(reply.data, &entry, sizeof(entry));
+    if (!dir) {
+        record_guest_write(child, fd);
+    }
+    struct fuse_entry_out entry = entry_for(child, &st);
     if (dir) {
+        memcpy(out_data, &entry, sizeof(entry));
         return sizeof(entry);
     }
     struct fuse_open_out opened = {0};
-    bind_handle(f, child, in->flags & 3, fd, &opened);
-    memcpy(reply.data + sizeof(entry), &opened, sizeof(opened));
+    bind_handle(f, child, access, fd, false, &opened);
+    memcpy(out_data, &entry, sizeof(entry));
+    memcpy(out_data + sizeof(entry), &opened, sizeof(opened));
     return sizeof(entry) + sizeof(opened);
 }
 
@@ -106,7 +110,8 @@ static int rename_entry(Node *parent, const void *arg, size_t len, bool extended
     return renameatx_np(parent->fd, src, target->fd, src + first, flags) ? file_error() : 0;
 }
 
-static int write_file(Node *node, const struct fuse_write_in *in, size_t len)
+static int write_file(Node *node, const struct fuse_write_in *in, size_t len,
+                      uint8_t *out_data)
 {
     if (len < sizeof(*in) || in->size != len - sizeof(*in) || in->size > GHFS_MAX_WRITE) {
         return -22;
@@ -138,7 +143,8 @@ static int write_file(Node *node, const struct fuse_write_in *in, size_t len)
         }
         out.size += n;
     }
-    memcpy(reply.data, &out, sizeof(out));
+    record_guest_write(node, fd);
+    memcpy(out_data, &out, sizeof(out));
     return sizeof(out);
 }
 
@@ -166,6 +172,9 @@ static int set_attributes(Node *node, const struct fuse_setattr_in *in)
             return fd;
         }
         int err = resize_file(node, fd, in->size);
+        if (!err) {
+            record_guest_write(node, fd);
+        }
         if (!f) {
             close(fd);
         }
@@ -206,5 +215,9 @@ static int set_attributes(Node *node, const struct fuse_setattr_in *in)
             times[i].tv_nsec = now ? UTIME_NOW : UTIME_OMIT;
         }
     }
-    return futimens(node->fd, times) ? file_error() : 0;
+    int err = futimens(node->fd, times) ? file_error() : 0;
+    if (!err && !node->dir) {
+        record_guest_write(node, node->fd);
+    }
+    return err;
 }
