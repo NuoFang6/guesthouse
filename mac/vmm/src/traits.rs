@@ -71,6 +71,23 @@ pub struct BlockStats {
     pub cd_rd_bytes: u64,
 }
 
+/// Cumulative per-vCPU VM exit breakdown for runtime performance diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcpuExitCounts {
+    pub mmio_isv1: u64,
+    pub mmio_isv0: u64,
+    pub sysreg: u64,
+    pub sysreg_unknown: u64,
+    pub wfi: u64,
+    pub wfe: u64,
+    pub hvc: u64,
+    pub smc: u64,
+    pub vtimer: u64,
+    pub canceled: u64,
+    /// Masked `ESR_EL2` sysreg encoding of the most recent unknown/unhandled sysreg trap.
+    pub last_unknown_sysreg: u32,
+}
+
 /// Per-vCPU HVF acceleration telemetry.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VcpuAccelStats {
@@ -78,8 +95,16 @@ pub struct VcpuAccelStats {
     pub online: bool,
     pub exec_time_ns: u64,
     pub wfi_time_ns: u64,
+    #[serde(default)]
+    pub thread_cpu_ns: u64,
     pub psci_suspend_count: u64,
     pub tso_enabled: bool,
+    #[serde(default)]
+    pub cntv_ctl_el0: u32,
+    #[serde(default)]
+    pub cntp_ctl_el0: u32,
+    #[serde(default)]
+    pub exits: VcpuExitCounts,
 }
 
 /// Aggregate and per-vCPU HVF acceleration telemetry.
@@ -124,6 +149,11 @@ pub trait VmControlTarget: Send + Sync {
 
     /// Read HVF acceleration statistics (WFI time, PSCI suspend count, TSO, online vCPUs).
     fn accel_stats(&self) -> AccelStats;
+
+    /// Lock-free query of whether TSO is active on online vCPUs (avoids waking vCPUs for `"status"`).
+    fn tso_enabled(&self) -> bool {
+        self.accel_stats().tso_enabled
+    }
 
     /// Optional removable disc media change (`disc_change` RPC).
     fn change_disc(&self, _path: Option<&str>, _force: bool) -> Result<(), String> {
@@ -215,8 +245,12 @@ mod tests {
                 online: true,
                 exec_time_ns: 1000,
                 wfi_time_ns: 999_000,
+                thread_cpu_ns: 2000,
                 psci_suspend_count: 42,
                 tso_enabled: true,
+                cntv_ctl_el0: 0,
+                cntp_ctl_el0: 0,
+                exits: VcpuExitCounts::default(),
             }],
         };
         let aj = acc.to_rpc_json();

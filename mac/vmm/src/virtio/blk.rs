@@ -105,14 +105,25 @@ pub trait BlockBackend: Send + Sync {
 }
 
 /// Raw disk image backend using zero-copy `preadv`/`pwritev`, optional `F_NOCACHE`,
-/// `F_BARRIERFSYNC`/`F_FULLFSYNC`, and `F_PUNCHHOLE`.
+/// linearizable dirty-generation coalescing for `F_BARRIERFSYNC`/`F_FULLFSYNC`, and
+/// `F_PUNCHHOLE`.
 pub struct FileBlockBackend {
     file: File,
     capacity: u64,
     serial: String,
     flush_mode: BlockFlushMode,
     read_only: bool,
+    /// Monotonically incremented (`Release`) after each host write/discard/write_zeroes.
+    dirty_gen: AtomicU64,
+    /// Lock-free mirror of the highest generation durably flushed to host storage.
+    flushed_gen_fast: AtomicU64,
+    /// Serializes host `fcntl` flush barriers and protects the authoritative flushed generation.
+    flush_lock: Mutex<u64>,
+    #[cfg(test)]
+    sync_calls: AtomicU64,
 }
+
+const STACK_IOV_CAP: usize = 64;
 
 impl FileBlockBackend {
     /// Open a raw disk image file at `path`.
@@ -141,7 +152,102 @@ impl FileBlockBackend {
         #[cfg(not(target_os = "macos"))]
         let _ = nocache;
 
-        Ok(Self { file, capacity, serial, flush_mode, read_only })
+        Ok(Self {
+            file,
+            capacity,
+            serial,
+            flush_mode,
+            read_only,
+            dirty_gen: AtomicU64::new(0),
+            flushed_gen_fast: AtomicU64::new(0),
+            flush_lock: Mutex::new(0),
+            #[cfg(test)]
+            sync_calls: AtomicU64::new(0),
+        })
+    }
+
+    #[inline]
+    fn mark_dirty(&self) {
+        self.dirty_gen.fetch_add(1, Ordering::Release);
+    }
+
+    fn sync_file(&self) -> io::Result<()> {
+        #[cfg(test)]
+        self.sync_calls.fetch_add(1, Ordering::Relaxed);
+
+        match self.flush_mode {
+            BlockFlushMode::None => Ok(()),
+            BlockFlushMode::Barrier => {
+                #[cfg(target_os = "macos")]
+                {
+                    loop {
+                        // SAFETY: valid open file descriptor.
+                        let r = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_BARRIERFSYNC) };
+                        if r == 0 {
+                            return Ok(());
+                        }
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        // Fallback to sync_data if a non-APFS volume rejects F_BARRIERFSYNC.
+                        if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
+                            return self.file.sync_data();
+                        }
+                        return Err(err);
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.file.sync_data()
+                }
+            }
+            BlockFlushMode::Full => {
+                #[cfg(target_os = "macos")]
+                {
+                    loop {
+                        // SAFETY: valid open file descriptor.
+                        let r = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_FULLFSYNC) };
+                        if r == 0 {
+                            return Ok(());
+                        }
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.file.sync_all()
+                }
+            }
+        }
+    }
+
+    /// Linearizable dirty-generation flush coalescing: skips clean flushes without a syscall,
+    /// coalesces concurrent multi-queue flushes into one host sync, and never drops writes that
+    /// complete after `do_sync` begins.
+    fn flush_with_sync<F: FnOnce() -> io::Result<()>>(&self, do_sync: F) -> io::Result<()> {
+        if self.read_only || self.flush_mode == BlockFlushMode::None {
+            return Ok(());
+        }
+        let target = self.dirty_gen.load(Ordering::Acquire);
+        if self.flushed_gen_fast.load(Ordering::Acquire) >= target {
+            return Ok(());
+        }
+        let mut flushed = self.flush_lock.lock().unwrap();
+        if *flushed >= target {
+            return Ok(());
+        }
+        // Snapshot `dirty_gen` BEFORE invoking the OS barrier/sync so any write finishing after
+        // this snapshot advances `dirty_gen` past `snap` and triggers a subsequent flush.
+        let snap = self.dirty_gen.load(Ordering::Acquire);
+        do_sync()?;
+        *flushed = snap;
+        self.flushed_gen_fast.store(snap, Ordering::Release);
+        Ok(())
     }
 
     fn punch_hole(&self, offset: u64, len: u64) -> io::Result<bool> {
@@ -239,52 +345,47 @@ impl BlockBackend for FileBlockBackend {
         &self.serial
     }
 
-    unsafe fn readv(&self, mut offset: u64, slices: &mut [(*mut u8, usize)]) -> io::Result<()> {
+    unsafe fn readv(&self, offset: u64, slices: &mut [(*mut u8, usize)]) -> io::Result<()> {
         let total: u64 = slices.iter().map(|&(_, l)| l as u64).sum();
         if offset.checked_add(total).is_none_or(|end| end > self.capacity) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "read beyond disk capacity"));
         }
+        if total == 0 {
+            return Ok(());
+        }
+        let fd = self.file.as_raw_fd();
+
+        // Single-slice fast path (most contiguous NVMe/VirtIO I/Os): direct `pread`, zero alloc.
+        if slices.len() == 1 {
+            let (ptr, len) = slices[0];
+            // SAFETY: caller guarantees `[ptr, ptr + len)` is valid writable guest RAM.
+            return unsafe { pread_exact_at(fd, offset, ptr, len) };
+        }
+
+        let non_empty = slices.iter().filter(|&&(_, l)| l > 0).count();
+        if non_empty <= STACK_IOV_CAP {
+            let mut stack_iovs = [libc::iovec { iov_base: core::ptr::null_mut(), iov_len: 0 }; STACK_IOV_CAP];
+            let mut n = 0usize;
+            for &(ptr, len) in slices.iter() {
+                if len > 0 {
+                    stack_iovs[n] = libc::iovec { iov_base: ptr.cast(), iov_len: len };
+                    n += 1;
+                }
+            }
+            // SAFETY: every populated iovec points to valid writable guest RAM.
+            return unsafe { preadv_all(fd, offset, &mut stack_iovs[..n]) };
+        }
+
         let mut iovs: Vec<libc::iovec> = slices
             .iter()
             .filter(|&&(_, l)| l > 0)
             .map(|&(ptr, len)| libc::iovec { iov_base: ptr.cast(), iov_len: len })
             .collect();
-        let fd = self.file.as_raw_fd();
-        let mut idx = 0usize;
-        while idx < iovs.len() {
-            let batch_len = (iovs.len() - idx).min(MAX_SEGMENTS as usize);
-            // SAFETY: caller guarantees every iovec slice points to valid writable guest RAM.
-            let n = unsafe {
-                libc::preadv(fd, iovs[idx..].as_ptr(), batch_len as libc::c_int, offset as libc::off_t)
-            };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF on disk read"));
-            }
-            let mut advanced = n as usize;
-            offset += n as u64;
-            while advanced > 0 && idx < iovs.len() {
-                if advanced >= iovs[idx].iov_len {
-                    advanced -= iovs[idx].iov_len;
-                    idx += 1;
-                } else {
-                    // SAFETY: advancing within the remaining valid span of `iovs[idx]`.
-                    iovs[idx].iov_base = unsafe { iovs[idx].iov_base.cast::<u8>().add(advanced).cast() };
-                    iovs[idx].iov_len -= advanced;
-                    advanced = 0;
-                }
-            }
-        }
-        Ok(())
+        // SAFETY: every iovec points to valid writable guest RAM.
+        unsafe { preadv_all(fd, offset, &mut iovs) }
     }
 
-    unsafe fn writev(&self, mut offset: u64, slices: &[(*const u8, usize)]) -> io::Result<()> {
+    unsafe fn writev(&self, offset: u64, slices: &[(*const u8, usize)]) -> io::Result<()> {
         if self.read_only {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "disk is read-only"));
         }
@@ -292,99 +393,50 @@ impl BlockBackend for FileBlockBackend {
         if offset.checked_add(total).is_none_or(|end| end > self.capacity) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "write beyond disk capacity"));
         }
-        let mut iovs: Vec<libc::iovec> = slices
-            .iter()
-            .filter(|&&(_, l)| l > 0)
-            .map(|&(ptr, len)| libc::iovec { iov_base: ptr.cast_mut().cast(), iov_len: len })
-            .collect();
-        let fd = self.file.as_raw_fd();
-        let mut idx = 0usize;
-        while idx < iovs.len() {
-            let batch_len = (iovs.len() - idx).min(MAX_SEGMENTS as usize);
-            // SAFETY: caller guarantees every iovec slice points to valid readable guest RAM.
-            let n = unsafe {
-                libc::pwritev(fd, iovs[idx..].as_ptr(), batch_len as libc::c_int, offset as libc::off_t)
-            };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "zero-byte pwritev"));
-            }
-            let mut advanced = n as usize;
-            offset += n as u64;
-            while advanced > 0 && idx < iovs.len() {
-                if advanced >= iovs[idx].iov_len {
-                    advanced -= iovs[idx].iov_len;
-                    idx += 1;
-                } else {
-                    // SAFETY: advancing within the remaining valid span of `iovs[idx]`.
-                    iovs[idx].iov_base = unsafe { iovs[idx].iov_base.cast::<u8>().add(advanced).cast() };
-                    iovs[idx].iov_len -= advanced;
-                    advanced = 0;
-                }
-            }
+        if total == 0 {
+            return Ok(());
         }
-        Ok(())
+        let fd = self.file.as_raw_fd();
+
+        let res = if slices.len() == 1 {
+            let (ptr, len) = slices[0];
+            // SAFETY: caller guarantees `[ptr, ptr + len)` is valid readable guest RAM.
+            unsafe { pwrite_exact_at(fd, offset, ptr, len) }
+        } else {
+            let non_empty = slices.iter().filter(|&&(_, l)| l > 0).count();
+            if non_empty <= STACK_IOV_CAP {
+                let mut stack_iovs =
+                    [libc::iovec { iov_base: core::ptr::null_mut(), iov_len: 0 }; STACK_IOV_CAP];
+                let mut n = 0usize;
+                for &(ptr, len) in slices.iter() {
+                    if len > 0 {
+                        stack_iovs[n] =
+                            libc::iovec { iov_base: ptr.cast_mut().cast(), iov_len: len };
+                        n += 1;
+                    }
+                }
+                // SAFETY: every populated iovec points to valid readable guest RAM.
+                unsafe { pwritev_all(fd, offset, &mut stack_iovs[..n]) }
+            } else {
+                let mut iovs: Vec<libc::iovec> = slices
+                    .iter()
+                    .filter(|&&(_, l)| l > 0)
+                    .map(|&(ptr, len)| libc::iovec {
+                        iov_base: ptr.cast_mut().cast(),
+                        iov_len: len,
+                    })
+                    .collect();
+                // SAFETY: every iovec points to valid readable guest RAM.
+                unsafe { pwritev_all(fd, offset, &mut iovs) }
+            }
+        };
+        // Mark dirty even on partial write error so a later flush never skips written data.
+        self.mark_dirty();
+        res
     }
 
     fn flush(&self) -> io::Result<()> {
-        if self.read_only {
-            return Ok(());
-        }
-        match self.flush_mode {
-            BlockFlushMode::None => Ok(()),
-            BlockFlushMode::Barrier => {
-                #[cfg(target_os = "macos")]
-                {
-                    loop {
-                        // SAFETY: valid open file descriptor.
-                        let r = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_BARRIERFSYNC) };
-                        if r == 0 {
-                            return Ok(());
-                        }
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        // Fallback to sync_data if a non-APFS volume rejects F_BARRIERFSYNC.
-                        if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
-                            return self.file.sync_data();
-                        }
-                        return Err(err);
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.file.sync_data()
-                }
-            }
-            BlockFlushMode::Full => {
-                #[cfg(target_os = "macos")]
-                {
-                    loop {
-                        // SAFETY: valid open file descriptor.
-                        let r = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_FULLFSYNC) };
-                        if r == 0 {
-                            return Ok(());
-                        }
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.file.sync_all()
-                }
-            }
-        }
+        self.flush_with_sync(|| self.sync_file())
     }
 
     fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
@@ -394,7 +446,9 @@ impl BlockBackend for FileBlockBackend {
         if offset.checked_add(len).is_none_or(|end| end > self.capacity) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "discard beyond disk capacity"));
         }
-        let _ = self.punch_hole(offset, len)?;
+        if self.punch_hole(offset, len)? {
+            self.mark_dirty();
+        }
         Ok(())
     }
 
@@ -425,8 +479,147 @@ impl BlockBackend for FileBlockBackend {
         if end > aligned_end {
             self.pwrite_zeroes(aligned_end, end - aligned_end)?;
         }
+        self.mark_dirty();
         Ok(())
     }
+}
+
+/// # Safety
+/// `[ptr, ptr + len)` must point to valid writable memory.
+unsafe fn pread_exact_at(
+    fd: libc::c_int,
+    mut offset: u64,
+    mut ptr: *mut u8,
+    mut rem: usize,
+) -> io::Result<()> {
+    while rem > 0 {
+        // SAFETY: `ptr..ptr+rem` lies within the caller-validated writable buffer.
+        let n = unsafe { libc::pread(fd, ptr.cast(), rem, offset as libc::off_t) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF on disk read"));
+        }
+        let adv = n as usize;
+        // SAFETY: `adv <= rem`.
+        ptr = unsafe { ptr.add(adv) };
+        offset += adv as u64;
+        rem -= adv;
+    }
+    Ok(())
+}
+
+/// # Safety
+/// `[ptr, ptr + len)` must point to valid readable memory.
+unsafe fn pwrite_exact_at(
+    fd: libc::c_int,
+    mut offset: u64,
+    mut ptr: *const u8,
+    mut rem: usize,
+) -> io::Result<()> {
+    while rem > 0 {
+        // SAFETY: `ptr..ptr+rem` lies within the caller-validated readable buffer.
+        let n = unsafe { libc::pwrite(fd, ptr.cast(), rem, offset as libc::off_t) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "zero-byte pwrite"));
+        }
+        let adv = n as usize;
+        // SAFETY: `adv <= rem`.
+        ptr = unsafe { ptr.add(adv) };
+        offset += adv as u64;
+        rem -= adv;
+    }
+    Ok(())
+}
+
+/// # Safety
+/// Every iovec in `iovs` must point to valid writable memory.
+unsafe fn preadv_all(fd: libc::c_int, mut offset: u64, iovs: &mut [libc::iovec]) -> io::Result<()> {
+    let mut idx = 0usize;
+    while idx < iovs.len() {
+        let batch_len = (iovs.len() - idx).min(MAX_SEGMENTS as usize);
+        // SAFETY: caller guarantees every iovec slice points to valid writable guest RAM.
+        let n = unsafe {
+            libc::preadv(fd, iovs[idx..].as_ptr(), batch_len as libc::c_int, offset as libc::off_t)
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF on disk read"));
+        }
+        let mut advanced = n as usize;
+        offset += n as u64;
+        while advanced > 0 && idx < iovs.len() {
+            if advanced >= iovs[idx].iov_len {
+                advanced -= iovs[idx].iov_len;
+                idx += 1;
+            } else {
+                // SAFETY: advancing within the remaining valid span of `iovs[idx]`.
+                iovs[idx].iov_base = unsafe { iovs[idx].iov_base.cast::<u8>().add(advanced).cast() };
+                iovs[idx].iov_len -= advanced;
+                advanced = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// # Safety
+/// Every iovec in `iovs` must point to valid readable memory.
+unsafe fn pwritev_all(
+    fd: libc::c_int,
+    mut offset: u64,
+    iovs: &mut [libc::iovec],
+) -> io::Result<()> {
+    let mut idx = 0usize;
+    while idx < iovs.len() {
+        let batch_len = (iovs.len() - idx).min(MAX_SEGMENTS as usize);
+        // SAFETY: caller guarantees every iovec slice points to valid readable guest RAM.
+        let n = unsafe {
+            libc::pwritev(fd, iovs[idx..].as_ptr(), batch_len as libc::c_int, offset as libc::off_t)
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "zero-byte pwritev"));
+        }
+        let mut advanced = n as usize;
+        offset += n as u64;
+        while advanced > 0 && idx < iovs.len() {
+            if advanced >= iovs[idx].iov_len {
+                advanced -= iovs[idx].iov_len;
+                idx += 1;
+            } else {
+                // SAFETY: advancing within the remaining valid span of `iovs[idx]`.
+                iovs[idx].iov_base = unsafe { iovs[idx].iov_base.cast::<u8>().add(advanced).cast() };
+                iovs[idx].iov_len -= advanced;
+                advanced = 0;
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1110,5 +1303,129 @@ mod tests {
 
         // Clean device reset joins worker threads without hanging.
         mmio64.write(rel + 0x14, 1, 0);
+    }
+
+    #[test]
+    fn file_block_backend_coalesces_clean_and_concurrent_flushes_linearizably() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("flush.raw");
+        let f = File::create(&img).unwrap();
+        f.set_len(256 * 1024).unwrap();
+        drop(f);
+
+        let backend = Arc::new(
+            FileBlockBackend::open(&img, "flush0".to_string(), BlockFlushMode::Barrier, false, false)
+                .unwrap(),
+        );
+
+        // 1. Clean disk flush performs zero OS sync calls.
+        backend.flush().unwrap();
+        assert_eq!(backend.sync_calls.load(Ordering::Relaxed), 0);
+
+        // 2. Write + flush performs exactly 1 OS sync; repeating flush performs 0 additional syncs.
+        let buf = [0x5au8; 4096];
+        // SAFETY: `buf` is valid readable memory for 4096 bytes.
+        unsafe { backend.writev(0, &[(buf.as_ptr(), buf.len())]).unwrap() };
+        backend.flush().unwrap();
+        assert_eq!(backend.sync_calls.load(Ordering::Relaxed), 1);
+        backend.flush().unwrap();
+        backend.flush().unwrap();
+        assert_eq!(backend.sync_calls.load(Ordering::Relaxed), 1);
+
+        // 3. Concurrent write completing DURING an in-flight flush MUST NOT be swallowed:
+        //    subsequent flush must execute a second OS sync.
+        // SAFETY: `buf` is valid readable memory.
+        unsafe { backend.writev(4096, &[(buf.as_ptr(), buf.len())]).unwrap() };
+        let b_enter = Arc::new(std::sync::Barrier::new(2));
+        let b_resume = Arc::new(std::sync::Barrier::new(2));
+        let b1 = Arc::clone(&backend);
+        let enter1 = Arc::clone(&b_enter);
+        let resume1 = Arc::clone(&b_resume);
+        let flusher = thread::spawn(move || {
+            b1.flush_with_sync(|| {
+                enter1.wait();
+                resume1.wait();
+                b1.sync_file()
+            })
+            .unwrap();
+        });
+
+        // Wait until `flusher` has snapshotted `dirty_gen` and entered `do_sync`.
+        b_enter.wait();
+
+        // Spawn 3 more concurrent flushers targeting the same pre-write dirty generation; they
+        // must all coalesce behind `flusher` without issuing extra syncs!
+        let mut waiters = Vec::new();
+        for _ in 0..3 {
+            let b = Arc::clone(&backend);
+            waiters.push(thread::spawn(move || b.flush().unwrap()));
+        }
+        // Give concurrent flushers a moment to queue on `flush_lock`, then complete a new write
+        // while `flusher`'s sync is still in progress.
+        thread::sleep(std::time::Duration::from_millis(5));
+        let buf2 = [0xa5u8; 4096];
+        // SAFETY: `buf2` is valid readable memory.
+        unsafe { backend.writev(8192, &[(buf2.as_ptr(), buf2.len())]).unwrap() };
+        b_resume.wait();
+
+        flusher.join().unwrap();
+        for w in waiters {
+            w.join().unwrap();
+        }
+        // Only the 1 coalesced sync ran for `flusher` + the 3 waiters (total = 2 so far).
+        let after_first = backend.sync_calls.load(Ordering::Relaxed);
+        assert!(
+            after_first <= 3,
+            "concurrent flushers should coalesce instead of issuing 4 separate syncs (got {after_first})"
+        );
+        // Because `buf2` completed AFTER `flusher` snapshotted `dirty_gen`, a flush now MUST
+        // ensure `buf2` is synced (and if not already synced by a late waiter, run a new sync).
+        backend.flush().unwrap();
+        let after_second = backend.sync_calls.load(Ordering::Relaxed);
+        assert!(after_second >= 3, "write completed during in-flight flush must trigger a new sync");
+        // Once caught up, another flush is a no-op.
+        backend.flush().unwrap();
+        assert_eq!(backend.sync_calls.load(Ordering::Relaxed), after_second);
+
+        // 4. write_zeroes marks dirty and forces a sync on the next flush.
+        backend.write_zeroes(16384, 4096, false).unwrap();
+        backend.flush().unwrap();
+        assert_eq!(backend.sync_calls.load(Ordering::Relaxed), after_second + 1);
+    }
+
+    #[test]
+    fn file_block_backend_readv_writev_single_stack_and_heap_segment_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("iov.raw");
+        let f = File::create(&img).unwrap();
+        f.set_len(512 * 1024).unwrap();
+        drop(f);
+
+        let backend =
+            FileBlockBackend::open(&img, "iov0".to_string(), BlockFlushMode::Barrier, false, false)
+                .unwrap();
+
+        // Test 1 slice (direct pread/pwrite), 16 slices (stack [iovec; 64]), and 80 slices (heap).
+        for seg_count in [1usize, 16, 80] {
+            let seg_len = 512usize;
+            let total = seg_count * seg_len;
+            let src: Vec<u8> = (0..total).map(|i| ((i * 13 + seg_count) & 0xff) as u8).collect();
+            let mut dst = vec![0u8; total];
+
+            let w_slices: Vec<(*const u8, usize)> = (0..seg_count)
+                .map(|i| (unsafe { src.as_ptr().add(i * seg_len) }, seg_len))
+                .collect();
+            let mut r_slices: Vec<(*mut u8, usize)> = (0..seg_count)
+                .map(|i| (unsafe { dst.as_mut_ptr().add(i * seg_len) }, seg_len))
+                .collect();
+
+            let off = (seg_count as u64) * 1024;
+            // SAFETY: pointers lie strictly within `src` / `dst`.
+            unsafe {
+                backend.writev(off, &w_slices).unwrap();
+                backend.readv(off, &mut r_slices).unwrap();
+            }
+            assert_eq!(dst, src, "mismatch for {seg_count}-segment readv/writev");
+        }
     }
 }

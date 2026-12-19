@@ -294,10 +294,9 @@ pub fn dispatch_rpc(req: &Value, target: &dyn VmControlTarget) -> (Value, bool) 
     match op {
         "status" => {
             let st = target.status();
-            let acc = target.accel_stats();
             let mut reply = st.to_rpc_json();
             reply["cpus"] = json!(st.total_vcpus);
-            reply["tso"] = json!(acc.tso_enabled);
+            reply["tso"] = json!(target.tso_enabled());
             (reply, false)
         }
         "stop" => match target.stop() {
@@ -360,14 +359,17 @@ pub fn dispatch_rpc(req: &Value, target: &dyn VmControlTarget) -> (Value, bool) 
 mod tests {
     use std::sync::Mutex;
 
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
-    use crate::traits::{AccelStats, BlockStats, VcpuAccelStats, VmStatus};
+    use crate::traits::{AccelStats, BlockStats, VcpuAccelStats, VcpuExitCounts, VmStatus};
 
     struct FakeTarget {
         running: Mutex<bool>,
         powerdown_called: AtomicBool,
         quit_called: AtomicBool,
         mixer: Mutex<(u8, bool)>,
+        accel_stats_calls: AtomicUsize,
     }
 
     impl FakeTarget {
@@ -377,6 +379,7 @@ mod tests {
                 powerdown_called: AtomicBool::new(false),
                 quit_called: AtomicBool::new(false),
                 mixer: Mutex::new((85, false)),
+                accel_stats_calls: AtomicUsize::new(0),
             }
         }
     }
@@ -433,6 +436,7 @@ mod tests {
         }
 
         fn accel_stats(&self) -> AccelStats {
+            self.accel_stats_calls.fetch_add(1, Ordering::Relaxed);
             AccelStats {
                 tso_enabled: true,
                 online_vcpus: 4,
@@ -444,10 +448,18 @@ mod tests {
                     online: true,
                     exec_time_ns: 5_000_000,
                     wfi_time_ns: 1_234_567,
+                    thread_cpu_ns: 6_000_000,
                     psci_suspend_count: 17,
                     tso_enabled: true,
+                    cntv_ctl_el0: 0,
+                    cntp_ctl_el0: 0,
+                    exits: VcpuExitCounts::default(),
                 }],
             }
+        }
+
+        fn tso_enabled(&self) -> bool {
+            true
         }
     }
 
@@ -472,6 +484,11 @@ mod tests {
         assert_eq!(st["running"], true);
         assert_eq!(st["cpus"], 4);
         assert_eq!(st["tso"], true);
+        assert_eq!(
+            target.accel_stats_calls.load(Ordering::Relaxed),
+            0,
+            "status RPC must use lock-free tso_enabled() without invoking accel_stats()"
+        );
 
         assert_eq!(rpc(&sock, json!({"op": "stop"}))["ok"], true);
         assert_eq!(rpc(&sock, json!({"op": "status"}))["running"], false);

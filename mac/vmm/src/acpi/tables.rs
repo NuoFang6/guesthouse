@@ -11,9 +11,9 @@ use crate::acpi::loader::{
 };
 use crate::acpi::{AcpiBlobs, AcpiConfig};
 use crate::layout::{
-    GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, GICR_STRIDE, INTID_PL011, INTID_TIMER_NS_EL1,
-    INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE, MSI_INTID_COUNT,
-    PCIE_ECAM_BASE, PL011_BASE, PL011_SIZE, TPM_CRB_CTRL_AREA_IPA,
+    GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, GICR_STRIDE, INTID_PL011, INTID_PMU,
+    INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE,
+    MSI_INTID_COUNT, PCIE_ECAM_BASE, PL011_BASE, PL011_SIZE, TPM_CRB_CTRL_AREA_IPA,
 };
 
 /// 6-byte ACPI OEM identifier shared across RSDP and SDT headers.
@@ -46,7 +46,6 @@ const MADT_GICC_LEN: u8 = 80;
 const MADT_GICD_LEN: u8 = 24;
 const MADT_GIC_MSI_FRAME_LEN: u8 = 24;
 const MADT_GICR_LEN: u8 = 16;
-const ARCH_GIC_MAINT_IRQ: u32 = 25;
 
 // GTDT timer flags (ACPI 6.4 Table 5.119):
 // bit 0 = 0 (Level-triggered), bit 1 = 0 (Active-High), bit 2 = Always-on.
@@ -221,9 +220,14 @@ fn append_madt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) ->
     debug_assert_eq!(blob.len() - gicd_start, usize::from(MADT_GICD_LEN));
 
     // Per-vCPU GIC CPU Interface Structures (Type 0x0B, 80 bytes each for ACPI 6.3+).
+    // Per ACPI 6.4 Table 5.37 and QEMU `virt-acpi-build.c`:
+    // - `GICR Base Address` MUST be `0` when MADT `Type 0x0E` GICR discovery is present so the OS
+    //   discovers each redistributor via `GICR_TYPER.Affinity_Value` rather than hardcoded offsets.
+    // - `Performance Interrupt GSIV` = `INTID_PMU` (23), matching `ID_AA64DFR0_EL1.PMUVer = 1`
+    //   and `HV_GIC_INT_PERFORMANCE_MONITOR`.
+    // - `VGIC Maintenance IRQ` = `0` because EL2 nested virtualization is disabled.
     for cpu in 0..cfg.num_cpus {
         let gicc_start = blob.len();
-        let gicr_addr = GICR_BASE + u64::from(cpu) * GICR_STRIDE;
         blob.push(MADT_TYPE_GICC);
         blob.push(MADT_GICC_LEN);
         blob.extend_from_slice(&0u16.to_le_bytes()); // Reserved
@@ -231,13 +235,13 @@ fn append_madt(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) ->
         blob.extend_from_slice(&cpu.to_le_bytes()); // ACPI Processor UID
         blob.extend_from_slice(&1u32.to_le_bytes()); // Flags: Enabled
         blob.extend_from_slice(&0u32.to_le_bytes()); // Parking Protocol Version
-        blob.extend_from_slice(&0u32.to_le_bytes()); // Performance Interrupt GSIV (no PMU)
+        blob.extend_from_slice(&INTID_PMU.to_le_bytes()); // Performance Interrupt GSIV (23)
         blob.extend_from_slice(&0u64.to_le_bytes()); // Parked Address
         blob.extend_from_slice(&0u64.to_le_bytes()); // Physical Base Address (GICv2 only)
         blob.extend_from_slice(&0u64.to_le_bytes()); // GICV
         blob.extend_from_slice(&0u64.to_le_bytes()); // GICH
-        blob.extend_from_slice(&ARCH_GIC_MAINT_IRQ.to_le_bytes()); // VGIC Maintenance IRQ (25)
-        blob.extend_from_slice(&gicr_addr.to_le_bytes()); // GICR Base Address
+        blob.extend_from_slice(&0u32.to_le_bytes()); // VGIC Maintenance IRQ (0: EL2 disabled)
+        blob.extend_from_slice(&0u64.to_le_bytes()); // GICR Base Address (0: Type 0x0E discovery)
         blob.extend_from_slice(&u64::from(cpu).to_le_bytes()); // MPIDR (Aff0 = cpu)
         blob.push(0); // Processor Power Efficiency Class
         blob.push(0); // Reserved

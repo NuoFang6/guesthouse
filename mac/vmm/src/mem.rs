@@ -619,6 +619,39 @@ mod tests {
     }
 
     #[test]
+    fn default_posix_shm_guest_memory_supports_shared_fd_mapping_and_discard() {
+        let size = 4 * HOST_PAGE_SIZE;
+        let mem = GuestMemory::new(size).expect("anonymous POSIX SHM allocation");
+        assert_eq!(mem.base_ipa(), RAM_BASE);
+
+        // Simulate a peer process mapping the shared SHM fd received via SCM_RIGHTS.
+        // SAFETY: `mem.as_raw_fd()` is an open POSIX SHM fd sized to `size` bytes.
+        let peer_ptr = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                mem.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(peer_ptr, libc::MAP_FAILED);
+
+        mem.write_u64_le(RAM_BASE + 0x40, 0xfeed_face_cafe_beef).unwrap();
+        // SAFETY: `peer_ptr` maps the same `size`-byte SHM object as `mem`.
+        let observed = unsafe { core::ptr::read_unaligned(peer_ptr.cast::<u8>().add(0x40).cast::<u64>()) };
+        assert_eq!(u64::from_le(observed), 0xfeed_face_cafe_beef);
+
+        // SAFETY: clean up peer test mapping.
+        unsafe {
+            libc::munmap(peer_ptr, size);
+        }
+
+        assert_eq!(mem.discard_range(RAM_BASE, size), Some(size));
+    }
+
+    #[test]
     fn fake_stage2_mapper_enforces_alignment_and_overlap() {
         let mapper = FakeStage2Mapper::new();
         let mem = GuestMemory::new_shm(RAM_BASE, 2 * HOST_PAGE_SIZE).unwrap();

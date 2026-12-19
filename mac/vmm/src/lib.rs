@@ -49,8 +49,8 @@ pub use pci::{
 pub use psci::{ExitReason, PsciAction, PsciCoordinator, VcpuPowerState};
 pub use smbios::{SmbiosBlobs, SmbiosConfig};
 pub use traits::{
-    AccelStats, BlockStats, IrqSink, MmioDevice, Stage2Mapper, VcpuAccelStats, VmControlTarget,
-    VmStatus,
+    AccelStats, BlockStats, IrqSink, MmioDevice, Stage2Mapper, VcpuAccelStats, VcpuExitCounts,
+    VmControlTarget, VmStatus,
 };
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use vcpu::VcpuManager;

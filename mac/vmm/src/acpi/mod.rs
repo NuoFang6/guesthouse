@@ -60,8 +60,8 @@ mod tests {
     use crate::devices::FwCfg;
     use crate::devices::fw_cfg::FW_CFG_FILE_DIR;
     use crate::layout::{
-        ACPI_GED_BASE, GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, GICR_STRIDE,
-        HOST_PAGE_SIZE, INTID_ACPI_GED, INTID_PCIE_INTA, INTID_PL011, INTID_TIMER_NS_EL1,
+        ACPI_GED_BASE, GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, HOST_PAGE_SIZE,
+        INTID_ACPI_GED, INTID_PCIE_INTA, INTID_PL011, INTID_PMU, INTID_TIMER_NS_EL1,
         INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE, MSI_INTID_COUNT,
         PCIE_ECAM_BASE, PCIE_ECAM_SIZE, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE,
         PCIE_MMIO64_SIZE, PL011_BASE, PL011_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_CTRL_AREA_IPA,
@@ -811,9 +811,9 @@ mod tests {
                     let gicr_base = u64::from_le_bytes(sub[60..68].try_into().unwrap());
                     let mpidr = u64::from_le_bytes(sub[68..76].try_into().unwrap());
                     assert_eq!(flags, 1);
-                    assert_eq!(pmu, 0);
-                    assert_eq!(maint, 25);
-                    assert_eq!(gicr_base, GICR_BASE + u64::from(uid) * GICR_STRIDE);
+                    assert_eq!(pmu, INTID_PMU);
+                    assert_eq!(maint, 0);
+                    assert_eq!(gicr_base, 0);
                     assert_eq!(mpidr, u64::from(uid));
                     gicc_uids.push(uid);
                 }

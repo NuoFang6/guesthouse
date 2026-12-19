@@ -169,6 +169,12 @@ impl VirtioInterrupt {
         }
     }
 
+    fn sync_msix_transition(&self) {
+        if self.msix.is_enabled() && self.isr_status.swap(0, Ordering::AcqRel) != 0 {
+            let _ = self.irq_sink.set_spi(self.intx_intid, false);
+        }
+    }
+
     fn reset(&self) {
         self.config_msix_vector.store(VIRTIO_MSI_NO_VECTOR, Ordering::Release);
         for v in &self.queue_msix_vectors {
@@ -572,6 +578,7 @@ impl PciDevice for VirtioPciDevice {
     fn config_write(&self, offset: u16, size: usize, val: u64) {
         if (CAP_MSIX_OFF..CAP_MSIX_OFF + MSIX_CAP_SIZE).contains(&offset) {
             self.msix.cap_write(offset - CAP_MSIX_OFF, size, val, self.irq_sink.as_ref());
+            self.interrupt.sync_msix_transition();
         }
     }
 
@@ -799,5 +806,34 @@ mod tests {
         mmio64.write(bar4_rel + 0x14, 1, 0);
         assert_eq!(backend.resets.load(Ordering::Relaxed), 1);
         assert_eq!(mmio64.read(bar4_rel + 0x1a, 2), u64::from(VIRTIO_MSI_NO_VECTOR));
+    }
+
+    #[test]
+    fn enabling_msix_deasserts_pending_legacy_intx_line() {
+        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 2 * HOST_PAGE_SIZE).unwrap());
+        let irq = Arc::new(FakeIrqSink::new());
+        let backend = Arc::new(EchoVirtioBackend::new());
+        let bdf = PciBdf::new(0, 1, 0); // swizzled INTA# -> INTID_PCIE_INTA + 1 = 37
+        let dev = Arc::new(VirtioPciDevice::new(bdf, backend, mem, irq.clone()));
+
+        let bus = Arc::new(PciBus::new());
+        bus.add_device(dev).unwrap();
+        let ecam = bus.ecam_device();
+        let mmio64 = bus.mmio64_device();
+
+        ecam.write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
+        let bar4_rel = bus.mapped_bar_ipa(bdf, 4).unwrap() - crate::layout::PCIE_MMIO64_BASE;
+
+        mmio64.write(bar4_rel + 0x08, 4, 1);
+        mmio64.write(bar4_rel + 0x0c, 4, 1);
+        mmio64.write(bar4_rel + 0x14, 1, 0x0f);
+
+        // Raise a legacy INTx without clearing ISR_CFG.
+        mmio64.write(bar4_rel + BAR4_NOTIFY_OFF, 2, 0);
+        assert_eq!(irq.take_events(), vec![IrqEvent::Spi { intid: 37, level: true }]);
+
+        // Enabling MSI-X in PCI config space must lower the pending legacy SPI 37 line.
+        ecam.write(PciEcamDevice::encode_offset(bdf, CAP_MSIX_OFF + 2), 2, 1 << 15);
+        assert_eq!(irq.take_events(), vec![IrqEvent::Spi { intid: 37, level: false }]);
     }
 }

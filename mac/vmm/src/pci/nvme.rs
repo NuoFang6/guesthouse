@@ -13,7 +13,9 @@
 //! - Dedicated per-I/O-SQ worker threads parked on `Mutex`/`Condvar` (zero idle wakeups/s).
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
+};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
@@ -296,17 +298,37 @@ fn push_coalesced_slice(
     Ok(())
 }
 
+/// Reusable per-I/O-worker PRP scratch buffers eliminating per-command heap allocations.
+struct IoScratch {
+    slices: Vec<(*mut u8, usize)>,
+    const_slices: Vec<(*const u8, usize)>,
+    raw_list: Vec<u8>,
+}
+
+impl IoScratch {
+    fn new() -> Self {
+        Self {
+            slices: Vec::with_capacity(64),
+            const_slices: Vec::with_capacity(64),
+            raw_list: Vec::with_capacity(4096),
+        }
+    }
+}
+
 /// Walk NVMe PRP1 / PRP2 / chained PRP lists for `total_len` bytes using controller `page_size`,
-/// returning validated, coalesced zero-copy host RAM slices.
-fn walk_prp(
+/// populating `slices` with validated, coalesced zero-copy host RAM slices while reusing `raw_list`.
+fn walk_prp_into(
     mem: &GuestMemory,
     page_size: u64,
     prp1: u64,
     prp2: u64,
     total_len: usize,
-) -> Result<Vec<(*mut u8, usize)>, u16> {
+    slices: &mut Vec<(*mut u8, usize)>,
+    raw_list: &mut Vec<u8>,
+) -> Result<(), u16> {
+    slices.clear();
     if total_len == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     if total_len > NVME_MAX_TRANSFER_BYTES {
         return Err(NVME_INVALID_FIELD | NVME_DNR);
@@ -315,21 +337,19 @@ fn walk_prp(
     let page_mask = page_size - 1;
     let first_off = prp1 & page_mask;
     let first_len = ((page_size - first_off) as usize).min(total_len);
-    let est_pages = (total_len / page_size as usize).saturating_add(2);
-    let mut slices = Vec::with_capacity(est_pages.min(64));
 
-    push_coalesced_slice(mem, &mut slices, prp1, first_len)?;
+    push_coalesced_slice(mem, slices, prp1, first_len)?;
     let mut remaining = total_len - first_len;
     if remaining == 0 {
-        return Ok(slices);
+        return Ok(());
     }
 
     if remaining <= page_size as usize {
         if (prp2 & page_mask) != 0 {
             return Err(NVME_INVALID_PRP_OFFSET | NVME_DNR);
         }
-        push_coalesced_slice(mem, &mut slices, prp2, remaining)?;
-        return Ok(slices);
+        push_coalesced_slice(mem, slices, prp2, remaining)?;
+        return Ok(());
     }
 
     // `prp2` points to a PRP list in guest RAM (may start at an 8-byte aligned offset in a page).
@@ -340,7 +360,6 @@ fn walk_prp(
     let mut list_gpa = prp2;
     let max_chain_pages = (NVME_MAX_TRANSFER_BYTES as u64 / page_size) + 4;
     let mut chain_pages = 0u64;
-    let mut raw_list = Vec::new();
 
     while remaining > 0 {
         chain_pages += 1;
@@ -358,7 +377,7 @@ fn walk_prp(
         let to_read = avail_entries.min(pages_needed);
         let read_bytes = to_read * 8;
         raw_list.resize(read_bytes, 0);
-        if mem.read_bytes(list_gpa, &mut raw_list).is_none() {
+        if mem.read_bytes(list_gpa, raw_list).is_none() {
             return Err(NVME_DATA_TRAS_ERROR | NVME_DNR);
         }
 
@@ -379,7 +398,7 @@ fn walk_prp(
                 return Err(NVME_INVALID_PRP_OFFSET | NVME_DNR);
             }
             let chunk = remaining.min(page_size as usize);
-            push_coalesced_slice(mem, &mut slices, entry, chunk)?;
+            push_coalesced_slice(mem, slices, entry, chunk)?;
             remaining -= chunk;
             if remaining == 0 {
                 break;
@@ -391,6 +410,22 @@ fn walk_prp(
         }
     }
 
+    Ok(())
+}
+
+/// Walk NVMe PRP1 / PRP2 / chained PRP lists for `total_len` bytes using controller `page_size`,
+/// returning validated, coalesced zero-copy host RAM slices.
+fn walk_prp(
+    mem: &GuestMemory,
+    page_size: u64,
+    prp1: u64,
+    prp2: u64,
+    total_len: usize,
+) -> Result<Vec<(*mut u8, usize)>, u16> {
+    let est_pages = (total_len / page_size as usize).saturating_add(2);
+    let mut slices = Vec::with_capacity(est_pages.min(64));
+    let mut raw_list = Vec::new();
+    walk_prp_into(mem, page_size, prp1, prp2, total_len, &mut slices, &mut raw_list)?;
     Ok(slices)
 }
 
@@ -588,8 +623,13 @@ struct AbortOutcome {
     aborted_aer: Option<(u16, u32, u16)>,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PostCqeOutcome {
+    Closed,
+    Posted { nearly_full: bool },
+}
+
 struct CqInner {
-    head: u16,
     tail: u16,
     phase: u16,
 }
@@ -602,6 +642,10 @@ struct CompletionQueue {
     ien: bool,
     attached_sqs: AtomicUsize,
     closing: AtomicBool,
+    /// Guest-updated CQ head pointer; stored with `SeqCst` for lock-free I/O head doorbells.
+    head: AtomicU16,
+    /// Number of I/O SQ workers currently blocked on `cv_space` (Dekker pair with `head`).
+    blocked_waiters: AtomicU32,
     inner: Mutex<CqInner>,
     cv_space: Condvar,
 }
@@ -616,24 +660,16 @@ impl CompletionQueue {
             ien,
             attached_sqs: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
-            inner: Mutex::new(CqInner { head: 0, tail: 0, phase: 1 }),
+            head: AtomicU16::new(0),
+            blocked_waiters: AtomicU32::new(0),
+            inner: Mutex::new(CqInner { tail: 0, phase: 1 }),
             cv_space: Condvar::new(),
         }
     }
 
     fn is_full(&self) -> bool {
         let st = self.inner.lock().unwrap();
-        (st.tail + 1) % self.size == st.head
-    }
-
-    fn is_nearly_full(&self) -> bool {
-        let st = self.inner.lock().unwrap();
-        let used = if st.tail >= st.head {
-            st.tail - st.head
-        } else {
-            self.size - st.head + st.tail
-        };
-        usize::from(used) * 2 >= usize::from(self.size)
+        (st.tail + 1) % self.size == self.head.load(Ordering::Acquire)
     }
 
     fn wake_waiters(&self) {
@@ -676,7 +712,8 @@ impl CompletionQueue {
         let mut raise_msix = false;
         {
             let mut st = self.inner.lock().unwrap();
-            if (st.tail + 1) % self.size == st.head {
+            let head = self.head.load(Ordering::Acquire);
+            if (st.tail + 1) % self.size == head {
                 return false;
             }
             if !self.write_cqe_to_mem(mem, st.tail, st.phase, cqe) {
@@ -691,7 +728,7 @@ impl CompletionQueue {
                 if irq.msix.is_enabled() {
                     raise_msix = true;
                 } else {
-                    irq.set_cq_intx_pending(self.cqid, st.tail != st.head);
+                    irq.set_cq_intx_pending(self.cqid, st.tail != self.head.load(Ordering::Acquire));
                 }
             }
         }
@@ -701,36 +738,55 @@ impl CompletionQueue {
         true
     }
 
-    /// Post a CQE from an I/O SQ worker thread, blocking on `cv_space` if CQ is temporarily full
-    /// (notifying the guest before waiting so it can reap pending CQEs).
-    /// Returns `false` if the CQ is closing or `stop` is asserted.
+    /// Post a CQE from an I/O SQ worker thread under a single `cq.inner` acquisition, blocking on
+    /// `cv_space` if CQ is temporarily full (notifying the guest before waiting so it can reap
+    /// pending CQEs). Returns whether the CQ is at least half full after posting.
     fn post_cqe_io_no_irq(
         &self,
         mem: &GuestMemory,
         cqe: CqePayload,
         irq: &IrqCoordinator,
         stop: &AtomicBool,
-    ) -> bool {
+    ) -> PostCqeOutcome {
         let mut st = self.inner.lock().unwrap();
-        while (st.tail + 1) % self.size == st.head {
+        let next_tail = if st.tail + 1 >= self.size { 0 } else { st.tail + 1 };
+        loop {
+            let head = self.head.load(Ordering::Acquire);
+            if next_tail != head {
+                break;
+            }
             if self.closing.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
-                return false;
+                return PostCqeOutcome::Closed;
+            }
+            // Dekker step 1: publish blocked waiter BEFORE re-checking `head` so a concurrent
+            // lock-free `update_head_io` cannot skip waking us.
+            self.blocked_waiters.fetch_add(1, Ordering::SeqCst);
+            if next_tail != self.head.load(Ordering::SeqCst) {
+                self.blocked_waiters.fetch_sub(1, Ordering::Release);
+                break;
             }
             if self.ien && !irq.try_raise_msix(self.vector) {
                 // Lock order: `cq.inner` -> `irq.intx_lock`.
                 irq.set_cq_intx_pending(self.cqid, true);
             }
             st = self.cv_space.wait(st).unwrap();
+            self.blocked_waiters.fetch_sub(1, Ordering::Release);
         }
         if !self.write_cqe_to_mem(mem, st.tail, st.phase, cqe) {
-            return false;
+            return PostCqeOutcome::Closed;
         }
-        st.tail += 1;
-        if st.tail >= self.size {
-            st.tail = 0;
+        st.tail = next_tail;
+        if st.tail == 0 {
             st.phase ^= 1;
         }
-        true
+        let head = self.head.load(Ordering::Acquire);
+        let used = if st.tail >= head {
+            st.tail - head
+        } else {
+            self.size - head + st.tail
+        };
+        let nearly_full = usize::from(used) * 2 >= usize::from(self.size);
+        PostCqeOutcome::Posted { nearly_full }
     }
 
     #[inline]
@@ -744,21 +800,45 @@ impl CompletionQueue {
         // Synchronize INTx assertion with `update_head` under `cq.inner` so a fast polling
         // guest that already caught up cannot leave INTx stuck high.
         let st = self.inner.lock().unwrap();
-        irq.set_cq_intx_pending(self.cqid, st.tail != st.head);
+        irq.set_cq_intx_pending(self.cqid, st.tail != self.head.load(Ordering::Acquire));
     }
 
-    /// Handle a guest CQ Head doorbell write. Returns `true` if space opened up.
+    /// Lock-free I/O CQ Head doorbell fast path (eliminates `cq.inner` mutex contention and
+    /// priority inversion between high-priority vCPU threads and I/O SQ workers under MSI-X).
+    #[inline]
+    fn update_head_io(&self, new_head: u16, irq: &IrqCoordinator) {
+        if new_head >= self.size {
+            return;
+        }
+        // Dekker step 2: publish `head` with `SeqCst`, then observe `blocked_waiters` with `SeqCst`.
+        self.head.store(new_head, Ordering::SeqCst);
+        if self.blocked_waiters.load(Ordering::SeqCst) == 0
+            && irq.msix.is_enabled()
+            && !irq.has_pending_intx()
+        {
+            return;
+        }
+        let st = self.inner.lock().unwrap();
+        if self.blocked_waiters.load(Ordering::Acquire) != 0 {
+            self.cv_space.notify_all();
+        }
+        if st.tail == self.head.load(Ordering::Acquire) && irq.has_pending_intx() {
+            irq.set_cq_intx_pending(self.cqid, false);
+        }
+    }
+
+    /// Handle an Admin CQ Head doorbell write. Returns `true` if space opened up.
     fn update_head(&self, new_head: u16, irq: &IrqCoordinator) -> bool {
         if new_head >= self.size {
             return false;
         }
-        let mut st = self.inner.lock().unwrap();
-        let was_full = (st.tail + 1) % self.size == st.head;
-        st.head = new_head;
-        if was_full {
+        let st = self.inner.lock().unwrap();
+        let old_head = self.head.swap(new_head, Ordering::SeqCst);
+        let was_full = (st.tail + 1) % self.size == old_head;
+        if was_full || self.blocked_waiters.load(Ordering::Acquire) != 0 {
             self.cv_space.notify_all();
         }
-        if st.tail == st.head && irq.has_pending_intx() {
+        if st.tail == new_head && irq.has_pending_intx() {
             irq.set_cq_intx_pending(self.cqid, false);
         }
         was_full
@@ -839,9 +919,31 @@ struct IoSqEntry {
     worker: Option<JoinHandle<()>>,
 }
 
+struct DoorbellSqSlot {
+    size: u16,
+    wake: Arc<SqWake>,
+}
+
+/// Immutable doorbell routing snapshot published on Admin queue create/delete/reset and read
+/// lock-free on every I/O SQ/CQ doorbell MMIO write.
+struct DoorbellSnapshot {
+    cqs: [Option<Arc<CompletionQueue>>; NVME_MAX_QUEUES_SLOTS],
+    io_sqs: [Option<DoorbellSqSlot>; NVME_MAX_QUEUES_SLOTS],
+}
+
+impl DoorbellSnapshot {
+    fn empty() -> Self {
+        Self {
+            cqs: std::array::from_fn(|_| None),
+            io_sqs: std::array::from_fn(|_| None),
+        }
+    }
+}
+
 struct DoorbellTable {
     cqs: [Option<Arc<CompletionQueue>>; NVME_MAX_QUEUES_SLOTS],
     io_sqs: [Option<IoSqEntry>; NVME_MAX_QUEUES_SLOTS],
+    retired_snapshots: Vec<usize>,
 }
 
 impl DoorbellTable {
@@ -849,6 +951,22 @@ impl DoorbellTable {
         Self {
             cqs: std::array::from_fn(|_| None),
             io_sqs: std::array::from_fn(|_| None),
+            retired_snapshots: Vec::new(),
+        }
+    }
+
+    fn publish_snapshot(&mut self, slot: &AtomicPtr<DoorbellSnapshot>) {
+        let cqs = std::array::from_fn(|i| self.cqs[i].as_ref().map(Arc::clone));
+        let io_sqs = std::array::from_fn(|i| {
+            self.io_sqs[i].as_ref().map(|sq| DoorbellSqSlot {
+                size: sq.size,
+                wake: Arc::clone(&sq.wake),
+            })
+        });
+        let next = Box::into_raw(Box::new(DoorbellSnapshot { cqs, io_sqs }));
+        let prev = slot.swap(next, Ordering::AcqRel);
+        if !prev.is_null() {
+            self.retired_snapshots.push(prev as usize);
         }
     }
 }
@@ -972,6 +1090,8 @@ pub struct NvmePci {
     admin_lock: Mutex<()>,
     ctrl: Mutex<CtrlState>,
     doorbells: RwLock<DoorbellTable>,
+    /// Lock-free immutable snapshot of active I/O queues read on BAR 0 doorbell writes.
+    doorbell_snap: AtomicPtr<DoorbellSnapshot>,
     pci_cfg: Mutex<PciConfigRegs>,
 }
 
@@ -1011,6 +1131,7 @@ impl NvmePci {
             admin_lock: Mutex::new(()),
             ctrl: Mutex::new(CtrlState::new()),
             doorbells: RwLock::new(DoorbellTable::new()),
+            doorbell_snap: AtomicPtr::new(Box::into_raw(Box::new(DoorbellSnapshot::empty()))),
             pci_cfg: Mutex::new(PciConfigRegs::default()),
         }
     }
@@ -1062,6 +1183,7 @@ impl NvmePci {
             for slot in &mut db.cqs {
                 *slot = None;
             }
+            db.publish_snapshot(&self.doorbell_snap);
         }
         {
             let mut st = self.ctrl.lock().unwrap();
@@ -1306,6 +1428,7 @@ impl NvmePci {
         {
             let mut db = self.doorbells.write().unwrap();
             db.cqs[0] = Some(admin_cq);
+            db.publish_snapshot(&self.doorbell_snap);
         }
         {
             let mut st = self.ctrl.lock().unwrap();
@@ -1340,12 +1463,14 @@ impl NvmePci {
             return;
         }
 
-        let db = self.doorbells.read().unwrap();
+        let snap_ptr = self.doorbell_snap.load(Ordering::Acquire);
+        // SAFETY: `snap_ptr` points to an immutable `DoorbellSnapshot` kept alive until `Drop`.
+        let snap = unsafe { &*snap_ptr };
         if is_cq {
-            if let Some(ref cq) = db.cqs[idx] {
-                cq.update_head(ptr, &self.irq);
+            if let Some(ref cq) = snap.cqs[idx] {
+                cq.update_head_io(ptr, &self.irq);
             }
-        } else if let Some(ref sq) = db.io_sqs[idx]
+        } else if let Some(ref sq) = snap.io_sqs[idx]
             && ptr < sq.size
         {
             sq.wake.kick(ptr);
@@ -1538,7 +1663,8 @@ impl NvmePci {
         id[73..76].copy_from_slice(&[0x00, 0x00, 0x00]); // IEEE OUI
         id[76] = 0; // CMIC
         id[77] = NVME_MDTS; // MDTS = 7 (512 KiB)
-        id[78..80].copy_from_slice(&1u16.to_le_bytes()); // CNTLID = 1
+        let cntlid = u16::from(self.bdf.dev).max(1);
+        id[78..80].copy_from_slice(&cntlid.to_le_bytes()); // CNTLID
         id[80..84].copy_from_slice(&NVME_SPEC_VER_1_4.to_le_bytes()); // VER = 1.4.0
         id[111] = 1; // CNTRLTYPE = I/O Controller
         id[256..258].copy_from_slice(&0u16.to_le_bytes()); // OACS
@@ -1558,8 +1684,14 @@ impl NvmePci {
         id[525] = 1; // VWC = Volatile Write Cache present
         id[526..528].copy_from_slice(&0u16.to_le_bytes()); // AWUN
         id[528..530].copy_from_slice(&0u16.to_le_bytes()); // AWUPF
-        let subnqn = b"nqn.2026-12.com.guesthouse:nvme-0\0";
-        id[768..768 + subnqn.len()].copy_from_slice(subnqn);
+        let subnqn = if self.serial.starts_with("extra") {
+            format!("nqn.2026-12.com.guesthouse:{}\0", self.serial)
+        } else {
+            "nqn.2026-12.com.guesthouse:nvme-0\0".to_string()
+        };
+        let subnqn_bytes = subnqn.as_bytes();
+        let copy_len = subnqn_bytes.len().min(256);
+        id[768..768 + copy_len].copy_from_slice(&subnqn_bytes[..copy_len]);
         // Power State 0 descriptor at offset 2048.
         id[2048..2050].copy_from_slice(&2500u16.to_le_bytes()); // MP = 25.00W
         id[2052..2056].copy_from_slice(&0x10u32.to_le_bytes()); // ENLAT
@@ -1631,6 +1763,7 @@ impl NvmePci {
                 return NVME_INVALID_QID | NVME_DNR;
             }
             db.cqs[idx] = Some(Arc::new(CompletionQueue::new(cqid, prp1, entries, iv, ien)));
+            db.publish_snapshot(&self.doorbell_snap);
         }
         self.ctrl.lock().unwrap().qs_created = true;
         NVME_SUCCESS
@@ -1651,7 +1784,9 @@ impl NvmePci {
                 return NVME_INVALID_QUEUE_DEL | NVME_DNR;
             }
             cq.mark_closing();
-            db.cqs[idx].take()
+            let old = db.cqs[idx].take();
+            db.publish_snapshot(&self.doorbell_snap);
+            old
         };
         if removed.is_some() {
             self.irq.clear_cq_pending(cqid);
@@ -1733,6 +1868,7 @@ impl NvmePci {
             let mut db = self.doorbells.write().unwrap();
             cq.attached_sqs.fetch_add(1, Ordering::AcqRel);
             db.io_sqs[sq_idx] = Some(IoSqEntry { size: entries, cq, wake, worker: Some(handle) });
+            db.publish_snapshot(&self.doorbell_snap);
         }
         NVME_SUCCESS
     }
@@ -1745,7 +1881,11 @@ impl NvmePci {
         let idx = usize::from(sqid);
         let removed = {
             let mut db = self.doorbells.write().unwrap();
-            db.io_sqs[idx].take()
+            let old = db.io_sqs[idx].take();
+            if old.is_some() {
+                db.publish_snapshot(&self.doorbell_snap);
+            }
+            old
         };
         let Some(mut sq) = removed else {
             return (NVME_INVALID_QID | NVME_DNR, None);
@@ -2055,6 +2195,17 @@ impl Drop for NvmePci {
         let handles = self.teardown_queues_locked(false);
         join_workers(handles);
         self.irq.reset_intx();
+        let cur = self.doorbell_snap.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !cur.is_null() {
+            // SAFETY: `&mut self` guarantees no concurrent doorbell readers remain.
+            unsafe { drop(Box::from_raw(cur)) };
+        }
+        if let Ok(mut db) = self.doorbells.write() {
+            for addr in db.retired_snapshots.drain(..) {
+                // SAFETY: every address came from `Box::into_raw`.
+                unsafe { drop(Box::from_raw(addr as *mut DoorbellSnapshot)) };
+            }
+        }
     }
 }
 
@@ -2201,6 +2352,7 @@ fn io_sq_worker(
     wr_bytes: Arc<AtomicU64>,
 ) {
     let mut head = 0u16;
+    let mut scratch = IoScratch::new();
 
     while let Some(mut tail) = wake.wait_for_work(head) {
         let mut posted_any = false;
@@ -2215,22 +2367,30 @@ fn io_sq_worker(
             };
             head = (head + 1) % size;
 
-            let (dw0, status) =
-                execute_io_cmd(&cmd, page_size, backend.as_ref(), &mem, &rd_bytes, &wr_bytes);
+            let (dw0, status) = execute_io_cmd(
+                &cmd,
+                page_size,
+                backend.as_ref(),
+                &mem,
+                &rd_bytes,
+                &wr_bytes,
+                &mut scratch,
+            );
 
-            if !cq.post_cqe_io_no_irq(
+            let nearly_full = match cq.post_cqe_io_no_irq(
                 &mem,
                 CqePayload { sq_head: head, sq_id: sqid, cid: cmd.cid, dw0, status },
                 &irq,
                 &wake.stop,
             ) {
-                break;
-            }
+                PostCqeOutcome::Closed => break,
+                PostCqeOutcome::Posted { nearly_full } => nearly_full,
+            };
             posted_any = true;
             batch += 1;
 
             tail = wake.tail.load(Ordering::Acquire);
-            if batch >= 32 || cq.is_nearly_full() {
+            if batch >= 32 || nearly_full {
                 cq.notify_irq(&irq);
                 posted_any = false;
                 batch = 0;
@@ -2250,6 +2410,7 @@ fn execute_io_cmd(
     mem: &GuestMemory,
     rd_bytes: &AtomicU64,
     wr_bytes: &AtomicU64,
+    scratch: &mut IoScratch,
 ) -> (u32, u16) {
     match cmd.opcode {
         IO_FLUSH => {
@@ -2269,12 +2430,19 @@ fn execute_io_cmd(
                 Ok(v) => v,
                 Err(st) => return (0, st),
             };
-            let mut slices = match walk_prp(mem, page_size, cmd.prp1, cmd.prp2, byte_len) {
-                Ok(s) => s,
-                Err(st) => return (0, st),
-            };
+            if let Err(st) = walk_prp_into(
+                mem,
+                page_size,
+                cmd.prp1,
+                cmd.prp2,
+                byte_len,
+                &mut scratch.slices,
+                &mut scratch.raw_list,
+            ) {
+                return (0, st);
+            }
             // SAFETY: every `(ptr, len)` slice was bounds-checked against `GuestMemory`.
-            match unsafe { backend.readv(offset, &mut slices) } {
+            match unsafe { backend.readv(offset, &mut scratch.slices) } {
                 Ok(()) => {
                     rd_bytes.fetch_add(byte_len as u64, Ordering::Relaxed);
                     (0, NVME_SUCCESS)
@@ -2293,14 +2461,23 @@ fn execute_io_cmd(
                 Ok(v) => v,
                 Err(st) => return (0, st),
             };
-            let slices = match walk_prp(mem, page_size, cmd.prp1, cmd.prp2, byte_len) {
-                Ok(s) => s,
-                Err(st) => return (0, st),
-            };
-            let const_slices: Vec<(*const u8, usize)> =
-                slices.into_iter().map(|(p, l)| (p.cast_const(), l)).collect();
+            if let Err(st) = walk_prp_into(
+                mem,
+                page_size,
+                cmd.prp1,
+                cmd.prp2,
+                byte_len,
+                &mut scratch.slices,
+                &mut scratch.raw_list,
+            ) {
+                return (0, st);
+            }
+            scratch.const_slices.clear();
+            scratch
+                .const_slices
+                .extend(scratch.slices.iter().map(|&(p, l)| (p.cast_const(), l)));
             // SAFETY: every `(ptr, len)` slice was bounds-checked against `GuestMemory`.
-            match unsafe { backend.writev(offset, &const_slices) } {
+            match unsafe { backend.writev(offset, &scratch.const_slices) } {
                 Ok(()) => {
                     let fua = (cmd.dw12 & (1 << 30)) != 0;
                     if fua && backend.flush().is_err() {
@@ -3344,9 +3521,98 @@ mod tests {
         };
         let rd_cnt = AtomicU64::new(0);
         let wr_cnt = AtomicU64::new(0);
+        let mut scratch = IoScratch::new();
         assert_eq!(
-            execute_io_cmd(&write_cmd, 4096, nvme.backend.as_ref(), &mem, &rd_cnt, &wr_cnt).1,
+            execute_io_cmd(
+                &write_cmd,
+                4096,
+                nvme.backend.as_ref(),
+                &mem,
+                &rd_cnt,
+                &wr_cnt,
+                &mut scratch,
+            )
+            .1,
             NVME_WRITE_TO_RO | NVME_DNR
         );
+    }
+
+    #[test]
+    fn lock_free_io_cq_head_update_wakes_blocked_worker_without_lost_wakeups() {
+        // Use a tiny CQ (4 slots -> max 3 unconsumed CQEs) and a larger SQ (32 slots) under MSI-X
+        // so the I/O worker repeatedly hits CQ-full backpressure and relies on Dekker `SeqCst`
+        // handoff in `update_head_io` to wake up without deadlocking.
+        let mut h = NvmeTestHarness::new(4);
+        h.enable_msix(&[(0, MSI_INTID_BASE), (1, MSI_INTID_BASE + 1)]);
+        h.enable_controller(0); // 4 KiB pages
+
+        // Create I/O CQ 1 with 4 entries (qsize = 3) and I/O SQ 1 with 32 entries (qsize = 31).
+        let (_, st) = h.submit_admin(
+            ADM_CREATE_IO_CQ,
+            0,
+            IO_CQ1_GPA,
+            0,
+            (3 << 16) | 1,
+            (1 << 16) | 0b11,
+            0,
+            0,
+        );
+        assert_eq!(st, NVME_SUCCESS);
+        let (_, st) = h.submit_admin(
+            ADM_CREATE_IO_SQ,
+            0,
+            IO_SQ1_GPA,
+            0,
+            (31 << 16) | 1,
+            (1 << 16) | 1,
+            0,
+            0,
+        );
+        assert_eq!(st, NVME_SUCCESS);
+
+        let mut sq_tail = 0u16;
+        let mut cq_head = 0u16;
+        let mut cq_phase = 1u16;
+
+        // Submit 8 waves of 16 4-KiB writes (= 128 commands total, > 40x CQ capacity), verifying
+        // every wave forces repeated CQ-full blocking and wakes cleanly via lock-free doorbells.
+        for wave in 0..8u32 {
+            for i in 0..16u32 {
+                let lba = (wave * 16 + i) * 8;
+                let buf = WR_DATA_BASE + u64::from(i) * 4096;
+                let byte = ((wave * 16 + i) & 0xff) as u8;
+                h.mem.write_bytes(buf, &vec![byte; 4096]).unwrap();
+                let cid = (wave * 16 + i + 1) as u16;
+                h.write_sqe(IO_SQ1_GPA, sq_tail, IO_WRITE, cid, 1, buf, 0, lba, 0, 7, 0);
+                sq_tail = (sq_tail + 1) % 32;
+            }
+            // Ring SQ1 tail doorbell once for all 16 commands -> overflows 3-slot CQ immediately.
+            h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(sq_tail));
+
+            for i in 0..16u32 {
+                let expected_cid = (wave * 16 + i + 1) as u16;
+                let (cid, _, status) =
+                    h.reap_cqe(IO_CQ1_GPA, 1, &mut cq_head, &mut cq_phase, 4);
+                assert_eq!(cid, expected_cid);
+                assert_eq!(status, NVME_SUCCESS);
+            }
+        }
+
+        // Spot-check the first and last written blocks via IO_READ to confirm scratch reuse integrity.
+        for &idx in &[0u32, 63, 127] {
+            let lba = idx * 8;
+            let cid = 900 + idx as u16;
+            h.write_sqe(IO_SQ1_GPA, sq_tail, IO_READ, cid, 1, RD_DATA_BASE, 0, lba, 0, 7, 0);
+            sq_tail = (sq_tail + 1) % 32;
+            h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(sq_tail));
+            let (got_cid, _, status) = h.reap_cqe(IO_CQ1_GPA, 1, &mut cq_head, &mut cq_phase, 4);
+            assert_eq!(got_cid, cid);
+            assert_eq!(status, NVME_SUCCESS);
+            let mut got = [0u8; 4096];
+            h.mem.read_bytes(RD_DATA_BASE, &mut got).unwrap();
+            assert!(got.iter().all(|&b| b == (idx & 0xff) as u8));
+        }
+
+        h.nvme.shutdown();
     }
 }

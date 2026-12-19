@@ -3,6 +3,7 @@
 //! management, and active MMIO BAR routing table.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::layout::{
@@ -192,15 +193,20 @@ impl DeviceSlot {
     }
 }
 
+struct BarSnapshot {
+    entries: Box<[ActiveBarMapping]>,
+}
+
 struct PciBusInner {
     devices: BTreeMap<PciBdf, DeviceSlot>,
     active_bars: Vec<ActiveBarMapping>,
+    retired_snapshots: Vec<usize>,
     next_mmio32: u64,
     next_mmio64: u64,
 }
 
 impl PciBusInner {
-    fn rebuild_active_bars(&mut self) {
+    fn rebuild_active_bars(&mut self, bar_snap: &AtomicPtr<BarSnapshot>) {
         self.active_bars.clear();
         for slot in self.devices.values() {
             for bar in &slot.bars {
@@ -223,6 +229,17 @@ impl PciBusInner {
             }
         }
         self.active_bars.sort_by_key(|m| m.ipa);
+        self.publish_snapshot(bar_snap);
+    }
+
+    fn publish_snapshot(&mut self, bar_snap: &AtomicPtr<BarSnapshot>) {
+        let next = Box::into_raw(Box::new(BarSnapshot {
+            entries: self.active_bars.clone().into_boxed_slice(),
+        }));
+        let prev = bar_snap.swap(next, Ordering::AcqRel);
+        if !prev.is_null() {
+            self.retired_snapshots.push(prev as usize);
+        }
     }
 
     fn update_multifunc_flags(&mut self) {
@@ -241,6 +258,8 @@ impl PciBusInner {
 /// Root PCIe bus owning devices, ECAM dispatch, dynamic BAR assignment, and Stage-2 BAR callbacks.
 pub struct PciBus {
     inner: RwLock<PciBusInner>,
+    /// Immutable sorted BAR snapshot published on ECAM BAR mutations and read lock-free on MMIO.
+    bar_snap: AtomicPtr<BarSnapshot>,
 }
 
 impl Default for PciBus {
@@ -251,13 +270,16 @@ impl Default for PciBus {
 
 impl PciBus {
     pub fn new() -> Self {
+        let initial = Box::into_raw(Box::new(BarSnapshot { entries: Box::new([]) }));
         Self {
             inner: RwLock::new(PciBusInner {
                 devices: BTreeMap::new(),
                 active_bars: Vec::new(),
+                retired_snapshots: Vec::new(),
                 next_mmio32: PCIE_MMIO32_BASE,
                 next_mmio64: PCIE_MMIO64_BASE,
             }),
+            bar_snap: AtomicPtr::new(initial),
         }
     }
 
@@ -538,7 +560,7 @@ impl PciBus {
                     forward_dev = Some(Arc::clone(&slot.dev));
                 }
                 if mapping_changed {
-                    guard.rebuild_active_bars();
+                    guard.rebuild_active_bars(&self.bar_snap);
                 }
             } else {
                 // Forward non-BAR/non-command writes (capabilities, MSI/MSI-X control, etc.) to device.
@@ -569,49 +591,46 @@ impl PciBus {
         }
     }
 
-    /// Dispatch a BAR or Expansion ROM MMIO read at full guest physical address `ipa`.
+    /// Dispatch a BAR or Expansion ROM MMIO read at full guest physical address `ipa` (lock-free).
+    #[inline]
     pub fn mmio_read(&self, ipa: u64, size: usize) -> u64 {
-        let hit = {
-            let guard = self.inner.read().unwrap();
-            let idx = guard.active_bars.partition_point(|m| m.ipa <= ipa);
-            if idx == 0 {
-                None
-            } else {
-                let m = &guard.active_bars[idx - 1];
-                let offset = ipa - m.ipa;
-                if offset.checked_add(size as u64).is_some_and(|end| end <= m.size) {
-                    Some((Arc::clone(&m.dev), m.kind, offset))
-                } else {
-                    None
-                }
+        let snap_ptr = self.bar_snap.load(Ordering::Acquire);
+        // SAFETY: `snap_ptr` points to an immutable `BarSnapshot` that remains valid for the
+        // entire lifetime of `&self`; retired snapshots are only freed in `Drop for PciBus`.
+        let entries = unsafe { &(*snap_ptr).entries };
+        let idx = entries.partition_point(|m| m.ipa <= ipa);
+        if idx == 0 {
+            return 0;
+        }
+        let m = &entries[idx - 1];
+        let offset = ipa - m.ipa;
+        if offset.checked_add(size as u64).is_some_and(|end| end <= m.size) {
+            match m.kind {
+                ActiveRegionKind::Bar(bar) => m.dev.bar_read(bar, offset, size),
+                ActiveRegionKind::Rom => m.dev.rom_read(offset, size),
             }
-        };
-        match hit {
-            Some((dev, ActiveRegionKind::Bar(bar), offset)) => dev.bar_read(bar, offset, size),
-            Some((dev, ActiveRegionKind::Rom, offset)) => dev.rom_read(offset, size),
-            None => 0,
+        } else {
+            0
         }
     }
 
-    /// Dispatch a BAR MMIO write at full guest physical address `ipa` (ROM writes are ignored).
+    /// Dispatch a BAR MMIO write at full guest physical address `ipa` (lock-free; ROM writes ignored).
+    #[inline]
     pub fn mmio_write(&self, ipa: u64, size: usize, value: u64) {
-        let hit = {
-            let guard = self.inner.read().unwrap();
-            let idx = guard.active_bars.partition_point(|m| m.ipa <= ipa);
-            if idx == 0 {
-                None
-            } else {
-                let m = &guard.active_bars[idx - 1];
-                let offset = ipa - m.ipa;
-                if offset.checked_add(size as u64).is_some_and(|end| end <= m.size) {
-                    Some((Arc::clone(&m.dev), m.kind, offset))
-                } else {
-                    None
-                }
-            }
-        };
-        if let Some((dev, ActiveRegionKind::Bar(bar), offset)) = hit {
-            dev.bar_write(bar, offset, size, value);
+        let snap_ptr = self.bar_snap.load(Ordering::Acquire);
+        // SAFETY: `snap_ptr` points to an immutable `BarSnapshot` that remains valid for the
+        // entire lifetime of `&self`; retired snapshots are only freed in `Drop for PciBus`.
+        let entries = unsafe { &(*snap_ptr).entries };
+        let idx = entries.partition_point(|m| m.ipa <= ipa);
+        if idx == 0 {
+            return;
+        }
+        let m = &entries[idx - 1];
+        let offset = ipa - m.ipa;
+        if offset.checked_add(size as u64).is_some_and(|end| end <= m.size)
+            && let ActiveRegionKind::Bar(bar) = m.kind
+        {
+            m.dev.bar_write(bar, offset, size, value);
         }
     }
 
@@ -633,6 +652,7 @@ impl PciBus {
                 devs.push(Arc::clone(&slot.dev));
             }
             guard.active_bars.clear();
+            guard.publish_snapshot(&self.bar_snap);
         }
         for (dev, bar, old_ipa) in unmap_ops {
             dev.on_bar_unmapped(bar, old_ipa);
@@ -653,6 +673,22 @@ impl PciBus {
     pub fn mapped_rom_ipa(&self, bdf: PciBdf) -> Option<u64> {
         let guard = self.inner.read().unwrap();
         guard.devices.get(&bdf)?.rom_mapped_ipa
+    }
+}
+
+impl Drop for PciBus {
+    fn drop(&mut self) {
+        let cur = self.bar_snap.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !cur.is_null() {
+            // SAFETY: `&mut self` guarantees no concurrent MMIO readers remain.
+            unsafe { drop(Box::from_raw(cur)) };
+        }
+        if let Ok(mut guard) = self.inner.write() {
+            for addr in guard.retired_snapshots.drain(..) {
+                // SAFETY: every address in `retired_snapshots` came from `Box::into_raw`.
+                unsafe { drop(Box::from_raw(addr as *mut BarSnapshot)) };
+            }
+        }
     }
 }
 
@@ -907,5 +943,90 @@ mod tests {
         let bus = PciBus::new();
         assert!(bus.add_device(Arc::new(OptionRomTestDevice::new(PciBdf::new(0, 1, 0), 2048))).is_err());
         assert!(bus.add_device(Arc::new(OptionRomTestDevice::new(PciBdf::new(0, 2, 0), 6000))).is_err());
+    }
+
+    #[test]
+    fn lock_free_mmio_bar_dispatch_handles_concurrent_relocations_safely() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        struct AtomicBarTestDevice {
+            bdf: PciBdf,
+            bars: [BarDef; 1],
+            reg: AtomicU64,
+        }
+
+        impl PciDevice for AtomicBarTestDevice {
+            fn bdf(&self) -> PciBdf {
+                self.bdf
+            }
+            fn config_read(&self, _offset: u16, _size: usize) -> u64 {
+                0
+            }
+            fn config_write(&self, _offset: u16, _size: usize, _val: u64) {}
+            fn bar_defs(&self) -> &[BarDef] {
+                &self.bars
+            }
+            fn bar_read(&self, bar: u8, offset: u64, _size: usize) -> u64 {
+                if bar == 0 && offset == 0x10 { self.reg.load(Ordering::Acquire) } else { 0 }
+            }
+            fn bar_write(&self, bar: u8, offset: u64, _size: usize, val: u64) {
+                if bar == 0 && offset == 0x10 {
+                    self.reg.store(val, Ordering::Release);
+                }
+            }
+            fn reset(&self) {
+                self.reg.store(0, Ordering::Release);
+            }
+        }
+
+        let bus = Arc::new(PciBus::new());
+        let bdf = PciBdf::new(0, 3, 0);
+        let dev = Arc::new(AtomicBarTestDevice {
+            bdf,
+            bars: [BarDef { index: 0, size: 0x10000, kind: BarKind::Mem32 }],
+            reg: AtomicU64::new(0),
+        });
+        bus.add_device(dev).unwrap();
+
+        let ecam = bus.ecam_device();
+        let addr_a = PCIE_MMIO32_BASE + 0x0010_0000;
+        let addr_b = PCIE_MMIO32_BASE + 0x0020_0000;
+        ecam.write(PciEcamDevice::encode_offset(bdf, 0x10), 4, addr_a);
+        ecam.write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
+
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(std::sync::Barrier::new(5));
+        let mut readers = Vec::new();
+        for t in 0..4u64 {
+            let b = Arc::clone(&bus);
+            let d = Arc::clone(&done);
+            let s = Arc::clone(&start);
+            readers.push(std::thread::spawn(move || {
+                s.wait();
+                let mut ops = 0u64;
+                while !d.load(Ordering::Relaxed) || ops < 64 {
+                    let target = if (ops + t).is_multiple_of(2) { addr_a } else { addr_b };
+                    b.mmio_write(target + 0x10, 4, 0x55aa_0000 | (ops & 0xffff));
+                    let _ = b.mmio_read(target + 0x10, 4);
+                    ops += 1;
+                }
+                assert!(ops >= 64);
+            }));
+        }
+
+        // Start relocations only once all 4 reader threads are running concurrently.
+        start.wait();
+        for i in 0..64u32 {
+            let next = if i % 2 == 0 { addr_b } else { addr_a };
+            ecam.write(PciEcamDevice::encode_offset(bdf, 0x10), 4, next);
+            assert_eq!(bus.mapped_bar_ipa(bdf, 0), Some(next));
+            std::thread::yield_now();
+        }
+
+        done.store(true, Ordering::Relaxed);
+        for h in readers {
+            h.join().unwrap();
+        }
+        assert_eq!(bus.mmio_read(addr_a + 0x10, 4) & 0xffff_0000, 0x55aa_0000);
     }
 }

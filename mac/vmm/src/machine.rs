@@ -85,6 +85,7 @@ pub struct MachineConfig {
     pub disk_flush: BlockFlushMode,
     pub disk_nocache: bool,
     pub ram_swap_mb: u64,
+    pub no_net: bool,
     pub mac: [u8; 6],
     pub hostfwds: Vec<NetHostFwd>,
     pub mtu: u16,
@@ -139,6 +140,7 @@ impl Default for MachineConfig {
             disk_flush: BlockFlushMode::Barrier,
             disk_nocache: false,
             ram_swap_mb: 0,
+            no_net: false,
             mac: DEFAULT_GUEST_MAC,
             hostfwds: Vec::new(),
             mtu: DEFAULT_VIRTIO_NET_MTU,
@@ -249,6 +251,10 @@ impl MachineConfig {
                 "--ram-swap-mb" => {
                     let v = next_val("--ram-swap-mb", &mut iter)?;
                     cfg.ram_swap_mb = v.parse::<u64>().map_err(|_| format!("invalid --ram-swap-mb '{v}'"))?;
+                }
+                "--no-net" => {
+                    let v = next_val("--no-net", &mut iter)?;
+                    cfg.no_net = parse_bool_flag("--no-net", &v)?;
                 }
                 "--mac" => {
                     let v = next_val("--mac", &mut iter)?;
@@ -457,6 +463,9 @@ impl MachineConfig {
         if self.tpm_socket.is_some() && self.tpm_builtin {
             return Err("--tpm-socket and --tpm-builtin 1 are mutually exclusive".to_string());
         }
+        if self.no_net && self.kosm_net_active() {
+            return Err("--no-net 1 conflicts with --kosm-bus containing 'net'".to_string());
+        }
         let _ = PciSlotPlan::from_config(self)?;
         if self.disk_queues == 0 || self.disk_queues > 8 {
             return Err(format!("--disk-queues {} must be in 1..=8", self.disk_queues));
@@ -654,8 +663,11 @@ impl PciSlotPlan {
                 .or_else(|_| alloc_from(mask, 1, "no free PCI bus 0 slots"))
         };
 
-        let net_bdf =
-            if !cfg.kosm_net_active() { Some(alloc_preferred(&mut used_mask, 1)?) } else { None };
+        let net_bdf = if !cfg.no_net && !cfg.kosm_net_active() {
+            Some(alloc_preferred(&mut used_mask, 1)?)
+        } else {
+            None
+        };
         let primary_disk_bdf =
             if !cfg.disks.is_empty() { Some(alloc_preferred(&mut used_mask, 2)?) } else { None };
         let ram_swap_bdf =
@@ -720,6 +732,7 @@ Options:
   --disk-flush <mode>             Flush mode: barrier | full | none (default: barrier)
   --disk-nocache <0|1>            Use Darwin F_NOCACHE on disk files (default: 0)
   --ram-swap-mb <MiB>             Built-in ram-swap (pv-hswap) size in MiB (default: 0)
+  --no-net <0|1>                  Disable networking (omit 00:01.0 virtio-net-pci; default: 0)
   --mac <xx:xx:xx:xx:xx:xx>       Guest MAC address
   --hostfwd <tcp|udp:host:guest>  Forward 127.0.0.1:host -> 10.0.2.15:guest (repeatable)
   --mtu <bytes>                   NIC MTU (default: 32768 with Kosm-Net, else 1500)
@@ -825,6 +838,7 @@ mod runtime {
         acpi_ged: Option<Arc<AcpiGed>>,
         pflash1: Arc<PFlashNvram>,
         nvme_primary: Option<Arc<NvmePci>>,
+        nvme_extras: Vec<Arc<NvmePci>>,
         blk_devices: Vec<Arc<VirtioBlkDevice>>,
         pvg_fwd: Option<Arc<PvgFwdPci>>,
         kosm_bus: Option<Arc<KosmBusPci>>,
@@ -841,6 +855,9 @@ mod runtime {
             self.vcpus.stop()?;
             // 2. Flush all block devices (NVMe + virtio-blk) and persistent UEFI NVRAM.
             if let Some(ref nvme) = self.nvme_primary {
+                let _ = nvme.sync();
+            }
+            for nvme in &self.nvme_extras {
                 let _ = nvme.sync();
             }
             for blk in &self.blk_devices {
@@ -920,6 +937,10 @@ mod runtime {
         fn accel_stats(&self) -> AccelStats {
             self.vcpus.accel_stats()
         }
+
+        fn tso_enabled(&self) -> bool {
+            self.vcpus.tso_enabled()
+        }
     }
 
     /// Assembled and runnable native ARM64 virtual machine.
@@ -950,14 +971,23 @@ mod runtime {
             let stage2: Arc<dyn Stage2Mapper> = Arc::new(HvfStage2Mapper::new(Arc::clone(&vm)));
 
             // 3. Allocate and map guest physical RAM.
+            // Prefer anonymous POSIX SHM (`shm_open` + `shm_unlink`) over a disk-backed file in
+            // `run_dir`: macOS backs POSIX SHM with anonymous VM objects instead of APFS file
+            // vnodes, avoiding UBC dirty-page SSD writeback and enabling `MADV_FREE_REUSABLE`
+            // balloon reclaim while preserving `SCM_RIGHTS` FD sharing with `pvg-host`.
             let ram_size = usize::try_from(cfg.memory_mb * 1024 * 1024)
                 .map_err(|_| "RAM size overflows usize".to_string())?;
-            let mem = if !cfg.run_dir.as_os_str().is_empty() {
-                GuestMemory::new_in_dir(&cfg.run_dir, RAM_BASE, ram_size)
-            } else {
-                GuestMemory::new(ram_size)
-            }
-            .map_err(|e| format!("GuestMemory allocation ({} MiB): {e}", cfg.memory_mb))?;
+            let mem = match GuestMemory::new(ram_size) {
+                Ok(m) => m,
+                Err(shm_err) if !cfg.run_dir.as_os_str().is_empty() => {
+                    eprintln!(
+                        "guesthouse-vmm: POSIX SHM guest RAM allocation failed ({shm_err}); falling back to run_dir file"
+                    );
+                    GuestMemory::new_in_dir(&cfg.run_dir, RAM_BASE, ram_size)
+                        .map_err(|e| format!("GuestMemory allocation ({} MiB): {e}", cfg.memory_mb))?
+                }
+                Err(e) => return Err(format!("GuestMemory allocation ({} MiB): {e}", cfg.memory_mb)),
+            };
             let mem = Arc::new(mem);
             mem.map_into_vm(&vm).map_err(|e| format!("GuestMemory::map_into_vm: {e}"))?;
 
@@ -1071,9 +1101,10 @@ mod runtime {
                 )))?;
             }
 
-            // Primary boot disk at 00:02.0 (NVMe 1.4 or virtio-blk-pci) + secondary virtio-blk disks
-            // on unused slots (always skipping `cfg.pvg_slot`).
+            // Primary boot disk at 00:02.0 (NVMe 1.4 or virtio-blk-pci) + secondary disks
+            // on unused slots (always skipping `cfg.pvg_slot`), matching `cfg.disk_controller`.
             let mut nvme_primary: Option<Arc<NvmePci>> = None;
+            let mut nvme_extras: Vec<Arc<NvmePci>> = Vec::new();
             let mut blk_devices: Vec<Arc<VirtioBlkDevice>> = Vec::new();
             for (idx, disk_path) in cfg.disks.iter().enumerate() {
                 if idx == 0 {
@@ -1120,17 +1151,37 @@ mod runtime {
                     let bdf = slot_plan.extra_disk_bdfs[idx - 1];
                     let serial = format!("extra{idx}");
                     let backend = Arc::new(
-                        FileBlockBackend::open(disk_path, serial, cfg.disk_flush, cfg.disk_nocache, false)
+                        FileBlockBackend::open(disk_path, serial.clone(), cfg.disk_flush, cfg.disk_nocache, false)
                             .map_err(|e| format!("open --disk {}: {e}", disk_path.display()))?,
                     );
-                    let blk = Arc::new(VirtioBlkDevice::new(backend, cfg.disk_queues));
-                    pci_bus.add_device(Arc::new(VirtioPciDevice::new(
-                        bdf,
-                        blk.clone(),
-                        Arc::clone(&mem),
-                        Arc::clone(&gic),
-                    )))?;
-                    blk_devices.push(blk);
+                    match cfg.disk_controller {
+                        DiskController::Nvme => {
+                            let intx_intid = INTID_PCIE_INTA + (u32::from(bdf.dev) % 4);
+                            let nvme = Arc::new(NvmePci::new(
+                                NvmePciConfig {
+                                    bdf,
+                                    serial,
+                                    max_io_queues: cfg.disk_queues,
+                                    intx_intid,
+                                },
+                                backend,
+                                Arc::clone(&mem),
+                                Arc::clone(&gic),
+                            ));
+                            pci_bus.add_device(nvme.clone())?;
+                            nvme_extras.push(nvme);
+                        }
+                        DiskController::Virtio => {
+                            let blk = Arc::new(VirtioBlkDevice::new(backend, cfg.disk_queues));
+                            pci_bus.add_device(Arc::new(VirtioPciDevice::new(
+                                bdf,
+                                blk.clone(),
+                                Arc::clone(&mem),
+                                Arc::clone(&gic),
+                            )))?;
+                            blk_devices.push(blk);
+                        }
+                    }
                 }
             }
 
@@ -1332,6 +1383,7 @@ mod runtime {
                 acpi_ged: acpi_ged.clone(),
                 pflash1: Arc::clone(&pflash1),
                 nvme_primary: nvme_primary.clone(),
+                nvme_extras: nvme_extras.clone(),
                 blk_devices: blk_devices.clone(),
                 pvg_fwd: pvg_fwd.clone(),
                 kosm_bus: kosm_bus.clone(),
@@ -1361,6 +1413,9 @@ mod runtime {
             if let Some(ref nvme) = nvme_primary {
                 nvme.shutdown();
             }
+            for nvme in &nvme_extras {
+                nvme.shutdown();
+            }
             for blk in &blk_devices {
                 let _ = blk.flush_sync();
             }
@@ -1375,6 +1430,7 @@ mod runtime {
             let pvg_exit_hold = pvg_fwd.as_ref().and_then(|p| p.defer_socket_close_for_exit());
 
             // Drop PCIe & platform devices (unmapping BAR 2/4 and joining helper threads) before unmapping RAM.
+            drop(nvme_extras);
             drop(nvme_primary);
             drop(pvg_fwd);
             drop(kosm_bus);
@@ -2458,5 +2514,55 @@ mod tests {
         nvme.sync().unwrap();
         nvme.shutdown();
         tpm_crb.shutdown();
+    }
+
+    #[test]
+    fn no_net_flag_omits_virtio_net_slot_and_rejects_kosm_net_conflict() {
+        let base = [
+            "--guest",
+            "windows",
+            "--run-dir",
+            "/tmp/run",
+            "--code",
+            "/fw/code.fd",
+            "--vars",
+            "/fw/vars.fd",
+            "--kosm-bus",
+            "input+stream",
+        ];
+
+        // Default (no --no-net): attaches virtio-net-pci at 00:01.0.
+        let CliParseOutcome::Run(cfg_default) = MachineConfig::parse_args(base).unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(!cfg_default.no_net);
+        let plan_default = PciSlotPlan::from_config(&cfg_default).unwrap();
+        assert_eq!(plan_default.net_bdf, Some(PciBdf::new(0, 1, 0)));
+
+        // --no-net 1: omits 00:01.0 virtio-net-pci completely.
+        let mut offline_args = base.to_vec();
+        offline_args.extend(["--no-net", "1"]);
+        let CliParseOutcome::Run(cfg_offline) = MachineConfig::parse_args(offline_args).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(cfg_offline.no_net);
+        let plan_offline = PciSlotPlan::from_config(&cfg_offline).unwrap();
+        assert_eq!(plan_offline.net_bdf, None);
+
+        // --no-net 1 combined with --kosm-bus containing 'net' is rejected cleanly.
+        let conflict = MachineConfig::parse_args([
+            "--run-dir",
+            "/tmp/run",
+            "--code",
+            "/fw/code.fd",
+            "--vars",
+            "/fw/vars.fd",
+            "--kosm-bus",
+            "input+net",
+            "--no-net",
+            "1",
+        ]);
+        assert!(conflict.is_err());
     }
 }
