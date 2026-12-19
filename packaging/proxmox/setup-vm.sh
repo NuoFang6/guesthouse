@@ -10,7 +10,8 @@
 # changes. Each name is its own file, so a VM a clone set up keeps the copy it has.
 #
 # Usage: packaging/proxmox/setup-vm.sh [--user USER] [--slot N] [--ram SIZE] [--storage STORAGE]
-#                                      [--render-address ADDRESS] [--agent-address ADDRESS] [--dry-run] VMID MACHINE
+#                                      [--render-address ADDRESS] [--agent-address ADDRESS]
+#                                      [--memfd | --shm] [--dry-run] VMID MACHINE
 #
 # It runs as root on the Proxmox host, with the VM stopped. USER is the one that installed Guesthouse and made
 # MACHINE, the user sudo was run by if it isn't given. N is the daemon's slot, 0 to 3, and the lowest of 1 to 3
@@ -21,9 +22,9 @@
 # what it would do.
 #
 # It can run again, after an update of Guesthouse or with other options. It only changes the GPU's words in
-# args:, and leaves the rest of the line as it was. Any extra_daemon_env= and custom daemon= already in
-# /etc/guesthouse/proxmox/VMID.conf are preserved, and a word on daemon_env= that guesthouse-vm command no longer
-# prints moves to extra_daemon_env=.
+# args:, and leaves the rest of the line as it was. Any extra_daemon_env=, custom daemon= and memory_mode=memfd
+# already in /etc/guesthouse/proxmox/VMID.conf are preserved, memory_mode unless --shm is passed, and a word on
+# daemon_env= that guesthouse-vm command no longer prints moves to extra_daemon_env=.
 set -eu
 
 CONF_DIR=/etc/guesthouse/proxmox
@@ -132,7 +133,7 @@ root_owned() {
 }
 
 main() {
-    user=${SUDO_USER:-} slot='' ram='' storage=local render_address=0x6 agent_address=0x8 dry_run=''
+    user=${SUDO_USER:-} slot='' ram='' storage=local render_address=0x6 agent_address=0x8 memory_mode='' dry_run=''
     while [ $# -gt 0 ]; do
         case $1 in
             --user) [ $# -gt 1 ] || die "$1 needs a value."; user=$2; shift 2 ;;
@@ -141,6 +142,8 @@ main() {
             --storage) [ $# -gt 1 ] || die "$1 needs a value."; storage=$2; shift 2 ;;
             --render-address) [ $# -gt 1 ] || die "$1 needs a value."; render_address=$2; shift 2 ;;
             --agent-address) [ $# -gt 1 ] || die "$1 needs a value."; agent_address=$2; shift 2 ;;
+            --memfd) memory_mode=memfd; shift ;;
+            --shm) memory_mode=shm; shift ;;
             --dry-run) dry_run=1; shift ;;
             -*) die "there's no option $1." ;;
             *) break ;;
@@ -177,6 +180,14 @@ main() {
     [ "$status" = "status: stopped" ] || [ -n "$dry_run" ] || die "VM $vmid has to be stopped first."
     check_vm
     read_existing_conf
+    if [ -z "$memory_mode" ]; then
+        memory_mode=${existing_memory_mode:-shm}
+    fi
+    if [ "$memory_mode" = memfd ]; then
+        [ -x "$HERE/guesthouse-pve-memfd.py" ] || die "guesthouse-pve-memfd.py isn't beside this script."
+        root_owned "$HERE/guesthouse-pve-memfd.py" ||
+            die "$HERE/guesthouse-pve-memfd.py can be changed by someone other than root."
+    fi
 
     if [ -z "$slot" ]; then
         slot=$(free_slot)
@@ -209,14 +220,22 @@ main() {
     pvesm status --content snippets 2>/dev/null | awk 'NR > 1 { print $1 }' | grep -qx "$storage" ||
         die "storage $storage doesn't hold snippets. pvesm set $storage --content with snippets added turns it on."
 
+    hook_dir=$(dirname -- "$hook")
+    memfd_note=''
+    if [ "$memory_mode" = memfd ] && [ "$HERE" != "$PACKAGE_SHARE" ]; then
+        memfd_note=" and guesthouse-pve-memfd.py at $hook_dir/guesthouse-pve-memfd.py"
+    fi
     if [ -n "$dry_run" ]; then
-        printf '\n%s\n\n%s\n\n%s\n\n%s\n' "it would put ${hook_from##*/} at $hook, and write $CONF_DIR/$vmid.conf:" \
+        printf '\n%s\n\n%s\n\n%s\n\n%s\n' "it would put ${hook_from##*/} at $hook$memfd_note, and write $CONF_DIR/$vmid.conf:" \
             "$conf_text" "and run:" \
             "qm set $vmid --memory $memory --balloon 0 --hookscript $storage:snippets/$hook_name --args '$args'"
         return 0
     fi
-    mkdir -p "$(dirname -- "$hook")" "$CONF_DIR"
+    mkdir -p "$hook_dir" "$CONF_DIR"
     install -m 0755 "$hook_from" "$hook"
+    if [ "$memory_mode" = memfd ] && [ "$HERE" != "$PACKAGE_SHARE" ]; then
+        install -m 0755 "$HERE/guesthouse-pve-memfd.py" "$hook_dir/guesthouse-pve-memfd.py"
+    fi
     printf '%s\n' "$conf_text" >"$CONF_DIR/$vmid.conf.new"
     # The config first, so a qm set that fails leaves the file and args: as they were, and agreeing.
     qm set "$vmid" --memory "$memory" --balloon 0 --hookscript "$storage:snippets/$hook_name" --args "$args" >/dev/null || {
@@ -288,10 +307,17 @@ make_words() {
     done)
     printf '%s\n' "$gpu_words" | grep -q '^-device gpupv-render,' ||
         die "guesthouse-vm command $machine printed no GPU words. Its notes, from setup-vm.sh --dry-run's run of it, may say why."
+    if [ "${memory_mode:-shm}" = memfd ]; then
+        ram_path=/run/guesthouse-pve/$vmid/ram
+        window_path=/run/guesthouse-pve/$vmid/window
+    else
+        ram_path=/dev/shm/gpupv-ram.$vmid
+        window_path=/dev/shm/gpupv-window.$vmid
+    fi
     gpu_words=$(printf '%s\n' "$gpu_words" | while IFS= read -r word; do
         word=$(swap_first "$word" "path=$printed_run/" "path=$run/")
-        word=$(swap_first "$word" "mem-path=$printed_ram_file," "mem-path=/dev/shm/gpupv-ram.$vmid,")
-        word=$(swap_first "$word" "mem-path=$printed_window_file," "mem-path=/dev/shm/gpupv-window.$vmid,")
+        word=$(swap_first "$word" "mem-path=$printed_ram_file," "mem-path=$ram_path,")
+        word=$(swap_first "$word" "mem-path=$printed_window_file," "mem-path=$window_path,")
         case $word in
             "-object memory-backend-file,id=ram0,size="*)
                 rest=${word#-object memory-backend-file,id=ram0,size=}
@@ -337,16 +363,23 @@ EOF
 check_gpu_words() {
     hex='0x[0-9a-f]+'
     id='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+    if [ "${memory_mode:-shm}" = memfd ]; then
+        win_re="/run/guesthouse-pve/$vmid/window"
+        ram_re="/run/guesthouse-pve/$vmid/ram"
+    else
+        win_re="/dev/shm/gpupv-window\\.$vmid"
+        ram_re="/dev/shm/gpupv-ram\\.$vmid"
+    fi
     while IFS= read -r word; do
         printf '%s\n' "$word" | grep -Eqx \
             -e "-device vmbus-bridge,mmio-base=$hex,mmio-size=$hex" \
             -e "-device hv-timesync" \
             -e "-chardev socket,id=gpg,path=$run/global\\.sock,reconnect-ms=[0-9]+" \
             -e "-chardev socket,id=gpv,path=$run/vgpu\\.sock,reconnect-ms=[0-9]+" \
-            -e "-object memory-backend-file,id=gpio,size=64G,mem-path=/dev/shm/gpupv-window\\.$vmid,share=on" \
+            -e "-object memory-backend-file,id=gpio,size=64G,mem-path=$win_re,share=on" \
             -e "-device gpupv-global,chardev=gpg,instanceid=$id,iomem=gpio,iomem-base=$hex,owner=$uid" \
             -e "-device gpupv-vgpu,chardev=gpv,instanceid=$id,owner=$uid" \
-            -e "-object memory-backend-file,id=ram0,size=${ram%G}G,mem-path=/dev/shm/gpupv-ram\\.$vmid,share=on(,align=2M)?" \
+            -e "-object memory-backend-file,id=ram0,size=${ram%G}G,mem-path=$ram_re,share=on(,align=2M)?" \
             -e "-machine memory-backend=ram0" \
             -e "-device gpupv-render,channel=$id,hostcaps=[0-9]+(,version=[0-9]+)?(,vendor-id=$hex,device-id=$hex)?(,bus=pcie\\.0,addr=$hex)?" ||
             die "guesthouse-vm command printed $word, which this doesn't know. Guesthouse may be newer than this script."
@@ -357,11 +390,13 @@ EOF
         die "guesthouse-vm command printed other GPU words than the ten this knows. Guesthouse may be newer than this script."
 }
 
-# Preserves user-defined extra_daemon_env= and custom daemon= from an existing VMID.conf across re-runs.
+# Keeps what the user set in an existing VMID.conf across re-runs: extra_daemon_env=, a custom daemon=, and
+# memory_mode=. daemon_env= is read for carry_daemon_env.
 read_existing_conf() {
     existing_daemon=''
     extra_daemon_env=''
     old_daemon_env=''
+    existing_memory_mode=''
     [ -f "$CONF_DIR/$vmid.conf" ] || return 0
     [ -r "$CONF_DIR/$vmid.conf" ] || die "cannot read $CONF_DIR/$vmid.conf."
     while IFS= read -r line || [ -n "$line" ]; do
@@ -369,8 +404,13 @@ read_existing_conf() {
             daemon=*) existing_daemon=${line#daemon=} ;;
             daemon_env=*) old_daemon_env=${line#daemon_env=} ;;
             extra_daemon_env=*) extra_daemon_env=${line#extra_daemon_env=} ;;
+            memory_mode=*) existing_memory_mode=${line#memory_mode=} ;;
         esac
     done <"$CONF_DIR/$vmid.conf"
+    case $existing_memory_mode in
+        '' | shm | memfd) ;;
+        *) die "$CONF_DIR/$vmid.conf has memory_mode=$existing_memory_mode, expected shm or memfd." ;;
+    esac
     if [ -n "$existing_daemon" ]; then
         case $existing_daemon in
             /*) ;;
@@ -444,6 +484,8 @@ daemon_env=$daemon_env"
 daemon=$existing_daemon"
     [ -z "${extra_daemon_env:-}" ] || conf_text="$conf_text
 extra_daemon_env=$extra_daemon_env"
+    [ "${memory_mode:-shm}" != memfd ] || conf_text="$conf_text
+memory_mode=memfd"
 }
 
 # The GPU's words first, in the printed order, then the agent's controller, and then whatever else args: had.

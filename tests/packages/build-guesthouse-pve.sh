@@ -58,6 +58,7 @@ wanted=$(cat <<'EOF'
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-update.py
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-linux.py
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-create.py
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-check.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-menu.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-vm-refresh.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-windows-server.py
@@ -68,6 +69,7 @@ wanted=$(cat <<'EOF'
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-qemu.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-setup.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-vm.sh
+-rwxr-xr-x ./usr/share/guesthouse-pve/guesthouse-pve-memfd.py
 -rwxr-xr-x ./usr/share/guesthouse-pve/guesthouse-pve-apt-hook.sh
 -rwxr-xr-x ./usr/share/guesthouse-pve/guesthouse-pve.sh
 -rwxr-xr-x ./usr/share/guesthouse-pve/hookscript-snippet.sh
@@ -134,6 +136,11 @@ mv "$scripts/guesthouse-pve-native.sh" "$WORK/native"
 inside "$WORK/no-native" "$WORK/incomplete-native" && fail "it packaged a missing native context check."
 grep -q 'the source has no packaging/proxmox/guesthouse-pve-native.sh' "$WORK/said" || fail "wrong failure: $(cat "$WORK/said")"
 mv "$WORK/native" "$scripts/guesthouse-pve-native.sh"
+
+mv "$scripts/guesthouse-pve-memfd.py" "$WORK/memfd"
+inside "$WORK/no-memfd" "$WORK/incomplete-memfd" && fail "it packaged a missing memfd helper."
+grep -q 'the source has no packaging/proxmox/guesthouse-pve-memfd.py' "$WORK/said" || fail "wrong failure: $(cat "$WORK/said")"
+mv "$WORK/memfd" "$scripts/guesthouse-pve-memfd.py"
 
 # A script that has to be there and isn't stops it.
 mv "$SRC/packaging/proxmox/hookscript.sh" "$WORK/hookscript.sh"

@@ -246,6 +246,143 @@ test_the_package_puts_its_snippet_in_and_a_clone_its_hookscript() {
         { expect "from a clone it's $(sed -n 2p "$T/out")"; return 1; }
 }
 
+test_memfd_mode_uses_run_paths_and_is_preserved_across_reruns() {
+    mkdir -p "$T/conf-memfd"
+    printf 'user=alice\nslot=1\nram=8G\nmemory_mode=memfd\n' >"$T/conf-memfd/101.conf"
+    local sample
+    sample=$(printed_script /run/user/1000/guesthouse/run /dev/shm/gpupv-ram /dev/shm/gpupv-window)
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        CONF_DIR=$2 vmid=101 user=alice uid=1000 slot=1 ram=8G machine=win11 render_address=0x6 agent_address=0x8
+        printed=$3
+        read_existing_conf
+        memory_mode=${existing_memory_mode:-shm}
+        make_words
+        write_conf
+        printf "%s\n---CONF---\n%s\n" "$gpu_words" "$conf_text"
+    ' sh "$T/functions.sh" "$T/conf-memfd" "$sample" >"$T/out" 2>&1 || status=$?
+    [ "$status" -eq 0 ] || { expect "exit $status, not 0: $(cat "$T/out")"; return 1; }
+    grep -q 'mem-path=/run/guesthouse-pve/101/ram,share=on' "$T/out" || { expect "missing memfd ram path"; return 1; }
+    grep -q 'mem-path=/run/guesthouse-pve/101/window,share=on' "$T/out" || { expect "missing memfd window path"; return 1; }
+    grep -qx 'memory_mode=memfd' "$T/out" || { expect "memory_mode=memfd wasn't preserved"; return 1; }
+
+    # Explicit --shm switches back to /dev/shm paths and drops memory_mode=memfd.
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        CONF_DIR=$2 vmid=101 user=alice uid=1000 slot=1 ram=8G machine=win11 render_address=0x6 agent_address=0x8
+        printed=$3
+        read_existing_conf
+        memory_mode=shm
+        make_words
+        write_conf
+        printf "%s\n---CONF---\n%s\n" "$gpu_words" "$conf_text"
+    ' sh "$T/functions.sh" "$T/conf-memfd" "$sample" >"$T/out" 2>&1 || status=$?
+    [ "$status" -eq 0 ] || { expect "exit $status, not 0: $(cat "$T/out")"; return 1; }
+    grep -q 'mem-path=/dev/shm/gpupv-ram.101,share=on' "$T/out" || { expect "missing shm ram path"; return 1; }
+    grep -q 'mem-path=/dev/shm/gpupv-window.101,share=on' "$T/out" || { expect "missing shm window path"; return 1; }
+    ! grep -q '^memory_mode=' "$T/out" || { expect "memory_mode=memfd was not cleared on shm"; return 1; }
+}
+
+test_invalid_existing_memory_mode_is_refused() {
+    mkdir -p "$T/conf-bad-mem"
+    printf 'user=alice\nslot=1\nram=8G\nmemory_mode=bogus\n' >"$T/conf-bad-mem/101.conf"
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        CONF_DIR=$2 vmid=101
+        read_existing_conf
+    ' sh "$T/functions.sh" "$T/conf-bad-mem" >"$T/out" 2>&1 || status=$?
+    [ "$status" -ne 0 ] || { expect "it accepted bogus memory_mode"; return 1; }
+    grep -q 'memory_mode=' "$T/out" || { expect "it didn't name memory_mode="; return 1; }
+}
+
+test_reserved_pve_vars_in_daemon_env_are_refused() {
+    local bad bad_printed
+    for bad in 'GUESTHOUSE_PVE_ROOT=/tmp/evil' 'GUESTHOUSE_PVE_MEMFD_RAM_BYTES=4096'; do
+        bad_printed=$(printed_script /run/user/1000/guesthouse/run /dev/shm/gpupv-ram /dev/shm/gpupv-window |
+            sed "s|GUESTHOUSE_AMD_CARD=0000:c4:00.0|$bad|")
+        make_words_of "$bad_printed"
+        [ "$status" -ne 0 ] || { expect "make_words accepted $bad"; return 1; }
+        grep -q "reserved variable ${bad%%=*}" "$T/out" || { expect "wrong error for $bad"; return 1; }
+    done
+}
+
+test_clone_memfd_installs_memfd_helper_beside_hookscript() {
+    local work=$T/clone-memfd
+    mkdir -p "$work/clone" "$work/bin" "$work/home/alice/.local/lib/guesthouse/current" "$work/conf" "$work/snippets"
+    printf '#!/bin/sh\necho hook\n' >"$work/clone/hookscript.sh"
+    printf '#!/bin/sh\necho setup\n' >"$work/clone/setup-vm.sh"
+    printf '#!/usr/bin/python3 -IB\nprint("memfd-helper")\n' >"$work/clone/guesthouse-pve-memfd.py"
+    chmod 0755 "$work/clone/hookscript.sh" "$work/clone/setup-vm.sh" "$work/clone/guesthouse-pve-memfd.py"
+    printed_script /run/user/1000/guesthouse/run /dev/shm/gpupv-ram /dev/shm/gpupv-window >"$work/printed"
+    cat >"$work/home/alice/.local/lib/guesthouse/current/guesthouse-vm" <<EOF
+#!/bin/sh
+cat "$work/printed"
+EOF
+    chmod 0755 "$work/home/alice/.local/lib/guesthouse/current/guesthouse-vm"
+    cat >"$work/bin/id" <<'EOF'
+#!/bin/sh
+if [ "$1" = -u ] && [ $# -eq 1 ]; then echo 0; exit 0; fi
+if [ "$1" = -u ] && [ "$2" = alice ]; then echo 1000; exit 0; fi
+exit 1
+EOF
+    cat >"$work/bin/getent" <<EOF
+#!/bin/sh
+[ "\$1" = passwd ] && [ "\$2" = alice ] && echo "alice:x:1000:1000::$work/home/alice:/bin/bash"
+EOF
+    cat >"$work/bin/qm" <<'EOF'
+#!/bin/sh
+case $1 in
+    config) printf 'bios: ovmf\nmachine: pc-q35-11.1\nostype: win11\ncpu: host\n' ;;
+    status) echo 'status: stopped' ;;
+    set) exit 0 ;;
+    *) exit 1 ;;
+esac
+EOF
+    cat >"$work/bin/pvesm" <<EOF
+#!/bin/sh
+case \$1 in
+    path) echo "$work/snippets/\${2#*:snippets/}" ;;
+    status) printf 'Name Type Status\nlocal dir active\n' ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod 0755 "$work/bin/id" "$work/bin/getent" "$work/bin/qm" "$work/bin/pvesm"
+
+    status=0
+    PATH="$work/bin:$PATH" "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        HERE=$2 CONF_DIR=$3
+        root_owned() { return 0; }
+        as_user() { shift; "$@"; }
+        main --user alice --memfd --dry-run 101 win11
+    ' sh "$T/functions.sh" "$work/clone" "$work/conf" >"$T/out" 2>&1 || status=$?
+    [ "$status" -eq 0 ] || { expect "dry-run exit $status"; return 1; }
+    grep -qF "guesthouse-pve-memfd.py at $work/snippets/guesthouse-pve-memfd.py" "$T/out" ||
+        { expect "dry-run did not mention installing guesthouse-pve-memfd.py"; return 1; }
+    [ ! -e "$work/snippets/guesthouse-pve-memfd.py" ] || { expect "dry-run installed memfd helper"; return 1; }
+
+    status=0
+    PATH="$work/bin:$PATH" "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        HERE=$2 CONF_DIR=$3
+        root_owned() { return 0; }
+        as_user() { shift; "$@"; }
+        main --user alice --memfd 101 win11
+    ' sh "$T/functions.sh" "$work/clone" "$work/conf" >"$T/out" 2>&1 || status=$?
+    [ "$status" -eq 0 ] || { expect "apply exit $status"; return 1; }
+    [ -x "$work/snippets/guesthouse.sh" ] || { expect "guesthouse.sh was not installed"; return 1; }
+    [ -x "$work/snippets/guesthouse-pve-memfd.py" ] ||
+        { expect "guesthouse-pve-memfd.py was not installed beside guesthouse.sh"; return 1; }
+    [ "$(stat -c %a "$work/snippets/guesthouse-pve-memfd.py")" = 755 ] ||
+        { expect "guesthouse-pve-memfd.py mode was not 755"; return 1; }
+    cmp -s "$work/clone/guesthouse-pve-memfd.py" "$work/snippets/guesthouse-pve-memfd.py" ||
+        { expect "installed guesthouse-pve-memfd.py content differs"; return 1; }
+    grep -qx 'memory_mode=memfd' "$work/conf/101.conf" || { expect "memory_mode=memfd missing from conf"; return 1; }
+}
+
 test_write_conf_includes_machine_and_omits_empty_optional_fields() {
     mkdir -p "$T/conf-fresh"
     status=0

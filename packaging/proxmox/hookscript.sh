@@ -13,6 +13,7 @@
 #   daemon=PATH      the daemon, if it isn't the one in the user's install, or with none there Guesthouse's package's.
 #   daemon_env=...   more of the daemon's environment, as NAME=VALUE words, such as GUESTHOUSE_AMD_CARD.
 #   extra_daemon_env=... user-defined GUESTHOUSE_NAME=VALUE words kept across setup-vm.sh runs, set after daemon_env.
+#   memory_mode=shm|memfd optional; memfd uses sealed memfds via guesthouse-pve-memfd.py for /dev/udmabuf.
 #
 # A VM without the file doesn't start, as QEMU would wait for sockets nothing makes.
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -35,13 +36,26 @@ die() {
     exit 1
 }
 
+# Each word of the line named $1, of words $2, is a plain GUESTHOUSE_NAME=VALUE, and none is one this sets for
+# the VM itself. Called with globbing off.
+env_words() {
+    for word in $2; do
+        printf '%s\n' "$word" | grep -Eqx 'GUESTHOUSE_[A-Z0-9_]+=[A-Za-z0-9_@%+=:,./-]*' ||
+            die "$1 has $word, and only GUESTHOUSE_NAME=VALUE words, with no quotes or spaces, go there."
+        case $word in
+            GUESTHOUSE_SLOT=* | GUESTHOUSE_RAM=* | GUESTHOUSE_RAM_FILE=* | GUESTHOUSE_WINDOW_FILE=* | GUESTHOUSE_PVE_*)
+                die "$1 cannot set reserved variable ${word%%=*}." ;;
+        esac
+    done
+}
+
 load() {
     case $vmid in
         '' | *[!0-9]*) die "Proxmox gave no VM ID." ;;
     esac
     [ -r "$conf" ] || die "$conf isn't there, so the VM isn't set up for the GPU. setup-vm.sh writes it."
     # Read, not sourced, as some of it came from what the user's own program printed.
-    user='' slot='' ram='' daemon='' daemon_env='' extra_daemon_env=''
+    user='' slot='' ram='' daemon='' daemon_env='' extra_daemon_env='' memory_mode=shm
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in
             user=*) user=${line#user=} ;;
@@ -50,8 +64,13 @@ load() {
             daemon=*) daemon=${line#daemon=} ;;
             daemon_env=*) daemon_env=${line#daemon_env=} ;;
             extra_daemon_env=*) extra_daemon_env=${line#extra_daemon_env=} ;;
+            memory_mode=*) memory_mode=${line#memory_mode=} ;;
         esac
     done <"$conf"
+    case $memory_mode in
+        shm | memfd) ;;
+        *) die "memory_mode is shm or memfd, not $memory_mode." ;;
+    esac
     if [ -z "$user" ] || [ -z "$slot" ] || [ -z "$ram" ]; then
         die "$conf needs user, slot and ram."
     fi
@@ -59,22 +78,8 @@ load() {
         -* | *[!A-Za-z0-9_.-]*) die "$user isn't a user's name." ;;
     esac
     set -f
-    for word in $daemon_env; do
-        printf '%s\n' "$word" | grep -Eqx 'GUESTHOUSE_[A-Z0-9_]+=[A-Za-z0-9_@%+=:,./-]*' ||
-            die "daemon_env has $word, and only GUESTHOUSE_NAME=VALUE words, with no quotes or spaces, go there."
-        case $word in
-            GUESTHOUSE_SLOT=* | GUESTHOUSE_RAM=* | GUESTHOUSE_RAM_FILE=* | GUESTHOUSE_WINDOW_FILE=* | GUESTHOUSE_PVE_*)
-                die "daemon_env cannot set reserved variable ${word%%=*}." ;;
-        esac
-    done
-    for word in $extra_daemon_env; do
-        printf '%s\n' "$word" | grep -Eqx 'GUESTHOUSE_[A-Z0-9_]+=[A-Za-z0-9_@%+=:,./-]*' ||
-            die "extra_daemon_env has $word, and only GUESTHOUSE_NAME=VALUE words, with no quotes or spaces, go there."
-        case $word in
-            GUESTHOUSE_SLOT=* | GUESTHOUSE_RAM=* | GUESTHOUSE_RAM_FILE=* | GUESTHOUSE_WINDOW_FILE=* | GUESTHOUSE_PVE_*)
-                die "extra_daemon_env cannot set reserved variable ${word%%=*}." ;;
-        esac
-    done
+    env_words daemon_env "$daemon_env"
+    env_words extra_daemon_env "$extra_daemon_env"
     set +f
     uid=$(id -u "$user" 2>/dev/null) || die "there's no user $user."
     gid=$(id -g "$user")
@@ -99,8 +104,18 @@ load() {
         *[!0-9]*) die "ram is a number of GiB, like 8G, not $ram." ;;
     esac
     unit=guesthouse-daemon-$vmid
-    ram_file=/dev/shm/gpupv-ram.$vmid
-    window_file=/dev/shm/gpupv-window.$vmid
+    link_dir=/run/guesthouse-pve/$vmid
+    if [ "$memory_mode" = memfd ]; then
+        ram_file=$link_dir/ram
+        window_file=$link_dir/window
+        here=$(CDPATH='' cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
+        memfd_helper=$here/guesthouse-pve-memfd.py
+        [ -x "$memfd_helper" ] || memfd_helper=/usr/share/guesthouse-pve/guesthouse-pve-memfd.py
+    else
+        ram_file=/dev/shm/gpupv-ram.$vmid
+        window_file=/dev/shm/gpupv-window.$vmid
+        memfd_helper=''
+    fi
 }
 
 # The daemon goes, and so do its sockets and the two memory files. The RAM file still holds what the guest had.
@@ -108,6 +123,7 @@ clean_up() {
     systemctl stop "$unit" 2>/dev/null
     systemctl reset-failed "$unit" 2>/dev/null
     rm -f "$ram_file" "$window_file"
+    [ "$memory_mode" != memfd ] || rmdir "$link_dir" 2>/dev/null || true
     # As the user, since the folder is the user's, and root follows no link of theirs.
     runuser -u "$user" -- rm -f "$run/vgpu.sock" "$run/global.sock" 2>/dev/null
 }
@@ -204,12 +220,15 @@ check_room() {
     available=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo)
     [ "$available" -ge $((gib * 1024 + RESERVE_MIB)) ] ||
         die "$available MiB of RAM is available, and the guest needs $((gib * 1024)) and $RESERVE_MIB to spare."
-    shm=$(df -Pm /dev/shm | awk 'NR == 2 { print $4 }')
-    [ "$shm" -ge $((gib * 1024)) ] || die "/dev/shm has $shm MiB free, and the guest's RAM needs $((gib * 1024))."
+    if [ "$memory_mode" != memfd ]; then
+        shm=$(df -Pm /dev/shm | awk 'NR == 2 { print $4 }')
+        [ "$shm" -ge $((gib * 1024)) ] || die "/dev/shm has $shm MiB free, and the guest's RAM needs $((gib * 1024))."
+    fi
 }
 
 start_daemon() {
     [ -x "$daemon" ] || die "there's no daemon at $daemon."
+    [ "$memory_mode" != memfd ] || [ -x "$memfd_helper" ] || die "there's no memfd helper at $memfd_helper."
     # At boot, with onboot: 1, the user's runtime folder can come a little after Proxmox starts the VM.
     tries=0
     until mountpoint -q "/run/user/$uid"; do
@@ -230,20 +249,32 @@ start_daemon() {
     done
     set +f
     # systemd expands $ in a command, so it gets the paths already in it, and they can't have a space.
-    for path in "$daemon" "$run"; do
+    for path in "$daemon" "$run" "$memfd_helper" "$link_dir"; do
+        [ -n "$path" ] || continue
         case $path in
             *[!A-Za-z0-9_./:-]*) die "$path can only have letters, digits and _ . / : -" ;;
         esac
     done
     # Before pve-guests, so a shutdown of the host stops the daemon after the guest. After the user's manager,
     # so the run folder is still there for it.
-    systemd-run --quiet --unit="$unit" --description="Guesthouse daemon for VM $vmid" --uid="$uid" --gid="$gid" \
-        --property=Before=pve-guests.service --property="After=user@$uid.service" \
-        "$@" \
-        --setenv="HOME=$home" --setenv="USER=$user" --setenv="LOGNAME=$user" --setenv="XDG_RUNTIME_DIR=/run/user/$uid" \
-        --setenv=PATH=/usr/local/bin:/usr/bin:/bin --setenv="GUESTHOUSE_SLOT=$slot" --setenv="GUESTHOUSE_RAM=$ram" \
-        --setenv="GUESTHOUSE_RAM_FILE=$ram_file" --setenv="GUESTHOUSE_WINDOW_FILE=$window_file" \
-        /bin/sh -c "exec $daemon $base >$run/daemon.out 2>&1" || die "systemd-run couldn't start the daemon."
+    if [ "$memory_mode" = memfd ]; then
+        # Runs as root holder: holds sealed memfds in root parent, links link_dir/{ram,window}, drops to $user in daemon child.
+        systemd-run --quiet --unit="$unit" --description="Guesthouse daemon for VM $vmid" \
+            --property=Before=pve-guests.service --property="After=user@$uid.service" \
+            "$@" \
+            --setenv="HOME=$home" --setenv="USER=$user" --setenv="LOGNAME=$user" --setenv="XDG_RUNTIME_DIR=/run/user/$uid" \
+            --setenv=PATH=/usr/local/bin:/usr/bin:/bin --setenv="GUESTHOUSE_SLOT=$slot" --setenv="GUESTHOUSE_RAM=$ram" \
+            -- "$memfd_helper" --user "$user" --link-dir "$link_dir" --log-file "$run/daemon.out" "$slot" "$gib" "$daemon" "$base" ||
+            die "systemd-run couldn't start the daemon."
+    else
+        systemd-run --quiet --unit="$unit" --description="Guesthouse daemon for VM $vmid" --uid="$uid" --gid="$gid" \
+            --property=Before=pve-guests.service --property="After=user@$uid.service" \
+            "$@" \
+            --setenv="HOME=$home" --setenv="USER=$user" --setenv="LOGNAME=$user" --setenv="XDG_RUNTIME_DIR=/run/user/$uid" \
+            --setenv=PATH=/usr/local/bin:/usr/bin:/bin --setenv="GUESTHOUSE_SLOT=$slot" --setenv="GUESTHOUSE_RAM=$ram" \
+            --setenv="GUESTHOUSE_RAM_FILE=$ram_file" --setenv="GUESTHOUSE_WINDOW_FILE=$window_file" \
+            /bin/sh -c "exec $daemon $base >$run/daemon.out 2>&1" || die "systemd-run couldn't start the daemon."
+    fi
     # QEMU connects to both sockets as a client, so both have to be there before it starts.
     tries=0
     until [ -S "$run/vgpu.sock" ] && [ -S "$run/global.sock" ]; do
@@ -256,6 +287,12 @@ start_daemon() {
         fi
         sleep 0.2
     done
+    if [ "$memory_mode" = memfd ]; then
+        if [ ! -L "$ram_file" ] || [ ! -L "$window_file" ]; then
+            clean_up
+            die "memfd links are missing in $link_dir."
+        fi
+    fi
     say "the daemon is up in slot $slot, as $unit, with $ram for the guest."
 }
 

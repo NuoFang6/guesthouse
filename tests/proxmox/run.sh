@@ -794,6 +794,48 @@ test_check_says_where_guesthouse_s_package_comes_from() {
     said "ok       Guesthouse's source: pkg.ruxn.com/proxmox, testing"
 }
 
+test_check_validates_memory_mode_and_memfd_helper() {
+    # Invalid memory_mode fails check.
+    printf 'memory_mode=bogus\n' >>"$R/etc/guesthouse/proxmox/101.conf"
+    run_check
+    exit_was 1
+    said "failed   VM 101: Its file has memory_mode=bogus, expected shm or memfd."
+
+    # Duplicate memory_mode lines use the last entry (memfd); missing helper fails check.
+    sed -i \
+        -e 's|/dev/shm/gpupv-ram\.101|/run/guesthouse-pve/101/ram|g' \
+        -e 's|/dev/shm/gpupv-window\.101|/run/guesthouse-pve/101/window|g' \
+        "$R/etc/pve/qemu-server/101.conf"
+    printf 'user=alice\nslot=1\nram=8G\ndaemon_env=\nmemory_mode=shm\nmemory_mode=memfd\n' >"$R/etc/guesthouse/proxmox/101.conf"
+    run_check
+    exit_was 1
+    said "failed   VM 101: memory_mode=memfd needs guesthouse-pve-memfd.py, which is missing or not executable."
+
+    # Executable helper beside copied guesthouse.sh snippet passes check.
+    mkdir -p "$R/var/lib/vz/snippets"
+    printf '#!/usr/bin/python3\n' >"$R/var/lib/vz/snippets/guesthouse-pve-memfd.py"
+    chmod 0755 "$R/var/lib/vz/snippets/guesthouse-pve-memfd.py"
+    run_check
+    exit_was 0
+    said "ok       VM 101: Windows with the GPU, 8 GiB, slot 1."
+
+    # Package wrapper requires helper under /usr/share/guesthouse-pve.
+    rm -f "$R/var/lib/vz/snippets/guesthouse-pve-memfd.py"
+    mkdir -p "$R/usr/share/guesthouse-pve"
+    printf '#!/bin/sh\n' >"$R/usr/share/guesthouse-pve/hookscript.sh"
+    chmod 0755 "$R/usr/share/guesthouse-pve/hookscript.sh"
+    sed -i 's|local:snippets/guesthouse\.sh|local:snippets/guesthouse-pve.sh|' "$R/etc/pve/qemu-server/101.conf"
+    run_check
+    exit_was 1
+    said "failed   VM 101: memory_mode=memfd needs guesthouse-pve-memfd.py, which is missing or not executable."
+
+    printf '#!/usr/bin/python3\n' >"$R/usr/share/guesthouse-pve/guesthouse-pve-memfd.py"
+    chmod 0755 "$R/usr/share/guesthouse-pve/guesthouse-pve-memfd.py"
+    run_check
+    exit_was 0
+    said "ok       VM 101: Windows with the GPU, 8 GiB, slot 1."
+}
+
 # update's tests use the same made-up hosts.
 # shellcheck source=tests/proxmox/update-tests.sh
 . "$HERE/update-tests.sh"
@@ -815,6 +857,9 @@ test_check_says_where_guesthouse_s_package_comes_from() {
 . "$HERE/setup-tests.sh"
 # shellcheck source=tests/proxmox/assistant-tests.sh
 . "$HERE/assistant-tests.sh"
+# sealed memfd helper tests.
+# shellcheck source=tests/proxmox/memfd-tests.sh
+. "$HERE/memfd-tests.sh"
 # status and APT hook tests.
 # shellcheck source=tests/proxmox/status-and-hook-tests.sh
 . "$HERE/status-and-hook-tests.sh"
