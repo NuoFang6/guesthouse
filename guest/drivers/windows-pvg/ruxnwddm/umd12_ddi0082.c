@@ -453,6 +453,13 @@ static void APIENTRY cl_barrier_0088(D3D12DDI_HCOMMANDLIST hcl, UINT32 count,
 				continue;
 			before = barrier_layout_to_state(s->TextureBarrier.LayoutBefore);
 			after = barrier_layout_to_state(s->TextureBarrier.LayoutAfter);
+			umd12_cl_note_transition(cl, r, before, after);
+			if (r->surface_token && (s->TextureBarrier.AccessAfter &
+						 (D3D12DDI_BARRIER_ACCESS_RENDER_TARGET |
+						  D3D12DDI_BARRIER_ACCESS_COPY_DEST |
+						  D3D12DDI_BARRIER_ACCESS_RESOLVE_DEST |
+						  D3D12DDI_BARRIER_ACCESS_UNORDERED_ACCESS)))
+				umd12_cl_note_write(cl, r->surface_token);
 			if (before != after) {
 				d->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 				d->Transition.pResource = r->inner;
@@ -537,6 +544,13 @@ static void APIENTRY cl_barrier_0094(D3D12DDI_HCOMMANDLIST hcl, UINT32 count,
 				continue;
 			before = barrier_layout_to_state(s->TextureBarrier.LayoutBefore);
 			after = barrier_layout_to_state(s->TextureBarrier.LayoutAfter);
+			umd12_cl_note_transition(cl, r, before, after);
+			if (r->surface_token && (s->TextureBarrier.AccessAfter &
+						 (D3D12DDI_BARRIER_ACCESS_RENDER_TARGET |
+						  D3D12DDI_BARRIER_ACCESS_COPY_DEST |
+						  D3D12DDI_BARRIER_ACCESS_RESOLVE_DEST |
+						  D3D12DDI_BARRIER_ACCESS_UNORDERED_ACCESS)))
+				umd12_cl_note_write(cl, r->surface_token);
 			if (before != after) {
 				d->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 				d->Transition.pResource = r->inner;

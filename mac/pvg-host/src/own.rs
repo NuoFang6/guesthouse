@@ -23,6 +23,8 @@ unsafe extern "C" {
         queue: *mut c_void,
         from: *mut c_void,
         texture: *mut c_void,
+        wait_event: *mut c_void,
+        wait_value: u64,
         event: *mut c_void,
         signal_value: u64,
         ready: Option<extern "C" fn(*mut c_void)>,
@@ -76,6 +78,36 @@ impl Drop for Texture {
     }
 }
 
+/// A shared event from Kosmodrom's library to wait on before reading a surface's pixels.
+pub struct WaitEvent(*mut c_void);
+
+// SAFETY: an `MTLSharedEvent` may be used and released from any thread.
+unsafe impl Send for WaitEvent {}
+// SAFETY: as above; nothing here mutates it through `&WaitEvent`.
+unsafe impl Sync for WaitEvent {}
+
+impl WaitEvent {
+    /// Takes over the hold the library handed out; `None` for null.
+    ///
+    /// # Safety
+    ///
+    /// `event` is null or an `MTLSharedEvent` retained once for the caller.
+    pub unsafe fn from_retained(event: *mut c_void) -> Option<Self> {
+        (!event.is_null()).then_some(Self(event))
+    }
+
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for WaitEvent {
+    fn drop(&mut self) {
+        // SAFETY: the hold is this value's own.
+        unsafe { pvg_own_release(self.0) };
+    }
+}
+
 /// A command queue for the copies, on the system's default Metal device.
 pub struct Queue(*mut c_void);
 
@@ -108,22 +140,29 @@ impl Queue {
         &self,
         from: &Texture,
         texture: *mut c_void,
+        wait: Option<(&WaitEvent, u64)>,
         event: Option<(*mut c_void, u64, Ready)>,
         when_done: Done,
     ) -> Showing {
         let raw_done = Box::into_raw(Box::new(when_done)).cast();
+        let (wait_event, wait_value) = match wait {
+            Some((wait_ev, val)) if val > 0 => (wait_ev.as_ptr(), val),
+            _ => (std::ptr::null_mut(), 0),
+        };
         let (event, signal_value, raw_ready): (_, _, *mut c_void) = match event {
             Some((event, value, ready)) => (event, value, Box::into_raw(Box::new(ready)).cast()),
             None => (std::ptr::null_mut(), 0, std::ptr::null_mut()),
         };
         // SAFETY: the queue and `from` are live and the caller vouches for the texture and the
-        // event; `ready` and `done` take their boxes back when the copy is committed, and both
+        // events; `ready` and `done` take their boxes back when the copy is committed, and both
         // are reclaimed below when it is not.
         let outcome = unsafe {
             pvg_own_show_texture(
                 self.0,
                 from.0,
                 texture,
+                wait_event,
+                wait_value,
                 event,
                 signal_value,
                 (!raw_ready.is_null()).then_some(ready as extern "C" fn(*mut c_void)),

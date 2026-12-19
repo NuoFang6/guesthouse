@@ -6,8 +6,8 @@
 //!   eventfd (a pipe on macOS) as ancillary data.
 //! - SETUP comes when the guest's kernel has written its kernel block's and device page's
 //!   addresses into BAR 4 and asked for it. It is not answered.
-//! - CLOCK follows each SETUP: the Mac's counter less the guest's virtual counter (hvf's vtimer
-//!   offset), for the device page's clock line.
+//! - CLOCK precedes each SETUP (and may arrive again afterwards): the Mac's counter less the
+//!   guest's virtual counter (hvf's vtimer offset), for the device page's clock line.
 //! - Vector 2 is raised with `wire`'s INTERRUPT, as the device's vectors are.
 
 use crate::wire::MESSAGE_BYTES;

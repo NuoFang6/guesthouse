@@ -267,11 +267,14 @@ pub fn run(options: &Options) -> io::Result<()> {
     eprintln!("pvg-host: frames are published as {name}");
     let (to_export, exported) = mpsc::channel();
     let interrupts = Arc::new(AtomicU64::new(0));
-    let Greeted { mut from_qemu, to_qemu, memory, mut kosm, later, mut feed } =
+    let Greeted { mut from_qemu, to_qemu, memory, kosm, later, mut feed } =
         greet(options, to_export.clone(), &interrupts)?;
+    // Drop order on exit: `kosm` stops first (signaling any pending `show_event` in `ctx_finish`
+    // and shutting the gate), then `_exporter` drains and drops all Metal textures, and `memory`
+    // stays mapped until the export thread has joined.
     let (counts, thread) = export::start(publisher, to_export.clone(), exported);
-    // Ended and joined when the loop ends, before Kosmodrom goes.
     let _exporter = Exporter::new(to_export.clone(), thread);
+    let mut kosm = kosm;
     let control_listener = match &options.control {
         Some(path) => Some(bind_private(path)?),
         None => None,

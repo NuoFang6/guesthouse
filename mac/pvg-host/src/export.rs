@@ -5,16 +5,17 @@
 //! This is QEMU's `frame-export` for the device in this process, and speaks the same protocol
 //! through the same files (`shim/rmframes/`, whose `rmframes.h` says how it works). Each frame
 //! the guest shows is copied on the GPU into one of a few IOSurfaces no reader is reading, and
-//! every reader is told which one. A frame finds no free surface only when
-//! the readers hold them all between them: it is skipped and counted, and never drawn over a
-//! frame that is being read.
+//! every reader is told which one. The export can also be busy while draining the old size
+//! or waiting for the GPU. It counts blocked guest submissions and retries the newest picture.
 //!
 //! The work runs on a thread of its own, so Kosmodrom's threads only put a word on a channel.
 //! What readers say back is taken on rmframes' own queue, which also hears when one dies and
 //! frees what it held.
 //!
-//! A reader that comes late is rmframes' business: frames are drawn into slots with no reader
-//! there too, the newest is kept, and rmframes sends it to the newcomer alone, after its slots.
+//! A late reader gets the newest completed slot from rmframes. `GUESTHOUSE_KOSM_IDLE_EXPORT=1`
+//! coalesces unwatched copies only with the frame sync broker disabled. The value `sync` also
+//! allows this with the broker enabled. A late reader and a control socket snapshot then wait
+//! for the outstanding picture.
 //! What is left here is a frame that found no free slot: the newest picture is then owed to the
 //! readers, and handed out as soon as a slot is free again, [`LOOK_EVERY`] at most, even if the
 //! guest shows nothing new.
@@ -40,7 +41,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often the thread tries again to hand out a picture that found no free slot, while the
 /// guest shows nothing new.
@@ -96,6 +97,7 @@ unsafe extern "C" {
     fn pvg_export_cursor_state(export: *mut c_void, x: i32, y: i32, shown: bool);
     fn pvg_export_counts(export: *mut c_void, sent: *mut u64, dropped: *mut u64);
     fn pvg_export_readers(export: *mut c_void) -> u32;
+    fn pvg_export_defer(export: *mut c_void);
     fn pvg_export_copy_slot(
         export: *mut c_void,
         slot: i32,
@@ -129,6 +131,9 @@ pub struct Show {
     pub told: ShowTold,
     /// The library's texture over the surface (protocol 1.9); none if it gave none.
     pub texture: Option<Arc<own::Texture>>,
+    /// Optional GPU shared event and value to wait on before reading `texture`
+    /// (`KOSM_FEATURE_SHOW_WAIT`).
+    pub wait: Option<(own::WaitEvent, u64)>,
 }
 
 /// A picture copied out of a slot: width, height, and four bytes a pixel, blue first (BGRA), or
@@ -312,7 +317,8 @@ pub struct Counts {
     pub readers: AtomicU64,
     /// Frame messages readers were sent: a frame sent to two readers counts two.
     pub published: AtomicU64,
-    /// Frames of the guest's that found no free slot: the readers held them all.
+    /// Guest submissions held up by a busy queue, resize, snapshot or lack of slots.
+    /// The newest picture is retried and may still be copied.
     pub skipped: AtomicU64,
     /// Frame messages a reader's queue had no room for.
     pub dropped: AtomicU64,
@@ -364,10 +370,18 @@ struct Export {
     own: Option<own::Queue>,
     /// The library's texture over the surface on show, if it is one the library keeps.
     texture: Option<Arc<own::Texture>>,
+    /// Optional GPU wait event for the pending frame, cleared once its export command buffer is
+    /// committed.
+    wait: Option<(own::WaitEvent, u64)>,
     counts: Arc<Counts>,
     in_flight: Arc<AtomicUsize>,
+    /// All in-flight copies use the same publication mode.
+    gpu_sync: bool,
     wake: Sender<Shown>,
     plan: Plan,
+    idle_export: bool,
+    /// One control request at a time. True once its picture has been submitted.
+    snapshot: Option<(Sender<Copied>, bool)>,
     cursor_shown: bool,
     cursor_dirty: bool,
     /// Where the cursor is, as Kosmodrom's display last said.
@@ -392,13 +406,49 @@ impl Drop for Export {
     fn drop(&mut self) {
         // The thread ends: no texture stays over a guest's surface.
         self.texture = None;
+        self.wait = None;
     }
 }
 
 impl Export {
+    /// Keep a still-running callback from writing into the next picture's record.
+    fn clear_copy(&mut self) {
+        if self.idle_export && Arc::get_mut(&mut self.copied).is_none() {
+            self.copied = Arc::new(Mutex::new(None));
+        } else {
+            *self.copied.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+    }
+
     /// Encodes the newest picture into a free slot on the export GPU queue without blocking;
     /// Metal's completion handler publishes the slot and wakes this thread.
     fn hand_out(&mut self) -> Outcome {
+        if self.idle_export {
+            let Some(surface) = self.surface else { return Outcome::NotDrawn };
+            if self.texture.is_none() {
+                return Outcome::Refused;
+            }
+            // SAFETY: the publisher is live. Only this thread can acquire a slot.
+            let readers = unsafe { pvg_export_readers(self.publisher.0) };
+            if readers == 0 {
+                // SAFETY: only the drawing thread marks older jobs. Keep their slot holds
+                // intact and mark them before acknowledging the flip.
+                unsafe { pvg_export_defer(self.publisher.0) };
+            }
+            if self.snapshot_busy() {
+                return Outcome::NoSlot;
+            }
+            let resize = needs_new_slots(self.size, surface.width, surface.height, self.surface_format);
+            // Never defer a GPU-fence-pipelined frame (`self.wait.is_some()`): answering
+            // `told(seq, true)` before the producer GPU completes would advance VRR pacing and
+            // allow premature buffer reuse while the producer is still rendering.
+            if self.wait.is_none()
+                && surface.mapping & own::OWN != 0
+                && self.plan.defer(Instant::now(), readers, self.snapshot.is_some(), resize)
+            {
+                return Outcome::Deferred;
+            }
+        }
         if self.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
             return Outcome::NoSlot;
         }
@@ -412,17 +462,36 @@ impl Export {
             }
             self.new_slots(surface.width, surface.height, self.surface_format);
         }
+        // A plain copy gets its sequence at completion, a GPU announcement before commit.
+        // On a broker transition retry the newest picture after the old callbacks have
+        // queued their publications. Otherwise an older plain frame can arrive last.
+        let event = self.publisher.next_gpu_event();
+        if event.is_some() != self.gpu_sync && self.in_flight.load(Ordering::Acquire) != 0 {
+            return Outcome::NoSlot;
+        }
         let Some(slot) = self.publisher.acquire() else {
             return Outcome::NoSlot;
         };
+        self.gpu_sync = event.is_some();
         let (index, generation) = (slot.index, slot.generation);
         let in_flight = Arc::clone(&self.in_flight);
         in_flight.fetch_add(1, Ordering::AcqRel);
 
         let surface = self.surface;
         let format = self.surface_format;
+        if self.idle_export {
+            self.clear_copy();
+        }
         let copied = Arc::clone(&self.copied);
-        let drawn = if let Some((event, signal_value)) = self.publisher.next_gpu_event() {
+        // When GPU-fence pipelining waits on the producer commit, defer `told(seq, completed)`
+        // until Metal finishes the wait+blit so DRM PAGE_FLIP_COMPLETE, VRR pacing, and buffer
+        // reuse never run ahead of the producer's rendering.
+        let deferred_told = if self.wait.is_some() {
+            Arc::new(Mutex::new(self.untold.take()))
+        } else {
+            Arc::new(Mutex::new(None))
+        };
+        let drawn = if let Some((event, signal_value)) = event {
             let host_time = Publisher::now();
             let seq_cell = Arc::new(AtomicU64::new(0));
             let ready_publisher = Arc::clone(&self.publisher);
@@ -436,6 +505,7 @@ impl Export {
             let done_flight = Arc::clone(&self.in_flight);
             let done_wake = self.wake.clone();
             let done_seq = Arc::clone(&seq_cell);
+            let done_told = Arc::clone(&deferred_told);
             let done = Box::new(move |completed: bool| {
                 let seq = done_seq.load(Ordering::Acquire);
                 done_publisher.complete_gpu(index, generation, host_time, seq, completed);
@@ -443,6 +513,14 @@ impl Export {
                     done_counts.failed.fetch_add(1, Ordering::Relaxed);
                 } else if let Some(surface) = surface {
                     note_copied(&done_counts, &copied, index, surface, format);
+                }
+                if let Some((show_seq, told)) =
+                    done_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+                {
+                    if completed {
+                        done_counts.shown.fetch_add(1, Ordering::Relaxed);
+                    }
+                    told(show_seq, completed);
                 }
                 done_flight.fetch_sub(1, Ordering::Release);
                 let _ = done_wake.send(Shown::Completed);
@@ -454,6 +532,7 @@ impl Export {
             let publisher = Arc::clone(&self.publisher);
             let counts = Arc::clone(&self.counts);
             let wake = self.wake.clone();
+            let done_told = Arc::clone(&deferred_told);
             let done = Box::new(move |completed: bool| {
                 if completed {
                     publisher.publish_slot(index, generation);
@@ -464,6 +543,14 @@ impl Export {
                     publisher.cancel_slot(index, generation);
                     counts.failed.fetch_add(1, Ordering::Relaxed);
                 }
+                if let Some((show_seq, told)) =
+                    done_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+                {
+                    if completed {
+                        counts.shown.fetch_add(1, Ordering::Relaxed);
+                    }
+                    told(show_seq, completed);
+                }
                 in_flight.fetch_sub(1, Ordering::Release);
                 let _ = wake.send(Shown::Completed);
             });
@@ -473,7 +560,11 @@ impl Export {
         };
 
         if drawn == Showing::Committed {
+            self.wait = None;
             return Outcome::Published;
+        }
+        if self.untold.is_none() {
+            self.untold = deferred_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         }
         self.in_flight.fetch_sub(1, Ordering::Release);
         self.publisher.cancel(slot);
@@ -502,7 +593,10 @@ impl Export {
                     if self.own.is_none() {
                         self.own = own::Queue::new();
                     }
-                    self.own.as_ref().map_or(Showing::Failed, |queue| queue.show(&texture, slot, event, done))
+                    let wait = self.wait.as_ref().map(|(ev, val)| (ev, *val));
+                    self.own
+                        .as_ref()
+                        .map_or(Showing::Failed, |queue| queue.show(&texture, slot, wait, event, done))
                 }
                 (Some(_), None) => Showing::Refused,
                 (None, _) => Showing::Failed,
@@ -514,8 +608,12 @@ impl Export {
     /// surface still without an answer gets it, so no flip waits for one.
     fn display_takes_over(&mut self, shown: bool) {
         self.texture = None;
+        self.wait = None;
         self.surface = None;
-        *self.copied.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        if let Some((to, _)) = self.snapshot.take() {
+            let _ = to.send(None);
+        }
+        self.clear_copy();
         self.counts.by_kosm.store(false, Ordering::Relaxed);
         if let Some((seq, told)) = self.untold.take() {
             told(seq, shown);
@@ -530,6 +628,7 @@ impl Export {
                 self.surface = Some(show.surface);
                 self.surface_format = show.format;
                 self.texture = show.texture;
+                self.wait = show.wait;
                 self.untold = Some((show.seq, show.told));
                 self.counts.by_kosm.store(true, Ordering::Relaxed);
             }
@@ -559,9 +658,17 @@ impl Export {
     /// is let go of. If it is the one on show, its picture stays the one last handed out.
     fn forget(&mut self, mapping: u32) {
         if self.surface.is_some_and(|surface| surface.mapping == mapping) {
+            if self.idle_export && (self.plan.try_again() || self.untold.is_some()) {
+                // No late draw from the retired texture and no stale snapshot in its place.
+                self.display_takes_over(false);
+            }
             self.surface = None;
             self.texture = None;
+            self.wait = None;
             self.plan.tried(&Outcome::NotDrawn);
+            if let Some((seq, told)) = self.untold.take() {
+                told(seq, false);
+            }
         }
     }
 
@@ -572,16 +679,45 @@ impl Export {
         let _ = to.send(picture);
     }
 
+    fn request(&mut self, to: Sender<Copied>) {
+        if !self.idle_export {
+            return self.copy(&to);
+        }
+        let submitted = !self.plan.try_again() && self.untold.is_none();
+        self.snapshot = Some((to, submitted));
+        self.snapshot_busy();
+    }
+
+    /// Let submitted work finish before reading. Hold off new draws, never flip replies.
+    fn snapshot_busy(&mut self) -> bool {
+        if matches!(self.snapshot, Some((_, true))) {
+            if self.in_flight.load(Ordering::Acquire) != 0 {
+                return true;
+            }
+            if let Some((to, _)) = self.snapshot.take() {
+                self.copy(&to);
+            }
+        }
+        false
+    }
+
     /// The next word for the thread, within `LOOK_EVERY`. A `frame` of the control socket's is
     /// answered on the way, and a surface given up is let go of.
     fn next(&mut self, shown: &Receiver<Shown>) -> Result<Shown, RecvTimeoutError> {
         loop {
-            self.early_frame();
+            if !self.idle_export || self.in_flight.load(Ordering::Acquire) == 0 {
+                self.early_frame();
+            }
             match shown.recv_timeout(LOOK_EVERY) {
-                Ok(Shown::Copy(to)) => self.copy(&to),
+                Ok(Shown::Copy(to)) => self.request(to),
                 Ok(Shown::Forget(mapping)) => self.forget(mapping),
                 Ok(Shown::Early(picture)) => self.early(picture),
                 other => return other,
+            }
+            // A snapshot forces the pending draw. Repeated control or retirement messages
+            // must not keep restarting the timeout without ever checking for a reader.
+            if self.idle_export && self.plan.try_again() {
+                self.try_now(false);
             }
         }
     }
@@ -590,7 +726,7 @@ impl Export {
     fn next_now(&mut self, shown: &Receiver<Shown>) -> Option<Shown> {
         loop {
             match shown.try_recv() {
-                Ok(Shown::Copy(to)) => self.copy(&to),
+                Ok(Shown::Copy(to)) => self.request(to),
                 Ok(Shown::Forget(mapping)) => self.forget(mapping),
                 Ok(Shown::Early(picture)) => self.early(picture),
                 other => return other.ok(),
@@ -599,7 +735,16 @@ impl Export {
     }
 
     fn try_now(&mut self, from_guest: bool) {
+        if self.idle_export && self.surface.is_none() {
+            return; // A Forget or firmware takeover ended a batch before its draw.
+        }
         let outcome = self.hand_out();
+        if self.idle_export && outcome == Outcome::Published {
+            self.plan.submitted(Instant::now());
+            if let Some((_, submitted)) = &mut self.snapshot {
+                *submitted = true;
+            }
+        }
         match outcome {
             Outcome::NoSlot if from_guest => self.counts.skipped.fetch_add(1, Ordering::Relaxed),
             Outcome::NotDrawn => self.counts.failed.fetch_add(1, Ordering::Relaxed),
@@ -607,14 +752,22 @@ impl Export {
             _ => 0,
         };
         self.plan.tried(&outcome);
-        if outcome == Outcome::Refused {
-            // The guest hears of it.
-            self.display_takes_over(false);
-        } else if let Some((seq, told)) = self.untold.take() {
-            // Its copy is committed, or the readers hold every slot and it is owed to them: the
-            // guest's flip waits for neither the GPU nor a reader.
-            self.counts.shown.fetch_add(1, Ordering::Relaxed);
-            told(seq, true);
+        match reply_action(&outcome, self.wait.is_some()) {
+            ReplyAction::Refused => {
+                // The guest hears of it.
+                self.display_takes_over(false);
+            }
+            ReplyAction::HoldForSlot => {
+                // A wait-pipelined frame waits for a free slot so `told` stays ordered after GPU work.
+            }
+            ReplyAction::AnswerNow => {
+                if let Some((seq, told)) = self.untold.take() {
+                    // Committed or still owed (including unwatched idle deferral). The flip waits
+                    // for neither the GPU nor a reader.
+                    self.counts.shown.fetch_add(1, Ordering::Relaxed);
+                    told(seq, true);
+                }
+            }
         }
     }
 
@@ -648,10 +801,19 @@ impl Export {
     }
 
     /// Waits for any committed GPU export command buffers to finish before freeing slot textures
-    /// or ending the thread.
+    /// or ending the thread. Bounded so a wedged Metal queue cannot hang shutdown.
     fn drain_in_flight(&mut self, shown: &Receiver<Shown>) {
+        let deadline = Instant::now() + Duration::from_secs(3);
         while self.in_flight.load(Ordering::Acquire) > 0 {
-            match self.next(shown) {
+            if Instant::now() >= deadline {
+                eprintln!(
+                    "pvg-host: export shutdown timed out with {} copy(s) still in flight",
+                    self.in_flight.load(Ordering::Acquire)
+                );
+                return;
+            }
+            // Once stopped, a late snapshot must not submit another delayed draw.
+            match if self.idle_export { shown.recv_timeout(LOOK_EVERY) } else { self.next(shown) } {
                 Ok(Shown::Completed) => self.count(),
                 Ok(ev @ Shown::Surface(_)) => self.take(ev),
                 Ok(ev @ (Shown::CursorGlyph(_) | Shown::Cursor { .. })) => {
@@ -678,7 +840,12 @@ impl Export {
                         self.try_now(false);
                     }
                 }
-                Ok(ev @ (Shown::CursorGlyph(_) | Shown::Cursor { .. })) => self.note_cursor(ev),
+                Ok(ev @ (Shown::CursorGlyph(_) | Shown::Cursor { .. })) => {
+                    self.note_cursor(ev);
+                    if self.idle_export && self.plan.try_again() {
+                        self.try_now(false);
+                    }
+                }
                 Ok(first @ Shown::Surface(_)) => {
                     // Of surfaces that piled up only the last matters: it is the one on show.
                     self.take(first);
@@ -703,6 +870,7 @@ impl Export {
                 }
             }
             self.flush_cursor();
+            self.snapshot_busy();
             self.count();
         }
     }
@@ -736,14 +904,25 @@ pub fn start(
     shown: Receiver<Shown>,
 ) -> (Arc<Counts>, std::thread::JoinHandle<()>) {
     let counts = Arc::new(Counts::default());
+    let idle_export = idle_export_enabled(
+        std::env::var("GUESTHOUSE_KOSM_IDLE_EXPORT").ok().as_deref(),
+        std::env::var("GUESTHOUSE_NO_FRAME_SYNC_BROKER").ok().as_deref(),
+    );
+    if idle_export {
+        eprintln!("pvg-host: coalescing unwatched Kosmodrom exports");
+    }
     let export = Export {
         publisher: Arc::new(publisher),
         own: None,
         texture: None,
+        wait: None,
         counts: Arc::clone(&counts),
         in_flight: Arc::new(AtomicUsize::new(0)),
+        gpu_sync: false,
         wake,
         plan: Plan::default(),
+        idle_export,
+        snapshot: None,
         cursor_shown: false,
         cursor_dirty: false,
         kosm_cursor: None,
@@ -759,48 +938,41 @@ pub fn start(
     (counts, thread)
 }
 
+/// Decides whether `GUESTHOUSE_KOSM_IDLE_EXPORT` enables unwatched export coalescing.
+/// `1` requires the frame sync broker to be disabled; `sync` enables it unconditionally.
+fn idle_export_enabled(idle_var: Option<&str>, no_broker_var: Option<&str>) -> bool {
+    match idle_var {
+        Some("1") => no_broker_var == Some("1"),
+        Some("sync") => true,
+        _ => false,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReplyAction {
+    Refused,
+    HoldForSlot,
+    AnswerNow,
+}
+
+/// Decides how `try_now` answers `self.untold` for a given `hand_out()` outcome.
+/// A `NoSlot` on a wait-pipelined frame waits for a free slot so `told` stays ordered after GPU
+/// work, whereas `Deferred` (unwatched idle coalescing) answers immediately so guest flips never
+/// hang when no reader is attached.
+fn reply_action(outcome: &Outcome, has_wait: bool) -> ReplyAction {
+    match outcome {
+        Outcome::Refused => ReplyAction::Refused,
+        Outcome::NoSlot if has_wait => ReplyAction::HoldForSlot,
+        Outcome::Published | Outcome::Deferred | Outcome::NoSlot | Outcome::NotDrawn => {
+            ReplyAction::AnswerNow
+        }
+    }
+}
+
 /// Returns whether slots need to be recreated for `(width, height, format)`.
 fn needs_new_slots(current: Option<(u32, u32, u32)>, width: u32, height: u32, format: u32) -> bool {
     current != Some((width, height, format))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slot_reallocation_tracks_format_as_well_as_size() {
-        assert!(needs_new_slots(None, 1280, 760, FORMAT_BGRA));
-        assert!(!needs_new_slots(Some((1280, 760, FORMAT_BGRA)), 1280, 760, FORMAT_BGRA));
-        assert!(needs_new_slots(Some((1280, 760, FORMAT_BGRA)), 1280, 760, FORMAT_RGHA));
-        assert!(!needs_new_slots(Some((1280, 760, FORMAT_RGHA)), 1280, 760, FORMAT_RGHA));
-        assert!(needs_new_slots(Some((1280, 760, FORMAT_RGHA)), 1920, 1080, FORMAT_RGHA));
-    }
-
-    #[test]
-    fn the_status_line_has_every_count() {
-        let counts = Counts::default();
-        counts.readers.store(2, Ordering::Relaxed);
-        counts.published.store(3, Ordering::Relaxed);
-        counts.skipped.store(2, Ordering::Relaxed);
-        let copied = Mutex::new(None);
-        for (mapping, format) in [
-            (own::OWN | 1, FORMAT_BGRA),
-            (1, FORMAT_RGHA),
-            (own::OWN | 2, FORMAT_RGHA),
-            (own::OWN | 3, FORMAT_L10R),
-        ] {
-            note_copied(
-                &counts,
-                &copied,
-                0,
-                ShownSurface { mapping, width: 64, height: 32, pitch: 512 },
-                format,
-            );
-        }
-        assert_eq!(
-            counts.line(),
-            " readers 2 published 3 skipped 2 dropped 0 failed 0 kosm off shown 0 refused 0 cursor 0 owned_copies 3 mapped_copies 1 owned_fp16_copies 1 owned_pq_copies 1"
-        );
-    }
-}
+mod tests;

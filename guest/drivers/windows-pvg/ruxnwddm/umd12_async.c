@@ -98,10 +98,16 @@
 #include "umd12.h"
 
 #define ASYNC_MOST_MARKS	16	// as DXMT's 32 command buffers a queue, two a submit
+#define ASYNC_PENDING_WRITES	32
 #define ASYNC_TIMEOUT_MS	10000	// as umd12_queue_drain's wait
 #define ASYNC_STOP_MS		30000
 
 BOOL umd12_async_on;
+
+struct umd12_pending_write {
+	ULONG64 token;
+	UINT64 fence_val;
+};
 
 struct umd12_async {
 	UMD12_COMMAND_QUEUE *q;
@@ -117,6 +123,9 @@ struct umd12_async {
 	volatile LONG trial_ok;
 	LONG timeouts, signal_failures;
 	LONG64 marks, bound_waits;
+	SRWLOCK write_lock;
+	struct umd12_pending_write pending_writes[ASYNC_PENDING_WRITES];
+	UINT pending_write_count;
 	LARGE_INTEGER issued_at[64];	// RUXNUMD_FRAME_STATS: when value v % 64 was marked
 };
 
@@ -163,6 +172,25 @@ static BOOL kernel_signal(struct umd12_async *a, UINT64 v)
 	return FALSE;
 }
 
+static void release_pending_writes(struct umd12_async *a, UINT64 up_to)
+{
+	ULONG64 toks[ASYNC_PENDING_WRITES];
+	UINT i = 0, n = 0;
+
+	AcquireSRWLockExclusive(&a->write_lock);
+	while (i < a->pending_write_count) {
+		if (a->pending_writes[i].fence_val <= up_to) {
+			toks[n++] = a->pending_writes[i].token;
+			a->pending_writes[i] = a->pending_writes[--a->pending_write_count];
+		} else {
+			i++;
+		}
+	}
+	ReleaseSRWLockExclusive(&a->write_lock);
+	for (i = 0; i < n; i++)
+		umd_surfsync_write_end(toks[i]);
+}
+
 // Signals the kernel fence as far as the inner fence has come, then waits
 // for the next value, a new mark or stop.
 static DWORD WINAPI completer(void *arg)
@@ -183,6 +211,10 @@ static DWORD WINAPI completer(void *arg)
 
 		LARGE_INTEGER before;
 
+		// Release completed write locks before waking dxgkrnl/DWM so DWM
+		// sees writers == 0 immediately when it latches the frame.
+		if (a->pending_write_count)
+			release_pending_writes(a, done);
 		if (umd12_stats_on && done > signalled) {
 			UINT64 v;
 
@@ -206,8 +238,10 @@ static DWORD WINAPI completer(void *arg)
 			InterlockedExchange64(&a->signalled, (LONG64)signalled);
 		}
 		if (signalled >= issued) {
-			if (a->stop)
+			if (a->stop) {
+				release_pending_writes(a, ~0ull);
 				return 0;
+			}
 			WaitForSingleObject(a->wake, INFINITE);
 			continue;
 		}
@@ -229,6 +263,7 @@ static DWORD WINAPI completer(void *arg)
 		umd12_count(UMD12_ST_MARK_TIMEOUTS, 1);
 		umd_logf("umd12 async: the device did not complete value %u of a queue in 10 s; %u marks completed "
 			 "unfinished", signalled + 1, issued - signalled);
+		release_pending_writes(a, issued);
 		if (kernel_signal(a, issued)) {
 			signalled = issued;
 			InterlockedExchange64(&a->signalled, (LONG64)signalled);
@@ -361,11 +396,42 @@ void umd12_async_queue_stop(UMD12_COMMAND_QUEUE *q)
 	umd_logf("umd12 async: queue %X ends: %u marks, %u bound waits, %u completed by timeout, %u failed signals",
 		 (ULONG64)(ULONG_PTR)q, (ULONG64)a->marks, (ULONG64)a->bound_waits, (ULONG64)a->timeouts,
 		 (ULONG64)a->signal_failures);
+	umd_surfsync_log_stats("d3d12");
 	if (WaitForSingleObject(a->thread, ASYNC_STOP_MS) != WAIT_OBJECT_0) {
 		umd_logf("umd12 async: the completer of queue %X did not end; left running", (ULONG64)(ULONG_PTR)q);
 		return;
 	}
+	release_pending_writes(a, ~0ull);
 	forget(a);
+}
+
+void umd12_async_release_write(UMD12_COMMAND_QUEUE *q, ULONG64 token, UINT64 mark_v)
+{
+	struct umd12_async *a = q ? q->async : NULL;
+
+	if (!token)
+		return;
+	if (!a || !q->internal_fence || ID3D12Fence_GetCompletedValue(q->internal_fence) >= mark_v) {
+		umd_surfsync_write_end(token);
+		return;
+	}
+	AcquireSRWLockExclusive(&a->write_lock);
+	if (ID3D12Fence_GetCompletedValue(q->internal_fence) >= mark_v) {
+		ReleaseSRWLockExclusive(&a->write_lock);
+		umd_surfsync_write_end(token);
+		return;
+	}
+	if (a->pending_write_count < ASYNC_PENDING_WRITES) {
+		a->pending_writes[a->pending_write_count].token = token;
+		a->pending_writes[a->pending_write_count].fence_val = mark_v;
+		a->pending_write_count++;
+		ReleaseSRWLockExclusive(&a->write_lock);
+		SetEvent(a->wake);
+		return;
+	}
+	ReleaseSRWLockExclusive(&a->write_lock);
+	umd12_async_wait(q, mark_v, q->internal_event);
+	umd_surfsync_write_end(token);
 }
 
 // Waits on the CPU until the queue's internal fence reaches value, at most

@@ -32,6 +32,8 @@
  *    completed (for WSI and KMS).
  *  - DRM_PVG_BYPASS_GATE takes a sync_file and gives an event slot and the
  *    value the kernel writes into it when the fence signals (acquire).
+ *  - DRM_PVG_KOSM_FENCE_INFO inspects a sync_file for direct cross-context
+ *    GPU waiting (KOSM_OP_QUEUE_WAIT_CTX) without a gate slot or callback.
  * Closing the file closes the context.
  *
  * All numbers are little-endian, as the guest's; the structures have no
@@ -55,6 +57,7 @@ extern "C" {
 #define DRM_PVG_BYPASS_WAIT		0x13
 #define DRM_PVG_BYPASS_FENCE		0x14
 #define DRM_PVG_BYPASS_GATE		0x15
+#define DRM_PVG_KOSM_FENCE_INFO		0x16
 
 /*
  * Every size and count in may be 0 for the kernel's choice; the kernel
@@ -150,6 +153,29 @@ struct drm_pvg_bypass_gate {
 	__u64 value;		/* out */
 };
 
+/* drm_pvg_kosm_fence_info.flags (out) */
+#define PVG_KOSM_FENCE_SIGNALED		(1u << 0)
+#define PVG_KOSM_FENCE_CTX_WAIT		(1u << 1)
+
+/*
+ * Inspect a sync_file (fd in) for direct cross-context GPU waiting without
+ * allocating a kernel gate slot or registering a dma_fence callback.
+ * flags out:
+ *  - PVG_KOSM_FENCE_SIGNALED: all component fences are already signaled.
+ *  - PVG_KOSM_FENCE_CTX_WAIT: producer (ctx_index, queue, open_serial,
+ *    commit_no) may be waited on directly via KOSM_OP_QUEUE_WAIT_CTX.
+ *  - 0: fall back to DRM_IOCTL_PVG_BYPASS_GATE or CPU wait.
+ */
+struct drm_pvg_kosm_fence_info {
+	__s32 fd;		/* in */
+	__u32 flags;		/* in: 0; out: PVG_KOSM_FENCE_* */
+	__u32 ctx_index;	/* out */
+	__u32 queue;		/* out */
+	__u32 open_serial;	/* out */
+	__u32 pad;		/* in/out: 0 */
+	__u64 commit_no;	/* out */
+};
+
 #define DRM_IOCTL_PVG_BYPASS_OPEN \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_PVG_BYPASS_OPEN, struct drm_pvg_bypass_open)
 #define DRM_IOCTL_PVG_BYPASS_REGION \
@@ -162,6 +188,8 @@ struct drm_pvg_bypass_gate {
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_PVG_BYPASS_FENCE, struct drm_pvg_bypass_fence)
 #define DRM_IOCTL_PVG_BYPASS_GATE \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_PVG_BYPASS_GATE, struct drm_pvg_bypass_gate)
+#define DRM_IOCTL_PVG_KOSM_FENCE_INFO \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_PVG_KOSM_FENCE_INFO, struct drm_pvg_kosm_fence_info)
 
 #if defined(__cplusplus)
 }

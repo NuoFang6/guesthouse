@@ -54,10 +54,13 @@ printf '%s\n' "$listing" | awk -v when="$when" '$2 != "root/root" || $4 " " $5 !
 names=$(printf '%s\n' "$listing" | awk '{ print substr($1, 1, 10), $6, $7, $8 }' | sed 's/ *$//' | sort)
 wanted=$(cat <<'EOF'
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-lxc.py
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-status.py
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-update.py
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-linux.py
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-create.py
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-check.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-menu.sh
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-vm-refresh.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-windows-server.py
 -rw-r--r-- ./usr/share/guesthouse-pve/linux-guest.tar
 -rw-r--r-- ./usr/share/doc/guesthouse-pve/copyright
@@ -66,6 +69,8 @@ wanted=$(cat <<'EOF'
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-qemu.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-setup.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-vm.sh
+-rwxr-xr-x ./usr/share/guesthouse-pve/guesthouse-pve-memfd.py
+-rwxr-xr-x ./usr/share/guesthouse-pve/guesthouse-pve-apt-hook.sh
 -rwxr-xr-x ./usr/share/guesthouse-pve/guesthouse-pve.sh
 -rwxr-xr-x ./usr/share/guesthouse-pve/hookscript-snippet.sh
 -rwxr-xr-x ./usr/share/guesthouse-pve/hookscript.sh
@@ -104,6 +109,10 @@ cmp -s "$SRC/LICENSE" "$WORK/x/usr/share/doc/guesthouse-pve/copyright" || fail "
 "$WORK/x/usr/sbin/guesthouse-pve" help >"$WORK/help"
 grep -Eq '^[[:space:]]*(packaging/proxmox/guesthouse-pve[.]sh|guesthouse-pve) setup$' "$WORK/help" ||
     fail "the bootstrap cannot detect the packaged assistant."
+"$WORK/x/usr/sbin/guesthouse-pve" status --help >"$WORK/help" && grep -q 'guesthouse-pve status' "$WORK/help" ||
+    fail "the packaged status command does not show its help."
+"$WORK/x/usr/sbin/guesthouse-pve" guard --help >"$WORK/help" && grep -q 'guesthouse-pve-apt-hook.sh' "$WORK/help" ||
+    fail "the packaged guard command does not show its help."
 for command in create linux windows-server; do
     "$WORK/x/usr/sbin/guesthouse-pve" "$command" --help >"$WORK/help" && grep -q "guesthouse-pve $command" "$WORK/help" ||
         fail "the packaged $command command does not show its help."
@@ -127,6 +136,11 @@ mv "$scripts/guesthouse-pve-native.sh" "$WORK/native"
 inside "$WORK/no-native" "$WORK/incomplete-native" && fail "it packaged a missing native context check."
 grep -q 'the source has no packaging/proxmox/guesthouse-pve-native.sh' "$WORK/said" || fail "wrong failure: $(cat "$WORK/said")"
 mv "$WORK/native" "$scripts/guesthouse-pve-native.sh"
+
+mv "$scripts/guesthouse-pve-memfd.py" "$WORK/memfd"
+inside "$WORK/no-memfd" "$WORK/incomplete-memfd" && fail "it packaged a missing memfd helper."
+grep -q 'the source has no packaging/proxmox/guesthouse-pve-memfd.py' "$WORK/said" || fail "wrong failure: $(cat "$WORK/said")"
+mv "$WORK/memfd" "$scripts/guesthouse-pve-memfd.py"
 
 # A script that has to be there and isn't stops it.
 mv "$SRC/packaging/proxmox/hookscript.sh" "$WORK/hookscript.sh"
@@ -160,6 +174,24 @@ sed -i '/guesthouse-pve-lxc.py/d' "$scripts/guesthouse-pve.sh"
 inside "$WORK/pre-lxc" "$WORK/older" || fail "it couldn't build a release before lxc: $(cat "$WORK/said")"
 [ -f "$WORK/pre-lxc/usr/share/guesthouse-pve/guesthouse-pve-update.py" ] || fail "the older release lost update."
 mv "$WORK/lxc" "$scripts/guesthouse-pve-lxc.py"
+mv "$WORK/dispatch" "$scripts/guesthouse-pve.sh"
+
+mv "$scripts/guesthouse-pve-status.py" "$WORK/status"
+inside "$WORK/no-status" "$WORK/incomplete" && fail "it packaged a missing status implementation."
+grep -q 'the source has no packaging/proxmox/guesthouse-pve-status.py' "$WORK/said" || fail "wrong failure: $(cat "$WORK/said")"
+cp "$scripts/guesthouse-pve.sh" "$WORK/dispatch"
+sed -i '/guesthouse-pve-status.py/d' "$scripts/guesthouse-pve.sh"
+inside "$WORK/pre-status" "$WORK/older" || fail "it couldn't build a release before status: $(cat "$WORK/said")"
+mv "$WORK/status" "$scripts/guesthouse-pve-status.py"
+mv "$WORK/dispatch" "$scripts/guesthouse-pve.sh"
+
+mv "$scripts/guesthouse-pve-apt-hook.sh" "$WORK/apt-hook"
+inside "$WORK/no-apt-hook" "$WORK/incomplete" && fail "it packaged a missing APT hook implementation."
+grep -q 'the source has no packaging/proxmox/guesthouse-pve-apt-hook.sh' "$WORK/said" || fail "wrong failure: $(cat "$WORK/said")"
+cp "$scripts/guesthouse-pve.sh" "$WORK/dispatch"
+sed -i '/guesthouse-pve-apt-hook.sh/d' "$scripts/guesthouse-pve.sh"
+inside "$WORK/pre-apt-hook" "$WORK/older" || fail "it couldn't build a release before the APT hook: $(cat "$WORK/said")"
+mv "$WORK/apt-hook" "$scripts/guesthouse-pve-apt-hook.sh"
 mv "$WORK/dispatch" "$scripts/guesthouse-pve.sh"
 
 # Outside: a stand-in podman records how it's run. The files' time comes from the source, as git archive has it.

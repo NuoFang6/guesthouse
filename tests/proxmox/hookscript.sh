@@ -241,6 +241,224 @@ test_the_snippet_the_package_and_setup_vm_agree_on_the_folder() {
     grep -qx 'SHARE=/usr/share/guesthouse-pve' "$REPO/packaging/packages/build-guesthouse-pve.sh" || fail "the package's SHARE isn't it"
 }
 
+make_user_stand_ins() {
+    mkdir -p "$Q/bin"
+    cat >"$Q/bin/id" <<'EOF'
+#!/bin/sh
+case $1 in
+    -u) [ "$2" = alice ] && echo 1000 || exit 1 ;;
+    -g) [ "$2" = alice ] && echo 1000 || exit 1 ;;
+esac
+EOF
+    cat >"$Q/bin/getent" <<'EOF'
+#!/bin/sh
+[ "$1" = passwd ] && [ "$2" = alice ] && echo "alice:x:1000:1000::/home/alice:/bin/bash"
+EOF
+    chmod +x "$Q/bin/id" "$Q/bin/getent"
+}
+
+test_load_resolves_symlinked_hookscript_for_memfd_helper() {
+    make_user_stand_ins
+    mkdir -p "$Q/real" "$Q/link"
+    cp "$T/functions.sh" "$Q/real/hookscript.sh"
+    printf '#!/bin/sh\nexit 0\n' >"$Q/real/guesthouse-pve-memfd.py"
+    chmod +x "$Q/real/guesthouse-pve-memfd.py"
+    ln -s "$Q/real/hookscript.sh" "$Q/link/guesthouse.sh"
+    printf 'user=alice\nslot=1\nram=8G\nmemory_mode=memfd\n' >"$Q/101.conf"
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        vmid=101 phase=pre-start conf=$2/101.conf PATH=$2/bin:$PATH
+        load
+        printf "memfd_helper=%s\n" "$memfd_helper"
+    ' "$Q/link/guesthouse.sh" "$Q/link/guesthouse.sh" "$Q" >"$T/out" 2>&1 || status=$?
+    exit_was 0
+    said "memfd_helper=$Q/real/guesthouse-pve-memfd.py"
+}
+
+test_hookscript_rejects_unknown_memory_mode() {
+    printf 'user=root\nslot=1\nram=8G\nmemory_mode=bogus\n' >"$Q/101.conf"
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        vmid=101 phase=pre-start conf=$2
+        load
+    ' sh "$T/functions.sh" "$Q/101.conf" >"$T/out" 2>&1 || status=$?
+    exit_was 1
+    said "memory_mode is shm or memfd, not bogus."
+}
+
+test_memfd_mode_omits_file_envs_and_uses_helper() {
+    mkdir -p "$Q/bin" "$Q/run"
+    printf '#!/bin/sh\nexit 0\n' >"$Q/daemon"
+    printf '#!/bin/sh\nexit 0\n' >"$Q/memfd-helper"
+    chmod +x "$Q/daemon" "$Q/memfd-helper"
+    cat >"$Q/bin/systemd-run" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" >"$Q_DIR/systemd-run-args"
+exit 1
+EOF
+    cat >"$Q/bin/mountpoint" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    cat >"$Q/bin/runuser" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    chmod +x "$Q/bin/systemd-run" "$Q/bin/mountpoint" "$Q/bin/runuser"
+    status=0
+    Q_DIR=$Q "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        PATH=$2/bin:$PATH
+        vmid=101 phase=pre-start user=alice uid=1000 gid=1000 home=/home/alice
+        base=/run/user/1000/guesthouse run=$2/run slot=1 ram=8G gib=8 unit=guesthouse-daemon-101
+        daemon=$2/daemon memory_mode=memfd memfd_helper=$2/memfd-helper
+        link_dir=$2/links ram_file=$2/links/ram window_file=$2/links/window
+        daemon_env="GUESTHOUSE_AMD_CARD=0000:c4:00.0"
+        check_config() { :; }
+        check_qemu() { :; }
+        check_slot() { :; }
+        clean_up() { :; }
+        check_room() { :; }
+        start_daemon
+    ' sh "$T/functions.sh" "$Q" >"$T/out" 2>&1 || status=$?
+    exit_was 1
+    [ -s "$Q/systemd-run-args" ] || fail "systemd-run wasn't called"
+    ! grep -q '^--uid=' "$Q/systemd-run-args" || fail "memfd root-holder mode must not pass --uid to systemd-run"
+    ! grep -q '^--gid=' "$Q/systemd-run-args" || fail "memfd root-holder mode must not pass --gid to systemd-run"
+    ! grep -qx '/bin/sh' "$Q/systemd-run-args" || fail "memfd root-holder mode should invoke helper directly without /bin/sh"
+    local joined
+    joined=$(tr '\n' ' ' <"$Q/systemd-run-args")
+    case " $joined " in
+        *" -- $Q/memfd-helper --user alice --link-dir $Q/links --log-file $Q/run/daemon.out 1 8 $Q/daemon /run/user/1000/guesthouse "*) ;;
+        *) fail "systemd-run did not invoke root-holder memfd helper as expected: $joined" ;;
+    esac
+    ! grep -q 'GUESTHOUSE_RAM_FILE=' "$Q/systemd-run-args" || fail "memfd mode passed GUESTHOUSE_RAM_FILE"
+    ! grep -q 'GUESTHOUSE_WINDOW_FILE=' "$Q/systemd-run-args" || fail "memfd mode passed GUESTHOUSE_WINDOW_FILE"
+    local card_line slot_line
+    card_line=$(grep -nx -- '--setenv=GUESTHOUSE_AMD_CARD=0000:c4:00.0' "$Q/systemd-run-args" | cut -d: -f1)
+    slot_line=$(grep -nx -- '--setenv=GUESTHOUSE_SLOT=1' "$Q/systemd-run-args" | cut -d: -f1)
+    [ -n "$card_line" ] && [ -n "$slot_line" ] && [ "$card_line" -lt "$slot_line" ] ||
+        fail "daemon_env did not precede hookscript's own GUESTHOUSE_SLOT in memfd mode"
+}
+
+test_memfd_clean_up_removes_links_and_dir() {
+    mkdir -p "$Q/bin" "$Q/links/101" "$Q/run"
+    ln -s /proc/self/fd/13 "$Q/links/101/ram"
+    ln -s /proc/self/fd/12 "$Q/links/101/window"
+    printf '#!/bin/sh\nexit 0\n' >"$Q/bin/systemctl"
+    printf '#!/bin/sh\nexit 0\n' >"$Q/bin/runuser"
+    chmod +x "$Q/bin/systemctl" "$Q/bin/runuser"
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        PATH=$2/bin:$PATH
+        vmid=101 phase=post-stop user=alice unit=guesthouse-daemon-101 run=$2/run
+        memory_mode=memfd link_dir=$2/links/101
+        ram_file=$2/links/101/ram window_file=$2/links/101/window
+        clean_up
+    ' sh "$T/functions.sh" "$Q" >"$T/out" 2>&1 || status=$?
+    exit_was 0
+    [ ! -e "$Q/links/101/ram" ] && [ ! -e "$Q/links/101/window" ] && [ ! -e "$Q/links/101" ] ||
+        fail "clean_up left memfd link directory behind"
+}
+
+test_load_accepts_machine_and_valid_extra_daemon_env() {
+    make_user_stand_ins
+    printf 'user=alice\nslot=2\nram=8G\nmachine=win11\ndaemon_env=GUESTHOUSE_AMD_CARD=0000:c4:00.0\nextra_daemon_env=GUESTHOUSE_VRAM=4G GUESTHOUSE_AMD_VIDEO=1' \
+        >"$Q/101.conf"
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        vmid=101 phase=pre-start conf=$2/101.conf PATH=$2/bin:$PATH
+        load
+        printf "user=%s slot=%s ram=%s daemon_env=%s extra_daemon_env=%s\n" \
+            "$user" "$slot" "$ram" "$daemon_env" "$extra_daemon_env"
+    ' sh "$T/functions.sh" "$Q" >"$T/out" 2>&1 || status=$?
+    exit_was 0
+    said "user=alice slot=2 ram=8G daemon_env=GUESTHOUSE_AMD_CARD=0000:c4:00.0 extra_daemon_env=GUESTHOUSE_VRAM=4G GUESTHOUSE_AMD_VIDEO=1"
+}
+
+test_load_refuses_invalid_extra_daemon_env() {
+    make_user_stand_ins
+    for bad in 'PATH=/tmp' 'GUESTHOUSE_VRAM="4G"' 'GUESTHOUSE_VRAM=4G;id' 'GUESTHOUSE_A=$(id)' 'GUESTHOUSE_=1'; do
+        printf 'user=alice\nslot=1\nram=8G\nextra_daemon_env=%s\n' "$bad" >"$Q/101.conf"
+        status=0
+        "$SHELL_UNDER_TEST" -c '
+            . "$1"
+            vmid=101 phase=pre-start conf=$2/101.conf PATH=$2/bin:$PATH
+            load
+        ' sh "$T/functions.sh" "$Q" >"$T/out" 2>&1 || status=$?
+        exit_was 1
+        said "extra_daemon_env has"
+    done
+}
+
+test_start_daemon_passes_extra_daemon_env_after_daemon_env() {
+    make_user_stand_ins
+    mkdir -p "$Q/run" "$Q/base"
+    printf '#!/bin/sh\nexit 0\n' >"$Q/fake-daemon"
+    printf '#!/bin/sh\nexit 0\n' >"$Q/bin/mountpoint"
+    printf '#!/bin/sh\nshift 3\nexec "$@"\n' >"$Q/bin/runuser"
+    cat >"$Q/bin/systemd-run" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" >"$Q/systemd-run-args"
+exit 1
+EOF
+    chmod +x "$Q/fake-daemon" "$Q/bin/mountpoint" "$Q/bin/runuser" "$Q/bin/systemd-run"
+    printf 'user=alice\nslot=1\nram=8G\nmachine=win11\ndaemon_env=GUESTHOUSE_VRAM=8G GUESTHOUSE_AMD_CARD=0000:c4:00.0\nextra_daemon_env=GUESTHOUSE_VRAM=4G GUESTHOUSE_AMD_VIDEO=1\n' \
+        >"$Q/101.conf"
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        vmid=101 phase=pre-start conf=$2/101.conf PATH=$2/bin:$PATH
+        load
+        daemon=$2/fake-daemon
+        base=$2/base
+        run=$2/run
+        check_config() { :; }
+        check_qemu() { :; }
+        check_slot() { :; }
+        clean_up() { :; }
+        check_room() { :; }
+        start_daemon
+    ' sh "$T/functions.sh" "$Q" >"$T/out" 2>&1 || status=$?
+    exit_was 1
+    [ -s "$Q/systemd-run-args" ] || fail "systemd-run wasn't called"
+    vram_default=$(grep -nx -- '--setenv=GUESTHOUSE_VRAM=8G' "$Q/systemd-run-args" | cut -d: -f1)
+    vram_override=$(grep -nx -- '--setenv=GUESTHOUSE_VRAM=4G' "$Q/systemd-run-args" | cut -d: -f1)
+    card_default=$(grep -nx -- '--setenv=GUESTHOUSE_AMD_CARD=0000:c4:00.0' "$Q/systemd-run-args" | cut -d: -f1)
+    video_extra=$(grep -nx -- '--setenv=GUESTHOUSE_AMD_VIDEO=1' "$Q/systemd-run-args" | cut -d: -f1)
+    slot_own=$(grep -nx -- '--setenv=GUESTHOUSE_SLOT=1' "$Q/systemd-run-args" | cut -d: -f1)
+    [ -n "$vram_default" ] && [ -n "$vram_override" ] && [ "$vram_default" -lt "$vram_override" ] ||
+        fail "extra_daemon_env GUESTHOUSE_VRAM=4G did not follow daemon_env GUESTHOUSE_VRAM=8G"
+    [ -n "$card_default" ] && [ -n "$video_extra" ] && [ "$card_default" -lt "$video_extra" ] ||
+        fail "extra_daemon_env GUESTHOUSE_AMD_VIDEO=1 did not follow daemon_env"
+    [ -n "$video_extra" ] && [ -n "$slot_own" ] && [ "$video_extra" -lt "$slot_own" ] ||
+        fail "daemon_env/extra_daemon_env did not precede hookscript's own GUESTHOUSE_SLOT"
+}
+
+test_load_refuses_reserved_vars_in_daemon_env_and_extra_daemon_env() {
+    make_user_stand_ins
+    local key bad
+    for key in extra_daemon_env daemon_env; do
+        for bad in 'GUESTHOUSE_SLOT=0' 'GUESTHOUSE_RAM=16G' 'GUESTHOUSE_RAM_FILE=/tmp/x' \
+            'GUESTHOUSE_WINDOW_FILE=/tmp/y' 'GUESTHOUSE_PVE_ROOT=/tmp/r' 'GUESTHOUSE_PVE_SETUP_VM=/tmp/s' \
+            'GUESTHOUSE_PVE_MEMFD_RAM_BYTES=4096'; do
+            printf 'user=alice\nslot=1\nram=8G\n%s=%s\n' "$key" "$bad" >"$Q/101.conf"
+            status=0
+            "$SHELL_UNDER_TEST" -c '
+                . "$1"
+                vmid=101 phase=pre-start conf=$2/101.conf PATH=$2/bin:$PATH
+                load
+            ' sh "$T/functions.sh" "$Q" >"$T/out" 2>&1 || status=$?
+            exit_was 1
+            said "$key cannot set reserved variable ${bad%%=*}."
+        done
+    done
+}
+
 # --- Running them ---
 
 tests=("$@")

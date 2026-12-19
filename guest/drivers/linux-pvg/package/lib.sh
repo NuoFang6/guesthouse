@@ -12,7 +12,7 @@
 # offer GL 3 and later and GLES 3 on KosmicKrisp, which has no transform
 # feedback: GL 4.6 and GLES 3.1 instead of GL 2.1 and GLES 2.0.
 PVG_MESA_REPO=https://github.com/ruxnlabs/mesa.git
-PVG_MESA_PIN=0d116bd1a391596e8bc75a4f4575ce70742f52eb
+PVG_MESA_PIN=566a32dfccbcdfbef24ca04301f79f3da510269f
 
 # Kosmodrom's Vulkan driver (kosm-mesa): KosmicKrisp with the bridge kosm, in
 # /opt/kosm-mesa, from the same patched tree as the Mac app's

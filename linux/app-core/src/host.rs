@@ -5,8 +5,10 @@ use crate::failure::Result;
 use crate::guest_memory::NO_ROOM_WORDS;
 use crate::held_memory::used_by_others;
 use crate::machine::{MIN_RAM_GIB, Machine, sorted_names};
+use crate::settings::{Fields, read_prefs, write_prefs};
 use guesthouse_daemon::slot::Slot;
 use rustix::fs::statvfs;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -27,6 +29,11 @@ pub const HOST_KEEPS_LEAST_GIB: u64 = 6;
 pub const HOST_KEEPS_FLOOR_GIB: u64 = 3;
 /// What the host always kept, which on a large PC is plenty.
 pub const HOST_KEEPS_MOST_GIB: u64 = 16;
+/// The share a server keeps. It has no desktop, no browser and no viewer, only the daemons and what the
+/// system runs, so a tenth holds it, and never less than [`HOST_KEEPS_FLOOR_GIB`].
+const SERVER_SHARE_DIVISOR: u64 = 10;
+/// In the preferences: what this PC is for, as [`HostUse`] has it. Missing is a desktop.
+const HOST_USE_FIELD: &str = "host_ram";
 /// What a GPU guest's IO space is counted at when it starts. It's empty then, and fills only as far as
 /// the guest's locked allocations go, so this is several times what a Windows desktop takes. The limit
 /// on what a machine can be given still counts it at [`IO_SPACE_GIB`].
@@ -138,9 +145,49 @@ pub fn physical_cores(root: &Path) -> u32 {
     cores.len() as u32
 }
 
+/// What else this PC's RAM is for, which decides how much of it the machines leave alone. It's the
+/// user's word: a PC can't tell whether someone will sit down at it later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostUse {
+    /// Someone works at it, with a browser and Steam open beside the machines.
+    #[default]
+    Desktop,
+    /// It only runs machines, whether it's a PC of its own or a VM on another host.
+    Server,
+}
+
+impl HostUse {
+    pub const ALL: [Self; 2] = [Self::Desktop, Self::Server];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Server => "server",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|host| host.word().eq_ignore_ascii_case(word))
+    }
+}
+
+/// What the user said this PC is for. A word this build doesn't know is a desktop, which keeps more.
+pub fn host_use(context: &Context) -> HostUse {
+    let prefs = read_prefs(context);
+    prefs.get(HOST_USE_FIELD).and_then(Value::as_str).and_then(HostUse::from_word).unwrap_or_default()
+}
+
+pub fn set_host_use(context: &Context, host: HostUse) -> Result<()> {
+    write_prefs(context, Fields::from_iter([(HOST_USE_FIELD.to_owned(), host.word().into())]))
+}
+
 /// What the host keeps of `total` bytes of RAM.
-pub fn host_keeps(total: u64) -> u64 {
-    (total / HOST_SHARE_DIVISOR).clamp(HOST_KEEPS_LEAST_GIB * GIB, HOST_KEEPS_MOST_GIB * GIB)
+pub fn host_keeps(total: u64, host: HostUse) -> u64 {
+    let (divisor, least) = match host {
+        HostUse::Desktop => (HOST_SHARE_DIVISOR, HOST_KEEPS_LEAST_GIB),
+        HostUse::Server => (SERVER_SHARE_DIVISOR, HOST_KEEPS_FLOOR_GIB),
+    };
+    (total / divisor).clamp(least * GIB, HOST_KEEPS_MOST_GIB * GIB)
 }
 
 /// What a PC offers a GPU machine, and why, all in bytes. It comes from the PC's RAM and what the
@@ -155,9 +202,9 @@ pub struct RamOffer {
 }
 
 impl RamOffer {
-    /// From the PC's RAM and what the other VMs hold.
-    pub fn new(total: u64, others: u64) -> Self {
-        Self { total, keeps: host_keeps(total), others }
+    /// From the PC's RAM, what the other VMs hold, and what else the PC is for.
+    pub fn new(total: u64, others: u64, host: HostUse) -> Self {
+        Self { total, keeps: host_keeps(total, host), others }
     }
 
     /// The most RAM a GPU machine can have, in GiB. On a PC that's short of its share, that's still
@@ -276,7 +323,7 @@ pub fn total_ram(context: &Context) -> u64 {
 
 /// What this PC offers a GPU machine in `slot`. Its own memory, if it's running, counts as free.
 pub fn ram_offer(context: &Context, slot: Slot) -> RamOffer {
-    RamOffer::new(total_ram(context), used_by_others(context, slot))
+    RamOffer::new(total_ram(context), used_by_others(context, slot), host_use(context))
 }
 
 /// Whether `ram_bytes` of guest RAM fits in what's really free now. The page cache and the programs
@@ -329,7 +376,7 @@ pub fn host_ram_limit(context: &Context) -> Result<u64> {
 /// The most RAM a machine with no GPU can have: ordinary memory, which swap can back.
 pub fn plain_ram_limit(context: &Context) -> u64 {
     let total = total_ram(context);
-    (total.saturating_sub(host_keeps(total)) / GIB).max(1)
+    (total.saturating_sub(host_keeps(total, host_use(context))) / GIB).max(1)
 }
 
 /// The most RAM this machine can have. A GPU machine that's running counts its own as free.
@@ -446,52 +493,112 @@ mod tests {
 
     #[test]
     fn the_host_keeps_a_quarter_but_never_less_than_a_desktop_needs_or_more_than_it_did() {
-        assert_eq!(host_keeps(sold_with(16)), HOST_KEEPS_LEAST_GIB * GIB);
-        assert_eq!(host_keeps(32 * GIB), 8 * GIB);
-        assert_eq!(host_keeps(91 * GIB), HOST_KEEPS_MOST_GIB * GIB);
+        assert_eq!(host_keeps(sold_with(16), HostUse::Desktop), HOST_KEEPS_LEAST_GIB * GIB);
+        assert_eq!(host_keeps(32 * GIB, HostUse::Desktop), 8 * GIB);
+        assert_eq!(host_keeps(91 * GIB, HostUse::Desktop), HOST_KEEPS_MOST_GIB * GIB);
+    }
+
+    #[test]
+    fn a_server_keeps_a_tenth_and_never_less_than_the_floor() {
+        assert_eq!(host_keeps(16 * GIB, HostUse::Server), HOST_KEEPS_FLOOR_GIB * GIB);
+        assert_eq!(host_keeps(60 * GIB, HostUse::Server), 6 * GIB);
+        assert_eq!(host_keeps(512 * GIB, HostUse::Server), HOST_KEEPS_MOST_GIB * GIB);
+        for total in [8, 16, 30, 64, 128, 512] {
+            assert!(
+                host_keeps(total * GIB, HostUse::Server) <= host_keeps(total * GIB, HostUse::Desktop),
+                "a server never keeps more than a desktop: {total} GiB"
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_has_room_for_a_second_machine_where_a_desktop_has_not() {
+        // 32 GB in the PC, and a 16 GiB machine running with some of its IO space filled.
+        let (total, others) = (30 * GIB + GIB / 3, 16 * GIB + GIB * 2 / 3);
+        assert_eq!(RamOffer::new(total, others, HostUse::Desktop).limit_gib(), 4);
+        let server = RamOffer::new(total, others, HostUse::Server);
+        assert_eq!(server.limit_gib(), 8);
+        assert!(server.explanation(4).contains("keeps 4 GiB for itself"), "{}", server.explanation(4));
+    }
+
+    #[test]
+    fn what_the_pc_is_for_is_the_users_word_and_a_desktop_until_then() {
+        let scratch = Scratch::new();
+        let mut context = crate::testing::scratch_context(&scratch);
+        context.ram_limit = None;
+        context.meminfo = scratch.write("meminfo", "MemTotal: 31457280 kB\nMemAvailable: 26214400 kB\n");
+        assert_eq!(host_use(&context), HostUse::Desktop);
+        assert_eq!((host_ram_limit(&context).unwrap(), plain_ram_limit(&context)), (20, 22));
+        write_prefs(&context, Fields::from_iter([("width".to_owned(), 800.into())])).unwrap();
+        set_host_use(&context, HostUse::Server).unwrap();
+        assert_eq!(host_use(&context), HostUse::Server);
+        assert_eq!(read_prefs(&context)["width"], 800, "the other preferences stay");
+        assert_eq!((host_ram_limit(&context).unwrap(), plain_ram_limit(&context)), (25, 27));
+        write_prefs(&context, Fields::from_iter([(HOST_USE_FIELD.to_owned(), "mainframe".into())])).unwrap();
+        assert_eq!(host_use(&context), HostUse::Desktop, "a word it doesn't know keeps more");
+    }
+
+    #[test]
+    fn a_server_is_still_held_to_what_is_free_at_a_start() {
+        let scratch = Scratch::new();
+        let mut context = crate::testing::scratch_context(&scratch);
+        context.ram_limit = None;
+        context.meminfo = scratch.write("meminfo", "MemTotal: 31457280 kB\nMemAvailable: 8388608 kB\n");
+        set_host_use(&context, HostUse::Server).unwrap();
+        assert!(fits_now(&context, 8 * GIB).is_some(), "8 GiB free can't hold 8 with 2 beside it");
+        assert_eq!(fits_now(&context, 6 * GIB), None);
     }
 
     #[test]
     fn what_a_pc_offers_follows_its_ram() {
-        assert_eq!(RamOffer::new(sold_with(16), 0).limit_gib(), 7, "a 16 GB PC");
-        assert_eq!(RamOffer::new(30 * GIB, 0).limit_gib(), 20, "issue 9's PC");
-        assert_eq!(RamOffer::new(sold_with(32), 0).limit_gib(), 21);
-        assert_eq!(RamOffer::new(91 * GIB, 0).limit_gib(), 73);
-        assert_eq!(RamOffer::new(40 * GIB, 0).limit_gib(), 28, "the host keeps its share");
-        assert_eq!(RamOffer::new(sold_with(8), 0).limit_gib(), 0);
+        assert_eq!(RamOffer::new(sold_with(16), 0, HostUse::Desktop).limit_gib(), 7, "a 16 GB PC");
+        assert_eq!(RamOffer::new(30 * GIB, 0, HostUse::Desktop).limit_gib(), 20, "issue 9's PC");
+        assert_eq!(RamOffer::new(sold_with(32), 0, HostUse::Desktop).limit_gib(), 21);
+        assert_eq!(RamOffer::new(91 * GIB, 0, HostUse::Desktop).limit_gib(), 73);
+        assert_eq!(RamOffer::new(40 * GIB, 0, HostUse::Desktop).limit_gib(), 28, "the host keeps its share");
+        assert_eq!(RamOffer::new(sold_with(8), 0, HostUse::Desktop).limit_gib(), 0);
     }
 
     #[test]
     fn a_low_offer_says_why_and_what_to_do() {
-        let small = RamOffer::new(sold_with(8), 0).explanation(4);
+        let small = RamOffer::new(sold_with(8), 0, HostUse::Desktop).explanation(4);
         assert!(
             small.starts_with("A GPU machine needs at least 4 GiB, and this PC can give one 0 GiB."),
             "{small}"
         );
         assert!(small.contains("This PC has 7 GiB of RAM and keeps 6 GiB for itself."), "{small}");
         assert!(small.ends_with("needs a PC with more RAM."), "{small}");
-        let crowded = RamOffer::new(16 * GIB, 6 * GIB).explanation(4);
+        let crowded = RamOffer::new(16 * GIB, 6 * GIB, HostUse::Desktop).explanation(4);
         assert!(
             crowded.contains("the VMs running hold 6 GiB")
                 && crowded.ends_with("Stop another VM to make room.")
         );
-        let fine = RamOffer::new(30 * GIB, 0).explanation(4);
+        let fine = RamOffer::new(30 * GIB, 0, HostUse::Desktop).explanation(4);
         assert!(fine.starts_with("Up to 20 GiB. This PC has 30 GiB of RAM and keeps 8 GiB"), "{fine}");
         assert!(!fine.contains("/dev/shm"), "{fine}");
     }
 
     #[test]
     fn a_pc_short_of_its_share_keeps_less_so_the_least_machine_fits() {
-        let issue_197 = RamOffer::new(11 * GIB + GIB / 2, 0);
+        let issue_197 = RamOffer::new(11 * GIB + GIB / 2, 0, HostUse::Desktop);
         assert!(issue_197.tight(4));
         assert_eq!(issue_197.limit_gib(), 4);
         let said = issue_197.explanation(4);
         assert!(said.starts_with("4 GiB, the least") && said.contains("keeps only about 5 GiB"), "{said}");
         let field = RamField::new(issue_197.limit_gib(), 4, 16, said);
         assert_eq!((field.fits, field.value), (true, 4));
-        assert!(!RamOffer::new(sold_with(8), 0).tight(4), "an 8 GB PC can't keep its floor beside 4 GiB");
-        assert!(!RamOffer::new(sold_with(16), 0).tight(4), "a 16 GB PC has room with its share");
-        assert!(!RamOffer::new(16 * GIB, 6 * GIB).tight(4), "another VM's RAM still counts");
+        assert!(
+            !RamOffer::new(sold_with(8), 0, HostUse::Desktop).tight(4),
+            "an 8 GB PC can't keep its floor beside 4 GiB"
+        );
+        assert!(
+            !RamOffer::new(sold_with(16), 0, HostUse::Desktop).tight(4),
+            "a 16 GB PC has room with its share"
+        );
+        assert!(
+            !RamOffer::new(16 * GIB, 6 * GIB, HostUse::Desktop).tight(4),
+            "another VM's RAM still counts"
+        );
     }
 
     #[test]
@@ -561,7 +668,7 @@ mod tests {
 
     #[test]
     fn the_other_vms_count() {
-        assert_eq!(RamOffer::new(91 * GIB, 17 * GIB).limit_gib(), 56);
-        assert_eq!(RamOffer::new(40 * GIB, 20 * GIB).limit_gib(), 8);
+        assert_eq!(RamOffer::new(91 * GIB, 17 * GIB, HostUse::Desktop).limit_gib(), 56);
+        assert_eq!(RamOffer::new(40 * GIB, 20 * GIB, HostUse::Desktop).limit_gib(), 8);
     }
 }

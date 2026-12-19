@@ -172,7 +172,7 @@
     <a class="stat" href="#apt"><span class="stat-label">apt</span><strong class="stat-val">Debian &amp; Ubuntu</strong><span class="stat-detail">Debian 13, Ubuntu 24.04+</span></a>
     <a class="stat" href="#dnf"><span class="stat-label">dnf</span><strong class="stat-val">Fedora</strong><span class="stat-detail">Fedora signed repository</span></a>
     <a class="stat" href="#pacman"><span class="stat-label">pacman</span><strong class="stat-val">Arch</strong><span class="stat-detail">Arch Linux repository</span></a>
-    <a class="stat" href="#proxmox"><span class="stat-label">apt</span><strong class="stat-val">Proxmox VE</strong><span class="stat-detail">GPU-PV pve-qemu-kvm builds</span></a>
+    <a class="stat" href="#proxmox"><span class="stat-label">apt</span><strong class="stat-val">Proxmox VE</strong><span class="stat-detail">One-line setup &amp; pve-qemu-kvm</span></a>
   </section>
 
   <div class="grid">
@@ -207,7 +207,9 @@
       <h2>Proxmox VE</h2>
       <span class="chip">pve-qemu-kvm</span>
     </div>
-    <p class="card-note">A <code>pve-qemu-kvm</code> with the GPU-PV devices, as root on the host. This is the <code>stable</code> suite. Write <code>testing</code> in its place for the newest build.</p>
+    <p class="card-note">Set up a Proxmox VE 9 host as root at a terminal, with the repository and interactive assistant:</p>
+    <pre>{{PROXMOX_ONELINE}}</pre>
+    <p class="card-note">Or add the repository and GPU-PV <code>pve-qemu-kvm</code> by hand as root. This is the <code>stable</code> suite. Write <code>testing</code> in its place for the newest build.</p>
     <pre>{{PROXMOX}}</pre>
   </section>
 

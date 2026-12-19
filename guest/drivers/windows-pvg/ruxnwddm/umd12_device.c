@@ -291,7 +291,9 @@ static void APIENTRY destroy_queue12(D3D12DDI_HDEVICE h, D3D12DDI_HCOMMANDQUEUE 
 	if (!q)
 		return;
 	umd12_queue_drain(q);
+	umd12_q_write_release_all(q);
 	umd12_async_queue_stop(q);
+	umd_frame_cap_end(&q->frame_cap);
 	for (UINT i = 0; i < UMD12_OWN_SLOTS; i++)
 		if (q->overlay[i].upload)
 			ID3D12Resource_Release(q->overlay[i].upload);
@@ -701,6 +703,7 @@ static void APIENTRY create_rtv12(D3D12DDI_HDEVICE h,
 		return;
 	}
 	ID3D12Device_CreateRenderTargetView(dev->inner, r ? r->inner : NULL, &d, hdst);
+	umd12_surf_rtv_set(dev, (SIZE_T)dst.ptr, r ? r->surface_token : 0);
 	umd12_views_set((SIZE_T)dst.ptr, UMD12_VIEW_RTV, r, args->Format,
 			args->ResourceDimension == D3D12DDI_RD_TEXTURE2D ? args->Tex2D.MipSlice : 0,
 			args->ResourceDimension == D3D12DDI_RD_TEXTURE2D ? args->Tex2D.FirstArraySlice : 0);
@@ -824,6 +827,8 @@ static void APIENTRY copy_descriptors_simple12(D3D12DDI_HDEVICE h, UINT count,
 	umd12_count(UMD12_ST_DESC_COPIED, count);
 	ID3D12Device_CopyDescriptorsSimple(dev->inner, count, hdst, hsrc,
 					   (D3D12_DESCRIPTOR_HEAP_TYPE)type);
+	if (type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_RTV)
+		umd12_surf_rtv_copy_simple(dev, (SIZE_T)dst.ptr, (SIZE_T)src.ptr, count);
 	umd12_views_copy((SIZE_T)dst.ptr, 0, (SIZE_T)src.ptr, 0, count);
 }
 

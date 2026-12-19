@@ -132,4 +132,5 @@ const struct drm_ioctl_desc pvg_ioctls[PVG_IOCTL_COUNT] = {
 	DRM_IOCTL_DEF_DRV(PVG_BYPASS_WAIT, pvg_kosm_wait_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(PVG_BYPASS_FENCE, pvg_kosm_fence_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(PVG_BYPASS_GATE, pvg_kosm_gate_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(PVG_KOSM_FENCE_INFO, pvg_kosm_fence_info_ioctl, DRM_RENDER_ALLOW),
 };

@@ -72,15 +72,15 @@ void kosm_region_free(struct kref *ref)
 		drm_gem_object_put(region->obj);
 	} else {
 		if (region->pieces.count) {
-			kosm_count(kosm, &kosm->counts.piece_bytes, -region->size);
-			kosm_count(kosm, &kosm->counts.pieces, -(u64)region->pieces.count);
+			kosm_count(kosm, &kosm->counts.piece_bytes, -(s64)region->size);
+			kosm_count(kosm, &kosm->counts.pieces, -(s64)region->pieces.count);
 			kosm_pieces_free(&region->pieces);
 		} else {
 			dma_free_pages(&kosm->pvg->pdev->dev, region->size, region->pages,
 				       region->dma, DMA_BIDIRECTIONAL);
 		}
 		WRITE_ONCE(kosm->alloc_full, false);
-		kosm_count(kosm, &kosm->counts.region_bytes, -region->size);
+		kosm_count(kosm, &kosm->counts.region_bytes, -(s64)region->size);
 	}
 	kfree(region);
 	kref_put(&ctx->ref, kosm_ctx_free);
@@ -169,7 +169,7 @@ static struct pvg_kosm *kosm_ctx_end(struct pvg_file *priv)
 	spin_lock_irqsave(&kosm->ctx_lock, flags);
 	kosm->ctx[ctx->index] = NULL;
 	spin_unlock_irqrestore(&kosm->ctx_lock, flags);
-	kosm_ctx_wake(ctx, -ECANCELED);
+	kosm_ctx_wake(ctx, -ECANCELED, true);
 
 	mutex_lock(&ctx->lock);
 	ctx->closed = true;

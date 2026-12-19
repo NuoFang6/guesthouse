@@ -51,6 +51,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
+#include <linux/version.h>
 
 #include "pvg_kosm.h"
 
@@ -77,7 +78,7 @@ static void kosm_set_gone(struct pvg_kosm *kosm)
 
 bool kosm_helper_gone(struct pvg_kosm *kosm)
 {
-	if (READ_ONCE(kosm->gone))
+	if (smp_load_acquire(&kosm->gone))
 		return true;
 	if (READ_ONCE(kosm->dev->helper_state) == KOSM_HELPER_GONE ||
 	    READ_ONCE(kosm->dev->helper_epoch) != READ_ONCE(kosm->helper_epoch)) {
@@ -95,6 +96,15 @@ void kosm_ring_doorbell(struct pvg_kosm *kosm)
 		writel(1, kosm->bar);
 		kosm_count(kosm, &kosm->counts.doorbells, 1);
 	}
+}
+
+/* Deferred doorbell kick from hardirq/fence-signal context (gates). */
+static void kosm_doorbell_work(struct work_struct *work)
+{
+	struct pvg_kosm *kosm = container_of(work, struct pvg_kosm, doorbell_work);
+
+	if (!kosm_helper_gone(kosm))
+		kosm_ring_doorbell(kosm);
 }
 
 /*
@@ -206,16 +216,53 @@ static void kosm_mark_gone(struct pvg_kosm *kosm)
 		if (!ctx)
 			continue;
 		WRITE_ONCE(ctx->hdr->state, KOSM_STATE_HELPER_GONE);
-		kosm_ctx_wake(ctx, -ENODEV);
+		kosm_ctx_wake(ctx, -ENODEV, true);
 	}
 	spin_unlock_irqrestore(&kosm->ctx_lock, flags);
 	mod_delayed_work(PVG_SYSTEM_WQ, &kosm->reap_work, 0);
+	if (kosm->surfaces && !list_empty(&kosm->surfaces_dying))
+		mod_delayed_work(PVG_SYSTEM_WQ, &kosm->surfaces_work, 0);
+}
+
+/* Whether any region or closed context in the reap list has an answer now. */
+static bool kosm_reap_ready(struct pvg_kosm *kosm)
+{
+	u32 epoch = READ_ONCE(kosm->helper_epoch);
+	struct kosm_reap *entry;
+	bool ready = false;
+
+	if (list_empty(&kosm->reap))
+		return false;
+	spin_lock(&kosm->reap_lock);
+	list_for_each_entry(entry, &kosm->reap, link) {
+		if (entry->kind == KOSM_REAP_CONTEXT) {
+			struct pvg_kosm_ctx *ctx =
+				container_of(entry, struct pvg_kosm_ctx, reap);
+
+			if (ctx->epoch != epoch || kosm_kctx_closed(ctx)) {
+				ready = true;
+				break;
+			}
+		} else {
+			struct pvg_kosm_region *region =
+				container_of(entry, struct pvg_kosm_region, reap);
+
+			if (region->ctx->epoch != epoch ||
+			    kosm_kctx_free_done(region->ctx) >= region->free_seq ||
+			    kosm_kctx_closed(region->ctx)) {
+				ready = true;
+				break;
+			}
+		}
+	}
+	spin_unlock(&kosm->reap_lock);
+	return ready;
 }
 
 /*
- * Vector 2. It carries no data: every context someone waits in is woken and
- * checks again. QEMU raises it too when the helper has gone, with
- * helper_state GONE in the device page.
+ * Vector 2. It carries no data: contexts with waiters or fences are checked
+ * for progress and woken only when a host counter moved. QEMU raises it too
+ * when the helper has gone, with helper_state GONE in the device page.
  */
 static irqreturn_t pvg_kosm_irq(int irq, void *data)
 {
@@ -229,9 +276,13 @@ static irqreturn_t pvg_kosm_irq(int irq, void *data)
 		schedule_work(&kosm->restart_work);
 		return IRQ_HANDLED;
 	}
+	if (READ_ONCE(kosm->irq_armed)) {
+		WRITE_ONCE(kosm->kb->irq_state, KOSM_IRQ_ARMED);
+		smp_mb();
+	}
 	pvg_kosm_display_irq(kosm);
 	pvg_kosm_surfaces_irq(kosm);
-	if (!list_empty(&kosm->reap))
+	if (kosm_reap_ready(kosm))
 		mod_delayed_work(PVG_SYSTEM_WQ, &kosm->reap_work, 0);
 	spin_lock(&kosm->ctx_lock);
 	for (i = 0; i < KOSM_MAX_CONTEXTS; i++) {
@@ -239,14 +290,13 @@ static irqreturn_t pvg_kosm_irq(int irq, void *data)
 
 		if (!ctx || !(READ_ONCE(kosm->kb->ctx_wait[i]) & ~KOSM_WAIT_CLOSE))
 			continue;
-		kosm_ctx_wake(ctx, 0);
-		woken++;
+		if (kosm_ctx_wake(ctx, 0, false))
+			woken++;
 	}
 	spin_unlock(&kosm->ctx_lock);
-	spin_lock(&kosm->counts_lock);
-	kosm->counts.irqs++;
-	kosm->counts.woken += woken;
-	spin_unlock(&kosm->counts_lock);
+	atomic64_inc(&kosm->counts.irqs);
+	if (woken)
+		atomic64_add(woken, &kosm->counts.woken);
 	return IRQ_HANDLED;
 }
 
@@ -263,9 +313,10 @@ static void kosm_reap(struct work_struct *work)
 	bool gone = kosm_helper_gone(kosm);
 	LIST_HEAD(done);
 	struct list_head *pos, *next;
+	unsigned long flags;
 	bool left;
 
-	spin_lock(&kosm->reap_lock);
+	spin_lock_irqsave(&kosm->reap_lock, flags);
 	list_for_each_safe(pos, next, &kosm->reap) {
 		struct kosm_reap *entry = list_entry(pos, struct kosm_reap, link);
 		bool let_go = gone;
@@ -289,7 +340,7 @@ static void kosm_reap(struct work_struct *work)
 			list_move_tail(pos, &done);
 	}
 	left = !list_empty(&kosm->reap);
-	spin_unlock(&kosm->reap_lock);
+	spin_unlock_irqrestore(&kosm->reap_lock, flags);
 
 	list_for_each_safe(pos, next, &done) {
 		struct kosm_reap *entry = list_entry(pos, struct kosm_reap, link);
@@ -317,9 +368,11 @@ static void kosm_reap(struct work_struct *work)
 
 void kosm_reap_add(struct pvg_kosm *kosm, struct kosm_reap *entry)
 {
-	spin_lock(&kosm->reap_lock);
+	unsigned long flags;
+
+	spin_lock_irqsave(&kosm->reap_lock, flags);
 	list_add_tail(&entry->link, &kosm->reap);
-	spin_unlock(&kosm->reap_lock);
+	spin_unlock_irqrestore(&kosm->reap_lock, flags);
 	schedule_delayed_work(&kosm->reap_work, msecs_to_jiffies(KOSM_REAP_MS));
 }
 
@@ -346,9 +399,7 @@ static void kosm_fence_limit(struct work_struct *work)
 		if (late) {
 			WRITE_ONCE(ctx->hdr->error, KOSM_ERR_TIMEOUT);
 			WRITE_ONCE(ctx->hdr->state, KOSM_STATE_LOST);
-			spin_lock(&kosm->counts_lock);
-			kosm->counts.fences_late += ctx->fence_count;
-			spin_unlock(&kosm->counts_lock);
+			atomic64_add(ctx->fence_count, &kosm->counts.fences_late);
 			kosm_ctx_signal_locked(ctx, -ETIMEDOUT);
 		}
 		spin_unlock(&ctx->wait_lock);
@@ -369,6 +420,7 @@ static void kosm_fence_limit(struct work_struct *work)
 
 static void kosm_blocks_init(struct pvg_kosm *kosm)
 {
+	WRITE_ONCE(kosm->irq_armed, false);
 	memset(kosm->dev, 0, KOSM_HOST_PAGE);
 	memset(kosm->kb, 0, KOSM_KBLOCK_BYTES);
 	kosm->kb->magic = KOSM_MAGIC;
@@ -473,8 +525,17 @@ static void kosm_restart(struct work_struct *work)
 	WRITE_ONCE(kosm->helper_epoch, READ_ONCE(kosm->dev->helper_epoch));
 	ret = pvg_kosm_surfaces_again(kosm);
 	if (!ret) {
+		bool irq_armed = !!(features & KOSM_FEATURE_IRQ_ARMED);
+
 		pvg_kosm_display_reset(kosm);
-		WRITE_ONCE(kosm->gone, false);
+		WRITE_ONCE(kosm->show_wait, kosm->display && (features & KOSM_FEATURE_SHOW_WAIT));
+		WRITE_ONCE(kosm->queue_wait_ctx, (features & KOSM_FEATURE_QUEUE_WAIT_CTX) != 0);
+		WRITE_ONCE(kosm->irq_armed, irq_armed);
+		smp_store_release(&kosm->gone, false);
+		if (irq_armed) {
+			smp_store_release(&kosm->kb->irq_state, KOSM_IRQ_ARMED);
+			smp_mb();
+		}
 	}
 	mutex_unlock(&kosm->kring_lock);
 	mutex_unlock(&kosm->surfaces_lock);
@@ -548,10 +609,10 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 	mutex_init(&kosm->lock);
 	spin_lock_init(&kosm->ctx_lock);
 	spin_lock_init(&kosm->reap_lock);
-	spin_lock_init(&kosm->counts_lock);
 	INIT_LIST_HEAD(&kosm->reap);
 	INIT_DELAYED_WORK(&kosm->reap_work, kosm_reap);
 	INIT_DELAYED_WORK(&kosm->fence_work, kosm_fence_limit);
+	INIT_WORK(&kosm->doorbell_work, kosm_doorbell_work);
 	INIT_WORK(&kosm->restart_work, kosm_restart);
 
 	kosm->irq = pci_irq_vector(pdev, KOSM_VECTOR);
@@ -575,14 +636,22 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 			 KOSM_VERSION_MAJOR, KOSM_VERSION_MINOR);
 		goto none;
 	}
+	kosm->queue_wait_ctx =
+		(READ_ONCE(kosm->dev->caps.features) & KOSM_FEATURE_QUEUE_WAIT_CTX) != 0;
 	pvg_kosm_display_init(kosm);
 	pvg_kosm_surfaces_init(kosm);
+	if (READ_ONCE(kosm->dev->caps.features) & KOSM_FEATURE_IRQ_ARMED) {
+		WRITE_ONCE(kosm->irq_armed, true);
+		smp_store_release(&kosm->kb->irq_state, KOSM_IRQ_ARMED);
+		smp_mb();
+	}
 	pvg->kosm = kosm;
-	dev_info(&pdev->dev, "kosm: up, helper %u.%u, epoch %u%s, answered in %u ms\n",
+	dev_info(&pdev->dev, "kosm: up, helper %u.%u, epoch %u%s%s, answered in %u ms\n",
 		 kosm->helper_version >> 16, kosm->helper_version & 0xffff, kosm->helper_epoch,
 		 kosm->display_all ? (kosm->surfaces ? ", can be the whole display and keep surfaces" :
 				      ", can be the whole display") :
-		 kosm->display ? ", shows surfaces" : "", ms);
+		 kosm->display ? ", shows surfaces" : "",
+		 kosm->irq_armed ? ", irq_armed" : "", ms);
 	return 0;
 
 none:
@@ -606,15 +675,41 @@ void pvg_kosm_leave(struct pvg_device *pvg)
 void pvg_kosm_remove(struct pvg_device *pvg)
 {
 	struct pvg_kosm *kosm = pvg->kosm;
+	unsigned int i;
 
 	if (!kosm)
 		return;
+	WRITE_ONCE(kosm->leaving, true);
 	/* While vector 2 still comes: the helper's last answers. */
 	pvg_kosm_surfaces_exit(kosm);
 	free_irq(kosm->irq, kosm);
 	cancel_work_sync(&kosm->restart_work);
 	cancel_delayed_work_sync(&kosm->fence_work);
 	cancel_delayed_work_sync(&kosm->reap_work);
+	/* Quiesce any external fence gate callbacks still attached to open
+	 * contexts before disabling doorbell_work and unmapping MMIO. */
+	for (i = 0; i < KOSM_MAX_CONTEXTS; i++) {
+		struct pvg_kosm_ctx *ctx;
+		unsigned long flags;
+
+		spin_lock_irqsave(&kosm->ctx_lock, flags);
+		ctx = kosm->ctx[i];
+		if (ctx && !kref_get_unless_zero(&ctx->ref))
+			ctx = NULL;
+		spin_unlock_irqrestore(&kosm->ctx_lock, flags);
+		if (ctx) {
+			kosm_ctx_drop_gates(ctx);
+			kref_put(&ctx->ref, kosm_ctx_free);
+		}
+	}
+	/* Final synchronous drain after IRQ, restart, reap, and gates are quiet. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+	disable_delayed_work_sync(&kosm->surfaces_work);
+	disable_work_sync(&kosm->doorbell_work);
+#else
+	cancel_delayed_work_sync(&kosm->surfaces_work);
+	cancel_work_sync(&kosm->doorbell_work);
+#endif
 	pvg_kosm_display_exit(kosm);
 	/*
 	 * Files are closed by now (DRM keeps the module while one is open).
@@ -705,33 +800,47 @@ static void kosm_show_ctx(struct seq_file *m, struct pvg_kosm *kosm, unsigned in
 void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg)
 {
 	struct pvg_kosm *kosm = pvg->kosm;
-	struct pvg_kosm_counts c;
 	unsigned int open;
 
 	if (!kosm) {
 		seq_puts(m, "kosm: off\n");
 		return;
 	}
-	spin_lock_irq(&kosm->counts_lock);
-	c = kosm->counts;
-	spin_unlock_irq(&kosm->counts_lock);
 	mutex_lock(&kosm->lock);
 	open = bitmap_weight(kosm->used, KOSM_MAX_CONTEXTS);
 	mutex_unlock(&kosm->lock);
-	seq_printf(m, "kosm: helper %u.%u epoch %u%s, contexts %u, kring head %llu tail %llu\n",
+	seq_printf(m, "kosm: helper %u.%u epoch %u%s, irq_armed %s, contexts %u, kring head %llu tail %llu\n",
 		   kosm->helper_version >> 16, kosm->helper_version & 0xffff, kosm->helper_epoch,
-		   kosm_helper_gone(kosm) ? " GONE" : "", open,
+		   kosm_helper_gone(kosm) ? " GONE" : "",
+		   READ_ONCE(kosm->irq_armed) ? "on" : "off", open,
 		   kosm->kring_head, READ_ONCE(kosm->kb->kring_tail));
 
 	seq_printf(m, "kosm: irqs %llu woken %llu, waits %llu slept %llu timeouts %llu, kernel doorbells %llu\n",
-		   c.irqs, c.woken, c.waits, c.slept, c.timeouts, c.doorbells);
-	seq_printf(m, "kosm: regions %llu (%llu bytes now, %llu refused), kring records %llu room waits %llu, fences %llu late %llu\n",
-		   c.regions, c.region_bytes, c.region_fails, c.kring_records,
-		   c.kring_room_waits, c.fences, c.fences_late);
+		   (u64)atomic64_read(&kosm->counts.irqs),
+		   (u64)atomic64_read(&kosm->counts.woken),
+		   (u64)atomic64_read(&kosm->counts.waits),
+		   (u64)atomic64_read(&kosm->counts.slept),
+		   (u64)atomic64_read(&kosm->counts.timeouts),
+		   (u64)atomic64_read(&kosm->counts.doorbells));
+	seq_printf(m, "kosm: regions %llu (%llu bytes now, %llu refused), kring records %llu room waits %llu, fences %llu late %llu, ctx_waits %llu\n",
+		   (u64)atomic64_read(&kosm->counts.regions),
+		   (u64)atomic64_read(&kosm->counts.region_bytes),
+		   (u64)atomic64_read(&kosm->counts.region_fails),
+		   (u64)atomic64_read(&kosm->counts.kring_records),
+		   (u64)atomic64_read(&kosm->counts.kring_room_waits),
+		   (u64)atomic64_read(&kosm->counts.fences),
+		   (u64)atomic64_read(&kosm->counts.fences_late),
+		   (u64)atomic64_read(&kosm->counts.ctx_waits));
 	seq_printf(m, "kosm: allocations retried %llu won %llu, refused at once %llu, contexts ended with their owner %llu\n",
-		   c.alloc_retried, c.alloc_won, c.alloc_full, c.owner_ends);
+		   (u64)atomic64_read(&kosm->counts.alloc_retried),
+		   (u64)atomic64_read(&kosm->counts.alloc_won),
+		   (u64)atomic64_read(&kosm->counts.alloc_full),
+		   (u64)atomic64_read(&kosm->counts.owner_ends));
 	seq_printf(m, "kosm: in pieces %llu bytes now in %llu runs (%llu regions so far), pieces not had %llu\n",
-		   c.piece_bytes, c.pieces, c.piece_regions, c.piece_fails);
+		   (u64)atomic64_read(&kosm->counts.piece_bytes),
+		   (u64)atomic64_read(&kosm->counts.pieces),
+		   (u64)atomic64_read(&kosm->counts.piece_regions),
+		   (u64)atomic64_read(&kosm->counts.piece_fails));
 	seq_printf(m, "kosm: the Mac holds %llu bytes for all contexts, %llu of them private\n",
 		   READ_ONCE(kosm->dev->allocated_bytes), READ_ONCE(kosm->dev->private_bytes));
 	pvg_kosm_display_debug(m, kosm);

@@ -256,6 +256,7 @@ int pvg_kosm_surfaces_again(struct pvg_kosm *kosm)
 		kosm->surfaces_freed++;
 	}
 	kosm->surface_frees = 0;
+	WRITE_ONCE(kosm->surface_free_done, 0);
 	list_for_each_entry(surface, &kosm->surfaces_live, link) {
 		struct kosm_k_surface_new record =
 			kosm_surface_record(surface, surface->id & ~KOSM_SURFACE_OWN);
@@ -280,17 +281,25 @@ void pvg_kosm_surface_show_again(struct pvg_device *pvg)
 	mutex_lock(&kosm->surfaces_lock);
 	list_for_each_entry(surface, &kosm->surfaces_live, link) {
 		if (surface->id == id) {
-			pvg_kosm_display_show(pvg, surface);
+			pvg_kosm_display_show(pvg, surface, NULL);
 			break;
 		}
 	}
 	mutex_unlock(&kosm->surfaces_lock);
 }
 
-/* Vector 2: an answer may have come. */
+/* Vector 2: poke the reaper only when free_done actually advanced. */
 void pvg_kosm_surfaces_irq(struct pvg_kosm *kosm)
 {
-	if (kosm->surfaces && !list_empty(&kosm->surfaces_dying))
+	u64 done;
+
+	if (!kosm->surfaces)
+		return;
+	done = READ_ONCE(kosm_surfaces_line(kosm)->free_done);
+	if (done == READ_ONCE(kosm->surface_free_done))
+		return;
+	WRITE_ONCE(kosm->surface_free_done, done);
+	if (!list_empty(&kosm->surfaces_dying))
 		mod_delayed_work(PVG_SYSTEM_WQ, &kosm->surfaces_work, 0);
 }
 

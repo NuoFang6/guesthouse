@@ -18,13 +18,16 @@ Pin-Priority: 1001
 Package: pve-qemu-kvm
 Pin: release o=Proxmox
 Pin-Priority: -1'
+APT_HOOK_CONF_TEXT='DPkg::Pre-Install-Pkgs { "/usr/share/guesthouse-pve/guesthouse-pve-apt-hook.sh || { test ! -e /usr/share/guesthouse-pve/guesthouse-pve-apt-hook.sh && cat >/dev/null; }"; };
+DPkg::Tools::Options::/usr/share/guesthouse-pve/guesthouse-pve-apt-hook.sh::Version "2";'
 
 # A host as host leaves it, with Proxmox's own QEMU, 11.1.3-4: pkg.ruxn.com/proxmox's testing in host's
 # file, host's pin and the key. apt's dry run of pve-qemu-kvm takes testing's +gpupv2, which has what
 # setup-vm.sh writes, and installing it puts in its QEMU and the policy with the 1001 pin.
 make_qemu_host() {
     b=$T/bin
-    mkdir -p "$R/etc/apt/sources.list.d" "$R/etc/apt/keyrings" "$R/var/log" "$S/new"
+    mkdir -p "$R/etc/apt/sources.list.d" "$R/etc/apt/keyrings" "$R/usr/share/guesthouse-pve" "$R/var/log" "$S/new"
+    install -m 0755 "$REPO/packaging/proxmox/guesthouse-pve-apt-hook.sh" "$R/usr/share/guesthouse-pve/guesthouse-pve-apt-hook.sh"
     printf 'made-up key %s\n' "$(cat "$S/key")" >"$R/etc/apt/keyrings/ruxn-pkg.gpg"
     printf 'Types: deb\nURIs: https://pkg.ruxn.com/proxmox\nSuites: testing\nComponents: main\nSigned-By: /etc/apt/keyrings/ruxn-pkg.gpg\n' \
         >"$R/etc/apt/sources.list.d/guesthouse-gpupv.sources"
@@ -132,9 +135,11 @@ test_qemu_plans_the_repository_s_build_in_a_dry_run_and_changes_nothing() {
     said " 1. Write /etc/apt/preferences.d/guesthouse-gpupv anew: pve-qemu-kvm from pkg.ruxn.com/proxmox at 1001"
     said "host's pin there, which keeps the repository's out at -1, is kept as /etc/apt/preferences.d/guesthouse-gpupv.guesthouse-pve.save."
     said "To undo: mv /etc/apt/preferences.d/guesthouse-gpupv.guesthouse-pve.save /etc/apt/preferences.d/guesthouse-gpupv."
-    said " 2. apt-get update, then apt-get install --no-remove --allow-downgrades pve-qemu-kvm, from testing, once a dry run of it removes nothing. testing's newest is 11.1.3-4+gpupv2."
+    said " 2. Write /etc/apt/apt.conf.d/90guesthouse-pve: guard pve-qemu-kvm updates against stock Proxmox builds without GPU-PV."
+    said "To undo: rm /etc/apt/apt.conf.d/90guesthouse-pve."
+    said " 3. apt-get update, then apt-get install --no-remove --allow-downgrades pve-qemu-kvm, from testing, once a dry run of it removes nothing. testing's newest is 11.1.3-4+gpupv2."
     said "To undo: with the steps above undone, apt-get update, then apt-get install --allow-downgrades pve-qemu-kvm=11.1.3-4."
-    not_said " 3."
+    not_said " 4."
     said "That was a dry run, so nothing was changed."
     after=$(cd "$T" && find root state -exec stat -c '%n %s %Y %a' {} + | sort | sha256sum)
     [ "$before" = "$after" ] || fail "the host's files changed"
@@ -155,9 +160,10 @@ test_qemu_puts_the_build_in_and_a_second_run_does_nothing() {
     said "Done. pve-qemu-kvm 11.1.3-4+gpupv2 has the GPU-PV devices and what setup-vm.sh gives them, from the patches d1590ce062ca6e8c."
     [ "$(cat "$R/etc/apt/preferences.d/guesthouse-gpupv")" = "$QEMU_PIN" ] || fail "the pin is $(cat "$R/etc/apt/preferences.d/guesthouse-gpupv")"
     [ "$(cat "$R/etc/apt/preferences.d/guesthouse-gpupv.guesthouse-pve.save")" = "$HOST_PIN" ] || fail "host's pin isn't kept"
+    [ "$(cat "$R/etc/apt/apt.conf.d/90guesthouse-pve")" = "$APT_HOOK_CONF_TEXT" ] || fail "the apt hook is $(cat "$R/etc/apt/apt.conf.d/90guesthouse-pve" 2>/dev/null)"
     grep -q 'Suites: testing' "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources" || fail "the suite changed"
     grep -q 'Guesthouse-Patches d1590ce062ca6e8c' "$R/var/log/guesthouse-pve.log" || fail "the log lacks the patches"
-    logged_in_order "qemu_pin qemu_package "
+    logged_in_order "qemu_pin apt_hook qemu_package "
     : >"$T/calls"
     rm -f "$T/reads"
     run_qemu --yes
@@ -180,7 +186,7 @@ test_qemu_adds_the_key_and_the_source_where_host_hasnt() {
     said "Add pkg.ruxn.com/proxmox, testing, in /etc/apt/sources.list.d/guesthouse-gpupv.sources, as host adds it."
     said "Write /etc/apt/preferences.d/guesthouse-gpupv: pve-qemu-kvm from pkg.ruxn.com/proxmox at 1001"
     said "To undo: rm /etc/apt/preferences.d/guesthouse-gpupv, or while the source stays, host's pin at -1 in its place"
-    logged_in_order "key qemu_sources qemu_pin qemu_package "
+    logged_in_order "key qemu_sources qemu_pin apt_hook qemu_package "
     [ "$(cat "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources")" = "$(printf 'Types: deb\nURIs: https://pkg.ruxn.com/proxmox\nSuites: testing\nComponents: main\nSigned-By: /etc/apt/keyrings/ruxn-pkg.gpg')" ] ||
         fail "the sources are $(cat "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources")"
     [ "$(cat "$R/etc/apt/preferences.d/guesthouse-gpupv")" = "$QEMU_PIN" ] || fail "the pin is $(cat "$R/etc/apt/preferences.d/guesthouse-gpupv")"
@@ -228,7 +234,7 @@ test_qemu_takes_the_hold_off_a_build_of_one_s_own_that_lacks_owner() {
     said "To undo: apt-mark hold pve-qemu-kvm."
     said "To undo: apt-get install --allow-downgrades ./FILE, the package of 11.1.3-4+gpupv1, which no repository here has."
     called "apt-mark unhold pve-qemu-kvm"
-    logged_in_order "qemu_pin unhold qemu_package "
+    logged_in_order "qemu_pin apt_hook unhold qemu_package "
     grep -q '^pve-qemu-kvm ii 11.1.3-4+gpupv2$' "$S/packages" || fail "the package is $(grep pve-qemu-kvm "$S/packages")"
 }
 
@@ -737,4 +743,45 @@ test_check_says_when_apt_upgrade_would_take_the_repositorys_qemu() {
     qemu_policy 11.1.3-4 500 11.1.3-4+gpupv2 -1 >"$S/policy"
     run_check
     not_said "though qemu wasn't asked"
+}
+
+test_qemu_no_apt_hook_skips_the_apt_guard() {
+    make_qemu_host
+    run_qemu --no-apt-hook --dry-run
+    exit_was 2
+    not_said "/etc/apt/apt.conf.d/90guesthouse-pve"
+    run_qemu --no-apt-hook --yes
+    exit_was 0
+    [ ! -e "$R/etc/apt/apt.conf.d/90guesthouse-pve" ] || fail "it wrote 90guesthouse-pve despite --no-apt-hook"
+    logged_in_order "qemu_pin qemu_package "
+}
+
+test_qemu_keeps_an_existing_apt_hook_file() {
+    make_qemu_host
+    mkdir -p "$R/etc/apt/apt.conf.d"
+    echo '// site custom hook' >"$R/etc/apt/apt.conf.d/90guesthouse-pve"
+    run_qemu --yes
+    exit_was 0
+    not_said "Write /etc/apt/apt.conf.d/90guesthouse-pve"
+    [ "$(cat "$R/etc/apt/apt.conf.d/90guesthouse-pve")" = '// site custom hook' ] || fail "it overwrote existing 90guesthouse-pve"
+    logged_in_order "qemu_pin qemu_package "
+}
+
+test_qemu_rolls_back_apt_hook_on_install_failure() {
+    make_qemu_host
+    echo before >"$S/install-fails"
+    run_qemu --yes
+    exit_was 1
+    [ ! -e "$R/etc/apt/apt.conf.d/90guesthouse-pve" ] || fail "90guesthouse-pve was left behind after rollback"
+    grep -q 'apt_hook: put back' "$R/var/log/guesthouse-pve.log" || fail "the log does not record apt_hook rollback"
+}
+
+test_qemu_skips_apt_hook_when_hook_script_is_not_installed() {
+    make_qemu_host
+    rm -f "$R/usr/share/guesthouse-pve/guesthouse-pve-apt-hook.sh"
+    run_qemu --yes
+    exit_was 0
+    said "/usr/share/guesthouse-pve/guesthouse-pve-apt-hook.sh isn't installed"
+    [ ! -e "$R/etc/apt/apt.conf.d/90guesthouse-pve" ] || fail "it wrote 90guesthouse-pve without the hook script present"
+    logged_in_order "qemu_pin qemu_package "
 }

@@ -64,7 +64,11 @@ static void pvg_gem_free(struct drm_gem_object *obj)
 
 static int pvg_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
 {
-	iosys_map_set_vaddr(map, to_pvg_gem(obj)->surface->vaddr);
+	void *vaddr = pvg_surface_vmap(to_pvg_gem(obj)->surface);
+
+	if (!vaddr)
+		return -ENOMEM;
+	iosys_map_set_vaddr(map, vaddr);
 	return 0;
 }
 

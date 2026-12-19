@@ -27,9 +27,9 @@ declines code written with AI tools. None of this goes to QEMU.
 ---
  hw/display/Kconfig      |   5 +
  hw/display/meson.build  |   4 +
- hw/display/pvg-fwd.c    | 454 ++++++++++++++++++++++++++++++++++++++++
+ hw/display/pvg-fwd.c    | 463 ++++++++++++++++++++++++++++++++++++++++
  hw/display/trace-events |   6 +
- 4 files changed, 469 insertions(+)
+ 4 files changed, 478 insertions(+)
  create mode 100644 hw/display/pvg-fwd.c
 
 diff --git a/hw/display/Kconfig b/hw/display/Kconfig
@@ -68,7 +68,7 @@ new file mode 100644
 index 0000000..eb4e1e5
 --- /dev/null
 +++ b/hw/display/pvg-fwd.c
-@@ -0,0 +1,454 @@
+@@ -0,0 +1,463 @@
 +/*
 + * Forwards the registers of a paravirtualized graphics device to the
 + * process that has the device.
@@ -96,6 +96,7 @@ index 0000000..eb4e1e5
 +#include "qemu/module.h"
 +#include "qemu/thread.h"
 +#include "qemu/units.h"
++#include "qemu/host-utils.h"
 +#include "hw/pci/pci_device.h"
 +#include "hw/pci/msi.h"
 +#include "hw/core/qdev-properties.h"
@@ -156,6 +157,8 @@ index 0000000..eb4e1e5
 +    MemoryRegion device_regs;
 +    MemoryRegion mapper_regs;
 +    QemuThread reader;
++    QEMUBH *irq_bh;
++    uint32_t irq_pending;
 +
 +    /* The reply to the one call under way. Calls are made under the BQL. */
 +    QemuMutex lock;
@@ -238,24 +241,27 @@ index 0000000..eb4e1e5
 +    return value;
 +}
 +
-+typedef struct PvgFwdInterrupt {
-+    PCIDevice *device;
-+    uint32_t vector;
-+} PvgFwdInterrupt;
-+
 +static void pvg_fwd_raise(void *opaque)
 +{
-+    PvgFwdInterrupt *job = opaque;
++    PvgFwdState *s = opaque;
++    PCIDevice *dev = PCI_DEVICE(s);
++    uint32_t pending = qatomic_xchg(&s->irq_pending, 0);
 +
++    if (!msi_enabled(dev)) {
++        return;
++    }
 +    /*
 +     * Only a vector the guest enabled: it may enable fewer than the device
 +     * offers, and msi_notify() asserts on any other.
 +     */
-+    if (msi_enabled(job->device) &&
-+        job->vector < msi_nr_vectors_allocated(job->device)) {
-+        msi_notify(job->device, job->vector);
++    while (pending) {
++        uint32_t vector = ctz32(pending);
++
++        pending &= pending - 1;
++        if (vector < msi_nr_vectors_allocated(dev)) {
++            msi_notify(dev, vector);
++        }
 +    }
-+    g_free(job);
 +}
 +
 +/* Reads what the process sends: replies for the caller, and interrupts. */
@@ -275,13 +281,14 @@ index 0000000..eb4e1e5
 +            qemu_cond_broadcast(&s->replied);
 +            qemu_mutex_unlock(&s->lock);
 +        } else if (msg.kind == PVG_FWD_INTERRUPT) {
-+            PvgFwdInterrupt *job = g_new0(PvgFwdInterrupt, 1);
-+
 +            trace_pvg_fwd_interrupt(msg.arg);
-+            job->device = PCI_DEVICE(s);
-+            job->vector = msg.arg;
-+            aio_bh_schedule_oneshot(qemu_get_aio_context(), pvg_fwd_raise,
-+                                    job);
++            if (msg.arg < 32) {
++                uint32_t bit = 1u << msg.arg;
++
++                if (!qatomic_fetch_or(&s->irq_pending, bit)) {
++                    qemu_bh_schedule(s->irq_bh);
++                }
++            }
 +        }
 +    }
 +    pvg_fwd_lost(s, err);
@@ -472,6 +479,7 @@ index 0000000..eb4e1e5
 +        return;
 +    }
 +
++    s->irq_bh = qemu_bh_new(pvg_fwd_raise, s);
 +    qemu_thread_create(&s->reader, TYPE_PVG_FWD, pvg_fwd_reader, s,
 +                       QEMU_THREAD_DETACHED);
 +}
@@ -485,6 +493,7 @@ index 0000000..eb4e1e5
 +        trace_pvg_fwd_reset();
 +        pvg_fwd_call(s, msg);
 +    }
++    qatomic_set(&s->irq_pending, 0);
 +}
 +
 +static const Property pvg_fwd_properties[] = {

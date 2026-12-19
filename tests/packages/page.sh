@@ -54,6 +54,7 @@ check_block() {
 check_block apt install.md Packages 1
 check_block dnf install.md Packages 2
 check_block pacman install.md Packages 3
+check_block proxmox-oneline proxmox.md "The one line" 1
 check_block proxmox proxmox.md "The repository" 1
 
 # The fingerprint on the page is the one of the key the bucket serves.
@@ -72,6 +73,8 @@ for file in docs/proxmox.md packaging/proxmox/setup.sh; do
     urls=$(grep -o 'https://pkg.ruxn.com/[A-Za-z0-9/._-]*setup[A-Za-z0-9._-]*\.sh' "$REPO/$file" | sort -u)
     [ "$urls" = "https://pkg.ruxn.com/$key" ] || fail "$file names $urls for the one line, and publish-page.sh puts it at $key"
 done
+page_urls=$(grep -o 'https://pkg.ruxn.com/[A-Za-z0-9/._-]*setup[A-Za-z0-9._-]*\.sh' "$WORK/index.html" | sort -u)
+[ "$page_urls" = "https://pkg.ruxn.com/$key" ] || fail "the generated page names $page_urls for the one line, and publish-page.sh puts it at $key"
 
 # Self-contained: no script, and nothing fetched from another host. JSON-LD
 # is data for search engines and never runs, so it is the one script tag let through.

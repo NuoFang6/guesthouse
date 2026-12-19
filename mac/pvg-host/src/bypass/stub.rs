@@ -238,7 +238,7 @@ pub fn start(
     let (stopping, clocking) = (Arc::clone(&stop), Arc::clone(&clock));
     let thread = std::thread::Builder::new()
         .name("kosm-ring".to_owned())
-        .spawn(move || stub.run(&stopping, &clocking, doorbell, spin))
+        .spawn(move || stub.run(&stopping, &clocking, counter_offset, doorbell, spin))
         .map_err(|error| error.to_string())?;
     Ok(Running { stop, clock, thread: Some(thread) })
 }
@@ -560,12 +560,18 @@ impl Stub {
             })
     }
 
-    fn run(mut self, stop: &AtomicBool, clock: &AtomicU64, doorbell: Option<OwnedFd>, spin: Duration) {
+    fn run(
+        mut self,
+        stop: &AtomicBool,
+        clock: &AtomicU64,
+        mut clock_seen: u64,
+        doorbell: Option<OwnedFd>,
+        spin: Duration,
+    ) {
         let device = self.device.clone();
         let sleeping = device.word(DP_SLEEPING).expect("the doorbell word is in the device page");
         let mut last_work = Instant::now();
         let (mut said, mut said_cpu, mut said_counts) = (Instant::now(), thread_cpu(), self.counts);
-        let mut clock_seen = clock.load(Ordering::Relaxed);
         let mut drain = [0u8; 256];
         while !stop.load(Ordering::Relaxed) {
             if self.pass() {

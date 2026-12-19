@@ -7,6 +7,7 @@ mod args;
 mod change;
 mod copies;
 mod disks;
+mod host_ram;
 mod idle;
 mod make;
 mod mcp_forwarded;
@@ -116,6 +117,10 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              input. It stays until the pairing is over
   share                      how each card with a running machine is shared, as the library
                              page shows it. It changes nothing
+  host-ram [desktop|server]  how much RAM this PC keeps from its machines: a quarter with at least
+                             6 GiB as a desktop, which it is until told otherwise, or a tenth with
+                             at least 3 GiB as a server that only runs machines. With no word it
+                             says which it is
 
   new NAME --iso PATH [--kind windows|ubuntu|plain] [--disk GIB] [--disk-folder PATH]
                              [--cores N] [--ram GIB] [--user NAME] [--amd-card PCI]
@@ -205,6 +210,7 @@ pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std:
         Command::Plugins(change) => plugins::run(context, &change, out)?,
         Command::List { json } => list(context, json, out)?,
         Command::Share => share::run(context, out)?,
+        Command::HostRam(word) => host_ram::run(context, word, out)?,
         Command::McpScreen(name) => mcp_screen::run(context, &find(context, name)?)?,
         Command::McpPair { machine, seconds } => mcp_pair::run(context, &find(context, machine)?, seconds)?,
         Command::Status(name) => show_status(context, &find(context, name)?, out)?,
