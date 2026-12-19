@@ -91,7 +91,8 @@ for patch in "$here"/patches/*.patch; do
 done
 if [ "$virtiofs" = enabled ]; then
     echo "adding experimental guesthouse-fs-pci"
-    cp "$here/virtiofs/guesthouse-fs.c" "$here/virtiofs/wire.h" "$src/hw/virtio/"
+    cp "$here/virtiofs/guesthouse-fs.c" "$here/virtiofs/guesthouse-fs-watch.c" \
+       "$here/virtiofs/guesthouse-fs-watch.h" "$here/virtiofs/wire.h" "$src/hw/virtio/"
     # Register with the PCI source set on this QEMU pin.
     python3 - "$src/hw/virtio/meson.build" <<'PY'
 from pathlib import Path
@@ -102,7 +103,8 @@ source = meson.read_text()
 anchor = "system_virtio_ss.add_all(when: 'CONFIG_VIRTIO_PCI', if_true: virtio_pci_ss)"
 if source.count(anchor) != 1:
     sys.exit(f"build.sh: expected exactly one {anchor} in {meson}")
-meson.write_text(source.replace(anchor, "virtio_pci_ss.add(files('guesthouse-fs.c'))\n" + anchor))
+add_line = "virtio_pci_ss.add(files('guesthouse-fs.c', 'guesthouse-fs-watch.c'), dependency('appleframeworks', modules: 'CoreServices'))\n"
+meson.write_text(source.replace(anchor, add_line + anchor))
 PY
 fi
 

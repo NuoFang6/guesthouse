@@ -1,0 +1,919 @@
+Subject: [PATCH] virtio-net: enable TX CSUM/TSO4/TSO6 offload and multi-flow TCP burst coalescing for user-mode slirp
+
+When virtio-net is backed by user-mode slirp (NET_CLIENT_DRIVER_USER),
+libslirp terminates guest TCP connections in user space rather than placing
+Ethernet frames onto a physical link. Keep VIRTIO_NET_F_CSUM,
+VIRTIO_NET_F_HOST_TSO4, and VIRTIO_NET_F_HOST_TSO6 enabled for user-mode
+peers, complete partial checksums and TSO super-frames directly into
+<=64 KiB segments for libslirp, coalesce contiguous same-flow TCP segments
+across up to 8 concurrent flows within each TX burst (with O(1) incremental
+checksum folding and RFC 7323 timestamp support), and batch virtio TX
+notifications once per burst.
+
+diff --git a/hw/net/virtio-net-slirp-tx.h b/hw/net/virtio-net-slirp-tx.h
+new file mode 100644
+index 0000000..f06bf6d
+--- /dev/null
++++ b/hw/net/virtio-net-slirp-tx.h
+@@ -0,0 +1,721 @@
++/*
++ * VirtIO-Net TX offload (CSUM / TSO4 / TSO6) and multi-flow TCP burst
++ * coalescing for user-mode (libslirp) peers.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_NET_VIRTIO_NET_SLIRP_TX_H
++#define HW_NET_VIRTIO_NET_SLIRP_TX_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define VNET_SLIRP_TX_SLOTS        8u
++#define VNET_SLIRP_ETH_HLEN        14u
++#define VNET_SLIRP_IPV4_HLEN       20u
++#define VNET_SLIRP_IPV6_HLEN       40u
++#define VNET_SLIRP_TCP_MIN_HLEN    20u
++#define VNET_SLIRP_TCP_TS_HLEN     32u
++#define VNET_SLIRP_MAX_FRAME_BUF   65600u /* >= 14 + 40 + 65535 */
++#define VNET_SLIRP_SCRATCH_SIZE    (65536u + 256u)
++
++#define VNET_SLIRP_ETH_P_IP        0x0800u
++#define VNET_SLIRP_ETH_P_IPV6      0x86ddu
++#define VNET_SLIRP_IPPROTO_TCP     6u
++#define VNET_SLIRP_IPPROTO_UDP     17u
++
++#define VNET_SLIRP_TH_FIN          0x01u
++#define VNET_SLIRP_TH_SYN          0x02u
++#define VNET_SLIRP_TH_RST          0x04u
++#define VNET_SLIRP_TH_PSH          0x08u
++#define VNET_SLIRP_TH_ACK          0x10u
++#define VNET_SLIRP_TH_URG          0x20u
++#define VNET_SLIRP_TH_ECE          0x40u
++#define VNET_SLIRP_TH_CWR          0x80u
++
++#ifndef VIRTIO_NET_HDR_F_NEEDS_CSUM
++#define VIRTIO_NET_HDR_F_NEEDS_CSUM 1
++#endif
++#ifndef VIRTIO_NET_HDR_GSO_NONE
++#define VIRTIO_NET_HDR_GSO_NONE     0
++#define VIRTIO_NET_HDR_GSO_TCPV4    1
++#define VIRTIO_NET_HDR_GSO_TCPV6    4
++#define VIRTIO_NET_HDR_GSO_ECN      0x80
++#endif
++
++typedef void (*VNetSlirpEmitFn)(void *opaque, const uint8_t *buf, size_t len);
++
++typedef struct VNetSlirpFlowKey {
++    bool is_v6;
++    uint8_t src_ip[16];
++    uint8_t dst_ip[16];
++    uint16_t src_port;
++    uint16_t dst_port;
++} VNetSlirpFlowKey;
++
++typedef struct VNetSlirpSlot {
++    bool active;
++    bool has_ts;
++    uint64_t order;
++    VNetSlirpFlowKey key;
++    uint32_t next_seq;
++    uint32_t ack_seq;
++    uint32_t payload_csum_acc;
++    uint32_t ts_val;
++    uint32_t ts_ecr;
++    uint16_t window;
++    uint16_t l3_len;
++    uint16_t tcp_doff;
++    uint32_t payload_len;
++    size_t frame_len;
++    uint32_t coalesced_pkts;
++    uint8_t tcp_flags;
++    uint8_t *buf; /* lazily allocated VNET_SLIRP_MAX_FRAME_BUF bytes */
++} VNetSlirpSlot;
++
++typedef struct VirtIONetSlirpTx {
++    VNetSlirpSlot slots[VNET_SLIRP_TX_SLOTS];
++    uint64_t next_order;
++    uint8_t *scratch; /* lazily allocated VNET_SLIRP_SCRATCH_SIZE bytes */
++    uint8_t *split_buf; /* lazily allocated for >65535 TSO split */
++    /* Telemetry counters */
++    uint64_t pkts_in;
++    uint64_t pkts_out;
++    uint64_t pkts_coalesced;
++    uint64_t tso_frames;
++    uint64_t csum_offloads;
++} VirtIONetSlirpTx;
++
++static inline uint16_t vnet_be16(const uint8_t *p)
++{
++    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
++}
++
++static inline uint32_t vnet_be32(const uint8_t *p)
++{
++    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
++           ((uint32_t)p[2] << 8) | p[3];
++}
++
++static inline void vnet_put_be16(uint8_t *p, uint16_t v)
++{
++    p[0] = (uint8_t)(v >> 8);
++    p[1] = (uint8_t)v;
++}
++
++static inline void vnet_put_be32(uint8_t *p, uint32_t v)
++{
++    p[0] = (uint8_t)(v >> 24);
++    p[1] = (uint8_t)(v >> 16);
++    p[2] = (uint8_t)(v >> 8);
++    p[3] = (uint8_t)v;
++}
++
++static inline uint32_t vnet_csum_add(const uint8_t *buf, size_t len)
++{
++    uint32_t sum = 0;
++    size_t i = 0;
++
++    while (i + 1 < len) {
++        sum += ((uint32_t)buf[i] << 8) | buf[i + 1];
++        i += 2;
++    }
++    if (i < len) {
++        sum += (uint32_t)buf[i] << 8;
++    }
++    return sum;
++}
++
++static inline uint16_t vnet_csum_fold(uint32_t sum)
++{
++    while (sum >> 16) {
++        sum = (sum & 0xffffu) + (sum >> 16);
++    }
++    return (uint16_t)sum;
++}
++
++static inline uint16_t vnet_csum_finish(uint32_t sum)
++{
++    return (uint16_t)(~vnet_csum_fold(sum));
++}
++
++static inline uint32_t vnet_tcp_pseudo_sum(bool is_v6, const uint8_t *l3,
++                                           uint16_t tcp_len)
++{
++    uint32_t sum = VNET_SLIRP_IPPROTO_TCP + (uint32_t)tcp_len;
++    if (!is_v6) {
++        sum += vnet_csum_add(l3 + 12, 8);
++    } else {
++        sum += vnet_csum_add(l3 + 8, 32);
++    }
++    return sum;
++}
++
++static inline uint32_t vnet_tcp_hdr_zero_sum(const uint8_t *tcp, uint16_t doff)
++{
++    uint32_t sum = vnet_csum_add(tcp, 16);
++    if (doff > 18) {
++        sum += vnet_csum_add(tcp + 18, (size_t)doff - 18u);
++    }
++    return sum;
++}
++
++static inline uint16_t vnet_tcp_full_csum(bool is_v6, const uint8_t *l3,
++                                          const uint8_t *tcp, uint16_t doff,
++                                          uint16_t tcp_len)
++{
++    uint32_t sum = vnet_tcp_pseudo_sum(is_v6, l3, tcp_len);
++    sum += vnet_tcp_hdr_zero_sum(tcp, doff);
++    if (tcp_len > doff) {
++        sum += vnet_csum_add(tcp + doff, (size_t)tcp_len - doff);
++    }
++    return vnet_csum_finish(sum);
++}
++
++static inline VirtIONetSlirpTx *vnet_slirp_tx_new(void)
++{
++    return (VirtIONetSlirpTx *)calloc(1, sizeof(VirtIONetSlirpTx));
++}
++
++static inline void vnet_slirp_tx_free(VirtIONetSlirpTx *st)
++{
++    if (!st) {
++        return;
++    }
++    for (unsigned i = 0; i < VNET_SLIRP_TX_SLOTS; i++) {
++        free(st->slots[i].buf);
++    }
++    free(st->scratch);
++    free(st->split_buf);
++    free(st);
++}
++
++static inline uint8_t *vnet_slirp_tx_scratch(VirtIONetSlirpTx *st)
++{
++    if (!st->scratch) {
++        st->scratch = (uint8_t *)malloc(VNET_SLIRP_SCRATCH_SIZE);
++    }
++    return st->scratch;
++}
++
++static inline bool vnet_flow_eq(const VNetSlirpFlowKey *a,
++                                const VNetSlirpFlowKey *b)
++{
++    if (a->is_v6 != b->is_v6 || a->src_port != b->src_port ||
++        a->dst_port != b->dst_port) {
++        return false;
++    }
++    size_t ip_len = a->is_v6 ? 16u : 4u;
++    return memcmp(a->src_ip, b->src_ip, ip_len) == 0 &&
++           memcmp(a->dst_ip, b->dst_ip, ip_len) == 0;
++}
++
++static inline void vnet_slirp_tx_flush_slot(VirtIONetSlirpTx *st,
++                                            VNetSlirpSlot *slot,
++                                            VNetSlirpEmitFn emit, void *opaque)
++{
++    if (!slot->active) {
++        return;
++    }
++    if (slot->coalesced_pkts > 1u) {
++        uint8_t *l3 = slot->buf + VNET_SLIRP_ETH_HLEN;
++        uint8_t *tcp = l3 + slot->l3_len;
++        uint16_t tcp_len = (uint16_t)(slot->tcp_doff + slot->payload_len);
++
++        if (!slot->key.is_v6) {
++            uint16_t ip_tot = (uint16_t)(VNET_SLIRP_IPV4_HLEN + tcp_len);
++            vnet_put_be16(l3 + 2, ip_tot);
++            l3[10] = 0;
++            l3[11] = 0;
++            vnet_put_be16(l3 + 10, vnet_csum_finish(vnet_csum_add(l3, 20)));
++        } else {
++            vnet_put_be16(l3 + 4, tcp_len);
++        }
++
++        tcp[13] = slot->tcp_flags;
++        if (slot->has_ts) {
++            vnet_put_be32(tcp + 24, slot->ts_val);
++            vnet_put_be32(tcp + 28, slot->ts_ecr);
++        }
++        tcp[16] = 0;
++        tcp[17] = 0;
++        uint32_t final_sum = slot->payload_csum_acc +
++                             vnet_tcp_pseudo_sum(slot->key.is_v6, l3, tcp_len) +
++                             vnet_tcp_hdr_zero_sum(tcp, slot->tcp_doff);
++        vnet_put_be16(tcp + 16, vnet_csum_finish(final_sum));
++    }
++
++    slot->active = false;
++    st->pkts_out++;
++    emit(opaque, slot->buf, slot->frame_len);
++}
++
++static inline void vnet_slirp_tx_flush_all(VirtIONetSlirpTx *st,
++                                           VNetSlirpEmitFn emit, void *opaque)
++{
++    if (!st) {
++        return;
++    }
++    for (;;) {
++        int best = -1;
++        for (int i = 0; i < (int)VNET_SLIRP_TX_SLOTS; i++) {
++            if (!st->slots[i].active) {
++                continue;
++            }
++            if (best < 0 || st->slots[i].order < st->slots[best].order) {
++                best = i;
++            }
++        }
++        if (best < 0) {
++            break;
++        }
++        vnet_slirp_tx_flush_slot(st, &st->slots[best], emit, opaque);
++    }
++}
++
++static inline int vnet_slirp_find_slot(VirtIONetSlirpTx *st,
++                                       const VNetSlirpFlowKey *key)
++{
++    for (int i = 0; i < (int)VNET_SLIRP_TX_SLOTS; i++) {
++        if (st->slots[i].active && vnet_flow_eq(&st->slots[i].key, key)) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++typedef struct VNetParsedTcp {
++    bool valid_tcp;
++    bool coalesce_ok;
++    bool has_ts;
++    VNetSlirpFlowKey key;
++    uint16_t l3_len;
++    uint16_t tcp_doff;
++    uint32_t seq;
++    uint32_t ack_seq;
++    uint16_t window;
++    uint8_t flags;
++    uint32_t ts_val;
++    uint32_t ts_ecr;
++    uint32_t payload_len;
++    size_t clean_frame_len;
++} VNetParsedTcp;
++
++static inline void vnet_parse_tcp_frame(const uint8_t *frame, size_t len,
++                                        VNetParsedTcp *out)
++{
++    memset(out, 0, sizeof(*out));
++    if (len < VNET_SLIRP_ETH_HLEN + VNET_SLIRP_IPV4_HLEN + VNET_SLIRP_TCP_MIN_HLEN) {
++        return;
++    }
++
++    uint16_t et = vnet_be16(frame + 12);
++    const uint8_t *l3 = frame + VNET_SLIRP_ETH_HLEN;
++    uint16_t ip_payload_len = 0;
++
++    if (et == VNET_SLIRP_ETH_P_IP) {
++        if (l3[0] != 0x45 || l3[9] != VNET_SLIRP_IPPROTO_TCP) {
++            return;
++        }
++        if ((vnet_be16(l3 + 6) & 0x3fffu) != 0) {
++            return; /* fragmented IPv4 */
++        }
++        uint16_t ip_tot = vnet_be16(l3 + 2);
++        if (ip_tot < VNET_SLIRP_IPV4_HLEN + VNET_SLIRP_TCP_MIN_HLEN ||
++            (size_t)VNET_SLIRP_ETH_HLEN + ip_tot > len) {
++            return;
++        }
++        if (vnet_csum_finish(vnet_csum_add(l3, 20)) != 0) {
++            return; /* preserve bad IPv4 header checksum untouched */
++        }
++        out->key.is_v6 = false;
++        memcpy(out->key.src_ip, l3 + 12, 4);
++        memcpy(out->key.dst_ip, l3 + 16, 4);
++        out->l3_len = VNET_SLIRP_IPV4_HLEN;
++        ip_payload_len = (uint16_t)(ip_tot - VNET_SLIRP_IPV4_HLEN);
++    } else if (et == VNET_SLIRP_ETH_P_IPV6) {
++        if (len < VNET_SLIRP_ETH_HLEN + VNET_SLIRP_IPV6_HLEN + VNET_SLIRP_TCP_MIN_HLEN) {
++            return;
++        }
++        if ((l3[0] >> 4) != 6 || l3[6] != VNET_SLIRP_IPPROTO_TCP) {
++            return;
++        }
++        ip_payload_len = vnet_be16(l3 + 4);
++        if (ip_payload_len < VNET_SLIRP_TCP_MIN_HLEN ||
++            (size_t)VNET_SLIRP_ETH_HLEN + VNET_SLIRP_IPV6_HLEN + ip_payload_len > len) {
++            return;
++        }
++        out->key.is_v6 = true;
++        memcpy(out->key.src_ip, l3 + 8, 16);
++        memcpy(out->key.dst_ip, l3 + 24, 16);
++        out->l3_len = VNET_SLIRP_IPV6_HLEN;
++    } else {
++        return;
++    }
++
++    const uint8_t *tcp = l3 + out->l3_len;
++    uint16_t doff = (uint16_t)((tcp[12] >> 4) * 4u);
++    if (doff < VNET_SLIRP_TCP_MIN_HLEN || doff > ip_payload_len) {
++        return;
++    }
++
++    out->valid_tcp = true;
++    out->key.src_port = vnet_be16(tcp + 0);
++    out->key.dst_port = vnet_be16(tcp + 2);
++    out->seq = vnet_be32(tcp + 4);
++    out->ack_seq = vnet_be32(tcp + 8);
++    out->tcp_doff = doff;
++    out->flags = tcp[13];
++    out->window = vnet_be16(tcp + 14);
++    out->payload_len = (uint32_t)(ip_payload_len - doff);
++    out->clean_frame_len = (size_t)VNET_SLIRP_ETH_HLEN + out->l3_len + ip_payload_len;
++
++    bool opts_ok = (doff == VNET_SLIRP_TCP_MIN_HLEN);
++    if (doff == VNET_SLIRP_TCP_TS_HLEN &&
++        tcp[20] == 1 && tcp[21] == 1 && tcp[22] == 8 && tcp[23] == 10) {
++        opts_ok = true;
++        out->has_ts = true;
++        out->ts_val = vnet_be32(tcp + 24);
++        out->ts_ecr = vnet_be32(tcp + 28);
++    }
++
++    if (opts_ok && out->payload_len > 0 &&
++        (tcp[12] & 0x0fu) == 0 &&
++        (out->flags & VNET_SLIRP_TH_ACK) != 0 &&
++        (out->flags & (uint8_t)~(VNET_SLIRP_TH_ACK | VNET_SLIRP_TH_PSH)) == 0) {
++        out->coalesce_ok = true;
++    }
++}
++
++static inline uint32_t vnet_extract_payload_csum(bool is_v6, const uint8_t *l3,
++                                                 const uint8_t *tcp,
++                                                 uint16_t doff, uint16_t tcp_len)
++{
++    uint16_t orig_cksum = vnet_be16(tcp + 16);
++    uint16_t hdr_fold = vnet_csum_fold(vnet_tcp_pseudo_sum(is_v6, l3, tcp_len) +
++                                       vnet_tcp_hdr_zero_sum(tcp, doff));
++    /* payload_sum == (~orig_cksum) - hdr_fold (mod 0xffff) */
++    return (uint32_t)(uint16_t)(~orig_cksum) + (uint32_t)(uint16_t)(~hdr_fold);
++}
++
++static inline bool vnet_l3_compatible(const VNetSlirpSlot *slot,
++                                      const uint8_t *frame)
++{
++    const uint8_t *a = slot->buf + VNET_SLIRP_ETH_HLEN;
++    const uint8_t *b = frame + VNET_SLIRP_ETH_HLEN;
++    if (memcmp(slot->buf, frame, VNET_SLIRP_ETH_HLEN) != 0) {
++        return false;
++    }
++    if (!slot->key.is_v6) {
++        /* TOS, DF/flags, TTL must match */
++        return a[1] == b[1] && a[6] == b[6] && a[8] == b[8];
++    }
++    /* Version/TC/FlowLabel and HopLimit must match */
++    return memcmp(a, b, 4) == 0 && a[7] == b[7];
++}
++
++static inline void vnet_slirp_tx_coalesce_frame(VirtIONetSlirpTx *st,
++                                                const uint8_t *frame, size_t len,
++                                                VNetSlirpEmitFn emit,
++                                                void *opaque)
++{
++    VNetParsedTcp p;
++    vnet_parse_tcp_frame(frame, len, &p);
++
++    if (!p.valid_tcp) {
++        st->pkts_out++;
++        emit(opaque, frame, len);
++        return;
++    }
++
++    int idx = vnet_slirp_find_slot(st, &p.key);
++    const uint8_t *l3 = frame + VNET_SLIRP_ETH_HLEN;
++    const uint8_t *tcp = l3 + p.l3_len;
++    uint16_t tcp_len = (uint16_t)(p.tcp_doff + p.payload_len);
++
++    if (idx >= 0) {
++        VNetSlirpSlot *slot = &st->slots[idx];
++        uint32_t max_ip_payload = p.key.is_v6 ? 65535u : (65535u - VNET_SLIRP_IPV4_HLEN);
++        uint32_t new_tcp_len = (uint32_t)slot->tcp_doff + slot->payload_len + p.payload_len;
++
++        if (p.coalesce_ok &&
++            (slot->payload_len & 1u) == 0 &&
++            slot->next_seq == p.seq &&
++            slot->ack_seq == p.ack_seq &&
++            slot->window == p.window &&
++            slot->tcp_doff == p.tcp_doff &&
++            slot->has_ts == p.has_ts &&
++            vnet_l3_compatible(slot, frame) &&
++            new_tcp_len <= max_ip_payload &&
++            slot->frame_len + p.payload_len <= VNET_SLIRP_MAX_FRAME_BUF) {
++            memcpy(slot->buf + slot->frame_len, tcp + p.tcp_doff, p.payload_len);
++            slot->frame_len += p.payload_len;
++            slot->payload_len += p.payload_len;
++            slot->next_seq += p.payload_len;
++            slot->tcp_flags |= (uint8_t)(p.flags & VNET_SLIRP_TH_PSH);
++            if (p.has_ts) {
++                slot->ts_val = p.ts_val;
++                slot->ts_ecr = p.ts_ecr;
++            }
++            slot->payload_csum_acc = vnet_csum_fold(
++                slot->payload_csum_acc +
++                vnet_extract_payload_csum(p.key.is_v6, l3, tcp, p.tcp_doff, tcp_len));
++            slot->coalesced_pkts++;
++            st->pkts_coalesced++;
++            return;
++        }
++
++        /* Non-coalesceable packet on the same flow: preserve strict per-flow order. */
++        vnet_slirp_tx_flush_slot(st, slot, emit, opaque);
++    }
++
++    if (!p.coalesce_ok || p.clean_frame_len > VNET_SLIRP_MAX_FRAME_BUF) {
++        st->pkts_out++;
++        emit(opaque, frame, len);
++        return;
++    }
++
++    /* Acquire a free slot, or evict the oldest active slot in FIFO order. */
++    int target = -1;
++    for (int i = 0; i < (int)VNET_SLIRP_TX_SLOTS; i++) {
++        if (!st->slots[i].active) {
++            target = i;
++            break;
++        }
++        if (target < 0 || st->slots[i].order < st->slots[target].order) {
++            target = i;
++        }
++    }
++    VNetSlirpSlot *slot = &st->slots[target];
++    if (slot->active) {
++        vnet_slirp_tx_flush_slot(st, slot, emit, opaque);
++    }
++    if (!slot->buf) {
++        slot->buf = (uint8_t *)malloc(VNET_SLIRP_MAX_FRAME_BUF);
++        if (!slot->buf) {
++            st->pkts_out++;
++            emit(opaque, frame, len);
++            return;
++        }
++    }
++
++    memcpy(slot->buf, frame, p.clean_frame_len);
++    slot->active = true;
++    slot->order = ++st->next_order;
++    slot->key = p.key;
++    slot->l3_len = p.l3_len;
++    slot->tcp_doff = p.tcp_doff;
++    slot->next_seq = p.seq + p.payload_len;
++    slot->ack_seq = p.ack_seq;
++    slot->window = p.window;
++    slot->tcp_flags = p.flags;
++    slot->has_ts = p.has_ts;
++    slot->ts_val = p.ts_val;
++    slot->ts_ecr = p.ts_ecr;
++    slot->payload_len = p.payload_len;
++    slot->frame_len = p.clean_frame_len;
++    slot->coalesced_pkts = 1u;
++    slot->payload_csum_acc = vnet_csum_fold(
++        vnet_extract_payload_csum(p.key.is_v6, l3, tcp, p.tcp_doff, tcp_len));
++}
++
++static inline bool vnet_slirp_apply_needs_csum(uint8_t *frame, size_t len,
++                                               uint16_t csum_start,
++                                               uint16_t csum_offset)
++{
++    if ((size_t)csum_start >= len ||
++        (size_t)csum_offset > len - (size_t)csum_start - 2u) {
++        return false;
++    }
++
++    bool is_udp = false;
++    size_t csum_end = len;
++    if (len >= VNET_SLIRP_ETH_HLEN + VNET_SLIRP_IPV4_HLEN) {
++        uint16_t et = vnet_be16(frame + 12);
++        if (et == VNET_SLIRP_ETH_P_IP && (frame[14] >> 4) == 4) {
++            uint16_t ip_tot = vnet_be16(frame + 14 + 2);
++            if (frame[14 + 9] == VNET_SLIRP_IPPROTO_UDP) {
++                is_udp = true;
++            }
++            if ((size_t)VNET_SLIRP_ETH_HLEN + ip_tot <= len &&
++                (size_t)VNET_SLIRP_ETH_HLEN + ip_tot >= (size_t)csum_start + csum_offset + 2u) {
++                csum_end = (size_t)VNET_SLIRP_ETH_HLEN + ip_tot;
++            }
++        } else if (et == VNET_SLIRP_ETH_P_IPV6 &&
++                   len >= VNET_SLIRP_ETH_HLEN + VNET_SLIRP_IPV6_HLEN &&
++                   (frame[14] >> 4) == 6) {
++            uint16_t plen = vnet_be16(frame + 14 + 4);
++            if (frame[14 + 6] == VNET_SLIRP_IPPROTO_UDP) {
++                is_udp = true;
++            }
++            if ((size_t)VNET_SLIRP_ETH_HLEN + VNET_SLIRP_IPV6_HLEN + plen <= len &&
++                (size_t)VNET_SLIRP_ETH_HLEN + VNET_SLIRP_IPV6_HLEN + plen >=
++                    (size_t)csum_start + csum_offset + 2u) {
++                csum_end = (size_t)VNET_SLIRP_ETH_HLEN + VNET_SLIRP_IPV6_HLEN + plen;
++            }
++        }
++    }
++
++    uint32_t sum = vnet_csum_add(frame + csum_start, csum_end - (size_t)csum_start);
++    uint16_t csum = vnet_csum_finish(sum);
++    if (is_udp && csum == 0) {
++        csum = 0xffffu;
++    }
++    vnet_put_be16(frame + csum_start + csum_offset, csum);
++    return true;
++}
++
++static inline void vnet_slirp_handle_tso(VirtIONetSlirpTx *st, uint8_t gso,
++                                         uint8_t *frame, size_t len,
++                                         VNetSlirpEmitFn emit, void *opaque)
++{
++    const bool is_v6 = (gso == VIRTIO_NET_HDR_GSO_TCPV6);
++    const uint16_t l3_len = is_v6 ? VNET_SLIRP_IPV6_HLEN : VNET_SLIRP_IPV4_HLEN;
++
++    if (len < (size_t)VNET_SLIRP_ETH_HLEN + l3_len + VNET_SLIRP_TCP_MIN_HLEN) {
++        vnet_slirp_tx_flush_all(st, emit, opaque);
++        st->pkts_out++;
++        emit(opaque, frame, len);
++        return;
++    }
++
++    uint16_t et = vnet_be16(frame + 12);
++    uint8_t *l3 = frame + VNET_SLIRP_ETH_HLEN;
++    if ((!is_v6 && (et != VNET_SLIRP_ETH_P_IP || l3[0] != 0x45 ||
++                    l3[9] != VNET_SLIRP_IPPROTO_TCP)) ||
++        (is_v6 && (et != VNET_SLIRP_ETH_P_IPV6 || (l3[0] >> 4) != 6 ||
++                   l3[6] != VNET_SLIRP_IPPROTO_TCP))) {
++        vnet_slirp_tx_flush_all(st, emit, opaque);
++        st->pkts_out++;
++        emit(opaque, frame, len);
++        return;
++    }
++
++    uint8_t *tcp = l3 + l3_len;
++    uint16_t doff = (uint16_t)((tcp[12] >> 4) * 4u);
++    size_t hdr_total = (size_t)VNET_SLIRP_ETH_HLEN + l3_len + doff;
++    if (doff < VNET_SLIRP_TCP_MIN_HLEN || hdr_total > len) {
++        vnet_slirp_tx_flush_all(st, emit, opaque);
++        st->pkts_out++;
++        emit(opaque, frame, len);
++        return;
++    }
++
++    st->tso_frames++;
++    size_t payload_total = len - hdr_total;
++    uint32_t max_pay = (is_v6 ? 65535u : (65535u - VNET_SLIRP_IPV4_HLEN)) - doff;
++
++    if (payload_total <= max_pay) {
++        uint16_t tcp_len = (uint16_t)(doff + payload_total);
++        if (!is_v6) {
++            vnet_put_be16(l3 + 2, (uint16_t)(VNET_SLIRP_IPV4_HLEN + tcp_len));
++            l3[10] = 0;
++            l3[11] = 0;
++            vnet_put_be16(l3 + 10, vnet_csum_finish(vnet_csum_add(l3, 20)));
++        } else {
++            vnet_put_be16(l3 + 4, tcp_len);
++        }
++        tcp[16] = 0;
++        tcp[17] = 0;
++        vnet_put_be16(tcp + 16, vnet_tcp_full_csum(is_v6, l3, tcp, doff, tcp_len));
++        vnet_slirp_tx_coalesce_frame(st, frame, len, emit, opaque);
++        return;
++    }
++
++    /* Super-frame slightly exceeds 65535-byte IP field: split into valid <=64KiB super-segments. */
++    VNetSlirpFlowKey key;
++    memset(&key, 0, sizeof(key));
++    key.is_v6 = is_v6;
++    if (!is_v6) {
++        memcpy(key.src_ip, l3 + 12, 4);
++        memcpy(key.dst_ip, l3 + 16, 4);
++    } else {
++        memcpy(key.src_ip, l3 + 8, 16);
++        memcpy(key.dst_ip, l3 + 24, 16);
++    }
++    key.src_port = vnet_be16(tcp + 0);
++    key.dst_port = vnet_be16(tcp + 2);
++    int idx = vnet_slirp_find_slot(st, &key);
++    if (idx >= 0) {
++        vnet_slirp_tx_flush_slot(st, &st->slots[idx], emit, opaque);
++    }
++
++    if (!st->split_buf) {
++        st->split_buf = (uint8_t *)malloc(VNET_SLIRP_MAX_FRAME_BUF);
++        if (!st->split_buf) {
++            st->pkts_out++;
++            emit(opaque, frame, len);
++            return;
++        }
++    }
++
++    uint32_t seq = vnet_be32(tcp + 4);
++    uint16_t ip_id = is_v6 ? 0u : vnet_be16(l3 + 4);
++    uint8_t orig_flags = tcp[13];
++    size_t off = 0;
++    uint32_t max_even = max_pay & ~1u;
++
++    while (off < payload_total) {
++        size_t rem = payload_total - off;
++        uint32_t chunk = (rem > max_even) ? max_even : (uint32_t)rem;
++        bool last = (off + chunk == payload_total);
++        uint16_t tcp_len = (uint16_t)(doff + chunk);
++
++        memcpy(st->split_buf, frame, hdr_total);
++        memcpy(st->split_buf + hdr_total, frame + hdr_total + off, chunk);
++
++        uint8_t *sl3 = st->split_buf + VNET_SLIRP_ETH_HLEN;
++        uint8_t *stcp = sl3 + l3_len;
++        if (!is_v6) {
++            vnet_put_be16(sl3 + 2, (uint16_t)(VNET_SLIRP_IPV4_HLEN + tcp_len));
++            vnet_put_be16(sl3 + 4, ip_id++);
++            sl3[10] = 0;
++            sl3[11] = 0;
++            vnet_put_be16(sl3 + 10, vnet_csum_finish(vnet_csum_add(sl3, 20)));
++        } else {
++            vnet_put_be16(sl3 + 4, tcp_len);
++        }
++        vnet_put_be32(stcp + 4, seq);
++        stcp[13] = last ? orig_flags
++                        : (uint8_t)(orig_flags & ~(VNET_SLIRP_TH_FIN | VNET_SLIRP_TH_PSH));
++        stcp[16] = 0;
++        stcp[17] = 0;
++        vnet_put_be16(stcp + 16, vnet_tcp_full_csum(is_v6, sl3, stcp, doff, tcp_len));
++
++        st->pkts_out++;
++        emit(opaque, st->split_buf, hdr_total + chunk);
++        seq += chunk;
++        off += chunk;
++    }
++}
++
++static inline void vnet_slirp_tx_submit(VirtIONetSlirpTx *st,
++                                        uint8_t vhdr_flags, uint8_t vhdr_gso,
++                                        uint16_t csum_start,
++                                        uint16_t csum_offset,
++                                        uint8_t *frame, size_t len,
++                                        VNetSlirpEmitFn emit, void *opaque)
++{
++    st->pkts_in++;
++    uint8_t gso = (uint8_t)(vhdr_gso & ~VIRTIO_NET_HDR_GSO_ECN);
++
++    if (gso == VIRTIO_NET_HDR_GSO_TCPV4 || gso == VIRTIO_NET_HDR_GSO_TCPV6) {
++        vnet_slirp_handle_tso(st, gso, frame, len, emit, opaque);
++        return;
++    }
++
++    if (gso == VIRTIO_NET_HDR_GSO_NONE &&
++        (vhdr_flags & VIRTIO_NET_HDR_F_NEEDS_CSUM)) {
++        if (vnet_slirp_apply_needs_csum(frame, len, csum_start, csum_offset)) {
++            st->csum_offloads++;
++        }
++    }
++
++    vnet_slirp_tx_coalesce_frame(st, frame, len, emit, opaque);
++}
++
++#endif /* HW_NET_VIRTIO_NET_SLIRP_TX_H */
+diff --git a/hw/net/virtio-net.c b/hw/net/virtio-net.c
+index 36edb76..d9e7926 100644
+--- a/hw/net/virtio-net.c
++++ b/hw/net/virtio-net.c
+@@ -49,6 +49,7 @@
+ #include "net_rx_pkt.h"
+ #include "hw/virtio/vhost.h"
+ #include "system/qtest.h"
++#include "virtio-net-slirp-tx.h"
+ 
+ #define VIRTIO_NET_VM_VERSION    11
+ 
+@@ -637,6 +638,12 @@ static int peer_has_vnet_hdr(VirtIONet *n)
+     return n->has_vnet_hdr;
+ }
+ 
++static bool peer_is_user_slirp(VirtIONet *n)
++{
++    NetClientState *nc = qemu_get_queue(n->nic);
++    return nc && nc->peer && nc->peer->info->type == NET_CLIENT_DRIVER_USER;
++}
++
+ static int peer_has_ufo(VirtIONet *n)
+ {
+     if (!peer_has_vnet_hdr(n))
+@@ -2763,6 +2770,15 @@ static void virtio_net_tx_complete(NetClientState *nc, ssize_t len)
+     }
+ }
+ 
++static __thread VirtIONetSlirpTx *virtio_net_slirp_tx_tls;
++static __thread bool virtio_net_slirp_tx_busy;
++
++static void virtio_net_slirp_emit(void *opaque, const uint8_t *buf, size_t len)
++{
++    NetClientState *subq = opaque;
++    qemu_send_packet(subq, buf, (int)len);
++}
++
+ /* TX */
+ static int32_t virtio_net_flush_tx(VirtIONetQueue *q)
+ {
+@@ -2771,6 +2787,12 @@ static int32_t virtio_net_flush_tx(VirtIONetQueue *q)
+     VirtQueueElement *elem;
+     int32_t num_packets = 0;
+     int queue_index = vq2q(virtio_get_queue_index(q->tx_vq));
++    NetClientState *subq = qemu_get_subqueue(n->nic, queue_index);
++    bool use_slirp_tx = !n->has_vnet_hdr && subq && subq->peer &&
++                        subq->peer->info->type == NET_CLIENT_DRIVER_USER &&
++                        !virtio_net_slirp_tx_busy;
++    VirtIONetSlirpTx *slirp_tx = NULL;
++    bool deferred_notify = false;
+     if (!(vdev->status & VIRTIO_CONFIG_S_DRIVER_OK)) {
+         return num_packets;
+     }
+@@ -2780,6 +2802,18 @@ static int32_t virtio_net_flush_tx(VirtIONetQueue *q)
+         return num_packets;
+     }
+ 
++    if (use_slirp_tx) {
++        if (!virtio_net_slirp_tx_tls) {
++            virtio_net_slirp_tx_tls = vnet_slirp_tx_new();
++        }
++        slirp_tx = virtio_net_slirp_tx_tls;
++        if (slirp_tx) {
++            virtio_net_slirp_tx_busy = true;
++        } else {
++            use_slirp_tx = false;
++        }
++    }
++
+     for (;;) {
+         ssize_t ret;
+         unsigned int out_num;
+@@ -2798,6 +2832,42 @@ static int32_t virtio_net_flush_tx(VirtIONetQueue *q)
+             goto detach;
+         }
+ 
++        if (use_slirp_tx) {
++            size_t total_len = iov_size(out_sg, out_num);
++            if (total_len < n->guest_hdr_len ||
++                iov_to_buf(out_sg, out_num, 0, &vhdr, sizeof(vhdr)) <
++                sizeof(vhdr)) {
++                virtio_error(vdev, "virtio-net header is invalid");
++                goto detach;
++            }
++            virtio_net_hdr_swap(vdev, &vhdr);
++            size_t frame_len = total_len - n->guest_hdr_len;
++            if (frame_len == 0) {
++                virtio_error(vdev, "virtio-net nothing to send");
++                goto detach;
++            }
++            if (frame_len <= VNET_SLIRP_SCRATCH_SIZE) {
++                uint8_t *scratch = vnet_slirp_tx_scratch(slirp_tx);
++                if (scratch) {
++                    iov_to_buf(out_sg, out_num, n->guest_hdr_len,
++                               scratch, frame_len);
++                    vnet_slirp_tx_submit(slirp_tx,
++                                         vhdr.flags, vhdr.gso_type,
++                                         vhdr.csum_start, vhdr.csum_offset,
++                                         scratch, frame_len,
++                                         virtio_net_slirp_emit, subq);
++                    virtqueue_push(q->tx_vq, elem, 0);
++                    g_free(elem);
++                    deferred_notify = true;
++                    if (++num_packets >= n->tx_burst) {
++                        break;
++                    }
++                    continue;
++                }
++            }
++            vnet_slirp_tx_flush_all(slirp_tx, virtio_net_slirp_emit, subq);
++        }
++
+         if (n->needs_vnet_hdr_swap) {
+             if (iov_to_buf(out_sg, out_num, 0, &vhdr, sizeof(vhdr)) <
+                 sizeof(vhdr)) {
+@@ -2841,26 +2911,47 @@ static int32_t virtio_net_flush_tx(VirtIONetQueue *q)
+             }
+         }
+ 
+-        ret = qemu_sendv_packet_async(qemu_get_subqueue(n->nic, queue_index),
++        ret = qemu_sendv_packet_async(subq,
+                                       out_sg, out_num, virtio_net_tx_complete);
+         if (ret == 0) {
+             virtio_queue_set_notification(q->tx_vq, 0);
+             q->async_tx.elem = elem;
++            if (use_slirp_tx) {
++                virtio_net_slirp_tx_busy = false;
++            }
++            if (deferred_notify) {
++                virtio_notify(vdev, q->tx_vq);
++            }
+             return -EBUSY;
+         }
+ 
+ drop:
+         virtqueue_push(q->tx_vq, elem, 0);
+         virtio_notify(vdev, q->tx_vq);
++        deferred_notify = false;
+         g_free(elem);
+ 
+         if (++num_packets >= n->tx_burst) {
+             break;
+         }
+     }
++    if (use_slirp_tx) {
++        vnet_slirp_tx_flush_all(slirp_tx, virtio_net_slirp_emit, subq);
++        virtio_net_slirp_tx_busy = false;
++    }
++    if (deferred_notify) {
++        virtio_notify(vdev, q->tx_vq);
++    }
+     return num_packets;
+ 
+ detach:
++    if (use_slirp_tx) {
++        vnet_slirp_tx_flush_all(slirp_tx, virtio_net_slirp_emit, subq);
++        virtio_net_slirp_tx_busy = false;
++    }
++    if (deferred_notify) {
++        virtio_notify(vdev, q->tx_vq);
++    }
+     virtqueue_detach_element(q->tx_vq, elem, 0);
+     g_free(elem);
+     return -EINVAL;
+@@ -3161,9 +3252,11 @@ static void virtio_net_get_features(VirtIODevice *vdev, uint64_t *features,
+     }
+ 
+     if (!peer_has_vnet_hdr(n)) {
+-        virtio_clear_feature_ex(features, VIRTIO_NET_F_CSUM);
+-        virtio_clear_feature_ex(features, VIRTIO_NET_F_HOST_TSO4);
+-        virtio_clear_feature_ex(features, VIRTIO_NET_F_HOST_TSO6);
++        if (!peer_is_user_slirp(n)) {
++            virtio_clear_feature_ex(features, VIRTIO_NET_F_CSUM);
++            virtio_clear_feature_ex(features, VIRTIO_NET_F_HOST_TSO4);
++            virtio_clear_feature_ex(features, VIRTIO_NET_F_HOST_TSO6);
++        }
+         virtio_clear_feature_ex(features, VIRTIO_NET_F_HOST_ECN);
+ 
+         virtio_clear_feature_ex(features, VIRTIO_NET_F_GUEST_CSUM);

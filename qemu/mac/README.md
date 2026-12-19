@@ -64,30 +64,51 @@ The independent device property `project=on` selects `--sandbox-project` or
 with guest UID and GID 1000. The host settings bind each grant to the selected
 path, device and inode. These choices leave the mount tag unchanged.
 
-QEMU keeps the virtqueues and sends up to four FUSE requests over private
-pipes. It can read several replies at once and drains up to four per callback.
-It validates each reply in a private buffer before copying it into the guest.
-Both ends retain incomplete frames between reads.
-The helper has no mapping of guest RAM. The dispatcher serializes
+QEMU keeps the virtqueues (optionally attached to a dedicated `iothread`) and
+shares an unlinked, bounded anonymous POSIX shared-memory transfer slab with
+`guesthouse-fsd` across up to 32 concurrent in-flight slots. The two private
+pipes carry only 24-byte slot doorbell and invalidation descriptors; bulk read
+and write payloads never traverse the pipes. QEMU copies guest scatter-gather
+buffers once into or out of the slot slab and validates every reply length and
+correlation token locally before writing the FUSE header back to the guest.
+The helper maps only this bounded slab, closes its shm descriptor before
+entering the sandbox, and never maps guest RAM. The dispatcher serializes
 mutations and binds each open file handle to a node and its access mode.
 File and directory handles identify a table slot. The service checks the
 full handle and owning node so that stale handles cannot reuse a freed slot.
-Reads of up to 64 KiB use the dispatcher's buffer and open descriptor.
-Workers read larger requests from duplicated descriptors. With FUSE_MAX_PAGES
+Reads of up to 64 KiB use the dispatcher's open descriptor directly into the
+slot buffer. Workers (8 serial queues) read larger requests from duplicated
+descriptors directly into per-slot buffers. With FUSE_MAX_PAGES
 the helper offers up to 128 pages per request (512 KiB with 4 KiB pages).
-Both ends accept read replies up to 8 MiB for guests with 64 KiB pages.
+Both ends accept read replies up to 8 MiB via a lazy-faulted jumbo buffer for
+guests with 64 KiB pages.
 Always upgrade QEMU and the helper together.
-Writable shares use direct I/O with positioned writes of up to 256 KiB per
-request. FLUSH checks the handle. With FUSE 7.35 or later, FOPEN_NOFLUSH
-skips the extra request on close. File and directory FSYNC call the Mac's
-fsync. No crash recovery is promised.
-Entry and attribute timeouts are zero. The service indexes live nodes by
-inode and validates each new lookup against the host file system. Linux can
+When `cache-ms` is non-zero with the shared-memory ring active, QEMU runs a
+lightweight macOS `FSEvents` watcher on the exported folder (outside the
+helper's Seatbelt sandbox) and sends relative-path invalidations to
+`guesthouse-fsd`. The helper resolves affected nodes in O(1) against its inode
+table, suppresses self-echoes of guest writes, emits `FUSE_NOTIFY_INVAL_INODE`
+and `FUSE_NOTIFY_INVAL_ENTRY` frames, negotiates `FUSE_AUTO_INVAL_DATA`, and
+replaces `FOPEN_DIRECT_IO` with `FOPEN_KEEP_CACHE` on clean opens (clearing it
+immediately after a host edit while keeping guest writes write-through).
+Uncached (`cache-ms=0`) writable shares keep `FOPEN_DIRECT_IO` with positioned
+writes of up to 256 KiB per request. FLUSH checks the handle. With FUSE 7.35 or
+later, FOPEN_NOFLUSH skips the extra request on close. File and directory FSYNC
+call the Mac's fsync. No crash recovery is promised.
+Entry and attribute timeouts default to zero in `guesthouse-fsd` and
+`guesthouse-fs-pci`; the Mac host sets `cache-ms=1000` by default for Linux
+VirtIO-FS shares and accepts 0–5,000 ms on positive replies. Misses stay
+uncached. The helper reserves a quarter of its 32,768 node slots for
+zero-timeout replies because the guest can retain cached nodes after expiry.
+Open flags and directory snapshots work the same at every timeout. The service
+indexes live nodes in an O(1) open-addressing hash table by inode and validates
+each new lookup against the host file system. Linux can
 queue concurrent lookups and directory reads with FUSE_PARALLEL_DIROPS.
 Each open directory gets a snapshot
-of up to 8,192 entries including dot entries. The service supports 32 open
-directory streams, 1,024 open file handles and 2,048 live nodes, subject to
-the process file descriptor limit. A new mount resets its state.
+of up to 32,768 entries including dot entries. The service supports 32 open
+directory streams, 1,024 open file handles and 32,768 live nodes, subject to
+the process file descriptor limit (raised automatically at startup). A new
+mount resets its state.
 After a service failure, a five-second request timeout or a device reset with
 requests in flight, stop the machine and start it again to recreate the service.
 
