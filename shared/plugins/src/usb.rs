@@ -3,11 +3,19 @@ use crate::shape::{ID_LONGEST, NAME_LONGEST, is_word, plain_line};
 use crate::{Failure, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
 
 pub const MAX_PROFILES: usize = 8;
 pub const MAX_MEMBERS: usize = 4;
 const ID_DIGITS: usize = 4;
 const GROUP_KEY_DIGITS: usize = 32;
+/// The longest setup instructions, in characters.
+const SETUP_INSTRUCTIONS_LONGEST: usize = 220;
+/// The Linux button codes a face button may have: `BTN_MISC`'s buttons, the joystick and gamepad
+/// buttons from `BTN_JOYSTICK`, and the extra ones from `BTN_TRIGGER_HAPPY`.
+const FACE_BUTTONS: [RangeInclusive<u16>; 3] = [0x100..=0x10f, 0x120..=0x13f, 0x2c0..=0x2e7];
+/// `ABS_CNT`, one past the last Linux axis code.
+const AXIS_CODES: u8 = 0x40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -44,9 +52,9 @@ pub struct Layout {
 
 impl Layout {
     fn valid(&self) -> bool {
-        self.face.iter().all(|k| matches!(k,256..=271|288..=319|704..=743))
+        self.face.iter().all(|k| FACE_BUTTONS.iter().any(|codes| codes.contains(k)))
             && self.face.iter().collect::<BTreeSet<_>>().len() == self.face.len()
-            && self.axes.iter().all(|a| *a < 64)
+            && self.axes.iter().all(|a| *a < AXIS_CODES)
             && self.axes.iter().collect::<BTreeSet<_>>().len() == self.axes.len()
     }
 }
@@ -135,7 +143,7 @@ pub fn check(profiles: &[Profile]) -> Result<()> {
             ));
         }
         if let Some(text) = &profile.setup_instructions {
-            plain_line("USB setup instructions", text, 220)?;
+            plain_line("USB setup instructions", text, SETUP_INSTRUCTIONS_LONGEST)?;
         }
         let mut roles = BTreeSet::new();
         for slot in &profile.slots {
