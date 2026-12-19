@@ -59,6 +59,10 @@ fn hidden_characters_are_shown_as_codes_and_a_long_text_is_cut() {
     assert_eq!(shown_short("abcdef", 3), "abc...");
     assert_eq!(shown_short("abc", 3), "abc");
     assert!(is_hidden('\u{200b}') && !is_hidden('e'));
+    for mark in ['\u{061c}', '\u{2028}', '\u{2029}', '\u{2065}', '\u{206a}', '\u{206f}'] {
+        assert!(is_hidden(mark), "{:x}", mark as u32);
+    }
+    assert!(!is_hidden('\u{0645}') && !is_hidden('\u{2070}'), "Arabic letters and superscripts show");
 }
 
 #[test]
