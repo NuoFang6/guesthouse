@@ -53,6 +53,14 @@ impl UsbDevice {
         format!("usb-{}-{}", self.bus, self.address)
     }
 
+    /// Whether both are the same device on the same connection, unplugged and replaced by nothing
+    /// since. Its functions, roles and interface classes can change while it stays plugged in, as a
+    /// driver binds or a node appears.
+    pub fn same_connection(&self, other: &UsbDevice) -> bool {
+        (self.instance, self.bus, self.address, &self.vendor, &self.product)
+            == (other.instance, other.bus, other.address, &other.vendor, &other.product)
+    }
+
     fn file_set(&self) -> u32 {
         self.bus * SET_PER_BUS + self.address
     }
@@ -189,7 +197,7 @@ pub fn attach_usb(context: &Context, machine: &Machine, device: &UsbDevice) -> R
     };
     // Verify the physical connection again after opening its node. A replacement at
     // the same bus and address must never inherit the previous confirmation.
-    if device.instance.is_some() && !usb_devices(context).contains(device) {
+    if device.instance.is_some() && !usb_devices(context).iter().any(|found| found.same_connection(device)) {
         return Err(Failure::new("The USB device changed. Look again before attaching it."));
     }
     let set = device.file_set();
@@ -344,8 +352,32 @@ mod tests {
         assert_ne!(first.instance, second.instance);
         assert!(attach_usb(&context, &machine, &first).unwrap_err().0.contains("device changed"));
         assert!(monitor.asked().is_empty());
-        attach_usb(&context, &machine, &second).unwrap();
+        // A driver that bound since the read changes what the device shows, not which one it is.
+        let rebound =
+            UsbDevice { functions: vec![UsbFunction::SerialPort], roles: vec!["disk".into()], ..second };
+        attach_usb(&context, &machine, &rebound).unwrap();
         assert_eq!(monitor.asked()[1].name, "device_add");
+    }
+
+    #[test]
+    fn a_device_is_the_same_connection_until_it_is_unplugged_or_replaced() {
+        let device = UsbDevice { instance: Some(7), ..gadget() };
+        let rebound = UsbDevice {
+            functions: vec![UsbFunction::Camera],
+            roles: vec!["sound".into()],
+            interface_classes: vec![1, 14],
+            ..device.clone()
+        };
+        assert!(device.same_connection(&rebound));
+        for other in [
+            UsbDevice { instance: Some(8), ..device.clone() },
+            UsbDevice { bus: 3, ..device.clone() },
+            UsbDevice { address: 10, ..device.clone() },
+            UsbDevice { vendor: "abce".into(), ..device.clone() },
+            UsbDevice { product: "0002".into(), ..device.clone() },
+        ] {
+            assert!(!device.same_connection(&other), "{other:?}");
+        }
     }
 
     #[test]

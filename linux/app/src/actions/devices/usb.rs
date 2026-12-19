@@ -138,19 +138,26 @@ pub fn took(app: &mut App, mut facts: UsbFacts) {
     if let Some(old) = usb.facts.as_ref().filter(|old| old.machine == facts.machine) {
         for device in &facts.devices {
             let key = device.qemu_id();
-            if old.devices.contains(device)
+            if old.devices.iter().any(|seen| seen.same_connection(device))
                 && let Some(label) = old.labels.get(&key).filter(|a| !a.persistent)
             {
                 facts.labels.entry(key).or_insert_with(|| label.clone());
             }
         }
     }
+    let fresh = |e: &Editing| facts.devices.iter().find(|device| device.same_connection(&e.device)).cloned();
     usb.editing.take_if(|e| {
         e.machine != facts.machine
-            || !facts.devices.contains(&e.device)
+            || fresh(e).is_none()
             || facts.attached.contains(&e.device.qemu_id())
             || e.persistent != facts.labels.get(&e.device.qemu_id()).is_some_and(|a| a.persistent)
     });
+    // The editor shows the device as it is now, as a driver may have bound since.
+    if let Some(edit) = usb.editing.as_mut()
+        && let Some(device) = fresh(edit)
+    {
+        edit.device = device;
+    }
     usb.facts = Some(facts);
     if let Some(text) = told {
         app.problem(text);
@@ -385,11 +392,11 @@ pub fn saved(app: &mut App, done: SavedAlias) {
         Ok(label) => {
             if let Some(facts) = state.facts.as_mut()
                 && facts.machine == edit.machine
-                && facts.devices.contains(&edit.device)
+                && facts.devices.iter().any(|device| device.same_connection(&edit.device))
             {
                 facts.labels.insert(edit.device.qemu_id(), label);
             }
-            state.editing.take_if(|e| e.machine == edit.machine && e.device == edit.device);
+            state.editing.take_if(|e| e.machine == edit.machine && e.device.same_connection(&edit.device));
         }
         Err(message) => app.problem(message),
     }

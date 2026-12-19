@@ -896,4 +896,5 @@ fn usb_provider_requires_the_exact_group_and_keeps_stop_visible_after_clear() {
 }
 
 mod driver_setup;
+mod usb_editor;
 mod usb_sharing;
