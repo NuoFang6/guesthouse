@@ -625,25 +625,21 @@ impl App {
             AppMsg::UpdateChecked(res) => {
                 self.updates.apply_check(res);
             }
-            AppMsg::UpdateInstalled(res) => {
-                self.updates.downloading = false;
-                match res {
-                    Ok(outcome) => {
-                        self.set_toast(
-                            format!("Installing Guesthouse {} — restarting…", outcome.version),
-                            false,
-                        );
-                        if outcome.relaunching {
-                            self.closing.store(true, Ordering::Relaxed);
-                            return (false, true);
-                        }
-                    }
-                    Err(err) => {
-                        self.updates.error = Some(err.clone());
-                        self.set_toast(err, true);
+            AppMsg::UpdateStep(step) => self.updates.apply_step(step),
+            AppMsg::UpdateInstalled(res) => match res {
+                Ok(outcome) => {
+                    self.updates.installed(&outcome.version);
+                    self.set_toast(format!("Installing Guesthouse {} — restarting…", outcome.version), false);
+                    if outcome.relaunching {
+                        self.closing.store(true, Ordering::Relaxed);
+                        return (false, true);
                     }
                 }
-            }
+                Err(err) => {
+                    self.updates.install_failed(err.clone());
+                    self.set_toast(err, true);
+                }
+            },
             AppMsg::WindowsProgress(value) => self.areas.new_machine.windows_disc.update(value),
             AppMsg::Work(msg) => actions::work::handle(self, msg),
             AppMsg::ScreenClosed(closed) => self.tell_screen_closed(closed),

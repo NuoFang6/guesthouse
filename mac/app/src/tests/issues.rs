@@ -321,7 +321,8 @@ fn self_update_install_closes_the_app_for_the_swapper_and_surfaces_errors() {
     let (keep, dirty) = app.handle_message(AppMsg::UpdateInstalled(Err("Stop running machines".into())));
     assert!(keep && dirty);
     assert!(!app.updates.downloading);
-    assert_eq!(app.updates.error.as_deref(), Some("Stop running machines"));
+    assert_eq!(app.updates.install_error.as_deref(), Some("Stop running machines"));
+    assert_eq!(app.updates.error, None, "an install that failed is not a check that failed");
     assert_eq!(
         app.toast.as_ref().map(|(m, err, _)| (m.as_str(), *err)),
         Some(("Stop running machines", true))

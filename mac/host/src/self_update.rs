@@ -16,6 +16,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 const EXPECTED_BUNDLE_ID: &str = "com.ruxn.guesthouse";
 const DOWNLOAD_TIMEOUT_SECS: &str = "600";
@@ -29,6 +30,20 @@ pub struct InstallOutcome {
     pub app_bundle: String,
     pub relaunching: bool,
 }
+
+/// Where an install stands, told to the app as it goes so its banner can say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallStep {
+    /// The disk image is coming: bytes so far, and its size when the release file gives one.
+    Downloading { got: u64, total: Option<u64> },
+    /// Its checksum, Apple signature, team and version are being checked.
+    Checking,
+    /// The new app is being copied beside the running one.
+    Copying,
+}
+
+/// How often the download's size on disk is read for the banner.
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
 struct MountGuard {
     mount_point: PathBuf,
@@ -248,14 +263,14 @@ fn verify_candidate_bundle(candidate: &Path, expected_team: Option<&str>) -> Res
     Ok(())
 }
 
-fn download_dmg(info: &DownloadInfo, dest: &Path) -> Result<(), String> {
+fn download_dmg(info: &DownloadInfo, dest: &Path, progress: &dyn Fn(InstallStep)) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
     }
     let part = dest.with_extension("dmg.part");
     let _ = fs::remove_file(&part);
     let max_bytes = info.size.unwrap_or(DEFAULT_MAX_DMG_BYTES).min(MAX_DMG_BYTES).to_string();
-    let out = crate::environment::Child::Tool
+    let mut child = crate::environment::Child::Tool
         .command(updates::CURL)
         .args([
             "--fail",
@@ -275,8 +290,20 @@ fn download_dmg(info: &DownloadInfo, dest: &Path) -> Result<(), String> {
         .arg(&part)
         .arg(&info.url)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Cannot run curl to download update: {e}"))?;
+    let total = info.size;
+    progress(InstallStep::Downloading { got: 0, total });
+    // curl says nothing on stderr until it fails (`--silent --show-error`), so the pipe cannot
+    // fill while this waits; the size of the part file on disk is the progress.
+    while child.try_wait().map_err(|e| format!("Cannot wait for curl: {e}"))?.is_none() {
+        std::thread::sleep(PROGRESS_EVERY);
+        let got = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        progress(InstallStep::Downloading { got, total });
+    }
+    let out = child.wait_with_output().map_err(|e| format!("Cannot wait for curl: {e}"))?;
     if !out.status.success() {
         let _ = fs::remove_file(&part);
         let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -314,6 +341,18 @@ pub fn install_update(
     current_pid: u32,
     machines: &Path,
 ) -> Result<InstallOutcome, String> {
+    install_update_telling(current_version, nightly, app_bundle, current_pid, machines, &|_| {})
+}
+
+/// `install_update`, telling `progress` each step as it begins and the download's bytes as they come.
+pub fn install_update_telling(
+    current_version: &str,
+    nightly: bool,
+    app_bundle: &Path,
+    current_pid: u32,
+    machines: &Path,
+    progress: &dyn Fn(InstallStep),
+) -> Result<InstallOutcome, String> {
     let running = running_machines(machines);
     if !running.is_empty() {
         return Err(format!("Stop running machines before updating: {}", running.join(", ")));
@@ -328,7 +367,8 @@ pub fn install_update(
         .ok_or_else(|| "This update release does not include a verifiable disk image download.".to_owned())?;
     let support = store::support_folder().ok_or_else(|| "No home folder for update staging.".to_owned())?;
     let dmg_path = support.join("updates").join(&version).join(&info.file);
-    download_dmg(&info, &dmg_path)?;
+    download_dmg(&info, &dmg_path, progress)?;
+    progress(InstallStep::Checking);
     if let Err(err) = verify_sha256(&dmg_path, &info.sha256) {
         let _ = fs::remove_file(&dmg_path);
         return Err(err);
@@ -343,6 +383,7 @@ pub fn install_update(
     let parent = target.parent().ok_or_else(|| "Missing target parent folder.".to_owned())?;
     let staged = parent.join(format!(".Guesthouse.app.update.{current_pid}"));
     let _ = fs::remove_dir_all(&staged);
+    progress(InstallStep::Copying);
     let copy = crate::environment::Child::Tool
         .command("/usr/bin/ditto")
         .arg(&candidate)

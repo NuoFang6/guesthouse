@@ -629,8 +629,11 @@ impl Render for GuesthouseView {
                     .border_color(p.accent)
                     .px(px(14.0))
                     .py(px(10.0))
-                    .child(div().text_size(px(12.5)).text_color(p.text).child(news.clone()))
-                    .child(div().flex().gap(px(8.0)).children(update).children(dismiss)),
+                    // A long line, such as why an update failed, wraps beside the buttons.
+                    .child(
+                        div().flex_1().min_w_0().text_size(px(12.5)).text_color(p.text).child(news.clone()),
+                    )
+                    .child(div().flex_shrink_0().flex().gap(px(8.0)).children(update).children(dismiss)),
             );
         }
 
