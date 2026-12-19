@@ -231,3 +231,28 @@ pub(super) fn kosm_input_with_override(kind: &str, qemu_supports: bool, env_over
         Some("0" | "false" | "off" | "no")
     )
 }
+
+/// Opt-out environment variable for Kosm-Bus Profil B (`00:10.0` + `00:10.1`, `0` disables).
+pub const KOSM_BUS_ENV: &str = "GUESTHOUSE_KOSM_BUS";
+/// Profil B multi-function PCI addresses: `pvg-fwd` on function 0, `kosm-bus-pci` on function 1.
+pub const KOSM_BUS_GPU_ADDR: &str = "0x10.0";
+pub const KOSM_BUS_HUB_ADDR: &str = "0x10.1";
+/// Default Kosm-Bus services enabled for Linux guests (`+`-delimited to avoid QemuOpts comma splits).
+pub const KOSM_BUS_DEFAULT_SERVICES: &str = "input+stream";
+
+/// Resolves whether a machine of `kind` should attach the Kosm-Bus Profil B PCIe hub
+/// (`00:10.0` `pvg-fwd` + `00:10.1` `kosm-bus-pci`). Enabled by default for Linux when QEMU
+/// supports `kosm-bus-pci`; opt-out via `GUESTHOUSE_KOSM_BUS=0`. Always `false` for non-Linux.
+pub fn kosm_bus_for(kind: &str, available: bool) -> bool {
+    kosm_bus_with_override(kind, available, std::env::var(KOSM_BUS_ENV).ok().as_deref())
+}
+
+pub(super) fn kosm_bus_with_override(kind: &str, available: bool, env_override: Option<&str>) -> bool {
+    if kind != LINUX || !available {
+        return false;
+    }
+    !matches!(
+        env_override.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}

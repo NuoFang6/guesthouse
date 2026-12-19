@@ -13,6 +13,7 @@ members = [
     "mac/helper",
     "mac/host",
     "mac/hvf-sys",
+    "mac/kosm-bus-host",
     "mac/pvg-host",
     "mac/screen",
     "mac/vdec",

@@ -468,12 +468,25 @@ impl Agent {
             eprintln!("{line}");
         }
         let hostmem_mb = budget.hostmem_bar2_mb;
-        let kosm_input = launch::kosm_input_for(
+        let kosm_bus = launch::kosm_bus_for(
             &launch.kind,
-            launch.kind == launch::LINUX && crate::probe::qemu_has_kosm_input(&qemu),
+            launch.kind == launch::LINUX && crate::probe::qemu_has_kosm_bus(&qemu),
         );
-        let mut launch =
-            Launch { sound, tso, large_mtu, hostmem_mb, host_swap_mb, kosm_input, ..launch.clone() };
+        let kosm_input = !kosm_bus
+            && launch::kosm_input_for(
+                &launch.kind,
+                launch.kind == launch::LINUX && crate::probe::qemu_has_kosm_input(&qemu),
+            );
+        let mut launch = Launch {
+            sound,
+            tso,
+            large_mtu,
+            hostmem_mb,
+            host_swap_mb,
+            kosm_input,
+            kosm_bus,
+            ..launch.clone()
+        };
         if launch.secure_boot {
             let mut dirs = Vec::new();
             if let Some(qdir) = qemu.parent() {
@@ -518,6 +531,11 @@ impl Agent {
             &launch.input_socket,
             &run_dir.join(launch::INPUT_RING_FILE),
             &run_dir.join(launch::INPUT_WAKE_FILE),
+            &run_dir.join(crate::input_ring::KOSM_BUS_INPUT_SHM_FILE),
+            &run_dir.join(crate::input_ring::KOSM_BUS_INPUT_WAKE_FILE),
+            &run_dir.join(crate::guest_files::KOSM_STREAM_SHM_FILE),
+            &run_dir.join(crate::guest_files::KOSM_STREAM_WAKE_FILE),
+            &run_dir.join(crate::guest_files::KOSM_DROP_SPACE_WAKE_FILE),
             &launch.remote_socket,
             &launch.clipboard_socket,
             &launch.guest_agent_socket,
@@ -624,6 +642,11 @@ impl Agent {
         let _ = fs::remove_file(run_dir.join(PID_FILE));
         let _ = fs::remove_file(run_dir.join(launch::INPUT_RING_FILE));
         let _ = fs::remove_file(run_dir.join(launch::INPUT_WAKE_FILE));
+        let _ = fs::remove_file(run_dir.join(crate::input_ring::KOSM_BUS_INPUT_SHM_FILE));
+        let _ = fs::remove_file(run_dir.join(crate::input_ring::KOSM_BUS_INPUT_WAKE_FILE));
+        let _ = fs::remove_file(run_dir.join(crate::guest_files::KOSM_STREAM_SHM_FILE));
+        let _ = fs::remove_file(run_dir.join(crate::guest_files::KOSM_STREAM_WAKE_FILE));
+        let _ = fs::remove_file(run_dir.join(crate::guest_files::KOSM_DROP_SPACE_WAKE_FILE));
         let event = Event::Exited(ending::of_child(run_dir, status));
         self.share_stop(id);
         self.stop_vdec(id, run_dir);

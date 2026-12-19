@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Lock-free shared-memory SPSC binary input ring writer for `guesthouse-input-ring` in QEMU.
+//! Lock-free shared-memory SPSC binary input ring writer for both:
+//! 1. **Kosm-Bus Direct BAR 4** (`<run_dir>/kosm-input.shm` + `<run_dir>/kosm-input.wake`, preferred):
+//!    512-byte `KosmRingHdr` (`"KRNG"`, `service_id = 2`, `desc_offset = 4096`, 64-bit `head`/`tail`,
+//!    3-state `irq_state` `ALWAYS`/`ARMED`/`FIRED`, and `svc_state` capabilities at offset 384).
+//! 2. **Legacy QEMU `guesthouse-input-ring`** (`<run_dir>/input.ring` + `<run_dir>/input.wake`):
+//!    Matches `include/ui/kosm-input-ring.h` (qemu/mac/patches/0031-kosm-input.patch) with `"KINP"`.
 //!
-//! Matches the C ABI in `include/ui/kosm-input-ring.h` (qemu/mac/patches/0031-kosm-input.patch):
-//! - Page-aligned 4096-byte header with producer and consumer atomics on separate 128-byte cache lines.
-//! - Fixed 16-byte `RingEvent` entries (`kind`, `flags`, `pad`, `code`, `value`, `seq_or_ts`).
-//! - Dekker wake protocol over a sibling non-blocking FIFO (`<path>.wake`), so wakes are issued
-//!   only when QEMU is parked in poll/kqueue and zero syscalls occur while QEMU is actively draining.
+//! Both formats carry identical 16-byte `RingEvent` entries at offset 4096.
 
 use std::ffi::CString;
 use std::io;
@@ -22,6 +23,20 @@ pub const KOSM_INPUT_ENTRY_SIZE: usize = 16;
 pub const KOSM_INPUT_DEFAULT_CAPACITY: u32 = 4096;
 pub const KOSM_INPUT_MIN_CAPACITY: u32 = 64;
 pub const KOSM_INPUT_MAX_CAPACITY: u32 = 65536;
+
+// Kosm-Bus Direct BAR 4 input ring constants (matching shared/kosm-bus-proto)
+pub const KOSM_BUS_RING_MAGIC: u32 = 0x4B52_4E47; // "KRNG"
+pub const KOSM_BUS_RING_VERSION: u32 = 1;
+pub const KOSM_BUS_SVC_INPUT: u32 = 2;
+pub const KOSM_BUS_INPUT_DESC_OFFSET: usize = 4096;
+pub const KOSM_BUS_INPUT_DEFAULT_CAPACITY: u32 = 2048;
+pub const KOSM_BUS_INPUT_SHM_FILE: &str = "kosm-input.shm";
+pub const KOSM_BUS_INPUT_WAKE_FILE: &str = "kosm-input.wake";
+
+// 3-state IRQ coalescing protocol (KosmRingHdr.irq_state)
+pub const KOSM_IRQ_ALWAYS: u32 = 0;
+pub const KOSM_IRQ_ARMED: u32 = 1;
+pub const KOSM_IRQ_FIRED: u32 = 2;
 
 // Capability bits advertised in RingHeader.flags
 pub const KOSM_INPUT_CAP_MOUSE: u32 = 1 << 0;
@@ -118,6 +133,67 @@ const _: () = {
     assert!(std::mem::offset_of!(RingHeader, tail) == 256);
 };
 
+/// Kosm-Bus BAR 4 SPSC ring header (512 bytes = 4 × 128 B cache lines), matching
+/// `struct kosm_ring_hdr` in `shared/kosm-bus-proto/include/kosm_bus_proto.h`.
+#[repr(C)]
+pub struct KosmRingHdr {
+    // Line 0 (0..128): Geometry & identity
+    pub magic: AtomicU32,
+    pub version: AtomicU32,
+    pub service_id: AtomicU32,
+    pub queue_id: AtomicU32,
+    pub capacity: AtomicU32,
+    pub entry_size: AtomicU32,
+    pub desc_offset: AtomicU32,
+    pub data_offset: AtomicU32,
+    pub data_size: AtomicU32,
+    pub flags: AtomicU32,
+    pub msix_vector: AtomicU32,
+    pub doorbell_offset: AtomicU32,
+    pub region_size: AtomicU64,
+    _pad0: [u8; 72],
+
+    // Line 1 (128..256): Producer-owned hot cache line
+    pub head: AtomicU64,
+    pub prod_sleeping: AtomicU32,
+    pub prod_epoch: AtomicU32,
+    pub prod_kicks: AtomicU64,
+    pub prod_full: AtomicU64,
+    _pad1: [u8; 96],
+
+    // Line 2 (256..384): Consumer-owned hot cache line
+    pub tail: AtomicU64,
+    pub cons_sleeping: AtomicU32,
+    pub irq_state: AtomicU32,
+    pub epoch: AtomicU32,
+    pub cons_flags: AtomicU32,
+    pub cons_irqs: AtomicU64,
+    pub cons_batches: AtomicU64,
+    _pad2: [u8; 88],
+
+    // Line 3 (384..512): Service-private state (`active_pointer@384`, `caps@388`)
+    pub active_pointer: AtomicU32,
+    pub caps: AtomicU32,
+    _svc_rest: [u8; 120],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<KosmRingHdr>() == 512);
+    assert!(std::mem::offset_of!(KosmRingHdr, region_size) == 48);
+    assert!(std::mem::offset_of!(KosmRingHdr, head) == 128);
+    assert!(std::mem::offset_of!(KosmRingHdr, prod_sleeping) == 136);
+    assert!(std::mem::offset_of!(KosmRingHdr, prod_epoch) == 140);
+    assert!(std::mem::offset_of!(KosmRingHdr, prod_kicks) == 144);
+    assert!(std::mem::offset_of!(KosmRingHdr, prod_full) == 152);
+    assert!(std::mem::offset_of!(KosmRingHdr, tail) == 256);
+    assert!(std::mem::offset_of!(KosmRingHdr, cons_sleeping) == 264);
+    assert!(std::mem::offset_of!(KosmRingHdr, irq_state) == 268);
+    assert!(std::mem::offset_of!(KosmRingHdr, epoch) == 272);
+    assert!(std::mem::offset_of!(KosmRingHdr, cons_batches) == 288);
+    assert!(std::mem::offset_of!(KosmRingHdr, active_pointer) == 384);
+    assert!(std::mem::offset_of!(KosmRingHdr, caps) == 388);
+};
+
 impl RingEvent {
     pub const fn key(linux_code: u16, down: bool, sync: bool) -> Self {
         Self {
@@ -212,9 +288,18 @@ pub fn ring_path_for_qmp(qmp_path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Derives `<path>.wake` (replacing a `.ring` extension when present).
+/// Derives the sibling Kosm-Bus `<run_dir>/kosm-input.shm` path when given `<run_dir>/input.ring`.
+pub fn kosm_bus_shm_path_for(ring_path: &Path) -> Option<PathBuf> {
+    if ring_path.file_name().and_then(|n| n.to_str()) == Some(crate::launch::INPUT_RING_FILE) {
+        Some(ring_path.with_file_name(KOSM_BUS_INPUT_SHM_FILE))
+    } else {
+        None
+    }
+}
+
+/// Derives `<path>.wake` (replacing a `.ring` or `.shm` extension when present).
 pub fn wake_path_for_ring(ring_path: &Path) -> PathBuf {
-    if ring_path.extension().and_then(|e| e.to_str()) == Some("ring") {
+    if matches!(ring_path.extension().and_then(|e| e.to_str()), Some("ring" | "shm")) {
         ring_path.with_extension("wake")
     } else {
         let mut os = ring_path.as_os_str().to_os_string();
@@ -228,7 +313,7 @@ fn c_path(path: &Path) -> io::Result<CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains nul"))
 }
 
-/// Validates a mapped `RingHeader` against `file_len` and returns its slot capacity.
+/// Validates a mapped legacy `RingHeader` against `file_len` and returns its slot capacity.
 pub fn validate_header(hdr: &RingHeader, file_len: usize) -> io::Result<u32> {
     if file_len < KOSM_INPUT_HEADER_SIZE {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "input ring truncated"));
@@ -256,13 +341,65 @@ pub fn validate_header(hdr: &RingHeader, file_len: usize) -> io::Result<u32> {
     Ok(cap)
 }
 
-/// Producer handle to QEMU's `guesthouse-input-ring` shared-memory ring.
+/// Validates a mapped Kosm-Bus BAR 4 `KosmRingHdr` against `file_len` and returns `(capacity, desc_offset)`.
+pub fn validate_kosm_bus_header(hdr: &KosmRingHdr, file_len: usize) -> io::Result<(u32, usize)> {
+    if file_len < KOSM_BUS_INPUT_DESC_OFFSET {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "kosm-bus input ring truncated"));
+    }
+    let magic = hdr.magic.load(Ordering::Acquire);
+    let version = hdr.version.load(Ordering::Relaxed);
+    let service_id = hdr.service_id.load(Ordering::Relaxed);
+    let cap = hdr.capacity.load(Ordering::Relaxed);
+    let entry_size = hdr.entry_size.load(Ordering::Relaxed);
+    let desc_offset = hdr.desc_offset.load(Ordering::Relaxed) as usize;
+
+    if magic != KOSM_BUS_RING_MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid kosm-bus ring magic"));
+    }
+    if version != KOSM_BUS_RING_VERSION {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported kosm-bus ring version"));
+    }
+    if service_id != KOSM_BUS_SVC_INPUT {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected kosm-bus service_id"));
+    }
+    if entry_size as usize != KOSM_INPUT_ENTRY_SIZE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid kosm-bus input entry size"));
+    }
+    if desc_offset != KOSM_BUS_INPUT_DESC_OFFSET {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid kosm-bus input desc_offset"));
+    }
+    if !capacity_valid(cap) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid kosm-bus input capacity"));
+    }
+    let needed = desc_offset
+        .checked_add((cap as usize).saturating_mul(KOSM_INPUT_ENTRY_SIZE))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "kosm-bus input ring size overflow"))?;
+    if file_len < needed {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kosm-bus input ring shorter than declared capacity",
+        ));
+    }
+    Ok((cap, desc_offset))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RingFormat {
+    Legacy,
+    KosmBus,
+}
+
+/// Producer handle to either Kosm-Bus Direct BAR 4 (`kosm-input.shm`) or legacy QEMU
+/// `guesthouse-input-ring` (`input.ring`).
 pub struct InputRingWriter {
+    format: RingFormat,
     base: NonNull<u8>,
     map_size: usize,
+    desc_offset: usize,
     capacity: u32,
     mask: u32,
     generation: u64,
+    epoch: u32,
     qemu_pid: u32,
     dev: u64,
     ino: u64,
@@ -275,9 +412,26 @@ pub struct InputRingWriter {
 unsafe impl Send for InputRingWriter {}
 
 impl InputRingWriter {
-    /// Opens an existing QEMU-created input ring at `ring_path` and its sibling wake FIFO.
+    /// Opens an existing input ring at `ring_path` and its sibling wake FIFO.
+    ///
+    /// When `ring_path` names `<run_dir>/input.ring`, prefers the Kosm-Bus Direct BAR 4 ring
+    /// `<run_dir>/kosm-input.shm` + `<run_dir>/kosm-input.wake` if present and valid, falling back
+    /// seamlessly to legacy `input.ring`.
     pub fn open(ring_path: &Path) -> io::Result<Self> {
+        if let Some(shm_path) = kosm_bus_shm_path_for(ring_path)
+            && let Ok(writer) = Self::open_with_wake(&shm_path, &wake_path_for_ring(&shm_path))
+        {
+            return Ok(writer);
+        }
         Self::open_with_wake(ring_path, &wake_path_for_ring(ring_path))
+    }
+
+    /// Opens the preferred input ring in the same run folder as `qmp_path` (`kosm-input.shm` first,
+    /// then legacy `input.ring`).
+    pub fn open_for_qmp(qmp_path: &Path) -> io::Result<Self> {
+        let ring_path = ring_path_for_qmp(qmp_path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not an input QMP socket path"))?;
+        Self::open(&ring_path)
     }
 
     pub fn open_with_wake(ring_path: &Path, wake_path: &Path) -> io::Result<Self> {
@@ -303,7 +457,7 @@ impl InputRingWriter {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "input ring shorter than header"));
         }
 
-        // Map the header page first to validate declared capacity before mapping the full ring.
+        // Map the header page first to detect format and validate declared capacity.
         let hdr_ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -317,14 +471,22 @@ impl InputRingWriter {
         if hdr_ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let cap_res = {
+        let probe_res = {
             // SAFETY: `hdr_ptr` is page-aligned and mapped for KOSM_INPUT_HEADER_SIZE bytes.
+            let magic = unsafe { &*(hdr_ptr as *const AtomicU32) }.load(Ordering::Acquire);
+            if magic == KOSM_BUS_RING_MAGIC {
+                let hdr = unsafe { &*(hdr_ptr as *const KosmRingHdr) };
+                validate_kosm_bus_header(hdr, file_len)
+                    .map(|(cap, desc_offset)| (RingFormat::KosmBus, cap, desc_offset))
+            } else {
             let hdr = unsafe { &*(hdr_ptr as *const RingHeader) };
             validate_header(hdr, file_len)
+                    .map(|cap| (RingFormat::Legacy, cap, KOSM_INPUT_HEADER_SIZE))
+            }
         };
         unsafe { libc::munmap(hdr_ptr, KOSM_INPUT_HEADER_SIZE) };
-        let capacity = cap_res?;
-        let map_size = ring_bytes(capacity);
+        let (format, capacity, desc_offset) = probe_res?;
+        let map_size = desc_offset + (capacity as usize) * KOSM_INPUT_ENTRY_SIZE;
 
         let mapped = unsafe {
             libc::mmap(
@@ -360,7 +522,8 @@ impl InputRingWriter {
         }
 
         // Re-validate after opening the wake FIFO (protects against racing QEMU shutdown/restart).
-        let (generation, qemu_pid) = {
+        let (generation, epoch, qemu_pid) = match format {
+            RingFormat::Legacy => {
             // SAFETY: `base` is page-aligned and valid for `map_size` bytes.
             let hdr = unsafe { &*(base.as_ptr() as *const RingHeader) };
             if validate_header(hdr, map_size).is_err() {
@@ -368,15 +531,32 @@ impl InputRingWriter {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "input ring became invalid"));
             }
             hdr.writer_epoch.fetch_add(1, Ordering::Relaxed);
-            (hdr.generation.load(Ordering::Relaxed), hdr.qemu_pid.load(Ordering::Relaxed))
+                (hdr.generation.load(Ordering::Relaxed), 0, hdr.qemu_pid.load(Ordering::Relaxed))
+            }
+            RingFormat::KosmBus => {
+                // SAFETY: `base` is page-aligned and valid for `map_size` bytes.
+                let hdr = unsafe { &*(base.as_ptr() as *const KosmRingHdr) };
+                if validate_kosm_bus_header(hdr, map_size).is_err() {
+                    unsafe { libc::munmap(base.as_ptr().cast(), map_size) };
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "kosm-bus input ring became invalid",
+                    ));
+                }
+                hdr.prod_epoch.fetch_add(1, Ordering::Relaxed);
+                (0, hdr.epoch.load(Ordering::Acquire), 0)
+            }
         };
 
         Ok(Self {
+            format,
             base,
             map_size,
+            desc_offset,
             capacity,
             mask: capacity - 1,
             generation,
+            epoch,
             qemu_pid,
             dev: st.st_dev as u64,
             ino: st.st_ino,
@@ -386,22 +566,38 @@ impl InputRingWriter {
         })
     }
 
+    /// True when attached to a Kosm-Bus Direct BAR 4 `kosm-input.shm` ring.
+    pub fn is_kosm_bus(&self) -> bool {
+        self.format == RingFormat::KosmBus
+    }
+
     #[inline]
     fn header(&self) -> &RingHeader {
+        debug_assert_eq!(self.format, RingFormat::Legacy);
         // SAFETY: `self.base` is page-aligned and mapped for at least KOSM_INPUT_HEADER_SIZE bytes.
         unsafe { &*(self.base.as_ptr() as *const RingHeader) }
     }
 
     #[inline]
-    fn entry_ptr(&self, idx: u32) -> *mut RingEvent {
-        let slot = (idx & self.mask) as usize;
-        // SAFETY: `slot < self.capacity`, and `self.map_size == KOSM_INPUT_HEADER_SIZE + capacity * 16`.
-        unsafe { self.base.as_ptr().add(KOSM_INPUT_HEADER_SIZE).cast::<RingEvent>().add(slot) }
+    fn kosm_header(&self) -> &KosmRingHdr {
+        debug_assert_eq!(self.format, RingFormat::KosmBus);
+        // SAFETY: `self.base` is page-aligned and mapped for at least 4096 bytes (>= 512 B).
+        unsafe { &*(self.base.as_ptr() as *const KosmRingHdr) }
     }
 
-    /// Live capability flags published by QEMU.
+    #[inline]
+    fn entry_ptr(&self, idx: u32) -> *mut RingEvent {
+        let slot = (idx & self.mask) as usize;
+        // SAFETY: `slot < self.capacity`, and `self.map_size == self.desc_offset + capacity * 16`.
+        unsafe { self.base.as_ptr().add(self.desc_offset).cast::<RingEvent>().add(slot) }
+    }
+
+    /// Live capability flags published by QEMU or the Kosm-Bus input service.
     pub fn capabilities(&self) -> u32 {
-        self.header().flags.load(Ordering::Acquire)
+        match self.format {
+            RingFormat::Legacy => self.header().flags.load(Ordering::Acquire),
+            RingFormat::KosmBus => self.kosm_header().caps.load(Ordering::Acquire),
+        }
     }
 
     /// True if QEMU advertises a relative mouse device alongside the tablet.
@@ -414,23 +610,37 @@ impl InputRingWriter {
     }
 
     pub fn events_consumed(&self) -> u64 {
-        self.header().events_consumed.load(Ordering::Acquire)
+        match self.format {
+            RingFormat::Legacy => self.header().events_consumed.load(Ordering::Acquire),
+            RingFormat::KosmBus => self.kosm_header().tail.load(Ordering::Acquire),
+        }
     }
 
     pub fn batches_drained(&self) -> u64 {
-        self.header().batches_drained.load(Ordering::Acquire)
+        match self.format {
+            RingFormat::Legacy => self.header().batches_drained.load(Ordering::Acquire),
+            RingFormat::KosmBus => self.kosm_header().cons_batches.load(Ordering::Acquire),
+        }
     }
 
     pub fn wakes_sent(&self) -> u64 {
-        self.header().wakes_sent.load(Ordering::Relaxed)
+        match self.format {
+            RingFormat::Legacy => self.header().wakes_sent.load(Ordering::Relaxed),
+            RingFormat::KosmBus => self.kosm_header().prod_kicks.load(Ordering::Relaxed),
+        }
     }
 
     pub fn dropped_full(&self) -> u64 {
-        self.header().dropped_full.load(Ordering::Relaxed)
+        match self.format {
+            RingFormat::Legacy => self.header().dropped_full.load(Ordering::Relaxed),
+            RingFormat::KosmBus => self.kosm_header().prod_full.load(Ordering::Relaxed),
+        }
     }
 
     /// Checks whether the mapped ring still belongs to the same live QEMU instance.
     pub fn is_alive(&self) -> bool {
+        match self.format {
+            RingFormat::Legacy => {
         let hdr = self.header();
         if hdr.magic.load(Ordering::Acquire) != KOSM_INPUT_MAGIC
             || hdr.generation.load(Ordering::Relaxed) != self.generation
@@ -441,6 +651,16 @@ impl InputRingWriter {
             let rc = unsafe { libc::kill(self.qemu_pid as libc::pid_t, 0) };
             if rc != 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
                 return false;
+            }
+        }
+            }
+            RingFormat::KosmBus => {
+                let hdr = self.kosm_header();
+                if hdr.magic.load(Ordering::Acquire) != KOSM_BUS_RING_MAGIC
+                    || hdr.epoch.load(Ordering::Acquire) != self.epoch
+                {
+                    return false;
+                }
             }
         }
         if let Ok(c_ring) = c_path(&self.ring_path) {
@@ -455,7 +675,7 @@ impl InputRingWriter {
         true
     }
 
-    /// Pushes a single event into the ring with Dekker wake suppression.
+    /// Pushes a single event into the ring with Dekker / IRQ-coalescing wake suppression.
     pub fn push(&mut self, event: RingEvent) -> io::Result<bool> {
         Ok(self.push_batch(&[event])? == 1)
     }
@@ -465,6 +685,13 @@ impl InputRingWriter {
         if events.is_empty() {
             return Ok(0);
         }
+        match self.format {
+            RingFormat::Legacy => self.push_batch_legacy(events),
+            RingFormat::KosmBus => self.push_batch_kosm_bus(events),
+        }
+    }
+
+    fn push_batch_legacy(&mut self, events: &[RingEvent]) -> io::Result<usize> {
         let hdr = self.header();
         if hdr.magic.load(Ordering::Acquire) != KOSM_INPUT_MAGIC {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "input ring closed by QEMU"));
@@ -517,12 +744,80 @@ impl InputRingWriter {
         Ok(to_write)
     }
 
+    fn push_batch_kosm_bus(&mut self, events: &[RingEvent]) -> io::Result<usize> {
+        let hdr = self.kosm_header();
+        if hdr.magic.load(Ordering::Acquire) != KOSM_BUS_RING_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "kosm-bus input ring closed"));
+        }
+
+        let head = hdr.head.load(Ordering::Relaxed);
+        let tail = hdr.tail.load(Ordering::Acquire);
+        let used = head.wrapping_sub(tail);
+        if used > u64::from(self.capacity) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt kosm-bus input ring indices"));
+        }
+        let free = (u64::from(self.capacity) - used) as usize;
+        let to_write = events.len().min(free);
+        if to_write < events.len() {
+            hdr.prod_full.fetch_add((events.len() - to_write) as u64, Ordering::Relaxed);
+        }
+        if to_write == 0 {
+            fence(Ordering::SeqCst);
+            self.maybe_wake_kosm_bus()?;
+            return Ok(0);
+        }
+
+        let mut seq = self.seq;
+        for (i, &orig) in events[..to_write].iter().enumerate() {
+            let mut ev = orig;
+            if ev.seq_or_ts == 0 {
+                ev.seq_or_ts = seq;
+                seq = seq.wrapping_add(1).max(1);
+            }
+            // SAFETY: slot is owned by producer because `used + i < capacity`.
+            unsafe {
+                std::ptr::write(self.entry_ptr((head.wrapping_add(i as u64)) as u32), ev);
+            }
+        }
+
+        hdr.head.store(head.wrapping_add(to_write as u64), Ordering::Release);
+        fence(Ordering::SeqCst);
+        self.seq = seq;
+        self.maybe_wake_kosm_bus()?;
+        Ok(to_write)
+    }
+
+    fn maybe_wake_kosm_bus(&self) -> io::Result<()> {
+        let hdr = self.kosm_header();
+        let irq = hdr.irq_state.load(Ordering::Acquire);
+        let should_wake = if irq == KOSM_IRQ_ALWAYS {
+            true
+        } else if irq == KOSM_IRQ_ARMED {
+            hdr.irq_state
+                .compare_exchange(KOSM_IRQ_ARMED, KOSM_IRQ_FIRED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        } else {
+            false
+        };
+        if should_wake {
+            self.ring_doorbell()?;
+        }
+        Ok(())
+    }
+
     fn ring_doorbell(&self) -> io::Result<()> {
         let byte: u8 = 1;
         // SAFETY: valid 1-byte buffer and non-blocking wake_fd with F_SETNOSIGPIPE.
         let rc = unsafe { libc::write(self.wake_fd.as_raw_fd(), (&byte as *const u8).cast(), 1) };
         if rc == 1 {
+            match self.format {
+                RingFormat::Legacy => {
             self.header().wakes_sent.fetch_add(1, Ordering::Relaxed);
+                }
+                RingFormat::KosmBus => {
+                    self.kosm_header().prod_kicks.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             return Ok(());
         }
         let err = io::Error::last_os_error();
@@ -680,11 +975,149 @@ pub(crate) mod test_support {
             let _ = std::fs::remove_file(&self.ring_path);
         }
     }
+
+    /// Stand-in Kosm-Bus BAR 4 (`kosm-input.shm` + `kosm-input.wake`) guest consumer for tests.
+    pub struct FakeKosmInputServer {
+        base: NonNull<u8>,
+        map_size: usize,
+        capacity: u32,
+        mask: u32,
+        wake_fd: OwnedFd,
+        pub shm_path: PathBuf,
+        pub wake_path: PathBuf,
+    }
+
+    unsafe impl Send for FakeKosmInputServer {}
+
+    impl FakeKosmInputServer {
+        pub fn create(shm_path: PathBuf, capacity: u32, caps: u32) -> io::Result<Self> {
+            assert!(capacity_valid(capacity));
+            let wake_path = wake_path_for_ring(&shm_path);
+            let map_size = (KOSM_BUS_INPUT_DESC_OFFSET + (capacity as usize) * KOSM_INPUT_ENTRY_SIZE)
+                .max(64 * 1024);
+            let _ = std::fs::remove_file(&shm_path);
+            let _ = std::fs::remove_file(&wake_path);
+
+            let c_shm = c_path(&shm_path)?;
+            let raw_fd = unsafe {
+                libc::open(
+                    c_shm.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if raw_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let shm_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            if unsafe { libc::ftruncate(shm_fd.as_raw_fd(), map_size as libc::off_t) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mapped = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    map_size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    shm_fd.as_raw_fd(),
+                    0,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            let base = NonNull::new(mapped.cast::<u8>()).unwrap();
+            unsafe { std::ptr::write_bytes(base.as_ptr(), 0, map_size) };
+
+            let hdr = unsafe { &*(base.as_ptr() as *const KosmRingHdr) };
+            hdr.version.store(KOSM_BUS_RING_VERSION, Ordering::Relaxed);
+            hdr.service_id.store(KOSM_BUS_SVC_INPUT, Ordering::Relaxed);
+            hdr.capacity.store(capacity, Ordering::Relaxed);
+            hdr.entry_size.store(KOSM_INPUT_ENTRY_SIZE as u32, Ordering::Relaxed);
+            hdr.desc_offset.store(KOSM_BUS_INPUT_DESC_OFFSET as u32, Ordering::Relaxed);
+            hdr.region_size.store(map_size as u64, Ordering::Relaxed);
+            hdr.irq_state.store(KOSM_IRQ_ARMED, Ordering::Relaxed);
+            hdr.caps.store(caps, Ordering::Relaxed);
+
+            let c_wake = c_path(&wake_path)?;
+            if unsafe { libc::mkfifo(c_wake.as_ptr(), 0o600) } < 0 {
+                unsafe { libc::munmap(base.as_ptr().cast(), map_size) };
+                return Err(io::Error::last_os_error());
+            }
+            let raw_wake =
+                unsafe { libc::open(c_wake.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+            if raw_wake < 0 {
+                let err = io::Error::last_os_error();
+                unsafe { libc::munmap(base.as_ptr().cast(), map_size) };
+                return Err(err);
+            }
+            let wake_fd = unsafe { OwnedFd::from_raw_fd(raw_wake) };
+
+            hdr.magic.store(KOSM_BUS_RING_MAGIC, Ordering::Release);
+            Ok(Self { base, map_size, capacity, mask: capacity - 1, wake_fd, shm_path, wake_path })
+        }
+
+        pub fn header(&self) -> &KosmRingHdr {
+            unsafe { &*(self.base.as_ptr() as *const KosmRingHdr) }
+        }
+
+        pub fn read_wake_bytes(&self) -> usize {
+            let mut total = 0usize;
+            let mut buf = [0u8; 64];
+            loop {
+                let n = unsafe {
+                    libc::read(self.wake_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+                };
+                if n > 0 {
+                    total += n as usize;
+                } else {
+                    break;
+                }
+            }
+            total
+        }
+
+        pub fn read_event_at(&self, slot: usize) -> RingEvent {
+            assert!(slot < self.capacity as usize);
+            unsafe {
+                std::ptr::read(
+                    self.base.as_ptr().add(KOSM_BUS_INPUT_DESC_OFFSET).cast::<RingEvent>().add(slot),
+                )
+            }
+        }
+
+        pub fn drain(&self) -> Vec<RingEvent> {
+            let hdr = self.header();
+            let mut out = Vec::new();
+            let mut tail = hdr.tail.load(Ordering::Acquire);
+            let head = hdr.head.load(Ordering::Acquire);
+            let avail = head.wrapping_sub(tail);
+            if avail > 0 && avail <= u64::from(self.capacity) {
+                for i in 0..avail {
+                    let slot = ((tail.wrapping_add(i)) as u32 & self.mask) as usize;
+                    out.push(self.read_event_at(slot));
+                }
+                tail = tail.wrapping_add(avail);
+                hdr.tail.store(tail, Ordering::Release);
+                hdr.cons_batches.fetch_add(1, Ordering::Relaxed);
+            }
+            out
+        }
+    }
+
+    impl Drop for FakeKosmInputServer {
+        fn drop(&mut self) {
+            self.header().magic.store(0, Ordering::Release);
+            unsafe { libc::munmap(self.base.as_ptr().cast(), self.map_size) };
+            let _ = std::fs::remove_file(&self.wake_path);
+            let _ = std::fs::remove_file(&self.shm_path);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::FakeRingServer;
+    use super::test_support::{FakeKosmInputServer, FakeRingServer};
     use super::*;
     use std::fs;
     use std::thread;
@@ -858,5 +1291,78 @@ mod tests {
             wake_path_for_ring(Path::new("/s/Run/vm/input.ring")),
             PathBuf::from("/s/Run/vm/input.wake")
         );
+        assert_eq!(
+            wake_path_for_ring(Path::new("/s/Run/vm/kosm-input.shm")),
+            PathBuf::from("/s/Run/vm/kosm-input.wake")
+        );
+    }
+
+    #[test]
+    fn prefers_kosm_bus_shm_ahead_of_legacy_ring_and_coalesces_irq_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("input.ring");
+        let shm_path = dir.path().join(KOSM_BUS_INPUT_SHM_FILE);
+        let qmp_path = dir.path().join("input.sock");
+
+        // Both legacy input.ring and kosm-input.shm exist in the same run_dir.
+        let _legacy = FakeRingServer::create(legacy_path.clone(), 64, 0).unwrap();
+        let server = FakeKosmInputServer::create(
+            shm_path.clone(),
+            KOSM_BUS_INPUT_DEFAULT_CAPACITY,
+            KOSM_INPUT_CAP_MOUSE | KOSM_INPUT_CAP_TABLET | KOSM_INPUT_CAP_KBD,
+        )
+        .unwrap();
+
+        let mut writer = InputRingWriter::open(&legacy_path).unwrap();
+        assert!(writer.is_kosm_bus(), "must prefer kosm-input.shm ahead of input.ring");
+        assert!(writer.has_mouse(), "has_mouse must read caps bit 0 from svc_state[4..8]");
+        assert!(writer.is_alive());
+        assert_eq!(writer.capacity(), KOSM_BUS_INPUT_DEFAULT_CAPACITY);
+
+        // open_for_qmp also picks kosm-input.shm directly.
+        let writer_qmp = InputRingWriter::open_for_qmp(&qmp_path).unwrap();
+        assert!(writer_qmp.is_kosm_bus());
+        drop(writer_qmp);
+
+        // Initial irq_state is ARMED (1): first push transitions ARMED -> FIRED (2) and fires 1 wake byte.
+        assert_eq!(server.header().irq_state.load(Ordering::Acquire), KOSM_IRQ_ARMED);
+        assert!(writer.push(RingEvent::rel_xy(17, -9)).unwrap());
+        assert_eq!(server.header().irq_state.load(Ordering::Acquire), KOSM_IRQ_FIRED);
+        assert_eq!(writer.wakes_sent(), 1);
+        assert_eq!(server.read_wake_bytes(), 1);
+
+        // Verify exact 16-byte RingEvent written at offset 4096 (slot 0).
+        let ev0 = server.read_event_at(0);
+        assert_eq!(ev0.kind, KIND_REL_XY);
+        assert_eq!(ev0.code as i32, 17);
+        assert_eq!(ev0.value, -9);
+
+        // Subsequent pushes while irq_state == FIRED (2) must emit ZERO duplicate wake bytes.
+        for i in 1..50i32 {
+            assert!(writer.push(RingEvent::abs_xy(i as u32, (i * 2) as u32)).unwrap());
+        }
+        assert_eq!(writer.wakes_sent(), 1);
+        assert_eq!(server.read_wake_bytes(), 0);
+
+        let drained = server.drain();
+        assert_eq!(drained.len(), 50);
+        assert_eq!(writer.events_consumed(), 50);
+        assert_eq!(writer.batches_drained(), 1);
+
+        // Re-arming to ALWAYS (0) fires a wake on every push.
+        server.header().irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
+        assert!(writer.push(RingEvent::key(30, true, true)).unwrap());
+        assert!(writer.push(RingEvent::key(30, false, true)).unwrap());
+        assert_eq!(writer.wakes_sent(), 3);
+        assert_eq!(server.read_wake_bytes(), 2);
+
+        // Clearing mouse bit in svc_state[4..8] updates has_mouse() live.
+        server.header().caps.store(KOSM_INPUT_CAP_TABLET, Ordering::Release);
+        assert!(!writer.has_mouse());
+
+        // Dropping server zeroes magic and unlinks kosm-input.shm -> is_alive() becomes false.
+        drop(server);
+        assert!(!writer.is_alive());
+        assert!(writer.push(RingEvent::sync()).is_err());
     }
 }

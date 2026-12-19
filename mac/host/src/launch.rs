@@ -92,10 +92,10 @@ pub use memory::{
     HOST_MEMORY_RESERVE_MB, HOST_SWAP_MB_ENV, HOSTMEM_ENV, INPUT_RING_FILE, INPUT_SOCKET_FILE,
     INPUT_WAKE_FILE, KOSM_DYLIB, KOSM_INPUT_ENV, KOSM_ROM_FILE, MIN_AUTO_HOSTMEM_MB, MemoryBudget,
     VIRTIO_KEYBOARD, VIRTIO_MOUSE, VIRTIO_TABLET, budget_for_launch_with_override, host_swap_mb_override,
-    hostmem_mb_for, kosm_cannot_start, kosm_input_for, resolve_memory_budget,
+    hostmem_mb_for, kosm_bus_for, kosm_cannot_start, kosm_input_for, resolve_memory_budget,
 };
 #[cfg(test)]
-use memory::{hostmem_mb_with_override, kosm_input_with_override};
+use memory::{hostmem_mb_with_override, kosm_bus_with_override, kosm_input_with_override};
 pub use validate::socket_problem;
 
 /// QEMU's accelerator, and the same with every processor in the Mac's TSO mode, x86's ordering of
@@ -239,6 +239,9 @@ pub struct Launch {
     /// Whether a Linux machine uses Kosm-Input (`virtio-keyboard-pci`, `virtio-mouse-pci`,
     /// `virtio-tablet-pci`, and `-object guesthouse-input-ring`). Always `false` for non-Linux.
     pub kosm_input: bool,
+    /// Whether a Linux machine uses Kosm-Bus Profil B (`00:10.0` `pvg-fwd` multifunction +
+    /// `00:10.1` `kosm-bus-pci`, replacing `virtio-input` and `virtio-serial`). Always `false` for non-Linux.
+    pub kosm_bus: bool,
     /// Kosmodrom's option ROM (`KOSM_ROM_FILE`), where there is one.
     pub kosm_rom: Option<PathBuf>,
     /// Size in MiB of Kosmodrom's BAR 2 shared hostmem aperture for Linux machines (`0` disables
@@ -417,8 +420,9 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
             ]);
         }
     }
-    if linux && launch.kosm_input {
-        // Keep usb-kbd on xhci for UEFI boot menu; Linux pointers run over VirtIO-input + shm ring.
+    let kosm_bus = linux && launch.kosm_bus;
+    if linux && (kosm_bus || launch.kosm_input) {
+        // Keep usb-kbd on xhci for UEFI boot menu; Linux pointers run over Kosm-Bus or VirtIO-input.
         add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd"]);
     } else {
         add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);
@@ -489,9 +493,19 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     // nobody connected it costs nothing.
     add(&["-qmp", &format!("unix:{},server,nowait", value(&launch.remote_socket))]);
     add(&["-device", &forwarding_device(launch)]);
+    if kosm_bus {
+        let run_dir = value(&launch.run_dir);
+        add(&[
+            "-device",
+            &format!(
+                "kosm-bus-pci,id=kosm-bus,addr={KOSM_BUS_HUB_ADDR},run-dir={run_dir},services={KOSM_BUS_DEFAULT_SERVICES}"
+            ),
+        ]);
+    }
     // Last, so that every device a machine had before this keeps its place on the bus: Windows
     // ties a device's drivers and settings to the slot it found it in.
-    if has_clipboard_port(&launch.kind) {
+    // Under Kosm-Bus Profil B, `kosm-bus-pci` owns `agent.sock`, `clip.sock`, and `vdec.sock`.
+    if has_clipboard_port(&launch.kind) && !kosm_bus {
         add(&["-device", PORTS_DEVICE]);
         let socket = value(&launch.clipboard_socket);
         add(&["-chardev", &format!("socket,id=clipboard,path={socket},server=on,wait=off")]);
@@ -601,7 +615,8 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         ]);
     }
     // Kosm-Input for Linux: appended at the very end so no existing PCI slot shifts.
-    if linux && launch.kosm_input {
+    // Omitted when Kosm-Bus Profil B is active (kosm-bus-pci owns direct BAR 4 input).
+    if linux && launch.kosm_input && !kosm_bus {
         let ring = value(&launch.run_dir.join(INPUT_RING_FILE));
         add(&[
             "-device",
@@ -685,6 +700,9 @@ fn forwarding_device(launch: &Launch) -> String {
     }
     if launch.kind == LINUX && launch.hostmem_mb > 0 {
         device += &format!(",hostmem-size={}M", launch.hostmem_mb);
+    }
+    if launch.kind == LINUX && launch.kosm_bus {
+        device += &format!(",addr={KOSM_BUS_GPU_ADDR},multifunction=on");
     }
     device
 }

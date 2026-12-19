@@ -546,6 +546,152 @@ KOSM_BUS_STATIC_ASSERT(offsetof(struct kosm_admin_page, service_states) == 448, 
 KOSM_BUS_STATIC_ASSERT(offsetof(struct kosm_admin_page, reserved_tail) == 512, "admin.reserved_tail");
 
 /* ------------------------------------------------------------------------
+ * Service 2 (Input) BAR 4 Slice Sub-Layout
+ *
+ * File: <run_dir>/kosm-input.shm (64 KiB at BAR4 + 0x0000_0000)
+ * Wake FIFO: <run_dir>/kosm-input.wake
+ * ------------------------------------------------------------------------ */
+
+#define KOSM_INPUT_SLICE_HDR_OFFSET         0u
+#define KOSM_INPUT_SLICE_DESC_OFFSET        0x1000u /* 4096 */
+#define KOSM_INPUT_SLICE_CAPACITY           2048u
+#define KOSM_INPUT_SLICE_ENTRY_SIZE         16u
+
+/* Offsets inside kosm_ring_hdr.svc_state (u32 LE fields) */
+#define KOSM_INPUT_SVC_STATE_ACTIVE_PTR_OFF 0u
+#define KOSM_INPUT_SVC_STATE_CAPS_OFF       4u
+
+/* Capability bits inside svc_state[KOSM_INPUT_SVC_STATE_CAPS_OFF] */
+#ifndef KOSM_INPUT_CAP_MOUSE
+#define KOSM_INPUT_CAP_MOUSE                (1u << 0)
+#endif
+#ifndef KOSM_INPUT_CAP_TABLET
+#define KOSM_INPUT_CAP_TABLET               (1u << 1)
+#endif
+#ifndef KOSM_INPUT_CAP_KBD
+#define KOSM_INPUT_CAP_KBD                  (1u << 2)
+#endif
+#ifndef KOSM_INPUT_CAP_VIRTIO
+#define KOSM_INPUT_CAP_VIRTIO               (1u << 3)
+#endif
+
+/* Fixed 16-byte binary input event (matches mac/host/src/input_ring.rs::RingEvent). */
+struct kosm_input_event {
+	uint8_t  kind;
+	uint8_t  flags;
+	uint16_t pad;
+	uint32_t code;
+	int32_t  value;
+	uint32_t seq_or_ts;
+};
+
+KOSM_BUS_STATIC_ASSERT(sizeof(struct kosm_input_event) == KOSM_INPUT_SLICE_ENTRY_SIZE,
+                       "kosm_input_event size");
+KOSM_BUS_STATIC_ASSERT(offsetof(struct kosm_input_event, kind) == 0, "input_event.kind");
+KOSM_BUS_STATIC_ASSERT(offsetof(struct kosm_input_event, flags) == 1, "input_event.flags");
+KOSM_BUS_STATIC_ASSERT(offsetof(struct kosm_input_event, pad) == 2, "input_event.pad");
+KOSM_BUS_STATIC_ASSERT(offsetof(struct kosm_input_event, code) == 4, "input_event.code");
+KOSM_BUS_STATIC_ASSERT(offsetof(struct kosm_input_event, value) == 8, "input_event.value");
+KOSM_BUS_STATIC_ASSERT(offsetof(struct kosm_input_event, seq_or_ts) == 12, "input_event.seq_or_ts");
+
+/* ------------------------------------------------------------------------
+ * Service 4 (Stream) Channel IDs, Doorbell Queues, and BAR 4 Sub-Layout
+ *
+ * Files:
+ *   <run_dir>/kosm-stream.shm       (12 MiB at BAR4 + 0x01e1_0000)
+ *   <run_dir>/kosm-stream.wake      (FIFO, 1 byte = channel_id 0..4)
+ *   <run_dir>/kosm-drop-space.wake  (FIFO, VMM->host space wakeup for Ch 2)
+ *   anonymous unlinked vdec_shm_fd  (4 MiB at BAR4 + 0x01a1_0000)
+ *
+ * Each directional half is a 16 KiB-aligned byte-stream SPSC ring:
+ *   +0x0000: struct kosm_ring_hdr (512 B; entry_size=1, capacity=data_size)
+ *   +0x4000: power-of-two ring byte buffer (data_size bytes)
+ * ------------------------------------------------------------------------ */
+
+#define KOSM_STREAM_CH_AGENT                0u
+#define KOSM_STREAM_CH_CLIPBOARD            1u
+#define KOSM_STREAM_CH_DROP                 2u
+#define KOSM_STREAM_CH_VDEC                 3u
+#define KOSM_STREAM_CH_APPS                 4u
+#define KOSM_STREAM_CH_COUNT                5u
+#define KOSM_STREAM_NUM_QUEUES              (KOSM_STREAM_CH_COUNT * 2u)
+
+#define KOSM_STREAM_RING_DATA_OFFSET        KOSM_BUS_PAGE_SIZE /* 0x4000 (16 KiB) */
+#define KOSM_STREAM_RING_ENTRY_SIZE         1u
+
+static inline uint32_t kosm_stream_tx_queue(uint32_t ch)
+{
+	return ch * 2u;
+}
+
+static inline uint32_t kosm_stream_rx_queue(uint32_t ch)
+{
+	return ch * 2u + 1u;
+}
+
+/* Isolated vdec_shm_fd (4 MiB at BAR4 + 0x01a1_0000): Ch 3 (VDEC, MSI-X 13) */
+#define KOSM_STREAM_VDEC_TX_OFFSET          0x000000u
+#define KOSM_STREAM_VDEC_TX_DATA_SIZE       0x200000u /* 2 MiB */
+#define KOSM_STREAM_VDEC_TX_REGION_SIZE     0x204000u
+#define KOSM_STREAM_VDEC_RX_OFFSET          0x204000u
+#define KOSM_STREAM_VDEC_RX_DATA_SIZE       0x100000u /* 1 MiB */
+#define KOSM_STREAM_VDEC_RX_REGION_SIZE     0x104000u
+#define KOSM_STREAM_VDEC_USED_SIZE          0x308000u
+
+/* Shared stream_shm_fd (12 MiB at BAR4 + 0x01e1_0000): Ch 0, 1, 2, 4 */
+#define KOSM_STREAM_AGENT_TX_OFFSET         0x000000u
+#define KOSM_STREAM_AGENT_TX_DATA_SIZE      0x080000u /* 512 KiB */
+#define KOSM_STREAM_AGENT_TX_REGION_SIZE    0x084000u
+#define KOSM_STREAM_AGENT_RX_OFFSET         0x084000u
+#define KOSM_STREAM_AGENT_RX_DATA_SIZE      0x080000u /* 512 KiB */
+#define KOSM_STREAM_AGENT_RX_REGION_SIZE    0x084000u
+
+#define KOSM_STREAM_CLIPBOARD_TX_OFFSET      0x108000u
+#define KOSM_STREAM_CLIPBOARD_TX_DATA_SIZE   0x100000u /* 1 MiB */
+#define KOSM_STREAM_CLIPBOARD_TX_REGION_SIZE 0x104000u
+#define KOSM_STREAM_CLIPBOARD_RX_OFFSET      0x20c000u
+#define KOSM_STREAM_CLIPBOARD_RX_DATA_SIZE   0x100000u /* 1 MiB */
+#define KOSM_STREAM_CLIPBOARD_RX_REGION_SIZE 0x104000u
+
+#define KOSM_STREAM_DROP_TX_OFFSET          0x310000u
+#define KOSM_STREAM_DROP_TX_DATA_SIZE       0x040000u /* 256 KiB */
+#define KOSM_STREAM_DROP_TX_REGION_SIZE     0x044000u
+#define KOSM_STREAM_DROP_RX_OFFSET          0x354000u
+#define KOSM_STREAM_DROP_RX_DATA_SIZE       0x400000u /* 4 MiB */
+#define KOSM_STREAM_DROP_RX_REGION_SIZE     0x404000u
+
+#define KOSM_STREAM_APPS_TX_OFFSET          0x758000u
+#define KOSM_STREAM_APPS_TX_DATA_SIZE       0x080000u /* 512 KiB */
+#define KOSM_STREAM_APPS_TX_REGION_SIZE     0x084000u
+#define KOSM_STREAM_APPS_RX_OFFSET          0x7dc000u
+#define KOSM_STREAM_APPS_RX_DATA_SIZE       0x080000u /* 512 KiB */
+#define KOSM_STREAM_APPS_RX_REGION_SIZE     0x084000u
+
+#define KOSM_STREAM_SHM_USED_SIZE           0x860000u
+
+/* Offsets inside stream kosm_ring_hdr.svc_state (u32 LE fields) */
+#define KOSM_STREAM_STATE_HOST_CONN_OFF     0u /* 0=disconnected, 1=connected */
+#define KOSM_STREAM_STATE_GUEST_CONN_OFF    4u /* 0=closed, 1=open */
+#define KOSM_STREAM_STATE_DIRECT_SHM_OFF    8u /* 1=direct SHM fast-path, 0=socket bridge */
+
+/* VDEC SCM_RIGHTS SHM upgrade greeting sent on <run_dir>/vdec.sock */
+#define KOSM_VDEC_SHM_MAGIC                 0x4d485356u /* "VSHM" */
+#define KOSM_VDEC_SHM_VERSION               1u
+#define KOSM_VDEC_SHM_NUM_FDS               3u
+
+/* 16 bytes accompanied by 3 SCM_RIGHTS fds: [0]=vdec_shm_fd, [1]=kick_rx_fd, [2]=irq_tx_fd */
+struct kosm_vdec_shm_hello {
+	uint32_t magic;      /* KOSM_VDEC_SHM_MAGIC */
+	uint32_t version;    /* KOSM_VDEC_SHM_VERSION (1) */
+	uint64_t slice_size; /* KOSM_BUS_BAR4_VDEC_SIZE (4 MiB) */
+};
+
+KOSM_BUS_STATIC_ASSERT(sizeof(struct kosm_vdec_shm_hello) == 16, "kosm_vdec_shm_hello size");
+KOSM_BUS_STATIC_ASSERT(offsetof(struct kosm_vdec_shm_hello, magic) == 0, "vdec_hello.magic");
+KOSM_BUS_STATIC_ASSERT(offsetof(struct kosm_vdec_shm_hello, version) == 4, "vdec_hello.version");
+KOSM_BUS_STATIC_ASSERT(offsetof(struct kosm_vdec_shm_hello, slice_size) == 8, "vdec_hello.slice_size");
+
+/* ------------------------------------------------------------------------
  * Compile-Time BAR 0 & BAR 4 Layout Invariants
  * ------------------------------------------------------------------------ */
 
@@ -637,6 +783,78 @@ KOSM_BUS_STATIC_ASSERT(KOSM_BUS_MSIX_MEMCTRL + 1u == KOSM_BUS_MSIX_RESERVE_BASE,
                        "msix memctrl -> reserve");
 KOSM_BUS_STATIC_ASSERT(KOSM_BUS_MSIX_RESERVE_BASE + KOSM_BUS_MSIX_RESERVE_COUNT ==
                        KOSM_BUS_MSIX_VECTORS_DEFAULT, "msix total 32 vectors");
+
+/* Input slice sub-layout invariants */
+KOSM_BUS_STATIC_ASSERT(KOSM_INPUT_SLICE_HDR_OFFSET == 0u, "input hdr at offset 0");
+KOSM_BUS_STATIC_ASSERT(KOSM_INPUT_SLICE_DESC_OFFSET >= sizeof(struct kosm_ring_hdr),
+                       "input desc follows ring hdr");
+KOSM_BUS_STATIC_ASSERT((KOSM_INPUT_SLICE_CAPACITY & (KOSM_INPUT_SLICE_CAPACITY - 1u)) == 0u,
+                       "input capacity power-of-two");
+KOSM_BUS_STATIC_ASSERT((uint64_t)KOSM_INPUT_SLICE_DESC_OFFSET +
+                       (uint64_t)KOSM_INPUT_SLICE_CAPACITY * KOSM_INPUT_SLICE_ENTRY_SIZE <=
+                       KOSM_BUS_BAR4_INPUT_SIZE, "input ring fits in 64 KiB BAR 4 slice");
+KOSM_BUS_STATIC_ASSERT(KOSM_INPUT_SVC_STATE_CAPS_OFF + 4u <= 128u, "input svc_state fits");
+
+/* Stream VDEC isolated slice (4 MiB) sub-layout invariants */
+KOSM_BUS_STATIC_ASSERT((KOSM_STREAM_VDEC_TX_OFFSET % KOSM_BUS_PAGE_SIZE) == 0u &&
+                       (KOSM_STREAM_VDEC_TX_REGION_SIZE % KOSM_BUS_PAGE_SIZE) == 0u &&
+                       KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_VDEC_TX_DATA_SIZE ==
+                       KOSM_STREAM_VDEC_TX_REGION_SIZE, "vdec tx ring geometry");
+KOSM_BUS_STATIC_ASSERT((KOSM_STREAM_VDEC_RX_OFFSET % KOSM_BUS_PAGE_SIZE) == 0u &&
+                       (KOSM_STREAM_VDEC_RX_REGION_SIZE % KOSM_BUS_PAGE_SIZE) == 0u &&
+                       KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_VDEC_RX_DATA_SIZE ==
+                       KOSM_STREAM_VDEC_RX_REGION_SIZE, "vdec rx ring geometry");
+KOSM_BUS_STATIC_ASSERT(KOSM_STREAM_VDEC_TX_OFFSET + KOSM_STREAM_VDEC_TX_REGION_SIZE ==
+                       KOSM_STREAM_VDEC_RX_OFFSET, "vdec tx -> rx contiguous");
+KOSM_BUS_STATIC_ASSERT(KOSM_STREAM_VDEC_RX_OFFSET + KOSM_STREAM_VDEC_RX_REGION_SIZE ==
+                       KOSM_STREAM_VDEC_USED_SIZE, "vdec used total");
+KOSM_BUS_STATIC_ASSERT((uint64_t)KOSM_STREAM_VDEC_USED_SIZE <= KOSM_BUS_BAR4_VDEC_SIZE,
+                       "vdec rings fit inside 4 MiB vdec_shm_fd");
+
+/* Stream shared slice (12 MiB) sub-layout invariants */
+KOSM_BUS_STATIC_ASSERT((KOSM_STREAM_AGENT_TX_OFFSET % KOSM_BUS_PAGE_SIZE) == 0u &&
+                       KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_AGENT_TX_DATA_SIZE ==
+                       KOSM_STREAM_AGENT_TX_REGION_SIZE &&
+                       KOSM_STREAM_AGENT_TX_OFFSET + KOSM_STREAM_AGENT_TX_REGION_SIZE ==
+                       KOSM_STREAM_AGENT_RX_OFFSET &&
+                       KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_AGENT_RX_DATA_SIZE ==
+                       KOSM_STREAM_AGENT_RX_REGION_SIZE &&
+                       KOSM_STREAM_AGENT_RX_OFFSET + KOSM_STREAM_AGENT_RX_REGION_SIZE ==
+                       KOSM_STREAM_CLIPBOARD_TX_OFFSET, "stream agent -> clipboard");
+KOSM_BUS_STATIC_ASSERT((KOSM_STREAM_CLIPBOARD_TX_OFFSET % KOSM_BUS_PAGE_SIZE) == 0u &&
+                       KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_CLIPBOARD_TX_DATA_SIZE ==
+                       KOSM_STREAM_CLIPBOARD_TX_REGION_SIZE &&
+                       KOSM_STREAM_CLIPBOARD_TX_OFFSET + KOSM_STREAM_CLIPBOARD_TX_REGION_SIZE ==
+                       KOSM_STREAM_CLIPBOARD_RX_OFFSET &&
+                       KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_CLIPBOARD_RX_DATA_SIZE ==
+                       KOSM_STREAM_CLIPBOARD_RX_REGION_SIZE &&
+                       KOSM_STREAM_CLIPBOARD_RX_OFFSET + KOSM_STREAM_CLIPBOARD_RX_REGION_SIZE ==
+                       KOSM_STREAM_DROP_TX_OFFSET, "stream clipboard -> drop");
+KOSM_BUS_STATIC_ASSERT((KOSM_STREAM_DROP_TX_OFFSET % KOSM_BUS_PAGE_SIZE) == 0u &&
+                       KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_DROP_TX_DATA_SIZE ==
+                       KOSM_STREAM_DROP_TX_REGION_SIZE &&
+                       KOSM_STREAM_DROP_TX_OFFSET + KOSM_STREAM_DROP_TX_REGION_SIZE ==
+                       KOSM_STREAM_DROP_RX_OFFSET &&
+                       KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_DROP_RX_DATA_SIZE ==
+                       KOSM_STREAM_DROP_RX_REGION_SIZE &&
+                       KOSM_STREAM_DROP_RX_OFFSET + KOSM_STREAM_DROP_RX_REGION_SIZE ==
+                       KOSM_STREAM_APPS_TX_OFFSET, "stream drop -> apps");
+KOSM_BUS_STATIC_ASSERT((KOSM_STREAM_APPS_TX_OFFSET % KOSM_BUS_PAGE_SIZE) == 0u &&
+                       KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_APPS_TX_DATA_SIZE ==
+                       KOSM_STREAM_APPS_TX_REGION_SIZE &&
+                       KOSM_STREAM_APPS_TX_OFFSET + KOSM_STREAM_APPS_TX_REGION_SIZE ==
+                       KOSM_STREAM_APPS_RX_OFFSET &&
+                       KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_APPS_RX_DATA_SIZE ==
+                       KOSM_STREAM_APPS_RX_REGION_SIZE &&
+                       KOSM_STREAM_APPS_RX_OFFSET + KOSM_STREAM_APPS_RX_REGION_SIZE ==
+                       KOSM_STREAM_SHM_USED_SIZE, "stream apps -> used total");
+KOSM_BUS_STATIC_ASSERT((uint64_t)KOSM_STREAM_SHM_USED_SIZE <= KOSM_BUS_BAR4_STREAM_SIZE,
+                       "stream rings fit inside 12 MiB stream_shm_fd");
+KOSM_BUS_STATIC_ASSERT(KOSM_STREAM_STATE_DIRECT_SHM_OFF + 4u <= 128u, "stream svc_state fits");
+KOSM_BUS_STATIC_ASSERT(KOSM_STREAM_NUM_QUEUES <= KOSM_BUS_MAX_QUEUES_PER_SVC,
+                       "stream queues fit in doorbell page");
+KOSM_BUS_STATIC_ASSERT(KOSM_STREAM_CH_COUNT <= KOSM_BUS_MSIX_STREAM_COUNT,
+                       "stream channels fit in stream MSI-X range");
 
 #ifdef __cplusplus
 }

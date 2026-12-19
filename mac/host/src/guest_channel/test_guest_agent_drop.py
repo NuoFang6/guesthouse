@@ -9,6 +9,7 @@ from pathlib import Path
 import runpy
 import struct
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -198,6 +199,89 @@ class DropTests(unittest.TestCase):
         self.assertIn("byte limit", replies[1]["error"])
         self.assertFalse(self.drops.active)
         self.assertEqual(list(self.desktop.iterdir()), [])
+
+    def test_drop_shm_advertised_only_when_device_exists_and_streams_large_file(self):
+        # Absent device -> hello does not advertise drop_shm.
+        absent = str(self.desktop / "no-such-kosm-drop")
+        with patch.dict(os.environ, {"GUESTHOUSE_DROP_SHM_DEV": absent}):
+            replies = self.exchange(request("hello"))
+            self.assertEqual(replies[0]["version"], 6)
+            self.assertEqual(replies[0]["drop_bin"], 1)
+            self.assertEqual(replies[0]["drop_stream"], 1)
+            self.assertNotIn("drop_shm", replies[0])
+
+        # Present readable stand-in file -> advertises drop_shm=1 and streams >2 MiB in 1 MiB chunks.
+        payload = bytes((i * 53 + 7) % 256 for i in range(2 * 1024 * 1024 + 345_678))
+        checksum = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as dev_dir:
+            shm_file = Path(dev_dir) / "kosm-drop"
+            shm_file.write_bytes(payload)
+            with patch.dict(os.environ, {"GUESTHOUSE_DROP_SHM_DEV": str(shm_file)}):
+                replies = self.exchange(
+                    request("hello"),
+                    request("drop_begin", name="movie.bin", bytes=len(payload), drop_shm=1),
+                    request("drop_end", sha256=checksum),
+                )
+        self.assertEqual(replies[0]["version"], 6)
+        self.assertEqual(replies[0]["drop_shm"], 1)
+        self.assertEqual(replies[0]["drop_bin"], 1)
+        self.assertEqual(replies[0]["drop_stream"], 1)
+        self.assertEqual(replies[1], {"ok": True, "ready": True})
+        self.assertTrue(replies[2]["ok"])
+        self.assertEqual(replies[2]["name"], "movie.bin")
+        self.assertEqual((self.desktop / "movie.bin").read_bytes(), payload)
+
+    def test_drop_shm_fifo_pipe_and_zero_byte_and_truncated_stream(self):
+        payload = bytes((i * 19 + 3) % 256 for i in range(1024 * 1024 + 4097))
+        checksum = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as dev_dir:
+            fifo = Path(dev_dir) / "drop.fifo"
+            os.mkfifo(fifo)
+
+            def writer():
+                with open(fifo, "wb") as f:
+                    for off in range(0, len(payload), 65536):
+                        f.write(payload[off:off + 65536])
+                        f.flush()
+
+            t = threading.Thread(target=writer)
+            t.start()
+            with patch.dict(os.environ, {"GUESTHOUSE_DROP_SHM_DEV": str(fifo)}):
+                replies = self.exchange(
+                    request("drop_begin", name="streamed.bin", bytes=len(payload), drop_shm=1),
+                    request("drop_end", sha256=checksum),
+                )
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(replies[0], {"ok": True, "ready": True})
+            self.assertTrue(replies[1]["ok"])
+            self.assertEqual((self.desktop / "streamed.bin").read_bytes(), payload)
+
+            # Zero-byte file over drop_shm succeeds without reading from device.
+            empty_dev = Path(dev_dir) / "empty-dev"
+            empty_dev.write_bytes(b"")
+            with patch.dict(os.environ, {"GUESTHOUSE_DROP_SHM_DEV": str(empty_dev)}):
+                replies = self.exchange(
+                    request("drop_begin", name="empty.bin", bytes=0, drop_shm=1),
+                    request("drop_end", sha256=hashlib.sha256(b"").hexdigest()),
+                )
+            self.assertEqual(replies[0], {"ok": True, "ready": True})
+            self.assertTrue(replies[1]["ok"])
+            self.assertEqual((self.desktop / "empty.bin").read_bytes(), b"")
+
+            # Truncated stream reports error on drop_end and leaves no partial file.
+            short_dev = Path(dev_dir) / "short-dev"
+            short_dev.write_bytes(b"abc")
+            with patch.dict(os.environ, {"GUESTHOUSE_DROP_SHM_DEV": str(short_dev)}):
+                replies = self.exchange(
+                    request("drop_begin", name="trunc.bin", bytes=10, drop_shm=1),
+                    request("drop_end", sha256=hashlib.sha256(b"0123456789").hexdigest()),
+                )
+            self.assertEqual(replies[0], {"ok": True, "ready": True})
+            self.assertFalse(replies[1]["ok"])
+            self.assertIn("ended unexpectedly", replies[1]["error"])
+            self.assertFalse((self.desktop / "trunc.bin").exists())
+            self.assertFalse(self.drops.active)
 
 
 if __name__ == "__main__":

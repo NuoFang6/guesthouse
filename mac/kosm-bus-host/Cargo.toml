@@ -1,0 +1,21 @@
+[package]
+name = "guesthouse-kosm-bus-host"
+description = "Shared macOS Kosm-Bus v1.0 host core (BAR 0 MMIO, Service Directory, BAR 4 SHM slices, Input, Stream, and VDEC bridges) usable via Rust API or C FFI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+name = "kosm_bus_host"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+guesthouse-kosm-bus-proto = { path = "../../shared/kosm-bus-proto" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

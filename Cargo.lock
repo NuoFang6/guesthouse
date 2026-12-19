@@ -2716,6 +2716,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-kosm-bus-host"
+version = "0.22.0"
+dependencies = [
+ "guesthouse-kosm-bus-proto",
+ "libc",
+]
+
+[[package]]
 name = "guesthouse-kosm-bus-proto"
 version = "0.22.0"
 

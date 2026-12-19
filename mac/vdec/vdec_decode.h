@@ -1,9 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 #pragma once
-
-/* Frame emission, presentation-order reorder queue, VideoToolbox decompression
- * session lifecycle, and Annex-B access-unit parsing/submission. Included by
- * guesthouse_vdec.m after vdec_mach.h. */
 
 static void frame_write(struct vdec_session *s, int64_t pts, size_t w, size_t h,
 			const uint8_t *nv12, size_t bytes) {
@@ -25,8 +21,8 @@ static void frame_write(struct vdec_session *s, int64_t pts, size_t w, size_t h,
 		}
 	}
 	s->payload_bytes += bytes;
-	if (!send_hdr(s->sock_fd, cmd, s->id, (uint32_t)bytes, (uint64_t)pts, (uint32_t)w, (uint32_t)h, extra) ||
-	    !write_all(s->sock_fd, nv12, bytes))
+	if (!send_hdr(s->io, cmd, s->id, (uint32_t)bytes, (uint64_t)pts, (uint32_t)w, (uint32_t)h, extra) ||
+	    !write_all(s->io, nv12, bytes))
 		s->send_err = 1;
 	free(block);
 #ifdef VDEC_TIMING
@@ -436,3 +432,4 @@ static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t 
 	free(avcc);
 	return ok;
 }
+

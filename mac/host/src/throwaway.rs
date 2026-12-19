@@ -148,6 +148,7 @@ mod tests {
             memory_give_back: false,
             host_swap_mb: 0,
             kosm_input: false,
+            kosm_bus: false,
             kosm_rom: None,
             hostmem_mb: 0,
             cores: 2,

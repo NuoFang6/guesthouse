@@ -19,6 +19,7 @@ fn main() {
         "vdec_mach_proto.h",
         "vdec_parameters.h",
         "vdec_proto.h",
+        "../../shared/kosm-bus-proto/include/kosm_bus_proto.h",
     ] {
         println!("cargo:rerun-if-changed={file}");
     }
@@ -29,6 +30,7 @@ fn main() {
     let object = out.join("guesthouse_vdec.o");
     run(Command::new("xcrun")
         .args(["clang", "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc"])
+        .args(["-I../../shared/kosm-bus-proto/include"])
         .args(["-Dmain=guesthouse_vdec_main", "-c", "guesthouse_vdec.m", "-o"])
         .arg(&object));
     run(Command::new("xcrun").args(["ar", "crs"]).arg(out.join("libvdec.a")).arg(object));

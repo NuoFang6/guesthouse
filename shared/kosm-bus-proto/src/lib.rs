@@ -615,6 +615,236 @@ impl PressureLevel {
 }
 
 // ---------------------------------------------------------------------------
+// Service 2 (Input) BAR 4 Slice Sub-Layout
+// ---------------------------------------------------------------------------
+
+pub const KOSM_INPUT_SHM_FILE: &str = "kosm-input.shm";
+pub const KOSM_INPUT_WAKE_FILE: &str = "kosm-input.wake";
+
+pub const KOSM_INPUT_SLICE_HDR_OFFSET: u32 = 0;
+pub const KOSM_INPUT_SLICE_DESC_OFFSET: u32 = 0x1000; // 4096
+pub const KOSM_INPUT_SLICE_CAPACITY: u32 = 2048;
+pub const KOSM_INPUT_SLICE_ENTRY_SIZE: u32 = 16;
+
+/// `u32` byte offset of active pointer target inside `KosmRingHdr::svc_state`.
+pub const KOSM_INPUT_SVC_STATE_ACTIVE_PTR_OFF: usize = 0;
+/// `u32` byte offset of input capability mask inside `KosmRingHdr::svc_state`.
+pub const KOSM_INPUT_SVC_STATE_CAPS_OFF: usize = 4;
+
+pub const KOSM_INPUT_CAP_MOUSE: u32 = 1 << 0;
+pub const KOSM_INPUT_CAP_TABLET: u32 = 1 << 1;
+pub const KOSM_INPUT_CAP_KBD: u32 = 1 << 2;
+pub const KOSM_INPUT_CAP_VIRTIO: u32 = 1 << 3;
+
+/// Fixed 16-byte binary input event stored in the Input BAR 4 slice, matching
+/// `mac/host/src/input_ring.rs::RingEvent` and `struct kosm_input_event` byte-for-byte.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KosmInputEvent {
+    pub kind: u8,
+    pub flags: u8,
+    pub pad: u16,
+    pub code: u32,
+    pub value: i32,
+    pub seq_or_ts: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Service 4 (Stream) Channel IDs, Doorbell Queues, and BAR 4 Sub-Layout
+// ---------------------------------------------------------------------------
+
+pub const KOSM_STREAM_SHM_FILE: &str = "kosm-stream.shm";
+pub const KOSM_STREAM_WAKE_FILE: &str = "kosm-stream.wake";
+pub const KOSM_DROP_SPACE_WAKE_FILE: &str = "kosm-drop-space.wake";
+
+pub const KOSM_STREAM_AGENT_SOCK: &str = "agent.sock";
+pub const KOSM_STREAM_CLIP_SOCK: &str = "clip.sock";
+pub const KOSM_STREAM_VDEC_SOCK: &str = "vdec.sock";
+pub const KOSM_STREAM_APPS_SOCK: &str = "apps.sock";
+
+pub const KOSM_STREAM_CH_AGENT: u32 = 0;
+pub const KOSM_STREAM_CH_CLIPBOARD: u32 = 1;
+pub const KOSM_STREAM_CH_DROP: u32 = 2;
+pub const KOSM_STREAM_CH_VDEC: u32 = 3;
+pub const KOSM_STREAM_CH_APPS: u32 = 4;
+pub const KOSM_STREAM_CH_COUNT: u32 = 5;
+pub const KOSM_STREAM_NUM_QUEUES: u32 = KOSM_STREAM_CH_COUNT * 2;
+
+/// Offset of the power-of-two byte buffer inside each stream ring region (16 KiB).
+pub const KOSM_STREAM_RING_DATA_OFFSET: u32 = KOSM_BUS_PAGE_SIZE;
+/// Byte-stream ring entry size (1 byte per ring index step).
+pub const KOSM_STREAM_RING_ENTRY_SIZE: u32 = 1;
+
+/// Returns the Doorbell Page 4 TX queue index (`ch * 2`) for stream channel `ch`.
+#[must_use]
+pub const fn stream_tx_queue(ch: u32) -> Option<u32> {
+    if ch >= KOSM_STREAM_CH_COUNT {
+        return None;
+    }
+    Some(ch * 2)
+}
+
+/// Returns the Doorbell Page 4 RX queue index (`ch * 2 + 1`) for stream channel `ch`.
+#[must_use]
+pub const fn stream_rx_queue(ch: u32) -> Option<u32> {
+    if ch >= KOSM_STREAM_CH_COUNT {
+        return None;
+    }
+    Some(ch * 2 + 1)
+}
+
+// Isolated vdec_shm_fd (4 MiB at BAR4 + 0x01a1_0000): Ch 3 (VDEC, MSI-X 13)
+pub const KOSM_STREAM_VDEC_TX_OFFSET: u32 = 0x00_0000;
+pub const KOSM_STREAM_VDEC_TX_DATA_SIZE: u32 = 0x20_0000; // 2 MiB
+pub const KOSM_STREAM_VDEC_TX_REGION_SIZE: u32 = 0x20_4000;
+pub const KOSM_STREAM_VDEC_RX_OFFSET: u32 = 0x20_4000;
+pub const KOSM_STREAM_VDEC_RX_DATA_SIZE: u32 = 0x10_0000; // 1 MiB
+pub const KOSM_STREAM_VDEC_RX_REGION_SIZE: u32 = 0x10_4000;
+pub const KOSM_STREAM_VDEC_USED_SIZE: u32 = 0x30_8000;
+
+// Shared stream_shm_fd (12 MiB at BAR4 + 0x01e1_0000): Ch 0, 1, 2, 4
+pub const KOSM_STREAM_AGENT_TX_OFFSET: u32 = 0x00_0000;
+pub const KOSM_STREAM_AGENT_TX_DATA_SIZE: u32 = 0x08_0000; // 512 KiB
+pub const KOSM_STREAM_AGENT_TX_REGION_SIZE: u32 = 0x08_4000;
+pub const KOSM_STREAM_AGENT_RX_OFFSET: u32 = 0x08_4000;
+pub const KOSM_STREAM_AGENT_RX_DATA_SIZE: u32 = 0x08_0000; // 512 KiB
+pub const KOSM_STREAM_AGENT_RX_REGION_SIZE: u32 = 0x08_4000;
+
+pub const KOSM_STREAM_CLIPBOARD_TX_OFFSET: u32 = 0x10_8000;
+pub const KOSM_STREAM_CLIPBOARD_TX_DATA_SIZE: u32 = 0x10_0000; // 1 MiB
+pub const KOSM_STREAM_CLIPBOARD_TX_REGION_SIZE: u32 = 0x10_4000;
+pub const KOSM_STREAM_CLIPBOARD_RX_OFFSET: u32 = 0x20_c000;
+pub const KOSM_STREAM_CLIPBOARD_RX_DATA_SIZE: u32 = 0x10_0000; // 1 MiB
+pub const KOSM_STREAM_CLIPBOARD_RX_REGION_SIZE: u32 = 0x10_4000;
+
+pub const KOSM_STREAM_DROP_TX_OFFSET: u32 = 0x31_0000;
+pub const KOSM_STREAM_DROP_TX_DATA_SIZE: u32 = 0x04_0000; // 256 KiB
+pub const KOSM_STREAM_DROP_TX_REGION_SIZE: u32 = 0x04_4000;
+pub const KOSM_STREAM_DROP_RX_OFFSET: u32 = 0x35_4000;
+pub const KOSM_STREAM_DROP_RX_DATA_SIZE: u32 = 0x40_0000; // 4 MiB
+pub const KOSM_STREAM_DROP_RX_REGION_SIZE: u32 = 0x40_4000;
+
+pub const KOSM_STREAM_APPS_TX_OFFSET: u32 = 0x75_8000;
+pub const KOSM_STREAM_APPS_TX_DATA_SIZE: u32 = 0x08_0000; // 512 KiB
+pub const KOSM_STREAM_APPS_TX_REGION_SIZE: u32 = 0x08_4000;
+pub const KOSM_STREAM_APPS_RX_OFFSET: u32 = 0x7d_c000;
+pub const KOSM_STREAM_APPS_RX_DATA_SIZE: u32 = 0x08_0000; // 512 KiB
+pub const KOSM_STREAM_APPS_RX_REGION_SIZE: u32 = 0x08_4000;
+
+pub const KOSM_STREAM_SHM_USED_SIZE: u32 = 0x86_0000;
+
+/// Offsets of `u32` connection/mode flags inside stream `KosmRingHdr::svc_state`.
+pub const KOSM_STREAM_STATE_HOST_CONN_OFF: usize = 0;
+pub const KOSM_STREAM_STATE_GUEST_CONN_OFF: usize = 4;
+pub const KOSM_STREAM_STATE_DIRECT_SHM_OFF: usize = 8;
+
+/// VDEC `SCM_RIGHTS` SHM upgrade greeting magic (`"VSHM"`).
+pub const KOSM_VDEC_SHM_MAGIC: u32 = 0x4d48_5356;
+pub const KOSM_VDEC_SHM_VERSION: u32 = 1;
+pub const KOSM_VDEC_SHM_NUM_FDS: usize = 3;
+
+/// 16-byte greeting sent on `<run_dir>/vdec.sock` accompanied by 3 `SCM_RIGHTS` FDs:
+/// `[0] = vdec_shm_fd`, `[1] = kick_rx_fd`, `[2] = irq_tx_fd`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KosmVdecShmHello {
+    pub magic: u32,
+    pub version: u32,
+    pub slice_size: u64,
+}
+
+/// Static geometry description of one Service 4 stream channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamChannelLayout {
+    pub channel_id: u32,
+    pub name: &'static str,
+    pub msix_vector: u16,
+    pub tx_queue: u32,
+    pub rx_queue: u32,
+    pub isolated_vdec_slice: bool,
+    pub tx_offset: u32,
+    pub tx_data_size: u32,
+    pub tx_region_size: u32,
+    pub rx_offset: u32,
+    pub rx_data_size: u32,
+    pub rx_region_size: u32,
+}
+
+/// Canonical geometry table for all 5 Service 4 stream channels (`0..5`).
+pub const STREAM_CHANNEL_LAYOUTS: [StreamChannelLayout; KOSM_STREAM_CH_COUNT as usize] = [
+    StreamChannelLayout {
+        channel_id: KOSM_STREAM_CH_AGENT,
+        name: "agent",
+        msix_vector: KOSM_BUS_MSIX_STREAM_AGENT,
+        tx_queue: KOSM_STREAM_CH_AGENT * 2,
+        rx_queue: KOSM_STREAM_CH_AGENT * 2 + 1,
+        isolated_vdec_slice: false,
+        tx_offset: KOSM_STREAM_AGENT_TX_OFFSET,
+        tx_data_size: KOSM_STREAM_AGENT_TX_DATA_SIZE,
+        tx_region_size: KOSM_STREAM_AGENT_TX_REGION_SIZE,
+        rx_offset: KOSM_STREAM_AGENT_RX_OFFSET,
+        rx_data_size: KOSM_STREAM_AGENT_RX_DATA_SIZE,
+        rx_region_size: KOSM_STREAM_AGENT_RX_REGION_SIZE,
+    },
+    StreamChannelLayout {
+        channel_id: KOSM_STREAM_CH_CLIPBOARD,
+        name: "clipboard",
+        msix_vector: KOSM_BUS_MSIX_STREAM_CLIPBOARD,
+        tx_queue: KOSM_STREAM_CH_CLIPBOARD * 2,
+        rx_queue: KOSM_STREAM_CH_CLIPBOARD * 2 + 1,
+        isolated_vdec_slice: false,
+        tx_offset: KOSM_STREAM_CLIPBOARD_TX_OFFSET,
+        tx_data_size: KOSM_STREAM_CLIPBOARD_TX_DATA_SIZE,
+        tx_region_size: KOSM_STREAM_CLIPBOARD_TX_REGION_SIZE,
+        rx_offset: KOSM_STREAM_CLIPBOARD_RX_OFFSET,
+        rx_data_size: KOSM_STREAM_CLIPBOARD_RX_DATA_SIZE,
+        rx_region_size: KOSM_STREAM_CLIPBOARD_RX_REGION_SIZE,
+    },
+    StreamChannelLayout {
+        channel_id: KOSM_STREAM_CH_DROP,
+        name: "drop",
+        msix_vector: KOSM_BUS_MSIX_STREAM_DROP,
+        tx_queue: KOSM_STREAM_CH_DROP * 2,
+        rx_queue: KOSM_STREAM_CH_DROP * 2 + 1,
+        isolated_vdec_slice: false,
+        tx_offset: KOSM_STREAM_DROP_TX_OFFSET,
+        tx_data_size: KOSM_STREAM_DROP_TX_DATA_SIZE,
+        tx_region_size: KOSM_STREAM_DROP_TX_REGION_SIZE,
+        rx_offset: KOSM_STREAM_DROP_RX_OFFSET,
+        rx_data_size: KOSM_STREAM_DROP_RX_DATA_SIZE,
+        rx_region_size: KOSM_STREAM_DROP_RX_REGION_SIZE,
+    },
+    StreamChannelLayout {
+        channel_id: KOSM_STREAM_CH_VDEC,
+        name: "vdec",
+        msix_vector: KOSM_BUS_MSIX_STREAM_VDEC,
+        tx_queue: KOSM_STREAM_CH_VDEC * 2,
+        rx_queue: KOSM_STREAM_CH_VDEC * 2 + 1,
+        isolated_vdec_slice: true,
+        tx_offset: KOSM_STREAM_VDEC_TX_OFFSET,
+        tx_data_size: KOSM_STREAM_VDEC_TX_DATA_SIZE,
+        tx_region_size: KOSM_STREAM_VDEC_TX_REGION_SIZE,
+        rx_offset: KOSM_STREAM_VDEC_RX_OFFSET,
+        rx_data_size: KOSM_STREAM_VDEC_RX_DATA_SIZE,
+        rx_region_size: KOSM_STREAM_VDEC_RX_REGION_SIZE,
+    },
+    StreamChannelLayout {
+        channel_id: KOSM_STREAM_CH_APPS,
+        name: "apps",
+        msix_vector: KOSM_BUS_MSIX_STREAM_APPS,
+        tx_queue: KOSM_STREAM_CH_APPS * 2,
+        rx_queue: KOSM_STREAM_CH_APPS * 2 + 1,
+        isolated_vdec_slice: false,
+        tx_offset: KOSM_STREAM_APPS_TX_OFFSET,
+        tx_data_size: KOSM_STREAM_APPS_TX_DATA_SIZE,
+        tx_region_size: KOSM_STREAM_APPS_TX_REGION_SIZE,
+        rx_offset: KOSM_STREAM_APPS_RX_OFFSET,
+        rx_data_size: KOSM_STREAM_APPS_RX_DATA_SIZE,
+        rx_region_size: KOSM_STREAM_APPS_RX_REGION_SIZE,
+    },
+];
+
+// ---------------------------------------------------------------------------
 // Wire Structures (#[repr(C)], matching include/kosm_bus_proto.h)
 // ---------------------------------------------------------------------------
 
@@ -758,6 +988,34 @@ impl KosmRingHdr {
             .store(geom.doorbell_offset, Ordering::Relaxed);
         self.region_size.store(geom.region_size, Ordering::Relaxed);
         self.magic.store(geom.magic, Ordering::Release);
+    }
+
+    /// Atomically loads a 4-byte-aligned little-endian `u32` from Line 3 `svc_state`.
+    ///
+    /// # Panics
+    /// Panics if `byte_offset` is not 4-byte aligned or `byte_offset + 4 > 128`.
+    #[inline]
+    #[must_use]
+    pub fn svc_state_load_u32(&self, byte_offset: usize, order: Ordering) -> u32 {
+        assert!(byte_offset.is_multiple_of(4) && byte_offset + 4 <= self.svc_state.len());
+        let ptr = core::ptr::addr_of!(self.svc_state[byte_offset]).cast::<u32>().cast_mut();
+        // SAFETY: `KosmRingHdr` is 8-byte aligned, `svc_state` is at offset 384 (multiple of 8),
+        // `byte_offset` is a multiple of 4 and within bounds, and all accesses to this 4-byte
+        // slot use atomic operations via `AtomicU32` on little-endian targets.
+        unsafe { AtomicU32::from_ptr(ptr).load(order) }
+    }
+
+    /// Atomically stores a 4-byte-aligned little-endian `u32` into Line 3 `svc_state`.
+    ///
+    /// # Panics
+    /// Panics if `byte_offset` is not 4-byte aligned or `byte_offset + 4 > 128`.
+    #[inline]
+    pub fn svc_state_store_u32(&self, byte_offset: usize, val: u32, order: Ordering) {
+        assert!(byte_offset.is_multiple_of(4) && byte_offset + 4 <= self.svc_state.len());
+        let ptr = core::ptr::addr_of!(self.svc_state[byte_offset]).cast::<u32>().cast_mut();
+        // SAFETY: `KosmRingHdr` is 8-byte aligned, `svc_state` is at offset 384 (multiple of 8),
+        // `byte_offset` is a multiple of 4 and within bounds, and `AtomicU8` uses `UnsafeCell`.
+        unsafe { AtomicU32::from_ptr(ptr).store(val, order) }
     }
 }
 
@@ -1078,6 +1336,69 @@ impl RingGeometry {
         Ok(())
     }
 
+    /// Validates byte-stream SPSC ring geometry (`entry_size == 1`,
+    /// `capacity == data_size`, power-of-two `data_size`, 16 KiB-aligned
+    /// `data_offset >= 512`, `data_offset + data_size <= region_size`).
+    pub const fn validate_byte_stream(&self) -> Result<(), RingGeometryError> {
+        let hdr_size = size_of::<KosmRingHdr>() as u64;
+        if self.magic != KOSM_BUS_RING_MAGIC {
+            return Err(RingGeometryError::BadMagic);
+        }
+        if self.version != KOSM_BUS_RING_VERSION {
+            return Err(RingGeometryError::UnsupportedVersion);
+        }
+        if self.service_id >= KOSM_BUS_MAX_SERVICES {
+            return Err(RingGeometryError::ServiceIdOutOfRange);
+        }
+        if self.queue_id >= KOSM_BUS_MAX_QUEUES_PER_SVC {
+            return Err(RingGeometryError::QueueIdOutOfRange);
+        }
+        if self.entry_size != KOSM_STREAM_RING_ENTRY_SIZE {
+            return Err(RingGeometryError::InvalidEntrySize);
+        }
+        if self.data_size == 0
+            || !self.data_size.is_power_of_two()
+            || self.capacity != self.data_size
+        {
+            return Err(RingGeometryError::InvalidCapacity);
+        }
+        if self.region_size < hdr_size {
+            return Err(RingGeometryError::RegionTooSmall);
+        }
+        if (self.data_offset as u64) < hdr_size
+            || !self.data_offset.is_multiple_of(KOSM_BUS_PAGE_SIZE)
+        {
+            return Err(RingGeometryError::InvalidDataOffset);
+        }
+        if self.desc_offset != 0 && self.desc_offset != self.data_offset {
+            return Err(RingGeometryError::InvalidDescOffset);
+        }
+        let Some(data_end) = (self.data_offset as u64).checked_add(self.data_size as u64) else {
+            return Err(RingGeometryError::DataArenaOverflow);
+        };
+        if data_end > self.region_size {
+            return Err(RingGeometryError::DataArenaOutOfBounds);
+        }
+        if self.msix_vector != KOSM_BUS_MSIX_NONE && self.msix_vector >= KOSM_BUS_MSIX_VECTORS_MAX {
+            return Err(RingGeometryError::MsixVectorOutOfRange);
+        }
+        Ok(())
+    }
+
+    /// Validates byte-stream ring geometry and verifies `region_size <= slice_size`.
+    pub const fn validate_byte_stream_in_slice(
+        &self,
+        slice_size: u64,
+    ) -> Result<(), RingGeometryError> {
+        if let Err(err) = self.validate_byte_stream() {
+            return Err(err);
+        }
+        if self.region_size > slice_size {
+            return Err(RingGeometryError::DataArenaOutOfBounds);
+        }
+        Ok(())
+    }
+
     /// Returns the bitmask `capacity - 1` for indexing a power-of-two ring.
     #[must_use]
     pub const fn mask(&self) -> u64 {
@@ -1392,6 +1713,83 @@ const _: () = {
         KOSM_BUS_MSIX_RESERVE_BASE + KOSM_BUS_MSIX_RESERVE_COUNT
             == KOSM_BUS_MSIX_VECTORS_DEFAULT as u16
     );
+
+    // Input slice sub-layout invariants
+    assert!(size_of::<KosmInputEvent>() == KOSM_INPUT_SLICE_ENTRY_SIZE as usize);
+    assert!(align_of::<KosmInputEvent>() == 4);
+    assert!(offset_of!(KosmInputEvent, kind) == 0);
+    assert!(offset_of!(KosmInputEvent, flags) == 1);
+    assert!(offset_of!(KosmInputEvent, pad) == 2);
+    assert!(offset_of!(KosmInputEvent, code) == 4);
+    assert!(offset_of!(KosmInputEvent, value) == 8);
+    assert!(offset_of!(KosmInputEvent, seq_or_ts) == 12);
+    assert!(KOSM_INPUT_SLICE_HDR_OFFSET == 0);
+    assert!(KOSM_INPUT_SLICE_DESC_OFFSET as usize >= size_of::<KosmRingHdr>());
+    assert!(KOSM_INPUT_SLICE_CAPACITY.is_power_of_two());
+    assert!(
+        KOSM_INPUT_SLICE_DESC_OFFSET as u64
+            + (KOSM_INPUT_SLICE_CAPACITY as u64) * (KOSM_INPUT_SLICE_ENTRY_SIZE as u64)
+            <= KOSM_BUS_BAR4_INPUT_SIZE
+    );
+    assert!(KOSM_INPUT_SVC_STATE_CAPS_OFF + 4 <= 128);
+
+    // Stream VDEC isolated slice (4 MiB) sub-layout invariants
+    assert!(KOSM_STREAM_VDEC_TX_OFFSET.is_multiple_of(KOSM_BUS_PAGE_SIZE));
+    assert!(KOSM_STREAM_VDEC_TX_REGION_SIZE.is_multiple_of(KOSM_BUS_PAGE_SIZE));
+    assert!(KOSM_STREAM_VDEC_TX_DATA_SIZE.is_power_of_two());
+    assert!(KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_VDEC_TX_DATA_SIZE == KOSM_STREAM_VDEC_TX_REGION_SIZE);
+    assert!(KOSM_STREAM_VDEC_RX_OFFSET.is_multiple_of(KOSM_BUS_PAGE_SIZE));
+    assert!(KOSM_STREAM_VDEC_RX_REGION_SIZE.is_multiple_of(KOSM_BUS_PAGE_SIZE));
+    assert!(KOSM_STREAM_VDEC_RX_DATA_SIZE.is_power_of_two());
+    assert!(KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_VDEC_RX_DATA_SIZE == KOSM_STREAM_VDEC_RX_REGION_SIZE);
+    assert!(KOSM_STREAM_VDEC_TX_OFFSET + KOSM_STREAM_VDEC_TX_REGION_SIZE == KOSM_STREAM_VDEC_RX_OFFSET);
+    assert!(KOSM_STREAM_VDEC_RX_OFFSET + KOSM_STREAM_VDEC_RX_REGION_SIZE == KOSM_STREAM_VDEC_USED_SIZE);
+    assert!(KOSM_STREAM_VDEC_USED_SIZE as u64 <= KOSM_BUS_BAR4_VDEC_SIZE);
+
+    // Stream shared slice (12 MiB) sub-layout invariants
+    assert!(KOSM_STREAM_AGENT_TX_OFFSET.is_multiple_of(KOSM_BUS_PAGE_SIZE));
+    assert!(KOSM_STREAM_AGENT_TX_DATA_SIZE.is_power_of_two());
+    assert!(KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_AGENT_TX_DATA_SIZE == KOSM_STREAM_AGENT_TX_REGION_SIZE);
+    assert!(KOSM_STREAM_AGENT_TX_OFFSET + KOSM_STREAM_AGENT_TX_REGION_SIZE == KOSM_STREAM_AGENT_RX_OFFSET);
+    assert!(KOSM_STREAM_AGENT_RX_DATA_SIZE.is_power_of_two());
+    assert!(KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_AGENT_RX_DATA_SIZE == KOSM_STREAM_AGENT_RX_REGION_SIZE);
+    assert!(KOSM_STREAM_AGENT_RX_OFFSET + KOSM_STREAM_AGENT_RX_REGION_SIZE == KOSM_STREAM_CLIPBOARD_TX_OFFSET);
+
+    assert!(KOSM_STREAM_CLIPBOARD_TX_OFFSET.is_multiple_of(KOSM_BUS_PAGE_SIZE));
+    assert!(KOSM_STREAM_CLIPBOARD_TX_DATA_SIZE.is_power_of_two());
+    assert!(KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_CLIPBOARD_TX_DATA_SIZE == KOSM_STREAM_CLIPBOARD_TX_REGION_SIZE);
+    assert!(KOSM_STREAM_CLIPBOARD_TX_OFFSET + KOSM_STREAM_CLIPBOARD_TX_REGION_SIZE == KOSM_STREAM_CLIPBOARD_RX_OFFSET);
+    assert!(KOSM_STREAM_CLIPBOARD_RX_DATA_SIZE.is_power_of_two());
+    assert!(KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_CLIPBOARD_RX_DATA_SIZE == KOSM_STREAM_CLIPBOARD_RX_REGION_SIZE);
+    assert!(KOSM_STREAM_CLIPBOARD_RX_OFFSET + KOSM_STREAM_CLIPBOARD_RX_REGION_SIZE == KOSM_STREAM_DROP_TX_OFFSET);
+
+    assert!(KOSM_STREAM_DROP_TX_OFFSET.is_multiple_of(KOSM_BUS_PAGE_SIZE));
+    assert!(KOSM_STREAM_DROP_TX_DATA_SIZE.is_power_of_two());
+    assert!(KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_DROP_TX_DATA_SIZE == KOSM_STREAM_DROP_TX_REGION_SIZE);
+    assert!(KOSM_STREAM_DROP_TX_OFFSET + KOSM_STREAM_DROP_TX_REGION_SIZE == KOSM_STREAM_DROP_RX_OFFSET);
+    assert!(KOSM_STREAM_DROP_RX_DATA_SIZE.is_power_of_two());
+    assert!(KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_DROP_RX_DATA_SIZE == KOSM_STREAM_DROP_RX_REGION_SIZE);
+    assert!(KOSM_STREAM_DROP_RX_OFFSET + KOSM_STREAM_DROP_RX_REGION_SIZE == KOSM_STREAM_APPS_TX_OFFSET);
+
+    assert!(KOSM_STREAM_APPS_TX_OFFSET.is_multiple_of(KOSM_BUS_PAGE_SIZE));
+    assert!(KOSM_STREAM_APPS_TX_DATA_SIZE.is_power_of_two());
+    assert!(KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_APPS_TX_DATA_SIZE == KOSM_STREAM_APPS_TX_REGION_SIZE);
+    assert!(KOSM_STREAM_APPS_TX_OFFSET + KOSM_STREAM_APPS_TX_REGION_SIZE == KOSM_STREAM_APPS_RX_OFFSET);
+    assert!(KOSM_STREAM_APPS_RX_DATA_SIZE.is_power_of_two());
+    assert!(KOSM_STREAM_RING_DATA_OFFSET + KOSM_STREAM_APPS_RX_DATA_SIZE == KOSM_STREAM_APPS_RX_REGION_SIZE);
+    assert!(KOSM_STREAM_APPS_RX_OFFSET + KOSM_STREAM_APPS_RX_REGION_SIZE == KOSM_STREAM_SHM_USED_SIZE);
+
+    assert!(KOSM_STREAM_SHM_USED_SIZE as u64 <= KOSM_BUS_BAR4_STREAM_SIZE);
+    assert!(KOSM_STREAM_STATE_DIRECT_SHM_OFF + 4 <= 128);
+    assert!(KOSM_STREAM_NUM_QUEUES <= KOSM_BUS_MAX_QUEUES_PER_SVC);
+    assert!(KOSM_STREAM_CH_COUNT <= KOSM_BUS_MSIX_STREAM_COUNT as u32);
+
+    // KosmVdecShmHello (16 B)
+    assert!(size_of::<KosmVdecShmHello>() == 16);
+    assert!(align_of::<KosmVdecShmHello>() == 8);
+    assert!(offset_of!(KosmVdecShmHello, magic) == 0);
+    assert!(offset_of!(KosmVdecShmHello, version) == 4);
+    assert!(offset_of!(KosmVdecShmHello, slice_size) == 8);
 };
 
 // ---------------------------------------------------------------------------
@@ -1820,6 +2218,67 @@ int main(void) {
            offsetof(struct kosm_admin_page, service_states),
            offsetof(struct kosm_admin_page, reserved_tail),
            (size_t)KOSM_BUS_ADMIN_PAGE_SIZE);
+
+    printf("input_slice=%u:%u:%u:%u:%u:%u:%zu:%zu:%zu:%zu:%zu:%zu:%zu:%zu\n",
+           KOSM_INPUT_SLICE_HDR_OFFSET,
+           KOSM_INPUT_SLICE_DESC_OFFSET,
+           KOSM_INPUT_SLICE_CAPACITY,
+           KOSM_INPUT_SLICE_ENTRY_SIZE,
+           KOSM_INPUT_SVC_STATE_ACTIVE_PTR_OFF,
+           KOSM_INPUT_SVC_STATE_CAPS_OFF,
+           sizeof(struct kosm_input_event),
+           alignof(struct kosm_input_event),
+           offsetof(struct kosm_input_event, kind),
+           offsetof(struct kosm_input_event, flags),
+           offsetof(struct kosm_input_event, pad),
+           offsetof(struct kosm_input_event, code),
+           offsetof(struct kosm_input_event, value),
+           offsetof(struct kosm_input_event, seq_or_ts));
+
+    printf("stream=%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u\n",
+           KOSM_STREAM_CH_AGENT,
+           KOSM_STREAM_CH_CLIPBOARD,
+           KOSM_STREAM_CH_DROP,
+           KOSM_STREAM_CH_VDEC,
+           KOSM_STREAM_CH_APPS,
+           KOSM_STREAM_CH_COUNT,
+           KOSM_STREAM_RING_DATA_OFFSET,
+           KOSM_STREAM_RING_ENTRY_SIZE,
+           KOSM_STREAM_VDEC_TX_OFFSET,
+           KOSM_STREAM_VDEC_TX_DATA_SIZE,
+           KOSM_STREAM_VDEC_RX_OFFSET,
+           KOSM_STREAM_VDEC_RX_DATA_SIZE,
+           KOSM_STREAM_VDEC_USED_SIZE,
+           KOSM_STREAM_AGENT_TX_OFFSET,
+           KOSM_STREAM_AGENT_TX_DATA_SIZE,
+           KOSM_STREAM_AGENT_RX_OFFSET,
+           KOSM_STREAM_AGENT_RX_DATA_SIZE,
+           KOSM_STREAM_CLIPBOARD_TX_OFFSET,
+           KOSM_STREAM_CLIPBOARD_TX_DATA_SIZE,
+           KOSM_STREAM_CLIPBOARD_RX_OFFSET,
+           KOSM_STREAM_CLIPBOARD_RX_DATA_SIZE,
+           KOSM_STREAM_DROP_TX_OFFSET,
+           KOSM_STREAM_DROP_TX_DATA_SIZE,
+           KOSM_STREAM_DROP_RX_OFFSET,
+           KOSM_STREAM_DROP_RX_DATA_SIZE,
+           KOSM_STREAM_APPS_TX_OFFSET,
+           KOSM_STREAM_APPS_TX_DATA_SIZE,
+           KOSM_STREAM_APPS_RX_OFFSET,
+           KOSM_STREAM_APPS_RX_DATA_SIZE,
+           KOSM_STREAM_SHM_USED_SIZE,
+           KOSM_STREAM_STATE_HOST_CONN_OFF,
+           KOSM_STREAM_STATE_GUEST_CONN_OFF,
+           KOSM_STREAM_STATE_DIRECT_SHM_OFF);
+
+    printf("vdec_hello=%u:%u:%u:%zu:%zu:%zu:%zu:%zu\n",
+           KOSM_VDEC_SHM_MAGIC,
+           KOSM_VDEC_SHM_VERSION,
+           KOSM_VDEC_SHM_NUM_FDS,
+           sizeof(struct kosm_vdec_shm_hello),
+           alignof(struct kosm_vdec_shm_hello),
+           offsetof(struct kosm_vdec_shm_hello, magic),
+           offsetof(struct kosm_vdec_shm_hello, version),
+           offsetof(struct kosm_vdec_shm_hello, slice_size));
     return 0;
 }
 "#;
@@ -1862,6 +2321,9 @@ int main(void) {
                 "ring_hdr={}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}\n",
                 "desc={}:{}:{}:{}:{}:{}:{}:{}:{}\n",
                 "admin={}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}\n",
+                "input_slice={}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}\n",
+                "stream={}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}\n",
+                "vdec_hello={}:{}:{}:{}:{}:{}:{}:{}\n",
             ),
             KOSM_BUS_PCI_VENDOR,
             KOSM_BUS_PCI_DEVICE,
@@ -1959,8 +2421,118 @@ int main(void) {
             offset_of!(KosmAdminPage, service_states),
             offset_of!(KosmAdminPage, _reserved_tail),
             KOSM_BUS_ADMIN_PAGE_SIZE,
+            KOSM_INPUT_SLICE_HDR_OFFSET,
+            KOSM_INPUT_SLICE_DESC_OFFSET,
+            KOSM_INPUT_SLICE_CAPACITY,
+            KOSM_INPUT_SLICE_ENTRY_SIZE,
+            KOSM_INPUT_SVC_STATE_ACTIVE_PTR_OFF,
+            KOSM_INPUT_SVC_STATE_CAPS_OFF,
+            size_of::<KosmInputEvent>(),
+            align_of::<KosmInputEvent>(),
+            offset_of!(KosmInputEvent, kind),
+            offset_of!(KosmInputEvent, flags),
+            offset_of!(KosmInputEvent, pad),
+            offset_of!(KosmInputEvent, code),
+            offset_of!(KosmInputEvent, value),
+            offset_of!(KosmInputEvent, seq_or_ts),
+            KOSM_STREAM_CH_AGENT,
+            KOSM_STREAM_CH_CLIPBOARD,
+            KOSM_STREAM_CH_DROP,
+            KOSM_STREAM_CH_VDEC,
+            KOSM_STREAM_CH_APPS,
+            KOSM_STREAM_CH_COUNT,
+            KOSM_STREAM_RING_DATA_OFFSET,
+            KOSM_STREAM_RING_ENTRY_SIZE,
+            KOSM_STREAM_VDEC_TX_OFFSET,
+            KOSM_STREAM_VDEC_TX_DATA_SIZE,
+            KOSM_STREAM_VDEC_RX_OFFSET,
+            KOSM_STREAM_VDEC_RX_DATA_SIZE,
+            KOSM_STREAM_VDEC_USED_SIZE,
+            KOSM_STREAM_AGENT_TX_OFFSET,
+            KOSM_STREAM_AGENT_TX_DATA_SIZE,
+            KOSM_STREAM_AGENT_RX_OFFSET,
+            KOSM_STREAM_AGENT_RX_DATA_SIZE,
+            KOSM_STREAM_CLIPBOARD_TX_OFFSET,
+            KOSM_STREAM_CLIPBOARD_TX_DATA_SIZE,
+            KOSM_STREAM_CLIPBOARD_RX_OFFSET,
+            KOSM_STREAM_CLIPBOARD_RX_DATA_SIZE,
+            KOSM_STREAM_DROP_TX_OFFSET,
+            KOSM_STREAM_DROP_TX_DATA_SIZE,
+            KOSM_STREAM_DROP_RX_OFFSET,
+            KOSM_STREAM_DROP_RX_DATA_SIZE,
+            KOSM_STREAM_APPS_TX_OFFSET,
+            KOSM_STREAM_APPS_TX_DATA_SIZE,
+            KOSM_STREAM_APPS_RX_OFFSET,
+            KOSM_STREAM_APPS_RX_DATA_SIZE,
+            KOSM_STREAM_SHM_USED_SIZE,
+            KOSM_STREAM_STATE_HOST_CONN_OFF,
+            KOSM_STREAM_STATE_GUEST_CONN_OFF,
+            KOSM_STREAM_STATE_DIRECT_SHM_OFF,
+            KOSM_VDEC_SHM_MAGIC,
+            KOSM_VDEC_SHM_VERSION,
+            KOSM_VDEC_SHM_NUM_FDS,
+            size_of::<KosmVdecShmHello>(),
+            align_of::<KosmVdecShmHello>(),
+            offset_of!(KosmVdecShmHello, magic),
+            offset_of!(KosmVdecShmHello, version),
+            offset_of!(KosmVdecShmHello, slice_size),
         );
 
         assert_eq!(actual, expected, "C header and Rust ABI diverged");
+    }
+
+    #[test]
+    fn stream_channel_layouts_and_svc_state_helpers() {
+        for (idx, layout) in STREAM_CHANNEL_LAYOUTS.iter().enumerate() {
+            assert_eq!(layout.channel_id, idx as u32);
+            assert_eq!(stream_tx_queue(layout.channel_id), Some(layout.tx_queue));
+            assert_eq!(stream_rx_queue(layout.channel_id), Some(layout.rx_queue));
+            assert_eq!(layout.msix_vector, KOSM_BUS_MSIX_STREAM_BASE + idx as u16);
+
+            let slice_size = if layout.isolated_vdec_slice {
+                KOSM_BUS_BAR4_VDEC_SIZE
+            } else {
+                KOSM_BUS_BAR4_STREAM_SIZE
+            };
+            let tx_geom = RingGeometry {
+                magic: KOSM_BUS_RING_MAGIC,
+                version: KOSM_BUS_RING_VERSION,
+                service_id: KOSM_BUS_SVC_STREAM,
+                queue_id: layout.tx_queue,
+                capacity: layout.tx_data_size,
+                entry_size: KOSM_STREAM_RING_ENTRY_SIZE,
+                desc_offset: 0,
+                data_offset: KOSM_STREAM_RING_DATA_OFFSET,
+                data_size: layout.tx_data_size,
+                flags: KOSM_BUS_RING_F_IRQ_COALESCE | KOSM_BUS_RING_F_GUEST_TO_HOST,
+                msix_vector: layout.msix_vector as u32,
+                doorbell_offset: doorbell_offset(KOSM_BUS_SVC_STREAM, layout.tx_queue).unwrap(),
+                region_size: layout.tx_region_size as u64,
+            };
+            assert_eq!(tx_geom.validate_byte_stream_in_slice(slice_size), Ok(()));
+            assert!(layout.tx_offset as u64 + layout.tx_region_size as u64 <= slice_size);
+
+            let rx_geom = RingGeometry {
+                queue_id: layout.rx_queue,
+                capacity: layout.rx_data_size,
+                data_size: layout.rx_data_size,
+                flags: KOSM_BUS_RING_F_IRQ_COALESCE | KOSM_BUS_RING_F_HOST_TO_GUEST,
+                doorbell_offset: doorbell_offset(KOSM_BUS_SVC_STREAM, layout.rx_queue).unwrap(),
+                region_size: layout.rx_region_size as u64,
+                ..tx_geom
+            };
+            assert_eq!(rx_geom.validate_byte_stream_in_slice(slice_size), Ok(()));
+            assert!(layout.rx_offset as u64 + layout.rx_region_size as u64 <= slice_size);
+        }
+        assert_eq!(stream_tx_queue(KOSM_STREAM_CH_COUNT), None);
+        assert_eq!(stream_rx_queue(KOSM_STREAM_CH_COUNT), None);
+
+        let hdr = KosmRingHdr::new_zeroed();
+        hdr.svc_state_store_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, 1, Ordering::Release);
+        hdr.svc_state_store_u32(KOSM_STREAM_STATE_GUEST_CONN_OFF, 1, Ordering::Release);
+        hdr.svc_state_store_u32(KOSM_STREAM_STATE_DIRECT_SHM_OFF, 1, Ordering::Release);
+        assert_eq!(hdr.svc_state_load_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, Ordering::Acquire), 1);
+        assert_eq!(hdr.svc_state_load_u32(KOSM_STREAM_STATE_GUEST_CONN_OFF, Ordering::Acquire), 1);
+        assert_eq!(hdr.svc_state_load_u32(KOSM_STREAM_STATE_DIRECT_SHM_OFF, Ordering::Acquire), 1);
     }
 }

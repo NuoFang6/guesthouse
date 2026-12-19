@@ -1,17 +1,33 @@
 #!/usr/bin/env python3
-import base64, glob, hashlib, json, mmap, os, pwd, secrets, shutil, signal, struct, subprocess, sys, time
+import base64, glob, hashlib, json, mmap, os, pwd, secrets, select, shutil, signal, struct, subprocess, sys, time
 
 # 2: hello with clock answers clock_ms, adjust_clock. 3: sync, before a snapshot of the running
 # machine. 4: persistent file drops. 5: power, the Mac's Shut Down and Restart. 6: trim_caches
-# (host-driven memory-pressure cache trim) and binary streaming file drops (drop_bin: 1).
+# (host-driven memory-pressure cache trim), binary streaming file drops (drop_bin: 1), and
+# Kosm-Bus BAR 4 shared-memory file drops (drop_shm: 1 via /dev/kosm/drop).
 # The driver package's install.sh reads the next line.
 HELPER_VERSION = 6
 PORT = "/dev/virtio-ports/com.ruxn.guesthouse.agent"
+DROP_SHM_DEV = "/dev/kosm/drop"
+DROP_SHM_ENV = "GUESTHOUSE_DROP_SHM_DEV"
+DROP_SHM_CHUNK = 1024 * 1024
+DROP_SHM_READ_TIMEOUT = 30.0
 MAX_FILE_BYTES = 256 * 1024 * 1024
 MAX_REQUEST_BYTES = 512 * 1024
 MAX_BIN_CHUNK = 1024 * 1024
 MAX_ACTIVE_DROPS = 100
 DROP_IDLE_SECONDS = 120
+
+
+def drop_shm_device():
+    return os.environ.get(DROP_SHM_ENV) or DROP_SHM_DEV
+
+
+def drop_shm_available():
+    path = drop_shm_device()
+    if not path or os.path.isdir(path):
+        return False
+    return os.path.exists(path) and os.access(path, os.R_OK)
 
 # Kosmodrom's read-only device page is shared by every render context in a VM.
 # The Metal helper publishes one aligned 64-bit GPU1 sample per second.
@@ -70,12 +86,13 @@ def desktop_dir():
     return "/tmp", 0, 0
 
 class DropFile:
-    def __init__(self, destination, name, expected, binary=False):
+    def __init__(self, destination, name, expected, binary=False, shm_fd=None):
         path, self.uid, self.gid = destination
         self.path = path
         self.name = name
         self.expected = expected
         self.binary = binary
+        self.shm_fd = shm_fd
         self.bin_error = None
         self.size = 0
         self.digest = hashlib.sha256() if expected is not None else None
@@ -125,7 +142,14 @@ class DropFile:
                 name = f"{stem} ({index}){suffix}"
                 index += 1
 
+    def close_shm(self):
+        if self.shm_fd is not None:
+            fd = self.shm_fd
+            self.shm_fd = None
+            os.close(fd)
+
     def close(self):
+        self.close_shm()
         if self.fd is None:
             return
         fd, directory = self.fd, self.directory
@@ -169,13 +193,26 @@ class Drops:
             drop_bin = req.get("drop_bin")
             if drop_bin is not None and drop_bin != 1:
                 raise ValueError("Unsupported binary drop mode.")
-            if drop_bin == 1 and expected is None:
+            drop_shm = req.get("drop_shm")
+            if drop_shm is not None and drop_shm != 1:
+                raise ValueError("Unsupported shared-memory drop mode.")
+            if drop_bin == 1 and drop_shm == 1:
+                raise ValueError("Cannot combine binary and shared-memory drop modes.")
+            if (drop_bin == 1 or drop_shm == 1) and expected is None:
                 raise ValueError("Binary file drop requires exact byte length.")
             if tid in self.active and expected is None and self.active[tid].expected is None:
                 # Old senders may restart their transfer ID counter after a failure.
                 self.discard(tid)
             if not tid or tid in self.active or len(self.active) >= MAX_ACTIVE_DROPS:
                 raise ValueError("Invalid or busy file transfer.")
+            if drop_shm == 1:
+                shm_fd = os.open(drop_shm_device(), os.O_RDONLY)
+                try:
+                    self.active[tid] = DropFile(desktop_dir(), name, expected, binary=True, shm_fd=shm_fd)
+                except Exception:
+                    os.close(shm_fd)
+                    raise
+                return {"ok": True, "ready": True}
             self.active[tid] = DropFile(desktop_dir(), name, expected, binary=(drop_bin == 1))
             return {"ok": True}
         item = self.active.get(tid)
@@ -328,6 +365,8 @@ def handle(req, drops):
                     "clock_ms": time.time_ns() // 1_000_000}
         reply = {"ok": True, "guest": "linux", "version": HELPER_VERSION,
                  "drop_stream": 1, "drop_bin": 1}
+        if drop_shm_available():
+            reply["drop_shm"] = 1
         try:
             with open("/var/lib/guesthouse/driver-version", encoding="ascii") as f:
                 reply["driver_version"] = f.read(64).strip()
@@ -455,6 +494,40 @@ def read_bin_stream(port, buf, drops, tid):
             rem -= len(chunk)
 
 
+def read_shm_stream(drops, tid):
+    """Reads exact `item.expected` bytes from `/dev/kosm/drop` in 1 MiB chunks."""
+    item = drops.active.get(tid)
+    if item is None or item.shm_fd is None:
+        return
+    fd = item.shm_fd
+    rem = item.expected
+    try:
+        while rem > 0:
+            ready, _, _ = select.select([fd], [], [], DROP_SHM_READ_TIMEOUT)
+            if not ready:
+                item.bin_error = "Timed out waiting for shared-memory drop data."
+                item.close()
+                return
+            chunk = os.read(fd, min(rem, DROP_SHM_CHUNK))
+            if not chunk:
+                item.bin_error = "Shared-memory drop stream ended unexpectedly."
+                item.close()
+                return
+            if item.bin_error is None:
+                try:
+                    item.append_raw(chunk)
+                except Exception as exc:
+                    item.bin_error = str(exc)
+                    item.close()
+                    return
+            rem -= len(chunk)
+    except OSError as exc:
+        item.bin_error = str(exc)
+        item.close()
+    finally:
+        item.close_shm()
+
+
 def serve(port, drops):
     buf = bytearray()
     while True:
@@ -490,13 +563,15 @@ def serve(port, drops):
                 if isinstance(req, dict) and "sync_id" in req:
                     resp["sync_id"] = req["sync_id"]
                 port.write((json.dumps(resp) + "\n").encode("utf-8"))
-                if (isinstance(req, dict) and req.get("op") == "drop_begin" and
-                        req.get("drop_bin") == 1 and resp.get("ok") is True):
-                    if not read_bin_stream(port, buf, drops, str(req.get("id", ""))):
-                        if not os.path.exists(PORT):
-                            return
-                        time.sleep(0.25)
-                        break
+                if isinstance(req, dict) and req.get("op") == "drop_begin" and resp.get("ok") is True:
+                    if req.get("drop_bin") == 1:
+                        if not read_bin_stream(port, buf, drops, str(req.get("id", ""))):
+                            if not os.path.exists(PORT):
+                                return
+                            time.sleep(0.25)
+                            break
+                    elif req.get("drop_shm") == 1:
+                        read_shm_stream(drops, str(req.get("id", "")))
         if len(buf) > MAX_REQUEST_BYTES:
             raise OSError("Guest agent request line too long")
 

@@ -195,6 +195,14 @@ pub fn qemu_has_kosm_input(program: &Path) -> bool {
         && qemu_has_device(program, "virtio-tablet-pci")
 }
 
+/// Whether QEMU supports the Kosm-Bus Profil B paravirtual PCIe hub (`kosm-bus-pci`).
+pub fn qemu_has_kosm_bus(program: &Path) -> bool {
+    cached(program, "device kosm-bus-pci", || {
+        say(program, &["-device", "kosm-bus-pci,help"])
+            .is_some_and(|text| text.contains("kosm-bus-pci options:") || text.contains("run-dir="))
+    })
+}
+
 /// Whether QEMU can run a machine's processors in x86's memory ordering (`-accel hvf,tso=on`,
 /// qemu/mac/patches/0013-hvf-tso.patch). It is asked with a value the option does not take, so
 /// that it ends before it makes a machine either way: a QEMU with the option says what it
@@ -358,6 +366,22 @@ esac"#,
         assert!(qemu_has_kosm_input(&with));
         assert!(!qemu_has_kosm_input(&without));
         assert!(!qemu_has_kosm_input(Path::new("/no/such/program")));
+        let _ = (std::fs::remove_file(with), std::fs::remove_file(without));
+    }
+
+    #[test]
+    fn a_qemu_is_asked_whether_it_supports_kosm_bus() {
+        let with = script(
+            "kosmbus",
+            r#"printf 'kosm-bus-pci options:\n  run-dir=<str>\n  services=<str>\n'"#,
+        );
+        let without = script(
+            "nokosmbus",
+            r#"echo "qemu-system-aarch64: 'kosm-bus-pci' is not a valid device model name" >&2; exit 1"#,
+        );
+        assert!(qemu_has_kosm_bus(&with));
+        assert!(!qemu_has_kosm_bus(&without));
+        assert!(!qemu_has_kosm_bus(Path::new("/no/such/program")));
         let _ = (std::fs::remove_file(with), std::fs::remove_file(without));
     }
 

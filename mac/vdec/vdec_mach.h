@@ -1,11 +1,6 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 #pragma once
 
-/* Mach IOSurface handoff to guesthouse-pvg-host, exported surface table, and
- * planar pixel buffer packing/emission. Included by guesthouse_vdec.m after
- * struct vdec_session and the socket I/O helpers (write_all, send_hdr). */
-
-/* Zero-copy Mach channel to guesthouse-pvg-host (NULL unless --vdec-service is set). */
 static const char *g_vdec_service;
 static mach_port_t g_mach_service = MACH_PORT_NULL;
 static mach_port_t g_mach_alive = MACH_PORT_NULL;
@@ -244,7 +239,10 @@ static uint32_t pb_fourcc(CVPixelBufferRef pb) {
 	return VDEC_FOURCC_NV12;
 }
 
-/* Packs a bi-planar pixel buffer (NV12 1 byte/sample or P010 2 bytes/sample) with strides dropped. */
+/* The decoder waits in read() for the guest's next message, in write() for QEMU to take a frame,
+ * or inside VideoToolbox, and none of them returns for a signal: a flag set here was only seen
+ * once the guest sent something more. Nothing needs to be put in order before the end. */
+
 static uint8_t *frame_pack_planar(CVPixelBufferRef pb, size_t *w_out, size_t *h_out, size_t *bytes_out,
 				  size_t *row_bytes_out) {
 	if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
@@ -331,9 +329,9 @@ static void frame_emit_iosurface(struct vdec_session *s, int64_t pts, CVPixelBuf
 		.reserved = 0,
 	};
 	s->payload_bytes += sizeof(meta);
-	if (!send_hdr(s->sock_fd, VDEC_RSP_SURFACE, s->id, (uint32_t)sizeof(meta), (uint64_t)pts,
+	if (!send_hdr(s->io, VDEC_RSP_SURFACE, s->id, (uint32_t)sizeof(meta), (uint64_t)pts,
 		      (uint32_t)w, (uint32_t)h, ack.surface_handle) ||
-	    !write_all(s->sock_fd, &meta, sizeof(meta))) {
+	    !write_all(s->io, &meta, sizeof(meta))) {
 		s->send_err = 1;
 	}
 #ifdef VDEC_TIMING
@@ -343,3 +341,4 @@ static void frame_emit_iosurface(struct vdec_session *s, int64_t pts, CVPixelBuf
 	s->last_out_pts = pts;
 	s->any_out = true;
 }
+

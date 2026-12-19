@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Kosmodrom device, host-memory, host-swap, disc, app-window, and Phase 12 launch tests.
+//! Kosmodrom device, host-memory, host-swap, disc, app-window, Phase 12, and Kosm-Bus launch tests.
 
 use super::*;
 
@@ -341,4 +341,68 @@ fn kosm_input_attaches_virtio_input_and_ring_for_linux_without_moving_pci_slots(
     assert!(win.contains(&"usb-tablet".into()));
     assert!(win.contains(&RELATIVE_MOUSE.into()));
     assert!(!win.iter().any(|a| a.contains("guesthouse-input-ring") || a.contains("virtio-mouse")));
+}
+
+#[test]
+fn kosm_bus_profil_b_attaches_multifunction_slot_10_and_omits_conflicting_devices() {
+    assert!(kosm_bus_with_override(LINUX, true, None));
+    assert!(kosm_bus_with_override(LINUX, true, Some("1")));
+    assert!(!kosm_bus_with_override(LINUX, true, Some("0")));
+    assert!(!kosm_bus_with_override(LINUX, true, Some("false")));
+    assert!(!kosm_bus_with_override(LINUX, true, Some("off")));
+    assert!(!kosm_bus_with_override(LINUX, true, Some("no")));
+    assert!(!kosm_bus_with_override(LINUX, false, None));
+    assert!(!kosm_bus_with_override(WINDOWS, true, None));
+    assert!(!kosm_bus_with_override("other", true, None));
+
+    let linux_bus = Launch {
+        kind: LINUX.into(),
+        hostmem_mb: DEFAULT_HOSTMEM_MB,
+        kosm_input: true,
+        kosm_bus: true,
+        run_dir: "/s/Run/vm,1".into(),
+        ..launch()
+    };
+    let args = qemu_args(&linux_bus);
+
+    // Profil B: pvg-fwd gets addr=0x10.0,multifunction=on and is immediately paired with
+    // kosm-bus-pci at addr=0x10.1 with escaped run-dir and services=input+stream.
+    let pvg_idx = args.iter().position(|a| a.starts_with("pvg-fwd,")).unwrap();
+    assert_eq!(args[pvg_idx - 1], "-device");
+    assert!(
+        args[pvg_idx].ends_with(",hostmem-size=2048M,addr=0x10.0,multifunction=on"),
+        "unexpected pvg-fwd: {}",
+        args[pvg_idx]
+    );
+    assert_eq!(args[pvg_idx + 1], "-device");
+    assert_eq!(
+        args[pvg_idx + 2],
+        "kosm-bus-pci,id=kosm-bus,addr=0x10.1,run-dir=/s/Run/vm,,1,services=input+stream"
+    );
+
+    // Keep qemu-xhci + usb-kbd for UEFI boot menu, omit USB pointers and legacy virtio-input.
+    assert!(args.contains(&"qemu-xhci,id=xhci".into()));
+    assert!(args.contains(&"usb-kbd".into()));
+    assert!(!args.contains(&"usb-tablet".into()));
+    assert!(!args.contains(&RELATIVE_MOUSE.into()));
+    assert!(!args.iter().any(|a| a.contains("virtio-keyboard")
+        || a.contains("virtio-mouse")
+        || a.contains("virtio-tablet")
+        || a.contains("guesthouse-input-ring")));
+
+    // Omit conflicting virtio-serial-pci & clipboard/agent/vdec ports (owned by kosm-bus-pci).
+    assert!(!args.iter().any(|a| a.contains("virtio-serial-pci")
+        || a.contains("virtserialport")
+        || a.contains("com.ruxn.guesthouse.clipboard")
+        || a.contains("com.ruxn.guesthouse.agent")
+        || a.contains("com.ruxn.guesthouse.vdec")));
+
+    // Preserve virtio-net-pci as the first PCI device (slot 1).
+    let first_device = args.windows(2).find(|w| w[0] == "-device").map(|w| w[1].as_str());
+    assert_eq!(first_device, Some(NETWORK_DEVICE));
+
+    // Windows never activates kosm-bus even when kosm_bus == true.
+    let win_plain = qemu_args(&Launch { kind: WINDOWS.into(), kosm_bus: false, ..launch() });
+    let win_bus = qemu_args(&Launch { kind: WINDOWS.into(), kosm_bus: true, ..launch() });
+    assert_eq!(win_plain, win_bus);
 }

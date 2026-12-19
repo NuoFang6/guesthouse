@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Service 4 Channel 3 (`VDEC`) isolated SHM bridge (`kosm-vdec-ctl` thread).
+//!
+//! Owns the 4 MiB anonymous unlinked `vdec_shm_fd` (`BAR4 + 0x01a1_0000`),
+//! listens on `<run_dir>/vdec.sock`, and upgrades each connected `guesthouse-vdec`
+//! client by sending the 16-byte `KosmVdecShmHello` header + `SCM_RIGHTS` carrying
+//! ONLY `[vdec_shm_fd, vdec_kick_rx_fd, vdec_irq_tx_fd]`.
+//! Supports clean disconnect detection and crash-restart reconnection.
+
+use crate::HostCallbacks;
+use crate::shm::{Kqueue, PipePair, ShmRegion, UnixStreamListener};
+use guesthouse_kosm_bus_proto::{
+    KOSM_BUS_BAR4_VDEC_SIZE, KOSM_BUS_MSIX_STREAM_VDEC, KOSM_BUS_RING_F_GUEST_TO_HOST,
+    KOSM_BUS_RING_F_HOST_TO_GUEST, KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC,
+    KOSM_BUS_RING_VERSION, KOSM_BUS_SVC_STREAM, KOSM_IRQ_ALWAYS, KOSM_STREAM_CH_VDEC,
+    KOSM_STREAM_RING_DATA_OFFSET, KOSM_STREAM_RING_ENTRY_SIZE, KOSM_STREAM_STATE_DIRECT_SHM_OFF,
+    KOSM_STREAM_STATE_GUEST_CONN_OFF, KOSM_STREAM_STATE_HOST_CONN_OFF,
+    KOSM_STREAM_VDEC_RX_DATA_SIZE, KOSM_STREAM_VDEC_RX_OFFSET, KOSM_STREAM_VDEC_RX_REGION_SIZE,
+    KOSM_STREAM_VDEC_TX_DATA_SIZE, KOSM_STREAM_VDEC_TX_OFFSET, KOSM_STREAM_VDEC_TX_REGION_SIZE,
+    KOSM_STREAM_VDEC_SOCK, KOSM_VDEC_SHM_MAGIC, KOSM_VDEC_SHM_NUM_FDS, KOSM_VDEC_SHM_VERSION,
+    KosmRingHdr, KosmVdecShmHello, RingGeometry, doorbell_offset,
+};
+use std::io;
+use std::mem::size_of;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread::{self, JoinHandle};
+
+const TAG_STOP: usize = 1;
+const TAG_LISTENER: usize = 2;
+const TAG_VDEC_IRQ: usize = 3;
+const TAG_CLIENT: usize = 4;
+
+pub struct VdecBridge {
+    shm: Arc<ShmRegion>,
+    kick_pipe: Arc<PipePair>,
+    stop_pipe: Arc<PipePair>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl VdecBridge {
+    pub fn start(run_dir: &Path, callbacks: Arc<HostCallbacks>) -> io::Result<Self> {
+        let shm = Arc::new(ShmRegion::create_anonymous_unlinked(
+            run_dir,
+            "kosm-vdec",
+            KOSM_BUS_BAR4_VDEC_SIZE as usize,
+        )?);
+        let kick_pipe = Arc::new(PipePair::new()?);
+        let irq_pipe = PipePair::new()?;
+        let stop_pipe = Arc::new(PipePair::new()?);
+
+        // Zero only the two 512 B header regions, keeping the 3 MiB ring buffers sparse.
+        shm.zero_range(KOSM_STREAM_VDEC_TX_OFFSET as usize, size_of::<KosmRingHdr>());
+        shm.zero_range(KOSM_STREAM_VDEC_RX_OFFSET as usize, size_of::<KosmRingHdr>());
+        init_vdec_rings(&shm);
+
+        let listener = UnixStreamListener::bind(run_dir.join(KOSM_STREAM_VDEC_SOCK))?;
+
+        let kq = Kqueue::new()?;
+        kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
+        kq.add_read(listener.as_raw_fd(), TAG_LISTENER)?;
+        kq.add_read(irq_pipe.read_fd(), TAG_VDEC_IRQ)?;
+
+        let worker_shm = Arc::clone(&shm);
+        let worker_kick = Arc::clone(&kick_pipe);
+        let worker_stop = Arc::clone(&stop_pipe);
+        let worker = thread::Builder::new()
+            .name("kosm-vdec-ctl".to_owned())
+            .spawn(move || {
+                vdec_ctl_loop(kq, listener, worker_kick, irq_pipe, worker_stop, worker_shm, callbacks);
+            })?;
+
+        Ok(Self { shm, kick_pipe, stop_pipe, worker: Some(worker) })
+    }
+
+    #[inline]
+    pub fn shm(&self) -> &Arc<ShmRegion> {
+        &self.shm
+    }
+
+    #[inline]
+    pub fn shm_fd(&self) -> RawFd {
+        self.shm.as_raw_fd()
+    }
+
+    /// Write end of the VDEC doorbell pipe (kicked by Doorbell Page 4 queues 6 & 7).
+    #[inline]
+    pub fn kick_write_fd(&self) -> RawFd {
+        self.kick_pipe.write_fd()
+    }
+
+    #[inline]
+    pub fn kick_doorbell(&self) {
+        self.kick_pipe.kick();
+    }
+
+    pub fn reset(&self) {
+        let tx = self.shm.ring_hdr_at(KOSM_STREAM_VDEC_TX_OFFSET as usize);
+        let rx = self.shm.ring_hdr_at(KOSM_STREAM_VDEC_RX_OFFSET as usize);
+        tx.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
+        rx.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
+        tx.epoch.fetch_add(1, Ordering::AcqRel);
+        rx.epoch.fetch_add(1, Ordering::AcqRel);
+        self.kick_pipe.kick();
+    }
+}
+
+impl Drop for VdecBridge {
+    fn drop(&mut self) {
+        let tx = self.shm.ring_hdr_at(KOSM_STREAM_VDEC_TX_OFFSET as usize);
+        let rx = self.shm.ring_hdr_at(KOSM_STREAM_VDEC_RX_OFFSET as usize);
+        tx.svc_state_store_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, 0, Ordering::Release);
+        rx.svc_state_store_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, 0, Ordering::Release);
+        tx.magic.store(0, Ordering::Release);
+        rx.magic.store(0, Ordering::Release);
+
+        self.stop_pipe.kick();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn init_vdec_rings(shm: &ShmRegion) {
+    let tx_q = KOSM_STREAM_CH_VDEC * 2;
+    let rx_q = KOSM_STREAM_CH_VDEC * 2 + 1;
+
+    init_one_vdec_ring(
+        shm.ring_hdr_at(KOSM_STREAM_VDEC_TX_OFFSET as usize),
+        RingGeometry {
+            magic: KOSM_BUS_RING_MAGIC,
+            version: KOSM_BUS_RING_VERSION,
+            service_id: KOSM_BUS_SVC_STREAM,
+            queue_id: tx_q,
+            capacity: KOSM_STREAM_VDEC_TX_DATA_SIZE,
+            entry_size: KOSM_STREAM_RING_ENTRY_SIZE,
+            desc_offset: 0,
+            data_offset: KOSM_STREAM_RING_DATA_OFFSET,
+            data_size: KOSM_STREAM_VDEC_TX_DATA_SIZE,
+            flags: KOSM_BUS_RING_F_IRQ_COALESCE | KOSM_BUS_RING_F_GUEST_TO_HOST,
+            msix_vector: u32::from(KOSM_BUS_MSIX_STREAM_VDEC),
+            doorbell_offset: doorbell_offset(KOSM_BUS_SVC_STREAM, tx_q)
+                .expect("vdec tx doorbell offset"),
+            region_size: u64::from(KOSM_STREAM_VDEC_TX_REGION_SIZE),
+        },
+    );
+
+    init_one_vdec_ring(
+        shm.ring_hdr_at(KOSM_STREAM_VDEC_RX_OFFSET as usize),
+        RingGeometry {
+            magic: KOSM_BUS_RING_MAGIC,
+            version: KOSM_BUS_RING_VERSION,
+            service_id: KOSM_BUS_SVC_STREAM,
+            queue_id: rx_q,
+            capacity: KOSM_STREAM_VDEC_RX_DATA_SIZE,
+            entry_size: KOSM_STREAM_RING_ENTRY_SIZE,
+            desc_offset: 0,
+            data_offset: KOSM_STREAM_RING_DATA_OFFSET,
+            data_size: KOSM_STREAM_VDEC_RX_DATA_SIZE,
+            flags: KOSM_BUS_RING_F_IRQ_COALESCE | KOSM_BUS_RING_F_HOST_TO_GUEST,
+            msix_vector: u32::from(KOSM_BUS_MSIX_STREAM_VDEC),
+            doorbell_offset: doorbell_offset(KOSM_BUS_SVC_STREAM, rx_q)
+                .expect("vdec rx doorbell offset"),
+            region_size: u64::from(KOSM_STREAM_VDEC_RX_REGION_SIZE),
+        },
+    );
+}
+
+fn init_one_vdec_ring(hdr: &KosmRingHdr, geom: RingGeometry) {
+    debug_assert_eq!(geom.validate_byte_stream_in_slice(KOSM_BUS_BAR4_VDEC_SIZE), Ok(()));
+    hdr.head.store(0, Ordering::Relaxed);
+    hdr.prod_sleeping.store(0, Ordering::Relaxed);
+    hdr.prod_epoch.store(0, Ordering::Relaxed);
+    hdr.prod_kicks.store(0, Ordering::Relaxed);
+    hdr.prod_full.store(0, Ordering::Relaxed);
+
+    hdr.tail.store(0, Ordering::Relaxed);
+    hdr.cons_sleeping.store(1, Ordering::Relaxed);
+    hdr.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Relaxed);
+    hdr.epoch.store(1, Ordering::Relaxed);
+    hdr.cons_flags.store(0, Ordering::Relaxed);
+    hdr.cons_irqs.store(0, Ordering::Relaxed);
+    hdr.cons_batches.store(0, Ordering::Relaxed);
+
+    hdr.svc_state_store_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, 0, Ordering::Relaxed);
+    hdr.svc_state_store_u32(KOSM_STREAM_STATE_GUEST_CONN_OFF, 0, Ordering::Relaxed);
+    hdr.svc_state_store_u32(KOSM_STREAM_STATE_DIRECT_SHM_OFF, 1, Ordering::Relaxed);
+
+    hdr.publish_geometry(&geom);
+}
+
+fn set_vdec_host_conn(shm: &ShmRegion, connected: bool, callbacks: &HostCallbacks) {
+    let val = u32::from(connected);
+    let tx = shm.ring_hdr_at(KOSM_STREAM_VDEC_TX_OFFSET as usize);
+    let rx = shm.ring_hdr_at(KOSM_STREAM_VDEC_RX_OFFSET as usize);
+    tx.svc_state_store_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, val, Ordering::Release);
+    rx.svc_state_store_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, val, Ordering::Release);
+    tx.epoch.fetch_add(1, Ordering::AcqRel);
+    rx.epoch.fetch_add(1, Ordering::AcqRel);
+    callbacks.raise_msix(u32::from(KOSM_BUS_MSIX_STREAM_VDEC));
+}
+
+/// Sends the 16-byte `KosmVdecShmHello` payload with `SCM_RIGHTS` carrying ONLY
+/// `[vdec_shm_fd, vdec_kick_rx_fd, vdec_irq_tx_fd]`.
+fn send_vdec_hello(sock_fd: RawFd, fds: [RawFd; KOSM_VDEC_SHM_NUM_FDS]) -> io::Result<()> {
+    let hello = KosmVdecShmHello {
+        magic: KOSM_VDEC_SHM_MAGIC,
+        version: KOSM_VDEC_SHM_VERSION,
+        slice_size: KOSM_BUS_BAR4_VDEC_SIZE,
+    };
+
+    let mut iov = libc::iovec {
+        iov_base: (&hello as *const KosmVdecShmHello).cast_mut().cast(),
+        iov_len: size_of::<KosmVdecShmHello>(),
+    };
+
+    let fd_bytes = (fds.len() * size_of::<libc::c_int>()) as libc::c_uint;
+    // SAFETY: `CMSG_SPACE` and `CMSG_LEN` are pure arithmetic helpers on macOS.
+    let cmsg_space = unsafe { libc::CMSG_SPACE(fd_bytes) } as usize;
+    // SAFETY: pure length computation for `fd_bytes`.
+    let cmsg_len = unsafe { libc::CMSG_LEN(fd_bytes) } as libc::socklen_t;
+
+    #[repr(C, align(8))]
+    struct CmsgBuf([u8; 64]);
+    assert!(cmsg_space <= size_of::<CmsgBuf>());
+    let mut ctrl = CmsgBuf([0u8; 64]);
+
+    // SAFETY: zero-initializing `msghdr` before populating valid pointers/lengths.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.0.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_space as libc::socklen_t;
+
+    // SAFETY: `msg_control` is 8-byte aligned and at least `CMSG_SPACE(fd_bytes)` bytes long.
+    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+    if cmsg.is_null() {
+        return Err(io::Error::other("CMSG_FIRSTHDR returned null"));
+    }
+    // SAFETY: `cmsg` points into `ctrl.0` with sufficient aligned storage for 3 `c_int` FDs.
+    unsafe {
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = cmsg_len;
+        let data = libc::CMSG_DATA(cmsg);
+        std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), data, fd_bytes as usize);
+    }
+
+    loop {
+        // SAFETY: `msg` references live `hello` and `ctrl` buffers on the stack.
+        let n = unsafe { libc::sendmsg(sock_fd, &msg, 0) };
+        if n == size_of::<KosmVdecShmHello>() as isize {
+            return Ok(());
+        }
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "short sendmsg while sending kosm_vdec_shm_hello",
+        ));
+    }
+}
+
+fn check_client_disconnected(fd: RawFd) -> bool {
+    let mut buf = [0u8; 64];
+    loop {
+        // SAFETY: `buf` is writable for `buf.len()` bytes; `fd` is non-blocking.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            // Drain any stray bytes on the control socket without disconnecting.
+            continue;
+        }
+        if n == 0 {
+            return true;
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => return false,
+            _ => return true,
+        }
+    }
+}
+
+fn vdec_ctl_loop(
+    kq: Kqueue,
+    listener: UnixStreamListener,
+    kick_pipe: Arc<PipePair>,
+    irq_pipe: PipePair,
+    stop_pipe: Arc<PipePair>,
+    shm: Arc<ShmRegion>,
+    callbacks: Arc<HostCallbacks>,
+) {
+    let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 8];
+    let mut active_client: Option<OwnedFd> = None;
+    let rx_hdr = shm.ring_hdr_at(KOSM_STREAM_VDEC_RX_OFFSET as usize);
+
+    while let Ok(n) = kq.wait(&mut events) {
+        let mut should_stop = false;
+        let mut irq_ready = false;
+
+        for ev in &events[..n] {
+            match ev.udata as usize {
+                TAG_STOP => {
+                    stop_pipe.drain();
+                    should_stop = true;
+                }
+                TAG_VDEC_IRQ if irq_pipe.drain() => {
+                    irq_ready = true;
+                }
+                TAG_LISTENER => {
+                    while let Ok(Some(client_fd)) = listener.accept_nonblocking() {
+                        // Drop any previous stale client before installing the new one.
+                        if let Some(old) = active_client.take() {
+                            kq.delete_read(old.as_raw_fd());
+                            drop(old);
+                            set_vdec_host_conn(&shm, false, &callbacks);
+                        }
+
+                        let fds = [shm.as_raw_fd(), kick_pipe.read_fd(), irq_pipe.write_fd()];
+                        if send_vdec_hello(client_fd.as_raw_fd(), fds).is_ok()
+                            && kq.add_read(client_fd.as_raw_fd(), TAG_CLIENT).is_ok()
+                        {
+                            active_client = Some(client_fd);
+                            set_vdec_host_conn(&shm, true, &callbacks);
+                        }
+                    }
+                }
+                TAG_CLIENT => {
+                    let is_current = active_client
+                        .as_ref()
+                        .is_some_and(|c| c.as_raw_fd() as libc::uintptr_t == ev.ident);
+                    if is_current {
+                        let fd = active_client.as_ref().expect("checked").as_raw_fd();
+                        if check_client_disconnected(fd) || (ev.flags & libc::EV_EOF) != 0 {
+                            kq.delete_read(fd);
+                            active_client = None;
+                            set_vdec_host_conn(&shm, false, &callbacks);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if should_stop {
+            break;
+        }
+        if irq_ready {
+            rx_hdr.cons_irqs.fetch_add(1, Ordering::Relaxed);
+            callbacks.raise_msix(u32::from(KOSM_BUS_MSIX_STREAM_VDEC));
+        }
+    }
+
+    if let Some(old) = active_client.take() {
+        kq.delete_read(old.as_raw_fd());
+        drop(old);
+    }
+}
