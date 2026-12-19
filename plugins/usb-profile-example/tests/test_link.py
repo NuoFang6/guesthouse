@@ -48,3 +48,7 @@ class Provider(unittest.TestCase):
                 finally:
                     if program.poll() is None:
                         program.terminate()
+
+
+if __name__ == "__main__":
+    unittest.main()
