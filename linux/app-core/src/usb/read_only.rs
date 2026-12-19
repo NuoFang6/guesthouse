@@ -10,25 +10,16 @@ pub struct ReadOnlyInfo {
     pub vendor: u16,
     pub product: u16,
     pub interface_classes: Vec<u8>,
-    /// Sent only with separate consent for this selection.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub alias: Option<String>,
 }
 
 /// One explicit selection for a single VM session. Drop it on VM shutdown.
 /// A disconnect or changed binding permanently invalidates this selection.
 #[derive(Debug, Default)]
-pub struct ReadOnlySelection(Option<(UsbDevice, Option<String>)>);
+pub struct ReadOnlySelection(Option<UsbDevice>);
 
 impl ReadOnlySelection {
     pub fn select(device: &UsbDevice) -> Self {
-        Self(Some((device.clone(), None)))
-    }
-
-    /// The caller must ask each time. Do not load this permission from the alias file.
-    pub fn select_with_alias(device: &UsbDevice, alias: &str) -> crate::Result<Self> {
-        let name = super::alias::checked_alias(alias)?;
-        Ok(Self(Some((device.clone(), (!name.is_empty()).then_some(name)))))
+        Self(Some(device.clone()))
     }
 
     pub fn stop(&mut self) {
@@ -42,7 +33,7 @@ impl ReadOnlySelection {
         devices: &[UsbDevice],
         attached: Option<&BTreeSet<String>>,
     ) -> Option<ReadOnlyInfo> {
-        let (selected, alias) = self.0.take()?;
+        let selected = self.0.take()?;
         let id = selected.qemu_id();
         if selected.instance.is_none()
             || selected.bus == 0
@@ -66,9 +57,8 @@ impl ReadOnlySelection {
             vendor: hex(&selected.vendor)?,
             product: hex(&selected.product)?,
             interface_classes: selected.interface_classes.clone(),
-            alias: alias.clone(),
         };
-        self.0 = Some((selected, alias));
+        self.0 = Some(selected);
         Some(info)
     }
 }

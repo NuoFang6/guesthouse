@@ -136,8 +136,6 @@ pub fn save_alias(
 mod tests {
     use super::*;
     use crate::testing::{Scratch, scratch_context};
-    use crate::usb::ReadOnlySelection;
-    use std::collections::BTreeSet;
 
     fn plug(s: &Scratch, port: &str, addr: &str, serial: &str) {
         for (key, value) in [
@@ -197,25 +195,6 @@ mod tests {
             assert!(save_alias(&c, &m, &device, "Local", true).is_err());
         }
         assert!(!c.paths.state.join("usb-aliases").exists());
-    }
-
-    #[test]
-    fn alias_sharing_is_opt_in_and_expires_on_disconnect() {
-        let s = Scratch::new();
-        let (c, m) = setup(&s);
-        plug(&s, "1-1", "7", "unit-Q88");
-        let devices = usb_devices(&c);
-        let d = &devices[0];
-        save_alias(&c, &m, d, "Control de mesa", true).unwrap();
-        let empty = BTreeSet::new();
-        let info = ReadOnlySelection::select(d).refresh(&devices, Some(&empty)).unwrap();
-        assert!(serde_json::to_value(info).unwrap().get("alias").is_none());
-        let mut shared = ReadOnlySelection::select_with_alias(d, "Control de mesa").unwrap();
-        let data = shared.refresh(&devices, Some(&empty)).unwrap();
-        assert_eq!(data.alias.as_deref(), Some("Control de mesa"));
-        assert!(shared.refresh(&[], Some(&empty)).is_none());
-        assert!(shared.refresh(&devices, Some(&empty)).is_none());
-        assert_eq!(d.name, "Sensor");
     }
 
     #[test]
