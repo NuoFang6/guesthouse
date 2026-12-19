@@ -112,6 +112,9 @@ inside() {
     if grep -Fq 'guesthouse-pve-native.sh' "$STAGE$SHARE/guesthouse-pve.sh"; then
         NEEDED="$NEEDED guesthouse-pve-native.sh"
     fi
+    if grep -Fq 'guesthouse-pve-check.sh' "$STAGE$SHARE/guesthouse-pve.sh"; then
+        NEEDED="$NEEDED guesthouse-pve-check.sh"
+    fi
     if grep -Fq 'guesthouse-pve-apt-hook.sh' "$STAGE$SHARE/guesthouse-pve.sh"; then
         NEEDED="$NEEDED guesthouse-pve-apt-hook.sh"
     fi
