@@ -647,6 +647,10 @@ fn usb_functions_stay_in_one_row_with_the_existing_attach_button() {
     for name in ["pcmC8D1c", "pcmC8D0p"] {
         std::fs::create_dir_all(path.join("sound/card8").join(name)).unwrap();
     }
+    let keys = context.usb_devices.join("1-3:1.1");
+    std::fs::create_dir_all(&keys).unwrap();
+    std::fs::write(keys.join("bInterfaceClass"), "03").unwrap();
+    std::fs::write(keys.join("bInterfaceProtocol"), "01").unwrap();
     app.context = std::sync::Arc::new(context);
     act(&mut app, UiAction::SelectTab(TabId::Hardware));
     app.update(Message::Tick);
@@ -654,7 +658,7 @@ fn usb_functions_stay_in_one_row_with_the_existing_attach_button() {
     let card = area(&app, 0).usb.unwrap();
     assert_eq!(card.rows.len(), 1);
     let audio = note(&card, "usb-usb-1-4").unwrap();
-    assert_eq!(audio.subtitle, "abcd:0001 · Audio input · Playback");
+    assert_eq!(audio.subtitle, "abcd:0001 · Audio input · Playback · This PC is using it: keyboard");
     assert_eq!(audio.buttons[0].label, "Read only");
     assert_eq!(audio.buttons[1].label, "Attach");
     assert!(!audio.buttons[1].enabled);

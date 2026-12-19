@@ -4,6 +4,18 @@ use super::{sorted_names, sysfs_text};
 use std::fs;
 use std::path::Path;
 
+/// Bits in each word of a kernel capability bitmap.
+const BITMAP_WORD_BITS: usize = 64;
+/// Key codes below `BTN_MISC` are a keyboard's keys.
+const BTN_MISC: usize = 0x100;
+/// `BTN_JOYSTICK`, the first joystick button. Every code from it to the end of its bitmap word is a
+/// joystick or gamepad button.
+const BTN_JOYSTICK: usize = 0x120;
+/// The bitmap word that holds the joystick and gamepad buttons.
+const PAD_WORD: usize = BTN_JOYSTICK / BITMAP_WORD_BITS;
+/// The bitmap words that hold a keyboard's keys.
+const KEYBOARD_WORDS: usize = BTN_MISC / BITMAP_WORD_BITS;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsbFunction {
     Camera,
@@ -52,8 +64,8 @@ fn gamepad(input: &Path) -> bool {
     else {
         return false;
     };
-    words.get(4).is_some_and(|word| word >> 32 != 0)
-        && words[..4].iter().all(|word| *word == 0)
+    words.get(PAD_WORD).is_some_and(|word| word >> (BTN_JOYSTICK % BITMAP_WORD_BITS) != 0)
+        && words.get(..KEYBOARD_WORDS).is_some_and(|keys| keys.iter().all(|word| *word == 0))
         && sysfs_text(&input.join("capabilities/abs"))
             .split_whitespace()
             .any(|w| u64::from_str_radix(w, 16).is_ok_and(|mask| mask != 0))
@@ -93,7 +105,7 @@ impl Ports {
             ("01", Some("snd-usb-audio")) => {
                 let sound = interface.join("sound");
                 for card in sorted_names(&sound).iter().filter(|n| numbered(n, "card")) {
-                    let prefix = format!("pcmC{}D", &card[4..]);
+                    let prefix = format!("pcmC{}D", card.trim_start_matches("card"));
                     for pcm in sorted_names(&sound.join(card)) {
                         self.capture |= pcm.strip_suffix('c').is_some_and(|n| numbered(n, &prefix));
                         self.playback |= pcm.strip_suffix('p').is_some_and(|n| numbered(n, &prefix));
@@ -133,6 +145,47 @@ impl Ports {
     }
 }
 
+// The descriptors' layout, from chapter 9 of the USB 2.0 specification and from the USB Audio 1.0
+// and USB Video 1.1 class specifications. Each descriptor starts with its length and its type.
+/// The bytes every descriptor starts with: its length and its type.
+const HEADER_LENGTH: usize = 2;
+/// Where a descriptor's type is.
+const KIND: usize = 1;
+// The device descriptor, which sysfs puts first, and where its count of configurations is.
+const DEVICE: u8 = 1;
+const DEVICE_LENGTH: u8 = 18;
+const CONFIGURATION_COUNT: usize = 17;
+// The configuration descriptor that follows, and where the length of it and all it holds is.
+const CONFIGURATION: u8 = 2;
+const CONFIGURATION_LENGTH: u8 = 9;
+const TOTAL_LENGTH: usize = 2;
+// An interface descriptor, and where its class and subclass are.
+const INTERFACE: u8 = 4;
+const INTERFACE_LENGTH: usize = 9;
+const INTERFACE_CLASS: usize = 5;
+const INTERFACE_SUBCLASS: usize = 6;
+// The audio and video classes. Both call their control interface subclass 1.
+const AUDIO: u8 = 1;
+const VIDEO: u8 = 14;
+const CONTROL: u8 = 1;
+// A class's own interface descriptor, where its subtype is, and the input terminal subtype, which
+// audio and video share.
+const CLASS_INTERFACE: u8 = 0x24;
+const SUBTYPE: usize = 2;
+const INPUT_TERMINAL: u8 = 2;
+/// Where an input terminal's type is.
+const TERMINAL_TYPE: usize = 4;
+// The shortest audio input terminal, video input terminal and camera terminal.
+const AUDIO_INPUT_LENGTH: usize = 12;
+const VIDEO_INPUT_LENGTH: usize = 8;
+const CAMERA_LENGTH: usize = 15;
+// Audio terminal types: the USB stream that plays back, and the first and last kinds of microphone.
+const USB_STREAMING: u16 = 0x0101;
+const MICROPHONE: u16 = 0x0201;
+const PROCESSING_MICROPHONE_ARRAY: u16 = 0x0206;
+/// The video terminal type of a camera.
+const CAMERA: u16 = 0x0201;
+
 #[derive(Default)]
 struct Inputs {
     camera: bool,
@@ -143,12 +196,13 @@ struct Inputs {
 // determines how to interpret wTerminalType. Fall back to neutral input labels
 // for unknown configurations, line inputs and mixed sources.
 fn terminals(data: &[u8]) -> Option<Inputs> {
-    if data.get(..2)? != [18, 1] || *data.get(17)? != 1 {
+    if data.get(..HEADER_LENGTH)? != [DEVICE_LENGTH, DEVICE] || *data.get(CONFIGURATION_COUNT)? != 1 {
         return None;
     }
-    let mut config = data.get(18..)?;
-    if config.get(..2)? != [9, 2]
-        || usize::from(u16::from_le_bytes([*config.get(2)?, *config.get(3)?])) != config.len()
+    let mut config = data.get(usize::from(DEVICE_LENGTH)..)?;
+    let total = [*config.get(TOTAL_LENGTH)?, *config.get(TOTAL_LENGTH + 1)?];
+    if config.get(..HEADER_LENGTH)? != [CONFIGURATION_LENGTH, CONFIGURATION]
+        || usize::from(u16::from_le_bytes(total)) != config.len()
     {
         return None;
     }
@@ -157,30 +211,32 @@ fn terminals(data: &[u8]) -> Option<Inputs> {
     let (mut other_audio, mut other_video) = (false, false);
     while !config.is_empty() {
         let len = usize::from(config[0]);
-        if len < 2 {
+        if len < HEADER_LENGTH {
             return None;
         }
         let (item, rest) = config.split_at_checked(len)?;
         config = rest;
-        match item[1] {
-            4 => {
-                if len < 9 {
+        match item[KIND] {
+            INTERFACE => {
+                if len < INTERFACE_LENGTH {
                     return None;
                 }
-                class = (item[6] == 1).then_some(item[5]);
+                class = (item[INTERFACE_SUBCLASS] == CONTROL).then_some(item[INTERFACE_CLASS]);
             }
-            0x24 if matches!(class, Some(1 | 14)) && *item.get(2)? == 2 => {
-                let kind = u16::from_le_bytes([*item.get(4)?, *item.get(5)?]);
+            CLASS_INTERFACE
+                if matches!(class, Some(AUDIO | VIDEO)) && *item.get(SUBTYPE)? == INPUT_TERMINAL =>
+            {
+                let kind = u16::from_le_bytes([*item.get(TERMINAL_TYPE)?, *item.get(TERMINAL_TYPE + 1)?]);
                 match class {
-                    Some(1) if len < 12 => return None,
-                    Some(1) => match kind {
-                        0x0101 => {} // USB streaming input for playback.
-                        0x0201..=0x0206 => inputs.microphone = true,
+                    Some(AUDIO) if len < AUDIO_INPUT_LENGTH => return None,
+                    Some(AUDIO) => match kind {
+                        USB_STREAMING => {}
+                        MICROPHONE..=PROCESSING_MICROPHONE_ARRAY => inputs.microphone = true,
                         _ => other_audio = true,
                     },
-                    Some(14) if len < 8 => return None,
-                    Some(14) if kind == 0x0201 && len >= 15 => inputs.camera = true,
-                    Some(14) => other_video = true,
+                    Some(VIDEO) if len < VIDEO_INPUT_LENGTH => return None,
+                    Some(VIDEO) if kind == CAMERA && len >= CAMERA_LENGTH => inputs.camera = true,
+                    Some(VIDEO) => other_video = true,
                     _ => {}
                 }
             }
@@ -200,21 +256,26 @@ mod tests {
     use UsbFunction::*;
     use std::os::unix::fs::symlink;
 
+    /// Where the first interface descriptor starts.
+    const FIRST_INTERFACE: usize = (DEVICE_LENGTH + CONFIGURATION_LENGTH) as usize;
+
     fn descriptors(kinds: &[(u8, u16)]) -> Vec<u8> {
-        let mut bytes = vec![0; 18];
-        bytes[0] = 18;
-        bytes[1] = 1;
-        bytes[17] = 1;
-        bytes.extend([9, 2, 0, 0, 1, 1, 0, 0x80, 50]);
+        let device = usize::from(DEVICE_LENGTH);
+        let mut bytes = vec![0; device];
+        bytes[..HEADER_LENGTH].copy_from_slice(&[DEVICE_LENGTH, DEVICE]);
+        bytes[CONFIGURATION_COUNT] = 1;
+        bytes.extend([CONFIGURATION_LENGTH, CONFIGURATION, 0, 0, 1, 1, 0, 0x80, 50]);
         for &(class, kind) in kinds {
-            bytes.extend([9, 4, 0, 0, 0, class, 1, 0, 0]);
+            bytes.extend([INTERFACE_LENGTH as u8, INTERFACE, 0, 0, 0, class, CONTROL, 0, 0]);
             let [lo, hi] = kind.to_le_bytes();
-            let len = if class == 1 { 12 } else { 18 };
-            bytes.extend([len, 0x24, 2, 1, lo, hi]);
-            bytes.resize(bytes.len() + usize::from(len) - 6, 0);
+            let len = if class == AUDIO { AUDIO_INPUT_LENGTH } else { CAMERA_LENGTH };
+            let terminal = [len as u8, CLASS_INTERFACE, INPUT_TERMINAL, 1, lo, hi];
+            bytes.extend(terminal);
+            bytes.resize(bytes.len() + len - terminal.len(), 0);
         }
-        let len = (bytes.len() - 18) as u16;
-        bytes[20..22].copy_from_slice(&len.to_le_bytes());
+        let [lo, hi] = ((bytes.len() - device) as u16).to_le_bytes();
+        bytes[device + TOTAL_LENGTH] = lo;
+        bytes[device + TOTAL_LENGTH + 1] = hi;
         bytes
     }
 
@@ -330,9 +391,9 @@ mod tests {
         for i in 0..data.len() {
             assert!(terminals(&data[..i]).is_none());
         }
-        data[27] = 0;
+        data[FIRST_INTERFACE] = 0;
         assert!(terminals(&data).is_none());
-        data[27] = 255;
+        data[FIRST_INTERFACE] = 255;
         assert!(terminals(&data).is_none());
     }
 }
