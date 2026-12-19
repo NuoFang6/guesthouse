@@ -18,12 +18,7 @@ pub struct Alias {
 }
 
 pub fn checked_alias(value: &str) -> Result<String> {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c,
-        '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-    };
-    if value.chars().any(hidden) {
+    if value.chars().any(guesthouse_basics::text::is_hidden) {
         return Err(Failure::new("Use a single line without hidden controls."));
     }
     let text = value.trim();
