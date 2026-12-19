@@ -1,7 +1,7 @@
 //! Separate guest topology from host placement. The running VM keeps its vCPU count.
 use crate::context::Context;
 use crate::host::{cpu_list, vcache_cpus};
-use crate::limits::most_cores;
+use crate::limits::{cores_range, most_cores};
 use crate::machine::Machine;
 use crate::pin_cores::parse_list;
 use crate::pin_layout::{cores_of, taken_cpus};
@@ -31,6 +31,8 @@ const BUSY_SAMPLES: u8 = 2;
 const BUSY_ABOVE: f64 = 0.9;
 /// Look again for threads other VMs took or freed every this many samples.
 const REFRESH_SAMPLES: u8 = 5;
+/// Automatic narrows only to a larger L3 group that holds at least 1/N of the full set.
+const CACHE_LEAST_DIVISOR: usize = 2;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -161,7 +163,7 @@ pub(crate) fn problem(context: &Context, machine: &Machine) -> Option<String> {
     if !machine.entire_cpu() {
         return None;
     }
-    let least = crate::limits::cores_range(context, machine).0;
+    let least = cores_range(context, machine).0;
     (topology(context, machine).0 < least).then(|| {
         format!(
             "At least {least} available threads are required. Free more threads or turn off full CPU use."
@@ -209,12 +211,44 @@ impl Demand {
     }
 }
 
+/// The larger L3 group's threads in the full set, and whether it is left out as too small: under
+/// the guest's least cores or half the full set, as when other VMs hold most of it. Empty where
+/// there is no distinct group.
+fn cache_group(cache: &[u32], eligible: &[u32], least: usize) -> (Vec<u32>, bool) {
+    let group: Vec<u32> = cache.iter().copied().filter(|cpu| eligible.contains(cpu)).collect();
+    if cache.is_empty() || group.len() == eligible.len() {
+        return (Vec::new(), false);
+    }
+    let enough = least.max(eligible.len().div_ceil(CACHE_LEAST_DIVISOR));
+    if group.len() < enough { (Vec::new(), true) } else { (group, false) }
+}
+
 #[derive(Default)]
 struct Controller {
     demand: Demand,
     eligible: Vec<u32>,
     cache: Vec<u32>,
+    cache_short: bool,
     refresh: u8,
+}
+
+impl Controller {
+    /// Read again the threads this VM may use, the full set, and the larger L3 group in it.
+    fn look(&mut self, context: &Context, machine: &Machine, original: &[u32]) -> Result<(), String> {
+        let mut eligible = available(context);
+        eligible.retain(|cpu| original.contains(cpu));
+        if eligible.is_empty() {
+            return Err("No eligible host CPUs".into());
+        }
+        if eligible != self.eligible {
+            self.demand = Demand::default();
+            let least = cores_range(context, machine).0 as usize;
+            (self.cache, self.cache_short) = cache_group(&vcache_cpus(&context.cpus), &eligible, least);
+            self.eligible = eligible;
+        }
+        self.refresh = REFRESH_SAMPLES;
+        Ok(())
+    }
 }
 
 impl Policy for Controller {
@@ -242,21 +276,7 @@ impl Policy for Controller {
             return Err("Existing per-thread assignments take precedence".into());
         }
         if self.refresh == 0 || elapsed > LONGEST_SAMPLE {
-            let mut eligible = available(context);
-            eligible.retain(|cpu| first.contains(cpu));
-            if eligible.is_empty() {
-                return Err("No eligible host CPUs".into());
-            }
-            if eligible != self.eligible {
-                self.demand = Demand::default();
-                self.eligible = eligible;
-                let cache = vcache_cpus(&context.cpus);
-                self.cache = cache.into_iter().filter(|cpu| self.eligible.contains(cpu)).collect();
-                if self.cache.len() == self.eligible.len() {
-                    self.cache.clear()
-                }
-            }
-            self.refresh = REFRESH_SAMPLES;
+            self.look(context, machine, first)?;
         }
         self.refresh -= 1;
         let runtime = if choice.automatic && !self.cache.is_empty() {
@@ -271,6 +291,8 @@ impl Policy for Controller {
         let mask = if narrow { &self.cache } else { &self.eligible };
         let why = if narrow {
             "Larger L3 active"
+        } else if choice.automatic && self.cache_short {
+            "Too few free larger-L3 threads"
         } else if choice.automatic && self.cache.is_empty() {
             "No distinct larger L3"
         } else if choice.automatic && runtime.is_none() {
@@ -343,8 +365,9 @@ mod tests {
         assert_eq!(topology(&ctx, &machine), (machine.cores, false));
     }
 
-    /// `cores` cores of two threads, CPU `n` and `n + cores` being one core, all of them allowed.
-    fn paired(scratch: &crate::testing::Scratch, cores: u32) -> Context {
+    /// `cores` cores of two threads, CPU `n` and `n + cores` being one core, all of them allowed, and
+    /// the first `larger` of them with the larger L3.
+    fn paired(scratch: &crate::testing::Scratch, cores: u32, larger: u32) -> Context {
         let mut ctx = crate::testing::scratch_context(scratch);
         ctx.cpus = scratch.path("cpus");
         for cpu in 0..cores * PAIR as u32 {
@@ -353,6 +376,8 @@ mod tests {
                 .write(&format!("cpus/cpu{cpu}/topology/core_cpus_list"), format!("{core},{}", core + cores));
             scratch.write(&format!("cpus/cpu{cpu}/topology/core_id"), core.to_string());
             scratch.write(&format!("cpus/cpu{cpu}/topology/physical_package_id"), "0");
+            let l3 = if core < larger { "98304K" } else { "32768K" };
+            scratch.write(&format!("cpus/cpu{cpu}/cache/index3/size"), l3);
         }
         let last = cores * PAIR as u32 - 1;
         scratch.write("proc/self/status", format!("Cpus_allowed_list: 0-{last}"));
@@ -365,13 +390,13 @@ mod tests {
         windows.cpu_placement.entire_cpu = true;
         let mac = Machine { kind: crate::machine::Kind::Plain, opencore: "/oc".into(), ..windows.clone() };
         let scratch = crate::testing::Scratch::new();
-        let big = paired(&scratch, 64);
+        let big = paired(&scratch, 64, 0);
         assert_eq!((topology(&big, &windows), facts(&big, &windows).cap), ((128, true), None));
         assert_eq!(topology(&big, &mac), (64, true));
         assert_eq!(guest_cores(&big, &mac), 32);
         assert_eq!(facts(&big, &mac).cap.as_deref(), Some("Capped at 64 vCPUs, the most macOS runs"));
         let scratch = crate::testing::Scratch::new();
-        let huge = paired(&scratch, 256);
+        let huge = paired(&scratch, 256, 0);
         assert_eq!(topology(&huge, &windows), (254, true), "255 would split a pair");
         assert_eq!(guest_cores(&huge, &windows), 127);
         assert_eq!(
@@ -379,5 +404,46 @@ mod tests {
             Some("Capped at 254 vCPUs, the most a VM can have")
         );
         assert_eq!(topology(&huge, &mac), (64, true));
+    }
+
+    /// Another VM, in the second slot, each of whose threads has one of `cpus` to itself.
+    fn other_vm(ctx: &Context, cpus: &[u32]) {
+        const PID: u32 = 70;
+        let slot = crate::slots::number(1);
+        let qmp = format!(
+            "unix:{}/{},server=on",
+            ctx.paths.run_folder(slot).display(),
+            crate::monitor::MAIN_SOCKET
+        );
+        let qemu = ctx.paths.qemu.display().to_string();
+        crate::processes::stand_in::fake_process(ctx, PID, &[&qemu, "-qmp", &qmp], &[], "");
+        for (n, cpu) in (1..).zip(cpus) {
+            let task = ctx.processes.join(format!("{PID}/task/{}", PID + n));
+            fs::create_dir_all(&task).unwrap();
+            fs::write(task.join("status"), format!("Cpus_allowed_list:\t{cpu}\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_larger_l3_is_left_out_while_other_vms_hold_most_of_it() {
+        let scratch = crate::testing::Scratch::new();
+        let ctx = paired(&scratch, 16, 8);
+        let mut machine = Machine::new("win", "Win", "disk", "vars");
+        machine.cpu_placement = Placement { entire_cpu: true, automatic: true };
+        let all: Vec<u32> = (0..32).collect();
+        let mut free = Controller::default();
+        free.look(&ctx, &machine, &all).unwrap();
+        assert_eq!((free.cache.len(), free.cache_short), (16, false));
+        // Fourteen of its sixteen threads are pinned VM threads.
+        other_vm(&ctx, &[0, 1, 2, 3, 4, 5, 6, 16, 17, 18, 19, 20, 21, 22]);
+        let mut squeezed = Controller::default();
+        squeezed.look(&ctx, &machine, &all).unwrap();
+        assert_eq!(squeezed.eligible.len(), 18);
+        assert!(squeezed.cache.is_empty() && squeezed.cache_short);
+        let cache: Vec<u32> = (0..8).chain(16..24).collect();
+        assert_eq!(cache_group(&cache, &all, 2), (cache.clone(), false));
+        assert_eq!(cache_group(&cache, &all, 17), (Vec::new(), true), "the guest's least cores");
+        assert_eq!(cache_group(&cache, &cache, 2), (Vec::new(), false), "no distinct group");
+        assert_eq!(cache_group(&[], &all, 2), (Vec::new(), false));
     }
 }
