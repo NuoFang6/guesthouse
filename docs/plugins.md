@@ -316,7 +316,8 @@ Windows selects a compatible driver from the actual device descriptors.
 
 Both fields require `windows_driver = true`. See the
 [plugin example](../plugins/usb-profile-example/README.md#windows-driver-suggestion)
-for a guidance-only profile and how to reference a packaged installer.
+for a guidance-only profile and how to reference a packaged installer, and
+[Use a Windows driver for a USB device](usb-windows-driver.md) for what the user sees.
 
 A single gamepad slot with an exact match can suggest a static `layout`. The four
 `face` entries are Linux button codes for south, east, west and north. The six `axes`

@@ -53,14 +53,11 @@ pub struct DevicesState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Asked {
     /// Delete the machine with its disk (`owned`), or forget its entry.
-    Remove {
-        owned: bool,
-    },
+    Remove { owned: bool },
     /// A device this user can't open: the commands that give it, run as root.
-    RootStep {
-        body: String,
-        commands: String,
-    },
+    RootStep { body: String, commands: String },
+    /// Attach a device to Windows for the driver a plugin's profile suggests: the suggestion, which
+    /// the yes is for while it still holds.
     WindowsDriver(Box<usb::driver::Suggestion>),
     /// Attach a device this PC is using.
     AttachInUse(guesthouse_app_core::usb::UsbDevice),
@@ -81,10 +78,7 @@ pub enum Asked {
         sha256: String,
     },
     /// Take one of the user's plugins off every machine and delete it.
-    RemovePlugin {
-        id: String,
-        name: String,
-    },
+    RemovePlugin { id: String, name: String },
 }
 
 /// Its jobs' answers, as `Message::Devices`.
