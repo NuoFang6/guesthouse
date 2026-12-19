@@ -137,8 +137,10 @@ impl VmmKind {
 /// Inputs that govern Dual-Backend VMM routing for a machine launch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VmmRoutingContext {
-    /// Whether the native `guesthouse-vmm` backend is installed/available on this host.
+    /// True when the native `guesthouse-vmm` backend is installed/available on this host.
     pub native_available: bool,
+    /// True when the host CPU architecture cannot run Apple Silicon HVF (`!aarch64`).
+    pub is_unsupported_arch: bool,
     /// True for Linux guests (`kind == "linux"`).
     pub is_linux: bool,
     /// True for Windows guests (`kind == "windows"`).
@@ -159,6 +161,16 @@ pub struct VmmRoutingContext {
     pub has_legacy_pvg: bool,
     /// True when vTPM 2.0 (`swtpm`) is enabled (auto-routes to QEMU; supported natively via `--tpm-socket`).
     pub has_tpm: bool,
+    /// True when any extra disk is configured `read_only = true` (`guesthouse-vmm` opens extra disks read-write).
+    pub has_readonly_extra_disk: bool,
+    /// True when any extra disk requests the NVMe controller (`guesthouse-vmm` attaches extra disks as virtio-blk).
+    pub has_nvme_extra_disk: bool,
+    /// True when Remote View (`rmhost`) is enabled (requires QEMU's `remote.sock` QMP input).
+    pub has_remote_view: bool,
+    /// True when MCP screen control (`allow_mcp`) is enabled (uses QMP `input-send-event`).
+    pub has_mcp_control: bool,
+    /// True when Kosm-Bus is explicitly disabled (`GUESTHOUSE_KOSM_BUS=0`), leaving `guesthouse-vmm` without input/streams.
+    pub kosm_bus_disabled: bool,
 }
 
 /// Alias describing native `guesthouse-vmm` auto-routing eligibility inputs.
@@ -168,7 +180,9 @@ impl VmmRoutingContext {
     /// Explains why `"vmm": "auto"` routes this launch to QEMU, or returns `None` when
     /// eligible for native `guesthouse-vmm`.
     pub fn auto_fallback_reason(&self) -> Option<&'static str> {
-        if !self.native_available {
+        if self.is_unsupported_arch {
+            Some("guesthouse-vmm requires an Apple Silicon (arm64) host")
+        } else if !self.native_available {
             Some("guesthouse-vmm is not available on this host")
         } else if self.is_windows {
             Some(
@@ -196,6 +210,16 @@ impl VmmRoutingContext {
             Some(
                 "vTPM 2.0 defaults to qemu in auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
             )
+        } else if self.has_readonly_extra_disk {
+            Some("read-only extra disks require qemu")
+        } else if self.has_nvme_extra_disk {
+            Some("NVMe extra disks default to qemu in auto mode")
+        } else if self.has_remote_view {
+            Some("remote view (rmhost) requires qemu")
+        } else if self.has_mcp_control {
+            Some("MCP screen control requires qemu")
+        } else if self.kosm_bus_disabled {
+            Some("Kosm-Bus is disabled (GUESTHOUSE_KOSM_BUS=0); guesthouse-vmm requires Kosm-Bus for input and streams")
         } else {
             None
         }
@@ -210,7 +234,9 @@ impl VmmRoutingContext {
     /// native execution is supported (including Windows 11 ARM64 with NVMe, ACPI, SMBIOS,
     /// Kosm-Bus, PVG-Host, and `swtpm` vTPM 2.0).
     pub fn native_blocker(&self) -> Option<&'static str> {
-        if !self.native_available {
+        if self.is_unsupported_arch {
+            Some("guesthouse-vmm requires an Apple Silicon (arm64) host.")
+        } else if !self.native_available {
             Some("guesthouse-vmm was requested, but the native VMM backend is not available")
         } else if self.has_usb_host {
             Some("Host USB passthrough requires QEMU; guesthouse-vmm does not support usb-host.")
@@ -226,6 +252,8 @@ impl VmmRoutingContext {
             )
         } else if self.has_legacy_pvg {
             Some("Legacy PVG graphics requires QEMU; guesthouse-vmm supports Kosmodrom graphics only.")
+        } else if self.has_readonly_extra_disk {
+            Some("Read-only extra disks require QEMU; guesthouse-vmm opens extra disks read-write.")
         } else {
             None
         }
@@ -237,8 +265,12 @@ impl VmmRoutingContext {
             &launch.shared_folder,
             Some(crate::launch::SharedFolder { way: crate::launch::ShareWay::Virtio9p { .. }, .. })
         );
+        let has_readonly_extra_disk = launch.extra_disks.iter().any(|d| d.read_only);
+        let has_nvme_extra_disk =
+            launch.extra_disks.iter().any(|d| d.controller == crate::extra_disks::DiskController::Nvme);
         Self {
             native_available,
+            is_unsupported_arch: !cfg!(target_arch = "aarch64"),
             is_linux: launch.kind == crate::launch::LINUX,
             is_windows: launch.kind == crate::launch::WINDOWS,
             has_usb_host,
@@ -252,6 +284,11 @@ impl VmmRoutingContext {
             has_legacy_9p_share,
             has_legacy_pvg: false,
             has_tpm: launch.tpm_socket.is_some() || launch.tpm_state.is_some(),
+            has_readonly_extra_disk,
+            has_nvme_extra_disk,
+            has_remote_view: false,
+            has_mcp_control: false,
+            kosm_bus_disabled: false,
         }
     }
 
@@ -270,6 +307,8 @@ impl VmmRoutingContext {
         {
             ctx.has_legacy_9p_share = true;
         }
+        ctx.has_remote_view = machine.remote_view;
+        ctx.has_mcp_control = machine.allow_mcp;
         ctx
     }
 }
@@ -288,17 +327,17 @@ pub fn find_native_vmm_binary_in(
     current_exe: Option<&Path>,
     allow_app_bundle: bool,
 ) -> Option<PathBuf> {
-    if let Some(path) = env_bin.filter(|p| !p.as_os_str().is_empty() && p.is_file()) {
+    if let Some(path) = env_bin.filter(|p| !p.as_os_str().is_empty() && is_executable_file(p)) {
         return Some(path.to_path_buf());
     }
     if let Some(q) = qemu {
         let direct = q.with_file_name(NATIVE_VMM_BINARY);
-        if direct.is_file() {
+        if is_executable_file(&direct) {
             return Some(direct);
         }
         if let Ok(canon) = q.canonicalize() {
             let sibling = canon.with_file_name(NATIVE_VMM_BINARY);
-            if sibling.is_file() {
+            if is_executable_file(&sibling) {
                 return Some(sibling);
             }
         }
@@ -306,20 +345,20 @@ pub fn find_native_vmm_binary_in(
     if let Some(exe) = current_exe {
         if let Some(helpers) = crate::tools::helpers_beside(exe) {
             let candidate = helpers.join(NATIVE_VMM_BINARY);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
         if exe.parent().and_then(Path::file_name) == Some(OsStr::new("Helpers")) {
             let candidate = exe.with_file_name(NATIVE_VMM_BINARY);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
     }
     if allow_app_bundle {
         let bundled = PathBuf::from(BUNDLED_NATIVE_VMM);
-        if bundled.is_file() {
+        if is_executable_file(&bundled) {
             return Some(bundled);
         }
     }
@@ -351,12 +390,12 @@ pub fn find_native_vmm_binary_for(qemu: Option<&Path>, signed: bool) -> Option<P
     let is_custom_qemu_standin =
         qemu.is_some_and(|q| q.file_name() != Some(OsStr::new(crate::tools::Tool::Qemu.file_name())));
     if is_custom_qemu_standin {
-        return env_bin.filter(|p| p.is_file());
+        return env_bin.filter(|p| is_executable_file(p));
     }
     find_native_vmm_binary_in(env_bin.as_deref(), qemu, exe.as_deref(), !crate::environment::isolated())
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     path.metadata().is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
 }
 
@@ -665,6 +704,7 @@ mod tests {
 
         // Any disqualifier sends Auto to QEMU.
         for disqualified in [
+            VmmRoutingContext { is_unsupported_arch: true, ..linux_native },
             VmmRoutingContext { native_available: false, ..linux_native },
             VmmRoutingContext { is_linux: false, ..linux_native },
             VmmRoutingContext { has_usb_host: true, ..linux_native },
@@ -675,12 +715,27 @@ mod tests {
             VmmRoutingContext { has_legacy_9p_share: true, ..linux_native },
             VmmRoutingContext { has_legacy_pvg: true, ..linux_native },
             VmmRoutingContext { has_tpm: true, ..linux_native },
+            VmmRoutingContext { has_readonly_extra_disk: true, ..linux_native },
+            VmmRoutingContext { has_nvme_extra_disk: true, ..linux_native },
+            VmmRoutingContext { has_remote_view: true, ..linux_native },
+            VmmRoutingContext { has_mcp_control: true, ..linux_native },
+            VmmRoutingContext { kosm_bus_disabled: true, ..linux_native },
         ] {
             assert!(!disqualified.is_auto_eligible());
             assert_eq!(
                 resolve_vmm_decision_with_env(VmmPreference::Auto, None, &disqualified),
                 Ok(VmmKind::Qemu)
             );
+        }
+
+        // Unsupported host arch and read-only extra disks block explicit native too.
+        for (blocked, needle) in [
+            (VmmRoutingContext { is_unsupported_arch: true, ..linux_native }, "arm64"),
+            (VmmRoutingContext { has_readonly_extra_disk: true, ..linux_native }, "Read-only"),
+        ] {
+            let err = resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &blocked)
+                .expect_err("must reject unsafe or unsupported native launch");
+            assert!(err.contains(needle), "expected '{needle}' in '{err}'");
         }
 
         // Explicit Qemu always selects Qemu.
@@ -877,12 +932,65 @@ mod tests {
             Ok(VmmKind::Qemu)
         );
 
-        // Installer ISO, CD-ROM disc, USB host, manual Linux, TPM, binary missing -> QEMU.
+        // Installer ISO, CD-ROM disc, USB host, manual Linux, TPM, read-only/NVMe extra disks,
+        // binary missing -> QEMU in Auto.
+        use crate::extra_disks::DiskController;
+        use crate::launch::ExtraDiskLaunch;
+        let ro_extra = Launch {
+            extra_disks: vec![ExtraDiskLaunch {
+                path: "/vm/ro.img".into(),
+                read_only: true,
+                controller: DiskController::VirtioBlk,
+            }],
+            ..base_linux.clone()
+        };
+        let nvme_extra = Launch {
+            extra_disks: vec![ExtraDiskLaunch {
+                path: "/vm/data.img".into(),
+                read_only: false,
+                controller: DiskController::Nvme,
+            }],
+            ..base_linux.clone()
+        };
+        let virtio_rw_extra = Launch {
+            extra_disks: vec![ExtraDiskLaunch {
+                path: "/vm/rw.img".into(),
+                read_only: false,
+                controller: DiskController::VirtioBlk,
+            }],
+            ..base_linux.clone()
+        };
+        // Writable virtio-blk extra disk remains eligible for Auto native.
+        assert_eq!(
+            resolve_vmm_decision_with_env(
+                VmmPreference::Auto,
+                None,
+                &VmmRoutingContext::from_launch(&virtio_rw_extra, true, false)
+            ),
+            Ok(VmmKind::GuesthouseVmm)
+        );
+        // Writable NVMe extra disk falls back in Auto, but remains allowed for explicit native.
+        let nvme_extra_ctx = VmmRoutingContext::from_launch(&nvme_extra, true, false);
+        assert_eq!(
+            resolve_vmm_decision_with_env(VmmPreference::Auto, None, &nvme_extra_ctx),
+            Ok(VmmKind::Qemu)
+        );
+        assert_eq!(
+            resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &nvme_extra_ctx),
+            Ok(VmmKind::GuesthouseVmm)
+        );
+        // Read-only extra disk falls back in Auto AND is blocked for explicit native.
+        let ro_extra_ctx = VmmRoutingContext::from_launch(&ro_extra, true, false);
+        assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &ro_extra_ctx), Ok(VmmKind::Qemu));
+        assert!(resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &ro_extra_ctx).is_err());
+
         for (launch_case, has_usb, native_avail) in [
             (Launch { installer: Some("/iso/fed.iso".into()), ..base_linux.clone() }, false, true),
             (Launch { disc: Some("/iso/data.iso".into()), ..base_linux.clone() }, false, true),
             (Launch { manual_linux: true, ..base_linux.clone() }, false, true),
             (Launch { tpm_socket: Some("/run/fed/swtpm.sock".into()), ..base_linux.clone() }, false, true),
+            (ro_extra, false, true),
+            (nvme_extra, false, true),
             (base_linux.clone(), true, true),
             (base_linux, false, false),
         ] {
@@ -893,6 +1001,8 @@ mod tests {
 
     #[test]
     fn find_native_vmm_binary_prefers_env_then_qemu_sibling_then_bundle() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let env_dir = dir.path().join("env");
         let qemu_dir = dir.path().join("qemu");
@@ -901,33 +1011,44 @@ mod tests {
         for d in [&env_dir, &qemu_dir, &bundle_macos, &bundle_helpers] {
             fs::create_dir_all(d).unwrap();
         }
+        let make_exec = |p: &Path| {
+            fs::write(p, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
         let env_bin = env_dir.join("custom-vmm");
         let qemu_bin = qemu_dir.join("qemu-system-aarch64");
         let sibling_vmm = qemu_dir.join("guesthouse-vmm");
         let agent_exe = bundle_macos.join("guesthouse-agent");
         let bundled_vmm = bundle_helpers.join("guesthouse-vmm");
-        fs::write(&qemu_bin, b"").unwrap();
-        fs::write(&agent_exe, b"").unwrap();
+        make_exec(&qemu_bin);
+        make_exec(&agent_exe);
 
         // Missing everywhere -> None (Auto cleanly falls back to QEMU).
         assert_eq!(find_native_vmm_binary_in(None, Some(&qemu_bin), Some(&agent_exe), false), None);
 
-        // App bundle helper discovered via Contents/MacOS/guesthouse-agent.
-        fs::write(&bundled_vmm, b"").unwrap();
+        // Non-executable placeholder is ignored so Auto falls back to QEMU instead of EACCES.
+        fs::write(&bundled_vmm, b"not-executable").unwrap();
+        fs::set_permissions(&bundled_vmm, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(find_native_vmm_binary_in(None, Some(&qemu_bin), Some(&agent_exe), false), None);
+        assert!(!NativeBackend::is_available(Some(&bundled_vmm)));
+
+        // App bundle helper discovered via Contents/MacOS/guesthouse-agent once executable.
+        make_exec(&bundled_vmm);
+        assert!(NativeBackend::is_available(Some(&bundled_vmm)));
         assert_eq!(
             find_native_vmm_binary_in(None, Some(&qemu_bin), Some(&agent_exe), false),
             Some(bundled_vmm.clone())
         );
 
         // Sibling next to qemu-system-aarch64 takes precedence over bundle.
-        fs::write(&sibling_vmm, b"").unwrap();
+        make_exec(&sibling_vmm);
         assert_eq!(
             find_native_vmm_binary_in(None, Some(&qemu_bin), Some(&agent_exe), false),
             Some(sibling_vmm.clone())
         );
 
         // Explicit GUESTHOUSE_VMM_BIN overrides everything.
-        fs::write(&env_bin, b"").unwrap();
+        make_exec(&env_bin);
         assert_eq!(
             find_native_vmm_binary_in(Some(&env_bin), Some(&qemu_bin), Some(&agent_exe), false),
             Some(env_bin)

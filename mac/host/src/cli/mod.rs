@@ -45,7 +45,7 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   set MACHINE KEY VALUE      cores, ram, network, bridge, mac, sound, start-with-pc,
                              auto-snapshot, throwaway, share, share-read-only,
                              share-virtiofs, share-project-files, share-cache-ms,
-                             system-disk-virtio, tpm, secure-boot,
+                             system-disk-virtio, vmm, tpm, secure-boot,
                              remote-desktop, ssh, allow-mcp, disk-flush, pause-on-sleep
   set MACHINE pause-on-sleep on|off
                              pause on Mac sleep and resume on wake (default off)
@@ -788,6 +788,13 @@ mod tests {
         assert!(
             run_str(&machines, &["show", "linux"]).unwrap().contains("System disk:     virtio-blk-iothread")
         );
+        assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("VMM:             auto"));
+        run_str(&machines, &["set", "linux", "vmm", "qemu"]).unwrap();
+        assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("VMM:             qemu"));
+        run_str(&machines, &["set", "linux", "vmm", "guesthouse-vmm"]).unwrap();
+        assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("VMM:             guesthouse-vmm"));
+        assert!(run_str(&machines, &["set", "linux", "vmm", "invalid"]).is_err());
+        run_str(&machines, &["set", "linux", "vmm", "auto"]).unwrap();
         let after = run_str(&machines, &["command", "linux"]).unwrap();
         assert!(after.contains("iothread,id=sys-io,poll-max-ns=0"));
         assert!(after.contains(

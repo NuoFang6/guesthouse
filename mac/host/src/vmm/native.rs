@@ -398,18 +398,22 @@ pub(crate) fn command_args_with_env(
         push("--ram-swap-mb", launch.host_swap_mb.to_string());
     }
 
-    let mac = launch
-        .network
-        .mac
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(crate::network::DEFAULT_MAC);
-    push("--mac", mac.to_owned());
-    for fwd in &launch.network.forwards {
-        push("--hostfwd", format!("{}:{}:{}", fwd.protocol.name(), fwd.host, fwd.guest));
+    if launch.network.mode == crate::network::NetworkMode::None {
+        push("--no-net", "1".to_owned());
+    } else {
+        let mac = launch
+            .network
+            .mac
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::network::DEFAULT_MAC);
+        push("--mac", mac.to_owned());
+        for fwd in &launch.network.forwards {
+            push("--hostfwd", format!("{}:{}:{}", fwd.protocol.name(), fwd.host, fwd.guest));
+        }
+        let mtu = if kosm_net_active { launch::KOSM_BUS_DEFAULT_NET_MTU } else { 1500 };
+        push("--mtu", mtu.to_string());
     }
-    let mtu = if kosm_net_active { launch::KOSM_BUS_DEFAULT_NET_MTU } else { 1500 };
-    push("--mtu", mtu.to_string());
 
     if linux {
         push("--fw-cfg", format!("{}={}", launch::SCALE_FILE, launch.scale));
@@ -540,9 +544,9 @@ pub(crate) fn command_args_with_env(
 pub struct NativeBackend;
 
 impl NativeBackend {
-    /// Returns whether a native `guesthouse-vmm` executable is present at `binary`.
+    /// Returns whether an executable native `guesthouse-vmm` binary is present at `binary`.
     pub fn is_available(binary: Option<&Path>) -> bool {
-        binary.is_some_and(Path::is_file)
+        binary.is_some_and(super::is_executable_file)
     }
 }
 
@@ -1132,6 +1136,23 @@ mod tests {
         assert_eq!(flag_values(&builtin_args, "--tpm-builtin"), ["1"]);
         assert!(flag_values(&builtin_args, "--tpm-socket").is_empty());
 
+        // Offline mode (`NetworkMode::None`) emits `--no-net 1` and omits NIC/forwarding flags.
+        let mut offline_win = win.clone();
+        offline_win.network.mode = NetworkMode::None;
+        let offline_args = command_args_with_env(
+            &offline_win,
+            run_dir,
+            None,
+            KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false },
+            NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() },
+        );
+        assert_eq!(offline_args.len() % 2, 0, "all flags take one value: {offline_args:?}");
+        assert_eq!(flag_values(&offline_args, "--no-net"), ["1"]);
+        assert_eq!(flag_values(&offline_args, "--kosm-bus"), ["input+stream"]);
+        assert!(flag_values(&offline_args, "--mac").is_empty());
+        assert!(flag_values(&offline_args, "--hostfwd").is_empty());
+        assert!(flag_values(&offline_args, "--mtu").is_empty());
+
         // NativeLaunch::command_args matches command_args().
         assert_eq!(
             NativeLaunch::new(&win, run_dir, None, svc).command_args(),
@@ -1194,5 +1215,41 @@ mod tests {
         assert!(!kosm_bus_for_with_override(launch::WINDOWS, Some("0")));
         assert!(!kosm_bus_for_with_override(launch::LINUX, Some("false")));
         assert!(!kosm_bus_for_with_override("freebsd", None));
+    }
+
+    #[test]
+    fn command_args_emits_no_net_for_offline_network_mode_and_omits_all_net_flags() {
+        use crate::network::{NetworkMode, NetworkSettings, PortForward, Protocol};
+
+        let all = KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false };
+        for kind in [launch::LINUX, launch::WINDOWS] {
+            let mut offline = linux_desktop_launch();
+            offline.kind = kind.into();
+            offline.shared_folder = None;
+            offline.network = NetworkSettings {
+                mode: NetworkMode::None,
+                mac: Some("52:54:00:aa:bb:cc".into()),
+                forwards: vec![PortForward { protocol: Protocol::Tcp, host: 2222, guest: 22 }],
+                bridge_interface: None,
+            };
+
+            let args = command_args_with_env(
+                &offline,
+                Path::new("/s/Run/offline"),
+                None,
+                all,
+                NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() },
+            );
+
+            assert_eq!(args.len() % 2, 0, "{kind}: all flags take one value: {args:?}");
+            assert_eq!(flag_values(&args, "--no-net"), ["1"], "{kind}: missing --no-net 1 in {args:?}");
+            for forbidden in ["--mac", "--hostfwd", "--mtu", "--net-queues", "--net-host-loopback", "--net-guestfwd"] {
+                assert!(
+                    !args.iter().any(|a| a == forbidden),
+                    "{kind}: unexpected {forbidden} in offline args {args:?}"
+                );
+            }
+            assert_eq!(flag_values(&args, "--kosm-bus"), ["input+stream"]);
+        }
     }
 }

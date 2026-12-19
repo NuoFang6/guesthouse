@@ -510,8 +510,9 @@ mod tests {
         assert_eq!(Paused.title(), "Paused");
         assert_eq!(Paused.shared(), None);
         assert_eq!(Running.shared(), Some(State::Running));
-        // Not a shared state: an app reading the shared states would not know it.
-        assert!(serde_json::from_str::<State>(r#""paused""#).is_err());
+        // The Mac host keeps Paused outside Status::shared() even though shared State now carries
+        // the same wire name ("paused") for the Linux host.
+        assert_eq!(serde_json::from_str::<State>(r#""paused""#).unwrap(), State::Paused);
     }
 
     #[test]

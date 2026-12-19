@@ -38,6 +38,12 @@ pub(super) fn run(machines: &Path, machine: &Machine) -> Result<(), Problem> {
         return Err(Problem::Failed(format!("{} is {}, not running.", machine.name, st.state)));
     }
     let run_dir = store::run_folder(machines, &machine.id);
+    if crate::vmm::detect_kind(&run_dir) == crate::vmm::VmmKind::GuesthouseVmm {
+        return Err(Problem::Failed(
+            "MCP screen control requires QEMU. Stop the machine and set vmm to qemu (or auto with allow-mcp enabled)."
+                .into(),
+        ));
+    }
     // A machine the agent starts: its control socket, which the agent only visits. Its input socket
     // (`machine.qmp`) is held by the machine's window, and QEMU takes one client per socket, so a
     // second client there is refused (2026-12-06). A machine run by hand: what its file names.

@@ -424,12 +424,15 @@ impl Agent {
         let qemu_opt = self.start_qemu(qemu);
         let native_bin =
             crate::vmm::find_native_vmm_binary_for(qemu_opt.as_deref(), self.shared.config.signed);
-        let routing = crate::vmm::VmmRoutingContext::from_machine_launch(
+        let mut routing = crate::vmm::VmmRoutingContext::from_machine_launch(
             machine,
             launch,
             crate::vmm::NativeBackend::is_available(native_bin.as_deref()),
             false,
         );
+        if launch.kind == crate::launch::LINUX || launch.kind == crate::launch::WINDOWS {
+            routing.kosm_bus_disabled = !crate::vmm::native::kosm_bus_for(&launch.kind);
+        }
         let vmm_kind = crate::vmm::resolve_vmm_decision(launch.vmm, &routing).map_err(str::to_owned)?;
         if vmm_kind == crate::vmm::VmmKind::Qemu
             && crate::vmm::VmmPreference::from_env().unwrap_or(launch.vmm) == crate::vmm::VmmPreference::Auto
@@ -502,6 +505,16 @@ impl Agent {
                     )
                 {
                     kosm_bus_services.fs = true;
+                }
+                if matches!(
+                    &launch.shared_folder,
+                    Some(launch::SharedFolder { way: launch::ShareWay::VirtioFs { .. }, .. })
+                ) && !(kosm_bus && kosm_bus_services.fs)
+                {
+                    return Err(
+                        "VirtIO-FS on guesthouse-vmm requires Kosm-Bus with the fs service enabled (unset GUESTHOUSE_KOSM_BUS=0) or QEMU."
+                            .to_owned(),
+                    );
                 }
                 let kosm_fs_bin = resolved_fsd.or_else(|| {
                     (kosm_bus && kosm_bus_services.fs)
@@ -1441,5 +1454,215 @@ while True:
             );
             wait_for_state(&rx, "win11-tpm", "off");
         }
+    }
+
+    #[test]
+    fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_qemu() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let helpers_with_vmm = dir.path().join("HelpersWithVmm");
+        let helpers_no_vmm = dir.path().join("HelpersNoVmm");
+        for d in [&machines, &helpers_with_vmm, &helpers_no_vmm] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let make_vm = |id: &str, extra: serde_json::Value| {
+            let vm = machines.join(id);
+            fs::create_dir_all(&vm).unwrap();
+            fs::write(vm.join("disk.img"), vec![0x22u8; 65_536]).unwrap();
+            fs::write(vm.join("extra.img"), vec![0x11u8; 4_096]).unwrap();
+            fs::write(vm.join("code.fd"), b"uefi-code").unwrap();
+            fs::write(vm.join("vars.fd"), b"uefi-vars").unwrap();
+            fs::write(vm.join("kosmfb.rom"), b"rom").unwrap();
+            let mut obj = serde_json::json!({
+                "name": id,
+                "kind": "linux",
+                "cores": 4,
+                "memory_mb": 2048,
+                "disk": "disk.img",
+                "firmware_code": "code.fd",
+                "firmware_vars": "vars.fd",
+                "tso": true,
+                "memory_give_back": true
+            });
+            if let (Some(base), Some(add)) = (obj.as_object_mut(), extra.as_object()) {
+                for (k, v) in add {
+                    base.insert(k.clone(), v.clone());
+                }
+            }
+            fs::write(vm.join(store::MACHINE_FILE), obj.to_string()).unwrap();
+        };
+
+        // Existing Fedora VM with NO "vmm" key at all (implicit "auto").
+        make_vm("fed-legacy", serde_json::json!({}));
+        // Explicit QEMU override even when guesthouse-vmm is bundled.
+        make_vm("fed-qemu", serde_json::json!({ "vmm": "qemu" }));
+        // Remote View enabled without "vmm" key -> must fall back to QEMU.
+        make_vm("fed-remote", serde_json::json!({ "allow_remote_view": true }));
+        // MCP enabled without "vmm" key -> must fall back to QEMU.
+        make_vm("fed-mcp", serde_json::json!({ "allow_mcp": true }));
+        // Read-only extra disk without "vmm" key -> must fall back to QEMU.
+        make_vm(
+            "fed-ro-extra",
+            serde_json::json!({ "extra_disks": [{ "path": "extra.img", "read_only": true, "controller": "virtio-blk" }] }),
+        );
+        // Read-only extra disk with explicit native -> must be refused (never opened read-write).
+        make_vm(
+            "fed-ro-native",
+            serde_json::json!({
+                "vmm": "guesthouse-vmm",
+                "extra_disks": [{ "path": "extra.img", "read_only": true, "controller": "virtio-blk" }]
+            }),
+        );
+
+        let fake_host_script = r#"#!/usr/bin/python3
+import os, signal, socket, sys, time
+args = sys.argv[1:]
+sock_path = args[args.index("--socket") + 1]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+s.listen(4)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+while True:
+    time.sleep(0.5)
+"#;
+        let fake_vmm_script = r#"#!/usr/bin/python3
+import json, os, signal, socket, sys
+args = sys.argv[1:]
+with open("fake-vmm.args", "w", encoding="utf-8") as f:
+    for a in args:
+        f.write(a + "\n")
+vmm_sock = args[args.index("--vmm-sock") + 1]
+pid_file = args[args.index("--pid-file") + 1]
+with open(pid_file, "w", encoding="ascii") as f:
+    f.write(f"{os.getpid()}\n")
+if os.path.exists(vmm_sock):
+    os.unlink(vmm_sock)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(vmm_sock)
+srv.listen(8)
+def cleanup(code):
+    try:
+        srv.close()
+    except OSError:
+        pass
+    for p in (vmm_sock, pid_file):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    sys.exit(code)
+signal.signal(signal.SIGTERM, lambda *_: cleanup(0))
+while True:
+    conn, _ = srv.accept()
+    with conn:
+        data = b""
+        while b"\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            continue
+        req = json.loads(data.decode("utf-8"))
+        op = req.get("op")
+        if op == "status":
+            conn.sendall(b'{"ok":true,"running":true}\n')
+        elif op in ("powerdown", "quit"):
+            conn.sendall(b'{"ok":true}\n')
+            cleanup(0)
+        else:
+            conn.sendall(b'{"ok":true}\n')
+"#;
+        let sentinel_qemu_script = "#!/bin/sh\necho 'QEMU_FALLBACK_PROBE' >&2\nexit 99\n";
+
+        for h in [&helpers_with_vmm, &helpers_no_vmm] {
+            fs::write(h.join(launch::KOSM_DYLIB), b"dylib").unwrap();
+            write_exec(&h.join("guesthouse-pvg-host"), fake_host_script);
+            write_exec(&h.join("qemu-system-aarch64"), sentinel_qemu_script);
+        }
+        write_exec(&helpers_with_vmm.join("guesthouse-vmm"), fake_vmm_script);
+
+        // A) Bundle WITH guesthouse-vmm:
+        let agent_native = Agent::new(Config {
+            machines: machines.clone(),
+            qemu: Some(helpers_with_vmm.join("qemu-system-aarch64")),
+            rmhost: None,
+            pvg_host: Some(helpers_with_vmm.join("guesthouse-pvg-host")),
+            share: None,
+            vdec: None,
+            install: InstallConfig::default(),
+            signed: false,
+            shutdown_timeout: Duration::from_secs(5),
+            second_press_after: Duration::from_secs(2),
+            start_timeout: Duration::from_secs(10),
+        });
+        let (tx, rx) = mpsc::channel();
+        let _sub = agent_native.subscribe(tx);
+
+        // 1. Existing Fedora without "vmm" key auto-starts on guesthouse-vmm with NVMe default.
+        let r: serde_json::Value = serde_json::from_str(
+            &agent_native.handle(r#"{"v":1,"id":1,"op":"start","machine":"fed-legacy"}"#),
+        )
+        .unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        wait_for_state(&rx, "fed-legacy", "running");
+        let run_dir = store::run_folder(&machines, "fed-legacy");
+        assert_eq!(crate::vmm::detect_kind(&run_dir), crate::vmm::VmmKind::GuesthouseVmm);
+        let emitted: Vec<String> =
+            fs::read_to_string(run_dir.join("fake-vmm.args")).unwrap().lines().map(str::to_owned).collect();
+        assert!(emitted.windows(2).any(|w| w == ["--disk-controller", "nvme"]), "{emitted:?}");
+        assert!(
+            agent_native
+                .handle(r#"{"v":1,"id":2,"op":"shutdown","machine":"fed-legacy"}"#)
+                .contains(r#""ok":true"#)
+        );
+        wait_for_state(&rx, "fed-legacy", "off");
+
+        // 2. Explicit vmm="qemu", allow_remote_view, allow_mcp, and read-only extra disk all route to QEMU
+        //    (rejected by sentinel QEMU's pvg-fwd probe, never invoking fake-vmm).
+        for (req_id, vm_id) in [(3, "fed-qemu"), (4, "fed-remote"), (5, "fed-mcp"), (6, "fed-ro-extra")] {
+            let reply: serde_json::Value = serde_json::from_str(&agent_native.handle(&format!(
+                r#"{{"v":1,"id":{req_id},"op":"start","machine":"{vm_id}"}}"#
+            )))
+            .unwrap();
+            assert_eq!(reply["ok"], false, "{vm_id} must hit sentinel QEMU probe: {reply}");
+            assert!(!store::run_folder(&machines, vm_id).join("fake-vmm.args").exists());
+        }
+
+        // 3. Explicit vmm="guesthouse-vmm" with a read-only extra disk is refused with a clear error.
+        let ro_err: serde_json::Value = serde_json::from_str(
+            &agent_native.handle(r#"{"v":1,"id":7,"op":"start","machine":"fed-ro-native"}"#),
+        )
+        .unwrap();
+        assert_eq!(ro_err["ok"], false, "{ro_err}");
+        assert!(
+            ro_err["error"].as_str().unwrap_or_default().contains("Read-only"),
+            "expected read-only blocker: {ro_err}"
+        );
+
+        // B) Bundle WITHOUT guesthouse-vmm: implicit auto on fed-legacy cleanly falls back to QEMU.
+        let agent_fallback = Agent::new(Config {
+            machines: machines.clone(),
+            qemu: Some(helpers_no_vmm.join("qemu-system-aarch64")),
+            rmhost: None,
+            pvg_host: Some(helpers_no_vmm.join("guesthouse-pvg-host")),
+            share: None,
+            vdec: None,
+            install: InstallConfig::default(),
+            signed: false,
+            shutdown_timeout: Duration::from_secs(5),
+            second_press_after: Duration::from_secs(2),
+            start_timeout: Duration::from_secs(10),
+        });
+        let _ = fs::remove_file(run_dir.join("fake-vmm.args"));
+        let fb: serde_json::Value = serde_json::from_str(
+            &agent_fallback.handle(r#"{"v":1,"id":8,"op":"start","machine":"fed-legacy"}"#),
+        )
+        .unwrap();
+        assert_eq!(fb["ok"], false, "missing guesthouse-vmm must fall back to sentinel QEMU: {fb}");
+        assert!(!run_dir.join("fake-vmm.args").exists());
     }
 }
