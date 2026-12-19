@@ -52,11 +52,11 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(data)
 }
 
-/// A character that draws nothing or moves what is drawn around it: a control, or one of the marks
-/// that reverse or hide text.
+/// A character that draws nothing or moves what is drawn around it: a control, a line or paragraph
+/// separator, or one of the marks that reverse or hide text.
 pub fn is_hidden(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
 /// `text` with every hidden character shown as its code, like `<1b>`, so a terminal, a log or a row
