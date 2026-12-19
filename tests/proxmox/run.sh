@@ -815,6 +815,9 @@ test_check_says_where_guesthouse_s_package_comes_from() {
 . "$HERE/setup-tests.sh"
 # shellcheck source=tests/proxmox/assistant-tests.sh
 . "$HERE/assistant-tests.sh"
+# status and APT hook tests.
+# shellcheck source=tests/proxmox/status-and-hook-tests.sh
+. "$HERE/status-and-hook-tests.sh"
 
 # --- Running them ---
 

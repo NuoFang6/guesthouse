@@ -15,6 +15,11 @@ Package: pve-qemu-kvm
 Pin: release o=Proxmox
 Pin-Priority: -1'
 
+APT_HOOK_CONF=/etc/apt/apt.conf.d/90guesthouse-pve
+APT_HOOK_SCRIPT=$PACKAGE_SHARE/guesthouse-pve-apt-hook.sh
+APT_HOOK_TEXT='DPkg::Pre-Install-Pkgs { "/usr/share/guesthouse-pve/guesthouse-pve-apt-hook.sh || { test ! -e /usr/share/guesthouse-pve/guesthouse-pve-apt-hook.sh && cat >/dev/null; }"; };
+DPkg::Tools::Options::/usr/share/guesthouse-pve/guesthouse-pve-apt-hook.sh::Version "2";'
+
 # What stops qemu before it changes anything: what stops host, but /dev/kvm, which the QEMU doesn't need.
 qemu_guards() {
     check_proxmox
@@ -148,6 +153,17 @@ plan_qemu_pin() {
     step qemu_pin "Write $PIN anew: $what $old is kept as $pin_kept." "mv $pin_kept $PIN"
 }
 
+plan_apt_hook() {
+    [ -z "$no_apt_hook" ] || return 0
+    [ ! -e "$(file "$APT_HOOK_CONF")" ] || return 0
+    if [ ! -x "$(file "$APT_HOOK_SCRIPT")" ]; then
+        host_note "$APT_HOOK_SCRIPT isn't installed, so the APT pre-install guard in $APT_HOOK_CONF isn't enabled."
+        return 0
+    fi
+    step apt_hook "Write $APT_HOOK_CONF: guard pve-qemu-kvm updates against stock Proxmox builds without GPU-PV." \
+        "rm $APT_HOOK_CONF"
+}
+
 # Whether apt has a version of pve-qemu-kvm from a repository, and not only as it's installed.
 from_a_repository() {
     apt-cache -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= policy pve-qemu-kvm 2>/dev/null |
@@ -215,6 +231,16 @@ do_unhold() {
     run apt-mark unhold pve-qemu-kvm
 }
 
+do_apt_hook() {
+    target=$(file "$APT_HOOK_CONF")
+    run install -d -m 755 "${target%/*}" || return 1
+    if ! { printf '%s\n' "$APT_HOOK_TEXT" >"$target.new" && chmod 644 "$target.new" && mv -f "$target.new" "$target"; }; then
+        rm -f "$target.new"
+        return 1
+    fi
+    log "apt_hook: $APT_HOOK_CONF guards pve-qemu-kvm updates"
+}
+
 # What puts a step that ran back, when a later one fails. The key stays, as it's only a key.
 back_qemu_sources() {
     run rm -f "$(file "$GPUPV_SOURCES")"
@@ -235,6 +261,10 @@ back_qemu_pin() {
 
 back_unhold() {
     run apt-mark hold pve-qemu-kvm
+}
+
+back_apt_hook() {
+    run rm -f "$(file "$APT_HOOK_CONF")"
 }
 
 qemu_dry_run() {
@@ -376,7 +406,7 @@ qemu_put_back() {
 }
 
 qemu_command() {
-    dry_run='' yes='' suite=stable suite_given='' suite_changed=''
+    dry_run='' yes='' suite=stable suite_given='' suite_changed='' no_apt_hook=''
     while [ $# -gt 0 ]; do
         case $1 in
             --suite)
@@ -386,6 +416,7 @@ qemu_command() {
                     *) die "--suite takes stable or testing, not $2." ;;
                 esac
                 shift 2 ;;
+            --no-apt-hook) no_apt_hook=1 && shift ;;
             --dry-run) dry_run=1 && shift ;;
             --yes) yes=1 && shift ;;
             *) die "qemu has no option $1." ;;
@@ -463,6 +494,7 @@ qemu_command() {
         return 0
     fi
     plan_qemu_pin
+    plan_apt_hook
     [ "${status%% *}" != hi ] ||
         step unhold "Take the hold off pve-qemu-kvm, as apt can't change a held package, and the hold would keep each new build out. The pin keeps it from then on." \
             "apt-mark hold pve-qemu-kvm"
