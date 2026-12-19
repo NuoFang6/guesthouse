@@ -298,6 +298,16 @@ exit `0` so unrelated upgrades are not blocked. Set `GUESTHOUSE_PVE_ALLOW_STOCK_
 environment to override it on purpose, or undo it with `guesthouse-pve guard disable` (or
 `rm -f /etc/apt/apt.conf.d/90guesthouse-pve`).
 
+What ran, from a build of `guesthouse-pve` 0.22.0-1. On a nested Proxmox VE 9.3.1 host, kernel
+7.0.14-30-pve, `status`, `status --urgent-only` and `status --json` found pmxcfs and Landlock,
+called a GPU-PV VM on Proxmox's `pve-qemu-kvm` 11.1.3-4 urgent, and listed an orphaned file in
+`/etc/guesthouse/proxmox`. With the guard on there, `apt-get remove guesthouse-pve` and then
+`apt-get install guesthouse-pve` left APT working. On a Proxmox VE 9 host with a Radeon 780M and
+`pve-qemu-kvm` 11.1.3-4+virgl1+gpupv5 held, `status` told three GPU-PV VMs and one on AMD native
+context apart, with the hookscript and daemon of each. In a Debian 13 container with real `dpkg`
+and `apt-get`, the guard refused Proxmox's 11.1.4-1 over 11.1.3-4+gpupv3, let 11.1.3-4+gpupv4 in,
+and let 11.1.4-1 in with `GUESTHOUSE_PVE_ALLOW_STOCK_QEMU=1`.
+
 ## Why its own pve-qemu-kvm
 
 Proxmox starts every VM with `/usr/bin/qemu-system-x86_64` from its package `pve-qemu-kvm`, and a VM can't name another one. Proxmox's QEMU knows nothing of GPU-PV. Guesthouse's own QEMU has the devices, but none of Proxmox's patches: its backup, its machine types and the rest that `qemu-server` expects. And the devices can't be added from outside, as a VMBus device has to be inside QEMU's process, and Proxmox builds QEMU without modules.
@@ -511,6 +521,6 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 - Linux guests with the Windows GPU-PV devices. Linux on AMD native context uses virtio-gpu instead.
 - A release's daemon between 0.7.1 and 0.7.4, and any `pve-qemu-kvm` other than the ones above.
 - A remote desktop session on 0.7.5's daemon with the video switches. Its codec probe ran, a session hasn't yet.
-- `guesthouse-pve status` and `guesthouse-pve guard` on a live Proxmox host. They have run in offline host tests and Debian 13 containers so far.
+- The guard refusing a `pve-qemu-kvm` on a live host. On the nested host above it refused Proxmox's over Proxmox's own, which it lets through now.
 - `guesthouse-pve vm refresh --all` on a live host, and what `vm refresh` and `vm cleanup` gained after the runs in [refreshing and cleaning up VMs](#refreshing-and-cleaning-up-vms): leaving a reused VM ID alone, refusing an empty `/etc/pve/qemu-server`, and moving words from `daemon_env=` to `extra_daemon_env=`.
 - More than a few days' running.
