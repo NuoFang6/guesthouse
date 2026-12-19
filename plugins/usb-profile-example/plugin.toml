@@ -11,10 +11,11 @@ id = "calls"
 name = "Call setup"
 slots = [{ role = "camera" }, { role = "microphone" }]
 
+# Made-up IDs. Use your own devices' IDs here.
 [[usb_profile]]
 id = "desk"
 name = "Stereo camera and board"
-slots = [{ role = "camera", match = "04e8:20d7" }, { role = "serial-port", match = "354b:0116" }]
+slots = [{ role = "camera", match = "abcd:0002" }, { role = "serial-port", match = "abcd:0003" }]
 
 [[usb_profile]]
 id = "info"

@@ -12,7 +12,8 @@ It reports selected roles in the Plugins tab. It never opens a USB node or a gue
    Clear the local group before choosing different functions.
 
 For **Call setup**, add **Camera** and **Microphone** from one or two devices.
-**Stereo camera and board** requires both the monitor's stereo camera and the Dimenco SR status interface.
+**Stereo camera and board** requires both a camera and a board's serial port, each with the IDs its
+slot names. They are made up, so put in your own devices' IDs to try it.
 Only the roles, IDs and interface classes are shared, along with the profile ID and key.
 No video frames, microphone samples or board readings are sent. Unplugging either member
 ends the whole selection on the next host check. Plugging it back in requires another choice.
