@@ -195,6 +195,8 @@ static void APIENTRY reset_cl(D3D12DDI_HCOMMANDLIST hcl, const D3D12DDIARG_RESET
 		// The prior recording and its trace survive a rejected reset.
 		cl->has_present = FALSE;
 		cl->closed = FALSE;
+		cl->write_token_count = 0;
+		cl->release_token_count = 0;
 		if (umd12_views_on)
 			umd12_tr_reset(cl);
 		set_cl_table(cl);

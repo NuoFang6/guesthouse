@@ -306,6 +306,14 @@ void rmf_send_cursor_cached(rmf_pub *pub, int index)
     send_cursor_state(pub, index);
 }
 
+/* On queue. A resize may have reused the same index in the next generation. */
+static bool stale(rmf_pub *pub, int slot)
+{
+    uint32_t mask = atomic_load(&pub->stale_slots);
+    return mask && ((mask & (1u << slot)) ||
+                    !rmf_slot_is_current(pub, pub->queued_generation, slot));
+}
+
 /* On queue. A reader that has just come gets the newest frame, if its slot
  * still holds it: the slot is marked as the reader's first, so the drawing
  * thread can't take it meanwhile, and then its draw count says whether it
@@ -316,7 +324,7 @@ void rmf_send_newest(rmf_pub *pub, int index)
     uint32_t bit = rmf_reader_bit(index);
     uint32_t old;
 
-    if (slot < 0) {
+    if (slot < 0 || stale(pub, slot)) {
         return;
     }
     if (reader_held_count(pub, index) >= RMF_READER_MAX_HELD) {
@@ -365,7 +373,7 @@ static void do_publish(void *opaque)
     int slot = job->slot;
 
     if (job->generation != pub->queued_generation || slot < 0 ||
-        (uint32_t)slot >= pub->count) {
+        (uint32_t)slot >= pub->count || stale(pub, slot)) {
         if (rmf_slot_is_current(pub, job->generation, slot)) {
             atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
         }
@@ -399,9 +407,11 @@ static void do_publish_gpu(void *opaque)
     int slot = job->slot;
 
     if (job->generation == pub->queued_generation && slot >= 0 &&
-        (uint32_t)slot < pub->count) {
+        (uint32_t)slot < pub->count && !stale(pub, slot)) {
         for (int i = 0; i < RMF_MAX_READERS; i++) {
             if (pub->readers[i].port != MACH_PORT_NULL && pub->readers[i].gpu_sync) {
+                /* Count a full reader only once, even if it releases before completion. */
+                pub->readers[i].gpu_offered = job->sequence;
                 if (reader_held_count(pub, i) >= RMF_READER_MAX_HELD) {
                     atomic_fetch_add(&pub->dropped, 1);
                     continue;
@@ -422,7 +432,7 @@ static void do_complete_gpu(void *opaque)
     int slot = job->slot;
 
     if (job->generation != pub->queued_generation || slot < 0 ||
-        (uint32_t)slot >= pub->count) {
+        (uint32_t)slot >= pub->count || stale(pub, slot)) {
         if (rmf_slot_is_current(pub, job->generation, slot)) {
             atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
         }
@@ -431,7 +441,10 @@ static void do_complete_gpu(void *opaque)
     }
     if (job->completed) {
         for (int i = 0; i < RMF_MAX_READERS; i++) {
-            if (pub->readers[i].port != MACH_PORT_NULL && !pub->readers[i].gpu_sync) {
+            /* A sync reader may have joined after the announcement. Never
+             * resend after RELEASE or follow a newer announcement with this one. */
+            rmf_reader *r = &pub->readers[i];
+            if (r->port != MACH_PORT_NULL && (!r->gpu_sync || r->gpu_offered < job->sequence)) {
                 if (reader_held_count(pub, i) >= RMF_READER_MAX_HELD) {
                     atomic_fetch_add(&pub->dropped, 1);
                     continue;
@@ -590,6 +603,9 @@ int rmf_pub_acquire(rmf_pub *pub, uint32_t *generation)
             if (atomic_compare_exchange_weak(&pub->holders[slot], &old,
                                              RMF_DRAWING)) {
                 atomic_fetch_add(&pub->drawn[slot], 1);
+                if (atomic_load(&pub->stale_slots) & (1u << slot)) {
+                    atomic_fetch_and(&pub->stale_slots, ~(1u << slot));
+                }
                 atomic_store(&pub->next, slot + 1);
                 *generation = atomic_load(&pub->generation);
                 return (int)slot;
@@ -662,6 +678,12 @@ void rmf_pub_counts(rmf_pub *pub, uint64_t *sent, uint64_t *dropped)
 uint32_t rmf_pub_readers(rmf_pub *pub)
 {
     return atomic_load(&pub->reader_count);
+}
+
+void rmf_pub_defer(rmf_pub *pub)
+{
+    /* DRAWING and reader holds stay put. Acquire clears just its own bit. */
+    atomic_store(&pub->stale_slots, (1u << RMF_MAX_SLOTS) - 1);
 }
 
 uint64_t rmf_pub_ignored(rmf_pub *pub)

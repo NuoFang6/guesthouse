@@ -239,6 +239,8 @@ pub enum DevicesAction {
     Remove,
     /// Look at the USB devices again.
     LookAtUsb,
+    #[cfg(target_os = "linux")]
+    UsbInfo(String),
     /// Attach the USB device with this QEMU id, or detach it.
     AttachUsb(String),
     DetachUsb(String),
@@ -280,6 +282,8 @@ pub enum DevicesAction {
 /// The area's text fields, as `TextFieldId::Devices`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DevicesField {
+    #[cfg(target_os = "linux")]
+    UsbAlias(u64),
     /// Mac: the machine's name, on the Machine card.
     Name,
     /// The plugin setting row of the Plugins card with this index, a number or a line of text. A
@@ -290,7 +294,7 @@ pub enum DevicesField {
 
 /// The row with `field`, on whichever of the area's cards it is.
 fn field_row(area: &DevicesArea, field: DevicesField) -> Option<&FieldVm> {
-    [&area.machine, &area.guest, &area.startup, &area.security, &area.plugins]
+    [&area.machine, &area.guest, &area.startup, &area.security, &area.plugins, &area.usb]
         .into_iter()
         .flatten()
         .flat_map(|card| card.rows.iter())
@@ -301,14 +305,21 @@ fn field_row(area: &DevicesArea, field: DevicesField) -> Option<&FieldVm> {
 }
 
 fn field_row_mut(area: &mut DevicesArea, field: DevicesField) -> Option<&mut FieldVm> {
-    [&mut area.machine, &mut area.guest, &mut area.startup, &mut area.security, &mut area.plugins]
-        .into_iter()
-        .flatten()
-        .flat_map(|card| card.rows.iter_mut())
-        .find_map(|row| match row {
-            DevicesRow::Field(vm) if vm.field == field => Some(vm),
-            _ => None,
-        })
+    [
+        &mut area.machine,
+        &mut area.guest,
+        &mut area.startup,
+        &mut area.security,
+        &mut area.plugins,
+        &mut area.usb,
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|card| card.rows.iter_mut())
+    .find_map(|row| match row {
+        DevicesRow::Field(vm) if vm.field == field => Some(vm),
+        _ => None,
+    })
 }
 
 /// The value a field shows.
@@ -331,6 +342,8 @@ pub(crate) fn write_field(model: &mut AppModel, field: DevicesField, value: Stri
 pub(crate) fn submit(field: DevicesField) -> Option<UiAction> {
     match field {
         DevicesField::Name => Some(UiAction::Devices(DevicesAction::Rename)),
+        #[cfg(target_os = "linux")]
+        DevicesField::UsbAlias(_) => Some(UiAction::Devices(DevicesAction::Take(field))),
         DevicesField::PluginSetting(_) => Some(UiAction::Devices(DevicesAction::Take(field))),
     }
 }
@@ -366,5 +379,35 @@ mod tests {
         write_field(&mut model, DevicesField::Name, "Fedora Work".into());
         assert_eq!(read_field(&model, DevicesField::Name), "Fedora Work");
         assert_eq!(submit(DevicesField::Name), Some(UiAction::Devices(DevicesAction::Rename)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn usb_alias_text_and_enter_are_bound_to_the_selected_instance() {
+        let field = DevicesField::UsbAlias(41);
+        let row = DevicesRow::Field(FieldVm {
+            field,
+            title: "Alias".into(),
+            subtitle: String::new(),
+            info: String::new(),
+            value: String::new(),
+            placeholder: "Device name".into(),
+            button: ButtonVm {
+                label: "Save".into(),
+                action: DevicesAction::Take(field),
+                enabled: true,
+                destructive: false,
+            },
+            error: None,
+        });
+        let mut machine = MachineVm { id: "win".into(), ..Default::default() };
+        machine.areas.devices.usb =
+            Some(CardVm { title: "USB Devices".into(), note: String::new(), rows: vec![row] });
+        let mut model =
+            AppModel { machines: vec![machine], selected_machine: Some("win".into()), ..Default::default() };
+        write_field(&mut model, field, "Desk sensor".into());
+        assert_eq!(read_field(&model, field), "Desk sensor");
+        assert_eq!(read_field(&model, DevicesField::UsbAlias(42)), "");
+        assert_eq!(submit(field), Some(UiAction::Devices(DevicesAction::Take(field))));
     }
 }

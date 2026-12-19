@@ -71,6 +71,9 @@ pub const STAGES: &[Stage] = &[
             vendor: "046d".into(),
             product: format!("c5{address:02}"),
             name: name.into(),
+            functions: Vec::new(),
+            instance: None,
+            interface_classes: Vec::new(),
             roles: roles.iter().map(|role| (*role).to_owned()).collect(),
         };
         let devices = vec![
@@ -83,6 +86,7 @@ pub const STAGES: &[Stage] = &[
             machine: "w11".into(),
             running: true,
             attached: [devices[1].qemu_id()].into(),
+            labels: Default::default(),
             devices,
         });
         app.areas.devices.question = Some(("w11".into(), question));

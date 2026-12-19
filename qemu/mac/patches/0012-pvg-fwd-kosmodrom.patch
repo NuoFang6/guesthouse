@@ -22,7 +22,7 @@ Kosmodrom (Mesa's bridge/remote/PROTOCOL.md), pvg-fwd gets a third BAR, BAR 4
   device page and raises vector 2 itself; either way only if the guest
   enabled three vectors or more, which a driver from before Kosmodrom
   does not;
-- after each SETUP, a CLOCK message gives the process the Mac's counter
+- before each SETUP, a CLOCK message gives the process the Mac's counter
   less the guest's virtual counter (hvf's vtimer offset), for the
   device page's clock line.
 
@@ -135,7 +135,7 @@ index eb4e1e5..9b8a0f7 100644
          if (err) {
              error_reportf_err(err, "pvg-fwd: the graphics process is gone: ");
          } else {
-@@ -280,6 +328,185 @@ static const MemoryRegionOps pvg_fwd_mapper_ops = {
+@@ -280,6 +328,188 @@ static const MemoryRegionOps pvg_fwd_mapper_ops = {
      },
  };
  
@@ -149,7 +149,7 @@ index eb4e1e5..9b8a0f7 100644
 +    return 0;
 +}
 +
-+/* Tells the process the counter offset, after the doorbell and each SETUP. */
++/* Tells the process the counter offset, before each SETUP. */
 +static void pvg_fwd_kosm_clock(PvgFwdState *s)
 +{
 +    PvgFwdMessage msg = { .kind = PVG_FWD_CLOCK, .a = pvg_fwd_counter_offset() };
@@ -227,6 +227,10 @@ index eb4e1e5..9b8a0f7 100644
 +        if (qatomic_read(&s->gone)) {
 +            break;
 +        }
++        pvg_fwd_kosm_clock(s);
++        if (qatomic_read(&s->gone)) {
++            break;
++        }
 +        pvg_fwd_to_wire(&msg);
 +        if (qio_channel_write_all(QIO_CHANNEL(s->ioc), (const char *)&msg,
 +                                  sizeof(msg), &err) < 0) {
@@ -234,7 +238,6 @@ index eb4e1e5..9b8a0f7 100644
 +            break;
 +        }
 +        s->kosm_status |= PVG_FWD_KOSM_STATUS_SET;
-+        pvg_fwd_kosm_clock(s);
 +        break;
 +    }
 +    default:
@@ -321,7 +324,7 @@ index eb4e1e5..9b8a0f7 100644
  typedef struct PvgFwdRanges {
      PvgFwdState *state;
      /* NULL to count the ranges, set to send them. */
-@@ -397,7 +624,34 @@ static void pvg_fwd_realize(PCIDevice *dev, Error **errp)
+@@ -397,7 +627,34 @@ static void pvg_fwd_realize(PCIDevice *dev, Error **errp)
                       &s->device_regs);
      pci_register_bar(dev, PVG_FWD_BAR_MAPPER, PCI_BASE_ADDRESS_SPACE_MEMORY,
                       &s->mapper_regs);
@@ -357,10 +360,11 @@ index eb4e1e5..9b8a0f7 100644
          return;
      }
  
-@@ -414,6 +668,9 @@ static void pvg_fwd_reset(Object *obj, ResetType type)
+@@ -422,7 +679,10 @@ static void pvg_fwd_reset(Object *obj, ResetType type)
          trace_pvg_fwd_reset();
          pvg_fwd_call(s, msg);
      }
+     qatomic_set(&s->irq_pending, 0);
 +    /* The guest's kernel sets it up again; the process drops what it had. */
 +    memset(s->kosm_reg, 0, sizeof(s->kosm_reg));
 +    s->kosm_status &= PVG_FWD_KOSM_STATUS_READY;

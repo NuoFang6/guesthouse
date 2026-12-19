@@ -422,6 +422,7 @@ pub fn delete(context: &Context, machine: &Machine) -> Result<()> {
     remove_disk_folder(machine)?;
     fs::remove_dir_all(folder)?;
     kept_logs::forget(context, &machine.id);
+    crate::usb::alias::forget(context, &machine.id);
     crate::app_windows::launcher::remove_all(context, machine);
     Ok(())
 }
@@ -441,6 +442,7 @@ pub fn remove_entry(context: &Context, machine: &Machine) -> Result<()> {
     crate::auto_snapshot::delete_all(context, machine)?;
     let _ = fs::remove_dir_all(snapshots_folder(context, machine));
     kept_logs::forget(context, &machine.id);
+    crate::usb::alias::forget(context, &machine.id);
     let thumbnail = machine.thumbnail(context);
     for path in [with_suffix(&thumbnail, ".new"), thumbnail] {
         if path.exists() {

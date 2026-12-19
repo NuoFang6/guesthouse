@@ -22,6 +22,7 @@ guesthouse-vm launcher NAME list
 guesthouse-vm launcher NAME add PROGRAM
 guesthouse-vm launcher NAME remove PROGRAM
 guesthouse-vm share
+guesthouse-vm host-ram [desktop|server]
 
 guesthouse-vm new NAME --iso PATH [--kind windows|ubuntu|plain] [--disk GIB] [--disk-folder PATH]
                        [--cores N] [--ram GIB] [--user NAME] [--amd-card PCI]
@@ -132,6 +133,23 @@ The viewer is one for each machine, whatever starts it. It holds a lock in the m
 The entries are `guesthouse-ID-PROGRAM.desktop` in `$XDG_DATA_HOME/applications` (`~/.local/share/applications`) and the icons are in `$XDG_DATA_HOME/icons/hicolor/48x48/apps`. Nothing is written anywhere else, and what the guest says of a program cannot make a file name or a second line in an entry. Removing a machine, in the app or with `remove`, removes its entries and their icons, and no other machine's.
 
 The file's name is also the app id that the program's windows carry in the viewer, so the desktop's task bar puts the windows of one program under one entry, with that entry's name and icon. A program that has no entry of the user's gets a hidden one (`NoDisplay=true`) written by the viewer, which has the same effect and does not show in the menu. A program that has no Start menu shortcut has no icon yet.
+
+## A PC that only runs machines
+
+```
+guesthouse-vm host-ram server
+```
+
+A GPU machine's RAM is claimed whole when it starts, and what the GPU uses of it can't be swapped out, so Guesthouse keeps some of the PC's RAM from the machines. How much is right depends on what else the PC does, and it can't tell that by itself:
+
+| | Keeps | 32 GB PC | 64 GB PC |
+|---|---|---|---|
+| `desktop`, until you say otherwise | a quarter, at least 6 GiB and at most 16 | about 8 GiB | about 16 GiB |
+| `server` | a tenth, at least 3 GiB and at most 16 | about 3 GiB | about 6 GiB |
+
+`server` is for a Linux that only runs machines, with no desktop, browser or viewer of its own. It makes no difference whether that Linux is a PC or itself a VM: what counts is the RAM it sees. `host-ram` with no word says which it is and what that comes to.
+
+It's one setting for the whole PC, the app goes by it too, and it counts from the next start of a machine. A start still checks what is free at that moment, and refuses a machine that doesn't fit. On Proxmox VE, where Proxmox starts the VMs, it changes nothing: the hookscript there only asks that 2 GiB stay free.
 
 ## Making a machine
 

@@ -21,6 +21,12 @@
 #define UMD12_INNER_FEATURE_LEVEL	D3D_FEATURE_LEVEL_12_0
 #define UMD12_FOURCC_DXBC	0x43425844u	// "DXBC", a whole container
 #define UMD12_ASYNC_QUEUES	16	// queues of a device a present waits on (umd12_async.c)
+#define UMD12_SURF_RTV_MAX	32
+
+struct umd12_surf_rtv {
+	SIZE_T cpu_ptr;
+	ULONG64 token;
+};
 
 typedef struct umd12_adapter {
 	D3D12DDI_HRTADAPTER runtime;
@@ -46,6 +52,11 @@ typedef struct umd12_device {
 	// present to wait on; under async_lock.
 	SRWLOCK async_lock;
 	struct umd12_command_queue *async_queues[UMD12_ASYNC_QUEUES];
+	// RTV descriptors targeting shared display surfaces (umd_surfsync.c).
+	SRWLOCK surf_rtv_lock;
+	struct umd12_surf_rtv surf_rtvs[UMD12_SURF_RTV_MAX];
+	volatile LONG surf_rtv_count;
+	UINT rtv_inc;
 } UMD12_DEVICE;
 
 #define UMD12_HEAP_MAGIC	0x50414548u	// "HEAP", first word of a UMD12_HEAP
@@ -126,6 +137,9 @@ typedef struct umd12_command_allocator {
 	D3D12_COMMAND_LIST_TYPE type;
 } UMD12_COMMAND_ALLOCATOR;
 
+#define UMD12_CL_SYNC_MAX	4
+#define UMD12_Q_SYNC_MAX	8
+
 typedef struct umd12_command_list {
 	ID3D12GraphicsCommandList *inner;
 	UMD12_DEVICE *dev;
@@ -136,6 +150,10 @@ typedef struct umd12_command_list {
 	BOOL closed;
 	struct umd12_tr_list *trace;	// its record and targets (umd12_trace_rec.c)
 	ID3D12GraphicsCommandList2 *inner2;	// owned on first use, retained across Reset
+	ULONG64 write_tokens[UMD12_CL_SYNC_MAX];
+	UINT write_token_count;
+	ULONG64 release_tokens[UMD12_CL_SYNC_MAX];
+	UINT release_token_count;
 } UMD12_COMMAND_LIST;
 
 // DDI 0040 and later: a command pool is what an allocator was, without a
@@ -171,6 +189,9 @@ typedef struct umd12_command_queue {
 	struct tile_commands *tiles;
 	struct umd12_async *async;	// NULL: drained after every submit (umd12_async.c)
 	struct umd12_overlay_slot overlay[UMD12_OWN_SLOTS];
+	ULONG64 active_writes[UMD12_Q_SYNC_MAX];
+	UINT active_write_count;
+	struct umd_frame_cap frame_cap;	// umd_framecap.c
 } UMD12_COMMAND_QUEUE;
 
 typedef struct umd12_fence {
@@ -355,6 +376,18 @@ void umd12_fill_cmdlist_3d(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f);
 // umd12_cmdqueue.c
 void umd12_fill_cmdqueue_core(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *f);
 void umd12_queue_drain(UMD12_COMMAND_QUEUE *q);
+void umd12_cl_note_write(UMD12_COMMAND_LIST *cl, ULONG64 token);
+void umd12_cl_note_release(UMD12_COMMAND_LIST *cl, ULONG64 token);
+void umd12_cl_note_transition(UMD12_COMMAND_LIST *cl, const UMD12_RESOURCE *r,
+			      D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after);
+void umd12_surf_rtv_set(UMD12_DEVICE *dev, SIZE_T cpu_ptr, ULONG64 token);
+void umd12_surf_rtv_copy_simple(UMD12_DEVICE *dev, SIZE_T dst, SIZE_T src, UINT count);
+void umd12_cl_note_rtv(UMD12_COMMAND_LIST *cl, SIZE_T cpu_ptr);
+void umd12_cl_note_rtvs(UMD12_COMMAND_LIST *cl, UINT count, const D3D12DDI_CPU_DESCRIPTOR_HANDLE *rtvs,
+			BOOL single_handle);
+void umd12_q_write_acquire(UMD12_COMMAND_QUEUE *q, ULONG64 token);
+void umd12_q_write_release(UMD12_COMMAND_QUEUE *q, ULONG64 token, UINT64 mark_v);
+void umd12_q_write_release_all(UMD12_COMMAND_QUEUE *q);
 
 // umd12_async.c: RUXNUMD_ASYNC_SUBMIT=1, fences completed without a drain.
 extern BOOL umd12_async_on;
@@ -364,6 +397,7 @@ void umd12_async_queue_stop(UMD12_COMMAND_QUEUE *q);
 UINT64 umd12_async_mark(UMD12_COMMAND_QUEUE *q);
 BOOL umd12_async_wait(UMD12_COMMAND_QUEUE *q, UINT64 value, HANDLE event);
 BOOL umd12_async_order_present(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q);
+void umd12_async_release_write(UMD12_COMMAND_QUEUE *q, ULONG64 token, UINT64 mark_v);
 
 // umd12_pipelib.c: pipeline libraries, kept empty.
 void umd12_fill_pipeline_library(D3D12DDI_DEVICE_FUNCS_CORE_0022 *f);

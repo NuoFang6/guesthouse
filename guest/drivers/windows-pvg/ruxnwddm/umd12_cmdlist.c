@@ -124,6 +124,8 @@ static void APIENTRY cl_reset12(D3D12DDI_HCOMMANDLIST hcl,
 	}
 	cl->has_present = FALSE;
 	cl->closed = FALSE;
+	cl->write_token_count = 0;
+	cl->release_token_count = 0;
 	if (umd12_views_on)
 		umd12_tr_reset(cl);
 	if (cl->dev && cl->dev->core && cl->dev->core->pfnSetCommandListDDITableCb &&
@@ -191,6 +193,7 @@ static void APIENTRY cl_clear_rtv12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_CPU_DESC
 	D3D12_CPU_DESCRIPTOR_HANDLE hcpu = { cpu.ptr };
 
 	umd12_count(UMD12_ST_CLEAR_RTV, 1);
+	umd12_cl_note_rtv(cl_of(hcl), (SIZE_T)cpu.ptr);
 	if (umd12_views_on)
 		umd12_tr_clear_rtv(cl_of(hcl), (SIZE_T)cpu.ptr, color, num_rects);
 	umd12_first(UMD12_ST_CLEAR_RTV, "ClearRenderTargetView rects", num_rects, 0);
@@ -221,6 +224,8 @@ static void APIENTRY cl_discard12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE 
 
 	if (!r || !r->inner)
 		return;
+	if (r->surface_token)
+		umd12_cl_note_write(cl_of(hcl), r->surface_token);
 	if (!args) {
 		ID3D12GraphicsCommandList_DiscardResource(cl_of(hcl)->inner, r->inner, NULL);
 		return;
@@ -390,6 +395,12 @@ static void APIENTRY cl_copy_tex12(D3D12DDI_HCOMMANDLIST hcl,
 				      src_box ? &box : NULL);
 	if (!dloc.pResource || !sloc.pResource)
 		return;
+	if (dst_bp) {
+		UMD12_RESOURCE *dr = dst_bp->BaseAddress.UMD.hResource.pDrvPrivate;
+
+		if (dr && dr->surface_token)
+			umd12_cl_note_write(cl_of(hcl), dr->surface_token);
+	}
 	// DXMT's CopyTextureRegion aborts on two placed footprints.
 	if (dloc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
 	    sloc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
@@ -411,8 +422,11 @@ static void APIENTRY cl_res_copy12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE
 	umd12_count(UMD12_ST_COPY_RESOURCE, 1);
 	if (umd12_views_on)
 		umd12_tr_copy_resource(cl_of(hcl), "CopyResource", dst, 0, src, 0, 0);
-	if (dst && dst->inner && src && src->inner)
+	if (dst && dst->inner && src && src->inner) {
+		if (dst->surface_token)
+			umd12_cl_note_write(cl_of(hcl), dst->surface_token);
 		ID3D12GraphicsCommandList_CopyResource(cl_of(hcl)->inner, dst->inner, src->inner);
+	}
 }
 
 static void APIENTRY cl_copy_buf12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDIARG_BUFFER_PLACEMENT dst,
@@ -574,9 +588,12 @@ static void APIENTRY cl_resolve12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE 
 	umd12_count(UMD12_ST_RESOLVE, 1);
 	if (umd12_views_on)
 		umd12_tr_copy_resource(cl_of(hcl), "ResolveSubresource", dst, dst_sub, src, src_sub, fmt);
-	if (dst && dst->inner && src && src->inner)
+	if (dst && dst->inner && src && src->inner) {
+		if (dst->surface_token)
+			umd12_cl_note_write(cl_of(hcl), dst->surface_token);
 		ID3D12GraphicsCommandList_ResolveSubresource(
 			cl_of(hcl)->inner, dst->inner, dst_sub, src->inner, src_sub, fmt);
+	}
 }
 
 static volatile LONG bundle_logged;
@@ -656,6 +673,10 @@ static void APIENTRY cl_barrier12(D3D12DDI_HCOMMANDLIST hcl, UINT count,
 			dropped++;
 			continue;
 		}
+		if (s->Type == D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION)
+			umd12_cl_note_transition(cl_of(hcl), s->Transition.hResource.pDrvPrivate,
+						 batch[pending].Transition.StateBefore,
+						 batch[pending].Transition.StateAfter);
 		if (++pending == ARRAYSIZE(batch)) {
 			ID3D12GraphicsCommandList_ResourceBarrier(cl_of(hcl)->inner, pending, batch);
 			pending = 0;
@@ -883,6 +904,7 @@ static void APIENTRY cl_om_rtvs12(D3D12DDI_HCOMMANDLIST hcl, UINT count,
 	if (dsv)
 		hdsv.ptr = dsv->ptr;
 	umd12_count(UMD12_ST_RT_SETS, 1);
+	umd12_cl_note_rtvs(cl_of(hcl), count, rtvs, single_handle);
 	umd12_stat_most(UMD12_ST_RT_MOST, count);
 	umd12_first(UMD12_ST_RT_SETS, "OMSetRenderTargets count, single handle / depth", count,
 		    ((ULONG64)single_handle << 32) | (dsv != NULL));

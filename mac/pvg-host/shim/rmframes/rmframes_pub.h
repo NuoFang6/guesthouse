@@ -59,9 +59,9 @@ void rmf_pub_publish(rmf_pub *pub, uint32_t generation, int slot,
 uint64_t rmf_pub_publish_gpu(rmf_pub *pub, uint32_t generation, int slot,
                              uint64_t host_time, uint64_t signal_value);
 
-/* Second phase of a GPU-synchronized publish after GPU completion: if
- * `completed`, send to CPU-waiting readers (`signal_value` = 0) and record as
- * the newest frame for late joiners; always clear RMF_DRAWING. */
+/* On success send a completed frame (signal_value = 0) to CPU readers
+ * and to sync readers that missed this announcement and saw no newer one.
+ * Cache the result for late joiners. Always clear RMF_DRAWING. */
 void rmf_pub_complete_gpu(rmf_pub *pub, uint32_t generation, int slot,
                           uint64_t host_time, uint64_t sequence, bool completed);
 
@@ -85,6 +85,10 @@ void rmf_pub_counts(rmf_pub *pub, uint64_t *sent, uint64_t *dropped);
 
 /* How many readers there are now. */
 uint32_t rmf_pub_readers(rmf_pub *pub);
+
+/* Drawing thread. Hide cached and outstanding older pictures from new
+ * readers until a new draw is published. */
+void rmf_pub_defer(rmf_pub *pub);
 
 /* Messages taken and not acted on: malformed, from no reader, or a notice
  * where only readers' messages may come. A few are usual (a late RELEASE);

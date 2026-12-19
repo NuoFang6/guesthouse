@@ -28,6 +28,8 @@ typedef LONG NTSTATUS;
 #include "ruxnwddm_umd.h"
 #include "ruxnwddm_escape.h"
 #include "umd_trim.h"
+#include "umd_surfsync.h"
+#include "umd_framecap.h"
 
 // What the user-mode driver tells the kernel driver, through the
 // UMD_NOTE escape, so a run can see which processes made devices.
@@ -83,6 +85,14 @@ typedef struct umd_device {
 	struct umd_shader *vs;		// bound vertex shader and element layout
 	struct umd_layout *layout;
 	UMD11_STATS stats;
+	// Shared surfaces read/written in the current frame (umd_surfsync.c).
+	ULONG64 sync_reads[UMD_SURFSYNC_FRAME_MAX];
+	UINT sync_read_count;
+	ULONG64 sync_writes[UMD_SURFSYNC_FRAME_MAX];
+	UINT sync_write_count;
+	ULONG64 bound_opened_ps[16];
+	UINT bound_opened_mask;
+	struct umd_frame_cap frame_cap;	// umd_framecap.c
 } UMD_DEVICE;
 
 // A resource: its description and, when Windows needs one, its kernel

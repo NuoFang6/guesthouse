@@ -36,6 +36,13 @@
 #define UMD_ASYNC_TIMEOUT_MS	10000
 #define UMD_ASYNC_STOP_MS	30000
 
+struct umd_async_sync {
+	ULONG64 reads[UMD_SURFSYNC_FRAME_MAX];
+	UINT read_count;
+	ULONG64 writes[UMD_SURFSYNC_FRAME_MAX];
+	UINT write_count;
+};
+
 struct umd_async {
 	UMD_DEVICE *dev;
 	ID3D11DeviceContext3 *ctx3;
@@ -49,6 +56,7 @@ struct umd_async {
 	volatile LONG64 issued;		// latest seq with a queued GPU wait
 	volatile LONG64 signalled;	// latest seq signalled to kfence
 	HANDLE slot_ev[UMD_ASYNC_SLOTS];
+	struct umd_async_sync slot_sync[UMD_ASYNC_SLOTS];
 	HANDLE wake;
 	HANDLE room;
 	HANDLE ready;
@@ -202,6 +210,18 @@ static BOOL kernel_signal(struct umd_async *a, UINT64 v)
 	return FALSE;
 }
 
+static void release_slot_sync(struct umd_async_sync *ss)
+{
+	UINT i;
+
+	for (i = 0; i < ss->read_count; i++)
+		umd_surfsync_read_end(ss->reads[i]);
+	for (i = 0; i < ss->write_count; i++)
+		umd_surfsync_write_end(ss->writes[i]);
+	ss->read_count = 0;
+	ss->write_count = 0;
+}
+
 static DWORD WINAPI completer(void *arg)
 {
 	struct umd_async *a = arg;
@@ -232,6 +252,8 @@ static DWORD WINAPI completer(void *arg)
 		while (next < issued &&
 		       WaitForSingleObject(a->slot_ev[(next + 1) & (UMD_ASYNC_SLOTS - 1)], 0) == WAIT_OBJECT_0)
 			next++;
+		for (UINT64 s = signalled + 1; s <= next; s++)
+			release_slot_sync(&a->slot_sync[s & (UMD_ASYNC_SLOTS - 1)]);
 		while (!kernel_signal(a, next)) {
 			if (a->stop)
 				return 0;
@@ -257,6 +279,7 @@ static void forget(struct umd_async *a)
 	if (a->ctx3)
 		ID3D11DeviceContext3_Release(a->ctx3);
 	for (i = 0; i < UMD_ASYNC_SLOTS; i++) {
+		release_slot_sync(&a->slot_sync[i]);
 		if (a->slot_ev[i])
 			CloseHandle(a->slot_ev[i]);
 	}
@@ -392,10 +415,22 @@ BOOL umd_async_order_present(UMD_DEVICE *dev)
 	}
 	v = a->seq + 1;
 	ev = a->slot_ev[v & (UMD_ASYNC_SLOTS - 1)];
-	umd_lock(dev);
-	ResetEvent(ev);
-	ID3D11DeviceContext3_Flush1(a->ctx3, D3D11_CONTEXT_TYPE_ALL, ev);
-	umd_unlock(dev);
+	{
+		struct umd_async_sync *ss = &a->slot_sync[v & (UMD_ASYNC_SLOTS - 1)];
+
+		umd_lock(dev);
+		ss->read_count = dev->sync_read_count;
+		if (ss->read_count)
+			umd_copy(ss->reads, dev->sync_reads, ss->read_count * sizeof(ss->reads[0]));
+		ss->write_count = dev->sync_write_count;
+		if (ss->write_count)
+			umd_copy(ss->writes, dev->sync_writes, ss->write_count * sizeof(ss->writes[0]));
+		dev->sync_read_count = 0;
+		dev->sync_write_count = 0;
+		ResetEvent(ev);
+		ID3D11DeviceContext3_Flush1(a->ctx3, D3D11_CONTEXT_TYPE_ALL, ev);
+		umd_unlock(dev);
+	}
 
 	kernel_value = v + 1;
 	umd_zero(&w, sizeof(w));
@@ -408,6 +443,7 @@ BOOL umd_async_order_present(UMD_DEVICE *dev)
 		if (!InterlockedExchange(&said, 1))
 			umd_logf("umd async: FAILED to order present (hr=%x); waited instead", (ULONG64)(ULONG)hr);
 		WaitForSingleObject(ev, UMD_ASYNC_TIMEOUT_MS);
+		release_slot_sync(&a->slot_sync[v & (UMD_ASYNC_SLOTS - 1)]);
 		return TRUE;
 	}
 	a->seq = v;
@@ -434,6 +470,7 @@ void umd_async_stop(UMD_DEVICE *dev)
 	dev->async = NULL;
 	umd_logf("umd async: ends: %u presents, %u bound waits, %u timeouts, %u failed signals",
 		 (ULONG64)a->marks, (ULONG64)a->bound_waits, (ULONG64)a->timeouts, (ULONG64)a->signal_failures);
+	umd_surfsync_log_stats("d3d11");
 	if (WaitForSingleObject(a->thread, UMD_ASYNC_STOP_MS) != WAIT_OBJECT_0) {
 		umd_logf("umd async: completer did not exit cleanly; left running");
 		return;

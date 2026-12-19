@@ -4,6 +4,185 @@
 
 #include "umd12_trace.h"
 
+// Track shared display surfaces written/released by a command list (umd_surfsync.c).
+void umd12_cl_note_write(UMD12_COMMAND_LIST *cl, ULONG64 token)
+{
+	UINT i;
+
+	if (!cl || !token)
+		return;
+	for (i = 0; i < cl->write_token_count; i++)
+		if (cl->write_tokens[i] == token)
+			return;
+	if (cl->write_token_count < UMD12_CL_SYNC_MAX)
+		cl->write_tokens[cl->write_token_count++] = token;
+}
+
+void umd12_cl_note_release(UMD12_COMMAND_LIST *cl, ULONG64 token)
+{
+	UINT i;
+
+	if (!cl || !token)
+		return;
+	for (i = 0; i < cl->release_token_count; i++)
+		if (cl->release_tokens[i] == token)
+			return;
+	if (cl->release_token_count < UMD12_CL_SYNC_MAX)
+		cl->release_tokens[cl->release_token_count++] = token;
+}
+
+void umd12_cl_note_transition(UMD12_COMMAND_LIST *cl, const UMD12_RESOURCE *r,
+			      D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+{
+	if (!cl || !r || !r->surface_token)
+		return;
+	if (after & (D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_COPY_DEST |
+		     D3D12_RESOURCE_STATE_RESOLVE_DEST | D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+		umd12_cl_note_write(cl, r->surface_token);
+	if (after == D3D12_RESOURCE_STATE_PRESENT && before != D3D12_RESOURCE_STATE_PRESENT)
+		umd12_cl_note_release(cl, r->surface_token);
+}
+
+void umd12_surf_rtv_set(UMD12_DEVICE *dev, SIZE_T cpu_ptr, ULONG64 token)
+{
+	LONG i, n;
+
+	if (!dev || !cpu_ptr)
+		return;
+	if (!token && !dev->surf_rtv_count)
+		return;
+	AcquireSRWLockExclusive(&dev->surf_rtv_lock);
+	if (!dev->rtv_inc && dev->inner)
+		dev->rtv_inc = ID3D12Device_GetDescriptorHandleIncrementSize(dev->inner,
+									     D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	n = dev->surf_rtv_count;
+	for (i = 0; i < n; i++) {
+		if (dev->surf_rtvs[i].cpu_ptr == cpu_ptr) {
+			if (token) {
+				dev->surf_rtvs[i].token = token;
+			} else {
+				dev->surf_rtvs[i] = dev->surf_rtvs[--n];
+				dev->surf_rtv_count = n;
+			}
+			ReleaseSRWLockExclusive(&dev->surf_rtv_lock);
+			return;
+		}
+	}
+	if (token && n < UMD12_SURF_RTV_MAX) {
+		dev->surf_rtvs[n].cpu_ptr = cpu_ptr;
+		dev->surf_rtvs[n].token = token;
+		dev->surf_rtv_count = n + 1;
+	}
+	ReleaseSRWLockExclusive(&dev->surf_rtv_lock);
+}
+
+void umd12_surf_rtv_copy_simple(UMD12_DEVICE *dev, SIZE_T dst, SIZE_T src, UINT count)
+{
+	UINT i;
+	UINT inc;
+
+	if (!dev || !count || !dev->surf_rtv_count)
+		return;
+	inc = dev->rtv_inc;
+	if (!inc)
+		return;
+	for (i = 0; i < count; i++) {
+		SIZE_T s = src + (SIZE_T)i * inc;
+		ULONG64 tok = 0;
+		LONG j;
+
+		AcquireSRWLockShared(&dev->surf_rtv_lock);
+		for (j = 0; j < dev->surf_rtv_count; j++) {
+			if (dev->surf_rtvs[j].cpu_ptr == s) {
+				tok = dev->surf_rtvs[j].token;
+				break;
+			}
+		}
+		ReleaseSRWLockShared(&dev->surf_rtv_lock);
+		if (tok)
+			umd12_surf_rtv_set(dev, dst + (SIZE_T)i * inc, tok);
+	}
+}
+
+void umd12_cl_note_rtv(UMD12_COMMAND_LIST *cl, SIZE_T cpu_ptr)
+{
+	UMD12_DEVICE *dev;
+	ULONG64 tok = 0;
+	LONG i;
+
+	if (!cl || !cpu_ptr || !(dev = cl->dev) || !dev->surf_rtv_count)
+		return;
+	AcquireSRWLockShared(&dev->surf_rtv_lock);
+	for (i = 0; i < dev->surf_rtv_count; i++) {
+		if (dev->surf_rtvs[i].cpu_ptr == cpu_ptr) {
+			tok = dev->surf_rtvs[i].token;
+			break;
+		}
+	}
+	ReleaseSRWLockShared(&dev->surf_rtv_lock);
+	if (tok)
+		umd12_cl_note_write(cl, tok);
+}
+
+void umd12_cl_note_rtvs(UMD12_COMMAND_LIST *cl, UINT count, const D3D12DDI_CPU_DESCRIPTOR_HANDLE *rtvs,
+			BOOL single_handle)
+{
+	UINT i;
+
+	if (!cl || !count || !rtvs || !cl->dev || !cl->dev->surf_rtv_count)
+		return;
+	if (single_handle) {
+		UINT inc = cl->dev->rtv_inc;
+
+		for (i = 0; i < count; i++)
+			umd12_cl_note_rtv(cl, (SIZE_T)rtvs[0].ptr + (SIZE_T)i * inc);
+	} else {
+		for (i = 0; i < count; i++)
+			umd12_cl_note_rtv(cl, (SIZE_T)rtvs[i].ptr);
+	}
+}
+
+void umd12_q_write_acquire(UMD12_COMMAND_QUEUE *q, ULONG64 token)
+{
+	UINT i;
+
+	if (!q || !token)
+		return;
+	for (i = 0; i < q->active_write_count; i++)
+		if (q->active_writes[i] == token)
+			return;
+	if (q->active_write_count >= UMD12_Q_SYNC_MAX)
+		return;
+	umd_surfsync_write_begin(token);
+	q->active_writes[q->active_write_count++] = token;
+}
+
+void umd12_q_write_release(UMD12_COMMAND_QUEUE *q, ULONG64 token, UINT64 mark_v)
+{
+	UINT i;
+
+	if (!q || !token)
+		return;
+	for (i = 0; i < q->active_write_count; i++) {
+		if (q->active_writes[i] == token) {
+			q->active_writes[i] = q->active_writes[--q->active_write_count];
+			umd12_async_release_write(q, token, mark_v);
+			return;
+		}
+	}
+}
+
+void umd12_q_write_release_all(UMD12_COMMAND_QUEUE *q)
+{
+	UINT i;
+
+	if (!q)
+		return;
+	for (i = 0; i < q->active_write_count; i++)
+		umd_surfsync_write_end(q->active_writes[i]);
+	q->active_write_count = 0;
+}
+
 // Synchronous submissions and signals wait here. RUXNUMD_FRAME_STATS counts the time.
 void umd12_queue_drain(UMD12_COMMAND_QUEUE *q)
 {
@@ -58,9 +237,19 @@ static void APIENTRY q_execute12(D3D12DDI_HCOMMANDQUEUE hq, UINT count,
 	} stack;
 	void *heap = NULL;
 	BOOL views;
+	UINT i, j;
+	UINT64 mark_v;
 
 	if (!q || !q->inner || !count || !lists)
 		return;
+	for (i = 0; i < count; i++) {
+		UMD12_COMMAND_LIST *cl = lists[i].pDrvPrivate;
+
+		if (!cl)
+			continue;
+		for (j = 0; j < cl->write_token_count; j++)
+			umd12_q_write_acquire(q, cl->write_tokens[j]);
+	}
 	// DXMT starts a commit per ExecuteCommandLists. Preserve the whole
 	// batch, borrowing the same scratch for the optional trace first.
 	if (count > ARRAYSIZE(stack.inner)) {
@@ -93,8 +282,17 @@ static void APIENTRY q_execute12(D3D12DDI_HCOMMANDQUEUE hq, UINT count,
 	// The runtime signals its fences through the queue's kernel context,
 	// which this work does not pass through: drained here, or, under
 	// RUXNUMD_ASYNC_SUBMIT=1, marked in that context (umd12_async.c).
-	if (!umd12_async_mark(q))
+	mark_v = umd12_async_mark(q);
+	if (!mark_v)
 		umd12_queue_drain(q);
+	for (i = 0; i < count; i++) {
+		UMD12_COMMAND_LIST *cl = lists[i].pDrvPrivate;
+
+		if (!cl)
+			continue;
+		for (j = 0; j < cl->release_token_count; j++)
+			umd12_q_write_release(q, cl->release_tokens[j], mark_v ? mark_v : q->internal_value);
+	}
 }
 
 static void APIENTRY q_signal_fence12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDIARG_FENCE_OPERATION *op)

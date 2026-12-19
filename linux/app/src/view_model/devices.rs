@@ -66,7 +66,7 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     area.guest = guest(app, machine, status, facts);
     area.machine = facts.map(|facts| remove(machine, status, facts, asked, state.removing.is_some()));
     area.apps = (machine.kind == Kind::Windows).then(|| apps::apps(machine, &state.apps));
-    area.usb = Some(usb(machine, status, state.usb.facts.as_ref(), asked));
+    area.usb = Some(usb(machine, status, &state.usb, asked));
     area.plugins = plugins::card(machine, &state.plugins, asked);
     area.security = Some(CardVm {
         title: "Security".to_owned(),
@@ -489,26 +489,70 @@ fn remove(
 fn usb(
     machine: &Machine,
     status: &Status,
-    facts: Option<&crate::actions::devices::usb::UsbFacts>,
+    state: &crate::actions::devices::usb::UsbState,
     asked: Option<&Asked>,
 ) -> CardVm<DevicesRow> {
     let running = status.state == State::Running;
-    let facts = facts.filter(|facts| facts.machine == machine.id);
+    let facts = state.facts.as_ref().filter(|facts| facts.machine == machine.id);
     let mut rows: Vec<DevicesRow> = Vec::new();
     for device in facts.map(|facts| facts.devices.as_slice()).unwrap_or_default() {
         let mut notes = vec![format!("{}:{}", device.vendor, device.product)];
-        if !device.roles.is_empty() {
-            notes.push(format!("This PC is using it: {}", device.roles.join(", ")));
+        notes.extend(device.functions.iter().map(|f| f.label().to_owned()));
+        // The functions say more than the sound role does, so it is left out beside them.
+        let functions = !device.functions.is_empty();
+        let roles: Vec<&str> =
+            device.roles.iter().map(String::as_str).filter(|role| !(functions && *role == "sound")).collect();
+        if !roles.is_empty() {
+            notes.push(format!("This PC is using it: {}", roles.join(", ")));
         }
         let id = device.qemu_id();
         let inside = facts.is_some_and(|facts| facts.attached.contains(&id));
-        let mut row = note(&format!("usb-{id}"), &device.name, &notes.join(". "), "");
+        let separator = if device.functions.is_empty() { ". " } else { " · " };
+        let alias =
+            facts.and_then(|f| f.labels.get(&id)).map(|a| a.text.as_str()).filter(|name| !name.is_empty());
+        if alias.is_some() {
+            notes.push(device.name.clone());
+        }
+        let editor =
+            state.editing.as_ref().filter(|edit| edit.machine == machine.id && &edit.device == device);
+        let mut row = note(&format!("usb-{id}"), alias.unwrap_or(&device.name), &notes.join(separator), "");
+        if !inside && device.instance.is_some() {
+            let label = if editor.is_some() { "Close" } else { "Read only" };
+            row.buttons.push(button(label, DevicesAction::UsbInfo(id.clone()), !state.saving));
+        }
         row.buttons.push(if inside {
             button("Detach", DevicesAction::DetachUsb(id), running)
         } else {
-            button("Attach", DevicesAction::AttachUsb(id), running)
+            button("Attach", DevicesAction::AttachUsb(id), running && editor.is_none())
         });
         rows.push(DevicesRow::Note(row));
+        if let Some(edit) = editor
+            && let Some(instance) = device.instance
+        {
+            use guesthouse_app_core::usb::alias::checked_alias;
+            use guesthouse_ui::areas::devices::{DevicesField, FieldVm};
+            let field = DevicesField::UsbAlias(instance);
+            let value = checked_alias(&edit.text);
+            let changed = value.as_deref().is_ok_and(|name| name != alias.unwrap_or_default());
+            let button_label = if edit.text.trim().is_empty() && alias.is_some() { "Reset" } else { "Save" };
+            let scope = if edit.persistent { "Local to this VM" } else { "This connection only" };
+            let classes =
+                device.interface_classes.iter().map(|n| format!("{n:02x}")).collect::<Vec<_>>().join(", ");
+            let classes = if classes.is_empty() { "Unknown" } else { classes.as_str() };
+            rows.push(DevicesRow::Field(FieldVm {
+                field,
+                title: "Alias".into(),
+                subtitle: scope.into(),
+                info: format!(
+                    "USB interface classes {classes}. Clear the alias to restore the device name. \
+                     Editing the alias keeps the device on this PC and sends nothing to the VM."
+                ),
+                value: edit.text.clone(),
+                placeholder: "Device name".into(),
+                button: button(button_label, DevicesAction::Take(field), changed && !state.saving),
+                error: value.err().map(|err| err.0),
+            }));
+        }
     }
     if facts.is_some() && rows.is_empty() {
         rows.push(DevicesRow::Note(note("usb-none", "Nothing is plugged in", "", "")));

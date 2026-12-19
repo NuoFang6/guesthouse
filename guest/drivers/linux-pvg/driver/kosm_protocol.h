@@ -196,6 +196,8 @@ enum kosm_op {
    KOSM_OP_TIME_SAMPLE = 0x18, /* not needed since 1.1 (clock line) */
    KOSM_OP_CAPTURE = 0x19,
    KOSM_OP_CHUNKS_READY = 0x1a,
+   /* context ring: cross-context GPU wait (KOSM_FEATURE_QUEUE_WAIT_CTX) */
+   KOSM_OP_QUEUE_WAIT_CTX = 0x1b, /* kosm_queue_wait_ctx */
 
    /* kernel ring (final) */
    KOSM_OP_K_CTX_OPEN = 0x30,
@@ -351,10 +353,19 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
  * pixels arg zero is SDR (G22 P709); arg one is ST 2084 with BT.2020 RGB.
  * BGRA8 SDR and FP16 linear scRGB retain the original arg zero. */
 #define KOSM_FEATURE_SURFACE_HDR10     (1u << 17)
-#define KOSM_SHOW_PQ                   1u
+#define KOSM_SHOW_PQ                   (1u << 0)
+/* K_SHOW arg bit 1: record is struct kosm_k_show_wait, carrying a producer
+ * queue commit that the display export waits for on the GPU. */
+#define KOSM_SHOW_WAIT_COMMIT          (1u << 1)
 /* Variable-geometry acceleration structure builds and inline ray queries. */
 #define KOSM_FEATURE_RAY_QUERY         (1u << 18)
 #define KOSM_FEATURE_MESH_RANGE        (1u << 19)
+/* K_SHOW accepts KOSM_SHOW_WAIT_COMMIT (struct kosm_k_show_wait). */
+#define KOSM_FEATURE_SHOW_WAIT         (1u << 20)
+/* Context ring accepts KOSM_OP_QUEUE_WAIT_CTX (struct kosm_queue_wait_ctx). */
+#define KOSM_FEATURE_QUEUE_WAIT_CTX    (1u << 21)
+/* Control-plane IRQ coalescing via kosm_kernel_block.irq_state. */
+#define KOSM_FEATURE_IRQ_ARMED         (1u << 22)
 #define KOSM_FEATURE_LOGIC_OP          (1u << 23) /* render/mesh arg bits 4..8 */
 
 struct kosm_caps {
@@ -452,6 +463,16 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_device_page) <= KOSM_HOST_PAGE, "one page"
 #define KOSM_WAIT_CONSUMED (1u << 4) /* a thread waits for ring or chunk room (1.1) */
 #define KOSM_WAIT_CLOSE  (1u << 5) /* the kernel waits for closed or free_done (1.1) */
 
+/* kosm_kernel_block.irq_state (KOSM_FEATURE_IRQ_ARMED): 3-state self-negotiating
+ * MSI vector 2 coalescing.
+ *   0 (LEGACY): old guest; helper raises vector 2 unconditionally.
+ *   1 (ARMED):  guest is ready for vector 2; helper CAS 1 -> 2 and raises once.
+ *   2 (FIRED):  helper already raised vector 2; further raises are coalesced
+ *               until the guest stores 1 + full barrier before draining. */
+#define KOSM_IRQ_LEGACY 0u
+#define KOSM_IRQ_ARMED  1u
+#define KOSM_IRQ_FIRED  2u
+
 /* kosm_kernel_block.modes[]: as many as its line has room for */
 #define KOSM_MODES_MOST 12u
 
@@ -480,12 +501,13 @@ KOSM_STATIC_ASSERT(offsetof(struct kosm_kernel_ctx, closed) == 164, "kctx");
 KOSM_STATIC_ASSERT(sizeof(struct kosm_kernel_ctx) == 2 * KOSM_LINE, "kernel ctx lines");
 
 struct kosm_kernel_block {
-   /* line 0: kernel-written at probe */
+   /* line 0: kernel-written at probe; irq_state shared at runtime */
    uint32_t magic;
    uint32_t version;
    uint32_t kring_offset;     /* bytes from the block's start */
    uint32_t kring_size;       /* bytes, power of two */
-   uint32_t pad0[28];
+   uint32_t irq_state;        /* KOSM_IRQ_* (KOSM_FEATURE_IRQ_ARMED) */
+   uint32_t pad0[27];
    /* line 1: kernel-written */
    uint64_t kring_head;
    uint64_t pad1[15];
@@ -506,6 +528,7 @@ struct kosm_kernel_block {
    struct kosm_kernel_ctx ctx[KOSM_MAX_CONTEXTS];
    /* then the kernel ring at kring_offset */
 };
+KOSM_STATIC_ASSERT(offsetof(struct kosm_kernel_block, irq_state) == 16, "kb");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_kernel_block, kring_head) == 128, "kb");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_kernel_block, kring_tail) == 256, "kb");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_kernel_block, shown_seq) == 264, "kb");
@@ -759,6 +782,27 @@ struct kosm_k_show {
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_k_show) == 32, "k show");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_k_show, seq) == 24, "ks");
+
+/* KOSM_OP_K_SHOW with KOSM_SHOW_WAIT_COMMIT (arg bit 1): sent only to a
+ * helper with KOSM_FEATURE_SHOW_WAIT. Extends kosm_k_show with a producer
+ * queue commit that the display export waits for on the GPU before reading
+ * the surface. If wait_commit_no is 0, or the context is gone, reopened
+ * (open_serial mismatch), refused, or already completed through
+ * wait_commit_no, the helper shows the surface without a GPU wait. */
+struct kosm_k_show_wait {
+   struct kosm_k_show show;
+   uint32_t wait_ctx;         /* 0..KOSM_MAX_CONTEXTS-1 */
+   uint32_t wait_queue;       /* 0..KOSM_MAX_QUEUES-1 */
+   struct kosm_u64 wait_commit_no; /* 0: no wait; else commit_no on queue */
+   uint32_t wait_open_serial; /* K_CTX_OPEN.open_serial of wait_ctx */
+   uint32_t pad;              /* must be 0 */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_k_show_wait) == 56, "k show wait");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_k_show_wait, wait_ctx) == 32, "ksw");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_k_show_wait, wait_queue) == 36, "ksw");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_k_show_wait, wait_commit_no) == 40, "ksw");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_k_show_wait, wait_open_serial) == 48, "ksw");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_k_show_wait, pad) == 52, "ksw");
 
 /* KOSM_OP_K_DISPLAY, arg = 0 (1.8): whose the display is from now on. Sent
  * only to a helper with KOSM_FEATURE_DISPLAY_ALL. With take 1 the guest

@@ -1,6 +1,7 @@
 //! The words typed after `guesthouse-vm`, by hand like the other programs here.
 
 use super::{Problem, USAGE};
+use crate::host::HostUse;
 use std::fmt;
 
 const NO_WAIT: &str = "--no-wait";
@@ -102,6 +103,8 @@ pub(super) enum Command<'a> {
         json: bool,
     },
     Share,
+    /// What this PC is for, or none to ask.
+    HostRam(Option<&'a str>),
     McpScreen(&'a str),
     McpPair {
         machine: &'a str,
@@ -289,6 +292,16 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Pr
         "share" => {
             Split::new(command, rest, &[], &[])?.exactly(command, "", 0)?;
             Ok(Command::Share)
+        }
+        "host-ram" => {
+            let split = Split::new(command, rest, &[], &[])?;
+            match split.words.as_slice() {
+                [] => Ok(Command::HostRam(None)),
+                [word] if HostUse::from_word(word).is_some() => Ok(Command::HostRam(Some(word))),
+                _ => {
+                    Err(mistake(format!("{command} takes desktop or server, or nothing to say which it is.")))
+                }
+            }
         }
         "mcp-screen" => {
             let split = Split::new(command, rest, &[], &[])?;

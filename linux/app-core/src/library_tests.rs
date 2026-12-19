@@ -1,6 +1,6 @@
 //! More of what removing a machine does.
 
-use crate::library::delete;
+use crate::library::{delete, remove_entry};
 use crate::machine::Machine;
 use crate::testing::{Scratch, scratch_context};
 use std::fs;
@@ -42,4 +42,43 @@ fn a_disk_that_a_vm_outside_the_app_has_open_is_not_deleted() {
     assert!(disk.exists());
     delete(&context, &held).unwrap();
     assert!(!folder.exists());
+}
+
+#[test]
+fn a_new_machine_with_a_removed_ones_id_has_none_of_its_usb_aliases() {
+    use crate::usb::alias::{aliases, save_alias};
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.usb_devices = scratch.path("usb");
+    for (field, value) in [
+        ("busnum", "1"),
+        ("devnum", "7"),
+        ("idVendor", "abcd"),
+        ("idProduct", "0001"),
+        ("serial", "unit-0042"),
+    ] {
+        scratch.write(&format!("usb/1-1/{field}"), value);
+    }
+    let device = crate::usb::usb_devices(&context).pop().unwrap();
+    let alias = |machine: &Machine| {
+        aliases(&context, machine, std::slice::from_ref(&device))[&device.qemu_id()].text.clone()
+    };
+    // One owns its files, so it is deleted, and the other's are elsewhere, so only its entry goes.
+    let folder = context.paths.machines.join("owned");
+    fs::create_dir_all(&folder).unwrap();
+    let (disk, vars) = (folder.join("disk.qcow2"), folder.join("vars.fd"));
+    fs::write(&disk, "d").unwrap();
+    fs::write(&vars, "v").unwrap();
+    let owned = Machine::new("owned", "Owned", &disk.to_string_lossy(), &vars.to_string_lossy());
+    let elsewhere = Machine::new("far", "Far", "/elsewhere/disk.qcow2", "/elsewhere/vars.fd");
+    type Removal = fn(&crate::context::Context, &Machine) -> crate::Result<()>;
+    let removals: [(&Machine, Removal); 2] = [(&owned, delete), (&elsewhere, remove_entry)];
+    for (machine, remove) in removals {
+        machine.save(&context).unwrap();
+        save_alias(&context, machine, &device, "Desk sensor", true).unwrap();
+        assert_eq!(alias(machine), "Desk sensor");
+        remove(&context, machine).unwrap();
+        assert!(!machine.folder(&context).exists());
+        assert_eq!(alias(machine), "", "{} took its aliases with it", machine.id);
+    }
 }

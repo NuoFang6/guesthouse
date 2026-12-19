@@ -18,7 +18,8 @@ case ${2:-} in
     post-stop)
         systemctl stop "guesthouse-daemon-$vmid" 2>/dev/null
         systemctl reset-failed "guesthouse-daemon-$vmid" 2>/dev/null
-        rm -f "/dev/shm/gpupv-ram.$vmid" "/dev/shm/gpupv-window.$vmid"
+        rm -f "/dev/shm/gpupv-ram.$vmid" "/dev/shm/gpupv-window.$vmid" "/run/guesthouse-pve/$vmid/ram" "/run/guesthouse-pve/$vmid/window"
+        rmdir "/run/guesthouse-pve/$vmid" 2>/dev/null || true
         say ". Its daemon's unit, guesthouse-daemon-$vmid, is stopped, and its memory files in /dev/shm are gone. The sockets in the user's run folder stay until the next start." post-stop ;;
 esac
 exit 0

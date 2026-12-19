@@ -121,6 +121,7 @@ static void pvg_flip_end(struct pvg_device *pvg, bool hold)
 		return;
 	pvg->flip_event = NULL;
 	pvg->flip_kicked = false;
+	pvg->flip_async = false;
 	pvg->vrr_holding = false;
 	pvg->flip_end_seq = drm_crtc_accurate_vblank_count(&pvg->crtc) + (hold ? 1 : 0);
 	/* The vblank reference was taken when the flip was set to wait. */
@@ -152,6 +153,7 @@ static void pvg_flip_end_at(struct pvg_device *pvg, ktime_t when)
 	}
 	pvg->flip_event = NULL;
 	pvg->flip_kicked = false;
+	pvg->flip_async = false;
 	pvg->vrr_holding = false;
 	pvg->flip_end_seq = drm_crtc_vblank_count(&pvg->crtc);
 	tv = ktime_to_timespec64(when);
@@ -225,9 +227,9 @@ void pvg_kms_frame_kicked(struct pvg_device *pvg)
 		 * finds the count past the kick's and ends the flip at once,
 		 * stamped with that tick.
 		 */
-		if (flip == PVG_FLIP_SHOWN_PACED && !pvg->flip_vrr && flip_grace_us &&
-		    pvg->flip_kick_seq == seq && seq > pvg->flip_end_seq && since >= 0 &&
-		    since <= min_t(s64, flip_grace_us, vblank->framedur_ns / 4000)) {
+		if (flip == PVG_FLIP_SHOWN_PACED && !pvg->flip_vrr && !pvg->flip_async &&
+		    flip_grace_us && pvg->flip_kick_seq == seq && seq > pvg->flip_end_seq &&
+		    since >= 0 && since <= min_t(s64, flip_grace_us, vblank->framedur_ns / 4000)) {
 			pvg->flip_kick_seq = seq - 1;
 			pvg->flips.late_kick++;
 		}
@@ -246,6 +248,11 @@ void pvg_kms_frame_shown(struct pvg_device *pvg)
 		bool hold = flip == PVG_FLIP_SHOWN_PACED;
 
 		pvg->flips.by_irq++;
+		if (pvg->flip_async) {
+			pvg_flip_end(pvg, false);
+			spin_unlock_irqrestore(&pvg->drm.event_lock, flags);
+			return;
+		}
 		if (pvg->flip_vrr && vrr_floor) {
 			pvg_vrr_shown(pvg);
 			spin_unlock_irqrestore(&pvg->drm.event_lock, flags);
@@ -303,15 +310,17 @@ static void pvg_flip_timeout(struct timer_list *timer)
 void pvg_flip_take(struct pvg_device *pvg, struct drm_crtc_state *state)
 {
 	bool vrr_now = pvg_vrr_now(pvg, state);
+	bool async_now = state->async_flip;
 
-	if (flip == PVG_FLIP_TIMER && !vrr_now)
+	if (flip == PVG_FLIP_TIMER && !vrr_now && !async_now)
 		return;
 	spin_lock_irq(&pvg->drm.event_lock);
 	if (state->event && !pvg->flip_event && !drm_crtc_vblank_get(&pvg->crtc)) {
 		pvg->flip_event = state->event;
 		pvg->flip_kicked = false;
-		pvg->flip_vrr = vrr_now;
-		if (vrr_now)
+		pvg->flip_vrr = vrr_now && !async_now;
+		pvg->flip_async = async_now;
+		if (pvg->flip_vrr)
 			pvg->vrr_period_ns = drm_crtc_vblank_crtc(&pvg->crtc)->framedur_ns;
 		state->event = NULL;
 	}
@@ -333,7 +342,7 @@ void pvg_flip_cancel(struct pvg_device *pvg)
  */
 bool pvg_flip_commit_waits(struct pvg_device *pvg, const struct drm_crtc_state *state)
 {
-	return flip == PVG_FLIP_SHOWN || pvg_vrr_now(pvg, state);
+	return flip == PVG_FLIP_SHOWN || pvg_vrr_now(pvg, state) || state->async_flip;
 }
 
 /* With vrr on, the connector says it can do adaptive sync. Before the device is registered. */
