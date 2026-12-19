@@ -178,6 +178,13 @@ pub fn run(context: &Context, id: &str, args: &[String]) -> Result<(), String> {
     vcpu_control::watch::<Controller>(context, id, args)
 }
 
+/// A thread's demand from its schedstat, in nanoseconds: its time on a CPU and its time waiting in
+/// the run queue for one. A vCPU kept waiting on a narrow set still wants a CPU, so both count.
+fn demand(schedstat: &str) -> Option<u64> {
+    let mut numbers = schedstat.split_whitespace().map(|number| number.parse::<u64>().ok());
+    numbers.next()??.checked_add(numbers.next()??)
+}
+
 #[derive(Default)]
 struct Demand {
     previous: Option<u64>,
@@ -187,15 +194,15 @@ struct Demand {
 }
 
 impl Demand {
-    /// Measure only these vCPU threads. Hysteresis is relative to this machine's
-    /// eligible cache group. Discard a stale interval, e.g. across suspend.
-    fn sample(&mut self, runtime: Option<u64>, elapsed: Duration, capacity: usize) -> bool {
+    /// Measure only these vCPU threads, by their [`demand`]. Hysteresis is relative to this
+    /// machine's eligible cache group. Discard a stale interval, e.g. across suspend.
+    fn sample(&mut self, total: Option<u64>, elapsed: Duration, capacity: usize) -> bool {
         let prior = self.previous;
-        self.previous = runtime;
-        let used = prior.zip(runtime).and_then(|(old, new)| new.checked_sub(old));
+        self.previous = total;
+        let used = prior.zip(total).and_then(|(old, new)| new.checked_sub(old));
         let fresh = (SHORTEST_SAMPLE..=LONGEST_SAMPLE).contains(&elapsed);
         let Some(ns) = used.filter(|_| capacity > 0 && fresh) else {
-            *self = Self { previous: runtime, ..Default::default() };
+            *self = Self { previous: total, ..Default::default() };
             return false;
         };
         let fraction = ns as f64 / elapsed.as_nanos() as f64 / capacity as f64;
@@ -279,15 +286,14 @@ impl Policy for Controller {
             self.look(context, machine, first)?;
         }
         self.refresh -= 1;
-        let runtime = if choice.automatic && !self.cache.is_empty() {
+        let wanted = if choice.automatic && !self.cache.is_empty() {
             threads.iter().try_fold(0u64, |sum, t| {
-                let line = fs::read_to_string(t.path.join("schedstat")).ok()?;
-                sum.checked_add(line.split_whitespace().next()?.parse().ok()?)
+                sum.checked_add(demand(&fs::read_to_string(t.path.join("schedstat")).ok()?)?)
             })
         } else {
             None
         };
-        let narrow = self.demand.sample(runtime, elapsed, self.cache.len());
+        let narrow = self.demand.sample(wanted, elapsed, self.cache.len());
         let mask = if narrow { &self.cache } else { &self.eligible };
         let why = if narrow {
             "Larger L3 active"
@@ -295,7 +301,7 @@ impl Policy for Controller {
             "Too few free larger-L3 threads"
         } else if choice.automatic && self.cache.is_empty() {
             "No distinct larger L3"
-        } else if choice.automatic && runtime.is_none() {
+        } else if choice.automatic && wanted.is_none() {
             "No load sample"
         } else {
             "Normal placement"
@@ -331,6 +337,36 @@ mod tests {
             assert!(!rule.sample(Some(10), Duration::from_secs(20), capacity));
         }
     }
+    /// Whether Automatic is narrow after these seconds, each the vCPUs' time on a CPU and waiting.
+    fn narrow_after(seconds: &[(u64, u64)], capacity: usize) -> bool {
+        let second = Duration::from_secs(1);
+        let mut rule = Demand::default();
+        let mut narrow = rule.sample(demand("0 0 0"), second, capacity);
+        let (mut on_cpu, mut waiting) = (0u64, 0u64);
+        for (more_on_cpu, more_waiting) in seconds {
+            (on_cpu, waiting) = (on_cpu + more_on_cpu, waiting + more_waiting);
+            narrow = rule.sample(demand(&format!("{on_cpu} {waiting} 0\n")), second, capacity);
+        }
+        narrow
+    }
+
+    #[test]
+    fn a_vcpu_waiting_for_a_cpu_counts_as_demand() {
+        assert_eq!(demand("100 50 7\n"), Some(150));
+        assert_eq!(demand("100\n"), None);
+        const SECOND: u64 = 1_000_000_000;
+        const MOST_OF_FOUR: u64 = 3_400_000_000;
+        let quiet = [(SECOND, 0); QUIET_SAMPLES as usize];
+        assert!(narrow_after(&quiet, 4));
+        let waiting = [(MOST_OF_FOUR, MOST_OF_FOUR); BUSY_SAMPLES as usize];
+        assert!(!narrow_after(&[quiet.as_slice(), &waiting].concat(), 4));
+        let alone = [(MOST_OF_FOUR, 0); BUSY_SAMPLES as usize];
+        assert!(
+            narrow_after(&[quiet.as_slice(), &alone].concat(), 4),
+            "85% on a CPU is neither quiet nor busy"
+        );
+    }
+
     #[test]
     fn counts_only_complete_sibling_pairs() {
         let tmp = crate::testing::Scratch::new();
