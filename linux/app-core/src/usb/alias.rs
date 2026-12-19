@@ -11,6 +11,13 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
+/// The longest alias, in characters, so it fits a device row.
+const ALIAS_MAX_CHARS: usize = 40;
+/// A shorter serial is too likely to be shared by other units to tell them apart.
+const SERIAL_MIN_BYTES: usize = 4;
+/// The longest serial taken to tell units apart.
+const SERIAL_MAX_BYTES: usize = 256;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Alias {
     pub text: String,
@@ -22,8 +29,8 @@ pub fn checked_alias(value: &str) -> Result<String> {
         return Err(Failure::new("Use a single line without hidden controls."));
     }
     let text = value.trim();
-    if text.chars().count() > 40 {
-        return Err(Failure::new("Use at most 40 characters."));
+    if text.chars().count() > ALIAS_MAX_CHARS {
+        return Err(Failure::new(format!("Use at most {ALIAS_MAX_CHARS} characters.")));
     }
     Ok(text.into())
 }
@@ -38,8 +45,8 @@ fn keys(context: &Context, machine: &Machine, devices: &[UsbDevice]) -> BTreeMap
         let Ok(meta) = fs::metadata(&folder) else { continue };
         let Some(device) = devices.iter().find(|d| d.instance == Some(meta.ino())) else { continue };
         let serial = sysfs_text(&folder.join("serial"));
-        if serial.len() < 4
-            || serial.len() > 256
+        if serial.len() < SERIAL_MIN_BYTES
+            || serial.len() > SERIAL_MAX_BYTES
             || serial.chars().any(char::is_control)
             || serial.bytes().all(|b| b == serial.as_bytes()[0])
             || matches!(
@@ -63,7 +70,7 @@ fn keys(context: &Context, machine: &Machine, devices: &[UsbDevice]) -> BTreeMap
             digest.update(component.as_bytes());
             digest.update([0]);
         }
-        let mut key = String::with_capacity(64);
+        let mut key = String::new();
         for b in digest.finalize() {
             write!(key, "{b:02x}").expect("writing into a string");
         }
@@ -195,7 +202,8 @@ mod tests {
     #[test]
     fn aliases_accept_local_languages_and_refuse_hidden_characters_and_long_names() {
         assert_eq!(checked_alias("  Micrófono 🎙  ").unwrap(), "Micrófono 🎙");
-        for bad in ["abc\nAttach", "a\u{202e}b", "a\u{200b}b", "\0", &"X".repeat(41)] {
+        let long = "X".repeat(ALIAS_MAX_CHARS + 1);
+        for bad in ["abc\nAttach", "a\u{202e}b", "a\u{200b}b", "\0", &long] {
             assert!(checked_alias(bad).is_err());
         }
     }
