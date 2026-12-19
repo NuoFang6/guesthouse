@@ -327,8 +327,12 @@ spec = importlib.util.spec_from_file_location("memfd_helper", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
-# Verify ENOMEM and ENOSPC from posix_fallocate raise MemfdError cleanly without leaking fds.
+# Verify ENOMEM and ENOSPC from posix_fallocate raise MemfdError cleanly without leaking fds. The kernel is
+# made to refuse POPULATE_WRITE, as one before 5.14 does, so the claim is posix_fallocate's.
 orig_fallocate = os.posix_fallocate
+def no_populate(_fd, _size):
+    raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+mod.fill_huge = no_populate
 for err, name in ((errno.ENOMEM, "ENOMEM"), (errno.ENOSPC, "ENOSPC")):
     before = set(os.listdir("/proc/self/fd"))
     def fail_fallocate(_fd, _off, _len, e=err):
@@ -369,6 +373,85 @@ print("unit_checks=ok")
 EOF
     exit_was 0
     said "unit_checks=ok"
+}
+
+# The RAM is faulted in through a mapping that asks for huge pages, as the daemon's own claim is, and only a
+# kernel that doesn't know POPULATE_WRITE (EINVAL) gets posix_fallocate, which makes every page small.
+test_memfd_claims_ram_on_huge_pages_and_falls_back_only_on_einval() {
+    status=0
+    python3 -I - "$(memfd_helper)" >"$T/said" 2>&1 <<'EOF' || status=$?
+import errno
+import importlib.util
+import mmap
+import os
+import sys
+
+spec = importlib.util.spec_from_file_location("memfd_helper", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+assert (mod.MADV_HUGEPAGE, mod.MADV_POPULATE_WRITE) == (14, 23), (mod.MADV_HUGEPAGE, mod.MADV_POPULATE_WRITE)
+
+asked = []
+refuse = {}
+class View:
+    def __init__(self, fd, size, flags, prot):
+        asked.append(("map", size, flags, prot))
+    def __enter__(self):
+        return self
+    def __exit__(self, *_):
+        asked.append(("unmap",))
+    def madvise(self, word):
+        asked.append(("madvise", word))
+        if word in refuse:
+            raise OSError(refuse[word], os.strerror(refuse[word]))
+
+fallocated = []
+orig_mmap, orig_fallocate = mod.mmap.mmap, os.posix_fallocate
+mod.mmap.mmap = View
+os.posix_fallocate = lambda fd, off, size: fallocated.append((off, size))
+try:
+    mod.claim(99, 8 << 20)
+    assert asked == [("map", 8 << 20, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE),
+                     ("madvise", 14), ("madvise", 23), ("unmap",)], asked
+    assert fallocated == [], fallocated
+
+    # No huge pages for shared memory: the hint is refused, and the pages are still faulted in.
+    asked.clear()
+    refuse = {14: errno.EINVAL}
+    mod.claim(99, 8 << 20)
+    assert ("madvise", 23) in asked and fallocated == [], (asked, fallocated)
+
+    # A kernel before 5.14.
+    refuse = {23: errno.EINVAL}
+    mod.claim(99, 8 << 20)
+    assert fallocated == [(0, 8 << 20)], fallocated
+
+    # No room is no room, and isn't tried again the plain way.
+    fallocated.clear()
+    for err in (errno.ENOMEM, errno.EFAULT):
+        refuse = {23: err}
+        try:
+            mod.claim(99, 8 << 20)
+            raise AssertionError(f"claim went on after {errno.errorcode[err]}")
+        except OSError as exc:
+            assert exc.errno == err, exc
+    assert fallocated == [], fallocated
+finally:
+    mod.mmap.mmap, os.posix_fallocate = orig_mmap, orig_fallocate
+
+# Through make_memfd, no room from POPULATE_WRITE says so.
+def no_room(_fd, _size):
+    raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM))
+mod.fill_huge = no_room
+try:
+    mod.make_memfd("gpupv-ram-1", 4096, preallocate=True)
+    raise AssertionError("expected MemfdError")
+except mod.MemfdError as exc:
+    assert "not enough memory to reserve" in str(exc), str(exc)
+print("claim_checks=ok")
+EOF
+    exit_was 0
+    said "claim_checks=ok"
 }
 
 test_memfd_proc_lookup_after_daemon_clones_window_fd() {

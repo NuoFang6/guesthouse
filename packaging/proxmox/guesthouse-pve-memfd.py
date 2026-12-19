@@ -1,16 +1,19 @@
 #!/usr/bin/python3 -IB
 """Create sealed memfds for a Proxmox GPU-PV guest and run guesthouse-daemon.
 
-Places 64 GiB sparse IO window on fd 12 and preallocated RAM on fd 13 (sealed SEAL|SHRINK|GROW).
+Places 64 GiB sparse IO window on fd 12 and RAM, claimed in full on huge pages where the host gives
+them, on fd 13 (sealed SEAL|SHRINK|GROW).
 With --user/--link-dir/--log-file, holds fds 12/13 as root, links them, and runs daemon as USER.
 """
 from contextlib import suppress
-import errno, fcntl, os, pwd, re, signal, stat, sys
+import errno, fcntl, mmap, os, pwd, re, signal, stat, sys
 
 GIB, MAX_RAM_GIB, WINDOW_FD, RAM_FD, KEPT_ABOVE = 1 << 30, 1 << 20, 12, 13, 64
 WINDOW_BYTES = 64 * GIB
 F_ADD_SEALS, F_GET_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033), getattr(fcntl, "F_GET_SEALS", 1034)
 SEALS = getattr(fcntl, "F_SEAL_SEAL", 1) | getattr(fcntl, "F_SEAL_SHRINK", 2) | getattr(fcntl, "F_SEAL_GROW", 4)
+# Linux's numbers for these, as a Python's mmap module may lack the names. POPULATE_WRITE came with Linux 5.14.
+MADV_HUGEPAGE, MADV_POPULATE_WRITE = getattr(mmap, "MADV_HUGEPAGE", 14), getattr(mmap, "MADV_POPULATE_WRITE", 23)
 POS_INT, SAFE_USER, SAFE_PATH = re.compile(r"[1-9][0-9]*"), re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*"), re.compile(r"/[A-Za-z0-9_./:-]+")
 FORBIDDEN_PARENTS = frozenset(("/", "/run", "/tmp", "/var", "/var/run"))
 SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
@@ -89,6 +92,25 @@ def resolve_ram_bytes(ram_gib, env):
         raise MemfdError(f"GUESTHOUSE_PVE_MEMFD_RAM_BYTES must be a positive byte count, not {override!r}.")
     return int(override)
 
+def fill_huge(fd, size):
+    """Faults every page of the file in through a shared mapping that asks for huge pages, as the daemon's
+    fill_huge does. QEMU asks for them on its own mapping, but a page keeps the size it was made at, and
+    posix_fallocate makes them all small. A kernel without huge pages for shared memory refuses the hint,
+    and the pages are small."""
+    with mmap.mmap(fd, size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE) as view:
+        with suppress(OSError):
+            view.madvise(MADV_HUGEPAGE)
+        view.madvise(MADV_POPULATE_WRITE)
+
+def claim(fd, size):
+    """All of the RAM, now. A kernel before 5.14 refuses POPULATE_WRITE with EINVAL and gets the plain claim."""
+    try:
+        fill_huge(fd, size)
+    except OSError as exc:
+        if exc.errno != errno.EINVAL:
+            raise
+        os.posix_fallocate(fd, 0, size)
+
 def make_memfd(name, size, preallocate, owner=None):
     try:
         raw_fd = os.memfd_create(name, os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
@@ -101,7 +123,7 @@ def make_memfd(name, size, preallocate, owner=None):
     try:
         os.ftruncate(fd, size)
         if preallocate:
-            os.posix_fallocate(fd, 0, size)
+            claim(fd, size)
         if owner is not None and os.geteuid() == 0:
             quiet(os.fchown, fd, owner[0], owner[1])
         fcntl.fcntl(fd, F_ADD_SEALS, SEALS)

@@ -444,8 +444,9 @@ Pass `setup-vm.sh --shm` to switch a VM back to regular `/dev/shm` files (`memor
 At `pre-start`, `hookscript.sh` launches `/usr/share/guesthouse-pve/guesthouse-pve-memfd.py` as a
 root-owned holder inside the VM's systemd unit. The holder creates sealed memfds
 (`F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW`) for the 64 GiB sparse IO window
-(`gpupv-iomem` / `gpupv-iomem-<slot>`) and full preallocated guest RAM
-(`gpupv-ram` / `gpupv-ram-<slot>`), links `/run/guesthouse-pve/VMID/{ram,window}` to its own
+(`gpupv-iomem` / `gpupv-iomem-<slot>`) and the guest's RAM (`gpupv-ram` / `gpupv-ram-<slot>`), which
+it claims in full before the start through a mapping that asks for huge pages, as Guesthouse's own
+start does, and with `posix_fallocate` on a kernel before 5.14. It links `/run/guesthouse-pve/VMID/{ram,window}` to its own
 root-owned `/proc/<pid>/fd/<n>` entries, and starts `guesthouse-daemon` after dropping privileges to
 the configured Guesthouse user with the sealed memfds handed over on descriptors 12 and 13.
 
