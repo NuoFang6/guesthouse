@@ -28,6 +28,7 @@ kosmbus.sys = 1
 
 [ruxn.NTarm64]
 %KosmBusDesc% = KosmBus_Install, PCI\VEN_1AF4&DEV_10F2&SUBSYS_4B425258
+%KosmBusDesc% = KosmBus_Install, PCI\VEN_1AF4&DEV_10F2
 
 [KosmBus_Install.NT]
 CopyFiles = KosmBus_CopyFiles

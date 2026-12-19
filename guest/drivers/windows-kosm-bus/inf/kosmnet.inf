@@ -28,10 +28,18 @@ kosmnet.sys = 1
 %KosmNetDesc% = KosmNet_Install, KOSMBUS\NET
 
 [KosmNet_Install.NT]
-Characteristics = 0x84 ; NCF_PHYSICAL | NCF_HAS_UI
-BusType         = 5
-CopyFiles       = KosmNet_CopyFiles
-AddReg          = KosmNet_Reg
+Characteristics     = 0x84 ; NCF_PHYSICAL | NCF_HAS_UI
+BusType             = 15   ; PNPBus (child PDO KOSMBUS\NET)
+*IfType             = 6    ; IF_TYPE_ETHERNET_CSMACD
+*MediaType          = 0    ; NdisMedium802_3
+*PhysicalMediaType  = 14   ; NdisPhysicalMedium802_3
+*IfConnectorPresent = 1    ; Physical/virtual link connector present
+*ConnectionType     = 1    ; NET_IF_CONNECTION_DEDICATED
+*DirectionType      = 0    ; NET_IF_DIRECTION_SENDRECEIVE
+*AccessType         = 2    ; NET_IF_ACCESS_BROADCAST
+*HardwareLoopback   = 0    ; No hardware loopback
+CopyFiles           = KosmNet_CopyFiles
+AddReg              = KosmNet_Reg
 
 [KosmNet_CopyFiles]
 kosmnet.sys

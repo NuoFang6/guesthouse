@@ -178,21 +178,9 @@ static ULONG KosmBusReadServiceEpoch(PKOSMBUS_DEVICE_CONTEXT Bus, ULONG ServiceI
 static WDFINTERRUPT KosmBusFindInterruptForVector(PKOSMBUS_DEVICE_CONTEXT Bus,
 						  ULONG Vector)
 {
-	ULONG i;
-
-	for (i = 0; i < Bus->NumInterrupts; i++) {
-		WDFINTERRUPT intr = Bus->Interrupts[i];
-		PKOSMBUS_INTERRUPT_CONTEXT ictx;
-
-		if (!intr)
-			continue;
-		ictx = KosmBusGetInterruptContext(intr);
-		if (Vector >= ictx->BaseVector &&
-		    Vector < ictx->BaseVector + ictx->MessageCount) {
-			return intr;
-		}
-	}
-	return NULL;
+	if (!Bus || Vector >= Bus->NumVectors || Vector >= Bus->NumInterrupts)
+		return NULL;
+	return Bus->Interrupts[Vector];
 }
 
 /* ------------------------------------------------------------------------
@@ -441,9 +429,11 @@ static BOOLEAN NTAPI KosmBusEvtInterruptIsr(
 {
 	PKOSMBUS_INTERRUPT_CONTEXT ictx = KosmBusGetInterruptContext(Interrupt);
 	PKOSMBUS_DEVICE_CONTEXT bus = ictx->Bus;
-	ULONG vector = ictx->BaseVector + MessageID;
+	ULONG vector = ictx->VectorIndex;
 	PKOSMBUS_MSIX_SLOT slot;
 	BOOLEAN queueDpc = FALSE;
+
+	UNREFERENCED_PARAMETER(MessageID);
 
 	if (!bus || vector >= KOSMBUS_MAX_MSIX_VECTORS)
 		return FALSE;
@@ -461,9 +451,7 @@ static BOOLEAN NTAPI KosmBusEvtInterruptIsr(
 	}
 
 	if (queueDpc && slot->DpcCallback) {
-		ULONG bit = (MessageID < 32u) ? (1u << MessageID) : 1u;
-
-		InterlockedOr(&ictx->PendingMask, (LONG)bit);
+		InterlockedExchange(&ictx->Pending, 1);
 		WdfInterruptQueueDpcForIsr(Interrupt);
 	}
 
@@ -476,38 +464,30 @@ static VOID NTAPI KosmBusEvtInterruptDpc(
 {
 	PKOSMBUS_INTERRUPT_CONTEXT ictx = KosmBusGetInterruptContext(Interrupt);
 	PKOSMBUS_DEVICE_CONTEXT bus = ictx->Bus;
-	ULONG mask;
-	ULONG bitIdx;
+	ULONG vector;
+	PFN_KOSMBUS_MSIX_DPC dpcCb = NULL;
+	PVOID cbCtx = NULL;
 
 	UNREFERENCED_PARAMETER(AssociatedObject);
 
 	if (!bus)
 		return;
+	if (InterlockedExchange(&ictx->Pending, 0) == 0)
+		return;
 
-	mask = (ULONG)InterlockedExchange(&ictx->PendingMask, 0);
-	for (bitIdx = 0; mask != 0u && bitIdx < 32u; bitIdx++) {
-		ULONG vector;
-		PFN_KOSMBUS_MSIX_DPC dpcCb = NULL;
-		PVOID cbCtx = NULL;
+	vector = ictx->VectorIndex;
+	if (vector >= KOSMBUS_MAX_MSIX_VECTORS)
+		return;
 
-		if ((mask & (1u << bitIdx)) == 0u)
-			continue;
-		mask &= ~(1u << bitIdx);
-
-		vector = ictx->BaseVector + bitIdx;
-		if (vector >= KOSMBUS_MAX_MSIX_VECTORS)
-			continue;
-
-		WdfInterruptAcquireLock(Interrupt);
-		if (bus->MsixTable[vector].Registered) {
-			dpcCb = bus->MsixTable[vector].DpcCallback;
-			cbCtx = bus->MsixTable[vector].Context;
-		}
-		WdfInterruptReleaseLock(Interrupt);
-
-		if (dpcCb)
-			dpcCb(cbCtx, vector);
+	WdfInterruptAcquireLock(Interrupt);
+	if (bus->MsixTable[vector].Registered) {
+		dpcCb = bus->MsixTable[vector].DpcCallback;
+		cbCtx = bus->MsixTable[vector].Context;
 	}
+	WdfInterruptReleaseLock(Interrupt);
+
+	if (dpcCb)
+		dpcCb(cbCtx, vector);
 }
 
 /* ------------------------------------------------------------------------
@@ -707,13 +687,18 @@ static VOID KosmBusUnmapHardware(PKOSMBUS_DEVICE_CONTEXT Bus)
 	RtlZeroMemory(Bus->MsixTable, sizeof(Bus->MsixTable));
 	KeReleaseSpinLock(&Bus->MsixLock, irql);
 
+	/*
+	 * Framework-owned WDFINTERRUPT objects are created once in EvtDeviceAdd
+	 * and deleted automatically with the parent WDFDEVICE (never WdfObjectDelete).
+	 */
 	for (i = 0; i < Bus->NumInterrupts; i++) {
 		if (Bus->Interrupts[i]) {
-			WdfObjectDelete(Bus->Interrupts[i]);
-			Bus->Interrupts[i] = NULL;
+			PKOSMBUS_INTERRUPT_CONTEXT ictx =
+				KosmBusGetInterruptContext(Bus->Interrupts[i]);
+			InterlockedExchange(&ictx->Pending, 0);
 		}
 	}
-	Bus->NumInterrupts = 0u;
+	KeFlushQueuedDpcs();
 	Bus->NumVectors = 0u;
 
 	Bus->AdminPage = NULL;
@@ -757,7 +742,8 @@ static NTSTATUS NTAPI KosmBusEvtDevicePrepareHardware(
 	RtlZeroMemory(memLen, sizeof(memLen));
 	RtlZeroMemory(memFlags, sizeof(memFlags));
 
-	/* First pass: collect PCI memory BARs and connect MSI-X interrupts */
+	/* First pass: collect PCI memory BARs and count granted MSI-X vectors */
+	bus->NumVectors = 0u;
 	for (i = 0; i < resCount; i++) {
 		PCM_PARTIAL_RESOURCE_DESCRIPTOR descTrans =
 			WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
@@ -779,46 +765,15 @@ static NTSTATUS NTAPI KosmBusEvtDevicePrepareHardware(
 				memCount++;
 			}
 		} else if (descTrans->Type == CmResourceTypeInterrupt &&
-			   bus->NumInterrupts < KOSMBUS_MAX_MSIX_VECTORS) {
-			WDF_INTERRUPT_CONFIG intrConfig;
-			WDF_OBJECT_ATTRIBUTES intrAttrs;
-			WDFINTERRUPT intr = NULL;
-			PKOSMBUS_INTERRUPT_CONTEXT ictx;
+			   bus->NumVectors < bus->NumInterrupts) {
 			ULONG msgCount = 1u;
 
 			if ((descRaw->Flags & CM_RESOURCE_INTERRUPT_MESSAGE) != 0u &&
 			    descRaw->u.MessageInterrupt.Raw.MessageCount > 0u) {
 				msgCount = descRaw->u.MessageInterrupt.Raw.MessageCount;
 			}
-			if (bus->NumVectors >= KOSMBUS_MAX_MSIX_VECTORS)
-				continue;
-			if (bus->NumVectors + msgCount > KOSMBUS_MAX_MSIX_VECTORS)
-				msgCount = KOSMBUS_MAX_MSIX_VECTORS - bus->NumVectors;
-
-			WDF_INTERRUPT_CONFIG_INIT(&intrConfig,
-						  KosmBusEvtInterruptIsr,
-						  KosmBusEvtInterruptDpc);
-			intrConfig.InterruptRaw = descRaw;
-			intrConfig.InterruptTranslated = descTrans;
-
-			WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(
-				&intrAttrs, KOSMBUS_INTERRUPT_CONTEXT);
-
-			status = WdfInterruptCreate(Device, &intrConfig, &intrAttrs, &intr);
-			if (!NT_SUCCESS(status)) {
-				DbgPrint("kosmbus: WdfInterruptCreate failed at vec %u: %#x\n",
-					 (unsigned int)bus->NumVectors,
-					 (unsigned int)status);
-				goto err_cleanup;
-			}
-
-			ictx = KosmBusGetInterruptContext(intr);
-			ictx->Bus = bus;
-			ictx->BaseVector = bus->NumVectors;
-			ictx->MessageCount = msgCount;
-			ictx->PendingMask = 0;
-
-			bus->Interrupts[bus->NumInterrupts++] = intr;
+			if (bus->NumVectors + msgCount > bus->NumInterrupts)
+				msgCount = bus->NumInterrupts - bus->NumVectors;
 			bus->NumVectors += msgCount;
 		}
 	}
@@ -1101,6 +1056,39 @@ static NTSTATUS NTAPI KosmBusEvtDeviceAdd(
 	bus->Device = device;
 	KeInitializeSpinLock(&bus->MsixLock);
 	KeInitializeSpinLock(&bus->EpochLock);
+
+	/*
+	 * Pre-create one WDFINTERRUPT per supported MSI-X message (0..31).
+	 * KMDF maps them sequentially to the PnP-assigned message resources
+	 * and automatically deletes them when the parent WDFDEVICE is deleted.
+	 */
+	{
+		ULONG vec;
+
+		for (vec = 0; vec < KOSMBUS_MAX_MSIX_VECTORS; vec++) {
+			WDF_INTERRUPT_CONFIG intrConfig;
+			WDF_OBJECT_ATTRIBUTES intrAttrs;
+			WDFINTERRUPT intr = NULL;
+			PKOSMBUS_INTERRUPT_CONTEXT ictx;
+
+			WDF_INTERRUPT_CONFIG_INIT(&intrConfig,
+						  KosmBusEvtInterruptIsr,
+						  KosmBusEvtInterruptDpc);
+			WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(
+				&intrAttrs, KOSMBUS_INTERRUPT_CONTEXT);
+
+			status = WdfInterruptCreate(device, &intrConfig, &intrAttrs, &intr);
+			if (!NT_SUCCESS(status))
+				return status;
+
+			ictx = KosmBusGetInterruptContext(intr);
+			ictx->Bus = bus;
+			ictx->VectorIndex = vec;
+			ictx->Pending = 0;
+			bus->Interrupts[vec] = intr;
+		}
+		bus->NumInterrupts = KOSMBUS_MAX_MSIX_VECTORS;
+	}
 
 	return STATUS_SUCCESS;
 }

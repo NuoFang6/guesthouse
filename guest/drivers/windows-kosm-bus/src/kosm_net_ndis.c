@@ -21,6 +21,9 @@
 #include <initguid.h>
 #include "kosmbus.h"
 #include <netadaptercx.h>
+#include <net/virtualaddress.h>
+#include <net/checksum.h>
+#include <net/gso.h>
 
 #define KOSM_NET_ETH_HLEN        14u
 #define KOSM_NET_TX_KICK_BATCH   16u
@@ -111,6 +114,16 @@ struct _KOSM_NET_ADAPTER_CONTEXT {
 	uint32_t                TxArenaSize;
 	uint32_t                RxArenaSize;
 	UCHAR                   MacAddr[6];
+
+	/* Active NetAdapterCx offload states updated by OS callbacks */
+	BOOLEAN TxCsumIpv4Enabled;
+	BOOLEAN TxCsumTcpEnabled;
+	BOOLEAN TxCsumUdpEnabled;
+	BOOLEAN RxCsumIpv4Enabled;
+	BOOLEAN RxCsumTcpEnabled;
+	BOOLEAN RxCsumUdpEnabled;
+	BOOLEAN GsoV4Enabled;
+	BOOLEAN GsoV6Enabled;
 
 	KOSM_NET_TX_QUEUE TxQueues[KOSM_NET_MAX_QUEUES];
 	KOSM_NET_RX_QUEUE RxQueues[KOSM_NET_MAX_QUEUES];
@@ -350,7 +363,10 @@ static VOID NTAPI KosmNetTxQueueAdvance(_In_ NETPACKETQUEUE PacketQueue)
 
 		if (totalLen == 0u || totalLen > KOSM_NET_MAX_FRAME_LEN) {
 			InterlockedIncrement64(&txq->Drops);
+			fr->BeginIndex = fIdx;
+			fr->NextIndex = fr->BeginIndex;
 			pr->BeginIndex = NetRingIncrementIndex(pr, pr->BeginIndex);
+			pr->NextIndex = pr->BeginIndex;
 			continue;
 		}
 
@@ -407,7 +423,7 @@ static VOID NTAPI KosmNetTxQueueAdvance(_In_ NETPACKETQUEUE PacketQueue)
 		if (wrapped)
 			flags |= KOSM_NET_DESC_F_WRAPPED;
 
-		if (txq->ChecksumExt.Reserved[0] != NULL) {
+		if (txq->ChecksumExt.Enabled) {
 			NET_PACKET_CHECKSUM *csum =
 				NetExtensionGetPacketChecksum(&txq->ChecksumExt, pr->BeginIndex);
 
@@ -421,11 +437,11 @@ static VOID NTAPI KosmNetTxQueueAdvance(_In_ NETPACKETQUEUE PacketQueue)
 			}
 		}
 
-		if (txq->GsoExt.Reserved[0] != NULL) {
+		if (txq->GsoExt.Enabled) {
 			NET_PACKET_GSO *gso =
 				NetExtensionGetPacketGso(&txq->GsoExt, pr->BeginIndex);
 
-			if (gso->Mss > 0u) {
+			if (gso->TCP.Mss > 0u) {
 				if (pkt->Layout.Layer3Type == NetPacketLayer3TypeIPv4NoOptions ||
 				    pkt->Layout.Layer3Type == NetPacketLayer3TypeIPv4WithOptions ||
 				    pkt->Layout.Layer3Type == NetPacketLayer3TypeIPv4UnspecifiedOptions) {
@@ -433,7 +449,7 @@ static VOID NTAPI KosmNetTxQueueAdvance(_In_ NETPACKETQUEUE PacketQueue)
 				} else {
 					flags |= KOSM_NET_DESC_F_GSO_TCPV6;
 				}
-				desc.gso_size = (uint16_t)gso->Mss;
+				desc.gso_size = (uint16_t)gso->TCP.Mss;
 				desc.hdr_len = (uint16_t)(pkt->Layout.Layer2HeaderLength +
 							  pkt->Layout.Layer3HeaderLength +
 							  pkt->Layout.Layer4HeaderLength);
@@ -558,7 +574,8 @@ static VOID NTAPI KosmNetRxQueueAdvance(_In_ NETPACKETQUEUE PacketQueue)
 		    desc.data_len > KOSM_NET_MAX_FRAME_LEN ||
 		    (uint64_t)desc.data_off + (uint64_t)desc.data_len > (uint64_t)rxq->ArenaSize ||
 		    desc.arena_next >= rxq->ArenaSize ||
-		    (uint64_t)desc.data_len > frag->Capacity) {
+		    frag->Offset >= frag->Capacity ||
+		    (uint64_t)desc.data_len > (frag->Capacity - frag->Offset)) {
 			InterlockedIncrement64(&rxq->Drops);
 			if (desc.arena_next < rxq->ArenaSize)
 				rxq->ArenaTail = desc.arena_next;
@@ -570,11 +587,14 @@ static VOID NTAPI KosmNetRxQueueAdvance(_In_ NETPACKETQUEUE PacketQueue)
 			      desc.data_len);
 		frag->ValidLength = desc.data_len;
 
+		RtlZeroMemory(&pkt->Layout, sizeof(pkt->Layout));
+		pkt->Layout.Layer2Type = NetPacketLayer2TypeEthernet;
+		pkt->Layout.Layer2HeaderLength = KOSM_NET_ETH_HLEN;
 		pkt->FragmentIndex = fr->BeginIndex;
 		pkt->FragmentCount = 1u;
 		pkt->Ignore = 0u;
 
-		if (rxq->ChecksumExt.Reserved[0] != NULL &&
+		if (rxq->ChecksumExt.Enabled &&
 		    (desc.flags & KOSM_NET_DESC_F_DATA_VALID) != 0u) {
 			NET_PACKET_CHECKSUM *csum =
 				NetExtensionGetPacketChecksum(&rxq->ChecksumExt, pr->BeginIndex);
@@ -647,12 +667,173 @@ static VOID NTAPI KosmNetRxQueueCancel(_In_ NETPACKETQUEUE PacketQueue)
 }
 
 /* ------------------------------------------------------------------------
- * NetAdapterCx Queue Creation Callbacks
+ * NetAdapterCx Queue Lifecycle & Offload Configuration Callbacks
  * ------------------------------------------------------------------------ */
+
+static VOID NTAPI KosmNetTxQueueStart(_In_ NETPACKETQUEUE PacketQueue)
+{
+	PKOSM_NET_TX_QUEUE txq = KosmNetGetQueueRef(PacketQueue)->Tx;
+	PKOSM_NET_ADAPTER_CONTEXT devCtx;
+
+	if (!txq || !txq->Hdr || !txq->Adapter)
+		return;
+	devCtx = txq->Adapter;
+
+	txq->Epoch = KosmLoadAcquire32(&txq->Hdr->epoch);
+	txq->Head = KosmReadOnce64(&txq->Hdr->head);
+	txq->ArenaHead = KosmReadOnce32(&txq->Ctrl->arena_tail);
+	if (txq->ArenaHead >= txq->ArenaSize)
+		txq->ArenaHead = 0u;
+	txq->PendingKick = 0u;
+
+	KosmWriteOnce32(&txq->Hdr->prod_sleeping, 0u);
+	KosmStoreRelease32(&txq->Hdr->irq_state, KOSM_IRQ_ARMED);
+	KosmMb();
+
+	if (!txq->MsixRegistered && devCtx->BusIfAcquired) {
+		if (NT_SUCCESS(devCtx->BusIf.RegisterMsixHandler(
+			    devCtx->BusIf.InterfaceHeader.Context,
+			    txq->MsixVector, NULL, KosmNetTxMsixDpc, txq))) {
+			txq->MsixRegistered = TRUE;
+		}
+	}
+}
+
+static VOID NTAPI KosmNetTxQueueStop(_In_ NETPACKETQUEUE PacketQueue)
+{
+	PKOSM_NET_TX_QUEUE txq = KosmNetGetQueueRef(PacketQueue)->Tx;
+	PKOSM_NET_ADAPTER_CONTEXT devCtx;
+
+	if (!txq)
+		return;
+	devCtx = txq->Adapter;
+
+	if (txq->Hdr) {
+		KosmStoreRelease32(&txq->Hdr->irq_state, KOSM_IRQ_FIRED);
+		KosmWriteOnce32(&txq->Hdr->prod_sleeping, 0u);
+		KosmMb();
+	}
+	if (txq->MsixRegistered && devCtx && devCtx->BusIfAcquired) {
+		devCtx->BusIf.UnregisterMsixHandler(
+			devCtx->BusIf.InterfaceHeader.Context,
+			txq->MsixVector);
+		txq->MsixRegistered = FALSE;
+	}
+	KeFlushQueuedDpcs();
+}
+
+static VOID NTAPI KosmNetRxQueueStart(_In_ NETPACKETQUEUE PacketQueue)
+{
+	PKOSM_NET_RX_QUEUE rxq = KosmNetGetQueueRef(PacketQueue)->Rx;
+	PKOSM_NET_ADAPTER_CONTEXT devCtx;
+
+	if (!rxq || !rxq->Hdr || !rxq->Adapter)
+		return;
+	devCtx = rxq->Adapter;
+
+	rxq->Epoch = KosmLoadAcquire32(&rxq->Hdr->epoch);
+	rxq->Tail = KosmReadOnce64(&rxq->Hdr->tail);
+	rxq->ArenaTail = KosmReadOnce32(&rxq->Ctrl->arena_tail);
+	if (rxq->ArenaTail >= rxq->ArenaSize)
+		rxq->ArenaTail = 0u;
+
+	if (!rxq->MsixRegistered && devCtx->BusIfAcquired) {
+		if (NT_SUCCESS(devCtx->BusIf.RegisterMsixHandler(
+			    devCtx->BusIf.InterfaceHeader.Context,
+			    rxq->MsixVector, NULL, KosmNetRxMsixDpc, rxq))) {
+			rxq->MsixRegistered = TRUE;
+		}
+	}
+
+	if (KosmRingArmIrqAndCheck(rxq->Hdr, rxq->Tail)) {
+		KosmStoreRelease32(&rxq->Hdr->irq_state, KOSM_IRQ_FIRED);
+		NetRxQueueNotifyMoreReceivedPacketsAvailable(rxq->NetQueue);
+	}
+}
+
+static VOID NTAPI KosmNetRxQueueStop(_In_ NETPACKETQUEUE PacketQueue)
+{
+	PKOSM_NET_RX_QUEUE rxq = KosmNetGetQueueRef(PacketQueue)->Rx;
+	PKOSM_NET_ADAPTER_CONTEXT devCtx;
+
+	if (!rxq)
+		return;
+	devCtx = rxq->Adapter;
+
+	if (rxq->Hdr) {
+		KosmStoreRelease32(&rxq->Hdr->irq_state, KOSM_IRQ_FIRED);
+		KosmMb();
+	}
+	if (rxq->MsixRegistered && devCtx && devCtx->BusIfAcquired) {
+		devCtx->BusIf.UnregisterMsixHandler(
+			devCtx->BusIf.InterfaceHeader.Context,
+			rxq->MsixVector);
+		rxq->MsixRegistered = FALSE;
+	}
+	KeFlushQueuedDpcs();
+}
+
+static VOID NTAPI KosmNetQueueCleanup(_In_ WDFOBJECT QueueObject)
+{
+	PKOSM_NET_QUEUE_REF ref = KosmNetGetQueueRef(QueueObject);
+
+	if (!ref)
+		return;
+	if (ref->Tx) {
+		KosmNetTxQueueStop((NETPACKETQUEUE)QueueObject);
+		ref->Tx->NetQueue = NULL;
+		ref->Tx->Rings = NULL;
+		ref->Tx = NULL;
+	}
+	if (ref->Rx) {
+		KosmNetRxQueueStop((NETPACKETQUEUE)QueueObject);
+		ref->Rx->NetQueue = NULL;
+		ref->Rx->Rings = NULL;
+		ref->Rx = NULL;
+	}
+}
+
+static VOID NTAPI KosmNetEvtOffloadSetTxChecksum(
+	_In_ NETADAPTER Adapter,
+	_In_ NETOFFLOAD Offload)
+{
+	PKOSM_NET_ADAPTER_CONTEXT devCtx = KosmNetGetAdapterRef(Adapter)->Adapter;
+
+	if (!devCtx)
+		return;
+	devCtx->TxCsumIpv4Enabled = NetOffloadIsTxChecksumIPv4Enabled(Offload);
+	devCtx->TxCsumTcpEnabled = NetOffloadIsTxChecksumTcpEnabled(Offload);
+	devCtx->TxCsumUdpEnabled = NetOffloadIsTxChecksumUdpEnabled(Offload);
+}
+
+static VOID NTAPI KosmNetEvtOffloadSetRxChecksum(
+	_In_ NETADAPTER Adapter,
+	_In_ NETOFFLOAD Offload)
+{
+	PKOSM_NET_ADAPTER_CONTEXT devCtx = KosmNetGetAdapterRef(Adapter)->Adapter;
+
+	if (!devCtx)
+		return;
+	devCtx->RxCsumIpv4Enabled = NetOffloadIsRxChecksumIPv4Enabled(Offload);
+	devCtx->RxCsumTcpEnabled = NetOffloadIsRxChecksumTcpEnabled(Offload);
+	devCtx->RxCsumUdpEnabled = NetOffloadIsRxChecksumUdpEnabled(Offload);
+}
+
+static VOID NTAPI KosmNetEvtOffloadSetGso(
+	_In_ NETADAPTER Adapter,
+	_In_ NETOFFLOAD Offload)
+{
+	PKOSM_NET_ADAPTER_CONTEXT devCtx = KosmNetGetAdapterRef(Adapter)->Adapter;
+
+	if (!devCtx)
+		return;
+	devCtx->GsoV4Enabled = NetOffloadIsLsoIPv4Enabled(Offload);
+	devCtx->GsoV6Enabled = NetOffloadIsLsoIPv6Enabled(Offload);
+}
 
 static NTSTATUS NTAPI KosmNetEvtCreateTxQueue(
 	_In_ NETADAPTER Adapter,
-	_Inout_ PNETTXQUEUE_INIT TxQueueInit)
+	_Inout_ NETTXQUEUE_INIT *TxQueueInit)
 {
 	PKOSM_NET_ADAPTER_CONTEXT devCtx = KosmNetGetAdapterRef(Adapter)->Adapter;
 	ULONG qIdx = NetTxQueueInitGetQueueId(TxQueueInit);
@@ -671,59 +852,44 @@ static NTSTATUS NTAPI KosmNetEvtCreateTxQueue(
 				     KosmNetTxQueueAdvance,
 				     KosmNetTxQueueSetNotificationEnabled,
 				     KosmNetTxQueueCancel);
+	qCfg.EvtStart = KosmNetTxQueueStart;
+	qCfg.EvtStop = KosmNetTxQueueStop;
+
 	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, KOSM_NET_QUEUE_REF);
+	attrs.EvtCleanupCallback = KosmNetQueueCleanup;
 
 	status = NetTxQueueCreate(TxQueueInit, &attrs, &qCfg, &txq->NetQueue);
 	if (!NT_SUCCESS(status))
 		return status;
 
 	KosmNetGetQueueRef(txq->NetQueue)->Tx = txq;
+	KosmNetGetQueueRef(txq->NetQueue)->Rx = NULL;
 	txq->Rings = NetTxQueueGetRingCollection(txq->NetQueue);
 
 	NET_EXTENSION_QUERY_INIT(&extQuery,
 				 NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
 				 NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1,
-				 NetRingTypeFragment);
+				 NetExtensionTypeFragment);
 	NetTxQueueGetExtension(txq->NetQueue, &extQuery, &txq->VaExt);
 
 	NET_EXTENSION_QUERY_INIT(&extQuery,
 				 NET_PACKET_EXTENSION_CHECKSUM_NAME,
 				 NET_PACKET_EXTENSION_CHECKSUM_VERSION_1,
-				 NetRingTypePacket);
+				 NetExtensionTypePacket);
 	NetTxQueueGetExtension(txq->NetQueue, &extQuery, &txq->ChecksumExt);
 
 	NET_EXTENSION_QUERY_INIT(&extQuery,
 				 NET_PACKET_EXTENSION_GSO_NAME,
 				 NET_PACKET_EXTENSION_GSO_VERSION_1,
-				 NetRingTypePacket);
+				 NetExtensionTypePacket);
 	NetTxQueueGetExtension(txq->NetQueue, &extQuery, &txq->GsoExt);
-
-	txq->Epoch = KosmLoadAcquire32(&txq->Hdr->epoch);
-	txq->Head = KosmReadOnce64(&txq->Hdr->head);
-	txq->ArenaHead = KosmReadOnce32(&txq->Ctrl->arena_tail);
-	if (txq->ArenaHead >= txq->ArenaSize)
-		txq->ArenaHead = 0u;
-	txq->PendingKick = 0u;
-
-	KosmWriteOnce32(&txq->Hdr->prod_sleeping, 0u);
-	KosmStoreRelease32(&txq->Hdr->irq_state, KOSM_IRQ_ARMED);
-	KosmMb();
-
-	if (!txq->MsixRegistered) {
-		status = devCtx->BusIf.RegisterMsixHandler(
-			devCtx->BusIf.InterfaceHeader.Context,
-			txq->MsixVector, NULL, KosmNetTxMsixDpc, txq);
-		if (!NT_SUCCESS(status))
-			return status;
-		txq->MsixRegistered = TRUE;
-	}
 
 	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI KosmNetEvtCreateRxQueue(
 	_In_ NETADAPTER Adapter,
-	_Inout_ PNETRXQUEUE_INIT RxQueueInit)
+	_Inout_ NETRXQUEUE_INIT *RxQueueInit)
 {
 	PKOSM_NET_ADAPTER_CONTEXT devCtx = KosmNetGetAdapterRef(Adapter)->Adapter;
 	ULONG qIdx = NetRxQueueInitGetQueueId(RxQueueInit);
@@ -742,46 +908,31 @@ static NTSTATUS NTAPI KosmNetEvtCreateRxQueue(
 				     KosmNetRxQueueAdvance,
 				     KosmNetRxQueueSetNotificationEnabled,
 				     KosmNetRxQueueCancel);
+	qCfg.EvtStart = KosmNetRxQueueStart;
+	qCfg.EvtStop = KosmNetRxQueueStop;
+
 	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, KOSM_NET_QUEUE_REF);
+	attrs.EvtCleanupCallback = KosmNetQueueCleanup;
 
 	status = NetRxQueueCreate(RxQueueInit, &attrs, &qCfg, &rxq->NetQueue);
 	if (!NT_SUCCESS(status))
 		return status;
 
+	KosmNetGetQueueRef(rxq->NetQueue)->Tx = NULL;
 	KosmNetGetQueueRef(rxq->NetQueue)->Rx = rxq;
 	rxq->Rings = NetRxQueueGetRingCollection(rxq->NetQueue);
 
 	NET_EXTENSION_QUERY_INIT(&extQuery,
 				 NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
 				 NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1,
-				 NetRingTypeFragment);
+				 NetExtensionTypeFragment);
 	NetRxQueueGetExtension(rxq->NetQueue, &extQuery, &rxq->VaExt);
 
 	NET_EXTENSION_QUERY_INIT(&extQuery,
 				 NET_PACKET_EXTENSION_CHECKSUM_NAME,
 				 NET_PACKET_EXTENSION_CHECKSUM_VERSION_1,
-				 NetRingTypePacket);
+				 NetExtensionTypePacket);
 	NetRxQueueGetExtension(rxq->NetQueue, &extQuery, &rxq->ChecksumExt);
-
-	rxq->Epoch = KosmLoadAcquire32(&rxq->Hdr->epoch);
-	rxq->Tail = KosmReadOnce64(&rxq->Hdr->tail);
-	rxq->ArenaTail = KosmReadOnce32(&rxq->Ctrl->arena_tail);
-	if (rxq->ArenaTail >= rxq->ArenaSize)
-		rxq->ArenaTail = 0u;
-
-	if (!rxq->MsixRegistered) {
-		status = devCtx->BusIf.RegisterMsixHandler(
-			devCtx->BusIf.InterfaceHeader.Context,
-			rxq->MsixVector, NULL, KosmNetRxMsixDpc, rxq);
-		if (!NT_SUCCESS(status))
-			return status;
-		rxq->MsixRegistered = TRUE;
-	}
-
-	if (KosmRingArmIrqAndCheck(rxq->Hdr, rxq->Tail)) {
-		KosmStoreRelease32(&rxq->Hdr->irq_state, KOSM_IRQ_FIRED);
-		NetRxQueueNotifyMoreReceivedPacketsAvailable(rxq->NetQueue);
-	}
 
 	return STATUS_SUCCESS;
 }
@@ -954,28 +1105,34 @@ static NTSTATUS NTAPI KosmNetEvtDevicePrepareHardware(
 	NET_ADAPTER_TX_CAPABILITIES_INIT(&txCaps, ctx->NumQueues);
 	txCaps.MaximumNumberOfFragments = 32u;
 	txCaps.FragmentRingNumberOfElementsHint = ctx->RingEntries;
-	txCaps.MaximumFragmentSize = ctx->Mtu + KOSM_NET_ETH_HLEN;
-	txCaps.AlignmentRequirement = KOSM_NET_ARENA_ALIGN - 1u;
+	txCaps.FragmentBufferAlignment = NET_ADAPTER_FRAGMENT_DEFAULT_ALIGNMENT;
 
 	NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(
 		&rxCaps, ctx->Mtu + KOSM_NET_ETH_HLEN, ctx->NumQueues);
 	rxCaps.FragmentRingNumberOfElementsHint = ctx->RingEntries;
-	rxCaps.AlignmentRequirement = KOSM_NET_ARENA_ALIGN - 1u;
+	rxCaps.FragmentBufferAlignment = NET_ADAPTER_FRAGMENT_DEFAULT_ALIGNMENT;
 
 	NetAdapterSetDataPathCapabilities(ctx->NetAdapter, &txCaps, &rxCaps);
 
 	if ((ctx->Features & KOSM_NET_F_CSUM) != 0u) {
 		NET_ADAPTER_OFFLOAD_TX_CHECKSUM_CAPABILITIES txCsum;
 		NET_ADAPTER_OFFLOAD_RX_CHECKSUM_CAPABILITIES rxCsum;
-		ULONG l3 = NetAdapterOffloadLayer3FlagIPv4NoOptions |
-			   NetAdapterOffloadLayer3FlagIPv6NoExtensions;
-		ULONG l4 = NetAdapterOffloadLayer4FlagTcpNoOptions |
-			   NetAdapterOffloadLayer4FlagUdp;
+		NET_ADAPTER_OFFLOAD_LAYER3_FLAGS l3 =
+			(NET_ADAPTER_OFFLOAD_LAYER3_FLAGS)(
+				NetAdapterOffloadLayer3FlagIPv4NoOptions |
+				NetAdapterOffloadLayer3FlagIPv6NoExtensions);
+		NET_ADAPTER_OFFLOAD_LAYER4_FLAGS l4 =
+			(NET_ADAPTER_OFFLOAD_LAYER4_FLAGS)(
+				NetAdapterOffloadLayer4FlagTcpNoOptions |
+				NetAdapterOffloadLayer4FlagUdp);
 
-		NET_ADAPTER_OFFLOAD_TX_CHECKSUM_CAPABILITIES_INIT(&txCsum, l3, l4);
+		NET_ADAPTER_OFFLOAD_TX_CHECKSUM_CAPABILITIES_INIT(
+			&txCsum, l3, KosmNetEvtOffloadSetTxChecksum);
+		txCsum.Layer4Flags = l4;
 		NetAdapterOffloadSetTxChecksumCapabilities(ctx->NetAdapter, &txCsum);
 
-		NET_ADAPTER_OFFLOAD_RX_CHECKSUM_CAPABILITIES_INIT(&rxCsum, l3, l4);
+		NET_ADAPTER_OFFLOAD_RX_CHECKSUM_CAPABILITIES_INIT(
+			&rxCsum, KosmNetEvtOffloadSetRxChecksum);
 		NetAdapterOffloadSetRxChecksumCapabilities(ctx->NetAdapter, &rxCsum);
 
 		if ((ctx->Features & (KOSM_NET_F_TSO4 | KOSM_NET_F_TSO6)) != 0u) {
@@ -983,13 +1140,17 @@ static NTSTATUS NTAPI KosmNetEvtDevicePrepareHardware(
 			ULONG gsoL3 = 0u;
 
 			if ((ctx->Features & KOSM_NET_F_TSO4) != 0u)
-				gsoL3 |= NetAdapterOffloadLayer3FlagIPv4NoOptions;
+				gsoL3 |= (ULONG)NetAdapterOffloadLayer3FlagIPv4NoOptions;
 			if ((ctx->Features & KOSM_NET_F_TSO6) != 0u)
-				gsoL3 |= NetAdapterOffloadLayer3FlagIPv6NoExtensions;
+				gsoL3 |= (ULONG)NetAdapterOffloadLayer3FlagIPv6NoExtensions;
 
 			NET_ADAPTER_OFFLOAD_GSO_CAPABILITIES_INIT(
-				&gsoCaps, gsoL3, NetAdapterOffloadLayer4FlagTcpNoOptions,
-				KOSM_NET_MAX_FRAME_LEN - KOSM_NET_ETH_HLEN, 2u);
+				&gsoCaps,
+				(NET_ADAPTER_OFFLOAD_LAYER3_FLAGS)gsoL3,
+				NetAdapterOffloadLayer4FlagTcpNoOptions,
+				KOSM_NET_MAX_FRAME_LEN - KOSM_NET_ETH_HLEN,
+				2u,
+				KosmNetEvtOffloadSetGso);
 			NetAdapterOffloadSetGsoCapabilities(ctx->NetAdapter, &gsoCaps);
 		}
 	}
@@ -1063,6 +1224,7 @@ static NTSTATUS NTAPI KosmNetEvtDeviceReleaseHardware(
 				ctx->TxQueues[q].MsixRegistered = FALSE;
 			}
 		}
+		KeFlushQueuedDpcs();
 
 		ctx->BusIf.InterfaceHeader.InterfaceDereference(
 			ctx->BusIf.InterfaceHeader.Context);
@@ -1082,7 +1244,7 @@ static NTSTATUS NTAPI KosmNetEvtDeviceAdd(
 	WDF_OBJECT_ATTRIBUTES attrs;
 	WDFDEVICE device;
 	PKOSM_NET_ADAPTER_CONTEXT ctx;
-	PNETADAPTER_INIT adapterInit;
+	NETADAPTER_INIT *adapterInit;
 	NET_ADAPTER_DATAPATH_CALLBACKS datapathCbs;
 	NTSTATUS status;
 

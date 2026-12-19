@@ -852,16 +852,32 @@ static VOID KosmStreamTeardownChannels(PKOSM_STREAM_DEVICE_CONTEXT DevCtx)
 			KosmStreamSetGuestConnected(ch, 0u);
 			KosmMb();
 		}
+	}
 
-		if (ch->PendingReadQueue)
+	/* Wait for any already-running MSI-X/epoch DPCs before purging/deleting control devices */
+	KeFlushQueuedDpcs();
+
+	for (i = 0; i < KOSM_STREAM_CH_COUNT; i++) {
+		PKOSM_STREAM_CHANNEL ch = &DevCtx->Channels[i];
+
+		if (ch->DefaultQueue) {
+			WdfIoQueuePurgeSynchronously(ch->DefaultQueue);
+			ch->DefaultQueue = NULL;
+		}
+		if (ch->PendingReadQueue) {
 			WdfIoQueuePurgeSynchronously(ch->PendingReadQueue);
-		if (ch->PendingWriteQueue)
+			ch->PendingReadQueue = NULL;
+		}
+		if (ch->PendingWriteQueue) {
 			WdfIoQueuePurgeSynchronously(ch->PendingWriteQueue);
+			ch->PendingWriteQueue = NULL;
+		}
 
 		if (ch->ControlDevice) {
 			WdfObjectDelete(ch->ControlDevice);
 			ch->ControlDevice = NULL;
 		}
+		ch->IoLock = NULL;
 
 		ch->TxHdr = NULL;
 		ch->TxData = NULL;
@@ -1005,6 +1021,15 @@ static NTSTATUS NTAPI KosmStreamEvtDeviceReleaseHardware(
 	return STATUS_SUCCESS;
 }
 
+static VOID NTAPI KosmStreamEvtDeviceContextCleanup(_In_ WDFOBJECT DeviceObject)
+{
+	PKOSM_STREAM_DEVICE_CONTEXT devCtx =
+		KosmStreamGetDeviceContext((WDFDEVICE)DeviceObject);
+
+	if (devCtx)
+		KosmStreamTeardownChannels(devCtx);
+}
+
 static NTSTATUS NTAPI KosmStreamEvtDeviceAdd(
 	_In_ WDFDRIVER Driver,
 	_Inout_ PWDFDEVICE_INIT DeviceInit)
@@ -1023,6 +1048,7 @@ static NTSTATUS NTAPI KosmStreamEvtDeviceAdd(
 	WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCallbacks);
 
 	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, KOSM_STREAM_DEVICE_CONTEXT);
+	attrs.EvtCleanupCallback = KosmStreamEvtDeviceContextCleanup;
 	status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
 	if (!NT_SUCCESS(status))
 		return status;

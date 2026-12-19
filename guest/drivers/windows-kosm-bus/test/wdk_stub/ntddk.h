@@ -38,8 +38,14 @@
 #ifndef _IRQL_requires_same_
 #define _IRQL_requires_same_
 #endif
-#ifndef _Use_decl_annotations_
-#define _Use_decl_annotations_
+#ifndef _COM_Outptr_
+#define _COM_Outptr_
+#endif
+#ifndef _Out_writes_bytes_to_opt_
+#define _Out_writes_bytes_to_opt_(size, count)
+#endif
+#ifndef STDMETHODCALLTYPE
+#define STDMETHODCALLTYPE
 #endif
 #ifndef NTAPI
 #define NTAPI
@@ -137,6 +143,8 @@ typedef ULONG BOOL;
 #define STATUS_OBJECT_NAME_NOT_FOUND    ((NTSTATUS)0xC0000034L)
 #define STATUS_IO_DEVICE_ERROR          ((NTSTATUS)0xC0000185L)
 #define STATUS_REVISION_MISMATCH        ((NTSTATUS)0xC0000059L)
+#define STATUS_NO_MATCH                 ((NTSTATUS)0xC0000272L)
+#define STATUS_MORE_PROCESSING_REQUIRED ((NTSTATUS)0xC0000016L)
 #define STATUS_TOO_MANY_OPENED_FILES    ((NTSTATUS)0xC000011FL)
 
 /* Device types and IOCTL builder */
@@ -191,7 +199,7 @@ typedef struct _GUID {
 	USHORT Data3;
 	UCHAR  Data4[8];
 } GUID, *PGUID;
-typedef const GUID *LPCGUID, *PCGUID;
+typedef const GUID *LPCGUID, *PCGUID, *REFIID, *REFCLSID;
 
 #ifndef DEFINE_GUID
 #ifdef INITGUID
@@ -342,7 +350,7 @@ typedef struct _IO_STATUS_BLOCK {
 	union {
 		NTSTATUS Status;
 		PVOID Pointer;
-	} u;
+	};
 	ULONG_PTR Information;
 } IO_STATUS_BLOCK, *PIO_STATUS_BLOCK;
 
@@ -371,7 +379,41 @@ struct _DEVICE_OBJECT {
 	PDRIVER_OBJECT DriverObject;
 	PVOID DeviceExtension;
 	ULONG Flags;
+	SCHAR StackSize;
 };
+
+typedef NTSTATUS (NTAPI *PIO_COMPLETION_ROUTINE)(
+	PDEVICE_OBJECT DeviceObject,
+	PIRP Irp,
+	PVOID Context);
+
+typedef enum _INTERFACE_TYPE {
+	InterfaceTypeUndefined = -1,
+	Internal = 0,
+	PCIBus = 5,
+	PNPBus = 15
+} INTERFACE_TYPE;
+
+#define DEVICE_DESCRIPTION_VERSION 0
+
+typedef struct _DEVICE_DESCRIPTION {
+	ULONG Version;
+	BOOLEAN Master;
+	BOOLEAN ScatterGather;
+	BOOLEAN DemandMode;
+	BOOLEAN AutoInitialize;
+	BOOLEAN Dma32BitAddresses;
+	BOOLEAN IgnoreCount;
+	BOOLEAN Reserved1;
+	BOOLEAN Dma64BitAddresses;
+	ULONG BusNumber;
+	ULONG DmaChannel;
+	INTERFACE_TYPE InterfaceType;
+	ULONG DmaWidth;
+	ULONG DmaSpeed;
+	ULONG MaximumLength;
+	ULONG DmaPort;
+} DEVICE_DESCRIPTION, *PDEVICE_DESCRIPTION;
 
 typedef NTSTATUS (NTAPI *PDRIVER_DISPATCH)(PDEVICE_OBJECT, PIRP);
 typedef VOID (NTAPI *PDRIVER_UNLOAD)(PDRIVER_OBJECT);
@@ -487,9 +529,18 @@ extern BOOLEAN NTAPI KeSetTimer(PKTIMER Timer, LARGE_INTEGER DueTime, PKDPC Dpc)
 extern BOOLEAN NTAPI KeSetTimerEx(PKTIMER Timer, LARGE_INTEGER DueTime,
 				  LONG Period, PKDPC Dpc);
 extern BOOLEAN NTAPI KeCancelTimer(PKTIMER Timer);
+extern VOID NTAPI KeFlushQueuedDpcs(VOID);
 extern ULONGLONG NTAPI KeQueryInterruptTime(VOID);
 extern PDEVICE_OBJECT NTAPI IoGetAttachedDeviceReference(PDEVICE_OBJECT DeviceObject);
 extern VOID NTAPI ObDereferenceObject(PVOID Object);
+extern PIRP NTAPI IoAllocateIrp(SCHAR StackSize, BOOLEAN ChargeQuota);
+extern VOID NTAPI IoFreeIrp(PIRP Irp);
+extern VOID NTAPI IoSetCompletionRoutine(PIRP Irp,
+					 PIO_COMPLETION_ROUTINE CompletionRoutine,
+					 PVOID Context,
+					 BOOLEAN InvokeOnSuccess,
+					 BOOLEAN InvokeOnError,
+					 BOOLEAN InvokeOnCancel);
 extern PIRP NTAPI IoBuildSynchronousFsdRequest(ULONG MajorFunction,
 					       PDEVICE_OBJECT DeviceObject,
 					       PVOID Buffer, ULONG Length,

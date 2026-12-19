@@ -17,7 +17,12 @@
 #define KOSMBUS_H
 
 #include <ntddk.h>
+#ifndef KOSMBUS_NO_WDF
+#ifndef WDF_TYPE_DEFAULT_SECTION_NAME
+#define WDF_TYPE_DEFAULT_SECTION_NAME ".rdata"
+#endif
 #include <wdf.h>
+#endif
 
 #include "kosm_bus_proto.h"
 
@@ -335,6 +340,8 @@ typedef struct _KOSMBUS_INTERFACE_STANDARD {
  * KMDF Bus FDO, Interrupt, and Child PDO Context Structures
  * ------------------------------------------------------------------------ */
 
+#ifndef KOSMBUS_NO_WDF
+
 typedef struct _KOSMBUS_DEVICE_CONTEXT {
 	WDFDEVICE Device;
 
@@ -358,7 +365,7 @@ typedef struct _KOSMBUS_DEVICE_CONTEXT {
 	ULONG                NumServices;
 	struct kosm_svc_desc ServiceDescs[KOSM_BUS_MAX_SERVICES];
 
-	/* Connected MSI-X interrupts & 32-vector software dispatch table */
+	/* Pre-allocated MSI-X interrupt objects (created once in EvtDeviceAdd) */
 	ULONG             NumInterrupts;
 	ULONG             NumVectors;
 	WDFINTERRUPT      Interrupts[KOSMBUS_MAX_MSIX_VECTORS];
@@ -379,9 +386,8 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(KOSMBUS_DEVICE_CONTEXT, KosmBusGetDeviceConte
 
 typedef struct _KOSMBUS_INTERRUPT_CONTEXT {
 	PKOSMBUS_DEVICE_CONTEXT Bus;
-	ULONG                   BaseVector;
-	ULONG                   MessageCount;
-	volatile LONG           PendingMask;
+	ULONG                   VectorIndex;
+	volatile LONG           Pending;
 } KOSMBUS_INTERRUPT_CONTEXT, *PKOSMBUS_INTERRUPT_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(KOSMBUS_INTERRUPT_CONTEXT, KosmBusGetInterruptContext)
@@ -399,5 +405,7 @@ typedef struct _KOSMBUS_PDO_CONTEXT {
 } KOSMBUS_PDO_CONTEXT, *PKOSMBUS_PDO_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(KOSMBUS_PDO_CONTEXT, KosmBusGetPdoContext)
+
+#endif /* !KOSMBUS_NO_WDF */
 
 #endif /* KOSMBUS_H */

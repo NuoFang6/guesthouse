@@ -16,6 +16,9 @@ typedef struct _NETADAPTER_INIT NETADAPTER_INIT, *PNETADAPTER_INIT;
 typedef struct _NETPACKETQUEUE__ *NETPACKETQUEUE;
 typedef struct _NETTXQUEUE_INIT NETTXQUEUE_INIT, *PNETTXQUEUE_INIT;
 typedef struct _NETRXQUEUE_INIT NETRXQUEUE_INIT, *PNETRXQUEUE_INIT;
+typedef struct _NETOFFLOAD__ *NETOFFLOAD;
+
+#define NET_ADAPTER_FRAGMENT_DEFAULT_ALIGNMENT 1u
 
 #define NDIS_MAX_PHYS_ADDRESS_LENGTH 32u
 
@@ -112,17 +115,16 @@ typedef struct _NET_ADAPTER_TX_CAPABILITIES {
 	ULONG Size;
 	SIZE_T MaximumNumberOfQueues;
 	SIZE_T MaximumNumberOfFragments;
-	SIZE_T FragmentRingNumberOfElementsHint;
-	SIZE_T MaximumFragmentSize;
-	SIZE_T AlignmentRequirement;
+	SIZE_T FragmentBufferAlignment;
+	ULONG FragmentRingNumberOfElementsHint;
 } NET_ADAPTER_TX_CAPABILITIES, *PNET_ADAPTER_TX_CAPABILITIES;
 
 typedef struct _NET_ADAPTER_RX_CAPABILITIES {
 	ULONG Size;
 	SIZE_T MaximumNumberOfQueues;
 	SIZE_T MaximumFrameSize;
-	SIZE_T FragmentRingNumberOfElementsHint;
-	SIZE_T AlignmentRequirement;
+	SIZE_T FragmentBufferAlignment;
+	ULONG FragmentRingNumberOfElementsHint;
 } NET_ADAPTER_RX_CAPABILITIES, *PNET_ADAPTER_RX_CAPABILITIES;
 
 static inline VOID NET_ADAPTER_TX_CAPABILITIES_INIT(
@@ -131,6 +133,7 @@ static inline VOID NET_ADAPTER_TX_CAPABILITIES_INIT(
 {
 	RtlZeroMemory(Caps, sizeof(*Caps));
 	Caps->Size = sizeof(*Caps);
+	Caps->FragmentBufferAlignment = NET_ADAPTER_FRAGMENT_DEFAULT_ALIGNMENT;
 	Caps->MaximumNumberOfQueues = MaximumNumberOfQueues;
 }
 
@@ -141,67 +144,83 @@ static inline VOID NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(
 {
 	RtlZeroMemory(Caps, sizeof(*Caps));
 	Caps->Size = sizeof(*Caps);
+	Caps->FragmentBufferAlignment = NET_ADAPTER_FRAGMENT_DEFAULT_ALIGNMENT;
 	Caps->MaximumFrameSize = MaximumFrameSize;
 	Caps->MaximumNumberOfQueues = MaximumNumberOfQueues;
 }
 
-/* Offload capabilities */
-#define NetAdapterOffloadLayer3FlagIPv4NoOptions   0x01u
-#define NetAdapterOffloadLayer3FlagIPv6NoExtensions 0x04u
-#define NetAdapterOffloadLayer4FlagTcpNoOptions    0x01u
-#define NetAdapterOffloadLayer4FlagUdp             0x04u
+/* Offload capabilities (NetAdapterCx 2.3) */
+typedef enum _NET_ADAPTER_OFFLOAD_LAYER3_FLAGS {
+	NetAdapterOffloadLayer3FlagIPv4NoOptions = 0x01,
+	NetAdapterOffloadLayer3FlagIPv4WithOptions = 0x02,
+	NetAdapterOffloadLayer3FlagIPv6NoExtensions = 0x04,
+	NetAdapterOffloadLayer3FlagIPv6WithExtensions = 0x08
+} NET_ADAPTER_OFFLOAD_LAYER3_FLAGS;
+
+typedef enum _NET_ADAPTER_OFFLOAD_LAYER4_FLAGS {
+	NetAdapterOffloadLayer4FlagTcpNoOptions = 0x01,
+	NetAdapterOffloadLayer4FlagTcpWithOptions = 0x02,
+	NetAdapterOffloadLayer4FlagUdp = 0x04
+} NET_ADAPTER_OFFLOAD_LAYER4_FLAGS;
+
+typedef VOID (NTAPI *PFN_NET_ADAPTER_OFFLOAD_SET_TX_CHECKSUM)(
+	NETADAPTER Adapter, NETOFFLOAD Offload);
+typedef VOID (NTAPI *PFN_NET_ADAPTER_OFFLOAD_SET_RX_CHECKSUM)(
+	NETADAPTER Adapter, NETOFFLOAD Offload);
+typedef VOID (NTAPI *PFN_NET_ADAPTER_OFFLOAD_SET_GSO)(
+	NETADAPTER Adapter, NETOFFLOAD Offload);
 
 typedef struct _NET_ADAPTER_OFFLOAD_TX_CHECKSUM_CAPABILITIES {
 	ULONG Size;
-	ULONG Layer3Flags;
-	ULONG Layer4Flags;
+	NET_ADAPTER_OFFLOAD_LAYER3_FLAGS Layer3Flags;
+	NET_ADAPTER_OFFLOAD_LAYER4_FLAGS Layer4Flags;
 	USHORT Layer3HeaderOffsetLimit;
 	USHORT Layer4HeaderOffsetLimit;
+	PFN_NET_ADAPTER_OFFLOAD_SET_TX_CHECKSUM EvtAdapterOffloadSetTxChecksum;
 } NET_ADAPTER_OFFLOAD_TX_CHECKSUM_CAPABILITIES, *PNET_ADAPTER_OFFLOAD_TX_CHECKSUM_CAPABILITIES;
 
 typedef struct _NET_ADAPTER_OFFLOAD_RX_CHECKSUM_CAPABILITIES {
 	ULONG Size;
-	ULONG Layer3Flags;
-	ULONG Layer4Flags;
+	PFN_NET_ADAPTER_OFFLOAD_SET_RX_CHECKSUM EvtAdapterOffloadSetRxChecksum;
 } NET_ADAPTER_OFFLOAD_RX_CHECKSUM_CAPABILITIES, *PNET_ADAPTER_OFFLOAD_RX_CHECKSUM_CAPABILITIES;
 
 typedef struct _NET_ADAPTER_OFFLOAD_GSO_CAPABILITIES {
 	ULONG Size;
-	ULONG Layer3Flags;
-	ULONG Layer4Flags;
+	NET_ADAPTER_OFFLOAD_LAYER3_FLAGS Layer3Flags;
+	NET_ADAPTER_OFFLOAD_LAYER4_FLAGS Layer4Flags;
 	USHORT Layer4HeaderOffsetLimit;
 	SIZE_T MaximumOffloadSize;
 	SIZE_T MinimumSegmentCount;
+	PFN_NET_ADAPTER_OFFLOAD_SET_GSO EvtAdapterOffloadSetGso;
 } NET_ADAPTER_OFFLOAD_GSO_CAPABILITIES, *PNET_ADAPTER_OFFLOAD_GSO_CAPABILITIES;
 
 static inline VOID NET_ADAPTER_OFFLOAD_TX_CHECKSUM_CAPABILITIES_INIT(
 	PNET_ADAPTER_OFFLOAD_TX_CHECKSUM_CAPABILITIES Caps,
-	ULONG Layer3Flags,
-	ULONG Layer4Flags)
+	NET_ADAPTER_OFFLOAD_LAYER3_FLAGS Layer3Flags,
+	PFN_NET_ADAPTER_OFFLOAD_SET_TX_CHECKSUM EvtSetTxChecksum)
 {
 	RtlZeroMemory(Caps, sizeof(*Caps));
 	Caps->Size = sizeof(*Caps);
 	Caps->Layer3Flags = Layer3Flags;
-	Caps->Layer4Flags = Layer4Flags;
+	Caps->EvtAdapterOffloadSetTxChecksum = EvtSetTxChecksum;
 }
 
 static inline VOID NET_ADAPTER_OFFLOAD_RX_CHECKSUM_CAPABILITIES_INIT(
 	PNET_ADAPTER_OFFLOAD_RX_CHECKSUM_CAPABILITIES Caps,
-	ULONG Layer3Flags,
-	ULONG Layer4Flags)
+	PFN_NET_ADAPTER_OFFLOAD_SET_RX_CHECKSUM EvtSetRxChecksum)
 {
 	RtlZeroMemory(Caps, sizeof(*Caps));
 	Caps->Size = sizeof(*Caps);
-	Caps->Layer3Flags = Layer3Flags;
-	Caps->Layer4Flags = Layer4Flags;
+	Caps->EvtAdapterOffloadSetRxChecksum = EvtSetRxChecksum;
 }
 
 static inline VOID NET_ADAPTER_OFFLOAD_GSO_CAPABILITIES_INIT(
 	PNET_ADAPTER_OFFLOAD_GSO_CAPABILITIES Caps,
-	ULONG Layer3Flags,
-	ULONG Layer4Flags,
+	NET_ADAPTER_OFFLOAD_LAYER3_FLAGS Layer3Flags,
+	NET_ADAPTER_OFFLOAD_LAYER4_FLAGS Layer4Flags,
 	SIZE_T MaximumOffloadSize,
-	SIZE_T MinimumSegmentCount)
+	SIZE_T MinimumSegmentCount,
+	PFN_NET_ADAPTER_OFFLOAD_SET_GSO EvtSetGso)
 {
 	RtlZeroMemory(Caps, sizeof(*Caps));
 	Caps->Size = sizeof(*Caps);
@@ -209,14 +228,30 @@ static inline VOID NET_ADAPTER_OFFLOAD_GSO_CAPABILITIES_INIT(
 	Caps->Layer4Flags = Layer4Flags;
 	Caps->MaximumOffloadSize = MaximumOffloadSize;
 	Caps->MinimumSegmentCount = MinimumSegmentCount;
+	Caps->EvtAdapterOffloadSetGso = EvtSetGso;
 }
 
-/* Packet & Fragment Ring structures (NetAdapterCx 2.x) */
+extern BOOLEAN NTAPI NetOffloadIsTxChecksumIPv4Enabled(NETOFFLOAD Offload);
+extern BOOLEAN NTAPI NetOffloadIsTxChecksumTcpEnabled(NETOFFLOAD Offload);
+extern BOOLEAN NTAPI NetOffloadIsTxChecksumUdpEnabled(NETOFFLOAD Offload);
+extern BOOLEAN NTAPI NetOffloadIsRxChecksumIPv4Enabled(NETOFFLOAD Offload);
+extern BOOLEAN NTAPI NetOffloadIsRxChecksumTcpEnabled(NETOFFLOAD Offload);
+extern BOOLEAN NTAPI NetOffloadIsRxChecksumUdpEnabled(NETOFFLOAD Offload);
+extern BOOLEAN NTAPI NetOffloadIsLsoIPv4Enabled(NETOFFLOAD Offload);
+extern BOOLEAN NTAPI NetOffloadIsLsoIPv6Enabled(NETOFFLOAD Offload);
+
+/* Packet & Fragment Ring structures (NetAdapterCx 2.3) */
 typedef enum _NET_RING_TYPE {
 	NetRingTypePacket = 0,
 	NetRingTypeFragment = 1,
 	NetRingTypeDataBuffer = 2
 } NET_RING_TYPE;
+
+typedef enum _NET_EXTENSION_TYPE {
+	NetExtensionTypePacket = 1,
+	NetExtensionTypeFragment = 2,
+	NetExtensionTypeBuffer = 3
+} NET_EXTENSION_TYPE;
 
 typedef struct _NET_RING {
 	USHORT OSReserved1;
@@ -243,6 +278,7 @@ typedef struct _NET_PACKET_LAYOUT {
 	UCHAR Layer4Type;
 } NET_PACKET_LAYOUT, *PNET_PACKET_LAYOUT;
 
+#define NetPacketLayer2TypeEthernet               2u
 #define NetPacketLayer3TypeIPv4UnspecifiedOptions 1u
 #define NetPacketLayer3TypeIPv4WithOptions        2u
 #define NetPacketLayer3TypeIPv4NoOptions          3u
@@ -284,19 +320,29 @@ typedef struct _NET_PACKET_CHECKSUM {
 } NET_PACKET_CHECKSUM, *PNET_PACKET_CHECKSUM;
 
 typedef struct _NET_PACKET_GSO {
-	ULONG Mss;
+	union {
+		struct {
+			ULONG Mss;
+		} TCP;
+		struct {
+			ULONG Mss;
+		} UDP;
+	};
 } NET_PACKET_GSO, *PNET_PACKET_GSO;
 
 typedef struct _NET_EXTENSION {
 	PVOID Reserved[4];
-	ULONG Offset;
+	union {
+		BOOLEAN Enabled;
+		PVOID   Reserved1;
+	};
 } NET_EXTENSION, *PNET_EXTENSION;
 
 typedef struct _NET_EXTENSION_QUERY {
 	ULONG Size;
 	PCWSTR Name;
 	ULONG Version;
-	NET_RING_TYPE Type;
+	NET_EXTENSION_TYPE Type;
 } NET_EXTENSION_QUERY, *PNET_EXTENSION_QUERY;
 
 #define NET_PACKET_EXTENSION_CHECKSUM_NAME    L"ms_packet_checksum"
@@ -308,7 +354,7 @@ static inline VOID NET_EXTENSION_QUERY_INIT(
 	PNET_EXTENSION_QUERY Query,
 	PCWSTR Name,
 	ULONG Version,
-	NET_RING_TYPE Type)
+	NET_EXTENSION_TYPE Type)
 {
 	RtlZeroMemory(Query, sizeof(*Query));
 	Query->Size = sizeof(*Query);
@@ -348,21 +394,21 @@ static inline NET_PACKET_CHECKSUM *NetExtensionGetPacketChecksum(
 	const NET_EXTENSION *Extension, ULONG Index)
 {
 	return (NET_PACKET_CHECKSUM *)((UCHAR *)Extension->Reserved[0] +
-				       (SIZE_T)Index * Extension->Offset);
+				       (SIZE_T)Index * (SIZE_T)(ULONG_PTR)Extension->Reserved[1]);
 }
 
 static inline NET_PACKET_GSO *NetExtensionGetPacketGso(
 	const NET_EXTENSION *Extension, ULONG Index)
 {
 	return (NET_PACKET_GSO *)((UCHAR *)Extension->Reserved[0] +
-				  (SIZE_T)Index * Extension->Offset);
+				  (SIZE_T)Index * (SIZE_T)(ULONG_PTR)Extension->Reserved[1]);
 }
 
 static inline NET_FRAGMENT_VIRTUAL_ADDRESS *NetExtensionGetFragmentVirtualAddress(
 	const NET_EXTENSION *Extension, ULONG Index)
 {
 	return (NET_FRAGMENT_VIRTUAL_ADDRESS *)((UCHAR *)Extension->Reserved[0] +
-						(SIZE_T)Index * Extension->Offset);
+						(SIZE_T)Index * (SIZE_T)(ULONG_PTR)Extension->Reserved[1]);
 }
 
 /* Queue callbacks */

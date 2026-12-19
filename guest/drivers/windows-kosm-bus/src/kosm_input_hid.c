@@ -1033,6 +1033,13 @@ static NTSTATUS NTAPI KosmInputEvtDeviceReleaseHardware(
 		}
 	}
 
+	/* Ensure all in-flight MSI-X/epoch DPCs exit before deleting VHF/workitem */
+	KeFlushQueuedDpcs();
+	if (ctx->DrainLock) {
+		WdfSpinLockAcquire(ctx->DrainLock);
+		WdfSpinLockRelease(ctx->DrainLock);
+	}
+
 	if (ctx->DrainWorkItem)
 		WdfWorkItemFlush(ctx->DrainWorkItem);
 
