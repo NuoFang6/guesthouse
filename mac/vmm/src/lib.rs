@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Native Apple Silicon `Hypervisor.framework` virtual machine monitor (`guesthouse-vmm`).
+
+pub mod control;
+pub mod devices;
+pub mod dtb;
+pub mod firmware;
+pub mod gic;
+pub mod isv0;
+pub mod layout;
+pub mod machine;
+pub mod mem;
+pub mod mmio;
+pub mod pci;
+pub mod psci;
+pub mod traits;
+pub mod vcpu;
+pub mod virtio;
+
+pub use control::ControlServer;
+pub use devices::{FwCfg, Ged, Pl011, Pl031};
+pub use dtb::{DtbConfig, FdtBuilder, build_guest_dtb};
+pub use firmware::{PFlashNvram, PFlashRom};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use gic::GicController;
+pub use gic::{FakeIrqSink, IrqEvent};
+pub use isv0::{
+    AddrMode, DecodedInsn, EmulError, FaultContext, Stage1MmuState, VcpuRegAccess, decode_insn,
+    emulate_isv0, translate_va_to_ipa,
+};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use machine::Machine;
+pub use machine::{CLI_USAGE, CliParseOutcome, MachineConfig};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use mem::HvfStage2Mapper;
+pub use mem::{FakeStage2Mapper, GuestMemory, GuestPhysReader};
+pub use mmio::{MmioRegion, MmioRouter, MmioRouterBuilder, MmioRouterError};
+pub use pci::{
+    BarDef, BarKind, KosmBusPci, MsixState, PciBdf, PciBus, PciDevice, PciDummyFunc0,
+    PciHostBridge, parse_kosm_bus_services,
+};
+pub use psci::{ExitReason, PsciAction, PsciCoordinator, VcpuPowerState};
+pub use traits::{
+    AccelStats, BlockStats, IrqSink, MmioDevice, Stage2Mapper, VcpuAccelStats, VmControlTarget,
+    VmStatus,
+};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use vcpu::VcpuManager;
+pub use vcpu::{GuestPhysMap, VcpuRunConfig, VcpuTelemetry, VmSyncState};
+pub use virtio::{
+    BlockBackend, BlockFlushMode, FileBlockBackend, HostFwd, NetStack, RamSwapBackend,
+    VirtioBlkDevice, VirtioDevice, VirtioNetConfig, VirtioNetDevice, VirtioPciDevice,
+    VirtioRngDevice,
+};

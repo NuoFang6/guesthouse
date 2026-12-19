@@ -3069,6 +3069,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-vmm"
+version = "0.22.0"
+dependencies = [
+ "guesthouse-hvf-sys",
+ "guesthouse-kosm-bus-host",
+ "guesthouse-kosm-bus-proto",
+ "libc",
+ "serde",
+ "serde_json",
+ "smoltcp",
+ "tempfile",
+]
+
+[[package]]
 name = "guesthouse-window-cells-core"
 version = "0.22.0"
 dependencies = [
