@@ -207,10 +207,15 @@ test_setup_changes_nothing_for_a_suite_without_guesthouse_pve() {
     sed -i '/guesthouse-pve/d' "$S/repo-stable"
     run_setup
     stopped_and_changed_nothing "pkg.ruxn.com/proxmox's stable has no guesthouse-pve yet."
-    said "testing has each release the day it's out. --suite testing takes that one."
+    said "testing has each release the day it's out. --suite testing takes that one: curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh -s -- --suite testing"
     rm "$S/repo-stable"
     run_setup
-    stopped_and_changed_nothing "pkg.ruxn.com/proxmox has no stable yet. Nothing was changed."
+    stopped_and_changed_nothing "pkg.ruxn.com/proxmox has no stable yet. It gets one once a release has run on a card"
+    said "--suite testing takes that one: curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh -s -- --suite testing"
+    said "Nothing was changed."
+    rm "$S/repo-testing"
+    run_setup --suite testing
+    stopped_and_changed_nothing "pkg.ruxn.com/proxmox has no testing yet. Try again later. --suite stable takes that one"
     touch "$S/offline"
     run_setup --suite testing
     stopped_and_changed_nothing "pkg.ruxn.com/proxmox couldn't be reached, to see what testing has."
