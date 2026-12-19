@@ -1,0 +1,14 @@
+[Unit]
+Description=Kosmodrom KWin EIS DirectWire Input Bridge (Optional)
+ConditionEnvironment=XDG_CURRENT_DESKTOP=KDE
+ConditionPathExists=/dev/virtio-ports/com.ruxn.guesthouse.input
+After=plasma-kwin_wayland.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/guesthouse/kosm-eis-bridge /dev/virtio-ports/com.ruxn.guesthouse.input
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=plasma-workspace.target

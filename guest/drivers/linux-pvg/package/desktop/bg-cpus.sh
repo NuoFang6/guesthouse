@@ -7,11 +7,12 @@ set -eu
 
 conf=${GUESTHOUSE_BG_CPUS_CONF:-/etc/guesthouse/bg-cpus.conf}
 ENABLED=1
-RESERVE_CPUS=4
+RESERVE_CPUS=auto
+eff_reserve=0
 
 read_conf() {
 	ENABLED=1
-	RESERVE_CPUS=4
+	RESERVE_CPUS=auto
 	[ -r "$conf" ] || return 0
 	while IFS= read -r line || [ -n "$line" ]; do
 		line=${line%%#*}
@@ -26,12 +27,16 @@ read_conf() {
 			;;
 		esac
 	done < "$conf"
-	case $RESERVE_CPUS in
-	''|*[!0-9]*) RESERVE_CPUS=4 ;;
+	reserve_lc=$(printf '%s' "$RESERVE_CPUS" | tr 'A-Z' 'a-z')
+	case $reserve_lc in
+	auto) RESERVE_CPUS=auto ;;
+	''|*[!0-9]*) RESERVE_CPUS=auto ;;
+	*)
+		if [ "$RESERVE_CPUS" -lt 1 ]; then
+			RESERVE_CPUS=auto
+		fi
+		;;
 	esac
-	if [ "$RESERVE_CPUS" -lt 1 ]; then
-		RESERVE_CPUS=4
-	fi
 }
 
 is_enabled() {
@@ -54,9 +59,10 @@ read_online() {
 compute_bg_cpus() {
 	total=0
 	bg_cpus=
+	eff_reserve=0
 	[ -n "$online" ] || return 0
 	set -f
-	kept=
+	all_cpus=
 	old_ifs=$IFS
 	IFS=','
 	for part in $online; do
@@ -76,9 +82,7 @@ compute_bg_cpus() {
 		if [ "$lo" -le "$hi" ]; then
 			c=$lo
 			while [ "$c" -le "$hi" ]; do
-				if [ "$total" -ge "$RESERVE_CPUS" ]; then
-					kept="${kept:+$kept }$c"
-				fi
+				all_cpus="${all_cpus:+$all_cpus }$c"
 				total=$((total + 1))
 				c=$((c + 1))
 			done
@@ -86,6 +90,25 @@ compute_bg_cpus() {
 		IFS=','
 	done
 	IFS=$old_ifs
+	if [ "$RESERVE_CPUS" = "auto" ]; then
+		if [ "$total" -le 2 ]; then
+			eff_reserve=$total
+		elif [ "$total" -le 4 ]; then
+			eff_reserve=$((total - 1))
+		else
+			eff_reserve=4
+		fi
+	else
+		eff_reserve=$RESERVE_CPUS
+	fi
+	idx=0
+	kept=
+	for c in $all_cpus; do
+		if [ "$idx" -ge "$eff_reserve" ]; then
+			kept="${kept:+$kept }$c"
+		fi
+		idx=$((idx + 1))
+	done
 	rs=
 	re=
 	for c in $kept; do
@@ -162,7 +185,11 @@ status)
 		shown_bg=unrestricted
 	fi
 	echo "online=${online:-unknown} ($total vCPUs)"
-	echo "reserve=$RESERVE_CPUS"
+	if [ "$RESERVE_CPUS" = "auto" ]; then
+		echo "reserve=auto (effective $eff_reserve)"
+	else
+		echo "reserve=$RESERVE_CPUS"
+	fi
 	echo "bg_cpus=$shown_bg"
 	if command -v systemctl >/dev/null 2>&1; then
 		sys_live=$(systemctl show -p AllowedCPUs --value guesthouse-bg.slice 2>/dev/null || true)
