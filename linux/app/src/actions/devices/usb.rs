@@ -6,9 +6,23 @@ use super::{Asked, DevicesMsg};
 use crate::app::{App, Message};
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::tasks::State;
+use guesthouse_app_core::usb::alias::{Alias, aliases, save_alias};
 use guesthouse_app_core::usb::{UsbDevice, attach_usb, attached_usb, detach_usb, usb_devices};
 use guesthouse_ui::areas::placement::{CardId, tab_of};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone)]
+pub struct Editing {
+    pub machine: String,
+    pub device: UsbDevice,
+    pub text: String,
+    pub persistent: bool,
+}
+
+pub struct SavedAlias {
+    edit: Editing,
+    result: Result<Alias, String>,
+}
 
 /// What was read, for one machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -17,6 +31,7 @@ pub struct UsbFacts {
     /// Whether it ran when they were read: a machine that is off has nothing attached.
     pub running: bool,
     pub devices: Vec<UsbDevice>,
+    pub labels: BTreeMap<String, Alias>,
     /// The QEMU ids of what is attached.
     pub attached: BTreeSet<String>,
 }
@@ -25,6 +40,8 @@ pub struct UsbFacts {
 #[derive(Debug, Default)]
 pub struct UsbState {
     pub facts: Option<UsbFacts>,
+    pub editing: Option<Editing>,
+    pub saving: bool,
     reading: bool,
     /// The machine, and whether it ran and was busy, at the last read: a change reads again.
     asked_for: Option<(String, bool, bool)>,
@@ -56,22 +73,42 @@ pub fn read(app: &mut App) {
     usb.reading = true;
     app.jobs.spawn(format!("usb devices {}", machine.id), move |context| {
         let attached = if running { attached_usb(context, &machine) } else { BTreeSet::new() };
+        let devices = usb_devices(context);
+        let labels = aliases(context, &machine, &devices);
         Message::Devices(DevicesMsg::Usb(Box::new(UsbFacts {
             machine: machine.id.clone(),
             running,
-            devices: usb_devices(context),
+            devices,
+            labels,
             attached,
         })))
     });
 }
 
-pub fn took(app: &mut App, facts: UsbFacts) {
+pub fn took(app: &mut App, mut facts: UsbFacts) {
     let usb = &mut app.areas.devices.usb;
     usb.reading = false;
     let again = usb
         .asked_for
         .as_ref()
         .is_some_and(|(id, running, _)| *id != facts.machine || *running != facts.running);
+    // Keep a temporary name only while the same enumeration is visible for this VM.
+    if let Some(old) = usb.facts.as_ref().filter(|old| old.machine == facts.machine) {
+        for device in &facts.devices {
+            let key = device.qemu_id();
+            if old.devices.contains(device)
+                && let Some(label) = old.labels.get(&key).filter(|a| !a.persistent)
+            {
+                facts.labels.entry(key).or_insert_with(|| label.clone());
+            }
+        }
+    }
+    usb.editing.take_if(|e| {
+        e.machine != facts.machine
+            || !facts.devices.contains(&e.device)
+            || facts.attached.contains(&e.device.qemu_id())
+            || e.persistent != facts.labels.get(&e.device.qemu_id()).is_some_and(|a| a.persistent)
+    });
     usb.facts = Some(facts);
     // The machine started or stopped while they were read, or it is another.
     if again {
@@ -123,4 +160,70 @@ pub fn change(app: &mut App, machine: &Machine, device: UsbDevice, attach: bool)
         };
         Message::Devices(DevicesMsg::UsbChanged(done.map_err(|failure| failure.0)))
     });
+}
+
+/// Inspecting a device and editing a label are local operations, even with the VM off.
+pub fn edit(app: &mut App, machine: &Machine, id: &str) {
+    let Some(device) = device(app, machine, id) else { return };
+    let state = &mut app.areas.devices.usb;
+    let Some(facts) = state.facts.as_ref() else { return };
+    if state.saving || device.instance.is_none() || facts.attached.contains(id) {
+        return;
+    }
+    if state.editing.take().is_some_and(|e| e.machine == machine.id && e.device == device) {
+        return;
+    }
+    let current = facts.labels.get(id).cloned().unwrap_or_default();
+    state.editing = Some(Editing {
+        machine: machine.id.clone(),
+        device,
+        text: current.text,
+        persistent: current.persistent,
+    });
+}
+
+pub fn typed(app: &mut App, instance: u64, value: String) {
+    let Some(machine) = app.current().map(|entry| entry.machine.id.clone()) else { return };
+    let state = &mut app.areas.devices.usb;
+    if !state.saving
+        && let Some(editor) = state.editing.as_mut()
+        && editor.machine == machine
+        && editor.device.instance == Some(instance)
+    {
+        editor.text = value;
+    }
+}
+
+pub fn save(app: &mut App, machine: &Machine, instance: u64) {
+    let state = &mut app.areas.devices.usb;
+    let Some(edit) = state.editing.clone() else { return };
+    if state.saving || edit.machine != machine.id || edit.device.instance != Some(instance) {
+        return;
+    }
+    state.saving = true;
+    let machine = machine.clone();
+    app.jobs.spawn("save USB alias".to_string(), move |context| {
+        let result =
+            save_alias(context, &machine, &edit.device, &edit.text, edit.persistent).map_err(|e| e.0);
+        Message::Devices(DevicesMsg::UsbAlias(Box::new(SavedAlias { edit, result })))
+    });
+}
+
+pub fn saved(app: &mut App, done: SavedAlias) {
+    let state = &mut app.areas.devices.usb;
+    state.saving = false;
+    let SavedAlias { edit, result } = done;
+    match result {
+        Ok(label) => {
+            if let Some(facts) = state.facts.as_mut()
+                && facts.machine == edit.machine
+                && facts.devices.contains(&edit.device)
+            {
+                facts.labels.insert(edit.device.qemu_id(), label);
+            }
+            state.editing.take_if(|e| e.machine == edit.machine && e.device == edit.device);
+        }
+        Err(message) => app.problem(message),
+    }
+    read(app);
 }

@@ -12,6 +12,13 @@ use std::fs::{self, OpenOptions};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
+pub mod alias;
+mod functions;
+mod read_only;
+pub use functions::UsbFunction;
+pub use read_only::{ReadOnlyInfo, ReadOnlySelection};
+use std::os::unix::fs::MetadataExt;
+
 const HUB_CLASS: &str = "09";
 const QEMU_USB_TYPE: &str = "child<usb-host>";
 const QEMU_USB_BUS: &str = "xhci.0";
@@ -30,6 +37,11 @@ pub struct UsbDevice {
     pub name: String,
     /// What the host may be using it for, as words to show the user.
     pub roles: Vec<String>,
+    /// Detected functions, independent of attachment and access policy.
+    pub functions: Vec<UsbFunction>,
+    /// Host-side enumeration identity. Never sent to the guest.
+    pub instance: Option<u64>,
+    pub interface_classes: Vec<u8>,
 }
 
 impl UsbDevice {
@@ -89,17 +101,23 @@ fn role_of(class: &str, protocol: &str) -> Option<&'static str> {
     }
 }
 
-fn usb_roles(root: &Path, name: &str) -> Vec<String> {
+fn usb_roles(root: &Path, name: &str) -> (Vec<String>, Vec<UsbFunction>, Vec<u8>) {
+    let mut classes = BTreeSet::new();
+    let mut ports = functions::Ports::default();
     let mut roles = Vec::new();
     let prefix = format!("{name}:");
     for entry in sorted_names(root).iter().filter(|entry| entry.starts_with(&prefix)) {
         let class = sysfs_text(&root.join(entry).join("bInterfaceClass"));
+        if let Ok(value) = u8::from_str_radix(&class, 16) {
+            classes.insert(value);
+        }
+        ports.add(&root.join(entry), &class);
         let protocol = sysfs_text(&root.join(entry).join("bInterfaceProtocol"));
         if let Some(role) = role_of(&class, &protocol).filter(|role| !roles.iter().any(|old| old == role)) {
             roles.push(role.to_owned());
         }
     }
-    roles
+    (roles, ports.functions(&root.join(name)), classes.into_iter().collect())
 }
 
 /// Everything plugged in but hubs, which QEMU can't pass on.
@@ -112,14 +130,24 @@ pub fn usb_devices(context: &Context) -> Vec<UsbDevice> {
         if name.contains(':') || text("bDeviceClass") == HUB_CLASS {
             continue;
         }
+        let instance = fs::metadata(&folder).ok().map(|m| m.ino());
         let (vendor, product) = (text("idVendor"), text("idProduct"));
         let words = [text("manufacturer"), text("product")];
         let title = words.iter().filter(|word| !word.is_empty()).cloned().collect::<Vec<_>>().join(" ");
+        let (roles, functions, interface_classes) = usb_roles(root, &name);
+        let bus = text("busnum").parse().unwrap_or(0);
+        let address = text("devnum").parse().unwrap_or(0);
+        if instance.is_none() || instance != fs::metadata(&folder).ok().map(|m| m.ino()) {
+            continue;
+        }
         found.push(UsbDevice {
-            bus: text("busnum").parse().unwrap_or(0),
-            address: text("devnum").parse().unwrap_or(0),
+            bus,
+            address,
             name: if title.is_empty() { format!("USB device {vendor}:{product}") } else { title },
-            roles: usb_roles(root, &name),
+            roles,
+            functions,
+            instance,
+            interface_classes,
             vendor,
             product,
         });
@@ -259,6 +287,9 @@ mod tests {
             product: "0001".into(),
             name: "Gadget".into(),
             roles: Vec::new(),
+            functions: Vec::new(),
+            instance: None,
+            interface_classes: Vec::new(),
         }
     }
 
