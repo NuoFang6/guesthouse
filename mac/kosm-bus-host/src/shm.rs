@@ -2,7 +2,10 @@
 //! Shared-memory regions (file-backed and anonymous unlinked FDs), non-blocking
 //! wake FIFOs, pipes, Unix domain socket listeners, and macOS `kqueue` helpers.
 
-use guesthouse_kosm_bus_proto::{KOSM_BUS_PAGE_SIZE, KosmAdminPage, KosmRingHdr};
+use guesthouse_kosm_bus_proto::{
+    KOSM_AUDIO_HDR_OFF, KOSM_BUS_PAGE_SIZE, KOSM_NET_HDR_OFF, KosmAdminPage, KosmAudioHeader,
+    KosmNetHeader, KosmNetRingCtrl, KosmRingHdr,
+};
 use std::ffi::CString;
 use std::io;
 use std::mem::{align_of, size_of};
@@ -181,6 +184,12 @@ impl ShmRegion {
         self.fd.as_raw_fd()
     }
 
+    #[inline]
+    #[allow(dead_code)]
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
     /// Returns a raw pointer to `[offset .. offset + len]` if entirely in bounds.
     #[inline]
     pub fn ptr_at(&self, offset: usize, len: usize) -> Option<*mut u8> {
@@ -229,6 +238,49 @@ impl ShmRegion {
         // SAFETY: `self.base` is page-aligned (16 KiB >= 8 B), stays mapped for `&self`,
         // and all runtime fields are atomics.
         unsafe { &*ptr.cast::<KosmAdminPage>() }
+    }
+
+    /// Borrows `KosmNetHeader` at `KOSM_NET_HDR_OFF` (offset 0) inside a 16 MiB Net SHM slice.
+    ///
+    /// # Panics
+    /// Panics if `self.size < sizeof(KosmNetHeader)`.
+    #[inline]
+    pub fn net_header(&self) -> &KosmNetHeader {
+        let ptr = self
+            .ptr_at(KOSM_NET_HDR_OFF as usize, size_of::<KosmNetHeader>())
+            .expect("SHM region smaller than KosmNetHeader");
+        // SAFETY: `self.base` is page-aligned (16 KiB >= 4 B), stays mapped for `&self`,
+        // and all runtime fields are atomics.
+        unsafe { &*ptr.cast::<KosmNetHeader>() }
+    }
+
+    /// Borrows `KosmNetRingCtrl` at 8-byte-aligned `offset` inside a Net SHM slice.
+    ///
+    /// # Panics
+    /// Panics if `offset` is misaligned or out of SHM bounds.
+    #[inline]
+    pub fn net_ring_ctrl_at(&self, offset: usize) -> &KosmNetRingCtrl {
+        assert!(offset.is_multiple_of(align_of::<KosmNetRingCtrl>()));
+        let ptr = self
+            .ptr_at(offset, size_of::<KosmNetRingCtrl>())
+            .expect("KosmNetRingCtrl offset out of SHM bounds");
+        // SAFETY: `self.base` is page-aligned, `offset` is 8-byte aligned, stays mapped for `&self`,
+        // and all runtime fields are atomics.
+        unsafe { &*ptr.cast::<KosmNetRingCtrl>() }
+    }
+
+    /// Borrows `KosmAudioHeader` at `KOSM_AUDIO_HDR_OFF` (offset 0) inside a 2 MiB Audio SHM slice.
+    ///
+    /// # Panics
+    /// Panics if `self.size < sizeof(KosmAudioHeader)`.
+    #[inline]
+    pub fn audio_header(&self) -> &KosmAudioHeader {
+        let ptr = self
+            .ptr_at(KOSM_AUDIO_HDR_OFF as usize, size_of::<KosmAudioHeader>())
+            .expect("SHM region smaller than KosmAudioHeader");
+        // SAFETY: `self.base` is page-aligned (16 KiB >= 8 B), stays mapped for `&self`,
+        // and all runtime fields are atomics.
+        unsafe { &*ptr.cast::<KosmAudioHeader>() }
     }
 }
 

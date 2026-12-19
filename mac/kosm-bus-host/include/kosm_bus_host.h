@@ -35,6 +35,52 @@ typedef uint64_t (*KosmBusClockOffsetFn)(void *opaque);
 #define KOSM_BUS_HOST_SVC_AUDIO   (1u << 6)
 #define KOSM_BUS_HOST_SVC_MEMCTRL (1u << 7)
 
+typedef struct KosmBusFsConfig {
+	const char *share_path;
+	const char *fsd_bin;
+	const char *tag;
+	uint32_t cache_ms;
+	bool writable;
+	bool project;
+	bool noflush;
+	bool quarantine;
+} KosmBusFsConfig;
+
+typedef struct KosmBusNetHostFwd {
+	uint16_t host_port;
+	uint16_t guest_port;
+	bool udp;
+	uint8_t _pad[3];
+} KosmBusNetHostFwd;
+
+typedef struct KosmBusNetGuestFwd {
+	uint32_t guest_ipv4;
+	uint16_t guest_port;
+	uint16_t _pad;
+	const char *unix_path;
+} KosmBusNetGuestFwd;
+
+typedef struct KosmBusNetConfig {
+	uint8_t mac[6];
+	uint16_t num_queues;
+	uint32_t mtu;
+	bool host_loopback;
+	uint8_t _pad[3];
+	const KosmBusNetHostFwd *host_fwds;
+	size_t host_fwd_count;
+	const KosmBusNetGuestFwd *guest_fwds;
+	size_t guest_fwd_count;
+} KosmBusNetConfig;
+
+typedef struct KosmBusAudioConfig {
+	uint32_t sample_rate;
+	uint16_t channels;
+	uint8_t initial_volume;
+	bool initial_muted;
+	bool enable_capture;
+	uint8_t _pad[3];
+} KosmBusAudioConfig;
+
 typedef struct KosmBusHostConfig {
 	const char *run_dir;
 	uint32_t service_mask;
@@ -42,6 +88,9 @@ typedef struct KosmBusHostConfig {
 	KosmBusRaiseMsixFn raise_msix;
 	KosmBusClockOffsetFn clock_offset;
 	void *opaque;
+	const KosmBusFsConfig *fs;
+	const KosmBusNetConfig *net;
+	const KosmBusAudioConfig *audio;
 } KosmBusHostConfig;
 
 typedef struct KosmBusSliceInfo {
@@ -112,6 +161,15 @@ size_t kosm_bus_host_list_slices(const KosmBusHost *host, KosmBusSliceInfo *out,
  */
 size_t kosm_bus_host_list_doorbells(const KosmBusHost *host, KosmBusDoorbellInfo *out,
                                     size_t max_count);
+
+/*
+ * Reads and/or updates the atomic Kosm-Audio mixer volume (0..=255) and mute state.
+ * When `set` is true, applies `level` and `muted`. Writes the resulting values into
+ * `out_level` and `out_muted` when non-NULL.
+ * Returns true if the audio service is enabled on `host`, false otherwise.
+ */
+bool kosm_bus_host_audio_mixer(KosmBusHost *host, bool set, uint8_t level, bool muted,
+                               uint8_t *out_level, bool *out_muted);
 
 #ifdef __cplusplus
 }

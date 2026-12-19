@@ -5,35 +5,42 @@
 use crate::HostCallbacks;
 use crate::shm::ShmRegion;
 use guesthouse_kosm_bus_proto::{
-    ClockSnapshot, KOSM_BUS_ADMIN_MAGIC, KOSM_BUS_ADMIN_PAGE_SIZE, KOSM_BUS_BAR4_ADMIN_OFFSET,
-    KOSM_BUS_BAR4_ADMIN_SIZE, KOSM_BUS_BAR4_DEFAULT_SIZE, KOSM_BUS_BAR4_INPUT_OFFSET,
-    KOSM_BUS_BAR4_INPUT_SIZE, KOSM_BUS_BAR4_STREAM_OFFSET, KOSM_BUS_BAR4_STREAM_SIZE,
-    KOSM_BUS_DOORBELL_STRIDE, KOSM_BUS_F_CLOCK_SYNC, KOSM_BUS_F_DIRECT_DOORBELL_PAGES,
-    KOSM_BUS_F_IRQ_COALESCE, KOSM_BUS_F_MSIX, KOSM_BUS_F_SHM_BAR4, KOSM_BUS_F_SVC_ADMIN,
-    KOSM_BUS_F_SVC_INPUT, KOSM_BUS_F_SVC_STREAM, KOSM_BUS_FB_MODE_NONE, KOSM_BUS_HOST_GONE,
-    KOSM_BUS_HOST_PAUSED, KOSM_BUS_HOST_READY, KOSM_BUS_MAGIC, KOSM_BUS_MAX_SERVICES,
-    KOSM_BUS_MSIX_ADMIN, KOSM_BUS_MSIX_INPUT_BASE, KOSM_BUS_MSIX_INPUT_COUNT,
-    KOSM_BUS_MSIX_STREAM_BASE, KOSM_BUS_MSIX_STREAM_COUNT, KOSM_BUS_PROTO_VER,
-    KOSM_BUS_REG_ACK_FEATURES_HI, KOSM_BUS_REG_ACK_FEATURES_LO, KOSM_BUS_REG_ADMIN_RING_GPA_HI,
-    KOSM_BUS_REG_ADMIN_RING_GPA_LO, KOSM_BUS_REG_DEVICE_STATUS, KOSM_BUS_REG_DISCARD_LEN_HI,
-    KOSM_BUS_REG_DISCARD_LEN_LO, KOSM_BUS_REG_DISCARD_OFF_HI, KOSM_BUS_REG_DISCARD_OFF_LO,
-    KOSM_BUS_REG_FB_BASE, KOSM_BUS_REG_FB_END, KOSM_BUS_REG_FB_MODE_SIZE,
-    KOSM_BUS_REG_FEATURES_HI, KOSM_BUS_REG_FEATURES_LO, KOSM_BUS_REG_HOSTMEM_SIZE_HI,
-    KOSM_BUS_REG_HOSTMEM_SIZE_LO, KOSM_BUS_REG_MAGIC, KOSM_BUS_REG_NUM_SERVICES,
-    KOSM_BUS_REG_PROTO_VER, KOSM_BUS_REG_SHM_BAR4_SIZE_HI, KOSM_BUS_REG_SHM_BAR4_SIZE_LO,
-    KOSM_BUS_REG_SVC_ARG0_HI, KOSM_BUS_REG_SVC_ARG0_LO, KOSM_BUS_REG_SVC_ARG1_HI,
-    KOSM_BUS_REG_SVC_ARG1_LO, KOSM_BUS_REG_SVC_CMD, KOSM_BUS_REG_SVC_DIR_BASE,
-    KOSM_BUS_REG_SVC_DIR_END, KOSM_BUS_REG_SVC_DIR_STRIDE, KOSM_BUS_REG_SVC_SELECT,
-    KOSM_BUS_REG_SVC_STATUS, KOSM_BUS_REG_VTIMER_OFFSET_HI, KOSM_BUS_REG_VTIMER_OFFSET_LO,
-    KOSM_BUS_STATUS_GUEST_OK, KOSM_BUS_STATUS_HOST_GONE, KOSM_BUS_STATUS_HOST_READY,
-    KOSM_BUS_STATUS_PAUSED, KOSM_BUS_STATUS_RESET_REQ, KOSM_BUS_SVC_ADMIN,
-    KOSM_BUS_SVC_CMD_BIND_RING, KOSM_BUS_SVC_CMD_DISABLE_SVC, KOSM_BUS_SVC_CMD_ENABLE_SVC,
-    KOSM_BUS_SVC_CMD_NONE, KOSM_BUS_SVC_CMD_RESET_SVC, KOSM_BUS_SVC_COUNT_V1,
-    KOSM_BUS_SVC_F_BAR4_SHM, KOSM_BUS_SVC_F_ENABLED, KOSM_BUS_SVC_F_ISOLATED_FD,
-    KOSM_BUS_SVC_F_RESTARTABLE, KOSM_BUS_SVC_INPUT, KOSM_BUS_SVC_STATE_ACTIVE,
+    ClockSnapshot, KOSM_AUDIO_NUM_QUEUES, KOSM_BUS_ADMIN_MAGIC, KOSM_BUS_ADMIN_PAGE_SIZE,
+    KOSM_BUS_BAR4_ADMIN_OFFSET, KOSM_BUS_BAR4_ADMIN_SIZE, KOSM_BUS_BAR4_AUDIO_OFFSET,
+    KOSM_BUS_BAR4_AUDIO_SIZE, KOSM_BUS_BAR4_DEFAULT_SIZE, KOSM_BUS_BAR4_FS_OFFSET,
+    KOSM_BUS_BAR4_FS_SIZE, KOSM_BUS_BAR4_INPUT_OFFSET, KOSM_BUS_BAR4_INPUT_SIZE,
+    KOSM_BUS_BAR4_NET_OFFSET, KOSM_BUS_BAR4_NET_SIZE, KOSM_BUS_BAR4_STREAM_OFFSET,
+    KOSM_BUS_BAR4_STREAM_SIZE, KOSM_BUS_DOORBELL_STRIDE, KOSM_BUS_F_CLOCK_SYNC,
+    KOSM_BUS_F_DIRECT_DOORBELL_PAGES, KOSM_BUS_F_IRQ_COALESCE, KOSM_BUS_F_MSIX,
+    KOSM_BUS_F_SHM_BAR4, KOSM_BUS_F_SVC_ADMIN, KOSM_BUS_F_SVC_AUDIO, KOSM_BUS_F_SVC_FS,
+    KOSM_BUS_F_SVC_INPUT, KOSM_BUS_F_SVC_NET, KOSM_BUS_F_SVC_STREAM, KOSM_BUS_FB_MODE_NONE,
+    KOSM_BUS_HOST_GONE, KOSM_BUS_HOST_PAUSED, KOSM_BUS_HOST_READY, KOSM_BUS_MAGIC,
+    KOSM_BUS_MAX_SERVICES, KOSM_BUS_MSIX_ADMIN, KOSM_BUS_MSIX_AUDIO_BASE,
+    KOSM_BUS_MSIX_AUDIO_COUNT, KOSM_BUS_MSIX_FS_BASE, KOSM_BUS_MSIX_FS_COUNT,
+    KOSM_BUS_MSIX_INPUT_BASE, KOSM_BUS_MSIX_INPUT_COUNT, KOSM_BUS_MSIX_NET_BASE,
+    KOSM_BUS_MSIX_NET_COUNT, KOSM_BUS_MSIX_STREAM_BASE, KOSM_BUS_MSIX_STREAM_COUNT,
+    KOSM_BUS_PROTO_VER, KOSM_BUS_REG_ACK_FEATURES_HI, KOSM_BUS_REG_ACK_FEATURES_LO,
+    KOSM_BUS_REG_ADMIN_RING_GPA_HI, KOSM_BUS_REG_ADMIN_RING_GPA_LO, KOSM_BUS_REG_DEVICE_STATUS,
+    KOSM_BUS_REG_DISCARD_LEN_HI, KOSM_BUS_REG_DISCARD_LEN_LO, KOSM_BUS_REG_DISCARD_OFF_HI,
+    KOSM_BUS_REG_DISCARD_OFF_LO, KOSM_BUS_REG_FB_BASE, KOSM_BUS_REG_FB_END,
+    KOSM_BUS_REG_FB_MODE_SIZE, KOSM_BUS_REG_FEATURES_HI, KOSM_BUS_REG_FEATURES_LO,
+    KOSM_BUS_REG_HOSTMEM_SIZE_HI, KOSM_BUS_REG_HOSTMEM_SIZE_LO, KOSM_BUS_REG_MAGIC,
+    KOSM_BUS_REG_NUM_SERVICES, KOSM_BUS_REG_PROTO_VER, KOSM_BUS_REG_SHM_BAR4_SIZE_HI,
+    KOSM_BUS_REG_SHM_BAR4_SIZE_LO, KOSM_BUS_REG_SVC_ARG0_HI, KOSM_BUS_REG_SVC_ARG0_LO,
+    KOSM_BUS_REG_SVC_ARG1_HI, KOSM_BUS_REG_SVC_ARG1_LO, KOSM_BUS_REG_SVC_CMD,
+    KOSM_BUS_REG_SVC_DIR_BASE, KOSM_BUS_REG_SVC_DIR_END, KOSM_BUS_REG_SVC_DIR_STRIDE,
+    KOSM_BUS_REG_SVC_SELECT, KOSM_BUS_REG_SVC_STATUS, KOSM_BUS_REG_VTIMER_OFFSET_HI,
+    KOSM_BUS_REG_VTIMER_OFFSET_LO, KOSM_BUS_STATUS_GUEST_OK, KOSM_BUS_STATUS_HOST_GONE,
+    KOSM_BUS_STATUS_HOST_READY, KOSM_BUS_STATUS_PAUSED, KOSM_BUS_STATUS_RESET_REQ,
+    KOSM_BUS_SVC_ADMIN, KOSM_BUS_SVC_AUDIO, KOSM_BUS_SVC_CMD_BIND_RING,
+    KOSM_BUS_SVC_CMD_DISABLE_SVC, KOSM_BUS_SVC_CMD_ENABLE_SVC, KOSM_BUS_SVC_CMD_NONE,
+    KOSM_BUS_SVC_CMD_RESET_SVC, KOSM_BUS_SVC_COUNT_V1, KOSM_BUS_SVC_F_BAR4_SHM,
+    KOSM_BUS_SVC_F_ENABLED, KOSM_BUS_SVC_F_ISOLATED_FD, KOSM_BUS_SVC_F_RESTARTABLE,
+    KOSM_BUS_SVC_FS, KOSM_BUS_SVC_INPUT, KOSM_BUS_SVC_NET, KOSM_BUS_SVC_STATE_ACTIVE,
     KOSM_BUS_SVC_STATE_OFFLINE, KOSM_BUS_SVC_STATE_READY, KOSM_BUS_SVC_STATUS_EINVAL,
     KOSM_BUS_SVC_STATUS_ENOENT, KOSM_BUS_SVC_STATUS_ENOSYS, KOSM_BUS_SVC_STATUS_OK,
-    KOSM_BUS_SVC_STREAM, KOSM_INPUT_SLICE_CAPACITY, KOSM_STREAM_NUM_QUEUES, KosmSvcDesc,
+    KOSM_BUS_SVC_STREAM, KOSM_FS_NUM_QUEUES, KOSM_FS_RING_CAPACITY, KOSM_INPUT_SLICE_CAPACITY,
+    KOSM_NET_MAX_DOORBELL_QUEUES, KOSM_NET_RING_ENTRIES, KOSM_STREAM_NUM_QUEUES, KosmSvcDesc,
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -46,6 +53,16 @@ pub enum MmioWriteAction {
     None,
     ResetDevice,
     ResetService(u32),
+}
+
+/// Service enablement summary passed to [`MmioState::new`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MmioServices {
+    pub input: bool,
+    pub fs: bool,
+    pub stream: bool,
+    pub net: bool,
+    pub audio: bool,
 }
 
 /// Mutable BAR 0 Page 0 register & Service Directory state.
@@ -69,8 +86,7 @@ pub struct MmioState {
 
 impl MmioState {
     pub fn new(
-        input_enabled: bool,
-        stream_enabled: bool,
+        svc: MmioServices,
         admin_shm: Arc<ShmRegion>,
         callbacks: Arc<HostCallbacks>,
     ) -> Self {
@@ -81,11 +97,20 @@ impl MmioState {
             | KOSM_BUS_F_CLOCK_SYNC
             | KOSM_BUS_F_SVC_ADMIN;
 
-        if input_enabled {
+        if svc.input {
             offered_features |= KOSM_BUS_F_SVC_INPUT;
         }
-        if stream_enabled {
+        if svc.fs {
+            offered_features |= KOSM_BUS_F_SVC_FS;
+        }
+        if svc.stream {
             offered_features |= KOSM_BUS_F_SVC_STREAM;
+        }
+        if svc.net {
+            offered_features |= KOSM_BUS_F_SVC_NET;
+        }
+        if svc.audio {
+            offered_features |= KOSM_BUS_F_SVC_AUDIO;
         }
 
         let mut services = [KosmSvcDesc::default(); KOSM_BUS_MAX_SERVICES as usize];
@@ -116,7 +141,7 @@ impl MmioState {
         };
 
         // Service 2: Input
-        if input_enabled {
+        if svc.input {
             services[KOSM_BUS_SVC_INPUT as usize] = KosmSvcDesc {
                 service_id: KOSM_BUS_SVC_INPUT,
                 version: KOSM_BUS_PROTO_VER,
@@ -138,8 +163,32 @@ impl MmioState {
             };
         }
 
+        // Service 3: FS (isolated Seatbelt guesthouse-fsd SHM + trailing control/rings)
+        if svc.fs {
+            services[KOSM_BUS_SVC_FS as usize] = KosmSvcDesc {
+                service_id: KOSM_BUS_SVC_FS,
+                version: KOSM_BUS_PROTO_VER,
+                flags: KOSM_BUS_SVC_F_ENABLED
+                    | KOSM_BUS_SVC_F_BAR4_SHM
+                    | KOSM_BUS_SVC_F_ISOLATED_FD
+                    | KOSM_BUS_SVC_F_RESTARTABLE,
+                state: KOSM_BUS_SVC_STATE_READY,
+                num_queues: KOSM_FS_NUM_QUEUES as u16,
+                msix_base: KOSM_BUS_MSIX_FS_BASE,
+                msix_count: KOSM_BUS_MSIX_FS_COUNT,
+                doorbell_page: (KOSM_BUS_SVC_FS as u16) + 1,
+                shm_offset: KOSM_BUS_BAR4_FS_OFFSET,
+                shm_size: KOSM_BUS_BAR4_FS_SIZE,
+                features: 0,
+                epoch: 1,
+                doorbell_stride: KOSM_BUS_DOORBELL_STRIDE,
+                max_ring_entries: KOSM_FS_RING_CAPACITY,
+                reserved: 0,
+            };
+        }
+
         // Service 4: Stream (shared stream_shm_fd + isolated vdec_shm_fd)
-        if stream_enabled {
+        if svc.stream {
             services[KOSM_BUS_SVC_STREAM as usize] = KosmSvcDesc {
                 service_id: KOSM_BUS_SVC_STREAM,
                 version: KOSM_BUS_PROTO_VER,
@@ -154,6 +203,52 @@ impl MmioState {
                 doorbell_page: (KOSM_BUS_SVC_STREAM as u16) + 1,
                 shm_offset: KOSM_BUS_BAR4_STREAM_OFFSET,
                 shm_size: KOSM_BUS_BAR4_STREAM_SIZE,
+                features: 0,
+                epoch: 1,
+                doorbell_stride: KOSM_BUS_DOORBELL_STRIDE,
+                max_ring_entries: 0,
+                reserved: 0,
+            };
+        }
+
+        // Service 5: Net (smoltcp MQ TX/RX)
+        if svc.net {
+            services[KOSM_BUS_SVC_NET as usize] = KosmSvcDesc {
+                service_id: KOSM_BUS_SVC_NET,
+                version: KOSM_BUS_PROTO_VER,
+                flags: KOSM_BUS_SVC_F_ENABLED
+                    | KOSM_BUS_SVC_F_BAR4_SHM
+                    | KOSM_BUS_SVC_F_RESTARTABLE,
+                state: KOSM_BUS_SVC_STATE_READY,
+                num_queues: KOSM_NET_MAX_DOORBELL_QUEUES as u16,
+                msix_base: KOSM_BUS_MSIX_NET_BASE,
+                msix_count: KOSM_BUS_MSIX_NET_COUNT,
+                doorbell_page: (KOSM_BUS_SVC_NET as u16) + 1,
+                shm_offset: KOSM_BUS_BAR4_NET_OFFSET,
+                shm_size: KOSM_BUS_BAR4_NET_SIZE,
+                features: 0,
+                epoch: 1,
+                doorbell_stride: KOSM_BUS_DOORBELL_STRIDE,
+                max_ring_entries: u32::from(KOSM_NET_RING_ENTRIES),
+                reserved: 0,
+            };
+        }
+
+        // Service 6: Audio (CoreAudio PCM playback + capture)
+        if svc.audio {
+            services[KOSM_BUS_SVC_AUDIO as usize] = KosmSvcDesc {
+                service_id: KOSM_BUS_SVC_AUDIO,
+                version: KOSM_BUS_PROTO_VER,
+                flags: KOSM_BUS_SVC_F_ENABLED
+                    | KOSM_BUS_SVC_F_BAR4_SHM
+                    | KOSM_BUS_SVC_F_RESTARTABLE,
+                state: KOSM_BUS_SVC_STATE_READY,
+                num_queues: KOSM_AUDIO_NUM_QUEUES as u16,
+                msix_base: KOSM_BUS_MSIX_AUDIO_BASE,
+                msix_count: KOSM_BUS_MSIX_AUDIO_COUNT,
+                doorbell_page: (KOSM_BUS_SVC_AUDIO as u16) + 1,
+                shm_offset: KOSM_BUS_BAR4_AUDIO_OFFSET,
+                shm_size: KOSM_BUS_BAR4_AUDIO_SIZE,
                 features: 0,
                 epoch: 1,
                 doorbell_stride: KOSM_BUS_DOORBELL_STRIDE,
@@ -231,6 +326,23 @@ impl MmioState {
             (self.device_status & !KOSM_BUS_STATUS_HOST_READY) | KOSM_BUS_STATUS_HOST_GONE;
         let admin = self.admin_shm.admin_page();
         admin.host_state.store(KOSM_BUS_HOST_GONE, Ordering::Release);
+    }
+
+    /// Bumps a single enabled service's epoch in both the MMIO Service Directory
+    /// and the BAR 4 Admin Page so `KOSM_BUS_MSIX_ADMIN` triggers the guest's
+    /// registered epoch callback (e.g. after a `guesthouse-fsd` crash restart).
+    pub fn bump_service_epoch(&mut self, svc_id: u32) -> Option<u32> {
+        let idx = usize::try_from(svc_id).ok()?;
+        let desc = self.services.get_mut(idx)?;
+        if (desc.flags & KOSM_BUS_SVC_F_ENABLED) == 0 {
+            return None;
+        }
+        desc.epoch = desc.epoch.wrapping_add(1).max(1);
+        self.admin_shm
+            .admin_page()
+            .service_epochs[idx]
+            .store(desc.epoch, Ordering::Release);
+        Some(desc.epoch)
     }
 
     /// Resets MMIO register state, bumps host & active service epochs, and syncs Admin Page.

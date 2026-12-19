@@ -472,7 +472,22 @@ impl Agent {
             &launch.kind,
             launch.kind == launch::LINUX && crate::probe::qemu_has_kosm_bus(&qemu),
         );
-        let kosm_input = !kosm_bus
+        let kosm_bus_services = if kosm_bus {
+            let requested = launch::kosm_bus_services();
+            launch::KosmBusServices {
+                input: requested.input,
+                stream: requested.stream,
+                fs: requested.fs && crate::probe::qemu_has_kosm_bus_property(&qemu, "fs-path"),
+                net: requested.net && crate::probe::qemu_has_kosm_bus_property(&qemu, "net-mac"),
+                audio: requested.audio && crate::probe::qemu_has_kosm_bus_property(&qemu, "audio-rate"),
+            }
+        } else {
+            launch::KosmBusServices::default()
+        };
+        let kosm_fs_bin = (kosm_bus && kosm_bus_services.fs)
+            .then(|| qemu.with_file_name("guesthouse-fsd"))
+            .filter(|path| path.is_file());
+        let kosm_input = !(kosm_bus && kosm_bus_services.input)
             && launch::kosm_input_for(
                 &launch.kind,
                 launch.kind == launch::LINUX && crate::probe::qemu_has_kosm_input(&qemu),
@@ -485,6 +500,8 @@ impl Agent {
             host_swap_mb,
             kosm_input,
             kosm_bus,
+            kosm_bus_services,
+            kosm_fs_bin,
             ..launch.clone()
         };
         if launch.secure_boot {

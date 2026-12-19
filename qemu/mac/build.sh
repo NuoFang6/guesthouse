@@ -158,7 +158,7 @@ if [ "$kosm_bus" = enabled ]; then
             || { echo "build.sh: expected $kosm_bus_lib after cargo build" >&2; exit 1; }
     fi
     kosm_bus_cflags=" -I$kosm_bus_host_inc -I$kosm_bus_proto_inc"
-    kosm_bus_ldflags=" $kosm_bus_lib"
+    kosm_bus_ldflags=" $kosm_bus_lib -Wl,-framework,CoreServices -Wl,-framework,CoreFoundation -Wl,-framework,AudioToolbox -Wl,-framework,CoreAudio"
 fi
 
 # --- Configure ---------------------------------------------------------------------------------

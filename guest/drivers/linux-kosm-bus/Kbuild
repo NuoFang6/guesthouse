@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
 
-obj-m := kosm_bus.o kosm_input.o kosm_stream.o
+obj-m := kosm_bus.o kosm_input.o kosm_stream.o kosm_fs.o kosm_net.o kosm_audio.o
 
 kosm_bus-y := kosm_bus_core.o
 

@@ -406,3 +406,129 @@ fn kosm_bus_profil_b_attaches_multifunction_slot_10_and_omits_conflicting_device
     let win_bus = qemu_args(&Launch { kind: WINDOWS.into(), kosm_bus: true, ..launch() });
     assert_eq!(win_plain, win_bus);
 }
+
+#[test]
+fn kosm_bus_services_override_defaults_to_input_stream_and_parses_wave2_services() {
+    assert_eq!(
+        kosm_bus_services_with_override(None),
+        KosmBusServices { input: true, stream: true, fs: false, net: false, audio: false }
+    );
+    assert_eq!(
+        kosm_bus_services_with_override(Some("")),
+        KosmBusServices { input: true, stream: true, fs: false, net: false, audio: false }
+    );
+    assert_eq!(
+        kosm_bus_services_with_override(Some("input+stream+fs+net+audio")),
+        KosmBusServices { input: true, stream: true, fs: true, net: true, audio: true }
+    );
+    assert_eq!(
+        kosm_bus_services_with_override(Some("fs:net|audio")),
+        KosmBusServices { input: false, stream: false, fs: true, net: true, audio: true }
+    );
+    assert_eq!(
+        kosm_bus_services_with_override(Some("unknown")),
+        KosmBusServices { input: true, stream: true, fs: false, net: false, audio: false }
+    );
+}
+
+#[test]
+fn kosm_bus_all_wave2_services_replace_fs_net_and_audio_devices() {
+    use crate::network::{NetworkMode, NetworkSettings, PortForward, Protocol};
+
+    let all_services = kosm_bus_services_with_override(Some("input+stream+fs+net+audio"));
+    let linux_all = Launch {
+        kind: LINUX.into(),
+        sound: true,
+        sound_on: true,
+        kosm_bus: true,
+        kosm_bus_services: all_services,
+        kosm_fs_bin: Some("/helpers/guesthouse-fsd".into()),
+        run_dir: "/s/Run/vm,1".into(),
+        shared_folder: Some(SharedFolder {
+            path: PathBuf::from("/Users/alex/Work,Share"),
+            read_only: false,
+            quarantine: true,
+            way: ShareWay::VirtioFs { project_files: true, cache_ms: 1000, iothread: true },
+        }),
+        network: NetworkSettings {
+            mode: NetworkMode::Nat,
+            mac: Some("52:54:00:ab:cd:ef".into()),
+            forwards: vec![
+                PortForward { protocol: Protocol::Tcp, host: 2251, guest: 22 },
+                PortForward { protocol: Protocol::Udp, host: 5353, guest: 5353 },
+            ],
+            bridge_interface: None,
+        },
+        ..launch()
+    };
+    let args = qemu_args(&linux_all);
+
+    // Legacy devices replaced by Kosm-Bus Wave 2 services MUST be omitted, and `-nic none`
+    // suppresses QEMU's implicit default virtio-net-pci when Kosm-Bus owns NAT networking.
+    assert!(!args.iter().any(|a| a.contains("guesthouse-fs-pci") || a.contains("fs-io")));
+    assert!(!args.iter().any(|a| a == "-netdev" || a.contains("virtio-net-pci")));
+    assert!(args.windows(2).any(|w| w == ["-nic", "none"]));
+    assert!(!args.iter().any(|a| a == "-audiodev" || a.contains("ich9-intel-hda") || a.contains("hda-output")));
+    assert!(!args.iter().any(|a| a.contains("virtio-serial-pci") || a.contains("virtserialport")));
+
+    // Share fw_cfg tag is still emitted for guest mount discovery.
+    assert!(args.contains(&format!("name={SHARE_FILE},string={VIRTIOFS_TAG}-rw")));
+
+    let bus_dev = args.iter().find(|a| a.starts_with("kosm-bus-pci,")).expect("kosm-bus-pci");
+    assert_eq!(
+        bus_dev,
+        concat!(
+            "kosm-bus-pci,id=kosm-bus,addr=0x10.1,run-dir=/s/Run/vm,,1,",
+            "services=input+stream+fs+net+audio,",
+            "fs-path=/Users/alex/Work,,Share,",
+            "fs-bin=/helpers/guesthouse-fsd,",
+            "fs-tag=guesthouse-fs,fs-writable=on,fs-project=on,fs-noflush=off,fs-quarantine=on,fs-cache-ms=1000,",
+            "net-mac=52:54:00:ab:cd:ef,net-mtu=32768,net-queues=2,net-host-loopback=off,",
+            "net-hostfwd=tcp:2251:22+udp:5353:5353,",
+            "audio-rate=48000,audio-channels=2,audio-volume=204,audio-muted=off"
+        )
+    );
+
+    // Bridged networking keeps vmnet-bridged + virtio-net-pci and omits `net` from kosm-bus-pci.
+    let bridged = Launch {
+        network: NetworkSettings {
+            mode: NetworkMode::Bridged,
+            mac: Some("52:54:00:11:22:33".into()),
+            forwards: vec![],
+            bridge_interface: Some("en0".into()),
+        },
+        shared_folder: None,
+        sound: false,
+        ..linux_all.clone()
+    };
+    let b_args = qemu_args(&bridged);
+    assert!(b_args.contains(&"vmnet-bridged,id=net,ifname=en0".to_string()));
+    assert!(b_args.iter().any(|a| a.starts_with("virtio-net-pci,")));
+    assert!(b_args.iter().any(|a| a == "ich9-intel-hda"));
+    let b_bus = b_args.iter().find(|a| a.starts_with("kosm-bus-pci,")).unwrap();
+    assert_eq!(
+        b_bus,
+        "kosm-bus-pci,id=kosm-bus,addr=0x10.1,run-dir=/s/Run/vm,,1,services=input+stream"
+    );
+
+    // WebDav socket share emits net-guestfwd when Kosm-Bus net is active.
+    let with_guestfwd = Launch {
+        shared_folder: Some(SharedFolder {
+            path: PathBuf::from("/Users/alex/Shared"),
+            read_only: false,
+            quarantine: false,
+            way: ShareWay::WebDav {
+                program: "/helpers/guesthouse-share".into(),
+                key: "secretkey123".into(),
+                socket: true,
+                folders: vec![],
+            },
+        }),
+        sound: false,
+        ..linux_all
+    };
+    let gf_args = qemu_args(&with_guestfwd);
+    let gf_bus = gf_args.iter().find(|a| a.starts_with("kosm-bus-pci,")).unwrap();
+    assert!(gf_bus.contains("services=input+stream+net,"), "{gf_bus}");
+    assert!(gf_bus.contains("net-guestfwd=10.0.2.4:80:/s/Run/vm,,1/share.sock"), "{gf_bus}");
+}

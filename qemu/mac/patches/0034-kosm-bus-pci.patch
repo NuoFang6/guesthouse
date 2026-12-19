@@ -6,7 +6,7 @@ Subject: hw/misc: add kosm-bus-pci paravirtual PCIe hub device
 Add the thin PCIe device shell `kosm-bus-pci` (Profil B, PCI 1af4:10f2,
 class 0x0880, subsystem 5258:4b42) that delegates MMIO register access,
 doorbell kicks, shared-memory slice allocation, and host worker lifecycle
-to `libkosm_bus_host.a`.
+for Input, FS, Stream, Net, and Audio services to `libkosm_bus_host.a`.
 
 BAR 0 (512 KiB, 64-bit non-prefetchable) exposes page 0 registers via
 `kosm_bus_host_mmio_read/write`, pages 1..16 per-service doorbells via
@@ -21,13 +21,16 @@ with `RAM_SHARED`. A `vm_change_state` handler at priority 1 (strictly after
 HVF's priority 0 handler) forwards pause/resume transitions to
 `kosm_bus_host_vm_state_change`.
 
+When Audio is enabled, runtime QOM properties `volume` (uint8) and `muted`
+(bool) expose `kosm_bus_host_audio_mixer()` over QMP.
+
 Compiled on macOS when `kosm_bus_host.h` and `kosm_bus_proto.h` are present
 on the include path and `CONFIG_KOSM_BUS_PCI` is enabled.
 ---
  hw/misc/Kconfig        |   5 +
- hw/misc/kosm-bus-pci.c | 421 +++++++++++++++++++++++++++++++++++++++++
- hw/misc/meson.build    |   4 +
- 3 files changed, 430 insertions(+)
+ hw/misc/kosm-bus-pci.c | 909 +++++++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build    |   7 +
+ 3 files changed, 921 insertions(+)
  create mode 100644 hw/misc/kosm-bus-pci.c
 
 diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
@@ -48,7 +51,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/hw/misc/kosm-bus-pci.c
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,909 @@
 +/*
 + * Kosm-Bus paravirtual PCIe hub (Profil B, PCI 1af4:10f2).
 + *
@@ -56,13 +59,16 @@ index 0000000..1111111
 + * shared-memory slice management, and host worker lifecycle to
 + * libkosm_bus_host.a (mac/kosm-bus-host).
 + *
-+ *   -device kosm-bus-pci,addr=6.1,run-dir=/path/to/run[,services=input+stream]
++ *   -device kosm-bus-pci,addr=0x10.1,run-dir=/path/to/run[,services=input+stream]
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
 +
 +#include "qemu/osdep.h"
++#include <arpa/inet.h>
 +#include "qapi/error.h"
++#include "qapi/qapi-builtin-type-infos.h"
++#include "qapi/visitor.h"
 +#include "qemu/atomic.h"
 +#include "qemu/error-report.h"
 +#include "qemu/host-utils.h"
@@ -81,15 +87,41 @@ index 0000000..1111111
 +OBJECT_DECLARE_SIMPLE_TYPE(KosmBusPciState, KOSM_BUS_PCI)
 +
 +#define KOSM_BUS_PCI_DEFAULT_SERVICES "input+stream"
++#define KOSM_BUS_PCI_DEFAULT_FS_TAG   "guesthouse-fs"
 +#define KOSM_BUS_PCI_MAX_SLICES       KOSM_BUS_MAX_SERVICES
 +#define KOSM_BUS_PCI_DOORBELL_SIZE    (KOSM_BUS_DOORBELL_END - KOSM_BUS_DOORBELL_BASE)
 +
 +struct KosmBusPciState {
 +    PCIDevice parent_obj;
 +
-+    /* Properties */
++    /* Core properties */
 +    char *run_dir;
 +    char *services;
++
++    /* FS properties */
++    char *fs_path;
++    char *fs_bin;
++    char *fs_tag;
++    uint32_t fs_cache_ms;
++    bool fs_writable;
++    bool fs_project;
++    bool fs_noflush;
++    bool fs_quarantine;
++
++    /* Net properties */
++    char *net_mac;
++    uint32_t net_mtu;
++    uint16_t net_queues;
++    bool net_host_loopback;
++    char *net_hostfwd;
++    char *net_guestfwd;
++
++    /* Audio properties */
++    uint32_t audio_rate;
++    uint16_t audio_channels;
++    uint8_t audio_volume;
++    bool audio_muted;
++    bool audio_capture;
 +
 +    /* Host engine (libkosm_bus_host.a) */
 +    KosmBusHost *host;
@@ -169,6 +201,68 @@ index 0000000..1111111
 +    if (s->host) {
 +        kosm_bus_host_vm_state_change(s->host, running);
 +    }
++}
++
++static void kosm_bus_pci_get_volume(Object *obj, Visitor *v, const char *name,
++                                    void *opaque, Error **errp)
++{
++    KosmBusPciState *s = KOSM_BUS_PCI(obj);
++    uint8_t level = 0;
++
++    (void)opaque;
++    if (!s->host ||
++        !kosm_bus_host_audio_mixer(s->host, false, 0, false, &level, NULL)) {
++        error_setg(errp, "kosm-bus-pci: audio service is not enabled");
++        return;
++    }
++    visit_type_uint8(v, name, &level, errp);
++}
++
++static void kosm_bus_pci_set_volume(Object *obj, Visitor *v, const char *name,
++                                    void *opaque, Error **errp)
++{
++    KosmBusPciState *s = KOSM_BUS_PCI(obj);
++    uint8_t level = 0;
++    bool cur_muted = false;
++
++    (void)opaque;
++    if (!visit_type_uint8(v, name, &level, errp)) {
++        return;
++    }
++    if (!s->host ||
++        !kosm_bus_host_audio_mixer(s->host, false, 0, false, NULL,
++                                   &cur_muted)) {
++        error_setg(errp, "kosm-bus-pci: audio service is not enabled");
++        return;
++    }
++    kosm_bus_host_audio_mixer(s->host, true, level, cur_muted, NULL, NULL);
++}
++
++static bool kosm_bus_pci_get_muted(Object *obj, Error **errp)
++{
++    KosmBusPciState *s = KOSM_BUS_PCI(obj);
++    bool muted = false;
++
++    if (!s->host ||
++        !kosm_bus_host_audio_mixer(s->host, false, 0, false, NULL, &muted)) {
++        error_setg(errp, "kosm-bus-pci: audio service is not enabled");
++        return false;
++    }
++    return muted;
++}
++
++static void kosm_bus_pci_set_muted(Object *obj, bool value, Error **errp)
++{
++    KosmBusPciState *s = KOSM_BUS_PCI(obj);
++    uint8_t cur_level = 0;
++
++    if (!s->host ||
++        !kosm_bus_host_audio_mixer(s->host, false, 0, false, &cur_level,
++                                   NULL)) {
++        error_setg(errp, "kosm-bus-pci: audio service is not enabled");
++        return;
++    }
++    kosm_bus_host_audio_mixer(s->host, true, cur_level, value, NULL, NULL);
 +}
 +
 +static uint64_t kosm_bus_regs_read(void *opaque, hwaddr offset, unsigned size)
@@ -294,11 +388,231 @@ index 0000000..1111111
 +    return true;
 +}
 +
++static int kosm_bus_hex_val(char c)
++{
++    if (c >= '0' && c <= '9') {
++        return c - '0';
++    }
++    if (c >= 'a' && c <= 'f') {
++        return 10 + (c - 'a');
++    }
++    if (c >= 'A' && c <= 'F') {
++        return 10 + (c - 'A');
++    }
++    return -1;
++}
++
++static bool kosm_bus_parse_mac(const char *str, uint8_t mac[6], Error **errp)
++{
++    const char *p = str;
++
++    for (int i = 0; i < 6; i++) {
++        int hi = kosm_bus_hex_val(p[0]);
++        int lo = p[0] ? kosm_bus_hex_val(p[1]) : -1;
++
++        if (hi < 0 || lo < 0) {
++            error_setg(errp, "kosm-bus-pci: invalid net-mac '%s'", str);
++            return false;
++        }
++        mac[i] = (uint8_t)((hi << 4) | lo);
++        p += 2;
++        if (i < 5) {
++            if (*p != ':' && *p != '-') {
++                error_setg(errp, "kosm-bus-pci: invalid net-mac '%s'", str);
++                return false;
++            }
++            p++;
++        }
++    }
++    if (*p != '\0') {
++        error_setg(errp, "kosm-bus-pci: invalid net-mac '%s'", str);
++        return false;
++    }
++    return true;
++}
++
++static bool kosm_bus_parse_port(const char *s, size_t len, uint16_t min_val,
++                                uint16_t *out)
++{
++    uint32_t val = 0;
++
++    if (len == 0 || len > 5) {
++        return false;
++    }
++    for (size_t i = 0; i < len; i++) {
++        if (s[i] < '0' || s[i] > '9') {
++            return false;
++        }
++        val = val * 10u + (uint32_t)(s[i] - '0');
++        if (val > 65535u) {
++            return false;
++        }
++    }
++    if (val < min_val) {
++        return false;
++    }
++    *out = (uint16_t)val;
++    return true;
++}
++
++/* Parses '+'-separated hostfwd rules: "tcp:2251:22+udp:5353:5353". */
++static bool kosm_bus_parse_hostfwds(const char *spec, GArray *out, Error **errp)
++{
++    const char *p = spec;
++
++    while (*p) {
++        const char *start;
++        const char *end;
++        const char *c1;
++        const char *c2;
++        size_t proto_len;
++        KosmBusNetHostFwd rule = { 0 };
++
++        while (*p == '+' || *p == ';' || *p == '|' || *p == ' ' || *p == '\t') {
++            p++;
++        }
++        if (!*p) {
++            break;
++        }
++        start = p;
++        while (*p && *p != '+' && *p != ';' && *p != '|') {
++            p++;
++        }
++        end = p;
++
++        c1 = memchr(start, ':', (size_t)(end - start));
++        if (!c1) {
++            error_setg(errp, "kosm-bus-pci: invalid net-hostfwd rule '%.*s' "
++                       "(expected tcp|udp:host_port:guest_port)",
++                       (int)(end - start), start);
++            return false;
++        }
++        c2 = memchr(c1 + 1, ':', (size_t)(end - (c1 + 1)));
++        if (!c2) {
++            error_setg(errp, "kosm-bus-pci: invalid net-hostfwd rule '%.*s' "
++                       "(expected tcp|udp:host_port:guest_port)",
++                       (int)(end - start), start);
++            return false;
++        }
++
++        proto_len = (size_t)(c1 - start);
++        if (proto_len == 3 && memcmp(start, "tcp", 3) == 0) {
++            rule.udp = false;
++        } else if (proto_len == 3 && memcmp(start, "udp", 3) == 0) {
++            rule.udp = true;
++        } else {
++            error_setg(errp, "kosm-bus-pci: unknown net-hostfwd proto '%.*s' "
++                       "(expected tcp or udp)", (int)proto_len, start);
++            return false;
++        }
++
++        if (!kosm_bus_parse_port(c1 + 1, (size_t)(c2 - (c1 + 1)), 0,
++                                 &rule.host_port) ||
++            !kosm_bus_parse_port(c2 + 1, (size_t)(end - (c2 + 1)), 1,
++                                 &rule.guest_port)) {
++            error_setg(errp, "kosm-bus-pci: invalid ports in net-hostfwd '%.*s'",
++                       (int)(end - start), start);
++            return false;
++        }
++
++        g_array_append_val(out, rule);
++    }
++    return true;
++}
++
++/* Parses '+'-separated guestfwd rules: "10.0.2.4:80:/path/to/share.sock". */
++static bool kosm_bus_parse_guestfwds(const char *spec, GArray *out,
++                                     GPtrArray *owned_paths, Error **errp)
++{
++    const char *p = spec;
++
++    while (*p) {
++        const char *start;
++        const char *end;
++        const char *c1;
++        const char *c2;
++        size_t ip_len;
++        size_t path_len;
++        char ip_buf[16];
++        struct in_addr in_addr;
++        char *path_copy;
++        KosmBusNetGuestFwd rule = { 0 };
++
++        while (*p == '+' || *p == ';' || *p == '|') {
++            p++;
++        }
++        if (!*p) {
++            break;
++        }
++        start = p;
++        while (*p && *p != '+' && *p != ';' && *p != '|') {
++            p++;
++        }
++        end = p;
++
++        c1 = memchr(start, ':', (size_t)(end - start));
++        if (!c1) {
++            error_setg(errp, "kosm-bus-pci: invalid net-guestfwd rule '%.*s' "
++                       "(expected ipv4:port:/path/to.sock)",
++                       (int)(end - start), start);
++            return false;
++        }
++        c2 = memchr(c1 + 1, ':', (size_t)(end - (c1 + 1)));
++        if (!c2) {
++            error_setg(errp, "kosm-bus-pci: invalid net-guestfwd rule '%.*s' "
++                       "(expected ipv4:port:/path/to.sock)",
++                       (int)(end - start), start);
++            return false;
++        }
++
++        ip_len = (size_t)(c1 - start);
++        if (ip_len == 0 || ip_len >= sizeof(ip_buf)) {
++            error_setg(errp, "kosm-bus-pci: invalid IPv4 in net-guestfwd '%.*s'",
++                       (int)(end - start), start);
++            return false;
++        }
++        memcpy(ip_buf, start, ip_len);
++        ip_buf[ip_len] = '\0';
++        if (inet_pton(AF_INET, ip_buf, &in_addr) != 1) {
++            error_setg(errp, "kosm-bus-pci: invalid IPv4 '%s' in net-guestfwd",
++                       ip_buf);
++            return false;
++        }
++
++        if (!kosm_bus_parse_port(c1 + 1, (size_t)(c2 - (c1 + 1)), 1,
++                                 &rule.guest_port)) {
++            error_setg(errp, "kosm-bus-pci: invalid port in net-guestfwd '%.*s'",
++                       (int)(end - start), start);
++            return false;
++        }
++
++        path_len = (size_t)(end - (c2 + 1));
++        if (path_len == 0) {
++            error_setg(errp, "kosm-bus-pci: empty unix path in net-guestfwd '%.*s'",
++                       (int)(end - start), start);
++            return false;
++        }
++
++        path_copy = g_strndup(c2 + 1, path_len);
++        g_ptr_array_add(owned_paths, path_copy);
++        rule.guest_ipv4 = ntohl(in_addr.s_addr);
++        rule.unix_path = path_copy;
++        g_array_append_val(out, rule);
++    }
++    return true;
++}
++
 +static void kosm_bus_pci_realize(PCIDevice *dev, Error **errp)
 +{
 +    KosmBusPciState *s = KOSM_BUS_PCI(dev);
 +    KosmBusHostConfig cfg = { 0 };
++    KosmBusFsConfig fs_cfg = { 0 };
++    KosmBusNetConfig net_cfg = { 0 };
++    KosmBusAudioConfig audio_cfg = { 0 };
 +    KosmBusSliceInfo slices[KOSM_BUS_PCI_MAX_SLICES];
++    GArray *host_fwds = NULL;
++    GArray *guest_fwds = NULL;
++    GPtrArray *guest_fwd_paths = NULL;
 +    char err_buf[256];
 +    uint32_t service_mask = 0;
 +    size_t n_slices;
@@ -312,6 +626,64 @@ index 0000000..1111111
 +        return;
 +    }
 +
++    if (service_mask & KOSM_BUS_HOST_SVC_FS) {
++        if (!s->fs_path || !s->fs_path[0]) {
++            error_setg(errp, "kosm-bus-pci: 'fs-path' is required when service "
++                       "'fs' is enabled");
++            return;
++        }
++        fs_cfg.share_path = s->fs_path;
++        fs_cfg.fsd_bin = (s->fs_bin && s->fs_bin[0]) ? s->fs_bin : NULL;
++        fs_cfg.tag = (s->fs_tag && s->fs_tag[0]) ? s->fs_tag
++                                                 : KOSM_BUS_PCI_DEFAULT_FS_TAG;
++        fs_cfg.cache_ms = s->fs_cache_ms;
++        fs_cfg.writable = s->fs_writable;
++        fs_cfg.project = s->fs_project;
++        fs_cfg.noflush = s->fs_noflush;
++        fs_cfg.quarantine = s->fs_quarantine;
++        cfg.fs = &fs_cfg;
++    }
++
++    if (service_mask & KOSM_BUS_HOST_SVC_NET) {
++        if (s->net_mac && s->net_mac[0]) {
++            if (!kosm_bus_parse_mac(s->net_mac, net_cfg.mac, errp)) {
++                return;
++            }
++        }
++        net_cfg.num_queues = s->net_queues;
++        net_cfg.mtu = s->net_mtu;
++        net_cfg.host_loopback = s->net_host_loopback;
++
++        if (s->net_hostfwd && s->net_hostfwd[0]) {
++            host_fwds = g_array_new(FALSE, TRUE, sizeof(KosmBusNetHostFwd));
++            if (!kosm_bus_parse_hostfwds(s->net_hostfwd, host_fwds, errp)) {
++                goto err_parse;
++            }
++            net_cfg.host_fwds = (const KosmBusNetHostFwd *)host_fwds->data;
++            net_cfg.host_fwd_count = host_fwds->len;
++        }
++        if (s->net_guestfwd && s->net_guestfwd[0]) {
++            guest_fwds = g_array_new(FALSE, TRUE, sizeof(KosmBusNetGuestFwd));
++            guest_fwd_paths = g_ptr_array_new_with_free_func(g_free);
++            if (!kosm_bus_parse_guestfwds(s->net_guestfwd, guest_fwds,
++                                          guest_fwd_paths, errp)) {
++                goto err_parse;
++            }
++            net_cfg.guest_fwds = (const KosmBusNetGuestFwd *)guest_fwds->data;
++            net_cfg.guest_fwd_count = guest_fwds->len;
++        }
++        cfg.net = &net_cfg;
++    }
++
++    if (service_mask & KOSM_BUS_HOST_SVC_AUDIO) {
++        audio_cfg.sample_rate = s->audio_rate;
++        audio_cfg.channels = s->audio_channels;
++        audio_cfg.initial_volume = s->audio_volume;
++        audio_cfg.initial_muted = s->audio_muted;
++        audio_cfg.enable_capture = s->audio_capture;
++        cfg.audio = &audio_cfg;
++    }
++
 +    s->msix_pending = 0;
 +    s->msix_bh = qemu_bh_new(kosm_bus_pci_msix_bh, s);
 +
@@ -323,6 +695,20 @@ index 0000000..1111111
 +
 +    memset(err_buf, 0, sizeof(err_buf));
 +    s->host = kosm_bus_host_create(&cfg, err_buf, sizeof(err_buf));
++
++    if (host_fwds) {
++        g_array_free(host_fwds, TRUE);
++        host_fwds = NULL;
++    }
++    if (guest_fwds) {
++        g_array_free(guest_fwds, TRUE);
++        guest_fwds = NULL;
++    }
++    if (guest_fwd_paths) {
++        g_ptr_array_unref(guest_fwd_paths);
++        guest_fwd_paths = NULL;
++    }
++
 +    if (!s->host) {
 +        err_buf[sizeof(err_buf) - 1] = '\0';
 +        qemu_bh_delete(s->msix_bh);
@@ -419,6 +805,28 @@ index 0000000..1111111
 +    /* Priority 1 runs strictly after hvf_vm_state_change (priority 0). */
 +    s->vm_state = qemu_add_vm_change_state_handler_prio(
 +        kosm_bus_pci_vm_state_change, s, 1);
++
++    /* Expose runtime QOM mixer controls when Kosm-Audio is active. */
++    if (service_mask & KOSM_BUS_HOST_SVC_AUDIO) {
++        object_property_add(OBJECT(dev), "volume", "uint8", &uint8_type_info,
++                            kosm_bus_pci_get_volume, kosm_bus_pci_set_volume,
++                            NULL, NULL);
++        object_property_add_bool(OBJECT(dev), "muted",
++                                 kosm_bus_pci_get_muted,
++                                 kosm_bus_pci_set_muted);
++    }
++    return;
++
++err_parse:
++    if (host_fwds) {
++        g_array_free(host_fwds, TRUE);
++    }
++    if (guest_fwds) {
++        g_array_free(guest_fwds, TRUE);
++    }
++    if (guest_fwd_paths) {
++        g_ptr_array_unref(guest_fwd_paths);
++    }
 +    return;
 +
 +err_msix:
@@ -490,6 +898,31 @@ index 0000000..1111111
 +static const Property kosm_bus_pci_properties[] = {
 +    DEFINE_PROP_STRING("run-dir", KosmBusPciState, run_dir),
 +    DEFINE_PROP_STRING("services", KosmBusPciState, services),
++    DEFINE_PROP_STRING("fs-path", KosmBusPciState, fs_path),
++    DEFINE_PROP_STRING("fs-bin", KosmBusPciState, fs_bin),
++    DEFINE_PROP_STRING("fs-tag", KosmBusPciState, fs_tag),
++    DEFINE_PROP_UINT32("fs-cache-ms", KosmBusPciState, fs_cache_ms, 5000),
++    DEFINE_PROP_BOOL("fs-writable", KosmBusPciState, fs_writable, false),
++    DEFINE_PROP_BOOL("fs-project", KosmBusPciState, fs_project, false),
++    DEFINE_PROP_BOOL("fs-noflush", KosmBusPciState, fs_noflush, false),
++    DEFINE_PROP_BOOL("fs-quarantine", KosmBusPciState, fs_quarantine, false),
++    DEFINE_PROP_STRING("net-mac", KosmBusPciState, net_mac),
++    DEFINE_PROP_UINT32("net-mtu", KosmBusPciState, net_mtu,
++                       KOSM_NET_DEFAULT_MTU),
++    DEFINE_PROP_UINT16("net-queues", KosmBusPciState, net_queues,
++                       KOSM_NET_DEFAULT_QUEUES),
++    DEFINE_PROP_BOOL("net-host-loopback", KosmBusPciState, net_host_loopback,
++                     false),
++    DEFINE_PROP_STRING("net-hostfwd", KosmBusPciState, net_hostfwd),
++    DEFINE_PROP_STRING("net-guestfwd", KosmBusPciState, net_guestfwd),
++    DEFINE_PROP_UINT32("audio-rate", KosmBusPciState, audio_rate,
++                       KOSM_AUDIO_DEFAULT_RATE),
++    DEFINE_PROP_UINT16("audio-channels", KosmBusPciState, audio_channels,
++                       KOSM_AUDIO_DEFAULT_CHANNELS),
++    DEFINE_PROP_UINT8("audio-volume", KosmBusPciState, audio_volume,
++                      KOSM_AUDIO_DEFAULT_VOLUME),
++    DEFINE_PROP_BOOL("audio-muted", KosmBusPciState, audio_muted, false),
++    DEFINE_PROP_BOOL("audio-capture", KosmBusPciState, audio_capture, false),
 +};
 +
 +static void kosm_bus_pci_class_init(ObjectClass *klass, const void *data)
@@ -532,11 +965,14 @@ diff --git a/hw/misc/meson.build b/hw/misc/meson.build
 index 1111111..2222222 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
-@@ -182,3 +182,7 @@ system_ss.add(when: 'CONFIG_AXIADO_CLK', if_true: files('axiado_clk.c'))
+@@ -182,3 +182,10 @@ system_ss.add(when: 'CONFIG_AXIADO_CLK', if_true: files('axiado_clk.c'))
  
  # Qualcomm Hexagon DSP subsystems
  system_ss.add(when: 'CONFIG_QCOM_QDSP6SS_CLK', if_true: files('qcom-qdsp6ss-clk.c'))
 +
 +if host_os == 'darwin' and cc.has_header('kosm_bus_host.h') and cc.has_header('kosm_bus_proto.h')
-+  system_ss.add(when: 'CONFIG_KOSM_BUS_PCI', if_true: files('kosm-bus-pci.c'))
++  system_ss.add(when: 'CONFIG_KOSM_BUS_PCI', if_true: [
++    files('kosm-bus-pci.c'),
++    dependency('appleframeworks', modules: ['CoreServices', 'CoreFoundation', 'AudioToolbox', 'CoreAudio']),
++  ])
 +endif

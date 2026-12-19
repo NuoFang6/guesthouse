@@ -71,6 +71,35 @@ impl VmmControl for QemuControl {
     fn audio_mixer(&self, desired: Option<(u8, bool)>) -> Result<Output, String> {
         let mut qmp =
             control::Session::open(&self.socket).map_err(|_| "The VM sound output is unavailable.")?;
+        let kosm_prop = |name| json!({"path": "/machine/peripheral/kosm-bus", "property": name});
+        let kosm_get = |qmp: &mut control::Session, name| {
+            qmp.call("qom-get", Some(kosm_prop(name))).map_err(|e| e.to_string())
+        };
+        if let Ok(mut level) = kosm_get(&mut qmp, "volume")
+            && level.as_u64().and_then(|n| u8::try_from(n).ok()).is_some()
+            && let Ok(mut muted) = kosm_get(&mut qmp, "muted")
+            && muted.is_boolean()
+        {
+            if let Some((new_level, new_mute)) = desired {
+                for (name, old, new) in [
+                    ("volume", &mut level, Value::from(new_level)),
+                    ("muted", &mut muted, Value::from(new_mute)),
+                ] {
+                    if *old != new {
+                        let mut args = kosm_prop(name);
+                        args["value"] = new;
+                        qmp.call("qom-set", Some(args)).map_err(|e| e.to_string())?;
+                        *old = kosm_get(&mut qmp, name)?;
+                    }
+                }
+            }
+            let level = level
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or("The VM reported an invalid volume.")?;
+            let muted = muted.as_bool().ok_or("The VM reported an invalid mute state.")?;
+            return Ok(Output::Mixer { level, muted });
+        }
         let property = |name| json!({"path": "/audiodevs/sound", "property": name});
         let get = |qmp: &mut control::Session, name| {
             qmp.call("qom-get", Some(property(name))).map_err(|e| e.to_string())
@@ -245,6 +274,41 @@ mod tests {
 
         let ctrl = QemuControl::new(sock);
         assert_eq!(ctrl.audio_mixer(None).unwrap(), Output::LegacyCoreAudio);
+        ctrl.quit().unwrap();
+        let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn qemu_control_uses_kosm_bus_audio_mixer_when_present() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let sock = dir.path().join("qmp.sock");
+        let state = Arc::new(Mutex::new((204u8, false)));
+        let st = Arc::clone(&state);
+        let server = spawn_qmp_server(&sock, move |cmd, args| match cmd {
+            "qom-get" if args["path"] == "/machine/peripheral/kosm-bus" => {
+                let (vol, muted) = *st.lock().unwrap();
+                match args["property"].as_str() {
+                    Some("volume") => json!({"return": vol}),
+                    Some("muted") => json!({"return": muted}),
+                    _ => json!({"error": {"class": "GenericError", "desc": "unknown"}}),
+                }
+            }
+            "qom-set" if args["path"] == "/machine/peripheral/kosm-bus" => {
+                let mut g = st.lock().unwrap();
+                match args["property"].as_str() {
+                    Some("volume") => g.0 = args["value"].as_u64().unwrap() as u8,
+                    Some("muted") => g.1 = args["value"].as_bool().unwrap(),
+                    _ => {}
+                }
+                json!({"return": {}})
+            }
+            _ => json!({"error": {"class": "GenericError", "desc": "not found"}}),
+        });
+
+        let ctrl = QemuControl::new(sock);
+        assert_eq!(ctrl.audio_mixer(None).unwrap(), Output::Mixer { level: 204, muted: false });
+        assert_eq!(ctrl.audio_mixer(Some((128, true))).unwrap(), Output::Mixer { level: 128, muted: true });
         ctrl.quit().unwrap();
         let _ = server.join().unwrap();
     }

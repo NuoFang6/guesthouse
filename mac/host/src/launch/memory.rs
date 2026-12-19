@@ -256,3 +256,71 @@ pub(super) fn kosm_bus_with_override(kind: &str, available: bool, env_override: 
         Some("0" | "false" | "off" | "no")
     )
 }
+
+/// Environment variable selecting active Kosm-Bus services (default: `input+stream`).
+pub const KOSM_BUS_SERVICES_ENV: &str = "GUESTHOUSE_KOSM_BUS_SERVICES";
+/// Default Kosm-Bus Net/Audio parameters passed to `kosm-bus-pci`.
+pub const KOSM_BUS_DEFAULT_NET_MTU: u32 = 32_768;
+pub const KOSM_BUS_DEFAULT_NET_QUEUES: u16 = 2;
+pub const KOSM_BUS_DEFAULT_AUDIO_RATE: u32 = 48_000;
+pub const KOSM_BUS_DEFAULT_AUDIO_CHANNELS: u16 = 2;
+pub const KOSM_BUS_DEFAULT_AUDIO_VOLUME: u8 = 204;
+
+/// Active Kosm-Bus services for Profil B (`kosm-bus-pci`). Defaults to `input+stream` so
+/// existing Linux images without `kosm_{fs,net,audio}.ko` remain unaffected unless
+/// `GUESTHOUSE_KOSM_BUS_SERVICES` opts into additional services.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KosmBusServices {
+    pub input: bool,
+    pub stream: bool,
+    pub fs: bool,
+    pub net: bool,
+    pub audio: bool,
+}
+
+impl Default for KosmBusServices {
+    fn default() -> Self {
+        Self { input: true, stream: true, fs: false, net: false, audio: false }
+    }
+}
+
+/// Resolves the requested Kosm-Bus services from `GUESTHOUSE_KOSM_BUS_SERVICES`,
+/// defaulting to `input+stream`.
+pub fn kosm_bus_services() -> KosmBusServices {
+    kosm_bus_services_with_override(std::env::var(KOSM_BUS_SERVICES_ENV).ok().as_deref())
+}
+
+pub(crate) fn kosm_bus_services_with_override(env_override: Option<&str>) -> KosmBusServices {
+    let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) else {
+        return KosmBusServices::default();
+    };
+    let mut svc = KosmBusServices { input: false, stream: false, fs: false, net: false, audio: false };
+    let mut any = false;
+    for tok in raw.split(['+', ':', '|', ',', ' ', '	']) {
+        match tok.trim().to_ascii_lowercase().as_str() {
+            "" => {}
+            "input" => {
+                svc.input = true;
+                any = true;
+            }
+            "stream" => {
+                svc.stream = true;
+                any = true;
+            }
+            "fs" => {
+                svc.fs = true;
+                any = true;
+            }
+            "net" => {
+                svc.net = true;
+                any = true;
+            }
+            "audio" => {
+                svc.audio = true;
+                any = true;
+            }
+            _ => {}
+        }
+    }
+    if any { svc } else { KosmBusServices::default() }
+}

@@ -203,6 +203,15 @@ pub fn qemu_has_kosm_bus(program: &Path) -> bool {
     })
 }
 
+/// Whether QEMU's `kosm-bus-pci` advertises `property=` (such as `fs-path`, `net-mac`, `audio-rate`).
+pub fn qemu_has_kosm_bus_property(program: &Path, property: &str) -> bool {
+    cached(program, &format!("kosm-bus-pci {property}"), || {
+        say(program, &["-device", "kosm-bus-pci,help"]).is_some_and(|text| {
+            text.lines().any(|line| line.split_once('=').is_some_and(|(key, _)| key.trim() == property))
+        })
+    })
+}
+
 /// Whether QEMU can run a machine's processors in x86's memory ordering (`-accel hvf,tso=on`,
 /// qemu/mac/patches/0013-hvf-tso.patch). It is asked with a value the option does not take, so
 /// that it ends before it makes a machine either way: a QEMU with the option says what it
@@ -373,14 +382,19 @@ esac"#,
     fn a_qemu_is_asked_whether_it_supports_kosm_bus() {
         let with = script(
             "kosmbus",
-            r#"printf 'kosm-bus-pci options:\n  run-dir=<str>\n  services=<str>\n'"#,
+            r#"printf 'kosm-bus-pci options:\n  run-dir=<str>\n  services=<str>\n  fs-path=<str>\n  net-mac=<str>\n  audio-rate=<uint32>\n'"#,
         );
         let without = script(
             "nokosmbus",
             r#"echo "qemu-system-aarch64: 'kosm-bus-pci' is not a valid device model name" >&2; exit 1"#,
         );
         assert!(qemu_has_kosm_bus(&with));
+        assert!(qemu_has_kosm_bus_property(&with, "fs-path"));
+        assert!(qemu_has_kosm_bus_property(&with, "net-mac"));
+        assert!(qemu_has_kosm_bus_property(&with, "audio-rate"));
+        assert!(!qemu_has_kosm_bus_property(&with, "no-such-prop"));
         assert!(!qemu_has_kosm_bus(&without));
+        assert!(!qemu_has_kosm_bus_property(&without, "fs-path"));
         assert!(!qemu_has_kosm_bus(Path::new("/no/such/program")));
         let _ = (std::fs::remove_file(with), std::fs::remove_file(without));
     }

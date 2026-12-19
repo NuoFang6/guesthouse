@@ -510,10 +510,14 @@ int main(int argc, char **argv)
     }
 
     /* Map the bounded POSIX shm transfer slab and close its descriptor BEFORE
-     * entering the Seatbelt sandbox. The helper never maps guest RAM. */
+     * entering the Seatbelt sandbox. The helper never maps guest RAM.
+     * Under Kosm-Bus BAR 4 Kosm-FS, the backing POSIX SHM FD is 26 MiB with
+     * struct ghfs_shm at [0..sizeof(struct ghfs_shm)) and trailing control
+     * rings placed past 25 MiB; mapping only sizeof(struct ghfs_shm) ensures
+     * fsd never maps those control rings or any guest RAM. */
     if (shm_mode) {
         struct stat shm_st;
-        if (fstat(GHFS_SHM_FD, &shm_st) != 0 || shm_st.st_size != (off_t)sizeof(struct ghfs_shm)) {
+        if (fstat(GHFS_SHM_FD, &shm_st) != 0 || shm_st.st_size < (off_t)sizeof(struct ghfs_shm)) {
             return 1;
         }
         void *mapped = mmap(NULL, sizeof(struct ghfs_shm), PROT_READ | PROT_WRITE,

@@ -92,8 +92,10 @@ pub use memory::{
     HOST_MEMORY_RESERVE_MB, HOST_SWAP_MB_ENV, HOSTMEM_ENV, INPUT_RING_FILE, INPUT_SOCKET_FILE,
     INPUT_WAKE_FILE, KOSM_DYLIB, KOSM_INPUT_ENV, KOSM_ROM_FILE, MIN_AUTO_HOSTMEM_MB, MemoryBudget,
     VIRTIO_KEYBOARD, VIRTIO_MOUSE, VIRTIO_TABLET, budget_for_launch_with_override, host_swap_mb_override,
-    hostmem_mb_for, kosm_bus_for, kosm_cannot_start, kosm_input_for, resolve_memory_budget,
+    hostmem_mb_for, kosm_bus_for, kosm_bus_services, kosm_cannot_start, kosm_input_for,
+    resolve_memory_budget,
 };
+pub(crate) use memory::kosm_bus_services_with_override;
 #[cfg(test)]
 use memory::{hostmem_mb_with_override, kosm_bus_with_override, kosm_input_with_override};
 pub use validate::socket_problem;
@@ -242,6 +244,10 @@ pub struct Launch {
     /// Whether a Linux machine uses Kosm-Bus Profil B (`00:10.0` `pvg-fwd` multifunction +
     /// `00:10.1` `kosm-bus-pci`, replacing `virtio-input` and `virtio-serial`). Always `false` for non-Linux.
     pub kosm_bus: bool,
+    /// Which Kosm-Bus services are active on `kosm-bus-pci` when `kosm_bus` is true.
+    pub kosm_bus_services: KosmBusServices,
+    /// Optional sibling `guesthouse-fsd` binary path passed as `fs-bin=` when Kosm-Bus FS is active.
+    pub kosm_fs_bin: Option<PathBuf>,
     /// Kosmodrom's option ROM (`KOSM_ROM_FILE`), where there is one.
     pub kosm_rom: Option<PathBuf>,
     /// Size in MiB of Kosmodrom's BAR 2 shared hostmem aperture for Linux machines (`0` disables
@@ -344,40 +350,57 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     add(&["-pidfile", &path(&launch.run_dir.join(QEMU_PID_FILE))]);
     // Networking: user-mode NAT with host loopback disabled by default, vmnet bridged, or disabled.
     let linux = launch.kind == LINUX;
+    let kosm_bus = linux && launch.kosm_bus;
+    let kosm_svc = launch.kosm_bus_services;
+    let kosm_input_via_bus = kosm_bus && kosm_svc.input;
+    let kosm_stream_via_bus = kosm_bus && kosm_svc.stream;
+    let kosm_fs_active = kosm_bus
+        && kosm_svc.fs
+        && matches!(&launch.shared_folder, Some(SharedFolder { way: ShareWay::VirtioFs { .. }, .. }));
+    let kosm_net_active =
+        kosm_bus && kosm_svc.net && launch.network.mode == crate::network::NetworkMode::Nat;
+    let kosm_audio_active = kosm_bus && kosm_svc.audio && launch.sound;
+
     let mut nic_device = NETWORK_DEVICE.to_string();
     if let Some(mac) = launch.network.mac.as_deref().filter(|s| !s.is_empty()) {
         nic_device += &format!(",mac={}", qemu_value(mac));
     }
-    match launch.network.mode {
-        crate::network::NetworkMode::None => add(&["-nic", "none"]),
-        crate::network::NetworkMode::Nat => {
-            let mut net = NETWORK.to_string();
-            if linux && launch.large_mtu {
-                // Slirp terminates TCP on the Mac. Only the guest link uses this MTU.
-                const MTU: u16 = 32768;
-                net += &format!(",mtu={MTU}");
-                nic_device += &format!(",host_mtu={MTU}");
+    if kosm_net_active {
+        // Suppress QEMU's default NIC (which would otherwise instantiate a stray virtio-net-pci
+        // and look for efi-virtio.rom when no -netdev is passed).
+        add(&["-nic", "none"]);
+    } else {
+        match launch.network.mode {
+            crate::network::NetworkMode::None => add(&["-nic", "none"]),
+            crate::network::NetworkMode::Nat => {
+                let mut net = NETWORK.to_string();
+                if linux && launch.large_mtu {
+                    // Slirp terminates TCP on the Mac. Only the guest link uses this MTU.
+                    const MTU: u16 = 32768;
+                    net += &format!(",mtu={MTU}");
+                    nic_device += &format!(",host_mtu={MTU}");
+                }
+                for fwd in &launch.network.forwards {
+                    net += &format!(",hostfwd={}:127.0.0.1:{}-:{}", fwd.protocol.name(), fwd.host, fwd.guest);
+                }
+                if let Some(SharedFolder { way: ShareWay::WebDav { program, socket, .. }, .. }) =
+                    &launch.shared_folder
+                {
+                    let target = if *socket {
+                        format!("unix-connect:{WEBDAV_SOCKET}")
+                    } else {
+                        let quoted = guesthouse_basics::text::shell_quote(&program.to_string_lossy());
+                        format!("cmd:{}", qemu_value(&quoted))
+                    };
+                    net += &format!(",guestfwd=tcp:{}:80-{target}", guesthouse_share_core::SHARE_ADDRESS);
+                }
+                add(&["-netdev", &net, "-device", &nic_device]);
             }
-            for fwd in &launch.network.forwards {
-                net += &format!(",hostfwd={}:127.0.0.1:{}-:{}", fwd.protocol.name(), fwd.host, fwd.guest);
+            crate::network::NetworkMode::Bridged => {
+                let iface = launch.network.bridge_interface.as_deref().unwrap_or("");
+                let net = format!("vmnet-bridged,id=net,ifname={}", qemu_value(iface));
+                add(&["-netdev", &net, "-device", &nic_device]);
             }
-            if let Some(SharedFolder { way: ShareWay::WebDav { program, socket, .. }, .. }) =
-                &launch.shared_folder
-            {
-                let target = if *socket {
-                    format!("unix-connect:{WEBDAV_SOCKET}")
-                } else {
-                    let quoted = guesthouse_basics::text::shell_quote(&program.to_string_lossy());
-                    format!("cmd:{}", qemu_value(&quoted))
-                };
-                net += &format!(",guestfwd=tcp:{}:80-{target}", guesthouse_share_core::SHARE_ADDRESS);
-            }
-            add(&["-netdev", &net, "-device", &nic_device]);
-        }
-        crate::network::NetworkMode::Bridged => {
-            let iface = launch.network.bridge_interface.as_deref().unwrap_or("");
-            let net = format!("vmnet-bridged,id=net,ifname={}", qemu_value(iface));
-            add(&["-netdev", &net, "-device", &nic_device]);
         }
     }
     // Windows keeps the clock in local time, Linux in UTC.
@@ -401,27 +424,28 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         }) = &launch.shared_folder
         {
             let (mode, writable) = if *read_only { ("", "") } else { ("-rw", ",writable=on") };
-            let mark = if *quarantine && !*read_only { ",quarantine=on" } else { "" };
-            let project = if *project_files { ",project=on" } else { "" };
-            let cache = if *cache_ms == 0 { String::new() } else { format!(",cache-ms={cache_ms}") };
-            let thread = if *iothread {
-                add(&["-object", "iothread,id=fs-io,poll-max-ns=0"]);
-                ",iothread=fs-io"
-            } else {
-                ""
-            };
             add(&["-fw_cfg", &format!("name={SHARE_FILE},string={VIRTIOFS_TAG}{mode}")]);
-            add(&[
-                "-device",
-                &format!(
-                    "guesthouse-fs-pci,id=share,path={}{writable}{project}{mark}{cache}{thread}",
-                    value(path)
-                ),
-            ]);
+            if !kosm_fs_active {
+                let mark = if *quarantine && !*read_only { ",quarantine=on" } else { "" };
+                let project = if *project_files { ",project=on" } else { "" };
+                let cache = if *cache_ms == 0 { String::new() } else { format!(",cache-ms={cache_ms}") };
+                let thread = if *iothread {
+                    add(&["-object", "iothread,id=fs-io,poll-max-ns=0"]);
+                    ",iothread=fs-io"
+                } else {
+                    ""
+                };
+                add(&[
+                    "-device",
+                    &format!(
+                        "guesthouse-fs-pci,id=share,path={}{writable}{project}{mark}{cache}{thread}",
+                        value(path)
+                    ),
+                ]);
+            }
         }
     }
-    let kosm_bus = linux && launch.kosm_bus;
-    if linux && (kosm_bus || launch.kosm_input) {
+    if linux && (kosm_input_via_bus || launch.kosm_input) {
         // Keep usb-kbd on xhci for UEFI boot menu; Linux pointers run over Kosm-Bus or VirtIO-input.
         add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd"]);
     } else {
@@ -429,10 +453,12 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         add(&["-device", RELATIVE_MOUSE]);
     }
     // The card is there whether or not this QEMU can play, so a machine's devices do not
-    // change with the QEMU it is started by.
-    let (backend, id) = if launch.sound { (SOUND_BACKEND, "sound") } else { ("none", "silent") };
-    add(&["-audiodev", &format!("{backend},id={id}")]);
-    add(&["-device", SOUND_CARD, "-device", &format!("{SOUND_OUTPUT},audiodev={id}")]);
+    // change with the QEMU it is started by, unless Kosm-Bus audio replaces HDA.
+    if !kosm_audio_active {
+        let (backend, id) = if launch.sound { (SOUND_BACKEND, "sound") } else { ("none", "silent") };
+        add(&["-audiodev", &format!("{backend},id={id}")]);
+        add(&["-device", SOUND_CARD, "-device", &format!("{SOUND_OUTPUT},audiodev={id}")]);
+    }
     let flush = launch.disk_flush.drive_option();
     add(&["-drive", &format!("if=none,id=hd,format=raw,file={},discard=unmap{flush}", value(&launch.disk))]);
     if linux && launch.system_disk_virtio {
@@ -495,17 +521,84 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     add(&["-device", &forwarding_device(launch)]);
     if kosm_bus {
         let run_dir = value(&launch.run_dir);
-        add(&[
-            "-device",
-            &format!(
-                "kosm-bus-pci,id=kosm-bus,addr={KOSM_BUS_HUB_ADDR},run-dir={run_dir},services={KOSM_BUS_DEFAULT_SERVICES}"
-            ),
-        ]);
+        let mut active_services: Vec<&'static str> = Vec::with_capacity(5);
+        if kosm_input_via_bus {
+            active_services.push("input");
+        }
+        if kosm_stream_via_bus {
+            active_services.push("stream");
+        }
+        if kosm_fs_active {
+            active_services.push("fs");
+        }
+        if kosm_net_active {
+            active_services.push("net");
+        }
+        if kosm_audio_active {
+            active_services.push("audio");
+        }
+        let services_arg = active_services.join("+");
+        let mut dev = format!(
+            "kosm-bus-pci,id=kosm-bus,addr={KOSM_BUS_HUB_ADDR},run-dir={run_dir},services={services_arg}"
+        );
+        if kosm_fs_active
+            && let Some(SharedFolder {
+                way: ShareWay::VirtioFs { project_files, cache_ms, .. },
+                path,
+                read_only,
+                quarantine,
+            }) = &launch.shared_folder
+        {
+            let on_off = |b: bool| if b { "on" } else { "off" };
+            dev += &format!(",fs-path={}", value(path));
+            if let Some(fs_bin) = &launch.kosm_fs_bin {
+                dev += &format!(",fs-bin={}", value(fs_bin));
+            }
+            dev += &format!(
+                ",fs-tag={VIRTIOFS_TAG},fs-writable={},fs-project={},fs-noflush=off,fs-quarantine={},fs-cache-ms={cache_ms}",
+                on_off(!*read_only),
+                on_off(*project_files),
+                on_off(*quarantine && !*read_only),
+            );
+        }
+        if kosm_net_active {
+            let mac = launch
+                .network
+                .mac
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(crate::network::DEFAULT_MAC);
+            dev += &format!(
+                ",net-mac={},net-mtu={KOSM_BUS_DEFAULT_NET_MTU},net-queues={KOSM_BUS_DEFAULT_NET_QUEUES},net-host-loopback=off",
+                qemu_value(mac)
+            );
+            if !launch.network.forwards.is_empty() {
+                let fwds: Vec<String> = launch
+                    .network
+                    .forwards
+                    .iter()
+                    .map(|fwd| format!("{}:{}:{}", fwd.protocol.name(), fwd.host, fwd.guest))
+                    .collect();
+                dev += &format!(",net-hostfwd={}", fwds.join("+"));
+            }
+            if let Some(SharedFolder { way: ShareWay::WebDav { socket: true, .. }, .. }) =
+                &launch.shared_folder
+            {
+                let sock = value(&launch.run_dir.join(WEBDAV_SOCKET));
+                dev += &format!(",net-guestfwd={}:80:{sock}", guesthouse_share_core::SHARE_ADDRESS);
+            }
+        }
+        if kosm_audio_active {
+            dev += &format!(
+                ",audio-rate={KOSM_BUS_DEFAULT_AUDIO_RATE},audio-channels={KOSM_BUS_DEFAULT_AUDIO_CHANNELS},audio-volume={KOSM_BUS_DEFAULT_AUDIO_VOLUME},audio-muted=off"
+            );
+        }
+        add(&["-device", &dev]);
     }
     // Last, so that every device a machine had before this keeps its place on the bus: Windows
     // ties a device's drivers and settings to the slot it found it in.
     // Under Kosm-Bus Profil B, `kosm-bus-pci` owns `agent.sock`, `clip.sock`, and `vdec.sock`.
-    if has_clipboard_port(&launch.kind) && !kosm_bus {
+    if has_clipboard_port(&launch.kind) && !kosm_stream_via_bus {
         add(&["-device", PORTS_DEVICE]);
         let socket = value(&launch.clipboard_socket);
         add(&["-chardev", &format!("socket,id=clipboard,path={socket},server=on,wait=off")]);
@@ -615,8 +708,8 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         ]);
     }
     // Kosm-Input for Linux: appended at the very end so no existing PCI slot shifts.
-    // Omitted when Kosm-Bus Profil B is active (kosm-bus-pci owns direct BAR 4 input).
-    if linux && launch.kosm_input && !kosm_bus {
+    // Omitted when Kosm-Bus Profil B owns direct BAR 4 input.
+    if linux && launch.kosm_input && !kosm_input_via_bus {
         let ring = value(&launch.run_dir.join(INPUT_RING_FILE));
         add(&[
             "-device",
