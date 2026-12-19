@@ -450,12 +450,17 @@ start does, and with `posix_fallocate` on a kernel before 5.14. It links `/run/g
 root-owned `/proc/<pid>/fd/<n>` entries, and starts `guesthouse-daemon` after dropping privileges to
 the configured Guesthouse user with the sealed memfds handed over on descriptors 12 and 13.
 
-On the Radeon 780M test host (GravityMark 1.89, Direct3D 12, 1920x1080, Guesthouse 0.17.0, using the
-earlier wrapper `guesthouse-pve-memfd.py` is based on), sealed memfds eliminated the startup
-`/dev/udmabuf` refusals, reduced daemon CPU time by about 10% (68.4 to 61.3 CPU-s), and raised the
-score by about 2% (6091 to 6215). Single allocations above `udmabuf.size_limit_mb` (64 MiB by
-default) still fall back unless that kernel parameter is raised. Do not restart the daemon while
-QEMU is running: QEMU continues holding the old memfds.
+Single allocations above `udmabuf.size_limit_mb` (64 MiB by default) still fall back unless that
+kernel parameter is raised. Do not restart the daemon while QEMU is running: QEMU continues holding
+the old memfds.
+
+What ran, on 19 December, from a build of `guesthouse-pve` 0.22.0-1: the Radeon 780M host on Proxmox
+VE 9, kernel 7.0.14-34-pve, with `guesthouse` 0.22.0-1 and a Windows 11 VM. `setup-vm.sh --memfd`
+wrote `memory_mode=memfd` and the VM's `/run/guesthouse-pve` paths, and `check` said the VM was ok.
+At `qm start` the holder ran as root, with its links in a folder of root's at mode `0700`, and the
+daemon ran as the user. `daemon.out` had no `/dev/udmabuf` refusals, and Windows had the Radeon 780M
+with Direct3D 12. `qm shutdown` stopped the daemon and the holder and removed the VM's folder. That
+build claimed the RAM with `posix_fallocate`. The claim on huge pages came after it.
 
 ## The VM's config
 
@@ -550,5 +555,5 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 - A remote desktop session on 0.7.5's daemon with the video switches. Its codec probe ran, a session hasn't yet.
 - The guard refusing a `pve-qemu-kvm` on a live host. On the nested host above it refused Proxmox's over Proxmox's own, which it lets through now.
 - `guesthouse-pve vm refresh --all` on a live host, and what `vm refresh` and `vm cleanup` gained after the runs in [refreshing and cleaning up VMs](#refreshing-and-cleaning-up-vms): leaving a reused VM ID alone, refusing an empty `/etc/pve/qemu-server`, and moving words from `daemon_env=` to `extra_daemon_env=`.
-- `guesthouse-pve-memfd.py` wired through `setup-vm.sh --memfd` and `hookscript.sh` on a live Proxmox host, as well as `vzdump` backups or daemon restarts with sealed memfds. The sealed-memfd handover and GravityMark run were measured on the Radeon 780M host with the earlier site wrapper; the packaged helper has run in offline and Debian 13 container tests.
+- Sealed memfds with a `vzdump` backup or a restart of the daemon, and their RAM claimed on huge pages on a Proxmox host.
 - More than a few days' running.
