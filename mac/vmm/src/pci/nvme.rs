@@ -60,7 +60,10 @@ const PCI_PM_CTRL_NO_SOFT_RESET: u16 = 1 << 3;
 const PCI_PM_CTRL_STATE_MASK: u16 = 0x0003;
 
 // PCIe v2 Endpoint capability constants.
-const PCI_EXP_FLAGS_V2_ENDPOINT: u16 = 0x0002;
+// Root Complex Integrated Endpoint (type 0x9) on bus 0, PCIe cap v2 (`0x0092`):
+// Windows `pci.sys` rejects a regular PCIe Endpoint (type 0x0) directly on the
+// Root Complex with Code 10 before starting `stornvme.sys` (matching QEMU `pcie.c`).
+const PCI_EXP_FLAGS_V2_RC_END: u16 = (0x9 << 4) | 0x2;
 const PCI_EXP_DEVCAP_MPS_256: u32 = 0x0001;
 const PCI_EXP_DEVCAP_RBER: u32 = 1 << 15;
 const PCI_EXP_DEVCAP_FLR: u32 = 1 << 28;
@@ -1131,7 +1134,7 @@ impl NvmePci {
         let pe = CAP_PCIE_OFF as usize;
         cfg[pe] = PCI_CAP_ID_EXP;
         cfg[pe + 1] = CAP_MSIX_OFF as u8;
-        cfg[pe + 2..pe + 4].copy_from_slice(&PCI_EXP_FLAGS_V2_ENDPOINT.to_le_bytes());
+        cfg[pe + 2..pe + 4].copy_from_slice(&PCI_EXP_FLAGS_V2_RC_END.to_le_bytes());
         let devcap = PCI_EXP_DEVCAP_MPS_256 | PCI_EXP_DEVCAP_RBER | PCI_EXP_DEVCAP_FLR;
         cfg[pe + 4..pe + 8].copy_from_slice(&devcap.to_le_bytes());
         cfg[pe + 8..pe + 10].copy_from_slice(&p.pcie_devctl.to_le_bytes());
@@ -2701,6 +2704,8 @@ mod tests {
         assert_eq!(ecam.read(PciEcamDevice::encode_offset(h.bdf, 0x34), 1), 0x40);
         assert_eq!(ecam.read(PciEcamDevice::encode_offset(h.bdf, 0x40), 2), 0x5001);
         assert_eq!(ecam.read(PciEcamDevice::encode_offset(h.bdf, 0x50), 2), 0x9010);
+        // Root Complex Integrated Endpoint (type 0x9, cap v2) on bus 0 (required by Windows pci.sys).
+        assert_eq!(ecam.read(PciEcamDevice::encode_offset(h.bdf, 0x52), 2), u64::from(PCI_EXP_FLAGS_V2_RC_END));
         assert_eq!(ecam.read(PciEcamDevice::encode_offset(h.bdf, 0x90), 2), 0x0011);
         // MSI-X table size = 15 (16 vectors), BAR 2 offset 0, PBA BAR 2 offset 0x2000.
         assert_eq!(ecam.read(PciEcamDevice::encode_offset(h.bdf, 0x92), 2), 15);

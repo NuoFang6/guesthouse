@@ -395,6 +395,7 @@ pub struct PvgFwdPci {
     regs: Mutex<PvgFwdRegs>,
     shared: Arc<PvgFwdShared>,
     reader: Mutex<Option<JoinHandle<()>>>,
+    defer_socket_close: AtomicBool,
 }
 
 impl PvgFwdPci {
@@ -686,6 +687,7 @@ impl PvgFwdPci {
             }),
             shared,
             reader: Mutex::new(Some(reader)),
+            defer_socket_close: AtomicBool::new(false),
         })
     }
 
@@ -981,6 +983,19 @@ impl PvgFwdPci {
             let _ = self.stage2.unmap(old_ipa, hm.size());
         }
     }
+
+    /// Unmap BAR 2 hostmem while the HVF VM is still live and return a cloned handle to
+    /// `host.sock` so `guesthouse-vmm` can keep the socket open until process exit (matching
+    /// QEMU teardown so `guesthouse-pvg-host` does not exit before `guesthouse-vmm` finishes
+    /// `hv_vm_destroy()`).
+    pub fn defer_socket_close_for_exit(&self) -> Option<UnixStream> {
+        self.shared.shutting_down.store(true, Ordering::Release);
+        self.defer_socket_close.store(true, Ordering::Release);
+        if let Ok(mut regs) = self.regs.lock() {
+            self.unmap_bar2_locked(&mut regs.mapped_bar2_ipa);
+        }
+        self.tx.lock().ok().and_then(|s| s.try_clone().ok())
+    }
 }
 
 impl Drop for PvgFwdPci {
@@ -988,6 +1003,10 @@ impl Drop for PvgFwdPci {
         self.shared.shutting_down.store(true, Ordering::Release);
         if let Ok(mut regs) = self.regs.lock() {
             self.unmap_bar2_locked(&mut regs.mapped_bar2_ipa);
+        }
+        if self.defer_socket_close.load(Ordering::Acquire) {
+            self.shared.mark_lost();
+            return;
         }
         if let Ok(tx) = self.tx.lock() {
             let _ = tx.shutdown(Shutdown::Both);

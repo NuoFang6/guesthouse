@@ -1370,6 +1370,10 @@ mod runtime {
             let _ = pflash1.sync();
             pl011.flush();
 
+            // Keep `host.sock` open across slow Stage-2 unmap / `hv_vm_destroy()` so
+            // `guesthouse-pvg-host` only observes EOF when the kernel reaps this process at exit.
+            let pvg_exit_hold = pvg_fwd.as_ref().and_then(|p| p.defer_socket_close_for_exit());
+
             // Drop PCIe & platform devices (unmapping BAR 2/4 and joining helper threads) before unmapping RAM.
             drop(nvme_primary);
             drop(pvg_fwd);
@@ -1386,6 +1390,7 @@ mod runtime {
                 let _ = fs::remove_file(pf);
             }
 
+            std::mem::forget(pvg_exit_hold);
             Ok(exit_reason)
         }
     }

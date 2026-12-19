@@ -959,10 +959,12 @@ fn init_hvf_vcpu(
             .map_err(|e| format!("set MPIDR_EL1({vcpu_idx}): {e}"))?;
     }
 
-    // Clear ID_AA64DFR0_EL1.PMUVer (bits [11:8]) so Linux does not trap on unimplemented PMU regs.
+    // Advertise ID_AA64DFR0_EL1.PMUVer = 1 (bits [11:8]): with Apple's in-kernel GICv3,
+    // macOS HVF enables native cycles-counter (`PMCCNTR_EL0`) emulation required by
+    // Windows 11 ARM64 (`bootmgfw.efi` / `ntoskrnl.exe`).
     if let Ok(dfr0) = vcpu.sys_reg(sys::HV_SYS_REG_ID_AA64DFR0_EL1) {
-        let cleaned = dfr0 & !(0xfu64 << 8);
-        let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_ID_AA64DFR0_EL1, cleaned);
+        let with_pmu = (dfr0 & !(0xfu64 << 8)) | (1u64 << 8);
+        let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_ID_AA64DFR0_EL1, with_pmu);
     }
 
     // Clear SVE (bits [35:32]) and AMU (bits [47:44]) in ID_AA64PFR0_EL1 while ensuring GIC=1 ([27:24]).
