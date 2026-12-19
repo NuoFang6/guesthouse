@@ -193,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn aliases_accept_local_languages_and_reject_spoofed_lines() {
+    fn aliases_accept_local_languages_and_refuse_hidden_characters_and_long_names() {
         assert_eq!(checked_alias("  Micrófono 🎙  ").unwrap(), "Micrófono 🎙");
         for bad in ["abc\nAttach", "a\u{202e}b", "a\u{200b}b", "\0", &"X".repeat(41)] {
             assert!(checked_alias(bad).is_err());
