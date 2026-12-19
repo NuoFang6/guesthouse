@@ -724,6 +724,14 @@ sys.exit(0 if server.get("index") == int(sys.argv[2]) else 1)
 vm() {
     case ${1:-} in
         new) shift && vm_new "$@" ;;
-        *) die "vm takes new, for now." ;;
+        refresh)
+            shift
+            # shellcheck source=packaging/proxmox/guesthouse-pve-vm-refresh.sh
+            . "$HERE/guesthouse-pve-vm-refresh.sh" && vm_refresh "$@" ;;
+        cleanup)
+            shift
+            # shellcheck source=packaging/proxmox/guesthouse-pve-vm-refresh.sh
+            . "$HERE/guesthouse-pve-vm-refresh.sh" && vm_cleanup "$@" ;;
+        *) die "vm takes new, refresh or cleanup." ;;
     esac
 }

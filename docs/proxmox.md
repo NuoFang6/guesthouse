@@ -244,6 +244,26 @@ check the Proxmox task log. This starts QEMU from the installed package and runs
 configured hook, which starts its daemon. Rebooting the guest OS within a running VM keeps
 the same host processes.
 
+### Refreshing and cleaning up VMs
+
+```
+guesthouse-pve vm refresh [VMID | --all] [--dry-run] [--yes]
+guesthouse-pve vm cleanup [--dry-run] [--yes]
+```
+
+`vm refresh` re-runs `setup-vm.sh` for stopped GPU-PV VMs after an update so their `args:` and
+hookscript snippet stay current. Running or paused VMs are skipped. User-maintained
+`extra_daemon_env=` settings and any explicit `daemon=` path in
+`/etc/guesthouse/proxmox/VMID.conf` are preserved. `vm cleanup` removes orphaned
+`/etc/guesthouse/proxmox/VMID.conf` files that have no matching `/etc/pve/qemu-server/VMID.conf`
+and no active `guesthouse-daemon-VMID` unit, freeing their daemon slots.
+
+What ran, from a build of `guesthouse-pve` 0.22.0-1: on a nested Proxmox VE 9.3.1 host, kernel
+7.0.14-30-pve, `vm cleanup --dry-run` and then `--yes` removed an orphaned file and kept the others.
+On a Proxmox VE 9 host with a Radeon 780M, kernel 7.0.14-34-pve and `guesthouse` 0.22.0-1,
+`setup-vm.sh` and `vm refresh` kept a Windows 11 VM's `extra_daemon_env=GUESTHOUSE_VRAM=4G`. At its
+next start the daemon had it, and Windows showed 4096 MB of dedicated memory.
+
 ## Why its own pve-qemu-kvm
 
 Proxmox starts every VM with `/usr/bin/qemu-system-x86_64` from its package `pve-qemu-kvm`, and a VM can't name another one. Proxmox's QEMU knows nothing of GPU-PV. Guesthouse's own QEMU has the devices, but none of Proxmox's patches: its backup, its machine types and the rest that `qemu-server` expects. And the devices can't be added from outside, as a VMBus device has to be inside QEMU's process, and Proxmox builds QEMU without modules.
@@ -347,7 +367,7 @@ A second VM was a Windows that already existed, with Guesthouse's files put into
 /usr/share/guesthouse-pve/setup-vm.sh --user USER 101 MACHINE
 ```
 
-It runs as root on the host, with the VM stopped, for a VM whose disk is a Guesthouse machine's, as above. It asks `guesthouse-vm command MACHINE`, as USER, for the GPU's words, and puts them at the start of the VM's `args:`, with the run folder of the VM's slot and with memory files named for the VM. It sets `memory:` to the machine's RAM, and `balloon: 0`. It puts the hookscript in the `local` storage's snippets, and names it as the VM's hookscript. From the package, that's `hookscript-snippet.sh` as `guesthouse-pve.sh`: a few lines that run the package's `/usr/share/guesthouse-pve/hookscript.sh`, so each `apt upgrade` of the package is the hookscript's too. On a host without the package, as after a restore on another host, the VM doesn't start, and the start's log says the package is missing. A VM that ran while the package was taken out still has its daemon and memory files when it stops: then the snippet stops the unit `guesthouse-daemon-VMID` and removes the two files in `/dev/shm`, and the sockets in the user's run folder stay until the next start. From a clone, it's `hookscript.sh` itself, as `guesthouse.sh`, a copy that stays as it is until `setup-vm.sh` runs again. The two have names of their own, so a VM that a clone set up keeps its copy when another VM is set up from the package, until `setup-vm.sh` from the package runs for it too. `check` takes either as Guesthouse's, and says when a VM's snippet needs the package and it isn't there. And it writes `/etc/guesthouse/proxmox/101.conf`, which the hookscript reads: the user, the slot, the RAM, and the rest of the daemon's environment that `guesthouse-vm command` printed, such as the card. A switch of your own, such as `GUESTHOUSE_AMD_GIVE_WAY=1` for [sharing an AMD card](card-support.md#amd-additional-environment-variables), goes on its `daemon_env=` line, after the words already there, and is read at the VM's next start. Running the script again writes the file anew, so add it again after that.
+It runs as root on the host, with the VM stopped, for a VM whose disk is a Guesthouse machine's, as above. It asks `guesthouse-vm command MACHINE`, as USER, for the GPU's words, and puts them at the start of the VM's `args:`, with the run folder of the VM's slot and with memory files named for the VM. It sets `memory:` to the machine's RAM, and `balloon: 0`. It puts the hookscript in the `local` storage's snippets, and names it as the VM's hookscript. From the package, that's `hookscript-snippet.sh` as `guesthouse-pve.sh`: a few lines that run the package's `/usr/share/guesthouse-pve/hookscript.sh`, so each `apt upgrade` of the package is the hookscript's too. On a host without the package, as after a restore on another host, the VM doesn't start, and the start's log says the package is missing. A VM that ran while the package was taken out still has its daemon and memory files when it stops: then the snippet stops the unit `guesthouse-daemon-VMID` and removes the two files in `/dev/shm`, and the sockets in the user's run folder stay until the next start. From a clone, it's `hookscript.sh` itself, as `guesthouse.sh`, a copy that stays as it is until `setup-vm.sh` runs again. The two have names of their own, so a VM that a clone set up keeps its copy when another VM is set up from the package, until `setup-vm.sh` from the package runs for it too. `check` takes either as Guesthouse's, and says when a VM's snippet needs the package and it isn't there. And it writes `/etc/guesthouse/proxmox/101.conf`, which the hookscript reads: the user, the slot, the RAM, the Guesthouse `machine=` ID, and the rest of the daemon's environment that `guesthouse-vm command` printed (`daemon_env=`), such as the card. Put switches of your own, such as `GUESTHOUSE_AMD_GIVE_WAY=1` for [sharing an AMD card](card-support.md#amd-additional-environment-variables), on an `extra_daemon_env=` line instead (validated the same way and passed after `daemon_env=`). Re-running `setup-vm.sh` or `guesthouse-pve vm refresh` preserves `extra_daemon_env=` and any explicit `daemon=` path. A switch on `daemon_env=`, where these docs put them before, moves to `extra_daemon_env=` when `setup-vm.sh` runs again, and it says which. A name that `guesthouse-vm command` prints keeps its printed value.
 
 - The slot is the lowest of 1 to 3 that no other VM's file names. Guesthouse's own machines take 0 first. `--slot` names one.
 - The render device goes at `bus=pcie.0,addr=0x6`, which is where Guesthouse had it for the machine here. `--render-address` names another slot, and `none` leaves it to QEMU.
@@ -442,7 +462,7 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 - **A restore to another VM ID** keeps the old ID wherever `args:` has it, as in the memory files' names above, and has no file in `/etc/guesthouse/proxmox`. `setup-vm.sh` for the new ID should put both right, which hasn't been tried.
 - **A start that QEMU refuses** ends with an error in Proxmox's task, after the hookscript has started the daemon. When that happened here, on a wrong device word in `args:`, the daemon saw QEMU go and ended by itself 5 seconds later, and the memory files were gone. A daemon that's left is stopped by the VM's next start, or by `systemctl stop guesthouse-daemon-VMID`. A start cut off before QEMU, as when `qm start` itself was ended, leaves the daemon and both memory files, which hold the guest's RAM, the same way. That happened here once, and the next start took over.
 - **Remote Desktop on a bridge.** Guesthouse sets Windows' firewall up for its own network, and lets port 3389 in only from 10.0.2.2, the host there. A VM on a Proxmox bridge has no such host, so Remote Desktop from the LAN stays shut until a rule in Windows lets it in. A tester on Proxmox ran into this after `--remote-desktop on`. Proxmox's console is black after the boot, and Windows+P with Duplicate put the desktop there for him.
-- **Removing a VM** leaves its file in `/etc/guesthouse/proxmox`, and `setup-vm.sh` counts its slot as taken until the file goes.
+- **Removing a VM** leaves its file in `/etc/guesthouse/proxmox`, and `setup-vm.sh` counts its slot as taken until the file goes. `guesthouse-pve vm cleanup` removes orphaned config files.
 - **Four daemons at most** for one user at a time, one in each slot, and Guesthouse's own machines use the same slots.
 - **QEMU runs as root, without Guesthouse's jail.** That's how Proxmox runs every VM. The daemon is still jailed. `setup-vm.sh` gives both channels the user's uid as `owner=`, and each takes a daemon only from that user's socket and holds at most 16 MiB of its frames for the guest. A `pve-qemu-kvm` built before that doesn't know `owner=`, and the VM doesn't start on it. `testing`'s `11.1.3-4+gpupv1` of 27 November is one: `-device gpupv-global,help` lists no `owner`. `check` says so, and `qemu` puts in a newer one. Or build it again with `build-pve-qemu-kvm.sh`, then run `setup-vm.sh` again.
 
@@ -457,4 +477,5 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 - Linux guests with the Windows GPU-PV devices. Linux on AMD native context uses virtio-gpu instead.
 - A release's daemon between 0.7.1 and 0.7.4, and any `pve-qemu-kvm` other than the ones above.
 - A remote desktop session on 0.7.5's daemon with the video switches. Its codec probe ran, a session hasn't yet.
+- `guesthouse-pve vm refresh --all` on a live host, and what `vm refresh` and `vm cleanup` gained after the runs in [refreshing and cleaning up VMs](#refreshing-and-cleaning-up-vms): leaving a reused VM ID alone, refusing an empty `/etc/pve/qemu-server`, and moving words from `daemon_env=` to `extra_daemon_env=`.
 - More than a few days' running.

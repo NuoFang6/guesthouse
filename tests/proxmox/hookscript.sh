@@ -241,6 +241,116 @@ test_the_snippet_the_package_and_setup_vm_agree_on_the_folder() {
     grep -qx 'SHARE=/usr/share/guesthouse-pve' "$REPO/packaging/packages/build-guesthouse-pve.sh" || fail "the package's SHARE isn't it"
 }
 
+make_user_stand_ins() {
+    mkdir -p "$Q/bin"
+    cat >"$Q/bin/id" <<'EOF'
+#!/bin/sh
+case $1 in
+    -u) [ "$2" = alice ] && echo 1000 || exit 1 ;;
+    -g) [ "$2" = alice ] && echo 1000 || exit 1 ;;
+esac
+EOF
+    cat >"$Q/bin/getent" <<'EOF'
+#!/bin/sh
+[ "$1" = passwd ] && [ "$2" = alice ] && echo "alice:x:1000:1000::/home/alice:/bin/bash"
+EOF
+    chmod +x "$Q/bin/id" "$Q/bin/getent"
+}
+
+test_load_accepts_machine_and_valid_extra_daemon_env() {
+    make_user_stand_ins
+    printf 'user=alice\nslot=2\nram=8G\nmachine=win11\ndaemon_env=GUESTHOUSE_AMD_CARD=0000:c4:00.0\nextra_daemon_env=GUESTHOUSE_VRAM=4G GUESTHOUSE_AMD_VIDEO=1' \
+        >"$Q/101.conf"
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        vmid=101 phase=pre-start conf=$2/101.conf PATH=$2/bin:$PATH
+        load
+        printf "user=%s slot=%s ram=%s daemon_env=%s extra_daemon_env=%s\n" \
+            "$user" "$slot" "$ram" "$daemon_env" "$extra_daemon_env"
+    ' sh "$T/functions.sh" "$Q" >"$T/out" 2>&1 || status=$?
+    exit_was 0
+    said "user=alice slot=2 ram=8G daemon_env=GUESTHOUSE_AMD_CARD=0000:c4:00.0 extra_daemon_env=GUESTHOUSE_VRAM=4G GUESTHOUSE_AMD_VIDEO=1"
+}
+
+test_load_refuses_invalid_extra_daemon_env() {
+    make_user_stand_ins
+    for bad in 'PATH=/tmp' 'GUESTHOUSE_VRAM="4G"' 'GUESTHOUSE_VRAM=4G;id' 'GUESTHOUSE_A=$(id)' 'GUESTHOUSE_=1'; do
+        printf 'user=alice\nslot=1\nram=8G\nextra_daemon_env=%s\n' "$bad" >"$Q/101.conf"
+        status=0
+        "$SHELL_UNDER_TEST" -c '
+            . "$1"
+            vmid=101 phase=pre-start conf=$2/101.conf PATH=$2/bin:$PATH
+            load
+        ' sh "$T/functions.sh" "$Q" >"$T/out" 2>&1 || status=$?
+        exit_was 1
+        said "extra_daemon_env has"
+    done
+}
+
+test_start_daemon_passes_extra_daemon_env_after_daemon_env() {
+    make_user_stand_ins
+    mkdir -p "$Q/run" "$Q/base"
+    printf '#!/bin/sh\nexit 0\n' >"$Q/fake-daemon"
+    printf '#!/bin/sh\nexit 0\n' >"$Q/bin/mountpoint"
+    printf '#!/bin/sh\nshift 3\nexec "$@"\n' >"$Q/bin/runuser"
+    cat >"$Q/bin/systemd-run" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" >"$Q/systemd-run-args"
+exit 1
+EOF
+    chmod +x "$Q/fake-daemon" "$Q/bin/mountpoint" "$Q/bin/runuser" "$Q/bin/systemd-run"
+    printf 'user=alice\nslot=1\nram=8G\nmachine=win11\ndaemon_env=GUESTHOUSE_VRAM=8G GUESTHOUSE_AMD_CARD=0000:c4:00.0\nextra_daemon_env=GUESTHOUSE_VRAM=4G GUESTHOUSE_AMD_VIDEO=1\n' \
+        >"$Q/101.conf"
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        vmid=101 phase=pre-start conf=$2/101.conf PATH=$2/bin:$PATH
+        load
+        daemon=$2/fake-daemon
+        base=$2/base
+        run=$2/run
+        check_config() { :; }
+        check_qemu() { :; }
+        check_slot() { :; }
+        clean_up() { :; }
+        check_room() { :; }
+        start_daemon
+    ' sh "$T/functions.sh" "$Q" >"$T/out" 2>&1 || status=$?
+    exit_was 1
+    [ -s "$Q/systemd-run-args" ] || fail "systemd-run wasn't called"
+    vram_default=$(grep -nx -- '--setenv=GUESTHOUSE_VRAM=8G' "$Q/systemd-run-args" | cut -d: -f1)
+    vram_override=$(grep -nx -- '--setenv=GUESTHOUSE_VRAM=4G' "$Q/systemd-run-args" | cut -d: -f1)
+    card_default=$(grep -nx -- '--setenv=GUESTHOUSE_AMD_CARD=0000:c4:00.0' "$Q/systemd-run-args" | cut -d: -f1)
+    video_extra=$(grep -nx -- '--setenv=GUESTHOUSE_AMD_VIDEO=1' "$Q/systemd-run-args" | cut -d: -f1)
+    slot_own=$(grep -nx -- '--setenv=GUESTHOUSE_SLOT=1' "$Q/systemd-run-args" | cut -d: -f1)
+    [ -n "$vram_default" ] && [ -n "$vram_override" ] && [ "$vram_default" -lt "$vram_override" ] ||
+        fail "extra_daemon_env GUESTHOUSE_VRAM=4G did not follow daemon_env GUESTHOUSE_VRAM=8G"
+    [ -n "$card_default" ] && [ -n "$video_extra" ] && [ "$card_default" -lt "$video_extra" ] ||
+        fail "extra_daemon_env GUESTHOUSE_AMD_VIDEO=1 did not follow daemon_env"
+    [ -n "$video_extra" ] && [ -n "$slot_own" ] && [ "$video_extra" -lt "$slot_own" ] ||
+        fail "daemon_env/extra_daemon_env did not precede hookscript's own GUESTHOUSE_SLOT"
+}
+
+test_load_refuses_reserved_vars_in_daemon_env_and_extra_daemon_env() {
+    make_user_stand_ins
+    local key bad
+    for key in extra_daemon_env daemon_env; do
+        for bad in 'GUESTHOUSE_SLOT=0' 'GUESTHOUSE_RAM=16G' 'GUESTHOUSE_RAM_FILE=/tmp/x' \
+            'GUESTHOUSE_WINDOW_FILE=/tmp/y' 'GUESTHOUSE_PVE_ROOT=/tmp/r' 'GUESTHOUSE_PVE_SETUP_VM=/tmp/s'; do
+            printf 'user=alice\nslot=1\nram=8G\n%s=%s\n' "$key" "$bad" >"$Q/101.conf"
+            status=0
+            "$SHELL_UNDER_TEST" -c '
+                . "$1"
+                vmid=101 phase=pre-start conf=$2/101.conf PATH=$2/bin:$PATH
+                load
+            ' sh "$T/functions.sh" "$Q" >"$T/out" 2>&1 || status=$?
+            exit_was 1
+            said "$key cannot set reserved variable ${bad%%=*}."
+        done
+    done
+}
+
 # --- Running them ---
 
 tests=("$@")

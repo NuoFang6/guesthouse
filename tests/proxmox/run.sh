@@ -806,6 +806,8 @@ test_check_says_where_guesthouse_s_package_comes_from() {
 # vm new's tests, on the same made-up hosts.
 # shellcheck source=tests/proxmox/vm-tests.sh
 . "$HERE/vm-tests.sh"
+# shellcheck source=tests/proxmox/vm-refresh-tests.sh
+. "$HERE/vm-refresh-tests.sh"
 # shellcheck source=tests/proxmox/vm-hardware-tests.sh
 . "$HERE/vm-hardware-tests.sh"
 # setup.sh's tests, on the same made-up hosts.

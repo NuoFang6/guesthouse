@@ -106,6 +106,9 @@ inside() {
     if grep -Fq 'guesthouse-pve-native.sh' "$STAGE$SHARE/guesthouse-pve.sh"; then
         NEEDED="$NEEDED guesthouse-pve-native.sh"
     fi
+    if grep -Fq 'guesthouse-pve-vm-refresh.sh' "$STAGE$SHARE/guesthouse-pve-vm.sh" 2>/dev/null; then
+        NEEDED="$NEEDED guesthouse-pve-vm-refresh.sh"
+    fi
     for name in $NEEDED; do
         [ -f "$STAGE$SHARE/$name" ] || die "the source has no packaging/proxmox/$name."
     done
