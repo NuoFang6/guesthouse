@@ -10,66 +10,107 @@ pub struct ReadOnlyInfo {
     pub vendor: u16,
     pub product: u16,
     pub interface_classes: Vec<u8>,
-    /// Sent only with separate consent for this selection.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub alias: Option<String>,
+}
+
+/// Why a selection ended. It stays ended, and the user is told this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// Nothing is selected, or it was stopped.
+    Stopped,
+    /// It was unplugged, or another device is at its bus and address now.
+    Gone,
+    /// The VM has the whole device now.
+    Attached,
+    /// The device can't be told apart from another, or its IDs can't be read.
+    Unreadable,
+}
+
+impl Ended {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Stopped => "Sharing was stopped.",
+            Self::Gone => "The USB device was unplugged or replaced.",
+            Self::Attached => "The USB device was attached to the VM.",
+            Self::Unreadable => "The USB device's IDs could not be read.",
+        }
+    }
+}
+
+/// What a fresh look found for a selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// It is plugged in as it was selected, and the VM doesn't have it.
+    Here(ReadOnlyInfo),
+    /// It is plugged in as it was selected, and QEMU's monitor didn't say whether the VM has it. The
+    /// selection stays, for a later look to know.
+    Unknown,
+    Ended(Ended),
 }
 
 /// One explicit selection for a single VM session. Drop it on VM shutdown.
 /// A disconnect or changed binding permanently invalidates this selection.
 #[derive(Debug, Default)]
-pub struct ReadOnlySelection(Option<(UsbDevice, Option<String>)>);
+pub struct ReadOnlySelection(Option<UsbDevice>);
 
 impl ReadOnlySelection {
     pub fn select(device: &UsbDevice) -> Self {
-        Self(Some((device.clone(), None)))
-    }
-
-    /// The caller must ask each time. Do not load this permission from the alias file.
-    pub fn select_with_alias(device: &UsbDevice, alias: &str) -> crate::Result<Self> {
-        let name = super::alias::checked_alias(alias)?;
-        Ok(Self(Some((device.clone(), (!name.is_empty()).then_some(name)))))
+        Self(Some(device.clone()))
     }
 
     pub fn stop(&mut self) {
         self.0 = None;
     }
 
-    /// Use a fresh inventory and the physical attachments for this VM.
-    /// An unavailable inventory or unknown attachment state must stop the share.
+    /// Looks at a fresh inventory and the physical attachments for this VM, `None` when the monitor
+    /// didn't answer. Only what is known ends the selection.
+    pub fn look(&mut self, devices: &[UsbDevice], attached: Option<&BTreeSet<String>>) -> Found {
+        let Some(selected) = self.0.take() else { return Found::Ended(Ended::Stopped) };
+        let found = found(&selected, devices, attached);
+        if !matches!(found, Found::Ended(_)) {
+            self.0 = Some(selected);
+        }
+        found
+    }
+
+    /// What may be shared now, if anything.
     pub fn refresh(
         &mut self,
         devices: &[UsbDevice],
         attached: Option<&BTreeSet<String>>,
     ) -> Option<ReadOnlyInfo> {
-        let (selected, alias) = self.0.take()?;
-        let id = selected.qemu_id();
-        if selected.instance.is_none()
-            || selected.bus == 0
-            || selected.address == 0
-            || attached?.contains(&id)
-        {
+        match self.look(devices, attached) {
+            Found::Here(info) => Some(info),
+            Found::Unknown | Found::Ended(_) => None,
+        }
+    }
+}
+
+fn found(selected: &UsbDevice, devices: &[UsbDevice], attached: Option<&BTreeSet<String>>) -> Found {
+    if selected.instance.is_none() || selected.bus == 0 || selected.address == 0 {
+        return Found::Ended(Ended::Unreadable);
+    }
+    let mut matches =
+        devices.iter().filter(|device| device.bus == selected.bus && device.address == selected.address);
+    if matches.next() != Some(selected) || matches.next().is_some() {
+        return Found::Ended(Ended::Gone);
+    }
+    let Some(attached) = attached else { return Found::Unknown };
+    if attached.contains(&selected.qemu_id()) {
+        return Found::Ended(Ended::Attached);
+    }
+    let hex = |id: &str| {
+        if id.len() != 4 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        let mut matches =
-            devices.iter().filter(|device| device.bus == selected.bus && device.address == selected.address);
-        if matches.next()? != &selected || matches.next().is_some() {
-            return None;
-        }
-        let hex = |id: &str| {
-            if id.len() != 4 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            u16::from_str_radix(id, 16).ok()
-        };
-        let info = ReadOnlyInfo {
-            vendor: hex(&selected.vendor)?,
-            product: hex(&selected.product)?,
+        u16::from_str_radix(id, 16).ok()
+    };
+    match (hex(&selected.vendor), hex(&selected.product)) {
+        (Some(vendor), Some(product)) => Found::Here(ReadOnlyInfo {
+            vendor,
+            product,
             interface_classes: selected.interface_classes.clone(),
-            alias: alias.clone(),
-        };
-        self.0 = Some((selected, alias));
-        Some(info)
+        }),
+        _ => Found::Ended(Ended::Unreadable),
     }
 }
 
@@ -124,17 +165,31 @@ mod tests {
         let single = std::slice::from_ref(&device);
         let replaced = UsbDevice { instance: Some(device.instance.unwrap() + 1), ..device.clone() };
         let duplicate = [device.clone(), device.clone()];
-        for (current, attached) in [
-            (&[][..], Some(&empty)),
-            (std::slice::from_ref(&replaced), Some(&empty)),
-            (duplicate.as_slice(), Some(&empty)),
-            (single, Some(&busy)),
-            (single, None),
+        for (current, attached, why) in [
+            (&[][..], None, Ended::Gone),
+            (std::slice::from_ref(&replaced), Some(&empty), Ended::Gone),
+            (duplicate.as_slice(), Some(&empty), Ended::Gone),
+            (single, Some(&busy), Ended::Attached),
         ] {
             let mut share = ReadOnlySelection::select(&device);
-            assert!(share.refresh(current, attached).is_none());
+            assert_eq!(share.look(current, attached), Found::Ended(why));
             assert!(share.refresh(single, Some(&empty)).is_none());
         }
+    }
+
+    #[test]
+    fn a_monitor_that_does_not_answer_keeps_the_selection_for_the_next_look() {
+        let device = unknown();
+        let single = std::slice::from_ref(&device);
+        let mut share = ReadOnlySelection::select(&device);
+        assert_eq!(share.look(single, None), Found::Unknown);
+        assert!(share.refresh(single, None).is_none());
+        assert!(share.refresh(single, Some(&BTreeSet::new())).is_some());
+        assert_eq!(
+            share.look(single, Some(&BTreeSet::from([device.qemu_id()]))),
+            Found::Ended(Ended::Attached)
+        );
+        assert_eq!(share.look(single, None), Found::Ended(Ended::Stopped));
     }
 
     #[test]

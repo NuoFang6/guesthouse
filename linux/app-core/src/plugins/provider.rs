@@ -20,6 +20,9 @@ pub struct Offer {
     pub profiles: Vec<Profile>,
     pub active: Option<String>,
     pub busy: Vec<String>,
+    /// Why the last group ended by itself, until another starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

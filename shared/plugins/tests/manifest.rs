@@ -322,10 +322,10 @@ fn usb_profiles_are_explicit_exact_and_separate_from_usb_attachment() {
     let sample = include_str!("../../../plugins/usb-profile-example/plugin.toml");
     let manifest = Manifest::parse(sample).unwrap();
     assert_eq!(manifest.usb_profiles.len(), 5);
-    assert!(sentences(&manifest).join(" ").contains("Camera (04e8:20d7)"));
+    assert!(sentences(&manifest).join(" ").contains("Camera (abcd:0002)"));
     for bad in [
         sample.replace("\"usb-provider\"", ""),
-        sample.replace("04e8:20d7", "04e8:*"),
+        sample.replace("abcd:0002", "abcd:*"),
         sample.replace("microphone", "camera"),
         sample.replace("desk", "calls"),
         sample.replace("gamepad", "capture"),

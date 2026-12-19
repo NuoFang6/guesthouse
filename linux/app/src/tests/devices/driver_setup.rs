@@ -34,7 +34,8 @@ fn windows_driver_advice_is_local_uses_the_existing_button_and_expires() {
         .into_iter()
         .find(|p| p.windows_driver)
         .unwrap();
-    let offer = Offer { generation: "one".into(), profiles: vec![profile], active: None, busy: vec![] };
+    let offer =
+        Offer { generation: "one".into(), profiles: vec![profile], active: None, busy: vec![], ended: None };
     let state = &mut app.areas.devices.usb;
     let facts = state.facts.as_mut().unwrap();
     facts.running = true;

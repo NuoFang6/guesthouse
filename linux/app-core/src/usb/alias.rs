@@ -11,6 +11,15 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
+/// The longest alias, in characters, so it fits a device row.
+const ALIAS_MAX_CHARS: usize = 40;
+/// A shorter serial is too likely to be shared by other units to tell them apart.
+const SERIAL_MIN_BYTES: usize = 4;
+/// The longest serial taken to tell units apart.
+const SERIAL_MAX_BYTES: usize = 256;
+/// The folder in the state folder that holds each machine's aliases, under its id.
+const ALIAS_FOLDER: &str = "usb-aliases";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Alias {
     pub text: String,
@@ -18,19 +27,24 @@ pub struct Alias {
 }
 
 pub fn checked_alias(value: &str) -> Result<String> {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c,
-        '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-    };
-    if value.chars().any(hidden) {
+    if value.chars().any(guesthouse_basics::text::is_hidden) {
         return Err(Failure::new("Use a single line without hidden controls."));
     }
     let text = value.trim();
-    if text.chars().count() > 40 {
-        return Err(Failure::new("Use at most 40 characters."));
+    if text.chars().count() > ALIAS_MAX_CHARS {
+        return Err(Failure::new(format!("Use at most {ALIAS_MAX_CHARS} characters.")));
     }
     Ok(text.into())
+}
+
+/// The folder that holds this machine's aliases.
+fn alias_folder(context: &Context, id: &str) -> PathBuf {
+    context.paths.state.join(ALIAS_FOLDER).join(id)
+}
+
+/// Takes a deleted machine's aliases with it, so a new machine given its id starts with none.
+pub fn forget(context: &Context, id: &str) {
+    let _ = fs::remove_dir_all(alias_folder(context, id));
 }
 
 // Resolve the same sysfs instance twice. Neither bus addresses nor ports alone
@@ -43,8 +57,8 @@ fn keys(context: &Context, machine: &Machine, devices: &[UsbDevice]) -> BTreeMap
         let Ok(meta) = fs::metadata(&folder) else { continue };
         let Some(device) = devices.iter().find(|d| d.instance == Some(meta.ino())) else { continue };
         let serial = sysfs_text(&folder.join("serial"));
-        if serial.len() < 4
-            || serial.len() > 256
+        if serial.len() < SERIAL_MIN_BYTES
+            || serial.len() > SERIAL_MAX_BYTES
             || serial.chars().any(char::is_control)
             || serial.bytes().all(|b| b == serial.as_bytes()[0])
             || matches!(
@@ -68,11 +82,11 @@ fn keys(context: &Context, machine: &Machine, devices: &[UsbDevice]) -> BTreeMap
             digest.update(component.as_bytes());
             digest.update([0]);
         }
-        let mut key = String::with_capacity(64);
+        let mut key = String::new();
         for b in digest.finalize() {
             write!(key, "{b:02x}").expect("writing into a string");
         }
-        let path = context.paths.state.join("usb-aliases").join(format!("{key}.json"));
+        let path = alias_folder(context, &machine.id).join(format!("{key}.json"));
         groups.entry(path).or_default().push(device.qemu_id());
     }
     groups
@@ -136,8 +150,6 @@ pub fn save_alias(
 mod tests {
     use super::*;
     use crate::testing::{Scratch, scratch_context};
-    use crate::usb::ReadOnlySelection;
-    use std::collections::BTreeSet;
 
     fn plug(s: &Scratch, port: &str, addr: &str, serial: &str) {
         for (key, value) in [
@@ -167,6 +179,7 @@ mod tests {
         let d = usb_devices(&c).pop().unwrap();
         save_alias(&c, &m, &d, "  Desk sensor  ", true).unwrap();
         let key = keys(&c, &m, std::slice::from_ref(&d)).remove(&d.qemu_id()).unwrap();
+        assert!(key.starts_with(alias_folder(&c, &m.id)));
         assert!(!key.display().to_string().contains("X734"));
         assert_eq!(fs::read_to_string(&key).unwrap().trim(), "\"Desk sensor\"");
         assert!(aliases(&c, &other, std::slice::from_ref(&d))[&d.qemu_id()].text.is_empty());
@@ -196,32 +209,14 @@ mod tests {
             assert!(!name.persistent);
             assert!(save_alias(&c, &m, &device, "Local", true).is_err());
         }
-        assert!(!c.paths.state.join("usb-aliases").exists());
+        assert!(!c.paths.state.join(ALIAS_FOLDER).exists());
     }
 
     #[test]
-    fn alias_sharing_is_opt_in_and_expires_on_disconnect() {
-        let s = Scratch::new();
-        let (c, m) = setup(&s);
-        plug(&s, "1-1", "7", "unit-Q88");
-        let devices = usb_devices(&c);
-        let d = &devices[0];
-        save_alias(&c, &m, d, "Control de mesa", true).unwrap();
-        let empty = BTreeSet::new();
-        let info = ReadOnlySelection::select(d).refresh(&devices, Some(&empty)).unwrap();
-        assert!(serde_json::to_value(info).unwrap().get("alias").is_none());
-        let mut shared = ReadOnlySelection::select_with_alias(d, "Control de mesa").unwrap();
-        let data = shared.refresh(&devices, Some(&empty)).unwrap();
-        assert_eq!(data.alias.as_deref(), Some("Control de mesa"));
-        assert!(shared.refresh(&[], Some(&empty)).is_none());
-        assert!(shared.refresh(&devices, Some(&empty)).is_none());
-        assert_eq!(d.name, "Sensor");
-    }
-
-    #[test]
-    fn aliases_accept_local_languages_and_reject_spoofed_lines() {
+    fn aliases_accept_local_languages_and_refuse_hidden_characters_and_long_names() {
         assert_eq!(checked_alias("  Micrófono 🎙  ").unwrap(), "Micrófono 🎙");
-        for bad in ["abc\nAttach", "a\u{202e}b", "a\u{200b}b", "\0", &"X".repeat(41)] {
+        let long = "X".repeat(ALIAS_MAX_CHARS + 1);
+        for bad in ["abc\nAttach", "a\u{202e}b", "a\u{200b}b", "\0", &long] {
             assert!(checked_alias(bad).is_err());
         }
     }

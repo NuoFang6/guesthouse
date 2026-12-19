@@ -633,6 +633,9 @@ service = "svc.exe"
     host.end();
 }
 
+/// Turns of a host whose monitor doesn't answer, each of which could have ended a group.
+const UNANSWERED_TURNS: usize = 5;
+
 #[test]
 fn usb_provider_accepts_only_a_live_ui_pick_and_expires_the_whole_group() {
     use crate::monitor::stand_in::RecordingMonitor;
@@ -641,7 +644,9 @@ fn usb_provider_accepts_only_a_live_ui_pick_and_expires_the_whole_group() {
     use std::os::unix::fs::symlink;
     let scratch = Scratch::new();
     let mut ctx = context(&scratch);
-    ctx.monitor = Arc::new(RecordingMonitor::answering(Some(serde_json::json!({"return":[]}))));
+    let nothing_attached = Some(serde_json::json!({"return":[]}));
+    let monitor = Arc::new(RecordingMonitor::answering(nothing_attached.clone()));
+    ctx.monitor = monitor.clone();
     ctx.usb_devices = scratch.path("usb");
     ctx.paths.binaries = scratch.path("bin");
     let exe = std::env::current_exe().unwrap();
@@ -721,13 +726,27 @@ fn usb_provider_accepts_only_a_live_ui_pick_and_expires_the_whole_group() {
     let GuesthouseMessage::UsbGroup(stopped) = heard(&mut host, &plugin) else { panic!("no stop") };
     assert!(stopped.members.is_empty());
     assert_eq!(stopped.key, start.key);
+    assert!(offer().ended.is_none(), "a stop the user chose needs no reason");
     choice.generation = offer().generation;
     assert!(submit(&mut host, &choice));
     assert_eq!(heard(&mut host, &plugin), GuesthouseMessage::UsbGroup(start));
+    // A monitor that doesn't answer keeps the group, and a later look that knows the device is gone
+    // ends it, with the reason for the app.
+    monitor.set_answer(None);
+    ctx.clock.sleep(Duration::from_secs(2));
+    let asked = monitor.asked().len();
+    for _ in 0..UNANSWERED_TURNS {
+        host.turn(Duration::from_millis(10));
+    }
+    assert!(monitor.asked().len() > asked, "the host looked again");
+    assert!(matches!(plugin.receive(), Ok(Received::Nothing)));
+    assert_eq!(offer().active.as_deref(), Some("info"));
     fs::rename(scratch.path("usb/1-1"), scratch.path("gone")).unwrap();
     ctx.clock.sleep(Duration::from_secs(2));
     assert_eq!(heard(&mut host, &plugin), GuesthouseMessage::UsbGroup(stopped));
     assert!(offer().active.is_none());
+    assert_eq!(offer().ended.as_deref(), Some(crate::usb::Ended::Gone.reason()));
+    monitor.set_answer(nothing_attached);
     fs::rename(scratch.path("gone"), scratch.path("usb/1-1")).unwrap();
     choice.generation = offer().generation;
     drop(plugin);

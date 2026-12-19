@@ -431,11 +431,13 @@ fn usb(
     let driver = crate::actions::devices::usb::driver::for_editor(machine, status, state);
     for device in facts.map(|facts| facts.devices.as_slice()).unwrap_or_default() {
         let mut notes = vec![format!("{}:{}", device.vendor, device.product)];
-        if !device.functions.is_empty() {
-            notes.extend(device.functions.iter().map(|f| f.label().to_owned()));
-            notes.extend(device.roles.iter().filter(|role| *role != "sound").cloned());
-        } else if !device.roles.is_empty() {
-            notes.push(format!("This PC is using it: {}", device.roles.join(", ")));
+        notes.extend(device.functions.iter().map(|f| f.label().to_owned()));
+        // The functions say more than the sound role does, so it is left out beside them.
+        let functions = !device.functions.is_empty();
+        let roles: Vec<&str> =
+            device.roles.iter().map(String::as_str).filter(|role| !(functions && *role == "sound")).collect();
+        if !roles.is_empty() {
+            notes.push(format!("This PC is using it: {}", roles.join(", ")));
         }
         let id = device.qemu_id();
         let inside = facts.is_some_and(|facts| facts.attached.contains(&id));

@@ -339,8 +339,9 @@ group, even if the user later changes devices. Never use it as a permission or h
 Match members by role. Numeric IDs are unsigned 16-bit values. Interface classes are sorted,
 distinct bytes. This packet excludes local aliases, serial numbers, paths and live data.
 
-**Stop sharing**, a missing member, physical attachment, an unavailable attachment list
-or a guest restart ends the entire selection. The host normally checks once per second.
+**Stop sharing**, a missing or replaced member, physical attachment or a guest restart ends the
+entire selection, and the app says why. When QEMU's monitor doesn't answer, the selection stays until
+a later check can tell. The host normally checks once per second.
 An empty `members` list means forget the selection. Discard it on link closure or revocation
 as well. Reconnecting always needs another click. Prior data cannot be recalled.
 The grant governs what Guesthouse sends. An installed program still runs as your user.
