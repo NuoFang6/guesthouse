@@ -528,6 +528,11 @@ test_reserved_vars_in_extra_daemon_env_are_refused() {
     make_words_of "$bad_printed"
     [ "$status" -ne 0 ] || { expect "make_words accepted GUESTHOUSE_PVE_ROOT"; return 1; }
     grep -q 'reserved variable GUESTHOUSE_PVE_ROOT' "$T/out" || { expect "wrong error for GUESTHOUSE_PVE_ROOT"; return 1; }
+    bad_printed=$(printed_script /run/user/1000/guesthouse/run /dev/shm/gpupv-ram /dev/shm/gpupv-window |
+        sed 's/GUESTHOUSE_AMD_CARD=0000:c4:00.0/GUESTHOUSE_AMD_CARD="0000:c4:00.0"/')
+    make_words_of "$bad_printed"
+    [ "$status" -ne 0 ] || { expect "make_words accepted a word with quotes"; return 1; }
+    grep -q "which this can't pass on, as it has quotes or a space" "$T/out" || { expect "wrong error for a word with quotes"; return 1; }
 }
 
 test_relative_existing_daemon_path_is_refused() {

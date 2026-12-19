@@ -346,11 +346,12 @@ make_words() {
     daemon_lines=$(printf '%s\n' "$printed" | sed -n '/^# The daemon\./,/^# QEMU connects/ s/^ *\(GUESTHOUSE_.*\) \\$/\1/p')
     while IFS= read -r word; do
         [ -n "$word" ] || continue
-        printf '%s\n' "$word" | grep -Eqx 'GUESTHOUSE_[A-Z0-9_]+=[A-Za-z0-9_@%+=:,./-]*' ||
-            die "the daemon's environment has $word, which this can't pass on, as it has quotes or a space."
-        case $word in
-            GUESTHOUSE_RAM=* | GUESTHOUSE_RAM_FILE=* | GUESTHOUSE_WINDOW_FILE=* | GUESTHOUSE_SLOT=*) ;;
-            GUESTHOUSE_PVE_*) die "the daemon's environment cannot set reserved variable ${word%%=*}." ;;
+        word_rc=0
+        env_word "$word" || word_rc=$?
+        case $word_rc:$word in
+            1:*) die "the daemon's environment has $word, which this can't pass on, as it has quotes or a space." ;;
+            2:GUESTHOUSE_PVE_*) die "the daemon's environment cannot set reserved variable ${word%%=*}." ;;
+            2:*) ;;
             *) daemon_env="${daemon_env:+$daemon_env }$word" ;;
         esac
     done <<EOF
