@@ -870,9 +870,10 @@ fn usb_provider_requires_the_exact_group_and_keeps_stop_visible_after_clear() {
         .unwrap()
         .usb_profiles;
     let id = "usb-profile-example";
-    facts
-        .providers
-        .insert(id.into(), Offer { generation: "one".into(), profiles, active: None, busy: vec![] });
+    facts.providers.insert(
+        id.into(),
+        Offer { generation: "one".into(), profiles, active: None, busy: vec![], ended: None },
+    );
     let cam = UsbFunction::Camera;
     let mic = UsbFunction::Microphone;
     facts.devices[0].functions = vec![cam];
@@ -893,3 +894,5 @@ fn usb_provider_requires_the_exact_group_and_keeps_stop_visible_after_clear() {
     assert_eq!(note(&card, "usb-provider-0").unwrap().buttons[0].label, "Stop sharing");
     assert!(!note(&card, "usb-usb-1-1").unwrap().buttons[1].enabled);
 }
+
+mod usb_sharing;

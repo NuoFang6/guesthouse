@@ -6,7 +6,7 @@ use crate::plugins::link::Received;
 use crate::plugins::provider::{CONTROL, Decision, Offer, Pick, fits};
 use crate::random::random_hex;
 use crate::tasks::State;
-use crate::usb::{ReadOnlySelection, UsbDevice, checked_attached_usb, usb_devices};
+use crate::usb::{Found, ReadOnlySelection, UsbDevice, checked_attached_usb, usb_devices};
 use guesthouse_plugins_core::usb::{Group, Member};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,10 +15,14 @@ use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 
 const MAX_WAITING: usize = 4;
+/// Why a group ended when the VM did, or started again.
+const VM_RESTARTED: &str = "The VM stopped or restarted.";
 
 pub(super) struct Session {
     generation: String,
     active: Option<Active>,
+    /// Why the last group ended by itself, for the app to say. A stop the user chose has none.
+    ended: Option<&'static str>,
 }
 
 struct Active {
@@ -29,11 +33,12 @@ struct Active {
 
 impl Session {
     pub(super) fn new() -> Self {
-        Self { generation: random_hex::<16>(), active: None }
+        Self { generation: random_hex::<16>(), active: None, ended: None }
     }
-    fn end(&mut self) -> Option<Vec<u8>> {
+    fn end(&mut self, why: Option<&'static str>) -> Option<Vec<u8>> {
         self.generation = random_hex::<16>();
         let mut group = self.active.take()?.group;
+        self.ended = why;
         group.members.clear();
         Some(group.packet())
     }
@@ -88,6 +93,7 @@ impl Host<'_> {
                         profiles: served.run.entry.manifest.usb_profiles.clone(),
                         active: session.active.as_ref().map(|a| a.group.profile.clone()),
                         busy: session.active.as_ref().map(|a| a.ids.clone()).unwrap_or_default(),
+                        ended: session.ended.map(str::to_owned),
                     },
                 ))
             })
@@ -118,31 +124,44 @@ impl Host<'_> {
             let packet = active.group.packet();
             session.generation = random_hex::<16>();
             session.active = Some(active);
+            session.ended = None;
             packet
         } else {
             if !d.picks.is_empty() {
                 return None;
             }
-            session.end()?
+            let packet = session.end(None)?;
+            session.ended = None;
+            packet
         };
         self.send(&d.plugin, &packet);
         self.plugins.get(&d.plugin)?.link.as_ref().map(|_| ())
     }
 
-    /// Invalidate outstanding UI decisions on a new boot, even for an idle provider.
+    /// Invalidate outstanding UI decisions on a new boot, even for an idle provider. A group ends
+    /// only when a member is known to be gone or attached. A monitor that doesn't answer keeps it, and
+    /// the next look checks again.
     pub(super) fn check_usb(&mut self, reset: bool) {
         let mut inventory = None;
         let mut ended = Vec::new();
         for (id, served) in &mut self.plugins {
             let Some(session) = served.link.as_mut().and_then(|l| l.provider.as_mut()) else { continue };
-            let lost = reset
-                || session.active.as_mut().is_some_and(|active| {
+            let why = if reset {
+                Some(VM_RESTARTED)
+            } else {
+                session.active.as_mut().and_then(|active| {
                     let (devices, attached) = inventory.get_or_insert_with(|| {
                         (usb_devices(self.context), checked_attached_usb(self.context, &self.machine))
                     });
-                    active.selected.iter_mut().any(|s| s.refresh(devices, attached.as_ref()).is_none())
-                });
-            if lost && let Some(packet) = session.end() {
+                    active.selected.iter_mut().find_map(|s| match s.look(devices, attached.as_ref()) {
+                        Found::Ended(why) => Some(why.reason()),
+                        Found::Here(_) | Found::Unknown => None,
+                    })
+                })
+            };
+            if let Some(why) = why
+                && let Some(packet) = session.end(Some(why))
+            {
                 ended.push((id.clone(), packet));
             }
         }

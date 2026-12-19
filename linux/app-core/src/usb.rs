@@ -16,7 +16,7 @@ pub mod alias;
 mod functions;
 mod read_only;
 pub use functions::UsbFunction;
-pub use read_only::{ReadOnlyInfo, ReadOnlySelection};
+pub use read_only::{Ended, Found, ReadOnlyInfo, ReadOnlySelection};
 use std::os::unix::fs::MetadataExt;
 
 const HUB_CLASS: &str = "09";
