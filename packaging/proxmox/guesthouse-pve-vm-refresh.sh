@@ -9,7 +9,8 @@
 #
 # vm cleanup [--dry-run] [--yes]
 #   Removes orphaned /etc/guesthouse/proxmox/VMID.conf files whose Proxmox VM config no longer
-#   exists and whose guesthouse-daemon-VMID unit is not active.
+#   exists and whose guesthouse-daemon-VMID unit is not active. With no VM configs at all in
+#   /etc/pve/qemu-server, it removes nothing.
 #
 # Exit codes:
 #   0  Done, or nothing to change now (including when all target VMs are running).
@@ -358,6 +359,15 @@ vm_refresh() {
     return 0
 }
 
+# /etc/pve/qemu-server is this node's own folder in pmxcfs, so it's empty after the node is renamed, with every
+# VM still there under the old name.
+proxmox_lists_a_vm() {
+    for f in "$(file /etc/pve/qemu-server)"/*.conf; do
+        [ -f "$f" ] && return 0
+    done
+    return 1
+}
+
 daemon_is_active() {
     daemon_rc=0
     daemon_state=$(systemctl is-active "guesthouse-daemon-$1" 2>/dev/null) || daemon_rc=$?
@@ -414,6 +424,12 @@ vm_cleanup() {
     refresh_guards
     plan='' notes='' by_hand='' cleanup_items=''
     vmids=$(list_conf_vmids)
+    if [ -n "$vmids" ] && ! proxmox_lists_a_vm; then
+        host_by_hand "Proxmox lists no VMs in /etc/pve/qemu-server, and /etc/guesthouse/proxmox has files for VMs $(printf '%s' "$vmids" | tr '\n' ' ' | sed 's/ $//'), so none is removed. After a node is renamed, /etc/pve/qemu-server is empty while the VMs' configs stay under /etc/pve/nodes/OLD-NAME/qemu-server. Check qm list and /etc/pve/nodes. If this host has no VMs, remove those files by hand."
+        print_plan
+        say "Nothing was changed."
+        return 1
+    fi
     for id in $vmids; do
         [ ! -e "$(file "/etc/pve/qemu-server/$id.conf")" ] || continue
         gh_conf=$(file "/etc/guesthouse/proxmox/$id.conf")

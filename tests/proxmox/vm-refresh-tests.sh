@@ -377,6 +377,26 @@ test_vm_cleanup_refuses_when_pmxcfs_not_running() {
     [ -f "$R/etc/guesthouse/proxmox/101.conf" ] || fail "removed 101.conf when pmxcfs was down"
 }
 
+# After a node is renamed, pmxcfs runs and /etc/pve/qemu-server is empty, and every file here would seem orphaned.
+test_vm_cleanup_removes_nothing_when_proxmox_lists_no_vms() {
+    make_refresh_stand_ins
+    printf 'user=alice\nslot=2\nram=6G\nmachine=win102\ndaemon_env=\n' >"$R/etc/guesthouse/proxmox/102.conf"
+    rm -f "$R/etc/pve/qemu-server/101.conf"
+
+    run_vm_cleanup --dry-run
+    exit_was 1
+    said "Proxmox lists no VMs in /etc/pve/qemu-server, and /etc/guesthouse/proxmox has files for VMs 101 102, so none is removed."
+    said "/etc/pve/nodes"
+    not_said "The plan, as root:"
+
+    run_vm_cleanup --yes
+    exit_was 1
+    said "Nothing was changed."
+    [ -f "$R/etc/guesthouse/proxmox/101.conf" ] && [ -f "$R/etc/guesthouse/proxmox/102.conf" ] ||
+        fail "it removed files while Proxmox listed no VMs"
+    [ ! -e "$R/var/log/guesthouse-pve.log" ] || fail "it logged a cleanup"
+}
+
 test_vm_refresh_never_overwrites_custom_hookscript() {
     make_refresh_stand_ins
     printf 'user=alice\nslot=1\nram=8G\nmachine=win101\ndaemon_env=\n' >"$R/etc/guesthouse/proxmox/101.conf"
