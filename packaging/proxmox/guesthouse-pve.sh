@@ -11,6 +11,8 @@
 #                [--card PCI] [--cores N] [--ram GIB] [--disk GIB] [--storage STORAGE] [--network nat|bridge]
 #                [--rdp-port PORT] [--agent-port PORT] [--bridge BRIDGE] [--prepare|--finish]
 #                [--windows-server-index INDEX] [--pool-full-ok] [--dry-run] [--yes]
+#        packaging/proxmox/guesthouse-pve.sh vm refresh [VMID | --all] [--dry-run] [--yes]
+#        packaging/proxmox/guesthouse-pve.sh vm cleanup [--dry-run] [--yes]
 #        packaging/proxmox/guesthouse-pve.sh lxc --ctid ID --device /dev/dri/renderD128 --gid GID [--dry-run|--confirm|--apply]
 #        packaging/proxmox/guesthouse-pve.sh setup
 #        packaging/proxmox/guesthouse-pve.sh setup --menu

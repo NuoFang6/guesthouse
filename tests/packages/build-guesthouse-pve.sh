@@ -59,6 +59,7 @@ wanted=$(cat <<'EOF'
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-linux.py
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-create.py
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-menu.sh
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-vm-refresh.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-windows-server.py
 -rw-r--r-- ./usr/share/guesthouse-pve/linux-guest.tar
 -rw-r--r-- ./usr/share/doc/guesthouse-pve/copyright
