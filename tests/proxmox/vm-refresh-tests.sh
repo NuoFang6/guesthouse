@@ -68,6 +68,7 @@ if [ -n "\$is_dry" ]; then
     if [ -e "$S/flip-running-\$vmid" ]; then
         printf '%s running\n' "\$vmid" >>"$S/vm-states"
     fi
+    [ ! -f "$S/setup-says-\$vmid" ] || cat "$S/setup-says-\$vmid"
     printf 'qm set %s --memory 8192 --balloon 0 --hookscript %s:snippets/%s --args ...\n' "\$vmid" "\$storage" "\$hook_name"
     exit 0
 fi
@@ -150,6 +151,18 @@ EOF
         fail "hookscript wasn't updated"
     grep -q 'vm refresh 101: done\.' "$R/var/log/guesthouse-pve.log" || fail "log missing completion entry"
     grep -q 'vm refresh 101: previous conf:' "$R/var/log/guesthouse-pve.log" || fail "log missing previous conf"
+}
+
+# setup-vm.sh moves a switch of the user's from daemon_env= to extra_daemon_env=, and the plan says which.
+test_vm_refresh_shows_the_words_moved_to_extra_daemon_env() {
+    make_refresh_stand_ins
+    printf 'user=alice\nslot=1\nram=8G\nmachine=win11\ndaemon_env=GUESTHOUSE_AMD_CARD=0000:c4:00.0 GUESTHOUSE_AMD_GIVE_WAY=1\n' \
+        >"$R/etc/guesthouse/proxmox/101.conf"
+    echo "note: moving GUESTHOUSE_AMD_GIVE_WAY=1 from daemon_env= to extra_daemon_env=, as guesthouse-vm command doesn't print it." \
+        >"$S/setup-says-101"
+    run_vm_refresh 101 --dry-run
+    exit_was 2
+    said "Moves GUESTHOUSE_AMD_GIVE_WAY=1 from daemon_env= to extra_daemon_env=."
 }
 
 test_vm_refresh_falls_back_to_comment_for_older_conf() {

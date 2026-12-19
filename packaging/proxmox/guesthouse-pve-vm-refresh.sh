@@ -236,6 +236,9 @@ plan_refresh_vm() {
     esac
     [ -z "$r_machine_from_comment" ] || details="$details Records machine=$r_machine in /etc/guesthouse/proxmox/$vmid.conf."
     [ -z "$r_extra_env" ] || details="$details Preserves extra_daemon_env=$r_extra_env."
+    r_carried=$(printf '%s\n' "$preview" |
+        sed -n 's/^note: moving \(.*\) from daemon_env= to extra_daemon_env=, .*/\1/p' | head -n 1)
+    [ -z "$r_carried" ] || details="$details Moves $r_carried from daemon_env= to extra_daemon_env=."
     [ -z "$r_daemon" ] || details="$details Preserves custom daemon=$r_daemon."
 
     what="Refresh VM $vmid ($r_machine): $cmd_summary.$details"

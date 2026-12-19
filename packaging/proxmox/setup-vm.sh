@@ -22,7 +22,8 @@
 #
 # It can run again, after an update of Guesthouse or with other options. It only changes the GPU's words in
 # args:, and leaves the rest of the line as it was. Any extra_daemon_env= and custom daemon= already in
-# /etc/guesthouse/proxmox/VMID.conf are preserved.
+# /etc/guesthouse/proxmox/VMID.conf are preserved, and a word on daemon_env= that guesthouse-vm command no longer
+# prints moves to extra_daemon_env=.
 set -eu
 
 CONF_DIR=/etc/guesthouse/proxmox
@@ -200,6 +201,7 @@ main() {
         XDG_RUNTIME_DIR="/run/user/$uid" GUESTHOUSE_PROGRAM="$program" "$program/guesthouse-vm" command "$machine") ||
         die "guesthouse-vm command $machine failed."
     make_words
+    carry_daemon_env
     write_conf
     make_args
 
@@ -358,11 +360,13 @@ EOF
 read_existing_conf() {
     existing_daemon=''
     extra_daemon_env=''
+    old_daemon_env=''
     [ -f "$CONF_DIR/$vmid.conf" ] || return 0
     [ -r "$CONF_DIR/$vmid.conf" ] || die "cannot read $CONF_DIR/$vmid.conf."
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in
             daemon=*) existing_daemon=${line#daemon=} ;;
+            daemon_env=*) old_daemon_env=${line#daemon_env=} ;;
             extra_daemon_env=*) extra_daemon_env=${line#extra_daemon_env=} ;;
         esac
     done <"$CONF_DIR/$vmid.conf"
@@ -381,20 +385,50 @@ read_existing_conf() {
         *[![:space:]]*)
             set -f
             for word in $extra_daemon_env; do
-                printf '%s\n' "$word" | grep -Eqx 'GUESTHOUSE_[A-Z0-9_]+=[A-Za-z0-9_@%+=:,./-]*' || {
-                    set +f
-                    die "$CONF_DIR/$vmid.conf has extra_daemon_env with $word, and only GUESTHOUSE_NAME=VALUE words, with no quotes or spaces, go there."
-                }
-                case $word in
-                    GUESTHOUSE_SLOT=* | GUESTHOUSE_RAM=* | GUESTHOUSE_RAM_FILE=* | GUESTHOUSE_WINDOW_FILE=* | GUESTHOUSE_PVE_*)
-                        set +f
-                        die "$CONF_DIR/$vmid.conf has extra_daemon_env with reserved variable ${word%%=*}." ;;
+                word_rc=0
+                env_word "$word" || word_rc=$?
+                case $word_rc in
+                    1) die "$CONF_DIR/$vmid.conf has extra_daemon_env with $word, and only GUESTHOUSE_NAME=VALUE words, with no quotes or spaces, go there." ;;
+                    2) die "$CONF_DIR/$vmid.conf has extra_daemon_env with reserved variable ${word%%=*}." ;;
                 esac
             done
             set +f
             ;;
         *) extra_daemon_env='' ;;
     esac
+}
+
+# Whether $1 is a word the hookscript passes on to the daemon: a plain GUESTHOUSE_NAME=VALUE, with no quotes or
+# spaces. It ends with 2 for a name the hookscript sets for each VM itself.
+env_word() {
+    printf '%s\n' "$1" | grep -Eqx 'GUESTHOUSE_[A-Z0-9_]+=[A-Za-z0-9_@%+=:,./-]*' || return 1
+    case $1 in
+        GUESTHOUSE_SLOT=* | GUESTHOUSE_RAM=* | GUESTHOUSE_RAM_FILE=* | GUESTHOUSE_WINDOW_FILE=* | GUESTHOUSE_PVE_*) return 2 ;;
+    esac
+}
+
+# Switches of the user's on daemon_env=, where the docs put them before there was extra_daemon_env=, move to
+# extra_daemon_env=, as daemon_env= is written anew from what guesthouse-vm command prints. A name it prints, or
+# that extra_daemon_env= has already, keeps the value that one has.
+carry_daemon_env() {
+    carried=''
+    set -f
+    for word in $old_daemon_env; do
+        case " $daemon_env $extra_daemon_env " in
+            *" ${word%%=*}="*) continue ;;
+        esac
+        word_rc=0
+        env_word "$word" || word_rc=$?
+        case $word_rc in
+            1) die "$CONF_DIR/$vmid.conf has $word on daemon_env=, which can't move to extra_daemon_env=, as only GUESTHOUSE_NAME=VALUE words, with no quotes or spaces, go there. Take it out or put it right, and run this again." ;;
+            2) die "$CONF_DIR/$vmid.conf has ${word%%=*} on daemon_env=, which the hookscript sets for each VM. Take it out, and run this again." ;;
+        esac
+        carried="${carried:+$carried }$word"
+    done
+    set +f
+    [ -n "$carried" ] || return 0
+    extra_daemon_env="${extra_daemon_env:+$extra_daemon_env }$carried"
+    say "note: moving $carried from daemon_env= to extra_daemon_env=, as guesthouse-vm command doesn't print it."
 }
 
 write_conf() {

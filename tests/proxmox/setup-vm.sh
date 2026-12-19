@@ -285,6 +285,48 @@ test_existing_extra_daemon_env_and_custom_daemon_are_preserved() {
         { expect "extra_daemon_env= wasn't preserved verbatim"; return 1; }
 }
 
+# A host that followed the docs before extra_daemon_env= has its switches on daemon_env=, which is written anew.
+test_a_switch_on_daemon_env_moves_to_extra_daemon_env() {
+    mkdir -p "$T/conf-carry"
+    printf 'user=alice\nslot=1\nram=8G\ndaemon_env=GUESTHOUSE_AMD_CARD=0000:01:00.0 GUESTHOUSE_AMD_GIVE_WAY=1 GUESTHOUSE_VRAM=2G GUESTHOUSE_AMD_VIDEO=1\nextra_daemon_env=GUESTHOUSE_VRAM=4G\n' \
+        >"$T/conf-carry/101.conf"
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        CONF_DIR=$2 vmid=101 user=alice slot=1 ram=8G machine=win11
+        read_existing_conf
+        daemon_env=GUESTHOUSE_AMD_CARD=0000:c4:00.0
+        carry_daemon_env
+        write_conf
+        printf "%s\n" "$conf_text"
+    ' sh "$T/functions.sh" "$T/conf-carry" >"$T/out" 2>&1 || status=$?
+    [ "$status" -eq 0 ] || { expect "exit $status, not 0"; return 1; }
+    grep -qx 'daemon_env=GUESTHOUSE_AMD_CARD=0000:c4:00.0' "$T/out" ||
+        { expect "the printed card didn't win over the old one"; return 1; }
+    grep -qx 'extra_daemon_env=GUESTHOUSE_VRAM=4G GUESTHOUSE_AMD_GIVE_WAY=1 GUESTHOUSE_AMD_VIDEO=1' "$T/out" ||
+        { expect "the user's switches didn't move to extra_daemon_env="; return 1; }
+    grep -qF 'note: moving GUESTHOUSE_AMD_GIVE_WAY=1 GUESTHOUSE_AMD_VIDEO=1 from daemon_env= to extra_daemon_env=' "$T/out" ||
+        { expect "it didn't say what moved"; return 1; }
+}
+
+test_a_word_on_daemon_env_that_cant_move_is_refused() {
+    mkdir -p "$T/conf-carry-bad"
+    local bad
+    for bad in 'PATH=/tmp' 'GUESTHOUSE_X=$(id)' 'GUESTHOUSE_X="1"' 'GUESTHOUSE_RAM=16G' 'GUESTHOUSE_PVE_ROOT=/tmp'; do
+        printf 'user=alice\nslot=1\nram=8G\ndaemon_env=GUESTHOUSE_AMD_CARD=0000:c4:00.0 %s\n' "$bad" >"$T/conf-carry-bad/101.conf"
+        status=0
+        "$SHELL_UNDER_TEST" -c '
+            . "$1"
+            CONF_DIR=$2 vmid=101
+            read_existing_conf
+            daemon_env=GUESTHOUSE_AMD_CARD=0000:c4:00.0
+            carry_daemon_env
+        ' sh "$T/functions.sh" "$T/conf-carry-bad" >"$T/out" 2>&1 || status=$?
+        [ "$status" -ne 0 ] || { expect "it moved $bad to extra_daemon_env="; return 1; }
+        grep -qF 'on daemon_env=' "$T/out" || { expect "it didn't say why for $bad"; return 1; }
+    done
+}
+
 test_corrupt_existing_extra_daemon_env_is_refused() {
     mkdir -p "$T/conf-bad"
     for bad in 'PATH=/tmp' 'GUESTHOUSE_VRAM="4G"' 'GUESTHOUSE_VRAM=4G;id' 'GUESTHOUSE_VRAM=$(id)' 'GUESTHOUSE_=1'; do
