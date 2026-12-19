@@ -270,6 +270,10 @@ impl Policy for Controller {
     fn write(tid: u64, mask: &Vec<u32>) -> bool {
         !mask.is_empty() && taskset(tid, &cpu_list(mask))
     }
+    /// QEMU's own thread keeps the set its vCPUs had before any worker, as none writes to it.
+    fn original(process: &Path, _: &Vec<u32>) -> Option<Vec<u32>> {
+        allowed(process)
+    }
     fn targets(
         &mut self,
         context: &Context,
@@ -278,12 +282,15 @@ impl Policy for Controller {
         elapsed: Duration,
     ) -> Result<(Vec<Vec<u32>>, String), String> {
         let choice = machine.cpu_placement;
-        let first = &threads[0].original;
-        if threads.iter().any(|t| &t.original != first) {
-            return Err("Existing per-thread assignments take precedence".into());
+        if self.eligible.is_empty() {
+            let now: Vec<_> = threads.iter().map(|t| Self::read(&t.path)).collect();
+            if now.iter().any(|mask| mask != &now[0]) {
+                return Err("Existing per-thread assignments take precedence".into());
+            }
         }
+        // The full set is QEMU's, not what the vCPUs have now, as a killed worker may have narrowed it.
         if self.refresh == 0 || elapsed > LONGEST_SAMPLE {
-            self.look(context, machine, first)?;
+            self.look(context, machine, &threads[0].original)?;
         }
         self.refresh -= 1;
         let wanted = if choice.automatic && !self.cache.is_empty() {
@@ -440,6 +447,47 @@ mod tests {
             Some("Capped at 254 vCPUs, the most a VM can have")
         );
         assert_eq!(topology(&huge, &mac), (64, true));
+    }
+
+    const THIS_VM: u32 = 40;
+
+    /// This VM's QEMU with its own thread on `own`, and `vcpus` threads on `on`.
+    fn this_vm(ctx: &mut Context, own: &str, vcpus: u32, on: &str) {
+        let qmp =
+            format!("unix:{}/{},server=on", ctx.run_folder(None).display(), crate::monitor::MAIN_SOCKET);
+        let qemu = ctx.paths.qemu.display().to_string();
+        crate::processes::stand_in::fake_process(ctx, THIS_VM, &[&qemu, "-qmp", &qmp], &[], "");
+        fs::write(ctx.processes.join(format!("{THIS_VM}/status")), format!("Cpus_allowed_list:\t{own}\n"))
+            .unwrap();
+        let mut answer = Vec::new();
+        for index in 0..vcpus {
+            let tid = THIS_VM + 1 + index;
+            let task = ctx.processes.join(format!("{THIS_VM}/task/{tid}"));
+            fs::create_dir_all(&task).unwrap();
+            fs::write(task.join("status"), format!("Cpus_allowed_list:\t{on}\n")).unwrap();
+            let stat =
+                format!("{tid} (CPU {index}/KVM) S 1 {tid} {tid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 7 1 2");
+            fs::write(task.join("stat"), stat).unwrap();
+            answer.push(serde_json::json!({"cpu-index": index, "thread-id": tid}));
+        }
+        let answer = Some(serde_json::json!({ "return": answer }));
+        ctx.monitor = std::sync::Arc::new(crate::monitor::stand_in::RecordingMonitor::answering(answer));
+    }
+
+    #[test]
+    fn a_worker_after_a_killed_one_starts_from_the_full_set() {
+        let scratch = crate::testing::Scratch::new();
+        let mut ctx = paired(&scratch, 16, 8);
+        let mut machine = Machine::new("win", "Win", "disk", "vars");
+        machine.cpu_placement = Placement { entire_cpu: true, automatic: true };
+        // The worker before narrowed the vCPUs to the larger L3 and was killed.
+        this_vm(&mut ctx, "0-31", 4, "0-7,16-23");
+        let threads = vcpu_control::identify::<Controller>(&ctx, THIS_VM).unwrap();
+        let all: Vec<u32> = (0..32).collect();
+        assert!(threads.iter().all(|thread| thread.original == all), "what goes back at the end");
+        let (masks, why) =
+            Controller::default().targets(&ctx, &machine, &threads, Duration::from_secs(1)).unwrap();
+        assert_eq!((masks, why.as_str()), (vec![all; 4], "4 vCPUs · 32 eligible threads · No load sample"));
     }
 
     /// Another VM, in the second slot, each of whose threads has one of `cpus` to itself.

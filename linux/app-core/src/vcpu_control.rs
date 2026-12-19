@@ -22,6 +22,11 @@ pub(crate) trait Policy: Default {
     fn enabled(machine: &Machine) -> bool;
     fn read(task: &Path) -> Option<Self::Value>;
     fn write(tid: u64, value: &Self::Value) -> bool;
+    /// What a thread goes back to at the end, from QEMU's process and what the thread has now. A
+    /// killed worker leaves its own values behind, so a policy that can tell otherwise says here.
+    fn original(_process: &Path, current: &Self::Value) -> Option<Self::Value> {
+        Some(current.clone())
+    }
     /// Return the target for each original thread and a short explanation for Hardware.
     fn targets(
         &mut self,
@@ -44,8 +49,9 @@ fn stamp(path: &Path) -> Option<u64> {
     start_time(&fs::read_to_string(path.join("stat")).ok()?)
 }
 
-fn identify<P: Policy>(context: &Context, pid: u32) -> Option<Vec<Thread<P::Value>>> {
-    let tasks = context.processes.join(pid.to_string()).join("task");
+pub(crate) fn identify<P: Policy>(context: &Context, pid: u32) -> Option<Vec<Thread<P::Value>>> {
+    let process = context.processes.join(pid.to_string());
+    let tasks = process.join("task");
     let answer = context.ask_monitor(None, &Qmp::bare("query-cpus-fast"))?;
     let count = answer["return"].as_array()?.len();
     let mut ids = vcpu_threads(&answer, &host_threads(&tasks));
@@ -62,8 +68,9 @@ fn identify<P: Policy>(context: &Context, pid: u32) -> Option<Vec<Thread<P::Valu
             }
             let path = tasks.join(tid.to_string());
             let start = stamp(&path)?;
-            let original = P::read(&path)?;
-            Some(Thread { path, tid, start, applied: original.clone(), original })
+            let current = P::read(&path)?;
+            let original = P::original(&process, &current)?;
+            Some(Thread { path, tid, start, applied: current, original })
         })
         .collect()
 }
