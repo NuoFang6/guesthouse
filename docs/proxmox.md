@@ -258,6 +258,12 @@ hookscript snippet stay current. Running or paused VMs are skipped. User-maintai
 `/etc/guesthouse/proxmox/VMID.conf` files that have no matching `/etc/pve/qemu-server/VMID.conf`
 and no active `guesthouse-daemon-VMID` unit, freeing their daemon slots.
 
+What ran, from a build of `guesthouse-pve` 0.22.0-1: on a nested Proxmox VE 9.3.1 host, kernel
+7.0.14-30-pve, `vm cleanup --dry-run` and then `--yes` removed an orphaned file and kept the others.
+On a Proxmox VE 9 host with a Radeon 780M, kernel 7.0.14-34-pve and `guesthouse` 0.22.0-1,
+`setup-vm.sh` and `vm refresh` kept a Windows 11 VM's `extra_daemon_env=GUESTHOUSE_VRAM=4G`. At its
+next start the daemon had it, and Windows showed 4096 MB of dedicated memory.
+
 ## Why its own pve-qemu-kvm
 
 Proxmox starts every VM with `/usr/bin/qemu-system-x86_64` from its package `pve-qemu-kvm`, and a VM can't name another one. Proxmox's QEMU knows nothing of GPU-PV. Guesthouse's own QEMU has the devices, but none of Proxmox's patches: its backup, its machine types and the rest that `qemu-server` expects. And the devices can't be added from outside, as a VMBus device has to be inside QEMU's process, and Proxmox builds QEMU without modules.
@@ -471,5 +477,5 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 - Linux guests with the Windows GPU-PV devices. Linux on AMD native context uses virtio-gpu instead.
 - A release's daemon between 0.7.1 and 0.7.4, and any `pve-qemu-kvm` other than the ones above.
 - A remote desktop session on 0.7.5's daemon with the video switches. Its codec probe ran, a session hasn't yet.
-- `guesthouse-pve vm refresh` and `guesthouse-pve vm cleanup` on a live Proxmox host. They have run in offline host tests and Debian 13 containers so far.
+- `guesthouse-pve vm refresh --all` on a live host, and what `vm refresh` and `vm cleanup` gained after the runs in [refreshing and cleaning up VMs](#refreshing-and-cleaning-up-vms): leaving a reused VM ID alone, refusing an empty `/etc/pve/qemu-server`, and moving words from `daemon_env=` to `extra_daemon_env=`.
 - More than a few days' running.
