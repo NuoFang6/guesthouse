@@ -13,6 +13,20 @@ use std::time::Duration;
 
 pub const WATCH: &str = "cpu-placement-watch";
 
+/// The threads of a core that SMT splits in two.
+const PAIR: usize = 2;
+/// A sample is taken this long after the one before. Shorter or longer is stale, as across suspend.
+const SHORTEST_SAMPLE: Duration = Duration::from_millis(500);
+const LONGEST_SAMPLE: Duration = Duration::from_secs(3);
+/// Narrow after this many samples in a row below this share of the larger L3 group's capacity.
+const QUIET_SAMPLES: u8 = 8;
+const QUIET_BELOW: f64 = 0.8;
+/// Widen after this many samples in a row above this share.
+const BUSY_SAMPLES: u8 = 2;
+const BUSY_ABOVE: f64 = 0.9;
+/// Look again for threads other VMs took or freed every this many samples.
+const REFRESH_SAMPLES: u8 = 5;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Placement {
@@ -93,7 +107,7 @@ pub(crate) fn topology(context: &Context, machine: &Machine) -> (u32, bool) {
     }
     let allowed = available(context);
     let groups = cores_of(&context.cpus, &allowed);
-    let pairs = !groups.is_empty() && groups.iter().all(|g| g.len() == 2);
+    let pairs = !groups.is_empty() && groups.iter().all(|g| g.len() == PAIR);
     (allowed.len() as u32, pairs)
 }
 
@@ -131,18 +145,18 @@ impl Demand {
         let prior = self.previous;
         self.previous = runtime;
         let used = prior.zip(runtime).and_then(|(old, new)| new.checked_sub(old));
-        let seconds = elapsed.as_secs_f64();
-        let Some(ns) = used.filter(|_| capacity > 0 && (0.5..=3.).contains(&seconds)) else {
+        let fresh = (SHORTEST_SAMPLE..=LONGEST_SAMPLE).contains(&elapsed);
+        let Some(ns) = used.filter(|_| capacity > 0 && fresh) else {
             *self = Self { previous: runtime, ..Default::default() };
             return false;
         };
-        let fraction = ns as f64 / 1e9 / seconds / capacity as f64;
-        self.quiet = if fraction < 0.8 { self.quiet.saturating_add(1) } else { 0 };
-        self.busy = if fraction > 0.9 { self.busy.saturating_add(1) } else { 0 };
-        if self.quiet >= 8 {
+        let fraction = ns as f64 / elapsed.as_nanos() as f64 / capacity as f64;
+        self.quiet = if fraction < QUIET_BELOW { self.quiet.saturating_add(1) } else { 0 };
+        self.busy = if fraction > BUSY_ABOVE { self.busy.saturating_add(1) } else { 0 };
+        if self.quiet >= QUIET_SAMPLES {
             self.narrow = true
         }
-        if self.busy >= 2 {
+        if self.busy >= BUSY_SAMPLES {
             self.narrow = false
         }
         self.narrow
@@ -181,7 +195,7 @@ impl Policy for Controller {
         if threads.iter().any(|t| &t.original != first) {
             return Err("Existing per-thread assignments take precedence".into());
         }
-        if self.refresh == 0 || elapsed > Duration::from_secs(3) {
+        if self.refresh == 0 || elapsed > LONGEST_SAMPLE {
             let mut eligible = available(context);
             eligible.retain(|cpu| first.contains(cpu));
             if eligible.is_empty() {
@@ -196,7 +210,7 @@ impl Policy for Controller {
                     self.cache.clear()
                 }
             }
-            self.refresh = 5;
+            self.refresh = REFRESH_SAMPLES;
         }
         self.refresh -= 1;
         let runtime = if choice.automatic && !self.cache.is_empty() {
@@ -234,7 +248,7 @@ mod tests {
             let mut rule = Demand::default();
             let mut time = 0;
             let second = Duration::from_secs(1);
-            for _ in 0..8 {
+            for _ in 0..QUIET_SAMPLES {
                 assert!(!rule.sample(Some(time), second, capacity));
                 time += capacity as u64 * 700_000_000;
             }
