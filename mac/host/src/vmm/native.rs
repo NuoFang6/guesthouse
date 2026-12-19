@@ -214,6 +214,43 @@ impl VmmControl for NativeControl {
     }
 }
 
+/// Environment variable forcing ACPI tables on native `guesthouse-vmm` for Linux testing (`1` enables).
+pub const VMM_ACPI_ENV: &str = "GUESTHOUSE_VMM_ACPI";
+/// Environment variable selecting `guesthouse-vmm`'s built-in TPM 2.0 backend instead of `swtpm` (`1` enables).
+pub const VMM_TPM_BUILTIN_ENV: &str = "GUESTHOUSE_VMM_TPM_BUILTIN";
+/// Profil B PCI slot (`00:06.0`/`00:06.1`) used by Windows (`ruxnwddm`) on native `guesthouse-vmm`.
+pub const WINDOWS_PVG_SLOT: &str = "0x06";
+/// Profil B PCI slot (`00:10.0`/`00:10.1`) used by Linux on native `guesthouse-vmm`.
+pub const LINUX_PVG_SLOT: &str = "0x10";
+/// SMBIOS Type 11 OEM string telling Linux cloud-init to read the NoCloud seed disc.
+const NOCLOUD_SMBIOS_OEM: &str = "ds=nocloud";
+
+fn env_flag_enabled(raw: Option<&str>) -> bool {
+    matches!(raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "on" | "yes"))
+}
+
+/// Returns whether `GUESTHOUSE_VMM_TPM_BUILTIN` explicitly requests built-in TPM 2.0 emulation.
+pub fn tpm_builtin_from_env() -> bool {
+    env_flag_enabled(std::env::var(VMM_TPM_BUILTIN_ENV).ok().as_deref())
+}
+
+/// Returns whether native `guesthouse-vmm` should attach the Kosm-Bus Profil B PCIe hub
+/// (`00:10.1` on Linux, `00:06.1` on Windows). Enabled by default for Linux and Windows;
+/// opt-out via `GUESTHOUSE_KOSM_BUS=0`.
+pub fn kosm_bus_for(kind: &str) -> bool {
+    kosm_bus_for_with_override(kind, std::env::var(launch::KOSM_BUS_ENV).ok().as_deref())
+}
+
+pub(crate) fn kosm_bus_for_with_override(kind: &str, env_override: Option<&str>) -> bool {
+    if kind != launch::LINUX && kind != launch::WINDOWS {
+        return false;
+    }
+    !matches!(
+        env_override.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
 /// Native `guesthouse-vmm` CLI launch builder.
 #[derive(Debug, Clone)]
 pub struct NativeLaunch<'a> {
@@ -237,6 +274,20 @@ impl<'a> NativeLaunch<'a> {
     pub fn build_args(&self) -> Vec<String> {
         command_args(self.launch, self.run_dir, self.fsd_bin, self.kosm_services)
     }
+
+    /// Alias for [`Self::build_args`].
+    pub fn command_args(&self) -> Vec<String> {
+        self.build_args()
+    }
+}
+
+/// Pure host/env inputs for [`command_args_with_env`], avoiding process env reads in unit tests.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct NativeArgsEnv<'a> {
+    pub host_ram_mb: u64,
+    pub hostmem_env: Option<&'a str>,
+    pub acpi_env: Option<&'a str>,
+    pub tpm_builtin_env: Option<&'a str>,
 }
 
 /// Builds the frozen CLI arguments for launching native `guesthouse-vmm` for `launch` in `run_dir`.
@@ -248,9 +299,23 @@ pub fn command_args(
 ) -> Vec<String> {
     let host_ram_mb = crate::telemetry::host_total_memory_bytes() / (1024 * 1024);
     let hostmem_env = std::env::var(launch::HOSTMEM_ENV).ok();
-    command_args_with_host_ram(launch, run_dir, fsd_bin, kosm_services, host_ram_mb, hostmem_env.as_deref())
+    let acpi_env = std::env::var(VMM_ACPI_ENV).ok();
+    let tpm_builtin_env = std::env::var(VMM_TPM_BUILTIN_ENV).ok();
+    command_args_with_env(
+        launch,
+        run_dir,
+        fsd_bin,
+        kosm_services,
+        NativeArgsEnv {
+            host_ram_mb,
+            hostmem_env: hostmem_env.as_deref(),
+            acpi_env: acpi_env.as_deref(),
+            tpm_builtin_env: tpm_builtin_env.as_deref(),
+        },
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn command_args_with_host_ram(
     launch: &Launch,
     run_dir: &Path,
@@ -258,6 +323,22 @@ pub(crate) fn command_args_with_host_ram(
     kosm_services: KosmBusServices,
     host_ram_mb: u64,
     hostmem_env: Option<&str>,
+) -> Vec<String> {
+    command_args_with_env(
+        launch,
+        run_dir,
+        fsd_bin,
+        kosm_services,
+        NativeArgsEnv { host_ram_mb, hostmem_env, acpi_env: None, tpm_builtin_env: None },
+    )
+}
+
+pub(crate) fn command_args_with_env(
+    launch: &Launch,
+    run_dir: &Path,
+    fsd_bin: Option<&Path>,
+    kosm_services: KosmBusServices,
+    env: NativeArgsEnv<'_>,
 ) -> Vec<String> {
     let mut args = Vec::new();
     let mut push = |flag: &str, value: String| {
@@ -267,9 +348,10 @@ pub(crate) fn command_args_with_host_ram(
     let bool01 = |v: bool| if v { "1".to_owned() } else { "0".to_owned() };
 
     let linux = launch.kind == launch::LINUX;
+    let windows = launch.kind == launch::WINDOWS;
     let graphics_enabled = !launch.host_socket.as_os_str().is_empty();
 
-    let fs_share = if kosm_services.fs {
+    let fs_share = if linux && kosm_services.fs {
         match &launch.shared_folder {
             Some(share @ SharedFolder { way: ShareWay::VirtioFs { .. }, .. }) => Some(share),
             _ => None,
@@ -282,6 +364,14 @@ pub(crate) fn command_args_with_host_ram(
         kosm_services.net && launch.network.mode == crate::network::NetworkMode::Nat;
     let kosm_audio_active = kosm_services.audio && launch.sound;
 
+    push("--guest", if windows { "windows" } else { "linux" }.to_owned());
+    let acpi = windows || env_flag_enabled(env.acpi_env);
+    push("--acpi", bool01(acpi));
+    push("--smbios", "1".to_owned());
+    if linux && !launch.manual_linux && launch.answer_disc.is_some() {
+        push("--smbios-oem", NOCLOUD_SMBIOS_OEM.to_owned());
+    }
+
     push("--run-dir", run_dir.display().to_string());
     push("--cpus", launch.cores.to_string());
     push("--memory-mb", launch.memory_mb.to_string());
@@ -292,6 +382,8 @@ pub(crate) fn command_args_with_host_ram(
     for extra in &launch.extra_disks {
         push("--disk", extra.path.display().to_string());
     }
+    let disk_controller = if linux && launch.system_disk_virtio { "virtio" } else { "nvme" };
+    push("--disk-controller", disk_controller.to_owned());
     push("--disk-serial", "win0".to_owned());
     push("--disk-queues", launch.cores.clamp(1, 4).to_string());
     let flush = match launch.disk_flush {
@@ -302,7 +394,7 @@ pub(crate) fn command_args_with_host_ram(
     push("--disk-flush", flush.to_owned());
     push("--disk-nocache", "0".to_owned());
 
-    if launch.host_swap_mb > 0 {
+    if linux && launch.host_swap_mb > 0 {
         push("--ram-swap-mb", launch.host_swap_mb.to_string());
     }
 
@@ -336,11 +428,25 @@ pub(crate) fn command_args_with_host_ram(
         }
     }
 
-    push("--tso", bool01(launch.tso));
-    push("--balloon", bool01(launch.memory_give_back));
+    push("--tso", bool01(linux && launch.tso));
+    push("--balloon", bool01(linux && launch.memory_give_back));
     push("--console-log", run_dir.join("serial.log").display().to_string());
     push("--vmm-sock", run_dir.join(super::NATIVE_CONTROL_SOCKET).display().to_string());
     push("--pid-file", run_dir.join(super::NATIVE_PID_FILE).display().to_string());
+
+    if env_flag_enabled(env.tpm_builtin_env) {
+        push("--tpm-builtin", "1".to_owned());
+    } else if let Some(tpm_socket) = &launch.tpm_socket {
+        let sock = if tpm_socket.parent() == Some(launch.run_dir.as_path()) {
+            run_dir
+                .join(tpm_socket.file_name().unwrap_or_else(|| OsStr::new(crate::security::TPM_SOCKET)))
+        } else {
+            tpm_socket.clone()
+        };
+        push("--tpm-socket", sock.display().to_string());
+    }
+
+    push("--pvg-slot", if windows { WINDOWS_PVG_SLOT } else { LINUX_PVG_SLOT }.to_owned());
 
     if graphics_enabled {
         let pvg_socket = if launch.host_socket.parent() == Some(launch.run_dir.as_path()) {
@@ -359,8 +465,8 @@ pub(crate) fn command_args_with_host_ram(
             launch.memory_mb,
             launch.host_swap_mb,
             explicit,
-            host_ram_mb,
-            hostmem_env,
+            env.host_ram_mb,
+            env.hostmem_env,
         );
         push("--pvg-hostmem-mb", budget.hostmem_bar2_mb.to_string());
         push("--pvg-kosm-only", "1".to_owned());
@@ -758,7 +864,7 @@ mod tests {
         assert_eq!(args.len() % 2, 0, "all flags take one value: {args:?}");
 
         // Verify zero duplicate single-valued flags.
-        let repeatable = ["--disk", "--hostfwd", "--fw-cfg", "--net-guestfwd"];
+        let repeatable = ["--disk", "--hostfwd", "--fw-cfg", "--net-guestfwd", "--smbios-oem"];
         let mut seen = std::collections::HashSet::new();
         for pair in args.as_chunks::<2>().0 {
             if !repeatable.contains(&pair[0].as_str()) {
@@ -766,12 +872,17 @@ mod tests {
             }
         }
 
+        assert_eq!(flag_values(&args, "--guest"), ["linux"]);
+        assert_eq!(flag_values(&args, "--acpi"), ["0"]);
+        assert_eq!(flag_values(&args, "--smbios"), ["1"]);
+        assert!(flag_values(&args, "--smbios-oem").is_empty());
         assert_eq!(flag_values(&args, "--run-dir"), ["/s/Run/fed"]);
         assert_eq!(flag_values(&args, "--cpus"), ["6"]);
         assert_eq!(flag_values(&args, "--memory-mb"), ["8192"]);
         assert_eq!(flag_values(&args, "--code"), ["/fw/edk2-aarch64-code.fd"]);
         assert_eq!(flag_values(&args, "--vars"), ["/vm/vars.fd"]);
         assert_eq!(flag_values(&args, "--disk"), ["/vm/disk.img", "/vm/data1.img", "/vm/data2.img"]);
+        assert_eq!(flag_values(&args, "--disk-controller"), ["virtio"]);
         assert_eq!(flag_values(&args, "--disk-serial"), ["win0"]);
         assert_eq!(flag_values(&args, "--disk-queues"), ["4"]);
         assert_eq!(flag_values(&args, "--disk-flush"), ["full"]);
@@ -795,8 +906,11 @@ mod tests {
         assert_eq!(flag_values(&args, "--console-log"), ["/s/Run/fed/serial.log"]);
         assert_eq!(flag_values(&args, "--vmm-sock"), ["/s/Run/fed/vmm.sock"]);
         assert_eq!(flag_values(&args, "--pid-file"), ["/s/Run/fed/vmm.pid"]);
+        assert!(flag_values(&args, "--tpm-socket").is_empty());
+        assert!(flag_values(&args, "--tpm-builtin").is_empty());
 
         // PVG-Fwd / Kosmodrom
+        assert_eq!(flag_values(&args, "--pvg-slot"), ["0x10"]);
         assert_eq!(flag_values(&args, "--pvg-socket"), ["/s/Run/fed/host.sock"]);
         assert_eq!(flag_values(&args, "--pvg-rom"), ["/fw/kosmfb.rom"]);
         assert_eq!(flag_values(&args, "--pvg-hostmem-mb"), ["1024"]);
@@ -896,5 +1010,189 @@ mod tests {
         assert_eq!(flag_values(&w_args, "--kosm-bus"), ["input+stream+net"]);
         assert_eq!(flag_values(&w_args, "--mtu"), ["32768"]);
         assert_eq!(flag_values(&w_args, "--net-guestfwd"), ["10.0.2.4:80:/tmp/run/share.sock"]);
+    }
+
+    #[test]
+    fn command_args_emits_full_windows_11_arm64_contract() {
+        use crate::extra_disks::DiskController;
+        use crate::launch::ExtraDiskLaunch;
+        use crate::network::{NetworkMode, NetworkSettings, PortForward, Protocol};
+
+        let win = Launch {
+            kind: launch::WINDOWS.into(),
+            scale: 2,
+            keyboard: None,
+            sound: true,
+            sound_on: true,
+            tso: false,
+            large_mtu: false,
+            memory_give_back: false,
+            host_swap_mb: 0,
+            kosm_input: false,
+            kosm_bus: true,
+            kosm_bus_services: KosmBusServices::default(),
+            kosm_fs_bin: None,
+            kosm_rom: Some("/fw/kosmfb.rom".into()),
+            hostmem_mb: 0,
+            cores: 4,
+            memory_mb: 8192,
+            disk: "/vm/win11/disk.img".into(),
+            disk_flush: DiskFlush::Fsync,
+            system_disk_virtio: false,
+            firmware_code: "/fw/edk2-aarch64-secure-code.fd".into(),
+            firmware_vars: "/vm/win11/vars.fd".into(),
+            stick: None,
+            manual_linux: false,
+            installer: None,
+            disc: None,
+            answer_disc: None,
+            installer_boot: None,
+            modes: vec!["1920x1080@60".into()],
+            frame_name: "guesthouse.win11".into(),
+            run_dir: "/s/Run/win11".into(),
+            control_socket: "/s/Run/win11/vmm.sock".into(),
+            input_socket: "/s/Run/win11/input.sock".into(),
+            remote_socket: "/s/Run/win11/remote.sock".into(),
+            clipboard_socket: "/s/Run/win11/clip.sock".into(),
+            guest_agent_socket: "/s/Run/win11/agent.sock".into(),
+            app_windows_socket: None,
+            host_socket: "/s/Run/win11/host.sock".into(),
+            host_control: "/s/Run/win11/control.sock".into(),
+            shared_folder: None,
+            extra_disks: vec![ExtraDiskLaunch {
+                path: "/vm/win11/games.img".into(),
+                read_only: false,
+                controller: DiskController::Nvme,
+            }],
+            network: NetworkSettings {
+                mode: NetworkMode::Nat,
+                mac: Some("52:54:00:11:22:33".into()),
+                forwards: vec![PortForward { protocol: Protocol::Tcp, host: 3389, guest: 3389 }],
+                bridge_interface: None,
+            },
+            tpm_state: Some("/vm/win11/tpm".into()),
+            tpm_socket: Some("/s/Run/win11/tpm.sock".into()),
+            secure_boot: true,
+            vmm: super::super::VmmPreference::GuesthouseVmm,
+        };
+
+        let run_dir = Path::new("/s/Run/win11");
+        let svc = KosmBusServices::default(); // input+stream
+        let args = command_args_with_env(
+            &win,
+            run_dir,
+            None,
+            svc,
+            NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() },
+        );
+        assert_eq!(args.len() % 2, 0, "all flags take one value: {args:?}");
+
+        let repeatable = ["--disk", "--hostfwd", "--fw-cfg", "--net-guestfwd", "--smbios-oem"];
+        let mut seen = std::collections::HashSet::new();
+        for pair in args.as_chunks::<2>().0 {
+            if !repeatable.contains(&pair[0].as_str()) {
+                assert!(seen.insert(pair[0].as_str()), "duplicate flag {}: {args:?}", pair[0]);
+            }
+        }
+
+        assert_eq!(flag_values(&args, "--guest"), ["windows"]);
+        assert_eq!(flag_values(&args, "--acpi"), ["1"]);
+        assert_eq!(flag_values(&args, "--smbios"), ["1"]);
+        assert!(flag_values(&args, "--smbios-oem").is_empty());
+        assert_eq!(flag_values(&args, "--disk"), ["/vm/win11/disk.img", "/vm/win11/games.img"]);
+        assert_eq!(flag_values(&args, "--disk-controller"), ["nvme"]);
+        assert_eq!(flag_values(&args, "--disk-serial"), ["win0"]);
+        assert_eq!(flag_values(&args, "--disk-queues"), ["4"]);
+        assert_eq!(flag_values(&args, "--pvg-slot"), ["0x06"]);
+        assert_eq!(flag_values(&args, "--pvg-socket"), ["/s/Run/win11/host.sock"]);
+        assert_eq!(flag_values(&args, "--pvg-rom"), ["/fw/kosmfb.rom"]);
+        assert_eq!(flag_values(&args, "--pvg-hostmem-mb"), ["0"]);
+        assert_eq!(flag_values(&args, "--pvg-kosm-only"), ["1"]);
+        assert_eq!(flag_values(&args, "--tpm-socket"), ["/s/Run/win11/tpm.sock"]);
+        assert!(flag_values(&args, "--tpm-builtin").is_empty());
+        assert_eq!(flag_values(&args, "--kosm-bus"), ["input+stream"]);
+        assert_eq!(flag_values(&args, "--hostfwd"), ["tcp:3389:3389"]);
+        assert_eq!(flag_values(&args, "--tso"), ["0"]);
+        assert_eq!(flag_values(&args, "--balloon"), ["0"]);
+        assert!(flag_values(&args, "--ram-swap-mb").is_empty());
+        assert!(flag_values(&args, "--fw-cfg").is_empty());
+
+        // Builtin TPM override switches from --tpm-socket to --tpm-builtin 1.
+        let builtin_args = command_args_with_env(
+            &win,
+            run_dir,
+            None,
+            svc,
+            NativeArgsEnv {
+                host_ram_mb: 32 * 1024,
+                tpm_builtin_env: Some("1"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(flag_values(&builtin_args, "--tpm-builtin"), ["1"]);
+        assert!(flag_values(&builtin_args, "--tpm-socket").is_empty());
+
+        // NativeLaunch::command_args matches command_args().
+        assert_eq!(
+            NativeLaunch::new(&win, run_dir, None, svc).command_args(),
+            command_args(&win, run_dir, None, svc)
+        );
+    }
+
+    #[test]
+    fn command_args_handles_linux_nvme_acpi_override_nocloud_smbios_and_kosm_bus_policy() {
+        let mut lin = linux_desktop_launch();
+        lin.system_disk_virtio = false;
+        lin.answer_disc = Some("/vm/seed.iso".into());
+        lin.manual_linux = false;
+
+        let run_dir = Path::new("/s/Run/fed");
+        let svc = KosmBusServices::default();
+
+        // Linux with !system_disk_virtio uses NVMe, --pvg-slot 0x10, --acpi 0 by default,
+        // and emits NoCloud SMBIOS OEM string when answer_disc is attached.
+        let args = command_args_with_env(
+            &lin,
+            run_dir,
+            None,
+            svc,
+            NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() },
+        );
+        assert_eq!(flag_values(&args, "--guest"), ["linux"]);
+        assert_eq!(flag_values(&args, "--acpi"), ["0"]);
+        assert_eq!(flag_values(&args, "--smbios"), ["1"]);
+        assert_eq!(flag_values(&args, "--smbios-oem"), ["ds=nocloud"]);
+        assert_eq!(flag_values(&args, "--disk-controller"), ["nvme"]);
+        assert_eq!(flag_values(&args, "--pvg-slot"), ["0x10"]);
+
+        // GUESTHOUSE_VMM_ACPI=1 enables ACPI for Linux testing.
+        let acpi_args = command_args_with_env(
+            &lin,
+            run_dir,
+            None,
+            svc,
+            NativeArgsEnv { host_ram_mb: 32 * 1024, acpi_env: Some("1"), ..Default::default() },
+        );
+        assert_eq!(flag_values(&acpi_args, "--guest"), ["linux"]);
+        assert_eq!(flag_values(&acpi_args, "--acpi"), ["1"]);
+
+        // Manual Linux install omits NoCloud SMBIOS OEM string.
+        let manual = Launch { manual_linux: true, ..lin };
+        let manual_args = command_args_with_env(
+            &manual,
+            run_dir,
+            None,
+            svc,
+            NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() },
+        );
+        assert!(flag_values(&manual_args, "--smbios-oem").is_empty());
+
+        // Native Kosm-Bus defaults on for Linux and Windows, honors opt-out, off for unknown kinds.
+        assert!(kosm_bus_for_with_override(launch::LINUX, None));
+        assert!(kosm_bus_for_with_override(launch::WINDOWS, None));
+        assert!(kosm_bus_for_with_override(launch::WINDOWS, Some("1")));
+        assert!(!kosm_bus_for_with_override(launch::WINDOWS, Some("0")));
+        assert!(!kosm_bus_for_with_override(launch::LINUX, Some("false")));
+        assert!(!kosm_bus_for_with_override("freebsd", None));
     }
 }

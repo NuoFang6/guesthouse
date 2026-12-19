@@ -141,6 +141,8 @@ pub struct VmmRoutingContext {
     pub native_available: bool,
     /// True for Linux guests (`kind == "linux"`).
     pub is_linux: bool,
+    /// True for Windows guests (`kind == "windows"`).
+    pub is_windows: bool,
     /// True when host USB passthrough (`usb-host`), USB audio mic, or USB camera is required.
     pub has_usb_host: bool,
     /// True when vmnet bridged networking is configured.
@@ -155,7 +157,7 @@ pub struct VmmRoutingContext {
     pub has_legacy_9p_share: bool,
     /// True when legacy PVG graphics (non-Kosmodrom) is required.
     pub has_legacy_pvg: bool,
-    /// True when vTPM 2.0 (`swtpm`) is enabled (QEMU-only).
+    /// True when vTPM 2.0 (`swtpm`) is enabled (auto-routes to QEMU; supported natively via `--tpm-socket`).
     pub has_tpm: bool,
 }
 
@@ -163,18 +165,70 @@ pub struct VmmRoutingContext {
 pub type VmmEligibility = VmmRoutingContext;
 
 impl VmmRoutingContext {
+    /// Explains why `"vmm": "auto"` routes this launch to QEMU, or returns `None` when
+    /// eligible for native `guesthouse-vmm`.
+    pub fn auto_fallback_reason(&self) -> Option<&'static str> {
+        if !self.native_available {
+            Some("guesthouse-vmm is not available on this host")
+        } else if self.is_windows {
+            Some(
+                "windows defaults to qemu in auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
+            )
+        } else if !self.is_linux {
+            Some(
+                "non-linux guests default to qemu in auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
+            )
+        } else if self.has_usb_host {
+            Some("host USB passthrough requires qemu")
+        } else if self.is_bridged_net {
+            Some("vmnet-bridged networking requires qemu")
+        } else if self.is_offline_net {
+            Some("offline networking defaults to qemu in auto mode")
+        } else if self.is_installer {
+            Some("installer media requires qemu")
+        } else if self.has_cdrom_disc {
+            Some("removable disc or USB stick defaults to qemu in auto mode")
+        } else if self.has_legacy_9p_share {
+            Some("virtio-9p shared folder requires qemu")
+        } else if self.has_legacy_pvg {
+            Some("legacy PVG graphics requires qemu")
+        } else if self.has_tpm {
+            Some(
+                "vTPM 2.0 defaults to qemu in auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
+            )
+        } else {
+            None
+        }
+    }
+
     /// Returns true when `"vmm": "auto"` may route this launch to native `guesthouse-vmm`.
     pub fn is_auto_eligible(&self) -> bool {
-        self.native_available
-            && self.is_linux
-            && !self.has_usb_host
-            && !self.is_bridged_net
-            && !self.is_offline_net
-            && !self.is_installer
-            && !self.has_cdrom_disc
-            && !self.has_legacy_9p_share
-            && !self.has_legacy_pvg
-            && !self.has_tpm
+        self.auto_fallback_reason().is_none()
+    }
+
+    /// Returns why explicit native `guesthouse-vmm` cannot satisfy this launch, or `None` when
+    /// native execution is supported (including Windows 11 ARM64 with NVMe, ACPI, SMBIOS,
+    /// Kosm-Bus, PVG-Host, and `swtpm` vTPM 2.0).
+    pub fn native_blocker(&self) -> Option<&'static str> {
+        if !self.native_available {
+            Some("guesthouse-vmm was requested, but the native VMM backend is not available")
+        } else if self.has_usb_host {
+            Some("Host USB passthrough requires QEMU; guesthouse-vmm does not support usb-host.")
+        } else if self.is_bridged_net {
+            Some("Bridged networking requires QEMU; guesthouse-vmm supports NAT networking only.")
+        } else if self.is_installer {
+            Some(
+                "Installer ISO and direct kernel boot require QEMU; guesthouse-vmm boots installed disks only.",
+            )
+        } else if self.has_legacy_9p_share {
+            Some(
+                "VirtIO-9p shared folders require QEMU. Enable VirtIO-FS to share a folder with guesthouse-vmm.",
+            )
+        } else if self.has_legacy_pvg {
+            Some("Legacy PVG graphics requires QEMU; guesthouse-vmm supports Kosmodrom graphics only.")
+        } else {
+            None
+        }
     }
 
     /// Constructs a routing context from a `Launch` configuration and runtime capability flags.
@@ -186,6 +240,7 @@ impl VmmRoutingContext {
         Self {
             native_available,
             is_linux: launch.kind == crate::launch::LINUX,
+            is_windows: launch.kind == crate::launch::WINDOWS,
             has_usb_host,
             is_bridged_net: launch.network.mode == crate::network::NetworkMode::Bridged,
             is_offline_net: launch.network.mode == crate::network::NetworkMode::None,
@@ -331,13 +386,10 @@ pub fn resolve_vmm_decision_with_env(
     let effective = env_override.unwrap_or(pref);
     match effective {
         VmmPreference::Qemu => Ok(VmmKind::Qemu),
-        VmmPreference::GuesthouseVmm => {
-            if ctx.native_available {
-                Ok(VmmKind::GuesthouseVmm)
-            } else {
-                Err("guesthouse-vmm was requested, but the native VMM backend is not available")
-            }
-        }
+        VmmPreference::GuesthouseVmm => match ctx.native_blocker() {
+            None => Ok(VmmKind::GuesthouseVmm),
+            Some(reason) => Err(reason),
+        },
         VmmPreference::Auto => {
             if ctx.is_auto_eligible() {
                 Ok(VmmKind::GuesthouseVmm)
@@ -752,16 +804,45 @@ mod tests {
             Ok(VmmKind::GuesthouseVmm)
         );
 
-        // Windows -> QEMU.
-        let win = Launch { kind: crate::launch::WINDOWS.into(), ..base_linux.clone() };
+        // Windows -> QEMU in Auto with a clear reason note; native when explicitly requested.
+        let win = Launch {
+            kind: crate::launch::WINDOWS.into(),
+            system_disk_virtio: false,
+            tpm_state: Some("/vm/tpm".into()),
+            tpm_socket: Some("/run/win/tpm.sock".into()),
+            ..base_linux.clone()
+        };
+        let win_ctx = VmmRoutingContext::from_launch(&win, true, false);
+        assert!(win_ctx.is_windows);
+        assert!(!win_ctx.is_linux);
+        assert!(win_ctx.has_tpm);
+        assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &win_ctx), Ok(VmmKind::Qemu));
+        let win_note = win_ctx.auto_fallback_reason().expect("windows auto fallback must explain why");
+        assert!(win_note.contains("windows defaults to qemu in auto mode"), "{win_note}");
+        assert!(win_note.contains("GUESTHOUSE_VMM=native"), "{win_note}");
         assert_eq!(
-            resolve_vmm_decision_with_env(
-                VmmPreference::Auto,
-                None,
-                &VmmRoutingContext::from_launch(&win, true, false)
-            ),
-            Ok(VmmKind::Qemu)
+            resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &win_ctx),
+            Ok(VmmKind::GuesthouseVmm)
         );
+        assert_eq!(
+            resolve_vmm_decision_with_env(VmmPreference::Auto, Some(VmmPreference::GuesthouseVmm), &win_ctx),
+            Ok(VmmKind::GuesthouseVmm)
+        );
+
+        // Explicit native still blocks truly unsupported features (USB host, bridged net,
+        // installer ISO, legacy 9p, legacy PVG, missing native binary).
+        for (blocked, expected_substr) in [
+            (VmmRoutingContext { native_available: false, ..win_ctx }, "not available"),
+            (VmmRoutingContext { has_usb_host: true, ..win_ctx }, "USB"),
+            (VmmRoutingContext { is_bridged_net: true, ..win_ctx }, "Bridged"),
+            (VmmRoutingContext { is_installer: true, ..win_ctx }, "Installer"),
+            (VmmRoutingContext { has_legacy_9p_share: true, ..win_ctx }, "9p"),
+            (VmmRoutingContext { has_legacy_pvg: true, ..win_ctx }, "PVG"),
+        ] {
+            let err = resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &blocked)
+                .expect_err("unsupported feature must be rejected for explicit native");
+            assert!(err.contains(expected_substr), "expected '{expected_substr}' in '{err}'");
+        }
 
         // Bridged networking -> QEMU.
         let bridged = Launch {

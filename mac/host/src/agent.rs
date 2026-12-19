@@ -431,6 +431,12 @@ impl Agent {
             false,
         );
         let vmm_kind = crate::vmm::resolve_vmm_decision(launch.vmm, &routing).map_err(str::to_owned)?;
+        if vmm_kind == crate::vmm::VmmKind::Qemu
+            && crate::vmm::VmmPreference::from_env().unwrap_or(launch.vmm) == crate::vmm::VmmPreference::Auto
+            && let Some(reason) = routing.auto_fallback_reason()
+        {
+            eprintln!("guesthouse-agent: {id}: vmm=auto selected QEMU ({reason})");
+        }
 
         let (vmm_bin, mut launch, host) = match vmm_kind {
             crate::vmm::VmmKind::GuesthouseVmm => {
@@ -443,8 +449,15 @@ impl Agent {
                             .into(),
                     );
                 }
-                if launch.tpm_socket.is_some() {
-                    return Err("Virtual TPM 2.0 requires QEMU.".into());
+                let tpm_builtin = crate::vmm::native::tpm_builtin_from_env();
+                if launch.tpm_socket.is_some() && !tpm_builtin {
+                    let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
+                    if crate::security::find_swtpm(exe.as_deref(), self.shared.config.signed).is_none() {
+                        return Err(
+                            "Virtual TPM 2.0 is enabled, but swtpm was not found (install with: brew install swtpm)."
+                                .to_owned(),
+                        );
+                    }
                 }
                 let resolved_fsd = self.resolve_shared_folder_native(
                     machine,
@@ -464,9 +477,13 @@ impl Agent {
                     eprintln!("{line}");
                 }
                 let hostmem_mb = budget.hostmem_bar2_mb;
-                let kosm_bus = launch::kosm_bus_for(&launch.kind, launch.kind == launch::LINUX);
+                let kosm_bus = crate::vmm::native::kosm_bus_for(&launch.kind);
                 let mut kosm_bus_services = if kosm_bus {
-                    launch::kosm_bus_services()
+                    let mut svc = launch::kosm_bus_services();
+                    if launch.kind != launch::LINUX {
+                        svc.fs = false;
+                    }
+                    svc
                 } else {
                     launch::KosmBusServices {
                         input: false,
@@ -477,6 +494,7 @@ impl Agent {
                     }
                 };
                 if kosm_bus
+                    && launch.kind == launch::LINUX
                     && std::env::var_os(launch::KOSM_BUS_SERVICES_ENV).is_none()
                     && matches!(
                         &launch.shared_folder,
@@ -504,6 +522,10 @@ impl Agent {
                     control_socket: launch.run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET),
                     ..launch.clone()
                 };
+                if tpm_builtin {
+                    launch.tpm_state = None;
+                    launch.tpm_socket = None;
+                }
                 if launch.secure_boot {
                     let mut dirs = Vec::new();
                     for bin in std::iter::once(vmm_bin.as_path()).chain(qemu_opt.as_deref()) {
@@ -1164,8 +1186,12 @@ while True:
             .map(str::to_owned)
             .collect();
         for pair in [
+            ["--guest", "linux"],
+            ["--acpi", "0"],
+            ["--smbios", "1"],
             ["--cpus", "4"],
             ["--memory-mb", "4096"],
+            ["--disk-controller", "nvme"],
             ["--disk-serial", "win0"],
             ["--disk-queues", "4"],
             ["--disk-flush", "barrier"],
@@ -1173,6 +1199,7 @@ while True:
             ["--ram-swap-mb", "1024"],
             ["--tso", "1"],
             ["--balloon", "1"],
+            ["--pvg-slot", "0x10"],
             ["--pvg-kosm-only", "1"],
             ["--kosm-bus", "input+stream"],
         ] {
@@ -1198,5 +1225,221 @@ while True:
         // 4. Graceful shutdown over vmm.sock (`powerdown`) -> clean `off` transition.
         assert!(agent.handle(r#"{"v":1,"id":5,"op":"shutdown","machine":"fed"}"#).contains(r#""ok":true"#));
         wait_for_state(&rx, "fed", "off");
+    }
+
+    #[test]
+    fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let win_native = machines.join("win11");
+        let win_auto = machines.join("win11-auto");
+        let win_tpm = machines.join("win11-tpm");
+        let helpers = dir.path().join("Helpers");
+        for d in [&win_native, &win_auto, &win_tpm, &helpers] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        for (vm_dir, vmm_pref, tpm) in [
+            (&win_native, "guesthouse-vmm", false),
+            (&win_auto, "auto", false),
+            (&win_tpm, "guesthouse-vmm", true),
+        ] {
+            fs::write(vm_dir.join("disk.img"), vec![0x44u8; 65_536]).unwrap();
+            fs::write(vm_dir.join("code.fd"), b"uefi-code").unwrap();
+            fs::write(vm_dir.join("vars.fd"), b"uefi-vars").unwrap();
+            fs::write(vm_dir.join("kosmfb.rom"), b"rom").unwrap();
+            fs::write(
+                vm_dir.join(store::MACHINE_FILE),
+                serde_json::json!({
+                    "name": "Windows 11",
+                    "kind": "windows",
+                    "cores": 4,
+                    "memory_mb": 4096,
+                    "disk": "disk.img",
+                    "firmware_code": "code.fd",
+                    "firmware_vars": "vars.fd",
+                    "tpm": tpm,
+                    "vmm": vmm_pref
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        let fake_host = helpers.join("guesthouse-pvg-host");
+        fs::write(helpers.join(launch::KOSM_DYLIB), b"dylib").unwrap();
+        write_exec(
+            &fake_host,
+            r#"#!/usr/bin/python3
+import os, signal, socket, sys, time
+args = sys.argv[1:]
+sock_path = args[args.index("--socket") + 1]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+s.listen(4)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+while True:
+    time.sleep(0.5)
+"#,
+        );
+
+        let dummy_qemu = helpers.join("qemu-system-aarch64");
+        write_exec(&dummy_qemu, "#!/bin/sh\necho 'QEMU_SELECTED' >&2\nexit 99\n");
+
+        let fake_vmm = helpers.join("guesthouse-vmm");
+        write_exec(
+            &fake_vmm,
+            r#"#!/usr/bin/python3
+import json, os, signal, socket, sys
+
+args = sys.argv[1:]
+with open("fake-vmm.args", "w", encoding="utf-8") as f:
+    for a in args:
+        f.write(a + "\n")
+
+vmm_sock = args[args.index("--vmm-sock") + 1]
+pid_file = args[args.index("--pid-file") + 1]
+with open(pid_file, "w", encoding="ascii") as f:
+    f.write(f"{os.getpid()}\n")
+
+if os.path.exists(vmm_sock):
+    os.unlink(vmm_sock)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(vmm_sock)
+srv.listen(8)
+
+running = True
+
+def cleanup(code):
+    try:
+        srv.close()
+    except OSError:
+        pass
+    for p in (vmm_sock, pid_file):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    sys.exit(code)
+
+signal.signal(signal.SIGTERM, lambda *_: cleanup(0))
+
+while True:
+    conn, _ = srv.accept()
+    with conn:
+        data = b""
+        while b"\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            continue
+        req = json.loads(data.decode("utf-8"))
+        op = req.get("op")
+        if op == "status":
+            reply = {"ok": True, "running": running}
+        elif op == "stop":
+            running = False
+            reply = {"ok": True}
+        elif op == "cont":
+            running = True
+            reply = {"ok": True}
+        elif op == "powerdown" or op == "quit":
+            conn.sendall((json.dumps({"ok": True}) + "\n").encode("utf-8"))
+            cleanup(0)
+        else:
+            reply = {"ok": False, "error": f"unknown {op}"}
+        conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+"#,
+        );
+
+        let agent = Agent::new(Config {
+            machines: machines.clone(),
+            qemu: Some(dummy_qemu),
+            rmhost: None,
+            pvg_host: Some(fake_host),
+            share: None,
+            vdec: None,
+            install: InstallConfig::default(),
+            signed: false,
+            shutdown_timeout: Duration::from_secs(5),
+            second_press_after: Duration::from_secs(2),
+            start_timeout: Duration::from_secs(10),
+        });
+        let (tx, rx) = mpsc::channel();
+        let _sub = agent.subscribe(tx);
+
+        // 1. Explicit native Windows 11 starts guesthouse-vmm with Profil B slot 0x06, ACPI,
+        //    SMBIOS, NVMe, pvg-host, and kosm-bus.
+        let start_reply: serde_json::Value =
+            serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"start","machine":"win11"}"#)).unwrap();
+        assert_eq!(start_reply["ok"], true, "{start_reply}");
+        wait_for_state(&rx, "win11", "running");
+
+        let run_dir = store::run_folder(&machines, "win11");
+        assert_eq!(crate::vmm::detect_kind(&run_dir), crate::vmm::VmmKind::GuesthouseVmm);
+        let emitted: Vec<String> = fs::read_to_string(run_dir.join("fake-vmm.args"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        for pair in [
+            ["--guest", "windows"],
+            ["--acpi", "1"],
+            ["--smbios", "1"],
+            ["--disk-controller", "nvme"],
+            ["--disk-serial", "win0"],
+            ["--pvg-slot", "0x06"],
+            ["--pvg-hostmem-mb", "0"],
+            ["--pvg-kosm-only", "1"],
+            ["--kosm-bus", "input+stream"],
+            ["--tso", "0"],
+            ["--balloon", "0"],
+        ] {
+            assert!(emitted.windows(2).any(|w| w == pair), "missing {pair:?} in {emitted:?}");
+        }
+        assert!(emitted.windows(2).any(|w| w[0] == "--pvg-socket" && w[1].ends_with("/host.sock")));
+
+        assert!(agent.handle(r#"{"v":1,"id":2,"op":"shutdown","machine":"win11"}"#).contains(r#""ok":true"#));
+        wait_for_state(&rx, "win11", "off");
+
+        // 2. Windows with vmm="auto" stays on QEMU (refused by dummy QEMU probe, never hits native).
+        let auto_reply: serde_json::Value =
+            serde_json::from_str(&agent.handle(r#"{"v":1,"id":3,"op":"start","machine":"win11-auto"}"#))
+                .unwrap();
+        assert_eq!(auto_reply["ok"], false, "dummy qemu must reject auto-routed windows: {auto_reply}");
+        assert!(!store::run_folder(&machines, "win11-auto").join("fake-vmm.args").exists());
+
+        // 3. Windows with vmm="guesthouse-vmm" and tpm=true is allowed natively (never rejected
+        //    with the legacy "Virtual TPM 2.0 requires QEMU." refusal).
+        let tpm_reply: serde_json::Value =
+            serde_json::from_str(&agent.handle(r#"{"v":1,"id":4,"op":"start","machine":"win11-tpm"}"#))
+                .unwrap();
+        if tpm_reply["ok"] == false {
+            let err = tpm_reply["error"].as_str().unwrap_or_default();
+            assert!(
+                err.contains("swtpm was not found"),
+                "expected missing swtpm error rather than QEMU-only refusal, got: {err}"
+            );
+        } else {
+            wait_for_state(&rx, "win11-tpm", "running");
+            let tpm_run = store::run_folder(&machines, "win11-tpm");
+            let tpm_emitted: Vec<String> = fs::read_to_string(tpm_run.join("fake-vmm.args"))
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            assert!(
+                tpm_emitted.windows(2).any(|w| w[0] == "--tpm-socket" && w[1].ends_with("/tpm.sock")),
+                "expected --tpm-socket in {tpm_emitted:?}"
+            );
+            assert!(
+                agent.handle(r#"{"v":1,"id":5,"op":"shutdown","machine":"win11-tpm"}"#).contains(r#""ok":true"#)
+            );
+            wait_for_state(&rx, "win11-tpm", "off");
+        }
     }
 }

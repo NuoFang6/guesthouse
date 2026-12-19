@@ -80,10 +80,24 @@ pub const FW_CFG_SIZE: u64 = 0x0000_1000;
 /// Device-tree `reg` size for `qemu,fw-cfg-mmio` (24 bytes: data, selector, DMA).
 pub const FW_CFG_DT_SIZE: u64 = 0x0000_0018;
 
-/// ACPI/DT Generic Event Device (GED) power-button / shutdown controller base IPA (4 KiB).
+/// ARM PrimeCell PL061 GPIO / DT power-button controller base IPA (4 KiB).
 pub const GED_BASE: u64 = 0x0908_0000;
-/// GED MMIO region size (4 KiB).
+/// PL061 GPIO MMIO region size (4 KiB).
 pub const GED_SIZE: u64 = 0x0000_1000;
+
+/// ACPI Generic Event Device (`ACPI0013`) base IPA (4 KiB).
+pub const ACPI_GED_BASE: u64 = 0x0909_0000;
+/// ACPI GED MMIO region size (4 KiB).
+pub const ACPI_GED_SIZE: u64 = 0x0000_1000;
+
+/// TCG PTP TPM 2.0 CRB (`MSFT0101`) base IPA (4 KiB).
+pub const TPM_CRB_BASE: u64 = 0x090A_0000;
+/// TPM 2.0 CRB MMIO region size (4 KiB).
+pub const TPM_CRB_SIZE: u64 = 0x0000_1000;
+/// TPM 2.0 CRB Control Area IPA (`TPM_CRB_BASE + 0x40`, advertised in ACPI `TPM2` table).
+pub const TPM_CRB_CTRL_AREA_IPA: u64 = TPM_CRB_BASE + 0x0040;
+/// TPM 2.0 CRB command/response data buffer IPA (`TPM_CRB_BASE + 0x80`, 3968 bytes).
+pub const TPM_CRB_DATA_BUFFER_IPA: u64 = TPM_CRB_BASE + 0x0080;
 
 // ---------------------------------------------------------------------------
 // PCIe MMIO windows, ECAM, and Guest RAM
@@ -151,6 +165,11 @@ pub const INTID_PCIE_INTB: u32 = 37;
 pub const INTID_PCIE_INTC: u32 = 38;
 pub const INTID_PCIE_INTD: u32 = 39;
 
+/// ACPI Generic Event Device (`ACPI0013`) GIC INTID (`GIC_SPI 8`).
+pub const INTID_ACPI_GED: u32 = 40;
+/// TPM 2.0 CRB (`MSFT0101`) optional GIC INTID (`GIC_SPI 9`).
+pub const INTID_TPM_CRB: u32 = 41;
+
 /// First GIC SPI INTID reserved for the GICv2m MSI frame (`256..=511`).
 pub const MSI_INTID_BASE: u32 = 256;
 /// Number of GIC SPI INTIDs reserved for the GICv2m MSI frame.
@@ -163,7 +182,7 @@ mod tests {
     #[test]
     fn ipa_map_is_strictly_ordered_non_overlapping_and_within_40bit_limit() {
         let sample_ram_size: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
-        let regions: [(&str, u64, u64); 13] = [
+        let regions: [(&str, u64, u64); 15] = [
             ("pflash0", PFLASH0_BASE, PFLASH0_SIZE),
             ("pflash1", PFLASH1_BASE, PFLASH1_SIZE),
             ("gicd", GICD_BASE, GICD_SIZE),
@@ -172,6 +191,8 @@ mod tests {
             ("pl031", PL031_BASE, PL031_SIZE),
             ("fw_cfg", FW_CFG_BASE, FW_CFG_SIZE),
             ("ged", GED_BASE, GED_SIZE),
+            ("acpi_ged", ACPI_GED_BASE, ACPI_GED_SIZE),
+            ("tpm_crb", TPM_CRB_BASE, TPM_CRB_SIZE),
             ("gicr", GICR_BASE, GICR_SIZE),
             ("pcie_mmio32", PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE),
             ("ram", RAM_BASE, sample_ram_size),
@@ -207,6 +228,10 @@ mod tests {
         assert_eq!(intid_to_dt_spi(INTID_GED), 3);
         assert_eq!(intid_to_dt_spi(INTID_PCIE_INTA), 4);
         assert_eq!(intid_to_dt_spi(INTID_PCIE_INTD), 7);
+        assert_eq!(intid_to_dt_spi(INTID_ACPI_GED), 8);
+        assert_eq!(intid_to_dt_spi(INTID_TPM_CRB), 9);
+        assert_eq!(TPM_CRB_CTRL_AREA_IPA, 0x090A_0040);
+        assert_eq!(TPM_CRB_DATA_BUFFER_IPA, 0x090A_0080);
         assert_eq!(intid_to_dt_ppi(INTID_TIMER_S_EL1), 13);
         assert_eq!(intid_to_dt_ppi(INTID_TIMER_NS_EL1), 14);
         assert_eq!(intid_to_dt_ppi(INTID_TIMER_VIRT), 11);

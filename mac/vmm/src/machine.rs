@@ -19,6 +19,8 @@ const DEFAULT_KOSM_NET_MTU: u16 = 32_768;
 const DEFAULT_PVG_HOSTMEM_MB: u64 = 512;
 const MIN_PVG_HOSTMEM_MB: u64 = 256;
 const MAX_PVG_HOSTMEM_MB: u64 = 16_384;
+const DEFAULT_LINUX_PVG_SLOT: u8 = 0x10;
+const DEFAULT_WINDOWS_PVG_SLOT: u8 = 0x06;
 const DEFAULT_FS_TAG: &str = "guesthouse-fs";
 const DEFAULT_FS_CACHE_MS: u32 = 5000;
 const DEFAULT_NET_QUEUES: u16 = 2;
@@ -26,15 +28,58 @@ const DEFAULT_AUDIO_RATE: u32 = 48_000;
 const DEFAULT_AUDIO_CHANNELS: u16 = 2;
 const DEFAULT_AUDIO_VOLUME: u8 = 204;
 
+/// Target guest operating system profile controlling default ACPI, storage, and PCI layout.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum GuestOs {
+    #[default]
+    Linux,
+    Windows,
+}
+
+impl GuestOs {
+    /// Parse a `--guest` value (`"linux"` or `"windows"`).
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "linux" => Ok(Self::Linux),
+            "windows" => Ok(Self::Windows),
+            other => Err(format!("invalid --guest '{other}' (expected linux or windows)")),
+        }
+    }
+}
+
+/// Primary boot disk controller type attached at `00:02.0` (unless displaced by `--pvg-slot`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum DiskController {
+    #[default]
+    Virtio,
+    Nvme,
+}
+
+impl DiskController {
+    /// Parse a `--disk-controller` value (`"virtio"` or `"nvme"`).
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "virtio" => Ok(Self::Virtio),
+            "nvme" => Ok(Self::Nvme),
+            other => Err(format!("invalid --disk-controller '{other}' (expected virtio or nvme)")),
+        }
+    }
+}
+
 /// Complete validated configuration for launching a native `guesthouse-vmm` instance.
 #[derive(Clone, Debug)]
 pub struct MachineConfig {
+    pub guest: GuestOs,
+    pub acpi: bool,
+    pub smbios: bool,
+    pub smbios_oem: Vec<String>,
     pub run_dir: PathBuf,
     pub cpus: u32,
     pub memory_mb: u64,
     pub code_path: PathBuf,
     pub vars_path: PathBuf,
     pub disks: Vec<PathBuf>,
+    pub disk_controller: DiskController,
     pub disk_serial: String,
     pub disk_queues: u16,
     pub disk_flush: BlockFlushMode,
@@ -49,6 +94,9 @@ pub struct MachineConfig {
     pub console_log: Option<PathBuf>,
     pub vmm_sock: Option<PathBuf>,
     pub pid_file: Option<PathBuf>,
+    pub tpm_socket: Option<PathBuf>,
+    pub tpm_builtin: bool,
+    pub pvg_slot: u8,
     pub pvg_socket: Option<PathBuf>,
     pub pvg_rom: Option<PathBuf>,
     pub pvg_hostmem_mb: u64,
@@ -75,12 +123,17 @@ pub struct MachineConfig {
 impl Default for MachineConfig {
     fn default() -> Self {
         Self {
+            guest: GuestOs::Linux,
+            acpi: false,
+            smbios: true,
+            smbios_oem: Vec::new(),
             run_dir: PathBuf::new(),
             cpus: 4,
             memory_mb: 2048,
             code_path: PathBuf::new(),
             vars_path: PathBuf::new(),
             disks: Vec::new(),
+            disk_controller: DiskController::Virtio,
             disk_serial: "win0".to_string(),
             disk_queues: 4,
             disk_flush: BlockFlushMode::Barrier,
@@ -95,6 +148,9 @@ impl Default for MachineConfig {
             console_log: None,
             vmm_sock: None,
             pid_file: None,
+            tpm_socket: None,
+            tpm_builtin: false,
+            pvg_slot: DEFAULT_LINUX_PVG_SLOT,
             pvg_socket: None,
             pvg_rom: None,
             pvg_hostmem_mb: 0,
@@ -129,6 +185,12 @@ impl MachineConfig {
     {
         let mut cfg = Self::default();
         let mut iter = args.into_iter().map(|s| s.as_ref().to_owned());
+        let mut guest_opt: Option<GuestOs> = None;
+        let mut acpi_opt: Option<bool> = None;
+        let mut smbios_opt: Option<bool> = None;
+        let mut disk_controller_opt: Option<DiskController> = None;
+        let mut pvg_slot_opt: Option<u8> = None;
+        let mut tpm_builtin_opt: Option<bool> = None;
         let mut mtu_explicit = false;
         let mut pvg_hostmem_explicit = false;
 
@@ -140,6 +202,21 @@ impl MachineConfig {
             match arg.as_str() {
                 "--version" | "-V" => return Ok(CliParseOutcome::Version),
                 "--help" | "-h" => return Ok(CliParseOutcome::Help),
+                "--guest" => {
+                    let v = next_val("--guest", &mut iter)?;
+                    guest_opt = Some(GuestOs::parse(&v)?);
+                }
+                "--acpi" => {
+                    let v = next_val("--acpi", &mut iter)?;
+                    acpi_opt = Some(parse_bool_flag("--acpi", &v)?);
+                }
+                "--smbios" => {
+                    let v = next_val("--smbios", &mut iter)?;
+                    smbios_opt = Some(parse_bool_flag("--smbios", &v)?);
+                }
+                "--smbios-oem" => {
+                    cfg.smbios_oem.push(next_val("--smbios-oem", &mut iter)?);
+                }
                 "--run-dir" => cfg.run_dir = PathBuf::from(next_val("--run-dir", &mut iter)?),
                 "--cpus" => {
                     let v = next_val("--cpus", &mut iter)?;
@@ -152,6 +229,10 @@ impl MachineConfig {
                 "--code" => cfg.code_path = PathBuf::from(next_val("--code", &mut iter)?),
                 "--vars" => cfg.vars_path = PathBuf::from(next_val("--vars", &mut iter)?),
                 "--disk" => cfg.disks.push(PathBuf::from(next_val("--disk", &mut iter)?)),
+                "--disk-controller" => {
+                    let v = next_val("--disk-controller", &mut iter)?;
+                    disk_controller_opt = Some(DiskController::parse(&v)?);
+                }
                 "--disk-serial" => cfg.disk_serial = next_val("--disk-serial", &mut iter)?,
                 "--disk-queues" => {
                     let v = next_val("--disk-queues", &mut iter)?;
@@ -205,6 +286,15 @@ impl MachineConfig {
                 "--console-log" => cfg.console_log = Some(PathBuf::from(next_val("--console-log", &mut iter)?)),
                 "--vmm-sock" => cfg.vmm_sock = Some(PathBuf::from(next_val("--vmm-sock", &mut iter)?)),
                 "--pid-file" => cfg.pid_file = Some(PathBuf::from(next_val("--pid-file", &mut iter)?)),
+                "--tpm-socket" => cfg.tpm_socket = Some(PathBuf::from(next_val("--tpm-socket", &mut iter)?)),
+                "--tpm-builtin" => {
+                    let v = next_val("--tpm-builtin", &mut iter)?;
+                    tpm_builtin_opt = Some(parse_bool_flag("--tpm-builtin", &v)?);
+                }
+                "--pvg-slot" => {
+                    let v = next_val("--pvg-slot", &mut iter)?;
+                    pvg_slot_opt = Some(parse_pci_slot("--pvg-slot", &v)?);
+                }
                 "--pvg-socket" => cfg.pvg_socket = Some(PathBuf::from(next_val("--pvg-socket", &mut iter)?)),
                 "--pvg-rom" => cfg.pvg_rom = Some(PathBuf::from(next_val("--pvg-rom", &mut iter)?)),
                 "--pvg-hostmem-mb" => {
@@ -285,6 +375,20 @@ impl MachineConfig {
             }
         }
 
+        // Apply `--guest` defaults for any unset option regardless of flag order.
+        cfg.guest = guest_opt.unwrap_or(GuestOs::Linux);
+        cfg.acpi = acpi_opt.unwrap_or(matches!(cfg.guest, GuestOs::Windows));
+        cfg.smbios = smbios_opt.unwrap_or(true);
+        cfg.disk_controller = disk_controller_opt.unwrap_or(match cfg.guest {
+            GuestOs::Linux => DiskController::Virtio,
+            GuestOs::Windows => DiskController::Nvme,
+        });
+        cfg.pvg_slot = pvg_slot_opt.unwrap_or(match cfg.guest {
+            GuestOs::Linux => DEFAULT_LINUX_PVG_SLOT,
+            GuestOs::Windows => DEFAULT_WINDOWS_PVG_SLOT,
+        });
+        cfg.tpm_builtin = tpm_builtin_opt.unwrap_or(false);
+
         if !mtu_explicit {
             cfg.mtu = if cfg.kosm_net_active() { DEFAULT_KOSM_NET_MTU } else { DEFAULT_VIRTIO_NET_MTU };
         }
@@ -313,6 +417,11 @@ impl MachineConfig {
         (self.kosm_bus_service_mask() & KOSM_BUS_HOST_SVC_NET) != 0
     }
 
+    /// Whether a TPM 2.0 CRB device (`swtpm` socket or built-in emulator) is enabled.
+    pub fn tpm_enabled(&self) -> bool {
+        self.tpm_socket.is_some() || self.tpm_builtin
+    }
+
     /// Validate required fields and numeric ranges before creating a VM.
     pub fn validate(&self) -> Result<(), String> {
         if self.cpus == 0 || self.cpus > 64 {
@@ -334,9 +443,21 @@ impl MachineConfig {
         if self.vars_path.as_os_str().is_empty() {
             return Err("--vars <vars.fd> is required".to_string());
         }
-        if self.disks.len() > 1 {
-            let _ = extra_disk_bdf(self.disks.len() - 2)?;
+        if !(1..=31).contains(&self.pvg_slot) {
+            return Err(format!(
+                "--pvg-slot {} (0x{:02x}) must be in 1..=31",
+                self.pvg_slot, self.pvg_slot
+            ));
         }
+        if let Some(ref sock) = self.tpm_socket
+            && sock.as_os_str().is_empty()
+        {
+            return Err("--tpm-socket path must not be empty".to_string());
+        }
+        if self.tpm_socket.is_some() && self.tpm_builtin {
+            return Err("--tpm-socket and --tpm-builtin 1 are mutually exclusive".to_string());
+        }
+        let _ = PciSlotPlan::from_config(self)?;
         if self.disk_queues == 0 || self.disk_queues > 8 {
             return Err(format!("--disk-queues {} must be in 1..=8", self.disk_queues));
         }
@@ -427,6 +548,20 @@ fn parse_bool_flag(flag: &str, v: &str) -> Result<bool, String> {
     }
 }
 
+fn parse_pci_slot(flag: &str, v: &str) -> Result<u8, String> {
+    let s = v.trim();
+    let parsed = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u8::from_str_radix(hex, 16)
+    } else {
+        s.parse::<u8>()
+    }
+    .map_err(|_| format!("invalid {flag} '{v}' (expected PCI slot 1..=31 or 0x01..=0x1f)"))?;
+    if !(1..=31).contains(&parsed) {
+        return Err(format!("{flag} {parsed} (0x{parsed:02x}) must be in 1..=31"));
+    }
+    Ok(parsed)
+}
+
 fn parse_hostfwd(spec: &str) -> Result<NetHostFwd, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     match parts.as_slice() {
@@ -475,11 +610,87 @@ fn parse_net_guestfwd(spec: &str) -> Result<NetGuestFwd, String> {
     })
 }
 
+/// Non-overlapping PCI bus 0 device-slot plan guaranteed never to collide with `pvg_slot`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PciSlotPlan {
+    pub net_bdf: Option<PciBdf>,
+    pub primary_disk_bdf: Option<PciBdf>,
+    pub ram_swap_bdf: Option<PciBdf>,
+    pub rng_bdf: PciBdf,
+    pub balloon_bdf: Option<PciBdf>,
+    pub extra_disk_bdfs: Vec<PciBdf>,
+    pub pvg_slot: u8,
+}
+
+impl PciSlotPlan {
+    /// Compute deterministic non-overlapping bus 0 slots for `cfg`, reserving slot `0` for the
+    /// host bridge and `cfg.pvg_slot` exclusively for Profil B (`pvg-fwd` + `kosm-bus`).
+    pub(crate) fn from_config(cfg: &MachineConfig) -> Result<Self, String> {
+        if !(1..=31).contains(&cfg.pvg_slot) {
+            return Err(format!(
+                "--pvg-slot {} (0x{:02x}) must be in 1..=31",
+                cfg.pvg_slot, cfg.pvg_slot
+            ));
+        }
+
+        let mut used_mask: u32 = (1u32 << 0) | (1u32 << cfg.pvg_slot);
+
+        let alloc_from = |mask: &mut u32, start: u8, err_msg: &str| -> Result<PciBdf, String> {
+            for slot in start..32 {
+                if (*mask & (1u32 << slot)) == 0 {
+                    *mask |= 1u32 << slot;
+                    return Ok(PciBdf::new(0, slot, 0));
+                }
+            }
+            Err(err_msg.to_string())
+        };
+
+        let alloc_preferred = |mask: &mut u32, preferred: u8| -> Result<PciBdf, String> {
+            if (1..32).contains(&preferred) && (*mask & (1u32 << preferred)) == 0 {
+                *mask |= 1u32 << preferred;
+                return Ok(PciBdf::new(0, preferred, 0));
+            }
+            alloc_from(mask, 6, "no free PCI bus 0 slots")
+                .or_else(|_| alloc_from(mask, 1, "no free PCI bus 0 slots"))
+        };
+
+        let net_bdf =
+            if !cfg.kosm_net_active() { Some(alloc_preferred(&mut used_mask, 1)?) } else { None };
+        let primary_disk_bdf =
+            if !cfg.disks.is_empty() { Some(alloc_preferred(&mut used_mask, 2)?) } else { None };
+        let ram_swap_bdf =
+            if cfg.ram_swap_mb > 0 { Some(alloc_preferred(&mut used_mask, 3)?) } else { None };
+        let rng_bdf = alloc_preferred(&mut used_mask, 4)?;
+        let balloon_bdf = if cfg.balloon { Some(alloc_preferred(&mut used_mask, 5)?) } else { None };
+
+        let extra_count = cfg.disks.len().saturating_sub(1);
+        let mut extra_disk_bdfs = Vec::with_capacity(extra_count);
+        for _ in 0..extra_count {
+            extra_disk_bdfs.push(alloc_from(
+                &mut used_mask,
+                6,
+                "too many --disk devices for PCI bus 0",
+            )?);
+        }
+
+        Ok(Self {
+            net_bdf,
+            primary_disk_bdf,
+            ram_swap_bdf,
+            rng_bdf,
+            balloon_bdf,
+            extra_disk_bdfs,
+            pvg_slot: cfg.pvg_slot,
+        })
+    }
+}
+
 /// Assigns PCIe BDF for extra `--disk` index `extra_idx` (0-based, after primary `00:02.0`),
-/// starting at `00:06.0` and skipping slot `00:10` reserved for `pvg-fwd` + `kosm-bus`.
-pub(crate) fn extra_disk_bdf(extra_idx: usize) -> Result<PciBdf, String> {
+/// starting at `00:06.0` and skipping `pvg_slot` reserved for `pvg-fwd` + `kosm-bus`.
+#[cfg(test)]
+pub(crate) fn extra_disk_bdf(extra_idx: usize, pvg_slot: u8) -> Result<PciBdf, String> {
     let mut dev = 6usize + extra_idx;
-    if dev >= 0x10 {
+    if pvg_slot >= 6 && dev >= usize::from(pvg_slot) {
         dev += 1;
     }
     if dev >= 32 {
@@ -493,14 +704,19 @@ pub const CLI_USAGE: &str = "\
 Usage: guesthouse-vmm [OPTIONS]
 
 Options:
+  --guest <linux|windows>         Guest OS profile controlling ACPI/NVMe/pvg-slot defaults (default: linux)
+  --acpi <0|1>                    Expose ARM64 ACPI 6.4+ tables + ACPI GED (default: 0 Linux, 1 Windows)
+  --smbios <0|1>                  Expose SMBIOS 3.0 tables via fw_cfg (default: 1)
+  --smbios-oem <str>              Append SMBIOS Type 11 OEM string, e.g. ds=nocloud (repeatable)
   --run-dir <path>                Runtime directory (default for vmm.sock, vmm.pid, console.log)
   --cpus <N>                      Number of vCPUs (1..=64, default: 4)
   --memory-mb <MiB>               Guest RAM size in MiB (default: 2048)
   --code <path>                   Read-only UEFI code flash image (edk2-aarch64-code.fd)
   --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd)
   --disk <path>                   Raw disk image (repeatable; first is primary boot disk)
-  --disk-serial <str>             Primary virtio-blk serial (default: win0)
-  --disk-queues <N>               Virtio-blk queue count (1..=8, default: 4)
+  --disk-controller <virtio|nvme> Primary boot disk controller (default: virtio Linux, nvme Windows)
+  --disk-serial <str>             Primary disk serial (default: win0)
+  --disk-queues <N>               Primary disk I/O queue count (1..=8, default: 4)
   --disk-flush <mode>             Flush mode: barrier | full | none (default: barrier)
   --disk-nocache <0|1>            Use Darwin F_NOCACHE on disk files (default: 0)
   --ram-swap-mb <MiB>             Built-in ram-swap (pv-hswap) size in MiB (default: 0)
@@ -510,11 +726,14 @@ Options:
   --fw-cfg <name=value>           Register fw_cfg file entry (repeatable)
   --tso <0|1>                     Enable Apple Silicon ACTLR_EL1.EnTSO (default: 1)
   --balloon <0|1>                 Attach virtio-balloon-pci at 00:05.0 (default: 1)
-  --pvg-socket <path>             Attach pvg-fwd at 00:10.0 connected to host.sock
+  --tpm-socket <path>             Attach TPM 2.0 CRB backed by external swtpm Unix control socket
+  --tpm-builtin <0|1>             Attach TPM 2.0 CRB backed by built-in in-process emulator (default: 0)
+  --pvg-slot <slot>               Profil B PCI slot 1..=31 or hex (default: 0x10 Linux, 0x06 Windows)
+  --pvg-socket <path>             Attach pvg-fwd at 00:<pvg-slot>.0 connected to host.sock
   --pvg-rom <path>                PCI Option ROM (kosmfb.rom) for pvg-fwd
   --pvg-hostmem-mb <MiB>          pvg-fwd BAR 2 hostmem in MiB (default: 512, 0 disables)
   --pvg-kosm-only <0|1>           Expose Kosmodrom-only 1af4:10f1 identity (default: 1)
-  --kosm-bus <services>           Attach kosm-bus-pci at 00:10.1 (input+stream+fs+net+audio)
+  --kosm-bus <services>           Attach kosm-bus-pci at 00:<pvg-slot>.1 (input+stream+fs+net+audio)
   --fs-path <path>                Shared folder root path for Kosm-FS
   --fs-bin <path>                 Optional path to guesthouse-fsd helper binary
   --fs-tag <str>                  Kosm-FS mount tag (default: guesthouse-fs)
@@ -556,25 +775,30 @@ mod runtime {
         KOSM_BUS_HOST_SVC_NET, NetConfig,
     };
 
+    use crate::acpi::{self, AcpiConfig};
     use crate::control::ControlServer;
-    use crate::devices::{FwCfg, Ged, Pl011, Pl031};
+    use crate::devices::{
+        AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, SwtpmBackend, TpmBackend, TpmCrb,
+    };
     use crate::dtb::{DtbConfig, build_guest_dtb};
     use crate::firmware::{PFlashNvram, PFlashRom};
     use crate::gic::GicController;
     use crate::layout::{
-        DTB_GPA, FW_CFG_BASE, FW_CFG_SIZE, GED_BASE, GED_SIZE, IPA_BITS, PCIE_ECAM_BASE,
-        PCIE_ECAM_SIZE, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE,
-        PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE, PFLASH1_SIZE, PL011_BASE, PL011_SIZE,
-        PL031_BASE, PL031_SIZE, RAM_BASE,
+        ACPI_GED_BASE, ACPI_GED_SIZE, DTB_GPA, FW_CFG_BASE, FW_CFG_SIZE, GED_BASE, GED_SIZE,
+        INTID_PCIE_INTA, IPA_BITS, PCIE_ECAM_BASE, PCIE_ECAM_SIZE, PCIE_MMIO32_BASE,
+        PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE, PFLASH0_BASE, PFLASH0_SIZE,
+        PFLASH1_BASE, PFLASH1_SIZE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, RAM_BASE,
+        TPM_CRB_BASE, TPM_CRB_SIZE,
     };
-    use crate::machine::{MachineConfig, extra_disk_bdf};
+    use crate::machine::{DiskController, MachineConfig, PciSlotPlan};
     use crate::mem::{GuestMemory, HvfStage2Mapper};
     use crate::mmio::MmioRouter;
     use crate::pci::{
-        KosmBusPci, KosmBusPciConfig, PciBdf, PciBus, PciDummyFunc0, PciHostBridge, PvgFwdConfig,
-        PvgFwdPci, parse_kosm_bus_services,
+        KosmBusPci, KosmBusPciConfig, NvmePci, NvmePciConfig, PciBdf, PciBus, PciDummyFunc0,
+        PciHostBridge, PvgFwdConfig, PvgFwdPci, parse_kosm_bus_services,
     };
     use crate::psci::ExitReason;
+    use crate::smbios::{self, SmbiosConfig};
     use crate::traits::{AccelStats, BlockStats, IrqSink, Stage2Mapper, VmControlTarget, VmStatus};
     use crate::vcpu::{GuestPhysMap, VcpuManager, VcpuRunConfig, VmSyncState, host_counter_ticks};
     use crate::virtio::{
@@ -598,7 +822,9 @@ mod runtime {
     struct MachineControlTarget {
         vcpus: Arc<VcpuManager>,
         ged: Arc<Ged>,
+        acpi_ged: Option<Arc<AcpiGed>>,
         pflash1: Arc<PFlashNvram>,
+        nvme_primary: Option<Arc<NvmePci>>,
         blk_devices: Vec<Arc<VirtioBlkDevice>>,
         pvg_fwd: Option<Arc<PvgFwdPci>>,
         kosm_bus: Option<Arc<KosmBusPci>>,
@@ -613,7 +839,10 @@ mod runtime {
         fn stop(&self) -> Result<(), String> {
             // 1. Synchronously pause all vCPUs.
             self.vcpus.stop()?;
-            // 2. Flush all block devices and persistent UEFI NVRAM.
+            // 2. Flush all block devices (NVMe + virtio-blk) and persistent UEFI NVRAM.
+            if let Some(ref nvme) = self.nvme_primary {
+                let _ = nvme.sync();
+            }
             for blk in &self.blk_devices {
                 let _ = blk.flush_sync();
             }
@@ -642,6 +871,9 @@ mod runtime {
         }
 
         fn powerdown(&self) -> Result<(), String> {
+            if let Some(ref ag) = self.acpi_ged {
+                ag.trigger_powerdown();
+            }
             self.ged.trigger_powerdown();
             Ok(())
         }
@@ -662,7 +894,10 @@ mod runtime {
         fn block_stats(&self) -> BlockStats {
             let mut wr = 0u64;
             let mut rd = 0u64;
-            if let Some(primary) = self.blk_devices.first() {
+            if let Some(ref nvme) = self.nvme_primary {
+                wr = nvme.wr_bytes();
+                rd = nvme.rd_bytes();
+            } else if let Some(primary) = self.blk_devices.first() {
                 wr = primary.wr_bytes();
                 rd = primary.rd_bytes();
             }
@@ -751,7 +986,8 @@ mod runtime {
             mem.write_bytes(DTB_GPA, &dtb)
                 .ok_or_else(|| "failed to write DTB into guest RAM".to_string())?;
 
-            // 6. Instantiate platform devices: PL011, PL031, fw_cfg, GED/PL061.
+            // 6. Instantiate platform devices: PL011, PL031, fw_cfg (+ ACPI/SMBIOS),
+            //    GED/PL061, optional ACPI GED (`ACPI0013`), and optional TPM 2.0 CRB (`MSFT0101`).
             let console_path = cfg.resolved_console_log();
             let pl011 = Arc::new(
                 Pl011::new(Arc::clone(&gic), console_path.as_deref())
@@ -759,10 +995,43 @@ mod runtime {
             );
             let pl031 = Arc::new(Pl031::new(Arc::clone(&gic)));
             let fw_cfg = Arc::new(FwCfg::new(cfg.cpus, Arc::clone(&mem)));
+            let tpm_enabled = cfg.tpm_enabled();
+            if cfg.acpi {
+                let acpi_blobs = acpi::build_acpi_tables(&AcpiConfig {
+                    num_cpus: cfg.cpus,
+                    ram_size: ram_size as u64,
+                    tpm_enabled,
+                });
+                acpi::install_fw_cfg(&fw_cfg, &acpi_blobs);
+            }
+            if cfg.smbios {
+                let smbios_cfg = SmbiosConfig {
+                    num_cpus: cfg.cpus,
+                    memory_mb: cfg.memory_mb,
+                    oem_strings: cfg.smbios_oem.clone(),
+                    ..SmbiosConfig::default()
+                };
+                let smbios_blobs = smbios::build_smbios3(&smbios_cfg);
+                smbios::install_fw_cfg(&fw_cfg, &smbios_blobs);
+            }
             for (name, data) in &cfg.fw_cfg {
                 fw_cfg.add_file(name, data.clone());
             }
             let ged = Arc::new(Ged::new(Arc::clone(&gic)));
+            let acpi_ged =
+                if cfg.acpi { Some(Arc::new(AcpiGed::new(Arc::clone(&gic)))) } else { None };
+            let tpm_crb = if let Some(ref sock) = cfg.tpm_socket {
+                let backend: Arc<dyn TpmBackend> = Arc::new(
+                    SwtpmBackend::connect(sock)
+                        .map_err(|e| format!("connect --tpm-socket {}: {e}", sock.display()))?,
+                );
+                Some(Arc::new(TpmCrb::new(backend)))
+            } else if cfg.tpm_builtin {
+                let backend: Arc<dyn TpmBackend> = Arc::new(BuiltinTpm2Backend::new());
+                Some(Arc::new(TpmCrb::new(backend)))
+            } else {
+                None
+            };
 
             // 7. Create shared `VmSyncState` BEFORE PCIe devices so `PvgFwdPci` and `KosmBusPci`
             //    observe the live `vtimer_offset` from initial handshake through every pause/resume.
@@ -773,6 +1042,7 @@ mod runtime {
                 None => 0,
             };
             let kosm_net_active = (kosm_svc_mask & KOSM_BUS_HOST_SVC_NET) != 0;
+            let slot_plan = PciSlotPlan::from_config(&cfg)?;
 
             // 8. Assemble PCIe Root Complex and exact non-overlapping Profil B devices.
             let pci_bus = Arc::new(PciBus::new());
@@ -780,7 +1050,7 @@ mod runtime {
             pci_bus.add_device(Arc::new(PciHostBridge::new()))?;
 
             // 00:01.0 virtio-net-pci (omitted when Kosm-Net is active so guest has one clean eth0)
-            if !kosm_net_active {
+            if let Some(net_bdf) = slot_plan.net_bdf {
                 let tcp_hostfwds: Vec<HostFwd> = cfg
                     .hostfwds
                     .iter()
@@ -794,37 +1064,78 @@ mod runtime {
                     hostfwds: tcp_hostfwds,
                 }));
                 pci_bus.add_device(Arc::new(VirtioPciDevice::new(
-                    PciBdf::new(0, 1, 0),
+                    net_bdf,
                     net_dev,
                     Arc::clone(&mem),
                     Arc::clone(&gic),
                 )))?;
             }
 
-            // 00:02.0 primary virtio-blk-pci (+ 00:06.0.. extra disks, skipping 00:10)
+            // Primary boot disk at 00:02.0 (NVMe 1.4 or virtio-blk-pci) + secondary virtio-blk disks
+            // on unused slots (always skipping `cfg.pvg_slot`).
+            let mut nvme_primary: Option<Arc<NvmePci>> = None;
             let mut blk_devices: Vec<Arc<VirtioBlkDevice>> = Vec::new();
             for (idx, disk_path) in cfg.disks.iter().enumerate() {
-                let (bdf, serial) = if idx == 0 {
-                    (PciBdf::new(0, 2, 0), cfg.disk_serial.clone())
-                } else {
-                    (extra_disk_bdf(idx - 1)?, format!("extra{idx}"))
-                };
-                let backend = Arc::new(
-                    FileBlockBackend::open(disk_path, serial, cfg.disk_flush, cfg.disk_nocache, false)
+                if idx == 0 {
+                    let bdf = slot_plan.primary_disk_bdf.expect("primary_disk_bdf present");
+                    let backend = Arc::new(
+                        FileBlockBackend::open(
+                            disk_path,
+                            cfg.disk_serial.clone(),
+                            cfg.disk_flush,
+                            cfg.disk_nocache,
+                            false,
+                        )
                         .map_err(|e| format!("open --disk {}: {e}", disk_path.display()))?,
-                );
-                let blk = Arc::new(VirtioBlkDevice::new(backend, cfg.disk_queues));
-                pci_bus.add_device(Arc::new(VirtioPciDevice::new(
-                    bdf,
-                    blk.clone(),
-                    Arc::clone(&mem),
-                    Arc::clone(&gic),
-                )))?;
-                blk_devices.push(blk);
+                    );
+                    match cfg.disk_controller {
+                        DiskController::Nvme => {
+                            let intx_intid = INTID_PCIE_INTA + (u32::from(bdf.dev) % 4);
+                            let nvme = Arc::new(NvmePci::new(
+                                NvmePciConfig {
+                                    bdf,
+                                    serial: cfg.disk_serial.clone(),
+                                    max_io_queues: cfg.disk_queues,
+                                    intx_intid,
+                                },
+                                backend,
+                                Arc::clone(&mem),
+                                Arc::clone(&gic),
+                            ));
+                            pci_bus.add_device(nvme.clone())?;
+                            nvme_primary = Some(nvme);
+                        }
+                        DiskController::Virtio => {
+                            let blk = Arc::new(VirtioBlkDevice::new(backend, cfg.disk_queues));
+                            pci_bus.add_device(Arc::new(VirtioPciDevice::new(
+                                bdf,
+                                blk.clone(),
+                                Arc::clone(&mem),
+                                Arc::clone(&gic),
+                            )))?;
+                            blk_devices.push(blk);
+                        }
+                    }
+                } else {
+                    let bdf = slot_plan.extra_disk_bdfs[idx - 1];
+                    let serial = format!("extra{idx}");
+                    let backend = Arc::new(
+                        FileBlockBackend::open(disk_path, serial, cfg.disk_flush, cfg.disk_nocache, false)
+                            .map_err(|e| format!("open --disk {}: {e}", disk_path.display()))?,
+                    );
+                    let blk = Arc::new(VirtioBlkDevice::new(backend, cfg.disk_queues));
+                    pci_bus.add_device(Arc::new(VirtioPciDevice::new(
+                        bdf,
+                        blk.clone(),
+                        Arc::clone(&mem),
+                        Arc::clone(&gic),
+                    )))?;
+                    blk_devices.push(blk);
+                }
             }
 
             // 00:03.0 optional built-in ram-swap (pv-hswap)
-            if cfg.ram_swap_mb > 0 {
+            if let Some(swap_bdf) = slot_plan.ram_swap_bdf {
                 let swap_bytes = cfg
                     .ram_swap_mb
                     .checked_mul(1024 * 1024)
@@ -836,7 +1147,7 @@ mod runtime {
                 let swap_queues = (cfg.cpus.clamp(1, 4)) as u16;
                 let swap_blk = Arc::new(VirtioBlkDevice::new(swap_backend, swap_queues));
                 pci_bus.add_device(Arc::new(VirtioPciDevice::new(
-                    PciBdf::new(0, 3, 0),
+                    swap_bdf,
                     swap_blk,
                     Arc::clone(&mem),
                     Arc::clone(&gic),
@@ -846,24 +1157,25 @@ mod runtime {
             // 00:04.0 virtio-rng-pci
             let rng_dev = Arc::new(VirtioRngDevice::new());
             pci_bus.add_device(Arc::new(VirtioPciDevice::new(
-                PciBdf::new(0, 4, 0),
+                slot_plan.rng_bdf,
                 rng_dev,
                 Arc::clone(&mem),
                 Arc::clone(&gic),
             )))?;
 
             // 00:05.0 optional virtio-balloon-pci (free-page reporting + deflate-on-oom)
-            if cfg.balloon {
+            if let Some(balloon_bdf) = slot_plan.balloon_bdf {
                 let balloon_dev = Arc::new(VirtioBalloonDevice::new());
                 pci_bus.add_device(Arc::new(VirtioPciDevice::new(
-                    PciBdf::new(0, 5, 0),
+                    balloon_bdf,
                     balloon_dev,
                     Arc::clone(&mem),
                     Arc::clone(&gic),
                 )))?;
             }
 
-            // 00:10.0 pvg-fwd (Profil B Function 0) or benign multi-function stub when only 00:10.1 is attached
+            // 00:<pvg_slot>.0 pvg-fwd (Profil B Function 0) or benign multi-function stub when
+            // only 00:<pvg_slot>.1 is attached.
             let pvg_fwd = if let Some(ref pvg_socket) = cfg.pvg_socket {
                 let hostmem_size = cfg
                     .pvg_hostmem_mb
@@ -873,7 +1185,7 @@ mod runtime {
                 let pvg = Arc::new(
                     PvgFwdPci::connect(
                         PvgFwdConfig {
-                            bdf: PciBdf::new(0, 0x10, 0),
+                            bdf: PciBdf::new(0, slot_plan.pvg_slot, 0),
                             socket_path: pvg_socket.clone(),
                             kosm_only: cfg.pvg_kosm_only,
                             hostmem_size,
@@ -893,13 +1205,14 @@ mod runtime {
                 Some(pvg)
             } else {
                 if cfg.kosm_bus.is_some() {
-                    // Attach benign multi-function function 0 at 00:10.0 so EDK2 and Linux scan 00:10.1.
-                    pci_bus.add_device(Arc::new(PciDummyFunc0::new(0, 0x10)))?;
+                    // Attach benign multi-function function 0 at `00:<pvg_slot>.0` so EDK2 and
+                    // guest PCIe enumeration scan function 1 (`kosm-bus-pci`).
+                    pci_bus.add_device(Arc::new(PciDummyFunc0::new(0, slot_plan.pvg_slot)))?;
                 }
                 None
             };
 
-            // 00:10.1 optional native Kosm-Bus PCIe hub (Profil B Function 1)
+            // 00:<pvg_slot>.1 optional native Kosm-Bus PCIe hub (Profil B Function 1)
             let kosm_bus = if cfg.kosm_bus.is_some() {
                 let fs_cfg = if (kosm_svc_mask & KOSM_BUS_HOST_SVC_FS) != 0 {
                     let share_path = cfg.fs_path.clone().ok_or_else(|| {
@@ -945,7 +1258,7 @@ mod runtime {
                 let kb = Arc::new(
                     KosmBusPci::create_with_config(
                         KosmBusPciConfig {
-                            bdf: PciBdf::new(0, 0x10, 1),
+                            bdf: PciBdf::new(0, slot_plan.pvg_slot, 1),
                             run_dir: cfg.run_dir.clone(),
                             service_mask: kosm_svc_mask,
                             fs: fs_cfg,
@@ -976,6 +1289,12 @@ mod runtime {
                 .register(PCIE_ECAM_BASE, PCIE_ECAM_SIZE, pci_bus.ecam_device())
                 .register(PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, pci_bus.mmio32_device())
                 .register(PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE, pci_bus.mmio64_device());
+            if let Some(ref ag) = acpi_ged {
+                router_b.register(ACPI_GED_BASE, ACPI_GED_SIZE, ag.clone());
+            }
+            if let Some(ref tpm) = tpm_crb {
+                router_b.register(TPM_CRB_BASE, TPM_CRB_SIZE, tpm.clone());
+            }
             let mmio = Arc::new(router_b.build().map_err(|e| format!("MmioRouter: {e}"))?);
 
             // 10. Write PID file before starting vCPUs/control server.
@@ -1010,7 +1329,9 @@ mod runtime {
             let control_target: Arc<dyn VmControlTarget> = Arc::new(MachineControlTarget {
                 vcpus: Arc::clone(&vcpus),
                 ged,
+                acpi_ged: acpi_ged.clone(),
                 pflash1: Arc::clone(&pflash1),
+                nvme_primary: nvme_primary.clone(),
                 blk_devices: blk_devices.clone(),
                 pvg_fwd: pvg_fwd.clone(),
                 kosm_bus: kosm_bus.clone(),
@@ -1037,16 +1358,25 @@ mod runtime {
             }
             drop(control);
             pci_bus.reset_all();
+            if let Some(ref nvme) = nvme_primary {
+                nvme.shutdown();
+            }
             for blk in &blk_devices {
                 let _ = blk.flush_sync();
+            }
+            if let Some(ref tpm) = tpm_crb {
+                tpm.shutdown();
             }
             let _ = pflash1.sync();
             pl011.flush();
 
-            // Drop PCIe devices (unmapping BAR 2/4 and joining helper threads) before unmapping RAM.
+            // Drop PCIe & platform devices (unmapping BAR 2/4 and joining helper threads) before unmapping RAM.
+            drop(nvme_primary);
             drop(pvg_fwd);
             drop(kosm_bus);
             drop(pci_bus);
+            drop(tpm_crb);
+            drop(acpi_ged);
 
             // Unmap Stage-2 RAM and ROM before dropping VM.
             let _ = pflash0.unmap_from_vm(&vm);
@@ -1413,12 +1743,372 @@ mod tests {
     }
 
     #[test]
-    fn extra_disk_bdf_starts_at_slot_6_and_skips_slot_10() {
-        assert_eq!(extra_disk_bdf(0).unwrap(), PciBdf::new(0, 6, 0));
-        assert_eq!(extra_disk_bdf(9).unwrap(), PciBdf::new(0, 0x0f, 0));
-        assert_eq!(extra_disk_bdf(10).unwrap(), PciBdf::new(0, 0x11, 0));
-        assert_eq!(extra_disk_bdf(24).unwrap(), PciBdf::new(0, 0x1f, 0));
-        assert!(extra_disk_bdf(25).is_err());
+    fn extra_disk_bdf_starts_at_slot_6_and_skips_pvg_slot() {
+        // Linux default Profil B slot 0x10.
+        assert_eq!(extra_disk_bdf(0, 0x10).unwrap(), PciBdf::new(0, 6, 0));
+        assert_eq!(extra_disk_bdf(9, 0x10).unwrap(), PciBdf::new(0, 0x0f, 0));
+        assert_eq!(extra_disk_bdf(10, 0x10).unwrap(), PciBdf::new(0, 0x11, 0));
+        assert_eq!(extra_disk_bdf(24, 0x10).unwrap(), PciBdf::new(0, 0x1f, 0));
+        assert!(extra_disk_bdf(25, 0x10).is_err());
+
+        // Windows default Profil B slot 0x06 -> first extra disk shifts to 00:07.0.
+        assert_eq!(extra_disk_bdf(0, 0x06).unwrap(), PciBdf::new(0, 7, 0));
+        assert_eq!(extra_disk_bdf(24, 0x06).unwrap(), PciBdf::new(0, 0x1f, 0));
+        assert!(extra_disk_bdf(25, 0x06).is_err());
+    }
+
+    #[test]
+    fn cli_parser_wave5_guest_defaults_and_order_independent_overrides() {
+        // Default (`--guest` omitted -> Linux): acpi=false, smbios=true, virtio, pvg_slot=0x10.
+        let CliParseOutcome::Run(linux_default) = MachineConfig::parse_args([
+            "--code",
+            "/fw/code.fd",
+            "--vars",
+            "/vm/vars.fd",
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(linux_default.guest, GuestOs::Linux);
+        assert!(!linux_default.acpi);
+        assert!(linux_default.smbios);
+        assert!(linux_default.smbios_oem.is_empty());
+        assert_eq!(linux_default.disk_controller, DiskController::Virtio);
+        assert_eq!(linux_default.pvg_slot, 0x10);
+        assert!(linux_default.tpm_socket.is_none());
+        assert!(!linux_default.tpm_builtin);
+        assert!(!linux_default.tpm_enabled());
+
+        // `--guest linux` explicit defaults.
+        let CliParseOutcome::Run(linux_cfg) = MachineConfig::parse_args([
+            "--guest",
+            "linux",
+            "--code",
+            "/fw/code.fd",
+            "--vars",
+            "/vm/vars.fd",
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(linux_cfg.guest, GuestOs::Linux);
+        assert!(!linux_cfg.acpi);
+        assert!(linux_cfg.smbios);
+        assert_eq!(linux_cfg.disk_controller, DiskController::Virtio);
+        assert_eq!(linux_cfg.pvg_slot, 0x10);
+
+        // `--guest windows` defaults: acpi=true, smbios=true, nvme, pvg_slot=0x06.
+        let CliParseOutcome::Run(win_cfg) = MachineConfig::parse_args([
+            "--guest",
+            "windows",
+            "--code",
+            "/fw/code.fd",
+            "--vars",
+            "/vm/vars.fd",
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(win_cfg.guest, GuestOs::Windows);
+        assert!(win_cfg.acpi);
+        assert!(win_cfg.smbios);
+        assert_eq!(win_cfg.disk_controller, DiskController::Nvme);
+        assert_eq!(win_cfg.pvg_slot, 0x06);
+        assert!(!win_cfg.tpm_enabled());
+
+        // Explicit overrides BEFORE `--guest linux` must NOT be clobbered by `--guest linux`.
+        let CliParseOutcome::Run(override_before_linux) = MachineConfig::parse_args([
+            "--pvg-slot",
+            "0x06",
+            "--acpi",
+            "1",
+            "--disk-controller",
+            "nvme",
+            "--tpm-builtin",
+            "1",
+            "--smbios-oem",
+            "ds=nocloud",
+            "--smbios-oem",
+            "extra=1",
+            "--guest",
+            "linux",
+            "--code",
+            "/fw/code.fd",
+            "--vars",
+            "/vm/vars.fd",
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(override_before_linux.guest, GuestOs::Linux);
+        assert!(override_before_linux.acpi);
+        assert!(override_before_linux.smbios);
+        assert_eq!(override_before_linux.smbios_oem, vec!["ds=nocloud", "extra=1"]);
+        assert_eq!(override_before_linux.disk_controller, DiskController::Nvme);
+        assert_eq!(override_before_linux.pvg_slot, 0x06);
+        assert!(override_before_linux.tpm_builtin);
+        assert!(override_before_linux.tpm_socket.is_none());
+        assert!(override_before_linux.tpm_enabled());
+
+        // Explicit overrides BEFORE `--guest windows` (decimal slot, false bools, `--tpm-socket`).
+        let CliParseOutcome::Run(override_before_win) = MachineConfig::parse_args([
+            "--acpi",
+            "false",
+            "--smbios",
+            "false",
+            "--disk-controller",
+            "virtio",
+            "--pvg-slot",
+            "16",
+            "--tpm-socket",
+            "/tmp/swtpm.sock",
+            "--tpm-builtin",
+            "false",
+            "--guest",
+            "windows",
+            "--code",
+            "/fw/code.fd",
+            "--vars",
+            "/vm/vars.fd",
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(override_before_win.guest, GuestOs::Windows);
+        assert!(!override_before_win.acpi);
+        assert!(!override_before_win.smbios);
+        assert_eq!(override_before_win.disk_controller, DiskController::Virtio);
+        assert_eq!(override_before_win.pvg_slot, 16);
+        assert_eq!(override_before_win.tpm_socket, Some(PathBuf::from("/tmp/swtpm.sock")));
+        assert!(!override_before_win.tpm_builtin);
+        assert!(override_before_win.tpm_enabled());
+
+        // Boundary valid `--pvg-slot` values (`1` and `31` / `0x1f`).
+        let CliParseOutcome::Run(slot1) = MachineConfig::parse_args([
+            "--pvg-slot",
+            "1",
+            "--code",
+            "/fw/code.fd",
+            "--vars",
+            "/vm/vars.fd",
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(slot1.pvg_slot, 1);
+
+        let CliParseOutcome::Run(slot31) = MachineConfig::parse_args([
+            "--pvg-slot",
+            "0x1f",
+            "--code",
+            "/fw/code.fd",
+            "--vars",
+            "/vm/vars.fd",
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(slot31.pvg_slot, 31);
+    }
+
+    #[test]
+    fn cli_parser_wave5_rejects_invalid_pvg_slot_guest_controller_and_tpm_conflict() {
+        let base = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
+        for bad_slot in ["0", "0x00", "32", "0x20", "255", "-1", "bogus", "0xZZ"] {
+            let mut args = base.to_vec();
+            args.extend(["--pvg-slot", bad_slot]);
+            assert!(
+                MachineConfig::parse_args(args).is_err(),
+                "--pvg-slot {bad_slot} must be rejected"
+            );
+        }
+
+        // Invalid `--guest` and `--disk-controller`.
+        assert!(
+            MachineConfig::parse_args(["--code", "a", "--vars", "b", "--guest", "freebsd"]).is_err()
+        );
+        assert!(
+            MachineConfig::parse_args(["--code", "a", "--vars", "b", "--disk-controller", "ahci"])
+                .is_err()
+        );
+
+        // Mutually exclusive `--tpm-socket` + `--tpm-builtin 1`.
+        assert!(
+            MachineConfig::parse_args([
+                "--code",
+                "a",
+                "--vars",
+                "b",
+                "--tpm-socket",
+                "/tmp/tpm.sock",
+                "--tpm-builtin",
+                "1",
+            ])
+            .is_err()
+        );
+        // Empty `--tpm-socket`.
+        assert!(
+            MachineConfig::parse_args(["--code", "a", "--vars", "b", "--tpm-socket", ""]).is_err()
+        );
+    }
+
+    #[test]
+    fn cli_parser_accepts_exact_native_launch_windows11_and_linux_command_args() {
+        // Exact CLI surface emitted by `mac/host/src/vmm/native.rs::NativeLaunch::command_args`
+        // for Windows 11 ARM64 with swtpm, NVMe primary + extra disk, and Profil B at 00:06.0/1.
+        let win11_args = [
+            "--guest", "windows",
+            "--acpi", "1",
+            "--smbios", "1",
+            "--run-dir", "/s/Run/win11",
+            "--cpus", "4",
+            "--memory-mb", "8192",
+            "--code", "/fw/edk2-aarch64-secure-code.fd",
+            "--vars", "/vm/win11/vars.fd",
+            "--disk", "/vm/win11/disk.img",
+            "--disk", "/vm/win11/games.img",
+            "--disk-controller", "nvme",
+            "--disk-serial", "win0",
+            "--disk-queues", "4",
+            "--disk-flush", "barrier",
+            "--disk-nocache", "0",
+            "--mac", "52:54:00:11:22:33",
+            "--hostfwd", "tcp:3389:3389",
+            "--mtu", "1500",
+            "--tso", "0",
+            "--balloon", "0",
+            "--console-log", "/s/Run/win11/serial.log",
+            "--vmm-sock", "/s/Run/win11/vmm.sock",
+            "--pid-file", "/s/Run/win11/vmm.pid",
+            "--tpm-socket", "/s/Run/win11/tpm.sock",
+            "--pvg-slot", "0x06",
+            "--pvg-socket", "/s/Run/win11/host.sock",
+            "--pvg-rom", "/fw/kosmfb.rom",
+            "--pvg-hostmem-mb", "0",
+            "--pvg-kosm-only", "1",
+            "--kosm-bus", "input+stream",
+        ];
+        let CliParseOutcome::Run(win_cfg) = MachineConfig::parse_args(win11_args).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(win_cfg.guest, GuestOs::Windows);
+        assert!(win_cfg.acpi);
+        assert!(win_cfg.smbios);
+        assert_eq!(win_cfg.disk_controller, DiskController::Nvme);
+        assert_eq!(win_cfg.pvg_slot, 0x06);
+        assert_eq!(win_cfg.pvg_hostmem_mb, 0);
+        assert_eq!(win_cfg.tpm_socket, Some(PathBuf::from("/s/Run/win11/tpm.sock")));
+        assert!(!win_cfg.tpm_builtin);
+        assert!(win_cfg.tpm_enabled());
+
+        // Verify Windows PCI slot plan: primary NVMe at 00:02.0, Profil B at 00:06.0/1,
+        // extra disk automatically skips 0x06 and lands at 00:07.0.
+        let win_plan = PciSlotPlan::from_config(&win_cfg).unwrap();
+        assert_eq!(win_plan.net_bdf, Some(PciBdf::new(0, 1, 0)));
+        assert_eq!(win_plan.primary_disk_bdf, Some(PciBdf::new(0, 2, 0)));
+        assert_eq!(win_plan.ram_swap_bdf, None);
+        assert_eq!(win_plan.rng_bdf, PciBdf::new(0, 4, 0));
+        assert_eq!(win_plan.balloon_bdf, None);
+        assert_eq!(win_plan.pvg_slot, 0x06);
+        assert_eq!(win_plan.extra_disk_bdfs, vec![PciBdf::new(0, 7, 0)]);
+
+        // Exact CLI surface emitted by `native.rs` for Linux NVMe + ACPI override + NoCloud OEM.
+        let linux_nvme_args = [
+            "--guest", "linux",
+            "--acpi", "1",
+            "--smbios", "1",
+            "--smbios-oem", "ds=nocloud",
+            "--run-dir", "/s/Run/fed",
+            "--cpus", "6",
+            "--memory-mb", "8192",
+            "--code", "/fw/edk2-aarch64-code.fd",
+            "--vars", "/vm/vars.fd",
+            "--disk", "/vm/disk.img",
+            "--disk", "/vm/data1.img",
+            "--disk-controller", "nvme",
+            "--disk-serial", "win0",
+            "--disk-queues", "4",
+            "--disk-flush", "full",
+            "--disk-nocache", "0",
+            "--ram-swap-mb", "2048",
+            "--mac", "52:54:00:ab:cd:ef",
+            "--hostfwd", "tcp:2222:22",
+            "--mtu", "32768",
+            "--fw-cfg", "opt/com.ruxn.guesthouse/scale=2",
+            "--tso", "1",
+            "--balloon", "1",
+            "--console-log", "/s/Run/fed/serial.log",
+            "--vmm-sock", "/s/Run/fed/vmm.sock",
+            "--pid-file", "/s/Run/fed/vmm.pid",
+            "--pvg-slot", "0x10",
+            "--pvg-socket", "/s/Run/fed/host.sock",
+            "--pvg-rom", "/fw/kosmfb.rom",
+            "--pvg-hostmem-mb", "1024",
+            "--pvg-kosm-only", "1",
+            "--kosm-bus", "input+stream+net",
+            "--net-queues", "2",
+            "--net-host-loopback", "0",
+        ];
+        let CliParseOutcome::Run(lin_cfg) = MachineConfig::parse_args(linux_nvme_args).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(lin_cfg.guest, GuestOs::Linux);
+        assert!(lin_cfg.acpi);
+        assert!(lin_cfg.smbios);
+        assert_eq!(lin_cfg.smbios_oem, vec!["ds=nocloud"]);
+        assert_eq!(lin_cfg.disk_controller, DiskController::Nvme);
+        assert_eq!(lin_cfg.pvg_slot, 0x10);
+        let lin_plan = PciSlotPlan::from_config(&lin_cfg).unwrap();
+        assert_eq!(lin_plan.net_bdf, None);
+        assert_eq!(lin_plan.primary_disk_bdf, Some(PciBdf::new(0, 2, 0)));
+        assert_eq!(lin_plan.ram_swap_bdf, Some(PciBdf::new(0, 3, 0)));
+        assert_eq!(lin_plan.rng_bdf, PciBdf::new(0, 4, 0));
+        assert_eq!(lin_plan.balloon_bdf, Some(PciBdf::new(0, 5, 0)));
+        assert_eq!(lin_plan.extra_disk_bdfs, vec![PciBdf::new(0, 6, 0)]);
+        assert_eq!(lin_plan.pvg_slot, 0x10);
+    }
+
+    #[test]
+    fn pci_slot_plan_never_collides_with_any_pvg_slot_in_1_to_31() {
+        use std::collections::HashSet;
+
+        for pvg_slot in 1..=31u8 {
+            let cfg = MachineConfig {
+                code_path: PathBuf::from("/fw/code.fd"),
+                vars_path: PathBuf::from("/vm/vars.fd"),
+                disks: vec![
+                    PathBuf::from("/vm/d0.img"),
+                    PathBuf::from("/vm/d1.img"),
+                    PathBuf::from("/vm/d2.img"),
+                ],
+                ram_swap_mb: 512,
+                balloon: true,
+                pvg_slot,
+                ..MachineConfig::default()
+            };
+            let plan = PciSlotPlan::from_config(&cfg).unwrap();
+            let mut seen = HashSet::new();
+            seen.insert(0u8); // host bridge
+            assert!(seen.insert(plan.pvg_slot), "pvg_slot {pvg_slot} collided with host bridge");
+            for bdf in [
+                plan.net_bdf,
+                plan.primary_disk_bdf,
+                plan.ram_swap_bdf,
+                Some(plan.rng_bdf),
+                plan.balloon_bdf,
+            ]
+            .into_iter()
+            .flatten()
+            .chain(plan.extra_disk_bdfs.iter().copied())
+            {
+                assert_ne!(bdf.dev, pvg_slot, "device {:?} collided with pvg_slot {pvg_slot}", bdf);
+                assert!(
+                    seen.insert(bdf.dev),
+                    "duplicate PCI slot {:?} for pvg_slot {pvg_slot}",
+                    bdf
+                );
+            }
+        }
     }
 
     #[test]
@@ -1664,5 +2354,104 @@ mod tests {
         drop(kb);
         drop(bus);
         helper.join().unwrap();
+    }
+
+    #[test]
+    fn wave5_windows11_mmio_and_pci_topology_wires_acpi_smbios_tpm_nvme_and_slot06() {
+        use std::sync::Arc;
+
+        use crate::acpi::{self, AcpiConfig};
+        use crate::devices::{ACPI_GED_EVT_PWRBTN, AcpiGed, BuiltinTpm2Backend, FwCfg, TpmCrb};
+        use crate::gic::{FakeIrqSink, IrqEvent};
+        use crate::layout::{
+            ACPI_GED_BASE, ACPI_GED_SIZE, FW_CFG_BASE, FW_CFG_SIZE, HOST_PAGE_SIZE,
+            INTID_ACPI_GED, INTID_PCIE_INTA, PCIE_ECAM_BASE, PCIE_ECAM_SIZE, PCIE_MMIO32_BASE,
+            PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE, RAM_BASE, TPM_CRB_BASE,
+            TPM_CRB_SIZE,
+        };
+        use crate::mem::GuestMemory;
+        use crate::mmio::MmioRouter;
+        use crate::pci::ecam::PciEcamDevice;
+        use crate::pci::{NvmePci, NvmePciConfig, PciBus, PciDummyFunc0, PciHostBridge};
+        use crate::smbios::{self, SmbiosConfig};
+        use crate::virtio::RamSwapBackend;
+
+        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * HOST_PAGE_SIZE).unwrap());
+        let irq = Arc::new(FakeIrqSink::new());
+
+        // 1. Install ACPI + SMBIOS into fw_cfg.
+        let fw_cfg = Arc::new(FwCfg::new(4, Arc::clone(&mem)));
+        let acpi_blobs = acpi::build_acpi_tables(&AcpiConfig {
+            num_cpus: 4,
+            ram_size: 8 * 1024 * 1024 * 1024,
+            tpm_enabled: true,
+        });
+        acpi::install_fw_cfg(&fw_cfg, &acpi_blobs);
+        let smbios_blobs = smbios::build_smbios3(&SmbiosConfig {
+            num_cpus: 4,
+            memory_mb: 8192,
+            ..SmbiosConfig::default()
+        });
+        smbios::install_fw_cfg(&fw_cfg, &smbios_blobs);
+
+        // 2. Wire ACPI GED (`ACPI0013`) and TPM 2.0 CRB (`MSFT0101`).
+        let acpi_ged = Arc::new(AcpiGed::new(Arc::clone(&irq) as Arc<dyn crate::traits::IrqSink>));
+        let tpm_crb = Arc::new(TpmCrb::new(Arc::new(BuiltinTpm2Backend::new())));
+
+        // 3. Wire PCIe bus: host bridge 00:00.0, NVMe 00:02.0 (swizzled INTx 38),
+        //    Profil B multi-function stub at 00:06.0.
+        let pci_bus = Arc::new(PciBus::new());
+        pci_bus.add_device(Arc::new(PciHostBridge::new())).unwrap();
+        let disk_backend = Arc::new(RamSwapBackend::new(1024 * 1024).unwrap());
+        let nvme_bdf = PciBdf::new(0, 2, 0);
+        let nvme_intx = INTID_PCIE_INTA + (u32::from(nvme_bdf.dev) % 4);
+        assert_eq!(nvme_intx, 38);
+        let nvme = Arc::new(NvmePci::new(
+            NvmePciConfig {
+                bdf: nvme_bdf,
+                serial: "win0".to_string(),
+                max_io_queues: 4,
+                intx_intid: nvme_intx,
+            },
+            disk_backend,
+            Arc::clone(&mem),
+            Arc::clone(&irq) as Arc<dyn crate::traits::IrqSink>,
+        ));
+        pci_bus.add_device(nvme.clone()).unwrap();
+        pci_bus.add_device(Arc::new(PciDummyFunc0::new(0, 0x06))).unwrap();
+
+        // 4. Register all Wave 5 MMIO regions on MmioRouter with zero overlap.
+        let mut rb = MmioRouter::builder();
+        rb.register(FW_CFG_BASE, FW_CFG_SIZE, fw_cfg)
+            .register(ACPI_GED_BASE, ACPI_GED_SIZE, acpi_ged.clone())
+            .register(TPM_CRB_BASE, TPM_CRB_SIZE, tpm_crb.clone())
+            .register(PCIE_ECAM_BASE, PCIE_ECAM_SIZE, pci_bus.ecam_device())
+            .register(PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, pci_bus.mmio32_device())
+            .register(PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE, pci_bus.mmio64_device());
+        let mmio = rb.build().unwrap();
+
+        // Verify ACPI GED graceful powerdown asserts SPI 40 and clears on MMIO read.
+        acpi_ged.trigger_powerdown();
+        assert_eq!(irq.take_events(), vec![IrqEvent::Spi { intid: INTID_ACPI_GED, level: true }]);
+        assert_eq!(mmio.read(ACPI_GED_BASE, 4), Some(u64::from(ACPI_GED_EVT_PWRBTN)));
+        assert_eq!(irq.take_events(), vec![IrqEvent::Spi { intid: INTID_ACPI_GED, level: false }]);
+
+        // Verify TPM 2.0 CRB INTF_ID register is live at TPM_CRB_BASE + 0x30.
+        assert_eq!(mmio.read(TPM_CRB_BASE + 0x30, 4).unwrap() & 0x0F, 0x01);
+
+        // Verify NVMe PCIe VID:DID (`1b36:0010`) and class (`01:08:02`) at 00:02.0.
+        let nvme_vid_did =
+            mmio.read(PCIE_ECAM_BASE + PciEcamDevice::encode_offset(nvme_bdf, 0x00), 4).unwrap();
+        assert_eq!(nvme_vid_did, 0x0010_1b36);
+        let nvme_class =
+            mmio.read(PCIE_ECAM_BASE + PciEcamDevice::encode_offset(nvme_bdf, 0x08), 4).unwrap();
+        assert_eq!(nvme_class >> 8, 0x01_08_02);
+
+        // Verify NVMe sync/stats/shutdown and TPM shutdown cleanly succeed.
+        assert_eq!(nvme.rd_bytes(), 0);
+        assert_eq!(nvme.wr_bytes(), 0);
+        nvme.sync().unwrap();
+        nvme.shutdown();
+        tpm_crb.shutdown();
     }
 }

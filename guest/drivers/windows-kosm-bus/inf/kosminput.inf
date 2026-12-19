@@ -1,0 +1,61 @@
+; SPDX-License-Identifier: GPL-2.0-only OR MIT
+;
+; kosminput.inf: installs kosminput.sys (VHF virtual HID keyboard, relative
+; mouse, and absolute digitizer/tablet) on child PDO KOSMBUS\INPUT.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ruxn%
+CatalogFile = kosmbus.cat
+DriverVer   = 12/19/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+kosminput.sys = 1
+
+[Manufacturer]
+%ruxn% = ruxn, NTarm64
+
+[ruxn.NTarm64]
+%KosmInputDesc% = KosmInput_Install, KOSMBUS\INPUT
+
+[KosmInput_Install.NT]
+CopyFiles = KosmInput_CopyFiles
+
+[KosmInput_CopyFiles]
+kosminput.sys
+
+[KosmInput_Install.NT.HW]
+AddReg = KosmInput_VhfLowerFilter
+
+[KosmInput_VhfLowerFilter]
+HKR,, "LowerFilters", 0x00010008, "vhf"
+
+[KosmInput_Install.NT.Services]
+AddService = kosminput, 0x00000002, KosmInput_Service
+
+[KosmInput_Service]
+DisplayName   = %KosmInputDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\kosminput.sys
+
+[KosmInput_Install.NT.Wdf]
+KmdfService = kosminput, KosmInput_WdfSect
+
+[KosmInput_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ruxn          = "ruxn"
+KosmInputDesc = "Guesthouse Kosm-Bus Virtual HID Input Controller"
+DiskName      = "Guesthouse Kosm-Bus Driver Disk"

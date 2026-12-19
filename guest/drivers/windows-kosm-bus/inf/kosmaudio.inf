@@ -1,0 +1,61 @@
+; SPDX-License-Identifier: GPL-2.0-only OR MIT
+;
+; kosmaudio.inf: installs kosmaudio.sys (WaveRT / PortCls 48 kHz stereo PCM
+; playback/capture + BAR 4 atomic mixer) on child PDO KOSMBUS\AUDIO.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ruxn%
+CatalogFile = kosmbus.cat
+DriverVer   = 12/19/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+kosmaudio.sys = 1
+
+[Manufacturer]
+%ruxn% = ruxn, NTarm64
+
+[ruxn.NTarm64]
+%KosmAudioDesc% = KosmAudio_Install, KOSMBUS\AUDIO
+
+[KosmAudio_Install.NT]
+Include   = ks.inf, wdmaudio.inf
+Needs     = KS.Registration, WDMAUDIO.Registration
+CopyFiles = KosmAudio_CopyFiles
+AddReg    = KosmAudio_AddReg
+
+[KosmAudio_CopyFiles]
+kosmaudio.sys
+
+[KosmAudio_AddReg]
+HKR,, AssociatedFilters, , "wdmaud,swmidi,redbook"
+HKR,, Driver,            , kosmaudio.sys
+HKR, Drivers, SubClasses, , "wave,mixer"
+HKR, Drivers\wave\wdmaud.drv,  Driver,      , wdmaud.drv
+HKR, Drivers\mixer\wdmaud.drv, Driver,      , wdmaud.drv
+HKR, Drivers\wave\wdmaud.drv,  Description, , %KosmAudioDesc%
+HKR, Drivers\mixer\wdmaud.drv, Description, , %KosmAudioDesc%
+
+[KosmAudio_Install.NT.Services]
+AddService = kosmaudio, 0x00000002, KosmAudio_Service
+
+[KosmAudio_Service]
+DisplayName   = %KosmAudioDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\kosmaudio.sys
+
+[Strings]
+ruxn          = "ruxn"
+KosmAudioDesc = "Guesthouse Kosm-Bus CoreAudio PCM Controller"
+DiskName      = "Guesthouse Kosm-Bus Driver Disk"

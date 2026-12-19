@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! PCIe Root Complex, ECAM configuration space, lock-free MSI-X controller,
-//! dynamic BAR relocation with Stage-2 SHM mapping, and native Kosm-Bus PCIe hub.
+//! dynamic BAR relocation with Stage-2 SHM mapping, Multi-Queue NVMe 1.4 controller,
+//! and native Kosm-Bus PCIe hub.
 
 pub mod bus;
 pub mod ecam;
 pub mod kosm_bus;
 pub mod msi;
 pub mod msix;
+pub mod nvme;
 pub mod pvg_fwd;
 
 pub use bus::{
@@ -16,6 +18,7 @@ pub use bus::{
 pub use ecam::{PciEcamDevice, PciMmioWindow};
 pub use kosm_bus::{KosmBusPci, KosmBusPciConfig, parse_kosm_bus_services, parse_service_mask};
 pub use msix::MsixState;
+pub use nvme::{NvmePci, NvmePciConfig};
 pub use pvg_fwd::{PvgFwdConfig, PvgFwdPci};
 
 /// Read `size` (`1`, `2`, `4`, or `8`) little-endian bytes from `buf` at `offset`, zero-padded on OOB.

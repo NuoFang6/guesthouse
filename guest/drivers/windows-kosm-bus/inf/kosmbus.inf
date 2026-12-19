@@ -1,0 +1,66 @@
+; SPDX-License-Identifier: GPL-2.0-only OR MIT
+;
+; kosmbus.inf: installs kosmbus.sys on the Kosm-Bus v1.0 paravirtual PCIe hub
+; (Profil B Function 1, PCI\VEN_1AF4&DEV_10F2&SUBSYS_4B425258), pairing with
+; ruxnwddm on Function 0 (PCI\VEN_1AF4&DEV_10F1). Matches any PCI slot
+; (00:06.1, 00:10.1, etc.) automatically and requests up to 32 MSI-X vectors.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ruxn%
+CatalogFile = kosmbus.cat
+DriverVer   = 12/19/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+kosmbus.sys = 1
+
+[Manufacturer]
+%ruxn% = ruxn, NTarm64
+
+[ruxn.NTarm64]
+%KosmBusDesc% = KosmBus_Install, PCI\VEN_1AF4&DEV_10F2&SUBSYS_4B425258
+
+[KosmBus_Install.NT]
+CopyFiles = KosmBus_CopyFiles
+
+[KosmBus_CopyFiles]
+kosmbus.sys
+
+[KosmBus_Install.NT.HW]
+AddReg = KosmBus_Msi
+
+[KosmBus_Msi]
+HKR, "Interrupt Management", , 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", , 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 32
+
+[KosmBus_Install.NT.Services]
+AddService = kosmbus, 0x00000002, KosmBus_Service
+
+[KosmBus_Service]
+DisplayName   = %KosmBusDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START (PnP)
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\kosmbus.sys
+
+[KosmBus_Install.NT.Wdf]
+KmdfService = kosmbus, KosmBus_WdfSect
+
+[KosmBus_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ruxn        = "ruxn"
+KosmBusDesc = "Guesthouse Kosm-Bus Paravirtual PCIe Hub"
+DiskName    = "Guesthouse Kosm-Bus Driver Disk"
