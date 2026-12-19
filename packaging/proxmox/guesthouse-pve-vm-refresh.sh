@@ -5,6 +5,7 @@
 #   Re-runs setup-vm.sh on stopped GPU-PV VMs listed in /etc/guesthouse/proxmox/VMID.conf, keeping
 #   their slot, RAM, snippet storage, custom PCI addresses, extra_daemon_env and custom daemon=.
 #   Running or paused VMs are never modified; the safe maintenance sequence is printed instead.
+#   A VM with neither Guesthouse's hookscript nor gpupv-render in args: is left to do by hand.
 #
 # vm cleanup [--dry-run] [--yes]
 #   Removes orphaned /etc/guesthouse/proxmox/VMID.conf files whose Proxmox VM config no longer
@@ -173,7 +174,18 @@ plan_refresh_vm() {
     detect_pci_addresses "$r_args"
 
     case $r_hook in
-        '' | */guesthouse.sh | */guesthouse-pve.sh) ;;
+        */guesthouse.sh | */guesthouse-pve.sh) ;;
+        '')
+            # Proxmox gives a removed VM's ID to the next new VM, and the old file here stays. Without the
+            # hookscript or the GPU's words, this may be that other VM, and setup-vm.sh would take it over.
+            case " $r_args " in
+                *" -device gpupv-render,"*) ;;
+                *)
+                    host_by_hand "VM $vmid has neither Guesthouse's hookscript nor the GPU's words in args:, so it may be another VM that was given the ID after VM $vmid was removed, and vm refresh leaves it alone. If it is Guesthouse's, run $SETUP_VM_SELF --user $r_user --slot $r_slot --ram $r_ram $vmid $r_machine. If not, remove /etc/guesthouse/proxmox/$vmid.conf."
+                    return 0
+                    ;;
+            esac
+            ;;
         *)
             safe_hook=$(printf '%s' "$r_hook" | tr -d '[:cntrl:]')
             host_by_hand "VM $vmid uses custom hookscript $safe_hook, so vm refresh won't overwrite it. Review and update VM $vmid by hand (or run $SETUP_VM_SELF $vmid $r_machine if you want to replace it)."

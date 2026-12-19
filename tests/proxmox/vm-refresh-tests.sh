@@ -388,6 +388,36 @@ test_vm_refresh_never_overwrites_custom_hookscript() {
     [ ! -s "$T/calls" ] || fail "single-target refresh modified custom hookscript VM: $(cat "$T/calls")"
 }
 
+# VM 101 was removed and its file stayed, and Proxmox gave 101 to a new VM of someone else's.
+test_vm_refresh_leaves_a_reused_vm_id_alone() {
+    make_refresh_stand_ins
+    printf 'user=alice\nslot=1\nram=8G\nmachine=win101\ndaemon_env=\n' >"$R/etc/guesthouse/proxmox/101.conf"
+    printf 'bios: ovmf\nmachine: pc-q35-11.1\nmemory: 4096\nostype: l26\n' >"$R/etc/pve/qemu-server/101.conf"
+    cp "$R/etc/pve/qemu-server/101.conf" "$T/unrelated.conf"
+
+    run_vm_refresh 101 --yes
+    exit_was 1
+    said "Left to do by hand:"
+    said "VM 101 has neither Guesthouse's hookscript nor the GPU's words in args:"
+    said "If not, remove /etc/guesthouse/proxmox/101.conf."
+    [ ! -s "$T/setup-dry-runs" ] || fail "it ran setup-vm.sh --dry-run on the other VM"
+    [ ! -s "$T/calls" ] || fail "it changed the other VM: $(cat "$T/calls")"
+    cmp -s "$T/unrelated.conf" "$R/etc/pve/qemu-server/101.conf" || fail "the other VM's config changed"
+
+    run_vm_refresh --all --yes
+    exit_was 1
+    said "VM 101 has neither Guesthouse's hookscript nor the GPU's words in args:"
+    [ ! -s "$T/calls" ] || fail "--all changed the other VM: $(cat "$T/calls")"
+
+    # Without the hookscript but with the GPU's words, it's still Guesthouse's VM.
+    make_windows_vm 101 1 8
+    printf 'user=alice\nslot=1\nram=8G\nmachine=win101\ndaemon_env=\n' >"$R/etc/guesthouse/proxmox/101.conf"
+    sed -i '/^hookscript: /d' "$R/etc/pve/qemu-server/101.conf"
+    run_vm_refresh 101 --yes
+    exit_was 0
+    called "setup-vm.sh --user alice --slot 1 --ram 8G --storage local --render-address 0x6 101 win101"
+}
+
 test_vm_cleanup_skips_activating_daemons_and_sanitizes_control_chars() {
     make_refresh_stand_ins
     printf 'user=alice\nslot=2\nram=6G\nmachine=win102\ndaemon_env=\n' >"$R/etc/guesthouse/proxmox/102.conf"
