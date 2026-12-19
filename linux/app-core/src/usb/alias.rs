@@ -17,6 +17,8 @@ const ALIAS_MAX_CHARS: usize = 40;
 const SERIAL_MIN_BYTES: usize = 4;
 /// The longest serial taken to tell units apart.
 const SERIAL_MAX_BYTES: usize = 256;
+/// The folder in the state folder that holds each machine's aliases, under its id.
+const ALIAS_FOLDER: &str = "usb-aliases";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Alias {
@@ -33,6 +35,16 @@ pub fn checked_alias(value: &str) -> Result<String> {
         return Err(Failure::new(format!("Use at most {ALIAS_MAX_CHARS} characters.")));
     }
     Ok(text.into())
+}
+
+/// The folder that holds this machine's aliases.
+fn alias_folder(context: &Context, id: &str) -> PathBuf {
+    context.paths.state.join(ALIAS_FOLDER).join(id)
+}
+
+/// Takes a deleted machine's aliases with it, so a new machine given its id starts with none.
+pub fn forget(context: &Context, id: &str) {
+    let _ = fs::remove_dir_all(alias_folder(context, id));
 }
 
 // Resolve the same sysfs instance twice. Neither bus addresses nor ports alone
@@ -74,7 +86,7 @@ fn keys(context: &Context, machine: &Machine, devices: &[UsbDevice]) -> BTreeMap
         for b in digest.finalize() {
             write!(key, "{b:02x}").expect("writing into a string");
         }
-        let path = context.paths.state.join("usb-aliases").join(format!("{key}.json"));
+        let path = alias_folder(context, &machine.id).join(format!("{key}.json"));
         groups.entry(path).or_default().push(device.qemu_id());
     }
     groups
@@ -167,6 +179,7 @@ mod tests {
         let d = usb_devices(&c).pop().unwrap();
         save_alias(&c, &m, &d, "  Desk sensor  ", true).unwrap();
         let key = keys(&c, &m, std::slice::from_ref(&d)).remove(&d.qemu_id()).unwrap();
+        assert!(key.starts_with(alias_folder(&c, &m.id)));
         assert!(!key.display().to_string().contains("X734"));
         assert_eq!(fs::read_to_string(&key).unwrap().trim(), "\"Desk sensor\"");
         assert!(aliases(&c, &other, std::slice::from_ref(&d))[&d.qemu_id()].text.is_empty());
@@ -196,7 +209,7 @@ mod tests {
             assert!(!name.persistent);
             assert!(save_alias(&c, &m, &device, "Local", true).is_err());
         }
-        assert!(!c.paths.state.join("usb-aliases").exists());
+        assert!(!c.paths.state.join(ALIAS_FOLDER).exists());
     }
 
     #[test]
