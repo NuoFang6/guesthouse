@@ -118,7 +118,7 @@ fn set_of(root: &Path, machine: &Machine, target: &Target) -> std::result::Resul
         }
         // A machine pinned to cores goes back on them, and one that isn't, or whose CPU has no cores
         // to pin to any more, back on every CPU.
-        Target::All if machine.vcache_pin => Some(preferred_cpus(root)).filter(|cpus| !cpus.is_empty()),
+        Target::All if machine.fixed_pin() => Some(preferred_cpus(root)).filter(|cpus| !cpus.is_empty()),
         Target::All => None,
     })
 }
@@ -323,6 +323,9 @@ pub(crate) fn move_vcpus_with(
     mover: &mut dyn FnMut(u64, &str) -> bool,
 ) -> Result<String> {
     let name = &machine.name;
+    if machine.entire_cpu() {
+        return Err(Failure::new("Turn off Use the entire CPU before moving vCPUs."));
+    }
     let found = status(context, machine);
     let (Some(slot), Some(qemu)) = (found.slot, found.qemu) else {
         return Err(Failure(format!("{name} is off, so it has no vCPUs to move.")));

@@ -78,7 +78,7 @@ fn a_running_machine_s_figures_cannot_change_and_say_so() {
     app.areas.devices.facts = Some(DevicesFacts::unknown("w11"));
     app.entry_mut("w11").unwrap().status.state = State::Running;
     let figures = area(&app, 0).processor.unwrap();
-    assert_eq!(figures.note, "The VM must be off to change these.");
+    assert_eq!(figures.note, "Power off to change the CPU size, RAM or pinning.");
     let ram = stepper(&figures, DevicesStepper::Ram);
     assert!(!ram.can_less && !ram.can_more);
     let sound = area(&app, 0).sound.unwrap();
@@ -633,6 +633,72 @@ fn a_zip_for_another_guest_cannot_replace_the_installed_copy() {
     run_jobs(&mut app);
     assert_eq!(std::fs::read_to_string(old.folder.join("plugin.toml")).unwrap(), WATCHER);
     assert_eq!(app.toast.as_ref().unwrap().text, "Requires Ubuntu.");
+}
+
+#[test]
+fn entire_cpu_is_one_opt_in_and_only_its_mode_changes_live() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let mut facts = DevicesFacts::unknown("w11");
+    facts.cpu_placement.threads = 32;
+    facts.cpu_placement.cores = 16;
+    app.areas.devices.facts = Some(facts);
+    let before = load(&app.context, "w11").unwrap();
+    let mode = |app: &App| {
+        area(app, 0).processor.unwrap().rows.into_iter().find_map(|r| match r {
+            DevicesRow::Choice(c) if c.key == DevicesChoice::CpuPlacement => Some(c),
+            _ => None,
+        })
+    };
+    let toggle = || devices(DevicesAction::Toggle(DevicesSwitch::EntireCpu));
+    assert!(mode(&app).is_none());
+    act(&mut app, toggle());
+    run_jobs(&mut app);
+    let choice = mode(&app).unwrap();
+    assert_eq!(choice.labels, ["Standard", "Automatic"]);
+    assert_eq!(choice.chosen, 0);
+    act(&mut app, devices(DevicesAction::Step(DevicesStepper::Cores, 1)));
+    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::VcachePin)));
+    app.entry_mut("w11").unwrap().status.state = State::Running;
+    act(&mut app, toggle());
+    assert!(app.jobs.whats().is_empty());
+    act(&mut app, devices(DevicesAction::Choose(DevicesChoice::CpuPlacement, 1)));
+    run_jobs(&mut app);
+    assert_eq!(mode(&app).unwrap().chosen, 1);
+    let mut expected = before;
+    expected.cpu_placement.entire_cpu = true;
+    expected.cpu_placement.automatic = true;
+    assert_eq!(load(&app.context, "w11").unwrap(), expected);
+    app.entry_mut("w11").unwrap().status.state = State::Off;
+    act(&mut app, toggle());
+    run_jobs(&mut app);
+    assert!(mode(&app).is_none());
+    expected.cpu_placement.entire_cpu = false;
+    assert_eq!(load(&app.context, "w11").unwrap(), expected);
+}
+
+#[test]
+fn a_capped_vcpu_count_says_so_beside_the_switch() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let mut facts = DevicesFacts::unknown("w11");
+    facts.cpu_placement.threads = 128;
+    facts.cpu_placement.cores = 64;
+    app.areas.devices.facts = Some(facts.clone());
+    app.entry_mut("w11").unwrap().machine.cpu_placement.entire_cpu = true;
+    let said = |app: &App| {
+        area(app, 0).processor.unwrap().rows.into_iter().find_map(|row| match row {
+            DevicesRow::Switch(vm) if vm.key == DevicesSwitch::EntireCpu => Some(vm.subtitle),
+            _ => None,
+        })
+    };
+    assert_eq!(said(&app).unwrap(), "64 cores · 128 threads · Shared with Linux");
+    facts.cpu_placement.cap = Some("Capped at 64 vCPUs, the most macOS runs".to_owned());
+    app.areas.devices.facts = Some(facts);
+    assert_eq!(
+        said(&app).unwrap(),
+        "64 cores · 128 threads · Shared with Linux · Capped at 64 vCPUs, the most macOS runs"
+    );
 }
 
 #[test]

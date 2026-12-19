@@ -936,3 +936,36 @@ fn every_boot_gives_its_files_by_the_drive_rules() {
         drive_rules::check(&run.qemu_arguments());
     }
 }
+
+#[test]
+fn full_cpu_uses_the_available_threads_and_restores_the_saved_count() {
+    let scratch = Scratch::new();
+    let mut ctx = scratch_context(&scratch);
+    ctx.cpus = scratch.path("cpus");
+    std::fs::create_dir_all(ctx.processes.join("self")).unwrap();
+    for count in [3, 6, 8, 12, 16] {
+        let mut machine = windows();
+        machine.cores = 4;
+        machine.vcache_pin = true;
+        machine.cpu_placement.entire_cpu = true;
+        assert!(!machine.fixed_pin());
+        let threads = count * 2;
+        for id in 0..threads {
+            let dir = ctx.cpus.join(format!("cpu{id}/topology"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("core_cpus_list"), format!("{},{}", id % count, id % count + count))
+                .unwrap();
+        }
+        std::fs::write(ctx.processes.join("self/status"), format!("Cpus_allowed_list: 0-{}", threads - 1))
+            .unwrap();
+        let vm = VmPlan::new(&ctx, &machine, Boot::Gpu, slots::first(), 0);
+        assert_eq!(
+            value_after(&vm.qemu_arguments(), "-smp"),
+            format!("{threads},sockets=1,cores={count},threads=2")
+        );
+        assert!(vm.vcpu_pins.is_empty());
+        machine.cpu_placement.entire_cpu = false;
+        assert!(machine.fixed_pin());
+        assert_eq!(VmPlan::new(&ctx, &machine, Boot::Gpu, slots::first(), 0).cores, 4);
+    }
+}

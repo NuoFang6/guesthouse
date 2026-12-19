@@ -26,6 +26,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
+const FOLLOWS_THIS_PC: &str = "Use the entire CPU is on, so the cores follow this PC. Turn it off first, in the \
+                               app's Hardware settings under Processor and Memory.";
 const SETTINGS: [&str; 35] = [
     "cores",
     "ram",
@@ -128,6 +130,11 @@ fn not_for_ubuntu(machine: &Machine) -> Result<()> {
     }
 }
 
+/// The cores the app greys out while the machine has the whole CPU.
+fn cores_are_its_own(machine: &Machine) -> Result<()> {
+    if machine.entire_cpu() { Err(Failure::new(FOLLOWS_THIS_PC)) } else { Ok(()) }
+}
+
 fn must_be_off(context: &Context, machine: &Machine) -> Result<()> {
     let found = status(context, machine);
     if found.state == State::Off && !found.busy { Ok(()) } else { Err(Failure::new(MUST_BE_OFF)) }
@@ -196,6 +203,7 @@ pub(super) fn set(
 ) -> Result<()> {
     match key {
         "cores" => {
+            cores_are_its_own(&machine)?;
             must_be_off(context, &machine)?;
             let (least, most) = cores_range(context, &machine);
             let cores = whole_number(key, value)?;
@@ -210,6 +218,7 @@ pub(super) fn set(
             machine.ram_gib = ram;
         }
         PROFILE => {
+            cores_are_its_own(&machine)?;
             must_be_off(context, &machine)?;
             let Some(which) = Profile::named(value) else {
                 let names = profile::ALL.map(|each| each.name().to_lowercase()).join(", ");
@@ -555,7 +564,12 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
     line(out, "name", &machine.name)?;
     line(out, "id", &machine.id)?;
     line(out, "folder", &machine.folder(context).display())?;
-    line(out, "cores", &machine.cores)?;
+    if machine.entire_cpu() {
+        let cores = format!("follow this PC (Use the entire CPU is on; {} when it is off)", machine.cores);
+        line(out, "cores", &cores)?;
+    } else {
+        line(out, "cores", &machine.cores)?;
+    }
     line(out, "ram", &format!("{} GiB", machine.ram_gib))?;
     let has = profile::matching(machine, &profile::pc(context, machine));
     line(out, PROFILE, &has.map_or("custom".to_owned(), |which| which.name().to_lowercase()))?;

@@ -60,9 +60,9 @@ impl VmPlan {
             "-machine",
             "q35,accel=kvm",
             "-cpu",
-            "host",
+            &format!("host{}", self.topoext_word()),
             "-smp",
-            &self.cores.to_string(),
+            &if self.thread_pairs { self.smp() } else { self.cores.to_string() },
             "-m",
             INSTALL_RAM,
             "-kernel",
@@ -165,9 +165,9 @@ impl VmPlan {
             "-machine",
             "q35,accel=kvm,memory-backend=ram0",
             "-cpu",
-            "host",
+            &format!("host{}", self.topoext_word()),
             "-smp",
-            &self.cores.to_string(),
+            &if self.thread_pairs { self.smp() } else { self.cores.to_string() },
             "-m",
             &self.ram,
             "-object",
@@ -261,6 +261,18 @@ mod tests {
     fn value_after(arguments: &[String], flag: &str) -> String {
         let at = arguments.iter().position(|word| word == flag).unwrap();
         arguments[at + 1].clone()
+    }
+
+    #[test]
+    fn guest_smt_exposes_both_threads_per_virtual_core() {
+        let scratch = Scratch::new();
+        let mut vm = plan(&scratch_context(&scratch), no_gpu());
+        let previous = vm.qemu_arguments();
+        vm.thread_pairs = true;
+        vm.cores = 32;
+        let args = vm.qemu_arguments();
+        assert_eq!(value_after(&args, "-smp"), "32,sockets=1,cores=16,threads=2");
+        assert_ne!(value_after(&args, "-smp"), value_after(&previous, "-smp"));
     }
 
     #[test]

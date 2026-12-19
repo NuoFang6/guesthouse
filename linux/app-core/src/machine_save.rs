@@ -35,6 +35,9 @@ impl Machine {
         let saved = load(context, &self.id)?;
         let changed = self.caught_up(known, &saved)?;
         changed.save(context)?;
+        if changed.cpu_placement != saved.cpu_placement {
+            crate::cpu_placement::start(context, &changed);
+        }
         load(context, &self.id)
     }
 }

@@ -430,6 +430,9 @@ impl LocalHost<'_> {
 
 impl VmHost for LocalHost<'_> {
     fn start(&self, plan: &VmPlan, machine: &Machine) -> Result<()> {
+        if let Some(why) = crate::cpu_placement::problem(self.context, machine) {
+            return Err(Failure(why));
+        }
         // QEMU opens whatever a disk's header names, jailed or not, and it may have written the header.
         plan.checked_backing_files()?;
         self.context.make_run_folder(Some(plan.slot))?;
@@ -460,6 +463,9 @@ impl VmHost for LocalHost<'_> {
         } else {
             self.start_gpu(&plan, machine, &handed)
         };
+        if started.is_ok() {
+            crate::cpu_placement::start(self.context, machine);
+        }
         if started.is_ok() && run.is_some() {
             crate::throwaway::note_started(self.context, machine);
         }
