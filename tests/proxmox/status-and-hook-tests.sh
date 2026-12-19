@@ -674,6 +674,7 @@ test_apt_hook_protects_native_context_vms_against_virgl_loss() {
     exit_was 1
     said "no +virgl1 or +virgl130"
     said "Affected native-context VM(s): 144"
+    said "apt-mark hold pve-qemu-kvm"
     not_said "145"
 
     run_hook_stdin "$(apt_v2_input "pve-qemu-kvm 11.1.3-4+virgl1+gpupv5 < 11.1.4-1+virgl1+gpupv5 $T/virgl1.deb")"

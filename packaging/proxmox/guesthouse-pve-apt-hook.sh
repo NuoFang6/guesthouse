@@ -175,6 +175,7 @@ check_incoming_qemu() {
     if [ -n "$native_vms" ] && [ "$has_virgl" = 0 ]; then
         warn "Refusing pve-qemu-kvm $pkg_version: no +virgl1 or +virgl130 version marker and no Guesthouse-Virgl field for AMD native context."
         warn "Affected native-context VM(s): $native_vms."
+        warn "To keep the installed build, as docs/proxmox.md says: apt-mark hold pve-qemu-kvm. Proxmox's QEMU fixes then wait for a new build."
         blocked=1
     fi
     if [ "$blocked" = 1 ]; then
