@@ -444,11 +444,17 @@ void kosm_close_retry_add(struct pvg_kosm *kosm, struct pvg_kosm_ctx *ctx)
 	schedule_delayed_work(&kosm->reap_work, msecs_to_jiffies(KOSM_REAP_MS));
 }
 
-/* Exported fences have a time limit. */
+/* Exported fences have a time limit (default 180 s so cold Metal shader
+ * compiles after a macOS update or on a new map do not falsely trip DEVICE_LOST). */
+static unsigned int kosm_fence_limit_ms = 180000;
+module_param_named(fence_limit_ms, kosm_fence_limit_ms, uint, 0644);
+MODULE_PARM_DESC(fence_limit_ms, "Exported fence timeout in ms (default 180000)");
+
 static void kosm_fence_limit(struct work_struct *work)
 {
 	struct pvg_kosm *kosm = container_of(to_delayed_work(work), struct pvg_kosm, fence_work);
-	unsigned long flags, limit = msecs_to_jiffies(KOSM_FENCE_LIMIT_MS);
+	unsigned int limit_ms = max(READ_ONCE(kosm_fence_limit_ms), 1000u);
+	unsigned long flags, limit = msecs_to_jiffies(limit_ms);
 	bool any = false;
 	unsigned int i;
 
