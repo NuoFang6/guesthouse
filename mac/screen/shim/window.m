@@ -1,12 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #import "screen_objc.h"
+#import <os/lock.h>
 
 static GHAppDelegate *gAppDelegate = nil;
 
 @implementation GHAppDelegate
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    const char *noAct = getenv("GUESTHOUSE_SCREEN_NO_ACTIVATE");
+    BOOL quiet = (noAct && strcmp(noAct, "1") == 0);
+    [NSApp setActivationPolicy:quiet ? NSApplicationActivationPolicyAccessory
+                                     : NSApplicationActivationPolicyRegular];
 
     NSMenu *mainMenu = [[NSMenu alloc] init];
     NSMenuItem *appItem = [[NSMenuItem alloc] init];
@@ -27,10 +31,12 @@ static GHAppDelegate *gAppDelegate = nil;
             ^{ [NSApp terminate:nil]; }
         );
     }
+    if (!quiet) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    [NSApp activateIgnoringOtherApps:YES];
+        [NSApp activateIgnoringOtherApps:YES];
 #pragma clang diagnostic pop
+    }
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
@@ -98,11 +104,19 @@ bool gh_screen_test_drag_boundary(void) {
 }
 #endif
 
-@implementation GHScreenView
+@implementation GHScreenView {
+    os_unfair_lock _ddLock;
+    GHDirectDisplayState _ddCache;
+    uint32_t _ddDrawableW;
+    uint32_t _ddDrawableH;
+    uint32_t _ddScreenW;
+    uint32_t _ddScreenH;
+}
 
 - (instancetype)initWithTitle:(NSString *)title callbacks:(GHScreenCallbacks)cb {
     self = [super initWithFrame:NSMakeRect(0, 0, 1280, 760)];
     if (!self) return nil;
+    _ddLock = OS_UNFAIR_LOCK_INIT;
     _cb = cb;
     _windowObservers = [[NSMutableArray alloc] init];
     _guestButtons = [NSMutableIndexSet indexSet];
@@ -118,9 +132,72 @@ bool gh_screen_test_drag_boundary(void) {
     self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
 
     _presenter = [[GHMetalPresenter alloc] initWithParentLayer:root];
+    __weak GHScreenView *weakSelf = self;
+    _presenter.onDisplayStateChanged = ^{
+        [weakSelf refreshDirectDisplaySnapshot];
+    };
     [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
     [self buildOverlaysWithTitle:title];
+    _fastInput = [[GHFastInput alloc] initWithView:self];
+    [self refreshDirectDisplaySnapshot];
     return self;
+}
+
+- (void)refreshDirectDisplaySnapshot {
+    if (![NSThread isMainThread]) {
+        __weak GHScreenView *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf refreshDirectDisplaySnapshot]; });
+        return;
+    }
+    NSWindow *win = self.window;
+    CAMetalLayer *ml = _presenter.metalLayer;
+    BOOL fs = win && ((win.styleMask & NSWindowStyleMaskFullScreen) != 0);
+    BOOL metalActive = (ml != nil && !ml.hidden && _presenter.pictureLayer.hidden);
+    BOOL opaque = (ml != nil && ml.isOpaque && self.layer.isOpaque && (!win || win.isOpaque));
+    BOOL edr = (ml != nil && ml.wantsExtendedDynamicRangeContent);
+    uint32_t overlays = 0;
+    for (NSView *sub in self.subviews) {
+        if (!sub.hidden && sub.alphaValue > 0.0) overlays++;
+    }
+    uint32_t drawables = ml ? (uint32_t)ml.maximumDrawableCount : gh_screen_metal_drawable_count();
+    BOOL vsync = ml ? ml.displaySyncEnabled : gh_screen_metal_vsync_enabled();
+    BOOL metalCur = _presenter ? [_presenter metalCursorEnabled] : NO;
+    CGSize ds = ml ? ml.drawableSize : CGSizeZero;
+    uint32_t dw = (uint32_t)llround(ds.width);
+    uint32_t dh = (uint32_t)llround(ds.height);
+    NSScreen *scr = win.screen ?: NSScreen.mainScreen;
+    CGFloat scale = win ? win.backingScaleFactor : (scr ? scr.backingScaleFactor : 1.0);
+    uint32_t sw = scr ? (uint32_t)llround(scr.frame.size.width * scale) : 0;
+    uint32_t sh = scr ? (uint32_t)llround(scr.frame.size.height * scale) : 0;
+
+    os_unfair_lock_lock(&_ddLock);
+    _ddCache.fullscreen = fs;
+    _ddCache.metal_active = metalActive;
+    _ddCache.opaque = opaque;
+    _ddCache.edr_active = edr;
+    _ddCache.visible_overlays = overlays;
+    _ddCache.drawables = drawables;
+    _ddCache.vsync = vsync;
+    _ddCache.metal_cursor = metalCur;
+    _ddDrawableW = dw;
+    _ddDrawableH = dh;
+    _ddScreenW = sw;
+    _ddScreenH = sh;
+    os_unfair_lock_unlock(&_ddLock);
+}
+
+- (void)readDirectDisplayStateForPictureWidth:(uint32_t)picW height:(uint32_t)picH outState:(GHDirectDisplayState *)outState {
+    if (!outState) return;
+    os_unfair_lock_lock(&_ddLock);
+    GHDirectDisplayState st = _ddCache;
+    uint32_t dw = _ddDrawableW, dh = _ddDrawableH;
+    uint32_t sw = _ddScreenW, sh = _ddScreenH;
+    os_unfair_lock_unlock(&_ddLock);
+    bool picMatches = (picW > 0 && picH > 0 && dw == picW && dh == picH);
+    bool screenMatches = (!st.fullscreen || (sw > 0 && sh > 0 && dw == sw && dh == sh));
+    st.scale_1to1 = picMatches && screenMatches;
+    st.ready = st.fullscreen && st.metal_active && st.opaque && st.visible_overlays == 0 && st.scale_1to1;
+    *outState = st;
 }
 
 - (BOOL)isFlipped { return YES; }
@@ -230,6 +307,7 @@ bool gh_screen_test_drag_boundary(void) {
     _resumeKeyboard = NO;
     NSWindow *win = self.window;
     if (!win) {
+        [_fastInput stop];
         if (_cb.on_live_resize) _cb.on_live_resize(_cb.ctx, false);
         if (_cb.on_release_keyboard) _cb.on_release_keyboard(_cb.ctx, false);
         return;
@@ -286,6 +364,7 @@ bool gh_screen_test_drag_boundary(void) {
                 if (!v || !v.cb.on_window_key_changed) return;
                 BOOL active = [notification.name isEqual:NSApplicationDidBecomeActiveNotification];
                 v.cb.on_window_key_changed(v.cb.ctx, active && (focusedViewer(v.window) || GHAppWindowFocused()));
+                [v.fastInput updateFocusState];
             }];
         [_windowObservers addObject:token];
     }
@@ -293,6 +372,7 @@ bool gh_screen_test_drag_boundary(void) {
         if (v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, focusedViewer(v.window));
         if (v.resumeKeyboard && v.cb.on_capture_keyboard) v.cb.on_capture_keyboard(v.cb.ctx);
         v.resumeKeyboard = NO;
+        [v.fastInput updateFocusState];
     });
     watch(NSWindowDidResignKeyNotification, ^(GHScreenView *v) {
         v.resumeKeyboard = v.captured;
@@ -302,24 +382,44 @@ bool gh_screen_test_drag_boundary(void) {
         [v.pillView updatePointer:NSZeroPoint inside:NO pointerLocked:NO];
         if (v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, false);
         if (v.cb.on_release_keyboard) v.cb.on_release_keyboard(v.cb.ctx, false);
+        [v.fastInput updateFocusState];
     });
     watch(NSWindowWillStartLiveResizeNotification, ^(GHScreenView *v) {
         if (v.cb.on_live_resize) v.cb.on_live_resize(v.cb.ctx, true);
     });
     watch(NSWindowDidEndLiveResizeNotification, ^(GHScreenView *v) {
         if (v.cb.on_live_resize) v.cb.on_live_resize(v.cb.ctx, false);
+        [v.fastInput updateGeometry];
         [v emitSizeSettled];
+    });
+    watch(NSWindowDidMoveNotification, ^(GHScreenView *v) {
+        [v.fastInput updateGeometry];
     });
     watch(NSWindowDidChangeScreenNotification, ^(GHScreenView *v) {
         if (v.displayLink && v.window) [v refreshDisplayLinkRate:v.displayLink forWindow:v.window];
+        [v.fastInput updateGeometry];
         [v emitSizeSettled];
     });
     watch(NSWindowDidEnterFullScreenNotification, ^(GHScreenView *v) {
+        v.isFullscreen = YES;
         [v.pillView setFullscreen:YES];
+        [v.pillView dismiss];
+        v.window.opaque = YES;
+        v.window.hasShadow = NO;
+        if (v.cb.on_fullscreen_changed) v.cb.on_fullscreen_changed(v.cb.ctx, true);
+        [v updateLayerGeometry];
+        [v refreshDirectDisplaySnapshot];
+        [v.fastInput updateGeometry];
         [v emitSizeSettled];
     });
     watch(NSWindowDidExitFullScreenNotification, ^(GHScreenView *v) {
+        v.isFullscreen = NO;
         [v.pillView setFullscreen:NO];
+        v.window.hasShadow = YES;
+        if (v.cb.on_fullscreen_changed) v.cb.on_fullscreen_changed(v.cb.ctx, false);
+        [v updateLayerGeometry];
+        [v refreshDirectDisplaySnapshot];
+        [v.fastInput updateGeometry];
         [v emitSizeSettled];
     });
 
@@ -363,6 +463,7 @@ bool gh_screen_test_drag_boundary(void) {
     [super layout];
     [self.pillView layoutPanels];
     [self updateLayerGeometry];
+    [self.fastInput updateGeometry];
 }
 
 - (void)updateLayerGeometry {
@@ -381,6 +482,7 @@ bool gh_screen_test_drag_boundary(void) {
         _presenter.metalLayer.drawableSize = CGSizeMake(dw, dh);
     }
     [CATransaction commit];
+    [self refreshDirectDisplaySnapshot];
 }
 
 - (void)updateTrackingAreas {

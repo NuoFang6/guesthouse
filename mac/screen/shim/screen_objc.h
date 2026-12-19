@@ -7,6 +7,7 @@
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import "fast_input.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -36,6 +37,7 @@ static inline NSPasteboard *GHSessionBoard(void) { return NSPasteboard.generalPa
 @property (nonatomic, strong, nullable) CAMetalLayer *metalLayer;
 @property (nonatomic, strong) CALayer *pictureLayer;
 @property (atomic, strong, nullable) id<MTLSharedEvent> sharedEvent;
+@property (nonatomic, copy, nullable) void (^onDisplayStateChanged)(void);
 - (nullable instancetype)initWithParentLayer:(nullable CALayer *)parentLayer;
 - (GHPixelFormat)updateSlotsGeneration:(uint32_t)gen width:(uint32_t)w height:(uint32_t)h count:(uint32_t)cnt surfaces:(IOSurfaceRef const _Nonnull * _Nullable)surfaces;
 - (void)clearSlots;
@@ -46,8 +48,12 @@ static inline NSPasteboard *GHSessionBoard(void) { return NSPasteboard.generalPa
             missingEvent:(bool *)missingEvent
                 hostTime:(uint64_t)hostTime
              onCompleted:(void (* _Nullable)(void * _Nullable, uint32_t, uint32_t))onCompleted
-             onPresented:(void (* _Nullable)(void * _Nullable, uint64_t, double))onPresented
+             onPresented:(const GHScreenPresented * _Nullable)onPresented
                    cbCtx:(void * _Nullable)cbCtx;
+- (void)setMetalCursorEnabled:(BOOL)enabled;
+- (BOOL)metalCursorEnabled;
+- (void)updateCursorGlyphWidth:(uint32_t)w height:(uint32_t)h hotX:(uint32_t)hx hotY:(uint32_t)hy bgra:(const uint8_t * _Nullable)pixels bytes:(size_t)len;
+- (void)updateCursorPositionX:(int32_t)x y:(int32_t)y shown:(BOOL)shown;
 - (void)clear;
 @end
 
@@ -69,6 +75,7 @@ void GHToggleFullscreen(NSWindow *window, NSString * _Nullable monitor);
 - (void)setHasInput:(BOOL)hasInput pointerTaken:(BOOL)pointerTaken running:(BOOL)running statsOn:(BOOL)statsOn sound:(BOOL)sound;
 - (void)updateSendKeyTitles:(nullable NSArray<NSString *> *)titles;
 - (void)setFullscreen:(BOOL)fullscreen;
+- (void)dismiss;
 - (void)installPanelsInView:(NSView *)view;
 - (void)layoutPanels;
 - (void)setMediaCamera:(BOOL)camera enabled:(BOOL)enabled pending:(BOOL)pending notice:(nullable NSString *)notice;
@@ -97,8 +104,10 @@ BOOL GHAppWindowFocused(void);
 @property (nonatomic, strong, nullable) CADisplayLink *displayLink;
 @property (nonatomic, strong) NSMutableArray<id> *windowObservers;
 @property (nonatomic, strong, nullable) id motionMonitor;
+@property (nonatomic, strong, nullable) GHFastInput *fastInput;
 @property (nonatomic, assign) BOOL captured;
 @property (nonatomic, assign) BOOL pointerTaken;
+@property (nonatomic, assign) BOOL isFullscreen;
 @property (nonatomic, assign) int cursorAppearance;
 @property (nonatomic, strong, nullable) NSCursor *cachedGuestCursor;
 @property (nonatomic, strong) NSCursor *hiddenCursor;
@@ -116,6 +125,8 @@ BOOL GHAppWindowFocused(void);
 @property (nonatomic, strong) NSView *viewerPill;
 @property (nonatomic, strong) NSTextField *viewerLabel;
 - (instancetype)initWithTitle:(nullable NSString *)title callbacks:(GHScreenCallbacks)cb;
+- (void)refreshDirectDisplaySnapshot;
+- (void)readDirectDisplayStateForPictureWidth:(uint32_t)picW height:(uint32_t)picH outState:(GHDirectDisplayState *)outState;
 @end
 
 struct GHScreenUI {

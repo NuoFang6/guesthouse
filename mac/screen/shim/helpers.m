@@ -52,9 +52,14 @@ static NSUserDefaults *defaults_for(const char *suite_or_null);
 
 GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const char *defaults_suite, GHScreenCallbacks cb, bool hidden) {
     NSString *titleStr = title ? [NSString stringWithUTF8String:title] : @"Screen";
+    const char *smallEnv = getenv("GUESTHOUSE_SCREEN_SMALL");
+    BOOL smallWin = (smallEnv && strcmp(smallEnv, "1") == 0);
+    CGFloat initW = smallWin ? 400.0 : 1280.0;
+    CGFloat initH = smallWin ? 225.0 : 760.0;
     GHScreenView *view = [[GHScreenView alloc] initWithTitle:titleStr callbacks:cb];
+    view.frame = NSMakeRect(0, 0, initW, initH);
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
-    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1280, 760)
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, initW, initH)
                                                 styleMask:style
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
@@ -68,6 +73,8 @@ GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const c
     win.acceptsMouseMovedEvents = YES;
     win.titleVisibility = NSWindowTitleHidden;
     win.movableByWindowBackground = NO;
+    win.opaque = YES;
+    win.backgroundColor = NSColor.blackColor;
     win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     win.releasedWhenClosed = NO;
 
@@ -75,8 +82,25 @@ GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const c
     [win standardWindowButton:NSWindowMiniaturizeButton].hidden = YES;
     [win standardWindowButton:NSWindowZoomButton].hidden = YES;
 
-    [win center];
-    if (!hidden) [win makeKeyAndOrderFront:nil];
+    const char *originEnv = getenv("GUESTHOUSE_SCREEN_ORIGIN");
+    int ox = 0, oy = 0;
+    if (originEnv && sscanf(originEnv, "%d,%d", &ox, &oy) == 2 && NSScreen.screens.firstObject) {
+        CGFloat topY = NSMaxY(NSScreen.screens.firstObject.frame);
+        [win setFrameTopLeftPoint:NSMakePoint((CGFloat)ox, topY - (CGFloat)oy)];
+    } else {
+        [win center];
+    }
+    const char *noActEnv = getenv("GUESTHOUSE_SCREEN_NO_ACTIVATE");
+    BOOL noActivate = (noActEnv && strcmp(noActEnv, "1") == 0);
+    if (!hidden) {
+        if (noActivate) {
+            win.ignoresMouseEvents = YES;
+            [win orderFrontRegardless];
+        } else {
+            [win makeKeyAndOrderFront:nil];
+        }
+    }
+    [view refreshDirectDisplaySnapshot];
 
     GHAppDelegate *del = (GHAppDelegate *)NSApp.delegate;
     if ([del respondsToSelector:@selector(setOnWillTerminate:)]) {
@@ -99,6 +123,7 @@ void gh_screen_ui_destroy(GHScreenUI *ui) {
     GHScreenView *v = ui->view;
     NSWindow *w = ui->window;
     void (^cleanup)(void) = ^{
+        [v.fastInput stop];
         [v.pillView invalidateTimers];
         if (v.motionMonitor) { [NSEvent removeMonitor:v.motionMonitor]; v.motionMonitor = nil; }
         [v.displayLink invalidate];
@@ -141,6 +166,7 @@ void gh_screen_ui_set_empty(GHScreenUI *ui, bool show_empty, const char *msg, in
         v.emptyOverlay.layer.backgroundColor = action_kind == 3 ? [NSColor colorWithWhite:0 alpha:0.83].CGColor : NULL;
         v.emptyActionBtn.title = action_kind == 3 ? @"Continue" : (action_kind == 2 ? @"Report a Problem…" : @"Start");
         v.emptyActionBtn.enabled = action_enabled;
+        [v refreshDirectDisplaySnapshot];
     });
 }
 
@@ -152,6 +178,7 @@ void gh_screen_ui_set_capture_badge(GHScreenUI *ui, bool captured, bool pointer_
         v.captured = captured;
         v.pointerTaken = pointer_taken;
         [v.pillView setCaptureCaptured:captured pointerTaken:pointer_taken systemName:sys];
+        [v.fastInput updateFocusState];
     });
 }
 
@@ -166,6 +193,7 @@ void gh_screen_ui_set_pointer_note(GHScreenUI *ui, const char *note_or_null) {
         } else {
             v.notePill.hidden = YES;
         }
+        [v refreshDirectDisplaySnapshot];
     });
 }
 
@@ -180,6 +208,7 @@ void gh_screen_ui_set_viewer_pill(GHScreenUI *ui, const char *text_or_null) {
         } else {
             v.viewerPill.hidden = YES;
         }
+        [v refreshDirectDisplaySnapshot];
     });
 }
 
@@ -190,6 +219,7 @@ void gh_screen_ui_set_stats(GHScreenUI *ui, bool visible, const char *text_or_em
     dispatch_async(dispatch_get_main_queue(), ^{
         v.statsPill.hidden = !visible;
         v.statsLabel.stringValue = txt;
+        [v refreshDirectDisplaySnapshot];
     });
 }
 
@@ -275,6 +305,7 @@ void gh_screen_ui_make_first_responder(GHScreenUI *ui, bool capture) {
         v.captured = capture;
         if (capture) [w makeFirstResponder:v];
         else if (w.firstResponder == v) [w makeFirstResponder:nil];
+        [v.fastInput updateFocusState];
     });
 }
 
@@ -295,15 +326,19 @@ void gh_screen_ui_capture_pointer(GHScreenUI *ui, bool take) {
             NSEventMask mask = NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged;
             v.motionMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *ev) {
                 GHScreenView *sv = weakV;
-                if (sv && sv.pointerTaken && sv.cb.on_mouse_motion) {
-                    sv.cb.on_mouse_motion(sv.cb.ctx, ev.deltaX, ev.deltaY);
+                if (sv && sv.pointerTaken) {
+                    if (![sv.fastInput isRawMouseSpeaking] && sv.cb.on_mouse_motion) {
+                        sv.cb.on_mouse_motion(sv.cb.ctx, ev.deltaX, ev.deltaY);
+                    }
                     return nil;
                 }
                 return ev;
             }];
             v.pointerTaken = YES;
+            [v.fastInput setPointerTaken:YES];
         } else if (!take && v.pointerTaken) {
             v.pointerTaken = NO;
+            [v.fastInput setPointerTaken:NO];
             if (v.motionMonitor) { [NSEvent removeMonitor:v.motionMonitor]; v.motionMonitor = nil; }
             CGAssociateMouseAndMouseCursorPosition(true);
             [NSCursor unhide];
@@ -339,6 +374,32 @@ void gh_screen_ui_set_cursor(
             [[NSCursor arrowCursor] set];
         }
     });
+}
+
+void gh_screen_ui_direct_display_state(GHScreenUI *ui, uint32_t pic_w, uint32_t pic_h, GHDirectDisplayState *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!ui || !ui->view) return;
+    [ui->view readDirectDisplayStateForPictureWidth:pic_w height:pic_h outState:out];
+}
+
+void gh_screen_presenter_set_metal_cursor(GHScreenUI *ui, bool enabled) {
+    if (ui && ui->presenter) [ui->presenter setMetalCursorEnabled:enabled];
+}
+
+void gh_screen_presenter_set_cursor_glyph(
+    GHScreenUI *ui, uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y,
+    const uint8_t *bgra, size_t len)
+{
+    if (ui && ui->presenter) {
+        [ui->presenter updateCursorGlyphWidth:width height:height hotX:hot_x hotY:hot_y bgra:bgra bytes:len];
+    }
+}
+
+void gh_screen_presenter_set_cursor_state(GHScreenUI *ui, int32_t x, int32_t y, bool shown) {
+    if (ui && ui->presenter) {
+        [ui->presenter updateCursorPositionX:x y:y shown:shown];
+    }
 }
 
 bool gh_screen_presenter_set_shared_event(GHScreenUI *ui, void *retained_shared_event) {
@@ -386,7 +447,7 @@ bool gh_screen_presenter_present_metal(
     GHScreenUI *ui, uint32_t gen, uint32_t slot, uint64_t wait_value,
     bool *missing_event, uint64_t host_time,
     void (*on_completed)(void *, uint32_t, uint32_t),
-    void (*on_presented)(void *, uint64_t, double),
+    const GHScreenPresented *on_presented,
     void *cb_ctx)
 {
     if (!ui || !ui->presenter) return false;

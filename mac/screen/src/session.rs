@@ -5,24 +5,28 @@ use crate::agent_link::{AgentClient, AgentEvents, open_main_app_or_start};
 use crate::chord::send_keys_for_kind;
 use crate::cursor::GuestCursorGlyph;
 use crate::ffi::{
-    CFRelease, CFRetain, DispatchQueueT, GHScreenCallbacks, GHScreenUIPtr, IOSurfaceRef, RMF_HELLO_GPU_SYNC,
-    RmfCursorCallbacks, RmfFrameMsg, RmfSubCallbacks, RmfSubPtr, cstr, dispatch_queue_create,
-    dispatch_release, gh_screen_app_terminate, gh_screen_detect_surface_format,
+    CFRelease, CFRetain, DispatchQueueT, GHDirectDisplayState, GHScreenCallbacks, GHScreenUIPtr,
+    IOSurfaceRef, RMF_HELLO_GPU_SYNC, RmfCursorCallbacks, RmfFrameMsg, RmfSubCallbacks, RmfSubPtr, cstr,
+    dispatch_queue_create, dispatch_release, gh_screen_app_terminate, gh_screen_detect_surface_format,
     gh_screen_dispatch_after_secs, gh_screen_dispatch_main_async, gh_screen_prefs_bool, gh_screen_prefs_int,
     gh_screen_prefs_set_bool, gh_screen_prefs_string, gh_screen_presenter_clear,
     gh_screen_presenter_clear_slots, gh_screen_presenter_present_layer, gh_screen_presenter_present_metal,
-    gh_screen_presenter_set_shared_event, gh_screen_ui_alert, gh_screen_ui_create, gh_screen_ui_destroy,
+    gh_screen_presenter_set_cursor_glyph, gh_screen_presenter_set_cursor_state,
+    gh_screen_presenter_set_metal_cursor, gh_screen_presenter_set_shared_event, gh_screen_ui_alert,
+    gh_screen_ui_create, gh_screen_ui_destroy, gh_screen_ui_direct_display_state,
     gh_screen_ui_enter_fullscreen, gh_screen_ui_query_view_metrics, gh_screen_ui_set_empty,
     gh_screen_ui_set_pointer_note, gh_screen_ui_set_send_keys, gh_screen_ui_set_stats,
     gh_screen_ui_set_title_subtitle, gh_screen_ui_set_viewer_pill, mach_absolute_time, rmf_sub_close,
     rmf_sub_open_cursor, rmf_sub_release, take_libc_string,
 };
-use crate::input_bridge::{InputConn, InputState};
+use crate::input_bridge::{FastInputPath, InputConn, InputState};
 mod apps;
 mod callbacks;
+use crate::pipeline::pacing::{Intervals, Presentations, write_display_jsonl};
 use crate::pipeline::{
-    CommitLatencyStats, FrameSlotRing, FrameSlotToken, FrameSync, GpuSlotTracker, MetalPresentMailbox,
-    PendingMetalFrame, PresentLatencyStats, PresentRoute, SurfaceFormat, Timebase, select_present_route,
+    CommitLatencyStats, FrameSlotRing, FrameSlotToken, FrameSync, GpuSlotTracker, MetalPresentConfig,
+    MetalPresentMailbox, PendingMetalFrame, PresentLatencyStats, PresentRoute, RouteOverride, SurfaceFormat,
+    Timebase, select_present_route_for_mode,
 };
 use crate::resources::{self, ResourceMonitor};
 use crate::sizing::{ScreenPrefs, WantedScreen};
@@ -66,6 +70,7 @@ struct FrameState {
     most_held: usize,
     commit_latency: CommitLatencyStats,
     present_latency: PresentLatencyStats,
+    presentations: Presentations,
     timebase: Timebase,
 }
 
@@ -89,6 +94,8 @@ pub struct ScreenSession {
     media: crate::media::MediaControls,
     machine: store::Machine,
     print_stats: bool,
+    present_jsonl: bool,
+    intervals: Option<Mutex<Intervals>>,
     resources: Mutex<ResourceMonitor>,
     pid_file: Mutex<Option<PathBuf>>,
     ui: GHScreenUIPtr,
@@ -97,7 +104,11 @@ pub struct ScreenSession {
     frames: Mutex<FrameState>,
     layer_idle: Condvar,
     visible: AtomicBool,
+    fullscreen: AtomicBool,
     apps: AtomicBool,
+    route_override: RouteOverride,
+    metal_cursor_env: bool,
+    last_cursor_redraw: Mutex<Instant>,
     // Keep ownership of the displayed GPU slot on one route after switching back.
     use_metal: AtomicBool,
     cells: Mutex<guesthouse_window_cells_core::Model>,
@@ -106,6 +117,7 @@ pub struct ScreenSession {
     present_thread: Mutex<Option<thread::JoinHandle<()>>>,
     ticker_thread: Mutex<Option<thread::JoinHandle<()>>>,
     input: Mutex<InputState>,
+    fast_input: FastInputPath,
     agent: Arc<AgentClient>,
     status: Mutex<MachineStatus>,
     share: Mutex<ShareStatus>,
@@ -122,17 +134,43 @@ unsafe impl Send for ScreenSession {}
 unsafe impl Sync for ScreenSession {}
 
 impl ScreenSession {
-    pub fn start(machine: store::Machine, pid_file: Option<PathBuf>, print_stats: bool) -> Arc<Self> {
+    pub fn start(
+        machine: store::Machine,
+        pid_file: Option<PathBuf>,
+        print_stats: bool,
+        present_jsonl: bool,
+    ) -> Arc<Self> {
+        let measure = print_stats || present_jsonl;
+        let route_override =
+            RouteOverride::from_env_value(std::env::var("GUESTHOUSE_SCREEN_ROUTE").ok().as_deref());
+        let metal_cfg = MetalPresentConfig::from_env_values(
+            std::env::var("GUESTHOUSE_SCREEN_DRAWABLES").ok().as_deref(),
+            std::env::var("GUESTHOUSE_SCREEN_VSYNC").ok().as_deref(),
+            std::env::var("GUESTHOUSE_SCREEN_METAL_CURSOR").ok().as_deref(),
+        );
+        // Honor explicit `GUESTHOUSE_SCREEN_ROUTE=metal` (e.g. socket-agent / local testsource
+        // benchmarks) while keeping automatic selection when unset.
+        let force_metal = route_override == RouteOverride::ForceMetal;
+        if force_metal && measure {
+            eprintln!(
+                "guesthouse-screen: Metal route active (drawables={}, vsync={}, metal_cursor={})",
+                metal_cfg.drawables,
+                u8::from(metal_cfg.vsync),
+                u8::from(metal_cfg.metal_cursor),
+            );
+        }
         let frames_queue =
             unsafe { dispatch_queue_create(cstr("com.ruxn.guesthouse.frames").as_ptr(), std::ptr::null()) };
         let initial_sub = subtitle(MachineStatus::off().title(), None, false);
         let input_conn = machine.qmp.as_deref().map(|p| InputConn::open(PathBuf::from(p)));
+        let fast_input = FastInputPath::new(input_conn.as_ref().map(|c| Arc::clone(&c.link)));
 
         let initial_app = apps::initial(&machine);
         let session = Arc::new_cyclic(|weak| {
             let ui_cb = GHScreenCallbacks {
                 ctx: Box::into_raw(Box::new(weak.clone())) as *mut c_void,
                 on_mouse_move: Some(cb_mouse_move),
+                on_mouse_move_fast: Some(cb_mouse_move_fast),
                 on_mouse_button: Some(cb_mouse_button),
                 on_mouse_motion: Some(cb_mouse_motion),
                 on_scroll: Some(cb_scroll),
@@ -144,6 +182,7 @@ impl ScreenSession {
                 on_toggle_pointer: Some(cb_toggle_pointer),
                 on_pointer_inside: Some(cb_pointer_inside),
                 on_live_resize: Some(cb_live_resize),
+                on_fullscreen_changed: Some(cb_fullscreen_changed),
                 on_window_key_changed: Some(cb_window_key_changed),
                 on_size_settled: Some(cb_size_settled),
                 on_drop_files: Some(cb_drop_files),
@@ -187,6 +226,8 @@ impl ScreenSession {
 
             Self {
                 print_stats,
+                present_jsonl,
+                intervals: measure.then(|| Mutex::new(Intervals::new())),
                 resources: Mutex::new(ResourceMonitor::new(&machine)),
                 pid_file: Mutex::new(pid_file),
                 ui,
@@ -194,7 +235,11 @@ impl ScreenSession {
                 sub: Mutex::new(0),
                 layer_idle: Condvar::new(),
                 visible: AtomicBool::new(false),
-                use_metal: AtomicBool::new(initial_app.is_some()),
+                fullscreen: AtomicBool::new(false),
+                route_override,
+                metal_cursor_env: metal_cfg.metal_cursor,
+                last_cursor_redraw: Mutex::new(Instant::now()),
+                use_metal: AtomicBool::new(initial_app.is_some() || force_metal),
                 apps: AtomicBool::new(initial_app.is_some()),
                 cells: Mutex::default(),
                 frames: Mutex::new(FrameState {
@@ -214,6 +259,7 @@ impl ScreenSession {
                     most_held: 0,
                     commit_latency: CommitLatencyStats::default(),
                     present_latency: PresentLatencyStats::default(),
+                    presentations: Presentations::new(measure),
                     timebase: Timebase::host(),
                 }),
                 metal: Arc::new((Mutex::new(MetalState::default()), Condvar::new())),
@@ -229,6 +275,7 @@ impl ScreenSession {
                     system_name: system_name(&machine.kind).to_string(),
                     ..Default::default()
                 }),
+                fast_input,
                 media: crate::media::MediaControls::new(&machine.id, ui),
                 machine,
                 agent,
@@ -275,7 +322,13 @@ impl ScreenSession {
                     let replay = pending.is_none();
                     let next = pending.or_else(|| {
                         let token = m.gpu_slots.shown?;
-                        redraw.then_some(PendingMetalFrame { token, host_time: 0, signal_value: 0 })
+                        redraw.then_some(PendingMetalFrame {
+                            token,
+                            host_time: 0,
+                            signal_value: 0,
+                            stream: 0,
+                            sequence: 0,
+                        })
                     });
                     if let Some(frame) = next {
                         if frame.token.generation != m.active_generation {
@@ -299,7 +352,11 @@ impl ScreenSession {
                     &mut missing,
                     step.host_time,
                     Some(cb_metal_completed),
-                    Some(cb_metal_presented),
+                    &crate::ffi::GHScreenPresented {
+                        stream: step.stream,
+                        sequence: step.sequence,
+                        notify: cb_metal_presented,
+                    },
                     ctx,
                 )
             };
@@ -385,6 +442,7 @@ impl ScreenSession {
     fn reset_sync(&self) {
         let mut f = self.frames.lock().unwrap();
         f.sync.reset();
+        f.presentations.restart();
         f.verify_slots = false;
         unsafe { gh_screen_presenter_set_shared_event(self.ui, std::ptr::null_mut()) };
     }
@@ -501,11 +559,13 @@ impl ScreenSession {
                     break;
                 }
                 let paused = me.status.lock().unwrap().state == "paused";
+                me.fast_input.set_paused(paused);
                 if !paused {
                     let mut inp = me.input.lock().unwrap();
                     inp.sync_clipboard(me.ui, &me.machine.folder, me.machine.clipboard.as_deref());
                     if inp.pointer_taken && !inp.conn.as_ref().is_some_and(|c| c.link.has_mouse()) {
                         inp.give_pointer_back(me.ui);
+                        me.fast_input.set_pointer_taken(false);
                     }
                 }
                 me.media.update_captures(me.ui);
@@ -528,20 +588,58 @@ impl ScreenSession {
         }
     }
 
+    pub(super) fn sync_metal_cursor(&self) {
+        let fs = self.fullscreen.load(Ordering::Acquire);
+        let (showing, pic) = {
+            let f = self.frames.lock().unwrap();
+            (f.showing, f.picture_size)
+        };
+        let mut inp = self.input.lock().unwrap();
+        let active = self.metal_cursor_env
+            && (fs || inp.pointer_taken)
+            && self.route_override != RouteOverride::ForceLayer;
+        inp.fullscreen = fs;
+        inp.metal_cursor_active = active;
+        unsafe { gh_screen_presenter_set_metal_cursor(self.ui, active) };
+        inp.update_cursor(self.ui, showing, pic);
+    }
+
+    pub(super) fn request_cursor_redraw(&self) {
+        let mut last = self.last_cursor_redraw.lock().unwrap();
+        // Coalesce pure cursor-only redraws with pending video frames and cap at ~240 Hz
+        // so cursor motion never bloats presentations above display refresh.
+        if last.elapsed() < Duration::from_millis(4) {
+            return;
+        }
+        let mut m = self.metal.0.lock().unwrap();
+        if m.mailbox.has_pending() || m.gpu_slots.shown.is_none() {
+            return;
+        }
+        *last = Instant::now();
+        m.redraw = true;
+        self.metal.1.notify_one();
+    }
+
     fn on_second_tick(&self) -> c_int {
-        let (line, stats_text, show_stats, empty_due, fps) = {
+        let (line, dd_line, dd_state, present_snap, tb, stats_text, show_stats, empty_due, fps) = {
             let mut f = self.frames.lock().unwrap();
             let held_metal = self.metal.0.lock().unwrap().gpu_slots.held_count();
             let held_now = f.ring.held_count() + held_metal;
             let stats = (f.shown_count, f.skipped_count, f.received_count, f.most_held.max(held_now));
             let latency = f.commit_latency.take_summary();
-            let present = f.present_latency.take_summary();
+            let present_snap = f.present_latency.take_snapshot();
+            let present = present_snap.as_ref().map(|s| s.summary());
             let size = f.picture_size;
             let showing = f.showing;
+            let tb = f.timebase;
             f.shown_count = 0;
             f.skipped_count = 0;
             f.received_count = 0;
             f.most_held = held_now;
+
+            let (pw, ph) = size.map_or((0, 0), |(w, h)| (w.max(0) as u32, h.max(0) as u32));
+            let mut dd = GHDirectDisplayState::default();
+            unsafe { gh_screen_ui_direct_display_state(self.ui, pw, ph, &mut dd) };
 
             let line = if self.print_stats {
                 let sz = size.map_or_else(|| "none".to_string(), |(w, h)| format!("{w}x{h}"));
@@ -551,6 +649,23 @@ impl ScreenSession {
                 Some(format!(
                     "screen {}: size {} received {} shown {} skipped {} most held {} state {}{}{}",
                     self.machine.name, sz, stats.2, stats.0, stats.1, stats.3, st, l_str, p_str
+                ))
+            } else {
+                None
+            };
+            let dd_line = if self.print_stats {
+                Some(format!(
+                    "direct_display ready={} fullscreen={} metal={} opaque={} edr={} scale_1to1={} overlays={} drawables={} vsync={} metal_cursor={}",
+                    u8::from(dd.ready),
+                    u8::from(dd.fullscreen),
+                    u8::from(dd.metal_active),
+                    u8::from(dd.opaque),
+                    u8::from(dd.edr_active),
+                    u8::from(dd.scale_1to1),
+                    dd.visible_overlays,
+                    dd.drawables,
+                    u8::from(dd.vsync),
+                    u8::from(dd.metal_cursor),
                 ))
             } else {
                 None
@@ -578,16 +693,69 @@ impl ScreenSession {
             let elapsed = now.duration_since(f.stats_since).as_secs_f64();
             f.stats_since = now;
             let fps = if showing && elapsed > 0.0 { (stats.0 as f64 / elapsed).round() as c_int } else { -1 };
-            (line, st_txt, show_stats, !showing, fps)
+            (line, dd_line, dd, present_snap, tb, st_txt, show_stats, !showing, fps)
         };
         if let Some(l) = line {
-            println!("{l}");
+            self.print_stat(&l);
+        }
+        if let Some(dl) = dd_line {
+            self.print_stat(&dl);
+        }
+        self.report_intervals();
+        if self.present_jsonl {
+            let now_ticks = unsafe { mach_absolute_time() };
+            let t_mono_ns = if tb.denom > 0 {
+                ((u128::from(now_ticks) * u128::from(tb.numer)) / u128::from(tb.denom)) as u64
+            } else {
+                0
+            };
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            if let Err(error) = write_display_jsonl(
+                &mut out,
+                t_mono_ns,
+                std::process::id(),
+                dd_state.ready,
+                dd_state.fullscreen,
+                dd_state.metal_active,
+                dd_state.opaque,
+                dd_state.edr_active,
+                dd_state.scale_1to1,
+                dd_state.visible_overlays,
+                dd_state.drawables,
+                dd_state.vsync,
+                dd_state.metal_cursor,
+                present_snap,
+            ) {
+                eprintln!("guesthouse-screen: writing direct display state: {error}");
+            }
         }
         unsafe { gh_screen_ui_set_stats(self.ui, show_stats, cstr(&stats_text).as_ptr()) };
         if empty_due {
             self.refresh_ui();
         }
         fps
+    }
+
+    fn print_stat(&self, line: &str) {
+        if self.present_jsonl {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    }
+
+    fn report_intervals(&self) {
+        let Some(intervals) = &self.intervals else { return };
+        // The overlay can request a tick too. Keep the two batches in order,
+        // with only the buffer exchange under the presentation lock.
+        let mut intervals = intervals.lock().unwrap();
+        intervals.swap(&mut self.frames.lock().unwrap().presentations);
+        let mut out = self.present_jsonl.then(|| std::io::BufWriter::new(std::io::stdout().lock()));
+        match intervals.report(std::process::id(), out.as_mut()) {
+            Ok(Some(line)) if self.print_stats => self.print_stat(&line),
+            Err(error) => eprintln!("guesthouse-screen: writing presentation intervals: {error}"),
+            _ => {}
+        }
     }
 
     fn refresh_ui(&self) {
@@ -640,8 +808,10 @@ impl ScreenSession {
             unsafe { gh_screen_ui_set_viewer_pill(self.ui, std::ptr::null()) };
         }
         let mut input = self.input.lock().unwrap();
+        self.fast_input.set_paused(st.state == "paused");
         if st.state == "paused" {
             input.handle_release(self.ui, false);
+            self.fast_input.set_pointer_taken(false);
         }
         input.sync_toolbar(self.ui, st.state == "running", self.machine.sound);
     }
@@ -726,6 +896,7 @@ impl ScreenSession {
         let f = self.frames.lock().unwrap();
         drop(self.layer_idle.wait_timeout_while(f, Duration::from_millis(300), |f| f.ring.held_count() > 0));
         self.close_sub();
+        self.report_intervals();
         self.agent.close();
         self.input.lock().unwrap().handle_release(self.ui, false);
         if let Some(path) = self.pid_file.lock().unwrap().take() {

@@ -22,6 +22,7 @@ typedef enum {
 typedef struct {
     void *ctx;
     void (*on_mouse_move)(void *ctx, double x, double y, double vw, double vh);
+    void (*on_mouse_move_fast)(void *ctx, double x, double y, double vw, double vh);
     void (*on_mouse_button)(void *ctx, int button, bool down);
     void (*on_mouse_motion)(void *ctx, double dx, double dy);
     void (*on_scroll)(void *ctx, double dx, double dy, bool precise, uint32_t gesture);
@@ -33,6 +34,7 @@ typedef struct {
     void (*on_toggle_pointer)(void *ctx);
     void (*on_pointer_inside)(void *ctx, bool inside, double x, double y);
     void (*on_live_resize)(void *ctx, bool resizing);
+    void (*on_fullscreen_changed)(void *ctx, bool fullscreen);
     void (*on_window_key_changed)(void *ctx, bool is_key);
     void (*on_size_settled)(void *ctx, double width, double height, int refresh_hz, double scale);
     void (*on_drop_files)(void *ctx, const char *paths_json);
@@ -106,6 +108,28 @@ void gh_screen_ui_set_cursor(
 );
 void gh_screen_ui_make_first_responder(GHScreenUI *ui, bool capture);
 
+typedef struct {
+    bool fullscreen;
+    bool metal_active;
+    bool opaque;
+    bool edr_active;
+    bool scale_1to1;
+    uint32_t visible_overlays;
+    uint32_t drawables;
+    bool vsync;
+    bool metal_cursor;
+    bool ready;
+} GHDirectDisplayState;
+
+void gh_screen_ui_direct_display_state(GHScreenUI *ui, uint32_t pic_w, uint32_t pic_h, GHDirectDisplayState *out);
+void gh_screen_presenter_set_metal_cursor(GHScreenUI *ui, bool enabled);
+void gh_screen_presenter_set_cursor_glyph(
+    GHScreenUI *ui, uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y,
+    const uint8_t *bgra, size_t len);
+void gh_screen_presenter_set_cursor_state(GHScreenUI *ui, int32_t x, int32_t y, bool shown);
+uint32_t gh_screen_metal_drawable_count(void);
+bool gh_screen_metal_vsync_enabled(void);
+
 GHPixelFormat gh_screen_detect_surface_format(IOSurfaceRef surface);
 bool gh_screen_presenter_set_shared_event(GHScreenUI *ui, void *retained_shared_event);
 GHPixelFormat gh_screen_presenter_update_slots(
@@ -119,6 +143,12 @@ GHPixelFormat gh_screen_presenter_update_slots(
 void gh_screen_presenter_clear_slots(GHScreenUI *ui);
 void gh_screen_presenter_clear(GHScreenUI *ui);
 bool gh_screen_presenter_present_layer(GHScreenUI *ui, IOSurfaceRef surface, GHPixelFormat format);
+typedef struct {
+    uint64_t stream;
+    uint64_t sequence;
+    void (*notify)(void *ctx, uint64_t host_time, uint64_t stream, uint64_t sequence, double presented_secs);
+} GHScreenPresented;
+
 bool gh_screen_presenter_present_metal(
     GHScreenUI *ui,
     uint32_t generation,
@@ -127,7 +157,7 @@ bool gh_screen_presenter_present_metal(
     bool *missing_event,
     uint64_t host_time,
     void (*on_completed)(void *ctx, uint32_t gen, uint32_t slot),
-    void (*on_presented)(void *ctx, uint64_t host_time, double presented_secs),
+    const GHScreenPresented *on_presented,
     void *cb_ctx
 );
 
@@ -168,5 +198,6 @@ bool gh_screen_pasteboard_set_string(const char *text);
 /* Native self-tests called by Rust cargo test */
 int gh_screen_test_rgha_edr_and_metal(void);
 int gh_screen_test_cursor_builder(void);
+int gh_screen_test_fast_input(void);
 
 #endif

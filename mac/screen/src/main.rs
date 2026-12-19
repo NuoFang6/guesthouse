@@ -59,7 +59,7 @@ fn main() {
         std::process::exit(1);
     };
 
-    let pid_file = if args.print_stats || args.quit_after_secs.is_some() {
+    let pid_file = if args.print_stats || args.present_jsonl || args.quit_after_secs.is_some() {
         None
     } else {
         agent_link::claim_single_instance(&machine.id)
@@ -68,12 +68,23 @@ fn main() {
         machine: guesthouse_core::store::Machine,
         pid_file: Option<std::path::PathBuf>,
         print_stats: bool,
+        present_jsonl: bool,
     }
-    let ctx = Box::into_raw(Box::new(LaunchCtx { machine, pid_file, print_stats: args.print_stats }));
+    let ctx = Box::into_raw(Box::new(LaunchCtx {
+        machine,
+        pid_file,
+        print_stats: args.print_stats,
+        present_jsonl: args.present_jsonl,
+    }));
 
     unsafe extern "C" fn on_ready(raw: *mut libc::c_void) {
         let launch = unsafe { Box::from_raw(raw as *mut LaunchCtx) };
-        let sess = session::ScreenSession::start(launch.machine, launch.pid_file, launch.print_stats);
+        let sess = session::ScreenSession::start(
+            launch.machine,
+            launch.pid_file,
+            launch.print_stats,
+            launch.present_jsonl,
+        );
         std::mem::forget(sess);
     }
 
