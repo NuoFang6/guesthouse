@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Display approved roles through the plugin status line. Never open a device."""
+import json
+import os
+import socket
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as link:
+    link.connect(os.environ["GUESTHOUSE_PLUGIN_SOCKET"])
+
+    def send(message):
+        link.send(json.dumps(message).encode("utf-8"))
+
+    plugin = os.environ["GUESTHOUSE_PLUGIN"]
+    send({"t": "hello", "v": 1, "plugin": plugin})
+    hello = json.loads(link.recv(65536))
+    if (hello.get("t"), hello.get("v"), hello.get("plugin")) != ("hello", 1, plugin):
+        raise SystemExit("Unexpected plugin hello")
+    if "usb-provider" not in hello.get("granted", []):
+        raise SystemExit("USB group information was not granted")
+
+    def status(text):
+        send({"t": "status", "level": "ok", "text": text})
+
+    status("Choose a group in USB Devices.")
+    while packet := link.recv(65536):
+        message = json.loads(packet)
+        if message["t"] == "revoked" and message["capability"] == "usb-provider":
+            break
+        if message["t"] == "usb-group":
+            roles = [m["role"] for m in message["members"]]
+            status("Selected " + " + ".join(roles) if roles else "Sharing stopped.")

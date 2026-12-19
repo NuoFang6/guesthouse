@@ -22,10 +22,12 @@ pub enum Capability {
     UsbDevices,
     /// The machine's screen window opened, or made to fill a monitor.
     ShowScreen,
+    /// Receive the metadata of a USB group explicitly selected for this connection.
+    UsbProvider,
 }
 
 impl Capability {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Events,
         Self::WatchScreen,
         Self::GuestPort,
@@ -33,6 +35,7 @@ impl Capability {
         Self::MoveVcpus,
         Self::UsbDevices,
         Self::ShowScreen,
+        Self::UsbProvider,
     ];
 
     /// The word a manifest and the link use for it.
@@ -45,6 +48,7 @@ impl Capability {
             Self::MoveVcpus => "move-vcpus",
             Self::UsbDevices => "usb-devices",
             Self::ShowScreen => "show-screen",
+            Self::UsbProvider => "usb-provider",
         }
     }
 
@@ -56,6 +60,7 @@ impl Capability {
     /// The manifest's own lists (its ports, devices and payload) are said apart, in `consent`.
     pub fn what_it_may_do(self) -> &'static str {
         match self {
+            Self::UsbProvider => "receives USB IDs and interface classes for a group you choose",
             Self::Events => "sees when the machine starts, restarts and stops",
             Self::WatchScreen => "sees the guest's screen",
             Self::GuestPort => "can talk to its own program in the guest",

@@ -29,7 +29,11 @@ fn a_manifest_says_what_runs_and_what_it_asks_for() {
     assert_eq!(full.run(), Run::Program("bin/pad-bridge"));
     let mut asked = full.capabilities();
     asked.sort();
-    assert_eq!(asked, Capability::ALL.to_vec());
+    // The physical and read-only grants are intentionally mutually exclusive.
+    assert_eq!(
+        asked,
+        Capability::ALL.into_iter().filter(|c| *c != Capability::UsbProvider).collect::<Vec<_>>()
+    );
     assert_eq!(full.setting("rumble").unwrap().default, SettingValue::Toggle(true));
     assert_eq!(full.guest_port("bulk").unwrap().guest, Some(43241));
     let control = full.guest_port("control").unwrap();
@@ -308,5 +312,100 @@ fn a_windows_payload_cannot_claim_other_guests() {
     }
     for targets in ["targets=['ubuntu']", "targets=['windows','macos']"] {
         assert_eq!(said(&format!("{targets}\n{payload}")), "A Windows payload can only target windows.");
+    }
+}
+
+#[test]
+fn usb_profiles_are_explicit_exact_and_separate_from_usb_attachment() {
+    use guesthouse_plugins_core::link::{GuesthouseMessage, parse_delivery, parse_guesthouse_packet};
+    use guesthouse_plugins_core::usb::{Group, Member, Role};
+    let sample = include_str!("../../../plugins/usb-profile-example/plugin.toml");
+    let manifest = Manifest::parse(sample).unwrap();
+    assert_eq!(manifest.usb_profiles.len(), 5);
+    assert!(sentences(&manifest).join(" ").contains("Camera (abcd:0002)"));
+    for bad in [
+        sample.replace("\"usb-provider\"", ""),
+        sample.replace("abcd:0002", "abcd:*"),
+        sample.replace("microphone", "camera"),
+        sample.replace("desk", "calls"),
+        sample.replace("gamepad", "capture"),
+        sample.replace("304, 305", "304, 304"),
+        sample.replace("304, 305", "30, 305"),
+        sample.replace("0, 1, 3, 4, 2, 5", "0, 1, 3, 4, 2, 64"),
+        sample.replace("match = \"045e:028e\", ", ""),
+        sample.replace("role = \"serial-port\"", "path = \"raw\", role = \"serial-port\""),
+        sample.replace("\"usb-provider\"", "\"usb-provider\", \"usb-devices\"")
+            + "\n[[usb_devices]]\nmatch=\"abcd:0001\"\n",
+        format!("{HEAD}capabilities=[\"usb-provider\"]\n"),
+    ] {
+        assert!(Manifest::parse(&bad).is_err(), "{bad}");
+    }
+    let member = Member { role: Role::Info, vendor: 1, product: 2, interface_classes: vec![1, 14] };
+    let mut group = Group { profile: "info".into(), key: "a".repeat(32), members: vec![member.clone()] };
+    let packet = group.packet();
+    assert_eq!(parse_guesthouse_packet(&packet).unwrap(), GuesthouseMessage::UsbGroup(group.clone()));
+    assert!(parse_delivery(&packet, vec![1]).is_err());
+    group.members.push(member);
+    assert!(parse_guesthouse_packet(&group.packet()).is_err());
+    group.members.clear();
+    assert!(parse_guesthouse_packet(&group.packet()).is_ok());
+}
+
+#[test]
+fn windows_driver_hints_only_describe_a_single_exact_device() {
+    let sample = include_str!("../../../plugins/usb-profile-example/plugin.toml");
+    let manifest = Manifest::parse(sample).unwrap();
+    let profile = manifest.usb_profiles.last().unwrap();
+    assert_eq!(profile.driver_model(), Some("abcd:0001"));
+    assert!(sentences(&manifest).join(" ").contains("Windows driver suggestion (abcd:0001)"));
+    assert!(manifest.usb_profiles[0].driver_model().is_none());
+    for bad in [
+        sample.replace("abcd:0001", "abcd:*"),
+        sample.replace(r#", match = "abcd:0001""#, ""),
+        sample.replace(r#"role = "info", match"#, r#"role = "camera", match"#),
+        sample.replace(r#""abcd:0001" }"#, r#""abcd:0001" }, { role = "camera" }"#),
+        sample.replace("windows_driver = true", "windows_driver = 'setup.exe'"),
+    ] {
+        assert!(Manifest::parse(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn usb_setup_is_local_and_only_references_a_declared_windows_installer() {
+    let sample = include_str!("../../../plugins/usb-profile-example/plugin.toml");
+    let original = Manifest::parse(sample).unwrap();
+    let profile = original.usb_profiles.last().unwrap();
+    assert!(profile.setup_instructions.as_deref().unwrap().starts_with("After attaching"));
+    assert!(profile.driver_installer.is_none());
+    let linked = sample
+        .replace("windows_driver = true", "windows_driver = true\ndriver_installer = \"bin/setup.exe\"");
+    let package = format!(
+        r#"{}
+[guest.windows]
+version = "1.0.0"
+run_once = [{{ program = "bin/setup.exe", args = [] }}]
+[guest.windows.sha256]
+"bin/setup.exe" = "{}"
+"bin/other.exe" = "{}"
+"#,
+        linked.replace("[\"usb-provider\"]", "[\"usb-provider\", \"guest-install\"]"),
+        "a".repeat(64),
+        "b".repeat(64)
+    );
+    let manifest = Manifest::parse(&package).unwrap();
+    assert_eq!(manifest.usb_profiles.last().unwrap().driver_installer.as_deref(), Some("bin/setup.exe"));
+    assert!(sentences(&manifest).join(" ").contains("Installer: bin/setup.exe"));
+    for invalid in [
+        linked,
+        package.replace("windows_driver = true", "windows_driver = false"),
+        package.replace("driver_installer = \"bin/setup.exe\"", "driver_installer = \"bin/other.exe\""),
+        package.replace("bin/setup.exe", "../setup.exe"),
+        package.replace(&"a".repeat(64), "bad-hash"),
+        package.replace(", \"guest-install\"", ""),
+        package.replace("After attaching", "First\\nSecond"),
+        package.replace("After attaching", &"a".repeat(221)),
+        sample.replace("windows_driver = true", "windows_driver = false"),
+    ] {
+        assert!(Manifest::parse(&invalid).is_err());
     }
 }

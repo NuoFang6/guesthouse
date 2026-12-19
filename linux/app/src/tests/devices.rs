@@ -776,3 +776,125 @@ fn usb_temporary_alias_cannot_move_to_a_replacement_on_the_same_port() {
     run_jobs(&mut app);
     assert_eq!(note(&area(&app, 0).usb.unwrap(), "usb-usb-1-3").unwrap().title, "Sensor");
 }
+
+#[test]
+fn usb_group_keeps_separate_inputs_and_clears_together_on_replacement() {
+    use std::os::unix::fs::symlink;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let mut ctx = (*app.context).clone();
+    ctx.usb_devices = scratch.path("usb");
+    for (n, name, class, driver, length) in
+        [(1, "Desk camera", 14u8, "uvcvideo", 18u8), (2, "Headset", 1, "snd-usb-audio", 12)]
+    {
+        plug(&ctx.usb_devices, &format!("1-{n}"), (1, n), name, &format!("{class:02x}"));
+        symlink(driver, ctx.usb_devices.join(format!("1-{n}:1.0/driver"))).unwrap();
+        let mut bytes = vec![0; 18];
+        bytes[0] = 18;
+        bytes[1] = 1;
+        bytes[17] = 1;
+        bytes.extend([
+            9,
+            2,
+            18 + length,
+            0,
+            1,
+            1,
+            0,
+            128,
+            50,
+            9,
+            4,
+            0,
+            0,
+            0,
+            class,
+            1,
+            0,
+            0,
+            length,
+            36,
+            2,
+            1,
+            1,
+            2,
+        ]);
+        bytes.resize(36 + usize::from(length), 0);
+        scratch.write(&format!("usb/1-{n}/descriptors"), bytes);
+    }
+    scratch.write("usb/1-1:1.0/video4linux/video7/index", "0");
+    scratch.write("usb/1-2:1.0/sound/card7/pcmC7D0c", "0");
+    app.context = std::sync::Arc::new(ctx);
+    act(&mut app, UiAction::SelectTab(TabId::Hardware));
+    app.update(Message::Tick);
+    run_jobs(&mut app);
+    for (id, role) in [("usb-1-1", "Camera"), ("usb-1-2", "Microphone")] {
+        act(&mut app, devices(DevicesAction::UsbInfo(id.into())));
+        let instance = app.areas.devices.usb.editing.as_ref().unwrap().device.instance.unwrap();
+        act(&mut app, devices(DevicesAction::UsbGroupMember { id: id.into(), instance, role: role.into() }));
+    }
+    let card = area(&app, 0).usb.unwrap();
+    assert_eq!(note(&card, "usb-group").unwrap().subtitle, "Camera · Desk camera + Microphone · Headset");
+    assert!(app.areas.devices.usb.facts.as_ref().unwrap().attached.is_empty());
+    std::fs::rename(scratch.path("usb/1-2"), scratch.path("gone")).unwrap();
+    plug(&scratch.path("usb"), "1-2", (1, 2), "Headset", "01");
+    app.update(Message::Tick);
+    run_jobs(&mut app);
+    assert!(app.areas.devices.usb.group.is_empty());
+    let card = area(&app, 0).usb.unwrap();
+    assert!(note(&card, "usb-usb-1-2").unwrap().subtitle.contains("Just connected"));
+    assert!(note(&card, "usb-group").is_none());
+}
+
+#[test]
+fn usb_provider_requires_the_exact_group_and_keeps_stop_visible_after_clear() {
+    use crate::actions::devices::usb::Member;
+    use guesthouse_app_core::plugins::provider::Offer;
+    use guesthouse_app_core::usb::UsbFunction;
+    use guesthouse_plugins_core::Manifest;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let mut ctx = (*app.context).clone();
+    ctx.usb_devices = scratch.path("usb");
+    plug(&ctx.usb_devices, "1-1", (1, 1), "Video", "0e");
+    plug(&ctx.usb_devices, "1-2", (1, 2), "Audio", "01");
+    app.context = std::sync::Arc::new(ctx);
+    act(&mut app, UiAction::SelectTab(TabId::Hardware));
+    app.update(Message::Tick);
+    run_jobs(&mut app);
+    app.entry_mut("w11").unwrap().status.state = State::Running;
+    let state = &mut app.areas.devices.usb;
+    let facts = state.facts.as_mut().unwrap();
+    facts.running = true;
+    let profiles = Manifest::parse(include_str!("../../../../plugins/usb-profile-example/plugin.toml"))
+        .unwrap()
+        .usb_profiles;
+    let id = "usb-profile-example";
+    facts.providers.insert(
+        id.into(),
+        Offer { generation: "one".into(), profiles, active: None, busy: vec![], ended: None },
+    );
+    let cam = UsbFunction::Camera;
+    let mic = UsbFunction::Microphone;
+    facts.devices[0].functions = vec![cam];
+    facts.devices[1].functions = vec![mic];
+    state.group.push(Member { device: facts.devices[0].clone(), function: Some(cam) });
+    assert!(facts.choices(&state.group).is_empty());
+    state.group.push(Member { device: facts.devices[1].clone(), function: Some(mic) });
+    facts.checked = false;
+    assert!(facts.choices(&state.group).is_empty());
+    facts.checked = true;
+    let card = area(&app, 0).usb.unwrap();
+    assert_eq!(note(&card, "usb-provider-0").unwrap().buttons[0].label, "Share info");
+    let offer = app.areas.devices.usb.facts.as_mut().unwrap().providers.get_mut(id).unwrap();
+    offer.active = Some("calls".into());
+    offer.busy = vec!["usb-1-1".into(), "usb-1-2".into()];
+    act(&mut app, devices(DevicesAction::ClearUsbGroup));
+    let card = area(&app, 0).usb.unwrap();
+    assert_eq!(note(&card, "usb-provider-0").unwrap().buttons[0].label, "Stop sharing");
+    assert!(!note(&card, "usb-usb-1-1").unwrap().buttons[1].enabled);
+}
+
+mod driver_setup;
+mod usb_editor;
+mod usb_sharing;

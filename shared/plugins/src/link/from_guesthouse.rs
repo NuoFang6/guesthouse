@@ -154,6 +154,8 @@ pub enum GuesthouseMessage {
     Hello(Hello),
     Answer(Answer),
     Event(Event),
+    /// Metadata only. An empty group ends the previous selection.
+    UsbGroup(crate::usb::Group),
     /// Every setting's value, after the user changed one.
     Settings(BTreeMap<String, SettingValue>),
     /// The user took back a capability, by its word. Guesthouse refuses what needs it from now on.
@@ -258,6 +260,15 @@ pub fn parse_guesthouse_packet(packet: &[u8]) -> Result<GuesthouseMessage, LinkP
                 port: answer.port,
                 devices: answer.devices,
             })
+        }
+        "usb-group" => {
+            let mut value = value;
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("t");
+            }
+            let group: crate::usb::Group = read(k, value)?;
+            group.check().map_err(|problem| malformed(k, problem))?;
+            GuesthouseMessage::UsbGroup(group)
         }
         "event" => {
             let event: RawEvent = read(k, value)?;

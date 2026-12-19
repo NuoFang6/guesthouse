@@ -428,6 +428,7 @@ fn usb(
     let running = status.state == State::Running;
     let facts = state.facts.as_ref().filter(|facts| facts.machine == machine.id);
     let mut rows: Vec<DevicesRow> = Vec::new();
+    let driver = crate::actions::devices::usb::driver::for_editor(machine, status, state);
     for device in facts.map(|facts| facts.devices.as_slice()).unwrap_or_default() {
         let mut notes = vec![format!("{}:{}", device.vendor, device.product)];
         notes.extend(device.functions.iter().map(|f| f.label().to_owned()));
@@ -440,6 +441,13 @@ fn usb(
         }
         let id = device.qemu_id();
         let inside = facts.is_some_and(|facts| facts.attached.contains(&id));
+        let shared = facts.is_some_and(|facts| facts.shared(&id));
+        if shared {
+            notes.push("Sharing info".to_string());
+        }
+        if device.instance.is_some() && state.new_device == device.instance {
+            notes.push("Just connected".into());
+        }
         let separator = if device.functions.is_empty() { ". " } else { " · " };
         let alias =
             facts.and_then(|f| f.labels.get(&id)).map(|a| a.text.as_str()).filter(|name| !name.is_empty());
@@ -448,15 +456,40 @@ fn usb(
         }
         let editor =
             state.editing.as_ref().filter(|edit| edit.machine == machine.id && &edit.device == device);
-        let mut row = note(&format!("usb-{id}"), alias.unwrap_or(&device.name), &notes.join(separator), "");
+        let hint = driver.as_ref().filter(|hint| &hint.device == device);
+        let mut help = Vec::new();
+        if let Some(hint) = hint {
+            notes.push(format!("{} · Attach to use a Windows driver", hint.model));
+            if let Some(text) = &hint.setup_instructions {
+                notes.push("Setup instructions".into());
+                help.push(format!("Setup instructions from {} — {text}", hint.provider));
+            }
+            if let Some(program) = &hint.driver_installer {
+                notes.push("Driver installer included".into());
+                help.push(format!(
+                    "{} lists {program} in its Windows installation. Review it in Plugins. \
+                     It runs during approved setup, even without the device. \
+                     Attach does not run it. Check Device Manager for driver status.",
+                    hint.provider
+                ));
+            }
+        }
+        let mut row = note(
+            &format!("usb-{id}"),
+            alias.unwrap_or(&device.name),
+            &notes.join(separator),
+            &help.join("\n"),
+        );
         if !inside && device.instance.is_some() {
             let label = if editor.is_some() { "Close" } else { "Read only" };
             row.buttons.push(button(label, DevicesAction::UsbInfo(id.clone()), !state.saving));
         }
         row.buttons.push(if inside {
             button("Detach", DevicesAction::DetachUsb(id), running)
+        } else if let Some(hint) = hint {
+            button("Attach", DevicesAction::UseWindowsDriver(hint.key()), true)
         } else {
-            button("Attach", DevicesAction::AttachUsb(id), running && editor.is_none())
+            button("Attach", DevicesAction::AttachUsb(id), running && editor.is_none() && !shared)
         });
         rows.push(DevicesRow::Note(row));
         if let Some(edit) = editor
@@ -485,6 +518,63 @@ fn usb(
                 button: button(button_label, DevicesAction::Take(field), changed && !state.saving),
                 error: value.err().map(|err| err.0),
             }));
+            if facts.is_some_and(|facts| facts.available(device)) {
+                use crate::actions::devices::usb::MAX_GROUP;
+                for function in device.functions.iter().copied().map(Some).chain([None]) {
+                    let label = function.map_or("Device info", |f| f.label());
+                    let selected = state.group.iter().find(|m| m.function == function);
+                    let here = selected.is_some_and(|m| m.device == *device);
+                    let mut choice = note(
+                        &format!("usb-role-{instance}-{label}"),
+                        label,
+                        if here {
+                            "In this group"
+                        } else if selected.is_some() {
+                            "Already chosen on another device"
+                        } else {
+                            "Local group"
+                        },
+                        "Group functions from one or more devices. This only selects their details on this PC.",
+                    );
+                    choice.buttons.push(button(
+                        if here { "Remove" } else { "Add" },
+                        DevicesAction::UsbGroupMember { id: device.qemu_id(), instance, role: label.into() },
+                        here || (selected.is_none() && state.group.len() < MAX_GROUP),
+                    ));
+                    rows.push(DevicesRow::Note(choice));
+                }
+            }
+        }
+    }
+    if let Some(facts) = facts.filter(|_| !state.group.is_empty()) {
+        let mut group = note(
+            "usb-group",
+            "Local USB group",
+            &facts.summary(&state.group),
+            "Only this selection is kept. Unplugging a member clears the group. No media is captured.",
+        );
+        group.buttons.push(button("Clear", DevicesAction::ClearUsbGroup, true));
+        rows.push(DevicesRow::Note(group));
+    }
+    if let Some(facts) = facts.filter(|f| running && f.running) {
+        for (i, (name, choice, stop)) in facts.choices(&state.group).into_iter().enumerate() {
+            let detail = if stop {
+                "Sharing USB details. Stop before attaching."
+            } else {
+                "Share model IDs, classes and roles with this plugin."
+            };
+            let mut row = note(
+                &format!("usb-provider-{i}"),
+                &name,
+                detail,
+                "Includes a stable key for this VM, plugin and profile. No names, serial numbers, audio or video. Stopping cannot erase information already sent.",
+            );
+            row.buttons.push(button(
+                if stop { "Stop sharing" } else { "Share info" },
+                DevicesAction::UsbProvider(choice),
+                true,
+            ));
+            rows.push(DevicesRow::Note(row));
         }
     }
     if facts.is_some() && rows.is_empty() {
@@ -498,6 +588,24 @@ fn usb(
             block: Some(commands.clone()),
             confirm: None,
         }),
+        Some(Asked::WindowsDriver(hint)) if driver.as_ref() == Some(hint.as_ref()) => {
+            let dev = &hint.device;
+            let use_now = if dev.roles.is_empty() {
+                String::new()
+            } else {
+                format!(" This PC uses it for {}. Unmount any volumes first.", dev.roles.join(", "))
+            };
+            Some(QuestionVm {
+                id: "usb-windows-driver".into(),
+                title: format!("Attach {} to Windows?", dev.name),
+                body: format!(
+                    "{} suggests {} for {}:{}. Windows gets the entire USB device until you detach it. Linux loses access during that time.{} Windows chooses the driver.",
+                    hint.provider, hint.model, dev.vendor, dev.product, use_now
+                ),
+                block: None,
+                confirm: Some(("Attach".into(), false)),
+            })
+        }
         Some(Asked::AttachInUse(device)) => Some(QuestionVm {
             id: "usb-in-use".to_owned(),
             title: format!("Attach {}?", device.name),

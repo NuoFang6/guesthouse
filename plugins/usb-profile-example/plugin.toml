@@ -1,0 +1,36 @@
+api = 1
+id = "usb-profile-example"
+name = "USB group example"
+description = "Shows the selected USB roles in the Plugins tab. No capture or physical attachment."
+version = "0.1.0"
+run = "bin/usb-profile"
+capabilities = ["usb-provider"]
+
+[[usb_profile]]
+id = "calls"
+name = "Call setup"
+slots = [{ role = "camera" }, { role = "microphone" }]
+
+# Made-up IDs. Use your own devices' IDs here.
+[[usb_profile]]
+id = "desk"
+name = "Stereo camera and board"
+slots = [{ role = "camera", match = "abcd:0002" }, { role = "serial-port", match = "abcd:0003" }]
+
+[[usb_profile]]
+id = "info"
+name = "Identify device"
+slots = [{ role = "info" }]
+
+[[usb_profile]]
+id = "controller"
+name = "Standard wired controller"
+slots = [{ role = "gamepad", match = "045e:028e", layout = { face = [304, 305, 307, 308], axes = [0, 1, 3, 4, 2, 5] } }]
+
+# Illustrative IDs only. Replace with a verified device in your own profile.
+[[usb_profile]]
+id = "example-printer"
+name = "Example label printer"
+windows_driver = true
+setup_instructions = "After attaching, open Printers & scanners in Windows and select the label printer. If it is missing, check Windows Update."
+slots = [{ role = "info", match = "abcd:0001" }]

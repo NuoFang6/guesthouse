@@ -75,6 +75,8 @@ is shown to you before you say yes.
   20 lowercase letters, digits and hyphens, and a `kind`, `serial` or `tcp`. A TCP port says which port
   the guest listens on as `guest`, never one of Guesthouse's own (7791 and 8765 to 8769), and never
   twice.
+- `[[usb_profile]]` declares a [read-only group](#read-only-usb-groups) for `usb-provider`.
+  This capability and `usb-devices` cannot appear in the same plugin.
 - `[[usb_devices]]`, needed with `usb-devices` and only with it: at most 32, each a `match` of a vendor
   id and a product id in lowercase hex, `045e:028e`, or a vendor id and `*`, `045e:*`, with an optional
   `label` of up to 40 characters.
@@ -104,6 +106,7 @@ name.
 | `guest-install` | installs components in Windows | verifies, provisions and removes an approved Windows component |
 | `guest-port` | can talk to its own program in the guest | makes its ports at each start and hands them over |
 | `move-vcpus` | moves the machine's virtual CPUs between this PC's cores | changes CPU placement for the current run |
+| `usb-provider` | receives the USB details of a group you choose | sends a snapshot after you select **Share info** |
 | `usb-devices` | gives the machine USB devices from its list, and takes them back | lists, attaches and detaches the devices its list matches |
 | `show-screen` | opens the machine's screen, and can make it fill a monitor | starts the screen, or brings it forward, filling a monitor if asked |
 
@@ -224,6 +227,7 @@ What Guesthouse sends:
 |---|---|---|
 | `hello` | as above | first, once the plugin has said who it is |
 | `answer` | `id`, `ok`, and as it applies `error`, `fds`, `port`, `devices` | `fds` counts the resources that came with it; `port` is a TCP guest port's port on this PC's loopback; `devices` is `usb-list`'s, each with `id`, `vendor`, `product`, `name` and `attached` |
+| `usb-group` | `profile`, `key`, `members` | chosen USB details or an empty list when sharing ends |
 | `event` | `kind`, and `reason` with `stopped` | something that happened to the machine |
 | `settings` | `settings` | every value again, after one changed |
 | `revoked` | `capability` | a capability you took back, which Guesthouse refuses from then on. This Guesthouse ends the plugin instead when what you granted changes, and starts it with the new grant. |
@@ -264,6 +268,87 @@ that its socket fills, loses its link, as does one that sends a packet longer th
 A packet that can't be read is refused when it has an `id` to answer, and logged either way. A request
 of a type this Guesthouse doesn't know is refused with its name; a message without an `id` of a type it
 doesn't know is passed over.
+
+## Read-only USB groups
+
+On Linux a plugin with a program can declare up to eight profiles. Each has a unique
+`id`, a display `name` and one to four slots. Each role can occur once in a profile.
+An optional `match` restricts a slot to an exact lowercase USB vendor and product pair.
+The [example](../plugins/usb-profile-example) also works with an unrecognized device.
+
+```toml
+capabilities = ["usb-provider"]
+
+[[usb_profile]]
+id = "calls"
+name = "Call setup"
+slots = [{ role = "camera" }, { role = "microphone" }]
+```
+
+The roles are `camera`, `gamepad`, `microphone`, `playback`, `serial-port` and `info`.
+These are descriptions of selected functions. A generic video or audio input cannot
+fill a camera or microphone slot. Use `info` to inspect an unknown device.
+
+A plugin can suggest that Windows handle a device with its own driver. For example,
+
+```toml
+[[usb_profile]]
+id = "example-printer"
+name = "Example label printer"
+windows_driver = true
+setup_instructions = "After attaching, open Printers & scanners in Windows and select the printer."
+slots = [{ role = "info", match = "abcd:0001" }]
+```
+
+Use a verified vendor and product pair for one exact `info` slot. The host
+matches it locally. Only a separate user action can attach the physical device.
+This profile cannot participate in **Share info** or change the USB identity.
+Windows selects a compatible driver from the actual device descriptors.
+
+- `setup_instructions` is an optional line of plain text (1–220 characters).
+  The host can display it with the plugin ID. It never runs as a command.
+- `driver_installer` optionally names a program such as `bin/setup.exe` already
+  listed in this package's `guest.windows.run_once`. It requires the existing
+  [Windows payload](#a-windows-payload) and `guest-install` approval. The reference
+  describes the package contents. It cannot verify suitability or installation.
+  The installer can run as SYSTEM during provisioning even when the USB device
+  is absent. Viewing a match or attaching the device never runs the installer.
+
+Both fields require `windows_driver = true`. See the
+[plugin example](../plugins/usb-profile-example/README.md#windows-driver-suggestion)
+for a guidance-only profile and how to reference a packaged installer, and
+[Use a Windows driver for a USB device](usb-windows-driver.md) for what the user sees.
+
+A single gamepad slot with an exact match can suggest a static `layout`. The four
+`face` entries are Linux button codes for south, east, west and north. The six `axes`
+entries are left X/Y, right X/Y and the left and right triggers. Each set uses distinct
+codes. An enabled profile supplies data only. It cannot request live input or select a
+device. A host providing streaming should fall back to the generic layout when there
+is no unique match or required controls are missing.
+
+The user adds individual functions under **Read only**. Only a complete match shows
+**Share info** for the connected plugin. Approving a manifest alone sends no selection.
+One group at a time may be active for each plugin and machine. The host sends a single
+link v1 packet with no file descriptors. For example, a one-slot info profile can receive
+
+```json
+{"t":"usb-group","profile":"info","key":"3faabcbbe65022d43f416f6babd30904","members":[{"role":"info","vendor":4660,"product":43981,"interface_classes":[255]}]}
+```
+
+The key is stable for the machine ID, plugin ID and profile ID. It identifies a logical
+group, even if the user later changes devices. Never use it as a permission or hardware ID.
+Match members by role. Numeric IDs are unsigned 16-bit values. Interface classes are sorted,
+distinct bytes. This packet excludes local aliases, serial numbers, paths and live data.
+
+**Stop sharing**, a missing or replaced member, physical attachment or a guest restart ends the
+entire selection, and the app says why. When QEMU's monitor doesn't answer, the selection stays until
+a later check can tell. The host normally checks once per second.
+An empty `members` list means forget the selection. Discard it on link closure or revocation
+as well. Reconnecting always needs another click. Prior data cannot be recalled.
+The grant governs what Guesthouse sends. An installed program still runs as your user.
+
+A guest companion would need its own `guest-port` grant. This extension creates no guest
+device and sends no data to the guest by itself.
 
 ## Guest ports
 

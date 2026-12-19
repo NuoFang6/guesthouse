@@ -78,6 +78,8 @@ jobs:
 
       - name: Example plugin lifecycle on the Linux link
         run: python3 plugins/example/tests/test_example.py
+      - name: USB profile example plugin on the Linux link
+        run: python3 plugins/usb-profile-example/tests/test_link.py
 
   file-size:
     name: File size
