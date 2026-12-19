@@ -4,7 +4,7 @@ use super::access::{check_jail, check_render_nodes};
 use super::cards::{Card, Support, amd_support, card_in_use, find_cards, nvidia_card_at};
 use crate::context::Context;
 use crate::gpu_maker::GpuMaker;
-use crate::host::{RamOffer, free_gib, total_ram};
+use crate::host::{RamOffer, free_gib, host_use, total_ram};
 use crate::iso::any_iso_maker;
 use crate::library::INSTALL_ROOM_GIB;
 use crate::linux::amd::amd_cards;
@@ -532,7 +532,7 @@ fn judge_ram(offer: &RamOffer) -> Check {
 }
 
 fn check_ram(context: &Context) -> Check {
-    judge_ram(&RamOffer::new(total_ram(context), 0))
+    judge_ram(&RamOffer::new(total_ram(context), 0, host_use(context)))
 }
 
 /// The nearest folder that exists.
@@ -1006,7 +1006,7 @@ mod tests {
             (32, CheckState::Ok),
         ];
         for (total_gib, state) in states {
-            let found = judge_ram(&RamOffer::new(total_gib * crate::host::GIB, 0));
+            let found = judge_ram(&RamOffer::new(total_gib * crate::host::GIB, 0, Default::default()));
             assert_eq!(found.state, state, "{total_gib}");
             assert!(found.text.contains(&format!("This PC has {total_gib} GiB of RAM")), "{}", found.text);
             assert!(!found.fix.contains("/dev/shm") && !found.text.contains("/dev/shm"));
