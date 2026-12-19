@@ -291,7 +291,9 @@ Installs or removes `/etc/apt/apt.conf.d/90guesthouse-pve`, a `DPkg::Pre-Install
 `/usr/share/guesthouse-pve/guesthouse-pve-apt-hook.sh` (with a fallback when the script has been
 removed so uninstalling `guesthouse-pve` does not break subsequent `apt` runs). During any `apt`
 run it blocks replacing `pve-qemu-kvm` with Proxmox's stock build while GPU-PV VMs exist, or with a
-build lacking AMD virgl support while AMD native-context VMs exist. Internal hook errors warn and
+build lacking AMD virgl support while AMD native-context VMs exist. It only refuses to replace a build
+of Guesthouse's: on a host still on Proxmox's own QEMU, or with none, the install goes on with a
+warning, so the rest of the upgrade isn't stopped. Internal hook errors warn and
 exit `0` so unrelated upgrades are not blocked. Set `GUESTHOUSE_PVE_ALLOW_STOCK_QEMU=1` in the
 environment to override it on purpose, or undo it with `guesthouse-pve guard disable` (or
 `rm -f /etc/apt/apt.conf.d/90guesthouse-pve`).

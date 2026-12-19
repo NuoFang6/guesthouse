@@ -93,9 +93,20 @@ find_native_vms() {
     printf '%s\n' "$scanned" | grep -E '^[0-9]+$' | sort -nu | tr '\n' ' ' | sed 's/ $//'
 }
 
+# Whether the pve-qemu-kvm now installed, of version $1 as APT gives it, is a build of Guesthouse's: +gpupv in
+# its version, or the patches' own field, which a build with another --suffix has too. - is none installed.
+installed_is_ours() {
+    case $1 in
+        -) return 1 ;;
+        *+gpupv*) return 0 ;;
+    esac
+    [ -n "$(dpkg-query -W -f='${Guesthouse-Patches}' pve-qemu-kvm 2>/dev/null | tr -d ' \t\r\n')" ]
+}
+
 check_incoming_qemu() {
     deb_file=$1
     new_ver=$2
+    old_ver=$3
     if [ "${GUESTHOUSE_PVE_ALLOW_STOCK_QEMU:-}" = 1 ]; then
         warn "GUESTHOUSE_PVE_ALLOW_STOCK_QEMU=1 is set; allowing pve-qemu-kvm $new_ver without GPU-PV or native-context checks."
         return 0
@@ -137,6 +148,21 @@ check_incoming_qemu() {
     fi
     if ! native_vms=$(find_native_vms); then
         warn "cannot read VM configurations; skipping AMD native-context guard check."
+        return 0
+    fi
+
+    lacks=0
+    [ -z "$gpupv_vms" ] || [ "$has_gpupv" = 1 ] || lacks=1
+    [ -z "$native_vms" ] || [ "$has_virgl" = 1 ] || lacks=1
+    # Only replacing a build of Guesthouse's loses anything. A host still on Proxmox's own QEMU, or with none, goes
+    # on as before, as a refusal here would stop the rest of the upgrade too.
+    if [ "$lacks" = 1 ] && ! installed_is_ours "$old_ver"; then
+        if [ "$old_ver" = - ]; then
+            was="no pve-qemu-kvm is installed"
+        else
+            was="the installed $old_ver isn't Guesthouse's build either"
+        fi
+        warn "Allowing pve-qemu-kvm $pkg_version, as $was. The GPU VMs here need Guesthouse's build, which guesthouse-pve qemu puts in."
         return 0
     fi
 
@@ -191,10 +217,11 @@ run_apt_hook() {
     found_qemu=0
     qemu_file=''
     qemu_newver=''
+    qemu_oldver=''
     while IFS=' ' read -r pkg oldver direction newver action || [ -n "${pkg:-}" ]; do
         [ -n "$pkg" ] || continue
         action=${action%"$cr"}
-        : "$oldver" "$direction"
+        : "$direction"
         case $pkg in
             guesthouse-pve | guesthouse-pve:*)
                 if [ "$action" = '**REMOVE**' ] && [ -e "$(file "$APT_HOOK_CONF")" ]; then
@@ -212,10 +239,11 @@ run_apt_hook() {
         found_qemu=1
         qemu_file=$action
         qemu_newver=$newver
+        qemu_oldver=$oldver
     done
 
     [ "$found_qemu" = 1 ] || return 0
-    check_incoming_qemu "$qemu_file" "$qemu_newver"
+    check_incoming_qemu "$qemu_file" "$qemu_newver" "$qemu_oldver"
 }
 
 hook_is_enabled() {

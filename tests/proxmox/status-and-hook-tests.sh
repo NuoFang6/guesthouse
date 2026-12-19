@@ -628,6 +628,35 @@ pve-qemu-kvm 11.1.3-4+gpupv5 > - **REMOVE**")"
     exit_was 0
 }
 
+# A host with GPU VMs set up but still on Proxmox's QEMU, or with none, isn't stopped from taking Proxmox's.
+test_apt_hook_allows_stock_qemu_when_the_installed_one_is_not_guesthouses() {
+    make_status_host
+    make_fake_deb "$T/stock.deb" "11.1.4-1"
+    printf 'args: -device virtio-gpu-gl -fw_cfg name=opt/guesthouse/amd-mode,string=native\n' \
+        >"$R/etc/pve/qemu-server/144.conf"
+
+    run_hook_stdin "$(apt_v2_input "pve-qemu-kvm 11.1.3-4 < 11.1.4-1 $T/stock.deb")"
+    exit_was 0
+    said "Allowing pve-qemu-kvm 11.1.4-1, as the installed 11.1.3-4 isn't Guesthouse's build either."
+    said "guesthouse-pve qemu"
+    not_said "Refusing"
+
+    run_hook_stdin "$(apt_v2_input "pve-qemu-kvm - < 11.1.4-1 $T/stock.deb")"
+    exit_was 0
+    said "Allowing pve-qemu-kvm 11.1.4-1, as no pve-qemu-kvm is installed."
+    not_said "Refusing"
+
+    # Ours to stock is still refused, and so is a build of ours with another suffix, known by its field.
+    run_hook_stdin "$(apt_v2_input "pve-qemu-kvm 11.1.3-4+gpupv5 < 11.1.4-1 $T/stock.deb")"
+    exit_was 1
+    said "Refusing pve-qemu-kvm 11.1.4-1"
+    echo abcdef0123456789 >"$S/patches-pve-qemu-kvm"
+    run_hook_stdin "$(apt_v2_input "pve-qemu-kvm 11.1.3-4~local < 11.1.4-1 $T/stock.deb")"
+    exit_was 1
+    said "Refusing pve-qemu-kvm 11.1.4-1"
+    not_said "Allowing"
+}
+
 test_apt_hook_protects_native_context_vms_against_virgl_loss() {
     make_status_host
     rm -f "$R/etc/pve/qemu-server/101.conf" "$R/etc/guesthouse/proxmox/101.conf"
