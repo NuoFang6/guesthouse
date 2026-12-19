@@ -246,6 +246,138 @@ test_the_package_puts_its_snippet_in_and_a_clone_its_hookscript() {
         { expect "from a clone it's $(sed -n 2p "$T/out")"; return 1; }
 }
 
+test_write_conf_includes_machine_and_omits_empty_optional_fields() {
+    mkdir -p "$T/conf-fresh"
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        CONF_DIR=$2 vmid=101 user=alice slot=1 ram=8G machine=win11 daemon_env=GUESTHOUSE_AMD_CARD=0000:c4:00.0
+        read_existing_conf
+        write_conf
+        printf "%s\n" "$conf_text"
+    ' sh "$T/functions.sh" "$T/conf-fresh" >"$T/out" 2>&1 || status=$?
+    [ "$status" -eq 0 ] || { expect "exit $status, not 0"; return 1; }
+    grep -qx 'machine=win11' "$T/out" || { expect "machine=win11 is missing"; return 1; }
+    [ "$(awk '/^ram=8G$/ { r = NR } /^machine=win11$/ { m = NR } END { print m - r }' "$T/out")" = 1 ] ||
+        { expect "machine= isn't right after ram="; return 1; }
+    ! grep -q '^daemon=' "$T/out" || { expect "empty daemon= was written"; return 1; }
+    ! grep -q '^extra_daemon_env=' "$T/out" || { expect "empty extra_daemon_env= was written"; return 1; }
+}
+
+test_existing_extra_daemon_env_and_custom_daemon_are_preserved() {
+    mkdir -p "$T/conf-keep"
+    printf 'user=alice\nslot=1\nram=8G\ndaemon=/opt/custom/guesthouse-daemon\ndaemon_env=GUESTHOUSE_AMD_CARD=0000:c4:00.0\nextra_daemon_env=GUESTHOUSE_VRAM=4G GUESTHOUSE_AMD_VIDEO=1' \
+        >"$T/conf-keep/101.conf"
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        CONF_DIR=$2 vmid=101 user=alice slot=1 ram=8G machine=win11 daemon_env=GUESTHOUSE_AMD_CARD=0000:c4:00.0
+        read_existing_conf
+        write_conf
+        printf "%s\n" "$conf_text"
+    ' sh "$T/functions.sh" "$T/conf-keep" >"$T/out" 2>&1 || status=$?
+    [ "$status" -eq 0 ] || { expect "exit $status, not 0"; return 1; }
+    grep -qF 'note: preserving custom daemon=/opt/custom/guesthouse-daemon' "$T/out" ||
+        { expect "no note for preserved custom daemon="; return 1; }
+    grep -qx 'machine=win11' "$T/out" || { expect "machine=win11 is missing"; return 1; }
+    grep -qx 'daemon=/opt/custom/guesthouse-daemon' "$T/out" || { expect "daemon= wasn't preserved"; return 1; }
+    grep -qx 'extra_daemon_env=GUESTHOUSE_VRAM=4G GUESTHOUSE_AMD_VIDEO=1' "$T/out" ||
+        { expect "extra_daemon_env= wasn't preserved verbatim"; return 1; }
+}
+
+test_corrupt_existing_extra_daemon_env_is_refused() {
+    mkdir -p "$T/conf-bad"
+    for bad in 'PATH=/tmp' 'GUESTHOUSE_VRAM="4G"' 'GUESTHOUSE_VRAM=4G;id' 'GUESTHOUSE_VRAM=$(id)' 'GUESTHOUSE_=1'; do
+        printf 'user=alice\nslot=1\nram=8G\nextra_daemon_env=%s\n' "$bad" >"$T/conf-bad/101.conf"
+        status=0
+        "$SHELL_UNDER_TEST" -c '
+            . "$1"
+            CONF_DIR=$2 vmid=101
+            read_existing_conf
+        ' sh "$T/functions.sh" "$T/conf-bad" >"$T/out" 2>&1 || status=$?
+        [ "$status" -ne 0 ] || { expect "it accepted bad extra_daemon_env: $bad"; return 1; }
+        grep -q 'extra_daemon_env' "$T/out" || { expect "it didn't name extra_daemon_env for: $bad"; return 1; }
+    done
+}
+
+test_corrupt_existing_daemon_path_is_refused() {
+    mkdir -p "$T/conf-bad-daemon"
+    printf 'user=alice\nslot=1\nram=8G\ndaemon=/tmp/bad daemon;id\n' >"$T/conf-bad-daemon/101.conf"
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        CONF_DIR=$2 vmid=101
+        read_existing_conf
+    ' sh "$T/functions.sh" "$T/conf-bad-daemon" >"$T/out" 2>&1 || status=$?
+    [ "$status" -ne 0 ] || { expect "it accepted a bad daemon path"; return 1; }
+    grep -q 'daemon=' "$T/out" || { expect "it didn't name daemon="; return 1; }
+}
+
+test_whitespace_only_extra_daemon_env_is_omitted() {
+    mkdir -p "$T/conf-blank"
+    printf 'user=alice\nslot=1\nram=8G\nextra_daemon_env=   \n' >"$T/conf-blank/101.conf"
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        CONF_DIR=$2 vmid=101 user=alice slot=1 ram=8G machine=win11 daemon_env=
+        read_existing_conf
+        write_conf
+        printf "%s\n" "$conf_text"
+    ' sh "$T/functions.sh" "$T/conf-blank" >"$T/out" 2>&1 || status=$?
+    [ "$status" -eq 0 ] || { expect "exit $status, not 0"; return 1; }
+    ! grep -q '^extra_daemon_env=' "$T/out" || { expect "whitespace-only extra_daemon_env= wasn't dropped"; return 1; }
+}
+
+test_reserved_vars_in_extra_daemon_env_are_refused() {
+    mkdir -p "$T/conf-reserved"
+    local bad
+    for bad in 'GUESTHOUSE_SLOT=0' 'GUESTHOUSE_RAM=16G' 'GUESTHOUSE_RAM_FILE=/tmp/r' \
+        'GUESTHOUSE_WINDOW_FILE=/tmp/w' 'GUESTHOUSE_PVE_ROOT=/tmp/p' 'GUESTHOUSE_PVE_SETUP_VM=/tmp/s'; do
+        printf 'user=alice\nslot=1\nram=8G\nextra_daemon_env=%s\n' "$bad" >"$T/conf-reserved/101.conf"
+        status=0
+        "$SHELL_UNDER_TEST" -c '
+            . "$1"
+            CONF_DIR=$2 vmid=101
+            read_existing_conf
+        ' sh "$T/functions.sh" "$T/conf-reserved" >"$T/out" 2>&1 || status=$?
+        [ "$status" -ne 0 ] || { expect "it accepted reserved extra_daemon_env: $bad"; return 1; }
+        grep -q "reserved variable ${bad%%=*}" "$T/out" || { expect "wrong error for $bad"; return 1; }
+    done
+    local bad_printed
+    bad_printed=$(printed_script /run/user/1000/guesthouse/run /dev/shm/gpupv-ram /dev/shm/gpupv-window |
+        sed 's/GUESTHOUSE_AMD_CARD=0000:c4:00.0/GUESTHOUSE_PVE_ROOT=\/tmp\/evil/')
+    make_words_of "$bad_printed"
+    [ "$status" -ne 0 ] || { expect "make_words accepted GUESTHOUSE_PVE_ROOT"; return 1; }
+    grep -q 'reserved variable GUESTHOUSE_PVE_ROOT' "$T/out" || { expect "wrong error for GUESTHOUSE_PVE_ROOT"; return 1; }
+}
+
+test_relative_existing_daemon_path_is_refused() {
+    mkdir -p "$T/conf-rel-daemon"
+    printf 'user=alice\nslot=1\nram=8G\ndaemon=bin/guesthouse-daemon\n' >"$T/conf-rel-daemon/101.conf"
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        CONF_DIR=$2 vmid=101
+        read_existing_conf
+    ' sh "$T/functions.sh" "$T/conf-rel-daemon" >"$T/out" 2>&1 || status=$?
+    [ "$status" -ne 0 ] || { expect "it accepted relative daemon path"; return 1; }
+    grep -q 'must be an absolute path' "$T/out" || { expect "wrong error for relative daemon path"; return 1; }
+}
+
+test_missing_option_values_and_dash_machine_are_refused() {
+    local opt
+    for opt in --user --slot --ram --storage --render-address --agent-address; do
+        status=0
+        "$SHELL_UNDER_TEST" -c '. "$1"; main "$2"' sh "$T/functions.sh" "$opt" >"$T/out" 2>&1 || status=$?
+        [ "$status" -ne 0 ] || { expect "accepted missing value for $opt"; return 1; }
+        grep -qF -- "$opt needs a value." "$T/out" || { expect "wrong error for missing value of $opt"; return 1; }
+    done
+    status=0
+    "$SHELL_UNDER_TEST" -c '. "$1"; main --user alice 101 -bad' sh "$T/functions.sh" >"$T/out" 2>&1 || status=$?
+    [ "$status" -ne 0 ] || { expect "accepted machine starting with -"; return 1; }
+    grep -qF "start with -" "$T/out" || { expect "wrong error for -bad machine name"; return 1; }
+}
+
 for name in $(declare -F | awk '{ print $3 }' | grep '^test_'); do
     check "$name" "$name"
 done

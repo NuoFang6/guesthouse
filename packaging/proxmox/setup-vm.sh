@@ -21,7 +21,8 @@
 # what it would do.
 #
 # It can run again, after an update of Guesthouse or with other options. It only changes the GPU's words in
-# args:, and leaves the rest of the line as it was.
+# args:, and leaves the rest of the line as it was. Any extra_daemon_env= and custom daemon= already in
+# /etc/guesthouse/proxmox/VMID.conf are preserved.
 set -eu
 
 CONF_DIR=/etc/guesthouse/proxmox
@@ -133,13 +134,13 @@ main() {
     user=${SUDO_USER:-} slot='' ram='' storage=local render_address=0x6 agent_address=0x8 dry_run=''
     while [ $# -gt 0 ]; do
         case $1 in
-            --user) user=$2 && shift 2 ;;
-            --slot) slot=$2 && shift 2 ;;
-            --ram) ram=$2 && shift 2 ;;
-            --storage) storage=$2 && shift 2 ;;
-            --render-address) render_address=$2 && shift 2 ;;
-            --agent-address) agent_address=$2 && shift 2 ;;
-            --dry-run) dry_run=1 && shift ;;
+            --user) [ $# -gt 1 ] || die "$1 needs a value."; user=$2; shift 2 ;;
+            --slot) [ $# -gt 1 ] || die "$1 needs a value."; slot=$2; shift 2 ;;
+            --ram) [ $# -gt 1 ] || die "$1 needs a value."; ram=$2; shift 2 ;;
+            --storage) [ $# -gt 1 ] || die "$1 needs a value."; storage=$2; shift 2 ;;
+            --render-address) [ $# -gt 1 ] || die "$1 needs a value."; render_address=$2; shift 2 ;;
+            --agent-address) [ $# -gt 1 ] || die "$1 needs a value."; agent_address=$2; shift 2 ;;
+            --dry-run) dry_run=1; shift ;;
             -*) die "there's no option $1." ;;
             *) break ;;
         esac
@@ -149,6 +150,9 @@ main() {
     machine=$2
     case $vmid in
         '' | *[!0-9]*) die "$vmid isn't a VM ID." ;;
+    esac
+    case $machine in
+        -* | '' | *[[:cntrl:]]*) die "the machine name can't be empty, start with -, or have control characters." ;;
     esac
     [ "$(id -u)" = 0 ] || die "this runs as root, on the Proxmox host."
     command -v qm >/dev/null || die "there's no qm, so this isn't a Proxmox VE host."
@@ -171,6 +175,7 @@ main() {
     status=$(qm status "$vmid")
     [ "$status" = "status: stopped" ] || [ -n "$dry_run" ] || die "VM $vmid has to be stopped first."
     check_vm
+    read_existing_conf
 
     if [ -z "$slot" ]; then
         slot=$(free_slot)
@@ -317,6 +322,7 @@ make_words() {
             die "the daemon's environment has $word, which this can't pass on, as it has quotes or a space."
         case $word in
             GUESTHOUSE_RAM=* | GUESTHOUSE_RAM_FILE=* | GUESTHOUSE_WINDOW_FILE=* | GUESTHOUSE_SLOT=*) ;;
+            GUESTHOUSE_PVE_*) die "the daemon's environment cannot set reserved variable ${word%%=*}." ;;
             *) daemon_env="${daemon_env:+$daemon_env }$word" ;;
         esac
     done <<EOF
@@ -348,13 +354,61 @@ EOF
         die "guesthouse-vm command printed other GPU words than the ten this knows. Guesthouse may be newer than this script."
 }
 
+# Preserves user-defined extra_daemon_env= and custom daemon= from an existing VMID.conf across re-runs.
+read_existing_conf() {
+    existing_daemon=''
+    extra_daemon_env=''
+    [ -f "$CONF_DIR/$vmid.conf" ] || return 0
+    [ -r "$CONF_DIR/$vmid.conf" ] || die "cannot read $CONF_DIR/$vmid.conf."
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in
+            daemon=*) existing_daemon=${line#daemon=} ;;
+            extra_daemon_env=*) extra_daemon_env=${line#extra_daemon_env=} ;;
+        esac
+    done <"$CONF_DIR/$vmid.conf"
+    if [ -n "$existing_daemon" ]; then
+        case $existing_daemon in
+            /*) ;;
+            *) die "$CONF_DIR/$vmid.conf has daemon=$existing_daemon, which must be an absolute path." ;;
+        esac
+        case $existing_daemon in
+            *[!A-Za-z0-9_./:-]*)
+                die "$CONF_DIR/$vmid.conf has daemon=$existing_daemon, which can only have letters, digits and _ . / : -." ;;
+        esac
+        say "note: preserving custom daemon=$existing_daemon from $CONF_DIR/$vmid.conf."
+    fi
+    case $extra_daemon_env in
+        *[![:space:]]*)
+            set -f
+            for word in $extra_daemon_env; do
+                printf '%s\n' "$word" | grep -Eqx 'GUESTHOUSE_[A-Z0-9_]+=[A-Za-z0-9_@%+=:,./-]*' || {
+                    set +f
+                    die "$CONF_DIR/$vmid.conf has extra_daemon_env with $word, and only GUESTHOUSE_NAME=VALUE words, with no quotes or spaces, go there."
+                }
+                case $word in
+                    GUESTHOUSE_SLOT=* | GUESTHOUSE_RAM=* | GUESTHOUSE_RAM_FILE=* | GUESTHOUSE_WINDOW_FILE=* | GUESTHOUSE_PVE_*)
+                        set +f
+                        die "$CONF_DIR/$vmid.conf has extra_daemon_env with reserved variable ${word%%=*}." ;;
+                esac
+            done
+            set +f
+            ;;
+        *) extra_daemon_env='' ;;
+    esac
+}
+
 write_conf() {
     conf_text="# Written by Guesthouse's packaging/proxmox/setup-vm.sh for VM $vmid, from the machine $machine.
 # The hookscript reads it. Run setup-vm.sh again rather than changing it, as args: has to agree.
 user=$user
 slot=$slot
 ram=$ram
+machine=$machine
 daemon_env=$daemon_env"
+    [ -z "${existing_daemon:-}" ] || conf_text="$conf_text
+daemon=$existing_daemon"
+    [ -z "${extra_daemon_env:-}" ] || conf_text="$conf_text
+extra_daemon_env=$extra_daemon_env"
 }
 
 # The GPU's words first, in the printed order, then the agent's controller, and then whatever else args: had.
