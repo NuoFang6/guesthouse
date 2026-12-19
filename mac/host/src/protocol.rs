@@ -87,12 +87,15 @@ pub enum Op {
     /// started with `GUESTHOUSE_DEBUG_PRESSURE=1`.
     DebugPressure { level: String },
     /// Asks a running Linux machine's guest agent to trim clean caches (`warn` or `critical`) and
-    /// returns the guest's reclaim counters in `Response::trim`.
+    /// returns the guest's reclaim counters in `Response::trim`. Synchronous memory compaction runs
+    /// only when `compact` is explicitly true on `critical`.
     TrimCaches {
         machine: String,
         level: String,
         #[serde(default)]
         force: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        compact: bool,
     },
     /// Quits QEMU, and ends it if it stays.
     ForceOff { machine: String },
@@ -746,14 +749,25 @@ mod tests {
     fn trim_caches_and_debug_pressure_round_trip() {
         let req =
             parse_request(r#"{"v":1,"id":10,"op":"trim_caches","machine":"fed","level":"warn"}"#).unwrap();
-        assert_eq!(req.op, Op::TrimCaches { machine: "fed".into(), level: "warn".into(), force: false });
+        assert_eq!(
+            req.op,
+            Op::TrimCaches { machine: "fed".into(), level: "warn".into(), force: false, compact: false }
+        );
         let forced = parse_request(
             r#"{"v":1,"id":11,"op":"trim_caches","machine":"fed","level":"critical","force":true}"#,
         )
         .unwrap();
         assert_eq!(
             forced.op,
-            Op::TrimCaches { machine: "fed".into(), level: "critical".into(), force: true }
+            Op::TrimCaches { machine: "fed".into(), level: "critical".into(), force: true, compact: false }
+        );
+        let compacted = parse_request(
+            r#"{"v":1,"id":13,"op":"trim_caches","machine":"fed","level":"critical","force":true,"compact":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            compacted.op,
+            Op::TrimCaches { machine: "fed".into(), level: "critical".into(), force: true, compact: true }
         );
         let dbg = parse_request(r#"{"v":1,"id":12,"op":"debug_pressure","level":"critical"}"#).unwrap();
         assert_eq!(dbg.op, Op::DebugPressure { level: "critical".into() });

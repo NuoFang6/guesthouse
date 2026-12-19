@@ -69,8 +69,8 @@ impl Agent {
             Op::Continue { machine } => self.resume(&machine, None),
             Op::DebugPower { event } => self.debug_power(&event),
             Op::DebugPressure { level } => self.debug_pressure(&level),
-            Op::TrimCaches { machine, level, force } => {
-                match self.trim_caches_request(&machine, &level, force) {
+            Op::TrimCaches { machine, level, force, compact } => {
+                match self.trim_caches_request(&machine, &level, force, compact) {
                     Ok(report) => {
                         let mut response = Response::ok(id);
                         response.trim = Some(report);

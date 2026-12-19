@@ -392,15 +392,39 @@ pub fn takes_trim_caches(guest: &str, version: u64) -> bool {
     }
 }
 
-/// Asks machine `id`'s guest helper to drop clean caches (and compact free blocks on `Critical`)
-/// within one overall deadline `wait`. Older helpers that predate `trim_caches` or reply `unknown`
-/// yield `TrimAsk::Unsupported` cleanly without failing.
+/// Asks machine `id`'s guest helper to drop clean caches (without synchronous compaction) within
+/// one overall deadline `wait`. Older helpers that predate `trim_caches` or reply `unknown` yield
+/// `TrimAsk::Unsupported` cleanly without failing.
 pub fn ask_trim_caches(machines: &Path, id: &str, level: TrimLevel, force: bool, wait: Duration) -> TrimAsk {
-    ask_trim_caches_socket(&socket_path(machines, id), level, force, wait)
+    ask_trim_caches_with_compact(machines, id, level, force, false, wait)
+}
+
+/// Same as `ask_trim_caches`, optionally requesting synchronous compaction (`compact: true`) on
+/// `TrimLevel::Critical`.
+pub fn ask_trim_caches_with_compact(
+    machines: &Path,
+    id: &str,
+    level: TrimLevel,
+    force: bool,
+    compact: bool,
+    wait: Duration,
+) -> TrimAsk {
+    ask_trim_caches_socket_with_compact(&socket_path(machines, id), level, force, compact, wait)
 }
 
 /// Same as `ask_trim_caches`, targeting an explicit `agent.sock` path.
 pub fn ask_trim_caches_socket(socket: &Path, level: TrimLevel, force: bool, wait: Duration) -> TrimAsk {
+    ask_trim_caches_socket_with_compact(socket, level, force, false, wait)
+}
+
+/// Same as `ask_trim_caches_with_compact`, targeting an explicit `agent.sock` path.
+pub fn ask_trim_caches_socket_with_compact(
+    socket: &Path,
+    level: TrimLevel,
+    force: bool,
+    compact: bool,
+    wait: Duration,
+) -> TrimAsk {
     let deadline = Instant::now() + wait;
     let Ok(stream) = UnixStream::connect(socket) else {
         return TrimAsk::Absent;
@@ -412,11 +436,13 @@ pub fn ask_trim_caches_socket(socket: &Path, level: TrimLevel, force: bool, wait
     if !takes_trim_caches(&guest, version) {
         return TrimAsk::Unsupported { version: Some(version) };
     }
-    let request = if force {
-        json!({ "op": "trim_caches", "level": level.word(), "force": true })
-    } else {
-        json!({ "op": "trim_caches", "level": level.word() })
-    };
+    let mut request = json!({ "op": "trim_caches", "level": level.word() });
+    if force {
+        request["force"] = json!(true);
+    }
+    if compact && level == TrimLevel::Critical {
+        request["compact"] = json!(true);
+    }
     if !port.send(&request) {
         return TrimAsk::Absent;
     }
@@ -809,11 +835,30 @@ mod tests {
             [json!({ "op": "hello" }), json!({ "op": "trim_caches", "level": "warn" })]
         );
 
-        let crit_reply = "{\"ok\":true,\"level\":\"critical\",\"throttled\":false,\"compacted\":true,\"freed_kib\":2097152,\"mem_available_kib\":5242880,\"cached_kib\":131072}\n";
+        let crit_reply = "{\"ok\":true,\"level\":\"critical\",\"throttled\":false,\"compacted\":false,\"freed_kib\":2097152,\"mem_available_kib\":5242880,\"cached_kib\":131072}\n";
         let (_dir, machines, guest) =
             scripted_guest(vec![(QUICKLY, Some(LINUX_6)), (QUICKLY, Some(crit_reply))]);
         assert_eq!(
             ask_trim_caches(&machines, "test", TrimLevel::Critical, true, WAIT),
+            TrimAsk::Done(TrimReport {
+                level: TrimLevel::Critical,
+                freed_kib: 2_097_152,
+                mem_available_kib: 5_242_880,
+                cached_kib: 131_072,
+                throttled: false,
+                compacted: false,
+            })
+        );
+        assert_eq!(
+            guest.join().unwrap(),
+            [json!({ "op": "hello" }), json!({ "op": "trim_caches", "level": "critical", "force": true })]
+        );
+
+        let crit_compact_reply = "{\"ok\":true,\"level\":\"critical\",\"throttled\":false,\"compacted\":true,\"freed_kib\":2097152,\"mem_available_kib\":5242880,\"cached_kib\":131072}\n";
+        let (_dir, machines, guest) =
+            scripted_guest(vec![(QUICKLY, Some(LINUX_6)), (QUICKLY, Some(crit_compact_reply))]);
+        assert_eq!(
+            ask_trim_caches_with_compact(&machines, "test", TrimLevel::Critical, true, true, WAIT),
             TrimAsk::Done(TrimReport {
                 level: TrimLevel::Critical,
                 freed_kib: 2_097_152,
@@ -825,7 +870,22 @@ mod tests {
         );
         assert_eq!(
             guest.join().unwrap(),
-            [json!({ "op": "hello" }), json!({ "op": "trim_caches", "level": "critical", "force": true })]
+            [
+                json!({ "op": "hello" }),
+                json!({ "op": "trim_caches", "level": "critical", "force": true, "compact": true }),
+            ]
+        );
+
+        // Warn never sends compact: true even if requested.
+        let (_dir, machines, guest) =
+            scripted_guest(vec![(QUICKLY, Some(LINUX_6)), (QUICKLY, Some(warn_reply))]);
+        assert!(matches!(
+            ask_trim_caches_with_compact(&machines, "test", TrimLevel::Warn, false, true, WAIT),
+            TrimAsk::Done(TrimReport { compacted: false, .. })
+        ));
+        assert_eq!(
+            guest.join().unwrap(),
+            [json!({ "op": "hello" }), json!({ "op": "trim_caches", "level": "warn" })]
         );
 
         // Stale line before hello is skipped cleanly.

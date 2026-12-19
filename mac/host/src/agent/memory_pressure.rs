@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Host-to-guest memory-pressure controller.
 //!
-//! macOS delivers `.warning` and `.critical` pressure transitions from
-//! `DispatchSource.makeMemoryPressureSource` into `guesthouse_agent_memory_pressure`. The
-//! callback returns immediately; background threads send bounded (`<= 2 s`) `trim_caches`
-//! requests to running Linux VMs with `memory_give_back: true`, enforcing per-VM cooldowns and
-//! skipping older helpers gracefully without error.
+//! macOS delivers edge-triggered `.warning`/`.critical` pressure transitions from
+//! `DispatchSource.makeMemoryPressureSource` and periodic 30 s sustained-pressure polls into
+//! `guesthouse_agent_memory_pressure`. The callback returns immediately; background threads send
+//! bounded (`<= 2 s`) non-blocking `trim_caches` requests (never synchronous `compact_memory`)
+//! to running Linux VMs with `memory_give_back: true`, enforcing per-VM cooldowns and skipping
+//! older helpers gracefully without error.
 
 use super::{Agent, Slot, Status, lock};
 use crate::guest_channel::{self, TrimAsk, TrimLevel, TrimReport};
@@ -21,10 +22,10 @@ pub const PRESSURE_CRITICAL: u32 = 2;
 
 /// Hard upper bound for a single host-to-guest `trim_caches` exchange (`hello` + request).
 pub const TRIM_TIMEOUT: Duration = Duration::from_secs(2);
-/// Default host-side per-VM cooldown between `warn` dispatches.
-pub const WARN_COOLDOWN: Duration = Duration::from_secs(5);
+/// Default host-side per-VM cooldown between `warn` dispatches (aligned with sustained 30 s poll).
+pub const WARN_COOLDOWN: Duration = Duration::from_secs(25);
 /// Default host-side per-VM cooldown between `critical` dispatches.
-pub const CRITICAL_COOLDOWN: Duration = Duration::from_secs(2);
+pub const CRITICAL_COOLDOWN: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct VmPressureState {
@@ -162,6 +163,7 @@ impl Agent {
         id: &str,
         level: &str,
         force: bool,
+        compact: bool,
     ) -> Result<TrimReport, String> {
         let Some(level) = TrimLevel::parse(level) else {
             return Err("expected warn or critical".into());
@@ -174,7 +176,14 @@ impl Agent {
         if status != Status::Running {
             return Err(format!("machine {id} is not running"));
         }
-        match guest_channel::ask_trim_caches(&self.shared.config.machines, id, level, force, TRIM_TIMEOUT) {
+        match guest_channel::ask_trim_caches_with_compact(
+            &self.shared.config.machines,
+            id,
+            level,
+            force,
+            compact,
+            TRIM_TIMEOUT,
+        ) {
             TrimAsk::Done(report) => {
                 log_trim_report(id, &report);
                 Ok(report)
@@ -320,7 +329,7 @@ mod tests {
 
     #[test]
     fn rate_limiter_enforces_per_vm_cooldowns_escalation_in_flight_and_unsupported_runs() {
-        let mut ctrl = Controller::with_cooldowns(Duration::from_secs(5), Duration::from_secs(2));
+        let mut ctrl = Controller::new();
         let t0 = Instant::now();
 
         // First warn acquires; concurrent warn or critical while in-flight is rejected.
@@ -332,26 +341,27 @@ mod tests {
         ctrl.finish("deb", 1, TrimLevel::Warn, t0, false);
 
         ctrl.finish("fed", 1, TrimLevel::Warn, t0, false);
-        // Repeat warn within 5 s is blocked; escalating to critical is allowed immediately.
-        assert!(!ctrl.try_acquire("fed", 1, TrimLevel::Warn, t0 + Duration::from_secs(3)));
+        // Sustained warn within 25 s is blocked; escalating to critical is allowed immediately.
+        assert!(!ctrl.try_acquire("fed", 1, TrimLevel::Warn, t0 + Duration::from_secs(10)));
+        assert!(!ctrl.try_acquire("fed", 1, TrimLevel::Warn, t0 + Duration::from_secs(24)));
         assert!(ctrl.try_acquire("fed", 1, TrimLevel::Critical, t0 + Duration::from_secs(1)));
         ctrl.finish("fed", 1, TrimLevel::Critical, t0 + Duration::from_secs(1), false);
 
-        // Repeat critical within 2 s is blocked, then allowed after 2 s.
-        assert!(!ctrl.try_acquire("fed", 1, TrimLevel::Critical, t0 + Duration::from_secs(2)));
-        assert!(ctrl.try_acquire("fed", 1, TrimLevel::Critical, t0 + Duration::from_secs(3)));
-        ctrl.finish("fed", 1, TrimLevel::Critical, t0 + Duration::from_secs(3), false);
+        // Repeat critical within 5 s is blocked, then allowed at +6 s.
+        assert!(!ctrl.try_acquire("fed", 1, TrimLevel::Critical, t0 + Duration::from_secs(5)));
+        assert!(ctrl.try_acquire("fed", 1, TrimLevel::Critical, t0 + Duration::from_secs(6)));
+        ctrl.finish("fed", 1, TrimLevel::Critical, t0 + Duration::from_secs(6), false);
 
-        // Warn right after critical waits 5 s.
-        assert!(!ctrl.try_acquire("fed", 1, TrimLevel::Warn, t0 + Duration::from_secs(7)));
-        assert!(ctrl.try_acquire("fed", 1, TrimLevel::Warn, t0 + Duration::from_secs(8)));
+        // Sustained warn after critical waits 25 s (blocked at +30 s, allowed at +31 s).
+        assert!(!ctrl.try_acquire("fed", 1, TrimLevel::Warn, t0 + Duration::from_secs(30)));
+        assert!(ctrl.try_acquire("fed", 1, TrimLevel::Warn, t0 + Duration::from_secs(31)));
         // Marking run 1 unsupported suppresses future tries for run 1, logged once.
-        assert!(ctrl.finish("fed", 1, TrimLevel::Warn, t0 + Duration::from_secs(8), true));
-        assert!(!ctrl.try_acquire("fed", 1, TrimLevel::Critical, t0 + Duration::from_secs(60)));
+        assert!(ctrl.finish("fed", 1, TrimLevel::Warn, t0 + Duration::from_secs(31), true));
+        assert!(!ctrl.try_acquire("fed", 1, TrimLevel::Critical, t0 + Duration::from_secs(90)));
         // A new run (run 2) is probed fresh.
-        assert!(ctrl.try_acquire("fed", 2, TrimLevel::Warn, t0 + Duration::from_secs(60)));
-        assert!(ctrl.finish("fed", 2, TrimLevel::Warn, t0 + Duration::from_secs(60), true));
-        assert!(!ctrl.finish("fed", 2, TrimLevel::Warn, t0 + Duration::from_secs(60), true));
+        assert!(ctrl.try_acquire("fed", 2, TrimLevel::Warn, t0 + Duration::from_secs(90)));
+        assert!(ctrl.finish("fed", 2, TrimLevel::Warn, t0 + Duration::from_secs(90), true));
+        assert!(!ctrl.finish("fed", 2, TrimLevel::Warn, t0 + Duration::from_secs(90), true));
     }
 
     #[test]
@@ -412,7 +422,7 @@ mod tests {
             let req: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
             writeln!(
                 stream,
-                r#"{{"ok":true,"level":"critical","throttled":false,"compacted":true,"freed_kib":1024,"mem_available_kib":2048,"cached_kib":512}}"#
+                r#"{{"ok":true,"level":"critical","throttled":false,"compacted":false,"freed_kib":1024,"mem_available_kib":2048,"cached_kib":512}}"#
             )
             .unwrap();
             req
@@ -637,14 +647,14 @@ finally:
         assert!(r2.ok, "{r2:?}");
         assert_eq!(std::fs::read_to_string(mock_proc.join("writes.log")).unwrap(), "drop_caches=1\n");
 
-        // 3. Escalation to critical proceeds immediately -> writes drop_caches=3 + compact_memory=1.
+        // 3. Escalation to critical proceeds immediately -> writes drop_caches=3 ONLY (no compact_memory).
         let r3: Response =
             serde_json::from_str(&agent.handle(r#"{"v":1,"id":3,"op":"debug_pressure","level":"critical"}"#))
                 .unwrap();
         assert!(r3.ok, "{r3:?}");
         assert_eq!(
             std::fs::read_to_string(mock_proc.join("writes.log")).unwrap(),
-            "drop_caches=1\ndrop_caches=3\ncompact_memory=1\n"
+            "drop_caches=1\ndrop_caches=3\n"
         );
 
         // 4. Direct agent trim_caches without force hits guest-side cooldown -> throttled=true.
@@ -655,11 +665,12 @@ finally:
         assert!(r4.ok, "{r4:?}");
         let throttled = r4.trim.unwrap();
         assert!(throttled.throttled);
+        assert!(!throttled.compacted);
         assert_eq!(throttled.freed_kib, 0);
         assert_eq!(throttled.mem_available_kib, 4_718_592);
 
         // 5. Simulate fresh pagecache growth, then direct agent trim_caches with force=true
-        // bypasses cooldown and returns live reclaim counters.
+        // bypasses cooldown and returns live reclaim counters without compaction.
         std::fs::write(
             mock_proc.join("meminfo"),
             "MemTotal:       8388608 kB\nMemFree:        1048576 kB\nMemAvailable:   4194304 kB\nCached:         2621440 kB\n",
@@ -680,7 +691,28 @@ finally:
         assert_eq!(forced.cached_kib, 1_048_576);
         assert_eq!(
             std::fs::read_to_string(mock_proc.join("writes.log")).unwrap(),
-            "drop_caches=1\ndrop_caches=3\ncompact_memory=1\ndrop_caches=1\n"
+            "drop_caches=1\ndrop_caches=3\ndrop_caches=1\n"
+        );
+
+        // 6. Direct agent trim_caches with critical + force + compact=true explicitly compacts.
+        std::fs::write(
+            mock_proc.join("meminfo"),
+            "MemTotal:       8388608 kB\nMemFree:        1048576 kB\nMemAvailable:   4194304 kB\nCached:         2621440 kB\n",
+        )
+        .unwrap();
+        let r6: Response = serde_json::from_str(&agent.handle(
+            r#"{"v":1,"id":6,"op":"trim_caches","machine":"fedora","level":"critical","force":true,"compact":true}"#,
+        ))
+        .unwrap();
+        assert!(r6.ok, "{r6:?}");
+        let compacted = r6.trim.unwrap();
+        assert!(!compacted.throttled);
+        assert!(compacted.compacted);
+        assert_eq!(compacted.level, TrimLevel::Critical);
+        assert_eq!(compacted.freed_kib, 2_621_440);
+        assert_eq!(
+            std::fs::read_to_string(mock_proc.join("writes.log")).unwrap(),
+            "drop_caches=1\ndrop_caches=3\ndrop_caches=1\ndrop_caches=3\ncompact_memory=1\n"
         );
     }
 }

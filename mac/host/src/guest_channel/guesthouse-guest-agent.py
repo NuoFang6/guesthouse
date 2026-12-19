@@ -203,7 +203,7 @@ power_asked = None
 PROC_MEMINFO = "/proc/meminfo"
 PROC_DROP_CACHES = "/proc/sys/vm/drop_caches"
 PROC_COMPACT_MEMORY = "/proc/sys/vm/compact_memory"
-TRIM_COOLDOWN_SECONDS = {"warn": 5.0, "critical": 2.0}
+TRIM_COOLDOWN_SECONDS = {"warn": 25.0, "critical": 5.0}
 trim_last_any = None
 trim_last_critical = None
 
@@ -252,9 +252,11 @@ def write_sysctl(path, value):
         f.write(value)
 
 
-def trim_caches(level, force=False):
-    """Drop clean Linux caches (and compact free blocks on critical) so virtio-balloon
-    free-page-reporting can return 2 MiB blocks to macOS without blocking on disk flush."""
+def trim_caches(level, force=False, compact=False):
+    """Drop clean Linux caches so virtio-balloon free-page-reporting can return 2 MiB blocks
+    to macOS without blocking on disk flush. Synchronous compaction (`/proc/sys/vm/compact_memory`)
+    only runs when explicitly requested (`compact=True` on `critical`), so live critical pressure
+    never stalls active workloads."""
     global trim_last_any, trim_last_critical
     if not isinstance(level, str) or level not in TRIM_COOLDOWN_SECONDS:
         return {"ok": False, "error": f"Unknown trim_caches level: {level}"}
@@ -281,7 +283,7 @@ def trim_caches(level, force=False):
         before = read_meminfo_kib()
         write_sysctl(PROC_DROP_CACHES, "3\n" if level == "critical" else "1\n")
         compacted = False
-        if level == "critical":
+        if level == "critical" and compact:
             try:
                 write_sysctl(PROC_COMPACT_MEMORY, "1\n")
                 compacted = True
@@ -346,7 +348,11 @@ def handle(req, drops):
     if op == "power":
         return power(req.get("what"))
     if op == "trim_caches":
-        return trim_caches(req.get("level"), force=bool(req.get("force", False)))
+        return trim_caches(
+            req.get("level"),
+            force=bool(req.get("force", False)),
+            compact=bool(req.get("compact", False)),
+        )
     if op == "resources":
         with open("/proc/stat") as f:
             # guest and guest_nice already contribute to user and nice.
