@@ -11,7 +11,7 @@ With the VM powered off, turn the switch on to share all eligible CPU threads wi
 
 ## What changes at startup
 
-The [controller](../linux/app-core/src/cpu_placement.rs) counts online logical CPUs allowed by the host affinity mask, excluding threads reserved by other VM slots. Each eligible thread contributes one vCPU. Complete pairs on every available core give two threads per virtual core. A mixed or incomplete topology uses one virtual core per eligible thread. The guest gets no more cores than this PC has, a macOS guest at most 64 vCPUs, as XNU runs no more, and any guest at most 255, as past that QEMU needs x2APIC with interrupt remapping. A cap keeps pairs whole, and Hardware says when one applies. The macOS CPU model and clock stay unchanged.
+The [controller](../linux/app-core/src/cpu_placement.rs) counts online logical CPUs allowed by the host affinity mask, excluding threads reserved by other VM slots. Each eligible thread contributes one vCPU. Complete pairs on every available core give two threads per virtual core. A mixed or incomplete topology uses one virtual core per eligible thread. A macOS guest gets at most 64 vCPUs, as XNU runs no more, and any guest at most 255, as past that QEMU needs x2APIC with interrupt remapping. A cap keeps pairs whole, and Hardware says when one applies. The macOS CPU model and clock stay unchanged.
 
 ## What changes while running
 

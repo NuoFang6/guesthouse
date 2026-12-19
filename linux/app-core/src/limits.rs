@@ -9,12 +9,7 @@ use crate::tasks::slot_of;
 /// isn't refused behind the user's back.
 pub fn cores_range(context: &Context, machine: &Machine) -> (u32, u32) {
     let least = if machine.kind == Kind::Plain { 1 } else { MIN_CORES };
-    (least, most_cores(context).max(machine.cores))
-}
-
-/// The most cores this PC gives a machine, whatever it had before.
-pub fn most_cores(context: &Context) -> u32 {
-    physical_cores(&context.cpus)
+    (least, physical_cores(&context.cpus).max(machine.cores))
 }
 
 /// How its RAM is offered, with what it has as the wish.

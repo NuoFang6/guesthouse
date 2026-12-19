@@ -1,7 +1,7 @@
 //! Separate guest topology from host placement. The running VM keeps its vCPU count.
 use crate::context::Context;
 use crate::host::{cpu_list, vcache_cpus};
-use crate::limits::{cores_range, most_cores};
+use crate::limits::cores_range;
 use crate::machine::Machine;
 use crate::pin_cores::parse_list;
 use crate::pin_layout::{cores_of, taken_cpus};
@@ -114,34 +114,34 @@ pub fn facts(context: &Context, machine: &Machine) -> Facts {
 struct Size {
     vcpus: u32,
     pairs: bool,
+    /// The cores of this PC its threads sit on, which the start check holds to this PC's.
+    cores: u32,
     cap: Option<String>,
 }
 
 /// A mixed or restricted CPU set cannot be represented as uniform SMT pairs. Give it one virtual
-/// core per allowed logical CPU. Either way a guest core stands for a core of this PC, so there are
-/// no more of them than it has, and no more vCPUs than the guest or QEMU runs. A cap keeps pairs whole.
+/// core per allowed logical CPU. Every thread is a vCPU, up to the most the guest or QEMU runs, and
+/// a cap keeps pairs whole.
 fn size(context: &Context, machine: &Machine, allowed: &[u32]) -> Size {
     let groups = cores_of(&context.cpus, allowed);
     let pairs = !groups.is_empty() && groups.iter().all(|g| g.len() == PAIR);
     let per_core = if pairs { PAIR as u32 } else { 1 };
-    let pc_cores = most_cores(context);
-    let on_cores = pc_cores.saturating_mul(per_core);
     let (most, why) = if machine.macos() {
         (MACOS_MOST_VCPUS, "the most macOS runs")
     } else {
         (MOST_VCPUS, "the most a VM can have")
     };
-    let (most, why) = if on_cores < most {
-        (on_cores, format!("as this PC has {pc_cores} cores"))
-    } else {
-        (most, why.to_owned())
-    };
     let threads = allowed.len() as u32;
-    if threads <= most {
-        return Size { vcpus: threads, pairs, cap: None };
-    }
-    let vcpus = most - most % per_core;
-    Size { vcpus, pairs, cap: Some(format!("Capped at {vcpus} vCPUs, {why}")) }
+    let (vcpus, cap) = if threads <= most {
+        (threads, None)
+    } else {
+        let vcpus = most - most % per_core;
+        (vcpus, Some(format!("Capped at {vcpus} vCPUs, {why}")))
+    };
+    // A pair is one core. A mixed set's threads sit on its core groups, and on no more of them than
+    // there are vCPUs.
+    let cores = if pairs { vcpus / per_core } else { vcpus.min(groups.len() as u32) };
+    Size { vcpus, pairs, cores, cap }
 }
 
 /// Recompute on each boot: the vCPUs, and whether they come as pairs of threads.
@@ -153,10 +153,12 @@ pub(crate) fn topology(context: &Context, machine: &Machine) -> (u32, bool) {
     (size.vcpus, size.pairs)
 }
 
-/// The guest's cores, which are this PC's to check: a pair of threads is one.
+/// The cores of this PC the guest's threads sit on, which are this PC's to check.
 pub(crate) fn guest_cores(context: &Context, machine: &Machine) -> u32 {
-    let (vcpus, pairs) = topology(context, machine);
-    if pairs { vcpus / PAIR as u32 } else { vcpus }
+    if !machine.entire_cpu() {
+        return machine.cores;
+    }
+    size(context, machine, &available(context)).cores
 }
 
 pub(crate) fn problem(context: &Context, machine: &Machine) -> Option<String> {
@@ -383,8 +385,6 @@ mod tests {
             let dir = ctx.cpus.join(format!("cpu{id}/topology"));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("core_cpus_list"), group).unwrap();
-            fs::write(dir.join("core_id"), &group[..1]).unwrap();
-            fs::write(dir.join("physical_package_id"), "0").unwrap();
         }
         let mut machine = Machine::new("win", "Win", "disk", "vars");
         machine.cpu_placement.entire_cpu = true;
@@ -395,13 +395,12 @@ mod tests {
         set("0-1,4-5");
         assert_eq!(topology(&ctx, &machine), (4, true));
         assert_eq!(guest_cores(&ctx, &machine), 2);
-        // Single threads are a core each, and this PC has three.
         set("0-2,4-5");
-        assert_eq!(topology(&ctx, &machine), (3, false));
-        assert_eq!(facts(&ctx, &machine).cap.as_deref(), Some("Capped at 3 vCPUs, as this PC has 3 cores"));
-        fs::write(ctx.cpus.join("online"), "0-1,5").unwrap();
-        assert_eq!(topology(&ctx, &machine), (3, false));
-        assert_eq!(facts(&ctx, &machine).cap, None);
+        assert_eq!(topology(&ctx, &machine), (5, false));
+        assert_eq!((guest_cores(&ctx, &machine), facts(&ctx, &machine).cap), (3, None));
+        fs::write(ctx.cpus.join("online"), "0-2,5").unwrap();
+        assert_eq!(topology(&ctx, &machine), (4, false));
+        assert_eq!(guest_cores(&ctx, &machine), 3);
         set("0");
         assert!(problem(&ctx, &machine).is_some());
         machine.cpu_placement.entire_cpu = false;
@@ -417,8 +416,6 @@ mod tests {
             let core = cpu % cores;
             scratch
                 .write(&format!("cpus/cpu{cpu}/topology/core_cpus_list"), format!("{core},{}", core + cores));
-            scratch.write(&format!("cpus/cpu{cpu}/topology/core_id"), core.to_string());
-            scratch.write(&format!("cpus/cpu{cpu}/topology/physical_package_id"), "0");
             let l3 = if core < larger { "98304K" } else { "32768K" };
             scratch.write(&format!("cpus/cpu{cpu}/cache/index3/size"), l3);
         }
@@ -447,6 +444,43 @@ mod tests {
             Some("Capped at 254 vCPUs, the most a VM can have")
         );
         assert_eq!(topology(&huge, &mac), (64, true));
+    }
+
+    #[test]
+    fn a_hybrid_cpu_gives_every_thread_and_starts() {
+        const P_CORES: u32 = 8;
+        const E_CORES: u32 = 16;
+        let scratch = crate::testing::Scratch::new();
+        let mut ctx = crate::testing::scratch_context(&scratch);
+        ctx.cpus = scratch.path("cpus");
+        // P-cores of two threads, CPU `n` and `n + 8`, then E-cores of one.
+        for cpu in 0..P_CORES * PAIR as u32 + E_CORES {
+            let (core, siblings) = match cpu {
+                cpu if cpu < P_CORES * PAIR as u32 => {
+                    (cpu % P_CORES, format!("{},{}", cpu % P_CORES, cpu % P_CORES + P_CORES))
+                }
+                cpu => (cpu - P_CORES, cpu.to_string()),
+            };
+            scratch.write(&format!("cpus/cpu{cpu}/topology/core_cpus_list"), siblings);
+            scratch.write(&format!("cpus/cpu{cpu}/topology/core_id"), core.to_string());
+            scratch.write(&format!("cpus/cpu{cpu}/topology/physical_package_id"), "0");
+        }
+        scratch.write("proc/self/status", "Cpus_allowed_list: 0-31");
+        ctx.meminfo = scratch.write("meminfo", "MemTotal: 100000000 kB\nMemAvailable: 100000000 kB\n");
+        let (disk, vars) = (scratch.write("disk", ""), scratch.write("vars", ""));
+        let mut machine = Machine::new("vm", "VM", &disk.display().to_string(), &vars.display().to_string());
+        machine.kind = crate::machine::Kind::Plain;
+        machine.cpu_placement.entire_cpu = true;
+        assert_eq!(topology(&ctx, &machine), (32, false));
+        assert_eq!((guest_cores(&ctx, &machine), facts(&ctx, &machine).cap), (P_CORES + E_CORES, None));
+        assert_eq!(crate::start_checks::start_problems(&ctx, &machine).unwrap(), [""; 0]);
+        // The same 32 as a count of its own are more than this PC's cores.
+        machine.cpu_placement.entire_cpu = false;
+        machine.cores = 32;
+        assert_eq!(
+            crate::start_checks::start_problems(&ctx, &machine).unwrap(),
+            ["This PC has 24 cores, so a machine can have that many at most."]
+        );
     }
 
     const THIS_VM: u32 = 40;

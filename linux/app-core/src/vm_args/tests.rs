@@ -955,8 +955,6 @@ fn full_cpu_uses_the_available_threads_and_restores_the_saved_count() {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("core_cpus_list"), format!("{},{}", id % count, id % count + count))
                 .unwrap();
-            std::fs::write(dir.join("core_id"), (id % count).to_string()).unwrap();
-            std::fs::write(dir.join("physical_package_id"), "0").unwrap();
         }
         std::fs::write(ctx.processes.join("self/status"), format!("Cpus_allowed_list: 0-{}", threads - 1))
             .unwrap();
