@@ -5,15 +5,18 @@
 pub mod bus;
 pub mod ecam;
 pub mod kosm_bus;
+pub mod msi;
 pub mod msix;
+pub mod pvg_fwd;
 
 pub use bus::{
     BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PCI_COMMAND_MASTER, PCI_COMMAND_MEMORY, PciBdf,
     PciBus, PciDevice, PciDummyFunc0, PciHostBridge,
 };
 pub use ecam::{PciEcamDevice, PciMmioWindow};
-pub use kosm_bus::{KosmBusPci, parse_kosm_bus_services};
+pub use kosm_bus::{KosmBusPci, KosmBusPciConfig, parse_kosm_bus_services, parse_service_mask};
 pub use msix::MsixState;
+pub use pvg_fwd::{PvgFwdConfig, PvgFwdPci};
 
 /// Read `size` (`1`, `2`, `4`, or `8`) little-endian bytes from `buf` at `offset`, zero-padded on OOB.
 #[inline]

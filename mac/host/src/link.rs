@@ -466,6 +466,21 @@ fn run(
         }
 
         if socket.is_none() && Instant::now() >= next_try {
+            let native_vmm = path
+                .parent()
+                .is_some_and(|dir| crate::vmm::detect_kind(dir) == crate::vmm::VmmKind::GuesthouseVmm);
+            if native_vmm {
+                // Native `guesthouse-vmm` delivers input over `<run_dir>/kosm-input.shm` rather
+                // than a QEMU `input.sock` QMP monitor; wait briefly and retry ring attachment.
+                next_try = Instant::now() + Duration::from_millis(100);
+                match receiver.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Message::Close) | Err(RecvTimeoutError::Disconnected) => return,
+                    Ok(Message::PointWith(wanted)) => pointer = wanted,
+                    Ok(Message::Command(_) | Message::Pointer(_) | Message::Motion(..))
+                    | Err(RecvTimeoutError::Timeout) => {}
+                }
+                continue;
+            }
             match connect(path) {
                 Ok((stream, mice)) => {
                     has_mouse.store(mice.is_some(), Ordering::Relaxed);

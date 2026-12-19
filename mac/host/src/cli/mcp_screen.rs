@@ -44,9 +44,9 @@ pub(super) fn run(machines: &Path, machine: &Machine) -> Result<(), Problem> {
     let qmp = machine
         .launch
         .as_ref()
-        .map(|launch| launch.control_socket.clone())
+        .map(|_| crate::vmm::control_socket_for_run_dir(&run_dir))
         .or_else(|| machine.qmp.as_deref().map(PathBuf::from))
-        .unwrap_or_else(|| run_dir.join("qmp.sock"));
+        .unwrap_or_else(|| crate::vmm::control_socket_for_run_dir(&run_dir));
     let frames_service =
         machine.frames.clone().or_else(|| machine.launch.as_ref().map(|l| l.frame_name.clone()));
     let (width, height) = initial_dimensions(machine);

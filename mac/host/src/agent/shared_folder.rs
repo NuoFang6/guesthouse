@@ -162,6 +162,56 @@ impl Agent {
             _ => Err("Shared folders are supported for Windows and Linux machines only.".to_string()),
         }
     }
+
+    /// Populates `launch.shared_folder` for a native `guesthouse-vmm` run (VirtIO-FS via Kosm-Bus).
+    pub(super) fn resolve_shared_folder_native(
+        &self,
+        machine: &Machine,
+        vmm_bin: &Path,
+        qemu: Option<&Path>,
+        launch: &mut Launch,
+    ) -> Result<Option<PathBuf>, String> {
+        if !machine.mac_folders.enabled && machine.shared_folder.is_none() {
+            return Ok(None);
+        }
+        if machine.mac_folders.enabled {
+            return Err("Mac Folders require Windows and QEMU.".into());
+        }
+        let Some(folder) = machine.shared_folder.as_deref().filter(|path| !path.is_empty()) else {
+            return Ok(None);
+        };
+        let all = crate::store::list(&self.shared.config.machines)
+            .map(|listing| listing.machines)
+            .map_err(|e| format!("Cannot check machine disks before sharing: {e}"))?;
+        let support = self.shared.config.machines.parent();
+        if let Some(problem) = crate::share::share_problem(support, &all, folder) {
+            return Err(problem);
+        }
+        if !machine.shared_folder_virtiofs {
+            return Err(
+                "VirtIO-9p shared folders require QEMU. Enable VirtIO-FS to share a folder with guesthouse-vmm."
+                    .into(),
+            );
+        }
+        if launch.kind != launch::LINUX {
+            return Err("VirtIO-FS requires a Linux guest.".into());
+        }
+        let path = machine.virtiofs_path(folder)?;
+        let fsd = crate::vmm::find_fsd_binary(vmm_bin, qemu).ok_or_else(|| {
+            "VirtIO-FS needs guesthouse-fsd beside guesthouse-vmm. Turn off VirtIO-FS or use QEMU.".to_owned()
+        })?;
+        launch.shared_folder = Some(SharedFolder {
+            path,
+            read_only: machine.shared_folder_read_only,
+            quarantine: machine.share_quarantine,
+            way: ShareWay::VirtioFs {
+                project_files: machine.shared_folder_project_files,
+                cache_ms: machine.shared_folder_virtiofs_cache_ms,
+                iothread: true,
+            },
+        });
+        Ok(Some(fsd))
+    }
 }
 
 #[cfg(test)]

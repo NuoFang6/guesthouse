@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Host memory, graphics process metrics, and per-VM resident memory telemetry.
 
-use crate::agent::PID_FILE;
 use crate::{probe, process, store};
 use serde::Serialize;
 use serde_json::Value;
@@ -127,7 +126,7 @@ pub fn collect_except(machines_dir: &Path, paused: &[String]) -> Result<Telemetr
 
     for m in listing.machines {
         let run_dir = store::run_folder(machines_dir, &m.id);
-        let vm_pid = live_pid(&run_dir.join(PID_FILE));
+        let vm_pid = crate::vmm::live_pid(&run_dir).map(|pid| pid.pid);
         let running = vm_pid.is_some();
         let resident_memory_bytes = vm_pid.and_then(process_phys_footprint);
         let graphics_memory_bytes = running
@@ -190,7 +189,7 @@ pub fn screen_resources(machines: &Path, id: &str, query_guest: bool) -> Result<
     let metal_gpu_percent = (machine.kind == crate::launch::WINDOWS && machine.launch.is_some())
         .then(|| probe::graphics_gpu_busy_percent(&run.join("control.sock")))
         .flatten();
-    let qemu_memory = live_pid(&run.join(PID_FILE)).and_then(process_phys_footprint);
+    let qemu_memory = crate::vmm::live_pid(&run).map(|pid| pid.pid).and_then(process_phys_footprint);
     let qemu_cpu_cores = if qemu_memory.is_some()
         && guest
             .as_ref()
@@ -209,6 +208,7 @@ pub fn screen_resources(machines: &Path, id: &str, query_guest: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::PID_FILE;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};

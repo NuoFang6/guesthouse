@@ -16,9 +16,9 @@ use guesthouse_kosm_bus_proto::{
     KOSM_BUS_PCI_SUBSYS_VENDOR, KOSM_BUS_PCI_VENDOR,
 };
 use kosm_bus_host::{
-    ClockOffsetHandler, HostCallbacks, HostConfig, KOSM_BUS_HOST_SVC_AUDIO,
+    AudioConfig, ClockOffsetHandler, FsConfig, HostCallbacks, HostConfig, KOSM_BUS_HOST_SVC_AUDIO,
     KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_INPUT, KOSM_BUS_HOST_SVC_MEMCTRL,
-    KOSM_BUS_HOST_SVC_NET, KOSM_BUS_HOST_SVC_STREAM, KosmBusHost, RaiseMsixHandler,
+    KOSM_BUS_HOST_SVC_NET, KOSM_BUS_HOST_SVC_STREAM, KosmBusHost, NetConfig, RaiseMsixHandler,
 };
 
 use crate::pci::bus::{BarDef, BarKind, PciBdf, PciDevice};
@@ -28,8 +28,14 @@ use crate::traits::{IrqSink, Stage2Mapper};
 const MSIX_CAP_OFFSET: u16 = 0x40;
 const PCI_STATUS_CAP_LIST: u16 = 1 << 4;
 
-/// Parse a Kosm-Bus service specification string (e.g. `"input+stream"`).
+/// Parse a Kosm-Bus service specification string (e.g. `"input+stream+fs+net+audio"`).
 pub fn parse_kosm_bus_services(spec: &str) -> Result<u32, String> {
+    parse_service_mask(spec)
+}
+
+/// Parse a Kosm-Bus service bitmask from a delimited list of service names
+/// (`input`, `fs`, `stream`, `net`, `audio`, `memctrl`).
+pub fn parse_service_mask(spec: &str) -> Result<u32, String> {
     let mut mask = 0u32;
     for token in spec.split(['+', ',', ':', '|', ' ', '\t']).filter(|s| !s.is_empty()) {
         match token {
@@ -47,6 +53,17 @@ pub fn parse_kosm_bus_services(spec: &str) -> Result<u32, String> {
         }
     }
     Ok(mask)
+}
+
+/// Configuration for creating a native [`KosmBusPci`] hub with full Wave 2 services.
+pub struct KosmBusPciConfig {
+    pub bdf: PciBdf,
+    pub run_dir: PathBuf,
+    pub service_mask: u32,
+    pub fs: Option<FsConfig>,
+    pub net: Option<NetConfig>,
+    pub audio: Option<AudioConfig>,
+    pub clock_offset: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 struct MappedShmSlice {
@@ -82,7 +99,8 @@ pub struct KosmBusPci {
 }
 
 impl KosmBusPci {
-    /// Create a native `KosmBusPci` hub at `bdf` (typically `00:10.1`) rooted in `run_dir`.
+    /// Create a native `KosmBusPci` hub at `bdf` (typically `00:10.1`) rooted in `run_dir`
+    /// using default Wave 2 service configs.
     pub fn create(
         bdf: PciBdf,
         run_dir: PathBuf,
@@ -90,6 +108,28 @@ impl KosmBusPci {
         irq_sink: Arc<dyn IrqSink>,
         stage2: Arc<dyn Stage2Mapper>,
         clock_offset: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> io::Result<Self> {
+        Self::create_with_config(
+            KosmBusPciConfig {
+                bdf,
+                run_dir,
+                service_mask,
+                fs: None,
+                net: None,
+                audio: None,
+                clock_offset: Some(clock_offset),
+            },
+            irq_sink,
+            stage2,
+        )
+    }
+
+    /// Create a native `KosmBusPci` hub with explicit [`KosmBusPciConfig`] (FS, Net, Audio,
+    /// and live vTimer clock-offset callback).
+    pub fn create_with_config(
+        cfg: KosmBusPciConfig,
+        irq_sink: Arc<dyn IrqSink>,
+        stage2: Arc<dyn Stage2Mapper>,
     ) -> io::Result<Self> {
         let msix = Arc::new(MsixState::new(
             KOSM_BUS_MSIX_VECTORS_DEFAULT as u16,
@@ -101,14 +141,25 @@ impl KosmBusPci {
 
         let msix_cb = Arc::clone(&msix);
         let irq_cb = Arc::clone(&irq_sink);
+        let clock_offset = match cfg.clock_offset {
+            Some(f) => ClockOffsetHandler::Rust(f),
+            None => ClockOffsetHandler::None,
+        };
         let callbacks = HostCallbacks {
             raise_msix: RaiseMsixHandler::Rust(Arc::new(move |vec| {
                 msix_cb.raise(vec as u16, irq_cb.as_ref());
             })),
-            clock_offset: ClockOffsetHandler::Rust(clock_offset),
+            clock_offset,
         };
 
-        let host = KosmBusHost::create(HostConfig { run_dir, service_mask, callbacks })?;
+        let host = KosmBusHost::create(HostConfig {
+            run_dir: cfg.run_dir,
+            service_mask: cfg.service_mask,
+            callbacks,
+            fs: cfg.fs,
+            net: cfg.net,
+            audio: cfg.audio,
+        })?;
 
         let mut slices = Vec::with_capacity(host.slices().len());
         for s in host.slices() {
@@ -172,7 +223,7 @@ impl KosmBusPci {
         ];
 
         Ok(Self {
-            bdf,
+            bdf: cfg.bdf,
             header,
             bars,
             host,
@@ -187,6 +238,15 @@ impl KosmBusPci {
     /// Forward VM pause/resume state changes to the underlying [`KosmBusHost`].
     pub fn vm_state_change(&self, running: bool) {
         self.host.vm_state_change(running);
+    }
+
+    /// Read and/or update the atomic Kosm-Audio mixer `(level_0_255, muted)`.
+    /// Returns `None` when the Audio service is not active on this hub.
+    pub fn audio_mixer(&self, desired: Option<(u8, bool)>) -> Option<(u8, bool)> {
+        match desired {
+            Some((level, muted)) => self.host.audio_mixer(true, level, muted),
+            None => self.host.audio_mixer(false, 0, false),
+        }
     }
 
     /// Underlying [`KosmBusHost`] reference.
@@ -367,6 +427,92 @@ mod tests {
             irq.take_events(),
             vec![IrqEvent::Msi { address: GICM_DOORBELL_IPA, intid: MSI_INTID_BASE }]
         );
+        // Audio is not enabled in input+stream, so audio_mixer returns None.
+        assert_eq!(kb.audio_mixer(None), None);
+
+        bus.reset_all();
+        assert!(stage2.mappings().is_empty());
+    }
+
+    #[test]
+    fn parse_service_mask_supports_all_wave2_services_and_delimiters() {
+        let all = parse_service_mask("input+stream,fs:net|audio memctrl").unwrap();
+        assert_eq!(
+            all,
+            KOSM_BUS_HOST_SVC_INPUT
+                | KOSM_BUS_HOST_SVC_STREAM
+                | KOSM_BUS_HOST_SVC_FS
+                | KOSM_BUS_HOST_SVC_NET
+                | KOSM_BUS_HOST_SVC_AUDIO
+                | KOSM_BUS_HOST_SVC_MEMCTRL
+        );
+        assert_eq!(parse_kosm_bus_services("fs+net+audio").unwrap(), KOSM_BUS_HOST_SVC_FS | KOSM_BUS_HOST_SVC_NET | KOSM_BUS_HOST_SVC_AUDIO);
+        assert_eq!(parse_service_mask("").unwrap(), 0);
+        assert!(parse_service_mask("input+bogus").is_err());
+    }
+
+    #[test]
+    fn kosm_bus_pci_full_wave2_services_stage2_slices_and_audio_mixer_roundtrip() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let share_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let irq = Arc::new(FakeIrqSink::new());
+        let stage2 = Arc::new(FakeStage2Mapper::new());
+        let bdf = PciBdf::new(0, 0x10, 1);
+
+        let mask = parse_service_mask("input+stream+fs+net+audio").unwrap();
+        let kb = Arc::new(
+            KosmBusPci::create_with_config(
+                KosmBusPciConfig {
+                    bdf,
+                    run_dir: dir.path().to_path_buf(),
+                    service_mask: mask,
+                    fs: Some(FsConfig {
+                        share_path: share_dir.path().to_path_buf(),
+                        fsd_bin: None,
+                        tag: "guesthouse-fs".to_string(),
+                        cache_ms: 5000,
+                        writable: true,
+                        project: false,
+                        noflush: false,
+                        quarantine: false,
+                    }),
+                    net: Some(NetConfig {
+                        mac: [0x52, 0x54, 0x00, 0xab, 0xcd, 0xef],
+                        num_queues: 2,
+                        mtu: 32_768,
+                        host_loopback: false,
+                        host_fwds: Vec::new(),
+                        guest_fwds: Vec::new(),
+                    }),
+                    audio: Some(AudioConfig {
+                        sample_rate: 48_000,
+                        channels: 2,
+                        initial_volume: 204,
+                        initial_muted: false,
+                        enable_capture: false,
+                    }),
+                    clock_offset: Some(Arc::new(|| 0x5678)),
+                },
+                irq.clone(),
+                stage2.clone(),
+            )
+            .unwrap(),
+        );
+
+        // Audio mixer roundtrip covers full 0..=255 volume range and mute flag.
+        assert_eq!(kb.audio_mixer(None), Some((204, false)));
+        assert_eq!(kb.audio_mixer(Some((128, true))), Some((128, true)));
+        assert_eq!(kb.audio_mixer(None), Some((128, true)));
+        assert_eq!(kb.audio_mixer(Some((255, false))), Some((255, false)));
+        assert_eq!(kb.audio_mixer(None), Some((255, false)));
+
+        let bus = Arc::new(PciBus::new());
+        bus.add_device(kb.clone()).unwrap();
+        let ecam = bus.ecam_device();
+        ecam.write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
+
+        // 7 BAR 4 slices: input, fs, vdec, stream, net, audio, admin.
+        assert_eq!(stage2.mappings().len(), 7);
 
         bus.reset_all();
         assert!(stage2.mappings().is_empty());

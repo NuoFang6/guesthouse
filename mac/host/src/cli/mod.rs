@@ -231,7 +231,8 @@ fn show_status(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Resul
 }
 
 fn show_log(machines: &Path, machine: &Machine, lines: usize, out: &mut dyn Write) -> Result<(), Problem> {
-    let log_path = store::run_folder(machines, &machine.id).join("qemu.log");
+    let run_dir = store::run_folder(machines, &machine.id);
+    let log_path = crate::vmm::backend_for_run_dir(&run_dir).log_file_path(&run_dir);
     writeln!(out, "Log: {}", log_path.display())?;
     let Ok(contents) = fs::read_to_string(&log_path) else {
         writeln!(out, "(no log written yet)")?;

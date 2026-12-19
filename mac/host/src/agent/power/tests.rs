@@ -358,3 +358,62 @@ fn a_qemu_already_stopped_outside_the_agent_is_left_alone() {
     agent.power(Simulated(DID_WAKE), BUDGET);
     untouched(&listener);
 }
+
+#[test]
+fn native_vmm_sock_holds_for_sleep_and_continues_on_wake() {
+    let (_dir, agent) = world();
+    let folder = agent.shared.config.machines.join("lin-native");
+    std::fs::create_dir_all(&folder).unwrap();
+    let settings = json!({
+        "name": "lin-native",
+        "kind": "linux",
+        "disk": "disk.img",
+        "cores": 2,
+        "memory_mb": 2048,
+        "pause_on_sleep": true,
+        "vmm": "guesthouse-vmm"
+    });
+    std::fs::write(folder.join(store::MACHINE_FILE), settings.to_string()).unwrap();
+
+    let run = store::run_folder(&agent.shared.config.machines, "lin-native");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join(crate::vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
+    let listener = UnixListener::bind(run.join(crate::vmm::NATIVE_CONTROL_SOCKET)).unwrap();
+    lock(&agent.shared.slots).entry("lin-native".into()).or_default().status = Some(Status::Running);
+
+    let (said, heard) = mpsc::channel();
+    thread::spawn(move || {
+        let mut running = true;
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let op = req["op"].as_str().unwrap().to_owned();
+            let reply = match op.as_str() {
+                "status" => json!({"ok": true, "running": running}),
+                "stop" => {
+                    running = false;
+                    json!({"ok": true})
+                }
+                "cont" => {
+                    running = true;
+                    json!({"ok": true})
+                }
+                other => json!({"ok": false, "error": other}),
+            };
+            writeln!(stream, "{reply}").unwrap();
+            said.send(op).unwrap();
+        }
+    });
+
+    let allowed = notify(&agent, WILL_SLEEP, BUDGET);
+    assert_eq!(heard.recv_timeout(WAIT).unwrap(), "status");
+    assert_eq!(heard.recv_timeout(WAIT).unwrap(), "stop");
+    allowed.recv_timeout(WAIT).unwrap();
+    assert_eq!(state(&agent, "lin-native"), Status::Paused);
+
+    agent.power(Simulated(DID_WAKE), BUDGET);
+    assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
+    assert_eq!(state(&agent, "lin-native"), Status::Running);
+}

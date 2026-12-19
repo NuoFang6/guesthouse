@@ -51,7 +51,8 @@ mod webdav;
 /// The pid file in a machine's run folder, which also tells snapshots the machine runs.
 pub const PID_FILE: &str = "machine.pid";
 /// QEMU's own output, and so the reason it did not start.
-const LOG_FILE: &str = "qemu.log";
+#[cfg(test)]
+const LOG_FILE: &str = crate::vmm::QEMU_LOG_FILE;
 const POLL: Duration = Duration::from_millis(200);
 /// How long a guest has to react to the power button press before it is pressed once more. The
 /// first press may only have woken a guest whose display was off (measured on Windows 11 ARM:
@@ -405,7 +406,8 @@ impl Agent {
     }
 
     /// Checks what starting needs, and starts it. The graphics process is started first, and a
-    /// thread waits for its socket and then starts QEMU, so the request does not wait for it.
+    /// thread waits for its socket and then starts the selected VMM backend (`QEMU` or native
+    /// `guesthouse-vmm`), so the request does not wait for it.
     fn spawn(
         &self,
         run: u64,
@@ -419,122 +421,243 @@ impl Agent {
         if let Some(problem) = launch.problem() {
             return Err(problem);
         }
-        let qemu = self.start_qemu(qemu).ok_or("No QEMU is set. Choose it in Settings, General.")?;
-        if !qemu.is_file() {
-            return Err(format!("QEMU is not at {}", qemu.display()));
-        }
-        if launch.network.mode == crate::network::NetworkMode::Bridged && !crate::probe::qemu_has_vmnet(&qemu)
-        {
-            return Err("Bridged networking requires a QEMU built with vmnet support.".into());
-        }
-        self.resolve_shared_folder(id, machine, &qemu, share_program, launch)?;
-        if let Some(problem) = launch.problem() {
-            return Err(problem);
-        }
-        // A machine's sound card plays on the Mac when this QEMU was built to.
-        // The person's switch can turn that off, which gives it the silent backend.
-        let sound = launch.sound_on && crate::probe::qemu_has_audio(&qemu, launch::SOUND_BACKEND);
-        // A Linux machine's processors in x86's ordering when it asks and this QEMU knows how;
-        // otherwise as any other, and the guest is not told.
-        let tso = launch.tso && crate::probe::qemu_has_tso(&qemu);
-        if launch.tso && !tso {
-            eprintln!(
-                "guesthouse-agent: {id}: machine.json asks for tso, but {} does not know -accel hvf,tso=on: started without it",
-                qemu.display()
-            );
-        }
-        let large_mtu = launch.large_mtu && crate::probe::qemu_has_user_mtu(&qemu);
-        if launch.large_mtu && !large_mtu {
-            eprintln!(
-                "guesthouse-agent: {id}: {} does not advertise an MTU for user networking, using the default",
-                qemu.display()
-            );
-        }
-        let host_swap_mb = if launch.host_swap_mb > 0 && crate::probe::qemu_has_ram_swap(&qemu) {
-            launch.host_swap_mb
-        } else {
-            if launch.host_swap_mb > 0 {
-                eprintln!(
-                    "guesthouse-agent: {id}: host_swap_mb={} requested, but {} does not support blockdev ram-swap: started without it",
-                    launch.host_swap_mb,
-                    qemu.display()
-                );
-            }
-            0
-        };
-        let hostmem_supported = launch.kind == launch::LINUX && crate::probe::qemu_has_hostmem(&qemu);
-        let budget = launch::resolve_memory_budget(launch, hostmem_supported, host_swap_mb);
-        if let Some(line) = budget.log_line(id) {
-            eprintln!("{line}");
-        }
-        let hostmem_mb = budget.hostmem_bar2_mb;
-        let kosm_bus = launch::kosm_bus_for(
-            &launch.kind,
-            launch.kind == launch::LINUX && crate::probe::qemu_has_kosm_bus(&qemu),
+        let qemu_opt = self.start_qemu(qemu);
+        let native_bin =
+            crate::vmm::find_native_vmm_binary_for(qemu_opt.as_deref(), self.shared.config.signed);
+        let routing = crate::vmm::VmmRoutingContext::from_machine_launch(
+            machine,
+            launch,
+            crate::vmm::NativeBackend::is_available(native_bin.as_deref()),
+            false,
         );
-        let kosm_bus_services = if kosm_bus {
-            let requested = launch::kosm_bus_services();
-            launch::KosmBusServices {
-                input: requested.input,
-                stream: requested.stream,
-                fs: requested.fs && crate::probe::qemu_has_kosm_bus_property(&qemu, "fs-path"),
-                net: requested.net && crate::probe::qemu_has_kosm_bus_property(&qemu, "net-mac"),
-                audio: requested.audio && crate::probe::qemu_has_kosm_bus_property(&qemu, "audio-rate"),
-            }
-        } else {
-            launch::KosmBusServices::default()
-        };
-        let kosm_fs_bin = (kosm_bus && kosm_bus_services.fs)
-            .then(|| qemu.with_file_name("guesthouse-fsd"))
-            .filter(|path| path.is_file());
-        let kosm_input = !(kosm_bus && kosm_bus_services.input)
-            && launch::kosm_input_for(
-                &launch.kind,
-                launch.kind == launch::LINUX && crate::probe::qemu_has_kosm_input(&qemu),
-            );
-        let mut launch = Launch {
-            sound,
-            tso,
-            large_mtu,
-            hostmem_mb,
-            host_swap_mb,
-            kosm_input,
-            kosm_bus,
-            kosm_bus_services,
-            kosm_fs_bin,
-            ..launch.clone()
-        };
-        if launch.secure_boot {
-            let mut dirs = Vec::new();
-            if let Some(qdir) = qemu.parent() {
-                if let Some(contents) = qdir.parent() {
-                    dirs.push(contents.join("Resources/qemu"));
+        let vmm_kind = crate::vmm::resolve_vmm_decision(launch.vmm, &routing).map_err(str::to_owned)?;
+
+        let (vmm_bin, mut launch, host) = match vmm_kind {
+            crate::vmm::VmmKind::GuesthouseVmm => {
+                let vmm_bin = native_bin.ok_or(
+                    "guesthouse-vmm was requested, but the native VMM backend is not available.",
+                )?;
+                if launch.network.mode == crate::network::NetworkMode::Bridged {
+                    return Err(
+                        "Bridged networking requires QEMU; guesthouse-vmm supports NAT networking only."
+                            .into(),
+                    );
                 }
-                dirs.push(qdir.to_path_buf());
+                if launch.tpm_socket.is_some() {
+                    return Err("Virtual TPM 2.0 requires QEMU.".into());
+                }
+                let resolved_fsd = self.resolve_shared_folder_native(
+                    machine,
+                    &vmm_bin,
+                    qemu_opt.as_deref(),
+                    launch,
+                )?;
+                if let Some(problem) = launch.problem() {
+                    return Err(problem);
+                }
+                let sound = launch.sound_on;
+                let tso = launch.tso;
+                let host_swap_mb = launch.host_swap_mb;
+                let budget =
+                    launch::resolve_memory_budget(launch, launch.kind == launch::LINUX, host_swap_mb);
+                if let Some(line) = budget.log_line(id) {
+                    eprintln!("{line}");
+                }
+                let hostmem_mb = budget.hostmem_bar2_mb;
+                let kosm_bus = launch::kosm_bus_for(&launch.kind, launch.kind == launch::LINUX);
+                let mut kosm_bus_services = if kosm_bus {
+                    launch::kosm_bus_services()
+                } else {
+                    launch::KosmBusServices {
+                        input: false,
+                        stream: false,
+                        fs: false,
+                        net: false,
+                        audio: false,
+                    }
+                };
+                if kosm_bus
+                    && std::env::var_os(launch::KOSM_BUS_SERVICES_ENV).is_none()
+                    && matches!(
+                        &launch.shared_folder,
+                        Some(launch::SharedFolder { way: launch::ShareWay::VirtioFs { .. }, .. })
+                    )
+                {
+                    kosm_bus_services.fs = true;
+                }
+                let kosm_fs_bin = resolved_fsd.or_else(|| {
+                    (kosm_bus && kosm_bus_services.fs)
+                        .then(|| crate::vmm::find_fsd_binary(&vmm_bin, qemu_opt.as_deref()))
+                        .flatten()
+                });
+                let large_mtu = kosm_bus && kosm_bus_services.net;
+                let mut launch = Launch {
+                    sound,
+                    tso,
+                    large_mtu,
+                    hostmem_mb,
+                    host_swap_mb,
+                    kosm_input: false,
+                    kosm_bus,
+                    kosm_bus_services,
+                    kosm_fs_bin,
+                    control_socket: launch.run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET),
+                    ..launch.clone()
+                };
+                if launch.secure_boot {
+                    let mut dirs = Vec::new();
+                    for bin in std::iter::once(vmm_bin.as_path()).chain(qemu_opt.as_deref()) {
+                        if let Some(dir) = bin.parent() {
+                            if let Some(contents) = dir.parent() {
+                                dirs.push(contents.join("Resources/qemu"));
+                            }
+                            dirs.push(dir.to_path_buf());
+                        }
+                    }
+                    if let Some(fw) = &self.shared.config.install.firmware_dir {
+                        dirs.push(fw.clone());
+                    }
+                    launch.firmware_code = crate::security::find_secure_boot_firmware(
+                        Path::new(&machine.folder),
+                        &dirs,
+                        self.shared.config.signed,
+                    )
+                    .ok_or_else(|| {
+                        "Secure Boot is enabled, but edk2-aarch64-secure-code.fd was not found.".to_owned()
+                    })?;
+                }
+                let host = self.find_graphics_host(pvg_host)?;
+                let mut search_bins: Vec<&Path> = vec![vmm_bin.as_path()];
+                if let Some(q) = qemu_opt.as_deref() {
+                    search_bins.push(q);
+                }
+                self.settle_kosm_for(&mut launch, true, &search_bins, &host)?;
+                (vmm_bin, launch, host)
             }
-            if let Some(fw) = &self.shared.config.install.firmware_dir {
-                dirs.push(fw.clone());
-            }
-            launch.firmware_code = crate::security::find_secure_boot_firmware(
-                Path::new(&machine.folder),
-                &dirs,
-                self.shared.config.signed,
-            )
-            .ok_or_else(|| {
-                "Secure Boot is enabled, but edk2-aarch64-secure-code.fd was not found.".to_owned()
-            })?;
-        }
-        if launch.tpm_socket.is_some() {
-            let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
-            if crate::security::find_swtpm(exe.as_deref(), self.shared.config.signed).is_none() {
-                return Err(
-                    "Virtual TPM 2.0 is enabled, but swtpm was not found (install with: brew install swtpm)."
-                        .to_owned(),
+            crate::vmm::VmmKind::Qemu => {
+                let qemu = qemu_opt.ok_or("No QEMU is set. Choose it in Settings, General.")?;
+                if !qemu.is_file() {
+                    return Err(format!("QEMU is not at {}", qemu.display()));
+                }
+                if launch.network.mode == crate::network::NetworkMode::Bridged
+                    && !crate::probe::qemu_has_vmnet(&qemu)
+                {
+                    return Err("Bridged networking requires a QEMU built with vmnet support.".into());
+                }
+                self.resolve_shared_folder(id, machine, &qemu, share_program, launch)?;
+                if let Some(problem) = launch.problem() {
+                    return Err(problem);
+                }
+                // A machine's sound card plays on the Mac when this QEMU was built to.
+                // The person's switch can turn that off, which gives it the silent backend.
+                let sound = launch.sound_on && crate::probe::qemu_has_audio(&qemu, launch::SOUND_BACKEND);
+                // A Linux machine's processors in x86's ordering when it asks and this QEMU knows how;
+                // otherwise as any other, and the guest is not told.
+                let tso = launch.tso && crate::probe::qemu_has_tso(&qemu);
+                if launch.tso && !tso {
+                    eprintln!(
+                        "guesthouse-agent: {id}: machine.json asks for tso, but {} does not know -accel hvf,tso=on: started without it",
+                        qemu.display()
+                    );
+                }
+                let large_mtu = launch.large_mtu && crate::probe::qemu_has_user_mtu(&qemu);
+                if launch.large_mtu && !large_mtu {
+                    eprintln!(
+                        "guesthouse-agent: {id}: {} does not advertise an MTU for user networking, using the default",
+                        qemu.display()
+                    );
+                }
+                let host_swap_mb = if launch.host_swap_mb > 0 && crate::probe::qemu_has_ram_swap(&qemu) {
+                    launch.host_swap_mb
+                } else {
+                    if launch.host_swap_mb > 0 {
+                        eprintln!(
+                            "guesthouse-agent: {id}: host_swap_mb={} requested, but {} does not support blockdev ram-swap: started without it",
+                            launch.host_swap_mb,
+                            qemu.display()
+                        );
+                    }
+                    0
+                };
+                let hostmem_supported =
+                    launch.kind == launch::LINUX && crate::probe::qemu_has_hostmem(&qemu);
+                let budget = launch::resolve_memory_budget(launch, hostmem_supported, host_swap_mb);
+                if let Some(line) = budget.log_line(id) {
+                    eprintln!("{line}");
+                }
+                let hostmem_mb = budget.hostmem_bar2_mb;
+                let kosm_bus = launch::kosm_bus_for(
+                    &launch.kind,
+                    launch.kind == launch::LINUX && crate::probe::qemu_has_kosm_bus(&qemu),
                 );
+                let kosm_bus_services = if kosm_bus {
+                    let requested = launch::kosm_bus_services();
+                    launch::KosmBusServices {
+                        input: requested.input,
+                        stream: requested.stream,
+                        fs: requested.fs && crate::probe::qemu_has_kosm_bus_property(&qemu, "fs-path"),
+                        net: requested.net && crate::probe::qemu_has_kosm_bus_property(&qemu, "net-mac"),
+                        audio: requested.audio
+                            && crate::probe::qemu_has_kosm_bus_property(&qemu, "audio-rate"),
+                    }
+                } else {
+                    launch::KosmBusServices::default()
+                };
+                let kosm_fs_bin = (kosm_bus && kosm_bus_services.fs)
+                    .then(|| qemu.with_file_name("guesthouse-fsd"))
+                    .filter(|path| path.is_file());
+                let kosm_input = !(kosm_bus && kosm_bus_services.input)
+                    && launch::kosm_input_for(
+                        &launch.kind,
+                        launch.kind == launch::LINUX && crate::probe::qemu_has_kosm_input(&qemu),
+                    );
+                let mut launch = Launch {
+                    sound,
+                    tso,
+                    large_mtu,
+                    hostmem_mb,
+                    host_swap_mb,
+                    kosm_input,
+                    kosm_bus,
+                    kosm_bus_services,
+                    kosm_fs_bin,
+                    ..launch.clone()
+                };
+                if launch.secure_boot {
+                    let mut dirs = Vec::new();
+                    if let Some(qdir) = qemu.parent() {
+                        if let Some(contents) = qdir.parent() {
+                            dirs.push(contents.join("Resources/qemu"));
+                        }
+                        dirs.push(qdir.to_path_buf());
+                    }
+                    if let Some(fw) = &self.shared.config.install.firmware_dir {
+                        dirs.push(fw.clone());
+                    }
+                    launch.firmware_code = crate::security::find_secure_boot_firmware(
+                        Path::new(&machine.folder),
+                        &dirs,
+                        self.shared.config.signed,
+                    )
+                    .ok_or_else(|| {
+                        "Secure Boot is enabled, but edk2-aarch64-secure-code.fd was not found.".to_owned()
+                    })?;
+                }
+                if launch.tpm_socket.is_some() {
+                    let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
+                    if crate::security::find_swtpm(exe.as_deref(), self.shared.config.signed).is_none() {
+                        return Err(
+                            "Virtual TPM 2.0 is enabled, but swtpm was not found (install with: brew install swtpm)."
+                                .to_owned(),
+                        );
+                    }
+                }
+                let host = self.check_graphics(&qemu, pvg_host)?;
+                self.settle_kosm(&mut launch, &qemu, &host)?;
+                (qemu, launch, host)
             }
-        }
-        let host = self.check_graphics(&qemu, pvg_host)?;
-        self.settle_kosm(&mut launch, &qemu, &host)?;
+        };
+
         let starting = crate::snapshots::lock_stopped(&self.shared.config.machines, machine)?;
         let run_dir = launch.run_dir.clone();
         store::make_run_folder_private(&run_dir)
@@ -542,6 +665,7 @@ impl Agent {
         webdav::stop_leftover(&run_dir);
         for stale in [
             &launch.control_socket,
+            &run_dir.join(crate::vmm::QEMU_CONTROL_SOCKET),
             &run_dir.join(crate::vmm::NATIVE_CONTROL_SOCKET),
             &run_dir.join(crate::vmm::NATIVE_PID_FILE),
             &run_dir.join(crate::vmm::BACKEND_MARKER_FILE),
@@ -572,7 +696,7 @@ impl Agent {
         let agent = self.clone();
         let id = id.to_string();
         thread::spawn(move || {
-            // The PID is published by spawn_qemu. Do not lose the lock when
+            // The PID is published by spawn_vmm. Do not lose the lock when
             // the request returns to the client before this worker starts.
             let _starting = starting;
             let started = agent.start_host(&id, run, &launch, &host).and_then(|()| {
@@ -580,7 +704,7 @@ impl Agent {
                     .start_tpm(&launch)
                     .and_then(|()| {
                         agent
-                            .spawn_qemu(&id, run, &mut launch, &qemu)
+                            .spawn_vmm(&id, run, &mut launch, vmm_kind, &vmm_bin)
                             .inspect(|()| agent.start_vdec(&id, &launch))
                             .inspect_err(|_| {
                                 agent.stop_tpm(&launch.run_dir);
@@ -601,16 +725,44 @@ impl Agent {
         Ok(())
     }
 
-    /// Starts the QEMU process and the threads that watch it.
-    fn spawn_qemu(&self, id: &str, run: u64, launch: &mut Launch, qemu: &Path) -> Result<(), String> {
-        let overlay = alpine::prepare(launch).or_else(|| kali::prepare(launch));
+    /// Starts the selected VMM process (`QEMU` or native `guesthouse-vmm`) and the threads that
+    /// watch it.
+    fn spawn_vmm(
+        &self,
+        id: &str,
+        run: u64,
+        launch: &mut Launch,
+        vmm_kind: crate::vmm::VmmKind,
+        binary: &Path,
+    ) -> Result<(), String> {
+        let overlay = if vmm_kind == crate::vmm::VmmKind::Qemu {
+            alpine::prepare(launch).or_else(|| kali::prepare(launch))
+        } else {
+            None
+        };
         let run_dir = &launch.run_dir;
-        let log = crate::agent_log::output(&run_dir.join(LOG_FILE), false)
-            .map_err(|error| format!("cannot write {}: {error}", run_dir.join(LOG_FILE).display()))?;
-        let mut command = crate::environment::Child::Tool.command(qemu);
+        let _ = fs::write(
+            run_dir.join(crate::vmm::BACKEND_MARKER_FILE),
+            format!("{}\n", vmm_kind.marker_name()),
+        );
+        let log_file = vmm_kind.log_file_name();
+        let log = crate::agent_log::output(&run_dir.join(log_file), false)
+            .map_err(|error| format!("cannot write {}: {error}", run_dir.join(log_file).display()))?;
+        let mut command = crate::environment::Child::Tool.command(binary);
+        match vmm_kind {
+            crate::vmm::VmmKind::Qemu => {
+                command.args(launch::qemu_args(launch)).envs(launch::qemu_env(launch));
+            }
+            crate::vmm::VmmKind::GuesthouseVmm => {
+                command.args(crate::vmm::native::command_args(
+                    launch,
+                    run_dir,
+                    launch.kosm_fs_bin.as_deref(),
+                    launch.kosm_bus_services,
+                ));
+            }
+        }
         command
-            .args(launch::qemu_args(launch))
-            .envs(launch::qemu_env(launch))
             .current_dir(run_dir)
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|error| error.to_string())?)
@@ -618,14 +770,15 @@ impl Agent {
             // Its own process group, so a signal meant for the agent does not reach it.
             .process_group(0);
         let webdav = webdav::start(launch)?;
-        let mut child = command.spawn().map_err(|error| format!("cannot run {}: {error}", qemu.display()))?;
+        let mut child =
+            command.spawn().map_err(|error| format!("cannot run {}: {error}", binary.display()))?;
         let pid = process::identify(child.id() as i32).unwrap_or(Pid {
             pid: child.id() as i32,
             // It was gone before it could be looked at; the watcher is about to say so.
             started: "0.000000".into(),
         });
         if let Err(error) = process::write_file(&run_dir.join(PID_FILE), &pid) {
-            // Another client must never find writable disks with an untracked QEMU.
+            // Another client must never find writable disks with an untracked VMM.
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("Cannot record the machine process: {error}"));
@@ -640,7 +793,7 @@ impl Agent {
             drop(overlay);
         });
         let agent = self.clone();
-        let (ready_id, socket) = (id.to_string(), launch.control_socket.clone());
+        let (ready_id, socket) = (id.to_string(), run_dir.join(vmm_kind.control_socket_name()));
         thread::spawn(move || agent.wait_until_ready(&ready_id, run, &socket));
         Ok(())
     }
@@ -815,4 +968,235 @@ fn id_of(run_dir: &Path) -> String {
 /// A lock that a panicking thread did not poison for good: the data is plain state.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod native_vmm_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::mpsc;
+
+    fn write_exec(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn wait_for_state(events: &mpsc::Receiver<String>, machine: &str, want: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(line) = events.recv_timeout(left) else { break };
+            let ev: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if ev["event"] == "state" && ev["machine"] == machine {
+                let st = ev["state"].as_str().unwrap_or_default().to_owned();
+                seen.push(st.clone());
+                if st == want {
+                    return;
+                }
+                assert_ne!(st, "failed", "{machine} failed unexpectedly: {ev}");
+            }
+        }
+        panic!("{machine} never reached {want}; saw {seen:?}");
+    }
+
+    #[test]
+    fn agent_auto_routes_linux_to_native_guesthouse_vmm_and_runs_full_lifecycle() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let vm = machines.join("fed");
+        let helpers = dir.path().join("Helpers");
+        fs::create_dir_all(&vm).unwrap();
+        fs::create_dir_all(&helpers).unwrap();
+
+        fs::write(vm.join("disk.img"), vec![0x33u8; 65_536]).unwrap();
+        fs::write(vm.join("code.fd"), b"uefi-code").unwrap();
+        fs::write(vm.join("vars.fd"), b"uefi-vars").unwrap();
+        fs::write(vm.join("kosmfb.rom"), b"rom").unwrap();
+        fs::write(
+            vm.join(store::MACHINE_FILE),
+            serde_json::json!({
+                "name": "Fedora",
+                "kind": "linux",
+                "cores": 4,
+                "memory_mb": 4096,
+                "disk": "disk.img",
+                "firmware_code": "code.fd",
+                "firmware_vars": "vars.fd",
+                "tso": true,
+                "memory_give_back": true,
+                "host_swap_mb": 1024,
+                "vmm": "auto"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Fake guesthouse-pvg-host + required sibling libkosm_host.dylib.
+        let fake_host = helpers.join("guesthouse-pvg-host");
+        fs::write(helpers.join(launch::KOSM_DYLIB), b"dylib").unwrap();
+        write_exec(
+            &fake_host,
+            r#"#!/usr/bin/python3
+import os, signal, socket, sys, time
+args = sys.argv[1:]
+sock_path = args[args.index("--socket") + 1]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+s.listen(4)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+while True:
+    time.sleep(0.5)
+"#,
+        );
+
+        // Dummy qemu-system-aarch64 (must NOT be executed when auto picks sibling guesthouse-vmm).
+        let dummy_qemu = helpers.join("qemu-system-aarch64");
+        write_exec(&dummy_qemu, "#!/bin/sh\necho 'QEMU SHOULD NOT RUN' >&2\nexit 99\n");
+
+        // Fake sibling guesthouse-vmm implementing the frozen CLI flags and vmm.sock JSON RPC.
+        let fake_vmm = helpers.join("guesthouse-vmm");
+        write_exec(
+            &fake_vmm,
+            r#"#!/usr/bin/python3
+import json, os, signal, socket, sys
+
+args = sys.argv[1:]
+with open("fake-vmm.args", "w", encoding="utf-8") as f:
+    for a in args:
+        f.write(a + "\n")
+
+vmm_sock = args[args.index("--vmm-sock") + 1]
+pid_file = args[args.index("--pid-file") + 1]
+with open(pid_file, "w", encoding="ascii") as f:
+    f.write(f"{os.getpid()}\n")
+
+sys.stderr.write("guesthouse-vmm: started\n")
+sys.stderr.flush()
+
+if os.path.exists(vmm_sock):
+    os.unlink(vmm_sock)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(vmm_sock)
+srv.listen(8)
+
+running = True
+
+def cleanup(code):
+    try:
+        srv.close()
+    except OSError:
+        pass
+    for p in (vmm_sock, pid_file):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    sys.exit(code)
+
+signal.signal(signal.SIGTERM, lambda *_: cleanup(0))
+
+while True:
+    conn, _ = srv.accept()
+    with conn:
+        data = b""
+        while b"\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            continue
+        req = json.loads(data.decode("utf-8"))
+        op = req.get("op")
+        if op == "status":
+            reply = {"ok": True, "running": running}
+        elif op == "stop":
+            running = False
+            reply = {"ok": True}
+        elif op == "cont":
+            running = True
+            reply = {"ok": True}
+        elif op == "powerdown":
+            conn.sendall((json.dumps({"ok": True}) + "\n").encode("utf-8"))
+            cleanup(0)
+        elif op == "quit":
+            conn.sendall((json.dumps({"ok": True}) + "\n").encode("utf-8"))
+            cleanup(0)
+        else:
+            reply = {"ok": False, "error": f"unknown {op}"}
+        conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+"#,
+        );
+
+        let agent = Agent::new(Config {
+            machines: machines.clone(),
+            qemu: Some(dummy_qemu),
+            rmhost: None,
+            pvg_host: Some(fake_host),
+            share: None,
+            vdec: None,
+            install: InstallConfig::default(),
+            signed: false,
+            shutdown_timeout: Duration::from_secs(5),
+            second_press_after: Duration::from_secs(2),
+            start_timeout: Duration::from_secs(10),
+        });
+        let (tx, rx) = mpsc::channel();
+        let _sub = agent.subscribe(tx);
+
+        // 1. Start Linux machine -> auto selects guesthouse-vmm and reaches Running via vmm.sock.
+        let start_reply: serde_json::Value =
+            serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"start","machine":"fed"}"#)).unwrap();
+        assert_eq!(start_reply["ok"], true, "{start_reply}");
+        wait_for_state(&rx, "fed", "running");
+
+        let run_dir = store::run_folder(&machines, "fed");
+        assert_eq!(crate::vmm::detect_kind(&run_dir), crate::vmm::VmmKind::GuesthouseVmm);
+        assert!(run_dir.join(crate::vmm::NATIVE_LOG_FILE).is_file());
+        assert!(fs::read_to_string(run_dir.join(crate::vmm::NATIVE_LOG_FILE)).unwrap().contains("started"));
+        assert!(!run_dir.join(crate::vmm::QEMU_CONTROL_SOCKET).exists());
+
+        let emitted: Vec<String> = fs::read_to_string(run_dir.join("fake-vmm.args"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        for pair in [
+            ["--cpus", "4"],
+            ["--memory-mb", "4096"],
+            ["--disk-serial", "win0"],
+            ["--disk-queues", "4"],
+            ["--disk-flush", "barrier"],
+            ["--disk-nocache", "0"],
+            ["--ram-swap-mb", "1024"],
+            ["--tso", "1"],
+            ["--balloon", "1"],
+            ["--pvg-kosm-only", "1"],
+            ["--kosm-bus", "input+stream"],
+        ] {
+            assert!(emitted.windows(2).any(|w| w == pair), "missing {pair:?} in {emitted:?}");
+        }
+
+        // 2. Live APFS snapshot over vmm.sock (`stop` -> clone `disk.img` & `vars.fd` -> `cont`).
+        let snap_reply: serde_json::Value = serde_json::from_str(
+            &agent.handle(r#"{"v":1,"id":2,"op":"snapshot","machine":"fed","name":"Live Native"}"#),
+        )
+        .unwrap();
+        assert_eq!(snap_reply["ok"], true, "{snap_reply}");
+        let snap_id = snap_reply["snapshot"]["id"].as_u64().unwrap();
+        assert!(vm.join("Snapshots").join(snap_id.to_string()).join("disk.img").is_file());
+        assert!(vm.join("Snapshots").join(snap_id.to_string()).join("vars.fd").is_file());
+
+        // 3. Pause and continue over vmm.sock.
+        assert!(agent.handle(r#"{"v":1,"id":3,"op":"pause","machine":"fed"}"#).contains(r#""ok":true"#));
+        wait_for_state(&rx, "fed", "paused");
+        assert!(agent.handle(r#"{"v":1,"id":4,"op":"continue","machine":"fed"}"#).contains(r#""ok":true"#));
+        wait_for_state(&rx, "fed", "running");
+
+        // 4. Graceful shutdown over vmm.sock (`powerdown`) -> clean `off` transition.
+        assert!(agent.handle(r#"{"v":1,"id":5,"op":"shutdown","machine":"fed"}"#).contains(r#""ok":true"#));
+        wait_for_state(&rx, "fed", "off");
+    }
 }

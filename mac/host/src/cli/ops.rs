@@ -209,7 +209,7 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
 
     let run_dir = store::run_folder(machines, id);
     let pid_file = run_dir.join(crate::agent::PID_FILE);
-    let Some(pid) = process::read_file(&pid_file).filter(process::is_running) else {
+    let Some(pid) = vmm::live_pid(&run_dir) else {
         return Err(fail(format!("{} is not running.", machine.name)));
     };
     let ctrl = vmm::control_for_run_dir(&run_dir);
@@ -477,8 +477,7 @@ fn print_usb(devs: &[usb::UsbDevice], out: &mut dyn Write) -> Result<(), Problem
 
 pub(crate) fn status_state_label(machines: &Path, machine: &Machine) -> MachineState {
     let run_dir = store::run_folder(machines, &machine.id);
-    let pid_file = run_dir.join(crate::agent::PID_FILE);
-    let running = process::read_file(&pid_file).is_some_and(|p| process::is_running(&p));
+    let running = vmm::live_pid(&run_dir).is_some();
     let state = if running {
         match vmm::control_for_run_dir(&run_dir).is_running().ok().flatten() {
             Some(true) => "running",

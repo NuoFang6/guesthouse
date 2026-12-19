@@ -9,7 +9,8 @@ use std::path::Path;
 use std::thread;
 
 impl Agent {
-    /// Finds machines whose QEMU outlived the last agent: pid file and start time agree.
+    /// Finds machines whose VMM process (`QEMU` or `guesthouse-vmm`) outlived the last agent:
+    /// `machine.pid` and start time agree, or a standalone `vmm.pid` + responsive `vmm.sock` is live.
     pub(super) fn adopt_running(&self) {
         let Some(run_root) = self.shared.config.machines.parent().map(|dir| dir.join("Run")) else {
             return;
@@ -18,25 +19,38 @@ impl Agent {
             return;
         };
         for entry in entries.flatten() {
-            let file = entry.path().join(PID_FILE);
-            let Some(pid) = process::read_file(&file) else {
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    webdav::stop_leftover(&entry.path());
-                }
-                continue;
-            };
-            let id = entry.file_name().to_string_lossy().into_owned();
-            if !process::is_running(&pid) {
-                let _ = fs::remove_file(&file);
-                // A graphics process left without its QEMU is of no use to anyone.
-                self.end_leftover_host(&id_of(&entry.path()), &entry.path());
-                self.end_leftover_vdec(&id_of(&entry.path()), &entry.path());
-                webdav::stop_leftover(&entry.path());
+            let run_dir = entry.path();
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
+            let file = run_dir.join(PID_FILE);
+            let pid = match process::read_file(&file) {
+                Some(pid) if process::is_running(&pid) => pid,
+                Some(_) => {
+                    let _ = fs::remove_file(&file);
+                    match crate::vmm::live_native_pid(&run_dir) {
+                        Some(native_pid) => native_pid,
+                        None => {
+                            // A graphics process left without its VMM is of no use to anyone.
+                            self.end_leftover_host(&id_of(&run_dir), &run_dir);
+                            self.end_leftover_vdec(&id_of(&run_dir), &run_dir);
+                            webdav::stop_leftover(&run_dir);
+                            continue;
+                        }
+                    }
+                }
+                None => match crate::vmm::live_native_pid(&run_dir) {
+                    Some(native_pid) => native_pid,
+                    None => {
+                        webdav::stop_leftover(&run_dir);
+                        continue;
+                    }
+                },
+            };
+            let id = entry.file_name().to_string_lossy().into_owned();
             eprintln!("guesthouse-agent: {id}: found running again, pid {}", pid.pid);
-            let found = ending::Found::now(&entry.path());
-            let status = pause::found(&id, &crate::vmm::control_socket_for_run_dir(&entry.path()));
+            let found = ending::Found::now(&run_dir);
+            let status = pause::found(&id, &crate::vmm::control_socket_for_run_dir(&run_dir));
             let (run, ticket) = {
                 let mut slots = lock(&self.shared.slots);
                 let slot = slots.entry(id.clone()).or_default();
@@ -48,9 +62,9 @@ impl Agent {
             if status.is_none() {
                 self.recheck_adopted(&id, run, ticket);
             }
-            self.adopt_host(&id, run, &entry.path());
-            self.adopt_vdec(&id, &entry.path());
-            self.adopt_share(&id, &entry.path());
+            self.adopt_host(&id, run, &run_dir);
+            self.adopt_vdec(&id, &run_dir);
+            self.adopt_share(&id, &run_dir);
             // A machine found running with sharing allowed and no rmhost is shared now.
             if self.share_state(&id).is_none() && self.shared.config.rmhost.is_some() {
                 let agent = self.clone();

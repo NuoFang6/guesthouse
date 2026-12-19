@@ -130,21 +130,23 @@ impl Hold for AgentHold<'_> {
 
     fn stop(&mut self) -> Result<bool, String> {
         let turn = lock(self.run_state);
-        let ctrl = vmm::control_for_socket(&self.agent.control_socket(self.id));
+        let socket = self.agent.control_socket(self.id);
+        let vmm_name = vmm::kind_for_socket(&socket).display_name();
+        let ctrl = vmm::control_for_socket(&socket);
         let runs = ctrl
             .is_running()
             .map_err(|error| {
-                format!("QEMU did not answer, so the machine was not held for a snapshot: {error}")
+                format!("{vmm_name} did not answer, so the machine was not held for a snapshot: {error}")
             })?
-            .ok_or("QEMU did not report whether the machine runs")?;
+            .ok_or_else(|| format!("{vmm_name} did not report whether the machine runs"))?;
         if runs {
             match self.agent.stop_guest(self.id) {
                 Ok(control::Stop::Held) => {}
                 Ok(control::Stop::Unconfirmed(error)) => {
-                    // Nothing may be cloned until QEMU confirms that disk I/O has drained.
+                    // Nothing may be cloned until the VMM confirms that disk I/O has drained.
                     // Undo the temporary hold even if its reply was lost.
                     self.cont();
-                    return Err(format!("QEMU did not confirm the snapshot hold: {error}"));
+                    return Err(format!("{vmm_name} did not confirm the snapshot hold: {error}"));
                 }
                 Err(error) => return Err(format!("The machine could not be held for a snapshot: {error}")),
             }

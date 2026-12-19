@@ -11,7 +11,7 @@ pub mod native;
 pub mod qemu;
 
 pub use control::VmmControl;
-pub use native::{NativeBackend, NativeControl};
+pub use native::{NativeBackend, NativeControl, NativeLaunch};
 pub use qemu::{QemuBackend, QemuControl};
 
 use crate::state::Ending;
@@ -19,12 +19,21 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
 /// Environment variable overriding the per-machine `vmm` preference (`qemu`, `native`,
 /// `guesthouse-vmm`, or `auto`).
 pub const VMM_ENV: &str = "GUESTHOUSE_VMM";
+/// Environment variable specifying an explicit `guesthouse-vmm` binary path.
+pub const VMM_BIN_ENV: &str = "GUESTHOUSE_VMM_BIN";
+/// Executable filename of the native Apple Silicon VMM.
+pub const NATIVE_VMM_BINARY: &str = "guesthouse-vmm";
+/// Standard macOS app-bundle helper path for `guesthouse-vmm`.
+const BUNDLED_NATIVE_VMM: &str = "/Applications/Guesthouse.app/Contents/Helpers/guesthouse-vmm";
+/// Companion VirtIO-FS / Kosm-FS helper executable name.
+const FSD_BINARY: &str = "guesthouse-fsd";
 /// QEMU's QMP control socket inside a machine's run folder.
 pub const QEMU_CONTROL_SOCKET: &str = "qmp.sock";
 /// Native `guesthouse-vmm` JSON RPC control socket inside a machine's run folder.
@@ -132,27 +141,185 @@ pub struct VmmRoutingContext {
     pub native_available: bool,
     /// True for Linux guests (`kind == "linux"`).
     pub is_linux: bool,
-    /// True when host USB passthrough (`usb-host`) is required.
+    /// True when host USB passthrough (`usb-host`), USB audio mic, or USB camera is required.
     pub has_usb_host: bool,
     /// True when vmnet bridged networking is configured.
     pub is_bridged_net: bool,
-    /// True when an installer ISO, answer disc, or direct installer kernel is attached.
+    /// True when networking is disabled (`NetworkMode::None`) rather than NAT.
+    pub is_offline_net: bool,
+    /// True when an installer ISO, answer disc, manual serial installer, or direct `-kernel` boot is attached.
     pub is_installer: bool,
+    /// True when a removable CD-ROM ISO (`disc`) or USB stick (`stick`) is attached.
+    pub has_cdrom_disc: bool,
+    /// True when a legacy 9p shared folder (`ShareWay::Virtio9p`) is configured.
+    pub has_legacy_9p_share: bool,
+    /// True when legacy PVG graphics (non-Kosmodrom) is required.
+    pub has_legacy_pvg: bool,
+    /// True when vTPM 2.0 (`swtpm`) is enabled (QEMU-only).
+    pub has_tpm: bool,
 }
 
+/// Alias describing native `guesthouse-vmm` auto-routing eligibility inputs.
+pub type VmmEligibility = VmmRoutingContext;
+
 impl VmmRoutingContext {
+    /// Returns true when `"vmm": "auto"` may route this launch to native `guesthouse-vmm`.
+    pub fn is_auto_eligible(&self) -> bool {
+        self.native_available
+            && self.is_linux
+            && !self.has_usb_host
+            && !self.is_bridged_net
+            && !self.is_offline_net
+            && !self.is_installer
+            && !self.has_cdrom_disc
+            && !self.has_legacy_9p_share
+            && !self.has_legacy_pvg
+            && !self.has_tpm
+    }
+
     /// Constructs a routing context from a `Launch` configuration and runtime capability flags.
     pub fn from_launch(launch: &crate::launch::Launch, native_available: bool, has_usb_host: bool) -> Self {
+        let has_legacy_9p_share = matches!(
+            &launch.shared_folder,
+            Some(crate::launch::SharedFolder { way: crate::launch::ShareWay::Virtio9p { .. }, .. })
+        );
         Self {
             native_available,
             is_linux: launch.kind == crate::launch::LINUX,
             has_usb_host,
             is_bridged_net: launch.network.mode == crate::network::NetworkMode::Bridged,
+            is_offline_net: launch.network.mode == crate::network::NetworkMode::None,
             is_installer: launch.installer.is_some()
                 || launch.installer_boot.is_some()
-                || launch.answer_disc.is_some(),
+                || launch.answer_disc.is_some()
+                || launch.manual_linux,
+            has_cdrom_disc: launch.disc.is_some() || launch.stick.is_some(),
+            has_legacy_9p_share,
+            has_legacy_pvg: false,
+            has_tpm: launch.tpm_socket.is_some() || launch.tpm_state.is_some(),
         }
     }
+
+    /// Constructs a routing context from both `Machine` settings (before shared-folder resolution)
+    /// and `Launch` configuration.
+    pub fn from_machine_launch(
+        machine: &crate::store::Machine,
+        launch: &crate::launch::Launch,
+        native_available: bool,
+        has_usb_host: bool,
+    ) -> Self {
+        let mut ctx = Self::from_launch(launch, native_available, has_usb_host);
+        if launch.kind == crate::launch::LINUX
+            && machine.shared_folder.as_deref().is_some_and(|p| !p.is_empty())
+            && !machine.shared_folder_virtiofs
+        {
+            ctx.has_legacy_9p_share = true;
+        }
+        ctx
+    }
+}
+
+/// Pure testable native `guesthouse-vmm` binary lookup.
+///
+/// Search order:
+/// 1. Explicit `env_bin` (`GUESTHOUSE_VMM_BIN`).
+/// 2. Sibling `guesthouse-vmm` next to `qemu` (and its canonical path).
+/// 3. App-bundle `Contents/Helpers/guesthouse-vmm` relative to `current_exe` (or sibling inside
+///    `Helpers/`).
+/// 4. `/Applications/Guesthouse.app/Contents/Helpers/guesthouse-vmm` when `allow_app_bundle` is set.
+pub fn find_native_vmm_binary_in(
+    env_bin: Option<&Path>,
+    qemu: Option<&Path>,
+    current_exe: Option<&Path>,
+    allow_app_bundle: bool,
+) -> Option<PathBuf> {
+    if let Some(path) = env_bin.filter(|p| !p.as_os_str().is_empty() && p.is_file()) {
+        return Some(path.to_path_buf());
+    }
+    if let Some(q) = qemu {
+        let direct = q.with_file_name(NATIVE_VMM_BINARY);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if let Ok(canon) = q.canonicalize() {
+            let sibling = canon.with_file_name(NATIVE_VMM_BINARY);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(exe) = current_exe {
+        if let Some(helpers) = crate::tools::helpers_beside(exe) {
+            let candidate = helpers.join(NATIVE_VMM_BINARY);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if exe.parent().and_then(Path::file_name) == Some(OsStr::new("Helpers")) {
+            let candidate = exe.with_file_name(NATIVE_VMM_BINARY);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if allow_app_bundle {
+        let bundled = PathBuf::from(BUNDLED_NATIVE_VMM);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+    None
+}
+
+/// Locates the native `guesthouse-vmm` binary on this Mac:
+/// checks `GUESTHOUSE_VMM_BIN` first, then sibling `guesthouse-vmm` next to `GUESTHOUSE_QEMU`
+/// (`qemu-system-aarch64`), then the app bundle's `Contents/Helpers/guesthouse-vmm`.
+pub fn find_native_vmm_binary() -> Option<PathBuf> {
+    let qemu = crate::environment::development("GUESTHOUSE_QEMU")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    find_native_vmm_binary_for(qemu.as_deref(), false)
+}
+
+/// Locates `guesthouse-vmm` for a launch given an optional `qemu` path and code-signing status.
+///
+/// Signed builds ignore `GUESTHOUSE_VMM_BIN` and only accept a sibling inside their own bundle.
+/// When a non-standard QEMU stand-in (such as test `fake_qemu`) is passed without an explicit
+/// `GUESTHOUSE_VMM_BIN`, discovery stays scoped to `GUESTHOUSE_VMM_BIN` so stand-in tests are not
+/// hijacked by a host-installed `guesthouse-vmm`.
+pub fn find_native_vmm_binary_for(qemu: Option<&Path>, signed: bool) -> Option<PathBuf> {
+    let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
+    if signed {
+        return find_native_vmm_binary_in(None, qemu, exe.as_deref(), false);
+    }
+    let env_bin = std::env::var_os(VMM_BIN_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let is_custom_qemu_standin =
+        qemu.is_some_and(|q| q.file_name() != Some(OsStr::new(crate::tools::Tool::Qemu.file_name())));
+    if is_custom_qemu_standin {
+        return env_bin.filter(|p| p.is_file());
+    }
+    find_native_vmm_binary_in(env_bin.as_deref(), qemu, exe.as_deref(), !crate::environment::isolated())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    path.metadata().is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+}
+
+/// Finds a sibling executable `guesthouse-fsd` beside `vmm_bin` (or fallback `qemu`).
+pub fn find_fsd_binary(vmm_bin: &Path, qemu: Option<&Path>) -> Option<PathBuf> {
+    for base in std::iter::once(vmm_bin).chain(qemu) {
+        let direct = base.with_file_name(FSD_BINARY);
+        if is_executable_file(&direct) {
+            return Some(direct);
+        }
+        if let Ok(canon) = base.canonicalize() {
+            let sibling = canon.with_file_name(FSD_BINARY);
+            if is_executable_file(&sibling) {
+                return Some(sibling);
+            }
+        }
+    }
+    None
 }
 
 /// Pure VMM routing decision using an explicit `env_override` without reading process env vars.
@@ -172,12 +339,7 @@ pub fn resolve_vmm_decision_with_env(
             }
         }
         VmmPreference::Auto => {
-            if ctx.native_available
-                && ctx.is_linux
-                && !ctx.has_usb_host
-                && !ctx.is_bridged_net
-                && !ctx.is_installer
-            {
+            if ctx.is_auto_eligible() {
                 Ok(VmmKind::GuesthouseVmm)
             } else {
                 Ok(VmmKind::Qemu)
@@ -359,6 +521,36 @@ pub fn control_for_socket(socket: &Path) -> Box<dyn VmmControl> {
     backend_for_kind(kind_for_socket(socket)).control_for_socket(socket.to_path_buf())
 }
 
+/// Checks whether a standalone `guesthouse-vmm` instance is alive in `run_dir` via `vmm.pid` + a
+/// responsive `vmm.sock` control server. Requiring `vmm.sock` to answer avoids recycled-PID false
+/// positives on crashed runs that left `vmm.pid` behind.
+pub fn live_native_pid(run_dir: &Path) -> Option<crate::process::Pid> {
+    let pid_text = fs::read_to_string(run_dir.join(NATIVE_PID_FILE)).ok()?;
+    let raw_pid: i32 = pid_text.trim().parse().ok()?;
+    if raw_pid <= 0 {
+        return None;
+    }
+    let pid = crate::process::identify(raw_pid)?;
+    let sock = run_dir.join(NATIVE_CONTROL_SOCKET);
+    if !sock.exists() {
+        return None;
+    }
+    NativeControl::new(sock).ping().ok()?;
+    Some(pid)
+}
+
+/// Returns the live VMM process [`Pid`](crate::process::Pid) for `run_dir`, checking the agent's
+/// `machine.pid` first (covers both QEMU and `guesthouse-vmm` started by the agent) and falling
+/// back to a live standalone `vmm.pid` + `vmm.sock`.
+pub fn live_pid(run_dir: &Path) -> Option<crate::process::Pid> {
+    if let Some(pid) =
+        crate::process::read_file(&run_dir.join(crate::agent::PID_FILE)).filter(crate::process::is_running)
+    {
+        return Some(pid);
+    }
+    live_native_pid(run_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,15 +595,14 @@ mod tests {
 
     #[test]
     fn routing_policy_enforces_auto_explicit_and_env_override_rules() {
-        let linux_native = VmmRoutingContext {
+        let linux_native = VmmEligibility {
             native_available: true,
             is_linux: true,
-            has_usb_host: false,
-            is_bridged_net: false,
-            is_installer: false,
+            ..Default::default()
         };
 
         // Auto routes eligible Linux VMs to native when available.
+        assert!(linux_native.is_auto_eligible());
         assert_eq!(
             resolve_vmm_decision_with_env(VmmPreference::Auto, None, &linux_native),
             Ok(VmmKind::GuesthouseVmm)
@@ -426,8 +617,14 @@ mod tests {
             VmmRoutingContext { is_linux: false, ..linux_native },
             VmmRoutingContext { has_usb_host: true, ..linux_native },
             VmmRoutingContext { is_bridged_net: true, ..linux_native },
+            VmmRoutingContext { is_offline_net: true, ..linux_native },
             VmmRoutingContext { is_installer: true, ..linux_native },
+            VmmRoutingContext { has_cdrom_disc: true, ..linux_native },
+            VmmRoutingContext { has_legacy_9p_share: true, ..linux_native },
+            VmmRoutingContext { has_legacy_pvg: true, ..linux_native },
+            VmmRoutingContext { has_tpm: true, ..linux_native },
         ] {
+            assert!(!disqualified.is_auto_eligible());
             assert_eq!(
                 resolve_vmm_decision_with_env(VmmPreference::Auto, None, &disqualified),
                 Ok(VmmKind::Qemu)
@@ -476,6 +673,209 @@ mod tests {
             ),
             Ok(VmmKind::Qemu)
         );
+    }
+
+    #[test]
+    fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
+        use crate::launch::{DiskFlush, Launch, ShareWay, SharedFolder};
+        use crate::network::{NetworkMode, NetworkSettings};
+
+        let base_linux = Launch {
+            kind: crate::launch::LINUX.into(),
+            scale: 2,
+            keyboard: None,
+            sound: true,
+            sound_on: true,
+            tso: true,
+            large_mtu: true,
+            memory_give_back: true,
+            host_swap_mb: 2048,
+            kosm_input: false,
+            kosm_bus: true,
+            kosm_bus_services: Default::default(),
+            kosm_fs_bin: None,
+            kosm_rom: Some("/fw/kosmfb.rom".into()),
+            hostmem_mb: 1024,
+            cores: 4,
+            memory_mb: 4096,
+            disk: "/vm/disk.img".into(),
+            disk_flush: DiskFlush::Fsync,
+            system_disk_virtio: true,
+            firmware_code: "/fw/code.fd".into(),
+            firmware_vars: "/vm/vars.fd".into(),
+            stick: None,
+            manual_linux: false,
+            installer: None,
+            disc: None,
+            answer_disc: None,
+            installer_boot: None,
+            modes: vec!["1920x1080@60".into()],
+            frame_name: "guesthouse.fed".into(),
+            run_dir: "/run/fed".into(),
+            control_socket: "/run/fed/qmp.sock".into(),
+            input_socket: "/run/fed/input.sock".into(),
+            remote_socket: "/run/fed/remote.sock".into(),
+            clipboard_socket: "/run/fed/clip.sock".into(),
+            guest_agent_socket: "/run/fed/agent.sock".into(),
+            app_windows_socket: None,
+            host_socket: "/run/fed/host.sock".into(),
+            host_control: "/run/fed/control.sock".into(),
+            shared_folder: None,
+            extra_disks: vec![],
+            network: NetworkSettings::default(),
+            tpm_state: None,
+            tpm_socket: None,
+            secure_boot: false,
+            vmm: VmmPreference::Auto,
+        };
+
+        // Standard Linux NAT desktop -> eligible for GuesthouseVmm.
+        let ctx = VmmRoutingContext::from_launch(&base_linux, true, false);
+        assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &ctx), Ok(VmmKind::GuesthouseVmm));
+
+        // VirtIO-FS / Kosm-FS shared folder -> still eligible for GuesthouseVmm.
+        let with_virtiofs = Launch {
+            shared_folder: Some(SharedFolder {
+                path: "/Users/me/Work".into(),
+                read_only: false,
+                quarantine: true,
+                way: ShareWay::VirtioFs { project_files: true, cache_ms: 1000, iothread: true },
+            }),
+            ..base_linux.clone()
+        };
+        assert_eq!(
+            resolve_vmm_decision_with_env(
+                VmmPreference::Auto,
+                None,
+                &VmmRoutingContext::from_launch(&with_virtiofs, true, false)
+            ),
+            Ok(VmmKind::GuesthouseVmm)
+        );
+
+        // Windows -> QEMU.
+        let win = Launch { kind: crate::launch::WINDOWS.into(), ..base_linux.clone() };
+        assert_eq!(
+            resolve_vmm_decision_with_env(
+                VmmPreference::Auto,
+                None,
+                &VmmRoutingContext::from_launch(&win, true, false)
+            ),
+            Ok(VmmKind::Qemu)
+        );
+
+        // Bridged networking -> QEMU.
+        let bridged = Launch {
+            network: NetworkSettings { mode: NetworkMode::Bridged, ..Default::default() },
+            ..base_linux.clone()
+        };
+        assert_eq!(
+            resolve_vmm_decision_with_env(
+                VmmPreference::Auto,
+                None,
+                &VmmRoutingContext::from_launch(&bridged, true, false)
+            ),
+            Ok(VmmKind::Qemu)
+        );
+
+        // Legacy 9p share -> QEMU.
+        let nine_p = Launch {
+            shared_folder: Some(SharedFolder {
+                path: "/Users/me/Work".into(),
+                read_only: true,
+                quarantine: false,
+                way: ShareWay::Virtio9p { mount_tag: "guesthouse-share".into() },
+            }),
+            ..base_linux.clone()
+        };
+        assert_eq!(
+            resolve_vmm_decision_with_env(
+                VmmPreference::Auto,
+                None,
+                &VmmRoutingContext::from_launch(&nine_p, true, false)
+            ),
+            Ok(VmmKind::Qemu)
+        );
+
+        // Installer ISO, CD-ROM disc, USB host, manual Linux, TPM, binary missing -> QEMU.
+        for (launch_case, has_usb, native_avail) in [
+            (Launch { installer: Some("/iso/fed.iso".into()), ..base_linux.clone() }, false, true),
+            (Launch { disc: Some("/iso/data.iso".into()), ..base_linux.clone() }, false, true),
+            (Launch { manual_linux: true, ..base_linux.clone() }, false, true),
+            (Launch { tpm_socket: Some("/run/fed/swtpm.sock".into()), ..base_linux.clone() }, false, true),
+            (base_linux.clone(), true, true),
+            (base_linux, false, false),
+        ] {
+            let ctx = VmmRoutingContext::from_launch(&launch_case, native_avail, has_usb);
+            assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &ctx), Ok(VmmKind::Qemu));
+        }
+    }
+
+    #[test]
+    fn find_native_vmm_binary_prefers_env_then_qemu_sibling_then_bundle() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let env_dir = dir.path().join("env");
+        let qemu_dir = dir.path().join("qemu");
+        let bundle_macos = dir.path().join("Guesthouse.app/Contents/MacOS");
+        let bundle_helpers = dir.path().join("Guesthouse.app/Contents/Helpers");
+        for d in [&env_dir, &qemu_dir, &bundle_macos, &bundle_helpers] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let env_bin = env_dir.join("custom-vmm");
+        let qemu_bin = qemu_dir.join("qemu-system-aarch64");
+        let sibling_vmm = qemu_dir.join("guesthouse-vmm");
+        let agent_exe = bundle_macos.join("guesthouse-agent");
+        let bundled_vmm = bundle_helpers.join("guesthouse-vmm");
+        fs::write(&qemu_bin, b"").unwrap();
+        fs::write(&agent_exe, b"").unwrap();
+
+        // Missing everywhere -> None (Auto cleanly falls back to QEMU).
+        assert_eq!(find_native_vmm_binary_in(None, Some(&qemu_bin), Some(&agent_exe), false), None);
+
+        // App bundle helper discovered via Contents/MacOS/guesthouse-agent.
+        fs::write(&bundled_vmm, b"").unwrap();
+        assert_eq!(
+            find_native_vmm_binary_in(None, Some(&qemu_bin), Some(&agent_exe), false),
+            Some(bundled_vmm.clone())
+        );
+
+        // Sibling next to qemu-system-aarch64 takes precedence over bundle.
+        fs::write(&sibling_vmm, b"").unwrap();
+        assert_eq!(
+            find_native_vmm_binary_in(None, Some(&qemu_bin), Some(&agent_exe), false),
+            Some(sibling_vmm.clone())
+        );
+
+        // Explicit GUESTHOUSE_VMM_BIN overrides everything.
+        fs::write(&env_bin, b"").unwrap();
+        assert_eq!(
+            find_native_vmm_binary_in(Some(&env_bin), Some(&qemu_bin), Some(&agent_exe), false),
+            Some(env_bin)
+        );
+    }
+
+    #[test]
+    fn live_pid_recognizes_vmm_pid_with_responsive_vmm_sock_and_rejects_stale_vmm_pid() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::thread;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let run = dir.path();
+
+        // Stale vmm.pid without a live vmm.sock is NOT treated as running.
+        fs::write(run.join(NATIVE_PID_FILE), format!("{}\n", std::process::id())).unwrap();
+        assert_eq!(live_pid(run), None);
+
+        // Bind a responsive vmm.sock alongside vmm.pid -> detected as alive.
+        let listener = UnixListener::bind(run.join(NATIVE_CONTROL_SOCKET)).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+            writeln!(stream, r#"{{"ok":true,"running":true}}"#).unwrap();
+        });
+        let found = live_pid(run).expect("live native VM should be detected");
+        assert_eq!(found.pid, std::process::id() as i32);
+        server.join().unwrap();
     }
 
     #[test]

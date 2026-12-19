@@ -3,10 +3,9 @@
 //! Windows user/session/power signals over the virtio-serial guest channel, judged by
 //! `guesthouse-idle-core`.
 
-use crate::agent::PID_FILE;
 use crate::guest_channel::{self, RPC_TIMEOUT};
 use crate::launch::WINDOWS;
-use crate::{process, store};
+use crate::store;
 use guesthouse_idle_core::{
     GuestKind, IdleReading, Input, Limits, PowerRequest, Signal, Unread, Verdict, describe, judge,
     limits_text, parse_power, parse_sessions,
@@ -57,15 +56,12 @@ fn read_pid_cpu_ns(pid: i32) -> Result<u64, String> {
     Ok(ns.min(u64::MAX as u128) as u64)
 }
 
-/// Samples QEMU's CPU usage in units of one core over `window`.
+/// Samples the VM's CPU usage in units of one core over `window`.
 pub fn sample_qemu_cpu_cores(machines: &Path, id: &str, window: Duration) -> Signal<f64> {
-    let pid_file = store::run_folder(machines, id).join(PID_FILE);
-    let Some(pid) = process::read_file(&pid_file) else {
-        return Err(Unread::new("the machine's process id was not found"));
-    };
-    if !process::is_running(&pid) {
+    let run_dir = store::run_folder(machines, id);
+    let Some(pid) = crate::vmm::live_pid(&run_dir) else {
         return Err(Unread::new("the machine is not running"));
-    }
+    };
     let start_cpu = read_pid_cpu_ns(pid.pid).map_err(|why| Unread::new(&why))?;
     let start_wall = Instant::now();
     if !window.is_zero() {
@@ -156,6 +152,8 @@ pub fn check_idle(machines: &Path, id: &str, sample_window: Duration) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::PID_FILE;
+    use crate::process;
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;

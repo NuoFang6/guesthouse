@@ -10,11 +10,13 @@
 
 use super::{FoundProcess, VmmBackend, VmmControl, VmmKind};
 use crate::control::{DISC_LOCKED, Stop};
+use crate::launch::{self, DiskFlush, KosmBusServices, Launch, ShareWay, SharedFolder};
 use crate::link::{HANDSHAKE_TIMEOUT, WRITE_TIMEOUT, connect_long};
 use crate::playback::Output;
 use crate::state::Ending;
 use guesthouse_basics::capped_line::read_capped_line;
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::io::{self, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -212,7 +214,222 @@ impl VmmControl for NativeControl {
     }
 }
 
-/// Native `guesthouse-vmm` hypervisor backend (control and diagnostics ready for Wave 3).
+/// Native `guesthouse-vmm` CLI launch builder.
+#[derive(Debug, Clone)]
+pub struct NativeLaunch<'a> {
+    pub launch: &'a Launch,
+    pub run_dir: &'a Path,
+    pub fsd_bin: Option<&'a Path>,
+    pub kosm_services: KosmBusServices,
+}
+
+impl<'a> NativeLaunch<'a> {
+    pub fn new(
+        launch: &'a Launch,
+        run_dir: &'a Path,
+        fsd_bin: Option<&'a Path>,
+        kosm_services: KosmBusServices,
+    ) -> Self {
+        Self { launch, run_dir, fsd_bin, kosm_services }
+    }
+
+    /// Produces the CLI arguments for `guesthouse-vmm`.
+    pub fn build_args(&self) -> Vec<String> {
+        command_args(self.launch, self.run_dir, self.fsd_bin, self.kosm_services)
+    }
+}
+
+/// Builds the frozen CLI arguments for launching native `guesthouse-vmm` for `launch` in `run_dir`.
+pub fn command_args(
+    launch: &Launch,
+    run_dir: &Path,
+    fsd_bin: Option<&Path>,
+    kosm_services: KosmBusServices,
+) -> Vec<String> {
+    let host_ram_mb = crate::telemetry::host_total_memory_bytes() / (1024 * 1024);
+    let hostmem_env = std::env::var(launch::HOSTMEM_ENV).ok();
+    command_args_with_host_ram(launch, run_dir, fsd_bin, kosm_services, host_ram_mb, hostmem_env.as_deref())
+}
+
+pub(crate) fn command_args_with_host_ram(
+    launch: &Launch,
+    run_dir: &Path,
+    fsd_bin: Option<&Path>,
+    kosm_services: KosmBusServices,
+    host_ram_mb: u64,
+    hostmem_env: Option<&str>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut push = |flag: &str, value: String| {
+        args.push(flag.to_owned());
+        args.push(value);
+    };
+    let bool01 = |v: bool| if v { "1".to_owned() } else { "0".to_owned() };
+
+    let linux = launch.kind == launch::LINUX;
+    let graphics_enabled = !launch.host_socket.as_os_str().is_empty();
+
+    let fs_share = if kosm_services.fs {
+        match &launch.shared_folder {
+            Some(share @ SharedFolder { way: ShareWay::VirtioFs { .. }, .. }) => Some(share),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let kosm_fs_active = fs_share.is_some();
+    let kosm_net_active =
+        kosm_services.net && launch.network.mode == crate::network::NetworkMode::Nat;
+    let kosm_audio_active = kosm_services.audio && launch.sound;
+
+    push("--run-dir", run_dir.display().to_string());
+    push("--cpus", launch.cores.to_string());
+    push("--memory-mb", launch.memory_mb.to_string());
+    push("--code", launch.firmware_code.display().to_string());
+    push("--vars", launch.firmware_vars.display().to_string());
+
+    push("--disk", launch.disk.display().to_string());
+    for extra in &launch.extra_disks {
+        push("--disk", extra.path.display().to_string());
+    }
+    push("--disk-serial", "win0".to_owned());
+    push("--disk-queues", launch.cores.clamp(1, 4).to_string());
+    let flush = match launch.disk_flush {
+        DiskFlush::Fsync => "barrier",
+        DiskFlush::Full => "full",
+        DiskFlush::None => "none",
+    };
+    push("--disk-flush", flush.to_owned());
+    push("--disk-nocache", "0".to_owned());
+
+    if launch.host_swap_mb > 0 {
+        push("--ram-swap-mb", launch.host_swap_mb.to_string());
+    }
+
+    let mac = launch
+        .network
+        .mac
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::network::DEFAULT_MAC);
+    push("--mac", mac.to_owned());
+    for fwd in &launch.network.forwards {
+        push("--hostfwd", format!("{}:{}:{}", fwd.protocol.name(), fwd.host, fwd.guest));
+    }
+    let mtu = if kosm_net_active { launch::KOSM_BUS_DEFAULT_NET_MTU } else { 1500 };
+    push("--mtu", mtu.to_string());
+
+    if linux {
+        push("--fw-cfg", format!("{}={}", launch::SCALE_FILE, launch.scale));
+        if let Some(keyboard) = launch.keyboard.as_deref().filter(|k| !k.is_empty()) {
+            push("--fw-cfg", format!("{}={keyboard}", launch::KEYBOARD_FILE));
+        }
+        if launch.tso {
+            push("--fw-cfg", format!("{}=1", launch::TSO_FILE));
+        }
+        if graphics_enabled {
+            push("--fw-cfg", format!("{}={}", launch::GRAPHICS_FILE, launch::GRAPHICS_KOSM));
+        }
+        if let Some(SharedFolder { read_only, .. }) = fs_share {
+            let mode = if *read_only { "" } else { "-rw" };
+            push("--fw-cfg", format!("{}={}{mode}", launch::SHARE_FILE, launch::VIRTIOFS_TAG));
+        }
+    }
+
+    push("--tso", bool01(launch.tso));
+    push("--balloon", bool01(launch.memory_give_back));
+    push("--console-log", run_dir.join("serial.log").display().to_string());
+    push("--vmm-sock", run_dir.join(super::NATIVE_CONTROL_SOCKET).display().to_string());
+    push("--pid-file", run_dir.join(super::NATIVE_PID_FILE).display().to_string());
+
+    if graphics_enabled {
+        let pvg_socket = if launch.host_socket.parent() == Some(launch.run_dir.as_path()) {
+            run_dir.join(launch.host_socket.file_name().unwrap_or_else(|| OsStr::new("host.sock")))
+        } else {
+            launch.host_socket.clone()
+        };
+        push("--pvg-socket", pvg_socket.display().to_string());
+        if let Some(rom) = &launch.kosm_rom {
+            push("--pvg-rom", rom.display().to_string());
+        }
+        let explicit = (launch.hostmem_mb > 0).then_some(launch.hostmem_mb);
+        let budget = launch::budget_for_launch_with_override(
+            &launch.kind,
+            true,
+            launch.memory_mb,
+            launch.host_swap_mb,
+            explicit,
+            host_ram_mb,
+            hostmem_env,
+        );
+        push("--pvg-hostmem-mb", budget.hostmem_bar2_mb.to_string());
+        push("--pvg-kosm-only", "1".to_owned());
+    }
+
+    let mut active_services: Vec<&'static str> = Vec::with_capacity(5);
+    if kosm_services.input {
+        active_services.push("input");
+    }
+    if kosm_services.stream {
+        active_services.push("stream");
+    }
+    if kosm_fs_active {
+        active_services.push("fs");
+    }
+    if kosm_net_active {
+        active_services.push("net");
+    }
+    if kosm_audio_active {
+        active_services.push("audio");
+    }
+
+    if !active_services.is_empty() {
+        push("--kosm-bus", active_services.join("+"));
+        if let Some(SharedFolder {
+            path,
+            read_only,
+            quarantine,
+            way: ShareWay::VirtioFs { project_files, cache_ms, .. },
+        }) = fs_share
+        {
+            push("--fs-path", path.display().to_string());
+            if let Some(bin) = fsd_bin.or(launch.kosm_fs_bin.as_deref()) {
+                push("--fs-bin", bin.display().to_string());
+            }
+            push("--fs-tag", launch::VIRTIOFS_TAG.to_owned());
+            push("--fs-writable", bool01(!*read_only));
+            push("--fs-project", bool01(*project_files));
+            push("--fs-noflush", "0".to_owned());
+            push("--fs-quarantine", bool01(*quarantine && !*read_only));
+            push("--fs-cache-ms", cache_ms.to_string());
+        }
+        if kosm_net_active {
+            push("--net-queues", launch::KOSM_BUS_DEFAULT_NET_QUEUES.to_string());
+            push("--net-host-loopback", "0".to_owned());
+            if matches!(
+                &launch.shared_folder,
+                Some(SharedFolder { way: ShareWay::WebDav { socket: true, .. }, .. })
+            ) {
+                let sock = run_dir.join(launch::WEBDAV_SOCKET);
+                push(
+                    "--net-guestfwd",
+                    format!("{}:80:{}", guesthouse_share_core::SHARE_ADDRESS, sock.display()),
+                );
+            }
+        }
+        if kosm_audio_active {
+            push("--audio-rate", launch::KOSM_BUS_DEFAULT_AUDIO_RATE.to_string());
+            push("--audio-channels", launch::KOSM_BUS_DEFAULT_AUDIO_CHANNELS.to_string());
+            push("--audio-volume", launch::KOSM_BUS_DEFAULT_AUDIO_VOLUME.to_string());
+            push("--audio-muted", "0".to_owned());
+            push("--audio-capture", "0".to_owned());
+        }
+    }
+
+    args
+}
+
+/// Native `guesthouse-vmm` hypervisor backend.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeBackend;
 
@@ -428,5 +645,256 @@ mod tests {
         let err = ctrl.reset().unwrap_err();
         assert_eq!(err.to_string(), "backend busy");
         server.join().unwrap();
+    }
+
+    fn linux_desktop_launch() -> Launch {
+        use crate::extra_disks::DiskController;
+        use crate::launch::ExtraDiskLaunch;
+        use crate::network::{NetworkMode, NetworkSettings, PortForward, Protocol};
+
+        Launch {
+            kind: launch::LINUX.into(),
+            scale: 2,
+            keyboard: Some("de".into()),
+            sound: true,
+            sound_on: true,
+            tso: true,
+            large_mtu: true,
+            memory_give_back: true,
+            host_swap_mb: 2048,
+            kosm_input: false,
+            kosm_bus: true,
+            kosm_bus_services: KosmBusServices {
+                input: true,
+                stream: true,
+                fs: true,
+                net: true,
+                audio: true,
+            },
+            kosm_fs_bin: Some("/helpers/guesthouse-fsd".into()),
+            kosm_rom: Some("/fw/kosmfb.rom".into()),
+            hostmem_mb: 0,
+            cores: 6,
+            memory_mb: 8192,
+            disk: "/vm/disk.img".into(),
+            disk_flush: DiskFlush::Full,
+            system_disk_virtio: true,
+            firmware_code: "/fw/edk2-aarch64-code.fd".into(),
+            firmware_vars: "/vm/vars.fd".into(),
+            stick: None,
+            manual_linux: false,
+            installer: None,
+            disc: None,
+            answer_disc: None,
+            installer_boot: None,
+            modes: vec!["1920x1080@60".into()],
+            frame_name: "guesthouse.fed".into(),
+            run_dir: "/s/Run/fed".into(),
+            control_socket: "/s/Run/fed/vmm.sock".into(),
+            input_socket: "/s/Run/fed/input.sock".into(),
+            remote_socket: "/s/Run/fed/remote.sock".into(),
+            clipboard_socket: "/s/Run/fed/clip.sock".into(),
+            guest_agent_socket: "/s/Run/fed/agent.sock".into(),
+            app_windows_socket: None,
+            host_socket: "/s/Run/fed/host.sock".into(),
+            host_control: "/s/Run/fed/control.sock".into(),
+            shared_folder: Some(SharedFolder {
+                path: PathBuf::from("/Users/alex/Work"),
+                read_only: false,
+                quarantine: true,
+                way: ShareWay::VirtioFs { project_files: true, cache_ms: 1000, iothread: true },
+            }),
+            extra_disks: vec![
+                ExtraDiskLaunch {
+                    path: "/vm/data1.img".into(),
+                    read_only: false,
+                    controller: DiskController::VirtioBlk,
+                },
+                ExtraDiskLaunch {
+                    path: "/vm/data2.img".into(),
+                    read_only: true,
+                    controller: DiskController::Nvme,
+                },
+            ],
+            network: NetworkSettings {
+                mode: NetworkMode::Nat,
+                mac: Some("52:54:00:ab:cd:ef".into()),
+                forwards: vec![
+                    PortForward { protocol: Protocol::Tcp, host: 2222, guest: 22 },
+                    PortForward { protocol: Protocol::Udp, host: 5353, guest: 5353 },
+                ],
+                bridge_interface: None,
+            },
+            tpm_state: None,
+            tpm_socket: None,
+            secure_boot: false,
+            vmm: super::super::VmmPreference::Auto,
+        }
+    }
+
+    fn flag_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if args[i] == flag {
+                out.push(args[i + 1].as_str());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn command_args_emits_full_linux_desktop_kosm_bus_pvg_balloon_and_ram_swap_contract() {
+        let launch = linux_desktop_launch();
+        let run_dir = Path::new("/s/Run/fed");
+        let fsd = Path::new("/helpers/guesthouse-fsd");
+        let all = KosmBusServices { input: true, stream: true, fs: true, net: true, audio: true };
+
+        // 16 GiB Mac guardrail caps auto BAR 2 hostmem to 1024 MiB.
+        let args = command_args_with_host_ram(&launch, run_dir, Some(fsd), all, launch::COMPACT_HOST_RAM_MB, None);
+        assert_eq!(args.len() % 2, 0, "all flags take one value: {args:?}");
+
+        // Verify zero duplicate single-valued flags.
+        let repeatable = ["--disk", "--hostfwd", "--fw-cfg", "--net-guestfwd"];
+        let mut seen = std::collections::HashSet::new();
+        for pair in args.as_chunks::<2>().0 {
+            if !repeatable.contains(&pair[0].as_str()) {
+                assert!(seen.insert(pair[0].as_str()), "duplicate flag {}: {args:?}", pair[0]);
+            }
+        }
+
+        assert_eq!(flag_values(&args, "--run-dir"), ["/s/Run/fed"]);
+        assert_eq!(flag_values(&args, "--cpus"), ["6"]);
+        assert_eq!(flag_values(&args, "--memory-mb"), ["8192"]);
+        assert_eq!(flag_values(&args, "--code"), ["/fw/edk2-aarch64-code.fd"]);
+        assert_eq!(flag_values(&args, "--vars"), ["/vm/vars.fd"]);
+        assert_eq!(flag_values(&args, "--disk"), ["/vm/disk.img", "/vm/data1.img", "/vm/data2.img"]);
+        assert_eq!(flag_values(&args, "--disk-serial"), ["win0"]);
+        assert_eq!(flag_values(&args, "--disk-queues"), ["4"]);
+        assert_eq!(flag_values(&args, "--disk-flush"), ["full"]);
+        assert_eq!(flag_values(&args, "--disk-nocache"), ["0"]);
+        assert_eq!(flag_values(&args, "--ram-swap-mb"), ["2048"]);
+        assert_eq!(flag_values(&args, "--mac"), ["52:54:00:ab:cd:ef"]);
+        assert_eq!(flag_values(&args, "--hostfwd"), ["tcp:2222:22", "udp:5353:5353"]);
+        assert_eq!(flag_values(&args, "--mtu"), ["32768"]);
+        assert_eq!(
+            flag_values(&args, "--fw-cfg"),
+            [
+                "opt/com.ruxn.guesthouse/scale=2",
+                "opt/com.ruxn.guesthouse/keyboard=de",
+                "opt/com.ruxn.guesthouse/tso=1",
+                "opt/com.ruxn.guesthouse/graphics=kosm",
+                "opt/com.ruxn.guesthouse/share=guesthouse-fs-rw",
+            ]
+        );
+        assert_eq!(flag_values(&args, "--tso"), ["1"]);
+        assert_eq!(flag_values(&args, "--balloon"), ["1"]);
+        assert_eq!(flag_values(&args, "--console-log"), ["/s/Run/fed/serial.log"]);
+        assert_eq!(flag_values(&args, "--vmm-sock"), ["/s/Run/fed/vmm.sock"]);
+        assert_eq!(flag_values(&args, "--pid-file"), ["/s/Run/fed/vmm.pid"]);
+
+        // PVG-Fwd / Kosmodrom
+        assert_eq!(flag_values(&args, "--pvg-socket"), ["/s/Run/fed/host.sock"]);
+        assert_eq!(flag_values(&args, "--pvg-rom"), ["/fw/kosmfb.rom"]);
+        assert_eq!(flag_values(&args, "--pvg-hostmem-mb"), ["1024"]);
+        assert_eq!(flag_values(&args, "--pvg-kosm-only"), ["1"]);
+
+        // Kosm-Bus all services
+        assert_eq!(flag_values(&args, "--kosm-bus"), ["input+stream+fs+net+audio"]);
+        assert_eq!(flag_values(&args, "--fs-path"), ["/Users/alex/Work"]);
+        assert_eq!(flag_values(&args, "--fs-bin"), ["/helpers/guesthouse-fsd"]);
+        assert_eq!(flag_values(&args, "--fs-tag"), ["guesthouse-fs"]);
+        assert_eq!(flag_values(&args, "--fs-writable"), ["1"]);
+        assert_eq!(flag_values(&args, "--fs-project"), ["1"]);
+        assert_eq!(flag_values(&args, "--fs-noflush"), ["0"]);
+        assert_eq!(flag_values(&args, "--fs-quarantine"), ["1"]);
+        assert_eq!(flag_values(&args, "--fs-cache-ms"), ["1000"]);
+        assert_eq!(flag_values(&args, "--net-queues"), ["2"]);
+        assert_eq!(flag_values(&args, "--net-host-loopback"), ["0"]);
+        assert!(flag_values(&args, "--net-guestfwd").is_empty());
+        assert_eq!(flag_values(&args, "--audio-rate"), ["48000"]);
+        assert_eq!(flag_values(&args, "--audio-channels"), ["2"]);
+        assert_eq!(flag_values(&args, "--audio-volume"), ["204"]);
+        assert_eq!(flag_values(&args, "--audio-muted"), ["0"]);
+        assert_eq!(flag_values(&args, "--audio-capture"), ["0"]);
+
+        // 32 GiB Mac keeps full 2048 MiB BAR 2 hostmem.
+        let args_32g = command_args_with_host_ram(&launch, run_dir, Some(fsd), all, 32 * 1024, None);
+        assert_eq!(flag_values(&args_32g, "--pvg-hostmem-mb"), ["2048"]);
+    }
+
+    #[test]
+    fn command_args_handles_optional_fields_virtio_net_fallback_and_webdav_guestfwd() {
+        let mut minimal = linux_desktop_launch();
+        minimal.cores = 2;
+        minimal.keyboard = None;
+        minimal.tso = false;
+        minimal.memory_give_back = false;
+        minimal.host_swap_mb = 0;
+        minimal.sound = false;
+        minimal.disk_flush = DiskFlush::Fsync;
+        minimal.extra_disks.clear();
+        minimal.shared_folder = None;
+        minimal.kosm_rom = None;
+        minimal.network.mac = None;
+        minimal.network.forwards.clear();
+        minimal.hostmem_mb = 512;
+
+        let default_svc = KosmBusServices::default(); // input+stream only
+        let args = NativeLaunch::new(&minimal, Path::new("/tmp/run"), None, default_svc).build_args();
+
+        assert_eq!(flag_values(&args, "--disk"), ["/vm/disk.img"]);
+        assert_eq!(flag_values(&args, "--disk-queues"), ["2"]);
+        assert_eq!(flag_values(&args, "--disk-flush"), ["barrier"]);
+        assert!(flag_values(&args, "--ram-swap-mb").is_empty());
+        assert_eq!(flag_values(&args, "--mac"), [crate::network::DEFAULT_MAC]);
+        assert!(flag_values(&args, "--hostfwd").is_empty());
+        assert_eq!(flag_values(&args, "--mtu"), ["1500"]);
+        assert_eq!(flag_values(&args, "--tso"), ["0"]);
+        assert_eq!(flag_values(&args, "--balloon"), ["0"]);
+        assert_eq!(flag_values(&args, "--pvg-socket"), ["/tmp/run/host.sock"]);
+        assert!(flag_values(&args, "--pvg-rom").is_empty());
+        assert_eq!(flag_values(&args, "--pvg-hostmem-mb"), ["512"]);
+        assert_eq!(flag_values(&args, "--kosm-bus"), ["input+stream"]);
+        assert!(flag_values(&args, "--fs-path").is_empty());
+        assert!(flag_values(&args, "--net-queues").is_empty());
+        assert!(flag_values(&args, "--audio-rate").is_empty());
+        assert_eq!(
+            flag_values(&args, "--fw-cfg"),
+            ["opt/com.ruxn.guesthouse/scale=2", "opt/com.ruxn.guesthouse/graphics=kosm"]
+        );
+
+        // Headless launch (empty host_socket) omits all --pvg-* flags and graphics fw_cfg.
+        let headless = Launch { host_socket: PathBuf::new(), disk_flush: DiskFlush::None, ..minimal.clone() };
+        let h_args = command_args(&headless, Path::new("/tmp/run"), None, default_svc);
+        assert_eq!(flag_values(&h_args, "--disk-flush"), ["none"]);
+        assert!(flag_values(&h_args, "--pvg-socket").is_empty());
+        assert!(flag_values(&h_args, "--pvg-hostmem-mb").is_empty());
+        assert!(flag_values(&h_args, "--pvg-kosm-only").is_empty());
+        assert_eq!(flag_values(&h_args, "--fw-cfg"), ["opt/com.ruxn.guesthouse/scale=2"]);
+
+        // WebDAV socket share emits --net-guestfwd when Kosm-Net is active.
+        let with_webdav = Launch {
+            shared_folder: Some(SharedFolder {
+                path: PathBuf::from("/Users/alex/Shared"),
+                read_only: false,
+                quarantine: false,
+                way: ShareWay::WebDav {
+                    program: "/helpers/guesthouse-share".into(),
+                    key: "secretkey123".into(),
+                    socket: true,
+                    folders: vec![],
+                },
+            }),
+            ..minimal
+        };
+        let net_svc = KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false };
+        let w_args = command_args(&with_webdav, Path::new("/tmp/run"), None, net_svc);
+        assert_eq!(flag_values(&w_args, "--kosm-bus"), ["input+stream+net"]);
+        assert_eq!(flag_values(&w_args, "--mtu"), ["32768"]);
+        assert_eq!(flag_values(&w_args, "--net-guestfwd"), ["10.0.2.4:80:/tmp/run/share.sock"]);
     }
 }

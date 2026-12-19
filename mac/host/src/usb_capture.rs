@@ -102,6 +102,12 @@ impl CaptureLink {
         let path = private.path().join("media");
         let listener = UnixListener::bind(&path).map_err(io)?;
         listener.set_nonblocking(true).map_err(io)?;
+        if crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm {
+            return Err(format!(
+                "USB {} passthrough requires QEMU. Set this machine's VMM to qemu to use it.",
+                device.name
+            ));
+        }
         let qmp = run.join("qmp.sock");
         let mut session =
             control::Session::open(&qmp).map_err(|e| format!("Cannot reach the running machine: {e}"))?;

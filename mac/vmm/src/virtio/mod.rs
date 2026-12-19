@@ -2,6 +2,7 @@
 //! Modern VirtIO 1.0 PCI transport and high-performance devices:
 //! multi-queue `virtio-blk`, `ram-swap` (`pv-hswap`), `virtio-rng`, and `smoltcp` `virtio-net`.
 
+pub mod balloon;
 pub mod blk;
 pub mod net;
 pub mod pci;
@@ -9,6 +10,7 @@ pub mod queue;
 pub mod ram_swap;
 pub mod rng;
 
+pub use balloon::VirtioBalloonDevice;
 pub use blk::{BlockBackend, BlockFlushMode, FileBlockBackend, VirtioBlkDevice};
 pub use net::{HostFwd, NetStack, VirtioNetConfig, VirtioNetDevice};
 pub use pci::{VirtioActivateContext, VirtioDevice, VirtioInterrupt, VirtioPciDevice};

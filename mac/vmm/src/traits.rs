@@ -119,7 +119,7 @@ pub trait VmControlTarget: Send + Sync {
     /// Read cumulative block device statistics.
     fn block_stats(&self) -> BlockStats;
 
-    /// Query or update audio playback mixer state `(level_0_100, muted)`.
+    /// Query or update audio playback mixer state `(level_0_255, muted)`.
     fn audio_mixer(&self, desired: Option<(u8, bool)>) -> Result<(u8, bool), String>;
 
     /// Read HVF acceleration statistics (WFI time, PSCI suspend count, TSO, online vCPUs).

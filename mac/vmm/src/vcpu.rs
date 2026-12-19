@@ -626,12 +626,30 @@ impl VcpuManager {
         phys: Arc<GuestPhysMap>,
         mmio: Arc<MmioRouter>,
     ) -> Result<Self, String> {
+        let initial_offset = host_counter_ticks();
+        let sync = Arc::new(VmSyncState::new(cfg.num_vcpus, initial_offset));
+        Self::spawn_with_sync(vm, cfg, phys, mmio, sync)
+    }
+
+    /// Spawn `cfg.num_vcpus` OS threads sharing a pre-constructed [`VmSyncState`] so PCIe
+    /// devices (`PvgFwdPci`, `KosmBusPci`) created beforehand read the live `vtimer_offset`.
+    pub fn spawn_with_sync(
+        vm: Arc<Vm>,
+        cfg: VcpuRunConfig,
+        phys: Arc<GuestPhysMap>,
+        mmio: Arc<MmioRouter>,
+        sync: Arc<VmSyncState>,
+    ) -> Result<Self, String> {
         if cfg.num_vcpus == 0 {
             return Err("cannot spawn 0 vCPUs".to_string());
         }
+        if sync.num_vcpus != cfg.num_vcpus {
+            return Err(format!(
+                "VmSyncState vCPU count ({}) does not match VcpuRunConfig ({})",
+                sync.num_vcpus, cfg.num_vcpus
+            ));
+        }
 
-        let initial_offset = host_counter_ticks();
-        let sync = Arc::new(VmSyncState::new(cfg.num_vcpus, initial_offset));
         let sync_kick = Arc::clone(&sync);
         let psci = Arc::new(PsciCoordinator::new(
             cfg.num_vcpus,

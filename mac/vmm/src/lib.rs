@@ -36,8 +36,9 @@ pub use mem::HvfStage2Mapper;
 pub use mem::{FakeStage2Mapper, GuestMemory, GuestPhysReader};
 pub use mmio::{MmioRegion, MmioRouter, MmioRouterBuilder, MmioRouterError};
 pub use pci::{
-    BarDef, BarKind, KosmBusPci, MsixState, PciBdf, PciBus, PciDevice, PciDummyFunc0,
-    PciHostBridge, parse_kosm_bus_services,
+    BarDef, BarKind, KosmBusPci, KosmBusPciConfig, MsixState, PciBdf, PciBus, PciDevice,
+    PciDummyFunc0, PciHostBridge, PvgFwdConfig, PvgFwdPci, parse_kosm_bus_services,
+    parse_service_mask,
 };
 pub use psci::{ExitReason, PsciAction, PsciCoordinator, VcpuPowerState};
 pub use traits::{
@@ -49,6 +50,6 @@ pub use vcpu::VcpuManager;
 pub use vcpu::{GuestPhysMap, VcpuRunConfig, VcpuTelemetry, VmSyncState};
 pub use virtio::{
     BlockBackend, BlockFlushMode, FileBlockBackend, HostFwd, NetStack, RamSwapBackend,
-    VirtioBlkDevice, VirtioDevice, VirtioNetConfig, VirtioNetDevice, VirtioPciDevice,
-    VirtioRngDevice,
+    VirtioBalloonDevice, VirtioBlkDevice, VirtioDevice, VirtioNetConfig, VirtioNetDevice,
+    VirtioPciDevice, VirtioRngDevice,
 };

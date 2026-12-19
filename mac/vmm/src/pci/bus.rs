@@ -95,15 +95,31 @@ pub trait PciDevice: Send + Sync {
     /// Invoked whenever the PCI Command register (`0x04`) changes.
     fn on_command_changed(&self, _command: u16) {}
 
+    /// Expansion ROM size in bytes (`0` if absent; otherwise a power of 2 >= 4096).
+    fn rom_size(&self) -> u32 {
+        0
+    }
+
+    /// Read `size` (`1`, `2`, `4`, or `8`) bytes from the PCI Expansion ROM at `offset`.
+    fn rom_read(&self, _offset: u64, _size: usize) -> u64 {
+        0
+    }
+
     /// Reset internal device state to power-on defaults.
     fn reset(&self);
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ActiveRegionKind {
+    Bar(u8),
+    Rom,
 }
 
 #[derive(Clone)]
 struct ActiveBarMapping {
     ipa: u64,
     size: u64,
-    bar: u8,
+    kind: ActiveRegionKind,
     dev: Arc<dyn PciDevice>,
 }
 
@@ -121,6 +137,11 @@ struct DeviceSlot {
     bar_regs: [u32; 6],
     /// Indexed BAR definitions & current live mapping state.
     bars: Vec<BarSlotState>,
+    /// Expansion ROM BAR (`0x30..0x34`) state (size `0` when absent).
+    rom_size: u32,
+    rom_mask: u32,
+    rom_bar_reg: u32,
+    rom_mapped_ipa: Option<u64>,
     /// True when `bdf.func == 0` and at least one sibling function `1..7` exists in the same slot.
     is_multifunc_fn0: bool,
 }
@@ -149,6 +170,26 @@ impl DeviceSlot {
         let in_mmio64 = addr >= PCIE_MMIO64_BASE && end <= PCIE_MMIO64_BASE + PCIE_MMIO64_SIZE;
         if in_mmio32 || in_mmio64 { Some(addr) } else { None }
     }
+
+    fn compute_desired_rom_ipa(&self) -> Option<u64> {
+        if self.rom_size == 0
+            || (self.command & PCI_COMMAND_MEMORY) == 0
+            || (self.rom_bar_reg & 1) == 0
+        {
+            return None;
+        }
+        let base = self.rom_bar_reg & self.rom_mask;
+        if base == 0 || base == self.rom_mask {
+            return None;
+        }
+        let addr = u64::from(base);
+        let end = addr.checked_add(u64::from(self.rom_size))?;
+        if addr >= PCIE_MMIO32_BASE && end <= PCIE_MMIO32_BASE + PCIE_MMIO32_SIZE {
+            Some(addr)
+        } else {
+            None
+        }
+    }
 }
 
 struct PciBusInner {
@@ -167,10 +208,18 @@ impl PciBusInner {
                     self.active_bars.push(ActiveBarMapping {
                         ipa,
                         size: bar.def.size,
-                        bar: bar.def.index,
+                        kind: ActiveRegionKind::Bar(bar.def.index),
                         dev: Arc::clone(&slot.dev),
                     });
                 }
+            }
+            if let Some(ipa) = slot.rom_mapped_ipa {
+                self.active_bars.push(ActiveBarMapping {
+                    ipa,
+                    size: u64::from(slot.rom_size),
+                    kind: ActiveRegionKind::Rom,
+                    dev: Arc::clone(&slot.dev),
+                });
             }
         }
         self.active_bars.sort_by_key(|m| m.ipa);
@@ -272,9 +321,43 @@ impl PciBus {
             bars.push(BarSlotState { def, mask_lo, mask_hi, mapped_ipa: None });
         }
 
+        let rom_size = dev.rom_size();
+        let (rom_mask, rom_bar_reg) = if rom_size > 0 {
+            if !rom_size.is_power_of_two() || rom_size < 4096 {
+                return Err(format!(
+                    "PCI Expansion ROM size 0x{rom_size:x} must be a power of 2 >= 4096"
+                ));
+            }
+            let size_u64 = u64::from(rom_size);
+            let align = size_u64.max(HOST_PAGE_SIZE as u64);
+            let addr = align_up(guard.next_mmio32, align);
+            let end = addr
+                .checked_add(size_u64)
+                .ok_or_else(|| "PCIE_MMIO32 overflow for Expansion ROM".to_string())?;
+            if end > PCIE_MMIO32_BASE + PCIE_MMIO32_SIZE {
+                return Err("PCIE_MMIO32 window exhausted for Expansion ROM".to_string());
+            }
+            guard.next_mmio32 = end;
+            let mask = !(rom_size - 1);
+            // Expansion ROM starts disabled (enable bit 0 = 0).
+            (mask, (addr as u32) & mask)
+        } else {
+            (0, 0)
+        };
+
         guard.devices.insert(
             bdf,
-            DeviceSlot { dev, command: 0, bar_regs, bars, is_multifunc_fn0: false },
+            DeviceSlot {
+                dev,
+                command: 0,
+                bar_regs,
+                bars,
+                rom_size,
+                rom_mask,
+                rom_bar_reg,
+                rom_mapped_ipa: None,
+                is_multifunc_fn0: false,
+            },
         );
         guard.update_multifunc_flags();
         Ok(())
@@ -322,6 +405,10 @@ impl PciBus {
                     let lane = usize::from((pos - 0x10) % 4);
                     *byte_slot = slot.bar_regs[bar_idx].to_le_bytes()[lane];
                 }
+                0x30..=0x33 if slot.rom_size > 0 => {
+                    let lane = usize::from(pos - 0x30);
+                    *byte_slot = slot.rom_bar_reg.to_le_bytes()[lane];
+                }
                 _ => {}
             }
         }
@@ -346,6 +433,7 @@ impl PciBus {
             let mut cmd_bytes = slot.command.to_le_bytes();
             let mut cmd_changed = false;
             let mut bars_touched = false;
+            let mut rom_touched = false;
 
             for (i, &b) in val_bytes.iter().take(size).enumerate() {
                 let pos = reg.saturating_add(i as u16);
@@ -366,6 +454,13 @@ impl PciBus {
                         slot.bar_regs[bar_idx] = u32::from_le_bytes(reg_bytes);
                         bars_touched = true;
                     }
+                    0x30..=0x33 if slot.rom_size > 0 => {
+                        let lane = usize::from(pos - 0x30);
+                        let mut reg_bytes = slot.rom_bar_reg.to_le_bytes();
+                        reg_bytes[lane] = b;
+                        slot.rom_bar_reg = u32::from_le_bytes(reg_bytes);
+                        rom_touched = true;
+                    }
                     _ => {}
                 }
             }
@@ -376,68 +471,82 @@ impl PciBus {
                     slot.command = new_cmd;
                     cmd_notify = Some((Arc::clone(&slot.dev), new_cmd));
                     bars_touched = true;
+                    if slot.rom_size > 0 {
+                        rom_touched = true;
+                    }
                 }
             }
 
-            if bars_touched {
-                // Re-apply BAR size masks and immutable type flags to every BAR register.
-                let mut defined_mask = [false; 6];
-                for bar in &slot.bars {
-                    let idx = usize::from(bar.def.index);
-                    defined_mask[idx] = true;
-                    slot.bar_regs[idx] = (slot.bar_regs[idx] & bar.mask_lo) | bar.def.kind.flags_low();
-                    if bar.def.kind.is_64bit() {
-                        defined_mask[idx + 1] = true;
-                        slot.bar_regs[idx + 1] &= bar.mask_hi;
+            if bars_touched || rom_touched {
+                if bars_touched {
+                    // Re-apply BAR size masks and immutable type flags to every BAR register.
+                    let mut defined_mask = [false; 6];
+                    for bar in &slot.bars {
+                        let idx = usize::from(bar.def.index);
+                        defined_mask[idx] = true;
+                        slot.bar_regs[idx] = (slot.bar_regs[idx] & bar.mask_lo) | bar.def.kind.flags_low();
+                        if bar.def.kind.is_64bit() {
+                            defined_mask[idx + 1] = true;
+                            slot.bar_regs[idx + 1] &= bar.mask_hi;
+                        }
+                    }
+                    for (i, &is_def) in defined_mask.iter().enumerate() {
+                        if !is_def {
+                            slot.bar_regs[i] = 0;
+                        }
                     }
                 }
-                for (i, &is_def) in defined_mask.iter().enumerate() {
-                    if !is_def {
-                        slot.bar_regs[i] = 0;
-                    }
+                if rom_touched && slot.rom_size > 0 {
+                    // Bits 31:log2(rom_size) hold base address, bit 0 is enable; bits 10:1 are reserved 0.
+                    slot.rom_bar_reg &= slot.rom_mask | 1;
                 }
 
-                // Reconcile desired vs currently mapped BAR IPAs.
+                // Reconcile desired vs currently mapped BAR & Expansion ROM IPAs.
                 let mut mapping_changed = false;
                 let dev_arc = Arc::clone(&slot.dev);
-                let desired: Vec<Option<u64>> =
-                    slot.bars.iter().map(|b| slot.compute_desired_ipa(b)).collect();
+                if bars_touched {
+                    let desired: Vec<Option<u64>> =
+                        slot.bars.iter().map(|b| slot.compute_desired_ipa(b)).collect();
 
-                for (bar, want_ipa) in slot.bars.iter_mut().zip(desired) {
-                    if bar.mapped_ipa != want_ipa {
-                        if let Some(old) = bar.mapped_ipa.take() {
-                            unmap_ops.push((Arc::clone(&dev_arc), bar.def.index, old));
+                    for (bar, want_ipa) in slot.bars.iter_mut().zip(desired) {
+                        if bar.mapped_ipa != want_ipa {
+                            if let Some(old) = bar.mapped_ipa.take() {
+                                unmap_ops.push((Arc::clone(&dev_arc), bar.def.index, old));
+                            }
+                            if let Some(new_ipa) = want_ipa {
+                                bar.mapped_ipa = Some(new_ipa);
+                                map_ops.push((Arc::clone(&dev_arc), bar.def.index, new_ipa));
+                            }
+                            mapping_changed = true;
                         }
-                        if let Some(new_ipa) = want_ipa {
-                            bar.mapped_ipa = Some(new_ipa);
-                            map_ops.push((Arc::clone(&dev_arc), bar.def.index, new_ipa));
-                        }
+                    }
+                }
+                if rom_touched && slot.rom_size > 0 {
+                    let want_rom_ipa = slot.compute_desired_rom_ipa();
+                    if slot.rom_mapped_ipa != want_rom_ipa {
+                        slot.rom_mapped_ipa = want_rom_ipa;
                         mapping_changed = true;
                     }
                 }
-                if mapping_changed {
-                    let touches_other = (0..size).any(|i| {
-                        let pos = reg.saturating_add(i as u16);
-                        !matches!(pos, 0x04..=0x05 | 0x10..=0x27)
-                    });
-                    if touches_other {
-                        forward_dev = Some(Arc::clone(&slot.dev));
-                    }
-                    guard.rebuild_active_bars();
-                } else {
-                    let touches_other = (0..size).any(|i| {
-                        let pos = reg.saturating_add(i as u16);
-                        !matches!(pos, 0x04..=0x05 | 0x10..=0x27)
-                    });
-                    if touches_other {
-                        forward_dev = Some(Arc::clone(&slot.dev));
-                    }
-                }
-            } else {
-                // Forward non-BAR/non-command writes (capabilities, MSI-X control, etc.) to device.
+                let has_rom = slot.rom_size > 0;
                 let touches_other = (0..size).any(|i| {
                     let pos = reg.saturating_add(i as u16);
                     !matches!(pos, 0x04..=0x05 | 0x10..=0x27)
+                        && !(has_rom && matches!(pos, 0x30..=0x33))
+                });
+                if touches_other {
+                    forward_dev = Some(Arc::clone(&slot.dev));
+                }
+                if mapping_changed {
+                    guard.rebuild_active_bars();
+                }
+            } else {
+                // Forward non-BAR/non-command writes (capabilities, MSI/MSI-X control, etc.) to device.
+                let has_rom = slot.rom_size > 0;
+                let touches_other = (0..size).any(|i| {
+                    let pos = reg.saturating_add(i as u16);
+                    !matches!(pos, 0x04..=0x05 | 0x10..=0x27)
+                        && !(has_rom && matches!(pos, 0x30..=0x33))
                 });
                 if touches_other {
                     forward_dev = Some(Arc::clone(&slot.dev));
@@ -460,7 +569,7 @@ impl PciBus {
         }
     }
 
-    /// Dispatch a BAR MMIO read at full guest physical address `ipa`.
+    /// Dispatch a BAR or Expansion ROM MMIO read at full guest physical address `ipa`.
     pub fn mmio_read(&self, ipa: u64, size: usize) -> u64 {
         let hit = {
             let guard = self.inner.read().unwrap();
@@ -471,19 +580,20 @@ impl PciBus {
                 let m = &guard.active_bars[idx - 1];
                 let offset = ipa - m.ipa;
                 if offset.checked_add(size as u64).is_some_and(|end| end <= m.size) {
-                    Some((Arc::clone(&m.dev), m.bar, offset))
+                    Some((Arc::clone(&m.dev), m.kind, offset))
                 } else {
                     None
                 }
             }
         };
         match hit {
-            Some((dev, bar, offset)) => dev.bar_read(bar, offset, size),
+            Some((dev, ActiveRegionKind::Bar(bar), offset)) => dev.bar_read(bar, offset, size),
+            Some((dev, ActiveRegionKind::Rom, offset)) => dev.rom_read(offset, size),
             None => 0,
         }
     }
 
-    /// Dispatch a BAR MMIO write at full guest physical address `ipa`.
+    /// Dispatch a BAR MMIO write at full guest physical address `ipa` (ROM writes are ignored).
     pub fn mmio_write(&self, ipa: u64, size: usize, value: u64) {
         let hit = {
             let guard = self.inner.read().unwrap();
@@ -494,13 +604,13 @@ impl PciBus {
                 let m = &guard.active_bars[idx - 1];
                 let offset = ipa - m.ipa;
                 if offset.checked_add(size as u64).is_some_and(|end| end <= m.size) {
-                    Some((Arc::clone(&m.dev), m.bar, offset))
+                    Some((Arc::clone(&m.dev), m.kind, offset))
                 } else {
                     None
                 }
             }
         };
-        if let Some((dev, bar, offset)) = hit {
+        if let Some((dev, ActiveRegionKind::Bar(bar), offset)) = hit {
             dev.bar_write(bar, offset, size, value);
         }
     }
@@ -513,6 +623,8 @@ impl PciBus {
             let mut guard = self.inner.write().unwrap();
             for slot in guard.devices.values_mut() {
                 slot.command = 0;
+                slot.rom_bar_reg &= !1;
+                slot.rom_mapped_ipa = None;
                 for bar in &mut slot.bars {
                     if let Some(old) = bar.mapped_ipa.take() {
                         unmap_ops.push((Arc::clone(&slot.dev), bar.def.index, old));
@@ -535,6 +647,12 @@ impl PciBus {
         let guard = self.inner.read().unwrap();
         let slot = guard.devices.get(&bdf)?;
         slot.bars.iter().find(|b| b.def.index == bar_index).and_then(|b| b.mapped_ipa)
+    }
+
+    /// Query the currently mapped Expansion ROM IPA of `bdf` (primarily for diagnostics and tests).
+    pub fn mapped_rom_ipa(&self, bdf: PciBdf) -> Option<u64> {
+        let guard = self.inner.read().unwrap();
+        guard.devices.get(&bdf)?.rom_mapped_ipa
     }
 }
 
@@ -641,4 +759,153 @@ impl PciDevice for PciDummyFunc0 {
     fn bar_write(&self, _bar: u8, _offset: u64, _size: usize, _val: u64) {}
 
     fn reset(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pci::ecam::PciEcamDevice;
+
+    struct OptionRomTestDevice {
+        bdf: PciBdf,
+        header: [u8; 64],
+        rom: Vec<u8>,
+        rom_size: u32,
+    }
+
+    impl OptionRomTestDevice {
+        fn new(bdf: PciBdf, rom_size: u32) -> Self {
+            let mut header = [0u8; 64];
+            header[0x00..0x02].copy_from_slice(&0x1af4u16.to_le_bytes());
+            header[0x02..0x04].copy_from_slice(&0x10f1u16.to_le_bytes());
+            header[0x0a] = 0x80;
+            header[0x0b] = 0x03;
+
+            let mut rom = vec![0u8; 512];
+            // Standard PCI Option ROM signature 0x55 0xAA + PCIR header.
+            rom[0] = 0x55;
+            rom[1] = 0xaa;
+            rom[24..26].copy_from_slice(&0x001cu16.to_le_bytes());
+            rom[0x1c..0x20].copy_from_slice(b"PCIR");
+            rom[0x100..0x108].copy_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
+
+            Self { bdf, header, rom, rom_size }
+        }
+    }
+
+    impl PciDevice for OptionRomTestDevice {
+        fn bdf(&self) -> PciBdf {
+            self.bdf
+        }
+
+        fn config_read(&self, offset: u16, size: usize) -> u64 {
+            crate::pci::read_le_bytes(&self.header, usize::from(offset), size)
+        }
+
+        fn config_write(&self, _offset: u16, _size: usize, _val: u64) {}
+
+        fn bar_defs(&self) -> &[BarDef] {
+            &[]
+        }
+
+        fn bar_read(&self, _bar: u8, _offset: u64, _size: usize) -> u64 {
+            0
+        }
+
+        fn bar_write(&self, _bar: u8, _offset: u64, _size: usize, _val: u64) {}
+
+        fn rom_size(&self) -> u32 {
+            self.rom_size
+        }
+
+        fn rom_read(&self, offset: u64, size: usize) -> u64 {
+            crate::pci::read_le_bytes(&self.rom, offset as usize, size)
+        }
+
+        fn reset(&self) {}
+    }
+
+    #[test]
+    fn expansion_rom_bar_sizing_enable_relocation_and_read_dispatch() {
+        let bus = Arc::new(PciBus::new());
+        let bdf = PciBdf::new(0, 0x10, 0);
+        let rom_size = 0x1_0000u32; // 64 KiB
+        let dev = Arc::new(OptionRomTestDevice::new(bdf, rom_size));
+        bus.add_device(dev).unwrap();
+
+        let ecam = bus.ecam_device();
+        let mmio32 = bus.mmio32_device();
+        let rom_reg_off = PciEcamDevice::encode_offset(bdf, 0x30);
+        let cmd_off = PciEcamDevice::encode_offset(bdf, 0x04);
+
+        // Pre-allocated base is inside PCIE_MMIO32, 64 KiB aligned, and initially disabled (bit 0 = 0).
+        let initial_reg = ecam.read(rom_reg_off, 4) as u32;
+        assert_eq!(initial_reg & 1, 0);
+        assert!(u64::from(initial_reg) >= PCIE_MMIO32_BASE);
+        assert_eq!(initial_reg % rom_size, 0);
+        assert_eq!(bus.mapped_rom_ipa(bdf), None);
+
+        // Standard PCI Expansion ROM size probe (0xFFFF_F800): returns ~(rom_size - 1) | 0.
+        ecam.write(rom_reg_off, 4, 0xffff_f800);
+        assert_eq!(ecam.read(rom_reg_off, 4) as u32, !(rom_size - 1));
+        assert_eq!(bus.mapped_rom_ipa(bdf), None);
+
+        // Size probe with bit 0 set (0xFFFF_FFFF): returns ~(rom_size - 1) | 1, never mapped.
+        ecam.write(cmd_off, 2, u64::from(PCI_COMMAND_MEMORY));
+        ecam.write(rom_reg_off, 4, 0xffff_ffff);
+        assert_eq!(ecam.read(rom_reg_off, 4) as u32, (!(rom_size - 1)) | 1);
+        assert_eq!(bus.mapped_rom_ipa(bdf), None);
+
+        // Program base without enable bit -> still inactive.
+        let addr1 = PCIE_MMIO32_BASE + 0x0010_0000;
+        ecam.write(rom_reg_off, 4, addr1);
+        assert_eq!(bus.mapped_rom_ipa(bdf), None);
+        assert_eq!(mmio32.read(addr1 - PCIE_MMIO32_BASE, 2), 0);
+
+        // Set enable bit (bit 0 = 1) with PCI_COMMAND_MEMORY disabled -> still inactive.
+        ecam.write(cmd_off, 2, 0);
+        ecam.write(rom_reg_off, 4, addr1 | 1);
+        assert_eq!(bus.mapped_rom_ipa(bdf), None);
+        assert_eq!(mmio32.read(addr1 - PCIE_MMIO32_BASE, 2), 0);
+
+        // Enable PCI_COMMAND_MEMORY -> ROM becomes active and readable at addr1!
+        ecam.write(cmd_off, 2, u64::from(PCI_COMMAND_MEMORY));
+        assert_eq!(bus.mapped_rom_ipa(bdf), Some(addr1));
+        let rel1 = addr1 - PCIE_MMIO32_BASE;
+        assert_eq!(mmio32.read(rel1, 1), 0x55);
+        assert_eq!(mmio32.read(rel1 + 1, 1), 0xaa);
+        assert_eq!(mmio32.read(rel1, 2), 0xaa55);
+        assert_eq!(mmio32.read(rel1 + 0x1c, 4), u64::from(u32::from_le_bytes(*b"PCIR")));
+        assert_eq!(mmio32.read(rel1 + 0x100, 8), 0xdead_beef_cafe_babe);
+
+        // Writes to ROM aperture are ignored (ROM is read-only).
+        mmio32.write(rel1, 4, 0x1234_5678);
+        assert_eq!(mmio32.read(rel1, 2), 0xaa55);
+
+        // Dynamic relocation while enabled.
+        let addr2 = PCIE_MMIO32_BASE + 0x0020_0000;
+        ecam.write(rom_reg_off, 4, addr2 | 1);
+        assert_eq!(bus.mapped_rom_ipa(bdf), Some(addr2));
+        assert_eq!(mmio32.read(rel1, 2), 0);
+        assert_eq!(mmio32.read(addr2 - PCIE_MMIO32_BASE, 2), 0xaa55);
+
+        // Disable via bit 0 = 0 (as EDK2 PciBusDxe does after copying the ROM).
+        ecam.write(rom_reg_off, 4, addr2);
+        assert_eq!(bus.mapped_rom_ipa(bdf), None);
+        assert_eq!(mmio32.read(addr2 - PCIE_MMIO32_BASE, 2), 0);
+
+        // Re-enable and verify reset_all() disables ROM cleanly.
+        ecam.write(rom_reg_off, 4, addr2 | 1);
+        assert_eq!(bus.mapped_rom_ipa(bdf), Some(addr2));
+        bus.reset_all();
+        assert_eq!(bus.mapped_rom_ipa(bdf), None);
+        assert_eq!(ecam.read(rom_reg_off, 4) & 1, 0);
+    }
+
+    #[test]
+    fn expansion_rom_rejects_invalid_sizes() {
+        let bus = PciBus::new();
+        assert!(bus.add_device(Arc::new(OptionRomTestDevice::new(PciBdf::new(0, 1, 0), 2048))).is_err());
+        assert!(bus.add_device(Arc::new(OptionRomTestDevice::new(PciBdf::new(0, 2, 0), 6000))).is_err());
+    }
 }

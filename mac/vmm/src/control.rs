@@ -328,7 +328,7 @@ pub fn dispatch_rpc(req: &Value, target: &dyn VmControlTarget) -> (Value, bool) 
         "audio_mixer" => {
             let desired = match (req.get("level"), req.get("muted")) {
                 (Some(lv), Some(mu)) => match (lv.as_u64().and_then(|v| u8::try_from(v).ok()), mu.as_bool()) {
-                    (Some(l), Some(m)) => Some((l.min(100), m)),
+                    (Some(l), Some(m)) => Some((l, m)),
                     _ => return (json!({"ok": false, "error": "invalid level or muted value"}), false),
                 },
                 (None, None) => None,
@@ -491,9 +491,9 @@ mod tests {
         assert_eq!(acc["psci_suspend_count"], 17);
         assert_eq!(acc["vcpus"][0]["wfi_time_ns"], 1_234_567);
 
-        let mx = rpc(&sock, json!({"op": "audio_mixer", "level": 60, "muted": true}));
+        let mx = rpc(&sock, json!({"op": "audio_mixer", "level": 204, "muted": true}));
         assert_eq!(mx["ok"], true);
-        assert_eq!(mx["level"], 60);
+        assert_eq!(mx["level"], 204);
         assert_eq!(mx["muted"], true);
 
         assert_eq!(rpc(&sock, json!({"op": "send_key", "qcode": "spc"}))["ok"], true);

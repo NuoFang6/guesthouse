@@ -46,9 +46,8 @@ const HOST_TERM_WAIT: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(50);
 
 impl Agent {
-    /// Checks the programs a start needs: a QEMU with `pvg-fwd` and the graphics process. Returns
-    /// the graphics process's path.
-    pub(super) fn check_graphics(&self, qemu: &Path, pvg_host: Option<&str>) -> Result<PathBuf, String> {
+    /// Locates and checks the graphics process (`guesthouse-pvg-host`).
+    pub(super) fn find_graphics_host(&self, pvg_host: Option<&str>) -> Result<PathBuf, String> {
         let host = match pvg_host.filter(|path| !path.is_empty()) {
             Some(path) => PathBuf::from(path),
             None => self
@@ -61,6 +60,13 @@ impl Agent {
         if !host.is_file() {
             return Err(format!("The graphics process is not at {}", host.display()));
         }
+        Ok(host)
+    }
+
+    /// Checks the programs a start needs: a QEMU with `pvg-fwd` and the graphics process. Returns
+    /// the graphics process's path.
+    pub(super) fn check_graphics(&self, qemu: &Path, pvg_host: Option<&str>) -> Result<PathBuf, String> {
+        let host = self.find_graphics_host(pvg_host)?;
         tools::check(Tool::PvgQemu, qemu)?;
         Ok(host)
     }
@@ -70,11 +76,26 @@ impl Agent {
     /// neither the machine starts with no firmware picture.
     pub(super) fn settle_kosm(&self, launch: &mut Launch, qemu: &Path, host: &Path) -> Result<(), String> {
         let qemu_knows = crate::probe::qemu_has_kosm_only(qemu);
-        if let Some(why) = launch::kosm_cannot_start(qemu_knows, host) {
+        self.settle_kosm_for(launch, qemu_knows, &[qemu], host)
+    }
+
+    /// Verifies Kosmodrom support for either QEMU or native `guesthouse-vmm` and locates
+    /// `kosmfb.rom` beside any of `search_bins` or `firmware_dir`.
+    pub(super) fn settle_kosm_for(
+        &self,
+        launch: &mut Launch,
+        vmm_knows_kosm_only: bool,
+        search_bins: &[&Path],
+        host: &Path,
+    ) -> Result<(), String> {
+        if let Some(why) = launch::kosm_cannot_start(vmm_knows_kosm_only, host) {
             return Err(format!("Kosmodrom's graphics device cannot start: {why}."));
         }
         if launch.kosm_rom.is_none() {
-            let mut dirs = crate::install::steps::firmware_dirs_of(qemu);
+            let mut dirs = Vec::new();
+            for bin in search_bins {
+                dirs.extend(crate::install::steps::firmware_dirs_of(bin));
+            }
             dirs.extend(self.shared.config.install.firmware_dir.clone());
             launch.kosm_rom =
                 dirs.iter().map(|dir| dir.join(launch::KOSM_ROM_FILE)).find(|rom| rom.is_file());

@@ -39,7 +39,7 @@ const GIC_FDT_IRQ_TYPE_PPI: u32 = 1;
 const GIC_FDT_IRQ_FLAGS_LEVEL_HI: u32 = 4;
 
 const FDT_PCI_RANGE_MMIO32: u32 = 0x0200_0000;
-const FDT_PCI_RANGE_MMIO64_PREFETCH: u32 = 0x4300_0000;
+const FDT_PCI_RANGE_MMIO64: u32 = 0x0300_0000;
 
 /// Machine geometry parameters encoded into the guest DTB.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -422,7 +422,7 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
             PCIE_MMIO32_BASE as u32,
             (PCIE_MMIO32_SIZE >> 32) as u32,
             PCIE_MMIO32_SIZE as u32,
-            FDT_PCI_RANGE_MMIO64_PREFETCH,
+            FDT_PCI_RANGE_MMIO64,
             (PCIE_MMIO64_BASE >> 32) as u32,
             PCIE_MMIO64_BASE as u32,
             (PCIE_MMIO64_BASE >> 32) as u32,

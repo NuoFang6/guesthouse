@@ -310,12 +310,31 @@ static ssize_t kosm_fs_direct_read_iter(struct kiocb *iocb,
 
 static ssize_t kosm_fs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
-	struct kosm_fs_file *kf = iocb->ki_filp->private_data;
+	struct file *file = iocb->ki_filp;
+	struct inode *inode = file_inode(file);
+	struct kosm_fs_inode *ki = kosm_fs_inode(inode);
+	struct kosm_fs_file *kf = file->private_data;
 
 	if (!kf)
 		return -EBADF;
 	if ((kf->open_flags & FOPEN_DIRECT_IO) || (iocb->ki_flags & IOCB_DIRECT))
 		return kosm_fs_direct_read_iter(iocb, to);
+
+	if (READ_ONCE(ki->attr_valid_until) == 0 ||
+	    !time_before(jiffies, READ_ONCE(ki->attr_valid_until))) {
+		struct fuse_getattr_in gin = {
+			.getattr_flags = FUSE_GETATTR_FH,
+			.fh = kf->fh,
+		};
+		struct fuse_attr_out gout;
+
+		if (kosm_fs_rpc_simple(kf->fs, FUSE_GETATTR, kf->nodeid,
+				       &gin, sizeof(gin), NULL, 0,
+				       &gout, sizeof(gout), NULL, 0) == 0)
+			kosm_fs_apply_attr(kf->fs, inode, &gout.attr,
+					   gout.attr_valid,
+					   gout.attr_valid_nsec, true);
+	}
 
 	return filemap_read(iocb, to, 0);
 }

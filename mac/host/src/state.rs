@@ -169,17 +169,37 @@ impl Ending {
         Ending { clean, how: how.into(), ..Ending::default() }
     }
 
-    /// Why a start failed: the first line QEMU printed, else how it ended.
+    fn backend_name(&self) -> &'static str {
+        if self
+            .log
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            == Some(crate::vmm::NATIVE_LOG_FILE)
+        {
+            crate::vmm::VmmKind::GuesthouseVmm.display_name()
+        } else {
+            crate::vmm::VmmKind::Qemu.display_name()
+        }
+    }
+
+    /// Why a start failed: the first line the VMM printed, else how it ended.
     fn start_reason(&self) -> String {
         self.first_line
             .clone()
             .or_else(|| (!self.how.is_empty()).then(|| self.how.clone()))
-            .unwrap_or_else(|| "QEMU exited before it was ready".into())
+            .unwrap_or_else(|| format!("{} exited before it was ready", self.backend_name()))
     }
 
     /// Why a running machine is gone: how it ended, and the last line it printed.
     fn run_reason(&self) -> String {
-        let how = if self.how.is_empty() { "QEMU ended without being asked" } else { self.how.as_str() };
+        let fallback;
+        let how = if self.how.is_empty() {
+            fallback = format!("{} ended without being asked", self.backend_name());
+            fallback.as_str()
+        } else {
+            self.how.as_str()
+        };
         match self.last_line.as_deref() {
             Some(line) if !how.contains(line) => format!("{how}. Its log ends: {line}"),
             _ => how.to_string(),
@@ -505,5 +525,20 @@ mod tests {
         assert_eq!(failed("why").reason(), Some("why"));
         assert_eq!(Running.reason(), None);
         assert!(Starting.is_alive() && !Stopped.is_alive() && !failed("x").is_alive());
+    }
+
+    #[test]
+    fn native_vmm_log_fallback_messages_identify_guesthouse_vmm() {
+        let log = Some(PathBuf::from("/run/fed/vmm.log"));
+        let start_fail = next(
+            &Starting,
+            &Event::Exited(Ending { clean: true, log: log.clone(), ..Ending::default() }),
+        )
+        .unwrap();
+        assert_eq!(start_fail.reason(), Some("guesthouse-vmm exited before it was ready"));
+
+        let run_fail =
+            next(&Running, &Event::Exited(Ending { clean: false, log, ..Ending::default() })).unwrap();
+        assert_eq!(run_fail.reason(), Some("guesthouse-vmm ended without being asked"));
     }
 }
