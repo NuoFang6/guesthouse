@@ -68,6 +68,17 @@ impl Agent {
             Op::Pause { machine } => self.pause(&machine),
             Op::Continue { machine } => self.resume(&machine, None),
             Op::DebugPower { event } => self.debug_power(&event),
+            Op::DebugPressure { level } => self.debug_pressure(&level),
+            Op::TrimCaches { machine, level, force } => {
+                match self.trim_caches_request(&machine, &level, force) {
+                    Ok(report) => {
+                        let mut response = Response::ok(id);
+                        response.trim = Some(report);
+                        return response.to_line();
+                    }
+                    Err(why) => Err(why),
+                }
+            }
             Op::Snapshot { machine, name } => match self.snapshot(&machine, &name) {
                 Ok(taken) => {
                     let mut response = Response::ok(id);

@@ -179,6 +179,23 @@ pub fn qemu_has_ram_swap(program: &Path) -> bool {
     })
 }
 
+/// Whether QEMU has a user-creatable QOM object called `object` (`-object help`).
+pub fn qemu_has_object(program: &Path, object: &str) -> bool {
+    cached(program, &format!("object {object}"), || {
+        say(program, &["-object", "help"])
+            .is_some_and(|text| text.lines().any(|line| line.trim() == object))
+    })
+}
+
+/// Whether QEMU supports Kosm-Input: the zero-JSON binary shared-memory input ring
+/// (`guesthouse-input-ring`, qemu/mac/patches/0031-kosm-input.patch) plus VirtIO input devices.
+pub fn qemu_has_kosm_input(program: &Path) -> bool {
+    qemu_has_object(program, "guesthouse-input-ring")
+        && qemu_has_device(program, "virtio-keyboard-pci")
+        && qemu_has_device(program, "virtio-mouse-pci")
+        && qemu_has_device(program, "virtio-tablet-pci")
+}
+
 /// Whether QEMU can run a machine's processors in x86's memory ordering (`-accel hvf,tso=on`,
 /// qemu/mac/patches/0013-hvf-tso.patch). It is asked with a value the option does not take, so
 /// that it ends before it makes a machine either way: a QEMU with the option says what it
@@ -320,6 +337,28 @@ mod tests {
         assert!(qemu_has_ram_swap(&with));
         assert!(!qemu_has_ram_swap(&without));
         assert!(!qemu_has_ram_swap(Path::new("/no/such/program")));
+        let _ = (std::fs::remove_file(with), std::fs::remove_file(without));
+    }
+
+    #[test]
+    fn a_qemu_is_asked_whether_it_supports_kosm_input() {
+        let with = script(
+            "kosminput",
+            r#"case "$1" in
+  -object) printf 'List of user creatable objects:\n  guesthouse-input-ring\n  iothread\n' ;;
+  -device) printf 'name "virtio-keyboard-pci"\nname "virtio-mouse-pci"\nname "virtio-tablet-pci"\n' ;;
+esac"#,
+        );
+        let without = script(
+            "nokosminput",
+            r#"case "$1" in
+  -object) printf 'List of user creatable objects:\n  iothread\n' ;;
+  -device) printf 'name "virtio-keyboard-pci"\nname "virtio-mouse-pci"\nname "virtio-tablet-pci"\n' ;;
+esac"#,
+        );
+        assert!(qemu_has_kosm_input(&with));
+        assert!(!qemu_has_kosm_input(&without));
+        assert!(!qemu_has_kosm_input(Path::new("/no/such/program")));
         let _ = (std::fs::remove_file(with), std::fs::remove_file(without));
     }
 

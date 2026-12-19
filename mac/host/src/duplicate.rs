@@ -21,6 +21,7 @@ const DROP_KEYS: &[&str] = &[
     "share_quarantine",
     "shared_folder_read_only",
     "shared_folder_virtiofs",
+    "shared_folder_virtiofs_cache_ms",
     "shared_folder_virtiofs_write",
     "shared_folder_virtiofs_project",
     "allow_remote_view",

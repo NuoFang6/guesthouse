@@ -23,6 +23,7 @@ const AGENT: &[&str] = &[
     "GUESTHOUSE_SHUTDOWN_TIMEOUT_MS",
     "GUESTHOUSE_START_TIMEOUT_MS",
     "GUESTHOUSE_DEBUG_POWER",
+    "GUESTHOUSE_DEBUG_PRESSURE",
     "GUESTHOUSE_REPLACE_WINDOWS_HELPER",
     "GUESTHOUSE_HOSTMEM_MB",
     "GUESTHOUSE_HOST_SWAP_MB",
@@ -213,6 +214,8 @@ mod tests {
         assert!(!has(Child::Tool, REQUIRE_SUPPORT));
         assert!(has(Child::Agent(dir), "GUESTHOUSE_DEBUG_POWER"));
         assert!(!has(Child::Graphics, "GUESTHOUSE_DEBUG_POWER"));
+        assert!(has(Child::Agent(dir), "GUESTHOUSE_DEBUG_PRESSURE"));
+        assert!(!has(Child::Graphics, "GUESTHOUSE_DEBUG_PRESSURE"));
         assert!(has(Child::Graphics, "GUESTHOUSE_KOSM_HOST"));
         assert!(has(Child::Helper, "GUESTHOUSE_JAIL"));
         assert!(!has(Child::Tool, "GUESTHOUSE_JAIL"));

@@ -448,6 +448,15 @@ fn host_swap_mb_is_linux_only_persisted_and_clearable() {
 
     assert!(set_host_swap_mb(&machines, "win", Some(2048)).unwrap_err().contains("Linux"));
     assert!(set_host_swap_mb(&machines, "nobody", Some(2048)).is_err());
+
+    let preset = find(&machines, "preset").unwrap();
+    let budget = preset.memory_budget(true, Some(crate::launch::COMPACT_HOST_RAM_MB));
+    assert_eq!(budget.guest_ram_mb, 2048);
+    assert_eq!(budget.host_swap_mb, 4096);
+    assert_eq!(budget.hostmem_bar2_mb, 1024);
+    assert_eq!(budget.total_committed_mb, 7168);
+    assert!(budget.hostmem_scaled);
+    assert!(!budget.overcommitted);
 }
 
 #[test]

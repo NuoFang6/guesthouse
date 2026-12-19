@@ -12,12 +12,14 @@ fn launch() -> Launch {
         large_mtu: false,
         memory_give_back: false,
         host_swap_mb: 0,
+        kosm_input: false,
         kosm_rom: Some("/m/win/kosmfb.rom".into()),
         hostmem_mb: 0,
         cores: 4,
         memory_mb: 6144,
         disk: "/m/win/win.img".into(),
         disk_flush: DiskFlush::default(),
+        system_disk_virtio: false,
         firmware_code: "/m/win/code.fd".into(),
         firmware_vars: "/m/win/vars.fd".into(),
         stick: None,
@@ -197,7 +199,6 @@ fn a_linux_machine_gets_a_network_its_scale_and_sound_and_nothing_else_changes()
         "name=opt/com.ruxn.guesthouse/graphics,string=kosm",
     ];
     want.splice(rtc + 2..rtc + 2, files.map(String::from));
-    want.truncate(want.len() - 4);
     want.extend(["-device", RNG_DEVICE].map(String::from));
     for (index, (got, want)) in got.iter().zip(&want).enumerate() {
         assert_eq!(got, want, "argument {index}");
@@ -218,8 +219,8 @@ fn a_windows_machine_gets_the_clipboard_port_last_and_other_kinds_none() {
     assert!(!qemu_args(&other).iter().any(|arg| arg.contains("virtio-serial") || arg.contains("clipboard")));
     let linux = Launch { kind: LINUX.into(), ..windows.clone() };
     assert!(
-        !qemu_args(&linux).iter().any(|arg| arg.contains("com.ruxn.guesthouse.vdec")),
-        "Linux guests do not get the Windows vdec port"
+        qemu_args(&linux).iter().any(|arg| arg.contains("com.ruxn.guesthouse.vdec")),
+        "Linux guests get the vdec virtio-serial port for zero-copy hardware video decode"
     );
     let long_socket = PathBuf::from("/x".repeat(60));
     let windows = Launch { clipboard_socket: long_socket.clone(), ..launch() };
@@ -608,18 +609,28 @@ fn virtiofs_project_files_do_not_change_the_mount_tag_or_write_access() {
             path: PathBuf::from("/Users/alex/Shared, Files"),
             read_only,
             quarantine: false,
-            way: ShareWay::VirtioFs { project_files },
+            way: ShareWay::VirtioFs { project_files, cache_ms: 0, iothread: false },
         });
         let args = qemu_args(&vm);
         assert!(args.contains(&format!("name={SHARE_FILE},string={tag}")));
         assert!(
             args.contains(&format!("guesthouse-fs-pci,id=share,path=/Users/alex/Shared,, Files{options}"))
         );
+        assert!(!args.iter().any(|a| a.contains("fs-io")));
         assert!(!args.iter().any(|a| a.contains("virtio-9p") || a == "-fsdev"));
+        vm.shared_folder.as_mut().unwrap().way =
+            ShareWay::VirtioFs { project_files, cache_ms: 1000, iothread: true };
+        let cached_args = qemu_args(&vm);
+        assert!(cached_args.windows(2).any(|w| w == ["-object", "iothread,id=fs-io,poll-max-ns=0"]));
+        assert!(cached_args.contains(&format!(
+            "guesthouse-fs-pci,id=share,path=/Users/alex/Shared,, Files{options},cache-ms=1000,iothread=fs-io"
+        )));
+        vm.shared_folder.as_mut().unwrap().way =
+            ShareWay::VirtioFs { project_files, cache_ms: 0, iothread: false };
         vm.shared_folder.as_mut().unwrap().quarantine = true;
         assert_eq!(qemu_args(&vm).iter().any(|arg| arg.ends_with(",quarantine=on")), !read_only);
         let windows = Launch { kind: WINDOWS.into(), ..vm.clone() };
-        assert!(!qemu_args(&windows).iter().any(|a| a.contains(VIRTIOFS_TAG)));
+        assert!(!qemu_args(&windows).iter().any(|a| a.contains(VIRTIOFS_TAG) || a.contains("fs-io")));
     }
 }
 

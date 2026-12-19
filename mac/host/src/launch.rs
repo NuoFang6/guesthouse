@@ -104,6 +104,15 @@ pub const KOSM_DYLIB: &str = "libkosm_host.dylib";
 pub const DEFAULT_HOSTMEM_MB: u64 = 2048;
 /// Environment variable overriding the Linux BAR 2 hostmem size in MiB (`0` disables it).
 pub const HOSTMEM_ENV: &str = "GUESTHOUSE_HOSTMEM_MB";
+/// Total Mac RAM threshold (16 GiB) at or below which automatic BAR 2 hostmem is capped conservatively.
+pub const COMPACT_HOST_RAM_MB: u64 = 16 * 1024;
+/// Maximum automatic BAR 2 hostmem size in MiB on Macs with `<= COMPACT_HOST_RAM_MB` unified RAM.
+pub const COMPACT_MAX_HOSTMEM_MB: u64 = 1024;
+/// Minimum automatic BAR 2 hostmem size in MiB so sparse GPU hostmem stays active even when
+/// guest RAM and lazy host swap are tight; explicit `GUESTHOUSE_HOSTMEM_MB=0` still disables it.
+pub const MIN_AUTO_HOSTMEM_MB: u64 = 512;
+/// Host OS memory headroom reserved when budgeting VM commitment against `hw.memsize`.
+pub const HOST_MEMORY_RESERVE_MB: u64 = 4096;
 
 /// Resolves the BAR 2 hostmem size in MiB for a machine of `kind` given whether QEMU supports
 /// `hostmem-size=`. Always `0` for non-Linux machines (including Windows).
@@ -111,15 +120,141 @@ pub fn hostmem_mb_for(kind: &str, qemu_supports_hostmem: bool) -> u64 {
     hostmem_mb_with_override(kind, qemu_supports_hostmem, std::env::var(HOSTMEM_ENV).ok().as_deref())
 }
 
+fn parse_hostmem_override(env_override: Option<&str>) -> Option<u64> {
+    match env_override?.trim().parse::<u64>().ok()? {
+        0 => Some(0),
+        mb if mb.is_power_of_two() && (256..=16384).contains(&mb) => Some(mb),
+        _ => None,
+    }
+}
+
 fn hostmem_mb_with_override(kind: &str, qemu_supports_hostmem: bool, env_override: Option<&str>) -> u64 {
     if kind != LINUX || !qemu_supports_hostmem {
         return 0;
     }
-    match env_override.and_then(|s| s.trim().parse::<u64>().ok()) {
-        Some(0) => 0,
-        Some(mb) if mb.is_power_of_two() && (256..=16384).contains(&mb) => mb,
-        _ => DEFAULT_HOSTMEM_MB,
+    parse_hostmem_override(env_override).unwrap_or(DEFAULT_HOSTMEM_MB)
+}
+
+fn largest_bar2_power_of_two(limit_mb: u64) -> u64 {
+    for candidate in [2048, 1024, 512, 256] {
+        if limit_mb >= candidate {
+            return candidate;
+        }
     }
+    0
+}
+
+/// Host memory commitment (`guest_ram_mb + hostmem_bar2_mb + host_swap_mb`) evaluated against
+/// macOS unified memory (`hw.memsize`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryBudget {
+    pub host_ram_mb: u64,
+    pub safe_budget_mb: u64,
+    pub guest_ram_mb: u64,
+    pub hostmem_bar2_mb: u64,
+    pub host_swap_mb: u64,
+    pub total_committed_mb: u64,
+    /// True when automatic BAR 2 `hostmem-size` was scaled below `DEFAULT_HOSTMEM_MB`.
+    pub hostmem_scaled: bool,
+    /// True when `total_committed_mb` exceeds `safe_budget_mb` on a host with known `hw.memsize`.
+    pub overcommitted: bool,
+}
+
+impl MemoryBudget {
+    /// Structured log line emitted when automatic BAR 2 was scaled down or commitment exceeds
+    /// the host's safe budget.
+    pub fn log_line(&self, id: &str) -> Option<String> {
+        if self.overcommitted {
+            Some(format!(
+                "guesthouse-agent: {id}: memory_budget warning=overcommitted host_ram_mb={} safe_budget_mb={} guest_ram_mb={} hostmem_bar2_mb={} host_swap_mb={} total_committed_mb={}",
+                self.host_ram_mb,
+                self.safe_budget_mb,
+                self.guest_ram_mb,
+                self.hostmem_bar2_mb,
+                self.host_swap_mb,
+                self.total_committed_mb,
+            ))
+        } else if self.hostmem_scaled {
+            Some(format!(
+                "guesthouse-agent: {id}: memory_budget scaled_hostmem_mb={} default_hostmem_mb={} host_ram_mb={} safe_budget_mb={} guest_ram_mb={} host_swap_mb={} total_committed_mb={}",
+                self.hostmem_bar2_mb,
+                DEFAULT_HOSTMEM_MB,
+                self.host_ram_mb,
+                self.safe_budget_mb,
+                self.guest_ram_mb,
+                self.host_swap_mb,
+                self.total_committed_mb,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Evaluates total host commitment (`guest_ram_mb + hostmem_bar2_mb + host_swap_mb`) against
+/// `host_ram_mb` and scales automatic Linux BAR 2 `hostmem-size` conservatively on tight hosts
+/// (including `<= 16 GiB` unified-RAM Macs). Explicit `GUESTHOUSE_HOSTMEM_MB` overrides or
+/// non-zero `explicit_hostmem_mb` values are preserved and still checked for overcommitment.
+pub fn budget_for_launch_with_override(
+    kind: &str,
+    qemu_supports_hostmem: bool,
+    guest_ram_mb: u64,
+    host_swap_mb: u64,
+    explicit_hostmem_mb: Option<u64>,
+    host_ram_mb: u64,
+    env_override: Option<&str>,
+) -> MemoryBudget {
+    let reserve_mb = HOST_MEMORY_RESERVE_MB.min(host_ram_mb / 2);
+    let safe_budget_mb = host_ram_mb.saturating_sub(reserve_mb);
+    let (hostmem_bar2_mb, hostmem_scaled) = if kind != LINUX || !qemu_supports_hostmem {
+        (0, false)
+    } else if let Some(explicit) = explicit_hostmem_mb.filter(|&mb| mb > 0) {
+        (explicit, false)
+    } else if let Some(overridden) = parse_hostmem_override(env_override) {
+        (overridden, false)
+    } else if host_ram_mb == 0 {
+        (DEFAULT_HOSTMEM_MB, false)
+    } else {
+        let ceiling =
+            if host_ram_mb <= COMPACT_HOST_RAM_MB { COMPACT_MAX_HOSTMEM_MB } else { DEFAULT_HOSTMEM_MB };
+        // Lazy sparse host_swap_mb stays in total_committed_mb for overcommit warnings, but does
+        // not zero out BAR 2 hostmem (which keeps HOST_VISIBLE GPU buffers off guest RAM).
+        let headroom = safe_budget_mb.saturating_sub(guest_ram_mb);
+        let chosen = largest_bar2_power_of_two(ceiling.min(headroom)).max(MIN_AUTO_HOSTMEM_MB);
+        (chosen, chosen < DEFAULT_HOSTMEM_MB)
+    };
+    let total_committed_mb = guest_ram_mb.saturating_add(hostmem_bar2_mb).saturating_add(host_swap_mb);
+    let overcommitted = host_ram_mb > 0 && total_committed_mb > safe_budget_mb;
+    MemoryBudget {
+        host_ram_mb,
+        safe_budget_mb,
+        guest_ram_mb,
+        hostmem_bar2_mb,
+        host_swap_mb,
+        total_committed_mb,
+        hostmem_scaled,
+        overcommitted,
+    }
+}
+
+/// Resolves `MemoryBudget` for `launch` against this Mac's `hw.memsize` and `GUESTHOUSE_HOSTMEM_MB`.
+pub fn resolve_memory_budget(
+    launch: &Launch,
+    qemu_supports_hostmem: bool,
+    host_swap_mb: u64,
+) -> MemoryBudget {
+    let host_ram_mb = crate::telemetry::host_total_memory_bytes() / (1024 * 1024);
+    let env_override = std::env::var(HOSTMEM_ENV).ok();
+    let explicit = (launch.hostmem_mb > 0).then_some(launch.hostmem_mb);
+    budget_for_launch_with_override(
+        &launch.kind,
+        qemu_supports_hostmem,
+        launch.memory_mb,
+        host_swap_mb,
+        explicit,
+        host_ram_mb,
+        env_override.as_deref(),
+    )
 }
 
 /// The firmware file (QEMU's `-fw_cfg`) a Linux guest reads its way to the GPU from. The Linux
@@ -152,6 +287,36 @@ pub const ACCEL_TSO: &str = "hvf,tso=on";
 /// moved, which the tablet cannot say. The window sends it motion while it has taken the pointer
 /// (`input`), and the tablet has the pointer the rest of the time.
 pub const RELATIVE_MOUSE: &str = "usb-mouse";
+
+/// Run-folder filename of the QMP input socket (`<run_dir>/input.sock`).
+pub const INPUT_SOCKET_FILE: &str = "input.sock";
+/// Run-folder filename of the Kosm-Input shared-memory binary ring (`<run_dir>/input.ring`).
+pub const INPUT_RING_FILE: &str = "input.ring";
+/// Run-folder filename of the Kosm-Input wake FIFO (`<run_dir>/input.wake`).
+pub const INPUT_WAKE_FILE: &str = "input.wake";
+/// Opt-out environment variable for Linux VirtIO + binary shared-memory input (`0` disables).
+pub const KOSM_INPUT_ENV: &str = "GUESTHOUSE_KOSM_INPUT";
+/// VirtIO input devices attached to Linux guests when Kosm-Input is enabled (no 8 ms USB polling cap).
+pub const VIRTIO_KEYBOARD: &str = "virtio-keyboard-pci,id=kosm-kbd";
+pub const VIRTIO_MOUSE: &str = "virtio-mouse-pci,id=kosm-mouse";
+pub const VIRTIO_TABLET: &str = "virtio-tablet-pci,id=kosm-tablet";
+
+/// Resolves whether a machine of `kind` should use Kosm-Input (`virtio-input-pci` + binary shm
+/// ring) given QEMU support. Enabled by default for Linux when QEMU supports it; opt-out via
+/// `GUESTHOUSE_KOSM_INPUT=0`. Always `false` for non-Linux machines (including Windows).
+pub fn kosm_input_for(kind: &str, qemu_supports: bool) -> bool {
+    kosm_input_with_override(kind, qemu_supports, std::env::var(KOSM_INPUT_ENV).ok().as_deref())
+}
+
+fn kosm_input_with_override(kind: &str, qemu_supports: bool, env_override: Option<&str>) -> bool {
+    if kind != LINUX || !qemu_supports {
+        return false;
+    }
+    !matches!(
+        env_override.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
 
 /// Whether a machine of this `kind` gets the clipboard's port: the guests there is a helper for.
 /// A label of the person's own is a machine the app knows nothing of, and gets nothing.
@@ -198,7 +363,7 @@ pub enum ShareWay {
     /// Linux guest: QEMU `virtio-9p-pci` + `-fsdev local`.
     Virtio9p { mount_tag: String },
     /// Linux guest, with a separate file helper next to QEMU.
-    VirtioFs { project_files: bool },
+    VirtioFs { project_files: bool, cache_ms: u32, iothread: bool },
 }
 
 /// Shared folder configuration attached to a VM launch.
@@ -281,6 +446,9 @@ pub struct Launch {
     /// Paravirtual host-swap size in MiB for a Linux machine (`ram-swap` block device), from
     /// `machine.json`'s `host_swap_mb` or `GUESTHOUSE_HOST_SWAP_MB`. Always `0` for non-Linux.
     pub host_swap_mb: u64,
+    /// Whether a Linux machine uses Kosm-Input (`virtio-keyboard-pci`, `virtio-mouse-pci`,
+    /// `virtio-tablet-pci`, and `-object guesthouse-input-ring`). Always `false` for non-Linux.
+    pub kosm_input: bool,
     /// Kosmodrom's option ROM (`KOSM_ROM_FILE`), where there is one.
     pub kosm_rom: Option<PathBuf>,
     /// Size in MiB of Kosmodrom's BAR 2 shared hostmem aperture for Linux machines (`0` disables
@@ -290,6 +458,8 @@ pub struct Launch {
     pub memory_mb: u64,
     pub disk: PathBuf,
     pub disk_flush: DiskFlush,
+    /// Use `virtio-blk-pci` + dedicated IOThread (`sys-io`) for a Linux machine's main boot disk.
+    pub system_disk_virtio: bool,
     pub firmware_code: PathBuf,
     pub firmware_vars: PathBuf,
     pub stick: Option<PathBuf>,
@@ -548,7 +718,7 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         if let Some(SharedFolder { way: ShareWay::Virtio9p { mount_tag }, .. }) = &launch.shared_folder {
             add(&["-fw_cfg", &format!("name={SHARE_FILE},string={}", qemu_value(mount_tag))]);
         } else if let Some(SharedFolder {
-            way: ShareWay::VirtioFs { project_files },
+            way: ShareWay::VirtioFs { project_files, cache_ms, iothread },
             path,
             read_only,
             quarantine,
@@ -557,15 +727,30 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
             let (mode, writable) = if *read_only { ("", "") } else { ("-rw", ",writable=on") };
             let mark = if *quarantine && !*read_only { ",quarantine=on" } else { "" };
             let project = if *project_files { ",project=on" } else { "" };
+            let cache = if *cache_ms == 0 { String::new() } else { format!(",cache-ms={cache_ms}") };
+            let thread = if *iothread {
+                add(&["-object", "iothread,id=fs-io,poll-max-ns=0"]);
+                ",iothread=fs-io"
+            } else {
+                ""
+            };
             add(&["-fw_cfg", &format!("name={SHARE_FILE},string={VIRTIOFS_TAG}{mode}")]);
             add(&[
                 "-device",
-                &format!("guesthouse-fs-pci,id=share,path={}{writable}{project}{mark}", value(path)),
+                &format!(
+                    "guesthouse-fs-pci,id=share,path={}{writable}{project}{mark}{cache}{thread}",
+                    value(path)
+                ),
             ]);
         }
     }
-    add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);
-    add(&["-device", RELATIVE_MOUSE]);
+    if linux && launch.kosm_input {
+        // Keep usb-kbd on xhci for UEFI boot menu; Linux pointers run over VirtIO-input + shm ring.
+        add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd"]);
+    } else {
+        add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);
+        add(&["-device", RELATIVE_MOUSE]);
+    }
     // The card is there whether or not this QEMU can play, so a machine's devices do not
     // change with the QEMU it is started by.
     let (backend, id) = if launch.sound { (SOUND_BACKEND, "sound") } else { ("none", "silent") };
@@ -573,7 +758,18 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     add(&["-device", SOUND_CARD, "-device", &format!("{SOUND_OUTPUT},audiodev={id}")]);
     let flush = launch.disk_flush.drive_option();
     add(&["-drive", &format!("if=none,id=hd,format=raw,file={},discard=unmap{flush}", value(&launch.disk))]);
-    add(&["-device", "nvme,drive=hd,serial=win0,bootindex=1"]);
+    if linux && launch.system_disk_virtio {
+        let queues = launch.cores.clamp(1, 4);
+        add(&["-object", "iothread,id=sys-io,poll-max-ns=0"]);
+        add(&[
+            "-device",
+            &format!(
+                "virtio-blk-pci,id=sys-blk,drive=hd,serial=win0,bootindex=1,num-queues={queues},iothread=sys-io"
+            ),
+        ]);
+    } else {
+        add(&["-device", "nvme,drive=hd,serial=win0,bootindex=1"]);
+    }
     // No ramfb: the firmware and the guest draw into Kosmodrom's device's own framebuffer.
     // The installer boots first, as run.sh's WIN_ISO does; the answers are a second disc.
     if let Some(installer) = &launch.installer {
@@ -630,14 +826,14 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         let agent_socket = value(&launch.guest_agent_socket);
         add(&["-chardev", &format!("socket,id=guestagent,path={agent_socket},server=on,wait=off")]);
         add(&["-device", &format!("virtserialport,chardev=guestagent,name={GUEST_AGENT_PORT}")]);
-        if launch.kind == WINDOWS {
-            let vdec_socket = value(&launch.run_dir.join("vdec.sock"));
-            add(&["-chardev", &format!("socket,id=vdec,path={vdec_socket},server=on,wait=off")]);
-            add(&["-device", &format!("virtserialport,chardev=vdec,name={VDEC_PORT}")]);
-            if let Some(path) = &launch.app_windows_socket {
-                add(&["-chardev", &format!("socket,id=apps,path={},server=on,wait=off", value(path))]);
-                add(&["-device", "virtserialport,chardev=apps,name=com.ruxn.guesthouse.apps"]);
-            }
+        let vdec_socket = value(&launch.run_dir.join("vdec.sock"));
+        add(&["-chardev", &format!("socket,id=vdec,path={vdec_socket},server=on,wait=off")]);
+        add(&["-device", &format!("virtserialport,chardev=vdec,name={VDEC_PORT}")]);
+        if launch.kind == WINDOWS
+            && let Some(path) = &launch.app_windows_socket
+        {
+            add(&["-chardev", &format!("socket,id=apps,path={},server=on,wait=off", value(path))]);
+            add(&["-device", "virtserialport,chardev=apps,name=com.ruxn.guesthouse.apps"]);
         }
     }
     if let Some(SharedFolder {
@@ -729,6 +925,20 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
             &format!(
                 "virtio-blk-pci,id=hswap-blk,drive=hswap,serial=guesthouse-swap,num-queues={queues},iothread=hswap-io,logical_block_size=4096,physical_block_size=16384,discard_granularity=4096,write-cache=off"
             ),
+        ]);
+    }
+    // Kosm-Input for Linux: appended at the very end so no existing PCI slot shifts.
+    if linux && launch.kosm_input {
+        let ring = value(&launch.run_dir.join(INPUT_RING_FILE));
+        add(&[
+            "-device",
+            VIRTIO_KEYBOARD,
+            "-device",
+            VIRTIO_MOUSE,
+            "-device",
+            VIRTIO_TABLET,
+            "-object",
+            &format!("guesthouse-input-ring,id=kosm-input,path={ring}"),
         ]);
     }
     args

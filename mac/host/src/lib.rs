@@ -29,6 +29,7 @@ pub mod guest_files;
 pub mod guest_manage;
 pub mod idle;
 pub mod input;
+pub mod input_ring;
 pub mod install;
 pub mod keyboard_layout;
 pub mod keys;
@@ -72,7 +73,7 @@ pub mod usb;
 mod usb_capture;
 mod watch;
 
-use input::{Button, Fit, Input, Pointer};
+use input::{Button, Fit, Input, ModifierChange, Pointer};
 use link::Link;
 use scroll::Gesture;
 use std::ffi::{CStr, CString, c_char};
@@ -135,23 +136,16 @@ pub unsafe extern "C" fn guesthouse_string_free(text: *mut c_char) {
     }
 }
 
-/// A machine's input: what the guest has been told is held, and the QMP socket it goes to.
-/// Opaque to C. Each call sends at most one command and never waits on QEMU.
+/// A machine's input: what the guest has been told is held, and the binary ring / QMP socket it
+/// goes to. Opaque to C. Each call sends at most one command and never waits on QEMU.
 pub struct GuesthouseInput {
     input: Input,
     link: Link,
 }
 
-impl GuesthouseInput {
-    fn send(&self, events: Vec<serde_json::Value>) {
-        if !events.is_empty() {
-            self.link.send(input::command(&events));
-        }
-    }
-}
-
-/// Starts sending input to the QMP socket at `path`. Returns null when `path` is null or not
-/// UTF-8. The socket need not exist yet: it is tried every second.
+/// Starts sending input to the QMP socket at `path` (or sibling `input.ring` when available).
+/// Returns null when `path` is null or not UTF-8. The socket need not exist yet: it is tried every
+/// second.
 ///
 /// # Safety
 /// `path` is null or points to a nul-terminated string.
@@ -166,19 +160,6 @@ pub unsafe extern "C" fn guesthouse_input_open(path: *const c_char) -> *mut Gues
     };
     let handle = GuesthouseInput { input: Input::default(), link: Link::open(PathBuf::from(path)) };
     Box::into_raw(Box::new(handle))
-}
-
-/// Runs `body` on the handle, if there is one.
-///
-/// # Safety
-/// `handle` is null or came from `guesthouse_input_open` and is not closed, and no other call
-/// uses it at the same time.
-unsafe fn with_input(handle: *mut GuesthouseInput, body: impl FnOnce(&mut Input) -> Vec<serde_json::Value>) {
-    // SAFETY: as the caller promises.
-    if let Some(handle) = unsafe { handle.as_mut() } {
-        let events = body(&mut handle.input);
-        handle.send(events);
-    }
 }
 
 /// The pointer is at (`x`, `y`) in a view of `view_width` by `view_height`, from its top left,
@@ -198,11 +179,10 @@ pub unsafe extern "C" fn guesthouse_input_pointer(
 ) {
     let fit = Fit { view_width, view_height, picture_width, picture_height };
     // SAFETY: as the caller promises.
-    if let Some(handle) = unsafe { handle.as_mut() } {
-        let events = handle.input.pointer(fit, x, y);
-        if !events.is_empty() {
-            handle.link.send_pointer(input::command(&events));
-        }
+    if let Some(handle) = unsafe { handle.as_mut() }
+        && let Some((px, py)) = handle.input.pointer_pos(fit, x, y)
+    {
+        handle.link.send_abs(px, py);
     }
 }
 
@@ -215,8 +195,12 @@ pub unsafe extern "C" fn guesthouse_input_button(handle: *mut GuesthouseInput, n
     let Some(button) = Button::from_number(number) else {
         return;
     };
-    // SAFETY: passed on from the caller.
-    unsafe { with_input(handle, |input| input.button(button, down)) }
+    // SAFETY: as the caller promises.
+    if let Some(handle) = unsafe { handle.as_mut() }
+        && handle.input.button_change(button, down)
+    {
+        handle.link.send_button(button, down);
+    }
 }
 
 /// A scroll, in points when `precise` and in lines when not. `gesture` is 1 when a gesture
@@ -233,8 +217,11 @@ pub unsafe extern "C" fn guesthouse_input_scroll(
     gesture: u32,
 ) {
     let gesture = Gesture::from_code(gesture);
-    // SAFETY: passed on from the caller.
-    unsafe { with_input(handle, |input| input.scroll(dx, dy, precise, gesture)) }
+    // SAFETY: as the caller promises.
+    if let Some(handle) = unsafe { handle.as_mut() } {
+        let notches = handle.input.scroll_notches(dx, dy, precise, gesture);
+        handle.link.send_wheel(notches);
+    }
 }
 
 /// A key with macOS key code `code` went down or up.
@@ -243,8 +230,12 @@ pub unsafe extern "C" fn guesthouse_input_scroll(
 /// See `guesthouse_input_pointer`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn guesthouse_input_key(handle: *mut GuesthouseInput, code: u16, down: bool) {
-    // SAFETY: passed on from the caller.
-    unsafe { with_input(handle, |input| input.key(code, down)) }
+    // SAFETY: as the caller promises.
+    if let Some(handle) = unsafe { handle.as_mut() }
+        && let Some((qcode, linux)) = handle.input.key_change(code, down)
+    {
+        handle.link.send_key(qcode, linux, down);
+    }
 }
 
 /// The modifier key `code` changed, and its kind of modifier is now on or off.
@@ -253,8 +244,14 @@ pub unsafe extern "C" fn guesthouse_input_key(handle: *mut GuesthouseInput, code
 /// See `guesthouse_input_pointer`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn guesthouse_input_modifier(handle: *mut GuesthouseInput, code: u16, flag_on: bool) {
-    // SAFETY: passed on from the caller.
-    unsafe { with_input(handle, |input| input.modifier(code, flag_on)) }
+    // SAFETY: as the caller promises.
+    if let Some(handle) = unsafe { handle.as_mut() } {
+        match handle.input.modifier_change(code, flag_on) {
+            ModifierChange::None => {}
+            ModifierChange::Key { qcode, linux, down } => handle.link.send_key(qcode, linux, down),
+            ModifierChange::Tap { qcode, linux } => handle.link.send_key_tap(qcode, linux),
+        }
+    }
 }
 
 /// Lets go of every key and button the guest was told is held.
@@ -263,8 +260,11 @@ pub unsafe extern "C" fn guesthouse_input_modifier(handle: *mut GuesthouseInput,
 /// See `guesthouse_input_pointer`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn guesthouse_input_release_all(handle: *mut GuesthouseInput) {
-    // SAFETY: passed on from the caller.
-    unsafe { with_input(handle, Input::release_all) }
+    // SAFETY: as the caller promises.
+    if let Some(handle) = unsafe { handle.as_mut() } {
+        let (keys, buttons) = handle.input.release_all_raw();
+        handle.link.send_release_all(&keys, &buttons);
+    }
 }
 
 /// Whether the machine has the mouse the pointer is taken with: false until QEMU has said which
@@ -294,8 +294,8 @@ pub unsafe extern "C" fn guesthouse_input_take_pointer(handle: *mut GuesthouseIn
     let taken = taken && handle.link.has_mouse();
     if taken != handle.input.taken() {
         // The buttons are let go on the device they went down on, and then the other is first.
-        let events = handle.input.take_pointer(taken);
-        handle.send(events);
+        let buttons = handle.input.take_pointer_buttons(taken);
+        handle.link.send_release_all(&[], &buttons);
         handle.link.point_with(if taken { Pointer::Mouse } else { Pointer::Tablet });
     }
     taken
@@ -328,9 +328,9 @@ pub unsafe extern "C" fn guesthouse_input_close(handle: *mut GuesthouseInput) {
     }
     // SAFETY: the pointer came from `Box::into_raw` in `guesthouse_input_open`.
     let mut handle = unsafe { Box::from_raw(handle) };
-    let mut events = handle.input.release_all();
-    events.extend(handle.input.take_pointer(false));
-    handle.send(events);
+    let (keys, mut buttons) = handle.input.release_all_raw();
+    buttons.extend(handle.input.take_pointer_buttons(false));
+    handle.link.send_release_all(&keys, &buttons);
 }
 
 /// A Linux or Windows machine's clipboard port, for the window that shows the machine. Opaque to C.

@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -18,6 +19,7 @@ pub const MAX_FILES: usize = 100;
 pub const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 pub const CHUNK_RAW_BYTES: usize = 48 * 1024;
 const STREAM_CHUNK_BYTES: usize = 192 * 1024;
+const BIN_CHUNK_BYTES: usize = 256 * 1024;
 const DROP_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -155,6 +157,14 @@ pub fn send_files_while(
     let entries = collect_entries(paths)?;
     let mut connection = guest_channel::connect(socket, RPC_TIMEOUT)?;
     let hello = guest_channel::exchange(&mut connection, &json!({ "op": "hello" }))?;
+    if hello["drop_bin"].as_u64() == Some(1) {
+        connection
+            .get_ref()
+            .set_read_timeout(Some(DROP_TIMEOUT))
+            .map_err(|e| format!("Could not set the guest transfer timeout: {e}"))?;
+        let _ = connection.get_ref().set_write_timeout(Some(DROP_TIMEOUT));
+        return transfer_files_binary(entries, &mut connection, check);
+    }
     if hello["drop_stream"].as_u64() == Some(1) {
         connection
             .get_ref()
@@ -171,6 +181,81 @@ pub fn send_files_while(
         check()?;
         guest_channel::call(socket, request, timeout)
     })
+}
+
+fn transfer_files_binary(
+    entries: Vec<Entry>,
+    connection: &mut BufReader<UnixStream>,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<TransferReport, String> {
+    let mut sent = Vec::with_capacity(entries.len());
+    let mut total_sent = 0u64;
+    let mut frame = vec![0u8; 4 + BIN_CHUNK_BYTES];
+
+    for entry in entries {
+        check()?;
+        let mut file =
+            File::open(&entry.source).map_err(|e| format!("Cannot read {}: {e}", entry.source.display()))?;
+        let tid = format!("drop-{}-{}", std::process::id(), NEXT_TRANSFER_ID.fetch_add(1, Ordering::Relaxed));
+        let begin = json!({
+            "op": "drop_begin",
+            "id": tid,
+            "name": entry.guest_name,
+            "bytes": entry.bytes,
+            "drop_bin": 1,
+        });
+        guest_channel::exchange(connection, &begin)?;
+
+        let mut remaining = entry.bytes;
+        let mut hasher = Sha256::new();
+        while remaining != 0 {
+            if let Err(err) = check() {
+                let _ = connection.get_mut().write_all(&0u32.to_le_bytes());
+                let _ = connection.get_mut().flush();
+                return Err(err);
+            }
+            let n = remaining.min(BIN_CHUNK_BYTES as u64) as usize;
+            let payload = &mut frame[4..4 + n];
+            if let Err(e) = file.read_exact(payload) {
+                let _ = connection.get_mut().write_all(&0u32.to_le_bytes());
+                let _ = connection.get_mut().flush();
+                return Err(format!("Failed reading {}: {e}", entry.source.display()));
+            }
+            hasher.update(&*payload);
+            frame[..4].copy_from_slice(&(n as u32).to_le_bytes());
+            connection
+                .get_mut()
+                .write_all(&frame[..4 + n])
+                .map_err(|e| format!("Could not send dropped file chunk to guest agent: {e}"))?;
+            remaining -= n as u64;
+        }
+        let mut extra = [0u8; 1];
+        match file.read(&mut extra) {
+            Ok(0) => {}
+            Ok(_) => {
+                let _ = connection.get_mut().write_all(&0u32.to_le_bytes());
+                let _ = connection.get_mut().flush();
+                return Err(format!("Dropped file grew while being sent: {}", entry.source.display()));
+            }
+            Err(e) => {
+                let _ = connection.get_mut().write_all(&0u32.to_le_bytes());
+                let _ = connection.get_mut().flush();
+                return Err(format!("Failed reading {}: {e}", entry.source.display()));
+            }
+        }
+        connection
+            .get_mut()
+            .write_all(&0u32.to_le_bytes())
+            .map_err(|e| format!("Could not terminate binary file transfer: {e}"))?;
+
+        let checksum: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let end = json!({ "op": "drop_end", "id": tid, "sha256": checksum });
+        let reply = guest_channel::exchange(connection, &end)?;
+        sent.push(reply["name"].as_str().map(str::to_owned).unwrap_or(entry.guest_name));
+        total_sent += entry.bytes;
+    }
+
+    Ok(TransferReport { sent, bytes: total_sent })
 }
 
 fn transfer_files(
@@ -455,6 +540,98 @@ mod tests {
             // Lose the guest after the first chunk, before the file can be committed.
         });
         assert!(send_files(&sock, &[path]).is_err());
+        helper.join().unwrap();
+    }
+
+    #[test]
+    fn streams_binary_chunks_without_base64_when_drop_bin_advertised() {
+        let dir = scratch();
+        let sock = dir.0.join("agent.sock");
+        let paths = [dir.0.join("bin.dat"), dir.0.join("empty")];
+        let data: Vec<u8> = (0..BIN_CHUNK_BYTES * 2 + 137).map(|i| (i % 251) as u8).collect();
+        fs::write(&paths[0], &data).unwrap();
+        fs::write(&paths[1], []).unwrap();
+        let expected = [data.clone(), Vec::new()];
+        let expected_sha: [String; 2] = [
+            Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect(),
+            Sha256::digest([]).iter().map(|b| format!("{b:02x}")).collect(),
+        ];
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let helper = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let (req, stream) = receive(&mut reader);
+            assert_eq!(req, json!({"op":"hello"}));
+            writeln!(
+                stream,
+                r#"{{"ok":true,"guest":"linux","version":5,"drop_stream":1,"drop_bin":1}}"#
+            )
+            .unwrap();
+            for ((file, name), digest) in expected.iter().zip(["bin (2).dat", "empty"]).zip(expected_sha) {
+                let (req, stream) = receive(&mut reader);
+                assert_eq!(req["op"], "drop_begin");
+                assert_eq!(req["drop_bin"], 1);
+                assert_eq!(req["bytes"], file.len());
+                let id = req["id"].clone();
+                writeln!(stream, r#"{{"ok":true}}"#).unwrap();
+
+                let mut got = Vec::new();
+                loop {
+                    let mut hdr = [0u8; 4];
+                    reader.read_exact(&mut hdr).unwrap();
+                    let clen = u32::from_le_bytes(hdr) as usize;
+                    if clen == 0 {
+                        break;
+                    }
+                    assert!(clen <= BIN_CHUNK_BYTES);
+                    let mut chunk = vec![0u8; clen];
+                    reader.read_exact(&mut chunk).unwrap();
+                    got.extend_from_slice(&chunk);
+                }
+                assert_eq!(&got, file);
+
+                let (req, stream) = receive(&mut reader);
+                assert_eq!(req["op"], "drop_end");
+                assert_eq!(req["id"], id);
+                assert_eq!(req["sha256"], digest);
+                writeln!(stream, "{}", json!({"ok":true,"name":name})).unwrap();
+            }
+            assert!(reader.fill_buf().unwrap().is_empty());
+        });
+
+        let report = send_files(&sock, &paths).unwrap();
+        assert_eq!(report.sent, ["bin (2).dat", "empty"]);
+        assert_eq!(report.bytes, data.len() as u64);
+        helper.join().unwrap();
+    }
+
+    #[test]
+    fn binary_drop_sends_zero_sentinel_when_cancelled_mid_file() {
+        let dir = scratch();
+        let sock = dir.0.join("agent.sock");
+        let path = dir.0.join("big.bin");
+        fs::write(&path, vec![0x5a; BIN_CHUNK_BYTES * 2 + 19]).unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let helper = thread::spawn(move || {
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            let (_, stream) = receive(&mut reader);
+            writeln!(stream, r#"{{"ok":true,"drop_stream":1,"drop_bin":1}}"#).unwrap();
+            let (begin, stream) = receive(&mut reader);
+            assert_eq!(begin["drop_bin"], 1);
+            writeln!(stream, r#"{{"ok":true}}"#).unwrap();
+            let mut hdr = [0u8; 4];
+            reader.read_exact(&mut hdr).unwrap();
+            let first = u32::from_le_bytes(hdr) as usize;
+            assert_eq!(first, BIN_CHUNK_BYTES);
+            let mut discard = vec![0u8; first];
+            reader.read_exact(&mut discard).unwrap();
+            reader.read_exact(&mut hdr).unwrap();
+            assert_eq!(u32::from_le_bytes(hdr), 0, "cancellation must emit 0-length terminator");
+        });
+        let calls = AtomicU64::new(0);
+        let err = send_files_while(&sock, &[path], || calls.fetch_add(1, Ordering::Relaxed) < 3).unwrap_err();
+        assert_eq!(err, "File transfer cancelled");
         helper.join().unwrap();
     }
 }

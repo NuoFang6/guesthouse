@@ -36,6 +36,7 @@ mod handle;
 mod helper;
 mod install;
 mod kali;
+mod memory_pressure;
 mod pairing;
 mod pause;
 mod power;
@@ -216,7 +217,9 @@ struct Shared {
     wake: clock::Wake,
     slots: Mutex<BTreeMap<String, Slot>>,
     sleep: Mutex<Option<power::Sleep>>,
+    pressure: Mutex<memory_pressure::Controller>,
     debug_power: bool,
+    debug_pressure: bool,
     /// Each machine's pairing, the shared host-timed one (`pairing.rs`).
     pairing: guesthouse_remote_view_core::session::Sessions,
     subscribers: Mutex<Vec<(u64, Sender<String>)>>,
@@ -246,17 +249,28 @@ impl Drop for Subscription {
 impl Agent {
     /// An agent for `config`, which first finds the machines still running from before.
     pub fn new(config: Config) -> Agent {
-        Self::with_power_option(config, crate::environment::text("GUESTHOUSE_DEBUG_POWER").as_deref())
+        Self::with_debug_options(
+            config,
+            crate::environment::text("GUESTHOUSE_DEBUG_POWER").as_deref(),
+            crate::environment::text("GUESTHOUSE_DEBUG_PRESSURE").as_deref(),
+        )
     }
 
+    #[cfg(test)]
     fn with_power_option(config: Config, debug: Option<&str>) -> Agent {
+        Self::with_debug_options(config, debug, None)
+    }
+
+    fn with_debug_options(config: Config, debug_power: Option<&str>, debug_pressure: Option<&str>) -> Agent {
         let agent = Agent {
             shared: Arc::new(Shared {
-                debug_power: !config.signed && debug == Some("1"),
+                debug_power: !config.signed && debug_power == Some("1"),
+                debug_pressure: !config.signed && debug_pressure == Some("1"),
                 config,
                 wake: clock::Wake::new(),
                 slots: Mutex::new(BTreeMap::new()),
                 sleep: Mutex::new(None),
+                pressure: Mutex::new(memory_pressure::Controller::new()),
                 pairing: guesthouse_remote_view_core::session::Sessions::default(),
                 subscribers: Mutex::new(Vec::new()),
                 next_subscriber: Mutex::new(0),
@@ -437,12 +451,6 @@ impl Agent {
                 qemu.display()
             );
         }
-        let hostmem_supported = launch.kind == launch::LINUX && crate::probe::qemu_has_hostmem(&qemu);
-        let hostmem_mb = if launch.hostmem_mb > 0 {
-            if hostmem_supported { launch.hostmem_mb } else { 0 }
-        } else {
-            launch::hostmem_mb_for(&launch.kind, hostmem_supported)
-        };
         let host_swap_mb = if launch.host_swap_mb > 0 && crate::probe::qemu_has_ram_swap(&qemu) {
             launch.host_swap_mb
         } else {
@@ -455,7 +463,18 @@ impl Agent {
             }
             0
         };
-        let mut launch = Launch { sound, tso, large_mtu, hostmem_mb, host_swap_mb, ..launch.clone() };
+        let hostmem_supported = launch.kind == launch::LINUX && crate::probe::qemu_has_hostmem(&qemu);
+        let budget = launch::resolve_memory_budget(launch, hostmem_supported, host_swap_mb);
+        if let Some(line) = budget.log_line(id) {
+            eprintln!("{line}");
+        }
+        let hostmem_mb = budget.hostmem_bar2_mb;
+        let kosm_input = launch::kosm_input_for(
+            &launch.kind,
+            launch.kind == launch::LINUX && crate::probe::qemu_has_kosm_input(&qemu),
+        );
+        let mut launch =
+            Launch { sound, tso, large_mtu, hostmem_mb, host_swap_mb, kosm_input, ..launch.clone() };
         if launch.secure_boot {
             let mut dirs = Vec::new();
             if let Some(qdir) = qemu.parent() {
@@ -495,6 +514,8 @@ impl Agent {
         for stale in [
             &launch.control_socket,
             &launch.input_socket,
+            &run_dir.join(launch::INPUT_RING_FILE),
+            &run_dir.join(launch::INPUT_WAKE_FILE),
             &launch.remote_socket,
             &launch.clipboard_socket,
             &launch.guest_agent_socket,
@@ -599,6 +620,8 @@ impl Agent {
         let status = child.wait();
         drop(webdav);
         let _ = fs::remove_file(run_dir.join(PID_FILE));
+        let _ = fs::remove_file(run_dir.join(launch::INPUT_RING_FILE));
+        let _ = fs::remove_file(run_dir.join(launch::INPUT_WAKE_FILE));
         let event = Event::Exited(ending::of_child(run_dir, status));
         self.share_stop(id);
         self.stop_vdec(id, run_dir);

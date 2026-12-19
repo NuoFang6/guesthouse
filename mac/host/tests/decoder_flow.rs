@@ -43,15 +43,19 @@ impl Support {
         Support(path)
     }
 
-    /// A Windows machine, the only kind with a decoder.
+    /// A Windows or Linux machine, both of which get the vdec helper.
     fn machine(&self, id: &str) {
+        self.machine_of_kind(id, "windows");
+    }
+
+    fn machine_of_kind(&self, id: &str, kind: &str) {
         let folder = self.0.join("Machines").join(id);
         fs::create_dir_all(&folder).unwrap();
         for file in ["code.fd", "vars.fd", "disk.img"] {
             fs::write(folder.join(file), b"").unwrap();
         }
         let json = format!(
-            r#"{{"name": "{id}", "kind": "windows", "cores": 2, "memory_mb": 512,
+            r#"{{"name": "{id}", "kind": "{kind}", "cores": 2, "memory_mb": 512,
                 "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd"}}"#
         );
         fs::write(folder.join("machine.json"), json).unwrap();
@@ -160,13 +164,14 @@ fn a_decoder_that_ends_is_followed_by_another_and_the_machine_runs_on() {
     let run = support.run("dec");
     let first = decoder(&run, None);
     let socket = run.join("vdec.sock");
-    assert_eq!(started(&run, 1), [format!("--socket {}", socket.display())]);
+    let expected = format!("--socket {} --vdec-service guesthouse.dec.vdec", socket.display());
+    assert_eq!(started(&run, 1), [expected.clone()]);
 
     let (sender, heard) = mpsc::channel();
     let _subscription = agent.subscribe(sender);
     assert!(process::terminate(&first));
     let second = decoder(&run, Some(&first));
-    assert_eq!(started(&run, 2), vec![format!("--socket {}", socket.display()); 2]);
+    assert_eq!(started(&run, 2), vec![expected; 2]);
     let log = log_with(&run, &format!("another takes its place, pid {}", second.pid));
     assert!(log.contains("guesthouse-vdec: connecting to"), "{log}");
     assert!(
@@ -283,4 +288,23 @@ fn a_new_agent_finds_the_decoder_again_and_follows_it_as_its_own() {
     qemu.wait().unwrap();
     wait_for("the second decoder to be ended", || gone(&second));
     wait_state(&agent, "decfound", "off");
+}
+
+#[test]
+fn linux_guests_also_spawn_the_vdec_helper_with_vm_scoped_mach_service() {
+    let support = Support::new();
+    support.machine_of_kind("fed", "linux");
+    let agent = support.agent();
+    assert!(op(&agent, "start", "fed").ok);
+    wait_state(&agent, "fed", "running");
+    let run = support.run("fed");
+    let dec = decoder(&run, None);
+    let socket = run.join("vdec.sock");
+    assert_eq!(
+        started(&run, 1),
+        [format!("--socket {} --vdec-service guesthouse.fed.vdec", socket.display())]
+    );
+    assert!(op(&agent, "shutdown", "fed").ok);
+    wait_state(&agent, "fed", "off");
+    wait_for("the linux decoder to be ended", || gone(&dec));
 }

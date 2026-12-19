@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Manages the per-VM `guesthouse-vdec` VideoToolbox decode helper for Windows guests, a helper
-//! record (`helper`). It connects to QEMU's socket by itself and tries again while it waits, so
-//! when it ends while its machine runs another takes its place, at most `RESTARTS_MOST` in
-//! `RESTART_WINDOW`. Past that video decode is off until the machine starts again; the machine
-//! runs on either way.
+//! Manages the per-VM `guesthouse-vdec` VideoToolbox decode helper for Windows and Linux guests,
+//! a helper record (`helper`). It connects to QEMU's socket by itself and tries again while it
+//! waits, and forwards zero-copy decoded `IOSurface`s to `guesthouse-pvg-host` over the VM-scoped
+//! Mach service `guesthouse.<id>.vdec`. When it ends while its machine runs another takes its
+//! place, at most `RESTARTS_MOST` in `RESTART_WINDOW`. Past that video decode is off until the
+//! machine starts again; the machine runs on either way.
 
 use super::helper::{Ends, Failed, Grace, Helper, Tracked};
 use super::{Agent, Slot};
@@ -21,7 +22,11 @@ const RESTARTS_MOST: usize = 3;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 
 pub(super) fn should_spawn(kind: &str) -> bool {
-    kind == launch::WINDOWS
+    kind == launch::WINDOWS || kind == launch::LINUX
+}
+
+pub(super) fn vdec_service_name(id: &str) -> String {
+    format!("guesthouse.{id}.vdec")
 }
 
 fn resolve_vdec(configured: Option<&Path>, signed: bool) -> Option<PathBuf> {
@@ -46,7 +51,12 @@ impl Agent {
             machine: id.to_owned(),
             run_dir: run_dir.to_path_buf(),
             program: Arc::new(move || resolve_vdec(configured.as_deref(), signed)),
-            args: vec!["--socket".into(), run_dir.join(VDEC_SOCKET_FILE).into()],
+            args: vec![
+                "--socket".into(),
+                run_dir.join(VDEC_SOCKET_FILE).into(),
+                "--vdec-service".into(),
+                vdec_service_name(id).into(),
+            ],
             log: VDEC_LOG_FILE,
             pid_file: VDEC_PID_FILE,
             // QEMU listens; the decoder connects.
@@ -62,7 +72,7 @@ impl Agent {
         }
     }
 
-    /// Starts `guesthouse-vdec` for Windows machines when the helper binary is available.
+    /// Starts `guesthouse-vdec` for Windows and Linux machines when the helper binary is available.
     pub(super) fn start_vdec(&self, id: &str, launch: &Launch) {
         if !should_spawn(&launch.kind) {
             return;
@@ -105,10 +115,12 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn vdec_spawns_only_for_windows_guests() {
+    fn vdec_spawns_for_windows_and_linux_guests() {
         assert!(should_spawn(launch::WINDOWS));
-        assert!(!should_spawn(launch::LINUX));
+        assert!(should_spawn(launch::LINUX));
         assert!(!should_spawn(""));
+        assert!(!should_spawn("other"));
+        assert_eq!(vdec_service_name("fedora"), "guesthouse.fedora.vdec");
     }
 
     #[test]

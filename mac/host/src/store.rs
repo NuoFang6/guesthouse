@@ -12,6 +12,21 @@ use std::path::{Path, PathBuf};
 
 /// The file in each machine's folder that holds its settings.
 pub const MACHINE_FILE: &str = "machine.json";
+/// Default metadata cache lifetime for Linux VirtIO-FS shares, in milliseconds.
+pub(crate) const DEFAULT_VIRTIOFS_CACHE_MS: u32 = 1000;
+pub(crate) const MAX_VIRTIOFS_CACHE_MS: u32 = 5000;
+
+fn deserialize_virtiofs_cache_ms<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<u32>, D::Error> {
+    let ms = Option::<u32>::deserialize(input)?;
+    if ms.is_some_and(|v| v > MAX_VIRTIOFS_CACHE_MS) {
+        return Err(serde::de::Error::custom(
+            "shared_folder_virtiofs_cache_ms must be between 0 and 5000",
+        ));
+    }
+    Ok(ms)
+}
 /// Settings are paths and choices. Disk images and firmware live in separate files.
 pub(crate) const MAX_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
 
@@ -185,8 +200,13 @@ struct Settings {
     #[serde(default)]
     tso: bool,
     /// Ask for a larger MTU on the private link between a Linux guest and QEMU.
-    #[serde(default)]
+    /// On by default for Linux NAT; set `"large_mtu": false` in `machine.json` to opt out.
+    #[serde(default = "default_on")]
     large_mtu: bool,
+    /// Use `virtio-blk-pci` with a dedicated non-polling IOThread (`sys-io`) for a Linux
+    /// machine's main boot disk (`bootindex=1`) instead of NVMe. Off by default.
+    #[serde(default)]
+    system_disk_virtio: bool,
     /// A Linux machine gives the memory its guest has free back to the Mac
     /// (`launch::BALLOON_DEVICE`). Off without the key; the app's Processor & Memory card sets it
     /// (`set_memory_give_back`).
@@ -211,6 +231,8 @@ struct Settings {
     /// Opt in to the experimental Mac VirtIO-FS device.
     #[serde(default)]
     shared_folder_virtiofs: bool,
+    #[serde(default, deserialize_with = "deserialize_virtiofs_cache_ms")]
+    shared_folder_virtiofs_cache_ms: Option<u32>,
     /// Only an explicit Read Only change on an existing VirtIO-FS share sets this.
     #[serde(default)]
     shared_folder_virtiofs_write: Option<VirtioFsFolder>,
@@ -309,6 +331,8 @@ pub struct Machine {
     pub host_swap_mb: Option<u64>,
     /// Whether a Linux machine's processors run in x86's memory ordering from its next start (`tso`).
     pub tso: bool,
+    /// Whether a Linux machine's main system disk uses `virtio-blk-pci` with a dedicated IOThread.
+    pub system_disk_virtio: bool,
     pub pause_on_sleep: bool,
     pub on_close: OnClose,
     /// The port the screen is shared on, once one has been chosen for this machine.
@@ -319,6 +343,10 @@ pub struct Machine {
     pub shared_folder_read_only: bool,
     /// Whether a Linux guest uses VirtIO-FS instead of 9p.
     pub shared_folder_virtiofs: bool,
+    /// Maximum age of cached VirtIO-FS metadata, in milliseconds (defaults to 1000 for VirtIO-FS).
+    pub shared_folder_virtiofs_cache_ms: u32,
+    #[serde(skip)]
+    pub(crate) shared_folder_virtiofs_cache_ms_explicit: bool,
     /// Whether this VirtIO-FS folder exposes project files to the guest.
     pub shared_folder_project_files: bool,
     #[serde(skip)]
@@ -362,6 +390,29 @@ impl Machine {
             return Err("The shared folder changed. Check the folder and try again.".into());
         }
         Ok(current.path)
+    }
+
+    /// Evaluates total host commitment (`memory_mb + hostmem_bar2 + host_swap_mb`) against
+    /// `host_ram_mb` (or macOS `hw.memsize` when `None`).
+    pub fn memory_budget(
+        &self,
+        qemu_supports_hostmem: bool,
+        host_ram_mb: Option<u64>,
+    ) -> crate::launch::MemoryBudget {
+        let host_mb =
+            host_ram_mb.unwrap_or_else(|| crate::telemetry::host_total_memory_bytes() / (1024 * 1024));
+        let env_override = std::env::var(crate::launch::HOSTMEM_ENV).ok();
+        let swap_mb = self.launch.as_ref().map_or(self.host_swap_mb.unwrap_or(0), |l| l.host_swap_mb);
+        let explicit = self.launch.as_ref().and_then(|l| (l.hostmem_mb > 0).then_some(l.hostmem_mb));
+        crate::launch::budget_for_launch_with_override(
+            &self.kind,
+            qemu_supports_hostmem,
+            self.memory_mb,
+            swap_mb,
+            explicit,
+            host_mb,
+            env_override.as_deref(),
+        )
     }
 }
 
@@ -429,11 +480,19 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
     let host_swap_mb =
         if settings.kind == crate::launch::LINUX { settings.host_swap_mb.filter(|&mb| mb > 0) } else { None };
     let tso = settings.kind == crate::launch::LINUX && settings.tso;
+    let system_disk_virtio = settings.kind == crate::launch::LINUX && settings.system_disk_virtio;
     let shared_folder = settings.shared_folder.filter(|path| !path.is_empty());
     let virtiofs_folder = shared_folder
         .as_deref()
         .filter(|_| settings.shared_folder_virtiofs && settings.kind == crate::launch::LINUX)
         .and_then(|path| VirtioFsFolder::resolve(path).ok());
+    let shared_folder_virtiofs_cache_ms_explicit =
+        virtiofs_folder.is_some() && settings.shared_folder_virtiofs_cache_ms.is_some();
+    let shared_folder_virtiofs_cache_ms = if virtiofs_folder.is_some() {
+        settings.shared_folder_virtiofs_cache_ms.unwrap_or(DEFAULT_VIRTIOFS_CACHE_MS)
+    } else {
+        0
+    };
     let shared_folder_project_files =
         virtiofs_folder.is_some() && virtiofs_folder == settings.shared_folder_virtiofs_project;
     let shared_folder_read_only = if settings.shared_folder_virtiofs {
@@ -488,12 +547,15 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         memory_give_back,
         host_swap_mb,
         tso,
+        system_disk_virtio,
         pause_on_sleep: settings.pause_on_sleep,
         on_close: settings.on_close,
         remote_port: settings.remote_port,
         shared_folder,
         shared_folder_read_only,
         shared_folder_virtiofs: settings.shared_folder_virtiofs,
+        shared_folder_virtiofs_cache_ms,
+        shared_folder_virtiofs_cache_ms_explicit,
         shared_folder_project_files,
         virtiofs_folder,
         share_address,
@@ -549,7 +611,7 @@ pub fn set_allow_mcp(machines: &Path, id: &str, on: bool) -> Result<(), String> 
 }
 
 mod linux_switches;
-pub use linux_switches::{set_host_swap_mb, set_memory_give_back, set_tso};
+pub use linux_switches::{set_host_swap_mb, set_memory_give_back, set_system_disk_virtio, set_tso};
 
 pub fn set_on_close(machines: &Path, id: &str, action: OnClose) -> Result<(), String> {
     update_settings_json(machines, id, |settings| {
@@ -604,8 +666,33 @@ pub fn set_share_virtiofs(machines: &Path, id: &str, enabled: bool) -> Result<()
             }
             if !enabled || !machine.shared_folder_virtiofs {
                 fields.remove("shared_folder_virtiofs_project");
+                fields.remove("shared_folder_virtiofs_cache_ms");
             }
             fields.remove("shared_folder_virtiofs_write");
+        }
+        Ok(())
+    })
+}
+
+/// Set the metadata cache lifetime for the selected VirtIO-FS share.
+pub(crate) fn set_share_cache_ms(machines: &Path, machine: &Machine, ms: u32) -> Result<(), String> {
+    if ms > MAX_VIRTIOFS_CACHE_MS {
+        return Err(format!("Share cache lifetime must be between 0 and {MAX_VIRTIOFS_CACHE_MS} ms."));
+    }
+    crate::snapshots::refuse_unless_stopped(machines, machine)?;
+    update_settings_json(machines, &machine.id, |settings| {
+        if settings["kind"] != crate::launch::LINUX
+            || settings["shared_folder_virtiofs"] != true
+            || settings["shared_folder"].as_str().is_none_or(str::is_empty)
+        {
+            return Err(
+                "Turn on VirtIO-FS for a Linux shared folder before setting a cache lifetime.".into(),
+            );
+        }
+        if ms == DEFAULT_VIRTIOFS_CACHE_MS {
+            settings.as_object_mut().unwrap().remove("shared_folder_virtiofs_cache_ms");
+        } else {
+            settings["shared_folder_virtiofs_cache_ms"] = ms.into();
         }
         Ok(())
     })
@@ -703,6 +790,7 @@ pub fn set_shared_folder(
         }
         fields.remove("shared_folder_virtiofs_write");
         fields.remove("shared_folder_virtiofs_project");
+        fields.remove("shared_folder_virtiofs_cache_ms");
     }
     settings["shared_folder_read_only"] = (virtiofs || read_only).into();
     crate::create::write_settings(Path::new(&machine.folder), &settings)
@@ -843,6 +931,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         } else {
             0
         },
+        kosm_input: false,
         kosm_rom: Some(folder.join(crate::launch::KOSM_ROM_FILE)).filter(|rom| rom.is_file()),
         hostmem_mb: 0,
         host_socket: run_dir.join("host.sock"),
@@ -851,6 +940,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         memory_mb: settings.memory_mb,
         disk: resolve(folder, &settings.disk),
         disk_flush: settings.disk_flush,
+        system_disk_virtio: settings.kind == crate::launch::LINUX && settings.system_disk_virtio,
         firmware_code: resolve(folder, code),
         firmware_vars: resolve(folder, vars),
         stick: settings.stick.as_deref().map(|path| resolve(folder, path)),

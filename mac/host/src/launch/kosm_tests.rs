@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Kosmodrom device, host-memory, host-swap, disc, and app-window launch tests.
+//! Kosmodrom device, host-memory, host-swap, disc, app-window, and Phase 12 launch tests.
 
 use super::*;
 
@@ -175,4 +175,167 @@ fn hostmem_and_host_swap_work_together_on_linux_without_moving_existing_slots() 
     let balloon_pos = args.iter().position(|a| a == BALLOON_DEVICE).unwrap();
     let hswap_pos = args.iter().position(|a| a.contains("id=hswap-blk")).unwrap();
     assert!(hswap_pos > balloon_pos);
+}
+
+#[test]
+fn system_disk_virtio_switches_linux_boot_disk_to_virtio_blk_with_iothread() {
+    let base = Launch { kind: LINUX.into(), cores: 4, ..launch() };
+    let nvme_args = qemu_args(&base);
+    let hd_pos = nvme_args.iter().position(|a| a.contains("if=none,id=hd,")).unwrap();
+    assert_eq!(nvme_args[hd_pos + 1], "-device");
+    assert_eq!(nvme_args[hd_pos + 2], "nvme,drive=hd,serial=win0,bootindex=1");
+    assert!(!nvme_args.iter().any(|a| a.contains("sys-io") || a.contains("sys-blk")));
+
+    for (cores, expected_queues) in [(0, 1), (1, 1), (2, 2), (4, 4), (8, 4)] {
+        let vm = Launch { cores, system_disk_virtio: true, ..base.clone() };
+        let args = qemu_args(&vm);
+        let pos = args.iter().position(|a| a.contains("if=none,id=hd,")).unwrap();
+        assert_eq!(args[pos + 1], "-object");
+        assert_eq!(args[pos + 2], "iothread,id=sys-io,poll-max-ns=0");
+        assert_eq!(args[pos + 3], "-device");
+        assert_eq!(
+            args[pos + 4],
+            format!(
+                "virtio-blk-pci,id=sys-blk,drive=hd,serial=win0,bootindex=1,num-queues={expected_queues},iothread=sys-io"
+            )
+        );
+        assert!(!args.iter().any(|a| a == "nvme,drive=hd,serial=win0,bootindex=1"));
+        // Remaining arguments after the boot disk device stay identical in order.
+        let base_for_cores = qemu_args(&Launch { cores, ..base.clone() });
+        let base_hd = base_for_cores.iter().position(|a| a.contains("if=none,id=hd,")).unwrap();
+        assert_eq!(&args[..=pos], &base_for_cores[..=base_hd]);
+        assert_eq!(&args[pos + 5..], &base_for_cores[base_hd + 3..]);
+    }
+
+    // Disk flush option is preserved on the drive backend with system_disk_virtio.
+    let full_flush =
+        qemu_args(&Launch { system_disk_virtio: true, disk_flush: DiskFlush::Full, ..base.clone() });
+    assert!(full_flush.iter().any(|a| a.contains("id=hd,") && a.ends_with(",discard=unmap,file.full-fsync=on")));
+
+    // Non-Linux machines ignore system_disk_virtio and stay on NVMe.
+    for kind in [WINDOWS, "Linux", "other"] {
+        let other = Launch { kind: kind.into(), system_disk_virtio: true, ..launch() };
+        let args = qemu_args(&other);
+        assert!(args.contains(&"nvme,drive=hd,serial=win0,bootindex=1".into()), "{kind}");
+        assert!(!args.iter().any(|a| a.contains("sys-io") || a.contains("sys-blk")), "{kind}");
+    }
+}
+
+#[test]
+fn unified_ram_budget_scales_auto_hostmem_on_16gb_macs_and_flags_overcommit() {
+    // 16 GiB Mac (safe budget = 12288 MiB): 8 GiB guest caps auto BAR 2 to 1024 MiB.
+    let compact = budget_for_launch_with_override(LINUX, true, 8192, 0, None, COMPACT_HOST_RAM_MB, None);
+    assert_eq!(compact.safe_budget_mb, 12288);
+    assert_eq!(compact.hostmem_bar2_mb, 1024);
+    assert_eq!(compact.total_committed_mb, 9216);
+    assert!(compact.hostmem_scaled);
+    assert!(!compact.overcommitted);
+    assert!(compact.log_line("fed").unwrap().contains("scaled_hostmem_mb=1024"));
+
+    // Tight guest RAM headroom (11.5 GiB guest => 512 MiB left) scales BAR 2 to 512 MiB.
+    let tight = budget_for_launch_with_override(LINUX, true, 11776, 0, None, COMPACT_HOST_RAM_MB, None);
+    assert_eq!(tight.hostmem_bar2_mb, 512);
+    assert_eq!(tight.total_committed_mb, 12288);
+    assert!(tight.hostmem_scaled);
+    assert!(!tight.overcommitted);
+
+    // 10 GiB guest + 4 GiB lazy host swap keeps BAR 2 active at 1024 MiB while warning on overcommit.
+    let swap_heavy =
+        budget_for_launch_with_override(LINUX, true, 10240, 4096, None, COMPACT_HOST_RAM_MB, None);
+    assert_eq!(swap_heavy.hostmem_bar2_mb, 1024);
+    assert_eq!(swap_heavy.total_committed_mb, 15360);
+    assert!(swap_heavy.hostmem_scaled);
+    assert!(swap_heavy.overcommitted);
+    assert!(swap_heavy.log_line("fed").unwrap().contains("warning=overcommitted"));
+
+    // Zero guest headroom floors automatic BAR 2 at MIN_AUTO_HOSTMEM_MB (512 MiB) and warns.
+    let over = budget_for_launch_with_override(LINUX, true, 12288, 2048, None, COMPACT_HOST_RAM_MB, None);
+    assert_eq!(over.hostmem_bar2_mb, MIN_AUTO_HOSTMEM_MB);
+    assert_eq!(over.total_committed_mb, 14848);
+    assert!(over.hostmem_scaled);
+    assert!(over.overcommitted);
+    assert!(over.log_line("fed").unwrap().contains("warning=overcommitted"));
+
+    // Explicit GUESTHOUSE_HOSTMEM_MB is always respected even on a 16 GiB Mac, while still warning.
+    let forced =
+        budget_for_launch_with_override(LINUX, true, 10240, 2048, None, COMPACT_HOST_RAM_MB, Some("2048"));
+    assert_eq!(forced.hostmem_bar2_mb, 2048);
+    assert_eq!(forced.total_committed_mb, 14336);
+    assert!(!forced.hostmem_scaled);
+    assert!(forced.overcommitted);
+
+    // Explicit 0 disables BAR 2 without marking scaled.
+    let off = budget_for_launch_with_override(LINUX, true, 8192, 0, None, COMPACT_HOST_RAM_MB, Some("0"));
+    assert_eq!(off.hostmem_bar2_mb, 0);
+    assert!(!off.hostmem_scaled);
+    assert_eq!(off.log_line("fed"), None);
+
+    // 32 GiB Mac keeps full 2048 MiB default when plenty of headroom exists.
+    let large = budget_for_launch_with_override(LINUX, true, 10240, 4096, None, 32 * 1024, None);
+    assert_eq!(large.hostmem_bar2_mb, DEFAULT_HOSTMEM_MB);
+    assert_eq!(large.total_committed_mb, 16384);
+    assert!(!large.hostmem_scaled);
+    assert!(!large.overcommitted);
+    assert_eq!(large.log_line("fed"), None);
+
+    // Windows never gets BAR 2 hostmem; unknown host RAM (0) falls back to DEFAULT_HOSTMEM_MB.
+    let win = budget_for_launch_with_override(WINDOWS, true, 8192, 0, None, COMPACT_HOST_RAM_MB, None);
+    assert_eq!(win.hostmem_bar2_mb, 0);
+    assert!(!win.hostmem_scaled);
+    let unknown = budget_for_launch_with_override(LINUX, true, 8192, 0, None, 0, None);
+    assert_eq!(unknown.hostmem_bar2_mb, DEFAULT_HOSTMEM_MB);
+    assert!(!unknown.overcommitted);
+}
+
+#[test]
+fn kosm_input_attaches_virtio_input_and_ring_for_linux_without_moving_pci_slots() {
+    assert!(kosm_input_with_override(LINUX, true, None));
+    assert!(kosm_input_with_override(LINUX, true, Some("1")));
+    assert!(!kosm_input_with_override(LINUX, true, Some("0")));
+    assert!(!kosm_input_with_override(LINUX, true, Some("false")));
+    assert!(!kosm_input_with_override(LINUX, true, Some("off")));
+    assert!(!kosm_input_with_override(LINUX, false, None));
+    assert!(!kosm_input_with_override(WINDOWS, true, None));
+    assert!(!kosm_input_with_override("other", true, None));
+
+    let linux = Launch {
+        kind: LINUX.into(),
+        memory_give_back: true,
+        host_swap_mb: 2048,
+        ..launch()
+    };
+    let without = qemu_args(&linux);
+    let with_kosm = qemu_args(&Launch { kosm_input: true, ..linux.clone() });
+
+    // UEFI usb-kbd and QMP input.sock fallback stay present; usb-tablet and usb-mouse are omitted.
+    assert!(with_kosm.contains(&"usb-kbd".into()));
+    assert!(!with_kosm.contains(&"usb-tablet".into()));
+    assert!(!with_kosm.contains(&RELATIVE_MOUSE.into()));
+    assert!(with_kosm.iter().any(|a| a == "unix:/s/Run/win/input.sock,server,nowait"));
+
+    // VirtIO input devices and guesthouse-input-ring are appended after hswap so no PCI slot shifts.
+    let hswap_pos = with_kosm.iter().position(|a| a.contains("id=hswap-blk")).unwrap();
+    let kbd_pos = with_kosm.iter().position(|a| a == VIRTIO_KEYBOARD).unwrap();
+    let mouse_pos = with_kosm.iter().position(|a| a == VIRTIO_MOUSE).unwrap();
+    let tablet_pos = with_kosm.iter().position(|a| a == VIRTIO_TABLET).unwrap();
+    let ring_pos = with_kosm
+        .iter()
+        .position(|a| a == "guesthouse-input-ring,id=kosm-input,path=/s/Run/win/input.ring")
+        .unwrap();
+    assert!(kbd_pos > hswap_pos && mouse_pos > kbd_pos && tablet_pos > mouse_pos && ring_pos > tablet_pos);
+
+    // Every existing PCI device keeps its exact relative ordering before kosm-input.
+    let pci_before = |args: &[String]| -> Vec<String> {
+        args.windows(2)
+            .filter(|w| w[0] == "-device" && !w[1].starts_with("usb-") && !w[1].starts_with("virtio-keyboard") && !w[1].starts_with("virtio-mouse") && !w[1].starts_with("virtio-tablet"))
+            .map(|w| w[1].clone())
+            .collect()
+    };
+    assert_eq!(pci_before(&without), pci_before(&with_kosm));
+
+    // Windows never gets kosm-input even if the flag is set.
+    let win = qemu_args(&Launch { kind: WINDOWS.into(), kosm_input: true, ..launch() });
+    assert!(win.contains(&"usb-tablet".into()));
+    assert!(win.contains(&RELATIVE_MOUSE.into()));
+    assert!(!win.iter().any(|a| a.contains("guesthouse-input-ring") || a.contains("virtio-mouse")));
 }

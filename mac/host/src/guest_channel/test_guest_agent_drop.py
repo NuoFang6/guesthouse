@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -131,6 +132,71 @@ class DropTests(unittest.TestCase):
             request("drop_chunk", data="YWJj"),
         )
         self.assertFalse(replies[-1]["ok"])
+        self.assertEqual(list(self.desktop.iterdir()), [])
+
+    def test_binary_stream_fragmented_and_coalesced_exact_sha256(self):
+        payload = bytes((i * 37 + 11) % 256 for i in range(600_000))
+        checksum = hashlib.sha256(payload).hexdigest()
+        stream = bytearray()
+        stream += request("hello")
+        stream += request("drop_begin", name="photo.bin", bytes=len(payload), drop_bin=1)
+        for off in range(0, len(payload), 131_072):
+            part = payload[off:off + 131_072]
+            stream += struct.pack("<I", len(part)) + part
+        stream += struct.pack("<I", 0)
+        stream += request("drop_end", sha256=checksum)
+        # Fragment awkwardly across 4-byte headers, payloads, and JSON boundaries.
+        pieces = [bytes(stream[i:i + 4099]) for i in range(0, len(stream), 4099)]
+        replies = self.exchange(*pieces)
+        self.assertEqual(replies[0]["drop_bin"], 1)
+        self.assertEqual(replies[0]["drop_stream"], 1)
+        self.assertTrue(all(r["ok"] for r in replies))
+        self.assertEqual(replies[-1]["name"], "photo.bin")
+        self.assertEqual((self.desktop / "photo.bin").read_bytes(), payload)
+
+    def test_binary_stream_zero_byte_file_and_cancel_and_reconnect_recovery(self):
+        empty_sha = hashlib.sha256(b"").hexdigest()
+        replies = self.exchange(
+            request("drop_begin", name="zero.bin", bytes=0, drop_bin=1)
+            + struct.pack("<I", 0)
+            + request("drop_end", sha256=empty_sha),
+        )
+        self.assertTrue(all(r["ok"] for r in replies))
+        self.assertEqual((self.desktop / "zero.bin").read_bytes(), b"")
+
+        # Cancelled mid-file via 0-length sentinel leaves no partial file.
+        replies = self.exchange(
+            request("drop_begin", name="cancelled.bin", bytes=100, drop_bin=1)
+            + struct.pack("<I", 4) + b"abcd"
+            + struct.pack("<I", 0)
+            + request("hello"),
+        )
+        self.assertEqual(replies[0], {"ok": True})
+        self.assertEqual(replies[1]["drop_bin"], 1)
+        self.assertFalse(self.drops.active)
+        self.assertEqual([p.name for p in self.desktop.iterdir()], ["zero.bin"])
+
+        # Abrupt reconnect with immediate JSON hello at chunk boundary recovers cleanly.
+        replies = self.exchange(
+            request("drop_begin", name="abrupt.bin", bytes=100, drop_bin=1)
+            + struct.pack("<I", 4) + b"abcd"
+            + request("hello"),
+        )
+        self.assertEqual(replies[0], {"ok": True})
+        self.assertEqual(replies[1]["drop_bin"], 1)
+        self.assertFalse(self.drops.active)
+
+    def test_binary_stream_byte_limit_overflow_fails_cleanly_on_drop_end(self):
+        replies = self.exchange(
+            request("drop_begin", name="over.bin", bytes=4, drop_bin=1)
+            + struct.pack("<I", 6) + b"abcdef"
+            + struct.pack("<I", 0)
+            + request("drop_end", sha256=hashlib.sha256(b"abcdef").hexdigest()),
+        )
+        self.assertTrue(replies[0]["ok"])
+        self.assertFalse(replies[1]["ok"])
+        self.assertIn("byte limit", replies[1]["error"])
+        self.assertFalse(self.drops.active)
         self.assertEqual(list(self.desktop.iterdir()), [])
 
 
