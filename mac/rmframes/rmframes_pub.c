@@ -576,13 +576,21 @@ uint32_t rmf_pub_set_slots_format(rmf_pub *pub, IOSurfaceRef const *surfaces,
     return job->generation;
 }
 
-int rmf_pub_acquire(rmf_pub *pub, uint32_t *generation)
+int rmf_pub_acquire_range(rmf_pub *pub, uint32_t first_slot, uint32_t end_slot,
+                          uint32_t *generation)
 {
     uint32_t count = atomic_load(&pub->slot_count);
-    uint32_t start = atomic_load(&pub->next);
+    if (end_slot > count) {
+        end_slot = count;
+    }
+    if (first_slot >= end_slot) {
+        return -1;
+    }
+    uint32_t span = end_slot - first_slot;
+    uint32_t start = atomic_load(&pub->next) % span;
 
-    for (uint32_t k = 0; k < count; k++) {
-        uint32_t slot = (start + k) % count;
+    for (uint32_t k = 0; k < span; k++) {
+        uint32_t slot = first_slot + ((start + k) % span);
         uint32_t old = atomic_load(&pub->holders[slot]);
 
         /* The queue may mark the slot meanwhile; then it is not free. */
@@ -590,13 +598,43 @@ int rmf_pub_acquire(rmf_pub *pub, uint32_t *generation)
             if (atomic_compare_exchange_weak(&pub->holders[slot], &old,
                                              RMF_DRAWING)) {
                 atomic_fetch_add(&pub->drawn[slot], 1);
-                atomic_store(&pub->next, slot + 1);
+                atomic_store(&pub->next, (start + k + 1) % span);
                 *generation = atomic_load(&pub->generation);
                 return (int)slot;
             }
         }
     }
     return -1;
+}
+
+int rmf_pub_acquire(rmf_pub *pub, uint32_t *generation)
+{
+    return rmf_pub_acquire_range(pub, 0, RMF_MAX_SLOTS, generation);
+}
+
+int rmf_pub_acquire_slot(rmf_pub *pub, int slot, uint32_t *generation)
+{
+    uint32_t count = atomic_load(&pub->slot_count);
+    if (slot < 0 || (uint32_t)slot >= count) {
+        return -1;
+    }
+    uint32_t old = 0;
+    if (!atomic_compare_exchange_strong(&pub->holders[slot], &old,
+                                        RMF_DRAWING)) {
+        return -1;
+    }
+    atomic_fetch_add(&pub->drawn[slot], 1);
+    *generation = atomic_load(&pub->generation);
+    return slot;
+}
+
+bool rmf_pub_slot_in_use(rmf_pub *pub, int slot)
+{
+    uint32_t count = atomic_load(&pub->slot_count);
+    if (slot < 0 || (uint32_t)slot >= count) {
+        return false;
+    }
+    return atomic_load(&pub->holders[slot]) != 0;
 }
 
 void rmf_pub_publish(rmf_pub *pub, uint32_t generation, int slot,

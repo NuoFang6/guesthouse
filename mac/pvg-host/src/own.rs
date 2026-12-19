@@ -29,14 +29,25 @@ unsafe extern "C" {
         signal_value: u64,
         ready: Option<extern "C" fn(*mut c_void)>,
         ready_context: *mut c_void,
-        done: extern "C" fn(*mut c_void, bool),
+        done: extern "C" fn(*mut c_void, bool, u64),
+        done_context: *mut c_void,
+    ) -> i32;
+    fn pvg_own_show_direct(
+        queue: *mut c_void,
+        wait_event: *mut c_void,
+        wait_value: u64,
+        event: *mut c_void,
+        signal_value: u64,
+        ready: Option<extern "C" fn(*mut c_void)>,
+        ready_context: *mut c_void,
+        done: extern "C" fn(*mut c_void, bool, u64),
         done_context: *mut c_void,
     ) -> i32;
 }
 
-/// Run right before a copy is committed, and when the GPU is done with it.
+/// Run right before a copy is committed, and when the GPU is done with it (completed, gpu_ns).
 pub type Ready = Box<dyn FnOnce() + Send>;
-pub type Done = Box<dyn FnOnce(bool) + Send>;
+pub type Done = Box<dyn FnOnce(bool, u64) + Send>;
 
 extern "C" fn ready(context: *mut c_void) {
     // SAFETY: the context is the box `Queue::show` leaked for this one call.
@@ -44,10 +55,10 @@ extern "C" fn ready(context: *mut c_void) {
     ready();
 }
 
-extern "C" fn done(context: *mut c_void, completed: bool) {
+extern "C" fn done(context: *mut c_void, completed: bool, gpu_ns: u64) {
     // SAFETY: as in `ready`.
     let done = unsafe { Box::from_raw(context.cast::<Done>()) };
-    done(completed);
+    done(completed, gpu_ns);
 }
 
 /// A texture of the library's over a surface it keeps, held once. It holds the surface's pages:
@@ -108,6 +119,36 @@ impl Drop for WaitEvent {
     }
 }
 
+/// A helper-owned `IOSurfaceRef` backing a scanout surface for zero-copy direct export.
+pub struct IoSurface(*mut c_void);
+
+// SAFETY: an `IOSurfaceRef` is reference-counted and thread-safe to retain/release/pass.
+unsafe impl Send for IoSurface {}
+// SAFETY: as above; nothing mutates the surface handle through `&IoSurface`.
+unsafe impl Sync for IoSurface {}
+
+impl IoSurface {
+    /// Takes over the retained `IOSurfaceRef` from `kosm_host_own_surface_iosurface`; `None` for null.
+    ///
+    /// # Safety
+    ///
+    /// `surface` is null or an `IOSurfaceRef` retained once for the caller.
+    pub unsafe fn from_retained(surface: *mut c_void) -> Option<Self> {
+        (!surface.is_null()).then_some(Self(surface))
+    }
+
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for IoSurface {
+    fn drop(&mut self) {
+        // SAFETY: the hold is this value's own.
+        unsafe { pvg_own_release(self.0) };
+    }
+}
+
 /// A command queue for the copies, on the system's default Metal device.
 pub struct Queue(*mut c_void);
 
@@ -161,6 +202,54 @@ impl Queue {
                 self.0,
                 from.0,
                 texture,
+                wait_event,
+                wait_value,
+                event,
+                signal_value,
+                (!raw_ready.is_null()).then_some(ready as extern "C" fn(*mut c_void)),
+                raw_ready,
+                done,
+                raw_done,
+            )
+        };
+        if outcome == 0 {
+            return Showing::Committed;
+        }
+        // SAFETY: nothing was committed, so neither box was handed on.
+        unsafe {
+            if !raw_ready.is_null() {
+                drop(Box::from_raw(raw_ready.cast::<Ready>()));
+            }
+            drop(Box::from_raw(raw_done.cast::<Done>()));
+        }
+        if outcome == 3 { Showing::Failed } else { Showing::Refused }
+    }
+
+    /// Zero-copy fence handoff on the export GPU queue: waits on `wait` and optionally signals
+    /// `event` without encoding any GPU blit or pixel copy.
+    ///
+    /// # Safety
+    ///
+    /// `event` if given must be a live `MTLSharedEvent` staying alive until `when_done` runs.
+    pub unsafe fn show_direct(
+        &self,
+        wait: Option<(&WaitEvent, u64)>,
+        event: Option<(*mut c_void, u64, Ready)>,
+        when_done: Done,
+    ) -> Showing {
+        let raw_done = Box::into_raw(Box::new(when_done)).cast();
+        let (wait_event, wait_value) = match wait {
+            Some((wait_ev, val)) if val > 0 => (wait_ev.as_ptr(), val),
+            _ => (std::ptr::null_mut(), 0),
+        };
+        let (event, signal_value, raw_ready): (_, _, *mut c_void) = match event {
+            Some((event, value, ready)) => (event, value, Box::into_raw(Box::new(ready)).cast()),
+            None => (std::ptr::null_mut(), 0, std::ptr::null_mut()),
+        };
+        // SAFETY: `self.0` and events are valid for the duration of the committed command buffer.
+        let outcome = unsafe {
+            pvg_own_show_direct(
+                self.0,
                 wait_event,
                 wait_value,
                 event,

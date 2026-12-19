@@ -108,6 +108,14 @@ pub fn offered() -> Option<Taker> {
     }
 }
 
+/// Resolves optional zero-copy video decode IOSurface bind/unbind hooks from the offered dylib.
+pub fn vdec_hooks(taker: &Taker) -> Option<crate::vdec_import::KosmVdecHooks> {
+    match taker {
+        Taker::Dylib(path) => dylib::vdec_hooks(path),
+        Taker::Stub => None,
+    }
+}
+
 /// The consumer that runs: dropped, it stops.
 enum Consumer {
     Stub(#[allow(dead_code)] stub::Running),

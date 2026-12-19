@@ -33,15 +33,37 @@ enum {
    // All a SLOTS message carries, as QEMU's frame-export has: rmhost holds up to four (one kept
    // for a viewer, two in its encoder, one waiting), the app up to three, and one is drawn.
    SLOTS = RMF_MAX_SLOTS,
+   // Up to half the rmframes slots can map helper-owned zero-copy scanout IOSurfaces directly,
+   // reserving the remaining slots for fallback GPU blits.
+   MAX_DIRECT_SLOTS = 4,
    BYTES_PER_PIXEL = 4,
+   DIRECT_INCOMPATIBLE = -1,
+   DIRECT_NEEDS_REGISTER = -2,
 };
 
 @interface PVGExport : NSObject {
  @public
    rmf_pub *publisher;
+   // Live slot table passed to rmframes (non-owning views of direct_surfaces + blit_surfaces).
    IOSurfaceRef surfaces[SLOTS];
    id<MTLTexture> textures[SLOTS];
    uint32_t count;
+   // Owned fallback blit surfaces allocated at resize.
+   IOSurfaceRef blit_surfaces[SLOTS];
+   id<MTLTexture> blit_textures[SLOTS];
+   uint32_t blit_count;
+   // Owned references to helper-owned zero-copy IOSurfaces mapped into slots [0, direct_count).
+   IOSurfaceRef direct_surfaces[MAX_DIRECT_SLOTS];
+   uint32_t direct_ids[MAX_DIRECT_SLOTS];
+   uint32_t direct_mappings[MAX_DIRECT_SLOTS];
+   bool direct_forgotten[MAX_DIRECT_SLOTS];
+   uint32_t direct_count;
+   uint32_t direct_evict_cursor;
+   uint32_t cur_width;
+   uint32_t cur_height;
+   uint32_t cur_rmf_format;
+   uint32_t cur_bpp;
+   CFStringRef cur_color_space;
    NSString *service_name;
    id<MTLSharedEvent> shared_event;
    NSXPCConnection *broker_conn;
@@ -63,8 +85,12 @@ enum {
       [broker_conn invalidate];
       broker_conn = nil;
    }
-   for (uint32_t i = 0; i < count; ++i)
-      CFRelease(surfaces[i]);
+   for (uint32_t i = 0; i < direct_count; ++i)
+      if (direct_surfaces[i])
+         CFRelease(direct_surfaces[i]);
+   for (uint32_t i = 0; i < blit_count; ++i)
+      if (blit_surfaces[i])
+         CFRelease(blit_surfaces[i]);
    if (publisher)
       rmf_pub_close(publisher);
 }
@@ -211,6 +237,27 @@ new_surface(uint32_t width, uint32_t height, uint32_t rmf_format, uint32_t bpp, 
    return surface;
 }
 
+static void
+rebuild_slot_table(PVGExport *export)
+{
+   uint32_t total = 0;
+   for (uint32_t i = 0; i < export->direct_count && total < SLOTS; ++i) {
+      export->surfaces[total] = export->direct_surfaces[i];
+      export->textures[total] = nil;
+      total++;
+   }
+   for (uint32_t i = 0; i < export->blit_count && total < SLOTS; ++i) {
+      export->surfaces[total] = export->blit_surfaces[i];
+      export->textures[total] = export->blit_textures[i];
+      total++;
+   }
+   for (uint32_t i = total; i < SLOTS; ++i) {
+      export->surfaces[i] = NULL;
+      export->textures[i] = nil;
+   }
+   export->count = total;
+}
+
 // New slots for a picture of this size and format, on the display's Metal device and with the
 // usage its frames need, announced to the reader with a new generation. Slots of the old size or
 // format are not handed out again; a reader that still holds one keeps its own reference to the
@@ -227,12 +274,31 @@ pvg_export_resize(void *opaque, void *opaque_metal, uint64_t usage, uint32_t wid
    CFStringRef color_space = kCGColorSpaceSRGB;
    surface_spec_for_format(format, &rmf_format, &mtl_format, &bpp, &color_space);
    @autoreleasepool {
-      for (uint32_t i = 0; i < export->count; ++i) {
-         export->textures[i] = nil;
-         CFRelease(export->surfaces[i]);
-         export->surfaces[i] = NULL;
+      for (uint32_t i = 0; i < export->direct_count; ++i) {
+         if (export->direct_surfaces[i]) {
+            CFRelease(export->direct_surfaces[i]);
+            export->direct_surfaces[i] = NULL;
+         }
+         export->direct_ids[i] = 0;
+         export->direct_mappings[i] = 0;
+         export->direct_forgotten[i] = false;
       }
+      export->direct_count = 0;
+      export->direct_evict_cursor = 0;
+      for (uint32_t i = 0; i < export->blit_count; ++i) {
+         export->blit_textures[i] = nil;
+         if (export->blit_surfaces[i]) {
+            CFRelease(export->blit_surfaces[i]);
+            export->blit_surfaces[i] = NULL;
+         }
+      }
+      export->blit_count = 0;
       export->count = 0;
+      export->cur_width = width;
+      export->cur_height = height;
+      export->cur_rmf_format = rmf_format;
+      export->cur_bpp = bpp;
+      export->cur_color_space = color_space;
       if (width && height) {
          MTLTextureDescriptor *descriptor =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mtl_format
@@ -250,11 +316,12 @@ pvg_export_resize(void *opaque, void *opaque_metal, uint64_t usage, uint32_t wid
                   CFRelease(surface);
                break;
             }
-            export->surfaces[i] = surface;
-            export->textures[i] = texture;
-            export->count++;
+            export->blit_surfaces[i] = surface;
+            export->blit_textures[i] = texture;
+            export->blit_count++;
          }
       }
+      rebuild_slot_table(export);
       rmf_pub_set_slots_format(export->publisher, export->surfaces, export->count, width, height,
                                rmf_format);
       if (!export->shared_event && metal && export->service_name.length) {
@@ -268,17 +335,128 @@ pvg_export_resize(void *opaque, void *opaque_metal, uint64_t usage, uint32_t wid
    }
 }
 
-// A slot no reader holds, now the caller's to draw into: its texture, its number and its
-// generation. NULL when readers hold every slot. With no reader there the slot keeps the newest
-// frame for one that comes later, which rmframes then sends it.
+// Checks whether `opaque_surface` is compatible with the current export geometry/format and
+// whether it is already mapped into a direct zero-copy slot.
+// Returns >= 0 (slot index) if ready, DIRECT_NEEDS_REGISTER (-2) if compatible but not yet mapped,
+// or DIRECT_INCOMPATIBLE (-1) if it must use the GPU-blit fallback.
+int32_t
+pvg_export_check_direct(void *opaque, void *opaque_surface, uint32_t width, uint32_t height,
+                        uint32_t format)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   IOSurfaceRef surface = (IOSurfaceRef)opaque_surface;
+   if (!export || !surface || export->count == 0 || export->blit_count < 2)
+      return DIRECT_INCOMPATIBLE;
+   uint32_t rmf_format = RMF_FORMAT_BGRA;
+   MTLPixelFormat mtl_format = MTLPixelFormatBGRA8Unorm;
+   uint32_t bpp = BYTES_PER_PIXEL;
+   CFStringRef color_space = kCGColorSpaceSRGB;
+   surface_spec_for_format(format, &rmf_format, &mtl_format, &bpp, &color_space);
+   if (width != export->cur_width || height != export->cur_height ||
+       rmf_format != export->cur_rmf_format || bpp != export->cur_bpp)
+      return DIRECT_INCOMPATIBLE;
+   if (IOSurfaceGetWidth(surface) != width || IOSurfaceGetHeight(surface) != height ||
+       IOSurfaceGetBytesPerElement(surface) != bpp ||
+       IOSurfaceGetPixelFormat(surface) != rmf_format || IOSurfaceGetPlaneCount(surface) > 1)
+      return DIRECT_INCOMPATIBLE;
+   uint32_t sid = IOSurfaceGetID(surface);
+   if (!sid)
+      return DIRECT_INCOMPATIBLE;
+   for (uint32_t i = 0; i < export->direct_count; ++i) {
+      if (export->direct_ids[i] == sid)
+         return (int32_t)i;
+   }
+   return DIRECT_NEEDS_REGISTER;
+}
+
+// Maps a compatible helper-owned IOSurface into a direct zero-copy slot and announces the updated
+// slot table as a new rmframes generation. Caller must drain all in-flight exports first.
+int32_t
+pvg_export_register_direct(void *opaque, void *opaque_surface, uint32_t mapping_id)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   IOSurfaceRef surface = (IOSurfaceRef)opaque_surface;
+   if (!export || !surface || export->count == 0)
+      return DIRECT_INCOMPATIBLE;
+   uint32_t sid = IOSurfaceGetID(surface);
+   if (!sid)
+      return DIRECT_INCOMPATIBLE;
+   for (uint32_t i = 0; i < export->direct_count; ++i) {
+      if (export->direct_ids[i] == sid) {
+         export->direct_mappings[i] = mapping_id;
+         export->direct_forgotten[i] = false;
+         return (int32_t)i;
+      }
+   }
+   if (export->cur_color_space)
+      IOSurfaceSetValue(surface, kIOSurfaceColorSpace, export->cur_color_space);
+   uint32_t idx = 0;
+   if (export->direct_count < MAX_DIRECT_SLOTS) {
+      idx = export->direct_count++;
+   } else {
+      bool found = false;
+      for (uint32_t i = 0; i < export->direct_count; ++i) {
+         if (export->direct_forgotten[i]) {
+            idx = i;
+            found = true;
+            break;
+         }
+      }
+      if (!found)
+         idx = export->direct_evict_cursor++ % MAX_DIRECT_SLOTS;
+      if (export->direct_surfaces[idx])
+         CFRelease(export->direct_surfaces[idx]);
+   }
+   export->direct_surfaces[idx] = (IOSurfaceRef)CFRetain(surface);
+   export->direct_ids[idx] = sid;
+   export->direct_mappings[idx] = mapping_id;
+   export->direct_forgotten[idx] = false;
+   rebuild_slot_table(export);
+   rmf_pub_set_slots_format(export->publisher, export->surfaces, export->count,
+                            export->cur_width, export->cur_height, export->cur_rmf_format);
+   return (int32_t)idx;
+}
+
+void
+pvg_export_forget_direct(void *opaque, uint32_t mapping_id)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   if (!export)
+      return;
+   for (uint32_t i = 0; i < export->direct_count; ++i) {
+      if (export->direct_mappings[i] == mapping_id)
+         export->direct_forgotten[i] = true;
+   }
+}
+
+// Acquires a registered direct zero-copy slot if uncontended by rmframes readers and in-flight
+// exports. Note: do NOT reject on IOSurfaceIsInUse() here because the producer's own in-flight
+// Metal render pass (synchronized via wait_event/wait_value) increments the kernel IOSurface use
+// count while executing; rmframes readers already hold their slot bit until WindowServer/Metal
+// release completes.
+bool
+pvg_export_acquire_direct(void *opaque, int32_t slot, uint32_t *generation)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   if (!export || slot < 0 || (uint32_t)slot >= export->direct_count)
+      return false;
+   if (!export->surfaces[slot])
+      return false;
+   return rmf_pub_acquire_slot(export->publisher, slot, generation) == slot;
+}
+
+// A fallback blit slot no reader holds, now the caller's to draw into: its texture, its number and
+// its generation. Restricted to [direct_count, count) so fallback blits never overwrite direct
+// helper-owned scanout surfaces. NULL when readers hold every blit slot.
 void *
 pvg_export_acquire(void *opaque, int32_t *slot, uint32_t *generation)
 {
    PVGExport *export = (__bridge PVGExport *)opaque;
-   int taken = rmf_pub_acquire(export->publisher, generation);
+   int taken = rmf_pub_acquire_range(export->publisher, export->direct_count, export->count,
+                                     generation);
    if (taken < 0)
       return NULL;
-   if ((uint32_t)taken >= export->count) {
+   if ((uint32_t)taken >= export->count || !export->textures[taken]) {
       rmf_pub_cancel(export->publisher, *generation, taken);
       return NULL;
    }
@@ -503,7 +681,7 @@ int
 pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture,
                      void *opaque_wait_event, uint64_t wait_value, void *opaque_event,
                      uint64_t signal_value, void (*ready)(void *context), void *ready_context,
-                     void (*done)(void *context, bool completed), void *done_context)
+                     void (*done)(void *context, bool completed, uint64_t gpu_ns), void *done_context)
 {
    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)opaque_queue;
    id<MTLTexture> from = (__bridge id<MTLTexture>)opaque_from;
@@ -543,7 +721,49 @@ pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture
          if (event && signal_value > 0)
             [commands encodeSignalEvent:event value:signal_value];
          [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-            done(done_context, completed.status == MTLCommandBufferStatusCompleted);
+            double dt = completed.GPUEndTime - completed.GPUStartTime;
+            uint64_t gpu_ns = (dt > 0.0 && completed.GPUStartTime > 0.0) ? (uint64_t)(dt * 1e9) : 0;
+            done(done_context, completed.status == MTLCommandBufferStatusCompleted, gpu_ns);
+         }];
+         if (ready)
+            ready(ready_context);
+         [commands commit];
+         return OWN_COMMITTED;
+      } @catch (id thrown) {
+         return OWN_FAILED;
+      }
+   }
+}
+
+// Zero-copy direct publish fence handoff: waits on `wait_event` (producer GPU completion) and
+// optionally signals `event` (export GPU-sync reader event) with ZERO blit encoder and ZERO pixel
+// copies. Returns OWN_COMMITTED if committed; otherwise neither `ready` nor `done` is called.
+int
+pvg_own_show_direct(void *opaque_queue, void *opaque_wait_event, uint64_t wait_value,
+                    void *opaque_event, uint64_t signal_value, void (*ready)(void *context),
+                    void *ready_context, void (*done)(void *context, bool completed, uint64_t gpu_ns),
+                    void *done_context)
+{
+   id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)opaque_queue;
+   id<MTLSharedEvent> wait_event = (__bridge id<MTLSharedEvent>)opaque_wait_event;
+   id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>)opaque_event;
+   @autoreleasepool {
+      @try {
+         if (!queue ||
+             (wait_event && (![wait_event conformsToProtocol:@protocol(MTLSharedEvent)] ||
+                             (wait_event.device && wait_event.device != queue.device))) ||
+             (event && (![event conformsToProtocol:@protocol(MTLSharedEvent)] ||
+                        (event.device && event.device != queue.device))))
+            return OWN_MISMATCH;
+         id<MTLCommandBuffer> commands = [queue commandBuffer];
+         if (!commands)
+            return OWN_FAILED;
+         if (wait_event && wait_value > 0)
+            [commands encodeWaitForEvent:wait_event value:wait_value];
+         if (event && signal_value > 0)
+            [commands encodeSignalEvent:event value:signal_value];
+         [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            done(done_context, completed.status == MTLCommandBufferStatusCompleted, 0);
          }];
          if (ready)
             ready(ready_context);

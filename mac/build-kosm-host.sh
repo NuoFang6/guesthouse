@@ -116,7 +116,7 @@ set -- -arch arm64 -std=c11 -O2 -DNDEBUG -fvisibility=hidden -Wall -Wno-unguarde
 xcrun clang "$@" -fobjc-arc -c "$host/kosm_host_pipeline.m" -o "$obj/kosm_host_pipeline.o"
 for file in "$host/kosm_host_decode.c" "$host/kosm_host_extra.m" "$host/kosm_host_own.c" \
     "$host/kosm_host_pieces.c" "$host/kosm_host_ring.c" \
-    "$host/kosm_host_surface.m" "$bridge/mtl_argument_table.m" "$bridge/mtl_bridge.m" \
+    "$host/kosm_host_surface.m" "$host/kosm_host_vdec.m" "$bridge/mtl_argument_table.m" "$bridge/mtl_bridge.m" \
     "$bridge/mtl_buffer.m" "$bridge/mtl_command_buffer.m" "$bridge/mtl_command_queue.m" \
     "$bridge/mtl_compiler.m" "$bridge/mtl_device.m" "$bridge/mtl_encoder.m" "$bridge/mtl_heap.m" \
     "$bridge/mtl_render_state.m" "$bridge/mtl_residency_set.m" "$bridge/mtl_sampler.m" \

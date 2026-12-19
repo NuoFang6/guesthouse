@@ -43,6 +43,7 @@ pub const ENV_STATS_MS: &str = "GUESTHOUSE_KOSM_STATS_MS";
 
 const ABI: u32 = 2;
 const KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16: u64 = 1 << 0;
+const KOSM_HOST_OWNED_SCANOUT_ZERO_COPY: u64 = 1 << 2;
 const HOST_PAGE: u64 = 16384;
 const REGION_GUEST: u32 = 1;
 const REGION_WINDOW: u32 = 2;
@@ -147,21 +148,31 @@ type GpuBusyFn = unsafe extern "C" fn(*const c_void) -> f64;
 type ShownFn = unsafe extern "C" fn(*mut c_void, u64, c_int);
 type ModesFn = unsafe extern "C" fn(*mut c_void, *const u64, u32);
 type OwnTextureFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32) -> *mut c_void;
+type OwnIoSurfaceFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32) -> *mut c_void;
 type SetClockFn = unsafe extern "C" fn(*mut c_void, i64);
+type VdecBindFn = unsafe extern "C" fn(*mut c_void, u32, *mut c_void, u32, u32, u32, u64) -> c_int;
+type VdecUnbindFn = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
+
+struct OpenGate {
+    told: ShownFn,
+    texture: Option<OwnTextureFn>,
+    iosurface: Option<OwnIoSurfaceFn>,
+    host: Handle,
+}
 
 /// The way an answer to a shown surface takes to the dylib (`kosm_host_shown`), open while the
 /// dylib runs. The export's thread answers through it, and may still hold it when the dylib has
 /// been stopped: the answer then goes nowhere.
 #[derive(Default)]
-struct Gate(Mutex<Option<(ShownFn, Option<OwnTextureFn>, Handle)>>);
+struct Gate(Mutex<Option<OpenGate>>);
 
 impl Gate {
     fn tell(&self, seq: u64, shown: bool) {
         let open = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((told, _, host)) = &*open {
+        if let Some(gate) = &*open {
             // SAFETY: the host is live while the gate holds it: `Running` shuts the gate, under
             // this lock, before it stops the dylib.
-            unsafe { told(host.0, seq, c_int::from(shown)) };
+            unsafe { (gate.told)(gate.host.0, seq, c_int::from(shown)) };
         }
     }
 
@@ -169,12 +180,31 @@ impl Gate {
     /// this id with these words; the dylib has checked them against the surface.
     fn texture(&self, surface: ShownSurface) -> Option<own::Texture> {
         let open = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (_, Some(texture), host) = open.as_ref()? else { return None };
+        let gate = open.as_ref()?;
+        let texture = gate.texture?;
         // SAFETY: the host is live while the gate holds it, and the call hands back a hold of the
         // caller's own or null.
         unsafe {
             own::Texture::from_retained(texture(
-                host.0,
+                gate.host.0,
+                surface.mapping,
+                surface.width,
+                surface.height,
+                surface.pitch,
+            ))
+        }
+    }
+
+    /// The dylib's helper-owned `IOSurfaceRef` backing a zero-copy scanout surface, if active.
+    fn iosurface(&self, surface: ShownSurface) -> Option<own::IoSurface> {
+        let open = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let gate = open.as_ref()?;
+        let iosurf = gate.iosurface?;
+        // SAFETY: the host is live while the gate holds it, and the call returns a retained
+        // `IOSurfaceRef` (+1) or null.
+        unsafe {
+            own::IoSurface::from_retained(iosurf(
+                gate.host.0,
                 surface.mapping,
                 surface.width,
                 surface.height,
@@ -389,6 +419,7 @@ fn show_format(mtl_format: u32) -> Option<u32> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_inner(
     shared: &Shared,
     mapping: u32,
@@ -406,14 +437,25 @@ fn show_inner(
     };
     let surface = ShownSurface { mapping, width, height, pitch };
     // One the dylib keeps itself comes with the dylib's texture over it; without that texture
-    // there is nothing to show it from.
+    // there is nothing to show it from. When zero-copy scanout is active, it may also carry a
+    // retained `IOSurfaceRef` for direct blit-free publish.
     let texture = (mapping & own::OWN != 0).then(|| gate.texture(surface).map(Arc::new));
+    let iosurface = (mapping & own::OWN != 0 && crate::export::zero_copy_scanout_enabled())
+        .then(|| gate.iosurface(surface).map(Arc::new))
+        .flatten();
     let told: ShowTold = Arc::new(move |seq, shown| gate.tell(seq, shown));
     let sent = !matches!(texture, Some(None))
         && shared.export.as_ref().is_some_and(|export| {
             let export = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let show =
-                Show { surface, format, seq, told: Arc::clone(&told), texture: texture.flatten(), wait };
+            let show = Show {
+                surface,
+                format,
+                seq,
+                told: Arc::clone(&told),
+                texture: texture.flatten(),
+                iosurface,
+                wait,
+            };
             export.send(Shown::Surface(show)).is_ok()
         });
     if !sent {
@@ -588,8 +630,13 @@ struct Symbols {
     /// `kosm_host_own_surface_texture`, which a dylib has since protocol 1.9: without it a surface
     /// the dylib keeps itself cannot be shown.
     own_texture: Option<OwnTextureFn>,
+    /// `kosm_host_own_surface_iosurface`, optional for zero-copy direct IOSurface scanout.
+    own_iosurface: Option<OwnIoSurfaceFn>,
     /// `kosm_host_set_clock`, optional for live clock updates on a running dylib.
     set_clock: Option<SetClockFn>,
+    /// Optional zero-copy video decode IOSurface binding hooks (`KOSM_FEATURE_VDEC_IOSURFACE`).
+    vdec_bind: Option<VdecBindFn>,
+    vdec_unbind: Option<VdecUnbindFn>,
 }
 
 /// Loads the dylib at `path` (again: the loader hands back the same one) and checks its interface.
@@ -617,8 +664,17 @@ fn load(path: &std::ffi::OsStr) -> Result<Symbols, String> {
         shown: symbol(handle, c"kosm_host_shown").ok(),
         modes: symbol(handle, c"kosm_host_modes").ok(),
         own_texture: symbol(handle, c"kosm_host_own_surface_texture").ok(),
+        own_iosurface: symbol(handle, c"kosm_host_own_surface_iosurface").ok(),
         set_clock: symbol(handle, c"kosm_host_set_clock").ok(),
+        vdec_bind: symbol(handle, c"kosm_host_vdec_bind_iosurface").ok(),
+        vdec_unbind: symbol(handle, c"kosm_host_vdec_unbind_iosurface").ok(),
     })
+}
+
+/// Returns the dylib's zero-copy vdec IOSurface bind/unbind hooks, if exported.
+pub fn vdec_hooks(path: &std::ffi::OsStr) -> Option<crate::vdec_import::KosmVdecHooks> {
+    let syms = load(path).ok()?;
+    Some(crate::vdec_import::KosmVdecHooks { bind: syms.vdec_bind?, unbind: syms.vdec_unbind? })
 }
 
 /// Whether the dylib at `path` loads and speaks this helper's interface. Asked before READY; a
@@ -651,7 +707,18 @@ pub fn start(
     let kernel_block = memory::host_pointer(memory, setup.kernel_block, setup.kernel_block_bytes)
         .ok_or("the kernel block is no guest memory")?;
 
-    let Symbols { start, stop, stats, gpu_busy, shown, modes, own_texture, set_clock } = load(path)?;
+    let Symbols {
+        start,
+        stop,
+        stats,
+        gpu_busy,
+        shown,
+        modes,
+        own_texture,
+        own_iosurface,
+        set_clock,
+        ..
+    } = load(path)?;
     let gate = Arc::new(Gate::default());
     // Only with both ends: someone to show a surface, and a dylib that takes the answer.
     let export = export.filter(|_| shown.is_some()).map(Mutex::new);
@@ -691,7 +758,10 @@ pub fn start(
         owned_scanout_flags: if shows && own_texture.is_some() {
             let hdr10 =
                 guesthouse_helper_mac::environment::text("GUESTHOUSE_KOSM_HDR10").as_deref() == Some("1");
-            KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16 | (u64::from(hdr10) << 1)
+            let zero_copy = own_iosurface.is_some() && crate::export::zero_copy_scanout_enabled();
+            KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16
+                | (u64::from(hdr10) << 1)
+                | if zero_copy { KOSM_HOST_OWNED_SCANOUT_ZERO_COPY } else { 0 }
         } else {
             0
         },
@@ -705,8 +775,12 @@ pub fn start(
         return Err("kosm_host_start refused (its log says why)".into());
     }
     if let Some(shown) = shown.filter(|_| shows) {
-        *gate.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some((shown, own_texture, Handle(host)));
+        *gate.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(OpenGate {
+            told: shown,
+            texture: own_texture,
+            iosurface: own_iosurface,
+            host: Handle(host),
+        });
         let whole = if modes.is_some() { ", whole (frames, cursor, modes)" } else { "" };
         eprintln!("pvg-host: kosm: the display is offered{whole}");
     }

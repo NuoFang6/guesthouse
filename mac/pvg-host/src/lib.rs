@@ -66,6 +66,8 @@ mod own;
 mod picture;
 #[cfg(target_os = "macos")]
 mod process;
+#[cfg(target_os = "macos")]
+pub mod vdec_import;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod wire;
 

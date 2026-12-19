@@ -19,6 +19,7 @@ use crate::guest_memory::GuestMemory;
 use crate::guest_ram::{self, HostMem, Shared};
 use crate::keep;
 use crate::process::{Exporter, Options, bind_private, modes, modes_asked, modes_text, save_pixels, send};
+use crate::vdec_import::{self, VdecImporter};
 use crate::wire::{self, Answer, MESSAGE_BYTES, Request};
 use guesthouse_basics::capped_line::read_capped_line;
 use std::fs;
@@ -153,6 +154,7 @@ struct Control<'a> {
     to_export: &'a Sender<Shown>,
     interrupts: &'a AtomicU64,
     started: &'a [crate::picture::ModeText],
+    vdec: Option<&'a VdecImporter>,
 }
 
 fn serve_control(control: &Control, kosm: &Bypass, wanted: &mut Vec<Mode>) {
@@ -189,6 +191,10 @@ fn serve_control(control: &Control, kosm: &Bypass, wanted: &mut Vec<Mode>) {
             Err(why) => format!("error {why}"),
         },
         "gpu-busy" if rest.is_empty() => bypass::gpu_busy_reply(Some(kosm)),
+        "copy-stats" if rest.is_empty() => control.export.copy_stats_line(),
+        "vdec-status" if rest.is_empty() => control
+            .vdec
+            .map_or_else(|| "unavailable".to_owned(), VdecImporter::status_line),
         "status" => {
             let size = control.export.size.load(Ordering::Relaxed);
             format!(
@@ -200,7 +206,8 @@ fn serve_control(control: &Control, kosm: &Bypass, wanted: &mut Vec<Mode>) {
                 control.export.line(),
             )
         }
-        _ => "error the commands are: frame PATH, modes WxH@R[,WxH@R...], status, gpu-busy".to_owned(),
+        _ => "error the commands are: frame PATH, modes WxH@R[,WxH@R...], status, copy-stats, gpu-busy, vdec-status"
+            .to_owned(),
     };
     let _ = writeln!(&stream, "{answer}");
 }
@@ -270,6 +277,21 @@ pub fn run(options: &Options) -> io::Result<()> {
     };
     let publisher = export::Publisher::open(name).map_err(io::Error::other)?;
     eprintln!("pvg-host: frames are published as {name}");
+    let vdec_hooks = bypass::offered().as_ref().and_then(bypass::vdec_hooks);
+    let vdec_service = vdec_import::service_name_for_frames(name);
+    let vdec = match VdecImporter::open(&vdec_service, vdec_hooks) {
+        Ok(importer) => {
+            eprintln!(
+                "pvg-host: zero-copy vdec IOSurface receiver listening on {vdec_service} (kosm_bind={})",
+                vdec_hooks.is_some()
+            );
+            Some(importer)
+        }
+        Err(why) => {
+            eprintln!("pvg-host: vdec receiver not started on {vdec_service}: {why}");
+            None
+        }
+    };
     let (to_export, exported) = mpsc::channel();
     let interrupts = Arc::new(AtomicU64::new(0));
     let Greeted { mut from_qemu, to_qemu, memory, kosm, later, mut feed } =
@@ -321,6 +343,7 @@ pub fn run(options: &Options) -> io::Result<()> {
                 to_export: &to_export,
                 interrupts: &interrupts,
                 started: &options.modes,
+                vdec: vdec.as_ref(),
             };
             serve_control(&control, &kosm, &mut wanted);
         }
