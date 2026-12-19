@@ -1,7 +1,7 @@
 #!/bin/sh
 # Writes the landing page for pkg.ruxn.com from page/index.html. The setup commands on it are the ones
-# in docs/install.md's Packages section and docs/proxmox.md's repository section, copied out of the
-# docs' own code blocks at publish time, so the page and the docs can't say different things.
+# in docs/install.md's Packages section and docs/proxmox.md's one-line and repository sections, copied
+# out of the docs' own code blocks at publish time, so the page and the docs can't say different things.
 #
 # Usage: packaging/packages/make-page.sh [--latest latest.json] OUTPUT
 #
@@ -50,8 +50,9 @@ proxmox_md=$REPO/docs/proxmox.md
 apt=$(block "$install_md" Packages 1)
 dnf=$(block "$install_md" Packages 2)
 pacman=$(block "$install_md" Packages 3)
+proxmox_oneline=$(block "$proxmox_md" "The one line" 1)
 proxmox=$(block "$proxmox_md" "The repository" 1)
-for part in "$apt" "$dnf" "$pacman" "$proxmox"; do
+for part in "$apt" "$dnf" "$pacman" "$proxmox_oneline" "$proxmox"; do
     [ -n "$part" ] || die "a setup block is missing from the docs."
 done
 fingerprint=$(grep -Eo '`[0-9A-F]{40}`' "$install_md" | head -n 1 | tr -d '`')
@@ -60,8 +61,8 @@ fingerprint=$(grep -Eo '`[0-9A-F]{40}`' "$install_md" | head -n 1 | tr -d '`')
 # Each {{NAME}} in the template is replaced by the value of the same name. awk's ENVIRON is used, as
 # the commands hold quotes and backslashes that sed's replacement would read as its own.
 tmp=$out.tmp
-APT=$apt DNF=$dnf PACMAN=$pacman PROXMOX=$proxmox LATEST=$latest_text FINGERPRINT=$fingerprint awk '
-    BEGIN { n = split("APT DNF PACMAN PROXMOX LATEST FINGERPRINT", names, " ") }
+APT=$apt DNF=$dnf PACMAN=$pacman PROXMOX_ONELINE=$proxmox_oneline PROXMOX=$proxmox LATEST=$latest_text FINGERPRINT=$fingerprint awk '
+    BEGIN { n = split("APT DNF PACMAN PROXMOX_ONELINE PROXMOX LATEST FINGERPRINT", names, " ") }
     {
         for (k = 1; k <= n; k++) {
             token = "{{" names[k] "}}"

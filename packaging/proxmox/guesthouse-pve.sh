@@ -749,8 +749,10 @@ check_windows_vm() {
     bios=$(vm_line bios "$config")
     machine=$(vm_line machine "$config")
     ram_size=$(printf '%s\n' "$args" | sed -n 's/.*memory-backend-file,id=ram0,size=\([0-9]*\)G,.*/\1/p')
-    ram_vm=$(printf '%s\n' "$args" | sed -n 's|.*id=ram0,[^ ]*mem-path=/dev/shm/gpupv-ram\.\([0-9]*\),.*|\1|p')
-    window_vm=$(printf '%s\n' "$args" | sed -n 's|.*id=gpio,[^ ]*mem-path=/dev/shm/gpupv-window\.\([0-9]*\),.*|\1|p')
+    ram_vm=$(printf '%s\n' "$args" | sed -n -e 's|.*id=ram0,[^ ]*mem-path=/dev/shm/gpupv-ram\.\([0-9]*\),.*|\1|p' \
+        -e 's|.*id=ram0,[^ ]*mem-path=/run/guesthouse-pve/\([0-9]*\)/ram,.*|\1|p')
+    window_vm=$(printf '%s\n' "$args" | sed -n -e 's|.*id=gpio,[^ ]*mem-path=/dev/shm/gpupv-window\.\([0-9]*\),.*|\1|p' \
+        -e 's|.*id=gpio,[^ ]*mem-path=/run/guesthouse-pve/\([0-9]*\)/window,.*|\1|p')
     # The run folder is the uid's, and its slot names it: run for slot 0, run-N for the others.
     run=$(printf '%s\n' "$args" | sed -n 's|.*path=\(/run/user/[0-9]*/guesthouse/run[-0-9]*\)/vgpu\.sock,.*|\1|p')
     run_uid=$(printf '%s\n' "$run" | sed -n 's|^/run/user/\([0-9]*\)/.*|\1|p')
@@ -837,8 +839,28 @@ check_hook_conf() {
             return ;;
     esac
     [ "$memory" = "$((gib * 1024))" ] || problem "memory: $memory, and its file has ram=$conf_ram." "Run setup-vm.sh again."
-    for word in "id=ram0,size=$conf_ram,mem-path=/dev/shm/gpupv-ram.$vmid,share=on" \
-        "id=gpio,size=64G,mem-path=/dev/shm/gpupv-window.$vmid,share=on" \
+    conf_mem=$(sed -n 's/^memory_mode=//p' "$hook_conf" | tail -n 1)
+    case $conf_mem in
+        '' | shm) conf_ram_path=/dev/shm/gpupv-ram.$vmid conf_win_path=/dev/shm/gpupv-window.$vmid ;;
+        memfd)
+            conf_ram_path=/run/guesthouse-pve/$vmid/ram conf_win_path=/run/guesthouse-pve/$vmid/window
+            hook_dir=''
+            if [ "${hook%/guesthouse.sh}" != "$hook" ]; then
+                if has pvesm && hp=$(pvesm path "$hook" 2>/dev/null) && [ "${hp#/}" != "$hp" ]; then
+                    hook_dir=$(file "${hp#"$ROOT"}"); hook_dir=${hook_dir%/*}
+                elif [ "${hook#local:snippets/}" != "$hook" ]; then
+                    hook_dir=$(file /var/lib/vz/snippets)
+                fi
+            fi
+            if [ ! -x "$(file "$PACKAGE_SHARE/guesthouse-pve-memfd.py")" ] &&
+                { [ -z "$hook_dir" ] || [ ! -x "$hook_dir/guesthouse-pve-memfd.py" ]; }; then
+                problem "memory_mode=memfd needs guesthouse-pve-memfd.py, which is missing or not executable." \
+                    "Install guesthouse-pve or copy guesthouse-pve-memfd.py beside the hookscript."
+            fi ;;
+        *) problem "Its file has memory_mode=$conf_mem, expected shm or memfd." "Run setup-vm.sh again."; return ;;
+    esac
+    for word in "id=ram0,size=$conf_ram,mem-path=$conf_ram_path,share=on" \
+        "id=gpio,size=64G,mem-path=$conf_win_path,share=on" \
         "path=$conf_run/global.sock," "path=$conf_run/vgpu.sock,"; do
         case " $args " in
             *"$word"*) ;;

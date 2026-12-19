@@ -353,6 +353,7 @@ It runs as root on the host, with the VM stopped, for a VM whose disk is a Guest
 - The render device goes at `bus=pcie.0,addr=0x6`, which is where Guesthouse had it for the machine here. `--render-address` names another slot, and `none` leaves it to QEMU.
 - Since 0.16, Guesthouse's agent in Windows, and its service's work at the console, run only while Windows sees the agent's virtio serial controller. `guesthouse-vm command` prints it at `addr=0x1d`, where Proxmox's q35 has USB, so it goes at `bus=pcie.0,addr=0x8`, which Proxmox leaves free. `--agent-address` names another slot, and `none` leaves it to QEMU. The port on it isn't taken: its socket would be made by QEMU, as root, in the user's run folder. The agent answers on QEMU's own network, so for a VM on a bridge the controller only lets the service do its work.
 - `--ram` gives the guest other RAM than the machine's, and `--storage` another storage for the snippet.
+- `--memfd` opts the VM into sealed memfds (see [below](#sealed-memfd-memory-opt-in)) and is preserved across re-runs; `--shm` switches it back to `/dev/shm`.
 - The rest of `args:` stays as it was. Run it again after an update of Guesthouse, or for another slot or RAM, and it only replaces the GPU's words and the agent's controller.
 - It stops if the VM hasn't `bios: ovmf` and a q35 machine type, and notes an `ostype` other than `win10` or `win11` and a `cpu` other than `host`. The disks, the TPM, the network and the rest of the config below are yours.
 - Root runs what it writes, as QEMU's words and the daemon's environment, and those come from a program in the user's home. So it takes only words of the shapes `guesthouse-vm command` prints today, with this VM's paths, and stops at anything else. A newer Guesthouse that prints other words needs a newer script.
@@ -365,6 +366,31 @@ The hookscript does this, at each start and stop.
 - For QEMU it reads `kvm -device help` and `kvm -device NAME,help`, as QEMU ends with 0 for a device it doesn't know too. Without `gpupv-global` it says the `pve-qemu-kvm` is Proxmox's own, or another without GPU-PV. With the devices but without a property, such as `owner=` in `11.1.3-4+gpupv1`, it says the build is older than the Guesthouse that set the VM up. Either way it names the package's version and what's missing. If QEMU lists nothing, it only warns, and the VM starts as before.
 - In `post-stop`, it stops the unit and removes the sockets and the two memory files.
 - The unit is ordered before `pve-guests.service`, so when the host shuts down, Proxmox shuts the guest down before the daemon stops. At boot, with `onboot: 1`, it waits up to 90 seconds for the user's `/run/user/UID`.
+
+### Sealed memfd memory (opt-in)
+
+By default, Proxmox VMs back guest RAM and the 64 GiB IO window with regular files in `/dev/shm`
+(`memory_mode=shm`). The Linux kernel refuses to seal tmpfs files in `/dev/shm`, so `/dev/udmabuf`
+rejects guest RAM ranges with `EINVAL` and the daemon falls back to slower address lookups; raising
+`udmabuf.size_limit_mb` has no effect while `/dev/shm` files are used.
+
+Opt a VM into sealed memfds with `setup-vm.sh --memfd`, which writes `memory_mode=memfd` to
+`/etc/guesthouse/proxmox/VMID.conf` and points `args:` at `/run/guesthouse-pve/VMID/{ram,window}`.
+Pass `setup-vm.sh --shm` to switch a VM back to regular `/dev/shm` files (`memory_mode=shm`).
+At `pre-start`, `hookscript.sh` launches `/usr/share/guesthouse-pve/guesthouse-pve-memfd.py` as a
+root-owned holder inside the VM's systemd unit. The holder creates sealed memfds
+(`F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW`) for the 64 GiB sparse IO window
+(`gpupv-iomem` / `gpupv-iomem-<slot>`) and full preallocated guest RAM
+(`gpupv-ram` / `gpupv-ram-<slot>`), links `/run/guesthouse-pve/VMID/{ram,window}` to its own
+root-owned `/proc/<pid>/fd/<n>` entries, and starts `guesthouse-daemon` after dropping privileges to
+the configured Guesthouse user with the sealed memfds handed over on descriptors 12 and 13.
+
+On the Radeon 780M test host (GravityMark 1.89, Direct3D 12, 1920x1080, Guesthouse 0.17.0, using the
+earlier wrapper `guesthouse-pve-memfd.py` is based on), sealed memfds eliminated the startup
+`/dev/udmabuf` refusals, reduced daemon CPU time by about 10% (68.4 to 61.3 CPU-s), and raised the
+score by about 2% (6091 to 6215). Single allocations above `udmabuf.size_limit_mb` (64 MiB by
+default) still fall back unless that kernel parameter is raised. Do not restart the daemon while
+QEMU is running: QEMU continues holding the old memfds.
 
 ## The VM's config
 
@@ -437,7 +463,7 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 
 - **Don't install `qemu-utils`.** On Proxmox it removes `proxmox-ve`, `pve-manager`, `pve-qemu-kvm` and `qemu-server`. Proxmox's own packages have `qemu-img` already. Guesthouse's setup check named it on every Debian host up to 0.7.0. Since 0.7.1 it names a package only for a tool that's missing, so on Proxmox it doesn't.
 - **Landlock is off in Proxmox's kernel.** Without it Guesthouse won't start a GPU machine of its own unless the machine is allowed to run unjailed, and the guest has to be made and started with Guesthouse first. The host here runs with `lsm=landlock,lockdown,yama,integrity,apparmor` on the kernel's line, which is Proxmox's list with Landlock first. A daemon on a host without it wasn't tried.
-- **Proxmox doesn't count the guest's RAM.** It's a file in `/dev/shm`, so Proxmox shows a VM using under 100 MiB, while the whole of its RAM is taken from the start. Leave room for it yourself, and in `/dev/shm`, which is half the RAM by default.
+- **Proxmox doesn't count the guest's RAM.** By default it's a file in `/dev/shm` (or with `--memfd`, a sealed memfd held by the root-owned holder beside the daemon), so Proxmox shows a VM using under 100 MiB, while the whole of its RAM is taken from the start. Leave room for it yourself, and with the default `/dev/shm` mode also leave room in `/dev/shm`, which is half the RAM by default.
 - **The three RAM sizes go together.** `memory:`, the `size=` of the RAM backend and `GUESTHOUSE_RAM`. `setup-vm.sh` sets all three, and the hookscript refuses to start a VM when they differ, so what QEMU does then wasn't seen.
 - **A restore to another VM ID** keeps the old ID wherever `args:` has it, as in the memory files' names above, and has no file in `/etc/guesthouse/proxmox`. `setup-vm.sh` for the new ID should put both right, which hasn't been tried.
 - **A start that QEMU refuses** ends with an error in Proxmox's task, after the hookscript has started the daemon. When that happened here, on a wrong device word in `args:`, the daemon saw QEMU go and ended by itself 5 seconds later, and the memory files were gone. A daemon that's left is stopped by the VM's next start, or by `systemctl stop guesthouse-daemon-VMID`. A start cut off before QEMU, as when `qm start` itself was ended, leaves the daemon and both memory files, which hold the guest's RAM, the same way. That happened here once, and the next start took over.
@@ -457,4 +483,5 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 - Linux guests with the Windows GPU-PV devices. Linux on AMD native context uses virtio-gpu instead.
 - A release's daemon between 0.7.1 and 0.7.4, and any `pve-qemu-kvm` other than the ones above.
 - A remote desktop session on 0.7.5's daemon with the video switches. Its codec probe ran, a session hasn't yet.
+- `guesthouse-pve-memfd.py` wired through `setup-vm.sh --memfd` and `hookscript.sh` on a live Proxmox host, as well as `vzdump` backups or daemon restarts with sealed memfds. The sealed-memfd handover and GravityMark run were measured on the Radeon 780M host with the earlier site wrapper; the packaged helper has run in offline and Debian 13 container tests.
 - More than a few days' running.

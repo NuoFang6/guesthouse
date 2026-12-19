@@ -73,6 +73,12 @@ inside() {
             python=', python3'
         fi
     done
+    if grep -Fq 'guesthouse-pve-memfd.py' "$SRC/packaging/proxmox/hookscript.sh" 2>/dev/null; then
+        [ -f "$SRC/packaging/proxmox/guesthouse-pve-memfd.py" ] ||
+            die "the source has no packaging/proxmox/guesthouse-pve-memfd.py."
+        install -m 0755 "$SRC/packaging/proxmox/guesthouse-pve-memfd.py" "$STAGE$SHARE/"
+        python=', python3'
+    fi
     DEPENDS="$DEPENDS$python"
     for script in "$SRC"/packaging/proxmox/*.sh; do
         name=${script##*/}
