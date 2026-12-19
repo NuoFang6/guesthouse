@@ -113,7 +113,7 @@ apt update && apt install guesthouse-pve
 
 Unlike the one line, this doesn't look for another file that names the repository, and `apt update` stops at Proxmox's enterprise repository without a subscription. Turn that off first, or read this file alone: `apt-get update -o Dir::Etc::SourceList=/etc/apt/sources.list.d/guesthouse-gpupv.sources -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0`.
 
-The package has the scripts of `packaging/proxmox` in `/usr/share/guesthouse-pve`, and `guesthouse-pve` in `/usr/sbin`, a link to `guesthouse-pve.sh` there. It doesn't have `build-pve-qemu-kvm.sh`, which needs the whole repository. Its version is a Guesthouse release's, and it's built from that release's source, the `guesthouse-VERSION-source.tar.xz` whose hash `install.sh` names, so its scripts are the ones of the release's tag. `packaging/packages/build-guesthouse-pve.sh` builds it, and a second build gives the same file. It needs Proxmox VE 9, `qemu-server` and `curl`, and nothing of Guesthouse's: Guesthouse comes with `host`, from the same suite, or stays the user's own from `install.sh`. `apt upgrade` brings each new one, and with it the hookscript of each VM it set up, [below](#setting-a-vm-up). To take it out, `apt remove guesthouse-pve`, then remove the source and the pin, as long as nothing else needs them.
+The package has the scripts of `packaging/proxmox` in `/usr/share/guesthouse-pve`, and `guesthouse-pve` in `/usr/sbin`, a link to `guesthouse-pve.sh` there. It doesn't have `build-pve-qemu-kvm.sh`, which needs the whole repository. Its version is a Guesthouse release's, and it's built from that release's source, the `guesthouse-VERSION-source.tar.xz` whose hash `install.sh` names, so its scripts are the ones of the release's tag. `packaging/packages/build-guesthouse-pve.sh` builds it, and a second build gives the same file. It needs Proxmox VE 9, `qemu-server` and `curl`, and nothing of Guesthouse's: Guesthouse comes with `host`, from the same suite, or stays the user's own from `install.sh`. `apt upgrade` brings each new one, and with it the hookscript of each VM it set up, [below](#setting-a-vm-up). To take it out, run `guesthouse-pve guard disable` (or `rm -f /etc/apt/apt.conf.d/90guesthouse-pve`) and `apt remove guesthouse-pve`, then remove the source and the pin, as long as nothing else needs them.
 
 The one line and the package have run in a Debian 13 container, with Proxmox's own `pve-qemu-kvm`, Proxmox's enterprise repository failing beside it, and a signed repository of their own in place of pkg.ruxn.com: `guesthouse-pve` alone came in, and `apt upgrade` left Proxmox's `pve-qemu-kvm` as it was, both with `pve-no-subscription` on and with the enterprise repository alone. In the second case, `host`'s pin from before, at 100, let `apt upgrade` take the repository's build, and the one line put it right. And on made-up hosts in `tests/proxmox/run.sh`. Not on a Proxmox host yet.
 
@@ -173,18 +173,18 @@ The hookscript and `setup-vm.sh` take the package's Guesthouse, in `/usr/libexec
 ## Putting its pve-qemu-kvm in
 
 ```
-guesthouse-pve qemu [--suite stable|testing] [--dry-run] [--yes]
+guesthouse-pve qemu [--suite stable|testing] [--no-apt-hook] [--dry-run] [--yes]
 ```
 
 It runs as root and puts in the `pve-qemu-kvm` with the GPU-PV devices from [the repository](#the-repository) below, in place of Proxmox's own. It takes the suite of the file `host` wrote, and when there's none, it adds that file and the key as `host` does, with `stable` unless `--suite testing` says. `--suite` with the other suite changes the file, as `host` does, and Guesthouse's package follows it too. Before it changes anything it reads the suite's index, and stops when the suite isn't there, as `stable` isn't yet, or has no `pve-qemu-kvm`. When the sources name the repository with more than one suite, apt would take the newest build of all of them, so it leaves that to be put right by hand. It also stops when `dpkg --audit` names a package that isn't fully installed, `pve-qemu-kvm` among them, as apt's run would take that in and its error would look like this one's, and when the QEMU doesn't list its devices, as when it doesn't start, so what it lacks isn't known.
 
-It writes the pin below in `/etc/apt/preferences.d/guesthouse-gpupv`, in place of `host`'s, and keeps what was there beside it as `guesthouse-gpupv.guesthouse-pve.save`, or with the time in its name when that's there already, as the plan says. apt passes over either without a word. It takes a hold off `pve-qemu-kvm`, as apt can't change a held package, and the pin keeps it from then on. Then `apt-get update`, and `apt-get install --no-remove --allow-downgrades pve-qemu-kvm` once a dry run of it removes nothing and takes a build with `+gpupv`. It names nothing else, and `--no-remove` refuses rather than removes. The suite's build may sort below what's installed, a build of your own or `testing`'s after a change to `stable`, hence `--allow-downgrades`, and the plan says so before it asks. When a step fails, as when apt would have to remove `qemu-server` and `proxmox-ve` for the suite's build, it puts back what it changed before, last first: the hold, the pin, the suite or the file it added, then `apt-get update`. The key stays. So a refusal leaves nothing that a later `apt full-upgrade` would act on. A dry run that takes nothing for a QEMU that lacks something counts as a failure too. When apt's run fails after dpkg has put the new package in, as when its script or another package's fails, nothing goes back: the pin belongs to what's installed then. It says so, and names `dpkg --configure -a` and `dpkg --audit`. Last, it reads the new QEMU's devices again, and says the `Guesthouse-Patches` of what it got.
+It writes the pin below in `/etc/apt/preferences.d/guesthouse-gpupv`, in place of `host`'s, and keeps what was there beside it as `guesthouse-gpupv.guesthouse-pve.save`, or with the time in its name when that's there already, as the plan says. apt passes over either without a word. Unless `--no-apt-hook` is passed, it also installs `/etc/apt/apt.conf.d/90guesthouse-pve` by default (when `/usr/share/guesthouse-pve/guesthouse-pve-apt-hook.sh` is present and no hook file exists yet) to block accidental stock Proxmox QEMU replacements during later `apt` runs. It takes a hold off `pve-qemu-kvm`, as apt can't change a held package, and the pin keeps it from then on. Then `apt-get update`, and `apt-get install --no-remove --allow-downgrades pve-qemu-kvm` once a dry run of it removes nothing and takes a build with `+gpupv`. It names nothing else, and `--no-remove` refuses rather than removes. The suite's build may sort below what's installed, a build of your own or `testing`'s after a change to `stable`, hence `--allow-downgrades`, and the plan says so before it asks. When a step fails, as when apt would have to remove `qemu-server` and `proxmox-ve` for the suite's build, it puts back what it changed before, last first: the hold, the APT guard file it added, the pin, the suite or the file it added, then `apt-get update`. The key stays. So a refusal leaves nothing that a later `apt full-upgrade` would act on. A dry run that takes nothing for a QEMU that lacks something counts as a failure too. When apt's run fails after dpkg has put the new package in, as when its script or another package's fails, nothing goes back: the pin belongs to what's installed then. It says so, and names `dpkg --configure -a` and `dpkg --audit`. Last, it reads the new QEMU's devices again, and says the `Guesthouse-Patches` of what it got.
 
 It does nothing when the QEMU that Proxmox starts has the GPU-PV devices and what `setup-vm.sh` gives them, and a hold or a pin keeps it, as `apt-cache policy` has it. When the pin keeps `pve-qemu-kvm` to the repository's builds but apt would put another in place of the one installed at the next `apt upgrade`, as for a build of your own without a hold, it says so, and so does `check`. QEMU ends with 0 for `-device NAME,help` whatever the name, so it reads what QEMU lists. A build of your own that's held stays, also with `--suite`, which then changes only the suite, and it says how to take the repository's in its place: `apt-mark unhold pve-qemu-kvm`, then `qemu` again. On a host without AMD native context VMs, a held build that lacks something, such as `owner=`, is replaced. It doesn't compare `Guesthouse-Patches` with the Guesthouse that's installed, as Guesthouse's package doesn't say which patches its daemon was made with. The suite's set is what pairs the two, and the devices and their properties are what a VM needs to start, which the hookscript checks again at each start.
 
 VMs that run keep the QEMU they started with until they're next started, by a stop and start or `qm reboot`, not a restart inside the guest. It names those with the GPU. When a current or pending VM configuration asks for AMD native context, `qemu` refuses to replace QEMU with the repository build or lift a hold. Keep a [compatible build](#building-for-amd-native-context) on hold. This guard applies to the command. Check APT pins and holds before a separate system upgrade. It shows the plan with each step's undo, asks, and logs as `host` does, and stops on the same hosts, but needs no `/dev/kvm`. It ends with 1 when the QEMU it got still lacks something.
 
-To go back to Proxmox's own, put `host`'s pin back with `mv /etc/apt/preferences.d/guesthouse-gpupv.guesthouse-pve.save /etc/apt/preferences.d/guesthouse-gpupv`, or the `.save` with the time in its name that the plan named, then `apt update && apt install --allow-downgrades pve-qemu-kvm=VERSION` with Proxmox's version. With `host`'s pin, `apt full-upgrade` takes Proxmox's next release. The source stays, as Guesthouse's package comes from there too. Where there's no `.save`, as when `qemu` wrote the pin to no file, `host`'s pin goes there instead. The source may bring Guesthouse by then, as `host`, run after `qemu`, keeps both files and writes no pin of its own:
+To go back to Proxmox's own, first disable the APT guard with `guesthouse-pve guard disable` (or `rm -f /etc/apt/apt.conf.d/90guesthouse-pve`), or set `GUESTHOUSE_PVE_ALLOW_STOCK_QEMU=1` for that `apt` command. Then put `host`'s pin back with `mv /etc/apt/preferences.d/guesthouse-gpupv.guesthouse-pve.save /etc/apt/preferences.d/guesthouse-gpupv`, or the `.save` with the time in its name that the plan named, and run `apt update && apt install --allow-downgrades pve-qemu-kvm=VERSION` with Proxmox's version. With `host`'s pin, `apt full-upgrade` takes Proxmox's next release. The source stays, as Guesthouse's package comes from there too. Where there's no `.save`, as when `qemu` wrote the pin to no file, `host`'s pin goes there instead. The source may bring Guesthouse by then, as `host`, run after `qemu`, keeps both files and writes no pin of its own:
 
 ```sh
 printf '%s\n' 'Package: pve-qemu-kvm' 'Pin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm' 'Pin-Priority: -1' \
@@ -244,6 +244,38 @@ check the Proxmox task log. This starts QEMU from the installed package and runs
 configured hook, which starts its daemon. Rebooting the guest OS within a running VM keeps
 the same host processes.
 
+## Checking host status
+
+```
+guesthouse-pve status [--urgent-only | --json]
+```
+
+Strictly read-only, with no `apt-get update`. It checks installed and candidate versions of
+`guesthouse`, `guesthouse-pve`, and `pve-qemu-kvm`, how far `pve-qemu-kvm` trails Proxmox's own
+package, pin and APT guard status, Landlock, `InRelease` `Valid-Until` freshness, GPU-PV and AMD
+native-context VMs including running QEMU or daemon processes still executing a deleted binary
+(`/proc/<pid>/exe` ending in `(deleted)`), and orphaned `/etc/guesthouse/proxmox/VMID.conf` files.
+It exits `0` when healthy and `1` when urgent action is needed. `--urgent-only` prints nothing on a
+healthy host so it can be called from `/etc/update-motd.d/` or a timer; `--json` emits machine-readable
+output.
+
+## Protecting pve-qemu-kvm with an APT guard
+
+```
+guesthouse-pve guard enable [--dry-run] [--yes]
+guesthouse-pve guard disable [--dry-run] [--yes]
+guesthouse-pve guard status
+```
+
+Installs or removes `/etc/apt/apt.conf.d/90guesthouse-pve`, a `DPkg::Pre-Install-Pkgs` hook calling
+`/usr/share/guesthouse-pve/guesthouse-pve-apt-hook.sh` (with a fallback when the script has been
+removed so uninstalling `guesthouse-pve` does not break subsequent `apt` runs). During any `apt`
+run it blocks replacing `pve-qemu-kvm` with Proxmox's stock build while GPU-PV VMs exist, or with a
+build lacking AMD virgl support while AMD native-context VMs exist. Internal hook errors warn and
+exit `0` so unrelated upgrades are not blocked. Set `GUESTHOUSE_PVE_ALLOW_STOCK_QEMU=1` in the
+environment to override it on purpose, or undo it with `guesthouse-pve guard disable` (or
+`rm -f /etc/apt/apt.conf.d/90guesthouse-pve`).
+
 ## Why its own pve-qemu-kvm
 
 Proxmox starts every VM with `/usr/bin/qemu-system-x86_64` from its package `pve-qemu-kvm`, and a VM can't name another one. Proxmox's QEMU knows nothing of GPU-PV. Guesthouse's own QEMU has the devices, but none of Proxmox's patches: its backup, its machine types and the rest that `qemu-server` expects. And the devices can't be added from outside, as a VMBus device has to be inside QEMU's process, and Proxmox builds QEMU without modules.
@@ -272,7 +304,7 @@ printf '%s\n' 'Package: pve-qemu-kvm' 'Pin: release o=ruxn labs,l=Guesthouse GPU
 apt update && apt install pve-qemu-kvm
 ```
 
-For `testing`, write `testing` in place of `stable`. On a host that `host` set up, the key and the source are there already, and this pin takes the place of the one `host` wrote. [`qemu`](#putting-its-pve-qemu-kvm-in) above does these steps. The pin takes the place of the hold. It keeps `pve-qemu-kvm` to this repository's builds, even when Proxmox's is newer, and `apt upgrade` still takes each new build here. Its second part keeps Proxmox's own out even when this repository is no longer among apt's sources, as when its file is removed or turned off. Without that, the next `apt upgrade` after a newer Proxmox release would take Proxmox's, and VMs with the GPU wouldn't start on it. A package that's held already needs `apt-mark unhold pve-qemu-kvm` first. To go back to Proxmox's own on purpose, on a host without `host`'s setup, remove the two files, the source and the pin with both its parts, then `apt update && apt install --allow-downgrades pve-qemu-kvm=VERSION` with Proxmox's version. On a host that `host` set up, the source brings Guesthouse too, so `host`'s pin goes back in place of this one instead, as `qemu` above says.
+For `testing`, write `testing` in place of `stable`. On a host that `host` set up, the key and the source are there already, and this pin takes the place of the one `host` wrote. [`qemu`](#putting-its-pve-qemu-kvm-in) above does these steps. The pin takes the place of the hold. It keeps `pve-qemu-kvm` to this repository's builds, even when Proxmox's is newer, and `apt upgrade` still takes each new build here. Its second part keeps Proxmox's own out even when this repository is no longer among apt's sources, as when its file is removed or turned off. Without that, the next `apt upgrade` after a newer Proxmox release would take Proxmox's, and VMs with the GPU wouldn't start on it. A package that's held already needs `apt-mark unhold pve-qemu-kvm` first. To go back to Proxmox's own on purpose, on a host without `host`'s setup, remove the two files, the source and the pin with both its parts (and run `guesthouse-pve guard disable` or `rm -f /etc/apt/apt.conf.d/90guesthouse-pve`, or set `GUESTHOUSE_PVE_ALLOW_STOCK_QEMU=1`, if the APT guard is active), then `apt update && apt install --allow-downgrades pve-qemu-kvm=VERSION` with Proxmox's version. On a host that `host` set up, the source brings Guesthouse too, so `host`'s pin goes back in place of this one instead, as `qemu` above says.
 
 Between a new Proxmox release and its build here, `apt list --upgradable` shows nothing for `pve-qemu-kvm`, as the pin keeps Proxmox's out. A `qemu-server` that asks for a newer `pve-qemu-kvm` waits for that build too.
 
@@ -457,4 +489,5 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 - Linux guests with the Windows GPU-PV devices. Linux on AMD native context uses virtio-gpu instead.
 - A release's daemon between 0.7.1 and 0.7.4, and any `pve-qemu-kvm` other than the ones above.
 - A remote desktop session on 0.7.5's daemon with the video switches. Its codec probe ran, a session hasn't yet.
+- `guesthouse-pve status` and `guesthouse-pve guard` on a live Proxmox host. They have run in offline host tests and Debian 13 containers so far.
 - More than a few days' running.
