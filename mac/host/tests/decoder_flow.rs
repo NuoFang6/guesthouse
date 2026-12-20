@@ -165,7 +165,7 @@ fn a_decoder_that_ends_is_followed_by_another_and_the_machine_runs_on() {
     let first = decoder(&run, None);
     let socket = run.join("vdec.sock");
     let expected = format!("--socket {} --vdec-service guesthouse.dec.vdec", socket.display());
-    assert_eq!(started(&run, 1), [expected.clone()]);
+    assert_eq!(started(&run, 1), std::slice::from_ref(&expected));
 
     let (sender, heard) = mpsc::channel();
     let _subscription = agent.subscribe(sender);
