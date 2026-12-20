@@ -297,17 +297,17 @@ fn the_android_image_is_here_by_its_mark_and_an_older_half_is_left() {
     let scratch = Scratch::new();
     let paths = scratch_paths(&scratch);
     let file = android_image_file(&paths);
-    assert_eq!(file, paths.parts.join("android/guesthouse-android-17-2026-11-23.qcow2"));
+    assert_eq!(file, paths.parts.join("android/guesthouse-android-17-2026-12-19.qcow2"));
     assert_eq!(android_image_here(&paths), None);
     let folder = file.parent().unwrap().to_owned();
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("guesthouse-android-17-2026-01-01.part"), "an older image's half").unwrap();
     fs::write(&file, "image").unwrap();
-    fs::write(folder.join("guesthouse-android-17-2026-11-23.sha256"), "not the sum").unwrap();
+    fs::write(folder.join("guesthouse-android-17-2026-12-19.sha256"), "not the sum").unwrap();
     assert_eq!(android_image_here(&paths), None);
     fs::write(
-        folder.join("guesthouse-android-17-2026-11-23.sha256"),
-        "d547bda57a11624e201bd6c4ea50f3e8da3f63997d5a2ffb575220050ec10917\n",
+        folder.join("guesthouse-android-17-2026-12-19.sha256"),
+        "f7df02addd0b1e1d3cde3b24cfd1014625e5eeaaa1a7e1fb9c1045602b038af4\n",
     )
     .unwrap();
     assert_eq!(android_image_here(&paths), Some(file));

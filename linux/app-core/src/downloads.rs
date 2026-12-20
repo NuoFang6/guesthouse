@@ -261,8 +261,8 @@ mod tests {
         assert_eq!(UBUNTU_RELEASE, "https://releases.ubuntu.com/26.04/");
         assert_eq!(UBUNTU_SUMS, "SHA256SUMS");
         assert_eq!((UBUNTU_PREFIX, UBUNTU_SUFFIX), ("ubuntu-26.04", "-live-server-amd64.iso"));
-        assert_eq!(ANDROID_IMAGE_NAME, "guesthouse-android-17-2026-11-23.qcow2");
-        assert_eq!(ANDROID_IMAGE_SHA256, "d547bda57a11624e201bd6c4ea50f3e8da3f63997d5a2ffb575220050ec10917");
+        assert_eq!(ANDROID_IMAGE_NAME, "guesthouse-android-17-2026-12-19.qcow2");
+        assert_eq!(ANDROID_IMAGE_SHA256, "f7df02addd0b1e1d3cde3b24cfd1014625e5eeaaa1a7e1fb9c1045602b038af4");
         assert_eq!(ANDROID_IMAGE_HOST, "https://files.ruxn.com/p/guesthouse/");
         assert_eq!((UBUNTU_FOLDER, ANDROID_FOLDER), ("ubuntu", "android"));
     }

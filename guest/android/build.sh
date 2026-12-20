@@ -48,6 +48,14 @@ if [ "${1:-}" = sync ]; then
     [ -d .repo ] || repo init -u https://github.com/LineageOS/android.git -b lineage-24.0 --git-lfs --no-clone-bundle --depth 1
     repo sync -c --prune --force-sync --fail-fast --retry-fetches=8 -j 8
 fi
+
+# The build's environment. The first time breakfast runs on a tree it fetches the device's trees, which
+# aren't in LineageOS's manifest; the patches below change them, so it runs here and again after them.
+export PATH="$SRC/prebuilts/sdk/tools/linux/bin/:$PATH" AB_OTA_UPDATER=false ROOMSERVICE_BRANCHES="lineage-24.0"
+set +u
+source build/envsetup.sh
+breakfast virtio_x86_64 userdebug
+# The source of each project the image is built from, the device's trees among them.
 repo manifest -r -o "$SRC/pinned-manifest.xml"
 
 # Guesthouse's own layer.
@@ -79,11 +87,15 @@ done
 echo 'PRODUCT_PACKAGES += ld.config.arm64.txt arm64_dyn arm64_exe berberis.rc' >> "$MAKEFILE"
 
 # The device trees' changes: the layer inherited, the native bridge declared, GRUB reading Guesthouse's
-# choices. Applied once; a tree that has them already is left as it is.
+# choices. A tree that has a patch already is left as it is. One that neither takes it nor has it stops
+# the build: without them it would still succeed, with an image that has none of Guesthouse's layer.
 for patch in "$HERE"/patches/*.patch; do
     project=$(basename "$patch" .patch | sed 's|^device_virt_|device/virt/|')
     if git -C "$project" apply --check "$patch" 2>/dev/null; then
         git -C "$project" apply "$patch"
+    elif ! git -C "$project" apply --check --reverse "$patch" 2>/dev/null; then
+        echo "$(basename "$patch") doesn't apply to $project, and $project hasn't got it" >&2
+        exit 1
     fi
 done
 
@@ -97,8 +109,12 @@ PRODUCT_DEFAULT_DEV_CERTIFICATE := vendor/lineage-priv/keys/releasekey
 PRODUCT_OTA_PUBLIC_KEYS := vendor/lineage-priv/keys/releasekey
 MAKEFILE
 
-export PATH="$SRC/prebuilts/sdk/tools/linux/bin/:$PATH" AB_OTA_UPDATER=false ROOMSERVICE_BRANCHES="lineage-24.0"
-set +u
-source build/envsetup.sh
 breakfast virtio_x86_64 userdebug
 m -j"$JOBS" vm-utm-zip
+
+# The image is checked for the layer's packages: a product without the layer builds just as well.
+OUT=out/target/product/virtio_x86_64
+for app in GuesthouseSetup GmsCore GuesthouseMicrogCompanion; do
+    find "$OUT/system" "$OUT/system_ext" "$OUT/product" -name "$app.apk" | grep -q . \
+        || { echo "$app isn't in the image: Guesthouse's layer didn't go in" >&2; exit 1; }
+done

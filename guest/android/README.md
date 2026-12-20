@@ -11,8 +11,9 @@ What Guesthouse adds to LineageOS:
 - **Its setup app** (`vendor-guesthouse/setup`), which runs at each boot. It reads the machine's choices,
   turns Play services on or off, and makes a long press of power shut down, which is how the app stops it.
 - **microG** (Apache-2.0), as Play services. It's in every image and off unless the machine has Play services.
-  LineageOS fakes Google's signature for microG's real key on debuggable builds, which is why the build is
-  userdebug. Root over adb is possible in the guest as a result.
+  LineageOS fakes Google's signature for microG's real key only in a build made debuggable, which is why the
+  build is userdebug. LineageOS still runs it as a non-debuggable system (`ro.debuggable=0`), so there's no
+  root over adb.
 - **Digitalis** (Apache-2.0), an open ARM64 backend for AOSP's Berberis, so ARM64-only apps run.
 - **GRUB reading the machine's choices.** The app passes them as words in the SMBIOS SKU, `-smbios
   type=1,sku=guesthouse microg`. GRUB puts them on the kernel's line as `androidboot.guesthouse.*`, and
@@ -26,16 +27,29 @@ and their private halves go in a secret store and nowhere in a repository. `buil
 stops if one is missing. A machine made from an image signed with other keys can't take this one's apps over its
 data disk, so a new key set goes with a new image.
 
+These are the certificates of the published images, as `apksigner verify --print-certs` gives their SHA-256:
+
+| Key | Certificate SHA-256 |
+|---|---|
+| release key (OTA, default) | `6627e1658d83ccd87586ce03a7ba93576e5d4a73f9bca8e9e234bc9816ec0ad8` |
+| platform | `2ce56563fce96125c66315386826e2b5811763027a7d8ad82f03f9628952e56e` |
+| shared | `643bf0e15f8beebd77c53b6da1d0331a2b494bfde544cc3eb1f49f0333aaa132` |
+| media | `1b2f4e2a7011a56761391989afddf3a98cdde956d0cb232c853ec023edb73315` |
+| network stack | `65975fcd371d4fc22e105292276f970b01d406ff06d980ad569416bd0205efbc` |
+
+microG keeps its own signature. The APEX modules keep the certificates their own sources name, which are
+AOSP's and public; signing them too would take LineageOS's `lineage-priv-template`, a key for each.
+
 ## Building it
 
 The build needs about 300 GB of disk, 64 GB of RAM for its container, and an hour and a half on 16 cores the
 first time. Later builds only build what changed.
 
 ```sh
-docker build -f guest/android/Containerfile -t guesthouse-android-build android
+docker build -f guest/android/Containerfile -t guesthouse-android-build guest/android
 mkdir -p ~/lineage24
 docker run --rm --user="$(id -u):$(id -g)" -e HOME=/src/.home -e JOBS=12 --memory=64g \
-    -v ~/lineage24:/src -v "$PWD/android:/guesthouse:ro" -v ~/android-keys:/keys:ro guesthouse-android-build \
+    -v ~/lineage24:/src -v "$PWD/guest/android:/guesthouse:ro" -v ~/android-keys:/keys:ro guesthouse-android-build \
     bash /guesthouse/build.sh sync
 ```
 
@@ -47,7 +61,7 @@ built from is pinned in `pinned-manifest.xml` at the top of the tree.
 
 The app and `guesthouse-vm new --kind android` download the published image from files.ruxn.com, a
 compressed qcow2 of `disk-vda.img`, and keep it only if its SHA-256 is the one in
-`linux/app-core/src/downloads.rs`. A new build is published under a new name, with its checksum there.
+`shared/catalog/src/android.rs`. A new build is published under a new name, with its checksum there.
 Each published image has its pinned manifest beside it, `…-manifest.xml`.
 
 A machine's system disk holds `/metadata`, where Android keeps the key to its data disk. A machine
