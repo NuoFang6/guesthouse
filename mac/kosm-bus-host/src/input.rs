@@ -10,9 +10,8 @@ use guesthouse_kosm_bus_proto::{
     KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION, KOSM_BUS_SVC_INPUT,
     KOSM_INPUT_CAP_KBD, KOSM_INPUT_CAP_MOUSE, KOSM_INPUT_CAP_TABLET, KOSM_INPUT_SHM_FILE,
     KOSM_INPUT_SLICE_CAPACITY, KOSM_INPUT_SLICE_DESC_OFFSET, KOSM_INPUT_SLICE_ENTRY_SIZE,
-    KOSM_INPUT_SLICE_HDR_OFFSET, KOSM_INPUT_SVC_STATE_ACTIVE_PTR_OFF,
-    KOSM_INPUT_SVC_STATE_CAPS_OFF, KOSM_INPUT_WAKE_FILE, KOSM_IRQ_ALWAYS, KOSM_IRQ_ARMED,
-    KOSM_IRQ_FIRED, RingGeometry, doorbell_offset,
+    KOSM_INPUT_SLICE_HDR_OFFSET, KOSM_INPUT_SVC_STATE_ACTIVE_PTR_OFF, KOSM_INPUT_SVC_STATE_CAPS_OFF,
+    KOSM_INPUT_WAKE_FILE, KOSM_IRQ_ALWAYS, KOSM_IRQ_ARMED, KOSM_IRQ_FIRED, RingGeometry, doorbell_offset,
 };
 use std::io;
 use std::os::fd::RawFd;
@@ -35,10 +34,7 @@ impl InputService {
         let shm_path = run_dir.join(KOSM_INPUT_SHM_FILE);
         let wake_path = run_dir.join(KOSM_INPUT_WAKE_FILE);
 
-        let shm = Arc::new(ShmRegion::create_file_backed(
-            shm_path,
-            KOSM_BUS_BAR4_INPUT_SIZE as usize,
-        )?);
+        let shm = Arc::new(ShmRegion::create_file_backed(shm_path, KOSM_BUS_BAR4_INPUT_SIZE as usize)?);
         let wake_fifo = WakeFifo::create(wake_path)?;
         let stop_pipe = Arc::new(PipePair::new()?);
 
@@ -52,11 +48,9 @@ impl InputService {
 
         let worker_shm = Arc::clone(&shm);
         let worker_stop = Arc::clone(&stop_pipe);
-        let worker = thread::Builder::new()
-            .name("kosm-input-irq".to_owned())
-            .spawn(move || {
-                input_irq_loop(kq, wake_fifo, worker_stop, worker_shm, callbacks);
-            })?;
+        let worker = thread::Builder::new().name("kosm-input-irq".to_owned()).spawn(move || {
+            input_irq_loop(kq, wake_fifo, worker_stop, worker_shm, callbacks);
+        })?;
 
         Ok(Self { shm, stop_pipe, worker: Some(worker) })
     }
@@ -98,8 +92,7 @@ fn init_input_ring(shm: &ShmRegion) {
         data_size: 0,
         flags: KOSM_BUS_RING_F_IRQ_COALESCE | KOSM_BUS_RING_F_HOST_TO_GUEST,
         msix_vector: u32::from(KOSM_BUS_MSIX_INPUT_BASE),
-        doorbell_offset: doorbell_offset(KOSM_BUS_SVC_INPUT, 0)
-            .expect("input doorbell offset valid"),
+        doorbell_offset: doorbell_offset(KOSM_BUS_SVC_INPUT, 0).expect("input doorbell offset valid"),
         region_size: KOSM_BUS_BAR4_INPUT_SIZE,
     };
     debug_assert_eq!(geom.validate_in_slice(KOSM_BUS_BAR4_INPUT_SIZE), Ok(()));

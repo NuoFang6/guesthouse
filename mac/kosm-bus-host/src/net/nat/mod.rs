@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! `smoltcp 0.14` TCP transparent proxy, `kqueue` BSD socket NAT engine,
+//! `hostfwd`/`guestfwd` bridges, UDP NAT, DNS proxy, and ICMP ping for Kosm-Net.
+
+mod dispatch;
+mod kqueue;
+mod smol;
+mod sockets;
+mod tcp;
+mod udp_icmp;
+
+pub(crate) use self::kqueue::NetKqueue;
+
+use self::kqueue::{
+    TAG_DNS_UDP, TAG_DOORBELL, TAG_HOSTFWD_TCP, TAG_HOSTFWD_UDP, TAG_ICMP_PING, TAG_STOP, TAG_TCP_CONN,
+    TAG_UDP_NAT, make_tag, split_tag,
+};
+use self::smol::{SmolShmDevice, build_smoltcp_iface};
+use self::sockets::{open_tcp_listener, open_udp_bound};
+use self::tcp::{HostFwdTcpListener, TcpConn, TcpFourTuple};
+use self::udp_icmp::{
+    DNS_IDLE_TIMEOUT, DnsUdpEntry, HostFwdUdpSocket, ICMP_IDLE_TIMEOUT, IcmpPingEntry, UDP_IDLE_TIMEOUT,
+    UdpNatEntry, UdpNatKey,
+};
+use crate::net::dhcp_dns::{
+    ETH_HLEN, GUEST_IPV4, GW_IPV4, GW_IPV6_LL, GW_MAC, build_arp_reply, build_ipv6_icmp_frame,
+    discover_upstream_dns,
+};
+use crate::net::ring::NetRingSet;
+use crate::shm::PipePair;
+use crate::{NetConfig, NetGuestFwd};
+use smoltcp::iface::{Interface, PollResult, SocketSet};
+use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
+use smoltcp::wire::EthernetAddress;
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::fd::AsRawFd;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const NEIGHBOR_REFRESH_INTERVAL: Duration = Duration::from_secs(25);
+
+/// Shared diagnostic counters observable by tests and monitoring.
+#[derive(Default)]
+pub(crate) struct NetStats {
+    pub(crate) blocked_loopback: AtomicU64,
+    pub(crate) tcp_conns_opened: AtomicU64,
+    pub(crate) udp_packets_nat: AtomicU64,
+}
+
+/// Startup result returned synchronously from binding `host_fwds` before spawning the worker.
+pub(crate) struct PreparedNetEngine {
+    pub(crate) engine: NetEngine,
+    pub(crate) bound_hostfwd_ports: Vec<(u16, bool)>,
+}
+
+pub(crate) struct NetEngine {
+    kq: NetKqueue,
+    stop_pipe: Arc<PipePair>,
+    doorbells: Arc<[Option<PipePair>; 8]>,
+    reset_flag: Arc<AtomicBool>,
+    stats: Arc<NetStats>,
+
+    mtu: u32,
+    host_loopback: bool,
+    guest_mac: EthernetAddress,
+    guest_ipv6: Option<Ipv6Addr>,
+    guest_fwds: Vec<NetGuestFwd>,
+    guest_fwd_ips: Vec<Ipv4Addr>,
+
+    start_time: Instant,
+    ip_id: u16,
+    next_id: usize,
+    next_ephemeral_port: u16,
+    last_neighbor_refresh: Instant,
+    last_dns_refresh: Instant,
+    upstream_dns: Vec<SocketAddr>,
+
+    dev: SmolShmDevice,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+
+    hostfwd_tcp: Vec<HostFwdTcpListener>,
+    hostfwd_udp: Vec<HostFwdUdpSocket>,
+
+    tcp_conns: HashMap<usize, TcpConn>,
+    tcp_tuples: HashMap<TcpFourTuple, usize>,
+
+    udp_by_id: HashMap<usize, UdpNatEntry>,
+    udp_by_key: HashMap<UdpNatKey, usize>,
+
+    dns_pending: HashMap<usize, DnsUdpEntry>,
+    icmp_by_id: HashMap<usize, IcmpPingEntry>,
+    icmp_by_key: HashMap<(Ipv4Addr, u16), usize>,
+
+    tx_scratch: Vec<u8>,
+    seg_scratch: Vec<u8>,
+    dgram_scratch: Vec<u8>,
+}
+
+impl NetEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare(
+        cfg: &NetConfig,
+        mtu: u32,
+        guest_mac: EthernetAddress,
+        rings: NetRingSet,
+        doorbells: Arc<[Option<PipePair>; 8]>,
+        stop_pipe: Arc<PipePair>,
+        reset_flag: Arc<AtomicBool>,
+        stats: Arc<NetStats>,
+    ) -> io::Result<PreparedNetEngine> {
+        let kq = NetKqueue::new()?;
+        kq.add_read(stop_pipe.read_fd(), make_tag(TAG_STOP, 0))?;
+
+        for (q, slot) in doorbells.iter().enumerate() {
+            if let Some(pipe) = slot {
+                kq.add_read(pipe.read_fd(), make_tag(TAG_DOORBELL, q))?;
+            }
+        }
+
+        let mut hostfwd_tcp = Vec::new();
+        let mut hostfwd_udp = Vec::new();
+        let mut bound_hostfwd_ports = Vec::with_capacity(cfg.host_fwds.len());
+
+        for fwd in &cfg.host_fwds {
+            if fwd.udp {
+                let (fd, bound_port) = open_udp_bound(fwd.host_port)?;
+                let idx = hostfwd_udp.len();
+                kq.add_read(fd.as_raw_fd(), make_tag(TAG_HOSTFWD_UDP, idx))?;
+                bound_hostfwd_ports.push((bound_port, true));
+                hostfwd_udp.push(HostFwdUdpSocket {
+                    fd,
+                    guest_port: fwd.guest_port,
+                    sessions: HashMap::new(),
+                });
+            } else {
+                let (fd, bound_port) = open_tcp_listener(fwd.host_port)?;
+                let idx = hostfwd_tcp.len();
+                kq.add_read(fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, idx))?;
+                bound_hostfwd_ports.push((bound_port, false));
+                hostfwd_tcp.push(HostFwdTcpListener { fd, guest_port: fwd.guest_port });
+            }
+        }
+
+        let start_time = Instant::now();
+        let mut dev = SmolShmDevice::new(mtu as usize, rings);
+        let iface = build_smoltcp_iface(&mut dev, SmolInstant::from_micros(0));
+
+        let guest_fwd_ips: Vec<Ipv4Addr> =
+            cfg.guest_fwds.iter().map(|g| Ipv4Addr::from_bits(g.guest_ipv4)).collect();
+
+        let upstream_dns = discover_upstream_dns();
+
+        let mut engine = Self {
+            kq,
+            stop_pipe,
+            doorbells,
+            reset_flag,
+            stats,
+            mtu,
+            host_loopback: cfg.host_loopback,
+            guest_mac,
+            guest_ipv6: None,
+            guest_fwds: cfg.guest_fwds.clone(),
+            guest_fwd_ips,
+            start_time,
+            ip_id: 1,
+            next_id: 1,
+            next_ephemeral_port: 49_152,
+            last_neighbor_refresh: start_time - NEIGHBOR_REFRESH_INTERVAL,
+            last_dns_refresh: start_time,
+            upstream_dns,
+            dev,
+            iface,
+            sockets: SocketSet::new(Vec::new()),
+            hostfwd_tcp,
+            hostfwd_udp,
+            tcp_conns: HashMap::new(),
+            tcp_tuples: HashMap::new(),
+            udp_by_id: HashMap::new(),
+            udp_by_key: HashMap::new(),
+            dns_pending: HashMap::new(),
+            icmp_by_id: HashMap::new(),
+            icmp_by_key: HashMap::new(),
+            tx_scratch: Vec::with_capacity(65_568),
+            seg_scratch: Vec::with_capacity(65_568),
+            dgram_scratch: vec![0u8; 65_536],
+        };
+
+        engine.refresh_guest_neighbor(true);
+
+        Ok(PreparedNetEngine { engine, bound_hostfwd_ports })
+    }
+
+    #[inline]
+    fn smol_now(&self) -> SmolInstant {
+        SmolInstant::from_micros(self.start_time.elapsed().as_micros() as i64)
+    }
+
+    #[inline]
+    fn alloc_id(&mut self) -> usize {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn alloc_ephemeral_port(&mut self) -> u16 {
+        for _ in 0..16_384 {
+            let port = self.next_ephemeral_port;
+            self.next_ephemeral_port = if port >= 65_534 { 49_152 } else { port + 1 };
+            let used =
+                self.tcp_tuples.keys().any(|t| t.remote_ip == IpAddr::V4(GW_IPV4) && t.remote_port == port);
+            if !used {
+                return port;
+            }
+        }
+        self.next_ephemeral_port
+    }
+
+    /// Injects a synthetic ARP Reply `(GUEST_IPV4 -> guest_mac)` into `smoltcp` so its
+    /// internal neighbor cache never misses or stalls on ARP expiry for the guest NIC.
+    fn refresh_guest_neighbor(&mut self, force: bool) {
+        let now_std = Instant::now();
+        if !force && now_std.duration_since(self.last_neighbor_refresh) < NEIGHBOR_REFRESH_INTERVAL {
+            return;
+        }
+        self.last_neighbor_refresh = now_std;
+        let arp = build_arp_reply(self.guest_mac, GUEST_IPV4, GW_MAC, GW_IPV4);
+        self.dev.push_ingress(&arp);
+        let now = self.smol_now();
+        let _ = self.iface.poll_ingress_single(now, &mut self.dev, &mut self.sockets);
+    }
+
+    /// Injects a synthetic ICMPv6 Neighbor Advertisement so `smoltcp` knows the guest's
+    /// IPv6 link-layer address immediately.
+    fn seed_ipv6_neighbor(&mut self, guest_ip6: Ipv6Addr) {
+        if guest_ip6.is_unspecified() || guest_ip6.is_multicast() {
+            return;
+        }
+        let mut na = [0u8; 32];
+        na[0] = 136; // Neighbor Advertisement
+        na[4] = 0x20; // OVERRIDE
+        na[8..24].copy_from_slice(&guest_ip6.octets());
+        na[24] = 2; // Target LLADDR
+        na[25] = 1;
+        na[26..32].copy_from_slice(&self.guest_mac.0);
+        if let Some(frame) = build_ipv6_icmp_frame(self.guest_mac, GW_MAC, guest_ip6, GW_IPV6_LL, 255, &na) {
+            self.dev.push_ingress(&frame);
+            let now = self.smol_now();
+            let _ = self.iface.poll_ingress_single(now, &mut self.dev, &mut self.sockets);
+        }
+    }
+
+    /// Main `kqueue` event loop running on the dedicated `kosm-net-io` thread.
+    pub(crate) fn run(mut self) {
+        // SAFETY: zero-initialized `libc::kevent` array is valid output storage for `kevent()`.
+        let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 64];
+
+        loop {
+            if self.reset_flag.swap(false, Ordering::AcqRel) {
+                self.perform_reset();
+            }
+
+            // 1. Flush any deferred RX frames before processing new work.
+            self.dev.tx_sink.drain_deferred();
+
+            // 2. Drain guest TX rings (clear cons_sleeping first).
+            self.dev.tx_sink.rings.clear_tx_sleeping();
+            let drained_tx = self.drain_guest_tx_batch();
+
+            // 3. Poll smoltcp ingress + egress to process guest TCP segments.
+            let now = self.smol_now();
+            let _ = self.iface.poll(now, &mut self.dev, &mut self.sockets);
+
+            // 4. Pump all active TCP connections (smoltcp RX -> host, host -> smoltcp TX).
+            let pumped = self.pump_all_tcp_conns();
+
+            // 5. Burst-flush newly-queued host->guest TCP segments & window updates into SHM.
+            if pumped || drained_tx > 0 {
+                let now2 = self.smol_now();
+                for _ in 0..64 {
+                    if self.iface.poll_egress(now2, &mut self.dev, &mut self.sockets) == PollResult::None {
+                        break;
+                    }
+                }
+            }
+
+            // 6. Reap closed TCP connections and expired UDP/DNS/ICMP entries.
+            self.reap_closed_tcp();
+            self.reap_expired_dgrams();
+
+            // 7. Coalesced RX MSI-X raise for all frames pushed in this turn.
+            self.dev.tx_sink.rings.flush_rx_irqs();
+
+            // If a full TX batch was drained or progress was made and more TX work is waiting,
+            // keep spinning without blocking in kevent to sustain multi-Gbit/s streaming.
+            if (drained_tx > 0 || pumped) && self.has_immediate_tx_work() {
+                continue;
+            }
+
+            // 8. Dekker sleep protocol: arm cons_sleeping = 1 and re-check TX rings before sleep.
+            if self.dev.tx_sink.rings.prepare_sleep_check_tx() {
+                continue;
+            }
+
+            // 9. Compute exact kqueue sleep timeout (None = 0 idle wakeups/s when idle!).
+            let timeout = self.compute_wait_timeout();
+
+            let n = match self.kq.wait(&mut events, timeout) {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+
+            let mut should_stop = false;
+            for ev in &events[..n] {
+                let (kind, id) = split_tag(ev.udata as usize);
+                match kind {
+                    TAG_STOP => {
+                        self.stop_pipe.drain();
+                        should_stop = true;
+                        break;
+                    }
+                    TAG_DOORBELL => {
+                        if let Some(Some(pipe)) = self.doorbells.get(id) {
+                            pipe.drain();
+                        }
+                        if id >= 4 {
+                            self.dev.tx_sink.rings.on_rx_replenish(id - 4);
+                        }
+                    }
+                    TAG_HOSTFWD_TCP => {
+                        self.accept_hostfwd_tcp(id);
+                    }
+                    TAG_HOSTFWD_UDP => {
+                        self.read_hostfwd_udp(id);
+                    }
+                    TAG_TCP_CONN => {
+                        self.handle_tcp_host_event(id, ev.filter, ev.flags);
+                    }
+                    TAG_UDP_NAT => {
+                        self.read_udp_nat(id);
+                    }
+                    TAG_DNS_UDP => {
+                        self.read_dns_udp(id);
+                    }
+                    TAG_ICMP_PING => {
+                        self.read_icmp_ping(id);
+                    }
+                    _ => {}
+                }
+            }
+
+            if should_stop {
+                break;
+            }
+        }
+
+        self.shutdown_all_sockets();
+    }
+
+    fn has_immediate_tx_work(&mut self) -> bool {
+        // Check if smoltcp itself wants immediate egress and RX ring has space.
+        let now = self.smol_now();
+        let smol_immediate = self.dev.tx_sink.has_space_for(self.mtu as usize + ETH_HLEN)
+            && self.iface.poll_delay(now, &self.sockets).is_some_and(|d| d == SmolDuration::ZERO);
+        smol_immediate || !self.dev.ingress.is_empty()
+    }
+
+    fn compute_wait_timeout(&mut self) -> Option<Duration> {
+        let mut timeout: Option<Duration> = None;
+
+        // smoltcp TCP timers (retransmit, keepalive, close, etc.)
+        let now = self.smol_now();
+        if let Some(d) = self.iface.poll_delay(now, &self.sockets) {
+            let std_d = Duration::from_micros(d.total_micros());
+            timeout = Some(timeout.map_or(std_d, |cur| cur.min(std_d)));
+        }
+
+        // Only schedule periodic timeout if transient UDP/DNS/ICMP NAT entries exist.
+        let now_std = Instant::now();
+        for entry in self.dns_pending.values() {
+            let rem = DNS_IDLE_TIMEOUT.saturating_sub(now_std.duration_since(entry.created));
+            timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
+        }
+        for entry in self.udp_by_id.values() {
+            let rem = UDP_IDLE_TIMEOUT.saturating_sub(now_std.duration_since(entry.last_used));
+            timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
+        }
+        for entry in self.icmp_by_id.values() {
+            let rem = ICMP_IDLE_TIMEOUT.saturating_sub(now_std.duration_since(entry.last_used));
+            timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
+        }
+
+        timeout
+    }
+
+    fn perform_reset(&mut self) {
+        self.shutdown_all_sockets();
+        self.dev.clear_ingress();
+        self.dev.tx_sink.deferred.clear();
+        self.dev.tx_sink.rings.reset_all();
+        let now = self.smol_now();
+        self.iface = build_smoltcp_iface(&mut self.dev, now);
+        self.refresh_guest_neighbor(true);
+    }
+
+    fn shutdown_all_sockets(&mut self) {
+        for (_, conn) in self.tcp_conns.drain() {
+            self.kq.delete_read(conn.host_fd.as_raw_fd());
+            self.kq.delete_write(conn.host_fd.as_raw_fd());
+            self.sockets.remove(conn.smol_handle);
+        }
+        self.tcp_tuples.clear();
+
+        for (_, entry) in self.udp_by_id.drain() {
+            self.kq.delete_read(entry.fd.as_raw_fd());
+        }
+        self.udp_by_key.clear();
+
+        for (_, entry) in self.dns_pending.drain() {
+            self.kq.delete_read(entry.fd.as_raw_fd());
+        }
+
+        for (_, entry) in self.icmp_by_id.drain() {
+            self.kq.delete_read(entry.fd.as_raw_fd());
+        }
+        self.icmp_by_key.clear();
+    }
+}

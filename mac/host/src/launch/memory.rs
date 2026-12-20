@@ -296,7 +296,7 @@ pub(crate) fn kosm_bus_services_with_override(env_override: Option<&str>) -> Kos
     };
     let mut svc = KosmBusServices { input: false, stream: false, fs: false, net: false, audio: false };
     let mut any = false;
-    for tok in raw.split(['+', ':', '|', ',', ' ', '	']) {
+    for tok in raw.split(['+', ':', '|', ',', ' ', '\t']) {
         match tok.trim().to_ascii_lowercase().as_str() {
             "" => {}
             "input" => {

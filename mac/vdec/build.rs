@@ -20,6 +20,7 @@ fn main() {
         "vdec_parameters.h",
         "vdec_proto.h",
         "../../shared/kosm-bus-proto/include/kosm_bus_proto.h",
+        "../../shared/kosm-bus-proto/include/kosm_bus_proto_services.h",
     ] {
         println!("cargo:rerun-if-changed={file}");
     }

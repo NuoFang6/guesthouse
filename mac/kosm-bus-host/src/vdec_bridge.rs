@@ -11,14 +11,13 @@ use crate::HostCallbacks;
 use crate::shm::{Kqueue, PipePair, ShmRegion, UnixStreamListener};
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_BAR4_VDEC_SIZE, KOSM_BUS_MSIX_STREAM_VDEC, KOSM_BUS_RING_F_GUEST_TO_HOST,
-    KOSM_BUS_RING_F_HOST_TO_GUEST, KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC,
-    KOSM_BUS_RING_VERSION, KOSM_BUS_SVC_STREAM, KOSM_IRQ_ALWAYS, KOSM_STREAM_CH_VDEC,
-    KOSM_STREAM_RING_DATA_OFFSET, KOSM_STREAM_RING_ENTRY_SIZE, KOSM_STREAM_STATE_DIRECT_SHM_OFF,
-    KOSM_STREAM_STATE_GUEST_CONN_OFF, KOSM_STREAM_STATE_HOST_CONN_OFF,
-    KOSM_STREAM_VDEC_RX_DATA_SIZE, KOSM_STREAM_VDEC_RX_OFFSET, KOSM_STREAM_VDEC_RX_REGION_SIZE,
-    KOSM_STREAM_VDEC_TX_DATA_SIZE, KOSM_STREAM_VDEC_TX_OFFSET, KOSM_STREAM_VDEC_TX_REGION_SIZE,
-    KOSM_STREAM_VDEC_SOCK, KOSM_VDEC_SHM_MAGIC, KOSM_VDEC_SHM_NUM_FDS, KOSM_VDEC_SHM_VERSION,
-    KosmRingHdr, KosmVdecShmHello, RingGeometry, doorbell_offset,
+    KOSM_BUS_RING_F_HOST_TO_GUEST, KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION,
+    KOSM_BUS_SVC_STREAM, KOSM_IRQ_ALWAYS, KOSM_STREAM_CH_VDEC, KOSM_STREAM_RING_DATA_OFFSET,
+    KOSM_STREAM_RING_ENTRY_SIZE, KOSM_STREAM_STATE_DIRECT_SHM_OFF, KOSM_STREAM_STATE_GUEST_CONN_OFF,
+    KOSM_STREAM_STATE_HOST_CONN_OFF, KOSM_STREAM_VDEC_RX_DATA_SIZE, KOSM_STREAM_VDEC_RX_OFFSET,
+    KOSM_STREAM_VDEC_RX_REGION_SIZE, KOSM_STREAM_VDEC_SOCK, KOSM_STREAM_VDEC_TX_DATA_SIZE,
+    KOSM_STREAM_VDEC_TX_OFFSET, KOSM_STREAM_VDEC_TX_REGION_SIZE, KOSM_VDEC_SHM_MAGIC, KOSM_VDEC_SHM_NUM_FDS,
+    KOSM_VDEC_SHM_VERSION, KosmRingHdr, KosmVdecShmHello, RingGeometry, doorbell_offset,
 };
 use std::io;
 use std::mem::size_of;
@@ -66,11 +65,9 @@ impl VdecBridge {
         let worker_shm = Arc::clone(&shm);
         let worker_kick = Arc::clone(&kick_pipe);
         let worker_stop = Arc::clone(&stop_pipe);
-        let worker = thread::Builder::new()
-            .name("kosm-vdec-ctl".to_owned())
-            .spawn(move || {
-                vdec_ctl_loop(kq, listener, worker_kick, irq_pipe, worker_stop, worker_shm, callbacks);
-            })?;
+        let worker = thread::Builder::new().name("kosm-vdec-ctl".to_owned()).spawn(move || {
+            vdec_ctl_loop(kq, listener, worker_kick, irq_pipe, worker_stop, worker_shm, callbacks);
+        })?;
 
         Ok(Self { shm, kick_pipe, stop_pipe, worker: Some(worker) })
     }
@@ -141,8 +138,7 @@ fn init_vdec_rings(shm: &ShmRegion) {
             data_size: KOSM_STREAM_VDEC_TX_DATA_SIZE,
             flags: KOSM_BUS_RING_F_IRQ_COALESCE | KOSM_BUS_RING_F_GUEST_TO_HOST,
             msix_vector: u32::from(KOSM_BUS_MSIX_STREAM_VDEC),
-            doorbell_offset: doorbell_offset(KOSM_BUS_SVC_STREAM, tx_q)
-                .expect("vdec tx doorbell offset"),
+            doorbell_offset: doorbell_offset(KOSM_BUS_SVC_STREAM, tx_q).expect("vdec tx doorbell offset"),
             region_size: u64::from(KOSM_STREAM_VDEC_TX_REGION_SIZE),
         },
     );
@@ -161,8 +157,7 @@ fn init_vdec_rings(shm: &ShmRegion) {
             data_size: KOSM_STREAM_VDEC_RX_DATA_SIZE,
             flags: KOSM_BUS_RING_F_IRQ_COALESCE | KOSM_BUS_RING_F_HOST_TO_GUEST,
             msix_vector: u32::from(KOSM_BUS_MSIX_STREAM_VDEC),
-            doorbell_offset: doorbell_offset(KOSM_BUS_SVC_STREAM, rx_q)
-                .expect("vdec rx doorbell offset"),
+            doorbell_offset: doorbell_offset(KOSM_BUS_SVC_STREAM, rx_q).expect("vdec rx doorbell offset"),
             region_size: u64::from(KOSM_STREAM_VDEC_RX_REGION_SIZE),
         },
     );
@@ -334,9 +329,8 @@ fn vdec_ctl_loop(
                     }
                 }
                 TAG_CLIENT => {
-                    let is_current = active_client
-                        .as_ref()
-                        .is_some_and(|c| c.as_raw_fd() as libc::uintptr_t == ev.ident);
+                    let is_current =
+                        active_client.as_ref().is_some_and(|c| c.as_raw_fd() as libc::uintptr_t == ev.ident);
                     if is_current {
                         let fd = active_client.as_ref().expect("checked").as_raw_fd();
                         if check_client_disconnected(fd) || (ev.flags & libc::EV_EOF) != 0 {

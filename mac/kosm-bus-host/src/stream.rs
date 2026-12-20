@@ -17,15 +17,14 @@ use crate::vdec_bridge::VdecBridge;
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_BAR4_STREAM_SIZE, KOSM_BUS_RING_F_GUEST_TO_HOST, KOSM_BUS_RING_F_HOST_TO_GUEST,
     KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION, KOSM_BUS_SVC_STREAM,
-    KOSM_DROP_SPACE_WAKE_FILE, KOSM_IRQ_ALWAYS, KOSM_IRQ_ARMED, KOSM_IRQ_FIRED,
-    KOSM_STREAM_AGENT_SOCK, KOSM_STREAM_APPS_SOCK,
-    KOSM_STREAM_CH_AGENT, KOSM_STREAM_CH_APPS, KOSM_STREAM_CH_CLIPBOARD, KOSM_STREAM_CH_COUNT,
-    KOSM_STREAM_CH_DROP, KOSM_STREAM_CH_VDEC, KOSM_STREAM_CLIP_SOCK, KOSM_STREAM_NUM_QUEUES,
-    KOSM_STREAM_RING_DATA_OFFSET, KOSM_STREAM_RING_ENTRY_SIZE, KOSM_STREAM_SHM_FILE,
-    KOSM_STREAM_STATE_DIRECT_SHM_OFF, KOSM_STREAM_STATE_GUEST_CONN_OFF,
-    KOSM_STREAM_STATE_HOST_CONN_OFF, KOSM_STREAM_VDEC_RX_OFFSET, KOSM_STREAM_WAKE_FILE,
-    KosmRingHdr, RingGeometry, STREAM_CHANNEL_LAYOUTS, StreamChannelLayout, dekker_clear_sleeping,
-    dekker_mark_sleeping, dekker_try_wake, doorbell_offset, irq_try_fire,
+    KOSM_DROP_SPACE_WAKE_FILE, KOSM_IRQ_ALWAYS, KOSM_IRQ_ARMED, KOSM_IRQ_FIRED, KOSM_STREAM_AGENT_SOCK,
+    KOSM_STREAM_APPS_SOCK, KOSM_STREAM_CH_AGENT, KOSM_STREAM_CH_APPS, KOSM_STREAM_CH_CLIPBOARD,
+    KOSM_STREAM_CH_COUNT, KOSM_STREAM_CH_DROP, KOSM_STREAM_CH_VDEC, KOSM_STREAM_CLIP_SOCK,
+    KOSM_STREAM_NUM_QUEUES, KOSM_STREAM_RING_DATA_OFFSET, KOSM_STREAM_RING_ENTRY_SIZE, KOSM_STREAM_SHM_FILE,
+    KOSM_STREAM_STATE_DIRECT_SHM_OFF, KOSM_STREAM_STATE_GUEST_CONN_OFF, KOSM_STREAM_STATE_HOST_CONN_OFF,
+    KOSM_STREAM_VDEC_RX_OFFSET, KOSM_STREAM_WAKE_FILE, KosmRingHdr, RingGeometry, STREAM_CHANNEL_LAYOUTS,
+    StreamChannelLayout, dekker_clear_sleeping, dekker_mark_sleeping, dekker_try_wake, doorbell_offset,
+    irq_try_fire,
 };
 use std::io;
 use std::mem::size_of;
@@ -131,21 +130,19 @@ impl StreamService {
         let worker_dbs = Arc::clone(&doorbells);
         let worker_stop = Arc::clone(&stop_pipe);
 
-        let worker = thread::Builder::new()
-            .name("kosm-stream".to_owned())
-            .spawn(move || {
-                stream_worker_loop(
-                    kq,
-                    bridged,
-                    stream_wake,
-                    drop_space_wake,
-                    worker_dbs,
-                    worker_stop,
-                    worker_shm,
-                    worker_vdec_shm,
-                    callbacks,
-                );
-            })?;
+        let worker = thread::Builder::new().name("kosm-stream".to_owned()).spawn(move || {
+            stream_worker_loop(
+                kq,
+                bridged,
+                stream_wake,
+                drop_space_wake,
+                worker_dbs,
+                worker_stop,
+                worker_shm,
+                worker_vdec_shm,
+                callbacks,
+            );
+        })?;
 
         Ok(Self { shm, vdec, doorbells, stop_pipe, worker: Some(worker) })
     }
@@ -275,12 +272,7 @@ fn init_stream_channel_rings(shm: &ShmRegion, layout: &StreamChannelLayout) {
     );
 }
 
-fn init_one_stream_ring(
-    hdr: &KosmRingHdr,
-    geom: RingGeometry,
-    initial_host_conn: u32,
-    direct_shm: u32,
-) {
+fn init_one_stream_ring(hdr: &KosmRingHdr, geom: RingGeometry, initial_host_conn: u32, direct_shm: u32) {
     debug_assert_eq!(geom.validate_byte_stream_in_slice(KOSM_BUS_BAR4_STREAM_SIZE), Ok(()));
     hdr.head.store(0, Ordering::Relaxed);
     hdr.prod_sleeping.store(0, Ordering::Relaxed);
@@ -341,10 +333,8 @@ fn stream_worker_loop(
             if (TAG_CLIENT_BASE..TAG_DB_BASE).contains(&tag) {
                 let ch = (tag - TAG_CLIENT_BASE) as u32;
                 if let Some(bc) = bridged.iter_mut().find(|b| b.ch == ch) {
-                    let is_current = bc
-                        .client
-                        .as_ref()
-                        .is_some_and(|c| c.as_raw_fd() as libc::uintptr_t == ev.ident);
+                    let is_current =
+                        bc.client.as_ref().is_some_and(|c| c.as_raw_fd() as libc::uintptr_t == ev.ident);
                     if !is_current {
                         continue;
                     }
@@ -361,14 +351,7 @@ fn stream_worker_loop(
                 if let Some(ref pipe) = doorbells[q as usize] {
                     pipe.drain();
                 }
-                handle_stream_doorbell(
-                    &kq,
-                    q,
-                    &mut bridged,
-                    &drop_space_wake,
-                    &shm,
-                    &callbacks,
-                );
+                handle_stream_doorbell(&kq, q, &mut bridged, &drop_space_wake, &shm, &callbacks);
             }
         }
 
@@ -495,12 +478,7 @@ fn set_bridged_host_conn(
     callbacks.raise_msix(u32::from(layout.msix_vector));
 }
 
-fn disconnect_client(
-    kq: &Kqueue,
-    bc: &mut BridgedChannel,
-    shm: &ShmRegion,
-    callbacks: &HostCallbacks,
-) {
+fn disconnect_client(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &HostCallbacks) {
     if let Some(old) = bc.client.take() {
         kq.delete_read(old.as_raw_fd());
         if bc.write_armed {
@@ -513,12 +491,7 @@ fn disconnect_client(
     }
 }
 
-fn accept_bridged_clients(
-    kq: &Kqueue,
-    bc: &mut BridgedChannel,
-    shm: &ShmRegion,
-    callbacks: &HostCallbacks,
-) {
+fn accept_bridged_clients(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &HostCallbacks) {
     while let Ok(Some(client_fd)) = bc.listener.accept_nonblocking() {
         disconnect_client(kq, bc, shm, callbacks);
         if kq.add_read(client_fd.as_raw_fd(), TAG_CLIENT_BASE + bc.ch as usize).is_ok() {
@@ -581,9 +554,7 @@ fn pump_tx(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &Ho
 
         if sent_total >= MAX_BURST_BYTES {
             // Yield to other channels while keeping TX active for the next kqueue turn.
-            if !bc.write_armed
-                && kq.add_write(client_fd, TAG_CLIENT_BASE + bc.ch as usize).is_ok()
-            {
+            if !bc.write_armed && kq.add_write(client_fd, TAG_CLIENT_BASE + bc.ch as usize).is_ok() {
                 bc.write_armed = true;
             }
             break;
@@ -621,9 +592,7 @@ fn pump_tx(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &Ho
             match err.raw_os_error() {
                 Some(libc::EINTR) => continue,
                 Some(libc::EAGAIN) => {
-                    if !bc.write_armed
-                        && kq.add_write(client_fd, TAG_CLIENT_BASE + bc.ch as usize).is_ok()
-                    {
+                    if !bc.write_armed && kq.add_write(client_fd, TAG_CLIENT_BASE + bc.ch as usize).is_ok() {
                         bc.write_armed = true;
                     }
                     break;

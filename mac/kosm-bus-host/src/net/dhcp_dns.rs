@@ -112,10 +112,7 @@ pub(crate) fn is_blocked_outbound_ip(ip: IpAddr, host_loopback: bool) -> bool {
     match ip {
         IpAddr::V4(v4) => is_loopback_or_unspec_v4(v4) || v4 == GW_IPV4 || v4 == DNS_IPV4,
         IpAddr::V6(v6) => {
-            is_loopback_or_unspec_v6(v6)
-                || v6 == GW_IPV6_LL
-                || v6 == GW_IPV6_ULA
-                || v6 == DNS_IPV6_ULA
+            is_loopback_or_unspec_v6(v6) || v6 == GW_IPV6_LL || v6 == GW_IPV6_ULA || v6 == DNS_IPV6_ULA
         }
     }
 }
@@ -170,11 +167,7 @@ pub(crate) fn ipv6_pseudo_checksum(src: Ipv6Addr, dst: Ipv6Addr, next_hdr: u8, p
     sum = sum.wrapping_add(u32::from(next_hdr));
     sum = checksum_add(sum, payload);
     let csum = checksum_finish(sum);
-    if next_hdr == IPPROTO_UDP && csum == 0 {
-        0xffff
-    } else {
-        csum
-    }
+    if next_hdr == IPPROTO_UDP && csum == 0 { 0xffff } else { csum }
 }
 
 // ---------------------------------------------------------------------------
@@ -378,11 +371,7 @@ pub(crate) enum PmtudAction {
     Drop(Option<Vec<u8>>),
 }
 
-pub(crate) fn check_dgram_pmtud(
-    frame: &[u8],
-    link_mtu: u32,
-    ip_id: &mut u16,
-) -> PmtudAction {
+pub(crate) fn check_dgram_pmtud(frame: &[u8], link_mtu: u32, ip_id: &mut u16) -> PmtudAction {
     if link_mtu as usize <= EXT_WAN_MTU || frame.len() <= ETH_HLEN + EXT_WAN_MTU {
         return PmtudAction::Allow;
     }
@@ -445,8 +434,7 @@ pub(crate) fn check_dgram_pmtud(
             icmp[6..8].copy_from_slice(&(EXT_WAN_MTU as u16).to_be_bytes());
             icmp[8..].copy_from_slice(&ip[..quote_len]);
             *ip_id = ip_id.wrapping_add(1);
-            let reply =
-                build_ipv4_icmp_frame(GW_MAC, guest_mac, GW_IPV4, src_ip, *ip_id, 0xc0, &icmp);
+            let reply = build_ipv4_icmp_frame(GW_MAC, guest_mac, GW_IPV4, src_ip, *ip_id, 0xc0, &icmp);
             return PmtudAction::Drop(reply);
         }
         return PmtudAction::Drop(None);
@@ -569,11 +557,7 @@ pub(crate) fn handle_arp(
 
 /// Handles ICMPv6 Router Solicitation (133) and Neighbor Solicitation (135).
 /// Returns `Some(reply_frame)` if handled, or `None` if not an NDISC solicitation for us.
-pub(crate) fn handle_ipv6_ndisc(
-    frame: &[u8],
-    mtu: u32,
-    guest_mac: &mut EthernetAddress,
-) -> Option<Vec<u8>> {
+pub(crate) fn handle_ipv6_ndisc(frame: &[u8], mtu: u32, guest_mac: &mut EthernetAddress) -> Option<Vec<u8>> {
     if frame.len() < ETH_HLEN + 40 + 8 {
         return None;
     }
@@ -805,28 +789,11 @@ pub(crate) fn handle_dhcpv4(
     resp[o] = 255;
 
     let broadcast_flag = (flags & 0x8000) != 0;
-    let dst_mac = if broadcast_flag {
-        EthernetAddress::BROADCAST
-    } else {
-        chaddr
-    };
-    let dst_ip = if broadcast_flag {
-        Ipv4Addr::BROADCAST
-    } else {
-        GUEST_IPV4
-    };
+    let dst_mac = if broadcast_flag { EthernetAddress::BROADCAST } else { chaddr };
+    let dst_ip = if broadcast_flag { Ipv4Addr::BROADCAST } else { GUEST_IPV4 };
 
     *ip_id = ip_id.wrapping_add(1);
-    build_ipv4_udp_frame(
-        GW_MAC,
-        dst_mac,
-        GW_IPV4,
-        dst_ip,
-        DHCP_SERVER_PORT,
-        DHCP_CLIENT_PORT,
-        *ip_id,
-        &resp,
-    )
+    build_ipv4_udp_frame(GW_MAC, dst_mac, GW_IPV4, dst_ip, DHCP_SERVER_PORT, DHCP_CLIENT_PORT, *ip_id, &resp)
 }
 
 // ---------------------------------------------------------------------------

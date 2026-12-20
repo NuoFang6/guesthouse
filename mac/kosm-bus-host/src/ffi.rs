@@ -4,8 +4,8 @@
 //! unwinding never crosses the FFI boundary into QEMU.
 
 use crate::{
-    AudioConfig, ClockOffsetHandler, DoorbellInfo, FsConfig, HostCallbacks, HostConfig,
-    KosmBusHost, NetConfig, NetGuestFwd, NetHostFwd, RaiseMsixHandler, SliceInfo,
+    AudioConfig, ClockOffsetHandler, DoorbellInfo, FsConfig, HostCallbacks, HostConfig, KosmBusHost,
+    NetConfig, NetGuestFwd, NetHostFwd, RaiseMsixHandler, SliceInfo,
 };
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -121,12 +121,7 @@ pub struct KosmBusDoorbellInfo {
 
 impl From<DoorbellInfo> for KosmBusDoorbellInfo {
     fn from(d: DoorbellInfo) -> Self {
-        Self {
-            fd: d.fd,
-            service_id: d.service_id,
-            queue_id: d.queue_id,
-            bar0_offset: d.bar0_offset,
-        }
+        Self { fd: d.fd, service_id: d.service_id, queue_id: d.queue_id, bar0_offset: d.bar0_offset }
     }
 }
 
@@ -164,9 +159,7 @@ unsafe fn c_path_to_pathbuf(ptr: *const c_char, label: &str) -> Result<PathBuf, 
     }
     #[cfg(not(unix))]
     {
-        cstr.to_str()
-            .map(PathBuf::from)
-            .map_err(|_| format!("{label} is not valid UTF-8"))
+        cstr.to_str().map(PathBuf::from).map_err(|_| format!("{label} is not valid UTF-8"))
     }
 }
 
@@ -214,10 +207,7 @@ unsafe fn parse_net_config(ptr: *const KosmBusNetConfig) -> Result<Option<NetCon
         return Err(format!("kosm_bus_host_create: host_fwd_count {} exceeds limit", raw.host_fwd_count));
     }
     if raw.guest_fwd_count > MAX_FFI_FWD_RULES {
-        return Err(format!(
-            "kosm_bus_host_create: guest_fwd_count {} exceeds limit",
-            raw.guest_fwd_count
-        ));
+        return Err(format!("kosm_bus_host_create: guest_fwd_count {} exceeds limit", raw.guest_fwd_count));
     }
 
     let mut host_fwds = Vec::with_capacity(raw.host_fwd_count);
@@ -430,11 +420,7 @@ pub unsafe extern "C" fn kosm_bus_host_vm_state_change(host: *mut KosmBusHost, r
 /// # Safety
 /// `host` must be null or a live `KosmBusHost` pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kosm_bus_host_mmio_read(
-    host: *mut KosmBusHost,
-    offset: u64,
-    size: u32,
-) -> u64 {
+pub unsafe extern "C" fn kosm_bus_host_mmio_read(host: *mut KosmBusHost, offset: u64, size: u32) -> u64 {
     if host.is_null() {
         return 0;
     }

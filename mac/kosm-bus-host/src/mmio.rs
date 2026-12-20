@@ -7,40 +7,35 @@ use crate::shm::ShmRegion;
 use guesthouse_kosm_bus_proto::{
     ClockSnapshot, KOSM_AUDIO_NUM_QUEUES, KOSM_BUS_ADMIN_MAGIC, KOSM_BUS_ADMIN_PAGE_SIZE,
     KOSM_BUS_BAR4_ADMIN_OFFSET, KOSM_BUS_BAR4_ADMIN_SIZE, KOSM_BUS_BAR4_AUDIO_OFFSET,
-    KOSM_BUS_BAR4_AUDIO_SIZE, KOSM_BUS_BAR4_DEFAULT_SIZE, KOSM_BUS_BAR4_FS_OFFSET,
-    KOSM_BUS_BAR4_FS_SIZE, KOSM_BUS_BAR4_INPUT_OFFSET, KOSM_BUS_BAR4_INPUT_SIZE,
-    KOSM_BUS_BAR4_NET_OFFSET, KOSM_BUS_BAR4_NET_SIZE, KOSM_BUS_BAR4_STREAM_OFFSET,
-    KOSM_BUS_BAR4_STREAM_SIZE, KOSM_BUS_DOORBELL_STRIDE, KOSM_BUS_F_CLOCK_SYNC,
-    KOSM_BUS_F_DIRECT_DOORBELL_PAGES, KOSM_BUS_F_IRQ_COALESCE, KOSM_BUS_F_MSIX,
-    KOSM_BUS_F_SHM_BAR4, KOSM_BUS_F_SVC_ADMIN, KOSM_BUS_F_SVC_AUDIO, KOSM_BUS_F_SVC_FS,
-    KOSM_BUS_F_SVC_INPUT, KOSM_BUS_F_SVC_NET, KOSM_BUS_F_SVC_STREAM, KOSM_BUS_FB_MODE_NONE,
-    KOSM_BUS_HOST_GONE, KOSM_BUS_HOST_PAUSED, KOSM_BUS_HOST_READY, KOSM_BUS_MAGIC,
-    KOSM_BUS_MAX_SERVICES, KOSM_BUS_MSIX_ADMIN, KOSM_BUS_MSIX_AUDIO_BASE,
-    KOSM_BUS_MSIX_AUDIO_COUNT, KOSM_BUS_MSIX_FS_BASE, KOSM_BUS_MSIX_FS_COUNT,
-    KOSM_BUS_MSIX_INPUT_BASE, KOSM_BUS_MSIX_INPUT_COUNT, KOSM_BUS_MSIX_NET_BASE,
-    KOSM_BUS_MSIX_NET_COUNT, KOSM_BUS_MSIX_STREAM_BASE, KOSM_BUS_MSIX_STREAM_COUNT,
-    KOSM_BUS_PROTO_VER, KOSM_BUS_REG_ACK_FEATURES_HI, KOSM_BUS_REG_ACK_FEATURES_LO,
-    KOSM_BUS_REG_ADMIN_RING_GPA_HI, KOSM_BUS_REG_ADMIN_RING_GPA_LO, KOSM_BUS_REG_DEVICE_STATUS,
-    KOSM_BUS_REG_DISCARD_LEN_HI, KOSM_BUS_REG_DISCARD_LEN_LO, KOSM_BUS_REG_DISCARD_OFF_HI,
-    KOSM_BUS_REG_DISCARD_OFF_LO, KOSM_BUS_REG_FB_BASE, KOSM_BUS_REG_FB_END,
+    KOSM_BUS_BAR4_AUDIO_SIZE, KOSM_BUS_BAR4_DEFAULT_SIZE, KOSM_BUS_BAR4_FS_OFFSET, KOSM_BUS_BAR4_FS_SIZE,
+    KOSM_BUS_BAR4_INPUT_OFFSET, KOSM_BUS_BAR4_INPUT_SIZE, KOSM_BUS_BAR4_NET_OFFSET, KOSM_BUS_BAR4_NET_SIZE,
+    KOSM_BUS_BAR4_STREAM_OFFSET, KOSM_BUS_BAR4_STREAM_SIZE, KOSM_BUS_DOORBELL_STRIDE, KOSM_BUS_F_CLOCK_SYNC,
+    KOSM_BUS_F_DIRECT_DOORBELL_PAGES, KOSM_BUS_F_IRQ_COALESCE, KOSM_BUS_F_MSIX, KOSM_BUS_F_SHM_BAR4,
+    KOSM_BUS_F_SVC_ADMIN, KOSM_BUS_F_SVC_AUDIO, KOSM_BUS_F_SVC_FS, KOSM_BUS_F_SVC_INPUT, KOSM_BUS_F_SVC_NET,
+    KOSM_BUS_F_SVC_STREAM, KOSM_BUS_FB_MODE_NONE, KOSM_BUS_HOST_GONE, KOSM_BUS_HOST_PAUSED,
+    KOSM_BUS_HOST_READY, KOSM_BUS_MAGIC, KOSM_BUS_MAX_SERVICES, KOSM_BUS_MSIX_ADMIN,
+    KOSM_BUS_MSIX_AUDIO_BASE, KOSM_BUS_MSIX_AUDIO_COUNT, KOSM_BUS_MSIX_FS_BASE, KOSM_BUS_MSIX_FS_COUNT,
+    KOSM_BUS_MSIX_INPUT_BASE, KOSM_BUS_MSIX_INPUT_COUNT, KOSM_BUS_MSIX_NET_BASE, KOSM_BUS_MSIX_NET_COUNT,
+    KOSM_BUS_MSIX_STREAM_BASE, KOSM_BUS_MSIX_STREAM_COUNT, KOSM_BUS_PROTO_VER, KOSM_BUS_REG_ACK_FEATURES_HI,
+    KOSM_BUS_REG_ACK_FEATURES_LO, KOSM_BUS_REG_ADMIN_RING_GPA_HI, KOSM_BUS_REG_ADMIN_RING_GPA_LO,
+    KOSM_BUS_REG_DEVICE_STATUS, KOSM_BUS_REG_DISCARD_LEN_HI, KOSM_BUS_REG_DISCARD_LEN_LO,
+    KOSM_BUS_REG_DISCARD_OFF_HI, KOSM_BUS_REG_DISCARD_OFF_LO, KOSM_BUS_REG_FB_BASE, KOSM_BUS_REG_FB_END,
     KOSM_BUS_REG_FB_MODE_SIZE, KOSM_BUS_REG_FEATURES_HI, KOSM_BUS_REG_FEATURES_LO,
     KOSM_BUS_REG_HOSTMEM_SIZE_HI, KOSM_BUS_REG_HOSTMEM_SIZE_LO, KOSM_BUS_REG_MAGIC,
     KOSM_BUS_REG_NUM_SERVICES, KOSM_BUS_REG_PROTO_VER, KOSM_BUS_REG_SHM_BAR4_SIZE_HI,
     KOSM_BUS_REG_SHM_BAR4_SIZE_LO, KOSM_BUS_REG_SVC_ARG0_HI, KOSM_BUS_REG_SVC_ARG0_LO,
-    KOSM_BUS_REG_SVC_ARG1_HI, KOSM_BUS_REG_SVC_ARG1_LO, KOSM_BUS_REG_SVC_CMD,
-    KOSM_BUS_REG_SVC_DIR_BASE, KOSM_BUS_REG_SVC_DIR_END, KOSM_BUS_REG_SVC_DIR_STRIDE,
-    KOSM_BUS_REG_SVC_SELECT, KOSM_BUS_REG_SVC_STATUS, KOSM_BUS_REG_VTIMER_OFFSET_HI,
-    KOSM_BUS_REG_VTIMER_OFFSET_LO, KOSM_BUS_STATUS_GUEST_OK, KOSM_BUS_STATUS_HOST_GONE,
-    KOSM_BUS_STATUS_HOST_READY, KOSM_BUS_STATUS_PAUSED, KOSM_BUS_STATUS_RESET_REQ,
-    KOSM_BUS_SVC_ADMIN, KOSM_BUS_SVC_AUDIO, KOSM_BUS_SVC_CMD_BIND_RING,
-    KOSM_BUS_SVC_CMD_DISABLE_SVC, KOSM_BUS_SVC_CMD_ENABLE_SVC, KOSM_BUS_SVC_CMD_NONE,
-    KOSM_BUS_SVC_CMD_RESET_SVC, KOSM_BUS_SVC_COUNT_V1, KOSM_BUS_SVC_F_BAR4_SHM,
-    KOSM_BUS_SVC_F_ENABLED, KOSM_BUS_SVC_F_ISOLATED_FD, KOSM_BUS_SVC_F_RESTARTABLE,
+    KOSM_BUS_REG_SVC_ARG1_HI, KOSM_BUS_REG_SVC_ARG1_LO, KOSM_BUS_REG_SVC_CMD, KOSM_BUS_REG_SVC_DIR_BASE,
+    KOSM_BUS_REG_SVC_DIR_END, KOSM_BUS_REG_SVC_DIR_STRIDE, KOSM_BUS_REG_SVC_SELECT, KOSM_BUS_REG_SVC_STATUS,
+    KOSM_BUS_REG_VTIMER_OFFSET_HI, KOSM_BUS_REG_VTIMER_OFFSET_LO, KOSM_BUS_STATUS_GUEST_OK,
+    KOSM_BUS_STATUS_HOST_GONE, KOSM_BUS_STATUS_HOST_READY, KOSM_BUS_STATUS_PAUSED, KOSM_BUS_STATUS_RESET_REQ,
+    KOSM_BUS_SVC_ADMIN, KOSM_BUS_SVC_AUDIO, KOSM_BUS_SVC_CMD_BIND_RING, KOSM_BUS_SVC_CMD_DISABLE_SVC,
+    KOSM_BUS_SVC_CMD_ENABLE_SVC, KOSM_BUS_SVC_CMD_NONE, KOSM_BUS_SVC_CMD_RESET_SVC, KOSM_BUS_SVC_COUNT_V1,
+    KOSM_BUS_SVC_F_BAR4_SHM, KOSM_BUS_SVC_F_ENABLED, KOSM_BUS_SVC_F_ISOLATED_FD, KOSM_BUS_SVC_F_RESTARTABLE,
     KOSM_BUS_SVC_FS, KOSM_BUS_SVC_INPUT, KOSM_BUS_SVC_NET, KOSM_BUS_SVC_STATE_ACTIVE,
     KOSM_BUS_SVC_STATE_OFFLINE, KOSM_BUS_SVC_STATE_READY, KOSM_BUS_SVC_STATUS_EINVAL,
-    KOSM_BUS_SVC_STATUS_ENOENT, KOSM_BUS_SVC_STATUS_ENOSYS, KOSM_BUS_SVC_STATUS_OK,
-    KOSM_BUS_SVC_STREAM, KOSM_FS_NUM_QUEUES, KOSM_FS_RING_CAPACITY, KOSM_INPUT_SLICE_CAPACITY,
-    KOSM_NET_MAX_DOORBELL_QUEUES, KOSM_NET_RING_ENTRIES, KOSM_STREAM_NUM_QUEUES, KosmSvcDesc,
+    KOSM_BUS_SVC_STATUS_ENOENT, KOSM_BUS_SVC_STATUS_ENOSYS, KOSM_BUS_SVC_STATUS_OK, KOSM_BUS_SVC_STREAM,
+    KOSM_FS_NUM_QUEUES, KOSM_FS_RING_CAPACITY, KOSM_INPUT_SLICE_CAPACITY, KOSM_NET_MAX_DOORBELL_QUEUES,
+    KOSM_NET_RING_ENTRIES, KOSM_STREAM_NUM_QUEUES, KosmSvcDesc,
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -85,11 +80,7 @@ pub struct MmioState {
 }
 
 impl MmioState {
-    pub fn new(
-        svc: MmioServices,
-        admin_shm: Arc<ShmRegion>,
-        callbacks: Arc<HostCallbacks>,
-    ) -> Self {
+    pub fn new(svc: MmioServices, admin_shm: Arc<ShmRegion>, callbacks: Arc<HostCallbacks>) -> Self {
         let mut offered_features = KOSM_BUS_F_MSIX
             | KOSM_BUS_F_SHM_BAR4
             | KOSM_BUS_F_DIRECT_DOORBELL_PAGES
@@ -145,9 +136,7 @@ impl MmioState {
             services[KOSM_BUS_SVC_INPUT as usize] = KosmSvcDesc {
                 service_id: KOSM_BUS_SVC_INPUT,
                 version: KOSM_BUS_PROTO_VER,
-                flags: KOSM_BUS_SVC_F_ENABLED
-                    | KOSM_BUS_SVC_F_BAR4_SHM
-                    | KOSM_BUS_SVC_F_RESTARTABLE,
+                flags: KOSM_BUS_SVC_F_ENABLED | KOSM_BUS_SVC_F_BAR4_SHM | KOSM_BUS_SVC_F_RESTARTABLE,
                 state: KOSM_BUS_SVC_STATE_READY,
                 num_queues: 1,
                 msix_base: KOSM_BUS_MSIX_INPUT_BASE,
@@ -216,9 +205,7 @@ impl MmioState {
             services[KOSM_BUS_SVC_NET as usize] = KosmSvcDesc {
                 service_id: KOSM_BUS_SVC_NET,
                 version: KOSM_BUS_PROTO_VER,
-                flags: KOSM_BUS_SVC_F_ENABLED
-                    | KOSM_BUS_SVC_F_BAR4_SHM
-                    | KOSM_BUS_SVC_F_RESTARTABLE,
+                flags: KOSM_BUS_SVC_F_ENABLED | KOSM_BUS_SVC_F_BAR4_SHM | KOSM_BUS_SVC_F_RESTARTABLE,
                 state: KOSM_BUS_SVC_STATE_READY,
                 num_queues: KOSM_NET_MAX_DOORBELL_QUEUES as u16,
                 msix_base: KOSM_BUS_MSIX_NET_BASE,
@@ -239,9 +226,7 @@ impl MmioState {
             services[KOSM_BUS_SVC_AUDIO as usize] = KosmSvcDesc {
                 service_id: KOSM_BUS_SVC_AUDIO,
                 version: KOSM_BUS_PROTO_VER,
-                flags: KOSM_BUS_SVC_F_ENABLED
-                    | KOSM_BUS_SVC_F_BAR4_SHM
-                    | KOSM_BUS_SVC_F_RESTARTABLE,
+                flags: KOSM_BUS_SVC_F_ENABLED | KOSM_BUS_SVC_F_BAR4_SHM | KOSM_BUS_SVC_F_RESTARTABLE,
                 state: KOSM_BUS_SVC_STATE_READY,
                 num_queues: KOSM_AUDIO_NUM_QUEUES as u16,
                 msix_base: KOSM_BUS_MSIX_AUDIO_BASE,
@@ -296,10 +281,7 @@ impl MmioState {
             }
         }
         self.write_clock_sample();
-        self.admin_shm
-            .admin_page()
-            .magic
-            .store(KOSM_BUS_ADMIN_MAGIC, Ordering::Release);
+        self.admin_shm.admin_page().magic.store(KOSM_BUS_ADMIN_MAGIC, Ordering::Release);
     }
 
     fn write_clock_sample(&mut self) {
@@ -322,8 +304,7 @@ impl MmioState {
 
     /// Marks the Admin Page as `HOST_GONE` during clean host teardown.
     pub fn mark_host_gone(&mut self) {
-        self.device_status =
-            (self.device_status & !KOSM_BUS_STATUS_HOST_READY) | KOSM_BUS_STATUS_HOST_GONE;
+        self.device_status = (self.device_status & !KOSM_BUS_STATUS_HOST_READY) | KOSM_BUS_STATUS_HOST_GONE;
         let admin = self.admin_shm.admin_page();
         admin.host_state.store(KOSM_BUS_HOST_GONE, Ordering::Release);
     }
@@ -338,10 +319,7 @@ impl MmioState {
             return None;
         }
         desc.epoch = desc.epoch.wrapping_add(1).max(1);
-        self.admin_shm
-            .admin_page()
-            .service_epochs[idx]
-            .store(desc.epoch, Ordering::Release);
+        self.admin_shm.admin_page().service_epochs[idx].store(desc.epoch, Ordering::Release);
         Some(desc.epoch)
     }
 
@@ -494,43 +472,31 @@ impl MmioState {
                     return MmioWriteAction::ResetDevice;
                 }
                 let host_bits = self.device_status
-                    & (KOSM_BUS_STATUS_HOST_READY
-                        | KOSM_BUS_STATUS_HOST_GONE
-                        | KOSM_BUS_STATUS_PAUSED);
+                    & (KOSM_BUS_STATUS_HOST_READY | KOSM_BUS_STATUS_HOST_GONE | KOSM_BUS_STATUS_PAUSED);
                 let guest_bits = val & KOSM_BUS_STATUS_GUEST_OK;
                 self.device_status = host_bits | guest_bits;
             }
             KOSM_BUS_REG_ACK_FEATURES_LO => {
                 let combined = (self.acked_features & 0xffff_ffff_0000_0000) | u64::from(val);
                 self.acked_features = combined & self.offered_features;
-                self.admin_shm
-                    .admin_page()
-                    .active_features
-                    .store(self.acked_features, Ordering::Release);
+                self.admin_shm.admin_page().active_features.store(self.acked_features, Ordering::Release);
             }
             KOSM_BUS_REG_ACK_FEATURES_HI => {
-                let combined =
-                    (self.acked_features & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
+                let combined = (self.acked_features & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
                 self.acked_features = combined & self.offered_features;
-                self.admin_shm
-                    .admin_page()
-                    .active_features
-                    .store(self.acked_features, Ordering::Release);
+                self.admin_shm.admin_page().active_features.store(self.acked_features, Ordering::Release);
             }
             KOSM_BUS_REG_ADMIN_RING_GPA_LO => {
-                self.admin_ring_gpa =
-                    (self.admin_ring_gpa & 0xffff_ffff_0000_0000) | u64::from(val);
+                self.admin_ring_gpa = (self.admin_ring_gpa & 0xffff_ffff_0000_0000) | u64::from(val);
             }
             KOSM_BUS_REG_ADMIN_RING_GPA_HI => {
-                self.admin_ring_gpa =
-                    (self.admin_ring_gpa & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
+                self.admin_ring_gpa = (self.admin_ring_gpa & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
             }
             KOSM_BUS_REG_DISCARD_OFF_LO => {
                 self.discard_off = (self.discard_off & 0xffff_ffff_0000_0000) | u64::from(val);
             }
             KOSM_BUS_REG_DISCARD_OFF_HI => {
-                self.discard_off =
-                    (self.discard_off & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
+                self.discard_off = (self.discard_off & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
             }
             KOSM_BUS_REG_SVC_SELECT => {
                 self.svc_select = val;

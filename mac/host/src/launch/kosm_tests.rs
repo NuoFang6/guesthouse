@@ -468,7 +468,9 @@ fn kosm_bus_all_wave2_services_replace_fs_net_and_audio_devices() {
     assert!(!args.iter().any(|a| a.contains("guesthouse-fs-pci") || a.contains("fs-io")));
     assert!(!args.iter().any(|a| a == "-netdev" || a.contains("virtio-net-pci")));
     assert!(args.windows(2).any(|w| w == ["-nic", "none"]));
-    assert!(!args.iter().any(|a| a == "-audiodev" || a.contains("ich9-intel-hda") || a.contains("hda-output")));
+    assert!(
+        !args.iter().any(|a| a == "-audiodev" || a.contains("ich9-intel-hda") || a.contains("hda-output"))
+    );
     assert!(!args.iter().any(|a| a.contains("virtio-serial-pci") || a.contains("virtserialport")));
 
     // Share fw_cfg tag is still emitted for guest mount discovery.
@@ -506,10 +508,7 @@ fn kosm_bus_all_wave2_services_replace_fs_net_and_audio_devices() {
     assert!(b_args.iter().any(|a| a.starts_with("virtio-net-pci,")));
     assert!(b_args.iter().any(|a| a == "ich9-intel-hda"));
     let b_bus = b_args.iter().find(|a| a.starts_with("kosm-bus-pci,")).unwrap();
-    assert_eq!(
-        b_bus,
-        "kosm-bus-pci,id=kosm-bus,addr=0x10.1,run-dir=/s/Run/vm,,1,services=input+stream"
-    );
+    assert_eq!(b_bus, "kosm-bus-pci,id=kosm-bus,addr=0x10.1,run-dir=/s/Run/vm,,1,services=input+stream");
 
     // WebDav socket share emits net-guestfwd when Kosm-Bus net is active.
     let with_guestfwd = Launch {

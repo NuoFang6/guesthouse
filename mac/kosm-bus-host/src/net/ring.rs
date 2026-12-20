@@ -6,12 +6,11 @@ use crate::HostCallbacks;
 use crate::shm::ShmRegion;
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE, KOSM_BUS_RING_F_GUEST_TO_HOST,
-    KOSM_BUS_RING_F_HOST_TO_GUEST, KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC,
-    KOSM_BUS_RING_VERSION, KOSM_BUS_SVC_NET, KOSM_IRQ_ALWAYS, KOSM_NET_ARENA_ALIGN,
-    KOSM_NET_ARENAS_BASE_OFF, KOSM_NET_DESC_F_DATA_VALID, KOSM_NET_DESC_F_GSO_TCPV4,
-    KOSM_NET_DESC_F_GSO_TCPV6, KOSM_NET_DESC_F_WRAPPED, KOSM_NET_MIN_FRAME_LEN,
-    KOSM_NET_RING_CTRL_OFF, KOSM_NET_RING_DESC_OFF, KOSM_NET_RING_ENTRIES,
-    KOSM_NET_RING_REGION_SIZE, KosmNetDesc, KosmRingHdr, RingGeometry,
+    KOSM_BUS_RING_F_HOST_TO_GUEST, KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION,
+    KOSM_BUS_SVC_NET, KOSM_IRQ_ALWAYS, KOSM_NET_ARENA_ALIGN, KOSM_NET_ARENAS_BASE_OFF,
+    KOSM_NET_DESC_F_DATA_VALID, KOSM_NET_DESC_F_GSO_TCPV4, KOSM_NET_DESC_F_GSO_TCPV6,
+    KOSM_NET_DESC_F_WRAPPED, KOSM_NET_MIN_FRAME_LEN, KOSM_NET_RING_CTRL_OFF, KOSM_NET_RING_DESC_OFF,
+    KOSM_NET_RING_ENTRIES, KOSM_NET_RING_REGION_SIZE, KosmNetDesc, KosmRingHdr, RingGeometry,
     dekker_clear_sleeping, dekker_mark_sleeping, dekker_try_wake, doorbell_offset, irq_try_fire,
     net_rx_queue, net_rx_ring_offset, net_tx_queue, net_tx_ring_offset,
 };
@@ -36,13 +35,7 @@ pub(crate) fn align_arena_len(len: usize) -> Option<u32> {
 }
 
 /// Initializes a single Net TX or RX ring region (`KosmRingHdr` + `KosmNetRingCtrl`).
-pub(crate) fn init_net_ring(
-    shm: &ShmRegion,
-    ring_off: u32,
-    queue_id: u32,
-    msix_vector: u16,
-    is_tx: bool,
-) {
+pub(crate) fn init_net_ring(shm: &ShmRegion, ring_off: u32, queue_id: u32, msix_vector: u16, is_tx: bool) {
     let hdr = shm.ring_hdr_at(ring_off as usize);
     hdr.head.store(0, Ordering::Relaxed);
     hdr.prod_sleeping.store(0, Ordering::Relaxed);
@@ -64,11 +57,7 @@ pub(crate) fn init_net_ring(
     ctrl.bytes.store(0, Ordering::Relaxed);
     ctrl.drops.store(0, Ordering::Relaxed);
 
-    let dir_flag = if is_tx {
-        KOSM_BUS_RING_F_GUEST_TO_HOST
-    } else {
-        KOSM_BUS_RING_F_HOST_TO_GUEST
-    };
+    let dir_flag = if is_tx { KOSM_BUS_RING_F_GUEST_TO_HOST } else { KOSM_BUS_RING_F_HOST_TO_GUEST };
 
     let geom = RingGeometry {
         magic: KOSM_BUS_RING_MAGIC,
@@ -82,8 +71,7 @@ pub(crate) fn init_net_ring(
         data_size: 0,
         flags: KOSM_BUS_RING_F_IRQ_COALESCE | dir_flag,
         msix_vector: u32::from(msix_vector),
-        doorbell_offset: doorbell_offset(KOSM_BUS_SVC_NET, queue_id)
-            .expect("net doorbell offset in range"),
+        doorbell_offset: doorbell_offset(KOSM_BUS_SVC_NET, queue_id).expect("net doorbell offset in range"),
         region_size: u64::from(KOSM_NET_RING_REGION_SIZE),
     };
     debug_assert_eq!(geom.validate(), Ok(()));
@@ -175,15 +163,7 @@ impl NetRingSet {
         }
 
         let cap = u64::from(KOSM_NET_RING_ENTRIES);
-        Self {
-            shm,
-            callbacks,
-            tx,
-            rx,
-            cap,
-            mask: cap - 1,
-            tx_cursor: 0,
-        }
+        Self { shm, callbacks, tx, rx, cap, mask: cap - 1, tx_cursor: 0 }
     }
 
     #[inline]
@@ -206,10 +186,7 @@ impl NetRingSet {
     fn read_desc(&self, desc_base_off: usize, index: u64) -> KosmNetDesc {
         let slot = (index & self.mask) as usize;
         let off = desc_base_off + slot * size_of::<KosmNetDesc>();
-        let ptr = self
-            .shm
-            .ptr_at(off, size_of::<KosmNetDesc>())
-            .expect("net desc slot within SHM bounds");
+        let ptr = self.shm.ptr_at(off, size_of::<KosmNetDesc>()).expect("net desc slot within SHM bounds");
         // SAFETY: `desc_base_off` is 64-byte aligned, `KosmNetDesc` is 32 B / 8 B aligned
         // plain-old-data, and volatile read snapshots the guest descriptor without aliasing.
         unsafe { std::ptr::read_volatile(ptr.cast::<KosmNetDesc>()) }
@@ -220,10 +197,7 @@ impl NetRingSet {
     fn write_desc(&self, desc_base_off: usize, index: u64, desc: KosmNetDesc) {
         let slot = (index & self.mask) as usize;
         let off = desc_base_off + slot * size_of::<KosmNetDesc>();
-        let ptr = self
-            .shm
-            .ptr_at(off, size_of::<KosmNetDesc>())
-            .expect("net desc slot within SHM bounds");
+        let ptr = self.shm.ptr_at(off, size_of::<KosmNetDesc>()).expect("net desc slot within SHM bounds");
         // SAFETY: `off` is within mapped SHM and 8-byte aligned; host is sole writer before
         // `rx_hdr.head` release store.
         unsafe { std::ptr::write_volatile(ptr.cast::<KosmNetDesc>(), desc) };
@@ -275,27 +249,11 @@ impl NetRingSet {
             let prev_tx_epoch = self.tx_hdr(q).epoch.load(Ordering::Relaxed);
             let prev_rx_epoch = self.rx_hdr(q).epoch.load(Ordering::Relaxed);
 
-            init_net_ring(
-                &self.shm,
-                tx_ring,
-                tx_q,
-                (KOSM_BUS_MSIX_NET_TX_BASE as u32 + q_u32) as u16,
-                true,
-            );
-            init_net_ring(
-                &self.shm,
-                rx_ring,
-                rx_q,
-                (KOSM_BUS_MSIX_NET_RX_BASE as u32 + q_u32) as u16,
-                false,
-            );
+            init_net_ring(&self.shm, tx_ring, tx_q, (KOSM_BUS_MSIX_NET_TX_BASE as u32 + q_u32) as u16, true);
+            init_net_ring(&self.shm, rx_ring, rx_q, (KOSM_BUS_MSIX_NET_RX_BASE as u32 + q_u32) as u16, false);
 
-            self.tx_hdr(q)
-                .epoch
-                .store(prev_tx_epoch.wrapping_add(1).max(1), Ordering::Release);
-            self.rx_hdr(q)
-                .epoch
-                .store(prev_rx_epoch.wrapping_add(1).max(1), Ordering::Release);
+            self.tx_hdr(q).epoch.store(prev_tx_epoch.wrapping_add(1).max(1), Ordering::Release);
+            self.rx_hdr(q).epoch.store(prev_rx_epoch.wrapping_add(1).max(1), Ordering::Release);
 
             self.tx[q].last_arena_tail = 0;
             self.rx[q].arena_head = 0;
@@ -330,13 +288,7 @@ impl NetRingSet {
         total_consumed
     }
 
-    fn drain_tx_queue<F>(
-        &mut self,
-        q: usize,
-        limit: usize,
-        scratch: &mut Vec<u8>,
-        on_frame: &mut F,
-    ) -> usize
+    fn drain_tx_queue<F>(&mut self, q: usize, limit: usize, scratch: &mut Vec<u8>, on_frame: &mut F) -> usize
     where
         F: FnMut(&[u8], TxFrameMeta),
     {
@@ -403,10 +355,7 @@ impl NetRingSet {
             good_packets += 1;
             good_bytes += data_len as u64;
 
-            let meta = TxFrameMeta {
-                flags: desc.flags,
-                gso_size: desc.gso_size,
-            };
+            let meta = TxFrameMeta { flags: desc.flags, gso_size: desc.gso_size };
             on_frame(scratch.as_slice(), meta);
         }
 
@@ -512,10 +461,7 @@ impl NetRingSet {
         let hdr = self.shm.ring_hdr_at(qs.ring_off);
         let ctrl = self.shm.net_ring_ctrl_at(qs.ctrl_off);
 
-        let dst_ptr = self
-            .shm
-            .ptr_at(qs.arena_off + data_off as usize, frame_len)
-            .ok_or(())?;
+        let dst_ptr = self.shm.ptr_at(qs.arena_off + data_off as usize, frame_len).ok_or(())?;
         // SAFETY: `dst_ptr` lies inside the producer-owned unoccupied arena span before `head`
         // is advanced with `Release` ordering; `frame` is a disjoint host slice.
         unsafe {
@@ -620,9 +566,7 @@ impl NetRingSet {
                     if next_hdr == 6 || next_hdr == 17 {
                         let src = u32::from_be_bytes([frame[34], frame[35], frame[36], frame[37]]);
                         let dst = u32::from_be_bytes([frame[50], frame[51], frame[52], frame[53]]);
-                        let ports = u32::from_be_bytes([
-                            frame[54], frame[55], frame[56], frame[57],
-                        ]);
+                        let ports = u32::from_be_bytes([frame[54], frame[55], frame[56], frame[57]]);
                         let h = src ^ dst ^ ports ^ (ports >> 16);
                         (h as usize) % nq
                     } else {
@@ -670,11 +614,7 @@ pub(crate) fn alloc_arena_slot(
         None
     } else {
         let end = arena_head.checked_add(aligned_len)?;
-        if end < arena_tail {
-            Some((arena_head, end, false))
-        } else {
-            None
-        }
+        if end < arena_tail { Some((arena_head, end, false)) } else { None }
     }
 }
 
@@ -686,12 +626,8 @@ pub(crate) fn alloc_arena_slot(
 ///
 /// Because `smoltcp` runs with `tcp: Checksum::None` and `ipv4: Checksum::Tx`, segmenting
 /// does not need software payload checksumming.
-pub(crate) fn segment_gso_frame<F>(
-    frame: &[u8],
-    meta: TxFrameMeta,
-    seg_buf: &mut Vec<u8>,
-    mut emit: F,
-) where
+pub(crate) fn segment_gso_frame<F>(frame: &[u8], meta: TxFrameMeta, seg_buf: &mut Vec<u8>, mut emit: F)
+where
     F: FnMut(&[u8]),
 {
     let is_v4 = (meta.flags & KOSM_NET_DESC_F_GSO_TCPV4) != 0;
@@ -817,12 +753,8 @@ pub(crate) fn segment_gso_frame<F>(
         return;
     }
 
-    let base_seq = u32::from_be_bytes([
-        frame[tcp_off + 4],
-        frame[tcp_off + 5],
-        frame[tcp_off + 6],
-        frame[tcp_off + 7],
-    ]);
+    let base_seq =
+        u32::from_be_bytes([frame[tcp_off + 4], frame[tcp_off + 5], frame[tcp_off + 6], frame[tcp_off + 7]]);
     let orig_flags = frame[tcp_off + 13];
 
     let mut offset = 0usize;

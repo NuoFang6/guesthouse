@@ -90,14 +90,19 @@ mod validate;
 pub use memory::{
     COMPACT_HOST_RAM_MB, COMPACT_MAX_HOSTMEM_MB, DEFAULT_HOSTMEM_MB, GRAPHICS_FILE, GRAPHICS_KOSM,
     HOST_MEMORY_RESERVE_MB, HOST_SWAP_MB_ENV, HOSTMEM_ENV, INPUT_RING_FILE, INPUT_SOCKET_FILE,
-    INPUT_WAKE_FILE, KOSM_DYLIB, KOSM_INPUT_ENV, KOSM_ROM_FILE, MIN_AUTO_HOSTMEM_MB, MemoryBudget,
+    INPUT_WAKE_FILE, KOSM_BUS_DEFAULT_AUDIO_CHANNELS, KOSM_BUS_DEFAULT_AUDIO_RATE,
+    KOSM_BUS_DEFAULT_AUDIO_VOLUME, KOSM_BUS_DEFAULT_NET_MTU, KOSM_BUS_DEFAULT_NET_QUEUES,
+    KOSM_BUS_DEFAULT_SERVICES, KOSM_BUS_ENV, KOSM_BUS_GPU_ADDR, KOSM_BUS_HUB_ADDR, KOSM_BUS_SERVICES_ENV,
+    KOSM_DYLIB, KOSM_INPUT_ENV, KOSM_ROM_FILE, KosmBusServices, MIN_AUTO_HOSTMEM_MB, MemoryBudget,
     VIRTIO_KEYBOARD, VIRTIO_MOUSE, VIRTIO_TABLET, budget_for_launch_with_override, host_swap_mb_override,
     hostmem_mb_for, kosm_bus_for, kosm_bus_services, kosm_cannot_start, kosm_input_for,
     resolve_memory_budget,
 };
-pub(crate) use memory::kosm_bus_services_with_override;
 #[cfg(test)]
-use memory::{hostmem_mb_with_override, kosm_bus_with_override, kosm_input_with_override};
+use memory::{
+    hostmem_mb_with_override, kosm_bus_services_with_override, kosm_bus_with_override,
+    kosm_input_with_override,
+};
 pub use validate::socket_problem;
 
 /// QEMU's accelerator, and the same with every processor in the Mac's TSO mode, x86's ordering of
@@ -357,8 +362,7 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     let kosm_fs_active = kosm_bus
         && kosm_svc.fs
         && matches!(&launch.shared_folder, Some(SharedFolder { way: ShareWay::VirtioFs { .. }, .. }));
-    let kosm_net_active =
-        kosm_bus && kosm_svc.net && launch.network.mode == crate::network::NetworkMode::Nat;
+    let kosm_net_active = kosm_bus && kosm_svc.net && launch.network.mode == crate::network::NetworkMode::Nat;
     let kosm_audio_active = kosm_bus && kosm_svc.audio && launch.sound;
 
     let mut nic_device = NETWORK_DEVICE.to_string();

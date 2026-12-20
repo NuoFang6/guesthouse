@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! On-demand `kqueue`-driven audio manager thread (`kosm-audio-mgr`).
+
+use super::coreaudio::CoreAudioOutput;
+use super::render::{
+    PacingClock, PlaybackRenderState, playback_ring_unread_bytes, produce_capture_silence,
+    render_playback_frames,
+};
+use crate::HostCallbacks;
+use crate::shm::{PipePair, ShmRegion, set_cloexec};
+use guesthouse_kosm_bus_proto::{
+    KOSM_AUDIO_CAPTURE_RING_OFF, KOSM_AUDIO_DEFAULT_PERIOD_FRAMES, KOSM_AUDIO_NUM_QUEUES,
+    KOSM_AUDIO_PLAYBACK_RING_OFF, KOSM_AUDIO_QUEUE_CAPTURE, KOSM_AUDIO_QUEUE_PLAYBACK, KOSM_IRQ_ALWAYS,
+};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::ptr;
+use std::sync::atomic::{Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+pub(super) const SILENCE_TIMEOUT_NS: u64 = 500_000_000; // 500 ms
+const COREAUDIO_IDLE_POLL: Duration = Duration::from_millis(100);
+const SW_PACE_MIN_MS: u64 = 2;
+const SW_PACE_MAX_MS: u64 = 8;
+const SW_MAX_FRAMES_PER_TICK: usize = 2048;
+const CTRL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(super) const TAG_STOP: usize = 1;
+pub(super) const TAG_CTRL: usize = 2;
+pub(super) const TAG_DB_PLAYBACK: usize = 3;
+pub(super) const TAG_DB_CAPTURE: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BackendPreference {
+    CoreAudioWithFallback,
+    #[cfg(test)]
+    SoftwareSinkOnly,
+}
+
+pub(super) struct AudioKqueue {
+    fd: OwnedFd,
+}
+
+impl AudioKqueue {
+    pub(super) fn new() -> io::Result<Self> {
+        // SAFETY: `kqueue` takes no arguments and returns a new descriptor or -1.
+        let raw = unsafe { libc::kqueue() };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` was just returned by `kqueue`.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        set_cloexec(fd.as_raw_fd())?;
+        Ok(Self { fd })
+    }
+
+    pub(super) fn add_read(&self, fd: RawFd, tag: usize) -> io::Result<()> {
+        let kev = libc::kevent {
+            ident: fd as libc::uintptr_t,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD | libc::EV_ENABLE,
+            fflags: 0,
+            data: 0,
+            udata: tag as *mut libc::c_void,
+        };
+        // SAFETY: `kev` points to one initialized `kevent` struct.
+        let rc = unsafe { libc::kevent(self.fd.as_raw_fd(), &kev, 1, ptr::null_mut(), 0, ptr::null()) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Waits for events. When `timeout` is `None`, blocks indefinitely (0 wakeups/s).
+    fn wait(&self, events: &mut [libc::kevent], timeout: Option<Duration>) -> io::Result<usize> {
+        let ts = timeout.map(|d| libc::timespec {
+            tv_sec: d.as_secs() as libc::time_t,
+            tv_nsec: d.subsec_nanos() as libc::c_long,
+        });
+        let ts_ptr = match ts.as_ref() {
+            Some(t) => t as *const libc::timespec,
+            None => ptr::null(),
+        };
+        loop {
+            // SAFETY: `events` is a valid mutable slice and `ts_ptr` is either null or valid.
+            let n = unsafe {
+                libc::kevent(
+                    self.fd.as_raw_fd(),
+                    ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as libc::c_int,
+                    ts_ptr,
+                )
+            };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+}
+
+pub(super) struct ControlSync {
+    state: Mutex<ControlSyncState>,
+    cv: Condvar,
+}
+
+struct ControlSyncState {
+    req_seq: u64,
+    ack_seq: u64,
+    exited: bool,
+}
+
+impl ControlSync {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Mutex::new(ControlSyncState { req_seq: 0, ack_seq: 0, exited: false }),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(super) fn bump_request(&self) -> u64 {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.req_seq = g.req_seq.wrapping_add(1);
+        g.req_seq
+    }
+
+    fn current_request(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).req_seq
+    }
+
+    fn ack(&self, seq: u64) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if seq > g.ack_seq {
+            g.ack_seq = seq;
+        }
+        self.cv.notify_all();
+    }
+
+    fn mark_exited(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.exited = true;
+        g.ack_seq = g.req_seq;
+        self.cv.notify_all();
+    }
+
+    pub(super) fn wait_for(&self, target_seq: u64) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut remaining = CTRL_WAIT_TIMEOUT;
+        while !g.exited && g.ack_seq < target_seq && !remaining.is_zero() {
+            let start = Instant::now();
+            let (next, res) = self.cv.wait_timeout(g, remaining).unwrap_or_else(|e| e.into_inner());
+            g = next;
+            if res.timed_out() {
+                break;
+            }
+            remaining = remaining.saturating_sub(start.elapsed());
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlaybackRunMode {
+    Stopped,
+    CoreAudio,
+    SoftwareSink,
+}
+
+pub(super) struct ManagerRuntime {
+    pub(super) shm: Arc<ShmRegion>,
+    pub(super) callbacks: Arc<HostCallbacks>,
+    pub(super) render_state: Arc<PlaybackRenderState>,
+    pub(super) enable_capture: bool,
+    pub(super) backend_pref: BackendPreference,
+    pub(super) silence_timeout_ns: u64,
+    coreaudio: Option<CoreAudioOutput>,
+    playback_mode: PlaybackRunMode,
+    sw_pb_pace: PacingClock,
+    sw_scratch: Vec<f32>,
+    capture_running: bool,
+    cap_pace: PacingClock,
+    cap_frames_since_irq: u64,
+}
+
+impl ManagerRuntime {
+    pub(super) fn new(
+        shm: Arc<ShmRegion>,
+        callbacks: Arc<HostCallbacks>,
+        render_state: Arc<PlaybackRenderState>,
+        enable_capture: bool,
+        backend_pref: BackendPreference,
+        silence_timeout_ns: u64,
+        now_ns: u64,
+    ) -> Self {
+        Self {
+            shm,
+            callbacks,
+            render_state,
+            enable_capture,
+            backend_pref,
+            silence_timeout_ns,
+            coreaudio: None,
+            playback_mode: PlaybackRunMode::Stopped,
+            sw_pb_pace: PacingClock::new(now_ns),
+            sw_scratch: Vec::new(),
+            capture_running: false,
+            cap_pace: PacingClock::new(now_ns),
+            cap_frames_since_irq: 0,
+        }
+    }
+
+    fn start_playback(&mut self) {
+        if self.playback_mode != PlaybackRunMode::Stopped {
+            return;
+        }
+        let now_ns = self.render_state.now_ns();
+        self.render_state.last_audio_ns.store(now_ns, Ordering::Release);
+
+        let started_hw = if self.backend_pref == BackendPreference::CoreAudioWithFallback {
+            self.try_start_coreaudio()
+        } else {
+            false
+        };
+
+        if started_hw {
+            self.playback_mode = PlaybackRunMode::CoreAudio;
+        } else {
+            self.sw_pb_pace.reset(now_ns);
+            self.playback_mode = PlaybackRunMode::SoftwareSink;
+        }
+
+        let hdr = self.shm.audio_header();
+        let pb_ring = self.shm.ring_hdr_at(KOSM_AUDIO_PLAYBACK_RING_OFF as usize);
+        pb_ring.cons_sleeping.store(0, Ordering::Release);
+        hdr.host_playback_running.store(1, Ordering::Release);
+    }
+
+    fn try_start_coreaudio(&mut self) -> bool {
+        if let Some(ref mut au) = self.coreaudio {
+            if au.start().is_ok() {
+                return true;
+            }
+            // Device may have changed; recreate once before falling back.
+            self.coreaudio = None;
+        }
+
+        let state_ptr = Arc::as_ptr(&self.render_state);
+        // SAFETY: `self.render_state` is owned by `ManagerRuntime` and dropped strictly
+        // after `self.coreaudio` is dropped in `shutdown()`.
+        let Ok(mut au) = (unsafe {
+            CoreAudioOutput::new(self.render_state.sample_rate, self.render_state.channels, state_ptr)
+        }) else {
+            return false;
+        };
+
+        if au.start().is_ok() {
+            self.coreaudio = Some(au);
+            true
+        } else {
+            drop(au);
+            false
+        }
+    }
+
+    fn stop_playback(&mut self) {
+        if self.playback_mode == PlaybackRunMode::Stopped {
+            return;
+        }
+        if let Some(ref mut au) = self.coreaudio {
+            au.stop();
+        }
+        self.playback_mode = PlaybackRunMode::Stopped;
+
+        let hdr = self.shm.audio_header();
+        let pb_ring = self.shm.ring_hdr_at(KOSM_AUDIO_PLAYBACK_RING_OFF as usize);
+        pb_ring.cons_sleeping.store(1, Ordering::Release);
+        hdr.host_playback_running.store(0, Ordering::Release);
+    }
+
+    fn start_capture(&mut self) {
+        if !self.enable_capture || self.capture_running {
+            return;
+        }
+        let now_ns = self.render_state.now_ns();
+        self.cap_pace.reset(now_ns);
+        self.cap_frames_since_irq = 0;
+        self.capture_running = true;
+        self.shm.audio_header().host_capture_running.store(1, Ordering::Release);
+    }
+
+    fn stop_capture(&mut self) {
+        if !self.capture_running {
+            return;
+        }
+        self.capture_running = false;
+        self.shm.audio_header().host_capture_running.store(0, Ordering::Release);
+    }
+
+    fn handle_playback_doorbell(&mut self) {
+        if self.render_state.vm_paused.load(Ordering::Acquire) {
+            return;
+        }
+        let hdr = self.shm.audio_header();
+        let active = hdr.playback_active.load(Ordering::Acquire) != 0;
+        let unread = playback_ring_unread_bytes(&self.shm);
+        if active || unread > 0 {
+            let now_ns = self.render_state.now_ns();
+            self.render_state.last_audio_ns.store(now_ns, Ordering::Release);
+            if self.playback_mode == PlaybackRunMode::Stopped {
+                self.start_playback();
+            }
+        }
+    }
+
+    fn handle_capture_doorbell(&mut self) {
+        if !self.enable_capture || self.render_state.vm_paused.load(Ordering::Acquire) {
+            return;
+        }
+        let active = self.shm.audio_header().capture_active.load(Ordering::Acquire) != 0;
+        if active {
+            self.start_capture();
+        } else {
+            self.stop_capture();
+        }
+    }
+
+    fn handle_ctrl(&mut self) {
+        if self.render_state.reset_requested.swap(false, Ordering::AcqRel) {
+            self.stop_playback();
+            self.stop_capture();
+
+            let hdr = self.shm.audio_header();
+            hdr.playback_active.store(0, Ordering::Release);
+            hdr.capture_active.store(0, Ordering::Release);
+
+            let pb_ring = self.shm.ring_hdr_at(KOSM_AUDIO_PLAYBACK_RING_OFF as usize);
+            pb_ring.head.store(0, Ordering::Release);
+            pb_ring.tail.store(0, Ordering::Release);
+            pb_ring.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
+            pb_ring.epoch.fetch_add(1, Ordering::AcqRel);
+
+            let cap_ring = self.shm.ring_hdr_at(KOSM_AUDIO_CAPTURE_RING_OFF as usize);
+            cap_ring.head.store(0, Ordering::Release);
+            cap_ring.tail.store(0, Ordering::Release);
+            cap_ring.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
+            cap_ring.epoch.fetch_add(1, Ordering::AcqRel);
+
+            self.render_state.frames_since_irq.store(0, Ordering::Relaxed);
+            self.cap_frames_since_irq = 0;
+        }
+
+        if self.render_state.vm_paused.load(Ordering::Acquire) {
+            self.stop_playback();
+            self.stop_capture();
+            return;
+        }
+
+        // VM resumed: restart playback/capture if still active or buffered.
+        let (pb_active, cap_active) = {
+            let hdr = self.shm.audio_header();
+            (
+                hdr.playback_active.load(Ordering::Acquire) != 0,
+                hdr.capture_active.load(Ordering::Acquire) != 0,
+            )
+        };
+        let unread = playback_ring_unread_bytes(&self.shm);
+        if (pb_active || unread > 0) && self.playback_mode == PlaybackRunMode::Stopped {
+            self.start_playback();
+        }
+        if self.enable_capture && cap_active && !self.capture_running {
+            self.start_capture();
+        }
+    }
+
+    fn tick_active(&mut self) {
+        if self.render_state.vm_paused.load(Ordering::Acquire) {
+            self.stop_playback();
+            self.stop_capture();
+            return;
+        }
+
+        let now_ns = self.render_state.now_ns();
+
+        // Advance software playback pacing sink when active.
+        if self.playback_mode == PlaybackRunMode::SoftwareSink {
+            let mut frames_due = self
+                .sw_pb_pace
+                .take_frames(now_ns, self.render_state.sample_rate)
+                .min(SW_MAX_FRAMES_PER_TICK * 4);
+            let ch = self.render_state.channels.max(1) as usize;
+            while frames_due > 0 {
+                let chunk = frames_due.min(SW_MAX_FRAMES_PER_TICK);
+                let sample_len = chunk * ch;
+                if self.sw_scratch.len() < sample_len {
+                    self.sw_scratch.resize(sample_len, 0.0);
+                }
+                let _ = render_playback_frames(&self.render_state, &mut self.sw_scratch[..sample_len]);
+                frames_due -= chunk;
+            }
+        }
+
+        // Advance capture silent pacing when enabled & active.
+        if self.capture_running {
+            let hdr = self.shm.audio_header();
+            if hdr.capture_active.load(Ordering::Acquire) == 0 {
+                self.stop_capture();
+            } else {
+                let cap_rate = hdr.capture_rate.load(Ordering::Acquire);
+                let rate = if cap_rate == 0 { self.render_state.sample_rate } else { cap_rate };
+                let frames_due = self.cap_pace.take_frames(now_ns, rate).min(SW_MAX_FRAMES_PER_TICK * 4);
+                produce_capture_silence(
+                    &self.shm,
+                    &self.callbacks,
+                    frames_due,
+                    &mut self.cap_frames_since_irq,
+                    self.render_state.channels,
+                );
+            }
+        }
+
+        // Enforce 500 ms silence/emptiness auto-stop for playback.
+        if self.playback_mode != PlaybackRunMode::Stopped {
+            let check_ns = self.render_state.now_ns();
+            let last_ns = self.render_state.last_audio_ns.load(Ordering::Acquire);
+            let idle_ns = check_ns.saturating_sub(last_ns);
+            let active = self.shm.audio_header().playback_active.load(Ordering::Acquire) != 0;
+            let unread = playback_ring_unread_bytes(&self.shm);
+
+            if idle_ns >= self.silence_timeout_ns && (unread == 0 || !active) {
+                self.stop_playback();
+                // Dekker barrier: ensure any bytes pushed concurrently by the guest
+                // immediately before observing `host_playback_running == 0` are not missed.
+                fence(Ordering::SeqCst);
+                let new_unread = playback_ring_unread_bytes(&self.shm);
+                let new_active = self.shm.audio_header().playback_active.load(Ordering::Acquire) != 0;
+                if new_unread > unread || (new_active && !active) {
+                    self.start_playback();
+                }
+            }
+        }
+    }
+
+    fn next_timeout(&self) -> Option<Duration> {
+        if self.playback_mode == PlaybackRunMode::SoftwareSink || self.capture_running {
+            let hdr = self.shm.audio_header();
+            let period = hdr.playback_period_frames.load(Ordering::Acquire);
+            let period_frames = if period == 0 { KOSM_AUDIO_DEFAULT_PERIOD_FRAMES } else { period };
+            let rate = self.render_state.sample_rate.max(1);
+            let period_ms =
+                (u64::from(period_frames) * 1000 / u64::from(rate)).clamp(SW_PACE_MIN_MS, SW_PACE_MAX_MS);
+            return Some(Duration::from_millis(period_ms));
+        }
+        if self.playback_mode == PlaybackRunMode::CoreAudio {
+            return Some(COREAUDIO_IDLE_POLL);
+        }
+        // Completely idle: block in kevent(timeout = NULL) -> 0.0 wakeups/s.
+        None
+    }
+
+    fn shutdown(&mut self) {
+        self.stop_playback();
+        self.stop_capture();
+        // Explicitly dispose the AudioUnit BEFORE `render_state` can be dropped.
+        self.coreaudio = None;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn audio_manager_loop(
+    kq: AudioKqueue,
+    doorbells: Arc<[PipePair; KOSM_AUDIO_NUM_QUEUES as usize]>,
+    stop_pipe: Arc<PipePair>,
+    ctrl_pipe: Arc<PipePair>,
+    ctrl_sync: Arc<ControlSync>,
+    mut rt: ManagerRuntime,
+) {
+    // SAFETY: `libc::kevent` is a plain C struct safe to zero-initialize.
+    let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 8];
+
+    loop {
+        let timeout = rt.next_timeout();
+        let Ok(n) = kq.wait(&mut events, timeout) else {
+            break;
+        };
+
+        let mut should_stop = false;
+        let mut saw_ctrl = false;
+        let mut saw_pb_db = false;
+        let mut saw_cap_db = false;
+
+        for ev in &events[..n] {
+            match ev.udata as usize {
+                TAG_STOP => {
+                    stop_pipe.drain();
+                    should_stop = true;
+                    break;
+                }
+                TAG_CTRL => {
+                    ctrl_pipe.drain();
+                    saw_ctrl = true;
+                }
+                TAG_DB_PLAYBACK => {
+                    doorbells[KOSM_AUDIO_QUEUE_PLAYBACK as usize].drain();
+                    saw_pb_db = true;
+                }
+                TAG_DB_CAPTURE => {
+                    doorbells[KOSM_AUDIO_QUEUE_CAPTURE as usize].drain();
+                    saw_cap_db = true;
+                }
+                _ => {}
+            }
+        }
+
+        if should_stop {
+            break;
+        }
+
+        if saw_ctrl {
+            let seq = ctrl_sync.current_request();
+            rt.handle_ctrl();
+            ctrl_sync.ack(seq);
+        }
+        if saw_pb_db {
+            rt.handle_playback_doorbell();
+        }
+        if saw_cap_db {
+            rt.handle_capture_doorbell();
+        }
+
+        rt.tick_active();
+    }
+
+    rt.shutdown();
+    ctrl_sync.mark_exited();
+}

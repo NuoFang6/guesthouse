@@ -3,8 +3,8 @@
 //! wake FIFOs, pipes, Unix domain socket listeners, and macOS `kqueue` helpers.
 
 use guesthouse_kosm_bus_proto::{
-    KOSM_AUDIO_HDR_OFF, KOSM_BUS_PAGE_SIZE, KOSM_NET_HDR_OFF, KosmAdminPage, KosmAudioHeader,
-    KosmNetHeader, KosmNetRingCtrl, KosmRingHdr,
+    KOSM_AUDIO_HDR_OFF, KOSM_BUS_PAGE_SIZE, KOSM_NET_HDR_OFF, KosmAdminPage, KosmAudioHeader, KosmNetHeader,
+    KosmNetRingCtrl, KosmRingHdr,
 };
 use std::ffi::CString;
 use std::io;
@@ -204,9 +204,7 @@ impl ShmRegion {
     /// Zeroes `[offset .. offset + len]` (used for headers/admin pages while keeping
     /// unused data pages sparse/lazy-faulted).
     pub fn zero_range(&self, offset: usize, len: usize) {
-        let ptr = self
-            .ptr_at(offset, len)
-            .expect("zero_range offset+len exceeds SHM region");
+        let ptr = self.ptr_at(offset, len).expect("zero_range offset+len exceeds SHM region");
         // SAFETY: `ptr` is valid for `len` writable bytes inside this mapping.
         unsafe { std::ptr::write_bytes(ptr, 0, len) };
     }
@@ -218,9 +216,8 @@ impl ShmRegion {
     #[inline]
     pub fn ring_hdr_at(&self, offset: usize) -> &KosmRingHdr {
         assert!(offset.is_multiple_of(align_of::<KosmRingHdr>()));
-        let ptr = self
-            .ptr_at(offset, size_of::<KosmRingHdr>())
-            .expect("KosmRingHdr offset out of SHM bounds");
+        let ptr =
+            self.ptr_at(offset, size_of::<KosmRingHdr>()).expect("KosmRingHdr offset out of SHM bounds");
         // SAFETY: `self.base` is page-aligned (16 KiB), `offset` is 8-byte aligned,
         // the region stays mapped for `&self`, and all runtime fields are atomics.
         unsafe { &*ptr.cast::<KosmRingHdr>() }
@@ -232,9 +229,7 @@ impl ShmRegion {
     /// Panics if `self.size < sizeof(KosmAdminPage)`.
     #[inline]
     pub fn admin_page(&self) -> &KosmAdminPage {
-        let ptr = self
-            .ptr_at(0, size_of::<KosmAdminPage>())
-            .expect("SHM region smaller than KosmAdminPage");
+        let ptr = self.ptr_at(0, size_of::<KosmAdminPage>()).expect("SHM region smaller than KosmAdminPage");
         // SAFETY: `self.base` is page-aligned (16 KiB >= 8 B), stays mapped for `&self`,
         // and all runtime fields are atomics.
         unsafe { &*ptr.cast::<KosmAdminPage>() }
@@ -313,10 +308,7 @@ impl WakeFifo {
         }
         // SAFETY: `c_p` is the FIFO just created; O_RDWR avoids ENXIO and EOF storms.
         let raw_fd = unsafe {
-            libc::open(
-                c_p.as_ptr(),
-                libc::O_RDWR | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
+            libc::open(c_p.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         };
         if raw_fd < 0 {
             let err = io::Error::last_os_error();
@@ -426,9 +418,7 @@ impl PipePair {
         let mut any = false;
         loop {
             // SAFETY: `sink` is writable for `sink.len()` bytes; read end is non-blocking.
-            let n = unsafe {
-                libc::read(self.read_end.as_raw_fd(), sink.as_mut_ptr().cast(), sink.len())
-            };
+            let n = unsafe { libc::read(self.read_end.as_raw_fd(), sink.as_mut_ptr().cast(), sink.len()) };
             if n > 0 {
                 any = true;
                 continue;
@@ -479,13 +469,11 @@ impl UnixStreamListener {
         for (dst, &src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
             *dst = src as libc::c_char;
         }
-        let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
-            as libc::socklen_t;
+        let addr_len =
+            (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1) as libc::socklen_t;
 
         // SAFETY: `addr` is properly initialized for `addr_len` bytes.
-        if unsafe { libc::bind(fd.as_raw_fd(), (&addr as *const libc::sockaddr_un).cast(), addr_len) }
-            < 0
-        {
+        if unsafe { libc::bind(fd.as_raw_fd(), (&addr as *const libc::sockaddr_un).cast(), addr_len) } < 0 {
             return Err(io::Error::last_os_error());
         }
 
@@ -517,9 +505,8 @@ impl UnixStreamListener {
     pub fn accept_nonblocking(&self) -> io::Result<Option<OwnedFd>> {
         loop {
             // SAFETY: null address/len pointers are valid for `accept`.
-            let raw = unsafe {
-                libc::accept(self.fd.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut())
-            };
+            let raw =
+                unsafe { libc::accept(self.fd.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut()) };
             if raw < 0 {
                 let err = io::Error::last_os_error();
                 match err.raw_os_error() {
@@ -572,16 +559,8 @@ impl Kqueue {
             udata: tag as *mut libc::c_void,
         };
         // SAFETY: `kev` is a valid 1-element change list; null event list/timeout returns immediately.
-        let rc = unsafe {
-            libc::kevent(
-                self.fd.as_raw_fd(),
-                &kev,
-                1,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null(),
-            )
-        };
+        let rc =
+            unsafe { libc::kevent(self.fd.as_raw_fd(), &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }

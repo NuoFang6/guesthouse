@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Guest TX ring batch draining and L2/IPv4/IPv6 frame classification & dispatch.
+
+use super::NetEngine;
+use super::smol::BUF_POOL_CAP;
+use super::sockets::TcpTarget;
+use super::tcp::TcpFourTuple;
+use crate::net::dhcp_dns::{
+    DNS_IPV4, DNS_IPV6_ULA, DNS_PORT, ETH_HLEN, ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, GW_IPV4, GW_IPV6_LL,
+    GW_IPV6_ULA, GW_MAC, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP, PmtudAction,
+    build_ipv4_icmp_frame, build_ipv6_icmp_frame, check_dgram_pmtud, handle_arp, handle_dhcpv4,
+    handle_ipv6_ndisc, is_blocked_outbound_ip, is_frame_to_host_loopback,
+};
+use crate::net::ring::segment_gso_frame;
+use smoltcp::wire::EthernetAddress;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::Ordering;
+
+impl NetEngine {
+    pub(super) fn drain_guest_tx_batch(&mut self) -> usize {
+        // Temporarily swap scratch vectors out so `drain_tx` closure can borrow `&mut self`.
+        let mut tx_scratch = std::mem::take(&mut self.tx_scratch);
+        let mut seg_scratch = std::mem::take(&mut self.seg_scratch);
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let mut pool = std::mem::take(&mut self.dev.buf_pool);
+
+        let drained = self.dev.tx_sink.rings.drain_tx(&mut tx_scratch, |frame, meta| {
+            segment_gso_frame(frame, meta, &mut seg_scratch, |seg| {
+                let mut b = pool.pop().unwrap_or_else(|| Vec::with_capacity(seg.len()));
+                b.clear();
+                b.extend_from_slice(seg);
+                frames.push(b);
+            });
+        });
+
+        self.dev.buf_pool = pool;
+        self.tx_scratch = tx_scratch;
+        self.seg_scratch = seg_scratch;
+
+        for frame in frames {
+            self.process_guest_frame(&frame);
+            if self.dev.buf_pool.len() < BUF_POOL_CAP {
+                self.dev.buf_pool.push(frame);
+            }
+        }
+        drained
+    }
+
+    fn process_guest_frame(&mut self, frame: &[u8]) {
+        if frame.len() < ETH_HLEN {
+            return;
+        }
+        let src_mac = EthernetAddress([frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]]);
+        if src_mac.is_unicast() && src_mac != self.guest_mac {
+            self.guest_mac = src_mac;
+            self.refresh_guest_neighbor(true);
+        }
+
+        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+        match ethertype {
+            ETH_P_ARP => {
+                let old_mac = self.guest_mac;
+                if let Some(reply) = handle_arp(frame, &mut self.guest_mac, &self.guest_fwd_ips) {
+                    self.dev.tx_sink.send_frame(&reply);
+                }
+                self.refresh_guest_neighbor(self.guest_mac != old_mac);
+            }
+            ETH_P_IP => self.process_guest_ipv4(frame),
+            ETH_P_IPV6 => self.process_guest_ipv6(frame),
+            _ => {}
+        }
+    }
+
+    fn process_guest_ipv4(&mut self, frame: &[u8]) {
+        let ip = &frame[ETH_HLEN..];
+        if ip.len() < 20 || (ip[0] >> 4) != 4 {
+            return;
+        }
+        let ihl = usize::from(ip[0] & 0x0f) * 4;
+        let ip_len = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+        if ihl < 20 || ip_len < ihl || ip_len > ip.len() {
+            return;
+        }
+        let ip_proto = ip[9];
+        let src_ip = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+        let dst_ip = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+        let l4 = &ip[ihl..ip_len];
+
+        // 1. Built-in DHCPv4 server (UDP 68 -> 67): always allowed.
+        if ip_proto == IPPROTO_UDP && l4.len() >= 8 {
+            let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+            let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+            if src_port == 68 && dst_port == 67 {
+                let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]])).min(l4.len());
+                if udp_len >= 8 {
+                    let old_mac = self.guest_mac;
+                    if let Some(reply) =
+                        handle_dhcpv4(&l4[8..udp_len], self.mtu, &mut self.ip_id, &mut self.guest_mac)
+                    {
+                        self.dev.tx_sink.send_frame(&reply);
+                    }
+                    if self.guest_mac != old_mac {
+                        self.refresh_guest_neighbor(true);
+                    }
+                }
+                return;
+            }
+            // 2. Built-in DNS UDP proxy (10.0.2.3:53): always allowed.
+            if dst_ip == DNS_IPV4 && dst_port == DNS_PORT {
+                let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]])).min(l4.len());
+                if udp_len > 8 {
+                    self.handle_dns_udp_query(IpAddr::V4(src_ip), src_port, &l4[8..udp_len], false);
+                }
+                return;
+            }
+        }
+
+        // 3. Explicit guest_fwds (TCP -> Unix socket): checked BEFORE host-loopback filter!
+        if ip_proto == IPPROTO_TCP && l4.len() >= 20 {
+            let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+            let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+            let dst_bits = u32::from(dst_ip);
+            if let Some(unix_path) = self
+                .guest_fwds
+                .iter()
+                .find(|g| g.guest_ipv4 == dst_bits && g.guest_port == dst_port)
+                .map(|g| g.unix_path.clone())
+            {
+                let tuple = TcpFourTuple {
+                    guest_ip: IpAddr::V4(src_ip),
+                    guest_port: src_port,
+                    remote_ip: IpAddr::V4(dst_ip),
+                    remote_port: dst_port,
+                };
+                self.handle_guest_tcp_frame(frame, l4, tuple, TcpTarget::Unix(unix_path));
+                return;
+            }
+        }
+
+        // 4. Strict host-loopback=off frame guard (127.0.0.0/8, 0.0.0.0/8).
+        if !self.host_loopback && is_frame_to_host_loopback(frame) {
+            self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        // 5. Datagram PMTUD enforcement when link MTU > 1500.
+        if let PmtudAction::Drop(reply) = check_dgram_pmtud(frame, self.mtu, &mut self.ip_id) {
+            if let Some(icmp_frame) = reply {
+                self.dev.tx_sink.send_frame(&icmp_frame);
+            }
+            return;
+        }
+
+        match ip_proto {
+            IPPROTO_TCP if l4.len() >= 20 => {
+                let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+                let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+                let tuple = TcpFourTuple {
+                    guest_ip: IpAddr::V4(src_ip),
+                    guest_port: src_port,
+                    remote_ip: IpAddr::V4(dst_ip),
+                    remote_port: dst_port,
+                };
+
+                // Existing connection (including hostfwd from 10.0.2.2) always passes.
+                if self.tcp_tuples.contains_key(&tuple) {
+                    self.feed_tcp_into_smoltcp(frame);
+                    return;
+                }
+
+                // TCP DNS proxy on 10.0.2.3:53
+                if dst_ip == DNS_IPV4 && dst_port == DNS_PORT {
+                    if let Some(target) = self.upstream_dns_tcp_target() {
+                        self.handle_guest_tcp_frame(frame, l4, tuple, target);
+                    }
+                    return;
+                }
+
+                if is_blocked_outbound_ip(IpAddr::V4(dst_ip), self.host_loopback) {
+                    self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+
+                let target_ip = if dst_ip == GW_IPV4 { Ipv4Addr::LOCALHOST } else { dst_ip };
+                self.handle_guest_tcp_frame(frame, l4, tuple, TcpTarget::V4(target_ip, dst_port));
+            }
+            IPPROTO_UDP if l4.len() >= 8 => {
+                let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+                let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+                let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]])).min(l4.len());
+                if udp_len < 8 {
+                    return;
+                }
+                let payload = &l4[8..udp_len];
+
+                // Check hostfwd UDP reply (guest -> 10.0.2.2:ephemeral_port)
+                if dst_ip == GW_IPV4 && self.try_send_hostfwd_udp_reply(dst_port, payload) {
+                    return;
+                }
+
+                if is_blocked_outbound_ip(IpAddr::V4(dst_ip), self.host_loopback) {
+                    self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+
+                let target_ip = if dst_ip == GW_IPV4 { Ipv4Addr::LOCALHOST } else { dst_ip };
+                self.forward_guest_udp(
+                    IpAddr::V4(src_ip),
+                    src_port,
+                    SocketAddr::new(IpAddr::V4(target_ip), dst_port),
+                    payload,
+                );
+            }
+            IPPROTO_ICMP if l4.len() >= 8 => {
+                // ICMPv4 Echo Request (type 8, code 0)
+                if l4[0] != 8 || l4[1] != 0 {
+                    return;
+                }
+                if dst_ip == GW_IPV4 || dst_ip == DNS_IPV4 {
+                    let mut reply_icmp = l4.to_vec();
+                    reply_icmp[0] = 0; // Echo Reply
+                    self.ip_id = self.ip_id.wrapping_add(1);
+                    if let Some(pkt) = build_ipv4_icmp_frame(
+                        GW_MAC,
+                        self.guest_mac,
+                        dst_ip,
+                        src_ip,
+                        self.ip_id,
+                        0,
+                        &reply_icmp,
+                    ) {
+                        self.dev.tx_sink.send_frame(&pkt);
+                    }
+                    return;
+                }
+                if is_blocked_outbound_ip(IpAddr::V4(dst_ip), self.host_loopback) {
+                    self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                self.forward_guest_icmp_v4(src_ip, dst_ip, l4);
+            }
+            _ => {}
+        }
+    }
+
+    fn process_guest_ipv6(&mut self, frame: &[u8]) {
+        let ip6 = &frame[ETH_HLEN..];
+        if ip6.len() < 40 || (ip6[0] >> 4) != 6 {
+            return;
+        }
+        let payload_len = usize::from(u16::from_be_bytes([ip6[4], ip6[5]]));
+        if 40 + payload_len > ip6.len() {
+            return;
+        }
+        let next_hdr = ip6[6];
+        let mut src_oct = [0u8; 16];
+        let mut dst_oct = [0u8; 16];
+        src_oct.copy_from_slice(&ip6[8..24]);
+        dst_oct.copy_from_slice(&ip6[24..40]);
+        let src_ip = Ipv6Addr::from(src_oct);
+        let dst_ip = Ipv6Addr::from(dst_oct);
+        let l4 = &ip6[40..40 + payload_len];
+
+        if !src_ip.is_unspecified() && !src_ip.is_multicast() && self.guest_ipv6 != Some(src_ip) {
+            self.guest_ipv6 = Some(src_ip);
+            self.seed_ipv6_neighbor(src_ip);
+        }
+
+        // 1. IPv6 NDISC (Router Solicitation / Neighbor Solicitation)
+        if next_hdr == IPPROTO_ICMPV6
+            && let Some(reply) = handle_ipv6_ndisc(frame, self.mtu, &mut self.guest_mac)
+        {
+            self.dev.tx_sink.send_frame(&reply);
+            return;
+        }
+
+        // 2. DNS UDP over IPv6 (fec0::3:53)
+        if next_hdr == IPPROTO_UDP && l4.len() >= 8 {
+            let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+            let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+            if dst_ip == DNS_IPV6_ULA && dst_port == DNS_PORT {
+                let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]])).min(l4.len());
+                if udp_len > 8 {
+                    self.handle_dns_udp_query(IpAddr::V6(src_ip), src_port, &l4[8..udp_len], true);
+                }
+                return;
+            }
+        }
+
+        // 3. Strict host-loopback=off frame guard (::1, ::, ::ffff:127.0.0.0/104, ::ffff:0.0.0.0/104).
+        if !self.host_loopback && is_frame_to_host_loopback(frame) {
+            self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        // 4. Datagram PMTUD enforcement when link MTU > 1500.
+        if let PmtudAction::Drop(reply) = check_dgram_pmtud(frame, self.mtu, &mut self.ip_id) {
+            if let Some(icmp6_frame) = reply {
+                self.dev.tx_sink.send_frame(&icmp6_frame);
+            }
+            return;
+        }
+
+        match next_hdr {
+            IPPROTO_TCP if l4.len() >= 20 => {
+                let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+                let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+                let tuple = TcpFourTuple {
+                    guest_ip: IpAddr::V6(src_ip),
+                    guest_port: src_port,
+                    remote_ip: IpAddr::V6(dst_ip),
+                    remote_port: dst_port,
+                };
+                if self.tcp_tuples.contains_key(&tuple) {
+                    self.feed_tcp_into_smoltcp(frame);
+                    return;
+                }
+                if dst_ip == DNS_IPV6_ULA && dst_port == DNS_PORT {
+                    if let Some(target) = self.upstream_dns_tcp_target() {
+                        self.handle_guest_tcp_frame(frame, l4, tuple, target);
+                    }
+                    return;
+                }
+                if is_blocked_outbound_ip(IpAddr::V6(dst_ip), self.host_loopback) {
+                    self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let target_ip =
+                    if dst_ip == GW_IPV6_ULA || dst_ip == GW_IPV6_LL { Ipv6Addr::LOCALHOST } else { dst_ip };
+                self.handle_guest_tcp_frame(frame, l4, tuple, TcpTarget::V6(target_ip, dst_port));
+            }
+            IPPROTO_UDP if l4.len() >= 8 => {
+                let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+                let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+                let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]])).min(l4.len());
+                if udp_len < 8 {
+                    return;
+                }
+                if is_blocked_outbound_ip(IpAddr::V6(dst_ip), self.host_loopback) {
+                    self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let target_ip =
+                    if dst_ip == GW_IPV6_ULA || dst_ip == GW_IPV6_LL { Ipv6Addr::LOCALHOST } else { dst_ip };
+                self.forward_guest_udp(
+                    IpAddr::V6(src_ip),
+                    src_port,
+                    SocketAddr::new(IpAddr::V6(target_ip), dst_port),
+                    &l4[8..udp_len],
+                );
+            }
+            IPPROTO_ICMPV6 if l4.len() >= 8 => {
+                // Local ICMPv6 Echo Request (type 128) to gateway/DNS
+                if l4[0] == 128 && (dst_ip == GW_IPV6_LL || dst_ip == GW_IPV6_ULA || dst_ip == DNS_IPV6_ULA) {
+                    let mut reply = l4.to_vec();
+                    reply[0] = 129; // Echo Reply
+                    if let Some(pkt) =
+                        build_ipv6_icmp_frame(GW_MAC, self.guest_mac, dst_ip, src_ip, 64, &reply)
+                    {
+                        self.dev.tx_sink.send_frame(&pkt);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
