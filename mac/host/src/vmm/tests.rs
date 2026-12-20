@@ -279,8 +279,9 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         Ok(VmmKind::GuesthouseVmm)
     );
 
-    // Windows unattended/Express installer (answer_disc present) -> auto-routes to GuesthouseVmm,
-    // while manual interactive Windows ISO (installer without answer_disc) stays on QEMU in Auto.
+    // Windows unattended/Express installer (answer_disc present without installer_boot) stays on
+    // QEMU in Auto because standard edk2-aarch64-code.fd has no AHCI/SATA DXE driver and 0.4.0
+    // Kosm-Bus drivers are not yet shipped; manual interactive Windows ISO also stays on QEMU.
     let win_unattended = Launch {
         installer: Some("/iso/win11.iso".into()),
         answer_disc: Some("/vm/answers.iso".into()),
@@ -288,13 +289,19 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         ..win.clone()
     };
     let win_unattended_ctx = VmmRoutingContext::from_launch(&win_unattended, true, false);
-    assert!(win_unattended_ctx.windows_kosm_bus_ready);
+    assert!(win_unattended_ctx.needs_uefi_cdrom_boot);
+    assert!(!win_unattended_ctx.windows_kosm_bus_ready);
     assert_eq!(
         resolve_vmm_decision_with_env(VmmPreference::Auto, None, &win_unattended_ctx),
+        Ok(VmmKind::Qemu)
+    );
+    assert_eq!(
+        resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &win_unattended_ctx),
         Ok(VmmKind::GuesthouseVmm)
     );
     let win_manual_iso = Launch { installer: Some("/iso/win11.iso".into()), ..win.clone() };
     let win_manual_ctx = VmmRoutingContext::from_launch(&win_manual_iso, true, false);
+    assert!(win_manual_ctx.needs_uefi_cdrom_boot);
     assert!(!win_manual_ctx.windows_kosm_bus_ready);
     assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &win_manual_ctx), Ok(VmmKind::Qemu));
     assert_eq!(
@@ -389,9 +396,10 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         }],
         ..base_linux.clone()
     };
-    // Wave 3B promoted Linux features: installers (Debian/Fedora cloud answer disc, Ubuntu
-    // direct kernel boot, manual Linux ISO), removable CD-ROM disc, stick, and vTPM 2.0 all
-    // route to GuesthouseVmm in Auto and explicit native modes.
+    // Wave 3B promoted Linux features: direct kernel boot installers, answer discs, removable
+    // CD-ROM data disc, stick, and vTPM 2.0 all route to GuesthouseVmm in Auto and explicit native
+    // modes. Installer ISOs without installer_boot require UEFI CD-ROM boot and stay on QEMU in
+    // Auto (explicit native still works with custom AHCI-enabled EDK2).
     use crate::launch::InstallerBoot;
     for promoted_launch in [
         offline_linux,
@@ -399,7 +407,6 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         ro_extra,
         nvme_extra,
         ro_nvme_extra,
-        Launch { installer: Some("/iso/fed.iso".into()), ..base_linux.clone() },
         Launch { answer_disc: Some("/vm/answers.iso".into()), ..base_linux.clone() },
         Launch {
             installer: Some("/iso/ubuntu.iso".into()),
@@ -411,7 +418,6 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
             }),
             ..base_linux.clone()
         },
-        Launch { manual_linux: true, installer: Some("/iso/alpine.iso".into()), ..base_linux.clone() },
         Launch { disc: Some("/iso/data.iso".into()), ..base_linux.clone() },
         Launch { stick: Some("/vm/stick.img".into()), ..base_linux.clone() },
         Launch { tpm_socket: Some("/run/fed/swtpm.sock".into()), ..base_linux.clone() },
@@ -426,6 +432,25 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
             resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &promoted_ctx),
             Ok(VmmKind::GuesthouseVmm)
         );
+    }
+
+    for uefi_iso_launch in [
+        Launch { installer: Some("/iso/fed.iso".into()), ..base_linux.clone() },
+        Launch { manual_linux: true, installer: Some("/iso/alpine.iso".into()), ..base_linux.clone() },
+    ] {
+        let iso_ctx = VmmRoutingContext::from_launch(&uefi_iso_launch, true, false);
+        assert!(iso_ctx.needs_uefi_cdrom_boot);
+        assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &iso_ctx), Ok(VmmKind::Qemu));
+        let reason = iso_ctx.auto_fallback_reason().expect("expected UEFI CD-ROM fallback reason");
+        assert!(reason.contains("AHCI/SATA"), "{reason}");
+        assert_eq!(
+            resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &iso_ctx),
+            Ok(VmmKind::GuesthouseVmm)
+        );
+        let confined = VmmRoutingContext { require_confinement: true, ..iso_ctx };
+        let err = resolve_vmm_decision_with_env(VmmPreference::Auto, None, &confined)
+            .expect_err("require_confinement must refuse unconfined QEMU fallback for UEFI ISO");
+        assert!(err.contains("AHCI/SATA"), "{err}");
     }
 
     // Remaining Auto disqualifiers on Linux: USB host passthrough and missing native binary -> QEMU.

@@ -275,6 +275,48 @@ fn cli_parser_default_mtu_and_pvg_hostmem_follow_active_services() {
     };
     assert_eq!(override_cfg.mtu, 9000);
     assert_eq!(override_cfg.pvg_hostmem_mb, 0);
+
+    // Windows defaults --pvg-hostmem-mb to 0 (avoids BAR 2 ahead of BAR 4 for pre-BAR-match
+    // ruxnwddm); explicit --pvg-hostmem-mb still overrides.
+    let CliParseOutcome::Run(win_default_cfg) = MachineConfig::parse_args([
+        "--guest",
+        "windows",
+        "--run-dir",
+        "/tmp/r",
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/fw/vars.fd",
+        "--pvg-socket",
+        "/tmp/r/host.sock",
+        "--kosm-bus",
+        "input+stream",
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(win_default_cfg.pvg_hostmem_mb, 0);
+
+    let CliParseOutcome::Run(win_explicit_cfg) = MachineConfig::parse_args([
+        "--guest",
+        "windows",
+        "--run-dir",
+        "/tmp/r",
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/fw/vars.fd",
+        "--pvg-socket",
+        "/tmp/r/host.sock",
+        "--pvg-hostmem-mb",
+        "256",
+        "--kosm-bus",
+        "input+stream",
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(win_explicit_cfg.pvg_hostmem_mb, 256);
 }
 
 #[test]

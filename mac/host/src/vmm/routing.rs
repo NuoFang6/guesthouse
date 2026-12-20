@@ -72,6 +72,10 @@ pub struct VmmRoutingContext {
     /// True when an installer ISO, answer disc, manual serial installer, or direct `-kernel` boot
     /// is attached (supported natively via AHCI ATAPI, `--kernel`/`--initrd`, and `--serial-sock`).
     pub is_installer: bool,
+    /// True when an installer ISO must be booted through UEFI CD-ROM (`installer` without
+    /// `installer_boot`), which requires QEMU because standard `edk2-aarch64-code.fd` has no
+    /// AHCI/SATA DXE driver.
+    pub needs_uefi_cdrom_boot: bool,
     /// True when a removable CD-ROM ISO (`disc`) or USB stick (`stick`) is attached (supported
     /// natively via AHCI ATAPI `--cdrom` and `--disk-spec`).
     pub has_cdrom_disc: bool,
@@ -91,8 +95,8 @@ pub struct VmmRoutingContext {
     pub has_mcp_control: bool,
     /// True when Kosm-Bus is explicitly disabled (`GUESTHOUSE_KOSM_BUS=0`), leaving `guesthouse-vmm` without input/streams.
     pub kosm_bus_disabled: bool,
-    /// True when a Windows guest has Kosm-Bus input drivers ready (marker file, qualifying
-    /// `driver-version.txt`, or unattended answer-disc install), enabling safe `vmm=auto` routing.
+    /// True when a Windows guest has Kosm-Bus input drivers ready (host marker file or qualifying
+    /// `driver-version.txt`), enabling safe `vmm=auto` routing.
     pub windows_kosm_bus_ready: bool,
     /// True when this machine requires hypervisor confinement and must never fall back to
     /// unconfined QEMU.
@@ -210,6 +214,10 @@ impl VmmRoutingContext {
             Some(
                 "non-linux/windows guests default to qemu in auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
             )
+        } else if self.needs_uefi_cdrom_boot {
+            Some(
+                "UEFI CD-ROM boot requires QEMU (standard edk2-aarch64-code.fd lacks an AHCI/SATA DXE driver)",
+            )
         } else if self.has_usb_host {
             Some("host USB passthrough requires qemu")
         } else if self.is_bridged_net {
@@ -278,6 +286,7 @@ impl VmmRoutingContext {
                 || launch.installer_boot.is_some()
                 || launch.answer_disc.is_some()
                 || launch.manual_linux,
+            needs_uefi_cdrom_boot: launch.installer.is_some() && launch.installer_boot.is_none(),
             has_cdrom_disc: launch.disc.is_some() || launch.stick.is_some(),
             has_legacy_9p_share,
             has_legacy_pvg: false,
@@ -287,7 +296,7 @@ impl VmmRoutingContext {
             has_remote_view: false,
             has_mcp_control: false,
             kosm_bus_disabled: false,
-            windows_kosm_bus_ready: is_windows && launch.answer_disc.is_some(),
+            windows_kosm_bus_ready: false,
             require_confinement: false,
         }
     }

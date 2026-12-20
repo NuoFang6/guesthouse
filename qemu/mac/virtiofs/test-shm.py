@@ -411,7 +411,9 @@ def run_shm_security_checks(helper):
             st, _, _ = fs._roundtrip(SVC.OP["GETATTR"], SVC.ROOT, bytes(16), db_flags=GHFS_DB_FLAG_FORGET)
             assert st == -22
 
-            # 4. GHFS_DB_INVAL with hidden path & intermediate symlink -> zero notifies.
+            # 4. GHFS_DB_INVAL with hidden dotfiles -> zero notifies.
+            #    Intermediate symlink (ELOOP on openat O_NOFOLLOW) -> only parent
+            #    FUSE_NOTIFY_INVAL_INODE(FUSE_ROOT_ID) with zero filenames disclosed.
             def send_inval(rel_bytes, slot_idx, epoch):
                 off = GHFS_PAGE_ALIGN + slot_idx * GHFS_INVAL_PATH_MAX
                 sess.ctrl_mm[off:off + len(rel_bytes) + 1] = rel_bytes + b"\0"
@@ -419,13 +421,22 @@ def run_shm_security_checks(helper):
 
             sess.notifications.clear()
             send_inval(b".hidden/secret-name", 0, 1)
-            send_inval(b"symdir/target", 1, 2)
-            send_inval(b"\xe2\x80\x8c.hidden/secret-name", 2, 3)
+            send_inval(b"\xe2\x80\x8c.hidden/secret-name", 2, 2)
             # Roundtrip a GETATTR to flush pipe ordering.
             fs("GETATTR", ino, bytes(16))
-            assert not sess.notifications, f"unexpected notifies for hidden/symlink: {sess.notifications}"
+            assert not sess.notifications, f"unexpected notifies for hidden dotfiles: {sess.notifications}"
+
+            send_inval(b"symdir/target", 1, 3)
+            fs("GETATTR", ino, bytes(16))
+            for _seq, length, code, slot in sess.notifications:
+                assert code == 2, f"unexpected notify code for symlink (expected FUSE_NOTIFY_INVAL_INODE=2): {(code, slot)}"
+                assert length >= 40, f"short FUSE_NOTIFY_INVAL_INODE payload: {length}"
+                off = GHFS_NOTIFY_BUFS_OFF + slot * GHFS_NOTIFY_BYTES + 16
+                target_ino, _, _ = unpack_from("=Qqq", sess.data_mm, off)
+                assert target_ino == SVC.ROOT, f"expected root inode invalidation, got ino={target_ino}"
 
             # 5. GHFS_DB_INVAL on visible pinned file DOES emit notify!
+            sess.notifications.clear()
             send_inval(b"live.txt", 3, 4)
             fs("GETATTR", ino, bytes(16))
             assert len(sess.notifications) >= 1, "expected notify for visible live.txt"

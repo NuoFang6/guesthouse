@@ -671,7 +671,7 @@ fn agent_auto_routes_kosm_bus_ready_windows_webdav_live_disc_and_manual_linux_is
             "firmware_vars": "vars.fd",
             "manual_linux": true,
             "installer": custom_iso.display().to_string(),
-            "vmm": "auto"
+            "vmm": "guesthouse-vmm"
         })
         .to_string(),
     )
@@ -735,7 +735,7 @@ fn agent_auto_routes_kosm_bus_ready_windows_webdav_live_disc_and_manual_linux_is
     assert!(agent.handle(r#"{"v":1,"id":4,"op":"shutdown","machine":"win-ready"}"#).contains(r#""ok":true"#));
     wait_for_state(&rx, "win-ready", "off");
 
-    // 2. Manual Linux ISO auto-starts on guesthouse-vmm with --cdrom, --boot-order cd,hd,
+    // 2. Manual Linux ISO with explicit guesthouse-vmm starts with --cdrom, --boot-order cd,hd,
     //    and --serial-sock (without --console-log).
     let r2: serde_json::Value =
         serde_json::from_str(&agent.handle(r#"{"v":1,"id":5,"op":"start","machine":"lin-manual"}"#)).unwrap();

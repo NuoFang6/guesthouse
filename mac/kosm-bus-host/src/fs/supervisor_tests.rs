@@ -572,7 +572,30 @@ fn supervisor_hello_rate_limit_single_session_exit_and_ctrunc() {
             thread::sleep(Duration::from_millis(2));
         }
 
-        // Immediate reconnect storm (5 attempts right away) -> rejected with EAGAIN, zero new spawns.
+        // Advance exponential backoff (50 -> 100 -> 200 -> 400 ms) so the reconnect storm below
+        // runs comfortably inside the 400 ms cooldown even under heavy parallel test load.
+        for (idx, wait_ms) in [60u64, 115, 215].into_iter().enumerate() {
+            thread::sleep(Duration::from_millis(wait_ms));
+            let peer = UnixStream::connect(&sock_path).unwrap();
+            assert_eq!(
+                send_msg_with_fds(peer.as_raw_fd(), &hello, &[shm.as_raw_fd()]).unwrap(),
+                SendMsgOutcome::Sent
+            );
+            let (rep, fds) = recv_exact_rep(peer.as_raw_fd(), 2, Duration::from_secs(2));
+            assert_eq!(rep.kind, SUP_REP_SPAWNED, "expected HELLO spawn after {wait_ms}ms cooldown");
+            assert_eq!(fds.len(), 2);
+            assert_eq!(sup.spawn_count(), (idx + 2) as u64);
+            drop(fds);
+            drop(peer);
+            let dl = Instant::now() + Duration::from_secs(2);
+            while sup.current_fsd_pid() != 0 {
+                assert!(Instant::now() < dl);
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(sup.spawn_count(), 4);
+
+        // Immediate reconnect storm (5 attempts right away inside 400 ms cooldown) -> EAGAIN, zero new spawns.
         for _ in 0..5 {
             let peer = UnixStream::connect(&sock_path).unwrap();
             assert_eq!(
@@ -584,26 +607,24 @@ fn supervisor_hello_rate_limit_single_session_exit_and_ctrunc() {
             assert_eq!(rep.len_or_pid as i32, libc::EAGAIN, "expected EAGAIN cooldown rejection");
             assert!(fds.is_empty());
         }
-        assert_eq!(sup.spawn_count(), 1, "cooldown-rejected HELLO must not spawn fsd");
+        assert_eq!(sup.spawn_count(), 4, "cooldown-rejected HELLO must not spawn fsd");
 
-        // Waiting out exponential backoff (50, 100, 200, 400 ms) fills the 5-spawn window.
-        for wait_ms in [60u64, 115, 215, 415] {
-            thread::sleep(Duration::from_millis(wait_ms));
-            let peer = UnixStream::connect(&sock_path).unwrap();
-            assert_eq!(
-                send_msg_with_fds(peer.as_raw_fd(), &hello, &[shm.as_raw_fd()]).unwrap(),
-                SendMsgOutcome::Sent
-            );
-            let (rep, fds) = recv_exact_rep(peer.as_raw_fd(), 2, Duration::from_secs(2));
-            assert_eq!(rep.kind, SUP_REP_SPAWNED, "expected HELLO spawn after {wait_ms}ms cooldown");
-            assert_eq!(fds.len(), 2);
-            drop(fds);
-            drop(peer);
-            let dl = Instant::now() + Duration::from_secs(2);
-            while sup.current_fsd_pid() != 0 {
-                assert!(Instant::now() < dl);
-                thread::sleep(Duration::from_millis(2));
-            }
+        // Waiting out the 400 ms cooldown fills the 5-spawn window.
+        thread::sleep(Duration::from_millis(420));
+        let peer = UnixStream::connect(&sock_path).unwrap();
+        assert_eq!(
+            send_msg_with_fds(peer.as_raw_fd(), &hello, &[shm.as_raw_fd()]).unwrap(),
+            SendMsgOutcome::Sent
+        );
+        let (rep, fds) = recv_exact_rep(peer.as_raw_fd(), 2, Duration::from_secs(2));
+        assert_eq!(rep.kind, SUP_REP_SPAWNED, "expected HELLO spawn after 420ms cooldown");
+        assert_eq!(fds.len(), 2);
+        drop(fds);
+        drop(peer);
+        let dl = Instant::now() + Duration::from_secs(2);
+        while sup.current_fsd_pid() != 0 {
+            assert!(Instant::now() < dl);
+            thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(sup.spawn_count(), MAX_RESTARTS_PER_WINDOW as u64);
 

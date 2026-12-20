@@ -291,7 +291,11 @@ impl MachineConfig {
         }
         if !pvg_hostmem_explicit {
             cfg.pvg_hostmem_mb =
-                if cfg.pvg_socket.is_some() && cfg.pvg_kosm_only { DEFAULT_PVG_HOSTMEM_MB } else { 0 };
+                if cfg.pvg_socket.is_some() && cfg.pvg_kosm_only && matches!(cfg.guest, GuestOs::Linux) {
+                    DEFAULT_PVG_HOSTMEM_MB
+                } else {
+                    0
+                };
         }
 
         cfg.validate()?;
@@ -443,7 +447,7 @@ Options:
   --pvg-slot <slot>               Profil B PCI slot 1..=31 or hex (default: 0x10 Linux, 0x06 Windows)
   --pvg-socket <path>             Attach pvg-fwd at 00:<pvg-slot>.0 connected to host.sock
   --pvg-rom <path>                PCI Option ROM (kosmfb.rom) for pvg-fwd
-  --pvg-hostmem-mb <MiB>          pvg-fwd BAR 2 hostmem in MiB (default: 512, 0 disables)
+  --pvg-hostmem-mb <MiB>          pvg-fwd BAR 2 hostmem in MiB (default: 512 Linux, 0 Windows; 0 disables)
   --pvg-kosm-only <0|1>           Expose Kosmodrom-only 1af4:10f1 identity (default: 1)
   --kosm-bus <services>           Attach kosm-bus-pci at 00:<pvg-slot>.1 (input+stream+fs+net+audio)
   --fs-path <path>                Shared folder root path for Kosm-FS
