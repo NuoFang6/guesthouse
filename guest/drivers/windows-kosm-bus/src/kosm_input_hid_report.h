@@ -24,13 +24,6 @@
 #define KOSM_HID_BTN_SIDE            (1u << 3)
 #define KOSM_HID_BTN_EXTRA           (1u << 4)
 
-#define KOSM_HID_DIG_TIP             (1u << 0)
-#define KOSM_HID_DIG_BARREL          (1u << 1)
-#define KOSM_HID_DIG_SECONDARY       (1u << 2)
-#define KOSM_HID_DIG_IN_RANGE        (1u << 3)
-#define KOSM_HID_DIG_SIDE            (1u << 4)
-#define KOSM_HID_DIG_EXTRA           (1u << 5)
-
 /* Packed HID wire reports (matching KosmInputHidReportDescriptor below) */
 #pragma pack(push, 1)
 typedef struct _KOSM_HID_KBD_REPORT {
@@ -51,7 +44,7 @@ typedef struct _KOSM_HID_MOUSE_REPORT {
 
 typedef struct _KOSM_HID_TABLET_REPORT {
 	uint8_t  ReportId;
-	uint8_t  Flags;    /* Tip, Barrel, Secondary, InRange, Side, Extra */
+	uint8_t  Buttons;  /* KOSM_HID_BTN_LEFT..EXTRA */
 	uint16_t AbsX;     /* 0..32767 (KOSM_INPUT_ABS_MIN..MAX) */
 	uint16_t AbsY;     /* 0..32767 */
 	int8_t   Wheel;
@@ -67,7 +60,7 @@ KOSM_BUS_STATIC_ASSERT(sizeof(KOSM_HID_TABLET_REPORT) == 8, "tablet report size"
  * Composite USB HID 1.11 Report Descriptor:
  *   TLC 1 (Report ID 1): Keyboard (Usage Page 0x01 / 0x06, Key Usage Page 0x07)
  *   TLC 2 (Report ID 2): Relative Mouse (Usage Page 0x01 / 0x02)
- *   TLC 3 (Report ID 3): Absolute Digitizer/Tablet (Usage Page 0x0D / 0x02)
+ *   TLC 3 (Report ID 3): Absolute Mouse / Tablet (Usage Page 0x01 / 0x02)
  */
 static const UCHAR KosmInputHidReportDescriptor[] = {
 	/* --- TLC 1: Keyboard (Report ID 1, 8-byte payload) --- */
@@ -147,29 +140,23 @@ static const UCHAR KosmInputHidReportDescriptor[] = {
 	0xC0,             /*   End Collection */
 	0xC0,             /* End Collection */
 
-	/* --- TLC 3: Absolute Digitizer / Tablet (Report ID 3, 7-byte payload) --- */
-	0x05, 0x0D,       /* Usage Page (Digitizers) */
-	0x09, 0x02,       /* Usage (Pen) */
+	/* --- TLC 3: Absolute Mouse / Tablet (Report ID 3, 7-byte payload) --- */
+	0x05, 0x01,       /* Usage Page (Generic Desktop) */
+	0x09, 0x02,       /* Usage (Mouse) */
 	0xA1, 0x01,       /* Collection (Application) */
 	0x85, KOSM_HID_REPORT_ID_TABLET,
-	0x09, 0x20,       /*   Usage (Stylus) */
+	0x09, 0x01,       /*   Usage (Pointer) */
 	0xA1, 0x00,       /*   Collection (Physical) */
-	0x09, 0x42,       /*     Usage (Tip Switch) */
-	0x09, 0x44,       /*     Usage (Barrel Switch) */
-	0x09, 0x5A,       /*     Usage (Secondary Barrel Switch) */
-	0x09, 0x32,       /*     Usage (In Range) */
+	0x05, 0x09,       /*     Usage Page (Button) */
+	0x19, 0x01,       /*     Usage Minimum (Button 1) */
+	0x29, 0x05,       /*     Usage Maximum (Button 5) */
 	0x15, 0x00,       /*     Logical Minimum (0) */
 	0x25, 0x01,       /*     Logical Maximum (1) */
+	0x95, 0x05,       /*     Report Count (5) */
 	0x75, 0x01,       /*     Report Size (1) */
-	0x95, 0x04,       /*     Report Count (4) */
-	0x81, 0x02,       /*     Input (Data, Variable, Absolute) - Digitizer flags */
-	0x05, 0x09,       /*     Usage Page (Button) */
-	0x19, 0x04,       /*     Usage Minimum (Button 4 / Side) */
-	0x29, 0x05,       /*     Usage Maximum (Button 5 / Extra) */
-	0x95, 0x02,       /*     Report Count (2) */
-	0x81, 0x02,       /*     Input (Data, Variable, Absolute) - Side/Extra */
+	0x81, 0x02,       /*     Input (Data, Variable, Absolute) - Buttons */
 	0x95, 0x01,       /*     Report Count (1) */
-	0x75, 0x02,       /*     Report Size (2) */
+	0x75, 0x03,       /*     Report Size (3) */
 	0x81, 0x01,       /*     Input (Constant) */
 	0x05, 0x01,       /*     Usage Page (Generic Desktop) */
 	0x09, 0x30,       /*     Usage (X) */
@@ -422,7 +409,6 @@ static VOID KosmInputFlushTablet(PKOSM_INPUT_CONTEXT Ctx)
 	if (!Ctx->DirtyTablet)
 		return;
 	Ctx->TabletState.ReportId = KOSM_HID_REPORT_ID_TABLET;
-	Ctx->TabletState.Flags |= KOSM_HID_DIG_IN_RANGE;
 	KosmInputSubmitReport(Ctx, KOSM_HID_REPORT_ID_TABLET,
 			      &Ctx->TabletState, sizeof(Ctx->TabletState));
 	Ctx->TabletState.Wheel = 0;
@@ -524,29 +510,23 @@ static VOID KosmInputSetPointerButton(PKOSM_INPUT_CONTEXT Ctx,
 				      uint32_t BtnCode,
 				      BOOLEAN Pressed)
 {
-	uint8_t mouseBit = 0u;
-	uint8_t digBit = 0u;
+	uint8_t btnBit = 0u;
 
 	switch (BtnCode) {
 	case KOSM_INPUT_BTN_LEFT:
-		mouseBit = KOSM_HID_BTN_LEFT;
-		digBit = KOSM_HID_DIG_TIP;
+		btnBit = KOSM_HID_BTN_LEFT;
 		break;
 	case KOSM_INPUT_BTN_RIGHT:
-		mouseBit = KOSM_HID_BTN_RIGHT;
-		digBit = KOSM_HID_DIG_BARREL;
+		btnBit = KOSM_HID_BTN_RIGHT;
 		break;
 	case KOSM_INPUT_BTN_MIDDLE:
-		mouseBit = KOSM_HID_BTN_MIDDLE;
-		digBit = KOSM_HID_DIG_SECONDARY;
+		btnBit = KOSM_HID_BTN_MIDDLE;
 		break;
 	case KOSM_INPUT_BTN_SIDE:
-		mouseBit = KOSM_HID_BTN_SIDE;
-		digBit = KOSM_HID_DIG_SIDE;
+		btnBit = KOSM_HID_BTN_SIDE;
 		break;
 	case KOSM_INPUT_BTN_EXTRA:
-		mouseBit = KOSM_HID_BTN_EXTRA;
-		digBit = KOSM_HID_DIG_EXTRA;
+		btnBit = KOSM_HID_BTN_EXTRA;
 		break;
 	case KOSM_INPUT_BTN_WHEEL_UP:
 		if (Pressed)
@@ -570,15 +550,15 @@ static VOID KosmInputSetPointerButton(PKOSM_INPUT_CONTEXT Ctx,
 
 	if (Ctx->ActiveMouse) {
 		if (Pressed)
-			Ctx->MouseState.Buttons |= mouseBit;
+			Ctx->MouseState.Buttons |= btnBit;
 		else
-			Ctx->MouseState.Buttons &= (uint8_t)~mouseBit;
+			Ctx->MouseState.Buttons &= (uint8_t)~btnBit;
 		Ctx->DirtyMouse = TRUE;
 	} else {
 		if (Pressed)
-			Ctx->TabletState.Flags |= digBit;
+			Ctx->TabletState.Buttons |= btnBit;
 		else
-			Ctx->TabletState.Flags &= (uint8_t)~digBit;
+			Ctx->TabletState.Buttons &= (uint8_t)~btnBit;
 		Ctx->DirtyTablet = TRUE;
 	}
 }

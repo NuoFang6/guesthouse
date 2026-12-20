@@ -14,7 +14,7 @@
  * through VHF:
  *   - Report ID 1: Boot/Standard Keyboard (Usage Page 0x07)
  *   - Report ID 2: Relative Mouse (Usage Page 0x01)
- *   - Report ID 3: Absolute Digitizer / Tablet (Usage Page 0x0D + 0x01 X/Y)
+ *   - Report ID 3: Absolute Mouse / Tablet (Usage Page 0x01, Absolute X/Y)
  */
 
 #include <initguid.h>
@@ -137,7 +137,7 @@ static VOID NTAPI KosmInputOnEpoch(_In_ PVOID Context, _In_ ULONG NewEpoch)
 		/* Release any stuck keys/buttons across host restart */
 		RtlZeroMemory(&ctx->KbdState, sizeof(ctx->KbdState));
 		ctx->MouseState.Buttons = 0u;
-		ctx->TabletState.Flags = KOSM_HID_DIG_IN_RANGE;
+		ctx->TabletState.Buttons = 0u;
 		ctx->DirtyKbd = TRUE;
 		ctx->DirtyMouse = TRUE;
 		ctx->DirtyTablet = TRUE;
