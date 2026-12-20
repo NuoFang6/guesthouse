@@ -292,6 +292,15 @@ enum kosm_op {
    KOSM_OP_S_MESH_RANGE = 0x8c,
    KOSM_OP_S_MESH_NEXT = 0x8d,
 
+   /* Full host-side Split-ICD Vulkan ring (KOSM_FEATURE_VK_SPLIT). */
+   KOSM_OP_VK_INIT = 0x90,
+   KOSM_OP_VK_CALL = 0x91,
+   KOSM_OP_VK_BLOB = 0x92,
+   KOSM_OP_VK_SUBMIT = 0x93,
+   KOSM_OP_VK_MEM_IMPORT = 0x94,
+   KOSM_OP_VK_MEM_RELEASE = 0x95,
+   KOSM_OP_VK_WAIT_GATE = 0x96,
+
    /* Zero-copy decoded video IOSurface texture import (KOSM_FEATURE_VDEC_IOSURFACE). */
    KOSM_OP_VDEC_IMPORT = 0x97,
 
@@ -878,7 +887,8 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_k_unshow) == 8, "k unshow");
 #define KOSM_SURFACE_OWN   0x80000000u
 #define KOSM_SURFACES_MOST 16384u
 
-/* Reserved own-surface ID range for zero-copy host video decode IOSurfaces. */
+/* Reserved own-surface ID range for zero-copy host video decode IOSurfaces.
+ * Lies inside 1..KOSM_SURFACES_MOST-1 without overlapping guest kernel IDs. */
 #define KOSM_VDEC_SURFACE_BASE  16000u
 #define KOSM_VDEC_SURFACE_SLOTS 32u
 #define KOSM_VDEC_PLANE_Y       0u /* NV12 R8Unorm or P010 R16Unorm */

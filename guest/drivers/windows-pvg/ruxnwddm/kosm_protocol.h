@@ -301,6 +301,9 @@ enum kosm_op {
    KOSM_OP_VK_MEM_RELEASE = 0x95,
    KOSM_OP_VK_WAIT_GATE = 0x96,
 
+   /* Zero-copy decoded video IOSurface texture import (KOSM_FEATURE_VDEC_IOSURFACE). */
+   KOSM_OP_VDEC_IMPORT = 0x97,
+
    /* Variable-geometry ray queries (KOSM_FEATURE_RAY_QUERY). */
    KOSM_OP_QUERY_AS_SIZES = 0x0c,
    KOSM_OP_CREATE_AS = 0x0d,
@@ -379,6 +382,10 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 /* KOSM_REGION_WINDOW backed by PCI BAR 2 host-memory window. */
 #define KOSM_FEATURE_HOSTMEM_BAR       (1u << 24)
 #define KOSM_FEATURE_VK_SPLIT          (1u << 25) /* native host KosmicKrisp Split-ICD */
+/* Zero-copy VideoToolbox decoded IOSurfaces bound into host surface slots
+ * [KOSM_VDEC_SURFACE_BASE .. KOSM_VDEC_SURFACE_BASE + KOSM_VDEC_SURFACE_SLOTS)
+ * and importable via KOSM_OP_VDEC_IMPORT or K_REGION_NEW(SURFACE). */
+#define KOSM_FEATURE_VDEC_IOSURFACE    (1u << 26)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
@@ -879,6 +886,14 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_k_unshow) == 8, "k unshow");
  * the bit. */
 #define KOSM_SURFACE_OWN   0x80000000u
 #define KOSM_SURFACES_MOST 16384u
+
+/* Reserved own-surface ID range for zero-copy host video decode IOSurfaces.
+ * Lies inside 1..KOSM_SURFACES_MOST-1 without overlapping guest kernel IDs. */
+#define KOSM_VDEC_SURFACE_BASE  16000u
+#define KOSM_VDEC_SURFACE_SLOTS 32u
+#define KOSM_VDEC_PLANE_Y       0u /* NV12 R8Unorm or P010 R16Unorm */
+#define KOSM_VDEC_PLANE_UV      1u /* NV12 RG8Unorm or P010 RG16Unorm */
+#define KOSM_VDEC_PLANE_BGRA    2u /* GPU-converted BGRA8Unorm */
 
 /* KOSM_OP_K_SURFACE_NEW, arg = 0 (1.9): a surface the helper keeps itself,
  * with no device's mapper: width by height pixels of the given format, pitch bytes
