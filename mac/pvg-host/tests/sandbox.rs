@@ -44,6 +44,7 @@ unsafe extern "C" {
         path: *const c_char,
         flags: u32,
     ) -> *mut c_char;
+    fn sandbox_extension_consume(token: *const c_char) -> i64;
 }
 
 fn mach_look_up(name: &str) -> bool {
@@ -134,22 +135,24 @@ fn t_jail_pvg_metal_rendering_cache_writes_and_negative_probes() {
     // SAFETY: CoreFoundation owns the returned bundle; no reference is kept.
     unsafe { CFBundleGetMainBundle() };
 
-    // Because cargo test binaries do not embed `Info.plist` (`CFBundleIdentifier`), Metal places
-    // its shader/archiver caches directly under `<DARWIN_USER_CACHE_DIR>/com.apple.{metal,metalfe,gpuarchiver}`
-    // (whereas `guesthouse-pvg-host` embeds `com.ruxn.guesthouse.pvg-host` and scopes them under that
-    // bundle folder). Allow only `cache_real` plus Metal's own shader cache subfolders.
-    let mut writable = vec![cache_real.clone()];
-    if let Some(darwin_cache) = darwin_user_cache_dir() {
-        for sub in ["com.apple.metal", "com.apple.metalfe", "com.apple.gpuarchiver"] {
-            let p = darwin_cache.join(sub);
-            if fs::create_dir_all(&p).is_ok() {
-                writable.push(p);
-            }
-        }
-    }
+    // Redirect Metal's shader, modules, and gpuarchiver caches into the per-VM `cache_real/metal-cache`
+    // directory strictly BEFORE `MTLCreateSystemDefaultDevice()` so the Seatbelt profile needs ZERO
+    // rules (no read, no write, no `file-issue-extension`) anywhere under `<DARWIN_USER_CACHE_DIR>`.
+    let metal_per_vm_cache = cache_real.join("metal-cache");
+    let redirected = guesthouse_pvg_host::sandbox::redirect_metal_shader_cache(&metal_per_vm_cache);
+    let writable = vec![cache_real.clone()];
+    let darwin_cache = darwin_user_cache_dir().expect("Darwin user cache dir");
+    let gpuarchiver_dir = darwin_cache.join("com.apple.gpuarchiver");
+    let metal_cache_dir = darwin_cache.join("com.apple.metal");
+    let metalfe_cache_dir = darwin_cache.join("com.apple.metalfe");
+    fs::create_dir_all(&gpuarchiver_dir).unwrap();
+    let _ = fs::create_dir_all(&metal_cache_dir);
+    let _ = fs::create_dir_all(&metalfe_cache_dir);
+    let gpuarchiver_real = fs::canonicalize(&gpuarchiver_dir).unwrap();
+    let extension_only = if redirected { Vec::new() } else { vec![gpuarchiver_real.clone()] };
 
-    // Enter pvg-host's Seatbelt sandbox with ONLY `writable` dirs allowed for writes.
-    let applied = jail::pvg_host(&writable, &[])
+    // Enter pvg-host's Seatbelt sandbox with ONLY `writable` (per-VM) writable.
+    let applied = jail::pvg_host_with_extension_roots(&writable, &[], &extension_only)
         .expect("pvg_host sandbox entry must succeed")
         .expect("sandbox must be active without GUESTHOUSE_JAIL=off");
     assert!(!applied.network && !applied.programs);
@@ -167,6 +170,71 @@ fn t_jail_pvg_metal_rendering_cache_writes_and_negative_probes() {
         refused(fs::write(root_real.join("escape.txt"), b"x")),
         "creating file outside cache dir must be denied"
     );
+    // Shared Metal shader caches under `<DARWIN_USER_CACHE_DIR>` must NOT be readable or writable.
+    assert!(
+        refused(fs::write(metal_cache_dir.join("poison.bin"), b"x")),
+        "write to com.apple.metal must be denied"
+    );
+    assert!(refused(fs::read_dir(&metal_cache_dir)), "listing com.apple.metal must be denied");
+    assert!(
+        refused(fs::write(metalfe_cache_dir.join("poison.bin"), b"x")),
+        "write to com.apple.metalfe must be denied"
+    );
+    assert!(refused(fs::read_dir(&metalfe_cache_dir)), "listing com.apple.metalfe must be denied");
+    assert!(
+        refused(fs::write(gpuarchiver_real.join("poison.bin"), b"x")),
+        "direct write to com.apple.gpuarchiver must be denied"
+    );
+    assert!(
+        refused(fs::read_dir(&gpuarchiver_real)),
+        "direct listing of com.apple.gpuarchiver must be denied"
+    );
+
+    // When `MTLSetShaderCachePath` redirected Metal caches to `cache_real/metal-cache`, even
+    // `sandbox_extension_issue_file` on `<DARWIN_USER_CACHE_DIR>/com.apple.gpuarchiver` is denied.
+    // On the fallback path, literal issue succeeds for XPC but self-consume and subpath issue stay denied.
+    let c_gpuarch = CString::new(gpuarchiver_real.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: static class and NUL-terminated path.
+    let tok = unsafe {
+        sandbox_extension_issue_file(c"com.apple.app-sandbox.read-write".as_ptr(), c_gpuarch.as_ptr(), 0)
+    };
+    if redirected {
+        if !tok.is_null() {
+            // SAFETY: allocated by `sandbox_extension_issue_file`.
+            unsafe { libc::free(tok.cast()) };
+            panic!("gpuarchiver extension issue must be denied when MTLSetShaderCachePath redirected caches");
+        }
+    } else {
+        assert!(!tok.is_null(), "fallback literal gpuarchiver extension issue must succeed");
+        // SAFETY: `tok` is NUL-terminated and malloc'd by `sandbox_extension_issue_file`.
+        unsafe {
+            let _ = sandbox_extension_consume(tok);
+            libc::free(tok.cast());
+        }
+        assert!(
+            refused(fs::write(gpuarchiver_real.join("poison-after-consume.bin"), b"x")),
+            "self-consumed gpuarchiver extension must NOT grant write access"
+        );
+        assert!(
+            refused(fs::read_dir(&gpuarchiver_real)),
+            "self-consumed gpuarchiver extension must NOT grant listing access"
+        );
+    }
+    let c_gpuarch_child =
+        CString::new(gpuarchiver_real.join("child").as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: static class and NUL-terminated path.
+    let child_tok = unsafe {
+        sandbox_extension_issue_file(
+            c"com.apple.app-sandbox.read-write".as_ptr(),
+            c_gpuarch_child.as_ptr(),
+            0,
+        )
+    };
+    if !child_tok.is_null() {
+        // SAFETY: allocated by `sandbox_extension_issue_file`.
+        unsafe { libc::free(child_tok.cast()) };
+        panic!("subpath extension inside com.apple.gpuarchiver must be denied");
+    }
     assert!(refused(TcpStream::connect(tcp_addr)), "TCP connect must be denied");
     assert!(refused(UdpSocket::bind(("127.0.0.1", 0))), "UDP bind must be denied");
     assert!(refused(Command::new("/usr/bin/true").status()), "posix_spawn/exec must be denied");
@@ -215,7 +283,14 @@ fn t_jail_pvg_metal_rendering_cache_writes_and_negative_probes() {
     let probe_info = guesthouse_pvg_host::sandbox::metal_sandbox_probe(&cache_real).expect(
         "Metal device, shader compilation, GPU rendering, and MTL4 archive must work under pvg_host sandbox",
     );
-    println!("T-JAIL-PVG Metal probe PASS: {probe_info}");
+    if redirected {
+        let entries = fs::read_dir(&metal_per_vm_cache)
+            .expect("list per-VM metal-cache")
+            .filter_map(Result::ok)
+            .count();
+        assert!(entries > 0, "per-VM metal-cache must receive Metal cache entries when redirected");
+    }
+    println!("T-JAIL-PVG Metal probe PASS (redirected={redirected}): {probe_info}");
 
     // Clean up inside cache dir (parent dir removal happens from unconfined parent or OS tmp).
     let _ = fs::remove_dir_all(&cache_real);
@@ -354,6 +429,24 @@ fn run_binary_sandbox_check(jail_off: bool) {
             "frame write outside allowed dir must fail inside sandbox, got: {denied_reply}"
         );
         assert!(!denied_ppm.exists(), "denied PPM file must not be created");
+
+        // Shared `<DARWIN_USER_CACHE_DIR>/com.ruxn.guesthouse.pvg-host` (including
+        // `com.apple.gpuarchiver`) must NOT be writable by `guesthouse-pvg-host` (`SEC-W3C-05`).
+        if let Some(darwin_cache) = darwin_user_cache_dir() {
+            let bundle_cache = darwin_cache.join("com.ruxn.guesthouse.pvg-host");
+            for target in [
+                bundle_cache.join(format!("escape-{}.ppm", std::process::id())),
+                bundle_cache.join("com.apple.gpuarchiver").join(format!("escape-{}.ppm", std::process::id())),
+            ] {
+                let reply = control_cmd(&ctrl, &format!("frame {}", target.display()));
+                assert!(
+                    reply.starts_with("error "),
+                    "pvg-host must not write into shared Darwin cache {}: got {reply}",
+                    target.display()
+                );
+                assert!(!target.exists(), "shared Darwin cache file must not be created");
+            }
+        }
     }
 
     // Verify QEMU RESET (kind=5) still gets Reply(0) inside the sandbox.

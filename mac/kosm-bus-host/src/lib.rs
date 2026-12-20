@@ -149,7 +149,7 @@ pub struct FsConfig {
     pub project: bool,
     pub noflush: bool,
     pub quarantine: bool,
-    /// Optional Unix control socket of an external out-of-process [`FsdSupervisor`].
+    /// Optional Unix control socket of an external out-of-process `FsdSupervisor`.
     /// When `Some`, `FsService` runs zero `posix_spawn` and zero `FSEvents` calls in-process.
     pub fs_supervisor_socket: Option<PathBuf>,
 }

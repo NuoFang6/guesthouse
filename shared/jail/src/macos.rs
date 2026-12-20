@@ -50,6 +50,14 @@ pub enum Otherwise {
 pub enum Access {
     /// Connect to a Unix socket at this path.
     Connect,
+    /// Bind a local Unix socket at this path.
+    BindUnix,
+    /// Accept inbound connections on a local Unix socket at this path.
+    AcceptUnix,
+    /// Execute the single binary at this path (`process-exec`).
+    Exec,
+    /// Map executable code pages from this binary or library path (`file-map-executable`).
+    MapExecutable,
     /// Every kind of reading, extended attributes included.
     AnyRead,
     /// Read files and their metadata, and list folders.
@@ -58,6 +66,10 @@ pub enum Access {
     Stat,
     /// Write files, make them, and remove or rename them: not their metadata.
     Change,
+    /// Create or write file contents without unlinking.
+    WriteFile,
+    /// Change POSIX file or socket mode bits (`chmod`/`fchmod`).
+    WriteMode,
     /// Remove a file and nothing else.
     Unlink,
     /// Every kind of writing, metadata included.
@@ -72,10 +84,16 @@ impl Access {
     fn operations(self) -> &'static str {
         match self {
             Self::Connect => "network-outbound",
+            Self::BindUnix => "network-bind",
+            Self::AcceptUnix => "network-inbound",
+            Self::Exec => "process-exec",
+            Self::MapExecutable => "file-map-executable",
             Self::AnyRead => "file-read*",
             Self::Read => "file-read-data file-read-metadata",
             Self::Stat => "file-read-metadata",
             Self::Change => "file-write-data file-write-create file-write-unlink",
+            Self::WriteFile => "file-write-data file-write-create",
+            Self::WriteMode => "file-write-mode",
             Self::Unlink => "file-write-unlink",
             Self::AnyWrite => "file-write*",
             Self::IssueExtension => "file-issue-extension",
@@ -180,6 +198,10 @@ pub struct Plan {
     /// Pre-bound local UDP `hostfwd` ports permitted to send loopback replies when
     /// [`Self::net_helper`] is enabled and [`Self::net_helper_allow_loopback`] is `false`.
     pub net_helper_udp_hostfwd_ports: Vec<u16>,
+    /// Virtual TPM 2.0 (`swtpm`) runtime hooks: read/map Apple system libraries (`/usr/lib`,
+    /// `/System/Library`), `/dev/null` + `/dev/urandom` + `/dev/random` entropy, minimal
+    /// `sysctl-read` for `dyld`/`libcrypto`, and self-signals, with zero IP networking.
+    pub swtpm: bool,
     pub services: Services,
 }
 
@@ -199,6 +221,7 @@ impl Plan {
             net_helper_allow_loopback: false,
             net_helper_allow_loopback_dns: false,
             net_helper_udp_hostfwd_ports: Vec::new(),
+            swtpm: false,
             services: Services::None,
         }
     }
@@ -270,6 +293,12 @@ impl Plan {
                     format!(" (require-all (subpath {name}) (require-not (literal {name})))")
                 }
             };
+            let filter = match rule.access {
+                Access::BindUnix | Access::AcceptUnix if !filter.is_empty() => {
+                    format!(" (local unix-socket{filter})")
+                }
+                _ => filter,
+            };
             let verb = if rule.allow { "allow" } else { "deny" };
             profile.line(&format!("({verb} {}{filter})", rule.access.operations()));
         }
@@ -313,6 +342,19 @@ impl Plan {
             profile.line(r#"(allow ipc-posix-shm-read-data ipc-posix-shm-write-data ipc-posix-shm-read-metadata (ipc-posix-name-prefix "AudioIO"))"#);
             profile.line(r#"(allow file-read* (subpath "/System/Library/Components") (subpath "/System/Library/Frameworks") (subpath "/System/Library/PrivateFrameworks") (subpath "/System/Library/Audio") (subpath "/usr/lib") (subpath "/Library/Audio/Plug-Ins/HAL"))"#);
             profile.line(r#"(allow file-map-executable (subpath "/System/Library/Components") (subpath "/System/Library/Frameworks") (subpath "/System/Library/PrivateFrameworks") (subpath "/System/Library/Audio") (subpath "/usr/lib") (subpath "/Library/Audio/Plug-Ins/HAL"))"#);
+        }
+        if self.swtpm {
+            // Minimal dyld + Cryptex shared-cache bootstrap for a single `execv` inside `(deny default)`:
+            // `libignition` opens `"/"` as an `openat(2)` root to locate the OS Cryptex dyld cache.
+            profile.line(r#"(allow file-read-data file-read-metadata (literal "/") (literal "/System") (literal "/System/Cryptexes") (literal "/System/Volumes") (literal "/System/Volumes/Preboot") (literal "/System/Volumes/Preboot/Cryptexes"))"#);
+            profile.line(r#"(allow file-read* (subpath "/System/Library") (subpath "/usr/lib") (subpath "/System/Cryptexes/OS") (subpath "/System/Volumes/Preboot/Cryptexes/OS"))"#);
+            profile.line(r#"(allow file-map-executable (subpath "/System/Library") (subpath "/usr/lib") (subpath "/System/Cryptexes/OS") (subpath "/System/Volumes/Preboot/Cryptexes/OS"))"#);
+            profile.line(r#"(allow file-read* file-write-data (literal "/dev/null"))"#);
+            profile.line(r#"(allow file-read* (literal "/dev/urandom") (literal "/dev/random"))"#);
+            profile.line(r#"(allow file-read-metadata (literal "/var") (literal "/tmp") (literal "/private") (literal "/private/var") (literal "/private/tmp"))"#);
+            profile.line(r#"(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name "kern.osversion" "kern.osrelease" "kern.ostype" "kern.osproductversion" "kern.ncpu" "kern.physicalcpu" "kern.logicalcpu" "kern.maxfilesperproc" "kern.bootargs" "kern.boottime" "security.mac.lockdown_mode_state" "vm.pagesize"))"#);
+            profile.line("(allow signal (target self))");
+            profile.line("(allow process-info* (target self))");
         }
         match &self.services {
             Services::Any if refused => profile.line("(allow mach-lookup)"),

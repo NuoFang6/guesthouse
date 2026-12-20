@@ -251,6 +251,9 @@ struct Settings {
     /// Preferred VMM backend (`"auto"`, `"qemu"`, or `"guesthouse-vmm"`).
     #[serde(default)]
     vmm: crate::vmm::VmmPreference,
+    /// Require hypervisor confinement (`guesthouse-vmm`) and refuse any fallback to unconfined QEMU.
+    #[serde(default)]
+    require_confinement: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -346,6 +349,9 @@ pub struct Machine {
     /// Preferred VMM backend (`"auto"`, `"qemu"`, or `"guesthouse-vmm"`).
     #[serde(default)]
     pub vmm: crate::vmm::VmmPreference,
+    /// Whether this machine requires hypervisor confinement and must never fall back to unconfined QEMU.
+    #[serde(default)]
+    pub require_confinement: bool,
     #[serde(skip)]
     pub launch: Option<Launch>,
 }
@@ -360,7 +366,8 @@ impl Machine {
     ) -> crate::launch::MemoryBudget {
         let host_mb =
             host_ram_mb.unwrap_or_else(|| crate::telemetry::host_total_memory_bytes() / (1024 * 1024));
-        let env_override = std::env::var(crate::launch::HOSTMEM_ENV).ok();
+        let env_override =
+            crate::environment::development(crate::launch::HOSTMEM_ENV).and_then(|v| v.into_string().ok());
         let swap_mb = self.launch.as_ref().map_or(self.host_swap_mb.unwrap_or(0), |l| l.host_swap_mb);
         let explicit = self.launch.as_ref().and_then(|l| (l.hostmem_mb > 0).then_some(l.hostmem_mb));
         crate::launch::budget_for_launch_with_override(
@@ -536,6 +543,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         secure_boot: settings.secure_boot,
         allow_mcp: settings.allow_mcp,
         vmm: settings.vmm,
+        require_confinement: settings.require_confinement,
         launch,
     })
 }
@@ -579,6 +587,14 @@ pub fn vmm_preference(machines: &Path, id: &str) -> Result<crate::vmm::VmmPrefer
 pub fn set_vmm(machines: &Path, id: &str, vmm: crate::vmm::VmmPreference) -> Result<(), String> {
     update_settings_json(machines, id, |settings| {
         settings["vmm"] = vmm.name().into();
+        Ok(())
+    })
+}
+
+/// Requires or relaxes mandatory hypervisor confinement (`require_confinement`) in `machine.json`.
+pub fn set_require_confinement(machines: &Path, id: &str, on: bool) -> Result<(), String> {
+    update_settings_json(machines, id, |settings| {
+        settings["require_confinement"] = on.into();
         Ok(())
     })
 }

@@ -8,7 +8,7 @@ use crate::state::{Event, Status};
 use crate::store;
 use std::fs;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::thread;
 use std::time::Instant;
@@ -42,7 +42,8 @@ impl Agent {
         if launch.kind == crate::launch::LINUX || launch.kind == crate::launch::WINDOWS {
             routing.kosm_bus_disabled = !crate::vmm::native::kosm_bus_for(&launch.kind);
         }
-        let vmm_kind = crate::vmm::resolve_vmm_decision(launch.vmm, &routing).map_err(str::to_owned)?;
+        routing.require_confinement = machine.require_confinement;
+        let vmm_kind = crate::vmm::resolve_vmm_decision(launch.vmm, &routing)?;
         if vmm_kind == crate::vmm::VmmKind::Qemu
             && crate::vmm::VmmPreference::from_env().unwrap_or(launch.vmm) == crate::vmm::VmmPreference::Auto
             && let Some(reason) = routing.auto_fallback_reason()
@@ -62,13 +63,7 @@ impl Agent {
                 }
                 let tpm_builtin = crate::vmm::native::tpm_builtin_from_env();
                 if launch.tpm_socket.is_some() && !tpm_builtin {
-                    let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
-                    if crate::security::find_swtpm(exe.as_deref(), self.shared.config.signed).is_none() {
-                        return Err(
-                            "Virtual TPM 2.0 is enabled, but swtpm was not found (install with: brew install swtpm)."
-                                .to_owned(),
-                        );
-                    }
+                    super::tpm::preflight(Some(&vmm_bin), self.shared.config.signed)?;
                 }
                 let resolved_fsd =
                     self.resolve_shared_folder_native(machine, &vmm_bin, qemu_opt.as_deref(), launch)?;
@@ -291,13 +286,7 @@ impl Agent {
                     })?;
                 }
                 if launch.tpm_socket.is_some() {
-                    let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
-                    if crate::security::find_swtpm(exe.as_deref(), self.shared.config.signed).is_none() {
-                        return Err(
-                            "Virtual TPM 2.0 is enabled, but swtpm was not found (install with: brew install swtpm)."
-                                .to_owned(),
-                        );
-                    }
+                    super::tpm::preflight(Some(&qemu), self.shared.config.signed)?;
                 }
                 let host = self.check_graphics(&qemu, pvg_host)?;
                 self.settle_kosm(&mut launch, &qemu, &host)?;
@@ -346,16 +335,17 @@ impl Agent {
         crate::throwaway::prepare_run(machine, &mut launch)?;
         let agent = self.clone();
         let id = id.to_string();
+        let machine_folder = PathBuf::from(&machine.folder);
         thread::spawn(move || {
             // The PID is published by spawn_vmm. Do not lose the lock when
             // the request returns to the client before this worker starts.
             let _starting = starting;
             let started = agent.start_host(&id, run, &launch, &host).and_then(|()| {
                 agent
-                    .start_tpm(&launch)
+                    .start_tpm(&launch, Some(&vmm_bin))
                     .and_then(|()| {
                         agent
-                            .spawn_vmm(&id, run, &mut launch, vmm_kind, &vmm_bin)
+                            .spawn_vmm(&id, run, &machine_folder, &mut launch, vmm_kind, &vmm_bin)
                             .inspect(|()| agent.start_vdec(&id, &launch))
                             .inspect_err(|_| {
                                 agent.stop_tpm(&launch.run_dir);
@@ -382,6 +372,7 @@ impl Agent {
         &self,
         id: &str,
         run: u64,
+        machine_folder: &Path,
         launch: &mut Launch,
         vmm_kind: crate::vmm::VmmKind,
         binary: &Path,
@@ -436,6 +427,12 @@ impl Agent {
         }
         if let Some(slot) = lock(&self.shared.slots).get_mut(id) {
             slot.pid = Some(pid);
+        }
+        if vmm_kind == crate::vmm::VmmKind::GuesthouseVmm
+            && launch.kind == launch::WINDOWS
+            && let Err(err) = crate::vmm::VmmRoutingContext::mark_windows_kosm_bus_ready(machine_folder)
+        {
+            eprintln!("guesthouse-agent: {id}: cannot persist kosm-bus-ready marker: {err}");
         }
         let agent = self.clone();
         let (watch_id, watch_dir) = (id.to_string(), run_dir.clone());

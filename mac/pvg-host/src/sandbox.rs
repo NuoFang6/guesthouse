@@ -9,18 +9,98 @@ use crate::bypass::{self, Taker};
 use crate::own;
 use crate::process::Options;
 use guesthouse_helper_mac::environment;
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, CString, c_void};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const BUNDLE_ID: &str = "com.ruxn.guesthouse.pvg-host";
+const GPUARCHIVER_SUBDIR: &str = "com.apple.gpuarchiver";
 /// Maximum length of a sanitized per-VM archive directory identifier.
 pub const MAX_VM_ID_LEN: usize = 64;
-/// Fallback per-VM identifier when neither `--frames` nor `--socket` yields a valid name.
+/// Fallback per-VM identifier used only when neither `--frames` nor `--socket` supplies any raw
+/// non-empty identity at all.
 pub const DEFAULT_VM_ID: &str = "default";
 
 static ACTIVE_VM_ID: Mutex<Option<String>> = Mutex::new(None);
+
+/// Computes the first 8 bytes of FIPS 180-4 SHA-256 over `domain || data`, formatted as
+/// `vm-<16 lowercase hex chars>`.
+fn hashed_vm_id(domain: &[u8], data: &[u8]) -> String {
+    let digest = sha256_two(domain, data);
+    let mut out = String::with_capacity(3 + 16);
+    out.push_str("vm-");
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Minimal FIPS 180-4 SHA-256 over `a || b` with zero external crate dependencies.
+fn sha256_two(a: &[u8], b: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut state: [u32; 8] =
+        [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut buf = Vec::with_capacity(a.len() + b.len() + 72);
+    buf.extend_from_slice(a);
+    buf.extend_from_slice(b);
+    let bit_len = (buf.len() as u64).wrapping_mul(8);
+    buf.push(0x80);
+    while (buf.len() % 64) != 56 {
+        buf.push(0);
+    }
+    buf.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in buf.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a0, mut b0, mut c0, mut d0, mut e0, mut f0, mut g0, mut h0] = state;
+        for i in 0..64 {
+            let s1 = e0.rotate_right(6) ^ e0.rotate_right(11) ^ e0.rotate_right(25);
+            let ch = (e0 & f0) ^ ((!e0) & g0);
+            let t1 = h0.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a0.rotate_right(2) ^ a0.rotate_right(13) ^ a0.rotate_right(22);
+            let maj = (a0 & b0) ^ (a0 & c0) ^ (b0 & c0);
+            let t2 = s0.wrapping_add(maj);
+            h0 = g0;
+            g0 = f0;
+            f0 = e0;
+            e0 = d0.wrapping_add(t1);
+            d0 = c0;
+            c0 = b0;
+            b0 = a0;
+            a0 = t1.wrapping_add(t2);
+        }
+        for (s, delta) in state.iter_mut().zip([a0, b0, c0, d0, e0, f0, g0, h0]) {
+            *s = s.wrapping_add(delta);
+        }
+    }
+
+    let mut out = [0u8; 32];
+    for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *slot = word.to_be_bytes();
+    }
+    out
+}
 
 /// Validates a candidate per-VM identifier for path-traversal-proof directory isolation.
 ///
@@ -40,27 +120,54 @@ pub fn sanitize_vm_id(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-/// Derives a sanitized per-VM identifier from `--frames <name>` (stripping a leading
-/// `guesthouse.` prefix) or, failing that, `--socket <run_dir>/host.sock`'s parent directory
-/// basename, falling back to [`DEFAULT_VM_ID`].
+/// Normalizes a raw per-VM identifier into a safe directory component: passes clean ASCII IDs
+/// through verbatim, hashes non-empty unusual/traversal/overlong IDs deterministically into
+/// `vm-<16hex>` (`SEC-W3D-04`), and falls back to [`DEFAULT_VM_ID`] only when completely empty.
+fn normalize_vm_id(raw: &str) -> String {
+    if let Some(id) = sanitize_vm_id(raw) {
+        return id;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { DEFAULT_VM_ID.to_owned() } else { hashed_vm_id(b"id:", trimmed.as_bytes()) }
+}
+
+/// Derives a safe per-VM identifier from `--frames <name>` (stripping a leading `guesthouse.`
+/// prefix) or, when `--frames` is absent/empty, from `--socket <run_dir>/host.sock`.
+///
+/// Any non-empty `--frames` candidate that does not pass [`sanitize_vm_id`] (e.g. spaces,
+/// non-ASCII characters, `..`, or `> 64` bytes) is deterministically hashed into `vm-<16hex>`
+/// rather than falling through to `socket`'s parent basename (which is often a shared `"run"`
+/// folder) or colliding onto `"default"` (`SEC-W3D-04`).
 pub fn derive_vm_id(frames: Option<&str>, socket: &Path) -> String {
+    derive_vm_id_with_origin(frames, socket).0
+}
+
+fn derive_vm_id_with_origin(frames: Option<&str>, socket: &Path) -> (String, bool) {
     if let Some(name) = frames {
-        let candidate = name.strip_prefix("guesthouse.").unwrap_or(name);
-        if let Some(id) = sanitize_vm_id(candidate) {
-            return id;
+        let candidate = name.strip_prefix("guesthouse.").unwrap_or(name).trim();
+        if !candidate.is_empty() {
+            return match sanitize_vm_id(candidate) {
+                Some(id) => (id, false),
+                None => (hashed_vm_id(b"frames:", candidate.as_bytes()), true),
+            };
         }
     }
     if let Some(dir_name) = socket.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
         && let Some(id) = sanitize_vm_id(dir_name)
     {
-        return id;
+        return (id, false);
     }
-    DEFAULT_VM_ID.to_owned()
+    let basis =
+        socket.parent().filter(|p| !p.as_os_str().is_empty() && *p != Path::new("/")).unwrap_or(socket);
+    if !basis.as_os_str().is_empty() && basis != Path::new("/") {
+        return (hashed_vm_id(b"socket:", basis.as_os_str().as_bytes()), true);
+    }
+    (DEFAULT_VM_ID.to_owned(), false)
 }
 
 /// Records the active per-VM identifier for this `guesthouse-pvg-host` process.
 pub(crate) fn set_active_vm_id(vm_id: String) {
-    let safe = sanitize_vm_id(&vm_id).unwrap_or_else(|| DEFAULT_VM_ID.to_owned());
+    let safe = normalize_vm_id(&vm_id);
     *ACTIVE_VM_ID.lock().unwrap_or_else(|p| p.into_inner()) = Some(safe);
 }
 
@@ -71,7 +178,7 @@ pub(crate) fn active_vm_id() -> String {
 
 /// Returns the per-VM writable pipeline archive folder `<support>/kosm/machines/<vm_id>`.
 pub fn archive_dir_for_vm(support_dir: &Path, vm_id: &str) -> PathBuf {
-    let safe = sanitize_vm_id(vm_id).unwrap_or_else(|| DEFAULT_VM_ID.to_owned());
+    let safe = normalize_vm_id(vm_id);
     support_dir.join("kosm").join("machines").join(safe)
 }
 
@@ -83,6 +190,7 @@ const ENV_KOSM_PIPELINE_DUMP: &str = "GUESTHOUSE_KOSM_PIPELINE_DUMP";
 
 unsafe extern "C" {
     fn CFBundleGetMainBundle() -> *const c_void;
+    fn pvg_set_metal_shader_cache_path(cache_dir: *const libc::c_char) -> bool;
     fn pvg_metal_sandbox_probe(
         cache_dir: *const libc::c_char,
         out_info: *mut libc::c_char,
@@ -90,6 +198,21 @@ unsafe extern "C" {
         err: *mut libc::c_char,
         err_len: usize,
     ) -> bool;
+}
+
+/// Redirects Apple's Metal shader, modules, and `gpuarchiver` caches into `cache_dir` using
+/// `MTLSetShaderCachePath` when available. Must be called strictly before
+/// `MTLCreateSystemDefaultDevice()`.
+pub fn redirect_metal_shader_cache(cache_dir: &Path) -> bool {
+    if std::fs::DirBuilder::new().recursive(true).mode(0o700).create(cache_dir).is_err() {
+        return false;
+    }
+    let resolved = std::fs::canonicalize(cache_dir).unwrap_or_else(|_| cache_dir.to_path_buf());
+    let Ok(cdir) = CString::new(resolved.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `cdir` is NUL-terminated for the duration of the call.
+    unsafe { pvg_set_metal_shader_cache_path(cdir.as_ptr()) }
 }
 
 /// Runs an empirical Metal device, shader compiler, IOSurface render, and Metal 4 pipeline
@@ -129,18 +252,43 @@ pub(crate) fn warm_up_metal() -> Option<own::Queue> {
     own::Queue::new()
 }
 
-/// Enters `guesthouse-pvg-host`'s Seatbelt sandbox.
+/// Pre-sandbox paths and per-VM Metal cache state prepared before `warm_up_metal()`.
+pub(crate) struct Prepared {
+    writable: Vec<PathBuf>,
+    readonly: Vec<PathBuf>,
+    extension_only: Vec<PathBuf>,
+}
+
+/// Derives the per-VM identifier, creates the per-VM pipeline archive directory, and redirects
+/// Metal's shader/modules/gpuarchiver caches into `<archive_dir>/metal-cache` **strictly before**
+/// [`warm_up_metal`] calls `MTLCreateSystemDefaultDevice()`.
 ///
-/// Derives the per-VM identifier from `options` (`--frames` / `--socket`) so Metal pipeline
-/// archive storage and `file-issue-extension` are strictly confined to
-/// `<support>/kosm/machines/<vm_id>` (never the parent `<support>/kosm` folder).
+/// When `MTLSetShaderCachePath` succeeds (macOS 27.3+), `extension_only` is empty and the Seatbelt
+/// profile grants **zero** rules of any kind on `<DARWIN_USER_CACHE_DIR>`. Only if a future OS
+/// release omits `MTLSetShaderCachePath` does it fall back to literal-only `file-issue-extension`
+/// on `com.apple.gpuarchiver` (still zero read-data / write access).
+pub(crate) fn prepare(taker: &Taker, options: &Options) -> Prepared {
+    let (vm_id, hashed) = derive_vm_id_with_origin(options.frames.as_deref(), &options.socket);
+    if hashed {
+        eprintln!("pvg-host: using hashed per-VM archive identifier {vm_id}");
+    }
+    set_active_vm_id(vm_id);
+    let (writable, redirected) = collect_writable_dirs(taker);
+    let readonly = collect_readonly_dirs();
+    let extension_only = if redirected { Vec::new() } else { collect_extension_only_dirs() };
+    Prepared { writable, readonly, extension_only }
+}
+
+/// Enters `guesthouse-pvg-host`'s Seatbelt sandbox using the paths prepared by [`prepare`].
+///
 /// Honors `GUESTHOUSE_JAIL=off` in development builds only (via `guesthouse_jail::macos::wanted`).
 /// Fails closed if the sandbox is enabled and cannot be entered.
-pub(crate) fn enter(taker: &Taker, options: &Options) -> io::Result<()> {
-    set_active_vm_id(derive_vm_id(options.frames.as_deref(), &options.socket));
-    let writable = collect_writable_dirs(taker);
-    let readonly = collect_readonly_dirs();
-    match guesthouse_helper_mac::jail::pvg_host(&writable, &readonly) {
+pub(crate) fn enter(prepared: Prepared) -> io::Result<()> {
+    match guesthouse_helper_mac::jail::pvg_host_with_extension_roots(
+        &prepared.writable,
+        &prepared.readonly,
+        &prepared.extension_only,
+    ) {
         Ok(Some(applied)) => {
             eprintln!("pvg-host: {applied}");
             Ok(())
@@ -150,8 +298,9 @@ pub(crate) fn enter(taker: &Taker, options: &Options) -> io::Result<()> {
     }
 }
 
-fn collect_writable_dirs(taker: &Taker) -> Vec<PathBuf> {
+fn collect_writable_dirs(taker: &Taker) -> (Vec<PathBuf>, bool) {
     let mut dirs = Vec::new();
+    let mut redirected = false;
     let mut add_dir = |dir: PathBuf| {
         if std::fs::create_dir_all(&dir).is_ok() && !dirs.contains(&dir) {
             dirs.push(dir);
@@ -159,10 +308,8 @@ fn collect_writable_dirs(taker: &Taker) -> Vec<PathBuf> {
     };
 
     if let Some(archive_dir) = bypass::prepare_archive(taker) {
+        redirected = redirect_metal_shader_cache(&archive_dir.join("metal-cache"));
         add_dir(archive_dir);
-    }
-    if let Some(metal_cache) = darwin_bundle_cache_dir() {
-        add_dir(metal_cache);
     }
     if let Some(frame_dir) = dev_dir_env(ENV_FRAME_DIR, false) {
         add_dir(frame_dir);
@@ -172,6 +319,22 @@ fn collect_writable_dirs(taker: &Taker) -> Vec<PathBuf> {
     }
     if let Some(pl_dump_dir) = dev_dir_env(ENV_KOSM_PIPELINE_DUMP, false) {
         add_dir(pl_dump_dir);
+    }
+    (dirs, redirected)
+}
+
+/// Returns the extension-only staging directory needed by `MTL4PipelineDataSetSerializer`
+/// (`<DARWIN_USER_CACHE_DIR>/com.ruxn.guesthouse.pvg-host/com.apple.gpuarchiver`).
+///
+/// The directory is pre-created before sandbox entry and granted ONLY `file-read-metadata` +
+/// literal-only `file-issue-extension` (zero `file-read-data`, zero `file-write*`, zero access to
+/// `com.apple.metal` or `com.apple.metalfe`).
+fn collect_extension_only_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(gpuarchiver) = darwin_gpuarchiver_cache_dir()
+        && std::fs::create_dir_all(&gpuarchiver).is_ok()
+    {
+        dirs.push(std::fs::canonicalize(&gpuarchiver).unwrap_or(gpuarchiver));
     }
     dirs
 }
@@ -201,9 +364,10 @@ fn app_bundle_contents_dir(exe: &Path) -> Option<PathBuf> {
     contents.is_dir().then(|| contents.to_path_buf())
 }
 
-/// Returns `<DARWIN_USER_CACHE_DIR>/com.ruxn.guesthouse.pvg-host`, where macOS Metal stores
-/// per-bundle compiled GPU shader caches.
-fn darwin_bundle_cache_dir() -> Option<PathBuf> {
+/// Returns `<DARWIN_USER_CACHE_DIR>/com.ruxn.guesthouse.pvg-host/com.apple.gpuarchiver`, the
+/// single literal directory for which `Metal.framework` issues an XPC sandbox extension to
+/// `com.apple.MTLCompilerService` during `MTL4PipelineDataSetSerializer` capture.
+fn darwin_gpuarchiver_cache_dir() -> Option<PathBuf> {
     let mut buf = [0u8; libc::PATH_MAX as usize];
     // SAFETY: `buf` is a writable buffer of length `PATH_MAX` for `confstr`.
     let len = unsafe {
@@ -213,7 +377,7 @@ fn darwin_bundle_cache_dir() -> Option<PathBuf> {
         return None;
     }
     let base = CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok()?;
-    (!base.is_empty()).then(|| PathBuf::from(base).join(BUNDLE_ID))
+    (!base.is_empty()).then(|| PathBuf::from(base).join(BUNDLE_ID).join(GPUARCHIVER_SUBDIR))
 }
 
 /// Reads an optional development path variable. When `parent_of_prefix` is true (e.g. a file
@@ -247,64 +411,107 @@ mod tests {
     }
 
     #[test]
-    fn darwin_bundle_cache_dir_is_scoped_to_bundle_identifier() {
-        let dir = darwin_bundle_cache_dir().expect("Darwin user cache dir");
+    fn darwin_gpuarchiver_cache_dir_is_scoped_to_bundle_gpuarchiver_only() {
+        let dir = darwin_gpuarchiver_cache_dir().expect("Darwin user cache dir");
         assert!(dir.is_absolute());
-        assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some(BUNDLE_ID));
+        assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some(GPUARCHIVER_SUBDIR));
+        assert_eq!(dir.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()), Some(BUNDLE_ID));
     }
 
     #[test]
-    fn vm_id_derivation_and_path_traversal_sanitization() {
-        let sock = Path::new("/tmp/run/lane-fallback/host.sock");
+    fn sha256_matches_nist_test_vector() {
+        assert_eq!(hashed_vm_id(b"", b"abc"), "vm-ba7816bf8f01cfea");
+    }
+
+    #[test]
+    fn vm_id_derivation_hashing_and_path_traversal_isolation() {
+        let sock = Path::new("/tmp/Machines/shared-run/run/host.sock");
         assert_eq!(derive_vm_id(Some("guesthouse.lane1"), sock), "lane1");
         assert_eq!(derive_vm_id(Some("guesthouse.win11_arm64-2.0"), sock), "win11_arm64-2.0");
         assert_eq!(derive_vm_id(Some("custom.id"), sock), "custom.id");
 
-        // Invalid or traversal frame names fall back to sanitized socket parent dir basename.
-        for bad in [
-            "guesthouse.",
-            "guesthouse...",
+        // Exact 64-char valid identifier is accepted verbatim.
+        let max_valid = "a".repeat(MAX_VM_ID_LEN);
+        assert_eq!(sanitize_vm_id(&max_valid), Some(max_valid.clone()));
+        assert_eq!(derive_vm_id(Some(&format!("guesthouse.{max_valid}")), sock), max_valid);
+
+        // Empty frames after stripping `guesthouse.` falls through to sanitized socket parent.
+        assert_eq!(
+            derive_vm_id(Some("guesthouse."), Path::new("/tmp/run/lane-fallback/host.sock")),
+            "lane-fallback"
+        );
+        assert_eq!(derive_vm_id(Some(""), Path::new("/tmp/run/lane-fallback/host.sock")), "lane-fallback");
+        assert_eq!(derive_vm_id(None, Path::new("/tmp/run/fedora/host.sock")), "fedora");
+
+        // Unusual, non-ASCII, overlong, or traversal frame IDs hash deterministically into
+        // distinct `vm-<16hex>` IDs instead of colliding on `default` or a shared `run` parent.
+        let mut seen = std::collections::HashSet::new();
+        let overlong_a = format!("{}a", "x".repeat(MAX_VM_ID_LEN));
+        let overlong_b = format!("{}b", "x".repeat(MAX_VM_ID_LEN));
+        // `"guesthouse..."` strips `"guesthouse."` -> `".."`, matching raw `".."`.
+        assert_eq!(derive_vm_id(Some("guesthouse..."), sock), derive_vm_id(Some(".."), sock));
+        for unusual in [
+            "guesthouse.My VM A",
+            "guesthouse.My VM B",
+            "guesthouse.büro",
+            "guesthouse.café",
+            "guesthouse.../vm-a",
             "guesthouse.../vm-b",
             "../etc/passwd",
             "a/b",
             "a\\b",
             "foo..bar",
+            "foo..baz",
             ".",
             "..",
-            "",
-            "has space",
             "quote\"name",
-            &"a".repeat(MAX_VM_ID_LEN + 1),
+            overlong_a.as_str(),
+            overlong_b.as_str(),
         ] {
-            assert_eq!(derive_vm_id(Some(bad), sock), "lane-fallback", "bad frames={bad:?}");
+            let derived = derive_vm_id(Some(unusual), sock);
+            assert!(derived.starts_with("vm-") && derived.len() == 19, "unusual={unusual:?} -> {derived}");
+            assert_eq!(sanitize_vm_id(&derived), Some(derived.clone()));
+            assert_ne!(derived, DEFAULT_VM_ID);
+            assert_ne!(derived, "run");
+            assert_eq!(derived, derive_vm_id(Some(unusual), sock), "hash must be deterministic");
+            assert!(seen.insert(derived), "distinct unusual IDs must not collide: {unusual:?}");
         }
 
-        // Exact 64-char valid identifier is accepted.
-        let max_valid = "a".repeat(MAX_VM_ID_LEN);
-        assert_eq!(sanitize_vm_id(&max_valid), Some(max_valid));
+        // Unsanitizable socket parent directories with `frames = None` also hash distinctly.
+        let bad_sock_a = derive_vm_id(None, Path::new("/tmp/VM A/host.sock"));
+        let bad_sock_b = derive_vm_id(None, Path::new("/tmp/VM B/host.sock"));
+        assert!(bad_sock_a.starts_with("vm-") && bad_sock_b.starts_with("vm-"));
+        assert_ne!(bad_sock_a, bad_sock_b);
 
-        // When both frames and socket parent are invalid/unusable, fall back to "default".
-        assert_eq!(derive_vm_id(None, Path::new("/host.sock")), DEFAULT_VM_ID);
-        assert_eq!(derive_vm_id(Some("../escape"), Path::new("/bad dir/host.sock")), DEFAULT_VM_ID);
-        assert_eq!(derive_vm_id(None, Path::new("/tmp/run/fedora/host.sock")), "fedora");
+        // Only genuinely empty identity falls back to `DEFAULT_VM_ID`.
+        assert_eq!(derive_vm_id(None, Path::new("")), DEFAULT_VM_ID);
+        assert_eq!(derive_vm_id(None, Path::new("/")), DEFAULT_VM_ID);
     }
 
     #[test]
-    fn distinct_vms_receive_isolated_sandbox_archive_roots_without_parent_write_access() {
+    fn distinct_vms_receive_isolated_sandbox_archive_roots_without_shared_darwin_cache_write() {
         let support = Path::new("/private/tmp/gh-support");
         let dir_a = archive_dir_for_vm(support, "vm-a");
         let dir_b = archive_dir_for_vm(support, "vm-b");
+        let gpuarch = darwin_gpuarchiver_cache_dir().expect("gpuarchiver dir");
         assert_eq!(dir_a, support.join("kosm/machines/vm-a"));
         assert_eq!(dir_b, support.join("kosm/machines/vm-b"));
         assert_ne!(dir_a, dir_b);
 
-        let profile_a =
-            guesthouse_helper_mac::jail::pvg_host_plan(std::slice::from_ref(&dir_a), &[]).profile();
-        let profile_b =
-            guesthouse_helper_mac::jail::pvg_host_plan(std::slice::from_ref(&dir_b), &[]).profile();
+        let profile_a = guesthouse_helper_mac::jail::pvg_host_plan_with_extension_roots(
+            std::slice::from_ref(&dir_a),
+            &[],
+            std::slice::from_ref(&gpuarch),
+        )
+        .profile();
+        let profile_b = guesthouse_helper_mac::jail::pvg_host_plan_with_extension_roots(
+            std::slice::from_ref(&dir_b),
+            &[],
+            std::slice::from_ref(&gpuarch),
+        )
+        .profile();
 
         let param_for = |profile: &[(String, Vec<u8>)], target: &Path| -> Option<String> {
-            use std::os::unix::ffi::OsStrExt;
             profile
                 .iter()
                 .find(|(k, v)| k.starts_with("PATH") && v.as_slice() == target.as_os_str().as_bytes())
@@ -328,6 +535,24 @@ mod tests {
                     .text
                     .contains(&format!("(allow file-issue-extension (subpath (param \"{p_kosm}\")))")),
                 "parent kosm dir must never get file-issue-extension"
+            );
+        }
+
+        // `com.apple.gpuarchiver` receives ONLY literal metadata + literal file-issue-extension;
+        // ZERO read-data, ZERO write*, and ZERO bundle-parent write access.
+        let p_g = param_for(&profile_a.parameters, &gpuarch).expect("gpuarchiver param");
+        assert!(profile_a.text.contains(&format!("(allow file-read-metadata (literal (param \"{p_g}\")))")));
+        assert!(
+            profile_a.text.contains(&format!("(allow file-issue-extension (literal (param \"{p_g}\")))"))
+        );
+        assert!(!profile_a.text.contains(&format!("(allow file-read* (subpath (param \"{p_g}\")))")));
+        assert!(!profile_a.text.contains(&format!("(allow file-write* (subpath (param \"{p_g}\")))")));
+        if let Some(p_bundle) = param_for(&profile_a.parameters, gpuarch.parent().unwrap()) {
+            assert!(
+                !profile_a.text.contains(&format!("(allow file-write* (subpath (param \"{p_bundle}\")))"))
+            );
+            assert!(
+                !profile_a.text.contains(&format!("(allow file-read* (subpath (param \"{p_bundle}\")))"))
             );
         }
 

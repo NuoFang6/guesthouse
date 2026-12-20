@@ -22,6 +22,8 @@ const CS_OPS_TEAMID: c_uint = 14;
 
 pub(super) const CS_VALID: u32 = 0x0000_0001;
 pub(super) const CS_ADHOC: u32 = 0x0000_0002;
+pub(super) const CS_RUNTIME: u32 = 0x0001_0000;
+pub(super) const CS_DEBUGGED: u32 = 0x1000_0000;
 
 /// Code-signing identifiers permitted to stream host microphone PCM over `mic.sock`
 /// when running as a Team-ID-signed release/distribution build.
@@ -168,8 +170,9 @@ pub(super) fn query_peer_code_identity(
 /// Evaluates the `mic.sock` peer identity policy:
 /// - Always requires `peer_euid == expected_uid`.
 /// - When `self_team_id` is non-empty (signed release/distribution build), requires a valid
-///   non-ad-hoc signature (`CS_VALID` & `!CS_ADHOC`), exact Team ID match, and a signing ID
-///   present in `allowed_signing_ids`.
+///   non-ad-hoc signature with Hardened Runtime and no debugger attached (`CS_VALID`, `!CS_ADHOC`,
+///   `CS_RUNTIME`, `!CS_DEBUGGED`), exact Team ID match, and a signing ID present in
+///   `allowed_signing_ids`.
 /// - When `self_team_id` is `None` (ad-hoc/unsigned dev or test build), accepts once
 ///   `LOCAL_PEERTOKEN`, `csops_audittoken`, and same-UID verification have succeeded.
 pub(super) fn evaluate_mic_peer_policy(
@@ -192,6 +195,18 @@ pub(super) fn evaluate_mic_peer_policy(
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("mic peer code signature invalid or ad-hoc (status=0x{:08x})", peer.status),
+        ));
+    }
+    if (peer.status & CS_RUNTIME) == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("mic peer missing CS_RUNTIME hardened runtime (status=0x{:08x})", peer.status),
+        ));
+    }
+    if (peer.status & CS_DEBUGGED) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("mic peer has CS_DEBUGGED set (status=0x{:08x})", peer.status),
         ));
     }
     if peer.team_id.as_deref() != Some(expected_team) {
@@ -289,10 +304,10 @@ mod tests {
         let uid = 501 as libc::uid_t;
         let team = "TEAM123456";
 
-        // Signed build: all 3 allowlisted signing IDs with matching Team ID + CS_VALID succeed.
+        // Signed build: all 3 allowlisted signing IDs with matching Team ID + CS_VALID | CS_RUNTIME succeed.
         for &allowed in MIC_ALLOWED_SIGNING_IDS {
             let peer = PeerCodeIdentity {
-                status: CS_VALID,
+                status: CS_VALID | CS_RUNTIME,
                 team_id: Some(team.to_owned()),
                 signing_id: Some(allowed.to_owned()),
             };
@@ -302,7 +317,7 @@ mod tests {
 
         // Signed build: wrong Team ID rejected.
         let wrong_team = PeerCodeIdentity {
-            status: CS_VALID,
+            status: CS_VALID | CS_RUNTIME,
             team_id: Some("EVIL999999".to_owned()),
             signing_id: Some("com.ruxn.guesthouse.screen".to_owned()),
         };
@@ -315,7 +330,7 @@ mod tests {
 
         // Signed build: missing Team ID (ad-hoc attacker spoofing signing ID) rejected.
         let spoof_adhoc = PeerCodeIdentity {
-            status: CS_VALID,
+            status: CS_VALID | CS_RUNTIME,
             team_id: None,
             signing_id: Some("com.ruxn.guesthouse.screen".to_owned()),
         };
@@ -328,7 +343,7 @@ mod tests {
 
         // Signed build: matching Team ID but non-allowlisted signing ID rejected.
         let unlisted_id = PeerCodeIdentity {
-            status: CS_VALID,
+            status: CS_VALID | CS_RUNTIME,
             team_id: Some(team.to_owned()),
             signing_id: Some("com.ruxn.guesthouse.unlisted".to_owned()),
         };
@@ -339,9 +354,9 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
 
-        // Signed build: missing CS_VALID or CS_ADHOC set rejected.
+        // Signed build: missing CS_VALID, CS_ADHOC set, missing CS_RUNTIME, or CS_DEBUGGED set rejected.
         let invalid_cs = PeerCodeIdentity {
-            status: 0,
+            status: CS_RUNTIME,
             team_id: Some(team.to_owned()),
             signing_id: Some("com.ruxn.guesthouse.screen".to_owned()),
         };
@@ -352,7 +367,7 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         let adhoc_flag = PeerCodeIdentity {
-            status: CS_VALID | CS_ADHOC,
+            status: CS_VALID | CS_RUNTIME | CS_ADHOC,
             team_id: Some(team.to_owned()),
             signing_id: Some("com.ruxn.guesthouse.screen".to_owned()),
         };
@@ -362,10 +377,32 @@ mod tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
+        let missing_runtime = PeerCodeIdentity {
+            status: CS_VALID,
+            team_id: Some(team.to_owned()),
+            signing_id: Some("com.ruxn.guesthouse.screen".to_owned()),
+        };
+        assert_eq!(
+            evaluate_mic_peer_policy(uid, Some(team), uid, &missing_runtime, MIC_ALLOWED_SIGNING_IDS)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let debugged_peer = PeerCodeIdentity {
+            status: CS_VALID | CS_RUNTIME | CS_DEBUGGED,
+            team_id: Some(team.to_owned()),
+            signing_id: Some("com.ruxn.guesthouse.screen".to_owned()),
+        };
+        assert_eq!(
+            evaluate_mic_peer_policy(uid, Some(team), uid, &debugged_peer, MIC_ALLOWED_SIGNING_IDS)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
 
         // Signed build: mismatched euid rejected even with matching Team ID & signing ID.
         let good_peer = PeerCodeIdentity {
-            status: CS_VALID,
+            status: CS_VALID | CS_RUNTIME,
             team_id: Some(team.to_owned()),
             signing_id: Some("com.ruxn.guesthouse.screen".to_owned()),
         };

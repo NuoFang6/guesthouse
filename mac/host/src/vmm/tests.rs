@@ -694,3 +694,153 @@ fn kind_for_socket_distinguishes_vmm_sock_from_qmp() {
     assert_eq!(kind_for_socket(Path::new("/tmp/run/qmp.sock")), VmmKind::Qemu);
     assert_eq!(kind_for_socket(Path::new("/tmp/run/custom.sock")), VmmKind::Qemu);
 }
+
+#[test]
+fn windows_promotion_ratchet_is_monotonic_and_atomic_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let machines = dir.path().join("Machines");
+    let win_dir = machines.join("win-ratchet");
+    fs::create_dir_all(&win_dir).unwrap();
+    fs::write(
+        win_dir.join(crate::store::MACHINE_FILE),
+        serde_json::json!({
+            "name": "Windows Ratchet",
+            "kind": "windows",
+            "cores": 4,
+            "memory_mb": 4096,
+            "disk": "disk.img",
+            "firmware_code": "code.fd",
+            "firmware_vars": "vars.fd"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let machine = crate::store::find(&machines, "win-ratchet").unwrap();
+    let launch = machine.launch.clone().unwrap();
+    let marker = win_dir.join(VmmRoutingContext::WINDOWS_KOSM_BUS_MARKER);
+
+    // Reporting 0.4.0 writes kosm-bus-ready atomically with 0600 permissions.
+    crate::driver_version::record_reported(&win_dir, "0.4.0").unwrap();
+    let meta = fs::symlink_metadata(&marker).unwrap();
+    assert!(meta.file_type().is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert!(VmmRoutingContext::windows_kosm_bus_installed(&win_dir));
+
+    // Subsequent lower report ("0.3.1") must NOT remove kosm-bus-ready or downgrade Auto to QEMU.
+    crate::driver_version::record_reported(&win_dir, "0.3.1").unwrap();
+    assert!(VmmRoutingContext::windows_kosm_bus_installed(&win_dir));
+    let ctx = VmmRoutingContext::from_machine_launch(&machine, &launch, true, false);
+    assert!(ctx.windows_kosm_bus_ready);
+    assert_eq!(ctx.resolve(VmmPreference::Auto, None), Ok(VmmKind::GuesthouseVmm));
+
+    // Symlink at kosm-bus-ready is ignored by detection and atomically replaced without following.
+    let sym_dir = dir.path().join("sym-win");
+    let target = dir.path().join("outside-target");
+    fs::create_dir_all(&sym_dir).unwrap();
+    fs::write(&target, b"untouched").unwrap();
+    let sym_marker = sym_dir.join(VmmRoutingContext::WINDOWS_KOSM_BUS_MARKER);
+    std::os::unix::fs::symlink(&target, &sym_marker).unwrap();
+    assert!(!VmmRoutingContext::windows_kosm_bus_installed(&sym_dir));
+    VmmRoutingContext::mark_windows_kosm_bus_ready(&sym_dir).unwrap();
+    let replaced = fs::symlink_metadata(&sym_marker).unwrap();
+    assert!(replaced.file_type().is_file());
+    assert_eq!(replaced.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&target).unwrap(), b"untouched");
+}
+
+#[test]
+fn require_confinement_forbids_all_qemu_fallbacks_and_explicit_qemu() {
+    let linux_confined = VmmRoutingContext {
+        native_available: true,
+        is_linux: true,
+        require_confinement: true,
+        ..Default::default()
+    };
+    let win_confined_no_drv = VmmRoutingContext {
+        native_available: true,
+        is_windows: true,
+        windows_kosm_bus_ready: false,
+        require_confinement: true,
+        ..Default::default()
+    };
+    let win_confined_ready = VmmRoutingContext { windows_kosm_bus_ready: true, ..win_confined_no_drv };
+
+    // Eligible confined machines resolve to GuesthouseVmm cleanly.
+    assert_eq!(linux_confined.resolve(VmmPreference::Auto, None), Ok(VmmKind::GuesthouseVmm));
+    assert_eq!(win_confined_ready.resolve(VmmPreference::Auto, None), Ok(VmmKind::GuesthouseVmm));
+    assert_eq!(win_confined_no_drv.resolve(VmmPreference::GuesthouseVmm, None), Ok(VmmKind::GuesthouseVmm));
+
+    // Every fallback path and explicit QEMU request must error with the confinement message.
+    let prefix = "This machine requires hypervisor confinement (require_confinement=true) and cannot start on unconfined QEMU: ";
+    for (pref, env_ovr, ctx, reason_hint) in [
+        (VmmPreference::Auto, None, win_confined_no_drv, "kosm-bus"),
+        (VmmPreference::Qemu, None, linux_confined, "qemu"),
+        (VmmPreference::Auto, Some(VmmPreference::Qemu), linux_confined, "GUESTHOUSE_VMM"),
+        (VmmPreference::Auto, None, VmmRoutingContext { is_bridged_net: true, ..linux_confined }, "bridged"),
+        (VmmPreference::Auto, None, VmmRoutingContext { has_usb_host: true, ..linux_confined }, "USB"),
+        (VmmPreference::Auto, None, VmmRoutingContext { has_legacy_9p_share: true, ..linux_confined }, "9p"),
+        (VmmPreference::Auto, None, VmmRoutingContext { has_legacy_pvg: true, ..linux_confined }, "PVG"),
+        (
+            VmmPreference::Auto,
+            None,
+            VmmRoutingContext { native_available: false, ..linux_confined },
+            "not available",
+        ),
+        (
+            VmmPreference::Auto,
+            None,
+            VmmRoutingContext { is_unsupported_arch: true, ..linux_confined },
+            "arm64",
+        ),
+        (
+            VmmPreference::Auto,
+            None,
+            VmmRoutingContext { kosm_bus_disabled: true, ..linux_confined },
+            "Kosm-Bus",
+        ),
+        (
+            VmmPreference::GuesthouseVmm,
+            None,
+            VmmRoutingContext { is_bridged_net: true, ..linux_confined },
+            "Bridged",
+        ),
+    ] {
+        let err = resolve_vmm_decision_with_env(pref, env_ovr, &ctx)
+            .expect_err("require_confinement=true must never fall back to QEMU");
+        assert!(err.starts_with(prefix), "missing confinement prefix in '{err}'");
+        assert!(
+            err.to_ascii_lowercase().contains(&reason_hint.to_ascii_lowercase()),
+            "expected '{reason_hint}' in '{err}'"
+        );
+    }
+
+    // Store backward compatibility: absent require_confinement defaults to false; true wires through.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let machines = dir.path().join("Machines");
+    let vm = machines.join("win-c");
+    fs::create_dir_all(&vm).unwrap();
+    fs::write(
+        vm.join(crate::store::MACHINE_FILE),
+        serde_json::json!({
+            "name": "Confined Win",
+            "kind": "windows",
+            "cores": 4,
+            "memory_mb": 4096,
+            "disk": "disk.img",
+            "firmware_code": "code.fd",
+            "firmware_vars": "vars.fd"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let m = crate::store::find(&machines, "win-c").unwrap();
+    assert!(!m.require_confinement);
+    crate::store::set_require_confinement(&machines, "win-c", true).unwrap();
+    let m2 = crate::store::find(&machines, "win-c").unwrap();
+    assert!(m2.require_confinement);
+    let ctx = VmmRoutingContext::from_machine_launch(&m2, m2.launch.as_ref().unwrap(), true, false);
+    assert!(ctx.require_confinement);
+    assert!(ctx.resolve(VmmPreference::Auto, None).is_err());
+}

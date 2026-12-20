@@ -21,6 +21,11 @@ struct FakeTarget {
     path_disc_changes: Mutex<Vec<(Option<String>, bool)>>,
     fd_disc_bytes: Mutex<Vec<(Vec<u8>, bool)>>,
     block_path_disc_change: bool,
+    disc_fd_delay: Duration,
+    disc_fd_entered: Mutex<Option<mpsc::SyncSender<()>>>,
+    eject_delay: Duration,
+    eject_entered: Mutex<Option<mpsc::SyncSender<()>>>,
+    eject_ok: bool,
 }
 
 impl FakeTarget {
@@ -39,6 +44,11 @@ impl FakeTarget {
             path_disc_changes: Mutex::new(Vec::new()),
             fd_disc_bytes: Mutex::new(Vec::new()),
             block_path_disc_change: false,
+            disc_fd_delay: Duration::ZERO,
+            disc_fd_entered: Mutex::new(None),
+            eject_delay: Duration::ZERO,
+            eject_entered: Mutex::new(None),
+            eject_ok: false,
         }
     }
 
@@ -130,11 +140,31 @@ impl VmControlTarget for FakeTarget {
         Ok(())
     }
     fn change_disc_fd(&self, fd: OwnedFd, force: bool) -> Result<(), DiscError> {
+        if let Some(tx) = self.disc_fd_entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if !self.disc_fd_delay.is_zero() {
+            thread::sleep(self.disc_fd_delay);
+        }
         let mut file = fs::File::from(fd);
         let mut data = Vec::new();
         file.read_to_end(&mut data).map_err(|e| DiscError::InvalidMedia(e.to_string()))?;
         self.fd_disc_bytes.lock().unwrap().push((data, force));
         Ok(())
+    }
+    fn eject_disc(&self) -> Result<(), String> {
+        if let Some(tx) = self.eject_entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if !self.eject_delay.is_zero() {
+            thread::sleep(self.eject_delay);
+        }
+        if self.eject_ok {
+            self.path_disc_changes.lock().unwrap().push((None, false));
+            Ok(())
+        } else {
+            Err("disc drive is not attached".to_string())
+        }
     }
 }
 
@@ -579,6 +609,185 @@ fn disc_change_use_fd_over_scm_rights_and_unexpected_or_truncated_fds_never_leak
         assert_eq!(a_peer.read(&mut buf).unwrap(), 0, "FD #1 leaked on MSG_CTRUNC/excess FDs");
         assert_eq!(b_peer.read(&mut buf).unwrap(), 0, "FD #2 leaked on MSG_CTRUNC/excess FDs");
     }
+
+    server.shutdown();
+}
+
+#[test]
+fn slow_disc_change_fd_and_disc_eject_offload_without_blocking_status() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("vmm.sock");
+    let iso_path = dir.path().join("slow-swap.iso");
+    let iso_bytes = b"SLOW-OFFLOADED-ISO-PAYLOAD".to_vec();
+    fs::write(&iso_path, &iso_bytes).unwrap();
+
+    let (fd_enter_tx, fd_enter_rx) = mpsc::sync_channel::<()>(1);
+    let (eject_enter_tx, eject_enter_rx) = mpsc::sync_channel::<()>(1);
+
+    let mut ft = FakeTarget::new();
+    ft.disc_fd_delay = Duration::from_millis(150);
+    *ft.disc_fd_entered.lock().unwrap() = Some(fd_enter_tx);
+    ft.eject_delay = Duration::from_millis(150);
+    *ft.eject_entered.lock().unwrap() = Some(eject_enter_tx);
+    ft.eject_ok = true;
+    let target = Arc::new(ft);
+    let mut server = ControlServer::start(sock.clone(), target.clone()).unwrap();
+
+    // 1. Client 1 starts a 150 ms blocking `disc_change` (`use_fd: true`) with an SCM_RIGHTS FD.
+    let sock_c1 = sock.clone();
+    let iso_c1 = iso_path.clone();
+    let swap_handle = thread::spawn(move || {
+        let iso_file = fs::File::open(&iso_c1).unwrap();
+        let s = UnixStream::connect(&sock_c1).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let line = format!("{}\n", json!({"op": "disc_change", "use_fd": true, "force": true}));
+        scm::send_with_fds(s.as_raw_fd(), line.as_bytes(), &[iso_file.as_raw_fd()]).unwrap();
+        drop(iso_file);
+        let mut reader = BufReader::new(s);
+        serde_json::from_str::<Value>(&read_capped_reply(&mut reader)).unwrap()
+    });
+
+    // Wait until `vmm-control-op` is actively blocked inside `change_disc_fd`.
+    fd_enter_rx.recv_timeout(Duration::from_secs(2)).expect("change_disc_fd did not start");
+
+    // Client 2 queries `status` and must receive an immediate `< 20 ms` reply.
+    let t0 = Instant::now();
+    let st = rpc(&sock, json!({"op": "status"}));
+    let elapsed = t0.elapsed();
+    assert_eq!((&st["ok"], &st["running"]), (&json!(true), &json!(true)));
+    assert!(
+        elapsed < Duration::from_millis(20),
+        "status blocked on slow change_disc_fd: elapsed={elapsed:?}"
+    );
+
+    let swap_reply = swap_handle.join().unwrap();
+    assert_eq!(swap_reply["ok"], true, "offloaded change_disc_fd failed: {swap_reply}");
+    assert_eq!(target.fd_disc_bytes.lock().unwrap().as_slice(), &[(iso_bytes, true)]);
+
+    // 2. Client 3 starts a 150 ms blocking `disc_eject`; `status` stays `< 20 ms`.
+    let sock_c3 = sock.clone();
+    let eject_handle = thread::spawn(move || rpc(&sock_c3, json!({"op": "disc_eject"})));
+    eject_enter_rx.recv_timeout(Duration::from_secs(2)).expect("disc_eject did not start");
+
+    let t1 = Instant::now();
+    let st2 = rpc(&sock, json!({"op": "status"}));
+    let elapsed2 = t1.elapsed();
+    assert_eq!(st2["ok"], true);
+    assert!(elapsed2 < Duration::from_millis(20), "status blocked on slow disc_eject: elapsed={elapsed2:?}");
+    assert_eq!(eject_handle.join().unwrap()["ok"], true);
+
+    server.shutdown();
+}
+
+#[cfg(target_os = "macos")]
+const PROC_PIDLISTFDS: libc::c_int = 1;
+#[cfg(target_os = "macos")]
+const PROX_FDTYPE_VNODE: u32 = 1;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcFdInfo {
+    proc_fd: i32,
+    proc_fdtype: u32,
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn proc_pidinfo(
+        pid: libc::c_int,
+        flavor: libc::c_int,
+        arg: u64,
+        buffer: *mut libc::c_void,
+        buffersize: libc::c_int,
+    ) -> libc::c_int;
+}
+
+#[cfg(target_os = "macos")]
+fn count_open_fds_for_inode(dev: libc::dev_t, ino: libc::ino_t) -> usize {
+    // SAFETY: `getpid()` has no preconditions and cannot fail.
+    let pid = unsafe { libc::getpid() };
+    // SAFETY: null buffer queries required byte count for `PROC_PIDLISTFDS`.
+    let needed = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, core::ptr::null_mut(), 0) };
+    assert!(needed > 0, "proc_pidinfo(PROC_PIDLISTFDS) size probe failed: {needed}");
+    let cap = (needed as usize / std::mem::size_of::<ProcFdInfo>()) + 128;
+    let mut infos = vec![ProcFdInfo::default(); cap];
+    // SAFETY: `infos` is writable for `infos.len() * size_of::<ProcFdInfo>()` bytes.
+    let bytes = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDLISTFDS,
+            0,
+            infos.as_mut_ptr().cast(),
+            (infos.len() * std::mem::size_of::<ProcFdInfo>()) as libc::c_int,
+        )
+    };
+    assert!(bytes > 0, "proc_pidinfo(PROC_PIDLISTFDS) enumeration failed: {bytes}");
+    let count = bytes as usize / std::mem::size_of::<ProcFdInfo>();
+    let mut matches = 0usize;
+    for info in &infos[..count] {
+        if info.proc_fdtype != PROX_FDTYPE_VNODE {
+            continue;
+        }
+        // SAFETY: `libc::stat` is a plain C struct; `fstat` safely returns EBADF if a concurrent
+        // test thread closed `info.proc_fd` between enumeration and `fstat`.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(info.proc_fd, &raw mut st) } == 0 && st.st_dev == dev && st.st_ino == ino {
+            matches += 1;
+        }
+    }
+    matches
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn scm_rights_burst_of_96_fds_is_rejected_and_leaks_zero_descriptors() {
+    const BURST_FDS: usize = 96;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("vmm.sock");
+    let sentinel_path = dir.path().join("scm-burst-sentinel.bin");
+    fs::write(&sentinel_path, b"scm-96-fd-burst-sentinel").unwrap();
+
+    let target = Arc::new(FakeTarget::new());
+    let mut server = ControlServer::start(sock.clone(), target).unwrap();
+
+    let files: Vec<fs::File> = (0..BURST_FDS).map(|_| fs::File::open(&sentinel_path).unwrap()).collect();
+    // SAFETY: `libc::stat` is a plain C struct and `files[0]` is a valid open descriptor.
+    let mut base_st: libc::stat = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::fstat(files[0].as_raw_fd(), &raw mut base_st) }, 0);
+    let (dev, ino) = (base_st.st_dev, base_st.st_ino);
+
+    // Positive control: `proc_pidinfo(PROC_PIDLISTFDS)` sees all 96 open descriptors before send.
+    assert_eq!(count_open_fds_for_inode(dev, ino), BURST_FDS);
+
+    let raw_fds: Vec<RawFd> = files.iter().map(AsRawFd::as_raw_fd).collect();
+    let s = UnixStream::connect(&sock).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let line = format!("{}\n", json!({"op": "disc_change", "use_fd": true, "force": false}));
+    scm::send_with_fds(s.as_raw_fd(), line.as_bytes(), &raw_fds).unwrap();
+    // Close all 96 sender-side descriptors immediately after `sendmsg`.
+    drop(files);
+
+    let mut reader = BufReader::new(s);
+    let reply: Value = serde_json::from_str(&read_capped_reply(&mut reader)).unwrap();
+    assert_eq!(reply["ok"], false, "96-FD burst must be rejected: {reply}");
+    assert!(
+        reply["error"].as_str().unwrap_or("").contains("multiple SCM_RIGHTS"),
+        "96-FD burst should be received cleanly without MSG_CTRUNC: {reply}"
+    );
+    drop(reader);
+
+    // Server remains healthy and responsive after rejecting the 96-FD burst.
+    let st = rpc(&sock, json!({"op": "status"}));
+    assert_eq!((&st["ok"], &st["running"]), (&json!(true), &json!(true)));
+
+    // `proc_pidinfo(getpid(), PROC_PIDLISTFDS, ...)` must show ZERO leaked descriptors.
+    assert_eq!(
+        count_open_fds_for_inode(dev, ino),
+        0,
+        "leaked file descriptors detected via PROC_PIDLISTFDS after 96-FD SCM_RIGHTS burst"
+    );
 
     server.shutdown();
 }

@@ -85,7 +85,23 @@ pub const FRAME_SYNC_SERVICE: &str = "com.ruxn.guesthouse.framesync";
 /// and IOSurface access, read-only system libraries and optional `readonly_dirs`, read/write only
 /// inside explicitly configured `writable_dirs`, and lookup only for [`FRAME_SYNC_SERVICE`].
 pub fn pvg_host_plan(writable_dirs: &[PathBuf], readonly_dirs: &[PathBuf]) -> Plan {
-    plans::pvg_host(writable_dirs, readonly_dirs, &[FRAME_SYNC_SERVICE.to_owned()])
+    pvg_host_plan_with_extension_roots(writable_dirs, readonly_dirs, &[])
+}
+
+/// Like [`pvg_host_plan`], additionally allowing `file-read-metadata` and literal-only
+/// `file-issue-extension` on `extension_only_dirs` (with zero `file-read-data`, zero `file-write*`,
+/// and zero `subpath` extension access).
+pub fn pvg_host_plan_with_extension_roots(
+    writable_dirs: &[PathBuf],
+    readonly_dirs: &[PathBuf],
+    extension_only_dirs: &[PathBuf],
+) -> Plan {
+    plans::pvg_host_with_extension_roots(
+        writable_dirs,
+        readonly_dirs,
+        extension_only_dirs,
+        &[FRAME_SYNC_SERVICE.to_owned()],
+    )
 }
 
 /// Enters `guesthouse-pvg-host`'s Seatbelt sandbox after startup (greeting, `dlopen`, socket bind,
@@ -97,13 +113,24 @@ pub fn pvg_host(
     writable_dirs: &[PathBuf],
     readonly_dirs: &[PathBuf],
 ) -> Result<Option<macos::Applied>, String> {
+    pvg_host_with_extension_roots(writable_dirs, readonly_dirs, &[])
+}
+
+/// Like [`pvg_host`], also granting literal-only `file-issue-extension` (no read-data, no write)
+/// on `extension_only_dirs`.
+pub fn pvg_host_with_extension_roots(
+    writable_dirs: &[PathBuf],
+    readonly_dirs: &[PathBuf],
+    extension_only_dirs: &[PathBuf],
+) -> Result<Option<macos::Applied>, String> {
     if !macos::wanted() {
         eprintln!("pvg-host: running without a sandbox ({VARIABLE}={OFF})");
         return Ok(None);
     }
     let writable = absolute_paths(writable_dirs)?;
     let readonly = absolute_paths(readonly_dirs)?;
-    let plan = pvg_host_plan(&writable, &readonly);
+    let ext_only = absolute_paths(extension_only_dirs)?;
+    let plan = pvg_host_plan_with_extension_roots(&writable, &readonly, &ext_only);
     macos::apply(&plan).map(Some).map_err(|why| why.to_string())
 }
 

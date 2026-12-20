@@ -1,6 +1,9 @@
 //! The cases for the Mac's sandbox. Each runs in a child of its own, makes what it needs, goes in,
 //! and then tries what its plan must allow and what it must refuse.
 
+#[path = "macos_helpers.rs"]
+mod helpers;
+
 use guesthouse_jail::macos::plans::{self, Folder};
 use guesthouse_jail::macos::{self, Access, Error, Otherwise, Place, Plan, Rule, Services, resolve};
 use std::env;
@@ -597,264 +600,7 @@ fn vmm_strict_boundaries() {
     fs::remove_file(&own_file).unwrap();
 }
 
-/// The out-of-process NAT helper plan (strict default: `allow_loopback = false`,
-/// `allow_loopback_dns = false`): allows `/etc/resolv.conf`, pre-bound `hostfwd` `accept()` /
-/// `recvfrom()`, outbound non-loopback IP networking, `getifaddrs()`, explicitly listed
-/// `guestfwd` Unix sockets, and unlinking its own socket; denies new TCP/UDP/Unix binds,
-/// IPv4/IPv6 localhost connections (including port 53), `/etc/passwd`, `$HOME`, other files /
-/// Unix sockets, `posix_spawn`/fork, and Mach lookups (`com.apple.FSEvents`).
-fn net_helper_boundaries() {
-    let folder = folder();
-    let own_sock = folder.join("net-sup.sock");
-    let guestfwd_sock = folder.join("share.sock");
-    let other_sock = folder.join("other.sock");
-    let other_file = folder.join("sibling.txt");
-    let _own_listener = UnixListener::bind(&own_sock).unwrap();
-    let _guestfwd_listener = UnixListener::bind(&guestfwd_sock).unwrap();
-    let _other_listener = UnixListener::bind(&other_sock).unwrap();
-    fs::write(&other_file, "keep").unwrap();
-
-    // Pre-bind hostfwd TCP/UDP sockets and queue a client connection/datagram BEFORE Seatbelt.
-    let pre_tcp = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let mut pre_client = TcpStream::connect(pre_tcp.local_addr().unwrap()).unwrap();
-    pre_client.write_all(b"ping").unwrap();
-    let pre_udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-    let udp_sender = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-    udp_sender.send_to(b"uping", pre_udp.local_addr().unwrap()).unwrap();
-
-    // Independent IPv4 and IPv6 localhost listeners to prove outbound loopback denial.
-    let lo_v4 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let lo_v6 = TcpListener::bind(("::1", 0)).unwrap();
-
-    let plan = plans::net_helper(&[own_sock.as_path()], &[guestfwd_sock.as_path()]).unwrap();
-    let applied = macos::apply(&plan).unwrap();
-    assert_eq!(applied.otherwise, Otherwise::Refused);
-    assert!(applied.network && !applied.programs && applied.services == 0);
-
-    // Positive probes: /etc/resolv.conf, pre-bound TCP accept+echo, pre-bound UDP recvfrom,
-    // guestfwd Unix connect, getifaddrs(), and unlinking own socket.
-    let _resolv = fs::read_to_string("/etc/resolv.conf").expect("reading /etc/resolv.conf");
-    let (mut accepted, _) = pre_tcp.accept().expect("pre-bound TCP hostfwd accept inside Seatbelt");
-    let mut buf = [0u8; 4];
-    accepted.read_exact(&mut buf).expect("read from pre-bound accepted TCP stream");
-    assert_eq!(&buf, b"ping");
-    accepted.write_all(b"pong").expect("write to pre-bound accepted TCP stream");
-    pre_client.read_exact(&mut buf).expect("client read reply from pre-bound TCP hostfwd");
-    assert_eq!(&buf, b"pong");
-
-    let mut ubuf = [0u8; 8];
-    let (ulen, _) = pre_udp.recv_from(&mut ubuf).expect("pre-bound UDP hostfwd recvfrom inside Seatbelt");
-    assert_eq!(&ubuf[..ulen], b"uping");
-
-    let _guestfwd_stream = UnixStream::connect(&guestfwd_sock).expect("guestfwd UnixStream::connect");
-    let mut ifa: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `ifa` receives the linked list allocated by `getifaddrs`, freed immediately below.
-    let rc = unsafe { libc::getifaddrs(&raw mut ifa) };
-    assert_eq!(rc, 0, "getifaddrs() must succeed: {}", std::io::Error::last_os_error());
-    assert!(!ifa.is_null());
-    // SAFETY: `ifa` was just allocated by `getifaddrs`.
-    unsafe { libc::freeifaddrs(ifa) };
-
-    // Negative probes: binding new TCP/UDP sockets, connecting to 127.0.0.1 / ::1 (including :53),
-    // /etc/passwd, $HOME, other file unlink, other Unix socket connect/bind, posix_spawn, fork, Mach.
-    assert!(refused(TcpListener::bind(("127.0.0.1", 0))), "binding new TCP 127.0.0.1:0");
-    assert!(refused(TcpListener::bind(("0.0.0.0", 0))), "binding new TCP 0.0.0.0:0");
-    assert!(refused(UdpSocket::bind(("127.0.0.1", 0))), "binding new UDP 127.0.0.1:0");
-    assert!(refused(UdpSocket::bind(("0.0.0.0", 0))), "binding new UDP 0.0.0.0:0");
-    assert!(refused(TcpStream::connect(lo_v4.local_addr().unwrap())), "connecting to 127.0.0.1:<port>");
-    assert!(refused(TcpStream::connect(lo_v6.local_addr().unwrap())), "connecting to [::1]:<port>");
-    assert!(refused(TcpStream::connect(("127.0.0.1", 53))), "connecting to 127.0.0.1:53 when dns=false");
-    assert!(refused(TcpStream::connect(("::1", 53))), "connecting to [::1]:53 when dns=false");
-    assert!(refused(fs::read("/etc/passwd")), "reading /etc/passwd");
-    if let Some(home) = env::var_os("HOME") {
-        assert!(refused(fs::read_dir(PathBuf::from(home))), "listing $HOME");
-    }
-    assert!(refused(fs::remove_file(&other_file)), "unlinking another file");
-    assert!(refused(UnixStream::connect(&other_sock)), "connecting to non-guestfwd Unix socket");
-    assert!(refused(UnixListener::bind(folder.join("new.sock"))), "binding a new Unix socket");
-    assert_posix_spawn_eperm();
-    // SAFETY: fork child exits immediately without running Rust destructors.
-    let forked = unsafe { libc::fork() };
-    if forked == 0 {
-        // SAFETY: child exits directly.
-        unsafe { libc::_exit(0) };
-    }
-    assert!(denied(forked), "fork");
-    assert_eq!(
-        look_up_status("com.apple.FSEvents"),
-        BOOTSTRAP_NOT_PRIVILEGED,
-        "Mach lookup of com.apple.FSEvents must be denied"
-    );
-
-    fs::remove_file(&own_sock).expect("unlinking permitted net-sup.sock");
-}
-
-/// Verifies `plans::net_helper_with_policy(..., allow_loopback = false, allow_loopback_dns = true)`
-/// plus pre-bound UDP `hostfwd` port exemption: port 53 on `127.0.0.1` / `::1` is NOT blocked by
-/// Seatbelt (`!= EPERM`), pre-bound UDP reply succeeds, while all non-53 localhost ports and all
-/// new binds still fail with `EPERM`.
-fn net_helper_loopback_dns_boundaries() {
-    let folder = folder();
-    let own_sock = folder.join("net-sup.sock");
-    let guestfwd_sock = folder.join("share.sock");
-    let other_sock = folder.join("other.sock");
-    let _own_listener = UnixListener::bind(&own_sock).unwrap();
-    let _guestfwd_listener = UnixListener::bind(&guestfwd_sock).unwrap();
-    let _other_listener = UnixListener::bind(&other_sock).unwrap();
-
-    let lo_v4 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let lo_v6 = TcpListener::bind(("::1", 0)).unwrap();
-    let pre_udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-    let pre_udp_port = pre_udp.local_addr().unwrap().port();
-    let udp_client = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-    udp_client.send_to(b"ask", pre_udp.local_addr().unwrap()).unwrap();
-
-    let plan = plans::net_helper_with_policy(&[own_sock.as_path()], &[guestfwd_sock.as_path()], false, true)
-        .unwrap()
-        .with_net_helper_udp_hostfwd_ports(&[pre_udp_port]);
-    macos::apply(&plan).unwrap();
-
-    // Non-53 localhost ports and new binds MUST still fail with EPERM.
-    assert!(refused(TcpListener::bind(("127.0.0.1", 0))), "binding TCP 127.0.0.1:0");
-    assert!(refused(TcpListener::bind(("0.0.0.0", 0))), "binding TCP 0.0.0.0:0");
-    assert!(refused(TcpStream::connect(lo_v4.local_addr().unwrap())), "non-53 127.0.0.1 connect");
-    assert!(refused(TcpStream::connect(lo_v6.local_addr().unwrap())), "non-53 [::1] connect");
-
-    // Loopback port 53 must NOT be refused with EPERM by Seatbelt.
-    assert!(!refused(TcpStream::connect(("127.0.0.1", 53))), "127.0.0.1:53 must not return EPERM");
-    assert!(!refused(TcpStream::connect(("::1", 53))), "[::1]:53 must not return EPERM");
-
-    // Pre-bound UDP hostfwd recvfrom + reply to localhost client succeeds.
-    let mut buf = [0u8; 8];
-    let (n, peer) = pre_udp.recv_from(&mut buf).expect("pre-bound UDP recvfrom");
-    assert_eq!(&buf[..n], b"ask");
-    pre_udp.send_to(b"ans", peer).expect("pre-bound UDP reply");
-    let (n2, _) = udp_client.recv_from(&mut buf).expect("client recv UDP hostfwd reply");
-    assert_eq!(&buf[..n2], b"ans");
-
-    // Unix socket confinement remains intact.
-    let _g = UnixStream::connect(&guestfwd_sock).expect("guestfwd Unix connect");
-    assert!(refused(UnixStream::connect(&other_sock)), "non-guestfwd Unix connect");
-    fs::remove_file(&own_sock).expect("unlinking permitted net-sup.sock");
-}
-
-#[repr(C)]
-struct AudioComponentDescription {
-    component_type: u32,
-    component_sub_type: u32,
-    component_manufacturer: u32,
-    component_flags: u32,
-    component_flags_mask: u32,
-}
-
-type AudioComponentFindNextFn =
-    unsafe extern "C" fn(*mut libc::c_void, *const AudioComponentDescription) -> *mut libc::c_void;
-type AudioComponentInstanceNewFn = unsafe extern "C" fn(*mut libc::c_void, *mut *mut libc::c_void) -> i32;
-type AudioUnitLifecycleFn = unsafe extern "C" fn(*mut libc::c_void) -> i32;
-
-fn load_audio_toolbox() -> (
-    AudioComponentFindNextFn,
-    AudioComponentInstanceNewFn,
-    AudioUnitLifecycleFn,
-    AudioUnitLifecycleFn,
-    AudioUnitLifecycleFn,
-) {
-    // SAFETY: dlopen loads Apple's system AudioToolbox framework before sandbox entry.
-    let handle = unsafe {
-        libc::dlopen(
-            c"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox".as_ptr(),
-            libc::RTLD_LAZY | libc::RTLD_LOCAL,
-        )
-    };
-    assert!(!handle.is_null(), "dlopen AudioToolbox.framework failed");
-    // SAFETY: each symbol is part of AudioToolbox's stable C ABI.
-    unsafe {
-        let find = libc::dlsym(handle, c"AudioComponentFindNext".as_ptr());
-        let new = libc::dlsym(handle, c"AudioComponentInstanceNew".as_ptr());
-        let init = libc::dlsym(handle, c"AudioUnitInitialize".as_ptr());
-        let uninit = libc::dlsym(handle, c"AudioUnitUninitialize".as_ptr());
-        let dispose = libc::dlsym(handle, c"AudioComponentInstanceDispose".as_ptr());
-        assert!(
-            !find.is_null() && !new.is_null() && !init.is_null() && !uninit.is_null() && !dispose.is_null(),
-            "missing AudioToolbox symbols"
-        );
-        (
-            mem::transmute::<*mut libc::c_void, AudioComponentFindNextFn>(find),
-            mem::transmute::<*mut libc::c_void, AudioComponentInstanceNewFn>(new),
-            mem::transmute::<*mut libc::c_void, AudioUnitLifecycleFn>(init),
-            mem::transmute::<*mut libc::c_void, AudioUnitLifecycleFn>(uninit),
-            mem::transmute::<*mut libc::c_void, AudioUnitLifecycleFn>(dispose),
-        )
-    }
-}
-
-/// The out-of-process CoreAudio helper plan: allows real `DefaultOutput` AudioUnit discovery,
-/// instantiation, initialization, and teardown plus unlinking its own sockets; denies `/etc/passwd`,
-/// arbitrary file writes/unlinks, TCP/UDP/Unix networking, `posix_spawn`/fork, and foreign Mach
-/// services (`com.apple.FSEvents`, `com.apple.WindowServer`).
-fn audio_helper_boundaries() {
-    let folder = folder();
-    let own_sock = folder.join("audio-sup.sock");
-    let other_file = folder.join("sibling.txt");
-    let _own_listener = UnixListener::bind(&own_sock).unwrap();
-    fs::write(&other_file, "keep").unwrap();
-    let outside = Outside::make(&folder);
-    let (find_next, inst_new, unit_init, unit_uninit, inst_dispose) = load_audio_toolbox();
-
-    let plan = plans::audio_helper(&[own_sock.as_path()]).unwrap();
-    let applied = macos::apply(&plan).unwrap();
-    assert_eq!(applied.otherwise, Otherwise::Refused);
-    assert!(!applied.network && !applied.programs && applied.services == 0);
-
-    // Positive probes: real macOS CoreAudio DefaultOutput AudioUnit init/uninit/dispose
-    // without starting playback (zero noise), CoreAudio Mach lookup, and own socket unlink.
-    let desc = AudioComponentDescription {
-        component_type: u32::from_be_bytes(*b"auou"),
-        component_sub_type: u32::from_be_bytes(*b"def "),
-        component_manufacturer: u32::from_be_bytes(*b"appl"),
-        component_flags: 0,
-        component_flags_mask: 0,
-    };
-    // SAFETY: `desc` is valid and `unit` receives the AudioComponentInstance handle.
-    unsafe {
-        let comp = find_next(std::ptr::null_mut(), &raw const desc);
-        assert!(!comp.is_null(), "AudioComponentFindNext(DefaultOutput) must succeed");
-        let mut unit: *mut libc::c_void = std::ptr::null_mut();
-        let rc = inst_new(comp, &raw mut unit);
-        assert_eq!(rc, 0, "AudioComponentInstanceNew failed with OSStatus {rc}");
-        assert!(!unit.is_null());
-        let rc = unit_init(unit);
-        assert_eq!(rc, 0, "AudioUnitInitialize failed with OSStatus {rc}");
-        let rc = unit_uninit(unit);
-        assert_eq!(rc, 0, "AudioUnitUninitialize failed with OSStatus {rc}");
-        let rc = inst_dispose(unit);
-        assert_eq!(rc, 0, "AudioComponentInstanceDispose failed with OSStatus {rc}");
-    }
-    assert!(look_up("com.apple.audio.AudioComponentRegistrar"), "AudioComponentRegistrar lookup");
-    assert!(look_up("com.apple.audio.audiohald"), "audiohald lookup");
-
-    // Negative probes: /etc/passwd, file write/unlink, TCP/UDP/Unix network, fork/exec,
-    // posix_spawn, and foreign Mach services.
-    assert!(refused(fs::read("/etc/passwd")), "reading /etc/passwd");
-    assert!(refused(fs::write(folder.join("created"), "x")), "creating an arbitrary file");
-    assert!(refused(fs::remove_file(&other_file)), "unlinking another file");
-    outside.refused();
-    assert_posix_spawn_eperm();
-    assert_eq!(
-        look_up_status("com.apple.FSEvents"),
-        BOOTSTRAP_NOT_PRIVILEGED,
-        "Mach lookup of com.apple.FSEvents must be denied"
-    );
-    assert_eq!(
-        look_up_status("com.apple.WindowServer"),
-        BOOTSTRAP_NOT_PRIVILEGED,
-        "Mach lookup of com.apple.WindowServer must be denied"
-    );
-
-    fs::remove_file(&own_sock).expect("unlinking permitted audio-sup.sock");
-}
-
-const CASES: [(&str, fn()); 13] = [
+const CASES: [(&str, fn()); 14] = [
     ("keeper_lives", keeper_lives),
     ("keeper_refusals", keeper_refusals),
     ("folder_read_only", folder_read_only),
@@ -865,9 +611,10 @@ const CASES: [(&str, fn()); 13] = [
     ("errors_leave_it_as_it_was", errors_leave_it_as_it_was),
     ("pvg_host_boundaries", pvg_host_boundaries),
     ("vmm_strict_boundaries", vmm_strict_boundaries),
-    ("net_helper_boundaries", net_helper_boundaries),
-    ("net_helper_loopback_dns_boundaries", net_helper_loopback_dns_boundaries),
-    ("audio_helper_boundaries", audio_helper_boundaries),
+    ("net_helper_boundaries", helpers::net_helper_boundaries),
+    ("net_helper_loopback_dns_boundaries", helpers::net_helper_loopback_dns_boundaries),
+    ("audio_helper_boundaries", helpers::audio_helper_boundaries),
+    ("swtpm_boundaries", helpers::swtpm_boundaries),
 ];
 
 /// Not run as cases: the measurements' children, and Apple's named profile.
@@ -895,6 +642,10 @@ fn run(idx: usize, name: &str) -> process::ExitStatus {
 }
 
 pub fn main() {
+    if let Ok(stage) = env::var(helpers::SWTPM_STAGE_VAR) {
+        helpers::run_swtpm_stage(&stage);
+        return;
+    }
     if let Some(socket) = env::var_os(VISITOR_VARIABLE) {
         visit(Path::new(&socket));
         return;

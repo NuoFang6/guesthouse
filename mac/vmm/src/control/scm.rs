@@ -11,12 +11,18 @@ use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 
-/// Capacity of the `recvmsg` control buffer in `RawFd` slots.
+/// Maximum `SCM_RIGHTS` file descriptors the `recvmsg` control buffer can hold without
+/// truncation (`CMSG_SPACE(MAX_SCM_FDS * sizeof(c_int))`).
 ///
-/// Sized well above 1 (64 slots) so multi-FD `SCM_RIGHTS` messages from a misbehaving client are
-/// completely received and closed by userspace rather than silently truncated by XNU's
-/// `unp_externalize`, while still catching `MSG_CTRUNC` for extreme control payloads.
-const RECV_CTRL_FD_SLOTS: usize = 64;
+/// Sized to 256 descriptors so adversarial multi-FD bursts are completely received and
+/// explicitly closed by userspace rather than truncated by XNU's `unp_externalize`, while
+/// still catching `MSG_CTRUNC` for extreme control payloads.
+pub(super) const MAX_SCM_FDS: usize = 256;
+
+/// 8-byte aligned backing array length covering `CMSG_SPACE(MAX_SCM_FDS * sizeof(c_int))`
+/// plus header/alignment headroom (`(256 * 4 + 64) / 8 = 136` u64 words = 1088 bytes).
+const RECV_CTRL_U64_WORDS: usize =
+    (MAX_SCM_FDS * mem::size_of::<libc::c_int>() + 64).div_ceil(mem::size_of::<u64>());
 
 /// Result of one non-blocking `recvmsg` read on a client Unix stream socket.
 pub(super) enum RecvOutcome {
@@ -35,13 +41,13 @@ pub(super) enum RecvOutcome {
 /// Perform one non-blocking `recvmsg` read into `buf`, capturing at most one `SCM_RIGHTS` FD.
 pub(super) fn recv_with_fd(fd: RawFd, buf: &mut [u8]) -> RecvOutcome {
     // SAFETY: `CMSG_SPACE` is a pure size calculation on a constant.
-    let space =
-        unsafe { libc::CMSG_SPACE((RECV_CTRL_FD_SLOTS * mem::size_of::<libc::c_int>()) as u32) } as usize;
+    let space = unsafe { libc::CMSG_SPACE((MAX_SCM_FDS * mem::size_of::<libc::c_int>()) as u32) } as usize;
     recv_with_fd_cap(fd, buf, space)
 }
 
 fn recv_with_fd_cap(fd: RawFd, buf: &mut [u8], ctrl_cap: usize) -> RecvOutcome {
-    let mut control = [0u64; 64];
+    let mut control = [0u64; RECV_CTRL_U64_WORDS];
+    debug_assert!(ctrl_cap <= mem::size_of_val(&control));
     let space = ctrl_cap.min(mem::size_of_val(&control));
 
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
@@ -141,15 +147,15 @@ pub(super) fn send_with_fds(fd: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Res
     header.msg_iov = &raw mut iov;
     header.msg_iovlen = 1;
 
-    let mut control = [0u64; 16];
+    let mut control = Vec::<u64>::new();
     if !fds.is_empty() {
         let data_bytes = mem::size_of_val(fds) as u32;
         // SAFETY: pure size calculations.
         let space = unsafe { libc::CMSG_SPACE(data_bytes) } as usize;
-        assert!(space <= mem::size_of_val(&control), "too many fds for test control buffer");
+        control.resize(space.div_ceil(mem::size_of::<u64>()), 0);
         header.msg_control = control.as_mut_ptr().cast();
         header.msg_controllen = space as libc::socklen_t;
-        // SAFETY: `control` has `space` bytes aligned to 8 bytes.
+        // SAFETY: `control` has at least `space` bytes aligned to 8 bytes.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&raw const header);
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
@@ -221,5 +227,18 @@ mod tests {
         assert_eq!(a_peer.read(&mut probe).unwrap(), 0);
         // SAFETY: querying fd flags on stdin only.
         assert!(unsafe { libc::fcntl(0, libc::F_GETFD) } >= 0);
+    }
+
+    #[test]
+    fn recv_control_buffer_fits_256_scm_rights_descriptors_without_clamping() {
+        assert_eq!(MAX_SCM_FDS, 256);
+        // SAFETY: pure size calculation on constant.
+        let space =
+            unsafe { libc::CMSG_SPACE((MAX_SCM_FDS * mem::size_of::<libc::c_int>()) as u32) } as usize;
+        assert!(
+            space <= RECV_CTRL_U64_WORDS * mem::size_of::<u64>(),
+            "backing buffer ({} bytes) smaller than CMSG_SPACE({MAX_SCM_FDS} * 4) ({space} bytes)",
+            RECV_CTRL_U64_WORDS * mem::size_of::<u64>(),
+        );
     }
 }

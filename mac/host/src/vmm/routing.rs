@@ -3,6 +3,8 @@
 
 use super::VmmKind;
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
 use std::path::Path;
 
 /// Environment variable overriding the per-machine `vmm` preference (`qemu`, `native`,
@@ -92,6 +94,9 @@ pub struct VmmRoutingContext {
     /// True when a Windows guest has Kosm-Bus input drivers ready (marker file, qualifying
     /// `driver-version.txt`, or unattended answer-disc install), enabling safe `vmm=auto` routing.
     pub windows_kosm_bus_ready: bool,
+    /// True when this machine requires hypervisor confinement and must never fall back to
+    /// unconfined QEMU.
+    pub require_confinement: bool,
 }
 
 /// Alias describing native `guesthouse-vmm` auto-routing eligibility inputs.
@@ -110,12 +115,84 @@ impl VmmRoutingContext {
     /// drivers ready (via [`Self::WINDOWS_KOSM_BUS_MARKER`] or `driver-version.txt` at or above
     /// [`Self::MIN_WINDOWS_KOSM_BUS_DRIVER`]).
     pub fn windows_kosm_bus_installed(machine_folder: &Path) -> bool {
-        if machine_folder.join(Self::WINDOWS_KOSM_BUS_MARKER).is_file() {
+        let marker = machine_folder.join(Self::WINDOWS_KOSM_BUS_MARKER);
+        if fs::symlink_metadata(&marker).is_ok_and(|meta| meta.file_type().is_file()) {
             return true;
         }
         crate::driver_version::reported_version(machine_folder).is_some_and(|version| {
             !guesthouse_update_check::newer(Self::MIN_WINDOWS_KOSM_BUS_DRIVER, &version)
         })
+    }
+
+    /// Persists the monotonic host-side [`Self::WINDOWS_KOSM_BUS_MARKER`] marker inside
+    /// `machine_folder` atomically with `0600` permissions if not already present.
+    pub fn mark_windows_kosm_bus_ready(machine_folder: &Path) -> io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let marker = machine_folder.join(Self::WINDOWS_KOSM_BUS_MARKER);
+        if fs::symlink_metadata(&marker).is_ok_and(|meta| meta.file_type().is_file()) {
+            return Ok(());
+        }
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".kosm-bus-ready.")
+            .permissions(fs::Permissions::from_mode(0o600))
+            .tempfile_in(machine_folder)?;
+        tmp.as_file().set_permissions(fs::Permissions::from_mode(0o600))?;
+        tmp.write_all(b"1\n")?;
+        tmp.as_file().sync_all()?;
+        match tmp.persist_noclobber(&marker) {
+            Ok(_) => Ok(()),
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::symlink_metadata(&marker).is_ok_and(|meta| meta.file_type().is_file()) {
+                    Ok(())
+                } else {
+                    err.file.persist(&marker).map(|_| ()).map_err(|e| e.error)
+                }
+            }
+            Err(err) => Err(err.error),
+        }
+    }
+
+    /// Resolves which VMM backend to launch for `pref` (overridden by `env_override`).
+    ///
+    /// When `self.require_confinement` is true, any outcome that would otherwise start or fall
+    /// back to unconfined QEMU returns an error instead.
+    pub fn resolve(
+        &self,
+        pref: VmmPreference,
+        env_override: Option<VmmPreference>,
+    ) -> Result<VmmKind, String> {
+        let confinement_err = |reason: &str| {
+            format!(
+                "This machine requires hypervisor confinement (require_confinement=true) and cannot start on unconfined QEMU: {reason}"
+            )
+        };
+        let effective = env_override.unwrap_or(pref);
+        match effective {
+            VmmPreference::Qemu => {
+                if self.require_confinement {
+                    let reason = if env_override == Some(VmmPreference::Qemu) {
+                        "GUESTHOUSE_VMM overrides VMM preference to qemu"
+                    } else {
+                        "VMM preference is set to qemu"
+                    };
+                    Err(confinement_err(reason))
+                } else {
+                    Ok(VmmKind::Qemu)
+                }
+            }
+            VmmPreference::GuesthouseVmm => match self.native_blocker() {
+                None => Ok(VmmKind::GuesthouseVmm),
+                Some(reason) if self.require_confinement => Err(confinement_err(reason)),
+                Some(reason) => Err(reason.to_owned()),
+            },
+            VmmPreference::Auto => match self.auto_fallback_reason() {
+                None => Ok(VmmKind::GuesthouseVmm),
+                Some(reason) if self.require_confinement => Err(confinement_err(reason)),
+                Some(_) => Ok(VmmKind::Qemu),
+            },
+        }
     }
 
     /// Explains why `"vmm": "auto"` routes this launch to QEMU, or returns `None` when
@@ -211,6 +288,7 @@ impl VmmRoutingContext {
             has_mcp_control: false,
             kosm_bus_disabled: false,
             windows_kosm_bus_ready: is_windows && launch.answer_disc.is_some(),
+            require_confinement: false,
         }
     }
 
@@ -234,6 +312,7 @@ impl VmmRoutingContext {
         }
         ctx.has_remote_view = machine.remote_view;
         ctx.has_mcp_control = machine.allow_mcp;
+        ctx.require_confinement = machine.require_confinement;
         ctx
     }
 }
@@ -243,22 +322,8 @@ pub fn resolve_vmm_decision_with_env(
     pref: VmmPreference,
     env_override: Option<VmmPreference>,
     ctx: &VmmRoutingContext,
-) -> Result<VmmKind, &'static str> {
-    let effective = env_override.unwrap_or(pref);
-    match effective {
-        VmmPreference::Qemu => Ok(VmmKind::Qemu),
-        VmmPreference::GuesthouseVmm => match ctx.native_blocker() {
-            None => Ok(VmmKind::GuesthouseVmm),
-            Some(reason) => Err(reason),
-        },
-        VmmPreference::Auto => {
-            if ctx.is_auto_eligible() {
-                Ok(VmmKind::GuesthouseVmm)
-            } else {
-                Ok(VmmKind::Qemu)
-            }
-        }
-    }
+) -> Result<VmmKind, String> {
+    ctx.resolve(pref, env_override)
 }
 
 /// Pure VMM routing resolution with an explicit `env_override`, falling back to `VmmKind::Qemu`
@@ -272,8 +337,9 @@ pub fn resolve_vmm_with_env(
 }
 
 /// Resolves which VMM backend to use, returning an error when `guesthouse-vmm` is explicitly
-/// requested (via `GUESTHOUSE_VMM` or `machine.json`) while unavailable.
-pub fn resolve_vmm_decision(pref: VmmPreference, ctx: &VmmRoutingContext) -> Result<VmmKind, &'static str> {
+/// requested (via `GUESTHOUSE_VMM` or `machine.json`) while unavailable, or when
+/// `require_confinement` forbids starting on unconfined QEMU.
+pub fn resolve_vmm_decision(pref: VmmPreference, ctx: &VmmRoutingContext) -> Result<VmmKind, String> {
     resolve_vmm_decision_with_env(pref, VmmPreference::from_env(), ctx)
 }
 

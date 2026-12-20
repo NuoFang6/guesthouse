@@ -5,11 +5,10 @@
 
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,223 +16,14 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use super::regs::*;
-use super::{AhciConfig, AhciPci, CdromMedia, DiscError};
-use crate::gic::{FakeIrqSink, IrqEvent};
-use crate::layout::{GICM_DOORBELL_IPA, INTID_PCIE_INTA, MSI_INTID_BASE, RAM_BASE};
-use crate::mem::GuestMemory;
+pub(super) use super::tests_harness::*;
+use super::{AhciConfig, AhciPci, CdromMedia, DiscError, SWAP_MEDIA_TIMEOUT};
+use crate::gic::IrqEvent;
+use crate::layout::{GICM_DOORBELL_IPA, INTID_PCIE_INTA, MSI_INTID_BASE};
 use crate::pci::bus::{
     BarKind, PCI_COMMAND_INTX_DISABLE, PCI_COMMAND_MASTER, PCI_COMMAND_MEMORY, PciBdf, PciBus, PciDevice,
 };
 use crate::traits::IrqSink;
-
-// ---------------------------------------------------------------------------
-// Shared Guest-Memory Test Harness (also used by `tests_atapi.rs`)
-// ---------------------------------------------------------------------------
-
-pub(super) const TEST_RAM_SIZE: usize = 8 * 1024 * 1024;
-pub(super) const CLB_BASE_P0: u64 = RAM_BASE + 0x01_0000;
-pub(super) const FB_BASE_P0: u64 = RAM_BASE + 0x02_0000;
-pub(super) const CT_BASE_P0: u64 = RAM_BASE + 0x03_0000;
-pub(super) const DATA_BASE_P0: u64 = RAM_BASE + 0x10_0000;
-
-pub(super) const CLB_BASE_P1: u64 = RAM_BASE + 0x04_0000;
-pub(super) const FB_BASE_P1: u64 = RAM_BASE + 0x05_0000;
-pub(super) const CT_BASE_P1: u64 = RAM_BASE + 0x06_0000;
-pub(super) const DATA_BASE_P1: u64 = RAM_BASE + 0x50_0000;
-
-pub(super) struct AhciHarness {
-    pub(super) ahci: Arc<AhciPci>,
-    pub(super) mem: Arc<GuestMemory>,
-    pub(super) irq: Arc<FakeIrqSink>,
-    pub(super) _dir: TempDir,
-}
-
-pub(super) fn write_pattern_iso(dir: &TempDir, name: &str, size: usize, seed: u8) -> PathBuf {
-    let path = dir.path().join(name);
-    let mut data = vec![0u8; size];
-    for (i, b) in data.iter_mut().enumerate() {
-        *b = seed.wrapping_add((i % 251) as u8).wrapping_add(((i / 2048) & 0xff) as u8);
-    }
-    let mut f = File::create(&path).expect("create iso");
-    f.write_all(&data).expect("write iso");
-    f.sync_all().expect("sync iso");
-    path
-}
-
-impl AhciHarness {
-    pub(super) fn new(port_specs: &[Option<(&str, usize, u8)>]) -> Self {
-        let dir = TempDir::new().expect("tempdir");
-        let mut ports = Vec::with_capacity(port_specs.len());
-        for spec in port_specs {
-            match spec {
-                Some((name, size, seed)) => ports.push(Some(write_pattern_iso(&dir, name, *size, *seed))),
-                None => ports.push(None),
-            }
-        }
-        let mem = Arc::new(GuestMemory::new(TEST_RAM_SIZE).expect("guest ram"));
-        let irq = Arc::new(FakeIrqSink::new());
-        let cfg = AhciConfig { bdf: PciBdf::new(0, 3, 0), intx_intid: INTID_PCIE_INTA + 3, ports };
-        let ahci = Arc::new(
-            AhciPci::new(cfg, Arc::clone(&mem), Arc::clone(&irq) as Arc<dyn IrqSink>).expect("ahci new"),
-        );
-        Self { ahci, mem, irq, _dir: dir }
-    }
-
-    pub(super) fn read32(&self, off: u64) -> u32 {
-        self.ahci.bar_read(AHCI_ABAR_INDEX, off, 4) as u32
-    }
-
-    pub(super) fn write32(&self, off: u64, val: u32) {
-        self.ahci.bar_write(AHCI_ABAR_INDEX, off, 4, u64::from(val));
-    }
-
-    pub(super) fn port_off(port: usize, reg: u64) -> u64 {
-        PORT_REGS_BASE + (port as u64) * PORT_REGS_STRIDE + reg
-    }
-
-    pub(super) fn clb_for(port: usize) -> u64 {
-        if port == 0 { CLB_BASE_P0 } else { CLB_BASE_P1 }
-    }
-
-    pub(super) fn fb_for(port: usize) -> u64 {
-        if port == 0 { FB_BASE_P0 } else { FB_BASE_P1 }
-    }
-
-    pub(super) fn ct_for(port: usize) -> u64 {
-        if port == 0 { CT_BASE_P0 } else { CT_BASE_P1 }
-    }
-
-    pub(super) fn data_for(port: usize) -> u64 {
-        if port == 0 { DATA_BASE_P0 } else { DATA_BASE_P1 }
-    }
-
-    pub(super) fn start_port(&self, port: usize, enable_irq: bool) {
-        let clb = Self::clb_for(port);
-        let fb = Self::fb_for(port);
-        self.write32(Self::port_off(port, PORT_CLB), clb as u32);
-        self.write32(Self::port_off(port, PORT_CLBU), (clb >> 32) as u32);
-        self.write32(Self::port_off(port, PORT_FB), fb as u32);
-        self.write32(Self::port_off(port, PORT_FBU), (fb >> 32) as u32);
-        self.write32(Self::port_off(port, PORT_IS), u32::MAX);
-        self.write32(REG_IS, 1u32 << port);
-        if enable_irq {
-            self.write32(
-                Self::port_off(port, PORT_IE),
-                PXIS_DHRS | PXIS_PSS | PXIS_DPS | PXIS_PRCS | PXIS_TFES | PXIS_HBFS | PXIS_HBDS,
-            );
-            self.write32(REG_GHC, GHC_AE | GHC_IE);
-        }
-        self.write32(
-            Self::port_off(port, PORT_CMD),
-            PXCMD_POD | PXCMD_SUD | PXCMD_FRE | PXCMD_ATAPI | PXCMD_ST,
-        );
-    }
-
-    /// Program slot `slot` on `port` and issue `PxCI` without waiting for async completion.
-    pub(super) fn submit_cmd_nowait(
-        &self,
-        port: usize,
-        slot: u32,
-        cfis: &[u8; 20],
-        cdb: Option<&[u8; 12]>,
-        prds: &[(u64, usize, bool)],
-    ) -> u64 {
-        let clb = Self::clb_for(port);
-        let ct = Self::ct_for(port) + u64::from(slot) * 0x200;
-        let hdr_gpa = clb + u64::from(slot) * 32;
-
-        // Command header (32 bytes): CFL = 5 dwords, A bit if CDB present, PRDTL = prds.len().
-        let mut hdr = [0u8; 32];
-        let dw0 = 5u32 | if cdb.is_some() { 1 << 5 } else { 0 } | ((prds.len() as u32) << 16);
-        hdr[0..4].copy_from_slice(&dw0.to_le_bytes());
-        hdr[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes()); // Sentinel overwritten by PRDBC.
-        hdr[8..12].copy_from_slice(&(ct as u32).to_le_bytes());
-        hdr[12..16].copy_from_slice(&((ct >> 32) as u32).to_le_bytes());
-        self.mem.write_bytes(hdr_gpa, &hdr).expect("write hdr");
-
-        // Command FIS at ct + 0x00.
-        self.mem.write_bytes(ct, cfis).expect("write cfis");
-        if let Some(acmd) = cdb {
-            self.mem.write_bytes(ct + 0x40, acmd).expect("write acmd");
-        }
-        for (i, &(dba, len, intr)) in prds.iter().enumerate() {
-            assert!(len > 0 && len <= 4 * 1024 * 1024);
-            let mut prd = [0u8; 16];
-            prd[0..4].copy_from_slice(&(dba as u32).to_le_bytes());
-            prd[4..8].copy_from_slice(&((dba >> 32) as u32).to_le_bytes());
-            let dbc_i = ((len - 1) as u32) | if intr { 1 << 31 } else { 0 };
-            prd[12..16].copy_from_slice(&dbc_i.to_le_bytes());
-            self.mem.write_bytes(ct + 0x80 + (i as u64) * 16, &prd).expect("write prd");
-        }
-
-        // Clear prior status and issue slot.
-        self.write32(Self::port_off(port, PORT_IS), u32::MAX);
-        self.write32(REG_IS, 1u32 << port);
-        self.write32(Self::port_off(port, PORT_CI), 1u32 << slot);
-        hdr_gpa
-    }
-
-    pub(super) fn wait_slot_done(&self, port: usize, slot: u32) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while (self.read32(Self::port_off(port, PORT_CI)) & (1u32 << slot)) != 0 {
-            assert!(Instant::now() < deadline, "timed out waiting for AHCI port {port} slot {slot}");
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    /// Program slot `slot` on `port` with an H2D FIS, optional ATAPI CDB, and PRDT descriptors,
-    /// issue `PxCI`, wait for completion, and return `(px_is, px_tfd, prdbc)`.
-    pub(super) fn submit_cmd(
-        &self,
-        port: usize,
-        slot: u32,
-        cfis: &[u8; 20],
-        cdb: Option<&[u8; 12]>,
-        prds: &[(u64, usize, bool)],
-    ) -> (u32, u32, u32) {
-        let hdr_gpa = self.submit_cmd_nowait(port, slot, cfis, cdb, prds);
-        self.wait_slot_done(port, slot);
-        let px_is = self.read32(Self::port_off(port, PORT_IS));
-        let px_tfd = self.read32(Self::port_off(port, PORT_TFD));
-        let prdbc = self.mem.read_u32_le(hdr_gpa + 4).expect("read prdbc");
-        (px_is, px_tfd, prdbc)
-    }
-
-    pub(super) fn issue_atapi(
-        &self,
-        port: usize,
-        cdb: [u8; 12],
-        buf_len: usize,
-        dma: bool,
-    ) -> (u32, u32, u32, Vec<u8>) {
-        let mut cfis = [0u8; 20];
-        cfis[0] = FIS_TYPE_REG_H2D;
-        cfis[1] = H2D_FLAG_CMD;
-        cfis[2] = ATA_CMD_PACKET;
-        cfis[3] = u8::from(dma);
-        let data_gpa = Self::data_for(port);
-        let prds = if buf_len > 0 { vec![(data_gpa, buf_len, false)] } else { vec![] };
-        let (px_is, px_tfd, prdbc) = self.submit_cmd(port, 0, &cfis, Some(&cdb), &prds);
-        let mut out = vec![0u8; prdbc as usize];
-        if !out.is_empty() {
-            self.mem.read_bytes(data_gpa, &mut out).expect("read data");
-        }
-        (px_is, px_tfd, prdbc, out)
-    }
-
-    pub(super) fn request_sense(&self, port: usize) -> (u8, u8, u8) {
-        let mut cdb = [0u8; 12];
-        cdb[0] = 0x03;
-        cdb[4] = 18;
-        let (px_is, px_tfd, prdbc, data) = self.issue_atapi(port, cdb, 18, true);
-        assert_eq!(px_is & PXIS_TFES, 0);
-        assert_eq!(px_tfd, PXTFD_READY);
-        assert_eq!(prdbc, 18);
-        assert_eq!(data[0], 0x70);
-        assert_eq!(data[7], 10);
-        (data[2] & 0x0f, data[12], data[13])
-    }
-}
 
 // ---------------------------------------------------------------------------
 // PCI Config Space, BAR 5, HBA Registers, Reset, COMRESET & SRST Tests
@@ -844,7 +634,8 @@ fn async_atapi_read_offloads_mmio_synchronizes_change_disc_fd_and_joins_on_reset
     let fd_locked = OwnedFd::from(File::open(&new_iso).unwrap());
     assert_eq!(h.ahci.change_disc_fd(fd_locked, false), Err(DiscError::TrayLocked));
 
-    // Reset + Drop with worker active cleanly joins without hanging or stale completions.
+    // Reset returns immediately without blocking on a parked read, discards stale completions,
+    // and Drop cleanly joins the long-lived worker once released.
     let ent2 = Arc::new(Barrier::new(2));
     let rel2 = Arc::new(Barrier::new(2));
     let ent2_w = Arc::clone(&ent2);
@@ -856,12 +647,203 @@ fn async_atapi_read_offloads_mmio_synchronizes_change_disc_fd_and_joins_on_reset
     let _ = h.submit_cmd_nowait(0, 0, &cfis, Some(&r1), &[(DATA_BASE_P0, 2048, false)]);
     ent2.wait();
     h.ahci.set_read_hook(None);
-    let ahci_reset = Arc::clone(&h.ahci);
-    let reset_t = thread::spawn(move || ahci_reset.reset());
-    thread::sleep(Duration::from_millis(10));
+    let t_reset = Instant::now();
+    h.ahci.reset();
+    assert!(
+        t_reset.elapsed() < Duration::from_millis(100),
+        "controller reset must not block on stalled worker read"
+    );
+    assert_eq!(h.ahci.port_in_flight_mask(0), 0);
+    assert_eq!(h.read32(AhciHarness::port_off(0, PORT_CI)), 0);
+    assert_eq!(h.read32(AhciHarness::port_off(0, PORT_IS)), 0);
     rel2.wait();
-    reset_t.join().unwrap();
+    // Give the worker a moment to observe the stale generation and discard cleanly, then drop.
+    thread::sleep(Duration::from_millis(10));
     assert_eq!(h.read32(AhciHarness::port_off(0, PORT_CI)), 0);
     assert_eq!(h.read32(AhciHarness::port_off(0, PORT_IS)), 0);
     drop(h);
+}
+
+#[test]
+fn concurrent_controller_resets_and_atapi_reads_never_leak_in_flight_or_wedge_disc_swap() {
+    let h = AhciHarness::new(&[Some(("race-a.iso", 8 * 2048, 0x33))]);
+    let iso_b = write_pattern_iso(&h._dir, "race-b.iso", 8 * 2048, 0x66);
+    let iso_c = write_pattern_iso(&h._dir, "race-c.iso", 8 * 2048, 0x99);
+
+    // Pre-stage a valid READ(10) command slot in guest RAM so vCPU threads can hammer MMIO.
+    let mut cfis = [0u8; 20];
+    cfis[0] = FIS_TYPE_REG_H2D;
+    cfis[1] = H2D_FLAG_CMD;
+    cfis[2] = ATA_CMD_PACKET;
+    cfis[3] = 0x01; // DMA
+    let mut r10 = [0u8; 12];
+    r10[0] = 0x28;
+    r10[8] = 4;
+    let _ = h.stage_cmd_slot(0, 0, &cfis, Some(&r10), &[(DATA_BASE_P0, 4 * 2048, false)]);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(Barrier::new(4));
+
+    // vCPU threads 0 & 1 continuously re-arm Port 0 and issue READ(10) commands.
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let ahci = Arc::clone(&h.ahci);
+        let stop_t = Arc::clone(&stop);
+        let start_t = Arc::clone(&start);
+        readers.push(thread::spawn(move || {
+            start_t.wait();
+            while !stop_t.load(Ordering::Relaxed) {
+                let clb = AhciHarness::clb_for(0);
+                let fb = AhciHarness::fb_for(0);
+                ahci.bar_write(AHCI_ABAR_INDEX, AhciHarness::port_off(0, PORT_CLB), 4, clb & 0xffff_ffff);
+                ahci.bar_write(AHCI_ABAR_INDEX, AhciHarness::port_off(0, PORT_CLBU), 4, clb >> 32);
+                ahci.bar_write(AHCI_ABAR_INDEX, AhciHarness::port_off(0, PORT_FB), 4, fb & 0xffff_ffff);
+                ahci.bar_write(AHCI_ABAR_INDEX, AhciHarness::port_off(0, PORT_FBU), 4, fb >> 32);
+                ahci.bar_write(
+                    AHCI_ABAR_INDEX,
+                    AhciHarness::port_off(0, PORT_CMD),
+                    4,
+                    u64::from(PXCMD_POD | PXCMD_SUD | PXCMD_FRE | PXCMD_ATAPI | PXCMD_ST),
+                );
+                ahci.bar_write(AHCI_ABAR_INDEX, AhciHarness::port_off(0, PORT_CI), 4, 1);
+            }
+        }));
+    }
+
+    // vCPU thread 2 hammers PCI reset, GHC.HR, PORT_CMD stop, and COMRESET concurrently.
+    let ahci_rst = Arc::clone(&h.ahci);
+    let stop_rst = Arc::clone(&stop);
+    let start_rst = Arc::clone(&start);
+    let resetter = thread::spawn(move || {
+        start_rst.wait();
+        for iter in 0..400u32 {
+            match iter % 4 {
+                0 => ahci_rst.reset(),
+                1 => ahci_rst.bar_write(AHCI_ABAR_INDEX, REG_GHC, 4, u64::from(GHC_AE | GHC_HR)),
+                2 => ahci_rst.bar_write(
+                    AHCI_ABAR_INDEX,
+                    AhciHarness::port_off(0, PORT_CMD),
+                    4,
+                    u64::from(PXCMD_POD | PXCMD_SUD | PXCMD_FRE | PXCMD_ATAPI),
+                ),
+                _ => {
+                    ahci_rst.bar_write(
+                        AHCI_ABAR_INDEX,
+                        AhciHarness::port_off(0, PORT_SCTL),
+                        4,
+                        u64::from(PXSCTL_DET_COMRESET),
+                    );
+                    ahci_rst.bar_write(AHCI_ABAR_INDEX, AhciHarness::port_off(0, PORT_SCTL), 4, 0);
+                }
+            }
+            if iter % 8 == 0 {
+                thread::yield_now();
+            }
+        }
+        stop_rst.store(true, Ordering::Release);
+    });
+
+    // Main thread concurrently performs live path and FD disc swaps during the reset/read storm.
+    start.wait();
+    for swap_i in 0..16u32 {
+        let t0 = Instant::now();
+        if swap_i % 2 == 0 {
+            h.ahci.change_disc(0, Some(&iso_b), true).expect("concurrent change_disc must succeed");
+        } else {
+            let fd = OwnedFd::from(File::open(&iso_c).unwrap());
+            h.ahci.change_disc_fd(fd, true).expect("concurrent change_disc_fd must succeed");
+        }
+        assert!(t0.elapsed() < Duration::from_millis(500), "disc swap stalled during reset storm");
+    }
+
+    resetter.join().unwrap();
+    for r in readers {
+        r.join().unwrap();
+    }
+
+    // After the storm, final swaps (path and FD) complete promptly and `in_flight_mask` drains to 0.
+    let t_final = Instant::now();
+    h.ahci.change_disc(0, Some(&iso_b), true).expect("post-race change_disc must succeed");
+    let fd_c = OwnedFd::from(File::open(&iso_c).unwrap());
+    h.ahci.change_disc_fd(fd_c, true).expect("post-race change_disc_fd must succeed");
+    assert!(t_final.elapsed() < Duration::from_millis(500), "post-race disc swap hung or leaked in_flight");
+    assert_eq!(h.ahci.port_in_flight_mask(0), 0, "in_flight_mask leaked after reset/read race");
+
+    // Port still serves valid reads from the newly swapped ISO after the race.
+    h.start_port(0, false);
+    let _ = h.issue_atapi(0, [0u8; 12], 0, false); // consume Unit Attention
+    let _ = h.request_sense(0);
+    let mut r1 = [0u8; 12];
+    r1[0] = 0x28;
+    r1[8] = 1;
+    let (is_ok, _, n_ok, buf) = h.issue_atapi(0, r1, 2048, true);
+    assert_eq!((is_ok & PXIS_TFES, n_ok, buf[0]), (0, 2048, 0x99));
+}
+
+#[test]
+fn swap_port_media_respects_bounded_timeout_when_read_stalls() {
+    assert_eq!(SWAP_MEDIA_TIMEOUT, Duration::from_secs(2));
+
+    let h = AhciHarness::new(&[Some(("stalled-a.iso", 4 * 2048, 0x2a))]);
+    let iso_b = write_pattern_iso(&h._dir, "stalled-b.iso", 4 * 2048, 0x7b);
+    h.start_port(0, false);
+
+    // Park a READ(10) inside the worker to simulate a stalled host volume.
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let entered_w = Arc::clone(&entered);
+    let release_w = Arc::clone(&release);
+    h.ahci.set_read_hook(Some(Arc::new(move || {
+        entered_w.wait();
+        release_w.wait();
+    })));
+
+    let mut cfis = [0u8; 20];
+    cfis[0] = FIS_TYPE_REG_H2D;
+    cfis[1] = H2D_FLAG_CMD;
+    cfis[2] = ATA_CMD_PACKET;
+    cfis[3] = 0x01;
+    let mut r10 = [0u8; 12];
+    r10[0] = 0x28;
+    r10[8] = 1;
+    let _ = h.submit_cmd_nowait(0, 0, &cfis, Some(&r10), &[(DATA_BASE_P0, 2048, false)]);
+    entered.wait();
+
+    // Bounded `change_disc_fd_with_timeout` returns a busy error promptly instead of hanging.
+    let fd_b = OwnedFd::from(File::open(&iso_b).unwrap());
+    let t0 = Instant::now();
+    let err_fd = h
+        .ahci
+        .change_disc_fd_with_timeout(0, fd_b, true, Duration::from_millis(60))
+        .expect_err("stalled read must time out disc swap");
+    let elapsed_fd = t0.elapsed();
+    assert!(err_fd.to_string().contains("busy"), "unexpected fd swap error: {err_fd}");
+    assert!(elapsed_fd >= Duration::from_millis(50), "timeout returned too early: {elapsed_fd:?}");
+    assert!(elapsed_fd < Duration::from_millis(500), "timeout exceeded bound: {elapsed_fd:?}");
+    assert_eq!(h.ahci.port_swap_waiters(0), 0, "swap_waiters must be decremented on timeout");
+
+    // Bounded path/eject swap also returns busy error promptly and preserves existing media.
+    let t1 = Instant::now();
+    let err_eject = h
+        .ahci
+        .change_disc_with_timeout(0, None, true, Duration::from_millis(40))
+        .expect_err("stalled read must time out eject");
+    assert!(err_eject.contains("busy"), "unexpected eject error: {err_eject}");
+    assert!(t1.elapsed() < Duration::from_millis(500));
+    assert_eq!(h.ahci.port_swap_waiters(0), 0);
+
+    // Release the stalled read -> original read finishes with Disc A, then subsequent swap succeeds!
+    h.ahci.set_read_hook(None);
+    release.wait();
+    h.wait_slot_done(0, 0);
+    let mut orig_buf = [0u8; 4];
+    h.mem.read_bytes(DATA_BASE_P0, &mut orig_buf).unwrap();
+    assert_eq!(orig_buf[0], 0x2a, "timed-out swap must leave original disc intact");
+
+    let fd_b2 = OwnedFd::from(File::open(&iso_b).unwrap());
+    h.ahci.change_disc_fd(fd_b2, true).expect("swap succeeds once stalled read clears");
+    let _ = h.issue_atapi(0, [0u8; 12], 0, false); // consume Unit Attention
+    let _ = h.request_sense(0);
+    let (is_new, _, n_new, buf_new) = h.issue_atapi(0, r10, 2048, true);
+    assert_eq!((is_new & PXIS_TFES, n_new, buf_new[0]), (0, 2048, 0x7b));
 }

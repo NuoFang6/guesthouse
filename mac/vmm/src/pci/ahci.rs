@@ -14,6 +14,11 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// Bounded wait for an in-flight async ATAPI read to finish before `swap_port_media` returns
+/// a busy error rather than wedging the control path or clean shutdown.
+pub(super) const SWAP_MEDIA_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub use crate::traits::DiscError;
 pub use media::CdromMedia;
@@ -56,7 +61,8 @@ impl Default for AhciConfig {
 /// PCIe AHCI 1.3.1 (`ich9-ahci`) controller with 1–2 removable ATAPI CD-ROM ports.
 ///
 /// Metadata ATAPI CDBs execute synchronously while sector reads (`READ(10)` / `READ(12)`) are
-/// offloaded onto a lazily spawned bounded worker thread (cleanly joined on `reset` / `Drop`).
+/// offloaded onto a lazily spawned, long-lived bounded worker thread (joined only on `Drop`;
+/// controller/port resets bump per-port generation without stopping the worker).
 pub struct AhciPci {
     bdf: PciBdf,
     num_ports: usize,
@@ -125,6 +131,25 @@ impl AhciPci {
         *self.shared.read_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
+    #[cfg(test)]
+    pub(super) fn port_in_flight_mask(&self, port: usize) -> u32 {
+        let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.ports[port].in_flight_mask
+    }
+
+    #[cfg(test)]
+    pub(super) fn port_swap_waiters(&self, port: usize) -> usize {
+        let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.ports[port].swap_waiters
+    }
+
+    fn purge_stale_worker_jobs(&self) {
+        let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref w) = *guard {
+            w.purge_stale_jobs(&self.shared);
+        }
+    }
+
     fn stop_worker(&self) {
         let taken = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut w) = taken {
@@ -146,7 +171,7 @@ impl AhciPci {
                         }
                     }
                 }
-                guard.as_ref().expect("worker spawned").enqueue(job)
+                guard.as_ref().expect("worker spawned").enqueue(&self.shared, job)
             };
             if let Err(job) = rejected {
                 self.run_job_inline(job);
@@ -162,19 +187,26 @@ impl AhciPci {
         }
     }
 
-    fn swap_port_media(
+    fn swap_port_media_with_timeout(
         &self,
         port: usize,
         new_media: Option<CdromMedia>,
         force: bool,
+        timeout: Duration,
     ) -> Result<(), DiscError> {
         let deferred_job = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.ports[port].swap_waiters += 1;
-            while st.ports[port].in_flight_mask != 0 {
-                st = self.shared.io_idle_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-            }
+            let (mut st, _) = self
+                .shared
+                .io_idle_cv
+                .wait_timeout_while(st, timeout, |s| s.ports[port].in_flight_mask != 0)
+                .unwrap_or_else(|e| e.into_inner());
             st.ports[port].swap_waiters -= 1;
+
+            if st.ports[port].in_flight_mask != 0 {
+                return Err(DiscError::Unsupported("disc drive is busy with pending I/O".into()));
+            }
 
             if !force && st.ports[port].atapi.is_tray_locked() {
                 let next = drain_port_slots(port, &mut st.ports[port], &self.shared.mem);
@@ -206,6 +238,16 @@ impl AhciPci {
     /// Returns `Err("tray is locked")` if the guest locked the tray via `PREVENT ALLOW MEDIUM
     /// REMOVAL` and `force` is `false`. Synchronizes safely with any in-flight async ATAPI read.
     pub fn change_disc(&self, port: usize, path: Option<&Path>, force: bool) -> Result<(), String> {
+        self.change_disc_with_timeout(port, path, force, SWAP_MEDIA_TIMEOUT)
+    }
+
+    pub(super) fn change_disc_with_timeout(
+        &self,
+        port: usize,
+        path: Option<&Path>,
+        force: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
         if port >= self.num_ports {
             return Err(DiscError::PortOutOfRange { port, ports: self.num_ports }.to_string());
         }
@@ -224,7 +266,7 @@ impl AhciPci {
             None => None,
         };
 
-        self.swap_port_media(port, new_media, force).map_err(|e| e.to_string())
+        self.swap_port_media_with_timeout(port, new_media, force, timeout).map_err(|e| e.to_string())
     }
 
     /// Live-swap the disc mounted on Port 0 using a pre-opened regular-file descriptor (e.g.
@@ -235,6 +277,16 @@ impl AhciPci {
 
     /// Live-swap the disc mounted on `port` using a pre-opened regular-file descriptor.
     pub fn change_disc_fd_on_port(&self, port: usize, fd: OwnedFd, force: bool) -> Result<(), DiscError> {
+        self.change_disc_fd_with_timeout(port, fd, force, SWAP_MEDIA_TIMEOUT)
+    }
+
+    pub(super) fn change_disc_fd_with_timeout(
+        &self,
+        port: usize,
+        fd: OwnedFd,
+        force: bool,
+        timeout: Duration,
+    ) -> Result<(), DiscError> {
         if port >= self.num_ports {
             return Err(DiscError::PortOutOfRange { port, ports: self.num_ports });
         }
@@ -249,7 +301,7 @@ impl AhciPci {
         let new_media =
             CdromMedia::from_fd(fd).map_err(|e| DiscError::InvalidMedia(format!("ahci: media fd: {e}")))?;
 
-        self.swap_port_media(port, Some(new_media), force)
+        self.swap_port_media_with_timeout(port, Some(new_media), force, timeout)
     }
 
     /// Eject the disc mounted on `port` (respecting `tray_locked` unless `force` is `true`).
@@ -358,12 +410,12 @@ impl AhciPci {
 
     fn write_dword(&self, aligned_off: u64, val: u32) {
         let mut jobs = Vec::new();
-        let need_worker_stop = {
+        let need_purge = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             self.write_dword_locked(&mut st, aligned_off, val, &mut jobs)
         };
-        if need_worker_stop {
-            self.stop_worker();
+        if need_purge {
+            self.purge_stale_worker_jobs();
         }
         if !jobs.is_empty() {
             self.dispatch_async_jobs(jobs);
@@ -424,6 +476,7 @@ impl AhciPci {
                     let io_gen = st.ports[port_idx].io_gen;
                     self.shared.publish_port_gen(port_idx, io_gen);
                     self.shared.io_idle_cv.notify_all();
+                    return true;
                 }
             }
             PORT_SCTL => {
@@ -431,6 +484,7 @@ impl AhciPci {
                     let io_gen = st.ports[port_idx].io_gen;
                     self.shared.publish_port_gen(port_idx, io_gen);
                     self.shared.io_idle_cv.notify_all();
+                    return true;
                 }
             }
             PORT_SERR => st.ports[port_idx].serr &= !val,
@@ -536,14 +590,14 @@ impl PciDevice for AhciPci {
         }
         if size == 8 && offset.is_multiple_of(4) && offset + 4 < AHCI_ABAR_SIZE {
             let mut jobs = Vec::new();
-            let need_stop = {
+            let need_purge = {
                 let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                let s0 = self.write_dword_locked(&mut st, offset, (val & 0xffff_ffff) as u32, &mut jobs);
-                let s1 = self.write_dword_locked(&mut st, offset + 4, (val >> 32) as u32, &mut jobs);
-                s0 || s1
+                let p0 = self.write_dword_locked(&mut st, offset, (val & 0xffff_ffff) as u32, &mut jobs);
+                let p1 = self.write_dword_locked(&mut st, offset + 4, (val >> 32) as u32, &mut jobs);
+                p0 || p1
             };
-            if need_stop {
-                self.stop_worker();
+            if need_purge {
+                self.purge_stale_worker_jobs();
             }
             if !jobs.is_empty() {
                 self.dispatch_async_jobs(jobs);
@@ -563,7 +617,7 @@ impl PciDevice for AhciPci {
         };
         let shifted = (val as u32).checked_shl(shift).unwrap_or(0) & byte_mask;
         let mut jobs = Vec::new();
-        let need_stop = {
+        let need_purge = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let merged = if Self::is_rw1c_reg(aligned) {
                 // Never accidentally clear unwritten RW1C bits during sub-dword writes.
@@ -574,8 +628,8 @@ impl PciDevice for AhciPci {
             };
             self.write_dword_locked(&mut st, aligned, merged, &mut jobs)
         };
-        if need_stop {
-            self.stop_worker();
+        if need_purge {
+            self.purge_stale_worker_jobs();
         }
         if !jobs.is_empty() {
             self.dispatch_async_jobs(jobs);
@@ -596,7 +650,7 @@ impl PciDevice for AhciPci {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.reset_hba_locked(&mut st);
         }
-        self.stop_worker();
+        self.purge_stale_worker_jobs();
     }
 }
 
@@ -604,3 +658,5 @@ impl PciDevice for AhciPci {
 mod tests;
 #[cfg(test)]
 mod tests_atapi;
+#[cfg(test)]
+mod tests_harness;

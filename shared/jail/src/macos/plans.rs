@@ -173,9 +173,26 @@ pub fn folder(root: &Path, mode: Folder) -> Plan {
 /// Denies everything by default: no network, no programs, no foreign Mach services, and no
 /// arbitrary reads or writes. Grants Apple Silicon Metal/IOSurface access, read-only access to
 /// Apple system libraries (plus any explicit `readonly_dirs` such as a signed `.app/Contents`),
-/// read/write access only inside `writable_dirs` (pipeline cache, Metal shader cache, optional
-/// trace or frame-capture folders), and only the explicitly named Mach `services`.
+/// read/write access only inside `writable_dirs` (per-VM pipeline archive, optional trace or
+/// frame-capture folders), and only the explicitly named Mach `services`.
 pub fn pvg_host(writable_dirs: &[PathBuf], readonly_dirs: &[PathBuf], services: &[String]) -> Plan {
+    pvg_host_with_extension_roots(writable_dirs, readonly_dirs, &[], services)
+}
+
+/// Like [`pvg_host`], additionally allowing `file-read-metadata` and literal-only
+/// `file-issue-extension` on each path in `extension_only_dirs` without granting any
+/// `file-read-data`, `file-write*`, or `subpath` extension access.
+///
+/// Used for Apple's Metal 4 binary archive staging directory
+/// (`<DARWIN_USER_CACHE_DIR>/<bundle-id>/com.apple.gpuarchiver`) so `Metal.framework` can issue an
+/// XPC sandbox extension to `com.apple.MTLCompilerService` while `guesthouse-pvg-host` itself
+/// cannot list, read, write, or self-consume extensions for any shared system cache directory.
+pub fn pvg_host_with_extension_roots(
+    writable_dirs: &[PathBuf],
+    readonly_dirs: &[PathBuf],
+    extension_only_dirs: &[PathBuf],
+    services: &[String],
+) -> Plan {
     let mut rules = vec![
         Rule::allow(Access::AnyRead, Place::Under("/System/Library".into())),
         Rule::allow(Access::AnyRead, Place::Under("/usr/lib".into())),
@@ -185,23 +202,93 @@ pub fn pvg_host(writable_dirs: &[PathBuf], readonly_dirs: &[PathBuf], services: 
         rules.push(Rule::allow(Access::AnyRead, Place::Under(dir.clone())));
     }
     for dir in writable_dirs {
-        // Allow `stat`/`lstat` on ancestor components so `NSFileManager` and Metal cache setup
+        // Allow `stat`/`lstat` on ancestor components so `NSFileManager` and Metal archive setup
         // can verify parent folders exist without reading or listing them.
-        for ancestor in dir.ancestors().skip(1) {
-            if !ancestor.as_os_str().is_empty() {
-                let rule = Rule::allow(Access::Stat, Place::Exactly(ancestor.to_path_buf()));
-                if !rules.contains(&rule) {
-                    rules.push(rule);
-                }
-            }
-        }
+        push_ancestor_stats(&mut rules, dir);
         rules.push(Rule::allow(Access::AnyRead, Place::Under(dir.clone())));
         rules.push(Rule::allow(Access::AnyWrite, Place::Under(dir.clone())));
         rules.push(Rule::allow(Access::IssueExtension, Place::Under(dir.clone())));
     }
+    for dir in extension_only_dirs {
+        push_ancestor_stats(&mut rules, dir);
+        push_unique(&mut rules, Rule::allow(Access::Stat, Place::Exactly(dir.clone())));
+        push_unique(&mut rules, Rule::allow(Access::IssueExtension, Place::Exactly(dir.clone())));
+    }
     rules.push(Rule::deny(Access::Metadata, Place::Anywhere));
     let services = if services.is_empty() { Services::None } else { Services::Only(services.to_vec()) };
     Plan { rules, metal: true, services, ..Plan::nothing() }
+}
+
+fn push_unique(rules: &mut Vec<Rule>, rule: Rule) {
+    if !rules.contains(&rule) {
+        rules.push(rule);
+    }
+}
+
+fn push_ancestor_stats(rules: &mut Vec<Rule>, path: &Path) {
+    for ancestor in path.ancestors().skip(1) {
+        if !ancestor.as_os_str().is_empty() {
+            push_unique(rules, Rule::allow(Access::Stat, Place::Exactly(ancestor.to_path_buf())));
+        }
+    }
+}
+
+/// Seatbelt plan for `swtpm` (virtual TPM 2.0 daemon), applied by `guesthouse-kosm-helper
+/// swtpm-jail` immediately before `execv(swtpm_bin, argv)`.
+///
+/// Denies everything by default: zero IP networking, zero `process-fork`, zero Mach service
+/// lookups, and zero arbitrary `process-exec` or filesystem access. Grants:
+/// - exact `process-exec`, read, and executable-mapping on resolved `swtpm_bin`;
+/// - read and executable-mapping on Apple system libraries (`/usr/lib`, `/System/Library`) and
+///   each resolved directory in `extra_read_dirs` (bundled `Frameworks` or Homebrew dylibs);
+/// - read on `state_dir` and write/create/unlink/mode operations strictly below `state_dir`;
+/// - exact local Unix socket bind, inbound accept, create/unlink, and `chmod` on `socket_path`;
+/// - exact create/write on `log_path`;
+/// - metadata-only `stat` on ancestor directories while denying ACL/flags/owner/xattr/setugid
+///   mutations globally.
+pub fn swtpm(
+    swtpm_bin: &Path,
+    state_dir: &Path,
+    socket_path: &Path,
+    log_path: &Path,
+    extra_read_dirs: &[&Path],
+) -> io::Result<Plan> {
+    let bin = super::resolve(swtpm_bin)?;
+    let state = super::resolve(state_dir)?;
+    let sock = super::resolve(socket_path)?;
+    let log = super::resolve(log_path)?;
+
+    let mut rules = Vec::with_capacity(16 + extra_read_dirs.len() * 3);
+    push_ancestor_stats(&mut rules, &bin);
+    push_ancestor_stats(&mut rules, &state);
+    push_ancestor_stats(&mut rules, &sock);
+    push_ancestor_stats(&mut rules, &log);
+
+    push_unique(&mut rules, Rule::allow(Access::Exec, Place::Exactly(bin.clone())));
+    push_unique(&mut rules, Rule::allow(Access::Read, Place::Exactly(bin.clone())));
+    push_unique(&mut rules, Rule::allow(Access::MapExecutable, Place::Exactly(bin)));
+
+    for dir in extra_read_dirs {
+        let resolved = super::resolve(dir)?;
+        push_ancestor_stats(&mut rules, &resolved);
+        push_unique(&mut rules, Rule::allow(Access::Read, Place::Under(resolved.clone())));
+        push_unique(&mut rules, Rule::allow(Access::MapExecutable, Place::Under(resolved)));
+    }
+
+    push_unique(&mut rules, Rule::allow(Access::Read, Place::Under(state.clone())));
+    push_unique(&mut rules, Rule::allow(Access::AnyWrite, Place::Below(state)));
+
+    push_unique(&mut rules, Rule::allow(Access::BindUnix, Place::Exactly(sock.clone())));
+    push_unique(&mut rules, Rule::allow(Access::AcceptUnix, Place::Exactly(sock.clone())));
+    push_unique(&mut rules, Rule::allow(Access::Stat, Place::Exactly(sock.clone())));
+    push_unique(&mut rules, Rule::allow(Access::Change, Place::Exactly(sock.clone())));
+    push_unique(&mut rules, Rule::allow(Access::WriteMode, Place::Exactly(sock)));
+
+    push_unique(&mut rules, Rule::allow(Access::Stat, Place::Exactly(log.clone())));
+    push_unique(&mut rules, Rule::allow(Access::WriteFile, Place::Exactly(log)));
+
+    rules.push(Rule::deny(Access::Metadata, Place::Anywhere));
+    Ok(Plan { rules, swtpm: true, ..Plan::nothing() })
 }
 
 #[cfg(test)]
@@ -286,6 +373,46 @@ mod tests {
                 .parameters
                 .iter()
                 .any(|(k, v)| k.starts_with("PATH") && v == bundle.as_os_str().as_encoded_bytes())
+        );
+
+        let gpuarch =
+            PathBuf::from("/private/var/folders/aa/bb/C/com.ruxn.guesthouse.pvg-host/com.apple.gpuarchiver");
+        let ext_profile = pvg_host_with_extension_roots(
+            std::slice::from_ref(&cache),
+            &[],
+            std::slice::from_ref(&gpuarch),
+            &["com.ruxn.guesthouse.framesync".into()],
+        )
+        .profile();
+        let g_param = ext_profile
+            .parameters
+            .iter()
+            .find(|(k, v)| k.starts_with("PATH") && v == gpuarch.as_os_str().as_encoded_bytes())
+            .map(|(k, _)| k.clone())
+            .expect("extension-only gpuarchiver param");
+        assert!(
+            ext_profile
+                .text
+                .contains(&format!("(allow file-read-metadata (literal (param \"{g_param}\")))\n"))
+        );
+        assert!(
+            ext_profile
+                .text
+                .contains(&format!("(allow file-issue-extension (literal (param \"{g_param}\")))\n"))
+        );
+        assert!(
+            !ext_profile.text.contains(&format!("(allow file-read* (subpath (param \"{g_param}\")))")),
+            "extension-only dir must never get file-read*"
+        );
+        assert!(
+            !ext_profile.text.contains(&format!("(allow file-write* (subpath (param \"{g_param}\")))")),
+            "extension-only dir must never get file-write*"
+        );
+        assert!(
+            !ext_profile
+                .text
+                .contains(&format!("(allow file-issue-extension (subpath (param \"{g_param}\")))")),
+            "extension-only dir must be literal-only, never subpath"
         );
     }
 
@@ -463,6 +590,71 @@ mod tests {
         }));
 
         assert!(audio_helper(&[Path::new("relative/audio-sup.sock")]).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn swtpm_confines_exec_state_socket_log_and_denies_ip_network() {
+        let dir = std::env::temp_dir().join(format!("gh-jail-swtpm-{}", std::process::id()));
+        let state_dir = dir.join("tpm (\"state\")");
+        let lib_dir = dir.join("Frameworks");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let bin = dir.join("swtpm");
+        std::fs::write(&bin, b"stub").unwrap();
+        let sock = dir.join("tpm.sock");
+        let log = dir.join("swtpm.log");
+
+        let plan = swtpm(&bin, &state_dir, &sock, &log, &[lib_dir.as_path(), lib_dir.as_path()]).unwrap();
+        assert!(plan.swtpm);
+        assert!(!plan.network);
+        assert!(!plan.net_helper);
+        assert!(!plan.programs);
+        assert!(!plan.others);
+        assert!(!plan.metal);
+        assert!(!plan.audio);
+        assert!(!plan.video_decode);
+        assert_eq!(plan.services, Services::None);
+
+        let profile = plan.profile();
+        assert!(profile.text.starts_with("(version 1)\n(deny default)\n"));
+        assert!(!profile.text.contains("tpm (\"state\")"), "paths must stay parameterized");
+        assert!(!profile.text.contains("(allow network*)"));
+        assert!(!profile.text.contains("process-fork"));
+        assert!(profile.text.contains("(allow process-exec (literal (param \"PATH"));
+        assert!(profile.text.contains("(allow file-map-executable (literal (param \"PATH"));
+        assert!(profile.text.contains("(allow network-bind (local unix-socket (literal (param \"PATH"));
+        assert!(profile.text.contains("(allow network-inbound (local unix-socket (literal (param \"PATH"));
+        assert!(profile.text.contains("(allow file-write-mode (literal (param \"PATH"));
+        assert!(profile.text.contains("(allow file-write-data file-write-create (literal (param \"PATH"));
+        assert!(profile.text.contains(
+            "(deny file-write-acl file-write-flags file-write-owner file-write-xattr file-write-setugid)\n"
+        ));
+        assert!(
+            profile.text.contains(r#"(allow file-read* (subpath "/System/Library") (subpath "/usr/lib")"#)
+        );
+        assert!(profile.text.contains(r#"(subpath "/System/Volumes/Preboot/Cryptexes/OS")"#));
+
+        let real_bin = std::fs::canonicalize(&bin).unwrap();
+        let real_dir = std::fs::canonicalize(&dir).unwrap();
+        assert!(
+            profile
+                .parameters
+                .iter()
+                .any(|(k, v)| k.starts_with("PATH") && v == real_bin.as_os_str().as_encoded_bytes())
+        );
+        assert!(profile.parameters.iter().any(|(k, v)| {
+            k.starts_with("PATH") && v == real_dir.join("tpm.sock").as_os_str().as_encoded_bytes()
+        }));
+        assert!(profile.parameters.iter().any(|(k, v)| {
+            k.starts_with("PATH") && v == real_dir.join("swtpm.log").as_os_str().as_encoded_bytes()
+        }));
+
+        assert!(swtpm(Path::new("relative/swtpm"), &state_dir, &sock, &log, &[]).is_err());
+        assert!(swtpm(&bin, Path::new("relative/tpm"), &sock, &log, &[]).is_err());
+        assert!(swtpm(&bin, &state_dir, Path::new("relative/tpm.sock"), &log, &[]).is_err());
+        assert!(swtpm(&bin, &state_dir, &sock, Path::new("relative/swtpm.log"), &[]).is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

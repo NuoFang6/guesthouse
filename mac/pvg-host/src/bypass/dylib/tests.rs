@@ -181,11 +181,30 @@ fn per_vm_pipeline_archive_isolation_traversal_fallback_and_dev_override() {
         "/tmp/support-root/kosm/machines/lane2/kosm-pipelines.mtl4archive"
     );
 
-    // Path-traversal VM ID is sanitized to "default", staying strictly inside kosm/machines/.
-    let (arc_trav, dir_trav) = resolve_archive_with(None, Some(support), "../../etc");
-    assert_eq!(dir_trav, Some(support.join("kosm/machines/default")));
+    // Path-traversal and unusual VM IDs hash deterministically to distinct `vm-<16hex>` folders
+    // strictly inside `kosm/machines/` rather than colliding on `default` (`SEC-W3D-04`).
+    let (arc_trav_a, dir_trav_a) = resolve_archive_with(None, Some(support), "../../etc");
+    let (arc_trav_b, dir_trav_b) = resolve_archive_with(None, Some(support), "../../var");
+    let dir_trav_a = dir_trav_a.expect("hashed traversal dir A");
+    let dir_trav_b = dir_trav_b.expect("hashed traversal dir B");
+    assert_eq!(dir_trav_a.parent(), Some(support.join("kosm/machines").as_path()));
+    assert_eq!(dir_trav_b.parent(), Some(support.join("kosm/machines").as_path()));
+    assert_ne!(dir_trav_a, dir_trav_b);
+    assert!(dir_trav_a.file_name().unwrap().to_str().unwrap().starts_with("vm-"));
     assert_eq!(
-        arc_trav.unwrap().to_str().unwrap(),
+        arc_trav_a.unwrap().to_str().unwrap(),
+        dir_trav_a.join("kosm-pipelines.mtl4archive").to_str().unwrap()
+    );
+    assert_eq!(
+        arc_trav_b.unwrap().to_str().unwrap(),
+        dir_trav_b.join("kosm-pipelines.mtl4archive").to_str().unwrap()
+    );
+
+    // Only a completely empty VM ID falls back to `default`.
+    let (arc_empty, dir_empty) = resolve_archive_with(None, Some(support), "");
+    assert_eq!(dir_empty, Some(support.join("kosm/machines/default")));
+    assert_eq!(
+        arc_empty.unwrap().to_str().unwrap(),
         "/tmp/support-root/kosm/machines/default/kosm-pipelines.mtl4archive"
     );
 

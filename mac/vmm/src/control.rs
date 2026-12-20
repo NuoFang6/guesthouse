@@ -3,9 +3,11 @@
 //! `timeout = NULL` when idle -> 0 idle wakeups/s), supporting non-blocking multi-client
 //! multiplexing, persistent input sessions with per-client held-key cleanup on disconnect,
 //! `0600` socket permissions, `getpeereid()` peer-UID enforcement, and offloaded blocking
-//! barrier RPCs (`stop`/`cont`) so slow operations never starve `status`/`quit`.
+//! barrier/media RPCs (`stop`/`cont`/`disc_change`/`disc_eject`) so slow operations never starve
+//! `status`/`quit`.
 
 pub mod input;
+mod ops;
 mod scm;
 #[cfg(test)]
 mod tests;
@@ -26,6 +28,8 @@ use serde_json::{Value, json};
 
 use input::is_stateful_button;
 pub use input::{MAX_INPUT_EVENTS_PER_RPC, parse_send_input_events, qcode_to_evdev};
+use ops::{OpRequest, PendingReply, is_offloaded_op, spawn_op_worker};
+pub use ops::{dispatch_rpc, dispatch_rpc_with_fd};
 
 use crate::traits::{VmControlTarget, VmmInputEvent};
 
@@ -37,18 +41,6 @@ pub const MAX_CLIENTS: usize = 16;
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum queued outgoing bytes per client before disconnecting a stalled reader.
 const MAX_WRITE_BUF_BYTES: usize = 256 * 1024;
-
-struct OpRequest {
-    client_id: u64,
-    fd: RawFd,
-    req: Value,
-}
-
-struct PendingReply {
-    client_id: u64,
-    fd: RawFd,
-    bytes: Vec<u8>,
-}
 
 struct ClientConn {
     id: u64,
@@ -168,29 +160,15 @@ impl ControlServer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let pending_replies = Arc::new(Mutex::new(Vec::<PendingReply>::new()));
-        let (op_tx, op_rx) = mpsc::sync_channel::<OpRequest>(MAX_CLIENTS);
-
-        let op_target = Arc::clone(&target);
-        let op_replies = Arc::clone(&pending_replies);
-        let op_wake = Arc::clone(&wake_write);
-        let op_handle = thread::Builder::new()
-            .name("vmm-control-op".into())
-            .spawn(move || {
-                while let Ok(item) = op_rx.recv() {
-                    let (reply, _) = dispatch_rpc(&item.req, op_target.as_ref());
-                    let mut bytes = reply.to_string().into_bytes();
-                    bytes.push(b'\n');
-                    op_replies.lock().unwrap_or_else(|e| e.into_inner()).push(PendingReply {
-                        client_id: item.client_id,
-                        fd: item.fd,
-                        bytes,
-                    });
-                    wake_pipe(&op_wake);
-                }
-            })
-            .inspect_err(|_| {
-                let _ = fs::remove_file(&socket_path);
-            })?;
+        let (op_tx, op_handle) = spawn_op_worker(
+            Arc::clone(&target),
+            Arc::clone(&stop),
+            Arc::clone(&pending_replies),
+            Arc::clone(&wake_write),
+        )
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&socket_path);
+        })?;
 
         let stop_t = Arc::clone(&stop);
         let handle = match thread::Builder::new().name("vmm-control".into()).spawn(move || {
@@ -358,7 +336,7 @@ fn kq_ctl(kq: RawFd, fd: RawFd, filter: i16, flags: u16) -> bool {
 }
 
 #[inline]
-fn wake_pipe(fd: &OwnedFd) {
+pub(super) fn wake_pipe(fd: &OwnedFd) {
     let one = [1u8; 1];
     // SAFETY: non-blocking write of 1 byte to owned wake pipe end.
     let _ = unsafe { libc::write(fd.as_raw_fd(), one.as_ptr().cast(), 1) };
@@ -711,14 +689,21 @@ fn process_buffered_lines(
             }
         };
 
-        if matches!(req["op"].as_str(), Some("stop" | "cont")) {
-            drop(attached_fd);
-            match op_tx.try_send(OpRequest { client_id: client.id, fd, req }) {
+        if is_offloaded_op(&req) {
+            let op_fd = if req["op"].as_str() == Some("disc_change") && req["use_fd"].as_bool() == Some(true)
+            {
+                attached_fd
+            } else {
+                drop(attached_fd);
+                None
+            };
+            match op_tx.try_send(OpRequest { client_id: client.id, fd, req, attached_fd: op_fd }) {
                 Ok(()) => {
                     client.in_flight = true;
                     break;
                 }
-                Err(_) => {
+                Err(err) => {
+                    drop(err);
                     let _ = client.queue_json(&json!({"ok": false, "error": "control op queue busy"}));
                     continue;
                 }
@@ -824,101 +809,5 @@ fn flush_client_writes(
     }
     if invoke_quit {
         target.quit();
-    }
-}
-
-fn ok_or_err(res: Result<(), String>) -> (Value, bool) {
-    match res {
-        Ok(()) => (json!({"ok": true}), false),
-        Err(err) => (json!({"ok": false, "error": err}), false),
-    }
-}
-
-/// Dispatch one parsed JSON-RPC object against `target`. Returns `(reply_json, invoke_quit_after_reply)`.
-pub fn dispatch_rpc(req: &Value, target: &dyn VmControlTarget) -> (Value, bool) {
-    dispatch_rpc_with_fd(req, None, target)
-}
-
-/// Dispatch one parsed JSON-RPC object with an optional accompanying `SCM_RIGHTS` descriptor.
-///
-/// Any unexpected FD attached to an RPC other than `disc_change` with `use_fd: true` is closed
-/// immediately before executing the command.
-pub fn dispatch_rpc_with_fd(
-    req: &Value,
-    attached_fd: Option<OwnedFd>,
-    target: &dyn VmControlTarget,
-) -> (Value, bool) {
-    let Some(op) = req["op"].as_str() else {
-        drop(attached_fd);
-        return (json!({"ok": false, "error": "missing 'op' field"}), false);
-    };
-    if op == "disc_change" && req["use_fd"].as_bool() == Some(true) {
-        let force = req["force"].as_bool().unwrap_or(false);
-        return match attached_fd {
-            Some(fd) => ok_or_err(target.change_disc_fd(fd, force).map_err(|e| e.to_string())),
-            None => (
-                json!({"ok": false, "error": "disc_change with use_fd=true requires an SCM_RIGHTS file descriptor"}),
-                false,
-            ),
-        };
-    }
-    // Close any unexpected FD immediately on all non-FD-passing RPCs.
-    drop(attached_fd);
-
-    match op {
-        "status" => {
-            let st = target.status();
-            let mut reply = st.to_rpc_json();
-            reply["cpus"] = json!(st.total_vcpus);
-            reply["tso"] = json!(target.tso_enabled());
-            let (sandbox_state, sandbox_reasons) = target.sandbox_status();
-            reply["sandbox"] = json!(sandbox_state);
-            if !sandbox_reasons.is_empty() {
-                reply["sandbox_reasons"] = json!(sandbox_reasons);
-            }
-            (reply, false)
-        }
-        "stop" => ok_or_err(target.stop()),
-        "cont" => ok_or_err(target.cont()),
-        "powerdown" => ok_or_err(target.powerdown()),
-        "reset" => ok_or_err(target.reset()),
-        "quit" => (json!({"ok": true}), true),
-        "send_key" => match req["qcode"].as_str() {
-            Some(qcode) => ok_or_err(target.send_key(qcode)),
-            None => (json!({"ok": false, "error": "missing 'qcode' field"}), false),
-        },
-        "send_input" => match parse_send_input_events(req) {
-            Ok(events) if events.is_empty() => (json!({"ok": true}), false),
-            Ok(events) => ok_or_err(target.send_input(&events)),
-            Err(err) => (json!({"ok": false, "error": err}), false),
-        },
-        "blockstats" => (target.block_stats().to_rpc_json(), false),
-        "audio_mixer" => {
-            let desired = match (req.get("level"), req.get("muted")) {
-                (Some(lv), Some(mu)) => {
-                    match (lv.as_u64().and_then(|v| u8::try_from(v).ok()), mu.as_bool()) {
-                        (Some(l), Some(m)) => Some((l, m)),
-                        _ => return (json!({"ok": false, "error": "invalid level or muted value"}), false),
-                    }
-                }
-                (None, None) => None,
-                _ => {
-                    return (
-                        json!({"ok": false, "error": "audio_mixer requires both level and muted"}),
-                        false,
-                    );
-                }
-            };
-            match target.audio_mixer(desired) {
-                Ok((level, muted)) => (json!({"ok": true, "level": level, "muted": muted}), false),
-                Err(err) => (json!({"ok": false, "error": err}), false),
-            }
-        }
-        "accel_stats" => (target.accel_stats().to_rpc_json(), false),
-        "disc_change" => {
-            ok_or_err(target.change_disc(req["path"].as_str(), req["force"].as_bool().unwrap_or(false)))
-        }
-        "disc_eject" => ok_or_err(target.eject_disc()),
-        other => (json!({"ok": false, "error": format!("unknown op: {other}")}), false),
     }
 }

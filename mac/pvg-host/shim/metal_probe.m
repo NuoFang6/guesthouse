@@ -6,11 +6,34 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+typedef void (*mtl_set_shader_cache_path_fn)(CFStringRef path);
+
+// Redirects Metal's per-process shader, frontend modules, and gpuarchiver caches to `cache_dir`
+// via Metal.framework's `MTLSetShaderCachePath` when exported. Must be called strictly before
+// `MTLCreateSystemDefaultDevice()` so `dispatch_once` cache paths bind to `cache_dir`.
+bool
+pvg_set_metal_shader_cache_path(const char *cache_dir)
+{
+   if (!cache_dir || !cache_dir[0])
+      return false;
+   mtl_set_shader_cache_path_fn fn =
+      (mtl_set_shader_cache_path_fn)dlsym(RTLD_DEFAULT, "MTLSetShaderCachePath");
+   if (!fn)
+      return false;
+   CFStringRef cf_path = CFStringCreateWithFileSystemRepresentation(kCFAllocatorDefault, cache_dir);
+   if (!cf_path)
+      return false;
+   fn(cf_path);
+   CFRelease(cf_path);
+   return true;
+}
 
 static void
 set_err(char *err, size_t err_len, NSString *msg)

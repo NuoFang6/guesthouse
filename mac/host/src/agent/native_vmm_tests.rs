@@ -19,20 +19,34 @@ while True:
 "#;
 
 const FAKE_KOSM_HELPER_SCRIPT: &str = r#"#!/usr/bin/python3
-import os, signal, sys, time
+import os, signal, socket, sys, time
 args = sys.argv[1:]
 subcmd = args[0] if args else "unknown"
 with open(f"fake-{subcmd}.args", "w", encoding="utf-8") as f:
     for a in args:
         f.write(a + "\n")
 created = []
+sockets = []
 for flag in ("--sock", "--mic-sock"):
     if flag in args:
         p = args[args.index(flag) + 1]
-        with open(p, "w", encoding="utf-8") as f:
-            f.write("")
+        if subcmd == "swtpm-jail" and flag == "--sock":
+            if os.path.exists(p):
+                os.unlink(p)
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.bind(p)
+            s.listen(4)
+            sockets.append(s)
+        else:
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("")
         created.append(p)
 def cleanup(*_):
+    for s in sockets:
+        try:
+            s.close()
+        except OSError:
+            pass
     for p in created:
         try:
             os.unlink(p)
@@ -401,6 +415,14 @@ fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus(
             tpm_emitted.windows(2).any(|w| w[0] == "--tpm-socket" && w[1].ends_with("/tpm.sock")),
             "expected --tpm-socket in {tpm_emitted:?}"
         );
+        let jail_args: Vec<String> = fs::read_to_string(tpm_run.join("fake-swtpm-jail.args"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(jail_args.first().map(String::as_str), Some("swtpm-jail"), "{jail_args:?}");
+        assert!(jail_args.iter().any(|a| a == "--bin"), "{jail_args:?}");
+        assert!(jail_args.iter().any(|a| a == "--"), "{jail_args:?}");
         assert!(
             agent.handle(r#"{"v":1,"id":5,"op":"shutdown","machine":"win11-tpm"}"#).contains(r#""ok":true"#)
         );
@@ -847,4 +869,102 @@ fn agent_refuses_native_start_when_kosm_helper_missing_for_nat_sound_or_virtiofs
         agent.handle(r#"{"v":1,"id":5,"op":"shutdown","machine":"offline-clean"}"#).contains(r#""ok":true"#)
     );
     wait_for_state(&rx, "offline-clean", "off");
+}
+
+#[test]
+fn agent_persists_windows_promotion_ratchet_and_enforces_require_confinement() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let machines = dir.path().join("Machines");
+    let helpers = dir.path().join("Helpers");
+    fs::create_dir_all(&helpers).unwrap();
+    install_fake_native_bundle(&helpers, true);
+
+    let make_win = |id: &str, vmm: &str, require_confinement: bool| {
+        let vm = machines.join(id);
+        fs::create_dir_all(&vm).unwrap();
+        fs::write(vm.join("disk.img"), vec![0x44u8; 65_536]).unwrap();
+        fs::write(vm.join("code.fd"), b"uefi-code").unwrap();
+        fs::write(vm.join("vars.fd"), b"uefi-vars").unwrap();
+        fs::write(vm.join("kosmfb.rom"), b"rom").unwrap();
+        fs::write(
+            vm.join(store::MACHINE_FILE),
+            serde_json::json!({
+                "name": id,
+                "kind": "windows",
+                "cores": 4,
+                "memory_mb": 4096,
+                "disk": "disk.img",
+                "firmware_code": "code.fd",
+                "firmware_vars": "vars.fd",
+                "vmm": vmm,
+                "require_confinement": require_confinement
+            })
+            .to_string(),
+        )
+        .unwrap();
+        vm
+    };
+
+    let ratchet_vm = make_win("win-ratchet", "guesthouse-vmm", false);
+    let _confined_auto = make_win("win-confined-auto", "auto", true);
+    let _confined_qemu = make_win("win-confined-qemu", "qemu", true);
+
+    let agent = Agent::new(Config {
+        machines: machines.clone(),
+        qemu: Some(helpers.join("qemu-system-aarch64")),
+        rmhost: None,
+        pvg_host: Some(helpers.join("guesthouse-pvg-host")),
+        share: None,
+        vdec: None,
+        install: InstallConfig::default(),
+        signed: false,
+        shutdown_timeout: Duration::from_secs(5),
+        second_press_after: Duration::from_secs(2),
+        start_timeout: Duration::from_secs(10),
+    });
+    let (tx, rx) = mpsc::channel();
+    let _sub = agent.subscribe(tx);
+
+    // 1. Starting Windows on guesthouse-vmm persists kosm-bus-ready (0600) monotonically.
+    let marker = ratchet_vm.join(crate::vmm::VmmRoutingContext::WINDOWS_KOSM_BUS_MARKER);
+    assert!(!marker.exists());
+    let r1: serde_json::Value =
+        serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"start","machine":"win-ratchet"}"#))
+            .unwrap();
+    assert_eq!(r1["ok"], true, "{r1}");
+    wait_for_state(&rx, "win-ratchet", "running");
+    assert_eq!(fs::symlink_metadata(&marker).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(
+        agent.handle(r#"{"v":1,"id":2,"op":"shutdown","machine":"win-ratchet"}"#).contains(r#""ok":true"#)
+    );
+    wait_for_state(&rx, "win-ratchet", "off");
+
+    // 2. Switching to vmm=auto and reporting an older driver (0.3.1) still launches guesthouse-vmm.
+    store::set_vmm(&machines, "win-ratchet", crate::vmm::VmmPreference::Auto).unwrap();
+    crate::driver_version::record_reported(&ratchet_vm, "0.3.1").unwrap();
+    let r2: serde_json::Value =
+        serde_json::from_str(&agent.handle(r#"{"v":1,"id":3,"op":"start","machine":"win-ratchet"}"#))
+            .unwrap();
+    assert_eq!(r2["ok"], true, "{r2}");
+    wait_for_state(&rx, "win-ratchet", "running");
+    assert_eq!(
+        crate::vmm::detect_kind(&store::run_folder(&machines, "win-ratchet")),
+        crate::vmm::VmmKind::GuesthouseVmm
+    );
+    assert!(
+        agent.handle(r#"{"v":1,"id":4,"op":"shutdown","machine":"win-ratchet"}"#).contains(r#""ok":true"#)
+    );
+    wait_for_state(&rx, "win-ratchet", "off");
+
+    // 3. require_confinement=true refuses QEMU fallback for Windows without drivers and explicit QEMU.
+    for (req_id, vm_id) in [(5, "win-confined-auto"), (6, "win-confined-qemu")] {
+        let reply: serde_json::Value = serde_json::from_str(
+            &agent.handle(&format!(r#"{{"v":1,"id":{req_id},"op":"start","machine":"{vm_id}"}}"#)),
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], false, "{vm_id} must refuse unconfined QEMU: {reply}");
+        let err = reply["error"].as_str().unwrap_or_default();
+        assert!(err.contains("require_confinement=true"), "{vm_id}: unexpected error '{err}'");
+        assert!(!store::run_folder(&machines, vm_id).join("fake-vmm.args").exists());
+    }
 }

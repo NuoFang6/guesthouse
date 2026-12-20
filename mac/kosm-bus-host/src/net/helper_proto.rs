@@ -24,6 +24,12 @@ pub(crate) const NET_SUP_MSG_BYTES: usize = 32;
 /// `[shm_fd, irq_wr_fd, tx_db_rd_0..nq, rx_db_rd_0..nq]` = `2 + 2 * 4 = 10`.
 pub(crate) const NET_SUP_MAX_FDS: usize = 2 + 2 * (KOSM_NET_MAX_QUEUES as usize);
 
+/// VMM-side client `SCM_RIGHTS` receive buffer capacity: accommodates up to 256 descriptors
+/// (`CMSG_SPACE(256 * sizeof(int))` ~= 1040 B, matching XNU's per-message descriptor burst limit)
+/// so adversarial descriptor bursts are received untruncated and closed cleanly without leaking.
+pub(crate) const CLIENT_SCM_RIGHTS_MAX_FDS: usize = 256;
+const CLIENT_CMSG_BUF_BYTES: usize = 1056;
+
 // Request opcodes (VMM -> NetHelper)
 pub(crate) const NET_REQ_HELLO: u16 = 1;
 pub(crate) const NET_REQ_RESET: u16 = 2;
@@ -478,7 +484,29 @@ pub(crate) enum RecvMsgOutcome {
     FatalCtrunc,
 }
 
-/// Receives up to `dst.len()` bytes plus any `SCM_RIGHTS` FDs.
+#[cfg(test)]
+pub(crate) fn open_fd_count() -> usize {
+    let pid = std::process::id() as c_int;
+    // SAFETY: querying required buffer size for this process's FD table.
+    let needed = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    assert!(needed > 0, "proc_pidinfo(PROC_PIDLISTFDS) size query failed: {}", io::Error::last_os_error());
+    let cap = (needed as usize / size_of::<ProcFdInfo>()) + 64;
+    let mut infos = vec![ProcFdInfo::default(); cap];
+    // SAFETY: `infos` has space for `cap` `ProcFdInfo` entries.
+    let bytes = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDLISTFDS,
+            0,
+            infos.as_mut_ptr().cast(),
+            (infos.len() * size_of::<ProcFdInfo>()) as c_int,
+        )
+    };
+    assert!(bytes > 0, "proc_pidinfo(PROC_PIDLISTFDS) read failed: {}", io::Error::last_os_error());
+    bytes as usize / size_of::<ProcFdInfo>()
+}
+
+/// Receives up to `dst.len()` bytes plus any `SCM_RIGHTS` FDs for the helper server.
 ///
 /// Immediately wraps every received FD in `OwnedFd` with `FD_CLOEXEC` set and drops all
 /// received FDs on `MSG_CTRUNC`, overflow, or EOF so no descriptor can ever leak.
@@ -489,16 +517,41 @@ pub(crate) fn recv_msg_with_fds(
     dst: &mut [u8],
     max_fds: usize,
 ) -> io::Result<RecvMsgOutcome> {
+    // SAFETY: pure arithmetic checking `NET_SUP_MAX_FDS` fits in the server control buffer.
+    debug_assert!(
+        (unsafe { libc::CMSG_SPACE((NET_SUP_MAX_FDS * size_of::<c_int>()) as libc::c_uint) } as usize) <= 64
+    );
+    recv_msg_with_fds_buf::<64>(sock_fd, dst, max_fds)
+}
+
+/// VMM-side client receive helper sized for up to [`CLIENT_SCM_RIGHTS_MAX_FDS`] (256)
+/// `SCM_RIGHTS` descriptors so adversarial bursts from a compromised helper are received
+/// without `MSG_CTRUNC` and immediately closed on FD-budget violation. Still returns
+/// [`RecvMsgOutcome::FatalCtrunc`] if `MSG_CTRUNC` ever occurs.
+pub(crate) fn recv_msg_with_fds_client(
+    sock_fd: RawFd,
+    dst: &mut [u8],
+    max_fds: usize,
+) -> io::Result<RecvMsgOutcome> {
+    // SAFETY: pure arithmetic checking 256 FDs fit in the client control buffer.
+    debug_assert!(
+        (unsafe { libc::CMSG_SPACE((CLIENT_SCM_RIGHTS_MAX_FDS * size_of::<c_int>()) as libc::c_uint) }
+            as usize)
+            <= CLIENT_CMSG_BUF_BYTES
+    );
+    recv_msg_with_fds_buf::<CLIENT_CMSG_BUF_BYTES>(sock_fd, dst, max_fds)
+}
+
+fn recv_msg_with_fds_buf<const CTRL_BYTES: usize>(
+    sock_fd: RawFd,
+    dst: &mut [u8],
+    max_fds: usize,
+) -> io::Result<RecvMsgOutcome> {
     let mut iov = libc::iovec { iov_base: dst.as_mut_ptr().cast(), iov_len: dst.len() };
 
     #[repr(C, align(8))]
-    struct CmsgBuf([u8; 64]);
-    let mut ctrl = CmsgBuf([0u8; 64]);
-    // SAFETY: pure compile-time-like arithmetic checking `NET_SUP_MAX_FDS` fits in `CmsgBuf`.
-    debug_assert!(
-        (unsafe { libc::CMSG_SPACE((NET_SUP_MAX_FDS * size_of::<c_int>()) as libc::c_uint) } as usize)
-            <= size_of::<CmsgBuf>()
-    );
+    struct CmsgBuf<const N: usize>([u8; N]);
+    let mut ctrl = CmsgBuf([0u8; CTRL_BYTES]);
 
     // SAFETY: zero-initializing `msghdr` before populating stack buffers.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -522,8 +575,8 @@ pub(crate) fn recv_msg_with_fds(
         }
     };
 
-    let ctrl_start = msg.msg_control as usize;
-    let ctrl_end = ctrl_start.saturating_add(msg.msg_controllen as usize);
+    let ctrl_start = ctrl.0.as_ptr() as usize;
+    let ctrl_end = ctrl_start.saturating_add((msg.msg_controllen as usize).min(ctrl.0.len()));
     let mut fds = Vec::new();
     // SAFETY: iterating valid control messages filled by kernel inside `ctrl.0`.
     let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
@@ -537,12 +590,13 @@ pub(crate) fn recv_msg_with_fds(
         // SAFETY: `cmsg` is a valid aligned pointer returned by `CMSG_FIRSTHDR`/`CMSG_NXTHDR`.
         let (level, ty, len) = unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type, (*cmsg).cmsg_len as usize) };
         if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS && len >= hdr_len {
+            // SAFETY: `CMSG_DATA(cmsg)` points to packed `c_int` descriptors inside `ctrl.0`.
+            let data = unsafe { libc::CMSG_DATA(cmsg) };
             // Clamp to `ctrl_end`: on XNU `MSG_CTRUNC`, `cmsg_len` preserves the untruncated
             // byte length even when `msg_controllen` truncated the buffer.
-            let avail_bytes = (ctrl_end - cmsg_addr).min(len);
-            let count = avail_bytes.saturating_sub(hdr_len) / size_of::<c_int>();
-            // SAFETY: `CMSG_DATA(cmsg)` points to `count` packed `c_int` descriptors inside `ctrl.0`.
-            let data = unsafe { libc::CMSG_DATA(cmsg) };
+            let cmsg_end = cmsg_addr.saturating_add(len).min(ctrl_end);
+            let avail_bytes = cmsg_end.saturating_sub(data as usize);
+            let count = avail_bytes / size_of::<c_int>();
             for i in 0..count {
                 let mut raw_fd: c_int = -1;
                 // SAFETY: reading one unaligned `c_int` FD strictly inside `ctrl[..msg_controllen]`.
@@ -562,7 +616,7 @@ pub(crate) fn recv_msg_with_fds(
                 }
             }
         }
-        if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+        if cmsg_addr.saturating_add(len) > ctrl_end || (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
             break;
         }
         // SAFETY: advancing to next cmsg inside `msg`.
@@ -640,7 +694,8 @@ pub(crate) fn send_frame_timeout(
     }
 }
 
-/// Receives one complete 32-byte control frame (and up to `max_fds` FDs) within `timeout`.
+/// Receives one complete 32-byte control frame (and up to `max_fds` FDs) within `timeout`
+/// using the 256-FD VMM-side client receive buffer.
 pub(crate) fn recv_frame_timeout(
     sock_fd: RawFd,
     max_fds: usize,
@@ -657,7 +712,7 @@ pub(crate) fn recv_frame_timeout(
             return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out reading net helper frame"));
         }
         let remaining_fd_budget = max_fds.saturating_sub(fds.len());
-        match recv_msg_with_fds(sock_fd, &mut buf[used..], remaining_fd_budget)? {
+        match recv_msg_with_fds_client(sock_fd, &mut buf[used..], remaining_fd_budget)? {
             RecvMsgOutcome::WouldBlock => continue,
             RecvMsgOutcome::Eof => {
                 return Err(io::Error::new(

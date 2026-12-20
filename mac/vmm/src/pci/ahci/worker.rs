@@ -153,15 +153,30 @@ impl AhciWorker {
         Ok(Self { queue, shutdown_flag, handle: Some(handle) })
     }
 
-    pub(super) fn enqueue(&self, job: AsyncReadJob) -> Result<(), AsyncReadJob> {
+    pub(super) fn enqueue(&self, shared: &AhciShared, job: AsyncReadJob) -> Result<(), AsyncReadJob> {
         let (lock, cv) = &*self.queue;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if q.shutdown || q.jobs.len() >= MAX_PENDING_JOBS {
+        if q.shutdown {
+            return Err(job);
+        }
+        if q.jobs.len() >= MAX_PENDING_JOBS {
+            retain_live_jobs(&mut q.jobs, shared);
+        }
+        if q.jobs.len() >= MAX_PENDING_JOBS {
             return Err(job);
         }
         q.jobs.push_back(job);
         cv.notify_one();
         Ok(())
+    }
+
+    /// Purge only queued jobs whose generation no longer matches their port's current `io_gen`.
+    ///
+    /// Never discards jobs belonging to the current generation and never stops the worker thread.
+    pub(super) fn purge_stale_jobs(&self, shared: &AhciShared) {
+        let (lock, _) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        retain_live_jobs(&mut q.jobs, shared);
     }
 
     /// Signal the worker thread to abort remaining chunks and join it cleanly.
@@ -204,14 +219,35 @@ fn worker_loop(
             }
         };
 
-        if let Some(follow_up) = execute_async_job(&shared, job, &mut io_buf, &shutdown_flag) {
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !q.shutdown && q.jobs.len() < MAX_PENDING_JOBS {
-                q.jobs.push_back(follow_up);
-                cv.notify_one();
+        let mut pending = Some(job);
+        while let Some(cur) = pending {
+            if let Some(follow_up) = execute_async_job(&shared, cur, &mut io_buf, &shutdown_flag) {
+                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if q.shutdown {
+                    break;
+                }
+                if q.jobs.len() >= MAX_PENDING_JOBS {
+                    retain_live_jobs(&mut q.jobs, &shared);
+                }
+                if q.jobs.len() < MAX_PENDING_JOBS {
+                    q.jobs.push_back(follow_up);
+                    cv.notify_one();
+                    pending = None;
+                } else {
+                    // Defensive fallback: never silently drop a live-generation follow-up job
+                    // while its `in_flight_mask` bit is set.
+                    drop(q);
+                    pending = Some(follow_up);
+                }
+            } else {
+                pending = None;
             }
         }
     }
+}
+
+fn retain_live_jobs(jobs: &mut VecDeque<AsyncReadJob>, shared: &AhciShared) {
+    jobs.retain(|job| shared.port_io_gen[job.port_idx].load(Ordering::Acquire) == job.io_gen);
 }
 
 /// Execute one [`AsyncReadJob`] without holding `HbaState` during ISO file I/O, then commit the

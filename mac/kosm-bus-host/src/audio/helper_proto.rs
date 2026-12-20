@@ -20,6 +20,12 @@ pub(super) const ASUP_VERSION: u16 = 1;
 pub(super) const ASUP_MSG_BYTES: usize = 24;
 pub(super) const ASUP_HELLO_FDS: usize = 4;
 
+/// VMM-side client `SCM_RIGHTS` receive buffer capacity: accommodates up to 256 descriptors
+/// (`CMSG_SPACE(256 * sizeof(int))` ~= 1040 B, matching XNU's per-message descriptor burst limit)
+/// so adversarial descriptor bursts are received untruncated and closed cleanly without leaking.
+pub(super) const CLIENT_SCM_RIGHTS_MAX_FDS: usize = 256;
+const CLIENT_CMSG_BUF_BYTES: usize = 1056;
+
 // Request opcodes (VMM -> AudioHelper)
 pub(super) const ASUP_REQ_HELLO: u16 = 1;
 pub(super) const ASUP_REQ_MIXER_GET: u16 = 2;
@@ -526,7 +532,29 @@ pub(super) enum RecvMsgOutcome {
     FatalCtrunc,
 }
 
-/// Receives up to `dst.len()` bytes plus any `SCM_RIGHTS` FDs.
+#[cfg(test)]
+pub(super) fn open_fd_count() -> usize {
+    let pid = std::process::id() as c_int;
+    // SAFETY: querying required buffer size for this process's FD table.
+    let needed = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    assert!(needed > 0, "proc_pidinfo(PROC_PIDLISTFDS) size query failed: {}", io::Error::last_os_error());
+    let cap = (needed as usize / size_of::<ProcFdInfo>()) + 64;
+    let mut infos = vec![ProcFdInfo::default(); cap];
+    // SAFETY: `infos` has space for `cap` `ProcFdInfo` entries.
+    let bytes = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDLISTFDS,
+            0,
+            infos.as_mut_ptr().cast(),
+            (infos.len() * size_of::<ProcFdInfo>()) as c_int,
+        )
+    };
+    assert!(bytes > 0, "proc_pidinfo(PROC_PIDLISTFDS) read failed: {}", io::Error::last_os_error());
+    bytes as usize / size_of::<ProcFdInfo>()
+}
+
+/// Receives up to `dst.len()` bytes plus any `SCM_RIGHTS` FDs for the helper server.
 ///
 /// Immediately wraps every received FD in `OwnedFd` with `FD_CLOEXEC` and drops all received FDs
 /// on `MSG_CTRUNC`, overflow, or EOF so no descriptor can leak.
@@ -535,11 +563,37 @@ pub(super) fn recv_msg_with_fds(
     dst: &mut [u8],
     max_fds: usize,
 ) -> io::Result<RecvMsgOutcome> {
+    recv_msg_with_fds_buf::<128>(sock_fd, dst, max_fds)
+}
+
+/// VMM-side client receive helper sized for up to [`CLIENT_SCM_RIGHTS_MAX_FDS`] (256)
+/// `SCM_RIGHTS` descriptors so adversarial bursts from a compromised audio helper are received
+/// untruncated and closed cleanly before disconnecting. Still returns
+/// [`RecvMsgOutcome::FatalCtrunc`] if `MSG_CTRUNC` ever occurs.
+pub(super) fn recv_msg_with_fds_client(
+    sock_fd: RawFd,
+    dst: &mut [u8],
+    max_fds: usize,
+) -> io::Result<RecvMsgOutcome> {
+    // SAFETY: pure arithmetic checking 256 FDs fit in the client control buffer.
+    debug_assert!(
+        (unsafe { libc::CMSG_SPACE((CLIENT_SCM_RIGHTS_MAX_FDS * size_of::<c_int>()) as libc::c_uint) }
+            as usize)
+            <= CLIENT_CMSG_BUF_BYTES
+    );
+    recv_msg_with_fds_buf::<CLIENT_CMSG_BUF_BYTES>(sock_fd, dst, max_fds)
+}
+
+fn recv_msg_with_fds_buf<const CTRL_BYTES: usize>(
+    sock_fd: RawFd,
+    dst: &mut [u8],
+    max_fds: usize,
+) -> io::Result<RecvMsgOutcome> {
     let mut iov = libc::iovec { iov_base: dst.as_mut_ptr().cast(), iov_len: dst.len() };
 
     #[repr(C, align(8))]
-    struct CmsgBuf([u8; 128]);
-    let mut ctrl = CmsgBuf([0u8; 128]);
+    struct CmsgBuf<const N: usize>([u8; N]);
+    let mut ctrl = CmsgBuf([0u8; CTRL_BYTES]);
 
     // SAFETY: zero-initializing `msghdr` before populating stack buffers.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -563,20 +617,25 @@ pub(super) fn recv_msg_with_fds(
         }
     };
 
-    let ctrl_end = (ctrl.0.as_ptr() as usize) + (msg.msg_controllen as usize).min(ctrl.0.len());
+    let ctrl_start = ctrl.0.as_ptr() as usize;
+    let ctrl_end = ctrl_start.saturating_add((msg.msg_controllen as usize).min(ctrl.0.len()));
     let mut fds = Vec::new();
     // SAFETY: iterating valid control messages filled by kernel inside `ctrl.0`.
     let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
     // SAFETY: pure length computation.
     let hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
     while !cmsg.is_null() {
+        let cmsg_addr = cmsg as usize;
+        if cmsg_addr < ctrl_start || cmsg_addr.saturating_add(hdr_len) > ctrl_end {
+            break;
+        }
         // SAFETY: `cmsg` is a valid aligned pointer returned by `CMSG_FIRSTHDR`/`CMSG_NXTHDR`.
         let (level, ty, len) = unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type, (*cmsg).cmsg_len as usize) };
         if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS && len >= hdr_len {
             // SAFETY: `CMSG_DATA(cmsg)` points to packed `c_int` descriptors inside `ctrl.0`.
             let data = unsafe { libc::CMSG_DATA(cmsg) };
             // Clamp to `ctrl_end` so a truncated cmsg with original `cmsg_len` never reads OOB.
-            let cmsg_end = (cmsg as usize).saturating_add(len).min(ctrl_end);
+            let cmsg_end = cmsg_addr.saturating_add(len).min(ctrl_end);
             let avail_bytes = cmsg_end.saturating_sub(data as usize);
             let count = avail_bytes / size_of::<c_int>();
             for i in 0..count {
@@ -596,6 +655,9 @@ pub(super) fn recv_msg_with_fds(
                     fds.push(owned);
                 }
             }
+        }
+        if cmsg_addr.saturating_add(len) > ctrl_end || (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+            break;
         }
         // SAFETY: advancing to next cmsg inside `msg`.
         cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };

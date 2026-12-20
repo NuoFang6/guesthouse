@@ -10,7 +10,7 @@
 
 use super::helper_proto::{
     ASUP_MSG_BYTES, ASUP_REP_ERROR, ASUP_REP_MIXER_STATE, ASUP_REP_OK, AsupRepMsg, AsupReqMsg,
-    RecvMsgOutcome, SendMsgOutcome, poll_fd, recv_msg_with_fds, reject_symlink_socket_path,
+    RecvMsgOutcome, SendMsgOutcome, poll_fd, recv_msg_with_fds_client, reject_symlink_socket_path,
     send_msg_with_fds, set_sock_nosigpipe,
 };
 use super::manager::AudioKqueue;
@@ -34,27 +34,34 @@ const TAG_IRQ_STOP: usize = 1;
 const TAG_IRQ_PIPE: usize = 2;
 
 struct RpcConn {
-    sock: OwnedFd,
+    sock: Option<OwnedFd>,
     cached_volume: u8,
     cached_muted: bool,
     disconnected: bool,
 }
 
 impl RpcConn {
+    fn disconnect(&mut self) {
+        self.disconnected = true;
+        self.sock = None;
+    }
+
     fn roundtrip(&mut self, req: AsupReqMsg) -> io::Result<AsupRepMsg> {
-        if self.disconnected {
+        let Some(sock_fd) =
+            (!self.disconnected).then(|| self.sock.as_ref().map(AsRawFd::as_raw_fd)).flatten()
+        else {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "audio helper disconnected"));
-        }
+        };
         let deadline = Instant::now() + RPC_TIMEOUT;
         let payload = req.to_bytes();
-        if let Err(err) = send_exact_with_fds(self.sock.as_raw_fd(), &payload, &[], deadline) {
-            self.disconnected = true;
+        if let Err(err) = send_exact_with_fds(sock_fd, &payload, &[], deadline) {
+            self.disconnect();
             return Err(err);
         }
-        match recv_exact_reply(self.sock.as_raw_fd(), deadline) {
+        match recv_exact_reply(sock_fd, deadline) {
             Ok(rep) => Ok(rep),
             Err(err) => {
-                self.disconnected = true;
+                self.disconnect();
                 Err(err)
             }
         }
@@ -174,7 +181,7 @@ impl AudioHelperClient {
         Ok(Self {
             doorbell_wrs: [pb_db_wr, cap_db_wr],
             rpc: Mutex::new(RpcConn {
-                sock,
+                sock: Some(sock),
                 cached_volume: cfg.initial_volume,
                 cached_muted: cfg.initial_muted,
                 disconnected: false,
@@ -268,7 +275,7 @@ fn recv_exact_reply(sock_fd: RawFd, deadline: Instant) -> io::Result<AsupRepMsg>
         if rem.is_zero() || !poll_fd(sock_fd, libc::POLLIN, rem)? {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for audio helper reply"));
         }
-        match recv_msg_with_fds(sock_fd, &mut rx_buf[rx_used..], 0)? {
+        match recv_msg_with_fds_client(sock_fd, &mut rx_buf[rx_used..], 0)? {
             RecvMsgOutcome::WouldBlock => continue,
             RecvMsgOutcome::FatalCtrunc => {
                 return Err(io::Error::new(
@@ -344,5 +351,110 @@ fn audio_irq_loop(kq: AudioKqueue, stop_pipe: Arc<PipePair>, irq_rd: OwnedFd, ca
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::helper_proto::open_fd_count;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "GH_AUDIO_CLIENT_SCM_96FD_CHILD";
+
+    fn send_burst_fds(sock_fd: RawFd, payload: &[u8], fd: RawFd, count: usize) -> io::Result<()> {
+        let fds = vec![fd; count];
+        let fd_bytes = std::mem::size_of_val(fds.as_slice()) as libc::c_uint;
+        // SAFETY: pure size computations.
+        let cmsg_space = unsafe { libc::CMSG_SPACE(fd_bytes) } as usize;
+        let cmsg_len = unsafe { libc::CMSG_LEN(fd_bytes) } as libc::socklen_t;
+        let mut ctrl = vec![0u64; cmsg_space.div_ceil(8)];
+        let mut iov = libc::iovec { iov_base: payload.as_ptr().cast_mut().cast(), iov_len: payload.len() };
+        // SAFETY: zeroed `msghdr` populated with valid stack/heap buffers.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctrl.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_space as libc::socklen_t;
+        // SAFETY: writing `SCM_RIGHTS` control message and invoking `sendmsg`.
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            assert!(!cmsg.is_null());
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = cmsg_len;
+            std::ptr::copy_nonoverlapping(
+                fds.as_ptr().cast::<u8>(),
+                libc::CMSG_DATA(cmsg),
+                fd_bytes as usize,
+            );
+            let n = libc::sendmsg(sock_fd, &msg, 0);
+            if n == payload.len() as isize { Ok(()) } else { Err(io::Error::last_os_error()) }
+        }
+    }
+
+    #[test]
+    fn audio_client_96fd_burst_zero_fd_leak_and_closes_socket() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let status = Command::new(exe)
+            .args(["--exact", "audio::helper_client::tests::audio_client_96fd_child", "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .status()
+            .expect("spawn isolated FD-count child");
+        assert!(status.success(), "audio client 96-FD zero-leak child failed: {status}");
+    }
+
+    #[test]
+    fn audio_client_96fd_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        let pipe = PipePair::new().expect("PipePair::new");
+        let frame = AsupRepMsg::ok().to_bytes();
+
+        // 1. Surviving receiver absorbs 4 rounds of 96 FDs (>64) cleanly with zero FD leaks.
+        let (tx, rx) = UnixStream::pair().expect("UnixStream::pair");
+        let baseline = open_fd_count();
+        let mut dst = [0u8; ASUP_MSG_BYTES];
+        for _ in 0..4 {
+            send_burst_fds(tx.as_raw_fd(), &frame, pipe.read_fd(), 96).expect("send 96 FDs");
+            let err = recv_msg_with_fds_client(rx.as_raw_fd(), &mut dst, 0)
+                .expect_err("96 FDs must be rejected as FD-budget overflow");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(open_fd_count(), baseline, "open FD count must return to baseline");
+        }
+        drop((tx, rx));
+
+        // 2. RpcConn::roundtrip closes its helper socket immediately and disconnects on 96 FDs.
+        let (client_sock, mut peer) = UnixStream::pair().expect("UnixStream::pair");
+        set_nonblock(client_sock.as_raw_fd()).unwrap();
+        let mut conn = RpcConn {
+            sock: Some(OwnedFd::from(client_sock)),
+            cached_volume: 204,
+            cached_muted: false,
+            disconnected: false,
+        };
+        let before_fds = open_fd_count();
+
+        send_burst_fds(peer.as_raw_fd(), &frame, pipe.read_fd(), 96).expect("stage 96-FD reply");
+        let err = conn.roundtrip(AsupReqMsg::mixer_get()).expect_err("roundtrip must reject 96-FD reply");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(conn.disconnected, "RpcConn must mark disconnected=true");
+        assert!(conn.sock.is_none(), "RpcConn must close helper socket immediately");
+        assert_eq!(
+            open_fd_count(),
+            before_fds - 1,
+            "open FD count must drop by exactly 1 (closed helper socket) with zero leaked FDs"
+        );
+
+        let mut req_buf = [0u8; ASUP_MSG_BYTES];
+        peer.read_exact(&mut req_buf).unwrap();
+        let mut eof = [0u8; 1];
+        assert_eq!(peer.read(&mut eof).unwrap(), 0, "peer must observe immediate EOF on disconnect");
+
+        let err2 = conn.roundtrip(AsupReqMsg::reset()).expect_err("disconnected RpcConn must fail");
+        assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
     }
 }

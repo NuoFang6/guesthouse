@@ -68,6 +68,8 @@ const CS_OPS_TEAMID: libc::c_uint = 14;
 
 const CS_VALID: u32 = 0x0000_0001;
 const CS_ADHOC: u32 = 0x0000_0002;
+const CS_RUNTIME: u32 = 0x0001_0000;
+const CS_DEBUGGED: u32 = 0x1000_0000;
 
 const ALLOWED_MIC_PEER_IDS: &[&str] = &["com.ruxn.guesthouse.kosm-helper", "com.ruxn.guesthouse.vmm"];
 
@@ -112,6 +114,7 @@ struct CodeIdentity {
 }
 
 impl CodeIdentity {
+    #[cfg(test)]
     fn is_team_signed(&self) -> bool {
         (self.cs_flags & CS_VALID) != 0
             && (self.cs_flags & CS_ADHOC) == 0
@@ -227,15 +230,22 @@ fn peer_token_and_pid(fd: RawFd) -> Result<(AuditToken, libc::pid_t), String> {
 }
 
 fn verify_peer_identity_policy(self_id: &CodeIdentity, peer_id: &CodeIdentity) -> Result<(), String> {
-    if !self_id.is_team_signed() {
+    let Some(expected_team) = self_id.team_id.as_deref().filter(|t| !t.is_empty()) else {
         return Ok(());
-    }
-    let expected_team = self_id.team_id.as_deref().unwrap_or_default();
+    };
     if (peer_id.cs_flags & CS_VALID) == 0 || (peer_id.cs_flags & CS_ADHOC) != 0 {
         return Err(
             "Refusing to stream microphone audio to a peer without a valid non-adhoc code signature."
                 .to_owned(),
         );
+    }
+    if (peer_id.cs_flags & CS_RUNTIME) == 0 {
+        return Err(
+            "Refusing to stream microphone audio to a peer without Hardened Runtime (CS_RUNTIME).".to_owned()
+        );
+    }
+    if (peer_id.cs_flags & CS_DEBUGGED) != 0 {
+        return Err("Refusing to stream microphone audio to a peer with CS_DEBUGGED set.".to_owned());
     }
     if peer_id.team_id.as_deref() != Some(expected_team) {
         return Err(
@@ -802,26 +812,44 @@ mod tests {
     #[test]
     fn peer_code_identity_policy_enforces_team_id_validity_and_allowed_identifiers() {
         let team_self = CodeIdentity {
-            cs_flags: CS_VALID,
+            cs_flags: CS_VALID | CS_RUNTIME,
             team_id: Some("TEAM123456".to_owned()),
             signing_id: Some("com.ruxn.guesthouse.screen".to_owned()),
         };
         assert!(team_self.is_team_signed());
 
-        // Allowed helper and VMM identities with matching Team ID pass.
+        // Allowed helper and VMM identities with matching Team ID, Hardened Runtime, and not debugged pass.
         for allowed in ALLOWED_MIC_PEER_IDS {
             let peer = CodeIdentity {
-                cs_flags: CS_VALID,
+                cs_flags: CS_VALID | CS_RUNTIME,
                 team_id: Some("TEAM123456".to_owned()),
                 signing_id: Some((*allowed).to_owned()),
             };
             verify_peer_identity_policy(&team_self, &peer).unwrap();
         }
 
-        // Ad-hoc, invalid signature, wrong/missing Team ID, or wrong/missing signing ID all fail.
+        // Missing CS_RUNTIME and set CS_DEBUGGED are rejected explicitly.
+        let no_runtime = CodeIdentity {
+            cs_flags: CS_VALID,
+            team_id: Some("TEAM123456".to_owned()),
+            signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+        };
+        let err = verify_peer_identity_policy(&team_self, &no_runtime).unwrap_err();
+        assert!(err.contains("CS_RUNTIME"), "expected CS_RUNTIME rejection, got: {err}");
+
+        let debugged = CodeIdentity {
+            cs_flags: CS_VALID | CS_RUNTIME | CS_DEBUGGED,
+            team_id: Some("TEAM123456".to_owned()),
+            signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+        };
+        let err = verify_peer_identity_policy(&team_self, &debugged).unwrap_err();
+        assert!(err.contains("CS_DEBUGGED"), "expected CS_DEBUGGED rejection, got: {err}");
+
+        // Ad-hoc, invalid signature, missing CS_RUNTIME, set CS_DEBUGGED, wrong/missing Team ID,
+        // or wrong/missing signing ID all fail.
         for bad_peer in [
             CodeIdentity {
-                cs_flags: CS_VALID | CS_ADHOC,
+                cs_flags: CS_VALID | CS_RUNTIME | CS_ADHOC,
                 team_id: Some("TEAM123456".to_owned()),
                 signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
             },
@@ -830,22 +858,28 @@ mod tests {
                 team_id: Some("TEAM123456".to_owned()),
                 signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
             },
+            no_runtime,
+            debugged,
             CodeIdentity {
-                cs_flags: CS_VALID,
+                cs_flags: CS_VALID | CS_RUNTIME,
                 team_id: Some("EVIL999999".to_owned()),
                 signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
             },
             CodeIdentity {
-                cs_flags: CS_VALID,
+                cs_flags: CS_VALID | CS_RUNTIME,
                 team_id: None,
                 signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
             },
             CodeIdentity {
-                cs_flags: CS_VALID,
+                cs_flags: CS_VALID | CS_RUNTIME,
                 team_id: Some("TEAM123456".to_owned()),
                 signing_id: Some("com.ruxn.guesthouse.screen".to_owned()),
             },
-            CodeIdentity { cs_flags: CS_VALID, team_id: Some("TEAM123456".to_owned()), signing_id: None },
+            CodeIdentity {
+                cs_flags: CS_VALID | CS_RUNTIME,
+                team_id: Some("TEAM123456".to_owned()),
+                signing_id: None,
+            },
         ] {
             assert!(
                 verify_peer_identity_policy(&team_self, &bad_peer).is_err(),

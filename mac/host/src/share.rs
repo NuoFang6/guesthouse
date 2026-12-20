@@ -434,6 +434,7 @@ mod tests {
             secure_boot: false,
             allow_mcp: false,
             vmm: Default::default(),
+            require_confinement: false,
             launch: None,
         }];
 
