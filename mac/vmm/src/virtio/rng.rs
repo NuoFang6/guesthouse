@@ -63,8 +63,7 @@ impl VirtioDevice for VirtioRngDevice {
 
     fn activate(&self, ctx: VirtioActivateContext) {
         if let Some(queue) = ctx.queues.into_iter().next() {
-            *self.active.lock().unwrap() =
-                Some(RngActive { queue, mem: ctx.mem, interrupt: ctx.interrupt });
+            *self.active.lock().unwrap() = Some(RngActive { queue, mem: ctx.mem, interrupt: ctx.interrupt });
         }
     }
 

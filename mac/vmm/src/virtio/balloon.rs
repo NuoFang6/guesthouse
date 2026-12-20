@@ -81,9 +81,7 @@ impl BalloonWake {
         if self.stop.load(Ordering::Acquire) {
             return false;
         }
-        if self.kicked_mask.swap(0, Ordering::AcqRel) != 0
-            || queues.iter().any(|q| q.has_avail(mem))
-        {
+        if self.kicked_mask.swap(0, Ordering::AcqRel) != 0 || queues.iter().any(|q| q.has_avail(mem)) {
             return true;
         }
         let mut g = self.mu.lock().unwrap();
@@ -96,9 +94,7 @@ impl BalloonWake {
                 q.arm_notification(mem);
             }
             fence(Ordering::SeqCst);
-            if self.kicked_mask.swap(0, Ordering::AcqRel) != 0
-                || queues.iter().any(|q| q.has_avail(mem))
-            {
+            if self.kicked_mask.swap(0, Ordering::AcqRel) != 0 || queues.iter().any(|q| q.has_avail(mem)) {
                 self.sleeping.store(false, Ordering::Relaxed);
                 return true;
             }
@@ -211,9 +207,7 @@ impl VirtioDevice for VirtioBalloonDevice {
     }
 
     fn device_features(&self) -> u64 {
-        VIRTIO_COMMON_FEATURES
-            | VIRTIO_BALLOON_F_DEFLATE_ON_OOM
-            | VIRTIO_BALLOON_F_FREE_PAGE_REPORTING
+        VIRTIO_COMMON_FEATURES | VIRTIO_BALLOON_F_DEFLATE_ON_OOM | VIRTIO_BALLOON_F_FREE_PAGE_REPORTING
     }
 
     fn num_queues(&self) -> u16 {
@@ -264,14 +258,7 @@ impl VirtioDevice for VirtioBalloonDevice {
         let handle = thread::Builder::new()
             .name("balloon-worker".to_string())
             .spawn(move || {
-                balloon_worker(
-                    queues,
-                    worker_wake,
-                    mem,
-                    worker_interrupt,
-                    counters,
-                    reporting_enabled,
-                );
+                balloon_worker(queues, worker_wake, mem, worker_interrupt, counters, reporting_enabled);
             })
             .ok();
 
@@ -322,12 +309,7 @@ fn balloon_worker(
             let old_used = q.next_used;
             let mut processed = 0u32;
             while let Some(chain) = q.pop_avail(&mem) {
-                let discarded = handle_inflate(
-                    &chain,
-                    &mem,
-                    &mut inflated_pages,
-                    &mut inflated_4k_count,
-                );
+                let discarded = handle_inflate(&chain, &mem, &mut inflated_pages, &mut inflated_4k_count);
                 if discarded > 0 {
                     counters.discarded_bytes.fetch_add(discarded as u64, Ordering::Relaxed);
                 }
@@ -538,14 +520,7 @@ mod tests {
 
     impl TestQueueLayout {
         fn new(base: u64, size: u16) -> Self {
-            Self {
-                desc: base,
-                avail: base + 0x1000,
-                used: base + 0x2000,
-                size,
-                next_avail: 0,
-                next_desc: 0,
-            }
+            Self { desc: base, avail: base + 0x1000, used: base + 0x2000, size, next_avail: 0, next_desc: 0 }
         }
 
         fn push_single(&mut self, mem: &GuestMemory, addr: u64, len: u32, flags: u16) -> u16 {
@@ -647,8 +622,7 @@ mod tests {
         let base_pfn10 = (target_page10_gpa >> BALLOON_PAGE_SHIFT) as u32;
 
         // Dirty sub-page 3 of host page 10 to verify partial inflation NEVER discards a live neighbor!
-        mem.write_u64_le(target_page10_gpa + 3 * BALLOON_PAGE_SIZE as u64, 0xaabb_ccdd_1122_3344)
-            .unwrap();
+        mem.write_u64_le(target_page10_gpa + 3 * BALLOON_PAGE_SIZE as u64, 0xaabb_ccdd_1122_3344).unwrap();
 
         // 1. Inflate only 3 of the 4 sub-pages of host page 10 -> 0 bytes discarded!
         let partial_pfns = [base_pfn10, base_pfn10 + 1, base_pfn10 + 2];
@@ -669,13 +643,7 @@ mod tests {
 
         // 2. Inflate the 4th sub-page of host page 10 + all 4 sub-pages of host page 11 ->
         //    discards 2 contiguous 16 KiB host pages = 32 KiB!
-        let complete_pfns = [
-            base_pfn10 + 3,
-            base_pfn10 + 4,
-            base_pfn10 + 5,
-            base_pfn10 + 6,
-            base_pfn10 + 7,
-        ];
+        let complete_pfns = [base_pfn10 + 3, base_pfn10 + 4, base_pfn10 + 5, base_pfn10 + 6, base_pfn10 + 7];
         for (i, pfn) in complete_pfns.iter().enumerate() {
             mem.write_u32_le(pfn_buf + (i * 4) as u64, *pfn).unwrap();
         }
@@ -701,11 +669,7 @@ mod tests {
         let report_gpa = RAM_BASE + 16 * HOST_PAGE_SIZE as u64;
         mem.write_u64_le(report_gpa, 0x5555_6666_7777_8888).unwrap();
         q2.push_single(&mem, report_gpa, (4 * HOST_PAGE_SIZE) as u32, VRING_DESC_F_WRITE);
-        mmio64.write(
-            bar4_rel + 0x1000 + 4 * u64::from(QUEUE_REPORTING),
-            2,
-            u64::from(QUEUE_REPORTING),
-        );
+        mmio64.write(bar4_rel + 0x1000 + 4 * u64::from(QUEUE_REPORTING), 2, u64::from(QUEUE_REPORTING));
         wait_used(&q2, &mem, 1);
 
         assert_eq!(balloon.reported_bytes(), (4 * HOST_PAGE_SIZE) as u64);
@@ -724,11 +688,7 @@ mod tests {
             (2 * HOST_PAGE_SIZE) as u32,
             VRING_DESC_F_WRITE,
         );
-        mmio64.write(
-            bar4_rel + 0x1000 + 4 * u64::from(QUEUE_REPORTING),
-            2,
-            u64::from(QUEUE_REPORTING),
-        );
+        mmio64.write(bar4_rel + 0x1000 + 4 * u64::from(QUEUE_REPORTING), 2, u64::from(QUEUE_REPORTING));
         wait_used(&q2, &mem, 2);
 
         assert_eq!(balloon.reported_bytes(), (5 * HOST_PAGE_SIZE) as u64);

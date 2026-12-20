@@ -128,11 +128,7 @@ impl Pl011 {
     pub fn new(irq_sink: Arc<dyn IrqSink>, console_log: Option<&Path>) -> io::Result<Self> {
         let sink: Option<Box<dyn Write + Send>> = match console_log {
             Some(path) => {
-                let file: File = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(path)?;
+                let file: File = OpenOptions::new().create(true).write(true).truncate(true).open(path)?;
                 Some(Box::new(file))
             }
             None => None,

@@ -648,18 +648,12 @@ pub(super) mod tests {
         let pause_reply = agent.handle(r#"{"v":1,"id":1,"op":"pause","machine":"native-vm"}"#);
         assert!(pause_reply.contains(r#""ok":true"#), "{pause_reply}");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "stop");
-        assert_eq!(
-            agent.list().into_iter().find(|m| m.machine == "native-vm").unwrap().state,
-            "paused"
-        );
+        assert_eq!(agent.list().into_iter().find(|m| m.machine == "native-vm").unwrap().state, "paused");
 
         let cont_reply = agent.handle(r#"{"v":1,"id":2,"op":"continue","machine":"native-vm"}"#);
         assert!(cont_reply.contains(r#""ok":true"#), "{cont_reply}");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
-        assert_eq!(
-            agent.list().into_iter().find(|m| m.machine == "native-vm").unwrap().state,
-            "running"
-        );
+        assert_eq!(agent.list().into_iter().find(|m| m.machine == "native-vm").unwrap().state, "running");
 
         let shut_reply = agent.handle(r#"{"v":1,"id":3,"op":"shutdown","machine":"native-vm"}"#);
         assert!(shut_reply.contains(r#""ok":true"#), "{shut_reply}");

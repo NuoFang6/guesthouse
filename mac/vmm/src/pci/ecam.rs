@@ -29,10 +29,7 @@ impl PciEcamDevice {
     /// Encode `(PciBdf, register_offset)` into an ECAM byte offset.
     #[inline]
     pub const fn encode_offset(bdf: PciBdf, reg: u16) -> u64 {
-        ((bdf.bus as u64) << 20)
-            | ((bdf.dev as u64) << 15)
-            | ((bdf.func as u64) << 12)
-            | (reg as u64 & 0xfff)
+        ((bdf.bus as u64) << 20) | ((bdf.dev as u64) << 15) | ((bdf.func as u64) << 12) | (reg as u64 & 0xfff)
     }
 }
 
@@ -86,9 +83,7 @@ mod tests {
     use super::*;
     use crate::layout::{HOST_PAGE_SIZE, PCIE_MMIO64_BASE, RAM_BASE};
     use crate::mem::{FakeStage2Mapper, GuestMemory};
-    use crate::pci::bus::{
-        BarDef, BarKind, PCI_COMMAND_MEMORY, PciDevice, PciDummyFunc0, PciHostBridge,
-    };
+    use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_MEMORY, PciDevice, PciDummyFunc0, PciHostBridge};
     use crate::traits::Stage2Mapper;
 
     struct DummyShmPciDevice {
@@ -110,11 +105,7 @@ mod tests {
                 header: h,
                 bars: [
                     BarDef { index: 0, size: 0x1_0000, kind: BarKind::Mem32 },
-                    BarDef {
-                        index: 4,
-                        size: 0x4_0000,
-                        kind: BarKind::Mem64 { prefetchable: true },
-                    },
+                    BarDef { index: 4, size: 0x4_0000, kind: BarKind::Mem64 { prefetchable: true } },
                 ],
                 bar0_reg: Mutex::new(0x1234_5678),
                 backing: GuestMemory::new_shm(RAM_BASE, 0x4_0000).unwrap(),
@@ -150,9 +141,7 @@ mod tests {
 
         fn on_bar_mapped(&self, bar: u8, ipa: u64) {
             if bar == 4 {
-                self.stage2
-                    .map(self.backing.host_ptr(), ipa, 0x4_0000, true)
-                    .expect("stage2 map BAR4");
+                self.stage2.map(self.backing.host_ptr(), ipa, 0x4_0000, true).expect("stage2 map BAR4");
             }
         }
 

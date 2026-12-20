@@ -140,11 +140,7 @@ impl MmioRouter {
         let region = &self.regions[idx - 1];
         let offset = ipa - region.base;
         let access_end = offset.checked_add(size as u64)?;
-        if access_end <= region.size {
-            Some((region.dev.as_ref(), offset))
-        } else {
-            None
-        }
+        if access_end <= region.size { Some((region.dev.as_ref(), offset)) } else { None }
     }
 
     /// Dispatch a read of `size` bytes at guest physical address `ipa`.

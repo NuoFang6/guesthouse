@@ -116,10 +116,8 @@ fn machine(found: &mut Collection, request: &Request, places: &Places, id: &str)
     if folder.join("install.json").is_file() {
         found.add_file("machine/install.json", &folder.join("install.json"), "it could not be read");
     }
-    let mut logs: Vec<(&str, &str)> = vec![
-        ("machine/guard.log", "host.out"),
-        ("machine/rmhost.log", "rmhost.log"),
-    ];
+    let mut logs: Vec<(&str, &str)> =
+        vec![("machine/guard.log", "host.out"), ("machine/rmhost.log", "rmhost.log")];
     let has_vmm_log = run.join(crate::vmm::NATIVE_LOG_FILE).is_file();
     if has_vmm_log {
         logs.insert(0, ("machine/vmm.log", crate::vmm::NATIVE_LOG_FILE));

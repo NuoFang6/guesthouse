@@ -58,13 +58,7 @@ pub struct MsixState {
 
 impl MsixState {
     /// Construct a new MSI-X state for `num_vectors` (`1..=64`).
-    pub fn new(
-        num_vectors: u16,
-        table_bar: u8,
-        table_offset: u32,
-        pba_bar: u8,
-        pba_offset: u32,
-    ) -> Self {
+    pub fn new(num_vectors: u16, table_bar: u8, table_offset: u32, pba_bar: u8, pba_offset: u32) -> Self {
         assert!(
             (1..=MSIX_MAX_VECTORS).contains(&num_vectors),
             "MSI-X vector count {num_vectors} must be in 1..={MSIX_MAX_VECTORS}"

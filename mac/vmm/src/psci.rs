@@ -141,12 +141,7 @@ impl PsciCoordinator {
                 suspend_count: AtomicU64::new(0),
             });
         }
-        Self {
-            slots,
-            shutdown: Mutex::new(None),
-            shutting_down: AtomicBool::new(false),
-            kick_all,
-        }
+        Self { slots, shutdown: Mutex::new(None), shutting_down: AtomicBool::new(false), kick_all }
     }
 
     /// Number of configured vCPUs.
@@ -343,9 +338,7 @@ impl PsciCoordinator {
 
     /// Current power state of `vcpu_idx`.
     pub fn state(&self, vcpu_idx: u32) -> VcpuPowerState {
-        self.slots
-            .get(vcpu_idx as usize)
-            .map_or(VcpuPowerState::Off, |s| *s.state.lock().unwrap())
+        self.slots.get(vcpu_idx as usize).map_or(VcpuPowerState::Off, |s| *s.state.lock().unwrap())
     }
 
     /// Transition an online vCPU from `Running` to `Paused` during host `stop()`.
@@ -375,9 +368,7 @@ impl PsciCoordinator {
 
     /// Per-vCPU `PSCI CPU_SUSPEND` fast-path invocation counter.
     pub fn psci_suspend_count(&self, vcpu_idx: u32) -> u64 {
-        self.slots
-            .get(vcpu_idx as usize)
-            .map_or(0, |s| s.suspend_count.load(Ordering::Relaxed))
+        self.slots.get(vcpu_idx as usize).map_or(0, |s| s.suspend_count.load(Ordering::Relaxed))
     }
 
     /// Sum of `PSCI CPU_SUSPEND` invocations across all vCPUs.
@@ -413,10 +404,7 @@ mod tests {
             psci.handle_call(0, u64::from(PSCI_0_2_FN_PSCI_VERSION), 0, 0, 0),
             PsciAction::Return(0x0001_0001)
         );
-        assert_eq!(
-            psci.handle_call(0, u64::from(SMCCC_VERSION), 0, 0, 0),
-            PsciAction::Return(0x0001_0001)
-        );
+        assert_eq!(psci.handle_call(0, u64::from(SMCCC_VERSION), 0, 0, 0), PsciAction::Return(0x0001_0001));
         assert_eq!(
             psci.handle_call(0, u64::from(SMCCC_ARCH_FEATURES), 0, 0, 0),
             PsciAction::Return(psci_status_u64(PSCI_RET_NOT_SUPPORTED))
@@ -459,10 +447,7 @@ mod tests {
 
         // Standby state (0) and demoted shallow powerdown (1 << 16) succeed immediately.
         assert_eq!(psci.try_fast_cpu_suspend(0, u64::from(PSCI_0_2_FN64_CPU_SUSPEND), 0), Some(0));
-        assert_eq!(
-            psci.try_fast_cpu_suspend(0, u64::from(PSCI_0_2_FN_CPU_SUSPEND), 1 << 16),
-            Some(0)
-        );
+        assert_eq!(psci.try_fast_cpu_suspend(0, u64::from(PSCI_0_2_FN_CPU_SUSPEND), 1 << 16), Some(0));
         assert_eq!(psci.psci_suspend_count(0), 2);
         assert_eq!(psci.total_psci_suspend_count(), 2);
 

@@ -216,13 +216,8 @@ mod tests {
 
     #[test]
     fn rpc_json_helpers_match_native_control_wire_schema() {
-        let st = VmStatus {
-            running: true,
-            paused: false,
-            online_vcpus: 4,
-            total_vcpus: 4,
-            exit_reason: None,
-        };
+        let st =
+            VmStatus { running: true, paused: false, online_vcpus: 4, total_vcpus: 4, exit_reason: None };
         let j = st.to_rpc_json();
         assert_eq!(j["ok"], true);
         assert_eq!(j["running"], true);

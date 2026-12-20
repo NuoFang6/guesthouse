@@ -112,11 +112,9 @@ impl ControlServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_t = Arc::clone(&stop);
 
-        let handle = thread::Builder::new()
-            .name("vmm-control".into())
-            .spawn(move || {
-                control_loop(kq, listener, wake_read, stop_t, target);
-            })?;
+        let handle = thread::Builder::new().name("vmm-control".into()).spawn(move || {
+            control_loop(kq, listener, wake_read, stop_t, target);
+        })?;
 
         Ok(Self { socket_path, stop, wake_write, thread: Some(handle) })
     }
@@ -152,14 +150,9 @@ fn control_loop(
     stop: Arc<AtomicBool>,
     target: Arc<dyn VmControlTarget>,
 ) {
-    let mut events = [libc::kevent {
-        ident: 0,
-        filter: 0,
-        flags: 0,
-        fflags: 0,
-        data: 0,
-        udata: core::ptr::null_mut(),
-    }; 16];
+    let mut events =
+        [libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: core::ptr::null_mut() };
+            16];
 
     while !stop.load(Ordering::Acquire) {
         // Sleep with `timeout = NULL` -> 0 idle wakeups/s!
@@ -223,10 +216,7 @@ fn read_capped_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<
             let take = nl + 1;
             if buf.len().saturating_add(take) > max_bytes {
                 reader.consume(take);
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "request exceeds maximum line length",
-                ));
+                return Err(io::Error::new(ErrorKind::InvalidData, "request exceeds maximum line length"));
             }
             buf.extend_from_slice(&avail[..take]);
             reader.consume(take);
@@ -235,10 +225,7 @@ fn read_capped_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<
         let n = avail.len();
         if buf.len().saturating_add(n) > max_bytes {
             reader.consume(n);
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "request exceeds maximum line length",
-            ));
+            return Err(io::Error::new(ErrorKind::InvalidData, "request exceeds maximum line length"));
         }
         buf.extend_from_slice(avail);
         reader.consume(n);
@@ -326,12 +313,19 @@ pub fn dispatch_rpc(req: &Value, target: &dyn VmControlTarget) -> (Value, bool) 
         "blockstats" => (target.block_stats().to_rpc_json(), false),
         "audio_mixer" => {
             let desired = match (req.get("level"), req.get("muted")) {
-                (Some(lv), Some(mu)) => match (lv.as_u64().and_then(|v| u8::try_from(v).ok()), mu.as_bool()) {
-                    (Some(l), Some(m)) => Some((l, m)),
-                    _ => return (json!({"ok": false, "error": "invalid level or muted value"}), false),
-                },
+                (Some(lv), Some(mu)) => {
+                    match (lv.as_u64().and_then(|v| u8::try_from(v).ok()), mu.as_bool()) {
+                        (Some(l), Some(m)) => Some((l, m)),
+                        _ => return (json!({"ok": false, "error": "invalid level or muted value"}), false),
+                    }
+                }
                 (None, None) => None,
-                _ => return (json!({"ok": false, "error": "audio_mixer requires both level and muted"}), false),
+                _ => {
+                    return (
+                        json!({"ok": false, "error": "audio_mixer requires both level and muted"}),
+                        false,
+                    );
+                }
             };
             match target.audio_mixer(desired) {
                 Ok((level, muted)) => (json!({"ok": true, "level": level, "muted": muted}), false),
@@ -387,13 +381,7 @@ mod tests {
     impl VmControlTarget for FakeTarget {
         fn status(&self) -> VmStatus {
             let running = *self.running.lock().unwrap();
-            VmStatus {
-                running,
-                paused: !running,
-                online_vcpus: 4,
-                total_vcpus: 4,
-                exit_reason: None,
-            }
+            VmStatus { running, paused: !running, online_vcpus: 4, total_vcpus: 4, exit_reason: None }
         }
 
         fn stop(&self) -> Result<(), String> {

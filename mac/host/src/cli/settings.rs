@@ -217,9 +217,8 @@ pub fn set(
             store::set_share_cache_ms(machines, machine, ms).map_err(fail)?;
         }
         "vmm" => {
-            let pref = crate::vmm::VmmPreference::parse(value).ok_or_else(|| {
-                Problem::Usage("vmm expects auto, qemu, or guesthouse-vmm.".into())
-            })?;
+            let pref = crate::vmm::VmmPreference::parse(value)
+                .ok_or_else(|| Problem::Usage("vmm expects auto, qemu, or guesthouse-vmm.".into()))?;
             refuse_unless_stopped(machines, machine).map_err(fail)?;
             store::set_vmm(machines, id, pref).map_err(fail)?;
         }

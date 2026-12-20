@@ -19,7 +19,9 @@ use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Mutex;
 
-use crate::layout::{HOST_PAGE_SIZE, PFLASH_SECTOR_COUNT, PFLASH_SECTOR_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_SIZE};
+use crate::layout::{
+    HOST_PAGE_SIZE, PFLASH_SECTOR_COUNT, PFLASH_SECTOR_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_SIZE,
+};
 use crate::mem::GuestPhysReader;
 use crate::traits::MmioDevice;
 
@@ -571,7 +573,9 @@ impl MmioDevice for PFlashNvram {
                     if inner.blk_offset.is_none() {
                         let blk_base = off & !(WRITEBLOCK_SIZE - 1);
                         if blk_base + WRITEBLOCK_SIZE <= inner.storage.len() {
-                            inner.blk_bytes.copy_from_slice(&inner.storage[blk_base..blk_base + WRITEBLOCK_SIZE]);
+                            inner
+                                .blk_bytes
+                                .copy_from_slice(&inner.storage[blk_base..blk_base + WRITEBLOCK_SIZE]);
                             inner.blk_offset = Some(blk_base);
                         } else {
                             inner.status |= STATUS_PROG_ERR;
@@ -705,7 +709,8 @@ mod tests {
     fn pflash1_cfi_query_devid_erase_single_and_buffered_program_persist() {
         let dir = tempfile::tempdir().unwrap();
         let vars_path = dir.path().join("vars.fd");
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&vars_path).unwrap();
+        let file =
+            OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&vars_path).unwrap();
 
         // Use 2 sectors (512 KiB) for fast unit testing with full 256 KiB sector geometry.
         let bank_size = 2 * PFLASH_SECTOR_SIZE;

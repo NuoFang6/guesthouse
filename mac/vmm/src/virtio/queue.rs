@@ -146,11 +146,7 @@ impl Virtqueue {
                     if (iflags & VRING_DESC_F_INDIRECT) != 0 {
                         return None;
                     }
-                    descs.push(Descriptor {
-                        addr: ia,
-                        len: il,
-                        write: (iflags & VRING_DESC_F_WRITE) != 0,
-                    });
+                    descs.push(Descriptor { addr: ia, len: il, write: (iflags & VRING_DESC_F_WRITE) != 0 });
                     if (iflags & VRING_DESC_F_NEXT) != 0 {
                         ind_idx = usize::from(inext);
                     } else {
@@ -199,8 +195,7 @@ impl Virtqueue {
                 return true;
             };
             // VirtIO spec 2.7.7.2: vring_need_event(event_idx, new_idx, old_idx)
-            self.next_used.wrapping_sub(used_event).wrapping_sub(1)
-                < self.next_used.wrapping_sub(old_used)
+            self.next_used.wrapping_sub(used_event).wrapping_sub(1) < self.next_used.wrapping_sub(old_used)
         } else {
             let Some(flags) = read_u16_le(mem, self.avail_ring) else {
                 return true;

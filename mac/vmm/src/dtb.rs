@@ -8,9 +8,9 @@ use crate::layout::{
     DTB_MAX_SIZE, FW_CFG_BASE, FW_CFG_DT_SIZE, GED_BASE, GED_SIZE, GICD_BASE, GICD_SIZE, GICM_BASE,
     GICM_SIZE, GICR_BASE, GICR_SIZE, INTID_GED, INTID_PCIE_INTA, INTID_PL011, INTID_PL031,
     INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE,
-    MSI_INTID_COUNT, PCIE_ECAM_BASE, PCIE_ECAM_SIZE, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE,
-    PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE, PFLASH1_SIZE,
-    PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, RAM_BASE, intid_to_dt_ppi, intid_to_dt_spi,
+    MSI_INTID_COUNT, PCIE_ECAM_BASE, PCIE_ECAM_SIZE, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE,
+    PCIE_MMIO64_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE, PFLASH1_SIZE, PL011_BASE, PL011_SIZE,
+    PL031_BASE, PL031_SIZE, RAM_BASE, intid_to_dt_ppi, intid_to_dt_spi,
 };
 
 /// Standard FDT magic number (`0xd00dfeed`).
@@ -620,10 +620,7 @@ mod tests {
         assert_eq!(fdt.prop_u32("/intc@8000000/v2m@8020000", "phandle"), PHANDLE_V2M);
 
         // Timer PPIs (13, 14, 11, 10)
-        assert_eq!(
-            fdt.prop_cells("/timer", "interrupts"),
-            vec![1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]
-        );
+        assert_eq!(fdt.prop_cells("/timer", "interrupts"), vec![1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]);
 
         // PL011, PL031, fw_cfg, PL061/gpio-keys, flash
         assert_eq!(fdt.prop_cells("/pl011@9000000", "interrupts"), vec![0, 1, 4]);

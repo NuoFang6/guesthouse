@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Native `guesthouse-vmm` CLI argument builder and guest policy helpers.
+
+use crate::launch::{self, DiskFlush, KosmBusServices, Launch, ShareWay, SharedFolder};
+use crate::vmm::{NATIVE_CONTROL_SOCKET, NATIVE_PID_FILE};
+use std::ffi::OsStr;
+use std::path::Path;
+
+/// Environment variable forcing ACPI tables on native `guesthouse-vmm` for Linux testing (`1` enables).
+pub const VMM_ACPI_ENV: &str = "GUESTHOUSE_VMM_ACPI";
+/// Environment variable selecting `guesthouse-vmm`'s built-in TPM 2.0 backend instead of `swtpm` (`1` enables).
+pub const VMM_TPM_BUILTIN_ENV: &str = "GUESTHOUSE_VMM_TPM_BUILTIN";
+/// Profil B PCI slot (`00:06.0`/`00:06.1`) used by Windows (`ruxnwddm`) on native `guesthouse-vmm`.
+pub const WINDOWS_PVG_SLOT: &str = "0x06";
+/// Profil B PCI slot (`00:10.0`/`00:10.1`) used by Linux on native `guesthouse-vmm`.
+pub const LINUX_PVG_SLOT: &str = "0x10";
+/// SMBIOS Type 11 OEM string telling Linux cloud-init to read the NoCloud seed disc.
+const NOCLOUD_SMBIOS_OEM: &str = "ds=nocloud";
+
+fn env_flag_enabled(raw: Option<&str>) -> bool {
+    matches!(raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "on" | "yes"))
+}
+
+/// Returns whether `GUESTHOUSE_VMM_TPM_BUILTIN` explicitly requests built-in TPM 2.0 emulation.
+pub fn tpm_builtin_from_env() -> bool {
+    env_flag_enabled(std::env::var(VMM_TPM_BUILTIN_ENV).ok().as_deref())
+}
+
+/// Returns whether native `guesthouse-vmm` should attach the Kosm-Bus Profil B PCIe hub
+/// (`00:10.1` on Linux, `00:06.1` on Windows). Enabled by default for Linux and Windows;
+/// opt-out via `GUESTHOUSE_KOSM_BUS=0`.
+pub fn kosm_bus_for(kind: &str) -> bool {
+    kosm_bus_for_with_override(kind, std::env::var(launch::KOSM_BUS_ENV).ok().as_deref())
+}
+
+pub(crate) fn kosm_bus_for_with_override(kind: &str, env_override: Option<&str>) -> bool {
+    if kind != launch::LINUX && kind != launch::WINDOWS {
+        return false;
+    }
+    !matches!(
+        env_override.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Native `guesthouse-vmm` CLI launch builder.
+#[derive(Debug, Clone)]
+pub struct NativeLaunch<'a> {
+    pub launch: &'a Launch,
+    pub run_dir: &'a Path,
+    pub fsd_bin: Option<&'a Path>,
+    pub kosm_services: KosmBusServices,
+}
+
+impl<'a> NativeLaunch<'a> {
+    pub fn new(
+        launch: &'a Launch,
+        run_dir: &'a Path,
+        fsd_bin: Option<&'a Path>,
+        kosm_services: KosmBusServices,
+    ) -> Self {
+        Self { launch, run_dir, fsd_bin, kosm_services }
+    }
+
+    /// Produces the CLI arguments for `guesthouse-vmm`.
+    pub fn build_args(&self) -> Vec<String> {
+        command_args(self.launch, self.run_dir, self.fsd_bin, self.kosm_services)
+    }
+
+    /// Alias for [`Self::build_args`].
+    pub fn command_args(&self) -> Vec<String> {
+        self.build_args()
+    }
+}
+
+/// Pure host/env inputs for [`command_args_with_env`], avoiding process env reads in unit tests.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct NativeArgsEnv<'a> {
+    pub host_ram_mb: u64,
+    pub hostmem_env: Option<&'a str>,
+    pub acpi_env: Option<&'a str>,
+    pub tpm_builtin_env: Option<&'a str>,
+}
+
+/// Builds the frozen CLI arguments for launching native `guesthouse-vmm` for `launch` in `run_dir`.
+pub fn command_args(
+    launch: &Launch,
+    run_dir: &Path,
+    fsd_bin: Option<&Path>,
+    kosm_services: KosmBusServices,
+) -> Vec<String> {
+    let host_ram_mb = crate::telemetry::host_total_memory_bytes() / (1024 * 1024);
+    let hostmem_env = std::env::var(launch::HOSTMEM_ENV).ok();
+    let acpi_env = std::env::var(VMM_ACPI_ENV).ok();
+    let tpm_builtin_env = std::env::var(VMM_TPM_BUILTIN_ENV).ok();
+    command_args_with_env(
+        launch,
+        run_dir,
+        fsd_bin,
+        kosm_services,
+        NativeArgsEnv {
+            host_ram_mb,
+            hostmem_env: hostmem_env.as_deref(),
+            acpi_env: acpi_env.as_deref(),
+            tpm_builtin_env: tpm_builtin_env.as_deref(),
+        },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn command_args_with_host_ram(
+    launch: &Launch,
+    run_dir: &Path,
+    fsd_bin: Option<&Path>,
+    kosm_services: KosmBusServices,
+    host_ram_mb: u64,
+    hostmem_env: Option<&str>,
+) -> Vec<String> {
+    command_args_with_env(
+        launch,
+        run_dir,
+        fsd_bin,
+        kosm_services,
+        NativeArgsEnv { host_ram_mb, hostmem_env, acpi_env: None, tpm_builtin_env: None },
+    )
+}
+
+pub(crate) fn command_args_with_env(
+    launch: &Launch,
+    run_dir: &Path,
+    fsd_bin: Option<&Path>,
+    kosm_services: KosmBusServices,
+    env: NativeArgsEnv<'_>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut push = |flag: &str, value: String| {
+        args.push(flag.to_owned());
+        args.push(value);
+    };
+    let bool01 = |v: bool| if v { "1".to_owned() } else { "0".to_owned() };
+
+    let linux = launch.kind == launch::LINUX;
+    let windows = launch.kind == launch::WINDOWS;
+    let graphics_enabled = !launch.host_socket.as_os_str().is_empty();
+
+    let fs_share = if linux && kosm_services.fs {
+        match &launch.shared_folder {
+            Some(share @ SharedFolder { way: ShareWay::VirtioFs { .. }, .. }) => Some(share),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let kosm_fs_active = fs_share.is_some();
+    let kosm_net_active = kosm_services.net && launch.network.mode == crate::network::NetworkMode::Nat;
+    let kosm_audio_active = kosm_services.audio && launch.sound;
+
+    push("--guest", if windows { "windows" } else { "linux" }.to_owned());
+    let acpi = windows || env_flag_enabled(env.acpi_env);
+    push("--acpi", bool01(acpi));
+    push("--smbios", "1".to_owned());
+    if linux && !launch.manual_linux && launch.answer_disc.is_some() {
+        push("--smbios-oem", NOCLOUD_SMBIOS_OEM.to_owned());
+    }
+
+    push("--run-dir", run_dir.display().to_string());
+    push("--cpus", launch.cores.to_string());
+    push("--memory-mb", launch.memory_mb.to_string());
+    push("--code", launch.firmware_code.display().to_string());
+    push("--vars", launch.firmware_vars.display().to_string());
+
+    push("--disk", launch.disk.display().to_string());
+    for extra in &launch.extra_disks {
+        push("--disk", extra.path.display().to_string());
+    }
+    let disk_controller = if linux && launch.system_disk_virtio { "virtio" } else { "nvme" };
+    push("--disk-controller", disk_controller.to_owned());
+    push("--disk-serial", "win0".to_owned());
+    push("--disk-queues", launch.cores.clamp(1, 4).to_string());
+    let flush = match launch.disk_flush {
+        DiskFlush::Fsync => "barrier",
+        DiskFlush::Full => "full",
+        DiskFlush::None => "none",
+    };
+    push("--disk-flush", flush.to_owned());
+    push("--disk-nocache", "0".to_owned());
+
+    if linux && launch.host_swap_mb > 0 {
+        push("--ram-swap-mb", launch.host_swap_mb.to_string());
+    }
+
+    if launch.network.mode == crate::network::NetworkMode::None {
+        push("--no-net", "1".to_owned());
+    } else {
+        let mac =
+            launch.network.mac.as_deref().filter(|s| !s.is_empty()).unwrap_or(crate::network::DEFAULT_MAC);
+        push("--mac", mac.to_owned());
+        for fwd in &launch.network.forwards {
+            push("--hostfwd", format!("{}:{}:{}", fwd.protocol.name(), fwd.host, fwd.guest));
+        }
+        let mtu = if kosm_net_active { launch::KOSM_BUS_DEFAULT_NET_MTU } else { 1500 };
+        push("--mtu", mtu.to_string());
+    }
+
+    if linux {
+        push("--fw-cfg", format!("{}={}", launch::SCALE_FILE, launch.scale));
+        if let Some(keyboard) = launch.keyboard.as_deref().filter(|k| !k.is_empty()) {
+            push("--fw-cfg", format!("{}={keyboard}", launch::KEYBOARD_FILE));
+        }
+        if launch.tso {
+            push("--fw-cfg", format!("{}=1", launch::TSO_FILE));
+        }
+        if graphics_enabled {
+            push("--fw-cfg", format!("{}={}", launch::GRAPHICS_FILE, launch::GRAPHICS_KOSM));
+        }
+        if let Some(SharedFolder { read_only, .. }) = fs_share {
+            let mode = if *read_only { "" } else { "-rw" };
+            push("--fw-cfg", format!("{}={}{mode}", launch::SHARE_FILE, launch::VIRTIOFS_TAG));
+        }
+    }
+
+    push("--tso", bool01(linux && launch.tso));
+    push("--balloon", bool01(linux && launch.memory_give_back));
+    push("--console-log", run_dir.join("serial.log").display().to_string());
+    push("--vmm-sock", run_dir.join(NATIVE_CONTROL_SOCKET).display().to_string());
+    push("--pid-file", run_dir.join(NATIVE_PID_FILE).display().to_string());
+
+    if env_flag_enabled(env.tpm_builtin_env) {
+        push("--tpm-builtin", "1".to_owned());
+    } else if let Some(tpm_socket) = &launch.tpm_socket {
+        let sock = if tpm_socket.parent() == Some(launch.run_dir.as_path()) {
+            run_dir.join(tpm_socket.file_name().unwrap_or_else(|| OsStr::new(crate::security::TPM_SOCKET)))
+        } else {
+            tpm_socket.clone()
+        };
+        push("--tpm-socket", sock.display().to_string());
+    }
+
+    push("--pvg-slot", if windows { WINDOWS_PVG_SLOT } else { LINUX_PVG_SLOT }.to_owned());
+
+    if graphics_enabled {
+        let pvg_socket = if launch.host_socket.parent() == Some(launch.run_dir.as_path()) {
+            run_dir.join(launch.host_socket.file_name().unwrap_or_else(|| OsStr::new("host.sock")))
+        } else {
+            launch.host_socket.clone()
+        };
+        push("--pvg-socket", pvg_socket.display().to_string());
+        if let Some(rom) = &launch.kosm_rom {
+            push("--pvg-rom", rom.display().to_string());
+        }
+        let explicit = (launch.hostmem_mb > 0).then_some(launch.hostmem_mb);
+        let budget = launch::budget_for_launch_with_override(
+            &launch.kind,
+            true,
+            launch.memory_mb,
+            launch.host_swap_mb,
+            explicit,
+            env.host_ram_mb,
+            env.hostmem_env,
+        );
+        push("--pvg-hostmem-mb", budget.hostmem_bar2_mb.to_string());
+        push("--pvg-kosm-only", "1".to_owned());
+    }
+
+    let mut active_services: Vec<&'static str> = Vec::with_capacity(5);
+    if kosm_services.input {
+        active_services.push("input");
+    }
+    if kosm_services.stream {
+        active_services.push("stream");
+    }
+    if kosm_fs_active {
+        active_services.push("fs");
+    }
+    if kosm_net_active {
+        active_services.push("net");
+    }
+    if kosm_audio_active {
+        active_services.push("audio");
+    }
+
+    if !active_services.is_empty() {
+        push("--kosm-bus", active_services.join("+"));
+        if let Some(SharedFolder {
+            path,
+            read_only,
+            quarantine,
+            way: ShareWay::VirtioFs { project_files, cache_ms, .. },
+        }) = fs_share
+        {
+            push("--fs-path", path.display().to_string());
+            if let Some(bin) = fsd_bin.or(launch.kosm_fs_bin.as_deref()) {
+                push("--fs-bin", bin.display().to_string());
+            }
+            push("--fs-tag", launch::VIRTIOFS_TAG.to_owned());
+            push("--fs-writable", bool01(!*read_only));
+            push("--fs-project", bool01(*project_files));
+            push("--fs-noflush", "0".to_owned());
+            push("--fs-quarantine", bool01(*quarantine && !*read_only));
+            push("--fs-cache-ms", cache_ms.to_string());
+        }
+        if kosm_net_active {
+            push("--net-queues", launch::KOSM_BUS_DEFAULT_NET_QUEUES.to_string());
+            push("--net-host-loopback", "0".to_owned());
+            if matches!(
+                &launch.shared_folder,
+                Some(SharedFolder { way: ShareWay::WebDav { socket: true, .. }, .. })
+            ) {
+                let sock = run_dir.join(launch::WEBDAV_SOCKET);
+                push(
+                    "--net-guestfwd",
+                    format!("{}:80:{}", guesthouse_share_core::SHARE_ADDRESS, sock.display()),
+                );
+            }
+        }
+        if kosm_audio_active {
+            push("--audio-rate", launch::KOSM_BUS_DEFAULT_AUDIO_RATE.to_string());
+            push("--audio-channels", launch::KOSM_BUS_DEFAULT_AUDIO_CHANNELS.to_string());
+            push("--audio-volume", launch::KOSM_BUS_DEFAULT_AUDIO_VOLUME.to_string());
+            push("--audio-muted", "0".to_owned());
+            push("--audio-capture", "0".to_owned());
+        }
+    }
+
+    args
+}

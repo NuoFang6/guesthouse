@@ -138,9 +138,8 @@ impl FwCfgInner {
         }
         let control = u32::from_be_bytes([req[0], req[1], req[2], req[3]]);
         let length = u32::from_be_bytes([req[4], req[5], req[6], req[7]]) as usize;
-        let address = u64::from_be_bytes([
-            req[8], req[9], req[10], req[11], req[12], req[13], req[14], req[15],
-        ]);
+        let address =
+            u64::from_be_bytes([req[8], req[9], req[10], req[11], req[12], req[13], req[14], req[15]]);
 
         if (control & FW_CFG_DMA_CTL_SELECT) != 0 {
             self.select((control >> 16) as u16);

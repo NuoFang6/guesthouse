@@ -1,0 +1,571 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Block storage backend trait and raw-file backend (`FileBlockBackend`) for VirtIO-Blk and NVMe.
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::MAX_SEGMENTS;
+
+const APFS_BLOCK_SIZE: u64 = 4096;
+const STACK_IOV_CAP: usize = 64;
+
+/// Darwin host disk flush mode for `VIRTIO_BLK_T_FLUSH`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum BlockFlushMode {
+    /// Fast APFS barrier (`fcntl(fd, F_BARRIERFSYNC)`).
+    #[default]
+    Barrier,
+    /// Full drive cache flush (`fcntl(fd, F_FULLFSYNC)`, QEMU patch 0022).
+    Full,
+    /// No-op flush (benchmark/ephemeral mode).
+    None,
+}
+
+impl BlockFlushMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "barrier" | "fsync" => Ok(Self::Barrier),
+            "full" => Ok(Self::Full),
+            "none" | "off" => Ok(Self::None),
+            other => Err(format!("invalid --disk-flush '{other}' (expected barrier, full, or none)")),
+        }
+    }
+}
+
+/// Pluggable block storage backend shared by raw disk files (`FileBlockBackend`) and
+/// anonymous RAM swap (`RamSwapBackend`).
+pub trait BlockBackend: Send + Sync {
+    fn capacity_bytes(&self) -> u64;
+    fn logical_block_size(&self) -> u32;
+    fn physical_block_size(&self) -> u32;
+    fn discard_granularity(&self) -> u32;
+    fn writeback(&self) -> bool;
+    fn read_only(&self) -> bool;
+    fn serial(&self) -> &str;
+
+    /// Zero-copy vectored read starting at byte `offset` directly into guest RAM pointers.
+    ///
+    /// # Safety
+    /// Each `(ptr, len)` slice must point to valid writable memory for `len` bytes.
+    unsafe fn readv(&self, offset: u64, slices: &mut [(*mut u8, usize)]) -> io::Result<()>;
+
+    /// Zero-copy vectored write starting at byte `offset` directly from guest RAM pointers.
+    ///
+    /// # Safety
+    /// Each `(ptr, len)` slice must point to valid readable memory for `len` bytes.
+    unsafe fn writev(&self, offset: u64, slices: &[(*const u8, usize)]) -> io::Result<()>;
+
+    fn flush(&self) -> io::Result<()>;
+    fn discard(&self, offset: u64, len: u64) -> io::Result<()>;
+    fn write_zeroes(&self, offset: u64, len: u64, unmap: bool) -> io::Result<()>;
+}
+
+/// Raw disk image backend using zero-copy `preadv`/`pwritev`, optional `F_NOCACHE`,
+/// linearizable dirty-generation coalescing for `F_BARRIERFSYNC`/`F_FULLFSYNC`, and
+/// `F_PUNCHHOLE`.
+pub struct FileBlockBackend {
+    file: File,
+    capacity: u64,
+    serial: String,
+    flush_mode: BlockFlushMode,
+    read_only: bool,
+    /// Monotonically incremented (`Release`) after each host write/discard/write_zeroes.
+    dirty_gen: AtomicU64,
+    /// Lock-free mirror of the highest generation durably flushed to host storage.
+    flushed_gen_fast: AtomicU64,
+    /// Serializes host `fcntl` flush barriers and protects the authoritative flushed generation.
+    flush_lock: Mutex<u64>,
+    #[cfg(test)]
+    pub(super) sync_calls: AtomicU64,
+}
+
+impl FileBlockBackend {
+    /// Open a raw disk image file at `path`.
+    pub fn open(
+        path: &Path,
+        serial: String,
+        flush_mode: BlockFlushMode,
+        nocache: bool,
+        read_only: bool,
+    ) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).write(!read_only).open(path)?;
+        let capacity = file.metadata()?.len();
+        if capacity == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("disk image {} is empty", path.display()),
+            ));
+        }
+
+        #[cfg(target_os = "macos")]
+        if nocache {
+            // SAFETY: valid file descriptor; F_NOCACHE takes an integer flag (1 = enabled).
+            // Best-effort: some virtual filesystems reject F_NOCACHE, so ignore non-fatal errors.
+            let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1 as libc::c_int) };
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = nocache;
+
+        Ok(Self {
+            file,
+            capacity,
+            serial,
+            flush_mode,
+            read_only,
+            dirty_gen: AtomicU64::new(0),
+            flushed_gen_fast: AtomicU64::new(0),
+            flush_lock: Mutex::new(0),
+            #[cfg(test)]
+            sync_calls: AtomicU64::new(0),
+        })
+    }
+
+    #[inline]
+    fn mark_dirty(&self) {
+        self.dirty_gen.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn sync_file(&self) -> io::Result<()> {
+        #[cfg(test)]
+        self.sync_calls.fetch_add(1, Ordering::Relaxed);
+
+        match self.flush_mode {
+            BlockFlushMode::None => Ok(()),
+            BlockFlushMode::Barrier => {
+                #[cfg(target_os = "macos")]
+                {
+                    loop {
+                        // SAFETY: valid open file descriptor.
+                        let r = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_BARRIERFSYNC) };
+                        if r == 0 {
+                            return Ok(());
+                        }
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        // Fallback to sync_data if a non-APFS volume rejects F_BARRIERFSYNC.
+                        if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
+                            return self.file.sync_data();
+                        }
+                        return Err(err);
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.file.sync_data()
+                }
+            }
+            BlockFlushMode::Full => {
+                #[cfg(target_os = "macos")]
+                {
+                    loop {
+                        // SAFETY: valid open file descriptor.
+                        let r = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_FULLFSYNC) };
+                        if r == 0 {
+                            return Ok(());
+                        }
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.file.sync_all()
+                }
+            }
+        }
+    }
+
+    /// Linearizable dirty-generation flush coalescing: skips clean flushes without a syscall,
+    /// coalesces concurrent multi-queue flushes into one host sync, and never drops writes that
+    /// complete after `do_sync` begins.
+    pub(super) fn flush_with_sync<F: FnOnce() -> io::Result<()>>(&self, do_sync: F) -> io::Result<()> {
+        if self.read_only || self.flush_mode == BlockFlushMode::None {
+            return Ok(());
+        }
+        let target = self.dirty_gen.load(Ordering::Acquire);
+        if self.flushed_gen_fast.load(Ordering::Acquire) >= target {
+            return Ok(());
+        }
+        let mut flushed = self.flush_lock.lock().unwrap();
+        if *flushed >= target {
+            return Ok(());
+        }
+        // Snapshot `dirty_gen` BEFORE invoking the OS barrier/sync so any write finishing after
+        // this snapshot advances `dirty_gen` past `snap` and triggers a subsequent flush.
+        let snap = self.dirty_gen.load(Ordering::Acquire);
+        do_sync()?;
+        *flushed = snap;
+        self.flushed_gen_fast.store(snap, Ordering::Release);
+        Ok(())
+    }
+
+    fn punch_hole(&self, offset: u64, len: u64) -> io::Result<bool> {
+        let start = offset.next_multiple_of(APFS_BLOCK_SIZE);
+        let end = (offset.saturating_add(len)) & !(APFS_BLOCK_SIZE - 1);
+        if end <= start {
+            return Ok(false);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut arg = libc::fpunchhole_t {
+                fp_flags: 0,
+                reserved: 0,
+                fp_offset: start as libc::off_t,
+                fp_length: (end - start) as libc::off_t,
+            };
+            let ret = loop {
+                // SAFETY: `arg` is a valid initialized `fpunchhole_t` matching Darwin `F_PUNCHHOLE`.
+                let r = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_PUNCHHOLE, &mut arg) };
+                if r == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break r;
+            };
+            if ret == 0 {
+                Ok(true)
+            } else {
+                let err = io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL | libc::EOPNOTSUPP)) {
+                    Ok(false)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (start, end);
+            Ok(false)
+        }
+    }
+
+    fn pwrite_zeroes(&self, mut offset: u64, mut len: u64) -> io::Result<()> {
+        static ZERO_BUF: [u8; 65536] = [0u8; 65536];
+        let fd = self.file.as_raw_fd();
+        while len > 0 {
+            let chunk = (len as usize).min(ZERO_BUF.len());
+            // SAFETY: `ZERO_BUF` is a valid static readable buffer of length `chunk`.
+            let n = unsafe { libc::pwrite(fd, ZERO_BUF.as_ptr().cast(), chunk, offset as libc::off_t) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "short zero pwrite"));
+            }
+            offset += n as u64;
+            len -= n as u64;
+        }
+        Ok(())
+    }
+}
+
+impl BlockBackend for FileBlockBackend {
+    fn capacity_bytes(&self) -> u64 {
+        self.capacity
+    }
+
+    fn logical_block_size(&self) -> u32 {
+        512
+    }
+
+    fn physical_block_size(&self) -> u32 {
+        4096
+    }
+
+    fn discard_granularity(&self) -> u32 {
+        4096
+    }
+
+    fn writeback(&self) -> bool {
+        self.flush_mode != BlockFlushMode::None
+    }
+
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn serial(&self) -> &str {
+        &self.serial
+    }
+
+    unsafe fn readv(&self, offset: u64, slices: &mut [(*mut u8, usize)]) -> io::Result<()> {
+        let total: u64 = slices.iter().map(|&(_, l)| l as u64).sum();
+        if offset.checked_add(total).is_none_or(|end| end > self.capacity) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "read beyond disk capacity"));
+        }
+        if total == 0 {
+            return Ok(());
+        }
+        let fd = self.file.as_raw_fd();
+
+        // Single-slice fast path (most contiguous NVMe/VirtIO I/Os): direct `pread`, zero alloc.
+        if slices.len() == 1 {
+            let (ptr, len) = slices[0];
+            // SAFETY: caller guarantees `[ptr, ptr + len)` is valid writable guest RAM.
+            return unsafe { pread_exact_at(fd, offset, ptr, len) };
+        }
+
+        let non_empty = slices.iter().filter(|&&(_, l)| l > 0).count();
+        if non_empty <= STACK_IOV_CAP {
+            let mut stack_iovs = [libc::iovec { iov_base: core::ptr::null_mut(), iov_len: 0 }; STACK_IOV_CAP];
+            let mut n = 0usize;
+            for &(ptr, len) in slices.iter() {
+                if len > 0 {
+                    stack_iovs[n] = libc::iovec { iov_base: ptr.cast(), iov_len: len };
+                    n += 1;
+                }
+            }
+            // SAFETY: every populated iovec points to valid writable guest RAM.
+            return unsafe { preadv_all(fd, offset, &mut stack_iovs[..n]) };
+        }
+
+        let mut iovs: Vec<libc::iovec> = slices
+            .iter()
+            .filter(|&&(_, l)| l > 0)
+            .map(|&(ptr, len)| libc::iovec { iov_base: ptr.cast(), iov_len: len })
+            .collect();
+        // SAFETY: every iovec points to valid writable guest RAM.
+        unsafe { preadv_all(fd, offset, &mut iovs) }
+    }
+
+    unsafe fn writev(&self, offset: u64, slices: &[(*const u8, usize)]) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "disk is read-only"));
+        }
+        let total: u64 = slices.iter().map(|&(_, l)| l as u64).sum();
+        if offset.checked_add(total).is_none_or(|end| end > self.capacity) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "write beyond disk capacity"));
+        }
+        if total == 0 {
+            return Ok(());
+        }
+        let fd = self.file.as_raw_fd();
+
+        let res = if slices.len() == 1 {
+            let (ptr, len) = slices[0];
+            // SAFETY: caller guarantees `[ptr, ptr + len)` is valid readable guest RAM.
+            unsafe { pwrite_exact_at(fd, offset, ptr, len) }
+        } else {
+            let non_empty = slices.iter().filter(|&&(_, l)| l > 0).count();
+            if non_empty <= STACK_IOV_CAP {
+                let mut stack_iovs =
+                    [libc::iovec { iov_base: core::ptr::null_mut(), iov_len: 0 }; STACK_IOV_CAP];
+                let mut n = 0usize;
+                for &(ptr, len) in slices.iter() {
+                    if len > 0 {
+                        stack_iovs[n] = libc::iovec { iov_base: ptr.cast_mut().cast(), iov_len: len };
+                        n += 1;
+                    }
+                }
+                // SAFETY: every populated iovec points to valid readable guest RAM.
+                unsafe { pwritev_all(fd, offset, &mut stack_iovs[..n]) }
+            } else {
+                let mut iovs: Vec<libc::iovec> = slices
+                    .iter()
+                    .filter(|&&(_, l)| l > 0)
+                    .map(|&(ptr, len)| libc::iovec { iov_base: ptr.cast_mut().cast(), iov_len: len })
+                    .collect();
+                // SAFETY: every iovec points to valid readable guest RAM.
+                unsafe { pwritev_all(fd, offset, &mut iovs) }
+            }
+        };
+        // Mark dirty even on partial write error so a later flush never skips written data.
+        self.mark_dirty();
+        res
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        self.flush_with_sync(|| self.sync_file())
+    }
+
+    fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "disk is read-only"));
+        }
+        if offset.checked_add(len).is_none_or(|end| end > self.capacity) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "discard beyond disk capacity"));
+        }
+        if self.punch_hole(offset, len)? {
+            self.mark_dirty();
+        }
+        Ok(())
+    }
+
+    fn write_zeroes(&self, offset: u64, len: u64, unmap: bool) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "disk is read-only"));
+        }
+        if offset.checked_add(len).is_none_or(|end| end > self.capacity) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "write_zeroes beyond disk capacity"));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let end = offset + len;
+        let aligned_start = offset.next_multiple_of(APFS_BLOCK_SIZE).min(end);
+        let aligned_end = (end & !(APFS_BLOCK_SIZE - 1)).max(aligned_start);
+
+        if aligned_start > offset {
+            self.pwrite_zeroes(offset, aligned_start - offset)?;
+        }
+        if aligned_end > aligned_start {
+            let mid_len = aligned_end - aligned_start;
+            let punched = if unmap { self.punch_hole(aligned_start, mid_len)? } else { false };
+            if !punched {
+                self.pwrite_zeroes(aligned_start, mid_len)?;
+            }
+        }
+        if end > aligned_end {
+            self.pwrite_zeroes(aligned_end, end - aligned_end)?;
+        }
+        self.mark_dirty();
+        Ok(())
+    }
+}
+
+/// # Safety
+/// `[ptr, ptr + len)` must point to valid writable memory.
+unsafe fn pread_exact_at(
+    fd: libc::c_int,
+    mut offset: u64,
+    mut ptr: *mut u8,
+    mut rem: usize,
+) -> io::Result<()> {
+    while rem > 0 {
+        // SAFETY: `ptr..ptr+rem` lies within the caller-validated writable buffer.
+        let n = unsafe { libc::pread(fd, ptr.cast(), rem, offset as libc::off_t) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF on disk read"));
+        }
+        let adv = n as usize;
+        // SAFETY: `adv <= rem`.
+        ptr = unsafe { ptr.add(adv) };
+        offset += adv as u64;
+        rem -= adv;
+    }
+    Ok(())
+}
+
+/// # Safety
+/// `[ptr, ptr + len)` must point to valid readable memory.
+unsafe fn pwrite_exact_at(
+    fd: libc::c_int,
+    mut offset: u64,
+    mut ptr: *const u8,
+    mut rem: usize,
+) -> io::Result<()> {
+    while rem > 0 {
+        // SAFETY: `ptr..ptr+rem` lies within the caller-validated readable buffer.
+        let n = unsafe { libc::pwrite(fd, ptr.cast(), rem, offset as libc::off_t) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "zero-byte pwrite"));
+        }
+        let adv = n as usize;
+        // SAFETY: `adv <= rem`.
+        ptr = unsafe { ptr.add(adv) };
+        offset += adv as u64;
+        rem -= adv;
+    }
+    Ok(())
+}
+
+/// # Safety
+/// Every iovec in `iovs` must point to valid writable memory.
+unsafe fn preadv_all(fd: libc::c_int, mut offset: u64, iovs: &mut [libc::iovec]) -> io::Result<()> {
+    let mut idx = 0usize;
+    while idx < iovs.len() {
+        let batch_len = (iovs.len() - idx).min(MAX_SEGMENTS as usize);
+        // SAFETY: caller guarantees every iovec slice points to valid writable guest RAM.
+        let n = unsafe {
+            libc::preadv(fd, iovs[idx..].as_ptr(), batch_len as libc::c_int, offset as libc::off_t)
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF on disk read"));
+        }
+        let mut advanced = n as usize;
+        offset += n as u64;
+        while advanced > 0 && idx < iovs.len() {
+            if advanced >= iovs[idx].iov_len {
+                advanced -= iovs[idx].iov_len;
+                idx += 1;
+            } else {
+                // SAFETY: advancing within the remaining valid span of `iovs[idx]`.
+                iovs[idx].iov_base = unsafe { iovs[idx].iov_base.cast::<u8>().add(advanced).cast() };
+                iovs[idx].iov_len -= advanced;
+                advanced = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// # Safety
+/// Every iovec in `iovs` must point to valid readable memory.
+unsafe fn pwritev_all(fd: libc::c_int, mut offset: u64, iovs: &mut [libc::iovec]) -> io::Result<()> {
+    let mut idx = 0usize;
+    while idx < iovs.len() {
+        let batch_len = (iovs.len() - idx).min(MAX_SEGMENTS as usize);
+        // SAFETY: caller guarantees every iovec slice points to valid readable guest RAM.
+        let n = unsafe {
+            libc::pwritev(fd, iovs[idx..].as_ptr(), batch_len as libc::c_int, offset as libc::off_t)
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "zero-byte pwritev"));
+        }
+        let mut advanced = n as usize;
+        offset += n as u64;
+        while advanced > 0 && idx < iovs.len() {
+            if advanced >= iovs[idx].iov_len {
+                advanced -= iovs[idx].iov_len;
+                idx += 1;
+            } else {
+                // SAFETY: advancing within the remaining valid span of `iovs[idx]`.
+                iovs[idx].iov_base = unsafe { iovs[idx].iov_base.cast::<u8>().add(advanced).cast() };
+                iovs[idx].iov_len -= advanced;
+                advanced = 0;
+            }
+        }
+    }
+    Ok(())
+}

@@ -66,11 +66,7 @@ impl GuestMemory {
 
         // SAFETY: `cname` is a valid NUL-terminated C string; `shm_open` creates a new SHM fd.
         let raw_fd = unsafe {
-            libc::shm_open(
-                cname.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-                0o600 as libc::c_uint,
-            )
+            libc::shm_open(cname.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600 as libc::c_uint)
         };
         if raw_fd < 0 {
             return Err(io::Error::last_os_error());
@@ -358,7 +354,9 @@ fn validate_ram_layout(base_ipa: u64, size: usize) -> io::Result<()> {
     if size == 0 || !(size as u64).is_multiple_of(page) || !base_ipa.is_multiple_of(page) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("RAM base 0x{base_ipa:x} and size 0x{size:x} must be non-zero multiples of {HOST_PAGE_SIZE}"),
+            format!(
+                "RAM base 0x{base_ipa:x} and size 0x{size:x} must be non-zero multiples of {HOST_PAGE_SIZE}"
+            ),
         ));
     }
     let end = base_ipa
@@ -507,10 +505,7 @@ impl FakeStage2Mapper {
 impl Stage2Mapper for FakeStage2Mapper {
     fn map(&self, host_ptr: *mut u8, ipa: u64, size: usize, writable: bool) -> Result<(), HvError> {
         let page = HOST_PAGE_SIZE as u64;
-        if host_ptr.is_null()
-            || size == 0
-            || !ipa.is_multiple_of(page)
-            || !(size as u64).is_multiple_of(page)
+        if host_ptr.is_null() || size == 0 || !ipa.is_multiple_of(page) || !(size as u64).is_multiple_of(page)
         {
             return Err(HvError::BadArgument);
         }
@@ -659,7 +654,10 @@ mod tests {
 
         assert_eq!(mapper.map(mem.host_ptr(), ipa + 4096, HOST_PAGE_SIZE, true), Err(HvError::BadArgument));
         mapper.map(mem.host_ptr(), ipa, 2 * HOST_PAGE_SIZE, true).unwrap();
-        assert_eq!(mapper.map(mem.host_ptr(), ipa + HOST_PAGE_SIZE as u64, HOST_PAGE_SIZE, true), Err(HvError::Exists));
+        assert_eq!(
+            mapper.map(mem.host_ptr(), ipa + HOST_PAGE_SIZE as u64, HOST_PAGE_SIZE, true),
+            Err(HvError::Exists)
+        );
         assert_eq!(mapper.mappings().len(), 1);
         mapper.unmap(ipa, 2 * HOST_PAGE_SIZE).unwrap();
         assert!(mapper.mappings().is_empty());

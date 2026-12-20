@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Native Apple Silicon `Hypervisor.framework` virtual machine monitor (`guesthouse-vmm`).
 
+#![cfg(target_os = "macos")]
+
 pub mod acpi;
 pub mod control;
 pub mod devices;
@@ -22,8 +24,8 @@ pub mod virtio;
 pub use acpi::{AcpiBlobs, AcpiConfig};
 pub use control::ControlServer;
 pub use devices::{
-    ACPI_GED_EVT_PWRBTN, AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, SwtpmBackend,
-    TpmBackend, TpmCrb,
+    ACPI_GED_EVT_PWRBTN, AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, SwtpmBackend, TpmBackend,
+    TpmCrb,
 };
 pub use dtb::{DtbConfig, FdtBuilder, build_guest_dtb};
 pub use firmware::{PFlashNvram, PFlashRom};
@@ -31,8 +33,8 @@ pub use firmware::{PFlashNvram, PFlashRom};
 pub use gic::GicController;
 pub use gic::{FakeIrqSink, IrqEvent};
 pub use isv0::{
-    AddrMode, DecodedInsn, EmulError, FaultContext, Stage1MmuState, VcpuRegAccess, decode_insn,
-    emulate_isv0, translate_va_to_ipa,
+    AddrMode, DecodedInsn, EmulError, FaultContext, Stage1MmuState, VcpuRegAccess, decode_insn, emulate_isv0,
+    translate_va_to_ipa,
 };
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use machine::Machine;
@@ -42,9 +44,9 @@ pub use mem::HvfStage2Mapper;
 pub use mem::{FakeStage2Mapper, GuestMemory, GuestPhysReader};
 pub use mmio::{MmioRegion, MmioRouter, MmioRouterBuilder, MmioRouterError};
 pub use pci::{
-    BarDef, BarKind, KosmBusPci, KosmBusPciConfig, MsixState, NvmePci, NvmePciConfig, PciBdf,
-    PciBus, PciDevice, PciDummyFunc0, PciHostBridge, PvgFwdConfig, PvgFwdPci,
-    parse_kosm_bus_services, parse_service_mask,
+    BarDef, BarKind, KosmBusPci, KosmBusPciConfig, MsixState, NvmePci, NvmePciConfig, PciBdf, PciBus,
+    PciDevice, PciDummyFunc0, PciHostBridge, PvgFwdConfig, PvgFwdPci, parse_kosm_bus_services,
+    parse_service_mask,
 };
 pub use psci::{ExitReason, PsciAction, PsciCoordinator, VcpuPowerState};
 pub use smbios::{SmbiosBlobs, SmbiosConfig};
@@ -56,7 +58,6 @@ pub use traits::{
 pub use vcpu::VcpuManager;
 pub use vcpu::{GuestPhysMap, VcpuRunConfig, VcpuTelemetry, VmSyncState};
 pub use virtio::{
-    BlockBackend, BlockFlushMode, FileBlockBackend, HostFwd, NetStack, RamSwapBackend,
-    VirtioBalloonDevice, VirtioBlkDevice, VirtioDevice, VirtioNetConfig, VirtioNetDevice,
-    VirtioPciDevice, VirtioRngDevice,
+    BlockBackend, BlockFlushMode, FileBlockBackend, HostFwd, NetStack, RamSwapBackend, VirtioBalloonDevice,
+    VirtioBlkDevice, VirtioDevice, VirtioNetConfig, VirtioNetDevice, VirtioPciDevice, VirtioRngDevice,
 };

@@ -495,13 +495,9 @@ mod tests {
                 cur += 2;
             } else {
                 loop {
-                    let nul = blob[cur..]
-                        .iter()
-                        .position(|&b| b == 0)
-                        .expect("unterminated SMBIOS string");
+                    let nul = blob[cur..].iter().position(|&b| b == 0).expect("unterminated SMBIOS string");
                     assert!(nul > 0, "unexpected empty string in SMBIOS string-set");
-                    let s = std::str::from_utf8(&blob[cur..cur + nul])
-                        .expect("valid UTF-8 SMBIOS string");
+                    let s = std::str::from_utf8(&blob[cur..cur + nul]).expect("valid UTF-8 SMBIOS string");
                     strings.push(s);
                     cur += nul + 1;
                     assert!(cur < blob.len(), "missing double-NUL terminator");
@@ -568,8 +564,8 @@ mod tests {
             num_cpus: 8,
             memory_mb: 4096,
             uuid: [
-                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x46, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
-                0xEE, 0xFF,
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x46, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+                0xFF,
             ],
             ..SmbiosConfig::default()
         };
@@ -602,10 +598,7 @@ mod tests {
         assert_eq!(t1.get_str(t1.formatted[7]), Some("GH-0001"));
         assert_eq!(
             &t1.formatted[8..24],
-            &[
-                0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x46, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
-                0xEE, 0xFF
-            ]
+            &[0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x46, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]
         );
         assert_eq!(t1.formatted[24], 0x06);
         assert_eq!(t1.get_str(t1.formatted[25]), Some("guesthouse-vmm"));
@@ -692,10 +685,7 @@ mod tests {
     #[test]
     fn oem_strings_emit_type11_when_configured() {
         let cfg = SmbiosConfig {
-            oem_strings: vec![
-                "ds=nocloud;i=gh-01".to_string(),
-                "guesthouse.mode=win11".to_string(),
-            ],
+            oem_strings: vec!["ds=nocloud;i=gh-01".to_string(), "guesthouse.mode=win11".to_string()],
             ..SmbiosConfig::default()
         };
         let blobs = build_smbios3(&cfg);
@@ -751,18 +741,12 @@ mod tests {
     fn edge_cases_boundary_sizes_zero_inputs_and_nul_sanitization() {
         // Exact Type 17 boundary: 32766 MiB uses standard field, 32767 MiB switches to extended.
         let b_32766 = build_smbios3(&SmbiosConfig { memory_mb: 0x7FFE, ..SmbiosConfig::default() });
-        let t17_a = walk_smbios_tables(&b_32766.tables)
-            .into_iter()
-            .find(|t| t.table_type == 17)
-            .unwrap();
+        let t17_a = walk_smbios_tables(&b_32766.tables).into_iter().find(|t| t.table_type == 17).unwrap();
         assert_eq!(read_u16(t17_a.formatted, 12), 0x7FFE);
         assert_eq!(read_u32(t17_a.formatted, 28), 0);
 
         let b_32767 = build_smbios3(&SmbiosConfig { memory_mb: 0x7FFF, ..SmbiosConfig::default() });
-        let t17_b = walk_smbios_tables(&b_32767.tables)
-            .into_iter()
-            .find(|t| t.table_type == 17)
-            .unwrap();
+        let t17_b = walk_smbios_tables(&b_32767.tables).into_iter().find(|t| t.table_type == 17).unwrap();
         assert_eq!(read_u16(t17_b.formatted, 12), 0x7FFF);
         assert_eq!(read_u32(t17_b.formatted, 28), 0x7FFF);
 

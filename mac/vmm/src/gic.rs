@@ -6,7 +6,9 @@ use std::sync::Mutex;
 
 use guesthouse_hvf_sys::HvError;
 
-use crate::layout::{GICD_BASE, GICM_BASE, GICM_DOORBELL_IPA, GICR_BASE, GICR_SIZE, MSI_INTID_BASE, MSI_INTID_COUNT};
+use crate::layout::{
+    GICD_BASE, GICM_BASE, GICM_DOORBELL_IPA, GICR_BASE, GICR_SIZE, MSI_INTID_BASE, MSI_INTID_COUNT,
+};
 use crate::traits::IrqSink;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

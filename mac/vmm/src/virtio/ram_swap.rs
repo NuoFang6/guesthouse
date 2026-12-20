@@ -297,7 +297,11 @@ impl BlockBackend for RamSwapBackend {
                 let take = avail.min(chunk - copied);
                 // SAFETY: caller guarantees `src_ptr` is readable for `slen` bytes.
                 unsafe {
-                    core::ptr::copy_nonoverlapping(src_ptr.add(slice_off), tmp.as_mut_ptr().add(copied), take);
+                    core::ptr::copy_nonoverlapping(
+                        src_ptr.add(slice_off),
+                        tmp.as_mut_ptr().add(copied),
+                        take,
+                    );
                 }
                 copied += take;
                 slice_off += take;
@@ -330,7 +334,11 @@ impl BlockBackend for RamSwapBackend {
                         state &= !HPAGE_REUSABLE;
                     }
                     unsafe {
-                        core::ptr::copy_nonoverlapping(tmp.as_ptr(), self.ptr.as_ptr().add(cur), SUBPAGE_SIZE);
+                        core::ptr::copy_nonoverlapping(
+                            tmp.as_ptr(),
+                            self.ptr.as_ptr().add(cur),
+                            SUBPAGE_SIZE,
+                        );
                     }
                     if old_mask == 0 {
                         self.live_hpages.fetch_add(1, Ordering::Relaxed);
@@ -425,9 +433,7 @@ impl BlockBackend for RamSwapBackend {
 #[inline]
 fn is_all_zero(buf: &[u8]) -> bool {
     let (prefix, words, suffix) = unsafe { buf.align_to::<u64>() };
-    prefix.iter().all(|&b| b == 0)
-        && words.iter().all(|&w| w == 0)
-        && suffix.iter().all(|&b| b == 0)
+    prefix.iter().all(|&b| b == 0) && words.iter().all(|&w| w == 0) && suffix.iter().all(|&b| b == 0)
 }
 
 #[cfg(test)]

@@ -170,11 +170,7 @@ impl Ending {
     }
 
     fn backend_name(&self) -> &'static str {
-        if self
-            .log
-            .as_deref()
-            .and_then(Path::file_name)
-            .and_then(|n| n.to_str())
+        if self.log.as_deref().and_then(Path::file_name).and_then(|n| n.to_str())
             == Some(crate::vmm::NATIVE_LOG_FILE)
         {
             crate::vmm::VmmKind::GuesthouseVmm.display_name()
@@ -531,11 +527,9 @@ mod tests {
     #[test]
     fn native_vmm_log_fallback_messages_identify_guesthouse_vmm() {
         let log = Some(PathBuf::from("/run/fed/vmm.log"));
-        let start_fail = next(
-            &Starting,
-            &Event::Exited(Ending { clean: true, log: log.clone(), ..Ending::default() }),
-        )
-        .unwrap();
+        let start_fail =
+            next(&Starting, &Event::Exited(Ending { clean: true, log: log.clone(), ..Ending::default() }))
+                .unwrap();
         assert_eq!(start_fail.reason(), Some("guesthouse-vmm exited before it was ready"));
 
         let run_fail =

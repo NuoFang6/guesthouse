@@ -206,15 +206,9 @@ mod tests {
         let mut prev_end = 0u64;
         for (name, base, size) in regions {
             assert!(size > 0, "{name}: zero size");
-            assert!(
-                base >= prev_end,
-                "{name}: base 0x{base:x} overlaps previous end 0x{prev_end:x}"
-            );
+            assert!(base >= prev_end, "{name}: base 0x{base:x} overlaps previous end 0x{prev_end:x}");
             let end = base.checked_add(size).expect("IPA range overflow");
-            assert!(
-                end <= IPA_LIMIT,
-                "{name}: end 0x{end:x} exceeds 40-bit IPA limit 0x{IPA_LIMIT:x}"
-            );
+            assert!(end <= IPA_LIMIT, "{name}: end 0x{end:x} exceeds 40-bit IPA limit 0x{IPA_LIMIT:x}");
             prev_end = end;
         }
 

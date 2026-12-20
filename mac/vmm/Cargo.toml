@@ -14,7 +14,7 @@ name = "guesthouse_vmm"
 name = "guesthouse-vmm"
 path = "src/main.rs"
 
-[dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 guesthouse-hvf-sys = { path = "../hvf-sys" }
 guesthouse-kosm-bus-host = { path = "../kosm-bus-host" }
 guesthouse-kosm-bus-proto = { path = "../../shared/kosm-bus-proto" }
@@ -35,7 +35,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "socket-raw",
 ] }
 
-[dev-dependencies]
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 tempfile = "3"
 
 [lints]

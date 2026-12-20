@@ -15,8 +15,8 @@
 use crate::acpi::AcpiConfig;
 use crate::layout::{
     ACPI_GED_BASE, INTID_ACPI_GED, INTID_PCIE_INTA, INTID_PL011, PCIE_ECAM_BASE, PCIE_ECAM_SIZE,
-    PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE, PL011_BASE,
-    PL011_SIZE, TPM_CRB_BASE, TPM_CRB_SIZE,
+    PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE, PL011_BASE, PL011_SIZE,
+    TPM_CRB_BASE, TPM_CRB_SIZE,
 };
 
 // AML opcode constants (ACPI 6.4 Section 20.2 / 20.3).
@@ -93,11 +93,7 @@ pub fn encode_pkg_length(payload_len: usize, include_self: bool) -> Vec<u8> {
         vec![0x40 | ((total & 0x0F) as u8), ((total >> 4) & 0xFF) as u8]
     } else if payload_len + extra(3) < (1 << 20) {
         let total = payload_len + extra(3);
-        vec![
-            0x80 | ((total & 0x0F) as u8),
-            ((total >> 4) & 0xFF) as u8,
-            ((total >> 12) & 0xFF) as u8,
-        ]
+        vec![0x80 | ((total & 0x0F) as u8), ((total >> 4) & 0xFF) as u8, ((total >> 12) & 0xFF) as u8]
     } else {
         let total = payload_len + extra(4);
         assert!(total < (1 << 28), "AML PkgLength exceeds 28-bit maximum: {total}");
@@ -112,14 +108,8 @@ pub fn encode_pkg_length(payload_len: usize, include_self: bool) -> Vec<u8> {
 
 fn push_nameseg(out: &mut Vec<u8>, seg: &str) {
     let bytes = seg.as_bytes();
-    assert!(
-        !bytes.is_empty() && bytes.len() <= 4,
-        "AML NameSeg must be 1..=4 ASCII characters, got {seg:?}"
-    );
-    assert!(
-        bytes[0].is_ascii_uppercase() || bytes[0] == b'_',
-        "AML NameSeg lead char invalid: {seg:?}"
-    );
+    assert!(!bytes.is_empty() && bytes.len() <= 4, "AML NameSeg must be 1..=4 ASCII characters, got {seg:?}");
+    assert!(bytes[0].is_ascii_uppercase() || bytes[0] == b'_', "AML NameSeg lead char invalid: {seg:?}");
     assert!(
         bytes.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_'),
         "AML NameSeg contains invalid characters: {seg:?}"
@@ -316,18 +306,10 @@ pub fn aml_memory32_fixed(read_write: bool, addr: u32, size: u32) -> Vec<u8> {
 }
 
 /// Encode an Extended Interrupt Descriptor (ACPI 6.4 Section 6.4.3.6, tag `0x89`).
-pub fn aml_interrupt(
-    consumer: bool,
-    edge: bool,
-    active_low: bool,
-    shared: bool,
-    irqs: &[u32],
-) -> Vec<u8> {
+pub fn aml_interrupt(consumer: bool, edge: bool, active_low: bool, shared: bool, irqs: &[u32]) -> Vec<u8> {
     assert!(!irqs.is_empty() && irqs.len() <= usize::from(u8::MAX));
-    let flags = u8::from(consumer)
-        | (u8::from(edge) << 1)
-        | (u8::from(active_low) << 2)
-        | (u8::from(shared) << 3);
+    let flags =
+        u8::from(consumer) | (u8::from(edge) << 1) | (u8::from(active_low) << 2) | (u8::from(shared) << 3);
     let len = (2 + irqs.len() * 4) as u16;
     let mut v = Vec::with_capacity(3 + usize::from(len));
     v.push(RES_EXTENDED_INTERRUPT);
@@ -659,10 +641,8 @@ pub fn build_pci_host_bridge_osc_method() -> Vec<u8> {
         &aml_lnot(&aml_equal(&aml_arg(1), &encode_int(1))),
         &[aml_or(&cdw1, &encode_int(0x08), Some(&cdw1))],
     );
-    let mask_check = aml_if(
-        &aml_lnot(&aml_equal(&cdw3, &ctrl)),
-        &[aml_or(&cdw1, &encode_int(0x10), Some(&cdw1))],
-    );
+    let mask_check =
+        aml_if(&aml_lnot(&aml_equal(&cdw3, &ctrl)), &[aml_or(&cdw1, &encode_int(0x10), Some(&cdw1))]);
 
     let uuid_match = aml_if(
         &aml_equal(&aml_arg(0), &aml_touuid("33DB4D5B-1FF7-401C-9657-7441C03DD766")),
@@ -682,12 +662,7 @@ pub fn build_pci_host_bridge_osc_method() -> Vec<u8> {
         "_OSC",
         4,
         false,
-        &[
-            aml_create_dword_field(&aml_arg(3), 0, "CDW1"),
-            uuid_match,
-            uuid_mismatch,
-            aml_return(&aml_arg(3)),
-        ],
+        &[aml_create_dword_field(&aml_arg(3), 0, "CDW1"), uuid_match, uuid_mismatch, aml_return(&aml_arg(3))],
     )
 }
 
@@ -747,10 +722,7 @@ fn build_ged_device() -> Vec<u8> {
         true,
         &[
             aml_store(&encode_name_string("ESEL"), &aml_local(0)),
-            aml_if(
-                &aml_and(&aml_local(0), &encode_int(0x03), None),
-                &[aml_notify("\\_SB.PWRB", 0x80)],
-            ),
+            aml_if(&aml_and(&aml_local(0), &encode_int(0x03), None), &[aml_notify("\\_SB.PWRB", 0x80)]),
         ],
     );
 
@@ -768,11 +740,7 @@ fn build_ged_device() -> Vec<u8> {
 }
 
 fn build_tpm_device() -> Vec<u8> {
-    let crs = aml_resource_template(&[aml_memory32_fixed(
-        true,
-        TPM_CRB_BASE as u32,
-        TPM_CRB_SIZE as u32,
-    )]);
+    let crs = aml_resource_template(&[aml_memory32_fixed(true, TPM_CRB_BASE as u32, TPM_CRB_SIZE as u32)]);
     aml_device(
         "TPM0",
         &[
@@ -951,14 +919,13 @@ mod tests {
 
         // Exact 125-byte golden _OSC method verified against QEMU aarch64 virt DSDT.
         let expected_osc: &[u8] = &[
-            0x14, 0x4c, 0x07, 0x5f, 0x4f, 0x53, 0x43, 0x04, 0x8a, 0x6b, 0x00, 0x43, 0x44, 0x57,
-            0x31, 0xa0, 0x4e, 0x05, 0x93, 0x68, 0x11, 0x13, 0x0a, 0x10, 0x5b, 0x4d, 0xdb, 0x33,
-            0xf7, 0x1f, 0x1c, 0x40, 0x96, 0x57, 0x74, 0x41, 0xc0, 0x3d, 0xd7, 0x66, 0x8a, 0x6b,
-            0x0a, 0x04, 0x43, 0x44, 0x57, 0x32, 0x8a, 0x6b, 0x0a, 0x08, 0x43, 0x44, 0x57, 0x33,
-            0x70, 0x43, 0x44, 0x57, 0x33, 0x60, 0x7b, 0x60, 0x0a, 0x1f, 0x60, 0xa0, 0x10, 0x92,
-            0x93, 0x69, 0x01, 0x7d, 0x43, 0x44, 0x57, 0x31, 0x0a, 0x08, 0x43, 0x44, 0x57, 0x31,
-            0xa0, 0x13, 0x92, 0x93, 0x43, 0x44, 0x57, 0x33, 0x60, 0x7d, 0x43, 0x44, 0x57, 0x31,
-            0x0a, 0x10, 0x43, 0x44, 0x57, 0x31, 0x70, 0x60, 0x43, 0x44, 0x57, 0x33, 0xa1, 0x0c,
+            0x14, 0x4c, 0x07, 0x5f, 0x4f, 0x53, 0x43, 0x04, 0x8a, 0x6b, 0x00, 0x43, 0x44, 0x57, 0x31, 0xa0,
+            0x4e, 0x05, 0x93, 0x68, 0x11, 0x13, 0x0a, 0x10, 0x5b, 0x4d, 0xdb, 0x33, 0xf7, 0x1f, 0x1c, 0x40,
+            0x96, 0x57, 0x74, 0x41, 0xc0, 0x3d, 0xd7, 0x66, 0x8a, 0x6b, 0x0a, 0x04, 0x43, 0x44, 0x57, 0x32,
+            0x8a, 0x6b, 0x0a, 0x08, 0x43, 0x44, 0x57, 0x33, 0x70, 0x43, 0x44, 0x57, 0x33, 0x60, 0x7b, 0x60,
+            0x0a, 0x1f, 0x60, 0xa0, 0x10, 0x92, 0x93, 0x69, 0x01, 0x7d, 0x43, 0x44, 0x57, 0x31, 0x0a, 0x08,
+            0x43, 0x44, 0x57, 0x31, 0xa0, 0x13, 0x92, 0x93, 0x43, 0x44, 0x57, 0x33, 0x60, 0x7d, 0x43, 0x44,
+            0x57, 0x31, 0x0a, 0x10, 0x43, 0x44, 0x57, 0x31, 0x70, 0x60, 0x43, 0x44, 0x57, 0x33, 0xa1, 0x0c,
             0x7d, 0x43, 0x44, 0x57, 0x31, 0x0a, 0x04, 0x43, 0x44, 0x57, 0x31, 0xa4, 0x6b,
         ];
         assert_eq!(build_pci_host_bridge_osc_method(), expected_osc);

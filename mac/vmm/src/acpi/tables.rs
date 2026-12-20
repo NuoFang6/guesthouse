@@ -6,14 +6,12 @@
 //! `bios-linker-loader` pointer relocations before their `ADD_CHECKSUM` command.
 
 use crate::acpi::aml::build_dsdt_aml;
-use crate::acpi::loader::{
-    ACPI_RSDP_FILE, ACPI_TABLES_FILE, BiosLinker, ZONE_FSEG, ZONE_HIGH,
-};
+use crate::acpi::loader::{ACPI_RSDP_FILE, ACPI_TABLES_FILE, BiosLinker, ZONE_FSEG, ZONE_HIGH};
 use crate::acpi::{AcpiBlobs, AcpiConfig};
 use crate::layout::{
-    GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, GICR_STRIDE, INTID_PL011, INTID_PMU,
-    INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE,
-    MSI_INTID_COUNT, PCIE_ECAM_BASE, PL011_BASE, PL011_SIZE, TPM_CRB_CTRL_AREA_IPA,
+    GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, GICR_STRIDE, INTID_PL011, INTID_PMU, INTID_TIMER_NS_EL1,
+    INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE, MSI_INTID_COUNT, PCIE_ECAM_BASE,
+    PL011_BASE, PL011_SIZE, TPM_CRB_CTRL_AREA_IPA,
 };
 
 /// 6-byte ACPI OEM identifier shared across RSDP and SDT headers.
@@ -119,23 +117,10 @@ fn end_table(blob: &mut [u8], linker: &mut BiosLinker, start: u32) {
     let len_u32 = u32::try_from(len).expect("ACPI table length exceeds u32");
     blob[start_usize + SDT_LENGTH_OFFSET..start_usize + SDT_LENGTH_OFFSET + 4]
         .copy_from_slice(&len_u32.to_le_bytes());
-    linker.add_checksum(
-        ACPI_TABLES_FILE,
-        blob,
-        start,
-        len_u32,
-        start + SDT_CHECKSUM_OFFSET as u32,
-    );
+    linker.add_checksum(ACPI_TABLES_FILE, blob, start, len_u32, start + SDT_CHECKSUM_OFFSET as u32);
 }
 
-fn push_gas(
-    buf: &mut Vec<u8>,
-    space_id: u8,
-    bit_width: u8,
-    bit_offset: u8,
-    access_size: u8,
-    address: u64,
-) {
+fn push_gas(buf: &mut Vec<u8>, space_id: u8, bit_width: u8, bit_offset: u8, access_size: u8, address: u64) {
     buf.push(space_id);
     buf.push(bit_width);
     buf.push(bit_offset);
@@ -173,14 +158,7 @@ fn append_fadt(blob: &mut Vec<u8>, linker: &mut BiosLinker, dsdt_offset: u32) ->
     // Offset 140 (8B): X_DSDT (patched to DSDT offset by bios-linker-loader).
     debug_assert_eq!(blob.len() - start as usize, FADT_X_DSDT_OFFSET as usize);
     blob.extend_from_slice(&0u64.to_le_bytes());
-    linker.add_pointer(
-        ACPI_TABLES_FILE,
-        blob,
-        start + FADT_X_DSDT_OFFSET,
-        8,
-        ACPI_TABLES_FILE,
-        dsdt_offset,
-    );
+    linker.add_pointer(ACPI_TABLES_FILE, blob, start + FADT_X_DSDT_OFFSET, 8, ACPI_TABLES_FILE, dsdt_offset);
 
     // Offsets 148..268: X_PM1a/b, X_PM2, X_PM_TMR, X_GPE0/1, SLEEP_CONTROL, SLEEP_STATUS (10 GAS).
     for _ in 0..10 {
@@ -282,12 +260,7 @@ struct PpttCacheDesc {
     line_size: u16,
 }
 
-fn push_pptt_cache(
-    blob: &mut Vec<u8>,
-    pptt_start: usize,
-    next_level: u32,
-    desc: &PpttCacheDesc,
-) -> u32 {
+fn push_pptt_cache(blob: &mut Vec<u8>, pptt_start: usize, next_level: u32, desc: &PpttCacheDesc) -> u32 {
     let off = (blob.len() - pptt_start) as u32;
     let node_start = blob.len();
     blob.push(PPTT_TYPE_CACHE);
@@ -546,14 +519,7 @@ fn build_rsdp(linker: &mut BiosLinker, xsdt_offset: u32) -> Vec<u8> {
     // Order is critical: v1 checksum (0..20) and XsdtAddress pointer (24..32)
     // must complete before the extended v2 checksum (0..36) is computed.
     linker.add_checksum(ACPI_RSDP_FILE, &mut rsdp, 0, RSDP_V1_LEN, RSDP_V1_CHECKSUM_OFFSET);
-    linker.add_pointer(
-        ACPI_RSDP_FILE,
-        &mut rsdp,
-        RSDP_XSDT_ADDR_OFFSET,
-        8,
-        ACPI_TABLES_FILE,
-        xsdt_offset,
-    );
+    linker.add_pointer(ACPI_RSDP_FILE, &mut rsdp, RSDP_XSDT_ADDR_OFFSET, 8, ACPI_TABLES_FILE, xsdt_offset);
     linker.add_checksum(ACPI_RSDP_FILE, &mut rsdp, 0, RSDP_V2_LEN, RSDP_V2_CHECKSUM_OFFSET);
 
     rsdp

@@ -3,9 +3,10 @@
 
 use std::process::ExitCode;
 
-use guesthouse_vmm::{CLI_USAGE, CliParseOutcome, ExitReason, MachineConfig};
-
+#[cfg(target_os = "macos")]
 fn main() -> ExitCode {
+    use guesthouse_vmm::{CLI_USAGE, CliParseOutcome, ExitReason, MachineConfig};
+
     let outcome = match MachineConfig::parse_args(std::env::args().skip(1)) {
         Ok(o) => o,
         Err(err) => {
@@ -24,12 +25,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliParseOutcome::Run(cfg) => {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            #[cfg(target_arch = "aarch64")]
             {
                 match guesthouse_vmm::Machine::run(*cfg) {
-                    Ok(ExitReason::PowerOff | ExitReason::Reset | ExitReason::Quit) => {
-                        ExitCode::SUCCESS
-                    }
+                    Ok(ExitReason::PowerOff | ExitReason::Reset | ExitReason::Quit) => ExitCode::SUCCESS,
                     Ok(ExitReason::Fatal(msg)) => {
                         eprintln!("guesthouse-vmm: fatal VM exit: {msg}");
                         ExitCode::FAILURE
@@ -40,7 +39,7 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            #[cfg(not(target_arch = "aarch64"))]
             {
                 let _ = (cfg, ExitReason::Quit);
                 eprintln!("guesthouse-vmm: only supported on Apple Silicon macOS (aarch64)");
@@ -48,4 +47,10 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() -> ExitCode {
+    eprintln!("guesthouse-vmm: only supported on Apple Silicon macOS (aarch64)");
+    ExitCode::FAILURE
 }

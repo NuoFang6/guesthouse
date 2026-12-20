@@ -12,8 +12,8 @@ pub mod nvme;
 pub mod pvg_fwd;
 
 pub use bus::{
-    BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PCI_COMMAND_MASTER, PCI_COMMAND_MEMORY, PciBdf,
-    PciBus, PciDevice, PciDummyFunc0, PciHostBridge,
+    BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PCI_COMMAND_MASTER, PCI_COMMAND_MEMORY, PciBdf, PciBus,
+    PciDevice, PciDummyFunc0, PciHostBridge,
 };
 pub use ecam::{PciEcamDevice, PciMmioWindow};
 pub use kosm_bus::{KosmBusPci, KosmBusPciConfig, parse_kosm_bus_services, parse_service_mask};

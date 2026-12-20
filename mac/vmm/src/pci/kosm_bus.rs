@@ -10,15 +10,14 @@ use std::sync::{Arc, Mutex};
 
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_BAR_MMIO, KOSM_BUS_BAR_SHM, KOSM_BUS_BAR0_SIZE, KOSM_BUS_BAR4_DEFAULT_SIZE,
-    KOSM_BUS_DOORBELL_BASE, KOSM_BUS_DOORBELL_END, KOSM_BUS_MSIX_PBA_OFFSET,
-    KOSM_BUS_MSIX_TABLE_OFFSET, KOSM_BUS_MSIX_VECTORS_DEFAULT, KOSM_BUS_PAGE_SIZE,
-    KOSM_BUS_PCI_CLASS, KOSM_BUS_PCI_DEVICE, KOSM_BUS_PCI_REV, KOSM_BUS_PCI_SUBSYS_DEVICE,
-    KOSM_BUS_PCI_SUBSYS_VENDOR, KOSM_BUS_PCI_VENDOR,
+    KOSM_BUS_DOORBELL_BASE, KOSM_BUS_DOORBELL_END, KOSM_BUS_MSIX_PBA_OFFSET, KOSM_BUS_MSIX_TABLE_OFFSET,
+    KOSM_BUS_MSIX_VECTORS_DEFAULT, KOSM_BUS_PAGE_SIZE, KOSM_BUS_PCI_CLASS, KOSM_BUS_PCI_DEVICE,
+    KOSM_BUS_PCI_REV, KOSM_BUS_PCI_SUBSYS_DEVICE, KOSM_BUS_PCI_SUBSYS_VENDOR, KOSM_BUS_PCI_VENDOR,
 };
 use kosm_bus_host::{
     AudioConfig, ClockOffsetHandler, FsConfig, HostCallbacks, HostConfig, KOSM_BUS_HOST_SVC_AUDIO,
-    KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_INPUT, KOSM_BUS_HOST_SVC_MEMCTRL,
-    KOSM_BUS_HOST_SVC_NET, KOSM_BUS_HOST_SVC_STREAM, KosmBusHost, NetConfig, RaiseMsixHandler,
+    KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_INPUT, KOSM_BUS_HOST_SVC_MEMCTRL, KOSM_BUS_HOST_SVC_NET,
+    KOSM_BUS_HOST_SVC_STREAM, KosmBusHost, NetConfig, RaiseMsixHandler,
 };
 
 use crate::pci::bus::{BarDef, BarKind, PciBdf, PciDevice};
@@ -169,10 +168,7 @@ impl KosmBusPci {
             if s.bar4_offset.checked_add(s.size).is_none_or(|end| end > KOSM_BUS_BAR4_DEFAULT_SIZE) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!(
-                        "kosm-bus slice {}/{} exceeds BAR 4 aperture",
-                        s.service_id, s.slice_id
-                    ),
+                    format!("kosm-bus slice {}/{} exceeds BAR 4 aperture", s.service_id, s.slice_id),
                 ));
             }
             let size = usize::try_from(s.size)
@@ -409,10 +405,7 @@ mod tests {
         // Read KOSM_BUS_REG_MAGIC via BAR 0 MMIO.
         let bar0_ipa = bus.mapped_bar_ipa(bdf, 0).unwrap();
         let rel = bar0_ipa - crate::layout::PCIE_MMIO32_BASE;
-        assert_eq!(
-            mmio32.read(rel + u64::from(KOSM_BUS_REG_MAGIC), 4),
-            u64::from(KOSM_BUS_MAGIC)
-        );
+        assert_eq!(mmio32.read(rel + u64::from(KOSM_BUS_REG_MAGIC), 4), u64::from(KOSM_BUS_MAGIC));
 
         // Configure MSI-X vector 0 (admin) and enable MSI-X.
         let tbl = rel + u64::from(KOSM_BUS_MSIX_TABLE_OFFSET);
@@ -446,7 +439,10 @@ mod tests {
                 | KOSM_BUS_HOST_SVC_AUDIO
                 | KOSM_BUS_HOST_SVC_MEMCTRL
         );
-        assert_eq!(parse_kosm_bus_services("fs+net+audio").unwrap(), KOSM_BUS_HOST_SVC_FS | KOSM_BUS_HOST_SVC_NET | KOSM_BUS_HOST_SVC_AUDIO);
+        assert_eq!(
+            parse_kosm_bus_services("fs+net+audio").unwrap(),
+            KOSM_BUS_HOST_SVC_FS | KOSM_BUS_HOST_SVC_NET | KOSM_BUS_HOST_SVC_AUDIO
+        );
         assert_eq!(parse_service_mask("").unwrap(), 0);
         assert!(parse_service_mask("input+bogus").is_err());
     }

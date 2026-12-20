@@ -164,7 +164,8 @@ impl VirtioInterrupt {
         let was = self.intx_disabled.swap(disabled, Ordering::AcqRel);
         if disabled && !was && self.isr_status.load(Ordering::Acquire) != 0 {
             let _ = self.irq_sink.set_spi(self.intx_intid, false);
-        } else if !disabled && was && self.isr_status.load(Ordering::Acquire) != 0 && !self.msix.is_enabled() {
+        } else if !disabled && was && self.isr_status.load(Ordering::Acquire) != 0 && !self.msix.is_enabled()
+        {
             let _ = self.irq_sink.set_spi(self.intx_intid, true);
         }
     }
@@ -221,21 +222,11 @@ impl VirtioPciDevice {
     ) -> Self {
         let num_queues = backend.num_queues().max(1);
         let num_vectors = num_queues.saturating_add(1).min(64);
-        let msix = Arc::new(MsixState::new(
-            num_vectors,
-            0,
-            BAR0_MSIX_TABLE_OFF,
-            0,
-            BAR0_MSIX_PBA_OFF,
-        ));
+        let msix = Arc::new(MsixState::new(num_vectors, 0, BAR0_MSIX_TABLE_OFF, 0, BAR0_MSIX_PBA_OFF));
         // Swizzled INTA# mapping matching `dtb.rs` (`INTID_PCIE_INTA + (dev % 4)`).
         let intx_intid = INTID_PCIE_INTA + (u32::from(bdf.dev) % 4);
-        let interrupt = Arc::new(VirtioInterrupt::new(
-            Arc::clone(&msix),
-            Arc::clone(&irq_sink),
-            intx_intid,
-            num_queues,
-        ));
+        let interrupt =
+            Arc::new(VirtioInterrupt::new(Arc::clone(&msix), Arc::clone(&irq_sink), intx_intid, num_queues));
 
         let dev_id = backend.device_id();
         let pci_dev_id = 0x1040u16.wrapping_add(dev_id);
@@ -364,7 +355,11 @@ impl VirtioPciDevice {
                 .map_or(u64::from(VIRTIO_MSI_NO_VECTOR), |v| u64::from(v.load(Ordering::Acquire))),
             (0x1c, 2) => st.queues.get(q_idx).map_or(0, |q| u64::from(q.ready)),
             (0x1e, 2) => {
-                if q_idx < st.queues.len() { u64::from(st.queue_select) } else { 0 }
+                if q_idx < st.queues.len() {
+                    u64::from(st.queue_select)
+                } else {
+                    0
+                }
             }
             (0x20, 4) => st.queues.get(q_idx).map_or(0, |q| q.desc_table & 0xffff_ffff),
             (0x24, 4) => st.queues.get(q_idx).map_or(0, |q| q.desc_table >> 32),
@@ -392,8 +387,9 @@ impl VirtioPciDevice {
                     _ => 0,
                 };
                 bytes[0x0c..0x10].copy_from_slice(&drv_word.to_le_bytes());
-                bytes[0x10..0x12]
-                    .copy_from_slice(&self.interrupt.config_msix_vector.load(Ordering::Acquire).to_le_bytes());
+                bytes[0x10..0x12].copy_from_slice(
+                    &self.interrupt.config_msix_vector.load(Ordering::Acquire).to_le_bytes(),
+                );
                 bytes[0x12..0x14].copy_from_slice(&(st.queues.len() as u16).to_le_bytes());
                 bytes[0x14] = st.device_status;
                 bytes[0x15] = st.config_generation;
@@ -427,8 +423,8 @@ impl VirtioPciDevice {
                     let offered = self.backend.device_features();
                     match st.driver_feature_select {
                         0 => {
-                            st.driver_features =
-                                (st.driver_features & 0xffff_ffff_0000_0000) | ((value & 0xffff_ffff) & offered);
+                            st.driver_features = (st.driver_features & 0xffff_ffff_0000_0000)
+                                | ((value & 0xffff_ffff) & offered);
                         }
                         1 => {
                             st.driver_features = (st.driver_features & 0x0000_0000_ffff_ffff)
