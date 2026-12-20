@@ -29,6 +29,7 @@ mod ubuntu;
 pub use agent_port::{AGENT_CHARDEV, AGENT_PORT_NAME, AGENT_SOCKET};
 pub use amd::{AmdBoot, RENDER_SERVER};
 pub use android::{AndroidBoot, AndroidCard, LOGCAT_FILE};
+pub use arguments::XHCI_PORTS;
 pub use clipboard_port::{CLIPBOARD_CHARDEV, CLIPBOARD_PORT_NAME, CLIPBOARD_SOCKET};
 pub use disk_node::names_disk_file;
 pub use drives::names_system_drive;

@@ -1,0 +1,6 @@
+
+system_ss.add(when: 'CONFIG_USB', if_true: files(
+  'dev-guesthouse-camera.c',
+  'dev-guesthouse-mic.c',
+  'dev-guesthouse-pad.c',
+))

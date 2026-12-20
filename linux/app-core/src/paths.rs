@@ -60,6 +60,8 @@ const YOUR_PLUGINS_FOLDER: &str = "plugins";
 /// The logs of plugins' programs, a folder for each machine, in the state folder: a machine's folder
 /// is exported and copied, and a slot's notes go with the slot.
 const PLUGIN_LOGS_FOLDER: &str = "plugin-logs";
+/// The USB stream relay's output, in a machine's folder of logs.
+const USB_STREAM_LOG: &str = "usb-stream.log";
 /// The folders plugins' programs keep their own files in, one for each plugin, in the state folder, as
 /// a plugin's own folder is what the user agreed to and must not change.
 const PLUGIN_DATA_FOLDER: &str = "plugin-data";
@@ -314,6 +316,11 @@ impl Paths {
     /// Where a machine's plugins' programs write, by the machine's id.
     pub fn plugin_logs(&self, machine: &str) -> PathBuf {
         self.state.join(PLUGIN_LOGS_FOLDER).join(machine)
+    }
+
+    /// What the USB stream relay wrote on this machine, the newest run's, beside the plugins' logs.
+    pub fn usb_stream_log(&self, machine: &str) -> PathBuf {
+        self.plugin_logs(machine).join(USB_STREAM_LOG)
     }
 
     /// Where a plugin's program keeps its own files, by the plugin's id.

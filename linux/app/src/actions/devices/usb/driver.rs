@@ -41,6 +41,7 @@ fn suggested(machine: &Machine, run: &Status, facts: &UsbFacts, device: &UsbDevi
     if machine.kind != Kind::Windows
         || facts.machine != machine.id
         || !facts.running
+        || !facts.can_attach()
         || run.state != State::Running
         || run.busy
         || !device.functions.is_empty()
@@ -74,7 +75,7 @@ fn suggested(machine: &Machine, run: &Status, facts: &UsbFacts, device: &UsbDevi
 
 pub fn for_editor(machine: &Machine, run: &Status, state: &UsbState) -> Option<Suggestion> {
     let edit = state.editing.as_ref()?;
-    if state.saving || edit.machine != machine.id {
+    if state.saving || state.in_use(&edit.device.qemu_id()) || edit.machine != machine.id {
         return None;
     }
     let facts = state.facts.as_ref()?;

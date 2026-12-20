@@ -5,7 +5,7 @@
 //! The device shows its screen on QEMU's console, so the viewer gets it through the D-Bus display as
 //! it gets a plain machine's, and the keyboard and pointer are QEMU's.
 
-use super::arguments::words;
+use super::arguments::{XHCI_PORTS, words};
 use super::disk_node::{DiskOptions, disk_node};
 use super::forwarding_jail::{DEVICES, gpu_nodes};
 use super::qemu_jail::PID_FILE;
@@ -177,7 +177,9 @@ impl VmPlan {
             "-device",
             &screen,
             "-device",
-            "qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7",
+            &format!(
+                "qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2={XHCI_PORTS},p3={XHCI_PORTS}"
+            ),
             "-device",
             "usb-kbd,id=kbd,bus=xhci.0",
             "-device",

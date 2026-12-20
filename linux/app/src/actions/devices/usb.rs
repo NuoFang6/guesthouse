@@ -3,12 +3,14 @@
 //! when the machine starts or stops, on Look Again, and after an attach or detach.
 
 pub mod driver;
+pub mod stream;
 use super::{Asked, DevicesMsg};
 use crate::app::{App, Message};
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::plugins::provider::{self, Decision, Offer, Pick};
 use guesthouse_app_core::tasks::State;
 use guesthouse_app_core::usb::alias::{Alias, aliases, save_alias};
+use guesthouse_app_core::usb::models::{self, Capabilities};
 use guesthouse_app_core::usb::{
     Ended, Found, ReadOnlySelection, UsbDevice, UsbFunction, attach_usb, checked_attached_usb, detach_usb,
     usb_devices,
@@ -35,6 +37,8 @@ pub struct UsbFacts {
     pub machine: String,
     /// Whether it ran when they were read: a machine that is off has nothing attached.
     pub running: bool,
+    /// Models actually offered by this VM. A missing answer leaves local editing available.
+    pub models: Option<Capabilities>,
     pub devices: Vec<UsbDevice>,
     pub labels: BTreeMap<String, Alias>,
     /// The QEMU ids of what is attached.
@@ -51,6 +55,7 @@ pub struct UsbState {
     pub saving: bool,
     /// Local to the displayed machine. A selection confers no access.
     pub group: Vec<Member>,
+    pub stream: Option<stream::Stream>,
     pub new_device: Option<u64>,
     reading: bool,
     /// The machine, and whether it ran and was busy, at the last read: a change reads again.
@@ -59,6 +64,7 @@ pub struct UsbState {
 
 /// Each second, on the USB card's tab: read again when the machine is another, or it started or stopped.
 pub fn tick(app: &mut App) {
+    stream::tick(app);
     if tab_of(CardId::Usb) != Some(app.tab) || !app.window.open {
         app.areas.devices.usb.asked_for = None;
         return;
@@ -93,6 +99,7 @@ pub fn read(app: &mut App) {
         Message::Devices(DevicesMsg::Usb(Box::new(UsbFacts {
             machine: machine.id.clone(),
             running,
+            models: if running { models::capabilities(context, &machine) } else { None },
             devices,
             labels,
             providers: if running { provider::offers(context, &machine) } else { BTreeMap::new() },
@@ -186,6 +193,10 @@ impl Member {
 }
 
 impl UsbFacts {
+    pub fn can_attach(&self) -> bool {
+        self.models.is_none_or(|caps| caps.attach)
+    }
+
     pub fn shared(&self, id: &str) -> bool {
         self.providers.values().any(|offer| offer.busy.iter().any(|item| item == id))
     }
@@ -296,7 +307,9 @@ pub fn choose(app: &mut App, machine: &Machine, id: &str, instance: u64, role: &
 /// Attach: a device this user can't open first needs a step as root, and one this PC is using asks.
 pub fn attach(app: &mut App, machine: &Machine, id: &str) {
     let Some(device) = device(app, machine, id) else { return };
-    if app.areas.devices.usb.facts.as_ref().is_some_and(|facts| facts.shared(id)) {
+    if app.areas.devices.usb.in_use(id)
+        || app.areas.devices.usb.facts.as_ref().is_some_and(|facts| !facts.can_attach() || facts.shared(id))
+    {
         return;
     }
     if !device.can_open(&app.context) {
@@ -326,6 +339,9 @@ pub fn detach(app: &mut App, machine: &Machine, id: &str) {
 /// Attaches or detaches on a job, then reads again.
 pub fn change(app: &mut App, machine: &Machine, device: UsbDevice, attach: bool) {
     let machine = machine.clone();
+    if attach && app.areas.devices.usb.in_use(&device.qemu_id()) {
+        return;
+    }
     let what = if attach { "attach usb" } else { "detach usb" };
     app.jobs.spawn(format!("{what} {}", machine.id), move |context| {
         let done = if attach {

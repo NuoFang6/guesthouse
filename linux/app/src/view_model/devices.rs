@@ -508,6 +508,10 @@ fn usb(
         }
         let id = device.qemu_id();
         let inside = facts.is_some_and(|facts| facts.attached.contains(&id));
+        let streaming = state.in_use(&id);
+        if streaming {
+            notes.push("Streaming".to_owned());
+        }
         let shared = facts.is_some_and(|facts| facts.shared(&id));
         if shared {
             notes.push("Sharing info".to_string());
@@ -556,7 +560,11 @@ fn usb(
         } else if let Some(hint) = hint {
             button("Attach", DevicesAction::UseWindowsDriver(hint.key()), true)
         } else {
-            button("Attach", DevicesAction::AttachUsb(id), running && editor.is_none() && !shared)
+            button(
+                "Attach",
+                DevicesAction::AttachUsb(id),
+                running && editor.is_none() && !shared && !streaming && facts.is_some_and(|f| f.can_attach()),
+            )
         });
         rows.push(DevicesRow::Note(row));
         if let Some(edit) = editor
@@ -618,10 +626,42 @@ fn usb(
             "usb-group",
             "Local USB group",
             &facts.summary(&state.group),
-            "Only this selection is kept. Unplugging a member clears the group. No media is captured.",
+            "Selecting a group keeps it local. Stream to VM sends the chosen camera, microphone or gamepad input directly to the VM. Extra gamepad controls use a separate HID report.",
         );
+        use guesthouse_app_core::usb::UsbFunction;
+        if running && state.stream.is_none() && !status.busy {
+            let models = facts.models.filter(|m| Some(m.process) == status.qemu);
+            if models.is_some()
+                && status.slot.is_some()
+                && let Some(plan) = crate::actions::devices::usb::stream::plan(facts, &state.group)
+            {
+                group.buttons.push(button("Stream to VM", DevicesAction::StreamUsb(plan), true));
+            } else if state.group.iter().all(|m| {
+                matches!(
+                    m.function,
+                    Some(UsbFunction::Camera | UsbFunction::Microphone | UsbFunction::Gamepad)
+                )
+            }) {
+                group.info = if models.is_none() || !facts.checked || status.slot.is_none() {
+                    "Could not check USB streaming support. Choose Look Again to retry."
+                } else {
+                    "This VM cannot stream all selected inputs. Your selection stays local."
+                }
+                .into();
+            }
+        }
         group.buttons.push(button("Clear", DevicesAction::ClearUsbGroup, true));
         rows.push(DevicesRow::Note(group));
+    }
+    if let (Some(facts), Some(active)) = (facts, &state.stream) {
+        let mut row = note(
+            "usb-stream",
+            "USB stream",
+            &facts.summary(&active.group),
+            "Linux keeps the hardware. The VM can use these inputs until you stop, disconnect a device or close this window.",
+        );
+        row.buttons.push(button("Stop stream", DevicesAction::StopUsbStream, true));
+        rows.push(DevicesRow::Note(row));
     }
     if let Some(facts) = facts.filter(|f| running && f.running) {
         for (i, (name, choice, stop)) in facts.choices(&state.group).into_iter().enumerate() {
@@ -688,7 +728,7 @@ fn usb(
     };
     rows.extend(question.map(DevicesRow::Question));
     let note = if running {
-        "They leave this PC until detached or the VM stops"
+        "Attach moves a device to the VM. Streaming keeps it on this PC."
     } else {
         "The VM must be running to attach one"
     };

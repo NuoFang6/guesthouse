@@ -254,6 +254,10 @@ pub enum DevicesAction {
     /// Review a host-side suggestion for the open USB row.
     #[cfg(target_os = "linux")]
     UseWindowsDriver(String),
+    #[cfg(target_os = "linux")]
+    StreamUsb(String),
+    #[cfg(target_os = "linux")]
+    StopUsbStream,
     /// Attach the USB device with this QEMU id, or detach it.
     AttachUsb(String),
     DetachUsb(String),

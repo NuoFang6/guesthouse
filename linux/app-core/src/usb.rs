@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 pub mod alias;
 mod functions;
+pub mod models;
 mod read_only;
 pub use functions::UsbFunction;
 pub use read_only::{Ended, Found, ReadOnlyInfo, ReadOnlySelection};

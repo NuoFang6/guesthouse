@@ -83,6 +83,7 @@ pub const STAGES: &[Stage] = &[
         ];
         let question = Asked::AttachInUse(devices[2].clone());
         app.areas.devices.usb.facts = Some(UsbFacts {
+            models: None,
             machine: "w11".into(),
             running: true,
             providers: Default::default(),

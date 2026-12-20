@@ -241,6 +241,8 @@ pub fn act(app: &mut App, action: DevicesAction) {
         DevicesAction::UsbGroupMember { id, instance, role } => {
             usb::choose(app, &machine, &id, instance, &role)
         }
+        DevicesAction::StreamUsb(choice) if running => usb::stream::start(app, &machine, &choice),
+        DevicesAction::StopUsbStream => app.areas.devices.usb.stream = None,
         DevicesAction::ClearUsbGroup => app.areas.devices.usb.group.clear(),
         DevicesAction::UsbProvider(choice) if running => usb::share(app, &machine, &choice),
         DevicesAction::Take(DevicesField::UsbAlias(instance)) => usb::save(app, &machine, instance),

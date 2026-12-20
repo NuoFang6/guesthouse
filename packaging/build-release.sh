@@ -2,7 +2,7 @@
 # Builds what a release publishes: the payload that install.sh downloads, and the source of everything
 # in it, QEMU included, which the GPL asks for. It needs no root, and publishes nothing.
 #
-# Usage: packaging/build-release.sh [--out FOLDER] [--display-driver FOLDER] [STAGE...]
+# Usage: packaging/build-release.sh [--out FOLDER] [--display-driver FOLDER] [--usb-streams] [STAGE...]
 #
 # The stages run in this order, and with none named all of them do:
 #   qemu      virglrenderer, then QEMU, its firmware blobs, the libraries it needs from the build
@@ -24,6 +24,10 @@
 # directly: packaging/build-in-images.sh runs each stage in its own image. On its own it builds for
 # this PC, which is what install.sh --from-source wants. QEMU_UPSTREAM can name a local clone of QEMU,
 # and BUILD_JOBS how many jobs ninja runs at once.
+#
+# --usb-streams puts the review build of the USB stream models (qemu/usb-streams) into QEMU, and the relay
+# (linux/app/usb-streams) beside the app. Without it a release has neither, and the app never offers
+# "Stream to VM". See docs/usb-streams.md. Pass it to the qemu, window and payload stages alike.
 #
 # The display driver can't be built here, as it needs Windows and Microsoft's kit, so --display-driver
 # names the folder holding what guest/drivers/windows-display/BUILDING.md builds: GuesthouseDisplay.dll and
@@ -56,6 +60,8 @@ VIRGL_XE_PATCH=qemu/virglrenderer-xe.patch
 VIRGL_OPTIONS='-Dplatforms=egl -Dvenus=true -Ddrm-renderers=amdgpu-experimental,xe-experimental -Dvideo=false
   -Dtests=false -Dbuildtype=release'
 VIRGL_SERVER=virgl_render_server
+# Off unless --usb-streams says otherwise: the stream models and the relay are a review build.
+USB_STREAMS=no
 APP_ID=io.github.xnixy.Guesthouse
 ARCH=x86_64
 DISPLAY_DRIVER=${GUESTHOUSE_DISPLAY_DRIVER:-}
@@ -231,6 +237,12 @@ fetch_qemu() {
 # load themselves. That saves rewriting each of them with patchelf.
 configure_qemu() {
     build=$OUT/qemu-build
+    if [ "$USB_STREAMS" = yes ]; then
+        cp "$REPO"/qemu/usb-streams/*.c "$REPO"/qemu/usb-streams/*.h "$QEMU_TREE/hw/usb/"
+        if ! grep -q dev-guesthouse-pad "$QEMU_TREE/hw/usb/meson.build"; then
+            cat "$REPO/qemu/usb-streams/models.meson" >> "$QEMU_TREE/hw/usb/meson.build"
+        fi
+    fi
     [ ! -f "$build/build.ninja" ] || return 0
     mkdir -p "$build"
     # shellcheck disable=SC2046 # the file holds one flag a line, and none has a space in it
@@ -585,6 +597,10 @@ stage_window() {
     (cd "$REPO" && cargo build --release --locked -p guesthouse-app -p guesthouse-screen)
     mkdir -p "$OUT/stage"
     cp "$target_folder/release/guesthouse" "$target_folder/release/guesthouse-screen" "$OUT/stage/"
+    if [ "$USB_STREAMS" = yes ]; then
+        mkdir -p "$OUT/stage/usb-streams"
+        cp "$REPO"/linux/app/usb-streams/*.py "$OUT/stage/usb-streams/"
+    fi
     write_symbol_needs "$OUT/stage/guesthouse-screen"
     say "the app's window and the screen are in $OUT/stage"
 }
@@ -953,6 +969,10 @@ main() {
     if [ "${1:-}" = --display-driver ]; then
         DISPLAY_DRIVER=$2
         shift 2
+    fi
+    if [ "${1:-}" = --usb-streams ]; then
+        USB_STREAMS=yes
+        shift
     fi
     [ $# -gt 0 ] || set -- qemu app window installer-libs payload appimage source
     refuse_uncommitted

@@ -4,7 +4,8 @@
 # system, the option ROM and the guest's kexts as reims-vgpu's tree has them, and reims-util. Beside it
 # goes the source of all of that. It needs podman or docker and no root, and publishes nothing.
 #
-# Usage: packaging/build-macos-part.sh --out FOLDER
+# Usage: packaging/build-macos-part.sh --out FOLDER [--usb-streams]
+# Use a separate output folder for an unofficial USB preview. No release pin changes.
 #
 # The part has a number of its own and not Guesthouse's version, as it only changes when a commit below
 # does. A new number means a new tag, macos-part-N, and its hash in app-core's macos_part.rs. FOLDER is
@@ -40,7 +41,7 @@ FIRMWARE_SOURCE=roms/ipxe
 HOST_LIBRARIES='^(linux-vdso|ld-linux|libc|libm|libdl|libpthread|librt|libresolv|libgcc_s|libpipewire-0\.3|libepoxy|libgbm|libdrm|libdrm_amdgpu|libEGL|libGL|libGLX|libGLdispatch|libOpenGL|libvulkan)[.-]'
 
 REPO=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-NAME=guesthouse-macos-part-$PART
+USB_STREAMS=no
 OUT=
 
 say() {
@@ -98,6 +99,14 @@ fetch_sources() {
         git -C "$tree/vendor/qemu" apply --reverse --check "$REPO/qemu/$patch.patch" 2>/dev/null ||
             git -C "$tree/vendor/qemu" apply "$REPO/qemu/$patch.patch"
     done
+    usb=$tree/vendor/qemu/hw/usb
+    if [ "$USB_STREAMS" = yes ]; then
+        cp "$REPO"/qemu/usb-streams/*.c "$REPO"/qemu/usb-streams/*.h "$usb/"
+        grep -q 'dev-guesthouse-camera.c' "$usb/meson.build" ||
+            cat "$REPO/qemu/usb-streams/models.meson" >>"$usb/meson.build"
+    elif grep -q 'dev-guesthouse-camera.c' "$usb/meson.build"; then
+        die "choose a fresh output folder for a standard build."
+    fi
     [ -f "$tree/vendor/qemu/$FIRMWARE_SOURCE/src/Makefile" ] ||
         git -C "$tree/vendor/qemu" submodule update -q --init --depth 1 "$FIRMWARE_SOURCE"
 }
@@ -246,6 +255,12 @@ stage_part() {
     touch "$part/display-modes"
     "$part/qemu/bin/$QEMU_PROGRAM" -device help | grep -q '"reims-graphics-pci"' ||
         die "the QEMU that was built has no reims-graphics-pci."
+    if [ "$USB_STREAMS" = yes ]; then
+        for model in camera mic pad hid-pad; do
+            "$part/qemu/bin/$QEMU_PROGRAM" -device help | grep -Fq "\"guesthouse-usb-$model\"" ||
+                die "missing guesthouse-usb-$model in the USB preview."
+        done
+    fi
 }
 
 # The newest glibc anything in the part asks for. It has to run where Guesthouse does.
@@ -325,6 +340,11 @@ stage_source() {
         "$REPO/packaging/build-macos-part.sh" "$REPO/qemu/reims-headless-refresh.patch" \
         "$REPO/qemu/reims-dbus-refresh.patch" "$REPO/qemu/qemu-host-loopback.patch" "$source/recipes/"
     write_sources_note >"$source/SOURCES.txt"
+    if [ "$USB_STREAMS" = yes ]; then
+        mkdir -p "$source/recipes/usb-streams"
+        cp "$REPO"/qemu/usb-streams/* "$source/recipes/usb-streams/"
+        echo "recipes/usb-streams/    USB preview sources included in vendor/qemu/hw/usb." >>"$source/SOURCES.txt"
+    fi
 }
 
 pack() { # folder, archive
@@ -356,9 +376,11 @@ in_image() {
     "$engine" image inspect "$tag" >/dev/null 2>&1 ||
         "$engine" build -t "$tag" -f "$REPO/packaging/Containerfile.macos" "$REPO/packaging" >&2
     mkdir -p "$OUT/home"
+    set --
+    if [ "$USB_STREAMS" = yes ]; then set -- --usb-streams; fi
     "$engine" run --rm --security-opt label=disable "$as_user" -e "HOME=$OUT/home" \
         -e "CARGO_HOME=$OUT/home/cargo" -v "$OUT:$OUT" -v "$REPO:$REPO:ro" -w "$OUT" "$tag" \
-        nice -n 19 sh "$REPO/packaging/build-macos-part.sh" --inside --out "$OUT"
+        nice -n 19 sh "$REPO/packaging/build-macos-part.sh" --inside --out "$OUT" "$@"
 }
 
 main() {
@@ -366,6 +388,7 @@ main() {
     while [ $# -gt 0 ]; do
         case $1 in
             --inside) inside=yes ;;
+            --usb-streams) USB_STREAMS=yes ;;
             --out)
                 OUT=$2
                 shift
@@ -375,6 +398,8 @@ main() {
         shift
     done
     [ -n "$OUT" ] || die "say where to build with --out FOLDER."
+    if [ "$USB_STREAMS" = yes ]; then PART=$PART-usb-preview; fi
+    NAME=guesthouse-macos-part-$PART
     mkdir -p "$OUT"
     case $inside in
         yes) build ;;

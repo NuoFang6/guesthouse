@@ -76,6 +76,9 @@ jobs:
       - name: The guest modules' copies of what the QEMU device shares
         run: python3 guest/linux/setup/tests/test_device_copy.py
 
+      - name: The USB stream relay, on made-up sources
+        run: python3 -B -m unittest discover -s linux/app/usb-streams/tests -v
+
       - name: Example plugin lifecycle on the Linux link
         run: python3 plugins/example/tests/test_example.py
       - name: USB profile example plugin on the Linux link

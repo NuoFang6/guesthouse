@@ -152,6 +152,7 @@ fn the_usb_controller_has_room_for_more_than_a_few_devices() {
             .find_map(|part| part.strip_prefix(port)?.strip_prefix('=')?.parse::<u32>().ok())
             .unwrap_or(0);
         assert!(count >= 7, "{port} has {count} ports: {controller}");
+        assert_eq!(count, u32::from(super::XHCI_PORTS), "{controller}");
     }
 }
 

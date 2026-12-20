@@ -36,6 +36,8 @@ pub(super) const RELATIVE_MOUSE: &str = "usb-mouse,bus=xhci.0";
 /// speed, so a webcam or another high-speed device cannot attach there. QEMU's default four leave
 /// one free after the tablet and mice, which is exactly when it adds that hub.
 pub(super) const XHCI: &str = "qemu-xhci,id=xhci,p2=7,p3=7";
+/// The `p2` and `p3` in `XHCI` and in macos.rs, which a test holds equal. The USB stream relay is told it.
+pub const XHCI_PORTS: u8 = 7;
 pub(super) const MONITOR_SOCKETS: [&str; 4] = ["qmp.sock", "watch.sock", "input.sock", DISPLAY_SOCKET];
 /// The disk's node, which the devices below name.
 pub(super) const SYSTEM_NODE: &str = "hd0";
