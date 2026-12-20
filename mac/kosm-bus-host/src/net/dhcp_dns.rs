@@ -2,6 +2,7 @@
 //! L2/L3 control-plane responders, security filters, PMTUD, DHCPv4 server,
 //! IPv6 NDISC/RA, and upstream DNS discovery for Kosm-Net.
 
+use crate::net::egress::{self, EgressPolicy};
 use guesthouse_kosm_bus_proto::{
     KOSM_NET_DEFAULT_DNS_IPV4, KOSM_NET_DEFAULT_GUEST_IPV4, KOSM_NET_DEFAULT_GW_IPV4,
     KOSM_NET_DEFAULT_MASK_IPV4,
@@ -47,74 +48,23 @@ const DHCP_MAGIC_COOKIE: [u8; 4] = [0x63, 0x82, 0x53, 0x63];
 const DHCP_LEASE_SECS: u32 = 86_400;
 
 // ---------------------------------------------------------------------------
-// Host-Loopback Security Policy (matches qemu/mac/patches/0007-host-loopback.patch)
+// Host-Loopback & Egress Security Policy (delegated to shared `egress` module)
 // ---------------------------------------------------------------------------
 
-/// Returns `true` if `ip` is a loopback (`127.0.0.0/8`) or unspecified (`0.0.0.0/8`)
-/// IPv4 address.
-#[inline]
-pub(crate) fn is_loopback_or_unspec_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 127 || o[0] == 0
-}
-
-/// Returns `true` if `ip` is `::1`, `::`, `::ffff:127.0.0.0/104`, or `::ffff:0.0.0.0/104`.
-#[inline]
-pub(crate) fn is_loopback_or_unspec_v6(ip: Ipv6Addr) -> bool {
-    let o = ip.octets();
-    if o[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] {
-        return o[12] == 127 || o[12] == 0;
-    }
-    o[..15].iter().all(|&b| b == 0) && (o[15] == 0 || o[15] == 1)
-}
-
 /// Returns `true` if an Ethernet frame from the guest targets any host-loopback or
-/// unspecified IPv4/IPv6 address (`127.0.0.0/8`, `0.0.0.0/8`, `::1`, `::`, or
-/// IPv4-mapped `::ffff:127.0.0.0/104` / `::ffff:0.0.0.0/104`).
+/// unspecified IPv4/IPv6 address.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
 pub(crate) fn is_frame_to_host_loopback(frame: &[u8]) -> bool {
-    if frame.len() < ETH_HLEN {
-        return false;
-    }
-    let proto = u16::from_be_bytes([frame[12], frame[13]]);
-    if proto == ETH_P_IP {
-        if frame.len() < ETH_HLEN + 20 {
-            return false;
-        }
-        let dst = Ipv4Addr::new(
-            frame[ETH_HLEN + 16],
-            frame[ETH_HLEN + 17],
-            frame[ETH_HLEN + 18],
-            frame[ETH_HLEN + 19],
-        );
-        return is_loopback_or_unspec_v4(dst);
-    }
-    if proto == ETH_P_IPV6 {
-        if frame.len() < ETH_HLEN + 40 {
-            return false;
-        }
-        let mut octets = [0u8; 16];
-        octets.copy_from_slice(&frame[ETH_HLEN + 24..ETH_HLEN + 40]);
-        return is_loopback_or_unspec_v6(Ipv6Addr::from(octets));
-    }
-    false
+    egress::is_frame_to_host_loopback(frame)
 }
 
-/// Returns `true` if an outbound guest connection to `ip` MUST be blocked when
-/// `host_loopback == false`.
-///
-/// Caller checks explicit `guest_fwds`, DHCP (`10.0.2.2:67`), and DNS (`10.0.2.3:53` /
-/// `[fec0::3]:53`) *before* invoking this guard.
+/// Returns `true` if an outbound guest connection to `ip` MUST be blocked under
+/// the static egress policy.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(crate) fn is_blocked_outbound_ip(ip: IpAddr, host_loopback: bool) -> bool {
-    if host_loopback {
-        return false;
-    }
-    match ip {
-        IpAddr::V4(v4) => is_loopback_or_unspec_v4(v4) || v4 == GW_IPV4 || v4 == DNS_IPV4,
-        IpAddr::V6(v6) => {
-            is_loopback_or_unspec_v6(v6) || v6 == GW_IPV6_LL || v6 == GW_IPV6_ULA || v6 == DNS_IPV6_ULA
-        }
-    }
+    egress::is_static_blocked_ip(ip, host_loopback)
 }
 
 // ---------------------------------------------------------------------------
@@ -501,12 +451,13 @@ pub(crate) fn check_dgram_pmtud(frame: &[u8], link_mtu: u32, ip_id: &mut u16) ->
 ///
 /// Updates `guest_mac` when a valid unicast source MAC/IP is seen in `10.0.2.0/24`.
 /// Replies with `GW_MAC` for `10.0.2.2`, `10.0.2.3`, any configured `guest_fwd_ips`,
-/// and any off-subnet address (proxy ARP), while NEVER replying for `10.0.2.15` so
-/// Linux Duplicate Address Detection succeeds cleanly.
+/// and any off-subnet address allowed by `egress` (proxy ARP), while NEVER replying
+/// for `10.0.2.15` so Linux Duplicate Address Detection succeeds cleanly.
 pub(crate) fn handle_arp(
     frame: &[u8],
     guest_mac: &mut EthernetAddress,
     guest_fwd_ips: &[Ipv4Addr],
+    egress: &mut EgressPolicy,
 ) -> Option<[u8; 42]> {
     if frame.len() < ETH_HLEN + 28 {
         return None;
@@ -542,7 +493,7 @@ pub(crate) fn handle_arp(
     let should_answer = tpa == GW_IPV4
         || tpa == DNS_IPV4
         || guest_fwd_ips.contains(&tpa)
-        || (!in_subnet && !tpa.is_unspecified() && !tpa.is_broadcast() && !tpa.is_multicast());
+        || (!in_subnet && !egress.is_blocked_v4(tpa));
 
     if !should_answer {
         return None;
@@ -800,36 +751,8 @@ pub(crate) fn handle_dhcpv4(
 // Upstream DNS Server Discovery (/etc/resolv.conf with public fallbacks)
 // ---------------------------------------------------------------------------
 
-/// Parses `/etc/resolv.conf` for host upstream DNS servers, falling back to
-/// `1.1.1.1:53` and `8.8.8.8:53` if none are configured.
+/// Parses `/etc/resolv.conf` for host upstream DNS servers, delegating to `egress`.
+#[inline]
 pub(crate) fn discover_upstream_dns() -> Vec<SocketAddr> {
-    let mut servers = Vec::new();
-    if let Ok(contents) = std::fs::read_to_string("/etc/resolv.conf") {
-        for line in contents.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('#') || trimmed.starts_with(';') {
-                continue;
-            }
-            let mut parts = trimmed.split_whitespace();
-            if parts.next() == Some("nameserver")
-                && let Some(raw_ip) = parts.next()
-            {
-                // Strip optional IPv6 scope suffix (e.g. fe80::1%en0)
-                let clean = raw_ip.split('%').next().unwrap_or(raw_ip);
-                if let Ok(ip) = clean.parse::<IpAddr>()
-                    && !ip.is_unspecified()
-                {
-                    let sa = SocketAddr::new(ip, DNS_PORT);
-                    if !servers.contains(&sa) {
-                        servers.push(sa);
-                    }
-                }
-            }
-        }
-    }
-    if servers.is_empty() {
-        servers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), DNS_PORT));
-        servers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), DNS_PORT));
-    }
-    servers
+    egress::discover_upstream_dns()
 }

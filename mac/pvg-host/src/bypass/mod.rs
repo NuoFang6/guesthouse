@@ -116,6 +116,14 @@ pub fn vdec_hooks(taker: &Taker) -> Option<crate::vdec_import::KosmVdecHooks> {
     }
 }
 
+/// Resolves and prepares the pipeline archive directory before entering the sandbox.
+pub fn prepare_archive(taker: &Taker) -> Option<std::path::PathBuf> {
+    match taker {
+        Taker::Dylib(path) => dylib::prepare_archive(path),
+        Taker::Stub => None,
+    }
+}
+
 /// The consumer that runs: dropped, it stops.
 enum Consumer {
     Stub(#[allow(dead_code)] stub::Running),
@@ -355,7 +363,7 @@ mod tests {
 
         assert!(bypass.message(&wire_message(7, KBLOCK, DEV_PAGE, KBLOCK_BYTES)));
         let seq0 = devpage.word(DP_CLOCK_SEQ).expect("clock_seq").load(Ordering::Acquire);
-        assert!(seq0 >= 2 && seq0 % 2 == 0, "expected initialized even clock_seq, got {seq0}");
+        assert!(seq0 >= 2 && seq0.is_multiple_of(2), "expected initialized even clock_seq, got {seq0}");
         assert_eq!(
             devpage.word64(DP_COUNTER_OFFSET).expect("counter_offset").load(Ordering::Acquire),
             initial_offset
@@ -368,7 +376,7 @@ mod tests {
         loop {
             let got = devpage.word64(DP_COUNTER_OFFSET).expect("counter_offset").load(Ordering::Acquire);
             let seq = devpage.word(DP_CLOCK_SEQ).expect("clock_seq").load(Ordering::Acquire);
-            if got == updated_offset && seq > seq0 && seq % 2 == 0 {
+            if got == updated_offset && seq > seq0 && seq.is_multiple_of(2) {
                 break;
             }
             assert!(

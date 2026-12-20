@@ -764,6 +764,7 @@ impl Export {
 /// [`Shown::Stop`]; the process tells it before the library goes.
 pub fn start(
     publisher: Publisher,
+    own: Option<own::Queue>,
     wake: Sender<Shown>,
     shown: Receiver<Shown>,
 ) -> (Arc<Counts>, std::thread::JoinHandle<()>) {
@@ -781,7 +782,7 @@ pub fn start(
     }
     let export = Export {
         publisher: Arc::new(publisher),
-        own: None,
+        own,
         texture: None,
         iosurface: None,
         wait: None,

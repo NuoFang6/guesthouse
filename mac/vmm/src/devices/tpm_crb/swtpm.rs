@@ -2,13 +2,18 @@
 //! External `swtpm` Unix control + `SCM_RIGHTS` data socket client (`SwtpmBackend`).
 
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use super::proto::{TPM_RC_COMMAND_SIZE, TPM_RC_FAILURE, TPM2_HEADER_SIZE, tpm2_simple_response};
 use super::{TPM_CRB_DATA_BUFFER_SIZE, TpmBackend};
+
+/// Default read/write timeout on `swtpm` control and data Unix sockets.
+pub const SWTPM_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
 // `swtpm` Unix control channel wire protocol (`backends/tpm/tpm_ioctl.h`)
@@ -36,8 +41,35 @@ struct SwtpmConn {
     ctrl: UnixStream,
     data: UnixStream,
     max_buffer_size: usize,
+    io_timeout: Duration,
     current_locality: Option<u8>,
     shut_down: bool,
+}
+
+impl SwtpmConn {
+    fn disconnect(&mut self) {
+        self.shut_down = true;
+        let _ = self.data.shutdown(Shutdown::Both);
+        let _ = self.ctrl.shutdown(Shutdown::Both);
+    }
+}
+
+fn verify_peer_euid(fd: RawFd) -> io::Result<()> {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    // SAFETY: `fd` is a connected AF_UNIX stream socket; `euid`/`egid` are writable locals.
+    if unsafe { libc::getpeereid(fd, &mut euid, &mut egid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `geteuid` has no preconditions and never fails.
+    let my_uid = unsafe { libc::geteuid() };
+    if euid != my_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("swtpm peer uid {euid} does not match expected uid {my_uid}"),
+        ));
+    }
+    Ok(())
 }
 
 /// Real `swtpm` external emulator client communicating over the Unix control socket
@@ -158,12 +190,20 @@ fn swtpm_send_set_locality(conn: &mut SwtpmConn, locality: u8) -> io::Result<()>
 }
 
 impl SwtpmBackend {
-    /// Connect to a running `swtpm` Unix control socket and perform the full control
-    /// channel handshake (`CMD_GET_CAPABILITY`, `CMD_SET_DATAFD`, `CMD_SET_BUFFERSIZE`,
-    /// `CMD_INIT`).
+    /// Connect to a running `swtpm` Unix control socket with [`SWTPM_IO_TIMEOUT`] and perform
+    /// peer-UID verification + the full control channel handshake (`CMD_GET_CAPABILITY`,
+    /// `CMD_SET_DATAFD`, `CMD_SET_BUFFERSIZE`, `CMD_INIT`).
     pub fn connect(ctrl_socket: &Path) -> io::Result<Self> {
+        Self::connect_with_timeout(ctrl_socket, SWTPM_IO_TIMEOUT)
+    }
+
+    /// Connect to a running `swtpm` Unix control socket using an explicit socket I/O timeout.
+    pub fn connect_with_timeout(ctrl_socket: &Path, io_timeout: Duration) -> io::Result<Self> {
         let mut ctrl = UnixStream::connect(ctrl_socket)?;
         disable_sigpipe(ctrl.as_raw_fd());
+        verify_peer_euid(ctrl.as_raw_fd())?;
+        ctrl.set_read_timeout(Some(io_timeout))?;
+        ctrl.set_write_timeout(Some(io_timeout))?;
 
         // 1. CMD_GET_CAPABILITY -> 8-byte `ptm_cap_n` (`ptm_res` BE32 + `caps` BE32).
         swtpm_ctrl_write(&mut ctrl, CMD_GET_CAPABILITY, &[])?;
@@ -186,6 +226,8 @@ impl SwtpmBackend {
         let (data_local, data_remote) = UnixStream::pair()?;
         disable_sigpipe(data_local.as_raw_fd());
         disable_sigpipe(data_remote.as_raw_fd());
+        data_local.set_read_timeout(Some(io_timeout))?;
+        data_local.set_write_timeout(Some(io_timeout))?;
         send_ctrl_cmd_with_fd(&mut ctrl, CMD_SET_DATAFD, data_remote.as_raw_fd())?;
         let datafd_res = swtpm_read_u32_be(&mut ctrl)?;
         drop(data_remote);
@@ -195,7 +237,8 @@ impl SwtpmBackend {
             )));
         }
 
-        // 3. CMD_SET_BUFFERSIZE -> request 4096 bytes, read 16-byte response.
+        // 3. CMD_SET_BUFFERSIZE -> request 4096 bytes, read 16-byte response, and strictly clamp
+        // the peer-negotiated size to `[TPM2_HEADER_SIZE, TPM_CRB_DATA_BUFFER_SIZE]`.
         swtpm_ctrl_write(&mut ctrl, CMD_SET_BUFFERSIZE, &SWTPM_REQUESTED_BUFFER_SIZE.to_be_bytes())?;
         let buf_res = swtpm_read_u32_be(&mut ctrl)?;
         if buf_res != 0 {
@@ -206,7 +249,7 @@ impl SwtpmBackend {
         let negotiated = swtpm_read_u32_be(&mut ctrl)?;
         let _minsize = swtpm_read_u32_be(&mut ctrl)?;
         let _maxsize = swtpm_read_u32_be(&mut ctrl)?;
-        let max_buffer_size = (negotiated as usize).max(TPM_CRB_DATA_BUFFER_SIZE);
+        let max_buffer_size = (negotiated as usize).clamp(TPM2_HEADER_SIZE, TPM_CRB_DATA_BUFFER_SIZE);
 
         // 4. CMD_INIT -> initialize emulator with `init_flags = 0`.
         swtpm_ctrl_write(&mut ctrl, CMD_INIT, &0u32.to_be_bytes())?;
@@ -220,6 +263,7 @@ impl SwtpmBackend {
                 ctrl,
                 data: data_local,
                 max_buffer_size,
+                io_timeout,
                 current_locality: None,
                 shut_down: false,
             }),
@@ -246,26 +290,31 @@ impl TpmBackend for SwtpmBackend {
 
         // Ensure locality 0 is established before the first data command if not already set.
         if conn.current_locality.is_none() && swtpm_send_set_locality(&mut conn, 0).is_err() {
+            conn.disconnect();
             return tpm2_simple_response(TPM_RC_FAILURE);
         }
 
         if conn.data.write_all(&cmd[..declared_len]).is_err() {
+            conn.disconnect();
             return tpm2_simple_response(TPM_RC_FAILURE);
         }
 
         let mut hdr = [0u8; TPM2_HEADER_SIZE];
         if conn.data.read_exact(&mut hdr).is_err() {
+            conn.disconnect();
             return tpm2_simple_response(TPM_RC_FAILURE);
         }
 
         let rsp_len = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
         if rsp_len < TPM2_HEADER_SIZE || rsp_len > conn.max_buffer_size {
+            conn.disconnect();
             return tpm2_simple_response(TPM_RC_FAILURE);
         }
 
         let mut rsp = vec![0u8; rsp_len];
         rsp[..TPM2_HEADER_SIZE].copy_from_slice(&hdr);
         if rsp_len > TPM2_HEADER_SIZE && conn.data.read_exact(&mut rsp[TPM2_HEADER_SIZE..]).is_err() {
+            conn.disconnect();
             return tpm2_simple_response(TPM_RC_FAILURE);
         }
 
@@ -280,7 +329,9 @@ impl TpmBackend for SwtpmBackend {
             if conn.shut_down {
                 return;
             }
-            let _ = swtpm_send_set_locality(&mut conn, locality);
+            if swtpm_send_set_locality(&mut conn, locality).is_err() {
+                conn.disconnect();
+            }
         }
     }
 
@@ -290,9 +341,14 @@ impl TpmBackend for SwtpmBackend {
                 return;
             }
             conn.shut_down = true;
+            let shut_timeout = conn.io_timeout.min(Duration::from_secs(1));
+            let _ = conn.ctrl.set_read_timeout(Some(shut_timeout));
+            let _ = conn.ctrl.set_write_timeout(Some(shut_timeout));
             if swtpm_ctrl_write(&mut conn.ctrl, CMD_SHUTDOWN, &[]).is_ok() {
                 let _ = swtpm_read_u32_be(&mut conn.ctrl);
             }
+            let _ = conn.data.shutdown(Shutdown::Both);
+            let _ = conn.ctrl.shutdown(Shutdown::Both);
         }
     }
 

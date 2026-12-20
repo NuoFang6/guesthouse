@@ -7,7 +7,6 @@ use std::io;
 use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use guesthouse_hvf_sys::HvError;
 
@@ -20,7 +19,123 @@ use std::sync::Arc;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use guesthouse_hvf_sys::{MemoryFlags, Vm};
 
-static SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
+const SHM_CREATE_RETRIES: usize = 8;
+
+fn generate_random_u64() -> io::Result<u64> {
+    let mut bytes = [0u8; 8];
+    // SAFETY: 8-byte stack buffer is <= 256 bytes as required by `getentropy(2)`.
+    if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u64::from_ne_bytes(bytes))
+}
+
+/// Copy `dst.len()` bytes out of concurrently guest-accessible RAM at `src` using volatile
+/// word/byte loads to prevent compiler double-fetch and data-race tearing.
+///
+/// # Safety
+/// `src` must be valid for reads of `dst.len()` bytes and must not overlap `dst`.
+pub(crate) unsafe fn volatile_copy_from_guest(mut src: *const u8, dst: &mut [u8]) {
+    let mut dst_ptr = dst.as_mut_ptr();
+    let mut rem = dst.len();
+    while rem > 0 && !(src as usize).is_multiple_of(8) {
+        // SAFETY: `rem > 0`; both pointers are valid for 1 byte.
+        unsafe {
+            *dst_ptr = core::ptr::read_volatile(src);
+            src = src.add(1);
+            dst_ptr = dst_ptr.add(1);
+        }
+        rem -= 1;
+    }
+    while rem >= 8 {
+        // SAFETY: `src` is 8-byte aligned and valid for 8 bytes; `dst_ptr` may be unaligned.
+        unsafe {
+            let word = core::ptr::read_volatile(src.cast::<u64>());
+            core::ptr::write_unaligned(dst_ptr.cast::<u64>(), word);
+            src = src.add(8);
+            dst_ptr = dst_ptr.add(8);
+        }
+        rem -= 8;
+    }
+    while rem > 0 {
+        // SAFETY: `rem > 0`; both pointers are valid for 1 byte.
+        unsafe {
+            *dst_ptr = core::ptr::read_volatile(src);
+            src = src.add(1);
+            dst_ptr = dst_ptr.add(1);
+        }
+        rem -= 1;
+    }
+}
+
+/// Copy `src.len()` bytes into concurrently guest-accessible RAM at `dst` using volatile
+/// word/byte stores.
+///
+/// # Safety
+/// `dst` must be valid for writes of `src.len()` bytes and must not overlap `src`.
+pub(crate) unsafe fn volatile_copy_to_guest(src: &[u8], mut dst: *mut u8) {
+    let mut src_ptr = src.as_ptr();
+    let mut rem = src.len();
+    while rem > 0 && !(dst as usize).is_multiple_of(8) {
+        // SAFETY: `rem > 0`; both pointers are valid for 1 byte.
+        unsafe {
+            core::ptr::write_volatile(dst, *src_ptr);
+            src_ptr = src_ptr.add(1);
+            dst = dst.add(1);
+        }
+        rem -= 1;
+    }
+    while rem >= 8 {
+        // SAFETY: `dst` is 8-byte aligned and valid for 8 bytes; `src_ptr` may be unaligned.
+        unsafe {
+            let word = core::ptr::read_unaligned(src_ptr.cast::<u64>());
+            core::ptr::write_volatile(dst.cast::<u64>(), word);
+            src_ptr = src_ptr.add(8);
+            dst = dst.add(8);
+        }
+        rem -= 8;
+    }
+    while rem > 0 {
+        // SAFETY: `rem > 0`; both pointers are valid for 1 byte.
+        unsafe {
+            core::ptr::write_volatile(dst, *src_ptr);
+            src_ptr = src_ptr.add(1);
+            dst = dst.add(1);
+        }
+        rem -= 1;
+    }
+}
+
+/// Zero `len` bytes in concurrently guest-accessible RAM at `dst` using volatile stores.
+///
+/// # Safety
+/// `dst` must be valid for writes of `len` bytes.
+pub(crate) unsafe fn volatile_zero_guest(mut dst: *mut u8, mut len: usize) {
+    while len > 0 && !(dst as usize).is_multiple_of(8) {
+        // SAFETY: `len > 0`; `dst` is valid for 1 byte.
+        unsafe {
+            core::ptr::write_volatile(dst, 0);
+            dst = dst.add(1);
+        }
+        len -= 1;
+    }
+    while len >= 8 {
+        // SAFETY: `dst` is 8-byte aligned and valid for 8 bytes.
+        unsafe {
+            core::ptr::write_volatile(dst.cast::<u64>(), 0);
+            dst = dst.add(8);
+        }
+        len -= 8;
+    }
+    while len > 0 {
+        // SAFETY: `len > 0`; `dst` is valid for 1 byte.
+        unsafe {
+            core::ptr::write_volatile(dst, 0);
+            dst = dst.add(1);
+        }
+        len -= 1;
+    }
+}
 
 /// Read-only guest physical memory view used by instruction fetch and Stage-1 page-table walks.
 pub trait GuestPhysReader: Send + Sync {
@@ -57,63 +172,89 @@ impl GuestMemory {
     pub fn new_shm(base_ipa: u64, size: usize) -> io::Result<Self> {
         validate_ram_layout(base_ipa, size)?;
 
-        let pid = std::process::id();
-        let seq = SHM_COUNTER.fetch_add(1, Ordering::Relaxed);
-        // macOS POSIX SHM names are capped at 31 bytes (PSHMNAMLEN).
-        let name = format!("/ghvmm-{pid}-{seq}");
-        let cname = CString::new(name)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid SHM name"))?;
+        let mut last_err = io::Error::new(io::ErrorKind::AlreadyExists, "failed to allocate unique SHM name");
+        for _ in 0..SHM_CREATE_RETRIES {
+            let rnd = generate_random_u64()?;
+            // 20-byte unpredictable name, well within macOS `PSHMNAMLEN` (31 bytes).
+            let name = format!("/gh-{rnd:016x}");
+            let cname = CString::new(name)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid SHM name"))?;
 
-        // SAFETY: `cname` is a valid NUL-terminated C string; `shm_open` creates a new SHM fd.
-        let raw_fd = unsafe {
-            libc::shm_open(cname.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600 as libc::c_uint)
-        };
-        if raw_fd < 0 {
-            return Err(io::Error::last_os_error());
+            // SAFETY: `cname` is a valid NUL-terminated C string; `shm_open` creates a new SHM fd.
+            let raw_fd = unsafe {
+                libc::shm_open(
+                    cname.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if raw_fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    last_err = err;
+                    continue;
+                }
+                return Err(err);
+            }
+            // SAFETY: `raw_fd` is a valid newly opened file descriptor.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+            // Immediately unlink the SHM name so no kernel entry leaks if the process terminates;
+            // the open `OwnedFd` remains valid for `ftruncate`, `mmap`, and `SCM_RIGHTS`.
+            // SAFETY: `cname` is a valid NUL-terminated C string.
+            unsafe {
+                libc::shm_unlink(cname.as_ptr());
+            }
+
+            // Set `FD_CLOEXEC` explicitly (macOS `shm_open` does not accept `O_CLOEXEC`).
+            // SAFETY: `raw_fd` is open and owned by `fd`.
+            if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            return Self::from_fd_sized(fd, base_ipa, size);
         }
-        // SAFETY: `raw_fd` is a valid newly opened file descriptor.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-
-        // Immediately unlink the SHM name so no kernel entry leaks if the process terminates;
-        // the open `OwnedFd` remains valid for `ftruncate`, `mmap`, and `SCM_RIGHTS`.
-        // SAFETY: `cname` is a valid NUL-terminated C string.
-        unsafe {
-            libc::shm_unlink(cname.as_ptr());
-        }
-
-        Self::from_fd_sized(fd, base_ipa, size)
+        Err(last_err)
     }
 
     /// Allocate `size` bytes of 16 KiB aligned guest RAM backed by an unlinked file in `run_dir`.
     pub fn new_in_dir(run_dir: &Path, base_ipa: u64, size: usize) -> io::Result<Self> {
         validate_ram_layout(base_ipa, size)?;
 
-        let pid = std::process::id();
-        let seq = SHM_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = run_dir.join(format!("ram-{pid}-{seq}.shm"));
-        let cpath = CString::new(path.as_os_str().as_encoded_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
+        let mut last_err = io::Error::new(io::ErrorKind::AlreadyExists, "failed to allocate unique RAM file");
+        for _ in 0..SHM_CREATE_RETRIES {
+            let rnd = generate_random_u64()?;
+            let path = run_dir.join(format!("ram-{rnd:016x}.shm"));
+            let cpath = CString::new(path.as_os_str().as_encoded_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
 
-        // SAFETY: `cpath` is a valid NUL-terminated path string.
-        let raw_fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if raw_fd < 0 {
-            return Err(io::Error::last_os_error());
+            // SAFETY: `cpath` is a valid NUL-terminated path string.
+            let raw_fd = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if raw_fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    last_err = err;
+                    continue;
+                }
+                return Err(err);
+            }
+            // SAFETY: `raw_fd` is a valid newly opened file descriptor.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+            // SAFETY: unlink immediately so no file remains on crash while `fd` stays valid.
+            unsafe {
+                libc::unlink(cpath.as_ptr());
+            }
+
+            return Self::from_fd_sized(fd, base_ipa, size);
         }
-        // SAFETY: `raw_fd` is a valid newly opened file descriptor.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-
-        // SAFETY: unlink immediately so no file remains on crash while `fd` stays valid.
-        unsafe {
-            libc::unlink(cpath.as_ptr());
-        }
-
-        Self::from_fd_sized(fd, base_ipa, size)
+        Err(last_err)
     }
 
     fn from_fd_sized(fd: OwnedFd, base_ipa: u64, size: usize) -> io::Result<Self> {
@@ -230,7 +371,7 @@ impl GuestMemory {
         // SAFETY: `src` is valid for `len` bytes within the mmap, `dst` is non-overlapping
         // caller memory of length `len`.
         unsafe {
-            core::ptr::copy_nonoverlapping(src.cast_const(), dst.as_mut_ptr(), len);
+            volatile_copy_from_guest(src.cast_const(), dst);
         }
         Some(())
     }
@@ -244,26 +385,7 @@ impl GuestMemory {
         // SAFETY: `dst` is valid for `len` bytes within the mmap, `src` is non-overlapping
         // caller memory of length `len`.
         unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), dst, len);
-        }
-        Some(())
-    }
-
-    /// Read a `Copy` value (unaligned) from guest RAM at `gpa`.
-    pub fn read_obj<T: Copy>(&self, gpa: u64) -> Option<T> {
-        let (src, _) = self.resolve_slices(gpa, core::mem::size_of::<T>())?;
-        // SAFETY: `[src, src + size_of::<T>())` lies within guest RAM and `read_unaligned`
-        // imposes no alignment requirement.
-        Some(unsafe { core::ptr::read_unaligned(src.cast::<T>()) })
-    }
-
-    /// Write a `Copy` value (unaligned) into guest RAM at `gpa`.
-    pub fn write_obj<T: Copy>(&self, gpa: u64, val: T) -> Option<()> {
-        let (dst, _) = self.resolve_slices(gpa, core::mem::size_of::<T>())?;
-        // SAFETY: `[dst, dst + size_of::<T>())` lies within guest RAM and `write_unaligned`
-        // imposes no alignment requirement.
-        unsafe {
-            core::ptr::write_unaligned(dst.cast::<T>(), val);
+            volatile_copy_to_guest(src, dst);
         }
         Some(())
     }
@@ -549,19 +671,18 @@ mod tests {
         assert_eq!((mem.host_ptr() as usize) % HOST_PAGE_SIZE, 0);
         assert!(mem.as_raw_fd() >= 0);
 
-        // Read/write bytes & typed objects.
+        // Read/write bytes & unaligned little-endian values (exercising volatile head/word/tail paths).
         let payload = b"guesthouse-vmm-shm-test";
-        mem.write_bytes(RAM_BASE + 0x100, payload).unwrap();
+        mem.write_bytes(RAM_BASE + 0x101, payload).unwrap();
         let mut readback = vec![0u8; payload.len()];
-        mem.read_bytes(RAM_BASE + 0x100, &mut readback).unwrap();
+        mem.read_bytes(RAM_BASE + 0x101, &mut readback).unwrap();
         assert_eq!(&readback, payload);
 
-        mem.write_obj::<u64>(RAM_BASE + 0x200, 0xdead_beef_cafe_babe).unwrap();
-        assert_eq!(mem.read_obj::<u64>(RAM_BASE + 0x200), Some(0xdead_beef_cafe_babe));
+        mem.write_u64_le(RAM_BASE + 0x200, 0xdead_beef_cafe_babe).unwrap();
         assert_eq!(mem.read_u64_le(RAM_BASE + 0x200), Some(0xdead_beef_cafe_babe));
 
         // Zero-copy slice resolution.
-        let (ptr, len) = mem.resolve_slices(RAM_BASE + 0x100, payload.len()).unwrap();
+        let (ptr, len) = mem.resolve_slices(RAM_BASE + 0x101, payload.len()).unwrap();
         assert_eq!(len, payload.len());
         // SAFETY: test holds exclusive access to `mem`.
         let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
@@ -644,6 +765,22 @@ mod tests {
         }
 
         assert_eq!(mem.discard_range(RAM_BASE, size), Some(size));
+    }
+
+    #[test]
+    fn shm_and_file_backed_guest_memory_set_fd_cloexec() {
+        let shm_mem = GuestMemory::new_shm(RAM_BASE, 2 * HOST_PAGE_SIZE).unwrap();
+        // SAFETY: `shm_mem.as_raw_fd()` is a live descriptor.
+        let shm_flags = unsafe { libc::fcntl(shm_mem.as_raw_fd(), libc::F_GETFD) };
+        assert!(shm_flags >= 0, "fcntl(F_GETFD) failed");
+        assert_ne!(shm_flags & libc::FD_CLOEXEC, 0, "POSIX SHM guest RAM fd must have FD_CLOEXEC set");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_mem = GuestMemory::new_in_dir(dir.path(), RAM_BASE, 2 * HOST_PAGE_SIZE).unwrap();
+        // SAFETY: `file_mem.as_raw_fd()` is a live descriptor.
+        let file_flags = unsafe { libc::fcntl(file_mem.as_raw_fd(), libc::F_GETFD) };
+        assert!(file_flags >= 0, "fcntl(F_GETFD) failed");
+        assert_ne!(file_flags & libc::FD_CLOEXEC, 0, "file-backed guest RAM fd must have FD_CLOEXEC set");
     }
 
     #[test]

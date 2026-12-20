@@ -545,3 +545,233 @@ fn intx_command_disable_unmask_reassert_and_aer_abort_limit() {
 
     h.nvme.shutdown();
 }
+
+#[test]
+fn t_pci_1_nvme_io_queue_create_delete_cycles_reclaim_snapshots_and_queues() {
+    use std::sync::atomic::AtomicBool;
+
+    let mut h = NvmeTestHarness::new(4);
+    h.enable_controller(0);
+    h.enable_msix(&[(0, MSI_INTID_BASE), (1, MSI_INTID_BASE + 1)]);
+
+    // 1,000 sequential I/O queue create/delete cycles: every deleted queue's `Arc::strong_count`
+    // must immediately return to 1 (no leaked `DoorbellSnapshot` holding `CompletionQueue`/`SqWake`).
+    for cycle in 0..1_000u32 {
+        let (_, st) =
+            h.submit_admin(ADM_CREATE_IO_CQ, 0, IO_CQ1_GPA, 0, 1 | (15 << 16), 0x3 | (1 << 16), 0, 0);
+        assert_eq!(st, NVME_SUCCESS, "cycle {cycle}: create CQ failed");
+        let (_, st) =
+            h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ1_GPA, 0, 1 | (15 << 16), 0x1 | (1 << 16), 0, 0);
+        assert_eq!(st, NVME_SUCCESS, "cycle {cycle}: create SQ failed");
+
+        let (cq, wake) = h.nvme.test_queue_refs(1);
+        let cq = cq.expect("CQ 1 must exist");
+        let wake = wake.expect("SQ 1 wake must exist");
+        assert!(Arc::strong_count(&cq) >= 3);
+        assert!(Arc::strong_count(&wake) >= 3);
+
+        let (_, st) = h.submit_admin(ADM_DELETE_IO_SQ, 0, 0, 0, 1, 0, 0, 0);
+        assert_eq!(st, NVME_SUCCESS, "cycle {cycle}: delete SQ failed");
+        assert_eq!(
+            Arc::strong_count(&wake),
+            1,
+            "cycle {cycle}: deleted SqWake leaked outside test reference"
+        );
+        drop(wake);
+
+        let (_, st) = h.submit_admin(ADM_DELETE_IO_CQ, 0, 0, 0, 1, 0, 0, 0);
+        assert_eq!(st, NVME_SUCCESS, "cycle {cycle}: delete CQ failed");
+        assert_eq!(
+            Arc::strong_count(&cq),
+            1,
+            "cycle {cycle}: deleted CompletionQueue leaked outside test reference"
+        );
+        drop(cq);
+
+        assert_eq!(h.nvme.live_doorbell_snapshots(), 1);
+    }
+
+    // Exercise concurrent I/O CQ doorbell reader racing against queue create/delete cycles.
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let bus_r = Arc::clone(&h.bus);
+    let bar0_ipa = h.bar0_ipa;
+    let stop_r = Arc::clone(&stop_reader);
+    let reader = thread::spawn(move || {
+        let cq1_db = bar0_ipa + REG_DOORBELL_BASE + 12;
+        while !stop_r.load(Ordering::Relaxed) {
+            bus_r.mmio_write(cq1_db, 4, 0);
+        }
+    });
+
+    let mut last_refs = None;
+    for _ in 0..100 {
+        let (_, st) =
+            h.submit_admin(ADM_CREATE_IO_CQ, 0, IO_CQ1_GPA, 0, 1 | (15 << 16), 0x3 | (1 << 16), 0, 0);
+        assert_eq!(st, NVME_SUCCESS);
+        let (_, st) =
+            h.submit_admin(ADM_CREATE_IO_SQ, 0, IO_SQ1_GPA, 0, 1 | (15 << 16), 0x1 | (1 << 16), 0, 0);
+        assert_eq!(st, NVME_SUCCESS);
+        let (cq, wake) = h.nvme.test_queue_refs(1);
+        let (_, st) = h.submit_admin(ADM_DELETE_IO_SQ, 0, 0, 0, 1, 0, 0, 0);
+        assert_eq!(st, NVME_SUCCESS);
+        let (_, st) = h.submit_admin(ADM_DELETE_IO_CQ, 0, 0, 0, 1, 0, 0, 0);
+        assert_eq!(st, NVME_SUCCESS);
+        last_refs = Some((cq.unwrap(), wake.unwrap()));
+    }
+
+    stop_reader.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+
+    let (last_cq, last_wake) = last_refs.unwrap();
+    assert_eq!(Arc::strong_count(&last_wake), 1);
+    assert_eq!(Arc::strong_count(&last_cq), 1);
+    assert_eq!(h.nvme.live_doorbell_snapshots(), 1);
+
+    h.nvme.shutdown();
+}
+
+#[test]
+fn sec_vmm_22_adm_abort_waits_for_two_acq_slots_without_dropping_cqe() {
+    let mut h = NvmeTestHarness::new(4);
+    // Tiny ACQ of 4 entries (max 3 unconsumed CQEs) so 2 pending CQEs leave exactly 1 free slot.
+    h.asq_size = 16;
+    h.acq_size = 4;
+    h.enable_controller(0);
+
+    // 1. Park 1 AER (consumes 0 ACQ slots).
+    let aer_cid = h.next_cid;
+    h.next_cid += 1;
+    h.write_sqe(ASQ_GPA, h.asq_tail, ADM_ASYNC_EVENT_REQ, aer_cid, 0, 0, 0, 0, 0, 0, 0);
+    h.asq_tail = (h.asq_tail + 1) % h.asq_size;
+    h.reg_write(REG_DOORBELL_BASE, 4, u64::from(h.asq_tail));
+
+    // 2. Post 2 GET_FEATURES commands without reaping ACQ -> 2 CQEs occupy ACQ (1 free slot left).
+    let gf1_cid = h.next_cid;
+    h.next_cid += 1;
+    h.write_sqe(
+        ASQ_GPA,
+        h.asq_tail,
+        ADM_GET_FEATURES,
+        gf1_cid,
+        0,
+        0,
+        0,
+        u32::from(FID_VOLATILE_WRITE_CACHE),
+        0,
+        0,
+        0,
+    );
+    h.asq_tail = (h.asq_tail + 1) % h.asq_size;
+
+    let gf2_cid = h.next_cid;
+    h.next_cid += 1;
+    h.write_sqe(
+        ASQ_GPA,
+        h.asq_tail,
+        ADM_GET_FEATURES,
+        gf2_cid,
+        0,
+        0,
+        0,
+        u32::from(FID_VOLATILE_WRITE_CACHE),
+        0,
+        0,
+        0,
+    );
+    h.asq_tail = (h.asq_tail + 1) % h.asq_size;
+
+    // 3. Queue ADM_ABORT for the parked AER while only 1 free ACQ slot remains.
+    let abort_cid = h.next_cid;
+    h.next_cid += 1;
+    let dw10 = u32::from(aer_cid) << 16;
+    h.write_sqe(ASQ_GPA, h.asq_tail, ADM_ABORT, abort_cid, 0, 0, 0, dw10, 0, 0, 0);
+    h.asq_tail = (h.asq_tail + 1) % h.asq_size;
+    h.reg_write(REG_DOORBELL_BASE, 4, u64::from(h.asq_tail));
+
+    // Slot 2 of ACQ must still have phase != 1 (ADM_ABORT paused waiting for a 2nd free slot).
+    let slot2_dw3 = h.mem.read_u32_le(ACQ_GPA + 2 * 16 + 12).unwrap();
+    assert_ne!(((slot2_dw3 >> 16) as u16) & 1, h.acq_phase);
+
+    // 4. Reap 1st GET_FEATURES CQE and ring ACQ head doorbell -> 2 free slots open -> ADM_ABORT runs!
+    let (c1, dw1, st1) = h.reap_admin_cqe();
+    assert_eq!((c1, dw1, st1), (gf1_cid, 1, NVME_SUCCESS));
+
+    // Reap 2nd GET_FEATURES CQE, then BOTH the aborted AER CQE and ADM_ABORT primary CQE.
+    let (c2, dw2, st2) = h.reap_admin_cqe();
+    assert_eq!((c2, dw2, st2), (gf2_cid, 1, NVME_SUCCESS));
+    let (c3, _, st3) = h.reap_admin_cqe();
+    assert_eq!((c3, st3), (aer_cid, NVME_CMD_ABORT_REQ));
+    let (c4, dw4, st4) = h.reap_admin_cqe();
+    assert_eq!((c4, dw4, st4), (abort_cid, 0, NVME_SUCCESS));
+
+    h.nvme.shutdown();
+}
+
+#[test]
+fn sec_vmm_22_get_log_page_sparse_streaming_and_admin_burst_over_sync_budget() {
+    let mut h = NvmeTestHarness::new(4);
+    h.asq_size = 128;
+    h.acq_size = 128;
+    h.enable_controller(0);
+
+    // 1. Large 256 KiB GET_LOG_PAGE (LID_SMART_HEALTH) with LPO = 0 streams SMART + zero tail
+    // directly into guest PRPs without allocating a 256 KiB host staging buffer.
+    let total_len = 256 * 1024usize;
+    let num_pages = total_len / 4096;
+    h.mem.write_bytes(RD_DATA_BASE, &vec![0xeeu8; total_len]).unwrap();
+    for p in 1..num_pages {
+        h.mem.write_u64_le(PRP_LIST1_GPA + ((p - 1) as u64) * 8, RD_DATA_BASE + (p as u64) * 4096).unwrap();
+    }
+    let numd = (total_len / 4) as u32 - 1;
+    let dw10 = u32::from(LID_SMART_HEALTH) | ((numd & 0xffff) << 16);
+    let dw11 = numd >> 16;
+    let (_, st) =
+        h.submit_admin(ADM_GET_LOG_PAGE, NVME_NSID_BROADCAST, RD_DATA_BASE, PRP_LIST1_GPA, dw10, dw11, 0, 0);
+    assert_eq!(st, NVME_SUCCESS);
+
+    let mut head_bytes = [0u8; 512];
+    h.mem.read_bytes(RD_DATA_BASE, &mut head_bytes).unwrap();
+    assert_eq!(u16::from_le_bytes(head_bytes[1..3].try_into().unwrap()), NVME_TEMP_DEFAULT_K);
+    assert_eq!(head_bytes[3], 100);
+    let mut tail_page = [0u8; 4096];
+    h.mem.read_bytes(RD_DATA_BASE + (total_len - 4096) as u64, &mut tail_page).unwrap();
+    assert!(tail_page.iter().all(|&b| b == 0), "trailing pages beyond 512B SMART log must be zeroed");
+
+    // 2. Submit 96 Admin commands in a single doorbell (> ADMIN_SYNC_BUDGET = 32), exercising
+    // deferred completion via the lazy `nvme-admin` worker thread.
+    let mut expected_cids = Vec::with_capacity(96);
+    for _ in 0..96 {
+        let cid = h.next_cid;
+        h.next_cid = h.next_cid.wrapping_add(1);
+        expected_cids.push(cid);
+        h.write_sqe(
+            ASQ_GPA,
+            h.asq_tail,
+            ADM_GET_FEATURES,
+            cid,
+            0,
+            0,
+            0,
+            u32::from(FID_VOLATILE_WRITE_CACHE),
+            0,
+            0,
+            0,
+        );
+        h.asq_tail = (h.asq_tail + 1) % h.asq_size;
+    }
+    h.reg_write(REG_DOORBELL_BASE, 4, u64::from(h.asq_tail));
+
+    for expected_cid in expected_cids {
+        let (cid, dw0, st) = h.reap_admin_cqe();
+        assert_eq!((cid, dw0, st), (expected_cid, 1, NVME_SUCCESS));
+    }
+
+    // Verify controller reset cleanly stops & joins the lazy admin worker and allows re-enable.
+    h.reg_write(REG_CC, 4, 0);
+    assert_eq!(h.reg_read(REG_CSTS, 4), 0);
+    h.enable_controller(0);
+    let (dw0, st) = h.submit_admin(ADM_GET_FEATURES, 0, 0, 0, u32::from(FID_VOLATILE_WRITE_CACHE), 0, 0, 0);
+    assert_eq!((dw0, st), (1, NVME_SUCCESS));
+
+    h.nvme.shutdown();
+}

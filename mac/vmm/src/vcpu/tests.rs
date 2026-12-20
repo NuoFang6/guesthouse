@@ -227,3 +227,162 @@ fn sample_accel_stats_triggers_live_vcpu_refresh_and_skips_off_vcpus() {
     assert_eq!(stats.vcpus[0].exits.last_unknown_sysreg, 0x1234);
     assert_eq!(stats.vcpus[1].wfi_time_ns, 0);
 }
+
+#[test]
+fn t_panic_1_vcpu_thread_join_failure_propagates_fatal_exit() {
+    // Case 1: one vCPU thread panics while a sibling vCPU is running -> sibling is woken
+    // via shutdown kick and `join_vcpu_handles` returns `ExitReason::Fatal`, NEVER `Quit`.
+    let psci = Arc::new(PsciCoordinator::new(2, Arc::new(|| {})));
+    let psci_sib = Arc::clone(&psci);
+    let sib = thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !psci_sib.is_shutting_down() {
+            assert!(std::time::Instant::now() < deadline, "sibling vCPU never notified on panic");
+            thread::yield_now();
+        }
+    });
+    let panicker = thread::spawn(move || {
+        panic!("simulated vCPU device handler panic");
+    });
+
+    let reason = join_vcpu_handles(vec![(0, panicker), (1, sib)], &psci);
+    match reason {
+        crate::psci::ExitReason::Fatal(msg) => {
+            assert!(msg.contains("vCPU 0 thread panicked"), "unexpected fatal msg: {msg}");
+            assert!(msg.contains("simulated vCPU device handler panic"), "missing panic detail: {msg}");
+        }
+        other => panic!("expected ExitReason::Fatal on vCPU join Err, got {other:?}"),
+    }
+
+    // Case 2: vCPU threads exit cleanly without recording any shutdown reason -> Fatal, NEVER Quit.
+    let psci2 = Arc::new(PsciCoordinator::new(1, Arc::new(|| {})));
+    let silent = thread::spawn(|| {});
+    let reason2 = join_vcpu_handles(vec![(0, silent)], &psci2);
+    assert!(
+        matches!(reason2, crate::psci::ExitReason::Fatal(_)),
+        "expected ExitReason::Fatal when vCPU exits without shutdown reason, got {reason2:?}"
+    );
+}
+
+#[test]
+fn t_stop_1_stop_returns_err_within_deadline_when_vcpu_is_unresponsive() {
+    let sync = Arc::new(VmSyncState::new(2, 1_000));
+    let psci = Arc::new(PsciCoordinator::new(2, Arc::new(|| {})));
+
+    // vCPU 0 responds to pause normally; vCPU 1 is held inside an unresponsive handler and never parks.
+    let sync_t0 = Arc::clone(&sync);
+    let psci_t0 = Arc::clone(&psci);
+    let v0_resumed = Arc::new(AtomicBool::new(false));
+    let v0_resumed_clone = Arc::clone(&v0_resumed);
+    let t0 = thread::spawn(move || {
+        while !psci_t0.is_shutting_down() {
+            if sync_t0.wait_if_paused(0, &psci_t0) {
+                v0_resumed_clone.store(true, Ordering::Release);
+                break;
+            }
+            thread::yield_now();
+        }
+    });
+
+    let start = std::time::Instant::now();
+    let res = sync.stop_with_timeout(&psci, Duration::from_millis(120));
+    let elapsed = start.elapsed();
+
+    assert!(res.is_err(), "stop() must return Err when vCPU 1 is stuck");
+    let err = res.unwrap_err();
+    assert!(err.contains("timed out") && err.contains("[1]"), "unexpected stop timeout err: {err}");
+    assert!(elapsed < Duration::from_secs(1), "stop() exceeded bounded deadline: {elapsed:?}");
+    assert!(!sync.is_paused(), "failed stop() must roll back paused flag");
+
+    t0.join().unwrap();
+    assert!(v0_resumed.load(Ordering::Acquire), "parked vCPU 0 must resume after stop() timeout rollback");
+}
+
+#[test]
+fn t_psci_1_cpu_off_followed_immediately_by_cpu_on_resets_entry_and_registers() {
+    use guesthouse_hvf_sys::fake::FakeHypervisor;
+    use guesthouse_hvf_sys::sys;
+    use std::sync::Barrier;
+
+    use crate::psci::{PSCI_0_2_FN_CPU_OFF, PSCI_0_2_FN64_CPU_ON, PsciAction};
+
+    let psci = Arc::new(PsciCoordinator::new(2, Arc::new(|| {})));
+
+    // Bring vCPU 1 online initially.
+    assert_eq!(
+        psci.handle_call(0, u64::from(PSCI_0_2_FN64_CPU_ON), 1, 0x4000_1000, 0xaaaa),
+        PsciAction::Return(0)
+    );
+    assert_eq!(psci.wait_for_cpu_on(1), Some((0x4000_1000, 0xaaaa)));
+
+    // Deterministic worst-case interleaving:
+    // vCPU 1 executes CPU_OFF, then vCPU 0 immediately completes CPU_ON(1, new_entry, new_ctx)
+    // BEFORE vCPU 1 reaches the top of `'lifecycle`!
+    let mut hv = FakeHypervisor::new();
+    let v1_id = hv.create_vcpu().unwrap();
+    let v1 = hv.vcpu_mut(v1_id).unwrap();
+
+    for round in 0..100u64 {
+        let new_entry = 0x4010_0000 + round * 0x1000;
+        let new_ctx = 0xdead_0000 + round;
+
+        // Dirty vCPU 1 registers prior to CPU_OFF to verify clean reset.
+        v1.set_reg(sys::HV_REG_PC, 0x4000_dead).unwrap();
+        v1.set_reg(sys::HV_REG_X0, 0x1111).unwrap();
+        v1.set_reg(sys::HV_REG_X1, 0x2222).unwrap();
+        v1.set_reg(sys::HV_REG_X30, 0x3333).unwrap();
+        v1.set_reg(sys::HV_REG_CPSR, 0x0).unwrap();
+        v1.set_sys_reg(sys::HV_SYS_REG_SCTLR_EL1, 0x1).unwrap();
+        v1.set_simd_fp_reg(sys::HV_SIMD_FP_REG_Q0, [0xAA; 16]).unwrap();
+
+        let off_done = Arc::new(Barrier::new(2));
+        let on_done = Arc::new(Barrier::new(2));
+        let psci_c0 = Arc::clone(&psci);
+        let off_done_c0 = Arc::clone(&off_done);
+        let on_done_c0 = Arc::clone(&on_done);
+
+        let cpu0 = thread::spawn(move || {
+            off_done_c0.wait();
+            assert_eq!(
+                psci_c0.handle_call(0, u64::from(PSCI_0_2_FN64_CPU_ON), 1, new_entry, new_ctx),
+                PsciAction::Return(0)
+            );
+            on_done_c0.wait();
+        });
+
+        assert_eq!(psci.handle_call(1, u64::from(PSCI_0_2_FN_CPU_OFF), 0, 0, 0), PsciAction::CpuOff);
+        off_done.wait();
+        on_done.wait();
+        cpu0.join().unwrap();
+
+        // At this point `psci.state(1)` is ALREADY `Starting { entry: new_entry, context_id: new_ctx }`.
+        assert_eq!(psci.state(1), VcpuPowerState::Starting { entry: new_entry, context_id: new_ctx });
+        // Both state-based check and `after_cpu_off` check MUST trigger park+reset!
+        assert!(should_wait_and_reset_for_cpu_on(&psci, 1, false));
+        assert!(should_wait_and_reset_for_cpu_on(&psci, 1, true));
+
+        let (entry, ctx) = psci.wait_for_cpu_on(1).expect("must consume immediate CPU_ON");
+        assert_eq!((entry, ctx), (new_entry, new_ctx));
+        assert_eq!(psci.state(1), VcpuPowerState::Running);
+
+        // Apply architectural reset matching `reset_vcpu_for_entry`.
+        v1.set_reg(sys::HV_REG_X0, ctx).unwrap();
+        for reg in sys::HV_REG_X1..=sys::HV_REG_X30 {
+            v1.set_reg(reg, 0).unwrap();
+        }
+        v1.set_reg(sys::HV_REG_PC, entry).unwrap();
+        v1.set_reg(sys::HV_REG_CPSR, RESET_CPSR_EL1H).unwrap();
+        v1.set_sys_reg(sys::HV_SYS_REG_SCTLR_EL1, RESET_SCTLR_EL1).unwrap();
+        for q in 0..32u32 {
+            v1.set_simd_fp_reg(sys::HV_SIMD_FP_REG_Q0 + q, [0u8; 16]).unwrap();
+        }
+
+        assert_eq!(v1.reg(sys::HV_REG_PC), Ok(new_entry));
+        assert_eq!(v1.reg(sys::HV_REG_X0), Ok(new_ctx));
+        assert_eq!(v1.reg(sys::HV_REG_X1), Ok(0));
+        assert_eq!(v1.reg(sys::HV_REG_X30), Ok(0));
+        assert_eq!(v1.reg(sys::HV_REG_CPSR), Ok(RESET_CPSR_EL1H));
+        assert_eq!(v1.sys_reg(sys::HV_SYS_REG_SCTLR_EL1), Ok(RESET_SCTLR_EL1));
+        assert_eq!(v1.simd_fp_reg(sys::HV_SIMD_FP_REG_Q0), Ok([0u8; 16]));
+    }
+}

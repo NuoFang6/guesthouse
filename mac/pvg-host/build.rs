@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Objective-C, with ARC.
-const OBJECTIVE_C: [&str; 2] = ["shim/export.m", "shim/vdec_import.m"];
+const OBJECTIVE_C: [&str; 3] = ["shim/export.m", "shim/vdec_import.m", "shim/metal_probe.m"];
 /// Plain C.
 const C: [&str; 4] = [
     "shim/rmframes/rmframes_pub.c",

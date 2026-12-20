@@ -6,6 +6,7 @@
 //! on a dedicated `kosm-net-io` worker thread outside QEMU's main event loop.
 
 mod dhcp_dns;
+pub mod egress;
 mod nat;
 mod ring;
 
@@ -50,6 +51,31 @@ pub struct NetService {
 
 impl NetService {
     pub fn start(run_dir: &Path, cfg: &NetConfig, callbacks: Arc<HostCallbacks>) -> io::Result<Self> {
+        Self::start_inner(run_dir, cfg, callbacks, |_| {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_test_overrides(
+        run_dir: &Path,
+        cfg: &NetConfig,
+        callbacks: Arc<HostCallbacks>,
+        extra_host_ips: Vec<std::net::IpAddr>,
+        upstream_dns_override: Option<Vec<std::net::SocketAddr>>,
+    ) -> io::Result<Self> {
+        Self::start_inner(run_dir, cfg, callbacks, move |engine| {
+            engine.apply_test_overrides(extra_host_ips, upstream_dns_override);
+        })
+    }
+
+    fn start_inner<F>(
+        run_dir: &Path,
+        cfg: &NetConfig,
+        callbacks: Arc<HostCallbacks>,
+        configure_engine: F,
+    ) -> io::Result<Self>
+    where
+        F: FnOnce(&mut NetEngine),
+    {
         let num_queues = if cfg.num_queues == 0 {
             KOSM_NET_DEFAULT_QUEUES as u16
         } else {
@@ -131,7 +157,7 @@ impl NetService {
 
         let rings = NetRingSet::new(Arc::clone(&shm), Arc::clone(&callbacks), num_queues, arena_size);
 
-        let prepared = NetEngine::prepare(
+        let mut prepared = NetEngine::prepare(
             cfg,
             mtu,
             mac,
@@ -141,6 +167,7 @@ impl NetService {
             Arc::clone(&reset_flag),
             Arc::clone(&stats),
         )?;
+        configure_engine(&mut prepared.engine);
         let bound_hostfwd_ports = prepared.bound_hostfwd_ports;
         let engine = prepared.engine;
 
@@ -189,6 +216,21 @@ impl NetService {
     #[cfg(test)]
     pub(crate) fn blocked_loopback_count(&self) -> u64 {
         self.stats.blocked_loopback.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gso_drop_count(&self) -> u64 {
+        self.stats.gso_drops.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dns_invalid_drop_count(&self) -> u64 {
+        self.stats.dns_invalid_dropped.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn udp_spoof_drop_count(&self) -> u64 {
+        self.stats.udp_spoof_dropped.load(Ordering::Acquire)
     }
 }
 

@@ -62,6 +62,7 @@ typedef struct GuesthouseFS {
 
     int tx, rx;
     struct ghfs_shm *shm;
+    struct ghfs_ctrl_shm *ctrl_shm;
     QEMUTimer *deadline;
     QEMUBH *inval_bh;
     GhfsWatch *watch;
@@ -291,7 +292,7 @@ static void receive_reply(void *opaque)
                  * (no VIRTIO_FS_F_NOTIFICATION); consume and release the ring
                  * slot while fsd's fast invalidation + FUSE_AUTO_INVAL_DATA
                  * clears guest cache state. */
-                __atomic_fetch_add(&fs->shm->hdr.notify_consumed, 1, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&fs->ctrl_shm->hdr.notify_consumed, 1, __ATOMIC_RELEASE);
                 fs->notify_received++;
                 continue;
             }
@@ -491,6 +492,7 @@ static void realize(DeviceState *dev, Error **errp)
     g_autofree char *mode_arg = NULL;
     g_autofree char *cache_arg = NULL;
     int shm_fd = -1;
+    int ctrl_fd = -1;
     int tx_pipe[2] = { -1, -1 };
     int rx_pipe[2] = { -1, -1 };
     pid_t pid = -1;
@@ -524,13 +526,13 @@ static void realize(DeviceState *dev, Error **errp)
         fs->ctx = qemu_get_aio_context();
     }
 
-    /* Allocate an unlinked anonymous POSIX shared memory transfer slab.
-     * guesthouse-fsd maps ONLY this bounded slab and never maps guest RAM. */
+    /* Allocate an unlinked anonymous POSIX shared memory transfer slab and a
+     * separate host-private control slab. guesthouse-fsd never maps guest RAM. */
     int raw_shm = qemu_shm_alloc(sizeof(struct ghfs_shm), errp);
     if (raw_shm < 0) {
         goto fail_iothread;
     }
-    shm_fd = move_fd_above(raw_shm, GHFS_SHM_FD + 1);
+    shm_fd = move_fd_above(raw_shm, GHFS_CTRL_FD + 1);
     if (shm_fd < 0) {
         error_setg_errno(errp, errno, "guesthouse-fs: dup shm fd");
         goto fail_iothread;
@@ -543,7 +545,24 @@ static void realize(DeviceState *dev, Error **errp)
         goto fail_iothread;
     }
     fs->shm = mapped;
-    fs->shm->hdr = (struct ghfs_shm_header){
+
+    int raw_ctrl = qemu_shm_alloc(sizeof(struct ghfs_ctrl_shm), errp);
+    if (raw_ctrl < 0) {
+        goto fail_pipes;
+    }
+    ctrl_fd = move_fd_above(raw_ctrl, GHFS_CTRL_FD + 1);
+    if (ctrl_fd < 0) {
+        error_setg_errno(errp, errno, "guesthouse-fs: dup ctrl shm fd");
+        goto fail_pipes;
+    }
+    void *ctrl_mapped = mmap(NULL, sizeof(struct ghfs_ctrl_shm),
+                             PROT_READ | PROT_WRITE, MAP_SHARED, ctrl_fd, 0);
+    if (ctrl_mapped == MAP_FAILED) {
+        error_setg_errno(errp, errno, "guesthouse-fs: mmap ctrl shm");
+        goto fail_pipes;
+    }
+    fs->ctrl_shm = ctrl_mapped;
+    fs->ctrl_shm->hdr = (struct ghfs_shm_header){
         .magic = GHFS_SHM_MAGIC,
         .version = GHFS_SHM_VERSION,
         .depth = FS_DEPTH,
@@ -555,10 +574,10 @@ static void realize(DeviceState *dev, Error **errp)
         error_setg_errno(errp, errno, "guesthouse-fs: pipe");
         goto fail_pipes;
     }
-    tx_pipe[0] = move_fd_above(tx_pipe[0], GHFS_SHM_FD + 1);
-    tx_pipe[1] = move_fd_above(tx_pipe[1], GHFS_SHM_FD + 1);
-    rx_pipe[0] = move_fd_above(rx_pipe[0], GHFS_SHM_FD + 1);
-    rx_pipe[1] = move_fd_above(rx_pipe[1], GHFS_SHM_FD + 1);
+    tx_pipe[0] = move_fd_above(tx_pipe[0], GHFS_CTRL_FD + 1);
+    tx_pipe[1] = move_fd_above(tx_pipe[1], GHFS_CTRL_FD + 1);
+    rx_pipe[0] = move_fd_above(rx_pipe[0], GHFS_CTRL_FD + 1);
+    rx_pipe[1] = move_fd_above(rx_pipe[1], GHFS_CTRL_FD + 1);
     if (tx_pipe[0] < 0 || tx_pipe[1] < 0 || rx_pipe[0] < 0 || rx_pipe[1] < 0) {
         error_setg_errno(errp, errno, "guesthouse-fs: dup pipe fds");
         goto fail_pipes;
@@ -568,7 +587,7 @@ static void realize(DeviceState *dev, Error **errp)
     service = g_build_filename(dir, "guesthouse-fsd", NULL);
     /* Older helpers without a sandbox reject this argument.
      * POSIX_SPAWN_CLOEXEC_DEFAULT closes every unrelated descriptor and passes
-     * only stdin/stdout pipes, stderr, and shm_fd on GHFS_SHM_FD. */
+     * only stdin/stdout pipes, stderr, shm_fd (3), and ctrl_fd (4). */
     const char *mode = fs->writable ? "--sandbox-rw" : "--sandbox";
     if (fs->project) {
         mode = fs->writable ? "--sandbox-project-rw" : "--sandbox-project";
@@ -609,6 +628,9 @@ static void realize(DeviceState *dev, Error **errp)
         spawn_rc = posix_spawn_file_actions_adddup2(&fa, shm_fd, GHFS_SHM_FD);
     }
     if (spawn_rc == 0) {
+        spawn_rc = posix_spawn_file_actions_adddup2(&fa, ctrl_fd, GHFS_CTRL_FD);
+    }
+    if (spawn_rc == 0) {
         spawn_rc = posix_spawn(&pid, service, &fa, &attr, args, env);
     }
     posix_spawn_file_actions_destroy(&fa);
@@ -620,7 +642,8 @@ static void realize(DeviceState *dev, Error **errp)
     close(tx_pipe[0]);
     close(rx_pipe[1]);
     close(shm_fd);
-    tx_pipe[0] = rx_pipe[1] = shm_fd = -1;
+    close(ctrl_fd);
+    tx_pipe[0] = rx_pipe[1] = shm_fd = ctrl_fd = -1;
     fs->tx = tx_pipe[1];
     fs->rx = rx_pipe[0];
     tx_pipe[1] = rx_pipe[0] = -1;
@@ -668,7 +691,14 @@ fail_pipes:
     if (shm_fd >= 0) {
         close(shm_fd);
     }
+    if (ctrl_fd >= 0) {
+        close(ctrl_fd);
+    }
 fail_shm:
+    if (fs->ctrl_shm) {
+        munmap(fs->ctrl_shm, sizeof(*fs->ctrl_shm));
+        fs->ctrl_shm = NULL;
+    }
     munmap(fs->shm, sizeof(*fs->shm));
     fs->shm = NULL;
 fail_iothread:
@@ -694,6 +724,10 @@ static void unrealize(DeviceState *dev)
     timer_free(fs->deadline);
     qemu_mutex_destroy(&fs->inval_lock);
 
+    if (fs->ctrl_shm) {
+        munmap(fs->ctrl_shm, sizeof(*fs->ctrl_shm));
+        fs->ctrl_shm = NULL;
+    }
     if (fs->shm) {
         munmap(fs->shm, sizeof(*fs->shm));
         fs->shm = NULL;

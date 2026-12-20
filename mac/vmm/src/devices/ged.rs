@@ -2,7 +2,9 @@
 //! ARM PrimeCell PL061 GPIO controller (`0x0908_0000`, GIC SPI 35) wired to
 //! `/gpio-keys/poweroff` (pin 3, Linux `KEY_POWER = 116`) for graceful guest powerdown.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::layout::INTID_GED;
@@ -99,11 +101,20 @@ impl Pl061State {
 pub struct Ged {
     irq_sink: Arc<dyn IrqSink>,
     state: Arc<Mutex<Pl061State>>,
+    press_in_flight: Arc<AtomicBool>,
+    shutdown_sync: Arc<(Mutex<bool>, Condvar)>,
+    release_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Ged {
     pub fn new(irq_sink: Arc<dyn IrqSink>) -> Self {
-        Self { irq_sink, state: Arc::new(Mutex::new(Pl061State::new())) }
+        Self {
+            irq_sink,
+            state: Arc::new(Mutex::new(Pl061State::new())),
+            press_in_flight: Arc::new(AtomicBool::new(false)),
+            shutdown_sync: Arc::new((Mutex::new(false), Condvar::new())),
+            release_thread: Mutex::new(None),
+        }
     }
 
     /// Synchronously set an input pin level (used by powerdown press/release and unit tests).
@@ -114,16 +125,60 @@ impl Ged {
 
     /// Press the virtual ACPI/GPIO power button (pin 3 active-high) and release after 100 ms
     /// so Linux `gpio-keys` debounce registers a clean `KEY_POWER` press + release event.
+    ///
+    /// Concurrent/rapid presses are debounced so at most one release thread runs at a time.
     pub fn trigger_powerdown(&self) {
+        if *self.shutdown_sync.0.lock().unwrap() {
+            return;
+        }
+        if self.press_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.set_pin(POWER_BUTTON_PIN, true);
         let state = Arc::clone(&self.state);
         let irq_sink = Arc::clone(&self.irq_sink);
-        let _ = std::thread::Builder::new().name("ged-power-release".into()).spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            if let Ok(mut st) = state.lock() {
+        let in_flight = Arc::clone(&self.press_in_flight);
+        let shutdown_sync = Arc::clone(&self.shutdown_sync);
+
+        let mut slot = self.release_thread.lock().unwrap();
+        if let Some(prev) = slot.take() {
+            let _ = prev.join();
+        }
+        match std::thread::Builder::new().name("ged-power-release".into()).spawn(move || {
+            let (mu, cv) = &*shutdown_sync;
+            let guard = mu.lock().unwrap();
+            let (guard, _) = cv.wait_timeout_while(guard, Duration::from_millis(100), |s| !*s).unwrap();
+            let aborted = *guard;
+            drop(guard);
+            if !aborted && let Ok(mut st) = state.lock() {
                 st.set_input_pin(POWER_BUTTON_PIN, false, irq_sink.as_ref());
             }
-        });
+            in_flight.store(false, Ordering::Release);
+        }) {
+            Ok(h) => *slot = Some(h),
+            Err(_) => {
+                self.press_in_flight.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Cancel any pending power-button release thread before VM/GIC teardown.
+    pub fn shutdown(&self) {
+        {
+            let (mu, cv) = &*self.shutdown_sync;
+            let mut shut = mu.lock().unwrap();
+            *shut = true;
+            cv.notify_all();
+        }
+        if let Some(h) = self.release_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for Ged {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -221,5 +276,17 @@ mod tests {
         ged.set_pin(POWER_BUTTON_PIN, false);
         assert_eq!(ged.read(bit3 << 2, 4), 0);
         assert_eq!(irq.take_events(), vec![IrqEvent::Spi { intid: INTID_GED, level: true }]);
+    }
+
+    #[test]
+    fn pl061_ged_debounces_powerdown_and_cancels_cleanly_on_shutdown() {
+        let irq = Arc::new(FakeIrqSink::new());
+        let ged = Ged::new(irq);
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            ged.trigger_powerdown();
+        }
+        ged.shutdown();
+        assert!(start.elapsed() < Duration::from_millis(80), "shutdown must cancel 100ms release promptly");
     }
 }

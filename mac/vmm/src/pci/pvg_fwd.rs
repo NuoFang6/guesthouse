@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 pub use proto::*;
 use transport::{
-    PvgFwdShared, ReplyState, create_doorbell_pipe, pvg_fwd_reader_loop, recv_msg_exact, ring_doorbell_fd,
-    send_msg_raw, set_nosigpipe_socket,
+    PvgFwdShared, ReplyState, create_doorbell_pipe, create_rx_kqueue, pvg_fwd_reader_loop, recv_msg_exact,
+    ring_doorbell_fd, send_msg_raw, set_nosigpipe_socket, verify_peer_euid,
 };
 
 use crate::layout::INTID_PCIE_INTA;
@@ -26,6 +26,9 @@ use crate::mem::GuestMemory;
 use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice};
 use crate::pci::msi::{MSI_CAP_SIZE, MsiState};
 use crate::traits::{IrqSink, Stage2Mapper};
+
+/// Default bounded timeout for synchronous `pvg-fwd` helper RPCs and socket writes.
+pub const PVG_FWD_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// PCI Class `0x038000` (`PCI_CLASS_DISPLAY_OTHER`).
 const PCI_CLASS_DISPLAY_OTHER: u32 = 0x03_80_00;
@@ -69,14 +72,16 @@ pub struct PvgFwdPci {
     clock_offset: ClockOffsetFn,
     regs: Mutex<PvgFwdRegs>,
     shared: Arc<PvgFwdShared>,
+    rpc_timeout: Duration,
+    rx_wake_write: OwnedFd,
     reader: Mutex<Option<JoinHandle<()>>>,
     defer_socket_close: AtomicBool,
 }
 
 impl PvgFwdPci {
     /// Connect to `guesthouse-pvg-host` at `config.socket_path` (with short retry/backoff while
-    /// the helper starts up) and complete the initial `HELLO` / `RANGE` / `READY` / `DOORBELL` /
-    /// `HOSTMEM` / `CLOCK` handshake.
+    /// the helper starts up), verify peer UID via `getpeereid()`, and complete the initial
+    /// `HELLO` / `RANGE` / `READY` / `DOORBELL` / `HOSTMEM` / `CLOCK` handshake.
     pub fn connect(
         config: PvgFwdConfig,
         mem: Arc<GuestMemory>,
@@ -97,18 +102,50 @@ impl PvgFwdPci {
                 Err(err) => return Err(err),
             }
         };
-        Self::from_stream(stream, config, mem, irq_sink, stage2, clock_offset)
+        // Authenticate peer UID strictly BEFORE sending Guest RAM / hostmem FDs over SCM_RIGHTS.
+        verify_peer_euid(&stream)?;
+        Self::from_stream_with_rpc_timeout(
+            stream,
+            config,
+            mem,
+            irq_sink,
+            stage2,
+            clock_offset,
+            PVG_FWD_RPC_TIMEOUT,
+        )
     }
 
     /// Perform the `pvg-fwd` protocol handshake over an already-connected [`UnixStream`]
     /// (also used by unit tests with `UnixStream::pair()`).
     pub fn from_stream(
+        stream: UnixStream,
+        config: PvgFwdConfig,
+        mem: Arc<GuestMemory>,
+        irq_sink: Arc<dyn IrqSink>,
+        stage2: Arc<dyn Stage2Mapper>,
+        clock_offset: ClockOffsetFn,
+    ) -> io::Result<Self> {
+        Self::from_stream_with_rpc_timeout(
+            stream,
+            config,
+            mem,
+            irq_sink,
+            stage2,
+            clock_offset,
+            PVG_FWD_RPC_TIMEOUT,
+        )
+    }
+
+    /// Perform the `pvg-fwd` protocol handshake over an already-connected [`UnixStream`] using
+    /// an explicit bounded timeout for handshake I/O, socket writes, and synchronous RPCs.
+    pub fn from_stream_with_rpc_timeout(
         mut stream: UnixStream,
         config: PvgFwdConfig,
         mem: Arc<GuestMemory>,
         irq_sink: Arc<dyn IrqSink>,
         stage2: Arc<dyn Stage2Mapper>,
         clock_offset: ClockOffsetFn,
+        rpc_timeout: Duration,
     ) -> io::Result<Self> {
         let mut hostmem_size = config.hostmem_size;
         if hostmem_size != 0 {
@@ -144,6 +181,8 @@ impl PvgFwdPci {
         };
 
         set_nosigpipe_socket(&stream);
+        stream.set_write_timeout(Some(rpc_timeout))?;
+        stream.set_read_timeout(Some(rpc_timeout))?;
 
         // 1. HELLO (protocol 1, 1 guest RAM range).
         send_msg_raw(
@@ -312,11 +351,13 @@ impl PvgFwdPci {
             reply_cv: Condvar::new(),
         });
 
-        let mut rx_stream = stream.try_clone()?;
+        let rx_stream = stream.try_clone()?;
+        let (rx_wake_read, rx_wake_write) = create_doorbell_pipe()?;
+        let rx_kq = create_rx_kqueue(rx_stream.as_raw_fd(), rx_wake_read.as_raw_fd())?;
         let rx_shared = Arc::clone(&shared);
         let reader = thread::Builder::new()
             .name("pvg-fwd-rx".to_string())
-            .spawn(move || pvg_fwd_reader_loop(&mut rx_stream, &rx_shared))?;
+            .spawn(move || pvg_fwd_reader_loop(rx_kq, rx_stream, rx_wake_read, &rx_shared))?;
 
         Ok(Self {
             bdf: config.bdf,
@@ -346,6 +387,8 @@ impl PvgFwdPci {
                 mapped_bar2_ipa: None,
             }),
             shared,
+            rpc_timeout,
+            rx_wake_write,
             reader: Mutex::new(Some(reader)),
             defer_socket_close: AtomicBool::new(false),
         })
@@ -396,7 +439,7 @@ impl PvgFwdPci {
 
     fn call(&self, msg: PvgFwdMessage) -> u64 {
         let _rpc = self.rpc_lock.lock().unwrap();
-        if self.shared.gone.load(Ordering::Acquire) {
+        if self.shared.gone.load(Ordering::Acquire) || self.shared.shutting_down.load(Ordering::Acquire) {
             return 0;
         }
         {
@@ -409,9 +452,23 @@ impl PvgFwdPci {
         if !self.send_async(msg) {
             return 0;
         }
+        let deadline = Instant::now() + self.rpc_timeout;
         let mut rep = self.shared.reply_lock.lock().unwrap();
-        while !rep.have_reply && !rep.gone {
-            rep = self.shared.reply_cv.wait(rep).unwrap();
+        while !rep.have_reply && !rep.gone && !self.shared.shutting_down.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= deadline {
+                drop(rep);
+                self.shared.mark_lost();
+                return 0;
+            }
+            let (next_rep, wait_res) =
+                self.shared.reply_cv.wait_timeout(rep, deadline.saturating_duration_since(now)).unwrap();
+            rep = next_rep;
+            if wait_res.timed_out() && !rep.have_reply {
+                drop(rep);
+                self.shared.mark_lost();
+                return 0;
+            }
         }
         if rep.have_reply {
             let val = rep.reply;
@@ -446,12 +503,20 @@ impl PvgFwdPci {
         }
     }
 
+    /// Mark the device as entering VMM teardown so subsequent `reset()` skips blocking helper
+    /// RPCs and any in-flight RPC waiter wakes immediately.
+    pub fn begin_shutdown(&self) {
+        self.shared.shutting_down.store(true, Ordering::Release);
+        let _rep = self.shared.reply_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.shared.reply_cv.notify_all();
+    }
+
     /// Unmap BAR 2 hostmem while the HVF VM is still live and return a cloned handle to
     /// `host.sock` so `guesthouse-vmm` can keep the socket open until process exit (matching
     /// QEMU teardown so `guesthouse-pvg-host` does not exit before `guesthouse-vmm` finishes
     /// `hv_vm_destroy()`).
     pub fn defer_socket_close_for_exit(&self) -> Option<UnixStream> {
-        self.shared.shutting_down.store(true, Ordering::Release);
+        self.begin_shutdown();
         self.defer_socket_close.store(true, Ordering::Release);
         if let Ok(mut regs) = self.regs.lock() {
             self.unmap_bar2_locked(&mut regs.mapped_bar2_ipa);
@@ -462,15 +527,15 @@ impl PvgFwdPci {
 
 impl Drop for PvgFwdPci {
     fn drop(&mut self) {
-        self.shared.shutting_down.store(true, Ordering::Release);
+        self.begin_shutdown();
         if let Ok(mut regs) = self.regs.lock() {
             self.unmap_bar2_locked(&mut regs.mapped_bar2_ipa);
         }
-        if self.defer_socket_close.load(Ordering::Acquire) {
-            self.shared.mark_lost();
-            return;
-        }
-        if let Ok(tx) = self.tx.lock() {
+        // Always wake and join `pvg-fwd-rx` (even when `defer_socket_close` keeps `host.sock` open).
+        ring_doorbell_fd(self.rx_wake_write.as_raw_fd());
+        if !self.defer_socket_close.load(Ordering::Acquire)
+            && let Ok(tx) = self.tx.lock()
+        {
             let _ = tx.shutdown(Shutdown::Both);
         }
         self.shared.mark_lost();
@@ -593,7 +658,9 @@ impl PciDevice for PvgFwdPci {
     }
 
     fn reset(&self) {
-        let _ = self.call(PvgFwdMessage { kind: PVG_FWD_RESET, ..Default::default() });
+        if !self.shared.shutting_down.load(Ordering::Acquire) {
+            let _ = self.call(PvgFwdMessage { kind: PVG_FWD_RESET, ..Default::default() });
+        }
         if let Some(ref hm) = self.hostmem {
             let _ = hm.discard_range(0, hm.size());
         }

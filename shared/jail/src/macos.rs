@@ -54,12 +54,16 @@ pub enum Access {
     AnyRead,
     /// Read files and their metadata, and list folders.
     Read,
+    /// Read a path's own metadata (`stat`/`lstat`) without reading contents or listing folders.
+    Stat,
     /// Write files, make them, and remove or rename them: not their metadata.
     Change,
     /// Remove a file and nothing else.
     Unlink,
     /// Every kind of writing, metadata included.
     AnyWrite,
+    /// Issue sandbox extensions for this path (needed by Metal 4's XPC compiler cache).
+    IssueExtension,
     /// A file's access control list, flags, owner, extended attributes and set-id bits.
     Metadata,
 }
@@ -70,9 +74,11 @@ impl Access {
             Self::Connect => "network-outbound",
             Self::AnyRead => "file-read*",
             Self::Read => "file-read-data file-read-metadata",
+            Self::Stat => "file-read-metadata",
             Self::Change => "file-write-data file-write-create file-write-unlink",
             Self::Unlink => "file-write-unlink",
             Self::AnyWrite => "file-write*",
+            Self::IssueExtension => "file-issue-extension",
             Self::Metadata => {
                 "file-write-acl file-write-flags file-write-owner file-write-xattr file-write-setugid"
             }
@@ -154,6 +160,8 @@ pub struct Plan {
     pub others: bool,
     /// The system video decoder XPC service and its IOSurface clients.
     pub video_decode: bool,
+    /// Apple Silicon Metal GPU, IOSurface, and shader compilation services.
+    pub metal: bool,
     pub services: Services,
 }
 
@@ -167,6 +175,7 @@ impl Plan {
             programs: false,
             others: false,
             video_decode: false,
+            metal: false,
             services: Services::None,
         }
     }
@@ -219,6 +228,18 @@ impl Plan {
             profile.line(r#"(allow iokit-open-user-client (iokit-user-client-class "IOSurfaceRootUserClient" "IOSurfaceSendRight"))"#);
             profile.line(r#"(allow sysctl-read (sysctl-name "kern.hv_vmm_present"))"#);
             profile.line(r#"(allow file-read-metadata (literal "/var") (literal "/tmp"))"#);
+        }
+        if self.metal {
+            profile.line(r#"(allow mach-lookup (xpc-service-name "com.apple.MTLCompilerService") (global-name "com.apple.MTLCompilerService") (global-name "com.apple.bsd.dirhelper"))"#);
+            profile.line(r#"(allow iokit-open-service (iokit-registry-entry-class "IOSurfaceRoot" "IOAccelerator") (iokit-registry-entry-class-prefix "AGXAccelerator"))"#);
+            profile.line(r#"(allow iokit-open-user-client (iokit-connection "IOAccelerator") (iokit-user-client-class "AGXDeviceUserClient" "AGXCommandQueue" "AGXDevice" "AGXSharedUserClient" "IOGPUDeviceUserClient" "IOSurfaceRootUserClient" "IOSurfaceSendRight" "IOSurfaceAcceleratorClient"))"#);
+            profile.line(r#"(allow iokit-get-properties)"#);
+            profile.line(r#"(allow system-info (info-type "vfs.disk-space"))"#);
+            profile.line(r#"(allow file-map-executable (subpath "/System/Library/Extensions") (subpath "/System/Library/Frameworks") (subpath "/System/Library/PrivateFrameworks") (subpath "/usr/lib"))"#);
+            profile.line(r#"(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.") (sysctl-name "kern.osversion" "kern.osrelease" "kern.ostype" "kern.osproductversion" "kern.hv_vmm_present" "kern.ncpu" "kern.physicalcpu" "kern.logicalcpu" "kern.maxfilesperproc" "kern.bootargs" "vm.pagesize"))"#);
+            profile.line(r#"(allow file-read-metadata (literal "/var") (literal "/tmp") (literal "/private") (literal "/private/var") (literal "/private/tmp"))"#);
+            profile.line(r#"(allow file-read* file-write-data (literal "/dev/null") (literal "/dev/zero"))"#);
+            profile.line(r#"(allow file-read* (literal "/dev/urandom") (literal "/dev/random"))"#);
         }
         match &self.services {
             Services::Any if refused => profile.line("(allow mach-lookup)"),

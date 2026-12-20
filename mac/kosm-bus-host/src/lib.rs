@@ -31,6 +31,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::sync::Mutex;
 
 use guesthouse_kosm_bus_proto::{
@@ -61,7 +65,7 @@ use crate::mmio::{MmioServices, MmioState, MmioWriteAction};
 #[cfg(target_os = "macos")]
 use crate::net::NetService;
 #[cfg(target_os = "macos")]
-use crate::shm::ShmRegion;
+use crate::shm::{ShmRegion, c_path};
 #[cfg(target_os = "macos")]
 use crate::stream::StreamService;
 
@@ -253,18 +257,56 @@ pub struct KosmBusHost {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn validate_run_dir(run_dir: &Path) -> io::Result<()> {
+    let c_p = c_path(run_dir)?;
+    // SAFETY: `c_p` is NUL-terminated; O_DIRECTORY|O_NOFOLLOW rejects symlinks and non-dirs.
+    let raw_fd = unsafe {
+        libc::open(c_p.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+    };
+    if raw_fd < 0 {
+        let err = io::Error::last_os_error();
+        return Err(io::Error::new(
+            err.kind(),
+            format!("kosm-bus run_dir {} unavailable: {err}", run_dir.display()),
+        ));
+    }
+    // SAFETY: `raw_fd` was just returned by `open`.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: zero-initialized `stat` filled by `fstat`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `geteuid` is always safe to call.
+    let my_uid = unsafe { libc::geteuid() };
+    if st.st_uid != my_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("kosm-bus run_dir {} owned by uid {}, expected {}", run_dir.display(), st.st_uid, my_uid),
+        ));
+    }
+    let mode = u32::from(st.st_mode) & 0o7777;
+    if (mode & u32::from(libc::S_ISVTX)) != 0 || (mode & 0o002) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("kosm-bus run_dir {} has unsafe shared permissions {:04o}", run_dir.display(), mode),
+        ));
+    }
+    if (mode & 0o077) != 0 {
+        // Atomically tighten owned private run_dir to 0700 via the open non-symlink directory FD.
+        // SAFETY: `fd` is an open directory owned by `my_uid`.
+        if unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 impl KosmBusHost {
     /// Creates and starts all configured Kosm-Bus host services rooted in `cfg.run_dir`.
     pub fn create(cfg: HostConfig) -> io::Result<Self> {
-        let meta = std::fs::metadata(&cfg.run_dir).map_err(|e| {
-            io::Error::new(e.kind(), format!("kosm-bus run_dir {} unavailable: {e}", cfg.run_dir.display()))
-        })?;
-        if !meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                format!("kosm-bus run_dir {} is not a directory", cfg.run_dir.display()),
-            ));
-        }
+        validate_run_dir(&cfg.run_dir)?;
 
         let callbacks = Arc::new(cfg.callbacks);
         let input_enabled = (cfg.service_mask & KOSM_BUS_HOST_SVC_INPUT) != 0;

@@ -8,7 +8,7 @@ static void on_host_fsevent(void *opaque, const char *rel_path,
                             size_t rel_len, uint32_t wflags)
 {
     GuesthouseFS *fs = opaque;
-    __atomic_fetch_add(&fs->shm->hdr.host_epoch, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&fs->ctrl_shm->hdr.host_epoch, 1, __ATOMIC_RELEASE);
 
     qemu_mutex_lock(&fs->inval_lock);
     unsigned used = fs->inval_q_tail - fs->inval_q_head;
@@ -47,19 +47,19 @@ static void send_inval_bh(void *opaque)
         return;
     }
 
-    uint64_t epoch = __atomic_load_n(&fs->shm->hdr.host_epoch, __ATOMIC_ACQUIRE);
+    uint64_t epoch = __atomic_load_n(&fs->ctrl_shm->hdr.host_epoch, __ATOMIC_ACQUIRE);
     bool sent_any = false;
     bool need_full = overflow;
 
     for (unsigned i = 0; i < nbatch; i++) {
-        uint64_t consumed = __atomic_load_n(&fs->shm->hdr.inval_consumed, __ATOMIC_ACQUIRE);
+        uint64_t consumed = __atomic_load_n(&fs->ctrl_shm->hdr.inval_consumed, __ATOMIC_ACQUIRE);
         if (fs->inval_prod - consumed >= GHFS_INVAL_RING) {
-            __atomic_fetch_add(&fs->shm->hdr.inval_dropped, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&fs->ctrl_shm->hdr.inval_dropped, 1, __ATOMIC_RELAXED);
             need_full = true;
             break;
         }
         uint16_t slot = (uint16_t)(fs->inval_prod % GHFS_INVAL_RING);
-        memcpy(fs->shm->inval_paths[slot], batch[i].path, batch[i].len + 1);
+        memcpy(fs->ctrl_shm->inval_paths[slot], batch[i].path, batch[i].len + 1);
         __atomic_thread_fence(__ATOMIC_RELEASE);
         fs->inval_prod++;
 

@@ -73,6 +73,7 @@ pub struct MmioState {
     svc_arg1: u64,
     svc_status: u32,
     host_epoch: u32,
+    clock_seq: u32,
     counter_frequency: u64,
     services: [KosmSvcDesc; KOSM_BUS_MAX_SERVICES as usize],
     admin_shm: Arc<ShmRegion>,
@@ -257,6 +258,7 @@ impl MmioState {
             svc_arg1: 0,
             svc_status: KOSM_BUS_SVC_STATUS_OK,
             host_epoch: 1,
+            clock_seq: 0,
             counter_frequency,
             services,
             admin_shm,
@@ -299,7 +301,9 @@ impl MmioState {
             counter_frequency: self.counter_frequency,
             host_wall_ns,
         };
-        self.admin_shm.admin_page().write_clock(sample);
+        // Always advance using host-private `self.clock_seq` so guest writes into BAR 4
+        // cannot wrap `clock_seq` to 0 or break seqlock monotonicity.
+        self.admin_shm.admin_page().write_clock_with_seq(&mut self.clock_seq, sample);
     }
 
     /// Marks the Admin Page as `HOST_GONE` during clean host teardown.

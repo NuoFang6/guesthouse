@@ -15,6 +15,7 @@ name = "hvf-probe"
 path = "src/bin/hvf_probe.rs"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+guesthouse-jail.workspace = true
 libc = "0.2"
 
 [lints]

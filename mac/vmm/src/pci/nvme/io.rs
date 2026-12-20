@@ -170,6 +170,79 @@ fn walk_prp(
     Ok(slices)
 }
 
+/// Copy host bytes into concurrently guest-accessible RAM using aligned volatile writes.
+///
+/// # Safety
+/// `dst` must be valid for `src.len()` writable bytes inside `GuestMemory`.
+unsafe fn volatile_copy_to_guest(src: &[u8], dst: *mut u8) {
+    let mut i = 0usize;
+    let len = src.len();
+    while i < len && !dst.wrapping_add(i).addr().is_multiple_of(8) {
+        // SAFETY: `i < len`, `dst + i` is within bounds.
+        unsafe { core::ptr::write_volatile(dst.add(i), src[i]) };
+        i += 1;
+    }
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes(src[i..i + 8].try_into().unwrap());
+        // SAFETY: `dst + i` is 8-byte aligned and `i + 8 <= len`.
+        unsafe { core::ptr::write_volatile(dst.add(i).cast::<u64>(), word) };
+        i += 8;
+    }
+    while i < len {
+        // SAFETY: `i < len`, `dst + i` is within bounds.
+        unsafe { core::ptr::write_volatile(dst.add(i), src[i]) };
+        i += 1;
+    }
+}
+
+/// Zero concurrently guest-accessible RAM using aligned volatile writes.
+///
+/// # Safety
+/// `dst` must be valid for `len` writable bytes inside `GuestMemory`.
+unsafe fn volatile_zero_guest(dst: *mut u8, len: usize) {
+    let mut i = 0usize;
+    while i < len && !dst.wrapping_add(i).addr().is_multiple_of(8) {
+        // SAFETY: `i < len`, `dst + i` is within bounds.
+        unsafe { core::ptr::write_volatile(dst.add(i), 0) };
+        i += 1;
+    }
+    while i + 8 <= len {
+        // SAFETY: `dst + i` is 8-byte aligned and `i + 8 <= len`.
+        unsafe { core::ptr::write_volatile(dst.add(i).cast::<u64>(), 0u64) };
+        i += 8;
+    }
+    while i < len {
+        // SAFETY: `i < len`, `dst + i` is within bounds.
+        unsafe { core::ptr::write_volatile(dst.add(i), 0) };
+        i += 1;
+    }
+}
+
+/// Copy concurrently guest-accessible RAM into a private host buffer using aligned volatile reads.
+///
+/// # Safety
+/// `src` must be valid for `dst.len()` readable bytes inside `GuestMemory`.
+unsafe fn volatile_copy_from_guest(src: *const u8, dst: &mut [u8]) {
+    let mut i = 0usize;
+    let len = dst.len();
+    while i < len && !src.wrapping_add(i).addr().is_multiple_of(8) {
+        // SAFETY: `i < len`, `src + i` is within bounds.
+        dst[i] = unsafe { core::ptr::read_volatile(src.add(i)) };
+        i += 1;
+    }
+    while i + 8 <= len {
+        // SAFETY: `src + i` is 8-byte aligned and `i + 8 <= len`.
+        let word = unsafe { core::ptr::read_volatile(src.add(i).cast::<u64>()) };
+        dst[i..i + 8].copy_from_slice(&word.to_ne_bytes());
+        i += 8;
+    }
+    while i < len {
+        // SAFETY: `i < len`, `src + i` is within bounds.
+        dst[i] = unsafe { core::ptr::read_volatile(src.add(i)) };
+        i += 1;
+    }
+}
+
 pub(super) fn prp_copy_to_guest(
     mem: &GuestMemory,
     page_size: u64,
@@ -181,11 +254,47 @@ pub(super) fn prp_copy_to_guest(
     let mut off = 0usize;
     for (dst, len) in slices {
         // SAFETY: `walk_prp` validated every `(dst, len)` slice against `GuestMemory`, and `src`
-        // is non-overlapping host stack/heap memory of total length `sum(len)`.
+        // is host stack/heap memory of total length `sum(len)`.
         unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr().add(off), dst, len);
+            volatile_copy_to_guest(&src[off..off + len], dst);
         }
         off += len;
+    }
+    Ok(())
+}
+
+/// Copy `src` starting at log-page byte offset `lpo` into guest PRP buffers covering `total_len`
+/// bytes, zero-filling all bytes beyond `src` without allocating a `total_len` host staging Vec.
+pub(super) fn prp_copy_sparse_to_guest(
+    mem: &GuestMemory,
+    page_size: u64,
+    prp1: u64,
+    prp2: u64,
+    total_len: usize,
+    src: &[u8],
+    lpo: u64,
+) -> Result<(), u16> {
+    let slices = walk_prp(mem, page_size, prp1, prp2, total_len)?;
+    let mut pos = 0usize;
+    for (dst, len) in slices {
+        let mut written = 0usize;
+        if let Some(src_off) = usize::try_from(lpo).ok().and_then(|base| base.checked_add(pos))
+            && src_off < src.len()
+        {
+            let copy_len = (src.len() - src_off).min(len);
+            // SAFETY: `walk_prp` validated `(dst, len)` against `GuestMemory`.
+            unsafe {
+                volatile_copy_to_guest(&src[src_off..src_off + copy_len], dst);
+            }
+            written = copy_len;
+        }
+        if written < len {
+            // SAFETY: `walk_prp` validated `(dst, len)` against `GuestMemory` and `written < len`.
+            unsafe {
+                volatile_zero_guest(dst.add(written), len - written);
+            }
+        }
+        pos += len;
     }
     Ok(())
 }
@@ -201,9 +310,9 @@ fn prp_copy_from_guest(
     let mut off = 0usize;
     for (src, len) in slices {
         // SAFETY: `walk_prp` validated every `(src, len)` slice against `GuestMemory`, and `dst`
-        // is non-overlapping host memory of total length `sum(len)`.
+        // is host memory of total length `sum(len)`.
         unsafe {
-            core::ptr::copy_nonoverlapping(src.cast_const(), dst.as_mut_ptr().add(off), len);
+            volatile_copy_from_guest(src.cast_const(), &mut dst[off..off + len]);
         }
         off += len;
     }
@@ -392,12 +501,13 @@ pub(super) fn execute_io_cmd(
             if backend.read_only() {
                 return (0, NVME_WRITE_TO_RO | NVME_DNR);
             }
-            let mut buf = vec![0u8; nr * 16];
-            if let Err(st) = prp_copy_from_guest(mem, page_size, cmd.prp1, cmd.prp2, &mut buf) {
+            let mut buf = [0u8; 256 * 16];
+            let slice = &mut buf[..nr * 16];
+            if let Err(st) = prp_copy_from_guest(mem, page_size, cmd.prp1, cmd.prp2, slice) {
                 return (0, st);
             }
             let total_sectors = backend.capacity_bytes() / NVME_SECTOR_SIZE;
-            for chunk in buf.as_chunks::<16>().0 {
+            for chunk in slice.as_chunks::<16>().0 {
                 let _cattr = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
                 let nlb = u64::from(u32::from_le_bytes(chunk[4..8].try_into().unwrap()));
                 let slba = u64::from_le_bytes(chunk[8..16].try_into().unwrap());

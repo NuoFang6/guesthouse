@@ -2,7 +2,7 @@
 //! Lock-free PCM ring conversion, real-time render state, and pacing helpers.
 
 use crate::HostCallbacks;
-use crate::shm::ShmRegion;
+use crate::shm::{PipePair, ShmRegion, shm_read_bytes, shm_zero_bytes};
 use guesthouse_kosm_bus_proto::{
     KOSM_AUDIO_CAPTURE_RING_CAP, KOSM_AUDIO_CAPTURE_RING_OFF, KOSM_AUDIO_DEFAULT_PERIOD_FRAMES,
     KOSM_AUDIO_FMT_F32_LE, KOSM_AUDIO_MAX_VOLUME, KOSM_AUDIO_PLAYBACK_RING_CAP, KOSM_AUDIO_PLAYBACK_RING_OFF,
@@ -11,9 +11,29 @@ use guesthouse_kosm_bus_proto::{
     KOSM_BUS_SVC_AUDIO, KOSM_IRQ_ALWAYS, KOSM_STREAM_RING_ENTRY_SIZE, KosmRingHdr, RingGeometry,
     doorbell_offset, irq_try_fire,
 };
-use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+pub(super) const MIN_AUDIO_RATE: u32 = 8_000;
+pub(super) const MAX_AUDIO_RATE: u32 = 192_000;
+pub(super) const MIN_AUDIO_PERIOD_FRAMES: u32 = 64;
+pub(super) const MAX_AUDIO_PERIOD_FRAMES: u32 = 16_384;
+const PCM_CHUNK_BYTES: usize = 4096;
+
+#[inline]
+pub(super) fn clamp_audio_rate(raw: u32, fallback: u32) -> u32 {
+    let base = if raw == 0 { fallback } else { raw };
+    base.clamp(MIN_AUDIO_RATE, MAX_AUDIO_RATE)
+}
+
+#[inline]
+pub(super) fn clamp_audio_period(raw: u32) -> u32 {
+    if raw == 0 {
+        KOSM_AUDIO_DEFAULT_PERIOD_FRAMES
+    } else {
+        raw.clamp(MIN_AUDIO_PERIOD_FRAMES, MAX_AUDIO_PERIOD_FRAMES)
+    }
+}
 
 #[repr(C)]
 struct MachTimebaseInfo {
@@ -56,9 +76,20 @@ impl MonotonicClock {
 pub(super) struct PlaybackRenderState {
     pub(super) shm: Arc<ShmRegion>,
     pub(super) callbacks: Arc<HostCallbacks>,
+    pub(super) pb_irq_pipe: Arc<PipePair>,
     clock: MonotonicClock,
     pub(super) channels: u32,
     pub(super) sample_rate: u32,
+    // Host-private authoritative mixer state (mirrored one-way to BAR 4 header).
+    pub(super) mixer_volume: AtomicU32,
+    pub(super) mixer_muted: AtomicBool,
+    // Host-private authoritative playback ring consumer state (never reloaded from SHM).
+    pub(super) pb_tail: AtomicU64,
+    pub(super) pb_frames_consumed: AtomicU64,
+    pub(super) pb_underruns: AtomicU64,
+    pub(super) pb_cons_batches: AtomicU64,
+    pub(super) pb_cons_irqs: AtomicU64,
+    pub(super) pb_irq_pending: AtomicBool,
     pub(super) last_audio_ns: AtomicU64,
     pub(super) frames_since_irq: AtomicU64,
     pub(super) vm_paused: AtomicBool,
@@ -66,19 +97,32 @@ pub(super) struct PlaybackRenderState {
 }
 
 impl PlaybackRenderState {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         shm: Arc<ShmRegion>,
         callbacks: Arc<HostCallbacks>,
+        pb_irq_pipe: Arc<PipePair>,
         clock: MonotonicClock,
         sample_rate: u32,
         channels: u32,
+        initial_volume: u8,
+        initial_muted: bool,
     ) -> Self {
         Self {
             shm,
             callbacks,
+            pb_irq_pipe,
             clock,
             channels,
             sample_rate,
+            mixer_volume: AtomicU32::new(u32::from(initial_volume)),
+            mixer_muted: AtomicBool::new(initial_muted),
+            pb_tail: AtomicU64::new(0),
+            pb_frames_consumed: AtomicU64::new(0),
+            pb_underruns: AtomicU64::new(0),
+            pb_cons_batches: AtomicU64::new(0),
+            pb_cons_irqs: AtomicU64::new(0),
+            pb_irq_pending: AtomicBool::new(false),
             last_audio_ns: AtomicU64::new(0),
             frames_since_irq: AtomicU64::new(0),
             vm_paused: AtomicBool::new(false),
@@ -90,6 +134,34 @@ impl PlaybackRenderState {
     pub(super) fn now_ns(&self) -> u64 {
         self.clock.now_ns()
     }
+
+    /// Signals `kosm-audio-mgr` to raise `KOSM_BUS_MSIX_AUDIO_PLAYBACK` off the RT thread.
+    #[inline]
+    pub(super) fn notify_playback_irq_async(&self) {
+        if !self.pb_irq_pending.swap(true, Ordering::AcqRel) {
+            self.pb_irq_pipe.kick();
+        }
+    }
+
+    #[inline]
+    pub(super) fn take_playback_irq_pending(&self) -> bool {
+        self.pb_irq_pending.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_playback_tail_for_test(&self, tail: u64) {
+        self.pb_tail.store(tail, Ordering::Release);
+    }
+}
+
+/// Host-private authoritative state for the capture ring (host producer -> guest consumer).
+#[derive(Default)]
+pub(super) struct CaptureRingState {
+    pub(super) head: u64,
+    pub(super) frames_produced: u64,
+    pub(super) overruns: u64,
+    pub(super) cons_irqs: u64,
+    pub(super) frames_since_irq: u64,
 }
 
 pub(super) struct PacingClock {
@@ -117,22 +189,23 @@ impl PacingClock {
     }
 }
 
-#[inline]
-fn read_ring_bytes<const N: usize>(data_ptr: *const u8, mask: usize, pos: usize) -> [u8; N] {
-    let mut out = [0u8; N];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let idx = pos.wrapping_add(i) & mask;
-        // SAFETY: `idx <= mask < cap`, within the mapped PCM ring buffer.
-        *slot = unsafe { *data_ptr.add(idx) };
-    }
-    out
+/// Renders interleaved Float32 audio from the BAR 4 playback ring into `out`,
+/// raising playback MSI-X inline (safe for `SoftwareSink` on `kosm-audio-mgr` and tests).
+pub(super) fn render_playback_frames(state: &PlaybackRenderState, out: &mut [f32]) -> bool {
+    render_playback_frames_inner(state, out, false)
+}
+
+/// Real-time variant invoked from the CoreAudio HAL render callback: offloads
+/// playback MSI-X delivery to `kosm-audio-mgr` so the RT thread never traps into HVF GIC.
+pub(super) fn render_playback_frames_rt(state: &PlaybackRenderState, out: &mut [f32]) -> bool {
+    render_playback_frames_inner(state, out, true)
 }
 
 /// Renders interleaved Float32 audio from the BAR 4 playback ring into `out`.
 ///
 /// Returns `true` when the rendered output buffer is all zeros (silence).
 /// Completely lock-free, allocation-free, and panic-free.
-pub(super) fn render_playback_frames(state: &PlaybackRenderState, out: &mut [f32]) -> bool {
+fn render_playback_frames_inner(state: &PlaybackRenderState, out: &mut [f32], offload_irq: bool) -> bool {
     let out_ch = state.channels.max(1) as usize;
     let frames_needed = out.len() / out_ch;
     if frames_needed == 0 {
@@ -154,8 +227,9 @@ pub(super) fn render_playback_frames(state: &PlaybackRenderState, out: &mut [f32
         return true;
     };
 
-    let vol = hdr.mixer_volume.load(Ordering::Acquire).min(KOSM_AUDIO_MAX_VOLUME);
-    let muted = hdr.mixer_muted.load(Ordering::Acquire) != 0;
+    // Enforce host-private mixer state exclusively (guest writes to BAR 4 are ignored).
+    let vol = state.mixer_volume.load(Ordering::Acquire).min(KOSM_AUDIO_MAX_VOLUME);
+    let muted = state.mixer_muted.load(Ordering::Acquire) || vol == 0;
     let gain: f32 = if muted { 0.0 } else { (vol as f32) / (KOSM_AUDIO_MAX_VOLUME as f32) };
 
     let active = hdr.playback_active.load(Ordering::Acquire) != 0;
@@ -166,12 +240,14 @@ pub(super) fn render_playback_frames(state: &PlaybackRenderState, out: &mut [f32
     let sample_bytes = if is_f32 { 4usize } else { 2usize };
     let bytes_per_frame = sample_bytes * guest_ch;
 
-    let tail = ring.tail.load(Ordering::Relaxed);
+    // Use host-private playback tail instead of reloading `ring.tail` from guest-writable SHM.
+    let tail = state.pb_tail.load(Ordering::Relaxed);
     let head = ring.head.load(Ordering::Acquire);
     let avail = head.wrapping_sub(tail);
 
     if avail > cap as u64 {
         // Reject untrusted out-of-bounds ring indices without panicking.
+        state.pb_tail.store(head, Ordering::Release);
         ring.tail.store(head, Ordering::Release);
         out.fill(0.0);
         return true;
@@ -185,70 +261,87 @@ pub(super) fn render_playback_frames(state: &PlaybackRenderState, out: &mut [f32
     let mut output_has_nonzero = false;
     let data_const = data_ptr as *const u8;
     let mut pos = (tail as usize) & mask;
+    let mut pcm_buf = [0u8; PCM_CHUNK_BYTES];
+    let max_frames_per_chunk = PCM_CHUNK_BYTES / bytes_per_frame;
+    let mut frames_done = 0usize;
 
-    for frame_idx in 0..frames_to_read {
-        let (s_left, s_right) = if is_f32 {
-            let b0 = read_ring_bytes::<4>(data_const, mask, pos);
-            let raw0 = f32::from_le_bytes(b0);
-            let clamped0 = if raw0.is_finite() { raw0.clamp(-1.0, 1.0) } else { 0.0 };
-            if clamped0 != 0.0 {
-                source_has_nonzero = true;
-            }
-            let left = clamped0 * gain;
+    while frames_done < frames_to_read {
+        let chunk_frames = (frames_to_read - frames_done).min(max_frames_per_chunk);
+        let chunk_bytes = chunk_frames * bytes_per_frame;
+        let first = chunk_bytes.min(cap - pos);
+        let second = chunk_bytes - first;
 
-            let right = if guest_ch == 2 {
-                let b1 = read_ring_bytes::<4>(data_const, mask, pos.wrapping_add(4));
-                let raw1 = f32::from_le_bytes(b1);
-                let clamped1 = if raw1.is_finite() { raw1.clamp(-1.0, 1.0) } else { 0.0 };
-                if clamped1 != 0.0 {
-                    source_has_nonzero = true;
-                }
-                clamped1 * gain
-            } else {
-                left
-            };
-            (left, right)
-        } else {
-            let b0 = read_ring_bytes::<2>(data_const, mask, pos);
-            let raw0 = i16::from_le_bytes(b0);
-            if raw0 != 0 {
-                source_has_nonzero = true;
-            }
-            let left = (f32::from(raw0) / 32768.0_f32) * gain;
-
-            let right = if guest_ch == 2 {
-                let b1 = read_ring_bytes::<2>(data_const, mask, pos.wrapping_add(2));
-                let raw1 = i16::from_le_bytes(b1);
-                if raw1 != 0 {
-                    source_has_nonzero = true;
-                }
-                (f32::from(raw1) / 32768.0_f32) * gain
-            } else {
-                left
-            };
-            (left, right)
-        };
-
-        let base = frame_idx * out_ch;
-        if out_ch == 2 {
-            if let Some(slot) = out.get_mut(base..base + 2) {
-                slot[0] = s_left;
-                slot[1] = s_right;
-            }
-            if s_left != 0.0 || s_right != 0.0 {
-                output_has_nonzero = true;
-            }
-        } else {
-            let mono = if guest_ch == 2 { (s_left + s_right) * 0.5_f32 } else { s_left };
-            if let Some(slot) = out.get_mut(base) {
-                *slot = mono;
-            }
-            if mono != 0.0 {
-                output_has_nonzero = true;
+        // SAFETY: `pos + first <= cap` and `second <= cap` inside the mapped playback ring.
+        unsafe {
+            shm_read_bytes(data_const.add(pos), &mut pcm_buf[..first]);
+            if second > 0 {
+                shm_read_bytes(data_const, &mut pcm_buf[first..chunk_bytes]);
             }
         }
+        pos = pos.wrapping_add(chunk_bytes) & mask;
 
-        pos = pos.wrapping_add(bytes_per_frame) & mask;
+        let chunk = &pcm_buf[..chunk_bytes];
+        for local_idx in 0..chunk_frames {
+            let off = local_idx * bytes_per_frame;
+            let (s_left, s_right) = if is_f32 {
+                let raw0 = f32::from_le_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+                let clamped0 = if raw0.is_finite() { raw0.clamp(-1.0, 1.0) } else { 0.0 };
+                if clamped0 != 0.0 {
+                    source_has_nonzero = true;
+                }
+                let left = if muted { 0.0 } else { clamped0 * gain };
+
+                let right = if guest_ch == 2 {
+                    let raw1 =
+                        f32::from_le_bytes([chunk[off + 4], chunk[off + 5], chunk[off + 6], chunk[off + 7]]);
+                    let clamped1 = if raw1.is_finite() { raw1.clamp(-1.0, 1.0) } else { 0.0 };
+                    if clamped1 != 0.0 {
+                        source_has_nonzero = true;
+                    }
+                    if muted { 0.0 } else { clamped1 * gain }
+                } else {
+                    left
+                };
+                (left, right)
+            } else {
+                let raw0 = i16::from_le_bytes([chunk[off], chunk[off + 1]]);
+                if raw0 != 0 {
+                    source_has_nonzero = true;
+                }
+                let left = if muted { 0.0 } else { (f32::from(raw0) / 32768.0_f32) * gain };
+
+                let right = if guest_ch == 2 {
+                    let raw1 = i16::from_le_bytes([chunk[off + 2], chunk[off + 3]]);
+                    if raw1 != 0 {
+                        source_has_nonzero = true;
+                    }
+                    if muted { 0.0 } else { (f32::from(raw1) / 32768.0_f32) * gain }
+                } else {
+                    left
+                };
+                (left, right)
+            };
+
+            let base = (frames_done + local_idx) * out_ch;
+            if out_ch == 2 {
+                if let Some(slot) = out.get_mut(base..base + 2) {
+                    slot[0] = s_left;
+                    slot[1] = s_right;
+                }
+                if s_left != 0.0 || s_right != 0.0 {
+                    output_has_nonzero = true;
+                }
+            } else {
+                let mono = if guest_ch == 2 { (s_left + s_right) * 0.5_f32 } else { s_left };
+                if let Some(slot) = out.get_mut(base) {
+                    *slot = mono;
+                }
+                if mono != 0.0 {
+                    output_has_nonzero = true;
+                }
+            }
+        }
+        frames_done += chunk_frames;
     }
 
     // Zero-fill remainder on underrun or trailing drain.
@@ -258,14 +351,21 @@ pub(super) fn render_playback_frames(state: &PlaybackRenderState, out: &mut [f32
     }
 
     if frames_to_read < frames_needed && active {
-        hdr.playback_underruns.fetch_add(1, Ordering::Relaxed);
+        let underruns = state.pb_underruns.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        hdr.playback_underruns.store(underruns, Ordering::Relaxed);
     }
 
     if frames_to_read > 0 {
         let new_tail = tail.wrapping_add(bytes_to_read as u64);
+        state.pb_tail.store(new_tail, Ordering::Release);
         ring.tail.store(new_tail, Ordering::Release);
-        ring.cons_batches.fetch_add(1, Ordering::Relaxed);
-        hdr.playback_frames_consumed.fetch_add(frames_to_read as u64, Ordering::Release);
+        let batches = state.pb_cons_batches.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        ring.cons_batches.store(batches, Ordering::Relaxed);
+        let consumed = state
+            .pb_frames_consumed
+            .fetch_add(frames_to_read as u64, Ordering::Relaxed)
+            .wrapping_add(frames_to_read as u64);
+        hdr.playback_frames_consumed.store(consumed, Ordering::Release);
 
         // Refresh activity timestamp when real PCM audio was consumed or guest playback is active.
         // All-zero PCM with `playback_active == 0` intentionally does NOT extend the 500 ms timer.
@@ -273,8 +373,7 @@ pub(super) fn render_playback_frames(state: &PlaybackRenderState, out: &mut [f32
             state.last_audio_ns.store(state.now_ns(), Ordering::Release);
         }
 
-        let raw_period = hdr.playback_period_frames.load(Ordering::Acquire);
-        let period = u64::from(if raw_period == 0 { KOSM_AUDIO_DEFAULT_PERIOD_FRAMES } else { raw_period });
+        let period = u64::from(clamp_audio_period(hdr.playback_period_frames.load(Ordering::Acquire)));
         let prev_since = state.frames_since_irq.fetch_add(frames_to_read as u64, Ordering::Relaxed);
         let new_since = prev_since.saturating_add(frames_to_read as u64);
         let drained_to_empty = avail_frames == frames_to_read;
@@ -283,8 +382,13 @@ pub(super) fn render_playback_frames(state: &PlaybackRenderState, out: &mut [f32
             let next_since = if new_since >= period { new_since % period } else { 0 };
             state.frames_since_irq.store(next_since, Ordering::Relaxed);
             if irq_try_fire(&ring.irq_state) {
-                ring.cons_irqs.fetch_add(1, Ordering::Relaxed);
-                state.callbacks.raise_msix(u32::from(KOSM_BUS_MSIX_AUDIO_PLAYBACK));
+                let irqs = state.pb_cons_irqs.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                ring.cons_irqs.store(irqs, Ordering::Relaxed);
+                if offload_irq {
+                    state.notify_playback_irq_async();
+                } else {
+                    state.callbacks.raise_msix(u32::from(KOSM_BUS_MSIX_AUDIO_PLAYBACK));
+                }
             }
         }
     }
@@ -298,7 +402,7 @@ pub(super) fn produce_capture_silence(
     shm: &ShmRegion,
     callbacks: &HostCallbacks,
     frames_to_write: usize,
-    frames_since_irq: &mut u64,
+    cap_state: &mut CaptureRingState,
     default_channels: u32,
 ) {
     if frames_to_write == 0 {
@@ -320,7 +424,8 @@ pub(super) fn produce_capture_silence(
     let sample_bytes = if fmt == KOSM_AUDIO_FMT_F32_LE { 4usize } else { 2usize };
     let bytes_per_frame = sample_bytes * ch;
 
-    let head = ring.head.load(Ordering::Relaxed);
+    // Use host-private capture head instead of reloading `ring.head` from guest-writable SHM.
+    let head = cap_state.head;
     let tail = ring.tail.load(Ordering::Acquire);
     let used = head.wrapping_sub(tail);
     if used > cap as u64 {
@@ -331,7 +436,8 @@ pub(super) fn produce_capture_silence(
     let free_frames = free_bytes / bytes_per_frame;
     let frames = frames_to_write.min(free_frames);
     if frames < frames_to_write {
-        hdr.capture_overruns.fetch_add(1, Ordering::Relaxed);
+        cap_state.overruns = cap_state.overruns.wrapping_add(1);
+        hdr.capture_overruns.store(cap_state.overruns, Ordering::Relaxed);
     }
     if frames == 0 {
         return;
@@ -344,32 +450,34 @@ pub(super) fn produce_capture_silence(
 
     // SAFETY: `pos + first <= cap` and `second <= cap` inside the mapped capture PCM buffer.
     unsafe {
-        ptr::write_bytes(data_ptr.add(pos), 0, first);
+        shm_zero_bytes(data_ptr.add(pos), first);
         if second > 0 {
-            ptr::write_bytes(data_ptr, 0, second);
+            shm_zero_bytes(data_ptr, second);
         }
     }
 
-    ring.head.store(head.wrapping_add(bytes as u64), Ordering::Release);
-    hdr.capture_frames_produced.fetch_add(frames as u64, Ordering::Release);
+    cap_state.head = head.wrapping_add(bytes as u64);
+    ring.head.store(cap_state.head, Ordering::Release);
+    cap_state.frames_produced = cap_state.frames_produced.wrapping_add(frames as u64);
+    hdr.capture_frames_produced.store(cap_state.frames_produced, Ordering::Release);
 
-    let raw_period = hdr.capture_period_frames.load(Ordering::Acquire);
-    let period = u64::from(if raw_period == 0 { KOSM_AUDIO_DEFAULT_PERIOD_FRAMES } else { raw_period });
-    *frames_since_irq = frames_since_irq.saturating_add(frames as u64);
-    if *frames_since_irq >= period {
-        *frames_since_irq %= period;
+    let period = u64::from(clamp_audio_period(hdr.capture_period_frames.load(Ordering::Acquire)));
+    cap_state.frames_since_irq = cap_state.frames_since_irq.saturating_add(frames as u64);
+    if cap_state.frames_since_irq >= period {
+        cap_state.frames_since_irq %= period;
         if irq_try_fire(&ring.irq_state) {
-            ring.cons_irqs.fetch_add(1, Ordering::Relaxed);
+            cap_state.cons_irqs = cap_state.cons_irqs.wrapping_add(1);
+            ring.cons_irqs.store(cap_state.cons_irqs, Ordering::Relaxed);
             callbacks.raise_msix(u32::from(KOSM_BUS_MSIX_AUDIO_CAPTURE));
         }
     }
 }
 
 #[inline]
-pub(super) fn playback_ring_unread_bytes(shm: &ShmRegion) -> u64 {
-    let ring = shm.ring_hdr_at(KOSM_AUDIO_PLAYBACK_RING_OFF as usize);
+pub(super) fn playback_ring_unread_bytes(state: &PlaybackRenderState) -> u64 {
+    let ring = state.shm.ring_hdr_at(KOSM_AUDIO_PLAYBACK_RING_OFF as usize);
     let head = ring.head.load(Ordering::Acquire);
-    let tail = ring.tail.load(Ordering::Acquire);
+    let tail = state.pb_tail.load(Ordering::Acquire);
     let avail = head.wrapping_sub(tail);
     if avail <= u64::from(KOSM_AUDIO_PLAYBACK_RING_CAP) { avail } else { 0 }
 }

@@ -3,14 +3,14 @@
 
 use super::coreaudio::CoreAudioOutput;
 use super::render::{
-    PacingClock, PlaybackRenderState, playback_ring_unread_bytes, produce_capture_silence,
-    render_playback_frames,
+    CaptureRingState, PacingClock, PlaybackRenderState, clamp_audio_period, clamp_audio_rate,
+    playback_ring_unread_bytes, produce_capture_silence, render_playback_frames,
 };
 use crate::HostCallbacks;
 use crate::shm::{PipePair, ShmRegion, set_cloexec};
 use guesthouse_kosm_bus_proto::{
-    KOSM_AUDIO_CAPTURE_RING_OFF, KOSM_AUDIO_DEFAULT_PERIOD_FRAMES, KOSM_AUDIO_NUM_QUEUES,
-    KOSM_AUDIO_PLAYBACK_RING_OFF, KOSM_AUDIO_QUEUE_CAPTURE, KOSM_AUDIO_QUEUE_PLAYBACK, KOSM_IRQ_ALWAYS,
+    KOSM_AUDIO_CAPTURE_RING_OFF, KOSM_AUDIO_NUM_QUEUES, KOSM_AUDIO_PLAYBACK_RING_OFF,
+    KOSM_AUDIO_QUEUE_CAPTURE, KOSM_AUDIO_QUEUE_PLAYBACK, KOSM_BUS_MSIX_AUDIO_PLAYBACK, KOSM_IRQ_ALWAYS,
 };
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -30,6 +30,7 @@ pub(super) const TAG_STOP: usize = 1;
 pub(super) const TAG_CTRL: usize = 2;
 pub(super) const TAG_DB_PLAYBACK: usize = 3;
 pub(super) const TAG_DB_CAPTURE: usize = 4;
+pub(super) const TAG_PB_IRQ: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BackendPreference {
@@ -185,7 +186,9 @@ pub(super) struct ManagerRuntime {
     sw_scratch: Vec<f32>,
     capture_running: bool,
     cap_pace: PacingClock,
-    cap_frames_since_irq: u64,
+    cap_state: CaptureRingState,
+    pb_epoch: u32,
+    cap_epoch: u32,
 }
 
 impl ManagerRuntime {
@@ -211,7 +214,9 @@ impl ManagerRuntime {
             sw_scratch: Vec::new(),
             capture_running: false,
             cap_pace: PacingClock::new(now_ns),
-            cap_frames_since_irq: 0,
+            cap_state: CaptureRingState::default(),
+            pb_epoch: 1,
+            cap_epoch: 1,
         }
     }
 
@@ -289,7 +294,7 @@ impl ManagerRuntime {
         }
         let now_ns = self.render_state.now_ns();
         self.cap_pace.reset(now_ns);
-        self.cap_frames_since_irq = 0;
+        self.cap_state.frames_since_irq = 0;
         self.capture_running = true;
         self.shm.audio_header().host_capture_running.store(1, Ordering::Release);
     }
@@ -308,7 +313,7 @@ impl ManagerRuntime {
         }
         let hdr = self.shm.audio_header();
         let active = hdr.playback_active.load(Ordering::Acquire) != 0;
-        let unread = playback_ring_unread_bytes(&self.shm);
+        let unread = playback_ring_unread_bytes(&self.render_state);
         if active || unread > 0 {
             let now_ns = self.render_state.now_ns();
             self.render_state.last_audio_ns.store(now_ns, Ordering::Release);
@@ -334,25 +339,33 @@ impl ManagerRuntime {
         if self.render_state.reset_requested.swap(false, Ordering::AcqRel) {
             self.stop_playback();
             self.stop_capture();
+            let _ = self.render_state.take_playback_irq_pending();
 
             let hdr = self.shm.audio_header();
             hdr.playback_active.store(0, Ordering::Release);
             hdr.capture_active.store(0, Ordering::Release);
+            hdr.mixer_volume.store(self.render_state.mixer_volume.load(Ordering::Acquire), Ordering::Release);
+            hdr.mixer_muted
+                .store(u32::from(self.render_state.mixer_muted.load(Ordering::Acquire)), Ordering::Release);
 
+            self.render_state.pb_tail.store(0, Ordering::Release);
+            self.pb_epoch = self.pb_epoch.wrapping_add(1).max(1);
             let pb_ring = self.shm.ring_hdr_at(KOSM_AUDIO_PLAYBACK_RING_OFF as usize);
             pb_ring.head.store(0, Ordering::Release);
             pb_ring.tail.store(0, Ordering::Release);
             pb_ring.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
-            pb_ring.epoch.fetch_add(1, Ordering::AcqRel);
+            pb_ring.epoch.store(self.pb_epoch, Ordering::Release);
 
+            self.cap_state.head = 0;
+            self.cap_state.frames_since_irq = 0;
+            self.cap_epoch = self.cap_epoch.wrapping_add(1).max(1);
             let cap_ring = self.shm.ring_hdr_at(KOSM_AUDIO_CAPTURE_RING_OFF as usize);
             cap_ring.head.store(0, Ordering::Release);
             cap_ring.tail.store(0, Ordering::Release);
             cap_ring.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
-            cap_ring.epoch.fetch_add(1, Ordering::AcqRel);
+            cap_ring.epoch.store(self.cap_epoch, Ordering::Release);
 
             self.render_state.frames_since_irq.store(0, Ordering::Relaxed);
-            self.cap_frames_since_irq = 0;
         }
 
         if self.render_state.vm_paused.load(Ordering::Acquire) {
@@ -369,7 +382,7 @@ impl ManagerRuntime {
                 hdr.capture_active.load(Ordering::Acquire) != 0,
             )
         };
-        let unread = playback_ring_unread_bytes(&self.shm);
+        let unread = playback_ring_unread_bytes(&self.render_state);
         if (pb_active || unread > 0) && self.playback_mode == PlaybackRunMode::Stopped {
             self.start_playback();
         }
@@ -412,13 +425,13 @@ impl ManagerRuntime {
                 self.stop_capture();
             } else {
                 let cap_rate = hdr.capture_rate.load(Ordering::Acquire);
-                let rate = if cap_rate == 0 { self.render_state.sample_rate } else { cap_rate };
+                let rate = clamp_audio_rate(cap_rate, self.render_state.sample_rate);
                 let frames_due = self.cap_pace.take_frames(now_ns, rate).min(SW_MAX_FRAMES_PER_TICK * 4);
                 produce_capture_silence(
                     &self.shm,
                     &self.callbacks,
                     frames_due,
-                    &mut self.cap_frames_since_irq,
+                    &mut self.cap_state,
                     self.render_state.channels,
                 );
             }
@@ -430,14 +443,14 @@ impl ManagerRuntime {
             let last_ns = self.render_state.last_audio_ns.load(Ordering::Acquire);
             let idle_ns = check_ns.saturating_sub(last_ns);
             let active = self.shm.audio_header().playback_active.load(Ordering::Acquire) != 0;
-            let unread = playback_ring_unread_bytes(&self.shm);
+            let unread = playback_ring_unread_bytes(&self.render_state);
 
             if idle_ns >= self.silence_timeout_ns && (unread == 0 || !active) {
                 self.stop_playback();
                 // Dekker barrier: ensure any bytes pushed concurrently by the guest
                 // immediately before observing `host_playback_running == 0` are not missed.
                 fence(Ordering::SeqCst);
-                let new_unread = playback_ring_unread_bytes(&self.shm);
+                let new_unread = playback_ring_unread_bytes(&self.render_state);
                 let new_active = self.shm.audio_header().playback_active.load(Ordering::Acquire) != 0;
                 if new_unread > unread || (new_active && !active) {
                     self.start_playback();
@@ -449,8 +462,7 @@ impl ManagerRuntime {
     fn next_timeout(&self) -> Option<Duration> {
         if self.playback_mode == PlaybackRunMode::SoftwareSink || self.capture_running {
             let hdr = self.shm.audio_header();
-            let period = hdr.playback_period_frames.load(Ordering::Acquire);
-            let period_frames = if period == 0 { KOSM_AUDIO_DEFAULT_PERIOD_FRAMES } else { period };
+            let period_frames = clamp_audio_period(hdr.playback_period_frames.load(Ordering::Acquire));
             let rate = self.render_state.sample_rate.max(1);
             let period_ms =
                 (u64::from(period_frames) * 1000 / u64::from(rate)).clamp(SW_PACE_MIN_MS, SW_PACE_MAX_MS);
@@ -493,6 +505,7 @@ pub(super) fn audio_manager_loop(
         let mut saw_ctrl = false;
         let mut saw_pb_db = false;
         let mut saw_cap_db = false;
+        let mut saw_pb_irq = false;
 
         for ev in &events[..n] {
             match ev.udata as usize {
@@ -513,6 +526,10 @@ pub(super) fn audio_manager_loop(
                     doorbells[KOSM_AUDIO_QUEUE_CAPTURE as usize].drain();
                     saw_cap_db = true;
                 }
+                TAG_PB_IRQ => {
+                    rt.render_state.pb_irq_pipe.drain();
+                    saw_pb_irq = true;
+                }
                 _ => {}
             }
         }
@@ -521,6 +538,9 @@ pub(super) fn audio_manager_loop(
             break;
         }
 
+        if saw_pb_irq && rt.render_state.take_playback_irq_pending() {
+            rt.callbacks.raise_msix(u32::from(KOSM_BUS_MSIX_AUDIO_PLAYBACK));
+        }
         if saw_ctrl {
             let seq = ctrl_sync.current_request();
             rt.handle_ctrl();

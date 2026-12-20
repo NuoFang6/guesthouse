@@ -2,55 +2,69 @@
 //! Service 3 (`KOSM_BUS_SVC_FS`): Kosm-FS host backend.
 //!
 //! Architecture:
-//! - Allocates a 26 MiB anonymous unlinked POSIX shared memory region (`shm_open` +
-//!   `shm_unlink` + `ftruncate` -> `PROX_FDTYPE_PSHM`) shared with both the guest
-//!   (via BAR 4 at `+0x0001_0000`) and the Seatbelt-sandboxed `guesthouse-fsd --shm`
-//!   child (which maps only `[0 .. 0x018a_0000)` on FD 3 and never sees guest RAM).
+//! - Allocates a 26 MiB anonymous unlinked POSIX shared memory data slab (`shm_open` +
+//!   `shm_unlink` + `ftruncate` -> `PROX_FDTYPE_PSHM`) shared with the guest via BAR 4
+//!   at `+0x0001_0000` and passed to `guesthouse-fsd --shm` on FD 3 (`GHFS_SHM_FD`).
+//!   `guesthouse-fsd` maps ONLY `[0x0001_4000 .. 0x018a_0000)` (notify_bufs, slots, jumbo)
+//!   and snapshots every incoming request once into private memory before validation.
+//! - Allocates a separate 80 KiB host-private anonymous POSIX SHM (`CtrlShmRegion`, FD 4 /
+//!   `GHFS_CTRL_FD`) NEVER mapped into guest memory or BAR 4. All geometry, `host_epoch`,
+//!   `notify_consumed`, and FSEvents `inval_paths[]` traverse this host-private slab.
 //! - Trailing `[0x0190_0000 .. 0x0191_0000)` holds `KosmFsCtrlHeader` and three
-//!   512 B + 64 x 32 B SPSC descriptor rings (`REQ`, `REP`, `NOTIFY`).
-//! - Runs a dedicated `kqueue`-driven worker thread (`kosm-fs-io`) bridging guest
-//!   `KosmFsReqDesc` -> 24-byte `ghfs_doorbell` pipe -> `guesthouse-fsd --shm` ->
-//!   `KosmFsRepDesc` (MSI-X 6) and `GHFS_DB_NOTIFY` -> `KosmFsNotifyDesc` (MSI-X 8).
-//! - Runs a native macOS `CoreServices` `FSEvents` watcher outside `fsd`'s Seatbelt
-//!   sandbox, pushing relative path invalidations into `ghfs_shm.inval_paths[]` and
-//!   forwarding `GHFS_DB_INVAL` doorbells to `guesthouse-fsd`.
-//! - Automatically recovers from `guesthouse-fsd` crashes by failing in-flight slots
-//!   with `-ECONNRESET`, bumping `ctrl.fsd_epoch` & `ctrl.host_restarts`, asserting
-//!   MSI-X 0 and MSI-X 6, and respawning `guesthouse-fsd --shm` on the same SHM FD.
+//!   512 B + 64 x 32 B SPSC descriptor rings (`REQ`, `REP`, `NOTIFY`); host-owned
+//!   ring cursors and restart state are kept host-private and restored on restart.
+//! - Runs a dedicated `kqueue`-driven worker thread (`kosm-fs-io`) with a single
+//!   unified restart rate-limiter covering all guest-triggerable restart paths.
 
 mod child;
+mod limiter;
+#[cfg(test)]
+mod security_tests;
 mod shm;
+#[cfg(test)]
+mod test_fuse_hdr;
 #[cfg(test)]
 mod tests;
 mod watcher;
 mod worker;
 
 use self::child::{FsdChild, resolve_spawn_spec};
-use self::shm::{GHFS_MAX_CACHE_MS, PshmRegion, init_fs_rings, init_ghfs_shm_header};
+use self::limiter::FsKqueue;
+use self::shm::{
+    CtrlShmRegion, FsCtrlAuthority, GHFS_CTRL_SHM_SIZE, GHFS_MAX_CACHE_MS, PshmRegion,
+    canonicalize_share_path, init_fs_rings,
+};
 use self::watcher::{FsEventWatcher, InvalQueue};
-use self::worker::{FsWorker, TAG_DB_NOTIFY, TAG_DB_REQ, TAG_FSD_REP, TAG_INVAL, TAG_STOP};
-use crate::shm::{Kqueue, PipePair};
+use self::worker::{
+    FsWorker, FsWorkerTelemetry, TAG_DB_NOTIFY, TAG_DB_REQ, TAG_FSD_REP, TAG_INVAL, TAG_STOP,
+};
+use crate::shm::PipePair;
 use crate::{FsConfig, HostCallbacks};
 use guesthouse_kosm_bus_proto::{
-    KOSM_BUS_BAR4_FS_SIZE, KOSM_BUS_PAGE_SIZE, KOSM_FS_CTRL_MAGIC, KOSM_FS_CTRL_OFF, KOSM_FS_CTRL_VERSION,
-    KOSM_FS_DEPTH, KOSM_FS_F_NOFLUSH, KOSM_FS_F_PROJECT, KOSM_FS_F_QUARANTINE, KOSM_FS_F_WRITABLE,
-    KOSM_FS_GHFS_HDR_OFF, KOSM_FS_GHFS_JUMBO_OFF, KOSM_FS_GHFS_NOTIFY_BUFS_OFF, KOSM_FS_GHFS_SLOTS_OFF,
-    KOSM_FS_MAX_READ, KOSM_FS_MAX_WRITE, KOSM_FS_NOTIFY_RING_OFF, KOSM_FS_NUM_QUEUES, KOSM_FS_QUEUE_NOTIFY,
-    KOSM_FS_QUEUE_REQ, KOSM_FS_REP_RING_OFF, KOSM_FS_REQ_RING_OFF,
+    KOSM_BUS_BAR4_FS_SIZE, KOSM_BUS_PAGE_SIZE, KOSM_FS_CTRL_OFF, KOSM_FS_F_NOFLUSH, KOSM_FS_F_PROJECT,
+    KOSM_FS_F_QUARANTINE, KOSM_FS_F_WRITABLE, KOSM_FS_GHFS_HDR_OFF, KOSM_FS_NUM_QUEUES, KOSM_FS_QUEUE_NOTIFY,
+    KOSM_FS_QUEUE_REQ,
 };
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 pub struct FsService {
     shm: Arc<PshmRegion>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    ctrl_shm: Arc<CtrlShmRegion>,
     doorbells: Arc<[PipePair; KOSM_FS_NUM_QUEUES as usize]>,
     stop_pipe: Arc<PipePair>,
     inval_pipe: Arc<PipePair>,
     reset_pending: Arc<AtomicBool>,
+    fsd_epoch: Arc<AtomicU64>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    current_fsd_pid: Arc<AtomicI32>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    spawn_count: Arc<AtomicU64>,
     watcher: Option<FsEventWatcher>,
     worker: Option<JoinHandle<()>>,
 }
@@ -67,12 +81,14 @@ impl FsService {
         on_epoch_bump: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> io::Result<Self> {
         let shm = Arc::new(PshmRegion::create_unlinked(KOSM_BUS_BAR4_FS_SIZE as usize)?);
+        let ctrl_shm = Arc::new(CtrlShmRegion::create()?);
 
-        // Zero ghfs_shm header page and trailing ctrl + 3 ring pages (keep slots/jumbo sparse).
-        shm.zero_range(KOSM_FS_GHFS_HDR_OFF as usize, KOSM_BUS_PAGE_SIZE as usize);
+        // Zero reserved prefix [0..80 KiB) (no host paths ever live here) and trailing
+        // ctrl + 3 ring pages while keeping slots/jumbo sparse.
+        shm.zero_range(KOSM_FS_GHFS_HDR_OFF as usize, GHFS_CTRL_SHM_SIZE);
         shm.zero_range(KOSM_FS_CTRL_OFF as usize, (4 * KOSM_BUS_PAGE_SIZE) as usize);
 
-        init_ghfs_shm_header(&shm);
+        shm.write_informational_ghfs_geom();
         init_fs_rings(&shm);
 
         let cache_ms = cfg.cache_ms.min(GHFS_MAX_CACHE_MS);
@@ -90,24 +106,10 @@ impl FsService {
             flags |= KOSM_FS_F_QUARANTINE;
         }
 
-        let ctrl = shm.ctrl_hdr();
-        ctrl.version.store(KOSM_FS_CTRL_VERSION, Ordering::Relaxed);
-        ctrl.flags.store(flags, Ordering::Relaxed);
-        ctrl.cache_ms.store(cache_ms, Ordering::Relaxed);
-        ctrl.max_read.store(KOSM_FS_MAX_READ, Ordering::Relaxed);
-        ctrl.max_write.store(KOSM_FS_MAX_WRITE, Ordering::Relaxed);
-        ctrl.depth.store(KOSM_FS_DEPTH, Ordering::Relaxed);
-        ctrl.fsd_epoch.store(1, Ordering::Relaxed);
-        ctrl.host_restarts.store(0, Ordering::Relaxed);
-        ctrl.req_ring_off.store(KOSM_FS_REQ_RING_OFF, Ordering::Relaxed);
-        ctrl.rep_ring_off.store(KOSM_FS_REP_RING_OFF, Ordering::Relaxed);
-        ctrl.notify_ring_off.store(KOSM_FS_NOTIFY_RING_OFF, Ordering::Relaxed);
-        ctrl.slots_off.store(KOSM_FS_GHFS_SLOTS_OFF, Ordering::Relaxed);
-        ctrl.jumbo_off.store(KOSM_FS_GHFS_JUMBO_OFF, Ordering::Relaxed);
-        ctrl.notify_bufs_off.store(KOSM_FS_GHFS_NOTIFY_BUFS_OFF, Ordering::Relaxed);
         let tag = if cfg.tag.is_empty() { "guesthouse" } else { cfg.tag.as_str() };
-        ctrl.set_tag(tag.as_bytes());
-        ctrl.magic.store(KOSM_FS_CTRL_MAGIC, Ordering::Release);
+        let ctrl_auth = FsCtrlAuthority { flags, cache_ms, tag: tag.as_bytes().to_vec() };
+        let fsd_epoch = Arc::new(AtomicU64::new(1));
+        ctrl_auth.publish(&shm, 1, 0);
 
         let doorbells = Arc::new([PipePair::new()?, PipePair::new()?]);
         let stop_pipe = Arc::new(PipePair::new()?);
@@ -115,24 +117,35 @@ impl FsService {
         let inval_queue = Arc::new(Mutex::new(InvalQueue::default()));
         let reset_pending = Arc::new(AtomicBool::new(false));
 
-        let spawn_spec = resolve_spawn_spec(cfg, cache_ms)?;
-        let initial_child = match &spawn_spec {
-            Some(spec) => Some(FsdChild::spawn(spec, shm.as_raw_fd())?),
-            None => None,
+        // Canonicalize share_path once so FsdChild (O_NOFOLLOW_ANY) and FsEventWatcher
+        // operate on the exact same resolved directory.
+        let canonical_share = if cfg.share_path.as_os_str().is_empty() {
+            None
+        } else {
+            canonicalize_share_path(&cfg.share_path).ok()
         };
 
-        let watcher = if !cfg.share_path.as_os_str().is_empty() && cfg.share_path.is_dir() {
+        let spawn_spec = resolve_spawn_spec(cfg, canonical_share.as_deref(), cache_ms)?;
+        let initial_child = match &spawn_spec {
+            Some(spec) => Some(FsdChild::spawn(spec, shm.as_raw_fd(), ctrl_shm.as_raw_fd())?),
+            None => None,
+        };
+        let initial_pid = initial_child.as_ref().map_or(0, FsdChild::pid);
+        let initial_spawns = u64::from(initial_child.is_some());
+        let current_fsd_pid = Arc::new(AtomicI32::new(initial_pid));
+        let spawn_count = Arc::new(AtomicU64::new(initial_spawns));
+
+        let watcher = canonical_share.as_deref().and_then(|root| {
             FsEventWatcher::start(
-                &cfg.share_path,
-                Arc::clone(&shm),
+                root,
+                cfg.project,
+                Arc::clone(&ctrl_shm),
                 Arc::clone(&inval_queue),
                 Arc::clone(&inval_pipe),
             )
-        } else {
-            None
-        };
+        });
 
-        let kq = Kqueue::new()?;
+        let kq = FsKqueue::new()?;
         kq.add_read(stop_pipe.read_fd(), TAG_STOP)?;
         kq.add_read(doorbells[KOSM_FS_QUEUE_REQ as usize].read_fd(), TAG_DB_REQ)?;
         kq.add_read(doorbells[KOSM_FS_QUEUE_NOTIFY as usize].read_fd(), TAG_DB_NOTIFY)?;
@@ -141,14 +154,23 @@ impl FsService {
             kq.add_read(child.rep_rx.as_raw_fd(), TAG_FSD_REP)?;
         }
 
+        let telemetry = FsWorkerTelemetry {
+            fsd_epoch: Arc::clone(&fsd_epoch),
+            current_fsd_pid: Arc::clone(&current_fsd_pid),
+            spawn_count: Arc::clone(&spawn_count),
+        };
+
         let worker_state = FsWorker::new(
             kq,
             Arc::clone(&shm),
+            Arc::clone(&ctrl_shm),
+            ctrl_auth,
             Arc::clone(&doorbells),
             Arc::clone(&stop_pipe),
             Arc::clone(&inval_pipe),
             inval_queue,
             Arc::clone(&reset_pending),
+            telemetry,
             callbacks,
             on_epoch_bump,
             spawn_spec,
@@ -158,7 +180,19 @@ impl FsService {
         let worker =
             thread::Builder::new().name("kosm-fs-io".to_owned()).spawn(move || worker_state.run())?;
 
-        Ok(Self { shm, doorbells, stop_pipe, inval_pipe, reset_pending, watcher, worker: Some(worker) })
+        Ok(Self {
+            shm,
+            ctrl_shm,
+            doorbells,
+            stop_pipe,
+            inval_pipe,
+            reset_pending,
+            fsd_epoch,
+            current_fsd_pid,
+            spawn_count,
+            watcher,
+            worker: Some(worker),
+        })
     }
 
     #[inline]
@@ -179,9 +213,30 @@ impl FsService {
     }
 
     pub fn reset(&self) {
-        self.shm.ctrl_hdr().fsd_epoch.fetch_add(1, Ordering::AcqRel);
+        let next = self.fsd_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shm.ctrl_hdr().fsd_epoch.store(next, Ordering::Release);
         self.reset_pending.store(true, Ordering::Release);
         self.inval_pipe.kick();
+    }
+
+    #[cfg(test)]
+    pub(super) fn fsd_pid(&self) -> libc::pid_t {
+        self.current_fsd_pid.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn spawn_count(&self) -> u64 {
+        self.spawn_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn ctrl_shm_notify_consumed(&self) -> u64 {
+        self.ctrl_shm.hdr().notify_consumed.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn ctrl_shm_host_epoch(&self) -> u64 {
+        self.ctrl_shm.hdr().host_epoch.load(Ordering::Acquire)
     }
 }
 

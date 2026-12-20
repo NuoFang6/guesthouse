@@ -200,11 +200,8 @@ impl Device for SmolShmDevice {
 
 pub(super) fn build_smoltcp_iface(dev: &mut SmolShmDevice, now: SmolInstant) -> Interface {
     let mut cfg = IfaceConfig::new(HardwareAddress::Ethernet(GW_MAC));
-    // Non-constant seed per boot to avoid TCP ISN reuse across VM restarts.
-    cfg.random_seed = (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |d| d.as_nanos() as u64));
+    // CSPRNG seed per boot for unpredictable TCP ISNs.
+    cfg.random_seed = crate::net::egress::random_u64();
 
     let mut iface = Interface::new(cfg, dev, now);
     iface.set_any_ip(true);

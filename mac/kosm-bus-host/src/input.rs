@@ -4,7 +4,7 @@
 //! to raise MSI-X vector 4 without involving QEMU's main event loop.
 
 use crate::HostCallbacks;
-use crate::shm::{Kqueue, PipePair, ShmRegion, WakeFifo};
+use crate::shm::{Kqueue, PipePair, ShmRegion, WakeFifo, bump_private_epoch};
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_BAR4_INPUT_SIZE, KOSM_BUS_MSIX_INPUT_BASE, KOSM_BUS_RING_F_HOST_TO_GUEST,
     KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION, KOSM_BUS_SVC_INPUT,
@@ -17,7 +17,7 @@ use std::io;
 use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 
 const TAG_STOP: usize = 1;
@@ -25,6 +25,7 @@ const TAG_WAKE: usize = 2;
 
 pub struct InputService {
     shm: Arc<ShmRegion>,
+    epoch: AtomicU32,
     stop_pipe: Arc<PipePair>,
     worker: Option<JoinHandle<()>>,
 }
@@ -52,7 +53,7 @@ impl InputService {
             input_irq_loop(kq, wake_fifo, worker_stop, worker_shm, callbacks);
         })?;
 
-        Ok(Self { shm, stop_pipe, worker: Some(worker) })
+        Ok(Self { shm, epoch: AtomicU32::new(1), stop_pipe, worker: Some(worker) })
     }
 
     #[inline]
@@ -63,7 +64,8 @@ impl InputService {
     pub fn reset(&self) {
         let hdr = self.shm.ring_hdr_at(KOSM_INPUT_SLICE_HDR_OFFSET as usize);
         hdr.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
-        hdr.epoch.fetch_add(1, Ordering::AcqRel);
+        let next_epoch = bump_private_epoch(&self.epoch);
+        hdr.epoch.store(next_epoch, Ordering::Release);
     }
 }
 
@@ -131,6 +133,7 @@ fn input_irq_loop(
 ) {
     let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 4];
     let hdr = shm.ring_hdr_at(KOSM_INPUT_SLICE_HDR_OFFSET as usize);
+    let mut cons_irqs = 0u64;
 
     while let Ok(n) = kq.wait(&mut events) {
         let mut should_stop = false;
@@ -162,7 +165,8 @@ fn input_irq_loop(
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
-            hdr.cons_irqs.fetch_add(1, Ordering::Relaxed);
+            cons_irqs = cons_irqs.wrapping_add(1);
+            hdr.cons_irqs.store(cons_irqs, Ordering::Relaxed);
             callbacks.raise_msix(u32::from(KOSM_BUS_MSIX_INPUT_BASE));
         }
     }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Low-level `smoltcp` virtual Ethernet phy, macOS `kqueue` wrapper, wake pipe, and
+//! Low-level bounded `smoltcp` virtual Ethernet phy, macOS `kqueue` wrapper, wake pipe, and
 //! non-blocking IPv4 TCP connect helpers for `virtio-net`.
 
 use std::collections::VecDeque;
@@ -9,42 +9,123 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use kosm_bus_host::net::egress;
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant as SmolInstant;
 
-/// Read the first IPv4 nameserver from `/etc/resolv.conf` (fallback `1.1.1.1:53`).
+pub(super) const MAX_RX_FROM_GUEST_FRAMES: usize = 256;
+pub(super) const MAX_RX_FROM_GUEST_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_TX_TO_GUEST_FRAMES: usize = 512;
+pub(super) const MAX_TX_TO_GUEST_BYTES: usize = 2 * 1024 * 1024;
+
+/// Read the first usable IPv4 nameserver from `/etc/resolv.conf` (fallback `1.1.1.1:53`).
 pub(super) fn resolve_host_dns_server() -> SocketAddrV4 {
-    if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("nameserver")
-                && let Some(tok) = rest.split_whitespace().next()
-                && let Ok(ip) = tok.parse::<Ipv4Addr>()
-                && !ip.is_unspecified()
-            {
-                return SocketAddrV4::new(ip, 53);
-            }
-        }
+    egress::discover_upstream_dns_v4()
+}
+
+/// Enable `SO_NOSIGPIPE` on a BSD socket descriptor (macOS).
+pub(super) fn set_sock_nosigpipe(fd: RawFd) {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let one: libc::c_int = 1;
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&raw const one).cast(),
+            core::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
     }
-    SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53)
 }
 
 // ---------------------------------------------------------------------------
-// smoltcp Virtual Ethernet Phy
+// Bounded Frame Queue & smoltcp Virtual Ethernet Phy
 // ---------------------------------------------------------------------------
+
+pub(super) struct BoundedFrameQueue {
+    frames: VecDeque<Vec<u8>>,
+    bytes: usize,
+    max_frames: usize,
+    max_bytes: usize,
+    dropped: u64,
+}
+
+impl BoundedFrameQueue {
+    fn new(max_frames: usize, max_bytes: usize) -> Self {
+        Self {
+            frames: VecDeque::with_capacity(64.min(max_frames)),
+            bytes: 0,
+            max_frames,
+            max_bytes,
+            dropped: 0,
+        }
+    }
+
+    pub(super) fn push(&mut self, frame: Vec<u8>) -> bool {
+        let len = frame.len();
+        if self.frames.len() >= self.max_frames || self.bytes.saturating_add(len) > self.max_bytes {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+        self.bytes += len;
+        self.frames.push_back(frame);
+        true
+    }
+
+    pub(super) fn pop(&mut self) -> Option<Vec<u8>> {
+        let frame = self.frames.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(frame.len());
+        Some(frame)
+    }
+
+    pub(super) fn drain_all(&mut self) -> Vec<Vec<u8>> {
+        self.bytes = 0;
+        self.frames.drain(..).collect()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.bytes = 0;
+        self.frames.clear();
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn is_full(&self) -> bool {
+        self.frames.len() >= self.max_frames || self.bytes >= self.max_bytes
+    }
+
+    #[inline]
+    pub(super) fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    #[inline]
+    pub(super) fn record_drop(&mut self) {
+        self.dropped = self.dropped.saturating_add(1);
+    }
+}
 
 pub(super) struct VirtioPhy {
     mtu: usize,
-    pub(super) rx_from_guest: VecDeque<Vec<u8>>,
-    pub(super) tx_to_guest: VecDeque<Vec<u8>>,
+    pub(super) rx_from_guest: BoundedFrameQueue,
+    pub(super) tx_to_guest: BoundedFrameQueue,
 }
 
 impl VirtioPhy {
     pub(super) fn new(mtu: u16) -> Self {
         Self {
             mtu: usize::from(mtu) + 14,
-            rx_from_guest: VecDeque::with_capacity(64),
-            tx_to_guest: VecDeque::with_capacity(64),
+            rx_from_guest: BoundedFrameQueue::new(MAX_RX_FROM_GUEST_FRAMES, MAX_RX_FROM_GUEST_BYTES),
+            tx_to_guest: BoundedFrameQueue::new(MAX_TX_TO_GUEST_FRAMES, MAX_TX_TO_GUEST_BYTES),
         }
     }
 }
@@ -60,7 +141,7 @@ impl RxToken for VecRxToken {
     }
 }
 
-pub(super) struct VecTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+pub(super) struct VecTxToken<'a>(&'a mut BoundedFrameQueue);
 
 impl TxToken for VecTxToken<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
@@ -69,7 +150,7 @@ impl TxToken for VecTxToken<'_> {
     {
         let mut buf = vec![0u8; len];
         let res = f(&mut buf);
-        self.0.push_back(buf);
+        let _ = self.0.push(buf);
         res
     }
 }
@@ -79,11 +160,15 @@ impl Device for VirtioPhy {
     type TxToken<'a> = VecTxToken<'a>;
 
     fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let pkt = self.rx_from_guest.pop_front()?;
+        let pkt = self.rx_from_guest.pop()?;
         Some((VecRxToken(pkt), VecTxToken(&mut self.tx_to_guest)))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        if self.tx_to_guest.is_full() {
+            self.tx_to_guest.record_drop();
+            return None;
+        }
         Some(VecTxToken(&mut self.tx_to_guest))
     }
 
@@ -195,6 +280,10 @@ impl WakePipe {
                 libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             }
         }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            let _ = libc::fcntl(write_fd.as_raw_fd(), libc::F_SETNOSIGPIPE, 1);
+        }
         Ok(Self { read_fd, write_fd, notified: AtomicBool::new(false) })
     }
 
@@ -250,6 +339,7 @@ pub(super) fn connect_nonblocking_ipv4(ip: Ipv4Addr, port: u16) -> io::Result<(T
             core::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
+    set_sock_nosigpipe(owned.as_raw_fd());
 
     let mut addr: libc::sockaddr_in = unsafe { core::mem::zeroed() };
     #[cfg(target_os = "macos")]

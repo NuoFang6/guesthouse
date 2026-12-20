@@ -92,8 +92,10 @@ static dispatch_group_t group;
 static dispatch_queue_t workers[GHFS_WORKERS];
 static pthread_mutex_t output = PTHREAD_MUTEX_INITIALIZER;
 
-/* Shared-memory transfer slab (mapped in --shm mode) and invalidation state. */
-static struct ghfs_shm *shm;
+/* Shared-memory transfer slab (data-plane only, mapped from GHFS_SHM_FD at
+ * GHFS_DATA_SHM_OFF) and host-private control slab (mapped from GHFS_CTRL_FD). */
+static struct ghfs_data_shm *shm;
+static struct ghfs_ctrl_shm *ctrl_shm;
 static uint64_t processed_host_epoch;
 static uint64_t global_dirty_epoch;
 static uint64_t notify_prod;
@@ -291,10 +293,28 @@ static void submit_pipe(const struct ghfs_request *r)
     dispatch_group_async_f(group, workers[copy->worker_idx], copy, run_job_pipe);
 }
 
+/* Copy a bounded guest FUSE request out of guest-writable SHM exactly once
+ * using atomic relaxed loads so the compiler cannot re-read from SHM. */
+static void snapshot_from_guest(void *dst, const void *src, size_t len)
+{
+    uint8_t *d = dst;
+    const uint8_t *s = src;
+    size_t i = 0;
+    if (((uintptr_t)d & 7u) == 0 && ((uintptr_t)s & 7u) == 0) {
+        for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t)) {
+            uint64_t v;
+            __atomic_load((const uint64_t *)(s + i), &v, __ATOMIC_RELAXED);
+            memcpy(d + i, &v, sizeof(v));
+        }
+    }
+    for (; i < len; i++) {
+        __atomic_load(s + i, d + i, __ATOMIC_RELAXED);
+    }
+}
+
 static void submit_shm(const struct ghfs_doorbell *db)
 {
-    if (db->slot >= FS_DEPTH || db->len < sizeof(struct fuse_in_header) ||
-        db->len > sizeof(struct ghfs_request)) {
+    if (db->slot >= FS_DEPTH) {
         _exit(1);
     }
     uint16_t slot = db->slot;
@@ -303,24 +323,45 @@ static void submit_shm(const struct ghfs_doorbell *db)
     uint8_t *rep_base = jumbo ? shm->jumbo : slot_base;
     size_t rep_max_data = jumbo ? MAX_READ : GHFS_SLOT_MAX_READ;
 
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    struct fuse_in_header h;
-    memcpy(&h, slot_base, sizeof(h));
-    if (h.len != db->len) {
-        _exit(1);
+    if (db->len < sizeof(struct fuse_in_header) ||
+        db->len > sizeof(struct ghfs_request)) {
+        respond_shm(rep_base, slot, db->token, -22, jumbo);
+        return;
     }
-    size_t len = h.len - sizeof(h);
-    const void *arg = slot_base + sizeof(h);
 
-    if (h.opcode == FUSE_INIT || h.opcode == FUSE_DESTROY) {
+    /* Single bounded snapshot copy from guest-writable SHM into private memory
+     * before any header/payload validation or filesystem operation. */
+    static struct ghfs_request local_req;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    snapshot_from_guest(&local_req, slot_base, db->len);
+
+#ifdef GHFS_TEST_POISON_SLOT
+    memset(slot_base, 0xFF, GHFS_SLOT_BYTES);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+
+    const struct fuse_in_header *h = &local_req.h;
+    if (h->len != db->len) {
+        respond_shm(rep_base, slot, db->token, -22, jumbo);
+        return;
+    }
+    bool is_forget_op = (h->opcode == FUSE_FORGET || h->opcode == FUSE_BATCH_FORGET);
+    if ((db->flags & GHFS_DB_FLAG_FORGET) && !is_forget_op) {
+        respond_shm(rep_base, slot, db->token, -22, jumbo);
+        return;
+    }
+    size_t len = h->len - sizeof(*h);
+    const void *arg = local_req.args;
+
+    if (h->opcode == FUSE_INIT || h->opcode == FUSE_DESTROY) {
         dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
     }
-    if (h.opcode != FUSE_READ) {
-        int ret = request(&h, arg, len, rep_base + sizeof(struct fuse_out_header), rep_max_data);
+    if (h->opcode != FUSE_READ) {
+        int ret = request(h, arg, len, rep_base + sizeof(struct fuse_out_header), rep_max_data);
         respond_shm(rep_base, slot, db->token, ret, jumbo);
         return;
     }
-    Node *node = find_node(h.nodeid);
+    Node *node = find_node(h->nodeid);
     if (!node) {
         respond_shm(rep_base, slot, db->token, -2, jumbo);
         return;
@@ -343,7 +384,7 @@ static void submit_shm(const struct ghfs_doorbell *db)
         return;
     }
     if (job.in.size > rep_max_data || job.in.size > MAX_READ ||
-        job.in.offset > INT64_MAX - job.in.size) {
+        job.in.offset > (uint64_t)INT64_MAX - job.in.size) {
         respond_shm(rep_base, slot, db->token, -22, jumbo);
         return;
     }
@@ -369,17 +410,18 @@ static void submit_shm(const struct ghfs_doorbell *db)
 }
 
 /* Before opening the export, require only the two anonymous pipes, stderr for
- * startup diagnostics, and (in --shm mode) the inherited POSIX shm fd on slot 3.
- * Check one extra slot to catch overflow. */
+ * startup diagnostics, and (in --shm mode) the inherited data SHM fd (3) and
+ * host-private control SHM fd (4). Check one extra slot to catch overflow. */
 static bool service_pipes(bool expect_shm)
 {
-    struct proc_fdinfo fds[5];
-    int expected = expect_shm ? 4 : 3;
+    struct proc_fdinfo fds[6];
+    int expected = expect_shm ? 5 : 3;
     int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, sizeof(fds));
     if (bytes != expected * (int)sizeof(*fds)) {
         return false;
     }
-    bool saw_in = false, saw_out = false, saw_err = false, saw_shm = false;
+    bool saw_in = false, saw_out = false, saw_err = false;
+    bool saw_shm = false, saw_ctrl = false;
     for (int i = 0; i < expected; i++) {
         int fd = fds[i].proc_fd;
         uint32_t type = fds[i].proc_fdtype;
@@ -391,11 +433,13 @@ static bool service_pipes(bool expect_shm)
             saw_err = true;
         } else if (expect_shm && fd == GHFS_SHM_FD && type == PROX_FDTYPE_PSHM) {
             saw_shm = true;
+        } else if (expect_shm && fd == GHFS_CTRL_FD && type == PROX_FDTYPE_PSHM) {
+            saw_ctrl = true;
         } else {
             return false;
         }
     }
-    return saw_in && saw_out && saw_err && (!expect_shm || saw_shm);
+    return saw_in && saw_out && saw_err && (!expect_shm || (saw_shm && saw_ctrl));
 }
 
 static int run_pipe_loop(void)
@@ -509,29 +553,41 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* Map the bounded POSIX shm transfer slab and close its descriptor BEFORE
-     * entering the Seatbelt sandbox. The helper never maps guest RAM.
-     * Under Kosm-Bus BAR 4 Kosm-FS, the backing POSIX SHM FD is 26 MiB with
-     * struct ghfs_shm at [0..sizeof(struct ghfs_shm)) and trailing control
-     * rings placed past 25 MiB; mapping only sizeof(struct ghfs_shm) ensures
-     * fsd never maps those control rings or any guest RAM. */
+    /* Map the host-private control SHM (GHFS_CTRL_FD) and the data-plane tail
+     * [GHFS_DATA_SHM_OFF .. sizeof(struct ghfs_shm)) of the transfer slab
+     * (GHFS_SHM_FD), then close both descriptors BEFORE entering the Seatbelt
+     * sandbox. Control metadata and invalidation paths are read exclusively
+     * from host-private ctrl_shm, never from guest-writable BAR-4 memory. */
     if (shm_mode) {
-        struct stat shm_st;
-        if (fstat(GHFS_SHM_FD, &shm_st) != 0 || shm_st.st_size < (off_t)sizeof(struct ghfs_shm)) {
+        struct stat shm_st, ctrl_st;
+        if (fstat(GHFS_SHM_FD, &shm_st) != 0 ||
+            shm_st.st_size < (off_t)sizeof(struct ghfs_shm) ||
+            fstat(GHFS_CTRL_FD, &ctrl_st) != 0 ||
+            ctrl_st.st_size < (off_t)sizeof(struct ghfs_ctrl_shm)) {
             return 1;
         }
-        void *mapped = mmap(NULL, sizeof(struct ghfs_shm), PROT_READ | PROT_WRITE,
-                            MAP_SHARED, GHFS_SHM_FD, 0);
-        if (mapped == MAP_FAILED) {
+        void *ctrl_mapped = mmap(NULL, sizeof(struct ghfs_ctrl_shm),
+                                 PROT_READ | PROT_WRITE, MAP_SHARED,
+                                 GHFS_CTRL_FD, 0);
+        if (ctrl_mapped == MAP_FAILED) {
             return 1;
         }
-        if (close(GHFS_SHM_FD) != 0) {
+        void *data_mapped = mmap(NULL, sizeof(struct ghfs_data_shm),
+                                 PROT_READ | PROT_WRITE, MAP_SHARED,
+                                 GHFS_SHM_FD, GHFS_DATA_SHM_OFF);
+        if (data_mapped == MAP_FAILED) {
             return 1;
         }
-        shm = mapped;
-        if (shm->hdr.magic != GHFS_SHM_MAGIC || shm->hdr.version != GHFS_SHM_VERSION ||
-            shm->hdr.depth != FS_DEPTH || shm->hdr.slot_bytes != GHFS_SLOT_BYTES ||
-            shm->hdr.jumbo_bytes != GHFS_JUMBO_BYTES) {
+        if (close(GHFS_SHM_FD) != 0 || close(GHFS_CTRL_FD) != 0) {
+            return 1;
+        }
+        ctrl_shm = ctrl_mapped;
+        shm = data_mapped;
+        if (ctrl_shm->hdr.magic != GHFS_SHM_MAGIC ||
+            ctrl_shm->hdr.version != GHFS_SHM_VERSION ||
+            ctrl_shm->hdr.depth != FS_DEPTH ||
+            ctrl_shm->hdr.slot_bytes != GHFS_SLOT_BYTES ||
+            ctrl_shm->hdr.jumbo_bytes != GHFS_JUMBO_BYTES) {
             return 1;
         }
     }

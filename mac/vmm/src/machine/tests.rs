@@ -736,3 +736,95 @@ fn no_net_flag_omits_virtio_net_slot_and_rejects_kosm_net_conflict() {
     ]);
     assert!(conflict.is_err());
 }
+
+#[test]
+fn t_rundir_1_refuses_0755_run_dir_enforces_0600_sock_and_shm_cloexec() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::sync::Arc;
+
+    use crate::control::ControlServer;
+    use crate::layout::{HOST_PAGE_SIZE, RAM_BASE};
+    use crate::mem::GuestMemory;
+    use crate::traits::{AccelStats, BlockStats, VmControlTarget, VmStatus};
+
+    // 1. Existing 0755 run_dir MUST be refused by both `validate_or_create_run_dir` and `Machine::run`.
+    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let bad_dir = base.path().join("permissive-run");
+    fs::create_dir(&bad_dir).unwrap();
+    fs::set_permissions(&bad_dir, Permissions::from_mode(0o755)).unwrap();
+
+    let err = validate_or_create_run_dir(&bad_dir).unwrap_err();
+    assert!(err.contains("insecure permissions") && err.contains("0755"), "unexpected err: {err}");
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let cfg = MachineConfig {
+            run_dir: bad_dir.clone(),
+            code_path: base.path().join("code.fd"),
+            vars_path: base.path().join("vars.fd"),
+            ..MachineConfig::default()
+        };
+        let run_err = Machine::run(cfg).unwrap_err();
+        assert!(
+            run_err.contains("insecure permissions") && run_err.contains("0755"),
+            "Machine::run must refuse 0755 run_dir before touching HVF, got: {run_err}"
+        );
+    }
+
+    // 2. Symlink run_dir MUST also be refused; missing run_dir is created 0700 and accepted.
+    let good_dir = base.path().join("strict-run");
+    validate_or_create_run_dir(&good_dir).unwrap();
+    let good_mode = fs::symlink_metadata(&good_dir).unwrap().mode() & 0o777;
+    assert_eq!(good_mode, 0o700, "newly created run_dir must be 0700");
+    validate_or_create_run_dir(&good_dir).unwrap();
+
+    let link_dir = base.path().join("link-run");
+    symlink(&good_dir, &link_dir).unwrap();
+    assert!(validate_or_create_run_dir(&link_dir).is_err(), "symlink run_dir must be refused");
+
+    // 3. `vmm.sock` created inside run_dir has mode 0600.
+    struct DummyTarget;
+    impl VmControlTarget for DummyTarget {
+        fn status(&self) -> VmStatus {
+            VmStatus { running: true, paused: false, online_vcpus: 1, total_vcpus: 1, exit_reason: None }
+        }
+        fn stop(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn cont(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn powerdown(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn reset(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn quit(&self) {}
+        fn send_key(&self, _qcode: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn block_stats(&self) -> BlockStats {
+            BlockStats::default()
+        }
+        fn audio_mixer(&self, _desired: Option<(u8, bool)>) -> Result<(u8, bool), String> {
+            Ok((0, false))
+        }
+        fn accel_stats(&self) -> AccelStats {
+            AccelStats::default()
+        }
+    }
+
+    let sock_path = good_dir.join("vmm.sock");
+    let mut srv = ControlServer::start(sock_path.clone(), Arc::new(DummyTarget)).unwrap();
+    let sock_mode = fs::symlink_metadata(&sock_path).unwrap().mode() & 0o777;
+    assert_eq!(sock_mode, 0o600, "vmm.sock must have 0600 permissions");
+    srv.shutdown();
+
+    // 4. POSIX SHM guest RAM FD has FD_CLOEXEC set.
+    let mem = GuestMemory::new_shm(RAM_BASE, 2 * HOST_PAGE_SIZE).unwrap();
+    // SAFETY: `mem.as_raw_fd()` is a live open descriptor.
+    let fd_flags = unsafe { libc::fcntl(mem.as_raw_fd(), libc::F_GETFD) };
+    assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0, "SHM FD must have FD_CLOEXEC set");
+}

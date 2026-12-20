@@ -158,21 +158,146 @@ static void record_guest_write(Node *node, int fd)
     }
 }
 
-/* A descriptor may outlive a move, even across the sandbox boundary.
- * Only accept visible descendants of the original, still pinned root. */
-static bool current_path(Node *n, char path[PATH_MAX])
+/* Decode one UTF-8 scalar value from [*p, end), advancing *p by at least 1 byte.
+ * Malformed byte sequences yield U+FFFD without reading past end. */
+static uint32_t decode_utf8_step(const uint8_t **p, const uint8_t *end)
 {
-    char root[PATH_MAX];
-    if (fcntl(n->fd, F_GETPATH, path)) {
+    const uint8_t *s = *p;
+    uint8_t b0 = s[0];
+    if (b0 < 0x80u) {
+        *p = s + 1;
+        return b0;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && s + 2 <= end && (s[1] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
+        *p = s + 2;
+        return cp >= 0x80u ? cp : 0xFFFDu;
+    }
+    if ((b0 & 0xF0u) == 0xE0u && s + 3 <= end &&
+        (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                      ((uint32_t)(s[1] & 0x3Fu) << 6) |
+                      (uint32_t)(s[2] & 0x3Fu);
+        *p = s + 3;
+        return (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) ? cp : 0xFFFDu;
+    }
+    if ((b0 & 0xF8u) == 0xF0u && s + 4 <= end &&
+        (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u &&
+        (s[3] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                      ((uint32_t)(s[1] & 0x3Fu) << 12) |
+                      ((uint32_t)(s[2] & 0x3Fu) << 6) |
+                      (uint32_t)(s[3] & 0x3Fu);
+        *p = s + 4;
+        return (cp >= 0x10000u && cp <= 0x10FFFFu) ? cp : 0xFFFDu;
+    }
+    *p = s + 1;
+    return 0xFFFDu;
+}
+
+/* Code points ignored by HFS+ FastUnicodeCompare (CVE-2014-9390) plus
+ * Unicode default-ignorable / zero-width / format characters (soft hyphen
+ * U+00AD, ZWNJ/ZWJ U+200C/U+200D, BiDi controls, BOM U+FEFF, etc.). */
+static bool is_ignorable_codepoint(uint32_t cp)
+{
+    return cp == 0x00ADu ||
+           cp == 0x034Fu ||
+           cp == 0x061Cu ||
+           (cp >= 0x115Fu && cp <= 0x1160u) ||
+           (cp >= 0x17B4u && cp <= 0x17B5u) ||
+           (cp >= 0x180Bu && cp <= 0x180Fu) ||
+           (cp >= 0x200Bu && cp <= 0x200Fu) ||
+           (cp >= 0x202Au && cp <= 0x202Eu) ||
+           (cp >= 0x2060u && cp <= 0x206Fu) ||
+           (cp >= 0xFE00u && cp <= 0xFE0Fu) ||
+           cp == 0xFEFFu ||
+           cp == 0xFFA0u ||
+           (cp >= 0xFFF0u && cp <= 0xFFFFu) ||
+           (cp >= 0xE0000u && cp <= 0xE0FFFu);
+}
+
+/* The project option exposes dot names, never relative traversal.
+ * Reject HFS+/Unicode default-ignorable code points when project is off so
+ * names like "\u200c.env" cannot alias hidden dotfiles, and always reject
+ * names that collapse to "", "." or ".." after stripping ignorables. */
+static bool visible_n(const char *name, size_t n)
+{
+    if (!n) {
         return false;
     }
-    if (n == nodes) {
+    const uint8_t *p = (const uint8_t *)name;
+    const uint8_t *end = p + n;
+    size_t non_ign = 0;
+    uint32_t first = 0;
+    bool all_dots = true;
+
+    while (p < end) {
+        uint32_t cp = decode_utf8_step(&p, end);
+        if (is_ignorable_codepoint(cp)) {
+            if (!project) {
+                return false;
+            }
+            continue;
+        }
+        if (non_ign == 0) {
+            first = cp;
+        }
+        if (cp != '.') {
+            all_dots = false;
+        }
+        non_ign++;
+    }
+    if (non_ign == 0 || (all_dots && (non_ign == 1 || non_ign == 2))) {
+        return false;
+    }
+    if (!project && (name[0] == '.' || first == '.')) {
+        return false;
+    }
+    return true;
+}
+
+static bool visible(const char *name)
+{
+    return visible_n(name, strlen(name));
+}
+
+static bool path_components_visible(const char *rel)
+{
+    const char *p = rel;
+    while (*p) {
+        const char *slash = strchr(p, '/');
+        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        if (!visible_n(p, clen)) {
+            return false;
+        }
+        if (!slash) {
+            break;
+        }
+        p = slash + 1;
+    }
+    return true;
+}
+
+/* A descriptor may outlive a move, even across the sandbox boundary.
+ * Only accept visible descendants of the original, still pinned root. */
+static bool fd_current_path(int fd, bool is_root, char path[PATH_MAX])
+{
+    char root[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, path)) {
+        return false;
+    }
+    if (is_root) {
         return !strcmp(path, export_path);
     }
     size_t len = strlen(export_path);
     return !strncmp(path, export_path, len) && path[len] == '/' &&
-           (project || !strstr(path + len, "/.")) && !fcntl(nodes->fd, F_GETPATH, root) &&
-           !strcmp(root, export_path);
+           path_components_visible(path + len + 1) &&
+           !fcntl(nodes->fd, F_GETPATH, root) && !strcmp(root, export_path);
+}
+
+static bool current_path(Node *n, char path[PATH_MAX])
+{
+    return fd_current_path(n->fd, n == nodes, path);
 }
 
 static bool inside(Node *parent)
@@ -198,13 +323,6 @@ static Node *free_node(void)
     return next_virgin < MAX_NODES ? &nodes[next_virgin] : NULL;
 }
 
-/* The project option exposes dot names, never relative traversal. */
-static bool visible(const char *name)
-{
-    return *name && (name[0] != '.' ||
-                     (project && strcmp(name, ".") && strcmp(name, "..")));
-}
-
 static int lookup(Node *parent, const char *name, Node **result, struct stat *st)
 {
     if (!visible(name) || strchr(name, '/') || !inside(parent) ||
@@ -214,6 +332,10 @@ static int lookup(Node *parent, const char *name, Node **result, struct stat *st
     ino_t ino = st->st_ino;
     Node *existing = ino_table_find(ino);
     if (existing) {
+        char path[PATH_MAX];
+        if (existing->dir != (bool)S_ISDIR(st->st_mode) || !current_path(existing, path)) {
+            return -2;
+        }
         *result = existing;
         return 0;
     }
@@ -225,7 +347,9 @@ static int lookup(Node *parent, const char *name, Node **result, struct stat *st
     if (fd < 0) {
         return errno == EMFILE ? -24 : -2;
     }
-    if (fstat(fd, st) || st->st_ino != ino || !allowed(st) || !inside(parent)) {
+    char path[PATH_MAX];
+    if (fstat(fd, st) || st->st_ino != ino || !allowed(st) ||
+        !inside(parent) || !fd_current_path(fd, false, path)) {
         close(fd);
         return -2;
     }
@@ -542,7 +666,7 @@ static void bind_handle(Handle *f, Node *node, unsigned access, int fd,
          * serves warm reads from the guest page cache while writes remain
          * write-through (FUSE_WRITEBACK_CACHE is not set). Keep cached pages
          * only when the node is clean and no host FSEvent is pending. */
-        uint64_t host_epoch = __atomic_load_n(&shm->hdr.host_epoch, __ATOMIC_ACQUIRE);
+        uint64_t host_epoch = __atomic_load_n(&ctrl_shm->hdr.host_epoch, __ATOMIC_ACQUIRE);
         bool clean = !truncated && !node->data_dirty &&
                      node->clean_epoch == global_dirty_epoch &&
                      host_epoch == processed_host_epoch;

@@ -44,6 +44,9 @@ const REG_DMA_LO: u64 = 0x14;
 
 /// Maximum filename length in a 64-byte `FWCfgFile` directory entry (including trailing NUL).
 const FW_CFG_MAX_FILE_PATH: usize = 56;
+/// Bounded chunk size for streaming DMA reads without whole-transfer host allocations.
+const FW_CFG_DMA_CHUNK_SIZE: usize = 64 * 1024;
+static FW_CFG_ZERO_CHUNK: [u8; FW_CFG_DMA_CHUNK_SIZE] = [0u8; FW_CFG_DMA_CHUNK_SIZE];
 
 struct FwCfgInner {
     entries: BTreeMap<u16, Vec<u8>>,
@@ -155,20 +158,43 @@ impl FwCfgInner {
             error = true;
         } else if is_read {
             if length > 0 {
-                // Cap single DMA buffer allocation to GuestMemory size to prevent OOM on bad input.
-                if length > mem.size() {
+                // Validate full `[address, address + length)` bounds before writing any bytes,
+                // then stream entry bytes and trailing zeros in bounded <= 64 KiB chunks so
+                // large `-kernel`/`-initrd` transfers succeed with O(64 KiB) host memory.
+                if mem.checked_offset(address, length).is_none() {
                     error = true;
                 } else {
-                    let mut buf = vec![0u8; length];
+                    let mut written = 0usize;
                     if let Some(entry) = self.entries.get(&self.cur_selector) {
-                        if self.cur_offset < entry.len() {
-                            let avail = (entry.len() - self.cur_offset).min(length);
-                            buf[..avail].copy_from_slice(&entry[self.cur_offset..self.cur_offset + avail]);
+                        let avail = entry.len().saturating_sub(self.cur_offset).min(length);
+                        while written < avail {
+                            let n = (avail - written).min(FW_CFG_DMA_CHUNK_SIZE);
+                            let Some(dst_gpa) = address.checked_add(written as u64) else {
+                                error = true;
+                                break;
+                            };
+                            let src = &entry[self.cur_offset + written..self.cur_offset + written + n];
+                            if mem.write_bytes(dst_gpa, src).is_none() {
+                                error = true;
+                                break;
+                            }
+                            written += n;
                         }
-                        self.cur_offset = self.cur_offset.saturating_add(length);
+                        if !error {
+                            self.cur_offset = self.cur_offset.saturating_add(length);
+                        }
                     }
-                    if mem.write_bytes(address, &buf).is_none() {
-                        error = true;
+                    while !error && written < length {
+                        let n = (length - written).min(FW_CFG_DMA_CHUNK_SIZE);
+                        let Some(dst_gpa) = address.checked_add(written as u64) else {
+                            error = true;
+                            break;
+                        };
+                        if mem.write_bytes(dst_gpa, &FW_CFG_ZERO_CHUNK[..n]).is_none() {
+                            error = true;
+                            break;
+                        }
+                        written += n;
                     }
                 }
             }
@@ -362,5 +388,100 @@ mod tests {
         let mut gfx_val = [0u8; 4];
         mem.read_bytes(out_gpa, &mut gfx_val).unwrap();
         assert_eq!(&gfx_val, b"kosm");
+    }
+
+    #[test]
+    fn t_fwcfg_1_streams_large_dma_in_bounded_chunks_and_rejects_invalid_gpa_before_copy() {
+        // 24 MiB guest RAM so a 20 MiB DMA transfer exceeds the old 16 MiB cap proposal and
+        // spans > 300 chunks of FW_CFG_DMA_CHUNK_SIZE (64 KiB) without a whole-transfer alloc.
+        const { assert!(FW_CFG_DMA_CHUNK_SIZE <= 64 * 1024) };
+        let ram_size = 24 * 1024 * 1024;
+        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, ram_size).unwrap());
+        let fw = FwCfg::new(2, mem.clone());
+
+        // Multi-chunk file (150 KiB = 2 full 64 KiB chunks + partial 3rd chunk).
+        let file_len = 150 * 1024;
+        let payload: Vec<u8> =
+            (0..file_len).map(|i: usize| ((i.wrapping_mul(31) ^ 0x5a) & 0xff) as u8).collect();
+        fw.add_file("opt/test/large", payload.clone());
+
+        // Find selector for "opt/test/large" via FW_CFG_FILE_DIR.
+        let desc_gpa = RAM_BASE + 0x100;
+        let dir_gpa = RAM_BASE + 0x1000;
+        let dir_len = 4 + 3 * 64;
+        let write_dma_req = |ctrl: u32, len: u32, addr: u64| {
+            let mut req = [0u8; 16];
+            req[0..4].copy_from_slice(&ctrl.to_be_bytes());
+            req[4..8].copy_from_slice(&len.to_be_bytes());
+            req[8..16].copy_from_slice(&addr.to_be_bytes());
+            mem.write_bytes(desc_gpa, &req).unwrap();
+            fw.write(REG_DMA_HI, 8, desc_gpa.swap_bytes());
+            let mut status = [0u8; 4];
+            mem.read_bytes(desc_gpa, &mut status).unwrap();
+            u32::from_be_bytes(status)
+        };
+
+        assert_eq!(
+            write_dma_req(
+                (u32::from(FW_CFG_FILE_DIR) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_READ,
+                dir_len as u32,
+                dir_gpa,
+            ),
+            0
+        );
+        let mut dir_bytes = vec![0u8; dir_len];
+        mem.read_bytes(dir_gpa, &mut dir_bytes).unwrap();
+        let count = u32::from_be_bytes(dir_bytes[0..4].try_into().unwrap()) as usize;
+        let mut large_sel = None;
+        for i in 0..count {
+            let e = &dir_bytes[4 + i * 64..4 + (i + 1) * 64];
+            let nul = e[8..].iter().position(|&b| b == 0).unwrap();
+            if &e[8..8 + nul] == b"opt/test/large" {
+                large_sel = Some(u16::from_be_bytes([e[4], e[5]]));
+            }
+        }
+        let large_sel = large_sel.expect("large test file selector");
+
+        // 1. Valid 20 MiB DMA read: pre-fill sentinel samples across entry and trailing-zero zones.
+        let dma_len = 20 * 1024 * 1024usize;
+        let dst_gpa = RAM_BASE + 0x10_0000;
+        let sample_offsets = [0usize, 65535, 65536, file_len - 1, file_len, file_len + 65536, dma_len - 64];
+        for &off in &sample_offsets {
+            mem.write_bytes(dst_gpa + off as u64, &[0xa5u8; 64]).unwrap();
+        }
+
+        let ctrl = (u32::from(large_sel) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_READ;
+        assert_eq!(write_dma_req(ctrl, dma_len as u32, dst_gpa), 0);
+
+        let mut got_head = vec![0u8; file_len];
+        mem.read_bytes(dst_gpa, &mut got_head).unwrap();
+        assert_eq!(got_head, payload);
+
+        // Verify trailing zeros across multiple chunks and the final bytes of the 20 MiB transfer.
+        let mut zcheck = [0xffu8; 64];
+        for &off in &[file_len, file_len + 65536, 16 * 1024 * 1024, dma_len - 64] {
+            mem.read_bytes(dst_gpa + off as u64, &mut zcheck).unwrap();
+            assert_eq!(zcheck, [0u8; 64], "expected zero fill at offset {off}");
+        }
+
+        // 2. Invalid GPA (partially past end of GuestMemory): error bit set, NO bytes overwritten.
+        let partial_gpa = mem.end_ipa() - 32;
+        let sentinel = [0x5cu8; 32];
+        mem.write_bytes(partial_gpa, &sentinel).unwrap();
+        assert_eq!(write_dma_req(ctrl, 64, partial_gpa), FW_CFG_DMA_CTL_ERROR);
+        let mut after_partial = [0u8; 32];
+        mem.read_bytes(partial_gpa, &mut after_partial).unwrap();
+        assert_eq!(after_partial, sentinel, "invalid DMA range must not copy any bytes");
+
+        // 3. u32::MAX length (larger than GuestMemory) and wrapping u64::MAX address -> error bit.
+        let guard_gpa = RAM_BASE + 0x2_0000;
+        mem.write_bytes(guard_gpa, &sentinel).unwrap();
+        assert_eq!(write_dma_req(ctrl, u32::MAX, guard_gpa), FW_CFG_DMA_CTL_ERROR);
+        let mut after_huge = [0u8; 32];
+        mem.read_bytes(guard_gpa, &mut after_huge).unwrap();
+        assert_eq!(after_huge, sentinel);
+
+        assert_eq!(write_dma_req(ctrl, 64, u64::MAX - 16), FW_CFG_DMA_CTL_ERROR);
+        assert_eq!(write_dma_req(ctrl, 64, RAM_BASE - 64), FW_CFG_DMA_CTL_ERROR);
     }
 }

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Seatbelt-sandboxed `guesthouse-fsd --shm` child process management.
 
-use super::shm::{GHFS_SHM_FD, move_fd_above};
+use super::shm::{GHFS_CTRL_FD, GHFS_SHM_FD, move_fd_above};
 use crate::FsConfig;
 use crate::shm::{set_nonblock, set_nosigpipe};
 use std::ffi::{CString, c_char, c_int};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,7 @@ pub(super) struct FsdChild {
 }
 
 impl FsdChild {
-    pub(super) fn spawn(spec: &FsdSpawnSpec, shm_fd: RawFd) -> io::Result<Self> {
+    pub(super) fn spawn(spec: &FsdSpawnSpec, shm_fd: RawFd, ctrl_fd: RawFd) -> io::Result<Self> {
         let c_bin = CString::new(spec.fsd_bin.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "fsd_bin contains NUL"))?;
         let c_share = CString::new(spec.share_path.as_os_str().as_bytes())
@@ -72,18 +72,19 @@ impl FsdChild {
         // SAFETY: `rep_fds[1]` was created by `pipe`.
         let rep_w_raw = unsafe { OwnedFd::from_raw_fd(rep_fds[1]) };
 
-        // Move all 4 pipe ends strictly above FD 3 so adddup2(0/1/3) cannot collide.
-        let req_r = move_fd_above(req_r_raw, GHFS_SHM_FD + 1)?;
-        let req_w = move_fd_above(req_w_raw, GHFS_SHM_FD + 1)?;
-        let rep_r = move_fd_above(rep_r_raw, GHFS_SHM_FD + 1)?;
-        let rep_w = move_fd_above(rep_w_raw, GHFS_SHM_FD + 1)?;
+        // Move all 4 pipe ends strictly above FD 4 so adddup2(0/1/3/4) cannot collide.
+        let req_r = move_fd_above(req_r_raw, GHFS_CTRL_FD + 1)?;
+        let req_w = move_fd_above(req_w_raw, GHFS_CTRL_FD + 1)?;
+        let rep_r = move_fd_above(rep_r_raw, GHFS_CTRL_FD + 1)?;
+        let rep_w = move_fd_above(rep_w_raw, GHFS_CTRL_FD + 1)?;
 
         set_nonblock(req_w.as_raw_fd())?;
         set_nosigpipe(req_w.as_raw_fd())?;
         set_nonblock(rep_r.as_raw_fd())?;
 
-        // Ensure shm_fd is also strictly above FD 3 (guaranteed by PshmRegion::create_unlinked).
-        debug_assert!(shm_fd > GHFS_SHM_FD);
+        // Ensure both SHM FDs are strictly above FD 4 (guaranteed by PshmRegion::create_unlinked).
+        debug_assert!(shm_fd > GHFS_CTRL_FD);
+        debug_assert!(ctrl_fd > GHFS_CTRL_FD);
 
         let mut argv_ptrs: Vec<*mut c_char> = vec![
             c_bin.as_ptr().cast_mut(),
@@ -122,7 +123,7 @@ impl FsdChild {
         }
 
         let mut pid: libc::pid_t = -1;
-        // SAFETY: all source descriptors (`req_r`, `rep_w`, `shm_fd`) are open and > 3;
+        // SAFETY: all source descriptors (`req_r`, `rep_w`, `shm_fd`, `ctrl_fd`) are open and > 4;
         // `c_bin`, `argv_ptrs`, and `env_ptrs` are NUL-terminated for the duration of `posix_spawn`.
         unsafe {
             if rc == 0 {
@@ -139,6 +140,9 @@ impl FsdChild {
             }
             if rc == 0 {
                 rc = libc::posix_spawn_file_actions_adddup2(&mut fa, shm_fd, GHFS_SHM_FD);
+            }
+            if rc == 0 {
+                rc = libc::posix_spawn_file_actions_adddup2(&mut fa, ctrl_fd, GHFS_CTRL_FD);
             }
             if rc == 0 {
                 rc = libc::posix_spawn(
@@ -160,6 +164,11 @@ impl FsdChild {
 
         // Child ends (`req_r`, `rep_w`) close automatically on drop here.
         Ok(Self { pid, req_tx: req_w, rep_rx: rep_r, started_at: Instant::now() })
+    }
+
+    #[inline]
+    pub(super) fn pid(&self) -> libc::pid_t {
+        self.pid
     }
 
     pub(super) fn terminate_and_reap(self) {
@@ -220,33 +229,35 @@ fn mode_arg_for(cfg: &FsConfig) -> &'static str {
     }
 }
 
-pub(super) fn resolve_spawn_spec(cfg: &FsConfig, cache_ms: u32) -> io::Result<Option<FsdSpawnSpec>> {
+pub(super) fn resolve_spawn_spec(
+    cfg: &FsConfig,
+    canonical_share: Option<&Path>,
+    cache_ms: u32,
+) -> io::Result<Option<FsdSpawnSpec>> {
     if cfg.share_path.as_os_str().is_empty() {
         return Ok(None);
     }
-    let share_bytes = cfg.share_path.as_os_str().as_bytes();
-    let share_valid = share_bytes.len() >= 2 && share_bytes[0] == b'/' && cfg.share_path.is_dir();
 
-    if let Some(ref explicit_bin) = cfg.fsd_bin {
-        if !share_valid {
+    let Some(share_path) = canonical_share else {
+        if cfg.fsd_bin.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "kosm-fs share_path {} must be an existing absolute directory",
+                    "kosm-fs share_path {} must be an existing absolute non-symlink directory",
                     cfg.share_path.display()
                 ),
             ));
         }
+        return Ok(None);
+    };
+
+    if let Some(ref explicit_bin) = cfg.fsd_bin {
         return Ok(Some(FsdSpawnSpec {
             fsd_bin: explicit_bin.clone(),
-            share_path: cfg.share_path.clone(),
+            share_path: share_path.to_path_buf(),
             mode_arg: mode_arg_for(cfg),
             cache_ms,
         }));
-    }
-
-    if !share_valid {
-        return Ok(None);
     }
 
     // Auto-discover sibling `guesthouse-fsd` next to the current executable (matching
@@ -258,7 +269,7 @@ pub(super) fn resolve_spawn_spec(cfg: &FsConfig, cache_ms: u32) -> io::Result<Op
     {
         return Ok(Some(FsdSpawnSpec {
             fsd_bin: bin,
-            share_path: cfg.share_path.clone(),
+            share_path: share_path.to_path_buf(),
             mode_arg: mode_arg_for(cfg),
             cache_ms,
         }));

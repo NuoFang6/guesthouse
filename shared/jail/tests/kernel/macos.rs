@@ -493,7 +493,53 @@ fn folder_plan(root: &Path) -> Plan {
     plans::folder(root.parent().unwrap(), Folder::Project)
 }
 
-const CASES: [(&str, fn()); 8] = [
+/// The graphics process's plan: Metal rules compile, cache folder is writable, everything
+/// outside (arbitrary files, network, programs, foreign Mach services, metadata changes) is refused.
+fn pvg_host_boundaries() {
+    let folder = folder();
+    let cache = folder.join("kosm-cache");
+    let outside_file = folder.join("outside-secret");
+    fs::create_dir(&cache).unwrap();
+    fs::write(&outside_file, "secret").unwrap();
+    let outside = Outside::make(&folder);
+
+    let applied = macos::apply(&plans::pvg_host(std::slice::from_ref(&cache), &[], &[])).unwrap();
+    assert!(!applied.network && !applied.programs);
+
+    // Negative probes: outside files, /etc/passwd, network, fork/exec, foreign Mach service.
+    outside.refused();
+    assert!(refused(fs::read("/etc/passwd")), "reading /etc/passwd");
+    if let Some(home) = env::var_os("HOME") {
+        let ssh = PathBuf::from(home).join(".ssh");
+        assert!(refused(fs::read_dir(&ssh)), "listing $HOME/.ssh");
+    }
+    assert!(refused(fs::read(&outside_file)), "reading outside cache");
+    assert!(refused(fs::write(&outside_file, "x")), "writing outside cache");
+    assert!(refused(fs::write(folder.join("new-outside"), "x")), "creating file outside cache");
+
+    // Positive probes: reading/writing/creating/renaming/removing inside the allowed cache dir.
+    let nested = cache.join("store/gen1");
+    fs::create_dir_all(&nested).unwrap();
+    let temp = nested.join("pipeline.tmp");
+    let final_path = nested.join("pipeline.mtl4archive");
+    fs::write(&temp, b"archive-bytes").unwrap();
+    fs::rename(&temp, &final_path).unwrap();
+    assert_eq!(fs::read(&final_path).unwrap(), b"archive-bytes");
+
+    // Metadata mutations (xattr, flags, setuid) remain denied even inside the cache dir.
+    let file = file_descriptor(&final_path, true);
+    let fd = file.as_raw_fd();
+    let (name, value) = (c"org.example.test", b"x");
+    // SAFETY: `fd` is open and owned by `file`; `name` is NUL-terminated.
+    unsafe {
+        assert!(denied(libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), 1, 0, 0)), "xattr in cache");
+        assert!(denied(libc::fchflags(fd, libc::UF_HIDDEN)), "flags in cache");
+        assert_eq!(libc::futimens(fd, std::ptr::null()), 0, "mtime update in cache");
+    }
+    fs::remove_file(&final_path).unwrap();
+}
+
+const CASES: [(&str, fn()); 9] = [
     ("keeper_lives", keeper_lives),
     ("keeper_refusals", keeper_refusals),
     ("folder_read_only", folder_read_only),
@@ -502,6 +548,7 @@ const CASES: [(&str, fn()); 8] = [
     ("services_by_name", services_by_name),
     ("allowed_otherwise", allowed_otherwise),
     ("errors_leave_it_as_it_was", errors_leave_it_as_it_was),
+    ("pvg_host_boundaries", pvg_host_boundaries),
 ];
 
 /// Not run as cases: the measurements' children, and Apple's named profile.

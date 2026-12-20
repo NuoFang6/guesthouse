@@ -12,13 +12,14 @@
 //! The control socket takes `frame PATH`, `modes ...`, `status`, and `gpu-busy` for Metal's
 //! execution time.
 
-use crate::bypass::{self, Bypass, memory, transport};
+use crate::bypass::{self, Bypass, Taker, memory, transport};
 use crate::display::Mode;
 use crate::export::{self, Shown, early};
 use crate::guest_memory::GuestMemory;
 use crate::guest_ram::{self, HostMem, Shared};
 use crate::keep;
 use crate::process::{Exporter, Options, bind_private, modes, modes_asked, modes_text, save_pixels, send};
+use crate::sandbox;
 use crate::vdec_import::{self, VdecImporter};
 use crate::wire::{self, Answer, MESSAGE_BYTES, Request};
 use guesthouse_basics::capped_line::read_capped_line;
@@ -49,9 +50,12 @@ struct Greeted {
 /// Waits for QEMU, takes the guest's memory from it and says that Kosmodrom alone is served. With
 /// `--resume` the keeper hands over what a process before this one was given (`keep`), and QEMU
 /// hears nothing.
-fn greet(options: &Options, to_show: Sender<Shown>, interrupts: &Arc<AtomicU64>) -> io::Result<Greeted> {
-    let taker = bypass::offered()
-        .ok_or_else(|| io::Error::other("--kosm-only, but no libkosm_host.dylib that could be offered"))?;
+fn greet(
+    options: &Options,
+    taker: Taker,
+    to_show: Sender<Shown>,
+    interrupts: &Arc<AtomicU64>,
+) -> io::Result<Greeted> {
     let (from_qemu, shared, doorbell, hostmem, later, feed) = match &options.resume {
         Some(keeper) => {
             let keep::Resumed { qemu, ranges, doorbell, hostmem, later, feed } = keep::resume(keeper)?;
@@ -277,7 +281,9 @@ pub fn run(options: &Options) -> io::Result<()> {
     };
     let publisher = export::Publisher::open(name).map_err(io::Error::other)?;
     eprintln!("pvg-host: frames are published as {name}");
-    let vdec_hooks = bypass::offered().as_ref().and_then(bypass::vdec_hooks);
+    let taker = bypass::offered()
+        .ok_or_else(|| io::Error::other("--kosm-only, but no libkosm_host.dylib that could be offered"))?;
+    let vdec_hooks = bypass::vdec_hooks(&taker);
     let vdec_service = vdec_import::service_name_for_frames(name);
     let vdec = match VdecImporter::open(&vdec_service, vdec_hooks) {
         Ok(importer) => {
@@ -295,17 +301,21 @@ pub fn run(options: &Options) -> io::Result<()> {
     let (to_export, exported) = mpsc::channel();
     let interrupts = Arc::new(AtomicU64::new(0));
     let Greeted { mut from_qemu, to_qemu, memory, kosm, later, mut feed } =
-        greet(options, to_export.clone(), &interrupts)?;
-    // Drop order on exit: `kosm` stops first (signaling any pending `show_event` in `ctx_finish`
-    // and shutting the gate), then `_exporter` drains and drops all Metal textures, and `memory`
-    // stays mapped until the export thread has joined.
-    let (counts, thread) = export::start(publisher, to_export.clone(), exported);
-    let _exporter = Exporter::new(to_export.clone(), thread);
-    let mut kosm = kosm;
+        greet(options, taker.clone(), to_export.clone(), &interrupts)?;
     let control_listener = match &options.control {
         Some(path) => Some(bind_private(path)?),
         None => None,
     };
+    let own_queue = sandbox::warm_up_metal();
+    // Enter Seatbelt after all startup/dlopen/socket-bind/keeper-spawn/Metal-init work and
+    // strictly before processing any untrusted guest command streams.
+    sandbox::enter(&taker)?;
+    // Drop order on exit: `kosm` stops first (signaling any pending `show_event` in `ctx_finish`
+    // and shutting the gate), then `_exporter` drains and drops all Metal textures, and `memory`
+    // stays mapped until the export thread has joined.
+    let (counts, thread) = export::start(publisher, own_queue, to_export.clone(), exported);
+    let _exporter = Exporter::new(to_export.clone(), thread);
+    let mut kosm = kosm;
     let mut wanted = modes(&options.modes);
     // What QEMU told the processes before this one: the firmware's picture is shown again, and
     // the guest's kernel is told that its helper has gone, which is its cue to set up anew.

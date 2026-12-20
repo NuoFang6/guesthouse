@@ -50,7 +50,7 @@ pub struct KosmRingHdr {
     pub msix_vector: AtomicU32,
     pub doorbell_offset: AtomicU32,
     pub region_size: AtomicU64,
-    _pad0: [u8; 72],
+    _pad0: [AtomicU8; 72],
 
     // Line 1 (128..256): Producer-owned hot cache line
     pub head: AtomicU64,
@@ -58,7 +58,7 @@ pub struct KosmRingHdr {
     pub prod_epoch: AtomicU32,
     pub prod_kicks: AtomicU64,
     pub prod_full: AtomicU64,
-    _pad1: [u8; 96],
+    _pad1: [AtomicU8; 96],
 
     // Line 2 (256..384): Consumer-owned hot cache line
     pub tail: AtomicU64,
@@ -68,7 +68,7 @@ pub struct KosmRingHdr {
     pub cons_flags: AtomicU32,
     pub cons_irqs: AtomicU64,
     pub cons_batches: AtomicU64,
-    _pad2: [u8; 88],
+    _pad2: [AtomicU8; 88],
 
     // Line 3 (384..512): Service-private state
     pub svc_state: [AtomicU8; 128],
@@ -92,13 +92,13 @@ impl KosmRingHdr {
             msix_vector: AtomicU32::new(KOSM_BUS_MSIX_NONE),
             doorbell_offset: AtomicU32::new(0),
             region_size: AtomicU64::new(0),
-            _pad0: [0; 72],
+            _pad0: [const { AtomicU8::new(0) }; 72],
             head: AtomicU64::new(0),
             prod_sleeping: AtomicU32::new(0),
             prod_epoch: AtomicU32::new(0),
             prod_kicks: AtomicU64::new(0),
             prod_full: AtomicU64::new(0),
-            _pad1: [0; 96],
+            _pad1: [const { AtomicU8::new(0) }; 96],
             tail: AtomicU64::new(0),
             cons_sleeping: AtomicU32::new(0),
             irq_state: AtomicU32::new(KOSM_IRQ_ALWAYS),
@@ -106,7 +106,7 @@ impl KosmRingHdr {
             cons_flags: AtomicU32::new(0),
             cons_irqs: AtomicU64::new(0),
             cons_batches: AtomicU64::new(0),
-            _pad2: [0; 88],
+            _pad2: [const { AtomicU8::new(0) }; 88],
             svc_state: [const { AtomicU8::new(0) }; 128],
         }
     }
@@ -204,7 +204,7 @@ pub struct KosmAdminPage {
     pub active_features: AtomicU64,
     pub num_services: AtomicU32,
     pub reserved0: AtomicU32,
-    _pad0: [u8; 96],
+    _pad0: [AtomicU8; 96],
 
     // Line 1 (128..256): Clock seqlock (odd clock_seq while updating)
     pub clock_seq: AtomicU32,
@@ -213,7 +213,7 @@ pub struct KosmAdminPage {
     pub host_counter: AtomicU64,
     pub counter_frequency: AtomicU64,
     pub host_wall_ns: AtomicU64,
-    _pad1: [u8; 88],
+    _pad1: [AtomicU8; 88],
 
     // Line 2 (256..384): Host memory pressure & MemCtrl telemetry
     pub host_pressure_level: AtomicU32,
@@ -221,14 +221,14 @@ pub struct KosmAdminPage {
     pub host_available_bytes: AtomicU64,
     pub guest_target_bytes: AtomicU64,
     pub hostmem_used_bytes: AtomicU64,
-    _pad2: [u8; 96],
+    _pad2: [AtomicU8; 96],
 
     // Line 3 (384..512): Per-service live epochs and states
     pub service_epochs: [AtomicU32; KOSM_BUS_MAX_SERVICES as usize],
     pub service_states: [AtomicU32; KOSM_BUS_MAX_SERVICES as usize],
 
     // Lines 4..31 (512..4096): Reserved for v1.x extensions
-    pub(crate) _reserved_tail: [u8; KOSM_BUS_ADMIN_PAGE_SIZE as usize - 512],
+    pub(crate) _reserved_tail: [AtomicU8; KOSM_BUS_ADMIN_PAGE_SIZE as usize - 512],
 }
 
 /// Consistent snapshot read from `KosmAdminPage`'s clock seqlock.
@@ -252,40 +252,51 @@ impl KosmAdminPage {
             active_features: AtomicU64::new(0),
             num_services: AtomicU32::new(0),
             reserved0: AtomicU32::new(0),
-            _pad0: [0; 96],
+            _pad0: [const { AtomicU8::new(0) }; 96],
             clock_seq: AtomicU32::new(0),
             clock_flags: AtomicU32::new(0),
             vtimer_offset: AtomicU64::new(0),
             host_counter: AtomicU64::new(0),
             counter_frequency: AtomicU64::new(0),
             host_wall_ns: AtomicU64::new(0),
-            _pad1: [0; 88],
+            _pad1: [const { AtomicU8::new(0) }; 88],
             host_pressure_level: AtomicU32::new(KOSM_BUS_PRESSURE_NORMAL),
             memctrl_flags: AtomicU32::new(0),
             host_available_bytes: AtomicU64::new(0),
             guest_target_bytes: AtomicU64::new(0),
             hostmem_used_bytes: AtomicU64::new(0),
-            _pad2: [0; 96],
+            _pad2: [const { AtomicU8::new(0) }; 96],
             service_epochs: [const { AtomicU32::new(0) }; KOSM_BUS_MAX_SERVICES as usize],
             service_states: [const { AtomicU32::new(0) }; KOSM_BUS_MAX_SERVICES as usize],
-            _reserved_tail: [0; KOSM_BUS_ADMIN_PAGE_SIZE as usize - 512],
+            _reserved_tail: [const { AtomicU8::new(0) }; KOSM_BUS_ADMIN_PAGE_SIZE as usize - 512],
         }
     }
 
-    /// Publishes a clock sample using the Line 1 seqlock protocol.
+    /// Publishes a clock sample using a host-private `seq` counter so the writer
+    /// never trusts or reloads `clock_seq` from shared memory.
     ///
-    /// Single-writer only (host hub). Increments `clock_seq` to odd before
-    /// updating payload words and to even with release ordering once complete.
-    pub fn write_clock(&self, sample: ClockSnapshot) {
-        let prev = self.clock_seq.load(Ordering::Relaxed);
-        let odd = (prev & !1).wrapping_add(1);
+    /// Single-writer only (host hub). Advances `seq` through odd (in-progress) to
+    /// a non-zero even sequence number with release ordering (skipping `0` on wrap).
+    pub fn write_clock_with_seq(&self, seq: &mut u32, sample: ClockSnapshot) {
+        let base = *seq & !1;
+        let (odd, even) = if base >= u32::MAX - 1 { (1u32, 2u32) } else { (base + 1, base + 2) };
         self.clock_seq.store(odd, Ordering::Relaxed);
         fence(Ordering::SeqCst);
         self.vtimer_offset.store(sample.vtimer_offset, Ordering::Relaxed);
         self.host_counter.store(sample.host_counter, Ordering::Relaxed);
         self.counter_frequency.store(sample.counter_frequency, Ordering::Relaxed);
         self.host_wall_ns.store(sample.host_wall_ns, Ordering::Relaxed);
-        self.clock_seq.store(odd.wrapping_add(1), Ordering::Release);
+        self.clock_seq.store(even, Ordering::Release);
+        *seq = even;
+    }
+
+    /// Publishes a clock sample using the Line 1 seqlock protocol.
+    ///
+    /// Single-writer only (host hub). Prefer [`Self::write_clock_with_seq`] with a
+    /// host-private counter when the page is mapped into untrusted guest memory.
+    pub fn write_clock(&self, sample: ClockSnapshot) {
+        let mut seq = self.clock_seq.load(Ordering::Relaxed);
+        self.write_clock_with_seq(&mut seq, sample);
     }
 
     /// Attempts up to `max_retries` times to read a consistent clock sample

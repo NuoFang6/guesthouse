@@ -105,7 +105,7 @@ pub struct KosmFsCtrlHeader {
     pub max_read: AtomicU32,
     pub max_write: AtomicU32,
     pub depth: AtomicU32,
-    pub(crate) _pad0: u32,
+    pub(crate) _pad0: AtomicU32,
     pub fsd_epoch: AtomicU64,
     pub host_restarts: AtomicU64,
     pub req_ring_off: AtomicU32,
@@ -115,7 +115,7 @@ pub struct KosmFsCtrlHeader {
     pub jumbo_off: AtomicU32,
     pub notify_bufs_off: AtomicU32,
     pub tag: [AtomicU8; KOSM_FS_TAG_LEN],
-    pub(crate) _reserved: [u8; 152],
+    pub(crate) _reserved: [AtomicU8; 152],
 }
 
 impl KosmFsCtrlHeader {
@@ -129,7 +129,7 @@ impl KosmFsCtrlHeader {
             max_read: AtomicU32::new(0),
             max_write: AtomicU32::new(0),
             depth: AtomicU32::new(0),
-            _pad0: 0,
+            _pad0: AtomicU32::new(0),
             fsd_epoch: AtomicU64::new(0),
             host_restarts: AtomicU64::new(0),
             req_ring_off: AtomicU32::new(0),
@@ -139,7 +139,7 @@ impl KosmFsCtrlHeader {
             jumbo_off: AtomicU32::new(0),
             notify_bufs_off: AtomicU32::new(0),
             tag: [const { AtomicU8::new(0) }; KOSM_FS_TAG_LEN],
-            _reserved: [0; 152],
+            _reserved: [const { AtomicU8::new(0) }; 152],
         }
     }
 
@@ -323,7 +323,7 @@ pub struct KosmNetHeader {
     pub num_queues: AtomicU16,
     pub ring_entries: AtomicU16,
     pub mac: [AtomicU8; 6],
-    pub(crate) _pad0: u16,
+    pub(crate) _pad0: AtomicU16,
     pub tx_ring_off: [AtomicU32; KOSM_NET_MAX_QUEUES as usize],
     pub rx_ring_off: [AtomicU32; KOSM_NET_MAX_QUEUES as usize],
     pub tx_arena_off: [AtomicU32; KOSM_NET_MAX_QUEUES as usize],
@@ -334,7 +334,7 @@ pub struct KosmNetHeader {
     pub gw_ipv4: AtomicU32,
     pub dns_ipv4: AtomicU32,
     pub mask_ipv4: AtomicU32,
-    pub(crate) _reserved: [u8; 136],
+    pub(crate) _reserved: [AtomicU8; 136],
 }
 
 impl KosmNetHeader {
@@ -349,7 +349,7 @@ impl KosmNetHeader {
             num_queues: AtomicU16::new(0),
             ring_entries: AtomicU16::new(0),
             mac: [const { AtomicU8::new(0) }; 6],
-            _pad0: 0,
+            _pad0: AtomicU16::new(0),
             tx_ring_off: [const { AtomicU32::new(0) }; KOSM_NET_MAX_QUEUES as usize],
             rx_ring_off: [const { AtomicU32::new(0) }; KOSM_NET_MAX_QUEUES as usize],
             tx_arena_off: [const { AtomicU32::new(0) }; KOSM_NET_MAX_QUEUES as usize],
@@ -360,7 +360,7 @@ impl KosmNetHeader {
             gw_ipv4: AtomicU32::new(0),
             dns_ipv4: AtomicU32::new(0),
             mask_ipv4: AtomicU32::new(0),
-            _reserved: [0; 136],
+            _reserved: [const { AtomicU8::new(0) }; 136],
         }
     }
 
@@ -384,11 +384,11 @@ impl KosmNetHeader {
 #[repr(C)]
 pub struct KosmNetRingCtrl {
     pub arena_tail: AtomicU32,
-    pub(crate) _pad0: u32,
+    pub(crate) _pad0: AtomicU32,
     pub packets: AtomicU64,
     pub bytes: AtomicU64,
     pub drops: AtomicU64,
-    pub(crate) _reserved: [u8; 96],
+    pub(crate) _reserved: [AtomicU8; 96],
 }
 
 impl KosmNetRingCtrl {
@@ -396,11 +396,11 @@ impl KosmNetRingCtrl {
     pub const fn new_zeroed() -> Self {
         Self {
             arena_tail: AtomicU32::new(0),
-            _pad0: 0,
+            _pad0: AtomicU32::new(0),
             packets: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             drops: AtomicU64::new(0),
-            _reserved: [0; 96],
+            _reserved: [const { AtomicU8::new(0) }; 96],
         }
     }
 }
@@ -481,12 +481,12 @@ pub struct KosmAudioHeader {
     pub playback_ring_cap: AtomicU32,
     pub capture_ring_off: AtomicU32,
     pub capture_ring_cap: AtomicU32,
-    pub(crate) _pad0: u32,
+    pub(crate) _pad0: AtomicU32,
     pub playback_frames_consumed: AtomicU64,
     pub playback_underruns: AtomicU64,
     pub capture_frames_produced: AtomicU64,
     pub capture_overruns: AtomicU64,
-    pub(crate) _reserved: [u8; 144],
+    pub(crate) _reserved: [AtomicU8; 144],
 }
 
 impl KosmAudioHeader {
@@ -514,12 +514,12 @@ impl KosmAudioHeader {
             playback_ring_cap: AtomicU32::new(0),
             capture_ring_off: AtomicU32::new(0),
             capture_ring_cap: AtomicU32::new(0),
-            _pad0: 0,
+            _pad0: AtomicU32::new(0),
             playback_frames_consumed: AtomicU64::new(0),
             playback_underruns: AtomicU64::new(0),
             capture_frames_produced: AtomicU64::new(0),
             capture_overruns: AtomicU64::new(0),
-            _reserved: [0; 144],
+            _reserved: [const { AtomicU8::new(0) }; 144],
         }
     }
 }

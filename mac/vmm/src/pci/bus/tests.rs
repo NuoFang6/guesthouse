@@ -229,4 +229,157 @@ fn lock_free_mmio_bar_dispatch_handles_concurrent_relocations_safely() {
         h.join().unwrap();
     }
     assert_eq!(bus.mmio_read(addr_a + 0x10, 4) & 0xffff_0000, 0x55aa_0000);
+    assert_eq!(bus.live_snapshot_count(), 1);
+}
+
+#[test]
+fn t_pci_1_bar_toggle_reclamation_leaves_single_live_snapshot() {
+    struct SimpleBarDev {
+        bdf: PciBdf,
+        bars: [BarDef; 1],
+    }
+
+    impl PciDevice for SimpleBarDev {
+        fn bdf(&self) -> PciBdf {
+            self.bdf
+        }
+        fn config_read(&self, _offset: u16, _size: usize) -> u64 {
+            0
+        }
+        fn config_write(&self, _offset: u16, _size: usize, _val: u64) {}
+        fn bar_defs(&self) -> &[BarDef] {
+            &self.bars
+        }
+        fn bar_read(&self, _bar: u8, _offset: u64, _size: usize) -> u64 {
+            0x1234
+        }
+        fn bar_write(&self, _bar: u8, _offset: u64, _size: usize, _val: u64) {}
+        fn reset(&self) {}
+    }
+
+    let bus = Arc::new(PciBus::new());
+    let bdf = PciBdf::new(0, 4, 0);
+    bus.add_device(Arc::new(SimpleBarDev {
+        bdf,
+        bars: [BarDef { index: 0, size: 0x10000, kind: BarKind::Mem32 }],
+    }))
+    .unwrap();
+
+    let ecam = bus.ecam_device();
+    let cmd_off = PciEcamDevice::encode_offset(bdf, 0x04);
+    let bar0_off = PciEcamDevice::encode_offset(bdf, 0x10);
+    let addr_a = PCIE_MMIO32_BASE + 0x0010_0000;
+    let addr_b = PCIE_MMIO32_BASE + 0x0020_0000;
+    ecam.write(bar0_off, 4, addr_a);
+
+    assert_eq!(bus.live_snapshot_count(), 1);
+    for i in 0..100_000u32 {
+        if i % 2 == 0 {
+            ecam.write(cmd_off, 2, u64::from(PCI_COMMAND_MEMORY));
+        } else {
+            ecam.write(cmd_off, 2, 0);
+        }
+        if i % 10 == 0 {
+            let next = if (i / 10) % 2 == 0 { addr_b } else { addr_a };
+            ecam.write(bar0_off, 4, next);
+        }
+    }
+    assert_eq!(bus.live_snapshot_count(), 1);
+}
+
+#[test]
+fn overlapping_bar_and_rom_placements_are_rejected() {
+    use std::sync::atomic::AtomicU64;
+
+    struct TaggedBarDev {
+        bdf: PciBdf,
+        bars: Vec<BarDef>,
+        tag: u64,
+        rom_size: u32,
+        map_calls: AtomicU64,
+    }
+
+    impl PciDevice for TaggedBarDev {
+        fn bdf(&self) -> PciBdf {
+            self.bdf
+        }
+        fn config_read(&self, _offset: u16, _size: usize) -> u64 {
+            0
+        }
+        fn config_write(&self, _offset: u16, _size: usize, _val: u64) {}
+        fn bar_defs(&self) -> &[BarDef] {
+            &self.bars
+        }
+        fn bar_read(&self, bar: u8, _offset: u64, _size: usize) -> u64 {
+            (self.tag << 8) | u64::from(bar)
+        }
+        fn bar_write(&self, _bar: u8, _offset: u64, _size: usize, _val: u64) {}
+        fn on_bar_mapped(&self, _bar: u8, _ipa: u64) {
+            self.map_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        fn rom_size(&self) -> u32 {
+            self.rom_size
+        }
+        fn rom_read(&self, _offset: u64, _size: usize) -> u64 {
+            0xaa55
+        }
+        fn reset(&self) {}
+    }
+
+    let bus = Arc::new(PciBus::new());
+    let bdf_a = PciBdf::new(0, 5, 0);
+    let bdf_b = PciBdf::new(0, 6, 0);
+    let dev_a = Arc::new(TaggedBarDev {
+        bdf: bdf_a,
+        bars: vec![
+            BarDef { index: 0, size: 0x20000, kind: BarKind::Mem32 },
+            BarDef { index: 2, size: 0x10000, kind: BarKind::Mem32 },
+        ],
+        tag: 0xaa,
+        rom_size: 0x10000,
+        map_calls: AtomicU64::new(0),
+    });
+    let dev_b = Arc::new(TaggedBarDev {
+        bdf: bdf_b,
+        bars: vec![BarDef { index: 0, size: 0x10000, kind: BarKind::Mem32 }],
+        tag: 0xbb,
+        rom_size: 0,
+        map_calls: AtomicU64::new(0),
+    });
+    bus.add_device(dev_a.clone()).unwrap();
+    bus.add_device(dev_b.clone()).unwrap();
+
+    let ecam = bus.ecam_device();
+    let base = PCIE_MMIO32_BASE + 0x0040_0000;
+
+    // Map dev_a BAR 0 at base..base+0x20000, and attempt to overlap dev_a BAR 2 at base+0x10000.
+    ecam.write(PciEcamDevice::encode_offset(bdf_a, 0x10), 4, base);
+    ecam.write(PciEcamDevice::encode_offset(bdf_a, 0x18), 4, base + 0x10000);
+    ecam.write(PciEcamDevice::encode_offset(bdf_a, 0x30), 4, base | 1);
+    ecam.write(PciEcamDevice::encode_offset(bdf_a, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
+
+    assert_eq!(bus.mapped_bar_ipa(bdf_a, 0), Some(base));
+    assert_eq!(bus.mapped_bar_ipa(bdf_a, 2), None);
+    assert_eq!(bus.mapped_rom_ipa(bdf_a), None);
+    assert_eq!(dev_a.map_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(bus.mmio_read(base, 4), 0xaa00);
+
+    // Attempt to map dev_b BAR 0 overlapping the upper half of dev_a BAR 0 -> rejected!
+    ecam.write(PciEcamDevice::encode_offset(bdf_b, 0x10), 4, base + 0x10000);
+    ecam.write(PciEcamDevice::encode_offset(bdf_b, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
+    assert_eq!(bus.mapped_bar_ipa(bdf_b, 0), None);
+    assert_eq!(dev_b.map_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(bus.mmio_read(base + 0x10000, 4), 0xaa00);
+
+    // Adjacent non-overlapping placement at base+0x20000 succeeds.
+    ecam.write(PciEcamDevice::encode_offset(bdf_b, 0x10), 4, base + 0x20000);
+    assert_eq!(bus.mapped_bar_ipa(bdf_b, 0), Some(base + 0x20000));
+    assert_eq!(dev_b.map_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(bus.mmio_read(base + 0x20000, 4), 0xbb00);
+
+    // Moving dev_b BAR 0 onto dev_a BAR 0 unmaps dev_b BAR 0 and rejects the overlap.
+    ecam.write(PciEcamDevice::encode_offset(bdf_b, 0x10), 4, base);
+    assert_eq!(bus.mapped_bar_ipa(bdf_b, 0), None);
+    assert_eq!(bus.mmio_read(base + 0x20000, 4), 0);
+    assert_eq!(bus.mmio_read(base, 4), 0xaa00);
 }

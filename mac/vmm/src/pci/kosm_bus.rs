@@ -13,6 +13,7 @@ use guesthouse_kosm_bus_proto::{
     KOSM_BUS_DOORBELL_BASE, KOSM_BUS_DOORBELL_END, KOSM_BUS_MSIX_PBA_OFFSET, KOSM_BUS_MSIX_TABLE_OFFSET,
     KOSM_BUS_MSIX_VECTORS_DEFAULT, KOSM_BUS_PAGE_SIZE, KOSM_BUS_PCI_CLASS, KOSM_BUS_PCI_DEVICE,
     KOSM_BUS_PCI_REV, KOSM_BUS_PCI_SUBSYS_DEVICE, KOSM_BUS_PCI_SUBSYS_VENDOR, KOSM_BUS_PCI_VENDOR,
+    KOSM_BUS_SVC_ADMIN,
 };
 use kosm_bus_host::{
     AudioConfig, ClockOffsetHandler, FsConfig, HostCallbacks, HostConfig, KOSM_BUS_HOST_SVC_AUDIO,
@@ -69,6 +70,7 @@ struct MappedShmSlice {
     ptr: NonNull<u8>,
     size: usize,
     bar4_offset: u64,
+    writable: bool,
 }
 
 // SAFETY: `MappedShmSlice` owns its `MAP_SHARED` mapping and keeps it alive until Drop.
@@ -173,23 +175,18 @@ impl KosmBusPci {
             }
             let size = usize::try_from(s.size)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "slice size overflows usize"))?;
+            // Map the Kosm-Bus admin descriptor/telemetry slice read-only in Stage-2 (and in this
+            // host Stage-2 mapping) so an untrusted guest cannot mutate host-authored admin state.
+            let writable = s.service_id != KOSM_BUS_SVC_ADMIN;
+            let prot = if writable { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_READ };
             // SAFETY: `s.fd` is a valid SHM file descriptor owned by `host` for the lifetime of `Self`.
-            let raw = unsafe {
-                libc::mmap(
-                    core::ptr::null_mut(),
-                    size,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    s.fd,
-                    0,
-                )
-            };
+            let raw = unsafe { libc::mmap(core::ptr::null_mut(), size, prot, libc::MAP_SHARED, s.fd, 0) };
             if raw == libc::MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
             let ptr = NonNull::new(raw.cast::<u8>())
                 .ok_or_else(|| io::Error::other("mmap returned null for kosm-bus slice"))?;
-            slices.push(MappedShmSlice { ptr, size, bar4_offset: s.bar4_offset });
+            slices.push(MappedShmSlice { ptr, size, bar4_offset: s.bar4_offset, writable });
         }
 
         let mut header = [0u8; 64];
@@ -252,8 +249,10 @@ impl KosmBusPci {
 
     fn unmap_bar4_locked(&self, mapped_ipa: &mut Option<u64>) {
         if let Some(old_base) = mapped_ipa.take() {
-            for slice in &self.slices {
-                let _ = self.stage2.unmap(old_base + slice.bar4_offset, slice.size);
+            for slice in self.slices.iter().rev() {
+                if let Some(slice_ipa) = old_base.checked_add(slice.bar4_offset) {
+                    let _ = self.stage2.unmap(slice_ipa, slice.size);
+                }
             }
         }
     }
@@ -261,9 +260,8 @@ impl KosmBusPci {
 
 impl Drop for KosmBusPci {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.mapped_bar4_ipa.lock() {
-            self.unmap_bar4_locked(&mut guard);
-        }
+        let mut guard = self.mapped_bar4_ipa.lock().unwrap_or_else(|e| e.into_inner());
+        self.unmap_bar4_locked(&mut guard);
     }
 }
 
@@ -334,14 +332,29 @@ impl PciDevice for KosmBusPci {
         if bar != KOSM_BUS_BAR_SHM {
             return;
         }
-        let mut guard = self.mapped_bar4_ipa.lock().unwrap();
+        let mut guard = self.mapped_bar4_ipa.lock().unwrap_or_else(|e| e.into_inner());
         self.unmap_bar4_locked(&mut guard);
-        for slice in &self.slices {
-            if let Err(err) = self.stage2.map(slice.ptr.as_ptr(), ipa + slice.bar4_offset, slice.size, true) {
+        for (idx, slice) in self.slices.iter().enumerate() {
+            let Some(slice_ipa) = ipa.checked_add(slice.bar4_offset) else {
                 eprintln!(
-                    "guesthouse-vmm: kosm-bus BAR 4 slice map at 0x{:x} failed: {err}",
-                    ipa + slice.bar4_offset
+                    "guesthouse-vmm: kosm-bus BAR 4 slice offset overflow at base 0x{ipa:x} + 0x{:x}",
+                    slice.bar4_offset
                 );
+                for prev in self.slices[..idx].iter().rev() {
+                    if let Some(prev_ipa) = ipa.checked_add(prev.bar4_offset) {
+                        let _ = self.stage2.unmap(prev_ipa, prev.size);
+                    }
+                }
+                return;
+            };
+            if let Err(err) = self.stage2.map(slice.ptr.as_ptr(), slice_ipa, slice.size, slice.writable) {
+                eprintln!("guesthouse-vmm: kosm-bus BAR 4 slice map at 0x{slice_ipa:x} failed: {err}");
+                for prev in self.slices[..idx].iter().rev() {
+                    if let Some(prev_ipa) = ipa.checked_add(prev.bar4_offset) {
+                        let _ = self.stage2.unmap(prev_ipa, prev.size);
+                    }
+                }
+                return;
             }
         }
         *guard = Some(ipa);
@@ -351,7 +364,7 @@ impl PciDevice for KosmBusPci {
         if bar != KOSM_BUS_BAR_SHM {
             return;
         }
-        let mut guard = self.mapped_bar4_ipa.lock().unwrap();
+        let mut guard = self.mapped_bar4_ipa.lock().unwrap_or_else(|e| e.into_inner());
         self.unmap_bar4_locked(&mut guard);
     }
 
@@ -512,5 +525,208 @@ mod tests {
 
         bus.reset_all();
         assert!(stage2.mappings().is_empty());
+    }
+
+    #[test]
+    fn t_admin_ro_maps_admin_slice_readonly_and_service_slices_writable() {
+        use guesthouse_kosm_bus_proto::{KOSM_BUS_BAR4_ADMIN_OFFSET, KOSM_BUS_BAR4_ADMIN_SIZE};
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let irq = Arc::new(FakeIrqSink::new());
+        let stage2 = Arc::new(FakeStage2Mapper::new());
+        let bdf = PciBdf::new(0, 0x10, 1);
+
+        let mask = parse_kosm_bus_services("input+stream").unwrap();
+        let kb = Arc::new(
+            KosmBusPci::create(bdf, dir.path().to_path_buf(), mask, irq, stage2.clone(), Arc::new(|| 0x1234))
+                .unwrap(),
+        );
+
+        let bus = Arc::new(PciBus::new());
+        bus.add_device(kb).unwrap();
+        let ecam = bus.ecam_device();
+        ecam.write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
+
+        let bar4_ipa = bus.mapped_bar_ipa(bdf, KOSM_BUS_BAR_SHM).expect("BAR 4 mapped");
+        let admin_ipa = bar4_ipa + KOSM_BUS_BAR4_ADMIN_OFFSET;
+        let mappings = stage2.mappings();
+        assert_eq!(mappings.len(), 4);
+
+        let mut saw_admin = false;
+        let mut writable_count = 0usize;
+        for &(_, ipa, size, writable) in &mappings {
+            if ipa == admin_ipa {
+                assert_eq!(size, KOSM_BUS_BAR4_ADMIN_SIZE as usize);
+                assert!(!writable, "admin slice must be mapped read-only in Stage-2");
+                saw_admin = true;
+            } else {
+                assert!(writable, "service slice at 0x{ipa:x} must remain writable");
+                writable_count += 1;
+            }
+        }
+        assert!(saw_admin, "admin slice must be present in Stage-2 mappings");
+        assert_eq!(writable_count, 3);
+
+        bus.reset_all();
+        assert!(stage2.mappings().is_empty());
+    }
+
+    #[test]
+    fn t_bar_race_concurrent_command_and_bar4_toggles_keep_stage2_consistent() {
+        use crate::layout::PCIE_MMIO64_BASE;
+        use guesthouse_kosm_bus_proto::KOSM_BUS_BAR4_ADMIN_OFFSET;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let irq = Arc::new(FakeIrqSink::new());
+        let stage2 = Arc::new(FakeStage2Mapper::new());
+        let bdf = PciBdf::new(0, 0x10, 1);
+
+        let mask = parse_kosm_bus_services("input+stream").unwrap();
+        let kb = Arc::new(
+            KosmBusPci::create(bdf, dir.path().to_path_buf(), mask, irq, stage2.clone(), Arc::new(|| 0))
+                .unwrap(),
+        );
+        let expected_slices: Vec<(u64, usize, bool)> =
+            kb.slices.iter().map(|s| (s.bar4_offset, s.size, s.writable)).collect();
+        assert_eq!(expected_slices.len(), 4);
+
+        let bus = Arc::new(PciBus::new());
+        bus.add_device(kb).unwrap();
+        let ecam = bus.ecam_device();
+
+        let bar4_a = PCIE_MMIO64_BASE + 0x0400_0000;
+        let bar4_b = PCIE_MMIO64_BASE + 0x0800_0000;
+        let cmd_off = PciEcamDevice::encode_offset(bdf, 0x04);
+        let bar4_lo_off = PciEcamDevice::encode_offset(bdf, 0x20);
+        let bar4_hi_off = PciEcamDevice::encode_offset(bdf, 0x24);
+        ecam.write(bar4_lo_off, 4, bar4_a & 0xffff_ffff);
+        ecam.write(bar4_hi_off, 4, bar4_a >> 32);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let ecam1 = Arc::clone(&ecam);
+        let b1 = Arc::clone(&barrier);
+        let t_cmd = std::thread::spawn(move || {
+            b1.wait();
+            for i in 0..100_000u32 {
+                let cmd = if i % 2 == 0 { u64::from(PCI_COMMAND_MEMORY) } else { 0 };
+                ecam1.write(cmd_off, 2, cmd);
+            }
+        });
+
+        let ecam2 = Arc::clone(&ecam);
+        let b2 = Arc::clone(&barrier);
+        let t_bar = std::thread::spawn(move || {
+            b2.wait();
+            for i in 0..100_000u32 {
+                let target = if i % 2 == 0 { bar4_a } else { bar4_b };
+                ecam2.write(bar4_lo_off, 4, target & 0xffff_ffff);
+            }
+        });
+
+        t_cmd.join().unwrap();
+        t_bar.join().unwrap();
+
+        let mapped_ipa = bus.mapped_bar_ipa(bdf, KOSM_BUS_BAR_SHM);
+        let mut actual: Vec<(u64, usize, bool)> =
+            stage2.mappings().into_iter().map(|(_, ipa, size, w)| (ipa, size, w)).collect();
+        actual.sort_by_key(|&(ipa, _, _)| ipa);
+
+        match mapped_ipa {
+            Some(base) => {
+                let mut expected: Vec<(u64, usize, bool)> =
+                    expected_slices.iter().map(|&(off, size, w)| (base + off, size, w)).collect();
+                expected.sort_by_key(|&(ipa, _, _)| ipa);
+                assert_eq!(actual, expected);
+                assert!(actual.iter().any(|&(ipa, _, w)| ipa == base + KOSM_BUS_BAR4_ADMIN_OFFSET && !w));
+            }
+            None => {
+                assert!(actual.is_empty(), "Stage-2 must be empty when BAR 4 is unmapped: {actual:?}");
+            }
+        }
+        assert_eq!(bus.live_snapshot_count(), 1);
+
+        bus.reset_all();
+        assert!(stage2.mappings().is_empty());
+    }
+
+    #[test]
+    fn t_bar_race_partial_map_failure_rolls_back_all_prior_slices() {
+        use guesthouse_hvf_sys::HvError;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailingStage2Mapper {
+            inner: FakeStage2Mapper,
+            fail_on_call: AtomicUsize,
+            map_calls: AtomicUsize,
+        }
+
+        impl FailingStage2Mapper {
+            fn new(fail_on_call: usize) -> Self {
+                Self {
+                    inner: FakeStage2Mapper::new(),
+                    fail_on_call: AtomicUsize::new(fail_on_call),
+                    map_calls: AtomicUsize::new(0),
+                }
+            }
+
+            fn reset_fail(&self, next_fail: usize) {
+                self.map_calls.store(0, Ordering::SeqCst);
+                self.fail_on_call.store(next_fail, Ordering::SeqCst);
+            }
+        }
+
+        impl Stage2Mapper for FailingStage2Mapper {
+            fn map(&self, host_ptr: *mut u8, ipa: u64, size: usize, writable: bool) -> Result<(), HvError> {
+                let call = self.map_calls.fetch_add(1, Ordering::SeqCst);
+                if call == self.fail_on_call.load(Ordering::SeqCst) {
+                    return Err(HvError::NoResources);
+                }
+                self.inner.map(host_ptr, ipa, size, writable)
+            }
+
+            fn unmap(&self, ipa: u64, size: usize) -> Result<(), HvError> {
+                self.inner.unmap(ipa, size)
+            }
+        }
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let irq = Arc::new(FakeIrqSink::new());
+        let stage2 = Arc::new(FailingStage2Mapper::new(0));
+        let bdf = PciBdf::new(0, 0x10, 1);
+
+        let mask = parse_kosm_bus_services("input+stream").unwrap();
+        let kb = Arc::new(
+            KosmBusPci::create(bdf, dir.path().to_path_buf(), mask, irq, stage2.clone(), Arc::new(|| 0))
+                .unwrap(),
+        );
+        let num_slices = kb.slices.len();
+        assert_eq!(num_slices, 4);
+
+        let bus = Arc::new(PciBus::new());
+        bus.add_device(kb).unwrap();
+        let ecam = bus.ecam_device();
+        let cmd_off = PciEcamDevice::encode_offset(bdf, 0x04);
+
+        // Fail mapping on slice k = 0, 1, 2, 3 -> slices 0..k must all be rolled back cleanly.
+        for k in 0..num_slices {
+            stage2.reset_fail(k);
+            ecam.write(cmd_off, 2, u64::from(PCI_COMMAND_MEMORY));
+            assert!(
+                stage2.inner.mappings().is_empty(),
+                "failed map of slice {k} leaked partial Stage-2 mappings: {:?}",
+                stage2.inner.mappings()
+            );
+            // Disable cleanly (must not fail or touch unmapped ranges).
+            ecam.write(cmd_off, 2, 0);
+            assert!(stage2.inner.mappings().is_empty());
+        }
+
+        // Clearing failure allows all 4 slices to map cleanly.
+        stage2.reset_fail(usize::MAX);
+        ecam.write(cmd_off, 2, u64::from(PCI_COMMAND_MEMORY));
+        assert_eq!(stage2.inner.mappings().len(), num_slices);
+
+        bus.reset_all();
+        assert!(stage2.inner.mappings().is_empty());
     }
 }

@@ -21,9 +21,9 @@ mod tests;
 
 use self::manager::{
     AudioKqueue, BackendPreference, ControlSync, ManagerRuntime, SILENCE_TIMEOUT_NS, TAG_CTRL,
-    TAG_DB_CAPTURE, TAG_DB_PLAYBACK, TAG_STOP, audio_manager_loop,
+    TAG_DB_CAPTURE, TAG_DB_PLAYBACK, TAG_PB_IRQ, TAG_STOP, audio_manager_loop,
 };
-use self::render::{MonotonicClock, PlaybackRenderState, init_audio_ring};
+use self::render::{MonotonicClock, PlaybackRenderState, clamp_audio_rate, init_audio_ring};
 use crate::shm::{PipePair, ShmRegion};
 use crate::{AudioConfig, HostCallbacks};
 use guesthouse_kosm_bus_proto::{
@@ -71,7 +71,7 @@ impl AudioService {
         backend_pref: BackendPreference,
         silence_timeout_ns: u64,
     ) -> io::Result<Self> {
-        let rate = if cfg.sample_rate == 0 { KOSM_AUDIO_DEFAULT_RATE } else { cfg.sample_rate };
+        let rate = clamp_audio_rate(cfg.sample_rate, KOSM_AUDIO_DEFAULT_RATE);
         let channels = match cfg.channels {
             0 => KOSM_AUDIO_DEFAULT_CHANNELS,
             1 | 2 => cfg.channels,
@@ -141,6 +141,7 @@ impl AudioService {
         let doorbells = Arc::new([PipePair::new()?, PipePair::new()?]);
         let stop_pipe = Arc::new(PipePair::new()?);
         let ctrl_pipe = Arc::new(PipePair::new()?);
+        let pb_irq_pipe = Arc::new(PipePair::new()?);
         let ctrl_sync = Arc::new(ControlSync::new());
 
         let kq = AudioKqueue::new()?;
@@ -148,15 +149,19 @@ impl AudioService {
         kq.add_read(ctrl_pipe.read_fd(), TAG_CTRL)?;
         kq.add_read(doorbells[KOSM_AUDIO_QUEUE_PLAYBACK as usize].read_fd(), TAG_DB_PLAYBACK)?;
         kq.add_read(doorbells[KOSM_AUDIO_QUEUE_CAPTURE as usize].read_fd(), TAG_DB_CAPTURE)?;
+        kq.add_read(pb_irq_pipe.read_fd(), TAG_PB_IRQ)?;
 
         let clock = MonotonicClock::new();
         let now_ns = clock.now_ns();
         let render_state = Arc::new(PlaybackRenderState::new(
             Arc::clone(&shm),
             Arc::clone(&callbacks),
+            pb_irq_pipe,
             clock,
             rate,
             u32::from(channels),
+            cfg.initial_volume,
+            cfg.initial_muted,
         ));
 
         let w_shm = Arc::clone(&shm);
@@ -200,16 +205,20 @@ impl AudioService {
         }
     }
 
-    /// Reads and/or atomically updates the mixer volume (`0..=255`) and mute flag.
+    /// Reads and/or atomically updates the host-private mixer volume (`0..=255`) and mute flag.
+    /// Changes are mirrored one-way to BAR 4 `KosmAudioHeader` purely as informational state;
+    /// reads never consult guest-writable BAR 4 memory.
     pub fn mixer(&self, set: bool, level: u8, muted: bool) -> (u8, bool) {
-        let hdr = self.shm.audio_header();
         if set {
+            self.render_state.mixer_volume.store(u32::from(level), Ordering::Release);
+            self.render_state.mixer_muted.store(muted, Ordering::Release);
+            let hdr = self.shm.audio_header();
             hdr.mixer_volume.store(u32::from(level), Ordering::Release);
             hdr.mixer_muted.store(u32::from(muted), Ordering::Release);
             (level, muted)
         } else {
-            let vol = hdr.mixer_volume.load(Ordering::Acquire).min(KOSM_AUDIO_MAX_VOLUME) as u8;
-            let is_muted = hdr.mixer_muted.load(Ordering::Acquire) != 0;
+            let vol = self.render_state.mixer_volume.load(Ordering::Acquire).min(KOSM_AUDIO_MAX_VOLUME) as u8;
+            let is_muted = self.render_state.mixer_muted.load(Ordering::Acquire);
             (vol, is_muted)
         }
     }

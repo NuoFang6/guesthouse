@@ -24,13 +24,15 @@ use crate::export::{Show, ShowTold, Shown};
 use crate::guest_memory::GuestMemory;
 use crate::guest_ram::HostMem;
 use crate::own;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, OsString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The environment variable that names the dylib.
@@ -587,36 +589,63 @@ fn bundled() -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// The pipeline archive's path: the environment's; for the dylib beside this program with no
-/// variable, `kosm/kosm-pipelines.mtl4archive` in the app's support folder (`GUESTHOUSE_SUPPORT_DIR`,
-/// else `~/Library/Application Support/Guesthouse`), its folder made if need be; else none here
-/// (the dylib's own default). The dylib keeps its archives in the folder of that name without the
-/// extension (`kosm/kosm-pipelines/`), capped and cleaned by itself.
-fn archive(path: &std::ffi::OsStr) -> Option<CString> {
+/// Resolves and creates the pipeline archive directory before sandboxing, caching the archive
+/// path passed to `libkosm_host` so `start` never probes the filesystem outside the sandbox.
+pub fn prepare_archive(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    let (archive_path, dir) = resolve_archive(path);
+    if let Some(ref folder) = dir
+        && let Err(why) = std::fs::create_dir_all(folder)
+    {
+        eprintln!("pvg-host: kosm: no folder {} for the pipeline archive: {why}", folder.display());
+    }
+    let _ = ARCHIVE_CACHED.set(archive_path);
+    dir
+}
+
+static ARCHIVE_CACHED: OnceLock<Option<CString>> = OnceLock::new();
+
+fn resolve_archive(path: &std::ffi::OsStr) -> (Option<CString>, Option<PathBuf>) {
     if let Some(value) = guesthouse_helper_mac::environment::development(ENV_ARCHIVE) {
-        return CString::new(value.as_bytes()).ok();
+        let dir = (!value.is_empty()).then(|| Path::new(&value).parent().map(Path::to_path_buf)).flatten();
+        return (CString::new(value.as_bytes()).ok(), dir);
     }
     if guesthouse_helper_mac::environment::development(ENV).is_some()
         || bundled().is_none_or(|beside| beside.as_os_str() != path)
     {
-        return None;
+        let fallback = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Library/Caches/com.ruxn.guesthouse.pvg-host"));
+        return (None, fallback);
     }
-    let support = match guesthouse_helper_mac::environment::development("GUESTHOUSE_SUPPORT_DIR")
+    let Some(support) = guesthouse_helper_mac::environment::development("GUESTHOUSE_SUPPORT_DIR")
         .filter(|dir| !dir.is_empty())
-    {
-        Some(dir) => std::path::PathBuf::from(dir),
-        None => {
-            std::path::PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/Guesthouse")
-        }
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join("Library/Application Support/Guesthouse"))
+        })
+    else {
+        return (None, None);
     };
     let folder = support.join("kosm");
-    if let Err(why) = std::fs::create_dir_all(&folder) {
+    let cpath = CString::new(folder.join("kosm-pipelines.mtl4archive").as_os_str().as_bytes()).ok();
+    (cpath, Some(folder))
+}
+
+fn archive(path: &std::ffi::OsStr) -> Option<CString> {
+    if let Some(cached) = ARCHIVE_CACHED.get() {
+        return cached.clone();
+    }
+    let (cpath, dir) = resolve_archive(path);
+    if let Some(folder) = dir
+        && let Err(why) = std::fs::create_dir_all(&folder)
+    {
         eprintln!("pvg-host: kosm: no folder {} for the pipeline archive: {why}", folder.display());
     }
-    CString::new(folder.join("kosm-pipelines.mtl4archive").as_os_str().as_bytes()).ok()
+    cpath
 }
 
 /// The dylib's functions, once it is loaded and of this helper's interface.
+#[derive(Clone, Copy)]
 struct Symbols {
     start: StartFn,
     stop: StopFn,
@@ -639,24 +668,30 @@ struct Symbols {
     vdec_unbind: Option<VdecUnbindFn>,
 }
 
-/// Loads the dylib at `path` (again: the loader hands back the same one) and checks its interface.
+/// Loads the dylib at `path` (once per path; cached so post-sandbox `start` never calls `dlopen`)
+/// and checks its interface.
 fn load(path: &std::ffi::OsStr) -> Result<Symbols, String> {
-    let path = CString::new(path.as_bytes()).map_err(|_| "a dylib path with a NUL")?;
+    static LOADED: OnceLock<Mutex<HashMap<OsString, Symbols>>> = OnceLock::new();
+    let cache = LOADED.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&syms) = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(path) {
+        return Ok(syms);
+    }
+    let cpath = CString::new(path.as_bytes()).map_err(|_| "a dylib path with a NUL")?;
     // SAFETY: a NUL-terminated path; the handle is never closed (the dylib's threads and Metal's
     // stay with the process).
-    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if handle.is_null() {
         // SAFETY: dlerror's string is valid until the next dl call on this thread.
         let why = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned();
-        return Err(format!("dlopen {}: {why}", path.to_string_lossy()));
+        return Err(format!("dlopen {}: {why}", cpath.to_string_lossy()));
     }
     let abi: AbiFn = symbol(handle, c"kosm_host_abi")?;
     // SAFETY: kosm_host_abi takes nothing.
     let found = unsafe { abi() };
     if found != ABI {
-        return Err(format!("{} speaks interface {found}, this helper {ABI}", path.to_string_lossy()));
+        return Err(format!("{} speaks interface {found}, this helper {ABI}", cpath.to_string_lossy()));
     }
-    Ok(Symbols {
+    let syms = Symbols {
         start: symbol(handle, c"kosm_host_start")?,
         stop: symbol(handle, c"kosm_host_stop")?,
         stats: symbol(handle, c"kosm_host_stats")?,
@@ -668,7 +703,9 @@ fn load(path: &std::ffi::OsStr) -> Result<Symbols, String> {
         set_clock: symbol(handle, c"kosm_host_set_clock").ok(),
         vdec_bind: symbol(handle, c"kosm_host_vdec_bind_iosurface").ok(),
         vdec_unbind: symbol(handle, c"kosm_host_vdec_unbind_iosurface").ok(),
-    })
+    };
+    cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(path.to_os_string(), syms);
+    Ok(syms)
 }
 
 /// Returns the dylib's zero-copy vdec IOSurface bind/unbind hooks, if exported.
@@ -797,169 +834,4 @@ pub fn start(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_variable_wins_over_the_dylib_beside_and_empty_turns_kosmodrom_off() {
-        let beside = || Some(std::path::PathBuf::from("/App/Contents/Helpers/libkosm_host.dylib"));
-        assert_eq!(
-            choose(Some("/x/libkosm_host.dylib".into()), beside),
-            Some("/x/libkosm_host.dylib".into())
-        );
-        assert_eq!(choose(Some("".into()), beside), None);
-        assert_eq!(choose(None, beside), Some("/App/Contents/Helpers/libkosm_host.dylib".into()));
-        assert_eq!(choose(None, || None), None);
-    }
-
-    #[test]
-    fn a_dylib_that_does_not_load_is_not_offered() {
-        let why = check(std::ffi::OsStr::new("/nowhere/libkosm_host.dylib")).unwrap_err();
-        assert!(why.starts_with("dlopen /nowhere/libkosm_host.dylib"), "{why}");
-    }
-
-    #[test]
-    fn k_show_routes_storage_and_transfer_to_matching_slots() {
-        assert_eq!(show_format(115), Some(u32::from_be_bytes(*b"RGhA")));
-        assert_eq!(show_format(80), Some(u32::from_be_bytes(*b"BGRA")));
-        assert_eq!(show_format(0), None);
-        for fmt in [90, 94] {
-            assert_eq!(show_format(fmt), Some(crate::export::FORMAT_BGRA));
-            assert_eq!(show_format(fmt | (1 << 31)), Some(crate::export::FORMAT_L10R));
-        }
-        assert_eq!(show_format(80 | (1 << 31)), None);
-    }
-
-    #[test]
-    fn config_is_kosm_host_config() {
-        // kosm_host.h (ABI 2) on aarch64 and x86_64 macOS: retain_surface at 120 ends what every
-        // dylib reads (128 bytes), show at 128 is the display's, display at 136 the rest of it,
-        // owned_scanout_flags at 144, show_wait at 152, and hostmem_bytes at 160.
-        assert_eq!(std::mem::size_of::<Config>(), 168);
-        assert_eq!(std::mem::offset_of!(Config, hostmem_bytes), 160);
-        assert_eq!(std::mem::offset_of!(Config, show_wait), 152);
-        assert_eq!(std::mem::offset_of!(Config, owned_scanout_flags), 144);
-        assert_eq!(std::mem::offset_of!(Config, display), 136);
-        assert_eq!(std::mem::size_of::<DisplayEvent>(), 48);
-        assert_eq!(std::mem::offset_of!(DisplayEvent, glyph), 40);
-        assert_eq!(std::mem::offset_of!(Config, archive_path), 112);
-        assert_eq!(std::mem::offset_of!(Config, retain_surface), 120);
-        assert_eq!(std::mem::offset_of!(Config, show), 128);
-        assert_eq!(std::mem::offset_of!(Config, user), 48);
-        assert_eq!(std::mem::size_of::<Stats>(), 15 * 8);
-    }
-
-    #[test]
-    fn map_callback_handles_region_window_and_region_guest_hostmem_fallback() {
-        let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, 2 * HOST_PAGE);
-        let hostmem = HostMem::for_test(4 * HOST_PAGE);
-        let shared = Box::new(Shared {
-            memory: memory.clone(),
-            hostmem: Some(hostmem.clone()),
-            raise: Arc::new(|| {}),
-            export: None,
-            gate: Arc::new(Gate::default()),
-            taken: Arc::new(Taken::new()),
-        });
-        let user = &*shared as *const Shared as *mut c_void;
-
-        // REGION_WINDOW maps 16 KiB-aligned slices inside hostmem.
-        // SAFETY: `user` points to `shared` for the duration of the calls.
-        unsafe {
-            let p0 = map(user, 0, 0, REGION_WINDOW, 0, HOST_PAGE);
-            let p2 = map(user, 0, 0, REGION_WINDOW, 2 * HOST_PAGE, 2 * HOST_PAGE);
-            assert!(!p0.is_null());
-            assert!(!p2.is_null());
-            assert_eq!(p2 as usize - p0 as usize, (2 * HOST_PAGE) as usize);
-
-            // Reject unaligned, zero-size, out-of-bounds, and overflow REGION_WINDOW requests.
-            assert!(map(user, 0, 0, REGION_WINDOW, 0, 0).is_null());
-            assert!(map(user, 0, 0, REGION_WINDOW, 4096, HOST_PAGE).is_null());
-            assert!(map(user, 0, 0, REGION_WINDOW, 0, 4096).is_null());
-            assert!(map(user, 0, 0, REGION_WINDOW, 3 * HOST_PAGE, 2 * HOST_PAGE).is_null());
-            assert!(map(user, 0, 0, REGION_WINDOW, u64::MAX - HOST_PAGE + 1, HOST_PAGE).is_null());
-            assert!(map(user, 0, 0, 99, 0, HOST_PAGE).is_null());
-
-            // REGION_GUEST resolves guest RAM first, and falls back to hostmem when GPA is set.
-            let ram = map(user, 0, 0, REGION_GUEST, 0x1_0000_0000, HOST_PAGE);
-            assert!(!ram.is_null());
-            assert_ne!(ram, p0);
-
-            let bar_gpa = 0x80_0000_0000;
-            assert!(map(user, 0, 0, REGION_GUEST, bar_gpa, HOST_PAGE).is_null());
-            hostmem.set_gpa(bar_gpa);
-            let via_gpa = map(user, 0, 0, REGION_GUEST, bar_gpa + HOST_PAGE, HOST_PAGE);
-            assert_eq!(via_gpa as usize - p0 as usize, HOST_PAGE as usize);
-            assert!(map(user, 0, 0, REGION_GUEST, bar_gpa + 3 * HOST_PAGE, 2 * HOST_PAGE).is_null());
-
-            // Unmapping BAR 2 GPA (0) immediately disables the GPA fallback.
-            hostmem.set_gpa(0);
-            assert!(map(user, 0, 0, REGION_GUEST, bar_gpa, HOST_PAGE).is_null());
-        }
-
-        // Without hostmem, REGION_WINDOW returns null.
-        let without = Box::new(Shared {
-            memory,
-            hostmem: None,
-            raise: Arc::new(|| {}),
-            export: None,
-            gate: Arc::new(Gate::default()),
-            taken: Arc::new(Taken::new()),
-        });
-        let user_without = &*without as *const Shared as *mut c_void;
-        // SAFETY: `user_without` points to `without` for the duration of the call.
-        assert!(unsafe { map(user_without, 0, 0, REGION_WINDOW, 0, HOST_PAGE) }.is_null());
-    }
-
-    #[test]
-    fn running_set_clock_calls_optional_symbol_and_handles_absence() {
-        use std::sync::atomic::{AtomicI64, AtomicUsize};
-
-        static STOPPED: AtomicUsize = AtomicUsize::new(0);
-        static LAST_OFFSET: AtomicI64 = AtomicI64::new(0);
-
-        unsafe extern "C" fn fake_stop(_host: *mut c_void) {
-            STOPPED.fetch_add(1, Ordering::SeqCst);
-        }
-        unsafe extern "C" fn fake_set_clock(_host: *mut c_void, offset: i64) {
-            LAST_OFFSET.store(offset, Ordering::SeqCst);
-        }
-
-        let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, 32768);
-        let make_running = |set_clock: Option<SetClockFn>| {
-            let gate = Arc::new(Gate::default());
-            let shared = Box::new(Shared {
-                memory: memory.clone(),
-                hostmem: None,
-                raise: Arc::new(|| {}),
-                export: None,
-                gate: Arc::clone(&gate),
-                taken: Arc::new(Taken::new()),
-            });
-            Running {
-                host: ptr::dangling_mut(),
-                stop: fake_stop,
-                gpu_busy: None,
-                modes: None,
-                set_clock,
-                _shared: shared,
-                _doorbell: None,
-                _archive: None,
-                reporter: None,
-                gate,
-            }
-        };
-
-        let with_sym = make_running(Some(fake_set_clock));
-        assert!(with_sym.set_clock(0x55aa_1234_5678_9abc));
-        assert_eq!(LAST_OFFSET.load(Ordering::SeqCst), 0x55aa_1234_5678_9abcu64 as i64);
-        drop(with_sym);
-
-        let without_sym = make_running(None);
-        assert!(!without_sym.set_clock(0x1111_2222_3333_4444));
-        assert_eq!(LAST_OFFSET.load(Ordering::SeqCst), 0x55aa_1234_5678_9abcu64 as i64);
-        drop(without_sym);
-
-        assert_eq!(STOPPED.load(Ordering::SeqCst), 2);
-    }
-}
+mod tests;

@@ -12,7 +12,10 @@
 //!   the guest frees Ch 2 RX space (`prod_sleeping == 1`) or sends Ch 2 TX replies.
 
 use crate::HostCallbacks;
-use crate::shm::{Kqueue, PipePair, ShmRegion, UnixStreamListener, WakeFifo};
+use crate::shm::{
+    Kqueue, PipePair, ShmRegion, UnixStreamListener, WakeFifo, bump_private_epoch, shm_read_bytes,
+    shm_write_bytes,
+};
 use crate::vdec_bridge::VdecBridge;
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_BAR4_STREAM_SIZE, KOSM_BUS_RING_F_GUEST_TO_HOST, KOSM_BUS_RING_F_HOST_TO_GUEST,
@@ -31,10 +34,11 @@ use std::mem::size_of;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 
 const MAX_BURST_BYTES: usize = 1024 * 1024; // 1 MiB max burst per channel turn
+const STREAM_SCRATCH_BYTES: usize = 64 * 1024; // 64 KiB atomic SHM bounce buffer
 
 // kqueue udata tag space (non-overlapping ranges)
 const TAG_STOP: usize = 1;
@@ -50,11 +54,21 @@ struct BridgedChannel {
     client: Option<OwnedFd>,
     read_paused: bool,
     write_armed: bool,
+    // Host-private authoritative cursors and counters (never reloaded from BAR 4 SHM).
+    tx_tail: u64,
+    rx_head: u64,
+    tx_cons_batches: u64,
+    tx_cons_irqs: u64,
+    rx_prod_kicks: u64,
+    rx_prod_full: u64,
+    rx_cons_irqs: u64,
 }
 
 pub struct StreamService {
     shm: Arc<ShmRegion>,
     vdec: VdecBridge,
+    /// Per-channel host-private monotonic epoch counters (never reloaded from SHM).
+    epochs: Arc<[AtomicU32; KOSM_STREAM_CH_COUNT as usize]>,
     /// Per-queue doorbell pipes for shared stream queues (`0..10`, None for VDEC queues 6..7
     /// which route to `vdec.kick_write_fd()`).
     doorbells: Arc<[Option<PipePair>; KOSM_STREAM_NUM_QUEUES as usize]>,
@@ -122,11 +136,20 @@ impl StreamService {
                 client: None,
                 read_paused: false,
                 write_armed: false,
+                tx_tail: 0,
+                rx_head: 0,
+                tx_cons_batches: 0,
+                tx_cons_irqs: 0,
+                rx_prod_kicks: 0,
+                rx_prod_full: 0,
+                rx_cons_irqs: 0,
             });
         }
 
+        let epochs = Arc::new([const { AtomicU32::new(1) }; KOSM_STREAM_CH_COUNT as usize]);
         let worker_shm = Arc::clone(&shm);
         let worker_vdec_shm = Arc::clone(vdec.shm());
+        let worker_epochs = Arc::clone(&epochs);
         let worker_dbs = Arc::clone(&doorbells);
         let worker_stop = Arc::clone(&stop_pipe);
 
@@ -136,6 +159,7 @@ impl StreamService {
                 bridged,
                 stream_wake,
                 drop_space_wake,
+                worker_epochs,
                 worker_dbs,
                 worker_stop,
                 worker_shm,
@@ -144,7 +168,7 @@ impl StreamService {
             );
         })?;
 
-        Ok(Self { shm, vdec, doorbells, stop_pipe, worker: Some(worker) })
+        Ok(Self { shm, vdec, epochs, doorbells, stop_pipe, worker: Some(worker) })
     }
 
     #[inline]
@@ -193,8 +217,9 @@ impl StreamService {
             let rx = self.shm.ring_hdr_at(layout.rx_offset as usize);
             tx.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
             rx.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
-            tx.epoch.fetch_add(1, Ordering::AcqRel);
-            rx.epoch.fetch_add(1, Ordering::AcqRel);
+            let next_epoch = bump_private_epoch(&self.epochs[layout.channel_id as usize]);
+            tx.epoch.store(next_epoch, Ordering::Release);
+            rx.epoch.store(next_epoch, Ordering::Release);
         }
         self.vdec.reset();
     }
@@ -301,6 +326,7 @@ fn stream_worker_loop(
     mut bridged: Vec<BridgedChannel>,
     stream_wake: WakeFifo,
     drop_space_wake: WakeFifo,
+    epochs: Arc<[AtomicU32; KOSM_STREAM_CH_COUNT as usize]>,
     doorbells: Arc<[Option<PipePair>; KOSM_STREAM_NUM_QUEUES as usize]>,
     stop_pipe: Arc<PipePair>,
     shm: Arc<ShmRegion>,
@@ -308,6 +334,8 @@ fn stream_worker_loop(
     callbacks: Arc<HostCallbacks>,
 ) {
     let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 32];
+    let mut scratch = vec![0u8; STREAM_SCRATCH_BYTES];
+    let mut wake_cons_irqs = [0u64; KOSM_STREAM_CH_COUNT as usize];
 
     while let Ok(n) = kq.wait(&mut events) {
         let mut should_stop = false;
@@ -320,13 +348,13 @@ fn stream_worker_loop(
                 break;
             }
             if tag == TAG_STREAM_WAKE {
-                handle_stream_wake(&stream_wake, &shm, &vdec_shm, &callbacks);
+                handle_stream_wake(&stream_wake, &shm, &vdec_shm, &mut wake_cons_irqs, &callbacks);
                 continue;
             }
             if (TAG_LISTENER_BASE..TAG_CLIENT_BASE).contains(&tag) {
                 let ch = (tag - TAG_LISTENER_BASE) as u32;
                 if let Some(bc) = bridged.iter_mut().find(|b| b.ch == ch) {
-                    accept_bridged_clients(&kq, bc, &shm, &callbacks);
+                    accept_bridged_clients(&kq, bc, &epochs, &shm, &mut scratch, &callbacks);
                 }
                 continue;
             }
@@ -339,9 +367,9 @@ fn stream_worker_loop(
                         continue;
                     }
                     if ev.filter == libc::EVFILT_READ {
-                        pump_rx(&kq, bc, &shm, &callbacks);
+                        pump_rx(&kq, bc, &epochs, &shm, &mut scratch, &callbacks);
                     } else if ev.filter == libc::EVFILT_WRITE {
-                        pump_tx(&kq, bc, &shm, &callbacks);
+                        pump_tx(&kq, bc, &epochs, &shm, &mut scratch, &callbacks);
                     }
                 }
                 continue;
@@ -351,7 +379,16 @@ fn stream_worker_loop(
                 if let Some(ref pipe) = doorbells[q as usize] {
                     pipe.drain();
                 }
-                handle_stream_doorbell(&kq, q, &mut bridged, &drop_space_wake, &shm, &callbacks);
+                handle_stream_doorbell(
+                    &kq,
+                    q,
+                    &mut bridged,
+                    &epochs,
+                    &drop_space_wake,
+                    &shm,
+                    &mut scratch,
+                    &callbacks,
+                );
             }
         }
 
@@ -376,6 +413,7 @@ fn handle_stream_wake(
     wake_fifo: &WakeFifo,
     shm: &ShmRegion,
     vdec_shm: &ShmRegion,
+    wake_cons_irqs: &mut [u64; KOSM_STREAM_CH_COUNT as usize],
     callbacks: &HostCallbacks,
 ) {
     let mut ch_mask = 0u8;
@@ -411,17 +449,21 @@ fn handle_stream_wake(
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        rx_hdr.cons_irqs.fetch_add(1, Ordering::Relaxed);
+        wake_cons_irqs[ch as usize] = wake_cons_irqs[ch as usize].wrapping_add(1);
+        rx_hdr.cons_irqs.store(wake_cons_irqs[ch as usize], Ordering::Relaxed);
         callbacks.raise_msix(u32::from(layout.msix_vector));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_stream_doorbell(
     kq: &Kqueue,
     queue_id: u32,
     bridged: &mut [BridgedChannel],
+    epochs: &[AtomicU32; KOSM_STREAM_CH_COUNT as usize],
     drop_space_wake: &WakeFifo,
     shm: &ShmRegion,
+    scratch: &mut [u8],
     callbacks: &HostCallbacks,
 ) {
     let ch = queue_id / 2;
@@ -453,17 +495,18 @@ fn handle_stream_doorbell(
                     dekker_clear_sleeping(&rx_hdr.prod_sleeping);
                     let _ = kq.enable_read(client.as_raw_fd(), TAG_CLIENT_BASE + bc.ch as usize);
                 }
-                pump_rx(kq, bc, shm, callbacks);
+                pump_rx(kq, bc, epochs, shm, scratch, callbacks);
             }
         } else {
             // Guest produced TX ring bytes -> drain into host Unix socket.
-            pump_tx(kq, bc, shm, callbacks);
+            pump_tx(kq, bc, epochs, shm, scratch, callbacks);
         }
     }
 }
 
 fn set_bridged_host_conn(
     shm: &ShmRegion,
+    epochs: &[AtomicU32; KOSM_STREAM_CH_COUNT as usize],
     layout: &StreamChannelLayout,
     connected: bool,
     callbacks: &HostCallbacks,
@@ -473,12 +516,19 @@ fn set_bridged_host_conn(
     let rx = shm.ring_hdr_at(layout.rx_offset as usize);
     tx.svc_state_store_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, val, Ordering::Release);
     rx.svc_state_store_u32(KOSM_STREAM_STATE_HOST_CONN_OFF, val, Ordering::Release);
-    tx.epoch.fetch_add(1, Ordering::AcqRel);
-    rx.epoch.fetch_add(1, Ordering::AcqRel);
+    let next_epoch = bump_private_epoch(&epochs[layout.channel_id as usize]);
+    tx.epoch.store(next_epoch, Ordering::Release);
+    rx.epoch.store(next_epoch, Ordering::Release);
     callbacks.raise_msix(u32::from(layout.msix_vector));
 }
 
-fn disconnect_client(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &HostCallbacks) {
+fn disconnect_client(
+    kq: &Kqueue,
+    bc: &mut BridgedChannel,
+    epochs: &[AtomicU32; KOSM_STREAM_CH_COUNT as usize],
+    shm: &ShmRegion,
+    callbacks: &HostCallbacks,
+) {
     if let Some(old) = bc.client.take() {
         kq.delete_read(old.as_raw_fd());
         if bc.write_armed {
@@ -487,30 +537,45 @@ fn disconnect_client(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, call
         }
         bc.read_paused = false;
         drop(old);
-        set_bridged_host_conn(shm, &bc.layout, false, callbacks);
+        set_bridged_host_conn(shm, epochs, &bc.layout, false, callbacks);
     }
 }
 
-fn accept_bridged_clients(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &HostCallbacks) {
+fn accept_bridged_clients(
+    kq: &Kqueue,
+    bc: &mut BridgedChannel,
+    epochs: &[AtomicU32; KOSM_STREAM_CH_COUNT as usize],
+    shm: &ShmRegion,
+    scratch: &mut [u8],
+    callbacks: &HostCallbacks,
+) {
     while let Ok(Some(client_fd)) = bc.listener.accept_nonblocking() {
-        disconnect_client(kq, bc, shm, callbacks);
+        disconnect_client(kq, bc, epochs, shm, callbacks);
         if kq.add_read(client_fd.as_raw_fd(), TAG_CLIENT_BASE + bc.ch as usize).is_ok() {
             bc.client = Some(client_fd);
             bc.read_paused = false;
             bc.write_armed = false;
-            set_bridged_host_conn(shm, &bc.layout, true, callbacks);
+            set_bridged_host_conn(shm, epochs, &bc.layout, true, callbacks);
             // Immediately flush any guest TX bytes queued before the host client connected,
             // and pull any bytes already written by the client on connect.
-            pump_tx(kq, bc, shm, callbacks);
+            pump_tx(kq, bc, epochs, shm, scratch, callbacks);
             if bc.client.is_some() {
-                pump_rx(kq, bc, shm, callbacks);
+                pump_rx(kq, bc, epochs, shm, scratch, callbacks);
             }
         }
     }
 }
 
-/// Drains guest TX bytes from BAR 4 SHM directly into the connected Unix socket (`writev`).
-fn pump_tx(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &HostCallbacks) {
+/// Drains guest TX bytes from BAR 4 SHM via atomic copies into `scratch`, then writes
+/// them into the connected Unix socket.
+fn pump_tx(
+    kq: &Kqueue,
+    bc: &mut BridgedChannel,
+    epochs: &[AtomicU32; KOSM_STREAM_CH_COUNT as usize],
+    shm: &ShmRegion,
+    scratch: &mut [u8],
+    callbacks: &HostCallbacks,
+) {
     let tx_hdr = shm.ring_hdr_at(bc.layout.tx_offset as usize);
     let Some(client_fd) = bc.client.as_ref().map(AsRawFd::as_raw_fd) else {
         dekker_mark_sleeping(&tx_hdr.cons_sleeping);
@@ -527,7 +592,8 @@ fn pump_tx(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &Ho
     let mut sent_total = 0usize;
     loop {
         dekker_clear_sleeping(&tx_hdr.cons_sleeping);
-        let tail = tx_hdr.tail.load(Ordering::Relaxed);
+        // Use host-private TX tail cursor instead of reloading `tx_hdr.tail` from SHM.
+        let tail = bc.tx_tail;
         let head = tx_hdr.head.load(Ordering::Acquire);
         let avail = head.wrapping_sub(tail);
 
@@ -560,29 +626,32 @@ fn pump_tx(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &Ho
             break;
         }
 
-        let to_send = (avail as usize).min(MAX_BURST_BYTES - sent_total);
+        let to_send = (avail as usize).min(scratch.len()).min(MAX_BURST_BYTES - sent_total);
         let pos = (tail & mask) as usize;
         let first = to_send.min(cap - pos);
         let second = to_send - first;
 
         // SAFETY: `pos + first <= cap` and `second <= cap` inside `data_base[0..cap]`.
-        let iov = [
-            libc::iovec { iov_base: unsafe { data_base.add(pos) }.cast(), iov_len: first },
-            libc::iovec { iov_base: data_base.cast(), iov_len: second },
-        ];
-        let iov_cnt = if second > 0 { 2 } else { 1 };
+        unsafe {
+            shm_read_bytes(data_base.add(pos), &mut scratch[..first]);
+            if second > 0 {
+                shm_read_bytes(data_base, &mut scratch[first..to_send]);
+            }
+        }
 
-        // SAFETY: `iov` slices stay within the mapped SHM TX byte buffer; `client_fd` is valid.
-        let n = unsafe { libc::writev(client_fd, iov.as_ptr(), iov_cnt) };
+        // SAFETY: `scratch[..to_send]` is private readable memory and `client_fd` is valid.
+        let n = unsafe { libc::write(client_fd, scratch.as_ptr().cast(), to_send) };
         if n > 0 {
             let written = n as usize;
-            let new_tail = tail.wrapping_add(written as u64);
-            tx_hdr.tail.store(new_tail, Ordering::Release);
-            tx_hdr.cons_batches.fetch_add(1, Ordering::Relaxed);
+            bc.tx_tail = tail.wrapping_add(written as u64);
+            tx_hdr.tail.store(bc.tx_tail, Ordering::Release);
+            bc.tx_cons_batches = bc.tx_cons_batches.wrapping_add(1);
+            tx_hdr.cons_batches.store(bc.tx_cons_batches, Ordering::Relaxed);
             sent_total += written;
 
             if dekker_try_wake(&tx_hdr.prod_sleeping) && irq_try_fire(&tx_hdr.irq_state) {
-                tx_hdr.cons_irqs.fetch_add(1, Ordering::Relaxed);
+                bc.tx_cons_irqs = bc.tx_cons_irqs.wrapping_add(1);
+                tx_hdr.cons_irqs.store(bc.tx_cons_irqs, Ordering::Relaxed);
                 callbacks.raise_msix(u32::from(bc.layout.msix_vector));
             }
             continue;
@@ -598,17 +667,30 @@ fn pump_tx(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &Ho
                     break;
                 }
                 _ => {
-                    disconnect_client(kq, bc, shm, callbacks);
+                    disconnect_client(kq, bc, epochs, shm, callbacks);
                     break;
                 }
             }
+        }
+        // `write` returned 0: disarm EVFILT_WRITE to avoid a stuck-armed write event loop.
+        if bc.write_armed {
+            kq.delete_write(client_fd);
+            bc.write_armed = false;
         }
         break;
     }
 }
 
-/// Reads bytes from the connected Unix socket directly into the BAR 4 SHM RX ring (`readv`).
-fn pump_rx(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &HostCallbacks) {
+/// Reads bytes from the connected Unix socket into `scratch`, then atomically copies
+/// them into the BAR 4 SHM RX ring.
+fn pump_rx(
+    kq: &Kqueue,
+    bc: &mut BridgedChannel,
+    epochs: &[AtomicU32; KOSM_STREAM_CH_COUNT as usize],
+    shm: &ShmRegion,
+    scratch: &mut [u8],
+    callbacks: &HostCallbacks,
+) {
     let Some(client_fd) = bc.client.as_ref().map(AsRawFd::as_raw_fd) else {
         return;
     };
@@ -630,7 +712,8 @@ fn pump_rx(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &Ho
         }
 
         dekker_clear_sleeping(&rx_hdr.prod_sleeping);
-        let head = rx_hdr.head.load(Ordering::Relaxed);
+        // Use host-private RX head cursor instead of reloading `rx_hdr.head` from SHM.
+        let head = bc.rx_head;
         let tail = rx_hdr.tail.load(Ordering::Acquire);
         let used = head.wrapping_sub(tail);
         if used > cap as u64 {
@@ -649,7 +732,8 @@ fn pump_rx(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &Ho
             if head.wrapping_sub(tail2) < cap as u64 {
                 continue;
             }
-            rx_hdr.prod_full.fetch_add(1, Ordering::Relaxed);
+            bc.rx_prod_full = bc.rx_prod_full.wrapping_add(1);
+            rx_hdr.prod_full.store(bc.rx_prod_full, Ordering::Relaxed);
             if !bc.read_paused {
                 let _ = kq.disable_read(client_fd, TAG_CLIENT_BASE + bc.ch as usize);
                 bc.read_paused = true;
@@ -657,24 +741,25 @@ fn pump_rx(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &Ho
             break;
         }
 
-        let to_read = free.min(MAX_BURST_BYTES - recv_total);
-        let pos = (head & mask) as usize;
-        let first = to_read.min(cap - pos);
-        let second = to_read - first;
-
-        // SAFETY: `pos + first <= cap` and `second <= cap` inside `data_base[0..cap]`.
-        let iov = [
-            libc::iovec { iov_base: unsafe { data_base.add(pos) }.cast(), iov_len: first },
-            libc::iovec { iov_base: data_base.cast(), iov_len: second },
-        ];
-        let iov_cnt = if second > 0 { 2 } else { 1 };
-
-        // SAFETY: `iov` targets producer-owned unoccupied ring bytes in mapped SHM.
-        let n = unsafe { libc::readv(client_fd, iov.as_ptr(), iov_cnt) };
+        let to_read = free.min(scratch.len()).min(MAX_BURST_BYTES - recv_total);
+        // SAFETY: `scratch[..to_read]` is private writable memory and `client_fd` is valid.
+        let n = unsafe { libc::read(client_fd, scratch.as_mut_ptr().cast(), to_read) };
         if n > 0 {
             let read_bytes = n as usize;
-            rx_hdr.head.store(head.wrapping_add(read_bytes as u64), Ordering::Release);
-            rx_hdr.prod_kicks.fetch_add(1, Ordering::Relaxed);
+            let pos = (head & mask) as usize;
+            let first = read_bytes.min(cap - pos);
+            let second = read_bytes - first;
+            // SAFETY: `pos + first <= cap` and `second <= cap` inside `data_base[0..cap]`.
+            unsafe {
+                shm_write_bytes(data_base.add(pos), &scratch[..first]);
+                if second > 0 {
+                    shm_write_bytes(data_base, &scratch[first..read_bytes]);
+                }
+            }
+            bc.rx_head = head.wrapping_add(read_bytes as u64);
+            rx_hdr.head.store(bc.rx_head, Ordering::Release);
+            bc.rx_prod_kicks = bc.rx_prod_kicks.wrapping_add(1);
+            rx_hdr.prod_kicks.store(bc.rx_prod_kicks, Ordering::Relaxed);
             recv_total += read_bytes;
             continue;
         }
@@ -694,11 +779,12 @@ fn pump_rx(kq: &Kqueue, bc: &mut BridgedChannel, shm: &ShmRegion, callbacks: &Ho
     }
 
     if recv_total > 0 && irq_try_fire(&rx_hdr.irq_state) {
-        rx_hdr.cons_irqs.fetch_add(1, Ordering::Relaxed);
+        bc.rx_cons_irqs = bc.rx_cons_irqs.wrapping_add(1);
+        rx_hdr.cons_irqs.store(bc.rx_cons_irqs, Ordering::Relaxed);
         callbacks.raise_msix(u32::from(bc.layout.msix_vector));
     }
 
     if closed {
-        disconnect_client(kq, bc, shm, callbacks);
+        disconnect_client(kq, bc, epochs, shm, callbacks);
     }
 }

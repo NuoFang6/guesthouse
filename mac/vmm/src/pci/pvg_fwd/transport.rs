@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Unix socket framing, doorbell pipe helpers, and background RX loop for `pvg-fwd`.
 
-use std::io::{self, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::mem;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -16,6 +16,24 @@ use super::{
 use crate::mem::GuestMemory;
 use crate::pci::msi::MsiState;
 use crate::traits::IrqSink;
+
+pub(super) fn verify_peer_euid(stream: &UnixStream) -> io::Result<()> {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    // SAFETY: `stream` is a connected AF_UNIX socket and `euid`/`egid` are writable locals.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `geteuid` has no preconditions and never fails.
+    let my_uid = unsafe { libc::geteuid() };
+    if euid != my_uid {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("pvg-fwd: peer uid {euid} does not match expected uid {my_uid}"),
+        ));
+    }
+    Ok(())
+}
 
 pub(super) fn set_nosigpipe_socket(stream: &UnixStream) {
     #[cfg(target_os = "macos")]
@@ -185,20 +203,137 @@ impl PvgFwdShared {
     }
 }
 
-pub(super) fn pvg_fwd_reader_loop(rx: &mut UnixStream, shared: &PvgFwdShared) {
-    while let Ok(msg) = recv_msg_exact(rx) {
-        match msg.kind {
-            PVG_FWD_REPLY => {
-                let mut rep = shared.reply_lock.lock().unwrap();
-                rep.reply = msg.b;
-                rep.have_reply = true;
-                shared.reply_cv.notify_all();
+pub(super) fn create_rx_kqueue(rx_fd: RawFd, wake_fd: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: `kqueue()` allocates a new kernel event queue descriptor.
+    let kq_raw = unsafe { libc::kqueue() };
+    if kq_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `kq_raw` is a newly created kqueue descriptor.
+    let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+    // SAFETY: newly created kqueue descriptor.
+    if unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let reg = [
+        libc::kevent {
+            ident: rx_fd as usize,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD,
+            fflags: 0,
+            data: 0,
+            udata: ptr::null_mut(),
+        },
+        libc::kevent {
+            ident: wake_fd as usize,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD,
+            fflags: 0,
+            data: 0,
+            udata: ptr::null_mut(),
+        },
+    ];
+    // SAFETY: `reg` contains 2 valid `kevent` registrations.
+    if unsafe {
+        libc::kevent(kq.as_raw_fd(), reg.as_ptr(), reg.len() as libc::c_int, ptr::null_mut(), 0, ptr::null())
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(kq)
+}
+
+pub(super) fn pvg_fwd_reader_loop(kq: OwnedFd, rx: UnixStream, wake_read: OwnedFd, shared: &PvgFwdShared) {
+    let mut events =
+        [libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: ptr::null_mut() }; 4];
+    let mut buf = [0u8; PVG_FWD_MESSAGE_BYTES];
+    let mut filled = 0usize;
+
+    'outer: while !shared.shutting_down.load(Ordering::Acquire) {
+        // SAFETY: `events` is writable; NULL timeout blocks until socket data or shutdown wake.
+        let n = unsafe {
+            libc::kevent(
+                kq.as_raw_fd(),
+                ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                ptr::null(),
+            )
+        };
+        if n < 0 {
+            if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
             }
-            PVG_FWD_INTERRUPT if msg.arg < 32 => {
-                shared.raise_interrupt(msg.arg);
+            break;
+        }
+
+        let mut woke = false;
+        let mut rx_ready = false;
+        for ev in &events[..n as usize] {
+            let ident = ev.ident as RawFd;
+            if ident == wake_read.as_raw_fd() {
+                woke = true;
+            } else if ident == rx.as_raw_fd() {
+                rx_ready = true;
             }
-            _ => {}
+        }
+
+        if woke {
+            let mut drain = [0u8; 32];
+            // SAFETY: non-blocking drain of owned wake pipe read end.
+            while unsafe { libc::read(wake_read.as_raw_fd(), drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
+            if shared.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+        }
+
+        if rx_ready {
+            loop {
+                // Use per-call `MSG_DONTWAIT` so `rx` stays non-blocking without toggling
+                // `O_NONBLOCK` on the shared open file description used by `self.tx`.
+                // SAFETY: `buf[filled..]` is valid writable memory of length `32 - filled`.
+                let rc = unsafe {
+                    libc::recv(
+                        rx.as_raw_fd(),
+                        buf[filled..].as_mut_ptr().cast(),
+                        PVG_FWD_MESSAGE_BYTES - filled,
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if rc > 0 {
+                    filled += rc as usize;
+                    if filled == PVG_FWD_MESSAGE_BYTES {
+                        let msg = PvgFwdMessage::from_wire(&buf);
+                        filled = 0;
+                        match msg.kind {
+                            PVG_FWD_REPLY => {
+                                let mut rep = shared.reply_lock.lock().unwrap();
+                                rep.reply = msg.b;
+                                rep.have_reply = true;
+                                shared.reply_cv.notify_all();
+                            }
+                            PVG_FWD_INTERRUPT if msg.arg < 32 => {
+                                shared.raise_interrupt(msg.arg);
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if rc == 0 {
+                    break 'outer;
+                } else {
+                    let err = io::Error::last_os_error();
+                    match err.kind() {
+                        ErrorKind::Interrupted => continue,
+                        ErrorKind::WouldBlock => break,
+                        _ => break 'outer,
+                    }
+                }
+            }
         }
     }
-    shared.mark_lost();
+
+    if !shared.shutting_down.load(Ordering::Acquire) {
+        shared.mark_lost();
+    }
 }

@@ -37,6 +37,8 @@ const BALLOON_PAGE_SHIFT: u32 = 12;
 const BALLOON_PAGE_SIZE: usize = 1 << BALLOON_PAGE_SHIFT; // 4 KiB
 const SUBPAGES_PER_HOST_PAGE: usize = HOST_PAGE_SIZE / BALLOON_PAGE_SIZE; // 4 on Apple Silicon
 const FULL_HOST_PAGE_MASK: u8 = (1u8 << SUBPAGES_PER_HOST_PAGE) - 1; // 0x0f
+/// Maximum 4 KiB PFNs processed per inflate/deflate descriptor chain (64 KiB payload = 64 MiB).
+const MAX_BALLOON_PFNS_PER_REQ: usize = 16384;
 
 /// Quiescent multi-queue wake primitive for the balloon worker thread (0 idle wakeups/s).
 struct BalloonWake {
@@ -75,6 +77,11 @@ impl BalloonWake {
         self.stop.store(true, Ordering::Release);
         let _g = self.mu.lock().unwrap();
         self.cv.notify_all();
+    }
+
+    #[inline]
+    fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
     }
 
     fn wait_for_work(&self, queues: &[Virtqueue], mem: &GuestMemory) -> bool {
@@ -123,6 +130,7 @@ pub struct VirtioBalloonDevice {
     num_pages: AtomicU32,
     /// Actual number of 4 KiB balloon pages reported by the guest (`config + 0x04`).
     actual: AtomicU32,
+    failed: AtomicBool,
     counters: Arc<BalloonCounters>,
     active: Mutex<Option<ActiveBalloon>>,
 }
@@ -140,6 +148,7 @@ impl VirtioBalloonDevice {
         Self {
             num_pages: AtomicU32::new(0),
             actual: AtomicU32::new(0),
+            failed: AtomicBool::new(false),
             counters: Arc::new(BalloonCounters {
                 discarded_bytes: AtomicU64::new(0),
                 reported_bytes: AtomicU64::new(0),
@@ -255,14 +264,17 @@ impl VirtioDevice for VirtioBalloonDevice {
         let reporting_enabled = (ctx.features & VIRTIO_BALLOON_F_FREE_PAGE_REPORTING) != 0;
         let queues = ctx.queues;
 
-        let handle = thread::Builder::new()
-            .name("balloon-worker".to_string())
-            .spawn(move || {
-                balloon_worker(queues, worker_wake, mem, worker_interrupt, counters, reporting_enabled);
-            })
-            .ok();
-
-        *self.active.lock().unwrap() = Some(ActiveBalloon { wake, interrupt, thread: handle });
+        match thread::Builder::new().name("balloon-worker".to_string()).spawn(move || {
+            balloon_worker(queues, worker_wake, mem, worker_interrupt, counters, reporting_enabled);
+        }) {
+            Ok(handle) => {
+                *self.active.lock().unwrap() = Some(ActiveBalloon { wake, interrupt, thread: Some(handle) });
+            }
+            Err(err) => {
+                eprintln!("guesthouse-vmm: virtio-balloon failed to spawn worker thread: {err}");
+                self.failed.store(true, Ordering::Release);
+            }
+        }
     }
 
     fn notify_queue(&self, queue_idx: u16) {
@@ -273,6 +285,7 @@ impl VirtioDevice for VirtioBalloonDevice {
     }
 
     fn reset(&self) {
+        self.failed.store(false, Ordering::Release);
         let old = self.active.lock().unwrap().take();
         if let Some(mut active) = old {
             active.wake.request_stop();
@@ -282,6 +295,10 @@ impl VirtioDevice for VirtioBalloonDevice {
         }
         self.actual.store(0, Ordering::Release);
         self.counters.inflated_4k_pages.store(0, Ordering::Release);
+    }
+
+    fn needs_reset(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
     }
 }
 
@@ -303,58 +320,74 @@ fn balloon_worker(
 
     while wake.wait_for_work(&queues, &mem) {
         // Queue 0: inflateq
-        if let Some(q) = queues.get_mut(usize::from(QUEUE_INFLATE))
+        if !wake.is_stopped()
+            && let Some(q) = queues.get_mut(usize::from(QUEUE_INFLATE))
             && q.ready
         {
             let old_used = q.next_used;
-            let mut processed = 0u32;
-            while let Some(chain) = q.pop_avail(&mem) {
-                let discarded = handle_inflate(&chain, &mem, &mut inflated_pages, &mut inflated_4k_count);
-                if discarded > 0 {
-                    counters.discarded_bytes.fetch_add(discarded as u64, Ordering::Relaxed);
-                }
-                counters.inflated_4k_pages.store(inflated_4k_count, Ordering::Relaxed);
-                q.push_used_no_notify(&mem, chain.head, 0);
-                processed += 1;
-            }
+            let max_batch = q.max_batch_size();
+            let processed = q.drain_avail_bounded(
+                &mem,
+                max_batch,
+                || wake.is_stopped(),
+                |q, chain| {
+                    let discarded =
+                        handle_inflate(&chain, &mem, &mut inflated_pages, &mut inflated_4k_count, &wake);
+                    if discarded > 0 {
+                        counters.discarded_bytes.fetch_add(discarded as u64, Ordering::Relaxed);
+                    }
+                    counters.inflated_4k_pages.store(inflated_4k_count, Ordering::Relaxed);
+                    q.push_used_no_notify(&mem, chain.head, 0);
+                },
+            );
             if processed > 0 && q.should_notify_since(&mem, old_used) {
                 interrupt.notify_queue(QUEUE_INFLATE);
             }
         }
 
         // Queue 1: deflateq
-        if let Some(q) = queues.get_mut(usize::from(QUEUE_DEFLATE))
+        if !wake.is_stopped()
+            && let Some(q) = queues.get_mut(usize::from(QUEUE_DEFLATE))
             && q.ready
         {
             let old_used = q.next_used;
-            let mut processed = 0u32;
-            while let Some(chain) = q.pop_avail(&mem) {
-                handle_deflate(&chain, &mem, &mut inflated_pages, &mut inflated_4k_count);
-                counters.inflated_4k_pages.store(inflated_4k_count, Ordering::Relaxed);
-                q.push_used_no_notify(&mem, chain.head, 0);
-                processed += 1;
-            }
+            let max_batch = q.max_batch_size();
+            let processed = q.drain_avail_bounded(
+                &mem,
+                max_batch,
+                || wake.is_stopped(),
+                |q, chain| {
+                    handle_deflate(&chain, &mem, &mut inflated_pages, &mut inflated_4k_count, &wake);
+                    counters.inflated_4k_pages.store(inflated_4k_count, Ordering::Relaxed);
+                    q.push_used_no_notify(&mem, chain.head, 0);
+                },
+            );
             if processed > 0 && q.should_notify_since(&mem, old_used) {
                 interrupt.notify_queue(QUEUE_DEFLATE);
             }
         }
 
         // Queue 2: reporting_vq (free-page reporting)
-        if reporting_enabled
+        if !wake.is_stopped()
+            && reporting_enabled
             && let Some(q) = queues.get_mut(usize::from(QUEUE_REPORTING))
             && q.ready
         {
             let old_used = q.next_used;
-            let mut processed = 0u32;
-            while let Some(chain) = q.pop_avail(&mem) {
-                let discarded = handle_free_page_reporting(&chain, &mem);
-                if discarded > 0 {
-                    counters.discarded_bytes.fetch_add(discarded as u64, Ordering::Relaxed);
-                    counters.reported_bytes.fetch_add(discarded as u64, Ordering::Relaxed);
-                }
-                q.push_used_no_notify(&mem, chain.head, 0);
-                processed += 1;
-            }
+            let max_batch = q.max_batch_size();
+            let processed = q.drain_avail_bounded(
+                &mem,
+                max_batch,
+                || wake.is_stopped(),
+                |q, chain| {
+                    let discarded = handle_free_page_reporting(&chain, &mem, &wake);
+                    if discarded > 0 {
+                        counters.discarded_bytes.fetch_add(discarded as u64, Ordering::Relaxed);
+                        counters.reported_bytes.fetch_add(discarded as u64, Ordering::Relaxed);
+                    }
+                    q.push_used_no_notify(&mem, chain.head, 0);
+                },
+            );
             if processed > 0 && q.should_notify_since(&mem, old_used) {
                 interrupt.notify_queue(QUEUE_REPORTING);
             }
@@ -371,23 +404,36 @@ fn handle_inflate(
     mem: &GuestMemory,
     inflated_pages: &mut BTreeMap<u64, u8>,
     inflated_4k_count: &mut u64,
+    wake: &BalloonWake,
 ) -> usize {
     let host_mask = !((HOST_PAGE_SIZE as u64) - 1);
     let mut newly_full: Vec<u64> = Vec::new();
     let mut buf = [0u8; 1024];
+    let mut pfns_seen = 0usize;
 
-    for desc in &chain.descs {
+    'descs: for desc in &chain.descs {
+        if wake.is_stopped() || pfns_seen >= MAX_BALLOON_PFNS_PER_REQ {
+            break;
+        }
         if desc.write || desc.len < 4 {
             continue;
         }
-        let usable_len = (desc.len as usize) & !3;
+        let rem_bytes = (MAX_BALLOON_PFNS_PER_REQ - pfns_seen) * 4;
+        let usable_len = ((desc.len as usize) & !3).min(rem_bytes);
         let mut offset = 0usize;
         while offset < usable_len {
+            if wake.is_stopped() {
+                break 'descs;
+            }
             let chunk = (usable_len - offset).min(buf.len());
-            if mem.read_bytes(desc.addr.wrapping_add(offset as u64), &mut buf[..chunk]).is_none() {
+            let Some(gpa) = desc.addr.checked_add(offset as u64) else {
+                break;
+            };
+            if mem.read_bytes(gpa, &mut buf[..chunk]).is_none() {
                 break;
             }
             for raw in buf[..chunk].as_chunks::<4>().0 {
+                pfns_seen += 1;
                 let pfn = u32::from_le_bytes(*raw);
                 let gpa = u64::from(pfn) << BALLOON_PAGE_SHIFT;
                 if mem.checked_offset(gpa, BALLOON_PAGE_SIZE).is_none() {
@@ -446,22 +492,35 @@ fn handle_deflate(
     mem: &GuestMemory,
     inflated_pages: &mut BTreeMap<u64, u8>,
     inflated_4k_count: &mut u64,
+    wake: &BalloonWake,
 ) {
     let host_mask = !((HOST_PAGE_SIZE as u64) - 1);
     let mut buf = [0u8; 1024];
+    let mut pfns_seen = 0usize;
 
-    for desc in &chain.descs {
+    'descs: for desc in &chain.descs {
+        if wake.is_stopped() || pfns_seen >= MAX_BALLOON_PFNS_PER_REQ {
+            break;
+        }
         if desc.write || desc.len < 4 {
             continue;
         }
-        let usable_len = (desc.len as usize) & !3;
+        let rem_bytes = (MAX_BALLOON_PFNS_PER_REQ - pfns_seen) * 4;
+        let usable_len = ((desc.len as usize) & !3).min(rem_bytes);
         let mut offset = 0usize;
         while offset < usable_len {
+            if wake.is_stopped() {
+                break 'descs;
+            }
             let chunk = (usable_len - offset).min(buf.len());
-            if mem.read_bytes(desc.addr.wrapping_add(offset as u64), &mut buf[..chunk]).is_none() {
+            let Some(gpa) = desc.addr.checked_add(offset as u64) else {
+                break;
+            };
+            if mem.read_bytes(gpa, &mut buf[..chunk]).is_none() {
                 break;
             }
             for raw in buf[..chunk].as_chunks::<4>().0 {
+                pfns_seen += 1;
                 let pfn = u32::from_le_bytes(*raw);
                 let gpa = u64::from(pfn) << BALLOON_PAGE_SHIFT;
                 let host_gpa = gpa & host_mask;
@@ -484,9 +543,12 @@ fn handle_deflate(
 
 /// Process a `reporting_vq` descriptor chain of free physical RAM blocks, aligning each
 /// block inward to 16 KiB Apple Silicon host pages inside [`GuestMemory::discard_range`].
-fn handle_free_page_reporting(chain: &DescriptorChain, mem: &GuestMemory) -> usize {
+fn handle_free_page_reporting(chain: &DescriptorChain, mem: &GuestMemory, wake: &BalloonWake) -> usize {
     let mut total_discarded = 0usize;
     for desc in &chain.descs {
+        if wake.is_stopped() {
+            break;
+        }
         if desc.len == 0 {
             continue;
         }
@@ -699,5 +761,66 @@ mod tests {
         bus.reset_all();
         assert_eq!(balloon.actual_pages(), 0);
         assert_eq!(balloon.inflated_4k_pages(), 0);
+    }
+
+    #[test]
+    fn virtio_balloon_reset_terminates_cleanly_under_continuous_ring_flood() {
+        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * HOST_PAGE_SIZE).unwrap());
+        let irq = Arc::new(FakeIrqSink::new());
+        let balloon = Arc::new(VirtioBalloonDevice::new());
+        let bdf = PciBdf::new(0, 7, 0);
+        let pci = Arc::new(VirtioPciDevice::new(bdf, balloon, mem.clone(), irq));
+        let bus = Arc::new(PciBus::new());
+        bus.add_device(pci).unwrap();
+
+        let ecam = bus.ecam_device();
+        let mmio64 = bus.mmio64_device();
+        ecam.write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
+        let rel = bus.mapped_bar_ipa(bdf, 4).unwrap() - PCIE_MMIO64_BASE;
+
+        mmio64.write(rel + 0x14, 1, 0x03);
+        mmio64.write(rel + 0x08, 4, 1);
+        mmio64.write(rel + 0x0c, 4, 1);
+        mmio64.write(rel + 0x14, 1, 0x0b);
+
+        let q0 = TestQueueLayout::new(RAM_BASE, 16);
+        mmio64.write(rel + 0x16, 2, 0);
+        mmio64.write(rel + 0x18, 2, u64::from(q0.size));
+        mmio64.write(rel + 0x20, 8, q0.desc);
+        mmio64.write(rel + 0x28, 8, q0.avail);
+        mmio64.write(rel + 0x30, 8, q0.used);
+        mmio64.write(rel + 0x1c, 2, 1);
+        mmio64.write(rel + 0x14, 1, 0x0f);
+
+        // Oversized descriptor (u32::MAX) pointing at RAM_BASE + 0x8000, repeatedly fed in a tight loop.
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&(RAM_BASE + 0x8000).to_le_bytes());
+        raw[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        mem.write_bytes(q0.desc, &raw).unwrap();
+        for slot in 0..16u64 {
+            mem.write_bytes(q0.avail + 4 + 2 * slot, &0u16.to_le_bytes()).unwrap();
+        }
+
+        let stop_flood = Arc::new(AtomicBool::new(false));
+        let flood_mem = Arc::clone(&mem);
+        let flood_flag = Arc::clone(&stop_flood);
+        let flooder = thread::spawn(move || {
+            let mut idx = 0u16;
+            while !flood_flag.load(Ordering::Relaxed) {
+                idx = idx.wrapping_add(1);
+                let _ = flood_mem.write_bytes(q0.avail + 2, &idx.to_le_bytes());
+            }
+        });
+
+        mmio64.write(rel + 0x1000, 2, u64::from(QUEUE_INFLATE));
+        thread::sleep(Duration::from_millis(5));
+
+        let t0 = Instant::now();
+        bus.reset_all();
+        let elapsed = t0.elapsed();
+
+        stop_flood.store(true, Ordering::Relaxed);
+        flooder.join().unwrap();
+        assert!(elapsed < Duration::from_secs(1), "virtio-balloon reset stalled under flood: {elapsed:?}");
     }
 }

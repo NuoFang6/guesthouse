@@ -227,18 +227,6 @@ pub(super) fn open_udp_bound(host_port: u16) -> io::Result<(OwnedFd, u16)> {
     set_cloexec(fd.as_raw_fd())?;
     set_nonblock(fd.as_raw_fd())?;
 
-    let one: libc::c_int = 1;
-    // SAFETY: `one` is a valid `c_int`.
-    unsafe {
-        let _ = libc::setsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_REUSEADDR,
-            (&one as *const libc::c_int).cast(),
-            size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
-
     // SAFETY: zeroed sockaddr_in is valid.
     let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     sa.sin_len = size_of::<libc::sockaddr_in>() as u8;

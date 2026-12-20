@@ -12,6 +12,11 @@ use super::{host_counter_ticks, mach_ticks_to_ns};
 use crate::psci::PsciCoordinator;
 use crate::traits::{AccelStats, VcpuAccelStats, VcpuExitCounts, VmStatus};
 
+/// Default bounded deadline for [`VmSyncState::stop`] before returning an error if a vCPU is
+/// wedged inside a slow/blocking handler.
+pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const STOP_REKICK_INTERVAL: Duration = Duration::from_millis(50);
+
 struct PauseState {
     paused: bool,
     paused_at_ticks: u64,
@@ -244,29 +249,67 @@ impl VmSyncState {
         true
     }
 
-    /// Synchronously pause all vCPUs and anchor the paused timestamp.
+    /// Synchronously pause all vCPUs and anchor the paused timestamp, failing cleanly if any
+    /// vCPU does not park within [`DEFAULT_STOP_TIMEOUT`].
     pub fn stop(&self, psci: &PsciCoordinator) -> Result<(), String> {
+        self.stop_with_timeout(psci, DEFAULT_STOP_TIMEOUT)
+    }
+
+    /// Synchronously pause all vCPUs within `timeout`, periodically re-kicking running vCPUs.
+    ///
+    /// If any vCPU fails to park before `timeout` elapses, rolls back the pause request,
+    /// resumes any already-parked vCPUs, and returns `Err(...)` instead of wedging callers.
+    pub fn stop_with_timeout(&self, psci: &PsciCoordinator, timeout: Duration) -> Result<(), String> {
         {
             let mut st = self.pause.lock().unwrap();
             if st.paused {
-                return Ok(());
+                let all_parked = (0..self.num_vcpus as usize).all(|i| st.parked[i] || st.exited[i]);
+                if all_parked {
+                    return Ok(());
+                }
+            } else {
+                st.paused = true;
+                st.paused_at_ticks = host_counter_ticks();
+                self.pause_requested.store(true, Ordering::Release);
             }
-            st.paused = true;
-            st.paused_at_ticks = host_counter_ticks();
-            self.pause_requested.store(true, Ordering::Release);
         }
 
-        self.kick_all_vcpus();
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.kick_all_vcpus();
 
-        let mut st = self.pause.lock().unwrap();
-        while st.paused && !psci.is_shutting_down() {
+            let mut st = self.pause.lock().unwrap();
             let all_parked = (0..self.num_vcpus as usize).all(|i| st.parked[i] || st.exited[i]);
             if all_parked {
-                break;
+                return Ok(());
             }
-            st = self.parked_cvar.wait(st).unwrap();
+            if !st.paused || psci.is_shutting_down() {
+                return Err("VM is shutting down or pause was canceled".to_string());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let stuck: Vec<usize> =
+                    (0..self.num_vcpus as usize).filter(|&i| !st.parked[i] && !st.exited[i]).collect();
+                st.paused = false;
+                self.pause_requested.store(false, Ordering::Release);
+                self.resume_cvar.notify_all();
+                return Err(format!(
+                    "timed out after {}ms waiting for vCPUs {:?} to park",
+                    timeout.as_millis(),
+                    stuck
+                ));
+            }
+            let wait_for = deadline.saturating_duration_since(now).min(STOP_REKICK_INTERVAL);
+            let (next_st, _) = self.parked_cvar.wait_timeout(st, wait_for).unwrap();
+            st = next_st;
+            let all_parked = (0..self.num_vcpus as usize).all(|i| st.parked[i] || st.exited[i]);
+            if all_parked {
+                return Ok(());
+            }
+            if !st.paused || psci.is_shutting_down() {
+                return Err("VM is shutting down or pause was canceled".to_string());
+            }
         }
-        Ok(())
     }
 
     /// Resume all paused vCPUs, adjusting `vtimer_offset` so guest monotonic time did not jump.

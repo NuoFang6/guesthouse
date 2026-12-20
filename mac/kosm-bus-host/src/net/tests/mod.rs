@@ -2,13 +2,14 @@
 //! Unit and integration tests for `NetService`, BAR 4 SHM rings, GSO, DHCPv4, ARP, and local ICMP.
 
 mod nat;
+mod security;
 
 use super::*;
 use crate::net::dhcp_dns::{
     DHCP_CLIENT_PORT, DHCP_SERVER_PORT, DNS_IPV4, ETH_HLEN, ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, GUEST_IPV4,
     GW_IPV4, GW_MAC, IPPROTO_ICMP, IPPROTO_TCP, MASK_IPV4, build_ipv4_icmp_frame, build_ipv4_udp_frame,
 };
-use crate::net::ring::{TxFrameMeta, align_arena_len, alloc_arena_slot, segment_gso_frame};
+use crate::net::ring::{TxDrainAction, TxFrameMeta, align_arena_len, alloc_arena_slot, segment_gso_frame};
 use crate::{NetGuestFwd, RaiseMsixHandler};
 use guesthouse_kosm_bus_proto::{
     KOSM_NET_DESC_F_DATA_VALID, KOSM_NET_DESC_F_GSO_TCPV4, KOSM_NET_DESC_F_GSO_TCPV6,
@@ -251,8 +252,12 @@ fn ring_wraparound_and_malformed_bounds() {
 
     let mut scratch = Vec::new();
     let mut seen = 0usize;
-    let drained = rings.drain_tx(&mut scratch, |_, _| seen += 1);
+    let (drained, stopped) = rings.drain_tx(&mut scratch, |_, _| {
+        seen += 1;
+        TxDrainAction::Consumed
+    });
     assert_eq!(drained, 3);
+    assert!(!stopped);
     assert_eq!(seen, 0);
     assert_eq!(tx0_ctrl.drops.load(Ordering::Acquire), 3);
     assert_eq!(tx0_hdr.tail.load(Ordering::Acquire), 3);
@@ -276,12 +281,14 @@ fn gso_tcpv4_and_tcpv6_segmentation() {
 
     let mut seg_buf = Vec::new();
     let mut segs: Vec<Vec<u8>> = Vec::new();
-    segment_gso_frame(
+    let n4 = segment_gso_frame(
         &v4,
         TxFrameMeta { flags: KOSM_NET_DESC_F_GSO_TCPV4, gso_size: 1000 },
         &mut seg_buf,
         |s| segs.push(s.to_vec()),
-    );
+    )
+    .expect("valid IPv4 GSO");
+    assert_eq!(n4, 4);
     assert_eq!(segs.len(), 4);
     assert_eq!(segs[0].len(), 54 + 1000);
     assert_eq!(segs[3].len(), 54 + 446);
@@ -303,12 +310,14 @@ fn gso_tcpv4_and_tcpv6_segmentation() {
     v6[54 + 12] = 0x50;
     v6[54 + 13] = 0x18; // ACK | PSH
     let mut segs6: Vec<Vec<u8>> = Vec::new();
-    segment_gso_frame(
+    let n6 = segment_gso_frame(
         &v6,
         TxFrameMeta { flags: KOSM_NET_DESC_F_GSO_TCPV6, gso_size: 1200 },
         &mut seg_buf,
         |s| segs6.push(s.to_vec()),
-    );
+    )
+    .expect("valid IPv6 GSO");
+    assert_eq!(n6, 3);
     assert_eq!(segs6.len(), 3);
     assert_eq!(u16::from_be_bytes([segs6[0][18], segs6[0][19]]), 1220);
     assert_eq!(u16::from_be_bytes([segs6[2][18], segs6[2][19]]), 120);

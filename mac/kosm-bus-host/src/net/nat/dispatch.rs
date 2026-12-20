@@ -6,36 +6,54 @@ use super::smol::BUF_POOL_CAP;
 use super::sockets::TcpTarget;
 use super::tcp::TcpFourTuple;
 use crate::net::dhcp_dns::{
-    DNS_IPV4, DNS_IPV6_ULA, DNS_PORT, ETH_HLEN, ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, GW_IPV4, GW_IPV6_LL,
-    GW_IPV6_ULA, GW_MAC, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP, PmtudAction,
+    DNS_IPV4, DNS_IPV6_ULA, DNS_PORT, ETH_HLEN, ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, GUEST_IPV4, GW_IPV4,
+    GW_IPV6_LL, GW_IPV6_ULA, GW_MAC, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP, PmtudAction,
     build_ipv4_icmp_frame, build_ipv6_icmp_frame, check_dgram_pmtud, handle_arp, handle_dhcpv4,
-    handle_ipv6_ndisc, is_blocked_outbound_ip, is_frame_to_host_loopback,
+    handle_ipv6_ndisc,
 };
-use crate::net::ring::segment_gso_frame;
+use crate::net::ring::{MAX_BATCH_SEGMENTS, TxDrainAction, segment_gso_frame, validate_gso_segment_count};
 use smoltcp::wire::EthernetAddress;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 
 impl NetEngine {
-    pub(super) fn drain_guest_tx_batch(&mut self) -> usize {
+    pub(crate) fn drain_guest_tx_batch(&mut self) -> usize {
         // Temporarily swap scratch vectors out so `drain_tx` closure can borrow `&mut self`.
         let mut tx_scratch = std::mem::take(&mut self.tx_scratch);
         let mut seg_scratch = std::mem::take(&mut self.seg_scratch);
         let mut frames: Vec<Vec<u8>> = Vec::new();
         let mut pool = std::mem::take(&mut self.dev.buf_pool);
+        let stats = &self.stats;
 
-        let drained = self.dev.tx_sink.rings.drain_tx(&mut tx_scratch, |frame, meta| {
-            segment_gso_frame(frame, meta, &mut seg_scratch, |seg| {
+        let (drained, hit_stop) = self.dev.tx_sink.rings.drain_tx(&mut tx_scratch, |frame, meta| {
+            let needed = match validate_gso_segment_count(frame, meta) {
+                Ok(n) => n,
+                Err(_) => {
+                    stats.gso_drops.fetch_add(1, Ordering::Relaxed);
+                    return TxDrainAction::DropInvalid;
+                }
+            };
+            if !frames.is_empty() && frames.len().saturating_add(needed) > MAX_BATCH_SEGMENTS {
+                return TxDrainAction::StopBatch;
+            }
+            if segment_gso_frame(frame, meta, &mut seg_scratch, |seg| {
                 let mut b = pool.pop().unwrap_or_else(|| Vec::with_capacity(seg.len()));
                 b.clear();
                 b.extend_from_slice(seg);
                 frames.push(b);
-            });
+            })
+            .is_err()
+            {
+                stats.gso_drops.fetch_add(1, Ordering::Relaxed);
+                return TxDrainAction::DropInvalid;
+            }
+            TxDrainAction::Consumed
         });
 
         self.dev.buf_pool = pool;
         self.tx_scratch = tx_scratch;
         self.seg_scratch = seg_scratch;
+        self.tx_batch_truncated = hit_stop;
 
         for frame in frames {
             self.process_guest_frame(&frame);
@@ -60,7 +78,9 @@ impl NetEngine {
         match ethertype {
             ETH_P_ARP => {
                 let old_mac = self.guest_mac;
-                if let Some(reply) = handle_arp(frame, &mut self.guest_mac, &self.guest_fwd_ips) {
+                if let Some(reply) =
+                    handle_arp(frame, &mut self.guest_mac, &self.guest_fwd_ips, &mut self.egress)
+                {
                     self.dev.tx_sink.send_frame(&reply);
                 }
                 self.refresh_guest_neighbor(self.guest_mac != old_mac);
@@ -86,7 +106,7 @@ impl NetEngine {
         let dst_ip = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
         let l4 = &ip[ihl..ip_len];
 
-        // 1. Built-in DHCPv4 server (UDP 68 -> 67): always allowed.
+        // 1. Built-in DHCPv4 server (UDP 68 -> 67): always allowed (src_ip may be 0.0.0.0).
         if ip_proto == IPPROTO_UDP && l4.len() >= 8 {
             let src_port = u16::from_be_bytes([l4[0], l4[1]]);
             let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
@@ -105,7 +125,17 @@ impl NetEngine {
                 }
                 return;
             }
-            // 2. Built-in DNS UDP proxy (10.0.2.3:53): always allowed.
+        }
+
+        // Reject spoofed guest source IPv4 addresses on all non-DHCP traffic.
+        if src_ip != GUEST_IPV4 {
+            return;
+        }
+
+        // 2. Built-in DNS UDP proxy (10.0.2.3:53): strictly wire-validated before forwarding.
+        if ip_proto == IPPROTO_UDP && l4.len() >= 8 {
+            let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+            let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
             if dst_ip == DNS_IPV4 && dst_port == DNS_PORT {
                 let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]])).min(l4.len());
                 if udp_len > 8 {
@@ -115,7 +145,7 @@ impl NetEngine {
             }
         }
 
-        // 3. Explicit guest_fwds (TCP -> Unix socket): checked BEFORE host-loopback filter!
+        // 3. Explicit guest_fwds (TCP -> Unix socket): checked BEFORE outbound egress filter!
         if ip_proto == IPPROTO_TCP && l4.len() >= 20 {
             let src_port = u16::from_be_bytes([l4[0], l4[1]]);
             let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
@@ -137,20 +167,7 @@ impl NetEngine {
             }
         }
 
-        // 4. Strict host-loopback=off frame guard (127.0.0.0/8, 0.0.0.0/8).
-        if !self.host_loopback && is_frame_to_host_loopback(frame) {
-            self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-
-        // 5. Datagram PMTUD enforcement when link MTU > 1500.
-        if let PmtudAction::Drop(reply) = check_dgram_pmtud(frame, self.mtu, &mut self.ip_id) {
-            if let Some(icmp_frame) = reply {
-                self.dev.tx_sink.send_frame(&icmp_frame);
-            }
-            return;
-        }
-
+        // 4. Control-plane & active session handlers before general outbound egress filtering.
         match ip_proto {
             IPPROTO_TCP if l4.len() >= 20 => {
                 let src_port = u16::from_be_bytes([l4[0], l4[1]]);
@@ -168,15 +185,13 @@ impl NetEngine {
                     return;
                 }
 
-                // TCP DNS proxy on 10.0.2.3:53
+                // Wire-validated TCP DNS proxy on 10.0.2.3:53.
                 if dst_ip == DNS_IPV4 && dst_port == DNS_PORT {
-                    if let Some(target) = self.upstream_dns_tcp_target() {
-                        self.handle_guest_tcp_frame(frame, l4, tuple, target);
-                    }
+                    self.handle_guest_dns_tcp_frame(frame, l4, tuple);
                     return;
                 }
 
-                if is_blocked_outbound_ip(IpAddr::V4(dst_ip), self.host_loopback) {
+                if self.egress.is_blocked_v4(dst_ip) {
                     self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
@@ -193,13 +208,21 @@ impl NetEngine {
                 }
                 let payload = &l4[8..udp_len];
 
-                // Check hostfwd UDP reply (guest -> 10.0.2.2:ephemeral_port)
+                // Check hostfwd UDP reply (guest -> 10.0.2.2:ephemeral_port).
                 if dst_ip == GW_IPV4 && self.try_send_hostfwd_udp_reply(dst_port, payload) {
                     return;
                 }
 
-                if is_blocked_outbound_ip(IpAddr::V4(dst_ip), self.host_loopback) {
+                if self.egress.is_blocked_v4(dst_ip) {
                     self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+
+                // Datagram PMTUD enforcement when link MTU > 1500.
+                if let PmtudAction::Drop(reply) = check_dgram_pmtud(frame, self.mtu, &mut self.ip_id) {
+                    if let Some(icmp_frame) = reply {
+                        self.dev.tx_sink.send_frame(&icmp_frame);
+                    }
                     return;
                 }
 
@@ -207,12 +230,13 @@ impl NetEngine {
                 self.forward_guest_udp(
                     IpAddr::V4(src_ip),
                     src_port,
+                    IpAddr::V4(dst_ip),
                     SocketAddr::new(IpAddr::V4(target_ip), dst_port),
                     payload,
                 );
             }
             IPPROTO_ICMP if l4.len() >= 8 => {
-                // ICMPv4 Echo Request (type 8, code 0)
+                // ICMPv4 Echo Request (type 8, code 0).
                 if l4[0] != 8 || l4[1] != 0 {
                     return;
                 }
@@ -233,8 +257,14 @@ impl NetEngine {
                     }
                     return;
                 }
-                if is_blocked_outbound_ip(IpAddr::V4(dst_ip), self.host_loopback) {
+                if self.egress.is_blocked_v4(dst_ip) {
                     self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                if let PmtudAction::Drop(reply) = check_dgram_pmtud(frame, self.mtu, &mut self.ip_id) {
+                    if let Some(icmp_frame) = reply {
+                        self.dev.tx_sink.send_frame(&icmp_frame);
+                    }
                     return;
                 }
                 self.forward_guest_icmp_v4(src_ip, dst_ip, l4);
@@ -261,12 +291,7 @@ impl NetEngine {
         let dst_ip = Ipv6Addr::from(dst_oct);
         let l4 = &ip6[40..40 + payload_len];
 
-        if !src_ip.is_unspecified() && !src_ip.is_multicast() && self.guest_ipv6 != Some(src_ip) {
-            self.guest_ipv6 = Some(src_ip);
-            self.seed_ipv6_neighbor(src_ip);
-        }
-
-        // 1. IPv6 NDISC (Router Solicitation / Neighbor Solicitation)
+        // 1. IPv6 NDISC (Router Solicitation / Neighbor Solicitation): src_ip may be `::`.
         if next_hdr == IPPROTO_ICMPV6
             && let Some(reply) = handle_ipv6_ndisc(frame, self.mtu, &mut self.guest_mac)
         {
@@ -274,7 +299,23 @@ impl NetEngine {
             return;
         }
 
-        // 2. DNS UDP over IPv6 (fec0::3:53)
+        // Reject spoofed/invalid IPv6 source addresses on non-NDISC traffic.
+        if src_ip.is_unspecified()
+            || src_ip.is_multicast()
+            || src_ip.is_loopback()
+            || src_ip == GW_IPV6_LL
+            || src_ip == GW_IPV6_ULA
+            || src_ip == DNS_IPV6_ULA
+        {
+            return;
+        }
+
+        if self.guest_ipv6 != Some(src_ip) {
+            self.guest_ipv6 = Some(src_ip);
+            self.seed_ipv6_neighbor(src_ip);
+        }
+
+        // 2. DNS UDP over IPv6 (fec0::3:53): strictly wire-validated before forwarding.
         if next_hdr == IPPROTO_UDP && l4.len() >= 8 {
             let src_port = u16::from_be_bytes([l4[0], l4[1]]);
             let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
@@ -285,20 +326,6 @@ impl NetEngine {
                 }
                 return;
             }
-        }
-
-        // 3. Strict host-loopback=off frame guard (::1, ::, ::ffff:127.0.0.0/104, ::ffff:0.0.0.0/104).
-        if !self.host_loopback && is_frame_to_host_loopback(frame) {
-            self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-
-        // 4. Datagram PMTUD enforcement when link MTU > 1500.
-        if let PmtudAction::Drop(reply) = check_dgram_pmtud(frame, self.mtu, &mut self.ip_id) {
-            if let Some(icmp6_frame) = reply {
-                self.dev.tx_sink.send_frame(&icmp6_frame);
-            }
-            return;
         }
 
         match next_hdr {
@@ -316,12 +343,10 @@ impl NetEngine {
                     return;
                 }
                 if dst_ip == DNS_IPV6_ULA && dst_port == DNS_PORT {
-                    if let Some(target) = self.upstream_dns_tcp_target() {
-                        self.handle_guest_tcp_frame(frame, l4, tuple, target);
-                    }
+                    self.handle_guest_dns_tcp_frame(frame, l4, tuple);
                     return;
                 }
-                if is_blocked_outbound_ip(IpAddr::V6(dst_ip), self.host_loopback) {
+                if self.egress.is_blocked_v6(dst_ip) {
                     self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
@@ -336,8 +361,14 @@ impl NetEngine {
                 if udp_len < 8 {
                     return;
                 }
-                if is_blocked_outbound_ip(IpAddr::V6(dst_ip), self.host_loopback) {
+                if self.egress.is_blocked_v6(dst_ip) {
                     self.stats.blocked_loopback.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                if let PmtudAction::Drop(reply) = check_dgram_pmtud(frame, self.mtu, &mut self.ip_id) {
+                    if let Some(icmp6_frame) = reply {
+                        self.dev.tx_sink.send_frame(&icmp6_frame);
+                    }
                     return;
                 }
                 let target_ip =
@@ -345,12 +376,13 @@ impl NetEngine {
                 self.forward_guest_udp(
                     IpAddr::V6(src_ip),
                     src_port,
+                    IpAddr::V6(dst_ip),
                     SocketAddr::new(IpAddr::V6(target_ip), dst_port),
                     &l4[8..udp_len],
                 );
             }
             IPPROTO_ICMPV6 if l4.len() >= 8 => {
-                // Local ICMPv6 Echo Request (type 128) to gateway/DNS
+                // Local ICMPv6 Echo Request (type 128) to gateway/DNS.
                 if l4[0] == 128 && (dst_ip == GW_IPV6_LL || dst_ip == GW_IPV6_ULA || dst_ip == DNS_IPV6_ULA) {
                     let mut reply = l4.to_vec();
                     reply[0] = 129; // Echo Reply

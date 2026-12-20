@@ -2,7 +2,7 @@
 //! Lock-free PCIe MSI-X capability, vector table, and Pending Bit Array (PBA)
 //! supporting up to 64 vectors delivered directly via [`IrqSink::send_msi`].
 
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::traits::IrqSink;
 
@@ -132,9 +132,23 @@ impl MsixState {
         if (ctrl & MSIX_CTRL_ENABLE) == 0 {
             return false;
         }
+        let bit = 1u64 << vector;
         let vctrl = entry.vector_ctrl.load(Ordering::Acquire);
         if (ctrl & MSIX_CTRL_FUNC_MASK) != 0 || (vctrl & MSIX_VEC_CTRL_MASKED) != 0 {
-            self.pba.fetch_or(1u64 << vector, Ordering::AcqRel);
+            self.pba.fetch_or(bit, Ordering::AcqRel);
+            fence(Ordering::SeqCst);
+            // Re-check global and per-vector masks in case a concurrent unmask raced with
+            // setting the PBA bit on weakly-ordered ARM64.
+            let ctrl_after = self.control.load(Ordering::Acquire);
+            let vctrl_after = entry.vector_ctrl.load(Ordering::Acquire);
+            if (ctrl_after & MSIX_CTRL_ENABLE) != 0
+                && (ctrl_after & MSIX_CTRL_FUNC_MASK) == 0
+                && (vctrl_after & MSIX_VEC_CTRL_MASKED) == 0
+                && (self.pba.fetch_and(!bit, Ordering::AcqRel) & bit) != 0
+            {
+                let msg_data = entry.msg_data.load(Ordering::Acquire);
+                let _ = irq_sink.send_msi(msg_data);
+            }
             return true;
         }
         let msg_data = entry.msg_data.load(Ordering::Acquire);
@@ -144,6 +158,7 @@ impl MsixState {
 
     /// Flush any pending PBA bits for vectors that are currently enabled and unmasked.
     fn flush_pending(&self, irq_sink: &dyn IrqSink) {
+        fence(Ordering::SeqCst);
         let ctrl = self.control.load(Ordering::Acquire);
         if (ctrl & MSIX_CTRL_ENABLE) == 0 || (ctrl & MSIX_CTRL_FUNC_MASK) != 0 {
             return;
@@ -342,5 +357,53 @@ mod tests {
             irq.take_events(),
             vec![IrqEvent::Msi { address: GICM_DOORBELL_IPA, intid: MSI_INTID_BASE }]
         );
+    }
+
+    #[test]
+    fn msix_concurrent_raise_and_unmask_never_loses_or_duplicates_interrupts() {
+        use std::sync::{Arc, Barrier};
+
+        let irq = Arc::new(FakeIrqSink::new());
+        let msix = Arc::new(MsixState::new(4, 0, 0x0000, 0, 0x2000));
+        msix.table_write(0, 8, GICM_DOORBELL_IPA, irq.as_ref());
+        msix.table_write(8, 4, u64::from(MSI_INTID_BASE), irq.as_ref());
+        msix.cap_write(2, 2, u64::from(MSIX_CTRL_ENABLE), irq.as_ref());
+
+        const ROUNDS: usize = 5_000;
+        let start = Arc::new(Barrier::new(2));
+        let end = Arc::new(Barrier::new(2));
+
+        let msix_w = Arc::clone(&msix);
+        let irq_w = Arc::clone(&irq);
+        let start_w = Arc::clone(&start);
+        let end_w = Arc::clone(&end);
+        let worker = std::thread::spawn(move || {
+            for _ in 0..ROUNDS {
+                start_w.wait();
+                assert!(msix_w.raise(0, irq_w.as_ref()));
+                end_w.wait();
+            }
+        });
+
+        for r in 0..ROUNDS {
+            if r % 2 == 0 {
+                // Race per-vector unmask against raise().
+                msix.table_write(12, 4, u64::from(MSIX_VEC_CTRL_MASKED), irq.as_ref());
+                start.wait();
+                msix.table_write(12, 4, 0, irq.as_ref());
+            } else {
+                // Race function-mask clear against raise().
+                msix.table_write(12, 4, 0, irq.as_ref());
+                msix.cap_write(2, 2, u64::from(MSIX_CTRL_ENABLE | MSIX_CTRL_FUNC_MASK), irq.as_ref());
+                start.wait();
+                msix.cap_write(2, 2, u64::from(MSIX_CTRL_ENABLE), irq.as_ref());
+            }
+            end.wait();
+            assert_eq!(msix.pba_read(0, 8), 0, "round {r}: PBA bit stranded after unmask");
+            let events = irq.take_events();
+            assert_eq!(events.len(), 1, "round {r}: expected exactly 1 MSI delivery, got {}", events.len());
+        }
+
+        worker.join().unwrap();
     }
 }

@@ -17,7 +17,7 @@ use self::kqueue::{
 };
 use self::smol::{SmolShmDevice, build_smoltcp_iface};
 use self::sockets::{open_tcp_listener, open_udp_bound};
-use self::tcp::{HostFwdTcpListener, TcpConn, TcpFourTuple};
+use self::tcp::{HostFwdTcpListener, TCP_HALF_OPEN_TIMEOUT, TcpConn, TcpFourTuple};
 use self::udp_icmp::{
     DNS_IDLE_TIMEOUT, DnsUdpEntry, HostFwdUdpSocket, ICMP_IDLE_TIMEOUT, IcmpPingEntry, UDP_IDLE_TIMEOUT,
     UdpNatEntry, UdpNatKey,
@@ -26,6 +26,7 @@ use crate::net::dhcp_dns::{
     ETH_HLEN, GUEST_IPV4, GW_IPV4, GW_IPV6_LL, GW_MAC, build_arp_reply, build_ipv6_icmp_frame,
     discover_upstream_dns,
 };
+use crate::net::egress::{EgressPolicy, NatBudget};
 use crate::net::ring::NetRingSet;
 use crate::shm::PipePair;
 use crate::{NetConfig, NetGuestFwd};
@@ -48,6 +49,9 @@ pub(crate) struct NetStats {
     pub(crate) blocked_loopback: AtomicU64,
     pub(crate) tcp_conns_opened: AtomicU64,
     pub(crate) udp_packets_nat: AtomicU64,
+    pub(crate) gso_drops: AtomicU64,
+    pub(crate) dns_invalid_dropped: AtomicU64,
+    pub(crate) udp_spoof_dropped: AtomicU64,
 }
 
 /// Startup result returned synchronously from binding `host_fwds` before spawning the worker.
@@ -64,7 +68,9 @@ pub(crate) struct NetEngine {
     stats: Arc<NetStats>,
 
     mtu: u32,
-    host_loopback: bool,
+    egress: EgressPolicy,
+    budget: NatBudget,
+    tx_batch_truncated: bool,
     guest_mac: EthernetAddress,
     guest_ipv6: Option<Ipv6Addr>,
     guest_fwds: Vec<NetGuestFwd>,
@@ -77,6 +83,8 @@ pub(crate) struct NetEngine {
     last_neighbor_refresh: Instant,
     last_dns_refresh: Instant,
     upstream_dns: Vec<SocketAddr>,
+    #[cfg(test)]
+    dns_override_pinned: bool,
 
     dev: SmolShmDevice,
     iface: Interface,
@@ -87,13 +95,14 @@ pub(crate) struct NetEngine {
 
     tcp_conns: HashMap<usize, TcpConn>,
     tcp_tuples: HashMap<TcpFourTuple, usize>,
+    tcp_buf_bytes: usize,
 
     udp_by_id: HashMap<usize, UdpNatEntry>,
     udp_by_key: HashMap<UdpNatKey, usize>,
 
     dns_pending: HashMap<usize, DnsUdpEntry>,
     icmp_by_id: HashMap<usize, IcmpPingEntry>,
-    icmp_by_key: HashMap<(Ipv4Addr, u16), usize>,
+    icmp_by_key: HashMap<(Ipv4Addr, Ipv4Addr, u16), usize>,
 
     tx_scratch: Vec<u8>,
     seg_scratch: Vec<u8>,
@@ -153,6 +162,8 @@ impl NetEngine {
             cfg.guest_fwds.iter().map(|g| Ipv4Addr::from_bits(g.guest_ipv4)).collect();
 
         let upstream_dns = discover_upstream_dns();
+        let egress = EgressPolicy::new(cfg.host_loopback);
+        let budget = NatBudget::for_current_rlimit(512);
 
         let mut engine = Self {
             kq,
@@ -161,7 +172,9 @@ impl NetEngine {
             reset_flag,
             stats,
             mtu,
-            host_loopback: cfg.host_loopback,
+            egress,
+            budget,
+            tx_batch_truncated: false,
             guest_mac,
             guest_ipv6: None,
             guest_fwds: cfg.guest_fwds.clone(),
@@ -173,6 +186,8 @@ impl NetEngine {
             last_neighbor_refresh: start_time - NEIGHBOR_REFRESH_INTERVAL,
             last_dns_refresh: start_time,
             upstream_dns,
+            #[cfg(test)]
+            dns_override_pinned: false,
             dev,
             iface,
             sockets: SocketSet::new(Vec::new()),
@@ -180,6 +195,7 @@ impl NetEngine {
             hostfwd_udp,
             tcp_conns: HashMap::new(),
             tcp_tuples: HashMap::new(),
+            tcp_buf_bytes: 0,
             udp_by_id: HashMap::new(),
             udp_by_key: HashMap::new(),
             dns_pending: HashMap::new(),
@@ -193,6 +209,26 @@ impl NetEngine {
         engine.refresh_guest_neighbor(true);
 
         Ok(PreparedNetEngine { engine, bound_hostfwd_ports })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_test_overrides(
+        &mut self,
+        extra_host_ips: Vec<IpAddr>,
+        upstream_dns_override: Option<Vec<SocketAddr>>,
+    ) {
+        for ip in extra_host_ips {
+            self.egress.inject_host_ip(ip);
+        }
+        if let Some(servers) = upstream_dns_override {
+            self.upstream_dns = servers;
+            self.dns_override_pinned = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn total_nat_sockets(&self) -> usize {
+        self.tcp_conns.len() + self.udp_by_id.len() + self.dns_pending.len() + self.icmp_by_id.len()
     }
 
     #[inline]
@@ -362,6 +398,9 @@ impl NetEngine {
     }
 
     fn has_immediate_tx_work(&mut self) -> bool {
+        if self.tx_batch_truncated {
+            return true;
+        }
         // Check if smoltcp itself wants immediate egress and RX ring has space.
         let now = self.smol_now();
         let smol_immediate = self.dev.tx_sink.has_space_for(self.mtu as usize + ETH_HLEN)
@@ -379,8 +418,16 @@ impl NetEngine {
             timeout = Some(timeout.map_or(std_d, |cur| cur.min(std_d)));
         }
 
-        // Only schedule periodic timeout if transient UDP/DNS/ICMP NAT entries exist.
+        // Schedule timeout for pending/half-open TCP connections so they are reaped promptly.
         let now_std = Instant::now();
+        for conn in self.tcp_conns.values() {
+            if conn.needs_half_open_timer(&self.sockets) {
+                let rem = TCP_HALF_OPEN_TIMEOUT.saturating_sub(now_std.duration_since(conn.last_activity));
+                timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
+            }
+        }
+
+        // Only schedule periodic timeout if transient UDP/DNS/ICMP NAT entries exist.
         for entry in self.dns_pending.values() {
             let rem = DNS_IDLE_TIMEOUT.saturating_sub(now_std.duration_since(entry.created));
             timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
@@ -409,11 +456,14 @@ impl NetEngine {
 
     fn shutdown_all_sockets(&mut self) {
         for (_, conn) in self.tcp_conns.drain() {
-            self.kq.delete_read(conn.host_fd.as_raw_fd());
-            self.kq.delete_write(conn.host_fd.as_raw_fd());
+            if let Some(fd) = conn.host_fd.as_ref() {
+                self.kq.delete_read(fd.as_raw_fd());
+                self.kq.delete_write(fd.as_raw_fd());
+            }
             self.sockets.remove(conn.smol_handle);
         }
         self.tcp_tuples.clear();
+        self.tcp_buf_bytes = 0;
 
         for (_, entry) in self.udp_by_id.drain() {
             self.kq.delete_read(entry.fd.as_raw_fd());

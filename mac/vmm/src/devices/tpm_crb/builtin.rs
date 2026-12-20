@@ -3,9 +3,9 @@
 //! lifecycle, capabilities, RNG, SHA-256 PCRs, clock, and algorithm parameter checks.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use super::TpmBackend;
 use super::crypto::{hmac_sha256, sha256};
@@ -23,7 +23,6 @@ pub(super) struct BuiltinTpm2State {
     reset_count: u32,
     restart_count: u32,
     boot_instant: Instant,
-    fallback_rng: u64,
     pub(super) null_seed: [u8; 32],
     owner_seed: [u8; 32],
     endorsement_seed: [u8; 32],
@@ -34,14 +33,22 @@ pub(super) struct BuiltinTpm2State {
     pub(super) sessions: BTreeMap<u32, AuthSession>,
 }
 
+/// Fill `dst` using the provided OS CSPRNG callback (`0` = success, non-zero = failure).
+/// Strictly fail-closed with `Err(TPM_RC_FAILURE)` on any entropy failure (no PRNG fallback).
+pub(super) fn fill_random_with<F>(dst: &mut [u8], mut entropy_fn: F) -> Result<(), u32>
+where
+    F: FnMut(&mut [u8]) -> libc::c_int,
+{
+    for chunk in dst.chunks_mut(256) {
+        if entropy_fn(chunk) != 0 {
+            return Err(TPM_RC_FAILURE);
+        }
+    }
+    Ok(())
+}
+
 impl BuiltinTpm2State {
-    fn new() -> Self {
-        static SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x9E37_79B9_7F4A_7C15);
-        let seq = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    fn try_new() -> io::Result<Self> {
         let mut st = Self {
             started: false,
             locality: 0,
@@ -50,7 +57,6 @@ impl BuiltinTpm2State {
             reset_count: 0,
             restart_count: 0,
             boot_instant: Instant::now(),
-            fallback_rng: nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15),
             null_seed: [0u8; 32],
             owner_seed: [0u8; 32],
             endorsement_seed: [0u8; 32],
@@ -61,34 +67,22 @@ impl BuiltinTpm2State {
             sessions: BTreeMap::new(),
         };
         let mut init_seeds = [0u8; 160];
-        st.fill_random(&mut init_seeds);
+        st.fill_random(&mut init_seeds)
+            .map_err(|_| io::Error::other("getentropy failed while seeding builtin TPM2"))?;
         st.null_seed.copy_from_slice(&init_seeds[0..32]);
         st.owner_seed.copy_from_slice(&init_seeds[32..64]);
         st.endorsement_seed.copy_from_slice(&init_seeds[64..96]);
         st.platform_seed.copy_from_slice(&init_seeds[96..128]);
         st.boot_context_key.copy_from_slice(&init_seeds[128..160]);
-        st
+        Ok(st)
     }
 
-    pub(super) fn fill_random(&mut self, dst: &mut [u8]) {
-        for chunk in dst.chunks_mut(256) {
+    pub(super) fn fill_random(&mut self, dst: &mut [u8]) -> Result<(), u32> {
+        fill_random_with(dst, |chunk| {
             // `getentropy` accepts up to 256 bytes per call on macOS/POSIX.
             // SAFETY: `chunk.as_mut_ptr()` is valid for writes of `chunk.len()` bytes.
-            let rc = unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) };
-            if rc == 0 {
-                continue;
-            }
-            // Fallback SplitMix64 if `getentropy` ever fails.
-            for sub in chunk.chunks_mut(8) {
-                self.fallback_rng = self.fallback_rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = self.fallback_rng;
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^= z >> 31;
-                let bytes = z.to_le_bytes();
-                sub.copy_from_slice(&bytes[..sub.len()]);
-            }
-        }
+            unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) }
+        })
     }
 
     pub(super) fn hierarchy_seed(&self, hierarchy: u32) -> Result<&[u8; 32], u32> {
@@ -158,14 +152,14 @@ impl BuiltinTpm2State {
                 if self.started {
                     return Err(TPM_RC_INITIALIZE);
                 }
+                let mut fresh = [0u8; 64];
+                self.fill_random(&mut fresh)?;
                 self.started = true;
                 self.pcr_sha256 = [[0u8; TPM_SHA256_DIGEST_SIZE]; TPM_PCR_COUNT];
                 self.pcr_update_counter = 0;
                 self.reset_count = self.reset_count.wrapping_add(1);
                 self.loaded_objects.clear();
                 self.sessions.clear();
-                let mut fresh = [0u8; 64];
-                self.fill_random(&mut fresh);
                 self.null_seed.copy_from_slice(&fresh[0..32]);
                 self.boot_context_key.copy_from_slice(&fresh[32..64]);
                 Ok((None, Vec::new()))
@@ -174,12 +168,12 @@ impl BuiltinTpm2State {
                 if self.started {
                     return Err(TPM_RC_INITIALIZE);
                 }
+                let mut fresh_null = [0u8; 32];
+                self.fill_random(&mut fresh_null)?;
                 self.started = true;
                 self.restart_count = self.restart_count.wrapping_add(1);
                 self.loaded_objects.clear();
                 self.sessions.clear();
-                let mut fresh_null = [0u8; 32];
-                self.fill_random(&mut fresh_null);
                 self.null_seed = fresh_null;
                 Ok((None, Vec::new()))
             }
@@ -209,7 +203,7 @@ impl BuiltinTpm2State {
         let requested = usize::from(r.read_u16()?);
         let count = requested.min(TPM_MAX_GET_RANDOM_BYTES);
         let mut bytes = vec![0u8; count];
-        self.fill_random(&mut bytes);
+        self.fill_random(&mut bytes)?;
         let mut out = Vec::with_capacity(2 + count);
         push_tpm2b(&mut out, &bytes);
         Ok((None, out))
@@ -500,9 +494,16 @@ pub struct BuiltinTpm2Backend {
 }
 
 impl BuiltinTpm2Backend {
+    /// Construct a fresh in-process TPM 2.0 backend with OS CSPRNG seeds, returning an error
+    /// if `libc::getentropy()` fails.
+    pub fn try_new() -> io::Result<Self> {
+        Ok(Self { state: Mutex::new(BuiltinTpm2State::try_new()?) })
+    }
+
     /// Construct a fresh in-process TPM 2.0 backend with zeroed SHA-256 PCR banks.
+    /// Fails closed (aborts/panics) if `libc::getentropy()` fails.
     pub fn new() -> Self {
-        Self { state: Mutex::new(BuiltinTpm2State::new()) }
+        Self::try_new().expect("getentropy failed while initializing BuiltinTpm2Backend")
     }
 }
 

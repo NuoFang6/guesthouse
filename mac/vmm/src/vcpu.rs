@@ -26,11 +26,12 @@ use std::sync::{Condvar, Mutex};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use run::VcpuManager;
-pub use sync::{VcpuTelemetry, VmSyncState};
+pub use sync::{DEFAULT_STOP_TIMEOUT, VcpuTelemetry, VmSyncState};
 
 use crate::firmware::PFlashRom;
 use crate::layout::{DTB_GPA, PFLASH0_BASE};
 use crate::mem::{GuestMemory, GuestPhysReader};
+use crate::psci::{ExitReason, PsciCoordinator, VcpuPowerState};
 
 /// Default reset `CPSR` / `PSTATE`: EL1h (`0b0101`) with D, A, I, F interrupts masked (`0x3c5`).
 pub const RESET_CPSR_EL1H: u64 = 0x3c5;
@@ -292,6 +293,18 @@ impl StartGate {
         self.cvar.notify_all();
     }
 
+    /// Abort startup (e.g. if spawning a later vCPU thread failed) so all already-spawned
+    /// threads exit immediately instead of waiting forever on the gate.
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+    fn abort(&self, err: String) {
+        let mut st = self.state.lock().unwrap();
+        if st.failed.is_none() {
+            st.failed = Some(err);
+        }
+        st.go = true;
+        self.cvar.notify_all();
+    }
+
     /// Wait until all `num_vcpus` are ready or any vCPU fails, then release all threads.
     fn wait_all_and_release(&self, num_vcpus: u32) -> Option<String> {
         let mut st = self.state.lock().unwrap();
@@ -302,4 +315,48 @@ impl StartGate {
         self.cvar.notify_all();
         st.failed.clone()
     }
+}
+
+/// Returns `true` when the vCPU thread must park / consume a pending `PSCI CPU_ON`
+/// transition and run `reset_vcpu_for_entry` before entering the active execution loop.
+///
+/// Checking both `after_cpu_off` and `VcpuPowerState::Starting` closes the SMP race where
+/// another vCPU calls `CPU_ON` immediately after `CPU_OFF` before the target returns to the
+/// outer lifecycle loop.
+#[inline]
+pub(crate) fn should_wait_and_reset_for_cpu_on(
+    psci: &PsciCoordinator,
+    vcpu_idx: u32,
+    after_cpu_off: bool,
+) -> bool {
+    after_cpu_off || matches!(psci.state(vcpu_idx), VcpuPowerState::Off | VcpuPowerState::Starting { .. })
+}
+
+/// Join all vCPU thread handles, propagating any thread panic or unexpected exit without an
+/// explicit shutdown reason as [`ExitReason::Fatal`] (never silently returning `Quit`).
+pub(crate) fn join_vcpu_handles(
+    handles: Vec<(u32, std::thread::JoinHandle<()>)>,
+    psci: &PsciCoordinator,
+) -> ExitReason {
+    let mut fatal_err: Option<String> = None;
+    for (vcpu_idx, h) in handles {
+        if let Err(payload) = h.join() {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("thread panicked");
+            let msg = format!("vCPU {vcpu_idx} thread panicked: {detail}");
+            psci.request_shutdown(ExitReason::Fatal(msg.clone()));
+            if fatal_err.is_none() {
+                fatal_err = Some(msg);
+            }
+        }
+    }
+    if let Some(msg) = fatal_err {
+        return ExitReason::Fatal(msg);
+    }
+    psci.exit_reason().unwrap_or_else(|| {
+        ExitReason::Fatal("vCPU threads exited unexpectedly without shutdown reason".into())
+    })
 }

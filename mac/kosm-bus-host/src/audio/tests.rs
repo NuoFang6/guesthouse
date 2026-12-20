@@ -4,11 +4,11 @@ use super::manager::{BackendPreference, SILENCE_TIMEOUT_NS};
 use super::render::render_playback_frames;
 use super::*;
 use crate::RaiseMsixHandler;
+use crate::shm::shm_write_bytes;
 use guesthouse_kosm_bus_proto::{
     KOSM_AUDIO_FMT_F32_LE, KOSM_AUDIO_RING_DATA_OFF, KOSM_IRQ_ALWAYS, KOSM_IRQ_ARMED, KOSM_IRQ_FIRED,
 };
 use std::path::PathBuf;
-use std::ptr;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
@@ -53,9 +53,9 @@ fn write_playback_bytes(shm: &ShmRegion, bytes: &[u8]) {
 
     // SAFETY: `pos + first <= cap` and `second <= cap` inside the mapped playback buffer.
     unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr(), data_ptr.add(pos), first);
+        shm_write_bytes(data_ptr.add(pos), &bytes[..first]);
         if second > 0 {
-            ptr::copy_nonoverlapping(bytes.as_ptr().add(first), data_ptr, second);
+            shm_write_bytes(data_ptr, &bytes[first..]);
         }
     }
     ring.head.store(head.wrapping_add(bytes.len() as u64), Ordering::Release);
@@ -109,6 +109,7 @@ fn s16_and_f32_circular_wrap_and_mixer_gain_mute() {
     let wrap_start = cap - 12; // 3 stereo S16_LE frames before wrap
     ring.head.store(wrap_start, Ordering::Relaxed);
     ring.tail.store(wrap_start, Ordering::Relaxed);
+    svc.render_state.set_playback_tail_for_test(wrap_start);
     ring.irq_state.store(KOSM_IRQ_ARMED, Ordering::Release);
     hdr.playback_format.store(KOSM_AUDIO_FMT_S16_LE, Ordering::Release);
     hdr.playback_period_frames.store(8, Ordering::Release);
@@ -140,6 +141,7 @@ fn s16_and_f32_circular_wrap_and_mixer_gain_mute() {
     let wrap_f32 = cap * 2 - 16; // 2 stereo F32_LE frames before wrap
     ring.head.store(wrap_f32, Ordering::Relaxed);
     ring.tail.store(wrap_f32, Ordering::Relaxed);
+    svc.render_state.set_playback_tail_for_test(wrap_f32);
     hdr.playback_format.store(KOSM_AUDIO_FMT_F32_LE, Ordering::Release);
 
     let mut f32_bytes = Vec::with_capacity(6 * 8);
@@ -399,4 +401,161 @@ fn empty_ring_autostop_restarts_on_new_kick_and_capture_pacing() {
     assert!(render_playback_frames(&svc.render_state, &mut out));
     assert!(out.iter().all(|&s| s == 0.0));
     assert_eq!(ring.tail.load(Ordering::Acquire), bad_head);
+}
+
+#[test]
+fn t_audio_1_host_private_mixer_authority_resists_guest_shm_tampering() {
+    let dir = TempAudioDir::new("t_audio_1");
+    let callbacks = Arc::new(HostCallbacks::default());
+    let cfg = AudioConfig {
+        sample_rate: 48_000,
+        channels: 2,
+        initial_volume: 180,
+        initial_muted: false,
+        enable_capture: false,
+    };
+    let svc = AudioService::start_internal(
+        dir.path(),
+        &cfg,
+        callbacks,
+        BackendPreference::SoftwareSinkOnly,
+        SILENCE_TIMEOUT_NS,
+    )
+    .expect("start audio service");
+
+    let hdr = svc.shm.audio_header();
+
+    // 1. Host mutes mixer.
+    assert_eq!(svc.mixer(true, 180, true), (180, true));
+
+    // 2. Malicious guest overwrites BAR 4 SHM to unmute at max volume.
+    hdr.mixer_muted.store(0, Ordering::Release);
+    hdr.mixer_volume.store(255, Ordering::Release);
+
+    // Host mixer query must still report authoritative muted state.
+    assert_eq!(svc.mixer(false, 0, false), (180, true));
+
+    // Queue loud non-zero S16_LE PCM and render: output MUST be exact +0.0 zeros.
+    hdr.playback_format.store(KOSM_AUDIO_FMT_S16_LE, Ordering::Release);
+    hdr.playback_active.store(1, Ordering::Release);
+    let mut s16_pcm = Vec::with_capacity(16 * 4);
+    for _ in 0..16 {
+        s16_pcm.extend_from_slice(&32767i16.to_le_bytes());
+        s16_pcm.extend_from_slice(&(-32768i16).to_le_bytes());
+    }
+    write_playback_bytes(&svc.shm, &s16_pcm);
+
+    let mut out_s16 = [1.0_f32; 16 * 2];
+    let silence_s16 = render_playback_frames(&svc.render_state, &mut out_s16);
+    assert!(silence_s16, "muted render must report silence even after guest SHM overwrite");
+    assert!(out_s16.iter().all(|&s| s.to_bits() == 0), "muted S16 output must be exact +0.0");
+
+    // Repeat with F32_LE PCM while guest keeps overwriting SHM mixer fields.
+    hdr.mixer_muted.store(0, Ordering::Release);
+    hdr.mixer_volume.store(255, Ordering::Release);
+    hdr.playback_format.store(KOSM_AUDIO_FMT_F32_LE, Ordering::Release);
+    let mut f32_pcm = Vec::with_capacity(8 * 8);
+    for _ in 0..8 {
+        f32_pcm.extend_from_slice(&1.0_f32.to_le_bytes());
+        f32_pcm.extend_from_slice(&(-1.0_f32).to_le_bytes());
+    }
+    write_playback_bytes(&svc.shm, &f32_pcm);
+
+    let mut out_f32 = [-1.0_f32; 8 * 2];
+    let silence_f32 = render_playback_frames(&svc.render_state, &mut out_f32);
+    assert!(silence_f32);
+    assert!(out_f32.iter().all(|&s| s.to_bits() == 0), "muted F32 output must be exact +0.0");
+
+    // 3. Host unmutes at low volume (32/255); guest tries to crank BAR 4 volume to 255.
+    assert_eq!(svc.mixer(true, 32, false), (32, false));
+    hdr.mixer_volume.store(255, Ordering::Release);
+    write_playback_bytes(&svc.shm, &f32_pcm);
+    let mut out_low = [0.0_f32; 8 * 2];
+    assert!(!render_playback_frames(&svc.render_state, &mut out_low));
+    let expected = 32.0_f32 / 255.0_f32;
+    for frame in out_low.as_chunks::<2>().0 {
+        assert!((frame[0] - expected).abs() < 1e-6, "left={}", frame[0]);
+        assert!((frame[1] + expected).abs() < 1e-6, "right={}", frame[1]);
+    }
+}
+
+#[test]
+fn audio_clamping_host_private_tail_and_rt_irq_offload() {
+    use super::render::{
+        MAX_AUDIO_PERIOD_FRAMES, MAX_AUDIO_RATE, MIN_AUDIO_PERIOD_FRAMES, MIN_AUDIO_RATE, clamp_audio_period,
+        clamp_audio_rate, render_playback_frames_rt,
+    };
+
+    // Parameter clamping bounds (SEC-KB-10 / SEC-KB-13)
+    assert_eq!(clamp_audio_period(0), KOSM_AUDIO_DEFAULT_PERIOD_FRAMES);
+    assert_eq!(clamp_audio_period(1), MIN_AUDIO_PERIOD_FRAMES);
+    assert_eq!(clamp_audio_period(u32::MAX), MAX_AUDIO_PERIOD_FRAMES);
+    assert_eq!(clamp_audio_rate(0, 48_000), 48_000);
+    assert_eq!(clamp_audio_rate(1, 48_000), MIN_AUDIO_RATE);
+    assert_eq!(clamp_audio_rate(u32::MAX, 48_000), MAX_AUDIO_RATE);
+
+    let dir = TempAudioDir::new("clamp_tail_rt");
+    let pb_irqs = Arc::new(AtomicU64::new(0));
+    let irqs_clone = Arc::clone(&pb_irqs);
+    let callbacks = Arc::new(HostCallbacks {
+        raise_msix: RaiseMsixHandler::Rust(Arc::new(move |vec| {
+            if vec == u32::from(KOSM_BUS_MSIX_AUDIO_PLAYBACK) {
+                irqs_clone.fetch_add(1, Ordering::Relaxed);
+            }
+        })),
+        ..HostCallbacks::default()
+    });
+
+    let cfg = AudioConfig {
+        sample_rate: 48_000,
+        channels: 2,
+        initial_volume: 255,
+        initial_muted: false,
+        enable_capture: false,
+    };
+    let svc = AudioService::start_internal(
+        dir.path(),
+        &cfg,
+        callbacks,
+        BackendPreference::SoftwareSinkOnly,
+        SILENCE_TIMEOUT_NS,
+    )
+    .expect("start audio service");
+
+    let hdr = svc.shm.audio_header();
+    let ring = svc.shm.ring_hdr_at(KOSM_AUDIO_PLAYBACK_RING_OFF as usize);
+    hdr.playback_format.store(KOSM_AUDIO_FMT_S16_LE, Ordering::Release);
+    // Guest tries to set period = 1 to cause an IRQ storm; clamped to 64 frames.
+    hdr.playback_period_frames.store(1, Ordering::Release);
+    ring.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
+
+    // Queue 96 stereo S16_LE frames with distinct sample value on frame 0 vs frame 32.
+    let mut pcm = Vec::with_capacity(96 * 4);
+    for i in 0..96i16 {
+        let s = (i + 1) * 100;
+        pcm.extend_from_slice(&s.to_le_bytes());
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    write_playback_bytes(&svc.shm, &pcm);
+
+    // Tamper with `ring.tail` in BAR 4 SHM; host must ignore it and use private `pb_tail == 0`.
+    ring.tail.store(12345, Ordering::Release);
+    let mut out1 = [0.0_f32; 32 * 2];
+    assert!(!render_playback_frames(&svc.render_state, &mut out1));
+    assert!((out1[0] - (100.0_f32 / 32768.0_f32)).abs() < 1e-5);
+    assert_eq!(ring.tail.load(Ordering::Acquire), 32 * 4);
+    // 32 frames < clamped min period (64) and not drained to empty -> 0 IRQs fired yet.
+    assert_eq!(pb_irqs.load(Ordering::Relaxed), 0);
+
+    // Next 64 frames via RT offloaded path crosses period (64) and delivers MSI-X via `kosm-audio-mgr`.
+    ring.tail.store(0, Ordering::Release); // Guest tries to rewind tail to replay frame 0.
+    let mut out2 = [0.0_f32; 64 * 2];
+    assert!(!render_playback_frames_rt(&svc.render_state, &mut out2));
+    // Must read frame 32 (value 3300), NOT replayed frame 0 (value 100).
+    assert!((out2[0] - (3300.0_f32 / 32768.0_f32)).abs() < 1e-5);
+    assert_eq!(ring.tail.load(Ordering::Acquire), 96 * 4);
+    assert!(
+        wait_until(Duration::from_secs(2), || pb_irqs.load(Ordering::Relaxed) >= 1),
+        "RT offloaded playback MSI-X was not delivered by kosm-audio-mgr"
+    );
 }

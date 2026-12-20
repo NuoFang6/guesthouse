@@ -122,6 +122,7 @@ struct VcpuSlot {
 /// Shared PSCI 1.1 coordinator managing vCPU power state transitions and VM-wide shutdowns.
 pub struct PsciCoordinator {
     slots: Vec<VcpuSlot>,
+    cpu_off_lock: Mutex<()>,
     shutdown: Mutex<Option<ExitReason>>,
     shutting_down: AtomicBool,
     kick_all: Arc<dyn Fn() + Send + Sync>,
@@ -141,7 +142,13 @@ impl PsciCoordinator {
                 suspend_count: AtomicU64::new(0),
             });
         }
-        Self { slots, shutdown: Mutex::new(None), shutting_down: AtomicBool::new(false), kick_all }
+        Self {
+            slots,
+            cpu_off_lock: Mutex::new(()),
+            shutdown: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
+            kick_all,
+        }
     }
 
     /// Number of configured vCPUs.
@@ -209,6 +216,10 @@ impl PsciCoordinator {
                 PsciAction::Return(psci_status_u64(ret))
             }
             PSCI_0_2_FN_CPU_OFF => {
+                let _off_guard = self.cpu_off_lock.lock().unwrap();
+                if self.online_count() <= 1 {
+                    return PsciAction::Return(psci_status_u64(PSCI_RET_DENIED));
+                }
                 if let Some(slot) = self.slots.get(caller_vcpu as usize) {
                     let mut st = slot.state.lock().unwrap();
                     *st = VcpuPowerState::Off;
@@ -548,5 +559,17 @@ mod tests {
         );
         assert_eq!(psci2.exit_reason(), Some(ExitReason::Reset));
         assert_eq!(kicks2.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cpu_off_denies_offlining_last_online_vcpu() {
+        let (psci, _) = make_psci(2);
+        // Only vCPU 0 is online initially -> CPU_OFF on vCPU 0 must return DENIED.
+        assert_eq!(
+            psci.handle_call(0, u64::from(PSCI_0_2_FN_CPU_OFF), 0, 0, 0),
+            PsciAction::Return(psci_status_u64(PSCI_RET_DENIED))
+        );
+        assert_eq!(psci.state(0), VcpuPowerState::Running);
+        assert_eq!(psci.online_count(), 1);
     }
 }

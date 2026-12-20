@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Native macOS CoreServices `FSEvents` watcher pushing host invalidations to `kosm-fs-io`.
 
-use super::shm::{GHFS_DB_FLAG_REMOVED, PshmRegion};
+use super::shm::{CtrlShmRegion, GHFS_DB_FLAG_REMOVED};
 use crate::shm::PipePair;
 use guesthouse_kosm_bus_proto::KOSM_FS_INVAL_PATH_MAX;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::addr_of;
@@ -109,9 +108,42 @@ pub(super) struct InvalQueue {
 
 struct WatchContext {
     root: Vec<u8>,
-    shm: Arc<PshmRegion>,
+    project: bool,
+    ctrl_shm: Arc<CtrlShmRegion>,
     inval_queue: Arc<Mutex<InvalQueue>>,
     inval_pipe: Arc<PipePair>,
+}
+
+fn is_ignorable_char(c: char) -> bool {
+    let cp = c as u32;
+    cp == 0x00AD
+        || cp == 0x034F
+        || cp == 0x061C
+        || (0x115F..=0x1160).contains(&cp)
+        || (0x17B4..=0x17B5).contains(&cp)
+        || (0x180B..=0x180F).contains(&cp)
+        || (0x200B..=0x200F).contains(&cp)
+        || (0x202A..=0x202E).contains(&cp)
+        || (0x2060..=0x206F).contains(&cp)
+        || (0xFE00..=0xFE0F).contains(&cp)
+        || cp == 0xFEFF
+        || cp == 0xFFA0
+        || (0xFFF0..=0xFFFF).contains(&cp)
+        || (0xE0000..=0xE0FFF).contains(&cp)
+}
+
+fn has_hidden_or_ignorable_component(rel: &[u8]) -> bool {
+    for comp in rel.split(|&b| b == b'/') {
+        if comp.is_empty() || comp[0] == b'.' {
+            return true;
+        }
+        if let Ok(s) = std::str::from_utf8(comp)
+            && s.chars().any(is_ignorable_char)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) struct FsEventWatcher {
@@ -193,7 +225,11 @@ unsafe extern "C" fn fsevents_callback(
             continue;
         }
 
-        ctx.shm.ghfs_hdr().host_epoch.fetch_add(1, Ordering::Release);
+        if !ctx.project && !is_full && !rel.is_empty() && has_hidden_or_ignorable_component(rel) {
+            continue;
+        }
+
+        ctx.ctrl_shm.hdr().host_epoch.fetch_add(1, Ordering::Release);
 
         if let Ok(mut q) = ctx.inval_queue.lock() {
             if is_full
@@ -219,36 +255,16 @@ unsafe extern "C" fn fsevents_callback(
 
 impl FsEventWatcher {
     pub(super) fn start(
-        share_path: &Path,
-        shm: Arc<PshmRegion>,
+        canonical_share: &Path,
+        project: bool,
+        ctrl_shm: Arc<CtrlShmRegion>,
         inval_queue: Arc<Mutex<InvalQueue>>,
         inval_pipe: Arc<PipePair>,
     ) -> Option<Self> {
-        let raw_bytes = share_path.as_os_str().as_bytes();
-        if raw_bytes.len() < 2 || raw_bytes[0] != b'/' {
+        let mut root = canonical_share.as_os_str().as_bytes().to_vec();
+        if root.len() < 2 || root[0] != b'/' {
             return None;
         }
-        let c_share = CString::new(raw_bytes).ok()?;
-
-        // Canonicalize root via open + F_GETPATH (matching guesthouse-fs-watch.c so
-        // /tmp -> /private/tmp matches CoreServices event paths).
-        // SAFETY: `c_share` is a valid NUL-terminated path.
-        let dir_fd =
-            unsafe { libc::open(c_share.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-        if dir_fd < 0 {
-            return None;
-        }
-        // SAFETY: `dir_fd` was returned by `open`.
-        let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_fd) };
-        let mut path_buf = [0u8; libc::PATH_MAX as usize];
-        // SAFETY: `path_buf` has size `PATH_MAX` as required by Darwin `F_GETPATH`.
-        if unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_GETPATH, path_buf.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        drop(dir_fd);
-
-        let nul_pos = path_buf.iter().position(|&b| b == 0)?;
-        let mut root = path_buf[..nul_pos].to_vec();
         while root.len() > 1 && root.last() == Some(&b'/') {
             root.pop();
         }
@@ -270,7 +286,8 @@ impl FsEventWatcher {
             return None;
         }
 
-        let ctx_ptr = Box::into_raw(Box::new(WatchContext { root, shm, inval_queue, inval_pipe }));
+        let ctx_ptr =
+            Box::into_raw(Box::new(WatchContext { root, project, ctrl_shm, inval_queue, inval_pipe }));
 
         let mut fs_ctx = FSEventStreamContext {
             version: 0,

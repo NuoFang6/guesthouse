@@ -2,12 +2,13 @@
 //! NVMe interrupt coordinator (MSI-X + legacy INTx), completion/submission queues, and
 //! lock-free doorbell routing snapshots.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use super::regs::NVME_MAX_QUEUES_SLOTS;
 use crate::mem::GuestMemory;
+use crate::pci::bus::SnapshotCell;
 use crate::pci::msix::MsixState;
 use crate::traits::IrqSink;
 
@@ -209,13 +210,20 @@ impl CompletionQueue {
         }
     }
 
-    pub(super) fn is_full(&self) -> bool {
-        let st = self.inner.lock().unwrap();
-        (st.tail + 1) % self.size == self.head.load(Ordering::Acquire)
+    #[inline]
+    pub(super) fn max_capacity(&self) -> u16 {
+        self.size.saturating_sub(1)
+    }
+
+    pub(super) fn free_slots(&self) -> u16 {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let head = self.head.load(Ordering::Acquire);
+        let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
+        self.size.saturating_sub(1).saturating_sub(used)
     }
 
     pub(super) fn wake_waiters(&self) {
-        let _g = self.inner.lock().unwrap();
+        let _g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.cv_space.notify_all();
     }
 
@@ -365,22 +373,86 @@ impl CompletionQueue {
         }
     }
 
-    /// Handle an Admin CQ Head doorbell write. Returns `true` if space opened up.
+    /// Handle an Admin CQ Head doorbell write. Returns `true` if `head` advanced and freed slots.
     pub(super) fn update_head(&self, new_head: u16, irq: &IrqCoordinator) -> bool {
         if new_head >= self.size {
             return false;
         }
-        let st = self.inner.lock().unwrap();
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let old_head = self.head.swap(new_head, Ordering::SeqCst);
-        let was_full = (st.tail + 1) % self.size == old_head;
-        if was_full || self.blocked_waiters.load(Ordering::Acquire) != 0 {
+        let advanced = new_head != old_head;
+        if advanced || self.blocked_waiters.load(Ordering::Acquire) != 0 {
             self.cv_space.notify_all();
         }
         if st.tail == new_head && irq.has_pending_intx() {
             irq.set_cq_intx_pending(self.cqid, false);
         }
-        was_full
+        advanced
     }
+}
+
+struct AdminWakeState {
+    pending: bool,
+    stop: bool,
+}
+
+/// Quiescent wakeup primitive for the lazy `nvme-admin` worker thread handling >32 command bursts.
+pub(super) struct AdminWake {
+    stop: AtomicBool,
+    state: Mutex<AdminWakeState>,
+    cv: Condvar,
+}
+
+impl AdminWake {
+    pub(super) fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            state: Mutex::new(AdminWakeState { pending: false, stop: false }),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(super) fn kick(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending = true;
+        self.cv.notify_one();
+    }
+
+    pub(super) fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stop = true;
+        self.cv.notify_all();
+    }
+
+    pub(super) fn reset_for_start(&self) {
+        self.stop.store(false, Ordering::Release);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stop = false;
+        st.pending = false;
+    }
+
+    #[inline]
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    pub(super) fn wait_for_work(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.pending && !st.stop {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if st.stop {
+            return false;
+        }
+        st.pending = false;
+        true
+    }
+}
+
+pub(super) struct AdminWorkerSlot {
+    pub(super) closing: bool,
+    pub(super) handle: Option<JoinHandle<()>>,
 }
 
 /// Quiescent per-I/O-SQ wakeup controller (zero idle wakeups/s).
@@ -462,43 +534,71 @@ pub(super) struct DoorbellSqSlot {
     pub(super) wake: Arc<SqWake>,
 }
 
+#[cfg(test)]
+pub(super) struct LiveDoorbellToken(Arc<AtomicUsize>);
+
+#[cfg(test)]
+impl LiveDoorbellToken {
+    pub(super) fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+#[cfg(test)]
+impl Drop for LiveDoorbellToken {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Immutable doorbell routing snapshot published on Admin queue create/delete/reset and read
 /// lock-free on every I/O SQ/CQ doorbell MMIO write.
 pub(super) struct DoorbellSnapshot {
     pub(super) cqs: [Option<Arc<CompletionQueue>>; NVME_MAX_QUEUES_SLOTS],
     pub(super) io_sqs: [Option<DoorbellSqSlot>; NVME_MAX_QUEUES_SLOTS],
+    #[cfg(test)]
+    _live: LiveDoorbellToken,
 }
 
 impl DoorbellSnapshot {
-    pub(super) fn empty() -> Self {
-        Self { cqs: std::array::from_fn(|_| None), io_sqs: std::array::from_fn(|_| None) }
+    pub(super) fn empty(#[cfg(test)] live: &Arc<AtomicUsize>) -> Self {
+        Self {
+            cqs: std::array::from_fn(|_| None),
+            io_sqs: std::array::from_fn(|_| None),
+            #[cfg(test)]
+            _live: LiveDoorbellToken::new(live),
+        }
     }
 }
 
 pub(super) struct DoorbellTable {
     pub(super) cqs: [Option<Arc<CompletionQueue>>; NVME_MAX_QUEUES_SLOTS],
     pub(super) io_sqs: [Option<IoSqEntry>; NVME_MAX_QUEUES_SLOTS],
-    pub(super) retired_snapshots: Vec<usize>,
+    #[cfg(test)]
+    pub(super) live_snapshots: Arc<AtomicUsize>,
 }
 
 impl DoorbellTable {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(#[cfg(test)] live_snapshots: Arc<AtomicUsize>) -> Self {
         Self {
             cqs: std::array::from_fn(|_| None),
             io_sqs: std::array::from_fn(|_| None),
-            retired_snapshots: Vec::new(),
+            #[cfg(test)]
+            live_snapshots,
         }
     }
 
-    pub(super) fn publish_snapshot(&mut self, slot: &AtomicPtr<DoorbellSnapshot>) {
+    pub(super) fn publish_snapshot(&self, slot: &SnapshotCell<DoorbellSnapshot>) {
         let cqs = std::array::from_fn(|i| self.cqs[i].as_ref().map(Arc::clone));
         let io_sqs = std::array::from_fn(|i| {
             self.io_sqs[i].as_ref().map(|sq| DoorbellSqSlot { size: sq.size, wake: Arc::clone(&sq.wake) })
         });
-        let next = Box::into_raw(Box::new(DoorbellSnapshot { cqs, io_sqs }));
-        let prev = slot.swap(next, Ordering::AcqRel);
-        if !prev.is_null() {
-            self.retired_snapshots.push(prev as usize);
-        }
+        slot.store(DoorbellSnapshot {
+            cqs,
+            io_sqs,
+            #[cfg(test)]
+            _live: LiveDoorbellToken::new(&self.live_snapshots),
+        });
     }
 }

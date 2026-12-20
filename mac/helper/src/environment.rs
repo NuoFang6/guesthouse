@@ -37,6 +37,7 @@ const GRAPHICS: &[&str] = &[
     "GUESTHOUSE_KOSM_NAPS",
     "GUESTHOUSE_KOSM_HDR10",
     "GUESTHOUSE_KOSM",
+    "GUESTHOUSE_PVG_FRAME_DIR",
 ];
 const JAIL: &[&str] = &["GUESTHOUSE_JAIL"];
 const BROKER: &[&str] = &["GUESTHOUSE_NO_FRAME_SYNC_BROKER"];

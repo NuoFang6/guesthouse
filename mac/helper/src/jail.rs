@@ -65,6 +65,47 @@ fn decode_plan_with_service(socket: &Path, vdec_service: Option<&str>) -> Plan {
     }
 }
 
+/// The Mach XPC service `guesthouse-pvg-host` registers its frame-sync `MTLSharedEvent` with
+/// (`mac/pvg-host/shim/export.m`).
+pub const FRAME_SYNC_SERVICE: &str = "com.ruxn.guesthouse.framesync";
+
+/// Builds the Seatbelt [`Plan`] for `guesthouse-pvg-host`: deny by default, Apple Silicon Metal
+/// and IOSurface access, read-only system libraries and optional `readonly_dirs`, read/write only
+/// inside explicitly configured `writable_dirs`, and lookup only for [`FRAME_SYNC_SERVICE`].
+pub fn pvg_host_plan(writable_dirs: &[PathBuf], readonly_dirs: &[PathBuf]) -> Plan {
+    plans::pvg_host(writable_dirs, readonly_dirs, &[FRAME_SYNC_SERVICE.to_owned()])
+}
+
+/// Enters `guesthouse-pvg-host`'s Seatbelt sandbox after startup (greeting, `dlopen`, socket bind,
+/// and Metal warm-up) and before consuming untrusted guest command streams.
+///
+/// Honors `GUESTHOUSE_JAIL=off` in development builds only ([`macos::wanted`]). Fails closed
+/// whenever the sandbox is enabled and cannot be entered.
+pub fn pvg_host(
+    writable_dirs: &[PathBuf],
+    readonly_dirs: &[PathBuf],
+) -> Result<Option<macos::Applied>, String> {
+    if !macos::wanted() {
+        eprintln!("pvg-host: running without a sandbox ({VARIABLE}={OFF})");
+        return Ok(None);
+    }
+    let writable = absolute_paths(writable_dirs)?;
+    let readonly = absolute_paths(readonly_dirs)?;
+    let plan = pvg_host_plan(&writable, &readonly);
+    macos::apply(&plan).map(Some).map_err(|why| why.to_string())
+}
+
+fn absolute_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let abs = std::path::absolute(path).map_err(|why| format!("{}: {why}", path.display()))?;
+        if !out.contains(&abs) {
+            out.push(abs);
+        }
+    }
+    Ok(out)
+}
+
 /// The socket as the sandbox spells it, or why there is no sandbox. The opt-out is said here.
 fn enter(name: &str, socket: &Path, plan: fn(&Path) -> Plan) -> Result<PathBuf, String> {
     enter_with(name, socket, plan)
@@ -128,5 +169,19 @@ mod tests {
             "(allow mach-lookup (global-name (param \"SERVICE0\")) (global-name (param \"SERVICE1\")))\n"
         ));
         assert_eq!(profile.parameters.last(), Some(&("SERVICE1".into(), b"guesthouse.fedora.vdec".to_vec())));
+    }
+
+    #[test]
+    fn pvg_host_plan_grants_only_frame_sync_service_and_explicit_dirs() {
+        let cache = PathBuf::from("/private/tmp/pvg-cache");
+        let bundle = PathBuf::from("/Applications/Example.app/Contents");
+        let profile = pvg_host_plan(std::slice::from_ref(&cache), std::slice::from_ref(&bundle)).profile();
+        assert!(profile.text.starts_with("(version 1)\n(deny default)\n"));
+        assert!(profile.text.contains(r#"(xpc-service-name "com.apple.MTLCompilerService")"#));
+        assert!(profile.text.contains("(allow mach-lookup (global-name (param \"SERVICE0\")))\n"));
+        assert_eq!(
+            profile.parameters.last(),
+            Some(&("SERVICE0".into(), FRAME_SYNC_SERVICE.as_bytes().to_vec()))
+        );
     }
 }

@@ -2702,6 +2702,7 @@ dependencies = [
 name = "guesthouse-hvf-sys"
 version = "0.22.0"
 dependencies = [
+ "guesthouse-jail",
  "libc",
 ]
 

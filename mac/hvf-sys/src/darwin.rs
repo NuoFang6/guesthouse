@@ -155,7 +155,7 @@ pub struct VmAllocation {
 
 // SAFETY: `VmAllocation` uniquely owns its anonymous host virtual memory region.
 unsafe impl Send for VmAllocation {}
-// SAFETY: Shared references only allow immutable access, matching `Box<[u8]>`.
+// SAFETY: Shared references only expose raw pointer and length without creating aliasing slices.
 unsafe impl Sync for VmAllocation {}
 
 impl VmAllocation {
@@ -184,18 +184,6 @@ impl VmAllocation {
     /// Whether the allocation is empty (always `false` for valid allocations).
     pub fn is_empty(&self) -> bool {
         self.size == 0
-    }
-
-    /// Immutable view of the host RAM buffer.
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `self.ptr` is valid for `self.size` zero-initialized readable bytes.
-        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.size) }
-    }
-
-    /// Mutable view of the host RAM buffer.
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `self.ptr` is uniquely owned and valid for `self.size` writable bytes.
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.size) }
     }
 }
 

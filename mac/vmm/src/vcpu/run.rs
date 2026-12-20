@@ -11,10 +11,11 @@ use guesthouse_hvf_sys::{Vcpu, VcpuConfig, VcpuExit, Vm, sys};
 use super::exit::{StepOutcome, handle_vcpu_exception};
 use super::{
     GuestPhysMap, RESET_CPSR_EL1H, RESET_SCTLR_EL1, StartGate, VcpuRunConfig, VmSyncState,
-    apply_vcpu_thread_qos, current_thread_cpu_ns, host_counter_ticks,
+    apply_vcpu_thread_qos, current_thread_cpu_ns, host_counter_ticks, join_vcpu_handles,
+    should_wait_and_reset_for_cpu_on,
 };
 use crate::mmio::MmioRouter;
-use crate::psci::{ExitReason, PsciCoordinator, VcpuPowerState};
+use crate::psci::{ExitReason, PsciCoordinator};
 use crate::traits::{AccelStats, VcpuExitCounts, VmStatus};
 
 /// Shadow state for per-vCPU trapped debug/OS-lock registers and zero-cost exit counters.
@@ -32,7 +33,7 @@ pub(super) struct VcpuLocalShadow {
 pub struct VcpuManager {
     sync: Arc<VmSyncState>,
     psci: Arc<PsciCoordinator>,
-    handles: Mutex<Vec<JoinHandle<()>>>,
+    handles: Mutex<Vec<(u32, JoinHandle<()>)>>,
 }
 
 impl VcpuManager {
@@ -79,7 +80,7 @@ impl VcpuManager {
 
         let gate = Arc::new(StartGate::new());
 
-        let mut handles = Vec::with_capacity(cfg.num_vcpus as usize);
+        let mut handles: Vec<(u32, JoinHandle<()>)> = Vec::with_capacity(cfg.num_vcpus as usize);
         for vcpu_idx in 0..cfg.num_vcpus {
             let vm_t = Arc::clone(&vm);
             let cfg_t = cfg.clone();
@@ -89,13 +90,20 @@ impl VcpuManager {
             let psci_t = Arc::clone(&psci);
             let gate_t = Arc::clone(&gate);
 
-            let handle = thread::Builder::new()
-                .name(format!("vcpu-{vcpu_idx}"))
-                .spawn(move || {
-                    vcpu_thread_main(vcpu_idx, vm_t, cfg_t, phys_t, mmio_t, sync_t, psci_t, gate_t);
-                })
-                .map_err(|e| format!("failed to spawn vCPU {vcpu_idx} thread: {e}"))?;
-            handles.push(handle);
+            match thread::Builder::new().name(format!("vcpu-{vcpu_idx}")).spawn(move || {
+                vcpu_thread_main(vcpu_idx, vm_t, cfg_t, phys_t, mmio_t, sync_t, psci_t, gate_t);
+            }) {
+                Ok(handle) => handles.push((vcpu_idx, handle)),
+                Err(e) => {
+                    let err = format!("failed to spawn vCPU {vcpu_idx} thread: {e}");
+                    gate.abort(err.clone());
+                    psci.request_shutdown(ExitReason::Fatal(err.clone()));
+                    for (_, h) in handles {
+                        let _ = h.join();
+                    }
+                    return Err(err);
+                }
+            }
         }
 
         // Wait until all vCPUs have finished ordered `hv_vcpu_create` and `MPIDR_EL1` / TSO init.
@@ -103,7 +111,7 @@ impl VcpuManager {
 
         if let Some(err) = init_err {
             psci.request_shutdown(ExitReason::Fatal(err.clone()));
-            for h in handles {
+            for (_, h) in handles {
                 let _ = h.join();
             }
             return Err(err);
@@ -129,11 +137,8 @@ impl VcpuManager {
 
     /// Wait for all vCPU threads to exit and return the VM's [`ExitReason`].
     pub fn wait(&self) -> ExitReason {
-        let handles = std::mem::take(&mut *self.handles.lock().unwrap());
-        for h in handles {
-            let _ = h.join();
-        }
-        self.psci.exit_reason().unwrap_or(ExitReason::Quit)
+        let handles = std::mem::take(&mut *self.handles.lock().unwrap_or_else(|e| e.into_inner()));
+        join_vcpu_handles(handles, &self.psci)
     }
 
     /// Snapshot of VM status.
@@ -163,6 +168,34 @@ impl VcpuManager {
     }
 }
 
+impl Drop for VcpuManager {
+    fn drop(&mut self) {
+        let handles = std::mem::take(&mut *self.handles.lock().unwrap_or_else(|e| e.into_inner()));
+        if !handles.is_empty() {
+            self.psci.request_shutdown(ExitReason::Quit);
+            for (_, h) in handles {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+struct VcpuExitGuard<'a> {
+    vcpu_idx: u32,
+    sync: &'a VmSyncState,
+    psci: &'a PsciCoordinator,
+}
+
+impl Drop for VcpuExitGuard<'_> {
+    fn drop(&mut self) {
+        self.sync.unregister_vcpu_id(self.vcpu_idx);
+        self.sync.mark_exited(self.vcpu_idx);
+        if thread::panicking() {
+            self.psci.request_shutdown(ExitReason::Fatal(format!("vCPU {} thread panicked", self.vcpu_idx)));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn vcpu_thread_main(
     vcpu_idx: u32,
@@ -174,10 +207,10 @@ fn vcpu_thread_main(
     psci: Arc<PsciCoordinator>,
     gate: Arc<StartGate>,
 ) {
+    let _exit_guard = VcpuExitGuard { vcpu_idx, sync: &sync, psci: &psci };
     let _ = apply_vcpu_thread_qos();
 
     if !gate.wait_turn(vcpu_idx) {
-        sync.mark_exited(vcpu_idx);
         return;
     }
 
@@ -193,28 +226,27 @@ fn vcpu_thread_main(
                 sync.set_parked(vcpu_idx, true);
             }
             if !gate.finish_ok_and_wait_go() {
-                sync.unregister_vcpu_id(vcpu_idx);
-                sync.mark_exited(vcpu_idx);
                 return;
             }
             pair
         }
         Err(err) => {
             gate.finish_err(err);
-            sync.mark_exited(vcpu_idx);
             return;
         }
     };
 
     // Main vCPU lifecycle loop: handles boot, CPU_OFF -> CPU_ON hotplug, pause/resume, and exits.
+    let mut after_cpu_off = vcpu_idx != 0;
     'lifecycle: loop {
         if psci.is_shutting_down() {
             break;
         }
 
-        // If this vCPU is currently `Off` (initial state for secondary vCPUs or after `CPU_OFF`),
-        // flush telemetry and park on the PSCI condvar without destroying `vcpu`.
-        if psci.state(vcpu_idx) == VcpuPowerState::Off {
+        // If this vCPU is `Off` or already transitioned `Off -> Starting` by an immediate
+        // `PSCI CPU_ON` from another vCPU, flush telemetry, consume `CPU_ON`, and reset state.
+        let was_off = std::mem::replace(&mut after_cpu_off, false);
+        if should_wait_and_reset_for_cpu_on(&psci, vcpu_idx, was_off) {
             refresh_vcpu_telemetry(vcpu_idx, &vcpu, &mut shadow, &sync, sync.telemetry_sample_gen());
             sync.set_parked(vcpu_idx, true);
             let Some((entry, context_id)) = psci.wait_for_cpu_on(vcpu_idx) else {
@@ -286,6 +318,7 @@ fn vcpu_thread_main(
                         Ok(StepOutcome::Continue) => {}
                         Ok(StepOutcome::CpuOff) => {
                             // Transition back to outer loop which flushes telemetry & parks.
+                            after_cpu_off = true;
                             break;
                         }
                         Ok(StepOutcome::Shutdown) => {
@@ -315,9 +348,7 @@ fn vcpu_thread_main(
     }
 
     refresh_vcpu_telemetry(vcpu_idx, &vcpu, &mut shadow, &sync, sync.telemetry_sample_gen());
-    sync.unregister_vcpu_id(vcpu_idx);
     drop(vcpu);
-    sync.mark_exited(vcpu_idx);
 }
 
 fn refresh_vcpu_telemetry(
@@ -422,6 +453,9 @@ fn reset_vcpu_for_entry(
     vcpu.set_reg(sys::HV_REG_CPSR, RESET_CPSR_EL1H).map_err(|e| format!("set CPSR: {e}"))?;
     vcpu.set_reg(sys::HV_REG_FPCR, 0).map_err(|e| format!("set FPCR: {e}"))?;
     vcpu.set_reg(sys::HV_REG_FPSR, 0).map_err(|e| format!("set FPSR: {e}"))?;
+    for q in 0..32u32 {
+        let _ = vcpu.set_simd_fp_reg(sys::HV_SIMD_FP_REG_Q0 + q, [0u8; 16]);
+    }
 
     // Reset architectural EL1 control & translation registers cleanly.
     let sys_inits: [(sys::hv_sys_reg_t, u64); 19] = [

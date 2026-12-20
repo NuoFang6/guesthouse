@@ -2,7 +2,7 @@
 //! Live diagnostic probe for Apple's ARM64 `Hypervisor.framework` (macOS 15–27).
 //!
 //! Usage:
-//!   hvf-probe [--json]
+//!   hvf-probe [--json] [--sandbox-probe]
 
 use std::process::ExitCode;
 
@@ -20,11 +20,20 @@ fn main() -> ExitCode {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod darwin_main {
     use std::fmt::Write as _;
-    use std::process::ExitCode;
+    use std::fs::File;
+    use std::io::ErrorKind;
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Command, ExitCode};
 
     use guesthouse_hvf_sys::{
-        Capabilities, GicConfig, GicParams, HvError, IpaGranule, MemoryFlags, Vm, VmAllocation, VmConfig, sys,
+        Capabilities, GicConfig, GicParams, HvError, IpaGranule, MemoryFlags, VcpuExit, Vm, VmAllocation,
+        VmConfig, sys,
     };
+    use guesthouse_jail::macos as jail_macos;
+
+    unsafe extern "C" {
+        fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
+    }
 
     const GICD_BASE: u64 = 0x0800_0000;
     const GICM_BASE: u64 = 0x0802_0000;
@@ -33,7 +42,14 @@ mod darwin_main {
     const MSI_INTID_COUNT: u32 = 256; // SPIs 256..=511
     const MSI_DOORBELL_IPA: u64 = GICM_BASE + sys::HV_GIC_REG_GICM_SET_SPI_NSR as u64;
     const RAM_IPA: u64 = 0x4000_0000;
+    const RAM2_IPA: u64 = 0x4001_0000;
     const RAM_SIZE: usize = 16 * 1024;
+    /// ARM64 `hvc #0` encoding (`0xd400_0002`).
+    const INSN_HVC_0: u32 = 0xd400_0002;
+    /// ARM64 EL1h with DAIF masked.
+    const CPSR_EL1H_DAIF: u64 = 0x3c5;
+    /// `ESR_EL2.EC` for HVC instruction execution in AArch64 state.
+    const EC_HVC64: u8 = 0x16;
 
     #[derive(Default)]
     struct ProbeReport {
@@ -59,19 +75,25 @@ mod darwin_main {
 
     pub fn run() -> ExitCode {
         let mut json_mode = false;
+        let mut sandbox_probe = false;
         for arg in std::env::args().skip(1) {
             match arg.as_str() {
                 "--json" => json_mode = true,
+                "--sandbox-probe" => sandbox_probe = true,
                 "-h" | "--help" => {
-                    println!("Usage: hvf-probe [--json]");
+                    println!("Usage: hvf-probe [--json] [--sandbox-probe]");
                     return ExitCode::SUCCESS;
                 }
                 other => {
                     eprintln!("hvf-probe: unknown option: {other}");
-                    eprintln!("Usage: hvf-probe [--json]");
+                    eprintln!("Usage: hvf-probe [--json] [--sandbox-probe]");
                     return ExitCode::from(2);
                 }
             }
+        }
+
+        if sandbox_probe {
+            return run_sandbox_probe(json_mode);
         }
 
         let mut report = ProbeReport::default();
@@ -412,6 +434,277 @@ mod darwin_main {
         let _ = writeln!(s, "    \"simd_q0_roundtrip\": {},", json_opt_bool(r.simd_q0_roundtrip));
         let _ = writeln!(s, "    \"wfi_time_ticks\": {},", json_opt_u64(r.wfi_time_ticks));
         let _ = writeln!(s, "    \"destroyed\": {}", r.vcpu_destroyed);
+        let _ = writeln!(s, "  }}");
+        let _ = write!(s, "}}");
+        s
+    }
+
+    #[derive(Default)]
+    struct SandboxProbeReport {
+        ok: bool,
+        error: Option<String>,
+        sandbox_wanted: bool,
+        sandbox_applied: bool,
+        deny_etc_passwd: Option<bool>,
+        deny_tcp_connect: Option<bool>,
+        deny_exec_true: Option<bool>,
+        vcpu_hvc_exit: bool,
+        vcpu_exit_ec: Option<u8>,
+        vcpu_exit_pc: Option<u64>,
+        ram2_alloc_map_unmap: bool,
+        msi_sent: bool,
+        wfi_time_ticks: Option<u64>,
+        gic_state_size: Option<usize>,
+        ram1_unmapped: bool,
+        vcpu_destroyed: bool,
+        vm_destroyed: bool,
+    }
+
+    fn run_sandbox_probe(json_mode: bool) -> ExitCode {
+        let mut report = SandboxProbeReport::default();
+        match execute_sandbox_probe(&mut report) {
+            Ok(()) => {
+                let negative_ok = if report.sandbox_applied {
+                    report.deny_etc_passwd == Some(true)
+                        && report.deny_tcp_connect == Some(true)
+                        && report.deny_exec_true == Some(true)
+                } else {
+                    true
+                };
+                report.ok = negative_ok
+                    && report.vcpu_hvc_exit
+                    && report.ram2_alloc_map_unmap
+                    && report.msi_sent
+                    && report.gic_state_size.is_some_and(|n| n > 0)
+                    && report.ram1_unmapped
+                    && report.vcpu_destroyed
+                    && report.vm_destroyed;
+                if !report.ok && report.error.is_none() {
+                    report.error = Some("one or more sandbox probe assertions failed".to_string());
+                }
+            }
+            Err(msg) => {
+                report.ok = false;
+                report.error = Some(msg);
+            }
+        }
+
+        if json_mode {
+            println!("{}", format_sandbox_json(&report));
+        } else {
+            print_sandbox_human(&report);
+        }
+
+        if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    }
+
+    fn execute_sandbox_probe(report: &mut SandboxProbeReport) -> Result<(), String> {
+        // 1. Pre-resolve weak HVF symbols before entering Seatbelt.
+        let caps = Capabilities::query().map_err(|e| format!("Capabilities::query: {e}"))?;
+
+        // Bind a real loopback listener pre-sandbox so the TCP connect probe tests Seatbelt's
+        // EPERM rather than ECONNREFUSED.
+        let tcp_listener =
+            TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("TcpListener::bind: {e}"))?;
+        let tcp_addr = tcp_listener.local_addr().map_err(|e| format!("TcpListener::local_addr: {e}"))?;
+
+        let mut vm_cfg = VmConfig::new().map_err(|e| format!("VmConfig::new: {e}"))?;
+        vm_cfg
+            .set_ipa_size(caps.max_ipa_size)
+            .map_err(|e| format!("set_ipa_size({}): {e}", caps.max_ipa_size))?;
+        if caps.has_ipa_granule_api {
+            match vm_cfg.set_ipa_granule(IpaGranule::Kb16) {
+                Ok(()) | Err(HvError::Unsupported) => {}
+                Err(e) => return Err(format!("set_ipa_granule(16KB): {e}")),
+            }
+        }
+
+        // Declare host RAM before `vm` so Drop always destroys `vm` before deallocating RAM.
+        let ram1 = VmAllocation::new(RAM_SIZE).map_err(|e| format!("hv_vm_allocate(ram1): {e}"))?;
+        let insn = INSN_HVC_0.to_le_bytes();
+        // SAFETY: `ram1` is uniquely owned with `RAM_SIZE >= 4` bytes and no vCPU is running yet.
+        unsafe {
+            core::ptr::copy_nonoverlapping(insn.as_ptr(), ram1.as_ptr(), insn.len());
+            sys_icache_invalidate(ram1.as_ptr().cast(), insn.len());
+        }
+
+        let vm = Vm::create(Some(&vm_cfg)).map_err(|e| format!("hv_vm_create: {e}"))?;
+
+        let mut gic_cfg = GicConfig::new().map_err(|e| format!("hv_gic_config_create: {e}"))?;
+        gic_cfg.set_distributor_base(GICD_BASE).map_err(|e| format!("set_distributor_base: {e}"))?;
+        gic_cfg.set_msi_region_base(GICM_BASE).map_err(|e| format!("set_msi_region_base: {e}"))?;
+        gic_cfg
+            .set_msi_interrupt_range(MSI_INTID_BASE, MSI_INTID_COUNT)
+            .map_err(|e| format!("set_msi_interrupt_range: {e}"))?;
+        gic_cfg.set_redistributor_base(GICR_BASE).map_err(|e| format!("set_redistributor_base: {e}"))?;
+        let gic = vm.create_gic(&gic_cfg).map_err(|e| format!("hv_gic_create: {e}"))?;
+
+        // SAFETY: `ram1` stays live until after `vm.unmap` and `vm.destroy`.
+        unsafe { vm.map(ram1.as_ptr().cast(), RAM_IPA, RAM_SIZE, MemoryFlags::READ_WRITE_EXEC) }
+            .map_err(|e| format!("hv_vm_map(ram1): {e}"))?;
+
+        let mut vcpu = vm.create_vcpu(None).map_err(|e| format!("hv_vcpu_create: {e}"))?;
+        vcpu.set_sys_reg(sys::HV_SYS_REG_MPIDR_EL1, 0).map_err(|e| format!("set MPIDR_EL1=0: {e}"))?;
+        vcpu.set_reg(sys::HV_REG_CPSR, CPSR_EL1H_DAIF).map_err(|e| format!("set CPSR: {e}"))?;
+        vcpu.set_reg(sys::HV_REG_PC, RAM_IPA).map_err(|e| format!("set PC: {e}"))?;
+
+        // 2. Enter tight `Plan::nothing()` Seatbelt profile (honoring `GUESTHOUSE_JAIL=off`).
+        report.sandbox_wanted = jail_macos::wanted();
+        if report.sandbox_wanted {
+            jail_macos::apply(&jail_macos::Plan::nothing())
+                .map_err(|e| format!("jail::macos::apply(Plan::nothing): {e}"))?;
+            report.sandbox_applied = true;
+        }
+
+        // 3. Negative probes inside the sandbox (must fail with EPERM / PermissionDenied).
+        if report.sandbox_applied {
+            let passwd = File::open("/etc/passwd");
+            report.deny_etc_passwd =
+                Some(matches!(passwd, Err(ref e) if e.kind() == ErrorKind::PermissionDenied));
+            if report.deny_etc_passwd != Some(true) {
+                return Err(format!("negative probe /etc/passwd did not return EPERM: {passwd:?}"));
+            }
+
+            let tcp = TcpStream::connect(tcp_addr);
+            report.deny_tcp_connect =
+                Some(matches!(tcp, Err(ref e) if e.kind() == ErrorKind::PermissionDenied));
+            if report.deny_tcp_connect != Some(true) {
+                return Err(format!("negative probe TCP connect did not return EPERM: {tcp:?}"));
+            }
+
+            let exec = Command::new("/usr/bin/true").status();
+            report.deny_exec_true =
+                Some(matches!(exec, Err(ref e) if e.kind() == ErrorKind::PermissionDenied));
+            if report.deny_exec_true != Some(true) {
+                return Err(format!("negative probe /usr/bin/true did not return EPERM: {exec:?}"));
+            }
+        }
+        drop(tcp_listener);
+
+        // 4. Positive HVF operations inside the sandbox.
+        let exit = vcpu.run().map_err(|e| format!("hv_vcpu_run inside sandbox: {e}"))?;
+        match exit {
+            VcpuExit::Exception(ex) => {
+                let ec = ex.exception_class();
+                let pc = vcpu.reg(sys::HV_REG_PC).map_err(|e| format!("get PC after exit: {e}"))?;
+                report.vcpu_exit_ec = Some(ec);
+                report.vcpu_exit_pc = Some(pc);
+                if ec != EC_HVC64 || ex.iss() != 0 || pc != RAM_IPA + 4 {
+                    return Err(format!(
+                        "unexpected HVC exit: ec=0x{ec:02x} iss=0x{:x} pc=0x{pc:x}",
+                        ex.iss()
+                    ));
+                }
+                report.vcpu_hvc_exit = true;
+            }
+            other => return Err(format!("unexpected vCPU exit inside sandbox: {other:?}")),
+        }
+
+        // Allocate, map, and unmap a second guest RAM region inside the sandbox.
+        let ram2 =
+            VmAllocation::new(RAM_SIZE).map_err(|e| format!("hv_vm_allocate(ram2) in sandbox: {e}"))?;
+        // SAFETY: `ram2` stays live until after `vm.unmap(RAM2_IPA, RAM_SIZE)`.
+        unsafe { vm.map(ram2.as_ptr().cast(), RAM2_IPA, RAM_SIZE, MemoryFlags::READ_WRITE) }
+            .map_err(|e| format!("hv_vm_map(ram2) in sandbox: {e}"))?;
+        vm.unmap(RAM2_IPA, RAM_SIZE).map_err(|e| format!("hv_vm_unmap(ram2) in sandbox: {e}"))?;
+        drop(ram2);
+        report.ram2_alloc_map_unmap = true;
+
+        // Send an MSI via the in-kernel GIC inside the sandbox.
+        gic.send_msi(MSI_DOORBELL_IPA, MSI_INTID_BASE)
+            .map_err(|e| format!("hv_gic_send_msi inside sandbox: {e}"))?;
+        report.msi_sent = true;
+
+        if caps.has_wfi_time_api {
+            let ticks = vcpu
+                .wait_for_interrupt_time()
+                .map_err(|e| format!("hv_vcpu_get_wait_for_interrupt_time in sandbox: {e}"))?;
+            report.wfi_time_ticks = Some(ticks);
+        }
+
+        let gic_state = gic.save_state().map_err(|e| format!("hv_gic_state_create in sandbox: {e}"))?;
+        let state_size = gic_state.size().map_err(|e| format!("hv_gic_state_get_size in sandbox: {e}"))?;
+        report.gic_state_size = Some(state_size);
+        drop(gic_state);
+
+        // Clean teardown inside the sandbox.
+        vm.unmap(RAM_IPA, RAM_SIZE).map_err(|e| format!("hv_vm_unmap(ram1) in sandbox: {e}"))?;
+        report.ram1_unmapped = true;
+
+        vcpu.destroy().map_err(|e| format!("hv_vcpu_destroy in sandbox: {e}"))?;
+        report.vcpu_destroyed = true;
+
+        vm.destroy().map_err(|e| format!("hv_vm_destroy in sandbox: {e}"))?;
+        report.vm_destroyed = true;
+        drop(ram1);
+
+        Ok(())
+    }
+
+    fn print_sandbox_human(r: &SandboxProbeReport) {
+        println!("hvf-probe --sandbox-probe: {}", if r.ok { "PASS" } else { "FAIL" });
+        if let Some(err) = &r.error {
+            println!("  error: {err}");
+        }
+        println!(
+            "  sandbox: wanted={} applied={} (profile=Plan::nothing)",
+            r.sandbox_wanted, r.sandbox_applied
+        );
+        println!(
+            "  negative: deny_etc_passwd={:?} deny_tcp_connect={:?} deny_exec_true={:?}",
+            r.deny_etc_passwd, r.deny_tcp_connect, r.deny_exec_true
+        );
+        println!(
+            "  positive: vcpu_hvc_exit={} (ec={:?} pc={:#x}) ram2_map_unmap={} msi_sent={} wfi_ticks={:?} gic_state_bytes={:?}",
+            r.vcpu_hvc_exit,
+            r.vcpu_exit_ec,
+            r.vcpu_exit_pc.unwrap_or(0),
+            r.ram2_alloc_map_unmap,
+            r.msi_sent,
+            r.wfi_time_ticks,
+            r.gic_state_size
+        );
+        println!(
+            "  cleanup: ram1_unmapped={} vcpu_destroyed={} vm_destroyed={}",
+            r.ram1_unmapped, r.vcpu_destroyed, r.vm_destroyed
+        );
+    }
+
+    fn format_sandbox_json(r: &SandboxProbeReport) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "{{");
+        let _ = writeln!(s, "  \"ok\": {},", r.ok);
+        match &r.error {
+            Some(e) => {
+                let _ = writeln!(s, "  \"error\": {},", json_escape(e));
+            }
+            None => {
+                let _ = writeln!(s, "  \"error\": null,");
+            }
+        }
+        let _ = writeln!(s, "  \"sandbox\": {{");
+        let _ = writeln!(s, "    \"wanted\": {},", r.sandbox_wanted);
+        let _ = writeln!(s, "    \"applied\": {},", r.sandbox_applied);
+        let _ = writeln!(s, "    \"profile\": \"Plan::nothing\"");
+        let _ = writeln!(s, "  }},");
+        let _ = writeln!(s, "  \"negative\": {{");
+        let _ = writeln!(s, "    \"deny_etc_passwd\": {},", json_opt_bool(r.deny_etc_passwd));
+        let _ = writeln!(s, "    \"deny_tcp_connect\": {},", json_opt_bool(r.deny_tcp_connect));
+        let _ = writeln!(s, "    \"deny_exec_true\": {}", json_opt_bool(r.deny_exec_true));
+        let _ = writeln!(s, "  }},");
+        let _ = writeln!(s, "  \"positive\": {{");
+        let _ = writeln!(s, "    \"vcpu_hvc_exit\": {},", r.vcpu_hvc_exit);
+        let _ = writeln!(s, "    \"vcpu_exit_ec\": {},", json_opt_u32(r.vcpu_exit_ec.map(u32::from)));
+        let _ = writeln!(s, "    \"vcpu_exit_pc\": {},", json_opt_u64(r.vcpu_exit_pc));
+        let _ = writeln!(s, "    \"ram2_alloc_map_unmap\": {},", r.ram2_alloc_map_unmap);
+        let _ = writeln!(s, "    \"msi_sent\": {},", r.msi_sent);
+        let _ = writeln!(s, "    \"wfi_time_ticks\": {},", json_opt_u64(r.wfi_time_ticks));
+        let _ = writeln!(s, "    \"gic_state_size\": {}", json_opt_usize(r.gic_state_size));
+        let _ = writeln!(s, "  }},");
+        let _ = writeln!(s, "  \"cleanup\": {{");
+        let _ = writeln!(s, "    \"ram1_unmapped\": {},", r.ram1_unmapped);
+        let _ = writeln!(s, "    \"vcpu_destroyed\": {},", r.vcpu_destroyed);
+        let _ = writeln!(s, "    \"vm_destroyed\": {}", r.vm_destroyed);
         let _ = writeln!(s, "  }}");
         let _ = write!(s, "}}");
         s

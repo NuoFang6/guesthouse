@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! macOS CoreAudio / AudioToolbox FFI and `DefaultOutput` AudioUnit wrapper.
 
-use super::render::{PlaybackRenderState, render_playback_frames};
+use super::render::{PlaybackRenderState, render_playback_frames_rt};
 use guesthouse_kosm_bus_proto::KOSM_AUDIO_DEFAULT_PERIOD_FRAMES;
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
@@ -320,7 +320,7 @@ unsafe extern "C" fn coreaudio_render_callback(
 
     // SAFETY: `buf0.m_data` is 4-byte aligned and writable for `total_samples * 4` bytes.
     let out_slice = unsafe { std::slice::from_raw_parts_mut(buf0.m_data.cast::<f32>(), total_samples) };
-    let is_silence = render_playback_frames(state, out_slice);
+    let is_silence = render_playback_frames_rt(state, out_slice);
 
     // Zero any trailing bytes beyond `total_samples * 4` if CoreAudio over-sized the buffer.
     let written_bytes = total_samples * size_of::<f32>();

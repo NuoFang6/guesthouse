@@ -3,8 +3,9 @@
 //! management, and active MMIO BAR routing table.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Arc, RwLock};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::layout::{HOST_PAGE_SIZE, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE};
 use crate::pci::ecam::{PciEcamDevice, PciMmioWindow};
@@ -184,20 +185,41 @@ impl DeviceSlot {
     }
 }
 
+#[cfg(test)]
+struct LiveSnapshotToken(Arc<AtomicUsize>);
+
+#[cfg(test)]
+impl LiveSnapshotToken {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+#[cfg(test)]
+impl Drop for LiveSnapshotToken {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct BarSnapshot {
     entries: Box<[ActiveBarMapping]>,
+    #[cfg(test)]
+    _live: LiveSnapshotToken,
 }
 
 struct PciBusInner {
     devices: BTreeMap<PciBdf, DeviceSlot>,
     active_bars: Vec<ActiveBarMapping>,
-    retired_snapshots: Vec<usize>,
+    #[cfg(test)]
+    live_snapshots: Arc<AtomicUsize>,
     next_mmio32: u64,
     next_mmio64: u64,
 }
 
 impl PciBusInner {
-    fn rebuild_active_bars(&mut self, bar_snap: &AtomicPtr<BarSnapshot>) {
+    fn rebuild_active_bars(&mut self) -> BarSnapshot {
         self.active_bars.clear();
         for slot in self.devices.values() {
             for bar in &slot.bars {
@@ -220,16 +242,37 @@ impl PciBusInner {
             }
         }
         self.active_bars.sort_by_key(|m| m.ipa);
-        self.publish_snapshot(bar_snap);
+        self.build_snapshot()
     }
 
-    fn publish_snapshot(&mut self, bar_snap: &AtomicPtr<BarSnapshot>) {
-        let next =
-            Box::into_raw(Box::new(BarSnapshot { entries: self.active_bars.clone().into_boxed_slice() }));
-        let prev = bar_snap.swap(next, Ordering::AcqRel);
-        if !prev.is_null() {
-            self.retired_snapshots.push(prev as usize);
+    fn build_snapshot(&self) -> BarSnapshot {
+        BarSnapshot {
+            entries: self.active_bars.clone().into_boxed_slice(),
+            #[cfg(test)]
+            _live: LiveSnapshotToken::new(&self.live_snapshots),
         }
+    }
+
+    fn collect_other_occupied_ranges(&self, exclude_bdf: PciBdf) -> Vec<(u64, u64)> {
+        let mut occupied = Vec::new();
+        for (&bdf, slot) in &self.devices {
+            if bdf == exclude_bdf {
+                continue;
+            }
+            for bar in &slot.bars {
+                if let Some(ipa) = bar.mapped_ipa
+                    && let Some(end) = ipa.checked_add(bar.def.size)
+                {
+                    occupied.push((ipa, end));
+                }
+            }
+            if let Some(ipa) = slot.rom_mapped_ipa
+                && let Some(end) = ipa.checked_add(u64::from(slot.rom_size))
+            {
+                occupied.push((ipa, end));
+            }
+        }
+        occupied
     }
 
     fn update_multifunc_flags(&mut self) {
@@ -247,9 +290,12 @@ impl PciBusInner {
 
 /// Root PCIe bus owning devices, ECAM dispatch, dynamic BAR assignment, and Stage-2 BAR callbacks.
 pub struct PciBus {
+    /// Serializes PCI command/BAR/ROM Stage-2 transitions and snapshot publications so concurrent
+    /// vCPUs cannot reorder `on_bar_unmapped`/`on_bar_mapped` callbacks. Never taken on MMIO.
+    bar_transition_lock: Mutex<()>,
     inner: RwLock<PciBusInner>,
     /// Immutable sorted BAR snapshot published on ECAM BAR mutations and read lock-free on MMIO.
-    bar_snap: AtomicPtr<BarSnapshot>,
+    bar_snap: SnapshotCell<BarSnapshot>,
 }
 
 impl Default for PciBus {
@@ -260,16 +306,24 @@ impl Default for PciBus {
 
 impl PciBus {
     pub fn new() -> Self {
-        let initial = Box::into_raw(Box::new(BarSnapshot { entries: Box::new([]) }));
+        #[cfg(test)]
+        let live_snapshots = Arc::new(AtomicUsize::new(0));
+        let initial = BarSnapshot {
+            entries: Box::new([]),
+            #[cfg(test)]
+            _live: LiveSnapshotToken::new(&live_snapshots),
+        };
         Self {
+            bar_transition_lock: Mutex::new(()),
             inner: RwLock::new(PciBusInner {
                 devices: BTreeMap::new(),
                 active_bars: Vec::new(),
-                retired_snapshots: Vec::new(),
+                #[cfg(test)]
+                live_snapshots,
                 next_mmio32: PCIE_MMIO32_BASE,
                 next_mmio64: PCIE_MMIO64_BASE,
             }),
-            bar_snap: AtomicPtr::new(initial),
+            bar_snap: SnapshotCell::new(initial),
         }
     }
 
@@ -279,12 +333,13 @@ impl PciBus {
     pub fn add_device(&self, dev: Arc<dyn PciDevice>) -> Result<(), String> {
         let bdf = dev.bdf();
         let defs = dev.bar_defs();
-        let mut guard = self.inner.write().unwrap();
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.devices.contains_key(&bdf) {
             return Err(format!("duplicate PCI device at {:02x}:{:02x}.{}", bdf.bus, bdf.dev, bdf.func));
         }
 
         let mut bar_regs = [0u32; 6];
+        let mut used_bar_slots = [false; 6];
         let mut bars = Vec::with_capacity(defs.len());
 
         for &def in defs {
@@ -297,6 +352,13 @@ impl PciBus {
             let idx = usize::from(def.index);
             if idx >= 6 || (def.kind.is_64bit() && idx >= 5) {
                 return Err(format!("PCI BAR {} index out of range", def.index));
+            }
+            if used_bar_slots[idx] || (def.kind.is_64bit() && used_bar_slots[idx + 1]) {
+                return Err(format!("PCI BAR {} overlaps another BAR slot on {bdf:?}", def.index));
+            }
+            used_bar_slots[idx] = true;
+            if def.kind.is_64bit() {
+                used_bar_slots[idx + 1] = true;
             }
 
             let align = def.size.max(HOST_PAGE_SIZE as u64);
@@ -387,7 +449,7 @@ impl PciBus {
     /// Read from PCI configuration space for `bdf` at register `reg` (`0..4096`).
     pub fn config_read(&self, bdf: PciBdf, reg: u16, size: usize) -> u64 {
         let size = size.clamp(1, 4);
-        let guard = self.inner.read().unwrap();
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let Some(slot) = guard.devices.get(&bdf) else {
             return match size {
                 1 => 0xff,
@@ -424,147 +486,243 @@ impl PciBus {
     /// Write to PCI configuration space for `bdf` at register `reg` (`0..4096`).
     pub fn config_write(&self, bdf: PciBdf, reg: u16, size: usize, value: u64) {
         let size = size.clamp(1, 4);
-        let mut unmap_ops: Vec<(Arc<dyn PciDevice>, u8, u64)> = Vec::new();
-        let mut map_ops: Vec<(Arc<dyn PciDevice>, u8, u64)> = Vec::new();
+        let touches_bus_regs = (0..size).any(|i| {
+            let pos = reg.saturating_add(i as u16);
+            matches!(pos, 0x04..=0x05 | 0x10..=0x27 | 0x30..=0x33)
+        });
+
+        if !touches_bus_regs {
+            let dev = {
+                let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+                guard.devices.get(&bdf).map(|slot| Arc::clone(&slot.dev))
+            };
+            if let Some(dev) = dev {
+                dev.config_write(reg, size, value);
+            }
+            return;
+        }
+
         let mut cmd_notify: Option<(Arc<dyn PciDevice>, u16)> = None;
         let mut forward_dev: Option<Arc<dyn PciDevice>> = None;
 
         {
-            let mut guard = self.inner.write().unwrap();
-            let Some(slot) = guard.devices.get_mut(&bdf) else {
-                return;
-            };
+            let _transition = self.bar_transition_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut unmap_ops: Vec<(Arc<dyn PciDevice>, u8, u64)> = Vec::new();
+            let mut map_ops: Vec<(Arc<dyn PciDevice>, u8, u64)> = Vec::new();
+            let mut next_snapshot: Option<BarSnapshot> = None;
 
-            let val_bytes = value.to_le_bytes();
-            let mut cmd_bytes = slot.command.to_le_bytes();
-            let mut cmd_changed = false;
-            let mut bars_touched = false;
-            let mut rom_touched = false;
-
-            for (i, &b) in val_bytes.iter().take(size).enumerate() {
-                let pos = reg.saturating_add(i as u16);
-                match pos {
-                    0x04 => {
-                        cmd_bytes[0] = b;
-                        cmd_changed = true;
-                    }
-                    0x05 => {
-                        cmd_bytes[1] = b;
-                        cmd_changed = true;
-                    }
-                    0x10..=0x27 => {
-                        let bar_idx = usize::from((pos - 0x10) / 4);
-                        let lane = usize::from((pos - 0x10) % 4);
-                        let mut reg_bytes = slot.bar_regs[bar_idx].to_le_bytes();
-                        reg_bytes[lane] = b;
-                        slot.bar_regs[bar_idx] = u32::from_le_bytes(reg_bytes);
-                        bars_touched = true;
-                    }
-                    0x30..=0x33 if slot.rom_size > 0 => {
-                        let lane = usize::from(pos - 0x30);
-                        let mut reg_bytes = slot.rom_bar_reg.to_le_bytes();
-                        reg_bytes[lane] = b;
-                        slot.rom_bar_reg = u32::from_le_bytes(reg_bytes);
-                        rom_touched = true;
-                    }
-                    _ => {}
-                }
-            }
-
-            if cmd_changed {
-                let new_cmd = u16::from_le_bytes(cmd_bytes) & PCI_COMMAND_WRITABLE_MASK;
-                if new_cmd != slot.command {
-                    slot.command = new_cmd;
-                    cmd_notify = Some((Arc::clone(&slot.dev), new_cmd));
-                    bars_touched = true;
-                    if slot.rom_size > 0 {
-                        rom_touched = true;
-                    }
-                }
-            }
-
-            if bars_touched || rom_touched {
-                if bars_touched {
-                    // Re-apply BAR size masks and immutable type flags to every BAR register.
-                    let mut defined_mask = [false; 6];
-                    for bar in &slot.bars {
-                        let idx = usize::from(bar.def.index);
-                        defined_mask[idx] = true;
-                        slot.bar_regs[idx] = (slot.bar_regs[idx] & bar.mask_lo) | bar.def.kind.flags_low();
-                        if bar.def.kind.is_64bit() {
-                            defined_mask[idx + 1] = true;
-                            slot.bar_regs[idx + 1] &= bar.mask_hi;
-                        }
-                    }
-                    for (i, &is_def) in defined_mask.iter().enumerate() {
-                        if !is_def {
-                            slot.bar_regs[i] = 0;
-                        }
-                    }
-                }
-                if rom_touched && slot.rom_size > 0 {
-                    // Bits 31:log2(rom_size) hold base address, bit 0 is enable; bits 10:1 are reserved 0.
-                    slot.rom_bar_reg &= slot.rom_mask | 1;
+            {
+                let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+                if !guard.devices.contains_key(&bdf) {
+                    return;
                 }
 
-                // Reconcile desired vs currently mapped BAR & Expansion ROM IPAs.
+                let mut occupied = guard.collect_other_occupied_ranges(bdf);
                 let mut mapping_changed = false;
-                let dev_arc = Arc::clone(&slot.dev);
-                if bars_touched {
-                    let desired: Vec<Option<u64>> =
-                        slot.bars.iter().map(|b| slot.compute_desired_ipa(b)).collect();
 
-                    for (bar, want_ipa) in slot.bars.iter_mut().zip(desired) {
-                        if bar.mapped_ipa != want_ipa {
-                            if let Some(old) = bar.mapped_ipa.take() {
-                                unmap_ops.push((Arc::clone(&dev_arc), bar.def.index, old));
+                if let Some(slot) = guard.devices.get_mut(&bdf) {
+                    let val_bytes = value.to_le_bytes();
+                    let mut cmd_bytes = slot.command.to_le_bytes();
+                    let mut cmd_changed = false;
+                    let mut bars_touched = false;
+                    let mut rom_touched = false;
+
+                    for (i, &b) in val_bytes.iter().take(size).enumerate() {
+                        let pos = reg.saturating_add(i as u16);
+                        match pos {
+                            0x04 => {
+                                cmd_bytes[0] = b;
+                                cmd_changed = true;
                             }
-                            if let Some(new_ipa) = want_ipa {
-                                bar.mapped_ipa = Some(new_ipa);
-                                map_ops.push((Arc::clone(&dev_arc), bar.def.index, new_ipa));
+                            0x05 => {
+                                cmd_bytes[1] = b;
+                                cmd_changed = true;
                             }
-                            mapping_changed = true;
+                            0x10..=0x27 => {
+                                let bar_idx = usize::from((pos - 0x10) / 4);
+                                let lane = usize::from((pos - 0x10) % 4);
+                                let mut reg_bytes = slot.bar_regs[bar_idx].to_le_bytes();
+                                reg_bytes[lane] = b;
+                                slot.bar_regs[bar_idx] = u32::from_le_bytes(reg_bytes);
+                                bars_touched = true;
+                            }
+                            0x30..=0x33 if slot.rom_size > 0 => {
+                                let lane = usize::from(pos - 0x30);
+                                let mut reg_bytes = slot.rom_bar_reg.to_le_bytes();
+                                reg_bytes[lane] = b;
+                                slot.rom_bar_reg = u32::from_le_bytes(reg_bytes);
+                                rom_touched = true;
+                            }
+                            _ => {}
                         }
                     }
-                }
-                if rom_touched && slot.rom_size > 0 {
-                    let want_rom_ipa = slot.compute_desired_rom_ipa();
-                    if slot.rom_mapped_ipa != want_rom_ipa {
-                        slot.rom_mapped_ipa = want_rom_ipa;
-                        mapping_changed = true;
+
+                    if cmd_changed {
+                        let new_cmd = u16::from_le_bytes(cmd_bytes) & PCI_COMMAND_WRITABLE_MASK;
+                        if new_cmd != slot.command {
+                            slot.command = new_cmd;
+                            cmd_notify = Some((Arc::clone(&slot.dev), new_cmd));
+                            bars_touched = true;
+                            if slot.rom_size > 0 {
+                                rom_touched = true;
+                            }
+                        }
+                    }
+
+                    if bars_touched || rom_touched {
+                        if bars_touched {
+                            // Re-apply BAR size masks and immutable type flags to every BAR register.
+                            let mut defined_mask = [false; 6];
+                            for bar in &slot.bars {
+                                let idx = usize::from(bar.def.index);
+                                defined_mask[idx] = true;
+                                slot.bar_regs[idx] =
+                                    (slot.bar_regs[idx] & bar.mask_lo) | bar.def.kind.flags_low();
+                                if bar.def.kind.is_64bit() {
+                                    defined_mask[idx + 1] = true;
+                                    slot.bar_regs[idx + 1] &= bar.mask_hi;
+                                }
+                            }
+                            for (i, &is_def) in defined_mask.iter().enumerate() {
+                                if !is_def {
+                                    slot.bar_regs[i] = 0;
+                                }
+                            }
+                        }
+                        if rom_touched && slot.rom_size > 0 {
+                            // Bits 31:log2(rom_size) hold base address, bit 0 is enable; 10:1 reserved 0.
+                            slot.rom_bar_reg &= slot.rom_mask | 1;
+                        }
+
+                        // Compute desired targets and seed `occupied` with unchanged active regions on `bdf`.
+                        let desired_bars: Vec<Option<u64>> = if bars_touched {
+                            slot.bars.iter().map(|b| slot.compute_desired_ipa(b)).collect()
+                        } else {
+                            slot.bars.iter().map(|b| b.mapped_ipa).collect()
+                        };
+                        let desired_rom = if rom_touched && slot.rom_size > 0 {
+                            slot.compute_desired_rom_ipa()
+                        } else {
+                            slot.rom_mapped_ipa
+                        };
+
+                        for (bar, &want) in slot.bars.iter().zip(&desired_bars) {
+                            if bar.mapped_ipa == want
+                                && let Some(ipa) = want
+                                && let Some(end) = ipa.checked_add(bar.def.size)
+                            {
+                                occupied.push((ipa, end));
+                            }
+                        }
+                        if slot.rom_size > 0
+                            && slot.rom_mapped_ipa == desired_rom
+                            && let Some(ipa) = desired_rom
+                            && let Some(end) = ipa.checked_add(u64::from(slot.rom_size))
+                        {
+                            occupied.push((ipa, end));
+                        }
+
+                        // Reconcile changing BARs while rejecting any overlapping placement.
+                        let dev_arc = Arc::clone(&slot.dev);
+                        if bars_touched {
+                            for (bar, want_ipa) in slot.bars.iter_mut().zip(desired_bars) {
+                                if bar.mapped_ipa == want_ipa {
+                                    continue;
+                                }
+                                let effective_want = match want_ipa {
+                                    Some(ipa) => {
+                                        let end = ipa.checked_add(bar.def.size);
+                                        if let Some(end) = end
+                                            && !overlaps_any(ipa, end, &occupied)
+                                        {
+                                            occupied.push((ipa, end));
+                                            Some(ipa)
+                                        } else {
+                                            eprintln!(
+                                                "guesthouse-vmm: rejecting overlapping PCI BAR {} at 0x{ipa:x}..0x{:x} on {:02x}:{:02x}.{}",
+                                                bar.def.index,
+                                                ipa.saturating_add(bar.def.size),
+                                                bdf.bus,
+                                                bdf.dev,
+                                                bdf.func
+                                            );
+                                            None
+                                        }
+                                    }
+                                    None => None,
+                                };
+                                if bar.mapped_ipa != effective_want {
+                                    if let Some(old) = bar.mapped_ipa.take() {
+                                        unmap_ops.push((Arc::clone(&dev_arc), bar.def.index, old));
+                                    }
+                                    if let Some(new_ipa) = effective_want {
+                                        bar.mapped_ipa = Some(new_ipa);
+                                        map_ops.push((Arc::clone(&dev_arc), bar.def.index, new_ipa));
+                                    }
+                                    mapping_changed = true;
+                                }
+                            }
+                        }
+
+                        // Reconcile changing Expansion ROM while rejecting any overlapping placement.
+                        if rom_touched && slot.rom_size > 0 && slot.rom_mapped_ipa != desired_rom {
+                            let rom_len = u64::from(slot.rom_size);
+                            let effective_rom = match desired_rom {
+                                Some(ipa) => {
+                                    if let Some(end) = ipa.checked_add(rom_len)
+                                        && !overlaps_any(ipa, end, &occupied)
+                                    {
+                                        occupied.push((ipa, end));
+                                        Some(ipa)
+                                    } else {
+                                        eprintln!(
+                                            "guesthouse-vmm: rejecting overlapping PCI Expansion ROM at 0x{ipa:x}..0x{:x} on {:02x}:{:02x}.{}",
+                                            ipa.saturating_add(rom_len),
+                                            bdf.bus,
+                                            bdf.dev,
+                                            bdf.func
+                                        );
+                                        None
+                                    }
+                                }
+                                None => None,
+                            };
+                            if slot.rom_mapped_ipa != effective_rom {
+                                slot.rom_mapped_ipa = effective_rom;
+                                mapping_changed = true;
+                            }
+                        }
+                    }
+
+                    let has_rom = slot.rom_size > 0;
+                    let touches_other = (0..size).any(|i| {
+                        let pos = reg.saturating_add(i as u16);
+                        !matches!(pos, 0x04..=0x05 | 0x10..=0x27) && !(has_rom && matches!(pos, 0x30..=0x33))
+                    });
+                    if touches_other {
+                        forward_dev = Some(Arc::clone(&slot.dev));
                     }
                 }
-                let has_rom = slot.rom_size > 0;
-                let touches_other = (0..size).any(|i| {
-                    let pos = reg.saturating_add(i as u16);
-                    !matches!(pos, 0x04..=0x05 | 0x10..=0x27) && !(has_rom && matches!(pos, 0x30..=0x33))
-                });
-                if touches_other {
-                    forward_dev = Some(Arc::clone(&slot.dev));
-                }
+
                 if mapping_changed {
-                    guard.rebuild_active_bars(&self.bar_snap);
+                    next_snapshot = Some(guard.rebuild_active_bars());
                 }
-            } else {
-                // Forward non-BAR/non-command writes (capabilities, MSI/MSI-X control, etc.) to device.
-                let has_rom = slot.rom_size > 0;
-                let touches_other = (0..size).any(|i| {
-                    let pos = reg.saturating_add(i as u16);
-                    !matches!(pos, 0x04..=0x05 | 0x10..=0x27) && !(has_rom && matches!(pos, 0x30..=0x33))
-                });
-                if touches_other {
-                    forward_dev = Some(Arc::clone(&slot.dev));
-                }
+            }
+
+            // Execute Stage-2 callbacks and publish the new MMIO snapshot while holding
+            // `bar_transition_lock` (but outside `self.inner`) so concurrent ECAM transitions
+            // never interleave Stage-2 map/unmap operations out of order.
+            for (dev, bar, old_ipa) in unmap_ops {
+                dev.on_bar_unmapped(bar, old_ipa);
+            }
+            for (dev, bar, new_ipa) in map_ops {
+                dev.on_bar_mapped(bar, new_ipa);
+            }
+            if let Some(snap) = next_snapshot {
+                self.bar_snap.store(snap);
             }
         }
 
-        // Invoke device callbacks outside the bus write lock to avoid lock-order inversions.
-        for (dev, bar, old_ipa) in unmap_ops {
-            dev.on_bar_unmapped(bar, old_ipa);
-        }
-        for (dev, bar, new_ipa) in map_ops {
-            dev.on_bar_mapped(bar, new_ipa);
-        }
         if let Some((dev, cmd)) = cmd_notify {
             dev.on_command_changed(cmd);
         }
@@ -576,10 +734,8 @@ impl PciBus {
     /// Dispatch a BAR or Expansion ROM MMIO read at full guest physical address `ipa` (lock-free).
     #[inline]
     pub fn mmio_read(&self, ipa: u64, size: usize) -> u64 {
-        let snap_ptr = self.bar_snap.load(Ordering::Acquire);
-        // SAFETY: `snap_ptr` points to an immutable `BarSnapshot` that remains valid for the
-        // entire lifetime of `&self`; retired snapshots are only freed in `Drop for PciBus`.
-        let entries = unsafe { &(*snap_ptr).entries };
+        let snap = self.bar_snap.load();
+        let entries = &snap.entries;
         let idx = entries.partition_point(|m| m.ipa <= ipa);
         if idx == 0 {
             return 0;
@@ -599,10 +755,8 @@ impl PciBus {
     /// Dispatch a BAR MMIO write at full guest physical address `ipa` (lock-free; ROM writes ignored).
     #[inline]
     pub fn mmio_write(&self, ipa: u64, size: usize, value: u64) {
-        let snap_ptr = self.bar_snap.load(Ordering::Acquire);
-        // SAFETY: `snap_ptr` points to an immutable `BarSnapshot` that remains valid for the
-        // entire lifetime of `&self`; retired snapshots are only freed in `Drop for PciBus`.
-        let entries = unsafe { &(*snap_ptr).entries };
+        let snap = self.bar_snap.load();
+        let entries = &snap.entries;
         let idx = entries.partition_point(|m| m.ipa <= ipa);
         if idx == 0 {
             return;
@@ -618,26 +772,30 @@ impl PciBus {
 
     /// Unmap all active BARs and reset every registered PCI device (called on VM shutdown/reset).
     pub fn reset_all(&self) {
-        let mut unmap_ops: Vec<(Arc<dyn PciDevice>, u8, u64)> = Vec::new();
         let mut devs: Vec<Arc<dyn PciDevice>> = Vec::new();
         {
-            let mut guard = self.inner.write().unwrap();
-            for slot in guard.devices.values_mut() {
-                slot.command = 0;
-                slot.rom_bar_reg &= !1;
-                slot.rom_mapped_ipa = None;
-                for bar in &mut slot.bars {
-                    if let Some(old) = bar.mapped_ipa.take() {
-                        unmap_ops.push((Arc::clone(&slot.dev), bar.def.index, old));
+            let _transition = self.bar_transition_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut unmap_ops: Vec<(Arc<dyn PciDevice>, u8, u64)> = Vec::new();
+            let snap = {
+                let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+                for slot in guard.devices.values_mut() {
+                    slot.command = 0;
+                    slot.rom_bar_reg &= !1;
+                    slot.rom_mapped_ipa = None;
+                    for bar in &mut slot.bars {
+                        if let Some(old) = bar.mapped_ipa.take() {
+                            unmap_ops.push((Arc::clone(&slot.dev), bar.def.index, old));
+                        }
                     }
+                    devs.push(Arc::clone(&slot.dev));
                 }
-                devs.push(Arc::clone(&slot.dev));
+                guard.active_bars.clear();
+                guard.build_snapshot()
+            };
+            for (dev, bar, old_ipa) in unmap_ops {
+                dev.on_bar_unmapped(bar, old_ipa);
             }
-            guard.active_bars.clear();
-            guard.publish_snapshot(&self.bar_snap);
-        }
-        for (dev, bar, old_ipa) in unmap_ops {
-            dev.on_bar_unmapped(bar, old_ipa);
+            self.bar_snap.store(snap);
         }
         for dev in devs {
             dev.reset();
@@ -646,32 +804,26 @@ impl PciBus {
 
     /// Query the currently mapped IPA of `(bdf, bar)` (primarily for diagnostics and tests).
     pub fn mapped_bar_ipa(&self, bdf: PciBdf, bar_index: u8) -> Option<u64> {
-        let guard = self.inner.read().unwrap();
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let slot = guard.devices.get(&bdf)?;
         slot.bars.iter().find(|b| b.def.index == bar_index).and_then(|b| b.mapped_ipa)
     }
 
     /// Query the currently mapped Expansion ROM IPA of `bdf` (primarily for diagnostics and tests).
     pub fn mapped_rom_ipa(&self, bdf: PciBdf) -> Option<u64> {
-        let guard = self.inner.read().unwrap();
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard.devices.get(&bdf)?.rom_mapped_ipa
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_snapshot_count(&self) -> usize {
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).live_snapshots.load(Ordering::Acquire)
     }
 }
 
-impl Drop for PciBus {
-    fn drop(&mut self) {
-        let cur = self.bar_snap.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !cur.is_null() {
-            // SAFETY: `&mut self` guarantees no concurrent MMIO readers remain.
-            unsafe { drop(Box::from_raw(cur)) };
-        }
-        if let Ok(mut guard) = self.inner.write() {
-            for addr in guard.retired_snapshots.drain(..) {
-                // SAFETY: every address in `retired_snapshots` came from `Box::into_raw`.
-                unsafe { drop(Box::from_raw(addr as *mut BarSnapshot)) };
-            }
-        }
-    }
+#[inline]
+fn overlaps_any(start: u64, end: u64, occupied: &[(u64, u64)]) -> bool {
+    occupied.iter().any(|&(o_start, o_end)| start < o_end && o_start < end)
 }
 
 #[inline]
@@ -681,7 +833,9 @@ const fn align_up(val: u64, align: u64) -> u64 {
 }
 
 mod bridges;
+mod snapshot;
 pub use bridges::{PciDummyFunc0, PciHostBridge};
+pub(crate) use snapshot::SnapshotCell;
 
 #[cfg(test)]
 mod tests;

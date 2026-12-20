@@ -561,14 +561,25 @@ def exercise(fs, root):
         handle_reuse(fs, ino)
     reader = fs.open(ino, RDONLY)
     assert fs("READ", ino, io(reader, 0, 32)) == b"original"
-    denied = [b".\0", b"..\0", b"symbolic\0", b"internal\0", b"hard\0", b"../outside\0"]
+    denied = [
+        b".\0", b"..\0", b"symbolic\0", b"internal\0", b"hard\0", b"../outside\0",
+        "\u200c.\0".encode(), "\u200c..\0".encode(), ".\u200c.\0".encode(),
+        "\ufeff..\0".encode(), "\u200c\0".encode(),
+    ]
     if not fs.project:
-        denied.extend((b".hidden\0", b".git\0"))
+        denied.extend((
+            b".hidden\0", b".git\0",
+            "\u200c.hidden\0".encode(), "\u200d.hidden\0".encode(),
+            "\ufeff.hidden\0".encode(), "\u00ad.hidden\0".encode(),
+            "\u202e.hidden\0".encode(), "\u206a.hidden\0".encode(),
+            "\u200c.env\0".encode(),
+        ))
     for name in denied:
         fs("LOOKUP", ROOT, name, error=None)
         if fs.writable:
             fs("UNLINK", ROOT, name, error=None)
             fs("RENAME", ROOT, pack("=Q", ROOT) + b"file\0" + name, error=None)
+            fs("RENAME", ROOT, pack("=Q", ROOT) + name + b"stolen\0", error=None)
     if fs.project:
         project_files(fs, root, ino)
     if not fs.project or not fs.writable:
@@ -576,8 +587,10 @@ def exercise(fs, root):
     moved_entries(fs, root)
     if fs.writable:
         if not fs.project:
-            fs("CREATE", ROOT, CREATE + b".new\0", error=None)
-        for name in (b".\0", b"..\0", b"../new\0", b"empty/new\0", b"a\0b\0", b"no-null"):
+            for hidden_new in (b".new\0", "\u200c.env\0".encode(), "\u00ad.env\0".encode(), "\ufeff.env\0".encode()):
+                fs("CREATE", ROOT, CREATE + hidden_new, error=None)
+        for name in (b".\0", b"..\0", b"../new\0", b"empty/new\0", b"a\0b\0", b"no-null",
+                     "\u200c.\0".encode(), "\u200c..\0".encode()):
             fs("CREATE", ROOT, CREATE + name, error=None)
         fs("LINK", ROOT, pack("=Q", ino) + b"alias\0", error=None)
         fs("SYMLINK", ROOT, b"alias\0file\0", error=None)

@@ -1,12 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Native-endian FUSE framing between QEMU and guesthouse-fsd.
+/* Native-endian FUSE framing between host and guesthouse-fsd.
  *
- * In shared-memory ring mode (--shm, inherited POSIX shm on fd GHFS_SHM_FD),
- * bulk FUSE requests and replies live in bounded per-slot buffers inside
- * struct ghfs_shm while the two private pipes carry only 24-byte
- * struct ghfs_doorbell descriptors (and FSEvents invalidation / FUSE_NOTIFY
- * control doorbells). Legacy pipe mode (no --shm) keeps the original
- * stream framing for offline tests and standalone tooling. */
+ * In shared-memory ring mode (--shm):
+ * - FD GHFS_SHM_FD (3): guest-visible data-plane transfer slab (struct ghfs_shm).
+ *   guesthouse-fsd maps only [GHFS_DATA_SHM_OFF .. sizeof(struct ghfs_shm)) as
+ *   struct ghfs_data_shm and snapshots every incoming request once into a
+ *   private buffer before inspecting any field.
+ * - FD GHFS_CTRL_FD (4): host-private control & FSEvents invalidation slab
+ *   (struct ghfs_ctrl_shm), NEVER mapped into guest memory or BAR 4.
+ * - Two private pipes carry 24-byte struct ghfs_doorbell descriptors.
+ * Legacy pipe mode (no --shm) keeps the original stream framing for offline
+ * tests and standalone tooling. */
 #pragma once
 
 #include <stddef.h>
@@ -23,6 +27,7 @@
 
 /* Shared-memory transfer ring geometry (all sections 16 KiB host-page aligned). */
 #define GHFS_SHM_FD 3
+#define GHFS_CTRL_FD 4
 #define GHFS_SHM_MAGIC 0x4b4f534d46533032ULL /* "KOSMFS02" */
 #define GHFS_SHM_VERSION 2U
 #define GHFS_PAGE_ALIGN (16 * 1024)
@@ -52,10 +57,10 @@ struct ghfs_reply {
 };
 
 enum ghfs_db_kind {
-    GHFS_DB_REQ    = 1, /* QEMU -> fsd: FUSE request in shm->slots[slot] */
-    GHFS_DB_REP    = 2, /* fsd -> QEMU: FUSE reply in shm->slots[slot] (or jumbo) */
-    GHFS_DB_INVAL  = 3, /* QEMU -> fsd: host FSEvents change in shm->inval_paths[slot] */
-    GHFS_DB_NOTIFY = 4, /* fsd -> QEMU: FUSE_NOTIFY_* frame in shm->notify_bufs[slot] */
+    GHFS_DB_REQ    = 1, /* Host -> fsd: FUSE request in data_shm->slots[slot] */
+    GHFS_DB_REP    = 2, /* fsd -> Host: FUSE reply in data_shm->slots[slot] (or jumbo) */
+    GHFS_DB_INVAL  = 3, /* Host -> fsd: host FSEvents change in ctrl_shm->inval_paths[slot] */
+    GHFS_DB_NOTIFY = 4, /* fsd -> Host: FUSE_NOTIFY_* frame in data_shm->notify_bufs[slot] */
 };
 
 #define GHFS_DB_FLAG_JUMBO      (1u << 0) /* Reply stored in shm->jumbo */
@@ -92,12 +97,31 @@ struct ghfs_shm_slot {
     uint8_t data[GHFS_SLOT_BYTES];
 };
 
-struct ghfs_shm {
+/* Host-private control and FSEvents invalidation slab (FD GHFS_CTRL_FD).
+ * Never mapped into guest RAM or BAR 4. */
+struct ghfs_ctrl_shm {
     union {
         struct ghfs_shm_header hdr;
         uint8_t pad[GHFS_PAGE_ALIGN];
     };
     char inval_paths[GHFS_INVAL_RING][GHFS_INVAL_PATH_MAX];
+};
+
+#define GHFS_DATA_SHM_OFF (GHFS_PAGE_ALIGN + GHFS_INVAL_RING * GHFS_INVAL_PATH_MAX)
+
+/* Data-plane view mapped by guesthouse-fsd from GHFS_SHM_FD at GHFS_DATA_SHM_OFF. */
+struct ghfs_data_shm {
+    uint8_t notify_bufs[GHFS_NOTIFY_RING][GHFS_NOTIFY_BYTES];
+    struct ghfs_shm_slot slots[FS_DEPTH];
+    uint8_t jumbo[GHFS_JUMBO_BYTES];
+};
+
+/* Full BAR-4 guest-visible data slab (FD GHFS_SHM_FD). The leading 80 KiB
+ * stays reserved so notify_bufs/slots/jumbo keep their BAR-4 offsets while
+ * carrying zero host control metadata or FSEvents paths. */
+struct ghfs_shm {
+    uint8_t reserved_hdr[GHFS_PAGE_ALIGN];
+    uint8_t reserved_inval[GHFS_INVAL_RING * GHFS_INVAL_PATH_MAX];
     uint8_t notify_bufs[GHFS_NOTIFY_RING][GHFS_NOTIFY_BYTES];
     struct ghfs_shm_slot slots[FS_DEPTH];
     uint8_t jumbo[GHFS_JUMBO_BYTES];
@@ -105,6 +129,22 @@ struct ghfs_shm {
 
 _Static_assert(sizeof(struct ghfs_doorbell) == 24, "doorbell must stay 24 bytes");
 _Static_assert(sizeof(struct ghfs_shm_header) <= GHFS_PAGE_ALIGN, "header exceeds one page");
+_Static_assert(sizeof(struct ghfs_ctrl_shm) == GHFS_DATA_SHM_OFF,
+               "ctrl shm must match reserved prefix size");
+_Static_assert(sizeof(struct ghfs_ctrl_shm) % GHFS_PAGE_ALIGN == 0,
+               "ctrl shm size must be a multiple of 16 KiB");
+_Static_assert(GHFS_DATA_SHM_OFF % GHFS_PAGE_ALIGN == 0,
+               "data shm offset must be a multiple of 16 KiB");
+_Static_assert(offsetof(struct ghfs_shm, notify_bufs) == GHFS_DATA_SHM_OFF,
+               "notify_bufs offset must stay at +80 KiB");
+_Static_assert(offsetof(struct ghfs_shm, slots) - GHFS_DATA_SHM_OFF ==
+               offsetof(struct ghfs_data_shm, slots),
+               "slots offset mismatch between ghfs_shm and ghfs_data_shm");
+_Static_assert(offsetof(struct ghfs_shm, jumbo) - GHFS_DATA_SHM_OFF ==
+               offsetof(struct ghfs_data_shm, jumbo),
+               "jumbo offset mismatch between ghfs_shm and ghfs_data_shm");
+_Static_assert(GHFS_DATA_SHM_OFF + sizeof(struct ghfs_data_shm) == sizeof(struct ghfs_shm),
+               "ghfs_data_shm must span exact tail of ghfs_shm");
 _Static_assert(sizeof(struct ghfs_request) <= GHFS_SLOT_BYTES, "request exceeds slot buffer");
 _Static_assert(sizeof(struct fuse_out_header) + GHFS_SLOT_MAX_READ <= GHFS_SLOT_BYTES,
                "512 KiB read reply exceeds slot buffer");

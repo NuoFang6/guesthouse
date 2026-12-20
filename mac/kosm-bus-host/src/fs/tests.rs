@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use super::shm::{
-    FUSE_IN_HEADER_LEN, FUSE_OUT_HEADER_LEN, GHFS_SHM_FD, GhfsShmHeader, LINUX_ECONNRESET, LINUX_EINVAL,
+    FUSE_IN_HEADER_LEN, FUSE_OUT_HEADER_LEN, GHFS_CTRL_FD, GhfsShmHeader, LINUX_ECONNRESET, LINUX_EINVAL,
     LINUX_ENODEV,
 };
 use super::*;
 use crate::RaiseMsixHandler;
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_MSIX_ADMIN, KOSM_BUS_MSIX_FS_NOTIFY, KOSM_BUS_MSIX_FS_REP, KOSM_BUS_RING_MAGIC,
-    KOSM_FS_GHFS_SHM_MAGIC, KOSM_FS_GHFS_SHM_VERSION, KOSM_FS_JUMBO_BYTES, KOSM_FS_RING_CAPACITY,
+    KOSM_FS_CTRL_MAGIC, KOSM_FS_DEPTH, KOSM_FS_GHFS_SHM_MAGIC, KOSM_FS_GHFS_SHM_VERSION, KOSM_FS_JUMBO_BYTES,
+    KOSM_FS_NOTIFY_RING_OFF, KOSM_FS_REP_RING_OFF, KOSM_FS_REQ_RING_OFF, KOSM_FS_RING_CAPACITY,
     KOSM_FS_RING_DESC_OFF, KOSM_FS_SLOT_BYTES, KosmFsCtrlHeader, KosmFsNotifyDesc, KosmFsRepDesc,
     KosmFsReqDesc, KosmRingHdr, fs_notify_buf_offset, fs_slot_offset,
 };
@@ -34,10 +35,10 @@ unsafe extern "C" {
     fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, buffersize: c_int) -> c_int;
 }
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(label: &str) -> Self {
+    pub(super) fn new(label: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = PathBuf::from(format!(
             "/tmp/kfs_test_{}_{}_{}",
@@ -50,7 +51,7 @@ impl TempDir {
         Self(dir)
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -61,17 +62,17 @@ impl Drop for TempDir {
     }
 }
 
-struct MsixLog {
+pub(super) struct MsixLog {
     counts: Mutex<[u64; 64]>,
     cv: Condvar,
 }
 
 impl MsixLog {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self { counts: Mutex::new([0; 64]), cv: Condvar::new() })
     }
 
-    fn raise(&self, vec: u32) {
+    pub(super) fn raise(&self, vec: u32) {
         if let Ok(mut g) = self.counts.lock() {
             if (vec as usize) < g.len() {
                 g[vec as usize] += 1;
@@ -80,7 +81,7 @@ impl MsixLog {
         }
     }
 
-    fn wait_at_least(&self, vec: u32, min_count: u64, timeout: Duration) -> u64 {
+    pub(super) fn wait_at_least(&self, vec: u32, min_count: u64, timeout: Duration) -> u64 {
         let deadline = Instant::now() + timeout;
         let mut g = self.counts.lock().unwrap();
         while g[vec as usize] < min_count {
@@ -97,13 +98,13 @@ impl MsixLog {
     }
 }
 
-struct MappedFs {
-    ptr: *mut u8,
-    len: usize,
+pub(super) struct MappedFs {
+    pub(super) ptr: *mut u8,
+    pub(super) len: usize,
 }
 
 impl MappedFs {
-    fn map(fd: RawFd, len: usize) -> Self {
+    pub(super) fn map(fd: RawFd, len: usize) -> Self {
         // SAFETY: `fd` is a live POSIX shm descriptor of size `len`.
         let ptr = unsafe {
             libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
@@ -112,22 +113,30 @@ impl MappedFs {
         Self { ptr: ptr.cast(), len }
     }
 
-    fn ghfs_hdr(&self) -> &GhfsShmHeader {
+    pub(super) fn ghfs_hdr(&self) -> &GhfsShmHeader {
         // SAFETY: offset 0 is page-aligned and valid for `len`.
         unsafe { &*self.ptr.cast::<GhfsShmHeader>() }
     }
 
-    fn ctrl_hdr(&self) -> &KosmFsCtrlHeader {
+    pub(super) fn ctrl_hdr(&self) -> &KosmFsCtrlHeader {
         // SAFETY: `KOSM_FS_CTRL_OFF` is 16 KiB aligned and within `len`.
         unsafe { &*self.ptr.add(KOSM_FS_CTRL_OFF as usize).cast::<KosmFsCtrlHeader>() }
     }
 
-    fn ring_hdr(&self, off: u32) -> &KosmRingHdr {
+    pub(super) fn ring_hdr(&self, off: u32) -> &KosmRingHdr {
         // SAFETY: `off` is 16 KiB aligned and within `len`.
         unsafe { &*self.ptr.add(off as usize).cast::<KosmRingHdr>() }
     }
 
-    fn push_req(&self, slot: u16, token: u64, opcode: u32, payload: &[u8]) {
+    pub(super) fn push_req_full(
+        &self,
+        slot: u16,
+        token: u64,
+        opcode: u32,
+        nodeid: u64,
+        flags: u16,
+        payload: &[u8],
+    ) {
         let slot_off = fs_slot_offset(slot).unwrap() as usize;
         let total_len = FUSE_IN_HEADER_LEN + payload.len() as u32;
         #[repr(C)]
@@ -146,7 +155,7 @@ impl MappedFs {
             len: total_len,
             opcode,
             unique: token,
-            nodeid: 1,
+            nodeid,
             uid: 0,
             gid: 0,
             pid: 1,
@@ -177,7 +186,7 @@ impl MappedFs {
             len: total_len,
             aux: KOSM_FS_SLOT_BYTES,
             slot,
-            flags: 0,
+            flags,
             _pad: 0,
             _reserved: 0,
         };
@@ -188,9 +197,14 @@ impl MappedFs {
         req_hdr.head.store(head.wrapping_add(1), Ordering::Release);
     }
 
-    fn pop_rep(&self, timeout: Duration) -> Option<KosmFsRepDesc> {
+    pub(super) fn push_req(&self, slot: u16, token: u64, opcode: u32, payload: &[u8]) {
+        self.push_req_full(slot, token, opcode, 1, 0, payload);
+    }
+
+    pub(super) fn pop_rep(&self, timeout: Duration) -> Option<KosmFsRepDesc> {
         let rep_hdr = self.ring_hdr(KOSM_FS_REP_RING_OFF);
         let deadline = Instant::now() + timeout;
+        let mut spins = 0u32;
         loop {
             let tail = rep_hdr.tail.load(Ordering::Relaxed);
             let head = rep_hdr.head.load(Ordering::Acquire);
@@ -207,11 +221,19 @@ impl MappedFs {
             if Instant::now() >= deadline {
                 return None;
             }
-            thread::sleep(Duration::from_millis(2));
+            if spins < 256 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else if spins < 512 {
+                spins += 1;
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
-    fn pop_notify(&self, timeout: Duration) -> Option<KosmFsNotifyDesc> {
+    pub(super) fn pop_notify(&self, timeout: Duration) -> Option<KosmFsNotifyDesc> {
         let notify_hdr = self.ring_hdr(KOSM_FS_NOTIFY_RING_OFF);
         let deadline = Instant::now() + timeout;
         loop {
@@ -235,7 +257,7 @@ impl MappedFs {
         }
     }
 
-    fn slot_bytes(&self, slot: u16, offset: usize, len: usize) -> Vec<u8> {
+    pub(super) fn slot_bytes(&self, slot: u16, offset: usize, len: usize) -> Vec<u8> {
         let base = fs_slot_offset(slot).unwrap() as usize + offset;
         let mut out = vec![0u8; len];
         // SAFETY: `[base .. base + len]` lies within the mapped SHM region.
@@ -243,6 +265,11 @@ impl MappedFs {
             std::ptr::copy_nonoverlapping(self.ptr.add(base), out.as_mut_ptr(), len);
         }
         out
+    }
+
+    pub(super) fn slice_bytes(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is mapped readable for `self.len` bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 }
 
@@ -256,11 +283,11 @@ impl Drop for MappedFs {
 }
 
 /// Compiles a tiny mock `guesthouse-fsd` binary that enforces the exact same
-/// FD-table (`PROX_FDTYPE_PSHM` on FD 3, exactly 4 FDs: 0, 1, 2, 3) and
-/// `ghfs_shm_header` checks as real `guesthouse-fsd --shm`, then echoes
-/// requests, emits `GHFS_DB_NOTIFY` on `GHFS_DB_INVAL` or opcode 9001, and
-/// simulates a crash (`_exit(42)`) on opcode 9999.
-fn build_mock_fsd(dir: &Path) -> PathBuf {
+/// 5-FD table (`PROX_FDTYPE_PSHM` on FD 3 and host-private FD 4, exactly 5 FDs:
+/// 0, 1, 2, 3, 4) and host-private `ghfs_ctrl_shm` checks as real
+/// `guesthouse-fsd --shm`, then echoes requests, emits `GHFS_DB_NOTIFY` on
+/// `GHFS_DB_INVAL` or opcode 9001, and simulates a crash (`_exit(42)`) on opcode 9999.
+pub(super) fn build_mock_fsd(dir: &Path) -> PathBuf {
     let src = dir.join("mock_fsd.c");
     let bin = dir.join("mock_fsd");
     let code = r#"
@@ -274,11 +301,13 @@ fn build_mock_fsd(dir: &Path) -> PathBuf {
 #include <unistd.h>
 
 #define GHFS_SHM_FD 3
+#define GHFS_CTRL_FD 4
 #define GHFS_SHM_MAGIC 0x4b4f534d46533032ULL
 #define GHFS_SHM_SIZE 0x018a0000U
-#define GHFS_INVAL_PATHS_OFF 0x00004000U
-#define GHFS_NOTIFY_BUFS_OFF 0x00014000U
-#define GHFS_SLOTS_OFF 0x0001c000U
+#define GHFS_DATA_SHM_OFF 0x00014000U
+#define GHFS_DATA_SHM_SIZE (GHFS_SHM_SIZE - GHFS_DATA_SHM_OFF)
+#define GHFS_CTRL_SHM_SIZE 0x00014000U
+#define GHFS_SLOTS_DATA_OFF 0x00008000U
 #define GHFS_SLOT_BYTES (528U * 1024U)
 #define GHFS_NOTIFY_BYTES 512U
 
@@ -347,27 +376,33 @@ static int read_all(void *buf, size_t len) {
 int main(int argc, char **argv) {
     if (argc < 4 || strcmp(argv[1], "--shm") != 0) return 10;
 
-    /* Enforce exact 4 open FDs matching guesthouse-fsd.c::service_pipes(true). */
+    /* Enforce exact 5 open FDs matching guesthouse-fsd.c::service_pipes(true). */
     struct proc_fdinfo fds[6];
     int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, sizeof(fds));
-    if (bytes != 4 * (int)sizeof(*fds)) return 11;
+    if (bytes != 5 * (int)sizeof(*fds)) return 11;
     int ok = 0;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         if (fds[i].proc_fd == 0 && fds[i].proc_fdtype == PROX_FDTYPE_PIPE) ok |= 1;
         else if (fds[i].proc_fd == 1 && fds[i].proc_fdtype == PROX_FDTYPE_PIPE) ok |= 2;
         else if (fds[i].proc_fd == 2) ok |= 4;
         else if (fds[i].proc_fd == 3 && fds[i].proc_fdtype == PROX_FDTYPE_PSHM) ok |= 8;
+        else if (fds[i].proc_fd == 4 && fds[i].proc_fdtype == PROX_FDTYPE_PSHM) ok |= 16;
         else return 12;
     }
-    if (ok != 15) return 13;
+    if (ok != 31) return 13;
 
-    struct stat st;
+    struct stat st, ctrl_st;
     if (fstat(GHFS_SHM_FD, &st) != 0 || (size_t)st.st_size < GHFS_SHM_SIZE) return 14;
-    uint8_t *shm = mmap(NULL, GHFS_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, GHFS_SHM_FD, 0);
-    if (shm == MAP_FAILED) return 15;
+    if (fstat(GHFS_CTRL_FD, &ctrl_st) != 0 || (size_t)ctrl_st.st_size < GHFS_CTRL_SHM_SIZE) return 14;
+    uint8_t *ctrl = mmap(NULL, GHFS_CTRL_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, GHFS_CTRL_FD, 0);
+    if (ctrl == MAP_FAILED) return 15;
+    uint8_t *data = mmap(NULL, GHFS_DATA_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
+                         GHFS_SHM_FD, GHFS_DATA_SHM_OFF);
+    if (data == MAP_FAILED) return 15;
     close(GHFS_SHM_FD);
+    close(GHFS_CTRL_FD);
 
-    struct ghfs_shm_header *hdr = (struct ghfs_shm_header *)shm;
+    struct ghfs_shm_header *hdr = (struct ghfs_shm_header *)ctrl;
     if (hdr->magic != GHFS_SHM_MAGIC || hdr->version != 2 || hdr->depth != 32) return 16;
 
     uint64_t notify_seq = 0;
@@ -379,7 +414,7 @@ int main(int argc, char **argv) {
             }
             __atomic_store_n(&hdr->fsd_epoch, db.token, __ATOMIC_RELEASE);
             uint16_t nslot = (uint16_t)(notify_seq % 64);
-            uint8_t *nbuf = shm + GHFS_NOTIFY_BUFS_OFF + (size_t)nslot * GHFS_NOTIFY_BYTES;
+            uint8_t *nbuf = data + (size_t)nslot * GHFS_NOTIFY_BYTES;
             struct fuse_out_hdr nh = { .len = 40, .error = 2 /* INVAL_INODE */, .unique = 0 };
             uint64_t body[3] = { 1 /* FUSE_ROOT_ID */, 0, 0 };
             memcpy(nbuf, &nh, sizeof(nh));
@@ -395,7 +430,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (db.kind != 1 /* GHFS_DB_REQ */) return 18;
-        uint8_t *slot_ptr = shm + GHFS_SLOTS_OFF + (size_t)db.slot * GHFS_SLOT_BYTES;
+        uint8_t *slot_ptr = data + GHFS_SLOTS_DATA_OFF + (size_t)db.slot * GHFS_SLOT_BYTES;
         struct fuse_in_hdr ih;
         memcpy(&ih, slot_ptr, sizeof(ih));
 
@@ -406,7 +441,7 @@ int main(int argc, char **argv) {
         if (ih.opcode == 9001) {
             /* Emit an explicit GHFS_DB_NOTIFY before replying. */
             uint16_t nslot = (uint16_t)(notify_seq % 64);
-            uint8_t *nbuf = shm + GHFS_NOTIFY_BUFS_OFF + (size_t)nslot * GHFS_NOTIFY_BYTES;
+            uint8_t *nbuf = data + (size_t)nslot * GHFS_NOTIFY_BYTES;
             struct fuse_out_hdr nh = { .len = 40, .error = 2, .unique = 0 };
             uint64_t body[3] = { 42, 0, 0 };
             memcpy(nbuf, &nh, sizeof(nh));
@@ -484,7 +519,7 @@ fn pshm_fd_is_prox_fdtype_pshm_and_headers_initialized() {
     .expect("start FsService");
 
     let fd = svc.shm_fd();
-    assert!(fd > GHFS_SHM_FD);
+    assert!(fd > GHFS_CTRL_FD);
 
     // Verify fstat size is exact 26 MiB BAR 4 FS slice.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -593,19 +628,21 @@ fn mock_fsd_req_rep_notify_msix8_fsevents_and_crash_recovery() {
         unsafe { std::ptr::read_unaligned(view.ptr.add(n_off + FUSE_OUT_HEADER_LEN as usize).cast::<u64>()) };
     assert_eq!(ino, 42);
 
-    // Kick queue 1 (NOTIFY ack) and confirm ghfs_shm.hdr.notify_consumed advances.
+    // Kick queue 1 (NOTIFY ack) and confirm host-private ctrl_shm.hdr.notify_consumed advances
+    // while guest-visible BAR-4 offset 0 notify_consumed remains 0.
     svc.kick_doorbell(KOSM_FS_QUEUE_NOTIFY);
     let deadline = Instant::now() + Duration::from_secs(2);
-    while view.ghfs_hdr().notify_consumed.load(Ordering::Acquire) < 1 {
+    while svc.ctrl_shm_notify_consumed() < 1 {
         assert!(Instant::now() < deadline, "notify_consumed did not advance");
         thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(view.ghfs_hdr().notify_consumed.load(Ordering::Acquire), 0);
 
     let rep2 = view.pop_rep(Duration::from_secs(3)).expect("REP #2 received");
     assert_eq!(rep2.token, 0x2002);
     assert_eq!(rep2.error, 0);
 
-    // 3. Native macOS FSEvents host file edit -> GHFS_DB_INVAL -> mock_fsd -> MSI-X 8.
+    // 3. Native macOS FSEvents host file edit -> host-private ctrl_shm -> GHFS_DB_INVAL -> MSI-X 8.
     let prev_notify_irqs =
         msix.wait_at_least(u32::from(KOSM_BUS_MSIX_FS_NOTIFY), 1, Duration::from_millis(10));
     std::fs::write(share.join("live_edit.txt"), b"hello-from-macos").expect("write host file");
@@ -614,7 +651,8 @@ fn mock_fsd_req_rep_notify_msix8_fsevents_and_crash_recovery() {
             > prev_notify_irqs,
         "FSEvents did not trigger MSI-X 8 notification"
     );
-    assert!(view.ghfs_hdr().host_epoch.load(Ordering::Acquire) >= 1);
+    assert!(svc.ctrl_shm_host_epoch() >= 1);
+    assert_eq!(view.ghfs_hdr().host_epoch.load(Ordering::Acquire), 0);
     // Drain any FSEvents notifications and ack them.
     while view.pop_notify(Duration::from_millis(20)).is_some() {}
     svc.kick_doorbell(KOSM_FS_QUEUE_NOTIFY);

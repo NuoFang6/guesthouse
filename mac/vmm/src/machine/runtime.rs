@@ -2,8 +2,10 @@
 //! Live Apple Silicon Hypervisor.framework virtual machine assembly, control target,
 //! signal handling, and clean teardown.
 
-use std::fs;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -28,7 +30,7 @@ use crate::layout::{
     PCIE_MMIO64_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE, PFLASH1_SIZE, PL011_BASE, PL011_SIZE,
     PL031_BASE, PL031_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_SIZE,
 };
-use crate::machine::{DiskController, MachineConfig, PciSlotPlan};
+use crate::machine::{DiskController, MachineConfig, PciSlotPlan, validate_or_create_run_dir};
 use crate::mem::{GuestMemory, HvfStage2Mapper};
 use crate::mmio::MmioRouter;
 use crate::pci::{
@@ -175,11 +177,7 @@ impl Machine {
     /// Create, boot, and run the VM until shutdown (`PowerOff`, `Reset`, `Quit`, or signal).
     pub fn run(cfg: MachineConfig) -> Result<ExitReason, String> {
         cfg.validate()?;
-
-        if !cfg.run_dir.as_os_str().is_empty() {
-            fs::create_dir_all(&cfg.run_dir)
-                .map_err(|e| format!("create run_dir {}: {e}", cfg.run_dir.display()))?;
-        }
+        validate_or_create_run_dir(&cfg.run_dir)?;
 
         // 1. Create Hypervisor.framework VM with 40-bit IPA space.
         let mut vm_cfg = VmConfig::new().map_err(|e| format!("VmConfig::new: {e}"))?;
@@ -231,7 +229,9 @@ impl Machine {
         // 5. Build Flattened Device Tree (FDT v17) and place at RAM_BASE (0x4000_0000).
         let mut kaslr_bytes = [0u8; 8];
         // SAFETY: 8-byte stack buffer <= 256 bytes for `getentropy`.
-        let _ = unsafe { libc::getentropy(kaslr_bytes.as_mut_ptr().cast(), kaslr_bytes.len()) };
+        if unsafe { libc::getentropy(kaslr_bytes.as_mut_ptr().cast(), kaslr_bytes.len()) } != 0 {
+            return Err(format!("getentropy failed for KASLR seed: {}", std::io::Error::last_os_error()));
+        }
         let dtb = build_guest_dtb(&DtbConfig {
             num_vcpus: cfg.cpus,
             ram_size: ram_size as u64,
@@ -280,7 +280,8 @@ impl Machine {
             );
             Some(Arc::new(TpmCrb::new(backend)))
         } else if cfg.tpm_builtin {
-            let backend: Arc<dyn TpmBackend> = Arc::new(BuiltinTpm2Backend::new());
+            let backend: Arc<dyn TpmBackend> =
+                Arc::new(BuiltinTpm2Backend::try_new().map_err(|e| format!("init builtin TPM2: {e}"))?);
             Some(Arc::new(TpmCrb::new(backend)))
         } else {
             None
@@ -579,9 +580,21 @@ impl Machine {
             if let Some(parent) = pf.parent()
                 && !parent.as_os_str().is_empty()
             {
-                fs::create_dir_all(parent).map_err(|e| format!("mkdir pid_file parent: {e}"))?;
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(|e| format!("mkdir pid_file parent: {e}"))?;
             }
-            fs::write(pf, format!("{}\n", std::process::id()))
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(pf)
+                .map_err(|e| format!("open pid_file {}: {e}", pf.display()))?;
+            writeln!(f, "{}", std::process::id())
                 .map_err(|e| format!("write pid_file {}: {e}", pf.display()))?;
         }
 
@@ -604,7 +617,7 @@ impl Machine {
         // 12. Start quiescent `<run_dir>/vmm.sock` control server.
         let control_target: Arc<dyn VmControlTarget> = Arc::new(MachineControlTarget {
             vcpus: Arc::clone(&vcpus),
-            ged,
+            ged: Arc::clone(&ged),
             acpi_ged: acpi_ged.clone(),
             pflash1: Arc::clone(&pflash1),
             nvme_primary: nvme_primary.clone(),
@@ -634,6 +647,10 @@ impl Machine {
             srv.shutdown();
         }
         drop(control);
+        ged.shutdown();
+        if let Some(ref pvg) = pvg_fwd {
+            pvg.begin_shutdown();
+        }
         pci_bus.reset_all();
         if let Some(ref nvme) = nvme_primary {
             nvme.shutdown();
@@ -697,13 +714,6 @@ impl SignalWatcher {
             libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
             libc::fcntl(write_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        SIGNAL_PIPE_WR.store(write_fd.as_raw_fd(), Ordering::Release);
-        // SAFETY: `handle_termination_signal` only calls async-signal-safe `write(2)`.
-        unsafe {
-            libc::signal(libc::SIGTERM, handle_termination_signal as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGINT, handle_termination_signal as *const () as libc::sighandler_t);
-        }
-
         let thread = thread::Builder::new()
             .name("signal-watch".into())
             .spawn(move || {
@@ -727,6 +737,16 @@ impl SignalWatcher {
                 }
             })
             .ok()?;
+
+        // Publish pipe fd and install handlers strictly AFTER thread spawn succeeds so a
+        // failed spawn can never leave a closed fd published in `SIGNAL_PIPE_WR`.
+        SIGNAL_PIPE_WR.store(write_fd.as_raw_fd(), Ordering::Release);
+        // SAFETY: `handle_termination_signal` only calls async-signal-safe `write(2)`.
+        unsafe {
+            libc::signal(libc::SIGTERM, handle_termination_signal as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGINT, handle_termination_signal as *const () as libc::sighandler_t);
+        }
+
         Some(Self { write_fd, thread: Some(thread) })
     }
 }

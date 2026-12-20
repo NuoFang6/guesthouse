@@ -5,9 +5,10 @@
 //! Virtual subnet (`10.0.2.0/24`):
 //! - Guest IP: `10.0.2.15` (assigned via built-in DHCPv4 server)
 //! - Gateway IP: `10.0.2.2` (ARP, DHCPv4, ICMPv4 Echo, `hostfwd` peer)
-//! - DNS IP: `10.0.2.3` (UDP DNS proxy forwarding to host `/etc/resolv.conf`)
-//! - `host_loopback = false` by default: drops guest frames to `127.0.0.0/8`, `0.0.0.0/8`,
-//!   `::1`, `::`, IPv4-mapped loopback, and blocks outbound NAT to `10.0.2.2`.
+//! - DNS IP: `10.0.2.3` (wire-validated UDP DNS proxy forwarding to host `/etc/resolv.conf`)
+//! - Shared `kosm_bus_host::net::egress::EgressPolicy` blocks loopback, unspecified,
+//!   link-local, multicast/broadcast, IPv6 transition prefixes, and host interface IPs
+//!   when `host_loopback = false`.
 
 mod proxy;
 mod stack;
@@ -17,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
+use kosm_bus_host::net::egress;
 use smoltcp::wire::{EthernetAddress, Ipv4Address};
 pub use stack::NetStack;
 use sys::WakePipe;
@@ -24,7 +26,7 @@ use sys::WakePipe;
 use crate::mem::GuestMemory;
 use crate::virtio::VIRTIO_COMMON_FEATURES;
 use crate::virtio::pci::{VirtioActivateContext, VirtioDevice, VirtioInterrupt};
-use crate::virtio::queue::Virtqueue;
+use crate::virtio::queue::{Descriptor, Virtqueue};
 
 const VIRTIO_ID_NET: u16 = 1;
 const PCI_CLASS_NET_ETHERNET: u32 = 0x02_00_00;
@@ -37,7 +39,11 @@ const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
 const VIRTIO_NET_S_LINK_UP: u16 = 1;
 /// Modern VirtIO 1.0 `struct virtio_net_hdr_v1` is always 12 bytes.
 pub const VIRTIO_NET_HDR_LEN: usize = 12;
+/// Hard upper bound on a single guest TX descriptor chain (64 KiB + virtio-net header).
+pub const MAX_FRAME_LEN: usize = 65_536 + VIRTIO_NET_HDR_LEN;
 const NET_QUEUE_SIZE: u16 = 256;
+const TX_BATCH_LIMIT: usize = 64;
+const RX_BATCH_LIMIT: usize = 64;
 
 /// Default virtual LAN addresses matching QEMU user-mode networking.
 pub const GUEST_IP: Ipv4Address = Ipv4Address::new(10, 0, 2, 15);
@@ -105,34 +111,45 @@ pub fn parse_mac(s: &str) -> Result<[u8; 6], String> {
 }
 
 /// Returns `true` if `frame` targets a host loopback or unspecified address
-/// (`127.0.0.0/8`, `0.0.0.0/8`, `::`, `::1`, or IPv4-mapped loopback), matching
-/// `qemu/mac/patches/0007-host-loopback.patch`.
+/// (`127.0.0.0/8`, `0.0.0.0/8`, `::`, `::1`, IPv4-mapped loopback, or IPv4-compatible
+/// loopback), delegating to the shared `egress` policy module.
 pub fn frame_targets_host_loopback(frame: &[u8]) -> bool {
-    const IPV4_MAPPED_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
-    if frame.len() < 14 {
-        return false;
-    }
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    match ethertype {
-        0x0800 => {
-            if frame.len() < 34 {
-                return false;
-            }
-            let dst = &frame[30..34];
-            dst[0] == 127 || dst[0] == 0
+    egress::is_frame_to_host_loopback(frame)
+}
+
+/// Reads a guest TX descriptor chain into `buf`, enforcing `total_len <= MAX_FRAME_LEN`
+/// strictly BEFORE resizing `buf` so oversized or overflowing chains perform zero allocation.
+pub(crate) fn read_tx_chain(mem: &GuestMemory, descs: &[Descriptor], buf: &mut Vec<u8>) -> Option<usize> {
+    let mut total_len = 0usize;
+    for d in descs {
+        if d.write || d.len == 0 {
+            continue;
         }
-        0x86dd => {
-            if frame.len() < 54 {
-                return false;
-            }
-            let dst = &frame[38..54];
-            if dst[..12] == IPV4_MAPPED_PREFIX {
-                return dst[12] == 127 || dst[12] == 0;
-            }
-            dst[..15].iter().all(|&b| b == 0) && (dst[15] == 0 || dst[15] == 1)
+        total_len = total_len.checked_add(d.len as usize)?;
+        if total_len > MAX_FRAME_LEN {
+            return None;
         }
-        _ => false,
     }
+    if total_len == 0 {
+        buf.clear();
+        return Some(0);
+    }
+
+    buf.clear();
+    buf.resize(total_len, 0);
+    let mut offset = 0usize;
+    for d in descs {
+        if d.write || d.len == 0 {
+            continue;
+        }
+        let len = d.len as usize;
+        if mem.read_bytes(d.addr, &mut buf[offset..offset + len]).is_none() {
+            buf.clear();
+            return None;
+        }
+        offset += len;
+    }
+    Some(total_len)
 }
 
 // ---------------------------------------------------------------------------
@@ -204,14 +221,13 @@ impl VirtioDevice for VirtioNetDevice {
 
     fn activate(&self, ctx: VirtioActivateContext) {
         self.reset();
-        if ctx.queues.len() < 2 {
-            return;
-        }
         let mut it = ctx.queues.into_iter();
-        let rx_q = it.next().unwrap();
-        let tx_q = it.next().unwrap();
+        let (Some(rx_q), Some(tx_q)) = (it.next(), it.next()) else {
+            return;
+        };
 
         let Ok(wake) = WakePipe::new().map(Arc::new) else {
+            eprintln!("guesthouse-vmm: failed to create virtio-net wake pipe");
             return;
         };
         let stop = Arc::new(AtomicBool::new(false));
@@ -221,26 +237,29 @@ impl VirtioDevice for VirtioNetDevice {
         let wake_t = Arc::clone(&wake);
         let stop_t = Arc::clone(&stop);
 
-        let thread = thread::Builder::new()
-            .name("virtio-net".into())
-            .spawn(move || {
-                net_worker_main(cfg, rx_q, tx_q, mem, interrupt, wake_t, stop_t);
-            })
-            .expect("spawn virtio-net worker thread");
+        let thread = match thread::Builder::new().name("virtio-net".into()).spawn(move || {
+            net_worker_main(cfg, rx_q, tx_q, mem, interrupt, wake_t, stop_t);
+        }) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("guesthouse-vmm: failed to spawn virtio-net worker thread: {err}");
+                return;
+            }
+        };
 
-        *self.wake.lock().unwrap() = Some(Arc::clone(&wake));
-        *self.worker.lock().unwrap() = Some(NetWorker { wake, stop, thread });
+        *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&wake));
+        *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(NetWorker { wake, stop, thread });
     }
 
     fn notify_queue(&self, _queue_idx: u16) {
-        if let Some(wake) = self.wake.lock().unwrap().as_ref() {
+        if let Some(wake) = self.wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             wake.wake();
         }
     }
 
     fn reset(&self) {
-        self.wake.lock().unwrap().take();
-        if let Some(w) = self.worker.lock().unwrap().take() {
+        self.wake.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(w) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             w.stop.store(true, Ordering::Release);
             w.wake.wake();
             let _ = w.thread.join();
@@ -271,29 +290,26 @@ fn net_worker_main(
     let mut events =
         [libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: core::ptr::null_mut() };
             64];
-    let mut tx_frame = Vec::with_capacity(usize::from(stack.cfg.mtu) + 64);
+    let mut tx_frame = Vec::with_capacity((usize::from(stack.cfg.mtu) + 64).min(MAX_FRAME_LEN));
 
     while !stop.load(Ordering::Acquire) {
         wake.drain();
 
-        // 1. Drain guest TX virtqueue -> NetStack.
+        // 1. Drain guest TX virtqueue -> NetStack (bounded batch + stop check each iteration).
         let old_tx_used = tx_q.next_used;
-        let mut tx_count = 0u32;
-        while let Some(chain) = tx_q.pop_avail(&mem) {
-            tx_frame.clear();
-            for d in &chain.descs {
-                if d.write || d.len == 0 {
-                    continue;
+        let mut tx_count = 0usize;
+        while tx_count < TX_BATCH_LIMIT && !stop.load(Ordering::Acquire) {
+            let Some(chain) = tx_q.pop_avail(&mem) else {
+                break;
+            };
+            match read_tx_chain(&mem, &chain.descs, &mut tx_frame) {
+                Some(len) if len > VIRTIO_NET_HDR_LEN => {
+                    stack.ingest_guest_frame(&tx_frame[VIRTIO_NET_HDR_LEN..len]);
                 }
-                let start = tx_frame.len();
-                tx_frame.resize(start + d.len as usize, 0);
-                if mem.read_bytes(d.addr, &mut tx_frame[start..]).is_none() {
-                    tx_frame.truncate(start);
-                    break;
+                Some(_) => {}
+                None => {
+                    stack.record_tx_oversized_drop();
                 }
-            }
-            if tx_frame.len() > VIRTIO_NET_HDR_LEN {
-                stack.ingest_guest_frame(&tx_frame[VIRTIO_NET_HDR_LEN..]);
             }
             tx_q.push_used_no_notify(&mem, chain.head, 0);
             tx_count += 1;
@@ -302,17 +318,23 @@ fn net_worker_main(
             interrupt.notify_queue(1);
         }
 
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
         // 2. Poll smoltcp + host sockets + hostfwd listeners.
         stack.poll();
 
         // 3. Deliver queued host->guest frames into RX virtqueue (with 12-byte virtio_net_hdr_v1).
         let old_rx_used = rx_q.next_used;
-        let mut rx_count = 0u32;
-        while !stack.phy.tx_to_guest.is_empty() {
+        let mut rx_count = 0usize;
+        while rx_count < RX_BATCH_LIMIT && !stop.load(Ordering::Acquire) && !stack.tx_to_guest_is_empty() {
             let Some(chain) = rx_q.pop_avail(&mem) else {
                 break;
             };
-            let frame = stack.pop_tx_to_guest().unwrap();
+            let Some(frame) = stack.pop_tx_to_guest() else {
+                break;
+            };
             let written = write_rx_chain(&mem, &chain.descs, &frame);
             rx_q.push_used_no_notify(&mem, chain.head, written);
             rx_count += 1;
@@ -328,7 +350,11 @@ fn net_worker_main(
         // Re-arm EVENT_IDX notifications and verify no late TX/RX arrived before sleeping.
         tx_q.arm_notification(&mem);
         rx_q.arm_notification(&mem);
-        if tx_q.has_avail(&mem) || (!stack.phy.tx_to_guest.is_empty() && rx_q.has_avail(&mem)) {
+        if tx_count >= TX_BATCH_LIMIT
+            || rx_count >= RX_BATCH_LIMIT
+            || tx_q.has_avail(&mem)
+            || (!stack.tx_to_guest_is_empty() && rx_q.has_avail(&mem))
+        {
             continue;
         }
 
@@ -338,7 +364,7 @@ fn net_worker_main(
     }
 }
 
-fn write_rx_chain(mem: &GuestMemory, descs: &[crate::virtio::queue::Descriptor], frame: &[u8]) -> u32 {
+fn write_rx_chain(mem: &GuestMemory, descs: &[Descriptor], frame: &[u8]) -> u32 {
     let hdr = [0u8; VIRTIO_NET_HDR_LEN];
     let mut hdr_off = 0usize;
     let mut frame_off = 0usize;
@@ -363,7 +389,10 @@ fn write_rx_chain(mem: &GuestMemory, descs: &[crate::virtio::queue::Descriptor],
 
         if desc_off < cap && frame_off < frame.len() {
             let n = (frame.len() - frame_off).min(cap - desc_off);
-            if mem.write_bytes(d.addr + desc_off as u64, &frame[frame_off..frame_off + n]).is_none() {
+            let Some(dst_addr) = d.addr.checked_add(desc_off as u64) else {
+                break;
+            };
+            if mem.write_bytes(dst_addr, &frame[frame_off..frame_off + n]).is_none() {
                 break;
             }
             frame_off += n;

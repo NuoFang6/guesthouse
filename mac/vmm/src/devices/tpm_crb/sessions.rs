@@ -304,7 +304,7 @@ impl BuiltinTpm2State {
         };
 
         let mut nonce_tpm = [0u8; 32];
-        self.fill_random(&mut nonce_tpm);
+        self.fill_random(&mut nonce_tpm)?;
 
         // Per TCG TPM 2.0 Part 1 §19.6.8:
         // `sessionKey = KDFa(SHA256, authValue || salt, "ATH\0", nonceTPM, nonceCaller, 256)`
@@ -535,16 +535,22 @@ impl BuiltinTpm2State {
             return rsp;
         }
 
-        // Roll fresh `nonceTPM` for every active session used in this command.
+        // Roll fresh `nonceTPM` for every active session used in this command (fail-closed on CSPRNG error).
         let mut new_nonces: Vec<[u8; 32]> = vec![[0u8; 32]; auth_cmds.len()];
         for (idx, auth_cmd) in auth_cmds.iter().enumerate() {
             if auth_cmd.session_handle != TPM_RS_PW {
                 let mut fresh = [0u8; 32];
-                self.fill_random(&mut fresh);
-                if let Some(sess) = self.sessions.get_mut(&auth_cmd.session_handle) {
-                    sess.nonce_tpm = fresh;
+                if self.fill_random(&mut fresh).is_err() {
+                    return tpm2_simple_response(TPM_RC_FAILURE);
                 }
                 new_nonces[idx] = fresh;
+            }
+        }
+        for (idx, auth_cmd) in auth_cmds.iter().enumerate() {
+            if auth_cmd.session_handle != TPM_RS_PW
+                && let Some(sess) = self.sessions.get_mut(&auth_cmd.session_handle)
+            {
+                sess.nonce_tpm = new_nonces[idx];
             }
         }
 

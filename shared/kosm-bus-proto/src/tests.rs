@@ -229,6 +229,21 @@ fn admin_page_clock_seqlock() {
     // Odd sequence number simulates an in-progress update -> bounded None.
     admin.clock_seq.store(3, Ordering::Relaxed);
     assert_eq!(admin.read_clock(8), None);
+
+    // Host-private seqlock sequence ignores guest tampering in SHM and skips 0 on wrap.
+    let mut host_seq = 0u32;
+    admin.clock_seq.store(u32::MAX - 1, Ordering::Relaxed);
+    admin.write_clock_with_seq(&mut host_seq, sample);
+    assert_eq!(host_seq, 2);
+    assert_eq!(admin.clock_seq.load(Ordering::Acquire), 2);
+    assert_eq!(admin.read_clock(4), Some(sample));
+
+    // Wrap boundary (0xffff_fffe) wraps cleanly to 2 (never 0, which means uninitialized).
+    host_seq = u32::MAX - 1;
+    admin.write_clock_with_seq(&mut host_seq, sample);
+    assert_eq!(host_seq, 2);
+    assert_eq!(admin.clock_seq.load(Ordering::Acquire), 2);
+    assert_eq!(admin.read_clock(4), Some(sample));
 }
 
 #[test]

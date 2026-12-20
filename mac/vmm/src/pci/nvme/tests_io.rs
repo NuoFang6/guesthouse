@@ -351,7 +351,7 @@ fn page_size_16k_mps2_and_error_handling_bounds_prp_and_readonly() {
     let wr_cnt = AtomicU64::new(0);
     let mut scratch = IoScratch::new();
     assert_eq!(
-        execute_io_cmd(&write_cmd, 4096, nvme.backend.as_ref(), &mem, &rd_cnt, &wr_cnt, &mut scratch,).1,
+        execute_io_cmd(&write_cmd, 4096, nvme.core.backend.as_ref(), &mem, &rd_cnt, &wr_cnt, &mut scratch).1,
         NVME_WRITE_TO_RO | NVME_DNR
     );
 }

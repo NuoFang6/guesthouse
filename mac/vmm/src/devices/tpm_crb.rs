@@ -284,7 +284,10 @@ impl TpmCrb {
                 self.backend.set_locality(loc);
             }
             DeferredAction::ExecuteCommand(cmd) => {
-                let rsp = self.backend.execute(&cmd);
+                let mut rsp = self.backend.execute(&cmd);
+                if rsp.len() > TPM_CRB_DATA_BUFFER_SIZE {
+                    rsp = proto::tpm2_simple_response(proto::TPM_RC_SIZE);
+                }
                 let mut st = self.state.lock().unwrap();
                 let copy_len = rsp.len().min(TPM_CRB_DATA_BUFFER_SIZE);
                 st.data_buffer[..copy_len].copy_from_slice(&rsp[..copy_len]);

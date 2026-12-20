@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
 
-use super::NvmePci;
-use super::io::{io_sq_worker, prp_copy_to_guest};
+use super::NvmeCore;
+use super::io::{io_sq_worker, prp_copy_sparse_to_guest, prp_copy_to_guest};
 use super::queues::{AbortOutcome, AdminExecOutcome, CompletionQueue, IoSqEntry, SqWake};
 use super::regs::*;
 
-impl NvmePci {
+impl NvmeCore {
     pub(super) fn execute_admin_cmd_locked(&self, cmd: &NvmeCmd, page_size: u64) -> AdminExecOutcome {
         let simple =
             |primary: Option<(u32, u16)>| AdminExecOutcome { primary, extra_cqe: None, join_handle: None };
@@ -566,10 +566,13 @@ impl NvmePci {
             return NVME_INVALID_FIELD | NVME_DNR;
         }
 
-        let mut payload = vec![0u8; byte_len];
         match lid {
             LID_ERROR_INFO | LID_CHANGED_NS_LIST => {
-                // Zero-filled log page.
+                // Zero-filled log page streamed directly into guest PRPs with zero staging Vec.
+                match prp_copy_sparse_to_guest(&self.mem, page_size, cmd.prp1, cmd.prp2, byte_len, &[], lpo) {
+                    Ok(()) => NVME_SUCCESS,
+                    Err(st) => st,
+                }
             }
             LID_SMART_HEALTH => {
                 let mut smart = [0u8; 512];
@@ -578,17 +581,25 @@ impl NvmePci {
                 smart[3] = 100; // available_spare (%)
                 smart[4] = 10; // available_spare_threshold (%)
                 smart[5] = 0; // percentage_used
-                let units_rd = u128::from(self.rd_bytes() / (512 * 1000));
-                let units_wr = u128::from(self.wr_bytes() / (512 * 1000));
+                let units_rd = u128::from(self.rd_bytes.load(Ordering::Relaxed) / (512 * 1000));
+                let units_wr = u128::from(self.wr_bytes.load(Ordering::Relaxed) / (512 * 1000));
                 smart[32..48].copy_from_slice(&units_rd.to_le_bytes());
                 smart[48..64].copy_from_slice(&units_wr.to_le_bytes());
-                copy_log_slice(&smart, lpo, &mut payload);
+                match prp_copy_sparse_to_guest(
+                    &self.mem, page_size, cmd.prp1, cmd.prp2, byte_len, &smart, lpo,
+                ) {
+                    Ok(()) => NVME_SUCCESS,
+                    Err(st) => st,
+                }
             }
             LID_FW_SLOT_INFO => {
                 let mut fw = [0u8; 512];
                 fw[0] = 0x01; // Active Firmware Info: slot 1
                 fw[8..16].copy_from_slice(b"1.4.0   ");
-                copy_log_slice(&fw, lpo, &mut payload);
+                match prp_copy_sparse_to_guest(&self.mem, page_size, cmd.prp1, cmd.prp2, byte_len, &fw, lpo) {
+                    Ok(()) => NVME_SUCCESS,
+                    Err(st) => st,
+                }
             }
             LID_CMD_EFFECTS => {
                 let mut eff = [0u8; 4096];
@@ -619,14 +630,13 @@ impl NvmePci {
                     let off = 1024 + usize::from(opc) * 4;
                     eff[off..off + 4].copy_from_slice(&val.to_le_bytes());
                 }
-                copy_log_slice(&eff, lpo, &mut payload);
+                match prp_copy_sparse_to_guest(&self.mem, page_size, cmd.prp1, cmd.prp2, byte_len, &eff, lpo)
+                {
+                    Ok(()) => NVME_SUCCESS,
+                    Err(st) => st,
+                }
             }
-            _ => return NVME_INVALID_LOG_ID | NVME_DNR,
-        }
-
-        match prp_copy_to_guest(&self.mem, page_size, cmd.prp1, cmd.prp2, &payload) {
-            Ok(()) => NVME_SUCCESS,
-            Err(st) => st,
+            _ => NVME_INVALID_LOG_ID | NVME_DNR,
         }
     }
 
@@ -663,17 +673,6 @@ fn write_ascii_padded(dst: &mut [u8], s: &str) {
     let bytes = s.as_bytes();
     let n = bytes.len().min(dst.len());
     dst[..n].copy_from_slice(&bytes[..n]);
-}
-
-fn copy_log_slice(src: &[u8], lpo: u64, dst: &mut [u8]) {
-    let Ok(off) = usize::try_from(lpo) else {
-        return;
-    };
-    if off >= src.len() {
-        return;
-    }
-    let avail = (src.len() - off).min(dst.len());
-    dst[..avail].copy_from_slice(&src[off..off + avail]);
 }
 
 pub(super) fn derive_ns_uuid(serial: &str) -> [u8; 16] {

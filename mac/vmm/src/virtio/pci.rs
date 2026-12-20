@@ -47,6 +47,7 @@ const CAP_DEVICE_OFF: u16 = 0x84;
 
 const VIRTIO_STATUS_DRIVER_OK: u8 = 0x04;
 const VIRTIO_STATUS_FEATURES_OK: u8 = 0x08;
+const VIRTIO_STATUS_DEVICE_NEEDS_RESET: u8 = 0x40;
 const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
 
 /// Context passed to [`VirtioDevice::activate`] when the guest sets `DRIVER_OK`.
@@ -88,6 +89,12 @@ pub trait VirtioDevice: Send + Sync {
 
     /// Stop worker threads and reset internal device state (guest `STATUS = 0` or VM reset).
     fn reset(&self);
+
+    /// Returns `true` if device activation failed or hit an unrecoverable error requiring
+    /// `VIRTIO_STATUS_DEVICE_NEEDS_RESET`.
+    fn needs_reset(&self) -> bool {
+        false
+    }
 }
 
 /// Lock-free interrupt notifier supporting both MSI-X (`hv_gic_send_msi`) and legacy PCI INTx.
@@ -209,6 +216,9 @@ pub struct VirtioPciDevice {
     interrupt: Arc<VirtioInterrupt>,
     mem: Arc<GuestMemory>,
     backend: Arc<dyn VirtioDevice>,
+    /// Serializes `activate` / `reset` / common-config write transitions; always acquired
+    /// strictly outside `common` and never held across data-plane doorbell kicks.
+    lifecycle: Mutex<()>,
     common: Mutex<CommonCfgState>,
 }
 
@@ -310,6 +320,7 @@ impl VirtioPciDevice {
             interrupt,
             mem,
             backend,
+            lifecycle: Mutex::new(()),
             common: Mutex::new(CommonCfgState {
                 device_feature_select: 0,
                 driver_feature_select: 0,
@@ -410,6 +421,7 @@ impl VirtioPciDevice {
     }
 
     fn common_write(&self, offset: u64, size: usize, value: u64) {
+        let _lifecycle = self.lifecycle.lock().unwrap();
         let mut do_reset = false;
         let mut activate_ctx: Option<VirtioActivateContext> = None;
 
@@ -453,6 +465,9 @@ impl VirtioPciDevice {
                         do_reset = true;
                     } else {
                         let mut latched = new_status;
+                        if (st.device_status & VIRTIO_STATUS_DEVICE_NEEDS_RESET) != 0 {
+                            latched |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+                        }
                         if (new_status & VIRTIO_STATUS_FEATURES_OK) != 0
                             && (st.driver_features & VIRTIO_F_VERSION_1) == 0
                         {
@@ -460,7 +475,10 @@ impl VirtioPciDevice {
                             latched &= !VIRTIO_STATUS_FEATURES_OK;
                         }
                         st.device_status = latched;
-                        if (latched & VIRTIO_STATUS_DRIVER_OK) != 0 && !st.activated {
+                        if (latched & VIRTIO_STATUS_DRIVER_OK) != 0
+                            && (latched & VIRTIO_STATUS_DEVICE_NEEDS_RESET) == 0
+                            && !st.activated
+                        {
                             st.activated = true;
                             let event_idx =
                                 (st.driver_features & crate::virtio::VIRTIO_RING_F_EVENT_IDX) != 0;
@@ -547,13 +565,22 @@ impl VirtioPciDevice {
             }
         }
 
-        // Perform reset/activate outside the common_cfg mutex so worker threads cannot deadlock.
+        // Perform reset/activate outside `common` (but serialized by `lifecycle`) so
+        // concurrent config reads cannot block and concurrent activate/reset cannot race.
         if do_reset {
             self.backend.reset();
             self.interrupt.reset();
         }
         if let Some(ctx) = activate_ctx {
             self.backend.activate(ctx);
+            if self.backend.needs_reset() {
+                {
+                    let mut st = self.common.lock().unwrap();
+                    st.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+                    st.activated = false;
+                }
+                self.interrupt.notify_config();
+            }
         }
     }
 }
@@ -647,6 +674,7 @@ impl PciDevice for VirtioPciDevice {
     }
 
     fn reset(&self) {
+        let _lifecycle = self.lifecycle.lock().unwrap();
         {
             let mut st = self.common.lock().unwrap();
             st.device_feature_select = 0;
@@ -700,11 +728,26 @@ mod tests {
     struct EchoVirtioBackend {
         interrupt: Mutex<Option<Arc<VirtioInterrupt>>>,
         resets: AtomicU16,
+        in_transition: std::sync::atomic::AtomicUsize,
+        max_concurrent: std::sync::atomic::AtomicUsize,
+        active: AtomicBool,
+        double_activates: std::sync::atomic::AtomicUsize,
+        fail_next: AtomicBool,
+        failed: AtomicBool,
     }
 
     impl EchoVirtioBackend {
         fn new() -> Self {
-            Self { interrupt: Mutex::new(None), resets: AtomicU16::new(0) }
+            Self {
+                interrupt: Mutex::new(None),
+                resets: AtomicU16::new(0),
+                in_transition: std::sync::atomic::AtomicUsize::new(0),
+                max_concurrent: std::sync::atomic::AtomicUsize::new(0),
+                active: AtomicBool::new(false),
+                double_activates: std::sync::atomic::AtomicUsize::new(0),
+                fail_next: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+            }
         }
     }
 
@@ -728,7 +771,18 @@ mod tests {
             data.fill(0);
         }
         fn activate(&self, ctx: VirtioActivateContext) {
-            *self.interrupt.lock().unwrap() = Some(ctx.interrupt);
+            let cur = self.in_transition.fetch_add(1, Ordering::AcqRel) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::AcqRel);
+            std::thread::yield_now();
+            if self.fail_next.swap(false, Ordering::AcqRel) {
+                self.failed.store(true, Ordering::Release);
+            } else {
+                if self.active.swap(true, Ordering::AcqRel) {
+                    self.double_activates.fetch_add(1, Ordering::Relaxed);
+                }
+                *self.interrupt.lock().unwrap() = Some(ctx.interrupt);
+            }
+            self.in_transition.fetch_sub(1, Ordering::AcqRel);
         }
         fn notify_queue(&self, q: u16) {
             if let Some(ref irq) = *self.interrupt.lock().unwrap() {
@@ -736,8 +790,17 @@ mod tests {
             }
         }
         fn reset(&self) {
+            let cur = self.in_transition.fetch_add(1, Ordering::AcqRel) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::AcqRel);
+            std::thread::yield_now();
             *self.interrupt.lock().unwrap() = None;
+            self.active.store(false, Ordering::Release);
+            self.failed.store(false, Ordering::Release);
             self.resets.fetch_add(1, Ordering::Relaxed);
+            self.in_transition.fetch_sub(1, Ordering::AcqRel);
+        }
+        fn needs_reset(&self) -> bool {
+            self.failed.load(Ordering::Acquire)
         }
     }
 
@@ -831,5 +894,70 @@ mod tests {
         // Enabling MSI-X in PCI config space must lower the pending legacy SPI 37 line.
         ecam.write(PciEcamDevice::encode_offset(bdf, CAP_MSIX_OFF + 2), 2, 1 << 15);
         assert_eq!(irq.take_events(), vec![IrqEvent::Spi { intid: 37, level: false }]);
+    }
+
+    #[test]
+    fn virtio_pci_serializes_concurrent_activate_reset_and_sets_needs_reset_on_failure() {
+        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 2 * HOST_PAGE_SIZE).unwrap());
+        let irq = Arc::new(FakeIrqSink::new());
+        let backend = Arc::new(EchoVirtioBackend::new());
+        backend.fail_next.store(true, Ordering::Release);
+        let bdf = PciBdf::new(0, 3, 0);
+        let dev = Arc::new(VirtioPciDevice::new(bdf, backend.clone(), mem, irq.clone()));
+
+        let bus = Arc::new(PciBus::new());
+        bus.add_device(dev).unwrap();
+        let ecam = bus.ecam_device();
+        let mmio64 = bus.mmio64_device();
+        ecam.write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
+        let rel = bus.mapped_bar_ipa(bdf, 4).unwrap() - crate::layout::PCIE_MMIO64_BASE;
+
+        // 1. Activation failure sets DEVICE_NEEDS_RESET, raises config IRQ, and blocks re-activate until reset.
+        mmio64.write(rel + 0x08, 4, 1);
+        mmio64.write(rel + 0x0c, 4, 1);
+        mmio64.write(rel + 0x14, 1, 0x0f);
+        assert_ne!(mmio64.read(rel + 0x14, 1) as u8 & VIRTIO_STATUS_DEVICE_NEEDS_RESET, 0);
+        assert!(!irq.take_events().is_empty());
+        assert!(!backend.active.load(Ordering::Acquire));
+        mmio64.write(rel + 0x14, 1, 0x0f);
+        assert!(!backend.active.load(Ordering::Acquire));
+
+        // Reset clears DEVICE_NEEDS_RESET.
+        mmio64.write(rel + 0x14, 1, 0);
+        assert_eq!(mmio64.read(rel + 0x14, 1), 0);
+
+        // 2. Hammer concurrent activate / guest reset / bus reset / queue config across 4 threads.
+        let threads: Vec<_> = (0..4)
+            .map(|tid| {
+                let mmio = Arc::clone(&mmio64);
+                let b = Arc::clone(&bus);
+                std::thread::spawn(move || {
+                    for i in 0..400u32 {
+                        match (tid + i as usize) % 4 {
+                            0 => {
+                                mmio.write(rel + 0x08, 4, 1);
+                                mmio.write(rel + 0x0c, 4, 1);
+                                mmio.write(rel + 0x14, 1, 0x0f);
+                            }
+                            1 => mmio.write(rel + 0x14, 1, 0),
+                            2 => {
+                                mmio.write(rel + 0x16, 2, 0);
+                                mmio.write(rel + 0x18, 2, 16);
+                                mmio.write(rel + 0x1c, 2, 1);
+                            }
+                            _ => b.reset_all(),
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        bus.reset_all();
+        assert_eq!(backend.max_concurrent.load(Ordering::Acquire), 1);
+        assert_eq!(backend.double_activates.load(Ordering::Acquire), 0);
+        assert!(!backend.active.load(Ordering::Acquire));
+        assert_eq!(mmio64.read(rel + 0x14, 1), 0);
     }
 }

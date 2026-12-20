@@ -3,8 +3,9 @@
 //! `<run_dir>/console.log` capture and host-to-guest RX injection.
 
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -46,11 +47,16 @@ const PL011_IDS: [u8; 8] = [0x11, 0x10, 0x14, 0x00, 0x0d, 0xf0, 0x05, 0xb1];
 const RX_FIFO_CAP: usize = 1024;
 /// Flush TX buffer automatically once it reaches this byte count (or on `\n`).
 const TX_FLUSH_THRESHOLD: usize = 256;
+/// Default upper cap on `<run_dir>/console.log` growth (16 MiB) preventing host disk exhaustion.
+pub const DEFAULT_CONSOLE_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 struct Pl011Inner {
     rx_fifo: VecDeque<u8>,
     tx_buf: Vec<u8>,
     log_sink: Option<Box<dyn Write + Send>>,
+    bytes_written: u64,
+    max_log_bytes: u64,
+    log_capped: bool,
     rsr: u32,
     ilpr: u32,
     ibrd: u32,
@@ -65,11 +71,14 @@ struct Pl011Inner {
 }
 
 impl Pl011Inner {
-    fn new(log_sink: Option<Box<dyn Write + Send>>) -> Self {
+    fn new(log_sink: Option<Box<dyn Write + Send>>, max_log_bytes: u64) -> Self {
         Self {
             rx_fifo: VecDeque::with_capacity(64),
             tx_buf: Vec::with_capacity(TX_FLUSH_THRESHOLD),
             log_sink,
+            bytes_written: 0,
+            max_log_bytes,
+            log_capped: false,
             rsr: 0,
             ilpr: 0,
             ibrd: 0,
@@ -101,9 +110,22 @@ impl Pl011Inner {
         if self.tx_buf.is_empty() {
             return;
         }
-        if let Some(ref mut sink) = self.log_sink {
-            let _ = sink.write_all(&self.tx_buf);
-            let _ = sink.flush();
+        if !self.log_capped
+            && let Some(ref mut sink) = self.log_sink
+        {
+            let remaining = self.max_log_bytes.saturating_sub(self.bytes_written);
+            if remaining == 0 {
+                self.log_capped = true;
+            } else {
+                let take = (self.tx_buf.len() as u64).min(remaining) as usize;
+                if sink.write_all(&self.tx_buf[..take]).is_ok() {
+                    self.bytes_written += take as u64;
+                }
+                let _ = sink.flush();
+                if take < self.tx_buf.len() || self.bytes_written >= self.max_log_bytes {
+                    self.log_capped = true;
+                }
+            }
         }
         self.tx_buf.clear();
     }
@@ -124,21 +146,48 @@ pub struct Pl011 {
 }
 
 impl Pl011 {
-    /// Create a PL011 UART writing guest TX output to an optional log file path.
+    /// Create a PL011 UART writing guest TX output to an optional log file path capped at
+    /// [`DEFAULT_CONSOLE_LOG_MAX_BYTES`] (16 MiB).
     pub fn new(irq_sink: Arc<dyn IrqSink>, console_log: Option<&Path>) -> io::Result<Self> {
+        Self::new_with_cap(irq_sink, console_log, DEFAULT_CONSOLE_LOG_MAX_BYTES)
+    }
+
+    /// Create a PL011 UART writing guest TX output to an optional log file path capped at
+    /// `max_log_bytes` bytes, opened with `0600` permissions and `O_NOFOLLOW | O_CLOEXEC`.
+    pub fn new_with_cap(
+        irq_sink: Arc<dyn IrqSink>,
+        console_log: Option<&Path>,
+        max_log_bytes: u64,
+    ) -> io::Result<Self> {
         let sink: Option<Box<dyn Write + Send>> = match console_log {
             Some(path) => {
-                let file: File = OpenOptions::new().create(true).write(true).truncate(true).open(path)?;
+                let file: File = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(path)?;
+                file.set_permissions(Permissions::from_mode(0o600))?;
                 Some(Box::new(file))
             }
             None => None,
         };
-        Ok(Self::with_writer(irq_sink, sink))
+        Ok(Self::with_writer_and_cap(irq_sink, sink, max_log_bytes))
     }
 
     /// Create a PL011 UART backed by an arbitrary [`Write`] sink (e.g. for tests).
     pub fn with_writer(irq_sink: Arc<dyn IrqSink>, writer: Option<Box<dyn Write + Send>>) -> Self {
-        Self { irq_sink, inner: Mutex::new(Pl011Inner::new(writer)) }
+        Self::with_writer_and_cap(irq_sink, writer, DEFAULT_CONSOLE_LOG_MAX_BYTES)
+    }
+
+    /// Create a PL011 UART backed by an arbitrary [`Write`] sink capped at `max_log_bytes`.
+    pub fn with_writer_and_cap(
+        irq_sink: Arc<dyn IrqSink>,
+        writer: Option<Box<dyn Write + Send>>,
+        max_log_bytes: u64,
+    ) -> Self {
+        Self { irq_sink, inner: Mutex::new(Pl011Inner::new(writer, max_log_bytes)) }
     }
 
     /// Inject host bytes into the guest RX FIFO and assert SPI 33 if `RXIM` is unmasked.
@@ -211,10 +260,12 @@ impl MmioDevice for Pl011 {
         let v = value as u32;
         match offset {
             UARTDR => {
-                let byte = (v & 0xff) as u8;
-                st.tx_buf.push(byte);
-                if byte == b'\n' || st.tx_buf.len() >= TX_FLUSH_THRESHOLD {
-                    st.flush_tx();
+                if !st.log_capped {
+                    let byte = (v & 0xff) as u8;
+                    st.tx_buf.push(byte);
+                    if byte == b'\n' || st.tx_buf.len() >= TX_FLUSH_THRESHOLD {
+                        st.flush_tx();
+                    }
                 }
                 st.ris |= INT_TX;
                 st.update_irq(self.irq_sink.as_ref());
@@ -333,5 +384,38 @@ mod tests {
         }
         let content = std::fs::read_to_string(&log_path).unwrap();
         assert_eq!(content, "hello console\n");
+    }
+
+    #[test]
+    fn t_console_1_pl011_caps_console_log_size_enforces_0600_and_rejects_symlink() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("console.log");
+        let irq = Arc::new(FakeIrqSink::new());
+        let cap: u64 = 4096;
+        {
+            let uart = Pl011::new_with_cap(irq.clone(), Some(&log_path), cap).unwrap();
+            let mode = std::fs::symlink_metadata(&log_path).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o600, "console.log must have 0600 mode");
+
+            // Write 64 KiB (> cap) through UARTDR including newlines and full buffers.
+            for i in 0..(cap * 16) {
+                let b = if i % 64 == 63 { b'\n' } else { b'A' };
+                uart.write(UARTDR, 1, u64::from(b));
+            }
+            uart.flush();
+        }
+        let len = std::fs::metadata(&log_path).unwrap().len();
+        assert!(len <= cap, "console.log size {len} exceeded cap {cap}");
+        assert_eq!(len, cap);
+
+        // Symlink target must be rejected via O_NOFOLLOW.
+        let real_file = dir.path().join("target.txt");
+        std::fs::write(&real_file, b"untouched").unwrap();
+        let link_path = dir.path().join("symlink.log");
+        symlink(&real_file, &link_path).unwrap();
+        assert!(Pl011::new(irq, Some(&link_path)).is_err(), "symlink console.log must be rejected");
+        assert_eq!(std::fs::read(&real_file).unwrap(), b"untouched");
     }
 }

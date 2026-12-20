@@ -496,3 +496,109 @@ fn pvg_fwd_connect_retries_until_socket_appears_loads_rom_file_and_falls_back_to
     drop(dev);
     server.join().unwrap();
 }
+
+#[test]
+fn t_teardown_1_unresponsive_pvg_fwd_peer_times_out_and_tears_down_cleanly() {
+    // Part A: unresponsive peer during synchronous BAR0 RPC returns within bounded timeout
+    // and marks helper gone instead of hanging the vCPU indefinitely.
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+    let irq = Arc::new(FakeIrqSink::new());
+    let stage2 = Arc::new(FakeStage2Mapper::new());
+    let (vmm_sock, mut host_sock) = UnixStream::pair().unwrap();
+
+    let cfg = PvgFwdConfig {
+        bdf: PciBdf::new(0, 0x10, 0),
+        socket_path: PathBuf::from("/unused"),
+        kosm_only: false,
+        hostmem_size: 0,
+        rom_path: None,
+        rom_bytes: None,
+        connect_timeout: Duration::from_secs(1),
+        max_ipa_bits: 40,
+    };
+
+    let host_handshake = thread::spawn(move || {
+        assert_eq!(recv_msg_with_fd(&mut host_sock).unwrap().0.kind, PVG_FWD_HELLO);
+        assert_eq!(recv_msg_with_fd(&mut host_sock).unwrap().0.kind, PVG_FWD_RANGE);
+        send_msg_raw(
+            &host_sock,
+            PvgFwdMessage { kind: PVG_FWD_READY, arg: 0, a: 0x1_0000, b: 0x4000, c: 0 },
+            None,
+        )
+        .unwrap();
+        // Keep `host_sock` open without ever answering RPCs!
+        host_sock
+    });
+
+    let dev = PvgFwdPci::from_stream_with_rpc_timeout(
+        vmm_sock,
+        cfg,
+        mem.clone(),
+        irq.clone(),
+        stage2.clone(),
+        Arc::new(|| 0),
+        Duration::from_millis(120),
+    )
+    .unwrap();
+    let _stuck_peer = host_handshake.join().unwrap();
+
+    let t0 = Instant::now();
+    let val = dev.bar_read(PVG_FWD_BAR_DEVICE, 0x100, 4);
+    let elapsed = t0.elapsed();
+    assert_eq!(val, 0);
+    assert!(dev.is_gone(), "timed-out RPC must mark helper gone");
+    assert!(elapsed < Duration::from_secs(1), "RPC did not return within bounded timeout: {elapsed:?}");
+
+    let t_drop = Instant::now();
+    drop(dev);
+    assert!(t_drop.elapsed() < Duration::from_secs(1), "Drop hung on unresponsive peer");
+
+    // Part B: teardown with `begin_shutdown()` + `reset()` + `defer_socket_close_for_exit()`
+    // skips blocking `PVG_FWD_RESET` and joins `pvg-fwd-rx` cleanly while peer stays open!
+    let (vmm_sock2, mut host_sock2) = UnixStream::pair().unwrap();
+    let host_handshake2 = thread::spawn(move || {
+        assert_eq!(recv_msg_with_fd(&mut host_sock2).unwrap().0.kind, PVG_FWD_HELLO);
+        assert_eq!(recv_msg_with_fd(&mut host_sock2).unwrap().0.kind, PVG_FWD_RANGE);
+        send_msg_raw(
+            &host_sock2,
+            PvgFwdMessage {
+                kind: PVG_FWD_READY,
+                arg: 0,
+                a: 0,
+                b: 0,
+                c: PVG_FWD_KOSM_READY_BIT | PVG_FWD_KOSM_ONLY_BIT,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(recv_msg_with_fd(&mut host_sock2).unwrap().0.kind, PVG_FWD_DOORBELL);
+        assert_eq!(recv_msg_with_fd(&mut host_sock2).unwrap().0.kind, PVG_FWD_CLOCK);
+        // Never send another byte and keep `host_sock2` open across VMM teardown!
+        host_sock2
+    });
+
+    let dev2 = PvgFwdPci::from_stream_with_rpc_timeout(
+        vmm_sock2,
+        PvgFwdConfig::kosm_only(PathBuf::from("/unused")),
+        mem,
+        irq,
+        stage2,
+        Arc::new(|| 0),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let _stuck_peer2 = host_handshake2.join().unwrap();
+
+    let t_teardown = Instant::now();
+    dev2.begin_shutdown();
+    dev2.reset();
+    let hold_sock = dev2.defer_socket_close_for_exit();
+    assert!(hold_sock.is_some());
+    drop(dev2);
+    assert!(
+        t_teardown.elapsed() < Duration::from_millis(500),
+        "teardown with defer_socket_close must not hang on unresponsive peer: {:?}",
+        t_teardown.elapsed()
+    );
+    drop(hold_sock);
+}

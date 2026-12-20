@@ -12,9 +12,9 @@ static void emit_notify(int32_t code, const void *payload, size_t payload_len)
     if (total > GHFS_NOTIFY_BYTES) {
         return;
     }
-    uint64_t consumed = __atomic_load_n(&shm->hdr.notify_consumed, __ATOMIC_ACQUIRE);
+    uint64_t consumed = __atomic_load_n(&ctrl_shm->hdr.notify_consumed, __ATOMIC_ACQUIRE);
     if (notify_prod - consumed >= GHFS_NOTIFY_RING) {
-        __atomic_fetch_add(&shm->hdr.notify_dropped, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&ctrl_shm->hdr.notify_dropped, 1, __ATOMIC_RELAXED);
         return;
     }
     uint16_t slot = (uint16_t)(notify_prod % GHFS_NOTIFY_RING);
@@ -30,7 +30,7 @@ static void emit_notify(int32_t code, const void *payload, size_t payload_len)
     }
     __atomic_thread_fence(__ATOMIC_RELEASE);
     uint64_t seq = ++notify_prod;
-    __atomic_fetch_add(&shm->hdr.notify_emitted, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&ctrl_shm->hdr.notify_emitted, 1, __ATOMIC_RELEASE);
 
     struct ghfs_doorbell db = {
         .token = seq,
@@ -83,8 +83,7 @@ static bool safe_rel_path(const char *rel)
     while (*p) {
         const char *slash = strchr(p, '/');
         size_t clen = slash ? (size_t)(slash - p) : strlen(p);
-        if (clen == 0 || (clen == 1 && p[0] == '.') ||
-            (clen == 2 && p[0] == '.' && p[1] == '.')) {
+        if (clen == 0 || clen > MAX_NAME_BYTES || !visible_n(p, clen)) {
             return false;
         }
         if (!slash) {
@@ -99,26 +98,29 @@ static void handle_inval(const struct ghfs_doorbell *db)
 {
     char rel[GHFS_INVAL_PATH_MAX];
     size_t rel_len = 0;
+    bool full_inval = (db->flags & GHFS_DB_FLAG_FULL_INVAL) != 0;
 
     if (db->len > 0) {
         if (db->slot >= GHFS_INVAL_RING || db->len >= GHFS_INVAL_PATH_MAX) {
-            _exit(1);
+            full_inval = true;
+            rel[0] = '\0';
+        } else {
+            rel_len = db->len;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            memcpy(rel, ctrl_shm->inval_paths[db->slot], rel_len);
+            rel[rel_len] = '\0';
+            __atomic_fetch_add(&ctrl_shm->hdr.inval_consumed, 1, __ATOMIC_RELEASE);
         }
-        rel_len = db->len;
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        memcpy(rel, shm->inval_paths[db->slot], rel_len);
-        rel[rel_len] = '\0';
-        __atomic_fetch_add(&shm->hdr.inval_consumed, 1, __ATOMIC_RELEASE);
     } else {
         rel[0] = '\0';
     }
 
     if (db->token > processed_host_epoch) {
         processed_host_epoch = db->token;
-        __atomic_store_n(&shm->hdr.fsd_epoch, processed_host_epoch, __ATOMIC_RELEASE);
+        __atomic_store_n(&ctrl_shm->hdr.fsd_epoch, processed_host_epoch, __ATOMIC_RELEASE);
     }
 
-    if ((db->flags & GHFS_DB_FLAG_FULL_INVAL) || rel_len == 0) {
+    if (full_inval || rel_len == 0) {
         global_dirty_epoch++;
         nodes[0].data_dirty = true;
         emit_inval_inode(FUSE_ROOT_ID, -1, 0);
@@ -129,27 +131,60 @@ static void handle_inval(const struct ghfs_doorbell *db)
         return;
     }
 
-    /* Resolve parent directory (O(1) via ino_table) and basename. */
+    /* Walk intermediate directories component-by-component with O_NOFOLLOW so
+     * intermediate symlinks are never traversed. */
+    int cur_fd = nodes[0].fd;
     Node *parent = &nodes[0];
-    const char *base = rel;
-    char *slash = strrchr(rel, '/');
-    if (slash) {
-        *slash = '\0';
-        base = slash + 1;
-        struct stat pst;
-        if (fstatat(nodes[0].fd, rel, &pst, AT_SYMLINK_NOFOLLOW) == 0 &&
-            allowed(&pst) && S_ISDIR(pst.st_mode)) {
-            parent = ino_table_find(pst.st_ino);
-        } else {
-            parent = NULL;
+    char *p = rel;
+    for (;;) {
+        char *slash = strchr(p, '/');
+        if (!slash) {
+            break;
         }
-        *slash = '/';
+        *slash = '\0';
+        int next_fd = openat(cur_fd, p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next_fd < 0) {
+            if (errno == ENOENT) {
+                global_dirty_epoch++;
+                if (parent) {
+                    parent->data_dirty = true;
+                    emit_inval_entry(parent->id, p, (size_t)(slash - p));
+                }
+            }
+            if (cur_fd != nodes[0].fd) {
+                close(cur_fd);
+            }
+            return;
+        }
+        struct stat pst;
+        char dir_path[PATH_MAX];
+        if (fstat(next_fd, &pst) != 0 || !allowed(&pst) || !S_ISDIR(pst.st_mode) ||
+            !fd_current_path(next_fd, false, dir_path)) {
+            close(next_fd);
+            if (cur_fd != nodes[0].fd) {
+                close(cur_fd);
+            }
+            return;
+        }
+        if (cur_fd != nodes[0].fd) {
+            close(cur_fd);
+        }
+        cur_fd = next_fd;
+        parent = ino_table_find(pst.st_ino);
+        p = slash + 1;
     }
+
+    const char *base = p;
     size_t base_len = strlen(base);
 
     struct stat st;
     bool removed = (db->flags & GHFS_DB_FLAG_REMOVED) != 0;
-    if (fstatat(nodes[0].fd, rel, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+    int stat_rc = fstatat(cur_fd, base, &st, AT_SYMLINK_NOFOLLOW);
+    if (cur_fd != nodes[0].fd) {
+        close(cur_fd);
+    }
+
+    if (stat_rc == 0) {
         Node *n = allowed(&st) ? ino_table_find(st.st_ino) : NULL;
         if (n) {
             if (!removed && !n->dir && n->has_self_stat &&
@@ -219,10 +254,14 @@ static int request(const struct fuse_in_header *h, const void *arg,
     if (h->opcode == FUSE_BATCH_FORGET) {
         const struct fuse_batch_forget_in *in = arg;
         const struct fuse_forget_one *list = (const void *)(in + 1);
-        if (len < sizeof(*in) || in->count > (len - sizeof(*in)) / sizeof(*list)) {
+        if (len < sizeof(*in)) {
             return -22;
         }
-        for (size_t i = 0; i < in->count; i++) {
+        uint32_t count = in->count;
+        if (count > (len - sizeof(*in)) / sizeof(*list)) {
+            return -22;
+        }
+        for (size_t i = 0; i < count; i++) {
             forget(find_node(list[i].nodeid), list[i].nlookup);
         }
         return 0;

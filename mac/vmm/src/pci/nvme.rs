@@ -18,19 +18,34 @@ mod queues;
 mod regs;
 
 use std::io as std_io;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 
-use queues::{CompletionQueue, CqePayload, DoorbellSnapshot, DoorbellTable, IrqCoordinator};
+use queues::{
+    AdminWake, AdminWorkerSlot, CompletionQueue, CqePayload, DoorbellSnapshot, DoorbellTable, IrqCoordinator,
+};
 use regs::*;
 
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
-use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice};
+use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice, SnapshotCell};
 use crate::pci::msix::{MSIX_CAP_SIZE, MsixState};
 use crate::traits::IrqSink;
 use crate::virtio::blk::BlockBackend;
+
+/// Maximum Admin SQ commands drained synchronously on a single vCPU MMIO doorbell trap before
+/// offloading the remainder to the lazy `nvme-admin` worker thread (`SEC-VMM-22`).
+const ADMIN_SYNC_BUDGET: usize = 32;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AdminDrainStatus {
+    Idle,
+    CqFull,
+    BudgetExhausted,
+}
 
 // ---------------------------------------------------------------------------
 // Public Configuration
@@ -61,25 +76,35 @@ impl Default for NvmePciConfig {
 // NVMe PCIe Device Implementation
 // ---------------------------------------------------------------------------
 
-/// Multi-Queue NVMe 1.4 PCIe Controller (`1b36:0010`, class `01:08:02`).
-pub struct NvmePci {
+struct NvmeCore {
     bdf: PciBdf,
     serial: String,
     max_io_queues: u16,
-    bars: [BarDef; 2],
     backend: Arc<dyn BlockBackend>,
     mem: Arc<GuestMemory>,
     msix: Arc<MsixState>,
     irq: Arc<IrqCoordinator>,
     rd_bytes: Arc<AtomicU64>,
     wr_bytes: Arc<AtomicU64>,
-    /// Serializes Admin queue execution, `CC` enable/reset/shutdown, and device reset.
+    /// Serializes Admin queue execution and queue table mutations.
     admin_lock: Mutex<()>,
+    admin_sq_pending: AtomicBool,
+    admin_wake: Arc<AdminWake>,
+    admin_worker: Mutex<AdminWorkerSlot>,
     ctrl: Mutex<CtrlState>,
     doorbells: RwLock<DoorbellTable>,
-    /// Lock-free immutable snapshot of active I/O queues read on BAR 0 doorbell writes.
-    doorbell_snap: AtomicPtr<DoorbellSnapshot>,
+    /// Lock-free immutable snapshot of active I/O queues with deterministic reclamation.
+    doorbell_snap: SnapshotCell<DoorbellSnapshot>,
+}
+
+/// Multi-Queue NVMe 1.4 PCIe Controller (`1b36:0010`, class `01:08:02`).
+pub struct NvmePci {
+    core: Arc<NvmeCore>,
+    bars: [BarDef; 2],
     pci_cfg: Mutex<PciConfigRegs>,
+    /// Outer lock serializing `CC` enable/reset/shutdown, FLR, device reset, and `shutdown`
+    /// so `admin_worker` is stopped and joined before `core.admin_lock` is taken for teardown.
+    lifecycle_lock: Mutex<()>,
 }
 
 impl NvmePci {
@@ -97,12 +122,21 @@ impl NvmePci {
             BarDef { index: 0, size: BAR0_SIZE, kind: BarKind::Mem64 { prefetchable: false } },
             BarDef { index: 2, size: BAR2_SIZE, kind: BarKind::Mem64 { prefetchable: false } },
         ];
+        #[cfg(test)]
+        let live_snapshots = Arc::new(AtomicUsize::new(0));
+        #[cfg(test)]
+        let initial_snap = DoorbellSnapshot::empty(&live_snapshots);
+        #[cfg(not(test))]
+        let initial_snap = DoorbellSnapshot::empty();
+        #[cfg(test)]
+        let doorbells = DoorbellTable::new(live_snapshots);
+        #[cfg(not(test))]
+        let doorbells = DoorbellTable::new();
 
-        Self {
+        let core = Arc::new(NvmeCore {
             bdf: cfg.bdf,
             serial: cfg.serial,
             max_io_queues,
-            bars,
             backend,
             mem,
             msix,
@@ -110,35 +144,54 @@ impl NvmePci {
             rd_bytes: Arc::new(AtomicU64::new(0)),
             wr_bytes: Arc::new(AtomicU64::new(0)),
             admin_lock: Mutex::new(()),
+            admin_sq_pending: AtomicBool::new(false),
+            admin_wake: Arc::new(AdminWake::new()),
+            admin_worker: Mutex::new(AdminWorkerSlot { closing: false, handle: None }),
             ctrl: Mutex::new(CtrlState::new()),
-            doorbells: RwLock::new(DoorbellTable::new()),
-            doorbell_snap: AtomicPtr::new(Box::into_raw(Box::new(DoorbellSnapshot::empty()))),
-            pci_cfg: Mutex::new(PciConfigRegs::default()),
-        }
+            doorbells: RwLock::new(doorbells),
+            doorbell_snap: SnapshotCell::new(initial_snap),
+        });
+
+        Self { core, bars, pci_cfg: Mutex::new(PciConfigRegs::default()), lifecycle_lock: Mutex::new(()) }
     }
 
     /// Cumulative guest bytes read via NVMe I/O Read commands.
     pub fn rd_bytes(&self) -> u64 {
-        self.rd_bytes.load(Ordering::Relaxed)
+        self.core.rd_bytes.load(Ordering::Relaxed)
     }
 
     /// Cumulative guest bytes written via NVMe I/O Write commands.
     pub fn wr_bytes(&self) -> u64 {
-        self.wr_bytes.load(Ordering::Relaxed)
+        self.core.wr_bytes.load(Ordering::Relaxed)
     }
 
     /// Flush the underlying block backend synchronously.
     pub fn sync(&self) -> std_io::Result<()> {
-        self.backend.flush()
+        self.core.backend.flush()
+    }
+
+    /// Stop and join the lazy `nvme-admin` worker before taking `core.admin_lock` for teardown.
+    fn stop_admin_worker(&self) {
+        let handle = {
+            let mut slot = self.core.admin_worker.lock().unwrap_or_else(|e| e.into_inner());
+            slot.closing = true;
+            self.core.admin_wake.request_stop();
+            slot.handle.take()
+        };
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
     }
 
     /// Flush storage, stop and join all I/O worker threads, and deassert interrupts.
     pub fn shutdown(&self) {
-        let _admin = self.admin_lock.lock().unwrap();
+        let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_admin_worker();
+        let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
         let handles = self.teardown_queues_locked(false);
         join_workers(handles);
-        let _ = self.backend.flush();
-        self.irq.reset_intx();
+        let _ = self.core.backend.flush();
+        self.core.irq.reset_intx();
     }
 
     /// Stop all I/O SQ workers and clear queue tables while `admin_lock` is held.
@@ -146,7 +199,7 @@ impl NvmePci {
     fn teardown_queues_locked(&self, clear_admin_regs: bool) -> Vec<JoinHandle<()>> {
         let mut handles = Vec::new();
         {
-            let mut db = self.doorbells.write().unwrap();
+            let mut db = self.core.doorbells.write().unwrap_or_else(|e| e.into_inner());
             for slot in &mut db.cqs {
                 if let Some(cq) = slot.as_ref() {
                     cq.mark_closing();
@@ -164,10 +217,11 @@ impl NvmePci {
             for slot in &mut db.cqs {
                 *slot = None;
             }
-            db.publish_snapshot(&self.doorbell_snap);
+            db.publish_snapshot(&self.core.doorbell_snap);
         }
+        self.core.admin_sq_pending.store(false, Ordering::Release);
         {
-            let mut st = self.ctrl.lock().unwrap();
+            let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
             st.admin_sq = None;
             st.qs_created = false;
             st.outstanding_aers.clear();
@@ -184,19 +238,34 @@ impl NvmePci {
         handles
     }
 
-    fn controller_reset_locked(&self) {
-        let handles = self.teardown_queues_locked(false);
-        join_workers(handles);
-        self.irq.reset_intx();
-    }
-
     fn full_device_reset(&self) {
-        let _admin = self.admin_lock.lock().unwrap();
+        let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_admin_worker();
+        let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
         let handles = self.teardown_queues_locked(true);
         join_workers(handles);
-        *self.pci_cfg.lock().unwrap() = PciConfigRegs::default();
-        self.msix.reset();
-        self.irq.reset_intx();
+        *self.pci_cfg.lock().unwrap_or_else(|e| e.into_inner()) = PciConfigRegs::default();
+        self.core.msix.reset();
+        self.core.irq.reset_intx();
+    }
+
+    #[cfg(test)]
+    fn build_identify_namespace(&self) -> [u8; 4096] {
+        self.core.build_identify_namespace()
+    }
+
+    #[cfg(test)]
+    fn test_queue_refs(&self, qid: u16) -> (Option<Arc<CompletionQueue>>, Option<Arc<queues::SqWake>>) {
+        let idx = usize::from(qid);
+        let db = self.core.doorbells.read().unwrap_or_else(|e| e.into_inner());
+        let cq = db.cqs.get(idx).and_then(|s| s.as_ref().map(Arc::clone));
+        let wake = db.io_sqs.get(idx).and_then(|s| s.as_ref().map(|sq| Arc::clone(&sq.wake)));
+        (cq, wake)
+    }
+
+    #[cfg(test)]
+    fn live_doorbell_snapshots(&self) -> usize {
+        self.core.doorbells.read().unwrap_or_else(|e| e.into_inner()).live_snapshots.load(Ordering::Acquire)
     }
 
     // -----------------------------------------------------------------------
@@ -211,7 +280,7 @@ impl NvmePci {
         cfg[0x00..0x02].copy_from_slice(&PCI_VENDOR_REDHAT.to_le_bytes());
         cfg[0x02..0x04].copy_from_slice(&PCI_DEVICE_NVME.to_le_bytes());
         let mut status = PCI_STATUS_CAP_LIST;
-        if self.irq.is_pci_interrupt_status_set() {
+        if self.core.irq.is_pci_interrupt_status_set() {
             status |= PCI_STATUS_INTERRUPT;
         }
         cfg[0x06..0x08].copy_from_slice(&status.to_le_bytes());
@@ -253,7 +322,7 @@ impl NvmePci {
         // MSI-X Capability at 0x90 (12 bytes, next = 0).
         let mx = CAP_MSIX_OFF as usize;
         for dw in 0..3u16 {
-            let v = self.msix.cap_read(dw * 4, 4, 0) as u32;
+            let v = self.core.msix.cap_read(dw * 4, 4, 0) as u32;
             let pos = mx + usize::from(dw * 4);
             cfg[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
         }
@@ -271,8 +340,8 @@ impl NvmePci {
         }
         let mut raw = [0u8; 64];
         {
-            let st = self.ctrl.lock().unwrap();
-            let intms = self.irq.intms();
+            let st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            let intms = self.core.irq.intms();
             raw[0x00..0x08].copy_from_slice(&NVME_CAP_VALUE.to_le_bytes());
             raw[0x08..0x0c].copy_from_slice(&NVME_SPEC_VER_1_4.to_le_bytes());
             raw[0x0c..0x10].copy_from_slice(&intms.to_le_bytes());
@@ -288,15 +357,15 @@ impl NvmePci {
 
     fn write_bar0_regs(&self, offset: u64, size: usize, val: u64) {
         match offset {
-            REG_INTMS => self.irq.set_intms(val as u32),
-            REG_INTMC => self.irq.clear_intms(val as u32),
+            REG_INTMS => self.core.irq.set_intms(val as u32),
+            REG_INTMC => self.core.irq.clear_intms(val as u32),
             REG_CC => self.write_cc(val as u32),
             REG_AQA => {
-                let mut st = self.ctrl.lock().unwrap();
+                let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
                 st.aqa = (val as u32) & 0x0fff_0fff;
             }
             REG_ASQ => {
-                let mut st = self.ctrl.lock().unwrap();
+                let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
                 if size == 8 {
                     st.asq = val & !0xfff;
                 } else {
@@ -304,11 +373,11 @@ impl NvmePci {
                 }
             }
             REG_ASQ_HI => {
-                let mut st = self.ctrl.lock().unwrap();
+                let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
                 st.asq = (st.asq & 0x0000_0000_ffff_ffff) | ((val & 0xffff_ffff) << 32);
             }
             REG_ACQ => {
-                let mut st = self.ctrl.lock().unwrap();
+                let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
                 if size == 8 {
                     st.acq = val & !0xfff;
                 } else {
@@ -316,7 +385,7 @@ impl NvmePci {
                 }
             }
             REG_ACQ_HI => {
-                let mut st = self.ctrl.lock().unwrap();
+                let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
                 st.acq = (st.acq & 0x0000_0000_ffff_ffff) | ((val & 0xffff_ffff) << 32);
             }
             REG_CAP | REG_VS | REG_CSTS => {}
@@ -325,10 +394,10 @@ impl NvmePci {
     }
 
     fn write_cc(&self, new_cc: u32) {
-        let _admin = self.admin_lock.lock().unwrap();
+        let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let (old_cc, do_shutdown, do_clear_shst, do_enable, do_reset) = {
-            let mut st = self.ctrl.lock().unwrap();
+        let (do_shutdown, do_clear_shst, do_enable, do_reset) = {
+            let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
             let old_cc = st.cc;
             st.cc = new_cc;
 
@@ -337,27 +406,28 @@ impl NvmePci {
             let old_en = (old_cc & CC_EN) != 0;
             let new_en = (new_cc & CC_EN) != 0;
 
-            (
-                old_cc,
-                new_shn != 0 && old_shn == 0,
-                new_shn == 0 && old_shn != 0,
-                new_en && !old_en,
-                !new_en && old_en,
-            )
+            (new_shn != 0 && old_shn == 0, new_shn == 0 && old_shn != 0, new_en && !old_en, !new_en && old_en)
         };
-        let _ = old_cc;
+
+        if do_reset {
+            self.stop_admin_worker();
+        }
+
+        let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         if do_shutdown {
-            let _ = self.backend.flush();
-            let mut st = self.ctrl.lock().unwrap();
+            let _ = self.core.backend.flush();
+            let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
             st.csts = (st.csts & !CSTS_SHST_MASK) | CSTS_SHST_COMPLETE;
         } else if do_clear_shst {
-            let mut st = self.ctrl.lock().unwrap();
+            let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
             st.csts &= !CSTS_SHST_MASK;
         }
 
         if do_reset {
-            self.controller_reset_locked();
+            let handles = self.teardown_queues_locked(false);
+            join_workers(handles);
+            self.core.irq.reset_intx();
             return;
         }
 
@@ -371,7 +441,7 @@ impl NvmePci {
         let mps = (cc >> CC_MPS_SHIFT) & CC_MPS_MASK;
 
         let (aqa, asq, acq) = {
-            let st = self.ctrl.lock().unwrap();
+            let st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
             (st.aqa, st.asq, st.acq)
         };
 
@@ -386,7 +456,7 @@ impl NvmePci {
             && acq != 0;
 
         if !valid {
-            self.ctrl.lock().unwrap().csts = CSTS_CFS;
+            self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner()).csts = CSTS_CFS;
             return;
         }
 
@@ -397,22 +467,28 @@ impl NvmePci {
 
         let aligned_and_mapped = (asq & page_mask) == 0
             && (acq & page_mask) == 0
-            && self.mem.checked_offset(asq, usize::from(asq_entries) * 64).is_some()
-            && self.mem.checked_offset(acq, usize::from(acq_entries) * 16).is_some();
+            && self.core.mem.checked_offset(asq, usize::from(asq_entries) * 64).is_some()
+            && self.core.mem.checked_offset(acq, usize::from(acq_entries) * 16).is_some();
 
         if !aligned_and_mapped {
-            self.ctrl.lock().unwrap().csts = CSTS_CFS;
+            self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner()).csts = CSTS_CFS;
             return;
         }
 
         let admin_cq = Arc::new(CompletionQueue::new(0, acq, acq_entries, 0, true));
         {
-            let mut db = self.doorbells.write().unwrap();
+            let mut db = self.core.doorbells.write().unwrap_or_else(|e| e.into_inner());
             db.cqs[0] = Some(admin_cq);
-            db.publish_snapshot(&self.doorbell_snap);
+            db.publish_snapshot(&self.core.doorbell_snap);
         }
         {
-            let mut st = self.ctrl.lock().unwrap();
+            let mut slot = self.core.admin_worker.lock().unwrap_or_else(|e| e.into_inner());
+            self.core.admin_wake.reset_for_start();
+            slot.closing = false;
+        }
+        self.core.admin_sq_pending.store(false, Ordering::Release);
+        {
+            let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
             st.page_size = page_size;
             st.admin_sq = Some(AdminSqState { base_gpa: asq, size: asq_entries, head: 0, tail: 0 });
             st.qs_created = false;
@@ -444,12 +520,10 @@ impl NvmePci {
             return;
         }
 
-        let snap_ptr = self.doorbell_snap.load(Ordering::Acquire);
-        // SAFETY: `snap_ptr` points to an immutable `DoorbellSnapshot` kept alive until `Drop`.
-        let snap = unsafe { &*snap_ptr };
+        let snap = self.core.doorbell_snap.load();
         if is_cq {
             if let Some(ref cq) = snap.cqs[idx] {
-                cq.update_head_io(ptr, &self.irq);
+                cq.update_head_io(ptr, &self.core.irq);
             }
         } else if let Some(ref sq) = snap.io_sqs[idx]
             && ptr < sq.size
@@ -459,23 +533,23 @@ impl NvmePci {
     }
 
     fn write_admin_cq_head(&self, new_head: u16) {
-        let was_full = {
-            let db = self.doorbells.read().unwrap();
+        let advanced = {
+            let db = self.core.doorbells.read().unwrap_or_else(|e| e.into_inner());
             let Some(ref admin_cq) = db.cqs[0] else {
                 return;
             };
-            admin_cq.update_head(new_head, &self.irq)
+            admin_cq.update_head(new_head, &self.core.irq)
         };
-        if was_full {
-            let _admin = self.admin_lock.lock().unwrap();
-            self.drain_admin_sq_locked();
+        if advanced && self.core.admin_sq_pending.load(Ordering::Acquire) {
+            let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.core.drain_admin_sq_locked(ADMIN_SYNC_BUDGET, true);
         }
     }
 
     fn write_admin_sq_tail(&self, new_tail: u16) {
-        let _admin = self.admin_lock.lock().unwrap();
+        let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let mut st = self.ctrl.lock().unwrap();
+            let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
             if (st.csts & CSTS_RDY) == 0 {
                 return;
             }
@@ -487,43 +561,64 @@ impl NvmePci {
             }
             sq.tail = new_tail;
         }
-        self.drain_admin_sq_locked();
+        let _ = self.core.drain_admin_sq_locked(ADMIN_SYNC_BUDGET, true);
     }
+}
 
-    fn drain_admin_sq_locked(&self) {
-        loop {
+impl NvmeCore {
+    fn drain_admin_sq_locked(self: &Arc<Self>, max_cmds: usize, wake_worker: bool) -> AdminDrainStatus {
+        for _ in 0..max_cmds {
             let admin_cq = {
-                let db = self.doorbells.read().unwrap();
+                let db = self.doorbells.read().unwrap_or_else(|e| e.into_inner());
                 match db.cqs[0] {
                     Some(ref cq) => Arc::clone(cq),
-                    None => return,
+                    None => {
+                        self.admin_sq_pending.store(false, Ordering::Release);
+                        return AdminDrainStatus::Idle;
+                    }
                 }
             };
-            if admin_cq.is_full() {
-                return;
-            }
 
-            let next = {
-                let mut st = self.ctrl.lock().unwrap();
+            let peeked = {
+                let st = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
                 if (st.csts & CSTS_RDY) == 0 {
-                    return;
+                    self.admin_sq_pending.store(false, Ordering::Release);
+                    return AdminDrainStatus::Idle;
                 }
-                let Some(ref mut sq) = st.admin_sq else {
-                    return;
+                let Some(ref sq) = st.admin_sq else {
+                    self.admin_sq_pending.store(false, Ordering::Release);
+                    return AdminDrainStatus::Idle;
                 };
                 if sq.head == sq.tail {
-                    return;
+                    self.admin_sq_pending.store(false, Ordering::Release);
+                    return AdminDrainStatus::Idle;
                 }
-                let idx = sq.head;
-                let base = sq.base_gpa;
-                sq.head = (sq.head + 1) % sq.size;
-                (base, idx, sq.head, st.page_size)
+                (sq.base_gpa, sq.head, sq.size, st.page_size)
             };
 
-            let (sq_base, sq_idx, new_head, page_size) = next;
+            let (sq_base, sq_idx, sq_size, page_size) = peeked;
             let Some(cmd) = read_nvme_cmd(&self.mem, sq_base, sq_idx) else {
-                self.ctrl.lock().unwrap().csts |= CSTS_CFS;
-                return;
+                self.ctrl.lock().unwrap_or_else(|e| e.into_inner()).csts |= CSTS_CFS;
+                self.admin_sq_pending.store(false, Ordering::Release);
+                return AdminDrainStatus::Idle;
+            };
+
+            // `ADM_ABORT` can post up to 2 CQEs (aborted AER + Abort itself). Require both ACQ
+            // slots before consuming the SQE so neither CQE is dropped on a nearly-full ACQ.
+            let needed_slots = if cmd.opcode == ADM_ABORT { 2u16.min(admin_cq.max_capacity()) } else { 1 };
+            if admin_cq.free_slots() < needed_slots {
+                self.admin_sq_pending.store(true, Ordering::Release);
+                return AdminDrainStatus::CqFull;
+            }
+
+            let new_head = {
+                let mut st = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(ref mut sq) = st.admin_sq else {
+                    self.admin_sq_pending.store(false, Ordering::Release);
+                    return AdminDrainStatus::Idle;
+                };
+                sq.head = (sq_idx + 1) % sq_size;
+                sq.head
             };
 
             let outcome = self.execute_admin_cmd_locked(&cmd, page_size);
@@ -545,32 +640,75 @@ impl NvmePci {
                 );
             }
         }
-    }
-}
 
-impl Drop for NvmePci {
-    fn drop(&mut self) {
-        let _admin = self.admin_lock.lock().unwrap();
-        let handles = self.teardown_queues_locked(false);
-        join_workers(handles);
-        self.irq.reset_intx();
-        let cur = self.doorbell_snap.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !cur.is_null() {
-            // SAFETY: `&mut self` guarantees no concurrent doorbell readers remain.
-            unsafe { drop(Box::from_raw(cur)) };
+        let has_more = {
+            let st = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            (st.csts & CSTS_RDY) != 0 && st.admin_sq.as_ref().is_some_and(|sq| sq.head != sq.tail)
+        };
+        if has_more {
+            self.admin_sq_pending.store(true, Ordering::Release);
+            if wake_worker {
+                self.kick_admin_worker();
+            }
+            AdminDrainStatus::BudgetExhausted
+        } else {
+            self.admin_sq_pending.store(false, Ordering::Release);
+            AdminDrainStatus::Idle
         }
-        if let Ok(mut db) = self.doorbells.write() {
-            for addr in db.retired_snapshots.drain(..) {
-                // SAFETY: every address came from `Box::into_raw`.
-                unsafe { drop(Box::from_raw(addr as *mut DoorbellSnapshot)) };
+    }
+
+    fn kick_admin_worker(self: &Arc<Self>) {
+        let mut slot = self.admin_worker.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.closing {
+            return;
+        }
+        if slot.handle.is_none() {
+            let core = Arc::clone(self);
+            let name = format!("nvme-{}-admin", self.serial);
+            match thread::Builder::new().name(name).spawn(move || core.admin_worker_loop()) {
+                Ok(h) => slot.handle = Some(h),
+                Err(_) => return,
+            }
+        }
+        self.admin_wake.kick();
+    }
+
+    fn admin_worker_loop(self: Arc<Self>) {
+        while self.admin_wake.wait_for_work() {
+            loop {
+                if self.admin_wake.is_stopped() {
+                    return;
+                }
+                let status = {
+                    let _admin = self.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.admin_wake.is_stopped() {
+                        return;
+                    }
+                    self.drain_admin_sq_locked(1, false)
+                };
+                match status {
+                    AdminDrainStatus::BudgetExhausted => continue,
+                    AdminDrainStatus::Idle | AdminDrainStatus::CqFull => break,
+                }
             }
         }
     }
 }
 
+impl Drop for NvmePci {
+    fn drop(&mut self) {
+        let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_admin_worker();
+        let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let handles = self.teardown_queues_locked(false);
+        join_workers(handles);
+        self.core.irq.reset_intx();
+    }
+}
+
 impl PciDevice for NvmePci {
     fn bdf(&self) -> PciBdf {
-        self.bdf
+        self.core.bdf
     }
 
     fn config_read(&self, offset: u16, size: usize) -> u64 {
@@ -583,8 +721,8 @@ impl PciDevice for NvmePci {
 
     fn config_write(&self, offset: u16, size: usize, val: u64) {
         if (CAP_MSIX_OFF..CAP_MSIX_OFF + MSIX_CAP_SIZE).contains(&offset) {
-            self.msix.cap_write(offset - CAP_MSIX_OFF, size, val, self.irq.irq_sink.as_ref());
-            self.irq.reconcile_intx();
+            self.core.msix.cap_write(offset - CAP_MSIX_OFF, size, val, self.core.irq.irq_sink.as_ref());
+            self.core.irq.reconcile_intx();
             return;
         }
 
@@ -592,7 +730,7 @@ impl PciDevice for NvmePci {
         let bytes = val.to_le_bytes();
         let n = size.min(4);
         {
-            let mut p = self.pci_cfg.lock().unwrap();
+            let mut p = self.pci_cfg.lock().unwrap_or_else(|e| e.into_inner());
             for (i, &b) in bytes.iter().take(n).enumerate() {
                 let pos = offset.saturating_add(i as u16);
                 match pos {
@@ -629,10 +767,12 @@ impl PciDevice for NvmePci {
         }
 
         if trigger_flr {
-            let _admin = self.admin_lock.lock().unwrap();
+            let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.stop_admin_worker();
+            let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
             let handles = self.teardown_queues_locked(true);
             join_workers(handles);
-            self.irq.reset_intx();
+            self.core.irq.reset_intx();
         }
     }
 
@@ -652,10 +792,10 @@ impl PciDevice for NvmePci {
             2 => {
                 let tbl = u64::from(BAR2_MSIX_TABLE_OFF);
                 let pba = u64::from(BAR2_MSIX_PBA_OFF);
-                if (tbl..tbl + self.msix.table_size()).contains(&offset) {
-                    self.msix.table_read(offset - tbl, size)
-                } else if (pba..pba + self.msix.pba_size()).contains(&offset) {
-                    self.msix.pba_read(offset - pba, size)
+                if (tbl..tbl + self.core.msix.table_size()).contains(&offset) {
+                    self.core.msix.table_read(offset - tbl, size)
+                } else if (pba..pba + self.core.msix.pba_size()).contains(&offset) {
+                    self.core.msix.pba_read(offset - pba, size)
                 } else {
                     0
                 }
@@ -675,8 +815,8 @@ impl PciDevice for NvmePci {
             }
             2 => {
                 let tbl = u64::from(BAR2_MSIX_TABLE_OFF);
-                if (tbl..tbl + self.msix.table_size()).contains(&offset) {
-                    self.msix.table_write(offset - tbl, size, val, self.irq.irq_sink.as_ref());
+                if (tbl..tbl + self.core.msix.table_size()).contains(&offset) {
+                    self.core.msix.table_write(offset - tbl, size, val, self.core.irq.irq_sink.as_ref());
                 }
             }
             _ => {}
@@ -684,7 +824,7 @@ impl PciDevice for NvmePci {
     }
 
     fn on_command_changed(&self, command: u16) {
-        self.irq.set_intx_disabled((command & PCI_COMMAND_INTX_DISABLE) != 0);
+        self.core.irq.set_intx_disabled((command & PCI_COMMAND_INTX_DISABLE) != 0);
     }
 
     fn reset(&self) {

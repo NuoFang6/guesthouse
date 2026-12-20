@@ -27,6 +27,37 @@ pub(crate) const TX_BATCH_LIMIT: usize = 64;
 /// Maximum descriptors produced into RX rings before forcing an MSI-X batch flush.
 pub(crate) const RX_BATCH_LIMIT: usize = 64;
 
+/// Minimum allowed TCP GSO/TSO MSS (RFC 879 standard floor; rejects small-MSS amplification).
+pub(crate) const MIN_GSO_MSS: usize = 536;
+
+/// Maximum TCP segments permitted from a single GSO/TSO super-frame.
+pub(crate) const MAX_GSO_SEGMENTS: usize = 64;
+
+/// Maximum total frames/segments emitted in a single `drain_guest_tx_batch()` turn.
+pub(crate) const MAX_BATCH_SEGMENTS: usize = 256;
+
+/// Reason a GSO/TSO descriptor was dropped before segmentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GsoError {
+    /// `gso_size == 0` or `gso_size < MIN_GSO_MSS` while a GSO flag is set.
+    SmallMss,
+    /// Super-frame would expand into more than `MAX_GSO_SEGMENTS` segments.
+    TooManySegments,
+    /// Descriptor carries conflicting GSO flags or invalid IP/TCP header framing.
+    MalformedFrame,
+}
+
+/// Control decision returned by the `drain_tx` frame callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxDrainAction {
+    /// Frame was accepted; advance descriptor tail and count as good.
+    Consumed,
+    /// Descriptor violated protocol bounds (e.g. GSO MSS/segments); consume and count as drop.
+    DropInvalid,
+    /// Batch segment budget reached; leave descriptor in ring for the next loop turn.
+    StopBatch,
+}
+
 #[inline]
 pub(crate) fn align_arena_len(len: usize) -> Option<u32> {
     let align = KOSM_NET_ARENA_ALIGN as usize;
@@ -268,29 +299,41 @@ impl NetRingSet {
     /// invokes `on_frame(frame_slice, meta)`. Updates `ctrl.arena_tail`, `hdr.tail`, and wakes
     /// any stopped guest TX queue via `MSIX_NET_TX_BASE + q`.
     ///
-    /// Returns the total number of descriptors consumed.
-    pub(crate) fn drain_tx<F>(&mut self, scratch: &mut Vec<u8>, mut on_frame: F) -> usize
+    /// Returns `(total_consumed, hit_batch_stop)`.
+    pub(crate) fn drain_tx<F>(&mut self, scratch: &mut Vec<u8>, mut on_frame: F) -> (usize, bool)
     where
-        F: FnMut(&[u8], TxFrameMeta),
+        F: FnMut(&[u8], TxFrameMeta) -> TxDrainAction,
     {
         let nq = self.tx.len();
         if nq == 0 {
-            return 0;
+            return (0, false);
         }
         let mut total_consumed = 0usize;
+        let mut hit_stop = false;
         let start_q = self.tx_cursor % nq;
         self.tx_cursor = (start_q + 1) % nq;
 
         for offset in 0..nq {
             let q = (start_q + offset) % nq;
-            total_consumed += self.drain_tx_queue(q, TX_BATCH_LIMIT, scratch, &mut on_frame);
+            let (drained, stopped) = self.drain_tx_queue(q, TX_BATCH_LIMIT, scratch, &mut on_frame);
+            total_consumed += drained;
+            if stopped {
+                hit_stop = true;
+                break;
+            }
         }
-        total_consumed
+        (total_consumed, hit_stop)
     }
 
-    fn drain_tx_queue<F>(&mut self, q: usize, limit: usize, scratch: &mut Vec<u8>, on_frame: &mut F) -> usize
+    fn drain_tx_queue<F>(
+        &mut self,
+        q: usize,
+        limit: usize,
+        scratch: &mut Vec<u8>,
+        on_frame: &mut F,
+    ) -> (usize, bool)
     where
-        F: FnMut(&[u8], TxFrameMeta),
+        F: FnMut(&[u8], TxFrameMeta) -> TxDrainAction,
     {
         let qs = self.tx[q];
         let hdr = self.shm.ring_hdr_at(qs.ring_off);
@@ -300,14 +343,14 @@ impl NetRingSet {
         let head = hdr.head.load(Ordering::Acquire);
         let avail = head.wrapping_sub(tail);
         if avail == 0 {
-            return 0;
+            return (0, false);
         }
 
         if avail > self.cap {
             // Untrusted guest ring desync: skip safely to `head` and count drop.
             ctrl.drops.fetch_add(1, Ordering::Relaxed);
             hdr.tail.store(head, Ordering::Release);
-            return 0;
+            return (0, false);
         }
 
         let to_drain = (avail as usize).min(limit);
@@ -315,10 +358,11 @@ impl NetRingSet {
         let mut good_packets = 0u64;
         let mut good_bytes = 0u64;
         let mut bad_packets = 0u64;
+        let mut consumed = 0usize;
+        let mut stopped = false;
 
         for _ in 0..to_drain {
             let desc = self.read_desc(qs.desc_base_off, tail);
-            tail = tail.wrapping_add(1);
 
             let data_off = desc.data_off as usize;
             let data_len = desc.data_len as usize;
@@ -330,6 +374,8 @@ impl NetRingSet {
                 && desc.arena_next < qs.arena_size;
 
             if !bounds_ok {
+                tail = tail.wrapping_add(1);
+                consumed += 1;
                 bad_packets += 1;
                 if desc.arena_next < qs.arena_size {
                     new_arena_tail = desc.arena_next;
@@ -338,6 +384,8 @@ impl NetRingSet {
             }
 
             let Some(src_ptr) = self.shm.ptr_at(qs.arena_off + data_off, data_len) else {
+                tail = tail.wrapping_add(1);
+                consumed += 1;
                 bad_packets += 1;
                 continue;
             };
@@ -351,12 +399,30 @@ impl NetRingSet {
                 scratch.set_len(data_len);
             }
 
-            new_arena_tail = desc.arena_next;
-            good_packets += 1;
-            good_bytes += data_len as u64;
-
             let meta = TxFrameMeta { flags: desc.flags, gso_size: desc.gso_size };
-            on_frame(scratch.as_slice(), meta);
+            match on_frame(scratch.as_slice(), meta) {
+                TxDrainAction::Consumed => {
+                    tail = tail.wrapping_add(1);
+                    consumed += 1;
+                    new_arena_tail = desc.arena_next;
+                    good_packets += 1;
+                    good_bytes += data_len as u64;
+                }
+                TxDrainAction::DropInvalid => {
+                    tail = tail.wrapping_add(1);
+                    consumed += 1;
+                    new_arena_tail = desc.arena_next;
+                    bad_packets += 1;
+                }
+                TxDrainAction::StopBatch => {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+
+        if consumed == 0 {
+            return (0, stopped);
         }
 
         self.tx[q].last_arena_tail = new_arena_tail;
@@ -379,7 +445,7 @@ impl NetRingSet {
             self.callbacks.raise_msix(qs.msix_vector);
         }
 
-        to_drain
+        (consumed, stopped)
     }
 
     /// Checks whether RX queue `q` has at least one free descriptor and `frame_len` bytes
@@ -618,52 +684,109 @@ pub(crate) fn alloc_arena_slot(
     }
 }
 
+/// Validates a GSO/TSO descriptor and computes the exact number of Ethernet segments it
+/// will produce, without performing any allocations.
+pub(crate) fn validate_gso_segment_count(frame: &[u8], meta: TxFrameMeta) -> Result<usize, GsoError> {
+    let is_v4 = (meta.flags & KOSM_NET_DESC_F_GSO_TCPV4) != 0;
+    let is_v6 = (meta.flags & KOSM_NET_DESC_F_GSO_TCPV6) != 0;
+    if !is_v4 && !is_v6 {
+        return Ok(1);
+    }
+    if is_v4 && is_v6 {
+        return Err(GsoError::MalformedFrame);
+    }
+    let mss = usize::from(meta.gso_size);
+    if mss < MIN_GSO_MSS {
+        return Err(GsoError::SmallMss);
+    }
+    if frame.len() < 14 {
+        return Err(GsoError::MalformedFrame);
+    }
+
+    let hdr_len = if is_v4 {
+        if frame.len() < 14 + 20 + 20 || u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 {
+            return Err(GsoError::MalformedFrame);
+        }
+        let ihl = usize::from(frame[14] & 0x0f) * 4;
+        if ihl < 20 || frame.len() < 14 + ihl + 20 || frame[23] != 6 {
+            return Err(GsoError::MalformedFrame);
+        }
+        let tcp_off = 14 + ihl;
+        let tcp_hdr_len = usize::from(frame[tcp_off + 12] >> 4) * 4;
+        if tcp_hdr_len < 20 || tcp_off + tcp_hdr_len > frame.len() {
+            return Err(GsoError::MalformedFrame);
+        }
+        tcp_off + tcp_hdr_len
+    } else {
+        if frame.len() < 14 + 40 + 20 || u16::from_be_bytes([frame[12], frame[13]]) != 0x86dd {
+            return Err(GsoError::MalformedFrame);
+        }
+        if frame[20] != 6 {
+            return Err(GsoError::MalformedFrame);
+        }
+        let tcp_off = 14 + 40;
+        let tcp_hdr_len = usize::from(frame[tcp_off + 12] >> 4) * 4;
+        if tcp_hdr_len < 20 || tcp_off + tcp_hdr_len > frame.len() {
+            return Err(GsoError::MalformedFrame);
+        }
+        tcp_off + tcp_hdr_len
+    };
+
+    let payload_len = frame.len() - hdr_len;
+    if payload_len <= mss {
+        return Ok(1);
+    }
+    let segments = payload_len.div_ceil(mss);
+    if segments > MAX_GSO_SEGMENTS {
+        return Err(GsoError::TooManySegments);
+    }
+    Ok(segments)
+}
+
 /// Splits a Linux GSO/TSO TCPv4 or TCPv6 super-frame into MSS-sized Ethernet frames,
 /// invoking `emit(segment)` for each segment.
+///
+/// Enforces `gso_size >= MIN_GSO_MSS` and `<= MAX_GSO_SEGMENTS` segments per super-frame.
+/// Violating GSO descriptors return `Err(GsoError)` with zero segments emitted.
 ///
 /// If the descriptor does not carry GSO flags or the TCP payload already fits in a single
 /// segment (`<= gso_size`), `emit(frame)` is called directly with zero copying.
 ///
 /// Because `smoltcp` runs with `tcp: Checksum::None` and `ipv4: Checksum::Tx`, segmenting
 /// does not need software payload checksumming.
-pub(crate) fn segment_gso_frame<F>(frame: &[u8], meta: TxFrameMeta, seg_buf: &mut Vec<u8>, mut emit: F)
+pub(crate) fn segment_gso_frame<F>(
+    frame: &[u8],
+    meta: TxFrameMeta,
+    seg_buf: &mut Vec<u8>,
+    mut emit: F,
+) -> Result<usize, GsoError>
 where
     F: FnMut(&[u8]),
 {
     let is_v4 = (meta.flags & KOSM_NET_DESC_F_GSO_TCPV4) != 0;
     let is_v6 = (meta.flags & KOSM_NET_DESC_F_GSO_TCPV6) != 0;
-    let mss = usize::from(meta.gso_size);
 
-    if (!is_v4 && !is_v6) || mss == 0 || frame.len() < 14 {
+    if !is_v4 && !is_v6 {
         emit(frame);
-        return;
+        return Ok(1);
     }
 
+    let expected_segments = validate_gso_segment_count(frame, meta)?;
+    let mss = usize::from(meta.gso_size);
+
     if is_v4 {
-        if frame.len() < 14 + 20 + 20 || u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 {
-            emit(frame);
-            return;
-        }
         let ihl = usize::from(frame[14] & 0x0f) * 4;
-        if ihl < 20 || frame.len() < 14 + ihl + 20 || frame[23] != 6 {
-            emit(frame);
-            return;
-        }
         let tcp_off = 14 + ihl;
         let tcp_hdr_len = usize::from(frame[tcp_off + 12] >> 4) * 4;
         let hdr_len = tcp_off + tcp_hdr_len;
-        if tcp_hdr_len < 20 || hdr_len >= frame.len() {
-            emit(frame);
-            return;
-        }
-
         let payload = &frame[hdr_len..];
+
         if payload.len() <= mss {
             // Ensure IPv4 total_len reflects actual frame size (Linux TSO may leave it 0).
             if let Ok(ip_total) = u16::try_from(frame.len() - 14) {
                 if u16::from_be_bytes([frame[16], frame[17]]) == ip_total {
                     emit(frame);
-                    return;
+                    return Ok(1);
                 }
                 seg_buf.clear();
                 seg_buf.extend_from_slice(frame);
@@ -672,7 +795,7 @@ where
             } else {
                 emit(frame);
             }
-            return;
+            return Ok(1);
         }
 
         let base_ip_id = u16::from_be_bytes([frame[18], frame[19]]);
@@ -716,32 +839,20 @@ where
             offset += chunk;
             seg_idx = seg_idx.wrapping_add(1);
         }
-        return;
+        return Ok(expected_segments);
     }
 
     // IPv6 TCP GSO/TSO
-    if frame.len() < 14 + 40 + 20 || u16::from_be_bytes([frame[12], frame[13]]) != 0x86dd {
-        emit(frame);
-        return;
-    }
-    if frame[20] != 6 {
-        emit(frame);
-        return;
-    }
     let tcp_off = 14 + 40;
     let tcp_hdr_len = usize::from(frame[tcp_off + 12] >> 4) * 4;
     let hdr_len = tcp_off + tcp_hdr_len;
-    if tcp_hdr_len < 20 || hdr_len >= frame.len() {
-        emit(frame);
-        return;
-    }
-
     let payload = &frame[hdr_len..];
+
     if payload.len() <= mss {
         if let Ok(ip6_plen) = u16::try_from(frame.len() - 54) {
             if u16::from_be_bytes([frame[18], frame[19]]) == ip6_plen {
                 emit(frame);
-                return;
+                return Ok(1);
             }
             seg_buf.clear();
             seg_buf.extend_from_slice(frame);
@@ -750,7 +861,7 @@ where
         } else {
             emit(frame);
         }
-        return;
+        return Ok(1);
     }
 
     let base_seq =
@@ -786,4 +897,5 @@ where
         offset += chunk;
         seg_idx = seg_idx.wrapping_add(1);
     }
+    Ok(expected_segments)
 }

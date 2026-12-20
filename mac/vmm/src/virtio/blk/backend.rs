@@ -302,7 +302,10 @@ impl BlockBackend for FileBlockBackend {
     }
 
     unsafe fn readv(&self, offset: u64, slices: &mut [(*mut u8, usize)]) -> io::Result<()> {
-        let total: u64 = slices.iter().map(|&(_, l)| l as u64).sum();
+        let total = slices
+            .iter()
+            .try_fold(0u64, |acc, &(_, l)| acc.checked_add(l as u64))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read length overflow"))?;
         if offset.checked_add(total).is_none_or(|end| end > self.capacity) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "read beyond disk capacity"));
         }
@@ -345,7 +348,10 @@ impl BlockBackend for FileBlockBackend {
         if self.read_only {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "disk is read-only"));
         }
-        let total: u64 = slices.iter().map(|&(_, l)| l as u64).sum();
+        let total = slices
+            .iter()
+            .try_fold(0u64, |acc, &(_, l)| acc.checked_add(l as u64))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "write length overflow"))?;
         if offset.checked_add(total).is_none_or(|end| end > self.capacity) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "write beyond disk capacity"));
         }

@@ -12,9 +12,10 @@
 use std::io;
 use std::ptr::NonNull;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use crate::layout::HOST_PAGE_SIZE;
+use crate::mem::{volatile_copy_from_guest, volatile_copy_to_guest, volatile_zero_guest};
 use crate::virtio::blk::BlockBackend;
 
 const SUBPAGE_SIZE: usize = 4096;
@@ -28,7 +29,7 @@ pub struct RamSwapBackend {
     ptr: NonNull<u8>,
     size: u64,
     serial: String,
-    hpage_state: Box<[u8]>,
+    hpage_state: Box<[AtomicU8]>,
     stripes: Box<[Mutex<()>]>,
     live_hpages: AtomicU64,
 }
@@ -80,11 +81,14 @@ impl RamSwapBackend {
             stripes.push(Mutex::new(()));
         }
 
+        let hpage_state: Box<[AtomicU8]> =
+            (0..num_hpages).map(|_| AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice();
+
         Ok(Self {
             ptr,
             size: size_bytes,
             serial,
-            hpage_state: vec![0u8; num_hpages].into_boxed_slice(),
+            hpage_state,
             stripes: stripes.into_boxed_slice(),
             live_hpages: AtomicU64::new(0),
         })
@@ -98,13 +102,6 @@ impl RamSwapBackend {
     /// Currently allocated swap footprint in bytes (`live_host_pages * 16384`).
     pub fn allocated_bytes(&self) -> u64 {
         self.live_host_pages() * (HOST_PAGE_SIZE as u64)
-    }
-
-    #[inline]
-    fn state_ptr(&self, hp: usize) -> *mut u8 {
-        // SAFETY: `hpage_state` is a boxed slice whose interior bytes are synchronized by
-        // `self.stripes[hp & (NUM_STRIPES - 1)]`.
-        unsafe { (self.hpage_state.as_ptr() as *mut u8).add(hp) }
     }
 
     #[inline]
@@ -143,18 +140,15 @@ impl RamSwapBackend {
             let clear_mask = (((1u32 << hi) - (1u32 << lo)) as u8) & FULL_SUB_MASK;
 
             let _guard = self.stripes[hp & (NUM_STRIPES - 1)].lock().unwrap();
-            // SAFETY: stripe lock for `hp` is held exclusively.
-            let state = unsafe { *self.state_ptr(hp) };
+            let state = self.hpage_state[hp].load(Ordering::Relaxed);
             let old_mask = state & FULL_SUB_MASK;
             let new_mask = old_mask & !clear_mask;
             if old_mask != 0 && new_mask == 0 {
                 self.live_hpages.fetch_sub(1, Ordering::Relaxed);
                 self.madvise_reusable(hp);
-                // SAFETY: stripe lock held exclusively.
-                unsafe { *self.state_ptr(hp) = HPAGE_REUSABLE };
+                self.hpage_state[hp].store(HPAGE_REUSABLE, Ordering::Relaxed);
             } else if old_mask != 0 {
-                // SAFETY: stripe lock held exclusively.
-                unsafe { *self.state_ptr(hp) = new_mask };
+                self.hpage_state[hp].store(new_mask, Ordering::Relaxed);
             }
         }
     }
@@ -166,8 +160,7 @@ impl RamSwapBackend {
         let bit = 1u8 << sub;
 
         let _guard = self.stripes[hp & (NUM_STRIPES - 1)].lock().unwrap();
-        // SAFETY: stripe lock for `hp` held exclusively.
-        let state = unsafe { *self.state_ptr(hp) };
+        let state = self.hpage_state[hp].load(Ordering::Relaxed);
         if (state & bit) != 0 {
             // SAFETY: `[offset, offset + len)` lies inside `self.ptr..self.ptr + self.size`.
             unsafe {
@@ -182,9 +175,9 @@ impl RamSwapBackend {
                 if new_mask == 0 {
                     self.live_hpages.fetch_sub(1, Ordering::Relaxed);
                     self.madvise_reusable(hp);
-                    unsafe { *self.state_ptr(hp) = HPAGE_REUSABLE };
+                    self.hpage_state[hp].store(HPAGE_REUSABLE, Ordering::Relaxed);
                 } else {
-                    unsafe { *self.state_ptr(hp) = new_mask };
+                    self.hpage_state[hp].store(new_mask, Ordering::Relaxed);
                 }
             }
         }
@@ -230,7 +223,10 @@ impl BlockBackend for RamSwapBackend {
     }
 
     unsafe fn readv(&self, offset: u64, slices: &mut [(*mut u8, usize)]) -> io::Result<()> {
-        let total: u64 = slices.iter().map(|&(_, l)| l as u64).sum();
+        let total = slices
+            .iter()
+            .try_fold(0u64, |acc, &(_, l)| acc.checked_add(l as u64))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ram-swap read length overflow"))?;
         if offset.checked_add(total).is_none_or(|end| end > self.size) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "ram-swap read OOB"));
         }
@@ -246,16 +242,18 @@ impl BlockBackend for RamSwapBackend {
                 let bit = 1u8 << sub;
 
                 let _guard = self.stripes[hp & (NUM_STRIPES - 1)].lock().unwrap();
-                // SAFETY: stripe lock for `hp` held; `dst_ptr` valid for `chunk` writable bytes.
-                let live = unsafe { (*self.state_ptr(hp) & bit) != 0 };
+                let live = (self.hpage_state[hp].load(Ordering::Relaxed) & bit) != 0;
                 if live {
+                    // SAFETY: stripe lock held; `cur + chunk <= self.size`; `dst_ptr` valid for `chunk` bytes.
                     unsafe {
-                        core::ptr::copy_nonoverlapping(self.ptr.as_ptr().add(cur), dst_ptr, chunk);
+                        let src_slice = core::slice::from_raw_parts(self.ptr.as_ptr().add(cur), chunk);
+                        volatile_copy_to_guest(src_slice, dst_ptr);
                     }
                 } else {
                     // Unwritten sub-page: zero guest memory directly without faulting host mmap!
+                    // SAFETY: `dst_ptr` valid for `chunk` writable bytes.
                     unsafe {
-                        core::ptr::write_bytes(dst_ptr, 0, chunk);
+                        volatile_zero_guest(dst_ptr, chunk);
                     }
                 }
                 drop(_guard);
@@ -269,7 +267,10 @@ impl BlockBackend for RamSwapBackend {
     }
 
     unsafe fn writev(&self, offset: u64, slices: &[(*const u8, usize)]) -> io::Result<()> {
-        let total: u64 = slices.iter().map(|&(_, l)| l as u64).sum();
+        let total = slices
+            .iter()
+            .try_fold(0u64, |acc, &(_, l)| acc.checked_add(l as u64))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ram-swap write length overflow"))?;
         if offset.checked_add(total).is_none_or(|end| end > self.size) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "ram-swap write OOB"));
         }
@@ -297,11 +298,7 @@ impl BlockBackend for RamSwapBackend {
                 let take = avail.min(chunk - copied);
                 // SAFETY: caller guarantees `src_ptr` is readable for `slen` bytes.
                 unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src_ptr.add(slice_off),
-                        tmp.as_mut_ptr().add(copied),
-                        take,
-                    );
+                    volatile_copy_from_guest(src_ptr.add(slice_off), &mut tmp[copied..copied + take]);
                 }
                 copied += take;
                 slice_off += take;
@@ -314,8 +311,7 @@ impl BlockBackend for RamSwapBackend {
             let chunk_zero = is_all_zero(&tmp[..chunk]);
 
             let _guard = self.stripes[hp & (NUM_STRIPES - 1)].lock().unwrap();
-            // SAFETY: stripe lock for `hp` held exclusively.
-            let mut state = unsafe { *self.state_ptr(hp) };
+            let mut state = self.hpage_state[hp].load(Ordering::Relaxed);
             let old_mask = state & FULL_SUB_MASK;
 
             if sub_off == 0 && chunk == SUBPAGE_SIZE {
@@ -324,9 +320,9 @@ impl BlockBackend for RamSwapBackend {
                     if old_mask != 0 && new_mask == 0 {
                         self.live_hpages.fetch_sub(1, Ordering::Relaxed);
                         self.madvise_reusable(hp);
-                        unsafe { *self.state_ptr(hp) = HPAGE_REUSABLE };
+                        self.hpage_state[hp].store(HPAGE_REUSABLE, Ordering::Relaxed);
                     } else if old_mask != 0 {
-                        unsafe { *self.state_ptr(hp) = new_mask };
+                        self.hpage_state[hp].store(new_mask, Ordering::Relaxed);
                     }
                 } else {
                     if (state & HPAGE_REUSABLE) != 0 {
@@ -343,7 +339,7 @@ impl BlockBackend for RamSwapBackend {
                     if old_mask == 0 {
                         self.live_hpages.fetch_add(1, Ordering::Relaxed);
                     }
-                    unsafe { *self.state_ptr(hp) = state | bit };
+                    self.hpage_state[hp].store(state | bit, Ordering::Relaxed);
                 }
             } else if (old_mask & bit) != 0 {
                 unsafe {
@@ -361,9 +357,9 @@ impl BlockBackend for RamSwapBackend {
                         if new_mask == 0 {
                             self.live_hpages.fetch_sub(1, Ordering::Relaxed);
                             self.madvise_reusable(hp);
-                            unsafe { *self.state_ptr(hp) = HPAGE_REUSABLE };
+                            self.hpage_state[hp].store(HPAGE_REUSABLE, Ordering::Relaxed);
                         } else {
-                            unsafe { *self.state_ptr(hp) = new_mask };
+                            self.hpage_state[hp].store(new_mask, Ordering::Relaxed);
                         }
                     }
                 }
@@ -380,7 +376,7 @@ impl BlockBackend for RamSwapBackend {
                 if old_mask == 0 {
                     self.live_hpages.fetch_add(1, Ordering::Relaxed);
                 }
-                unsafe { *self.state_ptr(hp) = state | bit };
+                self.hpage_state[hp].store(state | bit, Ordering::Relaxed);
             }
             drop(_guard);
 
@@ -497,5 +493,18 @@ mod tests {
         let z = vec![0u8; 4096];
         unsafe { swap.writev(4096, &[(z.as_ptr(), z.len())]).unwrap() };
         assert_eq!(swap.live_host_pages(), 0);
+    }
+
+    #[test]
+    fn ram_swap_rejects_overflowing_slice_sums() {
+        let swap = RamSwapBackend::new(64 * 1024).unwrap();
+        let mut dummy = [0u8; 8];
+        let mut rd = [(dummy.as_mut_ptr(), usize::MAX), (dummy.as_mut_ptr(), 16)];
+        let err = unsafe { swap.readv(0, &mut rd) }.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let wr = [(dummy.as_ptr(), usize::MAX), (dummy.as_ptr(), 16)];
+        let err = unsafe { swap.writev(0, &wr) }.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

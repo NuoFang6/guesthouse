@@ -628,3 +628,129 @@ fn tpm_crb_routes_cleanly_at_layout_base_ipa() {
     assert_eq!(router.read(TPM_CRB_CTRL_AREA_IPA + 0x04, 4), Some(u64::from(CRB_CTRL_STS_TPM_IDLE)));
     assert_eq!(router.read(TPM_CRB_BASE + REG_CTRL_RSP_PA_LOW, 8), Some(TPM_CRB_DATA_BUFFER_IPA));
 }
+
+#[test]
+fn t_teardown_1_unresponsive_swtpm_peer_returns_rc_failure_and_clamps_buffer_size() {
+    use std::time::{Duration, Instant};
+
+    // Part A: malicious peer negotiates `max_buffer_size = u32::MAX` and claims an oversized
+    // 1 GiB TPM response header -> upper clamp rejects with `TPM_RC_FAILURE` without OOM!
+    let dir = tempfile::tempdir().unwrap();
+    let sock_clamp = dir.path().join("swtpm-clamp.sock");
+    let listener_clamp = UnixListener::bind(&sock_clamp).unwrap();
+
+    let clamp_server = thread::spawn(move || {
+        let (mut ctrl, _) = listener_clamp.accept().unwrap();
+        assert_eq!(swtpm_read_u32_be(&mut ctrl).unwrap(), CMD_GET_CAPABILITY);
+        ctrl.write_all(&[0u32.to_be_bytes(), SWTPM_REQUIRED_CAPS.to_be_bytes()].concat()).unwrap();
+
+        let (cmd, mut data_sock) = recv_cmd_with_fd(&mut ctrl).unwrap();
+        assert_eq!(cmd, CMD_SET_DATAFD);
+        ctrl.write_all(&0u32.to_be_bytes()).unwrap();
+
+        assert_eq!(swtpm_read_u32_be(&mut ctrl).unwrap(), CMD_SET_BUFFERSIZE);
+        let _ = swtpm_read_u32_be(&mut ctrl).unwrap();
+        // Advertise u32::MAX buffer size to test upper clamp.
+        let mut buf_rsp = Vec::with_capacity(16);
+        buf_rsp.extend_from_slice(&0u32.to_be_bytes());
+        buf_rsp.extend_from_slice(&u32::MAX.to_be_bytes());
+        buf_rsp.extend_from_slice(&1024u32.to_be_bytes());
+        buf_rsp.extend_from_slice(&u32::MAX.to_be_bytes());
+        ctrl.write_all(&buf_rsp).unwrap();
+
+        assert_eq!(swtpm_read_u32_be(&mut ctrl).unwrap(), CMD_INIT);
+        let _ = swtpm_read_u32_be(&mut ctrl).unwrap();
+        ctrl.write_all(&0u32.to_be_bytes()).unwrap();
+
+        // Acknowledge CMD_SET_LOCALITY(0).
+        assert_eq!(swtpm_read_u32_be(&mut ctrl).unwrap(), CMD_SET_LOCALITY);
+        let mut loc = [0u8; 4];
+        ctrl.read_exact(&mut loc).unwrap();
+        ctrl.write_all(&0u32.to_be_bytes()).unwrap();
+
+        // Read command header, then reply with an oversized 1 GiB response length header!
+        let mut hdr = [0u8; TPM2_HEADER_SIZE];
+        data_sock.read_exact(&mut hdr).unwrap();
+        let mut evil_rsp_hdr = [0u8; TPM2_HEADER_SIZE];
+        evil_rsp_hdr[0..2].copy_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+        evil_rsp_hdr[2..6].copy_from_slice(&(1u32 << 30).to_be_bytes());
+        evil_rsp_hdr[6..10].copy_from_slice(&TPM_RC_SUCCESS.to_be_bytes());
+        let _ = data_sock.write_all(&evil_rsp_hdr);
+    });
+
+    let swtpm_clamp =
+        Arc::new(SwtpmBackend::connect_with_timeout(&sock_clamp, Duration::from_millis(500)).unwrap());
+    let crb_clamp = TpmCrb::new(swtpm_clamp);
+    let startup = build_tpm2_cmd(TPM_ST_NO_SESSIONS, TPM2_CC_STARTUP, &TPM_SU_CLEAR.to_be_bytes());
+    let rsp_clamp = crb_transact(&crb_clamp, &startup);
+    assert_eq!(parse_rsp_header(&rsp_clamp), (TPM_ST_NO_SESSIONS, 10, TPM_RC_FAILURE));
+    crb_clamp.shutdown();
+    drop(crb_clamp);
+    clamp_server.join().unwrap();
+
+    // Part B: unresponsive peer hangs forever on data socket -> CRB command returns
+    // `TPM_RC_FAILURE` within bounded timeout and shutdown/drop return immediately!
+    let sock_hang = dir.path().join("swtpm-hang.sock");
+    let listener_hang = UnixListener::bind(&sock_hang).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+    let hang_server = thread::spawn(move || {
+        let (mut ctrl, _) = listener_hang.accept().unwrap();
+        assert_eq!(swtpm_read_u32_be(&mut ctrl).unwrap(), CMD_GET_CAPABILITY);
+        ctrl.write_all(&[0u32.to_be_bytes(), SWTPM_REQUIRED_CAPS.to_be_bytes()].concat()).unwrap();
+
+        let (cmd, _data_sock_held) = recv_cmd_with_fd(&mut ctrl).unwrap();
+        assert_eq!(cmd, CMD_SET_DATAFD);
+        ctrl.write_all(&0u32.to_be_bytes()).unwrap();
+
+        assert_eq!(swtpm_read_u32_be(&mut ctrl).unwrap(), CMD_SET_BUFFERSIZE);
+        let _ = swtpm_read_u32_be(&mut ctrl).unwrap();
+        ctrl.write_all(&[0u32, 4096, 1024, 4096].map(u32::to_be_bytes).concat()).unwrap();
+
+        assert_eq!(swtpm_read_u32_be(&mut ctrl).unwrap(), CMD_INIT);
+        let _ = swtpm_read_u32_be(&mut ctrl).unwrap();
+        ctrl.write_all(&0u32.to_be_bytes()).unwrap();
+
+        // Acknowledge CMD_SET_LOCALITY(0), then stall forever without answering data commands!
+        assert_eq!(swtpm_read_u32_be(&mut ctrl).unwrap(), CMD_SET_LOCALITY);
+        let mut loc = [0u8; 4];
+        ctrl.read_exact(&mut loc).unwrap();
+        ctrl.write_all(&0u32.to_be_bytes()).unwrap();
+
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let swtpm_hang =
+        Arc::new(SwtpmBackend::connect_with_timeout(&sock_hang, Duration::from_millis(150)).unwrap());
+    let crb_hang = TpmCrb::new(swtpm_hang);
+
+    let t0 = Instant::now();
+    let rsp_hang = crb_transact(&crb_hang, &startup);
+    let elapsed = t0.elapsed();
+    assert_eq!(parse_rsp_header(&rsp_hang), (TPM_ST_NO_SESSIONS, 10, TPM_RC_FAILURE));
+    assert!(elapsed < Duration::from_secs(1), "hung swtpm did not time out promptly: {elapsed:?}");
+
+    let t_shut = Instant::now();
+    crb_hang.shutdown();
+    drop(crb_hang);
+    assert!(t_shut.elapsed() < Duration::from_secs(1), "swtpm shutdown/drop hung");
+
+    let _ = done_tx.send(());
+    hang_server.join().unwrap();
+}
+
+#[test]
+fn builtin_tpm2_rng_fails_closed_without_fallback_on_getentropy_error() {
+    let mut buf = [0xAAu8; 32];
+    let res = super::builtin::fill_random_with(&mut buf, |_| -1);
+    assert_eq!(res, Err(TPM_RC_FAILURE));
+    assert_eq!(buf, [0xAAu8; 32], "failed CSPRNG must not synthesize fallback output");
+
+    let mut ok_buf = [0u8; 32];
+    let ok = super::builtin::fill_random_with(&mut ok_buf, |chunk| {
+        chunk.fill(0x55);
+        0
+    });
+    assert_eq!(ok, Ok(()));
+    assert_eq!(ok_buf, [0x55u8; 32]);
+}

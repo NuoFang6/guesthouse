@@ -1,7 +1,7 @@
 //! The plans of the Mac's helpers that are known in full.
 
-use super::{Access, Place, Plan, Rule};
-use std::path::Path;
+use super::{Access, Place, Plan, Rule, Services};
+use std::path::{Path, PathBuf};
 
 /// The keeper of the graphics process: it binds its socket before it goes in, and after that it
 /// only accepts on that socket, passes on the descriptors it holds, looks whether QEMU's socket has
@@ -39,6 +39,43 @@ pub fn folder(root: &Path, mode: Folder) -> Plan {
     }
     rules.push(Rule::deny(Access::Metadata, Place::Anywhere));
     Plan { rules, ..Plan::nothing() }
+}
+
+/// The graphics process (`guesthouse-pvg-host`): entered after startup (greeting, `dlopen`,
+/// socket bind, and Metal warm-up) and before consuming untrusted guest command streams.
+///
+/// Denies everything by default: no network, no programs, no foreign Mach services, and no
+/// arbitrary reads or writes. Grants Apple Silicon Metal/IOSurface access, read-only access to
+/// Apple system libraries (plus any explicit `readonly_dirs` such as a signed `.app/Contents`),
+/// read/write access only inside `writable_dirs` (pipeline cache, Metal shader cache, optional
+/// trace or frame-capture folders), and only the explicitly named Mach `services`.
+pub fn pvg_host(writable_dirs: &[PathBuf], readonly_dirs: &[PathBuf], services: &[String]) -> Plan {
+    let mut rules = vec![
+        Rule::allow(Access::AnyRead, Place::Under("/System/Library".into())),
+        Rule::allow(Access::AnyRead, Place::Under("/usr/lib".into())),
+        Rule::allow(Access::AnyRead, Place::Under("/usr/share/icu".into())),
+    ];
+    for dir in readonly_dirs {
+        rules.push(Rule::allow(Access::AnyRead, Place::Under(dir.clone())));
+    }
+    for dir in writable_dirs {
+        // Allow `stat`/`lstat` on ancestor components so `NSFileManager` and Metal cache setup
+        // can verify parent folders exist without reading or listing them.
+        for ancestor in dir.ancestors().skip(1) {
+            if !ancestor.as_os_str().is_empty() {
+                let rule = Rule::allow(Access::Stat, Place::Exactly(ancestor.to_path_buf()));
+                if !rules.contains(&rule) {
+                    rules.push(rule);
+                }
+            }
+        }
+        rules.push(Rule::allow(Access::AnyRead, Place::Under(dir.clone())));
+        rules.push(Rule::allow(Access::AnyWrite, Place::Under(dir.clone())));
+        rules.push(Rule::allow(Access::IssueExtension, Place::Under(dir.clone())));
+    }
+    rules.push(Rule::deny(Access::Metadata, Place::Anywhere));
+    let services = if services.is_empty() { Services::None } else { Services::Only(services.to_vec()) };
+    Plan { rules, metal: true, services, ..Plan::nothing() }
 }
 
 #[cfg(test)]
@@ -79,5 +116,50 @@ mod tests {
             "(version 1)\n(deny default)\n(allow file-write-unlink (literal (param \"PATH0\")))\n"
         );
         assert_eq!(profile.parameters[0].1, b"/private/tmp/run/host.keep");
+    }
+
+    #[test]
+    fn pvg_host_allows_metal_and_configured_cache_but_denies_default_and_metadata() {
+        let cache = PathBuf::from("/private/tmp/gh (cache) \"1\"");
+        let bundle = PathBuf::from("/Applications/Example.app/Contents");
+        let plan = pvg_host(
+            std::slice::from_ref(&cache),
+            std::slice::from_ref(&bundle),
+            &["com.ruxn.guesthouse.framesync".into()],
+        );
+        assert!(plan.metal);
+        assert!(!plan.network);
+        assert!(!plan.programs);
+        assert!(!plan.others);
+        let profile = plan.profile();
+        assert!(profile.text.starts_with("(version 1)\n(deny default)\n"));
+        assert!(!profile.text.contains("gh (cache)"));
+        assert!(profile.text.contains(r#"(xpc-service-name "com.apple.MTLCompilerService")"#));
+        assert!(profile.text.contains(r#"(global-name "com.apple.bsd.dirhelper")"#));
+        assert!(profile.text.contains(r#"(iokit-registry-entry-class-prefix "AGXAccelerator")"#));
+        assert!(profile.text.contains(r#""AGXDeviceUserClient""#));
+        assert!(profile.text.contains(r#""IOSurfaceRootUserClient""#));
+        assert!(profile.text.contains("(allow file-issue-extension (subpath (param \"PATH"));
+        assert!(profile.text.contains("(allow file-read-metadata (literal (param \"PATH"));
+        assert!(profile.text.contains(
+            "(deny file-write-acl file-write-flags file-write-owner file-write-xattr file-write-setugid)\n"
+        ));
+        assert!(profile.text.ends_with("(allow mach-lookup (global-name (param \"SERVICE0\")))\n"));
+        assert_eq!(
+            profile.parameters.last(),
+            Some(&("SERVICE0".into(), b"com.ruxn.guesthouse.framesync".to_vec()))
+        );
+        assert!(
+            profile
+                .parameters
+                .iter()
+                .any(|(k, v)| k.starts_with("PATH") && v == cache.as_os_str().as_encoded_bytes())
+        );
+        assert!(
+            profile
+                .parameters
+                .iter()
+                .any(|(k, v)| k.starts_with("PATH") && v == bundle.as_os_str().as_encoded_bytes())
+        );
     }
 }
