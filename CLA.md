@@ -1,8 +1,8 @@
 # Contributor licence agreement
 
-Version 1
+Version 2
 
-This is an agreement between you and RUXN LLC about what you send to this project. It lets RUXN LLC license your work on terms other than the project's own licence, while you keep your copyright and the work stays open source.
+This is an agreement between you and RUXN LLC about what you send to this project. You keep your copyright, and you give RUXN LLC the right to use and license your work under the project's current licence and any future licence it chooses.
 
 ## 1. What it covers
 
@@ -14,15 +14,15 @@ Nothing here transfers ownership. Your contributions stay yours, and you may use
 
 ## 3. Copyright licence
 
-You give RUXN LLC a perpetual, worldwide, non-exclusive, royalty-free, irrevocable licence to copy, change, publish, perform, display and distribute your contributions and works based on them, to sublicense those rights, and to license your contributions to others under any terms, including terms other than the project's open source licence.
+You give RUXN LLC a perpetual, worldwide, non-exclusive, royalty-free, irrevocable licence to copy, change, publish, perform, display and distribute your contributions and works based on them, to sublicense those rights, and to license your contributions to others under any terms, including open source, source-available, personal-use or commercial terms.
 
 ## 4. Patent licence
 
 You give RUXN LLC, and everyone who receives the project from it, a perpetual, worldwide, non-exclusive, royalty-free, irrevocable licence to make, use, sell, offer for sale and import your contributions, under any patent claims you own or control that your contribution, alone or combined with the project, would infringe.
 
-## 5. What RUXN LLC promises
+## 5. Project licence and future changes
 
-RUXN LLC keeps publishing your contribution, as part of the project's source, under GPL-2.0-or-later. Section 3 lets it license the contribution on other terms as well, and never instead.
+RUXN LLC may change the licence of this project for future commits, releases or versions, including to non-open-source or source-available terms, and may stop publishing future versions under any previous licence. Releases already published under an earlier licence remain available under that earlier licence for those releases. If you previously signed Version 1 of this agreement, signing Version 2 replaces Version 1 for all of your past and future contributions to this project.
 
 ## 6. What you confirm
 
@@ -32,7 +32,7 @@ RUXN LLC keeps publishing your contribution, as part of the project's source, un
 
 ## 7. Other people's work
 
-If part of what you send isn't your own, say so in the pull request, and name where it comes from and its licence. That part comes in under its own licence and not under this agreement, and is listed in `THIRD-PARTY.md`.
+If part of what you send isn't your own, say so in the pull request, and name where it comes from and its licence. That part comes in under its own licence and not under this agreement, and is listed in `THIRD-PARTY.md` or the repository's third-party notices.
 
 ## 8. No warranty
 
@@ -40,4 +40,4 @@ You give your contributions as they are, with no warranty of any kind. RUXN LLC 
 
 ## 9. Signing
 
-You sign by adding a file with your line to [CLA/signers](CLA/signers), named after your GitHub login, in a pull request sent from your own GitHub account. One signature covers everything you have sent and will send to this project. A later version of this agreement applies to you only once you sign it.
+You sign by adding or updating your file in [CLA/signers](CLA/signers), named after your GitHub login, in a pull request sent from your own GitHub account. One signature covers everything you have sent and will send to this project. A later version of this agreement applies to you only once you sign it.
