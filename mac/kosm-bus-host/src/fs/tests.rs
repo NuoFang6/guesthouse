@@ -507,6 +507,7 @@ fn pshm_fd_is_prox_fdtype_pshm_and_headers_initialized() {
         project: true,
         noflush: true,
         quarantine: false,
+        fs_supervisor_socket: None,
     };
     let svc = FsService::start(
         dir.path(),
@@ -588,6 +589,7 @@ fn mock_fsd_req_rep_notify_msix8_fsevents_and_crash_recovery() {
         project: false,
         noflush: true,
         quarantine: false,
+        fs_supervisor_socket: None,
     };
     let svc = FsService::start(
         work.path(),
@@ -734,6 +736,7 @@ fn dry_mode_returns_enodev_cleanly() {
         project: false,
         noflush: false,
         quarantine: false,
+        fs_supervisor_socket: None,
     };
     let svc = FsService::start(
         dir.path(),

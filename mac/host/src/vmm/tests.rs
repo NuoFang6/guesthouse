@@ -53,20 +53,43 @@ fn routing_policy_enforces_auto_explicit_and_env_override_rules() {
         assert_eq!(resolve_vmm(VmmPreference::Auto, &linux_native), VmmKind::GuesthouseVmm);
     }
 
-    // Daily-driver features now supported natively remain auto-eligible individually and combined.
+    // Daily-driver and Wave 3B features now supported natively remain auto-eligible individually
+    // and combined.
+    let win_ready = VmmRoutingContext {
+        native_available: true,
+        is_windows: true,
+        windows_kosm_bus_ready: true,
+        ..Default::default()
+    };
     for promoted in [
         VmmRoutingContext { is_offline_net: true, ..linux_native },
         VmmRoutingContext { has_readonly_extra_disk: true, ..linux_native },
         VmmRoutingContext { has_nvme_extra_disk: true, ..linux_native },
         VmmRoutingContext { has_remote_view: true, ..linux_native },
         VmmRoutingContext { has_mcp_control: true, ..linux_native },
+        VmmRoutingContext { is_installer: true, ..linux_native },
+        VmmRoutingContext { has_cdrom_disc: true, ..linux_native },
+        VmmRoutingContext { has_tpm: true, ..linux_native },
         VmmRoutingContext {
             is_offline_net: true,
             has_readonly_extra_disk: true,
             has_nvme_extra_disk: true,
             has_remote_view: true,
             has_mcp_control: true,
+            is_installer: true,
+            has_cdrom_disc: true,
+            has_tpm: true,
             ..linux_native
+        },
+        win_ready,
+        VmmRoutingContext {
+            has_tpm: true,
+            has_cdrom_disc: true,
+            is_installer: true,
+            has_nvme_extra_disk: true,
+            has_remote_view: true,
+            has_mcp_control: true,
+            ..win_ready
         },
     ] {
         assert!(promoted.is_auto_eligible(), "expected auto-eligible: {promoted:?}");
@@ -87,15 +110,21 @@ fn routing_policy_enforces_auto_explicit_and_env_override_rules() {
         VmmRoutingContext { is_unsupported_arch: true, ..linux_native },
         VmmRoutingContext { native_available: false, ..linux_native },
         VmmRoutingContext { is_linux: false, ..linux_native },
-        VmmRoutingContext { is_windows: true, ..linux_native },
+        VmmRoutingContext {
+            is_windows: true,
+            is_linux: false,
+            windows_kosm_bus_ready: false,
+            ..linux_native
+        },
         VmmRoutingContext { has_usb_host: true, ..linux_native },
         VmmRoutingContext { is_bridged_net: true, ..linux_native },
-        VmmRoutingContext { is_installer: true, ..linux_native },
-        VmmRoutingContext { has_cdrom_disc: true, ..linux_native },
         VmmRoutingContext { has_legacy_9p_share: true, ..linux_native },
         VmmRoutingContext { has_legacy_pvg: true, ..linux_native },
-        VmmRoutingContext { has_tpm: true, ..linux_native },
         VmmRoutingContext { kosm_bus_disabled: true, ..linux_native },
+        VmmRoutingContext { has_usb_host: true, ..win_ready },
+        VmmRoutingContext { is_bridged_net: true, ..win_ready },
+        VmmRoutingContext { has_legacy_pvg: true, ..win_ready },
+        VmmRoutingContext { kosm_bus_disabled: true, ..win_ready },
     ] {
         assert!(!disqualified.is_auto_eligible(), "expected QEMU fallback: {disqualified:?}");
         assert_eq!(
@@ -223,7 +252,8 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         Ok(VmmKind::GuesthouseVmm)
     );
 
-    // Windows -> QEMU in Auto with a clear reason note; native when explicitly requested.
+    // Windows without Kosm-Bus readiness -> QEMU in Auto with a clear reason note;
+    // native when explicitly requested.
     let win = Launch {
         kind: crate::launch::WINDOWS.into(),
         system_disk_virtio: false,
@@ -235,9 +265,10 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
     assert!(win_ctx.is_windows);
     assert!(!win_ctx.is_linux);
     assert!(win_ctx.has_tpm);
+    assert!(!win_ctx.windows_kosm_bus_ready);
     assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &win_ctx), Ok(VmmKind::Qemu));
     let win_note = win_ctx.auto_fallback_reason().expect("windows auto fallback must explain why");
-    assert!(win_note.contains("windows defaults to qemu in auto mode"), "{win_note}");
+    assert!(win_note.contains("windows guest requires kosm-bus input drivers for auto mode"), "{win_note}");
     assert!(win_note.contains("GUESTHOUSE_VMM=native"), "{win_note}");
     assert_eq!(
         resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &win_ctx),
@@ -248,13 +279,35 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         Ok(VmmKind::GuesthouseVmm)
     );
 
+    // Windows unattended/Express installer (answer_disc present) -> auto-routes to GuesthouseVmm,
+    // while manual interactive Windows ISO (installer without answer_disc) stays on QEMU in Auto.
+    let win_unattended = Launch {
+        installer: Some("/iso/win11.iso".into()),
+        answer_disc: Some("/vm/answers.iso".into()),
+        stick: Some("/vm/stick.img".into()),
+        ..win.clone()
+    };
+    let win_unattended_ctx = VmmRoutingContext::from_launch(&win_unattended, true, false);
+    assert!(win_unattended_ctx.windows_kosm_bus_ready);
+    assert_eq!(
+        resolve_vmm_decision_with_env(VmmPreference::Auto, None, &win_unattended_ctx),
+        Ok(VmmKind::GuesthouseVmm)
+    );
+    let win_manual_iso = Launch { installer: Some("/iso/win11.iso".into()), ..win.clone() };
+    let win_manual_ctx = VmmRoutingContext::from_launch(&win_manual_iso, true, false);
+    assert!(!win_manual_ctx.windows_kosm_bus_ready);
+    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &win_manual_ctx), Ok(VmmKind::Qemu));
+    assert_eq!(
+        resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &win_manual_ctx),
+        Ok(VmmKind::GuesthouseVmm)
+    );
+
     // Explicit native still blocks truly unsupported features (USB host, bridged net,
-    // installer ISO, legacy 9p, legacy PVG, missing native binary).
+    // legacy 9p, legacy PVG, missing native binary). Installers are no longer blocked.
     for (blocked, expected_substr) in [
         (VmmRoutingContext { native_available: false, ..win_ctx }, "not available"),
         (VmmRoutingContext { has_usb_host: true, ..win_ctx }, "USB"),
         (VmmRoutingContext { is_bridged_net: true, ..win_ctx }, "Bridged"),
-        (VmmRoutingContext { is_installer: true, ..win_ctx }, "Installer"),
         (VmmRoutingContext { has_legacy_9p_share: true, ..win_ctx }, "9p"),
         (VmmRoutingContext { has_legacy_pvg: true, ..win_ctx }, "PVG"),
     ] {
@@ -336,11 +389,38 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         }],
         ..base_linux.clone()
     };
-    for promoted_launch in [offline_linux, virtio_rw_extra, ro_extra, nvme_extra, ro_nvme_extra] {
+    // Wave 3B promoted Linux features: installers (Debian/Fedora cloud answer disc, Ubuntu
+    // direct kernel boot, manual Linux ISO), removable CD-ROM disc, stick, and vTPM 2.0 all
+    // route to GuesthouseVmm in Auto and explicit native modes.
+    use crate::launch::InstallerBoot;
+    for promoted_launch in [
+        offline_linux,
+        virtio_rw_extra,
+        ro_extra,
+        nvme_extra,
+        ro_nvme_extra,
+        Launch { installer: Some("/iso/fed.iso".into()), ..base_linux.clone() },
+        Launch { answer_disc: Some("/vm/answers.iso".into()), ..base_linux.clone() },
+        Launch {
+            installer: Some("/iso/ubuntu.iso".into()),
+            answer_disc: Some("/vm/answers.iso".into()),
+            installer_boot: Some(InstallerBoot {
+                kernel: "/vm/installer-boot/vmlinuz".into(),
+                initrd: "/vm/installer-boot/initrd".into(),
+                command_line: "autoinstall".into(),
+            }),
+            ..base_linux.clone()
+        },
+        Launch { manual_linux: true, installer: Some("/iso/alpine.iso".into()), ..base_linux.clone() },
+        Launch { disc: Some("/iso/data.iso".into()), ..base_linux.clone() },
+        Launch { stick: Some("/vm/stick.img".into()), ..base_linux.clone() },
+        Launch { tpm_socket: Some("/run/fed/swtpm.sock".into()), ..base_linux.clone() },
+    ] {
         let promoted_ctx = VmmRoutingContext::from_launch(&promoted_launch, true, false);
         assert_eq!(
             resolve_vmm_decision_with_env(VmmPreference::Auto, None, &promoted_ctx),
-            Ok(VmmKind::GuesthouseVmm)
+            Ok(VmmKind::GuesthouseVmm),
+            "expected auto GuesthouseVmm for {promoted_ctx:?}"
         );
         assert_eq!(
             resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &promoted_ctx),
@@ -348,17 +428,9 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         );
     }
 
-    // Remaining Auto disqualifiers: installer ISO, CD-ROM disc, USB stick, manual Linux,
-    // vTPM 2.0, USB host passthrough, and missing native binary -> QEMU in Auto.
-    for (launch_case, has_usb, native_avail) in [
-        (Launch { installer: Some("/iso/fed.iso".into()), ..base_linux.clone() }, false, true),
-        (Launch { disc: Some("/iso/data.iso".into()), ..base_linux.clone() }, false, true),
-        (Launch { stick: Some("/vm/stick.img".into()), ..base_linux.clone() }, false, true),
-        (Launch { manual_linux: true, ..base_linux.clone() }, false, true),
-        (Launch { tpm_socket: Some("/run/fed/swtpm.sock".into()), ..base_linux.clone() }, false, true),
-        (base_linux.clone(), true, true),
-        (base_linux, false, false),
-    ] {
+    // Remaining Auto disqualifiers on Linux: USB host passthrough and missing native binary -> QEMU.
+    for (launch_case, has_usb, native_avail) in [(base_linux.clone(), true, true), (base_linux, false, false)]
+    {
         let ctx = VmmRoutingContext::from_launch(&launch_case, native_avail, has_usb);
         assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &ctx), Ok(VmmKind::Qemu));
     }
@@ -417,6 +489,81 @@ fn from_machine_launch_routes_fedora_daily_driver_with_remote_view_mcp_offline_r
     assert!(legacy_ctx.has_legacy_9p_share);
     assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &legacy_ctx), Ok(VmmKind::Qemu));
     assert!(resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &legacy_ctx).is_err());
+}
+
+#[test]
+fn from_machine_launch_promotes_kosm_bus_ready_windows_and_gates_legacy_windows_safely() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let machines = dir.path().join("Machines");
+    let win_dir = machines.join("win11");
+    fs::create_dir_all(&win_dir).unwrap();
+    fs::write(
+        win_dir.join(crate::store::MACHINE_FILE),
+        serde_json::json!({
+            "name": "Windows 11",
+            "kind": "windows",
+            "cores": 4,
+            "memory_mb": 8192,
+            "disk": "disk.img",
+            "firmware_code": "code.fd",
+            "firmware_vars": "vars.fd",
+            "tpm": true,
+            "allow_remote_view": true,
+            "allow_mcp": true,
+            "disc": "/tmp/tools.iso",
+            "stick": "stick.img"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Legacy Windows VM (no marker, no driver-version.txt) stays on QEMU in auto.
+    let machine = crate::store::find(&machines, "win11").unwrap();
+    let launch = machine.launch.clone().unwrap();
+    let legacy = VmmRoutingContext::from_machine_launch(&machine, &launch, true, false);
+    assert!(legacy.is_windows && legacy.has_tpm && legacy.has_cdrom_disc);
+    assert!(!legacy.windows_kosm_bus_ready);
+    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &legacy), Ok(VmmKind::Qemu));
+    assert_eq!(
+        resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &legacy),
+        Ok(VmmKind::GuesthouseVmm)
+    );
+
+    // 2. Older Windows driver version (0.3.243) still stays on QEMU in auto.
+    crate::driver_version::record_reported(&win_dir, "0.3.243").unwrap();
+    let old_drv = VmmRoutingContext::from_machine_launch(&machine, &launch, true, false);
+    assert!(!old_drv.windows_kosm_bus_ready);
+    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &old_drv), Ok(VmmKind::Qemu));
+
+    // 3. Windows driver version >= MIN_WINDOWS_KOSM_BUS_DRIVER promotes Win11 + TPM + disc/stick.
+    crate::driver_version::record_reported(&win_dir, VmmRoutingContext::MIN_WINDOWS_KOSM_BUS_DRIVER).unwrap();
+    let new_drv = VmmRoutingContext::from_machine_launch(&machine, &launch, true, false);
+    assert!(new_drv.windows_kosm_bus_ready);
+    assert_eq!(new_drv.auto_fallback_reason(), None);
+    assert_eq!(
+        resolve_vmm_decision_with_env(VmmPreference::Auto, None, &new_drv),
+        Ok(VmmKind::GuesthouseVmm)
+    );
+
+    // 4. Explicit kosm-bus-ready marker also promotes Win11 even when driver-version.txt is older.
+    crate::driver_version::record_reported(&win_dir, "0.3.243").unwrap();
+    fs::write(win_dir.join(VmmRoutingContext::WINDOWS_KOSM_BUS_MARKER), "").unwrap();
+    let marked = VmmRoutingContext::from_machine_launch(&machine, &launch, true, false);
+    assert!(marked.windows_kosm_bus_ready);
+    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &marked), Ok(VmmKind::GuesthouseVmm));
+
+    // 5. Manual interactive Windows ISO (installer without answer_disc) stays on QEMU in auto
+    //    even if the folder has a marker, because WinPE lacks Kosm-Bus input drivers.
+    let mut manual_iso = launch.clone();
+    manual_iso.installer = Some("/tmp/win11.iso".into());
+    manual_iso.answer_disc = None;
+    let manual_ctx = VmmRoutingContext::from_machine_launch(&machine, &manual_iso, true, false);
+    assert!(!manual_ctx.windows_kosm_bus_ready);
+    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &manual_ctx), Ok(VmmKind::Qemu));
+    assert_eq!(
+        resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &manual_ctx),
+        Ok(VmmKind::GuesthouseVmm)
+    );
 }
 
 #[test]

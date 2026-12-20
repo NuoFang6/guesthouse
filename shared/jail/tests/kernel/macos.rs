@@ -539,7 +539,55 @@ fn pvg_host_boundaries() {
     fs::remove_file(&final_path).unwrap();
 }
 
-const CASES: [(&str, fn()); 9] = [
+/// The strict VMM plan: starts from `Plan::nothing()` and allows only unlinking explicitly
+/// listed files (such as `vmm.sock` / `vmm.pid`). Reading `/etc/passwd`, creating or unlinking
+/// other files in `/tmp`, TCP connect, `posix_spawn("/usr/bin/true")`, and foreign Mach service
+/// lookup must all fail with `EPERM`.
+fn vmm_strict_boundaries() {
+    let folder = folder();
+    let own_file = folder.join("vmm.pid");
+    let other_file = folder.join("sibling.pid");
+    fs::write(&own_file, "1234\n").unwrap();
+    fs::write(&other_file, "5678\n").unwrap();
+    let outside = Outside::make(&folder);
+
+    let plan = plans::vmm_strict(&[own_file.as_path()]).unwrap();
+    let applied = macos::apply(&plan).unwrap();
+    assert_eq!(applied.otherwise, Otherwise::Refused);
+    assert_eq!(applied.rules, 1);
+    assert_eq!(applied.paths, std::slice::from_ref(&own_file));
+    assert!(!applied.network && !applied.programs && applied.services == 0);
+
+    // Negative probes: /etc/passwd, create/unlink another file in /tmp, TCP/UDP/Unix,
+    // posix_spawn("/usr/bin/true"), fork, and foreign Mach service lookup.
+    assert!(refused(fs::read("/etc/passwd")), "reading /etc/passwd");
+    assert!(refused(fs::write(folder.join("created-inside-tmp"), "x")), "creating another file in /tmp");
+    assert!(refused(fs::remove_file(&other_file)), "unlinking another file in /tmp");
+    outside.refused();
+
+    // Direct posix_spawn("/usr/bin/true") check in addition to Command::new.
+    let bin = c"/usr/bin/true";
+    let argv: [*mut c_char; 2] = [bin.as_ptr().cast_mut(), std::ptr::null_mut()];
+    let envp: [*mut c_char; 1] = [std::ptr::null_mut()];
+    let mut pid: libc::pid_t = -1;
+    // SAFETY: NUL-terminated static path and null-terminated argv/envp arrays.
+    let rc = unsafe {
+        libc::posix_spawn(
+            &raw mut pid,
+            bin.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            argv.as_ptr(),
+            envp.as_ptr(),
+        )
+    };
+    assert_eq!(rc, libc::EPERM, "posix_spawn(/usr/bin/true) must return EPERM, got {rc}");
+
+    // Positive probe: unlinking own permitted file succeeds.
+    fs::remove_file(&own_file).unwrap();
+}
+
+const CASES: [(&str, fn()); 10] = [
     ("keeper_lives", keeper_lives),
     ("keeper_refusals", keeper_refusals),
     ("folder_read_only", folder_read_only),
@@ -549,6 +597,7 @@ const CASES: [(&str, fn()); 9] = [
     ("allowed_otherwise", allowed_otherwise),
     ("errors_leave_it_as_it_was", errors_leave_it_as_it_was),
     ("pvg_host_boundaries", pvg_host_boundaries),
+    ("vmm_strict_boundaries", vmm_strict_boundaries),
 ];
 
 /// Not run as cases: the measurements' children, and Apple's named profile.

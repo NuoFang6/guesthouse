@@ -8,7 +8,8 @@ use serde::Serialize;
 use std::ffi::OsStr;
 use std::path::Path;
 
-/// JSON payload emitted for `--disk-spec` when an extra disk is read-only or uses NVMe.
+/// JSON payload emitted for `--disk-spec` when an extra disk is read-only or uses NVMe,
+/// or when a removable FAT32 `stick` image is attached.
 #[derive(Serialize)]
 struct DiskSpecArg<'a> {
     path: String,
@@ -195,6 +196,15 @@ pub(crate) fn command_args_with_env(
             push("--disk", extra.path.display().to_string());
         }
     }
+    if let Some(stick) = &launch.stick {
+        let spec = DiskSpecArg {
+            path: stick.display().to_string(),
+            read_only: false,
+            controller: if windows { "nvme" } else { "virtio-blk" },
+            serial: "stick".to_owned(),
+        };
+        push("--disk-spec", serde_json::to_string(&spec).expect("disk spec serializes to JSON"));
+    }
     let disk_controller = if linux && launch.system_disk_virtio { "virtio" } else { "nvme" };
     push("--disk-controller", disk_controller.to_owned());
     push("--disk-serial", "win0".to_owned());
@@ -206,6 +216,23 @@ pub(crate) fn command_args_with_env(
     };
     push("--disk-flush", flush.to_owned());
     push("--disk-nocache", "0".to_owned());
+
+    if let Some(cdrom) = launch.installer.as_deref().or(launch.disc.as_deref()) {
+        push("--cdrom", cdrom.display().to_string());
+    }
+    if let Some(answer_disc) = &launch.answer_disc {
+        push("--answer-disc", answer_disc.display().to_string());
+    }
+    if launch.installer.is_some() && launch.installer_boot.is_none() {
+        push("--boot-order", "cd,hd".to_owned());
+    }
+    if let Some(boot) = &launch.installer_boot {
+        push("--kernel", boot.kernel.display().to_string());
+        push("--initrd", boot.initrd.display().to_string());
+        if !boot.command_line.is_empty() {
+            push("--append", boot.command_line.clone());
+        }
+    }
 
     if linux && launch.host_swap_mb > 0 {
         push("--ram-swap-mb", launch.host_swap_mb.to_string());
@@ -219,6 +246,13 @@ pub(crate) fn command_args_with_env(
         push("--mac", mac.to_owned());
         for fwd in &launch.network.forwards {
             push("--hostfwd", format!("{}:{}:{}", fwd.protocol.name(), fwd.host, fwd.guest));
+        }
+        if matches!(
+            &launch.shared_folder,
+            Some(SharedFolder { way: ShareWay::WebDav { socket: true, .. }, .. })
+        ) {
+            let sock = run_dir.join(launch::WEBDAV_SOCKET);
+            push("--net-guestfwd", format!("{}:80:{}", guesthouse_share_core::SHARE_ADDRESS, sock.display()));
         }
         let mtu = if kosm_net_active { launch::KOSM_BUS_DEFAULT_NET_MTU } else { 1500 };
         push("--mtu", mtu.to_string());
@@ -243,7 +277,11 @@ pub(crate) fn command_args_with_env(
 
     push("--tso", bool01(linux && launch.tso));
     push("--balloon", bool01(linux && launch.memory_give_back));
-    push("--console-log", run_dir.join("serial.log").display().to_string());
+    if launch.manual_linux {
+        push("--serial-sock", run_dir.join("serial.sock").display().to_string());
+    } else {
+        push("--console-log", run_dir.join("serial.log").display().to_string());
+    }
     push("--vmm-sock", run_dir.join(NATIVE_CONTROL_SOCKET).display().to_string());
     push("--pid-file", run_dir.join(NATIVE_PID_FILE).display().to_string());
 
@@ -324,16 +362,6 @@ pub(crate) fn command_args_with_env(
         if kosm_net_active {
             push("--net-queues", launch::KOSM_BUS_DEFAULT_NET_QUEUES.to_string());
             push("--net-host-loopback", "0".to_owned());
-            if matches!(
-                &launch.shared_folder,
-                Some(SharedFolder { way: ShareWay::WebDav { socket: true, .. }, .. })
-            ) {
-                let sock = run_dir.join(launch::WEBDAV_SOCKET);
-                push(
-                    "--net-guestfwd",
-                    format!("{}:80:{}", guesthouse_share_core::SHARE_ADDRESS, sock.display()),
-                );
-            }
         }
         if kosm_audio_active {
             push("--audio-rate", launch::KOSM_BUS_DEFAULT_AUDIO_RATE.to_string());

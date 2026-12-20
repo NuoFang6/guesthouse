@@ -16,6 +16,7 @@ pub mod mem;
 pub mod mmio;
 pub mod pci;
 pub mod psci;
+pub mod sandbox;
 pub mod smbios;
 pub mod traits;
 pub mod vcpu;

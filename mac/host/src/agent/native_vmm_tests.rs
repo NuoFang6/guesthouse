@@ -711,3 +711,212 @@ while True:
     assert_eq!(fb["ok"], false, "missing guesthouse-vmm must fall back to sentinel QEMU: {fb}");
     assert!(!run_dir.join("fake-vmm.args").exists());
 }
+
+#[test]
+fn agent_auto_routes_kosm_bus_ready_windows_webdav_live_disc_and_manual_linux_iso() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let machines = dir.path().join("Support/Machines");
+    let helpers = dir.path().join("Helpers");
+    let shared = dir.path().join("Shared");
+    let win_dir = machines.join("win-ready");
+    let iso_dir = machines.join("lin-manual");
+    for d in [&helpers, &shared, &win_dir, &iso_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let data_iso = dir.path().join("tools.iso");
+    let custom_iso = dir.path().join("custom.iso");
+    fs::write(&data_iso, b"iso-data").unwrap();
+    fs::write(&custom_iso, b"linux-iso").unwrap();
+
+    for vm_dir in [&win_dir, &iso_dir] {
+        fs::write(vm_dir.join("disk.img"), vec![0x55u8; 65_536]).unwrap();
+        fs::write(vm_dir.join("code.fd"), b"uefi-code").unwrap();
+        fs::write(vm_dir.join("vars.fd"), b"uefi-vars").unwrap();
+        fs::write(vm_dir.join("kosmfb.rom"), b"rom").unwrap();
+    }
+    fs::write(win_dir.join(crate::vmm::VmmRoutingContext::WINDOWS_KOSM_BUS_MARKER), "").unwrap();
+    fs::write(
+        win_dir.join(store::MACHINE_FILE),
+        serde_json::json!({
+            "name": "Win11 Ready",
+            "kind": "windows",
+            "cores": 4,
+            "memory_mb": 4096,
+            "disk": "disk.img",
+            "firmware_code": "code.fd",
+            "firmware_vars": "vars.fd",
+            "shared_folder": shared.display().to_string(),
+            "vmm": "auto"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        iso_dir.join(store::MACHINE_FILE),
+        serde_json::json!({
+            "name": "Manual Linux",
+            "kind": "linux",
+            "cores": 2,
+            "memory_mb": 2048,
+            "disk": "disk.img",
+            "firmware_code": "code.fd",
+            "firmware_vars": "vars.fd",
+            "manual_linux": true,
+            "installer": custom_iso.display().to_string(),
+            "vmm": "auto"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    fs::write(helpers.join(launch::KOSM_DYLIB), b"dylib").unwrap();
+    write_exec(
+        &helpers.join("guesthouse-pvg-host"),
+        r#"#!/usr/bin/python3
+import os, signal, socket, sys, time
+sock_path = sys.argv[sys.argv.index("--socket") + 1]
+if os.path.exists(sock_path): os.unlink(sock_path)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path); s.listen(4)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+while True: time.sleep(0.5)
+"#,
+    );
+    write_exec(
+        &helpers.join("guesthouse-share"),
+        r#"#!/usr/bin/python3
+import os, signal, socket, sys, time
+sock_path = sys.argv[sys.argv.index("--socket") + 1]
+if os.path.exists(sock_path): os.unlink(sock_path)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path); s.listen(4)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+while True: time.sleep(0.5)
+"#,
+    );
+    write_exec(&helpers.join("qemu-system-aarch64"), "#!/bin/sh\necho 'QEMU_UNEXPECTED' >&2\nexit 99\n");
+    write_exec(
+        &helpers.join("guesthouse-vmm"),
+        r#"#!/usr/bin/python3
+import json, os, signal, socket, sys
+args = sys.argv[1:]
+with open("fake-vmm.args", "w", encoding="utf-8") as f:
+    for a in args: f.write(a + "\n")
+vmm_sock = args[args.index("--vmm-sock") + 1]
+pid_file = args[args.index("--pid-file") + 1]
+with open(pid_file, "w", encoding="ascii") as f: f.write(f"{os.getpid()}\n")
+if os.path.exists(vmm_sock): os.unlink(vmm_sock)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(vmm_sock); srv.listen(8)
+disc_ops = []
+def cleanup(code):
+    try: srv.close()
+    except OSError: pass
+    for p in (vmm_sock, pid_file):
+        try: os.unlink(p)
+        except OSError: pass
+    sys.exit(code)
+signal.signal(signal.SIGTERM, lambda *_: cleanup(0))
+while True:
+    conn, _ = srv.accept()
+    with conn:
+        data = b""
+        while b"\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk: break
+            data += chunk
+        if not data: continue
+        req = json.loads(data.decode("utf-8"))
+        op = req.get("op")
+        if op == "status":
+            conn.sendall(b'{"ok":true,"running":true}\n')
+        elif op == "disc_change":
+            disc_ops.append(req.get("path"))
+            with open("disc.ops", "w", encoding="utf-8") as f: json.dump(disc_ops, f)
+            conn.sendall(b'{"ok":true}\n')
+        elif op in ("powerdown", "quit"):
+            conn.sendall(b'{"ok":true}\n'); cleanup(0)
+        else:
+            conn.sendall(b'{"ok":true}\n')
+"#,
+    );
+
+    let agent = Agent::new(Config {
+        machines: machines.clone(),
+        qemu: Some(helpers.join("qemu-system-aarch64")),
+        rmhost: None,
+        pvg_host: Some(helpers.join("guesthouse-pvg-host")),
+        share: Some(helpers.join("guesthouse-share")),
+        vdec: None,
+        install: InstallConfig::default(),
+        signed: false,
+        shutdown_timeout: Duration::from_secs(5),
+        second_press_after: Duration::from_secs(2),
+        start_timeout: Duration::from_secs(10),
+    });
+    let (tx, rx) = mpsc::channel();
+    let _sub = agent.subscribe(tx);
+
+    // 1. Kosm-Bus-ready Windows 11 with WebDAV share auto-starts on guesthouse-vmm, emits
+    //    --net-guestfwd over virtio-net-pci and NVMe stick --disk-spec, and handles live Op::Disc.
+    let r: serde_json::Value =
+        serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"start","machine":"win-ready"}"#)).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    wait_for_state(&rx, "win-ready", "running");
+
+    let win_run = store::run_folder(&machines, "win-ready");
+    assert_eq!(crate::vmm::detect_kind(&win_run), crate::vmm::VmmKind::GuesthouseVmm);
+    let win_args: Vec<String> =
+        fs::read_to_string(win_run.join("fake-vmm.args")).unwrap().lines().map(str::to_owned).collect();
+    let expected_fwd = format!("10.0.2.4:80:{}", win_run.join(launch::WEBDAV_SOCKET).display());
+    assert!(win_args.windows(2).any(|w| w == ["--kosm-bus", "input+stream"]), "{win_args:?}");
+    assert!(
+        win_args.windows(2).any(|w| w[0] == "--net-guestfwd" && w[1] == expected_fwd),
+        "missing WebDAV --net-guestfwd {expected_fwd} in {win_args:?}"
+    );
+    assert!(
+        win_args.windows(2).any(|w| {
+            w[0] == "--disk-spec"
+                && w[1].contains(r#""controller":"nvme""#)
+                && w[1].contains(r#""serial":"stick""#)
+        }),
+        "missing NVMe stick --disk-spec in {win_args:?}"
+    );
+
+    let insert_req = serde_json::json!({
+        "v": 1, "id": 2, "op": "disc", "machine": "win-ready", "path": data_iso.display().to_string()
+    })
+    .to_string();
+    assert!(agent.handle(&insert_req).contains(r#""ok":true"#));
+    assert!(agent.handle(r#"{"v":1,"id":3,"op":"disc","machine":"win-ready"}"#).contains(r#""ok":true"#));
+    let recorded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(win_run.join("disc.ops")).unwrap()).unwrap();
+    assert_eq!(recorded, serde_json::json!([data_iso.display().to_string(), null]));
+
+    assert!(agent.handle(r#"{"v":1,"id":4,"op":"shutdown","machine":"win-ready"}"#).contains(r#""ok":true"#));
+    wait_for_state(&rx, "win-ready", "off");
+
+    // 2. Manual Linux ISO auto-starts on guesthouse-vmm with --cdrom, --boot-order cd,hd,
+    //    and --serial-sock (without --console-log).
+    let r2: serde_json::Value =
+        serde_json::from_str(&agent.handle(r#"{"v":1,"id":5,"op":"start","machine":"lin-manual"}"#)).unwrap();
+    assert_eq!(r2["ok"], true, "{r2}");
+    wait_for_state(&rx, "lin-manual", "running");
+
+    let iso_run = store::run_folder(&machines, "lin-manual");
+    let iso_args: Vec<String> =
+        fs::read_to_string(iso_run.join("fake-vmm.args")).unwrap().lines().map(str::to_owned).collect();
+    assert!(iso_args.windows(2).any(|w| w[0] == "--cdrom" && w[1] == custom_iso.display().to_string()));
+    assert!(iso_args.windows(2).any(|w| w == ["--boot-order", "cd,hd"]));
+    assert!(
+        iso_args.windows(2).any(|w| w[0] == "--serial-sock" && w[1].ends_with("/serial.sock")),
+        "{iso_args:?}"
+    );
+    assert!(!iso_args.iter().any(|a| a == "--console-log"), "{iso_args:?}");
+
+    assert!(
+        agent.handle(r#"{"v":1,"id":6,"op":"shutdown","machine":"lin-manual"}"#).contains(r#""ok":true"#)
+    );
+    wait_for_state(&rx, "lin-manual", "off");
+}

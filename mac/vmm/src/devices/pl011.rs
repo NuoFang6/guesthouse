@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! ARM PrimeCell PL011 UART0 (`0x0900_0000`, GIC SPI 33) with line-buffered
-//! `<run_dir>/console.log` capture and host-to-guest RX injection.
+//! `<run_dir>/console.log` capture, interactive `<run_dir>/serial.sock` Unix stream
+//! server, and host-to-guest RX injection.
+
+mod socket;
+#[cfg(test)]
+mod tests;
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+use socket::SerialTxHub;
+pub use socket::{MAX_CLIENT_TX_BUF, MAX_SERIAL_CLIENTS, Pl011SerialSocket};
 
 use crate::layout::INTID_PL011;
 use crate::traits::{IrqSink, MmioDevice};
@@ -54,6 +62,7 @@ struct Pl011Inner {
     rx_fifo: VecDeque<u8>,
     tx_buf: Vec<u8>,
     log_sink: Option<Box<dyn Write + Send>>,
+    tx_hub: Option<Arc<SerialTxHub>>,
     bytes_written: u64,
     max_log_bytes: u64,
     log_capped: bool,
@@ -76,6 +85,7 @@ impl Pl011Inner {
             rx_fifo: VecDeque::with_capacity(64),
             tx_buf: Vec::with_capacity(TX_FLUSH_THRESHOLD),
             log_sink,
+            tx_hub: None,
             bytes_written: 0,
             max_log_bytes,
             log_capped: false,
@@ -188,6 +198,35 @@ impl Pl011 {
         max_log_bytes: u64,
     ) -> Self {
         Self { irq_sink, inner: Mutex::new(Pl011Inner::new(writer, max_log_bytes)) }
+    }
+
+    /// Attach a quiescent interactive Unix stream socket server (`<run_dir>/serial.sock`)
+    /// providing non-blocking bidirectional console I/O independent of `console_log`.
+    pub fn attach_socket(self: &Arc<Self>, socket_path: &Path) -> io::Result<Pl011SerialSocket> {
+        socket::attach_serial_socket(self, socket_path)
+    }
+
+    fn has_tx_hub(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).tx_hub.is_some()
+    }
+
+    fn install_tx_hub(&self, hub: Arc<SerialTxHub>) -> io::Result<()> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.tx_hub.is_some() {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "a serial socket is already attached to this PL011",
+            ));
+        }
+        st.tx_hub = Some(hub);
+        Ok(())
+    }
+
+    fn detach_tx_hub(&self, hub: &Arc<SerialTxHub>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.tx_hub.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, hub)) {
+            st.tx_hub = None;
+        }
     }
 
     /// Inject host bytes into the guest RX FIFO and assert SPI 33 if `RXIM` is unmasked.
@@ -396,7 +435,7 @@ impl Drop for Pl011 {
 
 impl MmioDevice for Pl011 {
     fn read(&self, offset: u64, _size: usize) -> u64 {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let val: u32 = match offset {
             UARTDR => {
                 let byte = st.rx_fifo.pop_front().unwrap_or(0);
@@ -428,16 +467,19 @@ impl MmioDevice for Pl011 {
     }
 
     fn write(&self, offset: u64, _size: usize, value: u64) {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let v = value as u32;
         match offset {
             UARTDR => {
-                if !st.log_capped {
-                    let byte = (v & 0xff) as u8;
+                let byte = (v & 0xff) as u8;
+                if !st.log_capped && st.log_sink.is_some() {
                     st.tx_buf.push(byte);
                     if byte == b'\n' || st.tx_buf.len() >= TX_FLUSH_THRESHOLD {
                         st.flush_tx();
                     }
+                }
+                if let Some(ref hub) = st.tx_hub {
+                    hub.push_tx_byte(byte);
                 }
                 st.ris |= INT_TX;
                 st.update_irq(self.irq_sink.as_ref());
@@ -474,140 +516,5 @@ impl MmioDevice for Pl011 {
 
     fn name(&self) -> &'static str {
         "pl011"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gic::{FakeIrqSink, IrqEvent};
-
-    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for SharedBuf {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn pl011_tx_output_rx_irq_lifecycle_and_primecell_ids() {
-        let irq = Arc::new(FakeIrqSink::new());
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let uart = Pl011::with_writer(irq.clone(), Some(Box::new(SharedBuf(captured.clone()))));
-
-        // Verify PrimeCell IDs at 0xFE0..0xFFC.
-        for (i, &expected) in PL011_IDS.iter().enumerate() {
-            assert_eq!(uart.read(0xfe0 + (i as u64) * 4, 4), u64::from(expected));
-        }
-
-        // Initial flags: TXFE | RXFE.
-        assert_eq!(uart.read(UARTFR, 4), u64::from(FR_TXFE | FR_RXFE));
-
-        // TX line-buffered output flushes on '\n'.
-        for &b in b"UEFI boot ok\n" {
-            uart.write(UARTDR, 4, u64::from(b));
-        }
-        assert_eq!(*captured.lock().unwrap(), b"UEFI boot ok\n");
-
-        // Partial line flushes explicitly via flush().
-        for &b in b"partial" {
-            uart.write(UARTDR, 4, u64::from(b));
-        }
-        assert_eq!(*captured.lock().unwrap(), b"UEFI boot ok\n");
-        uart.flush();
-        assert_eq!(*captured.lock().unwrap(), b"UEFI boot ok\npartial");
-
-        // Enable RXIM only, inject RX bytes, verify SPI 33 assertion and deassertion on drain.
-        uart.write(UARTICR, 4, u64::from(INT_MASK_ALL));
-        uart.write(UARTIMSC, 4, u64::from(INT_RX));
-        assert!(irq.take_events().is_empty());
-
-        uart.inject_rx(b"hi");
-        assert_eq!(irq.take_events(), vec![IrqEvent::Spi { intid: INTID_PL011, level: true }]);
-        assert_eq!(uart.read(UARTFR, 4) & u64::from(FR_RXFE), 0);
-        assert_eq!(uart.read(UARTMIS, 4), u64::from(INT_RX));
-
-        assert_eq!(uart.read(UARTDR, 4), u64::from(b'h'));
-        // One byte still remains in FIFO, so IRQ stays asserted.
-        assert!(irq.take_events().is_empty());
-
-        assert_eq!(uart.read(UARTDR, 4), u64::from(b'i'));
-        // FIFO drained -> RXFE set and SPI 33 deasserted.
-        assert_ne!(uart.read(UARTFR, 4) & u64::from(FR_RXFE), 0);
-        assert_eq!(irq.take_events(), vec![IrqEvent::Spi { intid: INTID_PL011, level: false }]);
-    }
-
-    #[test]
-    fn pl011_writes_to_console_log_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let log_path = dir.path().join("console.log");
-        let irq = Arc::new(FakeIrqSink::new());
-        {
-            let uart = Pl011::new(irq, Some(&log_path)).unwrap();
-            for &b in b"hello console\n" {
-                uart.write(UARTDR, 1, u64::from(b));
-            }
-        }
-        let content = std::fs::read_to_string(&log_path).unwrap();
-        assert_eq!(content, "hello console\n");
-    }
-
-    #[test]
-    fn t_console_1_pl011_caps_console_log_size_enforces_0600_and_rejects_symlink() {
-        use std::os::unix::fs::{MetadataExt, symlink};
-
-        let dir = tempfile::tempdir().unwrap();
-        let log_path = dir.path().join("console.log");
-        let irq = Arc::new(FakeIrqSink::new());
-        let cap: u64 = 4096;
-        {
-            let uart = Pl011::new_with_cap(irq.clone(), Some(&log_path), cap).unwrap();
-            let mode = std::fs::symlink_metadata(&log_path).unwrap().mode() & 0o777;
-            assert_eq!(mode, 0o600, "console.log must have 0600 mode");
-
-            // Write 64 KiB (> cap) through UARTDR including newlines and full buffers.
-            for i in 0..(cap * 16) {
-                let b = if i % 64 == 63 { b'\n' } else { b'A' };
-                uart.write(UARTDR, 1, u64::from(b));
-            }
-            uart.flush();
-        }
-        let len = std::fs::metadata(&log_path).unwrap().len();
-        assert!(len <= cap, "console.log size {len} exceeded cap {cap}");
-        assert_eq!(len, cap);
-
-        // Symlink target must be rejected via O_NOFOLLOW.
-        let real_file = dir.path().join("target.txt");
-        std::fs::write(&real_file, b"untouched").unwrap();
-        let link_path = dir.path().join("symlink.log");
-        symlink(&real_file, &link_path).unwrap();
-        assert!(Pl011::new(irq, Some(&link_path)).is_err(), "symlink console.log must be rejected");
-        assert_eq!(std::fs::read(&real_file).unwrap(), b"untouched");
-    }
-
-    #[test]
-    fn uefi_key_translation_covers_common_boot_and_ascii_keys() {
-        assert_eq!(uefi_qcode_to_bytes("spc"), Some(&b" "[..]));
-        assert_eq!(uefi_qcode_to_bytes("ret"), Some(&b"\r"[..]));
-        assert_eq!(uefi_qcode_to_bytes("esc"), Some(&b"\x1b"[..]));
-        assert_eq!(uefi_qcode_to_bytes("tab"), Some(&b"\t"[..]));
-        assert_eq!(uefi_qcode_to_bytes("backspace"), Some(&b"\x08"[..]));
-        assert_eq!(uefi_qcode_to_bytes("up"), Some(&b"\x1b[A"[..]));
-        assert_eq!(uefi_qcode_to_bytes("down"), Some(&b"\x1b[B"[..]));
-        assert_eq!(uefi_qcode_to_bytes("right"), Some(&b"\x1b[C"[..]));
-        assert_eq!(uefi_qcode_to_bytes("left"), Some(&b"\x1b[D"[..]));
-        assert_eq!(uefi_qcode_to_bytes("a"), Some(&b"a"[..]));
-        assert_eq!(uefi_qcode_to_bytes("shift"), None);
-
-        assert_eq!(uefi_evdev_to_bytes(57), Some(&b" "[..]));
-        assert_eq!(uefi_evdev_to_bytes(28), Some(&b"\r"[..]));
-        assert_eq!(uefi_evdev_to_bytes(103), Some(&b"\x1b[A"[..]));
-        assert_eq!(uefi_evdev_to_bytes(42), None);
     }
 }

@@ -484,6 +484,7 @@ mod tests {
                         project: false,
                         noflush: false,
                         quarantine: false,
+                        fs_supervisor_socket: None,
                     }),
                     net: Some(NetConfig {
                         mac: [0x52, 0x54, 0x00, 0xab, 0xcd, 0xef],

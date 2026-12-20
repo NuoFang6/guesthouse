@@ -76,6 +76,24 @@ impl DiskController {
     }
 }
 
+/// UEFI boot order preference exposed via `fw_cfg` `"bootorder"` (`--boot-order cd,hd|hd,cd`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BootOrder {
+    CdHd,
+    HdCd,
+}
+
+impl BootOrder {
+    /// Parse a `--boot-order` value (`"cd,hd"` or `"hd,cd"`).
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "cd,hd" => Ok(Self::CdHd),
+            "hd,cd" => Ok(Self::HdCd),
+            other => Err(format!("invalid --boot-order '{other}' (expected cd,hd or hd,cd)")),
+        }
+    }
+}
+
 /// Per-disk attachment specification (`--disk <path>` or `--disk-spec <json>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskSpec {
@@ -113,6 +131,12 @@ pub struct MachineConfig {
     pub code_path: PathBuf,
     pub vars_path: PathBuf,
     pub disks: Vec<DiskSpec>,
+    pub cdrom: Option<PathBuf>,
+    pub answer_disc: Option<PathBuf>,
+    pub boot_order: Option<BootOrder>,
+    pub kernel: Option<PathBuf>,
+    pub initrd: Option<PathBuf>,
+    pub append: Option<String>,
     pub disk_controller: DiskController,
     pub disk_serial: String,
     pub disk_queues: u16,
@@ -127,6 +151,7 @@ pub struct MachineConfig {
     pub tso: bool,
     pub kosm_bus: Option<String>,
     pub console_log: Option<PathBuf>,
+    pub serial_sock: Option<PathBuf>,
     pub vmm_sock: Option<PathBuf>,
     pub pid_file: Option<PathBuf>,
     pub tpm_socket: Option<PathBuf>,
@@ -138,6 +163,7 @@ pub struct MachineConfig {
     pub pvg_kosm_only: bool,
     pub fs_path: Option<PathBuf>,
     pub fs_bin: Option<PathBuf>,
+    pub fs_supervisor_sock: Option<PathBuf>,
     pub fs_tag: String,
     pub fs_writable: bool,
     pub fs_project: bool,
@@ -168,6 +194,12 @@ impl Default for MachineConfig {
             code_path: PathBuf::new(),
             vars_path: PathBuf::new(),
             disks: Vec::new(),
+            cdrom: None,
+            answer_disc: None,
+            boot_order: None,
+            kernel: None,
+            initrd: None,
+            append: None,
             disk_controller: DiskController::Virtio,
             disk_serial: "win0".to_string(),
             disk_queues: 4,
@@ -182,6 +214,7 @@ impl Default for MachineConfig {
             tso: true,
             kosm_bus: None,
             console_log: None,
+            serial_sock: None,
             vmm_sock: None,
             pid_file: None,
             tpm_socket: None,
@@ -193,6 +226,7 @@ impl Default for MachineConfig {
             pvg_kosm_only: true,
             fs_path: None,
             fs_bin: None,
+            fs_supervisor_sock: None,
             fs_tag: DEFAULT_FS_TAG.to_string(),
             fs_writable: false,
             fs_project: false,
@@ -271,6 +305,42 @@ impl MachineConfig {
                 return Err(format!("disk[{idx}] serial must not be empty"));
             }
         }
+        if let Some(ref p) = self.cdrom
+            && p.as_os_str().is_empty()
+        {
+            return Err("--cdrom path must not be empty".to_string());
+        }
+        if let Some(ref p) = self.answer_disc
+            && p.as_os_str().is_empty()
+        {
+            return Err("--answer-disc path must not be empty".to_string());
+        }
+        if let Some(ref p) = self.kernel
+            && p.as_os_str().is_empty()
+        {
+            return Err("--kernel path must not be empty".to_string());
+        }
+        if let Some(ref p) = self.initrd {
+            if p.as_os_str().is_empty() {
+                return Err("--initrd path must not be empty".to_string());
+            }
+            if self.kernel.is_none() {
+                return Err("--initrd requires --kernel <path>".to_string());
+            }
+        }
+        if self.append.is_some() && self.kernel.is_none() {
+            return Err("--append requires --kernel <path>".to_string());
+        }
+        if let Some(ref p) = self.serial_sock
+            && p.as_os_str().is_empty()
+        {
+            return Err("--serial-sock path must not be empty".to_string());
+        }
+        if let Some(ref p) = self.fs_supervisor_sock
+            && p.as_os_str().is_empty()
+        {
+            return Err("--fs-supervisor-sock path must not be empty".to_string());
+        }
         let _ = PciSlotPlan::from_config(self)?;
         if self.disk_queues == 0 || self.disk_queues > 8 {
             return Err(format!("--disk-queues {} must be in 1..=8", self.disk_queues));
@@ -296,8 +366,14 @@ impl MachineConfig {
                 return Err("--kosm-bus requires --run-dir <path>".to_string());
             }
             let mask = crate::pci::parse_kosm_bus_services(spec)?;
-            if (mask & KOSM_BUS_HOST_SVC_FS) != 0 && self.fs_path.is_none() {
-                return Err("--kosm-bus includes 'fs' which requires --fs-path <path>".to_string());
+            if (mask & KOSM_BUS_HOST_SVC_FS) != 0
+                && self.fs_path.is_none()
+                && self.fs_supervisor_sock.is_none()
+            {
+                return Err(
+                    "--kosm-bus includes 'fs' which requires --fs-path <path> or --fs-supervisor-sock <path>"
+                        .to_string(),
+                );
             }
         }
         if self.net_queues == 0 || self.net_queues > 4 {
@@ -334,10 +410,13 @@ impl MachineConfig {
         }
     }
 
-    /// Resolved serial console log path (`--console-log` or `<run_dir>/console.log`).
+    /// Resolved serial console log path (`--console-log` or `<run_dir>/console.log`,
+    /// omitted automatically when `--serial-sock` is used without an explicit `--console-log`).
     pub fn resolved_console_log(&self) -> Option<PathBuf> {
         if let Some(ref p) = self.console_log {
             Some(p.clone())
+        } else if self.serial_sock.is_some() {
+            None
         } else if !self.run_dir.as_os_str().is_empty() {
             Some(self.run_dir.join("console.log"))
         } else {
@@ -355,6 +434,7 @@ pub(crate) struct PciSlotPlan {
     pub rng_bdf: PciBdf,
     pub balloon_bdf: Option<PciBdf>,
     pub extra_disk_bdfs: Vec<PciBdf>,
+    pub ahci_bdf: Option<PciBdf>,
     pub pvg_slot: u8,
 }
 
@@ -404,6 +484,14 @@ impl PciSlotPlan {
             extra_disk_bdfs.push(alloc_from(&mut used_mask, 6, "too many --disk devices for PCI bus 0")?);
         }
 
+        // Attach temporary/removable AHCI CD-ROM controller strictly AFTER permanent devices
+        // and extra disks so GPU and disk PCI device instances never shift.
+        let ahci_bdf = if cfg.cdrom.is_some() || cfg.answer_disc.is_some() {
+            Some(alloc_from(&mut used_mask, 6, "no free PCI bus 0 slot for AHCI CD-ROM controller")?)
+        } else {
+            None
+        };
+
         Ok(Self {
             net_bdf,
             primary_disk_bdf,
@@ -411,6 +499,7 @@ impl PciSlotPlan {
             rng_bdf,
             balloon_bdf,
             extra_disk_bdfs,
+            ahci_bdf,
             pvg_slot: cfg.pvg_slot,
         })
     }

@@ -411,7 +411,8 @@ fn command_args_handles_optional_fields_virtio_net_fallback_and_webdav_guestfwd(
     assert!(flag_values(&h_args, "--pvg-kosm-only").is_empty());
     assert_eq!(flag_values(&h_args, "--fw-cfg"), ["opt/com.ruxn.guesthouse/scale=2"]);
 
-    // WebDAV socket share emits --net-guestfwd when Kosm-Net is active.
+    // WebDAV socket share emits --net-guestfwd once both over virtio-net-pci (kosm_net_active=false)
+    // and over Kosm-Net (kosm_net_active=true), with zero duplication.
     let with_webdav = Launch {
         shared_folder: Some(SharedFolder {
             path: PathBuf::from("/Users/alex/Shared"),
@@ -426,6 +427,11 @@ fn command_args_handles_optional_fields_virtio_net_fallback_and_webdav_guestfwd(
         }),
         ..minimal
     };
+    let virtio_webdav = command_args(&with_webdav, Path::new("/tmp/run"), None, default_svc);
+    assert_eq!(flag_values(&virtio_webdav, "--kosm-bus"), ["input+stream"]);
+    assert_eq!(flag_values(&virtio_webdav, "--mtu"), ["1500"]);
+    assert_eq!(flag_values(&virtio_webdav, "--net-guestfwd"), ["10.0.2.4:80:/tmp/run/share.sock"]);
+
     let net_svc = KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false };
     let w_args = command_args(&with_webdav, Path::new("/tmp/run"), None, net_svc);
     assert_eq!(flag_values(&w_args, "--kosm-bus"), ["input+stream+net"]);
@@ -614,7 +620,7 @@ fn command_args_handles_linux_nvme_acpi_override_nocloud_smbios_and_kosm_bus_pol
     assert_eq!(flag_values(&acpi_args, "--guest"), ["linux"]);
     assert_eq!(flag_values(&acpi_args, "--acpi"), ["1"]);
 
-    // Manual Linux install omits NoCloud SMBIOS OEM string.
+    // Manual Linux install omits NoCloud SMBIOS OEM string and uses --serial-sock instead of --console-log.
     let manual = Launch { manual_linux: true, ..lin };
     let manual_args = command_args_with_env(
         &manual,
@@ -624,6 +630,8 @@ fn command_args_handles_linux_nvme_acpi_override_nocloud_smbios_and_kosm_bus_pol
         NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() },
     );
     assert!(flag_values(&manual_args, "--smbios-oem").is_empty());
+    assert_eq!(flag_values(&manual_args, "--serial-sock"), ["/s/Run/fed/serial.sock"]);
+    assert!(flag_values(&manual_args, "--console-log").is_empty());
 
     // Native Kosm-Bus defaults on for Linux and Windows, honors opt-out, off for unknown kinds.
     assert!(kosm_bus_for_with_override(launch::LINUX, None));
@@ -776,4 +784,101 @@ fn command_args_emits_disk_spec_for_ro_virtio_rw_nvme_ro_nvme_and_special_paths(
             "serial": "extra2"
         })]
     );
+}
+
+#[test]
+fn command_args_emits_cdrom_answer_disc_boot_order_kernel_stick_serial_sock_and_win_webdav() {
+    use crate::launch::InstallerBoot;
+
+    let run_dir = Path::new("/s/Run/vm");
+    let svc = KosmBusServices::default();
+    let env = NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() };
+
+    // 1. User removable CD (`disc`) emits --cdrom without --boot-order cd,hd.
+    let mut user_disc = linux_desktop_launch();
+    user_disc.extra_disks.clear();
+    user_disc.disc = Some("/iso/data.iso".into());
+    user_disc.stick = Some("/vm/stick.img".into());
+    let disc_args = command_args_with_env(&user_disc, run_dir, None, svc, env);
+    assert_eq!(flag_values(&disc_args, "--cdrom"), ["/iso/data.iso"]);
+    assert!(flag_values(&disc_args, "--boot-order").is_empty());
+    assert!(flag_values(&disc_args, "--answer-disc").is_empty());
+    assert_eq!(flag_values(&disc_args, "--console-log"), ["/s/Run/vm/serial.log"]);
+    assert!(flag_values(&disc_args, "--serial-sock").is_empty());
+    let lin_stick: Value = serde_json::from_str(flag_values(&disc_args, "--disk-spec")[0]).unwrap();
+    assert_eq!(
+        lin_stick,
+        json!({"path": "/vm/stick.img", "read_only": false, "controller": "virtio-blk", "serial": "stick"})
+    );
+
+    // 2. Installer ISO takes Port 0 ahead of disc and emits --boot-order cd,hd (without installer_boot).
+    let mut manual_iso = user_disc.clone();
+    manual_iso.manual_linux = true;
+    manual_iso.installer = Some("/iso/custom.iso".into());
+    let manual_args = command_args_with_env(&manual_iso, run_dir, None, svc, env);
+    assert_eq!(flag_values(&manual_args, "--cdrom"), ["/iso/custom.iso"]);
+    assert_eq!(flag_values(&manual_args, "--boot-order"), ["cd,hd"]);
+    assert_eq!(flag_values(&manual_args, "--serial-sock"), ["/s/Run/vm/serial.sock"]);
+    assert!(flag_values(&manual_args, "--console-log").is_empty());
+
+    // 3. Ubuntu direct kernel boot emits --kernel, --initrd, --append, --cdrom, --answer-disc,
+    //    and omits --boot-order cd,hd; empty command_line omits --append.
+    let mut ubuntu = linux_desktop_launch();
+    ubuntu.extra_disks.clear();
+    ubuntu.installer = Some("/iso/ubuntu.iso".into());
+    ubuntu.answer_disc = Some("/vm/answers.iso".into());
+    ubuntu.installer_boot = Some(InstallerBoot {
+        kernel: "/vm/installer-boot/vmlinuz".into(),
+        initrd: "/vm/installer-boot/initrd".into(),
+        command_line: "autoinstall ds=nocloud".into(),
+    });
+    let ub_args = command_args_with_env(&ubuntu, run_dir, None, svc, env);
+    assert_eq!(flag_values(&ub_args, "--cdrom"), ["/iso/ubuntu.iso"]);
+    assert_eq!(flag_values(&ub_args, "--answer-disc"), ["/vm/answers.iso"]);
+    assert!(flag_values(&ub_args, "--boot-order").is_empty());
+    assert_eq!(flag_values(&ub_args, "--kernel"), ["/vm/installer-boot/vmlinuz"]);
+    assert_eq!(flag_values(&ub_args, "--initrd"), ["/vm/installer-boot/initrd"]);
+    assert_eq!(flag_values(&ub_args, "--append"), ["autoinstall ds=nocloud"]);
+    assert_eq!(flag_values(&ub_args, "--smbios-oem"), ["ds=nocloud"]);
+
+    ubuntu.installer_boot.as_mut().unwrap().command_line.clear();
+    let ub_empty_cmd = command_args_with_env(&ubuntu, run_dir, None, svc, env);
+    assert!(flag_values(&ub_empty_cmd, "--append").is_empty());
+
+    // 4. Windows Express/WebDAV emits NVMe stick --disk-spec, --cdrom, --answer-disc,
+    //    --boot-order cd,hd, and single --net-guestfwd over virtio-net-pci (kosm_net_active=false)
+    //    as well as without duplication when kosm_net_active=true.
+    let mut win = linux_desktop_launch();
+    win.kind = launch::WINDOWS.into();
+    win.system_disk_virtio = false;
+    win.extra_disks.clear();
+    win.installer = Some("/iso/win11.iso".into());
+    win.answer_disc = Some("/vm/answers.iso".into());
+    win.stick = Some("/vm/win-stick.img".into());
+    win.shared_folder = Some(SharedFolder {
+        path: PathBuf::from("/Users/alex/Shared"),
+        read_only: false,
+        quarantine: false,
+        way: ShareWay::WebDav {
+            program: "/helpers/guesthouse-share".into(),
+            key: "secretkey123".into(),
+            socket: true,
+            folders: vec![],
+        },
+    });
+    let win_args = command_args_with_env(&win, run_dir, None, svc, env);
+    assert_eq!(flag_values(&win_args, "--cdrom"), ["/iso/win11.iso"]);
+    assert_eq!(flag_values(&win_args, "--answer-disc"), ["/vm/answers.iso"]);
+    assert_eq!(flag_values(&win_args, "--boot-order"), ["cd,hd"]);
+    assert!(flag_values(&win_args, "--smbios-oem").is_empty());
+    assert_eq!(flag_values(&win_args, "--net-guestfwd"), ["10.0.2.4:80:/s/Run/vm/share.sock"]);
+    let win_stick: Value = serde_json::from_str(flag_values(&win_args, "--disk-spec")[0]).unwrap();
+    assert_eq!(
+        win_stick,
+        json!({"path": "/vm/win-stick.img", "read_only": false, "controller": "nvme", "serial": "stick"})
+    );
+
+    let net_svc = KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false };
+    let win_knet_args = command_args_with_env(&win, run_dir, None, net_svc, env);
+    assert_eq!(flag_values(&win_knet_args, "--net-guestfwd"), ["10.0.2.4:80:/s/Run/vm/share.sock"]);
 }

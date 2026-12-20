@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use kosm_bus_host::{NetGuestFwd, NetHostFwd};
 
 use super::{
-    DEFAULT_LINUX_PVG_SLOT, DEFAULT_VIRTIO_NET_MTU, DiskController, DiskSpec, GuestOs, MachineConfig,
+    BootOrder, DEFAULT_LINUX_PVG_SLOT, DEFAULT_VIRTIO_NET_MTU, DiskController, DiskSpec, GuestOs,
+    MachineConfig,
 };
 use crate::virtio::blk::BlockFlushMode;
 use crate::virtio::net::parse_mac;
@@ -83,6 +84,17 @@ impl MachineConfig {
                     let v = next_val("--disk-spec", &mut iter)?;
                     cfg.disks.push(parse_disk_spec(&v)?);
                 }
+                "--cdrom" => cfg.cdrom = Some(PathBuf::from(next_val("--cdrom", &mut iter)?)),
+                "--answer-disc" => {
+                    cfg.answer_disc = Some(PathBuf::from(next_val("--answer-disc", &mut iter)?))
+                }
+                "--boot-order" => {
+                    let v = next_val("--boot-order", &mut iter)?;
+                    cfg.boot_order = Some(BootOrder::parse(&v)?);
+                }
+                "--kernel" => cfg.kernel = Some(PathBuf::from(next_val("--kernel", &mut iter)?)),
+                "--initrd" => cfg.initrd = Some(PathBuf::from(next_val("--initrd", &mut iter)?)),
+                "--append" => cfg.append = Some(next_val("--append", &mut iter)?),
                 "--disk-controller" => {
                     let v = next_val("--disk-controller", &mut iter)?;
                     disk_controller_opt = Some(DiskController::parse(&v)?);
@@ -144,6 +156,9 @@ impl MachineConfig {
                 "--console-log" => {
                     cfg.console_log = Some(PathBuf::from(next_val("--console-log", &mut iter)?));
                 }
+                "--serial-sock" => {
+                    cfg.serial_sock = Some(PathBuf::from(next_val("--serial-sock", &mut iter)?));
+                }
                 "--vmm-sock" => {
                     cfg.vmm_sock = Some(PathBuf::from(next_val("--vmm-sock", &mut iter)?));
                 }
@@ -179,6 +194,10 @@ impl MachineConfig {
                 }
                 "--fs-path" => cfg.fs_path = Some(PathBuf::from(next_val("--fs-path", &mut iter)?)),
                 "--fs-bin" => cfg.fs_bin = Some(PathBuf::from(next_val("--fs-bin", &mut iter)?)),
+                "--fs-supervisor-sock" => {
+                    cfg.fs_supervisor_sock =
+                        Some(PathBuf::from(next_val("--fs-supervisor-sock", &mut iter)?));
+                }
                 "--fs-tag" => cfg.fs_tag = next_val("--fs-tag", &mut iter)?,
                 "--fs-writable" => {
                     let v = next_val("--fs-writable", &mut iter)?;
@@ -390,6 +409,12 @@ Options:
   --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd)
   --disk <path>                   Raw disk image (repeatable; first is primary boot disk)
   --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\"} (repeatable)
+  --cdrom <path>                  Attach AHCI ATAPI CD-ROM ISO on port 0 (live-swappable via vmm.sock)
+  --answer-disc <path>            Attach secondary AHCI ATAPI answer ISO on port 1
+  --boot-order <cd,hd|hd,cd>      Expose UEFI fw_cfg bootorder prioritizing CD-ROM or primary disk
+  --kernel <path>                 Direct-boot ARM64 Linux kernel image via fw_cfg
+  --initrd <path>                 Initrd image paired with --kernel via fw_cfg
+  --append <cmdline>              Kernel command line paired with --kernel via fw_cfg
   --disk-controller <virtio|nvme> Primary boot disk controller (default: virtio Linux, nvme Windows)
   --disk-serial <str>             Primary disk serial (default: win0)
   --disk-queues <N>               Primary disk I/O queue count (1..=8, default: 4)
@@ -413,6 +438,7 @@ Options:
   --kosm-bus <services>           Attach kosm-bus-pci at 00:<pvg-slot>.1 (input+stream+fs+net+audio)
   --fs-path <path>                Shared folder root path for Kosm-FS
   --fs-bin <path>                 Optional path to guesthouse-fsd helper binary
+  --fs-supervisor-sock <path>     Out-of-process FsdSupervisor Unix socket for zero-spawn Kosm-FS
   --fs-tag <str>                  Kosm-FS mount tag (default: guesthouse-fs)
   --fs-writable <0|1>             Allow writes in Kosm-FS (default: 0)
   --fs-project <0|1>              Project-files optimization in Kosm-FS (default: 0)
@@ -428,6 +454,7 @@ Options:
   --audio-muted <0|1>             Kosm-Audio initial mute state (default: 0)
   --audio-capture <0|1>           Enable Kosm-Audio capture ring (default: 0)
   --console-log <path>            PL011 serial console log file path
+  --serial-sock <path>            Interactive PL011 Unix stream socket path (0600, getpeereid)
   --vmm-sock <path>               Control Unix socket path (default: <run-dir>/vmm.sock)
   --pid-file <path>               PID file path (default: <run-dir>/vmm.pid)
   -V, --version                   Print version

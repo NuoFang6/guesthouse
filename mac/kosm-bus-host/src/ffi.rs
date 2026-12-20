@@ -194,6 +194,7 @@ unsafe fn parse_fs_config(ptr: *const KosmBusFsConfig) -> Result<Option<FsConfig
         project: raw.project,
         noflush: raw.noflush,
         quarantine: raw.quarantine,
+        fs_supervisor_socket: None,
     }))
 }
 

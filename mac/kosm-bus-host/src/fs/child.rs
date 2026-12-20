@@ -31,6 +31,22 @@ pub(super) struct FsdSpawnSpec {
     cache_ms: u32,
 }
 
+pub(super) struct FsdProcess {
+    pid: libc::pid_t,
+    pub(super) started_at: Instant,
+}
+
+impl FsdProcess {
+    #[inline]
+    pub(super) fn pid(&self) -> libc::pid_t {
+        self.pid
+    }
+
+    pub(super) fn terminate_and_reap(self) {
+        terminate_and_reap_pid(self.pid);
+    }
+}
+
 pub(super) struct FsdChild {
     pid: libc::pid_t,
     pub(super) req_tx: OwnedFd,
@@ -171,34 +187,44 @@ impl FsdChild {
         self.pid
     }
 
+    /// Splits a spawned child into its process handle (`FsdProcess`, retained by `FsdSupervisor`
+    /// for reaping) and `(req_tx, rep_rx)` pipe descriptors (transferred to `FsWorker` via
+    /// `SCM_RIGHTS` and dropped by the supervisor immediately after sending).
+    pub(super) fn into_process_and_pipes(self) -> (FsdProcess, OwnedFd, OwnedFd) {
+        (FsdProcess { pid: self.pid, started_at: self.started_at }, self.req_tx, self.rep_rx)
+    }
+
     pub(super) fn terminate_and_reap(self) {
         let pid = self.pid;
         // Close pipes first so child sees EOF on stdin and can exit cleanly on its own.
         drop(self.req_tx);
         drop(self.rep_rx);
+        terminate_and_reap_pid(pid);
+    }
+}
 
-        if pid <= 0 {
-            return;
+fn terminate_and_reap_pid(pid: libc::pid_t) {
+    if pid <= 0 {
+        return;
+    }
+    if waitpid_bounded(pid, Duration::from_millis(100)) {
+        return;
+    }
+    // SAFETY: `pid` is our child process, not yet reaped.
+    let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+    if waitpid_bounded(pid, Duration::from_millis(200)) {
+        return;
+    }
+    // SAFETY: `pid` did not exit after SIGTERM; force kill before blocking waitpid.
+    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+    let mut status: c_int = 0;
+    loop {
+        // SAFETY: `pid` is our unreaped child process.
+        let r = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
         }
-        if waitpid_bounded(pid, Duration::from_millis(100)) {
-            return;
-        }
-        // SAFETY: `pid` is our child process, not yet reaped.
-        let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
-        if waitpid_bounded(pid, Duration::from_millis(200)) {
-            return;
-        }
-        // SAFETY: `pid` did not exit after SIGTERM; force kill before blocking waitpid.
-        let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
-        let mut status: c_int = 0;
-        loop {
-            // SAFETY: `pid` is our unreaped child process.
-            let r = unsafe { libc::waitpid(pid, &mut status, 0) };
-            if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            break;
-        }
+        break;
     }
 }
 

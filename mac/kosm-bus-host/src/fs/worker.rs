@@ -1,31 +1,34 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Dedicated `kqueue` worker (`kosm-fs-io`) bridging BAR 4 rings and `guesthouse-fsd --shm`.
+//! Dedicated `kqueue` worker (`kosm-fs-io`) bridging BAR 4 rings and `guesthouse-fsd --shm`
+//! (either directly in local mode or via an out-of-process `FsdSupervisor` over `fsd-sup.sock`).
 
-use super::child::{FsdChild, FsdSpawnSpec};
-use super::limiter::{FsKqueue, RestartDecision, RestartLimiter};
+use super::backend::{ActivePipes, FsBackend};
+use super::child::FsdChild;
+use super::limiter::{FsKqueue, RestartDecision};
 use super::shm::{
-    CtrlShmRegion, FUSE_BATCH_FORGET_OP, FUSE_FORGET_OP, FUSE_IN_HEADER_LEN, FUSE_OUT_HEADER_LEN,
-    FsCtrlAuthority, FuseOutHeader, GHFS_DB_FLAG_FORGET, GHFS_DB_FLAG_FULL_INVAL, GHFS_DB_FLAG_JUMBO,
-    GHFS_DB_INVAL, GHFS_DB_NOTIFY, GHFS_DB_REP, GHFS_DB_REQ, GHFS_MAX_REQ_LEN, GhfsDoorbell, LINUX_EBUSY,
-    LINUX_ECONNRESET, LINUX_EINVAL, LINUX_ENODEV, PshmRegion, restore_fs_ring_headers,
+    FUSE_BATCH_FORGET_OP, FUSE_FORGET_OP, FUSE_IN_HEADER_LEN, FUSE_OUT_HEADER_LEN, FsCtrlAuthority,
+    FuseOutHeader, GHFS_DB_FLAG_FORGET, GHFS_DB_FLAG_JUMBO, GHFS_DB_NOTIFY, GHFS_DB_REP, GHFS_DB_REQ,
+    GHFS_MAX_REQ_LEN, GhfsDoorbell, LINUX_EBUSY, LINUX_ECONNRESET, LINUX_EINVAL, LINUX_ENODEV, PshmRegion,
+    restore_fs_ring_headers,
 };
-use super::watcher::{InvalEvent, InvalQueue};
+use super::supervisor_client::SupervisorEvent;
+use super::supervisor_proto::{RESPAWN_REASON_CRASH, RESPAWN_REASON_RESET};
+use super::tx::{TxFlushOutcome, flush_doorbell_queue};
 use crate::HostCallbacks;
 use crate::shm::PipePair;
 use guesthouse_kosm_bus_proto::{
-    KOSM_BUS_MSIX_ADMIN, KOSM_BUS_MSIX_FS_NOTIFY, KOSM_BUS_MSIX_FS_REP, KOSM_FS_DEPTH,
-    KOSM_FS_INVAL_PATH_MAX, KOSM_FS_INVAL_RING, KOSM_FS_MAX_READ, KOSM_FS_NOTIFY_BYTES, KOSM_FS_NOTIFY_RING,
-    KOSM_FS_NOTIFY_RING_OFF, KOSM_FS_NUM_QUEUES, KOSM_FS_QUEUE_NOTIFY, KOSM_FS_QUEUE_REQ,
-    KOSM_FS_REP_F_JUMBO, KOSM_FS_REP_RING_OFF, KOSM_FS_REQ_F_FORGET, KOSM_FS_REQ_F_JUMBO,
-    KOSM_FS_REQ_RING_OFF, KOSM_FS_RING_CAPACITY, KOSM_FS_SLOT_BYTES, KOSM_IRQ_ARMED, KosmFsNotifyDesc,
-    KosmFsRepDesc, dekker_clear_sleeping, dekker_mark_sleeping, irq_try_fire,
+    KOSM_BUS_MSIX_ADMIN, KOSM_BUS_MSIX_FS_NOTIFY, KOSM_BUS_MSIX_FS_REP, KOSM_FS_DEPTH, KOSM_FS_INVAL_RING,
+    KOSM_FS_MAX_READ, KOSM_FS_NOTIFY_BYTES, KOSM_FS_NOTIFY_RING, KOSM_FS_NOTIFY_RING_OFF, KOSM_FS_NUM_QUEUES,
+    KOSM_FS_QUEUE_NOTIFY, KOSM_FS_QUEUE_REQ, KOSM_FS_REP_F_JUMBO, KOSM_FS_REP_RING_OFF, KOSM_FS_REQ_F_FORGET,
+    KOSM_FS_REQ_F_JUMBO, KOSM_FS_REQ_RING_OFF, KOSM_FS_RING_CAPACITY, KOSM_FS_SLOT_BYTES, KOSM_IRQ_ARMED,
+    KosmFsNotifyDesc, KosmFsRepDesc, dekker_clear_sleeping, dekker_mark_sleeping, irq_try_fire,
 };
 use std::collections::VecDeque;
 use std::io;
 use std::mem::size_of;
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering, fence};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // kqueue udata tags
@@ -35,67 +38,10 @@ pub(super) const TAG_DB_NOTIFY: usize = 3;
 pub(super) const TAG_INVAL: usize = 4;
 pub(super) const TAG_FSD_REP: usize = 5;
 const TAG_FSD_REQ: usize = 6;
+pub(super) const TAG_SUP_SOCK: usize = 7;
+const TAG_SUP_SOCK_WR: usize = 8;
 
 const TX_QUEUE_CAP: usize = (KOSM_FS_DEPTH + KOSM_FS_INVAL_RING + 32) as usize;
-const DOORBELL_BYTES: usize = size_of::<GhfsDoorbell>();
-/// Pack up to 32 × 24 B = 768 B doorbells (<= 4096 B `PIPE_BUF`) into a single `write()` syscall.
-const TX_WRITE_BATCH_MAX: usize = 32;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TxFlushOutcome {
-    Done,
-    WouldBlock,
-    Closed,
-}
-
-/// Flushes queued 24-byte `GhfsDoorbell` entries into `tx_fd` in contiguous stack-packed
-/// batches of up to 32 doorbells (768 bytes) per `libc::write()` syscall.
-/// Returns `(outcome, write_syscalls)`.
-fn flush_doorbell_queue(
-    tx_fd: std::os::fd::RawFd,
-    tx_queue: &mut VecDeque<GhfsDoorbell>,
-    tx_partial_off: &mut usize,
-) -> (TxFlushOutcome, usize) {
-    let mut buf = [0u8; TX_WRITE_BATCH_MAX * DOORBELL_BYTES];
-    let mut writes = 0usize;
-
-    while !tx_queue.is_empty() {
-        let mut packed = 0usize;
-        let mut skip = *tx_partial_off;
-        for db in tx_queue.iter().take(TX_WRITE_BATCH_MAX) {
-            // SAFETY: `GhfsDoorbell` is `#[repr(C)]` POD of 24 bytes with no padding holes.
-            let raw = unsafe {
-                std::slice::from_raw_parts((db as *const GhfsDoorbell).cast::<u8>(), DOORBELL_BYTES)
-            };
-            let rem = &raw[skip..];
-            buf[packed..packed + rem.len()].copy_from_slice(rem);
-            packed += rem.len();
-            skip = 0;
-        }
-
-        writes += 1;
-        // SAFETY: `tx_fd` is a valid non-blocking pipe with `F_SETNOSIGPIPE`; `buf[..packed]` is readable.
-        let n = unsafe { libc::write(tx_fd, buf.as_ptr().cast(), packed) };
-        if n > 0 {
-            let total = *tx_partial_off + n as usize;
-            let completed = total / DOORBELL_BYTES;
-            *tx_partial_off = total % DOORBELL_BYTES;
-            for _ in 0..completed {
-                tx_queue.pop_front();
-            }
-            continue;
-        }
-        if n < 0 {
-            match io::Error::last_os_error().raw_os_error() {
-                Some(libc::EINTR) => continue,
-                Some(libc::EAGAIN) => return (TxFlushOutcome::WouldBlock, writes),
-                _ => return (TxFlushOutcome::Closed, writes),
-            }
-        }
-        return (TxFlushOutcome::Closed, writes);
-    }
-    (TxFlushOutcome::Done, writes)
-}
 
 #[derive(Clone, Copy, Debug)]
 struct InFlightSlot {
@@ -113,22 +59,18 @@ pub(super) struct FsWorkerTelemetry {
 pub(super) struct FsWorker {
     kq: FsKqueue,
     shm: Arc<PshmRegion>,
-    ctrl_shm: Arc<CtrlShmRegion>,
     ctrl_auth: FsCtrlAuthority,
     doorbells: Arc<[PipePair; KOSM_FS_NUM_QUEUES as usize]>,
     stop_pipe: Arc<PipePair>,
     inval_pipe: Arc<PipePair>,
-    inval_queue: Arc<Mutex<InvalQueue>>,
     reset_pending: Arc<AtomicBool>,
     telemetry: FsWorkerTelemetry,
     callbacks: Arc<HostCallbacks>,
     on_epoch_bump: Option<Arc<dyn Fn() + Send + Sync>>,
-    spawn_spec: Option<FsdSpawnSpec>,
-    child: Option<FsdChild>,
+    backend: FsBackend,
     tx_queue: VecDeque<GhfsDoorbell>,
     tx_partial_off: usize,
     tx_write_armed: bool,
-    inval_batch: Vec<InvalEvent>,
     rx_buf: [u8; 4096],
     rx_used: usize,
     in_flight: [Option<InFlightSlot>; KOSM_FS_DEPTH as usize],
@@ -139,10 +81,8 @@ pub(super) struct FsWorker {
     notify_head: u64,
     notify_acked_tail: u64,
     notify_epoch_floor: u64,
-    inval_prod: u64,
     host_restarts: u64,
-    // Unified restart rate-limiter and in-loop respawn deadline.
-    limiter: RestartLimiter,
+    // In-loop respawn / throttle cooldown deadline.
     respawn_at: Option<Instant>,
     restart_throttled: bool,
 }
@@ -152,38 +92,31 @@ impl FsWorker {
     pub(super) fn new(
         kq: FsKqueue,
         shm: Arc<PshmRegion>,
-        ctrl_shm: Arc<CtrlShmRegion>,
         ctrl_auth: FsCtrlAuthority,
         doorbells: Arc<[PipePair; KOSM_FS_NUM_QUEUES as usize]>,
         stop_pipe: Arc<PipePair>,
         inval_pipe: Arc<PipePair>,
-        inval_queue: Arc<Mutex<InvalQueue>>,
         reset_pending: Arc<AtomicBool>,
         telemetry: FsWorkerTelemetry,
         callbacks: Arc<HostCallbacks>,
         on_epoch_bump: Option<Arc<dyn Fn() + Send + Sync>>,
-        spawn_spec: Option<FsdSpawnSpec>,
-        child: Option<FsdChild>,
+        backend: FsBackend,
     ) -> Self {
         Self {
             kq,
             shm,
-            ctrl_shm,
             ctrl_auth,
             doorbells,
             stop_pipe,
             inval_pipe,
-            inval_queue,
             reset_pending,
             telemetry,
             callbacks,
             on_epoch_bump,
-            spawn_spec,
-            child,
+            backend,
             tx_queue: VecDeque::with_capacity(TX_QUEUE_CAP),
             tx_partial_off: 0,
             tx_write_armed: false,
-            inval_batch: Vec::with_capacity(64),
             rx_buf: [0u8; 4096],
             rx_used: 0,
             in_flight: [const { None }; KOSM_FS_DEPTH as usize],
@@ -193,9 +126,7 @@ impl FsWorker {
             notify_head: 0,
             notify_acked_tail: 0,
             notify_epoch_floor: 0,
-            inval_prod: 0,
             host_restarts: 0,
-            limiter: RestartLimiter::new(),
             respawn_at: None,
             restart_throttled: false,
         }
@@ -249,24 +180,34 @@ impl FsWorker {
                         if self.reset_pending.swap(false, Ordering::AcqRel) {
                             self.handle_host_reset();
                         }
-                        self.drain_inval_queue();
+                        self.drain_local_inval_queue();
                     }
                     TAG_FSD_REP => {
-                        let is_cur = self
-                            .child
-                            .as_ref()
-                            .is_some_and(|c| c.rep_rx.as_raw_fd() as libc::uintptr_t == ev.ident);
+                        let is_cur =
+                            self.backend.rep_rx_fd().is_some_and(|fd| fd as libc::uintptr_t == ev.ident);
                         if is_cur {
                             self.read_fsd_replies();
                         }
                     }
                     TAG_FSD_REQ => {
-                        let is_cur = self
-                            .child
-                            .as_ref()
-                            .is_some_and(|c| c.req_tx.as_raw_fd() as libc::uintptr_t == ev.ident);
+                        let is_cur =
+                            self.backend.req_tx_fd().is_some_and(|fd| fd as libc::uintptr_t == ev.ident);
                         if is_cur {
                             self.flush_tx_queue();
+                        }
+                    }
+                    TAG_SUP_SOCK => {
+                        let is_cur =
+                            self.backend.sup_sock_fd().is_some_and(|fd| fd as libc::uintptr_t == ev.ident);
+                        if is_cur {
+                            self.handle_supervisor_readable();
+                        }
+                    }
+                    TAG_SUP_SOCK_WR => {
+                        let is_cur =
+                            self.backend.sup_sock_fd().is_some_and(|fd| fd as libc::uintptr_t == ev.ident);
+                        if is_cur {
+                            self.flush_supervisor_tx();
                         }
                     }
                     _ => {}
@@ -278,22 +219,15 @@ impl FsWorker {
             }
         }
 
-        // Clean shutdown: detach FDs and terminate child without triggering crash recovery.
-        if let Some(child) = self.child.take() {
-            self.telemetry.current_fsd_pid.store(0, Ordering::Release);
-            self.kq.delete_read(child.rep_rx.as_raw_fd());
-            if self.tx_write_armed {
-                self.kq.delete_write(child.req_tx.as_raw_fd());
-                self.tx_write_armed = false;
-            }
-            child.terminate_and_reap();
-        }
+        // Clean shutdown: detach FDs and terminate local child without crash recovery.
+        let _ = self.teardown_active_fsd();
+        self.backend.detach_supervisor(&self.kq);
     }
 
     fn drain_req_ring(&mut self) {
         // Hold pending guest requests during brief normal respawn backoff; if the
-        // restart circuit-breaker is tripped, drain and reply with -ECONNRESET.
-        if self.child.is_none() && self.spawn_spec.is_some() && !self.restart_throttled {
+        // restart circuit-breaker is tripped or supervisor disconnected, drain with error.
+        if !self.backend.has_active_fsd() && self.backend.can_respawn() && !self.restart_throttled {
             return;
         }
 
@@ -327,7 +261,7 @@ impl FsWorker {
             let mut consumed = 0u64;
             while consumed < avail {
                 // Stop draining if tx_queue is full (wait for EVFILT_WRITE to free room).
-                if self.child.is_some() && self.tx_queue.len() >= TX_QUEUE_CAP {
+                if self.backend.has_active_fsd() && self.tx_queue.len() >= TX_QUEUE_CAP {
                     break;
                 }
 
@@ -336,8 +270,8 @@ impl FsWorker {
                 tail = tail.wrapping_add(1);
                 consumed += 1;
 
-                if self.child.is_none() {
-                    let err = if self.spawn_spec.is_some() { LINUX_ECONNRESET } else { LINUX_ENODEV };
+                if !self.backend.has_active_fsd() {
+                    let err = if self.backend.has_backend() { LINUX_ECONNRESET } else { LINUX_ENODEV };
                     self.push_error_reply(desc.token, desc.slot, err);
                     pushed_err_rep = true;
                     continue;
@@ -429,91 +363,93 @@ impl FsWorker {
         }
     }
 
-    fn drain_inval_queue(&mut self) {
-        self.inval_batch.clear();
-        let mut overflow = false;
-        if let Ok(mut q) = self.inval_queue.lock() {
-            overflow = q.overflow;
-            q.overflow = false;
-            while let Some(ev) = q.events.pop_front() {
-                self.inval_batch.push(ev);
-            }
-        }
-
-        if self.child.is_none() || (self.inval_batch.is_empty() && !overflow) {
-            self.inval_batch.clear();
-            return;
-        }
-
-        let ghfs_hdr = self.ctrl_shm.hdr();
-        let epoch = ghfs_hdr.host_epoch.load(Ordering::Acquire);
-        let mut need_full = overflow;
-        let mut queued_any = false;
-
-        for idx in 0..self.inval_batch.len() {
-            let consumed = ghfs_hdr.inval_consumed.load(Ordering::Acquire);
-            if self.inval_prod.wrapping_sub(consumed) >= u64::from(KOSM_FS_INVAL_RING) {
-                ghfs_hdr.inval_dropped.fetch_add(1, Ordering::Relaxed);
-                need_full = true;
-                break;
-            }
-            if self.tx_queue.len() >= TX_QUEUE_CAP {
-                need_full = true;
-                break;
-            }
-            let slot = (self.inval_prod % u64::from(KOSM_FS_INVAL_RING)) as u16;
-            let Some(dst) = self.ctrl_shm.inval_path_ptr(slot) else {
-                need_full = true;
-                break;
-            };
-            let ev = &self.inval_batch[idx];
-            let len = ev.path.len();
-            if len == 0 || len >= KOSM_FS_INVAL_PATH_MAX as usize {
-                need_full = true;
-                break;
-            }
-            // SAFETY: `dst` points to `KOSM_FS_INVAL_PATH_MAX` bytes in host-private
-            // `ctrl_shm` (never mapped into guest BAR 4) and `len + 1 <= 1024`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(ev.path.as_ptr(), dst, len);
-                *dst.add(len) = 0;
-            }
-            self.inval_prod = self.inval_prod.wrapping_add(1);
-
-            self.tx_queue.push_back(GhfsDoorbell {
-                token: epoch,
-                len: len as u32,
-                error: 0,
-                slot,
-                kind: GHFS_DB_INVAL,
-                flags: ev.flags,
-                aux: 0,
-            });
-            queued_any = true;
-        }
-        self.inval_batch.clear();
-
-        if need_full && self.tx_queue.len() < TX_QUEUE_CAP {
-            self.tx_queue.push_back(GhfsDoorbell {
-                token: epoch,
-                len: 0,
-                error: 0,
-                slot: 0,
-                kind: GHFS_DB_INVAL,
-                flags: GHFS_DB_FLAG_FULL_INVAL,
-                aux: 0,
-            });
-            queued_any = true;
-        }
-
-        if queued_any {
+    fn drain_local_inval_queue(&mut self) {
+        if self.backend.drain_local_inval_into(&mut self.tx_queue, TX_QUEUE_CAP) {
             fence(Ordering::Release);
             self.flush_tx_queue();
         }
     }
 
+    fn handle_supervisor_readable(&mut self) {
+        let mut drained = Vec::new();
+        if let FsBackend::Supervised { ref mut client, ref mut events, .. } = self.backend {
+            events.clear();
+            client.read_events(&self.kq, events);
+            std::mem::swap(&mut drained, events);
+        } else {
+            return;
+        }
+
+        let mut flush_fsd_tx = false;
+        let mut drain_reqs = false;
+
+        for ev in drained {
+            match ev {
+                SupervisorEvent::InvalReady(db) => {
+                    if self.backend.has_active_fsd() && self.tx_queue.len() < TX_QUEUE_CAP {
+                        self.tx_queue.push_back(db);
+                        flush_fsd_tx = true;
+                    }
+                }
+                SupervisorEvent::Spawned { pid, req_tx, rep_rx } => {
+                    let _ = self.teardown_active_fsd();
+                    if self.kq.add_read(rep_rx.as_raw_fd(), TAG_FSD_REP).is_ok() {
+                        if let FsBackend::Supervised { ref mut pipes, .. } = self.backend {
+                            *pipes = Some(ActivePipes { req_tx, rep_rx });
+                        }
+                        self.telemetry.current_fsd_pid.store(pid, Ordering::Release);
+                        self.telemetry.spawn_count.fetch_add(1, Ordering::AcqRel);
+                        self.restart_throttled = false;
+                        self.respawn_at = None;
+                        self.restore_guest_headers();
+                        drain_reqs = true;
+                    }
+                }
+                SupervisorEvent::Throttled { retry_after_ms } => {
+                    self.restart_throttled = true;
+                    self.respawn_at = Some(Instant::now() + Duration::from_millis(retry_after_ms.max(1)));
+                    drain_reqs = true;
+                }
+                SupervisorEvent::Disconnected => {
+                    self.handle_supervisor_disconnect();
+                    drain_reqs = true;
+                    flush_fsd_tx = false;
+                }
+            }
+        }
+
+        if drain_reqs {
+            self.drain_req_ring();
+        }
+        if flush_fsd_tx && self.backend.has_active_fsd() {
+            fence(Ordering::Release);
+            self.flush_tx_queue();
+        }
+    }
+
+    fn flush_supervisor_tx(&mut self) {
+        let alive = match self.backend {
+            FsBackend::Supervised { ref mut client, .. } => client.flush_tx(&self.kq, TAG_SUP_SOCK_WR),
+            FsBackend::Local { .. } => true,
+        };
+        if !alive {
+            self.handle_supervisor_disconnect();
+            self.drain_req_ring();
+        }
+    }
+
+    fn handle_supervisor_disconnect(&mut self) {
+        let _ = self.teardown_active_fsd();
+        let failed = self.fail_all_in_flight(LINUX_ECONNRESET);
+        self.restart_throttled = true;
+        self.respawn_at = None;
+        if failed {
+            self.signal_rep_irq(true);
+        }
+    }
+
     fn flush_tx_queue(&mut self) {
-        let Some(tx_fd) = self.child.as_ref().map(|c| c.req_tx.as_raw_fd()) else {
+        let Some(tx_fd) = self.backend.req_tx_fd() else {
             return;
         };
 
@@ -537,7 +473,7 @@ impl FsWorker {
     }
 
     fn read_fsd_replies(&mut self) {
-        let Some(rx_fd) = self.child.as_ref().map(|c| c.rep_rx.as_raw_fd()) else {
+        let Some(rx_fd) = self.backend.rep_rx_fd() else {
             return;
         };
 
@@ -685,10 +621,8 @@ impl FsWorker {
         if used >= u64::from(KOSM_FS_RING_CAPACITY) {
             // Guest notify ring full: release the host-private notify slot immediately
             // so fsd does not stall permanently, and count the drop.
-            let ghfs_hdr = self.ctrl_shm.hdr();
-            ghfs_hdr.notify_consumed.fetch_add(1, Ordering::Release);
-            ghfs_hdr.notify_dropped.fetch_add(1, Ordering::Relaxed);
             notify_hdr.prod_full.fetch_add(1, Ordering::Relaxed);
+            self.credit_notify(1, 1);
             return true;
         }
 
@@ -709,6 +643,12 @@ impl FsWorker {
         notify_hdr.prod_kicks.fetch_add(1, Ordering::Relaxed);
         *pushed_notify = true;
         true
+    }
+
+    fn credit_notify(&mut self, credit: u64, dropped: u64) {
+        if !self.backend.credit_notify(&self.kq, TAG_SUP_SOCK_WR, credit, dropped) {
+            self.handle_supervisor_disconnect();
+        }
     }
 
     fn sync_notify_consumed(&mut self) {
@@ -733,8 +673,8 @@ impl FsWorker {
         };
         if next.wrapping_sub(effective_start) < u64::MAX / 2 {
             let credit = next.wrapping_sub(effective_start);
-            if credit > 0 && self.child.is_some() {
-                self.ctrl_shm.hdr().notify_consumed.fetch_add(credit, Ordering::Release);
+            if credit > 0 && self.backend.has_active_fsd() {
+                self.credit_notify(credit, 0);
             }
         }
     }
@@ -810,28 +750,30 @@ impl FsWorker {
         restore_fs_ring_headers(&self.shm, self.req_tail, self.rep_head, self.notify_head);
     }
 
-    fn teardown_child(&mut self) -> Option<Duration> {
-        let child = self.child.take()?;
+    fn teardown_active_fsd(&mut self) -> Option<Duration> {
+        let (rep_fd, req_fd) = (self.backend.rep_rx_fd()?, self.backend.req_tx_fd()?);
         self.telemetry.current_fsd_pid.store(0, Ordering::Release);
-        let uptime = child.started_at.elapsed();
-        self.kq.delete_read(child.rep_rx.as_raw_fd());
+        self.kq.delete_read(rep_fd);
         if self.tx_write_armed {
-            self.kq.delete_write(child.req_tx.as_raw_fd());
+            self.kq.delete_write(req_fd);
             self.tx_write_armed = false;
         }
         self.tx_queue.clear();
         self.tx_partial_off = 0;
         self.rx_used = 0;
-        child.terminate_and_reap();
-        Some(uptime)
+
+        self.backend.drop_active_child()
     }
 
-    fn schedule_respawn(&mut self, immediate_if_clear: bool) {
-        if self.spawn_spec.is_none() || self.respawn_at.is_some() {
+    fn schedule_local_respawn(&mut self, immediate_if_clear: bool) {
+        if self.respawn_at.is_some() {
             return;
         }
         let now = Instant::now();
-        match self.limiter.schedule_restart(now, immediate_if_clear) {
+        let Some(decision) = self.backend.schedule_local_restart(now, immediate_if_clear) else {
+            return;
+        };
+        match decision {
             RestartDecision::Now => {
                 self.restart_throttled = false;
                 self.try_respawn_child();
@@ -847,35 +789,45 @@ impl FsWorker {
         }
     }
 
-    fn handle_host_reset(&mut self) {
-        if let Some(uptime) = self.teardown_child() {
-            self.limiter.note_uptime(uptime);
+    fn request_supervised_respawn(&mut self, reason: u64) {
+        if !self.backend.request_supervised_respawn(&self.kq, TAG_SUP_SOCK_WR, reason) {
+            self.handle_supervisor_disconnect();
         }
-        let _ = self.fail_all_in_flight(LINUX_ECONNRESET);
+    }
 
-        self.ctrl_shm.reset_for_restart();
-        self.inval_prod = 0;
+    fn handle_host_reset(&mut self) {
+        let uptime = self.teardown_active_fsd();
+        let _ = self.fail_all_in_flight(LINUX_ECONNRESET);
         self.notify_epoch_floor = self.notify_head;
+        self.backend.reset_local_state(uptime);
         self.restore_guest_headers();
 
-        if self.child.is_none() {
-            self.schedule_respawn(true);
+        match self.backend {
+            FsBackend::Local { .. } => {
+                if !self.backend.has_active_fsd() {
+                    self.schedule_local_respawn(true);
+                }
+            }
+            FsBackend::Supervised { .. } => {
+                if !self.restart_throttled {
+                    self.respawn_at = None;
+                }
+                self.request_supervised_respawn(RESPAWN_REASON_RESET);
+            }
         }
+
         self.signal_rep_irq(true);
         self.callbacks.raise_msix(u32::from(KOSM_BUS_MSIX_ADMIN));
     }
 
     fn handle_fsd_crash(&mut self) {
-        let uptime = self.teardown_child().unwrap_or_default();
-        self.limiter.note_uptime(uptime);
+        let uptime = self.teardown_active_fsd().unwrap_or_default();
         let _ = self.fail_all_in_flight(LINUX_ECONNRESET);
-
-        self.ctrl_shm.reset_for_restart();
-        self.inval_prod = 0;
         self.notify_epoch_floor = self.notify_head;
 
         self.host_restarts = self.host_restarts.wrapping_add(1);
         self.telemetry.fsd_epoch.fetch_add(1, Ordering::AcqRel);
+        self.backend.reset_local_state(Some(uptime));
         self.restore_guest_headers();
 
         if let Some(ref hook) = self.on_epoch_bump {
@@ -886,102 +838,57 @@ impl FsWorker {
         self.signal_rep_irq(true);
         self.callbacks.raise_msix(u32::from(KOSM_BUS_MSIX_ADMIN));
 
-        self.schedule_respawn(false);
+        match self.backend {
+            FsBackend::Local { .. } => self.schedule_local_respawn(false),
+            FsBackend::Supervised { .. } => self.request_supervised_respawn(RESPAWN_REASON_CRASH),
+        }
     }
 
     fn try_respawn_child(&mut self) {
         self.respawn_at = None;
-        let Some(ref spec) = self.spawn_spec else {
-            return;
-        };
-        let now = Instant::now();
-        if let Some(wait) = self.limiter.throttle_remaining(now) {
-            self.restart_throttled = true;
-            self.respawn_at = Some(now + wait);
-            return;
-        }
+        match self.backend {
+            FsBackend::Supervised { .. } => {
+                self.request_supervised_respawn(RESPAWN_REASON_CRASH);
+            }
+            FsBackend::Local { ref ctrl_shm, ref spawn_spec, ref mut child, ref mut limiter, .. } => {
+                let Some(spec) = spawn_spec.clone() else {
+                    return;
+                };
+                let now = Instant::now();
+                if let Some(wait) = limiter.throttle_remaining(now) {
+                    self.restart_throttled = true;
+                    self.respawn_at = Some(now + wait);
+                    return;
+                }
 
-        self.ctrl_shm.reset_for_restart();
-        self.restore_guest_headers();
-        self.limiter.record_spawn(now);
+                ctrl_shm.reset_for_restart();
+                let ctrl_fd = ctrl_shm.as_raw_fd();
+                limiter.record_spawn(now);
 
-        match FsdChild::spawn(spec, self.shm.as_raw_fd(), self.ctrl_shm.as_raw_fd()) {
-            Ok(child) => {
-                if self.kq.add_read(child.rep_rx.as_raw_fd(), TAG_FSD_REP).is_ok() {
-                    self.telemetry.current_fsd_pid.store(child.pid(), Ordering::Release);
-                    self.telemetry.spawn_count.fetch_add(1, Ordering::AcqRel);
-                    self.restart_throttled = false;
-                    self.child = Some(child);
-                    // Immediately serve any queued requests (such as fresh FUSE_INIT)
-                    // and any accumulated host FSEvents invalidations.
-                    self.drain_req_ring();
-                    self.drain_inval_queue();
-                } else {
-                    child.terminate_and_reap();
-                    self.schedule_respawn(false);
+                let spawn_res = FsdChild::spawn(&spec, self.shm.as_raw_fd(), ctrl_fd);
+                match spawn_res {
+                    Ok(new_child) => {
+                        if self.kq.add_read(new_child.rep_rx.as_raw_fd(), TAG_FSD_REP).is_ok() {
+                            let pid = new_child.pid();
+                            *child = Some(new_child);
+                            self.telemetry.current_fsd_pid.store(pid, Ordering::Release);
+                            self.telemetry.spawn_count.fetch_add(1, Ordering::AcqRel);
+                            self.restart_throttled = false;
+                            self.restore_guest_headers();
+                            // Immediately serve any queued requests (such as fresh FUSE_INIT)
+                            // and any accumulated host FSEvents invalidations.
+                            self.drain_req_ring();
+                            self.drain_local_inval_queue();
+                        } else {
+                            new_child.terminate_and_reap();
+                            self.schedule_local_respawn(false);
+                        }
+                    }
+                    Err(_) => {
+                        self.schedule_local_respawn(false);
+                    }
                 }
             }
-            Err(_) => {
-                self.schedule_respawn(false);
-            }
         }
-    }
-}
-
-#[cfg(test)]
-mod batch_tests {
-    use super::*;
-
-    #[test]
-    fn flush_doorbell_queue_batches_32_entries_into_single_write_and_handles_partial() {
-        let pipe = PipePair::new().unwrap();
-        let mut q: VecDeque<GhfsDoorbell> = (0..32u64)
-            .map(|i| GhfsDoorbell {
-                token: 100 + i,
-                len: 64 + i as u32,
-                error: 0,
-                slot: i as u16,
-                kind: GHFS_DB_REQ,
-                flags: 0,
-                aux: i as u32,
-            })
-            .collect();
-        let mut partial = 0usize;
-        let (outcome, syscalls) = flush_doorbell_queue(pipe.write_fd(), &mut q, &mut partial);
-        assert_eq!(outcome, TxFlushOutcome::Done);
-        assert_eq!(syscalls, 1, "32 doorbells (768 B) must flush in 1 contiguous write()");
-        assert!(q.is_empty());
-        assert_eq!(partial, 0);
-
-        let mut got = [0u8; 32 * DOORBELL_BYTES];
-        // SAFETY: reading 768 bytes from pipe read end.
-        let n = unsafe { libc::read(pipe.read_fd(), got.as_mut_ptr().cast(), got.len()) };
-        assert_eq!(n as usize, got.len());
-        for i in 0..32usize {
-            let mut db = GhfsDoorbell::default();
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    got.as_ptr().add(i * DOORBELL_BYTES),
-                    (&mut db as *mut GhfsDoorbell).cast::<u8>(),
-                    DOORBELL_BYTES,
-                );
-            }
-            assert_eq!(db.token, 100 + i as u64);
-            assert_eq!(db.slot, i as u16);
-        }
-
-        // Partial offset resume across 3 entries writes exact remaining 62 bytes in 1 syscall.
-        for i in 0..3u64 {
-            q.push_back(GhfsDoorbell { token: 500 + i, len: 40, slot: i as u16, ..Default::default() });
-        }
-        partial = 10;
-        let (outcome2, syscalls2) = flush_doorbell_queue(pipe.write_fd(), &mut q, &mut partial);
-        assert_eq!(outcome2, TxFlushOutcome::Done);
-        assert_eq!(syscalls2, 1);
-        assert!(q.is_empty());
-        assert_eq!(partial, 0);
-        let mut rem = [0u8; 3 * DOORBELL_BYTES];
-        let n2 = unsafe { libc::read(pipe.read_fd(), rem.as_mut_ptr().cast(), rem.len()) };
-        assert_eq!(n2 as usize, 3 * DOORBELL_BYTES - 10);
     }
 }

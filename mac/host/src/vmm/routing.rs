@@ -3,6 +3,7 @@
 
 use super::VmmKind;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 /// Environment variable overriding the per-machine `vmm` preference (`qemu`, `native`,
 /// `guesthouse-vmm`, or `auto`).
@@ -62,15 +63,17 @@ pub struct VmmRoutingContext {
     pub is_bridged_net: bool,
     /// True when networking is disabled (`NetworkMode::None`) rather than NAT (supported natively via `--no-net 1`).
     pub is_offline_net: bool,
-    /// True when an installer ISO, answer disc, manual serial installer, or direct `-kernel` boot is attached.
+    /// True when an installer ISO, answer disc, manual serial installer, or direct `-kernel` boot
+    /// is attached (supported natively via AHCI ATAPI, `--kernel`/`--initrd`, and `--serial-sock`).
     pub is_installer: bool,
-    /// True when a removable CD-ROM ISO (`disc`) or USB stick (`stick`) is attached.
+    /// True when a removable CD-ROM ISO (`disc`) or USB stick (`stick`) is attached (supported
+    /// natively via AHCI ATAPI `--cdrom` and `--disk-spec`).
     pub has_cdrom_disc: bool,
     /// True when a legacy 9p shared folder (`ShareWay::Virtio9p`) is configured.
     pub has_legacy_9p_share: bool,
     /// True when legacy PVG graphics (non-Kosmodrom) is required.
     pub has_legacy_pvg: bool,
-    /// True when vTPM 2.0 (`swtpm`) is enabled (auto-routes to QEMU; supported natively via `--tpm-socket`).
+    /// True when vTPM 2.0 (`swtpm`) is enabled (supported natively via `--tpm-socket`).
     pub has_tpm: bool,
     /// True when any extra disk is configured `read_only = true` (supported natively via `--disk-spec`).
     pub has_readonly_extra_disk: bool,
@@ -82,12 +85,35 @@ pub struct VmmRoutingContext {
     pub has_mcp_control: bool,
     /// True when Kosm-Bus is explicitly disabled (`GUESTHOUSE_KOSM_BUS=0`), leaving `guesthouse-vmm` without input/streams.
     pub kosm_bus_disabled: bool,
+    /// True when a Windows guest has Kosm-Bus input drivers ready (marker file, qualifying
+    /// `driver-version.txt`, or unattended answer-disc install), enabling safe `vmm=auto` routing.
+    pub windows_kosm_bus_ready: bool,
 }
 
 /// Alias describing native `guesthouse-vmm` auto-routing eligibility inputs.
 pub type VmmEligibility = VmmRoutingContext;
 
 impl VmmRoutingContext {
+    /// Machine-folder marker file indicating that Windows Kosm-Bus input drivers
+    /// (`kosmbus.sys` + `kosminput.sys`) are installed inside the guest.
+    pub const WINDOWS_KOSM_BUS_MARKER: &'static str = "kosm-bus-ready";
+
+    /// Minimum Windows guest driver package version (`driver-version.txt`) known to bundle
+    /// Kosm-Bus input drivers for safe `vmm=auto` promotion.
+    pub const MIN_WINDOWS_KOSM_BUS_DRIVER: &'static str = "0.4.0";
+
+    /// Returns whether `machine_folder` indicates an installed Windows guest has Kosm-Bus input
+    /// drivers ready (via [`Self::WINDOWS_KOSM_BUS_MARKER`] or `driver-version.txt` at or above
+    /// [`Self::MIN_WINDOWS_KOSM_BUS_DRIVER`]).
+    pub fn windows_kosm_bus_installed(machine_folder: &Path) -> bool {
+        if machine_folder.join(Self::WINDOWS_KOSM_BUS_MARKER).is_file() {
+            return true;
+        }
+        crate::driver_version::reported_version(machine_folder).is_some_and(|version| {
+            !guesthouse_update_check::newer(Self::MIN_WINDOWS_KOSM_BUS_DRIVER, &version)
+        })
+    }
+
     /// Explains why `"vmm": "auto"` routes this launch to QEMU, or returns `None` when
     /// eligible for native `guesthouse-vmm`.
     pub fn auto_fallback_reason(&self) -> Option<&'static str> {
@@ -95,30 +121,22 @@ impl VmmRoutingContext {
             Some("guesthouse-vmm requires an Apple Silicon (arm64) host")
         } else if !self.native_available {
             Some("guesthouse-vmm is not available on this host")
-        } else if self.is_windows {
+        } else if self.is_windows && !self.windows_kosm_bus_ready {
             Some(
-                "windows defaults to qemu in auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
+                "windows guest requires kosm-bus input drivers for auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
             )
-        } else if !self.is_linux {
+        } else if !self.is_linux && !self.is_windows {
             Some(
-                "non-linux guests default to qemu in auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
+                "non-linux/windows guests default to qemu in auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
             )
         } else if self.has_usb_host {
             Some("host USB passthrough requires qemu")
         } else if self.is_bridged_net {
             Some("vmnet-bridged networking requires qemu")
-        } else if self.is_installer {
-            Some("installer media requires qemu")
-        } else if self.has_cdrom_disc {
-            Some("removable disc or USB stick defaults to qemu in auto mode")
         } else if self.has_legacy_9p_share {
             Some("virtio-9p shared folder requires qemu")
         } else if self.has_legacy_pvg {
             Some("legacy PVG graphics requires qemu")
-        } else if self.has_tpm {
-            Some(
-                "vTPM 2.0 defaults to qemu in auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
-            )
         } else if self.kosm_bus_disabled {
             Some(
                 "Kosm-Bus is disabled (GUESTHOUSE_KOSM_BUS=0); guesthouse-vmm requires Kosm-Bus for input and streams",
@@ -134,8 +152,9 @@ impl VmmRoutingContext {
     }
 
     /// Returns why explicit native `guesthouse-vmm` cannot satisfy this launch, or `None` when
-    /// native execution is supported (including Windows 11 ARM64 with NVMe, ACPI, SMBIOS,
-    /// Kosm-Bus, PVG-Host, and `swtpm` vTPM 2.0).
+    /// native execution is supported (including installers, removable media, Linux cloud/direct
+    /// kernel boot, and Windows 11 ARM64 with NVMe, ACPI, SMBIOS, Kosm-Bus, PVG-Host, WebDAV, and
+    /// `swtpm` vTPM 2.0).
     pub fn native_blocker(&self) -> Option<&'static str> {
         if self.is_unsupported_arch {
             Some("guesthouse-vmm requires an Apple Silicon (arm64) host.")
@@ -145,10 +164,6 @@ impl VmmRoutingContext {
             Some("Host USB passthrough requires QEMU; guesthouse-vmm does not support usb-host.")
         } else if self.is_bridged_net {
             Some("Bridged networking requires QEMU; guesthouse-vmm supports NAT networking only.")
-        } else if self.is_installer {
-            Some(
-                "Installer ISO and direct kernel boot require QEMU; guesthouse-vmm boots installed disks only.",
-            )
         } else if self.has_legacy_9p_share {
             Some(
                 "VirtIO-9p shared folders require QEMU. Enable VirtIO-FS to share a folder with guesthouse-vmm.",
@@ -169,11 +184,12 @@ impl VmmRoutingContext {
         let has_readonly_extra_disk = launch.extra_disks.iter().any(|d| d.read_only);
         let has_nvme_extra_disk =
             launch.extra_disks.iter().any(|d| d.controller == crate::extra_disks::DiskController::Nvme);
+        let is_windows = launch.kind == crate::launch::WINDOWS;
         Self {
             native_available,
             is_unsupported_arch: !cfg!(target_arch = "aarch64"),
             is_linux: launch.kind == crate::launch::LINUX,
-            is_windows: launch.kind == crate::launch::WINDOWS,
+            is_windows,
             has_usb_host,
             is_bridged_net: launch.network.mode == crate::network::NetworkMode::Bridged,
             is_offline_net: launch.network.mode == crate::network::NetworkMode::None,
@@ -190,6 +206,7 @@ impl VmmRoutingContext {
             has_remote_view: false,
             has_mcp_control: false,
             kosm_bus_disabled: false,
+            windows_kosm_bus_ready: is_windows && launch.answer_disc.is_some(),
         }
     }
 
@@ -207,6 +224,9 @@ impl VmmRoutingContext {
             && !machine.shared_folder_virtiofs
         {
             ctx.has_legacy_9p_share = true;
+        }
+        if ctx.is_windows && !ctx.windows_kosm_bus_ready && !ctx.is_installer {
+            ctx.windows_kosm_bus_ready = Self::windows_kosm_bus_installed(Path::new(&machine.folder));
         }
         ctx.has_remote_view = machine.remote_view;
         ctx.has_mcp_control = machine.allow_mcp;

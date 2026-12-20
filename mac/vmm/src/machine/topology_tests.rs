@@ -437,3 +437,127 @@ fn disk_spec_cli_parsing_and_mixed_ro_nvme_virtio_pci_topology() {
         assert!(MachineConfig::parse_args(args).is_err(), "--disk-spec {bad} must fail");
     }
 }
+
+#[test]
+fn wave3b_cli_flags_ahci_slot_plan_bootorder_and_supervisor_validation() {
+    use std::sync::Arc;
+
+    use crate::gic::FakeIrqSink;
+    use crate::layout::{HOST_PAGE_SIZE, INTID_PCIE_INTA, RAM_BASE};
+    use crate::mem::GuestMemory;
+    use crate::pci::ecam::PciEcamDevice;
+    use crate::pci::{PciBus, PciHostBridge};
+
+    let dir = tempfile::tempdir().unwrap();
+    let iso0 = dir.path().join("installer.iso");
+    let iso1 = dir.path().join("answers.iso");
+    std::fs::write(&iso0, vec![0x11u8; 4096]).unwrap();
+    std::fs::write(&iso1, vec![0x22u8; 4096]).unwrap();
+
+    // 1. Windows installer with primary disk, stick extra disk, --cdrom, --answer-disc, --boot-order cd,hd
+    let CliParseOutcome::Run(cfg) = MachineConfig::parse_args([
+        "--guest",
+        "windows",
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--disk",
+        "/vm/disk.img",
+        "--disk-spec",
+        r#"{"path":"/vm/stick.img","read_only":false,"controller":"nvme","serial":"stick"}"#,
+        "--cdrom",
+        iso0.to_str().unwrap(),
+        "--answer-disc",
+        iso1.to_str().unwrap(),
+        "--boot-order",
+        "cd,hd",
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(cfg.cdrom.as_deref(), Some(iso0.as_path()));
+    assert_eq!(cfg.answer_disc.as_deref(), Some(iso1.as_path()));
+    assert_eq!(cfg.boot_order, Some(BootOrder::CdHd));
+
+    // AHCI must sit AFTER permanent devices + extra disks and never collide with Windows pvg_slot=0x06.
+    let plan = PciSlotPlan::from_config(&cfg).unwrap();
+    assert_eq!(plan.pvg_slot, 6);
+    assert_eq!(plan.primary_disk_bdf, Some(PciBdf::new(0, 2, 0)));
+    assert_eq!(plan.extra_disk_bdfs, vec![PciBdf::new(0, 7, 0)]);
+    assert_eq!(plan.ahci_bdf, Some(PciBdf::new(0, 8, 0)));
+
+    // Attach AhciPci on the planned slot and verify PCI ECAM vendor/device ID (8086:2922) + OFW paths.
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+    let irq = Arc::new(FakeIrqSink::new());
+    let ahci_bdf = plan.ahci_bdf.unwrap();
+    let ahci = Arc::new(
+        crate::pci::AhciPci::new(
+            crate::pci::AhciConfig {
+                bdf: ahci_bdf,
+                intx_intid: INTID_PCIE_INTA + (u32::from(ahci_bdf.dev) % 4),
+                ports: vec![cfg.cdrom.clone(), cfg.answer_disc.clone()],
+            },
+            Arc::clone(&mem),
+            Arc::clone(&irq) as Arc<dyn crate::traits::IrqSink>,
+        )
+        .unwrap(),
+    );
+    let bus = Arc::new(PciBus::new());
+    bus.add_device(Arc::new(PciHostBridge::new())).unwrap();
+    bus.add_device(ahci).unwrap();
+    let ecam = bus.ecam_device();
+    assert_eq!(ecam.read(PciEcamDevice::encode_offset(ahci_bdf, 0x00), 4), 0x2922_8086);
+    assert_eq!(
+        crate::devices::fw_cfg::ofw_pci_sata_path(ahci_bdf, 0),
+        "/pci@i0cf8/pci8086,2922@8/drive@0/disk@0"
+    );
+    assert_eq!(
+        crate::devices::fw_cfg::ofw_pci_nvme_path(plan.primary_disk_bdf.unwrap(), 1),
+        "/pci@i0cf8/nvme@2/namespace@1"
+    );
+
+    // 2. Direct Linux boot + interactive serial socket (omits default console.log) + supervisor-backed Kosm-FS.
+    let CliParseOutcome::Run(linux_cfg) = MachineConfig::parse_args([
+        "--run-dir",
+        "/tmp/run-w3b",
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--kernel",
+        "/iso/vmlinuz",
+        "--initrd",
+        "/iso/initrd",
+        "--append",
+        "autoinstall console=ttyAMA0",
+        "--serial-sock",
+        "/tmp/run-w3b/serial.sock",
+        "--no-net",
+        "1",
+        "--kosm-bus",
+        "input+fs",
+        "--fs-supervisor-sock",
+        "/tmp/run-w3b/fsd-sup.sock",
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(linux_cfg.resolved_console_log(), None);
+    assert_eq!(linux_cfg.serial_sock.as_deref(), Some(Path::new("/tmp/run-w3b/serial.sock")));
+    assert_eq!(linux_cfg.fs_supervisor_sock.as_deref(), Some(Path::new("/tmp/run-w3b/fsd-sup.sock")));
+    assert_eq!(
+        crate::sandbox::check_strict_eligibility(&linux_cfg, linux_cfg.fs_supervisor_sock.is_some()),
+        Ok(())
+    );
+
+    // 3. Validation rejects orphaned --initrd / --append and bad --boot-order.
+    let base = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
+    for extra in
+        [vec!["--initrd", "/iso/initrd"], vec!["--append", "console=ttyAMA0"], vec!["--boot-order", "net,hd"]]
+    {
+        let mut args: Vec<&str> = base.to_vec();
+        args.extend(extra);
+        assert!(MachineConfig::parse_args(args).is_err());
+    }
+}

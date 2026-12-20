@@ -61,7 +61,7 @@ fn locate_qemu_include() -> Option<PathBuf> {
     None
 }
 
-fn compile_real_fsd(out_dir: &Path, poison_slot: bool) -> PathBuf {
+pub(super) fn compile_real_fsd(out_dir: &Path, poison_slot: bool) -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let src = manifest.join("../../qemu/mac/virtiofs/guesthouse-fsd.c");
     assert!(src.is_file(), "guesthouse-fsd.c not found at {}", src.display());
@@ -80,7 +80,7 @@ fn compile_real_fsd(out_dir: &Path, poison_slot: bool) -> PathBuf {
     bin
 }
 
-fn fuse_init_payload() -> [u8; 16] {
+pub(super) fn fuse_init_payload() -> [u8; 16] {
     let mut b = [0u8; 16];
     b[0..4].copy_from_slice(&7u32.to_le_bytes()); // major
     b[4..8].copy_from_slice(&35u32.to_le_bytes()); // minor
@@ -90,7 +90,7 @@ fn fuse_init_payload() -> [u8; 16] {
     b
 }
 
-fn fuse_io_payload(fh: u64, offset: u64, size: u32, flags: u32) -> [u8; 40] {
+pub(super) fn fuse_io_payload(fh: u64, offset: u64, size: u32, flags: u32) -> [u8; 40] {
     let mut b = [0u8; 40];
     b[0..8].copy_from_slice(&fh.to_le_bytes());
     b[8..16].copy_from_slice(&offset.to_le_bytes());
@@ -99,7 +99,7 @@ fn fuse_io_payload(fh: u64, offset: u64, size: u32, flags: u32) -> [u8; 40] {
     b
 }
 
-fn fuse_create_payload(flags: u32, mode: u32, name: &[u8]) -> Vec<u8> {
+pub(super) fn fuse_create_payload(flags: u32, mode: u32, name: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(16 + name.len() + 1);
     v.extend_from_slice(&flags.to_le_bytes());
     v.extend_from_slice(&mode.to_le_bytes());
@@ -110,7 +110,7 @@ fn fuse_create_payload(flags: u32, mode: u32, name: &[u8]) -> Vec<u8> {
     v
 }
 
-fn fuse_mkdir_payload(mode: u32, name: &[u8]) -> Vec<u8> {
+pub(super) fn fuse_mkdir_payload(mode: u32, name: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(8 + name.len() + 1);
     v.extend_from_slice(&mode.to_le_bytes());
     v.extend_from_slice(&0u32.to_le_bytes());
@@ -125,7 +125,7 @@ fn fuse_open_payload(flags: u32) -> [u8; 8] {
     b
 }
 
-fn fuse_release_payload(fh: u64) -> [u8; 24] {
+pub(super) fn fuse_release_payload(fh: u64) -> [u8; 24] {
     let mut b = [0u8; 24];
     b[0..8].copy_from_slice(&fh.to_le_bytes());
     b
@@ -141,7 +141,7 @@ fn fuse_rename_payload(newdir: u64, src: &[u8], dst: &[u8]) -> Vec<u8> {
     v
 }
 
-fn fuse_rpc(
+pub(super) fn fuse_rpc(
     svc: &FsService,
     view: &MappedFs,
     slot: u16,
@@ -161,7 +161,7 @@ fn fuse_rpc(
     (rep.error, body)
 }
 
-fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+pub(super) fn read_u64_le(buf: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
 }
 
@@ -183,6 +183,7 @@ fn start_service(
         project,
         noflush: true,
         quarantine: false,
+        fs_supervisor_socket: None,
     };
     let svc = FsService::start(
         work,
@@ -196,7 +197,7 @@ fn start_service(
     (svc, msix)
 }
 
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+pub(super) fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 

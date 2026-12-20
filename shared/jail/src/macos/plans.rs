@@ -1,7 +1,27 @@
 //! The plans of the Mac's helpers that are known in full.
 
 use super::{Access, Place, Plan, Rule, Services};
+use std::io;
 use std::path::{Path, PathBuf};
+
+/// Strict Seatbelt plan for `guesthouse-vmm`: starts from [`Plan::nothing`] (`(deny default)` —
+/// no network, no process execution/forking, no Mach service lookups, and no general filesystem
+/// reads or writes) and grants only exact `file-write-unlink` rules for each path in
+/// `unlink_paths` (such as `<run_dir>/vmm.sock` and `<run_dir>/vmm.pid`).
+///
+/// Each path is resolved via [`super::resolve`] so parent directory symlinks (such as `/tmp` ->
+/// `/private/tmp`) are canonicalized even if the leaf file does not exist yet or is a Unix socket.
+pub fn vmm_strict(unlink_paths: &[&Path]) -> io::Result<Plan> {
+    let mut rules = Vec::with_capacity(unlink_paths.len());
+    for path in unlink_paths {
+        let resolved = super::resolve(path)?;
+        let rule = Rule::allow(Access::Unlink, Place::Exactly(resolved));
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    Ok(Plan { rules, ..Plan::nothing() })
+}
 
 /// The keeper of the graphics process: it binds its socket before it goes in, and after that it
 /// only accepts on that socket, passes on the descriptors it holds, looks whether QEMU's socket has
@@ -161,5 +181,46 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k.starts_with("PATH") && v == bundle.as_os_str().as_encoded_bytes())
         );
+    }
+
+    #[test]
+    fn vmm_strict_starts_from_nothing_and_resolves_unlink_paths() {
+        let empty = vmm_strict(&[]).unwrap();
+        assert_eq!(empty, Plan::nothing());
+        assert_eq!(empty.profile().text, "(version 1)\n(deny default)\n");
+
+        let dir = std::env::temp_dir().join(format!("gh-jail-vmm-strict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real_dir = std::fs::canonicalize(&dir).unwrap();
+        let sock = dir.join("vmm.sock");
+        let pid = dir.join("vmm.pid");
+        let dup_pid = real_dir.join("vmm.pid");
+
+        let plan = vmm_strict(&[sock.as_path(), pid.as_path(), dup_pid.as_path()]).unwrap();
+        assert!(!plan.network);
+        assert!(!plan.programs);
+        assert!(!plan.others);
+        assert!(!plan.metal);
+        assert!(!plan.video_decode);
+        assert_eq!(plan.services, Services::None);
+        assert_eq!(plan.rules.len(), 2);
+
+        let profile = plan.profile();
+        assert_eq!(
+            profile.text,
+            "(version 1)\n(deny default)\n\
+             (allow file-write-unlink (literal (param \"PATH0\")))\n\
+             (allow file-write-unlink (literal (param \"PATH1\")))\n"
+        );
+        assert_eq!(
+            profile.parameters,
+            [
+                ("PATH0".to_owned(), real_dir.join("vmm.sock").as_os_str().as_encoded_bytes().to_vec()),
+                ("PATH1".to_owned(), real_dir.join("vmm.pid").as_os_str().as_encoded_bytes().to_vec()),
+            ]
+        );
+        assert!(vmm_strict(&[Path::new("relative/vmm.sock")]).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

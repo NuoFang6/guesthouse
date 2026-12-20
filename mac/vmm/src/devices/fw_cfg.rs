@@ -8,11 +8,19 @@
 //! - `+0x10` DMA register (64-bit big-endian read returns `"QEMU CFG"`, 64-bit BE write or
 //!   split 32-bit BE writes to `+0x10` high then `+0x14` low trigger DMA).
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::Path;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Mutex};
 
 use crate::mem::GuestMemory;
+use crate::pci::PciBdf;
 use crate::traits::MmioDevice;
 
 // Standard QEMU fw_cfg selectors.
@@ -20,10 +28,25 @@ pub const FW_CFG_SIGNATURE: u16 = 0x0000;
 pub const FW_CFG_ID: u16 = 0x0001;
 pub const FW_CFG_NOGRAPHIC: u16 = 0x0004;
 pub const FW_CFG_NB_CPUS: u16 = 0x0005;
+pub const FW_CFG_KERNEL_SIZE: u16 = 0x0008;
+pub const FW_CFG_INITRD_SIZE: u16 = 0x000b;
 pub const FW_CFG_BOOT_MENU: u16 = 0x000e;
 pub const FW_CFG_MAX_CPUS: u16 = 0x000f;
+pub const FW_CFG_KERNEL_DATA: u16 = 0x0011;
+pub const FW_CFG_INITRD_DATA: u16 = 0x0012;
+pub const FW_CFG_CMDLINE_SIZE: u16 = 0x0014;
+pub const FW_CFG_CMDLINE_DATA: u16 = 0x0015;
+pub const FW_CFG_SETUP_SIZE: u16 = 0x0016;
+pub const FW_CFG_SETUP_DATA: u16 = 0x0017;
 pub const FW_CFG_FILE_DIR: u16 = 0x0019;
 pub const FW_CFG_FILE_FIRST: u16 = 0x0020;
+
+/// Maximum direct-boot kernel image size accepted via `fw_cfg` (256 MiB).
+pub const MAX_KERNEL_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum direct-boot initrd image size accepted via `fw_cfg` (1 GiB).
+pub const MAX_INITRD_BYTES: usize = 1024 * 1024 * 1024;
+/// Maximum direct-boot kernel command line size including trailing NUL (64 KiB).
+pub const MAX_CMDLINE_BYTES: usize = 64 * 1024;
 
 // Feature flags in FW_CFG_ID.
 const FW_CFG_VERSION: u32 = 0x01;
@@ -48,12 +71,95 @@ const FW_CFG_MAX_FILE_PATH: usize = 56;
 const FW_CFG_DMA_CHUNK_SIZE: usize = 64 * 1024;
 static FW_CFG_ZERO_CHUNK: [u8; FW_CFG_DMA_CHUNK_SIZE] = [0u8; FW_CFG_DMA_CHUNK_SIZE];
 
+enum FwCfgEntry {
+    Bytes(Vec<u8>),
+    File { file: File, len: usize },
+}
+
+impl FwCfgEntry {
+    fn len(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::File { len, .. } => *len,
+        }
+    }
+}
+
+fn read_file_exact_at(file: &File, offset: u64, mut dst: &mut [u8]) -> io::Result<()> {
+    let mut pos = offset;
+    while !dst.is_empty() {
+        match file.read_at(dst, pos) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "fw_cfg backing file truncated during read",
+                ));
+            }
+            Ok(n) => {
+                pos = pos
+                    .checked_add(n as u64)
+                    .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "fw_cfg file offset overflow"))?;
+                dst = &mut dst[n..];
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn open_boot_file(
+    path: &Path,
+    label: &str,
+    max_bytes: usize,
+    allow_empty: bool,
+) -> io::Result<(File, usize)> {
+    // O_NONBLOCK prevents hanging if `path` is a FIFO before we check `is_file()`.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, format!("{label} path is not a regular file")));
+    }
+    let len_u64 = meta.len();
+    if !allow_empty && len_u64 == 0 {
+        return Err(io::Error::new(ErrorKind::InvalidInput, format!("{label} image is empty")));
+    }
+    if len_u64 > max_bytes as u64 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("{label} size {len_u64} exceeds cap {max_bytes}"),
+        ));
+    }
+    let len = usize::try_from(len_u64)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, format!("{label} size overflows usize")))?;
+    Ok((file, len))
+}
+
+fn is_direct_boot_selector(selector: u16) -> bool {
+    matches!(
+        selector,
+        FW_CFG_KERNEL_SIZE
+            | FW_CFG_INITRD_SIZE
+            | FW_CFG_KERNEL_DATA
+            | FW_CFG_INITRD_DATA
+            | FW_CFG_CMDLINE_SIZE
+            | FW_CFG_CMDLINE_DATA
+            | FW_CFG_SETUP_SIZE
+            | FW_CFG_SETUP_DATA
+    )
+}
+
 struct FwCfgInner {
-    entries: BTreeMap<u16, Vec<u8>>,
+    entries: BTreeMap<u16, FwCfgEntry>,
     files: BTreeMap<String, Vec<u8>>,
     cur_selector: u16,
     cur_offset: usize,
     dma_addr_hi: u64,
+    /// Reusable bounded <= 64 KiB bounce buffer for streaming `FwCfgEntry::File` over DMA.
+    dma_buf: Vec<u8>,
 }
 
 impl FwCfgInner {
@@ -64,14 +170,18 @@ impl FwCfgInner {
             cur_selector: 0,
             cur_offset: 0,
             dma_addr_hi: 0,
+            dma_buf: Vec::new(),
         };
-        inner.entries.insert(FW_CFG_SIGNATURE, b"QEMU".to_vec());
-        inner.entries.insert(FW_CFG_ID, (FW_CFG_VERSION | FW_CFG_VERSION_DMA).to_le_bytes().to_vec());
-        inner.entries.insert(FW_CFG_NOGRAPHIC, 1u16.to_le_bytes().to_vec());
+        inner.entries.insert(FW_CFG_SIGNATURE, FwCfgEntry::Bytes(b"QEMU".to_vec()));
+        inner.entries.insert(
+            FW_CFG_ID,
+            FwCfgEntry::Bytes((FW_CFG_VERSION | FW_CFG_VERSION_DMA).to_le_bytes().to_vec()),
+        );
+        inner.entries.insert(FW_CFG_NOGRAPHIC, FwCfgEntry::Bytes(1u16.to_le_bytes().to_vec()));
         let cpus = (num_cpus.min(u32::from(u16::MAX)) as u16).to_le_bytes().to_vec();
-        inner.entries.insert(FW_CFG_NB_CPUS, cpus.clone());
-        inner.entries.insert(FW_CFG_BOOT_MENU, 1u16.to_le_bytes().to_vec());
-        inner.entries.insert(FW_CFG_MAX_CPUS, cpus);
+        inner.entries.insert(FW_CFG_NB_CPUS, FwCfgEntry::Bytes(cpus.clone()));
+        inner.entries.insert(FW_CFG_BOOT_MENU, FwCfgEntry::Bytes(1u16.to_le_bytes().to_vec()));
+        inner.entries.insert(FW_CFG_MAX_CPUS, FwCfgEntry::Bytes(cpus));
         // Default EDK2 boot timeouts (0 seconds; skips 5 s FrontPage countdown).
         inner.add_file("etc/boot-fail-wait", 0u32.to_le_bytes().to_vec());
         inner.add_file("etc/boot-menu-wait", 0u16.to_le_bytes().to_vec());
@@ -81,6 +191,12 @@ impl FwCfgInner {
     fn add_file(&mut self, name: &str, data: Vec<u8>) {
         self.files.insert(name.to_owned(), data);
         self.rebuild_file_dir();
+    }
+
+    fn remove_file(&mut self, name: &str) {
+        if self.files.remove(name).is_some() {
+            self.rebuild_file_dir();
+        }
     }
 
     fn rebuild_file_dir(&mut self) {
@@ -109,10 +225,10 @@ impl FwCfgInner {
             dir.extend_from_slice(&0u16.to_be_bytes());
             dir.extend_from_slice(&name_buf);
 
-            self.entries.insert(sel, data);
+            self.entries.insert(sel, FwCfgEntry::Bytes(data));
         }
 
-        self.entries.insert(FW_CFG_FILE_DIR, dir);
+        self.entries.insert(FW_CFG_FILE_DIR, FwCfgEntry::Bytes(dir));
     }
 
     fn select(&mut self, key: u16) {
@@ -120,17 +236,25 @@ impl FwCfgInner {
         self.cur_offset = 0;
     }
 
-    fn read_byte(&mut self) -> u8 {
+    fn read_bytes(&mut self, dst: &mut [u8]) {
         let Some(entry) = self.entries.get(&self.cur_selector) else {
-            return 0;
+            return;
         };
-        if self.cur_offset < entry.len() {
-            let b = entry[self.cur_offset];
-            self.cur_offset += 1;
-            b
-        } else {
-            0
+        let avail = entry.len().saturating_sub(self.cur_offset).min(dst.len());
+        if avail == 0 {
+            return;
         }
+        match entry {
+            FwCfgEntry::Bytes(bytes) => {
+                dst[..avail].copy_from_slice(&bytes[self.cur_offset..self.cur_offset + avail]);
+            }
+            FwCfgEntry::File { file, .. } => {
+                if read_file_exact_at(file, self.cur_offset as u64, &mut dst[..avail]).is_err() {
+                    dst[..avail].fill(0);
+                }
+            }
+        }
+        self.cur_offset += avail;
     }
 
     fn execute_dma(&mut self, mem: &GuestMemory, dma_gpa: u64) {
@@ -167,18 +291,45 @@ impl FwCfgInner {
                     let mut written = 0usize;
                     if let Some(entry) = self.entries.get(&self.cur_selector) {
                         let avail = entry.len().saturating_sub(self.cur_offset).min(length);
-                        while written < avail {
-                            let n = (avail - written).min(FW_CFG_DMA_CHUNK_SIZE);
-                            let Some(dst_gpa) = address.checked_add(written as u64) else {
-                                error = true;
-                                break;
-                            };
-                            let src = &entry[self.cur_offset + written..self.cur_offset + written + n];
-                            if mem.write_bytes(dst_gpa, src).is_none() {
-                                error = true;
-                                break;
+                        match entry {
+                            FwCfgEntry::Bytes(bytes) => {
+                                while written < avail {
+                                    let n = (avail - written).min(FW_CFG_DMA_CHUNK_SIZE);
+                                    let Some(dst_gpa) = address.checked_add(written as u64) else {
+                                        error = true;
+                                        break;
+                                    };
+                                    let src =
+                                        &bytes[self.cur_offset + written..self.cur_offset + written + n];
+                                    if mem.write_bytes(dst_gpa, src).is_none() {
+                                        error = true;
+                                        break;
+                                    }
+                                    written += n;
+                                }
                             }
-                            written += n;
+                            FwCfgEntry::File { file, .. } => {
+                                if avail > 0 {
+                                    if self.dma_buf.len() < FW_CFG_DMA_CHUNK_SIZE {
+                                        self.dma_buf.resize(FW_CFG_DMA_CHUNK_SIZE, 0);
+                                    }
+                                    while written < avail {
+                                        let n = (avail - written).min(FW_CFG_DMA_CHUNK_SIZE);
+                                        let Some(dst_gpa) = address.checked_add(written as u64) else {
+                                            error = true;
+                                            break;
+                                        };
+                                        let file_off = (self.cur_offset + written) as u64;
+                                        if read_file_exact_at(file, file_off, &mut self.dma_buf[..n]).is_err()
+                                            || mem.write_bytes(dst_gpa, &self.dma_buf[..n]).is_none()
+                                        {
+                                            error = true;
+                                            break;
+                                        }
+                                        written += n;
+                                    }
+                                }
+                            }
                         }
                         if !error {
                             self.cur_offset = self.cur_offset.saturating_add(length);
@@ -222,18 +373,128 @@ impl FwCfg {
 
     /// Register or replace a named firmware configuration file (e.g. `"opt/com.ruxn.guesthouse/tso"`).
     pub fn add_file(&self, name: &str, data: Vec<u8>) {
-        self.inner.lock().unwrap().add_file(name, data);
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).add_file(name, data);
     }
 
     /// Convenience helper registering a UTF-8 string file (without trailing NUL, matching QEMU `-fw_cfg string=`).
     pub fn add_string(&self, name: &str, value: &str) {
         self.add_file(name, value.as_bytes().to_vec());
     }
+
+    /// Configure QEMU-compatible direct Linux boot selectors (`FW_CFG_KERNEL_*`,
+    /// `FW_CFG_INITRD_*`, `FW_CFG_CMDLINE_*`, `FW_CFG_SETUP_*`) consumed by EDK2
+    /// `ArmVirtQemu` `QemuKernelLoaderFsDxe`.
+    ///
+    /// Kernel and initrd files are streamed on demand via `FileExt::read_at` in bounded
+    /// `<= 64 KiB` chunks without duplicating the images onto the VMM heap.
+    pub fn set_direct_boot(
+        &self,
+        kernel: &Path,
+        initrd: Option<&Path>,
+        cmdline: Option<&str>,
+    ) -> io::Result<()> {
+        let (kernel_file, kernel_len) = open_boot_file(kernel, "kernel", MAX_KERNEL_BYTES, false)?;
+        let opened_initrd = match initrd {
+            Some(path) => Some(open_boot_file(path, "initrd", MAX_INITRD_BYTES, true)?),
+            None => None,
+        };
+        let cmdline_bytes = match cmdline {
+            Some(text) => {
+                if text.as_bytes().contains(&0) {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "kernel cmdline must not contain embedded NUL bytes",
+                    ));
+                }
+                let wire_len = text.len().saturating_add(1);
+                if wire_len > MAX_CMDLINE_BYTES {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("kernel cmdline size {wire_len} exceeds cap {MAX_CMDLINE_BYTES}"),
+                    ));
+                }
+                let mut buf = Vec::with_capacity(wire_len);
+                buf.extend_from_slice(text.as_bytes());
+                buf.push(0);
+                Some(buf)
+            }
+            None => None,
+        };
+
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.entries.insert(FW_CFG_KERNEL_SIZE, FwCfgEntry::Bytes((kernel_len as u32).to_le_bytes().to_vec()));
+        st.entries.insert(FW_CFG_KERNEL_DATA, FwCfgEntry::File { file: kernel_file, len: kernel_len });
+
+        match opened_initrd {
+            Some((file, len)) if len > 0 => {
+                st.entries.insert(FW_CFG_INITRD_SIZE, FwCfgEntry::Bytes((len as u32).to_le_bytes().to_vec()));
+                st.entries.insert(FW_CFG_INITRD_DATA, FwCfgEntry::File { file, len });
+            }
+            _ => {
+                st.entries.insert(FW_CFG_INITRD_SIZE, FwCfgEntry::Bytes(0u32.to_le_bytes().to_vec()));
+                st.entries.remove(&FW_CFG_INITRD_DATA);
+            }
+        }
+
+        match cmdline_bytes {
+            Some(buf) => {
+                let sz = (buf.len() as u32).to_le_bytes().to_vec();
+                st.entries.insert(FW_CFG_CMDLINE_SIZE, FwCfgEntry::Bytes(sz));
+                st.entries.insert(FW_CFG_CMDLINE_DATA, FwCfgEntry::Bytes(buf));
+            }
+            None => {
+                st.entries.insert(FW_CFG_CMDLINE_SIZE, FwCfgEntry::Bytes(0u32.to_le_bytes().to_vec()));
+                st.entries.remove(&FW_CFG_CMDLINE_DATA);
+            }
+        }
+
+        st.entries.insert(FW_CFG_SETUP_SIZE, FwCfgEntry::Bytes(0u32.to_le_bytes().to_vec()));
+        st.entries.insert(FW_CFG_SETUP_DATA, FwCfgEntry::Bytes(Vec::new()));
+        if is_direct_boot_selector(st.cur_selector) {
+            st.cur_offset = 0;
+        }
+        Ok(())
+    }
+
+    /// Set or clear the EDK2 `"bootorder"` `fw_cfg` file.
+    ///
+    /// When `entries` is empty, `"bootorder"` is removed if previously registered; otherwise
+    /// entries are encoded as UTF-8 newline-terminated OpenFirmware device paths.
+    pub fn set_bootorder(&self, entries: &[String]) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.is_empty() {
+            st.remove_file("bootorder");
+        } else {
+            let mut body = entries.join("\n");
+            body.push('\n');
+            st.add_file("bootorder", body.into_bytes());
+        }
+    }
+}
+
+fn format_pci_slot(bdf: PciBdf) -> String {
+    if bdf.func == 0 { format!("{:x}", bdf.dev) } else { format!("{:x},{:x}", bdf.dev, bdf.func) }
+}
+
+/// Format an OpenFirmware PCI AHCI/SATA device path matching EDK2 `QemuBootOrderLib`
+/// (`Sata(port, 0xFFFF, 0)`).
+pub fn ofw_pci_sata_path(bdf: PciBdf, port: u8) -> String {
+    format!("/pci@i0cf8/pci8086,2922@{}/drive@{port}/disk@0", format_pci_slot(bdf))
+}
+
+/// Format an OpenFirmware PCI NVMe namespace device path matching EDK2 `QemuBootOrderLib`.
+pub fn ofw_pci_nvme_path(bdf: PciBdf, nsid: u32) -> String {
+    format!("/pci@i0cf8/nvme@{}/namespace@{nsid}", format_pci_slot(bdf))
+}
+
+/// Format an OpenFirmware PCI `virtio-blk-pci` device path matching EDK2 `QemuBootOrderLib`.
+pub fn ofw_pci_virtio_blk_path(bdf: PciBdf) -> String {
+    format!("/pci@i0cf8/scsi@{}/disk@0,0", format_pci_slot(bdf))
 }
 
 impl MmioDevice for FwCfg {
     fn read(&self, offset: u64, size: usize) -> u64 {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match offset {
             REG_DATA => {
                 // On ARM64 little-endian guests, QEMU's DEVICE_BIG_ENDIAN swaps the big-endian
@@ -241,9 +502,7 @@ impl MmioDevice for FwCfg {
                 // order (storing the register writes stream bytes [b0, b1, ...] in memory order).
                 let n = size.min(8);
                 let mut bytes = [0u8; 8];
-                for slot in &mut bytes[..n] {
-                    *slot = st.read_byte();
-                }
+                st.read_bytes(&mut bytes[..n]);
                 u64::from_le_bytes(bytes)
             }
             REG_DMA_HI => {
@@ -263,7 +522,7 @@ impl MmioDevice for FwCfg {
     }
 
     fn write(&self, offset: u64, size: usize, value: u64) {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match offset {
             REG_SELECTOR => {
                 // Guest writes big-endian 16-bit selector via SwapBytes16/cpu_to_be16.
@@ -297,191 +556,5 @@ impl MmioDevice for FwCfg {
 
     fn name(&self) -> &'static str {
         "fw_cfg"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::layout::{HOST_PAGE_SIZE, RAM_BASE};
-
-    #[test]
-    fn fw_cfg_mmio_signature_id_file_dir_and_dma_64bit_and_split_32bit() {
-        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
-        let fw = FwCfg::new(4, mem.clone());
-        fw.add_string("opt/com.ruxn.guesthouse/tso", "1");
-        fw.add_string("opt/com.ruxn.guesthouse/graphics", "kosm");
-
-        // 1. Read FW_CFG_SIGNATURE ("QEMU") via 16-bit BE selector + 32-bit MMIO data read.
-        fw.write(REG_SELECTOR, 2, u64::from(FW_CFG_SIGNATURE.swap_bytes()));
-        let sig_word = fw.read(REG_DATA, 4) as u32;
-        assert_eq!(&sig_word.to_le_bytes(), b"QEMU");
-
-        // 2. Read FW_CFG_ID (VERSION | DMA = 3) via MMIO.
-        fw.write(REG_SELECTOR, 2, u64::from(FW_CFG_ID.swap_bytes()));
-        assert_eq!(fw.read(REG_DATA, 4) as u32, 3);
-
-        // 3. Read DMA signature at +0x10 (64-bit and split 32-bit).
-        assert_eq!(fw.read(REG_DMA_HI, 8).swap_bytes(), 0x5145_4d55_2043_4647);
-        assert_eq!((fw.read(REG_DMA_HI, 4) as u32).swap_bytes(), 0x5145_4d55);
-        assert_eq!((fw.read(REG_DMA_LO, 4) as u32).swap_bytes(), 0x2043_4647);
-
-        // 4. DMA SELECT | READ of FW_CFG_FILE_DIR via single 64-bit write at +0x10.
-        let desc_gpa = RAM_BASE + 0x100;
-        let dir_gpa = RAM_BASE + 0x1000;
-        let dir_len = 4 + 4 * 64; // etc/boot-fail-wait + etc/boot-menu-wait + graphics + tso
-        let ctrl = (u32::from(FW_CFG_FILE_DIR) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_READ;
-        let mut req = [0u8; 16];
-        req[0..4].copy_from_slice(&ctrl.to_be_bytes());
-        req[4..8].copy_from_slice(&(dir_len as u32).to_be_bytes());
-        req[8..16].copy_from_slice(&dir_gpa.to_be_bytes());
-        mem.write_bytes(desc_gpa, &req).unwrap();
-
-        fw.write(REG_DMA_HI, 8, desc_gpa.swap_bytes());
-
-        // Control word cleared to 0 on success.
-        let mut ctrl_after = [0u8; 4];
-        mem.read_bytes(desc_gpa, &mut ctrl_after).unwrap();
-        assert_eq!(u32::from_be_bytes(ctrl_after), 0);
-
-        let mut dir_bytes = vec![0u8; dir_len];
-        mem.read_bytes(dir_gpa, &mut dir_bytes).unwrap();
-        let count = u32::from_be_bytes(dir_bytes[0..4].try_into().unwrap());
-        assert_eq!(count, 4);
-
-        // Find "opt/com.ruxn.guesthouse/graphics" selector and size.
-        let mut gfx_sel = None;
-        let mut gfx_size = 0u32;
-        for i in 0..count as usize {
-            let entry = &dir_bytes[4 + i * 64..4 + (i + 1) * 64];
-            let sz = u32::from_be_bytes(entry[0..4].try_into().unwrap());
-            let sel = u16::from_be_bytes(entry[4..6].try_into().unwrap());
-            let nul = entry[8..].iter().position(|&b| b == 0).unwrap();
-            let name = std::str::from_utf8(&entry[8..8 + nul]).unwrap();
-            if name == "opt/com.ruxn.guesthouse/graphics" {
-                gfx_sel = Some(sel);
-                gfx_size = sz;
-            }
-        }
-        let gfx_sel = gfx_sel.expect("graphics entry present in FW_CFG_FILE_DIR");
-        assert_eq!(gfx_size, 4);
-
-        // 5. DMA SELECT | READ of "graphics" via SPLIT 32-bit hi (+0x10) then lo (+0x14) writes.
-        let out_gpa = RAM_BASE + 0x2000;
-        let ctrl2 = (u32::from(gfx_sel) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_READ;
-        req[0..4].copy_from_slice(&ctrl2.to_be_bytes());
-        req[4..8].copy_from_slice(&gfx_size.to_be_bytes());
-        req[8..16].copy_from_slice(&out_gpa.to_be_bytes());
-        mem.write_bytes(desc_gpa, &req).unwrap();
-
-        let hi_be = ((desc_gpa >> 32) as u32).swap_bytes();
-        let lo_be = (desc_gpa as u32).swap_bytes();
-        fw.write(REG_DMA_HI, 4, u64::from(hi_be));
-        // DMA must NOT execute before low 32 bits are written.
-        mem.read_bytes(desc_gpa, &mut ctrl_after).unwrap();
-        assert_eq!(u32::from_be_bytes(ctrl_after), ctrl2);
-
-        fw.write(REG_DMA_LO, 4, u64::from(lo_be));
-        mem.read_bytes(desc_gpa, &mut ctrl_after).unwrap();
-        assert_eq!(u32::from_be_bytes(ctrl_after), 0);
-
-        let mut gfx_val = [0u8; 4];
-        mem.read_bytes(out_gpa, &mut gfx_val).unwrap();
-        assert_eq!(&gfx_val, b"kosm");
-    }
-
-    #[test]
-    fn t_fwcfg_1_streams_large_dma_in_bounded_chunks_and_rejects_invalid_gpa_before_copy() {
-        // 24 MiB guest RAM so a 20 MiB DMA transfer exceeds the old 16 MiB cap proposal and
-        // spans > 300 chunks of FW_CFG_DMA_CHUNK_SIZE (64 KiB) without a whole-transfer alloc.
-        const { assert!(FW_CFG_DMA_CHUNK_SIZE <= 64 * 1024) };
-        let ram_size = 24 * 1024 * 1024;
-        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, ram_size).unwrap());
-        let fw = FwCfg::new(2, mem.clone());
-
-        // Multi-chunk file (150 KiB = 2 full 64 KiB chunks + partial 3rd chunk).
-        let file_len = 150 * 1024;
-        let payload: Vec<u8> =
-            (0..file_len).map(|i: usize| ((i.wrapping_mul(31) ^ 0x5a) & 0xff) as u8).collect();
-        fw.add_file("opt/test/large", payload.clone());
-
-        // Find selector for "opt/test/large" via FW_CFG_FILE_DIR.
-        let desc_gpa = RAM_BASE + 0x100;
-        let dir_gpa = RAM_BASE + 0x1000;
-        let dir_len = 4 + 3 * 64;
-        let write_dma_req = |ctrl: u32, len: u32, addr: u64| {
-            let mut req = [0u8; 16];
-            req[0..4].copy_from_slice(&ctrl.to_be_bytes());
-            req[4..8].copy_from_slice(&len.to_be_bytes());
-            req[8..16].copy_from_slice(&addr.to_be_bytes());
-            mem.write_bytes(desc_gpa, &req).unwrap();
-            fw.write(REG_DMA_HI, 8, desc_gpa.swap_bytes());
-            let mut status = [0u8; 4];
-            mem.read_bytes(desc_gpa, &mut status).unwrap();
-            u32::from_be_bytes(status)
-        };
-
-        assert_eq!(
-            write_dma_req(
-                (u32::from(FW_CFG_FILE_DIR) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_READ,
-                dir_len as u32,
-                dir_gpa,
-            ),
-            0
-        );
-        let mut dir_bytes = vec![0u8; dir_len];
-        mem.read_bytes(dir_gpa, &mut dir_bytes).unwrap();
-        let count = u32::from_be_bytes(dir_bytes[0..4].try_into().unwrap()) as usize;
-        let mut large_sel = None;
-        for i in 0..count {
-            let e = &dir_bytes[4 + i * 64..4 + (i + 1) * 64];
-            let nul = e[8..].iter().position(|&b| b == 0).unwrap();
-            if &e[8..8 + nul] == b"opt/test/large" {
-                large_sel = Some(u16::from_be_bytes([e[4], e[5]]));
-            }
-        }
-        let large_sel = large_sel.expect("large test file selector");
-
-        // 1. Valid 20 MiB DMA read: pre-fill sentinel samples across entry and trailing-zero zones.
-        let dma_len = 20 * 1024 * 1024usize;
-        let dst_gpa = RAM_BASE + 0x10_0000;
-        let sample_offsets = [0usize, 65535, 65536, file_len - 1, file_len, file_len + 65536, dma_len - 64];
-        for &off in &sample_offsets {
-            mem.write_bytes(dst_gpa + off as u64, &[0xa5u8; 64]).unwrap();
-        }
-
-        let ctrl = (u32::from(large_sel) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_READ;
-        assert_eq!(write_dma_req(ctrl, dma_len as u32, dst_gpa), 0);
-
-        let mut got_head = vec![0u8; file_len];
-        mem.read_bytes(dst_gpa, &mut got_head).unwrap();
-        assert_eq!(got_head, payload);
-
-        // Verify trailing zeros across multiple chunks and the final bytes of the 20 MiB transfer.
-        let mut zcheck = [0xffu8; 64];
-        for &off in &[file_len, file_len + 65536, 16 * 1024 * 1024, dma_len - 64] {
-            mem.read_bytes(dst_gpa + off as u64, &mut zcheck).unwrap();
-            assert_eq!(zcheck, [0u8; 64], "expected zero fill at offset {off}");
-        }
-
-        // 2. Invalid GPA (partially past end of GuestMemory): error bit set, NO bytes overwritten.
-        let partial_gpa = mem.end_ipa() - 32;
-        let sentinel = [0x5cu8; 32];
-        mem.write_bytes(partial_gpa, &sentinel).unwrap();
-        assert_eq!(write_dma_req(ctrl, 64, partial_gpa), FW_CFG_DMA_CTL_ERROR);
-        let mut after_partial = [0u8; 32];
-        mem.read_bytes(partial_gpa, &mut after_partial).unwrap();
-        assert_eq!(after_partial, sentinel, "invalid DMA range must not copy any bytes");
-
-        // 3. u32::MAX length (larger than GuestMemory) and wrapping u64::MAX address -> error bit.
-        let guard_gpa = RAM_BASE + 0x2_0000;
-        mem.write_bytes(guard_gpa, &sentinel).unwrap();
-        assert_eq!(write_dma_req(ctrl, u32::MAX, guard_gpa), FW_CFG_DMA_CTL_ERROR);
-        let mut after_huge = [0u8; 32];
-        mem.read_bytes(guard_gpa, &mut after_huge).unwrap();
-        assert_eq!(after_huge, sentinel);
-
-        assert_eq!(write_dma_req(ctrl, 64, u64::MAX - 16), FW_CFG_DMA_CTL_ERROR);
-        assert_eq!(write_dma_req(ctrl, 64, RAM_BASE - 64), FW_CFG_DMA_CTL_ERROR);
     }
 }

@@ -3,6 +3,7 @@
 //! dynamic BAR relocation with Stage-2 SHM mapping, Multi-Queue NVMe 1.4 controller,
 //! and native Kosm-Bus PCIe hub.
 
+pub mod ahci;
 pub mod bus;
 pub mod ecam;
 pub mod kosm_bus;
@@ -11,6 +12,7 @@ pub mod msix;
 pub mod nvme;
 pub mod pvg_fwd;
 
+pub use ahci::{AhciConfig, AhciPci, CdromMedia};
 pub use bus::{
     BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PCI_COMMAND_MASTER, PCI_COMMAND_MEMORY, PciBdf, PciBus,
     PciDevice, PciDummyFunc0, PciHostBridge,

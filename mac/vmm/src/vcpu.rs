@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use run::VcpuManager;
+pub use run::{VcpuManager, VcpuStartGuard};
 pub use sync::{DEFAULT_STOP_TIMEOUT, VcpuTelemetry, VmSyncState};
 
 use crate::firmware::PFlashRom;
@@ -305,15 +305,35 @@ impl StartGate {
         self.cvar.notify_all();
     }
 
-    /// Wait until all `num_vcpus` are ready or any vCPU fails, then release all threads.
-    fn wait_all_and_release(&self, num_vcpus: u32) -> Option<String> {
+    /// Wait until all `num_vcpus` are ready or any vCPU fails, leaving threads parked at the
+    /// gate on success until [`Self::release`] is called. On failure, wakes all threads immediately.
+    fn wait_all_ready(&self, num_vcpus: u32) -> Option<String> {
         let mut st = self.state.lock().unwrap();
         while st.ready_count < num_vcpus && st.failed.is_none() {
             st = self.cvar.wait(st).unwrap();
         }
+        if st.failed.is_some() {
+            st.go = true;
+            self.cvar.notify_all();
+        }
+        st.failed.clone()
+    }
+
+    /// Release all parked vCPU threads so guest execution begins.
+    fn release(&self) {
+        let mut st = self.state.lock().unwrap();
         st.go = true;
         self.cvar.notify_all();
-        st.failed.clone()
+    }
+
+    /// Wait until all `num_vcpus` are ready or any vCPU fails, then release all threads.
+    #[cfg(test)]
+    fn wait_all_and_release(&self, num_vcpus: u32) -> Option<String> {
+        let err = self.wait_all_ready(num_vcpus);
+        if err.is_none() {
+            self.release();
+        }
+        err
     }
 }
 

@@ -6,18 +6,26 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use guesthouse_hvf_sys::{Vm, VmConfig};
+use guesthouse_kosm_bus_proto::{
+    KOSM_DROP_SPACE_WAKE_FILE, KOSM_INPUT_SHM_FILE, KOSM_INPUT_WAKE_FILE, KOSM_STREAM_AGENT_SOCK,
+    KOSM_STREAM_APPS_SOCK, KOSM_STREAM_CLIP_SOCK, KOSM_STREAM_SHM_FILE, KOSM_STREAM_VDEC_SOCK,
+    KOSM_STREAM_WAKE_FILE,
+};
 use kosm_bus_host::{
-    AudioConfig, FsConfig, KOSM_BUS_HOST_SVC_AUDIO, KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_NET, NetConfig,
+    AudioConfig, FsConfig, KOSM_BUS_HOST_SVC_AUDIO, KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_INPUT,
+    KOSM_BUS_HOST_SVC_NET, KOSM_BUS_HOST_SVC_STREAM, NetConfig,
 };
 
 use crate::acpi::{self, AcpiConfig};
 use crate::control::ControlServer;
+use crate::devices::fw_cfg::{ofw_pci_nvme_path, ofw_pci_sata_path, ofw_pci_virtio_blk_path};
 use crate::devices::{
     AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, SwtpmBackend, TpmBackend, TpmCrb,
 };
@@ -31,12 +39,12 @@ use crate::layout::{
     PL031_BASE, PL031_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_SIZE,
 };
 use crate::machine::input::MachineInputRouter;
-use crate::machine::{DiskController, MachineConfig, PciSlotPlan, validate_or_create_run_dir};
+use crate::machine::{BootOrder, DiskController, MachineConfig, PciSlotPlan, validate_or_create_run_dir};
 use crate::mem::{GuestMemory, HvfStage2Mapper};
 use crate::mmio::MmioRouter;
 use crate::pci::{
-    KosmBusPci, KosmBusPciConfig, NvmePci, NvmePciConfig, PciBdf, PciBus, PciDummyFunc0, PciHostBridge,
-    PvgFwdConfig, PvgFwdPci, parse_kosm_bus_services,
+    AhciConfig, AhciPci, KosmBusPci, KosmBusPciConfig, NvmePci, NvmePciConfig, PciBdf, PciBus, PciDummyFunc0,
+    PciHostBridge, PvgFwdConfig, PvgFwdPci, parse_kosm_bus_services,
 };
 use crate::psci::ExitReason;
 use crate::smbios::{self, SmbiosConfig};
@@ -70,6 +78,7 @@ struct MachineControlTarget {
     nvme_primary: Option<Arc<NvmePci>>,
     nvme_extras: Vec<Arc<NvmePci>>,
     blk_devices: Vec<Arc<VirtioBlkDevice>>,
+    ahci: Option<Arc<AhciPci>>,
     pvg_fwd: Option<Arc<PvgFwdPci>>,
     kosm_bus: Option<Arc<KosmBusPci>>,
     input: MachineInputRouter,
@@ -153,7 +162,22 @@ impl VmControlTarget for MachineControlTarget {
             wr = primary.wr_bytes();
             rd = primary.rd_bytes();
         }
-        BlockStats { hd_wr_bytes: wr, hd_rd_bytes: rd, cd_rd_bytes: 0 }
+        let cd_rd = self.ahci.as_ref().map_or(0, |a| a.cd_rd_bytes());
+        BlockStats { hd_wr_bytes: wr, hd_rd_bytes: rd, cd_rd_bytes: cd_rd }
+    }
+
+    fn change_disc(&self, path: Option<&str>, force: bool) -> Result<(), String> {
+        let Some(ref ahci) = self.ahci else {
+            return Err("disc drive is not attached".to_string());
+        };
+        ahci.change_disc(0, path.map(Path::new), force)
+    }
+
+    fn eject_disc(&self) -> Result<(), String> {
+        let Some(ref ahci) = self.ahci else {
+            return Err("disc drive is not attached".to_string());
+        };
+        ahci.eject_disc(0, false)
     }
 
     fn audio_mixer(&self, desired: Option<(u8, bool)>) -> Result<(u8, bool), String> {
@@ -255,8 +279,21 @@ impl Machine {
             Pl011::new(Arc::clone(&gic), console_path.as_deref())
                 .map_err(|e| format!("open console log: {e}"))?,
         );
+        let serial_sock_guard = match cfg.serial_sock {
+            Some(ref sock) => Some(
+                pl011
+                    .attach_socket(sock)
+                    .map_err(|e| format!("attach --serial-sock {}: {e}", sock.display()))?,
+            ),
+            None => None,
+        };
         let pl031 = Arc::new(Pl031::new(Arc::clone(&gic)));
         let fw_cfg = Arc::new(FwCfg::new(cfg.cpus, Arc::clone(&mem)));
+        if let Some(ref kernel) = cfg.kernel {
+            fw_cfg
+                .set_direct_boot(kernel, cfg.initrd.as_deref(), cfg.append.as_deref())
+                .map_err(|e| format!("configure direct boot --kernel {}: {e}", kernel.display()))?;
+        }
         let tpm_enabled = cfg.tpm_enabled();
         if cfg.acpi {
             let acpi_blobs = acpi::build_acpi_tables(&AcpiConfig {
@@ -454,6 +491,62 @@ impl Machine {
             )))?;
         }
 
+        // Optional AHCI 1.3.1 ATAPI CD-ROM controller (Port 0 = `--cdrom`, Port 1 = `--answer-disc`)
+        // attached strictly after permanent devices & extra disks so PCI topology never shifts.
+        let ahci = if let Some(ahci_bdf) = slot_plan.ahci_bdf {
+            let mut ports = vec![cfg.cdrom.clone()];
+            if cfg.answer_disc.is_some() {
+                ports.push(cfg.answer_disc.clone());
+            }
+            let intx_intid = INTID_PCIE_INTA + (u32::from(ahci_bdf.dev) % 4);
+            let ctrl = Arc::new(
+                AhciPci::new(
+                    AhciConfig { bdf: ahci_bdf, intx_intid, ports },
+                    Arc::clone(&mem),
+                    Arc::clone(&gic),
+                )
+                .map_err(|e| format!("create AHCI CD-ROM controller: {e}"))?,
+            );
+            pci_bus.add_device(ctrl.clone())?;
+            Some(ctrl)
+        } else {
+            None
+        };
+
+        if let Some(order) = cfg.boot_order {
+            let cd_ofw = slot_plan.ahci_bdf.map(|bdf| ofw_pci_sata_path(bdf, 0));
+            let hd_ofw = slot_plan.primary_disk_bdf.map(|bdf| {
+                let ctrl = cfg
+                    .disks
+                    .first()
+                    .map_or(cfg.disk_controller, |d| d.effective_controller(cfg.disk_controller));
+                match ctrl {
+                    DiskController::Nvme => ofw_pci_nvme_path(bdf, 1),
+                    DiskController::Virtio => ofw_pci_virtio_blk_path(bdf),
+                }
+            });
+            let mut entries = Vec::with_capacity(2);
+            match order {
+                BootOrder::CdHd => {
+                    if let Some(cd) = cd_ofw {
+                        entries.push(cd);
+                    }
+                    if let Some(hd) = hd_ofw {
+                        entries.push(hd);
+                    }
+                }
+                BootOrder::HdCd => {
+                    if let Some(hd) = hd_ofw {
+                        entries.push(hd);
+                    }
+                    if let Some(cd) = cd_ofw {
+                        entries.push(cd);
+                    }
+                }
+            }
+            fw_cfg.set_bootorder(&entries);
+        }
+
         // 00:<pvg_slot>.0 pvg-fwd (Profil B Function 0) or benign multi-function stub when
         // only 00:<pvg_slot>.1 is attached.
         let pvg_fwd = if let Some(ref pvg_socket) = cfg.pvg_socket {
@@ -495,10 +588,16 @@ impl Machine {
         // 00:<pvg_slot>.1 optional native Kosm-Bus PCIe hub (Profil B Function 1)
         let kosm_bus = if cfg.kosm_bus.is_some() {
             let fs_cfg = if (kosm_svc_mask & KOSM_BUS_HOST_SVC_FS) != 0 {
-                let share_path = cfg
-                    .fs_path
-                    .clone()
-                    .ok_or_else(|| "--kosm-bus includes 'fs' which requires --fs-path <path>".to_string())?;
+                let share_path = match (&cfg.fs_path, &cfg.fs_supervisor_sock) {
+                    (Some(p), _) => p.clone(),
+                    (None, Some(_)) => PathBuf::new(),
+                    (None, None) => {
+                        return Err(
+                            "--kosm-bus includes 'fs' which requires --fs-path <path> or --fs-supervisor-sock <path>"
+                                .to_string(),
+                        );
+                    }
+                };
                 Some(FsConfig {
                     share_path,
                     fsd_bin: cfg.fs_bin.clone(),
@@ -508,6 +607,7 @@ impl Machine {
                     project: cfg.fs_project,
                     noflush: cfg.fs_noflush,
                     quarantine: cfg.fs_quarantine,
+                    fs_supervisor_socket: cfg.fs_supervisor_sock.clone(),
                 })
             } else {
                 None
@@ -602,9 +702,10 @@ impl Machine {
                 .map_err(|e| format!("write pid_file {}: {e}", pf.display()))?;
         }
 
-        // 11. Spawn vCPU threads sharing `sync` (vCPU 0 boots at PC=0, X0=RAM_BASE).
+        // 11. Spawn vCPU threads parked behind `start_guard` so control-socket bind and strict
+        //     Seatbelt confinement finish strictly BEFORE guest instruction 0 executes.
         let phys = Arc::new(GuestPhysMap::new(Arc::clone(&mem), Some(Arc::clone(&pflash0))));
-        let vcpus = Arc::new(VcpuManager::spawn_with_sync(
+        let (vcpus, start_guard) = VcpuManager::spawn_with_sync_held(
             Arc::clone(&vm),
             VcpuRunConfig {
                 num_vcpus: cfg.cpus,
@@ -616,7 +717,8 @@ impl Machine {
             phys,
             mmio,
             Arc::clone(&sync),
-        )?);
+        )?;
+        let vcpus = Arc::new(vcpus);
 
         // 12. Start quiescent `<run_dir>/vmm.sock` control server.
         let control_target: Arc<dyn VmControlTarget> = Arc::new(MachineControlTarget {
@@ -627,12 +729,14 @@ impl Machine {
             nvme_primary: nvme_primary.clone(),
             nvme_extras: nvme_extras.clone(),
             blk_devices: blk_devices.clone(),
+            ahci: ahci.clone(),
             pvg_fwd: pvg_fwd.clone(),
             kosm_bus: kosm_bus.clone(),
             input: MachineInputRouter::new(kosm_bus.clone(), Arc::clone(&pl011)),
             mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
         });
-        let mut control = match cfg.resolved_vmm_sock() {
+        let vmm_sock_path = cfg.resolved_vmm_sock();
+        let mut control = match vmm_sock_path.clone() {
             Some(sock) => Some(
                 ControlServer::start(sock, control_target)
                     .map_err(|e| format!("start ControlServer: {e}"))?,
@@ -643,7 +747,16 @@ impl Machine {
         // 13. Install async-signal-safe SIGTERM/SIGINT handler via self-pipe (0 idle wakeups/s).
         let sig_guard = SignalWatcher::install(Arc::clone(&vcpus));
 
-        // 14. Block until guest powers off, resets, or host requests quit/signal.
+        // 13b. Enter strict `(deny default)` Seatbelt confinement if all active subsystems are
+        //      sandbox-eligible, strictly BEFORE releasing vCPU 0 to execute guest code.
+        let unlink_owned =
+            collect_strict_unlink_paths(&cfg, kosm_svc_mask, pid_file.as_deref(), vmm_sock_path.as_deref());
+        let unlink_refs: Vec<&Path> = unlink_owned.iter().map(PathBuf::as_path).collect();
+        let _sandbox_status =
+            crate::sandbox::enter_strict_if_eligible(&cfg, cfg.fs_supervisor_sock.is_some(), &unlink_refs)?;
+
+        // 14. Release vCPUs and block until guest powers off, resets, or host requests quit/signal.
+        start_guard.release();
         let exit_reason = vcpus.wait();
 
         // 15. Clean deterministic teardown order.
@@ -652,6 +765,7 @@ impl Machine {
             srv.shutdown();
         }
         drop(control);
+        drop(serial_sock_guard);
         ged.shutdown();
         if let Some(ref pvg) = pvg_fwd {
             pvg.begin_shutdown();
@@ -677,6 +791,7 @@ impl Machine {
         let pvg_exit_hold = pvg_fwd.as_ref().and_then(|p| p.defer_socket_close_for_exit());
 
         // Drop PCIe & platform devices (unmapping BAR 2/4 and joining helper threads) before unmapping RAM.
+        drop(ahci);
         drop(nvme_extras);
         drop(nvme_primary);
         drop(pvg_fwd);
@@ -696,6 +811,40 @@ impl Machine {
         std::mem::forget(pvg_exit_hold);
         Ok(exit_reason)
     }
+}
+
+fn collect_strict_unlink_paths(
+    cfg: &MachineConfig,
+    kosm_svc_mask: u32,
+    pid_file: Option<&Path>,
+    vmm_sock: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(p) = pid_file {
+        paths.push(p.to_path_buf());
+    }
+    if let Some(p) = vmm_sock {
+        paths.push(p.to_path_buf());
+    }
+    if let Some(ref p) = cfg.serial_sock {
+        paths.push(p.clone());
+    }
+    if !cfg.run_dir.as_os_str().is_empty() {
+        if (kosm_svc_mask & KOSM_BUS_HOST_SVC_INPUT) != 0 {
+            paths.push(cfg.run_dir.join(KOSM_INPUT_SHM_FILE));
+            paths.push(cfg.run_dir.join(KOSM_INPUT_WAKE_FILE));
+        }
+        if (kosm_svc_mask & KOSM_BUS_HOST_SVC_STREAM) != 0 {
+            paths.push(cfg.run_dir.join(KOSM_STREAM_SHM_FILE));
+            paths.push(cfg.run_dir.join(KOSM_STREAM_WAKE_FILE));
+            paths.push(cfg.run_dir.join(KOSM_DROP_SPACE_WAKE_FILE));
+            paths.push(cfg.run_dir.join(KOSM_STREAM_AGENT_SOCK));
+            paths.push(cfg.run_dir.join(KOSM_STREAM_CLIP_SOCK));
+            paths.push(cfg.run_dir.join(KOSM_STREAM_APPS_SOCK));
+            paths.push(cfg.run_dir.join(KOSM_STREAM_VDEC_SOCK));
+        }
+    }
+    paths
 }
 
 struct SignalWatcher {

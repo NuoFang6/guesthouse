@@ -3074,6 +3074,7 @@ name = "guesthouse-vmm"
 version = "0.22.0"
 dependencies = [
  "guesthouse-hvf-sys",
+ "guesthouse-jail",
  "guesthouse-kosm-bus-host",
  "guesthouse-kosm-bus-proto",
  "libc",

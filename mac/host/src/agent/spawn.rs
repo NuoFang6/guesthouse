@@ -380,11 +380,7 @@ impl Agent {
         vmm_kind: crate::vmm::VmmKind,
         binary: &Path,
     ) -> Result<(), String> {
-        let overlay = if vmm_kind == crate::vmm::VmmKind::Qemu {
-            alpine::prepare(launch).or_else(|| kali::prepare(launch))
-        } else {
-            None
-        };
+        let overlay = alpine::prepare(launch).or_else(|| kali::prepare(launch));
         let run_dir = &launch.run_dir;
         let _ =
             fs::write(run_dir.join(crate::vmm::BACKEND_MARKER_FILE), format!("{}\n", vmm_kind.marker_name()));

@@ -69,6 +69,9 @@ use crate::shm::{ShmRegion, c_path};
 #[cfg(target_os = "macos")]
 use crate::stream::StreamService;
 
+#[cfg(target_os = "macos")]
+pub use fs::supervisor::{FsdSupervisor, FsdSupervisorConfig};
+
 /// Service enablement bitmask constants (matching `KOSM_BUS_HOST_SVC_*` in `kosm_bus_host.h`).
 pub const KOSM_BUS_HOST_SVC_INPUT: u32 = 1 << 2;
 pub const KOSM_BUS_HOST_SVC_FS: u32 = 1 << 3;
@@ -142,6 +145,9 @@ pub struct FsConfig {
     pub project: bool,
     pub noflush: bool,
     pub quarantine: bool,
+    /// Optional Unix control socket of an external out-of-process [`FsdSupervisor`].
+    /// When `Some`, `FsService` runs zero `posix_spawn` and zero `FSEvents` calls in-process.
+    pub fs_supervisor_socket: Option<PathBuf>,
 }
 
 /// Host-to-guest port forward rule for Service 5 (`KOSM_BUS_SVC_NET`).

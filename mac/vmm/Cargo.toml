@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 guesthouse-hvf-sys = { path = "../hvf-sys" }
+guesthouse-jail = { path = "../../shared/jail" }
 guesthouse-kosm-bus-host = { path = "../kosm-bus-host" }
 guesthouse-kosm-bus-proto = { path = "../../shared/kosm-bus-proto" }
 libc = "0.2"

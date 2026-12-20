@@ -29,6 +29,29 @@ pub(super) struct VcpuLocalShadow {
     pub(super) last_sampled_gen: u64,
 }
 
+/// RAII guard holding initialized vCPU threads parked before guest instruction 0 so the host
+/// can finish control-socket setup and enter Seatbelt confinement before releasing vCPU 0.
+pub struct VcpuStartGuard {
+    gate: Arc<StartGate>,
+    released: bool,
+}
+
+impl VcpuStartGuard {
+    /// Release all initialized vCPUs so guest execution begins.
+    pub fn release(mut self) {
+        self.released = true;
+        self.gate.release();
+    }
+}
+
+impl Drop for VcpuStartGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            self.gate.abort("vCPU startup aborted before release".to_string());
+        }
+    }
+}
+
 /// Manages all OS vCPU threads for a running Hypervisor.framework VM.
 pub struct VcpuManager {
     sync: Arc<VmSyncState>,
@@ -59,6 +82,20 @@ impl VcpuManager {
         mmio: Arc<MmioRouter>,
         sync: Arc<VmSyncState>,
     ) -> Result<Self, String> {
+        let (mgr, guard) = Self::spawn_with_sync_held(vm, cfg, phys, mmio, sync)?;
+        guard.release();
+        Ok(mgr)
+    }
+
+    /// Like [`Self::spawn_with_sync`], but keeps all initialized vCPU threads parked behind
+    /// [`VcpuStartGuard`] until [`VcpuStartGuard::release`] is called.
+    pub fn spawn_with_sync_held(
+        vm: Arc<Vm>,
+        cfg: VcpuRunConfig,
+        phys: Arc<GuestPhysMap>,
+        mmio: Arc<MmioRouter>,
+        sync: Arc<VmSyncState>,
+    ) -> Result<(Self, VcpuStartGuard), String> {
         if cfg.num_vcpus == 0 {
             return Err("cannot spawn 0 vCPUs".to_string());
         }
@@ -106,8 +143,9 @@ impl VcpuManager {
             }
         }
 
-        // Wait until all vCPUs have finished ordered `hv_vcpu_create` and `MPIDR_EL1` / TSO init.
-        let init_err = gate.wait_all_and_release(cfg.num_vcpus);
+        // Wait until all vCPUs have finished ordered `hv_vcpu_create` and `MPIDR_EL1` / TSO init,
+        // keeping threads parked until the caller finishes socket bind & Seatbelt entry.
+        let init_err = gate.wait_all_ready(cfg.num_vcpus);
 
         if let Some(err) = init_err {
             psci.request_shutdown(ExitReason::Fatal(err.clone()));
@@ -117,7 +155,7 @@ impl VcpuManager {
             return Err(err);
         }
 
-        Ok(Self { sync, psci, handles: Mutex::new(handles) })
+        Ok((Self { sync, psci, handles: Mutex::new(handles) }, VcpuStartGuard { gate, released: false }))
     }
 
     /// Synchronously pause all vCPUs and freeze guest virtual time.
