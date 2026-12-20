@@ -292,6 +292,15 @@ enum kosm_op {
    KOSM_OP_S_MESH_RANGE = 0x8c,
    KOSM_OP_S_MESH_NEXT = 0x8d,
 
+   /* Full host-side Split-ICD Vulkan ring (KOSM_FEATURE_VK_SPLIT). */
+   KOSM_OP_VK_INIT = 0x90,
+   KOSM_OP_VK_CALL = 0x91,
+   KOSM_OP_VK_BLOB = 0x92,
+   KOSM_OP_VK_SUBMIT = 0x93,
+   KOSM_OP_VK_MEM_IMPORT = 0x94,
+   KOSM_OP_VK_MEM_RELEASE = 0x95,
+   KOSM_OP_VK_WAIT_GATE = 0x96,
+
    /* Variable-geometry ray queries (KOSM_FEATURE_RAY_QUERY). */
    KOSM_OP_QUERY_AS_SIZES = 0x0c,
    KOSM_OP_CREATE_AS = 0x0d,
@@ -369,6 +378,7 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 #define KOSM_FEATURE_LOGIC_OP          (1u << 23) /* render/mesh arg bits 4..8 */
 /* KOSM_REGION_WINDOW backed by PCI BAR 2 host-memory window. */
 #define KOSM_FEATURE_HOSTMEM_BAR       (1u << 24)
+#define KOSM_FEATURE_VK_SPLIT          (1u << 25) /* native host KosmicKrisp Split-ICD */
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
@@ -623,7 +633,9 @@ struct kosm_ctx_header {
    /* line 4: helper-written */
    uint64_t compl_head;       /* completion records written */
    uint64_t values_seq;       /* as kosm_kernel_ctx.values_seq (1.1) */
-   uint64_t pad4[14];
+   uint32_t vk_sleeping;      /* Split-ICD: 1 while kvk-decode is parked in cond_wait */
+   uint32_t pad4_hi;
+   uint64_t pad4[13];
 };
 KOSM_STATIC_ASSERT(offsetof(struct kosm_ctx_header, ring_head) == 128, "ctx");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_ctx_header, ring_tail) == 256, "ctx");
