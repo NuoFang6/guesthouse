@@ -660,14 +660,8 @@ pub fn start(
     // thread can hear that the guest took it.
     let modes = modes.filter(|_| shows && taken.heard());
     let hostmem_bytes = hostmem.as_ref().map_or(0, HostMem::len);
-    let shared = Box::new(Shared {
-        memory: memory.clone(),
-        hostmem,
-        raise,
-        export,
-        gate: Arc::clone(&gate),
-        taken,
-    });
+    let shared =
+        Box::new(Shared { memory: memory.clone(), hostmem, raise, export, gate: Arc::clone(&gate), taken });
     let archive = archive(path);
     let config = Config {
         struct_size: std::mem::size_of::<Config>() as u32,
