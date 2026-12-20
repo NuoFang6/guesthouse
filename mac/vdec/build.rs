@@ -11,7 +11,15 @@ fn run(command: &mut Command) {
 }
 
 fn main() {
-    for file in ["build.rs", "guesthouse_vdec.m", "vdec_parameters.h", "vdec_proto.h", "vdec_mach_proto.h"] {
+    for file in [
+        "build.rs",
+        "guesthouse_vdec.m",
+        "vdec_decode.h",
+        "vdec_mach.h",
+        "vdec_mach_proto.h",
+        "vdec_parameters.h",
+        "vdec_proto.h",
+    ] {
         println!("cargo:rerun-if-changed={file}");
     }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {

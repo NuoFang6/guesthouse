@@ -69,7 +69,9 @@ unsafe extern "C" fn shim_bind(
     // SAFETY: `ctx` is the `HooksBox` owned by `VdecImporter` until `pvg_vdec_import_close` completes.
     let state = unsafe { &*(ctx as *const HooksBox) };
     match state.hooks {
-        Some(hooks) => unsafe { (hooks.bind)(ptr::null_mut(), surface_handle, surface, width, height, fourcc, pts) },
+        Some(hooks) => unsafe {
+            (hooks.bind)(ptr::null_mut(), surface_handle, surface, width, height, fourcc, pts)
+        },
         None => 0,
     }
 }
@@ -167,7 +169,7 @@ impl VdecImporter {
     /// Formats a one-line control-socket status summary.
     pub fn status_line(&self) -> String {
         let s = self.stats();
-        let avg_us = if s.imported > 0 { (s.sum_handoff_ns / s.imported) as f64 / 1000.0 } else { 0.0 };
+        let avg_us = s.sum_handoff_ns.checked_div(s.imported).map_or(0.0, |ns| ns as f64 / 1000.0);
         format!(
             "ok service {} imported {} released {} active {}/{} pinned {} evictions {} full {} deaths {} avg_us {:.1} max_us {:.1}",
             self.service,
@@ -204,10 +206,7 @@ mod tests {
 
     #[test]
     fn mach_proto_header_matches_vdec_copy() {
-        assert_eq!(
-            include_str!("../shim/vdec_mach_proto.h"),
-            include_str!("../../vdec/vdec_mach_proto.h")
-        );
+        assert_eq!(include_str!("../shim/vdec_mach_proto.h"), include_str!("../../vdec/vdec_mach_proto.h"));
     }
 
     #[test]

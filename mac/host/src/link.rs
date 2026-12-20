@@ -10,7 +10,9 @@
 //! ever blocking the window.
 
 use crate::input::{self, Button, Pointer};
-use crate::input_ring::{self, InputRingWriter, KOSM_INPUT_WHEEL_HORIZONTAL, KOSM_INPUT_WHEEL_VERTICAL, RingEvent};
+use crate::input_ring::{
+    self, InputRingWriter, KOSM_INPUT_WHEEL_HORIZONTAL, KOSM_INPUT_WHEEL_VERTICAL, RingEvent,
+};
 use crate::scroll::Notches;
 use guesthouse_basics::capped_line::read_capped_line;
 use serde_json::{Value, json};
@@ -61,7 +63,8 @@ impl Mice {
         let entries = list.as_array()?;
         let index = |pointer: Pointer| {
             for wanted in pointer.names() {
-                if let Some(id) = entries.iter().find(|m| m["name"] == *wanted).and_then(|m| m["index"].as_u64())
+                if let Some(id) =
+                    entries.iter().find(|m| m["name"] == *wanted).and_then(|m| m["index"].as_u64())
                 {
                     return Some(id);
                 }
@@ -279,7 +282,9 @@ impl Link {
 
     /// Sends a press+release tap (e.g. Caps Lock) directly via the binary ring or QMP fallback.
     pub fn send_key_tap(&self, qcode: &'static str, linux_code: u16) {
-        if self.ring.try_push(&[RingEvent::key(linux_code, true, true), RingEvent::key(linux_code, false, true)])
+        if self
+            .ring
+            .try_push(&[RingEvent::key(linux_code, true, true), RingEvent::key(linux_code, false, true)])
         {
             return;
         }

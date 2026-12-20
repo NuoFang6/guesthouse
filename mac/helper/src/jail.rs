@@ -32,9 +32,8 @@ pub fn decode(socket: &Path) {
 /// Like [`decode`], additionally allowing Mach bootstrap lookup to one VM-scoped `pvg-host`
 /// video-import service (e.g. `guesthouse.<id>.vdec`) for zero-copy IOSurface handoff.
 pub fn decode_with_service(socket: &Path, vdec_service: Option<&str>) {
-    let entered = enter_with("guesthouse-vdec", socket, |resolved| {
-        decode_plan_with_service(resolved, vdec_service)
-    });
+    let entered =
+        enter_with("guesthouse-vdec", socket, |resolved| decode_plan_with_service(resolved, vdec_service));
     if let Err(why) = entered {
         eprintln!("guesthouse-vdec: no sandbox, no video decode: {why}");
         std::process::exit(1);

@@ -182,8 +182,7 @@ pub fn qemu_has_ram_swap(program: &Path) -> bool {
 /// Whether QEMU has a user-creatable QOM object called `object` (`-object help`).
 pub fn qemu_has_object(program: &Path, object: &str) -> bool {
     cached(program, &format!("object {object}"), || {
-        say(program, &["-object", "help"])
-            .is_some_and(|text| text.lines().any(|line| line.trim() == object))
+        say(program, &["-object", "help"]).is_some_and(|text| text.lines().any(|line| line.trim() == object))
     })
 }
 

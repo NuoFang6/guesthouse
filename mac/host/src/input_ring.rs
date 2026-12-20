@@ -283,7 +283,8 @@ impl InputRingWriter {
     pub fn open_with_wake(ring_path: &Path, wake_path: &Path) -> io::Result<Self> {
         let c_ring = c_path(ring_path)?;
         // SAFETY: `c_ring` is nul-terminated; fd is wrapped immediately in OwnedFd on success.
-        let raw_fd = unsafe { libc::open(c_ring.as_ptr(), libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        let raw_fd =
+            unsafe { libc::open(c_ring.as_ptr(), libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
         if raw_fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -338,8 +339,7 @@ impl InputRingWriter {
         if mapped == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let base = NonNull::new(mapped.cast::<u8>())
-            .ok_or_else(|| io::Error::other("mmap returned null"))?;
+        let base = NonNull::new(mapped.cast::<u8>()).ok_or_else(|| io::Error::other("mmap returned null"))?;
 
         // Open wake FIFO non-blocking with F_SETNOSIGPIPE so a dead QEMU yields EPIPE instead of SIGPIPE.
         let c_wake = c_path(wake_path)?;

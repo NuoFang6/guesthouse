@@ -77,8 +77,7 @@ pub struct GHDirectDisplayState {
 pub struct GHScreenCallbacks {
     pub ctx: *mut c_void,
     pub on_mouse_move: Option<unsafe extern "C" fn(*mut c_void, c_double, c_double, c_double, c_double)>,
-    pub on_mouse_move_fast:
-        Option<unsafe extern "C" fn(*mut c_void, c_double, c_double, c_double, c_double)>,
+    pub on_mouse_move_fast: Option<unsafe extern "C" fn(*mut c_void, c_double, c_double, c_double, c_double)>,
     pub on_mouse_button: Option<unsafe extern "C" fn(*mut c_void, c_int, bool)>,
     pub on_mouse_motion: Option<unsafe extern "C" fn(*mut c_void, c_double, c_double)>,
     pub on_scroll: Option<unsafe extern "C" fn(*mut c_void, c_double, c_double, bool, u32)>,

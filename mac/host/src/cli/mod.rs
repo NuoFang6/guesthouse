@@ -568,7 +568,8 @@ mod tests {
         set("share-read-only", "off").unwrap();
         let rw = command();
         assert!(
-            rw.contains("string=guesthouse-fs-rw") && rw.contains("First,writable=on,project=on,cache-ms=1000")
+            rw.contains("string=guesthouse-fs-rw")
+                && rw.contains("First,writable=on,project=on,cache-ms=1000")
         );
         set("share-project-files", "off").unwrap();
         assert!(!command().contains("project="));
@@ -784,9 +785,7 @@ mod tests {
 
         run_str(&machines, &["set", "linux", "system-disk-virtio", "on"]).unwrap();
         assert!(
-            run_str(&machines, &["show", "linux"])
-                .unwrap()
-                .contains("System disk:     virtio-blk-iothread")
+            run_str(&machines, &["show", "linux"]).unwrap().contains("System disk:     virtio-blk-iothread")
         );
         let after = run_str(&machines, &["command", "linux"]).unwrap();
         assert!(after.contains("iothread,id=sys-io,poll-max-ns=0"));
@@ -817,10 +816,9 @@ mod tests {
 
         run_str(&machines, &["set", "linux", "system-disk-virtio", "off"]).unwrap();
         assert_eq!(run_str(&machines, &["command", "linux"]).unwrap(), before);
-        let saved: serde_json::Value = serde_json::from_slice(
-            &fs::read(machines.join("linux").join(store::MACHINE_FILE)).unwrap(),
-        )
-        .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(machines.join("linux").join(store::MACHINE_FILE)).unwrap())
+                .unwrap();
         assert!(saved.get("system_disk_virtio").is_none());
     }
 }

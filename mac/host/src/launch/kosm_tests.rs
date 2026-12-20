@@ -210,7 +210,9 @@ fn system_disk_virtio_switches_linux_boot_disk_to_virtio_blk_with_iothread() {
     // Disk flush option is preserved on the drive backend with system_disk_virtio.
     let full_flush =
         qemu_args(&Launch { system_disk_virtio: true, disk_flush: DiskFlush::Full, ..base.clone() });
-    assert!(full_flush.iter().any(|a| a.contains("id=hd,") && a.ends_with(",discard=unmap,file.full-fsync=on")));
+    assert!(
+        full_flush.iter().any(|a| a.contains("id=hd,") && a.ends_with(",discard=unmap,file.full-fsync=on"))
+    );
 
     // Non-Linux machines ignore system_disk_virtio and stay on NVMe.
     for kind in [WINDOWS, "Linux", "other"] {
@@ -298,12 +300,7 @@ fn kosm_input_attaches_virtio_input_and_ring_for_linux_without_moving_pci_slots(
     assert!(!kosm_input_with_override(WINDOWS, true, None));
     assert!(!kosm_input_with_override("other", true, None));
 
-    let linux = Launch {
-        kind: LINUX.into(),
-        memory_give_back: true,
-        host_swap_mb: 2048,
-        ..launch()
-    };
+    let linux = Launch { kind: LINUX.into(), memory_give_back: true, host_swap_mb: 2048, ..launch() };
     let without = qemu_args(&linux);
     let with_kosm = qemu_args(&Launch { kosm_input: true, ..linux.clone() });
 
@@ -327,7 +324,13 @@ fn kosm_input_attaches_virtio_input_and_ring_for_linux_without_moving_pci_slots(
     // Every existing PCI device keeps its exact relative ordering before kosm-input.
     let pci_before = |args: &[String]| -> Vec<String> {
         args.windows(2)
-            .filter(|w| w[0] == "-device" && !w[1].starts_with("usb-") && !w[1].starts_with("virtio-keyboard") && !w[1].starts_with("virtio-mouse") && !w[1].starts_with("virtio-tablet"))
+            .filter(|w| {
+                w[0] == "-device"
+                    && !w[1].starts_with("usb-")
+                    && !w[1].starts_with("virtio-keyboard")
+                    && !w[1].starts_with("virtio-mouse")
+                    && !w[1].starts_with("virtio-tablet")
+            })
             .map(|w| w[1].clone())
             .collect()
     };

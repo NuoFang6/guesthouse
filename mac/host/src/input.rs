@@ -277,11 +277,17 @@ impl Input {
             return ModifierChange::Tap { qcode: name, linux };
         }
         if self.keys.contains(&name) {
-            self.key_change(code, false)
-                .map_or(ModifierChange::None, |(qcode, linux)| ModifierChange::Key { qcode, linux, down: false })
+            self.key_change(code, false).map_or(ModifierChange::None, |(qcode, linux)| ModifierChange::Key {
+                qcode,
+                linux,
+                down: false,
+            })
         } else if flag_on {
-            self.key_change(code, true)
-                .map_or(ModifierChange::None, |(qcode, linux)| ModifierChange::Key { qcode, linux, down: true })
+            self.key_change(code, true).map_or(ModifierChange::None, |(qcode, linux)| ModifierChange::Key {
+                qcode,
+                linux,
+                down: true,
+            })
         } else {
             ModifierChange::None
         }

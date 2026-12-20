@@ -707,18 +707,8 @@ pub fn start(
     let kernel_block = memory::host_pointer(memory, setup.kernel_block, setup.kernel_block_bytes)
         .ok_or("the kernel block is no guest memory")?;
 
-    let Symbols {
-        start,
-        stop,
-        stats,
-        gpu_busy,
-        shown,
-        modes,
-        own_texture,
-        own_iosurface,
-        set_clock,
-        ..
-    } = load(path)?;
+    let Symbols { start, stop, stats, gpu_busy, shown, modes, own_texture, own_iosurface, set_clock, .. } =
+        load(path)?;
     let gate = Arc::new(Gate::default());
     // Only with both ends: someone to show a surface, and a dylib that takes the answer.
     let export = export.filter(|_| shown.is_some()).map(Mutex::new);

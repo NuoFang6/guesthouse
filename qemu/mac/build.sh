@@ -91,8 +91,9 @@ for patch in "$here"/patches/*.patch; do
 done
 if [ "$virtiofs" = enabled ]; then
     echo "adding experimental guesthouse-fs-pci"
-    cp "$here/virtiofs/guesthouse-fs.c" "$here/virtiofs/guesthouse-fs-watch.c" \
-       "$here/virtiofs/guesthouse-fs-watch.h" "$here/virtiofs/wire.h" "$src/hw/virtio/"
+    cp "$here/virtiofs/guesthouse-fs.c" "$here/virtiofs/guesthouse-fs-io.h" \
+       "$here/virtiofs/guesthouse-fs-watch.c" "$here/virtiofs/guesthouse-fs-watch.h" \
+       "$here/virtiofs/wire.h" "$src/hw/virtio/"
     # Register with the PCI source set on this QEMU pin.
     python3 - "$src/hw/virtio/meson.build" <<'PY'
 from pathlib import Path

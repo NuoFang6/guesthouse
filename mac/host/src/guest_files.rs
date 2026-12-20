@@ -563,11 +563,8 @@ mod tests {
             let mut reader = BufReader::new(stream);
             let (req, stream) = receive(&mut reader);
             assert_eq!(req, json!({"op":"hello"}));
-            writeln!(
-                stream,
-                r#"{{"ok":true,"guest":"linux","version":5,"drop_stream":1,"drop_bin":1}}"#
-            )
-            .unwrap();
+            writeln!(stream, r#"{{"ok":true,"guest":"linux","version":5,"drop_stream":1,"drop_bin":1}}"#)
+                .unwrap();
             for ((file, name), digest) in expected.iter().zip(["bin (2).dat", "empty"]).zip(expected_sha) {
                 let (req, stream) = receive(&mut reader);
                 assert_eq!(req["op"], "drop_begin");
