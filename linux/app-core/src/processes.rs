@@ -44,6 +44,13 @@ impl Qemu {
         names_slot(context, &self.words, slot)
     }
 
+    /// Read the current arguments of a previously identified VM without scanning all of /proc again.
+    pub(crate) fn in_slot(context: &Context, seen: Seen, machine: &Machine) -> Option<Self> {
+        let qemu = Self { seen, words: process_words(context, seen.pid)? };
+        (seen.is_alive(context) && qemu.names_slot(context, context.slot) && qemu.runs(machine))
+            .then_some(qemu)
+    }
+
     fn ram_option(&self) -> Option<&str> {
         let pair = self.words.windows(2).find(|pair| pair[0] == b"-m")?;
         std::str::from_utf8(&pair[1]).ok()

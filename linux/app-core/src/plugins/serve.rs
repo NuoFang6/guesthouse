@@ -198,7 +198,7 @@ impl Host<'_> {
         if let Request::Subscribe { kinds } = request {
             return self.subscribe(id, asked, kinds);
         }
-        // Each of the others reaches QEMU's monitor or the desktop, a guest port's too.
+        // All other requests count against the same limit, including read-only queries.
         if let Err(said) = self.within_asks(id) {
             return self.send(id, &Answer::refused(asked, said).packet());
         }

@@ -24,6 +24,7 @@ fn requests() -> Vec<Request> {
         Request::UsbDetach { device: "usb-2-9".into() },
         Request::ShowScreen { fullscreen: true, output: Some("DP-1".into()) },
         Request::ShowScreen { fullscreen: false, output: None },
+        Request::MemoryStatus,
     ]
 }
 
@@ -50,12 +51,16 @@ fn guesthouse_messages() -> Vec<(&'static str, Vec<u8>, GuesthouseMessage)> {
         name: "Controller".into(),
         attached: false,
     }];
+    let host = HostMemory { total_bytes: 32 << 30, available_bytes: 12 << 30, boot_bytes: 8 << 30 };
+    let guest = GuestMemory { total_bytes: 8126464 << 10, available_bytes: 3 << 30, age_ms: 1500 };
     let answers = [
         Answer::done(1),
         Answer { resources: 1, ..Answer::done(2) },
         Answer { port: Some(40123), ..Answer::done(3) },
         Answer { devices: Some(devices), ..Answer::done(5) },
         Answer::refused(4, "The plugin wasn't granted move-vcpus."),
+        Answer { memory: Some(MemoryStatus { host: host.clone(), guest: None }), ..Answer::done(11) },
+        Answer { memory: Some(MemoryStatus { host, guest: Some(guest) }), ..Answer::done(12) },
     ];
     let stopped = Event { kind: EventKind::Stopped, reason: Some("Windows shut down.".into()) };
     let started = Event { kind: EventKind::StartFinished, reason: None };
@@ -111,7 +116,8 @@ fn each_request_needs_its_capability() {
             "usb-devices",
             "usb-devices",
             "show-screen",
-            "show-screen"
+            "show-screen",
+            "memory-status"
         ]
     );
     assert!(EventKind::ALL.iter().all(|kind| EventKind::from_word(kind.word()) == Some(*kind)));
@@ -192,4 +198,15 @@ fn unknown_optional_fields_do_not_change_existing_request_semantics() {
     let extended = br#"{"t":"answer","id":45,"ok":true,"future":{"flag":true}}"#;
     let (message, _) = parse_delivery::<()>(extended, vec![]).unwrap();
     assert_eq!(message, GuesthouseMessage::Answer(Answer::done(45)));
+}
+
+#[test]
+fn a_memory_answer_contains_only_readings() {
+    let host = HostMemory { total_bytes: 16 << 30, available_bytes: 6 << 30, boot_bytes: 4 << 30 };
+    for reply in [Answer::refused(3, "unavailable"), Answer { resources: 1, ..Answer::done(3) }] {
+        let memory = Some(MemoryStatus { host: host.clone(), guest: None });
+        assert!(parse_guesthouse_packet(&Answer { memory, ..reply }.packet()).is_err());
+    }
+    assert!(parse_plugin_packet(br#"{"t":"memory-status"}"#).is_err());
+    assert!(parse_guesthouse_packet(br#"{"t":"answer","id":3,"ok":true,"memory":{"guest":null}}"#).is_err());
 }

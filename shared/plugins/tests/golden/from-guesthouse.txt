@@ -4,6 +4,8 @@ answer {"fds":1,"id":2,"ok":true,"t":"answer"}
 answer {"id":3,"ok":true,"port":40123,"t":"answer"}
 answer {"devices":[{"attached":false,"id":"usb-2-9","name":"Controller","product":"028e","vendor":"045e"}],"id":5,"ok":true,"t":"answer"}
 answer {"error":"The plugin wasn't granted move-vcpus.","id":4,"ok":false,"t":"answer"}
+answer {"id":11,"memory":{"guest":null,"host":{"available_bytes":12884901888,"boot_bytes":8589934592,"total_bytes":34359738368}},"ok":true,"t":"answer"}
+answer {"id":12,"memory":{"guest":{"age_ms":1500,"available_bytes":3221225472,"total_bytes":8321499136},"host":{"available_bytes":12884901888,"boot_bytes":8589934592,"total_bytes":34359738368}},"ok":true,"t":"answer"}
 event {"kind":"start-finished","t":"event"}
 event {"kind":"stopped","reason":"Windows shut down.","t":"event"}
 settings {"settings":{"pads":"auto","poll_hz":250,"rumble":true},"t":"settings"}

@@ -14,8 +14,8 @@ mod from_guesthouse;
 mod from_plugin;
 
 pub use from_guesthouse::{
-    Answer, Event, EventKind, GuesthouseMessage, Hello, Machine, UsbDevice, parse_delivery,
-    parse_guesthouse_packet, revoked_packet, settings_packet,
+    Answer, Event, EventKind, GuestMemory, GuesthouseMessage, Hello, HostMemory, Machine, MemoryStatus,
+    UsbDevice, parse_delivery, parse_guesthouse_packet, revoked_packet, settings_packet,
 };
 pub use from_plugin::{
     Level, PluginMessage, Request, parse_plugin_packet, plugin_hello_packet, status_packet,

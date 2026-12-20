@@ -205,6 +205,7 @@ pub fn permissions(manifest: &Manifest) -> Vec<PluginDetailsVm> {
             Capability::Events => ("Machine events", "The plugin receives notifications for this machine, including restarts."),
             Capability::WatchScreen => ("Screen capture", "Anything visible on the guest display, including private content, can appear in the frames the plugin receives."),
             Capability::GuestPort => ("Guest ports", "Guesthouse connects the plugin to its guest program through the ports listed above."),
+            Capability::MemoryStatus => ("Memory status", "The plugin sees total and available RAM on this PC, the machine's starting RAM and any RAM figures the guest reports. It cannot change the allocation with this permission."),
             Capability::MoveVcpus => ("CPU placement", "Changing which host cores run the virtual CPUs can affect performance on this PC."),
             Capability::UsbProvider => ("USB profiles", "Choose the group separately in USB Devices. Only its IDs, interface classes and selected roles are sent. The plugin can use its own guest port if granted."),
             Capability::UsbDevices => ("USB devices", "While the guest has a device, apps on this PC may lose access to it."),
@@ -223,6 +224,20 @@ pub fn permissions(manifest: &Manifest) -> Vec<PluginDetailsVm> {
             text: format!("{scope}\n\n{note}").into(),
         }
     }).collect()
+}
+
+#[test]
+fn the_memory_permission_explains_both_sources_and_the_read_only_limit() {
+    let manifest =
+        Manifest::parse(include_str!("../../../../../shared/plugins/tests/golden/full.plugin.toml")).unwrap();
+    let details = permissions(&manifest);
+    let memory = details.iter().find(|detail| detail.title == "Memory status").unwrap();
+    assert!(memory.name.contains("memory-status"));
+    assert!(
+        memory.text.contains("this PC")
+            && memory.text.contains("guest")
+            && memory.text.contains("cannot change")
+    );
 }
 
 #[test]

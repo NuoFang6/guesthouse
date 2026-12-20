@@ -123,7 +123,10 @@ fn cgroup2_mount(context: &Context) -> Option<PathBuf> {
 }
 
 fn host_room(context: &Context) -> Result<(u64, u64)> {
-    let (total, available) = (host::total_ram(context), host::available_ram(context));
+    in_cgroup(context, host::total_ram(context), host::available_ram(context))
+}
+
+pub(crate) fn in_cgroup(context: &Context, total: u64, available: u64) -> Result<(u64, u64)> {
     let Some(root) = cgroup2_mount(context) else { return Ok((total, available)) };
     let groups = context.processes.join("self/cgroup");
     let membership = if groups.try_exists()? { fs::read_to_string(groups)? } else { String::new() };

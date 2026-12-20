@@ -10,3 +10,4 @@ usb-attach {"device":"usb-2-9","id":7,"t":"usb-attach"}
 usb-detach {"device":"usb-2-9","id":8,"t":"usb-detach"}
 show-screen {"fullscreen":true,"id":9,"output":"DP-1","t":"show-screen"}
 show-screen {"fullscreen":false,"id":10,"t":"show-screen"}
+memory-status {"id":11,"t":"memory-status"}

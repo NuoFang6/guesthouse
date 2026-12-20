@@ -33,7 +33,7 @@ fn running_machine(context: &Context) -> Machine {
     let qemu = context.paths.qemu.display().to_string();
     let monitor = format!("unix:{}/qmp.sock,server=on", context.run_folder(None).display());
     let disk = format!("file={},format=qcow2", machine.disk);
-    fake_process(context, QEMU_PID, &[&qemu, "-qmp", &monitor, &disk], &[], "");
+    fake_process(context, QEMU_PID, &[&qemu, "-qmp", &monitor, &disk, "-m", "8G"], &[], "");
     machine
 }
 
@@ -754,4 +754,99 @@ fn usb_provider_accepts_only_a_live_ui_pick_and_expires_the_whole_group() {
     let _again = linked(&mut host, &ctx, "sensor");
     assert!(!submit(&mut host, &choice));
     assert!(offer().active.is_none());
+}
+
+fn memory_request(host: &mut Host, plugin: &Connection, id: u64) -> Answer {
+    plugin.send(&Request::MemoryStatus.packet(id), &[]).unwrap();
+    let (answer, resources) = answered(host, plugin);
+    assert_eq!(answer.id, id);
+    assert!(resources.is_empty());
+    answer
+}
+
+#[test]
+fn memory_status_is_granted_per_plugin_and_reads_this_run_in_its_cgroup() {
+    use crate::agent::stand_in::ScriptedAgent;
+    use crate::host::GIB;
+    use guesthouse_plugins_core::link::HostMemory;
+
+    let scratch = Scratch::new();
+    let mut context = context(&scratch);
+    let agent = Arc::new(ScriptedAgent::answering(&["7340032 1048576\r\n"]));
+    context.agent = agent.clone();
+    let mut machine = running_machine(&context);
+    machine.ram_gib = 4;
+    machine.automatic_ram = true;
+    machine.save(&context).unwrap();
+    crate::agent::make_token(&context, &machine).unwrap();
+    scratch.write("proc/self/cgroup", "0::/apps\n");
+    scratch.write("groups/apps/memory.max", (16 * GIB).to_string());
+    scratch.write("groups/apps/memory.current", (11 * GIB).to_string());
+    scratch.write(
+        "mountinfo",
+        format!("26 25 0:23 / {} rw - cgroup2 cgroup2 rw\n", scratch.path("groups").display()),
+    );
+    agreed(&context, &machine, EXTERNAL, None, &scratch);
+    agreed(&context, &machine, &asking("reader", "\"memory-status\"", ""), None, &scratch);
+    let mut host = Host::new(&context, machine);
+    let watcher = linked(&mut host, &context, "watcher");
+    let plugin = linked(&mut host, &context, "reader");
+    let denied = memory_request(&mut host, &watcher, 1);
+    assert!(denied.error.contains("not granted memory-status") && denied.memory.is_none());
+    assert!(agent.requests.lock().unwrap().is_empty());
+
+    let first = memory_request(&mut host, &plugin, 2).memory.unwrap();
+    assert_eq!(
+        first.host,
+        HostMemory { total_bytes: 16 * GIB, available_bytes: 5 * GIB, boot_bytes: 8 * GIB }
+    );
+    assert_eq!(first.guest, None);
+    host.memory.collect_query();
+    let guest = memory_request(&mut host, &plugin, 3).memory.unwrap().guest.unwrap();
+    assert_eq!((guest.total_bytes, guest.available_bytes), (7 * GIB, GIB));
+    context.clock.sleep(Duration::from_secs(2));
+    let next = memory_request(&mut host, &plugin, 4).memory.unwrap();
+    assert_eq!(next.guest.unwrap().age_ms, 2000);
+    assert_eq!(agent.requests.lock().unwrap().len(), 1);
+    assert!(memory_request(&mut host, &watcher, 5).memory.is_none());
+
+    // The same PID can belong to a different run before the next lifecycle check.
+    crate::process_stat::stand_in::write_stat(&context, QEMU_PID, 'S', 8888);
+    assert!(!memory_request(&mut host, &plugin, 6).ok);
+    host.look_again();
+    assert!(memory_request(&mut host, &plugin, 7).memory.unwrap().guest.is_none());
+    host.memory.collect_query();
+    for id in 6..=super::requests::MOST_ASKS as u64 {
+        assert!(memory_request(&mut host, &plugin, id + 2).ok);
+    }
+    assert!(memory_request(&mut host, &plugin, 99).error.contains("in the last minute"));
+    assert_eq!(agent.requests.lock().unwrap().len(), 2);
+    host.end();
+}
+
+#[test]
+fn memory_status_requires_host_counts_and_this_machines_running_qemu() {
+    let scratch = Scratch::new();
+    let context = context(&scratch);
+    let machine = running_machine(&context);
+    agreed(&context, &machine, &asking("reader", "\"memory-status\"", ""), None, &scratch);
+    let mut host = Host::new(&context, machine);
+    let plugin = linked(&mut host, &context, "reader");
+    fs::write(&context.meminfo, "MemTotal: 4096 kB\nSwapFree: 9000 kB\n").unwrap();
+    let missing = memory_request(&mut host, &plugin, 1);
+    assert!(!missing.ok && missing.memory.is_none());
+    fs::write(&context.meminfo, "MemTotal: 4096 kB\nMemAvailable: 0 kB\nSwapFree: 9000 kB\n").unwrap();
+    assert_eq!(memory_request(&mut host, &plugin, 2).memory.unwrap().host.available_bytes, 0);
+    let file = context.processes.join(QEMU_PID.to_string()).join("cmdline");
+    let words = fs::read_to_string(&file).unwrap();
+    for changed in [
+        words.replace("8G", "unknown"),
+        words.replace("win.qcow2", "other.qcow2"),
+        words.replace("qmp.sock", "other.sock"),
+    ] {
+        fs::write(&file, changed).unwrap();
+        let answer = memory_request(&mut host, &plugin, 3);
+        assert!(!answer.ok && answer.memory.is_none());
+    }
+    host.end();
 }

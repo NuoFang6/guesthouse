@@ -12,3 +12,4 @@ deps/usb-driver-setup.exe may ask for Windows to restart, which Guesthouse leave
 It sees the guest's screen.
 It moves the machine's virtual CPUs between this PC's cores.
 It opens the machine's screen, and can make it fill a monitor.
+It reads RAM figures for this PC and the guest.

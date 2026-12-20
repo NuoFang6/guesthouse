@@ -90,6 +90,29 @@ pub struct UsbDevice {
     pub attached: bool,
 }
 
+/// Figures observed on the host. Boot RAM is the allocation for this run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostMemory {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub boot_bytes: u64,
+}
+
+/// Only the guest OS reports these figures. Age is measured from the start of the query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestMemory {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub age_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryStatus {
+    pub host: HostMemory,
+    /// Absent when there is no recent reading from this guest.
+    pub guest: Option<GuestMemory>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Answer {
     /// The `id` of the request it answers.
@@ -103,6 +126,8 @@ pub struct Answer {
     pub port: Option<u16>,
     /// Only an answer to `usb-list` has them.
     pub devices: Option<Vec<UsbDevice>>,
+    /// Only a successful answer to `memory-status` has this.
+    pub memory: Option<MemoryStatus>,
 }
 
 impl Answer {
@@ -127,6 +152,9 @@ impl Answer {
         }
         if let Some(devices) = &self.devices {
             value["devices"] = json!(devices);
+        }
+        if let Some(memory) = &self.memory {
+            value["memory"] = json!(memory);
         }
         packet(&value)
     }
@@ -212,6 +240,8 @@ struct RawAnswer {
     port: Option<u16>,
     #[serde(default)]
     devices: Option<Vec<UsbDevice>>,
+    #[serde(default)]
+    memory: Option<MemoryStatus>,
 }
 
 #[derive(Deserialize)]
@@ -252,6 +282,11 @@ pub fn parse_guesthouse_packet(packet: &[u8]) -> Result<GuesthouseMessage, LinkP
             if !answer.ok && answer.error.is_empty() {
                 return Err(malformed(k, "a refusal says why, in error"));
             }
+            if answer.memory.is_some()
+                && (!answer.ok || answer.fds != 0 || answer.port.is_some() || answer.devices.is_some())
+            {
+                return Err(malformed(k, "memory comes alone in a successful answer"));
+            }
             GuesthouseMessage::Answer(Answer {
                 id: answer.id,
                 ok: answer.ok,
@@ -259,6 +294,7 @@ pub fn parse_guesthouse_packet(packet: &[u8]) -> Result<GuesthouseMessage, LinkP
                 resources: answer.fds,
                 port: answer.port,
                 devices: answer.devices,
+                memory: answer.memory,
             })
         }
         "usb-group" => {

@@ -272,7 +272,7 @@ fn v1_rejects_deferred_features() {
     for field in ["nvidia_gpu_pv", "macos"] {
         assert!(said(&format!("{HEAD}[{field}]\n")).contains(field));
     }
-    for word in ["virtual-media", "adjust-memory"] {
+    for word in ["virtual-media", "adjust-memory", "memory-start", "memory-request"] {
         assert!(said(&format!("{HEAD}capabilities = ['{word}']\n")).contains(word));
     }
     for kind in ["button", "usb"] {

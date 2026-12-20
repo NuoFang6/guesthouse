@@ -105,6 +105,7 @@ name.
 | `watch-screen` | sees the guest's screen | hands it a connection to the machine's mirror |
 | `guest-install` | installs components in Windows | verifies, provisions and removes an approved Windows component |
 | `guest-port` | can talk to its own program in the guest | makes its ports at each start and hands them over |
+| `memory-status` | reads RAM figures for this PC and the guest | reports the current run's starting RAM and separate host and guest measurements |
 | `move-vcpus` | moves the machine's virtual CPUs between this PC's cores | changes CPU placement for the current run |
 | `usb-provider` | receives the USB details of a group you choose | sends a snapshot after you select **Share info** |
 | `usb-devices` | gives the machine USB devices from its list, and takes them back | lists, attaches and detaches the devices its list matches |
@@ -216,6 +217,7 @@ What a plugin sends:
 | `subscribe` | `id`, `kinds` | the events to send from now on, by name. Those that hold now come at once. |
 | `watch-screen` | `id` | the machine's mirror |
 | `guest-port` | `id`, `name` | one of its guest ports |
+| `memory-status` | `id` | [read this machine's RAM figures](#reading-ram) |
 | `move-vcpus` | `id`, `to` | `vcache`, `other`, `all` or this PC's CPUs, such as `0-7,16-23` |
 | `usb-list` | `id` | the devices plugged in that its list matches |
 | `usb-attach`, `usb-detach` | `id`, `device` | a device by the id `usb-list` gives, such as `usb-2-9` |
@@ -226,7 +228,7 @@ What Guesthouse sends:
 | `t` | Fields | What it is |
 |---|---|---|
 | `hello` | as above | first, once the plugin has said who it is |
-| `answer` | `id`, `ok`, and as it applies `error`, `fds`, `port`, `devices` | `fds` counts the resources that came with it; `port` is a TCP guest port's port on this PC's loopback; `devices` is `usb-list`'s, each with `id`, `vendor`, `product`, `name` and `attached` |
+| `answer` | `id`, `ok`, and as it applies `error`, `fds`, `port`, `devices`, `memory` | `fds` counts the resources that came with it; `port` is a TCP guest port's port on this PC's loopback; `devices` is `usb-list`'s, each with `id`, `vendor`, `product`, `name` and `attached` |
 | `usb-group` | `profile`, `key`, `members` | chosen USB details or an empty list when sharing ends |
 | `event` | `kind`, and `reason` with `stopped` | something that happened to the machine |
 | `settings` | `settings` | every value again, after one changed |
@@ -261,13 +263,43 @@ What each request does:
   isn't, is done. What a plugin attached stays attached when the plugin ends, until the machine stops.
 
 Guesthouse does one request at a time, on one thread for all of a machine's plugins.
-`guest-port`, `watch-screen`, `move-vcpus`, `show-screen` and the `usb-` requests count towards at most 30 a minute
+`guest-port`, `watch-screen`, `memory-status`, `move-vcpus`, `show-screen` and the `usb-` requests count towards at most 30 a minute
 for each plugin; past that they are refused until a minute has gone. A plugin that stops reading, so
 that its socket fills, loses its link, as does one that sends a packet longer than 64 KiB.
 
 A packet that can't be read is refused when it has an `id` to answer, and logged either way. A request
 of a type this Guesthouse doesn't know is refused with its name; a message without an `id` of a type it
 doesn't know is passed over.
+
+## Reading RAM
+
+Declare `capabilities = ["memory-status"]` and wait for `memory-status` in the hello's `granted` list.
+Send `{"t":"memory-status","id":12}` on the running machine's link. The request takes no machine
+selector or size. It cannot change the guest's RAM or its startup settings.
+
+```json
+{
+  "t": "answer", "id": 12, "ok": true,
+  "memory": {
+    "host": {"total_bytes": 34359738368, "available_bytes": 12884901888, "boot_bytes": 8589934592},
+    "guest": {"total_bytes": 8321499136, "available_bytes": 3221225472, "age_ms": 1500}
+  }
+}
+```
+
+| Field | Source on a Linux host |
+|---|---|
+| `host.total_bytes` and `host.available_bytes` | Linux `MemTotal` and `MemAvailable` bounded by the plugin host's visible cgroup v2 limits. These exclude swap. Other VMs and the host reserve still matter for any allocation decision. |
+| `host.boot_bytes` | The running QEMU process's `-m` value. Automatic sizing can make this differ from the saved manual amount. |
+| `guest.total_bytes` and `guest.available_bytes` | Windows reports `TotalVisibleMemorySize` and `FreePhysicalMemory` through its agent. A managed Ubuntu guest reports `MemTotal` and `MemAvailable` over its existing SSH connection settings. Guesthouse converts the counts to bytes. |
+| `guest.age_ms` | Milliseconds on the host since it started the guest query. |
+
+The first request starts a background query and can return `"guest": null`. Ask again on the same
+link for the reading. Linux starts at most one query per ten seconds for all readers of this run.
+It drops samples at 20 seconds and on a detected reboot or QEMU replacement. A missing, invalid
+or unsupported guest reading stays `null`. Never infer guest usage from host availability or
+boot size. If Guesthouse cannot identify the running machine or read the host counts, it refuses
+the request. The plugin receives no agent credentials, command output or attached resources.
 
 ## Read-only USB groups
 
