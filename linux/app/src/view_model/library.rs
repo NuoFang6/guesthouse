@@ -86,7 +86,7 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
             .map(|(user, password)| CredentialsVm { user, password }),
         graphics_summary: graphics(machine),
         graphics_detail,
-        compute_summary: format!("{} cores, {} GiB", machine.cores, machine.ram_gib),
+        compute_summary: format!("{} cores, {}", machine.cores, machine.ram_label()),
         compute_detail: machine.kind_name().to_owned(),
         network_summary: network(machine).to_owned(),
         network_detail: network_detail(machine),

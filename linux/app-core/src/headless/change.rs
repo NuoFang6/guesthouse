@@ -210,11 +210,19 @@ pub(super) fn set(
             in_range("Cores", cores, least.into(), most.into())?;
             machine.cores = cores;
         }
+        "ram" if value == "auto" => {
+            must_be_off(context, &machine)?;
+            if !machine.offers_startup_ram() {
+                return Err(Failure::new("Automatic RAM is available for installed Windows VMs."));
+            }
+            machine.automatic_ram = true;
+        }
         "ram" => {
             must_be_off(context, &machine)?;
             let field = ram_field(context, &machine);
             let ram = whole_number(key, value)?;
             in_range("RAM in GiB", ram, field.lower, field.upper.max(machine.ram_gib.into()))?;
+            machine.automatic_ram = false;
             machine.ram_gib = ram;
         }
         PROFILE => {
@@ -570,7 +578,20 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
     } else {
         line(out, "cores", &machine.cores)?;
     }
-    line(out, "ram", &format!("{} GiB", machine.ram_gib))?;
+    line(out, "ram", &machine.ram_label())?;
+    if machine.uses_startup_ram() {
+        line(out, "ram-manual", &format!("{} GiB", machine.ram_gib))?;
+        if let Some((_, qemu)) = crate::processes::running_machine(context, machine) {
+            if let Some(gib) = qemu.boot_ram_gib() {
+                line(out, "ram-this-run", &format!("{gib} GiB"))?;
+            }
+        } else if must_be_off(context, machine).is_ok()
+            && let Ok(plan) = crate::startup_ram::budget(context, machine)
+        {
+            line(out, "ram-start-now", &format!("{} GiB", plan.initial_gib))?;
+            line(out, "ram-start-limit", &format!("{} GiB", plan.capacity_gib))?;
+        }
+    }
     let has = profile::matching(machine, &profile::pc(context, machine));
     line(out, PROFILE, &has.map_or("custom".to_owned(), |which| which.name().to_lowercase()))?;
     if machine.kind != Kind::Linux {

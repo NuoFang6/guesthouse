@@ -27,13 +27,13 @@ fn processor(taking: &Use, cores: u32) -> UseRowVm {
     }
 }
 
-fn memory(bytes: u64, ram_gib: u32) -> UseRowVm {
+fn memory(bytes: u64, ram_gib: Option<u32>) -> UseRowVm {
     let held = bytes as f64 / BYTES_PER_GIB;
     UseRowVm {
         label: "Memory".to_owned(),
-        value: format!("{held:.1} of {ram_gib} GiB"),
+        value: ram_gib.map_or_else(|| format!("{held:.1} GiB"), |gib| format!("{held:.1} of {gib} GiB")),
         note: "What it holds of this PC's".to_owned(),
-        percent: share(held, f64::from(ram_gib)),
+        percent: ram_gib.and_then(|gib| share(held, f64::from(gib))),
     }
 }
 
@@ -86,7 +86,11 @@ pub fn rows(app: &App, entry: &Entry) -> Vec<UseRowVm> {
     };
     let machine = &entry.machine;
     let mut rows = vec![processor(&taking, machine.cores)];
-    rows.extend(taking.memory_bytes.map(|bytes| memory(bytes, machine.ram_gib)));
+    rows.extend(
+        taking
+            .memory_bytes
+            .map(|bytes| memory(bytes, (!machine.uses_startup_ram()).then_some(machine.ram_gib))),
+    );
     rows.extend(storage(&taking));
     rows.extend(card(&app.areas.network.cards, &machine.name));
     rows

@@ -157,6 +157,7 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              dns, sound, share, window-speed, dlss, start-unjailed, remote-desktop, ssh,
                              app-windows, remote-view, auto-snapshot, share-read-only, iso,
                              throwaway, vendor-id, system-drive, allow-mcp, virtio-net
+                             ram takes a size in GiB or auto for installed Windows guests.
                              only-through is an interface's name, such as wg0, or off. dns is an
                              IPv4 address, or auto. iso is an ISO path, or none. vendor-id takes
                              retry: a Windows machine kept on Microsoft's vendor ID has its card

@@ -138,6 +138,8 @@ pub struct Machine {
     pub cores: u32,
     #[serde(default = "default_ram")]
     pub ram_gib: u32,
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub automatic_ram: bool,
     #[serde(default = "default_screen")]
     pub screen: String,
     #[serde(default = "default_refresh")]
@@ -377,6 +379,7 @@ impl Machine {
             vars: vars.to_owned(),
             cores: default_cores(),
             ram_gib: default_ram(),
+            automatic_ram: false,
             screen: default_screen(),
             refresh_hz: default_refresh(),
             macos_refresh_hz: None,
@@ -665,7 +668,7 @@ impl Machine {
             Kind::Plain => format!("{kind}, {cores} cores, {ram} GiB, no GPU acceleration"),
             Kind::Linux if self.gpu_preview => format!("{kind}, {cores} cores, {ram} GiB, GPU preview"),
             Kind::Linux => format!("{kind}, {cores} cores, {ram} GiB, no GPU"),
-            Kind::Windows => format!("{kind}, {cores} cores, {ram} GiB, {screen}"),
+            Kind::Windows => format!("{kind}, {cores} cores, {}, {screen}", self.ram_label()),
         };
         self.with_throwaway(summary)
     }

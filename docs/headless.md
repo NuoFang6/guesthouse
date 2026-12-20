@@ -187,7 +187,8 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 
 | Setting | Value | Machines |
 |---|---|---|
-| `cores`, `ram` | a whole number, within what this PC allows. While [Use the entire CPU](guest-cpu-placement.md) is on, the cores follow this PC and `set` refuses `cores`, and `show` says so with the count kept for when it's off | all |
+| `cores` | a whole number, within what this PC allows. While [Use the entire CPU](guest-cpu-placement.md) is on, the cores follow this PC and `set` refuses `cores`, and `show` says so with the count kept for when it's off | all |
+| `ram` | whole GiB within what this PC allows, or `auto` for installed Windows VMs | all |
 | `vram` | the video memory cap in GiB, 0 for none | Windows |
 | `sound` | on or off | Windows |
 | `window-speed` | on or off: whether programs in a window are shown without a copy of every frame, and on NVIDIA whether Vulkan and OpenGL present through DXGI | Windows |
@@ -259,6 +260,23 @@ If that start then fails, `start` says so and tells you the snapshot, and `go-ba
 `set NAME profile light`, `balanced` or `gaming` sets the machine's cores, its RAM and Core Pinning in one go, sized for this PC, and says what they came to. The machine must be off. Light is a quarter of the cores (2 to 4) and an eighth of the memory (4 to 8 GiB), for a machine that runs beside your work. Balanced is half the cores (up to 8) and a quarter of the memory (8 to 16 GiB). Gaming pins the machine to the cores Core Pinning uses on this CPU, one core each, which on a CPU whose cores are all alike is every core but the two this PC keeps; it has half the memory (8 to 32 GiB). Each is held within what the machine may have on this PC. The app has it as Performance Profile in the machine's Hardware settings. While Use the entire CPU is on, the cores follow this PC, so `profile` is refused until it is turned off in the app.
 
 Nothing is kept of the choice. `show NAME` says `profile` with the one whose three settings the machine has, and `custom` once `cores` or `ram` was set to something else.
+
+## Set RAM automatically
+
+With the VM off, `guesthouse-vm set NAME ram auto` turns on **Set RAM automatically** under
+**Hardware → Processor and Memory**. On PCs with up to 32 GiB of effective RAM,
+start with half, rounded down to whole GiB. Above 32 GiB, start with 16 GiB. Both targets
+can be lower when Linux needs room. Of what is free, Linux keeps what
+[`host-ram`](#a-pc-that-only-runs-machines) has it keep: a quarter of a desktop's RAM, a tenth of a
+server's. Guesthouse also checks other VMs, visible cgroup v2 limits and current free space. If even
+4 GiB for Windows will not fit, free some memory and try again. The chosen amount stays until shutdown.
+
+`show NAME` includes `ram-manual`. While off, `ram-start-now` estimates the initial grant and
+`ram-start-limit` shows the automatic startup limit after reserves. These estimates appear only
+if a start fits, and they reserve no pages. While running, `ram-this-run` gives the boot size.
+
+Turn the switch off to restore the saved amount. Setting a number or choosing a performance
+profile replaces it and turns off automatic sizing. Standalone QEMU commands require a fixed size.
 
 ## A snapshot before every start
 

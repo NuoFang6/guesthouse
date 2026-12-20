@@ -169,6 +169,8 @@ pub enum DevicesSwitch {
     /// Pause a running machine when the Mac sleeps and resume it on wake.
     PauseOnSleep,
     VcachePin,
+    #[cfg(target_os = "linux")]
+    AutomaticRam,
     EntireCpu,
     /// Start Without a Jail.
     NoJail,

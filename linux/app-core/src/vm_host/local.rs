@@ -456,6 +456,7 @@ impl VmHost for LocalHost<'_> {
             plan.checked_backing_files()?;
         }
         let handed = Handed { drives: &drives, throwaway: run };
+        let _ram_guard = crate::startup_ram::check_launch(self.context, machine)?;
         let started = if !plan.is_gpu() {
             self.start_plain(&plan, machine, &handed)
         } else if self.context.second_instance() {

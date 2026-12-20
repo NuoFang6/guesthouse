@@ -17,8 +17,19 @@ pub fn other_machines(context: &Context) -> Vec<Machine> {
     let own = context.slot.number();
     let others: Vec<_> =
         running_vms(context).into_iter().filter(|(slot, _)| *slot != own).map(|found| found.1).collect();
-    let is_running = |machine: &Machine| others.iter().any(|qemu| qemu.runs(machine));
-    load_all(context).0.into_iter().filter(is_running).collect()
+    load_all(context)
+        .0
+        .into_iter()
+        .filter_map(|mut machine| {
+            let qemu = others.iter().find(|qemu| qemu.runs(&machine))?;
+            if machine.uses_startup_ram()
+                && let Some(actual) = qemu.boot_ram_gib()
+            {
+                machine.ram_gib = actual;
+            }
+            Some(machine)
+        })
+        .collect()
 }
 
 /// The TCP ports on this PC that belong to VMs, whichever slot a machine ends up in. The agent's and

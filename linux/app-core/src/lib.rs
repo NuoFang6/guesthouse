@@ -105,6 +105,7 @@ pub mod snapshot_state;
 pub mod snapshots;
 pub mod start_checks;
 pub mod started_on;
+mod startup_ram;
 pub mod stopped;
 pub mod system_drive;
 pub mod tasks;

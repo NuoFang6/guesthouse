@@ -139,8 +139,7 @@ pub struct Task<'a> {
     pub action: String,
     pub machine: Machine,
     pub error: String,
-    /// The RAM a GPU machine starts with this time, when less than its own is free. The machine keeps
-    /// its own, so the next start asks for all of it again.
+    /// A size chosen just for this start, either automatically or because less RAM is free.
     pub ram_this_run: Option<u32>,
     /// The desktop on the card is still to be watched once the start is reported done.
     watch_after_start: bool,
@@ -282,10 +281,13 @@ pub fn start(task: &mut Task) -> Result<()> {
     if task.machine.throwaway {
         clean_state::put_back_cut_short(task)?;
     }
-    let machine = task.machine.clone();
-    if machine.has_gpu() {
+    if task.machine.has_gpu() {
+        if task.machine.uses_startup_ram() {
+            task.ram_this_run = Some(crate::startup_ram::for_start(task.context, &task.machine)?);
+        }
         wait_for_memory(task);
     }
+    let machine = task.machine_this_run();
     if let Some(problem) = start_problems(task.context, &machine)?.into_iter().next() {
         return Err(Failure(problem));
     }
@@ -307,7 +309,9 @@ pub fn start(task: &mut Task) -> Result<()> {
     if !task.auto.note.is_empty() {
         task.error = [task.auto.note.as_str(), &task.error].join(" ").trim().to_owned();
     }
-    if let Some(gib) = task.ram_this_run {
+    if !machine.uses_startup_ram()
+        && let Some(gib) = task.ram_this_run
+    {
         let note = smaller_start_note(gib, machine.ram_gib);
         task.error = [note.as_str(), &task.error].join(" ").trim().to_owned();
     }
@@ -655,11 +659,11 @@ fn turn_off_after_failed_start(task: &mut Task) {
 /// Starts what has just been installed, if it fits. An install that worked is good news, and a full
 /// PC doesn't change that: the machine stays Off with Start ready.
 pub(super) fn start_if_there_is_room(task: &mut Task, what: &str) -> Result<()> {
-    let wanted = u64::from(task.machine.ram_gib);
-    let limit = ram_limit_for(task.context, &task.machine)?;
-    let started = if wanted > limit { Err(Failure::new("")) } else { start(task) };
+    let too_large = !task.machine.uses_startup_ram()
+        && u64::from(task.machine.ram_gib) > ram_limit_for(task.context, &task.machine)?;
+    let started = if too_large { Err(Failure::new("")) } else { start(task) };
     match started {
-        Err(failure) if wanted > limit || is_no_room(&failure) => {
+        Err(failure) if too_large || is_no_room(&failure) => {
             task.error = format!("{what} is installed. There isn't room to start it right now.");
             Ok(())
         }
@@ -929,6 +933,8 @@ fn keep_ended_run(context: &Context, action: &str) {
     }
 }
 
+#[cfg(test)]
+mod automatic_ram_tests;
 #[cfg(test)]
 mod nvapi_wrapper_tests;
 #[cfg(test)]

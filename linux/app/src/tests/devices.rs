@@ -961,6 +961,7 @@ fn usb_provider_requires_the_exact_group_and_keeps_stop_visible_after_clear() {
     assert!(!note(&card, "usb-usb-1-1").unwrap().buttons[1].enabled);
 }
 
+mod automatic_ram;
 mod driver_setup;
 mod streams;
 mod usb_editor;

@@ -23,6 +23,9 @@ const SOCKET_WAIT: &str = "0.2";
 /// The plan for a machine as it would run beside the user's own tools, or why it can't.
 fn plan(context: &Context, machine: &Machine) -> Result<VmPlan> {
     let name = &machine.name;
+    if machine.uses_startup_ram() {
+        return Err(Failure::new("Choose a fixed RAM size before exporting a standalone command."));
+    }
     if machine.throwaway {
         return Err(Failure(format!(
             "{name} is a throwaway, and a QEMU the app doesn't start would keep what it writes to the disk. \

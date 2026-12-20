@@ -585,6 +585,47 @@ fn a_profile_sets_cores_memory_and_pinning_for_this_pc() {
 }
 
 #[test]
+fn automatic_ram_is_opt_in_and_explicit_sizes_and_profiles_take_priority() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let vm = make(&context, "win", "Windows", Kind::Windows);
+    make(&context, "plain", "Plain", Kind::Plain);
+    assert!(refused(&context, "set plain ram auto").contains("Windows"));
+    assert_eq!(said(&context, "set win ram auto").1, Ok(()));
+    assert_eq!(load(&context, "win").unwrap().ram_gib, vm.ram_gib);
+    let text = said(&context, "show win").0;
+    assert!(text.contains("Automatic RAM") && text.contains("ram-manual"), "{text}");
+    assert_eq!(said(&context, "set win ram 6").1, Ok(()));
+    let fixed = load(&context, "win").unwrap();
+    assert!(!fixed.automatic_ram);
+    assert_eq!(fixed.ram_gib, 6);
+    assert_eq!(said(&context, "set win ram auto").1, Ok(()));
+    assert_eq!(said(&context, "set win profile balanced").1, Ok(()));
+    assert!(!load(&context, "win").unwrap().automatic_ram);
+}
+
+#[test]
+fn the_automatic_estimate_counts_another_vm_in_slot_zero_and_reports_the_actual_boot() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    fs::write(&context.meminfo, "MemTotal: 33554432 kB\nMemAvailable: 26214400 kB\n").unwrap();
+    let vm = make(&context, "win", "Windows", Kind::Windows);
+    assert_eq!(said(&context, "set win ram auto").1, Ok(()));
+    let alone = said(&context, "show win").0;
+    assert!(alone.contains("ram-start-now 16 GiB") && alone.contains("ram-start-limit 16 GiB"), "{alone}");
+    let qemu = context.paths.qemu.display().to_string();
+    let monitor = format!("unix:{}/qmp.sock,server=on", context.run_folder(None).display());
+    fake_process(&context, 40, &[&qemu, "-qmp", &monitor, "-m", "8G"], &[], "");
+    let shared = said(&context, "show win").0;
+    assert!(shared.contains("ram-start-now 14 GiB") && shared.contains("ram-start-limit 14 GiB"), "{shared}");
+    let disk = format!("file={},format=qcow2", vm.disk);
+    fake_process(&context, 40, &[&qemu, "-qmp", &monitor, "-m", "13G", &disk], &[], "");
+    let active = said(&context, "show win").0;
+    assert!(active.contains("ram-this-run 13 GiB"), "{active}");
+    assert!(!active.contains("ram-start-now") && !active.contains("ram-start-limit"));
+}
+
+#[test]
 fn with_the_entire_cpu_the_cores_follow_this_pc_and_are_not_set_here() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);

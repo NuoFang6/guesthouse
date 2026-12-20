@@ -29,6 +29,7 @@ pub struct DevicesFacts {
     pub pc: profile::Pc,
     /// What the RAM row says: the figure, then the reasons behind it.
     pub ram_said: String,
+    pub ram_this_run: Option<String>,
     /// Where a pinned machine runs, as the row says it ("On the V-Cache cores, CPUs 0-7,16-23");
     /// empty on a CPU with no set of cores better than the rest.
     pub vcache: String,
@@ -81,6 +82,7 @@ impl DevicesFacts {
                 most_ram: 64,
             },
             ram_said: "Up to 64 GiB".to_owned(),
+            ram_this_run: None,
             vcache: String::new(),
             one_l3_mib: None,
             most_vram: 24,
@@ -110,6 +112,13 @@ pub fn read(context: &Context, machine: &Machine) -> DevicesFacts {
         // What it has stays, so a setting that no longer fits isn't changed behind the user's back.
         most_ram: u32::try_from(ram.upper.max(wanted)).unwrap_or(u32::MAX),
         ram_said: ram.subtitle,
+        ram_this_run: if machine.uses_startup_ram() {
+            guesthouse_app_core::processes::running_machine(context, machine)
+                .and_then(|(_, qemu)| qemu.boot_ram_gib())
+                .map(|gib| format!("{gib} GiB at startup"))
+        } else {
+            None
+        },
         pc: profile::pc(context, machine),
         vcache: preferred(&context.cpus).map(|found| found.said()).unwrap_or_default(),
         one_l3_mib: one_l3_mib(&context.cpus),

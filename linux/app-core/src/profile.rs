@@ -140,12 +140,16 @@ pub fn of(machine: &Machine) -> Sizes {
 /// The profile whose sizes this machine has, if any. On a small PC two profiles can come to the same
 /// sizes, and then it is the first of them.
 pub fn matching(machine: &Machine, pc: &Pc) -> Option<Profile> {
+    if machine.uses_startup_ram() {
+        return None;
+    }
     ALL.into_iter().find(|profile| sizes(*profile, pc) == of(machine))
 }
 
 /// Writes a profile's sizes into the machine.
 pub fn apply(machine: &mut Machine, sizes: Sizes) {
     machine.cores = sizes.cores;
+    machine.automatic_ram = false;
     machine.ram_gib = sizes.ram_gib;
     machine.vcache_pin = sizes.pinned;
 }
