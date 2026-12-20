@@ -47,6 +47,18 @@ impl NetHelperClient {
         host_loopback: bool,
         hello_fds: &[RawFd],
     ) -> io::Result<Self> {
+        Self::connect_and_hello_with_flags(sock_path, num_queues, mtu, mac, host_loopback, 0, hello_fds)
+    }
+
+    pub(super) fn connect_and_hello_with_flags(
+        sock_path: &Path,
+        num_queues: u16,
+        mtu: u32,
+        mac: [u8; 6],
+        host_loopback: bool,
+        flags: u8,
+        hello_fds: &[RawFd],
+    ) -> io::Result<Self> {
         reject_symlink_socket_path(sock_path, false)?;
 
         let path_bytes = sock_path.as_os_str().as_bytes();
@@ -98,7 +110,14 @@ impl NetHelperClient {
         verify_peer_uid(sock.as_raw_fd(), my_uid)?;
         set_nonblock(sock.as_raw_fd())?;
 
-        let hello_req = NetHelperReq::hello(num_queues, mtu, mac, host_loopback, KOSM_BUS_BAR4_NET_SIZE);
+        let hello_req = NetHelperReq::hello_with_flags(
+            num_queues,
+            mtu,
+            mac,
+            host_loopback,
+            flags,
+            KOSM_BUS_BAR4_NET_SIZE,
+        );
         send_frame_timeout(sock.as_raw_fd(), &hello_req.to_bytes(), hello_fds, HELLO_TIMEOUT)?;
 
         let (raw_rep, fds) = recv_frame_timeout(sock.as_raw_fd(), 0, HELLO_TIMEOUT)?;

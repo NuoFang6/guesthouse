@@ -6,8 +6,8 @@
 //! has them). A
 //! `libkosm_host.dylib` beside this program (an app's `Contents/Helpers/`) is taken, since the
 //! app's agent starts this program with launchd's environment, where no variable of ours can be
-//! put for one machine; its pipeline archive is then `kosm/kosm-pipelines.mtl4archive` in the app's
-//! support folder. `GUESTHOUSE_KOSM_HOST` names another path, and set but empty turns it off. It is
+//! put for one machine; its pipeline archive is then
+//! `kosm/machines/<vm_id>/kosm-pipelines.mtl4archive` in the app's support folder. `GUESTHOUSE_KOSM_HOST` names another path, and set but empty turns it off. It is
 //! loaded with `dlopen` and its interface checked before READY ([`check`]), so a dylib that does not
 //! fit is never offered to the guest.
 //!
@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -589,12 +590,13 @@ fn bundled() -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Resolves and creates the pipeline archive directory before sandboxing, caching the archive
-/// path passed to `libkosm_host` so `start` never probes the filesystem outside the sandbox.
+/// Resolves and creates the per-VM pipeline archive directory before sandboxing, caching the
+/// archive path passed to `libkosm_host` so `start` never probes the filesystem outside the
+/// sandbox.
 pub fn prepare_archive(path: &std::ffi::OsStr) -> Option<PathBuf> {
     let (archive_path, dir) = resolve_archive(path);
     if let Some(ref folder) = dir
-        && let Err(why) = std::fs::create_dir_all(folder)
+        && let Err(why) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)
     {
         eprintln!("pvg-host: kosm: no folder {} for the pipeline archive: {why}", folder.display());
     }
@@ -604,29 +606,32 @@ pub fn prepare_archive(path: &std::ffi::OsStr) -> Option<PathBuf> {
 
 static ARCHIVE_CACHED: OnceLock<Option<CString>> = OnceLock::new();
 
-fn resolve_archive(path: &std::ffi::OsStr) -> (Option<CString>, Option<PathBuf>) {
-    if let Some(value) = guesthouse_helper_mac::environment::development(ENV_ARCHIVE) {
-        let dir = (!value.is_empty()).then(|| Path::new(&value).parent().map(Path::to_path_buf)).flatten();
-        return (CString::new(value.as_bytes()).ok(), dir);
-    }
-    if guesthouse_helper_mac::environment::development(ENV).is_some()
-        || bundled().is_none_or(|beside| beside.as_os_str() != path)
-    {
-        let fallback = std::env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join("Library/Caches/com.ruxn.guesthouse.pvg-host"));
-        return (None, fallback);
-    }
-    let Some(support) = guesthouse_helper_mac::environment::development("GUESTHOUSE_SUPPORT_DIR")
+fn resolve_archive(_path: &std::ffi::OsStr) -> (Option<CString>, Option<PathBuf>) {
+    let env_archive = guesthouse_helper_mac::environment::development(ENV_ARCHIVE);
+    let support = guesthouse_helper_mac::environment::development("GUESTHOUSE_SUPPORT_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
                 .map(|home| PathBuf::from(home).join("Library/Application Support/Guesthouse"))
-        })
-    else {
+        });
+    let vm_id = crate::sandbox::active_vm_id();
+    resolve_archive_with(env_archive.as_deref(), support.as_deref(), &vm_id)
+}
+
+fn resolve_archive_with(
+    env_archive: Option<&std::ffi::OsStr>,
+    support_dir: Option<&Path>,
+    vm_id: &str,
+) -> (Option<CString>, Option<PathBuf>) {
+    if let Some(value) = env_archive {
+        let dir = (!value.is_empty()).then(|| Path::new(value).parent().map(Path::to_path_buf)).flatten();
+        return (CString::new(value.as_bytes()).ok(), dir);
+    }
+    let Some(support) = support_dir else {
         return (None, None);
     };
-    let folder = support.join("kosm");
+    let folder = crate::sandbox::archive_dir_for_vm(support, vm_id);
     let cpath = CString::new(folder.join("kosm-pipelines.mtl4archive").as_os_str().as_bytes()).ok();
     (cpath, Some(folder))
 }
@@ -637,7 +642,7 @@ fn archive(path: &std::ffi::OsStr) -> Option<CString> {
     }
     let (cpath, dir) = resolve_archive(path);
     if let Some(folder) = dir
-        && let Err(why) = std::fs::create_dir_all(&folder)
+        && let Err(why) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder)
     {
         eprintln!("pvg-host: kosm: no folder {} for the pipeline archive: {why}", folder.display());
     }

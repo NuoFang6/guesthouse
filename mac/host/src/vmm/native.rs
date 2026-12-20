@@ -28,7 +28,10 @@ use crate::playback::Output;
 use crate::state::Ending;
 use guesthouse_basics::capped_line::read_capped_line;
 use serde_json::{Value, json};
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
@@ -62,6 +65,15 @@ impl NativeControl {
         read_reply(&stream)
     }
 
+    /// Sends one JSON RPC request accompanied by an ancillary `SCM_RIGHTS` file descriptor and
+    /// reads the single-line JSON reply with `read_timeout`.
+    fn exchange_with_fd(&self, request: &Value, fd: RawFd, read_timeout: Duration) -> io::Result<Value> {
+        let stream = self.connect(read_timeout)?;
+        let line = format!("{request}\n");
+        send_with_fd(&stream, line.as_bytes(), fd)?;
+        read_reply(&stream)
+    }
+
     fn connect(&self, read_timeout: Duration) -> io::Result<UnixStream> {
         let stream = connect_long(&self.socket)?;
         stream.set_read_timeout(Some(read_timeout))?;
@@ -79,6 +91,66 @@ impl NativeControl {
             Err(error) => Ok(Stop::Unconfirmed(error)),
         }
     }
+}
+
+fn open_disc_readonly(path: &str) -> Result<File, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| format!("Cannot change the disc: cannot open {path}: {error}"))?;
+    let meta =
+        file.metadata().map_err(|error| format!("Cannot change the disc: cannot inspect {path}: {error}"))?;
+    if !meta.is_file() {
+        return Err(format!("Cannot change the disc: {path} is not a regular file."));
+    }
+    Ok(file)
+}
+
+fn send_with_fd(stream: &UnixStream, payload: &[u8], fd: RawFd) -> io::Result<()> {
+    if payload.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty SCM_RIGHTS payload"));
+    }
+    // SAFETY: `CMSG_SPACE` is a pure size calculation on a constant.
+    let room = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
+    let mut control = [0u64; 8];
+    debug_assert!(room <= std::mem::size_of_val(&control));
+
+    let mut iov = libc::iovec { iov_base: payload.as_ptr().cast_mut().cast(), iov_len: payload.len() };
+    // SAFETY: zero-initialized `msghdr` populated with valid iov and control buffer below.
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = &raw mut iov;
+    header.msg_iovlen = 1;
+    header.msg_control = control.as_mut_ptr().cast();
+    header.msg_controllen = room as _;
+
+    // SAFETY: `control` is 8-byte aligned with room >= CMSG_SPACE(sizeof(c_int)).
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&raw const header);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>(), fd);
+    }
+
+    let sent = loop {
+        // SAFETY: `header` references live `payload` and `control` buffers for the duration of the call.
+        let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &raw const header, 0) };
+        if n >= 0 {
+            break n as usize;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    };
+    if sent == 0 {
+        return Err(io::Error::new(io::ErrorKind::WriteZero, "sendmsg wrote 0 bytes"));
+    }
+    if sent < payload.len() {
+        (&*stream).write_all(&payload[sent..])?;
+    }
+    Ok(())
 }
 
 fn read_reply(stream: &UnixStream) -> io::Result<Value> {
@@ -210,10 +282,16 @@ impl VmmControl for NativeControl {
     }
 
     fn change_disc(&self, path: Option<&str>, force: bool) -> Result<(), String> {
-        let req = json!({"op": "disc_change", "path": path, "force": force});
-        let reply = self
-            .exchange(&req, HANDSHAKE_TIMEOUT)
-            .map_err(|error| format!("The disc drive is not ready: {error}"))?;
+        let reply = if let Some(iso_path) = path {
+            let file = open_disc_readonly(iso_path)?;
+            let req = json!({"op": "disc_change", "use_fd": true, "force": force});
+            self.exchange_with_fd(&req, file.as_raw_fd(), HANDSHAKE_TIMEOUT)
+                .map_err(|error| format!("The disc drive is not ready: {error}"))?
+        } else {
+            let req = json!({"op": "disc_change", "path": Value::Null, "force": force});
+            self.exchange(&req, HANDSHAKE_TIMEOUT)
+                .map_err(|error| format!("The disc drive is not ready: {error}"))?
+        };
         map_disc_reply(reply)
     }
 

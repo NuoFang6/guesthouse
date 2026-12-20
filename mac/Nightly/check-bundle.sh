@@ -6,16 +6,16 @@
 #   sh mac/Nightly/check-bundle.sh APP_OR_DMG [--lookup]
 #
 # It checks that
-#   - Contents/Helpers has qemu-system-aarch64, guesthouse-vmm, guesthouse-fsd, guesthouse-pvg-host
-#     with libkosm_host.dylib beside it, rmhost, guesthouse-screen, guesthouse-vdec and
-#     guesthouse-share, Contents/Frameworks has the libraries QEMU loads, and Contents/Resources/qemu
-#     has the firmware, the framebuffer ROM and the licences;
+#   - Contents/Helpers has qemu-system-aarch64, guesthouse-vmm, guesthouse-kosm-helper,
+#     guesthouse-fsd, guesthouse-pvg-host with libkosm_host.dylib beside it, rmhost,
+#     guesthouse-screen, guesthouse-vdec and guesthouse-share, Contents/Frameworks has the libraries
+#     QEMU loads, and Contents/Resources/qemu has the firmware, the framebuffer ROM and the licences;
 #   - codesign --verify --deep --strict passes, every Mach-O file has the hardened runtime and all have
 #     the identity the app has (the Team ID, or ad hoc together), so library validation lets QEMU load
 #     its libraries;
 #   - QEMU and guesthouse-vmm have the hypervisor entitlement and nothing else (in an ad hoc build
 #     QEMU also has the one that lets it load its libraries with no team), guesthouse-vmm carries
-#     identifier com.ruxn.guesthouse.vmm, guesthouse-kosm-helper (when staged) carries identifier
+#     identifier com.ruxn.guesthouse.vmm, guesthouse-kosm-helper carries identifier
 #     com.ruxn.guesthouse.kosm-helper with hardened runtime and zero entitlements, and the graphics
 #     process, guesthouse-fsd, rmhost, guesthouse-vdec and guesthouse-share have no entitlements;
 #   - the bundled QEMU starts and lists the pvg-fwd device, guesthouse-vmm prints its version, and
@@ -67,10 +67,10 @@ if [ -n "${GUESTHOUSE_WINDOWS_APP_HELPER:-}" ]; then
     check "Osmose matches the Windows build" cmp "$GUESTHOUSE_WINDOWS_APP_HELPER" "$osmose"
 fi
 
-for program in qemu-system-aarch64 guesthouse-vmm guesthouse-fsd guesthouse-pvg-host rmhost guesthouse-screen guesthouse-vdec guesthouse-share; do
+for program in qemu-system-aarch64 guesthouse-vmm guesthouse-kosm-helper guesthouse-fsd guesthouse-pvg-host rmhost guesthouse-screen guesthouse-vdec guesthouse-share; do
     check "$program is in Contents/Helpers" test -x "$helpers/$program"
 done
-for program in guesthouse-vmm guesthouse-fsd guesthouse-vdec guesthouse-share; do
+for program in guesthouse-vmm guesthouse-kosm-helper guesthouse-fsd guesthouse-vdec guesthouse-share; do
     check "$program is an arm64 Mach-O" sh -c 'file -b "$1" | grep -q "Mach-O.*arm64"' sh "$helpers/$program"
 done
 # The graphics process loads Kosmodrom from beside itself and serves no machine without it.
@@ -139,7 +139,7 @@ if [ -e "$kosm_helper" ]; then
     else
         echo "FAIL: guesthouse-kosm-helper has entitlements ($kosm_ent)"; failed=1
     fi
-elif [ "${GUESTHOUSE_REQUIRE_KOSM_HELPER:-0}" = 1 ]; then
+else
     echo "FAIL: guesthouse-kosm-helper is missing from Contents/Helpers"; failed=1
 fi
 # Only guesthouse-vmm (and fallback qemu-system-aarch64) may carry com.apple.security.hypervisor.

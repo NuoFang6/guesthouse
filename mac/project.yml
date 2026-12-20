@@ -86,15 +86,20 @@ targets:
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-vmm
       - name: Copy guesthouse-kosm-helper helper
-        basedOnDependencyAnalysis: false
         script: |
-          dst="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-kosm-helper"
-          rm -f "$dst"
-          if [ -f "$SRCROOT/build/guesthouse-kosm-helper" ]; then
-            mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
-            cp "$SRCROOT/build/guesthouse-kosm-helper" "$dst"
-            chmod +x "$dst"
+          set -eu
+          src="$SRCROOT/build/guesthouse-kosm-helper"
+          if [ ! -f "$src" ]; then
+            echo "error: missing required helper $src (run mac/build-core.sh first)" >&2
+            exit 1
           fi
+          mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
+          cp "$src" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-kosm-helper"
+          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-kosm-helper"
+        inputFiles:
+          - $(SRCROOT)/build/guesthouse-kosm-helper
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-kosm-helper
       - name: Copy guesthouse-fsd helper
         script: |
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"

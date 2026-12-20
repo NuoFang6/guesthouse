@@ -96,6 +96,30 @@ impl RestartLimiter {
         RestartDecision::Backoff(delay)
     }
 
+    /// Evaluates whether a `HELLO`-triggered immediate spawn is permitted right now.
+    ///
+    /// Shares the exact same sliding window and exponential backoff progression as
+    /// crash/reset restarts so reconnect-and-`HELLO` loops cannot bypass rate limiting:
+    /// - `RestartDecision::Throttled(wait)` when the window cap is reached.
+    /// - `RestartDecision::Backoff(rem)` when the previous spawn occurred more recently
+    ///   than the current backoff interval (caller rejects `HELLO` without spawning).
+    /// - `RestartDecision::Now` when the window is clear or the cooldown has elapsed.
+    pub(super) fn check_hello_spawn(&mut self, now: Instant) -> RestartDecision {
+        if let Some(wait) = self.throttle_remaining(now) {
+            return RestartDecision::Throttled(wait);
+        }
+        let Some(&last) = self.history.back() else {
+            return RestartDecision::Now;
+        };
+        let required = Duration::from_millis(self.backoff_ms);
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed < required {
+            return RestartDecision::Backoff(required - elapsed);
+        }
+        self.backoff_ms = (self.backoff_ms * 2).min(RESPAWN_MAX_BACKOFF_MS);
+        RestartDecision::Now
+    }
+
     /// Records a spawn attempt against the sliding window.
     pub(super) fn record_spawn(&mut self, now: Instant) {
         self.prune(now);

@@ -597,9 +597,12 @@ fn vmm_strict_boundaries() {
     fs::remove_file(&own_file).unwrap();
 }
 
-/// The out-of-process NAT helper plan: allows `/etc/resolv.conf`, IP networking, `getifaddrs()`,
-/// explicitly listed `guestfwd` Unix sockets, and unlinking its own socket; denies `/etc/passwd`,
-/// home directory, other files/sockets, `posix_spawn`/fork, and Mach lookups (`com.apple.FSEvents`).
+/// The out-of-process NAT helper plan (strict default: `allow_loopback = false`,
+/// `allow_loopback_dns = false`): allows `/etc/resolv.conf`, pre-bound `hostfwd` `accept()` /
+/// `recvfrom()`, outbound non-loopback IP networking, `getifaddrs()`, explicitly listed
+/// `guestfwd` Unix sockets, and unlinking its own socket; denies new TCP/UDP/Unix binds,
+/// IPv4/IPv6 localhost connections (including port 53), `/etc/passwd`, `$HOME`, other files /
+/// Unix sockets, `posix_spawn`/fork, and Mach lookups (`com.apple.FSEvents`).
 fn net_helper_boundaries() {
     let folder = folder();
     let own_sock = folder.join("net-sup.sock");
@@ -611,16 +614,38 @@ fn net_helper_boundaries() {
     let _other_listener = UnixListener::bind(&other_sock).unwrap();
     fs::write(&other_file, "keep").unwrap();
 
+    // Pre-bind hostfwd TCP/UDP sockets and queue a client connection/datagram BEFORE Seatbelt.
+    let pre_tcp = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut pre_client = TcpStream::connect(pre_tcp.local_addr().unwrap()).unwrap();
+    pre_client.write_all(b"ping").unwrap();
+    let pre_udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let udp_sender = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    udp_sender.send_to(b"uping", pre_udp.local_addr().unwrap()).unwrap();
+
+    // Independent IPv4 and IPv6 localhost listeners to prove outbound loopback denial.
+    let lo_v4 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let lo_v6 = TcpListener::bind(("::1", 0)).unwrap();
+
     let plan = plans::net_helper(&[own_sock.as_path()], &[guestfwd_sock.as_path()]).unwrap();
     let applied = macos::apply(&plan).unwrap();
     assert_eq!(applied.otherwise, Otherwise::Refused);
     assert!(applied.network && !applied.programs && applied.services == 0);
 
-    // Positive probes: /etc/resolv.conf, TCP loopback bind+connect, guestfwd Unix connect,
-    // getifaddrs(), and unlinking own socket.
+    // Positive probes: /etc/resolv.conf, pre-bound TCP accept+echo, pre-bound UDP recvfrom,
+    // guestfwd Unix connect, getifaddrs(), and unlinking own socket.
     let _resolv = fs::read_to_string("/etc/resolv.conf").expect("reading /etc/resolv.conf");
-    let tcp_listener = TcpListener::bind(("127.0.0.1", 0)).expect("TCP loopback bind");
-    let _tcp_stream = TcpStream::connect(tcp_listener.local_addr().unwrap()).expect("TCP loopback connect");
+    let (mut accepted, _) = pre_tcp.accept().expect("pre-bound TCP hostfwd accept inside Seatbelt");
+    let mut buf = [0u8; 4];
+    accepted.read_exact(&mut buf).expect("read from pre-bound accepted TCP stream");
+    assert_eq!(&buf, b"ping");
+    accepted.write_all(b"pong").expect("write to pre-bound accepted TCP stream");
+    pre_client.read_exact(&mut buf).expect("client read reply from pre-bound TCP hostfwd");
+    assert_eq!(&buf, b"pong");
+
+    let mut ubuf = [0u8; 8];
+    let (ulen, _) = pre_udp.recv_from(&mut ubuf).expect("pre-bound UDP hostfwd recvfrom inside Seatbelt");
+    assert_eq!(&ubuf[..ulen], b"uping");
+
     let _guestfwd_stream = UnixStream::connect(&guestfwd_sock).expect("guestfwd UnixStream::connect");
     let mut ifa: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `ifa` receives the linked list allocated by `getifaddrs`, freed immediately below.
@@ -630,8 +655,16 @@ fn net_helper_boundaries() {
     // SAFETY: `ifa` was just allocated by `getifaddrs`.
     unsafe { libc::freeifaddrs(ifa) };
 
-    // Negative probes: /etc/passwd, $HOME, other file unlink, other Unix socket connect/bind,
-    // posix_spawn, fork, and Mach service lookup.
+    // Negative probes: binding new TCP/UDP sockets, connecting to 127.0.0.1 / ::1 (including :53),
+    // /etc/passwd, $HOME, other file unlink, other Unix socket connect/bind, posix_spawn, fork, Mach.
+    assert!(refused(TcpListener::bind(("127.0.0.1", 0))), "binding new TCP 127.0.0.1:0");
+    assert!(refused(TcpListener::bind(("0.0.0.0", 0))), "binding new TCP 0.0.0.0:0");
+    assert!(refused(UdpSocket::bind(("127.0.0.1", 0))), "binding new UDP 127.0.0.1:0");
+    assert!(refused(UdpSocket::bind(("0.0.0.0", 0))), "binding new UDP 0.0.0.0:0");
+    assert!(refused(TcpStream::connect(lo_v4.local_addr().unwrap())), "connecting to 127.0.0.1:<port>");
+    assert!(refused(TcpStream::connect(lo_v6.local_addr().unwrap())), "connecting to [::1]:<port>");
+    assert!(refused(TcpStream::connect(("127.0.0.1", 53))), "connecting to 127.0.0.1:53 when dns=false");
+    assert!(refused(TcpStream::connect(("::1", 53))), "connecting to [::1]:53 when dns=false");
     assert!(refused(fs::read("/etc/passwd")), "reading /etc/passwd");
     if let Some(home) = env::var_os("HOME") {
         assert!(refused(fs::read_dir(PathBuf::from(home))), "listing $HOME");
@@ -653,6 +686,55 @@ fn net_helper_boundaries() {
         "Mach lookup of com.apple.FSEvents must be denied"
     );
 
+    fs::remove_file(&own_sock).expect("unlinking permitted net-sup.sock");
+}
+
+/// Verifies `plans::net_helper_with_policy(..., allow_loopback = false, allow_loopback_dns = true)`
+/// plus pre-bound UDP `hostfwd` port exemption: port 53 on `127.0.0.1` / `::1` is NOT blocked by
+/// Seatbelt (`!= EPERM`), pre-bound UDP reply succeeds, while all non-53 localhost ports and all
+/// new binds still fail with `EPERM`.
+fn net_helper_loopback_dns_boundaries() {
+    let folder = folder();
+    let own_sock = folder.join("net-sup.sock");
+    let guestfwd_sock = folder.join("share.sock");
+    let other_sock = folder.join("other.sock");
+    let _own_listener = UnixListener::bind(&own_sock).unwrap();
+    let _guestfwd_listener = UnixListener::bind(&guestfwd_sock).unwrap();
+    let _other_listener = UnixListener::bind(&other_sock).unwrap();
+
+    let lo_v4 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let lo_v6 = TcpListener::bind(("::1", 0)).unwrap();
+    let pre_udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let pre_udp_port = pre_udp.local_addr().unwrap().port();
+    let udp_client = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    udp_client.send_to(b"ask", pre_udp.local_addr().unwrap()).unwrap();
+
+    let plan = plans::net_helper_with_policy(&[own_sock.as_path()], &[guestfwd_sock.as_path()], false, true)
+        .unwrap()
+        .with_net_helper_udp_hostfwd_ports(&[pre_udp_port]);
+    macos::apply(&plan).unwrap();
+
+    // Non-53 localhost ports and new binds MUST still fail with EPERM.
+    assert!(refused(TcpListener::bind(("127.0.0.1", 0))), "binding TCP 127.0.0.1:0");
+    assert!(refused(TcpListener::bind(("0.0.0.0", 0))), "binding TCP 0.0.0.0:0");
+    assert!(refused(TcpStream::connect(lo_v4.local_addr().unwrap())), "non-53 127.0.0.1 connect");
+    assert!(refused(TcpStream::connect(lo_v6.local_addr().unwrap())), "non-53 [::1] connect");
+
+    // Loopback port 53 must NOT be refused with EPERM by Seatbelt.
+    assert!(!refused(TcpStream::connect(("127.0.0.1", 53))), "127.0.0.1:53 must not return EPERM");
+    assert!(!refused(TcpStream::connect(("::1", 53))), "[::1]:53 must not return EPERM");
+
+    // Pre-bound UDP hostfwd recvfrom + reply to localhost client succeeds.
+    let mut buf = [0u8; 8];
+    let (n, peer) = pre_udp.recv_from(&mut buf).expect("pre-bound UDP recvfrom");
+    assert_eq!(&buf[..n], b"ask");
+    pre_udp.send_to(b"ans", peer).expect("pre-bound UDP reply");
+    let (n2, _) = udp_client.recv_from(&mut buf).expect("client recv UDP hostfwd reply");
+    assert_eq!(&buf[..n2], b"ans");
+
+    // Unix socket confinement remains intact.
+    let _g = UnixStream::connect(&guestfwd_sock).expect("guestfwd Unix connect");
+    assert!(refused(UnixStream::connect(&other_sock)), "non-guestfwd Unix connect");
     fs::remove_file(&own_sock).expect("unlinking permitted net-sup.sock");
 }
 
@@ -772,7 +854,7 @@ fn audio_helper_boundaries() {
     fs::remove_file(&own_sock).expect("unlinking permitted audio-sup.sock");
 }
 
-const CASES: [(&str, fn()); 12] = [
+const CASES: [(&str, fn()); 13] = [
     ("keeper_lives", keeper_lives),
     ("keeper_refusals", keeper_refusals),
     ("folder_read_only", folder_read_only),
@@ -784,6 +866,7 @@ const CASES: [(&str, fn()); 12] = [
     ("pvg_host_boundaries", pvg_host_boundaries),
     ("vmm_strict_boundaries", vmm_strict_boundaries),
     ("net_helper_boundaries", net_helper_boundaries),
+    ("net_helper_loopback_dns_boundaries", net_helper_loopback_dns_boundaries),
     ("audio_helper_boundaries", audio_helper_boundaries),
 ];
 

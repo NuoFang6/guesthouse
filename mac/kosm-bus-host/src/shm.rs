@@ -15,6 +15,10 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
+unsafe extern "C" {
+    fn mkostemp(template: *mut libc::c_char, oflags: libc::c_int) -> libc::c_int;
+}
+
 pub(crate) fn c_path(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
@@ -332,7 +336,7 @@ impl ShmRegion {
         if let Ok(region) = Self::try_create_pshm_fd(prefix).and_then(|fd| Self::map_fd(fd, size, None)) {
             return Ok(region);
         }
-        Self::create_anonymous_mkstemp(dir, prefix, size)
+        Self::create_anonymous_mkostemp(dir, prefix, size)
     }
 
     fn try_create_pshm_fd(prefix: &str) -> io::Result<OwnedFd> {
@@ -370,26 +374,17 @@ impl ShmRegion {
         Err(last_err.unwrap_or_else(|| io::Error::other("shm_open failed")))
     }
 
-    fn create_anonymous_mkstemp(dir: &Path, prefix: &str, size: usize) -> io::Result<Self> {
-        let template_path = dir.join(format!(".{prefix}-XXXXXX"));
-        let mut buf = template_path.as_os_str().as_bytes().to_vec();
-        if buf.contains(&0) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "run_dir contains NUL"));
-        }
-        buf.push(0);
-
-        // SAFETY: `buf` is a mutable NUL-terminated template ending in `XXXXXX`.
-        let raw_fd = unsafe { libc::mkstemp(buf.as_mut_ptr().cast()) };
+    fn create_anonymous_mkostemp(dir: &Path, prefix: &str, size: usize) -> io::Result<Self> {
+        let mut buf = c_path(&dir.join(format!(".{prefix}-XXXXXX")))?.into_bytes_with_nul();
+        // SAFETY: `buf` is a mutable NUL-terminated template ending in `XXXXXX`;
+        // `O_CLOEXEC` is applied atomically at open time.
+        let raw_fd = unsafe { mkostemp(buf.as_mut_ptr().cast(), libc::O_CLOEXEC) };
         if raw_fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `raw_fd` was just returned by `mkstemp`.
+        // SAFETY: `raw_fd` was returned by `mkostemp`; unlink immediately so no entry remains.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        // Immediately unlink the temporary path so no directory entry remains.
-        // SAFETY: `buf` contains the NUL-terminated path populated by `mkstemp`.
         let _ = unsafe { libc::unlink(buf.as_ptr().cast()) };
-        set_cloexec(fd.as_raw_fd())?;
-
         Self::map_fd(fd, size, None)
     }
 
@@ -981,5 +976,16 @@ mod tests {
         producer.join().unwrap();
         assert_eq!(counter.load(Ordering::Acquire), TARGET);
         assert!(wakes <= TARGET, "unexpected wake count {wakes}");
+    }
+
+    #[test]
+    fn mkostemp_fallback_sets_cloexec_atomically_and_unlinks() {
+        let dir = PathBuf::from(format!("/tmp/kb-mkostemp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = ShmRegion::create_anonymous_mkostemp(&dir, "test", KOSM_BUS_PAGE_SIZE as usize).unwrap();
+        assert_ne!(unsafe { libc::fcntl(reg.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -362,6 +362,10 @@ fn t_egress_1_policy_table_and_dns_wire_validation() {
         ("site-local gw fec0::2", "fec0::2", true),
         ("site-local dns fec0::3", "fec0::3", true),
         ("site-local upper feff::1", "feff::1", true),
+        // Unified ULA virtual gateway, DNS, and subnet-router anycast
+        ("ula prefix anycast fd00:10:0:2::", "fd00:10:0:2::", true),
+        ("ula gw fd00:10:0:2::2", "fd00:10:0:2::2", true),
+        ("ula dns fd00:10:0:2::3", "fd00:10:0:2::3", true),
         ("ipv4 TEST-NET-1", "192.0.2.1", true),
         ("ipv4 TEST-NET-2", "198.51.100.1", true),
         ("ipv4 TEST-NET-3", "203.0.113.1", true),
@@ -394,6 +398,9 @@ fn t_egress_1_policy_table_and_dns_wire_validation() {
     assert!(dev_policy.is_blocked_v4(Ipv4Addr::UNSPECIFIED));
     assert!(dev_policy.is_blocked_v4(Ipv4Addr::new(169, 254, 169, 254)));
     assert!(dev_policy.is_blocked_v4(Ipv4Addr::new(224, 0, 0, 251)));
+    assert!(!dev_policy.is_blocked_v6(crate::net::egress::GUEST_GW_IPV6_ULA));
+    assert!(dev_policy.is_blocked_v6(crate::net::egress::GUEST_DNS_IPV6_ULA));
+    assert!(dev_policy.is_blocked_v6(crate::net::egress::GUEST_IPV6_ULA_PREFIX));
 
     // DNS wire framing validation checks.
     let valid_q = build_dns_query(0x4242, &[b"example", b"com"], false);

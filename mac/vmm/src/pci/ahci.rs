@@ -7,15 +7,19 @@ mod atapi;
 mod media;
 mod port;
 mod regs;
+mod worker;
 
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
+pub use crate::traits::DiscError;
 pub use media::CdromMedia;
-use port::{AhciPort, execute_command_slot};
+use port::{AhciPort, drain_port_slots};
 use regs::*;
+use worker::{AhciShared, AhciWorker, AsyncReadJob, HbaState, execute_async_job};
 
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
@@ -46,59 +50,20 @@ impl Default for AhciConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Internal HBA State
-// ---------------------------------------------------------------------------
-
-struct HbaState {
-    ghc: u32,
-    is: u32,
-    ports: Vec<AhciPort>,
-    intx_asserted: bool,
-}
-
-impl HbaState {
-    fn new(ports: Vec<AhciPort>) -> Self {
-        Self { ghc: GHC_AE, is: 0, ports, intx_asserted: false }
-    }
-
-    fn cap_value(&self) -> u32 {
-        let np = ((self.ports.len().saturating_sub(1)) as u32) & 0x1f;
-        CAP_S64A | CAP_ISS_GEN3 | CAP_SAM | CAP_NCS_32 | np
-    }
-
-    fn pi_value(&self) -> u32 {
-        (1u32 << self.ports.len()) - 1
-    }
-
-    fn active_port_irq_mask(&self) -> u32 {
-        let mut mask = 0u32;
-        for (idx, port) in self.ports.iter().enumerate() {
-            if (port.is & port.ie) != 0 {
-                mask |= 1u32 << idx;
-            }
-        }
-        mask
-    }
-}
-
-// ---------------------------------------------------------------------------
 // AhciPci Public Controller
 // ---------------------------------------------------------------------------
 
 /// PCIe AHCI 1.3.1 (`ich9-ahci`) controller with 1–2 removable ATAPI CD-ROM ports.
+///
+/// Metadata ATAPI CDBs execute synchronously while sector reads (`READ(10)` / `READ(12)`) are
+/// offloaded onto a lazily spawned bounded worker thread (cleanly joined on `reset` / `Drop`).
 pub struct AhciPci {
     bdf: PciBdf,
-    intx_intid: u32,
     num_ports: usize,
     bars: [BarDef; 1],
-    mem: Arc<GuestMemory>,
-    irq_sink: Arc<dyn IrqSink>,
-    msi: MsiState,
-    intx_disabled: AtomicBool,
-    pci_intx_pending: AtomicBool,
     pci_cfg: Mutex<PciConfigRegs>,
-    port_rd_bytes: Vec<AtomicU64>,
-    state: Mutex<HbaState>,
+    shared: Arc<AhciShared>,
+    worker: Mutex<Option<AhciWorker>>,
 }
 
 impl AhciPci {
@@ -114,6 +79,7 @@ impl AhciPci {
 
         let mut ports = Vec::with_capacity(num_ports);
         let mut port_rd_bytes = Vec::with_capacity(num_ports);
+        let mut port_io_gen = Vec::with_capacity(num_ports);
         for (idx, path_opt) in cfg.ports.iter().enumerate() {
             let media = match path_opt {
                 Some(path) => Some(CdromMedia::open(path)?),
@@ -121,22 +87,31 @@ impl AhciPci {
             };
             ports.push(AhciPort::new(idx, media));
             port_rd_bytes.push(AtomicU64::new(0));
+            port_io_gen.push(AtomicU64::new(0));
         }
 
         let bars = [BarDef { index: AHCI_ABAR_INDEX, size: AHCI_ABAR_SIZE, kind: BarKind::Mem32 }];
-        Ok(Self {
-            bdf: cfg.bdf,
+        let shared = Arc::new(AhciShared {
             intx_intid: cfg.intx_intid,
-            num_ports,
-            bars,
             mem,
             irq_sink,
             msi: MsiState::new(1),
             intx_disabled: AtomicBool::new(false),
             pci_intx_pending: AtomicBool::new(false),
-            pci_cfg: Mutex::new(PciConfigRegs::new(num_ports)),
             port_rd_bytes,
+            port_io_gen,
             state: Mutex::new(HbaState::new(ports)),
+            io_idle_cv: Condvar::new(),
+            #[cfg(test)]
+            read_hook: Mutex::new(None),
+        });
+        Ok(Self {
+            bdf: cfg.bdf,
+            num_ports,
+            bars,
+            pci_cfg: Mutex::new(PciConfigRegs::new(num_ports)),
+            shared,
+            worker: Mutex::new(None),
         })
     }
 
@@ -145,20 +120,101 @@ impl AhciPci {
         "ich9-ahci"
     }
 
-    /// Live-swap or eject the disc mounted on `port`.
+    #[cfg(test)]
+    pub(super) fn set_read_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.shared.read_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    fn stop_worker(&self) {
+        let taken = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut w) = taken {
+            w.stop();
+        }
+    }
+
+    fn dispatch_async_jobs(&self, jobs: Vec<AsyncReadJob>) {
+        for job in jobs {
+            let rejected = {
+                let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    match AhciWorker::spawn(Arc::clone(&self.shared)) {
+                        Ok(w) => *guard = Some(w),
+                        Err(_) => {
+                            drop(guard);
+                            self.run_job_inline(job);
+                            continue;
+                        }
+                    }
+                }
+                guard.as_ref().expect("worker spawned").enqueue(job)
+            };
+            if let Err(job) = rejected {
+                self.run_job_inline(job);
+            }
+        }
+    }
+
+    fn run_job_inline(&self, mut job: AsyncReadJob) {
+        let mut io_buf = Box::new([0u8; STREAM_CHUNK_BYTES]);
+        let never_stop = AtomicBool::new(false);
+        while let Some(next) = execute_async_job(&self.shared, job, &mut io_buf, &never_stop) {
+            job = next;
+        }
+    }
+
+    fn swap_port_media(
+        &self,
+        port: usize,
+        new_media: Option<CdromMedia>,
+        force: bool,
+    ) -> Result<(), DiscError> {
+        let deferred_job = {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.ports[port].swap_waiters += 1;
+            while st.ports[port].in_flight_mask != 0 {
+                st = self.shared.io_idle_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.ports[port].swap_waiters -= 1;
+
+            if !force && st.ports[port].atapi.is_tray_locked() {
+                let next = drain_port_slots(port, &mut st.ports[port], &self.shared.mem);
+                self.shared.reconcile_irq_locked(&mut st, false);
+                drop(st);
+                if let Some(job) = next {
+                    self.dispatch_async_jobs(vec![job]);
+                }
+                return Err(DiscError::TrayLocked);
+            }
+
+            let p = &mut st.ports[port];
+            p.atapi.swap_media(new_media, force);
+            let fis = build_d2h_fis(true, ATA_STAT_DRDY | ATA_STAT_DSC, 0x00, 0, 0, 0, 0, 0);
+            p.write_rx_fis(&self.shared.mem, RX_FIS_D2H_REG_OFF, &fis);
+            p.is |= PXIS_PRCS | PXIS_DHRS;
+            let next = drain_port_slots(port, p, &self.shared.mem);
+            self.shared.reconcile_irq_locked(&mut st, false);
+            next
+        };
+        if let Some(job) = deferred_job {
+            self.dispatch_async_jobs(vec![job]);
+        }
+        Ok(())
+    }
+
+    /// Live-swap or eject the disc mounted on `port` by host path.
     ///
     /// Returns `Err("tray is locked")` if the guest locked the tray via `PREVENT ALLOW MEDIUM
-    /// REMOVAL` and `force` is `false`.
+    /// REMOVAL` and `force` is `false`. Synchronizes safely with any in-flight async ATAPI read.
     pub fn change_disc(&self, port: usize, path: Option<&Path>, force: bool) -> Result<(), String> {
         if port >= self.num_ports {
-            return Err(format!("ahci: port {port} out of range (ports={})", self.num_ports));
+            return Err(DiscError::PortOutOfRange { port, ports: self.num_ports }.to_string());
         }
 
         // Fast-path lock check before touching host filesystem.
         if !force {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.ports[port].atapi.is_tray_locked() {
-                return Err("tray is locked".to_string());
+                return Err(DiscError::TrayLocked.to_string());
             }
         }
 
@@ -168,18 +224,32 @@ impl AhciPci {
             None => None,
         };
 
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !force && st.ports[port].atapi.is_tray_locked() {
-            return Err("tray is locked".to_string());
+        self.swap_port_media(port, new_media, force).map_err(|e| e.to_string())
+    }
+
+    /// Live-swap the disc mounted on Port 0 using a pre-opened regular-file descriptor (e.g.
+    /// passed over `SCM_RIGHTS` while `guesthouse-vmm` runs under strict Seatbelt confinement).
+    pub fn change_disc_fd(&self, fd: OwnedFd, force: bool) -> Result<(), DiscError> {
+        self.change_disc_fd_on_port(0, fd, force)
+    }
+
+    /// Live-swap the disc mounted on `port` using a pre-opened regular-file descriptor.
+    pub fn change_disc_fd_on_port(&self, port: usize, fd: OwnedFd, force: bool) -> Result<(), DiscError> {
+        if port >= self.num_ports {
+            return Err(DiscError::PortOutOfRange { port, ports: self.num_ports });
         }
 
-        let p = &mut st.ports[port];
-        p.atapi.swap_media(new_media, force);
-        let fis = build_d2h_fis(true, ATA_STAT_DRDY | ATA_STAT_DSC, 0x00, 0, 0, 0, 0, 0);
-        p.write_rx_fis(&self.mem, RX_FIS_D2H_REG_OFF, &fis);
-        p.is |= PXIS_PRCS | PXIS_DHRS;
-        self.reconcile_irq_locked(&mut st, false);
-        Ok(())
+        if !force {
+            let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.ports[port].atapi.is_tray_locked() {
+                return Err(DiscError::TrayLocked);
+            }
+        }
+
+        let new_media =
+            CdromMedia::from_fd(fd).map_err(|e| DiscError::InvalidMedia(format!("ahci: media fd: {e}")))?;
+
+        self.swap_port_media(port, Some(new_media), force)
     }
 
     /// Eject the disc mounted on `port` (respecting `tray_locked` unless `force` is `true`).
@@ -189,48 +259,12 @@ impl AhciPci {
 
     /// Cumulative 2048-byte sector read bytes on Port 0 (used for installer boot detection).
     pub fn cd_rd_bytes(&self) -> u64 {
-        self.port_rd_bytes[0].load(Ordering::Relaxed)
+        self.shared.port_rd_bytes[0].load(Ordering::Relaxed)
     }
 
     /// Cumulative 2048-byte sector read bytes summed across all configured ports.
     pub fn total_cd_rd_bytes(&self) -> u64 {
-        self.port_rd_bytes.iter().fold(0u64, |acc, c| acc.saturating_add(c.load(Ordering::Relaxed)))
-    }
-
-    /// Reconcile `IS`, PCI Interrupt Status, Single-MSI delivery, and legacy INTx SPI level.
-    fn reconcile_irq_locked(&self, st: &mut HbaState, retrigger_msi_if_nonzero: bool) {
-        let prev_is = st.is;
-        st.is |= st.active_port_irq_mask();
-        let ghc_ie = (st.ghc & GHC_IE) != 0;
-        let msi_enabled = self.msi.is_enabled();
-
-        let raw_intx_pending = !msi_enabled && ghc_ie && st.is != 0;
-        self.pci_intx_pending.store(raw_intx_pending, Ordering::Release);
-
-        if msi_enabled {
-            if st.intx_asserted {
-                st.intx_asserted = false;
-                let _ = self.irq_sink.set_spi(self.intx_intid, false);
-            }
-            if ghc_ie && st.is != 0 && (prev_is == 0 || retrigger_msi_if_nonzero) {
-                self.msi.raise(0, self.irq_sink.as_ref());
-            }
-        } else {
-            let want_intx = raw_intx_pending && !self.intx_disabled.load(Ordering::Acquire);
-            if want_intx != st.intx_asserted {
-                st.intx_asserted = want_intx;
-                let _ = self.irq_sink.set_spi(self.intx_intid, want_intx);
-            }
-        }
-    }
-
-    fn reset_hba_locked(&self, st: &mut HbaState) {
-        st.ghc = GHC_AE;
-        st.is = 0;
-        for port in &mut st.ports {
-            port.reset_hba();
-        }
-        self.reconcile_irq_locked(st, false);
+        self.shared.port_rd_bytes.iter().fold(0u64, |acc, c| acc.saturating_add(c.load(Ordering::Relaxed)))
     }
 
     // -----------------------------------------------------------------------
@@ -244,7 +278,7 @@ impl AhciPci {
         cfg[0x00..0x02].copy_from_slice(&PCI_VENDOR_INTEL.to_le_bytes());
         cfg[0x02..0x04].copy_from_slice(&PCI_DEVICE_ICH9_AHCI.to_le_bytes());
         let mut status = PCI_STATUS_CAP_LIST;
-        if self.pci_intx_pending.load(Ordering::Acquire) {
+        if self.shared.pci_intx_pending.load(Ordering::Acquire) {
             status |= PCI_STATUS_INTERRUPT;
         }
         cfg[0x06..0x08].copy_from_slice(&status.to_le_bytes());
@@ -269,7 +303,7 @@ impl AhciPci {
         // MSI Capability at 0x50 (24 bytes, 64-bit + PVM, 1 vector, next = 0x00).
         let msi_base = usize::from(CAP_MSI_OFF);
         for dw in 0..(MSI_CAP_SIZE / 4) {
-            let v = self.msi.cap_read(dw * 4, 4, 0) as u32;
+            let v = self.shared.msi.cap_read(dw * 4, 4, 0) as u32;
             let pos = msi_base + usize::from(dw * 4);
             cfg[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
         }
@@ -288,7 +322,7 @@ impl AhciPci {
     // -----------------------------------------------------------------------
 
     fn read_dword(&self, aligned_off: u64) -> u32 {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         self.read_dword_locked(&st, aligned_off)
     }
 
@@ -323,38 +357,53 @@ impl AhciPci {
     }
 
     fn write_dword(&self, aligned_off: u64, val: u32) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.write_dword_locked(&mut st, aligned_off, val);
+        let mut jobs = Vec::new();
+        let need_worker_stop = {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.write_dword_locked(&mut st, aligned_off, val, &mut jobs)
+        };
+        if need_worker_stop {
+            self.stop_worker();
+        }
+        if !jobs.is_empty() {
+            self.dispatch_async_jobs(jobs);
+        }
     }
 
-    fn write_dword_locked(&self, st: &mut HbaState, aligned_off: u64, val: u32) {
+    fn write_dword_locked(
+        &self,
+        st: &mut HbaState,
+        aligned_off: u64,
+        val: u32,
+        jobs: &mut Vec<AsyncReadJob>,
+    ) -> bool {
         if aligned_off < PORT_REGS_BASE {
             match aligned_off {
                 REG_GHC => {
                     if (val & GHC_HR) != 0 {
-                        self.reset_hba_locked(st);
-                        return;
+                        self.shared.reset_hba_locked(st);
+                        return true;
                     }
                     let old_ie = (st.ghc & GHC_IE) != 0;
                     let new_ie = (val & GHC_IE) != 0;
                     st.ghc = GHC_AE | (val & GHC_IE);
-                    self.reconcile_irq_locked(st, !old_ie && new_ie);
+                    self.shared.reconcile_irq_locked(st, !old_ie && new_ie);
                 }
                 REG_IS => {
                     let port_mask = st.pi_value();
                     st.is &= !(val & port_mask);
-                    self.reconcile_irq_locked(st, true);
+                    self.shared.reconcile_irq_locked(st, true);
                 }
                 _ => {}
             }
-            return;
+            return false;
         }
 
         let rel = aligned_off - PORT_REGS_BASE;
         let port_idx = (rel / PORT_REGS_STRIDE) as usize;
         let reg_off = rel % PORT_REGS_STRIDE;
         if port_idx >= st.ports.len() {
-            return;
+            return false;
         }
 
         match reg_off {
@@ -364,42 +413,53 @@ impl AhciPci {
             PORT_FBU => st.ports[port_idx].fbu = val,
             PORT_IS => {
                 st.ports[port_idx].is &= !val;
-                self.reconcile_irq_locked(st, false);
+                self.shared.reconcile_irq_locked(st, false);
             }
             PORT_IE => {
                 st.ports[port_idx].ie = val;
-                self.reconcile_irq_locked(st, false);
+                self.shared.reconcile_irq_locked(st, false);
             }
-            PORT_CMD => st.ports[port_idx].write_cmd(val, &self.mem),
-            PORT_SCTL => st.ports[port_idx].write_sctl(val, &self.mem),
+            PORT_CMD => {
+                if st.ports[port_idx].write_cmd(val, &self.shared.mem) {
+                    let io_gen = st.ports[port_idx].io_gen;
+                    self.shared.publish_port_gen(port_idx, io_gen);
+                    self.shared.io_idle_cv.notify_all();
+                }
+            }
+            PORT_SCTL => {
+                if st.ports[port_idx].write_sctl(val, &self.shared.mem) {
+                    let io_gen = st.ports[port_idx].io_gen;
+                    self.shared.publish_port_gen(port_idx, io_gen);
+                    self.shared.io_idle_cv.notify_all();
+                }
+            }
             PORT_SERR => st.ports[port_idx].serr &= !val,
             PORT_SACT => st.ports[port_idx].sact |= val,
-            PORT_CI => self.write_port_ci_locked(st, port_idx, val),
+            PORT_CI if st.ports[port_idx].st_enabled() => {
+                st.ports[port_idx].ci |= val;
+                if let Some(job) = drain_port_slots(port_idx, &mut st.ports[port_idx], &self.shared.mem) {
+                    jobs.push(job);
+                }
+                self.shared.reconcile_irq_locked(st, false);
+            }
             _ => {}
         }
+        false
     }
+}
 
-    fn write_port_ci_locked(&self, st: &mut HbaState, port_idx: usize, val: u32) {
-        if !st.ports[port_idx].st_enabled() {
-            return;
-        }
-        st.ports[port_idx].ci |= val;
-        if st.ports[port_idx].ci == 0 {
-            return;
-        }
-
-        for slot in 0u32..32 {
-            let bit = 1u32 << slot;
-            if (st.ports[port_idx].ci & bit) == 0 {
-                continue;
+impl Drop for AhciPci {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, port) in st.ports.iter_mut().enumerate() {
+                port.io_gen = port.io_gen.wrapping_add(1);
+                port.in_flight_mask = 0;
+                self.shared.publish_port_gen(idx, port.io_gen);
             }
-            let port = &mut st.ports[port_idx];
-            port.cmd = (port.cmd & !PXCMD_CCS_MASK) | ((slot << PXCMD_CCS_SHIFT) & PXCMD_CCS_MASK);
-            execute_command_slot(port_idx, slot, port, &self.mem, &self.port_rd_bytes[port_idx]);
-            port.ci &= !bit;
+            self.shared.io_idle_cv.notify_all();
         }
-
-        self.reconcile_irq_locked(st, false);
+        self.stop_worker();
     }
 }
 
@@ -422,9 +482,9 @@ impl PciDevice for AhciPci {
 
     fn config_write(&self, offset: u16, size: usize, val: u64) {
         if (CAP_MSI_OFF..CAP_MSI_OFF + MSI_CAP_SIZE).contains(&offset) {
-            self.msi.cap_write(offset - CAP_MSI_OFF, size, val, self.irq_sink.as_ref());
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.reconcile_irq_locked(&mut st, false);
+            self.shared.msi.cap_write(offset - CAP_MSI_OFF, size, val, self.shared.irq_sink.as_ref());
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.reconcile_irq_locked(&mut st, false);
             return;
         }
 
@@ -454,7 +514,7 @@ impl PciDevice for AhciPci {
             return 0;
         }
         if size == 8 && offset.is_multiple_of(4) && offset + 4 < AHCI_ABAR_SIZE {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let lo = u64::from(self.read_dword_locked(&st, offset));
             let hi = u64::from(self.read_dword_locked(&st, offset + 4));
             return (hi << 32) | lo;
@@ -475,9 +535,19 @@ impl PciDevice for AhciPci {
             return;
         }
         if size == 8 && offset.is_multiple_of(4) && offset + 4 < AHCI_ABAR_SIZE {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.write_dword_locked(&mut st, offset, (val & 0xffff_ffff) as u32);
-            self.write_dword_locked(&mut st, offset + 4, (val >> 32) as u32);
+            let mut jobs = Vec::new();
+            let need_stop = {
+                let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let s0 = self.write_dword_locked(&mut st, offset, (val & 0xffff_ffff) as u32, &mut jobs);
+                let s1 = self.write_dword_locked(&mut st, offset + 4, (val >> 32) as u32, &mut jobs);
+                s0 || s1
+            };
+            if need_stop {
+                self.stop_worker();
+            }
+            if !jobs.is_empty() {
+                self.dispatch_async_jobs(jobs);
+            }
             return;
         }
         let aligned = offset & !3;
@@ -492,29 +562,41 @@ impl PciDevice for AhciPci {
             _ => u32::MAX,
         };
         let shifted = (val as u32).checked_shl(shift).unwrap_or(0) & byte_mask;
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let merged = if Self::is_rw1c_reg(aligned) {
-            // Never accidentally clear unwritten RW1C bits during sub-dword writes.
-            shifted
-        } else {
-            let cur = self.read_dword_locked(&st, aligned);
-            (cur & !byte_mask) | shifted
+        let mut jobs = Vec::new();
+        let need_stop = {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let merged = if Self::is_rw1c_reg(aligned) {
+                // Never accidentally clear unwritten RW1C bits during sub-dword writes.
+                shifted
+            } else {
+                let cur = self.read_dword_locked(&st, aligned);
+                (cur & !byte_mask) | shifted
+            };
+            self.write_dword_locked(&mut st, aligned, merged, &mut jobs)
         };
-        self.write_dword_locked(&mut st, aligned, merged);
+        if need_stop {
+            self.stop_worker();
+        }
+        if !jobs.is_empty() {
+            self.dispatch_async_jobs(jobs);
+        }
     }
 
     fn on_command_changed(&self, command: u16) {
-        self.intx_disabled.store((command & PCI_COMMAND_INTX_DISABLE) != 0, Ordering::Release);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reconcile_irq_locked(&mut st, false);
+        self.shared.intx_disabled.store((command & PCI_COMMAND_INTX_DISABLE) != 0, Ordering::Release);
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.shared.reconcile_irq_locked(&mut st, false);
     }
 
     fn reset(&self) {
-        self.msi.reset();
-        self.intx_disabled.store(false, Ordering::Release);
+        self.shared.msi.reset();
+        self.shared.intx_disabled.store(false, Ordering::Release);
         *self.pci_cfg.lock().unwrap_or_else(|e| e.into_inner()) = PciConfigRegs::new(self.num_ports);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reset_hba_locked(&mut st);
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.reset_hba_locked(&mut st);
+        }
+        self.stop_worker();
     }
 }
 

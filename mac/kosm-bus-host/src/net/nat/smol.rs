@@ -99,6 +99,7 @@ impl EgressSink {
 
 pub(super) struct SmolShmDevice {
     mtu: usize,
+    tcp_tx_csum: bool,
     current_rx: Vec<u8>,
     pub(super) ingress: VecDeque<Vec<u8>>,
     pub(super) buf_pool: Vec<Vec<u8>>,
@@ -106,9 +107,10 @@ pub(super) struct SmolShmDevice {
 }
 
 impl SmolShmDevice {
-    pub(super) fn new(mtu: usize, rx_rings: NetRxRings) -> Self {
+    pub(super) fn new(mtu: usize, rx_rings: NetRxRings, tcp_tx_csum: bool) -> Self {
         Self {
             mtu,
+            tcp_tx_csum,
             current_rx: Vec::new(),
             ingress: VecDeque::with_capacity(BUF_POOL_CAP),
             buf_pool: Vec::with_capacity(BUF_POOL_CAP),
@@ -210,11 +212,12 @@ impl Device for SmolShmDevice {
         caps.max_burst_size = None;
         let mut csum = ChecksumCapabilities::default();
         // Always compute the 20 B IPv4 header checksum (required by Linux ip_rcv_core).
-        // Skip software TCP payload checksums in both directions: Linux sends CHECKSUM_PARTIAL
-        // and receives KOSM_NET_DESC_F_DATA_VALID -> CHECKSUM_UNNECESSARY.
+        // Skip software TCP TX checksums for native Kosm-Net (which sets KOSM_NET_DESC_F_DATA_VALID
+        // -> CHECKSUM_UNNECESSARY), but compute valid TCP TX checksums for frame bridges such as
+        // `virtio-net-pci` that do not negotiate `VIRTIO_NET_F_GUEST_CSUM`.
         csum.ipv4 = Checksum::Tx;
         csum.udp = Checksum::Tx;
-        csum.tcp = Checksum::None;
+        csum.tcp = if self.tcp_tx_csum { Checksum::Tx } else { Checksum::None };
         csum.icmpv4 = Checksum::Tx;
         csum.icmpv6 = Checksum::Tx;
         caps.checksum = csum;

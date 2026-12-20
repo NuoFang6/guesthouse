@@ -165,10 +165,21 @@ pub struct Plan {
     /// macOS CoreAudio / AudioToolbox playback services (`AudioComponentRegistrar`, `audiohald`,
     /// `coreaudiod`), `AudioIO*` POSIX shared memory, and system audio frameworks/components.
     pub audio: bool,
-    /// Out-of-process NAT helper profile hooks: restricts `AF_UNIX` sockets to explicit
-    /// [`Access::Connect`] rules while permitting `/etc/resolv.conf` symlink traversal and
-    /// `net.routetable.` interface enumeration (`getifaddrs`).
+    /// Out-of-process NAT helper profile hooks: replaces bare `(allow network*)` with strict
+    /// outbound-only IP networking (plus UDP `recvfrom` with `network-bind` denied), restricts
+    /// `AF_UNIX` sockets to explicit [`Access::Connect`] rules, and permits `/etc/resolv.conf`
+    /// symlink traversal and `net.routetable.` interface enumeration (`getifaddrs`).
     pub net_helper: bool,
+    /// When [`Self::net_helper`] is enabled, allows outbound IP traffic to host loopback
+    /// (`127.0.0.1` / `::1`). Defaults to `false` (kernel-enforced loopback denial).
+    pub net_helper_allow_loopback: bool,
+    /// When [`Self::net_helper`] is enabled and [`Self::net_helper_allow_loopback`] is `false`,
+    /// allows outbound IP traffic strictly to host loopback port 53 (`127.0.0.1:53` / `[::1]:53`)
+    /// so macOS hosts with a local loopback DNS stub resolver still resolve queries.
+    pub net_helper_allow_loopback_dns: bool,
+    /// Pre-bound local UDP `hostfwd` ports permitted to send loopback replies when
+    /// [`Self::net_helper`] is enabled and [`Self::net_helper_allow_loopback`] is `false`.
+    pub net_helper_udp_hostfwd_ports: Vec<u16>,
     pub services: Services,
 }
 
@@ -185,8 +196,22 @@ impl Plan {
             metal: false,
             audio: false,
             net_helper: false,
+            net_helper_allow_loopback: false,
+            net_helper_allow_loopback_dns: false,
+            net_helper_udp_hostfwd_ports: Vec::new(),
             services: Services::None,
         }
+    }
+
+    /// Exempts specific pre-bound local UDP `hostfwd` ports so replies to localhost clients
+    /// succeed when `net_helper_allow_loopback` is `false` (while `network-bind` stays denied).
+    pub fn with_net_helper_udp_hostfwd_ports(mut self, ports: &[u16]) -> Self {
+        for &port in ports {
+            if port != 0 && !self.net_helper_udp_hostfwd_ports.contains(&port) {
+                self.net_helper_udp_hostfwd_ports.push(port);
+            }
+        }
+        self
     }
 
     /// The profile's text and its parameters, with the paths as they are written here.
@@ -194,17 +219,42 @@ impl Plan {
         let mut profile = Profile { text: String::from("(version 1)\n"), parameters: Vec::new() };
         let refused = self.otherwise == Otherwise::Refused;
         profile.line(if refused { "(deny default)" } else { "(allow default)" });
-        // A path rule may let a client connect to one socket within a general network refusal.
-        if self.network == refused {
-            profile.line(if self.network { "(allow network*)" } else { "(deny network*)" });
-        }
         if self.net_helper {
+            // Strict outbound IP networking without `(allow network*)`:
+            // - Allow outbound IPv4/IPv6 TCP/UDP/ICMP explicitly via `ip4` + `ip6` (avoiding
+            //   generic `(remote ip "*:*")`, whose SBPL decision tree interacts poorly with
+            //   subsequent `localhost:*` + `unix-socket` denies in macOS 27.3 `libsandbox`);
+            // - Allow `network-inbound` only on UDP so unbound NAT sockets and pre-bound UDP
+            //   `hostfwd` sockets can `recvfrom()`, immediately followed by `(deny network-bind)`
+            //   so no new TCP/UDP/Unix listener can ever be bound inside the sandbox.
+            profile.line(r#"(allow network-outbound (remote ip4 "*:*") (remote ip6 "*:*"))"#);
+            profile.line(r#"(allow network-inbound (local udp "*:*"))"#);
+            profile.line("(deny network-bind)");
+            if !self.net_helper_allow_loopback {
+                profile
+                    .line(r#"(deny network-outbound (remote ip4 "localhost:*") (remote ip6 "localhost:*"))"#);
+                if self.net_helper_allow_loopback_dns {
+                    profile.line(
+                        r#"(allow network-outbound (remote ip4 "localhost:53") (remote ip6 "localhost:53"))"#,
+                    );
+                }
+                for &port in &self.net_helper_udp_hostfwd_ports {
+                    if port != 0 {
+                        profile.line(&format!(
+                            r#"(allow network-outbound (require-all (local udp "localhost:{port}") (remote ip4 "localhost:*")))"#
+                        ));
+                    }
+                }
+            }
             profile.line("(deny network-outbound (remote unix-socket))");
             profile.line("(deny network-bind (local unix-socket))");
             profile.line("(deny network-inbound (local unix-socket))");
             profile
                 .line(r#"(allow file-read-metadata (literal "/etc") (literal "/private/etc/resolv.conf"))"#);
             profile.line(r#"(allow sysctl-read (sysctl-name-prefix "net.routetable."))"#);
+        } else if self.network == refused {
+            // A path rule may let a client connect to one socket within a general network refusal.
+            profile.line(if self.network { "(allow network*)" } else { "(deny network*)" });
         }
         for rule in &self.rules {
             let filter = match &rule.place {

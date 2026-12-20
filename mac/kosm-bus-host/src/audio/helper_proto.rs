@@ -512,10 +512,18 @@ pub(super) fn send_msg_with_fds(
     }
 }
 
+#[derive(Debug)]
 pub(super) enum RecvMsgOutcome {
-    Data { bytes: usize, fds: Vec<OwnedFd> },
+    Data {
+        bytes: usize,
+        fds: Vec<OwnedFd>,
+    },
     WouldBlock,
     Eof,
+    /// Control data was truncated (`MSG_CTRUNC`). On XNU, extra descriptors beyond
+    /// the visible control buffer may have been installed in this process's FD table,
+    /// so long-lived helper servers must terminate immediately.
+    FatalCtrunc,
 }
 
 /// Receives up to `dst.len()` bytes plus any `SCM_RIGHTS` FDs.
@@ -555,6 +563,7 @@ pub(super) fn recv_msg_with_fds(
         }
     };
 
+    let ctrl_end = (ctrl.0.as_ptr() as usize) + (msg.msg_controllen as usize).min(ctrl.0.len());
     let mut fds = Vec::new();
     // SAFETY: iterating valid control messages filled by kernel inside `ctrl.0`.
     let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
@@ -564,12 +573,15 @@ pub(super) fn recv_msg_with_fds(
         // SAFETY: `cmsg` is a valid aligned pointer returned by `CMSG_FIRSTHDR`/`CMSG_NXTHDR`.
         let (level, ty, len) = unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type, (*cmsg).cmsg_len as usize) };
         if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS && len >= hdr_len {
-            let count = (len - hdr_len) / size_of::<c_int>();
-            // SAFETY: `CMSG_DATA(cmsg)` points to `count` packed `c_int` descriptors.
+            // SAFETY: `CMSG_DATA(cmsg)` points to packed `c_int` descriptors inside `ctrl.0`.
             let data = unsafe { libc::CMSG_DATA(cmsg) };
+            // Clamp to `ctrl_end` so a truncated cmsg with original `cmsg_len` never reads OOB.
+            let cmsg_end = (cmsg as usize).saturating_add(len).min(ctrl_end);
+            let avail_bytes = cmsg_end.saturating_sub(data as usize);
+            let count = avail_bytes / size_of::<c_int>();
             for i in 0..count {
                 let mut raw_fd: c_int = -1;
-                // SAFETY: reading one unaligned `c_int` FD from kernel control buffer.
+                // SAFETY: reading one unaligned `c_int` FD within `[data .. ctrl_end)`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         data.add(i * size_of::<c_int>()),
@@ -591,7 +603,7 @@ pub(super) fn recv_msg_with_fds(
 
     if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
         drop(fds);
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "SCM_RIGHTS control data truncated"));
+        return Ok(RecvMsgOutcome::FatalCtrunc);
     }
     if fds.len() > max_fds {
         drop(fds);

@@ -31,9 +31,13 @@ impl VmmPreference {
         }
     }
 
-    /// Reads `GUESTHOUSE_VMM` from the environment, returning `None` when unset or unrecognized.
+    /// Reads `GUESTHOUSE_VMM` from the environment in debug builds, returning `None` when unset,
+    /// unrecognized, or in release builds.
     pub fn from_env() -> Option<Self> {
-        std::env::var(VMM_ENV).ok().as_deref().and_then(Self::parse)
+        crate::environment::development(VMM_ENV)
+            .and_then(|v| v.into_string().ok())
+            .as_deref()
+            .and_then(Self::parse)
     }
 
     /// Canonical `machine.json` string representation.

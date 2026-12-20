@@ -23,6 +23,65 @@ pub(super) const MIC_SOCK: &str = "mic.sock";
 const INPROCESS_HELPERS_ENV: &str = "GUESTHOUSE_VMM_INPROCESS_HELPERS";
 const HELPER_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const HELPER_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const VIRTIO_NET_DEFAULT_QUEUES: u16 = 1;
+const VIRTIO_NET_DEFAULT_MTU: u32 = 1500;
+const MISSING_HELPER_ERROR: &str = "guesthouse-kosm-helper was not found beside guesthouse-vmm; refusing to run host services unsandboxed inside the VMM.";
+
+struct HelperPlan<'a> {
+    fs_share: Option<&'a SharedFolder>,
+    audio_active: bool,
+    net_active: bool,
+    kosm_net_active: bool,
+}
+
+impl<'a> HelperPlan<'a> {
+    fn from_launch(launch: &'a Launch) -> Self {
+        let linux = launch.kind == launch::LINUX;
+        let services = launch.kosm_bus_services;
+        let fs_share = if linux && launch.kosm_bus && services.fs {
+            match &launch.shared_folder {
+                Some(share @ SharedFolder { way: ShareWay::VirtioFs { .. }, .. }) => Some(share),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let net_active = launch.network.mode == crate::network::NetworkMode::Nat;
+        let kosm_net_active = launch.kosm_bus && services.net && net_active;
+        let audio_active = launch.kosm_bus && services.audio && launch.sound;
+        Self { fs_share, audio_active, net_active, kosm_net_active }
+    }
+
+    fn needs_any(&self) -> bool {
+        self.fs_share.is_some() || self.audio_active || self.net_active
+    }
+}
+
+fn inprocess_helpers_enabled(signed: bool) -> bool {
+    !signed
+        && crate::environment::development(INPROCESS_HELPERS_ENV)
+            .and_then(|v| v.into_string().ok())
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+fn resolve_helper_bin(vmm_bin: &Path, launch: &Launch, signed: bool) -> Result<Option<PathBuf>, String> {
+    let plan = HelperPlan::from_launch(launch);
+    if !plan.needs_any() {
+        return Ok(None);
+    }
+    if inprocess_helpers_enabled(signed) {
+        return Ok(None);
+    }
+    crate::tools::find_kosm_helper(Some(vmm_bin), signed)
+        .map(Some)
+        .ok_or_else(|| MISSING_HELPER_ERROR.to_owned())
+}
+
+/// Validates before launching auxiliary processes that `guesthouse-kosm-helper` is available
+/// whenever NAT networking, Kosm-Audio, or VirtIO-FS requires an out-of-process helper.
+pub(super) fn preflight(vmm_bin: &Path, launch: &Launch, signed: bool) -> Result<(), String> {
+    resolve_helper_bin(vmm_bin, launch, signed).map(|_| ())
+}
 
 struct ManagedHelper {
     name: &'static str,
@@ -56,39 +115,20 @@ impl KosmHelperGuard {
     /// Discovers `guesthouse-kosm-helper` beside `vmm_bin` and starts the needed helpers
     /// (`fs-supervisor`, `audio-helper`, `net-helper`) for `launch`.
     ///
-    /// Returns an empty guard cleanly if `guesthouse-kosm-helper` is not installed beside
-    /// `vmm_bin` (e.g. minimal dev setups or fake-VMM tests) or if `GUESTHOUSE_VMM_INPROCESS_HELPERS=1`.
+    /// Fails closed whenever at least one helper is needed (NAT networking for either Kosm-Net or
+    /// `virtio-net-pci`, Kosm-Audio, or VirtIO-FS) and `guesthouse-kosm-helper` is missing.
+    /// Returns an empty guard cleanly when no helper is needed (offline VM without VirtIO-FS or
+    /// Kosm-Audio) or when debug-only `GUESTHOUSE_VMM_INPROCESS_HELPERS=1` opts out.
     pub(super) fn start(
         vmm_bin: &Path,
         launch: &Launch,
         run_dir: &Path,
         signed: bool,
     ) -> Result<Self, String> {
-        if !signed
-            && matches!(
-                std::env::var(INPROCESS_HELPERS_ENV).ok().as_deref().map(str::trim),
-                Some("1" | "true" | "on" | "yes")
-            )
-        {
-            return Ok(Self::empty());
-        }
-        let Some(helper_bin) = crate::tools::find_kosm_helper(Some(vmm_bin), signed) else {
+        let plan = HelperPlan::from_launch(launch);
+        let Some(helper_bin) = resolve_helper_bin(vmm_bin, launch, signed)? else {
             return Ok(Self::empty());
         };
-
-        let linux = launch.kind == launch::LINUX;
-        let services = launch.kosm_bus_services;
-        let fs_share = if linux && launch.kosm_bus && services.fs {
-            match &launch.shared_folder {
-                Some(share @ SharedFolder { way: ShareWay::VirtioFs { .. }, .. }) => Some(share),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let net_active =
-            launch.kosm_bus && services.net && launch.network.mode == crate::network::NetworkMode::Nat;
-        let audio_active = launch.kosm_bus && services.audio && launch.sound;
 
         let mut guard = Self::empty();
         if let Some(SharedFolder {
@@ -96,7 +136,7 @@ impl KosmHelperGuard {
             read_only,
             quarantine,
             way: ShareWay::VirtioFs { project_files, cache_ms, .. },
-        }) = fs_share
+        }) = plan.fs_share
         {
             let sock = run_dir.join(FSD_SUP_SOCK);
             let mut args = vec![
@@ -127,7 +167,7 @@ impl KosmHelperGuard {
             guard.fs_sock = Some(sock);
         }
 
-        if audio_active {
+        if plan.audio_active {
             let sock = run_dir.join(AUDIO_SUP_SOCK);
             let mic_sock = run_dir.join(MIC_SOCK);
             let args = vec![
@@ -153,7 +193,7 @@ impl KosmHelperGuard {
             guard.mic_sock = Some(mic_sock);
         }
 
-        if net_active {
+        if plan.net_active {
             let sock = run_dir.join(NET_SUP_SOCK);
             let mac = launch
                 .network
@@ -161,6 +201,11 @@ impl KosmHelperGuard {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(crate::network::DEFAULT_MAC);
+            let (queues, mtu) = if plan.kosm_net_active {
+                (launch::KOSM_BUS_DEFAULT_NET_QUEUES, launch::KOSM_BUS_DEFAULT_NET_MTU)
+            } else {
+                (VIRTIO_NET_DEFAULT_QUEUES, VIRTIO_NET_DEFAULT_MTU)
+            };
             let mut args = vec![
                 "net-helper".to_owned(),
                 "--sock".to_owned(),
@@ -168,9 +213,9 @@ impl KosmHelperGuard {
                 "--mac".to_owned(),
                 mac.to_owned(),
                 "--queues".to_owned(),
-                launch::KOSM_BUS_DEFAULT_NET_QUEUES.to_string(),
+                queues.to_string(),
                 "--mtu".to_owned(),
-                launch::KOSM_BUS_DEFAULT_NET_MTU.to_string(),
+                mtu.to_string(),
                 "--host-loopback".to_owned(),
                 "0".to_owned(),
             ];

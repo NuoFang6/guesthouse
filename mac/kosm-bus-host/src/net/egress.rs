@@ -27,8 +27,15 @@ const VIRTUAL_GUEST_V4: Ipv4Addr = Ipv4Addr::from_bits(KOSM_NET_DEFAULT_GUEST_IP
 const VIRTUAL_NET_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 0);
 const VIRTUAL_BCAST_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 255);
 
+/// Unified guest IPv6 SLAAC ULA prefix (`fd00:10:0:2::/64`) shared by Kosm-Net and VirtIO-Net.
+pub const GUEST_IPV6_ULA_PREFIX: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 0);
+/// Unified virtual IPv6 gateway ULA address (`fd00:10:0:2::2`).
+pub const GUEST_GW_IPV6_ULA: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 2);
+/// Unified virtual IPv6 DNS server ULA address (`fd00:10:0:2::3`).
+pub const GUEST_DNS_IPV6_ULA: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 3);
+
 const VIRTUAL_GW_V6_LL: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
-const VIRTUAL_GW_V6_ULA: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 2);
+const LEGACY_VIRTUAL_GW_V6_SL: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 2);
 
 const MAX_DNS_QNAME_WIRE_LEN: usize = 255;
 const MAX_DNS_LABEL_LEN: usize = 63;
@@ -213,9 +220,14 @@ pub fn is_static_blocked_v6(ip: Ipv6Addr, host_loopback: bool) -> bool {
     if s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0 {
         return true;
     }
-    // Virtual gateway IPv6 addresses when host_loopback == true map to ::1.
-    if host_loopback && (ip == VIRTUAL_GW_V6_LL || ip == VIRTUAL_GW_V6_ULA) {
-        return false;
+    // Virtual gateway IPv6 addresses: allowed only when host_loopback == true (mapped to ::1).
+    if ip == VIRTUAL_GW_V6_LL || ip == GUEST_GW_IPV6_ULA || ip == LEGACY_VIRTUAL_GW_V6_SL {
+        return !host_loopback;
+    }
+    // Virtual DNS server (`fd00:10:0:2::3`) and subnet-router anycast (`fd00:10:0:2::`) are
+    // never valid general egress targets (port 53 DNS is dispatched before egress checks).
+    if ip == GUEST_DNS_IPV6_ULA || ip == GUEST_IPV6_ULA_PREFIX {
+        return true;
     }
     // Link-Local (fe80::/10).
     if (s[0] & 0xffc0) == 0xfe80 {

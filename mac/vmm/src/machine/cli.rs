@@ -264,6 +264,10 @@ impl MachineConfig {
                     let v = next_val("--balloon", &mut iter)?;
                     cfg.balloon = parse_bool_flag("--balloon", &v)?;
                 }
+                "--require-sandbox" => {
+                    let v = next_val("--require-sandbox", &mut iter)?;
+                    cfg.require_sandbox = parse_bool_flag("--require-sandbox", &v)?;
+                }
                 other => return Err(format!("unknown argument '{other}' (try --help)")),
             }
         }
@@ -465,5 +469,6 @@ Options:
   --serial-sock <path>            Interactive PL011 Unix stream socket path (0600, getpeereid)
   --vmm-sock <path>               Control Unix socket path (default: <run-dir>/vmm.sock)
   --pid-file <path>               PID file path (default: <run-dir>/vmm.pid)
+  --require-sandbox <0|1>         Fail startup if strict Seatbelt sandbox cannot be entered (default: 0)
   -V, --version                   Print version
   -h, --help                      Show this help";

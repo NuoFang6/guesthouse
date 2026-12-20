@@ -25,6 +25,7 @@ mod helper_proto;
 mod helper_tests;
 mod manager;
 mod mic;
+mod peer_identity;
 mod render;
 #[cfg(test)]
 mod tests;

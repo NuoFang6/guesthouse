@@ -23,22 +23,40 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::time::{Duration, Instant};
 
-/// Advisory `flock(LOCK_EX)` RAII guard serializing concurrent host producers (e.g.
-/// `guesthouse-screen` and `guesthouse-vmm`) appending batches to `kosm-input.shm`.
+const FLOCK_RETRY_TIMEOUT: Duration = Duration::from_millis(10);
+const FLOCK_RETRY_SLEEP: Duration = Duration::from_micros(250);
+
+/// Advisory `flock(LOCK_EX | LOCK_NB)` RAII guard serializing concurrent host producers (e.g.
+/// `guesthouse-screen` and `guesthouse-vmm`) appending batches to `kosm-input.shm` with a bounded
+/// retry so a stalled peer can never deadlock the caller.
 struct FlockGuard {
     fd: RawFd,
 }
 
 impl FlockGuard {
     fn lock_exclusive(fd: RawFd) -> io::Result<Self> {
+        let deadline = Instant::now() + FLOCK_RETRY_TIMEOUT;
         loop {
             // SAFETY: `fd` is an open file descriptor owned by `InputRingWriter`.
-            if unsafe { libc::flock(fd, libc::LOCK_EX) } == 0 {
+            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 return Ok(Self { fd });
             }
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "timed out waiting for input ring flock",
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(FLOCK_RETRY_SLEEP.min(remaining));
                 continue;
             }
             return Err(err);
@@ -628,5 +646,35 @@ mod flock_tests {
         let (got, next) = consumer.join().unwrap();
         assert_eq!(got, (COUNT as usize) * 2);
         assert_eq!(next, [COUNT + 1, COUNT + 1]);
+    }
+
+    #[test]
+    fn flock_guard_times_out_nonblocking_when_held_by_another_open_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let shm_path = dir.path().join(KOSM_BUS_INPUT_SHM_FILE);
+        let _server = FakeKosmInputServer::create(
+            shm_path.clone(),
+            KOSM_BUS_INPUT_DEFAULT_CAPACITY,
+            KOSM_INPUT_CAP_MOUSE | KOSM_INPUT_CAP_TABLET | KOSM_INPUT_CAP_KBD,
+        )
+        .unwrap();
+
+        // Hold LOCK_EX on a separate open file description to simulate a stalled peer.
+        let holder = std::fs::OpenOptions::new().read(true).write(true).open(&shm_path).unwrap();
+        // SAFETY: `holder` owns a valid open file descriptor.
+        assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+        let mut writer = InputRingWriter::open_with_wake(&shm_path, &wake_path_for_ring(&shm_path)).unwrap();
+        let start = Instant::now();
+        let err = writer.push(RingEvent::rel_xy(1, 2)).unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(elapsed >= FLOCK_RETRY_TIMEOUT, "returned too early: {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500), "blocked too long: {elapsed:?}");
+
+        drop(holder);
+        // Once the stalled peer releases the lock, writes succeed immediately again.
+        assert!(writer.push(RingEvent::rel_xy(3, 4)).unwrap());
     }
 }

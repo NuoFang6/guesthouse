@@ -20,9 +20,10 @@ pub(crate) const MASK_IPV4: Ipv4Addr = Ipv4Addr::from_bits(KOSM_NET_DEFAULT_MASK
 pub(crate) const NET_IPV4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 0);
 pub(crate) const BCAST_IPV4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 255);
 
+pub(crate) const GUEST_IPV6_PREFIX: Ipv6Addr = egress::GUEST_IPV6_ULA_PREFIX;
 pub(crate) const GW_IPV6_LL: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
-pub(crate) const GW_IPV6_ULA: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 2);
-pub(crate) const DNS_IPV6_ULA: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 3);
+pub(crate) const GW_IPV6_ULA: Ipv6Addr = egress::GUEST_GW_IPV6_ULA;
+pub(crate) const DNS_IPV6_ULA: Ipv6Addr = egress::GUEST_DNS_IPV6_ULA;
 
 pub(crate) const ETH_HLEN: usize = 14;
 pub(crate) const ETH_P_IP: u16 = 0x0800;
@@ -536,7 +537,7 @@ pub(crate) fn handle_ipv6_ndisc(frame: &[u8], mtu: u32, guest_mac: &mut Ethernet
         // Router Solicitation (133) -> Router Advertisement (134)
         133 => {
             // RA header (16 B) + Source LLADDR opt (8 B) + MTU opt (8 B) +
-            // Prefix Info opt for fec0::/64 (32 B) + RDNSS opt for fec0::3 (24 B) = 88 B.
+            // Prefix Info opt for fd00:10:0:2::/64 (32 B) + RDNSS opt for fd00:10:0:2::3 (24 B) = 88 B.
             let mut ra = vec![0u8; 88];
             ra[0] = 134; // Router Advertisement
             ra[1] = 0;
@@ -554,16 +555,16 @@ pub(crate) fn handle_ipv6_ndisc(frame: &[u8], mtu: u32, guest_mac: &mut Ethernet
             ra[25] = 1;
             ra[28..32].copy_from_slice(&mtu.to_be_bytes());
 
-            // Option 3: Prefix Information (32 B): fec0::/64, On-link + Autonomous
+            // Option 3: Prefix Information (32 B): fd00:10:0:2::/64, On-link + Autonomous
             ra[32] = 3;
             ra[33] = 4; // 32 B
             ra[34] = 64; // prefix len
             ra[35] = 0xc0; // L | A
             ra[36..40].copy_from_slice(&86_400u32.to_be_bytes()); // Valid Lifetime
             ra[40..44].copy_from_slice(&14_400u32.to_be_bytes()); // Preferred Lifetime
-            ra[48..64].copy_from_slice(&Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0).octets());
+            ra[48..64].copy_from_slice(&GUEST_IPV6_PREFIX.octets());
 
-            // Option 25: RDNSS (24 B): fec0::3
+            // Option 25: RDNSS (24 B): fd00:10:0:2::3
             ra[64] = 25;
             ra[65] = 3; // 24 B
             ra[68..72].copy_from_slice(&86_400u32.to_be_bytes());

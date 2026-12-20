@@ -6,12 +6,13 @@
 //! barrier RPCs (`stop`/`cont`) so slow operations never starve `status`/`quit`.
 
 pub mod input;
+mod scm;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, DirBuilder, Permissions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -53,6 +54,7 @@ struct ClientConn {
     id: u64,
     stream: UnixStream,
     read_buf: Vec<u8>,
+    pending_fd: Option<OwnedFd>,
     write_buf: VecDeque<u8>,
     last_activity: Instant,
     in_flight: bool,
@@ -531,6 +533,7 @@ fn accept_new_clients(
                         id,
                         stream,
                         read_buf: Vec::new(),
+                        pending_fd: None,
                         write_buf: VecDeque::new(),
                         last_activity: Instant::now(),
                         in_flight: false,
@@ -593,14 +596,28 @@ fn handle_client_read(
         }
         let mut chunk = [0u8; 4096];
         loop {
-            match client.stream.read(&mut chunk) {
-                Ok(0) => {
+            match scm::recv_with_fd(client.stream.as_raw_fd(), &mut chunk) {
+                scm::RecvOutcome::Eof => {
                     client.eof = true;
                     break;
                 }
-                Ok(n) => {
+                scm::RecvOutcome::Data { len, fd: attached_fd } => {
                     client.last_activity = Instant::now();
-                    if !append_checked_input(client, &chunk[..n]) {
+                    if let Some(new_fd) = attached_fd {
+                        if client.pending_fd.is_some() {
+                            client.pending_fd = None;
+                            drop(new_fd);
+                            let _ = client.queue_json(
+                                &json!({"ok": false, "error": "multiple SCM_RIGHTS file descriptors are not allowed"}),
+                            );
+                            client.read_buf.clear();
+                            client.close_after_write = true;
+                            break;
+                        }
+                        client.pending_fd = Some(new_fd);
+                    }
+                    if !append_checked_input(client, &chunk[..len]) {
+                        client.pending_fd = None;
                         break;
                     }
                     process_buffered_lines(fd, client, target, op_tx);
@@ -608,9 +625,16 @@ fn handle_client_read(
                         break;
                     }
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => {
+                scm::RecvOutcome::ControlError(msg) => {
+                    client.pending_fd = None;
+                    let _ = client.queue_json(&json!({"ok": false, "error": msg}));
+                    client.read_buf.clear();
+                    client.close_after_write = true;
+                    break;
+                }
+                scm::RecvOutcome::WouldBlock => break,
+                scm::RecvOutcome::IoError => {
+                    client.pending_fd = None;
                     should_remove = true;
                     break;
                 }
@@ -618,6 +642,7 @@ fn handle_client_read(
         }
         if !should_remove && client.eof {
             process_buffered_lines(fd, client, target, op_tx);
+            client.pending_fd = None;
             if !client.in_flight && client.write_buf.is_empty() {
                 should_remove = true;
             } else {
@@ -660,9 +685,12 @@ fn process_buffered_lines(
             break;
         };
 
+        let attached_fd = client.pending_fd.take();
+
         let line = match String::from_utf8(line_bytes) {
             Ok(s) => s,
             Err(err) => {
+                drop(attached_fd);
                 let _ = client.queue_json(&json!({"ok": false, "error": format!("invalid utf-8: {err}")}));
                 client.close_after_write = true;
                 break;
@@ -670,18 +698,21 @@ fn process_buffered_lines(
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            drop(attached_fd);
             continue;
         }
 
         let req = match serde_json::from_str::<Value>(trimmed) {
             Ok(v) => v,
             Err(err) => {
+                drop(attached_fd);
                 let _ = client.queue_json(&json!({"ok": false, "error": format!("invalid json: {err}")}));
                 continue;
             }
         };
 
         if matches!(req["op"].as_str(), Some("stop" | "cont")) {
+            drop(attached_fd);
             match op_tx.try_send(OpRequest { client_id: client.id, fd, req }) {
                 Ok(()) => {
                     client.in_flight = true;
@@ -695,6 +726,7 @@ fn process_buffered_lines(
         }
 
         if req["op"].as_str() == Some("send_input") {
+            drop(attached_fd);
             let reply = match parse_send_input_events(&req) {
                 Ok(events) => {
                     client.persistent_input = true;
@@ -719,7 +751,7 @@ fn process_buffered_lines(
             continue;
         }
 
-        let (reply, is_quit) = dispatch_rpc(&req, target);
+        let (reply, is_quit) = dispatch_rpc_with_fd(&req, attached_fd, target);
         if !client.queue_json(&reply) {
             client.close_after_write = true;
             break;
@@ -804,15 +836,46 @@ fn ok_or_err(res: Result<(), String>) -> (Value, bool) {
 
 /// Dispatch one parsed JSON-RPC object against `target`. Returns `(reply_json, invoke_quit_after_reply)`.
 pub fn dispatch_rpc(req: &Value, target: &dyn VmControlTarget) -> (Value, bool) {
+    dispatch_rpc_with_fd(req, None, target)
+}
+
+/// Dispatch one parsed JSON-RPC object with an optional accompanying `SCM_RIGHTS` descriptor.
+///
+/// Any unexpected FD attached to an RPC other than `disc_change` with `use_fd: true` is closed
+/// immediately before executing the command.
+pub fn dispatch_rpc_with_fd(
+    req: &Value,
+    attached_fd: Option<OwnedFd>,
+    target: &dyn VmControlTarget,
+) -> (Value, bool) {
     let Some(op) = req["op"].as_str() else {
+        drop(attached_fd);
         return (json!({"ok": false, "error": "missing 'op' field"}), false);
     };
+    if op == "disc_change" && req["use_fd"].as_bool() == Some(true) {
+        let force = req["force"].as_bool().unwrap_or(false);
+        return match attached_fd {
+            Some(fd) => ok_or_err(target.change_disc_fd(fd, force).map_err(|e| e.to_string())),
+            None => (
+                json!({"ok": false, "error": "disc_change with use_fd=true requires an SCM_RIGHTS file descriptor"}),
+                false,
+            ),
+        };
+    }
+    // Close any unexpected FD immediately on all non-FD-passing RPCs.
+    drop(attached_fd);
+
     match op {
         "status" => {
             let st = target.status();
             let mut reply = st.to_rpc_json();
             reply["cpus"] = json!(st.total_vcpus);
             reply["tso"] = json!(target.tso_enabled());
+            let (sandbox_state, sandbox_reasons) = target.sandbox_status();
+            reply["sandbox"] = json!(sandbox_state);
+            if !sandbox_reasons.is_empty() {
+                reply["sandbox_reasons"] = json!(sandbox_reasons);
+            }
             (reply, false)
         }
         "stop" => ok_or_err(target.stop()),

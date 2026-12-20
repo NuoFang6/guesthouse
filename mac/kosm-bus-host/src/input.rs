@@ -17,29 +17,46 @@ use guesthouse_kosm_bus_proto::{
 use std::io;
 use std::os::fd::RawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 const TAG_STOP: usize = 1;
 const TAG_WAKE: usize = 2;
 
-/// Advisory `flock(LOCK_EX)` RAII guard serializing multiple host producers (e.g.
-/// `guesthouse-screen` via `InputRingWriter` and `guesthouse-vmm` via `InputService`)
-/// writing concurrently to `<run_dir>/kosm-input.shm` without modifying the SPSC guest ABI.
+const FLOCK_TIMEOUT: Duration = Duration::from_millis(10);
+const FLOCK_RETRY_STEP: Duration = Duration::from_micros(500);
+
+/// Advisory non-blocking bounded `flock(LOCK_EX | LOCK_NB)` RAII guard serializing multiple
+/// host producers (e.g. `guesthouse-screen` via `InputRingWriter` and `guesthouse-vmm` via
+/// `InputService`) writing concurrently to `<run_dir>/kosm-input.shm` without modifying the
+/// SPSC guest ABI and without allowing a stalled peer to wedge the VMM control thread.
 struct FlockGuard {
     fd: RawFd,
 }
 
 impl FlockGuard {
     fn lock_exclusive(fd: RawFd) -> io::Result<Self> {
+        let deadline = Instant::now() + FLOCK_TIMEOUT;
         loop {
             // SAFETY: `fd` is a live open file descriptor owned by `ShmRegion`.
-            if unsafe { libc::flock(fd, libc::LOCK_EX) } == 0 {
+            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 return Ok(Self { fd });
             }
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "timed out acquiring kosm-input advisory flock",
+                    ));
+                }
+                thread::sleep(FLOCK_RETRY_STEP.min(deadline - now));
                 continue;
             }
             return Err(err);
@@ -80,6 +97,7 @@ pub struct InputService {
     /// per open file description) and owns the monotonic producer sequence counter.
     producer_lock: Mutex<u32>,
     epoch: AtomicU32,
+    reset_flock_warned: AtomicBool,
     stop_pipe: Arc<PipePair>,
     worker: Option<JoinHandle<()>>,
 }
@@ -113,6 +131,7 @@ impl InputService {
             callbacks,
             producer_lock: Mutex::new(1),
             epoch: AtomicU32::new(1),
+            reset_flock_warned: AtomicBool::new(false),
             stop_pipe,
             worker: Some(worker),
         })
@@ -233,7 +252,15 @@ impl InputService {
 
     pub fn reset(&self) {
         let _seq = self.producer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _flock = FlockGuard::lock_exclusive(self.shm.as_raw_fd()).ok();
+        let _flock = match FlockGuard::lock_exclusive(self.shm.as_raw_fd()) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                if !self.reset_flock_warned.swap(true, Ordering::Relaxed) {
+                    eprintln!("kosm-input: reset proceeding without advisory flock: {err}");
+                }
+                None
+            }
+        };
         let hdr = self.shm.ring_hdr_at(KOSM_INPUT_SLICE_HDR_OFFSET as usize);
         hdr.irq_state.store(KOSM_IRQ_ALWAYS, Ordering::Release);
         let next_epoch = bump_private_epoch(&self.epoch);
@@ -654,6 +681,56 @@ mod tests {
             assert_eq!(seq, PER_PRODUCER + 1, "producer {prod_id} missed events");
         }
         assert!(msix_count.load(Ordering::Relaxed) > 0);
+
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_flock_returns_would_block_without_wedging_push_or_reset() {
+        let dir = make_temp_dir("flock_nb");
+        let svc = InputService::start(&dir, Arc::new(HostCallbacks::default())).unwrap();
+        let hdr = svc.shm.ring_hdr_at(KOSM_INPUT_SLICE_HDR_OFFSET as usize);
+        hdr.irq_state.store(KOSM_IRQ_ARMED, Ordering::Release);
+
+        // Open kosm-input.shm via an independent open file description and hold LOCK_EX.
+        let shm_path = dir.join(KOSM_INPUT_SHM_FILE);
+        let cp = c_path(&shm_path).unwrap();
+        // SAFETY: valid NUL-terminated path to existing kosm-input.shm.
+        let raw_fd = unsafe { libc::open(cp.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        assert!(raw_fd >= 0);
+        // SAFETY: `raw_fd` was returned by `open`.
+        let ext_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        // SAFETY: `ext_fd` is a valid open descriptor on `kosm-input.shm`.
+        assert_eq!(unsafe { libc::flock(ext_fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+        let ev = KosmInputEvent { kind: 1, flags: 1, pad: 0, code: 30, value: 1, seq_or_ts: 0 };
+        let t0 = Instant::now();
+        let err = svc.push_batch(&[ev]).expect_err("push_batch must fail when flock is held");
+        let elapsed_push = t0.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            elapsed_push < Duration::from_millis(50),
+            "push_batch wedged for {elapsed_push:?} while flock held"
+        );
+        assert_eq!(hdr.head.load(Ordering::Acquire), 0);
+
+        // reset() must also finish within bounded deadline and still advance epoch / clear armed state.
+        let epoch_before = hdr.epoch.load(Ordering::Acquire);
+        let t1 = Instant::now();
+        svc.reset();
+        let elapsed_reset = t1.elapsed();
+        assert!(
+            elapsed_reset < Duration::from_millis(50),
+            "reset wedged for {elapsed_reset:?} while flock held"
+        );
+        assert!(!svc.guest_ready());
+        assert_eq!(hdr.epoch.load(Ordering::Acquire), epoch_before + 1);
+
+        // Releasing the external lock allows push_batch to succeed immediately.
+        drop(ext_fd);
+        assert_eq!(svc.push_batch(&[ev]).unwrap(), 1);
+        assert_eq!(hdr.head.load(Ordering::Acquire), 1);
 
         drop(svc);
         let _ = std::fs::remove_dir_all(&dir);

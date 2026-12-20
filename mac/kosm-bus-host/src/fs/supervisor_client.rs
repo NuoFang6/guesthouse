@@ -141,6 +141,12 @@ impl SupervisorClient {
             }
             match recv_msg_with_fds(sock.as_raw_fd(), &mut rx_buf[rx_used..], 2)? {
                 RecvMsgOutcome::WouldBlock => continue,
+                RecvMsgOutcome::FatalCtrunc => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "SCM_RIGHTS control data truncated during HELLO (MSG_CTRUNC)",
+                    ));
+                }
                 RecvMsgOutcome::Eof => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -306,7 +312,7 @@ impl SupervisorClient {
             let dst = &mut self.rx_buf[self.rx_used..];
             match recv_msg_with_fds(self.sock.as_raw_fd(), dst, 2) {
                 Ok(RecvMsgOutcome::WouldBlock) => return,
-                Ok(RecvMsgOutcome::Eof) | Err(_) => {
+                Ok(RecvMsgOutcome::Eof | RecvMsgOutcome::FatalCtrunc) | Err(_) => {
                     self.mark_disconnected(kq);
                     out.push(SupervisorEvent::Disconnected);
                     return;

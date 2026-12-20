@@ -58,6 +58,212 @@ fn io(why: io::Error) -> String {
     why.to_string()
 }
 
+const SOL_LOCAL: libc::c_int = 0;
+const LOCAL_PEERPID: libc::c_int = 0x002;
+const LOCAL_PEERTOKEN: libc::c_int = 0x006;
+
+const CS_OPS_STATUS: libc::c_uint = 0;
+const CS_OPS_IDENTITY: libc::c_uint = 11;
+const CS_OPS_TEAMID: libc::c_uint = 14;
+
+const CS_VALID: u32 = 0x0000_0001;
+const CS_ADHOC: u32 = 0x0000_0002;
+
+const ALLOWED_MIC_PEER_IDS: &[&str] = &["com.ruxn.guesthouse.kosm-helper", "com.ruxn.guesthouse.vmm"];
+
+/// Kernel `audit_token_t` layout returned by `LOCAL_PEERTOKEN`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AuditToken {
+    val: [u32; 8],
+}
+
+impl AuditToken {
+    fn euid(self) -> libc::uid_t {
+        self.val[1]
+    }
+
+    fn pid(self) -> libc::pid_t {
+        self.val[5] as libc::pid_t
+    }
+}
+
+unsafe extern "C" {
+    fn csops(
+        pid: libc::pid_t,
+        ops: libc::c_uint,
+        useraddr: *mut libc::c_void,
+        usersize: libc::size_t,
+    ) -> libc::c_int;
+    fn csops_audittoken(
+        pid: libc::pid_t,
+        ops: libc::c_uint,
+        useraddr: *mut libc::c_void,
+        usersize: libc::size_t,
+        token: *mut AuditToken,
+    ) -> libc::c_int;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CodeIdentity {
+    cs_flags: u32,
+    team_id: Option<String>,
+    signing_id: Option<String>,
+}
+
+impl CodeIdentity {
+    fn is_team_signed(&self) -> bool {
+        (self.cs_flags & CS_VALID) != 0
+            && (self.cs_flags & CS_ADHOC) == 0
+            && self.team_id.as_deref().is_some_and(|t| !t.is_empty())
+    }
+
+    fn of_self() -> Self {
+        // SAFETY: `getpid` has no preconditions and never fails.
+        let pid = unsafe { libc::getpid() };
+        let mut cs_flags: u32 = 0;
+        // SAFETY: `cs_flags` is a valid 4-byte output buffer for `CS_OPS_STATUS`.
+        if unsafe { csops(pid, CS_OPS_STATUS, (&raw mut cs_flags).cast(), std::mem::size_of_val(&cs_flags)) }
+            != 0
+        {
+            return Self { cs_flags: 0, team_id: None, signing_id: None };
+        }
+        let team_id = query_self_csops_string(pid, CS_OPS_TEAMID);
+        let signing_id = query_self_csops_string(pid, CS_OPS_IDENTITY);
+        Self { cs_flags, team_id, signing_id }
+    }
+
+    fn of_peer(pid: libc::pid_t, mut token: AuditToken) -> Result<Self, String> {
+        let mut cs_flags: u32 = 0;
+        // SAFETY: `cs_flags` is a valid 4-byte output buffer and `token` is a valid `AuditToken`.
+        if unsafe {
+            csops_audittoken(
+                pid,
+                CS_OPS_STATUS,
+                (&raw mut cs_flags).cast(),
+                std::mem::size_of_val(&cs_flags),
+                &raw mut token,
+            )
+        } != 0
+        {
+            return Err(format!(
+                "Cannot verify capture socket peer code-signing status: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let team_id = query_peer_csops_string(pid, CS_OPS_TEAMID, token)?;
+        let signing_id = query_peer_csops_string(pid, CS_OPS_IDENTITY, token)?;
+        Ok(Self { cs_flags, team_id, signing_id })
+    }
+}
+
+fn parse_csops_blob(buf: &[u8]) -> Option<String> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let total_len = u32::from_be_bytes(buf[4..8].try_into().ok()?) as usize;
+    if total_len < 8 || total_len > buf.len() {
+        return None;
+    }
+    let payload = &buf[8..total_len];
+    let end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
+    let text = std::str::from_utf8(&payload[..end]).ok()?;
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn query_self_csops_string(pid: libc::pid_t, op: libc::c_uint) -> Option<String> {
+    let mut buf = [0u8; 1024];
+    // SAFETY: `buf` is a writable 1024-byte stack buffer for kernel csops blob output.
+    if unsafe { csops(pid, op, buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+        parse_csops_blob(&buf)
+    } else {
+        None
+    }
+}
+
+fn query_peer_csops_string(
+    pid: libc::pid_t,
+    op: libc::c_uint,
+    mut token: AuditToken,
+) -> Result<Option<String>, String> {
+    let mut buf = [0u8; 1024];
+    // SAFETY: `buf` is a writable 1024-byte stack buffer and `token` is a valid `AuditToken`.
+    if unsafe { csops_audittoken(pid, op, buf.as_mut_ptr().cast(), buf.len(), &raw mut token) } == 0 {
+        return Ok(parse_csops_blob(&buf));
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOENT) {
+        Ok(None)
+    } else {
+        Err(format!("Cannot query capture socket peer code-signing identity (op {op}): {err}"))
+    }
+}
+
+fn peer_token_and_pid(fd: RawFd) -> Result<(AuditToken, libc::pid_t), String> {
+    let mut token = AuditToken { val: [0u32; 8] };
+    let mut token_len = std::mem::size_of::<AuditToken>() as libc::socklen_t;
+    // SAFETY: `fd` is a connected AF_UNIX stream socket; `token` and `token_len` are writable.
+    if unsafe {
+        libc::getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, (&raw mut token).cast(), &raw mut token_len)
+    } != 0
+    {
+        return Err(format!("Cannot read capture socket peer audit token: {}", io::Error::last_os_error()));
+    }
+    if token_len as usize != std::mem::size_of::<AuditToken>() {
+        return Err("Capture socket peer audit token has unexpected size.".to_owned());
+    }
+
+    let mut pid: libc::pid_t = 0;
+    let mut pid_len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: `fd` is a connected AF_UNIX stream socket; `pid` and `pid_len` are writable.
+    if unsafe { libc::getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, (&raw mut pid).cast(), &raw mut pid_len) } != 0
+    {
+        return Err(format!("Cannot read capture socket peer pid: {}", io::Error::last_os_error()));
+    }
+    if pid_len as usize != std::mem::size_of::<libc::pid_t>() || pid <= 0 || token.pid() != pid {
+        return Err("Capture socket peer pid does not match its audit token.".to_owned());
+    }
+    Ok((token, pid))
+}
+
+fn verify_peer_identity_policy(self_id: &CodeIdentity, peer_id: &CodeIdentity) -> Result<(), String> {
+    if !self_id.is_team_signed() {
+        return Ok(());
+    }
+    let expected_team = self_id.team_id.as_deref().unwrap_or_default();
+    if (peer_id.cs_flags & CS_VALID) == 0 || (peer_id.cs_flags & CS_ADHOC) != 0 {
+        return Err(
+            "Refusing to stream microphone audio to a peer without a valid non-adhoc code signature."
+                .to_owned(),
+        );
+    }
+    if peer_id.team_id.as_deref() != Some(expected_team) {
+        return Err(
+            "Refusing to stream microphone audio to a peer with a different code-signing Team ID.".to_owned()
+        );
+    }
+    match peer_id.signing_id.as_deref() {
+        Some(id) if ALLOWED_MIC_PEER_IDS.contains(&id) => Ok(()),
+        other => Err(format!(
+            "Refusing to stream microphone audio to unexpected peer identity {:?}.",
+            other.unwrap_or("<none>")
+        )),
+    }
+}
+
+fn verify_peer_code_identity(fd: RawFd, expected_uid: libc::uid_t) -> Result<(), String> {
+    let (token, pid) = peer_token_and_pid(fd)?;
+    if token.euid() != expected_uid {
+        return Err(format!(
+            "Refusing to connect to capture socket owned by uid {} (expected {expected_uid}).",
+            token.euid()
+        ));
+    }
+    let self_id = CodeIdentity::of_self();
+    let peer_id = CodeIdentity::of_peer(pid, token)?;
+    verify_peer_identity_policy(&self_id, &peer_id)
+}
+
 fn verify_peer_euid(fd: RawFd, expected_uid: libc::uid_t) -> Result<(), String> {
     let mut euid: libc::uid_t = 0;
     let mut egid: libc::gid_t = 0;
@@ -112,6 +318,7 @@ fn open_native_socket(sock_path: &Path, device: Device, lock: File) -> Result<Ca
     let stream =
         UnixStream::connect(sock_path).map_err(|e| format!("Cannot reach the running machine: {e}"))?;
     verify_peer_euid(stream.as_raw_fd(), my_uid)?;
+    verify_peer_code_identity(stream.as_raw_fd(), my_uid)?;
     set_sock_nosigpipe(stream.as_raw_fd()).map_err(io)?;
     stream.set_write_timeout(Some(device.write_timeout)).map_err(io)?;
     Ok(CaptureLink { stream, qmp: None, device, _lock: lock })
@@ -568,5 +775,106 @@ mod tests {
         let wrong_uid = unsafe { libc::geteuid() }.wrapping_add(1);
         let uid_err = verify_peer_euid(a.as_raw_fd(), wrong_uid).unwrap_err();
         assert!(uid_err.contains("owned by uid"), "unexpected uid error: {uid_err}");
+    }
+
+    #[test]
+    fn peer_token_and_csops_audittoken_extract_self_identity_over_unix_socket() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        // SAFETY: `geteuid` and `getpid` have no preconditions.
+        let my_uid = unsafe { libc::geteuid() };
+        let my_pid = unsafe { libc::getpid() };
+
+        let (token, pid) = peer_token_and_pid(a.as_raw_fd()).unwrap();
+        assert_eq!(pid, my_pid);
+        assert_eq!(token.pid(), my_pid);
+        assert_eq!(token.euid(), my_uid);
+
+        let peer_id = CodeIdentity::of_peer(pid, token).unwrap();
+        let self_id = CodeIdentity::of_self();
+        assert_eq!(peer_id, self_id);
+        assert_ne!(peer_id.cs_flags, 0, "macOS process must report non-zero cs_flags");
+
+        verify_peer_code_identity(a.as_raw_fd(), my_uid).unwrap();
+        let wrong_err = verify_peer_code_identity(a.as_raw_fd(), my_uid.wrapping_add(1)).unwrap_err();
+        assert!(wrong_err.contains("owned by uid"), "unexpected uid error: {wrong_err}");
+    }
+
+    #[test]
+    fn peer_code_identity_policy_enforces_team_id_validity_and_allowed_identifiers() {
+        let team_self = CodeIdentity {
+            cs_flags: CS_VALID,
+            team_id: Some("TEAM123456".to_owned()),
+            signing_id: Some("com.ruxn.guesthouse.screen".to_owned()),
+        };
+        assert!(team_self.is_team_signed());
+
+        // Allowed helper and VMM identities with matching Team ID pass.
+        for allowed in ALLOWED_MIC_PEER_IDS {
+            let peer = CodeIdentity {
+                cs_flags: CS_VALID,
+                team_id: Some("TEAM123456".to_owned()),
+                signing_id: Some((*allowed).to_owned()),
+            };
+            verify_peer_identity_policy(&team_self, &peer).unwrap();
+        }
+
+        // Ad-hoc, invalid signature, wrong/missing Team ID, or wrong/missing signing ID all fail.
+        for bad_peer in [
+            CodeIdentity {
+                cs_flags: CS_VALID | CS_ADHOC,
+                team_id: Some("TEAM123456".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+            },
+            CodeIdentity {
+                cs_flags: 0,
+                team_id: Some("TEAM123456".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+            },
+            CodeIdentity {
+                cs_flags: CS_VALID,
+                team_id: Some("EVIL999999".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+            },
+            CodeIdentity {
+                cs_flags: CS_VALID,
+                team_id: None,
+                signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+            },
+            CodeIdentity {
+                cs_flags: CS_VALID,
+                team_id: Some("TEAM123456".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.screen".to_owned()),
+            },
+            CodeIdentity { cs_flags: CS_VALID, team_id: Some("TEAM123456".to_owned()), signing_id: None },
+        ] {
+            assert!(
+                verify_peer_identity_policy(&team_self, &bad_peer).is_err(),
+                "must reject untrusted peer {bad_peer:?}"
+            );
+        }
+
+        // Ad-hoc / unsigned dev/test self skips team-ID gating (relying on LOCAL_PEERTOKEN euid).
+        let adhoc_self = CodeIdentity {
+            cs_flags: CS_VALID | CS_ADHOC,
+            team_id: None,
+            signing_id: Some("test-runner".to_owned()),
+        };
+        assert!(!adhoc_self.is_team_signed());
+        verify_peer_identity_policy(
+            &adhoc_self,
+            &CodeIdentity { cs_flags: CS_VALID | CS_ADHOC, team_id: None, signing_id: None },
+        )
+        .unwrap();
+
+        // Kernel csops blob framing parser validation.
+        let mut blob = Vec::new();
+        let id = b"com.ruxn.guesthouse.kosm-helper\0";
+        blob.extend_from_slice(&0u32.to_be_bytes());
+        blob.extend_from_slice(&((8 + id.len()) as u32).to_be_bytes());
+        blob.extend_from_slice(id);
+        assert_eq!(parse_csops_blob(&blob).as_deref(), Some("com.ruxn.guesthouse.kosm-helper"));
+        assert_eq!(parse_csops_blob(&blob[..7]), None);
+        assert_eq!(parse_csops_blob(&[0, 0, 0, 0, 0, 0, 0, 9, 0]), None);
+        assert_eq!(parse_csops_blob(&[0, 0, 0, 0, 0, 0, 1, 0, b'a', 0]), None);
     }
 }

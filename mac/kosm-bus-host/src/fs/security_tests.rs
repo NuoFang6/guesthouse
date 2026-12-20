@@ -783,3 +783,61 @@ fn shm_hygiene_cloexec_and_canonical_share_rejects_symlink() {
     let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0, "SHM FD must carry FD_CLOEXEC");
 }
+
+#[test]
+fn inval_filters_disallowed_symlink_hardlink_and_unknown_deleted_names() {
+    let work = TempDir::new("inval_filter");
+    let share = work.path().join("share");
+    std::fs::create_dir_all(&share).expect("create share");
+    std::fs::write(share.join("known.txt"), b"hello").unwrap();
+    std::fs::write(share.join("base.txt"), b"hardlink-target").unwrap();
+    let bin = compile_real_fsd(work.path(), false);
+
+    let (svc, msix) = start_service(work.path(), &share, bin, true, false);
+    let view = MappedFs::map(svc.shm_fd(), KOSM_BUS_BAR4_FS_SIZE as usize);
+    assert_eq!(fuse_rpc(&svc, &view, 0, 1, FUSE_INIT, 0, &fuse_init_payload()).0, 0);
+
+    // Guest looks up `known.txt` and `base.txt` so they are tracked in fsd's node table.
+    assert_eq!(fuse_rpc(&svc, &view, 0, 2, FUSE_LOOKUP, FUSE_ROOT_ID, b"known.txt\0").0, 0);
+    assert_eq!(fuse_rpc(&svc, &view, 0, 3, FUSE_LOOKUP, FUSE_ROOT_ID, b"base.txt\0").0, 0);
+
+    // Create disallowed entries (symlink + hardlink) and delete an untracked file on the host.
+    std::os::unix::fs::symlink("/etc/hosts", share.join("secret-symlink-leak")).unwrap();
+    std::fs::hard_link(share.join("base.txt"), share.join("secret-hardlink-leak")).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", share.join("deleted-symlink-leak")).unwrap();
+    std::fs::remove_file(share.join("deleted-symlink-leak")).unwrap();
+    std::fs::create_dir_all(share.join("untracked-parent/secret-child-dir")).unwrap();
+    std::fs::write(share.join("untracked-parent/secret-child-dir/deep-secret-name"), b"x").unwrap();
+    std::fs::remove_dir_all(share.join("untracked-parent")).unwrap();
+
+    // Also delete the previously looked-up `known.txt` and touch an allowed visible file.
+    std::fs::remove_file(share.join("known.txt")).unwrap();
+    std::fs::write(share.join("allowed-visible-probe.txt"), b"ok").unwrap();
+
+    let _ = msix.wait_at_least(
+        u32::from(guesthouse_kosm_bus_proto::KOSM_BUS_MSIX_FS_NOTIFY),
+        1,
+        Duration::from_secs(3),
+    );
+    thread::sleep(Duration::from_millis(120));
+
+    let bar4 = view.slice_bytes();
+    assert!(!contains_subslice(bar4, b"secret-symlink-leak"), "symlink filename leaked into BAR-4 notify!");
+    assert!(!contains_subslice(bar4, b"secret-hardlink-leak"), "hardlink filename leaked into BAR-4 notify!");
+    assert!(
+        !contains_subslice(bar4, b"deleted-symlink-leak"),
+        "deleted symlink filename leaked into BAR-4 notify!"
+    );
+    assert!(
+        !contains_subslice(bar4, b"deep-secret-name"),
+        "untracked subdir filename leaked into BAR-4 notify!"
+    );
+    assert!(
+        !contains_subslice(bar4, b"secret-child-dir"),
+        "untracked intermediate dir filename leaked into BAR-4 notify!"
+    );
+    assert!(
+        contains_subslice(bar4, b"allowed-visible-probe.txt"),
+        "allowed visible file invalidation should still be emitted"
+    );
+}

@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -53,6 +53,8 @@ pub struct FsdSupervisor {
     stop_pipe: Arc<PipePair>,
     spawn_count: Arc<AtomicU64>,
     current_fsd_pid: Arc<AtomicI32>,
+    finished: Arc<AtomicBool>,
+    fatal_ctrunc: Arc<AtomicBool>,
     #[cfg(test)]
     active_ctrl_shm: Arc<Mutex<Option<Arc<CtrlShmRegion>>>>,
     worker: Option<JoinHandle<()>>,
@@ -61,7 +63,23 @@ pub struct FsdSupervisor {
 impl FsdSupervisor {
     /// Starts the supervisor thread, binds its race-free `0600` Unix stream listener on
     /// `cfg.socket_path`, and prepares the `guesthouse-fsd` spawn specification.
+    ///
+    /// Keeps accepting new VMM sessions after a disconnect until dropped (use
+    /// [`Self::start_single_session`] for one-VM helper processes that should exit as soon
+    /// as their authenticated VMM session disconnects).
     pub fn start(cfg: FsdSupervisorConfig) -> io::Result<Self> {
+        Self::start_inner(cfg, false)
+    }
+
+    /// Starts the supervisor with single-session exit enabled: as soon as an authenticated
+    /// VMM session (that completed `HELLO`) disconnects, or if `MSG_CTRUNC` occurs, the
+    /// supervisor loop terminates immediately, reaps `guesthouse-fsd`, and unlinks
+    /// `cfg.socket_path`.
+    pub fn start_single_session(cfg: FsdSupervisorConfig) -> io::Result<Self> {
+        Self::start_inner(cfg, true)
+    }
+
+    fn start_inner(cfg: FsdSupervisorConfig, exit_on_session_end: bool) -> io::Result<Self> {
         reject_symlink_socket_path(&cfg.socket_path, true)?;
 
         let cache_ms = cfg.fs.cache_ms.min(GHFS_MAX_CACHE_MS);
@@ -80,6 +98,8 @@ impl FsdSupervisor {
         let inval_queue = Arc::new(Mutex::new(InvalQueue::default()));
         let spawn_count = Arc::new(AtomicU64::new(0));
         let current_fsd_pid = Arc::new(AtomicI32::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
+        let fatal_ctrunc = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
         let active_ctrl_shm = Arc::new(Mutex::new(None));
 
@@ -99,24 +119,67 @@ impl FsdSupervisor {
             spawn_spec,
             spawn_count: Arc::clone(&spawn_count),
             current_fsd_pid: Arc::clone(&current_fsd_pid),
+            fatal_ctrunc: Arc::clone(&fatal_ctrunc),
             #[cfg(test)]
             active_ctrl_shm: Arc::clone(&active_ctrl_shm),
             limiter: RestartLimiter::new(),
+            exit_on_session_end,
+            should_exit: false,
             active: None,
             inval_batch: Vec::with_capacity(64),
         };
 
-        let worker = thread::Builder::new().name("kosm-fs-sup".to_owned()).spawn(move || loop_state.run())?;
+        let worker_finished = Arc::clone(&finished);
+        let worker = thread::Builder::new().name("kosm-fs-sup".to_owned()).spawn(move || {
+            loop_state.run();
+            worker_finished.store(true, Ordering::Release);
+        })?;
 
         Ok(Self {
             socket_path: cfg.socket_path,
             stop_pipe,
             spawn_count,
             current_fsd_pid,
+            finished,
+            fatal_ctrunc,
             #[cfg(test)]
             active_ctrl_shm,
             worker: Some(worker),
         })
+    }
+
+    /// Returns a thread-safe closure that wakes and stops the supervisor cleanly.
+    pub fn stop_notifier(&self) -> impl Fn() + Send + Sync + 'static {
+        let pipe = Arc::clone(&self.stop_pipe);
+        move || pipe.kick()
+    }
+
+    /// Blocks until the supervisor thread exits (via `stop_notifier`, single-session
+    /// disconnect, or fatal `MSG_CTRUNC`). Returns `Err(InvalidData)` if terminated by
+    /// `MSG_CTRUNC`.
+    pub fn wait(mut self) -> io::Result<()> {
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        if self.fatal_ctrunc.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SCM_RIGHTS MSG_CTRUNC: terminating fs-supervisor",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` once the supervisor loop has exited and unlinked its control socket.
+    #[inline]
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if the supervisor terminated because a peer triggered `MSG_CTRUNC`.
+    #[inline]
+    pub fn exited_due_to_ctrunc(&self) -> bool {
+        self.fatal_ctrunc.load(Ordering::Acquire)
     }
 
     /// Path of the bound supervisor Unix control socket.
@@ -221,9 +284,12 @@ struct SupervisorLoop {
     spawn_spec: Option<FsdSpawnSpec>,
     spawn_count: Arc<AtomicU64>,
     current_fsd_pid: Arc<AtomicI32>,
+    fatal_ctrunc: Arc<AtomicBool>,
     #[cfg(test)]
     active_ctrl_shm: Arc<Mutex<Option<Arc<CtrlShmRegion>>>>,
     limiter: RestartLimiter,
+    exit_on_session_end: bool,
+    should_exit: bool,
     active: Option<ActiveSession>,
     inval_batch: Vec<InvalEvent>,
 }
@@ -235,18 +301,20 @@ impl SupervisorLoop {
 
         loop {
             let wait_budget = self.next_respawn_timeout();
+            if self.should_exit {
+                break;
+            }
 
             let n = match self.kq.wait_timeout(&mut events, wait_budget) {
                 Ok(n) => n,
                 Err(_) => break,
             };
 
-            let mut should_stop = false;
             for ev in &events[..n] {
                 match ev.udata as usize {
                     TAG_STOP => {
                         self.stop_pipe.drain();
-                        should_stop = true;
+                        self.should_exit = true;
                         break;
                     }
                     TAG_LISTENER => self.accept_clients(),
@@ -274,9 +342,12 @@ impl SupervisorLoop {
                     }
                     _ => {}
                 }
+                if self.should_exit {
+                    break;
+                }
             }
 
-            if should_stop {
+            if self.should_exit {
                 break;
             }
         }
@@ -324,6 +395,12 @@ impl SupervisorLoop {
             let dst = &mut sess.rx_buf[sess.rx_used..];
             match recv_msg_with_fds(sess.sock.as_raw_fd(), dst, 1) {
                 Ok(RecvMsgOutcome::WouldBlock) => return,
+                Ok(RecvMsgOutcome::FatalCtrunc) => {
+                    self.fatal_ctrunc.store(true, Ordering::Release);
+                    self.should_exit = true;
+                    self.teardown_active_session();
+                    return;
+                }
                 Ok(RecvMsgOutcome::Eof) | Err(_) => {
                     self.teardown_active_session();
                     return;
@@ -388,6 +465,34 @@ impl SupervisorLoop {
             let _ = send_msg_with_fds(sess.sock.as_raw_fd(), &SupRepMsg::error(libc::EMFILE).to_bytes(), &[]);
             return false;
         };
+
+        // Rate-limit every HELLO-triggered spawn through the supervisor-wide RestartLimiter
+        // (persisted across sessions) so rapid disconnect/HELLO loops cannot bypass backoff.
+        let spawn_now = if self.spawn_spec.is_some() {
+            let now = Instant::now();
+            match self.limiter.check_hello_spawn(now) {
+                RestartDecision::Now => Some(now),
+                RestartDecision::Backoff(_) => {
+                    let _ = send_msg_with_fds(
+                        sess.sock.as_raw_fd(),
+                        &SupRepMsg::error(libc::EAGAIN).to_bytes(),
+                        &[],
+                    );
+                    return false;
+                }
+                RestartDecision::Throttled(_) => {
+                    let _ = send_msg_with_fds(
+                        sess.sock.as_raw_fd(),
+                        &SupRepMsg::error(libc::EBUSY).to_bytes(),
+                        &[],
+                    );
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+
         let Ok(ctrl_shm) = CtrlShmRegion::create() else {
             let _ = send_msg_with_fds(sess.sock.as_raw_fd(), &SupRepMsg::error(libc::ENOMEM).to_bytes(), &[]);
             return false;
@@ -396,20 +501,20 @@ impl SupervisorLoop {
         let shm_raw = shm_fd.as_raw_fd();
         let ctrl_raw = ctrl_shm.as_raw_fd();
 
-        sess.hello_done = true;
-        sess.shm_fd = Some(shm_fd);
-        sess.ctrl_shm = Some(Arc::clone(&ctrl_shm));
-        #[cfg(test)]
-        if let Ok(mut g) = self.active_ctrl_shm.lock() {
-            *g = Some(Arc::clone(&ctrl_shm));
-        }
-
         let Some(ref spec) = self.spawn_spec else {
+            sess.hello_done = true;
+            sess.shm_fd = Some(shm_fd);
+            sess.ctrl_shm = Some(Arc::clone(&ctrl_shm));
+            #[cfg(test)]
+            if let Ok(mut g) = self.active_ctrl_shm.lock() {
+                *g = Some(Arc::clone(&ctrl_shm));
+            }
             sess.tx_queue.push_back(QueuedReply { msg: SupRepMsg::dry(), fds: None });
             self.flush_client_tx();
             return true;
         };
 
+        self.limiter.record_spawn(spawn_now.expect("checked when spawn_spec is Some"));
         let child = match FsdChild::spawn(spec, shm_raw, ctrl_raw) {
             Ok(c) => c,
             Err(err) => {
@@ -418,6 +523,14 @@ impl SupervisorLoop {
                 return false;
             }
         };
+
+        sess.hello_done = true;
+        sess.shm_fd = Some(shm_fd);
+        sess.ctrl_shm = Some(Arc::clone(&ctrl_shm));
+        #[cfg(test)]
+        if let Ok(mut g) = self.active_ctrl_shm.lock() {
+            *g = Some(Arc::clone(&ctrl_shm));
+        }
         let (proc, req_tx, rep_rx) = child.into_process_and_pipes();
         let pid = proc.pid();
         sess.spawn_epoch = 1;
@@ -771,6 +884,7 @@ impl SupervisorLoop {
         let Some(mut sess) = self.active.take() else {
             return;
         };
+        let had_hello = sess.hello_done;
         // Stop FSEvents first so no GCD callback touches CtrlShmRegion during teardown.
         sess.watcher.take();
         self.kq.delete_read(sess.sock.as_raw_fd());
@@ -779,6 +893,7 @@ impl SupervisorLoop {
         }
         if let Some(child) = sess.child.take() {
             self.current_fsd_pid.store(0, Ordering::Release);
+            self.limiter.note_uptime(child.started_at.elapsed());
             child.terminate_and_reap();
         }
         #[cfg(test)]
@@ -787,5 +902,8 @@ impl SupervisorLoop {
         }
         self.clear_inval_queue();
         drop(sess);
+        if self.exit_on_session_end && had_hello {
+            self.should_exit = true;
+        }
     }
 }

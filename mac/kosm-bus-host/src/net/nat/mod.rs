@@ -3,6 +3,7 @@
 //! `hostfwd`/`guestfwd` bridges, UDP NAT, DNS proxy, and ICMP ping for Kosm-Net.
 
 mod dispatch;
+mod dns_tcp;
 mod kqueue;
 mod smol;
 mod sockets;
@@ -29,7 +30,7 @@ use crate::net::dhcp_dns::{
 use crate::net::egress::{EgressPolicy, NatBudget};
 use crate::net::ring::{NetRingSet, NetTxRings};
 use crate::shm::PipePair;
-use crate::{NetConfig, NetGuestFwd};
+use crate::{NetConfig, NetGuestFwd, NetHostFwd};
 use smoltcp::iface::{Interface, PollResult, SocketSet};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::EthernetAddress;
@@ -56,6 +57,41 @@ pub(crate) struct NetStats {
     pub(crate) udp_spoof_dropped: AtomicU64,
     pub(crate) tcp_pumps: AtomicU64,
     pub(crate) smol_polls: AtomicU64,
+}
+
+/// Pre-bound `hostfwd` TCP listeners and UDP sockets opened before Seatbelt entry so
+/// `BoundNetHelper` can run under `(deny network-bind)` and hand them to `NetEngine` on `HELLO`.
+pub(crate) struct PreboundHostFwds {
+    tcp: Vec<HostFwdTcpListener>,
+    udp: Vec<HostFwdUdpSocket>,
+    bound_ports: Vec<(u16, bool)>,
+}
+
+impl PreboundHostFwds {
+    /// Binds all configured TCP/UDP `hostfwd` sockets on `127.0.0.1` synchronously.
+    pub(crate) fn bind(host_fwds: &[NetHostFwd]) -> io::Result<Self> {
+        let mut tcp = Vec::new();
+        let mut udp = Vec::new();
+        let mut bound_ports = Vec::with_capacity(host_fwds.len());
+
+        for fwd in host_fwds {
+            if fwd.udp {
+                let (fd, bound_port) = open_udp_bound(fwd.host_port)?;
+                bound_ports.push((bound_port, true));
+                udp.push(HostFwdUdpSocket { fd, guest_port: fwd.guest_port, sessions: HashMap::new() });
+            } else {
+                let (fd, bound_port) = open_tcp_listener(fwd.host_port)?;
+                bound_ports.push((bound_port, false));
+                tcp.push(HostFwdTcpListener { fd, guest_port: fwd.guest_port });
+            }
+        }
+        Ok(Self { tcp, udp, bound_ports })
+    }
+
+    #[inline]
+    pub(crate) fn bound_ports(&self) -> &[(u16, bool)] {
+        &self.bound_ports
+    }
 }
 
 /// Startup result returned synchronously from binding `host_fwds` before spawning the worker.
@@ -97,6 +133,7 @@ pub(crate) struct NetEngine {
 
     hostfwd_tcp: Vec<HostFwdTcpListener>,
     hostfwd_udp: Vec<HostFwdUdpSocket>,
+    hostfwd_bound_ports: Vec<(u16, bool)>,
 
     tcp_conns: HashMap<usize, TcpConn>,
     tcp_tuples: HashMap<TcpFourTuple, usize>,
@@ -133,42 +170,64 @@ impl NetEngine {
         reset_flag: Arc<AtomicBool>,
         stats: Arc<NetStats>,
     ) -> io::Result<PreparedNetEngine> {
-        let kq = NetKqueue::new()?;
-        kq.add_read(stop_pipe.read_fd(), make_tag(TAG_STOP, 0))?;
+        let prebound = PreboundHostFwds::bind(&cfg.host_fwds)?;
+        Self::prepare_with_prebound(
+            cfg, mtu, guest_mac, rings, doorbells, stop_pipe, reset_flag, stats, prebound, false,
+        )
+        .map_err(|(_, err)| err)
+    }
+
+    /// Prepares a `NetEngine` using already-bound `PreboundHostFwds` (no `bind()`/`listen()`
+    /// syscalls performed), returning `prebound` intact on error so the caller can reuse it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_with_prebound(
+        cfg: &NetConfig,
+        mtu: u32,
+        guest_mac: EthernetAddress,
+        rings: NetRingSet,
+        doorbells: Arc<[Option<PipePair>; 8]>,
+        stop_pipe: Arc<PipePair>,
+        reset_flag: Arc<AtomicBool>,
+        stats: Arc<NetStats>,
+        mut prebound: PreboundHostFwds,
+        tcp_tx_csum: bool,
+    ) -> Result<PreparedNetEngine, (PreboundHostFwds, io::Error)> {
+        let kq = match NetKqueue::new() {
+            Ok(kq) => kq,
+            Err(err) => return Err((prebound, err)),
+        };
+        if let Err(err) = kq.add_read(stop_pipe.read_fd(), make_tag(TAG_STOP, 0)) {
+            return Err((prebound, err));
+        }
 
         for (q, slot) in doorbells.iter().enumerate() {
-            if let Some(pipe) = slot {
-                kq.add_read(pipe.read_fd(), make_tag(TAG_DOORBELL, q))?;
+            if let Some(pipe) = slot
+                && let Err(err) = kq.add_read(pipe.read_fd(), make_tag(TAG_DOORBELL, q))
+            {
+                return Err((prebound, err));
             }
         }
 
-        let mut hostfwd_tcp = Vec::new();
-        let mut hostfwd_udp = Vec::new();
-        let mut bound_hostfwd_ports = Vec::with_capacity(cfg.host_fwds.len());
-
-        for fwd in &cfg.host_fwds {
-            if fwd.udp {
-                let (fd, bound_port) = open_udp_bound(fwd.host_port)?;
-                let idx = hostfwd_udp.len();
-                kq.add_read(fd.as_raw_fd(), make_tag(TAG_HOSTFWD_UDP, idx))?;
-                bound_hostfwd_ports.push((bound_port, true));
-                hostfwd_udp.push(HostFwdUdpSocket {
-                    fd,
-                    guest_port: fwd.guest_port,
-                    sessions: HashMap::new(),
-                });
-            } else {
-                let (fd, bound_port) = open_tcp_listener(fwd.host_port)?;
-                let idx = hostfwd_tcp.len();
-                kq.add_read(fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, idx))?;
-                bound_hostfwd_ports.push((bound_port, false));
-                hostfwd_tcp.push(HostFwdTcpListener { fd, guest_port: fwd.guest_port });
+        for (idx, u) in prebound.udp.iter_mut().enumerate() {
+            u.sessions.clear();
+            if let Err(err) = kq.add_read(u.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_UDP, idx)) {
+                return Err((prebound, err));
             }
         }
+        for (idx, t) in prebound.tcp.iter().enumerate() {
+            if let Err(err) = kq.add_read(t.fd.as_raw_fd(), make_tag(TAG_HOSTFWD_TCP, idx)) {
+                return Err((prebound, err));
+            }
+        }
+
+        let bound_hostfwd_ports = prebound.bound_ports.clone();
+        let hostfwd_tcp = prebound.tcp;
+        let hostfwd_udp = prebound.udp;
+        let hostfwd_bound_ports = prebound.bound_ports;
 
         let start_time = Instant::now();
         let (tx_rings, rx_rings) = rings.into_parts();
-        let mut dev = SmolShmDevice::new(mtu as usize, rx_rings);
+        let mut dev = SmolShmDevice::new(mtu as usize, rx_rings, tcp_tx_csum);
         let iface = build_smoltcp_iface(&mut dev, SmolInstant::from_micros(0));
 
         let guest_fwd_ips: Vec<Ipv4Addr> =
@@ -207,6 +266,7 @@ impl NetEngine {
             sockets: SocketSet::new(Vec::new()),
             hostfwd_tcp,
             hostfwd_udp,
+            hostfwd_bound_ports,
             tcp_conns: HashMap::new(),
             tcp_tuples: HashMap::new(),
             tcp_buf_bytes: 0,
@@ -230,6 +290,16 @@ impl NetEngine {
         engine.refresh_guest_neighbor(true);
 
         Ok(PreparedNetEngine { engine, bound_hostfwd_ports })
+    }
+
+    /// Reclaims pre-bound `hostfwd` sockets without starting the worker loop.
+    pub(crate) fn into_prebound(mut self) -> PreboundHostFwds {
+        self.shutdown_all_sockets();
+        PreboundHostFwds {
+            tcp: self.hostfwd_tcp,
+            udp: self.hostfwd_udp,
+            bound_ports: self.hostfwd_bound_ports,
+        }
     }
 
     #[cfg(test)]
@@ -312,7 +382,9 @@ impl NetEngine {
     }
 
     /// Main `kqueue` event loop running on the dedicated `kosm-net-io` thread.
-    pub(crate) fn run(mut self) {
+    /// Returns the pre-bound `hostfwd` sockets on clean shutdown so an out-of-process helper
+    /// can retain them across sessions or drop them cleanly.
+    pub(crate) fn run(mut self) -> PreboundHostFwds {
         // SAFETY: zero-initialized `libc::kevent` array is valid output storage for `kevent()`.
         let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 64];
 
@@ -434,6 +506,11 @@ impl NetEngine {
         }
 
         self.shutdown_all_sockets();
+        PreboundHostFwds {
+            tcp: self.hostfwd_tcp,
+            udp: self.hostfwd_udp,
+            bound_ports: self.hostfwd_bound_ports,
+        }
     }
 
     fn has_immediate_tx_work(&mut self) -> bool {
@@ -522,5 +599,9 @@ impl NetEngine {
             self.kq.delete_read(entry.fd.as_raw_fd());
         }
         self.icmp_by_key.clear();
+
+        for u in &mut self.hostfwd_udp {
+            u.sessions.clear();
+        }
     }
 }

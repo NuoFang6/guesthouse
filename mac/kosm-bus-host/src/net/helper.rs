@@ -14,12 +14,13 @@
 //! [`NetHelperServer`] wraps `BoundNetHelper` on a background thread for tests and
 //! in-process hosting.
 
+use super::dhcp_dns::discover_upstream_dns;
 use super::helper_proto::{
-    NET_REQ_HELLO, NET_REQ_PING, NET_REQ_RESET, NET_SUP_MAX_FDS, NET_SUP_MSG_BYTES, NetHelperRep,
-    NetHelperReq, RecvMsgOutcome, recv_msg_with_fds, reject_symlink_socket_path, send_frame_timeout,
-    set_sock_nosigpipe, validate_hello_fds,
+    NET_HELLO_F_TCP_TX_CSUM, NET_REQ_HELLO, NET_REQ_PING, NET_REQ_RESET, NET_SUP_MAX_FDS, NET_SUP_MSG_BYTES,
+    NetHelperRep, NetHelperReq, RecvMsgOutcome, recv_msg_with_fds, reject_symlink_socket_path,
+    send_frame_timeout, set_sock_nosigpipe, validate_hello_fds,
 };
-use super::nat::{NetEngine, NetStats};
+use super::nat::{NetEngine, NetStats, PreboundHostFwds};
 use super::ring::{MappedNetShm, NetRingSet};
 use crate::shm::{
     PipePair, UnixStreamListener, drain_pipe_fd, set_cloexec, set_nonblock, set_nosigpipe, write_wake_byte,
@@ -87,21 +88,29 @@ pub struct BoundNetHelper {
     socket_path: PathBuf,
     cfg: NetHelperConfig,
     listener: UnixStreamListener,
+    prebound_hostfwds: PreboundHostFwds,
+    bound_hostfwd_ports: Vec<(u16, bool)>,
     kq: HelperKqueue,
     stop_pipe: Arc<PipePair>,
     shared: Arc<HelperSharedState>,
 }
 
 impl BoundNetHelper {
-    /// Validates `cfg.socket_path` (rejecting symlinks and non-sockets) and binds a `0600`
-    /// Unix stream listener using race-free staging + `chmod 0600` + `listen` + atomic rename.
+    /// Validates `cfg.socket_path` (rejecting symlinks and non-sockets), binds a `0600`
+    /// Unix stream listener using race-free staging + `chmod 0600` + `listen` + atomic rename,
+    /// and pre-binds all configured TCP/UDP `cfg.net.host_fwds` listeners on `127.0.0.1`.
     ///
-    /// Call this **before** entering `plans::net_helper` Seatbelt.
+    /// Call this **before** entering `plans::net_helper` / `plans::net_helper_with_policy` Seatbelt.
     pub fn bind(cfg: NetHelperConfig) -> io::Result<Self> {
         reject_symlink_socket_path(&cfg.socket_path, true)?;
 
         let listener = UnixStreamListener::bind(cfg.socket_path.clone())?;
         set_sock_nosigpipe(listener.as_raw_fd())?;
+
+        // Pre-bind ALL configured TCP and UDP hostfwd sockets BEFORE Seatbelt entry so
+        // `net-helper` can enforce `(deny network-bind)` inside the kernel.
+        let prebound_hostfwds = PreboundHostFwds::bind(&cfg.net.host_fwds)?;
+        let bound_hostfwd_ports = prebound_hostfwds.bound_ports().to_vec();
 
         let stop_pipe = Arc::new(PipePair::new()?);
         let kq = HelperKqueue::new()?;
@@ -110,13 +119,20 @@ impl BoundNetHelper {
         let _ = kq.add_signal(libc::SIGTERM, TAG_SIGNAL);
         let _ = kq.add_signal(libc::SIGINT, TAG_SIGNAL);
 
+        let shared = Arc::new(HelperSharedState::default());
+        if let Ok(mut guard) = shared.bound_hostfwd_ports.lock() {
+            *guard = bound_hostfwd_ports.clone();
+        }
+
         Ok(Self {
             socket_path: cfg.socket_path.clone(),
             cfg,
             listener,
+            prebound_hostfwds,
+            bound_hostfwd_ports,
             kq,
             stop_pipe,
-            shared: Arc::new(HelperSharedState::default()),
+            shared,
         })
     }
 
@@ -124,6 +140,25 @@ impl BoundNetHelper {
     #[inline]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Returns `true` if any upstream DNS resolver discovered from `/etc/resolv.conf`
+    /// is a loopback address (`127.0.0.0/8` or `::1`).
+    pub fn uses_loopback_dns(&self) -> bool {
+        discover_upstream_dns().iter().any(|sa| sa.ip().is_loopback())
+    }
+
+    /// Returns whether host loopback egress is permitted by this helper's trusted config.
+    #[inline]
+    pub fn host_loopback(&self) -> bool {
+        self.cfg.net.host_loopback
+    }
+
+    /// Returns the `(host_port, is_udp)` tuples for all pre-bound `hostfwd` sockets,
+    /// available immediately after [`Self::bind`] (before Seatbelt entry or VMM `HELLO`).
+    #[inline]
+    pub fn bound_hostfwd_ports(&self) -> Vec<(u16, bool)> {
+        self.bound_hostfwd_ports.clone()
     }
 
     /// Returns a cloneable handle that wakes and stops [`Self::run`].
@@ -143,6 +178,7 @@ impl BoundNetHelper {
         let loop_state = HelperLoop {
             cfg: self.cfg,
             listener: self.listener,
+            prebound_hostfwds: Some(self.prebound_hostfwds),
             kq: self.kq,
             stop_pipe: self.stop_pipe,
             shared: self.shared,
@@ -248,7 +284,7 @@ struct ActiveNetSession {
     engine_doorbells: Option<Arc<[Option<PipePair>; KOSM_NET_MAX_DOORBELL_QUEUES as usize]>>,
     engine_stop: Option<Arc<PipePair>>,
     reset_flag: Option<Arc<AtomicBool>>,
-    engine_worker: Option<JoinHandle<()>>,
+    engine_worker: Option<JoinHandle<PreboundHostFwds>>,
 }
 
 impl ActiveNetSession {
@@ -272,6 +308,7 @@ impl ActiveNetSession {
 struct HelperLoop {
     cfg: NetHelperConfig,
     listener: UnixStreamListener,
+    prebound_hostfwds: Option<PreboundHostFwds>,
     kq: HelperKqueue,
     stop_pipe: Arc<PipePair>,
     shared: Arc<HelperSharedState>,
@@ -377,6 +414,13 @@ impl HelperLoop {
             let dst = &mut sess.rx_buf[sess.rx_used..];
             match recv_msg_with_fds(sess.sock.as_raw_fd(), dst, remaining_fds) {
                 Ok(RecvMsgOutcome::WouldBlock) => return false,
+                Ok(RecvMsgOutcome::FatalCtrunc) => {
+                    eprintln!(
+                        "kosm-net-helper: fatal MSG_CTRUNC on control socket; terminating helper cleanly"
+                    );
+                    let _ = self.teardown_active_session();
+                    return true;
+                }
                 Ok(RecvMsgOutcome::Eof) | Err(_) => {
                     let was_hello = self.teardown_active_session();
                     return was_hello && self.exit_on_session_eof;
@@ -474,7 +518,7 @@ impl HelperLoop {
             || !queues_valid
             || !mtu_valid
             || req.host_loopback > 1
-            || req.flags != 0
+            || (req.flags & !NET_HELLO_F_TCP_TX_CSUM) != 0
             || req.pad != [0, 0]
             || req.seq_or_shm_size != KOSM_BUS_BAR4_NET_SIZE
             || req_fds.len() != expected_fds
@@ -590,7 +634,13 @@ impl HelperLoop {
             NetConfig::default().mac
         };
 
-        let prepared = match NetEngine::prepare(
+        let Some(prebound) = self.prebound_hostfwds.take() else {
+            send_err(libc::EBUSY);
+            return false;
+        };
+
+        let tcp_tx_csum = (req.flags & NET_HELLO_F_TCP_TX_CSUM) != 0;
+        let prepared = match NetEngine::prepare_with_prebound(
             &effective_cfg,
             mtu,
             EthernetAddress(mac_bytes),
@@ -599,9 +649,12 @@ impl HelperLoop {
             Arc::clone(&engine_stop),
             Arc::clone(&reset_flag),
             Arc::clone(&stats),
+            prebound,
+            tcp_tx_csum,
         ) {
             Ok(p) => p,
-            Err(err) => {
+            Err((returned, err)) => {
+                self.prebound_hostfwds = Some(returned);
                 send_err(err.raw_os_error().unwrap_or(libc::EIO));
                 return false;
             }
@@ -614,6 +667,7 @@ impl HelperLoop {
                 for prev in db_rd_arr[..q].iter().flatten() {
                     self.kq.delete_read(prev.as_raw_fd());
                 }
+                self.prebound_hostfwds = Some(prepared.engine.into_prebound());
                 send_err(err.raw_os_error().unwrap_or(libc::EIO));
                 return false;
             }
@@ -729,13 +783,12 @@ impl HelperLoop {
         if let Some(ref stop) = sess.engine_stop {
             stop.kick();
         }
-        if let Some(worker) = sess.engine_worker.take() {
-            let _ = worker.join();
+        if let Some(worker) = sess.engine_worker.take()
+            && let Ok(reclaimed) = worker.join()
+        {
+            self.prebound_hostfwds = Some(reclaimed);
         }
         self.shared.active_connected.store(false, Ordering::Release);
-        if let Ok(mut guard) = self.shared.bound_hostfwd_ports.lock() {
-            guard.clear();
-        }
         if let Ok(mut guard) = self.shared.active_stats.lock() {
             *guard = None;
         }

@@ -34,10 +34,14 @@ pub const MIN_AUTO_HOSTMEM_MB: u64 = 512;
 /// Host OS memory headroom reserved when budgeting VM commitment against `hw.memsize`.
 pub const HOST_MEMORY_RESERVE_MB: u64 = 4096;
 
+fn dev_env(name: &str) -> Option<String> {
+    crate::environment::development(name)?.into_string().ok()
+}
+
 /// Resolves the BAR 2 hostmem size in MiB for a machine of `kind` given whether QEMU supports
 /// `hostmem-size=`. Always `0` for non-Linux machines (including Windows).
 pub fn hostmem_mb_for(kind: &str, qemu_supports_hostmem: bool) -> u64 {
-    hostmem_mb_with_override(kind, qemu_supports_hostmem, std::env::var(HOSTMEM_ENV).ok().as_deref())
+    hostmem_mb_with_override(kind, qemu_supports_hostmem, dev_env(HOSTMEM_ENV).as_deref())
 }
 
 fn parse_hostmem_override(env_override: Option<&str>) -> Option<u64> {
@@ -168,7 +172,7 @@ pub fn resolve_memory_budget(
     host_swap_mb: u64,
 ) -> MemoryBudget {
     let host_ram_mb = crate::telemetry::host_total_memory_bytes() / (1024 * 1024);
-    let env_override = std::env::var(HOSTMEM_ENV).ok();
+    let env_override = dev_env(HOSTMEM_ENV);
     let explicit = (launch.hostmem_mb > 0).then_some(launch.hostmem_mb);
     budget_for_launch_with_override(
         &launch.kind,
@@ -219,7 +223,7 @@ pub const VIRTIO_TABLET: &str = "virtio-tablet-pci,id=kosm-tablet";
 /// ring) given QEMU support. Enabled by default for Linux when QEMU supports it; opt-out via
 /// `GUESTHOUSE_KOSM_INPUT=0`. Always `false` for non-Linux machines (including Windows).
 pub fn kosm_input_for(kind: &str, qemu_supports: bool) -> bool {
-    kosm_input_with_override(kind, qemu_supports, std::env::var(KOSM_INPUT_ENV).ok().as_deref())
+    kosm_input_with_override(kind, qemu_supports, dev_env(KOSM_INPUT_ENV).as_deref())
 }
 
 pub(super) fn kosm_input_with_override(kind: &str, qemu_supports: bool, env_override: Option<&str>) -> bool {
@@ -244,7 +248,7 @@ pub const KOSM_BUS_DEFAULT_SERVICES: &str = "input+stream";
 /// (`00:10.0` `pvg-fwd` + `00:10.1` `kosm-bus-pci`). Enabled by default for Linux when QEMU
 /// supports `kosm-bus-pci`; opt-out via `GUESTHOUSE_KOSM_BUS=0`. Always `false` for non-Linux.
 pub fn kosm_bus_for(kind: &str, available: bool) -> bool {
-    kosm_bus_with_override(kind, available, std::env::var(KOSM_BUS_ENV).ok().as_deref())
+    kosm_bus_with_override(kind, available, dev_env(KOSM_BUS_ENV).as_deref())
 }
 
 pub(super) fn kosm_bus_with_override(kind: &str, available: bool, env_override: Option<&str>) -> bool {
@@ -287,7 +291,7 @@ impl Default for KosmBusServices {
 /// Resolves the requested Kosm-Bus services from `GUESTHOUSE_KOSM_BUS_SERVICES`,
 /// defaulting to `input+stream`.
 pub fn kosm_bus_services() -> KosmBusServices {
-    kosm_bus_services_with_override(std::env::var(KOSM_BUS_SERVICES_ENV).ok().as_deref())
+    kosm_bus_services_with_override(dev_env(KOSM_BUS_SERVICES_ENV).as_deref())
 }
 
 pub(crate) fn kosm_bus_services_with_override(env_override: Option<&str>) -> KosmBusServices {

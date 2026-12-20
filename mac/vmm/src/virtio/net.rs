@@ -19,16 +19,18 @@ mod proxy;
 mod stack;
 mod sys;
 
+use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use kosm_bus_host::net::egress;
+use kosm_bus_host::net::{NetHelperFrameBridge, egress};
 pub use kosm_bus_host::{NetGuestFwd, NetHostFwd};
 use smoltcp::wire::{EthernetAddress, Ipv4Address, Ipv6Address};
 pub use stack::NetStack;
-use sys::{TAG_WAKE, WakePipe, make_tag};
+use sys::{KqueueFd, TAG_WAKE, WakePipe, make_tag};
 
 use crate::mem::GuestMemory;
 use crate::virtio::VIRTIO_COMMON_FEATURES;
@@ -60,11 +62,11 @@ pub const SUBNET_MASK: Ipv4Address = Ipv4Address::new(255, 255, 255, 0);
 pub const GATEWAY_MAC: EthernetAddress = EthernetAddress([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
 pub const DEFAULT_GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
-/// Virtual IPv6 link-local & SLAAC ULA subnet (`fd00:10:0:2::/64`).
+/// Virtual IPv6 link-local & SLAAC ULA subnet (`fd00:10:0:2::/64`), unified with Kosm-Net.
 pub const GATEWAY_IPV6_LL: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
-pub const GUEST_IPV6_PREFIX: Ipv6Address = Ipv6Address::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 0);
-pub const GATEWAY_IPV6: Ipv6Address = Ipv6Address::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 2);
-pub const DNS_IPV6: Ipv6Address = Ipv6Address::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 3);
+pub const GUEST_IPV6_PREFIX: Ipv6Address = egress::GUEST_IPV6_ULA_PREFIX;
+pub const GATEWAY_IPV6: Ipv6Address = egress::GUEST_GW_IPV6_ULA;
+pub const DNS_IPV6: Ipv6Address = egress::GUEST_DNS_IPV6_ULA;
 
 /// Inbound port forward rule (`127.0.0.1:<host_port> -> 10.0.2.15:<guest_port>`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -124,10 +126,21 @@ impl VirtioNetConfig {
     pub fn with_net_hostfwds(self, fwds: &[NetHostFwd]) -> VirtioNetSpec {
         VirtioNetSpec::from(self).with_net_hostfwds(fwds)
     }
+
+    /// Connect `virtio-net-pci` to an out-of-process `net-helper` control socket so
+    /// `guesthouse-vmm` runs without host sockets or `smoltcp` inside strict Seatbelt.
+    pub fn with_net_helper_socket(self, socket: PathBuf) -> VirtioNetSpec {
+        VirtioNetSpec::from(self).with_net_helper_socket(socket)
+    }
+
+    /// Set the runtime directory used for SHM fallback when talking to `net-helper`.
+    pub fn with_run_dir(self, run_dir: PathBuf) -> VirtioNetSpec {
+        VirtioNetSpec::from(self).with_run_dir(run_dir)
+    }
 }
 
-/// Full configuration for [`VirtioNetDevice`] and [`NetStack`], including UDP `hostfwd`
-/// and TCP -> Unix `guestfwd` rules.
+/// Full configuration for [`VirtioNetDevice`] and [`NetStack`], including UDP `hostfwd`,
+/// TCP -> Unix `guestfwd` rules, and optional out-of-process `net-helper` remote bridge mode.
 #[derive(Clone, Debug)]
 pub struct VirtioNetSpec {
     pub mac: [u8; 6],
@@ -136,6 +149,8 @@ pub struct VirtioNetSpec {
     pub hostfwds: Vec<HostFwd>,
     pub udp_hostfwds: Vec<HostFwd>,
     pub guest_fwds: Vec<NetGuestFwd>,
+    pub net_helper_socket: Option<PathBuf>,
+    pub run_dir: PathBuf,
 }
 
 impl Default for VirtioNetSpec {
@@ -153,6 +168,8 @@ impl From<VirtioNetConfig> for VirtioNetSpec {
             hostfwds: cfg.hostfwds,
             udp_hostfwds: Vec::new(),
             guest_fwds: Vec::new(),
+            net_helper_socket: None,
+            run_dir: std::env::temp_dir(),
         }
     }
 }
@@ -180,6 +197,18 @@ impl VirtioNetSpec {
                 self.hostfwds.push(entry);
             }
         }
+        self
+    }
+
+    /// Set the out-of-process `net-helper` control socket path (enables remote helper mode).
+    pub fn with_net_helper_socket(mut self, socket: PathBuf) -> Self {
+        self.net_helper_socket = Some(socket);
+        self
+    }
+
+    /// Set the runtime directory used for SHM allocation in remote helper mode.
+    pub fn with_run_dir(mut self, run_dir: PathBuf) -> Self {
+        self.run_dir = run_dir;
         self
     }
 }
@@ -254,16 +283,60 @@ struct NetWorker {
     thread: JoinHandle<()>,
 }
 
-/// Modern VirtIO 1.0 Network device (`1af4:1041`) running a quiescent `kqueue` + `smoltcp` thread.
+/// Modern VirtIO 1.0 Network device (`1af4:1041`) supporting either an in-process
+/// `kqueue` + `smoltcp` NAT thread or zero-socket out-of-process `NetHelperFrameBridge` mode.
 pub struct VirtioNetDevice {
     cfg: VirtioNetSpec,
-    wake: Mutex<Option<Arc<WakePipe>>>,
+    wake: Arc<Mutex<Option<Arc<WakePipe>>>>,
     worker: Mutex<Option<NetWorker>>,
+    bridge: Mutex<Option<Arc<NetHelperFrameBridge>>>,
+    needs_reset: AtomicBool,
 }
 
 impl VirtioNetDevice {
     pub fn new(cfg: impl Into<VirtioNetSpec>) -> Self {
-        Self { cfg: cfg.into(), wake: Mutex::new(None), worker: Mutex::new(None) }
+        let dev = Self {
+            cfg: cfg.into(),
+            wake: Arc::new(Mutex::new(None)),
+            worker: Mutex::new(None),
+            bridge: Mutex::new(None),
+            needs_reset: AtomicBool::new(false),
+        };
+        if dev.cfg.net_helper_socket.is_some() {
+            // Pre-connect before strict VMM Seatbelt entry when the helper is already listening.
+            let _ = dev.connect_helper();
+        }
+        dev
+    }
+
+    /// Connects the out-of-process [`NetHelperFrameBridge`] if `net_helper_socket` is
+    /// configured and not yet connected (idempotent). Call before entering strict VMM Seatbelt
+    /// if the caller needs to surface connection errors immediately.
+    pub fn connect_helper(&self) -> io::Result<()> {
+        let Some(ref sock) = self.cfg.net_helper_socket else {
+            return Ok(());
+        };
+        let mut guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return Ok(());
+        }
+        let wake_slot = Arc::clone(&self.wake);
+        let on_rx_ready: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(w) = wake_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                w.wake();
+            }
+        });
+        let bridge = NetHelperFrameBridge::connect(
+            &self.cfg.run_dir,
+            sock,
+            self.cfg.mac,
+            u32::from(self.cfg.mtu),
+            self.cfg.host_loopback,
+            on_rx_ready,
+        )?;
+        *guard = Some(Arc::new(bridge));
+        self.needs_reset.store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Attach TCP -> Unix `guestfwd` rules before device activation.
@@ -291,6 +364,15 @@ impl VirtioNetDevice {
         self
     }
 
+    fn stop_worker(&self) {
+        self.wake.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(w) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            w.stop.store(true, Ordering::Release);
+            w.wake.wake();
+            let _ = w.thread.join();
+        }
+    }
+
     fn build_config_bytes(&self) -> [u8; 12] {
         let mut buf = [0u8; 12];
         buf[0..6].copy_from_slice(&self.cfg.mac);
@@ -303,7 +385,7 @@ impl VirtioNetDevice {
 
 impl Drop for VirtioNetDevice {
     fn drop(&mut self) {
-        self.reset();
+        self.stop_worker();
     }
 }
 
@@ -337,7 +419,7 @@ impl VirtioDevice for VirtioNetDevice {
     }
 
     fn activate(&self, ctx: VirtioActivateContext) {
-        self.reset();
+        self.stop_worker();
         let mut it = ctx.queues.into_iter();
         let (Some(rx_q), Some(tx_q)) = (it.next(), it.next()) else {
             return;
@@ -345,26 +427,52 @@ impl VirtioDevice for VirtioNetDevice {
 
         let Ok(wake) = WakePipe::new().map(Arc::new) else {
             eprintln!("guesthouse-vmm: failed to create virtio-net wake pipe");
+            self.needs_reset.store(true, Ordering::Release);
             return;
         };
         let stop = Arc::new(AtomicBool::new(false));
-        let cfg = self.cfg.clone();
         let mem = ctx.mem;
         let interrupt = ctx.interrupt;
         let wake_t = Arc::clone(&wake);
         let stop_t = Arc::clone(&stop);
 
-        let thread = match thread::Builder::new().name("virtio-net".into()).spawn(move || {
-            net_worker_main(cfg, rx_q, tx_q, mem, interrupt, wake_t, stop_t);
-        }) {
+        // Publish `wake` before spawning so `on_rx_ready` callbacks wake the new worker immediately.
+        *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&wake));
+
+        let thread = if self.cfg.net_helper_socket.is_some() {
+            if let Err(err) = self.connect_helper() {
+                eprintln!("guesthouse-vmm: virtio-net failed to connect net-helper bridge: {err}");
+                self.wake.lock().unwrap_or_else(|e| e.into_inner()).take();
+                self.needs_reset.store(true, Ordering::Release);
+                return;
+            }
+            let Some(bridge) = self.bridge.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+                self.wake.lock().unwrap_or_else(|e| e.into_inner()).take();
+                self.needs_reset.store(true, Ordering::Release);
+                return;
+            };
+            let mtu = self.cfg.mtu;
+            thread::Builder::new().name("virtio-net".into()).spawn(move || {
+                net_bridge_worker_main(bridge, mtu, rx_q, tx_q, mem, interrupt, wake_t, stop_t);
+            })
+        } else {
+            let cfg = self.cfg.clone();
+            thread::Builder::new().name("virtio-net".into()).spawn(move || {
+                net_worker_main(cfg, rx_q, tx_q, mem, interrupt, wake_t, stop_t);
+            })
+        };
+
+        let thread = match thread {
             Ok(t) => t,
             Err(err) => {
                 eprintln!("guesthouse-vmm: failed to spawn virtio-net worker thread: {err}");
+                self.wake.lock().unwrap_or_else(|e| e.into_inner()).take();
+                self.needs_reset.store(true, Ordering::Release);
                 return;
             }
         };
 
-        *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&wake));
+        self.needs_reset.store(false, Ordering::Release);
         *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(NetWorker { wake, stop, thread });
     }
 
@@ -375,12 +483,112 @@ impl VirtioDevice for VirtioNetDevice {
     }
 
     fn reset(&self) {
-        self.wake.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(w) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            w.stop.store(true, Ordering::Release);
-            w.wake.wake();
-            let _ = w.thread.join();
+        self.stop_worker();
+        if let Some(ref bridge) = *self.bridge.lock().unwrap_or_else(|e| e.into_inner()) {
+            bridge.reset();
         }
+        self.needs_reset.store(false, Ordering::Release);
+    }
+
+    fn needs_reset(&self) -> bool {
+        self.needs_reset.load(Ordering::Acquire)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn net_bridge_worker_main(
+    bridge: Arc<NetHelperFrameBridge>,
+    mtu: u16,
+    mut rx_q: Virtqueue,
+    mut tx_q: Virtqueue,
+    mem: Arc<GuestMemory>,
+    interrupt: Arc<VirtioInterrupt>,
+    wake: Arc<WakePipe>,
+    stop: Arc<AtomicBool>,
+) {
+    let kq = match KqueueFd::new() {
+        Ok(kq) => kq,
+        Err(err) => {
+            eprintln!("guesthouse-vmm: virtio-net remote worker failed to create kqueue: {err}");
+            return;
+        }
+    };
+    kq.add_tagged(wake.read_raw(), libc::EVFILT_READ, 0, make_tag(TAG_WAKE, 0));
+
+    let mut events =
+        [libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: core::ptr::null_mut() }; 8];
+    let buf_cap = (usize::from(mtu) + 64).min(MAX_FRAME_LEN);
+    let mut tx_frame = Vec::with_capacity(buf_cap);
+    let mut rx_frame = Vec::with_capacity(buf_cap);
+    let mut has_pending_rx = false;
+
+    while !stop.load(Ordering::Acquire) {
+        wake.drain();
+
+        // 1. Drain guest VirtIO TX chains -> out-of-process net-helper queue 0 TX SHM ring.
+        let old_tx_used = tx_q.next_used;
+        let mut tx_count = 0usize;
+        while tx_count < TX_BATCH_LIMIT && !stop.load(Ordering::Acquire) {
+            let Some(chain) = tx_q.pop_avail(&mem) else {
+                break;
+            };
+            if let Some(len) = read_tx_chain(&mem, &chain.descs, &mut tx_frame)
+                && len > VIRTIO_NET_HDR_LEN
+            {
+                let _ = bridge.send_frame(&tx_frame[VIRTIO_NET_HDR_LEN..len]);
+            }
+            tx_q.push_used_no_notify(&mem, chain.head, 0);
+            tx_count += 1;
+        }
+        if tx_count > 0 && tx_q.should_notify_since(&mem, old_tx_used) {
+            interrupt.notify_queue(1);
+        }
+
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        // 2. Drain helper queue 0 RX SHM ring -> guest VirtIO RX chains (+ 12 B virtio_net_hdr_v1).
+        let old_rx_used = rx_q.next_used;
+        let mut rx_count = 0usize;
+        while rx_count < RX_BATCH_LIMIT && !stop.load(Ordering::Acquire) {
+            if !rx_q.has_avail(&mem) {
+                break;
+            }
+            if !has_pending_rx && !bridge.recv_frame(&mut rx_frame) {
+                break;
+            }
+            let Some(chain) = rx_q.pop_avail(&mem) else {
+                has_pending_rx = true;
+                break;
+            };
+            has_pending_rx = false;
+            let written = write_rx_chain(&mem, &chain.descs, &rx_frame);
+            rx_q.push_used_no_notify(&mem, chain.head, written);
+            rx_count += 1;
+        }
+        if rx_count > 0 && rx_q.should_notify_since(&mem, old_rx_used) {
+            interrupt.notify_queue(0);
+        }
+
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        // 3. Re-arm coalesced helper RX IRQs + VirtIO EVENT_IDX and verify no late TX/RX arrived
+        //    before blocking (Dekker protocol: 0 lost wakeups, 0 idle wakeups/s).
+        bridge.arm_rx_irq();
+        tx_q.arm_notification(&mem);
+        rx_q.arm_notification(&mem);
+        if tx_count >= TX_BATCH_LIMIT
+            || rx_count >= RX_BATCH_LIMIT
+            || tx_q.has_avail(&mem)
+            || ((has_pending_rx || bridge.has_rx_frames()) && rx_q.has_avail(&mem))
+        {
+            continue;
+        }
+
+        let _ = kq.wait(&mut events, None);
     }
 }
 
@@ -532,5 +740,7 @@ fn write_rx_chain(mem: &GuestMemory, descs: &[Descriptor], frame: &[u8]) -> u32 
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_helper;
 #[cfg(test)]
 mod tests_v6;

@@ -4,9 +4,138 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::mpsc;
 
+const FAKE_SOCKET_DAEMON_SCRIPT: &str = r#"#!/usr/bin/python3
+import os, signal, socket, sys, time
+args = sys.argv[1:]
+sock_path = args[args.index("--socket") + 1]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+s.listen(4)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+while True:
+    time.sleep(0.5)
+"#;
+
+const FAKE_KOSM_HELPER_SCRIPT: &str = r#"#!/usr/bin/python3
+import os, signal, sys, time
+args = sys.argv[1:]
+subcmd = args[0] if args else "unknown"
+with open(f"fake-{subcmd}.args", "w", encoding="utf-8") as f:
+    for a in args:
+        f.write(a + "\n")
+created = []
+for flag in ("--sock", "--mic-sock"):
+    if flag in args:
+        p = args[args.index(flag) + 1]
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("")
+        created.append(p)
+def cleanup(*_):
+    for p in created:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    sys.exit(0)
+signal.signal(signal.SIGTERM, cleanup)
+while True:
+    time.sleep(0.5)
+"#;
+
+const FAKE_VMM_SCRIPT: &str = r#"#!/usr/bin/python3
+import array, json, os, signal, socket, sys
+args = sys.argv[1:]
+with open("fake-vmm.args", "w", encoding="utf-8") as f:
+    for a in args:
+        f.write(a + "\n")
+vmm_sock = args[args.index("--vmm-sock") + 1]
+pid_file = args[args.index("--pid-file") + 1]
+with open(pid_file, "w", encoding="ascii") as f:
+    f.write(f"{os.getpid()}\n")
+sys.stderr.write("guesthouse-vmm: started\n")
+sys.stderr.flush()
+if os.path.exists(vmm_sock):
+    os.unlink(vmm_sock)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(vmm_sock)
+srv.listen(8)
+running = True
+disc_ops = []
+def cleanup(code):
+    try:
+        srv.close()
+    except OSError:
+        pass
+    for p in (vmm_sock, pid_file):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    sys.exit(code)
+signal.signal(signal.SIGTERM, lambda *_: cleanup(0))
+while True:
+    conn, _ = srv.accept()
+    with conn:
+        data = b""
+        fds = array.array("i")
+        while b"\n" not in data:
+            chunk, ancdata, _flags, _addr = conn.recvmsg(4096, socket.CMSG_SPACE(4 * 4))
+            for cmsg_level, cmsg_type, cmsg_data in ancdata:
+                if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                    fds.frombytes(cmsg_data[:len(cmsg_data) - (len(cmsg_data) % fds.itemsize)])
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            for fd in fds:
+                os.close(fd)
+            continue
+        req = json.loads(data.decode("utf-8"))
+        op = req.get("op")
+        if op == "status":
+            reply = {"ok": True, "running": running}
+        elif op == "stop":
+            running = False
+            reply = {"ok": True}
+        elif op == "cont":
+            running = True
+            reply = {"ok": True}
+        elif op == "disc_change":
+            if req.get("use_fd"):
+                raw = os.read(fds[0], 4096).decode("utf-8", errors="replace")
+                disc_ops.append({"use_fd": True, "data": raw})
+            else:
+                disc_ops.append(req.get("path"))
+            with open("disc.ops", "w", encoding="utf-8") as f:
+                json.dump(disc_ops, f)
+            reply = {"ok": True}
+        elif op in ("powerdown", "quit"):
+            for fd in fds:
+                os.close(fd)
+            conn.sendall(b'{"ok":true}\n')
+            cleanup(0)
+        else:
+            reply = {"ok": False, "error": f"unknown {op}"}
+        for fd in fds:
+            os.close(fd)
+        conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+"#;
+
 fn write_exec(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn install_fake_native_bundle(helpers: &Path, with_kosm_helper: bool) {
+    fs::write(helpers.join(launch::KOSM_DYLIB), b"dylib").unwrap();
+    write_exec(&helpers.join("guesthouse-pvg-host"), FAKE_SOCKET_DAEMON_SCRIPT);
+    write_exec(&helpers.join("qemu-system-aarch64"), "#!/bin/sh\necho 'QEMU_SELECTED' >&2\nexit 99\n");
+    write_exec(&helpers.join("guesthouse-vmm"), FAKE_VMM_SCRIPT);
+    if with_kosm_helper {
+        write_exec(&helpers.join(crate::tools::KOSM_HELPER_BINARY), FAKE_KOSM_HELPER_SCRIPT);
+    }
 }
 
 fn wait_for_state(events: &mpsc::Receiver<String>, machine: &str, want: &str) {
@@ -59,110 +188,13 @@ fn agent_auto_routes_linux_to_native_guesthouse_vmm_and_runs_full_lifecycle() {
     )
     .unwrap();
 
-    // Fake guesthouse-pvg-host + required sibling libkosm_host.dylib.
-    let fake_host = helpers.join("guesthouse-pvg-host");
-    fs::write(helpers.join(launch::KOSM_DYLIB), b"dylib").unwrap();
-    write_exec(
-        &fake_host,
-        r#"#!/usr/bin/python3
-import os, signal, socket, sys, time
-args = sys.argv[1:]
-sock_path = args[args.index("--socket") + 1]
-if os.path.exists(sock_path):
-    os.unlink(sock_path)
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(sock_path)
-s.listen(4)
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-while True:
-    time.sleep(0.5)
-"#,
-    );
-
-    // Dummy qemu-system-aarch64 (must NOT be executed when auto picks sibling guesthouse-vmm).
-    let dummy_qemu = helpers.join("qemu-system-aarch64");
-    write_exec(&dummy_qemu, "#!/bin/sh\necho 'QEMU SHOULD NOT RUN' >&2\nexit 99\n");
-
-    // Fake sibling guesthouse-vmm implementing the frozen CLI flags and vmm.sock JSON RPC.
-    let fake_vmm = helpers.join("guesthouse-vmm");
-    write_exec(
-        &fake_vmm,
-        r#"#!/usr/bin/python3
-import json, os, signal, socket, sys
-
-args = sys.argv[1:]
-with open("fake-vmm.args", "w", encoding="utf-8") as f:
-    for a in args:
-        f.write(a + "\n")
-
-vmm_sock = args[args.index("--vmm-sock") + 1]
-pid_file = args[args.index("--pid-file") + 1]
-with open(pid_file, "w", encoding="ascii") as f:
-    f.write(f"{os.getpid()}\n")
-
-sys.stderr.write("guesthouse-vmm: started\n")
-sys.stderr.flush()
-
-if os.path.exists(vmm_sock):
-    os.unlink(vmm_sock)
-srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-srv.bind(vmm_sock)
-srv.listen(8)
-
-running = True
-
-def cleanup(code):
-    try:
-        srv.close()
-    except OSError:
-        pass
-    for p in (vmm_sock, pid_file):
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
-    sys.exit(code)
-
-signal.signal(signal.SIGTERM, lambda *_: cleanup(0))
-
-while True:
-    conn, _ = srv.accept()
-    with conn:
-        data = b""
-        while b"\n" not in data:
-            chunk = conn.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-        if not data:
-            continue
-        req = json.loads(data.decode("utf-8"))
-        op = req.get("op")
-        if op == "status":
-            reply = {"ok": True, "running": running}
-        elif op == "stop":
-            running = False
-            reply = {"ok": True}
-        elif op == "cont":
-            running = True
-            reply = {"ok": True}
-        elif op == "powerdown":
-            conn.sendall((json.dumps({"ok": True}) + "\n").encode("utf-8"))
-            cleanup(0)
-        elif op == "quit":
-            conn.sendall((json.dumps({"ok": True}) + "\n").encode("utf-8"))
-            cleanup(0)
-        else:
-            reply = {"ok": False, "error": f"unknown {op}"}
-        conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
-"#,
-    );
+    install_fake_native_bundle(&helpers, true);
 
     let agent = Agent::new(Config {
         machines: machines.clone(),
-        qemu: Some(dummy_qemu),
+        qemu: Some(helpers.join("qemu-system-aarch64")),
         rmhost: None,
-        pvg_host: Some(fake_host),
+        pvg_host: Some(helpers.join("guesthouse-pvg-host")),
         share: None,
         vdec: None,
         install: InstallConfig::default(),
@@ -174,7 +206,7 @@ while True:
     let (tx, rx) = mpsc::channel();
     let _sub = agent.subscribe(tx);
 
-    // 1. Start Linux machine -> auto selects guesthouse-vmm and reaches Running via vmm.sock.
+    // 1. Start Linux machine -> auto selects guesthouse-vmm with split net-helper & audio-helper.
     let start_reply: serde_json::Value =
         serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"start","machine":"fed"}"#)).unwrap();
     assert_eq!(start_reply["ok"], true, "{start_reply}");
@@ -206,9 +238,25 @@ while True:
         ["--pvg-kosm-only", "1"],
         ["--kosm-bus", "input+stream+audio"],
         ["--audio-rate", "48000"],
+        ["--require-sandbox", "1"],
     ] {
         assert!(emitted.windows(2).any(|w| w == pair), "missing {pair:?} in {emitted:?}");
     }
+    assert!(
+        emitted.windows(2).any(|w| w[0] == "--net-helper-sock" && w[1].ends_with("/net-sup.sock")),
+        "missing --net-helper-sock in {emitted:?}"
+    );
+    assert!(
+        emitted.windows(2).any(|w| w[0] == "--audio-helper-sock" && w[1].ends_with("/audio-sup.sock")),
+        "missing --audio-helper-sock in {emitted:?}"
+    );
+    let net_helper_args: Vec<String> = fs::read_to_string(run_dir.join("fake-net-helper.args"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(net_helper_args.windows(2).any(|w| w == ["--queues", "1"]), "{net_helper_args:?}");
+    assert!(net_helper_args.windows(2).any(|w| w == ["--mtu", "1500"]), "{net_helper_args:?}");
 
     // 2. Live APFS snapshot over vmm.sock (`stop` -> clone `disk.img` & `vars.fd` -> `cont`).
     let snap_reply: serde_json::Value = serde_json::from_str(
@@ -270,101 +318,13 @@ fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus(
         .unwrap();
     }
 
-    let fake_host = helpers.join("guesthouse-pvg-host");
-    fs::write(helpers.join(launch::KOSM_DYLIB), b"dylib").unwrap();
-    write_exec(
-        &fake_host,
-        r#"#!/usr/bin/python3
-import os, signal, socket, sys, time
-args = sys.argv[1:]
-sock_path = args[args.index("--socket") + 1]
-if os.path.exists(sock_path):
-    os.unlink(sock_path)
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(sock_path)
-s.listen(4)
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-while True:
-    time.sleep(0.5)
-"#,
-    );
-
-    let dummy_qemu = helpers.join("qemu-system-aarch64");
-    write_exec(&dummy_qemu, "#!/bin/sh\necho 'QEMU_SELECTED' >&2\nexit 99\n");
-
-    let fake_vmm = helpers.join("guesthouse-vmm");
-    write_exec(
-        &fake_vmm,
-        r#"#!/usr/bin/python3
-import json, os, signal, socket, sys
-
-args = sys.argv[1:]
-with open("fake-vmm.args", "w", encoding="utf-8") as f:
-    for a in args:
-        f.write(a + "\n")
-
-vmm_sock = args[args.index("--vmm-sock") + 1]
-pid_file = args[args.index("--pid-file") + 1]
-with open(pid_file, "w", encoding="ascii") as f:
-    f.write(f"{os.getpid()}\n")
-
-if os.path.exists(vmm_sock):
-    os.unlink(vmm_sock)
-srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-srv.bind(vmm_sock)
-srv.listen(8)
-
-running = True
-
-def cleanup(code):
-    try:
-        srv.close()
-    except OSError:
-        pass
-    for p in (vmm_sock, pid_file):
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
-    sys.exit(code)
-
-signal.signal(signal.SIGTERM, lambda *_: cleanup(0))
-
-while True:
-    conn, _ = srv.accept()
-    with conn:
-        data = b""
-        while b"\n" not in data:
-            chunk = conn.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-        if not data:
-            continue
-        req = json.loads(data.decode("utf-8"))
-        op = req.get("op")
-        if op == "status":
-            reply = {"ok": True, "running": running}
-        elif op == "stop":
-            running = False
-            reply = {"ok": True}
-        elif op == "cont":
-            running = True
-            reply = {"ok": True}
-        elif op == "powerdown" or op == "quit":
-            conn.sendall((json.dumps({"ok": True}) + "\n").encode("utf-8"))
-            cleanup(0)
-        else:
-            reply = {"ok": False, "error": f"unknown {op}"}
-        conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
-"#,
-    );
+    install_fake_native_bundle(&helpers, true);
 
     let agent = Agent::new(Config {
         machines: machines.clone(),
-        qemu: Some(dummy_qemu),
+        qemu: Some(helpers.join("qemu-system-aarch64")),
         rmhost: None,
-        pvg_host: Some(fake_host),
+        pvg_host: Some(helpers.join("guesthouse-pvg-host")),
         share: None,
         vdec: None,
         install: InstallConfig::default(),
@@ -377,7 +337,7 @@ while True:
     let _sub = agent.subscribe(tx);
 
     // 1. Explicit native Windows 11 starts guesthouse-vmm with Profil B slot 0x06, ACPI,
-    //    SMBIOS, NVMe, pvg-host, and kosm-bus.
+    //    SMBIOS, NVMe, pvg-host, kosm-bus, and default split net-helper (--queues 1 --mtu 1500).
     let start_reply: serde_json::Value =
         serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"start","machine":"win11"}"#)).unwrap();
     assert_eq!(start_reply["ok"], true, "{start_reply}");
@@ -399,10 +359,19 @@ while True:
         ["--kosm-bus", "input+stream"],
         ["--tso", "0"],
         ["--balloon", "0"],
+        ["--require-sandbox", "1"],
     ] {
         assert!(emitted.windows(2).any(|w| w == pair), "missing {pair:?} in {emitted:?}");
     }
     assert!(emitted.windows(2).any(|w| w[0] == "--pvg-socket" && w[1].ends_with("/host.sock")));
+    assert!(emitted.windows(2).any(|w| w[0] == "--net-helper-sock" && w[1].ends_with("/net-sup.sock")));
+    let win_net_args: Vec<String> = fs::read_to_string(run_dir.join("fake-net-helper.args"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(win_net_args.windows(2).any(|w| w == ["--queues", "1"]), "{win_net_args:?}");
+    assert!(win_net_args.windows(2).any(|w| w == ["--mtu", "1500"]), "{win_net_args:?}");
 
     assert!(agent.handle(r#"{"v":1,"id":2,"op":"shutdown","machine":"win11"}"#).contains(r#""ok":true"#));
     wait_for_state(&rx, "win11", "off");
@@ -476,22 +445,16 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
         fs::write(vm.join(store::MACHINE_FILE), obj.to_string()).unwrap();
     };
 
-    // Existing Fedora VM with NO "vmm" key at all (implicit "auto", default sound on).
     make_vm("fed-legacy", serde_json::json!({}));
-    // Existing Fedora VM with sound explicitly off -> omits Kosm-Audio service.
     make_vm("fed-muted", serde_json::json!({ "sound": false }));
-    // Explicit QEMU override even when guesthouse-vmm is bundled.
     make_vm("fed-qemu", serde_json::json!({ "vmm": "qemu" }));
-    // Remote View, MCP control, and read-only extra disk now route to native guesthouse-vmm in auto mode.
     make_vm("fed-remote", serde_json::json!({ "allow_remote_view": true }));
     make_vm("fed-mcp", serde_json::json!({ "allow_mcp": true }));
     make_vm(
         "fed-ro-extra",
         serde_json::json!({ "extra_disks": [{ "path": "extra.img", "read_only": true, "controller": "virtio-blk" }] }),
     );
-    // Legacy 9p shared folder without "vmm" key -> still falls back to QEMU in auto mode.
     make_vm("fed-9p", serde_json::json!({ "shared_folder": "/tmp", "shared_folder_virtiofs": false }));
-    // Legacy 9p shared folder with explicit native -> must be refused with a clear error.
     make_vm(
         "fed-9p-native",
         serde_json::json!({
@@ -501,77 +464,15 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
         }),
     );
 
-    let fake_host_script = r#"#!/usr/bin/python3
-import os, signal, socket, sys, time
-args = sys.argv[1:]
-sock_path = args[args.index("--socket") + 1]
-if os.path.exists(sock_path):
-    os.unlink(sock_path)
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(sock_path)
-s.listen(4)
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-while True:
-    time.sleep(0.5)
-"#;
-    let fake_vmm_script = r#"#!/usr/bin/python3
-import json, os, signal, socket, sys
-args = sys.argv[1:]
-with open("fake-vmm.args", "w", encoding="utf-8") as f:
-    for a in args:
-        f.write(a + "\n")
-vmm_sock = args[args.index("--vmm-sock") + 1]
-pid_file = args[args.index("--pid-file") + 1]
-with open(pid_file, "w", encoding="ascii") as f:
-    f.write(f"{os.getpid()}\n")
-if os.path.exists(vmm_sock):
-    os.unlink(vmm_sock)
-srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-srv.bind(vmm_sock)
-srv.listen(8)
-def cleanup(code):
-    try:
-        srv.close()
-    except OSError:
-        pass
-    for p in (vmm_sock, pid_file):
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
-    sys.exit(code)
-signal.signal(signal.SIGTERM, lambda *_: cleanup(0))
-while True:
-    conn, _ = srv.accept()
-    with conn:
-        data = b""
-        while b"\n" not in data:
-            chunk = conn.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-        if not data:
-            continue
-        req = json.loads(data.decode("utf-8"))
-        op = req.get("op")
-        if op == "status":
-            conn.sendall(b'{"ok":true,"running":true}\n')
-        elif op in ("powerdown", "quit"):
-            conn.sendall(b'{"ok":true}\n')
-            cleanup(0)
-        else:
-            conn.sendall(b'{"ok":true}\n')
-"#;
-    let sentinel_qemu_script = "#!/bin/sh\necho 'QEMU_FALLBACK_PROBE' >&2\nexit 99\n";
+    install_fake_native_bundle(&helpers_with_vmm, true);
+    fs::write(helpers_no_vmm.join(launch::KOSM_DYLIB), b"dylib").unwrap();
+    write_exec(&helpers_no_vmm.join("guesthouse-pvg-host"), FAKE_SOCKET_DAEMON_SCRIPT);
+    write_exec(
+        &helpers_no_vmm.join("qemu-system-aarch64"),
+        "#!/bin/sh\necho 'QEMU_FALLBACK_PROBE' >&2\nexit 99\n",
+    );
 
-    for h in [&helpers_with_vmm, &helpers_no_vmm] {
-        fs::write(h.join(launch::KOSM_DYLIB), b"dylib").unwrap();
-        write_exec(&h.join("guesthouse-pvg-host"), fake_host_script);
-        write_exec(&h.join("qemu-system-aarch64"), sentinel_qemu_script);
-    }
-    write_exec(&helpers_with_vmm.join("guesthouse-vmm"), fake_vmm_script);
-
-    // A) Bundle WITH guesthouse-vmm:
+    // A) Bundle WITH guesthouse-vmm + guesthouse-kosm-helper:
     let agent_native = Agent::new(Config {
         machines: machines.clone(),
         qemu: Some(helpers_with_vmm.join("qemu-system-aarch64")),
@@ -599,14 +500,8 @@ while True:
     let emitted: Vec<String> =
         fs::read_to_string(run_dir.join("fake-vmm.args")).unwrap().lines().map(str::to_owned).collect();
     assert!(emitted.windows(2).any(|w| w == ["--disk-controller", "nvme"]), "{emitted:?}");
-    assert!(
-        emitted.windows(2).any(|w| w == ["--kosm-bus", "input+stream+audio"]),
-        "expected Kosm-Audio enabled when sound is on: {emitted:?}"
-    );
-    assert!(
-        emitted.windows(2).any(|w| w == ["--audio-rate", "48000"]),
-        "expected --audio-rate 48000 when sound is on: {emitted:?}"
-    );
+    assert!(emitted.windows(2).any(|w| w == ["--kosm-bus", "input+stream+audio"]), "{emitted:?}");
+    assert!(emitted.windows(2).any(|w| w == ["--audio-rate", "48000"]), "{emitted:?}");
     assert!(
         agent_native
             .handle(r#"{"v":1,"id":2,"op":"shutdown","machine":"fed-legacy"}"#)
@@ -623,14 +518,8 @@ while True:
     let muted_run = store::run_folder(&machines, "fed-muted");
     let muted_emitted: Vec<String> =
         fs::read_to_string(muted_run.join("fake-vmm.args")).unwrap().lines().map(str::to_owned).collect();
-    assert!(
-        muted_emitted.windows(2).any(|w| w == ["--kosm-bus", "input+stream"]),
-        "expected Kosm-Audio omitted when sound is off: {muted_emitted:?}"
-    );
-    assert!(
-        !muted_emitted.iter().any(|a| a == "--audio-rate"),
-        "unexpected --audio-rate when sound is off: {muted_emitted:?}"
-    );
+    assert!(muted_emitted.windows(2).any(|w| w == ["--kosm-bus", "input+stream"]), "{muted_emitted:?}");
+    assert!(!muted_emitted.iter().any(|a| a == "--audio-rate"), "{muted_emitted:?}");
     assert!(
         agent_native
             .handle(r#"{"v":1,"id":22,"op":"shutdown","machine":"fed-muted"}"#)
@@ -668,8 +557,7 @@ while True:
         wait_for_state(&rx, vm_id, "off");
     }
 
-    // 3. Explicit vmm="qemu" and legacy 9p shared folder route to QEMU
-    //    (rejected by sentinel QEMU's pvg-fwd probe, never invoking fake-vmm).
+    // 3. Explicit vmm="qemu" and legacy 9p shared folder route to QEMU.
     for (req_id, vm_id) in [(3, "fed-qemu"), (31, "fed-9p")] {
         let reply: serde_json::Value = serde_json::from_str(
             &agent_native.handle(&format!(r#"{{"v":1,"id":{req_id},"op":"start","machine":"{vm_id}"}}"#)),
@@ -685,10 +573,7 @@ while True:
     )
     .unwrap();
     assert_eq!(ninep_err["ok"], false, "{ninep_err}");
-    assert!(
-        ninep_err["error"].as_str().unwrap_or_default().contains("9p"),
-        "expected legacy 9p blocker: {ninep_err}"
-    );
+    assert!(ninep_err["error"].as_str().unwrap_or_default().contains("9p"), "{ninep_err}");
 
     // B) Bundle WITHOUT guesthouse-vmm: implicit auto on fed-legacy cleanly falls back to QEMU.
     let agent_fallback = Agent::new(Config {
@@ -770,77 +655,8 @@ fn agent_auto_routes_kosm_bus_ready_windows_webdav_live_disc_and_manual_linux_is
     )
     .unwrap();
 
-    fs::write(helpers.join(launch::KOSM_DYLIB), b"dylib").unwrap();
-    write_exec(
-        &helpers.join("guesthouse-pvg-host"),
-        r#"#!/usr/bin/python3
-import os, signal, socket, sys, time
-sock_path = sys.argv[sys.argv.index("--socket") + 1]
-if os.path.exists(sock_path): os.unlink(sock_path)
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(sock_path); s.listen(4)
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-while True: time.sleep(0.5)
-"#,
-    );
-    write_exec(
-        &helpers.join("guesthouse-share"),
-        r#"#!/usr/bin/python3
-import os, signal, socket, sys, time
-sock_path = sys.argv[sys.argv.index("--socket") + 1]
-if os.path.exists(sock_path): os.unlink(sock_path)
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(sock_path); s.listen(4)
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-while True: time.sleep(0.5)
-"#,
-    );
-    write_exec(&helpers.join("qemu-system-aarch64"), "#!/bin/sh\necho 'QEMU_UNEXPECTED' >&2\nexit 99\n");
-    write_exec(
-        &helpers.join("guesthouse-vmm"),
-        r#"#!/usr/bin/python3
-import json, os, signal, socket, sys
-args = sys.argv[1:]
-with open("fake-vmm.args", "w", encoding="utf-8") as f:
-    for a in args: f.write(a + "\n")
-vmm_sock = args[args.index("--vmm-sock") + 1]
-pid_file = args[args.index("--pid-file") + 1]
-with open(pid_file, "w", encoding="ascii") as f: f.write(f"{os.getpid()}\n")
-if os.path.exists(vmm_sock): os.unlink(vmm_sock)
-srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-srv.bind(vmm_sock); srv.listen(8)
-disc_ops = []
-def cleanup(code):
-    try: srv.close()
-    except OSError: pass
-    for p in (vmm_sock, pid_file):
-        try: os.unlink(p)
-        except OSError: pass
-    sys.exit(code)
-signal.signal(signal.SIGTERM, lambda *_: cleanup(0))
-while True:
-    conn, _ = srv.accept()
-    with conn:
-        data = b""
-        while b"\n" not in data:
-            chunk = conn.recv(4096)
-            if not chunk: break
-            data += chunk
-        if not data: continue
-        req = json.loads(data.decode("utf-8"))
-        op = req.get("op")
-        if op == "status":
-            conn.sendall(b'{"ok":true,"running":true}\n')
-        elif op == "disc_change":
-            disc_ops.append(req.get("path"))
-            with open("disc.ops", "w", encoding="utf-8") as f: json.dump(disc_ops, f)
-            conn.sendall(b'{"ok":true}\n')
-        elif op in ("powerdown", "quit"):
-            conn.sendall(b'{"ok":true}\n'); cleanup(0)
-        else:
-            conn.sendall(b'{"ok":true}\n')
-"#,
-    );
+    install_fake_native_bundle(&helpers, true);
+    write_exec(&helpers.join("guesthouse-share"), FAKE_SOCKET_DAEMON_SCRIPT);
 
     let agent = Agent::new(Config {
         machines: machines.clone(),
@@ -859,7 +675,7 @@ while True:
     let _sub = agent.subscribe(tx);
 
     // 1. Kosm-Bus-ready Windows 11 with WebDAV share auto-starts on guesthouse-vmm, emits
-    //    --net-guestfwd over virtio-net-pci and NVMe stick --disk-spec, and handles live Op::Disc.
+    //    --net-guestfwd + --net-helper-sock + NVMe stick --disk-spec, and handles live Op::Disc via SCM_RIGHTS.
     let r: serde_json::Value =
         serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"start","machine":"win-ready"}"#)).unwrap();
     assert_eq!(r["ok"], true, "{r}");
@@ -892,7 +708,7 @@ while True:
     assert!(agent.handle(r#"{"v":1,"id":3,"op":"disc","machine":"win-ready"}"#).contains(r#""ok":true"#));
     let recorded: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(win_run.join("disc.ops")).unwrap()).unwrap();
-    assert_eq!(recorded, serde_json::json!([data_iso.display().to_string(), null]));
+    assert_eq!(recorded, serde_json::json!([{"use_fd": true, "data": "iso-data"}, null]));
 
     assert!(agent.handle(r#"{"v":1,"id":4,"op":"shutdown","machine":"win-ready"}"#).contains(r#""ok":true"#));
     wait_for_state(&rx, "win-ready", "off");
@@ -909,14 +725,126 @@ while True:
         fs::read_to_string(iso_run.join("fake-vmm.args")).unwrap().lines().map(str::to_owned).collect();
     assert!(iso_args.windows(2).any(|w| w[0] == "--cdrom" && w[1] == custom_iso.display().to_string()));
     assert!(iso_args.windows(2).any(|w| w == ["--boot-order", "cd,hd"]));
-    assert!(
-        iso_args.windows(2).any(|w| w[0] == "--serial-sock" && w[1].ends_with("/serial.sock")),
-        "{iso_args:?}"
-    );
+    assert!(iso_args.windows(2).any(|w| w[0] == "--serial-sock" && w[1].ends_with("/serial.sock")));
     assert!(!iso_args.iter().any(|a| a == "--console-log"), "{iso_args:?}");
 
     assert!(
         agent.handle(r#"{"v":1,"id":6,"op":"shutdown","machine":"lin-manual"}"#).contains(r#""ok":true"#)
     );
     wait_for_state(&rx, "lin-manual", "off");
+}
+
+#[test]
+fn agent_refuses_native_start_when_kosm_helper_missing_for_nat_sound_or_virtiofs() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let machines = dir.path().join("Support/Machines");
+    let helpers = dir.path().join("Helpers");
+    let shared = dir.path().join("Shared");
+    for d in [&machines, &helpers, &shared] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    // Install fake guesthouse-vmm + guesthouse-fsd + pvg-host, intentionally WITHOUT guesthouse-kosm-helper.
+    install_fake_native_bundle(&helpers, false);
+    write_exec(&helpers.join("guesthouse-fsd"), "#!/bin/sh\nexit 0\n");
+
+    let make_vm = |id: &str, extra: serde_json::Value| {
+        let vm = machines.join(id);
+        fs::create_dir_all(&vm).unwrap();
+        fs::write(vm.join("disk.img"), vec![0x33u8; 65_536]).unwrap();
+        fs::write(vm.join("code.fd"), b"uefi-code").unwrap();
+        fs::write(vm.join("vars.fd"), b"uefi-vars").unwrap();
+        fs::write(vm.join("kosmfb.rom"), b"rom").unwrap();
+        let mut obj = serde_json::json!({
+            "name": id,
+            "kind": "linux",
+            "cores": 2,
+            "memory_mb": 2048,
+            "disk": "disk.img",
+            "firmware_code": "code.fd",
+            "firmware_vars": "vars.fd",
+            "vmm": "guesthouse-vmm"
+        });
+        if let (Some(base), Some(add)) = (obj.as_object_mut(), extra.as_object()) {
+            for (k, v) in add {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+        fs::write(vm.join(store::MACHINE_FILE), obj.to_string()).unwrap();
+    };
+
+    // Each of NAT, sound, and VirtIO-FS individually requires guesthouse-kosm-helper (fail closed).
+    make_vm("need-nat", serde_json::json!({ "sound": false }));
+    make_vm("need-sound", serde_json::json!({ "sound": true, "network": { "mode": "none" } }));
+    make_vm(
+        "need-fs",
+        serde_json::json!({
+            "sound": false,
+            "network": { "mode": "none" },
+            "shared_folder": shared.display().to_string(),
+            "shared_folder_virtiofs": true
+        }),
+    );
+    // Offline VM with sound=false and no VirtIO-FS needs zero helpers and still starts cleanly.
+    make_vm("offline-clean", serde_json::json!({ "sound": false, "network": { "mode": "none" } }));
+
+    let agent = Agent::new(Config {
+        machines: machines.clone(),
+        qemu: Some(helpers.join("qemu-system-aarch64")),
+        rmhost: None,
+        pvg_host: Some(helpers.join("guesthouse-pvg-host")),
+        share: None,
+        vdec: None,
+        install: InstallConfig::default(),
+        signed: false,
+        shutdown_timeout: Duration::from_secs(5),
+        second_press_after: Duration::from_secs(2),
+        start_timeout: Duration::from_secs(10),
+    });
+    let (tx, rx) = mpsc::channel();
+    let _sub = agent.subscribe(tx);
+
+    for (req_id, vm_id) in [(1, "need-nat"), (2, "need-sound"), (3, "need-fs")] {
+        let reply: serde_json::Value = serde_json::from_str(
+            &agent.handle(&format!(r#"{{"v":1,"id":{req_id},"op":"start","machine":"{vm_id}"}}"#)),
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], false, "{vm_id} must refuse start without guesthouse-kosm-helper: {reply}");
+        let err = reply["error"].as_str().unwrap_or_default();
+        assert!(
+            err.contains("guesthouse-kosm-helper was not found beside guesthouse-vmm"),
+            "{vm_id}: unexpected error '{err}'"
+        );
+        assert!(!store::run_folder(&machines, vm_id).join("fake-vmm.args").exists());
+    }
+
+    // Direct KosmHelperGuard::start also fails closed when helper is missing.
+    let nat_machine = store::find(&machines, "need-nat").unwrap();
+    let nat_launch = nat_machine.launch.unwrap();
+    let run_dir = store::run_folder(&machines, "need-nat");
+    fs::create_dir_all(&run_dir).unwrap();
+    let guard_err =
+        kosm_helpers::KosmHelperGuard::start(&helpers.join("guesthouse-vmm"), &nat_launch, &run_dir, false)
+            .err()
+            .expect("KosmHelperGuard::start must fail closed when NAT needs net-helper");
+    assert!(guard_err.contains("guesthouse-kosm-helper was not found beside guesthouse-vmm"), "{guard_err}");
+
+    // Offline VM without VirtIO-FS or Kosm-Audio starts cleanly without guesthouse-kosm-helper.
+    let ok_reply: serde_json::Value =
+        serde_json::from_str(&agent.handle(r#"{"v":1,"id":4,"op":"start","machine":"offline-clean"}"#))
+            .unwrap();
+    assert_eq!(ok_reply["ok"], true, "{ok_reply}");
+    wait_for_state(&rx, "offline-clean", "running");
+    let offline_args: Vec<String> =
+        fs::read_to_string(store::run_folder(&machines, "offline-clean").join("fake-vmm.args"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+    assert!(offline_args.windows(2).any(|w| w == ["--no-net", "1"]), "{offline_args:?}");
+    assert!(offline_args.windows(2).any(|w| w == ["--require-sandbox", "1"]), "{offline_args:?}");
+    assert!(
+        agent.handle(r#"{"v":1,"id":5,"op":"shutdown","machine":"offline-clean"}"#).contains(r#""ok":true"#)
+    );
+    wait_for_state(&rx, "offline-clean", "off");
 }

@@ -594,3 +594,72 @@ fn wave3b_cli_flags_ahci_slot_plan_bootorder_and_supervisor_validation() {
         assert!(MachineConfig::parse_args(args).is_err());
     }
 }
+
+#[test]
+fn require_sandbox_cli_flag_virtio_net_helper_eligibility_and_deferred_refusal() {
+    // Default is require_sandbox = false; `--require-sandbox 1` parses cleanly; invalid fails.
+    let CliParseOutcome::Run(default_cfg) =
+        MachineConfig::parse_args(["--code", "/fw/code.fd", "--vars", "/vm/vars.fd"]).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert!(!default_cfg.require_sandbox);
+
+    assert!(
+        MachineConfig::parse_args([
+            "--code",
+            "/fw/code.fd",
+            "--vars",
+            "/vm/vars.fd",
+            "--require-sandbox",
+            "2"
+        ])
+        .is_err()
+    );
+
+    // Windows-style `virtio-net-pci` with `--net-helper-sock` and `--require-sandbox 1` is eligible.
+    let CliParseOutcome::Run(win_virtio_net) = MachineConfig::parse_args([
+        "--guest",
+        "windows",
+        "--run-dir",
+        "/tmp/run-w3d",
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--kosm-bus",
+        "input+stream",
+        "--net-helper-sock",
+        "/tmp/run-w3d/net-sup.sock",
+        "--require-sandbox",
+        "1",
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert!(win_virtio_net.require_sandbox);
+    assert!(!win_virtio_net.no_net && !win_virtio_net.kosm_net_active());
+    let helpers_ok = crate::sandbox::HelperIsolation {
+        has_fs_supervisor: false,
+        has_audio_helper: false,
+        has_net_helper: win_virtio_net.net_helper_sock.is_some(),
+    };
+    assert_eq!(crate::sandbox::check_strict_eligibility_with_helpers(&win_virtio_net, helpers_ok), Ok(()));
+
+    // Without `--net-helper-sock`, `--require-sandbox 1` MUST refuse startup with explicit reasons.
+    let mut deferred_cfg = (*win_virtio_net).clone();
+    deferred_cfg.net_helper_sock = None;
+    let err = crate::sandbox::enter_strict_if_eligible_with_helpers(
+        &deferred_cfg,
+        crate::sandbox::HelperIsolation::default(),
+        &[],
+    )
+    .expect_err("deferred config with --require-sandbox 1 must fail");
+    assert!(err.contains("in-process network NAT"), "unexpected error: {err}");
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let run_err = Machine::run(deferred_cfg).expect_err("Machine::run must fail closed");
+        assert!(run_err.contains("in-process network NAT"), "unexpected Machine::run error: {run_err}");
+    }
+}

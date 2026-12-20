@@ -133,6 +133,7 @@ fn recv_raw_reply(sock_fd: RawFd, timeout: Duration) -> AsupRepMsg {
         match recv_msg_with_fds(sock_fd, &mut buf[used..], 0).unwrap() {
             RecvMsgOutcome::WouldBlock => continue,
             RecvMsgOutcome::Eof => panic!("unexpected EOF waiting for AsupRepMsg"),
+            RecvMsgOutcome::FatalCtrunc => panic!("unexpected MSG_CTRUNC waiting for AsupRepMsg"),
             RecvMsgOutcome::Data { bytes, .. } => used += bytes,
         }
     }
@@ -790,4 +791,118 @@ fn bound_helper_seatbelt_child_helper() {
 
     // 3. Run inside Seatbelt until VMM disconnects; Drop unlinks both sockets cleanly!
     bound.run().expect("bound.run inside Seatbelt");
+}
+
+fn send_oversized_audio_fds(
+    sock_fd: RawFd,
+    payload: &[u8; ASUP_MSG_BYTES],
+    fd_to_repeat: RawFd,
+    count: usize,
+) {
+    let fds = vec![fd_to_repeat; count];
+    let fd_bytes = std::mem::size_of_val(fds.as_slice()) as libc::c_uint;
+    // SAFETY: `CMSG_SPACE` and `CMSG_LEN` are pure arithmetic helpers.
+    let cmsg_space = unsafe { libc::CMSG_SPACE(fd_bytes) } as usize;
+    // SAFETY: pure arithmetic helper.
+    let cmsg_len = unsafe { libc::CMSG_LEN(fd_bytes) } as libc::socklen_t;
+
+    #[repr(C, align(8))]
+    struct BigCmsg([u8; 256]);
+    assert!(cmsg_space <= std::mem::size_of::<BigCmsg>());
+    let mut ctrl = BigCmsg([0u8; 256]);
+    let mut iov = libc::iovec { iov_base: payload.as_ptr().cast_mut().cast(), iov_len: payload.len() };
+    // SAFETY: zero-initializing `msghdr` before populating stack buffers.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.0.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_space as libc::socklen_t;
+
+    // SAFETY: writing `SOL_SOCKET`/`SCM_RIGHTS` header + `count` FDs into `ctrl`.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        assert!(!cmsg.is_null());
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = cmsg_len;
+        std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(cmsg), fd_bytes as usize);
+        let sent = libc::sendmsg(sock_fd, &msg, 0);
+        assert_eq!(sent, payload.len() as isize, "oversized sendmsg failed: {}", io::Error::last_os_error());
+    }
+}
+
+#[test]
+fn helper_msg_ctrunc_detected_and_terminates_server_immediately() {
+    let pipe = PipePair::new().unwrap();
+    let hello = AsupReqMsg::hello(48_000, 2, 204, false, false).to_bytes();
+
+    // 1. Direct protocol check on UnixStream::pair() with 32 FDs -> FatalCtrunc!
+    let (tx, rx) = UnixStream::pair().expect("UnixStream::pair");
+    send_oversized_audio_fds(tx.as_raw_fd(), &hello, pipe.read_fd(), 32);
+    let mut buf = [0u8; ASUP_MSG_BYTES];
+    let outcome = recv_msg_with_fds(rx.as_raw_fd(), &mut buf, 4).expect("recv_msg_with_fds");
+    assert!(
+        matches!(outcome, RecvMsgOutcome::FatalCtrunc),
+        "expected FatalCtrunc on 32-FD SCM_RIGHTS, got {outcome:?}"
+    );
+
+    // 2. Background AudioHelperServer terminates immediately on MSG_CTRUNC and unlinks socket!
+    let dir = TempHelperDir::new("ctrunc");
+    let helper_sock = dir.path().join("audio-sup.sock");
+    let server = AudioHelperServer::start_with_backend(
+        AudioHelperConfig {
+            socket_path: helper_sock.clone(),
+            mic_socket_path: None,
+            sample_rate: 48_000,
+            channels: 2,
+            initial_volume: 204,
+            initial_muted: false,
+            enable_capture: false,
+        },
+        BackendPreference::SoftwareSinkOnly,
+        SILENCE_TIMEOUT_NS,
+    )
+    .expect("start audio helper");
+
+    let attacker = UnixStream::connect(&helper_sock).expect("connect attacker");
+    send_oversized_audio_fds(attacker.as_raw_fd(), &hello, pipe.read_fd(), 32);
+
+    assert!(
+        wait_until(Duration::from_secs(2), || server.is_finished()),
+        "AudioHelperServer did not terminate immediately on MSG_CTRUNC"
+    );
+    assert!(server.exited_due_to_ctrunc());
+    assert!(!helper_sock.exists(), "terminated AudioHelperServer must unlink audio-sup.sock");
+    drop(server);
+
+    // 3. Synchronous BoundAudioHelper::run() returns Err(InvalidData) on MSG_CTRUNC!
+    let sync_sock = dir.path().join("audio-sync-ctrunc.sock");
+    let bound = AudioHelperServer::bind(AudioHelperConfig {
+        socket_path: sync_sock.clone(),
+        mic_socket_path: None,
+        sample_rate: 48_000,
+        channels: 2,
+        initial_volume: 204,
+        initial_muted: false,
+        enable_capture: false,
+    })
+    .expect("bind BoundAudioHelper")
+    .with_backend(BackendPreference::SoftwareSinkOnly);
+
+    let sock_for_thread = sync_sock.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let attacker_thread = thread::spawn(move || {
+        let p = PipePair::new().unwrap();
+        let client = UnixStream::connect(&sock_for_thread).expect("connect sync attacker");
+        send_oversized_audio_fds(client.as_raw_fd(), &hello, p.read_fd(), 32);
+        // Keep `client` open until `bound.run()` accepts and processes the message.
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        drop(client);
+    });
+
+    let err = bound.run().expect_err("BoundAudioHelper::run must fail on MSG_CTRUNC");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    let _ = done_tx.send(());
+    attacker_thread.join().unwrap();
+    assert!(!sync_sock.exists());
 }

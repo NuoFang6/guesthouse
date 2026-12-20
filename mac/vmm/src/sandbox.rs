@@ -25,6 +25,38 @@ pub enum SandboxStatus {
     Deferred { reasons: Vec<&'static str> },
 }
 
+/// Concise sandbox telemetry report derived from [`SandboxStatus`] for startup logging and
+/// the `{"op": "status"}` control RPC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxReport {
+    pub state: &'static str,
+    pub reasons: Vec<&'static str>,
+}
+
+impl SandboxReport {
+    /// Derive a [`SandboxReport`] from a [`SandboxStatus`].
+    pub fn from_status(status: &SandboxStatus) -> Self {
+        match status {
+            SandboxStatus::Applied { .. } => Self { state: "applied", reasons: Vec::new() },
+            SandboxStatus::DisabledByEnv => Self { state: "disabled_dev", reasons: Vec::new() },
+            SandboxStatus::Deferred { reasons } => Self { state: "deferred", reasons: reasons.clone() },
+        }
+    }
+
+    /// Format a single concise stderr status line emitted once during VMM startup.
+    pub fn startup_log_line(&self, unlink_rules: Option<usize>) -> String {
+        match (self.state, unlink_rules) {
+            ("applied", Some(rules)) => {
+                format!("guesthouse-vmm: sandbox=applied unlink_rules={rules}")
+            }
+            ("deferred", _) => {
+                format!("guesthouse-vmm: sandbox=deferred reasons=[{}]", self.reasons.join(", "))
+            }
+            (state, _) => format!("guesthouse-vmm: sandbox={state}"),
+        }
+    }
+}
+
 /// Out-of-process helper isolation flags indicating which privileged host subsystems have been
 /// moved out of `guesthouse-vmm` into dedicated sandboxed helpers.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -46,7 +78,7 @@ pub fn check_strict_eligibility_with_helpers(
     let mut reasons = Vec::new();
     let svc_mask = cfg.kosm_bus_service_mask();
 
-    let in_process_virtio_net = !cfg.no_net && !cfg.kosm_net_active();
+    let in_process_virtio_net = !cfg.no_net && !cfg.kosm_net_active() && !helpers.has_net_helper;
     let in_process_kosm_net = cfg.kosm_net_active() && !helpers.has_net_helper;
     if in_process_virtio_net || in_process_kosm_net {
         reasons.push("in-process network NAT");
@@ -133,18 +165,54 @@ pub fn enter_strict(unlink_paths: &[&Path]) -> Result<SandboxStatus, String> {
     Ok(SandboxStatus::Applied { unlink_rules: applied.rules })
 }
 
+/// Enforces `--require-sandbox 1` against a resolved [`SandboxStatus`].
+///
+/// Fails closed when `require_sandbox` is `true` and strict confinement was deferred (listing
+/// exact blocker reasons) or disabled in a non-debug build.
+pub fn enforce_require_sandbox(
+    require_sandbox: bool,
+    status: SandboxStatus,
+) -> Result<SandboxStatus, String> {
+    enforce_require_sandbox_inner(require_sandbox, cfg!(debug_assertions), status)
+}
+
+fn enforce_require_sandbox_inner(
+    require_sandbox: bool,
+    is_debug_build: bool,
+    status: SandboxStatus,
+) -> Result<SandboxStatus, String> {
+    if !require_sandbox {
+        return Ok(status);
+    }
+    match status {
+        SandboxStatus::Applied { .. } => Ok(status),
+        SandboxStatus::DisabledByEnv if is_debug_build => Ok(status),
+        SandboxStatus::DisabledByEnv => {
+            Err("--require-sandbox 1 refused startup: sandbox disabled in release build".to_string())
+        }
+        SandboxStatus::Deferred { reasons } => Err(format!(
+            "--require-sandbox 1 refused startup: strict Seatbelt deferred ({})",
+            reasons.join(", ")
+        )),
+    }
+}
+
 /// Evaluates [`check_strict_eligibility_with_helpers`] and enters strict Seatbelt if eligible,
 /// or returns [`SandboxStatus::Deferred`] with the active blocker reasons without entering
 /// Seatbelt.
+///
+/// When `cfg.require_sandbox` is `true`, refuses deferred confinement (and disabled confinement
+/// in release builds) by returning `Err(...)` listing the exact blocker reasons.
 pub fn enter_strict_if_eligible_with_helpers(
     cfg: &MachineConfig,
     helpers: HelperIsolation,
     unlink_paths: &[&Path],
 ) -> Result<SandboxStatus, String> {
-    match check_strict_eligibility_with_helpers(cfg, helpers) {
-        Ok(()) => enter_strict(unlink_paths),
-        Err(reasons) => Ok(SandboxStatus::Deferred { reasons }),
-    }
+    let status = match check_strict_eligibility_with_helpers(cfg, helpers) {
+        Ok(()) => enter_strict(unlink_paths)?,
+        Err(reasons) => SandboxStatus::Deferred { reasons },
+    };
+    enforce_require_sandbox(cfg.require_sandbox, status)
 }
 
 /// Evaluates [`check_strict_eligibility`] and enters strict Seatbelt if eligible, or returns
@@ -267,20 +335,82 @@ mod tests {
             Err(vec!["in-process network NAT", "in-process CoreAudio", "in-process fsd spawner/FSEvents"])
         );
 
-        // `virtio-net-pci` (no_net=false, no `net` in kosm_bus) runs NAT in-process even if
-        // `has_net_helper` is true.
+        // `virtio-net-pci` (no_net=false, no `net` in kosm_bus) is eligible once backed by
+        // `NetHelper` (`has_net_helper = true`), and blocked when `has_net_helper = false`.
         let virtio_net = MachineConfig {
             no_net: false,
             kosm_bus: Some("input+stream+fs+audio".to_string()),
             ..MachineConfig::default()
         };
+        assert_eq!(check_strict_eligibility_with_helpers(&virtio_net, all_helpers), Ok(()));
         assert_eq!(
-            check_strict_eligibility_with_helpers(&virtio_net, all_helpers),
+            check_strict_eligibility_with_helpers(
+                &virtio_net,
+                HelperIsolation { has_net_helper: false, ..all_helpers },
+            ),
             Err(vec!["in-process network NAT"])
         );
-        let virtio_status = enter_strict_if_eligible_with_helpers(&virtio_net, all_helpers, &[])
-            .expect("deferred virtio-net must not fail");
+        let virtio_status = enter_strict_if_eligible_with_helpers(
+            &virtio_net,
+            HelperIsolation { has_net_helper: false, ..all_helpers },
+            &[],
+        )
+        .expect("deferred virtio-net without require_sandbox must not fail");
         assert_eq!(virtio_status, SandboxStatus::Deferred { reasons: vec!["in-process network NAT"] });
+    }
+
+    #[test]
+    fn require_sandbox_refuses_deferred_and_release_disabled_and_formats_reports() {
+        let mut cfg = MachineConfig {
+            no_net: false,
+            kosm_bus: Some("input+audio".to_string()),
+            require_sandbox: true,
+            ..MachineConfig::default()
+        };
+        let err = enter_strict_if_eligible_with_helpers(&cfg, HelperIsolation::default(), &[])
+            .expect_err("--require-sandbox 1 must refuse deferred config");
+        assert!(err.contains("in-process network NAT"), "missing net reason: {err}");
+        assert!(err.contains("in-process CoreAudio"), "missing audio reason: {err}");
+
+        // With net_helper present, only CoreAudio remains and must still fail startup.
+        let err_audio = enter_strict_if_eligible_with_helpers(
+            &cfg,
+            HelperIsolation { has_net_helper: true, has_audio_helper: false, has_fs_supervisor: false },
+            &[],
+        )
+        .expect_err("remaining audio blocker must fail startup");
+        assert!(!err_audio.contains("network"), "net helper should clear net blocker: {err_audio}");
+        assert!(err_audio.contains("in-process CoreAudio"), "missing audio reason: {err_audio}");
+
+        // Release builds must refuse DisabledByEnv when require_sandbox is true; debug allows it.
+        assert!(enforce_require_sandbox_inner(true, false, SandboxStatus::DisabledByEnv).is_err());
+        assert_eq!(
+            enforce_require_sandbox_inner(true, true, SandboxStatus::DisabledByEnv),
+            Ok(SandboxStatus::DisabledByEnv)
+        );
+        assert_eq!(
+            enforce_require_sandbox_inner(true, false, SandboxStatus::Applied { unlink_rules: 3 }),
+            Ok(SandboxStatus::Applied { unlink_rules: 3 })
+        );
+
+        // Verify SandboxReport mapping and startup stderr log lines.
+        let rep_applied = SandboxReport::from_status(&SandboxStatus::Applied { unlink_rules: 2 });
+        assert_eq!(rep_applied, SandboxReport { state: "applied", reasons: vec![] });
+        assert_eq!(rep_applied.startup_log_line(Some(2)), "guesthouse-vmm: sandbox=applied unlink_rules=2");
+
+        let rep_dev = SandboxReport::from_status(&SandboxStatus::DisabledByEnv);
+        assert_eq!(rep_dev, SandboxReport { state: "disabled_dev", reasons: vec![] });
+        assert_eq!(rep_dev.startup_log_line(None), "guesthouse-vmm: sandbox=disabled_dev");
+
+        cfg.require_sandbox = false;
+        let deferred = enter_strict_if_eligible_with_helpers(&cfg, HelperIsolation::default(), &[]).unwrap();
+        let rep_def = SandboxReport::from_status(&deferred);
+        assert_eq!(rep_def.state, "deferred");
+        assert_eq!(rep_def.reasons, vec!["in-process network NAT", "in-process CoreAudio"]);
+        assert_eq!(
+            rep_def.startup_log_line(None),
+            "guesthouse-vmm: sandbox=deferred reasons=[in-process network NAT, in-process CoreAudio]"
+        );
     }
 
     #[test]

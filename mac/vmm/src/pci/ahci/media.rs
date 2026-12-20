@@ -3,6 +3,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -25,15 +26,48 @@ impl CdromMedia {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(path)?;
-        let meta = file.metadata()?;
-        if !meta.file_type().is_file() {
+        Self::from_fd(OwnedFd::from(file))
+    }
+
+    /// Construct [`CdromMedia`] from an already-opened file descriptor (such as one received via
+    /// `SCM_RIGHTS` under strict Seatbelt confinement).
+    ///
+    /// Sets `FD_CLOEXEC`, verifies the descriptor is readable and refers to a regular file
+    /// (`S_ISREG`) via `fstat`, and derives the byte length and 2048-byte sector count.
+    pub fn from_fd(fd: OwnedFd) -> io::Result<Self> {
+        let raw = fd.as_raw_fd();
+        // SAFETY: `fd` is a valid owned file descriptor.
+        unsafe {
+            let _ = libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        // SAFETY: `raw` is a valid open file descriptor.
+        let fl = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        if fl < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (fl & libc::O_ACCMODE) == libc::O_WRONLY {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "CD-ROM media path must be a regular file",
+                io::ErrorKind::PermissionDenied,
+                "CD-ROM media fd must be opened for reading",
             ));
         }
-        let byte_len = meta.len();
+
+        // SAFETY: `libc::stat` is a plain C struct; zero-initializing before `fstat` is valid.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `raw` is a valid open descriptor and `st` is a valid writable `stat` buffer.
+        if unsafe { libc::fstat(raw, &raw mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CD-ROM media fd must refer to a regular file",
+            ));
+        }
+        let byte_len = u64::try_from(st.st_size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CD-ROM media fd has negative size"))?;
         let sector_count = byte_len.div_ceil(CDROM_SECTOR_SIZE as u64);
+        let file = File::from(fd);
         Ok(Self { file, byte_len, sector_count })
     }
 
@@ -200,6 +234,79 @@ impl<'a> PrdtWriter<'a> {
     }
 
     /// Whether any completed PRDT descriptor had the Interrupt-on-Completion (`I`) bit set.
+    #[inline]
+    pub(super) const fn saw_interrupt(&self) -> bool {
+        self.saw_interrupt
+    }
+
+    /// Snapshot the validated PRDT entries into an owned, `Send` cursor for offloaded async DMA.
+    pub(super) fn into_owned(self) -> OwnedPrdt {
+        OwnedPrdt {
+            entries: self.entries[..self.entry_count].to_vec(),
+            cur_idx: self.cur_idx,
+            cur_off: self.cur_off,
+            bytes_written: self.bytes_written,
+            transfer_cap: self.transfer_cap,
+            saw_interrupt: self.saw_interrupt,
+        }
+    }
+}
+
+/// Owned, `Send` PRDT scatter writer handed to the AHCI async ATAPI worker thread.
+pub(super) struct OwnedPrdt {
+    entries: Vec<PrdtEntry>,
+    cur_idx: usize,
+    cur_off: usize,
+    bytes_written: usize,
+    transfer_cap: usize,
+    saw_interrupt: bool,
+}
+
+impl OwnedPrdt {
+    /// Write `data` into consecutive validated PRDT descriptors in guest `mem`.
+    pub(super) fn write(&mut self, mem: &GuestMemory, data: &[u8]) -> Result<usize, PrdtError> {
+        let mut src_off = 0usize;
+        while src_off < data.len() && self.cur_idx < self.entries.len() {
+            let cap_rem = self.transfer_cap.saturating_sub(self.bytes_written);
+            if cap_rem == 0 {
+                break;
+            }
+            let entry = self.entries[self.cur_idx];
+            let entry_rem = entry.byte_count.saturating_sub(self.cur_off);
+            if entry_rem == 0 {
+                self.cur_idx += 1;
+                self.cur_off = 0;
+                continue;
+            }
+            let n = (data.len() - src_off).min(entry_rem).min(cap_rem);
+            let gpa = entry
+                .dba
+                .checked_add(u64::try_from(self.cur_off).map_err(|_| PrdtError::HostBusDataError)?)
+                .ok_or(PrdtError::HostBusDataError)?;
+            let _end = gpa
+                .checked_add(u64::try_from(n).map_err(|_| PrdtError::HostBusDataError)?)
+                .ok_or(PrdtError::HostBusDataError)?;
+            mem.write_bytes(gpa, &data[src_off..src_off + n]).ok_or(PrdtError::HostBusDataError)?;
+
+            src_off += n;
+            self.cur_off += n;
+            self.bytes_written += n;
+            if self.cur_off >= entry.byte_count {
+                if entry.interrupt {
+                    self.saw_interrupt = true;
+                }
+                self.cur_idx += 1;
+                self.cur_off = 0;
+            }
+        }
+        Ok(src_off)
+    }
+
+    #[inline]
+    pub(super) const fn bytes_written(&self) -> usize {
+        self.bytes_written
+    }
+
     #[inline]
     pub(super) const fn saw_interrupt(&self) -> bool {
         self.saw_interrupt

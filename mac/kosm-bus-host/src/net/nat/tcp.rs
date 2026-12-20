@@ -3,18 +3,18 @@
 //! `guestfwd` Unix bridge, and zero-copy pumping.
 
 use super::NetEngine;
+use super::dns_tcp::DnsTcpFilter;
 use super::kqueue::{TAG_TCP_CONN, make_tag};
 use super::smol::{ip_addr_to_smol, new_smoltcp_tcp_socket};
 use super::sockets::{TcpTarget, configure_tcp_stream_fd, open_tcp_client};
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4};
-use crate::net::egress::{DNS_HEADER_LEN, MAX_DNS_MESSAGE_LEN, validate_dns_query, validate_dns_response};
+use crate::shm::verify_peer_uid;
 use smoltcp::iface::{PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::socket::tcp::{self, State as TcpState};
 use smoltcp::wire::{IpAddress, IpEndpoint};
-use std::collections::VecDeque;
 use std::io;
 use std::mem::size_of;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -38,10 +38,6 @@ const TCP_PUMP_BURST: usize = 1024 * 1024;
 pub(super) const TCP_HALF_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-const MAX_DNS_TCP_FRAME_BUF: usize = 2 + MAX_DNS_MESSAGE_LEN;
-const MAX_DNS_TCP_QUEUE_BYTES: usize = 16 * 1024;
-const MAX_DNS_TCP_PIPELINE: usize = 16;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct TcpFourTuple {
     pub(super) guest_ip: IpAddr,
@@ -50,45 +46,19 @@ pub(super) struct TcpFourTuple {
     pub(super) remote_port: u16,
 }
 
-/// RFC 1035 Section 4.2.2 length-prefixed DNS-over-TCP wire validator.
-///
-/// Defers opening the upstream TCP connection until the guest sends a valid DNS query,
-/// refusing any non-DNS tunneling over TCP port 53 (including when `/etc/resolv.conf`
-/// points to a loopback stub resolver).
-pub(super) struct DnsTcpFilter {
-    upstream: SocketAddr,
-    c2s_in: Vec<u8>,
-    c2s_out: VecDeque<u8>,
-    s2c_in: Vec<u8>,
-    s2c_out: VecDeque<u8>,
-    pending_tx_ids: VecDeque<u16>,
-}
-
-impl DnsTcpFilter {
-    fn new(upstream: SocketAddr) -> Self {
-        Self {
-            upstream,
-            c2s_in: Vec::new(),
-            c2s_out: VecDeque::new(),
-            s2c_in: Vec::new(),
-            s2c_out: VecDeque::new(),
-            pending_tx_ids: VecDeque::new(),
-        }
-    }
-}
-
 pub(super) struct TcpConn {
     pub(super) smol_handle: SocketHandle,
     pub(super) host_fd: Option<OwnedFd>,
     tuple: TcpFourTuple,
     buf_bytes: usize,
-    connecting: bool,
-    read_armed: bool,
-    write_armed: bool,
-    host_eof: bool,
-    guest_eof: bool,
+    pub(super) connecting: bool,
+    pub(super) expected_unix_uid: Option<libc::uid_t>,
+    pub(super) read_armed: bool,
+    pub(super) write_armed: bool,
+    pub(super) host_eof: bool,
+    pub(super) guest_eof: bool,
     in_ready_queue: bool,
-    dns_filter: Option<DnsTcpFilter>,
+    pub(super) dns_filter: Option<DnsTcpFilter>,
     pub(super) last_activity: Instant,
 }
 
@@ -222,6 +192,7 @@ impl NetEngine {
                 tuple,
                 buf_bytes: total_buf,
                 connecting: false,
+                expected_unix_uid: None,
                 read_armed: false,
                 write_armed: false,
                 host_eof: false,
@@ -270,6 +241,9 @@ impl NetEngine {
             return;
         }
 
+        // SAFETY: `geteuid` has no preconditions and never fails.
+        let expected_unix_uid = matches!(target, TcpTarget::Unix(_)).then(|| unsafe { libc::geteuid() });
+
         let (host_fd, connecting) = match open_tcp_client(target) {
             Ok(pair) => pair,
             Err(_) => {
@@ -314,6 +288,7 @@ impl NetEngine {
                 tuple,
                 buf_bytes: total_buf,
                 connecting,
+                expected_unix_uid,
                 read_armed: !connecting,
                 write_armed: connecting,
                 host_eof: false,
@@ -395,6 +370,7 @@ impl NetEngine {
                     tuple,
                     buf_bytes: total_buf,
                     connecting: false,
+                    expected_unix_uid: None,
                     read_armed: false,
                     write_armed: false,
                     host_eof: false,
@@ -436,6 +412,14 @@ impl NetEngine {
 
             if rc < 0 || so_err != 0 {
                 // Async connect failed: abort smoltcp socket and flush TCP RST to guest.
+                self.abort_and_remove_tcp_conn(id);
+                return;
+            }
+
+            if let Some(expected_uid) = conn.expected_unix_uid
+                && verify_peer_uid(fd, expected_uid).is_err()
+            {
+                // Async Unix guestfwd peer UID mismatch: close FD and abort connection.
                 self.abort_and_remove_tcp_conn(id);
                 return;
             }
@@ -667,261 +651,6 @@ impl NetEngine {
         progress
     }
 
-    /// Pumps a DNS-over-TCP connection, validating RFC 1035 framing on every message in both
-    /// directions and refusing non-DNS byte streams before opening any upstream socket.
-    fn pump_dns_tcp_conn(&mut self, id: usize) -> bool {
-        let Some(conn) = self.tcp_conns.get_mut(&id) else {
-            return false;
-        };
-        let handle = conn.smol_handle;
-        let tag = make_tag(TAG_TCP_CONN, id);
-        let sock = self.sockets.get_mut::<tcp::Socket>(handle);
-        let Some(filter) = conn.dns_filter.as_mut() else {
-            return false;
-        };
-
-        let mut progress = false;
-        let mut invalid_dns = false;
-        let mut fatal = false;
-
-        // 1. Read raw guest TCP bytes into c2s_in (bounded to 1 DNS frame).
-        while sock.can_recv() && filter.c2s_in.len() < MAX_DNS_TCP_FRAME_BUF {
-            let cap = MAX_DNS_TCP_FRAME_BUF - filter.c2s_in.len();
-            let mut got = 0usize;
-            let _ = sock.recv(|buf| {
-                let take = buf.len().min(cap);
-                filter.c2s_in.extend_from_slice(&buf[..take]);
-                got = take;
-                (take, ())
-            });
-            if got == 0 {
-                break;
-            }
-            progress = true;
-            conn.last_activity = Instant::now();
-        }
-
-        // 2. Parse and validate complete 2-byte length-prefixed DNS queries.
-        while filter.c2s_in.len() >= 2 {
-            let msg_len = usize::from(u16::from_be_bytes([filter.c2s_in[0], filter.c2s_in[1]]));
-            if !(DNS_HEADER_LEN..=MAX_DNS_MESSAGE_LEN).contains(&msg_len) {
-                invalid_dns = true;
-                break;
-            }
-            if filter.c2s_in.len() < 2 + msg_len {
-                break;
-            }
-            let Some(tx_id) = validate_dns_query(&filter.c2s_in[2..2 + msg_len]) else {
-                invalid_dns = true;
-                break;
-            };
-            if filter.pending_tx_ids.len() >= MAX_DNS_TCP_PIPELINE
-                || filter.c2s_out.len().saturating_add(2 + msg_len) > MAX_DNS_TCP_QUEUE_BYTES
-            {
-                break;
-            }
-            filter.c2s_out.extend(filter.c2s_in.drain(..2 + msg_len));
-            filter.pending_tx_ids.push_back(tx_id);
-            progress = true;
-        }
-
-        if invalid_dns {
-            self.stats.dns_invalid_dropped.fetch_add(1, Ordering::Relaxed);
-            self.abort_and_remove_tcp_conn(id);
-            return true;
-        }
-
-        // 3. Lazy-connect to upstream DNS resolver only after at least one valid DNS query.
-        if conn.host_fd.is_none() && !filter.c2s_out.is_empty() {
-            let target = match filter.upstream {
-                SocketAddr::V4(v4) => TcpTarget::V4(*v4.ip(), v4.port()),
-                SocketAddr::V6(v6) => TcpTarget::V6(*v6.ip(), v6.port()),
-            };
-            match open_tcp_client(target) {
-                Ok((host_fd, connecting)) => {
-                    let reg = if connecting {
-                        self.kq.add_write(host_fd.as_raw_fd(), tag)
-                    } else {
-                        self.kq.add_read(host_fd.as_raw_fd(), tag)
-                    };
-                    if reg.is_err() {
-                        self.abort_and_remove_tcp_conn(id);
-                        return true;
-                    }
-                    conn.host_fd = Some(host_fd);
-                    conn.connecting = connecting;
-                    conn.write_armed = connecting;
-                    conn.read_armed = !connecting;
-                    progress = true;
-                }
-                Err(_) => {
-                    self.abort_and_remove_tcp_conn(id);
-                    return true;
-                }
-            }
-        }
-
-        if conn.connecting {
-            return progress;
-        }
-
-        // 4. Flush validated queries to upstream DNS socket.
-        if let Some(fd) = conn.host_fd.as_ref().map(AsRawFd::as_raw_fd) {
-            while !filter.c2s_out.is_empty() {
-                let (head, _) = filter.c2s_out.as_slices();
-                // SAFETY: `fd` is a valid non-blocking TCP socket with SO_NOSIGPIPE.
-                let n = unsafe { libc::send(fd, head.as_ptr().cast(), head.len(), 0) };
-                if n > 0 {
-                    filter.c2s_out.drain(..n as usize);
-                    progress = true;
-                    conn.last_activity = Instant::now();
-                } else if n < 0 {
-                    match io::Error::last_os_error().raw_os_error() {
-                        Some(libc::EAGAIN) | Some(libc::EINTR) => {
-                            if !conn.write_armed && self.kq.add_write(fd, tag).is_ok() {
-                                conn.write_armed = true;
-                            }
-                            break;
-                        }
-                        _ => {
-                            fatal = true;
-                            break;
-                        }
-                    }
-                } else {
-                    break;
-                }
-            }
-
-            if fatal {
-                self.abort_and_remove_tcp_conn(id);
-                return true;
-            }
-
-            if filter.c2s_out.is_empty() && conn.write_armed {
-                self.kq.delete_write(fd);
-                conn.write_armed = false;
-            }
-
-            let guest_closed_write = matches!(
-                sock.state(),
-                TcpState::CloseWait
-                    | TcpState::LastAck
-                    | TcpState::Closing
-                    | TcpState::TimeWait
-                    | TcpState::Closed
-            );
-            if guest_closed_write
-                && !sock.can_recv()
-                && filter.c2s_in.is_empty()
-                && filter.c2s_out.is_empty()
-                && !conn.guest_eof
-            {
-                // SAFETY: `fd` is an open stream socket owned by `conn`.
-                unsafe { libc::shutdown(fd, libc::SHUT_WR) };
-                conn.guest_eof = true;
-                progress = true;
-            }
-
-            // 5. Read upstream DNS responses and validate framing + matching tx_id + QR == 1.
-            if !conn.host_eof {
-                let mut tmp = [0u8; 4098];
-                while filter.s2c_in.len() < MAX_DNS_TCP_FRAME_BUF {
-                    let want = (MAX_DNS_TCP_FRAME_BUF - filter.s2c_in.len()).min(tmp.len());
-                    // SAFETY: `fd` is a valid non-blocking stream socket; `tmp[..want]` is writable.
-                    let n = unsafe { libc::recv(fd, tmp.as_mut_ptr().cast(), want, 0) };
-                    if n > 0 {
-                        filter.s2c_in.extend_from_slice(&tmp[..n as usize]);
-                        progress = true;
-                        conn.last_activity = Instant::now();
-                    } else if n == 0 {
-                        conn.host_eof = true;
-                        if conn.read_armed {
-                            self.kq.delete_read(fd);
-                            conn.read_armed = false;
-                        }
-                        progress = true;
-                        break;
-                    } else {
-                        match io::Error::last_os_error().raw_os_error() {
-                            Some(libc::EAGAIN) | Some(libc::EINTR) => {
-                                if !conn.read_armed && self.kq.add_read(fd, tag).is_ok() {
-                                    conn.read_armed = true;
-                                }
-                                break;
-                            }
-                            _ => {
-                                fatal = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if fatal {
-                    self.abort_and_remove_tcp_conn(id);
-                    return true;
-                }
-
-                while filter.s2c_in.len() >= 2 {
-                    let msg_len = usize::from(u16::from_be_bytes([filter.s2c_in[0], filter.s2c_in[1]]));
-                    if !(DNS_HEADER_LEN..=MAX_DNS_MESSAGE_LEN).contains(&msg_len) {
-                        invalid_dns = true;
-                        break;
-                    }
-                    if filter.s2c_in.len() < 2 + msg_len {
-                        break;
-                    }
-                    let msg = &filter.s2c_in[2..2 + msg_len];
-                    let matched_pos =
-                        filter.pending_tx_ids.iter().position(|&tx_id| validate_dns_response(msg, tx_id));
-                    let Some(pos) = matched_pos else {
-                        invalid_dns = true;
-                        break;
-                    };
-                    if filter.s2c_out.len().saturating_add(2 + msg_len) > MAX_DNS_TCP_QUEUE_BYTES {
-                        break;
-                    }
-                    filter.pending_tx_ids.remove(pos);
-                    filter.s2c_out.extend(filter.s2c_in.drain(..2 + msg_len));
-                    progress = true;
-                }
-
-                if invalid_dns {
-                    self.stats.dns_invalid_dropped.fetch_add(1, Ordering::Relaxed);
-                    self.abort_and_remove_tcp_conn(id);
-                    return true;
-                }
-            }
-        }
-
-        // 6. Flush validated DNS responses back to the guest via smoltcp.
-        while sock.can_send() && !filter.s2c_out.is_empty() {
-            let (head, _) = filter.s2c_out.as_slices();
-            let sent = sock.send_slice(head).unwrap_or(0);
-            if sent == 0 {
-                break;
-            }
-            filter.s2c_out.drain(..sent);
-            progress = true;
-        }
-
-        if conn.host_eof
-            && filter.s2c_out.is_empty()
-            && (sock.state() != TcpState::CloseWait || sock.send_queue() == 0)
-        {
-            sock.close();
-            progress = true;
-        }
-
-        let state = sock.state();
-        if state == TcpState::Closed || (state == TcpState::TimeWait && conn.guest_eof && conn.host_eof) {
-            self.tcp_reap_needed = true;
-        }
-
-        progress
-    }
-
     pub(super) fn reap_closed_tcp(&mut self) {
         if self.tcp_conns.is_empty() {
             return;
@@ -956,7 +685,7 @@ impl NetEngine {
         self.reap_tcp_scratch = to_remove;
     }
 
-    fn abort_and_remove_tcp_conn(&mut self, id: usize) {
+    pub(super) fn abort_and_remove_tcp_conn(&mut self, id: usize) {
         if let Some(conn) = self.tcp_conns.get(&id) {
             let sock = self.sockets.get_mut::<tcp::Socket>(conn.smol_handle);
             if sock.state() != TcpState::Closed {
@@ -980,5 +709,123 @@ impl NetEngine {
             }
             self.sockets.remove(conn.smol_handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::nat::NetStats;
+    use crate::net::ring::{NetRingSet, init_net_ring};
+    use crate::shm::{PipePair, ShmRegion};
+    use crate::{HostCallbacks, NetConfig};
+    use guesthouse_kosm_bus_proto::{
+        KOSM_BUS_BAR4_NET_SIZE, KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE, KOSM_BUS_PAGE_SIZE,
+        KOSM_NET_MAX_DOORBELL_QUEUES, KOSM_NET_RING_REGION_SIZE, net_arena_size_for_queues, net_rx_queue,
+        net_rx_ring_offset, net_tx_queue, net_tx_ring_offset,
+    };
+    use smoltcp::wire::EthernetAddress;
+    use std::net::Ipv4Addr;
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn guestfwd_async_connect_completion_drops_connection_on_uid_mismatch() {
+        let dir = PathBuf::from(format!("/tmp/knet_tcp_uid_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = NetConfig { num_queues: 1, ..NetConfig::default() };
+        let arena_size = net_arena_size_for_queues(1).unwrap();
+        let shm = Arc::new(
+            ShmRegion::create_anonymous_unlinked(&dir, "tcp-uid", KOSM_BUS_BAR4_NET_SIZE as usize).unwrap(),
+        );
+        shm.zero_range(
+            0,
+            (KOSM_BUS_PAGE_SIZE + KOSM_NET_MAX_DOORBELL_QUEUES * KOSM_NET_RING_REGION_SIZE) as usize,
+        );
+        init_net_ring(
+            &shm,
+            net_tx_ring_offset(0).unwrap(),
+            net_tx_queue(0).unwrap(),
+            KOSM_BUS_MSIX_NET_TX_BASE,
+            true,
+        );
+        init_net_ring(
+            &shm,
+            net_rx_ring_offset(0).unwrap(),
+            net_rx_queue(0).unwrap(),
+            KOSM_BUS_MSIX_NET_RX_BASE,
+            false,
+        );
+        let mut db_arr: [Option<PipePair>; KOSM_NET_MAX_DOORBELL_QUEUES as usize] =
+            [const { None }; KOSM_NET_MAX_DOORBELL_QUEUES as usize];
+        db_arr[0] = Some(PipePair::new().unwrap());
+        db_arr[4] = Some(PipePair::new().unwrap());
+        let rings = NetRingSet::new(Arc::clone(&shm), Arc::new(HostCallbacks::default()), 1, arena_size);
+        let mut engine = NetEngine::prepare(
+            &cfg,
+            cfg.mtu,
+            EthernetAddress(cfg.mac),
+            rings,
+            Arc::new(db_arr),
+            Arc::new(PipePair::new().unwrap()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(NetStats::default()),
+        )
+        .unwrap()
+        .engine;
+
+        // Simulate a guestfwd Unix socket finishing an EINPROGRESS connect whose peer UID
+        // does not match expected_unix_uid: handle_tcp_host_event must close & drop it.
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let host_fd: OwnedFd = client.into();
+        let raw_fd = host_fd.as_raw_fd();
+        let id = engine.alloc_id();
+        engine.kq.add_write(raw_fd, make_tag(TAG_TCP_CONN, id)).unwrap();
+
+        let tuple = TcpFourTuple {
+            guest_ip: IpAddr::V4(GUEST_IPV4),
+            guest_port: 54_321,
+            remote_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 4)),
+            remote_port: 80,
+        };
+        let smol_handle = engine.sockets.add(new_smoltcp_tcp_socket(16_384));
+        // SAFETY: `geteuid` has no preconditions.
+        let wrong_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+        engine.tcp_buf_bytes += 32_768;
+        engine.tcp_tuples.insert(tuple, id);
+        engine.tcp_conns.insert(
+            id,
+            TcpConn {
+                smol_handle,
+                host_fd: Some(host_fd),
+                tuple,
+                buf_bytes: 32_768,
+                connecting: true,
+                expected_unix_uid: Some(wrong_uid),
+                read_armed: false,
+                write_armed: true,
+                host_eof: false,
+                guest_eof: false,
+                in_ready_queue: false,
+                dns_filter: None,
+                last_activity: Instant::now(),
+            },
+        );
+
+        engine.handle_tcp_host_event(id, libc::EVFILT_WRITE, 0);
+
+        assert!(engine.tcp_conns.is_empty(), "mismatched guestfwd connection must be removed");
+        assert!(engine.tcp_tuples.is_empty());
+        assert_eq!(engine.tcp_buf_bytes, 0);
+        // Peer must immediately observe EOF because the engine closed host_fd.
+        let mut b = [0u8; 1];
+        assert_eq!(std::io::Read::read(&mut peer, &mut b).unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

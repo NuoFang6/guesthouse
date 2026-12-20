@@ -29,6 +29,10 @@ pub(crate) const NET_REQ_HELLO: u16 = 1;
 pub(crate) const NET_REQ_RESET: u16 = 2;
 pub(crate) const NET_REQ_PING: u16 = 3;
 
+/// `HELLO` flag requesting software TCP TX checksums on host->guest frames (for bridges such
+/// as `virtio-net-pci` that do not negotiate `VIRTIO_NET_F_GUEST_CSUM`).
+pub(crate) const NET_HELLO_F_TCP_TX_CSUM: u8 = 1 << 0;
+
 // Reply statuses (NetHelper -> VMM)
 pub(crate) const NET_REP_OK: u16 = 1;
 pub(crate) const NET_REP_ERR: u16 = 2;
@@ -105,14 +109,26 @@ const _: () = {
 };
 
 impl NetHelperReq {
+    #[cfg(test)]
     pub(crate) fn hello(num_queues: u16, mtu: u32, mac: [u8; 6], host_loopback: bool, shm_size: u64) -> Self {
+        Self::hello_with_flags(num_queues, mtu, mac, host_loopback, 0, shm_size)
+    }
+
+    pub(crate) fn hello_with_flags(
+        num_queues: u16,
+        mtu: u32,
+        mac: [u8; 6],
+        host_loopback: bool,
+        flags: u8,
+        shm_size: u64,
+    ) -> Self {
         Self {
             magic: NET_SUP_MAGIC,
             version: NET_SUP_VERSION,
             op: NET_REQ_HELLO,
             num_queues,
             host_loopback: u8::from(host_loopback),
-            flags: 0,
+            flags,
             mtu,
             mac,
             pad: [0; 2],
@@ -454,16 +470,20 @@ pub(crate) fn send_msg_with_fds(
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum RecvMsgOutcome {
     Data { bytes: usize, fds: Vec<OwnedFd> },
     WouldBlock,
     Eof,
+    FatalCtrunc,
 }
 
 /// Receives up to `dst.len()` bytes plus any `SCM_RIGHTS` FDs.
 ///
 /// Immediately wraps every received FD in `OwnedFd` with `FD_CLOEXEC` set and drops all
 /// received FDs on `MSG_CTRUNC`, overflow, or EOF so no descriptor can ever leak.
+/// Returns [`RecvMsgOutcome::FatalCtrunc`] on `MSG_CTRUNC` so the helper can terminate
+/// immediately and let the kernel reclaim any truncated `SCM_RIGHTS` descriptors.
 pub(crate) fn recv_msg_with_fds(
     sock_fd: RawFd,
     dst: &mut [u8],
@@ -472,8 +492,13 @@ pub(crate) fn recv_msg_with_fds(
     let mut iov = libc::iovec { iov_base: dst.as_mut_ptr().cast(), iov_len: dst.len() };
 
     #[repr(C, align(8))]
-    struct CmsgBuf([u8; 256]);
-    let mut ctrl = CmsgBuf([0u8; 256]);
+    struct CmsgBuf([u8; 64]);
+    let mut ctrl = CmsgBuf([0u8; 64]);
+    // SAFETY: pure compile-time-like arithmetic checking `NET_SUP_MAX_FDS` fits in `CmsgBuf`.
+    debug_assert!(
+        (unsafe { libc::CMSG_SPACE((NET_SUP_MAX_FDS * size_of::<c_int>()) as libc::c_uint) } as usize)
+            <= size_of::<CmsgBuf>()
+    );
 
     // SAFETY: zero-initializing `msghdr` before populating stack buffers.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -497,21 +522,30 @@ pub(crate) fn recv_msg_with_fds(
         }
     };
 
+    let ctrl_start = msg.msg_control as usize;
+    let ctrl_end = ctrl_start.saturating_add(msg.msg_controllen as usize);
     let mut fds = Vec::new();
     // SAFETY: iterating valid control messages filled by kernel inside `ctrl.0`.
     let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
     // SAFETY: pure length computation.
     let hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
     while !cmsg.is_null() {
+        let cmsg_addr = cmsg as usize;
+        if cmsg_addr < ctrl_start || cmsg_addr.saturating_add(hdr_len) > ctrl_end {
+            break;
+        }
         // SAFETY: `cmsg` is a valid aligned pointer returned by `CMSG_FIRSTHDR`/`CMSG_NXTHDR`.
         let (level, ty, len) = unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type, (*cmsg).cmsg_len as usize) };
         if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS && len >= hdr_len {
-            let count = (len - hdr_len) / size_of::<c_int>();
-            // SAFETY: `CMSG_DATA(cmsg)` points to `count` packed `c_int` descriptors.
+            // Clamp to `ctrl_end`: on XNU `MSG_CTRUNC`, `cmsg_len` preserves the untruncated
+            // byte length even when `msg_controllen` truncated the buffer.
+            let avail_bytes = (ctrl_end - cmsg_addr).min(len);
+            let count = avail_bytes.saturating_sub(hdr_len) / size_of::<c_int>();
+            // SAFETY: `CMSG_DATA(cmsg)` points to `count` packed `c_int` descriptors inside `ctrl.0`.
             let data = unsafe { libc::CMSG_DATA(cmsg) };
             for i in 0..count {
                 let mut raw_fd: c_int = -1;
-                // SAFETY: reading one unaligned `c_int` FD from kernel control buffer.
+                // SAFETY: reading one unaligned `c_int` FD strictly inside `ctrl[..msg_controllen]`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         data.add(i * size_of::<c_int>()),
@@ -528,13 +562,16 @@ pub(crate) fn recv_msg_with_fds(
                 }
             }
         }
+        if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+            break;
+        }
         // SAFETY: advancing to next cmsg inside `msg`.
         cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
     }
 
     if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
         drop(fds);
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "SCM_RIGHTS control data truncated"));
+        return Ok(RecvMsgOutcome::FatalCtrunc);
     }
     if fds.len() > max_fds {
         drop(fds);
@@ -626,6 +663,12 @@ pub(crate) fn recv_frame_timeout(
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "net helper socket closed before completing frame",
+                ));
+            }
+            RecvMsgOutcome::FatalCtrunc => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SCM_RIGHTS control data truncated (MSG_CTRUNC)",
                 ));
             }
             RecvMsgOutcome::Data { bytes, fds: got } => {

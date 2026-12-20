@@ -74,6 +74,176 @@ static void emit_inval_entry(uint64_t parent_id, const char *name, size_t namele
     emit_notify(FUSE_NOTIFY_INVAL_ENTRY, buf, sizeof(out) + namelen + 1);
 }
 
+/* Track looked-up (parent_id, child_name) pairs per pinned Node slot so
+ * handle_inval() only emits FUSE_NOTIFY_INVAL_ENTRY with a filename when
+ * either the entry exists and passes allowed(), or the guest already looked
+ * up that exact child under parent. */
+typedef struct {
+    uint64_t node_id;
+    uint64_t parent_id;
+    uint64_t name_hash;
+    uint16_t namelen;
+    char *name;
+} TrackedChild;
+
+static TrackedChild tracked_children[MAX_NODES];
+static uint32_t child_table[INO_HASH_SIZE];
+static uint32_t tracked_high_water = 1;
+
+static uint64_t hash_child_key(uint64_t parent_id, const char *name, size_t namelen)
+{
+    uint64_t h = 14695981039346656037ULL ^ (parent_id * 0x9e3779b97f4a7c15ULL);
+    for (size_t i = 0; i < namelen; i++) {
+        h ^= (uint8_t)name[i];
+        h *= 1099511628211ULL;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h;
+}
+
+static void child_table_insert(uint32_t slot, uint64_t h)
+{
+    uint32_t idx = (uint32_t)h & INO_HASH_MASK;
+    while (child_table[idx]) {
+        idx = (idx + 1) & INO_HASH_MASK;
+    }
+    child_table[idx] = slot;
+}
+
+static void child_table_remove(uint32_t slot, uint64_t h)
+{
+    uint32_t idx = (uint32_t)h & INO_HASH_MASK;
+    while (child_table[idx] && child_table[idx] != slot) {
+        idx = (idx + 1) & INO_HASH_MASK;
+    }
+    if (!child_table[idx]) {
+        return;
+    }
+    uint32_t hole = idx;
+    for (;;) {
+        idx = (idx + 1) & INO_HASH_MASK;
+        uint32_t next_slot = child_table[idx];
+        if (!next_slot) {
+            child_table[hole] = 0;
+            return;
+        }
+        uint32_t natural = (uint32_t)tracked_children[next_slot].name_hash & INO_HASH_MASK;
+        if (((hole - natural) & INO_HASH_MASK) < ((idx - natural) & INO_HASH_MASK)) {
+            child_table[hole] = next_slot;
+            hole = idx;
+        }
+    }
+}
+
+static void tracked_child_clear_slot(uint32_t slot)
+{
+    if (slot == 0 || slot >= MAX_NODES) {
+        return;
+    }
+    TrackedChild *tc = &tracked_children[slot];
+    if (tc->node_id) {
+        child_table_remove(slot, tc->name_hash);
+        free(tc->name);
+        *tc = (TrackedChild){0};
+    }
+}
+
+static void tracked_child_reset(void)
+{
+    for (uint32_t i = 1; i < tracked_high_water; i++) {
+        if (tracked_children[i].node_id) {
+            free(tracked_children[i].name);
+            tracked_children[i] = (TrackedChild){0};
+        }
+    }
+    memset(child_table, 0, sizeof(child_table));
+    tracked_high_water = 1;
+}
+
+static void tracked_child_record(Node *child, uint64_t parent_id,
+                                 const char *name, size_t namelen)
+{
+    if (!child || child == nodes || !parent_id || !namelen || namelen > MAX_NAME_BYTES) {
+        return;
+    }
+    uint32_t slot = (uint32_t)(child - nodes);
+    if (slot == 0 || slot >= MAX_NODES) {
+        return;
+    }
+    TrackedChild *tc = &tracked_children[slot];
+    if (tc->node_id == child->id && tc->parent_id == parent_id &&
+        tc->namelen == namelen && tc->name && memcmp(tc->name, name, namelen) == 0) {
+        return;
+    }
+    tracked_child_clear_slot(slot);
+    char *copy = malloc(namelen + 1);
+    if (!copy) {
+        return;
+    }
+    memcpy(copy, name, namelen);
+    copy[namelen] = '\0';
+    uint64_t h = hash_child_key(parent_id, name, namelen);
+    *tc = (TrackedChild){
+        .node_id = child->id,
+        .parent_id = parent_id,
+        .name_hash = h,
+        .namelen = (uint16_t)namelen,
+        .name = copy,
+    };
+    child_table_insert(slot, h);
+    if (slot + 1 > tracked_high_water) {
+        tracked_high_water = slot + 1;
+    }
+}
+
+static Node *tracked_child_find(uint64_t parent_id, const char *name, size_t namelen)
+{
+    if (!parent_id || !namelen || namelen > MAX_NAME_BYTES) {
+        return NULL;
+    }
+    uint64_t h = hash_child_key(parent_id, name, namelen);
+    uint32_t idx = (uint32_t)h & INO_HASH_MASK;
+    while (child_table[idx]) {
+        uint32_t slot = child_table[idx];
+        TrackedChild *tc = &tracked_children[slot];
+        if (tc->node_id && nodes[slot].id == tc->node_id &&
+            tc->parent_id == parent_id && tc->name_hash == h &&
+            tc->namelen == namelen && tc->name &&
+            memcmp(tc->name, name, namelen) == 0) {
+            return &nodes[slot];
+        }
+        idx = (idx + 1) & INO_HASH_MASK;
+    }
+    return NULL;
+}
+
+static void tracked_child_rename(uint64_t old_parent_id, const char *src, size_t src_len,
+                                 uint64_t new_parent_id, const char *dst, size_t dst_len)
+{
+    Node *overwritten = tracked_child_find(new_parent_id, dst, dst_len);
+    if (overwritten) {
+        tracked_child_clear_slot((uint32_t)(overwritten - nodes));
+    }
+    Node *moved = tracked_child_find(old_parent_id, src, src_len);
+    if (moved) {
+        tracked_child_record(moved, new_parent_id, dst, dst_len);
+    }
+}
+
+static void forget_tracked(Node *n, uint64_t count)
+{
+    if (!n || n == nodes) {
+        return;
+    }
+    uint32_t slot = (uint32_t)(n - nodes);
+    forget(n, count);
+    if (n->id == 0) {
+        tracked_child_clear_slot(slot);
+    }
+}
+
 static bool safe_rel_path(const char *rel)
 {
     if (!rel[0] || rel[0] == '/') {
@@ -132,9 +302,12 @@ static void handle_inval(const struct ghfs_doorbell *db)
     }
 
     /* Walk intermediate directories component-by-component with O_NOFOLLOW so
-     * intermediate symlinks are never traversed. */
+     * intermediate symlinks are never traversed. Track the deepest ancestor
+     * known to the guest so non-allowed or unknown paths fall back to parent
+     * inode invalidation without ever disclosing hidden/disallowed filenames. */
     int cur_fd = nodes[0].fd;
     Node *parent = &nodes[0];
+    Node *deepest_tracked = &nodes[0];
     char *p = rel;
     for (;;) {
         char *slash = strchr(p, '/');
@@ -142,14 +315,16 @@ static void handle_inval(const struct ghfs_doorbell *db)
             break;
         }
         *slash = '\0';
+        size_t comp_len = (size_t)(slash - p);
         int next_fd = openat(cur_fd, p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (next_fd < 0) {
-            if (errno == ENOENT) {
-                global_dirty_epoch++;
-                if (parent) {
-                    parent->data_dirty = true;
-                    emit_inval_entry(parent->id, p, (size_t)(slash - p));
-                }
+            global_dirty_epoch++;
+            if (errno == ENOENT && parent && tracked_child_find(parent->id, p, comp_len)) {
+                parent->data_dirty = true;
+                emit_inval_entry(parent->id, p, comp_len);
+            } else {
+                deepest_tracked->data_dirty = true;
+                emit_inval_inode(deepest_tracked->id, -1, 0);
             }
             if (cur_fd != nodes[0].fd) {
                 close(cur_fd);
@@ -164,6 +339,9 @@ static void handle_inval(const struct ghfs_doorbell *db)
             if (cur_fd != nodes[0].fd) {
                 close(cur_fd);
             }
+            global_dirty_epoch++;
+            deepest_tracked->data_dirty = true;
+            emit_inval_inode(deepest_tracked->id, -1, 0);
             return;
         }
         if (cur_fd != nodes[0].fd) {
@@ -171,6 +349,9 @@ static void handle_inval(const struct ghfs_doorbell *db)
         }
         cur_fd = next_fd;
         parent = ino_table_find(pst.st_ino);
+        if (parent) {
+            deepest_tracked = parent;
+        }
         p = slash + 1;
     }
 
@@ -184,8 +365,11 @@ static void handle_inval(const struct ghfs_doorbell *db)
         close(cur_fd);
     }
 
+    Node *tracked_by_name = parent ? tracked_child_find(parent->id, base, base_len) : NULL;
+
     if (stat_rc == 0) {
-        Node *n = allowed(&st) ? ino_table_find(st.st_ino) : NULL;
+        bool entry_allowed = allowed(&st);
+        Node *n = entry_allowed ? ino_table_find(st.st_ino) : NULL;
         if (n) {
             if (!removed && !n->dir && n->has_self_stat &&
                 st.st_size == n->self_size &&
@@ -200,7 +384,7 @@ static void handle_inval(const struct ghfs_doorbell *db)
             if (parent && visible(base)) {
                 emit_inval_entry(parent->id, base, base_len);
             }
-        } else {
+        } else if (entry_allowed) {
             if (removed) {
                 /* Atomic host rename over an older pinned inode. */
                 global_dirty_epoch++;
@@ -208,14 +392,47 @@ static void handle_inval(const struct ghfs_doorbell *db)
             if (parent && visible(base)) {
                 parent->data_dirty = true;
                 emit_inval_entry(parent->id, base, base_len);
+            } else {
+                deepest_tracked->data_dirty = true;
+                emit_inval_inode(deepest_tracked->id, -1, 0);
+            }
+        } else {
+            /* Disallowed entry (symlink, hardlink, foreign owner, special file):
+             * never emit its filename unless the guest previously looked up this
+             * exact (parent, base) child. */
+            if (removed) {
+                global_dirty_epoch++;
+            }
+            if (parent && tracked_by_name && visible(base)) {
+                tracked_by_name->has_self_stat = false;
+                tracked_by_name->data_dirty = true;
+                emit_inval_inode(tracked_by_name->id, tracked_by_name->dir ? -1 : 0, 0);
+                parent->data_dirty = true;
+                emit_inval_entry(parent->id, base, base_len);
+            } else {
+                Node *pinned = (st.st_dev == device) ? ino_table_find(st.st_ino) : NULL;
+                if (pinned) {
+                    pinned->has_self_stat = false;
+                    pinned->data_dirty = true;
+                    emit_inval_inode(pinned->id, pinned->dir ? -1 : 0, 0);
+                }
+                deepest_tracked->data_dirty = true;
+                emit_inval_inode(deepest_tracked->id, -1, 0);
             }
         }
     } else {
-        /* Host deleted or renamed the path away. */
+        /* Host deleted or renamed the path away: only name the child if the
+         * guest previously looked it up under parent; otherwise invalidate
+         * only the deepest tracked ancestor inode. */
         global_dirty_epoch++;
-        if (parent && visible(base)) {
+        if (parent && tracked_by_name && visible(base)) {
+            tracked_by_name->has_self_stat = false;
+            tracked_by_name->data_dirty = true;
             parent->data_dirty = true;
             emit_inval_entry(parent->id, base, base_len);
+        } else {
+            deepest_tracked->data_dirty = true;
+            emit_inval_inode(deepest_tracked->id, -1, 0);
         }
     }
 }
@@ -231,6 +448,7 @@ static int request(const struct fuse_in_header *h, const void *arg,
             return -22;
         }
         reset_nodes();
+        tracked_child_reset();
         noflush = in->minor >= 35;
         /* The guest can queue concurrent lookups and directory reads.
          * The dispatcher still serializes all node and listing changes. */
@@ -249,6 +467,7 @@ static int request(const struct fuse_in_header *h, const void *arg,
     }
     if (h->opcode == FUSE_DESTROY) {
         reset_nodes();
+        tracked_child_reset();
         return 0;
     }
     if (h->opcode == FUSE_BATCH_FORGET) {
@@ -262,7 +481,7 @@ static int request(const struct fuse_in_header *h, const void *arg,
             return -22;
         }
         for (size_t i = 0; i < count; i++) {
-            forget(find_node(list[i].nodeid), list[i].nlookup);
+            forget_tracked(find_node(list[i].nodeid), list[i].nlookup);
         }
         return 0;
     }
@@ -289,7 +508,7 @@ static int request(const struct fuse_in_header *h, const void *arg,
         if (len < sizeof(*in)) {
             return -22;
         }
-        forget(node, in->nlookup);
+        forget_tracked(node, in->nlookup);
         return 0;
     }
     case FUSE_LOOKUP: {
@@ -303,6 +522,7 @@ static int request(const struct fuse_in_header *h, const void *arg,
             /* Leave negative lookups uncached so new host files appear at once. */
             return err;
         }
+        tracked_child_record(child, node->id, arg, len - 1);
         struct fuse_entry_out out = entry_for(child, &st);
         memcpy(out_data, &out, sizeof(out));
         return sizeof(out);
@@ -386,7 +606,7 @@ static int request(const struct fuse_in_header *h, const void *arg,
             }
         }
         node->opens--;
-        forget(node, 0);
+        forget_tracked(node, 0);
         return 0;
     }
     case FUSE_FLUSH: {
@@ -415,8 +635,23 @@ static int request(const struct fuse_in_header *h, const void *arg,
     case FUSE_WRITE:
         return writable ? write_file(node, arg, len, out_data) : -30;
     case FUSE_CREATE:
-    case FUSE_MKDIR:
-        return writable ? create_entry(node, arg, len, h->opcode == FUSE_MKDIR, out_data) : -30;
+    case FUSE_MKDIR: {
+        if (!writable) {
+            return -30;
+        }
+        bool is_dir = h->opcode == FUSE_MKDIR;
+        int ret = create_entry(node, arg, len, is_dir, out_data);
+        if (ret >= (int)sizeof(struct fuse_entry_out)) {
+            struct fuse_entry_out entry;
+            memcpy(&entry, out_data, sizeof(entry));
+            Node *child = find_node(entry.nodeid);
+            size_t prefix = is_dir ? sizeof(struct fuse_mkdir_in) : sizeof(struct fuse_create_in);
+            if (child && len > prefix + 1) {
+                tracked_child_record(child, node->id, (const char *)arg + prefix, len - prefix - 1);
+            }
+        }
+        return ret;
+    }
     case FUSE_SETATTR: {
         const struct fuse_setattr_in *in = arg;
         if (!writable) {
@@ -450,8 +685,26 @@ static int request(const struct fuse_in_header *h, const void *arg,
         return unlinkat(node->fd, arg, flags) ? file_error() : 0;
     }
     case FUSE_RENAME:
-    case FUSE_RENAME2:
-        return writable ? rename_entry(node, arg, len, h->opcode == FUSE_RENAME2) : -30;
+    case FUSE_RENAME2: {
+        if (!writable) {
+            return -30;
+        }
+        bool extended = h->opcode == FUSE_RENAME2;
+        int ret = rename_entry(node, arg, len, extended);
+        if (ret == 0) {
+            uint64_t newdir = extended
+                              ? ((const struct fuse_rename2_in *)arg)->newdir
+                              : ((const struct fuse_rename_in *)arg)->newdir;
+            size_t prefix = extended ? sizeof(struct fuse_rename2_in) : sizeof(struct fuse_rename_in);
+            const char *src = (const char *)arg + prefix;
+            size_t names = len - prefix;
+            size_t first = strnlen(src, names) + 1;
+            const char *dst = src + first;
+            size_t dst_len = names - first - 1;
+            tracked_child_rename(node->id, src, first - 1, newdir, dst, dst_len);
+        }
+        return ret;
+    }
     case FUSE_SETXATTR:
     case FUSE_REMOVEXATTR:
     case FUSE_FALLOCATE:

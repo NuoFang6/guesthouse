@@ -181,6 +181,7 @@ pub struct MachineConfig {
     pub audio_muted: bool,
     pub audio_capture: bool,
     pub balloon: bool,
+    pub require_sandbox: bool,
 }
 
 impl Default for MachineConfig {
@@ -246,6 +247,7 @@ impl Default for MachineConfig {
             audio_muted: false,
             audio_capture: false,
             balloon: true,
+            require_sandbox: false,
         }
     }
 }

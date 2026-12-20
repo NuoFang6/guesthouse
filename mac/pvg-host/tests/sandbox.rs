@@ -84,7 +84,7 @@ fn wire_msg(kind: u32, arg: u32, a: u64, b: u64, c: u64) -> [u8; MESSAGE_BYTES] 
 }
 
 fn run_in_child(test_name: &str) {
-    let root = env::temp_dir().join(format!("t-jail-pvg-metal-{}", std::process::id()));
+    let root = env::temp_dir().join(format!("t-jail-pvg-{test_name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let out = Command::new(env::current_exe().unwrap())
@@ -392,4 +392,65 @@ fn t_jail_pvg_binary_enters_sandbox_and_serves() {
 #[test]
 fn t_jail_pvg_binary_honors_jail_off_in_debug() {
     run_binary_sandbox_check(true);
+}
+
+#[test]
+fn t_jail_pvg_per_vm_archive_isolation_blocks_sibling_vm_and_parent_kosm() {
+    const NAME: &str = "t_jail_pvg_per_vm_archive_isolation_blocks_sibling_vm_and_parent_kosm";
+    if env::var(CHILD_VAR).as_deref() != Ok(NAME) {
+        run_in_child(NAME);
+        return;
+    }
+
+    let root = PathBuf::from(env::var_os(ROOT_VAR).expect("ROOT_VAR set by parent"));
+    let support = root.join("support");
+    let vm_a_dir = guesthouse_pvg_host::sandbox::archive_dir_for_vm(&support, "vm-a");
+    let vm_b_dir = guesthouse_pvg_host::sandbox::archive_dir_for_vm(&support, "vm-b");
+    fs::create_dir_all(&vm_a_dir).unwrap();
+    fs::create_dir_all(&vm_b_dir).unwrap();
+    let vm_b_archive = vm_b_dir.join("kosm-pipelines.mtl4archive");
+    let parent_shared = support.join("kosm/shared.mtl4archive");
+    fs::write(&vm_b_archive, b"vm-b-secret-archive").unwrap();
+    fs::write(&parent_shared, b"legacy-shared").unwrap();
+
+    let vm_a_real = fs::canonicalize(&vm_a_dir).unwrap();
+    let vm_b_real = fs::canonicalize(&vm_b_archive).unwrap();
+    let parent_real = fs::canonicalize(&parent_shared).unwrap();
+
+    // Confine process strictly to VM A's per-VM archive directory (NOT parent `kosm`).
+    let _applied = jail::pvg_host(std::slice::from_ref(&vm_a_real), &[])
+        .expect("pvg_host sandbox entry must succeed")
+        .expect("sandbox must be active");
+    assert!(is_sandboxed(std::process::id()));
+
+    // VM A can read, write, and issue sandbox extensions for its own archive.
+    let vm_a_archive = vm_a_real.join("kosm-pipelines.mtl4archive");
+    fs::write(&vm_a_archive, b"vm-a-archive").expect("VM A must write its own archive");
+    assert_eq!(fs::read(&vm_a_archive).unwrap(), b"vm-a-archive");
+    let c_a = CString::new(vm_a_archive.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: static class and NUL-terminated path; returned malloc'd token freed below.
+    let ext_a = unsafe {
+        sandbox_extension_issue_file(c"com.apple.app-sandbox.read-write".as_ptr(), c_a.as_ptr(), 0)
+    };
+    assert!(!ext_a.is_null(), "VM A must be able to issue extension for its own archive");
+    // SAFETY: allocated by `sandbox_extension_issue_file`.
+    unsafe { libc::free(ext_a.cast()) };
+
+    // VM A is strictly denied reading, writing, listing, or issuing extensions for VM B or parent `kosm`.
+    assert!(refused(fs::read(&vm_b_real)), "VM A must not read VM B archive");
+    assert!(refused(fs::write(&vm_b_real, b"poison")), "VM A must not write VM B archive");
+    assert!(refused(fs::read_dir(vm_b_real.parent().unwrap())), "VM A must not list VM B folder");
+    assert!(refused(fs::read(&parent_real)), "VM A must not read parent kosm folder");
+    assert!(refused(fs::write(&parent_real, b"poison")), "VM A must not write parent kosm folder");
+
+    let c_b = CString::new(vm_b_real.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: static class and NUL-terminated path.
+    let ext_b = unsafe {
+        sandbox_extension_issue_file(c"com.apple.app-sandbox.read-write".as_ptr(), c_b.as_ptr(), 0)
+    };
+    if !ext_b.is_null() {
+        // SAFETY: allocated by `sandbox_extension_issue_file`.
+        unsafe { libc::free(ext_b.cast()) };
+        panic!("VM A must not issue file extension for VM B archive");
+    }
 }

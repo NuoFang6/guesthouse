@@ -81,6 +81,8 @@ pub struct BoundAudioHelper {
     stop_pipe: Arc<PipePair>,
     vmm_connected: Arc<AtomicBool>,
     mic_connected: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    fatal_ctrunc: Arc<AtomicBool>,
     backend_pref: BackendPreference,
     silence_timeout_ns: u64,
 }
@@ -119,27 +121,41 @@ impl BoundAudioHelper {
     /// Runs the audio helper event loop synchronously on the current thread.
     ///
     /// Returns cleanly once [`AudioHelperStop::stop`] is called or after an authenticated VMM
-    /// session (that completed `HELLO`) disconnects. On return, all sockets are unlinked and
-    /// CoreAudio is stopped and disposed.
+    /// session (that completed `HELLO`) disconnects. Returns `Err(InvalidData)` and terminates
+    /// immediately if `MSG_CTRUNC` is observed on the control socket. On return, all sockets
+    /// are unlinked and CoreAudio is stopped and disposed.
     pub fn run(self) -> io::Result<()> {
+        let finished = Arc::clone(&self.finished);
+        let fatal_ctrunc = Arc::clone(&self.fatal_ctrunc);
         let loop_state = HelperLoop::from_bound(self, true);
         loop_state.run();
+        finished.store(true, Ordering::Release);
+        if fatal_ctrunc.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SCM_RIGHTS MSG_CTRUNC: terminating audio helper",
+            ));
+        }
         Ok(())
     }
 
     /// Spawns the audio helper event loop on a dedicated background thread (`kosm-audio-hlp`)
     /// that keeps accepting VMM sessions cleanly until the returned [`AudioHelperServer`] is
-    /// dropped.
+    /// dropped (or terminates immediately on fatal `MSG_CTRUNC`).
     pub fn spawn(self) -> io::Result<AudioHelperServer> {
         let socket_path = self.cfg.socket_path.clone();
         let mic_socket_path = self.mic_ingest.as_ref().map(|m| m.path().to_path_buf());
         let stop_pipe = Arc::clone(&self.stop_pipe);
         let vmm_connected = Arc::clone(&self.vmm_connected);
         let mic_connected = Arc::clone(&self.mic_connected);
+        let finished = Arc::clone(&self.finished);
+        let fatal_ctrunc = Arc::clone(&self.fatal_ctrunc);
 
-        let worker = thread::Builder::new()
-            .name("kosm-audio-hlp".to_owned())
-            .spawn(move || HelperLoop::from_bound(self, false).run())?;
+        let worker_finished = Arc::clone(&finished);
+        let worker = thread::Builder::new().name("kosm-audio-hlp".to_owned()).spawn(move || {
+            HelperLoop::from_bound(self, false).run();
+            worker_finished.store(true, Ordering::Release);
+        })?;
 
         Ok(AudioHelperServer {
             socket_path,
@@ -147,6 +163,8 @@ impl BoundAudioHelper {
             stop_pipe,
             vmm_connected,
             mic_connected,
+            finished,
+            fatal_ctrunc,
             worker: Some(worker),
         })
     }
@@ -159,6 +177,8 @@ pub struct AudioHelperServer {
     stop_pipe: Arc<PipePair>,
     vmm_connected: Arc<AtomicBool>,
     mic_connected: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    fatal_ctrunc: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -200,6 +220,8 @@ impl AudioHelperServer {
             stop_pipe,
             vmm_connected: Arc::new(AtomicBool::new(false)),
             mic_connected: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(false)),
+            fatal_ctrunc: Arc::new(AtomicBool::new(false)),
             backend_pref: BackendPreference::CoreAudioWithFallback,
             silence_timeout_ns: SILENCE_TIMEOUT_NS,
         })
@@ -241,6 +263,18 @@ impl AudioHelperServer {
     #[inline]
     pub fn is_mic_connected(&self) -> bool {
         self.mic_connected.load(Ordering::Acquire)
+    }
+
+    /// Whether the audio helper event loop has exited and unlinked its sockets.
+    #[inline]
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Whether the audio helper terminated because a peer triggered `MSG_CTRUNC`.
+    #[inline]
+    pub fn exited_due_to_ctrunc(&self) -> bool {
+        self.fatal_ctrunc.load(Ordering::Acquire)
     }
 }
 
@@ -291,6 +325,7 @@ struct HelperLoop {
     stop_pipe: Arc<PipePair>,
     vmm_connected: Arc<AtomicBool>,
     mic_connected: Arc<AtomicBool>,
+    fatal_ctrunc: Arc<AtomicBool>,
     backend_pref: BackendPreference,
     silence_timeout_ns: u64,
     exit_on_vmm_disconnect: bool,
@@ -307,6 +342,7 @@ impl HelperLoop {
             stop_pipe: bound.stop_pipe,
             vmm_connected: bound.vmm_connected,
             mic_connected: bound.mic_connected,
+            fatal_ctrunc: bound.fatal_ctrunc,
             backend_pref: bound.backend_pref,
             silence_timeout_ns: bound.silence_timeout_ns,
             exit_on_vmm_disconnect,
@@ -465,6 +501,11 @@ impl HelperLoop {
             let dst = &mut sess.rx_buf[sess.rx_used..];
             match recv_msg_with_fds(sess.sock.as_raw_fd(), dst, max_fds) {
                 Ok(RecvMsgOutcome::WouldBlock) => return false,
+                Ok(RecvMsgOutcome::FatalCtrunc) => {
+                    let _ = self.teardown_client();
+                    self.fatal_ctrunc.store(true, Ordering::Release);
+                    return true;
+                }
                 Ok(RecvMsgOutcome::Eof) | Err(_) => {
                     let had_hello = self.teardown_client();
                     return self.exit_on_vmm_disconnect && had_hello;

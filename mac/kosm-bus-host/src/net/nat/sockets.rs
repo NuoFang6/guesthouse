@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Unprivileged non-blocking macOS BSD socket creation, configuration, and datagram I/O helpers.
 
-use crate::shm::{c_path, set_cloexec, set_nonblock, set_nosigpipe};
+use crate::shm::{c_path, set_cloexec, set_nonblock, set_nosigpipe, verify_peer_uid};
 use std::io;
 use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -121,6 +121,15 @@ pub(super) fn open_tcp_client(target: TcpTarget) -> io::Result<(OwnedFd, bool)> 
 }
 
 fn open_unix_client(path: &Path) -> io::Result<(OwnedFd, bool)> {
+    // SAFETY: `geteuid` has no preconditions and never fails.
+    let my_uid = unsafe { libc::geteuid() };
+    open_unix_client_with_expected_uid(path, my_uid)
+}
+
+pub(super) fn open_unix_client_with_expected_uid(
+    path: &Path,
+    expected_uid: libc::uid_t,
+) -> io::Result<(OwnedFd, bool)> {
     let _ = c_path(path)?; // validate no interior NUL
     let bytes = path.as_os_str().as_bytes();
     // SAFETY: zeroed sockaddr_un is valid.
@@ -150,6 +159,9 @@ fn open_unix_client(path: &Path) -> io::Result<(OwnedFd, bool)> {
     // SAFETY: `sa` is valid for `addr_len` bytes.
     let rc = unsafe { libc::connect(fd.as_raw_fd(), (&sa as *const libc::sockaddr_un).cast(), addr_len) };
     if rc == 0 {
+        // Enforce peer UID match immediately on synchronous connect completion;
+        // mismatched FDs drop and close before returning.
+        verify_peer_uid(fd.as_raw_fd(), expected_uid)?;
         Ok((fd, false))
     } else {
         let err = io::Error::last_os_error();
@@ -369,5 +381,33 @@ pub(super) fn recvfrom_addr(fd: RawFd, buf: &mut [u8]) -> Option<(usize, SocketA
             _ => return None,
         };
         return Some((n as usize, sa));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn guestfwd_open_unix_client_enforces_peer_uid() {
+        let dir = PathBuf::from(format!("/tmp/knet_uid_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("peer.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+
+        // Matching effective UID succeeds.
+        let (fd, connecting) = open_unix_client(&sock).expect("matching euid must succeed");
+        assert!(!connecting);
+        drop(fd);
+
+        // Mismatched UID fails with PermissionDenied immediately when connect() returns 0.
+        // SAFETY: `geteuid` has no preconditions.
+        let wrong_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+        let err = open_unix_client_with_expected_uid(&sock, wrong_uid).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

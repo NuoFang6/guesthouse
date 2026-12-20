@@ -72,13 +72,16 @@ Subcommands:
         }
     }
 
+    const TAG_SIG_PIPE: usize = 1;
+    const TAG_PARENT_EXIT: usize = 2;
+
     struct SignalRelay {
         write_fd: OwnedFd,
         thread: Option<thread::JoinHandle<()>>,
     }
 
     impl SignalRelay {
-        fn install<F>(on_signal: F) -> Result<Self, String>
+        fn install<F>(initial_ppid: libc::pid_t, on_signal: F) -> Result<Self, String>
         where
             F: FnOnce() + Send + 'static,
         {
@@ -90,31 +93,151 @@ Subcommands:
             // SAFETY: descriptors were returned by `pipe`.
             let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
             let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            // SAFETY: both pipe ends are live owned descriptors.
             unsafe {
-                let flags = libc::fcntl(write_fd.as_raw_fd(), libc::F_GETFL);
-                libc::fcntl(write_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+                let r_flags = libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL);
+                libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, r_flags | libc::O_NONBLOCK);
+                let w_flags = libc::fcntl(write_fd.as_raw_fd(), libc::F_GETFL);
+                libc::fcntl(write_fd.as_raw_fd(), libc::F_SETFL, w_flags | libc::O_NONBLOCK);
                 libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
                 libc::fcntl(write_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+
+            // SAFETY: `kqueue` takes no arguments and returns a new fd or -1.
+            let raw_kq = unsafe { libc::kqueue() };
+            if raw_kq < 0 {
+                return Err(format!("kqueue failed: {}", std::io::Error::last_os_error()));
+            }
+            // SAFETY: `raw_kq` was returned by `kqueue`.
+            let kq_fd = unsafe { OwnedFd::from_raw_fd(raw_kq) };
+            // SAFETY: `kq_fd` is a valid owned kqueue descriptor.
+            unsafe {
+                libc::fcntl(kq_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+
+            let pipe_kev = libc::kevent {
+                ident: read_fd.as_raw_fd() as libc::uintptr_t,
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_ADD | libc::EV_ENABLE,
+                fflags: 0,
+                data: 0,
+                udata: TAG_SIG_PIPE as *mut libc::c_void,
+            };
+            // SAFETY: `pipe_kev` is a valid 1-element change list.
+            if unsafe {
+                libc::kevent(kq_fd.as_raw_fd(), &pipe_kev, 1, std::ptr::null_mut(), 0, std::ptr::null())
+            } < 0
+            {
+                return Err(format!("kevent add signal pipe failed: {}", std::io::Error::last_os_error()));
+            }
+
+            // Watch parent process exit via macOS `EVFILT_PROC` (`NOTE_EXIT`) so a `SIGKILL`
+            // of the launcher immediately triggers clean helper teardown with zero orphans.
+            let mut parent_dead = initial_ppid <= 1;
+            if !parent_dead {
+                let proc_kev = libc::kevent {
+                    ident: initial_ppid as libc::uintptr_t,
+                    filter: libc::EVFILT_PROC,
+                    flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+                    fflags: libc::NOTE_EXIT,
+                    data: 0,
+                    udata: TAG_PARENT_EXIT as *mut libc::c_void,
+                };
+                // SAFETY: `proc_kev` is a valid 1-element change list for `EVFILT_PROC`.
+                let rc = unsafe {
+                    libc::kevent(kq_fd.as_raw_fd(), &proc_kev, 1, std::ptr::null_mut(), 0, std::ptr::null())
+                };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ESRCH) {
+                        parent_dead = true;
+                    } else {
+                        return Err(format!("kevent add parent watcher failed: {err}"));
+                    }
+                } else {
+                    // Close the race window where the parent died right before `EVFILT_PROC`
+                    // registration (reparenting this helper to launchd PID 1 or a subreaper).
+                    // SAFETY: `getppid` is always safe to call.
+                    let cur_ppid = unsafe { libc::getppid() };
+                    if cur_ppid <= 1 || cur_ppid != initial_ppid {
+                        parent_dead = true;
+                    }
+                }
+            }
+
+            let mut on_signal = Some(on_signal);
+            if parent_dead {
+                if let Some(cb) = on_signal.take() {
+                    cb();
+                }
+                return Ok(Self { write_fd, thread: None });
             }
 
             let thread = thread::Builder::new()
                 .name("kosm-helper-sig".to_owned())
                 .spawn(move || {
+                    // SAFETY: `libc::kevent` is a plain C struct safe to zero-initialize.
+                    let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 4];
                     let mut byte = [0u8; 1];
                     loop {
-                        // SAFETY: blocking read of 1 byte on owned `read_fd`.
-                        let n = unsafe { libc::read(read_fd.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+                        // SAFETY: `events` is a valid mutable slice of `kevent`.
+                        let n = unsafe {
+                            libc::kevent(
+                                kq_fd.as_raw_fd(),
+                                std::ptr::null(),
+                                0,
+                                events.as_mut_ptr(),
+                                events.len() as libc::c_int,
+                                std::ptr::null(),
+                            )
+                        };
                         if n < 0 {
                             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                                 continue;
                             }
                             break;
                         }
-                        if n == 0 || byte[0] == 2 {
+                        let mut done = false;
+                        for ev in &events[..n as usize] {
+                            match ev.udata as usize {
+                                TAG_PARENT_EXIT => {
+                                    if let Some(cb) = on_signal.take() {
+                                        cb();
+                                    }
+                                    done = true;
+                                    break;
+                                }
+                                TAG_SIG_PIPE => loop {
+                                    // SAFETY: non-blocking read of 1 byte on owned `read_fd`.
+                                    let r = unsafe {
+                                        libc::read(read_fd.as_raw_fd(), byte.as_mut_ptr().cast(), 1)
+                                    };
+                                    if r < 0 {
+                                        let err = std::io::Error::last_os_error();
+                                        if err.kind() == std::io::ErrorKind::Interrupted {
+                                            continue;
+                                        }
+                                        break;
+                                    }
+                                    if r == 0 || byte[0] == 2 {
+                                        done = true;
+                                        break;
+                                    }
+                                    if let Some(cb) = on_signal.take() {
+                                        cb();
+                                    }
+                                    done = true;
+                                    break;
+                                },
+                                _ => {}
+                            }
+                            if done {
+                                break;
+                            }
+                        }
+                        if done {
                             break;
                         }
-                        on_signal();
-                        break;
                     }
                 })
                 .map_err(|e| format!("spawn signal thread: {e}"))?;
@@ -223,6 +346,9 @@ Subcommands:
     }
 
     pub fn run(args: &[String]) -> Result<(), String> {
+        // Capture initial parent PID immediately at process entry before socket bind/Seatbelt.
+        // SAFETY: `getppid` is always safe to call.
+        let initial_ppid = unsafe { libc::getppid() };
         let Some(cmd) = args.first().map(String::as_str) else {
             eprintln!("{USAGE}");
             return Err("missing subcommand".to_owned());
@@ -236,14 +362,14 @@ Subcommands:
                 println!("guesthouse-kosm-helper {}", env!("CARGO_PKG_VERSION"));
                 Ok(())
             }
-            "fs-supervisor" => run_fs_supervisor(&args[1..]),
-            "audio-helper" => run_audio_helper(&args[1..]),
-            "net-helper" => run_net_helper(&args[1..]),
+            "fs-supervisor" => run_fs_supervisor(initial_ppid, &args[1..]),
+            "audio-helper" => run_audio_helper(initial_ppid, &args[1..]),
+            "net-helper" => run_net_helper(initial_ppid, &args[1..]),
             other => Err(format!("unknown subcommand '{other}'")),
         }
     }
 
-    fn run_fs_supervisor(args: &[String]) -> Result<(), String> {
+    fn run_fs_supervisor(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), String> {
         let mut socket_path = PathBuf::new();
         let mut share_path = PathBuf::new();
         let mut fsd_bin = None;
@@ -278,7 +404,7 @@ Subcommands:
             return Err("fs-supervisor requires --sock <path> and --share-path <path>".to_owned());
         }
 
-        let sup = FsdSupervisor::start(FsdSupervisorConfig {
+        let sup = FsdSupervisor::start_single_session(FsdSupervisorConfig {
             socket_path,
             fs: FsConfig {
                 share_path,
@@ -294,16 +420,12 @@ Subcommands:
         })
         .map_err(|e| format!("start FsdSupervisor: {e}"))?;
 
-        let (tx, rx) = std::sync::mpsc::channel();
-        let _sig = SignalRelay::install(move || {
-            let _ = tx.send(());
-        })?;
-        let _ = rx.recv();
-        drop(sup);
-        Ok(())
+        let stop = sup.stop_notifier();
+        let _sig = SignalRelay::install(initial_ppid, stop)?;
+        sup.wait().map_err(|e| format!("run fs-supervisor: {e}"))
     }
 
-    fn run_audio_helper(args: &[String]) -> Result<(), String> {
+    fn run_audio_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), String> {
         let mut cfg = AudioHelperConfig {
             socket_path: PathBuf::new(),
             mic_socket_path: None,
@@ -357,11 +479,11 @@ Subcommands:
         }
 
         let stop = bound.stop_handle();
-        let _sig = SignalRelay::install(move || stop.stop())?;
+        let _sig = SignalRelay::install(initial_ppid, move || stop.stop())?;
         bound.run().map_err(|e| format!("run audio-helper: {e}"))
     }
 
-    fn run_net_helper(args: &[String]) -> Result<(), String> {
+    fn run_net_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), String> {
         let mut socket_path = PathBuf::new();
         let mut net = NetConfig::default();
 
@@ -396,20 +518,136 @@ Subcommands:
         }
 
         let guestfwd_paths: Vec<PathBuf> = net.guest_fwds.iter().map(|g| g.unix_path.clone()).collect();
-        // Pre-bind net-sup.sock BEFORE entering Seatbelt.
+        // Pre-bind net-sup.sock and all TCP/UDP hostfwd listeners BEFORE entering Seatbelt.
         let bound = BoundNetHelper::bind(NetHelperConfig { socket_path, net })
             .map_err(|e| format!("bind net-helper: {e}"))?;
         if jail_wanted() {
             let unlink_refs = [bound.socket_path()];
             let guestfwd_refs: Vec<&Path> = guestfwd_paths.iter().map(PathBuf::as_path).collect();
-            let plan = guesthouse_jail::macos::plans::net_helper(&unlink_refs, &guestfwd_refs)
-                .map_err(|e| format!("build net_helper Seatbelt plan: {e}"))?;
+            let udp_ports: Vec<u16> = bound
+                .bound_hostfwd_ports()
+                .into_iter()
+                .filter_map(|(port, udp)| udp.then_some(port))
+                .collect();
+            let plan = guesthouse_jail::macos::plans::net_helper_with_policy(
+                &unlink_refs,
+                &guestfwd_refs,
+                bound.host_loopback(),
+                bound.uses_loopback_dns(),
+            )
+            .map_err(|e| format!("build net_helper Seatbelt plan: {e}"))?
+            .with_net_helper_udp_hostfwd_ports(&udp_ports);
             guesthouse_jail::macos::apply(&plan)
                 .map_err(|e| format!("apply net_helper Seatbelt plan: {e}"))?;
         }
 
         let stop = bound.stop_handle();
-        let _sig = SignalRelay::install(move || stop.stop())?;
+        let _sig = SignalRelay::install(initial_ppid, move || stop.stop())?;
         bound.run().map_err(|e| format!("run net-helper: {e}"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const CHILD_ENV: &str = "GH_KOSM_HELPER_PPID_WATCH_TEST";
+
+        #[test]
+        fn signal_relay_fires_immediately_when_initial_ppid_is_pid1() {
+            let (tx, rx) = mpsc::channel();
+            let _relay = SignalRelay::install(1, move || {
+                let _ = tx.send(());
+            })
+            .expect("install SignalRelay with ppid=1");
+            assert!(
+                rx.recv_timeout(Duration::from_millis(200)).is_ok(),
+                "SignalRelay must trigger immediately when orphaned to PID 1"
+            );
+        }
+
+        #[test]
+        fn signal_relay_triggers_on_parent_sigkill() {
+            // Spawn a short-lived Python middleman that launches this test binary's helper
+            // test, reports both PIDs, and blocks until we SIGKILL the middleman.
+            let exe = std::env::current_exe().expect("current_exe");
+            let py = concat!(
+                "import os, subprocess, sys\n",
+                "p = subprocess.Popen([sys.argv[1], '--exact', 'macos::tests::signal_relay_child_helper', '--nocapture'], ",
+                "env={**os.environ, 'GH_KOSM_HELPER_PPID_WATCH_TEST': '1'}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)\n",
+                "found = ''\n",
+                "for raw in p.stdout:\n",
+                "    s = raw.decode(errors='replace').strip()\n",
+                "    if 'WATCHING' in s:\n",
+                "        found = s\n",
+                "        break\n",
+                "print(f'CHILD={p.pid} {found}', flush=True)\n",
+                "sys.stdin.read()\n",
+            );
+            let mut mid = Command::new("/usr/bin/python3")
+                .arg("-c")
+                .arg(py)
+                .arg(&exe)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn middleman");
+
+            let mut out = mid.stdout.take().expect("mid stdout");
+            let mut buf = [0u8; 256];
+            let n = out.read(&mut buf).expect("read middleman ready line");
+            let line = String::from_utf8_lossy(&buf[..n]);
+            assert!(line.contains("WATCHING"), "child did not reach WATCHING: {line}");
+            let child_pid: libc::pid_t = line
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix("CHILD="))
+                .expect("CHILD= pid")
+                .parse()
+                .expect("parse child pid");
+
+            // SIGKILL the middleman parent directly!
+            let _ = mid.kill();
+            let _ = mid.wait();
+
+            // Grandchild watching its parent via SignalRelay must exit cleanly within 2 s!
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut exited = false;
+            while std::time::Instant::now() < deadline {
+                // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
+                let rc = unsafe { libc::kill(child_pid, 0) };
+                if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    exited = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !exited {
+                // SAFETY: best-effort cleanup if test fails.
+                unsafe {
+                    libc::kill(child_pid, libc::SIGKILL);
+                }
+            }
+            assert!(exited, "child process {child_pid} stayed alive after parent SIGKILL");
+        }
+
+        #[test]
+        fn signal_relay_child_helper() {
+            if std::env::var_os(CHILD_ENV).is_none() {
+                return;
+            }
+            // SAFETY: `getppid` is always safe to call.
+            let ppid = unsafe { libc::getppid() };
+            let (tx, rx) = mpsc::channel();
+            let _relay = SignalRelay::install(ppid, move || {
+                let _ = tx.send(());
+            })
+            .expect("install SignalRelay");
+            println!("WATCHING");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            rx.recv_timeout(Duration::from_secs(5)).expect("parent death did not trigger SignalRelay");
+        }
     }
 }

@@ -3,13 +3,15 @@
 //!
 //! Enforces strict host authority over microphone capture:
 //! - Race-free `0600` sibling-temp bind + rename, rejecting existing symlinks/directories.
-//! - Same-UID authentication via `getpeereid(3)` on every accepted connection.
+//! - Same-UID and kernel `csops_audittoken` (`LOCAL_PEERTOKEN` + Team ID + signing ID
+//!   allowlist on signed builds) peer verification on every accepted connection.
 //! - Single active viewer connection at a time (additional connections are closed cleanly).
 //! - Bounded `64 KiB` sample-aligned ring buffer (`MIC_PCM_BUF_CAP`) accepting 48 kHz mono
 //!   `S16_LE` PCM, dropping oldest samples on overflow so a stalled guest never grows host RAM.
 //! - Clean `Drop` closes any client and unlinks `mic.sock`.
 
 use super::helper_proto::{reject_symlink_socket_path, resolve_socket_bind_path, set_sock_nosigpipe};
+use super::peer_identity::verify_mic_peer;
 use crate::shm::UnixStreamListener;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -26,6 +28,7 @@ const MIC_MAX_READ_PER_TICK: usize = 256 * 1024;
 pub(super) struct MicIngest {
     listener: UnixStreamListener,
     path: PathBuf,
+    expected_uid: libc::uid_t,
     client: Option<OwnedFd>,
     samples: Box<[i16; MIC_SAMPLE_CAP]>,
     head: usize,
@@ -50,6 +53,7 @@ impl MicIngest {
         Ok(Self {
             listener,
             path,
+            expected_uid,
             client: None,
             samples: Box::new([0i16; MIC_SAMPLE_CAP]),
             head: 0,
@@ -93,7 +97,9 @@ impl MicIngest {
                 drop(peer_fd);
                 continue;
             }
-            if set_sock_nosigpipe(peer_fd.as_raw_fd()).is_err() {
+            if verify_mic_peer(peer_fd.as_raw_fd(), self.expected_uid).is_err()
+                || set_sock_nosigpipe(peer_fd.as_raw_fd()).is_err()
+            {
                 drop(peer_fd);
                 continue;
             }

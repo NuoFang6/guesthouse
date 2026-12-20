@@ -306,7 +306,7 @@ impl NetEngine {
             self.seed_ipv6_neighbor(src_ip);
         }
 
-        // 2. DNS UDP over IPv6 (fec0::3:53): strictly wire-validated before forwarding.
+        // 2. DNS UDP over IPv6 (fd00:10:0:2::3:53): strictly wire-validated before forwarding.
         if next_hdr == IPPROTO_UDP && l4.len() >= 8 {
             let src_port = u16::from_be_bytes([l4[0], l4[1]]);
             let dst_port = u16::from_be_bytes([l4[2], l4[3]]);

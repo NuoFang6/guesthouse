@@ -102,7 +102,7 @@ impl Agent {
                 };
                 if kosm_bus
                     && launch.kind == launch::LINUX
-                    && std::env::var_os(launch::KOSM_BUS_SERVICES_ENV).is_none()
+                    && crate::environment::development(launch::KOSM_BUS_SERVICES_ENV).is_none()
                     && matches!(
                         &launch.shared_folder,
                         Some(launch::SharedFolder { way: launch::ShareWay::VirtioFs { .. }, .. })
@@ -113,7 +113,7 @@ impl Agent {
                 if kosm_bus
                     && launch.kind == launch::LINUX
                     && sound
-                    && std::env::var_os(launch::KOSM_BUS_SERVICES_ENV).is_none()
+                    && crate::environment::development(launch::KOSM_BUS_SERVICES_ENV).is_none()
                 {
                     kosm_bus_services.audio = true;
                 }
@@ -179,6 +179,7 @@ impl Agent {
                     search_bins.push(q);
                 }
                 self.settle_kosm_for(&mut launch, true, &search_bins, &host)?;
+                kosm_helpers::preflight(&vmm_bin, &launch, self.shared.config.signed)?;
                 (vmm_bin, launch, host)
             }
             crate::vmm::VmmKind::Qemu => {

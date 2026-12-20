@@ -58,6 +58,7 @@ fn recv_exact_rep(
         match recv_msg_with_fds(sock_fd, &mut buf[used..], max_fds).unwrap() {
             RecvMsgOutcome::WouldBlock => continue,
             RecvMsgOutcome::Eof => panic!("unexpected EOF waiting for SupRepMsg"),
+            RecvMsgOutcome::FatalCtrunc => panic!("unexpected MSG_CTRUNC waiting for SupRepMsg"),
             RecvMsgOutcome::Data { bytes, fds: got } => {
                 used += bytes;
                 fds.extend(got);
@@ -416,7 +417,7 @@ fn supervisor_security_symlink_single_client_bad_fd_and_throttle_reply() {
     assert_eq!(sup.spawn_count(), 1);
 
     let mut second_peer = UnixStream::connect(&sock_path).expect("connect second peer");
-    second_peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let _ = second_peer.set_read_timeout(Some(Duration::from_secs(2)));
     let mut b = [0u8; 1];
     let n = second_peer.read(&mut b).unwrap_or(0);
     assert_eq!(n, 0, "second concurrent peer must be immediately closed");
@@ -438,8 +439,22 @@ fn supervisor_security_symlink_single_client_bad_fd_and_throttle_reply() {
         thread::sleep(Duration::from_millis(5));
     }
 
-    // 5. Direct wire protocol test: 5 RESPAWNs succeed, 6th immediately returns SUP_REP_THROTTLED.
-    let raw_peer = UnixStream::connect(&sock_path).expect("connect raw peer");
+    // 5. Direct wire protocol test on a fresh supervisor: HELLO takes slot 1, then
+    //    MAX_RESTARTS_PER_WINDOW - 1 RESPAWNs succeed, and the next returns SUP_REP_THROTTLED.
+    let sock_path2 = work.path().join("fsd-sup-throttle.sock");
+    let mock_bin2 = build_mock_fsd(work.path());
+    let _sup2 = FsdSupervisor::start(FsdSupervisorConfig {
+        socket_path: sock_path2.clone(),
+        fs: FsConfig {
+            share_path: share.clone(),
+            fsd_bin: Some(mock_bin2),
+            writable: true,
+            ..FsConfig::default()
+        },
+    })
+    .expect("start fresh supervisor for throttle test");
+
+    let raw_peer = UnixStream::connect(&sock_path2).expect("connect raw peer");
     let shm = PshmRegion::create_unlinked(KOSM_BUS_BAR4_FS_SIZE as usize).unwrap();
     assert_eq!(
         send_msg_with_fds(
@@ -455,7 +470,7 @@ fn supervisor_security_symlink_single_client_bad_fd_and_throttle_reply() {
     assert_eq!(fds.len(), 2);
     drop(fds);
 
-    for _ in 0..MAX_RESTARTS_PER_WINDOW {
+    for _ in 0..(MAX_RESTARTS_PER_WINDOW - 1) {
         assert_eq!(
             send_msg_with_fds(
                 raw_peer.as_raw_fd(),
@@ -471,7 +486,7 @@ fn supervisor_security_symlink_single_client_bad_fd_and_throttle_reply() {
         drop(rfds);
     }
 
-    // 6th RESPAWN inside 10 s window must return SUP_REP_THROTTLED with retry_after_ms > 0.
+    // Next RESPAWN inside 10 s window must return SUP_REP_THROTTLED with retry_after_ms > 0.
     assert_eq!(
         send_msg_with_fds(raw_peer.as_raw_fd(), &SupReqMsg::respawn(RESPAWN_REASON_RESET).to_bytes(), &[],)
             .unwrap(),
@@ -481,6 +496,218 @@ fn supervisor_security_symlink_single_client_bad_fd_and_throttle_reply() {
     assert_eq!(throttled.kind, SUP_REP_THROTTLED);
     assert!(tfds.is_empty());
     assert!(throttled.aux > 0, "retry_after_ms must be > 0");
+}
+
+fn send_oversized_scm_fds(sock_fd: RawFd, payload: &[u8; SUP_MSG_BYTES], fd_to_repeat: RawFd, count: usize) {
+    let fds = vec![fd_to_repeat; count];
+    let fd_bytes = std::mem::size_of_val(fds.as_slice()) as libc::c_uint;
+    // SAFETY: `CMSG_SPACE` and `CMSG_LEN` are pure arithmetic helpers.
+    let cmsg_space = unsafe { libc::CMSG_SPACE(fd_bytes) } as usize;
+    // SAFETY: pure arithmetic helper.
+    let cmsg_len = unsafe { libc::CMSG_LEN(fd_bytes) } as libc::socklen_t;
+
+    #[repr(C, align(8))]
+    struct BigCmsg([u8; 256]);
+    assert!(cmsg_space <= std::mem::size_of::<BigCmsg>());
+    let mut ctrl = BigCmsg([0u8; 256]);
+    let mut iov = libc::iovec { iov_base: payload.as_ptr().cast_mut().cast(), iov_len: payload.len() };
+    // SAFETY: zero-initializing `msghdr` before populating pointers/lengths.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.0.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_space as libc::socklen_t;
+
+    // SAFETY: writing `SOL_SOCKET`/`SCM_RIGHTS` cmsg header + `count` FDs into `ctrl`.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        assert!(!cmsg.is_null());
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = cmsg_len;
+        std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(cmsg), fd_bytes as usize);
+        let sent = libc::sendmsg(sock_fd, &msg, 0);
+        assert_eq!(sent, payload.len() as isize, "oversized sendmsg failed: {}", io::Error::last_os_error());
+    }
+}
+
+#[test]
+fn supervisor_hello_rate_limit_single_session_exit_and_ctrunc() {
+    let work = TempDir::new("sup_w3d");
+    let share = work.path().join("share");
+    std::fs::create_dir_all(&share).unwrap();
+    let mock_bin = build_mock_fsd(work.path());
+
+    // 1. SEC-W3C-07: HELLO reconnect storm is rate-limited via persistent RestartLimiter.
+    {
+        let sock_path = work.path().join("hello-limit.sock");
+        let sup = FsdSupervisor::start(FsdSupervisorConfig {
+            socket_path: sock_path.clone(),
+            fs: FsConfig {
+                share_path: share.clone(),
+                fsd_bin: Some(mock_bin.clone()),
+                writable: true,
+                ..FsConfig::default()
+            },
+        })
+        .expect("start supervisor");
+        let shm = PshmRegion::create_unlinked(KOSM_BUS_BAR4_FS_SIZE as usize).unwrap();
+        let hello = SupReqMsg::hello(KOSM_BUS_BAR4_FS_SIZE).to_bytes();
+
+        // First HELLO spawns immediately.
+        {
+            let p1 = UnixStream::connect(&sock_path).unwrap();
+            assert_eq!(
+                send_msg_with_fds(p1.as_raw_fd(), &hello, &[shm.as_raw_fd()]).unwrap(),
+                SendMsgOutcome::Sent
+            );
+            let (rep, fds) = recv_exact_rep(p1.as_raw_fd(), 2, Duration::from_secs(2));
+            assert_eq!(rep.kind, SUP_REP_SPAWNED);
+            assert_eq!(fds.len(), 2);
+            assert_eq!(sup.spawn_count(), 1);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sup.current_fsd_pid() != 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Immediate reconnect storm (5 attempts right away) -> rejected with EAGAIN, zero new spawns.
+        for _ in 0..5 {
+            let peer = UnixStream::connect(&sock_path).unwrap();
+            assert_eq!(
+                send_msg_with_fds(peer.as_raw_fd(), &hello, &[shm.as_raw_fd()]).unwrap(),
+                SendMsgOutcome::Sent
+            );
+            let (rep, fds) = recv_exact_rep(peer.as_raw_fd(), 2, Duration::from_secs(2));
+            assert_eq!(rep.kind, SUP_REP_ERROR);
+            assert_eq!(rep.len_or_pid as i32, libc::EAGAIN, "expected EAGAIN cooldown rejection");
+            assert!(fds.is_empty());
+        }
+        assert_eq!(sup.spawn_count(), 1, "cooldown-rejected HELLO must not spawn fsd");
+
+        // Waiting out exponential backoff (50, 100, 200, 400 ms) fills the 5-spawn window.
+        for wait_ms in [60u64, 115, 215, 415] {
+            thread::sleep(Duration::from_millis(wait_ms));
+            let peer = UnixStream::connect(&sock_path).unwrap();
+            assert_eq!(
+                send_msg_with_fds(peer.as_raw_fd(), &hello, &[shm.as_raw_fd()]).unwrap(),
+                SendMsgOutcome::Sent
+            );
+            let (rep, fds) = recv_exact_rep(peer.as_raw_fd(), 2, Duration::from_secs(2));
+            assert_eq!(rep.kind, SUP_REP_SPAWNED, "expected HELLO spawn after {wait_ms}ms cooldown");
+            assert_eq!(fds.len(), 2);
+            drop(fds);
+            drop(peer);
+            let dl = Instant::now() + Duration::from_secs(2);
+            while sup.current_fsd_pid() != 0 {
+                assert!(Instant::now() < dl);
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(sup.spawn_count(), MAX_RESTARTS_PER_WINDOW as u64);
+
+        // Next HELLO inside 10 s window is throttled with EBUSY even after backoff!
+        thread::sleep(Duration::from_millis(550));
+        let peer = UnixStream::connect(&sock_path).unwrap();
+        assert_eq!(
+            send_msg_with_fds(peer.as_raw_fd(), &hello, &[shm.as_raw_fd()]).unwrap(),
+            SendMsgOutcome::Sent
+        );
+        let (rep, fds) = recv_exact_rep(peer.as_raw_fd(), 2, Duration::from_secs(2));
+        assert_eq!(rep.kind, SUP_REP_ERROR);
+        assert_eq!(rep.len_or_pid as i32, libc::EBUSY, "expected EBUSY window throttle");
+        assert!(fds.is_empty());
+        assert_eq!(sup.spawn_count(), MAX_RESTARTS_PER_WINDOW as u64);
+    }
+
+    // 2. SEC-W3C-08: start_single_session exits immediately when authenticated VMM disconnects.
+    {
+        let sock_path = work.path().join("single-sess.sock");
+        let sup = FsdSupervisor::start_single_session(FsdSupervisorConfig {
+            socket_path: sock_path.clone(),
+            fs: FsConfig {
+                share_path: share.clone(),
+                fsd_bin: Some(mock_bin.clone()),
+                writable: true,
+                ..FsConfig::default()
+            },
+        })
+        .expect("start single-session supervisor");
+
+        // Pre-HELLO bad peer is rejected WITHOUT prematurely killing the supervisor.
+        {
+            let bad = UnixStream::connect(&sock_path).unwrap();
+            let pipe = PipePair::new().unwrap();
+            let hello = SupReqMsg::hello(KOSM_BUS_BAR4_FS_SIZE).to_bytes();
+            assert_eq!(
+                send_msg_with_fds(bad.as_raw_fd(), &hello, &[pipe.read_fd()]).unwrap(),
+                SendMsgOutcome::Sent
+            );
+            let (rep, _) = recv_exact_rep(bad.as_raw_fd(), 2, Duration::from_secs(2));
+            assert_eq!(rep.kind, SUP_REP_ERROR);
+        }
+        thread::sleep(Duration::from_millis(20));
+        assert!(!sup.is_finished(), "rejected pre-HELLO peer must not exit single-session supervisor");
+
+        // Authenticated VMM connects, then disconnects -> supervisor exits and unlinks socket!
+        let svc = FsService::start(
+            work.path(),
+            &FsConfig { fs_supervisor_socket: Some(sock_path.clone()), ..FsConfig::default() },
+            Arc::new(HostCallbacks::default()),
+        )
+        .expect("connect FsService");
+        assert_eq!(sup.spawn_count(), 1);
+        drop(svc);
+
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !sup.is_finished() {
+            assert!(Instant::now() < dl, "single-session FsdSupervisor did not exit after VMM disconnect");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(sup.current_fsd_pid(), 0);
+        assert!(!sock_path.exists(), "single-session exit must unlink fsd-sup.sock");
+        assert!(sup.wait().is_ok());
+    }
+
+    // 3. SEC-W3C-09: oversized 32-FD SCM_RIGHTS triggers FatalCtrunc and terminates supervisor.
+    {
+        let (tx, rx) = UnixStream::pair().expect("UnixStream::pair");
+        let pipe = PipePair::new().unwrap();
+        let hello = SupReqMsg::hello(KOSM_BUS_BAR4_FS_SIZE).to_bytes();
+        send_oversized_scm_fds(tx.as_raw_fd(), &hello, pipe.read_fd(), 32);
+        let mut buf = [0u8; SUP_MSG_BYTES];
+        let outcome = recv_msg_with_fds(rx.as_raw_fd(), &mut buf, 1).expect("recv_msg_with_fds");
+        assert!(
+            matches!(outcome, RecvMsgOutcome::FatalCtrunc),
+            "expected FatalCtrunc on 32-FD SCM_RIGHTS, got {outcome:?}"
+        );
+
+        let sock_path = work.path().join("ctrunc.sock");
+        let sup = FsdSupervisor::start(FsdSupervisorConfig {
+            socket_path: sock_path.clone(),
+            fs: FsConfig {
+                share_path: share.clone(),
+                fsd_bin: Some(mock_bin),
+                writable: true,
+                ..FsConfig::default()
+            },
+        })
+        .expect("start supervisor for ctrunc test");
+        let attacker = UnixStream::connect(&sock_path).unwrap();
+        send_oversized_scm_fds(attacker.as_raw_fd(), &hello, pipe.read_fd(), 32);
+
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !sup.is_finished() {
+            assert!(Instant::now() < dl, "FsdSupervisor did not terminate immediately on MSG_CTRUNC");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sup.exited_due_to_ctrunc());
+        assert_eq!(sup.spawn_count(), 0);
+        assert!(!sock_path.exists());
+        let err = sup.wait().expect_err("wait() must report MSG_CTRUNC error");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }
 
 #[test]

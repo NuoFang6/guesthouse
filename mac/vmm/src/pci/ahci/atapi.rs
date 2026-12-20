@@ -4,10 +4,10 @@
 //! All control responses use fixed stack buffers and all sector reads stream in bounded 64 KiB
 //! chunks directly into the validated PRDT writer (zero guest-controlled allocations).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use super::media::{CdromMedia, PrdtError, PrdtWriter};
-use super::regs::{CDROM_SECTOR_SIZE, MAX_ATAPI_TRANSFER_BYTES, STREAM_CHUNK_BYTES, port_serial_bytes};
+use super::regs::{CDROM_SECTOR_SIZE, MAX_ATAPI_TRANSFER_BYTES, port_serial_bytes};
 
 // ---------------------------------------------------------------------------
 // SCSI / MMC-5 Opcodes & Constants
@@ -82,13 +82,34 @@ pub(super) enum AtapiOutcome {
     HostBusDataError,
 }
 
+/// Validated ATAPI sector read ready to run off the vCPU MMIO thread on the AHCI worker.
+pub(super) struct PreparedRead {
+    pub(super) media: Arc<CdromMedia>,
+    pub(super) byte_offset: u64,
+    pub(super) target_bytes: usize,
+}
+
+/// Immediate or offloaded result of starting an ATAPI `PACKET` command.
+pub(super) enum AtapiExec {
+    Done(AtapiOutcome),
+    AsyncRead(PreparedRead),
+}
+
+/// Completion status returned by the AHCI worker after executing a [`PreparedRead`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum AsyncReadOutcome {
+    Good,
+    MediumReadError,
+    HostBusDataError,
+}
+
 // ---------------------------------------------------------------------------
 // Per-Port ATAPI Logical Unit State
 // ---------------------------------------------------------------------------
 
 pub(super) struct AtapiState {
     port_idx: usize,
-    media: Option<CdromMedia>,
+    media: Option<Arc<CdromMedia>>,
     sense: SenseData,
     unit_attention: Option<SenseData>,
     media_event: MediaEvent,
@@ -99,7 +120,7 @@ impl AtapiState {
     pub(super) fn new(port_idx: usize, media: Option<CdromMedia>) -> Self {
         Self {
             port_idx,
-            media,
+            media: media.map(Arc::new),
             sense: SENSE_NONE,
             unit_attention: None,
             media_event: MediaEvent::NoChange,
@@ -144,12 +165,24 @@ impl AtapiState {
     /// Swap or eject the mounted medium (called by `AhciPci::change_disc` / `eject_disc`).
     pub(super) fn swap_media(&mut self, new_media: Option<CdromMedia>, force: bool) {
         let inserted = new_media.is_some();
-        self.media = new_media;
+        self.media = new_media.map(Arc::new);
         if force {
             self.tray_locked = false;
         }
         self.unit_attention = Some(SENSE_UNIT_ATTENTION_MEDIA_CHANGED);
         self.media_event = if inserted { MediaEvent::NewMedia } else { MediaEvent::MediaRemoval };
+    }
+
+    /// Finalize sense state for a completed offloaded ATAPI sector read.
+    pub(super) fn finish_async_read(&mut self, outcome: AsyncReadOutcome) -> AtapiOutcome {
+        match outcome {
+            AsyncReadOutcome::Good => {
+                self.sense = SENSE_NONE;
+                AtapiOutcome::Good
+            }
+            AsyncReadOutcome::MediumReadError => self.fail(SENSE_MEDIUM_READ_ERROR),
+            AsyncReadOutcome::HostBusDataError => AtapiOutcome::HostBusDataError,
+        }
     }
 
     fn fail(&mut self, sense: SenseData) -> AtapiOutcome {
@@ -174,44 +207,43 @@ impl AtapiState {
     }
 
     /// Execute one 12-byte ATAPI SCSI CDB against this logical unit.
-    pub(super) fn execute(
-        &mut self,
-        cdb: &[u8; 12],
-        prdt: &mut PrdtWriter<'_>,
-        io_buf: &mut [u8; STREAM_CHUNK_BYTES],
-        rd_counter: &AtomicU64,
-    ) -> AtapiOutcome {
+    ///
+    /// Small control/metadata CDBs complete synchronously; non-zero validated `READ(10)` /
+    /// `READ(12)` sector reads return [`AtapiExec::AsyncRead`] to run on the AHCI worker thread.
+    pub(super) fn execute(&mut self, cdb: &[u8; 12], prdt: &mut PrdtWriter<'_>) -> AtapiExec {
         match cdb[0] {
-            SCSI_TEST_UNIT_READY => self.cmd_test_unit_ready(),
-            SCSI_REQUEST_SENSE => self.cmd_request_sense(cdb, prdt),
-            SCSI_INQUIRY => self.cmd_inquiry(cdb, prdt),
-            SCSI_MODE_SENSE_6 => self.cmd_mode_sense_6(cdb, prdt),
-            SCSI_MODE_SENSE_10 => self.cmd_mode_sense_10(cdb, prdt),
-            SCSI_START_STOP_UNIT => self.cmd_start_stop_unit(cdb),
-            SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL => self.cmd_prevent_allow(cdb),
-            SCSI_READ_CAPACITY_10 => self.cmd_read_capacity_10(prdt),
+            SCSI_TEST_UNIT_READY => AtapiExec::Done(self.cmd_test_unit_ready()),
+            SCSI_REQUEST_SENSE => AtapiExec::Done(self.cmd_request_sense(cdb, prdt)),
+            SCSI_INQUIRY => AtapiExec::Done(self.cmd_inquiry(cdb, prdt)),
+            SCSI_MODE_SENSE_6 => AtapiExec::Done(self.cmd_mode_sense_6(cdb, prdt)),
+            SCSI_MODE_SENSE_10 => AtapiExec::Done(self.cmd_mode_sense_10(cdb, prdt)),
+            SCSI_START_STOP_UNIT => AtapiExec::Done(self.cmd_start_stop_unit(cdb)),
+            SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL => AtapiExec::Done(self.cmd_prevent_allow(cdb)),
+            SCSI_READ_CAPACITY_10 => AtapiExec::Done(self.cmd_read_capacity_10(prdt)),
             SCSI_READ_10 => {
                 let lba = u64::from(u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]));
                 let blocks = u64::from(u16::from_be_bytes([cdb[7], cdb[8]]));
-                self.cmd_read_sectors(lba, blocks, prdt, io_buf, rd_counter)
+                self.prepare_read_sectors(lba, blocks, prdt)
             }
             SCSI_READ_12 => {
                 let lba = u64::from(u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]));
                 let blocks = u64::from(u32::from_be_bytes([cdb[6], cdb[7], cdb[8], cdb[9]]));
-                self.cmd_read_sectors(lba, blocks, prdt, io_buf, rd_counter)
+                self.prepare_read_sectors(lba, blocks, prdt)
             }
-            SCSI_SEEK_10 => self.cmd_seek_10(cdb),
+            SCSI_SEEK_10 => AtapiExec::Done(self.cmd_seek_10(cdb)),
             SCSI_SYNCHRONIZE_CACHE_10 => {
                 self.sense = SENSE_NONE;
-                AtapiOutcome::Good
+                AtapiExec::Done(AtapiOutcome::Good)
             }
-            SCSI_READ_TOC => self.cmd_read_toc(cdb, prdt),
-            SCSI_GET_CONFIGURATION => self.cmd_get_configuration(cdb, prdt),
-            SCSI_GET_EVENT_STATUS_NOTIFICATION => self.cmd_get_event_status_notification(cdb, prdt),
-            SCSI_READ_DISC_INFO => self.cmd_read_disc_info(cdb, prdt),
-            SCSI_READ_TRACK_INFO => self.cmd_read_track_info(cdb, prdt),
-            SCSI_MECHANISM_STATUS => self.cmd_mechanism_status(cdb, prdt),
-            _ => self.fail(SENSE_ILLEGAL_OPCODE),
+            SCSI_READ_TOC => AtapiExec::Done(self.cmd_read_toc(cdb, prdt)),
+            SCSI_GET_CONFIGURATION => AtapiExec::Done(self.cmd_get_configuration(cdb, prdt)),
+            SCSI_GET_EVENT_STATUS_NOTIFICATION => {
+                AtapiExec::Done(self.cmd_get_event_status_notification(cdb, prdt))
+            }
+            SCSI_READ_DISC_INFO => AtapiExec::Done(self.cmd_read_disc_info(cdb, prdt)),
+            SCSI_READ_TRACK_INFO => AtapiExec::Done(self.cmd_read_track_info(cdb, prdt)),
+            SCSI_MECHANISM_STATUS => AtapiExec::Done(self.cmd_mechanism_status(cdb, prdt)),
+            _ => AtapiExec::Done(self.fail(SENSE_ILLEGAL_OPCODE)),
         }
     }
 
@@ -452,77 +484,43 @@ impl AtapiState {
         self.write_response(prdt, &buf, buf.len())
     }
 
-    fn cmd_read_sectors(
-        &mut self,
-        lba: u64,
-        blocks: u64,
-        prdt: &mut PrdtWriter<'_>,
-        io_buf: &mut [u8; STREAM_CHUNK_BYTES],
-        rd_counter: &AtomicU64,
-    ) -> AtapiOutcome {
+    fn prepare_read_sectors(&mut self, lba: u64, blocks: u64, prdt: &PrdtWriter<'_>) -> AtapiExec {
         if let Some(ua) = self.check_unit_attention() {
-            return ua;
+            return AtapiExec::Done(ua);
         }
         let Some(ref media) = self.media else {
-            return self.fail(SENSE_NOT_READY_NO_MEDIA);
+            return AtapiExec::Done(self.fail(SENSE_NOT_READY_NO_MEDIA));
         };
         let total_sectors = media.sector_count();
         if total_sectors == 0 {
-            return self.fail(SENSE_NOT_READY_NO_MEDIA);
+            return AtapiExec::Done(self.fail(SENSE_NOT_READY_NO_MEDIA));
         }
         if blocks == 0 {
             self.sense = SENSE_NONE;
-            return AtapiOutcome::Good;
+            return AtapiExec::Done(AtapiOutcome::Good);
         }
         let Some(end_lba) = lba.checked_add(blocks) else {
-            return self.fail(SENSE_LBA_OUT_OF_RANGE);
+            return AtapiExec::Done(self.fail(SENSE_LBA_OUT_OF_RANGE));
         };
         if end_lba > total_sectors {
-            return self.fail(SENSE_LBA_OUT_OF_RANGE);
+            return AtapiExec::Done(self.fail(SENSE_LBA_OUT_OF_RANGE));
         }
         let Some(total_bytes_u64) = blocks.checked_mul(CDROM_SECTOR_SIZE as u64) else {
-            return self.fail(SENSE_INVALID_FIELD_IN_CDB);
+            return AtapiExec::Done(self.fail(SENSE_INVALID_FIELD_IN_CDB));
         };
         if total_bytes_u64 > MAX_ATAPI_TRANSFER_BYTES as u64 {
-            return self.fail(SENSE_INVALID_FIELD_IN_CDB);
+            return AtapiExec::Done(self.fail(SENSE_INVALID_FIELD_IN_CDB));
         }
-        let Some(mut byte_offset) = lba.checked_mul(CDROM_SECTOR_SIZE as u64) else {
-            return self.fail(SENSE_LBA_OUT_OF_RANGE);
+        let Some(byte_offset) = lba.checked_mul(CDROM_SECTOR_SIZE as u64) else {
+            return AtapiExec::Done(self.fail(SENSE_LBA_OUT_OF_RANGE));
         };
 
         let target_bytes = (total_bytes_u64 as usize).min(prdt.remaining_capacity());
-        let mut remaining = target_bytes;
-        let mut transferred: u64 = 0;
-
-        while remaining > 0 {
-            let chunk_len = remaining.min(io_buf.len());
-            if media.read_at(byte_offset, &mut io_buf[..chunk_len]).is_err() {
-                if transferred > 0 {
-                    rd_counter.fetch_add(transferred, Ordering::Relaxed);
-                }
-                return self.fail(SENSE_MEDIUM_READ_ERROR);
-            }
-            match prdt.write(&io_buf[..chunk_len]) {
-                Ok(0) => break,
-                Ok(written) => {
-                    transferred = transferred.saturating_add(written as u64);
-                    byte_offset = byte_offset.saturating_add(written as u64);
-                    remaining = remaining.saturating_sub(written);
-                }
-                Err(PrdtError::HostBusDataError) => {
-                    if transferred > 0 {
-                        rd_counter.fetch_add(transferred, Ordering::Relaxed);
-                    }
-                    return AtapiOutcome::HostBusDataError;
-                }
-            }
+        if target_bytes == 0 {
+            self.sense = SENSE_NONE;
+            return AtapiExec::Done(AtapiOutcome::Good);
         }
-
-        if transferred > 0 {
-            rd_counter.fetch_add(transferred, Ordering::Relaxed);
-        }
-        self.sense = SENSE_NONE;
-        AtapiOutcome::Good
+        AtapiExec::AsyncRead(PreparedRead { media: Arc::clone(media), byte_offset, target_bytes })
     }
 
     fn cmd_seek_10(&mut self, cdb: &[u8; 12]) -> AtapiOutcome {

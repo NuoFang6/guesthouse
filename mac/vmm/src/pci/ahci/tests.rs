@@ -4,16 +4,20 @@
 //! and untrusted guest DMA validation.
 
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
 use super::regs::*;
-use super::{AhciConfig, AhciPci, CdromMedia};
+use super::{AhciConfig, AhciPci, CdromMedia, DiscError};
 use crate::gic::{FakeIrqSink, IrqEvent};
 use crate::layout::{GICM_DOORBELL_IPA, INTID_PCIE_INTA, MSI_INTID_BASE, RAM_BASE};
 use crate::mem::GuestMemory;
@@ -125,16 +129,15 @@ impl AhciHarness {
         );
     }
 
-    /// Program slot `slot` on `port` with an H2D FIS, optional ATAPI CDB, and PRDT descriptors,
-    /// issue `PxCI`, and return `(px_is, px_tfd, prdbc)`.
-    pub(super) fn submit_cmd(
+    /// Program slot `slot` on `port` and issue `PxCI` without waiting for async completion.
+    pub(super) fn submit_cmd_nowait(
         &self,
         port: usize,
         slot: u32,
         cfis: &[u8; 20],
         cdb: Option<&[u8; 12]>,
         prds: &[(u64, usize, bool)],
-    ) -> (u32, u32, u32) {
+    ) -> u64 {
         let clb = Self::clb_for(port);
         let ct = Self::ct_for(port) + u64::from(slot) * 0x200;
         let hdr_gpa = clb + u64::from(slot) * 32;
@@ -167,8 +170,29 @@ impl AhciHarness {
         self.write32(Self::port_off(port, PORT_IS), u32::MAX);
         self.write32(REG_IS, 1u32 << port);
         self.write32(Self::port_off(port, PORT_CI), 1u32 << slot);
+        hdr_gpa
+    }
 
-        assert_eq!(self.read32(Self::port_off(port, PORT_CI)) & (1u32 << slot), 0);
+    pub(super) fn wait_slot_done(&self, port: usize, slot: u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (self.read32(Self::port_off(port, PORT_CI)) & (1u32 << slot)) != 0 {
+            assert!(Instant::now() < deadline, "timed out waiting for AHCI port {port} slot {slot}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Program slot `slot` on `port` with an H2D FIS, optional ATAPI CDB, and PRDT descriptors,
+    /// issue `PxCI`, wait for completion, and return `(px_is, px_tfd, prdbc)`.
+    pub(super) fn submit_cmd(
+        &self,
+        port: usize,
+        slot: u32,
+        cfis: &[u8; 20],
+        cdb: Option<&[u8; 12]>,
+        prds: &[(u64, usize, bool)],
+    ) -> (u32, u32, u32) {
+        let hdr_gpa = self.submit_cmd_nowait(port, slot, cfis, cdb, prds);
+        self.wait_slot_done(port, slot);
         let px_is = self.read32(Self::port_off(port, PORT_IS));
         let px_tfd = self.read32(Self::port_off(port, PORT_TFD));
         let prdbc = self.mem.read_u32_le(hdr_gpa + 4).expect("read prdbc");
@@ -728,4 +752,116 @@ fn wide_mmio_subdword_rw1c_max_prdt_and_pci_device_reset() {
     h.start_port(0, false);
     let (is_tur, _, _, _) = h.issue_atapi(0, [0u8; 12], 0, false);
     assert_eq!(is_tur & PXIS_TFES, 0);
+}
+
+#[test]
+fn async_atapi_read_offloads_mmio_synchronizes_change_disc_fd_and_joins_on_reset_and_drop() {
+    let h = AhciHarness::new(&[Some(("disc-a.iso", 4 * 2048, 0x22)), Some(("disc-b.iso", 2 * 2048, 0x88))]);
+    h.start_port(0, true);
+    h.start_port(1, true);
+    let _ = h.irq.take_events();
+
+    // 1. CdromMedia::from_fd validates regular readable files and rejects sockets / write-only FDs.
+    let (sock_a, _sock_b) = UnixStream::pair().unwrap();
+    assert!(CdromMedia::from_fd(OwnedFd::from(sock_a)).is_err());
+    let wo_path = h._dir.path().join("writeonly.iso");
+    let wo_file = OpenOptions::new().write(true).create(true).truncate(true).open(&wo_path).unwrap();
+    assert!(CdromMedia::from_fd(OwnedFd::from(wo_file)).is_err());
+
+    // 2. Install a barrier hook in the worker so the READ(10) stays paused in flight.
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let entered_w = Arc::clone(&entered);
+    let release_w = Arc::clone(&release);
+    h.ahci.set_read_hook(Some(Arc::new(move || {
+        entered_w.wait();
+        release_w.wait();
+    })));
+
+    let mut cfis = [0u8; 20];
+    cfis[0] = FIS_TYPE_REG_H2D;
+    cfis[1] = H2D_FLAG_CMD;
+    cfis[2] = ATA_CMD_PACKET;
+    cfis[3] = 0x01; // DMA
+    let mut r10 = [0u8; 12];
+    r10[0] = 0x28;
+    r10[8] = 2;
+
+    // MMIO write to PxCI must return immediately without blocking on ISO file I/O.
+    let t0 = Instant::now();
+    let hdr_gpa = h.submit_cmd_nowait(0, 0, &cfis, Some(&r10), &[(DATA_BASE_P0, 4096, true)]);
+    assert!(t0.elapsed() < Duration::from_millis(100), "PxCI write blocked on ATAPI read");
+    entered.wait();
+
+    // While Port 0's read is parked in flight:
+    // - PxCI bit 0 stays set
+    // - MMIO reads and Port 1 metadata CDBs stay responsive (zero deadlock!)
+    assert_ne!(h.read32(AhciHarness::port_off(0, PORT_CI)) & 1, 0);
+    assert_eq!(h.read32(REG_VS), AHCI_VERSION_1_3_1);
+    let mut inq = [0u8; 12];
+    inq[0] = 0x12;
+    inq[4] = 36;
+    let (is1, _, prdbc1, _) = h.issue_atapi(1, inq, 36, true);
+    assert_eq!((is1 & PXIS_TFES, prdbc1), (0, 36));
+
+    // Spawn concurrent `change_disc_fd` on Port 0 while the read is in flight; it must wait cleanly.
+    let new_iso = write_pattern_iso(&h._dir, "disc-c.iso", 4 * 2048, 0x99);
+    let new_fd = OwnedFd::from(File::open(&new_iso).unwrap());
+    let ahci_swap = Arc::clone(&h.ahci);
+    let swap_handle = thread::spawn(move || ahci_swap.change_disc_fd(new_fd, true));
+    thread::sleep(Duration::from_millis(15));
+    assert!(!swap_handle.is_finished(), "change_disc_fd must synchronize with in-flight read");
+
+    // Release the in-flight read -> completes with Disc A bytes, clears PxCI, fires IRQ, then swap finishes!
+    h.ahci.set_read_hook(None);
+    release.wait();
+    swap_handle.join().unwrap().expect("change_disc_fd must succeed after in-flight read");
+
+    assert_eq!(h.read32(AhciHarness::port_off(0, PORT_CI)) & 1, 0);
+    assert_eq!(h.mem.read_u32_le(hdr_gpa + 4).unwrap(), 4096);
+    let mut old_buf = [0u8; 4];
+    h.mem.read_bytes(DATA_BASE_P0, &mut old_buf).unwrap();
+    assert_eq!(old_buf[0], 0x22, "in-flight read must return pre-swap ISO bytes");
+    assert_ne!(h.read32(AhciHarness::port_off(0, PORT_IS)) & (PXIS_PRCS | PXIS_DHRS), 0);
+    assert!(!h.irq.take_events().is_empty());
+
+    // Consume Unit Attention from swap and verify subsequent async read serves Disc C bytes.
+    let (is_ua, _, _, _) = h.issue_atapi(0, [0u8; 12], 0, false);
+    assert_ne!(is_ua & PXIS_TFES, 0);
+    assert_eq!(h.request_sense(0), (0x06, 0x28, 0x00));
+
+    let mut r1 = [0u8; 12];
+    r1[0] = 0x28;
+    r1[8] = 1;
+    let (is_new, _, n_new, buf_new) = h.issue_atapi(0, r1, 2048, true);
+    assert_eq!((is_new & PXIS_TFES, n_new, buf_new[0]), (0, 2048, 0x99));
+
+    // Locked tray check returns DiscError::TrayLocked on non-forced change_disc_fd.
+    let mut lock_cdb = [0u8; 12];
+    lock_cdb[0] = 0x1e;
+    lock_cdb[4] = 0x01;
+    let _ = h.issue_atapi(0, lock_cdb, 0, false);
+    let fd_locked = OwnedFd::from(File::open(&new_iso).unwrap());
+    assert_eq!(h.ahci.change_disc_fd(fd_locked, false), Err(DiscError::TrayLocked));
+
+    // Reset + Drop with worker active cleanly joins without hanging or stale completions.
+    let ent2 = Arc::new(Barrier::new(2));
+    let rel2 = Arc::new(Barrier::new(2));
+    let ent2_w = Arc::clone(&ent2);
+    let rel2_w = Arc::clone(&rel2);
+    h.ahci.set_read_hook(Some(Arc::new(move || {
+        ent2_w.wait();
+        rel2_w.wait();
+    })));
+    let _ = h.submit_cmd_nowait(0, 0, &cfis, Some(&r1), &[(DATA_BASE_P0, 2048, false)]);
+    ent2.wait();
+    h.ahci.set_read_hook(None);
+    let ahci_reset = Arc::clone(&h.ahci);
+    let reset_t = thread::spawn(move || ahci_reset.reset());
+    thread::sleep(Duration::from_millis(10));
+    rel2.wait();
+    reset_t.join().unwrap();
+    assert_eq!(h.read32(AhciHarness::port_off(0, PORT_CI)), 0);
+    assert_eq!(h.read32(AhciHarness::port_off(0, PORT_IS)), 0);
+    drop(h);
 }

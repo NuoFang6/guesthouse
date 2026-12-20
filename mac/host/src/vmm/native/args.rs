@@ -22,6 +22,8 @@ struct DiskSpecArg<'a> {
 pub const VMM_ACPI_ENV: &str = "GUESTHOUSE_VMM_ACPI";
 /// Environment variable selecting `guesthouse-vmm`'s built-in TPM 2.0 backend instead of `swtpm` (`1` enables).
 pub const VMM_TPM_BUILTIN_ENV: &str = "GUESTHOUSE_VMM_TPM_BUILTIN";
+/// Debug-only environment variable controlling Seatbelt confinement (`off` disables in debug builds).
+const JAIL_ENV: &str = "GUESTHOUSE_JAIL";
 /// Profil B PCI slot (`00:06.0`/`00:06.1`) used by Windows (`ruxnwddm`) on native `guesthouse-vmm`.
 pub const WINDOWS_PVG_SLOT: &str = "0x06";
 /// Profil B PCI slot (`00:10.0`/`00:10.1`) used by Linux on native `guesthouse-vmm`.
@@ -29,20 +31,24 @@ pub const LINUX_PVG_SLOT: &str = "0x10";
 /// SMBIOS Type 11 OEM string telling Linux cloud-init to read the NoCloud seed disc.
 const NOCLOUD_SMBIOS_OEM: &str = "ds=nocloud";
 
+fn dev_env(name: &str) -> Option<String> {
+    crate::environment::development(name)?.into_string().ok()
+}
+
 fn env_flag_enabled(raw: Option<&str>) -> bool {
     matches!(raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "on" | "yes"))
 }
 
 /// Returns whether `GUESTHOUSE_VMM_TPM_BUILTIN` explicitly requests built-in TPM 2.0 emulation.
 pub fn tpm_builtin_from_env() -> bool {
-    env_flag_enabled(std::env::var(VMM_TPM_BUILTIN_ENV).ok().as_deref())
+    env_flag_enabled(dev_env(VMM_TPM_BUILTIN_ENV).as_deref())
 }
 
 /// Returns whether native `guesthouse-vmm` should attach the Kosm-Bus Profil B PCIe hub
 /// (`00:10.1` on Linux, `00:06.1` on Windows). Enabled by default for Linux and Windows;
-/// opt-out via `GUESTHOUSE_KOSM_BUS=0`.
+/// opt-out via `GUESTHOUSE_KOSM_BUS=0` in debug builds.
 pub fn kosm_bus_for(kind: &str) -> bool {
-    kosm_bus_for_with_override(kind, std::env::var(launch::KOSM_BUS_ENV).ok().as_deref())
+    kosm_bus_for_with_override(kind, dev_env(launch::KOSM_BUS_ENV).as_deref())
 }
 
 pub(crate) fn kosm_bus_for_with_override(kind: &str, env_override: Option<&str>) -> bool {
@@ -101,6 +107,7 @@ pub(crate) struct NativeArgsEnv<'a> {
     pub hostmem_env: Option<&'a str>,
     pub acpi_env: Option<&'a str>,
     pub tpm_builtin_env: Option<&'a str>,
+    pub jail_env: Option<&'a str>,
     pub helpers: NativeHelperSockets<'a>,
 }
 
@@ -124,9 +131,10 @@ pub fn command_args_with_helpers(
     helpers: NativeHelperSockets<'_>,
 ) -> Vec<String> {
     let host_ram_mb = crate::telemetry::host_total_memory_bytes() / (1024 * 1024);
-    let hostmem_env = std::env::var(launch::HOSTMEM_ENV).ok();
-    let acpi_env = std::env::var(VMM_ACPI_ENV).ok();
-    let tpm_builtin_env = std::env::var(VMM_TPM_BUILTIN_ENV).ok();
+    let hostmem_env = dev_env(launch::HOSTMEM_ENV);
+    let acpi_env = dev_env(VMM_ACPI_ENV);
+    let tpm_builtin_env = dev_env(VMM_TPM_BUILTIN_ENV);
+    let jail_env = dev_env(JAIL_ENV);
     command_args_with_env(
         launch,
         run_dir,
@@ -137,6 +145,7 @@ pub fn command_args_with_helpers(
             hostmem_env: hostmem_env.as_deref(),
             acpi_env: acpi_env.as_deref(),
             tpm_builtin_env: tpm_builtin_env.as_deref(),
+            jail_env: jail_env.as_deref(),
             helpers,
         },
     )
@@ -161,6 +170,7 @@ pub(crate) fn command_args_with_host_ram(
             hostmem_env,
             acpi_env: None,
             tpm_builtin_env: None,
+            jail_env: None,
             helpers: NativeHelperSockets::default(),
         },
     )
@@ -285,6 +295,12 @@ pub(crate) fn command_args_with_env(
         }
         let mtu = if kosm_net_active { launch::KOSM_BUS_DEFAULT_NET_MTU } else { 1500 };
         push("--mtu", mtu.to_string());
+        // Split NAT helper applies to both Kosm-Net and default virtio-net-pci (Linux & Windows).
+        if launch.network.mode == crate::network::NetworkMode::Nat
+            && let Some(net_sock) = env.helpers.net
+        {
+            push("--net-helper-sock", net_sock.display().to_string());
+        }
     }
 
     if linux {
@@ -395,20 +411,27 @@ pub(crate) fn command_args_with_env(
         if kosm_net_active {
             push("--net-queues", launch::KOSM_BUS_DEFAULT_NET_QUEUES.to_string());
             push("--net-host-loopback", "0".to_owned());
-            if let Some(net_sock) = env.helpers.net {
-                push("--net-helper-sock", net_sock.display().to_string());
-            }
         }
         if kosm_audio_active {
             push("--audio-rate", launch::KOSM_BUS_DEFAULT_AUDIO_RATE.to_string());
             push("--audio-channels", launch::KOSM_BUS_DEFAULT_AUDIO_CHANNELS.to_string());
             push("--audio-volume", launch::KOSM_BUS_DEFAULT_AUDIO_VOLUME.to_string());
             push("--audio-muted", "0".to_owned());
+            // Gate microphone capture strictly on Kosm-Audio being enabled (`launch.sound`).
             push("--audio-capture", "1".to_owned());
             if let Some(audio_sock) = env.helpers.audio {
                 push("--audio-helper-sock", audio_sock.display().to_string());
             }
         }
+    }
+
+    let helpers_cover_all = (launch.network.mode == crate::network::NetworkMode::None
+        || env.helpers.net.is_some())
+        && (fs_share.is_none() || env.helpers.fs.is_some())
+        && (!kosm_audio_active || env.helpers.audio.is_some());
+    let jail_off = env.jail_env.is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
+    if helpers_cover_all && !jail_off {
+        push("--require-sandbox", "1".to_owned());
     }
 
     args

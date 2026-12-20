@@ -270,6 +270,12 @@ fn recv_exact_reply(sock_fd: RawFd, deadline: Instant) -> io::Result<AsupRepMsg>
         }
         match recv_msg_with_fds(sock_fd, &mut rx_buf[rx_used..], 0)? {
             RecvMsgOutcome::WouldBlock => continue,
+            RecvMsgOutcome::FatalCtrunc => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SCM_RIGHTS control data truncated from audio helper (MSG_CTRUNC)",
+                ));
+            }
             RecvMsgOutcome::Eof => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,

@@ -393,7 +393,6 @@ impl WakePipe {
     }
 
     pub(super) fn drain(&self) {
-        self.notified.store(false, Ordering::Release);
         let mut buf = [0u8; 64];
         loop {
             // SAFETY: non-blocking read into valid stack buffer.
@@ -402,6 +401,10 @@ impl WakePipe {
                 break;
             }
         }
+        // Clear `notified` AFTER draining the pipe with SeqCst ordering so any concurrent
+        // `wake()` either sees `false` and writes a fresh byte, or already updated state
+        // visible to the caller's post-drain check.
+        self.notified.store(false, Ordering::SeqCst);
     }
 }
 

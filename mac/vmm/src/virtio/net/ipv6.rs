@@ -92,10 +92,7 @@ fn build_ipv6_icmp_buf(
 
 impl NetStack {
     pub(super) fn is_ipv6_egress_blocked(&mut self, dst: Ipv6Addr) -> bool {
-        if dst == GATEWAY_IPV6 || dst == GATEWAY_IPV6_LL {
-            return !self.egress.host_loopback();
-        }
-        if dst == DNS_IPV6 || dst == GUEST_IPV6_PREFIX || self.guest_ipv6 == Some(dst) {
+        if self.guest_ipv6 == Some(dst) {
             return true;
         }
         self.egress.is_blocked_v6(dst)

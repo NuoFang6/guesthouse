@@ -5,6 +5,7 @@
 //! Operates strictly unprivileged (zero Apple restricted entitlements, no `vmnet.framework`)
 //! on a dedicated `kosm-net-io` worker thread outside QEMU's main event loop.
 
+pub mod bridge;
 mod dhcp_dns;
 pub mod egress;
 mod gso;
@@ -14,6 +15,10 @@ mod helper_proto;
 mod nat;
 mod ring;
 
+pub use bridge::NetHelperFrameBridge;
+
+#[cfg(test)]
+mod helper_test_support;
 #[cfg(test)]
 mod helper_tests;
 #[cfg(test)]
@@ -291,7 +296,9 @@ impl NetService {
         let bound_hostfwd_ports = prepared.bound_hostfwd_ports;
         let engine = prepared.engine;
 
-        let worker = thread::Builder::new().name("kosm-net-io".to_owned()).spawn(move || engine.run())?;
+        let worker = thread::Builder::new().name("kosm-net-io".to_owned()).spawn(move || {
+            let _ = engine.run();
+        })?;
 
         Ok(Self {
             shm: init.shm,

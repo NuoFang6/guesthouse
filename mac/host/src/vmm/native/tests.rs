@@ -1,15 +1,57 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 use super::*;
 use crate::launch::{self, DiskFlush, KosmBusServices, Launch, ShareWay, SharedFolder};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+fn recv_line_and_fd(stream: &UnixStream) -> (String, Option<OwnedFd>) {
+    let mut data = Vec::new();
+    let mut received_fd: Option<OwnedFd> = None;
+    let mut chunk = [0u8; 4096];
+    let mut control = [0u64; 8];
+    // SAFETY: `CMSG_SPACE` is a pure size calculation on a constant.
+    let room = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
+    debug_assert!(room <= std::mem::size_of_val(&control));
+
+    while !data.contains(&b'\n') {
+        let mut iov = libc::iovec { iov_base: chunk.as_mut_ptr().cast(), iov_len: chunk.len() };
+        // SAFETY: zeroed `msghdr` populated with valid `chunk` and `control` buffers.
+        let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        hdr.msg_iov = &raw mut iov;
+        hdr.msg_iovlen = 1;
+        hdr.msg_control = control.as_mut_ptr().cast();
+        hdr.msg_controllen = room as _;
+
+        // SAFETY: `stream` is a live Unix socket and `hdr` references valid buffers.
+        let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &raw mut hdr, 0) };
+        if n <= 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n as usize]);
+        // SAFETY: walking kernel-populated cmsg headers within `control`.
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&raw const hdr);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let fd = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>());
+                    received_fd = Some(OwnedFd::from_raw_fd(fd));
+                }
+                cmsg = libc::CMSG_NXTHDR(&raw const hdr, cmsg);
+            }
+        }
+    }
+    (String::from_utf8(data).unwrap(), received_fd)
+}
 
 #[test]
 fn native_control_handles_full_json_rpc_surface_over_unix_socket() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let sock = dir.path().join("vmm.sock");
+    let demo_iso = dir.path().join("demo.iso");
+    std::fs::write(&demo_iso, b"demo-iso-bytes").unwrap();
     let listener = UnixListener::bind(&sock).unwrap();
 
     #[derive(Default)]
@@ -29,9 +71,8 @@ fn native_control_handles_full_json_rpc_surface_over_unix_socket() {
     let server = thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            let (line, fd) = recv_line_and_fd(&stream);
+            if line.is_empty() {
                 continue;
             }
             let req: Value = serde_json::from_str(&line).unwrap();
@@ -67,6 +108,11 @@ fn native_control_handles_full_json_rpc_surface_over_unix_socket() {
                     let force = req["force"].as_bool().unwrap_or(false);
                     if st.locked && !force {
                         json!({"ok": false, "locked": true, "error": "tray is locked"})
+                    } else if req["use_fd"].as_bool() == Some(true) {
+                        let mut text = String::new();
+                        File::from(fd.expect("SCM_RIGHTS fd")).read_to_string(&mut text).unwrap();
+                        st.disc = Some(text);
+                        json!({"ok": true})
                     } else {
                         st.disc = req["path"].as_str().map(str::to_owned);
                         json!({"ok": true})
@@ -104,8 +150,8 @@ fn native_control_handles_full_json_rpc_surface_over_unix_socket() {
     assert_eq!(ctrl.audio_mixer(None).unwrap(), Output::Mixer { level: 80, muted: false });
     assert_eq!(ctrl.audio_mixer(Some((45, true))).unwrap(), Output::Mixer { level: 45, muted: true });
 
-    ctrl.change_disc(Some("/tmp/demo.iso"), false).unwrap();
-    assert_eq!(state.lock().unwrap().disc.as_deref(), Some("/tmp/demo.iso"));
+    ctrl.change_disc(Some(demo_iso.to_str().unwrap()), false).unwrap();
+    assert_eq!(state.lock().unwrap().disc.as_deref(), Some("demo-iso-bytes"));
     state.lock().unwrap().locked = true;
     assert_eq!(ctrl.change_disc(None, false).unwrap_err(), DISC_LOCKED);
     ctrl.ask_guest_to_eject().unwrap();
@@ -114,17 +160,21 @@ fn native_control_handles_full_json_rpc_surface_over_unix_socket() {
     ctrl.quit().unwrap();
     server.join().unwrap();
     let ops = &state.lock().unwrap().ops;
-    assert!(ops.contains(&"status".to_string()));
-    assert!(ops.contains(&"stop".to_string()));
-    assert!(ops.contains(&"cont".to_string()));
-    assert!(ops.contains(&"powerdown".to_string()));
-    assert!(ops.contains(&"reset".to_string()));
-    assert!(ops.contains(&"send_key".to_string()));
-    assert!(ops.contains(&"blockstats".to_string()));
-    assert!(ops.contains(&"audio_mixer".to_string()));
-    assert!(ops.contains(&"disc_change".to_string()));
-    assert!(ops.contains(&"disc_eject".to_string()));
-    assert!(ops.contains(&"quit".to_string()));
+    for expected in [
+        "status",
+        "stop",
+        "cont",
+        "powerdown",
+        "reset",
+        "send_key",
+        "blockstats",
+        "audio_mixer",
+        "disc_change",
+        "disc_eject",
+        "quit",
+    ] {
+        assert!(ops.iter().any(|op| op == expected), "missing op {expected} in {ops:?}");
+    }
 }
 
 #[test]
@@ -268,6 +318,34 @@ fn flag_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
     out
 }
 
+fn assert_no_duplicate_flags(args: &[String]) {
+    assert_eq!(args.len() % 2, 0, "all flags take one value: {args:?}");
+    let repeatable = ["--disk", "--disk-spec", "--hostfwd", "--fw-cfg", "--net-guestfwd", "--smbios-oem"];
+    let mut seen = std::collections::HashSet::new();
+    for pair in args.as_chunks::<2>().0 {
+        if !repeatable.contains(&pair[0].as_str()) {
+            assert!(seen.insert(pair[0].as_str()), "duplicate flag {}: {args:?}", pair[0]);
+        }
+    }
+}
+
+fn assert_flags(args: &[String], expected: &str) {
+    for spec in expected.split_whitespace() {
+        let (flag, val) = spec.split_once('=').expect("flag=val");
+        assert_eq!(flag_values(args, flag), [val], "flag {flag} in {args:?}");
+    }
+}
+
+fn assert_absent(args: &[String], flags: &[&str]) {
+    for &flag in flags {
+        assert!(flag_values(args, flag).is_empty(), "unexpected {flag} in {args:?}");
+    }
+}
+
+fn env_32g(helpers: NativeHelperSockets<'_>) -> NativeArgsEnv<'_> {
+    NativeArgsEnv { host_ram_mb: 32 * 1024, helpers, ..Default::default() }
+}
+
 #[test]
 fn command_args_emits_full_linux_desktop_kosm_bus_pvg_balloon_and_ram_swap_contract() {
     let launch = linux_desktop_launch();
@@ -278,40 +356,27 @@ fn command_args_emits_full_linux_desktop_kosm_bus_pvg_balloon_and_ram_swap_contr
     // 16 GiB Mac guardrail caps auto BAR 2 hostmem to 1024 MiB.
     let args =
         command_args_with_host_ram(&launch, run_dir, Some(fsd), all, launch::COMPACT_HOST_RAM_MB, None);
-    assert_eq!(args.len() % 2, 0, "all flags take one value: {args:?}");
-
-    // Verify zero duplicate single-valued flags.
-    let repeatable = ["--disk", "--disk-spec", "--hostfwd", "--fw-cfg", "--net-guestfwd", "--smbios-oem"];
-    let mut seen = std::collections::HashSet::new();
-    for pair in args.as_chunks::<2>().0 {
-        if !repeatable.contains(&pair[0].as_str()) {
-            assert!(seen.insert(pair[0].as_str()), "duplicate flag {}: {args:?}", pair[0]);
-        }
-    }
-
-    assert_eq!(flag_values(&args, "--guest"), ["linux"]);
-    assert_eq!(flag_values(&args, "--acpi"), ["0"]);
-    assert_eq!(flag_values(&args, "--smbios"), ["1"]);
-    assert!(flag_values(&args, "--smbios-oem").is_empty());
-    assert_eq!(flag_values(&args, "--run-dir"), ["/s/Run/fed"]);
-    assert_eq!(flag_values(&args, "--cpus"), ["6"]);
-    assert_eq!(flag_values(&args, "--memory-mb"), ["8192"]);
-    assert_eq!(flag_values(&args, "--code"), ["/fw/edk2-aarch64-code.fd"]);
-    assert_eq!(flag_values(&args, "--vars"), ["/vm/vars.fd"]);
+    assert_no_duplicate_flags(&args);
+    assert_flags(
+        &args,
+        "--guest=linux --acpi=0 --smbios=1 --run-dir=/s/Run/fed --cpus=6 --memory-mb=8192 \
+         --code=/fw/edk2-aarch64-code.fd --vars=/vm/vars.fd --disk-controller=virtio --disk-serial=win0 \
+         --disk-queues=4 --disk-flush=full --disk-nocache=0 --ram-swap-mb=2048 --mac=52:54:00:ab:cd:ef \
+         --mtu=32768 --tso=1 --balloon=1 --console-log=/s/Run/fed/serial.log \
+         --vmm-sock=/s/Run/fed/vmm.sock --pid-file=/s/Run/fed/vmm.pid --pvg-slot=0x10 \
+         --pvg-socket=/s/Run/fed/host.sock --pvg-rom=/fw/kosmfb.rom --pvg-hostmem-mb=1024 \
+         --pvg-kosm-only=1 --kosm-bus=input+stream+fs+net+audio --fs-path=/Users/alex/Work \
+         --fs-bin=/helpers/guesthouse-fsd --fs-tag=guesthouse-fs --fs-writable=1 --fs-project=1 \
+         --fs-noflush=0 --fs-quarantine=1 --fs-cache-ms=1000 --net-queues=2 --net-host-loopback=0 \
+         --audio-rate=48000 --audio-channels=2 --audio-volume=204 --audio-muted=0 --audio-capture=1",
+    );
+    assert_absent(&args, &["--smbios-oem", "--tpm-socket", "--tpm-builtin", "--net-guestfwd"]);
     assert_eq!(flag_values(&args, "--disk"), ["/vm/disk.img", "/vm/data1.img"]);
     assert_eq!(
         flag_values(&args, "--disk-spec"),
         [r#"{"path":"/vm/data2.img","read_only":true,"controller":"nvme","serial":"extra2"}"#]
     );
-    assert_eq!(flag_values(&args, "--disk-controller"), ["virtio"]);
-    assert_eq!(flag_values(&args, "--disk-serial"), ["win0"]);
-    assert_eq!(flag_values(&args, "--disk-queues"), ["4"]);
-    assert_eq!(flag_values(&args, "--disk-flush"), ["full"]);
-    assert_eq!(flag_values(&args, "--disk-nocache"), ["0"]);
-    assert_eq!(flag_values(&args, "--ram-swap-mb"), ["2048"]);
-    assert_eq!(flag_values(&args, "--mac"), ["52:54:00:ab:cd:ef"]);
     assert_eq!(flag_values(&args, "--hostfwd"), ["tcp:2222:22", "udp:5353:5353"]);
-    assert_eq!(flag_values(&args, "--mtu"), ["32768"]);
     assert_eq!(
         flag_values(&args, "--fw-cfg"),
         [
@@ -322,39 +387,6 @@ fn command_args_emits_full_linux_desktop_kosm_bus_pvg_balloon_and_ram_swap_contr
             "opt/com.ruxn.guesthouse/share=guesthouse-fs-rw",
         ]
     );
-    assert_eq!(flag_values(&args, "--tso"), ["1"]);
-    assert_eq!(flag_values(&args, "--balloon"), ["1"]);
-    assert_eq!(flag_values(&args, "--console-log"), ["/s/Run/fed/serial.log"]);
-    assert_eq!(flag_values(&args, "--vmm-sock"), ["/s/Run/fed/vmm.sock"]);
-    assert_eq!(flag_values(&args, "--pid-file"), ["/s/Run/fed/vmm.pid"]);
-    assert!(flag_values(&args, "--tpm-socket").is_empty());
-    assert!(flag_values(&args, "--tpm-builtin").is_empty());
-
-    // PVG-Fwd / Kosmodrom
-    assert_eq!(flag_values(&args, "--pvg-slot"), ["0x10"]);
-    assert_eq!(flag_values(&args, "--pvg-socket"), ["/s/Run/fed/host.sock"]);
-    assert_eq!(flag_values(&args, "--pvg-rom"), ["/fw/kosmfb.rom"]);
-    assert_eq!(flag_values(&args, "--pvg-hostmem-mb"), ["1024"]);
-    assert_eq!(flag_values(&args, "--pvg-kosm-only"), ["1"]);
-
-    // Kosm-Bus all services
-    assert_eq!(flag_values(&args, "--kosm-bus"), ["input+stream+fs+net+audio"]);
-    assert_eq!(flag_values(&args, "--fs-path"), ["/Users/alex/Work"]);
-    assert_eq!(flag_values(&args, "--fs-bin"), ["/helpers/guesthouse-fsd"]);
-    assert_eq!(flag_values(&args, "--fs-tag"), ["guesthouse-fs"]);
-    assert_eq!(flag_values(&args, "--fs-writable"), ["1"]);
-    assert_eq!(flag_values(&args, "--fs-project"), ["1"]);
-    assert_eq!(flag_values(&args, "--fs-noflush"), ["0"]);
-    assert_eq!(flag_values(&args, "--fs-quarantine"), ["1"]);
-    assert_eq!(flag_values(&args, "--fs-cache-ms"), ["1000"]);
-    assert_eq!(flag_values(&args, "--net-queues"), ["2"]);
-    assert_eq!(flag_values(&args, "--net-host-loopback"), ["0"]);
-    assert!(flag_values(&args, "--net-guestfwd").is_empty());
-    assert_eq!(flag_values(&args, "--audio-rate"), ["48000"]);
-    assert_eq!(flag_values(&args, "--audio-channels"), ["2"]);
-    assert_eq!(flag_values(&args, "--audio-volume"), ["204"]);
-    assert_eq!(flag_values(&args, "--audio-muted"), ["0"]);
-    assert_eq!(flag_values(&args, "--audio-capture"), ["1"]);
 
     // 32 GiB Mac keeps full 2048 MiB BAR 2 hostmem.
     let args_32g = command_args_with_host_ram(&launch, run_dir, Some(fsd), all, 32 * 1024, None);
@@ -363,40 +395,35 @@ fn command_args_emits_full_linux_desktop_kosm_bus_pvg_balloon_and_ram_swap_contr
 
 #[test]
 fn command_args_handles_optional_fields_virtio_net_fallback_and_webdav_guestfwd() {
-    let mut minimal = linux_desktop_launch();
-    minimal.cores = 2;
-    minimal.keyboard = None;
-    minimal.tso = false;
-    minimal.memory_give_back = false;
-    minimal.host_swap_mb = 0;
-    minimal.sound = false;
-    minimal.disk_flush = DiskFlush::Fsync;
-    minimal.extra_disks.clear();
-    minimal.shared_folder = None;
-    minimal.kosm_rom = None;
+    let mut minimal = Launch {
+        cores: 2,
+        keyboard: None,
+        tso: false,
+        memory_give_back: false,
+        host_swap_mb: 0,
+        sound: false,
+        disk_flush: DiskFlush::Fsync,
+        extra_disks: vec![],
+        shared_folder: None,
+        kosm_rom: None,
+        hostmem_mb: 512,
+        ..linux_desktop_launch()
+    };
     minimal.network.mac = None;
     minimal.network.forwards.clear();
-    minimal.hostmem_mb = 512;
 
     let default_svc = KosmBusServices::default(); // input+stream only
     let args = NativeLaunch::new(&minimal, Path::new("/tmp/run"), None, default_svc).build_args();
-
-    assert_eq!(flag_values(&args, "--disk"), ["/vm/disk.img"]);
-    assert_eq!(flag_values(&args, "--disk-queues"), ["2"]);
-    assert_eq!(flag_values(&args, "--disk-flush"), ["barrier"]);
-    assert!(flag_values(&args, "--ram-swap-mb").is_empty());
+    assert_flags(
+        &args,
+        "--disk=/vm/disk.img --disk-queues=2 --disk-flush=barrier --mtu=1500 --tso=0 --balloon=0 \
+         --pvg-socket=/tmp/run/host.sock --pvg-hostmem-mb=512 --kosm-bus=input+stream",
+    );
     assert_eq!(flag_values(&args, "--mac"), [crate::network::DEFAULT_MAC]);
-    assert!(flag_values(&args, "--hostfwd").is_empty());
-    assert_eq!(flag_values(&args, "--mtu"), ["1500"]);
-    assert_eq!(flag_values(&args, "--tso"), ["0"]);
-    assert_eq!(flag_values(&args, "--balloon"), ["0"]);
-    assert_eq!(flag_values(&args, "--pvg-socket"), ["/tmp/run/host.sock"]);
-    assert!(flag_values(&args, "--pvg-rom").is_empty());
-    assert_eq!(flag_values(&args, "--pvg-hostmem-mb"), ["512"]);
-    assert_eq!(flag_values(&args, "--kosm-bus"), ["input+stream"]);
-    assert!(flag_values(&args, "--fs-path").is_empty());
-    assert!(flag_values(&args, "--net-queues").is_empty());
-    assert!(flag_values(&args, "--audio-rate").is_empty());
+    assert_absent(
+        &args,
+        &["--ram-swap-mb", "--hostfwd", "--pvg-rom", "--fs-path", "--net-queues", "--audio-rate"],
+    );
     assert_eq!(
         flag_values(&args, "--fw-cfg"),
         ["opt/com.ruxn.guesthouse/scale=2", "opt/com.ruxn.guesthouse/graphics=kosm"]
@@ -406,9 +433,7 @@ fn command_args_handles_optional_fields_virtio_net_fallback_and_webdav_guestfwd(
     let headless = Launch { host_socket: PathBuf::new(), disk_flush: DiskFlush::None, ..minimal.clone() };
     let h_args = command_args(&headless, Path::new("/tmp/run"), None, default_svc);
     assert_eq!(flag_values(&h_args, "--disk-flush"), ["none"]);
-    assert!(flag_values(&h_args, "--pvg-socket").is_empty());
-    assert!(flag_values(&h_args, "--pvg-hostmem-mb").is_empty());
-    assert!(flag_values(&h_args, "--pvg-kosm-only").is_empty());
+    assert_absent(&h_args, &["--pvg-socket", "--pvg-hostmem-mb", "--pvg-kosm-only"]);
     assert_eq!(flag_values(&h_args, "--fw-cfg"), ["opt/com.ruxn.guesthouse/scale=2"]);
 
     // WebDAV socket share emits --net-guestfwd once both over virtio-net-pci (kosm_net_active=false)
@@ -428,15 +453,17 @@ fn command_args_handles_optional_fields_virtio_net_fallback_and_webdav_guestfwd(
         ..minimal
     };
     let virtio_webdav = command_args(&with_webdav, Path::new("/tmp/run"), None, default_svc);
-    assert_eq!(flag_values(&virtio_webdav, "--kosm-bus"), ["input+stream"]);
-    assert_eq!(flag_values(&virtio_webdav, "--mtu"), ["1500"]);
-    assert_eq!(flag_values(&virtio_webdav, "--net-guestfwd"), ["10.0.2.4:80:/tmp/run/share.sock"]);
+    assert_flags(
+        &virtio_webdav,
+        "--kosm-bus=input+stream --mtu=1500 --net-guestfwd=10.0.2.4:80:/tmp/run/share.sock",
+    );
 
     let net_svc = KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false };
     let w_args = command_args(&with_webdav, Path::new("/tmp/run"), None, net_svc);
-    assert_eq!(flag_values(&w_args, "--kosm-bus"), ["input+stream+net"]);
-    assert_eq!(flag_values(&w_args, "--mtu"), ["32768"]);
-    assert_eq!(flag_values(&w_args, "--net-guestfwd"), ["10.0.2.4:80:/tmp/run/share.sock"]);
+    assert_flags(
+        &w_args,
+        "--kosm-bus=input+stream+net --mtu=32768 --net-guestfwd=10.0.2.4:80:/tmp/run/share.sock",
+    );
 }
 
 #[test]
@@ -447,42 +474,22 @@ fn command_args_emits_full_windows_11_arm64_contract() {
 
     let win = Launch {
         kind: launch::WINDOWS.into(),
-        scale: 2,
         keyboard: None,
-        sound: true,
-        sound_on: true,
         tso: false,
         large_mtu: false,
         memory_give_back: false,
         host_swap_mb: 0,
-        kosm_input: false,
-        kosm_bus: true,
         kosm_bus_services: KosmBusServices::default(),
         kosm_fs_bin: None,
-        kosm_rom: Some("/fw/kosmfb.rom".into()),
-        hostmem_mb: 0,
         cores: 4,
-        memory_mb: 8192,
         disk: "/vm/win11/disk.img".into(),
         disk_flush: DiskFlush::Fsync,
         system_disk_virtio: false,
         firmware_code: "/fw/edk2-aarch64-secure-code.fd".into(),
         firmware_vars: "/vm/win11/vars.fd".into(),
-        stick: None,
-        manual_linux: false,
-        installer: None,
-        disc: None,
-        answer_disc: None,
-        installer_boot: None,
-        modes: vec!["1920x1080@60".into()],
         frame_name: "guesthouse.win11".into(),
         run_dir: "/s/Run/win11".into(),
         control_socket: "/s/Run/win11/vmm.sock".into(),
-        input_socket: "/s/Run/win11/input.sock".into(),
-        remote_socket: "/s/Run/win11/remote.sock".into(),
-        clipboard_socket: "/s/Run/win11/clip.sock".into(),
-        guest_agent_socket: "/s/Run/win11/agent.sock".into(),
-        app_windows_socket: None,
         host_socket: "/s/Run/win11/host.sock".into(),
         host_control: "/s/Run/win11/control.sock".into(),
         shared_folder: None,
@@ -501,52 +508,26 @@ fn command_args_emits_full_windows_11_arm64_contract() {
         tpm_socket: Some("/s/Run/win11/tpm.sock".into()),
         secure_boot: true,
         vmm: super::super::VmmPreference::GuesthouseVmm,
+        ..linux_desktop_launch()
     };
 
     let run_dir = Path::new("/s/Run/win11");
     let svc = KosmBusServices::default(); // input+stream
-    let args = command_args_with_env(
-        &win,
-        run_dir,
-        None,
-        svc,
-        NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() },
+    let args = command_args_with_env(&win, run_dir, None, svc, env_32g(Default::default()));
+    assert_no_duplicate_flags(&args);
+    assert_flags(
+        &args,
+        "--guest=windows --acpi=1 --smbios=1 --disk=/vm/win11/disk.img --disk-controller=nvme \
+         --disk-serial=win0 --disk-queues=4 --pvg-slot=0x06 --pvg-socket=/s/Run/win11/host.sock \
+         --pvg-rom=/fw/kosmfb.rom --pvg-hostmem-mb=0 --pvg-kosm-only=1 \
+         --tpm-socket=/s/Run/win11/tpm.sock --kosm-bus=input+stream --hostfwd=tcp:3389:3389 \
+         --tso=0 --balloon=0",
     );
-    assert_eq!(args.len() % 2, 0, "all flags take one value: {args:?}");
-
-    let repeatable = ["--disk", "--disk-spec", "--hostfwd", "--fw-cfg", "--net-guestfwd", "--smbios-oem"];
-    let mut seen = std::collections::HashSet::new();
-    for pair in args.as_chunks::<2>().0 {
-        if !repeatable.contains(&pair[0].as_str()) {
-            assert!(seen.insert(pair[0].as_str()), "duplicate flag {}: {args:?}", pair[0]);
-        }
-    }
-
-    assert_eq!(flag_values(&args, "--guest"), ["windows"]);
-    assert_eq!(flag_values(&args, "--acpi"), ["1"]);
-    assert_eq!(flag_values(&args, "--smbios"), ["1"]);
-    assert!(flag_values(&args, "--smbios-oem").is_empty());
-    assert_eq!(flag_values(&args, "--disk"), ["/vm/win11/disk.img"]);
     assert_eq!(
         flag_values(&args, "--disk-spec"),
         [r#"{"path":"/vm/win11/games.img","read_only":false,"controller":"nvme","serial":"extra1"}"#]
     );
-    assert_eq!(flag_values(&args, "--disk-controller"), ["nvme"]);
-    assert_eq!(flag_values(&args, "--disk-serial"), ["win0"]);
-    assert_eq!(flag_values(&args, "--disk-queues"), ["4"]);
-    assert_eq!(flag_values(&args, "--pvg-slot"), ["0x06"]);
-    assert_eq!(flag_values(&args, "--pvg-socket"), ["/s/Run/win11/host.sock"]);
-    assert_eq!(flag_values(&args, "--pvg-rom"), ["/fw/kosmfb.rom"]);
-    assert_eq!(flag_values(&args, "--pvg-hostmem-mb"), ["0"]);
-    assert_eq!(flag_values(&args, "--pvg-kosm-only"), ["1"]);
-    assert_eq!(flag_values(&args, "--tpm-socket"), ["/s/Run/win11/tpm.sock"]);
-    assert!(flag_values(&args, "--tpm-builtin").is_empty());
-    assert_eq!(flag_values(&args, "--kosm-bus"), ["input+stream"]);
-    assert_eq!(flag_values(&args, "--hostfwd"), ["tcp:3389:3389"]);
-    assert_eq!(flag_values(&args, "--tso"), ["0"]);
-    assert_eq!(flag_values(&args, "--balloon"), ["0"]);
-    assert!(flag_values(&args, "--ram-swap-mb").is_empty());
-    assert!(flag_values(&args, "--fw-cfg").is_empty());
+    assert_absent(&args, &["--smbios-oem", "--tpm-builtin", "--ram-swap-mb", "--fw-cfg"]);
 
     // Builtin TPM override switches from --tpm-socket to --tpm-builtin 1.
     let builtin_args = command_args_with_env(
@@ -686,27 +667,16 @@ fn command_args_emits_disk_spec_for_ro_virtio_rw_nvme_ro_nvme_and_special_paths(
     use crate::launch::ExtraDiskLaunch;
 
     let mut launch = linux_desktop_launch();
+    let disk = |path: &str, read_only: bool, controller: DiskController| ExtraDiskLaunch {
+        path: path.into(),
+        read_only,
+        controller,
+    };
     launch.extra_disks = vec![
-        ExtraDiskLaunch {
-            path: "/vm/simple rw.img".into(),
-            read_only: false,
-            controller: DiskController::VirtioBlk,
-        },
-        ExtraDiskLaunch {
-            path: "/vm/My Disks, Archive/read \"only\".img".into(),
-            read_only: true,
-            controller: DiskController::VirtioBlk,
-        },
-        ExtraDiskLaunch {
-            path: "/vm/My Disks, Fast/rw nvme.img".into(),
-            read_only: false,
-            controller: DiskController::Nvme,
-        },
-        ExtraDiskLaunch {
-            path: "/vm/My Disks, Iso/ro nvme.img".into(),
-            read_only: true,
-            controller: DiskController::Nvme,
-        },
+        disk("/vm/simple rw.img", false, DiskController::VirtioBlk),
+        disk("/vm/My Disks, Archive/read \"only\".img", true, DiskController::VirtioBlk),
+        disk("/vm/My Disks, Fast/rw nvme.img", false, DiskController::Nvme),
+        disk("/vm/My Disks, Iso/ro nvme.img", true, DiskController::Nvme),
     ];
 
     let args = command_args_with_env(
@@ -729,46 +699,23 @@ fn command_args_emits_disk_spec_for_ro_virtio_rw_nvme_ro_nvme_and_special_paths(
     assert_eq!(
         specs,
         vec![
-            json!({
-                "path": "/vm/My Disks, Archive/read \"only\".img",
-                "read_only": true,
-                "controller": "virtio-blk",
-                "serial": "extra2"
-            }),
-            json!({
-                "path": "/vm/My Disks, Fast/rw nvme.img",
-                "read_only": false,
-                "controller": "nvme",
-                "serial": "extra3"
-            }),
-            json!({
-                "path": "/vm/My Disks, Iso/ro nvme.img",
-                "read_only": true,
-                "controller": "nvme",
-                "serial": "extra4"
-            }),
+            json!({"path": "/vm/My Disks, Archive/read \"only\".img", "read_only": true, "controller": "virtio-blk", "serial": "extra2"}),
+            json!({"path": "/vm/My Disks, Fast/rw nvme.img", "read_only": false, "controller": "nvme", "serial": "extra3"}),
+            json!({"path": "/vm/My Disks, Iso/ro nvme.img", "read_only": true, "controller": "nvme", "serial": "extra4"}),
         ]
     );
 
     // VirtioBlkIoThread RW stays on --disk; VirtioBlkIoThread RO emits controller "virtio-blk".
     launch.extra_disks = vec![
-        ExtraDiskLaunch {
-            path: "/vm/iothread-rw.img".into(),
-            read_only: false,
-            controller: DiskController::VirtioBlkIoThread,
-        },
-        ExtraDiskLaunch {
-            path: "/vm/iothread, ro.img".into(),
-            read_only: true,
-            controller: DiskController::VirtioBlkIoThread,
-        },
+        disk("/vm/iothread-rw.img", false, DiskController::VirtioBlkIoThread),
+        disk("/vm/iothread, ro.img", true, DiskController::VirtioBlkIoThread),
     ];
     let io_args = command_args_with_env(
         &launch,
         Path::new("/s/Run/fed"),
         None,
         KosmBusServices::default(),
-        NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() },
+        env_32g(Default::default()),
     );
     assert_eq!(flag_values(&io_args, "--disk"), ["/vm/disk.img", "/vm/iothread-rw.img"]);
     let io_specs: Vec<Value> = flag_values(&io_args, "--disk-spec")
@@ -777,12 +724,9 @@ fn command_args_emits_disk_spec_for_ro_virtio_rw_nvme_ro_nvme_and_special_paths(
         .collect();
     assert_eq!(
         io_specs,
-        vec![json!({
-            "path": "/vm/iothread, ro.img",
-            "read_only": true,
-            "controller": "virtio-blk",
-            "serial": "extra2"
-        })]
+        vec![
+            json!({"path": "/vm/iothread, ro.img", "read_only": true, "controller": "virtio-blk", "serial": "extra2"})
+        ]
     );
 }
 
@@ -792,19 +736,18 @@ fn command_args_emits_cdrom_answer_disc_boot_order_kernel_stick_serial_sock_and_
 
     let run_dir = Path::new("/s/Run/vm");
     let svc = KosmBusServices::default();
-    let env = NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() };
+    let env = env_32g(Default::default());
 
     // 1. User removable CD (`disc`) emits --cdrom without --boot-order cd,hd.
-    let mut user_disc = linux_desktop_launch();
-    user_disc.extra_disks.clear();
-    user_disc.disc = Some("/iso/data.iso".into());
-    user_disc.stick = Some("/vm/stick.img".into());
+    let user_disc = Launch {
+        extra_disks: vec![],
+        disc: Some("/iso/data.iso".into()),
+        stick: Some("/vm/stick.img".into()),
+        ..linux_desktop_launch()
+    };
     let disc_args = command_args_with_env(&user_disc, run_dir, None, svc, env);
-    assert_eq!(flag_values(&disc_args, "--cdrom"), ["/iso/data.iso"]);
-    assert!(flag_values(&disc_args, "--boot-order").is_empty());
-    assert!(flag_values(&disc_args, "--answer-disc").is_empty());
-    assert_eq!(flag_values(&disc_args, "--console-log"), ["/s/Run/vm/serial.log"]);
-    assert!(flag_values(&disc_args, "--serial-sock").is_empty());
+    assert_flags(&disc_args, "--cdrom=/iso/data.iso --console-log=/s/Run/vm/serial.log");
+    assert_absent(&disc_args, &["--boot-order", "--answer-disc", "--serial-sock"]);
     let lin_stick: Value = serde_json::from_str(flag_values(&disc_args, "--disk-spec")[0]).unwrap();
     assert_eq!(
         lin_stick,
@@ -812,66 +755,69 @@ fn command_args_emits_cdrom_answer_disc_boot_order_kernel_stick_serial_sock_and_
     );
 
     // 2. Installer ISO takes Port 0 ahead of disc and emits --boot-order cd,hd (without installer_boot).
-    let mut manual_iso = user_disc.clone();
-    manual_iso.manual_linux = true;
-    manual_iso.installer = Some("/iso/custom.iso".into());
+    let manual_iso = Launch { manual_linux: true, installer: Some("/iso/custom.iso".into()), ..user_disc };
     let manual_args = command_args_with_env(&manual_iso, run_dir, None, svc, env);
-    assert_eq!(flag_values(&manual_args, "--cdrom"), ["/iso/custom.iso"]);
-    assert_eq!(flag_values(&manual_args, "--boot-order"), ["cd,hd"]);
-    assert_eq!(flag_values(&manual_args, "--serial-sock"), ["/s/Run/vm/serial.sock"]);
-    assert!(flag_values(&manual_args, "--console-log").is_empty());
+    assert_flags(
+        &manual_args,
+        "--cdrom=/iso/custom.iso --boot-order=cd,hd --serial-sock=/s/Run/vm/serial.sock",
+    );
+    assert_absent(&manual_args, &["--console-log"]);
 
     // 3. Ubuntu direct kernel boot emits --kernel, --initrd, --append, --cdrom, --answer-disc,
     //    and omits --boot-order cd,hd; empty command_line omits --append.
-    let mut ubuntu = linux_desktop_launch();
-    ubuntu.extra_disks.clear();
-    ubuntu.installer = Some("/iso/ubuntu.iso".into());
-    ubuntu.answer_disc = Some("/vm/answers.iso".into());
-    ubuntu.installer_boot = Some(InstallerBoot {
-        kernel: "/vm/installer-boot/vmlinuz".into(),
-        initrd: "/vm/installer-boot/initrd".into(),
-        command_line: "autoinstall ds=nocloud".into(),
-    });
+    let mut ubuntu = Launch {
+        extra_disks: vec![],
+        installer: Some("/iso/ubuntu.iso".into()),
+        answer_disc: Some("/vm/answers.iso".into()),
+        installer_boot: Some(InstallerBoot {
+            kernel: "/vm/installer-boot/vmlinuz".into(),
+            initrd: "/vm/installer-boot/initrd".into(),
+            command_line: "autoinstall ds=nocloud".into(),
+        }),
+        ..linux_desktop_launch()
+    };
     let ub_args = command_args_with_env(&ubuntu, run_dir, None, svc, env);
-    assert_eq!(flag_values(&ub_args, "--cdrom"), ["/iso/ubuntu.iso"]);
-    assert_eq!(flag_values(&ub_args, "--answer-disc"), ["/vm/answers.iso"]);
-    assert!(flag_values(&ub_args, "--boot-order").is_empty());
-    assert_eq!(flag_values(&ub_args, "--kernel"), ["/vm/installer-boot/vmlinuz"]);
-    assert_eq!(flag_values(&ub_args, "--initrd"), ["/vm/installer-boot/initrd"]);
+    assert_flags(
+        &ub_args,
+        "--cdrom=/iso/ubuntu.iso --answer-disc=/vm/answers.iso --kernel=/vm/installer-boot/vmlinuz \
+         --initrd=/vm/installer-boot/initrd --smbios-oem=ds=nocloud",
+    );
     assert_eq!(flag_values(&ub_args, "--append"), ["autoinstall ds=nocloud"]);
-    assert_eq!(flag_values(&ub_args, "--smbios-oem"), ["ds=nocloud"]);
+    assert_absent(&ub_args, &["--boot-order"]);
 
     ubuntu.installer_boot.as_mut().unwrap().command_line.clear();
-    let ub_empty_cmd = command_args_with_env(&ubuntu, run_dir, None, svc, env);
-    assert!(flag_values(&ub_empty_cmd, "--append").is_empty());
+    assert_absent(&command_args_with_env(&ubuntu, run_dir, None, svc, env), &["--append"]);
 
     // 4. Windows Express/WebDAV emits NVMe stick --disk-spec, --cdrom, --answer-disc,
     //    --boot-order cd,hd, and single --net-guestfwd over virtio-net-pci (kosm_net_active=false)
     //    as well as without duplication when kosm_net_active=true.
-    let mut win = linux_desktop_launch();
-    win.kind = launch::WINDOWS.into();
-    win.system_disk_virtio = false;
-    win.extra_disks.clear();
-    win.installer = Some("/iso/win11.iso".into());
-    win.answer_disc = Some("/vm/answers.iso".into());
-    win.stick = Some("/vm/win-stick.img".into());
-    win.shared_folder = Some(SharedFolder {
-        path: PathBuf::from("/Users/alex/Shared"),
-        read_only: false,
-        quarantine: false,
-        way: ShareWay::WebDav {
-            program: "/helpers/guesthouse-share".into(),
-            key: "secretkey123".into(),
-            socket: true,
-            folders: vec![],
-        },
-    });
+    let win = Launch {
+        kind: launch::WINDOWS.into(),
+        system_disk_virtio: false,
+        extra_disks: vec![],
+        installer: Some("/iso/win11.iso".into()),
+        answer_disc: Some("/vm/answers.iso".into()),
+        stick: Some("/vm/win-stick.img".into()),
+        shared_folder: Some(SharedFolder {
+            path: PathBuf::from("/Users/alex/Shared"),
+            read_only: false,
+            quarantine: false,
+            way: ShareWay::WebDav {
+                program: "/helpers/guesthouse-share".into(),
+                key: "secretkey123".into(),
+                socket: true,
+                folders: vec![],
+            },
+        }),
+        ..linux_desktop_launch()
+    };
     let win_args = command_args_with_env(&win, run_dir, None, svc, env);
-    assert_eq!(flag_values(&win_args, "--cdrom"), ["/iso/win11.iso"]);
-    assert_eq!(flag_values(&win_args, "--answer-disc"), ["/vm/answers.iso"]);
-    assert_eq!(flag_values(&win_args, "--boot-order"), ["cd,hd"]);
-    assert!(flag_values(&win_args, "--smbios-oem").is_empty());
-    assert_eq!(flag_values(&win_args, "--net-guestfwd"), ["10.0.2.4:80:/s/Run/vm/share.sock"]);
+    assert_flags(
+        &win_args,
+        "--cdrom=/iso/win11.iso --answer-disc=/vm/answers.iso --boot-order=cd,hd \
+         --net-guestfwd=10.0.2.4:80:/s/Run/vm/share.sock",
+    );
+    assert_absent(&win_args, &["--smbios-oem"]);
     let win_stick: Value = serde_json::from_str(flag_values(&win_args, "--disk-spec")[0]).unwrap();
     assert_eq!(
         win_stick,
@@ -885,14 +831,16 @@ fn command_args_emits_cdrom_answer_disc_boot_order_kernel_stick_serial_sock_and_
 
 #[test]
 fn command_args_with_helpers_emits_supervisor_and_helper_sockets() {
-    let mut launch = linux_desktop_launch();
-    launch.shared_folder = Some(SharedFolder {
-        path: PathBuf::from("/Users/alex/Shared"),
-        read_only: false,
-        quarantine: true,
-        way: ShareWay::VirtioFs { project_files: false, cache_ms: 5000, iothread: false },
-    });
-    launch.sound = true;
+    let launch = Launch {
+        shared_folder: Some(SharedFolder {
+            path: PathBuf::from("/Users/alex/Shared"),
+            read_only: false,
+            quarantine: true,
+            way: ShareWay::VirtioFs { project_files: false, cache_ms: 5000, iothread: false },
+        }),
+        sound: true,
+        ..linux_desktop_launch()
+    };
     let svc = KosmBusServices { input: true, stream: true, fs: true, net: true, audio: true };
     let run_dir = Path::new("/s/Run/vm");
     let helpers = NativeHelperSockets {
@@ -902,10 +850,113 @@ fn command_args_with_helpers_emits_supervisor_and_helper_sockets() {
     };
     let args =
         command_args_with_helpers(&launch, run_dir, Some(Path::new("/helpers/guesthouse-fsd")), svc, helpers);
-    assert_eq!(flag_values(&args, "--fs-supervisor-sock"), ["/s/Run/vm/fsd-sup.sock"]);
-    assert!(flag_values(&args, "--fs-path").is_empty());
-    assert!(flag_values(&args, "--fs-bin").is_empty());
-    assert_eq!(flag_values(&args, "--audio-helper-sock"), ["/s/Run/vm/audio-sup.sock"]);
-    assert_eq!(flag_values(&args, "--audio-capture"), ["1"]);
-    assert_eq!(flag_values(&args, "--net-helper-sock"), ["/s/Run/vm/net-sup.sock"]);
+    assert_flags(
+        &args,
+        "--fs-supervisor-sock=/s/Run/vm/fsd-sup.sock --audio-helper-sock=/s/Run/vm/audio-sup.sock \
+         --audio-capture=1 --net-helper-sock=/s/Run/vm/net-sup.sock --require-sandbox=1",
+    );
+    assert_absent(&args, &["--fs-path", "--fs-bin"]);
+}
+
+#[test]
+fn command_args_wires_split_nat_for_default_linux_and_windows_and_gates_require_sandbox() {
+    let run_dir = Path::new("/s/Run/vm");
+    let net_sock = Path::new("/s/Run/vm/net-sup.sock");
+    let audio_sock = Path::new("/s/Run/vm/audio-sup.sock");
+    let fs_sock = Path::new("/s/Run/vm/fsd-sup.sock");
+    let default_svc = KosmBusServices::default(); // input+stream (net=false, audio=false, fs=false)
+    let net_only = NativeHelperSockets { net: Some(net_sock), ..Default::default() };
+
+    // 1. Default Linux NAT (virtio-net-pci, kosm_services.net == false) with net helper emits
+    //    both --net-helper-sock and --require-sandbox 1, and omits --audio-capture when audio off.
+    let lin = Launch { shared_folder: None, sound: false, ..linux_desktop_launch() };
+    let lin_args = command_args_with_env(&lin, run_dir, None, default_svc, env_32g(net_only));
+    assert_flags(&lin_args, "--net-helper-sock=/s/Run/vm/net-sup.sock --require-sandbox=1");
+    assert_absent(&lin_args, &["--audio-capture"]);
+
+    // 2. Default Windows NAT (virtio-net-pci, kosm_services.net == false) with net helper emits
+    //    both --net-helper-sock and --require-sandbox 1.
+    let win = Launch { kind: launch::WINDOWS.into(), shared_folder: None, ..linux_desktop_launch() };
+    let win_args = command_args_with_env(&win, run_dir, None, default_svc, env_32g(net_only));
+    assert_flags(&win_args, "--net-helper-sock=/s/Run/vm/net-sup.sock --require-sandbox=1");
+
+    // 3. When helpers are absent while NAT/audio/fs is active, --require-sandbox is omitted.
+    let no_helpers = command_args(&lin, run_dir, None, default_svc);
+    assert_absent(&no_helpers, &["--net-helper-sock", "--require-sandbox"]);
+
+    // 4. Full Linux NAT + VirtIO-FS + Kosm-Audio requires all 3 helpers for --require-sandbox 1,
+    //    and GUESTHOUSE_JAIL=off suppresses --require-sandbox.
+    let full = linux_desktop_launch();
+    let all_svc = KosmBusServices { input: true, stream: true, fs: true, net: true, audio: true };
+    let all_helpers = NativeHelperSockets { fs: Some(fs_sock), audio: Some(audio_sock), net: Some(net_sock) };
+    let covered = command_args_with_env(&full, run_dir, None, all_svc, env_32g(all_helpers));
+    assert_flags(&covered, "--require-sandbox=1 --audio-capture=1");
+    let jail_off = command_args_with_env(
+        &full,
+        run_dir,
+        None,
+        all_svc,
+        NativeArgsEnv { jail_env: Some("off"), ..env_32g(all_helpers) },
+    );
+    assert_absent(&jail_off, &["--require-sandbox"]);
+    for partial in [
+        NativeHelperSockets { fs: None, ..all_helpers },
+        NativeHelperSockets { audio: None, ..all_helpers },
+        NativeHelperSockets { net: None, ..all_helpers },
+    ] {
+        let args = command_args_with_env(&full, run_dir, None, all_svc, env_32g(partial));
+        assert_absent(&args, &["--require-sandbox"]);
+    }
+}
+
+#[test]
+fn native_control_change_disc_passes_readonly_fd_via_scm_rights_and_rejects_symlinks() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let iso = dir.path().join("guest-tools.iso");
+    std::fs::write(&iso, b"ISO9660-SCM-RIGHTS-TEST").unwrap();
+    let sym = dir.path().join("link.iso");
+    std::os::unix::fs::symlink(&iso, &sym).unwrap();
+    let subdir = dir.path().join("folder");
+    std::fs::create_dir(&subdir).unwrap();
+
+    // Symlink and directory must be rejected BEFORE touching vmm.sock (even when socket absent).
+    let absent_ctrl = NativeControl::new(dir.path().join("never-created.sock"));
+    let sym_err = absent_ctrl.change_disc(Some(sym.to_str().unwrap()), false).unwrap_err();
+    assert!(sym_err.contains("Cannot change the disc"), "{sym_err}");
+    let dir_err = absent_ctrl.change_disc(Some(subdir.to_str().unwrap()), false).unwrap_err();
+    assert!(dir_err.contains("not a regular file"), "{dir_err}");
+
+    let sock = dir.path().join("vmm.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = thread::spawn(move || {
+        // 1. Insert with SCM_RIGHTS FD.
+        let (mut s1, _) = listener.accept().unwrap();
+        let (line1, fd1) = recv_line_and_fd(&s1);
+        let req1: Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(req1["op"], "disc_change");
+        assert_eq!(req1["use_fd"], true);
+        assert_eq!(req1["force"], false);
+        assert!(req1.get("path").is_none());
+        let fd = fd1.expect("insert must transmit an SCM_RIGHTS fd");
+        // SAFETY: `fcntl(F_GETFL)` on a valid received descriptor.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY, "received fd must be read-only");
+        let mut content = Vec::new();
+        File::from(fd).read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"ISO9660-SCM-RIGHTS-TEST");
+        writeln!(s1, r#"{{"ok":true}}"#).unwrap();
+
+        // 2. Eject sends path:null with no FD.
+        let (mut s2, _) = listener.accept().unwrap();
+        let (line2, fd2) = recv_line_and_fd(&s2);
+        let req2: Value = serde_json::from_str(&line2).unwrap();
+        assert_eq!(req2, json!({"op": "disc_change", "path": null, "force": true}));
+        assert!(fd2.is_none());
+        writeln!(s2, r#"{{"ok":true}}"#).unwrap();
+    });
+
+    let ctrl = NativeControl::new(sock);
+    ctrl.change_disc(Some(iso.to_str().unwrap()), false).unwrap();
+    ctrl.change_disc(None, true).unwrap();
+    server.join().unwrap();
 }

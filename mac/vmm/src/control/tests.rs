@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::AtomicUsize;
 
 use super::*;
-use crate::traits::{AccelStats, BlockStats, VcpuAccelStats, VcpuExitCounts, VmStatus};
+use crate::traits::{AccelStats, BlockStats, DiscError, VcpuAccelStats, VcpuExitCounts, VmStatus};
 
 struct FakeTarget {
     running: Mutex<bool>,
@@ -17,6 +17,10 @@ struct FakeTarget {
     stop_fail_msg: Option<String>,
     sent_keys: Mutex<Vec<String>>,
     sent_inputs: Mutex<Vec<Vec<VmmInputEvent>>>,
+    sandbox_state: (&'static str, Vec<String>),
+    path_disc_changes: Mutex<Vec<(Option<String>, bool)>>,
+    fd_disc_bytes: Mutex<Vec<(Vec<u8>, bool)>>,
+    block_path_disc_change: bool,
 }
 
 impl FakeTarget {
@@ -31,6 +35,10 @@ impl FakeTarget {
             stop_fail_msg: None,
             sent_keys: Mutex::new(Vec::new()),
             sent_inputs: Mutex::new(Vec::new()),
+            sandbox_state: ("applied", Vec::new()),
+            path_disc_changes: Mutex::new(Vec::new()),
+            fd_disc_bytes: Mutex::new(Vec::new()),
+            block_path_disc_change: false,
         }
     }
 
@@ -110,6 +118,23 @@ impl VmControlTarget for FakeTarget {
     }
     fn tso_enabled(&self) -> bool {
         true
+    }
+    fn sandbox_status(&self) -> (&'static str, Vec<String>) {
+        self.sandbox_state.clone()
+    }
+    fn change_disc(&self, path: Option<&str>, force: bool) -> Result<(), String> {
+        if self.block_path_disc_change && path.is_some() {
+            return Err("path open blocked under vmm_strict".to_string());
+        }
+        self.path_disc_changes.lock().unwrap().push((path.map(str::to_owned), force));
+        Ok(())
+    }
+    fn change_disc_fd(&self, fd: OwnedFd, force: bool) -> Result<(), DiscError> {
+        let mut file = fs::File::from(fd);
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).map_err(|e| DiscError::InvalidMedia(e.to_string()))?;
+        self.fd_disc_bytes.lock().unwrap().push((data, force));
+        Ok(())
     }
 }
 
@@ -447,4 +472,113 @@ fn persistent_input_client_survives_idle_timeout_without_blocking_status_or_quit
 
     server.shutdown();
     drop(rmhost);
+}
+
+#[test]
+fn status_rpc_reports_sandbox_state_and_optional_reasons() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+
+    // 1. Applied sandbox: `"sandbox": "applied"`, no `"sandbox_reasons"` key.
+    let sock_applied = dir.path().join("vmm-applied.sock");
+    let target_applied = Arc::new(FakeTarget::new());
+    let mut srv_applied = ControlServer::start(sock_applied.clone(), target_applied).unwrap();
+    let st = rpc(&sock_applied, json!({"op": "status"}));
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["sandbox"], "applied");
+    assert!(st.get("sandbox_reasons").is_none(), "empty reasons should be omitted: {st}");
+    srv_applied.shutdown();
+
+    // 2. Deferred sandbox: `"sandbox": "deferred"` + non-empty `"sandbox_reasons"`.
+    let sock_def = dir.path().join("vmm-deferred.sock");
+    let mut ft = FakeTarget::new();
+    ft.sandbox_state =
+        ("deferred", vec!["in-process network NAT".to_string(), "in-process CoreAudio".to_string()]);
+    let mut srv_def = ControlServer::start(sock_def.clone(), Arc::new(ft)).unwrap();
+    let st_def = rpc(&sock_def, json!({"op": "status"}));
+    assert_eq!(st_def["ok"], true);
+    assert_eq!(st_def["sandbox"], "deferred");
+    assert_eq!(st_def["sandbox_reasons"], json!(["in-process network NAT", "in-process CoreAudio"]));
+    srv_def.shutdown();
+}
+
+#[test]
+fn disc_change_use_fd_over_scm_rights_and_unexpected_or_truncated_fds_never_leak() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("vmm.sock");
+    let iso_path = dir.path().join("live-swap.iso");
+    let iso_bytes = b"ISO-9660-SCM-RIGHTS-PAYLOAD-2048".to_vec();
+    fs::write(&iso_path, &iso_bytes).unwrap();
+
+    let mut ft = FakeTarget::new();
+    ft.block_path_disc_change = true;
+    let target = Arc::new(ft);
+    let mut server = ControlServer::start(sock.clone(), target.clone()).unwrap();
+
+    // 1. Path-based `disc_change` is blocked under simulated `vmm_strict`, while eject (`path: null`) works.
+    let path_err =
+        rpc(&sock, json!({"op": "disc_change", "path": iso_path.to_str().unwrap(), "force": false}));
+    assert_eq!(path_err["ok"], false);
+    assert_eq!(rpc(&sock, json!({"op": "disc_change", "path": null, "force": true}))["ok"], true);
+    assert_eq!(*target.path_disc_changes.lock().unwrap(), vec![(None, true)]);
+
+    // 2. `disc_change` with `use_fd: true` WITHOUT an attached FD returns an error.
+    let no_fd = rpc(&sock, json!({"op": "disc_change", "use_fd": true, "force": false}));
+    assert_eq!(no_fd["ok"], false);
+
+    // 3. `disc_change` with `use_fd: true` + real open ISO FD over `SCM_RIGHTS` succeeds!
+    {
+        let iso_file = fs::File::open(&iso_path).unwrap();
+        let s = UnixStream::connect(&sock).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let line = format!("{}\n", json!({"op": "disc_change", "use_fd": true, "force": true}));
+        scm::send_with_fds(s.as_raw_fd(), line.as_bytes(), &[iso_file.as_raw_fd()]).unwrap();
+        drop(iso_file);
+        let mut reader = BufReader::new(s);
+        let reply: Value = serde_json::from_str(&read_capped_reply(&mut reader)).unwrap();
+        assert_eq!(reply["ok"], true, "use_fd disc_change failed: {reply}");
+    }
+    let received = target.fd_disc_bytes.lock().unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0], (iso_bytes, true));
+    drop(received);
+
+    // 4. Unexpected FD sent alongside `status` MUST be closed immediately (no FD leak).
+    {
+        let (sent_end, mut peer_end) = UnixStream::pair().unwrap();
+        peer_end.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let s = UnixStream::connect(&sock).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let line = format!("{}\n", json!({"op": "status"}));
+        scm::send_with_fds(s.as_raw_fd(), line.as_bytes(), &[sent_end.as_raw_fd()]).unwrap();
+        drop(sent_end);
+        let mut reader = BufReader::new(s);
+        let reply: Value = serde_json::from_str(&read_capped_reply(&mut reader)).unwrap();
+        assert_eq!(reply["ok"], true);
+        // Peer end must immediately observe EOF because the server closed `sent_end` right away.
+        let mut buf = [0u8; 4];
+        assert_eq!(peer_end.read(&mut buf).unwrap(), 0, "unexpected FD on status leaked!");
+    }
+
+    // 5. Multiple FDs in one `sendmsg` (`MSG_CTRUNC` / excess FDs) MUST return error and close ALL FDs.
+    {
+        let (a_send, mut a_peer) = UnixStream::pair().unwrap();
+        let (b_send, mut b_peer) = UnixStream::pair().unwrap();
+        a_peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        b_peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let s = UnixStream::connect(&sock).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let line = format!("{}\n", json!({"op": "disc_change", "use_fd": true, "force": false}));
+        scm::send_with_fds(s.as_raw_fd(), line.as_bytes(), &[a_send.as_raw_fd(), b_send.as_raw_fd()])
+            .unwrap();
+        drop(a_send);
+        drop(b_send);
+        let mut reader = BufReader::new(s);
+        let reply: Value = serde_json::from_str(&read_capped_reply(&mut reader)).unwrap();
+        assert_eq!(reply["ok"], false, "excess FDs must be rejected: {reply}");
+        let mut buf = [0u8; 4];
+        assert_eq!(a_peer.read(&mut buf).unwrap(), 0, "FD #1 leaked on MSG_CTRUNC/excess FDs");
+        assert_eq!(b_peer.read(&mut buf).unwrap(), 0, "FD #2 leaked on MSG_CTRUNC/excess FDs");
+    }
+
+    server.shutdown();
 }

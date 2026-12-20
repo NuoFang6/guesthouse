@@ -14,7 +14,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Mutex;
@@ -327,6 +327,14 @@ impl AlignedFlashBuf {
     fn host_ptr(&self) -> *mut u8 {
         self.ptr.as_ptr()
     }
+
+    fn protect_read_only(&self) -> io::Result<()> {
+        // SAFETY: `self.ptr` and `self.len` are page-aligned and came from `libc::mmap`.
+        if unsafe { libc::mprotect(self.ptr.as_ptr().cast(), self.len, libc::PROT_READ) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 impl Drop for AlignedFlashBuf {
@@ -355,10 +363,21 @@ struct PFlashRomState {
 }
 
 impl PFlashRom {
-    /// Load a UEFI code firmware image from `path`, zero-padded to [`PFLASH0_SIZE`] (64 MiB).
+    /// Load a UEFI code firmware image from `path`, zero-padded to [`PFLASH0_SIZE`] (64 MiB),
+    /// rejecting symlinks/non-regular files and protecting the host mapping read-only.
     pub fn from_file(path: &Path) -> io::Result<Self> {
-        let mut file = File::open(path)?;
-        let meta_len = file.metadata()?.len();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pflash0 firmware image must be a regular file",
+            ));
+        }
+        let meta_len = meta.len();
         if meta_len > PFLASH0_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -367,7 +386,7 @@ impl PFlashRom {
         }
         let mut buf = AlignedFlashBuf::new(PFLASH0_SIZE as usize)?;
         file.read_exact(&mut buf.as_mut_slice()[..meta_len as usize])?;
-        Ok(Self::from_buf(buf))
+        Self::from_buf(buf)
     }
 
     /// Create a read-only `pflash0` bank directly from raw bytes (useful in unit tests).
@@ -377,15 +396,16 @@ impl PFlashRom {
         }
         let mut buf = AlignedFlashBuf::new(PFLASH0_SIZE as usize)?;
         buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
-        Ok(Self::from_buf(buf))
+        Self::from_buf(buf)
     }
 
-    fn from_buf(buf: AlignedFlashBuf) -> Self {
-        Self {
+    fn from_buf(buf: AlignedFlashBuf) -> io::Result<Self> {
+        buf.protect_read_only()?;
+        Ok(Self {
             buf,
             cfi_table: build_cfi_table(PFLASH_SECTOR_COUNT, PFLASH_SECTOR_SIZE),
             state: Mutex::new(PFlashRomState { cmd: 0x00, wcycle: 0, status: STATUS_READY }),
-        }
+        })
     }
 
     /// Page-aligned host virtual address for Stage-2 mapping.
@@ -538,10 +558,24 @@ struct PFlashNvramInner {
 
 impl PFlashNvram {
     /// Open or create a persistent `vars.fd` backing file at `path` (resized to 64 MiB),
-    /// allocating host RAM only for 64 KiB blocks containing non-uniform (`!= 0x00`, `!= 0xFF`) data.
+    /// rejecting symlinks/non-regular files and allocating host RAM only for 64 KiB blocks
+    /// containing non-uniform (`!= 0x00`, `!= 0xFF`) data.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
-        let cur_len = file.metadata()?.len();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pflash1 NVRAM backing path must be a regular file",
+            ));
+        }
+        let cur_len = meta.len();
         if cur_len > PFLASH1_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -889,3 +923,54 @@ fn status_read(status: u8, size: usize) -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn pflash_open_rejects_symlinks_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = dir.path().join("code.fd");
+        let vars = dir.path().join("vars.fd");
+        std::fs::write(&code, [0xaa_u8; 4096]).unwrap();
+        std::fs::write(&vars, [0xff_u8; 4096]).unwrap();
+
+        let code_link = dir.path().join("code-link.fd");
+        let vars_link = dir.path().join("vars-link.fd");
+        symlink(&code, &code_link).unwrap();
+        symlink(&vars, &vars_link).unwrap();
+
+        assert!(PFlashRom::from_file(&code_link).is_err(), "symlink pflash0 must fail");
+        assert!(PFlashRom::from_file(dir.path()).is_err(), "directory pflash0 must fail");
+        assert!(PFlashRom::from_file(&code).is_ok());
+
+        assert!(PFlashNvram::open(&vars_link).is_err(), "symlink pflash1 must fail");
+        assert!(PFlashNvram::open(dir.path()).is_err(), "directory pflash1 must fail");
+        assert!(PFlashNvram::open(&vars).is_ok());
+    }
+
+    #[test]
+    fn pflash0_host_mapping_is_mprotected_read_only() {
+        let rom = PFlashRom::from_bytes(&[0x1f, 0x20, 0x03, 0xd5]).unwrap();
+        let ptr = rom.host_ptr();
+        // SAFETY: child performs only one volatile store into `ptr` and `_exit(0)` with no locks/alloc.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // SAFETY: testing that writing to `PROT_READ` ROM triggers SIGBUS/SIGSEGV.
+            unsafe {
+                core::ptr::write_volatile(ptr, 0x99);
+                libc::_exit(0);
+            }
+        }
+        let mut status: libc::c_int = 0;
+        // SAFETY: waiting for our direct child `pid`.
+        let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(libc::WIFSIGNALED(status), "expected write to PROT_READ pflash0 to fault, status={status}");
+        let sig = libc::WTERMSIG(status);
+        assert!(sig == libc::SIGBUS || sig == libc::SIGSEGV, "unexpected fault signal {sig}");
+    }
+}

@@ -5,6 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -152,7 +153,8 @@ pub struct FileBlockBackend {
 }
 
 impl FileBlockBackend {
-    /// Open a raw disk image file at `path`.
+    /// Open a raw disk image file at `path` with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, verifying
+    /// via `fstat` that it refers to a regular file.
     pub fn open(
         path: &Path,
         serial: String,
@@ -160,8 +162,19 @@ impl FileBlockBackend {
         nocache: bool,
         read_only: bool,
     ) -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(!read_only).open(path)?;
-        let capacity = file.metadata()?.len();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(!read_only)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("disk image {} must be a regular file", path.display()),
+            ));
+        }
+        let capacity = meta.len();
         if capacity == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -695,4 +708,44 @@ unsafe fn pwritev_all(fd: libc::c_int, mut offset: u64, iovs: &mut [libc::iovec]
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn file_block_backend_open_enforces_nofollow_cloexec_and_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("disk.raw");
+        fs::write(&disk, vec![0u8; 8192]).unwrap();
+
+        let link = dir.path().join("disk-link.raw");
+        symlink(&disk, &link).unwrap();
+        assert!(
+            FileBlockBackend::open(&link, "s0".into(), BlockFlushMode::None, false, false).is_err(),
+            "symlink disk image must be rejected by O_NOFOLLOW"
+        );
+        assert!(
+            FileBlockBackend::open(dir.path(), "s0".into(), BlockFlushMode::None, false, true).is_err(),
+            "directory disk image must be rejected"
+        );
+
+        let fifo = dir.path().join("pipe.raw");
+        let cfifo = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path inside tempdir.
+        assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0);
+        assert!(
+            FileBlockBackend::open(&fifo, "s0".into(), BlockFlushMode::None, false, true).is_err(),
+            "FIFO disk path must be rejected without blocking"
+        );
+
+        let ok = FileBlockBackend::open(&disk, "s0".into(), BlockFlushMode::None, false, false).unwrap();
+        // SAFETY: `ok.file` is a valid open descriptor.
+        let fd_flags = unsafe { libc::fcntl(ok.file.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "disk FD must have FD_CLOEXEC set");
+    }
 }

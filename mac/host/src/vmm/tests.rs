@@ -620,6 +620,24 @@ fn find_native_vmm_binary_prefers_env_then_qemu_sibling_then_bundle() {
         find_native_vmm_binary_in(Some(&env_bin), Some(&qemu_bin), Some(&agent_exe), false),
         Some(env_bin)
     );
+
+    // Symlinks to executable files must be rejected in discovery (matching tools.rs).
+    let sym_dir = dir.path().join("sym");
+    fs::create_dir_all(&sym_dir).unwrap();
+    let sym_vmm = sym_dir.join("guesthouse-vmm");
+    let sym_fsd = sym_dir.join("guesthouse-fsd");
+    let real_vmm = dir.path().join("real-vmm");
+    let real_fsd = dir.path().join("real-fsd");
+    make_exec(&real_vmm);
+    make_exec(&real_fsd);
+    std::os::unix::fs::symlink(&real_vmm, &sym_vmm).unwrap();
+    std::os::unix::fs::symlink(&real_fsd, &sym_fsd).unwrap();
+    assert!(!NativeBackend::is_available(Some(&sym_vmm)));
+    assert_eq!(find_native_vmm_binary_in(Some(&sym_vmm), None, None, false), None);
+    let sym_qemu = sym_dir.join("qemu-system-aarch64");
+    make_exec(&sym_qemu);
+    assert_eq!(find_native_vmm_binary_in(None, Some(&sym_qemu), None, false), None);
+    assert_eq!(find_fsd_binary(&sym_qemu, None), None);
 }
 
 #[test]

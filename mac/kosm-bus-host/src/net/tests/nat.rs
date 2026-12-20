@@ -4,8 +4,9 @@
 use super::{GuestShm, TempDir, make_callbacks};
 use crate::net::NetService;
 use crate::net::dhcp_dns::{
-    ETH_HLEN, ETH_P_IP, ETH_P_IPV6, EXT_WAN_MTU, GUEST_IPV4, GW_IPV4, GW_MAC, IPPROTO_ICMP, IPPROTO_TCP,
-    build_arp_reply, build_ipv4_udp_frame, build_ipv6_udp_frame, internet_checksum, is_blocked_outbound_ip,
+    DNS_IPV6_ULA, ETH_HLEN, ETH_P_IP, ETH_P_IPV6, EXT_WAN_MTU, GUEST_IPV4, GUEST_IPV6_PREFIX, GW_IPV4,
+    GW_IPV6_LL, GW_IPV6_ULA, GW_MAC, IPPROTO_ICMP, IPPROTO_TCP, build_arp_reply, build_ipv4_udp_frame,
+    build_ipv6_icmp_frame, build_ipv6_udp_frame, internet_checksum, is_blocked_outbound_ip,
     is_frame_to_host_loopback,
 };
 use crate::{HostCallbacks, NetConfig, NetGuestFwd, NetHostFwd};
@@ -145,7 +146,7 @@ fn host_loopback_off_blocks_all_loopback_and_unspec() {
         ip6[4..6].copy_from_slice(&20u16.to_be_bytes());
         ip6[6] = IPPROTO_TCP;
         ip6[7] = 64;
-        ip6[8..24].copy_from_slice(&Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x15).octets());
+        ip6[8..24].copy_from_slice(&Ipv6Addr::new(0xfd00, 0x0010, 0, 2, 0, 0, 0, 0x15).octets());
         ip6[24..40].copy_from_slice(&dst_ip.octets());
         let tcp = &mut f[ETH_HLEN + 40..];
         tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
@@ -220,7 +221,7 @@ fn pmtud_enforces_1500_wan_mtu_on_oversized_udp() {
     let udp6 = build_ipv6_udp_frame(
         guest_mac,
         GW_MAC,
-        Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x15),
+        Ipv6Addr::new(0xfd00, 0x0010, 0, 2, 0, 0, 0, 0x15),
         Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
         50001,
         443,
@@ -241,6 +242,28 @@ fn pmtud_enforces_1500_wan_mtu_on_oversized_udp() {
         ]),
         EXT_WAN_MTU as u32
     );
+
+    // Unified IPv6 ULA SLAAC Router Advertisement (`fd00:10:0:2::/64`, RDNSS `fd00:10:0:2::3`).
+    let rs = [133u8, 0, 0, 0, 0, 0, 0, 0];
+    let rs_frame = build_ipv6_icmp_frame(
+        guest_mac,
+        EthernetAddress([0x33, 0x33, 0x00, 0x00, 0x00, 0x02]),
+        Ipv6Addr::UNSPECIFIED,
+        Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2),
+        255,
+        &rs,
+    )
+    .unwrap();
+    assert!(shm.send_tx(&svc, 0, &rs_frame, 0, 0));
+    let (_, ra_frame, _) =
+        shm.recv_rx_timeout(&svc, Duration::from_secs(2)).expect("expected IPv6 Router Advertisement");
+    assert_eq!(u16::from_be_bytes([ra_frame[12], ra_frame[13]]), ETH_P_IPV6);
+    assert_eq!(&ra_frame[ETH_HLEN + 8..ETH_HLEN + 24], &GW_IPV6_LL.octets());
+    let ra = &ra_frame[ETH_HLEN + 40..];
+    assert_eq!(ra[0], 134);
+    assert_eq!(&ra[48..64], &GUEST_IPV6_PREFIX.octets());
+    assert_eq!(&ra[72..88], &DNS_IPV6_ULA.octets());
+    assert_eq!(GW_IPV6_ULA, Ipv6Addr::new(0xfd00, 0x0010, 0, 2, 0, 0, 0, 2));
 }
 
 #[test]

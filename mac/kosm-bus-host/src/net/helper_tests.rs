@@ -1,29 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! End-to-end, security, and macOS `(deny default)` Seatbelt tests for the out-of-process
-//! Kosm-Net helper (`BoundNetHelper` / `NetHelperServer` <-> `NetService::start_with_helper`).
+//! Kosm-Net helper (`BoundNetHelper` / `NetHelperServer` <-> `NetService::start_with_helper`
+//! and `NetHelperFrameBridge`).
 
+use super::bridge::NetHelperFrameBridge;
 use super::dhcp_dns::{
-    DHCP_CLIENT_PORT, DHCP_SERVER_PORT, DNS_IPV4, ETH_HLEN, ETH_P_IP, ETH_P_IPV6, GUEST_IPV4, GW_IPV4,
-    GW_MAC, IPPROTO_TCP, MASK_IPV4, build_arp_reply, build_ipv4_udp_frame, internet_checksum,
+    ETH_HLEN, ETH_P_IP, ETH_P_IPV6, GUEST_IPV4, GW_IPV4, GW_MAC, IPPROTO_TCP, internet_checksum,
 };
 use super::helper::{BoundNetHelper, NetHelperConfig, NetHelperServer};
 use super::helper_client::spawn_irq_thread;
 use super::helper_proto::{
-    NET_REP_ERR, NET_REQ_HELLO, NetHelperRep, NetHelperReq, recv_frame_timeout, send_frame_timeout,
+    NET_REP_ERR, NET_REQ_HELLO, NET_SUP_MSG_BYTES, NetHelperRep, NetHelperReq, RecvMsgOutcome,
+    recv_frame_timeout, recv_msg_with_fds, send_frame_timeout,
 };
-use super::ring::{align_arena_len, alloc_arena_slot};
+use super::helper_test_support::{
+    GuestShm, TempDir, build_dhcp_frame, make_rx_irq_callbacks, new_guest_iface, new_guest_tcp_socket,
+    run_dhcpv4_roundtrip, run_guest_tcp_echo_server, smol_now, wait_until,
+};
 use super::*;
 use crate::{NetGuestFwd, NetHostFwd, RaiseMsixHandler};
-use guesthouse_kosm_bus_proto::{
-    KOSM_NET_DESC_F_DATA_VALID, KOSM_NET_DESC_F_WRAPPED, KOSM_NET_RING_CTRL_OFF, KOSM_NET_RING_DESC_OFF,
-    KosmNetDesc, KosmNetHeader, KosmNetRingCtrl, KosmRingHdr,
-};
-use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
-use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp::{self, State as TcpState};
-use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint};
-use std::collections::VecDeque;
+use smoltcp::iface::SocketSet;
+use smoltcp::socket::tcp;
+use smoltcp::wire::{EthernetAddress, IpAddress, IpEndpoint};
 use std::ffi::{c_char, c_int, c_void};
 use std::io::{Read, Write};
 use std::mem::size_of;
@@ -36,351 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const SUBPROC_SOCK_ENV: &str = "GH_KNET_HELPER_SUBPROC_SOCK";
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let p = PathBuf::from(format!(
-            "/tmp/knh_{tag}_{}_{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).expect("create temp dir");
-        Self(p)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Guest-side BAR 4 SHM view mimicking `kosm_net.ko`.
-struct GuestShm {
-    ptr: *mut u8,
-    len: usize,
-    num_queues: usize,
-    tx_arena_head: [u32; 4],
-}
-
-impl GuestShm {
-    fn map(fd: RawFd) -> Self {
-        let len = KOSM_BUS_BAR4_NET_SIZE as usize;
-        // SAFETY: mapping our anonymous net SHM fd for test verification.
-        let ptr = unsafe {
-            libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
-        };
-        assert_ne!(ptr, libc::MAP_FAILED);
-        // SAFETY: page 0 holds `KosmNetHeader`.
-        let hdr = unsafe { &*ptr.cast::<KosmNetHeader>() };
-        assert_eq!(hdr.magic.load(Ordering::Acquire), KOSM_NET_MAGIC);
-        Self {
-            ptr: ptr.cast(),
-            len,
-            num_queues: usize::from(hdr.num_queues.load(Ordering::Acquire)),
-            tx_arena_head: [0; 4],
-        }
-    }
-
-    fn hdr(&self) -> &KosmNetHeader {
-        // SAFETY: page 0 holds `KosmNetHeader`.
-        unsafe { &*self.ptr.cast::<KosmNetHeader>() }
-    }
-
-    fn ring_hdr(&self, off: u32) -> &KosmRingHdr {
-        // SAFETY: `off` points to an 8-byte-aligned `KosmRingHdr` inside the 16 MiB mapping.
-        unsafe { &*self.ptr.add(off as usize).cast::<KosmRingHdr>() }
-    }
-
-    fn ring_ctrl(&self, ring_off: u32) -> &KosmNetRingCtrl {
-        // SAFETY: `ring_off + KOSM_NET_RING_CTRL_OFF` is aligned inside the 16 MiB mapping.
-        unsafe { &*self.ptr.add((ring_off + KOSM_NET_RING_CTRL_OFF) as usize).cast::<KosmNetRingCtrl>() }
-    }
-
-    fn send_tx(&mut self, svc: &NetService, q: usize, frame: &[u8]) -> bool {
-        let tx_ring_off = self.hdr().tx_ring_off[q].load(Ordering::Relaxed);
-        let tx_arena_off = self.hdr().tx_arena_off[q].load(Ordering::Relaxed);
-        let arena_size = self.hdr().tx_arena_size.load(Ordering::Relaxed);
-        let cap = u64::from(KOSM_NET_RING_ENTRIES);
-        let head = self.ring_hdr(tx_ring_off).head.load(Ordering::Relaxed);
-        let tail = self.ring_hdr(tx_ring_off).tail.load(Ordering::Acquire);
-        if head.wrapping_sub(tail) >= cap {
-            return false;
-        }
-        let aligned = align_arena_len(frame.len()).unwrap();
-        let arena_tail = self.ring_ctrl(tx_ring_off).arena_tail.load(Ordering::Acquire);
-        let Some((data_off, arena_next, wrapped)) =
-            alloc_arena_slot(self.tx_arena_head[q], arena_tail, arena_size, aligned)
-        else {
-            return false;
-        };
-        // SAFETY: copying `frame` into producer-owned arena span inside 16 MiB SHM.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                frame.as_ptr(),
-                self.ptr.add((tx_arena_off + data_off) as usize),
-                frame.len(),
-            );
-        }
-        let desc = KosmNetDesc {
-            data_off,
-            data_len: frame.len() as u32,
-            arena_next,
-            flags: if wrapped { KOSM_NET_DESC_F_WRAPPED } else { 0 },
-            ..Default::default()
-        };
-        let slot = (head & (cap - 1)) as usize;
-        let desc_off = (tx_ring_off + KOSM_NET_RING_DESC_OFF) as usize + slot * size_of::<KosmNetDesc>();
-        // SAFETY: publishing descriptor into ring slot before releasing `head`.
-        unsafe { std::ptr::write_volatile(self.ptr.add(desc_off).cast::<KosmNetDesc>(), desc) };
-        self.tx_arena_head[q] = arena_next;
-        let ring = self.ring_hdr(tx_ring_off);
-        ring.head.store(head.wrapping_add(1), Ordering::Release);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if ring.cons_sleeping.load(Ordering::Acquire) != 0 {
-            svc.kick_doorbell(q as u32);
-        }
-        true
-    }
-
-    fn try_recv_rx(&self, svc: &NetService) -> Option<(usize, Vec<u8>, u16)> {
-        let hdr = self.hdr();
-        let arena_size = hdr.rx_arena_size.load(Ordering::Relaxed);
-        let mask = u64::from(KOSM_NET_RING_ENTRIES) - 1;
-        for q in 0..self.num_queues {
-            let rx_ring_off = hdr.rx_ring_off[q].load(Ordering::Relaxed);
-            let rx_arena_off = hdr.rx_arena_off[q].load(Ordering::Relaxed);
-            let ring = self.ring_hdr(rx_ring_off);
-            let ctrl = self.ring_ctrl(rx_ring_off);
-            let tail = ring.tail.load(Ordering::Relaxed);
-            let head = ring.head.load(Ordering::Acquire);
-            if head == tail {
-                continue;
-            }
-            let desc_off = (rx_ring_off + KOSM_NET_RING_DESC_OFF) as usize
-                + (tail & mask) as usize * size_of::<KosmNetDesc>();
-            // SAFETY: reading host-published RX descriptor within bounds.
-            let desc = unsafe { std::ptr::read_volatile(self.ptr.add(desc_off).cast::<KosmNetDesc>()) };
-            assert!(desc.data_off + desc.data_len <= arena_size);
-            let mut out = vec![0u8; desc.data_len as usize];
-            // SAFETY: copying completed RX frame bytes out of mapped SHM.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.ptr.add((rx_arena_off + desc.data_off) as usize),
-                    out.as_mut_ptr(),
-                    desc.data_len as usize,
-                );
-            }
-            ctrl.arena_tail.store(desc.arena_next, Ordering::Release);
-            ring.tail.store(tail.wrapping_add(1), Ordering::Release);
-            std::sync::atomic::fence(Ordering::SeqCst);
-            if ring.prod_sleeping.load(Ordering::Acquire) != 0 {
-                svc.kick_doorbell((4 + q) as u32);
-            }
-            return Some((q, out, desc.flags));
-        }
-        None
-    }
-
-    fn recv_rx_timeout(&self, svc: &NetService, timeout: Duration) -> Option<(usize, Vec<u8>, u16)> {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if let Some(pkt) = self.try_recv_rx(svc) {
-                return Some(pkt);
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        None
-    }
-}
-
-impl Drop for GuestShm {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` and `self.len` were returned by `mmap`.
-        unsafe { libc::munmap(self.ptr.cast(), self.len) };
-    }
-}
-
-struct GuestSmolDevice {
-    mtu: usize,
-    rx_queue: VecDeque<Vec<u8>>,
-    tx_queue: VecDeque<Vec<u8>>,
-}
-
-struct GRx(Vec<u8>);
-impl RxToken for GRx {
-    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
-    }
-}
-
-struct GTx<'a>(&'a mut VecDeque<Vec<u8>>);
-impl TxToken for GTx<'_> {
-    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let mut buf = vec![0u8; len];
-        let r = f(&mut buf);
-        self.0.push_back(buf);
-        r
-    }
-}
-
-impl Device for GuestSmolDevice {
-    type RxToken<'a>
-        = GRx
-    where
-        Self: 'a;
-    type TxToken<'a>
-        = GTx<'a>
-    where
-        Self: 'a;
-
-    fn receive(&mut self, _: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        Some((GRx(self.rx_queue.pop_front()?), GTx(&mut self.tx_queue)))
-    }
-
-    fn transmit(&mut self, _: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(GTx(&mut self.tx_queue))
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ethernet;
-        caps.max_transmission_unit = self.mtu + ETH_HLEN;
-        let mut csum = ChecksumCapabilities::default();
-        csum.ipv4 = Checksum::Both;
-        csum.tcp = Checksum::None;
-        csum.udp = Checksum::Both;
-        caps.checksum = csum;
-        caps
-    }
-}
-
-fn new_guest_tcp_socket(buf_len: usize) -> tcp::Socket<'static> {
-    let mut s = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0u8; buf_len]),
-        tcp::SocketBuffer::new(vec![0u8; buf_len]),
-    );
-    s.set_nagle_enabled(false);
-    s.set_ack_delay(None);
-    s
-}
-
-fn new_guest_iface(guest_mac: EthernetAddress, mtu: usize) -> (GuestSmolDevice, Interface) {
-    let mut gdev = GuestSmolDevice { mtu, rx_queue: VecDeque::new(), tx_queue: VecDeque::new() };
-    let mut giface = Interface::new(
-        IfaceConfig::new(HardwareAddress::Ethernet(guest_mac)),
-        &mut gdev,
-        SmolInstant::from_micros(0),
-    );
-    giface.update_ip_addrs(|a| {
-        a.push(IpCidr::new(IpAddress::Ipv4(GUEST_IPV4), 24)).unwrap();
-    });
-    (gdev, giface)
-}
-
-fn smol_now(t0: Instant) -> SmolInstant {
-    SmolInstant::from_micros(t0.elapsed().as_micros() as i64)
-}
-
-fn make_rx_irq_callbacks(rx_irqs: Arc<AtomicU64>) -> Arc<HostCallbacks> {
-    Arc::new(HostCallbacks {
-        raise_msix: RaiseMsixHandler::Rust(Arc::new(move |vec| {
-            if (u32::from(KOSM_BUS_MSIX_NET_RX_BASE)..u32::from(KOSM_BUS_MSIX_NET_TX_BASE)).contains(&vec) {
-                rx_irqs.fetch_add(1, Ordering::AcqRel);
-            }
-        })),
-        clock_offset: crate::ClockOffsetHandler::None,
-    })
-}
-
-fn wait_until(msg: &str, timeout: Duration, mut pred: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !pred() {
-        assert!(Instant::now() < deadline, "{msg}");
-        thread::sleep(Duration::from_millis(2));
-    }
-}
-
-fn build_dhcp_frame(guest_mac: EthernetAddress, msg_type: u8, xid: [u8; 4]) -> Vec<u8> {
-    let mut p = vec![0u8; 250];
-    (p[0], p[1], p[2]) = (1, 1, 6);
-    p[4..8].copy_from_slice(&xid);
-    p[28..34].copy_from_slice(&guest_mac.0);
-    p[236..244].copy_from_slice(&[0x63, 0x82, 0x53, 0x63, 53, 1, msg_type, 255]);
-    build_ipv4_udp_frame(
-        guest_mac,
-        EthernetAddress::BROADCAST,
-        Ipv4Addr::UNSPECIFIED,
-        Ipv4Addr::BROADCAST,
-        DHCP_CLIENT_PORT,
-        DHCP_SERVER_PORT,
-        1,
-        &p,
-    )
-    .unwrap()
-}
-
-fn run_dhcpv4_roundtrip(
-    svc: &NetService,
-    shm: &mut GuestShm,
-    tx_queue: usize,
-    guest_mac: EthernetAddress,
-    rx_irqs: &AtomicU64,
-) {
-    let irqs_before = rx_irqs.load(Ordering::Acquire);
-    assert!(shm.send_tx(svc, tx_queue, &build_dhcp_frame(guest_mac, 1, [0x11, 0x22, 0x33, 0x44])));
-    let (_, offer, flags) = shm.recv_rx_timeout(svc, Duration::from_secs(3)).expect("expected DHCPOFFER");
-    assert_ne!(flags & KOSM_NET_DESC_F_DATA_VALID, 0);
-
-    let dhcp = &offer[ETH_HLEN + 28..];
-    assert_eq!(dhcp[0], 2);
-    assert_eq!(&dhcp[4..8], &[0x11, 0x22, 0x33, 0x44]);
-    assert_eq!(&dhcp[16..20], &GUEST_IPV4.octets());
-    assert_eq!(&dhcp[20..24], &GW_IPV4.octets());
-
-    let (mut saw_type, mut saw_mask, mut saw_router, mut saw_dns) = (None, None, None, None);
-    let mut pos = 240;
-    while pos < dhcp.len() && dhcp[pos] != 255 {
-        let code = dhcp[pos];
-        pos += 1;
-        if code == 0 {
-            continue;
-        }
-        let len = usize::from(dhcp[pos]);
-        let val = &dhcp[pos + 1..pos + 1 + len];
-        pos += 1 + len;
-        match code {
-            53 => saw_type = Some(val[0]),
-            1 => saw_mask = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
-            3 => saw_router = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
-            6 => saw_dns = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
-            _ => {}
-        }
-    }
-    assert_eq!(
-        (saw_type, saw_mask, saw_router, saw_dns),
-        (Some(2), Some(MASK_IPV4), Some(GW_IPV4), Some(DNS_IPV4))
-    );
-
-    assert!(shm.send_tx(svc, tx_queue, &build_dhcp_frame(guest_mac, 3, [0xaa, 0xbb, 0xcc, 0xdd])));
-    let (_, ack, _) = shm.recv_rx_timeout(svc, Duration::from_secs(3)).expect("expected DHCPACK");
-    let dhcp_ack = &ack[ETH_HLEN + 28..];
-    assert_eq!(&dhcp_ack[4..8], &[0xaa, 0xbb, 0xcc, 0xdd]);
-    assert_eq!(&dhcp_ack[16..20], &GUEST_IPV4.octets());
-    assert_eq!((dhcp_ack[240], dhcp_ack[242]), (53, 5));
-
-    wait_until("irq_pipe did not deliver RX MSI-X", Duration::from_secs(2), || {
-        rx_irqs.load(Ordering::Acquire) > irqs_before
-    });
-}
+const JAILED_HELPER_SOCK_ENV: &str = "GH_KNET_JAILED_HELPER_SOCK";
 
 #[test]
 fn helper_e2e_dhcpv4_max_queues_ping_reset_and_clean_teardown() {
@@ -449,6 +103,10 @@ fn helper_e2e_tcp_hostfwd_loopback_roundtrip() {
     })
     .expect("start NetHelperServer");
 
+    // Pre-bound hostfwd port is known immediately after bind(), even before VMM HELLO!
+    let [(bound_port, is_udp)] = helper.bound_hostfwd_ports().try_into().expect("1 bound hostfwd");
+    assert!(!is_udp && bound_port != 0);
+
     let vmm_cfg = NetConfig::default();
     let guest_mac = EthernetAddress(vmm_cfg.mac);
     let rx_irqs = Arc::new(AtomicU64::new(0));
@@ -459,9 +117,6 @@ fn helper_e2e_tcp_hostfwd_loopback_roundtrip() {
         make_rx_irq_callbacks(Arc::clone(&rx_irqs)),
     )
     .expect("start_with_helper");
-
-    let [(bound_port, is_udp)] = helper.bound_hostfwd_ports().try_into().expect("1 bound hostfwd");
-    assert!(!is_udp && bound_port != 0);
 
     let payload: Vec<u8> = (0..131_072usize).map(|i| (i.wrapping_mul(17) ^ (i >> 7)) as u8).collect();
     let (send_copy, expected) = (payload.clone(), payload.clone());
@@ -623,7 +278,7 @@ fn helper_egress_policy_blocks_host_loopback_even_if_vmm_requests_true() {
         (f[ETH_HLEN], f[ETH_HLEN + 6], f[ETH_HLEN + 7]) = (0x60, IPPROTO_TCP, 64);
         f[ETH_HLEN + 4..ETH_HLEN + 6].copy_from_slice(&20u16.to_be_bytes());
         f[ETH_HLEN + 8..ETH_HLEN + 24]
-            .copy_from_slice(&Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x15).octets());
+            .copy_from_slice(&Ipv6Addr::new(0xfd00, 0x0010, 0, 2, 0, 0, 0, 0x15).octets());
         f[ETH_HLEN + 24..ETH_HLEN + 40].copy_from_slice(&dst.octets());
         f
     };
@@ -755,10 +410,26 @@ fn helper_security_symlink_bad_fds_single_client_irq_filter_and_bound_split() {
     irq_thr.join().unwrap();
     assert_eq!(seen_mask.load(Ordering::Acquire), (1u64 << 16) | (1u64 << 21));
 
-    // 6. BoundNetHelper pre-sandbox bind split: clean stop before connect + auto-exit on VMM EOF.
+    // 6. BoundNetHelper pre-sandbox bind split: pre-bound hostfwds + policy accessors + clean stop.
     let (s1, s2) = (dir.path().join("bound1.sock"), dir.path().join("bound2.sock"));
-    let b1 =
-        BoundNetHelper::bind(NetHelperConfig { socket_path: s1.clone(), net: NetConfig::default() }).unwrap();
+    let b1 = BoundNetHelper::bind(NetHelperConfig {
+        socket_path: s1.clone(),
+        net: NetConfig {
+            host_loopback: false,
+            host_fwds: vec![
+                NetHostFwd { host_port: 0, guest_port: 22, udp: false },
+                NetHostFwd { host_port: 0, guest_port: 5353, udp: true },
+            ],
+            ..NetConfig::default()
+        },
+    })
+    .unwrap();
+    assert!(!b1.host_loopback());
+    let _ = b1.uses_loopback_dns();
+    let ports = b1.bound_hostfwd_ports();
+    assert_eq!(ports.len(), 2);
+    assert!(ports[0].0 != 0 && !ports[0].1);
+    assert!(ports[1].0 != 0 && ports[1].1);
     let stop1 = b1.stop_handle();
     let t1 = thread::spawn(move || b1.run());
     stop1.stop();
@@ -779,6 +450,112 @@ fn helper_security_symlink_bad_fds_single_client_irq_filter_and_bound_split() {
     drop(svc2);
     t2.join().unwrap().expect("BoundNetHelper #2 exited cleanly on VMM EOF");
     assert!(!s2.exists());
+}
+
+/// Sends `fds.len()` descriptors over `sock_fd` with a 32-byte payload using an oversized
+/// control buffer to exercise receiver-side `MSG_CTRUNC` detection.
+fn send_many_fds_raw(sock_fd: RawFd, payload: &[u8; NET_SUP_MSG_BYTES], fds: &[RawFd]) {
+    let fd_bytes = std::mem::size_of_val(fds) as libc::c_uint;
+    // SAFETY: pure size calculation.
+    let cmsg_space = unsafe { libc::CMSG_SPACE(fd_bytes) } as usize;
+    // SAFETY: pure length calculation.
+    let cmsg_len = unsafe { libc::CMSG_LEN(fd_bytes) } as libc::socklen_t;
+    let mut ctrl = vec![0u64; cmsg_space.div_ceil(size_of::<u64>())];
+    let mut iov = libc::iovec { iov_base: payload.as_ptr().cast_mut().cast(), iov_len: payload.len() };
+    // SAFETY: zeroed msghdr populated with live stack/vec buffers.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_space as libc::socklen_t;
+    // SAFETY: `ctrl` holds `cmsg_space` bytes aligned to 8 bytes.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        assert!(!cmsg.is_null());
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = cmsg_len;
+        std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(cmsg), fd_bytes as usize);
+        let n = libc::sendmsg(sock_fd, &msg, 0);
+        assert_eq!(n, payload.len() as isize, "sendmsg 32 FDs failed: {}", io::Error::last_os_error());
+    }
+}
+
+#[test]
+fn helper_sec_w3c_09_msg_ctrunc_32_fds_triggers_fatal_ctrunc_and_clean_exit() {
+    // 1. Direct protocol check: sending 32 FDs into recv_msg_with_fds returns FatalCtrunc.
+    let (sender, receiver) = UnixStream::pair().unwrap();
+    let pipe = PipePair::new().unwrap();
+    let fds: [RawFd; 32] = [pipe.read_fd(); 32];
+    let frame = [0x42u8; NET_SUP_MSG_BYTES];
+    send_many_fds_raw(sender.as_raw_fd(), &frame, &fds);
+
+    let mut dst = [0u8; NET_SUP_MSG_BYTES];
+    let outcome = recv_msg_with_fds(receiver.as_raw_fd(), &mut dst, 10).expect("recv_msg_with_fds");
+    assert!(matches!(outcome, RecvMsgOutcome::FatalCtrunc), "expected FatalCtrunc, got {outcome:?}");
+
+    // 2. End-to-end BoundNetHelper check: 32 FDs on net-sup.sock terminates helper immediately.
+    let dir = TempDir::new("ctrunc");
+    let sock_path = dir.path().join("net-sup.sock");
+    let bound =
+        BoundNetHelper::bind(NetHelperConfig { socket_path: sock_path.clone(), net: NetConfig::default() })
+            .unwrap();
+    let handle = thread::spawn(move || bound.run());
+
+    let peer = UnixStream::connect(&sock_path).expect("connect net-sup.sock");
+    send_many_fds_raw(peer.as_raw_fd(), &frame, &fds);
+
+    handle.join().unwrap().expect("BoundNetHelper must exit cleanly on MSG_CTRUNC");
+    assert!(!sock_path.exists());
+}
+
+#[test]
+fn helper_frame_bridge_dhcpv4_bounds_and_reset() {
+    let dir = TempDir::new("bridge");
+    let sock_path = dir.path().join("net-sup.sock");
+    let cfg = NetConfig { mtu: 1500, num_queues: 1, ..NetConfig::default() };
+    let guest_mac = EthernetAddress(cfg.mac);
+    let _helper =
+        NetHelperServer::start(NetHelperConfig { socket_path: sock_path.clone(), net: cfg.clone() })
+            .expect("start NetHelperServer");
+
+    let rx_wakes = Arc::new(AtomicU64::new(0));
+    let rx_wakes_cb = Arc::clone(&rx_wakes);
+    let bridge = NetHelperFrameBridge::connect(
+        dir.path(),
+        &sock_path,
+        cfg.mac,
+        cfg.mtu,
+        false,
+        Arc::new(move || {
+            rx_wakes_cb.fetch_add(1, Ordering::AcqRel);
+        }),
+    )
+    .expect("connect NetHelperFrameBridge");
+
+    // Undersized and oversized frames are rejected without touching rings.
+    assert!(!bridge.send_frame(&[0u8; 13]));
+    assert!(!bridge.send_frame(&vec![0u8; 70_000]));
+
+    // Live DHCPDISCOVER -> DHCPOFFER over queue 0 SHM bridge + RX IRQ callback.
+    assert!(bridge.send_frame(&build_dhcp_frame(guest_mac, 1, [0xde, 0xad, 0xbe, 0xef])));
+    let mut rx_buf = Vec::new();
+    wait_until("bridge did not receive DHCPOFFER", Duration::from_secs(3), || bridge.recv_frame(&mut rx_buf));
+    assert!(rx_buf.len() >= ETH_HLEN + 28 + 240);
+    assert_eq!(&rx_buf[ETH_HLEN + 28 + 4..ETH_HLEN + 28 + 8], &[0xde, 0xad, 0xbe, 0xef]);
+    assert_eq!(&rx_buf[ETH_HLEN + 28 + 16..ETH_HLEN + 28 + 20], &GUEST_IPV4.octets());
+    wait_until("bridge on_rx_ready callback did not fire", Duration::from_secs(2), || {
+        rx_wakes.load(Ordering::Acquire) >= 1
+    });
+
+    // Reset clears cursors and subsequent traffic works seamlessly.
+    bridge.reset();
+    assert!(!bridge.has_rx_frames());
+    assert!(bridge.send_frame(&build_dhcp_frame(guest_mac, 3, [0x12, 0x34, 0x56, 0x78])));
+    wait_until("bridge did not receive DHCPACK after reset", Duration::from_secs(3), || {
+        bridge.recv_frame(&mut rx_buf)
+    });
+    assert_eq!(&rx_buf[ETH_HLEN + 28 + 4..ETH_HLEN + 28 + 8], &[0x12, 0x34, 0x56, 0x78]);
 }
 
 #[test]
@@ -913,75 +690,113 @@ fn helper_seatbelt_child_proc() {
     });
 }
 
-fn run_guest_tcp_echo_server<F: FnOnce()>(
-    svc: &NetService,
-    shm: &mut GuestShm,
-    guest_mac: EthernetAddress,
-    mtu: usize,
-    listen_port: u16,
-    total_bytes: usize,
-    on_listening: Option<F>,
-) {
-    let (mut gdev, mut giface) = new_guest_iface(guest_mac, mtu);
-    let t0 = Instant::now();
-    gdev.rx_queue.push_back(build_arp_reply(GW_MAC, GW_IPV4, guest_mac, GUEST_IPV4).to_vec());
+#[test]
+fn helper_sec_w3c_03_prebound_hostfwd_runs_inside_hardened_net_helper_seatbelt() {
+    let dir = TempDir::new("jailed_helper");
+    let sock_path = dir.path().join("net-sup.sock");
 
-    let mut gsockets = SocketSet::new(Vec::new());
-    let mut gsock = new_guest_tcp_socket(256 * 1024);
-    gsock.listen(listen_port).unwrap();
-    let gh = gsockets.add(gsock);
-    if let Some(cb) = on_listening {
-        cb();
-    }
+    let mut child = Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", "net::helper_tests::helper_jailed_bound_child_proc", "--nocapture"])
+        .env(JAILED_HELPER_SOCK_ENV, &sock_path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn jailed net-helper child");
 
-    let (mut echoed_total, mut scratch, mut pending) = (0usize, vec![0u8; 64 * 1024], VecDeque::new());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        let mut progress = false;
-        for _ in 0..64 {
-            if let Some((_, pkt, _)) = shm.try_recv_rx(svc) {
-                gdev.rx_queue.push_back(pkt);
-                progress = true;
-            } else {
-                break;
-            }
-        }
-        let _ = giface.poll(smol_now(t0), &mut gdev, &mut gsockets);
-        let sock = gsockets.get_mut::<tcp::Socket>(gh);
-        if sock.can_recv() && pending.len() < 256 * 1024 {
-            let n = sock.recv_slice(&mut scratch).unwrap_or(0);
-            if n > 0 {
-                pending.extend(&scratch[..n]);
-                progress = true;
-            }
-        }
-        if sock.can_send() && !pending.is_empty() {
-            let (a, _) = pending.as_slices();
-            let n = sock.send_slice(a).unwrap_or(0);
-            if n > 0 {
-                pending.drain(..n);
-                echoed_total += n;
-                progress = true;
-            }
-        }
-        if echoed_total == total_bytes && sock.send_queue() == 0 && sock.state() == TcpState::CloseWait {
-            sock.close();
-        }
-        let _ = giface.poll_egress(smol_now(t0), &mut gdev, &mut gsockets);
-        while let Some(pkt) = gdev.tx_queue.front() {
-            if shm.send_tx(svc, 0, pkt) {
-                gdev.tx_queue.pop_front();
-                progress = true;
-            } else {
-                break;
-            }
-        }
-        if echoed_total == total_bytes && gsockets.get::<tcp::Socket>(gh).state() == TcpState::Closed {
+    let mut child_out = child.stdout.take().expect("child stdout");
+    let (mut acc, mut chunk, mut bound_port) = (Vec::new(), [0u8; 256], None);
+    while acc.len() < 8192 {
+        let n = child_out.read(&mut chunk).unwrap_or(0);
+        if n == 0 {
             break;
         }
-        if !progress {
-            thread::sleep(Duration::from_millis(1));
+        acc.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&acc);
+        if let Some(rest) = text.split("JAILED_HOSTFWD_PORT=").nth(1)
+            && let Some(line) = rest.lines().next()
+            && let Ok(port) = line.trim().parse::<u16>()
+        {
+            bound_port = Some(port);
+            break;
         }
     }
-    assert_eq!(echoed_total, total_bytes, "guest TCP echo server did not echo all bytes");
+    let bound_port = bound_port.expect("jailed BoundNetHelper did not report JAILED_HOSTFWD_PORT");
+    assert_ne!(bound_port, 0);
+
+    let cfg = NetConfig::default();
+    let guest_mac = EthernetAddress(cfg.mac);
+    let rx_irqs = Arc::new(AtomicU64::new(0));
+    let svc = NetService::start_with_helper(
+        dir.path(),
+        &cfg,
+        &sock_path,
+        make_rx_irq_callbacks(Arc::clone(&rx_irqs)),
+    )
+    .expect("connect to Seatbelt-jailed BoundNetHelper");
+    let mut shm = GuestShm::map(svc.shm_fd());
+    run_dhcpv4_roundtrip(&svc, &mut shm, 0, guest_mac, &rx_irqs);
+
+    let payload = b"prebound-hostfwd-through-hardened-net-helper-seatbelt";
+    let expected = payload.to_vec();
+    let client = thread::spawn(move || {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, bound_port)).expect("connect jailed hostfwd");
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(&expected).unwrap();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).unwrap();
+        assert_eq!(got, expected);
+    });
+    run_guest_tcp_echo_server::<fn()>(&svc, &mut shm, guest_mac, cfg.mtu as usize, 5201, payload.len(), None);
+    client.join().unwrap();
+
+    drop(shm);
+    drop(svc);
+    let status = child.wait().expect("wait jailed net-helper child");
+    assert!(status.success(), "jailed BoundNetHelper child failed: {status}");
+    assert!(!sock_path.exists(), "jailed BoundNetHelper must unlink net-sup.sock inside Seatbelt");
+}
+
+#[test]
+fn helper_jailed_bound_child_proc() {
+    let Ok(sock_env) = std::env::var(JAILED_HELPER_SOCK_ENV) else {
+        return;
+    };
+    let sock_path = PathBuf::from(sock_env);
+    let canon_parent = std::fs::canonicalize(sock_path.parent().unwrap()).unwrap();
+    let resolved_sock = canon_parent.join(sock_path.file_name().unwrap());
+
+    let bound = BoundNetHelper::bind(NetHelperConfig {
+        socket_path: resolved_sock.clone(),
+        net: NetConfig {
+            host_loopback: false,
+            host_fwds: vec![NetHostFwd { host_port: 0, guest_port: 5201, udp: false }],
+            ..NetConfig::default()
+        },
+    })
+    .expect("BoundNetHelper::bind before Seatbelt");
+
+    let [(port, is_udp)] = bound.bound_hostfwd_ports().try_into().expect("1 prebound TCP hostfwd");
+    assert!(!is_udp && port != 0);
+
+    // Enter tightened plans::net_helper_with_policy (strict: no loopback, no network-bind!).
+    let plan = guesthouse_jail::macos::plans::net_helper_with_policy(
+        &[bound.socket_path()],
+        &[],
+        bound.host_loopback(),
+        false,
+    )
+    .expect("build net_helper_with_policy plan");
+    guesthouse_jail::macos::apply(&plan).expect("apply net_helper_with_policy Seatbelt");
+
+    // Prove kernel denies new binds inside Seatbelt before starting event loop.
+    assert_eq!(
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    println!("JAILED_HOSTFWD_PORT={port}");
+    let _ = std::io::stdout().flush();
+
+    bound.run().expect("BoundNetHelper::run inside tightened Seatbelt");
 }

@@ -88,7 +88,7 @@ pub fn find_native_vmm_binary_for(qemu: Option<&Path>, signed: bool) -> Option<P
     if signed {
         return find_native_vmm_binary_in(None, qemu, exe.as_deref(), false);
     }
-    let env_bin = std::env::var_os(VMM_BIN_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let env_bin = crate::environment::development(VMM_BIN_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
     let is_custom_qemu_standin =
         qemu.is_some_and(|q| q.file_name() != Some(OsStr::new(crate::tools::Tool::Qemu.file_name())));
     if is_custom_qemu_standin {
@@ -100,7 +100,7 @@ pub fn find_native_vmm_binary_for(qemu: Option<&Path>, signed: bool) -> Option<P
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
-    path.metadata().is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
 }
 
 /// Finds a sibling executable `guesthouse-fsd` beside `vmm_bin` (or fallback `qemu`).

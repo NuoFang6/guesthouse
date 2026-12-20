@@ -309,7 +309,7 @@ pub fn run(options: &Options) -> io::Result<()> {
     let own_queue = sandbox::warm_up_metal();
     // Enter Seatbelt after all startup/dlopen/socket-bind/keeper-spawn/Metal-init work and
     // strictly before processing any untrusted guest command streams.
-    sandbox::enter(&taker)?;
+    sandbox::enter(&taker, options)?;
     // Drop order on exit: `kosm` stops first (signaling any pending `show_event` in `ctx_finish`
     // and shutting the gate), then `_exporter` drains and drops all Metal textures, and `memory`
     // stays mapped until the export thread has joined.

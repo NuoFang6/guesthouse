@@ -4,6 +4,9 @@
 //! Devices, PCIe host bridges, VirtIO transports, and the JSON RPC control server plug into
 //! these thread-safe boundaries without modifying the core hypervisor modules.
 
+use std::fmt;
+use std::os::fd::OwnedFd;
+
 use guesthouse_hvf_sys::HvError;
 use serde::{Deserialize, Serialize};
 
@@ -136,6 +139,34 @@ pub enum VmmInputEvent {
     Sync,
 }
 
+/// Error returned by removable disc control operations (such as `change_disc_fd`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiscError {
+    /// No removable disc drive is attached or target does not support the operation.
+    Unsupported(String),
+    /// Requested AHCI port index is out of range.
+    PortOutOfRange { port: usize, ports: usize },
+    /// Guest locked the CD-ROM tray and `force` was `false`.
+    TrayLocked,
+    /// Provided disc media FD is not a valid readable regular file.
+    InvalidMedia(String),
+}
+
+impl fmt::Display for DiscError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(msg) => f.write_str(msg),
+            Self::PortOutOfRange { port, ports } => {
+                write!(f, "ahci: port {port} out of range (ports={ports})")
+            }
+            Self::TrayLocked => f.write_str("tray is locked"),
+            Self::InvalidMedia(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for DiscError {}
+
 /// Control surface invoked by the `<run_dir>/vmm.sock` JSON RPC server.
 pub trait VmControlTarget: Send + Sync {
     /// Query current VM execution state.
@@ -178,9 +209,20 @@ pub trait VmControlTarget: Send + Sync {
         self.accel_stats().tso_enabled
     }
 
+    /// Query strict Seatbelt sandbox confinement state `(state, reasons)` for `"status"` RPC.
+    fn sandbox_status(&self) -> (&'static str, Vec<String>) {
+        ("unknown", Vec::new())
+    }
+
     /// Optional removable disc media change (`disc_change` RPC).
     fn change_disc(&self, _path: Option<&str>, _force: bool) -> Result<(), String> {
         Err("disc drive is not attached".to_string())
+    }
+
+    /// Optional removable disc media change via an `SCM_RIGHTS` file descriptor
+    /// (`disc_change` RPC with `use_fd: true`), usable under strict Seatbelt confinement.
+    fn change_disc_fd(&self, _fd: OwnedFd, _force: bool) -> Result<(), DiscError> {
+        Err(DiscError::Unsupported("disc drive is not attached".to_string()))
     }
 
     /// Optional guest disc eject request (`disc_eject` RPC).

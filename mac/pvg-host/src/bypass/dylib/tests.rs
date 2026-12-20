@@ -160,3 +160,45 @@ fn running_set_clock_calls_optional_symbol_and_handles_absence() {
 
     assert_eq!(STOPPED.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn per_vm_pipeline_archive_isolation_traversal_fallback_and_dev_override() {
+    use std::ffi::OsStr;
+
+    let support = Path::new("/tmp/support-root");
+
+    // Two distinct VMs receive distinct per-VM archive files and writable folders.
+    let (arc_a, dir_a) = resolve_archive_with(None, Some(support), "lane1");
+    let (arc_b, dir_b) = resolve_archive_with(None, Some(support), "lane2");
+    assert_eq!(dir_a, Some(support.join("kosm/machines/lane1")));
+    assert_eq!(dir_b, Some(support.join("kosm/machines/lane2")));
+    assert_eq!(
+        arc_a.unwrap().to_str().unwrap(),
+        "/tmp/support-root/kosm/machines/lane1/kosm-pipelines.mtl4archive"
+    );
+    assert_eq!(
+        arc_b.unwrap().to_str().unwrap(),
+        "/tmp/support-root/kosm/machines/lane2/kosm-pipelines.mtl4archive"
+    );
+
+    // Path-traversal VM ID is sanitized to "default", staying strictly inside kosm/machines/.
+    let (arc_trav, dir_trav) = resolve_archive_with(None, Some(support), "../../etc");
+    assert_eq!(dir_trav, Some(support.join("kosm/machines/default")));
+    assert_eq!(
+        arc_trav.unwrap().to_str().unwrap(),
+        "/tmp/support-root/kosm/machines/default/kosm-pipelines.mtl4archive"
+    );
+
+    // Explicit GUESTHOUSE_KOSM_ARCHIVE dev override wins; empty disables archive without dir.
+    let (arc_ov, dir_ov) = resolve_archive_with(
+        Some(OsStr::new("/tmp/dev-override/custom.mtl4archive")),
+        Some(support),
+        "lane1",
+    );
+    assert_eq!(dir_ov, Some(PathBuf::from("/tmp/dev-override")));
+    assert_eq!(arc_ov.unwrap().to_str().unwrap(), "/tmp/dev-override/custom.mtl4archive");
+
+    let (arc_off, dir_off) = resolve_archive_with(Some(OsStr::new("")), Some(support), "lane1");
+    assert_eq!(dir_off, None);
+    assert_eq!(arc_off.unwrap().to_str().unwrap(), "");
+}

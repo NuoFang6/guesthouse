@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -47,9 +47,10 @@ use crate::pci::{
     PciHostBridge, PvgFwdConfig, PvgFwdPci, parse_kosm_bus_services,
 };
 use crate::psci::ExitReason;
+use crate::sandbox::{HelperIsolation, SandboxReport, SandboxStatus};
 use crate::smbios::{self, SmbiosConfig};
 use crate::traits::{
-    AccelStats, BlockStats, IrqSink, Stage2Mapper, VmControlTarget, VmStatus, VmmInputEvent,
+    AccelStats, BlockStats, DiscError, IrqSink, Stage2Mapper, VmControlTarget, VmStatus, VmmInputEvent,
 };
 use crate::vcpu::{GuestPhysMap, VcpuManager, VcpuRunConfig, VmSyncState, host_counter_ticks};
 use crate::virtio::{
@@ -83,6 +84,7 @@ struct MachineControlTarget {
     kosm_bus: Option<Arc<KosmBusPci>>,
     input: MachineInputRouter,
     mixer: Mutex<(u8, bool)>,
+    sandbox_report: Arc<OnceLock<SandboxReport>>,
 }
 
 impl VmControlTarget for MachineControlTarget {
@@ -173,6 +175,13 @@ impl VmControlTarget for MachineControlTarget {
         ahci.change_disc(0, path.map(Path::new), force)
     }
 
+    fn change_disc_fd(&self, fd: OwnedFd, force: bool) -> Result<(), DiscError> {
+        let Some(ref ahci) = self.ahci else {
+            return Err(DiscError::Unsupported("disc drive is not attached".to_string()));
+        };
+        ahci.change_disc_fd(fd, force)
+    }
+
     fn eject_disc(&self) -> Result<(), String> {
         let Some(ref ahci) = self.ahci else {
             return Err("disc drive is not attached".to_string());
@@ -200,6 +209,13 @@ impl VmControlTarget for MachineControlTarget {
     fn tso_enabled(&self) -> bool {
         self.vcpus.tso_enabled()
     }
+
+    fn sandbox_status(&self) -> (&'static str, Vec<String>) {
+        match self.sandbox_report.get() {
+            Some(r) => (r.state, r.reasons.iter().map(|s| (*s).to_string()).collect()),
+            None => ("unknown", Vec::new()),
+        }
+    }
 }
 
 /// Assembled and runnable native ARM64 virtual machine.
@@ -209,6 +225,19 @@ impl Machine {
     /// Create, boot, and run the VM until shutdown (`PowerOff`, `Reset`, `Quit`, or signal).
     pub fn run(mut cfg: MachineConfig) -> Result<ExitReason, String> {
         cfg.validate()?;
+        let helpers = HelperIsolation {
+            has_fs_supervisor: cfg.fs_supervisor_sock.is_some(),
+            has_audio_helper: cfg.audio_helper_sock.is_some(),
+            has_net_helper: cfg.net_helper_sock.is_some(),
+        };
+        if cfg.require_sandbox
+            && let Err(reasons) = crate::sandbox::check_strict_eligibility_with_helpers(&cfg, helpers)
+        {
+            return Err(format!(
+                "--require-sandbox 1 refused startup: strict Seatbelt deferred ({})",
+                reasons.join(", ")
+            ));
+        }
         validate_or_create_run_dir(&cfg.run_dir)?;
         if !cfg.run_dir.as_os_str().is_empty()
             && let Ok(canon) = fs::canonicalize(&cfg.run_dir)
@@ -358,15 +387,22 @@ impl Machine {
 
         // 00:01.0 virtio-net-pci (omitted when Kosm-Net is active so guest has one clean eth0)
         if let Some(net_bdf) = slot_plan.net_bdf {
-            let net_spec = VirtioNetConfig {
+            let mut net_spec = VirtioNetConfig {
                 mac: cfg.mac,
                 mtu: cfg.mtu,
                 host_loopback: cfg.net_host_loopback,
                 hostfwds: Vec::new(),
             }
             .with_net_hostfwds(&cfg.hostfwds)
-            .with_guest_fwds(cfg.net_guestfwds.clone());
+            .with_guest_fwds(cfg.net_guestfwds.clone())
+            .with_run_dir(cfg.run_dir.clone());
+            if let Some(ref helper_sock) = cfg.net_helper_sock {
+                net_spec = net_spec.with_net_helper_socket(helper_sock.clone());
+            }
             let net_dev = Arc::new(VirtioNetDevice::new(net_spec));
+            if cfg.net_helper_sock.is_some() {
+                net_dev.connect_helper().map_err(|e| format!("connect virtio-net helper: {e}"))?;
+            }
             pci_bus.add_device(Arc::new(VirtioPciDevice::new(
                 net_bdf,
                 net_dev,
@@ -383,78 +419,52 @@ impl Machine {
         let mut blk_devices: Vec<Arc<VirtioBlkDevice>> = Vec::new();
         for (idx, disk) in cfg.disks.iter().enumerate() {
             let controller = disk.effective_controller(cfg.disk_controller);
-            let read_only = disk.read_only;
-            if idx == 0 {
-                let bdf = slot_plan.primary_disk_bdf.expect("primary_disk_bdf present");
-                let serial = disk.serial.clone().unwrap_or_else(|| cfg.disk_serial.clone());
-                let backend = Arc::new(
-                    FileBlockBackend::open(
-                        &disk.path,
-                        serial.clone(),
-                        cfg.disk_flush,
-                        cfg.disk_nocache,
-                        read_only,
-                    )
-                    .map_err(|e| format!("open --disk {}: {e}", disk.path.display()))?,
-                );
-                match controller {
-                    DiskController::Nvme => {
-                        let intx_intid = INTID_PCIE_INTA + (u32::from(bdf.dev) % 4);
-                        let nvme = Arc::new(NvmePci::new(
-                            NvmePciConfig { bdf, serial, max_io_queues: cfg.disk_queues, intx_intid },
-                            backend,
-                            Arc::clone(&mem),
-                            Arc::clone(&gic),
-                        ));
-                        pci_bus.add_device(nvme.clone())?;
-                        nvme_primary = Some(nvme);
-                    }
-                    DiskController::Virtio => {
-                        let blk = Arc::new(VirtioBlkDevice::new(backend, cfg.disk_queues));
-                        pci_bus.add_device(Arc::new(VirtioPciDevice::new(
-                            bdf,
-                            blk.clone(),
-                            Arc::clone(&mem),
-                            Arc::clone(&gic),
-                        )))?;
-                        blk_devices.push(blk);
-                    }
-                }
+            let (bdf, serial) = if idx == 0 {
+                (
+                    slot_plan.primary_disk_bdf.expect("primary_disk_bdf present"),
+                    disk.serial.clone().unwrap_or_else(|| cfg.disk_serial.clone()),
+                )
             } else {
-                let bdf = slot_plan.extra_disk_bdfs[idx - 1];
-                let serial = disk.serial.clone().unwrap_or_else(|| format!("extra{idx}"));
-                let backend = Arc::new(
-                    FileBlockBackend::open(
-                        &disk.path,
-                        serial.clone(),
-                        cfg.disk_flush,
-                        cfg.disk_nocache,
-                        read_only,
-                    )
-                    .map_err(|e| format!("open --disk {}: {e}", disk.path.display()))?,
-                );
-                match controller {
-                    DiskController::Nvme => {
-                        let intx_intid = INTID_PCIE_INTA + (u32::from(bdf.dev) % 4);
-                        let nvme = Arc::new(NvmePci::new(
-                            NvmePciConfig { bdf, serial, max_io_queues: cfg.disk_queues, intx_intid },
-                            backend,
-                            Arc::clone(&mem),
-                            Arc::clone(&gic),
-                        ));
-                        pci_bus.add_device(nvme.clone())?;
+                (
+                    slot_plan.extra_disk_bdfs[idx - 1],
+                    disk.serial.clone().unwrap_or_else(|| format!("extra{idx}")),
+                )
+            };
+            let backend = Arc::new(
+                FileBlockBackend::open(
+                    &disk.path,
+                    serial.clone(),
+                    cfg.disk_flush,
+                    cfg.disk_nocache,
+                    disk.read_only,
+                )
+                .map_err(|e| format!("open --disk {}: {e}", disk.path.display()))?,
+            );
+            match controller {
+                DiskController::Nvme => {
+                    let intx_intid = INTID_PCIE_INTA + (u32::from(bdf.dev) % 4);
+                    let nvme = Arc::new(NvmePci::new(
+                        NvmePciConfig { bdf, serial, max_io_queues: cfg.disk_queues, intx_intid },
+                        backend,
+                        Arc::clone(&mem),
+                        Arc::clone(&gic),
+                    ));
+                    pci_bus.add_device(nvme.clone())?;
+                    if idx == 0 {
+                        nvme_primary = Some(nvme);
+                    } else {
                         nvme_extras.push(nvme);
                     }
-                    DiskController::Virtio => {
-                        let blk = Arc::new(VirtioBlkDevice::new(backend, cfg.disk_queues));
-                        pci_bus.add_device(Arc::new(VirtioPciDevice::new(
-                            bdf,
-                            blk.clone(),
-                            Arc::clone(&mem),
-                            Arc::clone(&gic),
-                        )))?;
-                        blk_devices.push(blk);
-                    }
+                }
+                DiskController::Virtio => {
+                    let blk = Arc::new(VirtioBlkDevice::new(backend, cfg.disk_queues));
+                    pci_bus.add_device(Arc::new(VirtioPciDevice::new(
+                        bdf,
+                        blk.clone(),
+                        Arc::clone(&mem),
+                        Arc::clone(&gic),
+                    )))?;
+                    blk_devices.push(blk);
                 }
             }
         }
@@ -731,6 +741,7 @@ impl Machine {
         let vcpus = Arc::new(vcpus);
 
         // 12. Start quiescent `<run_dir>/vmm.sock` control server.
+        let sandbox_report = Arc::new(OnceLock::new());
         let control_target: Arc<dyn VmControlTarget> = Arc::new(MachineControlTarget {
             vcpus: Arc::clone(&vcpus),
             ged: Arc::clone(&ged),
@@ -744,6 +755,7 @@ impl Machine {
             kosm_bus: kosm_bus.clone(),
             input: MachineInputRouter::new(kosm_bus.clone(), Arc::clone(&pl011)),
             mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
+            sandbox_report: Arc::clone(&sandbox_report),
         });
         let vmm_sock_path = cfg.resolved_vmm_sock().map(canonicalize_parent_for_unlink);
         let mut control = match vmm_sock_path.clone() {
@@ -762,13 +774,23 @@ impl Machine {
         let unlink_owned =
             collect_strict_unlink_paths(&cfg, kosm_svc_mask, pid_file.as_deref(), vmm_sock_path.as_deref());
         let unlink_refs: Vec<&Path> = unlink_owned.iter().map(PathBuf::as_path).collect();
-        let helpers = crate::sandbox::HelperIsolation {
-            has_fs_supervisor: cfg.fs_supervisor_sock.is_some(),
-            has_audio_helper: cfg.audio_helper_sock.is_some(),
-            has_net_helper: cfg.net_helper_sock.is_some(),
+        let sandbox_status =
+            match crate::sandbox::enter_strict_if_eligible_with_helpers(&cfg, helpers, &unlink_refs) {
+                Ok(status) => status,
+                Err(err) => {
+                    if let Some(ref pf) = pid_file {
+                        let _ = fs::remove_file(pf);
+                    }
+                    return Err(err);
+                }
+            };
+        let report = SandboxReport::from_status(&sandbox_status);
+        let unlink_rules = match sandbox_status {
+            SandboxStatus::Applied { unlink_rules } => Some(unlink_rules),
+            _ => None,
         };
-        let _sandbox_status =
-            crate::sandbox::enter_strict_if_eligible_with_helpers(&cfg, helpers, &unlink_refs)?;
+        eprintln!("{}", report.startup_log_line(unlink_rules));
+        let _ = sandbox_report.set(report);
 
         // 14. Release vCPUs and block until guest powers off, resets, or host requests quit/signal.
         start_guard.release();

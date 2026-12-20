@@ -46,15 +46,32 @@ fn resolv_conf_target() -> io::Result<PathBuf> {
 }
 
 /// Seatbelt plan for `guesthouse-kosm-helper net-helper` (the out-of-process `smoltcp` + BSD
-/// socket NAT engine), entered after `net-sup.sock` is bound.
+/// socket NAT engine), entered after `net-sup.sock` and all `hostfwd` sockets are pre-bound.
 ///
-/// Denies everything by default: no fork/exec, no Mach service lookups, and no arbitrary file
-/// reads, writes, or Unix-socket connections. Grants IPv4/IPv6 TCP/UDP/ICMP NAT and `hostfwd`
-/// networking, `net.routetable.` interface enumeration (`getifaddrs`), read-only access to
-/// `/etc/resolv.conf` and its resolved target, exact `file-write-unlink` rules for resolved
-/// `unlink_paths` (e.g. `<run_dir>/net-sup.sock`), and exact `network-outbound` connect rules
-/// for resolved `guestfwd_sockets` (e.g. `<run_dir>/share.sock`).
+/// Defaults to strict loopback isolation (`allow_loopback = false`, `allow_loopback_dns = false`).
+/// Use [`net_helper_with_policy`] when the VM explicitly enables host loopback access or when
+/// `/etc/resolv.conf` points at a local loopback DNS stub resolver on port 53.
 pub fn net_helper(unlink_paths: &[&Path], guestfwd_sockets: &[&Path]) -> io::Result<Plan> {
+    net_helper_with_policy(unlink_paths, guestfwd_sockets, false, false)
+}
+
+/// Seatbelt plan for `guesthouse-kosm-helper net-helper` with explicit host-loopback and
+/// loopback-DNS policy.
+///
+/// Denies everything by default: no fork/exec, no Mach service lookups, no `network-bind`
+/// (pre-bound TCP/UDP `hostfwd` listeners remain usable), and no arbitrary file reads, writes,
+/// or Unix-socket connections. Grants outbound IPv4/IPv6 NAT networking, optional kernel-level
+/// loopback port-53 exemption when `!allow_loopback && allow_loopback_dns`, `net.routetable.`
+/// interface enumeration (`getifaddrs`), read-only access to `/etc/resolv.conf` and its resolved
+/// target, exact `file-write-unlink` rules for resolved `unlink_paths` (e.g.
+/// `<run_dir>/net-sup.sock`), and exact `network-outbound` connect rules for resolved
+/// `guestfwd_sockets` (e.g. `<run_dir>/share.sock`).
+pub fn net_helper_with_policy(
+    unlink_paths: &[&Path],
+    guestfwd_sockets: &[&Path],
+    allow_loopback: bool,
+    allow_loopback_dns: bool,
+) -> io::Result<Plan> {
     let mut rules = Vec::with_capacity(1 + unlink_paths.len() + guestfwd_sockets.len());
     let resolv_target = resolv_conf_target()?;
     rules.push(Rule::allow(Access::Read, Place::Exactly(resolv_target)));
@@ -72,7 +89,14 @@ pub fn net_helper(unlink_paths: &[&Path], guestfwd_sockets: &[&Path]) -> io::Res
             rules.push(rule);
         }
     }
-    Ok(Plan { rules, network: true, net_helper: true, ..Plan::nothing() })
+    Ok(Plan {
+        rules,
+        network: true,
+        net_helper: true,
+        net_helper_allow_loopback: allow_loopback,
+        net_helper_allow_loopback_dns: allow_loopback_dns,
+        ..Plan::nothing()
+    })
 }
 
 /// Seatbelt plan for `guesthouse-kosm-helper audio-helper` (the out-of-process CoreAudio +
@@ -320,6 +344,8 @@ mod tests {
             net_helper(&[sup.as_path(), dup_sup.as_path()], &[share.as_path(), dup_share.as_path()]).unwrap();
         assert!(plan.network);
         assert!(plan.net_helper);
+        assert!(!plan.net_helper_allow_loopback);
+        assert!(!plan.net_helper_allow_loopback_dns);
         assert!(!plan.programs);
         assert!(!plan.others);
         assert!(!plan.metal);
@@ -329,7 +355,14 @@ mod tests {
         assert_eq!(plan.rules.len(), 3);
 
         let profile = plan.profile();
-        assert!(profile.text.starts_with("(version 1)\n(deny default)\n(allow network*)\n"));
+        assert!(profile.text.starts_with(
+            "(version 1)\n(deny default)\n\
+             (allow network-outbound (remote ip4 \"*:*\") (remote ip6 \"*:*\"))\n\
+             (allow network-inbound (local udp \"*:*\"))\n(deny network-bind)\n\
+             (deny network-outbound (remote ip4 \"localhost:*\") (remote ip6 \"localhost:*\"))\n"
+        ));
+        assert!(!profile.text.contains("(allow network*)"));
+        assert!(!profile.text.contains("localhost:53"));
         assert!(profile.text.contains("(deny network-outbound (remote unix-socket))\n"));
         assert!(profile.text.contains("(deny network-bind (local unix-socket))\n"));
         assert!(profile.text.contains("(deny network-inbound (local unix-socket))\n"));
@@ -356,6 +389,33 @@ mod tests {
                 real_dir.join("share (\"guestfwd\").sock").as_os_str().as_encoded_bytes().to_vec()
             )
         );
+
+        let dns_plan = net_helper_with_policy(&[sup.as_path()], &[share.as_path()], false, true)
+            .unwrap()
+            .with_net_helper_udp_hostfwd_ports(&[5353, 5353, 0]);
+        let dns_profile = dns_plan.profile();
+        let deny_lo = dns_profile
+            .text
+            .find(r#"(deny network-outbound (remote ip4 "localhost:*") (remote ip6 "localhost:*"))"#);
+        let allow_dns = dns_profile
+            .text
+            .find(r#"(allow network-outbound (remote ip4 "localhost:53") (remote ip6 "localhost:53"))"#);
+        assert!(deny_lo.is_some() && allow_dns > deny_lo);
+        assert_eq!(
+            dns_profile
+                .text
+                .matches(
+                    r#"(allow network-outbound (require-all (local udp "localhost:5353") (remote ip4 "localhost:*")))"#
+                )
+                .count(),
+            1
+        );
+
+        let open_lo_plan = net_helper_with_policy(&[sup.as_path()], &[], true, false).unwrap();
+        let open_lo_profile = open_lo_plan.profile();
+        assert!(!open_lo_profile.text.contains("(allow network*)"));
+        assert!(open_lo_profile.text.contains("(deny network-bind)\n"));
+        assert!(!open_lo_profile.text.contains("localhost:*"));
 
         assert!(net_helper(&[Path::new("relative/net-sup.sock")], &[]).is_err());
         assert!(net_helper(&[], &[Path::new("relative/share.sock")]).is_err());

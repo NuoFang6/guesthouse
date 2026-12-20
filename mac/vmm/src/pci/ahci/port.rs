@@ -2,11 +2,10 @@
 //! Per-port AHCI 1.3.1 register state (`AhciPort`), COMRESET/SRST handling, and
 //! Command List / Command Header / H2D FIS / PRDT execution engine.
 
-use std::sync::atomic::AtomicU64;
-
-use super::atapi::{AtapiOutcome, AtapiState};
+use super::atapi::{AtapiExec, AtapiOutcome, AtapiState};
 use super::media::{CdromMedia, PrdtError, PrdtWriter};
 use super::regs::*;
+use super::worker::AsyncReadJob;
 use crate::mem::GuestMemory;
 
 /// Register, FIS, and ATAPI logical unit state for one implemented AHCI port.
@@ -25,10 +24,12 @@ pub(super) struct AhciPort {
     pub(super) serr: u32,
     pub(super) sact: u32,
     pub(super) ci: u32,
+    pub(super) in_flight_mask: u32,
+    pub(super) io_gen: u64,
+    pub(super) swap_waiters: usize,
     pub(super) srst: bool,
     pub(super) init_fis_pending: bool,
     pub(super) atapi: AtapiState,
-    pub(super) io_buf: Box<[u8; STREAM_CHUNK_BYTES]>,
 }
 
 impl AhciPort {
@@ -48,10 +49,12 @@ impl AhciPort {
             serr: 0,
             sact: 0,
             ci: 0,
+            in_flight_mask: 0,
+            io_gen: 0,
+            swap_waiters: 0,
             srst: false,
             init_fis_pending: true,
             atapi: AtapiState::new(port_idx, media),
-            io_buf: Box::new([0u8; STREAM_CHUNK_BYTES]),
         }
     }
 
@@ -106,6 +109,8 @@ impl AhciPort {
         self.serr = 0;
         self.sact = 0;
         self.ci = 0;
+        self.in_flight_mask = 0;
+        self.io_gen = self.io_gen.wrapping_add(1);
         self.srst = false;
         self.init_fis_pending = true;
         self.atapi.reset_transport();
@@ -118,6 +123,8 @@ impl AhciPort {
         self.serr = 0;
         self.sact = 0;
         self.ci = 0;
+        self.in_flight_mask = 0;
+        self.io_gen = self.io_gen.wrapping_add(1);
         self.srst = false;
         self.atapi.reset_transport();
         if self.fre_enabled() && self.fb_gpa() != 0 {
@@ -147,7 +154,8 @@ impl AhciPort {
         }
     }
 
-    pub(super) fn write_cmd(&mut self, val: u32, mem: &GuestMemory) {
+    /// Returns `true` if stopping the command engine cancelled in-flight I/O (bumping `io_gen`).
+    pub(super) fn write_cmd(&mut self, val: u32, mem: &GuestMemory) -> bool {
         let old_cmd = self.cmd;
         let old_st = (old_cmd & PXCMD_ST) != 0;
         let old_fre = (old_cmd & PXCMD_FRE) != 0;
@@ -171,28 +179,46 @@ impl AhciPort {
         }
 
         // Stopping command engine clears PxCI and PxSACT per AHCI 1.3.1 Section 10.1.2.
+        let mut gen_bumped = false;
         if old_st && !new_st {
             self.ci = 0;
             self.sact = 0;
+            self.in_flight_mask = 0;
+            self.io_gen = self.io_gen.wrapping_add(1);
+            gen_bumped = true;
         }
 
         // Enabling FIS Receive delivers pending initial D2H signature FIS if PxFB is programmed.
         if !old_fre && new_fre && self.init_fis_pending && self.fb_gpa() != 0 {
             self.write_signature_fis(mem, false);
         }
+        gen_bumped
     }
 
-    pub(super) fn write_sctl(&mut self, val: u32, mem: &GuestMemory) {
+    /// Returns `true` if COMRESET completed and bumped `io_gen`.
+    pub(super) fn write_sctl(&mut self, val: u32, mem: &GuestMemory) -> bool {
         let old_det = self.sctl & PXSCTL_DET_MASK;
         let new_det = val & PXSCTL_DET_MASK;
         self.sctl = val & 0x0fff;
 
         match new_det {
-            PXSCTL_DET_COMRESET => self.ssts = 0,
-            PXSCTL_DET_DISABLE => self.ssts = PXSSTS_OFFLINE,
-            0 if old_det == PXSCTL_DET_COMRESET => self.finish_comreset(mem),
-            0 if old_det == PXSCTL_DET_DISABLE => self.ssts = PXSSTS_PRESENT_GEN3_ACTIVE,
-            _ => {}
+            PXSCTL_DET_COMRESET => {
+                self.ssts = 0;
+                false
+            }
+            PXSCTL_DET_DISABLE => {
+                self.ssts = PXSSTS_OFFLINE;
+                false
+            }
+            0 if old_det == PXSCTL_DET_COMRESET => {
+                self.finish_comreset(mem);
+                true
+            }
+            0 if old_det == PXSCTL_DET_DISABLE => {
+                self.ssts = PXSSTS_PRESENT_GEN3_ACTIVE;
+                false
+            }
+            _ => false,
         }
     }
 }
@@ -215,24 +241,100 @@ fn fail_host_bus(port: &mut AhciPort, mem: &GuestMemory, is_bits: u32) {
     port.is |= is_bits | PXIS_TFES | PXIS_DHRS;
 }
 
+/// Write PRDBC, `PxTFD`, optional PIO Setup FIS, D2H Register FIS, and `PxIS` for a completed
+/// ATAPI `PACKET` command (used by both synchronous metadata CDBs and async read completions).
+pub(super) fn complete_atapi_packet(
+    port: &mut AhciPort,
+    mem: &GuestMemory,
+    hdr_gpa: u64,
+    is_dma: bool,
+    written: usize,
+    saw_interrupt: bool,
+    outcome: AtapiOutcome,
+) {
+    write_prdbc(mem, hdr_gpa, written as u32);
+    match outcome {
+        AtapiOutcome::Good => {
+            port.tfd = PXTFD_READY;
+            let mut is_bits = PXIS_DHRS;
+            if !is_dma && written > 0 {
+                let pio = build_pio_setup_fis(
+                    true,
+                    ATA_STAT_DRDY | ATA_STAT_DSC | ATA_STAT_DRQ,
+                    0,
+                    ATA_STAT_DRDY | ATA_STAT_DSC,
+                    written.min(usize::from(u16::MAX)) as u16,
+                    0x02,
+                );
+                port.write_rx_fis(mem, RX_FIS_PIO_SETUP_OFF, &pio);
+                is_bits |= PXIS_PSS;
+            }
+            let d2h = build_d2h_fis(true, ATA_STAT_DRDY | ATA_STAT_DSC, 0, 0, 0, 0, 0, 0x03);
+            port.write_rx_fis(mem, RX_FIS_D2H_REG_OFF, &d2h);
+            if saw_interrupt {
+                is_bits |= PXIS_DPS;
+            }
+            port.is |= is_bits;
+        }
+        AtapiOutcome::CheckCondition(sk) => {
+            let status = ATA_STAT_DRDY | ATA_STAT_DSC | ATA_STAT_ERR;
+            let error = if sk == 0 { ATA_ERR_ABRT } else { (sk & 0x0f) << 4 };
+            port.tfd = (u32::from(error) << 8) | u32::from(status);
+            let d2h = build_d2h_fis(true, status, error, 0, 0, 0, 0, 0x03);
+            port.write_rx_fis(mem, RX_FIS_D2H_REG_OFF, &d2h);
+            port.is |= PXIS_DHRS | PXIS_TFES;
+        }
+        AtapiOutcome::HostBusDataError => {
+            fail_host_bus(port, mem, PXIS_HBDS);
+        }
+    }
+}
+
+/// Drain ready slots from `port.ci` in slot order until `port.ci == 0` or an async ATAPI sector
+/// read is started (at most one in-flight async read per port, preserving ATAPI command ordering).
+pub(super) fn drain_port_slots(
+    port_idx: usize,
+    port: &mut AhciPort,
+    mem: &GuestMemory,
+) -> Option<AsyncReadJob> {
+    if !port.st_enabled() || port.in_flight_mask != 0 || port.swap_waiters > 0 || port.ci == 0 {
+        return None;
+    }
+    for slot in 0u32..32 {
+        let bit = 1u32 << slot;
+        if (port.ci & bit) == 0 {
+            continue;
+        }
+        port.cmd = (port.cmd & !PXCMD_CCS_MASK) | ((slot << PXCMD_CCS_SHIFT) & PXCMD_CCS_MASK);
+        if let Some(job) = execute_command_slot(port_idx, slot, port, mem) {
+            return Some(job);
+        }
+        port.ci &= !bit;
+    }
+    None
+}
+
 /// Execute one AHCI command header in `slot` on `port_idx`.
-pub(super) fn execute_command_slot(
+///
+/// Returns `Some(AsyncReadJob)` when a non-zero ATAPI `READ(10)` / `READ(12)` has been
+/// validated and handed off to the AHCI worker thread (leaving `PxCI` bit `slot` set until
+/// completion), or `None` when the command completed synchronously.
+fn execute_command_slot(
     port_idx: usize,
     slot: u32,
     port: &mut AhciPort,
     mem: &GuestMemory,
-    rd_counter: &AtomicU64,
-) {
+) -> Option<AsyncReadJob> {
     let clb = port.clb_gpa();
     let Some(hdr_gpa) = (clb != 0).then(|| clb.checked_add(u64::from(slot) * 32)).flatten() else {
         fail_host_bus(port, mem, PXIS_HBFS);
-        return;
+        return None;
     };
 
     let mut hdr = [0u8; 16];
     if mem.read_bytes(hdr_gpa, &mut hdr).is_none() {
         fail_host_bus(port, mem, PXIS_HBFS);
-        return;
+        return None;
     }
 
     let dw0 = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
@@ -245,14 +347,14 @@ pub(super) fn execute_command_slot(
     if !(5..=16).contains(&cfl) || ctba == 0 {
         write_prdbc(mem, hdr_gpa, 0);
         fail_host_bus(port, mem, PXIS_HBFS);
-        return;
+        return None;
     }
 
     let mut cfis = [0u8; 20];
     if mem.read_bytes(ctba, &mut cfis).is_none() {
         write_prdbc(mem, hdr_gpa, 0);
         fail_host_bus(port, mem, PXIS_HBFS);
-        return;
+        return None;
     }
 
     if cfis[0] != FIS_TYPE_REG_H2D {
@@ -262,7 +364,7 @@ pub(super) fn execute_command_slot(
         let d2h = build_d2h_fis(true, status, ATA_ERR_ABRT, 0, 0, 0, 0, 0);
         port.write_rx_fis(mem, RX_FIS_D2H_REG_OFF, &d2h);
         port.is |= PXIS_DHRS | PXIS_TFES;
-        return;
+        return None;
     }
 
     // Device Control update (`C == 0`): handle Software Reset (`SRST`) cleanly.
@@ -278,14 +380,14 @@ pub(super) fn execute_command_slot(
             port.atapi.device_reset();
             port.write_signature_fis(mem, false);
         }
-        return;
+        return None;
     }
 
     // Validate PRDT bounds and descriptors before executing any ATA/ATAPI command.
     let Some(mut prdt) = PrdtWriter::parse(mem, ctba, prdtl) else {
         write_prdbc(mem, hdr_gpa, 0);
         fail_host_bus(port, mem, PXIS_HBFS);
-        return;
+        return None;
     };
 
     match cfis[2] {
@@ -313,6 +415,7 @@ pub(super) fn execute_command_slot(
                     fail_host_bus(port, mem, PXIS_HBDS);
                 }
             }
+            None
         }
         ATA_CMD_IDENTIFY => {
             // Abort ATA IDENTIFY DEVICE and re-advertise ATAPI signature (`0xEB140101`).
@@ -323,6 +426,7 @@ pub(super) fn execute_command_slot(
             let d2h = build_d2h_fis(true, status, ATA_ERR_ABRT, 0x01, 0x14, 0xeb, 0x00, 0x01);
             port.write_rx_fis(mem, RX_FIS_D2H_REG_OFF, &d2h);
             port.is |= PXIS_DHRS | PXIS_TFES;
+            None
         }
         ATA_CMD_DEVICE_RESET => {
             write_prdbc(mem, hdr_gpa, 0);
@@ -332,6 +436,7 @@ pub(super) fn execute_command_slot(
             let d2h = build_d2h_fis(true, ATA_STAT_DRDY | ATA_STAT_DSC, 0x01, 0x01, 0x14, 0xeb, 0x00, 0x01);
             port.write_rx_fis(mem, RX_FIS_D2H_REG_OFF, &d2h);
             port.is |= PXIS_DHRS;
+            None
         }
         ATA_CMD_SET_FEATURES
         | ATA_CMD_STANDBY_IMMEDIATE
@@ -343,6 +448,7 @@ pub(super) fn execute_command_slot(
             let d2h = build_d2h_fis(true, ATA_STAT_DRDY | ATA_STAT_DSC, 0, 0, 0, 0, cfis[7], 0);
             port.write_rx_fis(mem, RX_FIS_D2H_REG_OFF, &d2h);
             port.is |= PXIS_DHRS;
+            None
         }
         ATA_CMD_CHECK_POWER_MODE => {
             write_prdbc(mem, hdr_gpa, 0);
@@ -350,57 +456,48 @@ pub(super) fn execute_command_slot(
             let d2h = build_d2h_fis(true, ATA_STAT_DRDY | ATA_STAT_DSC, 0, 0, 0, 0, cfis[7], 0xff);
             port.write_rx_fis(mem, RX_FIS_D2H_REG_OFF, &d2h);
             port.is |= PXIS_DHRS;
+            None
         }
         ATA_CMD_PACKET => {
             let Some(acmd_gpa) = ctba.checked_add(0x40) else {
                 write_prdbc(mem, hdr_gpa, 0);
                 fail_host_bus(port, mem, PXIS_HBFS);
-                return;
+                return None;
             };
             let mut cdb = [0u8; 12];
             if mem.read_bytes(acmd_gpa, &mut cdb).is_none() {
                 write_prdbc(mem, hdr_gpa, 0);
                 fail_host_bus(port, mem, PXIS_HBFS);
-                return;
+                return None;
             }
             let is_dma = (cfis[3] & 0x01) != 0;
-            let outcome = port.atapi.execute(&cdb, &mut prdt, &mut port.io_buf, rd_counter);
-            let written = prdt.bytes_written();
-            write_prdbc(mem, hdr_gpa, written as u32);
-
-            match outcome {
-                AtapiOutcome::Good => {
-                    port.tfd = PXTFD_READY;
-                    let mut is_bits = PXIS_DHRS;
-                    if !is_dma && written > 0 {
-                        let pio = build_pio_setup_fis(
-                            true,
-                            ATA_STAT_DRDY | ATA_STAT_DSC | ATA_STAT_DRQ,
-                            0,
-                            ATA_STAT_DRDY | ATA_STAT_DSC,
-                            written.min(usize::from(u16::MAX)) as u16,
-                            0x02,
-                        );
-                        port.write_rx_fis(mem, RX_FIS_PIO_SETUP_OFF, &pio);
-                        is_bits |= PXIS_PSS;
-                    }
-                    let d2h = build_d2h_fis(true, ATA_STAT_DRDY | ATA_STAT_DSC, 0, 0, 0, 0, 0, 0x03);
-                    port.write_rx_fis(mem, RX_FIS_D2H_REG_OFF, &d2h);
-                    if prdt.saw_interrupt() {
-                        is_bits |= PXIS_DPS;
-                    }
-                    port.is |= is_bits;
+            match port.atapi.execute(&cdb, &mut prdt) {
+                AtapiExec::Done(outcome) => {
+                    complete_atapi_packet(
+                        port,
+                        mem,
+                        hdr_gpa,
+                        is_dma,
+                        prdt.bytes_written(),
+                        prdt.saw_interrupt(),
+                        outcome,
+                    );
+                    None
                 }
-                AtapiOutcome::CheckCondition(sk) => {
-                    let status = ATA_STAT_DRDY | ATA_STAT_DSC | ATA_STAT_ERR;
-                    let error = if sk == 0 { ATA_ERR_ABRT } else { (sk & 0x0f) << 4 };
-                    port.tfd = (u32::from(error) << 8) | u32::from(status);
-                    let d2h = build_d2h_fis(true, status, error, 0, 0, 0, 0, 0x03);
-                    port.write_rx_fis(mem, RX_FIS_D2H_REG_OFF, &d2h);
-                    port.is |= PXIS_DHRS | PXIS_TFES;
-                }
-                AtapiOutcome::HostBusDataError => {
-                    fail_host_bus(port, mem, PXIS_HBDS);
+                AtapiExec::AsyncRead(prepared) => {
+                    port.in_flight_mask |= 1u32 << slot;
+                    port.tfd = (port.tfd & !0xff) | u32::from(ATA_STAT_BSY | ATA_STAT_DRDY);
+                    Some(AsyncReadJob {
+                        port_idx,
+                        slot,
+                        io_gen: port.io_gen,
+                        hdr_gpa,
+                        is_dma,
+                        media: prepared.media,
+                        byte_offset: prepared.byte_offset,
+                        target_bytes: prepared.target_bytes,
+                        prdt: prdt.into_owned(),
+                    })
                 }
             }
         }
@@ -411,6 +508,7 @@ pub(super) fn execute_command_slot(
             let d2h = build_d2h_fis(true, status, ATA_ERR_ABRT, 0, 0, 0, cfis[7], 0);
             port.write_rx_fis(mem, RX_FIS_D2H_REG_OFF, &d2h);
             port.is |= PXIS_DHRS | PXIS_TFES;
+            None
         }
     }
 }
