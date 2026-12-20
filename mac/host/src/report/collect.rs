@@ -119,10 +119,12 @@ fn machine(found: &mut Collection, request: &Request, places: &Places, id: &str)
     let mut logs: Vec<(&str, &str)> =
         vec![("machine/guard.log", "host.out"), ("machine/rmhost.log", "rmhost.log")];
     let has_vmm_log = run.join(crate::vmm::NATIVE_LOG_FILE).is_file();
-    if has_vmm_log {
+    let has_qemu_log = run.join(crate::vmm::QEMU_LOG_FILE).is_file();
+    let native_backend = crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm;
+    if has_vmm_log || (!has_qemu_log && native_backend) {
         logs.insert(0, ("machine/vmm.log", crate::vmm::NATIVE_LOG_FILE));
     }
-    if !has_vmm_log || run.join(crate::vmm::QEMU_LOG_FILE).is_file() {
+    if has_qemu_log || (!has_vmm_log && !native_backend) {
         logs.insert(0, ("machine/qemu.log", crate::vmm::QEMU_LOG_FILE));
     }
     if request.include_serial {
@@ -268,7 +270,7 @@ fn crashes(found: &mut Collection, home: &Path) {
     if recent.is_empty() {
         found.add(
             "host/crashes.txt",
-            "No crash reports of Guesthouse, QEMU or the graphics process in the last two weeks.\n"
+            "No crash reports of Guesthouse, guesthouse-vmm, QEMU or the graphics process in the last two weeks.\n"
                 .to_owned(),
         );
         return;
@@ -331,6 +333,8 @@ mod crash_names {
         for name in [
             "Guesthouse-2026-12-12-101010.ips",
             "guesthouse-agent-2026-12-12-101010.ips",
+            "guesthouse-vmm-2026-12-12-101010.ips",
+            "guesthouse-kosm-helper-2026-12-12-101010.ips",
             "guesthouse-screen-2026-12-12-101010.ips",
             "guesthouse-pvg-host-2026-12-12-101010.ips",
             "qemu-system-aarch64-2026-12-12-101010.ips",

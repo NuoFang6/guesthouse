@@ -70,7 +70,11 @@ use crate::shm::{ShmRegion, c_path};
 use crate::stream::StreamService;
 
 #[cfg(target_os = "macos")]
+pub use audio::helper::{AudioHelperConfig, AudioHelperServer, AudioHelperStop, BoundAudioHelper};
+#[cfg(target_os = "macos")]
 pub use fs::supervisor::{FsdSupervisor, FsdSupervisorConfig};
+#[cfg(target_os = "macos")]
+pub use net::helper::{BoundNetHelper, NetHelperConfig, NetHelperServer, NetHelperStopHandle};
 
 /// Service enablement bitmask constants (matching `KOSM_BUS_HOST_SVC_*` in `kosm_bus_host.h`).
 pub const KOSM_BUS_HOST_SVC_INPUT: u32 = 1 << 2;
@@ -312,6 +316,16 @@ pub(crate) fn validate_run_dir(run_dir: &Path) -> io::Result<()> {
 impl KosmBusHost {
     /// Creates and starts all configured Kosm-Bus host services rooted in `cfg.run_dir`.
     pub fn create(cfg: HostConfig) -> io::Result<Self> {
+        Self::create_with_helpers(cfg, None, None)
+    }
+
+    /// Creates and starts all configured Kosm-Bus host services, delegating Kosm-Net and/or
+    /// Kosm-Audio to out-of-process helpers over `SCM_RIGHTS` when their sockets are provided.
+    pub fn create_with_helpers(
+        cfg: HostConfig,
+        net_helper_socket: Option<&Path>,
+        audio_helper_socket: Option<&Path>,
+    ) -> io::Result<Self> {
         validate_run_dir(&cfg.run_dir)?;
 
         let callbacks = Arc::new(cfg.callbacks);
@@ -373,14 +387,26 @@ impl KosmBusHost {
 
         let net = if net_enabled {
             let net_cfg = cfg.net.unwrap_or_default();
-            Some(NetService::start(&cfg.run_dir, &net_cfg, Arc::clone(&callbacks))?)
+            let svc = match net_helper_socket {
+                Some(sock) => {
+                    NetService::start_with_helper(&cfg.run_dir, &net_cfg, sock, Arc::clone(&callbacks))?
+                }
+                None => NetService::start(&cfg.run_dir, &net_cfg, Arc::clone(&callbacks))?,
+            };
+            Some(svc)
         } else {
             None
         };
 
         let audio = if audio_enabled {
             let audio_cfg = cfg.audio.unwrap_or_default();
-            Some(AudioService::start(&cfg.run_dir, &audio_cfg, Arc::clone(&callbacks))?)
+            let svc = match audio_helper_socket {
+                Some(sock) => {
+                    AudioService::start_with_helper(&cfg.run_dir, &audio_cfg, sock, Arc::clone(&callbacks))?
+                }
+                None => AudioService::start(&cfg.run_dir, &audio_cfg, Arc::clone(&callbacks))?,
+            };
+            Some(svc)
         } else {
             None
         };

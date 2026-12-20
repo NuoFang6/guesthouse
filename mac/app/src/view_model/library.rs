@@ -70,11 +70,11 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
             is_error: true,
         });
     }
-    if app.resolved_qemu().is_none() {
+    if app.resolved_vmm().is_none() && app.resolved_qemu().is_none() {
         banners.push(OverviewBannerVm {
-            id: "missing_qemu".into(),
-            title: "QEMU not found".into(),
-            detail: "Install QEMU or pick its path in Settings before starting this machine.".into(),
+            id: "missing_vmm".into(),
+            title: "Hypervisor not found".into(),
+            detail: "Guesthouse could not find guesthouse-vmm or QEMU. Reinstall Guesthouse or pick a QEMU path in Settings before starting this machine.".into(),
             action_label: "Open Settings…".into(),
             action_id: "open_settings".into(),
             is_error: true,

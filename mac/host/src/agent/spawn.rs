@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! VMM process spawning, startup readiness polling, and child exit watching.
 
-use super::{Agent, PID_FILE, POLL, alpine, ending, kali, lock, vdec, webdav};
+use super::{Agent, PID_FILE, POLL, alpine, ending, kali, kosm_helpers, lock, vdec, webdav};
 use crate::launch::{self, Launch};
 use crate::process::{self, Pid};
 use crate::state::{Event, Status};
@@ -155,6 +155,7 @@ impl Agent {
                     for bin in std::iter::once(vmm_bin.as_path()).chain(qemu_opt.as_deref()) {
                         if let Some(dir) = bin.parent() {
                             if let Some(contents) = dir.parent() {
+                                dirs.push(contents.join("Resources/firmware"));
                                 dirs.push(contents.join("Resources/qemu"));
                             }
                             dirs.push(dir.to_path_buf());
@@ -334,6 +335,10 @@ impl Agent {
             &run_dir.join(vdec::VDEC_SOCKET_FILE),
             &run_dir.join(vdec::VDEC_PID_FILE),
             &run_dir.join(vdec::VDEC_LOG_FILE),
+            &run_dir.join(kosm_helpers::FSD_SUP_SOCK),
+            &run_dir.join(kosm_helpers::AUDIO_SUP_SOCK),
+            &run_dir.join(kosm_helpers::NET_SUP_SOCK),
+            &run_dir.join(kosm_helpers::MIC_SOCK),
         ] {
             let _ = fs::remove_file(stale);
         }
@@ -387,17 +392,24 @@ impl Agent {
         let log_file = vmm_kind.log_file_name();
         let log = crate::agent_log::output(&run_dir.join(log_file), false)
             .map_err(|error| format!("cannot write {}: {error}", run_dir.join(log_file).display()))?;
+        let webdav = webdav::start(launch)?;
+        let kosm_helpers = if vmm_kind == crate::vmm::VmmKind::GuesthouseVmm {
+            kosm_helpers::KosmHelperGuard::start(binary, launch, run_dir, self.shared.config.signed)?
+        } else {
+            kosm_helpers::KosmHelperGuard::empty()
+        };
         let mut command = crate::environment::Child::Tool.command(binary);
         match vmm_kind {
             crate::vmm::VmmKind::Qemu => {
                 command.args(launch::qemu_args(launch)).envs(launch::qemu_env(launch));
             }
             crate::vmm::VmmKind::GuesthouseVmm => {
-                command.args(crate::vmm::native::command_args(
+                command.args(crate::vmm::native::command_args_with_helpers(
                     launch,
                     run_dir,
                     launch.kosm_fs_bin.as_deref(),
                     launch.kosm_bus_services,
+                    kosm_helpers.sockets(),
                 ));
             }
         }
@@ -408,7 +420,6 @@ impl Agent {
             .stderr(log)
             // Its own process group, so a signal meant for the agent does not reach it.
             .process_group(0);
-        let webdav = webdav::start(launch)?;
         let mut child =
             command.spawn().map_err(|error| format!("cannot run {}: {error}", binary.display()))?;
         let pid = process::identify(child.id() as i32).unwrap_or(Pid {
@@ -428,7 +439,7 @@ impl Agent {
         let agent = self.clone();
         let (watch_id, watch_dir) = (id.to_string(), run_dir.clone());
         thread::spawn(move || {
-            agent.watch_child(&watch_id, run, child, &watch_dir, webdav);
+            agent.watch_child(&watch_id, run, child, &watch_dir, webdav, kosm_helpers);
             drop(overlay);
         });
         let agent = self.clone();
@@ -445,8 +456,10 @@ impl Agent {
         mut child: std::process::Child,
         run_dir: &Path,
         webdav: Option<webdav::Server>,
+        kosm_helpers: kosm_helpers::KosmHelperGuard,
     ) {
         let status = child.wait();
+        drop(kosm_helpers);
         drop(webdav);
         let _ = fs::remove_file(run_dir.join(PID_FILE));
         let _ = fs::remove_file(run_dir.join(launch::INPUT_RING_FILE));

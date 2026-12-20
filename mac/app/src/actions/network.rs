@@ -41,6 +41,7 @@ pub enum PathFor {
 
 pub(crate) enum MtuProbe {
     Waiting(u64),
+    Native,
     Available,
     Unsupported,
     Unknown,
@@ -52,17 +53,31 @@ fn linux_nat(entry: &MachineEntry) -> bool {
         && entry.machine.launch.is_some()
 }
 
+fn routes_natively(app: &App, entry: &MachineEntry) -> bool {
+    use guesthouse_core::vmm::{VmmKind, VmmPreference, VmmRoutingContext, resolve_vmm};
+    if entry.machine.vmm == VmmPreference::Qemu || app.resolved_vmm().is_none() {
+        return false;
+    }
+    let Some(launch) = entry.machine.launch.as_ref() else {
+        return false;
+    };
+    let ctx = VmmRoutingContext::from_machine_launch(&entry.machine, launch, true, false);
+    resolve_vmm(entry.machine.vmm, &ctx) == VmmKind::GuesthouseVmm
+}
+
 /// Ask once when the Network tab becomes relevant. Leaving it, opening settings or
-/// losing the connection invalidates the answer. The agent also knows its fallback
-/// QEMU and whether it must ignore the app's choice.
+/// losing the connection invalidates the answer. When the machine routes natively to
+/// `guesthouse-vmm`, large MTU is natively supported without spawning a QEMU probe.
 pub fn refresh_mtu(app: &mut App) {
-    if app.tab != guesthouse_ui::TabId::Network
-        || app.settings_open
-        || !app.agent_connected
-        || !app.current().is_some_and(linux_nat)
-    {
+    let Some(entry) = app.current().filter(|entry| linux_nat(entry)) else {
         app.areas.network.mtu = None;
-    } else if app.areas.network.mtu.is_none() {
+        return;
+    };
+    if app.tab != guesthouse_ui::TabId::Network || app.settings_open || !app.agent_connected {
+        app.areas.network.mtu = None;
+    } else if routes_natively(app, entry) {
+        app.areas.network.mtu = Some(MtuProbe::Native);
+    } else if matches!(app.areas.network.mtu, None | Some(MtuProbe::Native)) {
         let id = app.agent.send(Op::CheckUserMtu { qemu: app.launch_qemu() });
         app.areas.network.mtu = Some(MtuProbe::Waiting(id));
     }
@@ -91,8 +106,10 @@ pub fn large_mtu(app: &App, entry: &MachineEntry) -> Option<guesthouse_ui::areas
             Some("The selected QEMU does not advertise an MTU for user networking. Patch 0020 is required.")
         }
         Some(MtuProbe::Unknown) => Some("This agent cannot check QEMU for Large MTU support."),
-        Some(MtuProbe::Available) if entry.is_installing() => Some("Wait for installation to finish."),
-        Some(MtuProbe::Available) => work::of(app, &entry.machine.id).map(Kind::doing),
+        Some(MtuProbe::Available | MtuProbe::Native) if entry.is_installing() => {
+            Some("Wait for installation to finish.")
+        }
+        Some(MtuProbe::Available | MtuProbe::Native) => work::of(app, &entry.machine.id).map(Kind::doing),
         _ => Some("Checking QEMU for Large MTU support…"),
     };
     Some(guesthouse_ui::areas::network::LargeMtuVm {

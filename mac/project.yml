@@ -85,6 +85,16 @@ targets:
           - $(SRCROOT)/build/guesthouse-vmm
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-vmm
+      - name: Copy guesthouse-kosm-helper helper
+        basedOnDependencyAnalysis: false
+        script: |
+          dst="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-kosm-helper"
+          rm -f "$dst"
+          if [ -f "$SRCROOT/build/guesthouse-kosm-helper" ]; then
+            mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
+            cp "$SRCROOT/build/guesthouse-kosm-helper" "$dst"
+            chmod +x "$dst"
+          fi
       - name: Copy guesthouse-fsd helper
         script: |
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"

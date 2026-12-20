@@ -551,7 +551,40 @@ fn wave3b_cli_flags_ahci_slot_plan_bootorder_and_supervisor_validation() {
         Ok(())
     );
 
-    // 3. Validation rejects orphaned --initrd / --append and bad --boot-order.
+    // 3. Full online Fedora desktop with all three out-of-process helper sockets parses cleanly
+    //    and satisfies strict `(deny default)` Seatbelt eligibility.
+    let CliParseOutcome::Run(full_online) = MachineConfig::parse_args([
+        "--run-dir",
+        "/tmp/run-w3c",
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--kosm-bus",
+        "input+stream+fs+net+audio",
+        "--fs-supervisor-sock",
+        "/tmp/run-w3c/fsd-sup.sock",
+        "--audio-helper-sock",
+        "/tmp/run-w3c/audio-sup.sock",
+        "--net-helper-sock",
+        "/tmp/run-w3c/net-sup.sock",
+        "--audio-capture",
+        "1",
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(full_online.audio_helper_sock.as_deref(), Some(Path::new("/tmp/run-w3c/audio-sup.sock")));
+    assert_eq!(full_online.net_helper_sock.as_deref(), Some(Path::new("/tmp/run-w3c/net-sup.sock")));
+    assert!(full_online.audio_capture);
+    let helpers = crate::sandbox::HelperIsolation {
+        has_fs_supervisor: full_online.fs_supervisor_sock.is_some(),
+        has_audio_helper: full_online.audio_helper_sock.is_some(),
+        has_net_helper: full_online.net_helper_sock.is_some(),
+    };
+    assert_eq!(crate::sandbox::check_strict_eligibility_with_helpers(&full_online, helpers), Ok(()));
+
+    // 4. Validation rejects orphaned --initrd / --append and bad --boot-order.
     let base = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
     for extra in
         [vec!["--initrd", "/iso/initrd"], vec!["--append", "console=ttyAMA0"], vec!["--boot-order", "net,hd"]]

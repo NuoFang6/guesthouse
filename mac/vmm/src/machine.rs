@@ -164,6 +164,8 @@ pub struct MachineConfig {
     pub fs_path: Option<PathBuf>,
     pub fs_bin: Option<PathBuf>,
     pub fs_supervisor_sock: Option<PathBuf>,
+    pub audio_helper_sock: Option<PathBuf>,
+    pub net_helper_sock: Option<PathBuf>,
     pub fs_tag: String,
     pub fs_writable: bool,
     pub fs_project: bool,
@@ -227,6 +229,8 @@ impl Default for MachineConfig {
             fs_path: None,
             fs_bin: None,
             fs_supervisor_sock: None,
+            audio_helper_sock: None,
+            net_helper_sock: None,
             fs_tag: DEFAULT_FS_TAG.to_string(),
             fs_writable: false,
             fs_project: false,
@@ -340,6 +344,16 @@ impl MachineConfig {
             && p.as_os_str().is_empty()
         {
             return Err("--fs-supervisor-sock path must not be empty".to_string());
+        }
+        if let Some(ref p) = self.audio_helper_sock
+            && p.as_os_str().is_empty()
+        {
+            return Err("--audio-helper-sock path must not be empty".to_string());
+        }
+        if let Some(ref p) = self.net_helper_sock
+            && p.as_os_str().is_empty()
+        {
+            return Err("--net-helper-sock path must not be empty".to_string());
         }
         let _ = PciSlotPlan::from_config(self)?;
         if self.disk_queues == 0 || self.disk_queues > 8 {

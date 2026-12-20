@@ -219,6 +219,54 @@ fn guest_logs_are_collected_over_agent_socket_when_asked_and_noted_when_declined
     let _ = fs::remove_dir_all(root);
 }
 
+#[test]
+fn native_vmm_log_is_collected_and_redacted_in_the_report_bundle() {
+    let (root, places) = world("vmm-log");
+    let run = places.support.join("Run/windows-11");
+    fs::remove_file(run.join("qemu.log")).unwrap();
+    fs::write(run.join(crate::vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
+    fs::write(
+        run.join(crate::vmm::NATIVE_LOG_FILE),
+        format!(
+            "guesthouse-vmm: started {}/Library/x for Quill's Windows password=hunter2 code=k7mn-p3xq-ab9d-w4ht fp={}\n",
+            root.display(),
+            "9f2c41ab".repeat(8)
+        ),
+    )
+    .unwrap();
+
+    // Native-only run collects machine/vmm.log without reporting machine/qemu.log as missing.
+    let req = request();
+    let found = collect::collect(&req, &places);
+    assert!(found.has_run_logs);
+    assert!(found.items.iter().any(|(name, _)| name == "machine/vmm.log"));
+    assert!(!found.missing.iter().any(|(name, _)| name == "machine/qemu.log"));
+
+    let prepared = prepare(&req, &found, &places).unwrap();
+    let vmm_log = fs::read_to_string(prepared.folder.join("machine/vmm.log")).unwrap();
+    assert!(vmm_log.contains("password=<hidden>"), "{vmm_log}");
+    assert!(vmm_log.contains("<fingerprint>"), "{vmm_log}");
+    for secret in ["hunter2", "k7mn-p3xq-ab9d-w4ht", &"9f2c41ab".repeat(8), root.to_str().unwrap(), "Quill"] {
+        assert!(!vmm_log.contains(secret), "{secret} leaked into machine/vmm.log:\n{vmm_log}");
+    }
+    let listing = Command::new("tar").arg("-tzf").arg(&prepared.archive).output().unwrap();
+    let listing = String::from_utf8_lossy(&listing.stdout);
+    assert!(listing.lines().any(|line| line.ends_with("machine/vmm.log")), "{listing}");
+
+    // When both vmm.log and qemu.log exist, both are collected and redacted.
+    fs::write(run.join(crate::vmm::QEMU_LOG_FILE), "qemu fallback password=hunter2\n").unwrap();
+    let both = collect::collect(&req, &places);
+    assert!(both.items.iter().any(|(name, _)| name == "machine/vmm.log"));
+    assert!(both.items.iter().any(|(name, _)| name == "machine/qemu.log"));
+    let prepared_both = prepare(&req, &both, &places).unwrap();
+    assert!(
+        fs::read_to_string(prepared_both.folder.join("machine/qemu.log"))
+            .unwrap()
+            .contains("password=<hidden>")
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
 /// Answers the requests on `socket` with what `answer` makes of each `op`, until an answer that
 /// is not "unknown operation": an old agent is asked twice, a new one once.
 fn stand_in_agent(

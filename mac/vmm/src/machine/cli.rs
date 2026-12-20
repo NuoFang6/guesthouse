@@ -198,6 +198,12 @@ impl MachineConfig {
                     cfg.fs_supervisor_sock =
                         Some(PathBuf::from(next_val("--fs-supervisor-sock", &mut iter)?));
                 }
+                "--audio-helper-sock" => {
+                    cfg.audio_helper_sock = Some(PathBuf::from(next_val("--audio-helper-sock", &mut iter)?));
+                }
+                "--net-helper-sock" => {
+                    cfg.net_helper_sock = Some(PathBuf::from(next_val("--net-helper-sock", &mut iter)?));
+                }
                 "--fs-tag" => cfg.fs_tag = next_val("--fs-tag", &mut iter)?,
                 "--fs-writable" => {
                     let v = next_val("--fs-writable", &mut iter)?;
@@ -439,6 +445,8 @@ Options:
   --fs-path <path>                Shared folder root path for Kosm-FS
   --fs-bin <path>                 Optional path to guesthouse-fsd helper binary
   --fs-supervisor-sock <path>     Out-of-process FsdSupervisor Unix socket for zero-spawn Kosm-FS
+  --audio-helper-sock <path>      Out-of-process AudioHelper Unix socket for sandboxed CoreAudio
+  --net-helper-sock <path>        Out-of-process NetHelper Unix socket for sandboxed Kosm-Net NAT
   --fs-tag <str>                  Kosm-FS mount tag (default: guesthouse-fs)
   --fs-writable <0|1>             Allow writes in Kosm-FS (default: 0)
   --fs-project <0|1>              Project-files optimization in Kosm-FS (default: 0)

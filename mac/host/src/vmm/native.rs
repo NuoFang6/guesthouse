@@ -13,8 +13,8 @@ mod args;
 mod tests;
 
 pub use args::{
-    LINUX_PVG_SLOT, NativeLaunch, VMM_ACPI_ENV, VMM_TPM_BUILTIN_ENV, WINDOWS_PVG_SLOT, command_args,
-    kosm_bus_for, tpm_builtin_from_env,
+    LINUX_PVG_SLOT, NativeHelperSockets, NativeLaunch, VMM_ACPI_ENV, VMM_TPM_BUILTIN_ENV, WINDOWS_PVG_SLOT,
+    command_args, command_args_with_helpers, kosm_bus_for, tpm_builtin_from_env,
 };
 #[cfg(test)]
 pub(crate) use args::{

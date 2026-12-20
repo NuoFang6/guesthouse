@@ -207,9 +207,17 @@ pub struct Machine;
 
 impl Machine {
     /// Create, boot, and run the VM until shutdown (`PowerOff`, `Reset`, `Quit`, or signal).
-    pub fn run(cfg: MachineConfig) -> Result<ExitReason, String> {
+    pub fn run(mut cfg: MachineConfig) -> Result<ExitReason, String> {
         cfg.validate()?;
         validate_or_create_run_dir(&cfg.run_dir)?;
+        if !cfg.run_dir.as_os_str().is_empty()
+            && let Ok(canon) = fs::canonicalize(&cfg.run_dir)
+        {
+            cfg.run_dir = canon;
+        }
+        if let Some(sock) = cfg.serial_sock.take() {
+            cfg.serial_sock = Some(canonicalize_parent_for_unlink(sock));
+        }
 
         // 1. Create Hypervisor.framework VM with 40-bit IPA space.
         let mut vm_cfg = VmConfig::new().map_err(|e| format!("VmConfig::new: {e}"))?;
@@ -637,7 +645,7 @@ impl Machine {
             };
             let sync_kb = Arc::clone(&sync);
             let kb = Arc::new(
-                KosmBusPci::create_with_config(
+                KosmBusPci::create_with_helpers(
                     KosmBusPciConfig {
                         bdf: PciBdf::new(0, slot_plan.pvg_slot, 1),
                         run_dir: cfg.run_dir.clone(),
@@ -647,6 +655,8 @@ impl Machine {
                         audio: audio_cfg,
                         clock_offset: Some(Arc::new(move || sync_kb.vtimer_offset())),
                     },
+                    cfg.net_helper_sock.as_deref(),
+                    cfg.audio_helper_sock.as_deref(),
                     Arc::clone(&gic),
                     Arc::clone(&stage2),
                 )
@@ -679,7 +689,7 @@ impl Machine {
         let mmio = Arc::new(router_b.build().map_err(|e| format!("MmioRouter: {e}"))?);
 
         // 10. Write PID file before starting vCPUs/control server.
-        let pid_file = cfg.resolved_pid_file();
+        let pid_file = cfg.resolved_pid_file().map(canonicalize_parent_for_unlink);
         if let Some(ref pf) = pid_file {
             if let Some(parent) = pf.parent()
                 && !parent.as_os_str().is_empty()
@@ -735,7 +745,7 @@ impl Machine {
             input: MachineInputRouter::new(kosm_bus.clone(), Arc::clone(&pl011)),
             mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
         });
-        let vmm_sock_path = cfg.resolved_vmm_sock();
+        let vmm_sock_path = cfg.resolved_vmm_sock().map(canonicalize_parent_for_unlink);
         let mut control = match vmm_sock_path.clone() {
             Some(sock) => Some(
                 ControlServer::start(sock, control_target)
@@ -752,8 +762,13 @@ impl Machine {
         let unlink_owned =
             collect_strict_unlink_paths(&cfg, kosm_svc_mask, pid_file.as_deref(), vmm_sock_path.as_deref());
         let unlink_refs: Vec<&Path> = unlink_owned.iter().map(PathBuf::as_path).collect();
+        let helpers = crate::sandbox::HelperIsolation {
+            has_fs_supervisor: cfg.fs_supervisor_sock.is_some(),
+            has_audio_helper: cfg.audio_helper_sock.is_some(),
+            has_net_helper: cfg.net_helper_sock.is_some(),
+        };
         let _sandbox_status =
-            crate::sandbox::enter_strict_if_eligible(&cfg, cfg.fs_supervisor_sock.is_some(), &unlink_refs)?;
+            crate::sandbox::enter_strict_if_eligible_with_helpers(&cfg, helpers, &unlink_refs)?;
 
         // 14. Release vCPUs and block until guest powers off, resets, or host requests quit/signal.
         start_guard.release();
@@ -810,6 +825,22 @@ impl Machine {
 
         std::mem::forget(pvg_exit_hold);
         Ok(exit_reason)
+    }
+}
+
+fn canonicalize_parent_for_unlink(path: PathBuf) -> PathBuf {
+    let Some(name) = path.file_name() else {
+        return path;
+    };
+    let Some(parent) = path.parent() else {
+        return path;
+    };
+    if parent.as_os_str().is_empty() {
+        return path;
+    }
+    match fs::canonicalize(parent) {
+        Ok(real_parent) => real_parent.join(name),
+        Err(_) => path,
     }
 }
 

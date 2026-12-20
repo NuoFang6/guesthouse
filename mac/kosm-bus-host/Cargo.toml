@@ -11,10 +11,15 @@ license.workspace = true
 name = "kosm_bus_host"
 crate-type = ["staticlib", "rlib"]
 
+[[bin]]
+name = "guesthouse-kosm-helper"
+path = "src/bin/kosm_helper.rs"
+
 [dependencies]
 guesthouse-kosm-bus-proto = { path = "../../shared/kosm-bus-proto" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+guesthouse-jail = { path = "../../shared/jail" }
 libc = "0.2"
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-ipv6", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns", "socket-raw"] }
 

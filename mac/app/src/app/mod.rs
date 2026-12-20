@@ -157,6 +157,8 @@ pub struct App {
     window_visible: bool,
     last_thumb_at: Instant,
     thumbnail_frames: thumbnails::Frames,
+    #[cfg(test)]
+    pub(crate) native_vmm_override: Option<Option<String>>,
 }
 
 impl App {
@@ -252,6 +254,8 @@ impl App {
             window_visible: false,
             last_thumb_at: Instant::now() - Duration::from_secs(10),
             thumbnail_frames: Default::default(),
+            #[cfg(test)]
+            native_vmm_override: None,
         };
         app.reload_machines();
         app.sync_menu_bar();
@@ -447,9 +451,41 @@ impl App {
         tools::locate(tool, &places).ok().map(|f| f.path.to_string_lossy().into_owned())
     }
 
-    /// Use the same search order as start_machine, without spawning QEMU during rendering.
+    /// Returns the resolved native `guesthouse-vmm` binary path if present.
+    pub fn resolved_vmm(&self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(override_vmm) = &self.native_vmm_override {
+            return override_vmm.clone();
+        }
+        let qemu = self.launch_qemu();
+        let signed = self.shell.is_signed_build();
+        let found = if self.custom_support_dir {
+            let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+            let env_bin = (!signed)
+                .then(|| guesthouse_core::environment::development(guesthouse_core::vmm::VMM_BIN_ENV))
+                .flatten()
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            guesthouse_core::vmm::find_native_vmm_binary_in(
+                env_bin.as_deref(),
+                qemu.as_deref().map(Path::new),
+                exe.as_deref(),
+                false,
+            )
+        } else {
+            guesthouse_core::vmm::find_native_vmm_binary_for(qemu.as_deref().map(Path::new), signed)
+        };
+        found.map(|p| p.to_string_lossy().into_owned())
+    }
+
+    /// Checks for `guesthouse-fsd` beside `guesthouse-vmm` or QEMU without spawning a VMM.
     pub fn has_virtiofs_helper(&self) -> bool {
-        self.launch_qemu().is_some_and(|path| tools::has_virtiofs_helper(Path::new(&path)))
+        let (vmm, qemu, exe) = (self.resolved_vmm(), self.launch_qemu(), std::env::current_exe().ok());
+        tools::has_virtiofs_helper_for(
+            vmm.as_deref().map(Path::new),
+            qemu.as_deref().map(Path::new),
+            exe.as_deref(),
+        )
     }
 
     /// Returns the resolved QEMU binary path if present.

@@ -354,7 +354,7 @@ fn command_args_emits_full_linux_desktop_kosm_bus_pvg_balloon_and_ram_swap_contr
     assert_eq!(flag_values(&args, "--audio-channels"), ["2"]);
     assert_eq!(flag_values(&args, "--audio-volume"), ["204"]);
     assert_eq!(flag_values(&args, "--audio-muted"), ["0"]);
-    assert_eq!(flag_values(&args, "--audio-capture"), ["0"]);
+    assert_eq!(flag_values(&args, "--audio-capture"), ["1"]);
 
     // 32 GiB Mac keeps full 2048 MiB BAR 2 hostmem.
     let args_32g = command_args_with_host_ram(&launch, run_dir, Some(fsd), all, 32 * 1024, None);
@@ -881,4 +881,31 @@ fn command_args_emits_cdrom_answer_disc_boot_order_kernel_stick_serial_sock_and_
     let net_svc = KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false };
     let win_knet_args = command_args_with_env(&win, run_dir, None, net_svc, env);
     assert_eq!(flag_values(&win_knet_args, "--net-guestfwd"), ["10.0.2.4:80:/s/Run/vm/share.sock"]);
+}
+
+#[test]
+fn command_args_with_helpers_emits_supervisor_and_helper_sockets() {
+    let mut launch = linux_desktop_launch();
+    launch.shared_folder = Some(SharedFolder {
+        path: PathBuf::from("/Users/alex/Shared"),
+        read_only: false,
+        quarantine: true,
+        way: ShareWay::VirtioFs { project_files: false, cache_ms: 5000, iothread: false },
+    });
+    launch.sound = true;
+    let svc = KosmBusServices { input: true, stream: true, fs: true, net: true, audio: true };
+    let run_dir = Path::new("/s/Run/vm");
+    let helpers = NativeHelperSockets {
+        fs: Some(Path::new("/s/Run/vm/fsd-sup.sock")),
+        audio: Some(Path::new("/s/Run/vm/audio-sup.sock")),
+        net: Some(Path::new("/s/Run/vm/net-sup.sock")),
+    };
+    let args =
+        command_args_with_helpers(&launch, run_dir, Some(Path::new("/helpers/guesthouse-fsd")), svc, helpers);
+    assert_eq!(flag_values(&args, "--fs-supervisor-sock"), ["/s/Run/vm/fsd-sup.sock"]);
+    assert!(flag_values(&args, "--fs-path").is_empty());
+    assert!(flag_values(&args, "--fs-bin").is_empty());
+    assert_eq!(flag_values(&args, "--audio-helper-sock"), ["/s/Run/vm/audio-sup.sock"]);
+    assert_eq!(flag_values(&args, "--audio-capture"), ["1"]);
+    assert_eq!(flag_values(&args, "--net-helper-sock"), ["/s/Run/vm/net-sup.sock"]);
 }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! The Activity Log on a machine's Overview (#997): the last lines of what was written about the
-//! machine, the agent's lines for it from `Run/agent.log` and QEMU's own from
-//! `Run/<id>/qemu.log`, beside the graphics process's `host.out` and the screen's `screen.log`,
-//! which the card's Show in Finder reaches.
+//! machine, the agent's lines for it from `Run/agent.log` and the VMM's own from
+//! `Run/<id>/vmm.log` (native `guesthouse-vmm`) or `Run/<id>/qemu.log`, beside the graphics
+//! process's `host.out` and the screen's `screen.log`, which the card's Show in Finder reaches.
 //!
 //! Cheap on purpose: only the shown machine's files are read, only while its Overview is shown,
 //! only the end of each (a bounded number of bytes, never the whole file), and only again when a
@@ -42,23 +42,60 @@ pub struct ActivityTails {
     reads: Cell<usize>,
 }
 
+/// Picks the active VM log file in `run_dir` and its Activity Log prefix (`"VMM"` or `"QEMU"`).
+/// Prefers `vmm.log` when `vmm.backend` names `guesthouse-vmm` or when `vmm.log` exists,
+/// falling back to `qemu.log` when `vmm.backend` says `qemu` or only `qemu.log` exists.
+pub fn vm_log_path(run_dir: &Path) -> (PathBuf, &'static str) {
+    let vmm_log = run_dir.join(guesthouse_core::vmm::NATIVE_LOG_FILE);
+    let qemu_log = run_dir.join(guesthouse_core::vmm::QEMU_LOG_FILE);
+    if let Ok(marker) = std::fs::read_to_string(run_dir.join(guesthouse_core::vmm::BACKEND_MARKER_FILE)) {
+        match marker.trim().to_ascii_lowercase().as_str() {
+            "guesthouse-vmm" | "native" => return (vmm_log, "VMM"),
+            "qemu" => {
+                if qemu_log.is_file() || !vmm_log.is_file() {
+                    return (qemu_log, "QEMU");
+                }
+                return (vmm_log, "VMM");
+            }
+            _ => {}
+        }
+    }
+    if vmm_log.is_file() { (vmm_log, "VMM") } else { (qemu_log, "QEMU") }
+}
+
+/// Picks the file to reveal in Finder for a machine's run folder: the active VM log (`vmm.log` or
+/// `qemu.log`) when present, otherwise `run_dir` itself.
+pub fn reveal_vm_log_path(run_dir: &Path) -> PathBuf {
+    let (primary, _) = vm_log_path(run_dir);
+    if primary.is_file() {
+        return primary;
+    }
+    for name in [guesthouse_core::vmm::NATIVE_LOG_FILE, guesthouse_core::vmm::QEMU_LOG_FILE] {
+        let candidate = run_dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    run_dir.to_path_buf()
+}
+
 impl ActivityTails {
-    /// The Activity Log's lines for machine `id`: the agent's lines for it, then QEMU's.
+    /// The Activity Log's lines for machine `id`: the agent's lines for it, then the VMM's.
     pub fn lines(&self, support: &Path, run_dir: &Path, id: &str) -> Vec<String> {
         let agent_log = guesthouse_core::agent_log::path(support);
-        let qemu_log = run_dir.join("qemu.log");
+        let (vm_log, vm_label) = vm_log_path(run_dir);
         let agent = self.tail(&agent_log, AGENT_TAIL_BYTES);
-        let qemu = self.tail(&qemu_log, QEMU_TAIL_BYTES);
+        let vm = self.tail(&vm_log, QEMU_TAIL_BYTES);
         // Only the two files shown now are kept.
-        self.kept.borrow_mut().retain(|tail| tail.path == agent_log || tail.path == qemu_log);
+        self.kept.borrow_mut().retain(|tail| tail.path == agent_log || tail.path == vm_log);
 
         let mut out = Vec::new();
         if let Some(text) = agent {
             out.extend(last(agent_lines(&text, id), AGENT_LINES).map(|line| format!("Agent: {line}")));
         }
-        if let Some(text) = qemu {
+        if let Some(text) = vm {
             let lines = text.lines().map(str::trim_end).filter(|line| !line.trim().is_empty());
-            out.extend(last(lines, QEMU_LINES).map(|line| format!("QEMU: {}", cut(line))));
+            out.extend(last(lines, QEMU_LINES).map(|line| format!("{vm_label}: {}", cut(line))));
         }
         out
     }
@@ -148,5 +185,29 @@ mod tests {
         assert_eq!(cut(&long).chars().count(), LINE_CHARS);
         assert_eq!(cut("short"), "short");
         assert_eq!(cut(&"é".repeat(LINE_CHARS + 1)).chars().count(), LINE_CHARS);
+    }
+
+    #[test]
+    fn vm_log_path_prefers_vmm_log_and_respects_backend_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = tmp.path();
+        assert_eq!(vm_log_path(run), (run.join("qemu.log"), "QEMU"));
+        assert_eq!(reveal_vm_log_path(run), run);
+
+        fs::write(run.join("qemu.log"), "q\n").unwrap();
+        assert_eq!(vm_log_path(run), (run.join("qemu.log"), "QEMU"));
+        assert_eq!(reveal_vm_log_path(run), run.join("qemu.log"));
+
+        fs::write(run.join("vmm.log"), "v\n").unwrap();
+        assert_eq!(vm_log_path(run), (run.join("vmm.log"), "VMM"));
+        assert_eq!(reveal_vm_log_path(run), run.join("vmm.log"));
+
+        fs::write(run.join("vmm.backend"), "qemu\n").unwrap();
+        assert_eq!(vm_log_path(run), (run.join("qemu.log"), "QEMU"));
+        assert_eq!(reveal_vm_log_path(run), run.join("qemu.log"));
+
+        fs::write(run.join("vmm.backend"), "guesthouse-vmm\n").unwrap();
+        assert_eq!(vm_log_path(run), (run.join("vmm.log"), "VMM"));
+        assert_eq!(reveal_vm_log_path(run), run.join("vmm.log"));
     }
 }

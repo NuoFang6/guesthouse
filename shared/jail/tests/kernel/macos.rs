@@ -49,11 +49,36 @@ unsafe extern "C" {
     fn bootstrap_look_up(port: libc::mach_port_t, name: *const c_char, found: *mut libc::mach_port_t) -> i32;
 }
 
-fn look_up(name: &str) -> bool {
+const BOOTSTRAP_NOT_PRIVILEGED: i32 = 1100;
+
+fn look_up_status(name: &str) -> i32 {
     let name = CString::new(name).unwrap();
     let mut found: libc::mach_port_t = 0;
     // SAFETY: the name ends in a zero and `found` is a place for one port.
-    unsafe { bootstrap_look_up(bootstrap_port, name.as_ptr(), &raw mut found) == 0 }
+    unsafe { bootstrap_look_up(bootstrap_port, name.as_ptr(), &raw mut found) }
+}
+
+fn look_up(name: &str) -> bool {
+    look_up_status(name) == 0
+}
+
+fn assert_posix_spawn_eperm() {
+    let bin = c"/usr/bin/true";
+    let argv: [*mut c_char; 2] = [bin.as_ptr().cast_mut(), std::ptr::null_mut()];
+    let envp: [*mut c_char; 1] = [std::ptr::null_mut()];
+    let mut pid: libc::pid_t = -1;
+    // SAFETY: NUL-terminated static path and null-terminated argv/envp arrays.
+    let rc = unsafe {
+        libc::posix_spawn(
+            &raw mut pid,
+            bin.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            argv.as_ptr(),
+            envp.as_ptr(),
+        )
+    };
+    assert_eq!(rc, libc::EPERM, "posix_spawn(/usr/bin/true) must return EPERM, got {rc}");
 }
 
 /// A service there is here, found before going in.
@@ -566,28 +591,188 @@ fn vmm_strict_boundaries() {
     outside.refused();
 
     // Direct posix_spawn("/usr/bin/true") check in addition to Command::new.
-    let bin = c"/usr/bin/true";
-    let argv: [*mut c_char; 2] = [bin.as_ptr().cast_mut(), std::ptr::null_mut()];
-    let envp: [*mut c_char; 1] = [std::ptr::null_mut()];
-    let mut pid: libc::pid_t = -1;
-    // SAFETY: NUL-terminated static path and null-terminated argv/envp arrays.
-    let rc = unsafe {
-        libc::posix_spawn(
-            &raw mut pid,
-            bin.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-        )
-    };
-    assert_eq!(rc, libc::EPERM, "posix_spawn(/usr/bin/true) must return EPERM, got {rc}");
+    assert_posix_spawn_eperm();
 
     // Positive probe: unlinking own permitted file succeeds.
     fs::remove_file(&own_file).unwrap();
 }
 
-const CASES: [(&str, fn()); 10] = [
+/// The out-of-process NAT helper plan: allows `/etc/resolv.conf`, IP networking, `getifaddrs()`,
+/// explicitly listed `guestfwd` Unix sockets, and unlinking its own socket; denies `/etc/passwd`,
+/// home directory, other files/sockets, `posix_spawn`/fork, and Mach lookups (`com.apple.FSEvents`).
+fn net_helper_boundaries() {
+    let folder = folder();
+    let own_sock = folder.join("net-sup.sock");
+    let guestfwd_sock = folder.join("share.sock");
+    let other_sock = folder.join("other.sock");
+    let other_file = folder.join("sibling.txt");
+    let _own_listener = UnixListener::bind(&own_sock).unwrap();
+    let _guestfwd_listener = UnixListener::bind(&guestfwd_sock).unwrap();
+    let _other_listener = UnixListener::bind(&other_sock).unwrap();
+    fs::write(&other_file, "keep").unwrap();
+
+    let plan = plans::net_helper(&[own_sock.as_path()], &[guestfwd_sock.as_path()]).unwrap();
+    let applied = macos::apply(&plan).unwrap();
+    assert_eq!(applied.otherwise, Otherwise::Refused);
+    assert!(applied.network && !applied.programs && applied.services == 0);
+
+    // Positive probes: /etc/resolv.conf, TCP loopback bind+connect, guestfwd Unix connect,
+    // getifaddrs(), and unlinking own socket.
+    let _resolv = fs::read_to_string("/etc/resolv.conf").expect("reading /etc/resolv.conf");
+    let tcp_listener = TcpListener::bind(("127.0.0.1", 0)).expect("TCP loopback bind");
+    let _tcp_stream = TcpStream::connect(tcp_listener.local_addr().unwrap()).expect("TCP loopback connect");
+    let _guestfwd_stream = UnixStream::connect(&guestfwd_sock).expect("guestfwd UnixStream::connect");
+    let mut ifa: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `ifa` receives the linked list allocated by `getifaddrs`, freed immediately below.
+    let rc = unsafe { libc::getifaddrs(&raw mut ifa) };
+    assert_eq!(rc, 0, "getifaddrs() must succeed: {}", std::io::Error::last_os_error());
+    assert!(!ifa.is_null());
+    // SAFETY: `ifa` was just allocated by `getifaddrs`.
+    unsafe { libc::freeifaddrs(ifa) };
+
+    // Negative probes: /etc/passwd, $HOME, other file unlink, other Unix socket connect/bind,
+    // posix_spawn, fork, and Mach service lookup.
+    assert!(refused(fs::read("/etc/passwd")), "reading /etc/passwd");
+    if let Some(home) = env::var_os("HOME") {
+        assert!(refused(fs::read_dir(PathBuf::from(home))), "listing $HOME");
+    }
+    assert!(refused(fs::remove_file(&other_file)), "unlinking another file");
+    assert!(refused(UnixStream::connect(&other_sock)), "connecting to non-guestfwd Unix socket");
+    assert!(refused(UnixListener::bind(folder.join("new.sock"))), "binding a new Unix socket");
+    assert_posix_spawn_eperm();
+    // SAFETY: fork child exits immediately without running Rust destructors.
+    let forked = unsafe { libc::fork() };
+    if forked == 0 {
+        // SAFETY: child exits directly.
+        unsafe { libc::_exit(0) };
+    }
+    assert!(denied(forked), "fork");
+    assert_eq!(
+        look_up_status("com.apple.FSEvents"),
+        BOOTSTRAP_NOT_PRIVILEGED,
+        "Mach lookup of com.apple.FSEvents must be denied"
+    );
+
+    fs::remove_file(&own_sock).expect("unlinking permitted net-sup.sock");
+}
+
+#[repr(C)]
+struct AudioComponentDescription {
+    component_type: u32,
+    component_sub_type: u32,
+    component_manufacturer: u32,
+    component_flags: u32,
+    component_flags_mask: u32,
+}
+
+type AudioComponentFindNextFn =
+    unsafe extern "C" fn(*mut libc::c_void, *const AudioComponentDescription) -> *mut libc::c_void;
+type AudioComponentInstanceNewFn = unsafe extern "C" fn(*mut libc::c_void, *mut *mut libc::c_void) -> i32;
+type AudioUnitLifecycleFn = unsafe extern "C" fn(*mut libc::c_void) -> i32;
+
+fn load_audio_toolbox() -> (
+    AudioComponentFindNextFn,
+    AudioComponentInstanceNewFn,
+    AudioUnitLifecycleFn,
+    AudioUnitLifecycleFn,
+    AudioUnitLifecycleFn,
+) {
+    // SAFETY: dlopen loads Apple's system AudioToolbox framework before sandbox entry.
+    let handle = unsafe {
+        libc::dlopen(
+            c"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox".as_ptr(),
+            libc::RTLD_LAZY | libc::RTLD_LOCAL,
+        )
+    };
+    assert!(!handle.is_null(), "dlopen AudioToolbox.framework failed");
+    // SAFETY: each symbol is part of AudioToolbox's stable C ABI.
+    unsafe {
+        let find = libc::dlsym(handle, c"AudioComponentFindNext".as_ptr());
+        let new = libc::dlsym(handle, c"AudioComponentInstanceNew".as_ptr());
+        let init = libc::dlsym(handle, c"AudioUnitInitialize".as_ptr());
+        let uninit = libc::dlsym(handle, c"AudioUnitUninitialize".as_ptr());
+        let dispose = libc::dlsym(handle, c"AudioComponentInstanceDispose".as_ptr());
+        assert!(
+            !find.is_null() && !new.is_null() && !init.is_null() && !uninit.is_null() && !dispose.is_null(),
+            "missing AudioToolbox symbols"
+        );
+        (
+            mem::transmute::<*mut libc::c_void, AudioComponentFindNextFn>(find),
+            mem::transmute::<*mut libc::c_void, AudioComponentInstanceNewFn>(new),
+            mem::transmute::<*mut libc::c_void, AudioUnitLifecycleFn>(init),
+            mem::transmute::<*mut libc::c_void, AudioUnitLifecycleFn>(uninit),
+            mem::transmute::<*mut libc::c_void, AudioUnitLifecycleFn>(dispose),
+        )
+    }
+}
+
+/// The out-of-process CoreAudio helper plan: allows real `DefaultOutput` AudioUnit discovery,
+/// instantiation, initialization, and teardown plus unlinking its own sockets; denies `/etc/passwd`,
+/// arbitrary file writes/unlinks, TCP/UDP/Unix networking, `posix_spawn`/fork, and foreign Mach
+/// services (`com.apple.FSEvents`, `com.apple.WindowServer`).
+fn audio_helper_boundaries() {
+    let folder = folder();
+    let own_sock = folder.join("audio-sup.sock");
+    let other_file = folder.join("sibling.txt");
+    let _own_listener = UnixListener::bind(&own_sock).unwrap();
+    fs::write(&other_file, "keep").unwrap();
+    let outside = Outside::make(&folder);
+    let (find_next, inst_new, unit_init, unit_uninit, inst_dispose) = load_audio_toolbox();
+
+    let plan = plans::audio_helper(&[own_sock.as_path()]).unwrap();
+    let applied = macos::apply(&plan).unwrap();
+    assert_eq!(applied.otherwise, Otherwise::Refused);
+    assert!(!applied.network && !applied.programs && applied.services == 0);
+
+    // Positive probes: real macOS CoreAudio DefaultOutput AudioUnit init/uninit/dispose
+    // without starting playback (zero noise), CoreAudio Mach lookup, and own socket unlink.
+    let desc = AudioComponentDescription {
+        component_type: u32::from_be_bytes(*b"auou"),
+        component_sub_type: u32::from_be_bytes(*b"def "),
+        component_manufacturer: u32::from_be_bytes(*b"appl"),
+        component_flags: 0,
+        component_flags_mask: 0,
+    };
+    // SAFETY: `desc` is valid and `unit` receives the AudioComponentInstance handle.
+    unsafe {
+        let comp = find_next(std::ptr::null_mut(), &raw const desc);
+        assert!(!comp.is_null(), "AudioComponentFindNext(DefaultOutput) must succeed");
+        let mut unit: *mut libc::c_void = std::ptr::null_mut();
+        let rc = inst_new(comp, &raw mut unit);
+        assert_eq!(rc, 0, "AudioComponentInstanceNew failed with OSStatus {rc}");
+        assert!(!unit.is_null());
+        let rc = unit_init(unit);
+        assert_eq!(rc, 0, "AudioUnitInitialize failed with OSStatus {rc}");
+        let rc = unit_uninit(unit);
+        assert_eq!(rc, 0, "AudioUnitUninitialize failed with OSStatus {rc}");
+        let rc = inst_dispose(unit);
+        assert_eq!(rc, 0, "AudioComponentInstanceDispose failed with OSStatus {rc}");
+    }
+    assert!(look_up("com.apple.audio.AudioComponentRegistrar"), "AudioComponentRegistrar lookup");
+    assert!(look_up("com.apple.audio.audiohald"), "audiohald lookup");
+
+    // Negative probes: /etc/passwd, file write/unlink, TCP/UDP/Unix network, fork/exec,
+    // posix_spawn, and foreign Mach services.
+    assert!(refused(fs::read("/etc/passwd")), "reading /etc/passwd");
+    assert!(refused(fs::write(folder.join("created"), "x")), "creating an arbitrary file");
+    assert!(refused(fs::remove_file(&other_file)), "unlinking another file");
+    outside.refused();
+    assert_posix_spawn_eperm();
+    assert_eq!(
+        look_up_status("com.apple.FSEvents"),
+        BOOTSTRAP_NOT_PRIVILEGED,
+        "Mach lookup of com.apple.FSEvents must be denied"
+    );
+    assert_eq!(
+        look_up_status("com.apple.WindowServer"),
+        BOOTSTRAP_NOT_PRIVILEGED,
+        "Mach lookup of com.apple.WindowServer must be denied"
+    );
+
+    fs::remove_file(&own_sock).expect("unlinking permitted audio-sup.sock");
+}
+
+const CASES: [(&str, fn()); 12] = [
     ("keeper_lives", keeper_lives),
     ("keeper_refusals", keeper_refusals),
     ("folder_read_only", folder_read_only),
@@ -598,6 +783,8 @@ const CASES: [(&str, fn()); 10] = [
     ("errors_leave_it_as_it_was", errors_leave_it_as_it_was),
     ("pvg_host_boundaries", pvg_host_boundaries),
     ("vmm_strict_boundaries", vmm_strict_boundaries),
+    ("net_helper_boundaries", net_helper_boundaries),
+    ("audio_helper_boundaries", audio_helper_boundaries),
 ];
 
 /// Not run as cases: the measurements' children, and Apple's named profile.
@@ -611,8 +798,9 @@ fn other(case: &str) -> Option<fn()> {
     }
 }
 
-fn run(name: &str) -> process::ExitStatus {
-    let folder = env::temp_dir().join(format!("gh-jail-{}-{name}", process::id()));
+fn run(idx: usize, name: &str) -> process::ExitStatus {
+    // Keep the temp directory short so resolved Unix socket paths stay well under macOS SUN_LEN (104).
+    let folder = env::temp_dir().join(format!("ghj-{}-{idx}", process::id()));
     fs::create_dir_all(&folder).unwrap();
     let done = Command::new(env::current_exe().unwrap())
         .env(CASE_VARIABLE, name)
@@ -634,16 +822,16 @@ pub fn main() {
         return;
     }
     let mut failed = Vec::new();
-    for (name, _) in CASES {
-        let done = run(name);
+    for (idx, (name, _)) in CASES.iter().enumerate() {
+        let done = run(idx, name);
         println!("{name} ... {}", if done.success() { "ok" } else { "FAILED" });
         if !done.success() {
-            failed.push(name);
+            failed.push(*name);
         }
     }
     if env::var_os(NAMED_VARIABLE).is_some() {
         use std::os::unix::process::ExitStatusExt;
-        let done = run("named_pure_computation");
+        let done = run(CASES.len(), "named_pure_computation");
         let killed = done.signal() == Some(libc::SIGKILL);
         println!("named_pure_computation ... {}", if killed { "ended by the system" } else { "returned" });
         if done.success() {

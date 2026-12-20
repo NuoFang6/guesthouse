@@ -85,6 +85,15 @@ impl<'a> NativeLaunch<'a> {
     }
 }
 
+/// Optional out-of-process `guesthouse-kosm-helper` socket paths enabling strict
+/// `(deny default)` Seatbelt confinement for `guesthouse-vmm`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NativeHelperSockets<'a> {
+    pub fs: Option<&'a Path>,
+    pub audio: Option<&'a Path>,
+    pub net: Option<&'a Path>,
+}
+
 /// Pure host/env inputs for [`command_args_with_env`], avoiding process env reads in unit tests.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct NativeArgsEnv<'a> {
@@ -92,6 +101,7 @@ pub(crate) struct NativeArgsEnv<'a> {
     pub hostmem_env: Option<&'a str>,
     pub acpi_env: Option<&'a str>,
     pub tpm_builtin_env: Option<&'a str>,
+    pub helpers: NativeHelperSockets<'a>,
 }
 
 /// Builds the frozen CLI arguments for launching native `guesthouse-vmm` for `launch` in `run_dir`.
@@ -100,6 +110,18 @@ pub fn command_args(
     run_dir: &Path,
     fsd_bin: Option<&Path>,
     kosm_services: KosmBusServices,
+) -> Vec<String> {
+    command_args_with_helpers(launch, run_dir, fsd_bin, kosm_services, NativeHelperSockets::default())
+}
+
+/// Builds CLI arguments for launching native `guesthouse-vmm`, wiring out-of-process helper sockets
+/// (`--fs-supervisor-sock`, `--audio-helper-sock`, `--net-helper-sock`) when provided.
+pub fn command_args_with_helpers(
+    launch: &Launch,
+    run_dir: &Path,
+    fsd_bin: Option<&Path>,
+    kosm_services: KosmBusServices,
+    helpers: NativeHelperSockets<'_>,
 ) -> Vec<String> {
     let host_ram_mb = crate::telemetry::host_total_memory_bytes() / (1024 * 1024);
     let hostmem_env = std::env::var(launch::HOSTMEM_ENV).ok();
@@ -115,6 +137,7 @@ pub fn command_args(
             hostmem_env: hostmem_env.as_deref(),
             acpi_env: acpi_env.as_deref(),
             tpm_builtin_env: tpm_builtin_env.as_deref(),
+            helpers,
         },
     )
 }
@@ -133,7 +156,13 @@ pub(crate) fn command_args_with_host_ram(
         run_dir,
         fsd_bin,
         kosm_services,
-        NativeArgsEnv { host_ram_mb, hostmem_env, acpi_env: None, tpm_builtin_env: None },
+        NativeArgsEnv {
+            host_ram_mb,
+            hostmem_env,
+            acpi_env: None,
+            tpm_builtin_env: None,
+            helpers: NativeHelperSockets::default(),
+        },
     )
 }
 
@@ -348,9 +377,13 @@ pub(crate) fn command_args_with_env(
             way: ShareWay::VirtioFs { project_files, cache_ms, .. },
         }) = fs_share
         {
-            push("--fs-path", path.display().to_string());
-            if let Some(bin) = fsd_bin.or(launch.kosm_fs_bin.as_deref()) {
-                push("--fs-bin", bin.display().to_string());
+            if let Some(sup_sock) = env.helpers.fs {
+                push("--fs-supervisor-sock", sup_sock.display().to_string());
+            } else {
+                push("--fs-path", path.display().to_string());
+                if let Some(bin) = fsd_bin.or(launch.kosm_fs_bin.as_deref()) {
+                    push("--fs-bin", bin.display().to_string());
+                }
             }
             push("--fs-tag", launch::VIRTIOFS_TAG.to_owned());
             push("--fs-writable", bool01(!*read_only));
@@ -362,13 +395,19 @@ pub(crate) fn command_args_with_env(
         if kosm_net_active {
             push("--net-queues", launch::KOSM_BUS_DEFAULT_NET_QUEUES.to_string());
             push("--net-host-loopback", "0".to_owned());
+            if let Some(net_sock) = env.helpers.net {
+                push("--net-helper-sock", net_sock.display().to_string());
+            }
         }
         if kosm_audio_active {
             push("--audio-rate", launch::KOSM_BUS_DEFAULT_AUDIO_RATE.to_string());
             push("--audio-channels", launch::KOSM_BUS_DEFAULT_AUDIO_CHANNELS.to_string());
             push("--audio-volume", launch::KOSM_BUS_DEFAULT_AUDIO_VOLUME.to_string());
             push("--audio-muted", "0".to_owned());
-            push("--audio-capture", "0".to_owned());
+            push("--audio-capture", "1".to_owned());
+            if let Some(audio_sock) = env.helpers.audio {
+                push("--audio-helper-sock", audio_sock.display().to_string());
+            }
         }
     }
 

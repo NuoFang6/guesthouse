@@ -8,8 +8,8 @@ use std::ffi::c_char;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -23,6 +23,7 @@ struct Device {
     channel: &'static str,
     lock_file: &'static str,
     write_timeout: Duration,
+    native_socket: Option<&'static str>,
 }
 
 const MICROPHONE: Device = Device {
@@ -32,6 +33,7 @@ const MICROPHONE: Device = Device {
     channel: "gh-viewer-mic-pcm",
     lock_file: "screen-mic.lock",
     write_timeout: Duration::from_millis(100),
+    native_socket: Some("mic.sock"),
 };
 const CAMERA: Device = Device {
     name: "camera",
@@ -40,12 +42,13 @@ const CAMERA: Device = Device {
     channel: "gh-viewer-camera-yuy2",
     lock_file: "screen-camera.lock",
     write_timeout: Duration::from_millis(250),
+    native_socket: None,
 };
 const CAMERA_FRAME_BYTES: usize = 640 * 480 * 2;
 
 pub struct CaptureLink {
     stream: UnixStream,
-    qmp: PathBuf,
+    qmp: Option<PathBuf>,
     device: Device,
     // Released by the kernel on exit. Only its owner may replace stale QMP objects.
     _lock: File,
@@ -53,6 +56,65 @@ pub struct CaptureLink {
 
 fn io(why: io::Error) -> String {
     why.to_string()
+}
+
+fn verify_peer_euid(fd: RawFd, expected_uid: libc::uid_t) -> Result<(), String> {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    // SAFETY: `fd` is a connected AF_UNIX socket descriptor and `euid`/`egid` are writable.
+    if unsafe { libc::getpeereid(fd, &mut euid, &mut egid) } != 0 {
+        return Err(io(io::Error::last_os_error()));
+    }
+    if euid != expected_uid {
+        return Err(format!(
+            "Refusing to connect to capture socket owned by uid {euid} (expected {expected_uid})."
+        ));
+    }
+    Ok(())
+}
+
+fn set_sock_nosigpipe(fd: RawFd) -> io::Result<()> {
+    let one: libc::c_int = 1;
+    // SAFETY: `fd` is a valid socket descriptor and `&one` points to a `c_int`.
+    if unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            std::ptr::from_ref(&one).cast(),
+            std::mem::size_of_val(&one) as libc::socklen_t,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn open_native_socket(sock_path: &Path, device: Device, lock: File) -> Result<CaptureLink, String> {
+    let meta =
+        std::fs::symlink_metadata(sock_path).map_err(|e| format!("Cannot reach the running machine: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refusing to follow symlink for {}.", sock_path.display()));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(format!("{} is not a Unix socket.", sock_path.display()));
+    }
+    // SAFETY: `geteuid` is always safe to call.
+    let my_uid = unsafe { libc::geteuid() };
+    if meta.uid() != my_uid {
+        return Err(format!(
+            "Refusing to connect to {} owned by uid {} (expected {my_uid}).",
+            sock_path.display(),
+            meta.uid()
+        ));
+    }
+    let stream =
+        UnixStream::connect(sock_path).map_err(|e| format!("Cannot reach the running machine: {e}"))?;
+    verify_peer_euid(stream.as_raw_fd(), my_uid)?;
+    set_sock_nosigpipe(stream.as_raw_fd()).map_err(io)?;
+    stream.set_write_timeout(Some(device.write_timeout)).map_err(io)?;
+    Ok(CaptureLink { stream, qmp: None, device, _lock: lock })
 }
 
 fn remove_objects(session: &mut control::Session, device: Device) -> io::Result<()> {
@@ -93,6 +155,16 @@ impl CaptureLink {
             return Err(format!("Another viewer has the {} for this machine.", device.name));
         }
 
+        if crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm {
+            return match device.native_socket {
+                Some(sock_name) => open_native_socket(&run.join(sock_name), device, lock),
+                None => Err(format!(
+                    "USB {} passthrough requires QEMU. Set this machine's VMM to qemu to use it.",
+                    device.name
+                )),
+            };
+        }
+
         // /tmp keeps sun_path short even if the machine folder's name is very long.
         let private = tempfile::Builder::new()
             .prefix("guesthouse-capture-")
@@ -102,12 +174,6 @@ impl CaptureLink {
         let path = private.path().join("media");
         let listener = UnixListener::bind(&path).map_err(io)?;
         listener.set_nonblocking(true).map_err(io)?;
-        if crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm {
-            return Err(format!(
-                "USB {} passthrough requires QEMU. Set this machine's VMM to qemu to use it.",
-                device.name
-            ));
-        }
         let qmp = run.join("qmp.sock");
         let mut session =
             control::Session::open(&qmp).map_err(|e| format!("Cannot reach the running machine: {e}"))?;
@@ -144,7 +210,7 @@ impl CaptureLink {
             Ok(stream)
         })();
         match setup {
-            Ok(stream) => Ok(Self { stream, qmp, device, _lock: lock }),
+            Ok(stream) => Ok(Self { stream, qmp: Some(qmp), device, _lock: lock }),
             Err(why) => {
                 let _ = remove_objects(&mut session, device);
                 Err(why)
@@ -177,7 +243,10 @@ impl CaptureLink {
     fn close(self) -> Result<(), String> {
         // Stop supplying media before any potentially slow QMP operation.
         let _ = self.stream.shutdown(Shutdown::Both);
-        let mut session = control::Session::open(&self.qmp).map_err(io)?;
+        let Some(qmp) = self.qmp else {
+            return Ok(());
+        };
+        let mut session = control::Session::open(&qmp).map_err(io)?;
         remove_objects(&mut session, self.device).map_err(io)
     }
 }
@@ -281,10 +350,7 @@ mod tests {
     fn camera_pair() -> (CaptureLink, UnixStream) {
         let (stream, peer) = UnixStream::pair().unwrap();
         stream.set_write_timeout(Some(CAMERA.write_timeout)).unwrap();
-        (
-            CaptureLink { stream, qmp: PathBuf::new(), device: CAMERA, _lock: tempfile::tempfile().unwrap() },
-            peer,
-        )
+        (CaptureLink { stream, qmp: None, device: CAMERA, _lock: tempfile::tempfile().unwrap() }, peer)
     }
 
     #[test]
@@ -419,5 +485,88 @@ mod tests {
         assert!(unsafe { guesthouse_mic_write(&mut mic, bytes.as_ptr(), bytes.len()) });
         mic.close().unwrap();
         assert_eq!(peer.join().unwrap(), bytes);
+    }
+
+    #[test]
+    fn native_vmm_mic_streams_to_mic_sock_enforces_lock_and_closes_without_qmp() {
+        let scratch = tempfile::tempdir().unwrap();
+        let machines = scratch.path().join("Machines");
+        fs::create_dir_all(machines.join("native-vm")).unwrap();
+        fs::write(
+            machines.join("native-vm/machine.json"),
+            r#"{"name":"Native","kind":"linux","cores":2,"memory_mb":1024,"disk":"disk.img"}"#,
+        )
+        .unwrap();
+        let run = store::run_folder(&machines, "native-vm");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join(crate::vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
+        assert!(!run.join("qmp.sock").exists());
+
+        let listener = UnixListener::bind(run.join("mic.sock")).unwrap();
+        let peer = thread::spawn(move || {
+            let (mut conn1, _) = listener.accept().unwrap();
+            let mut got1 = Vec::new();
+            conn1.read_to_end(&mut got1).unwrap();
+            let (mut conn2, _) = listener.accept().unwrap();
+            let mut got2 = Vec::new();
+            conn2.read_to_end(&mut got2).unwrap();
+            (got1, got2)
+        });
+
+        // Camera remains explicitly unsupported on native guesthouse-vmm.
+        let cam_err = CaptureLink::open(&machines, "native-vm", CAMERA).err().unwrap();
+        assert!(cam_err.contains("requires QEMU"), "unexpected camera error: {cam_err}");
+
+        // First viewer opens mic.sock; second viewer is blocked by screen-mic.lock.
+        let mut mic = CaptureLink::open(&machines, "native-vm", MICROPHONE).unwrap();
+        assert!(mic.qmp.is_none());
+        let dup_err = CaptureLink::open(&machines, "native-vm", MICROPHONE).err().unwrap();
+        assert!(dup_err.contains("Another viewer"), "unexpected lock error: {dup_err}");
+
+        let samples = [-32768i16, -2048, 0, 2048, 32767];
+        let bytes: Vec<u8> = samples.iter().flat_map(|x| x.to_le_bytes()).collect();
+        // SAFETY: sole owner of `mic` and `bytes` is readable.
+        assert!(unsafe { guesthouse_mic_write(&mut mic, bytes.as_ptr(), bytes.len()) });
+        mic.close().unwrap();
+
+        // After close, lock is released and a new viewer can reconnect without QMP.
+        let mut mic2 = CaptureLink::open(&machines, "native-vm", MICROPHONE).unwrap();
+        let bytes2: Vec<u8> = [1234i16, -5678i16].iter().flat_map(|x| x.to_le_bytes()).collect();
+        // SAFETY: sole owner of `mic2` and `bytes2` is readable.
+        assert!(unsafe { guesthouse_mic_write(&mut mic2, bytes2.as_ptr(), bytes2.len()) });
+        mic2.close().unwrap();
+
+        let (got1, got2) = peer.join().unwrap();
+        assert_eq!(got1, bytes);
+        assert_eq!(got2, bytes2);
+    }
+
+    #[test]
+    fn native_vmm_mic_rejects_symlink_and_foreign_peer_uid() {
+        let scratch = tempfile::tempdir().unwrap();
+        let machines = scratch.path().join("Machines");
+        fs::create_dir_all(machines.join("sym-vm")).unwrap();
+        fs::write(
+            machines.join("sym-vm/machine.json"),
+            r#"{"name":"Sym","kind":"linux","cores":2,"memory_mb":1024,"disk":"disk.img"}"#,
+        )
+        .unwrap();
+        let run = store::run_folder(&machines, "sym-vm");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join(crate::vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
+
+        let target = scratch.path().join("real.sock");
+        let _listener = UnixListener::bind(&target).unwrap();
+        std::os::unix::fs::symlink(&target, run.join("mic.sock")).unwrap();
+
+        let err = CaptureLink::open(&machines, "sym-vm", MICROPHONE).err().unwrap();
+        assert!(err.contains("symlink"), "expected symlink rejection, got: {err}");
+
+        // Direct unit check of `getpeereid` mismatch rejection.
+        let (a, _b) = UnixStream::pair().unwrap();
+        // SAFETY: `geteuid` is always safe to call.
+        let wrong_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+        let uid_err = verify_peer_euid(a.as_raw_fd(), wrong_uid).unwrap_err();
+        assert!(uid_err.contains("owned by uid"), "unexpected uid error: {uid_err}");
     }
 }

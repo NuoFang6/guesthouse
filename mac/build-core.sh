@@ -48,6 +48,17 @@ cp "$cargo_target/$target/release/guesthouse-vmm" build/guesthouse-vmm
 chmod +x build/guesthouse-vmm
 codesign --force --options runtime --identifier com.ruxn.guesthouse.vmm \
     --entitlements vmm/entitlements.plist --sign - build/guesthouse-vmm
+rm -f build/guesthouse-kosm-helper
+if [ -f kosm-bus-host/src/bin/guesthouse-kosm-helper.rs ] \
+    || grep -q 'name = "guesthouse-kosm-helper"' kosm-bus-host/Cargo.toml 2>/dev/null; then
+    cargo build --release --manifest-path ../Cargo.toml --target "$target" \
+        -p guesthouse-kosm-bus-host --bin guesthouse-kosm-helper
+    cp "$cargo_target/$target/release/guesthouse-kosm-helper" build/guesthouse-kosm-helper
+    chmod +x build/guesthouse-kosm-helper
+    # Zero entitlements: the sandboxed Kosm-Bus helper must never carry hypervisor or restricted entitlements.
+    codesign --force --options runtime --identifier com.ruxn.guesthouse.kosm-helper \
+        --sign - build/guesthouse-kosm-helper
+fi
 sh ./fsd/build.sh --out build/guesthouse-fsd
 
 cargo build --release --manifest-path host/Cargo.toml --target "$target" --lib --bin guesthouse-share --bin guesthouse-vm

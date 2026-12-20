@@ -162,6 +162,13 @@ pub struct Plan {
     pub video_decode: bool,
     /// Apple Silicon Metal GPU, IOSurface, and shader compilation services.
     pub metal: bool,
+    /// macOS CoreAudio / AudioToolbox playback services (`AudioComponentRegistrar`, `audiohald`,
+    /// `coreaudiod`), `AudioIO*` POSIX shared memory, and system audio frameworks/components.
+    pub audio: bool,
+    /// Out-of-process NAT helper profile hooks: restricts `AF_UNIX` sockets to explicit
+    /// [`Access::Connect`] rules while permitting `/etc/resolv.conf` symlink traversal and
+    /// `net.routetable.` interface enumeration (`getifaddrs`).
+    pub net_helper: bool,
     pub services: Services,
 }
 
@@ -176,6 +183,8 @@ impl Plan {
             others: false,
             video_decode: false,
             metal: false,
+            audio: false,
+            net_helper: false,
             services: Services::None,
         }
     }
@@ -188,6 +197,14 @@ impl Plan {
         // A path rule may let a client connect to one socket within a general network refusal.
         if self.network == refused {
             profile.line(if self.network { "(allow network*)" } else { "(deny network*)" });
+        }
+        if self.net_helper {
+            profile.line("(deny network-outbound (remote unix-socket))");
+            profile.line("(deny network-bind (local unix-socket))");
+            profile.line("(deny network-inbound (local unix-socket))");
+            profile
+                .line(r#"(allow file-read-metadata (literal "/etc") (literal "/private/etc/resolv.conf"))"#);
+            profile.line(r#"(allow sysctl-read (sysctl-name-prefix "net.routetable."))"#);
         }
         for rule in &self.rules {
             let filter = match &rule.place {
@@ -240,6 +257,12 @@ impl Plan {
             profile.line(r#"(allow file-read-metadata (literal "/var") (literal "/tmp") (literal "/private") (literal "/private/var") (literal "/private/tmp"))"#);
             profile.line(r#"(allow file-read* file-write-data (literal "/dev/null") (literal "/dev/zero"))"#);
             profile.line(r#"(allow file-read* (literal "/dev/urandom") (literal "/dev/random"))"#);
+        }
+        if self.audio {
+            profile.line(r#"(allow mach-lookup (global-name "com.apple.audio.AudioComponentRegistrar") (global-name "com.apple.audio.audiohald") (global-name "com.apple.audio.coreaudiod"))"#);
+            profile.line(r#"(allow ipc-posix-shm-read-data ipc-posix-shm-write-data ipc-posix-shm-read-metadata (ipc-posix-name-prefix "AudioIO"))"#);
+            profile.line(r#"(allow file-read* (subpath "/System/Library/Components") (subpath "/System/Library/Frameworks") (subpath "/System/Library/PrivateFrameworks") (subpath "/System/Library/Audio") (subpath "/usr/lib") (subpath "/Library/Audio/Plug-Ins/HAL"))"#);
+            profile.line(r#"(allow file-map-executable (subpath "/System/Library/Components") (subpath "/System/Library/Frameworks") (subpath "/System/Library/PrivateFrameworks") (subpath "/System/Library/Audio") (subpath "/usr/lib") (subpath "/Library/Audio/Plug-Ins/HAL"))"#);
         }
         match &self.services {
             Services::Any if refused => profile.line("(allow mach-lookup)"),

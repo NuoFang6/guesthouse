@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Lock-free PCM ring conversion, real-time render state, and pacing helpers.
 
+use super::mic::MicIngest;
 use crate::HostCallbacks;
-use crate::shm::{PipePair, ShmRegion, shm_read_bytes, shm_zero_bytes};
+use crate::shm::{PipePair, ShmRegion, shm_read_bytes, shm_write_bytes, shm_zero_bytes};
 use guesthouse_kosm_bus_proto::{
     KOSM_AUDIO_CAPTURE_RING_CAP, KOSM_AUDIO_CAPTURE_RING_OFF, KOSM_AUDIO_DEFAULT_PERIOD_FRAMES,
-    KOSM_AUDIO_FMT_F32_LE, KOSM_AUDIO_MAX_VOLUME, KOSM_AUDIO_PLAYBACK_RING_CAP, KOSM_AUDIO_PLAYBACK_RING_OFF,
-    KOSM_AUDIO_RING_DATA_OFF, KOSM_BUS_BAR4_AUDIO_SIZE, KOSM_BUS_MSIX_AUDIO_CAPTURE,
-    KOSM_BUS_MSIX_AUDIO_PLAYBACK, KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION,
-    KOSM_BUS_SVC_AUDIO, KOSM_IRQ_ALWAYS, KOSM_STREAM_RING_ENTRY_SIZE, KosmRingHdr, RingGeometry,
+    KOSM_AUDIO_FMT_F32_LE, KOSM_AUDIO_HDR_OFF, KOSM_AUDIO_MAX_VOLUME, KOSM_AUDIO_PLAYBACK_RING_CAP,
+    KOSM_AUDIO_PLAYBACK_RING_OFF, KOSM_AUDIO_RING_DATA_OFF, KOSM_BUS_BAR4_AUDIO_SIZE,
+    KOSM_BUS_MSIX_AUDIO_CAPTURE, KOSM_BUS_MSIX_AUDIO_PLAYBACK, KOSM_BUS_PAGE_SIZE,
+    KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION, KOSM_BUS_SVC_AUDIO,
+    KOSM_IRQ_ALWAYS, KOSM_STREAM_RING_ENTRY_SIZE, KosmAudioHeader, KosmRingHdr, RingGeometry,
     doorbell_offset, irq_try_fire,
 };
+use std::io;
+use std::mem::{align_of, size_of};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -19,6 +25,122 @@ pub(super) const MAX_AUDIO_RATE: u32 = 192_000;
 pub(super) const MIN_AUDIO_PERIOD_FRAMES: u32 = 64;
 pub(super) const MAX_AUDIO_PERIOD_FRAMES: u32 = 16_384;
 const PCM_CHUNK_BYTES: usize = 4096;
+const CAPTURE_CHUNK_FRAMES: usize = 512;
+
+/// Self-contained `MAP_SHARED` mapping of a received POSIX SHM descriptor used by
+/// `AudioHelperServer` without modifying `crate::shm`.
+pub(super) struct MappedAudioShm {
+    _fd: OwnedFd,
+    base: NonNull<u8>,
+    size: usize,
+}
+
+// SAFETY: `MappedAudioShm` owns its mapping and descriptor; concurrent guest/host access to
+// mapped headers and ring buffers uses atomic operations.
+unsafe impl Send for MappedAudioShm {}
+unsafe impl Sync for MappedAudioShm {}
+
+impl MappedAudioShm {
+    pub(super) fn from_owned_fd(fd: OwnedFd, size: usize) -> io::Result<Self> {
+        let page = KOSM_BUS_PAGE_SIZE as usize;
+        if size == 0 || !size.is_multiple_of(page) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "audio SHM size must be non-zero and 16 KiB aligned",
+            ));
+        }
+        // SAFETY: `fd` has been validated as a POSIX SHM descriptor of exact `size` bytes.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let base = NonNull::new(ptr.cast::<u8>()).ok_or_else(|| {
+            // SAFETY: `ptr` was returned by `mmap`.
+            unsafe { libc::munmap(ptr, size) };
+            io::Error::other("mmap returned null")
+        })?;
+        Ok(Self { _fd: fd, base, size })
+    }
+
+    #[inline]
+    fn ptr_at(&self, offset: usize, len: usize) -> Option<*mut u8> {
+        let end = offset.checked_add(len)?;
+        if end > self.size {
+            return None;
+        }
+        // SAFETY: `offset <= end <= self.size` within the mapped region.
+        Some(unsafe { self.base.as_ptr().add(offset) })
+    }
+
+    #[inline]
+    fn audio_header(&self) -> &KosmAudioHeader {
+        let ptr = self
+            .ptr_at(KOSM_AUDIO_HDR_OFF as usize, size_of::<KosmAudioHeader>())
+            .expect("MappedAudioShm smaller than KosmAudioHeader");
+        // SAFETY: `self.base` is page-aligned, mapped for `&self`, and fields are atomics.
+        unsafe { &*ptr.cast::<KosmAudioHeader>() }
+    }
+
+    #[inline]
+    fn ring_hdr_at(&self, offset: usize) -> &KosmRingHdr {
+        assert!(offset.is_multiple_of(align_of::<KosmRingHdr>()));
+        let ptr = self
+            .ptr_at(offset, size_of::<KosmRingHdr>())
+            .expect("KosmRingHdr offset out of MappedAudioShm bounds");
+        // SAFETY: `self.base` is page-aligned, `offset` is 8-byte aligned, fields are atomics.
+        unsafe { &*ptr.cast::<KosmRingHdr>() }
+    }
+}
+
+impl Drop for MappedAudioShm {
+    fn drop(&mut self) {
+        // SAFETY: `self.base` and `self.size` were returned by `mmap`.
+        unsafe { libc::munmap(self.base.as_ptr().cast(), self.size) };
+    }
+}
+
+/// Shared-memory backing used by `PlaybackRenderState` and `ManagerRuntime` in both
+/// in-process (`Region`) and out-of-process helper (`Mapped`) modes.
+#[derive(Clone)]
+pub(super) enum AudioShm {
+    Region(Arc<ShmRegion>),
+    Mapped(Arc<MappedAudioShm>),
+}
+
+impl AudioShm {
+    #[inline]
+    pub(super) fn ptr_at(&self, offset: usize, len: usize) -> Option<*mut u8> {
+        match self {
+            Self::Region(r) => r.ptr_at(offset, len),
+            Self::Mapped(m) => m.ptr_at(offset, len),
+        }
+    }
+
+    #[inline]
+    pub(super) fn audio_header(&self) -> &KosmAudioHeader {
+        match self {
+            Self::Region(r) => r.audio_header(),
+            Self::Mapped(m) => m.audio_header(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn ring_hdr_at(&self, offset: usize) -> &KosmRingHdr {
+        match self {
+            Self::Region(r) => r.ring_hdr_at(offset),
+            Self::Mapped(m) => m.ring_hdr_at(offset),
+        }
+    }
+}
 
 #[inline]
 pub(super) fn clamp_audio_rate(raw: u32, fallback: u32) -> u32 {
@@ -74,7 +196,7 @@ impl MonotonicClock {
 }
 
 pub(super) struct PlaybackRenderState {
-    pub(super) shm: Arc<ShmRegion>,
+    pub(super) shm: AudioShm,
     pub(super) callbacks: Arc<HostCallbacks>,
     pub(super) pb_irq_pipe: Arc<PipePair>,
     clock: MonotonicClock,
@@ -99,7 +221,7 @@ pub(super) struct PlaybackRenderState {
 impl PlaybackRenderState {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        shm: Arc<ShmRegion>,
+        shm: AudioShm,
         callbacks: Arc<HostCallbacks>,
         pb_irq_pipe: Arc<PipePair>,
         clock: MonotonicClock,
@@ -396,14 +518,25 @@ fn render_playback_frames_inner(state: &PlaybackRenderState, out: &mut [f32], of
     !output_has_nonzero
 }
 
-/// Produces silent PCM frames into the capture ring at exact sample-rate cadence
-/// when `enable_capture == true` and the guest has started capture.
-pub(super) fn produce_capture_silence(
-    shm: &ShmRegion,
+/// Produces capture PCM frames into the BAR 4 capture ring at exact sample-rate cadence.
+///
+/// Security gate (host authority over microphone capture):
+/// Real microphone PCM is written ONLY when ALL THREE hold:
+/// 1. `enable_capture == true` (host config),
+/// 2. `mic` is `Some` and `mic.is_host_connected() == true` (authenticated host viewer holds
+///    `mic.sock` open), AND
+/// 3. guest set `hdr.capture_active == 1`.
+///
+/// Whenever any condition is false — or when `mic` underruns — exact `+0` silence is emitted
+/// so guest ALSA/WASAPI capture never stalls while leaking zero microphone audio.
+pub(super) fn produce_capture_frames(
+    shm: &AudioShm,
     callbacks: &HostCallbacks,
     frames_to_write: usize,
     cap_state: &mut CaptureRingState,
     default_channels: u32,
+    enable_capture: bool,
+    mut mic: Option<&mut MicIngest>,
 ) {
     if frames_to_write == 0 {
         return;
@@ -419,9 +552,10 @@ pub(super) fn produce_capture_silence(
     };
 
     let fmt = hdr.capture_format.load(Ordering::Acquire);
+    let is_f32 = fmt == KOSM_AUDIO_FMT_F32_LE;
     let raw_ch = usize::from(hdr.capture_channels.load(Ordering::Acquire));
     let ch = if raw_ch == 1 || raw_ch == 2 { raw_ch } else { default_channels.max(1) as usize };
-    let sample_bytes = if fmt == KOSM_AUDIO_FMT_F32_LE { 4usize } else { 2usize };
+    let sample_bytes = if is_f32 { 4usize } else { 2usize };
     let bytes_per_frame = sample_bytes * ch;
 
     // Use host-private capture head instead of reloading `ring.head` from guest-writable SHM.
@@ -443,16 +577,77 @@ pub(super) fn produce_capture_silence(
         return;
     }
 
-    let bytes = frames * bytes_per_frame;
-    let pos = (head as usize) & mask;
-    let first = bytes.min(cap - pos);
-    let second = bytes - first;
+    let guest_active = hdr.capture_active.load(Ordering::Acquire) != 0;
+    let host_mic_allowed =
+        enable_capture && guest_active && mic.as_ref().is_some_and(|m| m.is_host_connected());
 
-    // SAFETY: `pos + first <= cap` and `second <= cap` inside the mapped capture PCM buffer.
-    unsafe {
-        shm_zero_bytes(data_ptr.add(pos), first);
-        if second > 0 {
-            shm_zero_bytes(data_ptr, second);
+    let bytes = frames * bytes_per_frame;
+    let mut pos = (head as usize) & mask;
+
+    if !host_mic_allowed {
+        let first = bytes.min(cap - pos);
+        let second = bytes - first;
+        // SAFETY: `pos + first <= cap` and `second <= cap` inside the mapped capture PCM buffer.
+        unsafe {
+            shm_zero_bytes(data_ptr.add(pos), first);
+            if second > 0 {
+                shm_zero_bytes(data_ptr, second);
+            }
+        }
+    } else {
+        let mut mono_buf = [0i16; CAPTURE_CHUNK_FRAMES];
+        let mut out_buf = [0u8; CAPTURE_CHUNK_FRAMES * 8];
+        let mut remaining = frames;
+
+        while remaining > 0 {
+            let chunk_frames = remaining.min(CAPTURE_CHUNK_FRAMES);
+            let popped = mic.as_mut().map_or(0, |m| m.pop_mono_s16(&mut mono_buf[..chunk_frames]));
+            if popped < chunk_frames {
+                mono_buf[popped..chunk_frames].fill(0);
+            }
+
+            let chunk_bytes = chunk_frames * bytes_per_frame;
+            if is_f32 {
+                if ch == 2 {
+                    for (i, &s) in mono_buf[..chunk_frames].iter().enumerate() {
+                        let sample_bytes = (f32::from(s) / 32768.0_f32).to_le_bytes();
+                        let off = i * 8;
+                        out_buf[off..off + 4].copy_from_slice(&sample_bytes);
+                        out_buf[off + 4..off + 8].copy_from_slice(&sample_bytes);
+                    }
+                } else {
+                    for (i, &s) in mono_buf[..chunk_frames].iter().enumerate() {
+                        let sample_bytes = (f32::from(s) / 32768.0_f32).to_le_bytes();
+                        let off = i * 4;
+                        out_buf[off..off + 4].copy_from_slice(&sample_bytes);
+                    }
+                }
+            } else if ch == 2 {
+                for (i, &s) in mono_buf[..chunk_frames].iter().enumerate() {
+                    let sample_bytes = s.to_le_bytes();
+                    let off = i * 4;
+                    out_buf[off..off + 2].copy_from_slice(&sample_bytes);
+                    out_buf[off + 2..off + 4].copy_from_slice(&sample_bytes);
+                }
+            } else {
+                for (i, &s) in mono_buf[..chunk_frames].iter().enumerate() {
+                    let sample_bytes = s.to_le_bytes();
+                    let off = i * 2;
+                    out_buf[off..off + 2].copy_from_slice(&sample_bytes);
+                }
+            }
+
+            let first = chunk_bytes.min(cap - pos);
+            let second = chunk_bytes - first;
+            // SAFETY: `pos + first <= cap` and `second <= cap` inside the mapped capture buffer.
+            unsafe {
+                shm_write_bytes(data_ptr.add(pos), &out_buf[..first]);
+                if second > 0 {
+                    shm_write_bytes(data_ptr, &out_buf[first..chunk_bytes]);
+                }
+            }
+            pos = pos.wrapping_add(chunk_bytes) & mask;
+            remaining -= chunk_frames;
         }
     }
 

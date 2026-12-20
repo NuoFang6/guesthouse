@@ -32,6 +32,7 @@ mod handle;
 mod helper;
 mod install;
 mod kali;
+mod kosm_helpers;
 mod memory_pressure;
 mod pairing;
 mod pause;

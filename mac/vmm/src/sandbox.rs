@@ -25,29 +25,55 @@ pub enum SandboxStatus {
     Deferred { reasons: Vec<&'static str> },
 }
 
-/// Checks whether a VM configured with `cfg` (and external `FsdSupervisor` availability
-/// `has_fs_supervisor`) can enter strict `Plan::nothing()` Seatbelt confinement.
+/// Out-of-process helper isolation flags indicating which privileged host subsystems have been
+/// moved out of `guesthouse-vmm` into dedicated sandboxed helpers.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HelperIsolation {
+    pub has_fs_supervisor: bool,
+    pub has_audio_helper: bool,
+    pub has_net_helper: bool,
+}
+
+/// Checks whether a VM configured with `cfg` and out-of-process `helpers` can enter strict
+/// `Plan::nothing()` Seatbelt confinement.
 ///
 /// Returns `Ok(())` when no in-process privileged subsystem is active, or `Err(reasons)` listing
 /// every active blocker.
-pub fn check_strict_eligibility(
+pub fn check_strict_eligibility_with_helpers(
     cfg: &MachineConfig,
-    has_fs_supervisor: bool,
+    helpers: HelperIsolation,
 ) -> Result<(), Vec<&'static str>> {
     let mut reasons = Vec::new();
     let svc_mask = cfg.kosm_bus_service_mask();
 
-    if !cfg.no_net || cfg.kosm_net_active() {
+    let in_process_virtio_net = !cfg.no_net && !cfg.kosm_net_active();
+    let in_process_kosm_net = cfg.kosm_net_active() && !helpers.has_net_helper;
+    if in_process_virtio_net || in_process_kosm_net {
         reasons.push("in-process network NAT");
     }
-    if (svc_mask & KOSM_BUS_HOST_SVC_AUDIO) != 0 {
+    if (svc_mask & KOSM_BUS_HOST_SVC_AUDIO) != 0 && !helpers.has_audio_helper {
         reasons.push("in-process CoreAudio");
     }
-    if (svc_mask & KOSM_BUS_HOST_SVC_FS) != 0 && !has_fs_supervisor {
+    if (svc_mask & KOSM_BUS_HOST_SVC_FS) != 0 && !helpers.has_fs_supervisor {
         reasons.push("in-process fsd spawner/FSEvents");
     }
 
     if reasons.is_empty() { Ok(()) } else { Err(reasons) }
+}
+
+/// Checks whether a VM configured with `cfg` (and external `FsdSupervisor` availability
+/// `has_fs_supervisor`) can enter strict `Plan::nothing()` Seatbelt confinement.
+///
+/// Delegates to [`check_strict_eligibility_with_helpers`] with `has_audio_helper: false` and
+/// `has_net_helper: false`.
+pub fn check_strict_eligibility(
+    cfg: &MachineConfig,
+    has_fs_supervisor: bool,
+) -> Result<(), Vec<&'static str>> {
+    check_strict_eligibility_with_helpers(
+        cfg,
+        HelperIsolation { has_fs_supervisor, has_audio_helper: false, has_net_helper: false },
+    )
 }
 
 /// Returns whether Seatbelt confinement should be applied for this build.
@@ -107,6 +133,20 @@ pub fn enter_strict(unlink_paths: &[&Path]) -> Result<SandboxStatus, String> {
     Ok(SandboxStatus::Applied { unlink_rules: applied.rules })
 }
 
+/// Evaluates [`check_strict_eligibility_with_helpers`] and enters strict Seatbelt if eligible,
+/// or returns [`SandboxStatus::Deferred`] with the active blocker reasons without entering
+/// Seatbelt.
+pub fn enter_strict_if_eligible_with_helpers(
+    cfg: &MachineConfig,
+    helpers: HelperIsolation,
+    unlink_paths: &[&Path],
+) -> Result<SandboxStatus, String> {
+    match check_strict_eligibility_with_helpers(cfg, helpers) {
+        Ok(()) => enter_strict(unlink_paths),
+        Err(reasons) => Ok(SandboxStatus::Deferred { reasons }),
+    }
+}
+
 /// Evaluates [`check_strict_eligibility`] and enters strict Seatbelt if eligible, or returns
 /// [`SandboxStatus::Deferred`] with the active blocker reasons without entering Seatbelt.
 pub fn enter_strict_if_eligible(
@@ -114,10 +154,11 @@ pub fn enter_strict_if_eligible(
     has_fs_supervisor: bool,
     unlink_paths: &[&Path],
 ) -> Result<SandboxStatus, String> {
-    match check_strict_eligibility(cfg, has_fs_supervisor) {
-        Ok(()) => enter_strict(unlink_paths),
-        Err(reasons) => Ok(SandboxStatus::Deferred { reasons }),
-    }
+    enter_strict_if_eligible_with_helpers(
+        cfg,
+        HelperIsolation { has_fs_supervisor, has_audio_helper: false, has_net_helper: false },
+        unlink_paths,
+    )
 }
 
 #[cfg(test)]
@@ -184,6 +225,62 @@ mod tests {
         let cfg = MachineConfig::default();
         let status = enter_strict_if_eligible(&cfg, false, &[]).expect("deferred must not fail");
         assert_eq!(status, SandboxStatus::Deferred { reasons: vec!["in-process network NAT"] });
+    }
+
+    #[test]
+    fn full_split_helper_isolation_enables_online_fedora_desktop_strict_eligibility() {
+        let full_online = MachineConfig {
+            no_net: false,
+            kosm_bus: Some("input+stream+fs+net+audio".to_string()),
+            ..MachineConfig::default()
+        };
+        let all_helpers =
+            HelperIsolation { has_fs_supervisor: true, has_audio_helper: true, has_net_helper: true };
+
+        // Full online Fedora desktop config is eligible once all three helpers are isolated.
+        assert_eq!(check_strict_eligibility_with_helpers(&full_online, all_helpers), Ok(()));
+
+        // Missing any single helper reports that exact blocker.
+        assert_eq!(
+            check_strict_eligibility_with_helpers(
+                &full_online,
+                HelperIsolation { has_net_helper: false, ..all_helpers },
+            ),
+            Err(vec!["in-process network NAT"])
+        );
+        assert_eq!(
+            check_strict_eligibility_with_helpers(
+                &full_online,
+                HelperIsolation { has_audio_helper: false, ..all_helpers },
+            ),
+            Err(vec!["in-process CoreAudio"])
+        );
+        assert_eq!(
+            check_strict_eligibility_with_helpers(
+                &full_online,
+                HelperIsolation { has_fs_supervisor: false, ..all_helpers },
+            ),
+            Err(vec!["in-process fsd spawner/FSEvents"])
+        );
+        assert_eq!(
+            check_strict_eligibility_with_helpers(&full_online, HelperIsolation::default()),
+            Err(vec!["in-process network NAT", "in-process CoreAudio", "in-process fsd spawner/FSEvents"])
+        );
+
+        // `virtio-net-pci` (no_net=false, no `net` in kosm_bus) runs NAT in-process even if
+        // `has_net_helper` is true.
+        let virtio_net = MachineConfig {
+            no_net: false,
+            kosm_bus: Some("input+stream+fs+audio".to_string()),
+            ..MachineConfig::default()
+        };
+        assert_eq!(
+            check_strict_eligibility_with_helpers(&virtio_net, all_helpers),
+            Err(vec!["in-process network NAT"])
+        );
+        let virtio_status = enter_strict_if_eligible_with_helpers(&virtio_net, all_helpers, &[])
+            .expect("deferred virtio-net must not fail");
+        assert_eq!(virtio_status, SandboxStatus::Deferred { reasons: vec!["in-process network NAT"] });
     }
 
     #[test]

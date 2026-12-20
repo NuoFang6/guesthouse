@@ -189,19 +189,21 @@ pub fn screen_resources(machines: &Path, id: &str, query_guest: bool) -> Result<
     let metal_gpu_percent = (machine.kind == crate::launch::WINDOWS && machine.launch.is_some())
         .then(|| probe::graphics_gpu_busy_percent(&run.join("control.sock")))
         .flatten();
-    let qemu_memory = crate::vmm::live_pid(&run).map(|pid| pid.pid).and_then(process_phys_footprint);
-    let qemu_cpu_cores = if qemu_memory.is_some()
+    let vmm_memory = crate::vmm::live_pid(&run).map(|pid| pid.pid).and_then(process_phys_footprint);
+    let vmm_cpu_cores = if vmm_memory.is_some()
         && guest
             .as_ref()
             .is_none_or(|g| g["cpu_percent"].as_f64().is_none() && g["cpu_total_ticks"].as_u64().is_none())
     {
-        crate::idle::sample_qemu_cpu_cores(machines, id, std::time::Duration::from_millis(200)).ok()
+        crate::idle::sample_vmm_cpu_cores(machines, id, std::time::Duration::from_millis(200)).ok()
     } else {
         None
     };
+    let vmm_backend = crate::vmm::detect_kind(&run).marker_name();
     Ok(serde_json::json!({
         "guest": guest, "metal_gpu_percent": metal_gpu_percent,
-        "qemu_memory_bytes": qemu_memory, "qemu_cpu_cores": qemu_cpu_cores
+        "qemu_memory_bytes": vmm_memory, "qemu_cpu_cores": vmm_cpu_cores,
+        "vmm_backend": vmm_backend
     }))
 }
 
@@ -314,5 +316,47 @@ mod tests {
         let lin = snap.machines.iter().find(|m| m.id == "lin").unwrap();
         assert!(!lin.running);
         assert_eq!(lin.resident_memory_bytes, None);
+    }
+
+    #[test]
+    fn collect_and_screen_resources_sample_standalone_native_vmm() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        let run = store::run_folder(&machines, "native");
+        fs::create_dir_all(machines.join("native")).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        fs::write(
+            machines.join("native/machine.json"),
+            r#"{"name":"Native Linux","kind":"linux","cores":4,"memory_mb":4096,"disk":"lin.img","firmware_code":"c","firmware_vars":"v"}"#,
+        )
+        .unwrap();
+        fs::write(run.join(crate::vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
+        fs::write(run.join(crate::vmm::NATIVE_PID_FILE), format!("{}\n", std::process::id())).unwrap();
+
+        let listener = UnixListener::bind(run.join(crate::vmm::NATIVE_CONTROL_SOCKET)).unwrap();
+        let server = std::thread::spawn(move || {
+            // 1 ping for collect(), 1 for screen_resources memory, 1 for sample_vmm_cpu_cores
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                writeln!(stream, r#"{{"ok":true,"running":true}}"#).unwrap();
+            }
+        });
+
+        let snap = collect(&machines).unwrap();
+        let vm = snap.machines.iter().find(|m| m.id == "native").unwrap();
+        assert!(vm.running);
+        assert!(vm.resident_memory_bytes.unwrap_or(0) > 0);
+        assert!(snap.total_guest_resident_bytes > 0);
+
+        let resources = screen_resources(&machines, "native", false).unwrap();
+        assert_eq!(resources["vmm_backend"], "guesthouse-vmm");
+        assert!(resources["qemu_memory_bytes"].as_u64().unwrap() > 0);
+        assert!(resources["qemu_cpu_cores"].as_f64().unwrap() >= 0.0);
+        server.join().unwrap();
     }
 }

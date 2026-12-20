@@ -30,13 +30,15 @@
 #                                  as Contents/Resources/GuesthouseOsmose.exe at build time.
 #   GUESTHOUSE_HELPERS_DIR         (or --helpers) a folder of the programs the app runs, laid out as
 #                                  the app wants them: the programs (guesthouse-pvg-host,
-#                                  qemu-system-aarch64, rmhost) go to Contents/Helpers, Resources/
-#                                  (QEMU's firmware and the graphics device's option ROM, in
-#                                  Resources/qemu) to Contents/Resources, and Frameworks/ (libraries
-#                                  QEMU needs) to Contents/Frameworks. Each program and library is
-#                                  signed with Nightly/entitlements/NAME.entitlements if there is
-#                                  one, and with none if not. An ad hoc build takes
-#                                  NAME.adhoc.entitlements instead where there is one.
+#                                  guesthouse-kosm-helper, qemu-system-aarch64, rmhost) go to
+#                                  Contents/Helpers, Resources/ (standalone ARM64 UEFI firmware in
+#                                  Resources/firmware, plus QEMU's firmware and the graphics device's
+#                                  option ROM in Resources/qemu) to Contents/Resources, and
+#                                  Frameworks/ (libraries QEMU needs) to Contents/Frameworks. Each
+#                                  program and library is signed with
+#                                  Nightly/entitlements/NAME.entitlements if there is one, and with
+#                                  none if not. An ad hoc build takes NAME.adhoc.entitlements instead
+#                                  where there is one.
 #   GUESTHOUSE_VERSION_DATE, GUESTHOUSE_COMMIT   override the date (YYYYMMDD) and the short commit,
 #                                  for tests.
 # With no identity at all it signs ad hoc, and says so.
@@ -238,10 +240,11 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-GPL-2.0.txt"
 {
     echo "Guesthouse nightly $version, built from commit $commit of https://github.com/ruxnlabs/guesthouse"
     echo
-    echo "Guesthouse itself (the app, its agent and, if they are here, guesthouse-vmm, guesthouse-fsd,"
-    echo "guesthouse-pvg-host and guesthouse-share) is free software under GPL-2.0-or-later. That"
-    echo "repository at that commit is its source: mac/, mac/host, mac/vmm, mac/fsd, mac/pvg-host"
-    echo "and shared/share. The licence is Contents/Resources/licences/Guesthouse-GPL-2.0.txt."
+    echo "Guesthouse itself (the app, its agent and, if they are here, guesthouse-vmm,"
+    echo "guesthouse-kosm-helper, guesthouse-fsd, guesthouse-pvg-host and guesthouse-share) is free"
+    echo "software under GPL-2.0-or-later. That repository at that commit is its source: mac/,"
+    echo "mac/host, mac/vmm, mac/kosm-bus-host, mac/fsd, mac/pvg-host and shared/share. The licence"
+    echo "is Contents/Resources/licences/Guesthouse-GPL-2.0.txt."
     if [ -d "$app/Contents/Resources/alpine/3.25/aarch64" ]; then
         echo
         echo "The Alpine APKs in Contents/Resources/alpine contain the Linux graphics driver from"
@@ -422,6 +425,11 @@ while IFS= read -r file; do
         guesthouse-vmm)
             [ -f "$ent" ] || ent=$here/vmm/entitlements.plist
             ident=com.ruxn.guesthouse.vmm
+            ;;
+        guesthouse-kosm-helper)
+            # Zero entitlements: never grant hypervisor or restricted entitlements to the Kosm helper.
+            ent=
+            ident=com.ruxn.guesthouse.kosm-helper
             ;;
         guesthouse-fsd)
             ident=com.ruxn.guesthouse.fsd

@@ -132,6 +132,16 @@ impl KosmBusPci {
         irq_sink: Arc<dyn IrqSink>,
         stage2: Arc<dyn Stage2Mapper>,
     ) -> io::Result<Self> {
+        Self::create_with_helpers(cfg, None, None, irq_sink, stage2)
+    }
+
+    pub fn create_with_helpers(
+        cfg: KosmBusPciConfig,
+        net_helper_socket: Option<&std::path::Path>,
+        audio_helper_socket: Option<&std::path::Path>,
+        irq_sink: Arc<dyn IrqSink>,
+        stage2: Arc<dyn Stage2Mapper>,
+    ) -> io::Result<Self> {
         let msix = Arc::new(MsixState::new(
             KOSM_BUS_MSIX_VECTORS_DEFAULT as u16,
             KOSM_BUS_BAR_MMIO,
@@ -153,14 +163,18 @@ impl KosmBusPci {
             clock_offset,
         };
 
-        let host = KosmBusHost::create(HostConfig {
-            run_dir: cfg.run_dir,
-            service_mask: cfg.service_mask,
-            callbacks,
-            fs: cfg.fs,
-            net: cfg.net,
-            audio: cfg.audio,
-        })?;
+        let host = KosmBusHost::create_with_helpers(
+            HostConfig {
+                run_dir: cfg.run_dir,
+                service_mask: cfg.service_mask,
+                callbacks,
+                fs: cfg.fs,
+                net: cfg.net,
+                audio: cfg.audio,
+            },
+            net_helper_socket,
+            audio_helper_socket,
+        )?;
 
         let mut slices = Vec::with_capacity(host.slices().len());
         for s in host.slices() {

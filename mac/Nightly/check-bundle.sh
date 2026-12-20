@@ -15,8 +15,9 @@
 #     its libraries;
 #   - QEMU and guesthouse-vmm have the hypervisor entitlement and nothing else (in an ad hoc build
 #     QEMU also has the one that lets it load its libraries with no team), guesthouse-vmm carries
-#     identifier com.ruxn.guesthouse.vmm, and the graphics process, guesthouse-fsd, rmhost,
-#     guesthouse-vdec and guesthouse-share have no entitlements;
+#     identifier com.ruxn.guesthouse.vmm, guesthouse-kosm-helper (when staged) carries identifier
+#     com.ruxn.guesthouse.kosm-helper with hardened runtime and zero entitlements, and the graphics
+#     process, guesthouse-fsd, rmhost, guesthouse-vdec and guesthouse-share have no entitlements;
 #   - the bundled QEMU starts and lists the pvg-fwd device, guesthouse-vmm prints its version, and
 #     the graphics process says --frames and carries its own identity (mac/pvg-host/Info.plist), by
 #     which Metal keeps its cache;
@@ -79,11 +80,13 @@ check "main executable is arm64 Mach-O without SwiftUI" sh -c '
     bin="$1/Contents/MacOS/Guesthouse"
     test -x "$bin" && file -b "$bin" | grep -q "Mach-O.*arm64" && ! otool -L "$bin" | grep -q "SwiftUI"
 ' sh "$app"
-check "QEMU's firmware is in Contents/Resources/qemu" test -s "$app/Contents/Resources/qemu/edk2-aarch64-code.fd" -a -s "$app/Contents/Resources/qemu/edk2-aarch64-vars.fd"
 if [ -d "$app/Contents/Resources/firmware" ]; then
     check "standalone firmware is in Contents/Resources/firmware" sh -c '
         test -s "$1/edk2-aarch64-code.fd" && (test -s "$1/edk2-arm-vars.fd" || test -s "$1/edk2-aarch64-vars.fd")
     ' sh "$app/Contents/Resources/firmware"
+fi
+if [ -d "$app/Contents/Resources/qemu" ] || [ ! -d "$app/Contents/Resources/firmware" ]; then
+    check "QEMU's firmware is in Contents/Resources/qemu" test -s "$app/Contents/Resources/qemu/edk2-aarch64-code.fd" -a -s "$app/Contents/Resources/qemu/edk2-aarch64-vars.fd"
 fi
 check "the framebuffer option ROM is in Contents/Resources/qemu, a whole number of 16 KiB" \
     test -s "$app/Contents/Resources/qemu/kosmfb.rom" -a "$(( $(wc -c <"$app/Contents/Resources/qemu/kosmfb.rom") % 16384 ))" -eq 0
@@ -120,6 +123,39 @@ esac
 vmm_other=$(entitlements_of "$vmm" | grep -o '<key>[^<]*</key>' | grep -vc 'com.apple.security.hypervisor' || true)
 [ "$vmm_other" = 0 ] && echo "ok: guesthouse-vmm has no other entitlement" || { echo "FAIL: guesthouse-vmm has $vmm_other other entitlements"; failed=1; }
 check "guesthouse-vmm has its own identity" sh -c 'codesign -dv "$1" 2>&1 | grep -q "^Identifier=com.ruxn.guesthouse.vmm$"' sh "$vmm"
+kosm_helper=$helpers/guesthouse-kosm-helper
+if [ -e "$kosm_helper" ]; then
+    check "guesthouse-kosm-helper is an executable arm64 Mach-O" \
+        sh -c 'test -x "$1" && file -b "$1" | grep -q "Mach-O.*arm64"' sh "$kosm_helper"
+    check "guesthouse-kosm-helper signature is valid with hardened runtime" sh -c '
+        codesign --verify --strict "$1" \
+            && codesign -dv "$1" 2>&1 | sed -n "s/^CodeDirectory.*flags=0x[0-9a-f]*(\(.*\)).*/\1/p" | grep -q "runtime"
+    ' sh "$kosm_helper"
+    check "guesthouse-kosm-helper has its own identity" \
+        sh -c 'codesign -dv "$1" 2>&1 | grep -q "^Identifier=com.ruxn.guesthouse.kosm-helper$"' sh "$kosm_helper"
+    kosm_ent=$(entitlements_of "$kosm_helper" | grep -o '<key>[^<]*</key>' || true)
+    if [ -z "$kosm_ent" ]; then
+        echo "ok: guesthouse-kosm-helper has zero entitlements"
+    else
+        echo "FAIL: guesthouse-kosm-helper has entitlements ($kosm_ent)"; failed=1
+    fi
+elif [ "${GUESTHOUSE_REQUIRE_KOSM_HELPER:-0}" = 1 ]; then
+    echo "FAIL: guesthouse-kosm-helper is missing from Contents/Helpers"; failed=1
+fi
+# Only guesthouse-vmm (and fallback qemu-system-aarch64) may carry com.apple.security.hypervisor.
+for helper in "$helpers"/*; do
+    [ -f "$helper" ] || continue
+    file -b "$helper" | grep -q 'Mach-O' || continue
+    case $(basename "$helper") in
+        guesthouse-vmm | qemu-system-aarch64) continue ;;
+    esac
+    case $(entitlements_of "$helper") in
+        *"com.apple.security.hypervisor"*)
+            echo "FAIL: $(basename "$helper") must not carry com.apple.security.hypervisor"
+            failed=1
+            ;;
+    esac
+done
 case $app_identity in
     adhoc*)
         pvg_other=$(entitlements_of "$helpers/guesthouse-pvg-host" | grep -o '<key>[^<]*</key>' | grep -vc 'com.apple.security.cs.disable-library-validation' || true)

@@ -2,12 +2,13 @@
 //! On-demand `kqueue`-driven audio manager thread (`kosm-audio-mgr`).
 
 use super::coreaudio::CoreAudioOutput;
+use super::mic::MicIngest;
 use super::render::{
-    CaptureRingState, PacingClock, PlaybackRenderState, clamp_audio_period, clamp_audio_rate,
-    playback_ring_unread_bytes, produce_capture_silence, render_playback_frames,
+    AudioShm, CaptureRingState, PacingClock, PlaybackRenderState, clamp_audio_period, clamp_audio_rate,
+    playback_ring_unread_bytes, produce_capture_frames, render_playback_frames,
 };
 use crate::HostCallbacks;
-use crate::shm::{PipePair, ShmRegion, set_cloexec};
+use crate::shm::{PipePair, set_cloexec};
 use guesthouse_kosm_bus_proto::{
     KOSM_AUDIO_CAPTURE_RING_OFF, KOSM_AUDIO_NUM_QUEUES, KOSM_AUDIO_PLAYBACK_RING_OFF,
     KOSM_AUDIO_QUEUE_CAPTURE, KOSM_AUDIO_QUEUE_PLAYBACK, KOSM_BUS_MSIX_AUDIO_PLAYBACK, KOSM_IRQ_ALWAYS,
@@ -31,6 +32,8 @@ pub(super) const TAG_CTRL: usize = 2;
 pub(super) const TAG_DB_PLAYBACK: usize = 3;
 pub(super) const TAG_DB_CAPTURE: usize = 4;
 pub(super) const TAG_PB_IRQ: usize = 5;
+pub(super) const TAG_MIC_LISTENER: usize = 6;
+pub(super) const TAG_MIC_CLIENT: usize = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BackendPreference {
@@ -56,11 +59,11 @@ impl AudioKqueue {
         Ok(Self { fd })
     }
 
-    pub(super) fn add_read(&self, fd: RawFd, tag: usize) -> io::Result<()> {
+    fn apply_change(&self, fd: RawFd, filter: i16, flags: u16, tag: usize) -> io::Result<()> {
         let kev = libc::kevent {
             ident: fd as libc::uintptr_t,
-            filter: libc::EVFILT_READ,
-            flags: libc::EV_ADD | libc::EV_ENABLE,
+            filter,
+            flags,
             fflags: 0,
             data: 0,
             udata: tag as *mut libc::c_void,
@@ -73,8 +76,24 @@ impl AudioKqueue {
         Ok(())
     }
 
+    pub(super) fn add_read(&self, fd: RawFd, tag: usize) -> io::Result<()> {
+        self.apply_change(fd, libc::EVFILT_READ, libc::EV_ADD | libc::EV_ENABLE, tag)
+    }
+
+    pub(super) fn delete_read(&self, fd: RawFd) {
+        let _ = self.apply_change(fd, libc::EVFILT_READ, libc::EV_DELETE, 0);
+    }
+
+    pub(super) fn add_write(&self, fd: RawFd, tag: usize) -> io::Result<()> {
+        self.apply_change(fd, libc::EVFILT_WRITE, libc::EV_ADD | libc::EV_ENABLE, tag)
+    }
+
+    pub(super) fn delete_write(&self, fd: RawFd) {
+        let _ = self.apply_change(fd, libc::EVFILT_WRITE, libc::EV_DELETE, 0);
+    }
+
     /// Waits for events. When `timeout` is `None`, blocks indefinitely (0 wakeups/s).
-    fn wait(&self, events: &mut [libc::kevent], timeout: Option<Duration>) -> io::Result<usize> {
+    pub(super) fn wait(&self, events: &mut [libc::kevent], timeout: Option<Duration>) -> io::Result<usize> {
         let ts = timeout.map(|d| libc::timespec {
             tv_sec: d.as_secs() as libc::time_t,
             tv_nsec: d.subsec_nanos() as libc::c_long,
@@ -174,7 +193,7 @@ pub(super) enum PlaybackRunMode {
 }
 
 pub(super) struct ManagerRuntime {
-    pub(super) shm: Arc<ShmRegion>,
+    pub(super) shm: AudioShm,
     pub(super) callbacks: Arc<HostCallbacks>,
     pub(super) render_state: Arc<PlaybackRenderState>,
     pub(super) enable_capture: bool,
@@ -193,7 +212,7 @@ pub(super) struct ManagerRuntime {
 
 impl ManagerRuntime {
     pub(super) fn new(
-        shm: Arc<ShmRegion>,
+        shm: AudioShm,
         callbacks: Arc<HostCallbacks>,
         render_state: Arc<PlaybackRenderState>,
         enable_capture: bool,
@@ -307,7 +326,7 @@ impl ManagerRuntime {
         self.shm.audio_header().host_capture_running.store(0, Ordering::Release);
     }
 
-    fn handle_playback_doorbell(&mut self) {
+    pub(super) fn handle_playback_doorbell(&mut self) {
         if self.render_state.vm_paused.load(Ordering::Acquire) {
             return;
         }
@@ -323,7 +342,7 @@ impl ManagerRuntime {
         }
     }
 
-    fn handle_capture_doorbell(&mut self) {
+    pub(super) fn handle_capture_doorbell(&mut self) {
         if !self.enable_capture || self.render_state.vm_paused.load(Ordering::Acquire) {
             return;
         }
@@ -335,7 +354,7 @@ impl ManagerRuntime {
         }
     }
 
-    fn handle_ctrl(&mut self) {
+    pub(super) fn handle_ctrl(&mut self) {
         if self.render_state.reset_requested.swap(false, Ordering::AcqRel) {
             self.stop_playback();
             self.stop_capture();
@@ -391,7 +410,7 @@ impl ManagerRuntime {
         }
     }
 
-    fn tick_active(&mut self) {
+    pub(super) fn tick_active(&mut self, mic: Option<&mut MicIngest>) {
         if self.render_state.vm_paused.load(Ordering::Acquire) {
             self.stop_playback();
             self.stop_capture();
@@ -418,7 +437,8 @@ impl ManagerRuntime {
             }
         }
 
-        // Advance capture silent pacing when enabled & active.
+        // Advance capture pacing when enabled & active (real mic PCM only when host viewer
+        // holds `mic.sock` open; otherwise exact +0 silence).
         if self.capture_running {
             let hdr = self.shm.audio_header();
             if hdr.capture_active.load(Ordering::Acquire) == 0 {
@@ -427,12 +447,14 @@ impl ManagerRuntime {
                 let cap_rate = hdr.capture_rate.load(Ordering::Acquire);
                 let rate = clamp_audio_rate(cap_rate, self.render_state.sample_rate);
                 let frames_due = self.cap_pace.take_frames(now_ns, rate).min(SW_MAX_FRAMES_PER_TICK * 4);
-                produce_capture_silence(
+                produce_capture_frames(
                     &self.shm,
                     &self.callbacks,
                     frames_due,
                     &mut self.cap_state,
                     self.render_state.channels,
+                    self.enable_capture,
+                    mic,
                 );
             }
         }
@@ -459,11 +481,24 @@ impl ManagerRuntime {
         }
     }
 
-    fn next_timeout(&self) -> Option<Duration> {
+    pub(super) fn next_timeout(&self) -> Option<Duration> {
         if self.playback_mode == PlaybackRunMode::SoftwareSink || self.capture_running {
             let hdr = self.shm.audio_header();
-            let period_frames = clamp_audio_period(hdr.playback_period_frames.load(Ordering::Acquire));
-            let rate = self.render_state.sample_rate.max(1);
+            let pb_period = clamp_audio_period(hdr.playback_period_frames.load(Ordering::Acquire));
+            let cap_period = clamp_audio_period(hdr.capture_period_frames.load(Ordering::Acquire));
+            let (period_frames, rate) =
+                match (self.playback_mode == PlaybackRunMode::SoftwareSink, self.capture_running) {
+                    (true, true) => (pb_period.min(cap_period), self.render_state.sample_rate.max(1)),
+                    (true, false) => (pb_period, self.render_state.sample_rate.max(1)),
+                    (false, true) => (
+                        cap_period,
+                        clamp_audio_rate(
+                            hdr.capture_rate.load(Ordering::Acquire),
+                            self.render_state.sample_rate,
+                        ),
+                    ),
+                    (false, false) => unreachable!(),
+                };
             let period_ms =
                 (u64::from(period_frames) * 1000 / u64::from(rate)).clamp(SW_PACE_MIN_MS, SW_PACE_MAX_MS);
             return Some(Duration::from_millis(period_ms));
@@ -475,11 +510,33 @@ impl ManagerRuntime {
         None
     }
 
-    fn shutdown(&mut self) {
+    pub(super) fn shutdown(&mut self) {
         self.stop_playback();
         self.stop_capture();
         // Explicitly dispose the AudioUnit BEFORE `render_state` can be dropped.
         self.coreaudio = None;
+    }
+}
+
+impl Drop for ManagerRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub(super) fn handle_mic_listener_event(kq: &AudioKqueue, mic: &mut MicIngest) {
+    if let Some(client_fd) = mic.on_listener_readable() {
+        if kq.add_read(client_fd, TAG_MIC_CLIENT).is_err() {
+            mic.disconnect_client();
+        } else {
+            let _ = mic.on_client_readable();
+        }
+    }
+}
+
+pub(super) fn handle_mic_client_event(ev_ident: libc::uintptr_t, mic: &mut MicIngest) {
+    if mic.client_fd().is_some_and(|fd| fd as libc::uintptr_t == ev_ident) {
+        let _ = mic.on_client_readable();
     }
 }
 
@@ -490,10 +547,11 @@ pub(super) fn audio_manager_loop(
     stop_pipe: Arc<PipePair>,
     ctrl_pipe: Arc<PipePair>,
     ctrl_sync: Arc<ControlSync>,
+    mut mic_ingest: Option<MicIngest>,
     mut rt: ManagerRuntime,
 ) {
     // SAFETY: `libc::kevent` is a plain C struct safe to zero-initialize.
-    let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 8];
+    let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 16];
 
     loop {
         let timeout = rt.next_timeout();
@@ -530,6 +588,16 @@ pub(super) fn audio_manager_loop(
                     rt.render_state.pb_irq_pipe.drain();
                     saw_pb_irq = true;
                 }
+                TAG_MIC_LISTENER => {
+                    if let Some(ref mut mic) = mic_ingest {
+                        handle_mic_listener_event(&kq, mic);
+                    }
+                }
+                TAG_MIC_CLIENT => {
+                    if let Some(ref mut mic) = mic_ingest {
+                        handle_mic_client_event(ev.ident, mic);
+                    }
+                }
                 _ => {}
             }
         }
@@ -553,7 +621,7 @@ pub(super) fn audio_manager_loop(
             rt.handle_capture_doorbell();
         }
 
-        rt.tick_active();
+        rt.tick_active(mic_ingest.as_mut());
     }
 
     rt.shutdown();
