@@ -8,7 +8,7 @@ use super::smol::{ip_addr_to_smol, new_smoltcp_tcp_socket};
 use super::sockets::{TcpTarget, configure_tcp_stream_fd, open_tcp_client};
 use crate::net::dhcp_dns::{GUEST_IPV4, GW_IPV4};
 use crate::net::egress::{DNS_HEADER_LEN, MAX_DNS_MESSAGE_LEN, validate_dns_query, validate_dns_response};
-use smoltcp::iface::{SocketHandle, SocketSet};
+use smoltcp::iface::{PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::socket::tcp::{self, State as TcpState};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 use std::collections::VecDeque;
@@ -87,6 +87,7 @@ pub(super) struct TcpConn {
     write_armed: bool,
     host_eof: bool,
     guest_eof: bool,
+    in_ready_queue: bool,
     dns_filter: Option<DnsTcpFilter>,
     pub(super) last_activity: Instant,
 }
@@ -141,17 +142,44 @@ impl NetEngine {
             && self.tcp_buf_bytes.saturating_add(needs) <= MAX_TOTAL_TCP_BUF_BYTES
     }
 
-    pub(super) fn feed_tcp_into_smoltcp(&mut self, frame: &[u8]) {
+    /// Marks TCP connection `id` for O(1) pumping on this loop turn (deduplicated via flag).
+    #[inline]
+    pub(super) fn mark_tcp_ready(&mut self, id: usize) {
+        if let Some(conn) = self.tcp_conns.get_mut(&id)
+            && !conn.in_ready_queue
+        {
+            conn.in_ready_queue = true;
+            self.ready_tcp_ids.push(id);
+        }
+    }
+
+    /// Enqueues a steady-state TCP segment into `smoltcp` ingress for the single batched
+    /// `iface.poll()` per drain cycle (zero per-segment `poll_ingress_single()` thrashing).
+    #[inline]
+    pub(super) fn enqueue_tcp_ingress(&mut self, frame: &[u8]) {
+        self.dev.push_ingress(frame);
+    }
+
+    /// Flushes queued ingress plus a newly accepted SYN so a newly created `Listen` socket
+    /// binds its exact 4-tuple immediately before any subsequent SYN in the same batch.
+    fn feed_new_tcp_syn(&mut self, frame: &[u8]) {
         self.dev.push_ingress(frame);
         let now = self.smol_now();
-        let _ = self.iface.poll_ingress_single(now, &mut self.dev, &mut self.sockets);
+        while !self.dev.ingress.is_empty() {
+            if self.iface.poll_ingress_single(now, &mut self.dev, &mut self.sockets)
+                == PollIngressSingleResult::None
+            {
+                break;
+            }
+        }
     }
 
     /// Opens a wire-validated DNS-over-TCP session; does NOT connect to the host resolver
     /// until the guest sends a valid length-prefixed DNS query.
     pub(super) fn handle_guest_dns_tcp_frame(&mut self, frame: &[u8], tcp_hdr: &[u8], tuple: TcpFourTuple) {
-        if self.tcp_tuples.contains_key(&tuple) {
-            self.feed_tcp_into_smoltcp(frame);
+        if let Some(&id) = self.tcp_tuples.get(&tuple) {
+            self.mark_tcp_ready(id);
+            self.enqueue_tcp_ingress(frame);
             return;
         }
 
@@ -160,24 +188,24 @@ impl NetEngine {
         let is_ack = (flags & 0x10) != 0;
         let is_rst = (flags & 0x04) != 0;
         if !is_syn || is_ack || is_rst {
-            self.feed_tcp_into_smoltcp(frame);
+            self.enqueue_tcp_ingress(frame);
             return;
         }
 
         let Some(upstream) = self.upstream_dns_addr() else {
-            self.feed_tcp_into_smoltcp(frame);
+            self.enqueue_tcp_ingress(frame);
             return;
         };
 
         if !self.has_tcp_capacity(TCP_BUF_DNS) {
-            self.feed_tcp_into_smoltcp(frame);
+            self.enqueue_tcp_ingress(frame);
             return;
         }
 
         let mut sock = new_smoltcp_tcp_socket(TCP_BUF_DNS);
         let listen_ip = ip_addr_to_smol(tuple.remote_ip);
         if sock.listen(IpEndpoint::new(listen_ip, tuple.remote_port)).is_err() {
-            self.feed_tcp_into_smoltcp(frame);
+            self.enqueue_tcp_ingress(frame);
             return;
         }
 
@@ -198,16 +226,18 @@ impl NetEngine {
                 write_armed: false,
                 host_eof: false,
                 guest_eof: false,
+                in_ready_queue: false,
                 dns_filter: Some(DnsTcpFilter::new(upstream)),
                 last_activity: Instant::now(),
             },
         );
         self.stats.tcp_conns_opened.fetch_add(1, Ordering::Relaxed);
+        self.mark_tcp_ready(id);
 
         if matches!(tuple.guest_ip, IpAddr::V4(_)) {
             self.refresh_guest_neighbor(false);
         }
-        self.feed_tcp_into_smoltcp(frame);
+        self.feed_new_tcp_syn(frame);
     }
 
     pub(super) fn handle_guest_tcp_frame(
@@ -217,8 +247,9 @@ impl NetEngine {
         tuple: TcpFourTuple,
         target: TcpTarget,
     ) {
-        if self.tcp_tuples.contains_key(&tuple) {
-            self.feed_tcp_into_smoltcp(frame);
+        if let Some(&id) = self.tcp_tuples.get(&tuple) {
+            self.mark_tcp_ready(id);
+            self.enqueue_tcp_ingress(frame);
             return;
         }
 
@@ -229,13 +260,13 @@ impl NetEngine {
 
         if !is_syn || is_ack || is_rst {
             // Let smoltcp emit RST for stray non-SYN packets (never for RST).
-            self.feed_tcp_into_smoltcp(frame);
+            self.enqueue_tcp_ingress(frame);
             return;
         }
 
         let buf_sz = self.tcp_buffer_size();
         if !self.has_tcp_capacity(buf_sz) {
-            self.feed_tcp_into_smoltcp(frame);
+            self.enqueue_tcp_ingress(frame);
             return;
         }
 
@@ -244,7 +275,7 @@ impl NetEngine {
             Err(_) => {
                 // Immediate connect error (ECONNREFUSED / ENOENT): feed SYN with no listener
                 // so smoltcp replies immediately with TCP RST!
-                self.feed_tcp_into_smoltcp(frame);
+                self.enqueue_tcp_ingress(frame);
                 return;
             }
         };
@@ -258,7 +289,7 @@ impl NetEngine {
             self.kq.add_read(host_fd.as_raw_fd(), tag)
         };
         if reg_res.is_err() {
-            self.feed_tcp_into_smoltcp(frame);
+            self.enqueue_tcp_ingress(frame);
             return;
         }
 
@@ -267,7 +298,7 @@ impl NetEngine {
         if sock.listen(IpEndpoint::new(listen_ip, tuple.remote_port)).is_err() {
             self.kq.delete_read(host_fd.as_raw_fd());
             self.kq.delete_write(host_fd.as_raw_fd());
-            self.feed_tcp_into_smoltcp(frame);
+            self.enqueue_tcp_ingress(frame);
             return;
         }
 
@@ -287,11 +318,13 @@ impl NetEngine {
                 write_armed: connecting,
                 host_eof: false,
                 guest_eof: false,
+                in_ready_queue: false,
                 dns_filter: None,
                 last_activity: Instant::now(),
             },
         );
         self.stats.tcp_conns_opened.fetch_add(1, Ordering::Relaxed);
+        self.mark_tcp_ready(id);
 
         // Ensure neighbor entry is warm and feed this SYN immediately so the socket
         // transitions Listen -> SynReceived bound to this exact 4-tuple before the next
@@ -299,7 +332,7 @@ impl NetEngine {
         if matches!(tuple.guest_ip, IpAddr::V4(_)) {
             self.refresh_guest_neighbor(false);
         }
-        self.feed_tcp_into_smoltcp(frame);
+        self.feed_new_tcp_syn(frame);
     }
 
     pub(super) fn accept_hostfwd_tcp(&mut self, idx: usize) {
@@ -366,11 +399,13 @@ impl NetEngine {
                     write_armed: false,
                     host_eof: false,
                     guest_eof: false,
+                    in_ready_queue: false,
                     dns_filter: None,
                     last_activity: Instant::now(),
                 },
             );
             self.stats.tcp_conns_opened.fetch_add(1, Ordering::Relaxed);
+            self.mark_tcp_ready(id);
         }
     }
 
@@ -411,24 +446,36 @@ impl NetEngine {
             }
         }
 
-        let _ = self.pump_one_tcp_conn(id);
+        // Queue `id` for O(1) pumping after batched `iface.poll()` (`PERF-14`).
+        self.mark_tcp_ready(id);
     }
 
-    pub(super) fn pump_all_tcp_conns(&mut self) -> bool {
-        if self.tcp_conns.is_empty() {
+    /// O(ready) TCP pump draining only connections activated by `kevent` readiness or guest TX.
+    pub(super) fn pump_ready_tcp_conns(&mut self) -> bool {
+        if self.ready_tcp_ids.is_empty() {
             return false;
         }
-        let ids: Vec<usize> = self.tcp_conns.keys().copied().collect();
+        std::mem::swap(&mut self.ready_tcp_ids, &mut self.pump_scratch_ids);
         let mut any_progress = false;
-        for id in ids {
+        let mut idx = 0usize;
+        while idx < self.pump_scratch_ids.len() {
+            let id = self.pump_scratch_ids[idx];
+            idx += 1;
+            if let Some(conn) = self.tcp_conns.get_mut(&id) {
+                conn.in_ready_queue = false;
+            } else {
+                continue;
+            }
             if self.pump_one_tcp_conn(id) {
                 any_progress = true;
             }
         }
+        self.pump_scratch_ids.clear();
         any_progress
     }
 
     fn pump_one_tcp_conn(&mut self, id: usize) -> bool {
+        self.stats.tcp_pumps.fetch_add(1, Ordering::Relaxed);
         if self.tcp_conns.get(&id).is_some_and(|c| c.dns_filter.is_some()) {
             return self.pump_dns_tcp_conn(id);
         }
@@ -519,6 +566,7 @@ impl NetEngine {
         }
 
         // 2. Host -> Guest: zero-extra-copy recv() straight into smoltcp tx_buffer.
+        let mut hit_rx_burst = false;
         if !conn.host_eof {
             if sock.can_send() {
                 let mut read_from_host = 0usize;
@@ -587,6 +635,9 @@ impl NetEngine {
                         if !conn.read_armed && self.kq.add_read(fd, tag).is_ok() {
                             conn.read_armed = true;
                         }
+                        if read_from_host >= TCP_PUMP_BURST {
+                            hit_rx_burst = true;
+                        }
                     } else if conn.read_armed {
                         self.kq.disable_read(fd, tag);
                         conn.read_armed = false;
@@ -601,6 +652,16 @@ impl NetEngine {
             // LastAck with pending unsent data (works around smoltcp LastAck zero-window).
             sock.close();
             progress = true;
+        }
+
+        let state = sock.state();
+        let closed_now =
+            state == TcpState::Closed || (state == TcpState::TimeWait && conn.guest_eof && conn.host_eof);
+        let requeue = (sent_to_host >= TCP_PUMP_BURST && sock.can_recv()) || hit_rx_burst;
+        if closed_now {
+            self.tcp_reap_needed = true;
+        } else if requeue {
+            self.mark_tcp_ready(id);
         }
 
         progress
@@ -853,11 +914,20 @@ impl NetEngine {
             progress = true;
         }
 
+        let state = sock.state();
+        if state == TcpState::Closed || (state == TcpState::TimeWait && conn.guest_eof && conn.host_eof) {
+            self.tcp_reap_needed = true;
+        }
+
         progress
     }
 
     pub(super) fn reap_closed_tcp(&mut self) {
-        let mut to_remove = Vec::new();
+        if self.tcp_conns.is_empty() {
+            return;
+        }
+        let mut to_remove = std::mem::take(&mut self.reap_tcp_scratch);
+        to_remove.clear();
         for (&id, conn) in &self.tcp_conns {
             let sock = self.sockets.get::<tcp::Socket>(conn.smol_handle);
             let state = sock.state();
@@ -875,13 +945,15 @@ impl NetEngine {
                 to_remove.push((id, true));
             }
         }
-        for (id, should_abort) in to_remove {
+        for &(id, should_abort) in &to_remove {
             if should_abort {
                 self.abort_and_remove_tcp_conn(id);
             } else {
                 self.remove_tcp_conn(id);
             }
         }
+        to_remove.clear();
+        self.reap_tcp_scratch = to_remove;
     }
 
     fn abort_and_remove_tcp_conn(&mut self, id: usize) {

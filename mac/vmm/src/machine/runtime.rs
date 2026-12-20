@@ -30,6 +30,7 @@ use crate::layout::{
     PCIE_MMIO64_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE, PFLASH1_SIZE, PL011_BASE, PL011_SIZE,
     PL031_BASE, PL031_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_SIZE,
 };
+use crate::machine::input::MachineInputRouter;
 use crate::machine::{DiskController, MachineConfig, PciSlotPlan, validate_or_create_run_dir};
 use crate::mem::{GuestMemory, HvfStage2Mapper};
 use crate::mmio::MmioRouter;
@@ -39,11 +40,13 @@ use crate::pci::{
 };
 use crate::psci::ExitReason;
 use crate::smbios::{self, SmbiosConfig};
-use crate::traits::{AccelStats, BlockStats, IrqSink, Stage2Mapper, VmControlTarget, VmStatus};
+use crate::traits::{
+    AccelStats, BlockStats, IrqSink, Stage2Mapper, VmControlTarget, VmStatus, VmmInputEvent,
+};
 use crate::vcpu::{GuestPhysMap, VcpuManager, VcpuRunConfig, VmSyncState, host_counter_ticks};
 use crate::virtio::{
-    FileBlockBackend, HostFwd, RamSwapBackend, VirtioBalloonDevice, VirtioBlkDevice, VirtioNetConfig,
-    VirtioNetDevice, VirtioPciDevice, VirtioRngDevice,
+    FileBlockBackend, RamSwapBackend, VirtioBalloonDevice, VirtioBlkDevice, VirtioNetConfig, VirtioNetDevice,
+    VirtioPciDevice, VirtioRngDevice,
 };
 
 static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
@@ -69,6 +72,7 @@ struct MachineControlTarget {
     blk_devices: Vec<Arc<VirtioBlkDevice>>,
     pvg_fwd: Option<Arc<PvgFwdPci>>,
     kosm_bus: Option<Arc<KosmBusPci>>,
+    input: MachineInputRouter,
     mixer: Mutex<(u8, bool)>,
 }
 
@@ -131,8 +135,12 @@ impl VmControlTarget for MachineControlTarget {
         self.vcpus.request_shutdown(ExitReason::Quit);
     }
 
-    fn send_key(&self, _qcode: &str) -> Result<(), String> {
-        Ok(())
+    fn send_key(&self, qcode: &str) -> Result<(), String> {
+        self.input.send_key(qcode)
+    }
+
+    fn send_input(&self, events: &[VmmInputEvent]) -> Result<(), String> {
+        self.input.send_input(events)
     }
 
     fn block_stats(&self) -> BlockStats {
@@ -305,18 +313,15 @@ impl Machine {
 
         // 00:01.0 virtio-net-pci (omitted when Kosm-Net is active so guest has one clean eth0)
         if let Some(net_bdf) = slot_plan.net_bdf {
-            let tcp_hostfwds: Vec<HostFwd> = cfg
-                .hostfwds
-                .iter()
-                .filter(|f| !f.udp)
-                .map(|f| HostFwd { host_port: f.host_port, guest_port: f.guest_port })
-                .collect();
-            let net_dev = Arc::new(VirtioNetDevice::new(VirtioNetConfig {
+            let net_spec = VirtioNetConfig {
                 mac: cfg.mac,
                 mtu: cfg.mtu,
                 host_loopback: cfg.net_host_loopback,
-                hostfwds: tcp_hostfwds,
-            }));
+                hostfwds: Vec::new(),
+            }
+            .with_net_hostfwds(&cfg.hostfwds)
+            .with_guest_fwds(cfg.net_guestfwds.clone());
+            let net_dev = Arc::new(VirtioNetDevice::new(net_spec));
             pci_bus.add_device(Arc::new(VirtioPciDevice::new(
                 net_bdf,
                 net_dev,
@@ -326,33 +331,32 @@ impl Machine {
         }
 
         // Primary boot disk at 00:02.0 (NVMe 1.4 or virtio-blk-pci) + secondary disks
-        // on unused slots (always skipping `cfg.pvg_slot`), matching `cfg.disk_controller`.
+        // on unused slots (always skipping `cfg.pvg_slot`), honoring per-disk `--disk-spec`
+        // `read_only`, `controller`, and `serial` overrides.
         let mut nvme_primary: Option<Arc<NvmePci>> = None;
         let mut nvme_extras: Vec<Arc<NvmePci>> = Vec::new();
         let mut blk_devices: Vec<Arc<VirtioBlkDevice>> = Vec::new();
-        for (idx, disk_path) in cfg.disks.iter().enumerate() {
+        for (idx, disk) in cfg.disks.iter().enumerate() {
+            let controller = disk.effective_controller(cfg.disk_controller);
+            let read_only = disk.read_only;
             if idx == 0 {
                 let bdf = slot_plan.primary_disk_bdf.expect("primary_disk_bdf present");
+                let serial = disk.serial.clone().unwrap_or_else(|| cfg.disk_serial.clone());
                 let backend = Arc::new(
                     FileBlockBackend::open(
-                        disk_path,
-                        cfg.disk_serial.clone(),
+                        &disk.path,
+                        serial.clone(),
                         cfg.disk_flush,
                         cfg.disk_nocache,
-                        false,
+                        read_only,
                     )
-                    .map_err(|e| format!("open --disk {}: {e}", disk_path.display()))?,
+                    .map_err(|e| format!("open --disk {}: {e}", disk.path.display()))?,
                 );
-                match cfg.disk_controller {
+                match controller {
                     DiskController::Nvme => {
                         let intx_intid = INTID_PCIE_INTA + (u32::from(bdf.dev) % 4);
                         let nvme = Arc::new(NvmePci::new(
-                            NvmePciConfig {
-                                bdf,
-                                serial: cfg.disk_serial.clone(),
-                                max_io_queues: cfg.disk_queues,
-                                intx_intid,
-                            },
+                            NvmePciConfig { bdf, serial, max_io_queues: cfg.disk_queues, intx_intid },
                             backend,
                             Arc::clone(&mem),
                             Arc::clone(&gic),
@@ -373,18 +377,18 @@ impl Machine {
                 }
             } else {
                 let bdf = slot_plan.extra_disk_bdfs[idx - 1];
-                let serial = format!("extra{idx}");
+                let serial = disk.serial.clone().unwrap_or_else(|| format!("extra{idx}"));
                 let backend = Arc::new(
                     FileBlockBackend::open(
-                        disk_path,
+                        &disk.path,
                         serial.clone(),
                         cfg.disk_flush,
                         cfg.disk_nocache,
-                        false,
+                        read_only,
                     )
-                    .map_err(|e| format!("open --disk {}: {e}", disk_path.display()))?,
+                    .map_err(|e| format!("open --disk {}: {e}", disk.path.display()))?,
                 );
-                match cfg.disk_controller {
+                match controller {
                     DiskController::Nvme => {
                         let intx_intid = INTID_PCIE_INTA + (u32::from(bdf.dev) % 4);
                         let nvme = Arc::new(NvmePci::new(
@@ -625,6 +629,7 @@ impl Machine {
             blk_devices: blk_devices.clone(),
             pvg_fwd: pvg_fwd.clone(),
             kosm_bus: kosm_bus.clone(),
+            input: MachineInputRouter::new(kosm_bus.clone(), Arc::clone(&pl011)),
             mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
         });
         let mut control = match cfg.resolved_vmm_sock() {

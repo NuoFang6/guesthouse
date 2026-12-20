@@ -75,17 +75,36 @@ impl Virtqueue {
 
     /// Check whether the guest has placed at least one unconsumed descriptor in the available ring.
     pub fn has_avail(&self, mem: &GuestMemory) -> bool {
+        self.avail_count(mem) > 0
+    }
+
+    /// Return the number of unconsumed available chains currently visible in the available ring
+    /// (clamped to `self.size`). Establishes `Acquire` ordering with guest descriptor writes.
+    pub fn avail_count(&self, mem: &GuestMemory) -> u16 {
         if !self.ready || self.size == 0 || !self.size.is_power_of_two() {
-            return false;
+            return 0;
         }
         let Some(idx_gpa) = self.avail_ring.checked_add(2) else {
-            return false;
+            return 0;
         };
         let Some(avail_idx) = read_u16_le(mem, idx_gpa) else {
-            return false;
+            return 0;
         };
         fence(Ordering::Acquire);
-        avail_idx != self.next_avail
+        avail_idx.wrapping_sub(self.next_avail).min(self.size)
+    }
+
+    /// Construct a standalone used-ring publisher sharing this queue's ring geometry so worker
+    /// pool threads can publish completions while the queue thread pops available chains.
+    pub fn used_ring_writer(&self) -> UsedRing {
+        UsedRing {
+            size: self.size,
+            ready: self.ready,
+            avail_ring: self.avail_ring,
+            used_ring: self.used_ring,
+            next_used: self.next_used,
+            event_idx: self.event_idx,
+        }
     }
 
     /// Default per-kick batch limit matching the configured ring size (at least 1).
@@ -132,8 +151,11 @@ impl Virtqueue {
         processed
     }
 
-    /// Pop the next available descriptor chain from guest RAM, expanding `VRING_DESC_F_INDIRECT`.
-    pub fn pop_avail(&mut self, mem: &GuestMemory) -> Option<DescriptorChain> {
+    /// Pop the next available descriptor chain from guest RAM into caller-provided scratch `descs`
+    /// (zero heap allocations once warmed), expanding `VRING_DESC_F_INDIRECT`. Returns the chain's
+    /// head descriptor index on success.
+    pub fn pop_avail_into(&mut self, mem: &GuestMemory, descs: &mut Vec<Descriptor>) -> Option<u16> {
+        descs.clear();
         if !self.ready || self.size == 0 || !self.size.is_power_of_two() {
             return None;
         }
@@ -152,40 +174,56 @@ impl Virtqueue {
             return None;
         }
 
-        let mut descs = Vec::with_capacity(8);
         let mut idx = head;
         let mut steps = 0usize;
         let max_direct = usize::from(self.size).min(MAX_CHAIN_LEN);
 
         loop {
             if steps >= max_direct || idx >= self.size {
+                descs.clear();
                 return None;
             }
             steps += 1;
 
-            let desc_gpa = self.desc_table.checked_add(16 * u64::from(idx))?;
-            let (addr, len, flags, next) = read_raw_desc(mem, desc_gpa)?;
+            let Some(desc_gpa) = self.desc_table.checked_add(16 * u64::from(idx)) else {
+                descs.clear();
+                return None;
+            };
+            let Some((addr, len, flags, next)) = read_raw_desc(mem, desc_gpa) else {
+                descs.clear();
+                return None;
+            };
 
             if (flags & VRING_DESC_F_INDIRECT) != 0 {
                 // VirtIO 1.0 spec 2.7.5.3.1 forbids combining INDIRECT with NEXT.
                 if (flags & VRING_DESC_F_NEXT) != 0 {
+                    descs.clear();
                     return None;
                 }
                 // Expand indirect descriptor table at `(addr, len)`.
                 let count = (len / 16) as usize;
                 if count == 0 || (len % 16) != 0 {
+                    descs.clear();
                     return None;
                 }
                 let mut ind_idx = 0usize;
                 let mut ind_steps = 0usize;
                 loop {
                     if ind_steps >= count || descs.len() >= MAX_CHAIN_LEN || ind_idx >= count {
+                        descs.clear();
                         return None;
                     }
                     ind_steps += 1;
-                    let ind_gpa = addr.checked_add((ind_idx as u64) * 16)?;
-                    let (ia, il, iflags, inext) = read_raw_desc(mem, ind_gpa)?;
+                    let Some(ind_gpa) = addr.checked_add((ind_idx as u64) * 16) else {
+                        descs.clear();
+                        return None;
+                    };
+                    let Some((ia, il, iflags, inext)) = read_raw_desc(mem, ind_gpa) else {
+                        descs.clear();
+                        return None;
+                    };
                     if (iflags & VRING_DESC_F_INDIRECT) != 0 {
+                        descs.clear();
                         return None;
                     }
                     descs.push(Descriptor { addr: ia, len: il, write: (iflags & VRING_DESC_F_WRITE) != 0 });
@@ -199,6 +237,7 @@ impl Virtqueue {
             }
 
             if descs.len() >= MAX_CHAIN_LEN {
+                descs.clear();
                 return None;
             }
             descs.push(Descriptor { addr, len, write: (flags & VRING_DESC_F_WRITE) != 0 });
@@ -209,6 +248,13 @@ impl Virtqueue {
             }
         }
 
+        Some(head)
+    }
+
+    /// Pop the next available descriptor chain from guest RAM, expanding `VRING_DESC_F_INDIRECT`.
+    pub fn pop_avail(&mut self, mem: &GuestMemory) -> Option<DescriptorChain> {
+        let mut descs = Vec::with_capacity(8);
+        let head = self.pop_avail_into(mem, &mut descs)?;
         Some(DescriptorChain { head, descs })
     }
 
@@ -264,6 +310,65 @@ impl Virtqueue {
         let old = self.next_used;
         self.push_used_no_notify(mem, head, len);
         self.should_notify_since(mem, old)
+    }
+}
+
+/// Standalone used-ring writer split from a [`Virtqueue`] for lock-protected completion
+/// publishing from parallel I/O pool workers.
+#[derive(Clone, Debug)]
+pub struct UsedRing {
+    size: u16,
+    ready: bool,
+    avail_ring: u64,
+    used_ring: u64,
+    pub next_used: u16,
+    event_idx: bool,
+}
+
+impl UsedRing {
+    /// Write a completed `(head, len)` element and advance `used.idx` without evaluating IRQ suppression.
+    pub fn push_used_no_notify(&mut self, mem: &GuestMemory, head: u16, len: u32) {
+        if !self.ready || self.size == 0 || !self.size.is_power_of_two() {
+            return;
+        }
+        let mask = self.size - 1;
+        let slot = self.next_used & mask;
+        let Some(elem_gpa) = self.used_ring.checked_add(4 + 8 * u64::from(slot)) else {
+            return;
+        };
+        let Some(len_gpa) = elem_gpa.checked_add(4) else {
+            return;
+        };
+        let Some(used_idx_gpa) = self.used_ring.checked_add(2) else {
+            return;
+        };
+        let _ = mem.write_u32_le(elem_gpa, u32::from(head));
+        let _ = mem.write_u32_le(len_gpa, len);
+        fence(Ordering::Release);
+        self.next_used = self.next_used.wrapping_add(1);
+        let _ = write_u16_le(mem, used_idx_gpa, self.next_used);
+    }
+
+    /// Evaluate whether the guest requires an interrupt for used entries in `old_used..self.next_used`.
+    pub fn should_notify_since(&self, mem: &GuestMemory, old_used: u16) -> bool {
+        if !self.ready || self.size == 0 || old_used == self.next_used {
+            return false;
+        }
+        fence(Ordering::SeqCst);
+        if self.event_idx {
+            let Some(used_event_gpa) = self.avail_ring.checked_add(4 + 2 * u64::from(self.size)) else {
+                return true;
+            };
+            let Some(used_event) = read_u16_le(mem, used_event_gpa) else {
+                return true;
+            };
+            self.next_used.wrapping_sub(used_event).wrapping_sub(1) < self.next_used.wrapping_sub(old_used)
+        } else {
+            let Some(flags) = read_u16_le(mem, self.avail_ring) else {
+                return true;
+            };
+            (flags & VRING_AVAIL_F_NO_INTERRUPT) == 0
+        }
     }
 }
 
@@ -399,5 +504,45 @@ mod tests {
         q.avail_ring = u64::MAX - 1;
         assert!(!q.has_avail(&mem));
         assert!(q.pop_avail(&mem).is_none());
+    }
+
+    #[test]
+    fn virtqueue_pop_avail_into_reuses_scratch_and_used_ring_writer_matches() {
+        let mem = GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap();
+        let desc_gpa = RAM_BASE;
+        let avail_gpa = RAM_BASE + 0x1000;
+        let used_gpa = RAM_BASE + 0x2000;
+
+        let mut q = Virtqueue::new(16);
+        q.desc_table = desc_gpa;
+        q.avail_ring = avail_gpa;
+        q.used_ring = used_gpa;
+        q.ready = true;
+
+        write_desc(&mem, desc_gpa, 0, RAM_BASE + 0x3000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(&mem, desc_gpa, 1, RAM_BASE + 0x3100, 512, VRING_DESC_F_WRITE, 0);
+
+        let mut scratch = Vec::with_capacity(8);
+        let init_ptr = scratch.as_ptr();
+        let init_cap = scratch.capacity();
+        let mut used_writer = q.used_ring_writer();
+
+        for i in 1..=64u16 {
+            let slot = (i - 1) & 15;
+            write_u16_le(&mem, avail_gpa + 4 + 2 * u64::from(slot), 0).unwrap();
+            write_u16_le(&mem, avail_gpa + 2, i).unwrap();
+            assert_eq!(q.avail_count(&mem), 1);
+
+            let head = q.pop_avail_into(&mem, &mut scratch).expect("pop chain into scratch");
+            assert_eq!(head, 0);
+            assert_eq!(scratch.len(), 2);
+            assert_eq!(scratch.as_ptr(), init_ptr, "scratch Vec must not reallocate");
+            assert_eq!(scratch.capacity(), init_cap);
+
+            let old = used_writer.next_used;
+            used_writer.push_used_no_notify(&mem, head, 512);
+            assert!(used_writer.should_notify_since(&mem, old));
+        }
+        assert_eq!(read_u16_le(&mem, used_gpa + 2), Some(64));
     }
 }

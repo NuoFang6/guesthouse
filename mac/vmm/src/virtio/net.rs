@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Modern VirtIO 1.0 Network device (`virtio-net-pci`, `1af4:1041`) powered by
-//! `smoltcp 0.14` and a quiescent `kqueue` BSD socket proxy (0 idle wakeups/s).
+//! `smoltcp 0.14` (IPv4 + IPv6) and a quiescent `kqueue`-dispatched BSD socket proxy
+//! (0 idle wakeups/s).
 //!
-//! Virtual subnet (`10.0.2.0/24`):
-//! - Guest IP: `10.0.2.15` (assigned via built-in DHCPv4 server)
-//! - Gateway IP: `10.0.2.2` (ARP, DHCPv4, ICMPv4 Echo, `hostfwd` peer)
-//! - DNS IP: `10.0.2.3` (wire-validated UDP DNS proxy forwarding to host `/etc/resolv.conf`)
+//! Virtual IPv4 subnet (`10.0.2.0/24`) & IPv6 subnet (`fd00:10:0:2::/64` + `fe80::/64`):
+//! - Guest IPv4: `10.0.2.15` (assigned via built-in DHCPv4 server)
+//! - Gateway IPv4: `10.0.2.2` (ARP, DHCPv4, ICMPv4 Echo, TCP/UDP `hostfwd` peer)
+//! - DNS IPv4: `10.0.2.3` (wire-validated UDP DNS proxy forwarding to host `/etc/resolv.conf`)
+//! - Gateway IPv6: `fe80::2` / `fd00:10:0:2::2` (SLAAC RA `fd00:10:0:2::/64`, NDP, ICMPv6)
+//! - DNS IPv6: `fd00:10:0:2::3` (RDNSS + wire-validated UDP DNS proxy)
+//! - `guestfwd` TCP -> host Unix domain socket (verified via `getpeereid()`, bounded under `NatBudget`)
 //! - Shared `kosm_bus_host::net::egress::EgressPolicy` blocks loopback, unspecified,
 //!   link-local, multicast/broadcast, IPv6 transition prefixes, and host interface IPs
 //!   when `host_loopback = false`.
 
+mod ipv6;
 mod proxy;
 mod stack;
 mod sys;
@@ -17,11 +22,13 @@ mod sys;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use kosm_bus_host::net::egress;
-use smoltcp::wire::{EthernetAddress, Ipv4Address};
+pub use kosm_bus_host::{NetGuestFwd, NetHostFwd};
+use smoltcp::wire::{EthernetAddress, Ipv4Address, Ipv6Address};
 pub use stack::NetStack;
-use sys::WakePipe;
+use sys::{TAG_WAKE, WakePipe, make_tag};
 
 use crate::mem::GuestMemory;
 use crate::virtio::VIRTIO_COMMON_FEATURES;
@@ -45,7 +52,7 @@ const NET_QUEUE_SIZE: u16 = 256;
 const TX_BATCH_LIMIT: usize = 64;
 const RX_BATCH_LIMIT: usize = 64;
 
-/// Default virtual LAN addresses matching QEMU user-mode networking.
+/// Default virtual IPv4 LAN addresses matching QEMU user-mode networking.
 pub const GUEST_IP: Ipv4Address = Ipv4Address::new(10, 0, 2, 15);
 pub const GATEWAY_IP: Ipv4Address = Ipv4Address::new(10, 0, 2, 2);
 pub const DNS_IP: Ipv4Address = Ipv4Address::new(10, 0, 2, 3);
@@ -53,7 +60,13 @@ pub const SUBNET_MASK: Ipv4Address = Ipv4Address::new(255, 255, 255, 0);
 pub const GATEWAY_MAC: EthernetAddress = EthernetAddress([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
 pub const DEFAULT_GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
-/// Inbound TCP port forward rule (`127.0.0.1:<host_port> -> 10.0.2.15:<guest_port>`).
+/// Virtual IPv6 link-local & SLAAC ULA subnet (`fd00:10:0:2::/64`).
+pub const GATEWAY_IPV6_LL: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+pub const GUEST_IPV6_PREFIX: Ipv6Address = Ipv6Address::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 0);
+pub const GATEWAY_IPV6: Ipv6Address = Ipv6Address::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 2);
+pub const DNS_IPV6: Ipv6Address = Ipv6Address::new(0xfd00, 0x0010, 0x0000, 0x0002, 0, 0, 0, 3);
+
+/// Inbound port forward rule (`127.0.0.1:<host_port> -> 10.0.2.15:<guest_port>`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct HostFwd {
     pub host_port: u16,
@@ -77,7 +90,11 @@ impl HostFwd {
     }
 }
 
-/// Configuration for [`VirtioNetDevice`] and [`NetStack`].
+/// Core configuration for [`VirtioNetDevice`] and [`NetStack`].
+///
+/// Use [`Self::with_guest_fwds`], [`Self::with_udp_hostfwds`], or [`Self::with_net_hostfwds`]
+/// to attach Unix `guestfwd` rules and UDP `hostfwd` rules while preserving struct-literal
+/// compatibility for existing callers.
 #[derive(Clone, Debug)]
 pub struct VirtioNetConfig {
     pub mac: [u8; 6],
@@ -89,6 +106,81 @@ pub struct VirtioNetConfig {
 impl Default for VirtioNetConfig {
     fn default() -> Self {
         Self { mac: DEFAULT_GUEST_MAC, mtu: 1500, host_loopback: false, hostfwds: Vec::new() }
+    }
+}
+
+impl VirtioNetConfig {
+    /// Attach TCP -> host Unix domain socket `guestfwd` rules (e.g. `10.0.2.4:80 -> share.sock`).
+    pub fn with_guest_fwds(self, guest_fwds: Vec<NetGuestFwd>) -> VirtioNetSpec {
+        VirtioNetSpec::from(self).with_guest_fwds(guest_fwds)
+    }
+
+    /// Attach inbound UDP `hostfwd` rules (`127.0.0.1:<host_port> -> 10.0.2.15:<guest_port>`).
+    pub fn with_udp_hostfwds(self, udp_hostfwds: Vec<HostFwd>) -> VirtioNetSpec {
+        VirtioNetSpec::from(self).with_udp_hostfwds(udp_hostfwds)
+    }
+
+    /// Append mixed TCP/UDP `NetHostFwd` rules from CLI / `MachineConfig`.
+    pub fn with_net_hostfwds(self, fwds: &[NetHostFwd]) -> VirtioNetSpec {
+        VirtioNetSpec::from(self).with_net_hostfwds(fwds)
+    }
+}
+
+/// Full configuration for [`VirtioNetDevice`] and [`NetStack`], including UDP `hostfwd`
+/// and TCP -> Unix `guestfwd` rules.
+#[derive(Clone, Debug)]
+pub struct VirtioNetSpec {
+    pub mac: [u8; 6],
+    pub mtu: u16,
+    pub host_loopback: bool,
+    pub hostfwds: Vec<HostFwd>,
+    pub udp_hostfwds: Vec<HostFwd>,
+    pub guest_fwds: Vec<NetGuestFwd>,
+}
+
+impl Default for VirtioNetSpec {
+    fn default() -> Self {
+        Self::from(VirtioNetConfig::default())
+    }
+}
+
+impl From<VirtioNetConfig> for VirtioNetSpec {
+    fn from(cfg: VirtioNetConfig) -> Self {
+        Self {
+            mac: cfg.mac,
+            mtu: cfg.mtu,
+            host_loopback: cfg.host_loopback,
+            hostfwds: cfg.hostfwds,
+            udp_hostfwds: Vec::new(),
+            guest_fwds: Vec::new(),
+        }
+    }
+}
+
+impl VirtioNetSpec {
+    /// Replace TCP -> Unix domain socket `guestfwd` rules.
+    pub fn with_guest_fwds(mut self, guest_fwds: Vec<NetGuestFwd>) -> Self {
+        self.guest_fwds = guest_fwds;
+        self
+    }
+
+    /// Replace inbound UDP `hostfwd` rules.
+    pub fn with_udp_hostfwds(mut self, udp_hostfwds: Vec<HostFwd>) -> Self {
+        self.udp_hostfwds = udp_hostfwds;
+        self
+    }
+
+    /// Append mixed TCP and UDP `NetHostFwd` rules.
+    pub fn with_net_hostfwds(mut self, fwds: &[NetHostFwd]) -> Self {
+        for f in fwds {
+            let entry = HostFwd { host_port: f.host_port, guest_port: f.guest_port };
+            if f.udp {
+                self.udp_hostfwds.push(entry);
+            } else {
+                self.hostfwds.push(entry);
+            }
+        }
+        self
     }
 }
 
@@ -164,14 +256,39 @@ struct NetWorker {
 
 /// Modern VirtIO 1.0 Network device (`1af4:1041`) running a quiescent `kqueue` + `smoltcp` thread.
 pub struct VirtioNetDevice {
-    cfg: VirtioNetConfig,
+    cfg: VirtioNetSpec,
     wake: Mutex<Option<Arc<WakePipe>>>,
     worker: Mutex<Option<NetWorker>>,
 }
 
 impl VirtioNetDevice {
-    pub fn new(cfg: VirtioNetConfig) -> Self {
-        Self { cfg, wake: Mutex::new(None), worker: Mutex::new(None) }
+    pub fn new(cfg: impl Into<VirtioNetSpec>) -> Self {
+        Self { cfg: cfg.into(), wake: Mutex::new(None), worker: Mutex::new(None) }
+    }
+
+    /// Attach TCP -> Unix `guestfwd` rules before device activation.
+    pub fn with_guest_fwds(mut self, guest_fwds: Vec<NetGuestFwd>) -> Self {
+        self.cfg.guest_fwds = guest_fwds;
+        self
+    }
+
+    /// Attach inbound UDP `hostfwd` rules before device activation.
+    pub fn with_udp_hostfwds(mut self, udp_hostfwds: Vec<HostFwd>) -> Self {
+        self.cfg.udp_hostfwds = udp_hostfwds;
+        self
+    }
+
+    /// Append mixed TCP/UDP `NetHostFwd` rules before device activation.
+    pub fn with_net_hostfwds(mut self, fwds: &[NetHostFwd]) -> Self {
+        for f in fwds {
+            let entry = HostFwd { host_port: f.host_port, guest_port: f.guest_port };
+            if f.udp {
+                self.cfg.udp_hostfwds.push(entry);
+            } else {
+                self.cfg.hostfwds.push(entry);
+            }
+        }
+        self
     }
 
     fn build_config_bytes(&self) -> [u8; 12] {
@@ -268,7 +385,7 @@ impl VirtioDevice for VirtioNetDevice {
 }
 
 fn net_worker_main(
-    cfg: VirtioNetConfig,
+    cfg: VirtioNetSpec,
     mut rx_q: Virtqueue,
     mut tx_q: Virtqueue,
     mem: Arc<GuestMemory>,
@@ -285,17 +402,22 @@ fn net_worker_main(
     };
 
     // Register wake pipe on NetStack's kqueue so doorbell kicks wake kevent immediately.
-    stack.kq.add(wake.read_raw(), libc::EVFILT_READ, 0);
+    stack.kq.add_tagged(wake.read_raw(), libc::EVFILT_READ, 0, make_tag(TAG_WAKE, 0));
 
     let mut events =
         [libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: core::ptr::null_mut() };
             64];
+    let mut ready_count = 0usize;
     let mut tx_frame = Vec::with_capacity((usize::from(stack.cfg.mtu) + 64).min(MAX_FRAME_LEN));
 
     while !stop.load(Ordering::Acquire) {
         wake.drain();
 
-        // 1. Drain guest TX virtqueue -> NetStack (bounded batch + stop check each iteration).
+        // 1. Dispatch ONLY ready host sockets returned by kevent (O(ready), not O(N)).
+        let host_smol_dirty =
+            if ready_count > 0 { stack.dispatch_kevents(&events[..ready_count]) } else { false };
+
+        // 2. Drain guest TX virtqueue -> NetStack (bounded batch + stop check each iteration).
         let old_tx_used = tx_q.next_used;
         let mut tx_count = 0usize;
         while tx_count < TX_BATCH_LIMIT && !stop.load(Ordering::Acquire) {
@@ -322,10 +444,10 @@ fn net_worker_main(
             break;
         }
 
-        // 2. Poll smoltcp + host sockets + hostfwd listeners.
-        stack.poll();
+        // 3. Advance smoltcp and pump only guest-dirty / state-transitioning TCP proxies.
+        stack.poll_after_tx(tx_count > 0, host_smol_dirty);
 
-        // 3. Deliver queued host->guest frames into RX virtqueue (with 12-byte virtio_net_hdr_v1).
+        // 4. Deliver queued host->guest frames into RX virtqueue (with 12-byte virtio_net_hdr_v1).
         let old_rx_used = rx_q.next_used;
         let mut rx_count = 0usize;
         while rx_count < RX_BATCH_LIMIT && !stop.load(Ordering::Acquire) && !stack.tx_to_guest_is_empty() {
@@ -336,6 +458,7 @@ fn net_worker_main(
                 break;
             };
             let written = write_rx_chain(&mem, &chain.descs, &frame);
+            stack.recycle_tx_frame(frame);
             rx_q.push_used_no_notify(&mem, chain.head, written);
             rx_count += 1;
         }
@@ -355,12 +478,13 @@ fn net_worker_main(
             || tx_q.has_avail(&mem)
             || (!stack.tx_to_guest_is_empty() && rx_q.has_avail(&mem))
         {
+            ready_count = stack.kq.wait(&mut events, Some(Duration::ZERO));
             continue;
         }
 
         // Sleep in kqueue with timeout = NULL when idle -> 0 idle wakeups/s!
         let timeout = stack.poll_timeout();
-        let _ = stack.kq.wait(&mut events, timeout);
+        ready_count = stack.kq.wait(&mut events, timeout);
     }
 }
 
@@ -408,3 +532,5 @@ fn write_rx_chain(mem: &GuestMemory, descs: &[Descriptor], frame: &[u8]) -> u32 
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v6;

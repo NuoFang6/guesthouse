@@ -6,7 +6,6 @@
 //! discarded via [`GuestMemory::discard_range`] only when all four 4 KiB sub-pages are
 //! inflated, and immediately discards guest free-page reporting blocks on `reporting_vq`.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -79,6 +78,12 @@ impl BalloonWake {
         self.cv.notify_all();
     }
 
+    fn reset_for_restart(&self) {
+        self.stop.store(false, Ordering::Release);
+        self.kicked_mask.store(0, Ordering::Release);
+        self.sleeping.store(false, Ordering::Release);
+    }
+
     #[inline]
     fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
@@ -112,7 +117,6 @@ impl BalloonWake {
 }
 
 struct ActiveBalloon {
-    wake: Arc<BalloonWake>,
     interrupt: Arc<VirtioInterrupt>,
     thread: Option<JoinHandle<()>>,
 }
@@ -131,6 +135,7 @@ pub struct VirtioBalloonDevice {
     /// Actual number of 4 KiB balloon pages reported by the guest (`config + 0x04`).
     actual: AtomicU32,
     failed: AtomicBool,
+    wake: Arc<BalloonWake>,
     counters: Arc<BalloonCounters>,
     active: Mutex<Option<ActiveBalloon>>,
 }
@@ -149,6 +154,7 @@ impl VirtioBalloonDevice {
             num_pages: AtomicU32::new(0),
             actual: AtomicU32::new(0),
             failed: AtomicBool::new(false),
+            wake: Arc::new(BalloonWake::new()),
             counters: Arc::new(BalloonCounters {
                 discarded_bytes: AtomicU64::new(0),
                 reported_bytes: AtomicU64::new(0),
@@ -255,8 +261,7 @@ impl VirtioDevice for VirtioBalloonDevice {
     fn activate(&self, ctx: VirtioActivateContext) {
         self.reset();
 
-        let wake = Arc::new(BalloonWake::new());
-        let worker_wake = Arc::clone(&wake);
+        let worker_wake = Arc::clone(&self.wake);
         let mem = Arc::clone(&ctx.mem);
         let interrupt = Arc::clone(&ctx.interrupt);
         let worker_interrupt = Arc::clone(&ctx.interrupt);
@@ -268,7 +273,7 @@ impl VirtioDevice for VirtioBalloonDevice {
             balloon_worker(queues, worker_wake, mem, worker_interrupt, counters, reporting_enabled);
         }) {
             Ok(handle) => {
-                *self.active.lock().unwrap() = Some(ActiveBalloon { wake, interrupt, thread: Some(handle) });
+                *self.active.lock().unwrap() = Some(ActiveBalloon { interrupt, thread: Some(handle) });
             }
             Err(err) => {
                 eprintln!("guesthouse-vmm: virtio-balloon failed to spawn worker thread: {err}");
@@ -278,21 +283,20 @@ impl VirtioDevice for VirtioBalloonDevice {
     }
 
     fn notify_queue(&self, queue_idx: u16) {
-        let guard = self.active.lock().unwrap();
-        if let Some(ref active) = *guard {
-            active.wake.kick(queue_idx);
-        }
+        // Lock-free doorbell kick (`PERF-17`).
+        self.wake.kick(queue_idx);
     }
 
     fn reset(&self) {
         self.failed.store(false, Ordering::Release);
         let old = self.active.lock().unwrap().take();
         if let Some(mut active) = old {
-            active.wake.request_stop();
+            self.wake.request_stop();
             if let Some(handle) = active.thread.take() {
                 let _ = handle.join();
             }
         }
+        self.wake.reset_for_restart();
         self.actual.store(0, Ordering::Release);
         self.counters.inflated_4k_pages.store(0, Ordering::Release);
     }
@@ -314,9 +318,12 @@ fn balloon_worker(
     counters: Arc<BalloonCounters>,
     reporting_enabled: bool,
 ) {
-    // Map from 16 KiB host-page-aligned GPA -> 4-bit mask of currently inflated 4 KiB sub-pages.
-    let mut inflated_pages: BTreeMap<u64, u8> = BTreeMap::new();
+    // Flat O(1) bitmap indexed by 16 KiB host page offset (`(gpa - base_ipa) / HOST_PAGE_SIZE`):
+    // each byte holds the 4-bit mask of currently inflated 4 KiB sub-pages (zero node allocs).
+    let mut inflated_pages: Vec<u8> = vec![0u8; mem.size() / HOST_PAGE_SIZE];
     let mut inflated_4k_count: u64 = 0;
+    let mut newly_full: Vec<u64> = Vec::new();
+    let mut report_ranges: Vec<(u64, u64)> = Vec::new();
 
     while wake.wait_for_work(&queues, &mem) {
         // Queue 0: inflateq
@@ -331,8 +338,15 @@ fn balloon_worker(
                 max_batch,
                 || wake.is_stopped(),
                 |q, chain| {
-                    let discarded =
-                        handle_inflate(&chain, &mem, &mut inflated_pages, &mut inflated_4k_count, &wake);
+                    let discarded = handle_inflate(
+                        &chain,
+                        &mem,
+                        &mut inflated_pages,
+                        &mut inflated_4k_count,
+                        &mut newly_full,
+                        &mut report_ranges,
+                        &wake,
+                    );
                     if discarded > 0 {
                         counters.discarded_bytes.fetch_add(discarded as u64, Ordering::Relaxed);
                     }
@@ -380,7 +394,7 @@ fn balloon_worker(
                 max_batch,
                 || wake.is_stopped(),
                 |q, chain| {
-                    let discarded = handle_free_page_reporting(&chain, &mem, &wake);
+                    let discarded = handle_free_page_reporting(&chain, &mem, &mut report_ranges, &wake);
                     if discarded > 0 {
                         counters.discarded_bytes.fetch_add(discarded as u64, Ordering::Relaxed);
                         counters.reported_bytes.fetch_add(discarded as u64, Ordering::Relaxed);
@@ -395,6 +409,52 @@ fn balloon_worker(
     }
 }
 
+/// Sort and merge overlapping or directly adjacent half-open `[start, end)` GPA intervals
+/// in place so callers issue one [`GuestMemory::discard_range`] per maximal contiguous run.
+fn coalesce_byte_ranges(ranges: &mut Vec<(u64, u64)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    if !ranges.windows(2).all(|w| w[0].0 <= w[1].0) {
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+    }
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (start, end) = ranges[read];
+        if start <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(end);
+        } else {
+            write += 1;
+            ranges[write] = (start, end);
+        }
+    }
+    ranges.truncate(write + 1);
+}
+
+/// Coalesce a list of 16 KiB host-page-aligned GPAs into maximal contiguous `(start_gpa, len)` runs.
+fn coalesce_host_pages(pages: &mut Vec<u64>, out: &mut Vec<(u64, u64)>) {
+    out.clear();
+    if pages.is_empty() {
+        return;
+    }
+    if !pages.windows(2).all(|w| w[0] <= w[1]) {
+        pages.sort_unstable();
+    }
+    pages.dedup();
+    let mut run_start = pages[0];
+    let mut run_end = run_start.saturating_add(HOST_PAGE_SIZE as u64);
+    for &gpa in &pages[1..] {
+        if gpa == run_end {
+            run_end = run_end.saturating_add(HOST_PAGE_SIZE as u64);
+        } else {
+            out.push((run_start, run_end));
+            run_start = gpa;
+            run_end = gpa.saturating_add(HOST_PAGE_SIZE as u64);
+        }
+    }
+    out.push((run_start, run_end));
+}
+
 /// Process an `inflateq` descriptor chain of packed little-endian 4 KiB PFNs.
 ///
 /// Marks each 4 KiB sub-page in `inflated_pages` and coalesces all newly completed 16 KiB
@@ -402,12 +462,14 @@ fn balloon_worker(
 fn handle_inflate(
     chain: &DescriptorChain,
     mem: &GuestMemory,
-    inflated_pages: &mut BTreeMap<u64, u8>,
+    inflated_pages: &mut [u8],
     inflated_4k_count: &mut u64,
+    newly_full: &mut Vec<u64>,
+    runs: &mut Vec<(u64, u64)>,
     wake: &BalloonWake,
 ) -> usize {
+    newly_full.clear();
     let host_mask = !((HOST_PAGE_SIZE as u64) - 1);
-    let mut newly_full: Vec<u64> = Vec::new();
     let mut buf = [0u8; 1024];
     let mut pfns_seen = 0usize;
 
@@ -436,19 +498,19 @@ fn handle_inflate(
                 pfns_seen += 1;
                 let pfn = u32::from_le_bytes(*raw);
                 let gpa = u64::from(pfn) << BALLOON_PAGE_SHIFT;
-                if mem.checked_offset(gpa, BALLOON_PAGE_SIZE).is_none() {
+                let Some(ram_off) = mem.checked_offset(gpa, BALLOON_PAGE_SIZE) else {
                     continue;
-                }
-                let host_gpa = gpa & host_mask;
+                };
+                let hp_idx = ram_off / HOST_PAGE_SIZE;
                 let sub_idx = (pfn as usize) & (SUBPAGES_PER_HOST_PAGE - 1);
                 let bit = 1u8 << sub_idx;
-                let entry = inflated_pages.entry(host_gpa).or_insert(0);
-                let prev = *entry;
+                let prev = inflated_pages[hp_idx];
                 if (prev & bit) == 0 {
-                    *entry = prev | bit;
+                    let next = prev | bit;
+                    inflated_pages[hp_idx] = next;
                     *inflated_4k_count += 1;
-                    if *entry == FULL_HOST_PAGE_MASK {
-                        newly_full.push(host_gpa);
+                    if next == FULL_HOST_PAGE_MASK {
+                        newly_full.push(gpa & host_mask);
                     }
                 }
             }
@@ -460,27 +522,12 @@ fn handle_inflate(
         return 0;
     }
 
-    // Sort and coalesce contiguous 16 KiB host pages into batched discard_range() calls.
-    newly_full.sort_unstable();
-    newly_full.dedup();
-
+    coalesce_host_pages(newly_full, runs);
     let mut total_discarded = 0usize;
-    let mut run_start = newly_full[0];
-    let mut run_len = HOST_PAGE_SIZE;
-
-    for &page_gpa in &newly_full[1..] {
-        if page_gpa == run_start.wrapping_add(run_len as u64) {
-            run_len += HOST_PAGE_SIZE;
-        } else {
-            if let Some(n) = mem.discard_range(run_start, run_len) {
-                total_discarded += n;
-            }
-            run_start = page_gpa;
-            run_len = HOST_PAGE_SIZE;
+    for &(start, end) in runs.iter() {
+        if let Some(n) = mem.discard_range(start, (end - start) as usize) {
+            total_discarded += n;
         }
-    }
-    if let Some(n) = mem.discard_range(run_start, run_len) {
-        total_discarded += n;
     }
     total_discarded
 }
@@ -490,11 +537,10 @@ fn handle_inflate(
 fn handle_deflate(
     chain: &DescriptorChain,
     mem: &GuestMemory,
-    inflated_pages: &mut BTreeMap<u64, u8>,
+    inflated_pages: &mut [u8],
     inflated_4k_count: &mut u64,
     wake: &BalloonWake,
 ) {
-    let host_mask = !((HOST_PAGE_SIZE as u64) - 1);
     let mut buf = [0u8; 1024];
     let mut pfns_seen = 0usize;
 
@@ -523,17 +569,15 @@ fn handle_deflate(
                 pfns_seen += 1;
                 let pfn = u32::from_le_bytes(*raw);
                 let gpa = u64::from(pfn) << BALLOON_PAGE_SHIFT;
-                let host_gpa = gpa & host_mask;
+                let Some(ram_off) = mem.checked_offset(gpa, BALLOON_PAGE_SIZE) else {
+                    continue;
+                };
+                let hp_idx = ram_off / HOST_PAGE_SIZE;
                 let sub_idx = (pfn as usize) & (SUBPAGES_PER_HOST_PAGE - 1);
                 let bit = 1u8 << sub_idx;
-                if let Some(mask) = inflated_pages.get_mut(&host_gpa)
-                    && (*mask & bit) != 0
-                {
-                    *mask &= !bit;
+                if (inflated_pages[hp_idx] & bit) != 0 {
+                    inflated_pages[hp_idx] &= !bit;
                     *inflated_4k_count = inflated_4k_count.saturating_sub(1);
-                    if *mask == 0 {
-                        inflated_pages.remove(&host_gpa);
-                    }
                 }
             }
             offset += chunk;
@@ -541,10 +585,15 @@ fn handle_deflate(
     }
 }
 
-/// Process a `reporting_vq` descriptor chain of free physical RAM blocks, aligning each
-/// block inward to 16 KiB Apple Silicon host pages inside [`GuestMemory::discard_range`].
-fn handle_free_page_reporting(chain: &DescriptorChain, mem: &GuestMemory, wake: &BalloonWake) -> usize {
-    let mut total_discarded = 0usize;
+/// Process a `reporting_vq` descriptor chain of free physical RAM blocks, sorting and
+/// coalescing adjacent/overlapping extents before issuing batched [`GuestMemory::discard_range`].
+fn handle_free_page_reporting(
+    chain: &DescriptorChain,
+    mem: &GuestMemory,
+    ranges: &mut Vec<(u64, u64)>,
+    wake: &BalloonWake,
+) -> usize {
+    ranges.clear();
     for desc in &chain.descs {
         if wake.is_stopped() {
             break;
@@ -552,7 +601,19 @@ fn handle_free_page_reporting(chain: &DescriptorChain, mem: &GuestMemory, wake: 
         if desc.len == 0 {
             continue;
         }
-        if let Some(n) = mem.discard_range(desc.addr, desc.len as usize) {
+        if mem.checked_offset(desc.addr, desc.len as usize).is_some()
+            && let Some(end) = desc.addr.checked_add(u64::from(desc.len))
+        {
+            ranges.push((desc.addr, end));
+        }
+    }
+    coalesce_byte_ranges(ranges);
+    let mut total_discarded = 0usize;
+    for &(start, end) in ranges.iter() {
+        if wake.is_stopped() {
+            break;
+        }
+        if let Some(n) = mem.discard_range(start, (end - start) as usize) {
             total_discarded += n;
         }
     }
@@ -822,5 +883,46 @@ mod tests {
         stop_flood.store(true, Ordering::Relaxed);
         flooder.join().unwrap();
         assert!(elapsed < Duration::from_secs(1), "virtio-balloon reset stalled under flood: {elapsed:?}");
+    }
+
+    #[test]
+    fn virtio_balloon_coalesces_adjacent_pfns_and_unsorted_free_page_ranges() {
+        let hp = HOST_PAGE_SIZE as u64;
+        // 1. Host-page coalescer merges unsorted/duplicate adjacent 16 KiB pages into minimal runs.
+        let mut pages =
+            vec![RAM_BASE + 3 * hp, RAM_BASE + hp, RAM_BASE + 2 * hp, RAM_BASE + 2 * hp, RAM_BASE + 10 * hp];
+        let mut runs = Vec::new();
+        coalesce_host_pages(&mut pages, &mut runs);
+        assert_eq!(runs, vec![(RAM_BASE + hp, RAM_BASE + 4 * hp), (RAM_BASE + 10 * hp, RAM_BASE + 11 * hp)]);
+
+        // 2. Free-page reporting range coalescer merges adjacent & overlapping intervals into 2 runs.
+        let mut ranges = vec![
+            (RAM_BASE + 2 * hp, RAM_BASE + 3 * hp),
+            (RAM_BASE + hp, RAM_BASE + 2 * hp),
+            (RAM_BASE + 3 * hp, RAM_BASE + 5 * hp),
+            (RAM_BASE + 9 * hp, RAM_BASE + 10 * hp),
+            (RAM_BASE + 9 * hp + 4096, RAM_BASE + 11 * hp),
+        ];
+        coalesce_byte_ranges(&mut ranges);
+        assert_eq!(ranges, vec![(RAM_BASE + hp, RAM_BASE + 5 * hp), (RAM_BASE + 9 * hp, RAM_BASE + 11 * hp)]);
+
+        // 3. End-to-end free-page reporting across 4 unsorted adjacent 4 KiB descriptors
+        //    coalesces into 1 full 16 KiB host page and discards it cleanly!
+        let mem = GuestMemory::new_shm(RAM_BASE, 8 * HOST_PAGE_SIZE).unwrap();
+        let wake = BalloonWake::new();
+        let page2 = RAM_BASE + 2 * hp;
+        let chain = DescriptorChain {
+            head: 0,
+            descs: vec![
+                crate::virtio::queue::Descriptor { addr: page2 + 8192, len: 4096, write: true },
+                crate::virtio::queue::Descriptor { addr: page2, len: 4096, write: true },
+                crate::virtio::queue::Descriptor { addr: page2 + 12288, len: 4096, write: true },
+                crate::virtio::queue::Descriptor { addr: page2 + 4096, len: 4096, write: true },
+            ],
+        };
+        let mut scratch = Vec::new();
+        let discarded = handle_free_page_reporting(&chain, &mem, &mut scratch, &wake);
+        assert_eq!(discarded, HOST_PAGE_SIZE);
+        assert_eq!(scratch, vec![(page2, page2 + hp)]);
     }
 }

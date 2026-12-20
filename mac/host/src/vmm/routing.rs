@@ -60,7 +60,7 @@ pub struct VmmRoutingContext {
     pub has_usb_host: bool,
     /// True when vmnet bridged networking is configured.
     pub is_bridged_net: bool,
-    /// True when networking is disabled (`NetworkMode::None`) rather than NAT.
+    /// True when networking is disabled (`NetworkMode::None`) rather than NAT (supported natively via `--no-net 1`).
     pub is_offline_net: bool,
     /// True when an installer ISO, answer disc, manual serial installer, or direct `-kernel` boot is attached.
     pub is_installer: bool,
@@ -72,13 +72,13 @@ pub struct VmmRoutingContext {
     pub has_legacy_pvg: bool,
     /// True when vTPM 2.0 (`swtpm`) is enabled (auto-routes to QEMU; supported natively via `--tpm-socket`).
     pub has_tpm: bool,
-    /// True when any extra disk is configured `read_only = true` (`guesthouse-vmm` opens extra disks read-write).
+    /// True when any extra disk is configured `read_only = true` (supported natively via `--disk-spec`).
     pub has_readonly_extra_disk: bool,
-    /// True when any extra disk requests the NVMe controller (`guesthouse-vmm` attaches extra disks as virtio-blk).
+    /// True when any extra disk requests the NVMe controller (supported natively via `--disk-spec`).
     pub has_nvme_extra_disk: bool,
-    /// True when Remote View (`rmhost`) is enabled (requires QEMU's `remote.sock` QMP input).
+    /// True when Remote View (`rmhost`) is enabled (supported natively over `vmm.sock`).
     pub has_remote_view: bool,
-    /// True when MCP screen control (`allow_mcp`) is enabled (uses QMP `input-send-event`).
+    /// True when MCP screen control (`allow_mcp`) is enabled (supported natively over `vmm.sock`).
     pub has_mcp_control: bool,
     /// True when Kosm-Bus is explicitly disabled (`GUESTHOUSE_KOSM_BUS=0`), leaving `guesthouse-vmm` without input/streams.
     pub kosm_bus_disabled: bool,
@@ -107,8 +107,6 @@ impl VmmRoutingContext {
             Some("host USB passthrough requires qemu")
         } else if self.is_bridged_net {
             Some("vmnet-bridged networking requires qemu")
-        } else if self.is_offline_net {
-            Some("offline networking defaults to qemu in auto mode")
         } else if self.is_installer {
             Some("installer media requires qemu")
         } else if self.has_cdrom_disc {
@@ -121,14 +119,6 @@ impl VmmRoutingContext {
             Some(
                 "vTPM 2.0 defaults to qemu in auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
             )
-        } else if self.has_readonly_extra_disk {
-            Some("read-only extra disks require qemu")
-        } else if self.has_nvme_extra_disk {
-            Some("NVMe extra disks default to qemu in auto mode")
-        } else if self.has_remote_view {
-            Some("remote view (rmhost) requires qemu")
-        } else if self.has_mcp_control {
-            Some("MCP screen control requires qemu")
         } else if self.kosm_bus_disabled {
             Some(
                 "Kosm-Bus is disabled (GUESTHOUSE_KOSM_BUS=0); guesthouse-vmm requires Kosm-Bus for input and streams",
@@ -165,8 +155,6 @@ impl VmmRoutingContext {
             )
         } else if self.has_legacy_pvg {
             Some("Legacy PVG graphics requires QEMU; guesthouse-vmm supports Kosmodrom graphics only.")
-        } else if self.has_readonly_extra_disk {
-            Some("Read-only extra disks require QEMU; guesthouse-vmm opens extra disks read-write.")
         } else {
             None
         }

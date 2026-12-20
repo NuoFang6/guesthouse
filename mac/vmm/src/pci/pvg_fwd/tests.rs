@@ -602,3 +602,72 @@ fn t_teardown_1_unresponsive_pvg_fwd_peer_times_out_and_tears_down_cleanly() {
     );
     drop(hold_sock);
 }
+
+#[test]
+fn pvg_fwd_doorbell_coalesces_when_helper_awake_and_wakes_when_sleeping() {
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+    let irq = Arc::new(FakeIrqSink::new());
+    let stage2 = Arc::new(FakeStage2Mapper::new());
+    let (vmm_sock, mut host_sock) = UnixStream::pair().unwrap();
+
+    let host = thread::spawn(move || {
+        assert_eq!(recv_msg_with_fd(&mut host_sock).unwrap().0.kind, PVG_FWD_HELLO);
+        assert_eq!(recv_msg_with_fd(&mut host_sock).unwrap().0.kind, PVG_FWD_RANGE);
+        send_msg_raw(
+            &host_sock,
+            PvgFwdMessage {
+                kind: PVG_FWD_READY,
+                c: PVG_FWD_KOSM_READY_BIT | PVG_FWD_KOSM_ONLY_BIT,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let (db_msg, db_fd) = recv_msg_with_fd(&mut host_sock).unwrap();
+        assert_eq!(db_msg.kind, PVG_FWD_DOORBELL);
+        assert_eq!(recv_msg_with_fd(&mut host_sock).unwrap().0.kind, PVG_FWD_CLOCK);
+        (host_sock, db_fd.unwrap())
+    });
+
+    let dev = PvgFwdPci::from_stream(
+        vmm_sock,
+        PvgFwdConfig::kosm_only(PathBuf::from("/unused")),
+        mem.clone(),
+        irq,
+        stage2,
+        Arc::new(|| 0),
+    )
+    .unwrap();
+    let (mut host_sock, db_fd) = host.join().unwrap();
+
+    let devpage_gpa = RAM_BASE + 2 * HOST_PAGE_SIZE as u64;
+    dev.bar_write(
+        PVG_FWD_BAR_KOSM,
+        PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_KBLOCK,
+        8,
+        RAM_BASE + HOST_PAGE_SIZE as u64,
+    );
+    dev.bar_write(PVG_FWD_BAR_KOSM, PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_KBLOCK_SIZE, 8, 0x4000);
+    dev.bar_write(PVG_FWD_BAR_KOSM, PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_DEVPAGE, 8, devpage_gpa);
+    dev.bar_write(PVG_FWD_BAR_KOSM, PVG_FWD_KOSM_PAGE + PVG_FWD_KOSM_SETUP, 4, 1);
+    assert_eq!(recv_msg_with_fd(&mut host_sock).unwrap().0.kind, PVG_FWD_CLOCK);
+    assert_eq!(recv_msg_with_fd(&mut host_sock).unwrap().0.kind, PVG_FWD_SETUP_KOSM);
+
+    // Publish live Kosmodrom device page with `helper_sleeping = 0` (helper awake/spinning).
+    mem.write_u32_le(devpage_gpa, PVG_FWD_KOSM_MAGIC).unwrap();
+    mem.write_u32_le(devpage_gpa + PVG_FWD_KOSM_SLEEPING_OFF, 0).unwrap();
+
+    // 100 doorbell writes while helper is awake must emit 0 pipe bytes!
+    for _ in 0..100 {
+        dev.bar_write(PVG_FWD_BAR_KOSM, 0, 4, 1);
+    }
+    let mut buf = [0u8; 16];
+    let n_awake = unsafe { libc::read(db_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+    assert!(n_awake < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN));
+
+    // When helper sets `helper_sleeping = 1`, doorbell write MUST deliver wake byte immediately.
+    mem.write_u32_le(devpage_gpa + PVG_FWD_KOSM_SLEEPING_OFF, 1).unwrap();
+    dev.bar_write(PVG_FWD_BAR_KOSM, 0, 4, 1);
+    let n_sleep = unsafe { libc::read(db_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+    assert_eq!(n_sleep, 1);
+}

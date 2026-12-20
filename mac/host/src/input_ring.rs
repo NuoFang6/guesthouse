@@ -18,11 +18,47 @@ pub use proto::*;
 
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
+
+/// Advisory `flock(LOCK_EX)` RAII guard serializing concurrent host producers (e.g.
+/// `guesthouse-screen` and `guesthouse-vmm`) appending batches to `kosm-input.shm`.
+struct FlockGuard {
+    fd: RawFd,
+}
+
+impl FlockGuard {
+    fn lock_exclusive(fd: RawFd) -> io::Result<Self> {
+        loop {
+            // SAFETY: `fd` is an open file descriptor owned by `InputRingWriter`.
+            if unsafe { libc::flock(fd, libc::LOCK_EX) } == 0 {
+                return Ok(Self { fd });
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+}
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        loop {
+            // SAFETY: `self.fd` was exclusively locked by this guard and remains open.
+            if unsafe { libc::flock(self.fd, libc::LOCK_UN) } == 0 {
+                break;
+            }
+            if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+    }
+}
 
 /// Derives `<run_dir>/input.ring` from a standard `<run_dir>/input.sock` QMP path.
 pub fn ring_path_for_qmp(qmp_path: &Path) -> Option<PathBuf> {
@@ -79,6 +115,7 @@ pub struct InputRingWriter {
     dev: u64,
     ino: u64,
     ring_path: PathBuf,
+    ring_fd: OwnedFd,
     wake_fd: OwnedFd,
     seq: u32,
 }
@@ -235,6 +272,7 @@ impl InputRingWriter {
             dev: st.st_dev as u64,
             ino: st.st_ino,
             ring_path: ring_path.to_path_buf(),
+            ring_fd,
             wake_fd,
             seq: 1,
         })
@@ -354,15 +392,23 @@ impl InputRingWriter {
         Ok(self.push_batch(&[event])? == 1)
     }
 
-    /// Pushes up to `events.len()` events in one atomic `head` advance and at most one wake byte.
+    /// Pushes up to `events.len()` events in one atomic `head` advance and at most one wake byte,
+    /// serialized across host processes via advisory `flock(LOCK_EX)` on the ring file descriptor.
     pub fn push_batch(&mut self, events: &[RingEvent]) -> io::Result<usize> {
         if events.is_empty() {
             return Ok(0);
         }
+        let _flock = FlockGuard::lock_exclusive(self.ring_fd.as_raw_fd())?;
         match self.format {
             RingFormat::Legacy => self.push_batch_legacy(events),
             RingFormat::KosmBus => self.push_batch_kosm_bus(events),
         }
+    }
+
+    /// Alias for [`Self::push_batch`].
+    #[inline]
+    pub fn push_events(&mut self, events: &[RingEvent]) -> io::Result<usize> {
+        self.push_batch(events)
     }
 
     fn push_batch_legacy(&mut self, events: &[RingEvent]) -> io::Result<usize> {
@@ -371,7 +417,7 @@ impl InputRingWriter {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "input ring closed by QEMU"));
         }
 
-        let head = hdr.head.load(Ordering::Relaxed);
+        let head = hdr.head.load(Ordering::Acquire);
         let tail = hdr.tail.load(Ordering::Acquire);
         let used = head.wrapping_sub(tail);
         if used > self.capacity {
@@ -424,7 +470,7 @@ impl InputRingWriter {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "kosm-bus input ring closed"));
         }
 
-        let head = hdr.head.load(Ordering::Relaxed);
+        let head = hdr.head.load(Ordering::Acquire);
         let tail = hdr.tail.load(Ordering::Acquire);
         let used = head.wrapping_sub(tail);
         if used > u64::from(self.capacity) {
@@ -509,5 +555,78 @@ impl Drop for InputRingWriter {
         unsafe {
             libc::munmap(self.base.as_ptr().cast(), self.map_size);
         }
+    }
+}
+
+#[cfg(test)]
+mod flock_tests {
+    use super::test_support::FakeKosmInputServer;
+    use super::*;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn concurrent_writers_on_kosm_input_shm_serialize_under_flock() {
+        let dir = tempfile::tempdir().unwrap();
+        let shm_path = dir.path().join(KOSM_BUS_INPUT_SHM_FILE);
+        let server = FakeKosmInputServer::create(
+            shm_path.clone(),
+            KOSM_BUS_INPUT_DEFAULT_CAPACITY,
+            KOSM_INPUT_CAP_MOUSE | KOSM_INPUT_CAP_TABLET | KOSM_INPUT_CAP_KBD,
+        )
+        .unwrap();
+
+        let w1 = InputRingWriter::open_with_wake(&shm_path, &wake_path_for_ring(&shm_path)).unwrap();
+        let w2 = InputRingWriter::open_with_wake(&shm_path, &wake_path_for_ring(&shm_path)).unwrap();
+        assert!(w1.is_kosm_bus() && w2.is_kosm_bus());
+
+        const COUNT: i32 = 2_000;
+        let consumer = thread::spawn(move || {
+            let mut next = [1i32, 1i32];
+            let mut got = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while got < (COUNT as usize) * 2 && Instant::now() < deadline {
+                let batch = server.drain();
+                if batch.is_empty() {
+                    thread::yield_now();
+                    continue;
+                }
+                for ev in batch {
+                    assert_eq!(ev.kind, KIND_REL_XY);
+                    let id = ev.code as usize;
+                    assert!(id < 2, "corrupt producer id {id}");
+                    assert_eq!(ev.value, next[id], "corrupt/out-of-order value for writer {id}");
+                    next[id] += 1;
+                    got += 1;
+                }
+            }
+            (got, next)
+        });
+
+        let spawn_writer = |mut w: InputRingWriter, id: i32| {
+            thread::spawn(move || {
+                let mut i = 1i32;
+                while i <= COUNT {
+                    let batch_len = (COUNT - i + 1).min(4) as usize;
+                    let batch: Vec<RingEvent> =
+                        (0..batch_len).map(|k| RingEvent::rel_xy(id, i + k as i32)).collect();
+                    let pushed = w.push_events(&batch).unwrap();
+                    if pushed == 0 {
+                        thread::yield_now();
+                    } else {
+                        i += pushed as i32;
+                    }
+                }
+            })
+        };
+
+        let h1 = spawn_writer(w1, 0);
+        let h2 = spawn_writer(w2, 1);
+        h1.join().unwrap();
+        h2.join().unwrap();
+
+        let (got, next) = consumer.join().unwrap();
+        assert_eq!(got, (COUNT as usize) * 2);
+        assert_eq!(next, [COUNT + 1, COUNT + 1]);
     }
 }

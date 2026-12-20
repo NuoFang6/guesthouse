@@ -27,7 +27,7 @@ use crate::net::dhcp_dns::{
     discover_upstream_dns,
 };
 use crate::net::egress::{EgressPolicy, NatBudget};
-use crate::net::ring::NetRingSet;
+use crate::net::ring::{NetRingSet, NetTxRings};
 use crate::shm::PipePair;
 use crate::{NetConfig, NetGuestFwd};
 use smoltcp::iface::{Interface, PollResult, SocketSet};
@@ -42,6 +42,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const NEIGHBOR_REFRESH_INTERVAL: Duration = Duration::from_secs(25);
+/// Cadence for background idle/timeout reaping (closed sockets & timer expirations reap immediately).
+const REAP_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Shared diagnostic counters observable by tests and monitoring.
 #[derive(Default)]
@@ -52,6 +54,8 @@ pub(crate) struct NetStats {
     pub(crate) gso_drops: AtomicU64,
     pub(crate) dns_invalid_dropped: AtomicU64,
     pub(crate) udp_spoof_dropped: AtomicU64,
+    pub(crate) tcp_pumps: AtomicU64,
+    pub(crate) smol_polls: AtomicU64,
 }
 
 /// Startup result returned synchronously from binding `host_fwds` before spawning the worker.
@@ -86,6 +90,7 @@ pub(crate) struct NetEngine {
     #[cfg(test)]
     dns_override_pinned: bool,
 
+    tx_rings: Option<NetTxRings>,
     dev: SmolShmDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -96,6 +101,13 @@ pub(crate) struct NetEngine {
     tcp_conns: HashMap<usize, TcpConn>,
     tcp_tuples: HashMap<TcpFourTuple, usize>,
     tcp_buf_bytes: usize,
+    ready_tcp_ids: Vec<usize>,
+    pump_scratch_ids: Vec<usize>,
+    reap_tcp_scratch: Vec<(usize, bool)>,
+    reap_id_scratch: Vec<usize>,
+    last_reap: Instant,
+    tcp_reap_needed: bool,
+    force_reap: bool,
 
     udp_by_id: HashMap<usize, UdpNatEntry>,
     udp_by_key: HashMap<UdpNatKey, usize>,
@@ -155,7 +167,8 @@ impl NetEngine {
         }
 
         let start_time = Instant::now();
-        let mut dev = SmolShmDevice::new(mtu as usize, rings);
+        let (tx_rings, rx_rings) = rings.into_parts();
+        let mut dev = SmolShmDevice::new(mtu as usize, rx_rings);
         let iface = build_smoltcp_iface(&mut dev, SmolInstant::from_micros(0));
 
         let guest_fwd_ips: Vec<Ipv4Addr> =
@@ -188,6 +201,7 @@ impl NetEngine {
             upstream_dns,
             #[cfg(test)]
             dns_override_pinned: false,
+            tx_rings: Some(tx_rings),
             dev,
             iface,
             sockets: SocketSet::new(Vec::new()),
@@ -196,6 +210,13 @@ impl NetEngine {
             tcp_conns: HashMap::new(),
             tcp_tuples: HashMap::new(),
             tcp_buf_bytes: 0,
+            ready_tcp_ids: Vec::with_capacity(64),
+            pump_scratch_ids: Vec::with_capacity(64),
+            reap_tcp_scratch: Vec::with_capacity(32),
+            reap_id_scratch: Vec::with_capacity(32),
+            last_reap: start_time,
+            tcp_reap_needed: false,
+            force_reap: false,
             udp_by_id: HashMap::new(),
             udp_by_key: HashMap::new(),
             dns_pending: HashMap::new(),
@@ -303,16 +324,21 @@ impl NetEngine {
             // 1. Flush any deferred RX frames before processing new work.
             self.dev.tx_sink.drain_deferred();
 
-            // 2. Drain guest TX rings (clear cons_sleeping first).
-            self.dev.tx_sink.rings.clear_tx_sleeping();
+            // 2. Drain guest TX rings directly into engine dispatch (clear cons_sleeping first).
+            self.tx_rings.as_ref().expect("tx_rings present").clear_tx_sleeping();
             let drained_tx = self.drain_guest_tx_batch();
 
-            // 3. Poll smoltcp ingress + egress to process guest TCP segments.
+            // 3. Single batched smoltcp ingress + egress poll for the entire drained batch.
             let now = self.smol_now();
-            let _ = self.iface.poll(now, &mut self.dev, &mut self.sockets);
+            let poll_res = self.iface.poll(now, &mut self.dev, &mut self.sockets);
+            self.stats.smol_polls.fetch_add(1, Ordering::Relaxed);
+            if poll_res == PollResult::SocketStateChanged && drained_tx == 0 && self.ready_tcp_ids.is_empty()
+            {
+                self.tcp_reap_needed = true;
+            }
 
-            // 4. Pump all active TCP connections (smoltcp RX -> host, host -> smoltcp TX).
-            let pumped = self.pump_all_tcp_conns();
+            // 4. O(ready) TCP pumping driven by guest TX packets & kqueue readiness tokens.
+            let pumped = self.pump_ready_tcp_conns();
 
             // 5. Burst-flush newly-queued host->guest TCP segments & window updates into SHM.
             if pumped || drained_tx > 0 {
@@ -324,9 +350,18 @@ impl NetEngine {
                 }
             }
 
-            // 6. Reap closed TCP connections and expired UDP/DNS/ICMP entries.
-            self.reap_closed_tcp();
-            self.reap_expired_dgrams();
+            // 6. Demand-driven / 250 ms throttled zero-alloc reaping (no per-loop O(N) scans).
+            let now_std = Instant::now();
+            let reap_due = now_std.duration_since(self.last_reap) >= REAP_INTERVAL;
+            if self.tcp_reap_needed || self.force_reap || reap_due {
+                self.reap_closed_tcp();
+                self.tcp_reap_needed = false;
+            }
+            if self.force_reap || reap_due {
+                self.reap_expired_dgrams();
+                self.last_reap = now_std;
+                self.force_reap = false;
+            }
 
             // 7. Coalesced RX MSI-X raise for all frames pushed in this turn.
             self.dev.tx_sink.rings.flush_rx_irqs();
@@ -338,7 +373,7 @@ impl NetEngine {
             }
 
             // 8. Dekker sleep protocol: arm cons_sleeping = 1 and re-check TX rings before sleep.
-            if self.dev.tx_sink.rings.prepare_sleep_check_tx() {
+            if self.tx_rings.as_ref().expect("tx_rings present").prepare_sleep_check_tx() {
                 continue;
             }
 
@@ -349,6 +384,10 @@ impl NetEngine {
                 Ok(n) => n,
                 Err(_) => break,
             };
+            if n == 0 {
+                // Timer expired: ensure expired TCP/UDP/DNS/ICMP entries reap on the next turn.
+                self.force_reap = true;
+            }
 
             let mut should_stop = false;
             for ev in &events[..n] {
@@ -398,7 +437,7 @@ impl NetEngine {
     }
 
     fn has_immediate_tx_work(&mut self) -> bool {
-        if self.tx_batch_truncated {
+        if self.tx_batch_truncated || !self.ready_tcp_ids.is_empty() {
             return true;
         }
         // Check if smoltcp itself wants immediate egress and RX ring has space.
@@ -447,7 +486,8 @@ impl NetEngine {
     fn perform_reset(&mut self) {
         self.shutdown_all_sockets();
         self.dev.clear_ingress();
-        self.dev.tx_sink.deferred.clear();
+        self.dev.tx_sink.clear_deferred();
+        self.tx_rings.as_mut().expect("tx_rings present").reset_all();
         self.dev.tx_sink.rings.reset_all();
         let now = self.smol_now();
         self.iface = build_smoltcp_iface(&mut self.dev, now);
@@ -464,6 +504,10 @@ impl NetEngine {
         }
         self.tcp_tuples.clear();
         self.tcp_buf_bytes = 0;
+        self.ready_tcp_ids.clear();
+        self.pump_scratch_ids.clear();
+        self.tcp_reap_needed = false;
+        self.force_reap = false;
 
         for (_, entry) in self.udp_by_id.drain() {
             self.kq.delete_read(entry.fd.as_raw_fd());

@@ -4,6 +4,7 @@
 //! control server, `SIGTERM`/`SIGINT` handling, and clean shutdown teardown.
 
 mod cli;
+mod input;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod runtime;
 #[cfg(test)]
@@ -68,10 +69,34 @@ impl DiskController {
     /// Parse a `--disk-controller` value (`"virtio"` or `"nvme"`).
     pub fn parse(v: &str) -> Result<Self, String> {
         match v.trim().to_ascii_lowercase().as_str() {
-            "virtio" => Ok(Self::Virtio),
+            "virtio" | "virtio-blk" => Ok(Self::Virtio),
             "nvme" => Ok(Self::Nvme),
             other => Err(format!("invalid --disk-controller '{other}' (expected virtio or nvme)")),
         }
+    }
+}
+
+/// Per-disk attachment specification (`--disk <path>` or `--disk-spec <json>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskSpec {
+    pub path: PathBuf,
+    pub read_only: bool,
+    /// Explicit per-disk controller (`None` inherits `MachineConfig::disk_controller`).
+    pub controller: Option<DiskController>,
+    /// Optional explicit serial (`None` uses `cfg.disk_serial` for primary, `extra{idx}` for extras).
+    pub serial: Option<String>,
+}
+
+impl DiskSpec {
+    /// Construct a read-write disk inheriting `MachineConfig::disk_controller`.
+    pub fn from_path(path: PathBuf) -> Self {
+        Self { path, read_only: false, controller: None, serial: None }
+    }
+
+    /// Resolve the concrete controller for this disk given the VM default `default`.
+    #[inline]
+    pub fn effective_controller(&self, default: DiskController) -> DiskController {
+        self.controller.unwrap_or(default)
     }
 }
 
@@ -87,7 +112,7 @@ pub struct MachineConfig {
     pub memory_mb: u64,
     pub code_path: PathBuf,
     pub vars_path: PathBuf,
-    pub disks: Vec<PathBuf>,
+    pub disks: Vec<DiskSpec>,
     pub disk_controller: DiskController,
     pub disk_serial: String,
     pub disk_queues: u16,
@@ -235,6 +260,16 @@ impl MachineConfig {
         }
         if self.no_net && self.kosm_net_active() {
             return Err("--no-net 1 conflicts with --kosm-bus containing 'net'".to_string());
+        }
+        for (idx, disk) in self.disks.iter().enumerate() {
+            if disk.path.as_os_str().is_empty() {
+                return Err(format!("disk[{idx}] path must not be empty"));
+            }
+            if let Some(ref serial) = disk.serial
+                && serial.trim().is_empty()
+            {
+                return Err(format!("disk[{idx}] serial must not be empty"));
+            }
         }
         let _ = PciSlotPlan::from_config(self)?;
         if self.disk_queues == 0 || self.disk_queues > 8 {

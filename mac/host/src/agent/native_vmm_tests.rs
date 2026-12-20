@@ -482,21 +482,22 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
     make_vm("fed-muted", serde_json::json!({ "sound": false }));
     // Explicit QEMU override even when guesthouse-vmm is bundled.
     make_vm("fed-qemu", serde_json::json!({ "vmm": "qemu" }));
-    // Remote View enabled without "vmm" key -> must fall back to QEMU.
+    // Remote View, MCP control, and read-only extra disk now route to native guesthouse-vmm in auto mode.
     make_vm("fed-remote", serde_json::json!({ "allow_remote_view": true }));
-    // MCP enabled without "vmm" key -> must fall back to QEMU.
     make_vm("fed-mcp", serde_json::json!({ "allow_mcp": true }));
-    // Read-only extra disk without "vmm" key -> must fall back to QEMU.
     make_vm(
         "fed-ro-extra",
         serde_json::json!({ "extra_disks": [{ "path": "extra.img", "read_only": true, "controller": "virtio-blk" }] }),
     );
-    // Read-only extra disk with explicit native -> must be refused (never opened read-write).
+    // Legacy 9p shared folder without "vmm" key -> still falls back to QEMU in auto mode.
+    make_vm("fed-9p", serde_json::json!({ "shared_folder": "/tmp", "shared_folder_virtiofs": false }));
+    // Legacy 9p shared folder with explicit native -> must be refused with a clear error.
     make_vm(
-        "fed-ro-native",
+        "fed-9p-native",
         serde_json::json!({
             "vmm": "guesthouse-vmm",
-            "extra_disks": [{ "path": "extra.img", "read_only": true, "controller": "virtio-blk" }]
+            "shared_folder": "/tmp",
+            "shared_folder_virtiofs": false
         }),
     );
 
@@ -637,9 +638,39 @@ while True:
     );
     wait_for_state(&rx, "fed-muted", "off");
 
-    // 2. Explicit vmm="qemu", allow_remote_view, allow_mcp, and read-only extra disk all route to QEMU
+    // 2. Remote View, MCP control, and read-only extra disk all auto-route to guesthouse-vmm.
+    for (req_id, stop_id, vm_id) in [(4, 40, "fed-remote"), (5, 50, "fed-mcp"), (6, 60, "fed-ro-extra")] {
+        let reply: serde_json::Value = serde_json::from_str(
+            &agent_native.handle(&format!(r#"{{"v":1,"id":{req_id},"op":"start","machine":"{vm_id}"}}"#)),
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true, "{vm_id} must auto-start on guesthouse-vmm: {reply}");
+        wait_for_state(&rx, vm_id, "running");
+        let vm_run = store::run_folder(&machines, vm_id);
+        assert_eq!(crate::vmm::detect_kind(&vm_run), crate::vmm::VmmKind::GuesthouseVmm);
+        let vm_args: Vec<String> =
+            fs::read_to_string(vm_run.join("fake-vmm.args")).unwrap().lines().map(str::to_owned).collect();
+        if vm_id == "fed-ro-extra" {
+            assert!(
+                vm_args.windows(2).any(|w| {
+                    w[0] == "--disk-spec"
+                        && w[1].contains(r#""read_only":true"#)
+                        && w[1].contains(r#""controller":"virtio-blk""#)
+                }),
+                "fed-ro-extra must emit read-only --disk-spec: {vm_args:?}"
+            );
+        }
+        assert!(
+            agent_native
+                .handle(&format!(r#"{{"v":1,"id":{stop_id},"op":"shutdown","machine":"{vm_id}"}}"#))
+                .contains(r#""ok":true"#)
+        );
+        wait_for_state(&rx, vm_id, "off");
+    }
+
+    // 3. Explicit vmm="qemu" and legacy 9p shared folder route to QEMU
     //    (rejected by sentinel QEMU's pvg-fwd probe, never invoking fake-vmm).
-    for (req_id, vm_id) in [(3, "fed-qemu"), (4, "fed-remote"), (5, "fed-mcp"), (6, "fed-ro-extra")] {
+    for (req_id, vm_id) in [(3, "fed-qemu"), (31, "fed-9p")] {
         let reply: serde_json::Value = serde_json::from_str(
             &agent_native.handle(&format!(r#"{{"v":1,"id":{req_id},"op":"start","machine":"{vm_id}"}}"#)),
         )
@@ -648,15 +679,15 @@ while True:
         assert!(!store::run_folder(&machines, vm_id).join("fake-vmm.args").exists());
     }
 
-    // 3. Explicit vmm="guesthouse-vmm" with a read-only extra disk is refused with a clear error.
-    let ro_err: serde_json::Value = serde_json::from_str(
-        &agent_native.handle(r#"{"v":1,"id":7,"op":"start","machine":"fed-ro-native"}"#),
+    // 4. Explicit vmm="guesthouse-vmm" with a legacy 9p shared folder is refused with a clear error.
+    let ninep_err: serde_json::Value = serde_json::from_str(
+        &agent_native.handle(r#"{"v":1,"id":7,"op":"start","machine":"fed-9p-native"}"#),
     )
     .unwrap();
-    assert_eq!(ro_err["ok"], false, "{ro_err}");
+    assert_eq!(ninep_err["ok"], false, "{ninep_err}");
     assert!(
-        ro_err["error"].as_str().unwrap_or_default().contains("Read-only"),
-        "expected read-only blocker: {ro_err}"
+        ninep_err["error"].as_str().unwrap_or_default().contains("9p"),
+        "expected legacy 9p blocker: {ninep_err}"
     );
 
     // B) Bundle WITHOUT guesthouse-vmm: implicit auto on fed-legacy cleanly falls back to QEMU.

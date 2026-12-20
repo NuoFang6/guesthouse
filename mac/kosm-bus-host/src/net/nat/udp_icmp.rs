@@ -499,45 +499,65 @@ impl NetEngine {
     }
 
     pub(super) fn reap_expired_dgrams(&mut self) {
+        if self.dns_pending.is_empty()
+            && self.udp_by_id.is_empty()
+            && self.icmp_by_id.is_empty()
+            && self.hostfwd_udp.is_empty()
+        {
+            return;
+        }
         let now = Instant::now();
+        let mut expired = std::mem::take(&mut self.reap_id_scratch);
 
-        let expired_dns: Vec<usize> = self
-            .dns_pending
-            .values()
-            .filter(|e| now.duration_since(e.created) >= DNS_IDLE_TIMEOUT)
-            .map(|e| e.id)
-            .collect();
-        for id in expired_dns {
-            if let Some(entry) = self.dns_pending.remove(&id) {
-                self.kq.delete_read(entry.fd.as_raw_fd());
+        if !self.dns_pending.is_empty() {
+            expired.clear();
+            expired.extend(
+                self.dns_pending
+                    .values()
+                    .filter(|e| now.duration_since(e.created) >= DNS_IDLE_TIMEOUT)
+                    .map(|e| e.id),
+            );
+            for &id in &expired {
+                if let Some(entry) = self.dns_pending.remove(&id) {
+                    self.kq.delete_read(entry.fd.as_raw_fd());
+                }
             }
         }
 
-        let expired_udp: Vec<usize> = self
-            .udp_by_id
-            .values()
-            .filter(|e| now.duration_since(e.last_used) >= UDP_IDLE_TIMEOUT)
-            .map(|e| e.id)
-            .collect();
-        for id in expired_udp {
-            if let Some(entry) = self.udp_by_id.remove(&id) {
-                self.kq.delete_read(entry.fd.as_raw_fd());
-                self.udp_by_key.remove(&entry.key);
+        if !self.udp_by_id.is_empty() {
+            expired.clear();
+            expired.extend(
+                self.udp_by_id
+                    .values()
+                    .filter(|e| now.duration_since(e.last_used) >= UDP_IDLE_TIMEOUT)
+                    .map(|e| e.id),
+            );
+            for &id in &expired {
+                if let Some(entry) = self.udp_by_id.remove(&id) {
+                    self.kq.delete_read(entry.fd.as_raw_fd());
+                    self.udp_by_key.remove(&entry.key);
+                }
             }
         }
 
-        let expired_icmp: Vec<usize> = self
-            .icmp_by_id
-            .values()
-            .filter(|e| now.duration_since(e.last_used) >= ICMP_IDLE_TIMEOUT)
-            .map(|e| e.id)
-            .collect();
-        for id in expired_icmp {
-            if let Some(entry) = self.icmp_by_id.remove(&id) {
-                self.kq.delete_read(entry.fd.as_raw_fd());
-                self.icmp_by_key.remove(&(entry.guest_ip, entry.target_ip, entry.orig_ident));
+        if !self.icmp_by_id.is_empty() {
+            expired.clear();
+            expired.extend(
+                self.icmp_by_id
+                    .values()
+                    .filter(|e| now.duration_since(e.last_used) >= ICMP_IDLE_TIMEOUT)
+                    .map(|e| e.id),
+            );
+            for &id in &expired {
+                if let Some(entry) = self.icmp_by_id.remove(&id) {
+                    self.kq.delete_read(entry.fd.as_raw_fd());
+                    self.icmp_by_key.remove(&(entry.guest_ip, entry.target_ip, entry.orig_ident));
+                }
             }
         }
+
+        expired.clear();
+        self.reap_id_scratch = expired;
 
         for u in &mut self.hostfwd_udp {
             u.sessions.retain(|_, (_, last)| now.duration_since(*last) < UDP_IDLE_TIMEOUT);

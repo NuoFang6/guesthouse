@@ -9,7 +9,7 @@ use super::shm::{
     GHFS_DB_INVAL, GHFS_DB_NOTIFY, GHFS_DB_REP, GHFS_DB_REQ, GHFS_MAX_REQ_LEN, GhfsDoorbell, LINUX_EBUSY,
     LINUX_ECONNRESET, LINUX_EINVAL, LINUX_ENODEV, PshmRegion, restore_fs_ring_headers,
 };
-use super::watcher::InvalQueue;
+use super::watcher::{InvalEvent, InvalQueue};
 use crate::HostCallbacks;
 use crate::shm::PipePair;
 use guesthouse_kosm_bus_proto::{
@@ -37,6 +37,65 @@ pub(super) const TAG_FSD_REP: usize = 5;
 const TAG_FSD_REQ: usize = 6;
 
 const TX_QUEUE_CAP: usize = (KOSM_FS_DEPTH + KOSM_FS_INVAL_RING + 32) as usize;
+const DOORBELL_BYTES: usize = size_of::<GhfsDoorbell>();
+/// Pack up to 32 × 24 B = 768 B doorbells (<= 4096 B `PIPE_BUF`) into a single `write()` syscall.
+const TX_WRITE_BATCH_MAX: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxFlushOutcome {
+    Done,
+    WouldBlock,
+    Closed,
+}
+
+/// Flushes queued 24-byte `GhfsDoorbell` entries into `tx_fd` in contiguous stack-packed
+/// batches of up to 32 doorbells (768 bytes) per `libc::write()` syscall.
+/// Returns `(outcome, write_syscalls)`.
+fn flush_doorbell_queue(
+    tx_fd: std::os::fd::RawFd,
+    tx_queue: &mut VecDeque<GhfsDoorbell>,
+    tx_partial_off: &mut usize,
+) -> (TxFlushOutcome, usize) {
+    let mut buf = [0u8; TX_WRITE_BATCH_MAX * DOORBELL_BYTES];
+    let mut writes = 0usize;
+
+    while !tx_queue.is_empty() {
+        let mut packed = 0usize;
+        let mut skip = *tx_partial_off;
+        for db in tx_queue.iter().take(TX_WRITE_BATCH_MAX) {
+            // SAFETY: `GhfsDoorbell` is `#[repr(C)]` POD of 24 bytes with no padding holes.
+            let raw = unsafe {
+                std::slice::from_raw_parts((db as *const GhfsDoorbell).cast::<u8>(), DOORBELL_BYTES)
+            };
+            let rem = &raw[skip..];
+            buf[packed..packed + rem.len()].copy_from_slice(rem);
+            packed += rem.len();
+            skip = 0;
+        }
+
+        writes += 1;
+        // SAFETY: `tx_fd` is a valid non-blocking pipe with `F_SETNOSIGPIPE`; `buf[..packed]` is readable.
+        let n = unsafe { libc::write(tx_fd, buf.as_ptr().cast(), packed) };
+        if n > 0 {
+            let total = *tx_partial_off + n as usize;
+            let completed = total / DOORBELL_BYTES;
+            *tx_partial_off = total % DOORBELL_BYTES;
+            for _ in 0..completed {
+                tx_queue.pop_front();
+            }
+            continue;
+        }
+        if n < 0 {
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) => return (TxFlushOutcome::WouldBlock, writes),
+                _ => return (TxFlushOutcome::Closed, writes),
+            }
+        }
+        return (TxFlushOutcome::Closed, writes);
+    }
+    (TxFlushOutcome::Done, writes)
+}
 
 #[derive(Clone, Copy, Debug)]
 struct InFlightSlot {
@@ -69,6 +128,7 @@ pub(super) struct FsWorker {
     tx_queue: VecDeque<GhfsDoorbell>,
     tx_partial_off: usize,
     tx_write_armed: bool,
+    inval_batch: Vec<InvalEvent>,
     rx_buf: [u8; 4096],
     rx_used: usize,
     in_flight: [Option<InFlightSlot>; KOSM_FS_DEPTH as usize],
@@ -123,6 +183,7 @@ impl FsWorker {
             tx_queue: VecDeque::with_capacity(TX_QUEUE_CAP),
             tx_partial_off: 0,
             tx_write_armed: false,
+            inval_batch: Vec::with_capacity(64),
             rx_buf: [0u8; 4096],
             rx_used: 0,
             in_flight: [const { None }; KOSM_FS_DEPTH as usize],
@@ -306,7 +367,8 @@ impl FsWorker {
                     pushed_err_rep = true;
                     continue;
                 };
-                fence(Ordering::Acquire);
+                // `req_hdr.head.load(Ordering::Acquire)` already establishes Acquire ordering
+                // for all descriptors and slot headers published in this batch.
                 // SAFETY: `slot_base` has `KOSM_FS_SLOT_BYTES >= 8` readable bytes (16 KiB aligned).
                 let wire_len = unsafe { std::ptr::read_volatile(slot_base.cast::<u32>()) };
                 // SAFETY: offset +4 is 4-byte aligned within `slot_base`.
@@ -335,7 +397,6 @@ impl FsWorker {
                 if is_forget {
                     db_flags |= GHFS_DB_FLAG_FORGET;
                 }
-                fence(Ordering::Release);
                 self.tx_queue.push_back(GhfsDoorbell {
                     token: desc.token,
                     len: desc.len,
@@ -363,22 +424,24 @@ impl FsWorker {
             self.signal_rep_irq(false);
         }
         if flushed_any {
+            fence(Ordering::Release);
             self.flush_tx_queue();
         }
     }
 
     fn drain_inval_queue(&mut self) {
-        let mut batch = Vec::new();
+        self.inval_batch.clear();
         let mut overflow = false;
         if let Ok(mut q) = self.inval_queue.lock() {
             overflow = q.overflow;
             q.overflow = false;
             while let Some(ev) = q.events.pop_front() {
-                batch.push(ev);
+                self.inval_batch.push(ev);
             }
         }
 
-        if self.child.is_none() || (batch.is_empty() && !overflow) {
+        if self.child.is_none() || (self.inval_batch.is_empty() && !overflow) {
+            self.inval_batch.clear();
             return;
         }
 
@@ -387,7 +450,7 @@ impl FsWorker {
         let mut need_full = overflow;
         let mut queued_any = false;
 
-        for ev in batch {
+        for idx in 0..self.inval_batch.len() {
             let consumed = ghfs_hdr.inval_consumed.load(Ordering::Acquire);
             if self.inval_prod.wrapping_sub(consumed) >= u64::from(KOSM_FS_INVAL_RING) {
                 ghfs_hdr.inval_dropped.fetch_add(1, Ordering::Relaxed);
@@ -403,6 +466,7 @@ impl FsWorker {
                 need_full = true;
                 break;
             };
+            let ev = &self.inval_batch[idx];
             let len = ev.path.len();
             if len == 0 || len >= KOSM_FS_INVAL_PATH_MAX as usize {
                 need_full = true;
@@ -414,7 +478,6 @@ impl FsWorker {
                 std::ptr::copy_nonoverlapping(ev.path.as_ptr(), dst, len);
                 *dst.add(len) = 0;
             }
-            fence(Ordering::Release);
             self.inval_prod = self.inval_prod.wrapping_add(1);
 
             self.tx_queue.push_back(GhfsDoorbell {
@@ -428,6 +491,7 @@ impl FsWorker {
             });
             queued_any = true;
         }
+        self.inval_batch.clear();
 
         if need_full && self.tx_queue.len() < TX_QUEUE_CAP {
             self.tx_queue.push_back(GhfsDoorbell {
@@ -443,6 +507,7 @@ impl FsWorker {
         }
 
         if queued_any {
+            fence(Ordering::Release);
             self.flush_tx_queue();
         }
     }
@@ -452,42 +517,8 @@ impl FsWorker {
             return;
         };
 
-        let mut crashed = false;
-        while let Some(front) = self.tx_queue.front() {
-            // SAFETY: `GhfsDoorbell` is `#[repr(C)]` POD of 24 bytes with no padding holes.
-            let raw_bytes = unsafe {
-                std::slice::from_raw_parts(
-                    (front as *const GhfsDoorbell).cast::<u8>(),
-                    size_of::<GhfsDoorbell>(),
-                )
-            };
-            let rem = &raw_bytes[self.tx_partial_off..];
-            // SAFETY: `tx_fd` is valid non-blocking pipe with `F_SETNOSIGPIPE`.
-            let n = unsafe { libc::write(tx_fd, rem.as_ptr().cast(), rem.len()) };
-            if n > 0 {
-                self.tx_partial_off += n as usize;
-                if self.tx_partial_off == size_of::<GhfsDoorbell>() {
-                    self.tx_partial_off = 0;
-                    self.tx_queue.pop_front();
-                }
-                continue;
-            }
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                match err.raw_os_error() {
-                    Some(libc::EINTR) => continue,
-                    Some(libc::EAGAIN) => break,
-                    _ => {
-                        crashed = true;
-                        break;
-                    }
-                }
-            }
-            crashed = true;
-            break;
-        }
-
-        if crashed {
+        let (outcome, _) = flush_doorbell_queue(tx_fd, &mut self.tx_queue, &mut self.tx_partial_off);
+        if outcome == TxFlushOutcome::Closed {
             self.handle_fsd_crash();
             return;
         }
@@ -894,5 +925,63 @@ impl FsWorker {
                 self.schedule_respawn(false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn flush_doorbell_queue_batches_32_entries_into_single_write_and_handles_partial() {
+        let pipe = PipePair::new().unwrap();
+        let mut q: VecDeque<GhfsDoorbell> = (0..32u64)
+            .map(|i| GhfsDoorbell {
+                token: 100 + i,
+                len: 64 + i as u32,
+                error: 0,
+                slot: i as u16,
+                kind: GHFS_DB_REQ,
+                flags: 0,
+                aux: i as u32,
+            })
+            .collect();
+        let mut partial = 0usize;
+        let (outcome, syscalls) = flush_doorbell_queue(pipe.write_fd(), &mut q, &mut partial);
+        assert_eq!(outcome, TxFlushOutcome::Done);
+        assert_eq!(syscalls, 1, "32 doorbells (768 B) must flush in 1 contiguous write()");
+        assert!(q.is_empty());
+        assert_eq!(partial, 0);
+
+        let mut got = [0u8; 32 * DOORBELL_BYTES];
+        // SAFETY: reading 768 bytes from pipe read end.
+        let n = unsafe { libc::read(pipe.read_fd(), got.as_mut_ptr().cast(), got.len()) };
+        assert_eq!(n as usize, got.len());
+        for i in 0..32usize {
+            let mut db = GhfsDoorbell::default();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    got.as_ptr().add(i * DOORBELL_BYTES),
+                    (&mut db as *mut GhfsDoorbell).cast::<u8>(),
+                    DOORBELL_BYTES,
+                );
+            }
+            assert_eq!(db.token, 100 + i as u64);
+            assert_eq!(db.slot, i as u16);
+        }
+
+        // Partial offset resume across 3 entries writes exact remaining 62 bytes in 1 syscall.
+        for i in 0..3u64 {
+            q.push_back(GhfsDoorbell { token: 500 + i, len: 40, slot: i as u16, ..Default::default() });
+        }
+        partial = 10;
+        let (outcome2, syscalls2) = flush_doorbell_queue(pipe.write_fd(), &mut q, &mut partial);
+        assert_eq!(outcome2, TxFlushOutcome::Done);
+        assert_eq!(syscalls2, 1);
+        assert!(q.is_empty());
+        assert_eq!(partial, 0);
+        let mut rem = [0u8; 3 * DOORBELL_BYTES];
+        let n2 = unsafe { libc::read(pipe.read_fd(), rem.as_mut_ptr().cast(), rem.len()) };
+        assert_eq!(n2 as usize, 3 * DOORBELL_BYTES - 10);
     }
 }

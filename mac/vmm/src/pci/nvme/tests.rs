@@ -17,7 +17,7 @@ use crate::pci::bus::{
 };
 use crate::pci::ecam::PciEcamDevice;
 use crate::traits::IrqSink;
-use crate::virtio::blk::{BlockFlushMode, FileBlockBackend};
+use crate::virtio::blk::{BlockBackend, BlockFlushMode, FileBlockBackend};
 
 pub(super) const DISK_SIZE: u64 = 4 * 1024 * 1024; // 4 MiB temp raw disk
 pub(super) const MEM_SIZE: usize = 8 * 1024 * 1024; // 8 MiB guest RAM
@@ -37,7 +37,7 @@ pub(super) const WR_DATA_BASE: u64 = RAM_BASE + 0x0010_0000;
 pub(super) const RD_DATA_BASE: u64 = RAM_BASE + 0x0030_0000;
 
 pub(super) struct NvmeTestHarness {
-    _dir: tempfile::TempDir,
+    _dir: Option<tempfile::TempDir>,
     pub(super) bus: Arc<PciBus>,
     pub(super) nvme: Arc<NvmePci>,
     pub(super) mem: Arc<GuestMemory>,
@@ -71,6 +71,18 @@ impl NvmeTestHarness {
             )
             .unwrap(),
         );
+        Self::with_backend_and_dir(max_io_queues, backend, Some(dir))
+    }
+
+    pub(super) fn with_backend(max_io_queues: u16, backend: Arc<dyn BlockBackend>) -> Self {
+        Self::with_backend_and_dir(max_io_queues, backend, None)
+    }
+
+    fn with_backend_and_dir(
+        max_io_queues: u16,
+        backend: Arc<dyn BlockBackend>,
+        dir: Option<tempfile::TempDir>,
+    ) -> Self {
         let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, MEM_SIZE).unwrap());
         let irq = Arc::new(FakeIrqSink::new());
         let bdf = PciBdf::new(0, 3, 0);

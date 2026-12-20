@@ -167,6 +167,7 @@ pub(super) struct PvgFwdShared {
     pub(super) kosm: bool,
     pub(super) intx_intid: u32,
     pub(super) intx_disabled: AtomicBool,
+    pub(super) lost_started: AtomicBool,
     pub(super) gone: AtomicBool,
     pub(super) shutting_down: AtomicBool,
     pub(super) kosm_set: AtomicBool,
@@ -180,7 +181,7 @@ pub(super) struct PvgFwdShared {
 
 impl PvgFwdShared {
     pub(super) fn mark_lost(&self) {
-        let first = !self.gone.swap(true, Ordering::AcqRel);
+        let first = !self.lost_started.swap(true, Ordering::AcqRel);
         if first && !self.shutting_down.load(Ordering::Acquire) && self.kosm {
             let page = self.devpage_gpa.load(Ordering::Acquire);
             if page != 0 && self.kosm_set.load(Ordering::Acquire) {
@@ -188,7 +189,10 @@ impl PvgFwdShared {
                     .mem
                     .write_u32_le(page.wrapping_add(PVG_FWD_KOSM_HELPER_STATE_OFF), PVG_FWD_KOSM_HELPER_GONE);
             }
+            self.gone.store(true, Ordering::Release);
             self.raise_interrupt(PVG_FWD_KOSM_VECTOR);
+        } else {
+            self.gone.store(true, Ordering::Release);
         }
         let mut st = self.reply_lock.lock().unwrap();
         st.gone = true;
@@ -244,9 +248,10 @@ pub(super) fn create_rx_kqueue(rx_fd: RawFd, wake_fd: RawFd) -> io::Result<Owned
 }
 
 pub(super) fn pvg_fwd_reader_loop(kq: OwnedFd, rx: UnixStream, wake_read: OwnedFd, shared: &PvgFwdShared) {
+    const RX_BATCH_MSGS: usize = 16;
     let mut events =
         [libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: ptr::null_mut() }; 4];
-    let mut buf = [0u8; PVG_FWD_MESSAGE_BYTES];
+    let mut buf = [0u8; PVG_FWD_MESSAGE_BYTES * RX_BATCH_MSGS];
     let mut filled = 0usize;
 
     'outer: while !shared.shutting_down.load(Ordering::Acquire) {
@@ -290,22 +295,26 @@ pub(super) fn pvg_fwd_reader_loop(kq: OwnedFd, rx: UnixStream, wake_read: OwnedF
 
         if rx_ready {
             loop {
-                // Use per-call `MSG_DONTWAIT` so `rx` stays non-blocking without toggling
-                // `O_NONBLOCK` on the shared open file description used by `self.tx`.
-                // SAFETY: `buf[filled..]` is valid writable memory of length `32 - filled`.
+                // Drain up to `RX_BATCH_MSGS` 32-byte messages per `recv(MSG_DONTWAIT)` and
+                // coalesce duplicate interrupt vectors within the same batch (`PERF-06`).
+                // SAFETY: `buf[filled..]` is valid writable memory of length `buf.len() - filled`.
                 let rc = unsafe {
                     libc::recv(
                         rx.as_raw_fd(),
                         buf[filled..].as_mut_ptr().cast(),
-                        PVG_FWD_MESSAGE_BYTES - filled,
+                        buf.len() - filled,
                         libc::MSG_DONTWAIT,
                     )
                 };
                 if rc > 0 {
                     filled += rc as usize;
-                    if filled == PVG_FWD_MESSAGE_BYTES {
-                        let msg = PvgFwdMessage::from_wire(&buf);
-                        filled = 0;
+                    let mut pos = 0usize;
+                    let mut pending_irqs = 0u32;
+                    while filled - pos >= PVG_FWD_MESSAGE_BYTES {
+                        let frame: &[u8; PVG_FWD_MESSAGE_BYTES] =
+                            buf[pos..pos + PVG_FWD_MESSAGE_BYTES].try_into().unwrap();
+                        let msg = PvgFwdMessage::from_wire(frame);
+                        pos += PVG_FWD_MESSAGE_BYTES;
                         match msg.kind {
                             PVG_FWD_REPLY => {
                                 let mut rep = shared.reply_lock.lock().unwrap();
@@ -314,10 +323,22 @@ pub(super) fn pvg_fwd_reader_loop(kq: OwnedFd, rx: UnixStream, wake_read: OwnedF
                                 shared.reply_cv.notify_all();
                             }
                             PVG_FWD_INTERRUPT if msg.arg < 32 => {
-                                shared.raise_interrupt(msg.arg);
+                                pending_irqs |= 1u32 << msg.arg;
                             }
                             _ => {}
                         }
+                    }
+                    if pos > 0 {
+                        let rem = filled - pos;
+                        if rem > 0 {
+                            buf.copy_within(pos..filled, 0);
+                        }
+                        filled = rem;
+                    }
+                    while pending_irqs != 0 {
+                        let vec = pending_irqs.trailing_zeros();
+                        pending_irqs &= pending_irqs - 1;
+                        shared.raise_interrupt(vec);
                     }
                 } else if rc == 0 {
                     break 'outer;

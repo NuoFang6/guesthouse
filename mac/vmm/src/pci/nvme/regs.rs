@@ -204,9 +204,16 @@ pub(super) struct NvmeCmd {
 }
 
 pub(super) fn read_nvme_cmd(mem: &GuestMemory, base_gpa: u64, idx: u16) -> Option<NvmeCmd> {
+    fence(Ordering::Acquire);
+    read_nvme_cmd_no_fence(mem, base_gpa, idx)
+}
+
+/// Decode an SQE without issuing an extra acquire barrier (caller already established Acquire
+/// ordering via the SQ tail doorbell atomic load).
+#[inline]
+pub(super) fn read_nvme_cmd_no_fence(mem: &GuestMemory, base_gpa: u64, idx: u16) -> Option<NvmeCmd> {
     let entry_gpa = base_gpa.checked_add(u64::from(idx) * 64)?;
     let mut raw = [0u8; 64];
-    fence(Ordering::Acquire);
     mem.read_bytes(entry_gpa, &mut raw)?;
     let dw0 = u32::from_le_bytes(raw[0..4].try_into().unwrap());
     Some(NvmeCmd {
@@ -260,6 +267,12 @@ impl Default for NvmeFeatures {
     }
 }
 
+impl NvmeFeatures {
+    pub(super) fn with_vwc(vwc_present: bool) -> Self {
+        Self { vwc: u32::from(vwc_present), ..Self::default() }
+    }
+}
+
 pub(super) struct AdminSqState {
     pub(super) base_gpa: u64,
     pub(super) size: u16,
@@ -281,7 +294,7 @@ pub(super) struct CtrlState {
 }
 
 impl CtrlState {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(vwc_present: bool) -> Self {
         Self {
             cc: 0,
             csts: 0,
@@ -292,7 +305,7 @@ impl CtrlState {
             admin_sq: None,
             qs_created: false,
             outstanding_aers: Vec::new(),
-            features: NvmeFeatures::default(),
+            features: NvmeFeatures::with_vwc(vwc_present),
         }
     }
 }

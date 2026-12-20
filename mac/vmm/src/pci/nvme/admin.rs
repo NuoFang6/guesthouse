@@ -120,7 +120,7 @@ impl NvmeCore {
         id[516..520].copy_from_slice(&1u32.to_le_bytes()); // NN = 1 namespace
         let oncs: u16 = (1 << 2) | (1 << 3); // Dataset Management + Write Zeroes
         id[520..522].copy_from_slice(&oncs.to_le_bytes());
-        id[525] = 1; // VWC = Volatile Write Cache present
+        id[525] = u8::from(self.backend.writeback()); // VWC = Volatile Write Cache present
         id[526..528].copy_from_slice(&0u16.to_le_bytes()); // AWUN
         id[528..530].copy_from_slice(&0u16.to_le_bytes()); // AWUPF
         let subnqn = if self.serial.starts_with("extra") {
@@ -146,12 +146,22 @@ impl NvmeCore {
         ns[0..8].copy_from_slice(&total_sectors.to_le_bytes()); // NSZE
         ns[8..16].copy_from_slice(&total_sectors.to_le_bytes()); // NCAP
         ns[16..24].copy_from_slice(&total_sectors.to_le_bytes()); // NUSE
-        ns[24] = 0; // NSFEAT
+        ns[24] = 1 << 4; // NSFEAT: OPTPERF (NPWG/NPWA/NPDG/NPDA/NOWS valid)
         ns[25] = 0; // NLBAF (1 LBA format, 0-based)
         ns[26] = 0; // FLBAS (format 0)
         ns[28] = 0; // DPC
-        ns[33] = 0x08; // DLFEAT: Write Zeroes DEAC bit supported
+        ns[33] = 0x09; // DLFEAT: bit 0 = deallocated reads 0x00, bit 3 = Write Zeroes DEAC supported
         ns[48..64].copy_from_slice(&total_bytes.to_le_bytes()); // NVMCAP
+        // Advertise 4 KiB preferred write/deallocate geometry (0-based in 512 B logical blocks -> 7).
+        let phys_sectors = (u64::from(self.backend.physical_block_size()) / NVME_SECTOR_SIZE).max(1);
+        let discard_sectors = (u64::from(self.backend.discard_granularity()) / NVME_SECTOR_SIZE).max(1);
+        let npw = (phys_sectors - 1).min(u64::from(u16::MAX)) as u16;
+        let npd = (discard_sectors - 1).min(u64::from(u16::MAX)) as u16;
+        ns[64..66].copy_from_slice(&npw.to_le_bytes()); // NPWG
+        ns[66..68].copy_from_slice(&npw.to_le_bytes()); // NPWA
+        ns[68..70].copy_from_slice(&npd.to_le_bytes()); // NPDG
+        ns[70..72].copy_from_slice(&npd.to_le_bytes()); // NPDA
+        ns[72..74].copy_from_slice(&npw.to_le_bytes()); // NOWS
         if self.backend.read_only() {
             ns[99] = 1; // NSATTR bit 0 = Read-Only
         }
@@ -201,7 +211,14 @@ impl NvmeCore {
             if db.cqs[idx].is_some() {
                 return NVME_INVALID_QID | NVME_DNR;
             }
-            db.cqs[idx] = Some(Arc::new(CompletionQueue::new(cqid, prp1, entries, iv, ien)));
+            db.cqs[idx] = Some(Arc::new(CompletionQueue::new(
+                cqid,
+                prp1,
+                entries,
+                iv,
+                ien,
+                Arc::clone(&self.coalescing),
+            )));
             db.publish_snapshot(&self.doorbell_snap);
         }
         self.ctrl.lock().unwrap().qs_created = true;
@@ -280,8 +297,9 @@ impl NvmeCore {
         let worker_backend = Arc::clone(&self.backend);
         let worker_mem = Arc::clone(&self.mem);
         let worker_irq = Arc::clone(&self.irq);
-        let worker_rd = Arc::clone(&self.rd_bytes);
-        let worker_wr = Arc::clone(&self.wr_bytes);
+        let worker_counters = Arc::clone(&self.counters);
+        let worker_vwc = Arc::clone(&self.vwc_enabled);
+        let worker_pool = Arc::clone(&self.io_pool);
         let thread_name = format!("nvme-{}-sq{sqid}", self.serial);
 
         let handle = match thread::Builder::new().name(thread_name).spawn(move || {
@@ -295,8 +313,9 @@ impl NvmeCore {
                 worker_backend,
                 worker_mem,
                 worker_irq,
-                worker_rd,
-                worker_wr,
+                worker_counters,
+                worker_vwc,
+                worker_pool,
             );
         }) {
             Ok(h) => h,
@@ -331,6 +350,7 @@ impl NvmeCore {
         };
         sq.wake.request_stop();
         sq.cq.wake_waiters();
+        self.io_pool.wake_submitters();
         sq.cq.attached_sqs.fetch_sub(1, Ordering::AcqRel);
         (NVME_SUCCESS, sq.worker.take())
     }
@@ -376,12 +396,19 @@ impl NvmeCore {
                     (0, NVME_SUCCESS)
                 }
                 FID_VOLATILE_WRITE_CACHE => {
-                    let enable = cmd.dw11 & 1;
-                    if enable == 0 && st.features.vwc != 0 {
-                        need_flush = true;
+                    if !self.backend.writeback() {
+                        st.features.vwc = 0;
+                        self.vwc_enabled.store(false, Ordering::Release);
+                        (0, NVME_SUCCESS)
+                    } else {
+                        let enable = cmd.dw11 & 1;
+                        if enable == 0 && st.features.vwc != 0 {
+                            need_flush = true;
+                        }
+                        st.features.vwc = enable;
+                        self.vwc_enabled.store(enable != 0, Ordering::Release);
+                        (0, NVME_SUCCESS)
                     }
-                    st.features.vwc = enable;
-                    (0, NVME_SUCCESS)
                 }
                 FID_NUMBER_OF_QUEUES => {
                     if st.qs_created {
@@ -396,7 +423,9 @@ impl NvmeCore {
                     ((alloc << 16) | alloc, NVME_SUCCESS)
                 }
                 FID_INTERRUPT_COALESCING => {
-                    st.features.int_coalescing = cmd.dw11 & 0xffff;
+                    let val = cmd.dw11 & 0xffff;
+                    st.features.int_coalescing = val;
+                    self.coalescing.set_int_coalescing(val);
                     (0, NVME_SUCCESS)
                 }
                 FID_INTERRUPT_VECTOR_CONF => {
@@ -404,7 +433,9 @@ impl NvmeCore {
                     if iv >= usize::from(MSIX_VECTORS) {
                         return (0, NVME_INVALID_FIELD | NVME_DNR);
                     }
-                    st.features.int_vector_cd[iv] = (cmd.dw11 & (1 << 16)) != 0;
+                    let cd = (cmd.dw11 & (1 << 16)) != 0;
+                    st.features.int_vector_cd[iv] = cd;
+                    self.coalescing.set_vector_cd(iv as u16, cd);
                     (0, NVME_SUCCESS)
                 }
                 FID_WRITE_ATOMICITY => {
@@ -424,6 +455,7 @@ impl NvmeCore {
         };
 
         if need_flush {
+            self.io_pool.wait_pending_writes();
             let _ = self.backend.flush();
         }
         res
@@ -498,7 +530,7 @@ impl NvmeCore {
             }
             FID_VOLATILE_WRITE_CACHE => {
                 if use_default {
-                    1
+                    u32::from(self.backend.writeback())
                 } else {
                     st.features.vwc
                 }
@@ -581,8 +613,8 @@ impl NvmeCore {
                 smart[3] = 100; // available_spare (%)
                 smart[4] = 10; // available_spare_threshold (%)
                 smart[5] = 0; // percentage_used
-                let units_rd = u128::from(self.rd_bytes.load(Ordering::Relaxed) / (512 * 1000));
-                let units_wr = u128::from(self.wr_bytes.load(Ordering::Relaxed) / (512 * 1000));
+                let units_rd = u128::from(self.counters.rd_bytes() / (512 * 1000));
+                let units_wr = u128::from(self.counters.wr_bytes() / (512 * 1000));
                 smart[32..48].copy_from_slice(&units_rd.to_le_bytes());
                 smart[48..64].copy_from_slice(&units_wr.to_le_bytes());
                 match prp_copy_sparse_to_guest(

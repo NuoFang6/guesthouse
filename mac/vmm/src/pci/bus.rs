@@ -638,14 +638,9 @@ impl PciBus {
                                             occupied.push((ipa, end));
                                             Some(ipa)
                                         } else {
-                                            eprintln!(
-                                                "guesthouse-vmm: rejecting overlapping PCI BAR {} at 0x{ipa:x}..0x{:x} on {:02x}:{:02x}.{}",
-                                                bar.def.index,
-                                                ipa.saturating_add(bar.def.size),
-                                                bdf.bus,
-                                                bdf.dev,
-                                                bdf.func
-                                            );
+                                            // Defer mapping while another device/BAR still occupies
+                                            // this IPA (e.g. Linux PCIe live BAR swap). Reconciled
+                                            // automatically once the conflicting region vacates.
                                             None
                                         }
                                     }
@@ -675,13 +670,6 @@ impl PciBus {
                                         occupied.push((ipa, end));
                                         Some(ipa)
                                     } else {
-                                        eprintln!(
-                                            "guesthouse-vmm: rejecting overlapping PCI Expansion ROM at 0x{ipa:x}..0x{:x} on {:02x}:{:02x}.{}",
-                                            ipa.saturating_add(rom_len),
-                                            bdf.bus,
-                                            bdf.dev,
-                                            bdf.func
-                                        );
                                         None
                                     }
                                 }
@@ -704,7 +692,52 @@ impl PciBus {
                     }
                 }
 
+                // If any BAR/ROM vacated an IPA range, reconcile deferred BARs/ROMs across all
+                // devices (including sibling BARs on the same device) whose desired IPA is now
+                // free. Guarantees Linux/EDK2 live BAR swaps never leave a BAR stranded unmapped
+                // while maintaining the strict no-overlap invariant at every instant.
                 if mapping_changed {
+                    let mut live_occupied: Vec<(u64, u64)> = Vec::new();
+                    for s in guard.devices.values() {
+                        for b in &s.bars {
+                            if let Some(ipa) = b.mapped_ipa
+                                && let Some(end) = ipa.checked_add(b.def.size)
+                            {
+                                live_occupied.push((ipa, end));
+                            }
+                        }
+                        if s.rom_size > 0
+                            && let Some(ipa) = s.rom_mapped_ipa
+                            && let Some(end) = ipa.checked_add(u64::from(s.rom_size))
+                        {
+                            live_occupied.push((ipa, end));
+                        }
+                    }
+                    for s in guard.devices.values_mut() {
+                        let desired_bars: Vec<Option<u64>> =
+                            s.bars.iter().map(|b| s.compute_desired_ipa(b)).collect();
+                        let dev_arc = Arc::clone(&s.dev);
+                        for (b, want) in s.bars.iter_mut().zip(desired_bars) {
+                            if b.mapped_ipa.is_none()
+                                && let Some(ipa) = want
+                                && let Some(end) = ipa.checked_add(b.def.size)
+                                && !overlaps_any(ipa, end, &live_occupied)
+                            {
+                                live_occupied.push((ipa, end));
+                                b.mapped_ipa = Some(ipa);
+                                map_ops.push((Arc::clone(&dev_arc), b.def.index, ipa));
+                            }
+                        }
+                        if s.rom_size > 0
+                            && s.rom_mapped_ipa.is_none()
+                            && let Some(ipa) = s.compute_desired_rom_ipa()
+                            && let Some(end) = ipa.checked_add(u64::from(s.rom_size))
+                            && !overlaps_any(ipa, end, &live_occupied)
+                        {
+                            live_occupied.push((ipa, end));
+                            s.rom_mapped_ipa = Some(ipa);
+                        }
+                    }
                     next_snapshot = Some(guard.rebuild_active_bars());
                 }
             }

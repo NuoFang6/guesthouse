@@ -383,3 +383,86 @@ fn overlapping_bar_and_rom_placements_are_rejected() {
     assert_eq!(bus.mmio_read(base + 0x20000, 4), 0);
     assert_eq!(bus.mmio_read(base, 4), 0xaa00);
 }
+
+#[test]
+fn live_pci_bar_swap_across_devices_and_sibling_bars_reconciles_deferred_bars() {
+    struct SwapDev {
+        bdf: PciBdf,
+        bars: Vec<BarDef>,
+        tag: u64,
+    }
+    impl PciDevice for SwapDev {
+        fn bdf(&self) -> PciBdf {
+            self.bdf
+        }
+        fn bar_defs(&self) -> &[BarDef] {
+            &self.bars
+        }
+        fn config_read(&self, _reg: u16, _size: usize) -> u64 {
+            0
+        }
+        fn config_write(&self, _reg: u16, _size: usize, _val: u64) {}
+        fn bar_read(&self, bar: u8, _offset: u64, _size: usize) -> u64 {
+            (self.tag << 8) | u64::from(bar)
+        }
+        fn bar_write(&self, _bar: u8, _offset: u64, _size: usize, _val: u64) {}
+        fn reset(&self) {}
+    }
+
+    let bus = Arc::new(PciBus::new());
+    let bdf_a = PciBdf::new(0, 1, 0);
+    let bdf_b = PciBdf::new(0, 5, 0);
+    let dev_a = Arc::new(SwapDev {
+        bdf: bdf_a,
+        bars: vec![
+            BarDef { index: 0, size: 0x4000, kind: BarKind::Mem32 },
+            BarDef { index: 2, size: 0x4000, kind: BarKind::Mem32 },
+        ],
+        tag: 0x11,
+    });
+    let dev_b = Arc::new(SwapDev {
+        bdf: bdf_b,
+        bars: vec![BarDef { index: 0, size: 0x4000, kind: BarKind::Mem32 }],
+        tag: 0x55,
+    });
+    bus.add_device(dev_a).unwrap();
+    bus.add_device(dev_b).unwrap();
+
+    let ecam = bus.ecam_device();
+    let addr0 = PCIE_MMIO32_BASE;
+    let addr1 = PCIE_MMIO32_BASE + 0x8000;
+    let addr2 = PCIE_MMIO32_BASE + 0x1_0000;
+
+    // Initial EDK2 layout: dev_a BAR0=addr1, BAR2=addr2; dev_b BAR0=addr0 (both MEM enabled).
+    ecam.write(PciEcamDevice::encode_offset(bdf_a, 0x10), 4, addr1);
+    ecam.write(PciEcamDevice::encode_offset(bdf_a, 0x18), 4, addr2);
+    ecam.write(PciEcamDevice::encode_offset(bdf_a, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
+    ecam.write(PciEcamDevice::encode_offset(bdf_b, 0x10), 4, addr0);
+    ecam.write(PciEcamDevice::encode_offset(bdf_b, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
+    assert_eq!(bus.mapped_bar_ipa(bdf_a, 0), Some(addr1));
+    assert_eq!(bus.mapped_bar_ipa(bdf_b, 0), Some(addr0));
+
+    // Step 1 (Linux reassign): move dev_a BAR0 onto addr0 while dev_b still holds addr0.
+    // dev_a BAR0 is deferred (never overlaps dev_b), vacating addr1.
+    ecam.write(PciEcamDevice::encode_offset(bdf_a, 0x10), 4, addr0);
+    assert_eq!(bus.mapped_bar_ipa(bdf_a, 0), None);
+    assert_eq!(bus.mapped_bar_ipa(bdf_b, 0), Some(addr0));
+    assert_eq!(bus.mmio_read(addr0, 4), 0x5500);
+
+    // Step 2: move dev_b BAR0 onto addr1 -> vacates addr0 -> deferred dev_a BAR0 reconciles!
+    ecam.write(PciEcamDevice::encode_offset(bdf_b, 0x10), 4, addr1);
+    assert_eq!(bus.mapped_bar_ipa(bdf_b, 0), Some(addr1));
+    assert_eq!(bus.mapped_bar_ipa(bdf_a, 0), Some(addr0));
+    assert_eq!(bus.mmio_read(addr0, 4), 0x1100);
+    assert_eq!(bus.mmio_read(addr1, 4), 0x5500);
+
+    // Sibling BAR swap on dev_a (BAR0 addr0 <-> BAR2 addr2) while MEM enabled:
+    ecam.write(PciEcamDevice::encode_offset(bdf_a, 0x10), 4, addr2);
+    assert_eq!(bus.mapped_bar_ipa(bdf_a, 0), None);
+    assert_eq!(bus.mapped_bar_ipa(bdf_a, 2), Some(addr2));
+    ecam.write(PciEcamDevice::encode_offset(bdf_a, 0x18), 4, addr0);
+    assert_eq!(bus.mapped_bar_ipa(bdf_a, 0), Some(addr2));
+    assert_eq!(bus.mapped_bar_ipa(bdf_a, 2), Some(addr0));
+    assert_eq!(bus.mmio_read(addr2, 4), 0x1100);
+    assert_eq!(bus.mmio_read(addr0, 4), 0x1102);
+}

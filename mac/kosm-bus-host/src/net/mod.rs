@@ -7,6 +7,7 @@
 
 mod dhcp_dns;
 pub mod egress;
+mod gso;
 mod nat;
 mod ring;
 
@@ -231,6 +232,16 @@ impl NetService {
     #[cfg(test)]
     pub(crate) fn udp_spoof_drop_count(&self) -> u64 {
         self.stats.udp_spoof_dropped.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tcp_pump_count(&self) -> u64 {
+        self.stats.tcp_pumps.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn smol_poll_count(&self) -> u64 {
+        self.stats.smol_polls.load(Ordering::Acquire)
     }
 }
 

@@ -281,7 +281,7 @@ fn command_args_emits_full_linux_desktop_kosm_bus_pvg_balloon_and_ram_swap_contr
     assert_eq!(args.len() % 2, 0, "all flags take one value: {args:?}");
 
     // Verify zero duplicate single-valued flags.
-    let repeatable = ["--disk", "--hostfwd", "--fw-cfg", "--net-guestfwd", "--smbios-oem"];
+    let repeatable = ["--disk", "--disk-spec", "--hostfwd", "--fw-cfg", "--net-guestfwd", "--smbios-oem"];
     let mut seen = std::collections::HashSet::new();
     for pair in args.as_chunks::<2>().0 {
         if !repeatable.contains(&pair[0].as_str()) {
@@ -298,7 +298,11 @@ fn command_args_emits_full_linux_desktop_kosm_bus_pvg_balloon_and_ram_swap_contr
     assert_eq!(flag_values(&args, "--memory-mb"), ["8192"]);
     assert_eq!(flag_values(&args, "--code"), ["/fw/edk2-aarch64-code.fd"]);
     assert_eq!(flag_values(&args, "--vars"), ["/vm/vars.fd"]);
-    assert_eq!(flag_values(&args, "--disk"), ["/vm/disk.img", "/vm/data1.img", "/vm/data2.img"]);
+    assert_eq!(flag_values(&args, "--disk"), ["/vm/disk.img", "/vm/data1.img"]);
+    assert_eq!(
+        flag_values(&args, "--disk-spec"),
+        [r#"{"path":"/vm/data2.img","read_only":true,"controller":"nvme","serial":"extra2"}"#]
+    );
     assert_eq!(flag_values(&args, "--disk-controller"), ["virtio"]);
     assert_eq!(flag_values(&args, "--disk-serial"), ["win0"]);
     assert_eq!(flag_values(&args, "--disk-queues"), ["4"]);
@@ -504,7 +508,7 @@ fn command_args_emits_full_windows_11_arm64_contract() {
     );
     assert_eq!(args.len() % 2, 0, "all flags take one value: {args:?}");
 
-    let repeatable = ["--disk", "--hostfwd", "--fw-cfg", "--net-guestfwd", "--smbios-oem"];
+    let repeatable = ["--disk", "--disk-spec", "--hostfwd", "--fw-cfg", "--net-guestfwd", "--smbios-oem"];
     let mut seen = std::collections::HashSet::new();
     for pair in args.as_chunks::<2>().0 {
         if !repeatable.contains(&pair[0].as_str()) {
@@ -516,7 +520,11 @@ fn command_args_emits_full_windows_11_arm64_contract() {
     assert_eq!(flag_values(&args, "--acpi"), ["1"]);
     assert_eq!(flag_values(&args, "--smbios"), ["1"]);
     assert!(flag_values(&args, "--smbios-oem").is_empty());
-    assert_eq!(flag_values(&args, "--disk"), ["/vm/win11/disk.img", "/vm/win11/games.img"]);
+    assert_eq!(flag_values(&args, "--disk"), ["/vm/win11/disk.img"]);
+    assert_eq!(
+        flag_values(&args, "--disk-spec"),
+        [r#"{"path":"/vm/win11/games.img","read_only":false,"controller":"nvme","serial":"extra1"}"#]
+    );
     assert_eq!(flag_values(&args, "--disk-controller"), ["nvme"]);
     assert_eq!(flag_values(&args, "--disk-serial"), ["win0"]);
     assert_eq!(flag_values(&args, "--disk-queues"), ["4"]);
@@ -662,4 +670,110 @@ fn command_args_emits_no_net_for_offline_network_mode_and_omits_all_net_flags() 
         }
         assert_eq!(flag_values(&args, "--kosm-bus"), ["input+stream"]);
     }
+}
+
+#[test]
+fn command_args_emits_disk_spec_for_ro_virtio_rw_nvme_ro_nvme_and_special_paths() {
+    use crate::extra_disks::DiskController;
+    use crate::launch::ExtraDiskLaunch;
+
+    let mut launch = linux_desktop_launch();
+    launch.extra_disks = vec![
+        ExtraDiskLaunch {
+            path: "/vm/simple rw.img".into(),
+            read_only: false,
+            controller: DiskController::VirtioBlk,
+        },
+        ExtraDiskLaunch {
+            path: "/vm/My Disks, Archive/read \"only\".img".into(),
+            read_only: true,
+            controller: DiskController::VirtioBlk,
+        },
+        ExtraDiskLaunch {
+            path: "/vm/My Disks, Fast/rw nvme.img".into(),
+            read_only: false,
+            controller: DiskController::Nvme,
+        },
+        ExtraDiskLaunch {
+            path: "/vm/My Disks, Iso/ro nvme.img".into(),
+            read_only: true,
+            controller: DiskController::Nvme,
+        },
+    ];
+
+    let args = command_args_with_env(
+        &launch,
+        Path::new("/s/Run/fed"),
+        None,
+        KosmBusServices::default(),
+        NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() },
+    );
+    assert_eq!(args.len() % 2, 0, "all flags take one value: {args:?}");
+
+    // Primary disk and simple RW virtio-blk stay on --disk.
+    assert_eq!(flag_values(&args, "--disk"), ["/vm/disk.img", "/vm/simple rw.img"]);
+
+    // RO virtio-blk, RW NVMe, and RO NVMe use JSON-encoded --disk-spec preserving serials and special characters.
+    let specs: Vec<Value> = flag_values(&args, "--disk-spec")
+        .into_iter()
+        .map(|raw| serde_json::from_str(raw).unwrap_or_else(|e| panic!("invalid JSON {raw}: {e}")))
+        .collect();
+    assert_eq!(
+        specs,
+        vec![
+            json!({
+                "path": "/vm/My Disks, Archive/read \"only\".img",
+                "read_only": true,
+                "controller": "virtio-blk",
+                "serial": "extra2"
+            }),
+            json!({
+                "path": "/vm/My Disks, Fast/rw nvme.img",
+                "read_only": false,
+                "controller": "nvme",
+                "serial": "extra3"
+            }),
+            json!({
+                "path": "/vm/My Disks, Iso/ro nvme.img",
+                "read_only": true,
+                "controller": "nvme",
+                "serial": "extra4"
+            }),
+        ]
+    );
+
+    // VirtioBlkIoThread RW stays on --disk; VirtioBlkIoThread RO emits controller "virtio-blk".
+    launch.extra_disks = vec![
+        ExtraDiskLaunch {
+            path: "/vm/iothread-rw.img".into(),
+            read_only: false,
+            controller: DiskController::VirtioBlkIoThread,
+        },
+        ExtraDiskLaunch {
+            path: "/vm/iothread, ro.img".into(),
+            read_only: true,
+            controller: DiskController::VirtioBlkIoThread,
+        },
+    ];
+    let io_args = command_args_with_env(
+        &launch,
+        Path::new("/s/Run/fed"),
+        None,
+        KosmBusServices::default(),
+        NativeArgsEnv { host_ram_mb: 32 * 1024, ..Default::default() },
+    );
+    assert_eq!(flag_values(&io_args, "--disk"), ["/vm/disk.img", "/vm/iothread-rw.img"]);
+    let io_specs: Vec<Value> = flag_values(&io_args, "--disk-spec")
+        .into_iter()
+        .map(|raw| serde_json::from_str(raw).unwrap())
+        .collect();
+    assert_eq!(
+        io_specs,
+        vec![json!({
+            "path": "/vm/iothread, ro.img",
+            "read_only": true,
+            "controller": "virtio-blk",
+            "serial": "extra2"
+        })]
+    );
 }

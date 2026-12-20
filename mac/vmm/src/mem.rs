@@ -20,6 +20,82 @@ use std::sync::Arc;
 use guesthouse_hvf_sys::{MemoryFlags, Vm};
 
 const SHM_CREATE_RETRIES: usize = 8;
+/// 2 MiB host virtual address alignment for guest RAM >= 2 MiB so HVF Stage-2 can form
+/// superpage mappings and reduce kernel page-table overhead (`PERF-08`).
+const SUPERPAGE_ALIGN: usize = 2 * 1024 * 1024;
+
+/// Map `size` bytes of `raw_fd` with `MAP_SHARED`, aligning the host virtual address to
+/// [`SUPERPAGE_ALIGN`] (2 MiB) whenever `size >= 2 MiB` via an atomic `PROT_NONE` reservation
+/// + `MAP_FIXED` overlay + trim `munmap`, falling back cleanly to regular `mmap(NULL)`.
+///
+/// # Safety
+/// `raw_fd` must be a valid open file descriptor sized to at least `size` bytes, and `size`
+/// must be a non-zero multiple of `HOST_PAGE_SIZE`.
+unsafe fn mmap_shared_aligned(raw_fd: RawFd, size: usize) -> *mut libc::c_void {
+    if size >= SUPERPAGE_ALIGN
+        && let Some(reserve_len) = size.checked_add(SUPERPAGE_ALIGN)
+    {
+        // SAFETY: anonymous `PROT_NONE` reservation of `size + 2 MiB` VA space.
+        let reserve = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                reserve_len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if reserve != libc::MAP_FAILED {
+            let base = reserve as usize;
+            let aligned = (base + SUPERPAGE_ALIGN - 1) & !(SUPERPAGE_ALIGN - 1);
+            let lead = aligned - base;
+            let trail_start = aligned + size;
+            let trail = (base + reserve_len) - trail_start;
+
+            // SAFETY: `[aligned, aligned + size)` lies strictly inside our `PROT_NONE`
+            // reservation; `MAP_FIXED` atomically replaces only that subrange.
+            let mapped = unsafe {
+                libc::mmap(
+                    aligned as *mut libc::c_void,
+                    size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    raw_fd,
+                    0,
+                )
+            };
+            if mapped != libc::MAP_FAILED {
+                // SAFETY: `lead` and `trail` are page-aligned trim subranges outside `mapped`.
+                unsafe {
+                    if lead > 0 {
+                        libc::munmap(reserve, lead);
+                    }
+                    if trail > 0 {
+                        libc::munmap(trail_start as *mut libc::c_void, trail);
+                    }
+                }
+                return mapped;
+            }
+            // SAFETY: `MAP_FIXED` failed; release the entire `PROT_NONE` reservation.
+            unsafe {
+                libc::munmap(reserve, reserve_len);
+            }
+        }
+    }
+
+    // SAFETY: fallback regular `MAP_SHARED` mapping when `< 2 MiB` or reservation fails.
+    unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            raw_fd,
+            0,
+        )
+    }
+}
 
 fn generate_random_u64() -> io::Result<u64> {
     let mut bytes = [0u8; 8];
@@ -268,17 +344,9 @@ impl GuestMemory {
         }
 
         // SAFETY: `raw_fd` is backed by `size` bytes; `MAP_SHARED` preserves shared visibility
-        // across `SCM_RIGHTS` peers and supports `MADV_FREE_REUSABLE`.
-        let mapped = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                raw_fd,
-                0,
-            )
-        };
+        // across `SCM_RIGHTS` peers and supports `MADV_FREE_REUSABLE`, with 2 MiB VA alignment
+        // for regions >= 2 MiB (`PERF-08`).
+        let mapped = unsafe { mmap_shared_aligned(raw_fd, size) };
         if mapped == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
@@ -798,5 +866,26 @@ mod tests {
         assert_eq!(mapper.mappings().len(), 1);
         mapper.unmap(ipa, 2 * HOST_PAGE_SIZE).unwrap();
         assert!(mapper.mappings().is_empty());
+    }
+
+    #[test]
+    fn guest_memory_superpage_2mib_alignment_and_shm_roundtrip() {
+        let size = 4 * 1024 * 1024; // 4 MiB (>= 2 MiB superpage threshold)
+        let mem = GuestMemory::new(size).expect("4 MiB POSIX SHM allocation");
+        assert_eq!(
+            (mem.host_ptr() as usize) % SUPERPAGE_ALIGN,
+            0,
+            "GuestMemory >= 2 MiB must be 2 MiB aligned (got {:p})",
+            mem.host_ptr()
+        );
+        // Verify edges of the trimmed mapping are readable/writable, FD_CLOEXEC is set,
+        // SCM_RIGHTS peer mapping sees writes, and discard_range succeeds cleanly.
+        let flags = unsafe { libc::fcntl(mem.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        mem.write_u64_le(RAM_BASE, 0x0102_0304_0506_0708).unwrap();
+        mem.write_u64_le(RAM_BASE + size as u64 - 8, 0xfeed_face_dead_beef).unwrap();
+        assert_eq!(mem.read_u64_le(RAM_BASE), Some(0x0102_0304_0506_0708));
+        assert_eq!(mem.read_u64_le(RAM_BASE + size as u64 - 8), Some(0xfeed_face_dead_beef));
+        assert_eq!(mem.discard_range(RAM_BASE, size), Some(size));
     }
 }

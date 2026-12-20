@@ -612,3 +612,169 @@ fn hostfwd_udp_roundtrip() {
     let (n, _) = host_sock.recv_from(&mut buf).expect("expected UDP reply on host");
     assert_eq!(&buf[..n], b"pong-udp-host");
 }
+
+#[test]
+fn kosm_net_batched_tx_rx_throughput_and_o1_idle_conn_dispatch() {
+    const IDLE_CONNS: usize = 16;
+    const PAYLOAD_BYTES: usize = 1024 * 1024; // 1 MiB active stream echo
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop_idle = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop_idle);
+
+    let server = thread::spawn(move || {
+        let mut idle_streams = Vec::with_capacity(IDLE_CONNS);
+        for _ in 0..IDLE_CONNS {
+            let (s, _) = listener.accept().unwrap();
+            idle_streams.push(s);
+        }
+        let (mut active, _) = listener.accept().unwrap();
+        active.set_nodelay(true).unwrap();
+        let mut buf = vec![0u8; 65_536];
+        let mut echoed = 0usize;
+        while echoed < PAYLOAD_BYTES {
+            let n = active.read(&mut buf).unwrap();
+            assert!(n > 0, "unexpected EOF on active stream after {echoed} bytes");
+            active.write_all(&buf[..n]).unwrap();
+            echoed += n;
+        }
+        while !stop_srv.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        drop(idle_streams);
+    });
+
+    let dir = TempDir::new("batched_o1_net");
+    let cfg = NetConfig { host_loopback: true, num_queues: 2, ..NetConfig::default() };
+    let guest_mac = EthernetAddress(cfg.mac);
+    let svc = NetService::start(dir.path(), &cfg, Arc::new(HostCallbacks::default())).unwrap();
+    let mut shm = GuestShm::map(svc.shm_fd());
+
+    let mut gdev =
+        GuestSmolDevice { mtu: cfg.mtu as usize, rx_queue: VecDeque::new(), tx_queue: VecDeque::new() };
+    let t0 = Instant::now();
+    let mut giface = Interface::new(
+        IfaceConfig::new(HardwareAddress::Ethernet(guest_mac)),
+        &mut gdev,
+        SmolInstant::from_micros(0),
+    );
+    giface.update_ip_addrs(|a| {
+        a.push(IpCidr::new(IpAddress::Ipv4(GUEST_IPV4), 24)).unwrap();
+    });
+    gdev.rx_queue.push_back(build_arp_reply(GW_MAC, GW_IPV4, guest_mac, GUEST_IPV4).to_vec());
+
+    let mut gsockets = SocketSet::new(Vec::new());
+    let mut idle_handles = Vec::with_capacity(IDLE_CONNS);
+    for i in 0..IDLE_CONNS {
+        let mut s = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+        );
+        s.connect(giface.context(), IpEndpoint::new(IpAddress::Ipv4(GW_IPV4), port), 46_000 + i as u16)
+            .unwrap();
+        idle_handles.push(gsockets.add(s));
+    }
+
+    let drive = |giface: &mut Interface,
+                 gdev: &mut GuestSmolDevice,
+                 gsockets: &mut SocketSet<'static>,
+                 shm: &mut GuestShm,
+                 svc: &NetService| {
+        while let Some((_, pkt, _)) = shm.try_recv_rx(svc) {
+            gdev.rx_queue.push_back(pkt);
+        }
+        let now = SmolInstant::from_micros(t0.elapsed().as_micros() as i64);
+        let _ = giface.poll(now, gdev, gsockets);
+        let _ = giface.poll_egress(now, gdev, gsockets);
+        while let Some(pkt) = gdev.tx_queue.pop_front() {
+            if !shm.send_tx(svc, 0, &pkt, 0, 0) {
+                gdev.tx_queue.push_front(pkt);
+                break;
+            }
+        }
+    };
+
+    // Wait until all 16 idle TCP connections are fully established.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !idle_handles.iter().all(|&h| gsockets.get::<tcp::Socket>(h).state() == TcpState::Established) {
+        assert!(Instant::now() < deadline, "idle TCP connections did not establish");
+        drive(&mut giface, &mut gdev, &mut gsockets, &mut shm, &svc);
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // Open the 1 active streaming TCP connection with 256 KiB buffers.
+    let mut active_sock = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0u8; 256 * 1024]),
+        tcp::SocketBuffer::new(vec![0u8; 256 * 1024]),
+    );
+    active_sock.set_nagle_enabled(false);
+    active_sock.set_ack_delay(None);
+    active_sock.connect(giface.context(), IpEndpoint::new(IpAddress::Ipv4(GW_IPV4), port), 46_100).unwrap();
+    let active_h = gsockets.add(active_sock);
+
+    while gsockets.get::<tcp::Socket>(active_h).state() != TcpState::Established {
+        assert!(Instant::now() < deadline, "active TCP connection did not establish");
+        drive(&mut giface, &mut gdev, &mut gsockets, &mut shm, &svc);
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // Snapshot counters once all 17 sockets are established and settled.
+    thread::sleep(Duration::from_millis(10));
+    let pumps_before = svc.tcp_pump_count();
+    let polls_before = svc.smol_poll_count();
+
+    let payload: Vec<u8> =
+        (0..PAYLOAD_BYTES).map(|i| ((i.wrapping_mul(29) ^ (i >> 7)) & 0xff) as u8).collect();
+    let mut sent = 0usize;
+    let mut recvd = Vec::with_capacity(PAYLOAD_BYTES);
+    let stream_start = Instant::now();
+    let stream_deadline = stream_start + Duration::from_secs(10);
+
+    while recvd.len() < PAYLOAD_BYTES {
+        assert!(Instant::now() < stream_deadline, "1 MiB echo timed out at {}/{PAYLOAD_BYTES}", recvd.len());
+        drive(&mut giface, &mut gdev, &mut gsockets, &mut shm, &svc);
+        let sock = gsockets.get_mut::<tcp::Socket>(active_h);
+        while sent < PAYLOAD_BYTES && sock.can_send() {
+            let chunk = (PAYLOAD_BYTES - sent).min(65_536);
+            let n = sock.send_slice(&payload[sent..sent + chunk]).unwrap();
+            if n == 0 {
+                break;
+            }
+            sent += n;
+        }
+        while sock.can_recv() {
+            let mut got = 0usize;
+            let _ = sock.recv(|b| {
+                recvd.extend_from_slice(b);
+                got = b.len();
+                (got, ())
+            });
+            if got == 0 {
+                break;
+            }
+        }
+        let now = SmolInstant::from_micros(t0.elapsed().as_micros() as i64);
+        let _ = giface.poll_egress(now, &mut gdev, &mut gsockets);
+        while let Some(pkt) = gdev.tx_queue.pop_front() {
+            if !shm.send_tx(&svc, 0, &pkt, 0, 0) {
+                gdev.tx_queue.push_front(pkt);
+                break;
+            }
+        }
+    }
+    assert_eq!(recvd, payload, "1 MiB batched echo payload mismatch");
+
+    let pumps_delta = svc.tcp_pump_count() - pumps_before;
+    let polls_delta = svc.smol_poll_count() - polls_before;
+    assert!(polls_delta > 0 && pumps_delta > 0);
+    // O(1) dispatch proof: with 16 idle connections + 1 active connection, an O(N) scan
+    // would execute >= 17 * polls_delta pumps; O(1) kevent dispatch pumps at most ~1 per poll!
+    assert!(
+        pumps_delta <= polls_delta * 2 + 16,
+        "O(1) dispatch violated: pumps_delta={pumps_delta} vs polls_delta={polls_delta} with {IDLE_CONNS} idle conns"
+    );
+
+    stop_idle.store(true, Ordering::Release);
+    server.join().unwrap();
+}

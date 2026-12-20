@@ -642,9 +642,9 @@ fn pci_slot_plan_never_collides_with_any_pvg_slot_in_1_to_31() {
             code_path: PathBuf::from("/fw/code.fd"),
             vars_path: PathBuf::from("/vm/vars.fd"),
             disks: vec![
-                PathBuf::from("/vm/d0.img"),
-                PathBuf::from("/vm/d1.img"),
-                PathBuf::from("/vm/d2.img"),
+                DiskSpec::from_path(PathBuf::from("/vm/d0.img")),
+                DiskSpec::from_path(PathBuf::from("/vm/d1.img")),
+                DiskSpec::from_path(PathBuf::from("/vm/d2.img")),
             ],
             ram_swap_mb: 512,
             balloon: true,

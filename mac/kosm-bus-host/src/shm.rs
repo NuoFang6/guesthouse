@@ -13,7 +13,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 pub(crate) fn c_path(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes())
@@ -603,9 +603,14 @@ impl Drop for WakeFifo {
 }
 
 /// Non-blocking `CLOEXEC` pipe pair used for doorbell kicks, VDEC IRQs, and thread shutdown.
+///
+/// Coalesces concurrent/burst [`PipePair::kick`] calls with a Dekker-ordered `pending` flag
+/// cleared by [`PipePair::drain`] after emptying the pipe and before the consumer re-checks
+/// shared ring state, eliminating redundant `libc::write` syscalls with zero lost wakeups.
 pub struct PipePair {
     read_end: OwnedFd,
     write_end: OwnedFd,
+    pending: AtomicBool,
 }
 
 impl PipePair {
@@ -624,7 +629,7 @@ impl PipePair {
         set_nonblock(read_end.as_raw_fd())?;
         set_nonblock(write_end.as_raw_fd())?;
         set_nosigpipe(write_end.as_raw_fd())?;
-        Ok(Self { read_end, write_end })
+        Ok(Self { read_end, write_end, pending: AtomicBool::new(false) })
     }
 
     #[inline]
@@ -645,12 +650,17 @@ impl PipePair {
 
     #[inline]
     pub fn kick(&self) {
-        write_wake_byte(self.write_end.as_raw_fd(), 1);
+        if !self.pending.swap(true, Ordering::SeqCst) {
+            write_wake_byte(self.write_end.as_raw_fd(), 1);
+        }
     }
 
-    /// Drains all queued wake bytes from the read end. Returns `true` if >= 1 byte was read.
+    /// Drains all queued wake bytes from the read end and clears the coalescing flag before
+    /// the caller re-checks ring state. Returns `true` if any wake was observed.
     pub fn drain(&self) -> bool {
-        drain_pipe_fd(self.read_end.as_raw_fd()).0
+        let got = drain_pipe_fd(self.read_end.as_raw_fd()).0;
+        let was_pending = self.pending.swap(false, Ordering::SeqCst);
+        got || was_pending
     }
 }
 
@@ -909,5 +919,67 @@ impl Kqueue {
             }
             return Err(err);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn pipe_pair_coalesces_rapid_kicks_and_never_loses_wakeups() {
+        let pipe = PipePair::new().unwrap();
+        for _ in 0..1000 {
+            pipe.kick();
+        }
+        // 1000 rapid kicks must write only a single wake byte to the pipe.
+        let mut raw = [0u8; 64];
+        // SAFETY: reading from valid non-blocking pipe read end.
+        let n = unsafe { libc::read(pipe.read_fd(), raw.as_mut_ptr().cast(), raw.len()) };
+        assert_eq!(n, 1, "1000 rapid kicks should coalesce to 1 byte in pipe, got {n}");
+        assert!(pipe.drain());
+        assert!(!pipe.drain());
+
+        // Subsequent kick after drain writes a fresh byte immediately.
+        pipe.kick();
+        let n2 = unsafe { libc::read(pipe.read_fd(), raw.as_mut_ptr().cast(), raw.len()) };
+        assert_eq!(n2, 1);
+        assert!(pipe.drain());
+
+        // Concurrent producer/consumer stress with kqueue blocking: zero lost wakeups.
+        const TARGET: u64 = 5_000;
+        let shared_pipe = Arc::new(PipePair::new().unwrap());
+        let counter = Arc::new(AtomicU64::new(0));
+        let p_pipe = Arc::clone(&shared_pipe);
+        let p_cnt = Arc::clone(&counter);
+        let producer = thread::spawn(move || {
+            for i in 1..=TARGET {
+                p_cnt.store(i, Ordering::Release);
+                p_pipe.kick();
+                if i % 64 == 0 {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let kq = Kqueue::new().unwrap();
+        kq.add_read(shared_pipe.read_fd(), 1).unwrap();
+        // SAFETY: zeroed kevent output slot.
+        let mut ev = [unsafe { std::mem::zeroed::<libc::kevent>() }; 4];
+        let mut wakes = 0u64;
+        loop {
+            shared_pipe.drain();
+            if counter.load(Ordering::Acquire) >= TARGET {
+                break;
+            }
+            let n = kq.wait(&mut ev).unwrap();
+            assert!(n >= 1);
+            wakes += 1;
+        }
+        producer.join().unwrap();
+        assert_eq!(counter.load(Ordering::Acquire), TARGET);
+        assert!(wakes <= TARGET, "unexpected wake count {wakes}");
     }
 }

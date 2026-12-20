@@ -2,7 +2,7 @@
 //! `smoltcp 0.14` device adapter backed by BAR 4 SHM rings and interface/socket builders.
 
 use crate::net::dhcp_dns::{ETH_HLEN, GW_IPV4, GW_IPV6_LL, GW_IPV6_ULA, GW_MAC};
-use crate::net::ring::NetRingSet;
+use crate::net::ring::NetRxRings;
 use smoltcp::iface::{Config as IfaceConfig, Interface};
 use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
@@ -11,8 +11,8 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
 use std::collections::VecDeque;
 use std::net::IpAddr;
 
-/// Maximum pooled reusable ingress buffers (zero malloc on hot path).
-pub(super) const BUF_POOL_CAP: usize = 128;
+/// Maximum pooled reusable ingress buffers (matches `MAX_BATCH_SEGMENTS` for zero allocs).
+pub(super) const BUF_POOL_CAP: usize = 256;
 
 /// Maximum deferred egress frames when guest RX ring is temporarily full.
 const DEFERRED_EGRESS_CAP: usize = 64;
@@ -22,21 +22,49 @@ const DEFERRED_EGRESS_CAP: usize = 64;
 // ---------------------------------------------------------------------------
 
 pub(super) struct EgressSink {
-    pub(super) rings: NetRingSet,
+    pub(super) rings: NetRxRings,
     scratch: Vec<u8>,
     pub(super) deferred: VecDeque<Vec<u8>>,
+    deferred_pool: Vec<Vec<u8>>,
 }
 
 impl EgressSink {
-    fn new(rings: NetRingSet) -> Self {
-        Self { rings, scratch: vec![0u8; 65_568], deferred: VecDeque::new() }
+    fn new(rings: NetRxRings) -> Self {
+        Self {
+            rings,
+            scratch: vec![0u8; 65_568],
+            deferred: VecDeque::with_capacity(DEFERRED_EGRESS_CAP),
+            deferred_pool: Vec::with_capacity(DEFERRED_EGRESS_CAP),
+        }
+    }
+
+    fn push_deferred(&mut self, frame: &[u8]) {
+        if self.deferred.len() >= DEFERRED_EGRESS_CAP {
+            return;
+        }
+        let mut buf = self.deferred_pool.pop().unwrap_or_else(|| Vec::with_capacity(frame.len()));
+        buf.clear();
+        buf.extend_from_slice(frame);
+        self.deferred.push_back(buf);
+    }
+
+    pub(super) fn clear_deferred(&mut self) {
+        while let Some(buf) = self.deferred.pop_front() {
+            if self.deferred_pool.len() < DEFERRED_EGRESS_CAP {
+                self.deferred_pool.push(buf);
+            }
+        }
     }
 
     pub(super) fn drain_deferred(&mut self) {
         while let Some(front) = self.deferred.front() {
             let q = self.rings.select_rx_queue(front);
             if self.rings.push_rx(q, front).is_ok() {
-                self.deferred.pop_front();
+                if let Some(buf) = self.deferred.pop_front()
+                    && self.deferred_pool.len() < DEFERRED_EGRESS_CAP
+                {
+                    self.deferred_pool.push(buf);
+                }
             } else {
                 break;
             }
@@ -65,9 +93,7 @@ impl EgressSink {
                 return;
             }
         }
-        if self.deferred.len() < DEFERRED_EGRESS_CAP {
-            self.deferred.push_back(frame.to_vec());
-        }
+        self.push_deferred(frame);
     }
 }
 
@@ -80,13 +106,13 @@ pub(super) struct SmolShmDevice {
 }
 
 impl SmolShmDevice {
-    pub(super) fn new(mtu: usize, rings: NetRingSet) -> Self {
+    pub(super) fn new(mtu: usize, rx_rings: NetRxRings) -> Self {
         Self {
             mtu,
             current_rx: Vec::new(),
-            ingress: VecDeque::new(),
+            ingress: VecDeque::with_capacity(BUF_POOL_CAP),
             buf_pool: Vec::with_capacity(BUF_POOL_CAP),
-            tx_sink: EgressSink::new(rings),
+            tx_sink: EgressSink::new(rx_rings),
         }
     }
 
@@ -136,14 +162,16 @@ impl TxToken for SmolTxToken<'_> {
         if !self.sink.deferred.is_empty() {
             self.sink.drain_deferred();
         }
-        if self.sink.deferred.is_empty() {
-            if self.sink.rings.push_rx(q, &self.sink.scratch[..len]).is_err()
-                && self.sink.deferred.len() < DEFERRED_EGRESS_CAP
-            {
-                self.sink.deferred.push_back(self.sink.scratch[..len].to_vec());
-            }
-        } else if self.sink.deferred.len() < DEFERRED_EGRESS_CAP {
-            self.sink.deferred.push_back(self.sink.scratch[..len].to_vec());
+        let need_defer = if self.sink.deferred.is_empty() {
+            self.sink.rings.push_rx(q, &self.sink.scratch[..len]).is_err()
+        } else {
+            true
+        };
+        if need_defer && self.sink.deferred.len() < DEFERRED_EGRESS_CAP {
+            let mut buf = self.sink.deferred_pool.pop().unwrap_or_else(|| Vec::with_capacity(len));
+            buf.clear();
+            buf.extend_from_slice(&self.sink.scratch[..len]);
+            self.sink.deferred.push_back(buf);
         }
         res
     }
@@ -220,7 +248,7 @@ pub(super) fn new_smoltcp_tcp_socket(buf_size: usize) -> tcp::Socket<'static> {
     sock.set_nagle_enabled(false);
     sock.set_ack_delay(None);
     sock.set_timeout(Some(SmolDuration::from_secs(120)));
-    sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
+    sock.set_keep_alive(Some(SmolDuration::from_secs(120)));
     sock
 }
 

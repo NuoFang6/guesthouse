@@ -2,7 +2,6 @@
 //! Guest TX ring batch draining and L2/IPv4/IPv6 frame classification & dispatch.
 
 use super::NetEngine;
-use super::smol::BUF_POOL_CAP;
 use super::sockets::TcpTarget;
 use super::tcp::TcpFourTuple;
 use crate::net::dhcp_dns::{
@@ -18,49 +17,40 @@ use std::sync::atomic::Ordering;
 
 impl NetEngine {
     pub(crate) fn drain_guest_tx_batch(&mut self) -> usize {
-        // Temporarily swap scratch vectors out so `drain_tx` closure can borrow `&mut self`.
+        // Move independent TX rings & reusable scratch buffers onto stack for zero-copy
+        // direct dispatch into `self.process_guest_frame()` (eliminates intermediate `Vec<Vec<u8>>`).
+        let mut tx_rings = self.tx_rings.take().expect("tx_rings present");
         let mut tx_scratch = std::mem::take(&mut self.tx_scratch);
         let mut seg_scratch = std::mem::take(&mut self.seg_scratch);
-        let mut frames: Vec<Vec<u8>> = Vec::new();
-        let mut pool = std::mem::take(&mut self.dev.buf_pool);
-        let stats = &self.stats;
+        let mut batch_segments = 0usize;
 
-        let (drained, hit_stop) = self.dev.tx_sink.rings.drain_tx(&mut tx_scratch, |frame, meta| {
+        let (drained, hit_stop) = tx_rings.drain_tx(&mut tx_scratch, |frame, meta| {
             let needed = match validate_gso_segment_count(frame, meta) {
                 Ok(n) => n,
                 Err(_) => {
-                    stats.gso_drops.fetch_add(1, Ordering::Relaxed);
+                    self.stats.gso_drops.fetch_add(1, Ordering::Relaxed);
                     return TxDrainAction::DropInvalid;
                 }
             };
-            if !frames.is_empty() && frames.len().saturating_add(needed) > MAX_BATCH_SEGMENTS {
+            if batch_segments > 0 && batch_segments.saturating_add(needed) > MAX_BATCH_SEGMENTS {
                 return TxDrainAction::StopBatch;
             }
             if segment_gso_frame(frame, meta, &mut seg_scratch, |seg| {
-                let mut b = pool.pop().unwrap_or_else(|| Vec::with_capacity(seg.len()));
-                b.clear();
-                b.extend_from_slice(seg);
-                frames.push(b);
+                batch_segments += 1;
+                self.process_guest_frame(seg);
             })
             .is_err()
             {
-                stats.gso_drops.fetch_add(1, Ordering::Relaxed);
+                self.stats.gso_drops.fetch_add(1, Ordering::Relaxed);
                 return TxDrainAction::DropInvalid;
             }
             TxDrainAction::Consumed
         });
 
-        self.dev.buf_pool = pool;
+        self.tx_rings = Some(tx_rings);
         self.tx_scratch = tx_scratch;
         self.seg_scratch = seg_scratch;
         self.tx_batch_truncated = hit_stop;
-
-        for frame in frames {
-            self.process_guest_frame(&frame);
-            if self.dev.buf_pool.len() < BUF_POOL_CAP {
-                self.dev.buf_pool.push(frame);
-            }
-        }
         drained
     }
 
@@ -180,8 +170,9 @@ impl NetEngine {
                 };
 
                 // Existing connection (including hostfwd from 10.0.2.2) always passes.
-                if self.tcp_tuples.contains_key(&tuple) {
-                    self.feed_tcp_into_smoltcp(frame);
+                if let Some(&id) = self.tcp_tuples.get(&tuple) {
+                    self.mark_tcp_ready(id);
+                    self.enqueue_tcp_ingress(frame);
                     return;
                 }
 
@@ -338,8 +329,9 @@ impl NetEngine {
                     remote_ip: IpAddr::V6(dst_ip),
                     remote_port: dst_port,
                 };
-                if self.tcp_tuples.contains_key(&tuple) {
-                    self.feed_tcp_into_smoltcp(frame);
+                if let Some(&id) = self.tcp_tuples.get(&tuple) {
+                    self.mark_tcp_ready(id);
+                    self.enqueue_tcp_ingress(frame);
                     return;
                 }
                 if dst_ip == DNS_IPV6_ULA && dst_port == DNS_PORT {

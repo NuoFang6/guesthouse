@@ -20,12 +20,14 @@ mod regs;
 use std::io as std_io;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
+use io::{IoScratch, NvmeIoJob, create_nvme_pool};
 use queues::{
-    AdminWake, AdminWorkerSlot, CompletionQueue, CqePayload, DoorbellSnapshot, DoorbellTable, IrqCoordinator,
+    AdminWake, AdminWorkerSlot, CoalescingConfig, CompletionQueue, CqePayload, DoorbellSnapshot,
+    DoorbellTable, IrqCoordinator,
 };
 use regs::*;
 
@@ -35,6 +37,8 @@ use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevi
 use crate::pci::msix::{MSIX_CAP_SIZE, MsixState};
 use crate::traits::IrqSink;
 use crate::virtio::blk::BlockBackend;
+use crate::virtio::blk::backend::IoCounters;
+use crate::virtio::blk::pool::BoundedIoPool;
 
 /// Maximum Admin SQ commands drained synchronously on a single vCPU MMIO doorbell trap before
 /// offloading the remainder to the lazy `nvme-admin` worker thread (`SEC-VMM-22`).
@@ -84,8 +88,10 @@ struct NvmeCore {
     mem: Arc<GuestMemory>,
     msix: Arc<MsixState>,
     irq: Arc<IrqCoordinator>,
-    rd_bytes: Arc<AtomicU64>,
-    wr_bytes: Arc<AtomicU64>,
+    counters: Arc<IoCounters>,
+    vwc_enabled: Arc<AtomicBool>,
+    coalescing: Arc<CoalescingConfig>,
+    io_pool: Arc<BoundedIoPool<NvmeIoJob, IoScratch>>,
     /// Serializes Admin queue execution and queue table mutations.
     admin_lock: Mutex<()>,
     admin_sq_pending: AtomicBool,
@@ -133,6 +139,8 @@ impl NvmePci {
         #[cfg(not(test))]
         let doorbells = DoorbellTable::new();
 
+        let vwc_present = backend.writeback();
+        let io_pool = create_nvme_pool(&cfg.serial);
         let core = Arc::new(NvmeCore {
             bdf: cfg.bdf,
             serial: cfg.serial,
@@ -141,13 +149,15 @@ impl NvmePci {
             mem,
             msix,
             irq,
-            rd_bytes: Arc::new(AtomicU64::new(0)),
-            wr_bytes: Arc::new(AtomicU64::new(0)),
+            counters: Arc::new(IoCounters::new()),
+            vwc_enabled: Arc::new(AtomicBool::new(vwc_present)),
+            coalescing: Arc::new(CoalescingConfig::new()),
+            io_pool,
             admin_lock: Mutex::new(()),
             admin_sq_pending: AtomicBool::new(false),
             admin_wake: Arc::new(AdminWake::new()),
             admin_worker: Mutex::new(AdminWorkerSlot { closing: false, handle: None }),
-            ctrl: Mutex::new(CtrlState::new()),
+            ctrl: Mutex::new(CtrlState::new(vwc_present)),
             doorbells: RwLock::new(doorbells),
             doorbell_snap: SnapshotCell::new(initial_snap),
         });
@@ -157,16 +167,17 @@ impl NvmePci {
 
     /// Cumulative guest bytes read via NVMe I/O Read commands.
     pub fn rd_bytes(&self) -> u64 {
-        self.core.rd_bytes.load(Ordering::Relaxed)
+        self.core.counters.rd_bytes()
     }
 
     /// Cumulative guest bytes written via NVMe I/O Write commands.
     pub fn wr_bytes(&self) -> u64 {
-        self.core.wr_bytes.load(Ordering::Relaxed)
+        self.core.counters.wr_bytes()
     }
 
     /// Flush the underlying block backend synchronously.
     pub fn sync(&self) -> std_io::Result<()> {
+        self.core.io_pool.wait_pending_writes();
         self.core.backend.flush()
     }
 
@@ -190,6 +201,7 @@ impl NvmePci {
         let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
         let handles = self.teardown_queues_locked(false);
         join_workers(handles);
+        self.core.io_pool.shutdown();
         let _ = self.core.backend.flush();
         self.core.irq.reset_intx();
     }
@@ -219,13 +231,17 @@ impl NvmePci {
             }
             db.publish_snapshot(&self.core.doorbell_snap);
         }
+        self.core.io_pool.wake_submitters();
         self.core.admin_sq_pending.store(false, Ordering::Release);
+        let vwc_present = self.core.backend.writeback();
+        self.core.vwc_enabled.store(vwc_present, Ordering::Release);
+        self.core.coalescing.reset();
         {
             let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
             st.admin_sq = None;
             st.qs_created = false;
             st.outstanding_aers.clear();
-            st.features = NvmeFeatures::default();
+            st.features = NvmeFeatures::with_vwc(vwc_present);
             st.csts = 0;
             if clear_admin_regs {
                 st.cc = 0;
@@ -244,9 +260,15 @@ impl NvmePci {
         let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
         let handles = self.teardown_queues_locked(true);
         join_workers(handles);
+        self.core.io_pool.shutdown();
         *self.pci_cfg.lock().unwrap_or_else(|e| e.into_inner()) = PciConfigRegs::default();
         self.core.msix.reset();
         self.core.irq.reset_intx();
+    }
+
+    #[cfg(test)]
+    fn active_pool_threads(&self) -> usize {
+        self.core.io_pool.active_worker_count()
     }
 
     #[cfg(test)]
@@ -416,6 +438,7 @@ impl NvmePci {
         let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         if do_shutdown {
+            self.core.io_pool.wait_pending_writes();
             let _ = self.core.backend.flush();
             let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
             st.csts = (st.csts & !CSTS_SHST_MASK) | CSTS_SHST_COMPLETE;
@@ -427,6 +450,7 @@ impl NvmePci {
         if do_reset {
             let handles = self.teardown_queues_locked(false);
             join_workers(handles);
+            self.core.io_pool.shutdown();
             self.core.irq.reset_intx();
             return;
         }
@@ -475,7 +499,8 @@ impl NvmePci {
             return;
         }
 
-        let admin_cq = Arc::new(CompletionQueue::new(0, acq, acq_entries, 0, true));
+        let admin_cq =
+            Arc::new(CompletionQueue::new(0, acq, acq_entries, 0, true, Arc::clone(&self.core.coalescing)));
         {
             let mut db = self.core.doorbells.write().unwrap_or_else(|e| e.into_inner());
             db.cqs[0] = Some(admin_cq);
@@ -702,6 +727,7 @@ impl Drop for NvmePci {
         let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
         let handles = self.teardown_queues_locked(false);
         join_workers(handles);
+        self.core.io_pool.shutdown();
         self.core.irq.reset_intx();
     }
 }
@@ -772,6 +798,7 @@ impl PciDevice for NvmePci {
             let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
             let handles = self.teardown_queues_locked(true);
             join_workers(handles);
+            self.core.io_pool.shutdown();
             self.core.irq.reset_intx();
         }
     }
@@ -842,3 +869,5 @@ fn join_workers(handles: Vec<JoinHandle<()>>) {
 mod tests;
 #[cfg(test)]
 mod tests_io;
+#[cfg(test)]
+mod tests_perf;

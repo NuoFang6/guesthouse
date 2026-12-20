@@ -118,6 +118,24 @@ pub struct AccelStats {
     pub vcpus: Vec<VcpuAccelStats>,
 }
 
+/// Host-to-guest input event accepted by `{"op": "send_input"}` on `<run_dir>/vmm.sock`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmmInputEvent {
+    /// Keyboard key press/release using a Linux evdev `KEY_*` code (`1..=767`).
+    Key { code: u16, down: bool },
+    /// Pointer button press/release using a canonical Kosm-Input button code
+    /// (`0 = left, 1 = middle, 2 = right, 3 = wheel_up, 4 = wheel_down, 5 = side, 6 = extra, 7 = wheel_left, 8 = wheel_right`).
+    Button { code: u32, down: bool },
+    /// Relative mouse motion on axis (`0 = X, 1 = Y`).
+    Rel { axis: u32, value: i32 },
+    /// Absolute tablet position (`0..=32767`) on axis (`0 = X, 1 = Y`).
+    Abs { axis: u32, value: i32 },
+    /// Scroll wheel notch delta on axis (`0 = vertical [+up/-down], 1 = horizontal [+right/-left]`).
+    Wheel { axis: u32, value: i32 },
+    /// Explicit synchronization barrier (`SYN_REPORT`).
+    Sync,
+}
+
 /// Control surface invoked by the `<run_dir>/vmm.sock` JSON RPC server.
 pub trait VmControlTarget: Send + Sync {
     /// Query current VM execution state.
@@ -140,6 +158,11 @@ pub trait VmControlTarget: Send + Sync {
 
     /// Inject a key press/release by QEMU qcode name (e.g. `"spc"`, `"ret"`).
     fn send_key(&self, qcode: &str) -> Result<(), String>;
+
+    /// Inject a batch of structured input events (`send_input` RPC).
+    fn send_input(&self, _events: &[VmmInputEvent]) -> Result<(), String> {
+        Err("input device is not attached".to_string())
+    }
 
     /// Read cumulative block device statistics.
     fn block_stats(&self) -> BlockStats;

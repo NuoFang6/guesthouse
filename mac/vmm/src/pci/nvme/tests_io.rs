@@ -390,12 +390,18 @@ fn lock_free_io_cq_head_update_wakes_blocked_worker_without_lost_wakeups() {
         // Ring SQ1 tail doorbell once for all 16 commands -> overflows 3-slot CQ immediately.
         h.reg_write(REG_DOORBELL_BASE + 8, 4, u64::from(sq_tail));
 
-        for i in 0..16u32 {
-            let expected_cid = (wave * 16 + i + 1) as u16;
+        // Parallel pool workers may complete commands within a wave in any NVMe-valid order;
+        // verify all 16 unique CIDs in the wave complete exactly once with NVME_SUCCESS.
+        let mut seen = [false; 16];
+        for _ in 0..16u32 {
             let (cid, _, status) = h.reap_cqe(IO_CQ1_GPA, 1, &mut cq_head, &mut cq_phase, 4);
-            assert_eq!(cid, expected_cid);
             assert_eq!(status, NVME_SUCCESS);
+            let base = (wave * 16 + 1) as u16;
+            let idx = usize::from(cid.checked_sub(base).expect("CID in current wave"));
+            assert!(idx < 16 && !seen[idx], "duplicate or out-of-range CID {cid} in wave {wave}");
+            seen[idx] = true;
         }
+        assert!(seen.iter().all(|&s| s));
     }
 
     // Spot-check the first and last written blocks via IO_READ to confirm scratch reuse integrity.

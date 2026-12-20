@@ -38,6 +38,193 @@ const IDENT_DEVICE: u16 = 0x0018;
 const STATUS_READY: u8 = 0x80;
 const STATUS_ERASE_ERR: u8 = 0x20;
 const STATUS_PROG_ERR: u8 = 0x10;
+const SPARSE_BLOCK_SIZE: usize = 64 * 1024; // 64 KiB lazy NVRAM block (1024 slots for 64 MiB)
+const UNIFORM_IO_CHUNK: usize = 16 * 1024;
+
+#[inline]
+fn is_all_byte(buf: &[u8], byte: u8) -> bool {
+    let word = u64::from_ne_bytes([byte; 8]);
+    // SAFETY: aligning a byte slice to `u64` always produces valid prefix/middle/suffix slices.
+    let (prefix, words, suffix) = unsafe { buf.align_to::<u64>() };
+    prefix.iter().all(|&b| b == byte) && words.iter().all(|&w| w == word) && suffix.iter().all(|&b| b == byte)
+}
+
+fn write_uniform_file_range(file: &File, mut offset: u64, end: u64, byte: u8) -> io::Result<()> {
+    let chunk = [byte; UNIFORM_IO_CHUNK];
+    while offset < end {
+        let take = ((end - offset) as usize).min(chunk.len());
+        file.write_all_at(&chunk[..take], offset)?;
+        offset += take as u64;
+    }
+    Ok(())
+}
+
+/// Representation of a 64 KiB NOR flash block.
+///
+/// Real EDK2 `vars.fd` images (64 MiB) typically contain ~63 MiB of all-`0x00` padding plus
+/// erased all-`0xFF` sectors and only a few hundred KiB of active EFI variable blocks.
+/// Tracking both uniform fill values avoids allocating heap pages for unused NVRAM.
+#[derive(Clone)]
+enum SparseBlock {
+    AllZero,
+    AllFf,
+    Data(Box<[u8; SPARSE_BLOCK_SIZE]>),
+}
+
+/// Sparse 64 KiB block-backed NOR flash storage: uniform `0x00` and `0xFF` blocks hold zero heap.
+struct SparseFlashStorage {
+    blocks: Vec<SparseBlock>,
+    len: usize,
+}
+
+impl SparseFlashStorage {
+    fn new_erased(len: usize) -> Self {
+        Self { blocks: vec![SparseBlock::AllFf; len.div_ceil(SPARSE_BLOCK_SIZE)], len }
+    }
+
+    fn load_from_file(file: &File, total_len: usize, readable_len: usize) -> io::Result<Self> {
+        let mut storage = Self::new_erased(total_len);
+        let mut buf = vec![0xffu8; SPARSE_BLOCK_SIZE];
+        let mut off = 0usize;
+        while off < readable_len {
+            let chunk = (readable_len - off).min(SPARSE_BLOCK_SIZE);
+            file.read_exact_at(&mut buf[..chunk], off as u64)?;
+            if chunk < SPARSE_BLOCK_SIZE {
+                buf[chunk..].fill(0xff);
+            }
+            let block = if is_all_byte(&buf, 0xff) {
+                SparseBlock::AllFf
+            } else if is_all_byte(&buf, 0x00) {
+                SparseBlock::AllZero
+            } else {
+                let mut blk = Box::new([0xffu8; SPARSE_BLOCK_SIZE]);
+                blk.copy_from_slice(&buf);
+                SparseBlock::Data(blk)
+            };
+            storage.blocks[off / SPARSE_BLOCK_SIZE] = block;
+            off += chunk;
+        }
+        Ok(storage)
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn allocated_blocks(&self) -> usize {
+        self.blocks.iter().filter(|b| matches!(b, SparseBlock::Data(_))).count()
+    }
+
+    fn read_le(&self, offset: u64, size: usize) -> u64 {
+        let size = size.min(8);
+        let Ok(off) = usize::try_from(offset) else {
+            return 0;
+        };
+        if size == 0 || off.checked_add(size).is_none_or(|end| end > self.len) {
+            return 0;
+        }
+        let mut tmp = [0u8; 8];
+        self.read_into(off, &mut tmp[..size]);
+        u64::from_le_bytes(tmp)
+    }
+
+    fn read_into(&self, mut offset: usize, mut dst: &mut [u8]) {
+        while !dst.is_empty() {
+            let (blk_idx, rel) = (offset / SPARSE_BLOCK_SIZE, offset % SPARSE_BLOCK_SIZE);
+            let take = dst.len().min(SPARSE_BLOCK_SIZE - rel);
+            match self.blocks[blk_idx] {
+                SparseBlock::Data(ref blk) => dst[..take].copy_from_slice(&blk[rel..rel + take]),
+                SparseBlock::AllFf => dst[..take].fill(0xff),
+                SparseBlock::AllZero => dst[..take].fill(0x00),
+            }
+            offset += take;
+            dst = &mut dst[take..];
+        }
+    }
+
+    fn write_slice(&mut self, mut offset: usize, mut src: &[u8]) {
+        while !src.is_empty() {
+            let (blk_idx, rel) = (offset / SPARSE_BLOCK_SIZE, offset % SPARSE_BLOCK_SIZE);
+            let take = src.len().min(SPARSE_BLOCK_SIZE - rel);
+            let chunk = &src[..take];
+            match self.blocks[blk_idx] {
+                SparseBlock::Data(ref mut blk) => {
+                    blk[rel..rel + take].copy_from_slice(chunk);
+                    if is_all_byte(chunk, 0xff) && is_all_byte(&blk[..], 0xff) {
+                        self.blocks[blk_idx] = SparseBlock::AllFf;
+                    } else if is_all_byte(chunk, 0x00) && is_all_byte(&blk[..], 0x00) {
+                        self.blocks[blk_idx] = SparseBlock::AllZero;
+                    }
+                }
+                SparseBlock::AllFf if is_all_byte(chunk, 0xff) => {}
+                SparseBlock::AllZero if is_all_byte(chunk, 0x00) => {}
+                SparseBlock::AllFf if rel == 0 && take == SPARSE_BLOCK_SIZE && is_all_byte(chunk, 0x00) => {
+                    self.blocks[blk_idx] = SparseBlock::AllZero;
+                }
+                SparseBlock::AllZero if rel == 0 && take == SPARSE_BLOCK_SIZE && is_all_byte(chunk, 0xff) => {
+                    self.blocks[blk_idx] = SparseBlock::AllFf;
+                }
+                SparseBlock::AllFf => {
+                    let mut blk = Box::new([0xffu8; SPARSE_BLOCK_SIZE]);
+                    blk[rel..rel + take].copy_from_slice(chunk);
+                    self.blocks[blk_idx] = SparseBlock::Data(blk);
+                }
+                SparseBlock::AllZero => {
+                    let mut blk = Box::new([0x00u8; SPARSE_BLOCK_SIZE]);
+                    blk[rel..rel + take].copy_from_slice(chunk);
+                    self.blocks[blk_idx] = SparseBlock::Data(blk);
+                }
+            }
+            offset += take;
+            src = &src[take..];
+        }
+    }
+
+    fn erase_range(&mut self, mut offset: usize, mut rem: usize) {
+        while rem > 0 {
+            let (blk_idx, rel) = (offset / SPARSE_BLOCK_SIZE, offset % SPARSE_BLOCK_SIZE);
+            let take = rem.min(SPARSE_BLOCK_SIZE - rel);
+            if rel == 0 && take == SPARSE_BLOCK_SIZE {
+                self.blocks[blk_idx] = SparseBlock::AllFf;
+            } else {
+                match self.blocks[blk_idx] {
+                    SparseBlock::AllFf => {}
+                    SparseBlock::AllZero => {
+                        let mut blk = Box::new([0x00u8; SPARSE_BLOCK_SIZE]);
+                        blk[rel..rel + take].fill(0xff);
+                        self.blocks[blk_idx] = SparseBlock::Data(blk);
+                    }
+                    SparseBlock::Data(ref mut blk) => {
+                        blk[rel..rel + take].fill(0xff);
+                        if is_all_byte(&blk[..], 0xff) {
+                            self.blocks[blk_idx] = SparseBlock::AllFf;
+                        }
+                    }
+                }
+            }
+            offset += take;
+            rem -= take;
+        }
+    }
+
+    fn persist_range(&self, file: &File, mut offset: usize, end: usize) -> io::Result<()> {
+        while offset < end {
+            let (blk_idx, rel) = (offset / SPARSE_BLOCK_SIZE, offset % SPARSE_BLOCK_SIZE);
+            let take = (end - offset).min(SPARSE_BLOCK_SIZE - rel);
+            match self.blocks[blk_idx] {
+                SparseBlock::Data(ref blk) => file.write_all_at(&blk[rel..rel + take], offset as u64)?,
+                SparseBlock::AllFf => {
+                    write_uniform_file_range(file, offset as u64, (offset + take) as u64, 0xff)?
+                }
+                SparseBlock::AllZero => {
+                    write_uniform_file_range(file, offset as u64, (offset + take) as u64, 0x00)?
+                }
+            }
+            offset += take;
+        }
+        Ok(())
+    }
+}
 
 /// Build the 0x52-byte Intel CFI query table matching QEMU `pflash_cfi01_fill_cfi_table`.
 fn build_cfi_table(num_blocks: usize, sector_len: usize) -> [u8; 0x52] {
@@ -339,7 +526,7 @@ pub struct PFlashNvram {
 }
 
 struct PFlashNvramInner {
-    storage: Vec<u8>,
+    storage: SparseFlashStorage,
     file: Option<File>,
     wcycle: u8,
     cmd: u8,
@@ -350,9 +537,10 @@ struct PFlashNvramInner {
 }
 
 impl PFlashNvram {
-    /// Open or create a persistent `vars.fd` backing file at `path` (resized to 64 MiB).
+    /// Open or create a persistent `vars.fd` backing file at `path` (resized to 64 MiB),
+    /// allocating host RAM only for 64 KiB blocks containing non-uniform (`!= 0x00`, `!= 0xFF`) data.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
         let cur_len = file.metadata()?.len();
         if cur_len > PFLASH1_SIZE {
             return Err(io::Error::new(
@@ -360,16 +548,11 @@ impl PFlashNvram {
                 format!("pflash1 file {cur_len} bytes exceeds 64 MiB"),
             ));
         }
-        let mut storage = vec![0xffu8; PFLASH1_SIZE as usize];
-        if cur_len > 0 {
-            file.read_exact(&mut storage[..cur_len as usize])?;
-        }
+        let storage = SparseFlashStorage::load_from_file(&file, PFLASH1_SIZE as usize, cur_len as usize)?;
         if cur_len < PFLASH1_SIZE {
             file.set_len(PFLASH1_SIZE)?;
-            if cur_len == 0 {
-                // Initialize brand-new NVRAM image to 0xFF (erased NOR flash state).
-                file.write_all_at(&storage, 0)?;
-            }
+            // Initialize newly extended NVRAM tail to 0xFF (erased NOR flash state).
+            write_uniform_file_range(&file, cur_len, PFLASH1_SIZE, 0xff)?;
         }
         Ok(Self::new_inner(storage, Some(file), PFLASH_SECTOR_SIZE))
     }
@@ -380,21 +563,22 @@ impl PFlashNvram {
         if size == 0 || sector_len == 0 || !size.is_multiple_of(sector_len) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pflash geometry"));
         }
-        let mut storage = vec![0xffu8; size];
-        if let Some(ref f) = file {
+        let storage = if let Some(ref f) = file {
             let cur_len = f.metadata()?.len() as usize;
             let to_read = cur_len.min(size);
-            if to_read > 0 {
-                f.read_exact_at(&mut storage[..to_read], 0)?;
-            }
+            let s = SparseFlashStorage::load_from_file(f, size, to_read)?;
             if cur_len < size {
                 f.set_len(size as u64)?;
+                write_uniform_file_range(f, cur_len as u64, size as u64, 0xff)?;
             }
-        }
+            s
+        } else {
+            SparseFlashStorage::new_erased(size)
+        };
         Ok(Self::new_inner(storage, file, sector_len))
     }
 
-    fn new_inner(storage: Vec<u8>, file: Option<File>, sector_len: usize) -> Self {
+    fn new_inner(storage: SparseFlashStorage, file: Option<File>, sector_len: usize) -> Self {
         let num_blocks = storage.len() / sector_len;
         Self {
             cfi_table: build_cfi_table(num_blocks, sector_len),
@@ -410,6 +594,11 @@ impl PFlashNvram {
                 blk_bytes: vec![0u8; WRITEBLOCK_SIZE],
             }),
         }
+    }
+
+    /// Number of 64 KiB sparse RAM blocks currently allocated (non-uniform blocks only).
+    pub fn allocated_blocks(&self) -> usize {
+        self.inner.lock().unwrap().storage.allocated_blocks()
     }
 
     /// Flush backing `vars.fd` to stable storage.
@@ -435,7 +624,7 @@ impl PFlashNvramInner {
     fn persist(&mut self, offset: usize, len: usize) {
         if let Some(ref f) = self.file {
             let end = offset.saturating_add(len).min(self.storage.len());
-            if offset < end && f.write_all_at(&self.storage[offset..end], offset as u64).is_err() {
+            if offset < end && self.storage.persist_range(f, offset, end).is_err() {
                 self.status |= STATUS_PROG_ERR;
             }
         }
@@ -462,7 +651,7 @@ impl PFlashNvramInner {
                 self.status |= STATUS_PROG_ERR;
                 return;
             }
-            self.storage[offset..offset + width].copy_from_slice(&bytes[..width]);
+            self.storage.write_slice(offset, &bytes[..width]);
         }
     }
 }
@@ -471,13 +660,13 @@ impl MmioDevice for PFlashNvram {
     fn read(&self, offset: u64, size: usize) -> u64 {
         let mut inner = self.inner.lock().unwrap();
         match inner.cmd {
-            0x00 => read_le_slice(&inner.storage, offset, size),
+            0x00 => inner.storage.read_le(offset, size),
             0x10 | 0x20 | 0x28 | 0x40 | 0x50 | 0x60 | 0x70 | 0xe8 => status_read(inner.status, size),
             0x90 => devid_query_read(offset, size),
             0x98 => cfi_query_read(&self.cfi_table, offset, size),
             _ => {
                 inner.set_read_array();
-                read_le_slice(&inner.storage, offset, size)
+                inner.storage.read_le(offset, size)
             }
         }
     }
@@ -537,7 +726,7 @@ impl MmioDevice for PFlashNvram {
                     if cmd == 0xd0 {
                         let sector_base = off & !(self.sector_len - 1);
                         if sector_base + self.sector_len <= inner.storage.len() {
-                            inner.storage[sector_base..sector_base + self.sector_len].fill(0xff);
+                            inner.storage.erase_range(sector_base, self.sector_len);
                             inner.persist(sector_base, self.sector_len);
                         } else {
                             inner.status |= STATUS_ERASE_ERR;
@@ -573,9 +762,7 @@ impl MmioDevice for PFlashNvram {
                     if inner.blk_offset.is_none() {
                         let blk_base = off & !(WRITEBLOCK_SIZE - 1);
                         if blk_base + WRITEBLOCK_SIZE <= inner.storage.len() {
-                            inner
-                                .blk_bytes
-                                .copy_from_slice(&inner.storage[blk_base..blk_base + WRITEBLOCK_SIZE]);
+                            inner.storage.read_into(blk_base, &mut inner.blk_bytes);
                             inner.blk_offset = Some(blk_base);
                         } else {
                             inner.status |= STATUS_PROG_ERR;
@@ -597,8 +784,7 @@ impl MmioDevice for PFlashNvram {
                 0xe8 => {
                     if cmd == 0xd0 && (inner.status & STATUS_PROG_ERR) == 0 {
                         if let Some(blk_base) = inner.blk_offset.take() {
-                            inner.storage[blk_base..blk_base + WRITEBLOCK_SIZE]
-                                .copy_from_slice(&inner.blk_bytes);
+                            inner.storage.write_slice(blk_base, &inner.blk_bytes);
                             inner.persist(blk_base, WRITEBLOCK_SIZE);
                         }
                         inner.status |= STATUS_READY;
@@ -702,98 +888,4 @@ fn status_read(status: u8, size: usize) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pflash1_cfi_query_devid_erase_single_and_buffered_program_persist() {
-        let dir = tempfile::tempdir().unwrap();
-        let vars_path = dir.path().join("vars.fd");
-        let file =
-            OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&vars_path).unwrap();
-
-        // Use 2 sectors (512 KiB) for fast unit testing with full 256 KiB sector geometry.
-        let bank_size = 2 * PFLASH_SECTOR_SIZE;
-        let flash = PFlashNvram::new_with_backing(bank_size, PFLASH_SECTOR_SIZE, Some(file)).unwrap();
-
-        // 1. CFI Query: Q / R / Y replicated across 2 x 16-bit interleaved chips.
-        flash.write(0, 4, 0x0098_0098);
-        assert_eq!(flash.read(0x10 * 4, 4), 0x0051_0051); // 'Q'
-        assert_eq!(flash.read(0x11 * 4, 4), 0x0052_0052); // 'R'
-        assert_eq!(flash.read(0x12 * 4, 4), 0x0059_0059); // 'Y'
-        assert_eq!(flash.read(0x13 * 4, 4), 0x0001_0001); // Intel command set
-        assert_eq!(flash.read(0x2A * 4, 4), 0x000B_000B); // write buffer shift
-        flash.write(0, 4, 0x00FF_00FF); // Back to Read Array
-
-        // 2. Device ID Query (0x90): 0x89 / 0x18.
-        flash.write(0, 4, 0x0090_0090);
-        assert_eq!(flash.read(0, 4), 0x0089_0089);
-        assert_eq!(flash.read(4, 4), 0x0018_0018);
-        flash.write(0, 4, 0x00FF_00FF);
-
-        // 3. Single Word Program (0x40) + Status Register read.
-        flash.write(0x100, 4, 0x0040_0040);
-        flash.write(0x100, 4, 0xdead_beef);
-        assert_eq!(flash.read(0, 4), 0x0080_0080); // Ready
-        flash.write(0, 4, 0x00FF_00FF);
-        assert_eq!(flash.read(0x100, 4), 0xdead_beef);
-
-        // 4. Buffered Program (0xE8) of 4 words (count = 3) + confirm (0xD0).
-        let base = 0x2000u64;
-        flash.write(base, 4, 0x00E8_00E8);
-        assert_eq!(flash.read(base, 4), 0x0080_0080);
-        flash.write(base, 4, 0x0003_0003); // 3 + 1 = 4 words
-        for i in 0..4u64 {
-            flash.write(base + i * 4, 4, 0x1111_0000 + i);
-        }
-        flash.write(base, 4, 0x00D0_00D0); // Confirm
-        assert_eq!(flash.read(base, 4), 0x0080_0080);
-        flash.write(0, 4, 0x00FF_00FF);
-        for i in 0..4u64 {
-            assert_eq!(flash.read(base + i * 4, 4), 0x1111_0000 + i);
-        }
-
-        // 5. Sector Erase (0x20 + 0xD0) clears sector 0 back to 0xFF, leaves sector 1 intact.
-        flash.write(PFLASH_SECTOR_SIZE as u64 + 0x10, 4, 0x0040_0040);
-        flash.write(PFLASH_SECTOR_SIZE as u64 + 0x10, 4, 0xcafe_babe);
-        flash.write(0, 4, 0x00FF_00FF);
-
-        flash.write(0x100, 4, 0x0020_0020);
-        flash.write(0x100, 4, 0x00D0_00D0);
-        assert_eq!(flash.read(0, 4), 0x0080_0080);
-        flash.write(0, 4, 0x00FF_00FF);
-        assert_eq!(flash.read(0x100, 4), 0xffff_ffff);
-        assert_eq!(flash.read(base, 4), 0xffff_ffff);
-        assert_eq!(flash.read(PFLASH_SECTOR_SIZE as u64 + 0x10, 4), 0xcafe_babe);
-
-        // 6. Verify persistence by reopening vars.fd.
-        flash.sync().unwrap();
-        drop(flash);
-        let reopened = OpenOptions::new().read(true).write(true).open(&vars_path).unwrap();
-        let flash2 = PFlashNvram::new_with_backing(bank_size, PFLASH_SECTOR_SIZE, Some(reopened)).unwrap();
-        assert_eq!(flash2.read(0x100, 4), 0xffff_ffff);
-        assert_eq!(flash2.read(PFLASH_SECTOR_SIZE as u64 + 0x10, 4), 0xcafe_babe);
-    }
-
-    #[test]
-    fn pflash0_rom_reads_firmware_and_handles_ro_cfi_probes() {
-        let rom = PFlashRom::from_bytes(&[0x1f, 0x20, 0x03, 0xd5, 0xaa, 0xbb, 0xcc, 0xdd]).unwrap();
-        assert_eq!(rom.read(0, 4), 0xd503_201f);
-        let mut fetched = [0u8; 4];
-        assert!(rom.read_phys(PFLASH0_BASE, &mut fetched));
-        assert_eq!(fetched, [0x1f, 0x20, 0x03, 0xd5]);
-
-        // Write CFI query then return to read array.
-        rom.write(0, 4, 0x0098_0098);
-        assert_eq!(rom.read(0x10 * 4, 4), 0x0051_0051);
-        rom.write(0, 4, 0x00FF_00FF);
-        assert_eq!(rom.read(0, 4), 0xd503_201f);
-
-        // Program attempt sets error bit without altering ROM contents.
-        rom.write(0, 4, 0x0040_0040);
-        rom.write(0, 4, 0x1234_5678);
-        assert_eq!(rom.read(0, 4) & 0x90, 0x90);
-        rom.write(0, 4, 0x00FF_00FF);
-        assert_eq!(rom.read(0, 4), 0xd503_201f);
-    }
-}
+mod tests;

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Core `smoltcp` virtual Ethernet stack: ARP, DHCPv4 server, ICMPv4 Echo, and IPv4 dispatch
-//! enforcing the shared `EgressPolicy` and bounded TX/RX queues.
+//! Core `smoltcp` dual-stack (IPv4 + IPv6) virtual Ethernet stack: ARP (including `guestfwd`
+//! IPs), DHCPv4, ICMPv4 Echo, IPv6 SLAAC/NDP/NAT, `kqueue`-dispatched TCP/UDP/Unix proxying,
+//! and shared `EgressPolicy` + `NatBudget` enforcement.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::{AsRawFd, RawFd};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpListener};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use kosm_bus_host::net::egress::{EgressPolicy, NatBudget, random_u64};
@@ -20,13 +21,21 @@ use smoltcp::wire::{
 };
 
 use super::proxy::TCP_HALF_OPEN_TIMEOUT;
-use super::sys::{KqueueFd, VirtioPhy, resolve_host_dns_server};
-use super::{DNS_IP, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, SUBNET_MASK, VirtioNetConfig};
+use super::sys::{
+    HostStream, KqueueFd, TAG_HOSTFWD_TCP, TAG_HOSTFWD_UDP, TAG_ICMP6_FLOW, TAG_TCP_PROXY, TAG_UDP_FLOW,
+    TAG_WAKE, VirtioPhy, make_tag, open_udp_bound, resolve_host_dns_server, split_tag,
+};
+use super::{
+    DNS_IP, GATEWAY_IP, GATEWAY_IPV6, GATEWAY_IPV6_LL, GATEWAY_MAC, GUEST_IP, SUBNET_MASK, VirtioNetSpec,
+};
+
+const REAP_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(super) struct TcpProxy {
     pub(super) handle: SocketHandle,
-    pub(super) host: TcpStream,
+    pub(super) host: HostStream,
     pub(super) host_fd: RawFd,
+    pub(super) buf_bytes: usize,
     pub(super) connecting: bool,
     pub(super) host_eof: bool,
     pub(super) guest_eof: bool,
@@ -35,14 +44,34 @@ pub(super) struct TcpProxy {
     pub(super) last_activity: Instant,
 }
 
-pub(super) struct UdpFlow {
-    pub(super) sock: UdpSocket,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct UdpFlowKey {
+    pub(super) guest_ip: IpAddr,
     pub(super) guest_port: u16,
-    pub(super) remote_ip: Ipv4Address,
+    pub(super) remote_ip: IpAddr,
     pub(super) remote_port: u16,
-    pub(super) expected_peer: SocketAddrV4,
+}
+
+pub(super) struct UdpFlow {
+    pub(super) key: UdpFlowKey,
+    pub(super) fd: OwnedFd,
+    pub(super) guest_ip: IpAddr,
+    pub(super) guest_port: u16,
+    pub(super) remote_ip: IpAddr,
+    pub(super) remote_port: u16,
+    pub(super) expected_peer: SocketAddr,
     pub(super) is_dns: bool,
     pub(super) pending_dns_ids: VecDeque<u16>,
+    pub(super) last_active: Instant,
+}
+
+pub(super) struct Icmp6Flow {
+    pub(super) key: (Ipv6Addr, Ipv6Addr, u16),
+    pub(super) fd: OwnedFd,
+    pub(super) guest_ip: Ipv6Addr,
+    pub(super) orig_dst_ip: Ipv6Addr,
+    pub(super) target_ip: Ipv6Addr,
+    pub(super) orig_ident: u16,
     pub(super) last_active: Instant,
 }
 
@@ -52,22 +81,42 @@ pub(super) struct HostFwdListener {
     pub(super) guest_port: u16,
 }
 
-/// Complete user-mode NAT/DHCP/ARP/ICMP/DNS/`hostfwd` Ethernet stack powered by `smoltcp 0.14`.
+pub(super) struct HostFwdUdpListener {
+    pub(super) fd: OwnedFd,
+    pub(super) bound_port: u16,
+    pub(super) guest_port: u16,
+    pub(super) sessions: HashMap<u16, (SocketAddr, Instant)>,
+}
+
+/// Complete user-mode IPv4+IPv6 NAT/DHCP/ARP/NDP/ICMP/DNS/`hostfwd`/`guestfwd` Ethernet stack
+/// powered by `smoltcp 0.14` and `kqueue` readiness dispatch.
 pub struct NetStack {
-    pub(super) cfg: VirtioNetConfig,
+    pub(super) cfg: VirtioNetSpec,
+    pub(super) guest_fwd_ips: Vec<Ipv4Address>,
     pub(super) egress: EgressPolicy,
     pub(super) budget: NatBudget,
     pub(super) guest_mac: EthernetAddress,
+    pub(super) guest_ipv6: Option<Ipv6Addr>,
     start: Instant,
+    last_reap: Instant,
     pub(super) phy: VirtioPhy,
     pub(super) iface: Interface,
     pub(super) sockets: SocketSet<'static>,
     pub(super) kq: KqueueFd,
     pub(super) listeners: Vec<HostFwdListener>,
-    pub(super) tcp_proxies: Vec<TcpProxy>,
-    pub(super) udp_flows: HashMap<(u16, Ipv4Address, u16), UdpFlow>,
+    pub(super) udp_listeners: Vec<HostFwdUdpListener>,
+    pub(super) tcp_proxies: HashMap<usize, TcpProxy>,
+    pub(super) tcp_buf_bytes: usize,
+    pub(super) udp_flows: HashMap<usize, UdpFlow>,
+    pub(super) udp_by_key: HashMap<UdpFlowKey, usize>,
+    pub(super) icmp6_flows: HashMap<usize, Icmp6Flow>,
+    pub(super) icmp6_by_key: HashMap<(Ipv6Addr, Ipv6Addr, u16), usize>,
     pub(super) dns_server: SocketAddrV4,
+    pub(super) dgram_scratch: Vec<u8>,
+    pub(super) tcp_scratch: Vec<u8>,
+    next_id: usize,
     next_ephemeral_port: u16,
+    pub(super) next_udp_session_port: u16,
     ipv4_id: u16,
     pub(super) tx_oversized_dropped: u64,
     pub(super) egress_blocked: u64,
@@ -76,8 +125,9 @@ pub struct NetStack {
 }
 
 impl NetStack {
-    /// Construct a new virtual Ethernet stack and bind any configured `hostfwd` TCP listeners.
-    pub fn new(cfg: VirtioNetConfig) -> io::Result<Self> {
+    /// Construct a new dual-stack virtual Ethernet stack and bind configured TCP/UDP `hostfwd`s.
+    pub fn new(cfg: impl Into<VirtioNetSpec>) -> io::Result<Self> {
+        let cfg = cfg.into();
         let start = Instant::now();
         let mut phy = VirtioPhy::new(cfg.mtu);
         let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ethernet(GATEWAY_MAC));
@@ -85,38 +135,72 @@ impl NetStack {
         let mut iface = Interface::new(iface_cfg, &mut phy, SmolInstant::from_millis(0));
         iface.update_ip_addrs(|addrs| {
             let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(GATEWAY_IP), 24));
-            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(DNS_IP), 24));
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(GATEWAY_IPV6_LL), 64));
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(GATEWAY_IPV6), 64));
         });
         iface.set_any_ip(true);
 
         let kq = KqueueFd::new()?;
         let mut listeners = Vec::with_capacity(cfg.hostfwds.len());
-        for fwd in &cfg.hostfwds {
+        for (idx, fwd) in cfg.hostfwds.iter().enumerate() {
             let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, fwd.host_port))?;
             listener.set_nonblocking(true)?;
             let bound_port = listener.local_addr()?.port();
-            kq.add(listener.as_raw_fd(), libc::EVFILT_READ, 0);
+            kq.add_tagged(listener.as_raw_fd(), libc::EVFILT_READ, 0, make_tag(TAG_HOSTFWD_TCP, idx));
             listeners.push(HostFwdListener { listener, bound_port, guest_port: fwd.guest_port });
+        }
+
+        let mut udp_listeners = Vec::with_capacity(cfg.udp_hostfwds.len());
+        for (idx, fwd) in cfg.udp_hostfwds.iter().enumerate() {
+            let (fd, bound_port) = open_udp_bound(fwd.host_port)?;
+            kq.add_tagged(fd.as_raw_fd(), libc::EVFILT_READ, 0, make_tag(TAG_HOSTFWD_UDP, idx));
+            udp_listeners.push(HostFwdUdpListener {
+                fd,
+                bound_port,
+                guest_port: fwd.guest_port,
+                sessions: HashMap::new(),
+            });
+        }
+
+        let mut guest_fwd_ips = Vec::with_capacity(cfg.guest_fwds.len());
+        for g in &cfg.guest_fwds {
+            let ip = Ipv4Addr::from(g.guest_ipv4);
+            if !guest_fwd_ips.contains(&ip) {
+                guest_fwd_ips.push(ip);
+            }
         }
 
         let egress = EgressPolicy::new(cfg.host_loopback);
         let budget = NatBudget::for_current_rlimit(256);
         let guest_mac = EthernetAddress(cfg.mac);
+        let dgram_cap = usize::from(cfg.mtu).max(4096);
         let mut stack = Self {
             cfg,
+            guest_fwd_ips,
             egress,
             budget,
             guest_mac,
+            guest_ipv6: None,
             start,
+            last_reap: start,
             phy,
             iface,
             sockets: SocketSet::new(Vec::new()),
             kq,
             listeners,
-            tcp_proxies: Vec::new(),
+            udp_listeners,
+            tcp_proxies: HashMap::new(),
+            tcp_buf_bytes: 0,
             udp_flows: HashMap::new(),
+            udp_by_key: HashMap::new(),
+            icmp6_flows: HashMap::new(),
+            icmp6_by_key: HashMap::new(),
             dns_server: resolve_host_dns_server(),
+            dgram_scratch: vec![0u8; dgram_cap],
+            tcp_scratch: vec![0u8; 16_384],
+            next_id: 1,
             next_ephemeral_port: 40_000,
+            next_udp_session_port: 49_152,
             ipv4_id: 1,
             tx_oversized_dropped: 0,
             egress_blocked: 0,
@@ -130,13 +214,25 @@ impl NetStack {
     }
 
     #[inline]
+    pub(super) fn alloc_id(&mut self) -> usize {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    #[inline]
     pub(super) fn total_nat_sockets(&self) -> usize {
-        self.tcp_proxies.len() + self.udp_flows.len()
+        self.tcp_proxies.len() + self.udp_flows.len() + self.icmp6_flows.len()
     }
 
     /// Return the actual bound host TCP ports for configured `hostfwd` listeners (useful when port=0).
     pub fn hostfwd_bound_ports(&self) -> Vec<(u16, u16)> {
         self.listeners.iter().map(|l| (l.bound_port, l.guest_port)).collect()
+    }
+
+    /// Return the actual bound host UDP ports for configured UDP `hostfwd` sockets (useful when port=0).
+    pub fn udp_hostfwd_bound_ports(&self) -> Vec<(u16, u16)> {
+        self.udp_listeners.iter().map(|l| (l.bound_port, l.guest_port)).collect()
     }
 
     /// Raw kqueue descriptor for external wake registration.
@@ -179,7 +275,7 @@ impl NetStack {
         self.dns_invalid_dropped
     }
 
-    /// Count of spoofed third-party UDP datagrams dropped by peer pinning.
+    /// Count of spoofed third-party UDP/ICMP datagrams dropped by peer pinning.
     pub fn udp_spoof_dropped_count(&self) -> u64 {
         self.udp_spoof_dropped
     }
@@ -187,6 +283,11 @@ impl NetStack {
     /// Record a dropped oversized guest TX chain.
     pub fn record_tx_oversized_drop(&mut self) {
         self.tx_oversized_dropped = self.tx_oversized_dropped.saturating_add(1);
+    }
+
+    /// Return a frame buffer popped via [`Self::pop_tx_to_guest`] to the reusable pool.
+    pub fn recycle_tx_frame(&mut self, buf: Vec<u8>) {
+        self.phy.tx_to_guest.recycle(buf);
     }
 
     #[cfg(test)]
@@ -201,13 +302,29 @@ impl NetStack {
 
     #[cfg(test)]
     pub(super) fn udp_flow_local_addr(&self, key: (u16, Ipv4Address, u16)) -> Option<SocketAddrV4> {
-        self.udp_flows.get(&key).and_then(|f| match f.sock.local_addr().ok()? {
-            std::net::SocketAddr::V4(v4) => Some(v4),
-            std::net::SocketAddr::V6(_) => None,
-        })
+        let lookup = UdpFlowKey {
+            guest_ip: IpAddr::V4(Ipv4Addr::from(GUEST_IP.octets())),
+            guest_port: key.0,
+            remote_ip: IpAddr::V4(Ipv4Addr::from(key.1.octets())),
+            remote_port: key.2,
+        };
+        let &id = self.udp_by_key.get(&lookup)?;
+        let flow = self.udp_flows.get(&id)?;
+        super::sys::socket_local_v4(flow.fd.as_raw_fd())
     }
 
-    fn now_smol(&self) -> SmolInstant {
+    #[cfg(test)]
+    pub(super) fn tcp_socket_capacities(&self) -> Vec<(usize, usize)> {
+        self.tcp_proxies
+            .values()
+            .map(|p| {
+                let s = self.sockets.get::<TcpSocket>(p.handle);
+                (s.recv_capacity(), s.send_capacity())
+            })
+            .collect()
+    }
+
+    pub(super) fn now_smol(&self) -> SmolInstant {
         SmolInstant::from_millis(self.start.elapsed().as_millis() as i64)
     }
 
@@ -231,7 +348,7 @@ impl NetStack {
             target_hardware_addr: GATEWAY_MAC,
             target_protocol_addr: GATEWAY_IP,
         };
-        let mut frame = vec![0u8; EthernetFrame::<&[u8]>::buffer_len(arp.buffer_len())];
+        let mut frame = self.phy.rx_from_guest.take_buf(EthernetFrame::<&[u8]>::buffer_len(arp.buffer_len()));
         let mut eth = EthernetFrame::new_unchecked(&mut frame);
         eth.set_dst_addr(GATEWAY_MAC);
         eth.set_src_addr(mac);
@@ -259,6 +376,7 @@ impl NetStack {
         match eth.ethertype() {
             EthernetProtocol::Arp => self.handle_arp(frame, &eth),
             EthernetProtocol::Ipv4 => self.handle_ipv4(frame, &eth),
+            EthernetProtocol::Ipv6 => self.handle_ipv6(frame, &eth),
             _ => {}
         }
     }
@@ -273,17 +391,73 @@ impl NetStack {
         self.phy.tx_to_guest.drain_all()
     }
 
-    /// Advance `smoltcp`, accept incoming `hostfwd` TCP clients, and pump all active TCP/UDP sockets.
-    pub fn poll(&mut self) {
-        self.accept_hostfwds();
-        self.poll_udp_reads();
-        self.reap_idle_udp();
+    /// Dispatch ONLY the ready host FDs returned by `kqueue::kevent`, returning `true` if
+    /// any `smoltcp` TCP socket state changed and needs an `iface.poll()` pass.
+    pub(super) fn dispatch_kevents(&mut self, events: &[libc::kevent]) -> bool {
+        let mut smol_dirty = false;
+        for ev in events {
+            let (kind, id) = split_tag(ev.udata as usize);
+            match kind {
+                TAG_WAKE => {}
+                TAG_HOSTFWD_TCP => {
+                    if self.accept_hostfwd_tcp(id) {
+                        smol_dirty = true;
+                    }
+                }
+                TAG_HOSTFWD_UDP => {
+                    self.read_hostfwd_udp(id);
+                }
+                TAG_TCP_PROXY => {
+                    let try_read = ev.filter == libc::EVFILT_READ;
+                    if self.pump_one_tcp_proxy(id, try_read) {
+                        smol_dirty = true;
+                    }
+                }
+                TAG_UDP_FLOW => {
+                    self.read_udp_flow(id);
+                }
+                TAG_ICMP6_FLOW => {
+                    self.read_icmp6_flow(id);
+                }
+                _ => {}
+            }
+        }
+        smol_dirty
+    }
 
+    /// Run `smoltcp` and guest-side TCP pumping after draining guest TX and dispatching `kevent`s.
+    pub(super) fn poll_after_tx(&mut self, had_tx: bool, host_smol_dirty: bool) {
         let now = self.now_smol();
-        self.iface.poll(now, &mut self.phy, &mut self.sockets);
-        self.pump_tcp_proxies();
-        let now2 = self.now_smol();
-        self.iface.poll(now2, &mut self.phy, &mut self.sockets);
+        let timer_due = self.iface.poll_delay(now, &self.sockets).is_some_and(|d| d.total_micros() == 0);
+        if had_tx || host_smol_dirty || timer_due || !self.phy.rx_from_guest.is_empty() {
+            self.iface.poll(now, &mut self.phy, &mut self.sockets);
+        }
+        let tcp_changed = self.pump_guest_dirty_tcp_proxies();
+        if tcp_changed {
+            let now2 = self.now_smol();
+            self.iface.poll(now2, &mut self.phy, &mut self.sockets);
+        }
+        if self.last_reap.elapsed() >= REAP_INTERVAL {
+            self.last_reap = Instant::now();
+            self.reap_idle_dgrams();
+        }
+    }
+
+    /// Synchronous poll for callers/tests driving `NetStack` directly without an external
+    /// `kevent` wait loop: performs a non-blocking `kevent` readiness check and dispatches
+    /// only ready host sockets plus active `smoltcp` state.
+    pub fn poll(&mut self) {
+        let mut events = [libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: core::ptr::null_mut(),
+        }; 64];
+        let n = self.kq.wait(&mut events, Some(Duration::ZERO));
+        let host_dirty = self.dispatch_kevents(&events[..n]);
+        self.poll_after_tx(true, host_dirty);
     }
 
     /// Recommended kqueue timeout (`None` when completely idle -> 0 idle wakeups/s!).
@@ -295,7 +469,7 @@ impl NetStack {
             .map(|d| Duration::from_micros(d.total_micros().max(1000)));
 
         let now_std = Instant::now();
-        for proxy in &self.tcp_proxies {
+        for proxy in self.tcp_proxies.values() {
             let state = self.sockets.get::<TcpSocket>(proxy.handle).state();
             if proxy.connecting
                 || matches!(state, TcpState::Listen | TcpState::SynSent | TcpState::SynReceived)
@@ -304,9 +478,10 @@ impl NetStack {
                 timeout = Some(timeout.map_or(rem, |cur| cur.min(rem)));
             }
         }
-        if !self.udp_flows.is_empty() {
-            let udp_tick = Duration::from_secs(10);
-            timeout = Some(timeout.map_or(udp_tick, |cur| cur.min(udp_tick)));
+        let has_udp_sessions = self.udp_listeners.iter().any(|u| !u.sessions.is_empty());
+        if !self.udp_flows.is_empty() || !self.icmp6_flows.is_empty() || has_udp_sessions {
+            let dgram_tick = Duration::from_secs(10);
+            timeout = Some(timeout.map_or(dgram_tick, |cur| cur.min(dgram_tick)));
         }
         timeout
     }
@@ -331,19 +506,18 @@ impl NetStack {
             if target_protocol_addr == GUEST_IP {
                 return;
             }
-            if target_protocol_addr == GATEWAY_IP || target_protocol_addr == DNS_IP {
+            if target_protocol_addr == GATEWAY_IP {
                 // If probe source IP is 0.0.0.0, smoltcp ignores it, so answer directly.
                 if source_protocol_addr.is_unspecified() {
                     self.emit_arp_reply(source_hardware_addr, source_protocol_addr, target_protocol_addr);
                     return;
                 }
-                // Normal ARP request for gateway/DNS: pass to smoltcp so it both replies AND
-                // updates its neighbor cache with (source_protocol_addr -> source_hardware_addr).
-                let _ = self.phy.rx_from_guest.push(frame.to_vec());
+                let _ = self.phy.rx_from_guest.push_slice(frame);
+            } else if target_protocol_addr == DNS_IP || self.guest_fwd_ips.contains(&target_protocol_addr) {
+                self.emit_arp_reply(source_hardware_addr, source_protocol_addr, target_protocol_addr);
             }
         } else if operation == ArpOperation::Reply {
-            // Pass guest ARP replies directly to smoltcp to populate neighbor cache.
-            let _ = self.phy.rx_from_guest.push(frame.to_vec());
+            let _ = self.phy.rx_from_guest.push_slice(frame);
         }
     }
 
@@ -355,7 +529,7 @@ impl NetStack {
             target_hardware_addr: dst_mac,
             target_protocol_addr: dst_ip,
         };
-        let mut buf = vec![0u8; EthernetFrame::<&[u8]>::buffer_len(repr.buffer_len())];
+        let mut buf = self.phy.tx_to_guest.take_buf(EthernetFrame::<&[u8]>::buffer_len(repr.buffer_len()));
         let mut eth = EthernetFrame::new_unchecked(&mut buf);
         eth.set_dst_addr(dst_mac);
         eth.set_src_addr(GATEWAY_MAC);
@@ -388,6 +562,7 @@ impl NetStack {
             return;
         }
 
+        let src_std = Ipv4Addr::from(src_ip.octets());
         let dst_std = Ipv4Addr::from(dst_ip.octets());
 
         match proto {
@@ -401,15 +576,33 @@ impl NetStack {
 
                 // 2. Wire-validated DNS UDP Proxy (10.0.2.3:53).
                 if dst_ip == DNS_IP && dport == 53 {
-                    self.handle_udp_outbound(sport, dst_ip, dport, payload, true);
+                    self.handle_udp_outbound(
+                        IpAddr::V4(src_std),
+                        sport,
+                        IpAddr::V4(dst_std),
+                        dport,
+                        payload,
+                        true,
+                    );
                     return;
                 }
-                // 3. Outbound UDP NAT gated by shared EgressPolicy.
+                // 3. Inbound UDP `hostfwd` reply (guest -> 10.0.2.2:ephemeral_port).
+                if dst_ip == GATEWAY_IP && self.try_send_hostfwd_udp_reply(dport, payload) {
+                    return;
+                }
+                // 4. Outbound UDP NAT gated by shared EgressPolicy.
                 if self.egress.is_blocked_v4(dst_std) {
                     self.egress_blocked = self.egress_blocked.saturating_add(1);
                     return;
                 }
-                self.handle_udp_outbound(sport, dst_ip, dport, payload, false);
+                self.handle_udp_outbound(
+                    IpAddr::V4(src_std),
+                    sport,
+                    IpAddr::V4(dst_std),
+                    dport,
+                    payload,
+                    false,
+                );
             }
             IpProtocol::Icmp => {
                 let Ok(icmp_pkt) = Icmpv4Packet::new_checked(ip_pkt.payload()) else {
@@ -430,29 +623,42 @@ impl NetStack {
                 let dport = tcp_pkt.dst_port();
                 let is_syn = tcp_pkt.syn() && !tcp_pkt.ack();
 
-                // Existing TCP connection (including inbound hostfwd from 10.0.2.2) passes directly.
-                let already = self.tcp_proxies.iter().any(|p| {
+                // Existing TCP connection (including inbound hostfwd & active guestfwd) passes directly.
+                let already = self.tcp_proxies.values().any(|p| {
                     let s = self.sockets.get::<TcpSocket>(p.handle);
                     s.local_endpoint() == Some(IpEndpoint::new(IpAddress::Ipv4(dst_ip), dport))
                         && s.remote_endpoint() == Some(IpEndpoint::new(IpAddress::Ipv4(src_ip), sport))
                 });
                 if !already {
-                    // Enforce shared EgressPolicy on all new outbound TCP destinations.
-                    if self.egress.is_blocked_v4(dst_std) {
-                        self.egress_blocked = self.egress_blocked.saturating_add(1);
-                        return;
-                    }
-                    if is_syn {
-                        self.open_outbound_tcp(dst_ip, dport);
+                    let dst_bits = u32::from(dst_std);
+                    if let Some(unix_path) = self
+                        .cfg
+                        .guest_fwds
+                        .iter()
+                        .find(|g| g.guest_ipv4 == dst_bits && g.guest_port == dport)
+                        .map(|g| g.unix_path.clone())
+                    {
+                        if is_syn {
+                            self.open_guestfwd_tcp(dst_ip, dport, &unix_path);
+                        }
+                    } else {
+                        // Enforce shared EgressPolicy on all new outbound TCP destinations.
+                        if self.egress.is_blocked_v4(dst_std) {
+                            self.egress_blocked = self.egress_blocked.saturating_add(1);
+                            return;
+                        }
+                        if is_syn {
+                            self.open_outbound_tcp(dst_ip, dport);
+                        }
                     }
                 }
 
-                let _ = self.phy.rx_from_guest.push(frame.to_vec());
+                let _ = self.phy.rx_from_guest.push_slice(frame);
                 if is_syn {
                     // Process the SYN immediately so the new listening socket binds its 4-tuple
                     // before any subsequent SYN in the same TX batch is inspected.
                     let now = self.now_smol();
-                    self.iface.poll(now, &mut self.phy, &mut self.sockets);
+                    let _ = self.iface.poll_ingress_single(now, &mut self.phy, &mut self.sockets);
                 }
             }
             _ => {}
@@ -542,7 +748,7 @@ impl NetStack {
         let eth_repr =
             EthernetRepr { src_addr: GATEWAY_MAC, dst_addr: dst_mac, ethertype: EthernetProtocol::Ipv4 };
         let total = eth_repr.buffer_len() + ip_repr.buffer_len() + icmp_repr.buffer_len();
-        let mut buf = vec![0u8; total];
+        let mut buf = self.phy.tx_to_guest.take_buf(total);
         let mut eth = EthernetFrame::new_unchecked(&mut buf);
         eth_repr.emit(&mut eth);
         let mut ip = Ipv4Packet::new_unchecked(eth.payload_mut());
@@ -575,7 +781,7 @@ impl NetStack {
         let eth_repr =
             EthernetRepr { src_addr: GATEWAY_MAC, dst_addr: dst_mac, ethertype: EthernetProtocol::Ipv4 };
         let total = eth_repr.buffer_len() + ip_repr.buffer_len() + udp_len;
-        let mut buf = vec![0u8; total];
+        let mut buf = self.phy.tx_to_guest.take_buf(total);
         let mut eth = EthernetFrame::new_unchecked(&mut buf);
         eth_repr.emit(&mut eth);
         let mut ip = Ipv4Packet::new_unchecked(eth.payload_mut());

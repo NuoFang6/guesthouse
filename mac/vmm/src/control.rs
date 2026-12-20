@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Quiescent `<run_dir>/vmm.sock` Unix-domain JSON-RPC control server (`kqueue` with
 //! `timeout = NULL` when idle -> 0 idle wakeups/s), supporting non-blocking multi-client
-//! multiplexing, `0600` socket permissions, `getpeereid()` peer-UID enforcement, and
-//! offloaded blocking barrier RPCs (`stop`/`cont`) so slow operations never starve `status`/`quit`.
+//! multiplexing, persistent input sessions with per-client held-key cleanup on disconnect,
+//! `0600` socket permissions, `getpeereid()` peer-UID enforcement, and offloaded blocking
+//! barrier RPCs (`stop`/`cont`) so slow operations never starve `status`/`quit`.
 
-use std::collections::{BTreeMap, VecDeque};
+pub mod input;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -18,13 +23,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::traits::VmControlTarget;
+use input::is_stateful_button;
+pub use input::{MAX_INPUT_EVENTS_PER_RPC, parse_send_input_events, qcode_to_evdev};
+
+use crate::traits::{VmControlTarget, VmmInputEvent};
 
 /// Maximum length of one incoming JSON-RPC request line (64 KiB).
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// Maximum concurrent connected control clients.
 pub const MAX_CLIENTS: usize = 16;
-/// Idle timeout for connected clients with no in-flight RPC.
+/// Idle timeout for non-persistent connected clients (or stalled partial lines).
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum queued outgoing bytes per client before disconnecting a stalled reader.
 const MAX_WRITE_BUF_BYTES: usize = 256 * 1024;
@@ -52,6 +60,13 @@ struct ClientConn {
     close_after_write: bool,
     quit_after_write: bool,
     want_write_event: bool,
+    /// True once this client has issued a valid `send_input` RPC (e.g. `rmhost` / `mcp-screen`),
+    /// allowing it to stay persistently connected with 0 idle wakeups while cleanly idle.
+    persistent_input: bool,
+    /// Linux evdev keycodes currently held down by this client (auto-released on disconnect).
+    held_keys: BTreeSet<u16>,
+    /// Canonical Kosm-Input button codes currently held down by this client (auto-released on disconnect).
+    held_buttons: BTreeSet<u32>,
 }
 
 impl ClientConn {
@@ -67,6 +82,45 @@ impl ClientConn {
         }
         self.write_buf.extend(data);
         true
+    }
+
+    fn is_idle_exempt(&self) -> bool {
+        self.in_flight || (self.persistent_input && self.read_buf.is_empty() && self.write_buf.is_empty())
+    }
+
+    fn update_held(&mut self, events: &[VmmInputEvent]) {
+        for &ev in events {
+            match ev {
+                VmmInputEvent::Key { code, down: true } => {
+                    self.held_keys.insert(code);
+                }
+                VmmInputEvent::Key { code, down: false } => {
+                    self.held_keys.remove(&code);
+                }
+                VmmInputEvent::Button { code, down: true } if is_stateful_button(code) => {
+                    self.held_buttons.insert(code);
+                }
+                VmmInputEvent::Button { code, down: false } => {
+                    self.held_buttons.remove(&code);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn release_held(&mut self, target: &dyn VmControlTarget) {
+        if self.held_keys.is_empty() && self.held_buttons.is_empty() {
+            return;
+        }
+        let mut release = Vec::with_capacity(self.held_keys.len() + self.held_buttons.len() + 1);
+        for code in std::mem::take(&mut self.held_keys) {
+            release.push(VmmInputEvent::Key { code, down: false });
+        }
+        for code in std::mem::take(&mut self.held_buttons) {
+            release.push(VmmInputEvent::Button { code, down: false });
+        }
+        release.push(VmmInputEvent::Sync);
+        let _ = target.send_input(&release);
     }
 }
 
@@ -86,6 +140,14 @@ impl ControlServer {
     /// Bind `socket_path` with owner-only `0600` permissions and spawn the quiescent
     /// non-blocking multi-client `kqueue` server thread.
     pub fn start(socket_path: PathBuf, target: Arc<dyn VmControlTarget>) -> io::Result<Self> {
+        Self::start_with_idle_timeout(socket_path, target, CLIENT_IDLE_TIMEOUT)
+    }
+
+    pub(crate) fn start_with_idle_timeout(
+        socket_path: PathBuf,
+        target: Arc<dyn VmControlTarget>,
+        idle_timeout: Duration,
+    ) -> io::Result<Self> {
         if let Some(parent) = socket_path.parent()
             && !parent.as_os_str().is_empty()
             && !parent.exists()
@@ -130,7 +192,7 @@ impl ControlServer {
 
         let stop_t = Arc::clone(&stop);
         let handle = match thread::Builder::new().name("vmm-control".into()).spawn(move || {
-            control_loop(kq, listener, wake_read, stop_t, target, op_tx, pending_replies);
+            control_loop(kq, listener, wake_read, stop_t, target, op_tx, pending_replies, idle_timeout);
         }) {
             Ok(h) => h,
             Err(err) => {
@@ -300,6 +362,13 @@ fn wake_pipe(fd: &OwnedFd) {
     let _ = unsafe { libc::write(fd.as_raw_fd(), one.as_ptr().cast(), 1) };
 }
 
+fn remove_client(clients: &mut BTreeMap<RawFd, ClientConn>, fd: RawFd, target: &dyn VmControlTarget) {
+    if let Some(mut client) = clients.remove(&fd) {
+        client.release_held(target);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn control_loop(
     kq: OwnedFd,
     listener: UnixListener,
@@ -308,14 +377,15 @@ fn control_loop(
     target: Arc<dyn VmControlTarget>,
     op_tx: mpsc::SyncSender<OpRequest>,
     pending_replies: Arc<Mutex<Vec<PendingReply>>>,
+    idle_timeout: Duration,
 ) {
     let mut events = [kevent_entry(0, 0, 0); 32];
     let mut clients: BTreeMap<RawFd, ClientConn> = BTreeMap::new();
     let mut next_client_id = 1u64;
 
     while !stop.load(Ordering::Acquire) {
-        reap_idle_clients(&mut clients);
-        let timeout_ts = next_idle_timeout(&clients);
+        reap_idle_clients(&mut clients, target.as_ref(), idle_timeout);
+        let timeout_ts = next_idle_timeout(&clients, idle_timeout);
         let timeout_ptr = timeout_ts.as_ref().map_or(core::ptr::null(), |ts| ts as *const libc::timespec);
 
         // Sleep with `timeout = NULL` when no idle-tracked clients exist -> 0 idle wakeups/s!
@@ -366,7 +436,14 @@ fn control_loop(
         }
 
         if accept_ready {
-            accept_new_clients(kq.as_raw_fd(), &listener, &mut clients, &mut next_client_id);
+            accept_new_clients(
+                kq.as_raw_fd(),
+                &listener,
+                &mut clients,
+                &mut next_client_id,
+                target.as_ref(),
+                idle_timeout,
+            );
         }
 
         for fd in readable_fds {
@@ -377,23 +454,40 @@ fn control_loop(
             flush_client_writes(kq.as_raw_fd(), fd, &mut clients, target.as_ref());
         }
     }
+
+    for mut client in clients.into_values() {
+        client.release_held(target.as_ref());
+    }
 }
 
-fn reap_idle_clients(clients: &mut BTreeMap<RawFd, ClientConn>) {
+fn reap_idle_clients(
+    clients: &mut BTreeMap<RawFd, ClientConn>,
+    target: &dyn VmControlTarget,
+    idle_timeout: Duration,
+) {
     let now = Instant::now();
-    clients.retain(|_, c| c.in_flight || now.duration_since(c.last_activity) < CLIENT_IDLE_TIMEOUT);
+    let expired: Vec<RawFd> = clients
+        .iter()
+        .filter(|(_, c)| !c.is_idle_exempt() && now.duration_since(c.last_activity) >= idle_timeout)
+        .map(|(&fd, _)| fd)
+        .collect();
+    for fd in expired {
+        remove_client(clients, fd, target);
+    }
 }
 
-fn next_idle_timeout(clients: &BTreeMap<RawFd, ClientConn>) -> Option<libc::timespec> {
+fn next_idle_timeout(
+    clients: &BTreeMap<RawFd, ClientConn>,
+    idle_timeout: Duration,
+) -> Option<libc::timespec> {
     let now = Instant::now();
     let mut min_rem: Option<Duration> = None;
     for c in clients.values() {
-        if c.in_flight {
+        if c.is_idle_exempt() {
             continue;
         }
-        let rem = CLIENT_IDLE_TIMEOUT
-            .saturating_sub(now.duration_since(c.last_activity))
-            .max(Duration::from_millis(1));
+        let rem =
+            idle_timeout.saturating_sub(now.duration_since(c.last_activity)).max(Duration::from_millis(1));
         min_rem = Some(match min_rem {
             Some(cur) => cur.min(rem),
             None => rem,
@@ -407,6 +501,8 @@ fn accept_new_clients(
     listener: &UnixListener,
     clients: &mut BTreeMap<RawFd, ClientConn>,
     next_client_id: &mut u64,
+    target: &dyn VmControlTarget,
+    idle_timeout: Duration,
 ) {
     loop {
         match listener.accept() {
@@ -416,7 +512,7 @@ fn accept_new_clients(
                     continue;
                 }
                 if clients.len() >= MAX_CLIENTS {
-                    reap_idle_clients(clients);
+                    reap_idle_clients(clients, target, idle_timeout);
                     if clients.len() >= MAX_CLIENTS {
                         continue;
                     }
@@ -442,6 +538,9 @@ fn accept_new_clients(
                         close_after_write: false,
                         quit_after_write: false,
                         want_write_event: false,
+                        persistent_input: false,
+                        held_keys: BTreeSet::new(),
+                        held_buttons: BTreeSet::new(),
                     },
                 );
             }
@@ -473,7 +572,7 @@ fn deliver_pending_replies(
             }
         }
         if should_remove {
-            clients.remove(&rep.fd);
+            remove_client(clients, rep.fd, target);
         } else {
             flush_client_writes(kq, rep.fd, clients, target);
         }
@@ -527,7 +626,7 @@ fn handle_client_read(
         }
     }
     if should_remove {
-        clients.remove(&fd);
+        remove_client(clients, fd, target);
     } else {
         flush_client_writes(kq, fd, clients, target);
     }
@@ -593,6 +692,31 @@ fn process_buffered_lines(
                     continue;
                 }
             }
+        }
+
+        if req["op"].as_str() == Some("send_input") {
+            let reply = match parse_send_input_events(&req) {
+                Ok(events) => {
+                    client.persistent_input = true;
+                    if events.is_empty() {
+                        json!({"ok": true})
+                    } else {
+                        match target.send_input(&events) {
+                            Ok(()) => {
+                                client.update_held(&events);
+                                json!({"ok": true})
+                            }
+                            Err(err) => json!({"ok": false, "error": err}),
+                        }
+                    }
+                }
+                Err(err) => json!({"ok": false, "error": err}),
+            };
+            if !client.queue_json(&reply) {
+                client.close_after_write = true;
+                break;
+            }
+            continue;
         }
 
         let (reply, is_quit) = dispatch_rpc(&req, target);
@@ -664,7 +788,7 @@ fn flush_client_writes(
     }
 
     if remove {
-        clients.remove(&fd);
+        remove_client(clients, fd, target);
     }
     if invoke_quit {
         target.quit();
@@ -700,6 +824,11 @@ pub fn dispatch_rpc(req: &Value, target: &dyn VmControlTarget) -> (Value, bool) 
             Some(qcode) => ok_or_err(target.send_key(qcode)),
             None => (json!({"ok": false, "error": "missing 'qcode' field"}), false),
         },
+        "send_input" => match parse_send_input_events(req) {
+            Ok(events) if events.is_empty() => (json!({"ok": true}), false),
+            Ok(events) => ok_or_err(target.send_input(&events)),
+            Err(err) => (json!({"ok": false, "error": err}), false),
+        },
         "blockstats" => (target.block_stats().to_rpc_json(), false),
         "audio_mixer" => {
             let desired = match (req.get("level"), req.get("muted")) {
@@ -728,246 +857,5 @@ pub fn dispatch_rpc(req: &Value, target: &dyn VmControlTarget) -> (Value, bool) 
         }
         "disc_eject" => ok_or_err(target.eject_disc()),
         other => (json!({"ok": false, "error": format!("unknown op: {other}")}), false),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::{BufRead, BufReader};
-    use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::AtomicUsize;
-
-    use super::*;
-    use crate::traits::{AccelStats, BlockStats, VcpuAccelStats, VcpuExitCounts, VmStatus};
-
-    struct FakeTarget {
-        running: Mutex<bool>,
-        powerdown_called: AtomicBool,
-        quit_called: AtomicBool,
-        mixer: Mutex<(u8, bool)>,
-        accel_stats_calls: AtomicUsize,
-        stop_delay: Duration,
-        stop_fail_msg: Option<String>,
-    }
-
-    impl FakeTarget {
-        fn new() -> Self {
-            Self {
-                running: Mutex::new(true),
-                powerdown_called: AtomicBool::new(false),
-                quit_called: AtomicBool::new(false),
-                mixer: Mutex::new((85, false)),
-                accel_stats_calls: AtomicUsize::new(0),
-                stop_delay: Duration::ZERO,
-                stop_fail_msg: None,
-            }
-        }
-    }
-
-    impl VmControlTarget for FakeTarget {
-        fn status(&self) -> VmStatus {
-            let running = *self.running.lock().unwrap();
-            VmStatus { running, paused: !running, online_vcpus: 4, total_vcpus: 4, exit_reason: None }
-        }
-        fn stop(&self) -> Result<(), String> {
-            if !self.stop_delay.is_zero() {
-                thread::sleep(self.stop_delay);
-            }
-            if let Some(ref msg) = self.stop_fail_msg {
-                return Err(msg.clone());
-            }
-            *self.running.lock().unwrap() = false;
-            Ok(())
-        }
-        fn cont(&self) -> Result<(), String> {
-            *self.running.lock().unwrap() = true;
-            Ok(())
-        }
-        fn powerdown(&self) -> Result<(), String> {
-            self.powerdown_called.store(true, Ordering::Release);
-            Ok(())
-        }
-        fn reset(&self) -> Result<(), String> {
-            Ok(())
-        }
-        fn quit(&self) {
-            self.quit_called.store(true, Ordering::Release);
-        }
-        fn send_key(&self, _qcode: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn block_stats(&self) -> BlockStats {
-            BlockStats { hd_wr_bytes: 99_000, hd_rd_bytes: 44_000, cd_rd_bytes: 0 }
-        }
-        fn audio_mixer(&self, desired: Option<(u8, bool)>) -> Result<(u8, bool), String> {
-            let mut g = self.mixer.lock().unwrap();
-            if let Some(d) = desired {
-                *g = d;
-            }
-            Ok(*g)
-        }
-        fn accel_stats(&self) -> AccelStats {
-            self.accel_stats_calls.fetch_add(1, Ordering::Relaxed);
-            AccelStats {
-                tso_enabled: true,
-                online_vcpus: 4,
-                total_vcpus: 4,
-                wfi_time_ns: 1_234_567,
-                psci_suspend_count: 17,
-                vcpus: vec![VcpuAccelStats {
-                    vcpu_index: 0,
-                    online: true,
-                    exec_time_ns: 5_000_000,
-                    wfi_time_ns: 1_234_567,
-                    thread_cpu_ns: 6_000_000,
-                    psci_suspend_count: 17,
-                    tso_enabled: true,
-                    cntv_ctl_el0: 0,
-                    cntp_ctl_el0: 0,
-                    exits: VcpuExitCounts::default(),
-                }],
-            }
-        }
-        fn tso_enabled(&self) -> bool {
-            true
-        }
-    }
-
-    fn read_capped_reply<R: BufRead>(reader: &mut R) -> String {
-        let mut buf = Vec::new();
-        loop {
-            let avail = reader.fill_buf().unwrap();
-            if avail.is_empty() {
-                break;
-            }
-            if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
-                buf.extend_from_slice(&avail[..=nl]);
-                reader.consume(nl + 1);
-                break;
-            }
-            let n = avail.len();
-            assert!(buf.len() + n <= MAX_REQUEST_BYTES);
-            buf.extend_from_slice(avail);
-            reader.consume(n);
-        }
-        String::from_utf8(buf).unwrap()
-    }
-
-    fn rpc(sock: &Path, req: Value) -> Value {
-        let mut s = UnixStream::connect(sock).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        writeln!(s, "{req}").unwrap();
-        s.flush().unwrap();
-        let mut reader = BufReader::new(s);
-        let line = read_capped_reply(&mut reader);
-        serde_json::from_str(&line).unwrap()
-    }
-
-    #[test]
-    fn control_server_handles_full_native_control_rpc_over_unix_socket() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let sock = dir.path().join("vmm.sock");
-        let target = Arc::new(FakeTarget::new());
-        let mut server = ControlServer::start(sock.clone(), target.clone()).unwrap();
-
-        assert_eq!(fs::symlink_metadata(&sock).unwrap().mode() & 0o777, 0o600);
-
-        let st = rpc(&sock, json!({"op": "status"}));
-        assert_eq!(
-            (&st["ok"], &st["running"], &st["cpus"], &st["tso"]),
-            (&json!(true), &json!(true), &json!(4), &json!(true))
-        );
-        assert_eq!(target.accel_stats_calls.load(Ordering::Relaxed), 0);
-
-        assert_eq!(rpc(&sock, json!({"op": "stop"}))["ok"], true);
-        assert_eq!(rpc(&sock, json!({"op": "status"}))["running"], false);
-        assert_eq!(rpc(&sock, json!({"op": "cont"}))["ok"], true);
-        assert_eq!(rpc(&sock, json!({"op": "status"}))["running"], true);
-
-        let bs = rpc(&sock, json!({"op": "blockstats"}));
-        assert_eq!(
-            (&bs["ok"], &bs["hd_wr_bytes"], &bs["hd_rd_bytes"], &bs["cd_rd_bytes"]),
-            (&json!(true), &json!(99_000), &json!(44_000), &json!(0))
-        );
-
-        let acc = rpc(&sock, json!({"op": "accel_stats"}));
-        assert_eq!(
-            (&acc["ok"], &acc["tso_enabled"], &acc["psci_suspend_count"], &acc["vcpus"][0]["wfi_time_ns"]),
-            (&json!(true), &json!(true), &json!(17), &json!(1_234_567))
-        );
-
-        let mx = rpc(&sock, json!({"op": "audio_mixer", "level": 204, "muted": true}));
-        assert_eq!((&mx["ok"], &mx["level"], &mx["muted"]), (&json!(true), &json!(204), &json!(true)));
-
-        assert_eq!(rpc(&sock, json!({"op": "send_key", "qcode": "spc"}))["ok"], true);
-        assert_eq!(rpc(&sock, json!({"op": "powerdown"}))["ok"], true);
-        assert!(target.powerdown_called.load(Ordering::Acquire));
-        assert_eq!(rpc(&sock, json!({"op": "disc_eject"}))["ok"], false);
-
-        assert_eq!(rpc(&sock, json!({"op": "quit"}))["ok"], true);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !target.quit_called.load(Ordering::Acquire) {
-            assert!(Instant::now() < deadline, "quit not delivered");
-            thread::sleep(Duration::from_millis(2));
-        }
-
-        server.shutdown();
-        assert!(!sock.exists());
-    }
-
-    #[test]
-    fn t_stop_1_control_server_multiclient_idle_slow_stop_and_oversized_line() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let sock = dir.path().join("vmm.sock");
-        let mut ft = FakeTarget::new();
-        ft.stop_delay = Duration::from_millis(250);
-        ft.stop_fail_msg = Some("vcpu stuck".to_string());
-        let target = Arc::new(ft);
-        let mut server = ControlServer::start(sock.clone(), target.clone()).unwrap();
-
-        // Client 1 connects and stays idle with an incomplete line.
-        let mut idle_client = UnixStream::connect(&sock).unwrap();
-        idle_client.write_all(b"{\"op\":").unwrap();
-        idle_client.flush().unwrap();
-
-        // Client 2 starts a slow failing `stop` RPC on a background thread.
-        let sock_stop = sock.clone();
-        let stop_handle = thread::spawn(move || rpc(&sock_stop, json!({"op": "stop"})));
-        thread::sleep(Duration::from_millis(30));
-
-        // Client 3 must still get an immediate `status` reply while Client 1 is idle and Client 2 is in `stop()`.
-        let t0 = Instant::now();
-        let st = rpc(&sock, json!({"op": "status"}));
-        assert_eq!((&st["ok"], &st["running"]), (&json!(true), &json!(true)));
-        assert!(t0.elapsed() < Duration::from_millis(150), "status was starved by idle/stop clients");
-
-        // Client 4 sends an oversized line (> 64 KiB) and must be rejected with valid JSON.
-        let mut big_client = UnixStream::connect(&sock).unwrap();
-        big_client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut oversized = vec![b'x'; MAX_REQUEST_BYTES + 128];
-        oversized.push(b'\n');
-        let _ = big_client.write_all(&oversized);
-        let mut reader = BufReader::new(big_client);
-        let err_val: Value = serde_json::from_str(&read_capped_reply(&mut reader)).unwrap();
-        assert_eq!(err_val["ok"], false);
-        assert!(err_val["error"].as_str().unwrap_or("").contains("maximum line length"));
-
-        // Client 5 sends `quit` concurrently while Client 1 is still connected idle.
-        assert_eq!(rpc(&sock, json!({"op": "quit"}))["ok"], true);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !target.quit_called.load(Ordering::Acquire) {
-            assert!(Instant::now() < deadline, "quit not delivered");
-            thread::sleep(Duration::from_millis(2));
-        }
-
-        // Client 2's slow `stop` completes with its error reply.
-        let stop_reply = stop_handle.join().unwrap();
-        assert_eq!((&stop_reply["ok"], &stop_reply["error"]), (&json!(false), &json!("vcpu stuck")));
-
-        // Shutdown must return immediately even though `idle_client` is still open.
-        let t_shut = Instant::now();
-        server.shutdown();
-        assert!(t_shut.elapsed() < Duration::from_secs(1), "shutdown hung on idle client");
-        drop(idle_client);
     }
 }

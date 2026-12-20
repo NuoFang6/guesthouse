@@ -195,7 +195,7 @@ impl Pl011 {
         if bytes.is_empty() {
             return;
         }
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for &b in bytes {
             if st.rx_fifo.len() < RX_FIFO_CAP {
                 st.rx_fifo.push_back(b);
@@ -207,10 +207,182 @@ impl Pl011 {
         }
     }
 
+    /// Number of unread bytes currently queued in the guest RX FIFO.
+    pub fn rx_pending(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).rx_fifo.len()
+    }
+
     /// Flush any buffered guest TX output to the underlying log sink.
     pub fn flush(&self) {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.flush_tx();
+    }
+}
+
+/// Translate a QEMU `qcode` key name into ANSI/VT100 serial bytes for pre-OS UEFI console input
+/// (`ArmVirtQemu` `TerminalDxe` reads PL011 RX bytes when Kosm-Input is not yet active).
+pub fn uefi_qcode_to_bytes(qcode: &str) -> Option<&'static [u8]> {
+    match qcode.trim().to_ascii_lowercase().as_str() {
+        "spc" | "space" => Some(b" "),
+        "ret" | "enter" | "return" | "kp_enter" => Some(b"\r"),
+        "esc" | "escape" => Some(b"\x1b"),
+        "tab" => Some(b"\t"),
+        "backspace" => Some(b"\x08"),
+        "up" => Some(b"\x1b[A"),
+        "down" => Some(b"\x1b[B"),
+        "right" => Some(b"\x1b[C"),
+        "left" => Some(b"\x1b[D"),
+        "home" => Some(b"\x1b[H"),
+        "end" => Some(b"\x1b[F"),
+        "delete" | "del" => Some(b"\x1b[3~"),
+        "pgup" | "pageup" | "page_up" => Some(b"\x1b[5~"),
+        "pgdn" | "pagedown" | "page_down" => Some(b"\x1b[6~"),
+        "f1" => Some(b"\x1bOP"),
+        "f2" => Some(b"\x1bOQ"),
+        "f3" => Some(b"\x1bOR"),
+        "f4" => Some(b"\x1bOS"),
+        "f5" => Some(b"\x1b[15~"),
+        "f6" => Some(b"\x1b[17~"),
+        "f7" => Some(b"\x1b[18~"),
+        "f8" => Some(b"\x1b[19~"),
+        "f9" => Some(b"\x1b[20~"),
+        "f10" => Some(b"\x1b[21~"),
+        "f11" => Some(b"\x1b[23~"),
+        "f12" => Some(b"\x1b[24~"),
+        "a" => Some(b"a"),
+        "b" => Some(b"b"),
+        "c" => Some(b"c"),
+        "d" => Some(b"d"),
+        "e" => Some(b"e"),
+        "f" => Some(b"f"),
+        "g" => Some(b"g"),
+        "h" => Some(b"h"),
+        "i" => Some(b"i"),
+        "j" => Some(b"j"),
+        "k" => Some(b"k"),
+        "l" => Some(b"l"),
+        "m" => Some(b"m"),
+        "n" => Some(b"n"),
+        "o" => Some(b"o"),
+        "p" => Some(b"p"),
+        "q" => Some(b"q"),
+        "r" => Some(b"r"),
+        "s" => Some(b"s"),
+        "t" => Some(b"t"),
+        "u" => Some(b"u"),
+        "v" => Some(b"v"),
+        "w" => Some(b"w"),
+        "x" => Some(b"x"),
+        "y" => Some(b"y"),
+        "z" => Some(b"z"),
+        "0" | "kp_0" => Some(b"0"),
+        "1" | "kp_1" => Some(b"1"),
+        "2" | "kp_2" => Some(b"2"),
+        "3" | "kp_3" => Some(b"3"),
+        "4" | "kp_4" => Some(b"4"),
+        "5" | "kp_5" => Some(b"5"),
+        "6" | "kp_6" => Some(b"6"),
+        "7" | "kp_7" => Some(b"7"),
+        "8" | "kp_8" => Some(b"8"),
+        "9" | "kp_9" => Some(b"9"),
+        "minus" | "kp_subtract" => Some(b"-"),
+        "equal" | "kp_equals" => Some(b"="),
+        "kp_add" => Some(b"+"),
+        "kp_multiply" => Some(b"*"),
+        "bracket_left" => Some(b"["),
+        "bracket_right" => Some(b"]"),
+        "backslash" => Some(b"\\"),
+        "semicolon" => Some(b";"),
+        "apostrophe" => Some(b"'"),
+        "grave_accent" => Some(b"`"),
+        "comma" | "kp_comma" => Some(b","),
+        "dot" | "kp_decimal" => Some(b"."),
+        "slash" | "kp_divide" => Some(b"/"),
+        "less" => Some(b"<"),
+        _ => None,
+    }
+}
+
+/// Translate a Linux evdev `KEY_*` code into ANSI/VT100 serial bytes for pre-OS UEFI console input.
+pub fn uefi_evdev_to_bytes(code: u16) -> Option<&'static [u8]> {
+    match code {
+        1 => Some(b"\x1b"),
+        2 | 79 => Some(b"1"),
+        3 | 80 => Some(b"2"),
+        4 | 81 => Some(b"3"),
+        5 | 75 => Some(b"4"),
+        6 | 76 => Some(b"5"),
+        7 | 77 => Some(b"6"),
+        8 | 71 => Some(b"7"),
+        9 | 72 => Some(b"8"),
+        10 | 73 => Some(b"9"),
+        11 | 82 => Some(b"0"),
+        12 | 74 => Some(b"-"),
+        13 | 117 => Some(b"="),
+        14 => Some(b"\x08"),
+        15 => Some(b"\t"),
+        16 => Some(b"q"),
+        17 => Some(b"w"),
+        18 => Some(b"e"),
+        19 => Some(b"r"),
+        20 => Some(b"t"),
+        21 => Some(b"y"),
+        22 => Some(b"u"),
+        23 => Some(b"i"),
+        24 => Some(b"o"),
+        25 => Some(b"p"),
+        26 => Some(b"["),
+        27 => Some(b"]"),
+        28 | 96 => Some(b"\r"),
+        30 => Some(b"a"),
+        31 => Some(b"s"),
+        32 => Some(b"d"),
+        33 => Some(b"f"),
+        34 => Some(b"g"),
+        35 => Some(b"h"),
+        36 => Some(b"j"),
+        37 => Some(b"k"),
+        38 => Some(b"l"),
+        39 => Some(b";"),
+        40 => Some(b"'"),
+        41 => Some(b"`"),
+        43 => Some(b"\\"),
+        44 => Some(b"z"),
+        45 => Some(b"x"),
+        46 => Some(b"c"),
+        47 => Some(b"v"),
+        48 => Some(b"b"),
+        49 => Some(b"n"),
+        50 => Some(b"m"),
+        51 | 121 => Some(b","),
+        52 | 83 => Some(b"."),
+        53 | 98 => Some(b"/"),
+        55 => Some(b"*"),
+        57 => Some(b" "),
+        59 => Some(b"\x1bOP"),
+        60 => Some(b"\x1bOQ"),
+        61 => Some(b"\x1bOR"),
+        62 => Some(b"\x1bOS"),
+        63 => Some(b"\x1b[15~"),
+        64 => Some(b"\x1b[17~"),
+        65 => Some(b"\x1b[18~"),
+        66 => Some(b"\x1b[19~"),
+        67 => Some(b"\x1b[20~"),
+        68 => Some(b"\x1b[21~"),
+        78 => Some(b"+"),
+        86 => Some(b"<"),
+        87 => Some(b"\x1b[23~"),
+        88 => Some(b"\x1b[24~"),
+        102 => Some(b"\x1b[H"),
+        103 => Some(b"\x1b[A"),
+        104 => Some(b"\x1b[5~"),
+        105 => Some(b"\x1b[D"),
+        106 => Some(b"\x1b[C"),
+        107 => Some(b"\x1b[F"),
+        108 => Some(b"\x1b[B"),
+        109 => Some(b"\x1b[6~"),
+        111 => Some(b"\x1b[3~"),
+        _ => None,
     }
 }
 
@@ -417,5 +589,25 @@ mod tests {
         symlink(&real_file, &link_path).unwrap();
         assert!(Pl011::new(irq, Some(&link_path)).is_err(), "symlink console.log must be rejected");
         assert_eq!(std::fs::read(&real_file).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn uefi_key_translation_covers_common_boot_and_ascii_keys() {
+        assert_eq!(uefi_qcode_to_bytes("spc"), Some(&b" "[..]));
+        assert_eq!(uefi_qcode_to_bytes("ret"), Some(&b"\r"[..]));
+        assert_eq!(uefi_qcode_to_bytes("esc"), Some(&b"\x1b"[..]));
+        assert_eq!(uefi_qcode_to_bytes("tab"), Some(&b"\t"[..]));
+        assert_eq!(uefi_qcode_to_bytes("backspace"), Some(&b"\x08"[..]));
+        assert_eq!(uefi_qcode_to_bytes("up"), Some(&b"\x1b[A"[..]));
+        assert_eq!(uefi_qcode_to_bytes("down"), Some(&b"\x1b[B"[..]));
+        assert_eq!(uefi_qcode_to_bytes("right"), Some(&b"\x1b[C"[..]));
+        assert_eq!(uefi_qcode_to_bytes("left"), Some(&b"\x1b[D"[..]));
+        assert_eq!(uefi_qcode_to_bytes("a"), Some(&b"a"[..]));
+        assert_eq!(uefi_qcode_to_bytes("shift"), None);
+
+        assert_eq!(uefi_evdev_to_bytes(57), Some(&b" "[..]));
+        assert_eq!(uefi_evdev_to_bytes(28), Some(&b"\r"[..]));
+        assert_eq!(uefi_evdev_to_bytes(103), Some(&b"\x1b[A"[..]));
+        assert_eq!(uefi_evdev_to_bytes(42), None);
     }
 }

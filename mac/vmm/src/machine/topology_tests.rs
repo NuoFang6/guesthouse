@@ -273,3 +273,167 @@ fn wave5_windows11_mmio_and_pci_topology_wires_acpi_smbios_tpm_nvme_and_slot06()
     nvme.shutdown();
     tpm_crb.shutdown();
 }
+
+#[test]
+fn disk_spec_cli_parsing_and_mixed_ro_nvme_virtio_pci_topology() {
+    use std::fs;
+    use std::sync::Arc;
+
+    use crate::gic::FakeIrqSink;
+    use crate::layout::{HOST_PAGE_SIZE, INTID_PCIE_INTA, RAM_BASE};
+    use crate::mem::GuestMemory;
+    use crate::pci::ecam::PciEcamDevice;
+    use crate::pci::{NvmePci, NvmePciConfig, PciBus, PciDummyFunc0, PciHostBridge};
+    use crate::virtio::{
+        BlockBackend, BlockFlushMode, FileBlockBackend, VirtioBlkDevice, VirtioDevice, VirtioPciDevice,
+    };
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root_img = dir.path().join("root.img");
+    let ro_virtio_img = dir.path().join("ro-virtio.img");
+    let ro_nvme_img = dir.path().join("ro-nvme.img");
+    let rw_nvme_img = dir.path().join("rw-nvme.img");
+    for p in [&root_img, &ro_virtio_img, &ro_nvme_img, &rw_nvme_img] {
+        fs::write(p, vec![0u8; 64 * 1024]).unwrap();
+    }
+
+    let spec_ro_virtio = serde_json::json!({
+        "path": ro_virtio_img.display().to_string(),
+        "read_only": true
+    })
+    .to_string();
+    let spec_ro_nvme = serde_json::json!({
+        "path": ro_nvme_img.display().to_string(),
+        "read_only": true,
+        "controller": "nvme",
+        "serial": "archive0"
+    })
+    .to_string();
+    let spec_rw_nvme = serde_json::json!({
+        "path": rw_nvme_img.display().to_string(),
+        "controller": "nvme"
+    })
+    .to_string();
+
+    // Parse mixed `--disk` (primary) + repeatable `--disk-spec` on a Windows-style slot-0x06 layout.
+    let CliParseOutcome::Run(cfg) = MachineConfig::parse_args([
+        "--guest",
+        "windows",
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--disk",
+        &root_img.display().to_string(),
+        "--disk-spec",
+        &spec_ro_virtio,
+        "--disk-spec",
+        &spec_ro_nvme,
+        "--disk-spec",
+        &spec_rw_nvme,
+    ])
+    .unwrap() else {
+        panic!("expected Run");
+    };
+
+    assert_eq!(cfg.disks.len(), 4);
+    // Primary `--disk` inherits `--guest windows` NVMe default, RW, default serial.
+    assert!(!cfg.disks[0].read_only);
+    assert_eq!(cfg.disks[0].controller, None);
+    assert_eq!(cfg.disks[0].effective_controller(cfg.disk_controller), DiskController::Nvme);
+    // `--disk-spec` without `controller` defaults to `virtio-blk` even under `--guest windows`.
+    assert!(cfg.disks[1].read_only);
+    assert_eq!(cfg.disks[1].controller, Some(DiskController::Virtio));
+    assert_eq!(cfg.disks[1].effective_controller(cfg.disk_controller), DiskController::Virtio);
+    // `--disk-spec` with `controller: "nvme"`, `read_only: true`, explicit `serial`.
+    assert!(cfg.disks[2].read_only);
+    assert_eq!(cfg.disks[2].controller, Some(DiskController::Nvme));
+    assert_eq!(cfg.disks[2].serial.as_deref(), Some("archive0"));
+    // `--disk-spec` with `controller: "nvme"`, default `read_only: false`.
+    assert!(!cfg.disks[3].read_only);
+    assert_eq!(cfg.disks[3].controller, Some(DiskController::Nvme));
+    assert_eq!(cfg.disks[3].serial, None);
+
+    // Verify deterministic non-overlapping bus-0 slots (pvg_slot = 0x06 skipped).
+    let plan = PciSlotPlan::from_config(&cfg).unwrap();
+    assert_eq!(plan.primary_disk_bdf, Some(PciBdf::new(0, 2, 0)));
+    assert_eq!(plan.extra_disk_bdfs, vec![PciBdf::new(0, 7, 0), PciBdf::new(0, 8, 0), PciBdf::new(0, 9, 0)]);
+
+    // Wire all 4 disks onto a real PciBus alongside slot 0x06 Profil B stub and verify PCI IDs + RO bits.
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * HOST_PAGE_SIZE).unwrap());
+    let irq = Arc::new(FakeIrqSink::new());
+    let bus = Arc::new(PciBus::new());
+    bus.add_device(Arc::new(PciHostBridge::new())).unwrap();
+    bus.add_device(Arc::new(PciDummyFunc0::new(0, cfg.pvg_slot))).unwrap();
+
+    let mut nvmes = Vec::new();
+    let mut blks = Vec::new();
+    for (idx, disk) in cfg.disks.iter().enumerate() {
+        let bdf = if idx == 0 { plan.primary_disk_bdf.unwrap() } else { plan.extra_disk_bdfs[idx - 1] };
+        let serial = disk
+            .serial
+            .clone()
+            .unwrap_or_else(|| if idx == 0 { cfg.disk_serial.clone() } else { format!("extra{idx}") });
+        let backend = Arc::new(
+            FileBlockBackend::open(&disk.path, serial.clone(), BlockFlushMode::None, false, disk.read_only)
+                .unwrap(),
+        );
+        assert_eq!(backend.read_only(), disk.read_only);
+        assert_eq!(backend.serial(), serial);
+        match disk.effective_controller(cfg.disk_controller) {
+            DiskController::Nvme => {
+                let intx_intid = INTID_PCIE_INTA + (u32::from(bdf.dev) % 4);
+                let nvme = Arc::new(NvmePci::new(
+                    NvmePciConfig { bdf, serial, max_io_queues: 2, intx_intid },
+                    backend,
+                    Arc::clone(&mem),
+                    Arc::clone(&irq) as Arc<dyn crate::traits::IrqSink>,
+                ));
+                bus.add_device(nvme.clone()).unwrap();
+                nvmes.push((bdf, nvme));
+            }
+            DiskController::Virtio => {
+                let blk = Arc::new(VirtioBlkDevice::new(backend, 2));
+                bus.add_device(Arc::new(VirtioPciDevice::new(
+                    bdf,
+                    blk.clone(),
+                    Arc::clone(&mem),
+                    Arc::clone(&irq) as Arc<dyn crate::traits::IrqSink>,
+                )))
+                .unwrap();
+                blks.push((bdf, blk));
+            }
+        }
+    }
+
+    let ecam = bus.ecam_device();
+    // 00:02.0 primary NVMe (1b36:0010), 00:07.0 extra RO virtio-blk (1af4:1042),
+    // 00:08.0 secondary RO NVMe (1b36:0010), 00:09.0 secondary RW NVMe (1b36:0010).
+    assert_eq!(ecam.read(PciEcamDevice::encode_offset(PciBdf::new(0, 2, 0), 0x00), 4), 0x0010_1b36);
+    assert_eq!(ecam.read(PciEcamDevice::encode_offset(PciBdf::new(0, 7, 0), 0x00), 4), 0x1042_1af4);
+    assert_eq!(ecam.read(PciEcamDevice::encode_offset(PciBdf::new(0, 8, 0), 0x00), 4), 0x0010_1b36);
+    assert_eq!(ecam.read(PciEcamDevice::encode_offset(PciBdf::new(0, 9, 0), 0x00), 4), 0x0010_1b36);
+
+    // Extra RO virtio-blk must advertise VIRTIO_BLK_F_RO (bit 5).
+    const VIRTIO_BLK_F_RO: u64 = 1 << 5;
+    assert_eq!(blks.len(), 1);
+    assert_ne!(blks[0].1.device_features() & VIRTIO_BLK_F_RO, 0, "RO --disk-spec must set VIRTIO_BLK_F_RO");
+
+    for (_, nvme) in nvmes {
+        nvme.shutdown();
+    }
+
+    // Invalid `--disk-spec` JSON cases must be rejected cleanly.
+    let base = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
+    for bad in [
+        "not-json",
+        "{}",
+        r#"{"path":""}"#,
+        r#"{"path":"/tmp/x.img","controller":"scsi"}"#,
+        r#"{"path":"/tmp/x.img","serial":"   "}"#,
+    ] {
+        let mut args = base.to_vec();
+        args.extend(["--disk-spec", bad]);
+        assert!(MachineConfig::parse_args(args).is_err(), "--disk-spec {bad} must fail");
+    }
+}

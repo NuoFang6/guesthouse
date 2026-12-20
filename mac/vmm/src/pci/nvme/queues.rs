@@ -2,15 +2,85 @@
 //! NVMe interrupt coordinator (MSI-X + legacy INTx), completion/submission queues, and
 //! lock-free doorbell routing snapshots.
 
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use super::regs::NVME_MAX_QUEUES_SLOTS;
 use crate::mem::GuestMemory;
 use crate::pci::bus::SnapshotCell;
 use crate::pci::msix::MsixState;
 use crate::traits::IrqSink;
+
+/// Bit 31 in `CoalescingConfig::int_coalescing` marks that the guest explicitly programmed
+/// `FID_INTERRUPT_COALESCING` (0x08). When unset, adaptive coalescing applies under `in_flight > 1`.
+const COALESCING_CONFIGURED_BIT: u32 = 1 << 31;
+/// Default adaptive coalescing threshold (CQEs per MSI-X) when `in_flight > 0` and guest has not
+/// explicitly programmed `FID 0x08`.
+const DEFAULT_ADAPTIVE_THR: u32 = 8;
+/// Default adaptive aggregation timeout (100 us) bounding tail latency under slow mixed I/O.
+const DEFAULT_ADAPTIVE_TIME_NS: u64 = 100_000;
+/// Maximum CQEs aggregated before forcing an MSI-X interrupt.
+const MAX_COALESCING_THR: u32 = 32;
+
+#[inline]
+fn monotonic_now_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let base = *EPOCH.get_or_init(Instant::now);
+    base.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+/// Lock-free atomic mirror of NVMe `FID_INTERRUPT_COALESCING` (0x08) and per-vector
+/// `FID_INTERRUPT_VECTOR_CONF` (`CD`, 0x09) read directly on the completion hotpath (`PERF-05`).
+pub(super) struct CoalescingConfig {
+    int_coalescing: AtomicU32,
+    vector_cd_mask: AtomicU32,
+}
+
+impl CoalescingConfig {
+    pub(super) const fn new() -> Self {
+        Self {
+            int_coalescing: AtomicU32::new(0),
+            // Vector 0 (Admin CQ) defaults to CD=1 (no coalescing); I/O vectors 1..15 allow coalescing.
+            vector_cd_mask: AtomicU32::new(1 << 0),
+        }
+    }
+
+    pub(super) fn reset(&self) {
+        self.int_coalescing.store(0, Ordering::Release);
+        self.vector_cd_mask.store(1 << 0, Ordering::Release);
+    }
+
+    pub(super) fn set_int_coalescing(&self, dw11_lo: u32) {
+        self.int_coalescing.store((dw11_lo & 0xffff) | COALESCING_CONFIGURED_BIT, Ordering::Release);
+    }
+
+    pub(super) fn set_vector_cd(&self, iv: u16, cd: bool) {
+        let bit = 1u32 << (iv & 31);
+        if cd {
+            self.vector_cd_mask.fetch_or(bit, Ordering::Release);
+        } else {
+            self.vector_cd_mask.fetch_and(!bit, Ordering::Release);
+        }
+    }
+
+    /// Return `(cd, effective_thr, time_ns)` for `vector` without taking any lock.
+    #[inline]
+    pub(super) fn effective_params(&self, vector: u16) -> (bool, u32, u64) {
+        let bit = 1u32 << (vector & 31);
+        if (self.vector_cd_mask.load(Ordering::Relaxed) & bit) != 0 {
+            return (true, 1, 0);
+        }
+        let raw = self.int_coalescing.load(Ordering::Relaxed);
+        if (raw & COALESCING_CONFIGURED_BIT) == 0 {
+            return (false, DEFAULT_ADAPTIVE_THR, DEFAULT_ADAPTIVE_TIME_NS);
+        }
+        let thr = ((raw & 0xff) + 1).min(MAX_COALESCING_THR);
+        let time_ns = u64::from((raw >> 8) & 0xff) * 100_000;
+        (false, thr, time_ns)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Interrupt Coordinator (Lock-Free MSI-X + Level-Triggered Legacy INTx)
@@ -175,6 +245,25 @@ pub(super) enum PostCqeOutcome {
 struct CqInner {
     tail: u16,
     phase: u16,
+    /// Number of CQ entries reserved by in-flight async pool commands awaiting completion.
+    reserved: u16,
+}
+
+/// RAII reservation of one slot inside a [`CompletionQueue`], ensuring async pool workers never
+/// block on `cv_space` and never starve sibling SQs when one CQ stalls.
+pub(super) struct CqSlotReservation {
+    cq: Arc<CompletionQueue>,
+    consumed: bool,
+}
+
+impl Drop for CqSlotReservation {
+    fn drop(&mut self) {
+        if !self.consumed {
+            let mut st = self.cq.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.reserved = st.reserved.saturating_sub(1);
+            self.cq.cv_space.notify_all();
+        }
+    }
 }
 
 pub(super) struct CompletionQueue {
@@ -183,29 +272,47 @@ pub(super) struct CompletionQueue {
     size: u16,
     vector: u16,
     ien: bool,
+    coalescing: Arc<CoalescingConfig>,
     pub(super) attached_sqs: AtomicUsize,
     closing: AtomicBool,
     /// Guest-updated CQ head pointer; stored with `SeqCst` for lock-free I/O head doorbells.
     head: AtomicU16,
     /// Number of I/O SQ workers currently blocked on `cv_space` (Dekker pair with `head`).
     blocked_waiters: AtomicU32,
+    /// Unnotified CQEs accumulated under interrupt coalescing (Dekker pair with `fast_in_flight`).
+    pending_cqes: AtomicU32,
+    /// Monotonic timestamp (ns) of the first pending CQE in the current coalescing window.
+    first_pending_ns: AtomicU64,
+    /// Number of in-flight fast (non-flush/non-DSM) commands targeting this CQ plus active batch guards.
+    fast_in_flight: AtomicU32,
     inner: Mutex<CqInner>,
     cv_space: Condvar,
 }
 
 impl CompletionQueue {
-    pub(super) fn new(cqid: u16, base_gpa: u64, size: u16, vector: u16, ien: bool) -> Self {
+    pub(super) fn new(
+        cqid: u16,
+        base_gpa: u64,
+        size: u16,
+        vector: u16,
+        ien: bool,
+        coalescing: Arc<CoalescingConfig>,
+    ) -> Self {
         Self {
             cqid,
             base_gpa,
             size,
             vector,
             ien,
+            coalescing,
             attached_sqs: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
             head: AtomicU16::new(0),
             blocked_waiters: AtomicU32::new(0),
-            inner: Mutex::new(CqInner { tail: 0, phase: 1 }),
+            pending_cqes: AtomicU32::new(0),
+            first_pending_ns: AtomicU64::new(0),
+            fast_in_flight: AtomicU32::new(0),
+            inner: Mutex::new(CqInner { tail: 0, phase: 1, reserved: 0 }),
             cv_space: Condvar::new(),
         }
     }
@@ -219,7 +326,7 @@ impl CompletionQueue {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let head = self.head.load(Ordering::Acquire);
         let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
-        self.size.saturating_sub(1).saturating_sub(used)
+        self.size.saturating_sub(1).saturating_sub(used.saturating_add(st.reserved))
     }
 
     pub(super) fn wake_waiters(&self) {
@@ -230,6 +337,41 @@ impl CompletionQueue {
     pub(super) fn mark_closing(&self) {
         self.closing.store(true, Ordering::Release);
         self.wake_waiters();
+    }
+
+    #[inline]
+    pub(super) fn begin_fast_op(&self) {
+        self.fast_in_flight.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(super) fn cancel_fast_op(&self, irq: &IrqCoordinator) {
+        if self.fast_in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.flush_coalesced_irq(irq);
+        }
+    }
+
+    #[inline]
+    pub(super) fn begin_fast_batch(&self) {
+        self.fast_in_flight.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(super) fn end_fast_batch(&self, irq: &IrqCoordinator) {
+        if self.fast_in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.flush_coalesced_irq(irq);
+        }
+    }
+
+    #[inline]
+    pub(super) fn flush_coalesced_irq(&self, irq: &IrqCoordinator) {
+        if !self.ien {
+            return;
+        }
+        if self.pending_cqes.swap(0, Ordering::SeqCst) > 0 {
+            self.first_pending_ns.store(0, Ordering::Relaxed);
+            self.notify_irq(irq);
+        }
     }
 
     fn write_cqe_to_mem(&self, mem: &GuestMemory, tail: u16, phase: u16, cqe: CqePayload) -> bool {
@@ -245,15 +387,12 @@ impl CompletionQueue {
             return false;
         }
         // Publish DW0..DW2 before flipping the phase tag in DW3 so a polling guest vCPU
-        // never observes a partial CQE on weakly-ordered ARM64.
+        // never observes a partial CQE on weakly-ordered ARM64 (`PERF-12`: omit per-CQE SeqCst,
+        // issuing SeqCst once per IRQ raise inside `notify_irq` / `try_post_cqe`).
         fence(Ordering::Release);
         let status_phase = (cqe.status << 1) | (phase & 1);
         let dw3 = (u32::from(status_phase) << 16) | u32::from(cqe.cid);
-        if mem.write_u32_le(entry_gpa + 12, dw3).is_none() {
-            return false;
-        }
-        fence(Ordering::SeqCst);
-        true
+        mem.write_u32_le(entry_gpa + 12, dw3).is_some()
     }
 
     /// Non-blocking CQE post (used by Admin CQ on the vCPU thread).
@@ -274,6 +413,7 @@ impl CompletionQueue {
                 st.tail = 0;
                 st.phase ^= 1;
             }
+            fence(Ordering::SeqCst);
             if self.ien {
                 if irq.msix.is_enabled() {
                     raise_msix = true;
@@ -288,51 +428,187 @@ impl CompletionQueue {
         true
     }
 
-    /// Post a CQE from an I/O SQ worker thread under a single `cq.inner` acquisition, blocking on
-    /// `cv_space` if CQ is temporarily full (notifying the guest before waiting so it can reap
-    /// pending CQEs). Returns whether the CQ is at least half full after posting.
-    pub(super) fn post_cqe_io_no_irq(
+    /// Wait for one unreserved slot in this CQ (notifying the guest before blocking so it reaps
+    /// pending CQEs) and return an RAII [`CqSlotReservation`]. Returns `None` if closing/stopped.
+    pub(super) fn reserve_slot(
+        self: &Arc<Self>,
+        irq: &IrqCoordinator,
+        stop: &AtomicBool,
+    ) -> Option<CqSlotReservation> {
+        let max_cap = self.size.saturating_sub(1);
+        let mut st = self.inner.lock().unwrap();
+        loop {
+            let head = self.head.load(Ordering::Acquire);
+            let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
+            if used.saturating_add(st.reserved) < max_cap {
+                st.reserved += 1;
+                return Some(CqSlotReservation { cq: Arc::clone(self), consumed: false });
+            }
+            if self.closing.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                return None;
+            }
+            // Dekker step 1: publish blocked waiter BEFORE re-checking `head` so a concurrent
+            // lock-free `update_head_io` cannot skip waking us.
+            self.blocked_waiters.fetch_add(1, Ordering::SeqCst);
+            let head2 = self.head.load(Ordering::SeqCst);
+            let used2 = if st.tail >= head2 { st.tail - head2 } else { self.size - head2 + st.tail };
+            if used2.saturating_add(st.reserved) < max_cap {
+                self.blocked_waiters.fetch_sub(1, Ordering::Release);
+                st.reserved += 1;
+                return Some(CqSlotReservation { cq: Arc::clone(self), consumed: false });
+            }
+            if self.ien && used2 > 0 {
+                self.pending_cqes.store(0, Ordering::Release);
+                self.first_pending_ns.store(0, Ordering::Relaxed);
+                fence(Ordering::SeqCst);
+                if !irq.try_raise_msix(self.vector) {
+                    // Lock order: `cq.inner` -> `irq.intx_lock`.
+                    irq.set_cq_intx_pending(self.cqid, true);
+                }
+            }
+            st = self.cv_space.wait(st).unwrap();
+            self.blocked_waiters.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// Post a CQE into a previously reserved slot from a pool worker without ever blocking on
+    /// `cv_space`, sampling `sq_head_src` inside `cq.inner` to guarantee strict SQHD monotonicity
+    /// across out-of-order parallel completions.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn post_reserved_cqe_io(
+        &self,
+        mut slot: CqSlotReservation,
+        mem: &GuestMemory,
+        sq_head_src: &AtomicU16,
+        sq_id: u16,
+        cid: u16,
+        dw0: u32,
+        status: u16,
+        irq: &IrqCoordinator,
+        is_fast: bool,
+    ) {
+        slot.consumed = true;
+        let nearly_full = {
+            let mut st = self.inner.lock().unwrap();
+            st.reserved = st.reserved.saturating_sub(1);
+            let sq_head = sq_head_src.load(Ordering::Acquire);
+            if !self.write_cqe_to_mem(mem, st.tail, st.phase, CqePayload { sq_head, sq_id, cid, dw0, status })
+            {
+                self.cv_space.notify_all();
+                drop(st);
+                if is_fast {
+                    self.cancel_fast_op(irq);
+                }
+                return;
+            }
+            st.tail = if st.tail + 1 >= self.size { 0 } else { st.tail + 1 };
+            if st.tail == 0 {
+                st.phase ^= 1;
+            }
+            let head = self.head.load(Ordering::Acquire);
+            let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
+            usize::from(used) * 2 >= usize::from(self.size)
+        };
+        self.record_cqe_and_maybe_notify(irq, nearly_full, is_fast);
+    }
+
+    /// Zero-hop synchronous CQE post for the QD=1 fast path (blocks on `cv_space` if CQ is full,
+    /// then notifies immediately since `fast_in_flight == 0`).
+    pub(super) fn post_cqe_io_sync(
         &self,
         mem: &GuestMemory,
         cqe: CqePayload,
         irq: &IrqCoordinator,
         stop: &AtomicBool,
     ) -> PostCqeOutcome {
-        let mut st = self.inner.lock().unwrap();
-        let next_tail = if st.tail + 1 >= self.size { 0 } else { st.tail + 1 };
-        loop {
-            let head = self.head.load(Ordering::Acquire);
-            if next_tail != head {
-                break;
+        let max_cap = self.size.saturating_sub(1);
+        let nearly_full = {
+            let mut st = self.inner.lock().unwrap();
+            loop {
+                let head = self.head.load(Ordering::Acquire);
+                let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
+                if used.saturating_add(st.reserved) < max_cap {
+                    break;
+                }
+                if self.closing.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                    return PostCqeOutcome::Closed;
+                }
+                self.blocked_waiters.fetch_add(1, Ordering::SeqCst);
+                let head2 = self.head.load(Ordering::SeqCst);
+                let used2 = if st.tail >= head2 { st.tail - head2 } else { self.size - head2 + st.tail };
+                if used2.saturating_add(st.reserved) < max_cap {
+                    self.blocked_waiters.fetch_sub(1, Ordering::Release);
+                    break;
+                }
+                if self.ien && used2 > 0 {
+                    self.pending_cqes.store(0, Ordering::Release);
+                    self.first_pending_ns.store(0, Ordering::Relaxed);
+                    fence(Ordering::SeqCst);
+                    if !irq.try_raise_msix(self.vector) {
+                        irq.set_cq_intx_pending(self.cqid, true);
+                    }
+                }
+                st = self.cv_space.wait(st).unwrap();
+                self.blocked_waiters.fetch_sub(1, Ordering::Release);
             }
-            if self.closing.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+            if !self.write_cqe_to_mem(mem, st.tail, st.phase, cqe) {
                 return PostCqeOutcome::Closed;
             }
-            // Dekker step 1: publish blocked waiter BEFORE re-checking `head` so a concurrent
-            // lock-free `update_head_io` cannot skip waking us.
-            self.blocked_waiters.fetch_add(1, Ordering::SeqCst);
-            if next_tail != self.head.load(Ordering::SeqCst) {
-                self.blocked_waiters.fetch_sub(1, Ordering::Release);
-                break;
+            st.tail = if st.tail + 1 >= self.size { 0 } else { st.tail + 1 };
+            if st.tail == 0 {
+                st.phase ^= 1;
             }
-            if self.ien && !irq.try_raise_msix(self.vector) {
-                // Lock order: `cq.inner` -> `irq.intx_lock`.
-                irq.set_cq_intx_pending(self.cqid, true);
-            }
-            st = self.cv_space.wait(st).unwrap();
-            self.blocked_waiters.fetch_sub(1, Ordering::Release);
-        }
-        if !self.write_cqe_to_mem(mem, st.tail, st.phase, cqe) {
-            return PostCqeOutcome::Closed;
-        }
-        st.tail = next_tail;
-        if st.tail == 0 {
-            st.phase ^= 1;
-        }
-        let head = self.head.load(Ordering::Acquire);
-        let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
-        let nearly_full = usize::from(used) * 2 >= usize::from(self.size);
+            let head = self.head.load(Ordering::Acquire);
+            let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
+            usize::from(used) * 2 >= usize::from(self.size)
+        };
+        self.record_cqe_and_maybe_notify(irq, nearly_full, false);
         PostCqeOutcome::Posted { nearly_full }
+    }
+
+    #[inline]
+    fn record_cqe_and_maybe_notify(&self, irq: &IrqCoordinator, nearly_full: bool, is_fast: bool) {
+        if !self.ien {
+            if is_fast {
+                self.fast_in_flight.fetch_sub(1, Ordering::Release);
+            }
+            return;
+        }
+        let (cd, thr, time_ns) = self.coalescing.effective_params(self.vector);
+        if cd {
+            if is_fast {
+                self.fast_in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+            self.pending_cqes.store(0, Ordering::Release);
+            self.first_pending_ns.store(0, Ordering::Relaxed);
+            self.notify_irq(irq);
+            return;
+        }
+
+        let pending = self.pending_cqes.fetch_add(1, Ordering::SeqCst) + 1;
+        let rem = if is_fast {
+            self.fast_in_flight.fetch_sub(1, Ordering::SeqCst) - 1
+        } else {
+            self.fast_in_flight.load(Ordering::SeqCst)
+        };
+
+        let mut should_fire = !is_fast || rem == 0 || nearly_full || pending >= thr;
+        if !should_fire && time_ns > 0 {
+            let now = monotonic_now_ns();
+            if pending == 1 {
+                self.first_pending_ns.store(now, Ordering::Relaxed);
+            } else {
+                let first = self.first_pending_ns.load(Ordering::Relaxed);
+                if first != 0 && now.saturating_sub(first) >= time_ns {
+                    should_fire = true;
+                }
+            }
+        }
+
+        if should_fire && self.pending_cqes.swap(0, Ordering::SeqCst) > 0 {
+            self.first_pending_ns.store(0, Ordering::Relaxed);
+            self.notify_irq(irq);
+        }
     }
 
     #[inline]
@@ -340,6 +616,7 @@ impl CompletionQueue {
         if !self.ien {
             return;
         }
+        fence(Ordering::SeqCst);
         if irq.try_raise_msix(self.vector) {
             return;
         }

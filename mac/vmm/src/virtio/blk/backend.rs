@@ -3,6 +3,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::Mutex;
@@ -12,6 +13,73 @@ use super::MAX_SEGMENTS;
 
 const APFS_BLOCK_SIZE: u64 = 4096;
 const STACK_IOV_CAP: usize = 64;
+
+/// Apple Silicon 128-byte cache-line-aligned wrapper preventing cross-core false sharing on
+/// hot atomics and locks accessed by concurrent storage workers.
+#[repr(align(128))]
+pub(crate) struct CacheLinePadded<T>(pub(crate) T);
+
+impl<T> CacheLinePadded<T> {
+    #[inline]
+    pub(crate) const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> Deref for CacheLinePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for CacheLinePadded<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+/// Cache-line-isolated cumulative byte counters shared across all workers of a storage controller.
+pub(crate) struct IoCounters {
+    rd_bytes: CacheLinePadded<AtomicU64>,
+    wr_bytes: CacheLinePadded<AtomicU64>,
+}
+
+impl IoCounters {
+    pub(crate) const fn new() -> Self {
+        Self {
+            rd_bytes: CacheLinePadded::new(AtomicU64::new(0)),
+            wr_bytes: CacheLinePadded::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_rd(&self, bytes: u64) {
+        if bytes > 0 {
+            self.rd_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_wr(&self, bytes: u64) {
+        if bytes > 0 {
+            self.wr_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rd_bytes(&self) -> u64 {
+        self.rd_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn wr_bytes(&self) -> u64 {
+        self.wr_bytes.load(Ordering::Relaxed)
+    }
+}
 
 /// Darwin host disk flush mode for `VIRTIO_BLK_T_FLUSH`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -74,13 +142,13 @@ pub struct FileBlockBackend {
     flush_mode: BlockFlushMode,
     read_only: bool,
     /// Monotonically incremented (`Release`) after each host write/discard/write_zeroes.
-    dirty_gen: AtomicU64,
+    dirty_gen: CacheLinePadded<AtomicU64>,
     /// Lock-free mirror of the highest generation durably flushed to host storage.
-    flushed_gen_fast: AtomicU64,
+    flushed_gen_fast: CacheLinePadded<AtomicU64>,
     /// Serializes host `fcntl` flush barriers and protects the authoritative flushed generation.
-    flush_lock: Mutex<u64>,
+    flush_lock: CacheLinePadded<Mutex<u64>>,
     #[cfg(test)]
-    pub(super) sync_calls: AtomicU64,
+    pub(super) sync_calls: CacheLinePadded<AtomicU64>,
 }
 
 impl FileBlockBackend {
@@ -116,17 +184,19 @@ impl FileBlockBackend {
             serial,
             flush_mode,
             read_only,
-            dirty_gen: AtomicU64::new(0),
-            flushed_gen_fast: AtomicU64::new(0),
-            flush_lock: Mutex::new(0),
+            dirty_gen: CacheLinePadded::new(AtomicU64::new(0)),
+            flushed_gen_fast: CacheLinePadded::new(AtomicU64::new(0)),
+            flush_lock: CacheLinePadded::new(Mutex::new(0)),
             #[cfg(test)]
-            sync_calls: AtomicU64::new(0),
+            sync_calls: CacheLinePadded::new(AtomicU64::new(0)),
         })
     }
 
     #[inline]
     fn mark_dirty(&self) {
-        self.dirty_gen.fetch_add(1, Ordering::Release);
+        if !self.read_only && self.flush_mode != BlockFlushMode::None {
+            self.dirty_gen.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub(super) fn sync_file(&self) -> io::Result<()> {
@@ -321,25 +391,23 @@ impl BlockBackend for FileBlockBackend {
             return unsafe { pread_exact_at(fd, offset, ptr, len) };
         }
 
-        let non_empty = slices.iter().filter(|&&(_, l)| l > 0).count();
-        if non_empty <= STACK_IOV_CAP {
-            let mut stack_iovs = [libc::iovec { iov_base: core::ptr::null_mut(), iov_len: 0 }; STACK_IOV_CAP];
-            let mut n = 0usize;
-            for &(ptr, len) in slices.iter() {
-                if len > 0 {
-                    stack_iovs[n] = libc::iovec { iov_base: ptr.cast(), iov_len: len };
-                    n += 1;
+        let mut stack_iovs = [libc::iovec { iov_base: core::ptr::null_mut(), iov_len: 0 }; STACK_IOV_CAP];
+        if let Some(n) = coalesce_to_stack_iovs(slices, |p| p, &mut stack_iovs) {
+            return match n {
+                0 => Ok(()),
+                1 => {
+                    let iov = stack_iovs[0];
+                    // SAFETY: coalesced span consists of caller-validated contiguous writable memory.
+                    unsafe { pread_exact_at(fd, offset, iov.iov_base.cast(), iov.iov_len) }
                 }
-            }
-            // SAFETY: every populated iovec points to valid writable guest RAM.
-            return unsafe { preadv_all(fd, offset, &mut stack_iovs[..n]) };
+                _ => {
+                    // SAFETY: every populated iovec points to valid writable guest RAM.
+                    unsafe { preadv_all(fd, offset, &mut stack_iovs[..n]) }
+                }
+            };
         }
 
-        let mut iovs: Vec<libc::iovec> = slices
-            .iter()
-            .filter(|&&(_, l)| l > 0)
-            .map(|&(ptr, len)| libc::iovec { iov_base: ptr.cast(), iov_len: len })
-            .collect();
+        let mut iovs = coalesce_to_vec_iovs(slices, |p| p);
         // SAFETY: every iovec points to valid writable guest RAM.
         unsafe { preadv_all(fd, offset, &mut iovs) }
     }
@@ -365,25 +433,22 @@ impl BlockBackend for FileBlockBackend {
             // SAFETY: caller guarantees `[ptr, ptr + len)` is valid readable guest RAM.
             unsafe { pwrite_exact_at(fd, offset, ptr, len) }
         } else {
-            let non_empty = slices.iter().filter(|&&(_, l)| l > 0).count();
-            if non_empty <= STACK_IOV_CAP {
-                let mut stack_iovs =
-                    [libc::iovec { iov_base: core::ptr::null_mut(), iov_len: 0 }; STACK_IOV_CAP];
-                let mut n = 0usize;
-                for &(ptr, len) in slices.iter() {
-                    if len > 0 {
-                        stack_iovs[n] = libc::iovec { iov_base: ptr.cast_mut().cast(), iov_len: len };
-                        n += 1;
+            let mut stack_iovs = [libc::iovec { iov_base: core::ptr::null_mut(), iov_len: 0 }; STACK_IOV_CAP];
+            if let Some(n) = coalesce_to_stack_iovs(slices, |p: *const u8| p.cast_mut(), &mut stack_iovs) {
+                match n {
+                    0 => Ok(()),
+                    1 => {
+                        let iov = stack_iovs[0];
+                        // SAFETY: coalesced span consists of caller-validated contiguous readable memory.
+                        unsafe { pwrite_exact_at(fd, offset, iov.iov_base.cast_const().cast(), iov.iov_len) }
+                    }
+                    _ => {
+                        // SAFETY: every populated iovec points to valid readable guest RAM.
+                        unsafe { pwritev_all(fd, offset, &mut stack_iovs[..n]) }
                     }
                 }
-                // SAFETY: every populated iovec points to valid readable guest RAM.
-                unsafe { pwritev_all(fd, offset, &mut stack_iovs[..n]) }
             } else {
-                let mut iovs: Vec<libc::iovec> = slices
-                    .iter()
-                    .filter(|&&(_, l)| l > 0)
-                    .map(|&(ptr, len)| libc::iovec { iov_base: ptr.cast_mut().cast(), iov_len: len })
-                    .collect();
+                let mut iovs = coalesce_to_vec_iovs(slices, |p: *const u8| p.cast_mut());
                 // SAFETY: every iovec points to valid readable guest RAM.
                 unsafe { pwritev_all(fd, offset, &mut iovs) }
             }
@@ -440,6 +505,62 @@ impl BlockBackend for FileBlockBackend {
         self.mark_dirty();
         Ok(())
     }
+}
+
+/// Coalesce adjacent contiguous `(ptr, len)` slices into `stack_iovs`, skipping empty entries.
+/// Returns `Some(count)` when all coalesced runs fit in `STACK_IOV_CAP`, or `None` on overflow.
+pub(super) fn coalesce_to_stack_iovs<P: Copy>(
+    slices: &[(P, usize)],
+    to_ptr: impl Fn(P) -> *mut u8,
+    stack_iovs: &mut [libc::iovec; STACK_IOV_CAP],
+) -> Option<usize> {
+    let mut n = 0usize;
+    for &(raw, len) in slices {
+        if len == 0 {
+            continue;
+        }
+        let ptr = to_ptr(raw);
+        if n > 0 {
+            let prev = &mut stack_iovs[n - 1];
+            if prev.iov_base.addr().checked_add(prev.iov_len) == Some(ptr.addr())
+                && let Some(merged_len) = prev.iov_len.checked_add(len)
+                && merged_len <= isize::MAX as usize
+            {
+                prev.iov_len = merged_len;
+                continue;
+            }
+        }
+        if n == STACK_IOV_CAP {
+            return None;
+        }
+        stack_iovs[n] = libc::iovec { iov_base: ptr.cast(), iov_len: len };
+        n += 1;
+    }
+    Some(n)
+}
+
+/// Heap fallback for coalescing slices when more than `STACK_IOV_CAP` disjoint runs exist.
+pub(super) fn coalesce_to_vec_iovs<P: Copy>(
+    slices: &[(P, usize)],
+    to_ptr: impl Fn(P) -> *mut u8,
+) -> Vec<libc::iovec> {
+    let mut iovs: Vec<libc::iovec> = Vec::with_capacity(slices.len());
+    for &(raw, len) in slices {
+        if len == 0 {
+            continue;
+        }
+        let ptr = to_ptr(raw);
+        if let Some(prev) = iovs.last_mut()
+            && prev.iov_base.addr().checked_add(prev.iov_len) == Some(ptr.addr())
+            && let Some(merged_len) = prev.iov_len.checked_add(len)
+            && merged_len <= isize::MAX as usize
+        {
+            prev.iov_len = merged_len;
+            continue;
+        }
+        iovs.push(libc::iovec { iov_base: ptr.cast(), iov_len: len });
+    }
+    iovs
 }
 
 /// # Safety

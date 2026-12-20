@@ -53,41 +53,65 @@ fn routing_policy_enforces_auto_explicit_and_env_override_rules() {
         assert_eq!(resolve_vmm(VmmPreference::Auto, &linux_native), VmmKind::GuesthouseVmm);
     }
 
-    // Any disqualifier sends Auto to QEMU.
+    // Daily-driver features now supported natively remain auto-eligible individually and combined.
+    for promoted in [
+        VmmRoutingContext { is_offline_net: true, ..linux_native },
+        VmmRoutingContext { has_readonly_extra_disk: true, ..linux_native },
+        VmmRoutingContext { has_nvme_extra_disk: true, ..linux_native },
+        VmmRoutingContext { has_remote_view: true, ..linux_native },
+        VmmRoutingContext { has_mcp_control: true, ..linux_native },
+        VmmRoutingContext {
+            is_offline_net: true,
+            has_readonly_extra_disk: true,
+            has_nvme_extra_disk: true,
+            has_remote_view: true,
+            has_mcp_control: true,
+            ..linux_native
+        },
+    ] {
+        assert!(promoted.is_auto_eligible(), "expected auto-eligible: {promoted:?}");
+        assert_eq!(promoted.auto_fallback_reason(), None);
+        assert_eq!(promoted.native_blocker(), None);
+        assert_eq!(
+            resolve_vmm_decision_with_env(VmmPreference::Auto, None, &promoted),
+            Ok(VmmKind::GuesthouseVmm)
+        );
+        assert_eq!(
+            resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &promoted),
+            Ok(VmmKind::GuesthouseVmm)
+        );
+    }
+
+    // Remaining disqualifiers still send Auto to QEMU.
     for disqualified in [
         VmmRoutingContext { is_unsupported_arch: true, ..linux_native },
         VmmRoutingContext { native_available: false, ..linux_native },
         VmmRoutingContext { is_linux: false, ..linux_native },
+        VmmRoutingContext { is_windows: true, ..linux_native },
         VmmRoutingContext { has_usb_host: true, ..linux_native },
         VmmRoutingContext { is_bridged_net: true, ..linux_native },
-        VmmRoutingContext { is_offline_net: true, ..linux_native },
         VmmRoutingContext { is_installer: true, ..linux_native },
         VmmRoutingContext { has_cdrom_disc: true, ..linux_native },
         VmmRoutingContext { has_legacy_9p_share: true, ..linux_native },
         VmmRoutingContext { has_legacy_pvg: true, ..linux_native },
         VmmRoutingContext { has_tpm: true, ..linux_native },
-        VmmRoutingContext { has_readonly_extra_disk: true, ..linux_native },
-        VmmRoutingContext { has_nvme_extra_disk: true, ..linux_native },
-        VmmRoutingContext { has_remote_view: true, ..linux_native },
-        VmmRoutingContext { has_mcp_control: true, ..linux_native },
         VmmRoutingContext { kosm_bus_disabled: true, ..linux_native },
     ] {
-        assert!(!disqualified.is_auto_eligible());
+        assert!(!disqualified.is_auto_eligible(), "expected QEMU fallback: {disqualified:?}");
         assert_eq!(
             resolve_vmm_decision_with_env(VmmPreference::Auto, None, &disqualified),
             Ok(VmmKind::Qemu)
         );
     }
 
-    // Unsupported host arch and read-only extra disks block explicit native too.
-    for (blocked, needle) in [
-        (VmmRoutingContext { is_unsupported_arch: true, ..linux_native }, "arm64"),
-        (VmmRoutingContext { has_readonly_extra_disk: true, ..linux_native }, "Read-only"),
-    ] {
-        let err = resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &blocked)
-            .expect_err("must reject unsafe or unsupported native launch");
-        assert!(err.contains(needle), "expected '{needle}' in '{err}'");
-    }
+    // Unsupported host arch still blocks explicit native.
+    let err = resolve_vmm_decision_with_env(
+        VmmPreference::GuesthouseVmm,
+        None,
+        &VmmRoutingContext { is_unsupported_arch: true, ..linux_native },
+    )
+    .expect_err("must reject unsupported host arch for native launch");
+    assert!(err.contains("arm64"), "expected 'arm64' in '{err}'");
 
     // Explicit Qemu always selects Qemu.
     assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Qemu, None, &linux_native), Ok(VmmKind::Qemu));
@@ -272,10 +296,14 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         Ok(VmmKind::Qemu)
     );
 
-    // Installer ISO, CD-ROM disc, USB host, manual Linux, TPM, read-only/NVMe extra disks,
-    // binary missing -> QEMU in Auto.
+    // Offline networking, read-only extra disks, and NVMe extra disks all route to GuesthouseVmm
+    // in Auto and explicit native modes.
     use crate::extra_disks::DiskController;
     use crate::launch::ExtraDiskLaunch;
+    let offline_linux = Launch {
+        network: NetworkSettings { mode: NetworkMode::None, ..Default::default() },
+        ..base_linux.clone()
+    };
     let ro_extra = Launch {
         extra_disks: vec![ExtraDiskLaunch {
             path: "/vm/ro.img".into(),
@@ -292,6 +320,14 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         }],
         ..base_linux.clone()
     };
+    let ro_nvme_extra = Launch {
+        extra_disks: vec![ExtraDiskLaunch {
+            path: "/vm/ro-nvme.img".into(),
+            read_only: true,
+            controller: DiskController::Nvme,
+        }],
+        ..base_linux.clone()
+    };
     let virtio_rw_extra = Launch {
         extra_disks: vec![ExtraDiskLaunch {
             path: "/vm/rw.img".into(),
@@ -300,40 +336,87 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         }],
         ..base_linux.clone()
     };
-    // Writable virtio-blk extra disk remains eligible for Auto native.
-    assert_eq!(
-        resolve_vmm_decision_with_env(
-            VmmPreference::Auto,
-            None,
-            &VmmRoutingContext::from_launch(&virtio_rw_extra, true, false)
-        ),
-        Ok(VmmKind::GuesthouseVmm)
-    );
-    // Writable NVMe extra disk falls back in Auto, but remains allowed for explicit native.
-    let nvme_extra_ctx = VmmRoutingContext::from_launch(&nvme_extra, true, false);
-    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &nvme_extra_ctx), Ok(VmmKind::Qemu));
-    assert_eq!(
-        resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &nvme_extra_ctx),
-        Ok(VmmKind::GuesthouseVmm)
-    );
-    // Read-only extra disk falls back in Auto AND is blocked for explicit native.
-    let ro_extra_ctx = VmmRoutingContext::from_launch(&ro_extra, true, false);
-    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &ro_extra_ctx), Ok(VmmKind::Qemu));
-    assert!(resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &ro_extra_ctx).is_err());
+    for promoted_launch in [offline_linux, virtio_rw_extra, ro_extra, nvme_extra, ro_nvme_extra] {
+        let promoted_ctx = VmmRoutingContext::from_launch(&promoted_launch, true, false);
+        assert_eq!(
+            resolve_vmm_decision_with_env(VmmPreference::Auto, None, &promoted_ctx),
+            Ok(VmmKind::GuesthouseVmm)
+        );
+        assert_eq!(
+            resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &promoted_ctx),
+            Ok(VmmKind::GuesthouseVmm)
+        );
+    }
 
+    // Remaining Auto disqualifiers: installer ISO, CD-ROM disc, USB stick, manual Linux,
+    // vTPM 2.0, USB host passthrough, and missing native binary -> QEMU in Auto.
     for (launch_case, has_usb, native_avail) in [
         (Launch { installer: Some("/iso/fed.iso".into()), ..base_linux.clone() }, false, true),
         (Launch { disc: Some("/iso/data.iso".into()), ..base_linux.clone() }, false, true),
+        (Launch { stick: Some("/vm/stick.img".into()), ..base_linux.clone() }, false, true),
         (Launch { manual_linux: true, ..base_linux.clone() }, false, true),
         (Launch { tpm_socket: Some("/run/fed/swtpm.sock".into()), ..base_linux.clone() }, false, true),
-        (ro_extra, false, true),
-        (nvme_extra, false, true),
         (base_linux.clone(), true, true),
         (base_linux, false, false),
     ] {
         let ctx = VmmRoutingContext::from_launch(&launch_case, native_avail, has_usb);
         assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &ctx), Ok(VmmKind::Qemu));
     }
+}
+
+#[test]
+fn from_machine_launch_routes_fedora_daily_driver_with_remote_view_mcp_offline_ro_nvme_to_native() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let machines = dir.path().join("Machines");
+    let fed_dir = machines.join("fedora");
+    fs::create_dir_all(&fed_dir).unwrap();
+    fs::write(
+        fed_dir.join(crate::store::MACHINE_FILE),
+        serde_json::json!({
+            "name": "Fedora",
+            "kind": "linux",
+            "cores": 4,
+            "memory_mb": 4096,
+            "disk": "disk.img",
+            "firmware_code": "code.fd",
+            "firmware_vars": "vars.fd",
+            "allow_remote_view": true,
+            "allow_mcp": true,
+            "shared_folder": "/Users/alex/Work",
+            "shared_folder_virtiofs": true,
+            "network": { "mode": "none" },
+            "extra_disks": [
+                { "path": "ro-blk.img", "read_only": true, "controller": "virtio-blk" },
+                { "path": "rw-nvme.img", "read_only": false, "controller": "nvme" },
+                { "path": "ro-nvme.img", "read_only": true, "controller": "nvme" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut machine = crate::store::find(&machines, "fedora").unwrap();
+    let launch = machine.launch.clone().expect("launch built from machine.json");
+    let ctx = VmmRoutingContext::from_machine_launch(&machine, &launch, true, false);
+
+    assert!(ctx.is_linux);
+    assert!(ctx.has_remote_view);
+    assert!(ctx.has_mcp_control);
+    assert!(ctx.is_offline_net);
+    assert!(ctx.has_readonly_extra_disk);
+    assert!(ctx.has_nvme_extra_disk);
+    assert!(!ctx.has_legacy_9p_share);
+    assert!(ctx.is_auto_eligible());
+    assert_eq!(ctx.auto_fallback_reason(), None);
+    assert_eq!(ctx.native_blocker(), None);
+    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &ctx), Ok(VmmKind::GuesthouseVmm));
+
+    // Legacy 9p shared folder on the same machine still routes to QEMU in Auto.
+    machine.shared_folder_virtiofs = false;
+    let legacy_ctx = VmmRoutingContext::from_machine_launch(&machine, &launch, true, false);
+    assert!(legacy_ctx.has_legacy_9p_share);
+    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &legacy_ctx), Ok(VmmKind::Qemu));
+    assert!(resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &legacy_ctx).is_err());
 }
 
 #[test]

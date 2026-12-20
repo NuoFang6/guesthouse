@@ -1,22 +1,34 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! High-performance multi-queue Modern VirtIO 1.0 Block device (`virtio-blk-pci`, `1af4:1042`)
-//! with dedicated per-queue worker threads (0 idle wakeups/s), zero-copy `preadv`/`pwritev`
-//! directly on `GuestMemory`, Darwin `F_BARRIERFSYNC`/`F_FULLFSYNC` flush modes, and
-//! `F_PUNCHHOLE` APFS discard/write-zeroes.
+//! with lock-free doorbell routing, zero-hop QD=1 synchronous fast path, bounded parallel I/O
+//! worker pool (0 idle wakeups/s), zero-copy coalesced `preadv`/`pwritev` directly on
+//! `GuestMemory`, Darwin `F_BARRIERFSYNC`/`F_FULLFSYNC` flush modes, and `F_PUNCHHOLE` APFS
+//! discard/write-zeroes.
 
-mod backend;
+pub(crate) mod backend;
+pub(crate) mod pool;
+mod request;
+mod worker;
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+use backend::IoCounters;
 pub use backend::{BlockBackend, BlockFlushMode, FileBlockBackend};
+use pool::BoundedIoPool;
+#[cfg(test)]
+use request::process_blk_request;
+use worker::{BlkIoJob, blk_queue_worker, create_blk_pool};
 
 use crate::mem::GuestMemory;
+use crate::pci::bus::SnapshotCell;
 use crate::virtio::VIRTIO_COMMON_FEATURES;
-use crate::virtio::pci::{VirtioActivateContext, VirtioDevice, VirtioInterrupt};
-use crate::virtio::queue::{DescriptorChain, Virtqueue};
+use crate::virtio::pci::{VirtioActivateContext, VirtioDevice};
+#[cfg(test)]
+use crate::virtio::queue::DescriptorChain;
+use crate::virtio::queue::Virtqueue;
 
 const VIRTIO_ID_BLOCK: u16 = 2;
 const PCI_CLASS_STORAGE_SCSI: u32 = 0x01_00_00;
@@ -56,15 +68,16 @@ const MAX_DISCARD_SEG: u32 = 16;
 const MAX_DISCARD_PAYLOAD_BYTES: usize = (MAX_DISCARD_SEG as usize) * 16;
 const MAX_DISCARD_TOTAL_SECTORS: u64 = MAX_DISCARD_SECTORS as u64;
 const DEFAULT_QUEUE_SIZE: u16 = 256;
+const MAX_BLK_QUEUES: usize = 8;
 
 // ---------------------------------------------------------------------------
 // Per-Queue Quiescent Wake Mechanism (0 idle wakeups/s)
 // ---------------------------------------------------------------------------
 
-struct QueueWake {
+pub(super) struct QueueWake {
     kicked: AtomicBool,
     sleeping: AtomicBool,
-    stop: AtomicBool,
+    pub(super) stop: AtomicBool,
     mu: Mutex<()>,
     cv: Condvar,
 }
@@ -97,11 +110,11 @@ impl QueueWake {
     }
 
     #[inline]
-    fn is_stopped(&self) -> bool {
+    pub(super) fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
 
-    fn wait_for_work(&self, queue: &Virtqueue, mem: &GuestMemory) -> bool {
+    pub(super) fn wait_for_work(&self, queue: &Virtqueue, mem: &GuestMemory) -> bool {
         if self.stop.load(Ordering::Acquire) {
             return false;
         }
@@ -126,55 +139,79 @@ impl QueueWake {
     }
 }
 
+/// Lock-free doorbell routing table published on `activate`/`reset` and borrowed without locks or
+/// `Arc::clone` on every vCPU `notify_queue` exit (`PERF-10`).
+struct BlkWakeSnapshot {
+    wakes: [Option<Arc<QueueWake>>; MAX_BLK_QUEUES],
+}
+
+impl BlkWakeSnapshot {
+    fn empty() -> Self {
+        Self { wakes: std::array::from_fn(|_| None) }
+    }
+
+    fn from_vec(list: &[Arc<QueueWake>]) -> Self {
+        Self { wakes: std::array::from_fn(|i| list.get(i).map(Arc::clone)) }
+    }
+}
+
 struct ActiveWorkers {
     wakes: Vec<Arc<QueueWake>>,
     threads: Vec<JoinHandle<()>>,
+    pool: Arc<BoundedIoPool<BlkIoJob, ()>>,
 }
 
 /// Multi-queue VirtIO 1.0 Block Device (`1af4:1042`).
 pub struct VirtioBlkDevice {
     backend: Arc<dyn BlockBackend>,
     num_queues: u16,
-    rd_bytes: Arc<AtomicU64>,
-    wr_bytes: Arc<AtomicU64>,
+    counters: Arc<IoCounters>,
     failed: AtomicBool,
-    /// Fast lock-free snapshot of per-queue wake handles for doorbell kicks.
-    wakes: Mutex<Vec<Arc<QueueWake>>>,
+    /// Lock-free snapshot of per-queue wake handles for vCPU doorbell kicks.
+    wake_snap: SnapshotCell<BlkWakeSnapshot>,
     workers: Mutex<Option<ActiveWorkers>>,
 }
 
 impl VirtioBlkDevice {
     pub fn new(backend: Arc<dyn BlockBackend>, num_queues: u16) -> Self {
-        let num_queues = num_queues.clamp(1, 8);
+        let num_queues = num_queues.clamp(1, MAX_BLK_QUEUES as u16);
         Self {
             backend,
             num_queues,
-            rd_bytes: Arc::new(AtomicU64::new(0)),
-            wr_bytes: Arc::new(AtomicU64::new(0)),
+            counters: Arc::new(IoCounters::new()),
             failed: AtomicBool::new(false),
-            wakes: Mutex::new(Vec::new()),
+            wake_snap: SnapshotCell::new(BlkWakeSnapshot::empty()),
             workers: Mutex::new(None),
         }
     }
 
     /// Cumulative guest bytes read (reported by `blockstats`).
     pub fn rd_bytes(&self) -> u64 {
-        self.rd_bytes.load(Ordering::Relaxed)
+        self.counters.rd_bytes()
     }
 
     /// Cumulative guest bytes written (reported by `blockstats`).
     pub fn wr_bytes(&self) -> u64 {
-        self.wr_bytes.load(Ordering::Relaxed)
+        self.counters.wr_bytes()
     }
 
     /// Flush the underlying block backend synchronously (used on VM `stop` / shutdown).
     pub fn flush_sync(&self) -> io::Result<()> {
+        let pool = self.workers.lock().unwrap().as_ref().map(|a| Arc::clone(&a.pool));
+        if let Some(pool) = pool {
+            pool.wait_pending_writes();
+        }
         self.backend.flush()
     }
 
     /// Underlying block backend reference.
     pub fn backend(&self) -> &Arc<dyn BlockBackend> {
         &self.backend
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_pool_threads(&self) -> usize {
+        self.workers.lock().unwrap().as_ref().map_or(0, |a| a.pool.active_worker_count())
     }
 
     fn build_config_bytes(&self) -> [u8; 60] {
@@ -256,6 +293,7 @@ impl VirtioDevice for VirtioBlkDevice {
     fn activate(&self, ctx: VirtioActivateContext) {
         self.reset();
 
+        let pool = create_blk_pool(self.backend.serial());
         let mut wakes = Vec::with_capacity(ctx.queues.len());
         let mut threads = Vec::with_capacity(ctx.queues.len());
 
@@ -270,12 +308,12 @@ impl VirtioDevice for VirtioBlkDevice {
             let backend = Arc::clone(&self.backend);
             let mem = Arc::clone(&ctx.mem);
             let interrupt = Arc::clone(&ctx.interrupt);
-            let rd_bytes = Arc::clone(&self.rd_bytes);
-            let wr_bytes = Arc::clone(&self.wr_bytes);
+            let counters = Arc::clone(&self.counters);
+            let q_pool = Arc::clone(&pool);
             let name = format!("blk-{}-q{q_idx}", backend.serial());
 
             match thread::Builder::new().name(name.clone()).spawn(move || {
-                blk_queue_worker(q_idx as u16, queue, wake, backend, mem, interrupt, rd_bytes, wr_bytes);
+                blk_queue_worker(q_idx as u16, queue, wake, backend, mem, interrupt, counters, q_pool);
             }) {
                 Ok(handle) => threads.push(handle),
                 Err(err) => {
@@ -283,37 +321,45 @@ impl VirtioDevice for VirtioBlkDevice {
                     for w in &wakes {
                         w.request_stop();
                     }
+                    pool.wake_submitters();
                     for h in threads {
                         let _ = h.join();
                     }
+                    pool.shutdown();
                     self.failed.store(true, Ordering::Release);
                     return;
                 }
             }
         }
 
-        *self.wakes.lock().unwrap() = wakes.clone();
-        *self.workers.lock().unwrap() = Some(ActiveWorkers { wakes, threads });
+        self.wake_snap.store(BlkWakeSnapshot::from_vec(&wakes));
+        *self.workers.lock().unwrap() = Some(ActiveWorkers { wakes, threads, pool });
     }
 
     fn notify_queue(&self, queue_idx: u16) {
-        let wake = self.wakes.lock().unwrap().get(usize::from(queue_idx)).cloned();
-        if let Some(w) = wake {
+        let idx = usize::from(queue_idx);
+        if idx >= MAX_BLK_QUEUES {
+            return;
+        }
+        let snap = self.wake_snap.load();
+        if let Some(ref w) = snap.wakes[idx] {
             w.kick();
         }
     }
 
     fn reset(&self) {
         self.failed.store(false, Ordering::Release);
-        self.wakes.lock().unwrap().clear();
+        self.wake_snap.store(BlkWakeSnapshot::empty());
         let active = self.workers.lock().unwrap().take();
         if let Some(active) = active {
             for w in &active.wakes {
                 w.request_stop();
             }
+            active.pool.wake_submitters();
             for h in active.threads {
                 let _ = h.join();
             }
+            active.pool.shutdown();
         }
     }
 
@@ -322,341 +368,7 @@ impl VirtioDevice for VirtioBlkDevice {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn blk_queue_worker(
-    queue_idx: u16,
-    mut queue: Virtqueue,
-    wake: Arc<QueueWake>,
-    backend: Arc<dyn BlockBackend>,
-    mem: Arc<GuestMemory>,
-    interrupt: Arc<VirtioInterrupt>,
-    rd_bytes: Arc<AtomicU64>,
-    wr_bytes: Arc<AtomicU64>,
-) {
-    let max_batch = queue.max_batch_size();
-    while wake.wait_for_work(&queue, &mem) {
-        let old_used = queue.next_used;
-        let processed = queue.drain_avail_bounded(
-            &mem,
-            max_batch,
-            || wake.is_stopped(),
-            |q, chain| {
-                let head = chain.head;
-                let written = process_blk_request(&chain, backend.as_ref(), &mem, &rd_bytes, &wr_bytes);
-                q.push_used_no_notify(&mem, head, written);
-            },
-        );
-
-        if processed > 0 && queue.should_notify_since(&mem, old_used) {
-            interrupt.notify_queue(queue_idx);
-        }
-    }
-}
-
-fn process_blk_request(
-    chain: &DescriptorChain,
-    backend: &dyn BlockBackend,
-    mem: &GuestMemory,
-    rd_bytes: &AtomicU64,
-    wr_bytes: &AtomicU64,
-) -> u32 {
-    if chain.descs.len() < 2 {
-        return 0;
-    }
-
-    // Last descriptor must be a device-writable status byte.
-    let status_desc = match chain.descs.last() {
-        Some(d) if d.write && d.len >= 1 => *d,
-        _ => return 0,
-    };
-
-    // Read 16-byte virtio_blk_req header across leading device-readable descriptors.
-    let mut hdr = [0u8; 16];
-    let mut hdr_filled = 0usize;
-    let mut data_start_idx = 0usize;
-    let mut first_data_skip = 0usize;
-
-    for (i, d) in chain.descs[..chain.descs.len() - 1].iter().enumerate() {
-        if d.write {
-            break;
-        }
-        let need = 16 - hdr_filled;
-        let take = need.min(d.len as usize);
-        if mem.read_bytes(d.addr, &mut hdr[hdr_filled..hdr_filled + take]).is_none() {
-            let _ = mem.write_bytes(status_desc.addr, &[VIRTIO_BLK_S_IOERR]);
-            return 1;
-        }
-        hdr_filled += take;
-        if hdr_filled == 16 {
-            if take < d.len as usize {
-                data_start_idx = i;
-                first_data_skip = take;
-            } else {
-                data_start_idx = i + 1;
-                first_data_skip = 0;
-            }
-            break;
-        }
-    }
-
-    if hdr_filled < 16 {
-        let _ = mem.write_bytes(status_desc.addr, &[VIRTIO_BLK_S_IOERR]);
-        return 1;
-    }
-
-    let req_type = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-    let sector = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-    let data_descs = &chain.descs[data_start_idx..chain.descs.len() - 1];
-
-    let (status, bytes_written) = match req_type {
-        VIRTIO_BLK_T_IN => handle_blk_in(sector, data_descs, first_data_skip, backend, mem, rd_bytes),
-        VIRTIO_BLK_T_OUT => handle_blk_out(sector, data_descs, first_data_skip, backend, mem, wr_bytes),
-        VIRTIO_BLK_T_FLUSH => match backend.flush() {
-            Ok(()) => (VIRTIO_BLK_S_OK, 0),
-            Err(_) => (VIRTIO_BLK_S_IOERR, 0),
-        },
-        VIRTIO_BLK_T_GET_ID => handle_blk_get_id(data_descs, first_data_skip, backend, mem),
-        VIRTIO_BLK_T_DISCARD | VIRTIO_BLK_T_WRITE_ZEROES => {
-            handle_blk_discard_or_zeroes(req_type, data_descs, first_data_skip, backend, mem)
-        }
-        _ => (VIRTIO_BLK_S_UNSUPP, 0),
-    };
-
-    let _ = mem.write_bytes(status_desc.addr, &[status]);
-    bytes_written.saturating_add(1)
-}
-
-fn handle_blk_in(
-    sector: u64,
-    data_descs: &[crate::virtio::queue::Descriptor],
-    first_data_skip: usize,
-    backend: &dyn BlockBackend,
-    mem: &GuestMemory,
-    rd_bytes: &AtomicU64,
-) -> (u8, u32) {
-    let Some(offset) = sector.checked_mul(SECTOR_SIZE) else {
-        return (VIRTIO_BLK_S_IOERR, 0);
-    };
-    if data_descs.len() > MAX_SEGMENTS as usize {
-        return (VIRTIO_BLK_S_IOERR, 0);
-    }
-    let mut slices = [(core::ptr::null_mut::<u8>(), 0usize); MAX_SEGMENTS as usize];
-    let mut n_slices = 0usize;
-    let mut total = 0usize;
-    for (idx, d) in data_descs.iter().enumerate() {
-        if !d.write {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let skip = if idx == 0 { first_data_skip } else { 0 };
-        let Some(len) = (d.len as usize).checked_sub(skip) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        if len > MAX_SIZE_PER_SEG as usize {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let Some(next_total) = total.checked_add(len) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        if next_total > MAX_TRANSFER_BYTES {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let Some(gpa) = d.addr.checked_add(skip as u64) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        let Some(slice) = mem.resolve_slices(gpa, len) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        total = next_total;
-        slices[n_slices] = slice;
-        n_slices += 1;
-    }
-    if offset.checked_add(total as u64).is_none_or(|end| end > backend.capacity_bytes()) {
-        return (VIRTIO_BLK_S_IOERR, 0);
-    }
-    // SAFETY: all slices were bounds-checked against `GuestMemory`.
-    match unsafe { backend.readv(offset, &mut slices[..n_slices]) } {
-        Ok(()) => {
-            rd_bytes.fetch_add(total as u64, Ordering::Relaxed);
-            (VIRTIO_BLK_S_OK, total as u32)
-        }
-        Err(_) => (VIRTIO_BLK_S_IOERR, 0),
-    }
-}
-
-fn handle_blk_out(
-    sector: u64,
-    data_descs: &[crate::virtio::queue::Descriptor],
-    first_data_skip: usize,
-    backend: &dyn BlockBackend,
-    mem: &GuestMemory,
-    wr_bytes: &AtomicU64,
-) -> (u8, u32) {
-    if backend.read_only() {
-        return (VIRTIO_BLK_S_IOERR, 0);
-    }
-    let Some(offset) = sector.checked_mul(SECTOR_SIZE) else {
-        return (VIRTIO_BLK_S_IOERR, 0);
-    };
-    if data_descs.len() > MAX_SEGMENTS as usize {
-        return (VIRTIO_BLK_S_IOERR, 0);
-    }
-    let mut slices = [(core::ptr::null::<u8>(), 0usize); MAX_SEGMENTS as usize];
-    let mut n_slices = 0usize;
-    let mut total = 0usize;
-    for (idx, d) in data_descs.iter().enumerate() {
-        if d.write {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let skip = if idx == 0 { first_data_skip } else { 0 };
-        let Some(len) = (d.len as usize).checked_sub(skip) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        if len > MAX_SIZE_PER_SEG as usize {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let Some(next_total) = total.checked_add(len) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        if next_total > MAX_TRANSFER_BYTES {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let Some(gpa) = d.addr.checked_add(skip as u64) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        let Some((ptr, l)) = mem.resolve_slices(gpa, len) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        total = next_total;
-        slices[n_slices] = (ptr.cast_const(), l);
-        n_slices += 1;
-    }
-    if offset.checked_add(total as u64).is_none_or(|end| end > backend.capacity_bytes()) {
-        return (VIRTIO_BLK_S_IOERR, 0);
-    }
-    // SAFETY: all slices were bounds-checked against `GuestMemory`.
-    match unsafe { backend.writev(offset, &slices[..n_slices]) } {
-        Ok(()) => {
-            wr_bytes.fetch_add(total as u64, Ordering::Relaxed);
-            (VIRTIO_BLK_S_OK, 0)
-        }
-        Err(_) => (VIRTIO_BLK_S_IOERR, 0),
-    }
-}
-
-fn handle_blk_get_id(
-    data_descs: &[crate::virtio::queue::Descriptor],
-    first_data_skip: usize,
-    backend: &dyn BlockBackend,
-    mem: &GuestMemory,
-) -> (u8, u32) {
-    let mut id_buf = [0u8; 20];
-    let s = backend.serial().as_bytes();
-    let copy_len = s.len().min(id_buf.len());
-    id_buf[..copy_len].copy_from_slice(&s[..copy_len]);
-    let mut copied = 0usize;
-    for (idx, d) in data_descs.iter().enumerate() {
-        if !d.write {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let skip = if idx == 0 { first_data_skip } else { 0 };
-        let Some(avail) = (d.len as usize).checked_sub(skip) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        let remain = id_buf.len().saturating_sub(copied);
-        let n = avail.min(remain);
-        if n > 0 {
-            let Some(gpa) = d.addr.checked_add(skip as u64) else {
-                return (VIRTIO_BLK_S_IOERR, 0);
-            };
-            if mem.write_bytes(gpa, &id_buf[copied..copied + n]).is_none() {
-                return (VIRTIO_BLK_S_IOERR, 0);
-            }
-        }
-        copied += n;
-    }
-    (VIRTIO_BLK_S_OK, copied as u32)
-}
-
-fn handle_blk_discard_or_zeroes(
-    req_type: u32,
-    data_descs: &[crate::virtio::queue::Descriptor],
-    first_data_skip: usize,
-    backend: &dyn BlockBackend,
-    mem: &GuestMemory,
-) -> (u8, u32) {
-    if backend.read_only() {
-        return (VIRTIO_BLK_S_IOERR, 0);
-    }
-    let mut raw = [0u8; MAX_DISCARD_PAYLOAD_BYTES];
-    let mut total = 0usize;
-    for (idx, d) in data_descs.iter().enumerate() {
-        if d.write {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let skip = if idx == 0 { first_data_skip } else { 0 };
-        let Some(len) = (d.len as usize).checked_sub(skip) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        let Some(next_total) = total.checked_add(len) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        if next_total > MAX_DISCARD_PAYLOAD_BYTES {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let Some(gpa) = d.addr.checked_add(skip as u64) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        if len > 0 && mem.read_bytes(gpa, &mut raw[total..next_total]).is_none() {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        total = next_total;
-    }
-    if total == 0 || !total.is_multiple_of(16) {
-        return (VIRTIO_BLK_S_IOERR, 0);
-    }
-
-    let capacity = backend.capacity_bytes();
-    let segs = raw[..total].as_chunks::<16>().0;
-    let mut total_sectors = 0u64;
-    for seg in segs {
-        let seg_sector = u64::from_le_bytes(seg[0..8].try_into().unwrap());
-        let seg_num_sectors = u32::from_le_bytes(seg[8..12].try_into().unwrap());
-        if seg_num_sectors > MAX_DISCARD_SECTORS {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let Some(next_sectors) = total_sectors.checked_add(u64::from(seg_num_sectors)) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        if next_sectors > MAX_DISCARD_TOTAL_SECTORS {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let Some(off) = seg_sector.checked_mul(SECTOR_SIZE) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        let len = u64::from(seg_num_sectors) * SECTOR_SIZE;
-        if off.checked_add(len).is_none_or(|end| end > capacity) {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        total_sectors = next_sectors;
-    }
-
-    for seg in segs {
-        let seg_sector = u64::from_le_bytes(seg[0..8].try_into().unwrap());
-        let seg_num_sectors = u32::from_le_bytes(seg[8..12].try_into().unwrap());
-        let seg_flags = u32::from_le_bytes(seg[12..16].try_into().unwrap());
-        let off = seg_sector * SECTOR_SIZE;
-        let len = u64::from(seg_num_sectors) * SECTOR_SIZE;
-        let op = if req_type == VIRTIO_BLK_T_DISCARD {
-            backend.discard(off, len)
-        } else {
-            backend.write_zeroes(off, len, (seg_flags & 1) != 0)
-        };
-        if op.is_err() {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-    }
-    (VIRTIO_BLK_S_OK, 0)
-}
-
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_perf;

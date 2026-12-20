@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 use kosm_bus_host::{NetGuestFwd, NetHostFwd};
 
-use super::{DEFAULT_LINUX_PVG_SLOT, DEFAULT_VIRTIO_NET_MTU, DiskController, GuestOs, MachineConfig};
+use super::{
+    DEFAULT_LINUX_PVG_SLOT, DEFAULT_VIRTIO_NET_MTU, DiskController, DiskSpec, GuestOs, MachineConfig,
+};
 use crate::virtio::blk::BlockFlushMode;
 use crate::virtio::net::parse_mac;
 
@@ -74,7 +76,13 @@ impl MachineConfig {
                 }
                 "--code" => cfg.code_path = PathBuf::from(next_val("--code", &mut iter)?),
                 "--vars" => cfg.vars_path = PathBuf::from(next_val("--vars", &mut iter)?),
-                "--disk" => cfg.disks.push(PathBuf::from(next_val("--disk", &mut iter)?)),
+                "--disk" => {
+                    cfg.disks.push(DiskSpec::from_path(PathBuf::from(next_val("--disk", &mut iter)?)))
+                }
+                "--disk-spec" => {
+                    let v = next_val("--disk-spec", &mut iter)?;
+                    cfg.disks.push(parse_disk_spec(&v)?);
+                }
                 "--disk-controller" => {
                     let v = next_val("--disk-controller", &mut iter)?;
                     disk_controller_opt = Some(DiskController::parse(&v)?);
@@ -262,6 +270,46 @@ impl MachineConfig {
     }
 }
 
+fn parse_disk_spec(raw: &str) -> Result<DiskSpec, String> {
+    #[derive(serde::Deserialize)]
+    struct DiskSpecJson {
+        path: String,
+        #[serde(default)]
+        read_only: bool,
+        controller: Option<String>,
+        serial: Option<String>,
+    }
+
+    let parsed: DiskSpecJson =
+        serde_json::from_str(raw).map_err(|e| format!("invalid --disk-spec JSON: {e}"))?;
+    if parsed.path.is_empty() {
+        return Err("invalid --disk-spec: 'path' must not be empty".to_string());
+    }
+    let controller = match parsed.controller {
+        None => DiskController::Virtio,
+        Some(ref ctrl) => match ctrl.trim().to_ascii_lowercase().as_str() {
+            "virtio-blk" | "virtio" => DiskController::Virtio,
+            "nvme" => DiskController::Nvme,
+            other => {
+                return Err(format!(
+                    "invalid --disk-spec controller '{other}' (expected virtio-blk or nvme)"
+                ));
+            }
+        },
+    };
+    if let Some(ref serial) = parsed.serial
+        && serial.trim().is_empty()
+    {
+        return Err("invalid --disk-spec: 'serial' must not be empty".to_string());
+    }
+    Ok(DiskSpec {
+        path: PathBuf::from(parsed.path),
+        read_only: parsed.read_only,
+        controller: Some(controller),
+        serial: parsed.serial,
+    })
+}
+
 fn parse_bool_flag(flag: &str, v: &str) -> Result<bool, String> {
     match v.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "on" | "yes" => Ok(true),
@@ -341,6 +389,7 @@ Options:
   --code <path>                   Read-only UEFI code flash image (edk2-aarch64-code.fd)
   --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd)
   --disk <path>                   Raw disk image (repeatable; first is primary boot disk)
+  --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\"} (repeatable)
   --disk-controller <virtio|nvme> Primary boot disk controller (default: virtio Linux, nvme Windows)
   --disk-serial <str>             Primary disk serial (default: win0)
   --disk-queues <N>               Primary disk I/O queue count (1..=8, default: 4)

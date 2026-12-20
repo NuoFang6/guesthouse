@@ -10,7 +10,7 @@ use std::io;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -37,8 +37,10 @@ const MSI_CAP_OFFSET: u16 = 0x40;
 
 const PVG_FWD_MOST_BAR_BYTES: u64 = 16 * 1024 * 1024;
 const PVG_FWD_KOSM_REGS: usize = 0x48 / 8;
+const PVG_FWD_KOSM_MAGIC: u32 = 0x3152_4b4b; // "KKR1" (kosm_device_page.magic)
 const PVG_FWD_KOSM_HELPER_STATE_OFF: u64 = 12;
 const PVG_FWD_KOSM_HELPER_GONE: u32 = 2;
+const PVG_FWD_KOSM_SLEEPING_OFF: u64 = 128; // kosm_device_page.helper_sleeping
 
 struct PvgFwdRegs {
     kosm_reg: [u64; PVG_FWD_KOSM_REGS],
@@ -340,6 +342,7 @@ impl PvgFwdPci {
             kosm,
             intx_intid,
             intx_disabled: AtomicBool::new(false),
+            lost_started: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             kosm_set: AtomicBool::new(false),
@@ -420,6 +423,32 @@ impl PvgFwdPci {
     /// Whether Kosmodrom transport (BAR 4 + doorbell + 4 MSI vectors) is active.
     pub fn has_kosm(&self) -> bool {
         self.shared.kosm
+    }
+
+    /// Lock-free Kosmodrom BAR 4 Page 0 doorbell kick.
+    ///
+    /// `guesthouse-pvg-host` drains all available ring entries upon wake and uses Dekker
+    /// synchronization on `kosm_device_page.helper_sleeping` (offset +128): it writes `1`,
+    /// executes a `SeqCst` fence, re-checks every ring head, and only then blocks in `poll()`.
+    /// Once the device page is live (`magic == KOSM_MAGIC`), if `helper_sleeping == 0` we skip
+    /// the redundant pipe `libc::write` syscall with zero risk of lost wakeups (`PERF-06`).
+    #[inline]
+    fn ring_kosm_doorbell(&self) {
+        let Some(ref db) = self.doorbell_write else {
+            return;
+        };
+        if self.shared.kosm_set.load(Ordering::Acquire) {
+            let page = self.shared.devpage_gpa.load(Ordering::Acquire);
+            if page != 0 {
+                fence(Ordering::SeqCst);
+                if self.shared.mem.read_u32_le(page) == Some(PVG_FWD_KOSM_MAGIC)
+                    && self.shared.mem.read_u32_le(page.wrapping_add(PVG_FWD_KOSM_SLEEPING_OFF)) == Some(0)
+                {
+                    return;
+                }
+            }
+        }
+        ring_doorbell_fd(db.as_raw_fd());
     }
 
     fn send_async(&self, msg: PvgFwdMessage) -> bool {
@@ -592,10 +621,8 @@ impl PciDevice for PvgFwdPci {
     fn bar_write(&self, bar: u8, offset: u64, size: usize, val: u64) {
         if bar == PVG_FWD_BAR_KOSM && self.shared.kosm {
             if offset < PVG_FWD_KOSM_PAGE {
-                // Page 0 doorbell: lock-free non-blocking write to pipe; never waits on helper.
-                if let Some(ref db) = self.doorbell_write {
-                    ring_doorbell_fd(db.as_raw_fd());
-                }
+                // Page 0 doorbell: coalesced against `helper_sleeping` when devpage is live.
+                self.ring_kosm_doorbell();
             } else if offset < PVG_FWD_KOSM_BAR_SIZE {
                 self.kosm_reg_write(offset - PVG_FWD_KOSM_PAGE, size, val);
             }

@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Native `guesthouse-vmm` CLI argument builder and guest policy helpers.
 
+use crate::extra_disks::DiskController;
 use crate::launch::{self, DiskFlush, KosmBusServices, Launch, ShareWay, SharedFolder};
 use crate::vmm::{NATIVE_CONTROL_SOCKET, NATIVE_PID_FILE};
+use serde::Serialize;
 use std::ffi::OsStr;
 use std::path::Path;
+
+/// JSON payload emitted for `--disk-spec` when an extra disk is read-only or uses NVMe.
+#[derive(Serialize)]
+struct DiskSpecArg<'a> {
+    path: String,
+    read_only: bool,
+    controller: &'a str,
+    serial: String,
+}
 
 /// Environment variable forcing ACPI tables on native `guesthouse-vmm` for Linux testing (`1` enables).
 pub const VMM_ACPI_ENV: &str = "GUESTHOUSE_VMM_ACPI";
@@ -170,8 +181,19 @@ pub(crate) fn command_args_with_env(
     push("--vars", launch.firmware_vars.display().to_string());
 
     push("--disk", launch.disk.display().to_string());
-    for extra in &launch.extra_disks {
-        push("--disk", extra.path.display().to_string());
+    for (idx, extra) in launch.extra_disks.iter().enumerate() {
+        let is_nvme = extra.controller == DiskController::Nvme;
+        if extra.read_only || is_nvme {
+            let spec = DiskSpecArg {
+                path: extra.path.display().to_string(),
+                read_only: extra.read_only,
+                controller: if is_nvme { "nvme" } else { "virtio-blk" },
+                serial: format!("extra{}", idx + 1),
+            };
+            push("--disk-spec", serde_json::to_string(&spec).expect("disk spec serializes to JSON"));
+        } else {
+            push("--disk", extra.path.display().to_string());
+        }
     }
     let disk_controller = if linux && launch.system_disk_virtio { "virtio" } else { "nvme" };
     push("--disk-controller", disk_controller.to_owned());

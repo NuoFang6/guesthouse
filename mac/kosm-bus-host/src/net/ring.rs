@@ -3,16 +3,18 @@
 //! for Service 5 (`KOSM_BUS_SVC_NET`).
 
 use crate::HostCallbacks;
+#[cfg(test)]
+pub(crate) use crate::net::gso::{GsoError, MAX_GSO_SEGMENTS, MIN_GSO_MSS};
+pub(crate) use crate::net::gso::{MAX_BATCH_SEGMENTS, segment_gso_frame, validate_gso_segment_count};
 use crate::shm::ShmRegion;
 use guesthouse_kosm_bus_proto::{
     KOSM_BUS_MSIX_NET_RX_BASE, KOSM_BUS_MSIX_NET_TX_BASE, KOSM_BUS_RING_F_GUEST_TO_HOST,
     KOSM_BUS_RING_F_HOST_TO_GUEST, KOSM_BUS_RING_F_IRQ_COALESCE, KOSM_BUS_RING_MAGIC, KOSM_BUS_RING_VERSION,
     KOSM_BUS_SVC_NET, KOSM_IRQ_ALWAYS, KOSM_NET_ARENA_ALIGN, KOSM_NET_ARENAS_BASE_OFF,
-    KOSM_NET_DESC_F_DATA_VALID, KOSM_NET_DESC_F_GSO_TCPV4, KOSM_NET_DESC_F_GSO_TCPV6,
-    KOSM_NET_DESC_F_WRAPPED, KOSM_NET_MIN_FRAME_LEN, KOSM_NET_RING_CTRL_OFF, KOSM_NET_RING_DESC_OFF,
-    KOSM_NET_RING_ENTRIES, KOSM_NET_RING_REGION_SIZE, KosmNetDesc, KosmRingHdr, RingGeometry,
-    dekker_clear_sleeping, dekker_mark_sleeping, dekker_try_wake, doorbell_offset, irq_try_fire,
-    net_rx_queue, net_rx_ring_offset, net_tx_queue, net_tx_ring_offset,
+    KOSM_NET_DESC_F_DATA_VALID, KOSM_NET_DESC_F_WRAPPED, KOSM_NET_MIN_FRAME_LEN, KOSM_NET_RING_CTRL_OFF,
+    KOSM_NET_RING_DESC_OFF, KOSM_NET_RING_ENTRIES, KOSM_NET_RING_REGION_SIZE, KosmNetDesc, KosmRingHdr,
+    RingGeometry, dekker_clear_sleeping, dekker_mark_sleeping, dekker_try_wake, doorbell_offset,
+    irq_try_fire, net_rx_queue, net_rx_ring_offset, net_tx_queue, net_tx_ring_offset,
 };
 use std::mem::size_of;
 use std::sync::Arc;
@@ -26,26 +28,6 @@ pub(crate) const TX_BATCH_LIMIT: usize = 64;
 
 /// Maximum descriptors produced into RX rings before forcing an MSI-X batch flush.
 pub(crate) const RX_BATCH_LIMIT: usize = 64;
-
-/// Minimum allowed TCP GSO/TSO MSS (RFC 879 standard floor; rejects small-MSS amplification).
-pub(crate) const MIN_GSO_MSS: usize = 536;
-
-/// Maximum TCP segments permitted from a single GSO/TSO super-frame.
-pub(crate) const MAX_GSO_SEGMENTS: usize = 64;
-
-/// Maximum total frames/segments emitted in a single `drain_guest_tx_batch()` turn.
-pub(crate) const MAX_BATCH_SEGMENTS: usize = 256;
-
-/// Reason a GSO/TSO descriptor was dropped before segmentation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GsoError {
-    /// `gso_size == 0` or `gso_size < MIN_GSO_MSS` while a GSO flag is set.
-    SmallMss,
-    /// Super-frame would expand into more than `MAX_GSO_SEGMENTS` segments.
-    TooManySegments,
-    /// Descriptor carries conflicting GSO flags or invalid IP/TCP header framing.
-    MalformedFrame,
-}
 
 /// Control decision returned by the `drain_tx` frame callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +105,7 @@ struct TxQueueState {
 
 #[derive(Clone, Copy)]
 struct RxQueueState {
+    q: u32,
     ring_off: usize,
     ctrl_off: usize,
     desc_base_off: usize,
@@ -141,15 +124,31 @@ pub(crate) struct TxFrameMeta {
     pub gso_size: u16,
 }
 
-/// Host-side multi-queue SHM ring set (`1..=4` TX/RX pairs).
-pub(crate) struct NetRingSet {
+/// Guest-to-host TX ring set owned independently from `SmolShmDevice` so `drain_tx()` can
+/// dispatch frames directly into `NetEngine` without an intermediate `Vec<Vec<u8>>` copy.
+pub(crate) struct NetTxRings {
     shm: Arc<ShmRegion>,
     callbacks: Arc<HostCallbacks>,
     tx: Vec<TxQueueState>,
-    rx: Vec<RxQueueState>,
     cap: u64,
     mask: u64,
     tx_cursor: usize,
+}
+
+/// Host-to-guest RX ring set owned by `EgressSink` inside `SmolShmDevice`.
+pub(crate) struct NetRxRings {
+    shm: Arc<ShmRegion>,
+    callbacks: Arc<HostCallbacks>,
+    rx: Vec<RxQueueState>,
+    cap: u64,
+    mask: u64,
+}
+
+/// Host-side multi-queue SHM ring set (`1..=4` TX/RX pairs), splittable into independent
+/// [`NetTxRings`] and [`NetRxRings`] handles (`PERF-03`).
+pub(crate) struct NetRingSet {
+    tx: NetTxRings,
+    rx: NetRxRings,
 }
 
 impl NetRingSet {
@@ -181,6 +180,7 @@ impl NetRingSet {
             });
 
             rx.push(RxQueueState {
+                q,
                 ring_off: rx_ring as usize,
                 ctrl_off: (rx_ring + KOSM_NET_RING_CTRL_OFF) as usize,
                 desc_base_off: (rx_ring + KOSM_NET_RING_DESC_OFF) as usize,
@@ -194,22 +194,37 @@ impl NetRingSet {
         }
 
         let cap = u64::from(KOSM_NET_RING_ENTRIES);
-        Self { shm, callbacks, tx, rx, cap, mask: cap - 1, tx_cursor: 0 }
+        let mask = cap - 1;
+        Self {
+            tx: NetTxRings {
+                shm: Arc::clone(&shm),
+                callbacks: Arc::clone(&callbacks),
+                tx,
+                cap,
+                mask,
+                tx_cursor: 0,
+            },
+            rx: NetRxRings { shm, callbacks, rx, cap, mask },
+        }
     }
 
-    #[inline]
-    pub(crate) fn num_queues(&self) -> usize {
-        self.rx.len()
+    pub(crate) fn into_parts(self) -> (NetTxRings, NetRxRings) {
+        (self.tx, self.rx)
     }
 
+    #[cfg(test)]
+    pub(crate) fn drain_tx<F>(&mut self, scratch: &mut Vec<u8>, on_frame: F) -> (usize, bool)
+    where
+        F: FnMut(&[u8], TxFrameMeta) -> TxDrainAction,
+    {
+        self.tx.drain_tx(scratch, on_frame)
+    }
+}
+
+impl NetTxRings {
     #[inline]
     fn tx_hdr(&self, q: usize) -> &KosmRingHdr {
         self.shm.ring_hdr_at(self.tx[q].ring_off)
-    }
-
-    #[inline]
-    fn rx_hdr(&self, q: usize) -> &KosmRingHdr {
-        self.shm.ring_hdr_at(self.rx[q].ring_off)
     }
 
     /// Reads one `KosmNetDesc` by value from shared memory (eliminating TOCTOU).
@@ -221,17 +236,6 @@ impl NetRingSet {
         // SAFETY: `desc_base_off` is 64-byte aligned, `KosmNetDesc` is 32 B / 8 B aligned
         // plain-old-data, and volatile read snapshots the guest descriptor without aliasing.
         unsafe { std::ptr::read_volatile(ptr.cast::<KosmNetDesc>()) }
-    }
-
-    /// Writes one `KosmNetDesc` into a host-owned RX ring slot before publishing `head`.
-    #[inline]
-    fn write_desc(&self, desc_base_off: usize, index: u64, desc: KosmNetDesc) {
-        let slot = (index & self.mask) as usize;
-        let off = desc_base_off + slot * size_of::<KosmNetDesc>();
-        let ptr = self.shm.ptr_at(off, size_of::<KosmNetDesc>()).expect("net desc slot within SHM bounds");
-        // SAFETY: `off` is within mapped SHM and 8-byte aligned; host is sole writer before
-        // `rx_hdr.head` release store.
-        unsafe { std::ptr::write_volatile(ptr.cast::<KosmNetDesc>(), desc) };
     }
 
     /// Clears `cons_sleeping` on all TX rings before draining.
@@ -260,36 +264,17 @@ impl NetRingSet {
         false
     }
 
-    /// Clears `prod_sleeping` on RX queue `q` when an RX replenish doorbell arrives.
-    pub(crate) fn on_rx_replenish(&mut self, q: usize) {
-        if q < self.rx.len() {
-            dekker_clear_sleeping(&self.rx_hdr(q).prod_sleeping);
-            self.rx[q].stalled = false;
-        }
-    }
-
-    /// Resets host-local cursors and bumps epochs on all rings.
+    /// Resets host-local TX cursors and bumps epochs on all TX rings.
     pub(crate) fn reset_all(&mut self) {
         for q in 0..self.tx.len() {
             let tx_ring = self.tx[q].ring_off as u32;
-            let rx_ring = self.rx[q].ring_off as u32;
             let q_u32 = self.tx[q].q;
             let tx_q = net_tx_queue(q_u32).expect("valid tx queue");
-            let rx_q = net_rx_queue(q_u32).expect("valid rx queue");
-
             let prev_tx_epoch = self.tx_hdr(q).epoch.load(Ordering::Relaxed);
-            let prev_rx_epoch = self.rx_hdr(q).epoch.load(Ordering::Relaxed);
 
             init_net_ring(&self.shm, tx_ring, tx_q, (KOSM_BUS_MSIX_NET_TX_BASE as u32 + q_u32) as u16, true);
-            init_net_ring(&self.shm, rx_ring, rx_q, (KOSM_BUS_MSIX_NET_RX_BASE as u32 + q_u32) as u16, false);
-
             self.tx_hdr(q).epoch.store(prev_tx_epoch.wrapping_add(1).max(1), Ordering::Release);
-            self.rx_hdr(q).epoch.store(prev_rx_epoch.wrapping_add(1).max(1), Ordering::Release);
-
             self.tx[q].last_arena_tail = 0;
-            self.rx[q].arena_head = 0;
-            self.rx[q].pending_irqs = 0;
-            self.rx[q].stalled = false;
         }
     }
 
@@ -446,6 +431,54 @@ impl NetRingSet {
         }
 
         (consumed, stopped)
+    }
+}
+
+impl NetRxRings {
+    #[inline]
+    pub(crate) fn num_queues(&self) -> usize {
+        self.rx.len()
+    }
+
+    #[inline]
+    fn rx_hdr(&self, q: usize) -> &KosmRingHdr {
+        self.shm.ring_hdr_at(self.rx[q].ring_off)
+    }
+
+    /// Writes one `KosmNetDesc` into a host-owned RX ring slot before publishing `head`.
+    #[inline]
+    fn write_desc(&self, desc_base_off: usize, index: u64, desc: KosmNetDesc) {
+        let slot = (index & self.mask) as usize;
+        let off = desc_base_off + slot * size_of::<KosmNetDesc>();
+        let ptr = self.shm.ptr_at(off, size_of::<KosmNetDesc>()).expect("net desc slot within SHM bounds");
+        // SAFETY: `off` is within mapped SHM and 8-byte aligned; host is sole writer before
+        // `rx_hdr.head` release store.
+        unsafe { std::ptr::write_volatile(ptr.cast::<KosmNetDesc>(), desc) };
+    }
+
+    /// Clears `prod_sleeping` on RX queue `q` when an RX replenish doorbell arrives.
+    pub(crate) fn on_rx_replenish(&mut self, q: usize) {
+        if q < self.rx.len() {
+            dekker_clear_sleeping(&self.rx_hdr(q).prod_sleeping);
+            self.rx[q].stalled = false;
+        }
+    }
+
+    /// Resets host-local RX cursors and bumps epochs on all RX rings.
+    pub(crate) fn reset_all(&mut self) {
+        for q in 0..self.rx.len() {
+            let rx_ring = self.rx[q].ring_off as u32;
+            let q_u32 = self.rx[q].q;
+            let rx_q = net_rx_queue(q_u32).expect("valid rx queue");
+            let prev_rx_epoch = self.rx_hdr(q).epoch.load(Ordering::Relaxed);
+
+            init_net_ring(&self.shm, rx_ring, rx_q, (KOSM_BUS_MSIX_NET_RX_BASE as u32 + q_u32) as u16, false);
+            self.rx_hdr(q).epoch.store(prev_rx_epoch.wrapping_add(1).max(1), Ordering::Release);
+
+            self.rx[q].arena_head = 0;
+            self.rx[q].pending_irqs = 0;
+            self.rx[q].stalled = false;
+        }
     }
 
     /// Checks whether RX queue `q` has at least one free descriptor and `frame_len` bytes
@@ -682,220 +715,4 @@ pub(crate) fn alloc_arena_slot(
         let end = arena_head.checked_add(aligned_len)?;
         if end < arena_tail { Some((arena_head, end, false)) } else { None }
     }
-}
-
-/// Validates a GSO/TSO descriptor and computes the exact number of Ethernet segments it
-/// will produce, without performing any allocations.
-pub(crate) fn validate_gso_segment_count(frame: &[u8], meta: TxFrameMeta) -> Result<usize, GsoError> {
-    let is_v4 = (meta.flags & KOSM_NET_DESC_F_GSO_TCPV4) != 0;
-    let is_v6 = (meta.flags & KOSM_NET_DESC_F_GSO_TCPV6) != 0;
-    if !is_v4 && !is_v6 {
-        return Ok(1);
-    }
-    if is_v4 && is_v6 {
-        return Err(GsoError::MalformedFrame);
-    }
-    let mss = usize::from(meta.gso_size);
-    if mss < MIN_GSO_MSS {
-        return Err(GsoError::SmallMss);
-    }
-    if frame.len() < 14 {
-        return Err(GsoError::MalformedFrame);
-    }
-
-    let hdr_len = if is_v4 {
-        if frame.len() < 14 + 20 + 20 || u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 {
-            return Err(GsoError::MalformedFrame);
-        }
-        let ihl = usize::from(frame[14] & 0x0f) * 4;
-        if ihl < 20 || frame.len() < 14 + ihl + 20 || frame[23] != 6 {
-            return Err(GsoError::MalformedFrame);
-        }
-        let tcp_off = 14 + ihl;
-        let tcp_hdr_len = usize::from(frame[tcp_off + 12] >> 4) * 4;
-        if tcp_hdr_len < 20 || tcp_off + tcp_hdr_len > frame.len() {
-            return Err(GsoError::MalformedFrame);
-        }
-        tcp_off + tcp_hdr_len
-    } else {
-        if frame.len() < 14 + 40 + 20 || u16::from_be_bytes([frame[12], frame[13]]) != 0x86dd {
-            return Err(GsoError::MalformedFrame);
-        }
-        if frame[20] != 6 {
-            return Err(GsoError::MalformedFrame);
-        }
-        let tcp_off = 14 + 40;
-        let tcp_hdr_len = usize::from(frame[tcp_off + 12] >> 4) * 4;
-        if tcp_hdr_len < 20 || tcp_off + tcp_hdr_len > frame.len() {
-            return Err(GsoError::MalformedFrame);
-        }
-        tcp_off + tcp_hdr_len
-    };
-
-    let payload_len = frame.len() - hdr_len;
-    if payload_len <= mss {
-        return Ok(1);
-    }
-    let segments = payload_len.div_ceil(mss);
-    if segments > MAX_GSO_SEGMENTS {
-        return Err(GsoError::TooManySegments);
-    }
-    Ok(segments)
-}
-
-/// Splits a Linux GSO/TSO TCPv4 or TCPv6 super-frame into MSS-sized Ethernet frames,
-/// invoking `emit(segment)` for each segment.
-///
-/// Enforces `gso_size >= MIN_GSO_MSS` and `<= MAX_GSO_SEGMENTS` segments per super-frame.
-/// Violating GSO descriptors return `Err(GsoError)` with zero segments emitted.
-///
-/// If the descriptor does not carry GSO flags or the TCP payload already fits in a single
-/// segment (`<= gso_size`), `emit(frame)` is called directly with zero copying.
-///
-/// Because `smoltcp` runs with `tcp: Checksum::None` and `ipv4: Checksum::Tx`, segmenting
-/// does not need software payload checksumming.
-pub(crate) fn segment_gso_frame<F>(
-    frame: &[u8],
-    meta: TxFrameMeta,
-    seg_buf: &mut Vec<u8>,
-    mut emit: F,
-) -> Result<usize, GsoError>
-where
-    F: FnMut(&[u8]),
-{
-    let is_v4 = (meta.flags & KOSM_NET_DESC_F_GSO_TCPV4) != 0;
-    let is_v6 = (meta.flags & KOSM_NET_DESC_F_GSO_TCPV6) != 0;
-
-    if !is_v4 && !is_v6 {
-        emit(frame);
-        return Ok(1);
-    }
-
-    let expected_segments = validate_gso_segment_count(frame, meta)?;
-    let mss = usize::from(meta.gso_size);
-
-    if is_v4 {
-        let ihl = usize::from(frame[14] & 0x0f) * 4;
-        let tcp_off = 14 + ihl;
-        let tcp_hdr_len = usize::from(frame[tcp_off + 12] >> 4) * 4;
-        let hdr_len = tcp_off + tcp_hdr_len;
-        let payload = &frame[hdr_len..];
-
-        if payload.len() <= mss {
-            // Ensure IPv4 total_len reflects actual frame size (Linux TSO may leave it 0).
-            if let Ok(ip_total) = u16::try_from(frame.len() - 14) {
-                if u16::from_be_bytes([frame[16], frame[17]]) == ip_total {
-                    emit(frame);
-                    return Ok(1);
-                }
-                seg_buf.clear();
-                seg_buf.extend_from_slice(frame);
-                seg_buf[16..18].copy_from_slice(&ip_total.to_be_bytes());
-                emit(seg_buf.as_slice());
-            } else {
-                emit(frame);
-            }
-            return Ok(1);
-        }
-
-        let base_ip_id = u16::from_be_bytes([frame[18], frame[19]]);
-        let base_seq = u32::from_be_bytes([
-            frame[tcp_off + 4],
-            frame[tcp_off + 5],
-            frame[tcp_off + 6],
-            frame[tcp_off + 7],
-        ]);
-        let orig_flags = frame[tcp_off + 13];
-
-        let mut offset = 0usize;
-        let mut seg_idx = 0u16;
-        while offset < payload.len() {
-            let chunk = (payload.len() - offset).min(mss);
-            let is_last = offset + chunk == payload.len();
-            let ip_total = (ihl + tcp_hdr_len + chunk) as u16;
-
-            seg_buf.clear();
-            seg_buf.reserve(hdr_len + chunk);
-            seg_buf.extend_from_slice(&frame[..hdr_len]);
-            seg_buf.extend_from_slice(&payload[offset..offset + chunk]);
-
-            seg_buf[16..18].copy_from_slice(&ip_total.to_be_bytes());
-            seg_buf[18..20].copy_from_slice(&base_ip_id.wrapping_add(seg_idx).to_be_bytes());
-            let seq = base_seq.wrapping_add(offset as u32);
-            seg_buf[tcp_off + 4..tcp_off + 8].copy_from_slice(&seq.to_be_bytes());
-
-            let mut seg_flags = orig_flags;
-            if !is_last {
-                // Clear FIN (0x01) and PSH (0x08) on intermediate segments.
-                seg_flags &= !(0x01 | 0x08);
-            }
-            if seg_idx > 0 {
-                // Clear CWR (0x80) on subsequent segments.
-                seg_flags &= !0x80;
-            }
-            seg_buf[tcp_off + 13] = seg_flags;
-
-            emit(seg_buf.as_slice());
-            offset += chunk;
-            seg_idx = seg_idx.wrapping_add(1);
-        }
-        return Ok(expected_segments);
-    }
-
-    // IPv6 TCP GSO/TSO
-    let tcp_off = 14 + 40;
-    let tcp_hdr_len = usize::from(frame[tcp_off + 12] >> 4) * 4;
-    let hdr_len = tcp_off + tcp_hdr_len;
-    let payload = &frame[hdr_len..];
-
-    if payload.len() <= mss {
-        if let Ok(ip6_plen) = u16::try_from(frame.len() - 54) {
-            if u16::from_be_bytes([frame[18], frame[19]]) == ip6_plen {
-                emit(frame);
-                return Ok(1);
-            }
-            seg_buf.clear();
-            seg_buf.extend_from_slice(frame);
-            seg_buf[18..20].copy_from_slice(&ip6_plen.to_be_bytes());
-            emit(seg_buf.as_slice());
-        } else {
-            emit(frame);
-        }
-        return Ok(1);
-    }
-
-    let base_seq =
-        u32::from_be_bytes([frame[tcp_off + 4], frame[tcp_off + 5], frame[tcp_off + 6], frame[tcp_off + 7]]);
-    let orig_flags = frame[tcp_off + 13];
-
-    let mut offset = 0usize;
-    let mut seg_idx = 0u16;
-    while offset < payload.len() {
-        let chunk = (payload.len() - offset).min(mss);
-        let is_last = offset + chunk == payload.len();
-        let ip6_plen = (tcp_hdr_len + chunk) as u16;
-
-        seg_buf.clear();
-        seg_buf.reserve(hdr_len + chunk);
-        seg_buf.extend_from_slice(&frame[..hdr_len]);
-        seg_buf.extend_from_slice(&payload[offset..offset + chunk]);
-
-        seg_buf[18..20].copy_from_slice(&ip6_plen.to_be_bytes());
-        let seq = base_seq.wrapping_add(offset as u32);
-        seg_buf[tcp_off + 4..tcp_off + 8].copy_from_slice(&seq.to_be_bytes());
-
-        let mut seg_flags = orig_flags;
-        if !is_last {
-            seg_flags &= !(0x01 | 0x08);
-        }
-        if seg_idx > 0 {
-            seg_flags &= !0x80;
-        }
-        seg_buf[tcp_off + 13] = seg_flags;
-
-        emit(seg_buf.as_slice());
-        offset += chunk;
-        seg_idx = seg_idx.wrapping_add(1);
-    }
-    Ok(expected_segments)
 }

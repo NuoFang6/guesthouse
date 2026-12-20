@@ -3,6 +3,9 @@
 # Builds the Rust core for macOS on Apple silicon and wraps it as an XCFramework that Swift
 # imports as `GuesthouseCore`. Run from anywhere; the output is build/GuesthouseCore.xcframework.
 set -e
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    case $CARGO_TARGET_DIR in /*) ;; *) export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR" ;; esac
+fi
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here"
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -32,18 +35,25 @@ cargo metadata --format-version 1 --manifest-path "$manifest" \
 cp "$(cat build/wording.path)" build/wording.json
 rm build/wording.path
 
+cargo_target="${CARGO_TARGET_DIR:-../target}"
+
 cargo build --release --manifest-path ../Cargo.toml --target "$target" -p guesthouse-app-mac --bin Guesthouse -p guesthouse-screen-mac --bin guesthouse-screen \
-    -p guesthouse-vdec-mac --bin guesthouse-vdec
-cp "../target/$target/release/Guesthouse" build/Guesthouse
+    -p guesthouse-vdec-mac --bin guesthouse-vdec -p guesthouse-vmm --bin guesthouse-vmm
+cp "$cargo_target/$target/release/Guesthouse" build/Guesthouse
 chmod +x build/Guesthouse
-cp "../target/$target/release/guesthouse-screen" build/guesthouse-screen
+cp "$cargo_target/$target/release/guesthouse-screen" build/guesthouse-screen
 chmod +x build/guesthouse-screen
 codesign --force --options runtime --entitlements Nightly/entitlements/guesthouse-screen.entitlements --sign - build/guesthouse-screen
+cp "$cargo_target/$target/release/guesthouse-vmm" build/guesthouse-vmm
+chmod +x build/guesthouse-vmm
+codesign --force --options runtime --identifier com.ruxn.guesthouse.vmm \
+    --entitlements vmm/entitlements.plist --sign - build/guesthouse-vmm
+sh ./fsd/build.sh --out build/guesthouse-fsd
 
 cargo build --release --manifest-path host/Cargo.toml --target "$target" --lib --bin guesthouse-share --bin guesthouse-vm
-cp "../target/$target/release/guesthouse-share" build/guesthouse-share
+cp "$cargo_target/$target/release/guesthouse-share" build/guesthouse-share
 chmod +x build/guesthouse-share
-cp "../target/$target/release/guesthouse-vm" build/guesthouse-vm
+cp "$cargo_target/$target/release/guesthouse-vm" build/guesthouse-vm
 chmod +x build/guesthouse-vm
 clang -O2 -Wall -Wextra -Irmframes \
     rmframes/rmf_snap.c rmframes/rmframes_sub.c rmframes/rmframes_peer.c \
@@ -51,8 +61,8 @@ clang -O2 -Wall -Wextra -Irmframes \
     -o build/guesthouse-frame-snap
 chmod +x build/guesthouse-frame-snap
 # The decoder that puts itself in its sandbox; vdec/build.sh builds the same decoder without one.
-cp "../target/$target/release/guesthouse-vdec" build/guesthouse-vdec
+cp "$cargo_target/$target/release/guesthouse-vdec" build/guesthouse-vdec
 chmod +x build/guesthouse-vdec
 xcodebuild -create-xcframework \
-    -library "../target/$target/release/libguesthouse_core.a" -headers "$headers" \
+    -library "$cargo_target/$target/release/libguesthouse_core.a" -headers "$headers" \
     -output "$out"
