@@ -300,16 +300,16 @@ mod tests {
     #[test]
     fn a_machine_that_stopped_unexpectedly_says_so_with_its_log_and_older_lines_read() {
         let line = serde_json::json!({"event": "state", "machine": "w", "state": "failed",
-            "reason": "QEMU was ended by signal 9 (SIGKILL)", "failure": "run", "log": "/Run/w/qemu.log"});
+            "reason": "guesthouse-vmm was ended by signal 9 (SIGKILL)", "failure": "run", "log": "/Run/w/vmm.log"});
         let status = MachineStatus::from_line(&line).unwrap();
         assert_eq!(
             status.sentence("Windows"),
-            "Windows stopped unexpectedly: QEMU was ended by signal 9 (SIGKILL). The log is /Run/w/qemu.log."
+            "Windows stopped unexpectedly: guesthouse-vmm was ended by signal 9 (SIGKILL). The log is /Run/w/vmm.log."
         );
         let start = MachineStatus { failure: Some("start".into()), log: None, ..status.clone() };
         assert_eq!(
             start.sentence("Windows"),
-            "Windows could not start: QEMU was ended by signal 9 (SIGKILL)"
+            "Windows could not start: guesthouse-vmm was ended by signal 9 (SIGKILL)"
         );
         let empty = empty_screen("Windows", &status, None, 0);
         assert_eq!(empty.action, Some(EmptyAction::Start));

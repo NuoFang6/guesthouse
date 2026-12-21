@@ -185,7 +185,6 @@ pub fn typed(app: &mut App, field: DialogsField, value: String) {
     match field {
         DialogsField::ReportDescription => report.description = value,
         DialogsField::ReportContact => report.contact = value,
-        DialogsField::MacQemuPath => {}
     }
 }
 

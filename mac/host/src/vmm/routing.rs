@@ -12,22 +12,22 @@ use std::path::Path;
 pub const VMM_ENV: &str = "GUESTHOUSE_VMM";
 
 /// User or per-machine preference stored in `machine.json` (`"vmm"`).
+/// Legacy `"qemu"` values alias to `Auto` so existing machine records keep loading.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VmmPreference {
     #[default]
+    #[serde(alias = "qemu")]
     Auto,
-    Qemu,
     GuesthouseVmm,
 }
 
 impl VmmPreference {
     /// Parses a VMM preference token (case-insensitive, trimmed).
-    /// Accepts `"auto"`, `"qemu"`, `"guesthouse-vmm"`, and `"native"` (alias for `GuesthouseVmm`).
+    /// Accepts `"auto"`, `"qemu"` (aliased to `Auto`), `"guesthouse-vmm"`, and `"native"`.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "qemu" => Some(Self::Qemu),
+            "auto" | "qemu" => Some(Self::Auto),
             "native" | "guesthouse-vmm" => Some(Self::GuesthouseVmm),
             _ => None,
         }
@@ -46,7 +46,6 @@ impl VmmPreference {
     pub fn name(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::Qemu => "qemu",
             Self::GuesthouseVmm => "guesthouse-vmm",
         }
     }

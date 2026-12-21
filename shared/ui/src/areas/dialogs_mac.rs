@@ -1,9 +1,9 @@
 //! Mac-specific rows inside the shared Settings sheet (`DialogsArea::mac_settings`).
 
-use super::super::dialogs::{DialogsAction, DialogsField, MacSettingsVm, MacUiAction};
+use super::super::dialogs::{DialogsAction, MacSettingsVm, MacUiAction};
 use super::Emit;
 use super::note;
-use crate::components::{BtnKind, clickable_btn, setting_row, text_field_box, toggle_switch};
+use crate::components::{BtnKind, clickable_btn, setting_row, toggle_switch};
 use crate::model::{AppModel, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::Palette;
@@ -13,13 +13,13 @@ fn mac_act(action: MacUiAction) -> UiAction {
     UiAction::Dialogs(DialogsAction::Mac(action))
 }
 
-/// Renders Mac General, Paths, QEMU, Agent, and Updates extras inside the shared Settings sheet.
+/// Renders Mac General, Paths, VMM, Agent, and Updates extras inside the shared Settings sheet.
 pub(crate) fn mac_settings_rows(
     mac: &MacSettingsVm,
     _model: &AppModel,
-    focus: &FieldFocus,
+    _focus: &FieldFocus,
     p: &Palette,
-    on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
+    _on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit: impl Fn() -> Emit + Copy,
 ) -> Vec<AnyElement> {
     let switch = |id: &'static str, on: bool, action: MacUiAction| {
@@ -43,7 +43,6 @@ pub(crate) fn mac_settings_rows(
     }
 
     let e_finder = emit();
-    let e_qemu = emit();
     let e_cli = emit();
     let e_nightly = emit();
 
@@ -106,35 +105,7 @@ pub(crate) fn mac_settings_rows(
             p,
         )
         .into_any_element(),
-        setting_row(
-            "QEMU path",
-            "Leave empty to find automatically",
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(div().w(px(210.0)).child(text_field_box(
-                    "st-mac-qemu",
-                    TextFieldId::Dialogs(DialogsField::MacQemuPath),
-                    &mac.qemu_path,
-                    "Found automatically",
-                    focus,
-                    p,
-                    on_focus_field.clone(),
-                )))
-                .child(clickable_btn(
-                    "st-mac-qemu-choose",
-                    "Choose…",
-                    BtnKind::Secondary,
-                    true,
-                    p,
-                    move |_, w, cx| e_qemu(mac_act(MacUiAction::ChooseQemu), w, cx),
-                ))
-                .into_any_element(),
-            p,
-        )
-        .into_any_element(),
-        note(&format!("QEMU: {} · Agent: {}", mac.qemu_status, mac.agent_route), p).into_any_element(),
+        note(&format!("VMM: {} · Agent: {}", mac.vmm_status, mac.agent_route), p).into_any_element(),
     ];
 
     if let Some(cli) = &mac.guesthouse_vm_path {

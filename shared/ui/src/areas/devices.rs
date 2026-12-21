@@ -186,8 +186,6 @@ pub enum DevicesSwitch {
     Tso,
     /// Mac: a Linux machine gives the memory its guest has free back to the Mac.
     MemoryGiveBack,
-    /// Mac: force QEMU for this machine instead of the default guesthouse-vmm hypervisor.
-    QemuFallback,
     /// The plugin setting row of the Plugins card with this index, a toggle: see
     /// [`DevicesField::PluginSetting`].
     PluginSetting(u16),

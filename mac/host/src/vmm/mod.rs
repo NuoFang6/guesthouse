@@ -32,8 +32,6 @@ use std::process::ExitStatus;
 pub const NATIVE_CONTROL_SOCKET: &str = "vmm.sock";
 /// Native `guesthouse-vmm` self-managed pidfile inside a machine's run folder.
 pub const NATIVE_PID_FILE: &str = "vmm.pid";
-/// Legacy QEMU output log filename retained for Activity Log and report reading.
-pub const QEMU_LOG_FILE: &str = "qemu.log";
 /// Native `guesthouse-vmm` output log inside a machine's run folder.
 pub const NATIVE_LOG_FILE: &str = "vmm.log";
 /// Optional run-folder marker recording which backend owns the current run (`"guesthouse-vmm"`).

@@ -8,8 +8,8 @@
 # It checks that
 #   - Contents/Helpers has guesthouse-vmm, guesthouse-kosm-helper, guesthouse-fsd,
 #     guesthouse-pvg-host with libkosm_host.dylib beside it, rmhost, guesthouse-screen,
-#     guesthouse-vdec and guesthouse-share (and no qemu-system-aarch64 unless
-#     GUESTHOUSE_EXPECT_QEMU=1), and Contents/Resources/firmware has the EDK2 firmware and
+#     guesthouse-vdec and guesthouse-share (and no qemu-system-aarch64), and
+#     Contents/Resources/firmware has the EDK2 firmware and
 #     kosmfb.rom;
 #   - codesign --verify --deep --strict passes, every Mach-O file has the hardened runtime and all have
 #     the identity the app has (the Team ID, or ad hoc together), so library validation lets helpers
@@ -17,8 +17,7 @@
 #   - guesthouse-vmm has the hypervisor entitlement and nothing else, carries identifier
 #     com.ruxn.guesthouse.vmm, guesthouse-kosm-helper carries identifier
 #     com.ruxn.guesthouse.kosm-helper with hardened runtime and zero entitlements, and the graphics
-#     process, guesthouse-fsd, rmhost, guesthouse-vdec and guesthouse-share have no entitlements
-#     (if qemu-system-aarch64 is present, its entitlement and -device help checks still run);
+#     process, guesthouse-fsd, rmhost, guesthouse-vdec and guesthouse-share have no entitlements;
 #   - guesthouse-vmm prints its version, and the graphics process says --frames and carries its own
 #     identity (mac/pvg-host/Info.plist), by which Metal keeps its cache;
 #   - guesthouse-vdec is the decoder that confines itself (mac/vdec), not the plain one vdec/build.sh
@@ -58,7 +57,6 @@ check() { # DESCRIPTION, then a command
     if "$@" >/dev/null 2>&1; then echo "ok: $description"; else echo "FAIL: $description"; failed=1; fi
 }
 helpers=$app/Contents/Helpers
-qemu=$helpers/qemu-system-aarch64
 vmm=$helpers/guesthouse-vmm
 
 if [ -n "${GUESTHOUSE_WINDOWS_APP_HELPER:-}" ]; then
@@ -70,11 +68,7 @@ fi
 for program in guesthouse-vmm guesthouse-kosm-helper guesthouse-fsd guesthouse-pvg-host rmhost guesthouse-screen guesthouse-vdec guesthouse-share; do
     check "$program is in Contents/Helpers" test -x "$helpers/$program"
 done
-if [ "${GUESTHOUSE_EXPECT_QEMU:-0}" = 1 ]; then
-    check "qemu-system-aarch64 is in Contents/Helpers" test -x "$qemu"
-else
-    check "qemu-system-aarch64 is not bundled in Contents/Helpers" test ! -e "$qemu"
-fi
+check "qemu-system-aarch64 is not bundled in Contents/Helpers" test ! -e "$helpers/qemu-system-aarch64"
 for program in guesthouse-vmm guesthouse-kosm-helper guesthouse-fsd guesthouse-vdec guesthouse-share; do
     check "$program is an arm64 Mach-O" sh -c 'file -b "$1" | grep -q "Mach-O.*arm64"' sh "$helpers/$program"
 done
@@ -88,22 +82,11 @@ check "main executable is arm64 Mach-O without SwiftUI" sh -c '
 check "standalone firmware is in Contents/Resources/firmware" sh -c '
     test -s "$1/edk2-aarch64-code.fd" && (test -s "$1/edk2-arm-vars.fd" || test -s "$1/edk2-aarch64-vars.fd")
 ' sh "$app/Contents/Resources/firmware"
-rom_path=
-if [ -s "$app/Contents/Resources/firmware/kosmfb.rom" ]; then
-    rom_path=$app/Contents/Resources/firmware/kosmfb.rom
-elif [ -s "$app/Contents/Resources/qemu/kosmfb.rom" ]; then
-    rom_path=$app/Contents/Resources/qemu/kosmfb.rom
-fi
+rom_path=$app/Contents/Resources/firmware/kosmfb.rom
 check "the framebuffer option ROM is bundled, a whole number of 16 KiB" sh -c '
     test -n "$1" && test -s "$1" && test "$(( $(wc -c <"$1") % 16384 ))" -eq 0
 ' sh "$rom_path"
-if [ -e "$qemu" ]; then
-    check "QEMU's firmware is in Contents/Resources/qemu" test -s "$app/Contents/Resources/qemu/edk2-aarch64-code.fd" -a -s "$app/Contents/Resources/qemu/edk2-aarch64-vars.fd"
-    check "the libraries QEMU loads are in Contents/Frameworks" test -n "$(ls "$app/Contents/Frameworks" 2>/dev/null)"
-    check "the notice and the licences are in the app" test -s "$app/Contents/Resources/NOTICE.txt" -a -s "$app/Contents/Resources/licences/Guesthouse-License.txt" -a -d "$app/Contents/Resources/qemu/licences"
-else
-    check "the notice and the licences are in the app" test -s "$app/Contents/Resources/NOTICE.txt" -a -s "$app/Contents/Resources/licences/Guesthouse-License.txt"
-fi
+check "the notice and the licences are in the app" test -s "$app/Contents/Resources/NOTICE.txt" -a -s "$app/Contents/Resources/licences/Guesthouse-License.txt"
 check "codesign --verify --deep --strict" codesign --verify --deep --strict "$app"
 
 # Every Mach-O file: the hardened runtime, and one identity. Ad hoc has no team, so the signature's
@@ -118,18 +101,6 @@ find "$app" -type f | while IFS= read -r file; do
 done && echo "ok: every Mach-O file has the hardened runtime and the app's identity" || failed=1
 
 entitlements_of() { codesign -d --entitlements - --xml "$1" 2>/dev/null | tr -d ' \n\t'; }
-if [ -e "$qemu" ]; then
-    case $(entitlements_of "$qemu") in
-        *"<key>com.apple.security.hypervisor</key><true/>"*) echo "ok: QEMU has the hypervisor entitlement" ;;
-        *) echo "FAIL: QEMU lacks the hypervisor entitlement"; failed=1 ;;
-    esac
-    # An ad hoc build has no team, so its QEMU also has the entitlement that lets it load the bundle's
-    # libraries; a build signed by a team must not have it.
-    allowed='com.apple.security.hypervisor'
-    case $app_identity in adhoc*) allowed="$allowed\\|com.apple.security.cs.disable-library-validation" ;; esac
-    other=$(entitlements_of "$qemu" | grep -o '<key>[^<]*</key>' | grep -vc "$allowed" || true)
-    [ "$other" = 0 ] && echo "ok: QEMU has no other entitlement" || { echo "FAIL: QEMU has $other other entitlements"; failed=1; }
-fi
 case $(entitlements_of "$vmm") in
     *"<key>com.apple.security.hypervisor</key><true/>"*) echo "ok: guesthouse-vmm has the hypervisor entitlement" ;;
     *) echo "FAIL: guesthouse-vmm lacks the hypervisor entitlement"; failed=1 ;;
@@ -156,12 +127,12 @@ if [ -e "$kosm_helper" ]; then
 else
     echo "FAIL: guesthouse-kosm-helper is missing from Contents/Helpers"; failed=1
 fi
-# Only guesthouse-vmm (and fallback qemu-system-aarch64) may carry com.apple.security.hypervisor.
+# Only guesthouse-vmm may carry com.apple.security.hypervisor.
 for helper in "$helpers"/*; do
     [ -f "$helper" ] || continue
     file -b "$helper" | grep -q 'Mach-O' || continue
     case $(basename "$helper") in
-        guesthouse-vmm | qemu-system-aarch64) continue ;;
+        guesthouse-vmm) continue ;;
     esac
     case $(entitlements_of "$helper") in
         *"com.apple.security.hypervisor"*)
@@ -217,9 +188,6 @@ check "the screen viewer describes camera access" sh -c 'launchctl plist __TEXT,
 }
 check "guesthouse-screen has its own identity" sh -c 'codesign -dv "$1" 2>&1 | grep -q "^Identifier=com.ruxn.guesthouse.screen$"' sh "$helpers/guesthouse-screen"
 
-if [ -e "$qemu" ]; then
-    check "the bundled QEMU starts and has the pvg-fwd device" sh -c '"$1" -device help | grep -q "\"pvg-fwd\""' sh "$qemu"
-fi
 check "guesthouse-vmm says its version" sh -c '"$1" --version | grep -q "^guesthouse-vmm "' sh "$vmm"
 check "the graphics process says --frames" sh -c '"$1" 2>&1 | grep -q -- --frames' sh "$helpers/guesthouse-pvg-host"
 check "the graphics process has its own identity (Info.plist in the program)" sh -c 'codesign -dv "$1" 2>&1 | grep -q "^Identifier=com.ruxn.guesthouse.pvg-host$"' sh "$helpers/guesthouse-pvg-host"

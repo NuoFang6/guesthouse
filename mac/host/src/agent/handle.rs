@@ -18,11 +18,6 @@ impl Agent {
         let id = request.id;
         let signed = self.shared.config.signed;
         let result = match request.op {
-            Op::CheckUserMtu { .. } => {
-                let mut response = Response::ok(id);
-                response.user_mtu = Some(true);
-                return response.to_line();
-            }
             Op::List => {
                 let mut response = Response::ok(id);
                 response.machines = Some(self.list());

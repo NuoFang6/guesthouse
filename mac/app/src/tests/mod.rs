@@ -732,10 +732,10 @@ fn virtiofs_project_files_and_writes_toggle_independently_while_stopped_and_rese
     app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleShareQuarantine)));
     assert!(app.current().unwrap().machine.share_quarantine);
     use std::os::unix::fs::PermissionsExt;
-    let qemu = support.path().join("qemu-system-aarch64");
+    let vmm = support.path().join("guesthouse-vmm");
     let helper = support.path().join("guesthouse-fsd");
-    std::fs::write(&qemu, "").unwrap();
-    app.prefs.qemu_path_override = qemu.display().to_string();
+    std::fs::write(&vmm, "").unwrap();
+    app.native_vmm_override = Some(Some(vmm.display().to_string()));
     assert_eq!(enabled(&app), None);
     std::fs::write(&helper, "").unwrap();
     assert_eq!(enabled(&app), None);

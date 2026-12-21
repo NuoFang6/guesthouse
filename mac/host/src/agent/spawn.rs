@@ -131,7 +131,6 @@ impl Agent {
                 if let Some(dir) = bin.parent() {
                     if let Some(contents) = dir.parent() {
                         dirs.push(contents.join("Resources/firmware"));
-                        dirs.push(contents.join("Resources/qemu"));
                     }
                     dirs.push(dir.to_path_buf());
                 }

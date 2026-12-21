@@ -8,8 +8,6 @@ use std::process::Command;
 
 const BASE: &[&str] = &["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
 const AGENT: &[&str] = &[
-    "GUESTHOUSE_QEMU",
-    "GUESTHOUSE_PVG_QEMU",
     "GUESTHOUSE_PVG_HOST",
     "GUESTHOUSE_RMHOST",
     "GUESTHOUSE_SHARE",
@@ -71,7 +69,7 @@ pub fn text(name: &str) -> Option<String> {
 
 #[derive(Clone, Copy)]
 pub enum Child<'a> {
-    /// QEMU, system tools, rmhost, frame capture and WebDAV. A share is added
+    /// System tools, rmhost, frame capture and WebDAV. A share is added
     /// explicitly from the machine settings, never from the parent's environment.
     Tool,
     Archive,
@@ -142,7 +140,7 @@ impl Child<'_> {
     }
 }
 
-/// A share belongs only to its WebDAV server or QEMU's legacy guestfwd child.
+/// A share belongs only to its WebDAV server.
 pub fn share(path: &Path, key: &str, access: &str) -> Vec<(&'static str, String)> {
     vec![
         ("SHARE", path.display().to_string()),

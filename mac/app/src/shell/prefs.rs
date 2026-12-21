@@ -92,7 +92,6 @@ pub struct Prefs {
     pub show_in_menu_bar: bool,
     pub auto_check_updates: bool,
     pub quit_behavior: QuitBehavior,
-    pub qemu_path_override: String,
     pub show_screen_statistics: bool,
     pub fullscreen_monitor: String,
     pub shortcuts_on_focus: bool,
@@ -113,7 +112,6 @@ impl Default for Prefs {
             show_in_menu_bar: true,
             auto_check_updates: true,
             quit_behavior: QuitBehavior::Ask,
-            qemu_path_override: String::new(),
             show_screen_statistics: false,
             fullscreen_monitor: String::new(),
             shortcuts_on_focus: true,
@@ -142,11 +140,6 @@ impl Prefs {
         }
         prefs.shortcuts_on_focus =
             shell.defaults_get_bool(suite, "shortcutsOnFocus", prefs.shortcuts_on_focus);
-        if prefs.qemu_path_override.is_empty()
-            && let Some(qp) = shell.defaults_get_string(suite, "qemuPathOverride")
-        {
-            prefs.qemu_path_override = qp;
-        }
         prefs
     }
 
@@ -158,7 +151,7 @@ impl Prefs {
         self.sync_defaults(shell, custom_support_dir);
     }
 
-    /// Writes `ScreenPrefs` & `qemuPathOverride` keys into the shared `NSUserDefaults` suite
+    /// Writes `ScreenPrefs` keys into the shared `NSUserDefaults` suite
     /// so standalone `guesthouse-screen` sees Display changes immediately.
     pub fn sync_defaults(&self, shell: &dyn Shell, custom_support_dir: bool) {
         let suite = Some(screen_defaults_suite(custom_support_dir));
@@ -166,8 +159,6 @@ impl Prefs {
         let mon = (!self.fullscreen_monitor.is_empty()).then_some(self.fullscreen_monitor.as_str());
         shell.defaults_set_string(suite, "fullscreenMonitor", mon);
         shell.defaults_set_bool(suite, "shortcutsOnFocus", self.shortcuts_on_focus);
-        let qp = (!self.qemu_path_override.trim().is_empty()).then_some(self.qemu_path_override.trim());
-        shell.defaults_set_string(suite, "qemuPathOverride", qp);
     }
 
     /// Reads per-machine `ScreenPrefs` keys (`ScreenSizing.swift`).

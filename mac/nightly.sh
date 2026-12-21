@@ -273,13 +273,6 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-License.txt"
         echo "Contents/Resources/licences/remoteman-GPL-3.0.txt. Its source is mac/rmhost of the repository above and remoteman at"
         echo "that commit."
     fi
-    if [ -f "$app/Contents/Helpers/qemu-system-aarch64" ]; then
-        echo
-        echo "QEMU (Contents/Helpers/qemu-system-aarch64), its firmware (Contents/Resources/qemu) and the"
-        echo "libraries in Contents/Frameworks: Contents/Resources/qemu/SOURCE.txt says what each is and where its"
-        echo "source is (QEMU at the commit it names, with the patches in qemu/mac/patches of the repository"
-        echo "above, built by qemu/mac/build.sh), and their licences are in Contents/Resources/qemu/licences."
-    fi
     if [ -f "$app/Contents/Helpers/libkosm_host.dylib" ]; then
         echo
         echo "libkosm_host.dylib (Contents/Helpers), the Mac's half of Kosmodrom, is Mesa's code under the MIT"
@@ -304,7 +297,7 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-License.txt"
         echo "Contents/Frameworks: Contents/Resources/swtpm/SOURCE.txt records what was staged by"
         echo "mac/build-swtpm.sh, and their licences are in Contents/Resources/swtpm/licences."
     fi
-    if [ -f "$app/Contents/Resources/firmware/kosmfb.rom" ] || [ -f "$app/Contents/Resources/qemu/kosmfb.rom" ]; then
+    if [ -f "$app/Contents/Resources/firmware/kosmfb.rom" ]; then
         echo
         echo "kosmfb.rom (Contents/Resources/firmware) is a UEFI driver of ours that gives a guest's firmware a"
         echo "screen on Kosmodrom's device before the guest has a driver. It is MIT-licensed, and its source"

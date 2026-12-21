@@ -172,17 +172,6 @@ pub fn act(app: &mut App, action: DevicesAction) {
                     Err(e) => app.set_toast(e, true),
                 }
             }
-            DevicesSwitch::QemuFallback if !entry.is_installing() && !entry.machine.require_confinement => {
-                let next = if entry.machine.vmm == guesthouse_core::vmm::VmmPreference::Qemu {
-                    guesthouse_core::vmm::VmmPreference::Auto
-                } else {
-                    guesthouse_core::vmm::VmmPreference::Qemu
-                };
-                match store::set_vmm(&dir, &id, next) {
-                    Ok(()) => app.reload_machines(),
-                    Err(e) => app.set_toast(e, true),
-                }
-            }
             DevicesSwitch::Tpm if off => {
                 match security::set_security(&dir, &id, !entry.machine.tpm, entry.machine.secure_boot) {
                     Ok(()) => app.reload_machines(),
@@ -282,15 +271,13 @@ pub fn act(app: &mut App, action: DevicesAction) {
             app.shell.show_in_finder(&entry.machine.folder);
         }
         DevicesAction::StartOver if off && !work::refuse(app, &id) => {
-            let qemu =
-                app.resolved_tool(guesthouse_core::tools::Tool::PvgQemu).or_else(|| app.resolved_qemu());
             let pvg_host = app.resolved_tool(guesthouse_core::tools::Tool::PvgHost);
             app.agent.send(Op::StartOver {
                 keep_windows_auto_logon: false,
                 machine: id,
                 guest: Some(entry.machine.kind.clone()),
                 file: None,
-                qemu,
+                qemu: None,
                 pvg_host,
                 driver_dir: None,
                 cores: Some(entry.machine.cores),

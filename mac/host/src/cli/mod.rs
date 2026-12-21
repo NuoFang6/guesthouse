@@ -779,7 +779,7 @@ mod tests {
         );
         assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("VMM:             auto"));
         run_str(&machines, &["set", "linux", "vmm", "qemu"]).unwrap();
-        assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("VMM:             qemu"));
+        assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("VMM:             auto"));
         run_str(&machines, &["set", "linux", "vmm", "guesthouse-vmm"]).unwrap();
         assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("VMM:             guesthouse-vmm"));
         assert!(run_str(&machines, &["set", "linux", "vmm", "invalid"]).is_err());

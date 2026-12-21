@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- The app: the hardened runtime with no exceptions, and no App Sandbox (it starts QEMU and its
+<!-- The app: the hardened runtime with no exceptions, and no App Sandbox (it starts guesthouse-vmm and its
      helpers). No debug entitlement, and none for the network, which only a sandbox asks for. -->
 <plist version="1.0">
 <dict/>

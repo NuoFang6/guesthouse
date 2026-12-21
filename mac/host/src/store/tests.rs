@@ -623,8 +623,8 @@ fn vmm_preference_defaults_to_auto_and_round_trips_in_machine_json() {
     assert_eq!(vmm_preference(&machines, "defaulted").unwrap(), VmmPreference::Auto);
     assert_eq!(find(&machines, "defaulted").unwrap().launch.unwrap().vmm, VmmPreference::Auto);
     assert_eq!(vmm_preference(&machines, "auto").unwrap(), VmmPreference::Auto);
-    assert_eq!(vmm_preference(&machines, "qemu").unwrap(), VmmPreference::Qemu);
-    assert_eq!(find(&machines, "qemu").unwrap().launch.unwrap().vmm, VmmPreference::Qemu);
+    assert_eq!(vmm_preference(&machines, "qemu").unwrap(), VmmPreference::Auto);
+    assert_eq!(find(&machines, "qemu").unwrap().launch.unwrap().vmm, VmmPreference::Auto);
     assert_eq!(vmm_preference(&machines, "native").unwrap(), VmmPreference::GuesthouseVmm);
     assert_eq!(find(&machines, "native").unwrap().launch.unwrap().vmm, VmmPreference::GuesthouseVmm);
 

@@ -192,21 +192,19 @@ fn read_firmware(path: &Path) -> Option<Vec<u8>> {
     (compressed.is_file() && output.status.success()).then_some(output.stdout)
 }
 
-/// The folders a QEMU's firmware may be in: `share/qemu` of the prefix it is installed in, then
-/// `pc-bios` beside it, where a QEMU run from its own build folder keeps it, and, for a QEMU in an
-/// app bundle (`Contents/Helpers`), the bundle's own `Contents/Resources/qemu`.
-pub fn firmware_dirs_of(qemu: &Path) -> Vec<PathBuf> {
-    let Some(folder) = qemu.parent() else {
+/// The folders ARM64 UEFI firmware may be in: `share/qemu` of the prefix a binary is installed
+/// in, `pc-bios` beside it, and for an app bundle (`Contents/Helpers`), `Contents/Resources/firmware`.
+pub fn firmware_dirs_of(program: &Path) -> Vec<PathBuf> {
+    let Some(folder) = program.parent() else {
         return Vec::new();
     };
     let mut dirs: Vec<PathBuf> = folder.parent().map(|p| p.join("share/qemu")).into_iter().collect();
     dirs.push(folder.join("pc-bios"));
     dirs.extend(folder.parent().map(|p| p.join("Resources/firmware")));
-    dirs.extend(folder.parent().map(|p| p.join("Resources/qemu")));
     dirs
 }
 
-/// QEMU's firmware for ARM: the code and the empty variables, from the first folder that has them.
+/// ARM64 UEFI firmware: the code and empty variables, from the first folder that has them.
 pub fn find_firmware(dirs: &[PathBuf]) -> Result<(Vec<u8>, Vec<u8>), StepError> {
     for dir in dirs {
         let code = read_firmware(&dir.join("edk2-aarch64-code.fd"));
@@ -216,7 +214,7 @@ pub fn find_firmware(dirs: &[PathBuf]) -> Result<(Vec<u8>, Vec<u8>), StepError> 
             return Ok((code, vars));
         }
     }
-    Err(StepError::coded("no_firmware", "QEMU's firmware for ARM (edk2) was not found next to QEMU."))
+    Err(StepError::coded("no_firmware", "ARM64 UEFI firmware (edk2) was not found."))
 }
 
 impl RealSteps<'_> {

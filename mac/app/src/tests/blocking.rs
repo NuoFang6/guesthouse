@@ -735,46 +735,18 @@ fn pause_on_sleep_is_saved_in_the_background_for_running_windows_and_linux_machi
 }
 
 #[test]
-fn large_mtu_probe_controls_the_linux_nat_switch_and_it_takes_effect_on_start() {
+fn large_mtu_switch_is_native_for_linux_nat_and_takes_effect_on_start() {
     let tmp = tempfile::tempdir().unwrap();
     write_test_machine(tmp.path(), "vm", "Work", "linux");
     let mut rig = Rig::new(tmp.path());
     rig.app.agent_connected = true;
     rig.act(UiAction::SelectTab(guesthouse_ui::TabId::Network));
-    let request = {
-        let sent = rig.app.agent.sent.lock().unwrap();
-        serde_json::from_str::<serde_json::Value>(sent.last().expect("MTU probe")).unwrap()
-    };
-    assert_eq!(request["op"], "check_user_mtu");
-    use crate::agent::{AgentEvent, AgentPacket};
-    use guesthouse_core::protocol::Response;
-    use guesthouse_ui::{TabId, areas::network::NetworkAction};
+    assert!(rig.app.agent.sent.lock().unwrap().is_empty(), "native VMM must not send an MTU probe");
+    use crate::agent::AgentEvent;
+    use guesthouse_ui::areas::network::NetworkAction;
     let row = |rig: &Rig| rig.app.build_model().machines.remove(0).areas.network.network.unwrap().large_mtu;
     let toggle = UiAction::Network(NetworkAction::ToggleLargeMtu);
-    let answer = |rig: &mut Rig, id, supported| {
-        let mut reply = Response::ok(id);
-        reply.user_mtu = supported;
-        rig.app
-            .handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::Reply(Arc::new(reply))))));
-    };
-    let id = request["id"].as_u64().unwrap();
     assert!(row(&rig).unwrap().on);
-    assert!(row(&rig).unwrap().unavailable.is_some());
-    answer(&mut rig, id, Some(false));
-    assert!(row(&rig).unwrap().unavailable.unwrap().contains("0020"));
-    rig.act(toggle.clone());
-    assert_eq!(work::of(&rig.app, "vm"), None);
-    rig.act(UiAction::SelectTab(TabId::Storage));
-    rig.act(UiAction::SelectTab(TabId::Network));
-    let latest = |rig: &Rig| {
-        let lines = rig.app.agent.sent.lock().unwrap();
-        serde_json::from_str::<serde_json::Value>(lines.last().unwrap()).unwrap()["id"].as_u64().unwrap()
-    };
-    let second = latest(&rig);
-    assert_ne!(id, second);
-    answer(&mut rig, id, Some(true));
-    assert!(row(&rig).unwrap().unavailable.is_some());
-    answer(&mut rig, second, Some(true));
     assert!(row(&rig).unwrap().unavailable.is_none());
     rig.app.machines[0].state = "installing".into();
     rig.act(toggle.clone());
@@ -788,18 +760,11 @@ fn large_mtu_probe_controls_the_linux_nat_switch_and_it_takes_effect_on_start() 
     let machines = tmp.path().join("Machines");
     let stored = || guesthouse_core::store::find(&machines, "vm").unwrap().launch.unwrap().large_mtu;
     assert!(!stored());
-    // The test agent is absent. Its disconnect can arrive while the job runs.
+    // Disconnecting the agent blocks toggling until reconnect.
     rig.app.handle_message(AppMsg::Agent(AgentEvent::Disconnected { why: "test".into() }));
     assert!(row(&rig).unwrap().unavailable.is_some());
     rig.app.agent_connected = true;
-    rig.act(UiAction::SelectTab(TabId::Network));
-    let old = latest(&rig);
-    answer(&mut rig, old, None);
-    assert!(row(&rig).unwrap().unavailable.unwrap().contains("agent"));
-    rig.act(UiAction::SelectTab(TabId::Storage));
-    rig.act(UiAction::SelectTab(TabId::Network));
-    let current = latest(&rig);
-    answer(&mut rig, current, Some(true));
+    assert!(row(&rig).unwrap().unavailable.is_none());
     rig.act(toggle.clone());
     assert_eq!(work::of(&rig.app, "vm"), Some(Kind::LargeMtu));
     rig.finish();

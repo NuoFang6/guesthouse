@@ -181,18 +181,16 @@ pub fn resources_beside(program: &Path) -> Option<PathBuf> {
         .then(|| contents.join("Resources"))
 }
 
-/// Bundle firmware folders for `program` (`Contents/MacOS/...` or `Contents/Helpers/...`),
-/// prioritizing standalone `Contents/Resources/firmware` before legacy `Contents/Resources/qemu`.
+/// Bundle firmware folder for `program` (`Contents/MacOS/...` or `Contents/Helpers/...`).
 pub fn bundle_firmware_dirs(program: &Path) -> Vec<PathBuf> {
     let Some(resources) = resources_beside(program) else {
         return Vec::new();
     };
-    vec![resources.join("firmware"), resources.join("qemu")]
+    vec![resources.join("firmware")]
 }
 
-/// Firmware directories associated with a VMM binary (`guesthouse-vmm` or QEMU) or bundle
-/// executable, prioritizing standalone `Contents/Resources/firmware` before legacy
-/// `Contents/Resources/qemu` while preserving `share/qemu` and `pc-bios` for dev/prefix checkouts.
+/// Firmware directories associated with a VMM binary (`guesthouse-vmm`) or bundle executable,
+/// preserving `share/qemu` and `pc-bios` for dev/Homebrew EDK2 `.fd` discovery.
 pub fn firmware_dirs_of(program: &Path) -> Vec<PathBuf> {
     let Some(folder) = program.parent() else {
         return Vec::new();
@@ -202,7 +200,6 @@ pub fn firmware_dirs_of(program: &Path) -> Vec<PathBuf> {
         dirs.push(parent.join("share/qemu"));
         dirs.push(folder.join("pc-bios"));
         dirs.push(parent.join("Resources/firmware"));
-        dirs.push(parent.join("Resources/qemu"));
     } else {
         dirs.push(folder.join("pc-bios"));
     }
@@ -691,31 +688,16 @@ mod tests {
     }
 
     #[test]
-    fn firmware_discovery_prioritizes_resources_firmware_before_resources_qemu() {
+    fn firmware_discovery_finds_resources_firmware_in_app_bundle() {
         let dir = Scratch::new("fw-order");
         let contents = dir.0.join("Guesthouse.app/Contents");
         let vmm = contents.join("Helpers/guesthouse-vmm");
         let exe = contents.join("MacOS/Guesthouse");
-        assert_eq!(
-            bundle_firmware_dirs(&exe),
-            [contents.join("Resources/firmware"), contents.join("Resources/qemu")]
-        );
+        assert_eq!(bundle_firmware_dirs(&exe), [contents.join("Resources/firmware")]);
         let dirs = firmware_dirs_of(&vmm);
-        let fw_idx = dirs.iter().position(|p| *p == contents.join("Resources/firmware")).unwrap();
-        let qemu_idx = dirs.iter().position(|p| *p == contents.join("Resources/qemu")).unwrap();
-        assert!(fw_idx < qemu_idx, "{dirs:?}");
+        assert!(dirs.contains(&contents.join("Resources/firmware")), "{dirs:?}");
+        assert!(!dirs.iter().any(|p| p.ends_with("Resources/qemu")), "{dirs:?}");
 
-        // Fallback to Resources/qemu when Resources/firmware is absent.
-        let qemu_res = contents.join("Resources/qemu");
-        fs::create_dir_all(&qemu_res).unwrap();
-        fs::write(qemu_res.join("edk2-aarch64-code.fd"), b"q-code").unwrap();
-        fs::write(qemu_res.join("edk2-aarch64-vars.fd"), b"q-vars").unwrap();
-        assert_eq!(
-            find_firmware(&dirs).unwrap(),
-            (qemu_res.join("edk2-aarch64-code.fd"), qemu_res.join("edk2-aarch64-vars.fd"))
-        );
-
-        // Once Resources/firmware has both files, it takes precedence over Resources/qemu.
         let fw_res = contents.join("Resources/firmware");
         fs::create_dir_all(&fw_res).unwrap();
         fs::write(fw_res.join("edk2-aarch64-code.fd"), b"f-code").unwrap();

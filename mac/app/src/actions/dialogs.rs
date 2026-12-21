@@ -6,7 +6,6 @@ use std::thread;
 
 use guesthouse_core::report::{self, bundle, collect};
 use guesthouse_ui::areas::dialogs::{DialogsAction, DialogsField, Key, MacUiAction, PowerAsk};
-use guesthouse_ui::{PathKind, PathRequest};
 
 use crate::actions::library;
 use crate::app::App;
@@ -30,7 +29,6 @@ pub struct DialogsState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathFor {
-    QemuBinary,
     InstallInstaller(String),
 }
 
@@ -196,15 +194,6 @@ fn act_mac(app: &mut App, action: MacUiAction) {
         MacUiAction::ShowMachinesInFinder => {
             app.shell.show_in_finder(&app.support_dir.to_string_lossy());
         }
-        MacUiAction::ChooseQemu => {
-            app.choose_paths(
-                PathRequest::new(
-                    0,
-                    PathKind::Open { folders: false, multiple: false, accept: Some("Choose".into()) },
-                ),
-                super::PathFor::Dialogs(PathFor::QemuBinary),
-            );
-        }
         MacUiAction::CopyCliPath => {
             let exe = app.shell.bundle_info().exe_path;
             app.set_toast(format!("CLI path: {exe}"), false);
@@ -214,10 +203,6 @@ fn act_mac(app: &mut App, action: MacUiAction) {
 
 pub fn set_field(app: &mut App, field: DialogsField, value: String) {
     match field {
-        DialogsField::MacQemuPath => {
-            app.prefs.qemu_path_override = value;
-            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-        }
         DialogsField::ReportDescription => {
             app.areas.dialogs.report_description = value;
         }
@@ -232,10 +217,6 @@ pub fn chosen_path(app: &mut App, target: PathFor, paths: Vec<PathBuf>) {
         return;
     };
     match target {
-        PathFor::QemuBinary => {
-            app.prefs.qemu_path_override = first.to_string_lossy().into_owned();
-            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
-        }
         PathFor::InstallInstaller(machine_id) => {
             library::chosen_install_installer(app, &machine_id, first);
         }

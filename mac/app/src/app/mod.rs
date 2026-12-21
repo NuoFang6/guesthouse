@@ -351,7 +351,6 @@ impl App {
             actions::storage::refresh_snapshots(self, &sel);
         }
         actions::network::refresh_interfaces(self);
-        actions::network::refresh_mtu(self);
         if self.print_states {
             self.dump_states();
         }
@@ -435,19 +434,13 @@ impl App {
         }
     }
 
-    /// Resolves a helper binary path (`Qemu`, `PvgQemu`, `PvgHost`, `Rmhost`, `Share`).
+    /// Resolves a helper binary path (`PvgHost`, `Rmhost`, `Share`, `Vdec`, etc.).
     pub fn resolved_tool(&self, tool: Tool) -> Option<String> {
-        let setting = matches!(tool, Tool::Qemu | Tool::PvgQemu)
-            .then(|| self.prefs.qemu_path_override.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
         let bundled = std::env::current_exe()
             .ok()
             .and_then(|exe| tools::helpers_beside(&exe))
             .map(|h| h.join(tool.file_name()));
-        let places = Places::on_this_mac(tool, setting, bundled, self.shell.is_signed_build());
-        // The agent checks capabilities. The previous fallback returned this very path
-        // even when the device probe failed, after waiting for QEMU on the UI thread.
+        let places = Places::on_this_mac(tool, None, bundled, self.shell.is_signed_build());
         tools::locate(tool, &places).ok().map(|f| f.path.to_string_lossy().into_owned())
     }
 
@@ -457,7 +450,6 @@ impl App {
         if let Some(override_vmm) = &self.native_vmm_override {
             return override_vmm.clone();
         }
-        let qemu = self.launch_qemu();
         let signed = self.shell.is_signed_build();
         let found = if self.custom_support_dir {
             let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
@@ -466,35 +458,17 @@ impl App {
                 .flatten()
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from);
-            guesthouse_core::vmm::find_native_vmm_binary_in(
-                env_bin.as_deref(),
-                qemu.as_deref().map(Path::new),
-                exe.as_deref(),
-                false,
-            )
+            guesthouse_core::vmm::find_native_vmm_binary_in(env_bin.as_deref(), None, exe.as_deref(), false)
         } else {
-            guesthouse_core::vmm::find_native_vmm_binary_for(qemu.as_deref().map(Path::new), signed)
+            guesthouse_core::vmm::find_native_vmm_binary_for(None, signed)
         };
         found.map(|p| p.to_string_lossy().into_owned())
     }
 
-    /// Checks for `guesthouse-fsd` beside `guesthouse-vmm` or QEMU without spawning a VMM.
+    /// Checks for `guesthouse-fsd` beside `guesthouse-vmm` without spawning a VMM.
     pub fn has_virtiofs_helper(&self) -> bool {
-        let (vmm, qemu, exe) = (self.resolved_vmm(), self.launch_qemu(), std::env::current_exe().ok());
-        tools::has_virtiofs_helper_for(
-            vmm.as_deref().map(Path::new),
-            qemu.as_deref().map(Path::new),
-            exe.as_deref(),
-        )
-    }
-
-    /// Returns the resolved QEMU binary path if present.
-    pub fn resolved_qemu(&self) -> Option<String> {
-        self.resolved_tool(Tool::Qemu)
-    }
-
-    pub fn launch_qemu(&self) -> Option<String> {
-        self.resolved_tool(Tool::PvgQemu).or_else(|| self.resolved_tool(Tool::Qemu))
+        let (vmm, exe) = (self.resolved_vmm(), std::env::current_exe().ok());
+        tools::has_virtiofs_helper_for(vmm.as_deref().map(Path::new), None, exe.as_deref())
     }
 
     pub fn open_screen(&mut self, machine_id: &str) {
@@ -606,7 +580,6 @@ impl App {
         match msg {
             AppMsg::Ui(action) => {
                 actions::act(self, action);
-                actions::network::refresh_mtu(self);
             }
             AppMsg::Agent(ev) => self.handle_agent_event(ev),
             AppMsg::SecondLaunch(ask) => self.handle_second_launch(ask),
@@ -744,7 +717,6 @@ impl App {
                 }
                 actions::storage::disconnected(self);
                 actions::storage::disc_disconnected(self);
-                self.areas.network.mtu = None;
                 self.agent_connected = false;
                 self.agent_error = Some(why.clone());
                 self.push_log(format!("Agent disconnected: {why}"));
@@ -809,9 +781,6 @@ impl App {
                     }
                     actions::storage::reply(self, &resp);
                     actions::storage::disc_reply(self, &resp);
-                    if actions::network::mtu_reply(self, &resp) {
-                        return;
-                    }
                     if !resp.ok
                         && let Some(err) = &resp.error
                     {

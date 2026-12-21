@@ -6,19 +6,18 @@ use std::os::unix::net::UnixListener;
 fn preference_serializes_deserializes_and_parses_env_aliases() {
     assert_eq!(VmmPreference::default(), VmmPreference::Auto);
     assert_eq!(serde_json::to_string(&VmmPreference::Auto).unwrap(), "\"auto\"");
-    assert_eq!(serde_json::to_string(&VmmPreference::Qemu).unwrap(), "\"qemu\"");
     assert_eq!(serde_json::to_string(&VmmPreference::GuesthouseVmm).unwrap(), "\"guesthouse-vmm\"");
 
     assert_eq!(serde_json::from_str::<VmmPreference>("\"auto\"").unwrap(), VmmPreference::Auto);
-    assert_eq!(serde_json::from_str::<VmmPreference>("\"qemu\"").unwrap(), VmmPreference::Qemu);
+    assert_eq!(serde_json::from_str::<VmmPreference>("\"qemu\"").unwrap(), VmmPreference::Auto);
     assert_eq!(
         serde_json::from_str::<VmmPreference>("\"guesthouse-vmm\"").unwrap(),
         VmmPreference::GuesthouseVmm
     );
     assert!(serde_json::from_str::<VmmPreference>("\"unknown\"").is_err());
 
-    assert_eq!(VmmPreference::parse("qemu"), Some(VmmPreference::Qemu));
-    assert_eq!(VmmPreference::parse(" QEMU "), Some(VmmPreference::Qemu));
+    assert_eq!(VmmPreference::parse("qemu"), Some(VmmPreference::Auto));
+    assert_eq!(VmmPreference::parse(" QEMU "), Some(VmmPreference::Auto));
     assert_eq!(VmmPreference::parse("native"), Some(VmmPreference::GuesthouseVmm));
     assert_eq!(VmmPreference::parse("guesthouse-vmm"), Some(VmmPreference::GuesthouseVmm));
     assert_eq!(VmmPreference::parse("auto"), Some(VmmPreference::Auto));
@@ -105,7 +104,7 @@ fn routing_policy_enforces_auto_explicit_and_env_override_rules() {
     }
 
     // All preferences route to native guesthouse-vmm when unblocked.
-    for pref in [VmmPreference::Auto, VmmPreference::Qemu, VmmPreference::GuesthouseVmm] {
+    for pref in [VmmPreference::Auto, VmmPreference::GuesthouseVmm] {
         assert_eq!(resolve_vmm_decision_with_env(pref, None, &linux_native), Ok(VmmKind::GuesthouseVmm));
     }
 

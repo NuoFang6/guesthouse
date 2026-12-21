@@ -227,7 +227,6 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
                 destructive: false,
             }],
         }),
-        qemu_fallback_switch(entry),
         DevicesRow::Note(NoteVm {
             id: "start-over-row".into(),
             title: "Start Over".into(),
@@ -300,27 +299,6 @@ fn linux_start_switches(entry: &MachineEntry) -> [DevicesRow; 2] {
             can_edit,
         ),
     ]
-}
-
-fn qemu_fallback_switch(entry: &MachineEntry) -> DevicesRow {
-    let m = &entry.machine;
-    let subtitle = if m.require_confinement {
-        "Disabled while mandatory confinement is enabled"
-    } else if entry.is_busy() {
-        "Uses Guesthouse VMM by default and falls back automatically when a feature needs QEMU. Takes effect at the next start."
-    } else {
-        "Uses Guesthouse VMM by default and falls back automatically when a feature needs QEMU"
-    };
-    switch_row(
-        DevicesSwitch::QemuFallback,
-        "Use QEMU Fallback",
-        subtitle,
-        "Turn this on to force QEMU for this machine instead of Guesthouse VMM. Leave off to use \
-         Guesthouse VMM by default, with automatic QEMU fallback for USB passthrough, bridged \
-         networking, UEFI ISO installs, and older Windows drivers.",
-        m.vmm == guesthouse_core::vmm::VmmPreference::Qemu,
-        !entry.is_installing() && !m.require_confinement,
-    )
 }
 
 /// The Name row: the name typed for this machine, else its own, and Rename while they differ.

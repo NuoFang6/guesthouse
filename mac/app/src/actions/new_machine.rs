@@ -395,14 +395,12 @@ fn submit_create(app: &mut App) {
             let file = (!st.source_path.is_empty()).then(|| st.source_path.clone());
             let disk_folder = (!st.place.is_empty()).then(|| st.place.clone());
             let guest = if kind == MacNewKind::Windows { Guest::Windows } else { st.linux.guest };
-            let qemu =
-                app.resolved_tool(guesthouse_core::tools::Tool::PvgQemu).or_else(|| app.resolved_qemu());
             let pvg_host = app.resolved_tool(guesthouse_core::tools::Tool::PvgHost);
             app.agent.send(Op::Install {
                 name: st.name.trim().to_string(),
                 guest: guest.name().into(),
                 file,
-                qemu,
+                qemu: None,
                 pvg_host,
                 driver_dir: None,
                 cores: Some(st.cores),
@@ -483,18 +481,17 @@ fn submit_create(app: &mut App) {
 /// Homebrew's QEMU keeps its firmware here; the last place looked in.
 pub const HOMEBREW_FIRMWARE: &str = "/opt/homebrew/share/qemu";
 
-/// Where ARM64 UEFI firmware is looked for, in order: beside the VMM or QEMU binary
-/// (`tools::firmware_dirs_of`, prioritizing `Contents/Resources/firmware` before
-/// `Contents/Resources/qemu` inside an app bundle), the app bundle's `Contents/Resources/firmware`
-/// then `Contents/Resources/qemu`, `GUESTHOUSE_FIRMWARE_DIR` for an unsigned build (`env_dir`),
-/// the lab's folder, and Homebrew's last.
+/// Where ARM64 UEFI firmware is looked for, in order: beside the VMM binary
+/// (`tools::firmware_dirs_of`), the app bundle's `Contents/Resources/firmware`,
+/// `GUESTHOUSE_FIRMWARE_DIR` for an unsigned build (`env_dir`), the lab's folder, and Homebrew's
+/// last.
 pub fn firmware_dirs(
-    qemu: Option<&Path>,
+    vmm: Option<&Path>,
     exe: Option<&Path>,
     env_dir: Option<PathBuf>,
     home: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = qemu.map(tools::firmware_dirs_of).unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = vmm.map(tools::firmware_dirs_of).unwrap_or_default();
     if let Some(exe) = exe {
         dirs.extend(tools::bundle_firmware_dirs(exe));
     }
@@ -506,10 +503,9 @@ pub fn firmware_dirs(
     dirs
 }
 
-/// `firmware_dirs` for this app: the resolved native VMM or QEMU, its own bundle, and the environment.
+/// `firmware_dirs` for this app: the resolved native VMM, its own bundle, and the environment.
 pub fn firmware_dirs_for(app: &App) -> Vec<PathBuf> {
     let vmm = app.resolved_vmm().map(PathBuf::from);
-    let qemu = app.launch_qemu().map(PathBuf::from);
     let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
     let env_dir = (!app.shell.is_signed_build())
         .then(|| guesthouse_core::environment::development("GUESTHOUSE_FIRMWARE_DIR"))
@@ -517,11 +513,7 @@ pub fn firmware_dirs_for(app: &App) -> Vec<PathBuf> {
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut dirs = vmm.as_deref().map(tools::firmware_dirs_of).unwrap_or_default();
-    dirs.extend(firmware_dirs(qemu.as_deref(), exe.as_deref(), env_dir, home.as_deref()));
-    let mut seen = std::collections::HashSet::new();
-    dirs.retain(|dir| seen.insert(dir.clone()));
-    dirs
+    firmware_dirs(vmm.as_deref(), exe.as_deref(), env_dir, home.as_deref())
 }
 
 /// The code and variables files from the first folder in `dirs` that has both: the variables as

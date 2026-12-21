@@ -252,18 +252,6 @@ fn native_vmm_log_is_collected_and_redacted_in_the_report_bundle() {
     let listing = Command::new("tar").arg("-tzf").arg(&prepared.archive).output().unwrap();
     let listing = String::from_utf8_lossy(&listing.stdout);
     assert!(listing.lines().any(|line| line.ends_with("machine/vmm.log")), "{listing}");
-
-    // When both vmm.log and qemu.log exist, both are collected and redacted.
-    fs::write(run.join(crate::vmm::QEMU_LOG_FILE), "qemu fallback password=hunter2\n").unwrap();
-    let both = collect::collect(&req, &places);
-    assert!(both.items.iter().any(|(name, _)| name == "machine/vmm.log"));
-    assert!(both.items.iter().any(|(name, _)| name == "machine/qemu.log"));
-    let prepared_both = prepare(&req, &both, &places).unwrap();
-    assert!(
-        fs::read_to_string(prepared_both.folder.join("machine/qemu.log"))
-            .unwrap()
-            .contains("password=<hidden>")
-    );
     let _ = fs::remove_dir_all(root);
 }
 

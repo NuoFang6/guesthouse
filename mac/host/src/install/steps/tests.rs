@@ -563,7 +563,6 @@ fn firmware_is_looked_for_in_the_prefix_and_beside_a_qemu_run_from_its_build_fol
             world.root.join("prefix/share/qemu"),
             world.root.join("prefix/bin/pc-bios"),
             world.root.join("prefix/Resources/firmware"),
-            world.root.join("prefix/Resources/qemu")
         ]
     );
     // A QEMU in its build folder, as ours is: the firmware is in pc-bios beside it.
@@ -579,12 +578,12 @@ fn firmware_is_looked_for_in_the_prefix_and_beside_a_qemu_run_from_its_build_fol
 #[test]
 fn a_qemu_in_an_app_bundle_finds_its_firmware_in_the_bundles_resources() {
     let world = World::new("firmware-bundle");
-    let qemu = world.root.join("Guesthouse.app/Contents/Helpers/qemu-system-aarch64");
-    let resources = world.root.join("Guesthouse.app/Contents/Resources/qemu");
+    let vmm = world.root.join("Guesthouse.app/Contents/Helpers/guesthouse-vmm");
+    let resources = world.root.join("Guesthouse.app/Contents/Resources/firmware");
     fs::create_dir_all(&resources).unwrap();
     fs::write(resources.join("edk2-aarch64-code.fd"), b"code").unwrap();
     fs::write(resources.join("edk2-aarch64-vars.fd"), b"vars").unwrap();
-    let found = find_firmware(&firmware_dirs_of(&qemu)).unwrap();
+    let found = find_firmware(&firmware_dirs_of(&vmm)).unwrap();
     assert_eq!(found, (b"code".to_vec(), b"vars".to_vec()));
     let _ = fs::remove_dir_all(world.root);
 }
@@ -754,15 +753,15 @@ fn both_guests_get_the_firmware_found_in_the_bundle_layout() {
     use crate::install::steps::firmware_dirs_of;
     for guest in [Guest::Windows, Guest::Ubuntu] {
         let world = World::new(if guest == Guest::Windows { "rom-win" } else { "rom-linux" });
-        // The layout of the app: the QEMU in Contents/Helpers, its data in Contents/Resources/qemu.
+        // The layout of the app: guesthouse-vmm in Contents/Helpers, firmware in Contents/Resources/firmware.
         let app = world.root.join("Guesthouse.app/Contents");
         fs::create_dir_all(app.join("Helpers")).unwrap();
-        fs::create_dir_all(app.join("Resources/qemu")).unwrap();
+        fs::create_dir_all(app.join("Resources/firmware")).unwrap();
         for (name, text) in [("edk2-aarch64-code.fd", "code"), ("edk2-aarch64-vars.fd", "vars")] {
-            fs::write(app.join("Resources/qemu").join(name), text).unwrap();
+            fs::write(app.join("Resources/firmware").join(name), text).unwrap();
         }
         let mut setup = world.setup(guest, true);
-        setup.firmware_dirs = firmware_dirs_of(&app.join("Helpers/qemu-system-aarch64"));
+        setup.firmware_dirs = firmware_dirs_of(&app.join("Helpers/guesthouse-vmm"));
         let mut control = Control::default();
         let mut network = Network;
         let mut steps = RealSteps { setup, transport: &mut network, control: &mut control };

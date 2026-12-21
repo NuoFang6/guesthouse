@@ -108,12 +108,12 @@ impl Readings {
                     vm["qemu_cpu_cores"]
                         .as_f64()
                         .filter(|v| v.is_finite() && *v >= 0.0)
-                        .map_or_else(|| UNAVAILABLE.to_owned(), |v| format!("{v:.2} cores · QEMU"))
+                        .map_or_else(|| UNAVAILABLE.to_owned(), |v| format!("{v:.2} cores · VMM"))
                 },
                 |v| percent(Some(v)),
             ),
             ram: memory(guest["memory_used_bytes"].as_u64(), guest["memory_total_bytes"].as_u64())
-                .or_else(|| vm["qemu_memory_bytes"].as_u64().map(|b| format!("{} GiB · QEMU", gib(b))))
+                .or_else(|| vm["qemu_memory_bytes"].as_u64().map(|b| format!("{} GiB · VMM", gib(b))))
                 .unwrap_or_else(|| format!("{} GiB assigned", gib(assigned_mb.saturating_mul(1 << 20)))),
         }
     }
@@ -274,8 +274,8 @@ mod tests {
         v["metal_gpu_percent"] = Value::Null;
         let rows = Readings::guest(&v, &mut None, 2048);
         assert_eq!(rows.gpu, UNAVAILABLE);
-        assert_eq!(rows.cpu, "1.25 cores · QEMU");
-        assert_eq!(rows.ram, "0.5 GiB · QEMU");
+        assert_eq!(rows.cpu, "1.25 cores · VMM");
+        assert_eq!(rows.ram, "0.5 GiB · VMM");
         assert_eq!(Readings::guest(&Value::Null, &mut None, 2048).ram, "2 GiB assigned");
     }
 }

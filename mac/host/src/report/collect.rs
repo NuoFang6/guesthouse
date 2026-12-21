@@ -116,17 +116,11 @@ fn machine(found: &mut Collection, request: &Request, places: &Places, id: &str)
     if folder.join("install.json").is_file() {
         found.add_file("machine/install.json", &folder.join("install.json"), "it could not be read");
     }
-    let mut logs: Vec<(&str, &str)> =
-        vec![("machine/guard.log", "host.out"), ("machine/rmhost.log", "rmhost.log")];
-    let has_vmm_log = run.join(crate::vmm::NATIVE_LOG_FILE).is_file();
-    let has_qemu_log = run.join(crate::vmm::QEMU_LOG_FILE).is_file();
-    let native_backend = crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm;
-    if has_vmm_log || (!has_qemu_log && native_backend) {
-        logs.insert(0, ("machine/vmm.log", crate::vmm::NATIVE_LOG_FILE));
-    }
-    if has_qemu_log || (!has_vmm_log && !native_backend) {
-        logs.insert(0, ("machine/qemu.log", crate::vmm::QEMU_LOG_FILE));
-    }
+    let mut logs: Vec<(&str, &str)> = vec![
+        ("machine/vmm.log", crate::vmm::NATIVE_LOG_FILE),
+        ("machine/guard.log", "host.out"),
+        ("machine/rmhost.log", "rmhost.log"),
+    ];
     if request.include_serial {
         logs.push(("machine/serial.log", "serial.log"));
     } else {

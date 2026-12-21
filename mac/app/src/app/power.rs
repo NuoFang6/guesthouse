@@ -66,7 +66,7 @@ impl App {
     fn start_inputs(&self, machine_id: &str) -> StartInputs {
         let sp = Prefs::machine_screen(self.shell.as_ref(), self.custom_support_dir, machine_id);
         StartInputs {
-            qemu: self.launch_qemu(),
+            qemu: None,
             rmhost: self.resolved_tool(Tool::Rmhost),
             pvg_host: self.resolved_tool(Tool::PvgHost),
             scale: Some(if sp.sharp { 2 } else { 1 }),

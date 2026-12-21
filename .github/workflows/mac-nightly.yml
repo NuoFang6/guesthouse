@@ -100,7 +100,7 @@ jobs:
       - name: Build libkosm_host
         run: sh mac/build-kosm-host.sh
       - name: Stage standalone ARM64 UEFI firmware
-        run: sh mac/build-firmware.sh --helpers target/mac-helpers --compat-qemu-dir
+        run: sh mac/build-firmware.sh --helpers target/mac-helpers
       - name: Stage swtpm and its libraries
         run: sh mac/build-swtpm.sh --helpers target/mac-helpers
       - name: Build rmhost

@@ -57,7 +57,7 @@ pub fn fill(app: &App, area: &mut DialogsArea) {
         QuitBehavior::KeepRunning => 1,
         QuitBehavior::ShutDownAll => 2,
     };
-    let qemu_found = app.resolved_qemu().unwrap_or_else(|| "Not found".to_string());
+    let vmm_found = app.resolved_vmm().unwrap_or_else(|| "Not found".to_string());
     let agent_line = if app.agent_needs_approval {
         "Needs Login Items approval".to_string()
     } else if app.agent_connected {
@@ -73,8 +73,7 @@ pub fn fill(app: &App, area: &mut DialogsArea) {
         shortcuts_to_guest: app.prefs.shortcuts_on_focus,
         nightly_updates: app.nightly_updates,
         machines_folder: app.support_dir.to_string_lossy().into_owned(),
-        qemu_path: app.prefs.qemu_path_override.clone(),
-        qemu_status: format!("Resolved: {qemu_found}"),
+        vmm_status: format!("Resolved: {vmm_found}"),
         agent_route: agent_line,
         guesthouse_vm_path: Some(bundle.exe_path),
     });

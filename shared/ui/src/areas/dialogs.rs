@@ -36,8 +36,7 @@ pub struct MacSettingsVm {
     pub shortcuts_to_guest: bool,
     pub nightly_updates: bool,
     pub machines_folder: String,
-    pub qemu_path: String,
-    pub qemu_status: String,
+    pub vmm_status: String,
     pub agent_route: String,
     pub guesthouse_vm_path: Option<String>,
 }
@@ -200,7 +199,6 @@ pub enum MacUiAction {
     ToggleShortcutsToGuest,
     ToggleNightlyUpdates,
     ShowMachinesInFinder,
-    ChooseQemu,
     CopyCliPath,
     /// One of the more menu's power entries (`MachineVm::power_menu`) for the machine of that key.
     Power(String, PowerAsk),
@@ -226,7 +224,6 @@ pub enum PowerAsk {
 pub enum DialogsField {
     ReportDescription,
     ReportContact,
-    MacQemuPath,
 }
 
 fn report_mut(model: &mut AppModel) -> Option<&mut ReportSheetVm> {
@@ -238,37 +235,26 @@ fn report_mut(model: &mut AppModel) -> Option<&mut ReportSheetVm> {
 
 /// The value a field shows.
 pub(crate) fn read_field(model: &AppModel, field: DialogsField) -> String {
-    if field == DialogsField::MacQemuPath {
-        return model.areas.dialogs.mac_settings.as_ref().map(|m| m.qemu_path.clone()).unwrap_or_default();
-    }
     let Some(DialogsSheet::Report(report)) = &model.areas.dialogs.open else { return String::new() };
     match field {
         DialogsField::ReportDescription => report.description.clone(),
         DialogsField::ReportContact => report.contact.clone(),
-        DialogsField::MacQemuPath => unreachable!(),
     }
 }
 
 /// Keeps what was typed in a field until the host's next model says it too.
 pub(crate) fn write_field(model: &mut AppModel, field: DialogsField, value: String) {
-    if field == DialogsField::MacQemuPath {
-        if let Some(mac) = model.areas.dialogs.mac_settings.as_mut() {
-            mac.qemu_path = value;
-        }
-        return;
-    }
     let Some(report) = report_mut(model) else { return };
     match field {
         DialogsField::ReportDescription => report.description = value,
         DialogsField::ReportContact => report.contact = value,
-        DialogsField::MacQemuPath => unreachable!(),
     }
 }
 
 /// What Enter in a field asks for, if anything.
 pub(crate) fn submit(field: DialogsField) -> Option<UiAction> {
     match field {
-        DialogsField::ReportDescription | DialogsField::ReportContact | DialogsField::MacQemuPath => None,
+        DialogsField::ReportDescription | DialogsField::ReportContact => None,
     }
 }
 

@@ -65,7 +65,7 @@ outlives ExitBootServices, so the OS does not reuse it.
     sh mac/kosmfb/build.sh [--out FOLDER] [--helpers FOLDER]
 
 writes `kosmfb.efi` and `kosmfb.rom` to `mac/build/kosmfb` (or FOLDER). With `--helpers`, the ROM is also put in
-`FOLDER/Resources/qemu`, which is where `mac/nightly.sh --helpers` takes it into the app, beside QEMU's
+`FOLDER/Resources/firmware`, which is where `mac/nightly.sh --helpers` takes it into the app, beside the EDK2
 firmware. It needs clang (the one with Xcode works), lld-link (`brew install lld`; set `LLD_LINK` for another)
 and python3. The nightly's helpers job and `.github/workflows/mac-graphics.yml` build it.
 
@@ -75,7 +75,7 @@ and an 8 KiB ROM stopped QEMU with HV_BAD_ARGUMENT before the firmware ran.
 
 ## Use
 
-The Mac app finds `kosmfb.rom` beside QEMU's firmware (`Contents/Resources/qemu` in the app), or in a machine's
+The Mac app finds `kosmfb.rom` beside the EDK2 firmware (`Contents/Resources/firmware` in the app), or in a machine's
 own folder if it has one, and the launch passes it to the device as `romfile=`.
 
 ## Tested

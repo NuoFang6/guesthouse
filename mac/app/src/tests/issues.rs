@@ -79,9 +79,9 @@ fn the_activity_log_shows_the_end_of_qemus_log_and_the_agents_lines_for_the_mach
     write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
     let run = tmp.path().join("Run");
     std::fs::create_dir_all(run.join("win11")).unwrap();
-    // A QEMU log far longer than what is read of it, and an agent log about two machines.
-    let qemu: String = (0..20_000).map(|n| format!("qemu says {n}\n")).collect();
-    std::fs::write(run.join("win11/qemu.log"), &qemu).unwrap();
+    // A VMM log far longer than what is read of it, and an agent log about two machines.
+    let vmm: String = (0..20_000).map(|n| format!("vmm says {n}\n")).collect();
+    std::fs::write(run.join("win11/vmm.log"), &vmm).unwrap();
     let mut agent = String::from("guesthouse-agent: started 2026-12-13 10:00:00 UTC, build 1\n");
     for n in 0..30 {
         agent.push_str(&format!("guesthouse-agent: win11: line {n}\nguesthouse-agent: other: line {n}\n"));
@@ -93,20 +93,20 @@ fn the_activity_log_shows_the_end_of_qemus_log_and_the_agents_lines_for_the_mach
     // Not shown, not read.
     app.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Storage)));
     let lines = app.build_model().machines[0].activity_lines.clone();
-    assert!(lines.iter().all(|line| !line.starts_with("QEMU: ")), "{lines:?}");
+    assert!(lines.iter().all(|line| !line.starts_with("VMM: ")), "{lines:?}");
     assert_eq!(app.activity.reads(), 0);
 
     app.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Overview)));
     let model = app.build_model();
     let lines = &model.machines[0].activity_lines;
     let agent_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("Agent: ")).collect();
-    let qemu_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("QEMU: ")).collect();
+    let vmm_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("VMM: ")).collect();
     assert_eq!(agent_lines.len(), AGENT_LINES);
     assert_eq!(agent_lines.last().unwrap().as_str(), "Agent: line 29");
     assert!(lines.iter().all(|line| !line.contains("other")));
-    assert_eq!(qemu_lines.len(), QEMU_LINES);
-    assert_eq!(qemu_lines.last().unwrap().as_str(), "QEMU: qemu says 19999");
-    assert_eq!(qemu_lines[0].as_str(), format!("QEMU: qemu says {}", 20_000 - QEMU_LINES));
+    assert_eq!(vmm_lines.len(), QEMU_LINES);
+    assert_eq!(vmm_lines.last().unwrap().as_str(), "VMM: vmm says 19999");
+    assert_eq!(vmm_lines[0].as_str(), format!("VMM: vmm says {}", 20_000 - QEMU_LINES));
     assert_eq!(app.activity.reads(), 2);
     assert_eq!(
         model.machines[0].activity_buttons,
@@ -116,18 +116,18 @@ fn the_activity_log_shows_the_end_of_qemus_log_and_the_agents_lines_for_the_mach
     // Unchanged files are not read again; a new line is.
     app.build_model();
     assert_eq!(app.activity.reads(), 2);
-    let mut log = std::fs::OpenOptions::new().append(true).open(run.join("win11/qemu.log")).unwrap();
-    writeln!(log, "qemu-system-aarch64: terminating on signal 15").unwrap();
+    let mut log = std::fs::OpenOptions::new().append(true).open(run.join("win11/vmm.log")).unwrap();
+    writeln!(log, "guesthouse-vmm: terminating on signal 15").unwrap();
     drop(log);
     let lines = app.build_model().machines[0].activity_lines.clone();
-    assert_eq!(lines.last().unwrap(), "QEMU: qemu-system-aarch64: terminating on signal 15");
+    assert_eq!(lines.last().unwrap(), "VMM: guesthouse-vmm: terminating on signal 15");
     assert_eq!(app.activity.reads(), 3);
 
-    // Show in Finder chooses QEMU's log in the run folder, beside host.out and screen.log.
+    // Show in Finder chooses vmm.log in the run folder, beside host.out and screen.log.
     let action = MacUiAction::OverviewBanner("show_run_folder".into());
     app.handle_message(AppMsg::Ui(UiAction::Dialogs(DialogsAction::Mac(action))));
     let revealed = shell.revealed.lock().unwrap().clone();
-    assert_eq!(revealed, [run.join("win11/qemu.log").display().to_string()]);
+    assert_eq!(revealed, [run.join("win11/vmm.log").display().to_string()]);
 }
 
 #[test]
@@ -382,8 +382,6 @@ fn the_activity_log_prefers_vmm_log_and_reveals_it_for_native_vmm_runs() {
 
 #[test]
 fn native_vmm_suppresses_missing_hypervisor_banner_enables_virtiofs_and_skips_qemu_mtu_probe() {
-    use guesthouse_core::store;
-    use guesthouse_core::vmm::VmmPreference;
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -400,29 +398,20 @@ fn native_vmm_suppresses_missing_hypervisor_banner_enables_virtiofs_and_skips_qe
     let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
     app.agent_connected = true;
 
-    // With neither native VMM nor QEMU, the missing-hypervisor banner appears and no fsd is found.
+    // Without native VMM, the missing-hypervisor banner appears and no fsd is found.
     app.native_vmm_override = Some(None);
-    assert!(app.resolved_qemu().is_none());
     assert!(!app.has_virtiofs_helper());
     assert!(app.build_model().machines[0].overview_banners.iter().any(|b| b.id == "missing_vmm"));
 
-    // With native guesthouse-vmm present (and no QEMU), no missing banner appears, fsd beside
-    // guesthouse-vmm is discovered, and Linux NAT large MTU is available without CheckUserMtu.
+    // With native guesthouse-vmm present, no missing banner appears, fsd beside guesthouse-vmm is
+    // discovered, and Linux NAT large MTU is available without probing the agent.
     app.native_vmm_override = Some(Some(vmm_bin.display().to_string()));
-    assert!(app.resolved_qemu().is_none());
     assert!(app.has_virtiofs_helper());
     assert!(app.build_model().machines[0].overview_banners.iter().all(|b| b.id != "missing_vmm"));
 
     app.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Network)));
-    assert!(app.agent.sent.lock().unwrap().is_empty(), "native VMM must not send CheckUserMtu");
+    assert!(app.agent.sent.lock().unwrap().is_empty(), "native VMM must not send an MTU probe");
     let mtu =
         app.build_model().machines[0].areas.network.network.as_ref().unwrap().large_mtu.clone().unwrap();
     assert!(mtu.on && mtu.unavailable.is_none(), "{mtu:?}");
-
-    // Switching the machine preference to QEMU falls back to probing via CheckUserMtu.
-    store::set_vmm(&app.machines_dir(), "fed", VmmPreference::Qemu).unwrap();
-    app.reload_machines();
-    let sent = app.agent.sent.lock().unwrap();
-    let req: serde_json::Value = serde_json::from_str(sent.last().expect("QEMU MTU probe")).unwrap();
-    assert_eq!(req["op"], "check_user_mtu");
 }

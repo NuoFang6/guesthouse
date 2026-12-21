@@ -323,12 +323,9 @@ pub fn open_main_app_or_start(client: &AgentClient, machine_id: &str) -> Option<
         "refresh_hz": hz,
     });
     if let Some(helpers) = exe.as_deref().and_then(|p| p.parent()) {
-        for (key, name) in [
-            ("qemu", "qemu-system-aarch64"),
-            ("pvg_host", "guesthouse-pvg-host"),
-            ("rmhost", "rmhost"),
-            ("share_program", "guesthouse-share"),
-        ] {
+        for (key, name) in
+            [("pvg_host", "guesthouse-pvg-host"), ("rmhost", "rmhost"), ("share_program", "guesthouse-share")]
+        {
             let cand: PathBuf = helpers.join(name);
             if cand.is_file() {
                 req[key] = json!(cand.to_string_lossy());

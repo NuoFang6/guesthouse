@@ -8,7 +8,6 @@
 #   sh mac/build-firmware.sh [--helpers FOLDER] [--out FOLDER] [--from DIR]
 #       [--code FILE] [--vars FILE] [--secure-code FILE]
 #       [--code-sha256 HEX] [--vars-sha256 HEX] [--secure-code-sha256 HEX]
-#       [--compat-qemu-dir]
 #
 #   --helpers FOLDER       stage into FOLDER/Resources/firmware (default: target/mac-helpers)
 #   --out FOLDER           stage directly into FOLDER instead of FOLDER/Resources/firmware
@@ -25,7 +24,6 @@
 #   --secure-code-sha256 HEX
 #                          expected SHA-256 of uncompressed edk2-aarch64-secure-code.fd
 #                          (env: GUESTHOUSE_FIRMWARE_SECURE_CODE_SHA256)
-#   --compat-qemu-dir      with --helpers, also mirror code/vars into FOLDER/Resources/qemu
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -39,7 +37,6 @@ secure_src=${GUESTHOUSE_FIRMWARE_SECURE_CODE:-}
 code_sha=${GUESTHOUSE_FIRMWARE_CODE_SHA256:-}
 vars_sha=${GUESTHOUSE_FIRMWARE_VARS_SHA256:-}
 secure_sha=${GUESTHOUSE_FIRMWARE_SECURE_CODE_SHA256:-}
-compat_qemu=no
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -52,8 +49,7 @@ while [ $# -gt 0 ]; do
         --code-sha256) code_sha=${2:?--code-sha256 wants a 64-hex digest}; shift 2 ;;
         --vars-sha256) vars_sha=${2:?--vars-sha256 wants a 64-hex digest}; shift 2 ;;
         --secure-code-sha256) secure_sha=${2:?--secure-code-sha256 wants a 64-hex digest}; shift 2 ;;
-        --compat-qemu-dir) compat_qemu=yes; shift ;;
-        -h | --help) sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h | --help) sed -n '3,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) printf 'build-firmware.sh: unknown argument %s\n' "$1" >&2; exit 2 ;;
     esac
 done
@@ -119,7 +115,6 @@ search_dirs() {
         "$repo/mac/build/firmware" \
         "$repo/target/qemu-mac/build/pc-bios" \
         "$repo/target/qemu-mac/qemu/pc-bios" \
-        "$repo/target/mac-helpers/Resources/qemu" \
         "/opt/homebrew/share/qemu" \
         "/usr/local/share/qemu" \
         "/usr/share/qemu" \
@@ -266,15 +261,5 @@ done
         echo "Licences are in licences/edk2-licenses.txt."
     fi
 } >"$dest/SOURCE.txt"
-
-if [ "$compat_qemu" = yes ] && [ -z "$out" ]; then
-    qemu_res=$helpers/Resources/qemu
-    mkdir -p "$qemu_res"
-    cp "$code_dst" "$qemu_res/edk2-aarch64-code.fd"
-    cp "$vars_dst" "$qemu_res/edk2-aarch64-vars.fd"
-    if [ -n "$secure_got" ]; then
-        cp "$dest/edk2-aarch64-secure-code.fd" "$qemu_res/edk2-aarch64-secure-code.fd"
-    fi
-fi
 
 printf 'done: %s (code=%s, vars=%s)\n' "$dest" "$code_got" "$vars_got"

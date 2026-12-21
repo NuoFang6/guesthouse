@@ -774,21 +774,3 @@ fn the_disc_action_leaves_setup_media_alone() {
     assert!(op(&agent, "force_off", "win").ok);
     expect(&events, "win", "off");
 }
-
-#[test]
-fn large_mtu_probe_reports_native_support() {
-    let support = Support::new();
-    let agent = support.agent();
-    let ask = r#"{"v":1,"id":80,"op":"check_user_mtu","qemu":"/missing/qemu"}"#;
-    let reply: serde_json::Value = serde_json::from_str(&agent.handle(ask)).unwrap();
-    assert_eq!(reply["user_mtu"], true);
-    let fallback = r#"{"v":1,"id":81,"op":"check_user_mtu"}"#;
-    assert_eq!(request(&agent, fallback).user_mtu, Some(true));
-    let mut config = support.config(Some(support::vmm_binary(&support.0)));
-    config.signed = true;
-    let signed = Agent::new(config);
-    assert_eq!(request(&signed, ask).user_mtu, Some(true));
-    let old: Response = serde_json::from_str(r#"{"v":1,"id":5,"ok":true}"#).unwrap();
-    assert_eq!(old.user_mtu, None);
-    assert!(!old.to_line().contains("user_mtu"));
-}

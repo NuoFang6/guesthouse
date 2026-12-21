@@ -97,7 +97,7 @@ fn default_firmware_dirs(exe: Option<&Path>, signed: bool) -> Vec<PathBuf> {
     if let Some(helpers) = exe.and_then(tools::helpers_beside)
         && let Some(contents) = helpers.parent()
     {
-        dirs.push(contents.join("Resources/qemu"));
+        dirs.push(contents.join("Resources/firmware"));
     }
     if !signed
         && let Some(dir) = crate::environment::development("GUESTHOUSE_FIRMWARE_DIR")
