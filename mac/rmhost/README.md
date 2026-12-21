@@ -1,6 +1,6 @@
 # rmhost
 
-`rmhost` shares a machine's screen with a remoteman viewer on another device. The graphics device publishes each frame as an IOSurface, `rmhost` hands the surface straight to the Mac's hardware HEVC encoder, and `rmhost serve` sends the stream to the viewer through remoteman's own core. The viewer's mouse and keyboard go into the guest through QMP. Nothing runs in the guest, and the CPU never copies the pixels.
+`rmhost` shares a machine's screen with a remoteman viewer on another device. The graphics device publishes each frame as an IOSurface, `rmhost` hands the surface straight to the Mac's hardware HEVC encoder, and `rmhost serve` sends the stream to the viewer through remoteman's own core. The viewer's mouse and keyboard go into the guest over `guesthouse-vmm`'s control socket (`vmm.sock`). Nothing runs in the guest, and the CPU never copies the pixels.
 
 It is the Mac's piece of remote view: the shared crate `guesthouse-remote-view-core` drives its pairing (the agent feeds it what `rmhost` says, and sends `rmhost` the lines it reads), and `mac/rmframes` is how the frames reach it.
 
@@ -27,7 +27,7 @@ It needs a Mac with Metal and no guest. `testsource` publishes a moving 1080p pi
 ```sh
 mac/build/rmhost/testsource -t 15 &              # publishes as rmhost.frames
 mac/build/rmhost/rmhost stats 10                  # or: rmhost record /tmp/out.mov 10
-mac/build/rmhost/rmhost serve -p -l 127.0.0.1:7791 &   # -q QMP_SOCKET for input
+mac/build/rmhost/rmhost serve -p -l 127.0.0.1:7791 &   # -v VMM_SOCKET for input
 mac/build/rmhost/viewcheck -o /tmp/view.hevc 127.0.0.1:7791 /tmp/vstate 6
 ```
 

@@ -12,7 +12,7 @@ A report holds the app's log, that machine's logs from its last runs and its set
 
 The Windows app has it too: Report a problem in its title bar. See Reporting a bug in `windows-host.md` for what a Windows report holds.
 
-On a Mac it's Send Report in the same log window. A Mac report has the app's and its agent's logs, the machine's logs and settings, crash reports of Guesthouse's own programs and QEMU from the last two weeks, and from a running Windows guest the same as above, asked of the guest's agent. A guest installed before the agent knew how to answer gives only its agent's own logs, and the report says so.
+On a Mac it's Send Report in the same log window. A Mac report has the app's and its agent's logs, the machine's logs and settings, crash reports of Guesthouse's own programs (including `guesthouse-vmm`) from the last two weeks, and from a running Windows guest the same as above, asked of the guest's agent. A guest installed before the agent knew how to answer gives only its agent's own logs, and the report says so.
 
 ## If a Windows guest restarts into Recovery on Linux
 

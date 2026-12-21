@@ -40,7 +40,7 @@ Use the full Windows package, including its **Guesthouse Display Resize** sign-i
 
 Build the guest program on Windows with `cargo build --locked --release -p guesthouse-guest --target aarch64-pc-windows-msvc`. Set `GUESTHOUSE_WINDOWS_APP_HELPER` to the absolute path of that `guesthouse-guest.exe` when running `mac/build.sh`. The app bundles the copy as `GuesthouseOsmose.exe`. The filename selects the session helper when double-clicked. The Mac nightly builds it from the same commit as the app. For a build without it, rename the Windows binary to `GuesthouseOsmose.exe` and copy it to the guest. A separate copy can also run as `guesthouse-guest.exe viewer app-windows-serial`.
 
-The viewer consumes one rmframes subscription and uses one Metal command buffer for all crops of an incoming frame. Input uses the existing QMP connection. The app talks to the viewer through `apps.ctl` in the private run folder. The guest helper opens `com.ruxn.guesthouse.apps` there through QEMU’s `apps.sock`. A catalog request does not start the DWM overlay. The driving connection starts it and uses the same window messages as Linux. Ending that connection releases the parked windows. No guest network is required.
+The viewer consumes one rmframes subscription and uses one Metal command buffer for all crops of an incoming frame. Input uses the existing shared-memory input ring. The app talks to the viewer through `apps.ctl` in the private run folder. The guest helper opens `com.ruxn.guesthouse.apps` there through `guesthouse-vmm`’s `apps.sock`. A catalog request does not start the DWM overlay. The driving connection starts it and uses the same window messages as Linux. Ending that connection releases the parked windows. No guest network is required.
 
 ### Mac limits
 
