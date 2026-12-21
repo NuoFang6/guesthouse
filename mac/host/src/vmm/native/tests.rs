@@ -847,6 +847,7 @@ fn command_args_with_helpers_emits_supervisor_and_helper_sockets() {
         fs: Some(Path::new("/s/Run/vm/fsd-sup.sock")),
         audio: Some(Path::new("/s/Run/vm/audio-sup.sock")),
         net: Some(Path::new("/s/Run/vm/net-sup.sock")),
+        usb: None,
     };
     let args =
         command_args_with_helpers(&launch, run_dir, Some(Path::new("/helpers/guesthouse-fsd")), svc, helpers);
@@ -888,7 +889,8 @@ fn command_args_wires_split_nat_for_default_linux_and_windows_and_gates_require_
     //    and GUESTHOUSE_JAIL=off suppresses --require-sandbox.
     let full = linux_desktop_launch();
     let all_svc = KosmBusServices { input: true, stream: true, fs: true, net: true, audio: true };
-    let all_helpers = NativeHelperSockets { fs: Some(fs_sock), audio: Some(audio_sock), net: Some(net_sock) };
+    let all_helpers =
+        NativeHelperSockets { fs: Some(fs_sock), audio: Some(audio_sock), net: Some(net_sock), usb: None };
     let covered = command_args_with_env(&full, run_dir, None, all_svc, env_32g(all_helpers));
     assert_flags(&covered, "--require-sandbox=1 --audio-capture=1");
     let jail_off = command_args_with_env(

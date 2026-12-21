@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 pub(super) const FSD_SUP_SOCK: &str = "fsd-sup.sock";
 pub(super) const AUDIO_SUP_SOCK: &str = "audio-sup.sock";
 pub(super) const NET_SUP_SOCK: &str = "net-sup.sock";
+pub(super) const USB_SUP_SOCK: &str = "usb-sup.sock";
 pub(super) const MIC_SOCK: &str = "mic.sock";
 
 /// Debug opt-out forcing in-process Kosm-Bus helpers inside `guesthouse-vmm` (`1` disables split).
@@ -96,12 +97,20 @@ pub(super) struct KosmHelperGuard {
     fs_sock: Option<PathBuf>,
     audio_sock: Option<PathBuf>,
     net_sock: Option<PathBuf>,
+    usb_sock: Option<PathBuf>,
     mic_sock: Option<PathBuf>,
 }
 
 impl KosmHelperGuard {
     pub(super) fn empty() -> Self {
-        Self { children: Vec::new(), fs_sock: None, audio_sock: None, net_sock: None, mic_sock: None }
+        Self {
+            children: Vec::new(),
+            fs_sock: None,
+            audio_sock: None,
+            net_sock: None,
+            usb_sock: None,
+            mic_sock: None,
+        }
     }
 
     pub(super) fn sockets(&self) -> NativeHelperSockets<'_> {
@@ -109,6 +118,7 @@ impl KosmHelperGuard {
             fs: self.fs_sock.as_deref(),
             audio: self.audio_sock.as_deref(),
             net: self.net_sock.as_deref(),
+            usb: self.usb_sock.as_deref(),
         }
     }
 
@@ -234,6 +244,17 @@ impl KosmHelperGuard {
             let child = spawn_one(&helper_bin, "net-helper", &args, run_dir, &sock, "net-helper.log")?;
             guard.children.push(ManagedHelper { name: "net-helper", child, socket: sock.clone() });
             guard.net_sock = Some(sock);
+        }
+
+        if let Some(helper_bin) = crate::tools::find_kosm_helper(Some(vmm_bin), signed)
+            && !inprocess_helpers_enabled(signed)
+        {
+            let sock = run_dir.join(USB_SUP_SOCK);
+            let args = vec!["usb-helper".to_owned(), "--sock".to_owned(), sock.display().to_string()];
+            if let Ok(child) = spawn_one(&helper_bin, "usb-helper", &args, run_dir, &sock, "usb-helper.log") {
+                guard.children.push(ManagedHelper { name: "usb-helper", child, socket: sock.clone() });
+                guard.usb_sock = Some(sock);
+            }
         }
 
         Ok(guard)

@@ -98,6 +98,7 @@ pub struct NativeHelperSockets<'a> {
     pub fs: Option<&'a Path>,
     pub audio: Option<&'a Path>,
     pub net: Option<&'a Path>,
+    pub usb: Option<&'a Path>,
 }
 
 /// Pure host/env inputs for [`command_args_with_env`], avoiding process env reads in unit tests.
@@ -265,8 +266,17 @@ pub(crate) fn command_args_with_env(
     if launch.installer.is_some() && launch.installer_boot.is_none() {
         push("--boot-order", "cd,hd".to_owned());
     }
-    if windows || launch.installer.is_some() || launch.disc.is_some() || launch.answer_disc.is_some() {
+    if windows
+        || launch.installer.is_some()
+        || launch.disc.is_some()
+        || launch.answer_disc.is_some()
+        || env.helpers.usb.is_some()
+    {
         push("--xhci", "1".to_owned());
+        push("--camera-sock", run_dir.join("camera.sock").display().to_string());
+    }
+    if let Some(usb_sock) = env.helpers.usb {
+        push("--usb-helper-sock", usb_sock.display().to_string());
     }
     if let Some(boot) = &launch.installer_boot {
         push("--kernel", boot.kernel.display().to_string());

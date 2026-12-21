@@ -32,7 +32,10 @@ pub(super) struct PendingReply {
 
 /// Returns `true` for RPCs offloaded onto `vmm-control-op` so they never block the `kqueue` loop.
 pub(super) fn is_offloaded_op(req: &Value) -> bool {
-    matches!(req["op"].as_str(), Some("stop" | "cont" | "disc_change" | "disc_eject"))
+    matches!(
+        req["op"].as_str(),
+        Some("stop" | "cont" | "disc_change" | "disc_eject" | "usb_attach" | "usb_detach")
+    )
 }
 
 /// Spawn the bounded `vmm-control-op` worker thread for offloaded control RPCs.
@@ -154,6 +157,23 @@ pub fn dispatch_rpc_with_fd(
             ok_or_err(target.change_disc(req["path"].as_str(), req["force"].as_bool().unwrap_or(false)))
         }
         "disc_eject" => ok_or_err(target.eject_disc()),
+        "usb_list" => (json!({"ok": true, "devices": target.usb_list()}), false),
+        "usb_attach" => {
+            let Some(device_id) = req["device_id"].as_str() else {
+                return (json!({"ok": false, "error": "missing 'device_id' field"}), false);
+            };
+            let (Some(vid), Some(pid)) = (
+                req["vendor_id"].as_u64().and_then(|v| u16::try_from(v).ok()),
+                req["product_id"].as_u64().and_then(|v| u16::try_from(v).ok()),
+            ) else {
+                return (json!({"ok": false, "error": "invalid 'vendor_id' or 'product_id'"}), false);
+            };
+            ok_or_err(target.usb_attach(device_id, vid, pid))
+        }
+        "usb_detach" => match req["device_id"].as_str() {
+            Some(device_id) => ok_or_err(target.usb_detach(device_id)),
+            None => (json!({"ok": false, "error": "missing 'device_id' field"}), false),
+        },
         other => (json!({"ok": false, "error": format!("unknown op: {other}")}), false),
     }
 }

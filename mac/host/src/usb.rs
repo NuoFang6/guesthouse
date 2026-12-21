@@ -184,7 +184,11 @@ pub fn list_for_machine(machines: &Path, id: &str) -> Result<Vec<UsbDevice>, Str
     store::find(machines, id)?;
     let run = store::run_folder(machines, id);
     let attached = if crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm {
-        BTreeSet::new()
+        let sock = run.join(crate::vmm::VmmKind::GuesthouseVmm.control_socket_name());
+        crate::vmm::native::NativeControl::new(sock)
+            .usb_list()
+            .map(|ids| ids.into_iter().collect())
+            .unwrap_or_default()
     } else {
         attached_ids(&run.join(QMP_SOCKET))
     };
@@ -213,10 +217,10 @@ pub fn attach(
     }
     let run = store::run_folder(machines, id);
     if crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm {
-        return Err(
-            "Host USB passthrough requires QEMU. Set this machine's VMM to qemu to attach USB devices."
-                .to_owned(),
-        );
+        let sock = run.join(crate::vmm::VmmKind::GuesthouseVmm.control_socket_name());
+        return crate::vmm::native::NativeControl::new(sock)
+            .usb_attach(device_id, vendor_id, product_id)
+            .map_err(|e| format!("Could not attach USB device: {e}"));
     }
     let qmp = run.join(QMP_SOCKET);
     control::call(
@@ -249,10 +253,10 @@ pub fn detach(machines: &Path, id: &str, device_id: &str) -> Result<(), String> 
     }
     let run = store::run_folder(machines, id);
     if crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm {
-        return Err(
-            "Host USB passthrough requires QEMU. Set this machine's VMM to qemu to attach USB devices."
-                .to_owned(),
-        );
+        let sock = run.join(crate::vmm::VmmKind::GuesthouseVmm.control_socket_name());
+        return crate::vmm::native::NativeControl::new(sock)
+            .usb_detach(device_id)
+            .map_err(|e| format!("Could not detach USB device: {e}"));
     }
     let qmp = run.join(QMP_SOCKET);
     control::call(&qmp, "device_del", Some(json!({ "id": device_id })))
@@ -394,6 +398,58 @@ mod tests {
         detach(&machines, "win", "usb-0781-5581-0x1").unwrap();
         let err = attach(&machines, "win", 0x0781, 0x5581, "usb-0781-5581-0x1").unwrap_err();
         assert!(err.contains("libusb-1.0"), "{err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn native_vmm_usb_attach_detach_and_list_use_vmm_sock() {
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        let run = store::run_folder(&machines, "native");
+        fs::create_dir_all(machines.join("native")).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        fs::write(
+            machines.join("native/machine.json"),
+            r#"{"name":"Native","kind":"linux","cores":2,"memory_mb":1024,"disk":"disk.img"}"#,
+        )
+        .unwrap();
+        fs::write(run.join(crate::vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
+
+        let sock = run.join(crate::vmm::VmmKind::GuesthouseVmm.control_socket_name());
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            for idx in 0..3 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                match idx {
+                    0 => {
+                        assert_eq!(req["op"], "usb_attach");
+                        assert_eq!(req["device_id"], "usb-0781-5581-0x1");
+                        assert_eq!(req["vendor_id"], 0x0781);
+                        assert_eq!(req["product_id"], 0x5581);
+                        writeln!(writer, r#"{{"ok":true}}"#).unwrap();
+                    }
+                    1 => {
+                        assert_eq!(req["op"], "usb_list");
+                        writeln!(writer, r#"{{"ok":true,"devices":["usb-0781-5581-0x1"]}}"#).unwrap();
+                    }
+                    _ => {
+                        assert_eq!(req["op"], "usb_detach");
+                        assert_eq!(req["device_id"], "usb-0781-5581-0x1");
+                        writeln!(writer, r#"{{"ok":true}}"#).unwrap();
+                    }
+                }
+            }
+        });
+
+        attach(&machines, "native", 0x0781, 0x5581, "usb-0781-5581-0x1").unwrap();
+        let ids = crate::vmm::native::NativeControl::new(sock).usb_list().unwrap();
+        assert_eq!(ids, vec!["usb-0781-5581-0x1"]);
+        detach(&machines, "native", "usb-0781-5581-0x1").unwrap();
         server.join().unwrap();
     }
 }

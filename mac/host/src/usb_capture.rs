@@ -42,7 +42,7 @@ const CAMERA: Device = Device {
     channel: "gh-viewer-camera-yuy2",
     lock_file: "screen-camera.lock",
     write_timeout: Duration::from_millis(250),
-    native_socket: None,
+    native_socket: Some("camera.sock"),
 };
 const CAMERA_FRAME_BYTES: usize = 640 * 480 * 2;
 
@@ -71,7 +71,7 @@ const CS_ADHOC: u32 = 0x0000_0002;
 const CS_RUNTIME: u32 = 0x0001_0000;
 const CS_DEBUGGED: u32 = 0x1000_0000;
 
-const ALLOWED_MIC_PEER_IDS: &[&str] = &["com.ruxn.guesthouse.kosm-helper", "com.ruxn.guesthouse.vmm"];
+const ALLOWED_CAPTURE_PEER_IDS: &[&str] = &["com.ruxn.guesthouse.kosm-helper", "com.ruxn.guesthouse.vmm"];
 
 /// Kernel `audit_token_t` layout returned by `LOCAL_PEERTOKEN`.
 #[repr(C)]
@@ -253,9 +253,9 @@ fn verify_peer_identity_policy(self_id: &CodeIdentity, peer_id: &CodeIdentity) -
         );
     }
     match peer_id.signing_id.as_deref() {
-        Some(id) if ALLOWED_MIC_PEER_IDS.contains(&id) => Ok(()),
+        Some(id) if ALLOWED_CAPTURE_PEER_IDS.contains(&id) => Ok(()),
         other => Err(format!(
-            "Refusing to stream microphone audio to unexpected peer identity {:?}.",
+            "Refusing to stream capture data to unexpected peer identity {:?}.",
             other.unwrap_or("<none>")
         )),
     }
@@ -730,9 +730,23 @@ mod tests {
             (got1, got2)
         });
 
-        // Camera remains explicitly unsupported on native guesthouse-vmm.
-        let cam_err = CaptureLink::open(&machines, "native-vm", CAMERA).err().unwrap();
-        assert!(cam_err.contains("requires QEMU"), "unexpected camera error: {cam_err}");
+        // Camera connects natively over camera.sock without QMP and streams exact 640x480 YUY2 frames.
+        let cam_listener = UnixListener::bind(run.join("camera.sock")).unwrap();
+        let cam_peer = thread::spawn(move || {
+            let (mut conn, _) = cam_listener.accept().unwrap();
+            let mut got = Vec::new();
+            conn.read_to_end(&mut got).unwrap();
+            got
+        });
+        let mut cam = CaptureLink::open(&machines, "native-vm", CAMERA).unwrap();
+        assert!(cam.qmp.is_none());
+        let dup_cam_err = CaptureLink::open(&machines, "native-vm", CAMERA).err().unwrap();
+        assert!(dup_cam_err.contains("Another viewer"), "unexpected camera lock error: {dup_cam_err}");
+        let frame = vec![0x7au8; CAMERA_FRAME_BYTES];
+        // SAFETY: sole owner of `cam` and `frame` is readable for `frame.len()` bytes.
+        assert!(unsafe { guesthouse_camera_write(&mut cam, frame.as_ptr(), frame.len()) });
+        cam.close().unwrap();
+        assert_eq!(cam_peer.join().unwrap(), frame);
 
         // First viewer opens mic.sock; second viewer is blocked by screen-mic.lock.
         let mut mic = CaptureLink::open(&machines, "native-vm", MICROPHONE).unwrap();
@@ -819,7 +833,7 @@ mod tests {
         assert!(team_self.is_team_signed());
 
         // Allowed helper and VMM identities with matching Team ID, Hardened Runtime, and not debugged pass.
-        for allowed in ALLOWED_MIC_PEER_IDS {
+        for allowed in ALLOWED_CAPTURE_PEER_IDS {
             let peer = CodeIdentity {
                 cs_flags: CS_VALID | CS_RUNTIME,
                 team_id: Some("TEAM123456".to_owned()),

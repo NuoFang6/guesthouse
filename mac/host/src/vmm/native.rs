@@ -91,6 +91,33 @@ impl NativeControl {
             Err(error) => Ok(Stop::Unconfirmed(error)),
         }
     }
+
+    /// Queries attached host USB device IDs from `guesthouse-vmm` (`usb_list` RPC).
+    pub(crate) fn usb_list(&self) -> io::Result<Vec<String>> {
+        let reply = parse_ok(self.exchange(&json!({"op": "usb_list"}), HANDSHAKE_TIMEOUT)?)?;
+        Ok(reply["devices"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default())
+    }
+
+    /// Attaches a host USB device to `guesthouse-vmm` (`usb_attach` RPC).
+    pub(crate) fn usb_attach(&self, device_id: &str, vendor_id: u16, product_id: u16) -> io::Result<()> {
+        let req = json!({
+            "op": "usb_attach",
+            "device_id": device_id,
+            "vendor_id": vendor_id,
+            "product_id": product_id,
+        });
+        let reply = self.exchange(&req, STOP_TIMEOUT)?;
+        parse_ok(reply).map(|_| ())
+    }
+
+    /// Detaches a host USB device from `guesthouse-vmm` (`usb_detach` RPC).
+    pub(crate) fn usb_detach(&self, device_id: &str) -> io::Result<()> {
+        let reply = self.exchange(&json!({"op": "usb_detach", "device_id": device_id}), STOP_TIMEOUT)?;
+        parse_ok(reply).map(|_| ())
+    }
 }
 
 fn open_disc_readonly(path: &str) -> Result<File, String> {

@@ -43,8 +43,9 @@ use crate::machine::{BootOrder, DiskController, MachineConfig, PciSlotPlan, vali
 use crate::mem::{GuestMemory, HvfStage2Mapper};
 use crate::mmio::MmioRouter;
 use crate::pci::{
-    AhciConfig, AhciPci, KosmBusPci, KosmBusPciConfig, NvmePci, NvmePciConfig, PciBdf, PciBus, PciDummyFunc0,
-    PciHostBridge, PvgFwdConfig, PvgFwdPci, XhciConfig, XhciPci, parse_kosm_bus_services,
+    AhciConfig, AhciPci, CameraSocketServer, KosmBusPci, KosmBusPciConfig, NvmePci, NvmePciConfig, PciBdf,
+    PciBus, PciDummyFunc0, PciHostBridge, PvgFwdConfig, PvgFwdPci, XhciConfig, XhciPci,
+    parse_kosm_bus_services,
 };
 use crate::psci::ExitReason;
 use crate::sandbox::{HelperIsolation, SandboxReport, SandboxStatus};
@@ -369,6 +370,21 @@ impl Machine {
         } else {
             None
         };
+        let camera_sock_path = cfg.camera_sock.clone().map(canonicalize_parent_for_unlink);
+        let mut camera_server = match (xhci.as_ref(), camera_sock_path.clone()) {
+            (Some(ctrl), Some(sock)) => Some(
+                CameraSocketServer::start(sock, Arc::clone(ctrl))
+                    .map_err(|e| format!("start CameraSocketServer: {e}"))?,
+            ),
+            _ => None,
+        };
+        let usb_helper = match cfg.usb_helper_sock.as_deref() {
+            Some(sock) => Some(Arc::new(
+                kosm_bus_host::UsbHelperClient::connect(sock)
+                    .map_err(|e| format!("connect usb-helper {}: {e}", sock.display()))?,
+            )),
+            None => None,
+        };
         let ahci = if let Some(ahci_bdf) = slot_plan.ahci_bdf {
             let mut ports = vec![cfg.cdrom.clone()];
             if cfg.answer_disc.is_some() {
@@ -617,6 +633,7 @@ impl Machine {
             blk_devices: blk_devices.clone(),
             ahci: ahci.clone(),
             xhci: xhci.clone(),
+            usb_helper: usb_helper.clone(),
             pvg_fwd: pvg_fwd.clone(),
             kosm_bus: kosm_bus.clone(),
             input: MachineInputRouter::with_xhci(kosm_bus.clone(), xhci.clone(), Arc::clone(&pl011)),
@@ -637,8 +654,13 @@ impl Machine {
 
         // 13b. Enter strict `(deny default)` Seatbelt confinement if all active subsystems are
         //      sandbox-eligible, strictly BEFORE releasing vCPU 0 to execute guest code.
-        let unlink_owned =
-            collect_strict_unlink_paths(&cfg, kosm_svc_mask, pid_file.as_deref(), vmm_sock_path.as_deref());
+        let unlink_owned = collect_strict_unlink_paths(
+            &cfg,
+            kosm_svc_mask,
+            pid_file.as_deref(),
+            vmm_sock_path.as_deref(),
+            camera_sock_path.as_deref(),
+        );
         let unlink_refs: Vec<&Path> = unlink_owned.iter().map(PathBuf::as_path).collect();
         let sandbox_status =
             match crate::sandbox::enter_strict_if_eligible_with_helpers(&cfg, helpers, &unlink_refs) {
@@ -664,6 +686,10 @@ impl Machine {
 
         // 15. Clean deterministic teardown order.
         drop(sig_guard);
+        if let Some(ref mut cam) = camera_server {
+            cam.shutdown();
+        }
+        drop(camera_server);
         if let Some(ref mut srv) = control {
             srv.shutdown();
         }
@@ -696,6 +722,7 @@ impl Machine {
         // Drop PCIe & platform devices (unmapping BAR 2/4 and joining helper threads) before unmapping RAM.
         drop(ahci);
         drop(xhci);
+        drop(usb_helper);
         drop(nvme_extras);
         drop(nvme_primary);
         drop(pvg_fwd);
@@ -738,12 +765,16 @@ fn collect_strict_unlink_paths(
     kosm_svc_mask: u32,
     pid_file: Option<&Path>,
     vmm_sock: Option<&Path>,
+    camera_sock: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(p) = pid_file {
         paths.push(p.to_path_buf());
     }
     if let Some(p) = vmm_sock {
+        paths.push(p.to_path_buf());
+    }
+    if let Some(p) = camera_sock {
         paths.push(p.to_path_buf());
     }
     if let Some(ref p) = cfg.serial_sock {

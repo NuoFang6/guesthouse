@@ -41,6 +41,7 @@ pub(super) struct MachineControlTarget {
     pub(super) blk_devices: Vec<Arc<VirtioBlkDevice>>,
     pub(super) ahci: Option<Arc<AhciPci>>,
     pub(super) xhci: Option<Arc<XhciPci>>,
+    pub(super) usb_helper: Option<Arc<kosm_bus_host::UsbHelperClient>>,
     pub(super) pvg_fwd: Option<Arc<PvgFwdPci>>,
     pub(super) kosm_bus: Option<Arc<KosmBusPci>>,
     pub(super) input: MachineInputRouter,
@@ -169,6 +170,24 @@ impl VmControlTarget for MachineControlTarget {
             return Err("disc drive is not attached".to_string());
         };
         ahci.eject_disc(0, false)
+    }
+
+    fn usb_list(&self) -> Vec<String> {
+        self.xhci.as_ref().map(|x| x.usb_list()).unwrap_or_default()
+    }
+
+    fn usb_attach(&self, device_id: &str, vendor_id: u16, product_id: u16) -> Result<(), String> {
+        let (Some(xhci), Some(client)) = (self.xhci.as_ref(), self.usb_helper.as_ref()) else {
+            return Err("USB passthrough is not enabled on this machine.".to_string());
+        };
+        xhci.attach_passthrough(client, device_id, vendor_id, product_id).map(|_| ())
+    }
+
+    fn usb_detach(&self, device_id: &str) -> Result<(), String> {
+        let Some(xhci) = self.xhci.as_ref() else {
+            return Err("USB passthrough is not enabled on this machine.".to_string());
+        };
+        xhci.detach_passthrough(device_id)
     }
 
     fn audio_mixer(&self, desired: Option<(u8, bool)>) -> Result<(u8, bool), String> {

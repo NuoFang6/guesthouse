@@ -45,12 +45,13 @@ mod macos {
     use std::thread;
 
     use kosm_bus_host::{
-        AudioHelperConfig, AudioHelperServer, BoundNetHelper, FsConfig, FsdSupervisor, FsdSupervisorConfig,
-        NetConfig, NetGuestFwd, NetHelperConfig, NetHostFwd,
+        AudioHelperConfig, AudioHelperServer, BoundNetHelper, BoundUsbHelper, FsConfig, FsdSupervisor,
+        FsdSupervisorConfig, IokitUsbBackend, NetConfig, NetGuestFwd, NetHelperConfig, NetHostFwd,
+        UsbHelperConfig,
     };
 
     const USAGE: &str = "\
-Usage: guesthouse-kosm-helper <fs-supervisor|audio-helper|net-helper|swtpm-jail> [OPTIONS]
+Usage: guesthouse-kosm-helper <fs-supervisor|audio-helper|net-helper|usb-helper|swtpm-jail> [OPTIONS]
 
 Subcommands:
   fs-supervisor  --sock <path> --share-path <path> [--fsd-bin <path>] [--tag <str>]
@@ -61,6 +62,7 @@ Subcommands:
   net-helper     --sock <path> [--mac <xx:xx:xx:xx:xx:xx>] [--queues <1..4>]
                  [--mtu <bytes>] [--host-loopback <0|1>]
                  [--hostfwd <tcp|udp:host:guest>]... [--guestfwd <ip:port:sock>]...
+  usb-helper     --sock <path>
   swtpm-jail     --bin <swtpm> --state-dir <dir> --sock <sock> --log <log>
                  [--lib-dir <dir>]... -- <swtpm-args...>";
 
@@ -370,6 +372,7 @@ Subcommands:
             "fs-supervisor" => run_fs_supervisor(initial_ppid, &args[1..]),
             "audio-helper" => run_audio_helper(initial_ppid, &args[1..]),
             "net-helper" => run_net_helper(initial_ppid, &args[1..]),
+            "usb-helper" => run_usb_helper(initial_ppid, &args[1..]),
             "swtpm-jail" => run_swtpm_jail(&args[1..]),
             other => Err(format!("unknown subcommand '{other}'")),
         }
@@ -561,6 +564,27 @@ Subcommands:
         let stop = bound.stop_handle();
         let _sig = SignalRelay::install(initial_ppid, move || stop.stop())?;
         bound.run().map_err(|e| format!("run net-helper: {e}"))
+    }
+
+    fn run_usb_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), String> {
+        let mut socket_path = PathBuf::new();
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--sock" => socket_path = PathBuf::from(next_val("--sock", &mut it)?),
+                other => return Err(format!("usb-helper: unknown flag '{other}'")),
+            }
+        }
+        if socket_path.as_os_str().is_empty() {
+            return Err("usb-helper requires --sock <path>".to_owned());
+        }
+        socket_path = canonicalize_parent(socket_path);
+        let backend = std::sync::Arc::new(IokitUsbBackend::new());
+        let bound = BoundUsbHelper::bind(UsbHelperConfig { socket_path, backend })
+            .map_err(|e| format!("bind usb-helper: {e}"))?;
+        let stop = bound.stop_handle();
+        let _sig = SignalRelay::install(initial_ppid, move || stop.stop())?;
+        bound.run().map_err(|e| format!("run usb-helper: {e}"))
     }
 
     const CS_OPS_TEAMID: c_uint = 14;

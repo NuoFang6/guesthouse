@@ -23,6 +23,8 @@ mod shm;
 #[cfg(target_os = "macos")]
 mod stream;
 #[cfg(target_os = "macos")]
+pub mod usb;
+#[cfg(target_os = "macos")]
 mod vdec_bridge;
 
 use std::ffi::{c_int, c_void};
@@ -75,6 +77,11 @@ pub use audio::helper::{AudioHelperConfig, AudioHelperServer, AudioHelperStop, B
 pub use fs::supervisor::{FsdSupervisor, FsdSupervisorConfig};
 #[cfg(target_os = "macos")]
 pub use net::helper::{BoundNetHelper, NetHelperConfig, NetHelperServer, NetHelperStopHandle};
+#[cfg(target_os = "macos")]
+pub use usb::{
+    BoundUsbHelper, IokitUsbBackend, UsbControlReply, UsbDeviceSpeed, UsbHelperClient, UsbHelperConfig,
+    UsbHelperServer, UsbHelperStop, UsbHostBackend, UsbTransferReply,
+};
 
 /// Service enablement bitmask constants (matching `KOSM_BUS_HOST_SVC_*` in `kosm_bus_host.h`).
 pub const KOSM_BUS_HOST_SVC_INPUT: u32 = 1 << 2;

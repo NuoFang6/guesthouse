@@ -92,6 +92,12 @@ impl MachineConfig {
                     let v = next_val("--xhci", &mut iter)?;
                     cfg.xhci = Some(parse_bool_flag("--xhci", &v)?);
                 }
+                "--camera-sock" => {
+                    cfg.camera_sock = Some(PathBuf::from(next_val("--camera-sock", &mut iter)?));
+                }
+                "--usb-helper-sock" => {
+                    cfg.usb_helper_sock = Some(PathBuf::from(next_val("--usb-helper-sock", &mut iter)?));
+                }
                 "--boot-order" => {
                     let v = next_val("--boot-order", &mut iter)?;
                     cfg.boot_order = Some(BootOrder::parse(&v)?);

@@ -116,12 +116,11 @@ fn routing_policy_enforces_auto_explicit_and_env_override_rules() {
             windows_kosm_bus_ready: false,
             ..linux_native
         },
-        VmmRoutingContext { has_usb_host: true, ..linux_native },
         VmmRoutingContext { is_bridged_net: true, ..linux_native },
         VmmRoutingContext { has_legacy_9p_share: true, ..linux_native },
         VmmRoutingContext { has_legacy_pvg: true, ..linux_native },
         VmmRoutingContext { kosm_bus_disabled: true, ..linux_native },
-        VmmRoutingContext { has_usb_host: true, ..win_ready },
+        VmmRoutingContext { is_bridged_net: true, ..win_ready },
         VmmRoutingContext { is_bridged_net: true, ..win_ready },
         VmmRoutingContext { has_legacy_pvg: true, ..win_ready },
         VmmRoutingContext { kosm_bus_disabled: true, ..win_ready },
@@ -313,7 +312,6 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
     // legacy 9p, legacy PVG, missing native binary). Installers are no longer blocked.
     for (blocked, expected_substr) in [
         (VmmRoutingContext { native_available: false, ..win_ctx }, "not available"),
-        (VmmRoutingContext { has_usb_host: true, ..win_ctx }, "USB"),
         (VmmRoutingContext { is_bridged_net: true, ..win_ctx }, "Bridged"),
         (VmmRoutingContext { has_legacy_9p_share: true, ..win_ctx }, "9p"),
         (VmmRoutingContext { has_legacy_pvg: true, ..win_ctx }, "PVG"),
@@ -453,12 +451,14 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         );
     }
 
-    // Remaining Auto disqualifiers on Linux: USB host passthrough and missing native binary -> QEMU.
-    for (launch_case, has_usb, native_avail) in [(base_linux.clone(), true, true), (base_linux, false, false)]
-    {
-        let ctx = VmmRoutingContext::from_launch(&launch_case, native_avail, has_usb);
-        assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &ctx), Ok(VmmKind::Qemu));
-    }
+    // USB host passthrough now routes to native guesthouse-vmm via usb-helper; missing native binary -> QEMU.
+    let usb_ctx = VmmRoutingContext::from_launch(&base_linux, true, true);
+    assert_eq!(
+        resolve_vmm_decision_with_env(VmmPreference::Auto, None, &usb_ctx),
+        Ok(VmmKind::GuesthouseVmm)
+    );
+    let missing_ctx = VmmRoutingContext::from_launch(&base_linux, false, false);
+    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &missing_ctx), Ok(VmmKind::Qemu));
 }
 
 #[test]
@@ -804,7 +804,6 @@ fn require_confinement_forbids_all_qemu_fallbacks_and_explicit_qemu() {
         (VmmPreference::Qemu, None, linux_confined, "qemu"),
         (VmmPreference::Auto, Some(VmmPreference::Qemu), linux_confined, "GUESTHOUSE_VMM"),
         (VmmPreference::Auto, None, VmmRoutingContext { is_bridged_net: true, ..linux_confined }, "bridged"),
-        (VmmPreference::Auto, None, VmmRoutingContext { has_usb_host: true, ..linux_confined }, "USB"),
         (VmmPreference::Auto, None, VmmRoutingContext { has_legacy_9p_share: true, ..linux_confined }, "9p"),
         (VmmPreference::Auto, None, VmmRoutingContext { has_legacy_pvg: true, ..linux_confined }, "PVG"),
         (

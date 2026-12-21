@@ -453,3 +453,195 @@ fn bot_failed_data_in_emits_zlp_before_csw() {
     assert_eq!(u32::from_le_bytes([csw[8], csw[9], csw[10], csw[11]]), 8);
     assert_eq!(csw[12], 1); // Command Failed
 }
+
+#[test]
+fn uvc_camera_hotplugs_negotiates_probe_and_streams_yuy2_bulk_frame() {
+    use super::camera::{CAMERA_FRAME_BYTES, CameraSocketServer};
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    let mem = Arc::new(GuestMemory::new(0x400000).unwrap());
+    let irq = Arc::new(FakeIrqSink::new());
+    let xhci = Arc::new(
+        XhciPci::new(
+            XhciConfig { bdf: PciBdf::new(0, 6, 0), intx_intid: 35, cdrom: None, answer_disc: None },
+            Arc::clone(&mem),
+            irq.clone(),
+        )
+        .unwrap(),
+    );
+
+    // Program ERST (1 segment, 64 TRBs).
+    let mut erst_ent = [0u8; 16];
+    erst_ent[0..8].copy_from_slice(&EVT_RING.to_le_bytes());
+    erst_ent[8..12].copy_from_slice(&64u32.to_le_bytes());
+    mem.write_bytes(ERST, &erst_ent).unwrap();
+    xhci.bar_write(0, OP_DCBAAP_LO, 8, DCBAA);
+    xhci.bar_write(0, OP_CRCR_LO, 8, CMD_RING | CRCR_RCS);
+    xhci.bar_write(0, RT_IR0_BASE + IR_ERSTSZ, 4, 1);
+    xhci.bar_write(0, RT_IR0_BASE + IR_ERSTBA_LO, 8, ERST);
+    xhci.bar_write(0, RT_IR0_BASE + IR_IMAN, 4, u64::from(IMAN_IE));
+    xhci.bar_write(0, OP_USBCMD, 4, u64::from(USBCMD_RS | USBCMD_INTE));
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("camera.sock");
+    let mut srv = CameraSocketServer::start(sock.clone(), Arc::clone(&xhci)).unwrap();
+
+    // Initially Port 3 (camera) is disconnected.
+    let p3_off = PORT_REGS_BASE + u64::from(PORT_CAMERA as u32 - 1) * PORT_REGS_STRIDE;
+    assert_eq!(xhci.bar_read(0, p3_off, 4) as u32 & PORTSC_CCS, 0);
+
+    // Connecting a viewer hot-plugs Port 3.
+    let mut client = UnixStream::connect(&sock).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (xhci.bar_read(0, p3_off, 4) as u32 & PORTSC_CCS) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_ne!(xhci.bar_read(0, p3_off, 4) as u32 & PORTSC_CCS, 0);
+
+    // Direct unit check on UVC control descriptors, probe/commit, and bulk frame framing.
+    {
+        use super::device::{ControlResult, SetupPacket, TransferResult, UsbDevice};
+        let mut cam = super::camera::UsbUvcCamera::new();
+        let dev_res = cam.handle_control(SetupPacket::from_bytes([0x80, 0x06, 0x00, 0x01, 0, 0, 18, 0]), &[]);
+        assert!(
+            matches!(dev_res, ControlResult::DataIn(ref b) if b.len() == 18 && b[8] == 0xf4 && b[9] == 0x46)
+        );
+        let cfg_res =
+            cam.handle_control(SetupPacket::from_bytes([0x80, 0x06, 0x00, 0x02, 0, 0, 0xff, 0]), &[]);
+        assert!(matches!(cfg_res, ControlResult::DataIn(ref b) if b.len() == 159));
+        let probe =
+            cam.handle_control(SetupPacket::from_bytes([0xa1, 0x81, 0x00, 0x01, 0x01, 0x00, 26, 0]), &[]);
+        let probe_bytes = match probe {
+            ControlResult::DataIn(b) => b,
+            other => panic!("unexpected probe reply: {other:?}"),
+        };
+        assert_eq!(probe_bytes.len(), 26);
+        assert_eq!(u32::from_le_bytes(probe_bytes[18..22].try_into().unwrap()), CAMERA_FRAME_BYTES as u32);
+        assert_eq!(
+            cam.handle_control(
+                SetupPacket::from_bytes([0x21, 0x01, 0x00, 0x02, 0x01, 0x00, 26, 0]),
+                &probe_bytes
+            ),
+            ControlResult::Ack
+        );
+        assert_eq!(cam.handle_transfer(0x81, &[], 512), TransferResult::Nak);
+
+        let mut frame = vec![0x5au8; CAMERA_FRAME_BYTES];
+        frame[0] = 0x11;
+        frame[CAMERA_FRAME_BYTES - 1] = 0x99;
+        cam.push_frame(frame);
+        let mut collected = Vec::with_capacity(CAMERA_FRAME_BYTES);
+        let mut saw_eof = false;
+        while !saw_eof {
+            match cam.handle_transfer(0x81, &[], 4096) {
+                TransferResult::Complete(chunk) => {
+                    assert_eq!(chunk[0], 2);
+                    saw_eof = (chunk[1] & 0x02) != 0;
+                    collected.extend_from_slice(&chunk[2..]);
+                }
+                other => panic!("expected frame chunk, got {other:?}"),
+            }
+        }
+        assert_eq!(collected.len(), CAMERA_FRAME_BYTES);
+        assert_eq!(collected[0], 0x11);
+        assert_eq!(collected[CAMERA_FRAME_BYTES - 1], 0x99);
+    }
+
+    // Stream one full frame over camera.sock, verify disconnect detaches Port 3 cleanly.
+    let frame = vec![0x33u8; CAMERA_FRAME_BYTES];
+    client.write_all(&frame).unwrap();
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (xhci.bar_read(0, p3_off, 4) as u32 & PORTSC_CCS) != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(xhci.bar_read(0, p3_off, 4) as u32 & PORTSC_CCS, 0);
+    srv.shutdown();
+}
+
+#[test]
+fn passthrough_usb_attaches_proxies_control_and_bulk_and_detaches() {
+    use kosm_bus_host::{
+        UsbControlReply, UsbDeviceSpeed, UsbHelperClient, UsbHelperConfig, UsbHelperServer, UsbHostBackend,
+        UsbTransferReply,
+    };
+    use std::sync::Mutex;
+
+    struct MockUsb(Mutex<Vec<u32>>);
+    impl UsbHostBackend for MockUsb {
+        fn open(&self, _id: &str, vid: u16, pid: u16) -> Result<(u32, UsbDeviceSpeed), String> {
+            assert_eq!((vid, pid), (0x0781, 0x5581));
+            Ok((42, UsbDeviceSpeed::Super))
+        }
+        fn close(&self, handle: u32) {
+            self.0.lock().unwrap().push(handle);
+        }
+        fn reset(&self, _handle: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn control(&self, handle: u32, setup: [u8; 8], _data_out: &[u8]) -> Result<UsbControlReply, String> {
+            assert_eq!(handle, 42);
+            if setup[1] == 0x06 {
+                Ok(UsbControlReply::DataIn(vec![
+                    18, 0x01, 0x00, 0x03, 0, 0, 0, 9, 0x81, 0x07, 0x81, 0x55, 0, 1, 0, 0, 0, 1,
+                ]))
+            } else {
+                Ok(UsbControlReply::Ack)
+            }
+        }
+        fn transfer(
+            &self,
+            handle: u32,
+            ep_addr: u8,
+            _data_out: &[u8],
+            _max_in_len: usize,
+        ) -> Result<UsbTransferReply, String> {
+            assert_eq!(handle, 42);
+            if ep_addr == 0x81 {
+                Ok(UsbTransferReply::Data(b"USB3".to_vec()))
+            } else {
+                Ok(UsbTransferReply::Stall)
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("usb-sup.sock");
+    let backend = Arc::new(MockUsb(Mutex::new(Vec::new())));
+    let mut srv =
+        UsbHelperServer::start(UsbHelperConfig { socket_path: sock.clone(), backend: backend.clone() })
+            .unwrap();
+    let client = Arc::new(UsbHelperClient::connect(&sock).unwrap());
+
+    let (mut h, _tmp) = Harness::new(None);
+    h.drain_evts();
+    let port_id = h.xhci.attach_passthrough(&client, "usb-0781-5581-0x1", 0x0781, 0x5581).unwrap();
+    assert_eq!(port_id, PORT_PASSTHROUGH_USB3_A as u8);
+    assert_eq!(h.xhci.usb_list(), vec!["usb-0781-5581-0x1"]);
+    let psc = h.next_evt().expect("attach psc");
+    assert_eq!(((psc.param >> 24) & 0xff) as u8, port_id);
+
+    let slot_id = h.setup_slot(port_id);
+    let desc = h.send_ep0_in(slot_id, [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0x00], 18);
+    assert_eq!(&desc[8..12], &[0x81, 0x07, 0x81, 0x55]);
+
+    h.configure_eps(slot_id, 1 << 3, true, false);
+    h.mem.write_bytes(DATA_BUF, &[0u8; 4]).unwrap();
+    Trb { param: DATA_BUF, status: 4, control: (TRB_NORMAL << 10) | (1 << 5) | 1 }.write(&h.mem, EP1_IN_RING);
+    h.xhci.bar_write(0, DBOFF + u64::from(slot_id) * 4, 4, 3);
+    let ev = h.next_evt().expect("bulk in evt");
+    assert_eq!((ev.status >> 24) & 0xff, CC_SUCCESS);
+    let mut got = [0u8; 4];
+    h.mem.read_bytes(DATA_BUF, &mut got).unwrap();
+    assert_eq!(&got, b"USB3");
+
+    h.xhci.detach_passthrough("usb-0781-5581-0x1").unwrap();
+    assert!(h.xhci.usb_list().is_empty());
+    let detach_psc = h.next_evt().expect("detach psc");
+    assert_eq!(((detach_psc.param >> 24) & 0xff) as u8, port_id);
+    drop(client);
+    srv.shutdown();
+    assert_eq!(*backend.0.lock().unwrap(), vec![42]);
+}

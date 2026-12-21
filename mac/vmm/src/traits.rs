@@ -229,6 +229,21 @@ pub trait VmControlTarget: Send + Sync {
     fn eject_disc(&self) -> Result<(), String> {
         Err("disc drive is not attached".to_string())
     }
+
+    /// List device IDs of host USB devices currently attached via `usb-helper` (`usb_list` RPC).
+    fn usb_list(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Hot-plug a host USB device via `usb-helper` (`usb_attach` RPC).
+    fn usb_attach(&self, _device_id: &str, _vendor_id: u16, _product_id: u16) -> Result<(), String> {
+        Err("USB passthrough is not enabled on this machine.".to_string())
+    }
+
+    /// Detach a previously attached host USB device (`usb_detach` RPC).
+    fn usb_detach(&self, _device_id: &str) -> Result<(), String> {
+        Err("USB passthrough is not enabled on this machine.".to_string())
+    }
 }
 
 impl VmStatus {

@@ -6,12 +6,17 @@
 //! Enables stock EDK2 `edk2-aarch64-code.fd` and Windows 11 ARM64 WinPE to boot ISOs directly
 //! over `guesthouse-vmm` with zero QEMU and working USB keyboard/tablet input.
 
+mod camera;
 mod device;
 mod hid;
+mod passthrough;
 mod regs;
 mod ring_exec;
 mod storage;
 mod trb;
+
+pub use camera::CameraSocketServer;
+pub use passthrough::AttachedUsbInfo;
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -19,8 +24,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use camera::UsbUvcCamera;
 use device::UsbDevice;
 use hid::{UsbHidKeyboard, UsbHidTablet};
+use passthrough::UsbPassthroughDevice;
 use regs::*;
 use ring_exec::{complete_transfer_td, process_command, wake_ep};
 use storage::UsbMassStorageCdrom;
@@ -131,8 +138,10 @@ struct XhciState {
     event_ring: EventRing,
     keyboard: UsbHidKeyboard,
     tablet: UsbHidTablet,
+    camera: UsbUvcCamera,
     cdrom: Option<UsbMassStorageCdrom>,
     answer_disc: Option<UsbMassStorageCdrom>,
+    passthrough: [Option<UsbPassthroughDevice>; 3], // Ports 4 (USB2), 7 (USB3), 8 (USB3)
 }
 
 impl XhciState {
@@ -159,8 +168,10 @@ impl XhciState {
             event_ring: EventRing::default(),
             keyboard: UsbHidKeyboard::new(),
             tablet: UsbHidTablet::new(),
+            camera: UsbUvcCamera::new(),
             cdrom,
             answer_disc,
+            passthrough: [None, None, None],
         }
     }
 
@@ -181,11 +192,15 @@ impl XhciState {
         }
         self.keyboard.reset();
         self.tablet.reset();
+        self.camera.reset();
         if let Some(ref mut cd) = self.cdrom {
             cd.reset();
         }
         if let Some(ref mut ad) = self.answer_disc {
             ad.reset();
+        }
+        for dev in self.passthrough.iter_mut().flatten() {
+            dev.reset();
         }
     }
 
@@ -193,8 +208,12 @@ impl XhciState {
         match usize::from(port_id) {
             PORT_HID_KEYBOARD => Some(&mut self.keyboard),
             PORT_HID_TABLET => Some(&mut self.tablet),
+            PORT_CAMERA => Some(&mut self.camera),
+            PORT_PASSTHROUGH_USB2 => self.passthrough[0].as_mut().map(|d| d as &mut dyn UsbDevice),
             PORT_CDROM => self.cdrom.as_mut().map(|d| d as &mut dyn UsbDevice),
             PORT_ANSWER_DISC => self.answer_disc.as_mut().map(|d| d as &mut dyn UsbDevice),
+            PORT_PASSTHROUGH_USB3_A => self.passthrough[1].as_mut().map(|d| d as &mut dyn UsbDevice),
+            PORT_PASSTHROUGH_USB3_B => self.passthrough[2].as_mut().map(|d| d as &mut dyn UsbDevice),
             _ => None,
         }
     }
@@ -380,6 +399,157 @@ impl XhciPci {
 
     pub fn eject_disc(&self, force: bool) -> Result<(), DiscError> {
         self.change_disc(None, force)
+    }
+
+    /// Hot-plug or unplug a root hub port (`speed = Some(...)` connects, `None` disconnects)
+    /// and emit a `TRB_PORT_STATUS_CHANGE` event + IRQ when the controller is running.
+    pub fn set_port_connected(&self, port_id: u8, speed: Option<u32>) {
+        if port_id == 0 || usize::from(port_id) > MAX_PORTS {
+            return;
+        }
+        let notify = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let idx = usize::from(port_id) - 1;
+            let prev = st.ports[idx].connected_speed;
+            if prev == speed {
+                return;
+            }
+            st.ports[idx] = match speed {
+                Some(sp) => PortState::connected(sp),
+                None => PortState {
+                    portsc: PORTSC_PP | PORTSC_CSC | PORTSC_PLS_RXDETECT,
+                    portpmsc: 0,
+                    portli: 0,
+                    connected_speed: None,
+                },
+            };
+            if speed.is_none()
+                && let Some(dev) = st.device_mut(port_id)
+            {
+                dev.reset();
+            }
+            if (st.usbsts & USBSTS_HCH) == 0 {
+                st.usbsts |= USBSTS_PCD;
+                st.enqueue_event(&self.mem, Trb::port_status_change(port_id))
+            } else {
+                false
+            }
+        };
+        if notify {
+            self.signal_irq();
+        }
+    }
+
+    /// Publish a completed `640x480` YUY2 frame into the virtual UVC camera and wake any parked
+    /// Bulk IN transfer on Port 3.
+    pub fn push_camera_frame(&self, frame: Vec<u8>) {
+        let notify = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.camera.push_frame(frame);
+            wake_ep(&mut st, &self.mem, PORT_CAMERA as u8, 3)
+        };
+        if notify {
+            self.signal_irq();
+        }
+    }
+
+    /// Clear buffered virtual UVC camera state when the viewer disconnects.
+    pub fn clear_camera_stream(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).camera.clear_stream();
+    }
+
+    /// Return the IDs of all host USB passthrough devices currently attached.
+    pub fn usb_list(&self) -> Vec<String> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.passthrough.iter().flatten().map(|d| d.info.device_id.clone()).collect()
+    }
+
+    /// Attach a host USB device opened via `client` onto an available USB 2.0 or USB 3.0 port.
+    pub fn attach_passthrough(
+        &self,
+        client: &Arc<kosm_bus_host::UsbHelperClient>,
+        device_id: &str,
+        vendor_id: u16,
+        product_id: u16,
+    ) -> Result<u8, String> {
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.passthrough.iter().flatten().any(|d| d.info.device_id == device_id) {
+                return Err(format!("USB device {device_id} is already attached."));
+            }
+        }
+        let (handle, speed) = client.open(device_id, vendor_id, product_id)?;
+        let xhci_speed = speed.xhci_speed_id();
+        let (slot_idx, port_id, notify) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let candidates: &[(usize, usize)] = if xhci_speed == SPEED_SUPER {
+                &[(1, PORT_PASSTHROUGH_USB3_A), (2, PORT_PASSTHROUGH_USB3_B)]
+            } else {
+                &[(0, PORT_PASSTHROUGH_USB2)]
+            };
+            let Some(&(pi, port_id)) = candidates.iter().find(|&&(i, _)| st.passthrough[i].is_none()) else {
+                client.close(handle);
+                return Err("No free USB passthrough port on xHCI controller.".to_owned());
+            };
+            let info = AttachedUsbInfo {
+                device_id: device_id.to_owned(),
+                vendor_id,
+                product_id,
+                port_id: port_id as u8,
+            };
+            st.passthrough[pi] =
+                Some(UsbPassthroughDevice::new(Arc::clone(client), handle, xhci_speed, info));
+            st.ports[port_id - 1] = PortState::connected(xhci_speed);
+            let irq = if (st.usbsts & USBSTS_HCH) == 0 {
+                st.usbsts |= USBSTS_PCD;
+                st.enqueue_event(&self.mem, Trb::port_status_change(port_id as u8))
+            } else {
+                false
+            };
+            (pi, port_id as u8, irq)
+        };
+        let _ = slot_idx;
+        if notify {
+            self.signal_irq();
+        }
+        Ok(port_id)
+    }
+
+    /// Detach a previously attached host USB passthrough device and emit a disconnect PSC event.
+    pub fn detach_passthrough(&self, device_id: &str) -> Result<(), String> {
+        let (removed, port_id, notify) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((pi, port_id)) =
+                [(0, PORT_PASSTHROUGH_USB2), (1, PORT_PASSTHROUGH_USB3_A), (2, PORT_PASSTHROUGH_USB3_B)]
+                    .into_iter()
+                    .find(|&(i, _)| {
+                        st.passthrough[i].as_ref().is_some_and(|d| d.info.device_id == device_id)
+                    })
+            else {
+                return Err(format!("USB device {device_id} is not attached."));
+            };
+            let dev = st.passthrough[pi].take();
+            st.ports[port_id - 1] = PortState {
+                portsc: PORTSC_PP | PORTSC_CSC | PORTSC_PLS_RXDETECT,
+                portpmsc: 0,
+                portli: 0,
+                connected_speed: None,
+            };
+            let irq = if (st.usbsts & USBSTS_HCH) == 0 {
+                st.usbsts |= USBSTS_PCD;
+                st.enqueue_event(&self.mem, Trb::port_status_change(port_id as u8))
+            } else {
+                false
+            };
+            (dev, port_id, irq)
+        };
+        // Drop device (which calls `client.close(handle)`) outside the xHCI state lock.
+        drop(removed);
+        let _ = port_id;
+        if notify {
+            self.signal_irq();
+        }
+        Ok(())
     }
 
     fn signal_irq(&self) {

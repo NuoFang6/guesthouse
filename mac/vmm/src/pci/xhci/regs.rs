@@ -47,8 +47,12 @@ pub(super) const USB3_PORT_COUNT: usize = 4;
 
 pub(super) const PORT_HID_KEYBOARD: usize = 1; // USB 2.0
 pub(super) const PORT_HID_TABLET: usize = 2; // USB 2.0
+pub(super) const PORT_CAMERA: usize = 3; // USB 2.0 (hot-plugged on camera.sock)
+pub(super) const PORT_PASSTHROUGH_USB2: usize = 4; // USB 2.0 (FS/HS passthrough)
 pub(super) const PORT_CDROM: usize = 5; // USB 3.0
 pub(super) const PORT_ANSWER_DISC: usize = 6; // USB 3.0
+pub(super) const PORT_PASSTHROUGH_USB3_A: usize = 7; // USB 3.0 (SS passthrough)
+pub(super) const PORT_PASSTHROUGH_USB3_B: usize = 8; // USB 3.0 (SS passthrough)
 
 pub(super) const CAPLENGTH: u64 = 0x40;
 pub(super) const HCIVERSION_1_1: u32 = 0x0110;

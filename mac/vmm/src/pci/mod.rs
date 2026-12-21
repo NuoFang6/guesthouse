@@ -23,7 +23,7 @@ pub use kosm_bus::{KosmBusPci, KosmBusPciConfig, parse_kosm_bus_services, parse_
 pub use msix::MsixState;
 pub use nvme::{NvmePci, NvmePciConfig};
 pub use pvg_fwd::{PvgFwdConfig, PvgFwdPci};
-pub use xhci::{XhciConfig, XhciPci};
+pub use xhci::{CameraSocketServer, XhciConfig, XhciPci};
 
 /// Read `size` (`1`, `2`, `4`, or `8`) little-endian bytes from `buf` at `offset`, zero-padded on OOB.
 #[inline]

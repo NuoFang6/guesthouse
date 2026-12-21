@@ -136,6 +136,8 @@ pub struct MachineConfig {
     pub cdrom: Option<PathBuf>,
     pub answer_disc: Option<PathBuf>,
     pub xhci: Option<bool>,
+    pub camera_sock: Option<PathBuf>,
+    pub usb_helper_sock: Option<PathBuf>,
     pub boot_order: Option<BootOrder>,
     pub kernel: Option<PathBuf>,
     pub initrd: Option<PathBuf>,
@@ -203,6 +205,8 @@ impl Default for MachineConfig {
             cdrom: None,
             answer_disc: None,
             xhci: None,
+            camera_sock: None,
+            usb_helper_sock: None,
             boot_order: None,
             kernel: None,
             initrd: None,
@@ -266,7 +270,12 @@ impl MachineConfig {
     /// Defaults to `true` whenever `--cdrom` or `--answer-disc` is present (so stock EDK2 can
     /// boot ISOs over USB Mass Storage), unless explicitly disabled with `--xhci 0`.
     pub fn xhci_active(&self) -> bool {
-        self.xhci.unwrap_or(self.cdrom.is_some() || self.answer_disc.is_some())
+        self.xhci.unwrap_or(
+            self.cdrom.is_some()
+                || self.answer_disc.is_some()
+                || self.camera_sock.is_some()
+                || self.usb_helper_sock.is_some(),
+        )
     }
 
     /// Whether `net` is enabled in `--kosm-bus` (omitting `virtio-net-pci` at `00:01.0`).
