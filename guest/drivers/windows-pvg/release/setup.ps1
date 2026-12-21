@@ -24,13 +24,18 @@ param([Parameter(Mandatory)][ValidateSet('install', 'uninstall')][string]$Verb)
 $ErrorActionPreference = 'Stop'
 $app = $PSScriptRoot
 $driver = Join-Path $app 'driver'
+$kosmbus = Join-Path $app 'kosmbus'
 $log = Join-Path $app 'setup.log'
 $inf = Join-Path $driver 'ruxnwddm-full.inf'
 $catalog = 'ruxnwddm-full.cat'
+$kosmbusCatalog = 'kosmbus.cat'
+$kosmbusInfs = @('kosmbus.inf', 'kosminput.inf', 'kosmstream.inf', 'kosmnet.inf', 'kosmaudio.inf')
+$kosmbusDrivers = @('kosmbus.sys', 'kosminput.sys', 'kosmstream.sys', 'kosmnet.sys', 'kosmaudio.sys')
 $certificate = Join-Path $driver 'ruxn-driver.cer'
 $resize = Join-Path $app 'GuesthouseResize.exe'
 $task = 'Guesthouse Display Resize'
 $restartNeeded = 3010
+$alreadyExists = 259
 
 # The setup program writes to the same file between this script's lines, so each line is written
 # sharing the file and tried again if it's busy. A line that can't be written is lost: the log is
@@ -144,9 +149,10 @@ function Remove-DisplayResize {
 # The names Windows published our driver under (oemN.inf), found by the catalog each names, which
 # reads the same in every language (pnputil's own list does not).
 function Get-PublishedInfs {
+    param([string]$CatalogName = $catalog)
     $found = @()
     foreach ($file in Get-ChildItem -Path (Join-Path $env:windir 'INF') -Filter 'oem*.inf' -ErrorAction SilentlyContinue) {
-        if (Select-String -LiteralPath $file.FullName -Pattern "^\s*CatalogFile\s*=\s*$([regex]::Escape($catalog))\s*$" -Quiet) {
+        if (Select-String -LiteralPath $file.FullName -Pattern "^\s*CatalogFile\s*=\s*$([regex]::Escape($CatalogName))\s*$" -Quiet) {
             $found += $file.Name
         }
     }
@@ -154,7 +160,9 @@ function Get-PublishedInfs {
 }
 
 function Install {
-    if (Get-ChildItem -Path $app, $driver -File | Where-Object { $_.Extension -in '.pfx', '.p12', '.pvk', '.key', '.snk' }) {
+    $scanDirs = @($app, $driver)
+    if (Test-Path -LiteralPath $kosmbus -PathType Container) { $scanDirs += $kosmbus }
+    if (Get-ChildItem -Path $scanDirs -File | Where-Object { $_.Extension -in '.pfx', '.p12', '.pvk', '.key', '.snk' }) {
         Fail 0xe0000001 'The package has a private key in it, which no package may carry'
     }
     if (-not (Test-Path -LiteralPath $inf -PathType Leaf)) { Fail 0xe0000002 "$inf is not there" }
@@ -177,6 +185,25 @@ function Install {
     if ($code -eq $restartNeeded) { $restart = $true }
     Say 'Windows has the driver'
 
+    if (Test-Path -LiteralPath $kosmbus -PathType Container) {
+        foreach ($name in @($kosmbusCatalog) + $kosmbusDrivers) {
+            $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $kosmbus $name)
+            if ($signature.Status -ne 'Valid') {
+                Fail 0x800b0109 "Windows does not trust the signature of kosmbus\${name}: $($signature.StatusMessage)"
+            }
+        }
+        foreach ($infName in $kosmbusInfs) {
+            $infPath = Join-Path $kosmbus $infName
+            $said = (pnputil /add-driver $infPath /install) -join ' '
+            $code = $LASTEXITCODE
+            if ($code -ne 0 -and $code -ne $restartNeeded -and $code -ne $alreadyExists) {
+                Fail $code "Windows turned the Kosm-Bus driver ($infName) away with error $(Hex $code): $said"
+            }
+            if ($code -eq $restartNeeded) { $restart = $true }
+        }
+        Say 'Windows has the Kosm-Bus drivers'
+    }
+
     try { Start-DisplayResize } catch { Fail 0xe0000004 "The display helper could not be set up: $($_.Exception.Message)" }
     try { & (Join-Path $app 'media.ps1') install } catch { Fail 0xe0000005 "Video decoder setup failed: $($_.Exception.Message)" }
     Say 'Media Foundation has the Guesthouse H.264 and HEVC decoder'
@@ -194,14 +221,16 @@ function Uninstall {
     Say 'The Guesthouse video decoder is unregistered'
     Remove-DisplayResize
     $restart = $false
-    foreach ($name in Get-PublishedInfs) {
-        $said = (pnputil /delete-driver $name /uninstall /force) -join ' '
-        $code = $LASTEXITCODE
-        if ($code -ne 0 -and $code -ne $restartNeeded) {
-            Fail $code "Windows would not remove the driver ($name) with error $(Hex $code): $said"
+    foreach ($catName in $kosmbusCatalog, $catalog) {
+        foreach ($name in Get-PublishedInfs $catName) {
+            $said = (pnputil /delete-driver $name /uninstall /force) -join ' '
+            $code = $LASTEXITCODE
+            if ($code -ne 0 -and $code -ne $restartNeeded) {
+                Fail $code "Windows would not remove the driver ($name) with error $(Hex $code): $said"
+            }
+            if ($code -eq $restartNeeded) { $restart = $true }
+            Say "The driver ($name) is out of Windows"
         }
-        if ($code -eq $restartNeeded) { $restart = $true }
-        Say "The driver ($name) is out of Windows"
     }
     Tell-Host 'guesthouse: driver removed'
     if ($restart) { exit $restartNeeded }

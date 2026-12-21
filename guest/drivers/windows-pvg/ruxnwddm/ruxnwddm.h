@@ -17,7 +17,7 @@
 
 #include "ruxnwddm_escape.h"
 
-#define RUXNWDDM_DRIVER_VERSION		0x000300f3u	// 0.3.243
+#define RUXNWDDM_DRIVER_VERSION		0x00040000u	// 0.4.0
 
 // The device's PCI ids. The driver checks them before it maps anything.
 #define RUXNWDDM_VENDOR_ID		0x1af4
