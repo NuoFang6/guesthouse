@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Security regression tests for Kosm-FS & `guesthouse-fsd`:
 //! - `T-FS-1`: Single snapshot copy verified via `-DGHFS_TEST_POISON_SLOT`.
 //! - `T-FS-2`: Concurrent BAR-4 SHM mutation races (zero TOCTOU, PID invariant).

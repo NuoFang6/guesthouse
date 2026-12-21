@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Wire protocol, PCI identity, BAR layout, and Kosmodrom register constants for `pvg-fwd`.
 
 use std::path::PathBuf;

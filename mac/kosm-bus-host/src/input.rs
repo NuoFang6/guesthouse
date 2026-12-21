@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Service 2 (`KOSM_BUS_SVC_INPUT`): initializes `<run_dir>/kosm-input.shm` (64 KiB)
 //! and runs the dedicated `kosm-input-irq` thread polling `<run_dir>/kosm-input.wake`
 //! to raise MSI-X vector 4 without involving QEMU's main event loop.

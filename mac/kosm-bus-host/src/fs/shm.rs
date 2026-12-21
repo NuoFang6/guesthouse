@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Anonymous unlinked POSIX SHM (`PROX_FDTYPE_PSHM`), host-private `ghfs_ctrl_shm`,
 //! BAR 4 `ghfs_shm` wire layout, and Kosm-FS ring initialization / restoration.
 

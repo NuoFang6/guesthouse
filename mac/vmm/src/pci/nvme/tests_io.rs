@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! I/O path, PRP chaining, multi-queue, 16 KiB page, read-only, and CQ backpressure tests for NVMe 1.4.
 
 use std::sync::Arc;

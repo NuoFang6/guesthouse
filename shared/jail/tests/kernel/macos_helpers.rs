@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Helper-specific macOS kernel Seatbelt boundary cases (`net_helper`, `audio_helper`, `swtpm`).
 
 use super::{

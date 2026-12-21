@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! PCIe AHCI 1.3.1 (`ich9-ahci`, `8086:2922`, class `01:06:01`) controller with 1–2 ATAPI
 //! CD/DVD-ROM ports supporting EDK2 `ArmVirtQemu`, Linux (`ahci` + `sr_mod`), and Windows 11
 //! ARM64 (`storahci.sys` + `cdrom.sys`).

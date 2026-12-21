@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
 /* Off-main-thread high-rate raw input capture for Guesthouse Screen on macOS:
  *  - Pointer-captured mode: attaches to GCMouse devices on a QOS_CLASS_USER_INTERACTIVE
  *    serial GCD queue, coalescing sub-0.5 ms bursts (4K/8K Hz mice -> <=2000 Hz) while

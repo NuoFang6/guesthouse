@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Block storage backend trait and raw-file backend (`FileBlockBackend`) for VirtIO-Blk and NVMe.
 
 use std::fs::{File, OpenOptions};

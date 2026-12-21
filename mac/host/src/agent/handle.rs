@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Request dispatch for `Agent::handle`.
 
 use super::install::{Sizes, Tools};

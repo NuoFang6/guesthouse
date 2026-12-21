@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 # Builds guesthouse-fsd (the sandboxed macOS VirtIO-FS / Kosm-FS helper) standalone
 # from qemu/mac/virtiofs/guesthouse-fsd.c using the vendored Linux FUSE header in
 # mac/fsd/include/, without requiring a QEMU source checkout or build.

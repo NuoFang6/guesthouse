@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! NVMe 1.4 PCIe constants, register offsets, opcodes, status codes, and controller state types.
 
 use std::sync::atomic::{Ordering, fence};

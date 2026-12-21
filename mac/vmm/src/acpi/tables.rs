@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! ARM64 ACPI 6.4+ system description table builders (`DSDT`, `FADT`, `MADT`,
 //! `PPTT`, `GTDT`, `MCFG`, `SPCR`, `DBG2`, optional `TPM2`, `XSDT`, and `RSDP`).
 //!

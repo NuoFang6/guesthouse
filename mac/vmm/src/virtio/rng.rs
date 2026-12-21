@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Modern VirtIO 1.0 Entropy device (`virtio-rng-pci`, `1af4:1044`) backed by `libc::getentropy`.
 
 use std::sync::atomic::{AtomicBool, Ordering};

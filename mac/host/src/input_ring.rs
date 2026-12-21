@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Lock-free shared-memory SPSC binary input ring writer for both:
 //! 1. **Kosm-Bus Direct BAR 4** (`<run_dir>/kosm-input.shm` + `<run_dir>/kosm-input.wake`, preferred):
 //!    512-byte `KosmRingHdr` (`"KRNG"`, `service_id = 2`, `desc_offset = 4096`, 64-bit `head`/`tail`,

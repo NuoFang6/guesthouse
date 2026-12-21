@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! QEMU VMM backend and QMP runtime control implementation.
 
 use super::{FoundProcess, VmmBackend, VmmControl, VmmKind};

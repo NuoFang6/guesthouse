@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //
 // Empirical Metal + IOSurface + shader compiler + Metal 4 archive probe for verifying
 // `guesthouse-pvg-host`'s Seatbelt sandbox (`T-JAIL-PVG`).

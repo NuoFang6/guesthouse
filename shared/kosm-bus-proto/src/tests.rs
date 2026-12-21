@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Unit tests for Kosm-Bus geometry validation, BAR 0/BAR 4 layouts, Dekker
 //! wake and IRQ coalescing state machines, Admin seqlock, and service helpers.
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 # Stages a standalone macOS swtpm binary and its non-system shared libraries (such as libtpms
 # and OpenSSL) into a helpers folder laid out for mac/nightly.sh --helpers:
 #

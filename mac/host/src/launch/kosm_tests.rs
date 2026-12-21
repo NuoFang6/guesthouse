@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Kosmodrom device, host-memory, host-swap, disc, app-window, Phase 12, and Kosm-Bus launch tests.
 
 use super::*;

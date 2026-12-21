@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! PCIe ECAM (`0x40_1000_0000`, 256 MiB) and MMIO32/MMIO64 window [`MmioDevice`] adapters.
 
 use std::sync::Arc;

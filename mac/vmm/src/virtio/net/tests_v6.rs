@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Unit tests for `virtio-net` `guestfwd` (TCP -> Unix socket), UDP `hostfwd`,
 //! IPv6 SLAAC/NDP/DNS/NAT + `EgressPolicy`, and `PERF-07` hotpath guarantees.
 

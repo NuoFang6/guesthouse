@@ -15,6 +15,7 @@ SPDX-License-Identifier = "GPL-2.0-only"
 [[annotations]]
 path = [
   "guest/drivers/linux-pvg/uapi/**",
+  "guest/drivers/linux-pvg/vdec/**",
   "guest/drivers/linux-pvg/driver/kosm_protocol.h",
   "guest/drivers/linux-pvg/package/build-mesa.sh",
   "guest/drivers/linux-pvg/package/vm-mesa.sh",
@@ -23,6 +24,28 @@ path = [
 precedence = "override"
 SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
 SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "guest/drivers/linux-kosm-bus/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = [
+  "shared/kosm-bus-proto/include/**",
+  "guest/drivers/linux-kosm-bus/kosm_bus_proto.h",
+  "guest/drivers/linux-kosm-bus/kosm_bus_proto_services.h",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
+SPDX-License-Identifier = "GPL-2.0-only OR MIT"
+
+[[annotations]]
+path = "guest/drivers/windows-kosm-bus/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
+SPDX-License-Identifier = "GPL-2.0-only OR MIT"
 
 [[annotations]]
 path = "guest/drivers/linux-pvg/package/**"
@@ -64,6 +87,12 @@ path = [
 precedence = "override"
 SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
 SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "mac/fsd/include/standard-headers/linux/fuse.h"
+precedence = "override"
+SPDX-FileCopyrightText = "Linux FUSE contributors"
+SPDX-License-Identifier = "GPL-2.0-or-later OR BSD-2-Clause"
 
 [[annotations]]
 path = "windows/host/guest/linux/dxgkrnl/guesthouse-compat.h"

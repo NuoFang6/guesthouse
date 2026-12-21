@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Pre-launch validation and host file inventory for `Launch`.
 
 use super::{LINUX, Launch, MAX_SOCKET_PATH, ShareWay, WINDOWS, has_clipboard_port};

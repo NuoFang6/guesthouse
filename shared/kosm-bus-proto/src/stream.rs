@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Service 2 (Input) and Service 4 (Stream) BAR 4 slice layouts, constants,
 //! wire structures, and compile-time invariants.
 

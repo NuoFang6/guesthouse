@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Core device, interrupt, Stage-2 mapping, and runtime control traits for `guesthouse-vmm`.
 //!
 //! Devices, PCIe host bridges, VirtIO transports, and the JSON RPC control server plug into

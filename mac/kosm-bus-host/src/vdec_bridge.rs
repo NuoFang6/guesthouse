@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Service 4 Channel 3 (`VDEC`) isolated SHM bridge (`kosm-vdec-ctl` thread).
 //!
 //! Owns the 4 MiB anonymous unlinked `vdec_shm_fd` (`BAR4 + 0x01a1_0000`),

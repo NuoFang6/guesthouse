@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Unit tests for `virtio-blk` and `FileBlockBackend`.
 
 use std::fs::File;

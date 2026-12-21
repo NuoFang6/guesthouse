@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Timeout-capable macOS `kqueue` wrapper and event tag encoding for Kosm-Net.
 
 use crate::shm::set_cloexec;

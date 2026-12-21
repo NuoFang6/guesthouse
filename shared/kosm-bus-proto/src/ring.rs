@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Safe bounds checking, ring geometry and BAR 4 slice validation, Dekker wake
 //! signaling, and 3-state self-negotiating IRQ coalescing atomic helpers.
 

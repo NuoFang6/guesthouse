@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! VirtIO-Blk descriptor-chain parsing, Wave 2 security cap enforcement (`T-BLK-1`, `T-BLK-2`),
 //! contiguous-slice coalescing (`PERF-10`), and discard range coalescing.
 

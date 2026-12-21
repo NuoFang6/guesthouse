@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! End-to-end, security, and macOS `(deny default)` Seatbelt tests for the out-of-process
 //! Kosm-Net helper (`BoundNetHelper` / `NetHelperServer` <-> `NetService::start_with_helper`
 //! and `NetHelperFrameBridge`).

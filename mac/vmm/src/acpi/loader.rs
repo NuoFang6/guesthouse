@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! QEMU `bios-linker-loader` (`etc/table-loader`) binary command emitter.
 //!
 //! Produces exact 128-byte little-endian `BiosLinkerLoaderEntry` records

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Bounded two-lane parallel I/O worker pool and linearizable write-barrier tracker shared by
 //! NVMe and VirtIO-Blk controllers.
 //!

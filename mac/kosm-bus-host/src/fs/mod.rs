@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Service 3 (`KOSM_BUS_SVC_FS`): Kosm-FS host backend.
 //!
 //! Architecture:

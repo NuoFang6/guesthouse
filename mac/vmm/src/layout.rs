@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Non-overlapping 40-bit IPA memory map and GICv3 interrupt assignments for `guesthouse-vmm`.
 //!
 //! All addresses fit within Apple Silicon's 40-bit Intermediate Physical Address (IPA) space

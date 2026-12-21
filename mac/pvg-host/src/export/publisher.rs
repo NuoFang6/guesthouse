@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Safe wrapper over the `rmframes` C shim (`pvg_export_*`) for IOSurface slot publishing.
 
 use super::Copied;

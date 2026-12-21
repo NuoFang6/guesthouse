@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Discovery of the native `guesthouse-vmm` executable and companion `guesthouse-fsd` helper.
 
 use std::ffi::OsStr;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! `smoltcp 0.14` device adapter backed by BAR 4 SHM rings and interface/socket builders.
 
 use crate::net::dhcp_dns::{ETH_HLEN, GW_IPV4, GW_IPV6_LL, GW_IPV6_ULA, GW_MAC};

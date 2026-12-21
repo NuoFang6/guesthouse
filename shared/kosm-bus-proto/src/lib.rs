@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Single-source-of-truth Kosm-Bus v1.0 wire ABI for the Profil B paravirtual
 //! PCIe hub (`00:06.1`, PCI `1af4:10f2`, sibling to Kosmodrom GPU `1af4:10f1`
 //! at `00:06.0`).

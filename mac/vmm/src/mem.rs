@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! POSIX-SHM backed guest physical RAM, zero-copy DMA slice resolution, Stage-2 mapping,
 //! and macOS Stage-2 memory discard (`MADV_FREE_REUSABLE` + `MADV_FREE`).
 

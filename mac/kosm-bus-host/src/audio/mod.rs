@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Service 6 (`KOSM_BUS_SVC_AUDIO`): On-demand macOS CoreAudio PCM engine.
 //!
 //! - Uses macOS CoreAudio `AudioUnit` (`kAudioUnitType_Output` /

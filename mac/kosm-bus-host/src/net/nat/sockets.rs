@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Unprivileged non-blocking macOS BSD socket creation, configuration, and datagram I/O helpers.
 
 use crate::shm::{c_path, set_cloexec, set_nonblock, set_nosigpipe, verify_peer_uid};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! ARM64 Hypervisor.framework VM-exit exception dispatch, `ISV=0`/`ISV=1` DataAbort handling,
 //! EL1 abort injection, and trapped `MSR`/`MRS` system register emulation.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! NVMe interrupt coordinator (MSI-X + legacy INTx), completion/submission queues, and
 //! lock-free doorbell routing snapshots.
 

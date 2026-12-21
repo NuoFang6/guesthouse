@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Unit tests for `guesthouse-hvf-sys` types, ABI layouts, symbol probes, and fake backend.
 
 use core::mem::{align_of, offset_of, size_of};

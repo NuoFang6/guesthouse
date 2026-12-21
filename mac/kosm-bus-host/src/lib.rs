@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Shared macOS Kosm-Bus v1.0 host core (`staticlib` + `rlib`).
 //!
 //! Usable identically from QEMU (`hw/misc/kosm-bus.c`) via the C FFI in

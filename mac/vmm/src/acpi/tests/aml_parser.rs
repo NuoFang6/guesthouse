@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Recursive AML structural parser for end-to-end DSDT verification.
 
 use std::collections::BTreeMap;

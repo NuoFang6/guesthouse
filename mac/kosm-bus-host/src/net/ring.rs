@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Multi-queue BAR 4 SHM packet ring engine and GSO/TSO TCP segmentation
 //! for Service 5 (`KOSM_BUS_SVC_NET`).
 

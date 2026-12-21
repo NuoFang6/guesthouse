@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! VMM process spawning, startup readiness polling, and child exit watching.
 
 use super::{Agent, PID_FILE, POLL, alpine, ending, kali, kosm_helpers, lock, vdec, webdav};

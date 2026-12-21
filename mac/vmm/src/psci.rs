@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! ARM PSCI 1.1 and SMCCC 1.1 HVC/SMC handler with per-vCPU lifecycle state machine.
 //!
 //! Key properties:

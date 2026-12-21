@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Adopting and watching machines whose QEMU process outlived a previous agent.
 
 use super::{Agent, PID_FILE, ending, id_of, lock, pause, webdav};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Shared-folder and VirtIO-FS setting validators and mutators for `machine.json`.
 
 use super::{MACHINE_FILE, Machine, find, list, read_settings, update_settings_json};

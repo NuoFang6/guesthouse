@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Shared network egress policy, host interface IP discovery, DNS wire framing
 //! validation, CSPRNG seeding, and NAT socket budget helpers shared across
 //! Kosm-Net (`kosm-bus-host`) and VirtIO-Net (`guesthouse-vmm`).

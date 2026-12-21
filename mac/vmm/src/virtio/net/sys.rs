@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Low-level bounded `smoltcp` virtual Ethernet phy with reusable frame buffer pool,
 //! tagged macOS `kqueue` wrapper, wake pipe, and non-blocking IPv4/IPv6/Unix/UDP/ICMPv6
 //! BSD socket helpers for `virtio-net`.

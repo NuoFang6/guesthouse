@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! BAR 0 Page 0 register file, 16 x 64 B Service Directory, and `KosmAdminPage`
 //! lifecycle / clock-seqlock state machine.
 

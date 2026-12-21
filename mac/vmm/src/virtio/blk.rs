@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! High-performance multi-queue Modern VirtIO 1.0 Block device (`virtio-blk-pci`, `1af4:1042`)
 //! with lock-free doorbell routing, zero-hop QD=1 synchronous fast path, bounded parallel I/O
 //! worker pool (0 idle wakeups/s), zero-copy coalesced `preadv`/`pwritev` directly on

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Out-of-process `AudioHelperServer` + `BoundAudioHelper` + `AudioService::start_with_helper`
 //! end-to-end, security, capture-gate, and macOS Seatbelt regression tests.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Live macOS ARM64 Hypervisor.framework vCPU thread pool, creation/reset, and execution loop.
 
 use std::sync::atomic::Ordering;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Out-of-process `AudioHelperServer` hosting CoreAudio playback, authoritative host-private
 //! mixer state, and host-gated `<run_dir>/mic.sock` capture ingest so `guesthouse-vmm`
 //! performs zero CoreAudio Mach lookups and zero `mic.sock` binds.

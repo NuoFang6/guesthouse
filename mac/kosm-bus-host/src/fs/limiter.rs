@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Unified `guesthouse-fsd` restart rate-limiter and timeout-capable `kqueue`
 //! wrapper for `kosm-fs-io` (no detached respawn threads).
 

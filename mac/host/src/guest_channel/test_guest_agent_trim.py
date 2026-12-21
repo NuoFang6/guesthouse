@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 """Run with python3 -m unittest discover -s mac/host/src/guest_channel -p 'test_*.py'.
 
 Unit tests for `trim_caches` (`warn`, `critical`, cooldowns, `force`, mock `/proc/sys/vm/*` and

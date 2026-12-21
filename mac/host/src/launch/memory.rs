@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Host memory budgeting, BAR 2 hostmem/host-swap overrides, and Kosmodrom startup/input options.
 
 use super::{LINUX, Launch};

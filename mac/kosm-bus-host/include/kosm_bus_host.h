@@ -1,6 +1,6 @@
 /*
  * Copyright 2026 Guesthouse contributors
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
  *
  * C FFI for the shared macOS Kosm-Bus v1.0 host core (`libkosm_bus_host.a`).
  *

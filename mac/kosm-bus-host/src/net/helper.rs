@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Out-of-process `NetHelper` server hosting the entire Kosm-Net user-mode NAT stack
 //! (`smoltcp`, BSD sockets, `EgressPolicy`, DNS proxy, `hostfwd`, `guestfwd`) so
 //! `guesthouse-vmm` runs with zero host network syscalls inside strict Seatbelt.

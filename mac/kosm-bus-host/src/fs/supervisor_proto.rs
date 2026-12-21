@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Fixed-size binary wire protocol and `SCM_RIGHTS` transport for `fsd-sup.sock`.
 //!
 //! All control messages between `FsWorker` (`guesthouse-vmm`) and `FsdSupervisor` are

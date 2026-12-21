@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! VMM-side client (`AudioHelperClient`) talking to an out-of-process `AudioHelperServer`
 //! over `audio-sup.sock`.
 //!

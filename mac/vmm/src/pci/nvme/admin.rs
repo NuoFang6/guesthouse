@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! NVMe 1.4 Admin command dispatch: Identify, Create/Delete I/O Queues, Features, Log Pages,
 //! Async Event Request, and Abort.
 

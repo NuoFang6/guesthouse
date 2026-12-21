@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Shared-memory regions (file-backed and anonymous unlinked FDs), non-blocking
 //! wake FIFOs, pipes, Unix domain socket listeners, and macOS `kqueue` helpers.
 

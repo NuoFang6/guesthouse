@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Fixed-size binary wire protocol and `SCM_RIGHTS` transport for `audio-sup.sock`.
 //!
 //! All control messages between `AudioHelperClient` (`guesthouse-vmm`) and

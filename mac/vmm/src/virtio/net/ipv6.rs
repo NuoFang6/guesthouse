@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! IPv6 support for `virtio-net`: SLAAC Router Advertisement (`fd00:10:0:2::/64`),
 //! Neighbor Discovery (NS -> NA), local & NAT ICMPv6 Echo, IPv6 DNS/UDP/TCP NAT,
 //! and shared `EgressPolicy` filtering.

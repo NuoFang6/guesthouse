@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Zero-entitlement out-of-process helper binary (`guesthouse-kosm-helper`) isolating
 //! Kosm-FS supervision, CoreAudio, and Kosm-Net NAT outside `guesthouse-vmm` so the
 //! hypervisor itself can run under strict `(deny default)` Seatbelt confinement.

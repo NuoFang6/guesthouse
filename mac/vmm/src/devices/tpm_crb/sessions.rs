@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Primary key derivation, object/session context save & load, salted NIST P-256 ECDH
 //! auth sessions, and HMAC-SHA256 / AES-128-CFB session command execution for `BuiltinTpm2Backend`.
 

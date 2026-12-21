@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! High-performance Multi-Queue NVMe 1.4 PCIe Controller (`1b36:0010`, class `01:08:02`)
 //! backed by [`crate::virtio::blk::BlockBackend`].
 //!

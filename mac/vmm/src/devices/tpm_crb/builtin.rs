@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Self-contained in-process TPM 2.0 backend (`BuiltinTpm2Backend`) core state,
 //! lifecycle, capabilities, RNG, SHA-256 PCRs, clock, and algorithm parameter checks.
 

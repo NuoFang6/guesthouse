@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! VMM-side client (`NetHelperClient`) and quiescent `kosm-net-irq` thread talking to an
 //! out-of-process `NetHelperServer` over `<run_dir>/net-sup.sock`.
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! BAR 4 Page 1 Kosmodrom register bank, early UEFI GOP framebuffer, and BAR 2 hostmem discard.
 
 use std::sync::atomic::Ordering;

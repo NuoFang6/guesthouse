@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! RFC 1035 Section 4.2.2 wire-validated DNS-over-TCP proxy filter for Kosm-Net.
 //!
 //! Defers opening any upstream TCP socket until the guest sends a valid length-prefixed

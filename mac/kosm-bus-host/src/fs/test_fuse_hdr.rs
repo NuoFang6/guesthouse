@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Minimal Linux FUSE 7.35 ABI fallback header used by `security_tests` only
 //! when a QEMU source tree (`standard-headers/linux/fuse.h`) is not present
 //! alongside the checkout (e.g. standalone CI runners).

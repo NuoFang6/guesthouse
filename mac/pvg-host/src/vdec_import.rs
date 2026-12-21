@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Zero-copy decoded video IOSurface receiver for `guesthouse-pvg-host`.
 //!
 //! Registers the VM-scoped Mach bootstrap service `<frames>.vdec` (e.g. `guesthouse.<id>.vdec`),

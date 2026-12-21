@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Integration & security-hardening tests for the AHCI 1.3.1 controller (`AhciPci`),
 //! PCI config/BAR 5, MSI/INTx delivery, COMRESET/SRST, ATA commands, dual-port hot-swap,
 //! and untrusted guest DMA validation.

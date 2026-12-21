@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! ARM64 platform peripherals for `guesthouse-vmm`: PL011 UART, PL031 RTC,
 //! QEMU-compatible `fw_cfg` MMIO+DMA, PL061 GPIO / DT powerdown, ACPI GED (`ACPI0013`),
 //! and TCG PTP TPM 2.0 CRB (`MSFT0101`).

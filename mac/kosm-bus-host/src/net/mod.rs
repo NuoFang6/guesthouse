@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Service 5 (`KOSM_BUS_SVC_NET`): Kosm-Net host backend (`smoltcp 0.14` +
 //! non-blocking `kqueue` BSD socket NAT proxy + multi-queue BAR 4 SHM rings).
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! macOS CoreAudio / AudioToolbox FFI and `DefaultOutput` AudioUnit wrapper.
 
 use super::render::{PlaybackRenderState, render_playback_frames_rt};

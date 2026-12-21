@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Self-contained SMBIOS 3.0 (64-bit) table generator for `guesthouse-vmm`.
 //!
 //! Produces a 24-byte `_SM3_` anchor (`etc/smbios/smbios-anchor`) and a concatenated

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 
 use super::shm::{
     FUSE_IN_HEADER_LEN, FUSE_OUT_HEADER_LEN, GHFS_CTRL_FD, GhfsShmHeader, LINUX_ECONNRESET, LINUX_EINVAL,

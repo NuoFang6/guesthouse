@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Hand-audited C ABI declarations for Apple's ARM64 `Hypervisor.framework` (macOS 15–27).
 //!
 //! Direct `extern "C"` linkage is restricted to symbols available since macOS 11–15.0 so

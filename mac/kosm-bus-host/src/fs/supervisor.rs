@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Out-of-process `FsdSupervisor` hosting `guesthouse-fsd` spawning/respawning,
 //! host-private `CtrlShmRegion`, and native macOS `FSEvents` (`FsEventWatcher`)
 //! so `guesthouse-vmm` never executes `posix_spawn` or opens `com.apple.FSEvents`.

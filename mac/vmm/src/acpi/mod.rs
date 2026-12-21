@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! ARM64 ACPI 6.4+ table generator, AML bytecode encoder, and QEMU
 //! `bios-linker-loader` emitter for `guesthouse-vmm`.
 //!

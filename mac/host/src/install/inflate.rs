@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Pure-Rust RFC 1951 raw DEFLATE decompressor for qcow2 compressed clusters.
 
 const MAX_BITS: usize = 15;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Read-only CD/DVD-ROM ISO media wrapper (`CdromMedia`) and bounded PRDT DMA writer.
 
 use std::fs::{File, OpenOptions};
