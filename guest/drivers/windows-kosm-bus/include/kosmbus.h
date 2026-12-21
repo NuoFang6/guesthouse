@@ -61,6 +61,13 @@
 #define KOSM_STREAM_DEV_APPS      L"\\Device\\KosmApps"
 #define KOSM_STREAM_LNK_APPS      L"\\DosDevices\\KosmApps"
 
+/* Virtio-serial compatibility symbolic links matching Linux udev rules */
+#define KOSM_STREAM_COMPAT_AGENT     L"\\DosDevices\\com.ruxn.guesthouse.agent"
+#define KOSM_STREAM_COMPAT_CLIPBOARD L"\\DosDevices\\com.ruxn.guesthouse.clipboard"
+#define KOSM_STREAM_COMPAT_DROP      L"\\DosDevices\\com.ruxn.guesthouse.drop"
+#define KOSM_STREAM_COMPAT_VDEC      L"\\DosDevices\\com.ruxn.guesthouse.vdec"
+#define KOSM_STREAM_COMPAT_APPS      L"\\DosDevices\\com.ruxn.guesthouse.apps"
+
 /* {4B4F534D-4255-5331-8000-000000000001} */
 DEFINE_GUID(GUID_KOSMBUS_INTERFACE_STANDARD,
 	    0x4B4F534Du, 0x4255u, 0x5331u,

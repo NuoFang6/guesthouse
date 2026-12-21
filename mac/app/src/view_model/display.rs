@@ -57,15 +57,19 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DisplayArea) {
         if preparing {
             subtitle = "Preparing the update for the next start…".into();
         } else if let Some(reason) = cached.and_then(|d| d.disabled_reason.as_ref()) {
-            subtitle.push_str(". ");
+            subtitle.push_str(if subtitle.ends_with('.') { " " } else { ". " });
             subtitle.push_str(reason);
         }
         if let Some(advice) = cached.and_then(|d| d.host_advice.as_deref()) {
-            subtitle.push_str(". ");
+            subtitle.push_str(if subtitle.ends_with('.') { " " } else { ". " });
             subtitle.push_str(advice);
         }
         if entry.install.as_ref().is_some_and(|i| app.driver_checks.failed(i.guest)) {
-            subtitle.push_str(". Latest online check failed.");
+            subtitle.push_str(if subtitle.ends_with('.') {
+                " Latest online check failed."
+            } else {
+                ". Latest online check failed."
+            });
         }
         let buttons = cached
             .and_then(|d| {

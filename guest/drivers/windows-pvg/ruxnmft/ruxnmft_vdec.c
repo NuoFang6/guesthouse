@@ -122,6 +122,10 @@ struct vdec_conn *vdec_open(uint32_t codec, uint32_t width, uint32_t height,
 			       GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
 			       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
 	if (h == INVALID_HANDLE_VALUE)
+		h = CreateFileW(L"\\\\.\\KosmVdec",
+				GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
+	if (h == INVALID_HANDLE_VALUE)
 		return NULL;
 	/* Only the holder of the exclusive handle may access retired. */
 	if (retired && WaitForSingleObject(retired->op.hEvent, 0) != WAIT_OBJECT_0) {

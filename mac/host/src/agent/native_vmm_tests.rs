@@ -370,7 +370,7 @@ fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus(
         ["--pvg-slot", "0x06"],
         ["--pvg-hostmem-mb", "0"],
         ["--pvg-kosm-only", "1"],
-        ["--kosm-bus", "input+stream"],
+        ["--kosm-bus", "input+stream+audio"],
         ["--tso", "0"],
         ["--balloon", "0"],
         ["--require-sandbox", "1"],
@@ -379,6 +379,7 @@ fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus(
     }
     assert!(emitted.windows(2).any(|w| w[0] == "--pvg-socket" && w[1].ends_with("/host.sock")));
     assert!(emitted.windows(2).any(|w| w[0] == "--net-helper-sock" && w[1].ends_with("/net-sup.sock")));
+    assert!(emitted.windows(2).any(|w| w[0] == "--audio-helper-sock" && w[1].ends_with("/audio-sup.sock")));
     let win_net_args: Vec<String> = fs::read_to_string(run_dir.join("fake-net-helper.args"))
         .unwrap()
         .lines()
@@ -708,7 +709,8 @@ fn agent_auto_routes_kosm_bus_ready_windows_webdav_live_disc_and_manual_linux_is
     let win_args: Vec<String> =
         fs::read_to_string(win_run.join("fake-vmm.args")).unwrap().lines().map(str::to_owned).collect();
     let expected_fwd = format!("10.0.2.4:80:{}", win_run.join(launch::WEBDAV_SOCKET).display());
-    assert!(win_args.windows(2).any(|w| w == ["--kosm-bus", "input+stream"]), "{win_args:?}");
+    assert!(win_args.windows(2).any(|w| w == ["--kosm-bus", "input+stream+audio"]), "{win_args:?}");
+    assert!(win_args.windows(2).any(|w| w[0] == "--audio-helper-sock"), "{win_args:?}");
     assert!(
         win_args.windows(2).any(|w| w[0] == "--net-guestfwd" && w[1] == expected_fwd),
         "missing WebDAV --net-guestfwd {expected_fwd} in {win_args:?}"

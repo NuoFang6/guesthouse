@@ -106,7 +106,7 @@ impl Agent {
                     kosm_bus_services.fs = true;
                 }
                 if kosm_bus
-                    && launch.kind == launch::LINUX
+                    && (launch.kind == launch::LINUX || launch.kind == launch::WINDOWS)
                     && sound
                     && crate::environment::development(launch::KOSM_BUS_SERVICES_ENV).is_none()
                 {

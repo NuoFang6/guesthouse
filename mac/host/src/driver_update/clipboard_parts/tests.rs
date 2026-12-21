@@ -120,7 +120,7 @@ fn every_line_the_helpers_entry_can_say_is_one_the_mac_reads() {
     assert!(script.contains(&format!(r"$Install = '{{0}}:\{CLIPBOARD_INSTALL_FILE}' -f $Drive")));
     assert!(!has_placeholder(&script));
     let said =
-        results(&script, &[("$Result", "guesthouse: clipboard-helper"), ("$code", "1"), ("$version", "4")]);
+        results(&script, &[("$Result", "guesthouse: clipboard-helper"), ("$code", "1"), ("$version", "6")]);
     assert_eq!(said.len(), 10, "{said:?}");
     assert!(said.contains(&"guesthouse: clipboard-helper failed 0xportclosed".to_owned()));
     for line in said {
@@ -146,7 +146,9 @@ fn the_install_script_opens_the_port_the_machine_has_to_the_people_signed_in_onl
     let helper = clipboard_helper_files()[0].1;
     let port = format!(r"\\.\Global\{}", crate::launch::CLIPBOARD_PORT);
     assert!(install.contains(&format!("$port = '{port}'")), "the port the helper opens");
+    assert!(install.contains(r"$kosmPort = '\\.\KosmClipboard'"), "the Kosm-Bus stream port");
     assert!(helper.contains(&format!("PortPath = @\"{port}\"")), "the helper opens the same port");
+    assert!(helper.contains(r#"KosmPortPath = @"\\.\KosmClipboard""#), "the helper falls back to Kosm-Bus");
     assert!(install.contains("$portSecurity = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFW;;;IU)'"));
     assert!(install.contains("SetKernelObjectSecurity($handle"));
     assert!(install.contains("GetKernelObjectSecurity($handle"));
@@ -203,6 +205,8 @@ fn only_a_windows_machine_with_the_port_wants_the_parts_it_has_not_reported() {
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), Part::ALL);
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v4"));
+    assert_eq!(wanted(&dir, Some(Guest::Windows)), Part::ALL);
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v6"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::VirtioSerial]);
     keep_heard(&dir, &parse("guesthouse: virtio-serial ok 0.1.302"));
     assert!(wanted(&dir, Some(Guest::Windows)).is_empty());
@@ -256,6 +260,8 @@ fn old_install_records_offer_only_the_new_helper_until_its_own_confirmation() {
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v2"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::ClipboardHelper]);
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v4"));
+    assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::ClipboardHelper]);
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v6"));
     assert!(record(&dir).sign_in && wanted(&dir, Some(Guest::Windows)).is_empty());
     let _ = fs::remove_dir_all(&dir);
 }

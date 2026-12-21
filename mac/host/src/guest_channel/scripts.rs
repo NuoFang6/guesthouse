@@ -125,6 +125,7 @@ $ErrorActionPreference = 'Continue'
 $helperVersion = 4
 $script:confirmedHere = $false
 $portName = '\\.\Global\com.ruxn.guesthouse.agent'
+$kosmPortName = '\\.\KosmAgent'
 $dropRoot = 'C:\ProgramData\Guesthouse\DropStaging'
 $drops = @{}
 
@@ -186,12 +187,31 @@ public static class GhVioPort {
                     throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             }
         }
+        foreach (string name in new string[] { "KosmClipboard", "KosmApps", "KosmVdec" }) {
+            using (var h = CreateFileW(@"\\.\" + name, WRITE_DAC, 0,
+                    IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero)) {
+                if (h.IsInvalid) continue; // optional or already held by its user
+                if (!SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, bytes))
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
+        }
     }
 
     public static FileStream Open(string path) {
         var h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero);
         if (h.IsInvalid) throw new IOException("virtio-serial open failed: " + Marshal.GetLastWin32Error());
         return new FileStream(h, FileAccess.ReadWrite, 1, true);
+    }
+
+    public static FileStream OpenAny(string[] paths) {
+        int lastError = 0;
+        foreach (string path in paths) {
+            var h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero);
+            if (!h.IsInvalid) return new FileStream(h, FileAccess.ReadWrite, 1, true);
+            lastError = Marshal.GetLastWin32Error();
+            h.Dispose();
+        }
+        throw new IOException("virtio-serial open failed: " + lastError);
     }
 
     public static string ReadLine(FileStream port, List<byte> pending, int probeMs) {
@@ -226,7 +246,10 @@ public static class GhVioPort {
                 else throw;
             }
             if (n == 0) {
-                if (done) throw new IOException("virtio-serial port closed");
+                if (done) {
+                    pending.Clear();
+                    Thread.Sleep(100);
+                }
                 continue;
             }
             for (int i = 0; i < n; i++) pending.Add(buf[i]);
@@ -587,7 +610,7 @@ Write-AgentLog 'agent starting'
 while ($true) {
     $stream = $null
     try {
-        $stream = [GhVioPort]::Open($portName)
+        $stream = [GhVioPort]::OpenAny(@($portName, $kosmPortName))
         try { [GhVioPort]::GrantSessionPorts() } catch { Write-AgentLog 'Session port grant failed' }
         $pending = New-Object 'System.Collections.Generic.List[byte]'
         Write-AgentLog 'port opened'
@@ -701,5 +724,30 @@ mod tests {
         assert!(check < lean.find("Set-Content -Path $dataFile").unwrap());
         assert!(check < lean.find("Set-Content -Path $ps").unwrap());
         assert!(check < lean.find("& powershell").unwrap());
+    }
+
+    #[test]
+    fn windows_agent_falls_back_to_kosm_stream_devices_and_handles_idle_eof() {
+        assert!(WIN_AGENT_SCRIPT.contains(r"$kosmPortName = '\\.\KosmAgent'"));
+        assert!(WIN_AGENT_SCRIPT.contains("[GhVioPort]::OpenAny(@($portName, $kosmPortName))"));
+        let grants = WIN_AGENT_SCRIPT
+            .split("void GrantSessionPorts()")
+            .nth(1)
+            .unwrap()
+            .split("public static FileStream")
+            .next()
+            .unwrap();
+        assert!(grants.contains(r#"new string[] { "KosmClipboard", "KosmApps", "KosmVdec" }"#));
+        assert!(!grants.contains("KosmAgent"));
+        let read_line = WIN_AGENT_SCRIPT
+            .split("public static string ReadLine(")
+            .nth(1)
+            .unwrap()
+            .split("public static void WriteLine(")
+            .next()
+            .unwrap();
+        assert!(read_line.contains("pending.Clear();"));
+        assert!(read_line.contains("Thread.Sleep(100);"));
+        assert!(!read_line.contains("virtio-serial port closed"));
     }
 }

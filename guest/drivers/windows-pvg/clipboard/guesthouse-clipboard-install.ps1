@@ -66,6 +66,7 @@ try {
 # individual grants on boot, including when vioser needed a restart.
 $portSecurity = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFW;;;IU)'
 $port = '\\.\Global\com.ruxn.guesthouse.clipboard'
+$kosmPort = '\\.\KosmClipboard'
 $interactive = 'S-1-5-4'
 
 Add-Type -Namespace Guesthouse -Name Port -MemberDefinition @'
@@ -85,32 +86,38 @@ public static extern bool GetKernelObjectSecurity(Microsoft.Win32.SafeHandles.Sa
 function Grant-Clipboard {
     $ACCESS = 0x60000; # READ_CONTROL and WRITE_DAC
     $OPEN_EXISTING = 3; $DACL_SECURITY_INFORMATION = 4
-    $handle = [Guesthouse.Port]::CreateFileW($port, $ACCESS, 0, [IntPtr]::Zero, $OPEN_EXISTING, 0, [IntPtr]::Zero)
-    if ($handle.IsInvalid) { return $null }
-    try {
-        $acl = New-Object Security.AccessControl.RawSecurityDescriptor $portSecurity
-        $bytes = New-Object byte[] $acl.BinaryLength
-        $acl.GetBinaryForm($bytes, 0)
-        if (![Guesthouse.Port]::SetKernelObjectSecurity($handle, $DACL_SECURITY_INFORMATION, $bytes)) { return $false }
-        $descriptor = New-Object byte[] 4096
-        $size = 0
-        $read = [Guesthouse.Port]::GetKernelObjectSecurity($handle, $DACL_SECURITY_INFORMATION, $descriptor, 4096, [ref]$size)
-        if (-not $read) { return $false }
-    } finally {
-        $handle.Close()
-    }
-    $granted = 0L
-    foreach ($ace in (New-Object Security.AccessControl.RawSecurityDescriptor $descriptor, 0).DiscretionaryAcl) {
-        if ($ace.AceQualifier -eq 'AccessAllowed' -and $ace.SecurityIdentifier.Value -eq $interactive) {
-            $granted = $granted -bor ([int64]$ace.AccessMask -band 0xFFFFFFFFL)
+    $any = $false
+    foreach ($path in @($port, $kosmPort)) {
+        $handle = [Guesthouse.Port]::CreateFileW($path, $ACCESS, 0, [IntPtr]::Zero, $OPEN_EXISTING, 0, [IntPtr]::Zero)
+        if ($handle.IsInvalid) { continue }
+        $any = $true
+        try {
+            $acl = New-Object Security.AccessControl.RawSecurityDescriptor $portSecurity
+            $bytes = New-Object byte[] $acl.BinaryLength
+            $acl.GetBinaryForm($bytes, 0)
+            if (![Guesthouse.Port]::SetKernelObjectSecurity($handle, $DACL_SECURITY_INFORMATION, $bytes)) { return $false }
+            $descriptor = New-Object byte[] 4096
+            $size = 0
+            $read = [Guesthouse.Port]::GetKernelObjectSecurity($handle, $DACL_SECURITY_INFORMATION, $descriptor, 4096, [ref]$size)
+            if (-not $read) { return $false }
+        } finally {
+            $handle.Close()
         }
+        $granted = 0L
+        foreach ($ace in (New-Object Security.AccessControl.RawSecurityDescriptor $descriptor, 0).DiscretionaryAcl) {
+            if ($ace.AceQualifier -eq 'AccessAllowed' -and $ace.SecurityIdentifier.Value -eq $interactive) {
+                $granted = $granted -bor ([int64]$ace.AccessMask -band 0xFFFFFFFFL)
+            }
+        }
+        # Windows keeps the rights either as they were asked for (generic) or as a file's.
+        $GENERIC_READ = 0x80000000L; $GENERIC_WRITE = 0x40000000L
+        $FILE_GENERIC_READ = 0x120089L; $FILE_GENERIC_WRITE = 0x120116L
+        $reads = ($granted -band $GENERIC_READ) -or (($granted -band $FILE_GENERIC_READ) -eq $FILE_GENERIC_READ)
+        $writes = ($granted -band $GENERIC_WRITE) -or (($granted -band $FILE_GENERIC_WRITE) -eq $FILE_GENERIC_WRITE)
+        if (-not ($reads -and $writes)) { return $false }
     }
-    # Windows keeps the rights either as they were asked for (generic) or as a file's.
-    $GENERIC_READ = 0x80000000L; $GENERIC_WRITE = 0x40000000L
-    $FILE_GENERIC_READ = 0x120089L; $FILE_GENERIC_WRITE = 0x120116L
-    $reads = ($granted -band $GENERIC_READ) -or (($granted -band $FILE_GENERIC_READ) -eq $FILE_GENERIC_READ)
-    $writes = ($granted -band $GENERIC_WRITE) -or (($granted -band $FILE_GENERIC_WRITE) -eq $FILE_GENERIC_WRITE)
-    return [bool]($reads -and $writes)
+    if (-not $any) { return $null }
+    return $true
 }
 
 try {

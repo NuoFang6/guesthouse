@@ -31,6 +31,11 @@ fn a_real_stick_holds_the_files_under_the_label_the_guest_looks_for() {
     let image = folder.join("stick.img");
     make(&image, &[first.clone(), second.clone()]).unwrap();
     assert_eq!(fs::metadata(&image).unwrap().len(), 64 * 1_048_576);
+    let mut mbr = [0u8; 512];
+    File::open(&image).unwrap().read_exact(&mut mbr).unwrap();
+    assert_eq!(&mbr[510..512], &[0x55, 0xaa]);
+    assert_eq!(mbr[450], MBR_FAT16B_TYPE);
+    assert_eq!(u32::from_le_bytes([mbr[454], mbr[455], mbr[456], mbr[457]]), MBR_PART_START_LBA);
 
     let mount = folder.join("mount");
     fs::create_dir_all(&mount).unwrap();
@@ -70,6 +75,31 @@ fn a_real_stick_holds_the_files_under_the_label_the_guest_looks_for() {
     make(&image, &[first, status]).unwrap();
     assert_eq!(read_text(&image, "GHSTAT.TXT").as_deref(), Some(std::str::from_utf8(msg).unwrap()));
     assert_eq!(read_text(&image, "MISSING.TXT"), None);
+    let _ = fs::remove_dir_all(folder);
+}
+
+#[test]
+fn read_text_reads_legacy_unpartitioned_superfloppy() {
+    let folder = folder("superfloppy");
+    let image = folder.join("legacy.img");
+    File::create(&image).unwrap().set_len(64 * 1_048_576).unwrap();
+    let attached = run(
+        Command::new(HDIUTIL)
+            .args(["attach", "-nomount", "-imagekey", "diskimage-class=CRawDiskImage"])
+            .arg(&image),
+        "attach legacy image",
+    )
+    .unwrap();
+    let dev = attached.split_whitespace().next().unwrap().to_owned();
+    let formatted = run(Command::new(NEWFS_MSDOS).args(["-F", "16", "-v", LABEL]).arg(&dev), "format legacy");
+    detach(&dev).unwrap();
+    formatted.unwrap();
+
+    let status = folder.join("GHSTAT.TXT");
+    let msg = b"guesthouse: legacy ok\n";
+    fs::write(&status, msg).unwrap();
+    copy_in(&image, &[status]).unwrap();
+    assert_eq!(read_text(&image, "GHSTAT.TXT").as_deref(), Some("guesthouse: legacy ok\n"));
     let _ = fs::remove_dir_all(folder);
 }
 

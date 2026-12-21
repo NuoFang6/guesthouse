@@ -198,6 +198,7 @@ sealed class Frames
 sealed class MacPort
 {
     const string PortPath = @"\\.\Global\com.ruxn.guesthouse.clipboard";
+    const string KosmPortPath = @"\\.\KosmClipboard";
     // How long to wait for a port that is not there, as the Linux helper does.
     const int OpenRetryMs = 30000;
     // How often to try the hello while nobody is at the Mac's end.
@@ -212,8 +213,10 @@ sealed class MacPort
     // How long a full queue is waited on, as the Linux helper waits, before the Mac counts as gone.
     const int WritePatienceMs = 10000;
     // What vioser's refusals come to: a write while nobody is at the Mac's end or the queue is full
-    // (STATUS_CANT_WAIT), and our own calling off of a read.
+    // (STATUS_CANT_WAIT), kosmstream's STATUS_PIPE_BROKEN while no host viewer is connected, and our
+    // own calling off of a read.
     const int ErrorCantWait = 554;
+    const int ErrorBrokenPipe = 109;
     const int ErrorOperationAborted = 995;
 
     readonly Func<Item, bool> fromMac;
@@ -318,6 +321,12 @@ sealed class MacPort
             if (handle.IsInvalid)
             {
                 handle.Dispose();
+                handle = Native.CreateFile(KosmPortPath, Native.GenericRead | Native.GenericWrite, 0,
+                    IntPtr.Zero, Native.OpenExisting, Native.FileFlagOverlapped, IntPtr.Zero);
+            }
+            if (handle.IsInvalid)
+            {
+                handle.Dispose();
                 Thread.Sleep(OpenRetryMs);
                 continue;
             }
@@ -370,7 +379,8 @@ sealed class MacPort
             }
             catch (IOException e)
             {
-                if (Win32Error(e) != ErrorCantWait) throw;
+                int err = Win32Error(e);
+                if (err != ErrorCantWait && err != ErrorBrokenPipe) throw;
             }
             Thread.Sleep(HelloRetryMs);
         }

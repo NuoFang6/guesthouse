@@ -102,13 +102,13 @@ $program = Join-Path $env:ProgramFiles '@PROGRAM@'
 if (-not (Test-Path $program)) { "$Result @FAILED@ 0xnoprogram"; exit 0 }
 $named = (Get-ItemProperty -Path '@RUN_KEY@' -Name '@RUN_NAME@' -ErrorAction SilentlyContinue).'@RUN_NAME@'
 if ($named -ne ('"{0}"' -f $program)) { "$Result @FAILED@ 0xnorunkey"; exit 0 }
-$version = 3
+$version = 5
 if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'GuesthouseOsmose.exe')) {
     $osmose = Join-Path $env:ProgramFiles 'Guesthouse\GuesthouseOsmose.exe'
     $task = Get-ScheduledTask -TaskName 'Guesthouse Osmose' -ErrorAction SilentlyContinue
     if (!(Test-Path -LiteralPath $osmose) -or !$task -or $task.Actions[-1].Execute -ne $osmose -or
         $task.Principal.RunLevel -ne 'Limited') { "$Result @FAILED@ 0xosmose"; exit 0 }
-    $version = 4
+    $version = 6
 }
 # Someone signed in before it was named does not have it until they sign in again.
 $signedIn = @(Get-Process -Name explorer -ErrorAction SilentlyContinue).Count -gt 0

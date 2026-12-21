@@ -25,6 +25,7 @@ typedef struct _KOSM_STREAM_SPEC {
 	PCSTR    Name;
 	PCWSTR   DeviceName;
 	PCWSTR   SymLinkName;
+	PCWSTR   CompatSymLinkName;
 	uint32_t ChannelId;
 	uint64_t Bar4Base;
 	uint64_t TxRelOff;
@@ -41,6 +42,7 @@ static const KOSM_STREAM_SPEC KosmStreamSpecs[KOSM_STREAM_CH_COUNT] = {
 		"agent",
 		KOSM_STREAM_DEV_AGENT,
 		KOSM_STREAM_LNK_AGENT,
+		KOSM_STREAM_COMPAT_AGENT,
 		KOSM_STREAM_CH_AGENT,
 		KOSM_BUS_BAR4_STREAM_OFFSET,
 		KOSM_STREAM_AGENT_TX_OFFSET,
@@ -55,6 +57,7 @@ static const KOSM_STREAM_SPEC KosmStreamSpecs[KOSM_STREAM_CH_COUNT] = {
 		"clipboard",
 		KOSM_STREAM_DEV_CLIPBOARD,
 		KOSM_STREAM_LNK_CLIPBOARD,
+		KOSM_STREAM_COMPAT_CLIPBOARD,
 		KOSM_STREAM_CH_CLIPBOARD,
 		KOSM_BUS_BAR4_STREAM_OFFSET,
 		KOSM_STREAM_CLIPBOARD_TX_OFFSET,
@@ -69,6 +72,7 @@ static const KOSM_STREAM_SPEC KosmStreamSpecs[KOSM_STREAM_CH_COUNT] = {
 		"drop",
 		KOSM_STREAM_DEV_DROP,
 		KOSM_STREAM_LNK_DROP,
+		KOSM_STREAM_COMPAT_DROP,
 		KOSM_STREAM_CH_DROP,
 		KOSM_BUS_BAR4_STREAM_OFFSET,
 		KOSM_STREAM_DROP_TX_OFFSET,
@@ -83,6 +87,7 @@ static const KOSM_STREAM_SPEC KosmStreamSpecs[KOSM_STREAM_CH_COUNT] = {
 		"vdec",
 		KOSM_STREAM_DEV_VDEC,
 		KOSM_STREAM_LNK_VDEC,
+		KOSM_STREAM_COMPAT_VDEC,
 		KOSM_STREAM_CH_VDEC,
 		KOSM_BUS_BAR4_VDEC_OFFSET,
 		KOSM_STREAM_VDEC_TX_OFFSET,
@@ -97,6 +102,7 @@ static const KOSM_STREAM_SPEC KosmStreamSpecs[KOSM_STREAM_CH_COUNT] = {
 		"apps",
 		KOSM_STREAM_DEV_APPS,
 		KOSM_STREAM_LNK_APPS,
+		KOSM_STREAM_COMPAT_APPS,
 		KOSM_STREAM_CH_APPS,
 		KOSM_BUS_BAR4_STREAM_OFFSET,
 		KOSM_STREAM_APPS_TX_OFFSET,
@@ -136,6 +142,7 @@ typedef struct _KOSM_STREAM_CHANNEL {
 
 	ULONG         MsixVector;
 	BOOLEAN       MsixRegistered;
+	BOOLEAN       CompatSymLinkCreated;
 	BOOLEAN       RingsReady;
 	volatile LONG Opened;
 	volatile LONG Disconnected;
@@ -363,10 +370,34 @@ static NTSTATUS KosmStreamCreateChannelDevice(PKOSM_STREAM_DEVICE_CONTEXT DevCtx
 	if (!NT_SUCCESS(status))
 		goto err_delete;
 
+	if (Ch->Spec->CompatSymLinkName) {
+		UNICODE_STRING compatLink;
+		NTSTATUS compatStatus;
+
+		RtlInitUnicodeString(&compatLink, Ch->Spec->CompatSymLinkName);
+		compatStatus = IoCreateSymbolicLink(&compatLink, &devName);
+		if (NT_SUCCESS(compatStatus)) {
+			Ch->CompatSymLinkCreated = TRUE;
+		} else if (compatStatus == STATUS_OBJECT_NAME_COLLISION) {
+			DbgPrint("kosmstream: compat symlink %wZ already exists; keeping %wZ\n",
+				 &compatLink, &symLink);
+		} else {
+			DbgPrint("kosmstream: compat symlink %wZ failed (0x%08x)\n",
+				 &compatLink, compatStatus);
+		}
+	}
+
 	WdfControlFinishInitializing(ctrlDev);
 	return STATUS_SUCCESS;
 
 err_delete:
+	if (Ch->CompatSymLinkCreated && Ch->Spec->CompatSymLinkName) {
+		UNICODE_STRING compatLink;
+
+		RtlInitUnicodeString(&compatLink, Ch->Spec->CompatSymLinkName);
+		(void)IoDeleteSymbolicLink(&compatLink);
+		Ch->CompatSymLinkCreated = FALSE;
+	}
 	WdfObjectDelete(ctrlDev);
 	Ch->ControlDevice = NULL;
 	return status;
@@ -413,6 +444,14 @@ static VOID KosmStreamTeardownChannels(PKOSM_STREAM_DEVICE_CONTEXT DevCtx)
 		if (ch->PendingWriteQueue) {
 			WdfIoQueuePurgeSynchronously(ch->PendingWriteQueue);
 			ch->PendingWriteQueue = NULL;
+		}
+
+		if (ch->CompatSymLinkCreated && ch->Spec->CompatSymLinkName) {
+			UNICODE_STRING compatLink;
+
+			RtlInitUnicodeString(&compatLink, ch->Spec->CompatSymLinkName);
+			(void)IoDeleteSymbolicLink(&compatLink);
+			ch->CompatSymLinkCreated = FALSE;
 		}
 
 		if (ch->ControlDevice) {

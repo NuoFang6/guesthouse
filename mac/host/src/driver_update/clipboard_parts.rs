@@ -154,6 +154,10 @@ pub fn parse(text: &str) -> Heard {
                 [OK, SIGN_IN] => Said::HelperIn { sign_in: true, version: 1 },
                 [OK, "ready-v3"] => Said::HelperIn { sign_in: false, version: 3 },
                 [OK, "sign-in-v3"] => Said::HelperIn { sign_in: true, version: 3 },
+                [OK, "ready-v5"] => Said::HelperIn { sign_in: false, version: 5 },
+                [OK, "sign-in-v5"] => Said::HelperIn { sign_in: true, version: 5 },
+                [OK, "ready-v6"] => Said::HelperIn { sign_in: false, version: 6 },
+                [OK, "sign-in-v6"] => Said::HelperIn { sign_in: true, version: 6 },
                 [OK, "ready-v4"] => Said::HelperIn { sign_in: false, version: 4 },
                 [OK, "sign-in-v4"] => Said::HelperIn { sign_in: true, version: 4 },
                 [OK, "ready-v2"] => Said::HelperIn { sign_in: false, version: 2 },
@@ -265,9 +269,10 @@ pub fn wanted(machine: &Path, guest: Option<Guest>) -> Vec<Part> {
         return Vec::new();
     }
     let record = record(machine);
-    // v3 is the tools update without the optional executable (development builds).
-    // Only v4 confirms the sign-in task and the managed copy of Osmose.
-    let required = if osmose_helper().is_some() { 4 } else { 3 };
+    // v5/v6 add Kosm-Bus stream device fallback (\\.\KosmAgent, \\.\KosmClipboard).
+    // v5 is the tools update without the optional executable (development builds).
+    // Only v6 confirms the sign-in task and the managed copy of Osmose.
+    let required = if osmose_helper().is_some() { 6 } else { 5 };
     let old_agent = crate::guest_channel::reported_helper(machine)
         .is_some_and(|version| version < crate::guest_channel::WINDOWS_HELPER_VERSION);
     Part::ALL
