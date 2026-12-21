@@ -27,7 +27,7 @@
  *   [0x0190_c000 .. 0x0191_0000): Notify descriptor ring  (64 x 32 B at +512)
  * ------------------------------------------------------------------------ */
 
-/* Geometry mirrors of qemu/mac/virtiofs/wire.h (struct ghfs_shm) */
+/* Geometry mirrors of mac/fsd/src/wire.h (struct ghfs_shm) */
 #define KOSM_FS_GHFS_SHM_MAGIC          0x4b4f534d46533032ULL /* "KOSMFS02" */
 #define KOSM_FS_GHFS_SHM_VERSION        2u
 #define KOSM_FS_GHFS_SHM_SIZE           0x018a0000u /* 25,821,184 B */

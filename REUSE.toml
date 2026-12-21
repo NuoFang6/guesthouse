@@ -89,6 +89,12 @@ SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
+path = "mac/fsd/src/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
 path = "mac/fsd/include/standard-headers/linux/fuse.h"
 precedence = "override"
 SPDX-FileCopyrightText = "Linux FUSE contributors"

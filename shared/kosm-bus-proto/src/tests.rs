@@ -118,7 +118,7 @@ fn ring_geometry_validation_and_publish() {
 fn bar4_layout_validation() {
     assert_eq!(validate_bar4_layout(&DEFAULT_BAR4_SLICES, KOSM_BUS_BAR4_DEFAULT_SIZE), Ok(()));
 
-    // Exact ghfs_shm calculation matching qemu/mac/virtiofs/wire.h:
+    // Exact ghfs_shm calculation matching mac/fsd/src/wire.h:
     // 16 KiB header + 64 * 1024 inval_paths + 64 * 512 notify_bufs
     // + 32 * (528 * 1024) slots + (128 * 64 * 1024 + 16 KiB) jumbo
     let ghfs_shm_bytes: u64 =

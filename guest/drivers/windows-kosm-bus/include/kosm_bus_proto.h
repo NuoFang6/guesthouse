@@ -290,7 +290,7 @@ static inline uint32_t kosm_bus_doorbell_offset(uint32_t svc_id, uint32_t queue_
 /* ------------------------------------------------------------------------
  * Default BAR 4 SHM Slice Offsets & Sizes (all 16 KiB aligned, <= 64 MiB)
  *
- * Exact sizeof(struct ghfs_shm) from qemu/mac/virtiofs/wire.h:
+ * Exact sizeof(struct ghfs_shm) from mac/fsd/src/wire.h:
  *   16 KiB header + 64 KiB inval_paths + 32 KiB notify_bufs
  *   + 32 * 528 KiB slots + (8 MiB + 16 KiB) jumbo
  *   = 25,821,184 B (0x018a0000, 24.625 MiB).

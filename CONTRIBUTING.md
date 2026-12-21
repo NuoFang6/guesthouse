@@ -47,12 +47,11 @@ cargo clippy -p guesthouse-host-mac --all-targets -- -D warnings
 mac/build.sh
 ```
 
-The graphics process, `mac/pvg-host`, isn't a default member either. It serves Kosmodrom's device and builds on a Mac only. `qemu/mac/build.sh` builds the QEMU it runs with. A pull request that changes any of this is also built on a GitHub-hosted Mac (`.github/workflows/mac-graphics.yml`).
+The graphics process, `mac/pvg-host`, isn't a default member either. It serves Kosmodrom's device and builds on a Mac only. A pull request that changes any of this is also built on a GitHub-hosted Mac (`.github/workflows/mac-graphics.yml`).
 
 ```sh
 cargo test -p guesthouse-pvg-host
 cargo clippy -p guesthouse-pvg-host --all-targets -- -D warnings
-sh qemu/mac/build.sh
 sh mac/build-pvg-host.sh
 ```
 

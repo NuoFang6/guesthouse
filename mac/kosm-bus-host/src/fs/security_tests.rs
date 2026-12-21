@@ -63,7 +63,7 @@ fn locate_qemu_include() -> Option<PathBuf> {
 
 pub(super) fn compile_real_fsd(out_dir: &Path, poison_slot: bool) -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let src = manifest.join("../../qemu/mac/virtiofs/guesthouse-fsd.c");
+    let src = manifest.join("../../mac/fsd/src/guesthouse-fsd.c");
     assert!(src.is_file(), "guesthouse-fsd.c not found at {}", src.display());
     let inc =
         locate_qemu_include().unwrap_or_else(|| super::test_fuse_hdr::materialize_fallback_include(out_dir));

@@ -16,7 +16,7 @@ use crate::types::KosmRingHdr;
 /// Magic inside `struct ghfs_shm_header` (`"KOSMFS02"`).
 pub const KOSM_FS_GHFS_SHM_MAGIC: u64 = 0x4b4f_534d_4653_3032;
 pub const KOSM_FS_GHFS_SHM_VERSION: u32 = 2;
-/// Exact `sizeof(struct ghfs_shm)` from `qemu/mac/virtiofs/wire.h` (25,821,184 B).
+/// Exact `sizeof(struct ghfs_shm)` from `mac/fsd/src/wire.h` (25,821,184 B).
 pub const KOSM_FS_GHFS_SHM_SIZE: u32 = 0x018a_0000;
 pub const KOSM_FS_DEPTH: u32 = 32;
 pub const KOSM_FS_SLOT_BYTES: u32 = 528 * 1024;
@@ -29,7 +29,7 @@ pub const KOSM_FS_INVAL_PATH_MAX: u32 = 1024;
 pub const KOSM_FS_NOTIFY_RING: u32 = 64;
 pub const KOSM_FS_NOTIFY_BYTES: u32 = 512;
 
-/// Exact byte offsets of regions inside `struct ghfs_shm` (`qemu/mac/virtiofs/wire.h`).
+/// Exact byte offsets of regions inside `struct ghfs_shm` (`mac/fsd/src/wire.h`).
 pub const KOSM_FS_GHFS_HDR_OFF: u32 = 0x0000_0000;
 pub const KOSM_FS_GHFS_INVAL_PATHS_OFF: u32 = 0x0000_4000;
 pub const KOSM_FS_GHFS_NOTIFY_BUFS_OFF: u32 = 0x0001_4000;

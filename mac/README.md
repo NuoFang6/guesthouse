@@ -111,7 +111,7 @@ install does not bring virtio-win's disk driver (viostor).
 
 ## Build
 
-You need Xcode 27, XcodeGen and Rust with the `aarch64-apple-darwin` target. The graphics process and QEMU with the `pvg-fwd` device are in `mac/pvg-host` and `qemu/mac/`, and `docs/mac-host.md` says how to build them. The nightly build carries them inside the app. An app you build yourself finds them through its Settings or an environment variable, or in `Contents/Helpers` if you put them there with `mac/nightly.sh --helpers`.
+You need Xcode 27, XcodeGen and Rust with the `aarch64-apple-darwin` target. The native VMM is in `mac/vmm`, the graphics process is in `mac/pvg-host`, and `docs/mac-host.md` says how to build the helpers. The nightly build carries them inside the app. An app you build yourself finds them through its Settings or an environment variable, or in `Contents/Helpers` if you put them there with `mac/nightly.sh --helpers`.
 
 ```sh
 ./build.sh
@@ -151,9 +151,8 @@ builds, and a Mac volume that supports extended attributes.
 
 ## Experimental VirtIO-FS for Linux
 
-Use a trusted Linux guest and a dedicated folder owned by your Mac account. The
-[standard Mac QEMU build](../qemu/mac/README.md#experimental-virtio-fs) includes the
-file service. The guest needs kernel support for VirtIO-FS and the updated
+Use a trusted Linux guest and a dedicated folder owned by your Mac account. `mac/fsd/build.sh` builds the standalone sandboxed
+file service (`guesthouse-fsd`). The guest needs kernel support for VirtIO-FS and the updated
 `guesthouse-share.service`. New Fedora, Ubuntu and Debian installs include the
 mount service. The guest sees the folder at `/mnt/Guesthouse`.
 
@@ -233,7 +232,7 @@ bits, changing ownership, links, extended attributes and shared writable
 memory mappings are unsupported.
 
 Before handling guest requests, `guesthouse-fsd` enters a
-[macOS sandbox](../qemu/mac/README.md#file-service-sandbox) for the chosen
+macOS Seatbelt sandbox for the chosen
 folder. If that fails, the share stays unavailable. Keep sensitive files,
 including hidden ones, out of the folder. Leave the root in place. Avoid
 simultaneous edits and moving items outside the folder while sharing. An open

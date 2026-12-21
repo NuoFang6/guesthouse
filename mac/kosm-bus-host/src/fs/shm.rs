@@ -26,21 +26,21 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // ---------------------------------------------------------------------------
-// Wire constants mirroring qemu/mac/virtiofs/wire.h
+// Wire constants mirroring mac/fsd/src/wire.h
 // ---------------------------------------------------------------------------
 
 pub(super) const GHFS_SHM_FD: c_int = 3;
 pub(super) const GHFS_CTRL_FD: c_int = 4;
 pub(super) const GHFS_MAX_CACHE_MS: u32 = 5_000;
 
-/// Exact `sizeof(struct ghfs_ctrl_shm)` from `qemu/mac/virtiofs/wire.h` (80 KiB).
+/// Exact `sizeof(struct ghfs_ctrl_shm)` from `mac/fsd/src/wire.h` (80 KiB).
 pub(super) const GHFS_CTRL_SHM_SIZE: usize =
     (KOSM_BUS_PAGE_SIZE + KOSM_FS_INVAL_RING * KOSM_FS_INVAL_PATH_MAX) as usize;
 
 pub(super) const FUSE_IN_HEADER_LEN: u32 = 40;
 pub(super) const FUSE_OUT_HEADER_LEN: u32 = 16;
 const FUSE_WRITE_IN_LEN: u32 = 40;
-/// Exact `sizeof(struct ghfs_request)` from `qemu/mac/virtiofs/wire.h`.
+/// Exact `sizeof(struct ghfs_request)` from `mac/fsd/src/wire.h`.
 pub(super) const GHFS_MAX_REQ_LEN: u32 = FUSE_IN_HEADER_LEN + FUSE_WRITE_IN_LEN + KOSM_FS_MAX_WRITE;
 
 pub(super) const FUSE_FORGET_OP: u32 = 2;
@@ -62,7 +62,7 @@ pub(super) const LINUX_ENODEV: i32 = -19;
 pub(super) const LINUX_EINVAL: i32 = -22;
 pub(super) const LINUX_ECONNRESET: i32 = -104;
 
-/// Exact mirror of `struct ghfs_doorbell` in `qemu/mac/virtiofs/wire.h` (24 bytes).
+/// Exact mirror of `struct ghfs_doorbell` in `mac/fsd/src/wire.h` (24 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct GhfsDoorbell {
@@ -75,7 +75,7 @@ pub(super) struct GhfsDoorbell {
     pub(super) aux: u32,
 }
 
-/// Exact mirror of `struct ghfs_shm_header` in `qemu/mac/virtiofs/wire.h`.
+/// Exact mirror of `struct ghfs_shm_header` in `mac/fsd/src/wire.h`.
 #[repr(C)]
 pub(super) struct GhfsShmHeader {
     pub(super) magic: AtomicU64,

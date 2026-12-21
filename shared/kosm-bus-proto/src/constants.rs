@@ -397,7 +397,7 @@ pub const KOSM_BUS_MSIX_RESERVE_COUNT: u16 = 5;
 // Default BAR 4 SHM Slice Layout (16 KiB aligned, total <= 64 MiB)
 // ---------------------------------------------------------------------------
 
-/// Exact `sizeof(struct ghfs_shm)` from `qemu/mac/virtiofs/wire.h`:
+/// Exact `sizeof(struct ghfs_shm)` from `mac/fsd/src/wire.h`:
 /// 16 KiB header + 64 KiB `inval_paths` + 32 KiB `notify_bufs`
 /// + 32 × 528 KiB `slots` + (8 MiB + 16 KiB) `jumbo` = 25,821,184 B (`0x018a_0000`).
 pub const KOSM_BUS_GHFS_SHM_MIN_SIZE: u64 = 0x018a_0000;

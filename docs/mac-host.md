@@ -9,7 +9,7 @@ It is a preview, and both guest driver packages are published and downloaded aut
 - The Windows guest driver package (test-signed for Windows 11 ARM) is published at `https://files.ruxn.com/p/guesthouse-windows-driver/`. Express requires the package before Windows Setup starts.
 - The Ubuntu guest's driver package is built from `guest/drivers/linux-pvg/` and our Mesa branch in [ruxnlabs/mesa](https://github.com/ruxnlabs/mesa), and published on files.ruxn.com by `.github/workflows/linux-package.yml`. If it cannot be reached, an Ubuntu install offers to go on without it.
 
-The graphics process and the QEMU it needs are here: `mac/pvg-host` and `qemu/mac/`, below. The nightly build carries them, and rmhost: QEMU with its firmware and libraries, the graphics process and rmhost are inside the app (`Contents/Helpers`, `Contents/Frameworks` and `Contents/Resources/qemu`), each signed with the hardened runtime, QEMU with the hypervisor entitlement and nothing else. `Contents/Resources/NOTICE.txt` says what is in the app, under what licence and where its source is. The app finds them there first, and otherwise through its Settings or an environment variable (`GUESTHOUSE_QEMU`, `GUESTHOUSE_PVG_HOST`, `GUESTHOUSE_RMHOST`). A build signed with a Developer ID runs only the copies inside its own bundle, takes no program path from Settings, the environment or a request, and the app and the agent talk over XPC only. Ad hoc and development builds keep the lookup above and the Unix socket.
+The graphics process and native VMM are here: `mac/pvg-host` and `mac/vmm/`, below. The nightly build carries `guesthouse-vmm`, `guesthouse-pvg-host`, `libkosm_host.dylib`, `guesthouse-fsd`, `rmhost`, and the EDK2 firmware inside the app (`Contents/Helpers`, `Contents/Frameworks`, and `Contents/Resources/firmware`), each signed with the hardened runtime. `Contents/Resources/NOTICE.txt` says what is in the app, under what licence and where its source is. A build signed with a Developer ID runs only the copies inside its own bundle, takes no program path from Settings, the environment or a request, and the app and the agent talk over XPC only. Ad hoc and development builds keep lookup overrides and the Unix socket.
 
 The guest's GPU is Kosmodrom, below: the guest's drivers send their work to the graphics process, which runs it on Metal 4. No device of Apple's ParavirtualizedGraphics framework is made, so a macOS update does not take a machine's screen away.
 
@@ -39,16 +39,16 @@ In a sandbox each enters by itself, once it has opened what it needs:
 
 [Keeping guests apart](security.md#on-a-mac) says what a guest gets if it takes one of them over.
 
-To build the two programs for the app:
+To build the helper programs for the app:
 
 ```sh
-brew install glib pixman ninja pkgconf
-sh qemu/mac/build.sh
 sh mac/build-pvg-host.sh
 sh mac/build-kosm-host.sh
+sh mac/fsd/build.sh --helpers target/mac-helpers
+sh mac/kosmfb/build.sh --helpers target/mac-helpers
 ```
 
-That leaves QEMU, the libraries it needs, its firmware and licences, the graphics process and `libkosm_host.dylib` (Kosmodrom, below) in `target/mac-helpers/`, laid out for `mac/nightly.sh --helpers` (below). [qemu/mac/README.md](../qemu/mac/README.md) says what the patches are.
+That leaves the graphics process, `libkosm_host.dylib` (Kosmodrom, below), `guesthouse-fsd`, and `kosmfb.rom` in `target/mac-helpers/`, laid out for `mac/nightly.sh --helpers` (below). `mac/build-firmware.sh` stages the two EDK2 `.fd` files from Homebrew's `qemu` package at build time without bundling QEMU.
 
 The graphics process is s3k000's work.
 
@@ -149,7 +149,7 @@ A nightly is the release's major and minor with the date as the patch (`0.1.2026
 - `Resources/` goes to `Contents/Resources`: QEMU's firmware (`edk2-aarch64-code.fd`, `edk2-aarch64-vars.fd`) and the firmware option ROM (`kosmfb.rom`, built by `mac/kosmfb/build.sh`, which the helpers job runs) in `Resources/qemu`, which a QEMU in the app finds beside itself;
 - `Frameworks/` goes to `Contents/Frameworks`: libraries QEMU needs.
 
-`sh mac/rmhost/build.sh --helpers FOLDER` puts `rmhost` in such a folder. QEMU needs the hypervisor entitlement and has its file; the graphics process needs no entitlement, so it has none in a signed build, and in an ad hoc build only the one that lets it load `libkosm_host.dylib`. `guesthouse-vdec` and `guesthouse-share` have none. The decoder `mac/build.sh` puts in the app is `mac/vdec`'s program, the one that enters its sandbox; `mac/vdec/build.sh` builds the same decoder without one. `sh qemu/mac/build.sh`, `sh mac/build-pvg-host.sh` and `sh mac/build-kosm-host.sh` put QEMU, its libraries and firmware, the graphics process and its `libkosm_host.dylib` in such a folder too.
+`sh mac/rmhost/build.sh --helpers FOLDER` puts `rmhost` in such a folder. `guesthouse-vmm` needs the hypervisor entitlement; the graphics process needs no entitlement, so it has none in a signed build, and in an ad hoc build only the one that lets it load `libkosm_host.dylib`. `guesthouse-vdec`, `guesthouse-fsd`, and `guesthouse-share` have none. The decoder `mac/build.sh` puts in the app is `mac/vdec`'s program, the one that enters its sandbox; `mac/vdec/build.sh` builds the same decoder without one. `sh mac/build-pvg-host.sh`, `sh mac/build-kosm-host.sh`, `sh mac/fsd/build.sh --helpers FOLDER`, and `sh mac/build-firmware.sh` populate the rest of the helpers folder.
 
 `sh mac/Nightly/check-bundle.sh APP_OR_DMG` looks at such an app and changes nothing: each program is in `Contents/Helpers` (`guesthouse-vdec` and `guesthouse-share` among them, and `libkosm_host.dylib` beside the graphics process), every Mach-O file has the hardened runtime and the app's identity, QEMU, the graphics process, rmhost, the decoder and the share helper have the entitlements above and no others, and the decoder is the one that enters its sandbox. `--lookup` also runs the app's own lookup on it.
 

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Run in an empty disposable directory. See ../README.md. */
+/* Run in an empty disposable directory. */
 #include <errno.h>
 #include <stdio.h>
 #include <netinet/in.h>

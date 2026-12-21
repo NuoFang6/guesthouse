@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 # Builds guesthouse-fsd (the sandboxed macOS VirtIO-FS / Kosm-FS helper) standalone
-# from qemu/mac/virtiofs/guesthouse-fsd.c using the vendored Linux FUSE header in
+# from mac/fsd/src/guesthouse-fsd.c using the vendored Linux FUSE header in
 # mac/fsd/include/, without requiring a QEMU source checkout or build.
 #
 #   sh mac/fsd/build.sh [--out FILE] [--helpers FOLDER]
@@ -33,7 +33,7 @@ fi
 [ "$(uname -s)" = Darwin ] || { echo "fsd/build.sh: guesthouse-fsd builds on macOS only" >&2; exit 1; }
 command -v xcrun >/dev/null 2>&1 || { echo "fsd/build.sh: xcrun is missing" >&2; exit 1; }
 
-src=$repo/qemu/mac/virtiofs/guesthouse-fsd.c
+src=$here/src/guesthouse-fsd.c
 inc=$here/include
 [ -f "$src" ] || { echo "fsd/build.sh: missing source $src" >&2; exit 1; }
 [ -f "$inc/standard-headers/linux/fuse.h" ] || {
