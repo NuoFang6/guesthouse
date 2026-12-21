@@ -62,6 +62,16 @@ impl Qemu {
         amount.strip_prefix("size=").unwrap_or(amount).strip_suffix('G')?.parse().ok()
     }
 
+    /// Guest memory can grow beyond the boot allocation on a VM with a hot-add range.
+    pub(crate) fn max_ram_gib(&self) -> Option<u32> {
+        let boot = self.boot_ram_gib()?;
+        let max = self.ram_option()?.split(',').find_map(|field| field.strip_prefix("maxmem="));
+        match max {
+            Some(value) => Some(boot.max(value.strip_suffix('G')?.parse().ok()?)),
+            None => Some(boot),
+        }
+    }
+
     /// Whether this is the VM of `machine`.
     pub fn runs(&self, machine: &Machine) -> bool {
         self.words.iter().any(|word| opens_disk(word, machine))

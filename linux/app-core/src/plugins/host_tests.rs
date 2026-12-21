@@ -850,3 +850,31 @@ fn memory_status_requires_host_counts_and_this_machines_running_qemu() {
     }
     host.end();
 }
+
+#[test]
+fn windows_can_report_more_than_boot_on_a_machine_with_a_hot_add_range() {
+    use crate::agent::stand_in::ScriptedAgent;
+    use crate::host::GIB;
+    let scratch = Scratch::new();
+    let mut context = context(&scratch);
+    context.agent = Arc::new(ScriptedAgent::answering(&["6989124 2899072\r\n"]));
+    let machine = running_machine(&context);
+    let cmd = context.processes.join(QEMU_PID.to_string()).join("cmdline");
+    let words = fs::read_to_string(&cmd).unwrap().replace("8G", "6G,slots=24,maxmem=14G");
+    fs::write(&cmd, &words).unwrap();
+    crate::agent::make_token(&context, &machine).unwrap();
+    agreed(&context, &machine, &asking("reader", "\"memory-status\"", ""), None, &scratch);
+    let mut host = Host::new(&context, machine);
+    let plugin = linked(&mut host, &context, "reader");
+    assert!(memory_request(&mut host, &plugin, 1).memory.unwrap().guest.is_none());
+    host.memory.collect_query();
+    let reading = memory_request(&mut host, &plugin, 2).memory.unwrap();
+    assert_eq!(reading.host.boot_bytes, 6 * GIB);
+    assert_eq!(reading.guest.expect("valid hot-add reading").total_bytes, 6989124 * 1024);
+    // A missing, invalid or smaller limit must still reject the same cached reading.
+    for option in ["6G", "6G,maxmem=invalid", "6G,maxmem=6G"] {
+        fs::write(&cmd, words.replace("6G,slots=24,maxmem=14G", option)).unwrap();
+        assert!(memory_request(&mut host, &plugin, 3).memory.unwrap().guest.is_none());
+    }
+    host.end();
+}

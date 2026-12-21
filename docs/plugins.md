@@ -290,7 +290,7 @@ selector or size. It cannot change the guest's RAM or its startup settings.
 | Field | Source on a Linux host |
 |---|---|
 | `host.total_bytes` and `host.available_bytes` | Linux `MemTotal` and `MemAvailable` bounded by the plugin host's visible cgroup v2 limits. These exclude swap. Other VMs and the host reserve still matter for any allocation decision. |
-| `host.boot_bytes` | The running QEMU process's `-m` value. Automatic sizing can make this differ from the saved manual amount. |
+| `host.boot_bytes` | The running QEMU process's `-m` value. Automatic sizing can make this differ from the saved manual amount. It stays fixed even if the guest gains or returns memory later. |
 | `guest.total_bytes` and `guest.available_bytes` | Windows reports `TotalVisibleMemorySize` and `FreePhysicalMemory` through its agent. A managed Ubuntu guest reports `MemTotal` and `MemAvailable` over its existing SSH connection settings. Guesthouse converts the counts to bytes. |
 | `guest.age_ms` | Milliseconds on the host since it started the guest query. |
 

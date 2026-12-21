@@ -83,7 +83,7 @@ impl Readings {
         }
     }
 
-    fn guest(&mut self, context: &Context, machine: &Machine, boot: u64) -> Option<GuestMemory> {
+    fn guest(&mut self, context: &Context, machine: &Machine, ceiling: u64) -> Option<GuestMemory> {
         if machine.installing || machine.kind == Kind::Plain {
             return None;
         }
@@ -103,7 +103,7 @@ impl Readings {
         }
         let &Sample { started, total_bytes, available_bytes } = self.last.as_ref()?;
         let age = now.saturating_sub(started);
-        if age >= EXPIRES || total_bytes > boot {
+        if age >= EXPIRES || total_bytes > ceiling {
             return None;
         }
         Some(GuestMemory { total_bytes, available_bytes, age_ms: age.as_millis() as u64 })
@@ -113,11 +113,13 @@ impl Readings {
 impl Host<'_> {
     pub(super) fn memory_status(&mut self) -> Result<MemoryStatus, String> {
         let context = self.context;
-        let boot = self
+        let qemu = self
             .seen
             .filter(|(slot, _)| *slot == context.slot.number())
             .and_then(|(_, seen)| Qemu::in_slot(context, seen, &self.machine))
-            .and_then(|qemu| qemu.boot_ram_gib())
+            .ok_or("Could not identify this running machine.")?;
+        let boot = qemu
+            .boot_ram_gib()
             .filter(|gib| *gib > 0)
             .ok_or("Could not read the starting RAM of this running machine.")?;
         let missing = "Could not read this PC's RAM.";
@@ -126,7 +128,8 @@ impl Host<'_> {
         let (total_bytes, available_bytes) = in_cgroup(context, total, available).map_err(|_| missing)?;
         let boot_bytes = u64::from(boot) * GIB;
         let host = HostMemory { total_bytes, available_bytes, boot_bytes };
-        let guest = self.memory.guest(context, &self.machine, boot_bytes);
+        let ceiling = u64::from(qemu.max_ram_gib().unwrap_or(boot)) * GIB;
+        let guest = self.memory.guest(context, &self.machine, ceiling);
         Ok(MemoryStatus { host, guest })
     }
 }
