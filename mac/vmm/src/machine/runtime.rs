@@ -4,12 +4,9 @@
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
 use std::time::Duration;
 
 use guesthouse_hvf_sys::{Vm, VmConfig};
@@ -25,7 +22,9 @@ use kosm_bus_host::{
 
 use crate::acpi::{self, AcpiConfig};
 use crate::control::ControlServer;
-use crate::devices::fw_cfg::{ofw_pci_nvme_path, ofw_pci_sata_path, ofw_pci_virtio_blk_path};
+use crate::devices::fw_cfg::{
+    ofw_pci_nvme_path, ofw_pci_sata_path, ofw_pci_usb_storage_path, ofw_pci_virtio_blk_path,
+};
 use crate::devices::{
     AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, SwtpmBackend, TpmBackend, TpmCrb,
 };
@@ -38,185 +37,24 @@ use crate::layout::{
     PCIE_MMIO64_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE, PFLASH1_SIZE, PL011_BASE, PL011_SIZE,
     PL031_BASE, PL031_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_SIZE,
 };
+use crate::machine::control_target::{MachineControlTarget, SignalWatcher};
 use crate::machine::input::MachineInputRouter;
 use crate::machine::{BootOrder, DiskController, MachineConfig, PciSlotPlan, validate_or_create_run_dir};
 use crate::mem::{GuestMemory, HvfStage2Mapper};
 use crate::mmio::MmioRouter;
 use crate::pci::{
     AhciConfig, AhciPci, KosmBusPci, KosmBusPciConfig, NvmePci, NvmePciConfig, PciBdf, PciBus, PciDummyFunc0,
-    PciHostBridge, PvgFwdConfig, PvgFwdPci, parse_kosm_bus_services,
+    PciHostBridge, PvgFwdConfig, PvgFwdPci, XhciConfig, XhciPci, parse_kosm_bus_services,
 };
 use crate::psci::ExitReason;
 use crate::sandbox::{HelperIsolation, SandboxReport, SandboxStatus};
 use crate::smbios::{self, SmbiosConfig};
-use crate::traits::{
-    AccelStats, BlockStats, DiscError, IrqSink, Stage2Mapper, VmControlTarget, VmStatus, VmmInputEvent,
-};
+use crate::traits::{IrqSink, Stage2Mapper, VmControlTarget};
 use crate::vcpu::{GuestPhysMap, VcpuManager, VcpuRunConfig, VmSyncState, host_counter_ticks};
 use crate::virtio::{
     FileBlockBackend, RamSwapBackend, VirtioBalloonDevice, VirtioBlkDevice, VirtioNetConfig, VirtioNetDevice,
     VirtioPciDevice, VirtioRngDevice,
 };
-
-static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn handle_termination_signal(_sig: libc::c_int) {
-    let fd = SIGNAL_PIPE_WR.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte: u8 = 1;
-        // SAFETY: `write(2)` is async-signal-safe and `fd` is non-blocking.
-        unsafe {
-            libc::write(fd, (&raw const byte).cast(), 1);
-        }
-    }
-}
-
-struct MachineControlTarget {
-    vcpus: Arc<VcpuManager>,
-    ged: Arc<Ged>,
-    acpi_ged: Option<Arc<AcpiGed>>,
-    pflash1: Arc<PFlashNvram>,
-    nvme_primary: Option<Arc<NvmePci>>,
-    nvme_extras: Vec<Arc<NvmePci>>,
-    blk_devices: Vec<Arc<VirtioBlkDevice>>,
-    ahci: Option<Arc<AhciPci>>,
-    pvg_fwd: Option<Arc<PvgFwdPci>>,
-    kosm_bus: Option<Arc<KosmBusPci>>,
-    input: MachineInputRouter,
-    mixer: Mutex<(u8, bool)>,
-    sandbox_report: Arc<OnceLock<SandboxReport>>,
-}
-
-impl VmControlTarget for MachineControlTarget {
-    fn status(&self) -> VmStatus {
-        self.vcpus.status()
-    }
-
-    fn stop(&self) -> Result<(), String> {
-        // 1. Synchronously pause all vCPUs.
-        self.vcpus.stop()?;
-        // 2. Flush all block devices (NVMe + virtio-blk) and persistent UEFI NVRAM.
-        if let Some(ref nvme) = self.nvme_primary {
-            let _ = nvme.sync();
-        }
-        for nvme in &self.nvme_extras {
-            let _ = nvme.sync();
-        }
-        for blk in &self.blk_devices {
-            let _ = blk.flush_sync();
-        }
-        let _ = self.pflash1.sync();
-        // 3. Notify Kosm-Bus and pvg-fwd that the VM is paused.
-        if let Some(ref kb) = self.kosm_bus {
-            kb.vm_state_change(false);
-        }
-        if let Some(ref pvg) = self.pvg_fwd {
-            pvg.vm_state_change(false);
-        }
-        Ok(())
-    }
-
-    fn cont(&self) -> Result<(), String> {
-        // 1. Resume all vCPUs and advance `vtimer_offset` for the paused interval.
-        self.vcpus.cont()?;
-        // 2. Strictly AFTER `vtimer_offset` is updated, resync pvg-fwd and Kosm-Bus clocks.
-        if let Some(ref pvg) = self.pvg_fwd {
-            pvg.vm_state_change(true);
-        }
-        if let Some(ref kb) = self.kosm_bus {
-            kb.vm_state_change(true);
-        }
-        Ok(())
-    }
-
-    fn powerdown(&self) -> Result<(), String> {
-        if let Some(ref ag) = self.acpi_ged {
-            ag.trigger_powerdown();
-        }
-        self.ged.trigger_powerdown();
-        Ok(())
-    }
-
-    fn reset(&self) -> Result<(), String> {
-        self.vcpus.request_shutdown(ExitReason::Reset);
-        Ok(())
-    }
-
-    fn quit(&self) {
-        self.vcpus.request_shutdown(ExitReason::Quit);
-    }
-
-    fn send_key(&self, qcode: &str) -> Result<(), String> {
-        self.input.send_key(qcode)
-    }
-
-    fn send_input(&self, events: &[VmmInputEvent]) -> Result<(), String> {
-        self.input.send_input(events)
-    }
-
-    fn block_stats(&self) -> BlockStats {
-        let mut wr = 0u64;
-        let mut rd = 0u64;
-        if let Some(ref nvme) = self.nvme_primary {
-            wr = nvme.wr_bytes();
-            rd = nvme.rd_bytes();
-        } else if let Some(primary) = self.blk_devices.first() {
-            wr = primary.wr_bytes();
-            rd = primary.rd_bytes();
-        }
-        let cd_rd = self.ahci.as_ref().map_or(0, |a| a.cd_rd_bytes());
-        BlockStats { hd_wr_bytes: wr, hd_rd_bytes: rd, cd_rd_bytes: cd_rd }
-    }
-
-    fn change_disc(&self, path: Option<&str>, force: bool) -> Result<(), String> {
-        let Some(ref ahci) = self.ahci else {
-            return Err("disc drive is not attached".to_string());
-        };
-        ahci.change_disc(0, path.map(Path::new), force)
-    }
-
-    fn change_disc_fd(&self, fd: OwnedFd, force: bool) -> Result<(), DiscError> {
-        let Some(ref ahci) = self.ahci else {
-            return Err(DiscError::Unsupported("disc drive is not attached".to_string()));
-        };
-        ahci.change_disc_fd(fd, force)
-    }
-
-    fn eject_disc(&self) -> Result<(), String> {
-        let Some(ref ahci) = self.ahci else {
-            return Err("disc drive is not attached".to_string());
-        };
-        ahci.eject_disc(0, false)
-    }
-
-    fn audio_mixer(&self, desired: Option<(u8, bool)>) -> Result<(u8, bool), String> {
-        if let Some(ref kb) = self.kosm_bus
-            && let Some(state) = kb.audio_mixer(desired)
-        {
-            return Ok(state);
-        }
-        let mut g = self.mixer.lock().unwrap();
-        if let Some((lvl, muted)) = desired {
-            *g = (lvl, muted);
-        }
-        Ok(*g)
-    }
-
-    fn accel_stats(&self) -> AccelStats {
-        self.vcpus.accel_stats()
-    }
-
-    fn tso_enabled(&self) -> bool {
-        self.vcpus.tso_enabled()
-    }
-
-    fn sandbox_status(&self) -> (&'static str, Vec<String>) {
-        match self.sandbox_report.get() {
-            Some(r) => (r.state, r.reasons.iter().map(|s| (*s).to_string()).collect()),
-            None => ("unknown", Vec::new()),
-        }
-    }
-}
 
 /// Assembled and runnable native ARM64 virtual machine.
 pub struct Machine;
@@ -509,8 +347,28 @@ impl Machine {
             )))?;
         }
 
-        // Optional AHCI 1.3.1 ATAPI CD-ROM controller (Port 0 = `--cdrom`, Port 1 = `--answer-disc`)
-        // attached strictly after permanent devices & extra disks so PCI topology never shifts.
+        // Optional xHCI 1.1 controller (USB HID Keyboard/Tablet + USB 3.0 BOT CD-ROM)
+        // or fallback AHCI 1.3.1 ATAPI CD-ROM controller (when `--xhci 0`).
+        let xhci = if let Some(xhci_bdf) = slot_plan.xhci_bdf {
+            let intx_intid = INTID_PCIE_INTA + (u32::from(xhci_bdf.dev) % 4);
+            let ctrl = Arc::new(
+                XhciPci::new(
+                    XhciConfig {
+                        bdf: xhci_bdf,
+                        intx_intid,
+                        cdrom: cfg.cdrom.clone(),
+                        answer_disc: cfg.answer_disc.clone(),
+                    },
+                    Arc::clone(&mem),
+                    Arc::clone(&gic),
+                )
+                .map_err(|e| format!("create xHCI controller: {e}"))?,
+            );
+            pci_bus.add_device(ctrl.clone())?;
+            Some(ctrl)
+        } else {
+            None
+        };
         let ahci = if let Some(ahci_bdf) = slot_plan.ahci_bdf {
             let mut ports = vec![cfg.cdrom.clone()];
             if cfg.answer_disc.is_some() {
@@ -532,7 +390,14 @@ impl Machine {
         };
 
         if let Some(order) = cfg.boot_order {
-            let cd_ofw = slot_plan.ahci_bdf.map(|bdf| ofw_pci_sata_path(bdf, 0));
+            let cd_ofw = if cfg.cdrom.is_some() {
+                slot_plan
+                    .xhci_bdf
+                    .map(|bdf| ofw_pci_usb_storage_path(bdf, 5))
+                    .or_else(|| slot_plan.ahci_bdf.map(|bdf| ofw_pci_sata_path(bdf, 0)))
+            } else {
+                None
+            };
             let hd_ofw = slot_plan.primary_disk_bdf.map(|bdf| {
                 let ctrl = cfg
                     .disks
@@ -751,9 +616,10 @@ impl Machine {
             nvme_extras: nvme_extras.clone(),
             blk_devices: blk_devices.clone(),
             ahci: ahci.clone(),
+            xhci: xhci.clone(),
             pvg_fwd: pvg_fwd.clone(),
             kosm_bus: kosm_bus.clone(),
-            input: MachineInputRouter::new(kosm_bus.clone(), Arc::clone(&pl011)),
+            input: MachineInputRouter::with_xhci(kosm_bus.clone(), xhci.clone(), Arc::clone(&pl011)),
             mixer: Mutex::new((cfg.audio_volume, cfg.audio_muted)),
             sandbox_report: Arc::clone(&sandbox_report),
         });
@@ -829,6 +695,7 @@ impl Machine {
 
         // Drop PCIe & platform devices (unmapping BAR 2/4 and joining helper threads) before unmapping RAM.
         drop(ahci);
+        drop(xhci);
         drop(nvme_extras);
         drop(nvme_primary);
         drop(pvg_fwd);
@@ -898,78 +765,4 @@ fn collect_strict_unlink_paths(
         }
     }
     paths
-}
-
-struct SignalWatcher {
-    write_fd: OwnedFd,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl SignalWatcher {
-    fn install(vcpus: Arc<VcpuManager>) -> Option<Self> {
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: valid 2-int array.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        // SAFETY: descriptors came from `pipe()`.
-        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        unsafe {
-            let flags = libc::fcntl(write_fd.as_raw_fd(), libc::F_GETFL);
-            libc::fcntl(write_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-            libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(write_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-        let thread = thread::Builder::new()
-            .name("signal-watch".into())
-            .spawn(move || {
-                let mut byte = [0u8; 1];
-                loop {
-                    // SAFETY: blocking read of 1 byte on owned read_fd.
-                    let n = unsafe { libc::read(read_fd.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
-                    if n < 0 {
-                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        break;
-                    }
-                    if n == 0 || byte[0] == 2 {
-                        // Normal shutdown sentinel.
-                        break;
-                    }
-                    // Byte 1 = SIGTERM/SIGINT received -> clean VM quit.
-                    vcpus.request_shutdown(ExitReason::Quit);
-                    break;
-                }
-            })
-            .ok()?;
-
-        // Publish pipe fd and install handlers strictly AFTER thread spawn succeeds so a
-        // failed spawn can never leave a closed fd published in `SIGNAL_PIPE_WR`.
-        SIGNAL_PIPE_WR.store(write_fd.as_raw_fd(), Ordering::Release);
-        // SAFETY: `handle_termination_signal` only calls async-signal-safe `write(2)`.
-        unsafe {
-            libc::signal(libc::SIGTERM, handle_termination_signal as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGINT, handle_termination_signal as *const () as libc::sighandler_t);
-        }
-
-        Some(Self { write_fd, thread: Some(thread) })
-    }
-}
-
-impl Drop for SignalWatcher {
-    fn drop(&mut self) {
-        SIGNAL_PIPE_WR.store(-1, Ordering::Release);
-        unsafe {
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-        }
-        let sentinel = [2u8; 1];
-        // SAFETY: non-blocking write to wake the watcher thread with sentinel 2.
-        let _ = unsafe { libc::write(self.write_fd.as_raw_fd(), sentinel.as_ptr().cast(), 1) };
-        if let Some(h) = self.thread.take() {
-            let _ = h.join();
-        }
-    }
 }

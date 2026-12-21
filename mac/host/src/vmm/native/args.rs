@@ -265,6 +265,9 @@ pub(crate) fn command_args_with_env(
     if launch.installer.is_some() && launch.installer_boot.is_none() {
         push("--boot-order", "cd,hd".to_owned());
     }
+    if windows || launch.installer.is_some() || launch.disc.is_some() || launch.answer_disc.is_some() {
+        push("--xhci", "1".to_owned());
+    }
     if let Some(boot) = &launch.installer_boot {
         push("--kernel", boot.kernel.display().to_string());
         push("--initrd", boot.initrd.display().to_string());

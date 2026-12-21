@@ -114,25 +114,53 @@ pub(super) struct PrdtEntry {
 
 /// Outcome of writing data into guest memory across a command's PRDT.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum PrdtError {
+pub(crate) enum PrdtError {
     /// Guest PRDT entry pointed outside valid RAM or overflowed GPA arithmetic.
     HostBusDataError,
 }
 
 /// Streaming writer that scatters device-to-host bytes across a bounded list of validated
-/// AHCI PRDT entries without allocating guest-controlled buffers.
-pub(super) struct PrdtWriter<'a> {
-    mem: &'a GuestMemory,
-    entries: [PrdtEntry; MAX_PRDT_ENTRIES],
-    entry_count: usize,
-    cur_idx: usize,
-    cur_off: usize,
+/// AHCI PRDT entries or an in-memory buffer (used by USB BOT Mass Storage) without allocating
+/// unbounded guest-controlled buffers.
+pub(crate) struct PrdtWriter<'a> {
+    target: PrdtTarget<'a>,
     bytes_written: usize,
     transfer_cap: usize,
     saw_interrupt: bool,
 }
 
+enum PrdtTarget<'a> {
+    Dma {
+        mem: &'a GuestMemory,
+        entries: Box<[PrdtEntry; MAX_PRDT_ENTRIES]>,
+        entry_count: usize,
+        cur_idx: usize,
+        cur_off: usize,
+    },
+    Buffer {
+        out: Vec<u8>,
+    },
+}
+
 impl<'a> PrdtWriter<'a> {
+    /// Construct an in-memory writer capped at `cap` bytes (clamped to [`MAX_ATAPI_TRANSFER_BYTES`]).
+    pub(crate) fn buffer(cap: usize) -> Self {
+        Self {
+            target: PrdtTarget::Buffer { out: Vec::new() },
+            bytes_written: 0,
+            transfer_cap: cap.min(MAX_ATAPI_TRANSFER_BYTES),
+            saw_interrupt: false,
+        }
+    }
+
+    /// Consume an in-memory writer and return its collected response bytes.
+    pub(crate) fn into_buffer(self) -> Vec<u8> {
+        match self.target {
+            PrdtTarget::Buffer { out } => out,
+            PrdtTarget::Dma { .. } => Vec::new(),
+        }
+    }
+
     /// Parse and validate `prdtl` PRDT entries from `ctba + 0x80` in guest memory.
     ///
     /// Returns `None` if `prdtl > MAX_PRDT_ENTRIES` or if any PRDT descriptor address overflows
@@ -159,56 +187,72 @@ impl<'a> PrdtWriter<'a> {
             *slot = PrdtEntry { dba, byte_count, interrupt };
         }
         Some(Self {
-            mem,
-            entries,
-            entry_count: count,
-            cur_idx: 0,
-            cur_off: 0,
+            target: PrdtTarget::Dma {
+                mem,
+                entries: Box::new(entries),
+                entry_count: count,
+                cur_idx: 0,
+                cur_off: 0,
+            },
             bytes_written: 0,
             transfer_cap: MAX_ATAPI_TRANSFER_BYTES,
             saw_interrupt: false,
         })
     }
 
-    /// Write `data` into consecutive PRDT descriptors, stopping cleanly if the PRDT runs out
-    /// of space or reaches [`MAX_ATAPI_TRANSFER_BYTES`].
-    pub(super) fn write(&mut self, data: &[u8]) -> Result<usize, PrdtError> {
-        let mut src_off = 0usize;
-        while src_off < data.len() && self.cur_idx < self.entry_count {
-            let cap_rem = self.transfer_cap.saturating_sub(self.bytes_written);
-            if cap_rem == 0 {
-                break;
+    /// Write `data` into consecutive PRDT descriptors (or in-memory buffer), stopping cleanly if
+    /// capacity runs out or reaches [`MAX_ATAPI_TRANSFER_BYTES`].
+    pub(crate) fn write(&mut self, data: &[u8]) -> Result<usize, PrdtError> {
+        let cap_rem = self.transfer_cap.saturating_sub(self.bytes_written);
+        if cap_rem == 0 {
+            return Ok(0);
+        }
+        match &mut self.target {
+            PrdtTarget::Buffer { out } => {
+                let n = data.len().min(cap_rem);
+                out.extend_from_slice(&data[..n]);
+                self.bytes_written += n;
+                Ok(n)
             }
-            let entry = self.entries[self.cur_idx];
-            let entry_rem = entry.byte_count.saturating_sub(self.cur_off);
-            if entry_rem == 0 {
-                self.cur_idx += 1;
-                self.cur_off = 0;
-                continue;
-            }
-            let n = (data.len() - src_off).min(entry_rem).min(cap_rem);
-            let gpa = entry
-                .dba
-                .checked_add(u64::try_from(self.cur_off).map_err(|_| PrdtError::HostBusDataError)?)
-                .ok_or(PrdtError::HostBusDataError)?;
-            // Also verify end address does not wrap u64.
-            let _end = gpa
-                .checked_add(u64::try_from(n).map_err(|_| PrdtError::HostBusDataError)?)
-                .ok_or(PrdtError::HostBusDataError)?;
-            self.mem.write_bytes(gpa, &data[src_off..src_off + n]).ok_or(PrdtError::HostBusDataError)?;
+            PrdtTarget::Dma { mem, entries, entry_count, cur_idx, cur_off } => {
+                let mut src_off = 0usize;
+                while src_off < data.len() && *cur_idx < *entry_count {
+                    let cap_rem = self.transfer_cap.saturating_sub(self.bytes_written);
+                    if cap_rem == 0 {
+                        break;
+                    }
+                    let entry = entries[*cur_idx];
+                    let entry_rem = entry.byte_count.saturating_sub(*cur_off);
+                    if entry_rem == 0 {
+                        *cur_idx += 1;
+                        *cur_off = 0;
+                        continue;
+                    }
+                    let n = (data.len() - src_off).min(entry_rem).min(cap_rem);
+                    let gpa = entry
+                        .dba
+                        .checked_add(u64::try_from(*cur_off).map_err(|_| PrdtError::HostBusDataError)?)
+                        .ok_or(PrdtError::HostBusDataError)?;
+                    // Also verify end address does not wrap u64.
+                    let _end = gpa
+                        .checked_add(u64::try_from(n).map_err(|_| PrdtError::HostBusDataError)?)
+                        .ok_or(PrdtError::HostBusDataError)?;
+                    mem.write_bytes(gpa, &data[src_off..src_off + n]).ok_or(PrdtError::HostBusDataError)?;
 
-            src_off += n;
-            self.cur_off += n;
-            self.bytes_written += n;
-            if self.cur_off >= entry.byte_count {
-                if entry.interrupt {
-                    self.saw_interrupt = true;
+                    src_off += n;
+                    *cur_off += n;
+                    self.bytes_written += n;
+                    if *cur_off >= entry.byte_count {
+                        if entry.interrupt {
+                            self.saw_interrupt = true;
+                        }
+                        *cur_idx += 1;
+                        *cur_off = 0;
+                    }
                 }
-                self.cur_idx += 1;
-                self.cur_off = 0;
+                Ok(src_off)
             }
         }
-        Ok(src_off)
     }
 
     /// Total bytes written across all PRDT descriptors so far (`PRDBC`).
@@ -220,17 +264,22 @@ impl<'a> PrdtWriter<'a> {
     /// Remaining byte capacity in the PRDT bounded by [`MAX_ATAPI_TRANSFER_BYTES`].
     pub(super) fn remaining_capacity(&self) -> usize {
         let cap_rem = self.transfer_cap.saturating_sub(self.bytes_written);
-        if cap_rem == 0 || self.cur_idx >= self.entry_count {
-            return 0;
-        }
-        let mut total = self.entries[self.cur_idx].byte_count.saturating_sub(self.cur_off);
-        for entry in &self.entries[self.cur_idx + 1..self.entry_count] {
-            total = total.saturating_add(entry.byte_count);
-            if total >= cap_rem {
-                return cap_rem;
+        match &self.target {
+            PrdtTarget::Buffer { .. } => cap_rem,
+            PrdtTarget::Dma { entries, entry_count, cur_idx, cur_off, .. } => {
+                if cap_rem == 0 || *cur_idx >= *entry_count {
+                    return 0;
+                }
+                let mut total = entries[*cur_idx].byte_count.saturating_sub(*cur_off);
+                for entry in &entries[*cur_idx + 1..*entry_count] {
+                    total = total.saturating_add(entry.byte_count);
+                    if total >= cap_rem {
+                        return cap_rem;
+                    }
+                }
+                total.min(cap_rem)
             }
         }
-        total.min(cap_rem)
     }
 
     /// Whether any completed PRDT descriptor had the Interrupt-on-Completion (`I`) bit set.
@@ -241,13 +290,23 @@ impl<'a> PrdtWriter<'a> {
 
     /// Snapshot the validated PRDT entries into an owned, `Send` cursor for offloaded async DMA.
     pub(super) fn into_owned(self) -> OwnedPrdt {
-        OwnedPrdt {
-            entries: self.entries[..self.entry_count].to_vec(),
-            cur_idx: self.cur_idx,
-            cur_off: self.cur_off,
-            bytes_written: self.bytes_written,
-            transfer_cap: self.transfer_cap,
-            saw_interrupt: self.saw_interrupt,
+        match self.target {
+            PrdtTarget::Dma { entries, entry_count, cur_idx, cur_off, .. } => OwnedPrdt {
+                entries: entries[..entry_count].to_vec(),
+                cur_idx,
+                cur_off,
+                bytes_written: self.bytes_written,
+                transfer_cap: self.transfer_cap,
+                saw_interrupt: self.saw_interrupt,
+            },
+            PrdtTarget::Buffer { .. } => OwnedPrdt {
+                entries: Vec::new(),
+                cur_idx: 0,
+                cur_off: 0,
+                bytes_written: self.bytes_written,
+                transfer_cap: self.transfer_cap,
+                saw_interrupt: false,
+            },
         }
     }
 }

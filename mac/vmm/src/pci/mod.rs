@@ -11,6 +11,7 @@ pub mod msi;
 pub mod msix;
 pub mod nvme;
 pub mod pvg_fwd;
+pub mod xhci;
 
 pub use ahci::{AhciConfig, AhciPci, CdromMedia};
 pub use bus::{
@@ -22,6 +23,7 @@ pub use kosm_bus::{KosmBusPci, KosmBusPciConfig, parse_kosm_bus_services, parse_
 pub use msix::MsixState;
 pub use nvme::{NvmePci, NvmePciConfig};
 pub use pvg_fwd::{PvgFwdConfig, PvgFwdPci};
+pub use xhci::{XhciConfig, XhciPci};
 
 /// Read `size` (`1`, `2`, `4`, or `8`) little-endian bytes from `buf` at `offset`, zero-padded on OOB.
 #[inline]

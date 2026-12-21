@@ -214,10 +214,6 @@ impl VmmRoutingContext {
             Some(
                 "non-linux/windows guests default to qemu in auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
             )
-        } else if self.needs_uefi_cdrom_boot {
-            Some(
-                "UEFI CD-ROM boot requires QEMU (standard edk2-aarch64-code.fd lacks an AHCI/SATA DXE driver)",
-            )
         } else if self.has_usb_host {
             Some("host USB passthrough requires qemu")
         } else if self.is_bridged_net {

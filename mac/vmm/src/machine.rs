@@ -4,6 +4,8 @@
 //! control server, `SIGTERM`/`SIGINT` handling, and clean shutdown teardown.
 
 mod cli;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod control_target;
 mod input;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod runtime;
@@ -133,6 +135,7 @@ pub struct MachineConfig {
     pub disks: Vec<DiskSpec>,
     pub cdrom: Option<PathBuf>,
     pub answer_disc: Option<PathBuf>,
+    pub xhci: Option<bool>,
     pub boot_order: Option<BootOrder>,
     pub kernel: Option<PathBuf>,
     pub initrd: Option<PathBuf>,
@@ -199,6 +202,7 @@ impl Default for MachineConfig {
             disks: Vec::new(),
             cdrom: None,
             answer_disc: None,
+            xhci: None,
             boot_order: None,
             kernel: None,
             initrd: None,
@@ -256,6 +260,13 @@ impl MachineConfig {
     /// Parsed Kosm-Bus service bitmask (`0` when `--kosm-bus` is unset).
     pub fn kosm_bus_service_mask(&self) -> u32 {
         self.kosm_bus.as_deref().and_then(|spec| crate::pci::parse_kosm_bus_services(spec).ok()).unwrap_or(0)
+    }
+
+    /// Whether the xHCI 1.1 controller (`qemu-xhci`) should be attached.
+    /// Defaults to `true` whenever `--cdrom` or `--answer-disc` is present (so stock EDK2 can
+    /// boot ISOs over USB Mass Storage), unless explicitly disabled with `--xhci 0`.
+    pub fn xhci_active(&self) -> bool {
+        self.xhci.unwrap_or(self.cdrom.is_some() || self.answer_disc.is_some())
     }
 
     /// Whether `net` is enabled in `--kosm-bus` (omitting `virtio-net-pci` at `00:01.0`).
@@ -451,6 +462,7 @@ pub(crate) struct PciSlotPlan {
     pub balloon_bdf: Option<PciBdf>,
     pub extra_disk_bdfs: Vec<PciBdf>,
     pub ahci_bdf: Option<PciBdf>,
+    pub xhci_bdf: Option<PciBdf>,
     pub pvg_slot: u8,
 }
 
@@ -500,9 +512,15 @@ impl PciSlotPlan {
             extra_disk_bdfs.push(alloc_from(&mut used_mask, 6, "too many --disk devices for PCI bus 0")?);
         }
 
-        // Attach temporary/removable AHCI CD-ROM controller strictly AFTER permanent devices
+        // Attach temporary/removable CD-ROM/USB controller strictly AFTER permanent devices
         // and extra disks so GPU and disk PCI device instances never shift.
-        let ahci_bdf = if cfg.cdrom.is_some() || cfg.answer_disc.is_some() {
+        let use_xhci = cfg.xhci_active();
+        let xhci_bdf = if use_xhci {
+            Some(alloc_from(&mut used_mask, 6, "no free PCI bus 0 slot for xHCI controller")?)
+        } else {
+            None
+        };
+        let ahci_bdf = if !use_xhci && (cfg.cdrom.is_some() || cfg.answer_disc.is_some()) {
             Some(alloc_from(&mut used_mask, 6, "no free PCI bus 0 slot for AHCI CD-ROM controller")?)
         } else {
             None
@@ -516,6 +534,7 @@ impl PciSlotPlan {
             balloon_bdf,
             extra_disk_bdfs,
             ahci_bdf,
+            xhci_bdf,
             pvg_slot: cfg.pvg_slot,
         })
     }

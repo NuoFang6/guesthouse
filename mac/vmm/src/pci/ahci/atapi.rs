@@ -73,7 +73,7 @@ pub(super) enum MediaEvent {
 
 /// Execution outcome of a single ATAPI `PACKET` command.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum AtapiOutcome {
+pub(crate) enum AtapiOutcome {
     /// SCSI GOOD completion; PRDT holds the transferred response bytes.
     Good,
     /// SCSI CHECK CONDITION with the given 4-bit Sense Key (`error = sk << 4`).
@@ -83,21 +83,21 @@ pub(super) enum AtapiOutcome {
 }
 
 /// Validated ATAPI sector read ready to run off the vCPU MMIO thread on the AHCI worker.
-pub(super) struct PreparedRead {
-    pub(super) media: Arc<CdromMedia>,
-    pub(super) byte_offset: u64,
-    pub(super) target_bytes: usize,
+pub(crate) struct PreparedRead {
+    pub(crate) media: Arc<CdromMedia>,
+    pub(crate) byte_offset: u64,
+    pub(crate) target_bytes: usize,
 }
 
 /// Immediate or offloaded result of starting an ATAPI `PACKET` command.
-pub(super) enum AtapiExec {
+pub(crate) enum AtapiExec {
     Done(AtapiOutcome),
     AsyncRead(PreparedRead),
 }
 
 /// Completion status returned by the AHCI worker after executing a [`PreparedRead`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum AsyncReadOutcome {
+pub(crate) enum AsyncReadOutcome {
     Good,
     MediumReadError,
     HostBusDataError,
@@ -107,7 +107,7 @@ pub(super) enum AsyncReadOutcome {
 // Per-Port ATAPI Logical Unit State
 // ---------------------------------------------------------------------------
 
-pub(super) struct AtapiState {
+pub(crate) struct AtapiState {
     port_idx: usize,
     media: Option<Arc<CdromMedia>>,
     sense: SenseData,
@@ -117,7 +117,7 @@ pub(super) struct AtapiState {
 }
 
 impl AtapiState {
-    pub(super) fn new(port_idx: usize, media: Option<CdromMedia>) -> Self {
+    pub(crate) fn new(port_idx: usize, media: Option<CdromMedia>) -> Self {
         Self {
             port_idx,
             media: media.map(Arc::new),
@@ -130,7 +130,7 @@ impl AtapiState {
 
     /// Reset transient ATAPI state on HBA reset / COMRESET / PCI reset while keeping
     /// the physically mounted medium intact.
-    pub(super) fn reset_transport(&mut self) {
+    pub(crate) fn reset_transport(&mut self) {
         self.sense = SENSE_NONE;
         self.unit_attention = None;
         self.media_event = MediaEvent::NoChange;
@@ -144,7 +144,7 @@ impl AtapiState {
     }
 
     #[inline]
-    pub(super) const fn is_tray_locked(&self) -> bool {
+    pub(crate) fn is_tray_locked(&self) -> bool {
         self.tray_locked
     }
 
@@ -163,7 +163,7 @@ impl AtapiState {
     }
 
     /// Swap or eject the mounted medium (called by `AhciPci::change_disc` / `eject_disc`).
-    pub(super) fn swap_media(&mut self, new_media: Option<CdromMedia>, force: bool) {
+    pub(crate) fn swap_media(&mut self, new_media: Option<CdromMedia>, force: bool) {
         let inserted = new_media.is_some();
         self.media = new_media.map(Arc::new);
         if force {
@@ -174,7 +174,7 @@ impl AtapiState {
     }
 
     /// Finalize sense state for a completed offloaded ATAPI sector read.
-    pub(super) fn finish_async_read(&mut self, outcome: AsyncReadOutcome) -> AtapiOutcome {
+    pub(crate) fn finish_async_read(&mut self, outcome: AsyncReadOutcome) -> AtapiOutcome {
         match outcome {
             AsyncReadOutcome::Good => {
                 self.sense = SENSE_NONE;
@@ -210,7 +210,7 @@ impl AtapiState {
     ///
     /// Small control/metadata CDBs complete synchronously; non-zero validated `READ(10)` /
     /// `READ(12)` sector reads return [`AtapiExec::AsyncRead`] to run on the AHCI worker thread.
-    pub(super) fn execute(&mut self, cdb: &[u8; 12], prdt: &mut PrdtWriter<'_>) -> AtapiExec {
+    pub(crate) fn execute(&mut self, cdb: &[u8; 12], prdt: &mut PrdtWriter<'_>) -> AtapiExec {
         match cdb[0] {
             SCSI_TEST_UNIT_READY => AtapiExec::Done(self.cmd_test_unit_ready()),
             SCSI_REQUEST_SENSE => AtapiExec::Done(self.cmd_request_sense(cdb, prdt)),

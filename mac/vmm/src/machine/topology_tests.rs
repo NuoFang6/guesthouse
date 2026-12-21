@@ -480,8 +480,17 @@ fn wave3b_cli_flags_ahci_slot_plan_bootorder_and_supervisor_validation() {
     assert_eq!(cfg.answer_disc.as_deref(), Some(iso1.as_path()));
     assert_eq!(cfg.boot_order, Some(BootOrder::CdHd));
 
-    // AHCI must sit AFTER permanent devices + extra disks and never collide with Windows pvg_slot=0x06.
-    let plan = PciSlotPlan::from_config(&cfg).unwrap();
+    // xHCI (or AHCI with --xhci 0) must sit AFTER permanent devices + extra disks and never collide with Windows pvg_slot=0x06.
+    let default_plan = PciSlotPlan::from_config(&cfg).unwrap();
+    assert_eq!(default_plan.pvg_slot, 6);
+    assert_eq!(default_plan.primary_disk_bdf, Some(PciBdf::new(0, 2, 0)));
+    assert_eq!(default_plan.extra_disk_bdfs, vec![PciBdf::new(0, 7, 0)]);
+    assert_eq!(default_plan.xhci_bdf, Some(PciBdf::new(0, 8, 0)));
+    assert_eq!(default_plan.ahci_bdf, None);
+
+    let mut ahci_cfg = cfg.clone();
+    ahci_cfg.xhci = Some(false);
+    let plan = PciSlotPlan::from_config(&ahci_cfg).unwrap();
     assert_eq!(plan.pvg_slot, 6);
     assert_eq!(plan.primary_disk_bdf, Some(PciBdf::new(0, 2, 0)));
     assert_eq!(plan.extra_disk_bdfs, vec![PciBdf::new(0, 7, 0)]);

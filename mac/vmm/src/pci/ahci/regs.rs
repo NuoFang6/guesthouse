@@ -43,7 +43,7 @@ pub(super) const MAX_AHCI_PORTS: usize = 6;
 /// Maximum PRDT entries accepted per command header.
 pub(super) const MAX_PRDT_ENTRIES: usize = 256;
 /// Maximum ATAPI data transfer size accepted per command (4 MiB).
-pub(super) const MAX_ATAPI_TRANSFER_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_ATAPI_TRANSFER_BYTES: usize = 4 * 1024 * 1024;
 /// Bounded streaming chunk size for ISO reads into guest PRDT memory (64 KiB).
 pub(super) const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// CD/DVD-ROM logical sector size in bytes.

@@ -10,7 +10,7 @@ use guesthouse_kosm_bus_proto::KosmInputEvent;
 
 use crate::control::qcode_to_evdev;
 use crate::devices::pl011::{Pl011, uefi_evdev_to_bytes, uefi_qcode_to_bytes};
-use crate::pci::KosmBusPci;
+use crate::pci::{KosmBusPci, XhciPci};
 use crate::traits::VmmInputEvent;
 
 const KOSM_INPUT_FLAG_SYNC: u8 = 1 << 0;
@@ -25,15 +25,26 @@ const KOSM_INPUT_KIND_WHEEL: u8 = 5;
 const KOSM_INPUT_KIND_POINTER_TARGET: u8 = 6;
 const KOSM_INPUT_KIND_SYNC: u8 = 7;
 
-/// Routes `vmm.sock` `send_key` / `send_input` calls to Kosm-Input BAR 4 SHM or PL011 RX.
+/// Routes `vmm.sock` `send_key` / `send_input` calls to Kosm-Input BAR 4 SHM, xHCI USB HID,
+/// or PL011 RX.
 pub(crate) struct MachineInputRouter {
     kosm_bus: Option<Arc<KosmBusPci>>,
+    xhci: Option<Arc<XhciPci>>,
     pl011: Arc<Pl011>,
 }
 
 impl MachineInputRouter {
+    #[cfg(test)]
     pub(crate) fn new(kosm_bus: Option<Arc<KosmBusPci>>, pl011: Arc<Pl011>) -> Self {
-        Self { kosm_bus, pl011 }
+        Self { kosm_bus, xhci: None, pl011 }
+    }
+
+    pub(crate) fn with_xhci(
+        kosm_bus: Option<Arc<KosmBusPci>>,
+        xhci: Option<Arc<XhciPci>>,
+        pl011: Arc<Pl011>,
+    ) -> Self {
+        Self { kosm_bus, xhci, pl011 }
     }
 
     pub(crate) fn send_key(&self, qcode: &str) -> Result<(), String> {
@@ -68,7 +79,15 @@ impl MachineInputRouter {
             return Ok(());
         }
 
-        // Pre-OS UEFI boot (or Kosm-Input absent): route common boot/ASCII keys to PL011 RX.
+        // Pre-OS UEFI / WinPE / pre-0.4.0 Windows: use xHCI USB HID keyboard if configured.
+        if let Some(ref xhci) = self.xhci
+            && xhci.has_keyboard_ready()
+        {
+            xhci.inject_key(evdev);
+            return Ok(());
+        }
+
+        // Pre-OS UEFI boot (or USB/Kosm-Input absent): route common boot/ASCII keys to PL011 RX.
         if let Some(bytes) = uefi_qcode_to_bytes(qcode) {
             self.pl011.inject_rx(bytes);
         }
@@ -95,6 +114,13 @@ impl MachineInputRouter {
                 return Ok(());
             }
 
+            // Pre-OS UEFI / WinPE: prefer xHCI USB HID keyboard/tablet when configured.
+            if let Some(ref xhci) = self.xhci
+                && xhci.inject_input(events)
+            {
+                return Ok(());
+            }
+
             // Pre-OS UEFI boot: deliver key-down events to PL011 without leaving stale events
             // queued in `kosm-input.shm` for the OS to replay later.
             for &ev in events {
@@ -104,6 +130,12 @@ impl MachineInputRouter {
                     self.pl011.inject_rx(bytes);
                 }
             }
+            return Ok(());
+        }
+
+        if let Some(ref xhci) = self.xhci
+            && xhci.inject_input(events)
+        {
             return Ok(());
         }
 

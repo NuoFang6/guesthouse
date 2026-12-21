@@ -88,6 +88,10 @@ impl MachineConfig {
                 "--answer-disc" => {
                     cfg.answer_disc = Some(PathBuf::from(next_val("--answer-disc", &mut iter)?))
                 }
+                "--xhci" => {
+                    let v = next_val("--xhci", &mut iter)?;
+                    cfg.xhci = Some(parse_bool_flag("--xhci", &v)?);
+                }
                 "--boot-order" => {
                     let v = next_val("--boot-order", &mut iter)?;
                     cfg.boot_order = Some(BootOrder::parse(&v)?);
@@ -423,8 +427,9 @@ Options:
   --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd)
   --disk <path>                   Raw disk image (repeatable; first is primary boot disk)
   --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\"} (repeatable)
-  --cdrom <path>                  Attach AHCI ATAPI CD-ROM ISO on port 0 (live-swappable via vmm.sock)
-  --answer-disc <path>            Attach secondary AHCI ATAPI answer ISO on port 1
+  --cdrom <path>                  Attach USB 3.0 CD-ROM ISO on xHCI port 5 (or AHCI with --xhci 0)
+  --answer-disc <path>            Attach secondary answer ISO on xHCI port 6 (or AHCI with --xhci 0)
+  --xhci <0|1>                    Attach xHCI 1.1 controller with USB HID + CD-ROM (default: 1 with CD-ROM)
   --boot-order <cd,hd|hd,cd>      Expose UEFI fw_cfg bootorder prioritizing CD-ROM or primary disk
   --kernel <path>                 Direct-boot ARM64 Linux kernel image via fw_cfg
   --initrd <path>                 Initrd image paired with --kernel via fw_cfg

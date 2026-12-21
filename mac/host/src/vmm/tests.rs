@@ -440,17 +440,17 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
     ] {
         let iso_ctx = VmmRoutingContext::from_launch(&uefi_iso_launch, true, false);
         assert!(iso_ctx.needs_uefi_cdrom_boot);
-        assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &iso_ctx), Ok(VmmKind::Qemu));
-        let reason = iso_ctx.auto_fallback_reason().expect("expected UEFI CD-ROM fallback reason");
-        assert!(reason.contains("AHCI/SATA"), "{reason}");
+        // xHCI USB 3.0 BOT CD-ROM enables native UEFI ISO boot without QEMU.
         assert_eq!(
-            resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &iso_ctx),
+            resolve_vmm_decision_with_env(VmmPreference::Auto, None, &iso_ctx),
             Ok(VmmKind::GuesthouseVmm)
         );
+        assert_eq!(iso_ctx.auto_fallback_reason(), None);
         let confined = VmmRoutingContext { require_confinement: true, ..iso_ctx };
-        let err = resolve_vmm_decision_with_env(VmmPreference::Auto, None, &confined)
-            .expect_err("require_confinement must refuse unconfined QEMU fallback for UEFI ISO");
-        assert!(err.contains("AHCI/SATA"), "{err}");
+        assert_eq!(
+            resolve_vmm_decision_with_env(VmmPreference::Auto, None, &confined),
+            Ok(VmmKind::GuesthouseVmm)
+        );
     }
 
     // Remaining Auto disqualifiers on Linux: USB host passthrough and missing native binary -> QEMU.

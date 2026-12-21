@@ -492,6 +492,12 @@ pub fn ofw_pci_virtio_blk_path(bdf: PciBdf) -> String {
     format!("/pci@i0cf8/scsi@{}/disk@0,0", format_pci_slot(bdf))
 }
 
+/// Format an OpenFirmware PCI xHCI USB Mass Storage device path matching EDK2 `QemuBootOrderLib`
+/// (`USB(port - 1, 0)`).
+pub fn ofw_pci_usb_storage_path(bdf: PciBdf, port: u8) -> String {
+    format!("/pci@i0cf8/usb@{}/storage@{:x}/disk@0,0", format_pci_slot(bdf), port)
+}
+
 impl MmioDevice for FwCfg {
     fn read(&self, offset: u64, size: usize) -> u64 {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());

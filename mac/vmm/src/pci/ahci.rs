@@ -3,10 +3,10 @@
 //! CD/DVD-ROM ports supporting EDK2 `ArmVirtQemu`, Linux (`ahci` + `sr_mod`), and Windows 11
 //! ARM64 (`storahci.sys` + `cdrom.sys`).
 
-mod atapi;
-mod media;
+pub(crate) mod atapi;
+pub(crate) mod media;
 mod port;
-mod regs;
+pub(crate) mod regs;
 mod worker;
 
 use std::io;
