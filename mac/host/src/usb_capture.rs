@@ -1,56 +1,43 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
-//! Hot-plug a viewer capture device and send media over its private Unix stream.
-//! QMP is used only while plugging or unplugging, never for media buffers.
+//! Stream viewer capture media over private native Unix sockets (`mic.sock`, `camera.sock`).
 
-use crate::{control, into_c_string, machines_ffi::text, store};
-use serde_json::json;
+use crate::{into_c_string, machines_ffi::text, store};
 use std::ffi::c_char;
-use std::fs::{File, OpenOptions, Permissions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::thread;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 struct Device {
     name: &'static str,
-    model: &'static str,
-    id: &'static str,
-    channel: &'static str,
     lock_file: &'static str,
     write_timeout: Duration,
-    native_socket: Option<&'static str>,
+    native_socket: &'static str,
 }
 
 const MICROPHONE: Device = Device {
     name: "microphone",
-    model: "guesthouse-usb-mic",
-    id: "gh-viewer-mic",
-    channel: "gh-viewer-mic-pcm",
     lock_file: "screen-mic.lock",
     write_timeout: Duration::from_millis(100),
-    native_socket: Some("mic.sock"),
+    native_socket: "mic.sock",
 };
 const CAMERA: Device = Device {
     name: "camera",
-    model: "guesthouse-usb-camera",
-    id: "gh-viewer-camera",
-    channel: "gh-viewer-camera-yuy2",
     lock_file: "screen-camera.lock",
     write_timeout: Duration::from_millis(250),
-    native_socket: Some("camera.sock"),
+    native_socket: "camera.sock",
 };
 const CAMERA_FRAME_BYTES: usize = 640 * 480 * 2;
 
 pub struct CaptureLink {
     stream: UnixStream,
-    qmp: Option<PathBuf>,
     device: Device,
-    // Released by the kernel on exit. Only its owner may replace stale QMP objects.
+    // Released by the kernel on exit.
     _lock: File,
 }
 
@@ -331,29 +318,7 @@ fn open_native_socket(sock_path: &Path, device: Device, lock: File) -> Result<Ca
     verify_peer_code_identity(stream.as_raw_fd(), my_uid)?;
     set_sock_nosigpipe(stream.as_raw_fd()).map_err(io)?;
     stream.set_write_timeout(Some(device.write_timeout)).map_err(io)?;
-    Ok(CaptureLink { stream, qmp: None, device, _lock: lock })
-}
-
-fn remove_objects(session: &mut control::Session, device: Device) -> io::Result<()> {
-    let devices = session.call("qom-list", Some(json!({"path": "/machine/peripheral"})))?;
-    if devices.as_array().is_some_and(|ds| ds.iter().any(|d| d["name"] == device.id)) {
-        session.call("device_del", Some(json!({"id": device.id})))?;
-    }
-    let channels = session.call("query-chardev", None)?;
-    if channels.as_array().is_some_and(|cs| cs.iter().any(|c| c["label"] == device.channel)) {
-        // USB unplug may finish asynchronously. QEMU releases the backend afterwards.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            match session.call("chardev-remove", Some(json!({"id": device.channel}))) {
-                Ok(_) => break,
-                Err(e) if Instant::now() < deadline && e.to_string().contains("busy") => {
-                    thread::sleep(Duration::from_millis(25));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    Ok(())
+    Ok(CaptureLink { stream, device, _lock: lock })
 }
 
 impl CaptureLink {
@@ -371,72 +336,11 @@ impl CaptureLink {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(format!("Another viewer has the {} for this machine.", device.name));
         }
-
-        if crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm {
-            return match device.native_socket {
-                Some(sock_name) => open_native_socket(&run.join(sock_name), device, lock),
-                None => Err(format!(
-                    "USB {} passthrough requires QEMU. Set this machine's VMM to qemu to use it.",
-                    device.name
-                )),
-            };
-        }
-
-        // /tmp keeps sun_path short even if the machine folder's name is very long.
-        let private = tempfile::Builder::new()
-            .prefix("guesthouse-capture-")
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")
-            .map_err(io)?;
-        let path = private.path().join("media");
-        let listener = UnixListener::bind(&path).map_err(io)?;
-        listener.set_nonblocking(true).map_err(io)?;
-        let qmp = run.join("qmp.sock");
-        let mut session =
-            control::Session::open(&qmp).map_err(|e| format!("Cannot reach the running machine: {e}"))?;
-        if session.call("device-list-properties", Some(json!({"typename": device.model}))).is_err() {
-            return Err(format!(
-                "This running VM has no USB {} support. Start it again with the updated Guesthouse.",
-                device.name
-            ));
-        }
-        remove_objects(&mut session, device).map_err(io)?;
-        let setup = (|| -> Result<UnixStream, String> {
-            session
-                .call(
-                    "chardev-add",
-                    Some(json!({
-                        "id": device.channel, "backend": {"type":"socket", "data":{
-                            "addr":{"type":"unix","data":{"path":path}}, "server":false
-                        }}
-                    })),
-                )
-                .map_err(io)?;
-            // With reconnect disabled QEMU's connect completes before chardev-add returns.
-            let (stream, _) = listener.accept().map_err(io)?;
-            stream.set_nonblocking(false).map_err(io)?;
-            stream.set_write_timeout(Some(device.write_timeout)).map_err(io)?;
-            session
-                .call(
-                    "device_add",
-                    Some(json!({
-                        "driver": device.model, "id": device.id, "chardev": device.channel, "bus": "xhci.0"
-                    })),
-                )
-                .map_err(io)?;
-            Ok(stream)
-        })();
-        match setup {
-            Ok(stream) => Ok(Self { stream, qmp: Some(qmp), device, _lock: lock }),
-            Err(why) => {
-                let _ = remove_objects(&mut session, device);
-                Err(why)
-            }
-        }
+        open_native_socket(&run.join(device.native_socket), device, lock)
     }
 
     // A partial frame must never be followed by the start of another frame:
-    // the QEMU camera uses fixed-size frames without an in-band delimiter.
+    // the camera stream uses fixed-size frames without an in-band delimiter.
     fn send(&mut self, mut data: &[u8]) -> bool {
         let deadline = Instant::now() + self.device.write_timeout;
         while !data.is_empty() {
@@ -458,13 +362,8 @@ impl CaptureLink {
     }
 
     fn close(self) -> Result<(), String> {
-        // Stop supplying media before any potentially slow QMP operation.
         let _ = self.stream.shutdown(Shutdown::Both);
-        let Some(qmp) = self.qmp else {
-            return Ok(());
-        };
-        let mut session = control::Session::open(&qmp).map_err(io)?;
-        remove_objects(&mut session, self.device).map_err(io)
+        Ok(())
     }
 }
 
@@ -560,14 +459,15 @@ pub unsafe extern "C" fn guesthouse_camera_close(camera: *mut CaptureLink) -> *m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
     use std::fs;
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    use std::thread;
 
     fn camera_pair() -> (CaptureLink, UnixStream) {
         let (stream, peer) = UnixStream::pair().unwrap();
         stream.set_write_timeout(Some(CAMERA.write_timeout)).unwrap();
-        (CaptureLink { stream, qmp: None, device: CAMERA, _lock: tempfile::tempfile().unwrap() }, peer)
+        (CaptureLink { stream, device: CAMERA, _lock: tempfile::tempfile().unwrap() }, peer)
     }
 
     #[test]
@@ -617,94 +517,6 @@ mod tests {
     }
 
     #[test]
-    fn connects_pcm_to_one_vm_and_unplugs_the_owned_device() {
-        let scratch = tempfile::tempdir().unwrap();
-        let machines = scratch.path().join("Machines");
-        fs::create_dir_all(machines.join("test")).unwrap();
-        fs::write(
-            machines.join("test/machine.json"),
-            r#"{"name":"Test","kind":"windows","cores":2,"memory_mb":1024,"disk":"disk.img"}"#,
-        )
-        .unwrap();
-        let run = store::run_folder(&machines, "test");
-        fs::create_dir_all(&run).unwrap();
-        let listener = UnixListener::bind(run.join("qmp.sock")).unwrap();
-        let peer = thread::spawn(move || {
-            let mut attached = true;
-            let mut channel = true; // Left by a killed viewer.
-            let mut pcm = None;
-            let mut plugged = 0;
-            let mut unplugged = 0;
-            for stream in listener.incoming().take(2) {
-                let mut stream = stream.unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                writeln!(stream, r#"{{"QMP":{{}}}}"#).unwrap();
-                for line in reader.by_ref().lines() {
-                    let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
-                    let args = &req["arguments"];
-                    let result = match req["execute"].as_str().unwrap() {
-                        "qmp_capabilities" | "device-list-properties" => json!({}),
-                        "qom-list" if attached => json!([{"name": MICROPHONE.id}]),
-                        "query-chardev" if channel => json!([{"label": MICROPHONE.channel}]),
-                        "qom-list" | "query-chardev" => json!([]),
-                        "device_del" => {
-                            assert_eq!(args["id"], MICROPHONE.id);
-                            attached = false;
-                            unplugged += 1;
-                            json!({})
-                        }
-                        "chardev-remove" => {
-                            assert_eq!(args["id"], MICROPHONE.channel);
-                            assert!(!attached);
-                            channel = false;
-                            json!({})
-                        }
-                        "chardev-add" => {
-                            assert!(!channel);
-                            channel = true;
-                            let backend = &args["backend"]["data"];
-                            assert_eq!(backend["server"], false);
-                            let path = Path::new(backend["addr"]["data"]["path"].as_str().unwrap());
-                            assert_eq!(
-                                path.parent().unwrap().metadata().unwrap().permissions().mode() & 0o777,
-                                0o700
-                            );
-                            pcm = Some(UnixStream::connect(path).unwrap());
-                            json!({})
-                        }
-                        "device_add" => {
-                            assert!(channel && !attached);
-                            assert_eq!(args["id"], MICROPHONE.id);
-                            assert_eq!(args["chardev"], MICROPHONE.channel);
-                            assert_eq!(args["driver"], MICROPHONE.model);
-                            assert_eq!(args["bus"], "xhci.0");
-                            plugged += 1;
-                            attached = true;
-                            json!({})
-                        }
-                        verb => panic!("unexpected QMP request: {verb}"),
-                    };
-                    writeln!(stream, "{}", json!({"return": result})).unwrap();
-                }
-            }
-            assert_eq!(plugged, 1);
-            assert_eq!(unplugged, 2);
-            assert!(!attached && !channel);
-            let mut bytes = vec![];
-            pcm.unwrap().read_to_end(&mut bytes).unwrap();
-            bytes
-        });
-        let mut mic = CaptureLink::open(&machines, "test", MICROPHONE).unwrap();
-        assert!(CaptureLink::open(&machines, "test", MICROPHONE).is_err());
-        let samples = [-32768i16, -1000, 0, 1000, 32767];
-        let bytes: Vec<_> = samples.iter().flat_map(|x| x.to_le_bytes()).collect();
-        // SAFETY: this test is the sole owner of mic and bytes is readable.
-        assert!(unsafe { guesthouse_mic_write(&mut mic, bytes.as_ptr(), bytes.len()) });
-        mic.close().unwrap();
-        assert_eq!(peer.join().unwrap(), bytes);
-    }
-
-    #[test]
     fn native_vmm_mic_streams_to_mic_sock_enforces_lock_and_closes_without_qmp() {
         let scratch = tempfile::tempdir().unwrap();
         let machines = scratch.path().join("Machines");
@@ -739,7 +551,7 @@ mod tests {
             got
         });
         let mut cam = CaptureLink::open(&machines, "native-vm", CAMERA).unwrap();
-        assert!(cam.qmp.is_none());
+        assert_eq!(cam.device.native_socket, "camera.sock");
         let dup_cam_err = CaptureLink::open(&machines, "native-vm", CAMERA).err().unwrap();
         assert!(dup_cam_err.contains("Another viewer"), "unexpected camera lock error: {dup_cam_err}");
         let frame = vec![0x7au8; CAMERA_FRAME_BYTES];
@@ -750,7 +562,7 @@ mod tests {
 
         // First viewer opens mic.sock; second viewer is blocked by screen-mic.lock.
         let mut mic = CaptureLink::open(&machines, "native-vm", MICROPHONE).unwrap();
-        assert!(mic.qmp.is_none());
+        assert_eq!(mic.device.native_socket, "mic.sock");
         let dup_err = CaptureLink::open(&machines, "native-vm", MICROPHONE).err().unwrap();
         assert!(dup_err.contains("Another viewer"), "unexpected lock error: {dup_err}");
 

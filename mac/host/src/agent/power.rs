@@ -4,7 +4,7 @@
 //! whether the notification or the two clocks got there first.
 
 use super::{Agent, Status, clock, lock};
-use crate::control::{Session, Stop};
+use crate::control::Stop;
 use crate::state::Event;
 use crate::store;
 use std::sync::mpsc;
@@ -152,34 +152,9 @@ impl Agent {
         }
         // Check the VMM itself too: an external stop or an I/O error is not our hold.
         let socket = self.control_socket(id);
-        if crate::vmm::kind_for_socket(&socket) == crate::vmm::VmmKind::GuesthouseVmm {
-            use crate::vmm::{NativeControl, VmmControl};
-            let native = NativeControl::new(socket);
-            if native.is_running().ok().flatten() != Some(true) {
-                return;
-            }
-            let ticket = {
-                let mut sleep = lock(&self.shared.sleep);
-                let Some(sleep) =
-                    sleep.as_mut().filter(|s| s.deadline == deadline && Instant::now() < deadline)
-                else {
-                    return;
-                };
-                let Ok(Some(ticket)) = self.change(id, Event::Pause, Some(ticket)) else { return };
-                sleep.held.push((id.to_owned(), ticket));
-                ticket
-            };
-            match native.stop_once() {
-                Ok(Stop::Held) => {}
-                Ok(Stop::Unconfirmed(error)) => {
-                    eprintln!("guesthouse-agent: {id}: no answer to stop before sleep: {error}");
-                }
-                Err(error) => self.finish_change(id, ticket, "stop", Err(error)),
-            }
-            return;
-        }
-        let Ok(mut qmp) = Session::open(&socket) else { return };
-        if !qmp.call("query-status", None).is_ok_and(|s| s["running"] == true) {
+        use crate::vmm::{NativeControl, VmmControl};
+        let native = NativeControl::new(socket);
+        if native.is_running().ok().flatten() != Some(true) {
             return;
         }
         let ticket = {
@@ -193,8 +168,8 @@ impl Agent {
             ticket
         };
         // A lost answer may mean stop took effect. Keep the ticket for a compensating
-        // cont on wake. Only a definite QMP refusal rolls the pause back.
-        match qmp.stop() {
+        // cont on wake. Only a definite refusal rolls the pause back.
+        match native.stop_once() {
             Ok(Stop::Held) => {}
             Ok(Stop::Unconfirmed(error)) => {
                 eprintln!("guesthouse-agent: {id}: no answer to stop before sleep: {error}");

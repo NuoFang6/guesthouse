@@ -170,13 +170,7 @@ impl Ending {
     }
 
     fn backend_name(&self) -> &'static str {
-        if self.log.as_deref().and_then(Path::file_name).and_then(|n| n.to_str())
-            == Some(crate::vmm::NATIVE_LOG_FILE)
-        {
-            crate::vmm::VmmKind::GuesthouseVmm.display_name()
-        } else {
-            crate::vmm::VmmKind::Qemu.display_name()
-        }
+        crate::vmm::VmmKind::GuesthouseVmm.display_name()
     }
 
     /// Why a start failed: the first line the VMM printed, else how it ended.
@@ -397,7 +391,10 @@ mod tests {
         assert_eq!(next(&Starting, &refused), Ok(failed("no QEMU")));
         assert_eq!(next(&Starting, &exited(false, "cannot open disk")), Ok(failed("cannot open disk")));
         // Even a clean exit before the machine was up is a failure.
-        assert_eq!(next(&Starting, &exited(true, "")), Ok(failed("QEMU exited before it was ready")));
+        assert_eq!(
+            next(&Starting, &exited(true, "")),
+            Ok(failed("guesthouse-vmm exited before it was ready"))
+        );
         assert!(matches!(next(&Starting, &Event::StartTimedOut), Ok(Failed { .. })));
     }
 
@@ -431,7 +428,10 @@ mod tests {
         );
         assert_eq!(mid_run.log(), Some(log.as_path()));
         // Nothing known is said as such, never as a clean stop.
-        assert_eq!(next(&Running, &exited(false, "")), Ok(failed_running("QEMU ended without being asked")));
+        assert_eq!(
+            next(&Running, &exited(false, "")),
+            Ok(failed_running("guesthouse-vmm ended without being asked"))
+        );
         assert_eq!(Running.stage(), None);
     }
 

@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
-//! Dual-backend VMM abstraction (`QEMU` and native `guesthouse-vmm`).
+//! Native `guesthouse-vmm` backend abstraction.
 //!
 //! Encodes backend preference and routing policy (`VmmPreference`, `VmmRoutingContext`,
 //! `resolve_vmm`, `resolve_vmm_decision`), backend lifecycle metadata and exit diagnosis
-//! (`VmmKind`, `VmmBackend`, `QemuBackend`, `NativeBackend`), and runtime control
-//! (`VmmControl`, `QemuControl`, `NativeControl`).
+//! (`VmmKind`, `VmmBackend`, `NativeBackend`), and runtime control (`VmmControl`, `NativeControl`).
 
 pub mod control;
 mod discovery;
 pub mod native;
-pub mod qemu;
 mod routing;
 
 pub use control::VmmControl;
@@ -19,37 +17,31 @@ pub use discovery::{
     find_native_vmm_binary_in,
 };
 pub use native::{NativeBackend, NativeControl, NativeLaunch};
-pub use qemu::{QemuBackend, QemuControl};
 pub use routing::{
     VMM_ENV, VmmEligibility, VmmPreference, VmmRoutingContext, resolve_vmm, resolve_vmm_decision,
     resolve_vmm_decision_with_env, resolve_vmm_with_env,
 };
 
 use crate::state::Ending;
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
-/// QEMU's QMP control socket inside a machine's run folder.
-pub const QEMU_CONTROL_SOCKET: &str = "qmp.sock";
 /// Native `guesthouse-vmm` JSON RPC control socket inside a machine's run folder.
 pub const NATIVE_CONTROL_SOCKET: &str = "vmm.sock";
 /// Native `guesthouse-vmm` self-managed pidfile inside a machine's run folder.
 pub const NATIVE_PID_FILE: &str = "vmm.pid";
-/// QEMU's output log inside a machine's run folder.
+/// Legacy QEMU output log filename retained for Activity Log and report reading.
 pub const QEMU_LOG_FILE: &str = "qemu.log";
 /// Native `guesthouse-vmm` output log inside a machine's run folder.
 pub const NATIVE_LOG_FILE: &str = "vmm.log";
-/// Optional run-folder marker recording which backend owns the current run (`"qemu"` or
-/// `"guesthouse-vmm"`).
+/// Optional run-folder marker recording which backend owns the current run (`"guesthouse-vmm"`).
 pub const BACKEND_MARKER_FILE: &str = "vmm.backend";
 
 /// Concrete VMM backend selected for a VM run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmmKind {
-    Qemu,
     GuesthouseVmm,
 }
 
@@ -57,7 +49,6 @@ impl VmmKind {
     /// Control socket filename inside `<run_dir>`.
     pub fn control_socket_name(self) -> &'static str {
         match self {
-            Self::Qemu => QEMU_CONTROL_SOCKET,
             Self::GuesthouseVmm => NATIVE_CONTROL_SOCKET,
         }
     }
@@ -65,7 +56,6 @@ impl VmmKind {
     /// Backend-owned pidfile filename inside `<run_dir>`.
     pub fn pid_file_name(self) -> &'static str {
         match self {
-            Self::Qemu => crate::launch::QEMU_PID_FILE,
             Self::GuesthouseVmm => NATIVE_PID_FILE,
         }
     }
@@ -73,7 +63,6 @@ impl VmmKind {
     /// Log filename inside `<run_dir>`.
     pub fn log_file_name(self) -> &'static str {
         match self {
-            Self::Qemu => QEMU_LOG_FILE,
             Self::GuesthouseVmm => NATIVE_LOG_FILE,
         }
     }
@@ -81,7 +70,6 @@ impl VmmKind {
     /// Human-readable backend name used in diagnostics and error messages.
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Qemu => "QEMU",
             Self::GuesthouseVmm => "guesthouse-vmm",
         }
     }
@@ -89,7 +77,6 @@ impl VmmKind {
     /// Marker string written to `<run_dir>/vmm.backend`.
     pub fn marker_name(self) -> &'static str {
         match self {
-            Self::Qemu => "qemu",
             Self::GuesthouseVmm => "guesthouse-vmm",
         }
     }
@@ -115,7 +102,7 @@ impl FoundProcess {
 
 impl Default for FoundProcess {
     fn default() -> Self {
-        Self { kind: VmmKind::Qemu, log_len: 0, own_pid_file: false }
+        Self { kind: VmmKind::GuesthouseVmm, log_len: 0, own_pid_file: false }
     }
 }
 
@@ -125,7 +112,7 @@ pub trait VmmBackend: Send + Sync {
     /// Concrete kind of this backend.
     fn kind(&self) -> VmmKind;
 
-    /// Human-readable name for logs and errors (`"QEMU"` or `"guesthouse-vmm"`).
+    /// Human-readable name for logs and errors (`"guesthouse-vmm"`).
     fn display_name(&self) -> &'static str {
         self.kind().display_name()
     }
@@ -176,53 +163,19 @@ pub trait VmmBackend: Send + Sync {
     fn diagnose_found_exit(&self, found: &FoundProcess, run_dir: &Path) -> Ending;
 }
 
-/// Detects which VMM backend owns `run_dir` by checking `vmm.backend` marker first, then active
-/// control sockets (`qmp.sock` vs `vmm.sock`), pidfiles, and logs, defaulting to `VmmKind::Qemu`.
-pub fn detect_kind(run_dir: &Path) -> VmmKind {
-    if let Ok(marker) = fs::read_to_string(run_dir.join(BACKEND_MARKER_FILE)) {
-        match marker.trim().to_ascii_lowercase().as_str() {
-            "guesthouse-vmm" | "native" => return VmmKind::GuesthouseVmm,
-            "qemu" => return VmmKind::Qemu,
-            _ => {}
-        }
-    }
-    if run_dir.join(QEMU_CONTROL_SOCKET).exists() {
-        return VmmKind::Qemu;
-    }
-    if run_dir.join(NATIVE_CONTROL_SOCKET).exists() {
-        return VmmKind::GuesthouseVmm;
-    }
-    if run_dir.join(crate::launch::QEMU_PID_FILE).exists() {
-        return VmmKind::Qemu;
-    }
-    if run_dir.join(NATIVE_PID_FILE).exists() {
-        return VmmKind::GuesthouseVmm;
-    }
-    if run_dir.join(QEMU_LOG_FILE).exists() {
-        return VmmKind::Qemu;
-    }
-    if run_dir.join(NATIVE_LOG_FILE).exists() {
-        return VmmKind::GuesthouseVmm;
-    }
-    VmmKind::Qemu
+/// Detects which VMM backend owns `run_dir` (native `guesthouse-vmm`).
+pub fn detect_kind(_run_dir: &Path) -> VmmKind {
+    VmmKind::GuesthouseVmm
 }
 
-/// Infers the VMM backend kind from a control socket path (`vmm.sock` -> `GuesthouseVmm`,
-/// everything else -> `Qemu`).
-pub fn kind_for_socket(socket: &Path) -> VmmKind {
-    if socket.file_name() == Some(OsStr::new(NATIVE_CONTROL_SOCKET)) {
-        VmmKind::GuesthouseVmm
-    } else {
-        VmmKind::Qemu
-    }
+/// Infers the VMM backend kind from a control socket path (native `guesthouse-vmm`).
+pub fn kind_for_socket(_socket: &Path) -> VmmKind {
+    VmmKind::GuesthouseVmm
 }
 
 /// Returns the `VmmBackend` implementation for `kind`.
-pub fn backend_for_kind(kind: VmmKind) -> Box<dyn VmmBackend> {
-    match kind {
-        VmmKind::Qemu => Box::new(QemuBackend),
-        VmmKind::GuesthouseVmm => Box::new(NativeBackend),
-    }
+pub fn backend_for_kind(_kind: VmmKind) -> Box<dyn VmmBackend> {
+    Box::new(NativeBackend)
 }
 
 /// Returns the `VmmBackend` implementation detected for `run_dir`.
@@ -230,13 +183,13 @@ pub fn backend_for_run_dir(run_dir: &Path) -> Box<dyn VmmBackend> {
     backend_for_kind(detect_kind(run_dir))
 }
 
-/// Returns the detected control socket path inside `run_dir` (`qmp.sock` or `vmm.sock`).
+/// Returns the control socket path inside `run_dir` (`vmm.sock`).
 pub fn control_socket_for_run_dir(run_dir: &Path) -> PathBuf {
     let kind = detect_kind(run_dir);
     run_dir.join(kind.control_socket_name())
 }
 
-/// Creates a `VmmControl` client for `run_dir` by detecting `vmm.sock` (or marker) vs `qmp.sock`.
+/// Creates a `VmmControl` client for `run_dir`.
 pub fn control_for_run_dir(run_dir: &Path) -> Box<dyn VmmControl> {
     backend_for_run_dir(run_dir).control(run_dir)
 }

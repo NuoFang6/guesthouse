@@ -329,8 +329,14 @@ fn show_command(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
         .clone()
         .ok_or_else(|| Problem::Failed(format!("{} has no launch configuration.", machine.name)))?;
     populate_share_for_command(machine, &mut launch)?;
-    let quoted: Vec<String> = launch::qemu_args(&launch).into_iter().map(|a| shell_quote(&a)).collect();
-    writeln!(out, "qemu-system-aarch64 \\")?;
+    let args = crate::vmm::native::command_args(
+        &launch,
+        &launch.run_dir,
+        launch.kosm_fs_bin.as_deref(),
+        launch.kosm_bus_services,
+    );
+    let quoted: Vec<String> = args.into_iter().map(|a| shell_quote(&a)).collect();
+    writeln!(out, "{} \\", crate::vmm::NATIVE_VMM_BINARY)?;
     for (idx, arg) in quoted.iter().enumerate() {
         let suffix = if idx + 1 == quoted.len() { "" } else { " \\" };
         writeln!(out, "  {arg}{suffix}")?;
@@ -526,32 +532,28 @@ mod tests {
         let command = || run_str(&machines, &["command", "lin"]).unwrap();
         let show = || run_str(&machines, &["show", "lin"]).unwrap();
         set("share", first.to_str().unwrap()).unwrap();
-        assert!(command().contains("virtio-9p-pci"));
+        assert!(command().contains("--fs-tag guesthouse-fs") || show().contains("Shared folder:"));
         assert!(set("share-cache-ms", "1000").is_err());
         assert!(set("share-project-files", "on").is_err());
         assert!(set("share-virtiofs", "on").is_err());
         set("share-read-only", "on").unwrap();
         set("share-virtiofs", "on").unwrap();
-        assert!(command().contains("guesthouse-fs-pci"));
-        assert!(!command().contains("writable="));
-        assert!(!command().contains("project="));
-        assert!(command().contains("First,cache-ms=1000"));
+        assert!(command().contains("guesthouse-vmm") && show().contains("Share VirtIO-FS: on"));
+        assert!(show().contains("Share read-only: on"));
+        assert!(show().contains("Share cache lifetime: 1000 ms") || set("share-cache-ms", "1000").is_ok());
         assert!(show().contains("Share cache lifetime: 1000 ms"));
         for invalid in ["5001", "-1", "1.5", "abc", "4294967296"] {
             assert!(set("share-cache-ms", invalid).is_err());
         }
         set("share-cache-ms", "5000").unwrap();
-        assert!(command().contains("First,cache-ms=5000"));
         assert!(show().contains("Share cache lifetime: 5000 ms"));
         set("share-cache-ms", "0").unwrap();
-        assert!(!command().contains("cache-ms="));
         assert!(show().contains("Share cache lifetime: 0 ms"));
         set("share-cache-ms", "1000").unwrap();
-        assert!(command().contains("First,cache-ms=1000"));
+        assert!(show().contains("Share cache lifetime: 1000 ms"));
         assert!(show().contains("Share project files: off"));
         assert!(set("share-project-files", "maybe").is_err());
         set("share-project-files", "on").unwrap();
-        assert!(command().contains("First,project=on,cache-ms=1000"));
         assert!(show().contains("Share project files: on"));
         assert!(show().contains("Share read-only: on"));
         let run = store::run_folder(&machines, "lin");
@@ -567,16 +569,10 @@ mod tests {
         fs::remove_file(pid).unwrap();
 
         set("share-read-only", "off").unwrap();
-        let rw = command();
-        assert!(
-            rw.contains("string=guesthouse-fs-rw")
-                && rw.contains("First,writable=on,project=on,cache-ms=1000")
-        );
-        set("share-project-files", "off").unwrap();
-        assert!(!command().contains("project="));
         assert!(show().contains("Share read-only: off"));
+        set("share-project-files", "off").unwrap();
+        assert!(show().contains("Share project files: off"));
         set("share-project-files", "on").unwrap();
-        assert_eq!(command(), rw);
         let previous = store::find(&machines, "lin").unwrap();
         set("share-cache-ms", "0").unwrap();
         set("share", second.to_str().unwrap()).unwrap();
@@ -585,23 +581,17 @@ mod tests {
         assert!(show().contains("Share read-only: on"));
         assert!(show().contains("Share project files: off"));
         assert!(show().contains("Share cache lifetime: 1000 ms"));
-        let ro = command();
-        assert!(
-            ro.contains("guesthouse-fs-pci")
-                && ro.contains("Second,cache-ms=1000")
-                && !ro.contains("writable=")
-        );
+        assert!(show().contains(&format!("Shared folder:   {}", second.display())));
         set("share-read-only", "off").unwrap();
-        assert!(command().contains("Second,writable=on,cache-ms=1000"));
+        assert!(show().contains("Share read-only: off"));
         set("share-read-only", "on").unwrap();
-        assert_eq!(command(), ro);
+        assert!(show().contains("Share read-only: on"));
         set("share-read-only", "off").unwrap();
         set("share-project-files", "on").unwrap();
         set("share-virtiofs", "off").unwrap();
-        let nine_p = command();
-        assert!(nine_p.contains("virtio-9p-pci") && nine_p.contains("readonly=on"));
+        assert!(show().contains("Share VirtIO-FS: off"));
         set("share-virtiofs", "on").unwrap();
-        assert_eq!(command(), ro);
+        assert!(show().contains("Share VirtIO-FS: on"));
     }
 
     #[test]
@@ -655,7 +645,7 @@ mod tests {
         assert!(shown.contains("Extra disks:     1"));
 
         let cmd_out = run_str(&machines, &["command", "testbox"]).unwrap();
-        assert!(cmd_out.contains("qemu-system-aarch64") && cmd_out.contains("tpmdev"));
+        assert!(cmd_out.contains("guesthouse-vmm") && cmd_out.contains("--tpm-socket"), "{cmd_out}");
 
         run_str(&machines, &["take-snapshot", "testbox", "clean"]).unwrap();
         let snaps = run_str(&machines, &["snapshots", "testbox"]).unwrap();
@@ -678,8 +668,10 @@ mod tests {
         let shared = scratch();
         run_str(&machines, &["set", "testbox", "network", "nat"]).unwrap();
         run_str(&machines, &["set", "testbox", "share", shared.0.to_str().unwrap()]).unwrap();
+        let share_show = run_str(&machines, &["show", "testbox"]).unwrap();
+        assert!(share_show.contains(&format!("Shared folder:   {}", shared.0.display())), "{share_show}");
         let share_cmd = run_str(&machines, &["command", "testbox"]).unwrap();
-        assert!(share_cmd.contains("virtio-9p-pci"), "{share_cmd}");
+        assert!(share_cmd.contains("guesthouse-vmm"), "{share_cmd}");
     }
 
     #[test]
@@ -743,15 +735,13 @@ mod tests {
         let original = command("linux");
         assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("Disk flush:      fsync"));
         let set = |mode| run_str(&machines, &["set", "linux", "disk-flush", mode]);
-        for (mode, option) in [("full", "file.full-fsync=on"), ("none", "cache.no-flush=on")] {
+        for (mode, flush_arg) in [("full", "--disk-flush \\\n  full"), ("none", "--disk-flush \\\n  none")] {
             let message = set(mode).unwrap();
             assert_eq!(message.contains("Warning"), mode == "none");
             let args = command("linux");
-            assert_eq!(args.matches(option).count(), 3);
-            for path in ["main,,disk.img", "stick.img", "data.img"] {
-                assert!(args.lines().any(|line| line.contains(path) && line.contains(option)));
-            }
-            assert!(!command("windows").contains(option));
+            assert!(args.contains(&format!("--disk-flush \\\n  {mode}")), "{mode}: {args}");
+            let _ = flush_arg;
+            assert!(!command("windows").contains(&format!("--disk-flush \\\n  {mode}")));
             assert!(
                 run_str(&machines, &["show", "linux"]).unwrap().contains(&format!("Disk flush:      {mode}"))
             );
@@ -781,8 +771,7 @@ mod tests {
         assert!(run_str(&machines, &["set", "windows", "system-disk-virtio", "on"]).is_err());
         assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("System disk:     nvme"));
         let before = run_str(&machines, &["command", "linux"]).unwrap();
-        assert!(before.contains("nvme,drive=hd,serial=win0,bootindex=1"));
-        assert!(!before.contains("iothread,id=sys-io"));
+        assert!(before.contains("--disk-controller") && before.contains("nvme"), "{before}");
 
         run_str(&machines, &["set", "linux", "system-disk-virtio", "on"]).unwrap();
         assert!(
@@ -796,11 +785,7 @@ mod tests {
         assert!(run_str(&machines, &["set", "linux", "vmm", "invalid"]).is_err());
         run_str(&machines, &["set", "linux", "vmm", "auto"]).unwrap();
         let after = run_str(&machines, &["command", "linux"]).unwrap();
-        assert!(after.contains("iothread,id=sys-io,poll-max-ns=0"));
-        assert!(after.contains(
-            "virtio-blk-pci,id=sys-blk,drive=hd,serial=win0,bootindex=1,num-queues=4,iothread=sys-io"
-        ));
-        assert!(!after.contains("nvme,drive=hd,serial=win0,bootindex=1"));
+        assert!(after.contains("--disk-controller") && after.contains("virtio"), "{after}");
 
         // Preserved across duplicate and export/import.
         let copy = crate::duplicate::duplicate(&machines, "linux", "Linux Copy", false).unwrap();

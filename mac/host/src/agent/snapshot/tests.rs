@@ -28,31 +28,26 @@ struct Fakes {
 const UP: Fakes = Fakes { runs: true, refuse: "", syncs: true };
 
 fn fake_qmp(run: &Path, fakes: Fakes, said: Sender<String>) {
-    let listener = UnixListener::bind(run.join("qmp.sock")).unwrap();
+    let listener = UnixListener::bind(run.join(crate::vmm::NATIVE_CONTROL_SOCKET)).unwrap();
     thread::spawn(move || {
         let mut lost_stop = false;
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
             let mut writer = stream.try_clone().unwrap();
             let mut lines = BufReader::new(stream).lines();
-            writeln!(writer, r#"{{"QMP": {{"version": {{}}, "capabilities": []}}}}"#).unwrap();
-            let _capabilities = lines.next();
-            writeln!(writer, r#"{{"return": {{}}}}"#).unwrap();
             let Some(Ok(line)) = lines.next() else { continue };
             let request: Value = serde_json::from_str(&line).unwrap();
-            let command = request["execute"].as_str().unwrap_or_default().to_string();
-            let _ = said.send(format!("qmp {command}"));
-            if fakes.refuse == "lost-stop" && (command == "stop" || (lost_stop && command == "query-status"))
-            {
+            let command = request["op"].as_str().unwrap_or_default().to_string();
+            let qmp_name = if command == "status" { "query-status" } else { command.as_str() };
+            let _ = said.send(format!("qmp {qmp_name}"));
+            if fakes.refuse == "lost-stop" && (command == "stop" || (lost_stop && command == "status")) {
                 lost_stop = true;
                 continue;
             }
             let reply = match command.as_str() {
-                "query-status" => format!(r#"{{"return": {{"running": {}, "status": "x"}}}}"#, fakes.runs),
-                name if name == fakes.refuse => {
-                    r#"{"error": {"class": "GenericError", "desc": "no"}}"#.into()
-                }
-                _ => r#"{"return": {}}"#.into(),
+                "status" => format!(r#"{{"ok": true, "running": {}}}"#, fakes.runs),
+                name if name == fakes.refuse => r#"{"ok": false, "error": "no"}"#.into(),
+                _ => r#"{"ok": true}"#.into(),
             };
             let _ = writeln!(writer, "{reply}");
         }
@@ -94,6 +89,7 @@ fn config(machines: PathBuf) -> Config {
     Config {
         machines,
         qemu: None,
+        native_vmm: None,
         rmhost: None,
         pvg_host: None,
         share: None,

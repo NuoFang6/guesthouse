@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
-//! Sharing a machine's screen with another device, with no virtual machine: `fake_qemu` and
-//! `fake_pvg_host` stand in for QEMU and the graphics process, `testsource` publishes a moving picture under the name the device would, the agent
+//! Sharing a machine's screen with another device, with no virtual machine: `fake_vmm` and
+//! `fake_pvg_host` stand in for `guesthouse-vmm` and the graphics process, `testsource` publishes a moving picture under the name the device would, the agent
 //! starts the real `rmhost serve` against it, and `viewcheck` (a viewer with no screen) connects
 //! over 127.0.0.1 and counts frames.
 //!
@@ -24,7 +24,6 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const FAKE_QEMU: &str = env!("CARGO_BIN_EXE_fake_qemu");
 const WAIT: Duration = Duration::from_secs(20);
 
 /// A child that is ended when the test ends, however it ends.
@@ -182,7 +181,8 @@ fn the_agent_shares_a_machine_with_a_viewer_and_stops_when_told() {
 
     let agent = Agent::new(Config {
         machines: machines.clone(),
-        qemu: Some(PathBuf::from(FAKE_QEMU)),
+        qemu: None,
+        native_vmm: Some(support::vmm_binary(&root)),
         rmhost: None,
         pvg_host: Some(support::graphics_process(&root)),
         share: None,
@@ -205,9 +205,9 @@ fn the_agent_shares_a_machine_with_a_viewer_and_stops_when_told() {
     let run = root.join("Run/sh");
     let pid = process::read_file(&run.join(remote::PID_FILE)).expect("a pid file for rmhost");
     assert!(process::is_running(&pid));
-    // The viewer's input has a QMP socket of its own, not the app's.
-    let args = fs::read_to_string(run.join("fake-qemu.args")).unwrap();
-    assert!(args.contains("remote.sock") && args.contains("input.sock"));
+    // The viewer connects over native vmm.sock.
+    let args = fs::read_to_string(run.join("fake-vmm.args")).unwrap();
+    assert!(args.contains("vmm.sock"), "{args}");
 
     // A device nobody knows is turned away while pairing is closed.
     let state = |name: &str| root.join(name);

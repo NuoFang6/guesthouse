@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
-//! The video decoder of a Windows machine with stand-ins: `fake_qemu`, `fake_pvg_host` and a
+//! The video decoder of a Windows machine with stand-ins: `fake_vmm`, `fake_pvg_host` and a
 //! decoder that says where it was asked to connect and waits. Covers a decoder that ends while
 //! its machine runs and is followed by another, the limit of three in a minute, a decoder that
 //! outlives its QEMU, and a new agent that finds the decoder again and follows it the same way.
@@ -19,7 +19,6 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const FAKE_QEMU: &str = env!("CARGO_BIN_EXE_fake_qemu");
 const WAIT: Duration = Duration::from_secs(15);
 
 struct Support(PathBuf);
@@ -64,7 +63,8 @@ impl Support {
     fn agent(&self) -> Agent {
         Agent::new(Config {
             machines: self.0.join("Machines"),
-            qemu: Some(PathBuf::from(FAKE_QEMU)),
+            qemu: None,
+            native_vmm: Some(support::vmm_binary(&self.0)),
             rmhost: None,
             pvg_host: Some(support::graphics_process(&self.0)),
             share: None,
@@ -249,7 +249,7 @@ fn left_running(support: &Support, id: &str) -> (Child, Child) {
     let qemu = Command::new("sleep").arg("600").spawn().unwrap();
     let pid = process::identify(qemu.id() as i32).unwrap();
     process::write_file(&run.join("machine.pid"), &pid).unwrap();
-    fs::write(run.join("qemu.pid"), format!("{}\n", qemu.id())).unwrap();
+    fs::write(run.join("vmm.pid"), format!("{}\n", qemu.id())).unwrap();
     let decoder = Command::new(support.fake_decoder())
         .arg("--socket")
         .arg(run.join("vdec.sock"))
@@ -282,8 +282,8 @@ fn a_new_agent_finds_the_decoder_again_and_follows_it_as_its_own() {
     log_with(&run, &format!("another takes its place, pid {}", second.pid));
     assert_eq!(state_of(&agent, "decfound").display_state(), "unresponsive");
 
-    // Simulate QEMU removing its own pid file on a clean exit.
-    fs::remove_file(run.join("qemu.pid")).unwrap();
+    // Simulate guesthouse-vmm removing its own pid file on a clean exit.
+    fs::remove_file(run.join("vmm.pid")).unwrap();
     qemu.kill().unwrap();
     qemu.wait().unwrap();
     wait_for("the second decoder to be ended", || gone(&second));

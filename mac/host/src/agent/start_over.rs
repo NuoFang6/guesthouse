@@ -225,6 +225,7 @@ mod tests {
         let agent = Agent::new(Config {
             machines: machines.clone(),
             qemu: None,
+            native_vmm: None,
             rmhost: None,
             pvg_host: None,
             share: None,

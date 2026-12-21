@@ -17,9 +17,6 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const FAKE_QEMU: &str = env!("CARGO_BIN_EXE_fake_qemu");
-/// The longest anything here waits for the agent or a stand-in. A start takes well under a
-/// second; a fault fails after this, saying what it waited for.
 const WAIT: Duration = Duration::from_secs(15);
 
 struct Support(PathBuf);
@@ -55,7 +52,8 @@ impl Support {
     fn agent(&self) -> Agent {
         Agent::new(Config {
             machines: self.0.join("Machines"),
-            qemu: Some(PathBuf::from(FAKE_QEMU)),
+            qemu: None,
+            native_vmm: Some(support::vmm_binary(&self.0)),
             rmhost: None,
             pvg_host: Some(support::graphics_process(&self.0)),
             share: None,
@@ -130,16 +128,14 @@ fn a_linux_machine_starts_with_a_network_and_the_scale_it_was_given() {
     for id in ["deb", "std", "win"] {
         wait_state(&agent, id, "running");
     }
-    let deb = support.run_file("deb", "fake-qemu.args");
-    assert!(has_pair(&deb, "-netdev", "user,id=net,host-loopback=off,mtu=32768"));
-    assert!(has_pair(&deb, "-device", "virtio-net-pci,netdev=net,romfile=,host_mtu=32768"));
-    assert!(has_pair(&deb, "-fw_cfg", "name=opt/com.ruxn.guesthouse/scale,string=2"));
-    let std = support.run_file("std", "fake-qemu.args");
-    assert!(has_pair(&std, "-fw_cfg", "name=opt/com.ruxn.guesthouse/scale,string=1"));
-    let win = support.run_file("win", "fake-qemu.args");
-    assert!(has_pair(&win, "-netdev", "user,id=net,host-loopback=off"));
-    assert!(has_pair(&win, "-device", "virtio-net-pci,netdev=net,romfile="));
-    assert!(!win.contains("-fw_cfg"));
+    let deb = support.run_file("deb", "fake-vmm.args");
+    assert!(has_pair(&deb, "--mtu", "1500"), "{deb}");
+    assert!(has_pair(&deb, "--fw-cfg", "opt/com.ruxn.guesthouse/scale=2"), "{deb}");
+    let std = support.run_file("std", "fake-vmm.args");
+    assert!(has_pair(&std, "--fw-cfg", "opt/com.ruxn.guesthouse/scale=1"), "{std}");
+    let win = support.run_file("win", "fake-vmm.args");
+    assert!(has_pair(&win, "--mtu", "1500"), "{win}");
+    assert!(!win.contains("--fw-cfg"), "{win}");
     // A scale no guest takes is refused before anything starts.
     support.machine("odd", "linux");
     let odd = start("odd", r#","scale":3"#);

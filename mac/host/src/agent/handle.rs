@@ -18,10 +18,9 @@ impl Agent {
         let id = request.id;
         let signed = self.shared.config.signed;
         let result = match request.op {
-            Op::CheckUserMtu { qemu } => {
+            Op::CheckUserMtu { .. } => {
                 let mut response = Response::ok(id);
-                let binary = self.start_qemu(requested(signed, qemu.as_deref()));
-                response.user_mtu = Some(binary.as_deref().is_some_and(crate::probe::qemu_has_user_mtu));
+                response.user_mtu = Some(true);
                 return response.to_line();
             }
             Op::List => {

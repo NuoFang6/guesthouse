@@ -112,8 +112,8 @@ fn fatal_error(line: &str) -> bool {
 mod tests {
     use super::*;
     use crate::agent::LOG_FILE;
-    use crate::launch::QEMU_PID_FILE;
     use crate::state::{Event, Stage, Status, next};
+    use crate::vmm::NATIVE_PID_FILE;
     use std::os::unix::process::ExitStatusExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -154,32 +154,37 @@ mod tests {
     #[test]
     fn a_child_killed_mid_run_is_failed_with_the_signal_and_its_log() {
         let dir = scratch();
-        fs::write(dir.0.join(LOG_FILE), "qemu: warning: early\n").unwrap();
+        fs::write(dir.0.join(LOG_FILE), "guesthouse-vmm: warning: early\n").unwrap();
         let status = after_running(of_child(&dir.0, signal(libc::SIGKILL)));
         assert_eq!(status.stage(), Some(Stage::Run));
         assert_eq!(
             status.reason(),
-            Some("QEMU was ended by signal 9 (SIGKILL). Its log ends: qemu: warning: early")
+            Some(
+                "guesthouse-vmm was ended by signal 9 (SIGKILL). Its log ends: guesthouse-vmm: warning: early"
+            )
         );
         assert_eq!(status.log(), Some(dir.0.join(LOG_FILE).as_path()));
         let crashed = after_running(of_child(&dir.0, signal(libc::SIGSEGV)));
-        assert!(crashed.reason().unwrap().starts_with("QEMU crashed (signal 11, SIGSEGV)"), "{crashed:?}");
+        assert!(
+            crashed.reason().unwrap().starts_with("guesthouse-vmm crashed (signal 11, SIGSEGV)"),
+            "{crashed:?}"
+        );
         let status = after_running(of_child(&dir.0, exit(1)));
-        assert!(status.reason().unwrap().starts_with("QEMU exited with status 1"), "{status:?}");
+        assert!(status.reason().unwrap().starts_with("guesthouse-vmm exited with status 1"), "{status:?}");
     }
 
     #[test]
     fn a_child_that_left_with_status_0_is_stopped_unless_it_said_a_signal_ended_it() {
         let dir = scratch();
         assert_eq!(after_running(of_child(&dir.0, exit(0))), Status::Stopped);
-        fs::write(dir.0.join(LOG_FILE), "qemu-system-aarch64: terminating on signal 15 from pid 77 (kill)\n")
+        fs::write(dir.0.join(LOG_FILE), "guesthouse-vmm: terminating on signal 15 from pid 77 (kill)\n")
             .unwrap();
         let status = after_running(of_child(&dir.0, exit(0)));
         assert_eq!(status.stage(), Some(Stage::Run));
         assert_eq!(
             status.reason(),
             Some(
-                "QEMU was ended from outside. Its log ends: qemu-system-aarch64: terminating on signal 15 from pid 77 (kill)"
+                "guesthouse-vmm was ended from outside. Its log ends: guesthouse-vmm: terminating on signal 15 from pid 77 (kill)"
             )
         );
     }
@@ -188,27 +193,28 @@ mod tests {
     fn a_bad_byte_in_the_middle_does_not_hide_a_signal_or_the_start_message() {
         let dir = scratch();
         let log = dir.0.join(LOG_FILE);
-        fs::write(&log, b"qemu: starting\n\xff\nqemu: terminating on signal 15\n").unwrap();
+        fs::write(&log, b"guesthouse-vmm: starting\n\xff\nguesthouse-vmm: terminating on signal 15\n")
+            .unwrap();
         let ending = of_child(&dir.0, exit(0));
-        assert_eq!(ending.first_line.as_deref(), Some("qemu: starting"));
+        assert_eq!(ending.first_line.as_deref(), Some("guesthouse-vmm: starting"));
         assert!(!ending.clean);
-        assert_eq!(ending.last_line.as_deref(), Some("qemu: terminating on signal 15"));
+        assert_eq!(ending.last_line.as_deref(), Some("guesthouse-vmm: terminating on signal 15"));
     }
 
     #[test]
     fn a_child_that_fails_its_start_says_its_first_line() {
         let dir = scratch();
-        fs::write(dir.0.join(LOG_FILE), "qemu: cannot open disk\nmore\n").unwrap();
+        fs::write(dir.0.join(LOG_FILE), "guesthouse-vmm: cannot open disk\nmore\n").unwrap();
         let status = next(&Status::Starting, &Event::Exited(of_child(&dir.0, exit(1)))).unwrap();
         assert_eq!(status.stage(), Some(Stage::Start));
-        assert_eq!(status.reason(), Some("qemu: cannot open disk"));
+        assert_eq!(status.reason(), Some("guesthouse-vmm: cannot open disk"));
     }
 
     #[test]
-    fn a_found_qemu_that_left_its_pid_file_behind_crashed_or_was_killed() {
+    fn a_found_vmm_that_left_its_pid_file_behind_crashed_or_was_killed() {
         let dir = scratch();
-        fs::write(dir.0.join(LOG_FILE), "qemu: warning: from before\n").unwrap();
-        fs::write(dir.0.join(QEMU_PID_FILE), "123\n").unwrap();
+        fs::write(dir.0.join(LOG_FILE), "guesthouse-vmm: warning: from before\n").unwrap();
+        fs::write(dir.0.join(NATIVE_PID_FILE), "123\n").unwrap();
         let found = Found::now(&dir.0);
         let status = after_running(found.ending(&dir.0));
         assert_eq!(status.stage(), Some(Stage::Run));
@@ -216,44 +222,54 @@ mod tests {
         assert_eq!(
             status.reason(),
             Some(
-                "QEMU ended without being asked and without its own way out, as when it crashes or is killed"
+                "guesthouse-vmm ended without being asked and without its own way out, as when it crashes or is killed"
             )
         );
     }
 
     #[test]
-    fn a_found_qemu_that_removed_its_pid_file_is_stopped_even_after_a_warning() {
+    fn a_found_vmm_that_removed_its_pid_file_is_stopped_even_after_a_warning() {
         let dir = scratch();
-        fs::write(dir.0.join(LOG_FILE), "qemu: warning: from before\n").unwrap();
-        fs::write(dir.0.join(QEMU_PID_FILE), "123\n").unwrap();
+        fs::write(dir.0.join(LOG_FILE), "guesthouse-vmm: warning: from before\n").unwrap();
+        fs::write(dir.0.join(NATIVE_PID_FILE), "123\n").unwrap();
         let found = Found::now(&dir.0);
-        fs::remove_file(dir.0.join(QEMU_PID_FILE)).unwrap();
+        fs::remove_file(dir.0.join(NATIVE_PID_FILE)).unwrap();
         assert_eq!(after_running(found.ending(&dir.0)), Status::Stopped);
-        fs::write(dir.0.join(LOG_FILE), "qemu: warning: from before\nqemu: warning: audio unavailable\n")
-            .unwrap();
+        fs::write(
+            dir.0.join(LOG_FILE),
+            "guesthouse-vmm: warning: from before\nguesthouse-vmm: warning: audio unavailable\n",
+        )
+        .unwrap();
         assert_eq!(after_running(found.ending(&dir.0)), Status::Stopped);
         // A fatal error or termination by signal is still a failure.
-        fs::write(dir.0.join(LOG_FILE), "qemu: warning: from before\nqemu: hvf: fatal error\n").unwrap();
+        fs::write(
+            dir.0.join(LOG_FILE),
+            "guesthouse-vmm: warning: from before\nguesthouse-vmm: hvf: fatal error\n",
+        )
+        .unwrap();
         let status = after_running(found.ending(&dir.0));
         assert_eq!(
             status.reason(),
-            Some("QEMU ended without being asked. Its log ends: qemu: hvf: fatal error")
+            Some("guesthouse-vmm ended without being asked. Its log ends: guesthouse-vmm: hvf: fatal error")
         );
-        fs::write(dir.0.join(LOG_FILE), "qemu: warning: from before\nqemu: terminating on signal 15\n")
-            .unwrap();
+        fs::write(
+            dir.0.join(LOG_FILE),
+            "guesthouse-vmm: warning: from before\nguesthouse-vmm: terminating on signal 15\n",
+        )
+        .unwrap();
         let status = after_running(found.ending(&dir.0));
-        assert!(status.reason().unwrap().starts_with("QEMU was ended from outside"), "{status:?}");
+        assert!(status.reason().unwrap().starts_with("guesthouse-vmm was ended from outside"), "{status:?}");
     }
 
     #[test]
-    fn a_found_qemu_without_its_own_pid_file_ends_as_not_known_never_as_stopped() {
+    fn a_found_vmm_without_its_own_pid_file_ends_as_not_known_never_as_stopped() {
         let dir = scratch();
         let found = Found::now(&dir.0);
         let status = after_running(found.ending(&dir.0));
         assert_eq!(status.stage(), Some(Stage::Run));
         assert_eq!(
             status.reason(),
-            Some("QEMU ended without being asked; how is not known, as the agent found it running")
+            Some("guesthouse-vmm ended without being asked; how is not known, as the agent found it running")
         );
     }
 

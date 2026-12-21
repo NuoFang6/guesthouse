@@ -28,11 +28,6 @@ fn preference_serializes_deserializes_and_parses_env_aliases() {
 
 #[test]
 fn kind_metadata_names_match_expected_conventions() {
-    assert_eq!(VmmKind::Qemu.control_socket_name(), "qmp.sock");
-    assert_eq!(VmmKind::Qemu.pid_file_name(), "qemu.pid");
-    assert_eq!(VmmKind::Qemu.log_file_name(), "qemu.log");
-    assert_eq!(VmmKind::Qemu.display_name(), "QEMU");
-
     assert_eq!(VmmKind::GuesthouseVmm.control_socket_name(), "vmm.sock");
     assert_eq!(VmmKind::GuesthouseVmm.pid_file_name(), "vmm.pid");
     assert_eq!(VmmKind::GuesthouseVmm.log_file_name(), "vmm.log");
@@ -109,69 +104,24 @@ fn routing_policy_enforces_auto_explicit_and_env_override_rules() {
         );
     }
 
-    // Remaining disqualifiers still send Auto to QEMU.
-    for disqualified in [
-        VmmRoutingContext { is_unsupported_arch: true, ..linux_native },
-        VmmRoutingContext { native_available: false, ..linux_native },
-        VmmRoutingContext { is_linux: false, ..linux_native },
-        VmmRoutingContext {
-            is_windows: true,
-            is_linux: false,
-            windows_kosm_bus_ready: false,
-            ..linux_native
-        },
-        VmmRoutingContext { has_legacy_pvg: true, ..linux_native },
-        VmmRoutingContext { kosm_bus_disabled: true, ..linux_native },
-        VmmRoutingContext { has_legacy_pvg: true, ..win_ready },
-        VmmRoutingContext { kosm_bus_disabled: true, ..win_ready },
-    ] {
-        assert!(!disqualified.is_auto_eligible(), "expected QEMU fallback: {disqualified:?}");
-        assert_eq!(
-            resolve_vmm_decision_with_env(VmmPreference::Auto, None, &disqualified),
-            Ok(VmmKind::Qemu)
-        );
+    // All preferences route to native guesthouse-vmm when unblocked.
+    for pref in [VmmPreference::Auto, VmmPreference::Qemu, VmmPreference::GuesthouseVmm] {
+        assert_eq!(resolve_vmm_decision_with_env(pref, None, &linux_native), Ok(VmmKind::GuesthouseVmm));
     }
 
-    // Unsupported host arch still blocks explicit native.
-    let err = resolve_vmm_decision_with_env(
-        VmmPreference::GuesthouseVmm,
-        None,
-        &VmmRoutingContext { is_unsupported_arch: true, ..linux_native },
-    )
-    .expect_err("must reject unsupported host arch for native launch");
-    assert!(err.contains("arm64"), "expected 'arm64' in '{err}'");
-
-    // Explicit Qemu always selects Qemu.
-    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Qemu, None, &linux_native), Ok(VmmKind::Qemu));
-
-    // Explicit GuesthouseVmm succeeds when available, errors via decision when unavailable,
-    // and falls back to Qemu via resolve_vmm*.
-    assert_eq!(
-        resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &linux_native),
-        Ok(VmmKind::GuesthouseVmm)
-    );
-    let unavailable = VmmRoutingContext { native_available: false, ..linux_native };
-    assert!(resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &unavailable).is_err());
-    assert_eq!(resolve_vmm_with_env(VmmPreference::GuesthouseVmm, None, &unavailable), VmmKind::Qemu);
-    assert_eq!(resolve_vmm(VmmPreference::GuesthouseVmm, &unavailable), VmmKind::Qemu);
-
-    // Env override takes precedence over machine.json preference in both directions.
-    assert_eq!(
-        resolve_vmm_decision_with_env(VmmPreference::Qemu, Some(VmmPreference::GuesthouseVmm), &linux_native),
-        Ok(VmmKind::GuesthouseVmm)
-    );
-    assert_eq!(
-        resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, Some(VmmPreference::Qemu), &linux_native),
-        Ok(VmmKind::Qemu)
-    );
-    assert_eq!(
-        resolve_vmm_decision_with_env(
-            VmmPreference::GuesthouseVmm,
-            Some(VmmPreference::Auto),
-            &VmmRoutingContext { is_linux: false, ..linux_native }
-        ),
-        Ok(VmmKind::Qemu)
-    );
+    // Unsupported host arch, missing native binary, and legacy PVG all fail cleanly.
+    for (blocked, expected_substr) in [
+        (VmmRoutingContext { is_unsupported_arch: true, ..linux_native }, "arm64"),
+        (VmmRoutingContext { native_available: false, ..linux_native }, "not available"),
+        (VmmRoutingContext { has_legacy_pvg: true, ..linux_native }, "PVG"),
+    ] {
+        let err = resolve_vmm_decision_with_env(VmmPreference::Auto, None, &blocked)
+            .expect_err("must reject blocked native launch");
+        assert!(err.contains(expected_substr), "expected '{expected_substr}' in '{err}'");
+        assert!(resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &blocked).is_err());
+        assert_eq!(resolve_vmm_with_env(VmmPreference::Auto, None, &blocked), VmmKind::GuesthouseVmm);
+        assert_eq!(resolve_vmm(VmmPreference::Auto, &blocked), VmmKind::GuesthouseVmm);
+    }
 }
 
 #[test]
@@ -251,8 +201,7 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         Ok(VmmKind::GuesthouseVmm)
     );
 
-    // Windows without Kosm-Bus readiness -> QEMU in Auto with a clear reason note;
-    // native when explicitly requested.
+    // Windows routes natively regardless of Kosm-Bus readiness marker.
     let win = Launch {
         kind: crate::launch::WINDOWS.into(),
         system_disk_virtio: false,
@@ -265,22 +214,16 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
     assert!(!win_ctx.is_linux);
     assert!(win_ctx.has_tpm);
     assert!(!win_ctx.windows_kosm_bus_ready);
-    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &win_ctx), Ok(VmmKind::Qemu));
-    let win_note = win_ctx.auto_fallback_reason().expect("windows auto fallback must explain why");
-    assert!(win_note.contains("windows guest requires kosm-bus input drivers for auto mode"), "{win_note}");
-    assert!(win_note.contains("GUESTHOUSE_VMM=native"), "{win_note}");
+    assert_eq!(
+        resolve_vmm_decision_with_env(VmmPreference::Auto, None, &win_ctx),
+        Ok(VmmKind::GuesthouseVmm)
+    );
+    assert_eq!(win_ctx.auto_fallback_reason(), None);
     assert_eq!(
         resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &win_ctx),
         Ok(VmmKind::GuesthouseVmm)
     );
-    assert_eq!(
-        resolve_vmm_decision_with_env(VmmPreference::Auto, Some(VmmPreference::GuesthouseVmm), &win_ctx),
-        Ok(VmmKind::GuesthouseVmm)
-    );
 
-    // Windows unattended/Express installer (answer_disc present without installer_boot) stays on
-    // QEMU in Auto because standard edk2-aarch64-code.fd has no AHCI/SATA DXE driver and 0.4.0
-    // Kosm-Bus drivers are not yet shipped; manual interactive Windows ISO also stays on QEMU.
     let win_unattended = Launch {
         installer: Some("/iso/win11.iso".into()),
         answer_disc: Some("/vm/answers.iso".into()),
@@ -289,22 +232,15 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
     };
     let win_unattended_ctx = VmmRoutingContext::from_launch(&win_unattended, true, false);
     assert!(win_unattended_ctx.needs_uefi_cdrom_boot);
-    assert!(!win_unattended_ctx.windows_kosm_bus_ready);
     assert_eq!(
         resolve_vmm_decision_with_env(VmmPreference::Auto, None, &win_unattended_ctx),
-        Ok(VmmKind::Qemu)
-    );
-    assert_eq!(
-        resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &win_unattended_ctx),
         Ok(VmmKind::GuesthouseVmm)
     );
     let win_manual_iso = Launch { installer: Some("/iso/win11.iso".into()), ..win.clone() };
     let win_manual_ctx = VmmRoutingContext::from_launch(&win_manual_iso, true, false);
     assert!(win_manual_ctx.needs_uefi_cdrom_boot);
-    assert!(!win_manual_ctx.windows_kosm_bus_ready);
-    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &win_manual_ctx), Ok(VmmKind::Qemu));
     assert_eq!(
-        resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &win_manual_ctx),
+        resolve_vmm_decision_with_env(VmmPreference::Auto, None, &win_manual_ctx),
         Ok(VmmKind::GuesthouseVmm)
     );
 
@@ -453,14 +389,14 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         );
     }
 
-    // USB host passthrough now routes to native guesthouse-vmm via usb-helper; missing native binary -> QEMU.
+    // USB host passthrough routes to native guesthouse-vmm; missing native binary errors cleanly.
     let usb_ctx = VmmRoutingContext::from_launch(&base_linux, true, true);
     assert_eq!(
         resolve_vmm_decision_with_env(VmmPreference::Auto, None, &usb_ctx),
         Ok(VmmKind::GuesthouseVmm)
     );
     let missing_ctx = VmmRoutingContext::from_launch(&base_linux, false, false);
-    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &missing_ctx), Ok(VmmKind::Qemu));
+    assert!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &missing_ctx).is_err());
 }
 
 #[test]
@@ -550,25 +486,24 @@ fn from_machine_launch_promotes_kosm_bus_ready_windows_and_gates_legacy_windows_
     )
     .unwrap();
 
-    // 1. Legacy Windows VM (no marker, no driver-version.txt) stays on QEMU in auto.
+    // 1. Legacy Windows VM (no marker, no driver-version.txt) still resolves to native guesthouse-vmm.
     let machine = crate::store::find(&machines, "win11").unwrap();
     let launch = machine.launch.clone().unwrap();
     let legacy = VmmRoutingContext::from_machine_launch(&machine, &launch, true, false);
     assert!(legacy.is_windows && legacy.has_tpm && legacy.has_cdrom_disc);
     assert!(!legacy.windows_kosm_bus_ready);
-    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &legacy), Ok(VmmKind::Qemu));
-    assert_eq!(
-        resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &legacy),
-        Ok(VmmKind::GuesthouseVmm)
-    );
+    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &legacy), Ok(VmmKind::GuesthouseVmm));
 
-    // 2. Older Windows driver version (0.3.243) still stays on QEMU in auto.
+    // 2. Older Windows driver version (0.3.243) still leaves marker unset while routing natively.
     crate::driver_version::record_reported(&win_dir, "0.3.243").unwrap();
     let old_drv = VmmRoutingContext::from_machine_launch(&machine, &launch, true, false);
     assert!(!old_drv.windows_kosm_bus_ready);
-    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &old_drv), Ok(VmmKind::Qemu));
+    assert_eq!(
+        resolve_vmm_decision_with_env(VmmPreference::Auto, None, &old_drv),
+        Ok(VmmKind::GuesthouseVmm)
+    );
 
-    // 3. Windows driver version >= MIN_WINDOWS_KOSM_BUS_DRIVER promotes Win11 + TPM + disc/stick.
+    // 3. Windows driver version >= MIN_WINDOWS_KOSM_BUS_DRIVER marks kosm-bus-ready.
     crate::driver_version::record_reported(&win_dir, VmmRoutingContext::MIN_WINDOWS_KOSM_BUS_DRIVER).unwrap();
     let new_drv = VmmRoutingContext::from_machine_launch(&machine, &launch, true, false);
     assert!(new_drv.windows_kosm_bus_ready);
@@ -578,23 +513,21 @@ fn from_machine_launch_promotes_kosm_bus_ready_windows_and_gates_legacy_windows_
         Ok(VmmKind::GuesthouseVmm)
     );
 
-    // 4. Explicit kosm-bus-ready marker also promotes Win11 even when driver-version.txt is older.
+    // 4. Explicit kosm-bus-ready marker remains sticky even if driver-version.txt is older.
     crate::driver_version::record_reported(&win_dir, "0.3.243").unwrap();
     fs::write(win_dir.join(VmmRoutingContext::WINDOWS_KOSM_BUS_MARKER), "").unwrap();
     let marked = VmmRoutingContext::from_machine_launch(&machine, &launch, true, false);
     assert!(marked.windows_kosm_bus_ready);
     assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &marked), Ok(VmmKind::GuesthouseVmm));
 
-    // 5. Manual interactive Windows ISO (installer without answer_disc) stays on QEMU in auto
-    //    even if the folder has a marker, because WinPE lacks Kosm-Bus input drivers.
+    // 5. Manual interactive Windows ISO leaves windows_kosm_bus_ready false while routing natively.
     let mut manual_iso = launch.clone();
     manual_iso.installer = Some("/tmp/win11.iso".into());
     manual_iso.answer_disc = None;
     let manual_ctx = VmmRoutingContext::from_machine_launch(&machine, &manual_iso, true, false);
     assert!(!manual_ctx.windows_kosm_bus_ready);
-    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &manual_ctx), Ok(VmmKind::Qemu));
     assert_eq!(
-        resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &manual_ctx),
+        resolve_vmm_decision_with_env(VmmPreference::Auto, None, &manual_ctx),
         Ok(VmmKind::GuesthouseVmm)
     );
 }
@@ -699,33 +632,15 @@ fn live_pid_recognizes_vmm_pid_with_responsive_vmm_sock_and_rejects_stale_vmm_pi
 }
 
 #[test]
-fn detect_kind_prefers_marker_then_socket_then_pid_and_defaults_to_qemu() {
+fn detect_kind_and_kind_for_socket_always_select_native() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let run = dir.path();
-    assert_eq!(detect_kind(run), VmmKind::Qemu);
-    assert_eq!(control_socket_for_run_dir(run), run.join("qmp.sock"));
-
-    // Presence of vmm.sock without qmp.sock selects native.
-    let _vmm_listener = UnixListener::bind(run.join("vmm.sock")).unwrap();
     assert_eq!(detect_kind(run), VmmKind::GuesthouseVmm);
     assert_eq!(control_socket_for_run_dir(run), run.join("vmm.sock"));
-
-    // Presence of qmp.sock takes precedence over vmm.sock when there is no marker.
-    let _qmp_listener = UnixListener::bind(run.join("qmp.sock")).unwrap();
-    assert_eq!(detect_kind(run), VmmKind::Qemu);
-
-    // Explicit backend marker overrides both sockets.
-    fs::write(run.join(BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
-    assert_eq!(detect_kind(run), VmmKind::GuesthouseVmm);
     fs::write(run.join(BACKEND_MARKER_FILE), "qemu\n").unwrap();
-    assert_eq!(detect_kind(run), VmmKind::Qemu);
-}
-
-#[test]
-fn kind_for_socket_distinguishes_vmm_sock_from_qmp() {
+    assert_eq!(detect_kind(run), VmmKind::GuesthouseVmm);
     assert_eq!(kind_for_socket(Path::new("/tmp/run/vmm.sock")), VmmKind::GuesthouseVmm);
-    assert_eq!(kind_for_socket(Path::new("/tmp/run/qmp.sock")), VmmKind::Qemu);
-    assert_eq!(kind_for_socket(Path::new("/tmp/run/custom.sock")), VmmKind::Qemu);
+    assert_eq!(kind_for_socket(Path::new("/tmp/run/custom.sock")), VmmKind::GuesthouseVmm);
 }
 
 #[test]
@@ -818,12 +733,9 @@ fn require_confinement_forbids_all_qemu_fallbacks_and_explicit_qemu() {
         Ok(VmmKind::GuesthouseVmm)
     );
 
-    // Every fallback path and explicit QEMU request must error with the confinement message.
-    let prefix = "This machine requires hypervisor confinement (require_confinement=true) and cannot start on unconfined QEMU: ";
+    // Every blocked native launch errors with the confinement message.
+    let prefix = "This machine requires hypervisor confinement (require_confinement=true) and cannot start: ";
     for (pref, env_ovr, ctx, reason_hint) in [
-        (VmmPreference::Auto, None, win_confined_no_drv, "kosm-bus"),
-        (VmmPreference::Qemu, None, linux_confined, "qemu"),
-        (VmmPreference::Auto, Some(VmmPreference::Qemu), linux_confined, "GUESTHOUSE_VMM"),
         (VmmPreference::Auto, None, VmmRoutingContext { has_legacy_pvg: true, ..linux_confined }, "PVG"),
         (
             VmmPreference::Auto,
@@ -837,15 +749,9 @@ fn require_confinement_forbids_all_qemu_fallbacks_and_explicit_qemu() {
             VmmRoutingContext { is_unsupported_arch: true, ..linux_confined },
             "arm64",
         ),
-        (
-            VmmPreference::Auto,
-            None,
-            VmmRoutingContext { kosm_bus_disabled: true, ..linux_confined },
-            "Kosm-Bus",
-        ),
     ] {
         let err = resolve_vmm_decision_with_env(pref, env_ovr, &ctx)
-            .expect_err("require_confinement=true must never fall back to QEMU");
+            .expect_err("require_confinement=true must fail when native backend is blocked");
         assert!(err.starts_with(prefix), "missing confinement prefix in '{err}'");
         assert!(
             err.to_ascii_lowercase().contains(&reason_hint.to_ascii_lowercase()),
@@ -879,5 +785,6 @@ fn require_confinement_forbids_all_qemu_fallbacks_and_explicit_qemu() {
     assert!(m2.require_confinement);
     let ctx = VmmRoutingContext::from_machine_launch(&m2, m2.launch.as_ref().unwrap(), true, false);
     assert!(ctx.require_confinement);
-    assert!(ctx.resolve(VmmPreference::Auto, None).is_err());
+    assert_eq!(ctx.resolve(VmmPreference::Auto, None), Ok(VmmKind::GuesthouseVmm));
+    assert!(VmmRoutingContext { native_available: false, ..ctx }.resolve(VmmPreference::Auto, None).is_err());
 }

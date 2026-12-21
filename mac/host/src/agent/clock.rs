@@ -458,6 +458,7 @@ mod tests {
         let agent = Agent::new(Config {
             machines,
             qemu: None,
+            native_vmm: None,
             rmhost: None,
             pvg_host: None,
             share: None,

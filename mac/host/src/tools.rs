@@ -444,14 +444,8 @@ pub fn locate_checked(tool: Tool, places: &Places) -> Result<Found, String> {
 }
 
 /// What a program found for `tool` has to be able to do, or the sentence saying it cannot.
-pub fn check(tool: Tool, program: &Path) -> Result<(), String> {
-    match tool {
-        Tool::PvgQemu if !crate::probe::qemu_has_device(program, "pvg-fwd") => Err(format!(
-            "The QEMU at {} cannot forward to the graphics process (it has no pvg-fwd). Choose one that has it in Settings.",
-            program.display()
-        )),
-        _ => Ok(()),
-    }
+pub fn check(_tool: Tool, _program: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(test)]

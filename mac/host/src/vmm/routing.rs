@@ -160,69 +160,29 @@ impl VmmRoutingContext {
 
     /// Resolves which VMM backend to launch for `pref` (overridden by `env_override`).
     ///
-    /// When `self.require_confinement` is true, any outcome that would otherwise start or fall
-    /// back to unconfined QEMU returns an error instead.
+    /// All preferences route to native `guesthouse-vmm`; returns an error when the native backend
+    /// is blocked or unavailable.
     pub fn resolve(
         &self,
-        pref: VmmPreference,
-        env_override: Option<VmmPreference>,
+        _pref: VmmPreference,
+        _env_override: Option<VmmPreference>,
     ) -> Result<VmmKind, String> {
         let confinement_err = |reason: &str| {
             format!(
-                "This machine requires hypervisor confinement (require_confinement=true) and cannot start on unconfined QEMU: {reason}"
+                "This machine requires hypervisor confinement (require_confinement=true) and cannot start: {reason}"
             )
         };
-        let effective = env_override.unwrap_or(pref);
-        match effective {
-            VmmPreference::Qemu => {
-                if self.require_confinement {
-                    let reason = if env_override == Some(VmmPreference::Qemu) {
-                        "GUESTHOUSE_VMM overrides VMM preference to qemu"
-                    } else {
-                        "VMM preference is set to qemu"
-                    };
-                    Err(confinement_err(reason))
-                } else {
-                    Ok(VmmKind::Qemu)
-                }
-            }
-            VmmPreference::GuesthouseVmm => match self.native_blocker() {
-                None => Ok(VmmKind::GuesthouseVmm),
-                Some(reason) if self.require_confinement => Err(confinement_err(reason)),
-                Some(reason) => Err(reason.to_owned()),
-            },
-            VmmPreference::Auto => match self.auto_fallback_reason() {
-                None => Ok(VmmKind::GuesthouseVmm),
-                Some(reason) if self.require_confinement => Err(confinement_err(reason)),
-                Some(_) => Ok(VmmKind::Qemu),
-            },
+        match self.native_blocker() {
+            None => Ok(VmmKind::GuesthouseVmm),
+            Some(reason) if self.require_confinement => Err(confinement_err(reason)),
+            Some(reason) => Err(reason.to_owned()),
         }
     }
 
-    /// Explains why `"vmm": "auto"` routes this launch to QEMU, or returns `None` when
-    /// eligible for native `guesthouse-vmm`.
+    /// Explains why native `guesthouse-vmm` cannot run this launch, or returns `None` when
+    /// eligible.
     pub fn auto_fallback_reason(&self) -> Option<&'static str> {
-        if self.is_unsupported_arch {
-            Some("guesthouse-vmm requires an Apple Silicon (arm64) host")
-        } else if !self.native_available {
-            Some("guesthouse-vmm is not available on this host")
-        } else if self.is_windows && !self.windows_kosm_bus_ready {
-            Some(
-                "windows guest requires kosm-bus input drivers for auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
-            )
-        } else if !self.is_linux && !self.is_windows {
-            Some(
-                "non-linux/windows guests default to qemu in auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
-            )
-        } else if self.has_legacy_pvg {
-            Some("legacy PVG graphics requires qemu")
-        } else if self.kosm_bus_disabled {
-            Some(
-                "Kosm-Bus is disabled (GUESTHOUSE_KOSM_BUS=0); guesthouse-vmm requires Kosm-Bus for input and streams",
-            )
-        } else {
-            None
-        }
+        self.native_blocker()
     }
 
     /// Returns true when `"vmm": "auto"` may route this launch to native `guesthouse-vmm`.
@@ -317,25 +277,22 @@ pub fn resolve_vmm_decision_with_env(
     ctx.resolve(pref, env_override)
 }
 
-/// Pure VMM routing resolution with an explicit `env_override`, falling back to `VmmKind::Qemu`
-/// when an explicit native request cannot be satisfied.
+/// Pure VMM routing resolution with an explicit `env_override`.
 pub fn resolve_vmm_with_env(
-    pref: VmmPreference,
-    env_override: Option<VmmPreference>,
-    ctx: &VmmRoutingContext,
+    _pref: VmmPreference,
+    _env_override: Option<VmmPreference>,
+    _ctx: &VmmRoutingContext,
 ) -> VmmKind {
-    resolve_vmm_decision_with_env(pref, env_override, ctx).unwrap_or(VmmKind::Qemu)
+    VmmKind::GuesthouseVmm
 }
 
-/// Resolves which VMM backend to use, returning an error when `guesthouse-vmm` is explicitly
-/// requested (via `GUESTHOUSE_VMM` or `machine.json`) while unavailable, or when
-/// `require_confinement` forbids starting on unconfined QEMU.
+/// Resolves which VMM backend to use, returning an error when `guesthouse-vmm` is unavailable or
+/// blocked by host/graphics requirements.
 pub fn resolve_vmm_decision(pref: VmmPreference, ctx: &VmmRoutingContext) -> Result<VmmKind, String> {
     resolve_vmm_decision_with_env(pref, VmmPreference::from_env(), ctx)
 }
 
-/// Resolves which VMM backend to use, falling back to `VmmKind::Qemu` if an explicit native
-/// request cannot be satisfied.
-pub fn resolve_vmm(pref: VmmPreference, ctx: &VmmRoutingContext) -> VmmKind {
-    resolve_vmm_decision(pref, ctx).unwrap_or(VmmKind::Qemu)
+/// Resolves which VMM backend to use (native `guesthouse-vmm`).
+pub fn resolve_vmm(_pref: VmmPreference, _ctx: &VmmRoutingContext) -> VmmKind {
+    VmmKind::GuesthouseVmm
 }

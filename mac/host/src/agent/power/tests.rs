@@ -53,22 +53,22 @@ fn state(agent: &Agent, id: &str) -> Status {
     lock(&agent.shared.slots)[id].status()
 }
 
-/// Answer the handshake and status. Let the test hold or release each stop/cont answer.
+/// Answer native `vmm.sock` status requests and yield each stop/cont connection.
 fn qmp(listener: &UnixListener, sessions: usize) -> Receiver<(String, UnixStream)> {
     let (said, heard) = mpsc::channel();
     let listener = listener.try_clone().unwrap();
     thread::spawn(move || {
-        for _ in 0..sessions {
+        let mut seen = 0;
+        while seen < sessions {
             let (mut stream, _) = listener.accept().unwrap();
             let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-            writeln!(stream, r#"{{"QMP":{{}}}}"#).unwrap();
             for line in &mut lines {
                 let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
-                match request["execute"].as_str().unwrap() {
-                    "qmp_capabilities" => reply(&mut stream),
-                    "query-status" => writeln!(stream, r#"{{"return":{{"running":true}}}}"#).unwrap(),
+                match request["op"].as_str().unwrap() {
+                    "status" => writeln!(stream, r#"{{"ok":true,"running":true}}"#).unwrap(),
                     name => {
                         said.send((name.to_owned(), stream)).unwrap();
+                        seen += 1;
                         break;
                     }
                 }
@@ -79,7 +79,7 @@ fn qmp(listener: &UnixListener, sessions: usize) -> Receiver<(String, UnixStream
 }
 
 fn reply(stream: &mut UnixStream) {
-    writeln!(stream, r#"{{"return":{{}}}}"#).unwrap();
+    writeln!(stream, r#"{{"ok":true}}"#).unwrap();
 }
 
 fn expect(heard: &Receiver<(String, UnixStream)>, command: &str) -> UnixStream {
@@ -126,7 +126,7 @@ fn closing_respects_a_manual_pause_and_overrides_the_app_default_per_machine() {
         agent.close_machine(id, default).unwrap();
         if stop {
             let heard = qmp(&listener, 1);
-            reply(&mut expect(&heard, "system_powerdown"));
+            reply(&mut expect(&heard, "powerdown"));
             assert!(matches!(state(&agent, id), Status::ShuttingDown { .. }));
         } else {
             assert_eq!(state(&agent, id), status);
@@ -348,11 +348,8 @@ fn a_qemu_already_stopped_outside_the_agent_is_left_alone() {
     let (mut stream, _) = listener.accept().unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-    writeln!(stream, r#"{{"QMP":{{}}}}"#).unwrap();
-    assert!(lines.next().unwrap().unwrap().contains("qmp_capabilities"));
-    reply(&mut stream);
-    assert!(lines.next().unwrap().unwrap().contains("query-status"));
-    writeln!(stream, r#"{{"return":{{"running":false}}}}"#).unwrap();
+    assert!(lines.next().unwrap().unwrap().contains(r#""op":"status""#));
+    writeln!(stream, r#"{{"ok":true,"running":false}}"#).unwrap();
     allowed.recv_timeout(WAIT).unwrap();
     assert!(lines.next().is_none());
     agent.power(Simulated(DID_WAKE), BUDGET);

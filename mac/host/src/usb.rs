@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
-//! USB host device enumeration (`system_profiler`) and QMP `usb-host` hot-plugging.
+//! USB host device enumeration (`system_profiler`) and native `guesthouse-vmm` hot-plugging.
 
-use crate::{control, store};
+use crate::store;
 use serde::Serialize;
-use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashSet};
+use serde_json::Value;
+use std::collections::HashSet;
 use std::path::Path;
-
-const QEMU_USB_TYPE: &str = "child<usb-host>";
-const QEMU_USB_BUS: &str = "xhci.0";
-const QMP_SOCKET: &str = "qmp.sock";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UsbDevice {
@@ -162,36 +158,15 @@ pub fn list_host_devices() -> Result<Vec<UsbDevice>, String> {
     Ok(Vec::new())
 }
 
-/// IDs of `usb-host` devices currently attached to the running VM on `qmp_socket`.
-pub fn attached_ids(qmp_socket: &Path) -> BTreeSet<String> {
-    let Ok(reply) = control::call(qmp_socket, "qom-list", Some(json!({ "path": "/machine/peripheral" })))
-    else {
-        return BTreeSet::new();
-    };
-    reply
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter(|entry| entry.get("type").and_then(Value::as_str) == Some(QEMU_USB_TYPE))
-                .filter_map(|entry| entry.get("name").and_then(Value::as_str).map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// Lists host USB devices and marks any currently attached to machine `id`.
 pub fn list_for_machine(machines: &Path, id: &str) -> Result<Vec<UsbDevice>, String> {
     store::find(machines, id)?;
     let run = store::run_folder(machines, id);
-    let attached = if crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm {
-        let sock = run.join(crate::vmm::VmmKind::GuesthouseVmm.control_socket_name());
-        crate::vmm::native::NativeControl::new(sock)
-            .usb_list()
-            .map(|ids| ids.into_iter().collect())
-            .unwrap_or_default()
-    } else {
-        attached_ids(&run.join(QMP_SOCKET))
-    };
+    let sock = run.join(crate::vmm::VmmKind::GuesthouseVmm.control_socket_name());
+    let attached: HashSet<String> = crate::vmm::native::NativeControl::new(sock)
+        .usb_list()
+        .map(|ids| ids.into_iter().collect())
+        .unwrap_or_default();
     let mut devices = list_host_devices()?;
     for dev in &mut devices {
         dev.attached = attached.contains(&dev.id);
@@ -203,7 +178,7 @@ pub fn valid_device_id(id: &str) -> bool {
     id.starts_with("usb-") && id.len() <= 48 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// Attaches a host USB device (by vendor/product ID) to running machine `id` over QMP.
+/// Attaches a host USB device (by vendor/product ID) to running machine `id` over `vmm.sock`.
 pub fn attach(
     machines: &Path,
     id: &str,
@@ -216,51 +191,22 @@ pub fn attach(
         return Err("Invalid USB device identifier.".to_owned());
     }
     let run = store::run_folder(machines, id);
-    if crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm {
-        let sock = run.join(crate::vmm::VmmKind::GuesthouseVmm.control_socket_name());
-        return crate::vmm::native::NativeControl::new(sock)
-            .usb_attach(device_id, vendor_id, product_id)
-            .map_err(|e| format!("Could not attach USB device: {e}"));
-    }
-    let qmp = run.join(QMP_SOCKET);
-    control::call(
-        &qmp,
-        "device_add",
-        Some(json!({
-            "driver": "usb-host",
-            "id": device_id,
-            "bus": QEMU_USB_BUS,
-            "vendorid": vendor_id,
-            "productid": product_id,
-        })),
-    )
-    .map(|_| ())
-    .map_err(|e| {
-        let msg = e.to_string();
-        if msg.contains("'usb-host' is not a valid device") || msg.contains("Parameter 'driver' expects") {
-            "This QEMU build does not have USB passthrough enabled (rebuild qemu/mac/build.sh with libusb-1.0).".to_owned()
-        } else {
-            format!("Could not attach USB device: {msg}")
-        }
-    })
+    let sock = run.join(crate::vmm::VmmKind::GuesthouseVmm.control_socket_name());
+    crate::vmm::native::NativeControl::new(sock)
+        .usb_attach(device_id, vendor_id, product_id)
+        .map_err(|e| format!("Could not attach USB device: {e}"))
 }
 
-/// Detaches USB device `device_id` from running machine `id` over QMP.
+/// Detaches USB device `device_id` from running machine `id` over `vmm.sock`.
 pub fn detach(machines: &Path, id: &str, device_id: &str) -> Result<(), String> {
     store::find(machines, id)?;
     if !valid_device_id(device_id) {
         return Err("Invalid USB device identifier.".to_owned());
     }
     let run = store::run_folder(machines, id);
-    if crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm {
-        let sock = run.join(crate::vmm::VmmKind::GuesthouseVmm.control_socket_name());
-        return crate::vmm::native::NativeControl::new(sock)
-            .usb_detach(device_id)
-            .map_err(|e| format!("Could not detach USB device: {e}"));
-    }
-    let qmp = run.join(QMP_SOCKET);
-    control::call(&qmp, "device_del", Some(json!({ "id": device_id })))
-        .map(|_| ())
+    let sock = run.join(crate::vmm::VmmKind::GuesthouseVmm.control_socket_name());
+    crate::vmm::native::NativeControl::new(sock)
+        .usb_detach(device_id)
         .map_err(|e| format!("Could not detach USB device: {e}"))
 }
 
@@ -335,70 +281,6 @@ mod tests {
         assert_eq!(devs[0].product_hex, "5581");
         assert_eq!(devs[0].id, "usb-0781-5581-0x01210000");
         assert_eq!(devs[1].roles, vec!["keyboard"]);
-    }
-
-    #[test]
-    fn qmp_attached_attach_detach_and_missing_libusb_error() {
-        let dir = scratch();
-        let machines = dir.0.join("Machines");
-        let run = store::run_folder(&machines, "win");
-        fs::create_dir_all(machines.join("win")).unwrap();
-        fs::create_dir_all(&run).unwrap();
-        fs::write(
-            machines.join("win/machine.json"),
-            r#"{"name":"Windows 11","kind":"windows","cores":4,"memory_mb":4096,"disk":"win.img"}"#,
-        )
-        .unwrap();
-
-        let sock = run.join(QMP_SOCKET);
-        let listener = UnixListener::bind(&sock).unwrap();
-        let server = thread::spawn(move || {
-            for idx in 0..4 {
-                let (stream, _) = listener.accept().unwrap();
-                let mut writer = stream.try_clone().unwrap();
-                let mut reader = BufReader::new(stream);
-                writeln!(writer, r#"{{"QMP":{{"version":{{}},"capabilities":[]}}}}"#).unwrap();
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                writeln!(writer, r#"{{"return":{{}}}}"#).unwrap();
-                line.clear();
-                reader.read_line(&mut line).unwrap();
-                let req: Value = serde_json::from_str(&line).unwrap();
-                match idx {
-                    0 => {
-                        assert_eq!(req["execute"], "qom-list");
-                        writeln!(
-                            writer,
-                            r#"{{"return":[{{"name":"usb-0781-5581-0x1","type":"child<usb-host>"}}]}}"#
-                        )
-                        .unwrap();
-                    }
-                    1 => {
-                        assert_eq!(req["execute"], "device_add");
-                        assert_eq!(req["arguments"]["driver"], "usb-host");
-                        writeln!(writer, r#"{{"return":{{}}}}"#).unwrap();
-                    }
-                    2 => {
-                        assert_eq!(req["execute"], "device_del");
-                        writeln!(writer, r#"{{"return":{{}}}}"#).unwrap();
-                    }
-                    _ => {
-                        writeln!(
-                            writer,
-                            r#"{{"error":{{"class":"GenericError","desc":"'usb-host' is not a valid device model name"}}}}"#
-                        )
-                        .unwrap();
-                    }
-                }
-            }
-        });
-
-        assert!(attached_ids(&sock).contains("usb-0781-5581-0x1"));
-        attach(&machines, "win", 0x0781, 0x5581, "usb-0781-5581-0x1").unwrap();
-        detach(&machines, "win", "usb-0781-5581-0x1").unwrap();
-        let err = attach(&machines, "win", 0x0781, 0x5581, "usb-0781-5581-0x1").unwrap_err();
-        assert!(err.contains("libusb-1.0"), "{err}");
-        server.join().unwrap();
     }
 
     #[test]

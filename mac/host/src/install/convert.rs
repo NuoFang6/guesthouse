@@ -14,26 +14,6 @@ use std::path::Path;
 
 pub use qcow2::convert_qcow2_to_raw;
 
-/// Legacy QEMU command-line builder retained for compatibility with callers/tests.
-pub fn qemu_args(source: &Path, socket: &Path) -> Vec<String> {
-    let text = |path: &Path| path.display().to_string().replace(',', ",,");
-    vec![
-        "-M".into(),
-        "none".into(),
-        "-accel".into(),
-        "qtest".into(),
-        "-nodefaults".into(),
-        "-display".into(),
-        "none".into(),
-        "-qmp".into(),
-        format!("unix:{},server=on,wait=off", text(socket)),
-        "-blockdev".into(),
-        format!("driver=file,filename={},node-name=srcf,read-only=on", text(source)),
-        "-blockdev".into(),
-        "driver=qcow2,file=srcf,node-name=src,read-only=on".into(),
-    ]
-}
-
 /// What in a qcow2 image's header would make a reader open another file of the Mac by a path the
 /// image chose, if anything does: a backing file, or an external data file (the header's
 /// incompatible feature bit 2, from version 3). Either would put that file's bytes on the new
@@ -255,16 +235,6 @@ mod tests {
             let entry = compressed_l2_entry(self.cluster_bits, coffset, comp.len());
             self.write_l2_entry(l2_idx, entry);
         }
-    }
-
-    #[test]
-    fn qemu_runs_with_no_machine_and_no_jit_and_reads_the_image_only() {
-        let args = qemu_args(Path::new("/d/Fedora,1.qcow2"), Path::new("/r/f/convert.sock"));
-        let line = args.join(" ");
-        assert!(line.starts_with("-M none -accel qtest -nodefaults -display none"));
-        assert!(line.contains("-qmp unix:/r/f/convert.sock,server=on,wait=off"));
-        assert!(line.contains("filename=/d/Fedora,,1.qcow2,node-name=srcf,read-only=on"));
-        assert!(line.contains("driver=qcow2,file=srcf,node-name=src,read-only=on"));
     }
 
     /// With a real image: `GH_QCOW2=... cargo test real_image -- --ignored`.

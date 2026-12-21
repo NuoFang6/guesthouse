@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Stand-ins for what the agent finds on a developer's Mac, so the tests need nothing outside
-//! the checkout: QEMU's firmware files, and the graphics process with its Kosmodrom beside it.
-//! Not every test uses every one.
+//! the checkout: UEFI firmware files, the native VMM stand-in (`fake_vmm`) with its companion
+//! helper binaries, and the graphics process with its Kosmodrom beside it.
 #![allow(dead_code)]
 
 use std::fs;
@@ -15,6 +15,30 @@ pub fn firmware_dir(root: &Path) -> PathBuf {
         fs::write(firmware.join(name), "x").unwrap();
     }
     firmware
+}
+
+fn place_regular_exec(src: &Path, dst: &Path) {
+    if dst.exists() {
+        let _ = fs::remove_file(dst);
+    }
+    if fs::hard_link(src, dst).is_err() {
+        fs::copy(src, dst).unwrap();
+    }
+}
+
+/// Installs the stand-in native VMM (`fake_vmm`) as regular executable files inside `root/vmm/`
+/// alongside `guesthouse-kosm-helper` (and `guesthouse-fsd` if needed). Returns `guesthouse-vmm`.
+pub fn vmm_binary(root: &Path) -> PathBuf {
+    let folder = root.join("vmm");
+    fs::create_dir_all(&folder).unwrap();
+    let src = Path::new(env!("CARGO_BIN_EXE_fake_vmm"));
+    let vmm = folder.join("guesthouse-vmm");
+    let helper = folder.join("guesthouse-kosm-helper");
+    let fsd = folder.join("guesthouse-fsd");
+    place_regular_exec(src, &vmm);
+    place_regular_exec(src, &helper);
+    place_regular_exec(src, &fsd);
+    vmm
 }
 
 /// The stand-in graphics process (`fake_pvg_host`) as the agent wants the real one: in a folder

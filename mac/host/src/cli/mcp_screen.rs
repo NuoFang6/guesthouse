@@ -2,19 +2,16 @@
 //! Headless stdio screen & input server for `guesthouse-vm mcp-screen MACHINE`.
 //!
 //! Captures screenshots on explicit `screenshot` RPCs via sibling `guesthouse-frame-snap` over
-//! `rmframes` (falling back to QMP `screendump` PPM on QEMU only), and dispatches keyboard/pointer
-//! actions via native `vmm.sock` `send_input` on `guesthouse-vmm` or QMP `input-send-event` on
-//! QEMU.
+//! `rmframes`, and dispatches keyboard/pointer actions via native `vmm.sock` `send_input`.
 
 use crate::cli::Problem;
 use crate::cli::ops;
-use crate::control;
 use crate::link::{HANDSHAKE_TIMEOUT, WRITE_TIMEOUT, connect_long};
 use crate::store::{self, Machine};
-use crate::vmm::{self, VmmKind};
+use crate::vmm;
 use guesthouse_basics::capped_line::read_capped_line;
 use guesthouse_mcp_core::encode::{EncodeOptions, FrameView, PixelFormat, encode_screenshot};
-use guesthouse_mcp_core::keys::{CoordSpace, EvdevStep, InputAction, QmpStep, to_evdev, to_qmp};
+use guesthouse_mcp_core::keys::{CoordSpace, EvdevStep, InputAction, to_evdev};
 use guesthouse_mcp_core::wire::{
     CapturedFrame, ClipboardAsk, InputAsk, LocalScreenBackend, ResizeAsk, RpcError, ScreenshotAsk,
     serve_stdio,
@@ -48,25 +45,13 @@ pub(super) fn run(machines: &Path, machine: &Machine) -> Result<(), Problem> {
         return Err(Problem::Failed(format!("{} is {}, not running.", machine.name, st.state)));
     }
     let run_dir = store::run_folder(machines, &machine.id);
-    let vmm_kind = vmm::detect_kind(&run_dir);
-    // On `guesthouse-vmm`, `vmm.sock` supports concurrent multi-client sessions directly.
-    // On QEMU, a machine the agent starts uses `qmp.sock` (the window holds `input.sock`, and
-    // QEMU takes one client per socket); a machine run by hand uses what its file names.
-    let control_socket = match vmm_kind {
-        VmmKind::GuesthouseVmm => run_dir.join(vmm::NATIVE_CONTROL_SOCKET),
-        VmmKind::Qemu => machine
-            .launch
-            .as_ref()
-            .map(|_| vmm::control_socket_for_run_dir(&run_dir))
-            .or_else(|| machine.qmp.as_deref().map(PathBuf::from))
-            .unwrap_or_else(|| vmm::control_socket_for_run_dir(&run_dir)),
-    };
+    // `vmm.sock` supports concurrent multi-client sessions directly.
+    let control_socket = run_dir.join(vmm::NATIVE_CONTROL_SOCKET);
     let frames_service =
         machine.frames.clone().or_else(|| machine.launch.as_ref().map(|l| l.frame_name.clone()));
     let (width, height) = initial_dimensions(machine);
     let mut backend = MacScreenBackend {
         run_dir,
-        vmm_kind,
         control_socket,
         clipboard: machine.clipboard.clone(),
         frames_service,
@@ -88,7 +73,6 @@ enum NativeInputStep {
 
 struct MacScreenBackend {
     run_dir: PathBuf,
-    vmm_kind: VmmKind,
     control_socket: PathBuf,
     clipboard: Option<String>,
     frames_service: Option<String>,
@@ -126,99 +110,27 @@ impl MacScreenBackend {
             capture_us: Some(u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)),
         })
     }
-
-    fn snap_qmp(&mut self, req: &ScreenshotAsk, start: Instant) -> Result<CapturedFrame, RpcError> {
-        let ppm_path = self.run_dir.join(format!("mcp-screendump-{}.ppm", std::process::id()));
-        control::call(&self.control_socket, "screendump", Some(json!({ "filename": ppm_path })))
-            .map_err(|e| RpcError::transport(format!("QMP screendump failed: {e}")))?;
-        let raw = fs::read(&ppm_path);
-        let _ = fs::remove_file(&ppm_path);
-        let raw = raw.map_err(|e| RpcError::transport(format!("read QMP screendump: {e}")))?;
-        let (rgba, width, height) = parse_ppm_p6(&raw).map_err(RpcError::transport)?;
-        self.width = width;
-        self.height = height;
-        let opts = EncodeOptions { format: &req.format, quality: req.quality, max_width: req.max_width };
-        let image = encode_screenshot(
-            FrameView {
-                pixels: &rgba,
-                width,
-                height,
-                stride: width as usize * 4,
-                format: PixelFormat::Rgba8,
-            },
-            opts,
-        )
-        .map_err(RpcError::transport)?;
-        Ok(CapturedFrame {
-            image,
-            frame_number: None,
-            capture_us: Some(u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)),
-        })
-    }
 }
 
 impl LocalScreenBackend for MacScreenBackend {
     fn connect(&mut self, _req: &Value) -> Result<Value, RpcError> {
-        let backend = match self.vmm_kind {
-            VmmKind::GuesthouseVmm => "rmframes+vmm",
-            VmmKind::Qemu => {
-                if self.snap_helper.is_some() && self.frames_service.is_some() {
-                    "rmframes"
-                } else {
-                    "qmp"
-                }
-            }
-        };
         Ok(json!({
             "width": self.width,
             "height": self.height,
-            "backend": backend,
+            "backend": "rmframes+vmm",
         }))
     }
 
     fn screenshot(&mut self, req: ScreenshotAsk) -> Result<CapturedFrame, RpcError> {
         let start = Instant::now();
-        if self.vmm_kind == VmmKind::GuesthouseVmm {
-            return self
-                .snap_rmframes(&req, start)
-                .map_err(|e| RpcError::transport(format!("native VMM screenshot failed: {e}")));
-        }
-        if self.snap_helper.is_some()
-            && self.frames_service.is_some()
-            && let Ok(frame) = self.snap_rmframes(&req, start)
-        {
-            return Ok(frame);
-        }
-        self.snap_qmp(&req, start)
+        self.snap_rmframes(&req, start)
+            .map_err(|e| RpcError::transport(format!("native VMM screenshot failed: {e}")))
     }
 
     fn input(&mut self, req: InputAsk) -> Result<usize, RpcError> {
-        match self.vmm_kind {
-            VmmKind::GuesthouseVmm => {
-                let steps = evdev_to_native_steps(&req.actions, req.coord_space, self.width, self.height)
-                    .map_err(RpcError::invalid)?;
-                send_native_steps(&self.control_socket, &steps)
-            }
-            VmmKind::Qemu => {
-                let steps = to_qmp(&req.actions, req.coord_space, self.width, self.height)
-                    .map_err(RpcError::invalid)?;
-                // One conversation for the whole request: the pointer's states go as calls of their
-                // own, and a new connection for each can find QEMU not yet listening again.
-                let failed =
-                    |e: std::io::Error| RpcError::transport(format!("QMP input-send-event failed: {e}"));
-                let mut qmp = control::Session::open(&self.control_socket).map_err(failed)?;
-                for step in &steps {
-                    match step {
-                        QmpStep::Events(events) => {
-                            qmp.call("input-send-event", Some(json!({ "events": events })))
-                                .map_err(failed)?;
-                        }
-                        QmpStep::Sleep(ms) => thread::sleep(Duration::from_millis(*ms)),
-                    }
-                }
-                Ok(steps.len())
-            }
-        }
+        let steps = evdev_to_native_steps(&req.actions, req.coord_space, self.width, self.height)
+            .map_err(RpcError::invalid)?;
+        send_native_steps(&self.control_socket, &steps)
     }
 
     fn resize(&mut self, req: ResizeAsk) -> Result<(u32, u32), RpcError> {
@@ -409,50 +321,6 @@ fn parse_rmfs(raw: &[u8]) -> Result<(u32, u32, usize, PixelFormat, &[u8]), Strin
     Ok((width, height, stride, fmt, &raw[20..20 + need]))
 }
 
-fn parse_ppm_p6(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
-    if !bytes.starts_with(b"P6") {
-        return Err("screendump is not P6 PPM".into());
-    }
-    let mut tokens: [u32; 3] = [0; 3];
-    let mut found = 0;
-    let mut i = 2;
-    while found < 3 && i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i < bytes.len() && bytes[i] == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let word = std::str::from_utf8(&bytes[start..i]).map_err(|_| "bad PPM header".to_owned())?;
-        tokens[found] = word.parse::<u32>().map_err(|_| "bad PPM number".to_owned())?;
-        found += 1;
-    }
-    if found != 3 || i >= bytes.len() || tokens[0] == 0 || tokens[1] == 0 || tokens[2] != 255 {
-        return Err("unsupported PPM header".into());
-    }
-    let body = &bytes[i + 1..];
-    let pixels = usize::try_from(tokens[0])
-        .ok()
-        .and_then(|w| w.checked_mul(tokens[1] as usize))
-        .ok_or_else(|| "PPM image too large".to_owned())?;
-    let need = pixels.checked_mul(3).ok_or_else(|| "PPM byte size overflow".to_owned())?;
-    if body.len() < need {
-        return Err("truncated PPM body".into());
-    }
-    let mut rgba = Vec::with_capacity(pixels * 4);
-    for chunk in body[..need].as_chunks::<3>().0 {
-        rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
-    }
-    Ok((rgba, tokens[0], tokens[1]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,7 +459,6 @@ mod tests {
 
         let mut backend = MacScreenBackend {
             run_dir: dir.path().to_path_buf(),
-            vmm_kind: VmmKind::GuesthouseVmm,
             control_socket: sock,
             clipboard: None,
             frames_service: None,

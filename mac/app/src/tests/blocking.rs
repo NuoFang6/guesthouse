@@ -323,26 +323,24 @@ fn the_usb_list_is_read_off_the_loop_and_a_second_look_waits() {
     assert_eq!(work::of(&rig.app, "vm"), None);
 }
 
-/// Stands in for a running machine's QEMU on its QMP socket for `calls` conversations: the
-/// greeting, the capabilities, and an empty answer to the one command asked.
-fn stand_in_qmp(support: &Path, calls: usize) -> (Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+/// Stands in for a running machine's `guesthouse-vmm` on `vmm.sock` for `calls` JSON RPC requests.
+fn stand_in_vmm(support: &Path, calls: usize) -> (Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
     use std::io::{BufReader, Write};
     let run = guesthouse_core::store::run_folder(&support.join("Machines"), "vm");
     std::fs::create_dir_all(&run).unwrap();
-    let listener = std::os::unix::net::UnixListener::bind(run.join("qmp.sock")).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(run.join("vmm.sock")).unwrap();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let kept = Arc::clone(&asked);
     let server = std::thread::spawn(move || {
         for _ in 0..calls {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
-            writeln!(stream, r#"{{"QMP": {{"version": {{}}, "capabilities": []}}}}"#).unwrap();
-            for _ in 0..2 {
-                let line =
-                    guesthouse_basics::capped_line::read_capped_line(&mut reader, 4096).unwrap().unwrap();
-                kept.lock().unwrap().push(line.trim().to_owned());
-                writeln!(stream, r#"{{"return": []}}"#).unwrap();
-            }
+            let line = guesthouse_basics::capped_line::read_capped_line(&mut reader, 4096).unwrap().unwrap();
+            let trimmed = line.trim().to_owned();
+            let reply =
+                if trimmed.contains("usb_list") { r#"{"ok":true,"devices":[]}"# } else { r#"{"ok":true}"# };
+            kept.lock().unwrap().push(trimmed);
+            writeln!(stream, "{reply}").unwrap();
         }
     });
     (asked, server)
@@ -367,14 +365,14 @@ fn usb_attach_and_detach_ask_qemu_off_the_loop() {
         roles: Vec::new(),
         attached: false,
     }];
-    // device_add, then the list's qom-list.
-    let (asked, qemu) = stand_in_qmp(tmp.path(), 2);
+    // usb_attach, then the list's usb_list.
+    let (asked, vmm) = stand_in_vmm(tmp.path(), 2);
 
     running(&mut rig);
     rig.act(UiAction::Devices(DevicesAction::AttachUsb("usb-1234-5678-1".into())));
     let card = devices(&rig).usb.unwrap();
     assert_eq!(card.note, "Attaching the USB device…");
-    assert!(asked.lock().unwrap().is_empty(), "QEMU not asked yet");
+    assert!(asked.lock().unwrap().is_empty(), "VMM not asked yet");
     let button = |card: &guesthouse_ui::areas::devices::CardVm<guesthouse_ui::areas::devices::DevicesRow>| {
         card.rows.iter().find_map(|row| match row {
             guesthouse_ui::areas::devices::DevicesRow::Note(note) if note.id == "usb-usb-1234-5678-1" => {
@@ -388,17 +386,17 @@ fn usb_attach_and_detach_ask_qemu_off_the_loop() {
     assert!(rig.toast().0.starts_with("Wait until this has finished: Attaching"), "{:?}", rig.toast());
     rig.finish();
     assert_eq!(rig.toast(), ("Attached Stick".into(), false));
-    qemu.join().unwrap();
+    vmm.join().unwrap();
     let asked = asked.lock().unwrap().clone();
-    assert!(asked[1].contains("device_add") && asked[1].contains("usb-host"), "{asked:?}");
-    assert!(asked[3].contains("qom-list"), "{asked:?}");
+    assert!(asked[0].contains("usb_attach") && asked[0].contains("usb-1234-5678-1"), "{asked:?}");
+    assert!(asked[1].contains("usb_list"), "{asked:?}");
 
-    // The error path: no QEMU answers any more.
+    // The error path: no VMM answers any more.
     running(&mut rig);
     rig.act(UiAction::Devices(DevicesAction::DetachUsb("usb-1234-5678-1".into())));
     assert_eq!(devices(&rig).usb.unwrap().note, "Detaching the USB device…");
     rig.finish();
-    assert!(rig.toast().1, "QEMU's silence shows as before: {:?}", rig.toast());
+    assert!(rig.toast().1, "VMM's silence shows as before: {:?}", rig.toast());
     assert_eq!(work::of(&rig.app, "vm"), None);
 }
 

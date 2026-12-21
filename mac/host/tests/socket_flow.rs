@@ -32,6 +32,7 @@ fn the_socket_is_owner_only_in_an_owner_only_folder_and_its_owner_can_use_it() {
     let agent = Agent::new(Config {
         machines: base.join("Machines"),
         qemu: None,
+        native_vmm: None,
         rmhost: None,
         pvg_host: None,
         share: None,

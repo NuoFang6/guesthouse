@@ -77,24 +77,16 @@ pub fn find_native_vmm_binary() -> Option<PathBuf> {
     find_native_vmm_binary_for(qemu.as_deref(), false)
 }
 
-/// Locates `guesthouse-vmm` for a launch given an optional `qemu` path and code-signing status.
+/// Locates `guesthouse-vmm` for a launch given an optional sibling path and code-signing status.
 ///
 /// Signed builds ignore `GUESTHOUSE_VMM_BIN` and only accept a sibling inside their own bundle.
-/// When a non-standard QEMU stand-in (such as test `fake_qemu`) is passed without an explicit
-/// `GUESTHOUSE_VMM_BIN`, discovery stays scoped to `GUESTHOUSE_VMM_BIN` so stand-in tests are not
-/// hijacked by a host-installed `guesthouse-vmm`.
 pub fn find_native_vmm_binary_for(qemu: Option<&Path>, signed: bool) -> Option<PathBuf> {
     let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
     if signed {
         return find_native_vmm_binary_in(None, qemu, exe.as_deref(), false);
     }
     let env_bin = crate::environment::development(VMM_BIN_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let is_custom_qemu_standin =
-        qemu.is_some_and(|q| q.file_name() != Some(OsStr::new(crate::tools::Tool::Qemu.file_name())));
-    if is_custom_qemu_standin {
-        return env_bin.filter(|p| is_executable_file(p));
-    }
-    // Only fall back to /Applications/Guesthouse.app when no explicit qemu bundle path was given.
+    // Only fall back to /Applications/Guesthouse.app when no explicit bundle path was given.
     let allow_app_bundle = qemu.is_none() && !crate::environment::isolated();
     find_native_vmm_binary_in(env_bin.as_deref(), qemu, exe.as_deref(), allow_app_bundle)
 }

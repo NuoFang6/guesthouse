@@ -755,6 +755,7 @@ mod tests {
         let agent = Agent::new(crate::agent::Config {
             machines,
             qemu: None,
+            native_vmm: None,
             rmhost: None,
             pvg_host: None,
             share: None,

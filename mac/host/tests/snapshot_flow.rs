@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
-//! Snapshots beside the agent, with `fake_qemu` standing in for QEMU: refused while the agent runs the
+//! Snapshots beside the agent, with `fake_vmm` standing in for `guesthouse-vmm`: refused while the agent runs the
 //! machine, taken and gone back to once it is off, and a going back a crash cut short finished before
 //! the machine starts.
 #![cfg(target_os = "macos")]
@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-const FAKE_QEMU: &str = env!("CARGO_BIN_EXE_fake_qemu");
 const WAIT: Duration = Duration::from_secs(15);
 
 /// A support folder with one startable machine, `win`, removed afterwards.
@@ -55,7 +54,8 @@ impl Support {
     fn agent(&self) -> Agent {
         Agent::new(Config {
             machines: self.machines(),
-            qemu: Some(PathBuf::from(FAKE_QEMU)),
+            qemu: None,
+            native_vmm: Some(support::vmm_binary(&self.0)),
             rmhost: None,
             pvg_host: Some(support::graphics_process(&self.0)),
             share: None,

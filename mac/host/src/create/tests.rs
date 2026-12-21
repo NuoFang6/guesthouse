@@ -67,12 +67,12 @@ fn linux_iso_boots_the_read_only_disc_until_ejected_and_keeps_the_disk() {
     let iso = request.disk.canonicalize().unwrap();
     assert_eq!(linux_iso(&machine), Some(iso.as_path()));
     assert_eq!(fs::metadata(&machine.disk).unwrap().len(), 8 * GIB);
-    let args = crate::launch::qemu_args(machine.launch.as_ref().unwrap());
-    assert!(args.iter().any(|a| a.contains("media=cdrom,readonly=on") && a.contains("alpine,, aarch64.iso")));
-    assert!(args.iter().any(|a| a.contains("drive=cd,bootindex=0")));
-    assert!(args.iter().any(|a| a.ends_with("/serial.sock,server=on,wait=off")));
-    assert!(args.iter().any(|a| a == "chardev:console"));
-    assert!(!args.iter().any(|a| a == "-kernel" || a == "-initrd" || a == "-append"));
+    let launch = machine.launch.as_ref().unwrap();
+    let args = crate::vmm::native::command_args(launch, &launch.run_dir, None, Default::default());
+    assert!(args.windows(2).any(|w| w[0] == "--cdrom" && w[1].contains("alpine, aarch64.iso")), "{args:?}");
+    assert!(args.windows(2).any(|w| w[0] == "--boot-order" && w[1] == "cd,hd"), "{args:?}");
+    assert!(args.windows(2).any(|w| w[0] == "--serial-sock" && w[1].ends_with("/serial.sock")), "{args:?}");
+    assert!(!args.iter().any(|a| a == "--kernel" || a == "--initrd" || a == "--append"), "{args:?}");
     assert!(!machines.join(&id).join(crate::install::state::STATE_FILE).exists());
 
     eject_linux_iso(&machines, &id).unwrap();

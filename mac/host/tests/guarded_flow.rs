@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
-//! The graphics process with stand-ins: `fake_pvg_host` for the graphics process and `fake_qemu`,
-//! which connects to its socket as QEMU's `pvg-fwd` does. Covers the start order, a graphics
+//! The graphics process with stand-ins: `fake_pvg_host` for the graphics process and `fake_vmm`,
+//! which connects to its socket. Covers the start order, a graphics
 //! process that ends before its socket or while the machine runs, with a keeper and without, one
 //! that outstays its QEMU,
 //! a new agent finding both again, and a program that is refused before anything starts.
@@ -18,7 +18,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const FAKE_QEMU: &str = env!("CARGO_BIN_EXE_fake_qemu");
 const WAIT: Duration = Duration::from_secs(15);
 
 struct Support(PathBuf);
@@ -59,7 +58,8 @@ impl Support {
     fn agent(&self) -> Agent {
         Agent::new(Config {
             machines: self.0.join("Machines"),
-            qemu: Some(PathBuf::from(FAKE_QEMU)),
+            qemu: None,
+            native_vmm: Some(support::vmm_binary(&self.0)),
             rmhost: None,
             pvg_host: Some(self.graphics_process()),
             share: None,
@@ -149,10 +149,10 @@ fn the_graphics_process_starts_first_and_both_end_when_the_machine_does() {
     assert!(host_args.contains(&format!("--socket\n{}", run.join("host.sock").display())));
     assert!(host_args.contains("--frames\nguesthouse.win\n--modes\n"));
     assert!(!host_args.contains("--window") && !host_args.contains("--kosm-only"));
-    let qemu_args = fs::read_to_string(run.join("fake-qemu.args")).unwrap();
-    assert!(qemu_args.contains("virt,memory-backend=ram"));
-    let device = format!("pvg-fwd,id=pvg,socket={},kosm-only=on\n", run.join("host.sock").display());
-    assert!(qemu_args.contains(&device), "{qemu_args}");
+    let vmm_args = fs::read_to_string(run.join("fake-vmm.args")).unwrap();
+    let expected_sock = format!("--pvg-socket\n{}\n", run.join("host.sock").display());
+    assert!(vmm_args.contains(&expected_sock), "{vmm_args}");
+    assert!(vmm_args.contains("--pvg-kosm-only\n1\n"), "{vmm_args}");
     let (host, qemu) = (pid_of(&run, "host.pid"), pid_of(&run, "machine.pid"));
     assert!(host.started <= qemu.started || host.pid != qemu.pid);
 
@@ -172,8 +172,8 @@ fn a_graphics_process_that_ends_before_its_socket_fails_the_start_with_its_last_
     let reason = state_of(&agent, "hostfail").reason.unwrap();
     assert!(reason.contains("graphics process"), "{reason}");
     assert!(reason.contains("the frame name guesthouse.hostfail is taken"), "{reason}");
-    // QEMU was never started.
-    assert!(!support.run("hostfail").join("fake-qemu.args").exists());
+    // VMM was never started.
+    assert!(!support.run("hostfail").join("fake-vmm.args").exists());
     assert!(!support.run("hostfail").join("host.pid").exists());
     // And it can be tried again, which fails the same way.
     assert!(op(&agent, "start", "hostfail").ok);
@@ -274,8 +274,8 @@ fn nothing_is_left_behind_when_qemu_is_ended_from_outside() {
     wait_state(&agent, "win", "running");
     let run = support.run("win");
     let (host, qemu) = (pid_of(&run, "host.pid"), pid_of(&run, "machine.pid"));
-    // QEMU goes while no agent is looking: its pid file stays.
-    let _ = fs::remove_file(run.join("fake-qemu.args"));
+    // VMM goes while no agent is looking: its pid file stays.
+    let _ = fs::remove_file(run.join("fake-vmm.args"));
     process::terminate(&qemu);
     // (the first agent also notices; what matters is that nothing is left behind)
     wait_for("both gone", || gone(&qemu) && gone(&host));
@@ -287,41 +287,23 @@ fn nothing_is_left_behind_when_qemu_is_ended_from_outside() {
 fn programs_that_cannot_do_the_job_are_refused_before_anything_starts() {
     let support = Support::new();
     support.machine("win");
-    let script = |name: &str, body: &str| {
-        let path = support.0.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    };
-    let plain_qemu = script("plain-qemu", r#"echo 'name "virtio-gpu-pci"'"#);
-    let older_qemu = script("older-qemu", r#"echo 'name "pvg-fwd"'"#);
     let host = support.graphics_process();
     let lone = support.0.join("lone");
     fs::create_dir_all(&lone).unwrap();
     std::os::unix::fs::symlink(&host, lone.join("guesthouse-pvg-host")).unwrap();
     let agent = support.agent();
-    let start = |qemu: &Path, host: &Path| {
+    let start = |host: &Path| {
         request(
             &agent,
-            &format!(
-                r#"{{"v":1,"id":1,"op":"start","machine":"win","qemu":"{}","pvg_host":"{}"}}"#,
-                qemu.display(),
-                host.display()
-            ),
+            &format!(r#"{{"v":1,"id":1,"op":"start","machine":"win","pvg_host":"{}"}}"#, host.display()),
         )
     };
-    let refused = start(&plain_qemu, &host);
-    assert!(!refused.ok);
-    assert!(refused.error.unwrap().contains("pvg-fwd"));
-    // A QEMU whose pvg-fwd cannot make Kosmodrom's device, and a graphics process without it.
-    let refused = start(&older_qemu, &host);
-    assert!(refused.error.unwrap().contains("kosm-only"));
-    let refused = start(Path::new(FAKE_QEMU), &lone.join("guesthouse-pvg-host"));
+    let refused = start(&lone.join("guesthouse-pvg-host"));
     assert!(refused.error.unwrap().contains("libkosm_host.dylib"));
     assert_eq!(state_of(&agent, "win").state, "failed");
     assert!(!support.run("win").join("host.pid").exists());
-    // Naming the right ones starts it.
-    let started = start(Path::new(FAKE_QEMU), &host);
+    // Naming the right one starts it.
+    let started = start(&host);
     assert!(started.ok, "{:?}", started.error);
     wait_state(&agent, "win", "running");
     assert!(op(&agent, "force_off", "win").ok);
@@ -396,7 +378,8 @@ fn a_new_agent_that_finds_a_machine_running_with_sharing_on_shares_it() {
     let rmhost = support.fake_rmhost();
     let second = Agent::new(Config {
         machines: support.0.join("Machines"),
-        qemu: Some(PathBuf::from(FAKE_QEMU)),
+        qemu: None,
+        native_vmm: Some(support::vmm_binary(&support.0)),
         rmhost: Some(rmhost),
         pvg_host: Some(support.graphics_process()),
         share: None,

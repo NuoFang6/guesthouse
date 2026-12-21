@@ -19,7 +19,6 @@ use super::{Agent, diagnostics, lock};
 use crate::launch::{self, Launch};
 use crate::process::{self, Pid};
 use crate::state::{Ending, Event, Status};
-use crate::tools::{self, Tool};
 use std::fs;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
@@ -63,24 +62,8 @@ impl Agent {
         Ok(host)
     }
 
-    /// Checks the programs a start needs: a QEMU with `pvg-fwd` and the graphics process. Returns
-    /// the graphics process's path.
-    pub(super) fn check_graphics(&self, qemu: &Path, pvg_host: Option<&str>) -> Result<PathBuf, String> {
-        let host = self.find_graphics_host(pvg_host)?;
-        tools::check(Tool::PvgQemu, qemu)?;
-        Ok(host)
-    }
-
-    /// Kosmodrom's device needs a QEMU and a graphics process that can make it; without them the
-    /// start fails. Its option ROM is the machine's own or the one beside QEMU's firmware; with
-    /// neither the machine starts with no firmware picture.
-    pub(super) fn settle_kosm(&self, launch: &mut Launch, qemu: &Path, host: &Path) -> Result<(), String> {
-        let qemu_knows = crate::probe::qemu_has_kosm_only(qemu);
-        self.settle_kosm_for(launch, qemu_knows, &[qemu], host)
-    }
-
-    /// Verifies Kosmodrom support for either QEMU or native `guesthouse-vmm` and locates
-    /// `kosmfb.rom` beside any of `search_bins` or `firmware_dir`.
+    /// Verifies Kosmodrom support for native `guesthouse-vmm` and locates `kosmfb.rom` beside
+    /// any of `search_bins` or `firmware_dir`.
     pub(super) fn settle_kosm_for(
         &self,
         launch: &mut Launch,

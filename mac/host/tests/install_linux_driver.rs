@@ -46,6 +46,7 @@ impl Support {
         Agent::new(Config {
             machines: self.0.join("Machines"),
             qemu: None,
+            native_vmm: None,
             rmhost: None,
             pvg_host: None,
             share: None,

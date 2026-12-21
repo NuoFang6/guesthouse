@@ -145,7 +145,6 @@ fn write_exec(path: &Path, body: &str) {
 fn install_fake_native_bundle(helpers: &Path, with_kosm_helper: bool) {
     fs::write(helpers.join(launch::KOSM_DYLIB), b"dylib").unwrap();
     write_exec(&helpers.join("guesthouse-pvg-host"), FAKE_SOCKET_DAEMON_SCRIPT);
-    write_exec(&helpers.join("qemu-system-aarch64"), "#!/bin/sh\necho 'QEMU_SELECTED' >&2\nexit 99\n");
     write_exec(&helpers.join("guesthouse-vmm"), FAKE_VMM_SCRIPT);
     if with_kosm_helper {
         write_exec(&helpers.join(crate::tools::KOSM_HELPER_BINARY), FAKE_KOSM_HELPER_SCRIPT);
@@ -206,7 +205,8 @@ fn agent_auto_routes_linux_to_native_guesthouse_vmm_and_runs_full_lifecycle() {
 
     let agent = Agent::new(Config {
         machines: machines.clone(),
-        qemu: Some(helpers.join("qemu-system-aarch64")),
+        qemu: None,
+        native_vmm: Some(helpers.join("guesthouse-vmm")),
         rmhost: None,
         pvg_host: Some(helpers.join("guesthouse-pvg-host")),
         share: None,
@@ -230,7 +230,7 @@ fn agent_auto_routes_linux_to_native_guesthouse_vmm_and_runs_full_lifecycle() {
     assert_eq!(crate::vmm::detect_kind(&run_dir), crate::vmm::VmmKind::GuesthouseVmm);
     assert!(run_dir.join(crate::vmm::NATIVE_LOG_FILE).is_file());
     assert!(fs::read_to_string(run_dir.join(crate::vmm::NATIVE_LOG_FILE)).unwrap().contains("started"));
-    assert!(!run_dir.join(crate::vmm::QEMU_CONTROL_SOCKET).exists());
+    assert!(!run_dir.join("qmp.sock").exists());
 
     let emitted: Vec<String> =
         fs::read_to_string(run_dir.join("fake-vmm.args")).unwrap().lines().map(str::to_owned).collect();
@@ -336,7 +336,8 @@ fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus(
 
     let agent = Agent::new(Config {
         machines: machines.clone(),
-        qemu: Some(helpers.join("qemu-system-aarch64")),
+        qemu: None,
+        native_vmm: Some(helpers.join("guesthouse-vmm")),
         rmhost: None,
         pvg_host: Some(helpers.join("guesthouse-pvg-host")),
         share: None,
@@ -391,11 +392,16 @@ fn agent_explicit_native_routes_windows_to_guesthouse_vmm_with_pvg_and_kosm_bus(
     assert!(agent.handle(r#"{"v":1,"id":2,"op":"shutdown","machine":"win11"}"#).contains(r#""ok":true"#));
     wait_for_state(&rx, "win11", "off");
 
-    // 2. Windows with vmm="auto" stays on QEMU (refused by dummy QEMU probe, never hits native).
+    // 2. Windows with vmm="auto" also routes to native guesthouse-vmm.
     let auto_reply: serde_json::Value =
         serde_json::from_str(&agent.handle(r#"{"v":1,"id":3,"op":"start","machine":"win11-auto"}"#)).unwrap();
-    assert_eq!(auto_reply["ok"], false, "dummy qemu must reject auto-routed windows: {auto_reply}");
-    assert!(!store::run_folder(&machines, "win11-auto").join("fake-vmm.args").exists());
+    assert_eq!(auto_reply["ok"], true, "auto-routed windows must start natively: {auto_reply}");
+    wait_for_state(&rx, "win11-auto", "running");
+    assert!(store::run_folder(&machines, "win11-auto").join("fake-vmm.args").exists());
+    assert!(
+        agent.handle(r#"{"v":1,"id":31,"op":"shutdown","machine":"win11-auto"}"#).contains(r#""ok":true"#)
+    );
+    wait_for_state(&rx, "win11-auto", "off");
 
     // 3. Windows with vmm="guesthouse-vmm" and tpm=true is allowed natively (never rejected
     //    with the legacy "Virtual TPM 2.0 requires QEMU." refusal).
@@ -504,6 +510,7 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
     let agent_native = Agent::new(Config {
         machines: machines.clone(),
         qemu: Some(helpers_with_vmm.join("qemu-system-aarch64")),
+        native_vmm: Some(helpers_with_vmm.join("guesthouse-vmm")),
         rmhost: None,
         pvg_host: Some(helpers_with_vmm.join("guesthouse-pvg-host")),
         share: None,
@@ -585,12 +592,19 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
         wait_for_state(&rx, vm_id, "off");
     }
 
-    // 3. Explicit vmm="qemu" routes to QEMU.
+    // 3. Legacy vmm="qemu" also routes to native guesthouse-vmm.
     let reply: serde_json::Value =
         serde_json::from_str(&agent_native.handle(r#"{"v":1,"id":3,"op":"start","machine":"fed-qemu"}"#))
             .unwrap();
-    assert_eq!(reply["ok"], false, "fed-qemu must hit sentinel QEMU probe: {reply}");
-    assert!(!store::run_folder(&machines, "fed-qemu").join("fake-vmm.args").exists());
+    assert_eq!(reply["ok"], true, "fed-qemu must route to native guesthouse-vmm: {reply}");
+    wait_for_state(&rx, "fed-qemu", "running");
+    assert!(store::run_folder(&machines, "fed-qemu").join("fake-vmm.args").exists());
+    assert!(
+        agent_native
+            .handle(r#"{"v":1,"id":30,"op":"shutdown","machine":"fed-qemu"}"#)
+            .contains(r#""ok":true"#)
+    );
+    wait_for_state(&rx, "fed-qemu", "off");
 
     // 4. Legacy 9p shared folder auto-promotes to VirtIO-FS natively (auto & explicit).
     for (req_id, stop_id, vm_id) in [(31, 32, "fed-9p"), (7, 70, "fed-9p-native")] {
@@ -616,6 +630,7 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
     let agent_fallback = Agent::new(Config {
         machines: machines.clone(),
         qemu: Some(helpers_no_vmm.join("qemu-system-aarch64")),
+        native_vmm: None,
         rmhost: None,
         pvg_host: Some(helpers_no_vmm.join("guesthouse-pvg-host")),
         share: None,
@@ -630,7 +645,8 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
     let fb: serde_json::Value =
         serde_json::from_str(&agent_fallback.handle(r#"{"v":1,"id":8,"op":"start","machine":"fed-legacy"}"#))
             .unwrap();
-    assert_eq!(fb["ok"], false, "missing guesthouse-vmm must fall back to sentinel QEMU: {fb}");
+    assert_eq!(fb["ok"], false, "missing guesthouse-vmm must fail cleanly: {fb}");
+    assert!(fb["error"].as_str().unwrap_or_default().contains("not available"), "{fb}");
     assert!(!run_dir.join("fake-vmm.args").exists());
 }
 
@@ -698,6 +714,7 @@ fn agent_auto_routes_kosm_bus_ready_windows_webdav_live_disc_and_manual_linux_is
     let agent = Agent::new(Config {
         machines: machines.clone(),
         qemu: Some(helpers.join("qemu-system-aarch64")),
+        native_vmm: Some(helpers.join("guesthouse-vmm")),
         rmhost: None,
         pvg_host: Some(helpers.join("guesthouse-pvg-host")),
         share: Some(helpers.join("guesthouse-share")),
@@ -828,7 +845,8 @@ fn agent_refuses_native_start_when_kosm_helper_missing_for_nat_sound_or_virtiofs
 
     let agent = Agent::new(Config {
         machines: machines.clone(),
-        qemu: Some(helpers.join("qemu-system-aarch64")),
+        qemu: None,
+        native_vmm: Some(helpers.join("guesthouse-vmm")),
         rmhost: None,
         pvg_host: Some(helpers.join("guesthouse-pvg-host")),
         share: None,
@@ -898,26 +916,16 @@ fn agent_persists_windows_promotion_ratchet_and_enforces_require_confinement() {
     let make_win = |id: &str, vmm: &str, require_confinement: bool| {
         let vm = machines.join(id);
         fs::create_dir_all(&vm).unwrap();
-        fs::write(vm.join("disk.img"), vec![0x44u8; 65_536]).unwrap();
-        fs::write(vm.join("code.fd"), b"uefi-code").unwrap();
-        fs::write(vm.join("vars.fd"), b"uefi-vars").unwrap();
-        fs::write(vm.join("kosmfb.rom"), b"rom").unwrap();
-        fs::write(
-            vm.join(store::MACHINE_FILE),
-            serde_json::json!({
-                "name": id,
-                "kind": "windows",
-                "cores": 4,
-                "memory_mb": 4096,
-                "disk": "disk.img",
-                "firmware_code": "code.fd",
-                "firmware_vars": "vars.fd",
-                "vmm": vmm,
-                "require_confinement": require_confinement
-            })
-            .to_string(),
-        )
-        .unwrap();
+        for (f, b) in [
+            ("disk.img", vec![0x44u8; 65_536]),
+            ("code.fd", b"c".to_vec()),
+            ("vars.fd", b"v".to_vec()),
+            ("kosmfb.rom", b"r".to_vec()),
+        ] {
+            fs::write(vm.join(f), b).unwrap();
+        }
+        let json = serde_json::json!({"name": id, "kind": "windows", "cores": 4, "memory_mb": 4096, "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd", "vmm": vmm, "require_confinement": require_confinement});
+        fs::write(vm.join(store::MACHINE_FILE), json.to_string()).unwrap();
         vm
     };
 
@@ -927,7 +935,8 @@ fn agent_persists_windows_promotion_ratchet_and_enforces_require_confinement() {
 
     let agent = Agent::new(Config {
         machines: machines.clone(),
-        qemu: Some(helpers.join("qemu-system-aarch64")),
+        qemu: None,
+        native_vmm: Some(helpers.join("guesthouse-vmm")),
         rmhost: None,
         pvg_host: Some(helpers.join("guesthouse-pvg-host")),
         share: None,
@@ -972,15 +981,19 @@ fn agent_persists_windows_promotion_ratchet_and_enforces_require_confinement() {
     );
     wait_for_state(&rx, "win-ratchet", "off");
 
-    // 3. require_confinement=true refuses QEMU fallback for Windows without drivers and explicit QEMU.
-    for (req_id, vm_id) in [(5, "win-confined-auto"), (6, "win-confined-qemu")] {
+    // 3. Even legacy vmm="qemu" or auto without drivers routes natively under require_confinement=true.
+    for (req_id, stop_id, vm_id) in [(5, 50, "win-confined-auto"), (6, 60, "win-confined-qemu")] {
         let reply: serde_json::Value = serde_json::from_str(
             &agent.handle(&format!(r#"{{"v":1,"id":{req_id},"op":"start","machine":"{vm_id}"}}"#)),
         )
         .unwrap();
-        assert_eq!(reply["ok"], false, "{vm_id} must refuse unconfined QEMU: {reply}");
-        let err = reply["error"].as_str().unwrap_or_default();
-        assert!(err.contains("require_confinement=true"), "{vm_id}: unexpected error '{err}'");
-        assert!(!store::run_folder(&machines, vm_id).join("fake-vmm.args").exists());
+        assert_eq!(reply["ok"], true, "{vm_id} must start on native guesthouse-vmm: {reply}");
+        wait_for_state(&rx, vm_id, "running");
+        assert!(
+            agent
+                .handle(&format!(r#"{{"v":1,"id":{stop_id},"op":"shutdown","machine":"{vm_id}"}}"#))
+                .contains(r#""ok":true"#)
+        );
+        wait_for_state(&rx, vm_id, "off");
     }
 }

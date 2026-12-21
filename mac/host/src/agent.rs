@@ -49,9 +49,9 @@ mod webdav;
 
 /// The pid file in a machine's run folder, which also tells snapshots the machine runs.
 pub const PID_FILE: &str = "machine.pid";
-/// QEMU's own output, and so the reason it did not start.
+/// Native `guesthouse-vmm` log file.
 #[cfg(test)]
-const LOG_FILE: &str = crate::vmm::QEMU_LOG_FILE;
+const LOG_FILE: &str = crate::vmm::NATIVE_LOG_FILE;
 const POLL: Duration = Duration::from_millis(200);
 /// How long a guest has to react to the power button press before it is pressed once more. The
 /// first press may only have woken a guest whose display was off (measured on Windows 11 ARM:
@@ -104,8 +104,10 @@ pub struct InstallConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub machines: PathBuf,
-    /// The QEMU binary when a request names none (`GUESTHOUSE_QEMU`).
+    /// Legacy QEMU binary path when a request names none (`GUESTHOUSE_QEMU`).
     pub qemu: Option<PathBuf>,
+    /// Native `guesthouse-vmm` binary path when explicitly configured (`GUESTHOUSE_VMM_BIN`).
+    pub native_vmm: Option<PathBuf>,
     /// The rmhost program when no request has named one (`GUESTHOUSE_RMHOST`).
     pub rmhost: Option<PathBuf>,
     /// The graphics process when a request names none (`GUESTHOUSE_PVG_HOST`).
@@ -144,6 +146,7 @@ impl Config {
         Some(Config {
             machines: store::default_folder()?,
             qemu: programs.qemu,
+            native_vmm: programs.native_vmm,
             rmhost: programs.rmhost,
             install: InstallConfig {
                 fake: programs.fake_install,

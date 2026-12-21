@@ -45,6 +45,9 @@ fn cli_agent_config(machines: &Path) -> Config {
         if cfg.qemu.is_none() {
             cfg.qemu = sibling_tool("qemu-system-aarch64");
         }
+        if cfg.native_vmm.is_none() {
+            cfg.native_vmm = sibling_tool(crate::vmm::NATIVE_VMM_BINARY);
+        }
         if cfg.pvg_host.is_none() {
             cfg.pvg_host = sibling_tool("guesthouse-pvg-host");
         }
@@ -62,6 +65,7 @@ fn cli_agent_config(machines: &Path) -> Config {
     Config {
         machines: machines.to_path_buf(),
         qemu: sibling_tool("qemu-system-aarch64"),
+        native_vmm: sibling_tool(crate::vmm::NATIVE_VMM_BINARY),
         rmhost: sibling_tool("rmhost"),
         pvg_host: sibling_tool("guesthouse-pvg-host"),
         share: sibling_tool(guesthouse_share_core::SHARE_PROGRAM),

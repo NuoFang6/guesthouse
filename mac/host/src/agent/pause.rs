@@ -274,25 +274,20 @@ pub(super) mod tests {
     /// Long enough for a thread that should send nothing to have sent it.
     const QUIET: Duration = Duration::from_millis(400);
 
-    /// A QMP socket for machine `id` that answers every conversation: `query-status` with
-    /// `status`, a command named in `refuse` with an error, everything else with `{}`. Each
-    /// command's name comes out of the receiver in the order it was sent.
+    /// A native `vmm.sock` server for machine `id` that answers every 1-line JSON RPC request.
     fn fake_qmp(machines: &Path, id: &str, status: &'static str, refuse: &'static str) -> Receiver<String> {
         let run = crate::store::run_folder(machines, id);
         std::fs::create_dir_all(&run).unwrap();
-        let listener = UnixListener::bind(run.join("qmp.sock")).unwrap();
+        let listener = UnixListener::bind(run.join(crate::vmm::NATIVE_CONTROL_SOCKET)).unwrap();
         let (said, heard) = mpsc::channel();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 let mut writer = stream.try_clone().unwrap();
                 let mut lines = BufReader::new(stream).lines();
-                writeln!(writer, r#"{{"QMP": {{"version": {{}}, "capabilities": []}}}}"#).unwrap();
-                let _capabilities = lines.next();
-                writeln!(writer, r#"{{"return": {{}}}}"#).unwrap();
                 let Some(Ok(line)) = lines.next() else { continue };
                 let request: Value = serde_json::from_str(&line).unwrap();
-                let command = request["execute"].as_str().unwrap_or_default().to_string();
+                let command = request["op"].as_str().unwrap_or_default().to_string();
                 if command == "stop" && refuse == "lose-stop-reply" {
                     let _ = said.send(command);
                     continue;
@@ -301,9 +296,13 @@ pub(super) mod tests {
                     thread::sleep(crate::link::HANDSHAKE_TIMEOUT + Duration::from_millis(200));
                 }
                 let reply = match command.as_str() {
-                    "query-status" => format!(r#"{{"return": {status}}}"#),
-                    name if name == refuse => r#"{"error": {"class": "GenericError", "desc": "no"}}"#.into(),
-                    _ => r#"{"return": {}}"#.into(),
+                    "status" => {
+                        let mut val: Value = serde_json::from_str(status).unwrap();
+                        val["ok"] = Value::Bool(true);
+                        val.to_string()
+                    }
+                    name if name == refuse => r#"{"ok": false, "error": "no"}"#.into(),
+                    _ => r#"{"ok": true}"#.into(),
                 };
                 let _ = writeln!(writer, "{reply}");
                 let _ = said.send(command);
@@ -316,6 +315,7 @@ pub(super) mod tests {
         Config {
             machines,
             qemu: None,
+            native_vmm: None,
             rmhost: None,
             pvg_host: None,
             share: None,
@@ -434,7 +434,7 @@ pub(super) mod tests {
         assert_eq!(ask(&agent, "shutdown")["ok"], true);
         assert_eq!(state(&agent), "stopping");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
-        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "system_powerdown");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "powerdown");
     }
 
     #[test]
@@ -447,7 +447,7 @@ pub(super) mod tests {
         assert_eq!(ask(&agent, "shutdown")["ok"], true);
         drop(turn);
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
-        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "system_powerdown");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "powerdown");
     }
 
     #[test]
@@ -458,7 +458,7 @@ pub(super) mod tests {
         assert_eq!(ask(&agent, "pause")["error"], "the machine is shutting down");
         assert!(lock(&agent.shared.slots)["m"].again.is_some());
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
-        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "system_powerdown");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "powerdown");
     }
 
     #[test]
@@ -480,7 +480,7 @@ pub(super) mod tests {
         let ticket = agent.change("m", Event::Pause, None).unwrap().unwrap();
         agent.tell("m", ticket, "stop");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "stop");
-        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "query-status");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "status");
         assert_eq!(state(&agent), "paused");
     }
 
@@ -561,7 +561,7 @@ pub(super) mod tests {
         let (sender, events) = mpsc::channel();
         let _subscription = agent.subscribe(sender);
         let heard = fake_qmp(&machines, "m", r#"{"running": false, "status": "paused"}"#, "");
-        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "query-status");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "status");
         assert!(events.recv_timeout(WAIT).unwrap().contains("paused"));
         assert_eq!(state(&agent), "paused");
         assert_eq!(ask(&agent, "continue")["ok"], true);
@@ -584,7 +584,7 @@ pub(super) mod tests {
             process::write_file(&run.join(super::super::PID_FILE), &me).unwrap();
         }
         let agent = Agent::new(config(machines));
-        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "query-status");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "status");
         let listed: Vec<(String, String)> = agent
             .list()
             .into_iter()

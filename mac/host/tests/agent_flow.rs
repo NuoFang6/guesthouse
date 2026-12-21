@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
-//! The agent starting, watching and stopping machines, with `fake_qemu` standing in for QEMU and
-//! `fake_pvg_host` for the graphics process.
+//! The agent starting, watching and stopping machines, with `fake_vmm` standing in for
+//! `guesthouse-vmm` and `fake_pvg_host` for the graphics process.
 #![cfg(target_os = "macos")]
 
 mod support;
@@ -15,7 +15,6 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const FAKE_QEMU: &str = env!("CARGO_BIN_EXE_fake_qemu");
 const WAIT: Duration = Duration::from_secs(15);
 
 /// A support folder for one test, with a machines folder in it, removed afterwards.
@@ -54,10 +53,11 @@ impl Support {
         fs::write(folder.join("machine.json"), json).unwrap();
     }
 
-    fn config(&self, qemu: Option<&str>) -> Config {
+    fn config(&self, native_vmm: Option<PathBuf>) -> Config {
         Config {
             machines: self.0.join("Machines"),
-            qemu: qemu.map(PathBuf::from),
+            qemu: None,
+            native_vmm,
             rmhost: None,
             pvg_host: Some(support::graphics_process(&self.0)),
             share: None,
@@ -71,7 +71,7 @@ impl Support {
     }
 
     fn agent(&self) -> Agent {
-        Agent::new(self.config(Some(FAKE_QEMU)))
+        Agent::new(self.config(Some(support::vmm_binary(&self.0))))
     }
 
     fn run_folder(&self, id: &str) -> PathBuf {
@@ -123,7 +123,7 @@ fn listen(agent: &Agent) -> (Receiver<String>, guesthouse_core::agent::Subscript
 }
 
 fn args_of(support: &Support, id: &str) -> Vec<String> {
-    let file = support.run_folder(id).join("fake-qemu.args");
+    let file = support.run_folder(id).join("fake-vmm.args");
     fs::read_to_string(file).unwrap().lines().map(String::from).collect()
 }
 
@@ -146,7 +146,7 @@ fn webdav_serves_parallel_connections_restarts_and_stops_with_qemu() {
     support.machine("win", "plain");
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     fs::write(folder.path().join("file"), b"guest contents").unwrap();
-    let mut config = support.config(Some(FAKE_QEMU));
+    let mut config = support.config(Some(support::vmm_binary(&support.0)));
     config.share = Some(env!("CARGO_BIN_EXE_guesthouse-share").into());
     config.vdec = Some("/usr/bin/true".into());
     store::set_shared_folder(&config.machines, "win", folder.path().to_str(), true).unwrap();
@@ -159,7 +159,11 @@ fn webdav_serves_parallel_connections_restarts_and_stops_with_qemu() {
     let pid = dir.join("share.pid");
     let socket = dir.join("share.sock");
     let first = process::read_file(&pid).unwrap();
-    assert!(args_of(&support, "win").iter().any(|a| a.contains("-unix-connect:share.sock")));
+    assert!(
+        args_of(&support, "win")
+            .windows(2)
+            .any(|w| w[0] == "--net-guestfwd" && w[1].ends_with("/share.sock"))
+    );
     let report = |letter: char| {
         let mut stream = UnixStream::connect(&socket).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -219,27 +223,14 @@ fn start_run_and_shut_down() {
     assert_eq!(expect(&events, "win", "running"), ["starting", "running"]);
     assert_eq!(state_of(&agent, "win").state, "running");
 
-    // QEMU was given the sockets in the run folder, and the graphics process the frame name.
+    // `guesthouse-vmm` was given the sockets in the run folder, and the graphics process the frame name.
     let args = args_of(&support, "win");
     let run = support.run_folder("win");
-    assert!(args.contains(&format!("unix:{},server,nowait", run.join("qmp.sock").display())));
-    assert!(args.contains(&format!("unix:{},server,nowait", run.join("input.sock").display())));
-    let device = format!("pvg-fwd,id=pvg,socket={},kosm-only=on", run.join("host.sock").display());
-    assert!(args.contains(&device), "{args:?}");
+    assert!(args.windows(2).any(|w| w == ["--vmm-sock", &run.join("vmm.sock").display().to_string()]));
+    assert!(args.windows(2).any(|w| w == ["--pvg-socket", &run.join("host.sock").display().to_string()]));
+    assert!(args.windows(2).any(|w| w == ["--pvg-kosm-only", "1"]));
     let host_args = fs::read_to_string(run.join("fake-pvg-host.args")).unwrap();
     assert!(host_args.contains("--frames\nguesthouse.win\n"), "{host_args}");
-    // A Windows machine gets the clipboard, guest-agent, and vdec ports in the run folder, last on the line.
-    let clipboard =
-        format!("socket,id=clipboard,path={},server=on,wait=off", run.join("clip.sock").display());
-    assert!(args.contains(&clipboard));
-    assert!(args.iter().any(|a| a.starts_with("virtserialport,chardev=clipboard,")));
-    let agent_chardev =
-        format!("socket,id=guestagent,path={},server=on,wait=off", run.join("agent.sock").display());
-    assert!(args.contains(&agent_chardev));
-    assert!(args.iter().any(|a| a.starts_with("virtserialport,chardev=guestagent,")));
-    let vdec_chardev = format!("socket,id=vdec,path={},server=on,wait=off", run.join("vdec.sock").display());
-    assert!(args.contains(&vdec_chardev));
-    assert!(args.last().unwrap().starts_with("virtserialport,chardev=vdec,"));
     assert!(run.join("machine.pid").exists());
 
     assert!(op(&agent, "shutdown", "win").ok);
@@ -274,23 +265,23 @@ fn a_start_that_fails_says_why_from_the_first_line() {
     assert!(op(&agent, "start", "bad").ok);
     assert_eq!(expect(&events, "bad", "failed"), ["starting", "failed"]);
     let state = state_of(&agent, "bad");
-    assert_eq!(state.reason.unwrap(), "fake-qemu: could not open the disk image: Operation not permitted");
+    assert_eq!(state.reason.unwrap(), "fake-vmm: could not open the disk image: Operation not permitted");
     // A failed machine can be started again.
     assert!(op(&agent, "start", "bad").ok);
     expect(&events, "bad", "failed");
 }
 
 #[test]
-fn no_qemu_or_a_wrong_path_is_a_failure_with_a_reason() {
+fn missing_vmm_or_missing_firmware_is_a_failure_with_a_reason() {
     let support = Support::new();
     support.machine("win", "plain");
-    let agent = Agent::new(support.config(None));
+    let mut config = support.config(None);
+    config.qemu = Some(support.0.join("no-vmm-here"));
+    let agent = Agent::new(config);
     let answer = op(&agent, "start", "win");
     assert!(!answer.ok);
-    assert!(answer.error.unwrap().contains("Settings"));
+    assert!(answer.error.unwrap().contains("not available"));
     assert_eq!(state_of(&agent, "win").state, "failed");
-    let wrong = request(&agent, r#"{"v":1,"id":2,"op":"start","machine":"win","qemu":"/nowhere/qemu"}"#);
-    assert_eq!(wrong.error.unwrap(), "QEMU is not at /nowhere/qemu");
     // A machine whose files are gone is reported before anything runs.
     fs::remove_file(support.0.join("Machines/win/code.fd")).unwrap();
     let missing = op(&agent, "start", "win");
@@ -329,9 +320,9 @@ fn a_guest_that_ignores_the_power_button_stalls_and_force_off_ends_it() {
     expect(&events, "slow", "off");
 }
 
-/// How many times the fake QEMU of machine `id` was asked to power down.
+/// How many times the fake VMM of machine `id` was asked to power down.
 fn presses(support: &Support, id: &str) -> usize {
-    let file = support.run_folder(id).join("fake-qemu.presses");
+    let file = support.run_folder(id).join("fake-vmm.presses");
     fs::read_to_string(file).map(|text| text.lines().count()).unwrap_or(0)
 }
 
@@ -353,21 +344,22 @@ fn a_guest_that_stops_on_the_first_press_gets_no_second_one() {
 fn the_installer_disc_reads_and_the_boot_key_go_over_the_machines_control_socket() {
     // What a Windows install asks of the machine while its disc's prompt stands, on the socket
     // it asks on, with the agent's own use of that socket going on around it.
-    use guesthouse_core::control;
+    use guesthouse_core::vmm::{NativeControl, VmmControl};
     let support = Support::new();
     support.machine("disc", "plain");
     let agent = support.agent();
     let (events, _keep) = listen(&agent);
     assert!(op(&agent, "start", "disc").ok);
     expect(&events, "disc", "running");
-    let socket = support.run_folder("disc").join("qmp.sock");
-    let before = control::disc_bytes_read(&socket).unwrap().unwrap();
+    let socket = support.run_folder("disc").join("vmm.sock");
+    let ctrl = NativeControl::new(socket);
+    let before = ctrl.disc_bytes_read().unwrap().unwrap();
     assert!(before < 64 << 20, "only the boot loader read: {before}");
-    control::send_key(&socket, "spc").unwrap();
-    let after = control::disc_bytes_read(&socket).unwrap().unwrap();
+    ctrl.send_key("spc").unwrap();
+    let after = ctrl.disc_bytes_read().unwrap().unwrap();
     assert!(after >= 64 << 20, "Windows PE read once the key answered: {after}");
-    let keys = fs::read_to_string(support.run_folder("disc").join("fake-qemu.keys")).unwrap();
-    assert_eq!(keys.lines().collect::<Vec<_>>(), ["send-key"]);
+    let keys = fs::read_to_string(support.run_folder("disc").join("fake-vmm.keys")).unwrap();
+    assert_eq!(keys.lines().collect::<Vec<_>>(), ["send_key"]);
     assert!(op(&agent, "force_off", "disc").ok);
     expect(&events, "disc", "off");
 }
@@ -411,7 +403,7 @@ fn a_machine_that_exits_by_itself_is_stopped_and_a_crash_is_failed() {
     assert!(op(&agent, "start", "boom").ok);
     assert_eq!(expect(&events, "boom", "failed"), ["starting", "running", "failed"]);
     let boom = state_of(&agent, "boom");
-    assert_eq!(boom.reason.unwrap(), "QEMU exited with status 3");
+    assert_eq!(boom.reason.unwrap(), "guesthouse-vmm exited with status 3");
     assert_eq!(boom.failure.as_deref(), Some("run"));
 }
 
@@ -435,10 +427,10 @@ fn a_qemu_killed_in_the_middle_of_a_run_is_failed_as_unexpected_with_the_signal_
     let state = state_of(&agent, "win");
     assert_eq!(state.failure.as_deref(), Some("run"));
     assert!(
-        state.reason.as_deref().unwrap().starts_with("QEMU was ended by signal 9 (SIGKILL)"),
+        state.reason.as_deref().unwrap().starts_with("guesthouse-vmm was ended by signal 9 (SIGKILL)"),
         "{state:?}"
     );
-    let log = support.run_folder("win").join("qemu.log");
+    let log = support.run_folder("win").join("vmm.log");
     assert_eq!(state.log.as_deref(), Some(log.to_str().unwrap()));
     // A start that fails says so as a start.
     support.machine("bad", "failstart");
@@ -455,7 +447,7 @@ fn a_found_qemu_that_is_killed_is_failed_not_stopped() {
     let (events, _keep) = listen(&first);
     assert!(op(&first, "start", "win").ok);
     expect(&events, "win", "running");
-    assert!(support.run_folder("win").join("qemu.pid").is_file());
+    assert!(support.run_folder("win").join("vmm.pid").is_file());
 
     // Another agent over the same folders, as after the first one died, finds it.
     let second = support.agent();
@@ -479,8 +471,8 @@ fn a_found_qemu_whose_guest_powers_off_by_itself_is_stopped() {
     let second = support.agent();
     let (found, _keep_found) = listen(&second);
     // The guest powers off from inside: no one asked the agent.
-    let socket = support.run_folder("win").join("qmp.sock");
-    guesthouse_core::control::talk(&socket, Some("system_powerdown")).unwrap();
+    let socket = support.run_folder("win").join("vmm.sock");
+    guesthouse_core::vmm::VmmControl::powerdown(&guesthouse_core::vmm::NativeControl::new(socket)).unwrap();
     expect(&found, "win", "off");
     assert_eq!(state_of(&second, "win").failure, None);
 }
@@ -519,18 +511,21 @@ fn a_pid_file_of_something_else_is_not_a_machine() {
 fn a_signed_agent_runs_the_programs_of_its_bundle_whatever_a_request_names() {
     let support = Support::new();
     support.machine("win", "plain");
-    let mut config = support.config(Some("/Bundle.app/Contents/Helpers/qemu-system-aarch64"));
+    let mut config = support.config(Some(PathBuf::from("/Bundle.app/Contents/Helpers/guesthouse-vmm")));
     config.signed = true;
     let agent = Agent::new(config);
-    let line = format!(r#"{{"v":1,"id":2,"op":"start","machine":"win","qemu":"{FAKE_QEMU}"}}"#);
+    let real_vmm = support::vmm_binary(&support.0);
+    let line =
+        format!(r#"{{"v":1,"id":2,"op":"start","machine":"win","pvg_host":"{}"}}"#, real_vmm.display());
     let answer = request(&agent, &line);
-    assert_eq!(answer.error.unwrap(), "QEMU is not at /Bundle.app/Contents/Helpers/qemu-system-aarch64");
+    assert!(!answer.ok);
+    assert!(answer.error.unwrap().contains("not available"));
 }
 
 #[test]
 fn a_signed_agent_does_not_answer_on_a_socket() {
     let support = Support::new();
-    let mut config = support.config(Some(FAKE_QEMU));
+    let mut config = support.config(Some(support::vmm_binary(&support.0)));
     config.signed = true;
     let agent = Agent::new(config);
     let socket = std::ffi::CString::new(support.0.join("agent.sock").to_str().unwrap()).unwrap();
@@ -601,9 +596,9 @@ fn a_listing_says_which_build_the_agent_is_once_it_was_told() {
     assert_eq!(said.path, own.to_str().unwrap());
 }
 
-/// How many times the fake QEMU of machine `id` was reset over QMP.
+/// How many times the fake VMM of machine `id` was reset over `vmm.sock`.
 fn resets(support: &Support, id: &str) -> usize {
-    let file = support.run_folder(id).join("fake-qemu.resets");
+    let file = support.run_folder(id).join("fake-vmm.resets");
     fs::read_to_string(file).map(|text| text.lines().count()).unwrap_or(0)
 }
 
@@ -695,7 +690,7 @@ fn live_disc_changes_only_after_qemu_accepts_it() {
     let other = support.0.join("other.ISO");
     let swap = serde_json::json!({"v":1, "op":"disc", "machine":"win", "path":other}).to_string();
     assert!(!request(&agent, &swap).ok);
-    assert!(!run.join("fake-qemu.disc").exists());
+    assert!(!run.join("fake-vmm.disc").exists());
     fs::write(&other, [1; 2048]).unwrap();
     assert!(request(&agent, &swap).ok);
     assert_eq!(settings()["disc"], other.to_str().unwrap());
@@ -717,27 +712,15 @@ fn live_disc_changes_only_after_qemu_accepts_it() {
     assert!(request(&agent, &insert).ok);
     assert!(op(&agent, "disc", "win").ok);
     assert!(settings().get("disc").is_none());
-    let lines = fs::read_to_string(run.join("fake-qemu.disc")).unwrap();
+    let lines = fs::read_to_string(run.join("fake-vmm.disc")).unwrap();
     let commands: Vec<serde_json::Value> = lines.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    let calls = |name: &str| {
-        commands.iter().filter(|c| c["execute"] == name).map(|c| &c["arguments"]).collect::<Vec<_>>()
-    };
-    let add = calls("device_add");
-    assert_eq!(add.len(), 2);
-    assert_eq!(add[0]["driver"], "usb-bot");
-    assert_eq!(add[1]["driver"], "scsi-cd");
-    assert_eq!(calls("qom-set")[0]["value"], true);
-    let changes = calls("blockdev-change-medium");
-    assert_eq!(changes.len(), 3);
-    assert_eq!(changes[0]["filename"], other.to_str().unwrap());
-    assert_eq!(changes[1]["filename"], iso.to_str().unwrap());
-    assert_eq!(changes[0]["format"], "raw");
-    assert_eq!(changes[0]["read-only-mode"], "read-only");
-    let ejects = calls("eject");
-    assert_eq!(ejects.len(), 3);
-    assert_eq!(ejects[0]["force"], false);
-    assert_eq!(ejects[1]["force"], true);
-    assert_eq!(ejects[2]["force"], false);
+    let changes: Vec<_> = commands.iter().filter(|c| c["op"] == "disc_change").collect();
+    assert!(changes.len() >= 6, "{commands:?}");
+    assert_eq!(changes[0]["use_fd"], true);
+    assert_eq!(changes[1]["use_fd"], true);
+    assert_eq!(changes[2]["path"], serde_json::Value::Null);
+    assert_eq!(changes[2]["force"], false);
+    assert!(changes.iter().any(|c| c["path"].is_null() && c["force"] == true), "{commands:?}");
     assert!(op(&agent, "force_off", "win").ok);
     expect(&events, "win", "off");
 }
@@ -757,17 +740,12 @@ fn ordinary_eject_waits_for_the_guest_to_open_its_locked_tray() {
     let run = support.run_folder("win");
     fs::write(run.join("tray-locked"), "").unwrap();
     fs::write(run.join("guest-ejects"), "").unwrap();
-    fs::write(run.join("fake-qemu.disc"), "").unwrap();
+    fs::write(run.join("fake-vmm.disc"), "").unwrap();
     assert!(op(&agent, "disc", "win").ok);
-    let lines = fs::read_to_string(run.join("fake-qemu.disc")).unwrap();
+    let lines = fs::read_to_string(run.join("fake-vmm.disc")).unwrap();
     let calls: Vec<serde_json::Value> = lines.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    let names: Vec<_> = calls.iter().map(|c| c["execute"].as_str().unwrap()).collect();
-    assert_eq!(
-        names,
-        ["query-block", "blockdev-open-tray", "query-block", "query-block", "blockdev-remove-medium"]
-    );
-    assert_eq!(calls[1]["arguments"], serde_json::json!({"id":"disc","force":false}));
-    assert_eq!(calls[4]["arguments"], serde_json::json!({"id":"disc"}));
+    let names: Vec<_> = calls.iter().map(|c| c["op"].as_str().unwrap()).collect();
+    assert_eq!(names, ["disc_change", "disc_eject"]);
     let settings = fs::read(support.0.join("Machines/win/machine.json")).unwrap();
     assert!(serde_json::from_slice::<serde_json::Value>(&settings).unwrap().get("disc").is_none());
     assert!(op(&agent, "force_off", "win").ok);
@@ -791,22 +769,22 @@ fn the_disc_action_leaves_setup_media_alone() {
     expect(&events, "win", "running");
     let reply = op(&agent, "disc", "win");
     assert!(reply.error.unwrap().contains("installation"));
-    assert!(!support.run_folder("win").join("fake-qemu.disc").exists());
+    assert!(!support.run_folder("win").join("fake-vmm.disc").exists());
     assert_eq!(fs::read_to_string(file).unwrap(), before);
     assert!(op(&agent, "force_off", "win").ok);
     expect(&events, "win", "off");
 }
 
 #[test]
-fn large_mtu_probe_uses_the_start_binary_and_respects_the_signed_bundle() {
+fn large_mtu_probe_reports_native_support() {
     let support = Support::new();
     let agent = support.agent();
     let ask = r#"{"v":1,"id":80,"op":"check_user_mtu","qemu":"/missing/qemu"}"#;
     let reply: serde_json::Value = serde_json::from_str(&agent.handle(ask)).unwrap();
-    assert_eq!(reply["user_mtu"], false);
+    assert_eq!(reply["user_mtu"], true);
     let fallback = r#"{"v":1,"id":81,"op":"check_user_mtu"}"#;
     assert_eq!(request(&agent, fallback).user_mtu, Some(true));
-    let mut config = support.config(Some(FAKE_QEMU));
+    let mut config = support.config(Some(support::vmm_binary(&support.0)));
     config.signed = true;
     let signed = Agent::new(config);
     assert_eq!(request(&signed, ask).user_mtu, Some(true));

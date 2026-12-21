@@ -60,8 +60,8 @@ fn serve_gets_its_own_socket_port_and_state_and_pairs_only_when_asked() {
         closed,
         [
             "serve",
-            "-q",
-            "/s/Run/w/remote.sock",
+            "-v",
+            "/s/Run/w/vmm.sock",
             "-n",
             "guesthouse.w",
             "-l",
