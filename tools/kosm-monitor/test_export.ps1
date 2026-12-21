@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 # Usage: pwsh -NoProfile -File test_export.ps1 NEW_DIRECTORY
 param([Parameter(Mandatory = $true)][string] $Out)
 $ErrorActionPreference = 'Stop'

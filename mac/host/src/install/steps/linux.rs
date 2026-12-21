@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The Linux guests' own parts of the steps: Ubuntu's installer started by its kernel, Debian's
 //! image unpacked into the disk and its answers, the driver from a disk labelled `RUXN`, and the
 //! first start, with or without the driver.

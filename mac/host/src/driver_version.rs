@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Whether the graphics driver in a machine is the newest published for its guest: the version of
 //! that guest's own package (Windows, Ubuntu, Debian and Fedora each have one, with numbers of
 //! their own; kept from the last fetch or look) against the version the machine last reported. The guest reports it at its first start and after each driver request

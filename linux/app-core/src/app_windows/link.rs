@@ -1,9 +1,9 @@
 //! The connection to one machine's helper, kept by a thread of its own so that nothing waits for it.
-//! The thread connects, shows the helper it has the key of the helper's start and checks the helper has it too, waits
+//! The worker thread connects, completes mutual key authentication, waits
 //! for `hello`, passes on what the helper says, sends
 //! requests and matches their answers, and when the connection goes it connects again. A forward
 //! through QEMU accepts a connection whether or not anything listens behind it, so "nothing is
-//! there" and "the key was wrong" look the same: the connection closes, or says nothing. Either
+//! listening" and "wrong key" both close without replying. Either
 //! way the helper is started through the agent, no more often than [`Timing::start_cooldown`].
 //!
 //! [`super::Client`] is the end that the rest of the program holds. This is the thread behind it.
@@ -110,7 +110,7 @@ impl Default for LinkSettings {
 pub struct LinkConfig {
     /// On this PC, where the machine's forward is.
     pub end: GuestEnd,
-    /// What the helper's last start gave it, read at each connection, as a start makes a new one.
+    /// Per-start helper key, re-read on each reconnect.
     pub key: HelperKey,
     /// A side connection, which does not take the helper's driving connection from the viewer.
     pub side: bool,

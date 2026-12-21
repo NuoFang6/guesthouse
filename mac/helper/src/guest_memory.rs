@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The guest's memory, as ranges of this process's own.
 //!
 //! Kosmodrom's library reads and writes them in place while the guest runs; this keeps them mapped

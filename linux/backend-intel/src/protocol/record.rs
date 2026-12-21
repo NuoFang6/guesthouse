@@ -8,7 +8,7 @@
 //! the GPU includes its slice arrays, [`super::shape`]. For a card Intel's kernel driver knows, the
 //! feature table, the platform words and the hwconfig fields are that driver's,
 //! [`super::card_data`], with this backend's own flags on top. Compression is off except on
-//! discrete Xe2+ cards whose FlatCCS self-test passed, and the byte that marks the adapter as a
+//! cards where the host keeps compression on, and the byte that marks the adapter as a
 //! virtual machine's is set.
 //! The workaround table is the one Intel's kernel driver would give the card,
 //! [`super::workarounds`]. What is left at zero is listed in [`super::gaps::RECORD`].
@@ -179,9 +179,6 @@ const FIVE_LEVEL_ADDRESS_BITS: u64 = 57;
 /// GTTYPE_GT1, which Intel's kernel driver gives every card it knows.
 const KNOWN_CARD_GT_TYPE: u32 = 0;
 
-const COMPRESSION_BIT_684: Feature = features::bit("unnamed bit 684, which goes with compression", 684);
-const COMPRESSION_BIT_686: Feature = features::bit("unnamed bit 686, which goes with compression", 686);
-
 /// Feature bits the driver's table sets that this record keeps clear on every card.
 const KEPT_CLEAR: [Feature; 9] = [
     // The guest's tiled resources: xe never turns on the hardware's translation table for them,
@@ -192,12 +189,11 @@ const KEPT_CLEAR: [Feature; 9] = [
     features::TRANSLATION_TABLE,
     features::USER_MODE_TRANSLATION_TABLE,
     features::NULL_PAGES,
-    // Compression, kept off except on discrete Xe2+ cards: render compression for what the display
-    // shows, and two unnamed bits that the table sets on an Arrow Lake card only when it sets
-    // compression too.
+    // Compression, kept off: render compression for what the display shows, and two unnamed bits
+    // that the table sets on an Arrow Lake card only when it sets compression too.
     features::RENDER_COMPRESSION,
-    COMPRESSION_BIT_684,
-    COMPRESSION_BIT_686,
+    features::bit("unnamed bit 684, which goes with compression", 684),
+    features::bit("unnamed bit 686, which goes with compression", 686),
     // A service of the kernel driver rather than of the card: resetting the function, which the
     // host does.
     features::DRIVER_FLR,
@@ -454,8 +450,6 @@ pub struct RecordFacts {
     /// Whether every queue on a render engine has its colour cache keyed by binding table and
     /// index: see [`RENDER_CACHE_KEYING_WORKAROUND`].
     pub render_cache_keyed: bool,
-    /// Whether discrete Xe2+ FlatCCS compression is enabled on this card.
-    pub compressed_card: bool,
 }
 
 /// How the parts of the record that come from data were built, for the log.
@@ -715,18 +709,7 @@ fn fill_from_data(record: &mut [u8], facts: &RecordFacts, table: &card_data::Tab
             features::set(record, features::bit("VGA-compatible", usize::from(bit)), false);
         }
     }
-    let compression_bit = |feature: Feature| {
-        [
-            (features::RENDER_COMPRESSION.byte, features::RENDER_COMPRESSION.bit),
-            (COMPRESSION_BIT_684.byte, COMPRESSION_BIT_684.bit),
-            (COMPRESSION_BIT_686.byte, COMPRESSION_BIT_686.bit),
-        ]
-        .contains(&(feature.byte, feature.bit))
-    };
     for feature in KEPT_CLEAR {
-        if facts.compressed_card && compression_bit(feature) {
-            continue;
-        }
         features::set(record, feature, false);
     }
     set_features(record, facts);
@@ -754,7 +737,7 @@ fn fill_from_data(record: &mut [u8], facts: &RecordFacts, table: &card_data::Tab
 
 /// The flags this backend sets: the memory model the core offers, hardware scheduling, Xe2's
 /// tiling where the card has it, the engines the card has and the preemption Xe2 has. Compression is
-/// kept off except on discrete Xe2+ cards whose FlatCCS self-test passed. On a card the kernel
+/// kept off except on cards where the host keeps compression on. On a card the kernel
 /// driver's data covers these go on top of its table, and where they differ from it the comment says
 /// so.
 ///
@@ -800,13 +783,8 @@ fn set_features(record: &mut [u8], facts: &RecordFacts) {
         features::set(record, feature, true);
     }
     // A real card says compression on every Xe2 and Xe3 card and most others.
-    if facts.compressed_card {
-        features::set(record, features::COMPRESSION[2], true);
-        features::set(record, features::COMPRESSION[3], true);
-    } else {
-        for feature in features::COMPRESSION {
-            features::set(record, feature, false);
-        }
+    for feature in features::COMPRESSION {
+        features::set(record, feature, false);
     }
 }
 

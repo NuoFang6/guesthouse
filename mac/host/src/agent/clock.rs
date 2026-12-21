@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! HVF's virtual counter stops during sleep. On the Mac the two raw clocks advance
 //! together except during sleep. Their difference lets both agent servers notice
 //! a wake on their existing idle ticks, even without an AppKit run loop.

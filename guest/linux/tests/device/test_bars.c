@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 /* How the guest maps the card's memory, from the card's BARs. */
 #include "bars.h"
 #include "nvfwd_proto.h"

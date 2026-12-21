@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [features]
 # The pretend resource manager, for tests in other crates. It never goes near a card.

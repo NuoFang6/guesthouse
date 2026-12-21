@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Windows ends a line with CR LF, Linux and macOS with LF.
 
 /// Text from a Windows guest, with the line ends the host uses.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The agent's machines: starts QEMU for a machine, watches it, asks it to stop, and finds it
 //! again if the agent itself restarts. What it says goes out as lines of `protocol`; how those
 //! lines travel (a Unix socket, XPC) is up to `server` and the Swift shell around it.

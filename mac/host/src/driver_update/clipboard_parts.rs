@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The clipboard's two parts in an installed Windows machine: virtio-win's serial driver, which the
 //! clipboard's port needs, and the helper that talks over it. A new install puts both in at its
 //! first logon; a machine installed before that has the port (`launch::has_clipboard_port`) and

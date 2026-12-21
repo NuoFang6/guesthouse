@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The clipboard's parts the whole way: carried with a driver request or asked for alone, put on
 //! the stick checked, and what the guest said of each kept apart from the driver.
 use super::*;

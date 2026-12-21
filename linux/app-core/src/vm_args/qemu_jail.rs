@@ -5,7 +5,6 @@
 //! stays out, and so does every other VM. What the network may do follows the machine's mode: NAT
 //! is the internet for the guest, so only binds are held to the forwarded ports.
 
-use super::agent_port::AGENT_SOCKET;
 use super::arguments::{MONITOR_SOCKETS, words};
 use super::clipboard_port::CLIPBOARD_SOCKET;
 use super::forwarding_jail::DEVICES as CARD_NODES;
@@ -258,8 +257,7 @@ impl VmPlan {
             plan.grant(Grant::Device, device);
         }
         // A throwaway run's disk is the overlay QEMU is handed open, and its own disk is a backing file.
-        // A system drive is handed open too.
-        if self.throwaway.is_none() && self.system_drive.is_none() {
+        if self.throwaway.is_none() {
             plan.grant(Grant::Write, &self.disk);
         }
         for disk in &self.extra_disks {
@@ -299,8 +297,8 @@ impl VmPlan {
         if let Some(disk) = &self.throwaway {
             backing_files.push(PathBuf::from(disk));
         }
-        // A drive is all data, with no header to name a file.
-        if self.system_drive.is_none() {
+        // Include backing chain files referenced by the primary disk.
+        if true {
             let disk = Path::new(self.throwaway.as_ref().unwrap_or(&self.disk));
             backing_files.extend(checked_chain(disk, &self.backing_files)?);
         }
@@ -500,9 +498,6 @@ impl VmPlan {
                 files.push(listening(FORWARDED_INPUT_SOCKET));
             }
             files.push(listening(FRAMES_SOCKET));
-        }
-        if self.has_agent_port() {
-            files.push(listening(AGENT_SOCKET));
         }
         if self.has_clipboard_port() {
             files.push(listening(CLIPBOARD_SOCKET));

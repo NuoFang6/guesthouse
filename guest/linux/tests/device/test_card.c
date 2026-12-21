@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 /*
  * The one card a guest gets, on a pretend host with two: the 4080 and 1660 SUPER of a tester's PC,
  * where the RM's device instances run the other way from the device files.

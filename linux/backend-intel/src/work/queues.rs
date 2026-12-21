@@ -9,7 +9,6 @@
 //! See [`super::marks`].
 
 use super::choices::{self, Rings};
-use super::limits::MOST_RESCAN_BYTES;
 use super::marks::{Marks, Monitored};
 use super::{CardWork, engines};
 use crate::protocol::command_header::{Header, Length};
@@ -465,31 +464,7 @@ impl CardWork {
         let (address, length) = (commands.address, u64::from(commands.length) * choices::COMMAND_LENGTH_UNIT);
         let not_mapped = Refused::NotMapped { address, length };
         let held = self.spaces.get(&space).ok_or(Refused::SpaceFailed)?;
-        if length == 0 {
-            return Err(not_mapped);
-        }
-        if held.holding(address, length).is_none() {
-            // Intel's Windows UMD occasionally reports a command length larger than the command
-            // buffer's mapping; if the mapped span itself ends or chains cleanly, the GPU will
-            // stop or jump before reaching the end.
-            if let Some(mapped) = held.mapped_from(address).filter(|&mapped| length > mapped && mapped >= 4) {
-                if let Some(found) = self.scan_end(host, space, address, mapped, MOST_RESCAN_BYTES) {
-                    if matches!(found, Ending::Ends | Ending::Chains(_)) {
-                        log::debug!(
-                            "intel work: batch at {address:#x} claimed {length:#x} bytes, but {found:?} inside its {mapped:#x}-byte mapping"
-                        );
-                        return Ok(found);
-                    }
-                    log::warn!(
-                        "intel work: batch at {address:#x} for {length:#x} bytes has {mapped:#x} bytes mapped, ending={found:?}"
-                    );
-                }
-            } else {
-                log::warn!(
-                    "intel work: batch at {address:#x} for {length:#x} bytes has {:?} bytes mapped from {address:#x}",
-                    held.mapped_from(address)
-                );
-            }
+        if held.holding(address, length).is_none() || length == 0 {
             return Err(not_mapped);
         }
         let tail_length = length.min(batch::ENDING_BYTES as u64) & !3;
@@ -499,18 +474,7 @@ impl CardWork {
                 ReadError::NotMapped => Refused::NotMapped { address, length },
                 ReadError::Unreadable => Refused::Unreadable { address: address + skipped },
             })?;
-        let found = batch::ending_at(&tail, address + skipped);
-        if found == Ending::RunsOn
-            && length > tail_length
-            && let Some(full) = self.scan_end(host, space, address, length, MOST_RESCAN_BYTES)
-            && full != Ending::RunsOn
-        {
-            return Ok(full);
-        }
-        if found == Ending::RunsOn {
-            log::warn!("intel work: batch at {address:#x} ({length:#x} bytes) is not seen to end");
-        }
-        Ok(found)
+        Ok(batch::ending_at(&tail, address + skipped))
     }
 
     /// Reads bytes of a space at a GPU address, all of which must lie in one mapping: of a buffer

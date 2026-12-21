@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Debian 13 for ARM: Debian's own cloud image for arm64 (`generic`: Debian's full kernel and
 //! cloud-init), the SHA-512 sums Debian publishes beside it, and the answers cloud-init reads at
 //! the machine's first start.

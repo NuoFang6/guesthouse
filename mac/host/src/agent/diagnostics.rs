@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! A process can run for days. Read only the ends of its log for the failure notice.
 
 use super::REASON_LIMIT;

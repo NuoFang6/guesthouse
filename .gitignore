@@ -39,5 +39,6 @@ __pycache__/
 token.txt
 site/node_modules/
 
-# Nix build output.
-result*
+# Nix build symlinks
+/result
+/result-*

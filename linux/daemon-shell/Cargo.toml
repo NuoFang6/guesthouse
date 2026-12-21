@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 # The logger writes to standard error by its descriptor and reads a log file back where it lies, as
 # only a Unix system has them. On Windows only `fail` builds.

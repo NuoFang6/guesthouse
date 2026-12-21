@@ -29,16 +29,11 @@ const RESETS_ON_NATIVE: [u32; 15] = [
 pub const HELD_ON_VENUS: &str = "The guest is on Venus: on this Intel chip, native context has made the \
                                  host's driver reset the GPU at the guest's first draw.";
 
-pub(crate) fn on_xe(context: &Context, card: &RenderCard) -> bool {
+fn on_xe(context: &Context, card: &RenderCard) -> bool {
     // A recorded card has no node, and no driver.
     let Some(node) = card.render_node.file_name() else { return false };
     let driver = fs::read_link(context.drm_class.join(node).join(DRIVER_LINK));
     driver.is_ok_and(|driver| driver.file_name().is_some_and(|name| name == XE_DRIVER))
-}
-
-/// The Intel render card at `pci` if it is bound to the `xe` driver.
-pub(crate) fn xe_card(context: &Context, pci: &str) -> Option<RenderCard> {
-    crate::render_cards::render_card(context, GpuMaker::Intel, pci).filter(|card| on_xe(context, card))
 }
 
 /// The Intel cards a Linux guest can be given: those the xe driver has, by PCI address.

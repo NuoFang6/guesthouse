@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 # A machine's plugin file is a small JSON file written in one step, the link's messages are compact JSON

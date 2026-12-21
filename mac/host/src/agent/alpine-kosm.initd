@@ -1,5 +1,5 @@
 #!/sbin/openrc-run
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 # Usage: rc-service guesthouse-kosm start. Enabled until the first successful
 # disk boot, so an offline installation can finish when networking is ready.
 

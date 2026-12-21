@@ -68,8 +68,8 @@ These matter more than anything else here, because text inside code is something
 - Microsoft's public Linux driver for this protocol is GPL-2. You may read it to understand the protocol. Don't copy its code, comments or structure text, and name things in your own words.
 - The QEMU patch in `qemu/` keeps QEMU's licence, GPL-2.0-or-later.
 - No secrets, and no paths from your own machine.
-- Everything here is GPL-2.0-or-later, and that includes what you add. `THIRD-PARTY.md` lists the exceptions.
-- Send only what you wrote yourself, or open source code under a licence that fits GPL-2.0-or-later, with its line in `THIRD-PARTY.md`.
+- Everything here is under the RUXN Personal Use License 1.0, and that includes what you add. `THIRD-PARTY.md` lists the exceptions.
+- Send only what you wrote yourself, or open source code under a licence that fits the RUXN Personal Use License 1.0, with its line in `THIRD-PARTY.md`.
 - Nothing leaked or confidential, and nothing an NDA or an agreement with your employer covers.
 - If you aren't sure about something, open an issue and ask before you write it.
 

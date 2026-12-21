@@ -112,7 +112,7 @@ pub const DDI_VERSIONS: [Feature; 11] = [
 ];
 
 /// The four flags that let the guest compress surfaces. Kept clear everywhere except discrete
-/// Xe2+ cards whose hardware FlatCCS self-test passed.
+/// cards where the host keeps compression on.
 pub const COMPRESSION: [Feature; 4] = [
     at("FtrE2ECompression", WORD_B, 52),
     at("FtrLinearCCS", WORD_B, 54),

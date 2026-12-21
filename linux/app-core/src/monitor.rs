@@ -56,18 +56,13 @@ fn connect(socket: &Path) -> Option<(BufReader<UnixStream>, UnixStream)> {
 /// The same, but a monitor whose queue of connections is full refuses at once instead of being
 /// waited for, so a QEMU that has stopped taking them can't hold up whoever asks.
 fn connect_without_waiting(socket: &Path) -> Option<(BufReader<UnixStream>, UnixStream)> {
-    handshake(connect_at_once(socket).ok()?)
-}
-
-/// A connection to a socket of QEMU's, refused at once when its queue of connections is full.
-pub(crate) fn connect_at_once(socket: &Path) -> std::io::Result<UnixStream> {
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, socket_with};
     let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
-    let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
-    rustix::net::connect(&fd, &SocketAddrUnix::new(socket)?)?;
+    let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None).ok()?;
+    rustix::net::connect(&fd, &SocketAddrUnix::new(socket).ok()?).ok()?;
     let stream = UnixStream::from(fd);
-    stream.set_nonblocking(false)?;
-    Ok(stream)
+    stream.set_nonblocking(false).ok()?;
+    handshake(stream)
 }
 
 fn handshake(stream: UnixStream) -> Option<(BufReader<UnixStream>, UnixStream)> {
@@ -363,4 +358,9 @@ mod tests {
         assert!(failed(&Some(json!({"error": {"desc": "locked"}}))));
         assert!(!failed(&Some(json!({"return": {}}))));
     }
+}
+
+/// Connects to a local Unix domain socket without blocking retry loops.
+pub(crate) fn connect_at_once(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    std::os::unix::net::UnixStream::connect(path)
 }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Sheet approval is for the bytes, including a custom ISO. Keep that approval across retries.
 //! Check before inspecting the volume and again before booting from machine.json.
 

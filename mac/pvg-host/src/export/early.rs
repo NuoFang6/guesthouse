@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The firmware's picture on a machine whose device has Kosmodrom's part alone: before the
 //! guest's kernel driver is up nothing shows frames, and what the firmware and the kernel's early
 //! console draw lies in a framebuffer in guest memory, which QEMU's device names when the

@@ -3,7 +3,7 @@
 //!
 //! A helper in the guest user's session does the guest's half, as only a program there can start a
 //! drag or see one. It listens on a port of its own that QEMU forwards from loopback, and takes one
-//! request a connection: a line that starts with the key of the helper's start, then a file's bytes if the
+//! connection per request, mutually authenticated with the per-start helper key before sending a line.
 //! request carries any. Files go straight from where they are to where they are wanted, so there is
 //! no folder both sides share, and no limit on a file's size.
 
@@ -106,8 +106,7 @@ impl Helper {
         Self { end, key }
     }
 
-    /// Asks once each end has shown the other it has the key of the helper's last start, as one that
-    /// none made is none of this app's.
+    /// Sends a request after mutual authentication with the helper's latest start key.
     fn ask(&self, request: &str, patience: Duration) -> io::Result<TcpStream> {
         let key = self.key.read().ok_or(ErrorKind::NotFound)?;
         let mut stream = self.end.connect(CONNECT)?;
@@ -121,7 +120,7 @@ impl Helper {
 
     fn answer(stream: impl Read) -> io::Result<String> {
         let line = read_capped_line(&mut BufReader::new(stream), LONGEST_LINE)?;
-        // The helper closes without a word on a wrong key, and QEMU does when nothing listens.
+        // Both a rejected key and an inactive listener close silently.
         let line = line.filter(|line| !line.is_empty()).ok_or(ErrorKind::ConnectionRefused)?;
         Ok(line.trim_end().to_owned())
     }

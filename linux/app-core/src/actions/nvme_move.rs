@@ -46,10 +46,9 @@ pub(crate) fn state_files(context: &Context, machine: &Machine) -> [PathBuf; 2] 
     [trial_file(context, machine), refused_file(context, machine)]
 }
 
-/// Whether this start is the machine's first on NVMe since it was moved there. Never for a machine on a
-/// drive of this PC, whose controller is the drive's own, so a trial from its image waits for it.
+/// Whether this start is the machine's first on NVMe since it was moved there.
 pub(super) fn on_trial(context: &Context, machine: &Machine) -> bool {
-    machine.system_drive.is_none() && machine.nvme && trial_file(context, machine).is_file()
+    machine.nvme && trial_file(context, machine).is_file()
 }
 
 /// Windows has come up on NVMe, so the machine stays there.
@@ -77,12 +76,9 @@ pub(super) fn give_up(task: &mut Task, why: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether this machine is one to move: a Windows guest still on SATA, and not one that went back. A
-/// machine on a drive of this PC never is: the Windows there is the PC's own, and its drive goes on the
-/// controller of its kind.
+/// Whether this machine is one to move: a Windows guest still on SATA, and not one that went back.
 fn due(context: &Context, machine: &Machine) -> bool {
     machine.kind == Kind::Windows
-        && machine.system_drive.is_none()
         && !machine.nvme
         && !machine.installing
         && !refused_file(context, machine).exists()

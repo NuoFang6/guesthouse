@@ -12,14 +12,14 @@ $mostEvents = 300
 # after the first, so the whole message is kept, up to this many characters.
 $mostMessage = 800
 $eventDays = 7
-# The logs Guesthouse's guest pieces write: setup, the NVIDIA driver files, the agent's service, and
-# the console's work, the display driver's take-over and the basic display's mode.
+# Guest component logs under ProgramData.
+$dataDir = 'C:\ProgramData\Guesthouse'
 $logs = [ordered]@{
-    'setup-out.log' = 'C:\ProgramData\Guesthouse\setup-out.log'
-    'setup.log' = 'C:\ProgramData\Guesthouse\setup.log'
-    'nv-files.log' = 'C:\ProgramData\Guesthouse\nv-files.log'
-    'agent-service.log' = 'C:\ProgramData\Guesthouse\agent-service.log'
-    'console.log' = 'C:\ProgramData\Guesthouse\cap\console.log'
+    'setup-out.log'     = "$dataDir\setup-out.log"
+    'setup.log'         = "$dataDir\setup.log"
+    'nv-files.log'      = "$dataDir\nv-files.log"
+    'agent-service.log' = "$dataDir\agent-service.log"
+    'console.log'       = "$dataDir\cap\console.log"
     # The window app's timeline: the host's link, the display driver and GPU resets, with no names.
     'timeline.1.log' = 'C:\ProgramData\Guesthouse\timeline.1.log'
     'timeline.log' = 'C:\ProgramData\Guesthouse\timeline.log'

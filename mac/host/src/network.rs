@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Per-machine networking settings: NAT (default, with optional port forwards), macOS `vmnet`
 //! bridged networking, or offline (`none`), plus custom MAC addresses.
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Duplicating a stopped machine using APFS copy-on-write clones.
 //!
 //! Disk images and firmware files are cloned (`clonefile` on APFS, falling back to byte copy off

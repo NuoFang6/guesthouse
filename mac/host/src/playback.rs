@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Read and adjust the macOS host mixer belonging to a single VM.
 use crate::{control, store};
 use serde_json::{Value, json};

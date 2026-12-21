@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The process's work: Kosmodrom's device for one guest (QEMU's `pvg-fwd` with `kosm-only=on`).
 //!
 //! What a guest of such a machine needs of this process is all Kosmodrom's (Mesa's

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! A Linux machine with stand-ins: its QEMU line has the network and the scale the start asked
 //! for, and the size the app wants reaches the graphics process as its mode while the machine
 //! runs, through the C function the app calls. A stopped machine is told nothing, and a refusal is

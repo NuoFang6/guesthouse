@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Whether a machine starts when Guesthouse opens at login: the `start_with_pc` key of its
 //! `machine.json`, off unless the person turned it on, as on the Linux host.
 

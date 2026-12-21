@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Raw ioctls on ghkms and dxgkrnl, an eventfd and a vsock socket, none of which std offers.

@@ -519,7 +519,7 @@ fn a_reboot_is_seen_from_the_serial_log() {
     assert!(rebooted(&context, None));
 }
 
-pub(crate) fn with_driver_files(scratch: &Scratch, context: &Context) {
+pub(super) fn with_driver_files(scratch: &Scratch, context: &Context) {
     use crate::settings::{driver_folder, write_setup};
     fs::create_dir_all(driver_folder(context)).unwrap();
     let inf = crate::setup::guest_files::stand_in::FILES_INF;
@@ -529,7 +529,7 @@ pub(crate) fn with_driver_files(scratch: &Scratch, context: &Context) {
     scratch.write("program/guest/nv-files.ps1", "copies files");
 }
 
-pub(crate) fn placing_task<'a>(context: &'a Context, host: &'a RecordingHost) -> Task<'a> {
+pub(super) fn placing_task<'a>(context: &'a Context, host: &'a RecordingHost) -> Task<'a> {
     let vm = machine(context);
     crate::agent::make_token(context, &vm).unwrap();
     Task::new(context, host, "start", vm)
@@ -602,7 +602,7 @@ fn a_file_that_fails_is_said_and_the_start_goes_on() {
 }
 
 /// The list a request sent the guest.
-pub(crate) fn sent_list(script: &str) -> String {
+pub(super) fn sent_list(script: &str) -> String {
     let data = script.split("FromBase64String('").nth(1).unwrap().split('\'').next().unwrap();
     String::from_utf8(crate::text::base64_decode(data).unwrap()).unwrap()
 }

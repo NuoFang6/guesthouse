@@ -31,7 +31,7 @@ impl Drive {
     }
 
     /// The name is joined to a folder, so it must not lead out of it.
-    pub(super) fn has_valid_id(&self) -> bool {
+    pub(crate) fn has_valid_id(&self) -> bool {
         is_plain_name(&self.id)
     }
 

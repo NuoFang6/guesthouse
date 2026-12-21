@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! `guesthouse-vm`: headless CLI for managing Guesthouse machines on macOS.
 
 pub mod args;

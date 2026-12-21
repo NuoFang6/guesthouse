@@ -3,7 +3,7 @@ name = "guesthouse-host-mac"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Guest machines on a Mac host: the Rust core of the Mac app, behind a C interface. Builds for macOS only."
 publish.workspace = true
 

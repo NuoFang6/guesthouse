@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! End-to-end tests for a disposable Windows guest and its private clipboard port.
 
 use super::*;

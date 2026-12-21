@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Installing a guest through the agent, with the stand-in network and guest (`install::fake`):
 //! no download and no machine. Covers the steps in order, a failure and what is chosen at it,
 //! stopping, and an install found again by a new agent.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Exporting a stopped machine to a portable `.guesthouse` archive and importing one back, using
 //! the shared streaming format in `guesthouse-carry-core`.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Linux root confinement via `openat2` (`RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS`).
 
 use super::{Info, MOST_DEPTH, Root, THIS_FOLDER, info_from_stat, same_entry};

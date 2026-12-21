@@ -73,7 +73,6 @@ impl ExportPlan {
 
 /// Says why this machine can't be exported now.
 fn refusal(context: &Context, machine: &Machine) -> Result<()> {
-    machine.needs_disk_image("be exported")?;
     if status(context, machine).state != State::Off {
         return Err(Failure::new(SHUT_DOWN_FIRST));
     }

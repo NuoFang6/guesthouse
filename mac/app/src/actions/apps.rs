@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 use crate::app::{App, MachineEntry, message::AppMsg};
 use guesthouse_basics::json_file::write_json;
 use guesthouse_core::{app_windows as viewer, launch::WINDOWS, store};

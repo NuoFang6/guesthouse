@@ -48,7 +48,7 @@ const TOKEN_BYTES: usize = 16;
 const ASK_SECONDS: u64 = crate::agent::QUICK_SECONDS;
 /// What the guest says once its file and its running agent both have the new token.
 const CHANGED: &str = "token changed";
-/// Where the guest keeps its token, and where a guest from before Guesthouse's folders kept it.
+/// Current and legacy guest agent token file paths.
 const TOKEN_IN_GUEST: &str = r"C:\ProgramData\Guesthouse\token.txt";
 const OLD_TOKEN_IN_GUEST: &str = r"C:\gpupv\token.txt";
 const UP_SCRIPT: &str = "'up'";
@@ -143,11 +143,8 @@ pub fn plan_token_change_at(token_file: &Path) -> Result<()> {
 }
 
 /// The file first, read back, and only then the running agent's own copy, so a guest that
-/// restarts halfway still has a token the host knows. A guest moving to its new folders has the
-/// file in its old one too, which its agent may still read, so each the guest has changes. The agent
-/// runs what it's sent inside a function, so its copy is named with its script's scope: a plain
-/// `$token` would only be the request's own, and the agent would refuse the new token until Windows
-/// restarts.
+/// restarts mid-update still holds a known token. Both current and legacy token files are updated
+/// when present, and `$script:token` updates the running agent's script-scoped variable.
 fn change_script(token: &str) -> String {
     format!(
         "$files = @('{TOKEN_IN_GUEST}', '{OLD_TOKEN_IN_GUEST}' | Where-Object {{ Test-Path -LiteralPath $_ }}); \

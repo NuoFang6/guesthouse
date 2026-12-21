@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! A small WebDAV server for the folder a machine shares with its guest.
 //!
 //! QEMU forwards connections through a private socket or a command's stdin and stdout.

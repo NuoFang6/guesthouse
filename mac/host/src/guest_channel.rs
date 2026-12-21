@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Host-to-guest virtio-serial communication channel (`run_dir/agent.sock`).
 //!
 //! No TCP or UDP ports are opened for guest management: QEMU exposes the virtio-serial port as an

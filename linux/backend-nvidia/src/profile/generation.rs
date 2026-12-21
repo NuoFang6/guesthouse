@@ -48,30 +48,6 @@ pub struct VideoRecordFlags {
     pub decoder: u8,
     /// The same for encoders, from `FIRST_ENGINE_IN_ENCODER_FLAGS`.
     pub encoder: u8,
-    /// Whether a card's record keeps only the decoders and encoders that card lists. A generation's
-    /// bytes are those of the chip they were taken from, and a smaller chip of the same generation
-    /// can have fewer engines. Blackwell's and Ampere's stay as they have run.
-    pub only_listed: bool,
-}
-
-impl VideoRecordFlags {
-    /// The decoder and encoder bytes for a card that lists these RM engines.
-    pub fn bytes(&self, engines: &[u32]) -> (u8, u8) {
-        if !self.only_listed {
-            return (self.decoder, self.encoder);
-        }
-        let listed = |first: u32| {
-            engines
-                .iter()
-                .filter_map(|engine| engine.checked_sub(first))
-                .filter(|bit| *bit < 8)
-                .fold(0, |bits, bit| bits | 1 << bit)
-        };
-        (
-            self.decoder & listed(FIRST_ENGINE_IN_DECODER_FLAGS),
-            self.encoder & listed(FIRST_ENGINE_IN_ENCODER_FLAGS),
-        )
-    }
 }
 
 /// The decoder and encoder bytes are the third and fourth of a mask of the RM's engine numbers, so
@@ -190,7 +166,6 @@ pub const BLACKWELL: Generation = Generation {
         caps: BLACKWELL_VIDEO_CAPS,
         decoder: BLACKWELL_DECODER_FLAGS,
         encoder: BLACKWELL_ENCODER_FLAGS,
-        only_listed: false,
     },
     depth_kinds: DepthKinds::AsStated,
     page_kinds: PageKinds::NotCarried,
@@ -200,23 +175,18 @@ pub const BLACKWELL: Generation = Generation {
 
 const OVERLAY_NODE: u32 = 0x02;
 
-/// The nodes these generations list go in the order of the card's own list, overlay included. On
-/// Turing video nodes take no context, so none of their commands reach the card, and the record's
-/// flags tell the guest's runtimes not to offer them.
-///
-/// Ada's video nodes run as Ampere's do, with the same reasons for Vulkan's contexts and the optical
-/// flow node, below. The node types are the ones NVIDIA's driver lists for an RTX 4080 on native
-/// Windows: its decoder has the type Ampere's has, and its two encoders the first two encoder types.
-/// The optical flow engine's class is the one the open headers have for Ada, which the card lists.
+/// The nodes these generations list go in the order of the card's own list, overlay included. On Ada
+/// and Turing video nodes take no context, so none of their commands reach the card, and the
+/// record's flags tell the guest's runtimes not to offer them.
 const ADA_NODES: EngineNodes = EngineNodes {
     overlay: Some(OVERLAY_NODE),
-    decode: &[(0, 0x1A)],
-    encode: &[(0, 0x13), (1, 0x14)],
+    decode: &[(0, NODE_TYPE_NOT_SET)],
+    encode: &[(0, NODE_TYPE_NOT_SET), (1, NODE_TYPE_NOT_SET)],
     optical_flow: &[(0, 0x21)],
-    optical_flow_class: Some(0xC9FA),
+    optical_flow_class: None,
     jpeg: &[],
-    video_runs: true,
-    vulkan_video_runs: true,
+    video_runs: false,
+    vulkan_video_runs: false,
 };
 /// Ampere's decoder and encoder take work, which has run on a GA102. The decoder's node type is the
 /// one Blackwell's first decoder has, and the encoder's is the first encoder's, as in Turing's list.
@@ -254,8 +224,7 @@ const TURING_NODES: EngineNodes = EngineNodes {
     video_runs: false,
     vulkan_video_runs: false,
 };
-const NO_VIDEO_FLAGS: VideoRecordFlags =
-    VideoRecordFlags { caps: [0; 4], decoder: 0, encoder: 0, only_listed: false };
+const NO_VIDEO_FLAGS: VideoRecordFlags = VideoRecordFlags { caps: [0; 4], decoder: 0, encoder: 0 };
 
 // The first three words have a bit for each class as well, and Ampere's have the bits of the classes
 // the guest's video runtimes use: its copy, decoder, compute and encoder classes. They aren't from
@@ -293,24 +262,7 @@ const AMPERE_DECODER_FLAGS: u8 = 1 << (AMPERE_RM_DECODER - FIRST_ENGINE_IN_DECOD
 /// At zero, NVENC on a Direct3D 11 device fails with a generic error.
 const AMPERE_ENCODER_FLAGS: u8 = 1 << (AMPERE_RM_ENCODER - FIRST_ENGINE_IN_ENCODER_FLAGS);
 
-/// Ada's first three video words, as NVIDIA's driver gives an RTX 4080 (AD103) on native Windows.
-/// Like Ampere's, they have a bit for each class of the card's that the guest's video runtimes look
-/// for, and Ada has its own decoder, encoder, compute and optical flow classes, so Ampere's words
-/// would name classes this card doesn't have. Of these bits only the copy class's is known alone,
-/// as Ada keeps Ampere's copy class and its bit is the same: the others haven't been taken out one
-/// at a time.
-const ADA_VIDEO_CAPS: [u32; 4] = [0x1020_0020, 0x2180_0000, 0x2080_2080, 0];
-/// The RM's numbers for an AD103's one decoder and two encoders. Its record flags all three; a card
-/// that lists fewer has only those it lists flagged (`only_listed`).
-const ADA_RM_DECODER: u32 = 0x13;
-const ADA_RM_ENCODERS: [u32; 2] = [0x1B, 0x1C];
-const ADA_DECODER_FLAGS: u8 = 1 << (ADA_RM_DECODER - FIRST_ENGINE_IN_DECODER_FLAGS);
-const ADA_ENCODER_FLAGS: u8 = (1 << (ADA_RM_ENCODERS[0] - FIRST_ENGINE_IN_ENCODER_FLAGS))
-    | (1 << (ADA_RM_ENCODERS[1] - FIRST_ENGINE_IN_ENCODER_FLAGS));
-
-/// Ada, which keeps Ampere's channel, copy and doorbell classes. Experimental. Video has run on an
-/// AD103: NVENC with H.264, HEVC and AV1, through CUDA and on a Direct3D 11 device, decoding through
-/// Direct3D 11, CUDA and Vulkan, Vulkan Video and Direct3D 12 encoding, and Media Foundation's encoders.
+/// Ada, which keeps Ampere's channel, copy and doorbell classes. Experimental.
 pub const ADA: Generation = Generation {
     name: "Ada",
     architectures: &[0x190],
@@ -336,15 +288,10 @@ pub const ADA: Generation = Generation {
     shader_sets: &[(0x809, 0x7005)],
     nodes: ADA_NODES,
     copy_node_flags: None,
-    video_record_flags: VideoRecordFlags {
-        caps: ADA_VIDEO_CAPS,
-        decoder: ADA_DECODER_FLAGS,
-        encoder: ADA_ENCODER_FLAGS,
-        only_listed: true,
-    },
+    video_record_flags: NO_VIDEO_FLAGS,
     depth_kinds: DepthKinds::Always,
     page_kinds: PageKinds::InEntries,
-    run_on_guest_branches: &["617"],
+    run_on_guest_branches: &[],
     userd_in_video_memory: true,
 };
 
@@ -381,7 +328,6 @@ pub const AMPERE: Generation = Generation {
         caps: AMPERE_VIDEO_CAPS,
         decoder: AMPERE_DECODER_FLAGS,
         encoder: AMPERE_ENCODER_FLAGS,
-        only_listed: false,
     },
     depth_kinds: DepthKinds::Always,
     page_kinds: PageKinds::InEntries,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Mac viewer settings. Sharing starts off. A missing mode means automatic offers under
 //! focus once sharing is enabled. A malformed setting disables sharing.
 

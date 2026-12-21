@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Core calls that can take long run off the loop thread: the action returns while the call still
 //! runs (each job here waits at a gate the test opens), the machine shows what it is busy with, a
 //! second action on it is refused, and the result or the error shows once it comes back.

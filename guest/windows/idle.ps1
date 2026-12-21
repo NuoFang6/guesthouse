@@ -39,7 +39,8 @@ public static class GpupvSessions {
 }
 
 $idleCharsKept = 150
-$idleHelper = 'C:\Program Files\Guesthouse\idle-input.ps1'
+$toolsDir = Join-Path $env:ProgramFiles 'Guesthouse'
+$idleHelper = Join-Path $toolsDir 'idle-input.ps1'
 
 try {
     $idleSessions = [GpupvSessions]::List()
@@ -58,9 +59,14 @@ try {
 } catch { 'power failed' }
 
 try {
-    . 'C:\Program Files\Guesthouse\session.ps1'
-    $idleRun = Invoke-SessionScript -File $idleHelper -Seconds 10
-    $idleSeconds = "$($idleRun.Output)".Trim()
-    # Only nobody signed in is 'nobody': a session whose helper couldn't be reached may have someone in it.
-    if ($idleRun.Nobody) { 'input nobody' } elseif ($idleRun.Ran -and $idleSeconds -match '^[0-9]+$') { "input $idleSeconds" } else { 'input failed' }
+    . (Join-Path $toolsDir 'session.ps1')
+    $res = Invoke-SessionScript -File $idleHelper -Seconds 10
+    $secs = ([string]$res.Output).Trim()
+    if ($res.Nobody) {
+        'input nobody'
+    } elseif ($res.Ran -and $secs -match '^\d+$') {
+        "input $secs"
+    } else {
+        'input failed'
+    }
 } catch { 'input failed' }

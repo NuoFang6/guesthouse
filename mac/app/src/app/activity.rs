@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The Activity Log on a machine's Overview (#997): the last lines of what was written about the
 //! machine, the agent's lines for it from `Run/agent.log` and QEMU's own from
 //! `Run/<id>/qemu.log`, beside the graphics process's `host.out` and the screen's `screen.log`,

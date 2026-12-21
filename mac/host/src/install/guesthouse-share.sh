@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 fwcfg=/sys/firmware/qemu_fw_cfg/by_name/opt/com.ruxn.guesthouse/share/raw
 [ -r "$fwcfg" ] || modprobe qemu_fw_cfg 2>/dev/null || true
 [ -r "$fwcfg" ] || exit 0

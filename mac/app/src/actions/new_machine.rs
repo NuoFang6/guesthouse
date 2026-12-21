@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! New Machine modal actions: Install Windows/Linux (`Op::Install`), Custom Linux ISO / Use Disk (`create`), Import (`carry`).
 
 use std::path::{Path, PathBuf};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Keep the temporary link in the worker. Only local filenames and hashes reach the model.
 
 use super::{App, AppMsg, MacNewKind, NewMachineAction, NewMachineState, PathBuf, windows};

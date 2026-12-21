@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! One HTTP response per curl process. Inspect redirects before sending the next request.
 //! Pass signed URLs over stdin only. Never return the server's text, URLs or curl diagnostics.
 

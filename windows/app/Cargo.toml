@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 # GPUI via `guesthouse-ui` (`shared/ui`). The app holds no rule of its own: it shows what the service says and asks it for what the
 # person chose. Everything it needs is Windows-only, so on other systems this crate builds to a stub.

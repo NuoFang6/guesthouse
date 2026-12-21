@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Optional Remote Desktop (RDP) and SSH enablement during unattended guest installs.
 
 use serde::{Deserialize, Serialize};

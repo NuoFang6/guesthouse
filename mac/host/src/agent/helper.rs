@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! A helper program of a machine, written once. The decoder (`vdec`) and `swtpm` (`tpm`) are
 //! records of this kind; each says what differs and the rest is done here:
 //!

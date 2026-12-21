@@ -65,7 +65,7 @@ pub const FAKE_BLACKWELL: FakeCard = FakeCard {
     copy_caps: 0,
 };
 
-/// A pretend 40-series card, with the engines and copy caps such a card lists.
+/// A pretend 40-series card. Its engines are only there to make the nodes come out.
 pub const FAKE_ADA: FakeCard = FakeCard {
     name: "Fake Ada Card",
     device: 0x2704,
@@ -76,7 +76,7 @@ pub const FAKE_ADA: FakeCard = FakeCard {
     graphics_copy: 0x09,
     classes: &[
         0x902D, 0xA140, 0xC36F, 0xC361, 0xC46F, 0xC461, 0xC56F, 0xC561, 0xC7B5, 0xC997, 0xC9B0, 0xC9B7,
-        0xC9C0, 0xC9FA,
+        0xC9C0,
     ],
     class_count: 127,
     copy_caps: 0x1FF,

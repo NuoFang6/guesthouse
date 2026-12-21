@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Locally generated, ad-hoc signed launchers. Build privately, then publish
 //! with a single exclusive rename relative to the open machine directory.
 use guesthouse_core::app_windows::{label, shortcut_id};

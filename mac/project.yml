@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 # Guesthouse for macOS: GPUI desktop app (`app/`, crate `guesthouse-app-mac`, copied from
 # `build/Guesthouse`), Rust screen viewer (`screen/`, crate `guesthouse-screen-mac`), and the Swift
 # agent (`guesthouse-agent`) on the Rust core (`build/GuesthouseCore.xcframework`, made by
@@ -142,7 +142,7 @@ targets:
         INFOPLIST_KEY_NSDocumentsFolderUsageDescription: Guesthouse needs access to Documents to share it with the virtual machine you selected.
         INFOPLIST_KEY_NSDownloadsFolderUsageDescription: Guesthouse needs access to Downloads to share it with the virtual machine you selected.
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
-        INFOPLIST_KEY_NSHumanReadableCopyright: Copyright (C) 2026 RUXN LLC and contributors. GPL-2.0-or-later.
+        INFOPLIST_KEY_NSHumanReadableCopyright: Copyright (C) 2026 RUXN LLC. RUXN Personal Use License 1.0.
         ENABLE_HARDENED_RUNTIME: YES
         # No App Sandbox: the app will start QEMU and its helpers, which a sandbox would stop.
         ENABLE_APP_SANDBOX: NO

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The host's side of one guest's port, of either version: the text state (`Texts`) and, with a
 //! version 2 helper, negotiated binary formats. The host sends explicit copies directly. With
 //! mac-offer the guest can request a format from an automatic announcement. Guest binary

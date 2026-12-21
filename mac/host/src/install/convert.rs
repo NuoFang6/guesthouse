@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! A qcow2 disk image made into the raw disk a machine starts from, with QEMU itself: the Mac has
 //! no `qemu-img`, and the app's QEMU is there. QEMU is run with no machine (the qtest accelerator,
 //! which needs no JIT, so the app's signed QEMU runs it), the image and the raw file are block

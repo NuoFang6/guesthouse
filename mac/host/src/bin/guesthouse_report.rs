@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! `guesthouse-report`: gathers a bug report about one machine and this Mac into one file, shows
 //! The program is for macOS; on any other system it does nothing, so the workspace builds everywhere.
 

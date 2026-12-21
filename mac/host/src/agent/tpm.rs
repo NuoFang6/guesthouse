@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Manages the per-VM `swtpm` TPM 2.0 emulator subprocess alongside QEMU, a helper record
 //! (`helper`). It is started before QEMU and must open its control socket first; `--terminate`
 //! ends it when QEMU goes, and an end of its own is only collected.

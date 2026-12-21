@@ -84,16 +84,6 @@ fn stated(attributes: u32) -> Option<u32> {
     has_kind.then_some(attributes & KIND_BITS)
 }
 
-/// Whether memory laid out as `bits` say would be of another kind than memory laid out as the
-/// format's `known` bits. A packing field of zero reads as Z24S8, which is also how a word that
-/// names no packing reads, so a word can say Z24S8 under a surface of another depth format. A word
-/// for stencil alone keeps its own, as stencil can be kept apart from its depth surface.
-fn kind_differs_from_formats(known: u32, bits: u32) -> bool {
-    let float_differs = known & Z_FLOAT != bits & Z_FLOAT;
-    let stencil_alone = bits >> DEPTH_SHIFT & DEPTH_MASK == DEPTH_8;
-    float_differs || !stencil_alone && view_class(MemoryKind(known)) != view_class(MemoryKind(bits))
-}
-
 /// What a surface's memory should be, from its usage byte, its format byte and the attribute word its
 /// driver asked for. A depth surface that states its packing gets those bits, and where the rule is
 /// [`DepthKinds::Always`], one that doesn't gets its format's. Anything else is plain memory, as
@@ -115,11 +105,10 @@ pub fn memory_kind(rule: DepthKinds, usage: u8, format: u8, attributes: u32) -> 
         return MemoryKind::PLAIN;
     }
     let chosen = match (stated(attributes), rule) {
-        // OpenGL makes a big depth buffer from pieces, and one of them can come with a word that
-        // reads as fixed point Z24S8, whatever the buffer is. The depth unit works to the surface's
-        // format and faults on a piece of another kind, so the format decides when the two would
-        // give memory of different kinds.
-        (Some(bits), _) if format_bits.is_some_and(|known| kind_differs_from_formats(known, bits)) => {
+        // OpenGL makes a big float depth buffer from pieces, and one of them can come with a word
+        // that reads as fixed point. A piece of the wrong kind faults the depth unit, so the format
+        // decides when the two disagree on float.
+        (Some(bits), _) if format_bits.is_some_and(|known| known & Z_FLOAT != bits & Z_FLOAT) => {
             log::debug!("a depth surface's attributes {attributes:#x} disagree with its format {format:#x}");
             format_bits
         }
@@ -192,9 +181,6 @@ mod tests {
     const FORMAT_R24G8_TYPELESS: u8 = 0x64;
     const FORMAT_R32G8X24_TYPELESS: u8 = 0x53;
 
-    /// The word of OpenGL's first piece of a big depth buffer, which names no packing.
-    const OPENGL_PIECE: u32 = 0x80_0004;
-
     /// What Ada's driver asks for each depth format.
     const ADA_D16: u32 = 0x3A_0002;
     const ADA_D24S8: u32 = 0x0A_0004;
@@ -248,7 +234,8 @@ mod tests {
 
     #[test]
     fn a_float_format_wins_over_a_word_that_says_fixed_point() {
-        // As an RTX 2080's OpenGL log has it, on the first piece of a float depth buffer.
+        // As an RTX 2080's OpenGL log has it: the first piece of a float depth buffer.
+        const OPENGL_PIECE: u32 = 0x80_0004;
         let float = Z_FLOAT | packed(PACKING_Z32) | DEPTH_32;
         for rule in [AsStated, Always] {
             assert_eq!(memory_kind(rule, DEPTH_STENCIL, FORMAT_Z32_FLOAT, OPENGL_PIECE), MemoryKind(float));
@@ -261,53 +248,6 @@ mod tests {
     fn a_stated_packing_wins_over_the_formats() {
         let asked = packed(PACKING_X8Z24) | DEPTH_32;
         assert_eq!(memory_kind(Always, DEPTH_STENCIL, FORMAT_S8Z24, asked), MemoryKind(asked));
-    }
-
-    #[test]
-    fn a_word_that_reads_as_z24s8_under_another_depth_format_takes_the_formats() {
-        for (format, kind) in FORMAT_PACKINGS {
-            for rule in [AsStated, Always] {
-                assert_eq!(
-                    memory_kind(rule, DEPTH_STENCIL, format, OPENGL_PIECE),
-                    MemoryKind(kind),
-                    "{format:#x}"
-                );
-            }
-            assert_ne!(view_class(MemoryKind(kind)), Some(CLASS_Z24S8), "{format:#x}");
-        }
-        let z24x8 = packed(PACKING_Z24X8) | DEPTH_32;
-        assert_eq!(view_class(MemoryKind(z24x8)), Some(CLASS_Z24S8));
-        let s8z24 = packed(PACKING_S8Z24) | DEPTH_32;
-        assert_eq!(memory_kind(Always, DEPTH_STENCIL, FORMAT_S8Z24, z24x8), MemoryKind(s8z24));
-    }
-
-    /// As an RTX 4080's log has it, on Superposition's OpenGL depth buffer: 32 MiB pieces of Z16, two
-    /// of them with a 16 bit word that names no packing.
-    #[test]
-    fn a_z16_piece_whose_word_reads_as_z24s8_gets_z16_memory() {
-        const Z16_PIECE: u32 = 0x80_0002;
-        let z16 = packed(PACKING_Z16) | DEPTH_16;
-        for usage in [DEPTH_STENCIL, DEPTH_STENCIL | 1] {
-            assert_eq!(memory_kind(Always, usage, FORMAT_Z16, Z16_PIECE), MemoryKind(z16));
-        }
-        assert_eq!(view_class(MemoryKind(Z16_PIECE & KIND_BITS)), Some(CLASS_Z24S8), "what it got before");
-        assert_eq!(view_class(MemoryKind(z16)), Some(CLASS_Z16));
-    }
-
-    #[test]
-    fn a_word_that_reads_as_z24s8_keeps_it_where_the_format_says_nothing() {
-        let asked = BLOCK_LINEAR | OPENGL_PIECE;
-        let z24s8 = packed(PACKING_Z24S8) | DEPTH_32;
-        assert_eq!(memory_kind(Always, DEPTH_STENCIL, 0x99, asked), MemoryKind(z24s8));
-        assert_eq!(view_class(MemoryKind(z24s8)), Some(CLASS_Z24S8));
-    }
-
-    #[test]
-    fn stencil_alone_keeps_its_own_kind_under_a_depth_format() {
-        let stencil = BLOCK_LINEAR | DEPTH_8;
-        for rule in [AsStated, Always] {
-            assert_eq!(memory_kind(rule, DEPTH_STENCIL, FORMAT_S8Z24, stencil), MemoryKind(DEPTH_8));
-        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 # Builds the Mac app as a nightly: from a clean checkout, in Release, stamped with the date and the
 # commit, every program in it signed inside-out with the hardened runtime, checked, made into a
 # compressed disk image that is signed too, and, when notary keys are given, notarised and stapled.

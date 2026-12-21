@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Follow rmhost's open log across writes and across agent adoption. Its stdout
 //! and stderr share a file. A write needn't end on a line or character boundary.
 

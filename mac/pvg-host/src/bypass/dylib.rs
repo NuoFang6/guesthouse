@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Kosmodrom's real consumer: `libkosm_host.dylib`, built from Mesa's
 //! `src/kosmickrisp/bridge/remote/host/` (its C interface is `kosm_host.h` there, ABI 2, with the
 //! display's `show` and `kosm_host_shown`, since protocol 1.8 `display` and `kosm_host_modes`, and

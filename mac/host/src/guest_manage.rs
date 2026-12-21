@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Post-install guest management over the virtio-serial guest channel: Remote Desktop / SSH
 //! toggles (`remote-access.json`) and local account password/creation.
 

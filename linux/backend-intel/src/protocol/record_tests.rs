@@ -40,7 +40,6 @@ pub fn facts() -> RecordFacts {
         hwconfig: Vec::new(),
         local_memory_small_pages: false,
         render_cache_keyed: false,
-        compressed_card: false,
     }
 }
 

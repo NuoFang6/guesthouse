@@ -6,7 +6,7 @@ edition.workspace = true
 # rar-rs needs 1.95.
 rust-version = "1.95"
 publish.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [[bin]]
 name = "guesthouse-task"

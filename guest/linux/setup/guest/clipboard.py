@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 """Guesthouse: bidirectional desktop clipboard bridge for Linux guests.
 
 Speaks the shared JSON-line protocol ({"hello":1}, {"text":"..."}) over

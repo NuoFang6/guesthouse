@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The agent starting, watching and stopping machines, with `fake_qemu` standing in for QEMU and
 //! `fake_pvg_host` for the graphics process.
 #![cfg(target_os = "macos")]

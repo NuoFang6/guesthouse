@@ -492,18 +492,4 @@ fn taking_or_deleting_another_snapshot_after_going_back_leaves_the_disk_the_one_
     assert_eq!(names(&context, &machine).iter().filter(|(_, automatic)| *automatic).count(), 1);
 }
 
-#[test]
-fn a_start_from_a_drive_leaves_the_images_offer_to_go_back() {
-    let scratch = Scratch::new();
-    let context = scratch_context(&scratch);
-    let machine = windows(&context, &scratch);
-    start(&context, &machine, false);
-    let offered = restore_point(&context, &machine).unwrap();
-    let on_drive =
-        Machine { system_drive: Some(crate::machine::Drive::new("nvme-Disk_1")), ..machine.clone() };
-    start(&context, &on_drive, true);
-    assert_eq!(restore_point(&context, &machine), Some(offered), "back on the image, it is still offered");
-    assert!(record::read(&context, &machine).pending);
-}
-
 mod each_start;

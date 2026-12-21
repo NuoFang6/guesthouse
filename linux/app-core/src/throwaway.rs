@@ -64,8 +64,6 @@ const MACOS_HOME: &str = "gpu-cache";
 /// An Android guest's data disk for the run: an overlay on the machine's own, which it never writes.
 const ANDROID_DATA_FILE: &str = "android-data.qcow2";
 const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
-/// What a machine on a drive is told it can't be.
-const BE_THROWAWAY: &str = "be a throwaway";
 
 /// In a throwaway copy's folder that Duplicate was asked to delete once it has run: `waiting` until
 /// a start has its VM up, then `started`. Only Duplicate makes it, and nothing carries it on.
@@ -137,9 +135,6 @@ pub fn set_throwaway(context: &Context, machine: &mut Machine, on: bool) -> Resu
     }
     if machine.installing {
         return Err(Failure::new("It has not finished installing. Make it a throwaway once it has."));
-    }
-    if on {
-        machine.needs_disk_image(BE_THROWAWAY)?;
     }
     let clean = clean_folder(context, machine);
     if on {
@@ -298,7 +293,6 @@ pub struct ThrowawayRun {
 impl ThrowawayRun {
     /// Everything a run starts from, made fresh.
     pub fn prepare(context: &Context, machine: &Machine) -> Result<Self> {
-        machine.needs_disk_image(BE_THROWAWAY)?;
         let lock = wait_for_run_lock(context, machine)?;
         let folder = run_folder(context, machine);
         let _ = fs::remove_dir_all(&folder);

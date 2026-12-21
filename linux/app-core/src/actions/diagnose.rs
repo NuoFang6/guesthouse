@@ -25,7 +25,7 @@ use std::process::Command;
 use std::time::Duration;
 
 /// Where the guest writes the report, and what it's called beside the daemon's log.
-const GUEST_REPORT: &str = r"C:\ProgramData\Guesthouse\dxdiag.txt";
+const GUEST_REPORT: &str = "C:\\ProgramData\\Guesthouse\\dxdiag.txt";
 pub const REPORT_FILE: &str = "dxdiag.txt";
 /// The folder in the machine's own folder that a run's files are gathered in, and the file the
 /// host's view of the card goes in. The probe is a program of the Intel backend.
@@ -52,8 +52,9 @@ const DONE_MARK: &str = "dxdiag done";
 const REPORT_MARK: &str = "report:";
 
 fn api_start_script() -> String {
-    // Start-Process joins its arguments with spaces, and the script's path has one.
-    let (script, report) = (quoted(&format!("\"{}\"", in_program(API_SCRIPT))), quoted(&in_data(API_FILE)));
+    // Quote script path because Program Files contains a space.
+    let script = quoted(&format!("\"{}\"", in_program(API_SCRIPT)));
+    let report = quoted(&in_data(API_FILE));
     format!(
         "Remove-Item -LiteralPath {report} -Force -ErrorAction SilentlyContinue; \
          Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',{script},'-Report',{report} \

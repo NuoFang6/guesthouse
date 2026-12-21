@@ -12,7 +12,6 @@ fn summary_with(failed: &[&str]) -> xe::selftest::Summary {
         skipped: 0,
         failed_steps: failed.iter().map(|step| (*step).to_owned()).collect(),
         cache_keyed: false,
-        compressed_copy: false,
     }
 }
 
@@ -196,7 +195,7 @@ fn a_panther_lake_card_gets_xe3s_family_core_and_threads() {
     assert!(protocol::features::is_set(backend.record(), protocol::features::XE2_TILING));
     let mut bare = card;
     bare.hwconfig = hwconfig::Hwconfig::default();
-    let facts = record_facts(&bare, &generation::XE3_LPG, 0, Keying::BindingIndex, false);
+    let facts = record_facts(&bare, &generation::XE3_LPG, 0, Keying::BindingIndex);
     assert_eq!(facts.gt.thread_count, 64 * 10, "ten threads to an EU where hwconfig doesn't say");
 }
 
@@ -229,7 +228,7 @@ fn a_card_with_memory_of_its_own_offers_that() {
     let summary = record::summary(backend.record());
     assert_eq!((summary.product_family, summary.render_core, summary.device_id), (1274, 0xC09, 0xE20B));
     assert_eq!(summary.eu_count, 160);
-    let built = record_facts(backend.card(), &generation::XE2_HPG, 7, Keying::BindingIndex, true);
+    let built = record_facts(backend.card(), &generation::XE2_HPG, 7, Keying::BindingIndex);
     assert_eq!(built.memory, Memory { dedicated: 12216 << 20, system_shared: 7, system_video: 0 });
     assert!(built.local_memory);
     assert_eq!((built.gt.max_slices, built.gt.max_dual_subslices, built.gt.max_eu_per_subslice), (5, 20, 8));
@@ -274,7 +273,7 @@ fn a_card_with_no_profile_is_refused_in_plain_words() {
 fn the_thread_count_falls_back_to_the_generations_when_hwconfig_has_none() {
     let mut card = card::tests::lunar_lake();
     card.hwconfig = hwconfig::Hwconfig::default();
-    let facts = record_facts(&card, &generation::XE2_LPG, 0, Keying::BindingIndex, false);
+    let facts = record_facts(&card, &generation::XE2_LPG, 0, Keying::BindingIndex);
     assert_eq!(facts.gt.thread_count, 64 * generation::XE2_LPG.threads_per_eu);
     assert_eq!(facts.gt.max_slices, 0, "not guessed");
 }
@@ -417,10 +416,11 @@ fn past_listening_the_trait_makes_real_things_and_runs_a_batch() {
 }
 
 #[test]
-fn past_listening_the_card_allows_guest_pages_and_leaves_cap_to_memory_limits() {
+fn past_listening_the_card_sets_the_cap_and_slots_may_be_guest_pages() {
     let xe = xe::fake::FakeXe::default();
     let (backend, _) = started((Stage::Everything, None), &xe);
-    assert_eq!(backend.video_memory_cap(), None);
+    // The test card: 12216 MiB, of which a quarter is kept for the host's desktop.
+    assert_eq!(backend.video_memory_cap(), Some((12216 - 3054) << 20));
     assert!(backend.slots_may_be_guest_pages());
     let (listening, _) = started((Stage::Listen, None), &xe);
     assert_eq!(listening.video_memory_cap(), None);
@@ -700,51 +700,16 @@ fn a_new_queues_data_goes_back_as_it_came_with_no_token_written() {
 }
 
 #[test]
-fn discrete_xe2_binds_compressed_allocations_with_pat9_and_falls_back_when_selftest_fails() {
-    let mut backend = IntelBackend::from_card(card::tests::battlemage()).unwrap();
+fn a_card_the_hosts_desktop_has_filled_leaves_the_guest_listening() {
+    let mut busy = card::tests::battlemage();
+    for region in busy.regions.iter_mut().filter(|region| region.class == xe_query::MemoryRegion::VRAM) {
+        region.used = region.total - (3200 << 20);
+    }
+    let mut backend = IntelBackend::from_card(busy).unwrap();
     let xe = xe::fake::FakeXe::default();
-    backend.start_work_on_card(Stage::asked(None), || Ok(Box::new(xe.clone()) as Box<dyn Xe + Send>), None);
-    assert_eq!(backend.stage(), Stage::Everything);
-    assert!(record::summary(backend.record()).to_string().contains("compression=on"));
-
-    let space =
-        backend.create_address_space(&[GpuRange { start: 0x1_0000_0000, end: 0x1_0010_0000 }]).unwrap();
-    let (mem, size) = backend
-        .allocate_video_memory(0x1_0000, MemoryKind(protocol::allocation::COMPRESSED_KIND_BIT))
-        .unwrap();
-    let map_req = |memory, address, length| MapRequest {
-        space,
-        memory,
-        offset: 0,
-        length,
-        address,
-        small_pages: false,
-        gpu_cached: false,
-        readable: true,
-        writable: true,
-        executable: false,
-        memory_type: guesthouse_backend::MapMemoryType::Default,
-        driver_protection: 0,
-    };
-    backend.map(&map_req(mem, 0x1_0000_0000, size)).unwrap();
-    assert!(xe.calls().iter().any(|call| matches!(
-        call,
-        xe::fake::Call::Bind { op, .. }
-            if op.address == 0x1_0000_0000 && op.pat_index == xe::plan::pat::COMPRESSED_CARD
-    )));
-
-    // If compressed_copy fails, follow_render_keying turns compression off and binds PAT 0.
-    backend.compressed_copy = false;
-    backend.follow_render_keying();
-    assert!(record::summary(backend.record()).to_string().contains("compression=off"));
-    assert!(!backend.compressed_card());
-    let (fallback_mem, fallback_size) = backend
-        .allocate_video_memory(0x1_0000, MemoryKind(protocol::allocation::COMPRESSED_KIND_BIT))
-        .unwrap();
-    backend.map(&map_req(fallback_mem, 0x1_0001_0000, fallback_size)).unwrap();
-    assert!(xe.calls().iter().any(|call| matches!(
-        call,
-        xe::fake::Call::Bind { op, .. }
-            if op.address == 0x1_0001_0000 && op.pat_index == xe::plan::pat::CARD
-    )));
+    let open = || Ok(Box::new(xe.clone()) as Box<dyn Xe + Send>);
+    backend.start_work_on_card(Stage::asked(None), open, None);
+    assert_eq!(backend.stage(), Stage::Listen, "146 MiB past the reserve is no room for a guest");
+    assert_eq!(backend.video_memory_cap(), None);
+    assert_eq!(xe.live(), 0);
 }

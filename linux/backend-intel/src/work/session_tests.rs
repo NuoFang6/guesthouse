@@ -144,11 +144,11 @@ fn a_batch_that_does_not_end_fails_the_submission_and_nothing_is_sent() {
 }
 
 #[test]
-fn the_guest_is_told_the_cards_whole_memory_and_gets_the_standard_video_budget() {
+fn the_guest_is_told_the_cards_whole_memory_and_may_take_what_the_host_spares() {
     let (mut session, _) = guest_with_work_on(crate::card::tests::battlemage());
     let whole = session.backend().facts().video_memory;
-    let budget_expected = guesthouse_core::video_budget(whole);
-    assert_eq!(session.backend().video_memory_cap(), None);
+    let spare = session.backend().video_memory_cap().unwrap();
+    assert!(spare < whole, "the host's desktop keeps part of the card");
 
     let mut sizes = message(Command::QueryAdapter, HEADER_SIZE + 8);
     set_u32(&mut sizes, HEADER_SIZE, AdapterQuery::SEGMENT_SIZES);
@@ -156,6 +156,6 @@ fn the_guest_is_told_the_cards_whole_memory_and_gets_the_standard_video_budget()
     assert_eq!(u64_at(&send(&mut session, &sizes), 4), Ok(whole));
 
     let budget = send(&mut session, &message(Command::QueryVideoMemory, 0x20));
-    assert_eq!(u64_at(&budget, 0), Ok(budget_expected));
-    assert_eq!(session.video_use().cap, None);
+    assert_eq!(u64_at(&budget, 0), Ok(spare));
+    assert_eq!(session.video_use().cap, Some(spare));
 }

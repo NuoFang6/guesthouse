@@ -132,29 +132,6 @@ fn the_answer_file_gets_the_account_as_xml() {
 }
 
 #[test]
-fn the_answer_file_picks_the_edition_and_its_key() {
-    let scratch = Scratch::new();
-    let context = scratch_context(&scratch);
-    scratch.write(
-        "program/guest/autounattend.xml",
-        "<Value>@EDITION@</Value>@PRODUCT_KEY@<AcceptEula>true</AcceptEula>",
-    );
-    let pro = answer_file(&context, "UTC", "gpupv", "secret", Some("Windows 11 Pro")).unwrap();
-    assert!(pro.contains("<Value>Windows 11 Pro</Value>"));
-    assert!(pro.contains("W269N-WFGWX-YVC9B-4J6C9-T83GX"));
-    let iot =
-        answer_file(&context, "UTC", "gpupv", "secret", Some("Windows 11 IoT Enterprise LTSC")).unwrap();
-    assert!(iot.contains("<Value>Windows 11 IoT Enterprise LTSC</Value>"));
-    assert!(iot.contains("KBN8V-HFGQ4-MGXVD-347P6-PDQGT"));
-    let year =
-        answer_file(&context, "UTC", "gpupv", "secret", Some("Windows 11 IoT Enterprise LTSC 2024")).unwrap();
-    assert!(year.contains("<Value>Windows 11 IoT Enterprise LTSC 2024</Value>"), "the image's own name");
-    assert!(year.contains("KBN8V-HFGQ4-MGXVD-347P6-PDQGT"), "a year on the end is the same edition");
-    let defaulted = answer_file(&context, "UTC", "gpupv", "secret", None).unwrap();
-    assert!(defaulted.contains("<Value>Windows 11 Pro</Value>"), "an unread disc still gets Pro");
-}
-
-#[test]
 fn an_answer_file_with_no_password_is_refused() {
     let unfilled = "<Value>@PASSWORD@</Value>".to_owned();
     assert!(password_is_filled(unfilled).unwrap_err().0.contains("no password"));
@@ -167,7 +144,7 @@ fn with_install_files(scratch: &Scratch, context: &Context) {
     }
     scratch.write(&format!("program/guest/{}", super::guest_tools::TOOLS_SETUP), "MZ setup");
     scratch.write("program/guest/setmode.ps1", "mode");
-    scratch.write("program/guest/guest-rights.ps1", "keep the folder");
+    scratch.write("program/guest/guest-rights.ps1", "keep the folder"); // fixture
     scratch.write("program/guest/logon-secret.ps1", "move it");
     scratch.write("program/guest/remote-desktop.ps1", "turn it");
     scratch.write("program/guest/ssh.ps1", "set it up");
@@ -258,29 +235,6 @@ fn the_answer_disc_holds_this_machines_token_and_is_private() {
     let rights = String::from_utf8_lossy(&on_disc(&path, "/guest-rights.ps1")).into_owned();
     assert_eq!(rights, "keep the folder", "setup runs it as it is, for any account");
     assert!(!vm.folder(&context).join("answer-disc.new").exists(), "the files for the disc are gone");
-}
-
-#[test]
-fn the_answer_disc_has_the_agents_port_driver_when_the_program_folder_has_it() {
-    let scratch = Scratch::new();
-    let context = scratch_context(&scratch);
-    with_install_files(&scratch, &context);
-    let vm = machine(&context);
-    let listing = |context: &Context| {
-        make_answer_disc(context, &vm).unwrap();
-        let path = answer_disc_path(context, &vm);
-        let listing = Command::new("isoinfo").args(["-J", "-f", "-i"]).arg(&path).output().unwrap().stdout;
-        String::from_utf8_lossy(&listing).into_owned()
-    };
-    assert!(!listing(&context).contains("windows-serial-driver"), "a build from source has none");
-    for name in ["vioser.inf", "vioser.sys", "vioser.cat", "virtio-win_license.txt"] {
-        scratch.write(&format!("program/windows-serial-driver/{name}"), name);
-    }
-    let listing = listing(&context);
-    for name in ["vioser.inf", "vioser.sys", "vioser.cat", "virtio-win_license.txt"] {
-        let path = format!("/windows-serial-driver/{name}");
-        assert!(listing.lines().any(|line| line == path), "{path} is not on the disc");
-    }
 }
 
 #[test]

@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 # What the service starts for each machine's screen (src/bin/guesthouse-viewer.rs).
 [[bin]]

@@ -59,15 +59,14 @@ pub fn fill(app: &App, entry: &Entry, area: &mut StorageArea) {
 
 fn disk(machine: &Machine, read: Option<&Read>, off: bool) -> DiskVm {
     let size = read.and_then(|read| read.disk.clone());
-    let subtitle = match (&machine.system_drive, &size) {
-        (Some(drive), _) => format!("Starts from the drive {} of this PC", drive.id),
-        (None, None) => "Reading the disk".to_owned(),
-        (None, Some(Err(problem))) => problem.clone(),
-        (None, Some(Ok(gib))) if machine.disk_folder.is_empty() => format!("{gib} GiB"),
-        (None, Some(Ok(gib))) => format!("{gib} GiB in {}", machine.disk_folder),
+    let subtitle = match &size {
+        None => "Reading the disk".to_owned(),
+        Some(Err(problem)) => problem.clone(),
+        Some(Ok(gib)) if machine.disk_folder.is_empty() => format!("{gib} GiB"),
+        Some(Ok(gib)) => format!("{gib} GiB in {}", machine.disk_folder),
     };
     // Android's data partition is sized when Android formats it, and isn't grown after.
-    let grow_shown = !machine.android() && machine.system_drive.is_none();
+    let grow_shown = !machine.android();
     DiskVm {
         title: if machine.android() { "Data Disk" } else { "Disk" }.to_owned(),
         subtitle,

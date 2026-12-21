@@ -93,7 +93,7 @@ version = "0.22.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
-license = "GPL-2.0-or-later"
+license-file = "LICENSE"
 
 [workspace.dependencies]
 guesthouse-transport = { path = "linux/transport" }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Assembles the complete `AppModel` from `App` state after each event batch.
 
 pub mod devices;

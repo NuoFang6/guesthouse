@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Snapshots beside the agent, with `fake_qemu` standing in for QEMU: refused while the agent runs the
 //! machine, taken and gone back to once it is off, and a going back a crash cut short finished before
 //! the machine starts.

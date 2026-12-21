@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! A manual Linux installation normally starts through the ISO's EFI boot loader.
 //! The agent can start a recognized installer kernel directly for display support.
 //! The ISO stays attached read-only until the user shuts the machine down and ejects it.

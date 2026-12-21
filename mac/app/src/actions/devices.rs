@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Hardware & Advanced actions: CPU/RAM, Sound, USB, vTPM/Secure Boot, Guest Tools, Startup, Delete.
 
 use std::thread;

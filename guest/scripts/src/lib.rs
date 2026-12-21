@@ -11,27 +11,18 @@
 #![cfg(test)]
 
 mod agent;
-mod agent_port;
 mod ctl_channel;
 mod display_settings;
 mod driver_certificate;
-mod guest_rights;
-mod guest_tools;
-mod handover;
 mod host_rules;
 mod install_disc;
 mod nv_files;
-mod nv_profiles;
 mod nv_store;
 mod pair_answer;
 mod plugin_firewall;
 mod plugin_payload;
 mod release_catalog;
 mod screen;
-mod serial_driver;
-mod session;
-mod take_over;
-mod uninstall;
 
 use std::fs;
 use std::path::{Path, PathBuf};

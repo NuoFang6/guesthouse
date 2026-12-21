@@ -105,9 +105,7 @@ impl AgentStarter {
             HelperStart::Started => return Ok(()),
             HelperStart::Nobody => {
                 self.may_pass.store(true, Ordering::Relaxed);
-                return Err(format!(
-                    "Nobody is logged in to {name}, so there is no session for the app windows helper."
-                ));
+                return Err(format!("Nobody is signed in to {name}; app windows helper cannot start."));
             }
             HelperStart::ToolsBehind => {
                 return Err(format!(

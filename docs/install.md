@@ -10,25 +10,23 @@ Head to [Releases](https://github.com/ruxnlabs/guesthouse/releases) and obtain t
 
 #### Linux
 
-For linux hosts, NVIDIA will need the kernel module `/dev/nvidiactl` to be running and the `nvidia-smi` command available on PATH to function. On AMD, linux hosts require `/dev/udmabuf` to be accessible for maximum performance, which usually requires the `kvm` group to be assigned to the user. This information is also mentioned in the document below for GPUs.
+On Linux hosts, NVIDIA requires `/dev/nvidiactl` and `nvidia-smi` on `PATH`; AMD requires access to `/dev/udmabuf` (usually via membership in `kvm`).
 
-The base packages required are `qemu-img swtpm genisoimage 7z`
+Required host tools: `qemu-img`, `swtpm`, `genisoimage`, and `7z`.
 
-After which, see [the steps](#the-steps)
+Continue with [the steps](#the-steps) below.
 
 ### GPU
 
-All guests wanting GPU acceleration require a supported GPU with their drivers. Extended information and cavets can be found in [Card Support](card-support.md), which should be read. However, for a very quick summary:
+GPU-accelerated guests require a compatible GPU and guest driver. See [Card Support](card-support.md) for full details and caveats.
 
-| Brand | Requirement | Guest Windows Driver | Guest Linux Driver |
+| Vendor | Minimum | Windows Guest Driver | Linux Guest Driver |
 |---|---|---|---|
-| NVIDIA | `turing` or later | 617.42 | `nvfwd` |
-| AMD | `RDNA1` or later | 26.10.2 (32.0.32015.12012) | `virtio-gpu` |
-| Intel | Lunar Lake or later | 32.0.101.9175 | N/A |
+| NVIDIA | Turing or newer | 617.42 | `nvfwd` |
+| AMD | RDNA1 or newer | 26.10.2 (32.0.21045.20006) | `virtio-gpu` |
+| Intel | Lunar Lake or newer | 32.0.101.9175 | N/A |
 
-All windows drivers need to be downloaded and given to guesthouse on the virtual machine creation page. While linux kernel drivers/devices require small setup with the terminal in the guest. On CLI you can use `--amd-driver` or `--intel-driver` to specify a windows driver on your computer via the [CLI](headless.md)
-
-If a virtual machine is created without assigning a GPU to it, it will run on the CPU.
+Select the downloaded Windows driver package during VM creation (or pass `--amd-driver` / `--intel-driver` in the [CLI](headless.md)). VMs without a GPU run in software on the CPU.
 
 ## The steps
 
@@ -41,7 +39,7 @@ What `install.sh` does, in order:
 3. Downloads one release into a folder of its own and checks its SHA-256 against the one in the script. It tries the copy on pkg.ruxn.com first and GitHub after, with the same hash either way.
 4. Asks the release's own `guesthouse-check` what this PC can run. Its output lines are a stable format, written down in [check-output.md](check-output.md). That's what looks at the GPU and its driver. If the answer's no it still installs, with plain VMs only, and says why.
 5. Shows you the plan and every command that needs root, word for word, and waits for you to type yes. Root is one `sudo`, for missing packages, QEMU's bridge helper, Guesthouse's clock helper and swtpm's AppArmor rule, or nothing at all if those are already done.
-6. Has root put QEMU's bridge helper in `/usr/local/libexec/guesthouse`, setuid root, which bridged networking needs. It's built with the release, it's the one file outside your home folder, and it only goes in again when a release changes it. A setuid program can't live in your home folder, where it could be swapped or given a config you wrote. It reads `/etc/qemu/bridge.conf` and drops to the one right it needs as it starts, the same as Fedora's own. Beside it goes Guesthouse's clock helper, also setuid root, the same way. It takes only `hold` or `reset` and a card's PCI address, acts only on a card whose device file the user who started it can open, and holds an NVIDIA card's memory clock up while another device views a machine ([NVIDIA](card-support.md#nvidia-caveats)).
+6. Has root put QEMU's bridge helper in `/usr/local/libexec/guesthouse`, setuid root, which bridged networking needs. It's built with the release, it's the one file outside your home folder, and it only goes in again when a release changes it. A setuid program can't live in your home folder, where it could be swapped or given a config you wrote. It reads `/etc/qemu/bridge.conf` and drops to the one right it needs as it starts, the same as Fedora's own. Beside it goes Guesthouse's clock helper, also setuid root, the same way. It takes only `hold` or `reset` and a card's PCI address, acts only on a card whose device file the user who started it can open, and holds an NVIDIA card's memory clock up while another device views a machine (see [NVIDIA caveats](card-support.md#nvidia-caveats)).
 7. Where AppArmor is on and swtpm has a profile, as on Ubuntu, has root add `owner /run/user/[0-9]*/guesthouse/** rwk,` and `unix (send, receive) type=stream addr=none,` to `/etc/apparmor.d/local/usr.bin.swtpm`, the file the profile keeps for additions, and load the profile again. The profile lets swtpm write in your home folder but not in `/run/user`, where a machine's run folder is, and it only takes the data channel QEMU hands it from libvirt's QEMU, while a jailed one runs as Ubuntu's `bwrap` profiles. Without the rules a Windows machine's virtual TPM can't start. If you keep your machines outside `/home`, setup's Virtual TPM check gives the rule for that folder too.
 8. Puts everything else under your own folders: the program in `~/.local/lib/guesthouse/VERSION`, reached through a `current` link, plus a launcher, a hidden entry for the machines' screens (so a dock shows their own name and icon) and icons. `guesthouse`, `guesthouse-vm` and `guesthouse-check` go in `~/.local/bin` as small commands that run the current version, so they run by name where that folder is on your PATH. If it isn't, the script says so at the end. A file of that name that's already there and isn't the script's own is left as it is. It writes all of that in `~/.local/lib/guesthouse/manifest`.
 9. Tells the desktop the icons changed. It touches `~/.local/share/icons/hicolor`, and if there's an icon cache in it already, it rebuilds that with `gtk-update-icon-cache`. It never makes a cache, and the uninstall does the same once the icons are gone.

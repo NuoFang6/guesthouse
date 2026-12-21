@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Throwaway machines and self-deleting copies.
 //!
 //! When `throwaway` is enabled, each start clones the machine's disk and NVRAM vars into

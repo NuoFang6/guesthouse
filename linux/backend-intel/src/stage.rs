@@ -202,6 +202,8 @@ pub enum Fallback {
     SelfTestFailed(Vec<String>),
     /// The card's memory regions give nowhere to put a buffer.
     NoMemoryRegion,
+    /// The host's own desktop leaves the guest this many bytes of the card, which is too few.
+    TooLittleMemory(u64),
 }
 
 impl std::fmt::Display for Fallback {
@@ -224,6 +226,11 @@ impl std::fmt::Display for Fallback {
                 )
             }
             Self::NoMemoryRegion => f.write_str("layer=card-memory: xe named no system memory region"),
+            Self::TooLittleMemory(left) => write!(
+                f,
+                "layer=card-memory: only {} MiB of the card is free beside the host's own use and reserve",
+                left >> 20
+            ),
         }
     }
 }
@@ -351,7 +358,7 @@ mod tests {
         assert_eq!(STAGE_DESKTOP, Desktop::Hardware, "the hardware desktop is tried by default");
         assert_eq!(Desktop::default_for(true), Desktop::Software);
     }
-    fn every_fallback() -> [Fallback; 7] {
+    fn every_fallback() -> [Fallback; 8] {
         [
             Fallback::AskedFor,
             Fallback::UnknownWord("x".into()),
@@ -360,6 +367,7 @@ mod tests {
             Fallback::NodeNotOpened("denied".into()),
             Fallback::SelfTestFailed(vec!["vm".into(), "binds".into()]),
             Fallback::NoMemoryRegion,
+            Fallback::TooLittleMemory(1 << 20),
         ]
     }
 

@@ -401,11 +401,8 @@ impl Request {
     }
 }
 
-/// The word after the host's proof of the key that makes its connection a side one (`helper_key.rs`
-/// in the Linux host, `helper-link.ps1` in the guest). A side connection is for a short look or a short
-/// job (`layout`, `apps` and `launch`, and the answers to them): the helper does not take it for the
-/// host's one driving connection, so it neither replaces that one nor is it sent the layout when that
-/// changes.
+/// Handshake token marking a short-lived auxiliary connection (`layout`, `apps`, `launch`)
+/// that does not displace the primary driving connection.
 pub const SIDE_WORD: &str = "side";
 
 /// The lines a helper writes, for the fake one and for a test that wants a message as it is sent.

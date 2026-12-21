@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 /*
  * How fast a guest can change the sensor poll mask. Each change reaches the host's driver through the
  * sensor daemon, so it has to wait for the device's call rate like any other call. Run it on a guest

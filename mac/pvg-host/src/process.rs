@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! What the process is started with, and what serving the guest needs on every path: the sockets,
 //! the display's mode lists, and a picture as a file.
 

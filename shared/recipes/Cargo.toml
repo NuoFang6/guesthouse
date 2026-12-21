@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 # A machine's notes of its recipe and of lean Windows are small JSON files, written in one step.

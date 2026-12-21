@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Actions for Settings (shared + Mac extras), Bug Reports, Shortcuts, Updates, and App Log.
 
 use std::path::PathBuf;

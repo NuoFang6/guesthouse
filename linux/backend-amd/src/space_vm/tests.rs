@@ -14,7 +14,7 @@ fn a_fence_no_run_here_writes_has_nothing_to_wait_on() {
     assert!(space.sync_files_reaching(0x1000, 1).unwrap().is_none());
 }
 
-pub(super) fn space_without_a_card() -> SpaceVm {
+fn space_without_a_card() -> SpaceVm {
     SpaceVm {
         file: File::open("/dev/null").unwrap(),
         books: Books::default(),
@@ -34,9 +34,6 @@ pub(super) fn space_without_a_card() -> SpaceVm {
         keeps_finished: false,
         finished: Vec::new(),
         clock_khz: 100_000,
-        lists: BufferList::default(),
-        own_handles: Default::default(),
-        own_flags: Default::default(),
         zero: Default::default(),
     }
 }

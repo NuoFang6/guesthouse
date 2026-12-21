@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The agent's socket is private to this user: its folder is 0700, the socket 0600, and a program
 //! of this user can still talk to it.
 #![cfg(target_os = "macos")]

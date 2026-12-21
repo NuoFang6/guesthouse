@@ -16,7 +16,7 @@ not a wim -> None
 cut short -> None
 utf-16 -> "Aé攬"
 same "Windows 11 Pro" "Windows 11 Pro" -> true
-same "Windows 11 IoT Enterprise LTSC 2024" "Windows 11 IoT Enterprise LTSC" -> true
+same "Windows 11 IoT Enterprise LTSC 2024" "Windows 11 IoT Enterprise LTSC" -> false
 same "Windows 11 IoT Enterprise LTSC 202" "Windows 11 IoT Enterprise LTSC" -> false
 same "Windows 11 IoT Enterprise LTSC-2024" "Windows 11 IoT Enterprise LTSC" -> false
 same "Windows 11 Pro N" "Windows 11 Pro" -> false

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Turns scrolling into the whole wheel notches the guest's USB tablet can carry.
 //!
 //! The tablet's wheel is a pair of buttons (`wheel-up`, `wheel-down`, and the same for left and

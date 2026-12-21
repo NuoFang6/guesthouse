@@ -8,8 +8,8 @@
 # With $on set above it (the machine's "Faster programs in a window"), it also has the driver present
 # Vulkan and OpenGL through a DXGI swap chain, by the global profile. Under the default the driver
 # presents those through a copy of every frame into guest memory when vsync is off; through DXGI the
-# frame stays on the card. Only a value written here is ever changed or taken back, and a value the
-# user set stays.
+# frame stays on the card. Only a value written here is ever taken back, and a value the user set
+# stays.
 $store = Join-Path $env:ProgramData 'NVIDIA Corporation\Drs'
 $usersSid = 'S-1-5-32-545'
 $names = 'nvdrsdb0.bin', 'nvdrsdb1.bin'
@@ -50,18 +50,10 @@ try {
 # 1 prefers the layered DXGI swap chain. 0x2065EF11 bit 1 lets OpenGL make that chain when the
 # display it draws on isn't one the driver keeps, which is how it is once display-name.ps1 has
 # renamed ours. 0x20324987 bit 8 has the chain take OpenGL's own surface instead of going through
-# the driver's interop copies, and bit 1 has the driver present OpenGL from the program's own thread
-# instead of a thread of its own. With that thread, a program that draws while its window is still
-# being made, as GravityMark does, could wait for its first frame forever. Without that thread,
-# OpenGL's top frame rate is lower. The driver's own default for each is 0 or automatic.
-$settings = @(@(0x20D690F8, 1), @(0x2065EF11, 2), @(0x20324987, 0x102))
-# Where it's noted that a value in the global profile is ours: for each id, the value written, as
-# text such as 0x102. A value is ours while the profile still has it.
+# the driver's interop copies. The driver's own default for each is 0 or automatic.
+$settings = @(@(0x20D690F8, 1), @(0x2065EF11, 2), @(0x20324987, 0x100))
+# Where it's noted that a value in the global profile is ours, one value for each id.
 $markKey = 'HKLM:\SOFTWARE\Guesthouse\NvidiaProfile'
-# Earlier versions marked a value with the number 1, which doesn't say which. Each wrote only these,
-# so a 1 means the value here. Never change them: a new value goes in $settings, and the mark says it.
-# A mark is text, starting 0x, so it can't be read as one of these, nor by those versions as their 1.
-$markedWithOne = @{ '0x20D690F8' = 1; '0x2065EF11' = 2; '0x20324987' = 0x100 }
 
 $drs = @'
 using System;
@@ -134,71 +126,34 @@ public static class GuesthouseDrs {
 }
 '@
 
-# The value a mark says was written, or -1 for no mark, or one this can't read.
-function Read-Written([string]$Name, $Mark) {
-    if ($Mark -is [string] -and $Mark.StartsWith('0x')) {
-        $value = $Mark -as [uint32]
-        if ($null -ne $value) { return [long]$value }
-    } elseif ($Mark -is [int] -and $Mark -eq 1 -and $markedWithOne.ContainsKey($Name)) {
-        return [long]$markedWithOne[$Name]
-    }
-    -1
-}
-
-# What to do with one setting: its value now (-1 when the global profile has none), the value wanted,
-# the value the mark says was written (-1 when there's no mark), and whether the setting is on. Write
-# sets the value and marks it as ours, Remove takes it out of the profile, and Forget drops the mark.
-function Plan-Setting([long]$Value, [long]$Want, [long]$Written, [bool]$On, [string]$Name) {
-    $plan = [ordered]@{ Write = $false; Remove = $false; Forget = $false; Said = "kept $Name" }
-    $ours = $Written -ge 0
-    if ($ours -and $Value -ne $Written) {
-        # The user changed it since, or took it out: it's theirs now.
-        $plan.Forget = $true
-        $ours = $false
-        if ($Value -ge 0) { $plan.Said = "kept $Name = $Value, the user's"; return [pscustomobject]$plan }
-    }
-    if ($On) {
-        # The user's own value stays theirs and unmarked, even where it's the one wanted.
-        if ($Value -eq $Want) { return [pscustomobject]$plan }
-        if ($Value -ge 0 -and -not $ours) { $plan.Said = "kept $Name = $Value, the user's"; return [pscustomobject]$plan }
-        # Not there, or ours from an earlier version.
-        $plan.Write = $true
-        $plan.Forget = $false
-        $plan.Said = "set $Name = $Want"
-        return [pscustomobject]$plan
-    }
-    if (-not $ours) { return [pscustomobject]$plan }
-    $plan.Remove = $true
-    $plan.Forget = $true
-    $plan.Said = "took back $Name"
-    [pscustomobject]$plan
-}
-
-function Read-Setting([uint32]$Id) {
-    if (-not ('GuesthouseDrs' -as [type])) { Add-Type -TypeDefinition $drs -ErrorAction Stop }
-    [GuesthouseDrs]::Read($Id)
-}
-function Write-Setting([uint32]$Id, [uint32]$Value) { [GuesthouseDrs]::Write($Id, $Value) }
-function Remove-Setting([uint32]$Id) { [GuesthouseDrs]::Remove($Id) }
-function Read-Mark([string]$Name) { (Get-ItemProperty -LiteralPath $markKey -ea 0).$Name }
-function Set-Mark([string]$Name, [uint32]$Value) {
-    if (-not (Test-Path -LiteralPath $markKey)) { New-Item -Path $markKey -Force -ErrorAction Stop | Out-Null }
-    # Over an earlier version's number, as -Force makes it anew.
-    New-ItemProperty -LiteralPath $markKey -Name $Name -PropertyType String -Value ('0x{0:X}' -f $Value) -Force -ErrorAction Stop | Out-Null
-}
-function Clear-Mark([string]$Name) { Remove-ItemProperty -LiteralPath $markKey -Name $Name -ErrorAction Stop }
-
 function Set-Profile {
     try {
+        if (-not ('GuesthouseDrs' -as [type])) { Add-Type -TypeDefinition $drs -ErrorAction Stop }
+        $marks = Get-ItemProperty -LiteralPath $markKey -ea 0
         $said = foreach ($setting in $settings) {
             $id, $want = [uint32]$setting[0], [uint32]$setting[1]
             $markName = '0x{0:X8}' -f $id
-            $written = Read-Written $markName (Read-Mark $markName)
-            $plan = Plan-Setting (Read-Setting $id) $want $written ([bool]$on) $markName
-            if ($plan.Write) { Write-Setting $id $want; Set-Mark $markName $want }
-            if ($plan.Remove) { Remove-Setting $id }
-            if ($plan.Forget) { Clear-Mark $markName }
-            $plan.Said
+            $value = [GuesthouseDrs]::Read($id)
+            $ours = $marks.$markName -eq 1
+            if ($ours -and $value -ne $want) {
+                # The user changed it since, or took it out: it's theirs now.
+                Remove-ItemProperty -LiteralPath $markKey -Name $markName -ErrorAction Stop
+                $ours = $false
+                if ($value -ge 0) { "kept $markName = $value, the user's"; continue }
+            }
+            if ($on) {
+                if ($value -eq $want) { "kept $markName"; continue }
+                if ($value -ge 0 -and -not $ours) { "kept $markName = $value, the user's"; continue }
+                [GuesthouseDrs]::Write($id, $want)
+                if (-not (Test-Path -LiteralPath $markKey)) { New-Item -Path $markKey -Force -ErrorAction Stop | Out-Null }
+                New-ItemProperty -LiteralPath $markKey -Name $markName -PropertyType DWord -Value 1 -Force -ErrorAction Stop | Out-Null
+                "set $markName = $want"
+                continue
+            }
+            if (-not $ours) { "kept $markName"; continue }
+            if ($value -eq $want) { [GuesthouseDrs]::Remove($id) }
+            Remove-ItemProperty -LiteralPath $markKey -Name $markName -ErrorAction Stop
+            "took back $markName"
         }
         if (@($said | Where-Object { -not $_.StartsWith('kept') }).Count -eq 0) { 'kept the profile' }
         else { 'profile: ' + ($said -join ', ') }

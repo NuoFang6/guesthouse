@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Core calls that can take long run on a thread of their own, never on the app's loop thread:
 //! a disk copied to another volume, a snapshot's or disk's blocks freed (about a second for a
 //! used disk), `system_profiler` and QMP for USB. While one runs, its machine (or the New Machine

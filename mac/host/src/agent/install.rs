@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Installing a guest, as the agent does it: a thread for each install that runs the steps, keeps
 //! the state in the machine's folder, and tells everyone connected as it changes. An install that
 //! was running when the agent went away is taken up again where it was.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Library & Overview action handlers (banners, auto-snapshot revert, Connect, Install choices).
 
 use std::io::{self, Write};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Limits for the Mac viewer. A layout is a single snapshot, including the input map.
 //! Never apply just a prefix of it or create a window for a crop Metal would skip.
 use super::{cells, control};

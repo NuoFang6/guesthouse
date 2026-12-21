@@ -353,9 +353,9 @@ mod tests {
     }
 
     #[test]
-    fn the_usb_controller_has_room_for_more_than_a_few_devices() {
-        let arguments = plan(GpuMaker::Amd).qemu_arguments();
-        assert!(arguments.iter().any(|word| word.as_str() == super::super::arguments::XHCI));
+    fn xhci_exposes_seven_root_ports() {
+        let args = plan(GpuMaker::Amd).qemu_arguments();
+        assert!(args.iter().any(|arg| arg == super::super::arguments::XHCI));
     }
 
     #[test]

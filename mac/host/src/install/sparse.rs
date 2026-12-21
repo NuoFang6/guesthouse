@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Writing a disk image that is mostly zeros as a sparse file: each block of zeros is skipped
 //! over instead of written, so the file takes only the room of what it holds. An unpacked Debian
 //! image is 3 GiB, of which about one is written. APFS fills a short gap (a megabyte) with zeros

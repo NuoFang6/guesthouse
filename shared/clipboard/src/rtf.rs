@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Rich text from a guest, rewritten before a host's programs see it.
 //!
 //! RTF is a small language, and the program that pastes it runs its own reader over the bytes: a

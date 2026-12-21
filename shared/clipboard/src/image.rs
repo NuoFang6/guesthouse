@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! A guest's image, decoded and written anew before a host's programs see it.
 //!
 //! A PNG from a guest is bytes the guest chose, and what a host does with an image on its

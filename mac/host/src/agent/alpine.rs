@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Alpine Standard's initramfs tries simpledrm before the module is available.
 //! Alpine's own apkovl mechanism lets OpenRC load it after modloop is mounted.
 //! A complete Kosmodrom package set in the app can also travel to the installed

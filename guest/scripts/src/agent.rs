@@ -48,58 +48,54 @@ impl Drop for Agent {
 
 impl Agent {
     fn start(shell: &str) -> Self {
-        Self::start_with(shell, &guest_script("agent.ps1"), "")
+        Self::launch(shell, &guest_script("agent.ps1"), "")
     }
 
-    /// The agent in `script`, started with these switches as well.
-    fn start_with(shell: &str, script: &Path, switches: &str) -> Self {
+    fn launch(shell: &str, script_path: &Path, extra_args: &str) -> Self {
         let scratch = Scratch::new();
-        let token = scratch.path("token.txt");
-        std::fs::write(&token, format!("{TOKEN}\r\n")).unwrap();
+        let token_file = scratch.path("token.txt");
+        std::fs::write(&token_file, format!("{TOKEN}\r\n")).unwrap();
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
-        let command = format!(
-            "& {} -TokenFile {} -HostAddress 127.0.0.1 -ListenAddress 127.0.0.1 -Port {port} -VideoKey '{NO_VIDEO_KEY}' -AnyMachine {switches}",
-            quote(script),
-            quote(&token)
+        let cmd = format!(
+            "& {} -TokenFile {} -HostAddress 127.0.0.1 -ListenAddress 127.0.0.1 -Port {port} -VideoKey '{NO_VIDEO_KEY}' -AnyMachine {extra_args}",
+            quote(script_path),
+            quote(&token_file)
         );
         let child = shell_command(shell)
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &command])
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let mut agent = Self { child, port, _scratch: scratch };
-        let until = Instant::now() + STARTING;
-        let stream = loop {
-            if let Some(status) = agent.child.try_wait().unwrap() {
-                panic!("the agent ended before it listened: {status}");
+        let mut running = Self { child, port, _scratch: scratch };
+        let deadline = Instant::now() + STARTING;
+        let conn = loop {
+            if let Some(code) = running.child.try_wait().unwrap() {
+                panic!("agent exited before listening: {code}");
             }
-            assert!(Instant::now() < until, "the agent never listened");
-            if let Ok(stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
-                break stream;
+            assert!(Instant::now() < deadline, "agent listen timeout");
+            if let Ok(s) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
+                break s;
             }
             thread::sleep(Duration::from_millis(100));
         };
-        // It listens before it compiles its port's reader, which can take seconds on a busy PC, and
-        // answers nothing until then. A test that times a request starts once it has answered.
-        let left = until.saturating_duration_since(Instant::now()).max(Duration::from_secs(1));
-        assert_eq!(ask_on(stream, TOKEN, "Write-Output 'up'", left).trim(), "up", "the agent never answered");
-        agent
+        let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(1));
+        assert_eq!(send_and_read(conn, TOKEN, "Write-Output 'up'", remaining).trim(), "up");
+        running
     }
 
     fn ask(&self, token: &str, script: &str) -> String {
-        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
-        ask_on(stream, token, script, Duration::from_secs(30))
+        let conn = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
+        send_and_read(conn, token, script, Duration::from_secs(30))
     }
 }
 
-/// The agent's answer on `stream`, until it closes. An agent that refuses closes it with nothing.
-fn ask_on(mut stream: TcpStream, token: &str, script: &str, wait: Duration) -> String {
-    stream.set_read_timeout(Some(wait)).unwrap();
-    writeln!(stream, "{token} {}", base64(script.as_bytes())).unwrap();
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).expect("the agent closes the connection once it has answered");
-    answer
+fn send_and_read(mut conn: TcpStream, token: &str, script: &str, timeout: Duration) -> String {
+    conn.set_read_timeout(Some(timeout)).unwrap();
+    writeln!(conn, "{token} {}", base64(script.as_bytes())).unwrap();
+    let mut reply = String::new();
+    conn.read_to_string(&mut reply).expect("agent closes stream after replying");
+    reply
 }
 
 #[test]
@@ -110,19 +106,17 @@ fn the_agent_runs_a_script_with_the_token_and_nothing_without_it() {
     assert_eq!(agent.ask("ffffffffffffffffffffffffffffffff", "Write-Output 'ran it'"), "");
 }
 
-/// The host moves a guest to a new token by sending the agent a script that sets it, as
-/// linux/app-core/src/token_change.rs does. The agent runs each request inside a function, so only a
-/// name in the script's scope reaches its own token.
+/// Verifies only `$script:token` updates the live agent's token across requests.
 #[test]
-fn a_request_moves_the_running_agent_to_a_new_token_only_in_the_scripts_scope() {
+fn token_rotation_requires_script_scope() {
     let Some(shell) = shell() else { return };
     let agent = Agent::start(shell);
-    let new = "fedcba9876543210fedcba9876543210";
-    assert_eq!(agent.ask(TOKEN, &format!("$token = '{new}'; 'set'")).trim(), "set");
-    assert_eq!(agent.ask(new, "Write-Output 'ran it'"), "", "a plain name is the request's own");
-    assert_eq!(agent.ask(TOKEN, &format!("$script:token = '{new}'; 'set'")).trim(), "set");
-    assert_eq!(agent.ask(new, "Write-Output 'ran it'").trim(), "ran it");
-    assert_eq!(agent.ask(TOKEN, "Write-Output 'ran it'"), "");
+    let next = "fedcba9876543210fedcba9876543210";
+    assert_eq!(agent.ask(TOKEN, &format!("$token = '{next}'; 'ok'")).trim(), "ok");
+    assert_eq!(agent.ask(next, "Write-Output 'yes'"), "");
+    assert_eq!(agent.ask(TOKEN, &format!("$script:token = '{next}'; 'ok'")).trim(), "ok");
+    assert_eq!(agent.ask(next, "Write-Output 'yes'").trim(), "yes");
+    assert_eq!(agent.ask(TOKEN, "Write-Output 'yes'"), "");
 }
 
 #[test]
@@ -146,53 +140,50 @@ fn a_line_of_megabytes_is_read_whole() {
     assert_eq!(agent.ask(TOKEN, &script).trim(), (2 << 20).to_string());
 }
 
-/// The service runs the agent with -RestartOnChange, and starts it again once it ends. It ends after
-/// the request that changed its file has its answer, and not before.
+/// Verifies `-RestartOnChange` causes the agent to exit cleanly after its script changes.
 #[test]
-fn an_agent_run_by_the_service_ends_once_its_file_has_changed() {
+fn restart_on_change_exits_after_script_update() {
     let Some(shell) = shell() else { return };
     let scratch = Scratch::new();
-    let file = scratch.path("agent.ps1");
-    std::fs::copy(guest_script("agent.ps1"), &file).unwrap();
-    let mut agent = Agent::start_with(shell, &file, "-RestartOnChange");
-    let change = format!("Add-Content -LiteralPath {} -Value '# a newer agent'; 'changed'", quote(&file));
-    assert_eq!(agent.ask(TOKEN, &change).trim(), "changed");
-    let until = Instant::now() + Duration::from_secs(20);
+    let copy = scratch.path("agent.ps1");
+    std::fs::copy(guest_script("agent.ps1"), &copy).unwrap();
+    let mut agent = Agent::launch(shell, &copy, "-RestartOnChange");
+    let cmd = format!("Add-Content -LiteralPath {} -Value '# updated'; 'done'", quote(&copy));
+    assert_eq!(agent.ask(TOKEN, &cmd).trim(), "done");
+    let deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
-        if let Some(status) = agent.child.try_wait().unwrap() {
-            break status;
+        if let Some(st) = agent.child.try_wait().unwrap() {
+            break st;
         }
-        assert!(Instant::now() < until, "the agent didn't end for its new file");
+        assert!(Instant::now() < deadline, "agent did not exit after update");
         thread::sleep(Duration::from_millis(100));
     };
     assert!(status.success(), "{status}");
 }
 
-/// The task an older guest runs the agent from starts it once a boot: that agent goes on.
+/// Verifies the agent stays running after script edits when `-RestartOnChange` is omitted.
 #[test]
-fn an_agent_without_the_switch_goes_on_after_its_file_changed() {
+fn without_restart_on_change_agent_stays_running() {
     let Some(shell) = shell() else { return };
     let scratch = Scratch::new();
-    let file = scratch.path("agent.ps1");
-    std::fs::copy(guest_script("agent.ps1"), &file).unwrap();
-    let mut agent = Agent::start_with(shell, &file, "");
-    let change = format!("Add-Content -LiteralPath {} -Value '# a newer agent'; 'changed'", quote(&file));
-    assert_eq!(agent.ask(TOKEN, &change).trim(), "changed");
+    let copy = scratch.path("agent.ps1");
+    std::fs::copy(guest_script("agent.ps1"), &copy).unwrap();
+    let mut agent = Agent::launch(shell, &copy, "");
+    let cmd = format!("Add-Content -LiteralPath {} -Value '# updated'; 'done'", quote(&copy));
+    assert_eq!(agent.ask(TOKEN, &cmd).trim(), "done");
     thread::sleep(Duration::from_secs(3));
-    assert!(agent.child.try_wait().unwrap().is_none(), "the agent ended");
-    assert_eq!(agent.ask(TOKEN, "'still here'").trim(), "still here");
+    assert!(agent.child.try_wait().unwrap().is_none());
+    assert_eq!(agent.ask(TOKEN, "'alive'").trim(), "alive");
 }
 
 #[test]
 fn helper_scripts_clear_quit_file_and_bound_start_waits() {
     let stop = std::fs::read_to_string(guest_script("helper-stop.ps1")).unwrap();
-    let stop_process_at = stop.find("Stop-ViewerHelper $helperName 2000").unwrap();
-    let remove_at =
-        stop.rfind("Remove-Item -LiteralPath 'C:\\ProgramData\\Guesthouse\\app-windows.quit'").unwrap();
-    assert!(
-        remove_at > stop_process_at,
-        "helper-stop must remove app-windows.quit after the helper is stopped"
-    );
+    let stopped = stop.find("Stop-ViewerHelper $helperName 2000").expect("helper stop call");
+    let cleared = stop
+        .rfind("Remove-Item -LiteralPath 'C:\\ProgramData\\Guesthouse\\app-windows.quit'")
+        .expect("quit cleanup");
+    assert!(cleared > stopped, "quit marker must be removed after stopping helper");
 
     let start = std::fs::read_to_string(guest_script("helper-start.ps1")).unwrap();
     let clear_at = start
@@ -201,11 +192,8 @@ fn helper_scripts_clear_quit_file_and_bound_start_waits() {
     let task_start_at = start.find("Start-ViewerHelper -Name $helperName").unwrap();
     assert!(clear_at < task_start_at, "helper-start must remove app-windows.quit before starting the helper");
     assert!(start.contains("-Deadline $helperDeadline"), "helper-start must keep to the host's wait");
-    let session = std::fs::read_to_string(guest_script("session.ps1")).unwrap();
-    assert!(
-        session.contains("if ((Get-HelperLeft $Deadline) -le $keptMs"),
-        "a helper's start must bound its wait by the host's"
-    );
+    let session_src = std::fs::read_to_string(guest_script("session.ps1")).unwrap();
+    assert!(session_src.contains("if ((Get-HelperLeft $Deadline) -le $keptMs"), "missing deadline bound");
 }
 
 #[test]
@@ -256,7 +244,7 @@ fn a_helper_starts_only_where_the_program_is_the_session_s_helper() {
             $global:runs = $null
             function Get-ItemProperty($LiteralPath, $Name, $ErrorAction) {{ if ($global:runs) {{ [pscustomobject]@{{ GuesthouseSession = $global:runs }} }} }}
             function Start-Helper([string]$Name) {{ $helperName = $Name; & {{ . {start} }} }}
-            $program = Join-Path $env:ProgramFiles 'Guesthouse'
+            $program = [IO.Path]::Combine($env:ProgramFiles, 'Guesthouse')
             \"none: $(Start-Helper files)\"
             $global:runs = '\"{{0}}\"' -f (Join-Path $program 'guesthouse-session-0123456789ab.exe')
             \"before: $(Start-Helper files)\"

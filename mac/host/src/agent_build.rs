@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Which build an agent is, and whether it is the app's own. The app and its agent are built
 //! together, but a person replaces yesterday's app with today's while yesterday's agent may still
 //! be running (launchd keeps it, and it stays while it has machines). The app must not take

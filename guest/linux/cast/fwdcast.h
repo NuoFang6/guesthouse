@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
 /* What fwdcast's parts share: the session bus and the RemoteDesktop session the input goes to. */
 #ifndef FWDCAST_H
 #define FWDCAST_H

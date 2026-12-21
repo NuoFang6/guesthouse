@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
 // A standalone, fixed executable. No paths, commands or document handlers from the bundle.
 #import <AppKit/AppKit.h>
 #include <fcntl.h>

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Resource card samples. The screen ticker reads macOS counters. A separate worker
 //! waits for the guest agent so a slow guest cannot stall input or host readings.
 

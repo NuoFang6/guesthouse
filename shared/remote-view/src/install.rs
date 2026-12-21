@@ -167,8 +167,8 @@ pub fn read_check(said: &str) -> Check {
 pub fn check_script(version: &str, encoder: &str, from: &[String]) -> String {
     format!(
         "{narrow}\
-         $take = @('C:\\Program Files\\Guesthouse\\idd\\take-over-display.ps1', 'C:\\gpupv\\idd\\take-over-display.ps1') | Where-Object {{ Test-Path -LiteralPath $_ }} | Select-Object -First 1\n\
-         if ($take -and -not (Select-String -LiteralPath $take -SimpleMatch {mark} -Quiet)) {{ '{OLD_TAKE_OVER}'; return }}\n\
+         $take = @('C:\\Program Files\\Guesthouse\\idd\\take-over-display.ps1','C:\\gpupv\\idd\\take-over-display.ps1') | Where-Object {{ Test-Path -LiteralPath $_ }} | Select-Object -First 1\n\
+         if ($take -and -not (Select-String -LiteralPath $take -Quiet -SimpleMatch {mark})) {{ '{OLD_TAKE_OVER}'; return }}\n\
          $note = Join-Path {folder} 'installed.txt'\n\
          $have = if (Test-Path -LiteralPath $note) {{ (Get-Content -LiteralPath $note -Raw).Trim() }} else {{ '' }}\n\
          if ((Test-Path -LiteralPath {host}) -and $have -eq {want} -and (Get-Service 'remoteman host' -ea 0)) {{\n\

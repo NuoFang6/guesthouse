@@ -15,7 +15,7 @@ use crate::setup::guest_driver::guest_driver;
 
 const SCRIPT: &str = "amd-package.ps1";
 /// Where the INF and catalog go in the guest, which the script reads and then removes.
-const STAGING: &str = r"C:\ProgramData\Guesthouse\amd-package";
+const STAGING: &str = "C:\\ProgramData\\Guesthouse\\amd-package";
 const HOST_DRIVER_STORE: &str = "C:\\Windows\\System32\\HostDriverStore\\FileRepository";
 /// A package in Windows' driver store is a folder named for its INF.
 const DRIVER_STORE: &str = "C:\\Windows\\System32\\DriverStore\\FileRepository";

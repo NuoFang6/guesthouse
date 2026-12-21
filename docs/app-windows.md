@@ -67,7 +67,7 @@ From a terminal, `guesthouse --app NAME PROGRAM` does the same as Open for a pro
 
 ## How it works under Linux
 
-A small helper runs in the Windows session. It tells Guesthouse where each program window is, and Guesthouse opens a window on the host for each one. The helper is started through the agent when it is needed. It listens only to the host, and only to a caller that shows it has the key of the helper's start, which the guest makes anew at each start and only the agent and the app learn. The helper shows the app it has the key too, and neither sends it. The picture comes from the guest's frames without a copy, and a click, a key or a scroll on the host window goes to the guest's window. Menus and drop-downs are popups of the window they belong to. A host window's size is asked of the guest's window, and the guest's window can ask for a size of its own.
+A session helper reports guest application window bounds so Guesthouse can mirror each window on the host. Launched on demand by the agent, it accepts only host connections that complete mutual authentication with its per-start key. Frames are presented without CPU copies, input events forward back to the guest window, popups map to menus, and window resizing is negotiated bidirectionally.
 
 When the helper ends, because the machine goes back to Show Screen or the helper is stopped, it puts back what it changed as far as it can. Each window it moved goes back to where it was, unless it has been closed, minimized or maximized since, and Windows' scale goes back to what it was. If the helper is killed or the guest is turned off first, nothing is put back. The windows stay where the helper put them, and Windows keeps the scale it was set to.
 

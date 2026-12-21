@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 /* The harder CUDA memory paths: pinned host memory (guest RAM reaching the GPU) and managed memory.
  * Build: gcc -std=gnu17 -O2 -o cudamem cudamem.c -ldl */
 #include <dlfcn.h>

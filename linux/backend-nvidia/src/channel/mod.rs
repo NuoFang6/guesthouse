@@ -520,6 +520,10 @@ impl Channel {
         self.engine
     }
 
+    pub fn handle(&self) -> Handle {
+        self.channel
+    }
+
     pub fn area(&self) -> &Area {
         &self.area
     }
@@ -565,11 +569,6 @@ impl Channel {
     /// driver that gives none.
     pub fn context_id(&self) -> Option<u32> {
         (self.context_id != 0).then_some(self.context_id)
-    }
-
-    /// The channel's own handle, for anything that binds to the channel.
-    pub fn handle(&self) -> Handle {
-        self.channel
     }
 
     /// The ring entry that runs the prelude, in the same form as the guest's entries.

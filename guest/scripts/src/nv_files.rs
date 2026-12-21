@@ -37,22 +37,15 @@ impl Layout {
     }
 
     fn place(&self, check: bool) -> Said {
-        self.run(if check { " -Check" } else { "" })
-    }
-
-    fn compare(&self) -> Said {
-        self.run(" -Compare")
-    }
-
-    fn run(&self, switch: &str) -> Said {
         run(
             self.shell,
             &format!(
-                "$env:windir = {}; & {} {} -StoreFolder {STORE_FOLDER} -StoreRoot {}{switch}",
+                "$env:windir = {}; & {} {} -StoreFolder {STORE_FOLDER} -StoreRoot {}{}",
                 quote(&self.windows),
                 quote(&guest_script("nv-files.ps1")),
                 quote(&self.list),
                 quote(&self.root),
+                if check { " -Check" } else { "" }
             ),
         )
     }
@@ -121,44 +114,6 @@ fn a_file_the_store_lacks_is_counted_as_failed() {
     );
     let check = layout.place(true);
     assert_eq!(check.lines(), ["to place 1"], "a check counts it as still to place{check}");
-}
-
-/// A Windows with NVIDIA's own driver is only told which of its files aren't the driver's, newer or
-/// older, and nothing is copied. These files have no version, so they go by what is in them.
-#[test]
-fn a_comparison_says_what_differs_and_copies_nothing() {
-    let Some(shell) = shell() else { return };
-    let layout = Layout::new(shell, &["missing.dll", "newer.dll", "same.dll"]);
-    fs::write(layout.placed("newer.dll"), "the PC's own").unwrap();
-    set_modified(&layout.placed("newer.dll"), SystemTime::now() + Duration::from_secs(3600));
-    fs::copy(layout.store.join("same.dll"), layout.placed("same.dll")).unwrap();
-    let said = layout.compare();
-    assert_eq!(
-        said.lines(),
-        [
-            r"differs System32\missing.dll: missing",
-            r"differs System32\newer.dll: not the driver's copy",
-            "differ 2"
-        ],
-        "{said}"
-    );
-    assert!(!layout.placed("missing.dll").exists());
-    assert_eq!(fs::read_to_string(layout.placed("newer.dll")).unwrap(), "the PC's own");
-}
-
-#[test]
-fn a_file_the_store_lacks_differs_too() {
-    let Some(shell) = shell() else { return };
-    let layout = Layout::new(shell, &["gone.dll"]);
-    fs::write(layout.placed("gone.dll"), "the PC's own").unwrap();
-    fs::remove_file(layout.store.join("gone.dll")).unwrap();
-    let said = layout.compare();
-    assert_eq!(
-        said.lines(),
-        [r"differs System32\gone.dll: not in the driver's folder", "differ 1"],
-        "{said}"
-    );
-    assert!(said.stderr.is_empty(), "{said}");
 }
 
 /// A program that has a DLL loaded lets it be renamed and not written over. The file in use is moved

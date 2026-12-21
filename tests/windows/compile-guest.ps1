@@ -96,8 +96,10 @@ function Get-GuestSources {
                         }, $true)
                     if ($assigned) { $argument = $assigned.Right.Expression }
                 }
-                # SOURCE + more, when the script puts more after it: the source is the first.
-                while ($argument -is [Management.Automation.Language.BinaryExpressionAst]) { $argument = $argument.Left }
+                # Unwrap concatenated string expressions to inspect the leading source literal.
+                while ($argument -is [Management.Automation.Language.BinaryExpressionAst]) {
+                    $argument = $argument.Left
+                }
                 if ($argument -is [Management.Automation.Language.StringConstantExpressionAst]) {
                     $source = $argument.Value
                     # A here-string's text starts on the line after its @'.
@@ -137,9 +139,11 @@ $failed = $false
 try {
     & {
         if ($References) {
-            Add-Type -ReferencedAssemblies ($References -split '\|') -TypeDefinition ([IO.File]::ReadAllText($SourceFile, [Text.Encoding]::UTF8))
+            $code = [IO.File]::ReadAllText($SourceFile, [Text.Encoding]::UTF8)
+            Add-Type -ReferencedAssemblies ($References -split '\|') -TypeDefinition $code
         } else {
-            Add-Type -TypeDefinition ([IO.File]::ReadAllText($SourceFile, [Text.Encoding]::UTF8))
+            $code = [IO.File]::ReadAllText($SourceFile, [Text.Encoding]::UTF8)
+            Add-Type -TypeDefinition $code
         }
     } 2>&1 | ForEach-Object { $failed = $true; "$_" }
 } catch {
@@ -164,7 +168,8 @@ foreach ($item in $sources) {
     $said
     Stop-Group
     # Windows PowerShell's compiler says FILE.cs(LINE) : MESSAGE, and Roslyn (LINE,COLUMN): MESSAGE.
-    $lines = @($said | Select-String -Pattern '(?:(?<file>[^\\/:]+)\.cs\((?<line>\d+)\)\s*:|^\((?<line>\d+),\d+\):)\s*(?<message>.*)$' | ForEach-Object { $_.Matches[0] })
+    $pattern = '(?:(?<file>[^\\/:]+)\.cs\((?<line>\d+)\)\s*:|^\((?<line>\d+),\d+\):)\s*(?<message>.*)$'
+    $lines = @($said | Select-String -Pattern $pattern | ForEach-Object { $_.Matches[0] })
     if (-not $lines) { Say-Problem $item.Script $item.Line "Add-Type failed: $($said -join ' ')" }
     foreach ($found in $lines) {
         $file = if ($item.Name -eq $item.Script) { $item.Script } else { $item.Name }

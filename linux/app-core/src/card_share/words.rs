@@ -141,7 +141,8 @@ pub fn card_note(card: &CardShare) -> Option<&'static str> {
             "Each machine's GPU time isn't read on this card now, only the whole card's load. It comes from \
              the driver, through the daemon of a Windows machine on the card of this version or later.",
         ),
-        GpuMaker::Amd | GpuMaker::Intel => None,
+        GpuMaker::Intel => Some("The whole card's load and video memory aren't read on Intel yet."),
+        GpuMaker::Amd => None,
     }
 }
 
@@ -259,7 +260,7 @@ mod tests {
         let mut loaded = card(GpuMaker::Nvidia, false);
         loaded.whole.load_percent = Some(7);
         assert!(card_note(&loaded).unwrap().contains("only the whole card's load"));
-        assert_eq!(card_note(&card(GpuMaker::Intel, false)), None);
+        assert!(card_note(&card(GpuMaker::Intel, false)).is_some());
         assert_eq!(card_note(&card(GpuMaker::Amd, false)), None);
     }
 }
