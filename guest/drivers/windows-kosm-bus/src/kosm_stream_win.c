@@ -398,8 +398,12 @@ err_delete:
 		(void)IoDeleteSymbolicLink(&compatLink);
 		Ch->CompatSymLinkCreated = FALSE;
 	}
-	WdfObjectDelete(ctrlDev);
+	Ch->DefaultQueue = NULL;
+	Ch->PendingReadQueue = NULL;
+	Ch->PendingWriteQueue = NULL;
+	Ch->IoLock = NULL;
 	Ch->ControlDevice = NULL;
+	WdfObjectDelete(ctrlDev);
 	return status;
 }
 
@@ -432,21 +436,24 @@ static VOID KosmStreamTeardownChannels(PKOSM_STREAM_DEVICE_CONTEXT DevCtx)
 
 	for (i = 0; i < KOSM_STREAM_CH_COUNT; i++) {
 		PKOSM_STREAM_CHANNEL ch = &DevCtx->Channels[i];
+		WDFQUEUE defQ = ch->DefaultQueue;
+		WDFQUEUE readQ = ch->PendingReadQueue;
+		WDFQUEUE writeQ = ch->PendingWriteQueue;
+		WDFDEVICE ctrlDev = ch->ControlDevice;
 
-		if (ch->DefaultQueue) {
-			WdfIoQueuePurgeSynchronously(ch->DefaultQueue);
-			ch->DefaultQueue = NULL;
-		}
-		if (ch->PendingReadQueue) {
-			WdfIoQueuePurgeSynchronously(ch->PendingReadQueue);
-			ch->PendingReadQueue = NULL;
-		}
-		if (ch->PendingWriteQueue) {
-			WdfIoQueuePurgeSynchronously(ch->PendingWriteQueue);
-			ch->PendingWriteQueue = NULL;
-		}
+		ch->DefaultQueue = NULL;
+		ch->PendingReadQueue = NULL;
+		ch->PendingWriteQueue = NULL;
+		ch->ControlDevice = NULL;
 
-		if (ch->CompatSymLinkCreated && ch->Spec->CompatSymLinkName) {
+		if (defQ)
+			WdfIoQueuePurgeSynchronously(defQ);
+		if (readQ)
+			WdfIoQueuePurgeSynchronously(readQ);
+		if (writeQ)
+			WdfIoQueuePurgeSynchronously(writeQ);
+
+		if (ch->CompatSymLinkCreated && ch->Spec && ch->Spec->CompatSymLinkName) {
 			UNICODE_STRING compatLink;
 
 			RtlInitUnicodeString(&compatLink, ch->Spec->CompatSymLinkName);
@@ -454,11 +461,17 @@ static VOID KosmStreamTeardownChannels(PKOSM_STREAM_DEVICE_CONTEXT DevCtx)
 			ch->CompatSymLinkCreated = FALSE;
 		}
 
-		if (ch->ControlDevice) {
-			WdfObjectDelete(ch->ControlDevice);
-			ch->ControlDevice = NULL;
-		}
 		ch->IoLock = NULL;
+
+		if (ctrlDev) {
+			if (ch->Spec && ch->Spec->SymLinkName) {
+				UNICODE_STRING primLink;
+
+				RtlInitUnicodeString(&primLink, ch->Spec->SymLinkName);
+				(void)IoDeleteSymbolicLink(&primLink);
+			}
+			WdfObjectDelete(ctrlDev);
+		}
 
 		ch->TxHdr = NULL;
 		ch->TxData = NULL;

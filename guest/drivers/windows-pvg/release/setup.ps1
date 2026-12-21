@@ -146,6 +146,58 @@ function Remove-DisplayResize {
     Say 'The display helper''s task is removed'
 }
 
+# Release open handles on \\.\Kosm* before pnputil replaces kosmstream.sys so
+# upgrades from older drivers (which can bugcheck on live collision teardown) stay clean.
+function Stop-KosmStreamClients {
+    $stopped = @()
+    foreach ($taskName in 'GuesthouseAgent', 'Guesthouse Clipboard Resume', 'Guesthouse Osmose') {
+        $scheduled = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($scheduled -and $scheduled.State -eq 'Running') {
+            Stop-ScheduledTask -InputObject $scheduled -ErrorAction SilentlyContinue
+            $stopped += $taskName
+        }
+    }
+    foreach ($procName in 'GuesthouseOsmose', 'guesthouse-clipboard') {
+        foreach ($proc in @(Get-Process -Name $procName -ErrorAction SilentlyContinue)) {
+            try {
+                if (-not $proc.WaitForExit(1000)) { $proc.Kill(); [void]$proc.WaitForExit(3000) }
+            } catch { }
+        }
+    }
+    $agentProcs = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine -match 'guesthouse-agent\.ps1' })
+    foreach ($agentProc in $agentProcs) {
+        try {
+            $running = Get-Process -Id $agentProc.ProcessId -ErrorAction SilentlyContinue
+            if ($running) {
+                $running.Kill()
+                [void]$running.WaitForExit(3000)
+            }
+        } catch { }
+    }
+    if ($stopped.Count -gt 0 -or $agentProcs.Count -gt 0) {
+        Start-Sleep -Milliseconds 500
+        Say 'Stopped Kosm-Bus stream clients before driver update'
+    }
+    return $stopped
+}
+
+function Start-KosmStreamClients([string[]]$StoppedTasks) {
+    $hasExplorer = $null -ne (Get-Process -Name explorer -ErrorAction SilentlyContinue)
+    $toStart = @('GuesthouseAgent')
+    if ($hasExplorer) {
+        $toStart += 'Guesthouse Clipboard Resume', 'Guesthouse Osmose'
+    }
+    foreach ($taskName in $toStart) {
+        if ($StoppedTasks -and ($StoppedTasks -contains $taskName -or $taskName -eq 'GuesthouseAgent')) {
+            $scheduled = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($scheduled) {
+                Start-ScheduledTask -InputObject $scheduled -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
 # The names Windows published our driver under (oemN.inf), found by the catalog each names, which
 # reads the same in every language (pnputil's own list does not).
 function Get-PublishedInfs {
@@ -192,14 +244,20 @@ function Install {
                 Fail 0x800b0109 "Windows does not trust the signature of kosmbus\${name}: $($signature.StatusMessage)"
             }
         }
-        foreach ($infName in $kosmbusInfs) {
-            $infPath = Join-Path $kosmbus $infName
-            $said = (pnputil /add-driver $infPath /install) -join ' '
-            $code = $LASTEXITCODE
-            if ($code -ne 0 -and $code -ne $restartNeeded -and $code -ne $alreadyExists) {
-                Fail $code "Windows turned the Kosm-Bus driver ($infName) away with error $(Hex $code): $said"
+        $stoppedKosmClients = @()
+        try {
+            $stoppedKosmClients = @(Stop-KosmStreamClients)
+            foreach ($infName in $kosmbusInfs) {
+                $infPath = Join-Path $kosmbus $infName
+                $said = (pnputil /add-driver $infPath /install) -join ' '
+                $code = $LASTEXITCODE
+                if ($code -ne 0 -and $code -ne $restartNeeded -and $code -ne $alreadyExists) {
+                    Fail $code "Windows turned the Kosm-Bus driver ($infName) away with error $(Hex $code): $said"
+                }
+                if ($code -eq $restartNeeded) { $restart = $true }
             }
-            if ($code -eq $restartNeeded) { $restart = $true }
+        } finally {
+            Start-KosmStreamClients $stoppedKosmClients
         }
         Say 'Windows has the Kosm-Bus drivers'
     }
