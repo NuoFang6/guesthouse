@@ -214,6 +214,7 @@ fn wave5_windows11_mmio_and_pci_topology_wires_acpi_smbios_tpm_nvme_and_slot06()
         num_cpus: 4,
         ram_size: 8 * 1024 * 1024 * 1024,
         tpm_enabled: true,
+        ipa_layout: crate::layout::IpaLayout::IPA40,
     });
     acpi::install_fw_cfg(&fw_cfg, &acpi_blobs);
     let smbios_blobs =

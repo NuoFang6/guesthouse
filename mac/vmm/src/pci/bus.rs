@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::layout::{HOST_PAGE_SIZE, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE};
+use crate::layout::{HOST_PAGE_SIZE, IpaLayout, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE};
 use crate::pci::ecam::{PciEcamDevice, PciMmioWindow};
 use crate::traits::MmioDevice;
 
@@ -147,7 +147,7 @@ struct DeviceSlot {
 }
 
 impl DeviceSlot {
-    fn compute_desired_ipa(&self, bar: &BarSlotState) -> Option<u64> {
+    fn compute_desired_ipa(&self, bar: &BarSlotState, mmio64_base: u64, mmio64_size: u64) -> Option<u64> {
         if (self.command & PCI_COMMAND_MEMORY) == 0 {
             return None;
         }
@@ -167,7 +167,7 @@ impl DeviceSlot {
         }
         let end = addr.checked_add(bar.def.size)?;
         let in_mmio32 = addr >= PCIE_MMIO32_BASE && end <= PCIE_MMIO32_BASE + PCIE_MMIO32_SIZE;
-        let in_mmio64 = addr >= PCIE_MMIO64_BASE && end <= PCIE_MMIO64_BASE + PCIE_MMIO64_SIZE;
+        let in_mmio64 = addr >= mmio64_base && end <= mmio64_base + mmio64_size;
         if in_mmio32 || in_mmio64 { Some(addr) } else { None }
     }
 
@@ -216,6 +216,8 @@ struct PciBusInner {
     live_snapshots: Arc<AtomicUsize>,
     next_mmio32: u64,
     next_mmio64: u64,
+    mmio64_base: u64,
+    mmio64_size: u64,
 }
 
 impl PciBusInner {
@@ -293,6 +295,7 @@ pub struct PciBus {
     /// Serializes PCI command/BAR/ROM Stage-2 transitions and snapshot publications so concurrent
     /// vCPUs cannot reorder `on_bar_unmapped`/`on_bar_mapped` callbacks. Never taken on MMIO.
     bar_transition_lock: Mutex<()>,
+    mmio64_base: u64,
     inner: RwLock<PciBusInner>,
     /// Immutable sorted BAR snapshot published on ECAM BAR mutations and read lock-free on MMIO.
     bar_snap: SnapshotCell<BarSnapshot>,
@@ -306,6 +309,10 @@ impl Default for PciBus {
 
 impl PciBus {
     pub fn new() -> Self {
+        Self::with_layout(IpaLayout::IPA40)
+    }
+
+    pub fn with_layout(layout: IpaLayout) -> Self {
         #[cfg(test)]
         let live_snapshots = Arc::new(AtomicUsize::new(0));
         let initial = BarSnapshot {
@@ -315,13 +322,16 @@ impl PciBus {
         };
         Self {
             bar_transition_lock: Mutex::new(()),
+            mmio64_base: layout.pcie_mmio64_base,
             inner: RwLock::new(PciBusInner {
                 devices: BTreeMap::new(),
                 active_bars: Vec::new(),
                 #[cfg(test)]
                 live_snapshots,
                 next_mmio32: PCIE_MMIO32_BASE,
-                next_mmio64: PCIE_MMIO64_BASE,
+                next_mmio64: layout.pcie_mmio64_base,
+                mmio64_base: layout.pcie_mmio64_base,
+                mmio64_size: layout.pcie_mmio64_size,
             }),
             bar_snap: SnapshotCell::new(initial),
         }
@@ -365,7 +375,7 @@ impl PciBus {
             let initial_ipa = if def.kind.is_prefetchable() {
                 let addr = align_up(guard.next_mmio64, align);
                 let end = addr.checked_add(def.size).ok_or_else(|| "PCIE_MMIO64 overflow".to_string())?;
-                if end > PCIE_MMIO64_BASE + PCIE_MMIO64_SIZE {
+                if end > guard.mmio64_base + guard.mmio64_size {
                     return Err("PCIE_MMIO64 window exhausted".to_string());
                 }
                 guard.next_mmio64 = end;
@@ -443,7 +453,7 @@ impl PciBus {
 
     /// Return the 64-bit PCIe MMIO window [`MmioDevice`] adapter.
     pub fn mmio64_device(self: &Arc<Self>) -> Arc<dyn MmioDevice> {
-        Arc::new(PciMmioWindow::new(Arc::clone(self), PCIE_MMIO64_BASE, "pcie-mmio64"))
+        Arc::new(PciMmioWindow::new(Arc::clone(self), self.mmio64_base, "pcie-mmio64"))
     }
 
     /// Read from PCI configuration space for `bdf` at register `reg` (`0..4096`).
@@ -517,6 +527,7 @@ impl PciBus {
                     return;
                 }
 
+                let (mmio64_base, mmio64_size) = (guard.mmio64_base, guard.mmio64_size);
                 let mut occupied = guard.collect_other_occupied_ranges(bdf);
                 let mut mapping_changed = false;
 
@@ -596,7 +607,10 @@ impl PciBus {
 
                         // Compute desired targets and seed `occupied` with unchanged active regions on `bdf`.
                         let desired_bars: Vec<Option<u64>> = if bars_touched {
-                            slot.bars.iter().map(|b| slot.compute_desired_ipa(b)).collect()
+                            slot.bars
+                                .iter()
+                                .map(|b| slot.compute_desired_ipa(b, mmio64_base, mmio64_size))
+                                .collect()
                         } else {
                             slot.bars.iter().map(|b| b.mapped_ipa).collect()
                         };
@@ -713,9 +727,13 @@ impl PciBus {
                             live_occupied.push((ipa, end));
                         }
                     }
+                    let (mmio64_base, mmio64_size) = (guard.mmio64_base, guard.mmio64_size);
                     for s in guard.devices.values_mut() {
-                        let desired_bars: Vec<Option<u64>> =
-                            s.bars.iter().map(|b| s.compute_desired_ipa(b)).collect();
+                        let desired_bars: Vec<Option<u64>> = s
+                            .bars
+                            .iter()
+                            .map(|b| s.compute_desired_ipa(b, mmio64_base, mmio64_size))
+                            .collect();
                         let dev_arc = Arc::clone(&s.dev);
                         for (b, want) in s.bars.iter_mut().zip(desired_bars) {
                             if b.mapped_ipa.is_none()

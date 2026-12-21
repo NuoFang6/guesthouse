@@ -450,9 +450,9 @@ fn init_hvf_vcpu(
         let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_ID_AA64PFR0_EL1, cleaned);
     }
 
-    // Clamp ID_AA64MMFR0_EL1.PARange (bits [3:0]) to 40-bit IPA (encoding 0b0010).
+    // Clamp ID_AA64MMFR0_EL1.PARange (bits [3:0]) to the selected IPA layout encoding.
     if let Ok(mmfr0) = vcpu.sys_reg(sys::HV_SYS_REG_ID_AA64MMFR0_EL1) {
-        let parange = (mmfr0 & 0xf).min(2);
+        let parange = (mmfr0 & 0xf).min(cfg.parange_encoding);
         let clamped = (mmfr0 & !0xf) | parange;
         let _ = vcpu.set_sys_reg(sys::HV_SYS_REG_ID_AA64MMFR0_EL1, clamped);
     }

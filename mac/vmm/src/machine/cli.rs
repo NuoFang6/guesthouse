@@ -75,6 +75,10 @@ impl MachineConfig {
                     let v = next_val("--memory-mb", &mut iter)?;
                     cfg.memory_mb = v.parse::<u64>().map_err(|_| format!("invalid --memory-mb '{v}'"))?;
                 }
+                "--ipa-bits" => {
+                    let v = next_val("--ipa-bits", &mut iter)?;
+                    cfg.ipa_bits = Some(v.parse::<u32>().map_err(|_| format!("invalid --ipa-bits '{v}'"))?);
+                }
                 "--code" => cfg.code_path = PathBuf::from(next_val("--code", &mut iter)?),
                 "--vars" => cfg.vars_path = PathBuf::from(next_val("--vars", &mut iter)?),
                 "--disk" => {
@@ -430,6 +434,7 @@ Options:
   --run-dir <path>                Runtime directory (default for vmm.sock, vmm.pid, console.log)
   --cpus <N>                      Number of vCPUs (1..=64, default: 4)
   --memory-mb <MiB>               Guest RAM size in MiB (default: 2048)
+  --ipa-bits <36|40>              Guest IPA width override (default: host max up to 40)
   --code <path>                   Read-only UEFI code flash image (edk2-aarch64-code.fd)
   --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd)
   --disk <path>                   Raw disk image (repeatable; first is primary boot disk)

@@ -37,6 +37,7 @@ pub use isv0::{
     AddrMode, DecodedInsn, EmulError, FaultContext, Stage1MmuState, VcpuRegAccess, decode_insn, emulate_isv0,
     translate_va_to_ipa,
 };
+pub use layout::IpaLayout;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use machine::Machine;
 pub use machine::{CLI_USAGE, CliParseOutcome, DiskController, GuestOs, MachineConfig};

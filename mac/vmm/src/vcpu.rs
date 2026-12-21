@@ -51,11 +51,20 @@ pub struct VcpuRunConfig {
     pub tso: bool,
     /// Fail VM startup if `tso == true` and the host refuses `ACTLR_EL1.EnTSO` (default `true`).
     pub require_tso: bool,
+    /// `ID_AA64MMFR0_EL1.PARange` upper clamp (`1` = 36-bit IPA, `2` = 40-bit IPA).
+    pub parange_encoding: u64,
 }
 
 impl Default for VcpuRunConfig {
     fn default() -> Self {
-        Self { num_vcpus: 4, entry_pc: PFLASH0_BASE, boot_x0: DTB_GPA, tso: true, require_tso: true }
+        Self {
+            num_vcpus: 4,
+            entry_pc: PFLASH0_BASE,
+            boot_x0: DTB_GPA,
+            tso: true,
+            require_tso: true,
+            parange_encoding: crate::layout::IpaLayout::IPA40.parange_encoding,
+        }
     }
 }
 

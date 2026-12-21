@@ -636,12 +636,17 @@ unsafe fn discard_darwin_pages(host: *mut u8, length: usize, page: usize) {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub struct HvfStage2Mapper {
     vm: Arc<Vm>,
+    ipa_limit: u64,
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl HvfStage2Mapper {
     pub fn new(vm: Arc<Vm>) -> Self {
-        Self { vm }
+        Self::with_ipa_limit(vm, IPA_LIMIT)
+    }
+
+    pub fn with_ipa_limit(vm: Arc<Vm>, ipa_limit: u64) -> Self {
+        Self { vm, ipa_limit }
     }
 }
 
@@ -658,7 +663,7 @@ impl Stage2Mapper for HvfStage2Mapper {
             return Err(HvError::BadArgument);
         }
         let end = ipa.checked_add(size as u64).ok_or(HvError::BadArgument)?;
-        if end > IPA_LIMIT {
+        if end > self.ipa_limit {
             return Err(HvError::BadArgument);
         }
         let flags = if writable { MemoryFlags::READ_WRITE } else { MemoryFlags::READ };
@@ -676,14 +681,24 @@ impl Stage2Mapper for HvfStage2Mapper {
 }
 
 /// Entitlement-free [`Stage2Mapper`] that records map/unmap operations for unit tests.
-#[derive(Default)]
 pub struct FakeStage2Mapper {
     mappings: std::sync::Mutex<Vec<(usize, u64, usize, bool)>>,
+    ipa_limit: u64,
+}
+
+impl Default for FakeStage2Mapper {
+    fn default() -> Self {
+        Self::with_ipa_limit(IPA_LIMIT)
+    }
 }
 
 impl FakeStage2Mapper {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_ipa_limit(ipa_limit: u64) -> Self {
+        Self { mappings: std::sync::Mutex::new(Vec::new()), ipa_limit }
     }
 
     /// Snapshot of currently active `(host_ptr_addr, ipa, size, writable)` mappings.
@@ -700,7 +715,7 @@ impl Stage2Mapper for FakeStage2Mapper {
             return Err(HvError::BadArgument);
         }
         let end = ipa.checked_add(size as u64).ok_or(HvError::BadArgument)?;
-        if end > IPA_LIMIT {
+        if end > self.ipa_limit {
             return Err(HvError::BadArgument);
         }
         let mut guard = self.mappings.lock().unwrap();
@@ -769,6 +784,18 @@ mod tests {
         assert!(GuestMemory::new_shm(RAM_BASE + 4096, HOST_PAGE_SIZE).is_err());
         assert!(GuestMemory::new_shm(RAM_BASE, 4096).is_err());
         assert!(GuestMemory::new_shm(IPA_LIMIT, HOST_PAGE_SIZE).is_err());
+    }
+
+    #[test]
+    fn fake_stage2_mapper_enforces_configured_ipa_limit() {
+        let mem = GuestMemory::new_shm(RAM_BASE, HOST_PAGE_SIZE).unwrap();
+        let mapper = FakeStage2Mapper::with_ipa_limit(crate::layout::IpaLayout::IPA36.ipa_limit);
+        let ok_ipa = crate::layout::IpaLayout::IPA36.pcie_mmio64_base;
+        assert!(mapper.map(mem.host_ptr(), ok_ipa, HOST_PAGE_SIZE, true).is_ok());
+        assert_eq!(
+            mapper.map(mem.host_ptr(), crate::layout::IpaLayout::IPA36.ipa_limit, HOST_PAGE_SIZE, true),
+            Err(HvError::BadArgument)
+        );
     }
 
     #[test]

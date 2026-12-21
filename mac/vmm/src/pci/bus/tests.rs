@@ -466,3 +466,48 @@ fn live_pci_bar_swap_across_devices_and_sibling_bars_reconciles_deferred_bars() 
     assert_eq!(bus.mmio_read(addr2, 4), 0x1100);
     assert_eq!(bus.mmio_read(addr0, 4), 0x1102);
 }
+
+#[test]
+fn ipa36_pci_bus_places_64bit_bars_inside_36bit_window_and_rejects_above_limit() {
+    struct Pref64Dev(PciBdf, [BarDef; 1]);
+    impl PciDevice for Pref64Dev {
+        fn bdf(&self) -> PciBdf {
+            self.0
+        }
+        fn config_read(&self, _reg: u16, _size: usize) -> u64 {
+            0
+        }
+        fn config_write(&self, _reg: u16, _size: usize, _value: u64) {}
+        fn bar_defs(&self) -> &[BarDef] {
+            &self.1
+        }
+        fn bar_read(&self, _bar: u8, _offset: u64, _size: usize) -> u64 {
+            0xfeed_face
+        }
+        fn bar_write(&self, _bar: u8, _offset: u64, _size: usize, _val: u64) {}
+        fn reset(&self) {}
+    }
+
+    let layout = crate::layout::IpaLayout::IPA36;
+    let bus = Arc::new(PciBus::with_layout(layout));
+    let bdf = PciBdf::new(0, 3, 0);
+    bus.add_device(Arc::new(Pref64Dev(
+        bdf,
+        [BarDef { index: 4, size: 0x10_0000, kind: BarKind::Mem64 { prefetchable: true } }],
+    )))
+    .unwrap();
+    let ecam = bus.ecam_device();
+    let lo = ecam.read(PciEcamDevice::encode_offset(bdf, 0x20), 4) as u32 & !0xf;
+    let hi = ecam.read(PciEcamDevice::encode_offset(bdf, 0x24), 4) as u32;
+    let assigned = (u64::from(hi) << 32) | u64::from(lo);
+    assert_eq!(assigned, layout.pcie_mmio64_base);
+    ecam.write(PciEcamDevice::encode_offset(bdf, 0x04), 2, u64::from(PCI_COMMAND_MEMORY));
+    assert_eq!(bus.mapped_bar_ipa(bdf, 4), Some(layout.pcie_mmio64_base));
+    assert_eq!(bus.mmio64_device().read(0, 4), 0xfeed_face);
+
+    // Moving BAR 4 past the 36-bit IPA limit must not map.
+    let oob = layout.ipa_limit;
+    ecam.write(PciEcamDevice::encode_offset(bdf, 0x20), 4, u64::from(oob as u32));
+    ecam.write(PciEcamDevice::encode_offset(bdf, 0x24), 4, u64::from((oob >> 32) as u32));
+    assert_eq!(bus.mapped_bar_ipa(bdf, 4), None);
+}

@@ -7,10 +7,9 @@ use std::collections::BTreeMap;
 use crate::layout::{
     DTB_MAX_SIZE, FW_CFG_BASE, FW_CFG_DT_SIZE, GED_BASE, GED_SIZE, GICD_BASE, GICD_SIZE, GICM_BASE,
     GICM_SIZE, GICR_BASE, GICR_SIZE, INTID_GED, INTID_PCIE_INTA, INTID_PL011, INTID_PL031,
-    INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE,
-    MSI_INTID_COUNT, PCIE_ECAM_BASE, PCIE_ECAM_SIZE, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE,
-    PCIE_MMIO64_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE, PFLASH1_SIZE, PL011_BASE, PL011_SIZE,
-    PL031_BASE, PL031_SIZE, RAM_BASE, intid_to_dt_ppi, intid_to_dt_spi,
+    INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, IpaLayout, MSI_INTID_BASE,
+    MSI_INTID_COUNT, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE,
+    PFLASH1_SIZE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, RAM_BASE, intid_to_dt_ppi, intid_to_dt_spi,
 };
 
 /// Standard FDT magic number (`0xd00dfeed`).
@@ -52,6 +51,8 @@ pub struct DtbConfig {
     pub bootargs: Option<String>,
     /// Optional 64-bit random seed placed in `/chosen/kaslr-seed`.
     pub kaslr_seed: Option<u64>,
+    /// Host-selected IPA memory map (`IPA36` or `IPA40`).
+    pub ipa_layout: IpaLayout,
 }
 
 /// Low-level FDT v17 binary encoder.
@@ -399,8 +400,11 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
     fdt.prop_reg_pairs(&[(PFLASH0_BASE, PFLASH0_SIZE), (PFLASH1_BASE, PFLASH1_SIZE)]);
     fdt.end_node();
 
-    // `/pcie@4010000000`
-    fdt.begin_node(&format!("pcie@{PCIE_ECAM_BASE:x}"));
+    let ecam_base = cfg.ipa_layout.pcie_ecam_base;
+    let ecam_size = cfg.ipa_layout.pcie_ecam_size;
+    let mmio64_base = cfg.ipa_layout.pcie_mmio64_base;
+    let mmio64_size = cfg.ipa_layout.pcie_mmio64_size;
+    fdt.begin_node(&format!("pcie@{ecam_base:x}"));
     fdt.prop_string("compatible", "pci-host-ecam-generic");
     fdt.prop_string("device_type", "pci");
     fdt.prop_empty("dma-coherent");
@@ -409,7 +413,7 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
     fdt.prop_u32("#interrupt-cells", 1);
     fdt.prop_u32("linux,pci-domain", 0);
     fdt.prop_cells("bus-range", &[0, 255]);
-    fdt.prop_reg_pairs(&[(PCIE_ECAM_BASE, PCIE_ECAM_SIZE)]);
+    fdt.prop_reg_pairs(&[(ecam_base, ecam_size)]);
     fdt.prop_u32("msi-parent", PHANDLE_V2M);
     // Ranges: 32-bit MMIO + 64-bit prefetchable MMIO (7 cells each).
     fdt.prop_cells(
@@ -423,12 +427,12 @@ pub fn build_guest_dtb(cfg: &DtbConfig) -> Result<Vec<u8>, String> {
             (PCIE_MMIO32_SIZE >> 32) as u32,
             PCIE_MMIO32_SIZE as u32,
             FDT_PCI_RANGE_MMIO64,
-            (PCIE_MMIO64_BASE >> 32) as u32,
-            PCIE_MMIO64_BASE as u32,
-            (PCIE_MMIO64_BASE >> 32) as u32,
-            PCIE_MMIO64_BASE as u32,
-            (PCIE_MMIO64_SIZE >> 32) as u32,
-            PCIE_MMIO64_SIZE as u32,
+            (mmio64_base >> 32) as u32,
+            mmio64_base as u32,
+            (mmio64_base >> 32) as u32,
+            mmio64_base as u32,
+            (mmio64_size >> 32) as u32,
+            mmio64_size as u32,
         ],
     );
 
@@ -576,6 +580,7 @@ mod tests {
             ram_size: 4 * 1024 * 1024 * 1024,
             bootargs: Some("console=ttyAMA0".to_string()),
             kaslr_seed: Some(0x0123_4567_89ab_cdef),
+            ipa_layout: IpaLayout::IPA40,
         })
         .unwrap();
 
@@ -643,5 +648,21 @@ mod tests {
         assert_eq!(fdt.prop_cells("/pcie@4010000000", "reg"), vec![0x40, 0x1000_0000, 0, 0x1000_0000]);
         assert_eq!(fdt.prop_cells("/pcie@4010000000", "interrupt-map").len(), 160);
         assert_eq!(fdt.prop_cells("/pcie@4010000000", "interrupt-map-mask"), vec![0x1800, 0, 0, 0x7]);
+    }
+
+    #[test]
+    fn guest_dtb_encodes_36bit_pcie_windows() {
+        let blob = build_guest_dtb(&DtbConfig {
+            num_vcpus: 4,
+            ram_size: 4 * 1024 * 1024 * 1024,
+            bootargs: None,
+            kaslr_seed: None,
+            ipa_layout: IpaLayout::IPA36,
+        })
+        .unwrap();
+        let fdt = ParsedFdt::parse(&blob);
+        assert_eq!(fdt.prop_cells("/pcie@e00000000", "reg"), vec![0x0e, 0x0000_0000, 0, 0x1000_0000]);
+        let ranges = fdt.prop_cells("/pcie@e00000000", "ranges");
+        assert_eq!(ranges[7..], [FDT_PCI_RANGE_MMIO64, 0x0f, 0, 0x0f, 0, 0x01, 0]);
     }
 }

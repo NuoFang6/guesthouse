@@ -130,6 +130,7 @@ pub struct MachineConfig {
     pub run_dir: PathBuf,
     pub cpus: u32,
     pub memory_mb: u64,
+    pub ipa_bits: Option<u32>,
     pub code_path: PathBuf,
     pub vars_path: PathBuf,
     pub disks: Vec<DiskSpec>,
@@ -200,6 +201,7 @@ impl Default for MachineConfig {
             run_dir: PathBuf::new(),
             cpus: 4,
             memory_mb: 2048,
+            ipa_bits: None,
             code_path: PathBuf::new(),
             vars_path: PathBuf::new(),
             disks: Vec::new(),
@@ -302,8 +304,18 @@ impl MachineConfig {
         }
         let ram_bytes =
             self.memory_mb.checked_mul(1024 * 1024).ok_or_else(|| "--memory-mb overflow".to_string())?;
-        if ram_bytes > crate::layout::MAX_RAM_SIZE {
-            return Err(format!("--memory-mb {} exceeds 40-bit IPA RAM ceiling", self.memory_mb));
+        if let Some(bits) = self.ipa_bits
+            && !matches!(bits, 36 | 40)
+        {
+            return Err(format!("--ipa-bits {bits} must be 36 or 40"));
+        }
+        let max_ram_size = match self.ipa_bits {
+            Some(bits) => crate::layout::IpaLayout::for_max_ipa_bits(bits)?.max_ram_size,
+            None => crate::layout::MAX_RAM_SIZE,
+        };
+        if ram_bytes > max_ram_size {
+            let label = self.ipa_bits.unwrap_or(crate::layout::IPA_BITS);
+            return Err(format!("--memory-mb {} exceeds {label}-bit IPA RAM ceiling", self.memory_mb));
         }
         if self.code_path.as_os_str().is_empty() {
             return Err("--code <edk2-aarch64-code.fd> is required".to_string());

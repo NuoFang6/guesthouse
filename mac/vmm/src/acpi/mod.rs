@@ -25,6 +25,8 @@ pub struct AcpiConfig {
     pub ram_size: u64,
     /// Whether to expose the TPM 2.0 CRB ACPI table (`TPM2`) and DSDT device (`TPM0` / `MSFT0101`).
     pub tpm_enabled: bool,
+    /// Host-selected IPA memory map (`IPA36` or `IPA40`).
+    pub ipa_layout: crate::layout::IpaLayout,
 }
 
 /// Generated `fw_cfg` blobs for EDK2 `AcpiPlatformDxe` / QEMU `bios-linker-loader`.

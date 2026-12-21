@@ -10,8 +10,8 @@ use crate::acpi::loader::{ACPI_RSDP_FILE, ACPI_TABLES_FILE, BiosLinker, ZONE_FSE
 use crate::acpi::{AcpiBlobs, AcpiConfig};
 use crate::layout::{
     GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, GICR_STRIDE, INTID_PL011, INTID_PMU, INTID_TIMER_NS_EL1,
-    INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE, MSI_INTID_COUNT, PCIE_ECAM_BASE,
-    PL011_BASE, PL011_SIZE, TPM_CRB_CTRL_AREA_IPA,
+    INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1, INTID_TIMER_VIRT, MSI_INTID_BASE, MSI_INTID_COUNT, PL011_BASE,
+    PL011_SIZE, TPM_CRB_CTRL_AREA_IPA,
 };
 
 /// 6-byte ACPI OEM identifier shared across RSDP and SDT headers.
@@ -395,11 +395,11 @@ fn append_gtdt(blob: &mut Vec<u8>, linker: &mut BiosLinker) -> u32 {
     start
 }
 
-fn append_mcfg(blob: &mut Vec<u8>, linker: &mut BiosLinker) -> u32 {
+fn append_mcfg(blob: &mut Vec<u8>, linker: &mut BiosLinker, cfg: &AcpiConfig) -> u32 {
     let start = begin_table(blob, b"MCFG", 1);
 
     blob.extend_from_slice(&0u64.to_le_bytes()); // Reserved
-    blob.extend_from_slice(&PCIE_ECAM_BASE.to_le_bytes()); // ECAM base address
+    blob.extend_from_slice(&cfg.ipa_layout.pcie_ecam_base.to_le_bytes()); // ECAM base address
     blob.extend_from_slice(&0u16.to_le_bytes()); // PCI Segment Group 0
     blob.push(0); // Start PCI Bus 0
     blob.push(255); // End PCI Bus 255
@@ -542,7 +542,7 @@ pub(crate) fn build_all(cfg: &AcpiConfig) -> AcpiBlobs {
     xsdt_entries.push(append_madt(&mut tables, &mut linker, cfg));
     xsdt_entries.push(append_pptt(&mut tables, &mut linker, cfg));
     xsdt_entries.push(append_gtdt(&mut tables, &mut linker));
-    xsdt_entries.push(append_mcfg(&mut tables, &mut linker));
+    xsdt_entries.push(append_mcfg(&mut tables, &mut linker, cfg));
     xsdt_entries.push(append_spcr(&mut tables, &mut linker));
     xsdt_entries.push(append_dbg2(&mut tables, &mut linker));
     if cfg.tpm_enabled {

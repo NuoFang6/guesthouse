@@ -33,9 +33,8 @@ use crate::firmware::{PFlashNvram, PFlashRom};
 use crate::gic::GicController;
 use crate::layout::{
     ACPI_GED_BASE, ACPI_GED_SIZE, DTB_GPA, FW_CFG_BASE, FW_CFG_SIZE, GED_BASE, GED_SIZE, INTID_PCIE_INTA,
-    IPA_BITS, PCIE_ECAM_BASE, PCIE_ECAM_SIZE, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE,
-    PCIE_MMIO64_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE, PFLASH1_SIZE, PL011_BASE, PL011_SIZE,
-    PL031_BASE, PL031_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_SIZE,
+    IPA_BITS, IpaLayout, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PFLASH0_BASE, PFLASH0_SIZE, PFLASH1_BASE,
+    PFLASH1_SIZE, PL011_BASE, PL011_SIZE, PL031_BASE, PL031_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_SIZE,
 };
 use crate::machine::control_target::{MachineControlTarget, SignalWatcher};
 use crate::machine::input::MachineInputRouter;
@@ -87,19 +86,34 @@ impl Machine {
             cfg.serial_sock = Some(canonicalize_parent_for_unlink(sock));
         }
 
-        // 1. Create Hypervisor.framework VM with 40-bit IPA space.
+        // 1. Create Hypervisor.framework VM with the widest supported IPA layout (36- or 40-bit).
         let mut vm_cfg = VmConfig::new().map_err(|e| format!("VmConfig::new: {e}"))?;
-        let max_ipa = VmConfig::max_ipa_size().unwrap_or(IPA_BITS);
-        if max_ipa < IPA_BITS {
-            return Err(format!("host max IPA {max_ipa}-bit is below required {IPA_BITS}-bit"));
+        let host_max_ipa = VmConfig::max_ipa_size().unwrap_or(IPA_BITS);
+        let ipa_layout = match cfg.ipa_bits {
+            Some(req) => {
+                if req > host_max_ipa {
+                    return Err(format!("--ipa-bits {req} exceeds host max IPA {host_max_ipa}-bit"));
+                }
+                IpaLayout::for_max_ipa_bits(req)?
+            }
+            None => IpaLayout::for_max_ipa_bits(host_max_ipa)?,
+        };
+        if ipa_layout.ipa_bits < IPA_BITS {
+            eprintln!(
+                "guesthouse-vmm: using {}-bit IPA layout (host max {host_max_ipa}-bit)",
+                ipa_layout.ipa_bits
+            );
         }
-        vm_cfg.set_ipa_size(IPA_BITS).map_err(|e| format!("set_ipa_size({IPA_BITS}): {e}"))?;
+        vm_cfg
+            .set_ipa_size(ipa_layout.ipa_bits)
+            .map_err(|e| format!("set_ipa_size({}): {e}", ipa_layout.ipa_bits))?;
         let vm = Arc::new(Vm::create(Some(&vm_cfg)).map_err(|e| format!("hv_vm_create: {e}"))?);
 
         // 2. Create in-kernel GICv3 controller.
         let gic: Arc<dyn IrqSink> =
             Arc::new(GicController::create(&vm).map_err(|e| format!("GicController::create: {e}"))?);
-        let stage2: Arc<dyn Stage2Mapper> = Arc::new(HvfStage2Mapper::new(Arc::clone(&vm)));
+        let stage2: Arc<dyn Stage2Mapper> =
+            Arc::new(HvfStage2Mapper::with_ipa_limit(Arc::clone(&vm), ipa_layout.ipa_limit));
 
         // 3. Allocate and map guest physical RAM.
         // Prefer anonymous POSIX SHM (`shm_open` + `shm_unlink`) over a disk-backed file in
@@ -108,6 +122,12 @@ impl Machine {
         // balloon reclaim while preserving `SCM_RIGHTS` FD sharing with `pvg-host`.
         let ram_size = usize::try_from(cfg.memory_mb * 1024 * 1024)
             .map_err(|_| "RAM size overflows usize".to_string())?;
+        if (ram_size as u64) > ipa_layout.max_ram_size {
+            return Err(format!(
+                "--memory-mb {} exceeds {}-bit IPA RAM ceiling",
+                cfg.memory_mb, ipa_layout.ipa_bits
+            ));
+        }
         let mem = match GuestMemory::new(ram_size) {
             Ok(m) => m,
             Err(shm_err) if !cfg.run_dir.as_os_str().is_empty() => {
@@ -145,6 +165,7 @@ impl Machine {
             ram_size: ram_size as u64,
             bootargs: None,
             kaslr_seed: Some(u64::from_le_bytes(kaslr_bytes)),
+            ipa_layout,
         })?;
         mem.write_bytes(DTB_GPA, &dtb).ok_or_else(|| "failed to write DTB into guest RAM".to_string())?;
 
@@ -176,6 +197,7 @@ impl Machine {
                 num_cpus: cfg.cpus,
                 ram_size: ram_size as u64,
                 tpm_enabled,
+                ipa_layout,
             });
             acpi::install_fw_cfg(&fw_cfg, &acpi_blobs);
         }
@@ -220,7 +242,7 @@ impl Machine {
         let slot_plan = PciSlotPlan::from_config(&cfg)?;
 
         // 8. Assemble PCIe Root Complex and exact non-overlapping Profil B devices.
-        let pci_bus = Arc::new(PciBus::new());
+        let pci_bus = Arc::new(PciBus::with_layout(ipa_layout));
         // 00:00.0 PCIe host bridge
         pci_bus.add_device(Arc::new(PciHostBridge::new()))?;
 
@@ -465,7 +487,7 @@ impl Machine {
                         rom_path: cfg.pvg_rom.clone(),
                         rom_bytes: None,
                         connect_timeout: Duration::from_secs(5),
-                        max_ipa_bits: max_ipa,
+                        max_ipa_bits: ipa_layout.ipa_bits,
                     },
                     Arc::clone(&mem),
                     Arc::clone(&gic),
@@ -569,9 +591,9 @@ impl Machine {
             .register(PL031_BASE, PL031_SIZE, pl031)
             .register(FW_CFG_BASE, FW_CFG_SIZE, fw_cfg)
             .register(GED_BASE, GED_SIZE, ged.clone())
-            .register(PCIE_ECAM_BASE, PCIE_ECAM_SIZE, pci_bus.ecam_device())
+            .register(ipa_layout.pcie_ecam_base, ipa_layout.pcie_ecam_size, pci_bus.ecam_device())
             .register(PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, pci_bus.mmio32_device())
-            .register(PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE, pci_bus.mmio64_device());
+            .register(ipa_layout.pcie_mmio64_base, ipa_layout.pcie_mmio64_size, pci_bus.mmio64_device());
         if let Some(ref ag) = acpi_ged {
             router_b.register(ACPI_GED_BASE, ACPI_GED_SIZE, ag.clone());
         }
@@ -615,6 +637,7 @@ impl Machine {
                 boot_x0: DTB_GPA,
                 tso: cfg.tso,
                 require_tso: cfg.tso,
+                parange_encoding: ipa_layout.parange_encoding,
             },
             phys,
             mmio,

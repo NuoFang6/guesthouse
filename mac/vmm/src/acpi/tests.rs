@@ -16,9 +16,8 @@ use crate::devices::fw_cfg::FW_CFG_FILE_DIR;
 use crate::layout::{
     ACPI_GED_BASE, GICD_BASE, GICM_BASE, GICR_BASE, GICR_SIZE, HOST_PAGE_SIZE, INTID_ACPI_GED,
     INTID_PCIE_INTA, INTID_PL011, INTID_PMU, INTID_TIMER_NS_EL1, INTID_TIMER_NS_EL2, INTID_TIMER_S_EL1,
-    INTID_TIMER_VIRT, MSI_INTID_BASE, MSI_INTID_COUNT, PCIE_ECAM_BASE, PCIE_ECAM_SIZE, PCIE_MMIO32_BASE,
-    PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE, PL011_BASE, PL011_SIZE, RAM_BASE, TPM_CRB_BASE,
-    TPM_CRB_CTRL_AREA_IPA, TPM_CRB_SIZE,
+    INTID_TIMER_VIRT, MSI_INTID_BASE, MSI_INTID_COUNT, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PL011_BASE,
+    PL011_SIZE, RAM_BASE, TPM_CRB_BASE, TPM_CRB_CTRL_AREA_IPA, TPM_CRB_SIZE,
 };
 use crate::mem::GuestMemory;
 use crate::traits::MmioDevice;
@@ -288,7 +287,7 @@ fn verify_full_acpi_image(cfg: &AcpiConfig) {
     assert_eq!(aml.int_names["\\_SB_.PCI0._CCA"], 1);
     assert!(aml.methods.contains(&("\\_SB_.PCI0._OSC".to_owned(), 4)));
     assert!(aml.methods.contains(&("\\_SB_.PCI0._CBA".to_owned(), 0)));
-    assert_eq!(aml.method_returns["\\_SB_.PCI0._CBA"], PCIE_ECAM_BASE);
+    assert_eq!(aml.method_returns["\\_SB_.PCI0._CBA"], cfg.ipa_layout.pcie_ecam_base);
     assert_eq!(aml.string_names["\\_SB_.PCI0.RES0._HID"], "PNP0C02");
 
     // Verify PCI0._CRS windows: Bus 0..255, MMIO32, MMIO64.
@@ -305,18 +304,18 @@ fn verify_full_acpi_image(cfg: &AcpiConfig) {
     );
     assert_eq!(u32::from_le_bytes(pci_crs[38..42].try_into().unwrap()), PCIE_MMIO32_SIZE as u32);
     assert_eq!(pci_crs[42], 0x8A); // QWordMemory (46 bytes)
-    assert_eq!(u64::from_le_bytes(pci_crs[56..64].try_into().unwrap()), PCIE_MMIO64_BASE);
+    assert_eq!(u64::from_le_bytes(pci_crs[56..64].try_into().unwrap()), cfg.ipa_layout.pcie_mmio64_base);
     assert_eq!(
         u64::from_le_bytes(pci_crs[64..72].try_into().unwrap()),
-        PCIE_MMIO64_BASE + PCIE_MMIO64_SIZE - 1
+        cfg.ipa_layout.pcie_mmio64_base + cfg.ipa_layout.pcie_mmio64_size - 1
     );
-    assert_eq!(u64::from_le_bytes(pci_crs[80..88].try_into().unwrap()), PCIE_MMIO64_SIZE);
+    assert_eq!(u64::from_le_bytes(pci_crs[80..88].try_into().unwrap()), cfg.ipa_layout.pcie_mmio64_size);
 
     // Verify RES0._CRS covers ECAM.
     let res0_crs = &aml.resource_templates["\\_SB_.PCI0.RES0._CRS"];
     assert_eq!(res0_crs[0], 0x8A);
-    assert_eq!(u64::from_le_bytes(res0_crs[14..22].try_into().unwrap()), PCIE_ECAM_BASE);
-    assert_eq!(u64::from_le_bytes(res0_crs[38..46].try_into().unwrap()), PCIE_ECAM_SIZE);
+    assert_eq!(u64::from_le_bytes(res0_crs[14..22].try_into().unwrap()), cfg.ipa_layout.pcie_ecam_base);
+    assert_eq!(u64::from_le_bytes(res0_crs[38..46].try_into().unwrap()), cfg.ipa_layout.pcie_ecam_size);
 
     // Verify _PRT 32x4 swizzling -> L000..L003 -> GSIs 36..=39 (Level, ActiveHigh).
     assert_eq!(aml.prt_entries.len(), 32 * 4);
@@ -412,7 +411,7 @@ fn verify_full_acpi_image(cfg: &AcpiConfig) {
     let mcfg = by_sig[b"MCFG"];
     assert_eq!(mcfg.len(), 60);
     assert_eq!(mcfg[8], 1);
-    assert_eq!(u64::from_le_bytes(mcfg[44..52].try_into().unwrap()), PCIE_ECAM_BASE);
+    assert_eq!(u64::from_le_bytes(mcfg[44..52].try_into().unwrap()), cfg.ipa_layout.pcie_ecam_base);
     assert_eq!(u16::from_le_bytes(mcfg[52..54].try_into().unwrap()), 0);
     assert_eq!(mcfg[54], 0);
     assert_eq!(mcfg[55], 255);
@@ -508,6 +507,7 @@ fn full_linker_loader_and_aml_verification_without_tpm() {
             num_cpus,
             ram_size: 4 * 1024 * 1024 * 1024,
             tpm_enabled: false,
+            ipa_layout: crate::layout::IpaLayout::IPA40,
         });
     }
 }
@@ -515,7 +515,12 @@ fn full_linker_loader_and_aml_verification_without_tpm() {
 #[test]
 fn full_linker_loader_and_aml_verification_with_tpm() {
     for num_cpus in [1, 4, 8] {
-        verify_full_acpi_image(&AcpiConfig { num_cpus, ram_size: 8 * 1024 * 1024 * 1024, tpm_enabled: true });
+        verify_full_acpi_image(&AcpiConfig {
+            num_cpus,
+            ram_size: 8 * 1024 * 1024 * 1024,
+            tpm_enabled: true,
+            ipa_layout: crate::layout::IpaLayout::IPA40,
+        });
     }
 }
 
@@ -523,7 +528,12 @@ fn full_linker_loader_and_aml_verification_with_tpm() {
 fn install_fw_cfg_registers_all_three_acpi_files_and_dma_reads_back_identically() {
     let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 8 * HOST_PAGE_SIZE).unwrap());
     let fw = FwCfg::new(4, mem.clone());
-    let cfg = AcpiConfig { num_cpus: 4, ram_size: 4 * 1024 * 1024 * 1024, tpm_enabled: true };
+    let cfg = AcpiConfig {
+        num_cpus: 4,
+        ram_size: 4 * 1024 * 1024 * 1024,
+        tpm_enabled: true,
+        ipa_layout: crate::layout::IpaLayout::IPA40,
+    };
     let blobs = build_acpi_tables(&cfg);
     install_fw_cfg(&fw, &blobs);
 
@@ -579,4 +589,14 @@ fn install_fw_cfg_registers_all_three_acpi_files_and_dma_reads_back_identically(
     let allocated = execute_linker_loader(&fetched);
     assert_eq!(acpi_sum(&allocated[ACPI_RSDP_FILE].data[0..20]), 0);
     assert_eq!(acpi_sum(&allocated[ACPI_RSDP_FILE].data[0..36]), 0);
+}
+
+#[test]
+fn full_linker_loader_and_aml_verification_for_36bit_ipa() {
+    verify_full_acpi_image(&AcpiConfig {
+        num_cpus: 4,
+        ram_size: 4 * 1024 * 1024 * 1024,
+        tpm_enabled: true,
+        ipa_layout: crate::layout::IpaLayout::IPA36,
+    });
 }

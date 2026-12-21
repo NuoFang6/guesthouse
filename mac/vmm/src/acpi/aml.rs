@@ -14,9 +14,8 @@
 
 use crate::acpi::AcpiConfig;
 use crate::layout::{
-    ACPI_GED_BASE, INTID_ACPI_GED, INTID_PCIE_INTA, INTID_PL011, PCIE_ECAM_BASE, PCIE_ECAM_SIZE,
-    PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE, PL011_BASE, PL011_SIZE,
-    TPM_CRB_BASE, TPM_CRB_SIZE,
+    ACPI_GED_BASE, INTID_ACPI_GED, INTID_PCIE_INTA, INTID_PL011, IpaLayout, PCIE_MMIO32_BASE,
+    PCIE_MMIO32_SIZE, PL011_BASE, PL011_SIZE, TPM_CRB_BASE, TPM_CRB_SIZE,
 };
 
 // AML opcode constants (ACPI 6.4 Section 20.2 / 20.3).
@@ -774,7 +773,7 @@ fn build_pci_link_devices() -> Vec<Vec<u8>> {
     devs
 }
 
-fn build_pci_root_device() -> Vec<u8> {
+fn build_pci_root_device(layout: IpaLayout) -> Vec<u8> {
     // 32 slots * 4 INTx pins, swizzled `(slot + pin) % 4` matching `dtb.rs` and QEMU GPEX.
     let mut prt_entries = Vec::with_capacity((PCI_SLOT_COUNT * PCI_PIN_COUNT) as usize);
     for slot in 0..PCI_SLOT_COUNT {
@@ -791,7 +790,7 @@ fn build_pci_root_device() -> Vec<u8> {
     }
     let prt = aml_name_decl("_PRT", &aml_var_package(&prt_entries));
 
-    let cba = aml_method("_CBA", 0, false, &[aml_return(&encode_int(PCIE_ECAM_BASE))]);
+    let cba = aml_method("_CBA", 0, false, &[aml_return(&encode_int(layout.pcie_ecam_base))]);
 
     let crs = aml_resource_template(&[
         aml_word_bus_number(true, true, false, 0, 0, 255, 0, 256),
@@ -814,10 +813,10 @@ fn build_pci_root_device() -> Vec<u8> {
             MEM_NON_CACHEABLE,
             true,
             0,
-            PCIE_MMIO64_BASE,
-            PCIE_MMIO64_BASE + PCIE_MMIO64_SIZE - 1,
+            layout.pcie_mmio64_base,
+            layout.pcie_mmio64_base + layout.pcie_mmio64_size - 1,
             0,
-            PCIE_MMIO64_SIZE,
+            layout.pcie_mmio64_size,
         ),
     ]);
 
@@ -830,10 +829,10 @@ fn build_pci_root_device() -> Vec<u8> {
         MEM_NON_CACHEABLE,
         true,
         0,
-        PCIE_ECAM_BASE,
-        PCIE_ECAM_BASE + PCIE_ECAM_SIZE - 1,
+        layout.pcie_ecam_base,
+        layout.pcie_ecam_base + layout.pcie_ecam_size - 1,
         0,
-        PCIE_ECAM_SIZE,
+        layout.pcie_ecam_size,
     )]);
     let res0 = aml_device(
         "RES0",
@@ -874,7 +873,7 @@ pub fn build_dsdt_aml(cfg: &AcpiConfig) -> Vec<u8> {
         sb_children.push(build_tpm_device());
     }
     sb_children.extend(build_pci_link_devices());
-    sb_children.push(build_pci_root_device());
+    sb_children.push(build_pci_root_device(cfg.ipa_layout));
 
     aml_scope("\\_SB", &sb_children)
 }

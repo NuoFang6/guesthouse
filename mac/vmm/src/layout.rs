@@ -5,10 +5,69 @@
 //! (`0x00_0000_0000 .. 0xFF_FFFF_FFFF`, 1 TiB) and satisfy Apple `Hypervisor.framework`'s
 //! 16 KiB Stage-2 granule and 32 MiB GICv3 redistributor region requirements.
 
+/// Minimum supported IPA address width in bits (64 GiB, M1-class Apple Silicon).
+pub const MIN_IPA_BITS: u32 = 36;
 /// Configured IPA address width in bits (1 TiB addressable guest physical space).
 pub const IPA_BITS: u32 = 40;
 /// Exclusive upper bound of the 40-bit IPA space (`1 TiB`).
 pub const IPA_LIMIT: u64 = 1u64 << IPA_BITS;
+
+/// Guest-physical address layout selected from the host's supported IPA width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IpaLayout {
+    pub ipa_bits: u32,
+    pub ipa_limit: u64,
+    pub pcie_ecam_base: u64,
+    pub pcie_ecam_size: u64,
+    pub pcie_mmio64_base: u64,
+    pub pcie_mmio64_size: u64,
+    pub max_ram_size: u64,
+    /// `ID_AA64MMFR0_EL1.PARange` encoding (`1` = 36-bit, `2` = 40-bit).
+    pub parange_encoding: u64,
+}
+
+impl Default for IpaLayout {
+    fn default() -> Self {
+        Self::IPA40
+    }
+}
+
+impl IpaLayout {
+    /// 40-bit IPA map (`1 TiB`) used on Macs reporting `max_ipa_size >= 40`.
+    pub const IPA40: Self = Self {
+        ipa_bits: IPA_BITS,
+        ipa_limit: IPA_LIMIT,
+        pcie_ecam_base: PCIE_ECAM_BASE,
+        pcie_ecam_size: PCIE_ECAM_SIZE,
+        pcie_mmio64_base: PCIE_MMIO64_BASE,
+        pcie_mmio64_size: PCIE_MMIO64_SIZE,
+        max_ram_size: MAX_RAM_SIZE,
+        parange_encoding: 2,
+    };
+
+    /// 36-bit IPA map (`64 GiB`) used on Macs reporting `max_ipa_size` in `36..40`.
+    pub const IPA36: Self = Self {
+        ipa_bits: MIN_IPA_BITS,
+        ipa_limit: 1u64 << MIN_IPA_BITS,
+        pcie_ecam_base: 0x0E_0000_0000,
+        pcie_ecam_size: PCIE_ECAM_SIZE,
+        pcie_mmio64_base: 0x0F_0000_0000,
+        pcie_mmio64_size: 0x01_0000_0000,
+        max_ram_size: 0x0E_0000_0000 - RAM_BASE,
+        parange_encoding: 1,
+    };
+
+    /// Select the widest supported IPA layout that fits inside `host_max_ipa`.
+    pub fn for_max_ipa_bits(host_max_ipa: u32) -> Result<Self, String> {
+        if host_max_ipa >= IPA_BITS {
+            Ok(Self::IPA40)
+        } else if host_max_ipa >= MIN_IPA_BITS {
+            Ok(Self::IPA36)
+        } else {
+            Err(format!("host max IPA {host_max_ipa}-bit is below required {MIN_IPA_BITS}-bit"))
+        }
+    }
+}
 
 /// Apple Silicon host and default Stage-2 granule size (16 KiB).
 pub const HOST_PAGE_SIZE: usize = 16 * 1024;
@@ -234,5 +293,27 @@ mod tests {
         assert_eq!(intid_to_dt_ppi(INTID_TIMER_NS_EL1), 14);
         assert_eq!(intid_to_dt_ppi(INTID_TIMER_VIRT), 11);
         assert_eq!(intid_to_dt_ppi(INTID_TIMER_NS_EL2), 10);
+    }
+
+    #[test]
+    fn ipa36_and_ipa40_layouts_are_ordered_aligned_and_within_limits() {
+        for (layout, sample_ram) in
+            [(IpaLayout::IPA36, 4 * 1024 * 1024 * 1024u64), (IpaLayout::IPA40, 4 * 1024 * 1024 * 1024u64)]
+        {
+            assert!(layout.pcie_ecam_base >= RAM_BASE + sample_ram);
+            assert!(layout.pcie_ecam_base % layout.pcie_ecam_size == 0);
+            assert_eq!(layout.max_ram_size, layout.pcie_ecam_base - RAM_BASE);
+            let ecam_end = layout.pcie_ecam_base + layout.pcie_ecam_size;
+            assert!(layout.pcie_mmio64_base >= ecam_end);
+            assert!(layout.pcie_mmio64_base >= 1u64 << 32);
+            assert!(layout.pcie_mmio64_base % (1u64 << 32) == 0);
+            let mmio64_end = layout.pcie_mmio64_base + layout.pcie_mmio64_size;
+            assert!(mmio64_end <= layout.ipa_limit);
+        }
+        assert_eq!(IpaLayout::for_max_ipa_bits(42).unwrap(), IpaLayout::IPA40);
+        assert_eq!(IpaLayout::for_max_ipa_bits(40).unwrap(), IpaLayout::IPA40);
+        assert_eq!(IpaLayout::for_max_ipa_bits(38).unwrap(), IpaLayout::IPA36);
+        assert_eq!(IpaLayout::for_max_ipa_bits(36).unwrap(), IpaLayout::IPA36);
+        assert!(IpaLayout::for_max_ipa_bits(35).unwrap_err().contains("below required 36-bit"));
     }
 }
