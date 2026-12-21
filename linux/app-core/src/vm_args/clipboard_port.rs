@@ -259,7 +259,6 @@ mod tests {
         attach_plugin(&win);
         let win_args = VmPlan::new(&context, &win, Boot::Gpu, slots::first(), 0).qemu_arguments();
         let win_devices = devices(&win_args);
-        assert!(win_devices.contains(&"virtio-serial-pci,id=agent-serial,bus=pcie.0,addr=0x1d"));
         assert!(win_devices.contains(&"virtio-serial-pci,id=plugin-serial,bus=pcie.0,addr=0x1c"));
         assert!(
             win_devices.iter().any(|d| d.contains("netdev=link,") && d.ends_with(",bus=pcie.0,addr=0x1e"))

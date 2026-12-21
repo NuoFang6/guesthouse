@@ -100,6 +100,16 @@ mod tests {
     }
 
     #[test]
+    fn branch_620_runs_a_617_guest() {
+        let tested = decide_start(&survey_versions("620.70.06", &setup("32.0.16.1742")));
+        assert_eq!(tested, StartDecision::Run);
+        let later = decide_start(&survey_versions("620.80.00", &setup("32.0.16.1742")));
+        assert_eq!(later, StartDecision::Run, "every driver of 620 has been run");
+        let later = decide_start(&survey_versions("615.80.01", &setup("32.0.16.1742")));
+        assert_eq!(later, StartDecision::Run, "and every one of 615 from the first");
+    }
+
+    #[test]
     fn a_guest_branch_with_no_profile_is_refused() {
         let decision = decide_start(&survey_versions("615.78.08", &setup("32.0.16.2042")));
         let StartDecision::Refuse(reason) = decision else { panic!("it should refuse") };

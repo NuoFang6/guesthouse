@@ -17,7 +17,7 @@ Windows hosts share the GPU through GPU-PV. Linux hosts expose the GPU-PV interf
 
 Target Windows guest driver: `617.42`. Linux guests use the host driver through `nvfwd` (see [`guest/linux/README.md`](../guest/linux/README.md)).
 
-Linux hosts need `/dev/nvidiactl`, `nvidia-smi` on `PATH`, and host driver branch 615 (`615.78.08` or later). Turing (`GTX 1650`) and newer desktop, workstation, and mobile GPUs are supported; older architectures unsupported by `nvidia-open` are not targeted.
+Linux hosts need `/dev/nvidiactl`, `nvidia-smi` on `PATH`, and host driver branch 615 (`615.78.08` or later) or branch 620 (`620.70.06` or later). Turing (`GTX 1650`) and newer desktop, workstation, and mobile GPUs are supported; older architectures unsupported by `nvidia-open` are not targeted.
 
 ### NVIDIA Caveats
 
