@@ -253,14 +253,41 @@ start with half, rounded down to whole GiB. Above 32 GiB, start with 16 GiB. Bot
 can be lower when Linux needs room. Of what is free, Linux keeps what
 [`host-ram`](#a-pc-that-only-runs-machines) has it keep: a quarter of a desktop's RAM, a tenth of a
 server's. Guesthouse also checks other VMs, visible cgroup v2 limits and current free space. If even
-4 GiB for Windows will not fit, free some memory and try again. The chosen amount stays until shutdown.
+4 GiB for Windows will not fit, free some memory and try again. Regular builds keep this amount until shutdown.
 
 `show NAME` includes `ram-manual`. While off, `ram-start-now` estimates the initial grant and
-`ram-start-limit` shows the automatic startup limit after reserves. These estimates appear only
-if a start fits, and they reserve no pages. While running, `ram-this-run` gives the boot size.
+`ram-start-limit` shows the automatic startup limit after reserves. In the Windows live preview,
+`ram-ceiling` shows the address limit after allowing for the GPU window and the Q35
+PCI address range. With a 1 TiB host, a 16 GiB start and a GPU window at 1 TiB,
+the preview can address up to 964 GiB. Only the initial 16 GiB is claimed at launch. In other builds
+it reports the startup capacity. These estimates appear only if a start fits. They reserve
+no pages. The actual grant depends on headroom and the memory device.
+While running, `ram-this-run` gives the detected boot size. In a live session `ram-current`
+shows the driver's acknowledged grant when available. Linux may back fewer pages.
 
 Turn the switch off to restore the saved amount. Setting a number or choosing a performance
 profile replaces it and turns off automatic sizing. Standalone QEMU commands require a fixed size.
+
+### Windows live memory preview
+
+The optional `guesthouse-app-core/live-ram-preview` Cargo feature is for disposable Windows
+disk images on Linux. Build the app and task together. Leave it off for normal use. It only
+applies to a direct start with automatic RAM enabled. A Windows restart shuts down the VM.
+Start it again to recheck memory. Avoid Windows updates that require automatic reboots.
+Extra address space disables hibernation for that run.
+
+On a 16 GiB PC with enough free RAM, Windows starts at 8 GiB. A busy application can
+take it above 8 GiB. If Linux needs memory or the desktop stays idle, Windows can give
+back enough to fall below 8 GiB. The same policy scales with the PC. The task checks
+Linux about once a second between requests. A rapid drop near the reserve or a shortfall
+brings the next Windows check forward. This cannot guarantee a deadline for freeing RAM.
+
+The Windows Dynamic Memory driver and OS must agree. Page output or high commit use
+blocks cuts. Idle returns slow down below the initial grant and keep at least 4 GiB.
+A device without an extension can only return a quarter of its initial amount. Each
+increase needs fresh Linux headroom after the reserve, other VMs and unbacked grants.
+A missing counter or an unconfirmed change stops adjustments. To leave the preview,
+shut down fully and turn the switch off.
 
 ## A snapshot before every start
 

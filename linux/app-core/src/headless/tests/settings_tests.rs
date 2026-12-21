@@ -605,24 +605,29 @@ fn automatic_ram_is_opt_in_and_explicit_sizes_and_profiles_take_priority() {
 }
 
 #[test]
-fn the_automatic_estimate_counts_another_vm_in_slot_zero_and_reports_the_actual_boot() {
+fn the_automatic_preview_counts_another_vm_in_slot_zero_and_reports_the_actual_boot() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     fs::write(&context.meminfo, "MemTotal: 33554432 kB\nMemAvailable: 26214400 kB\n").unwrap();
     let vm = make(&context, "win", "Windows", Kind::Windows);
     assert_eq!(said(&context, "set win ram auto").1, Ok(()));
-    let alone = said(&context, "show win").0;
-    assert!(alone.contains("ram-start-now 16 GiB") && alone.contains("ram-start-limit 16 GiB"), "{alone}");
+    let preview = said(&context, "show win").0;
+    assert!(
+        preview.contains("ram-start-now 16 GiB") && preview.contains("ram-start-limit 16 GiB"),
+        "{preview}"
+    );
     let qemu = context.paths.qemu.display().to_string();
     let monitor = format!("unix:{}/qmp.sock,server=on", context.run_folder(None).display());
     fake_process(&context, 40, &[&qemu, "-qmp", &monitor, "-m", "8G"], &[], "");
     let shared = said(&context, "show win").0;
     assert!(shared.contains("ram-start-now 14 GiB") && shared.contains("ram-start-limit 14 GiB"), "{shared}");
+    let cap = if vm.offers_live_ram() { 32 } else { 14 };
+    assert!(shared.contains(&format!("ram-ceiling {cap} GiB")), "{shared}");
     let disk = format!("file={},format=qcow2", vm.disk);
     fake_process(&context, 40, &[&qemu, "-qmp", &monitor, "-m", "13G", &disk], &[], "");
     let active = said(&context, "show win").0;
     assert!(active.contains("ram-this-run 13 GiB"), "{active}");
-    assert!(!active.contains("ram-start-now") && !active.contains("ram-start-limit"));
+    assert!(!active.contains("ram-start-now") && !active.contains("ram-ceiling"));
 }
 
 #[test]

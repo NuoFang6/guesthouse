@@ -326,6 +326,13 @@ impl VmPlan {
         let mut arguments = self.qemu_files_arguments();
         arguments.extend(self.common_arguments());
         arguments.extend(self.boot_arguments());
+        // The balloon extends -m from the common arguments and shares the GPU boot's RAM file.
+        #[cfg(feature = "live-ram-preview")]
+        if matches!(self.boot, Boot::Gpu)
+            && let Some(layout) = self.live_ram
+        {
+            layout.add_device(&mut arguments, &self.memory_path(Part::Ram));
+        }
         if self.mouse {
             arguments.extend(words(&["-device", RELATIVE_MOUSE]));
         }

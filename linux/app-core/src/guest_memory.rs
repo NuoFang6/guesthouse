@@ -51,11 +51,17 @@ pub struct GuestMemory {
 impl GuestMemory {
     /// Makes both and claims all of the RAM. A failure leaves nothing behind.
     pub fn claim(context: &Context, slot: Slot, ram_bytes: u64) -> Result<Self> {
+        Self::claim_in(context, slot, ram_bytes, ram_bytes)
+    }
+
+    // The extension of a preview guest occupies a separate range of the same sealed file.
+    // Only the initial amount can be used before a successful grant.
+    pub(crate) fn claim_in(context: &Context, slot: Slot, ram_bytes: u64, file_bytes: u64) -> Result<Self> {
         // The kernel would take what it can't have from everything else on the PC, a page at a time.
         if let Some(short) = fits_now(context, ram_bytes) {
             return Err(Failure(short));
         }
-        let memory = Self::sized(context, slot, ram_bytes)?;
+        let memory = Self::sized(context, slot, file_bytes)?;
         // What the huge pages didn't cover, or all of it where they can't be asked for, is claimed
         // the plain way, which also names the reason when there is no room.
         let _ = fill_huge(memory.ram.as_fd(), ram_bytes);

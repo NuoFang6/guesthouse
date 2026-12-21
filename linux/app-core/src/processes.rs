@@ -44,6 +44,18 @@ impl Qemu {
         names_slot(context, &self.words, slot)
     }
 
+    /// The grant is the driver's logical size. No resident page count follows from it.
+    pub fn ram_grant_mib(&self, context: &Context, slot: u8) -> Option<u64> {
+        if !self.words.iter().any(|word| word.starts_with(b"hv-balloon,id=ghram,")) {
+            return None;
+        }
+        let socket = context.run_folder(Some(slots::number(slot))).join(MAIN_SOCKET);
+        let request = crate::monitor::Command::bare("query-balloon");
+        let (pid, reply) = crate::monitor::ask_with_listener(&socket, &request)?;
+        let bytes = reply["return"]["actual"].as_u64()?;
+        (pid == self.seen.pid && self.seen.is_alive(context) && bytes > 0).then_some(bytes >> 20)
+    }
+
     /// Read the current arguments of a previously identified VM without scanning all of /proc again.
     pub(crate) fn in_slot(context: &Context, seen: Seen, machine: &Machine) -> Option<Self> {
         let qemu = Self { seen, words: process_words(context, seen.pid)? };

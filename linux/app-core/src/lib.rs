@@ -65,6 +65,8 @@ pub mod library;
 mod library_tests;
 pub mod limits;
 pub mod linux;
+#[cfg(feature = "live-ram-preview")]
+mod live_ram;
 pub mod log;
 pub mod machine;
 pub mod machine_save;

@@ -192,13 +192,28 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
     );
     let mut rows = vec![DevicesRow::Stepper(cores), DevicesRow::Stepper(ram)];
     if machine.offers_startup_ram() {
+        let (subtitle, help) = if machine.offers_live_ram() {
+            (
+                "Adjusts to demand. Restarting Windows stops this VM.",
+                "Start with half on PCs up to 32 GiB, or 16 GiB on larger PCs. Use less if needed. \
+                 Windows can borrow more when Linux has room \
+                 and drop below its starting size when idle or when Linux needs space. Start the VM \
+                 again after a Windows restart. Expansion disables \
+                 hibernation for this run. Turn this off to restore the saved amount.",
+            )
+        } else {
+            (
+                "Leave room for Linux and other VMs.",
+                "Start with half on PCs up to 32 GiB, or 16 GiB on larger PCs. Use less if needed. \
+                 The amount stays fixed until shutdown. Turn this off to use the saved manual amount. \
+                 Choosing a performance profile sets a new fixed amount.",
+            )
+        };
         rows.push(switch(
             DevicesSwitch::AutomaticRam,
             "Set RAM automatically",
-            "Leave room for Linux and other VMs.",
-            "Start with half on PCs up to 32 GiB, or 16 GiB on larger PCs. Use less if needed. \
-             The amount stays fixed until shutdown. Turn this off to use the saved manual amount. \
-             Choosing a performance profile sets a new fixed amount.",
+            subtitle,
+            help,
             machine.automatic_ram,
             off,
         ));

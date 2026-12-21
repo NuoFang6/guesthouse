@@ -573,15 +573,19 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
     line(out, "ram", &machine.ram_label())?;
     if machine.uses_startup_ram() {
         line(out, "ram-manual", &format!("{} GiB", machine.ram_gib))?;
-        if let Some((_, qemu)) = crate::processes::running_machine(context, machine) {
+        if let Some((slot, qemu)) = crate::processes::running_machine(context, machine) {
             if let Some(gib) = qemu.boot_ram_gib() {
                 line(out, "ram-this-run", &format!("{gib} GiB"))?;
+            }
+            if let Some(mib) = qemu.ram_grant_mib(context, slot) {
+                line(out, "ram-current", &format!("{mib} MiB"))?;
             }
         } else if must_be_off(context, machine).is_ok()
             && let Ok(plan) = crate::startup_ram::budget(context, machine)
         {
             line(out, "ram-start-now", &format!("{} GiB", plan.initial_gib))?;
             line(out, "ram-start-limit", &format!("{} GiB", plan.capacity_gib))?;
+            line(out, "ram-ceiling", &format!("{} GiB", plan.ceiling_gib))?;
         }
     }
     let has = profile::matching(machine, &profile::pc(context, machine));

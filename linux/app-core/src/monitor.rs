@@ -86,6 +86,22 @@ pub(crate) fn ask_with_listener(socket: &Path, command: &Command) -> Option<(u32
     Some((pid.as_raw_nonzero().get().unsigned_abs(), answer))
 }
 
+/// Verify this connection before issuing a memory command. The slot may have been reused
+/// between the guest counters and the request.
+#[cfg(feature = "live-ram-preview")]
+pub(crate) fn ask_same_vm(
+    context: &Context,
+    seen: crate::process_stat::Seen,
+    command: &Command,
+) -> Option<Value> {
+    let (mut reader, mut writer) = connect_without_waiting(&context.run_folder(None).join(MAIN_SOCKET))?;
+    let peer = rustix::net::sockopt::socket_peercred(&writer).ok()?.pid;
+    if peer.as_raw_nonzero().get().unsigned_abs() != seen.pid || !seen.is_alive(context) {
+        return None;
+    }
+    converse(&mut reader, &mut writer, command)?.get("return").cloned()
+}
+
 impl Monitor for QmpMonitor {
     fn ask(&self, socket: &Path, command: &Command) -> Option<Value> {
         let (mut reader, mut writer) = connect(socket)?;

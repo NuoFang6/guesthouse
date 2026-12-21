@@ -26,6 +26,8 @@ mod intel_device;
 mod intel_files;
 mod late_watch;
 mod lean;
+#[cfg(feature = "live-ram-preview")]
+mod live_ram;
 mod macos;
 mod macos_install;
 mod nv_store;
@@ -393,6 +395,11 @@ fn start_gpu_vm_once(task: &mut Task) -> Result<PciIdentity> {
     let _ = std::fs::remove_file(task.run_file(desktop::BOOTS_FILE));
     let machine = task.machine_this_run();
     let mut plan = plan_for(task.context, &machine, Boot::Gpu);
+    #[cfg(feature = "live-ram-preview")]
+    if machine.uses_startup_ram() && machine.offers_live_ram() && task.action == "start" {
+        let budget = crate::startup_ram::budget(task.context, &machine)?;
+        plan.live_ram = crate::live_ram::Layout::new(machine.ram_gib, budget.ceiling_gib);
+    }
     plan.driver_disc = nv_store::driver_disc_for_start(task);
     let started = task.host.start(&plan, &machine);
     if started.is_err() && task.pid().is_none() {
@@ -682,6 +689,10 @@ fn restart(task: &mut Task) -> Result<()> {
 
 /// Immediate hard reset via QMP `system_reset`, without waiting on guest ACPI (#1003).
 fn force_restart(task: &mut Task) -> Result<()> {
+    #[cfg(feature = "live-ram-preview")]
+    if live_ram::started(task).is_some() {
+        return Err(Failure::new("Shut this VM down and start it again so its memory can be checked."));
+    }
     task.step("Force restarting the VM");
     let _ = write_log(task.context, "force_restart: sending QMP system_reset");
     if task.context.ask_monitor(None, &Qmp::bare("system_reset")).is_none() {
@@ -868,6 +879,12 @@ pub fn run_task(
     if let Err(error) = &result {
         task.error = error.0.clone();
     }
+    #[cfg(feature = "live-ram-preview")]
+    let watched = if result.is_ok() && action == "start" && task.machine.uses_startup_ram() {
+        live_ram::started(&task)
+    } else {
+        None
+    };
     task.finish();
     keep_ended_run(context, action);
     let _ = writeln!(std::io::stdout(), "{} {action} finished", clock_text());
@@ -883,6 +900,17 @@ pub fn run_task(
         sign_in::set_up_desktop_after_sign_in(&mut task);
     }
     if result.is_ok() && action == "start" {
+        // A lean install has a second check fifteen minutes later. Memory
+        // pressure cannot wait on that check. Both observers end with this boot.
+        #[cfg(feature = "live-ram-preview")]
+        if let Some(boot) = watched {
+            let observer = Task::new(context, host, action, task.machine.clone());
+            std::thread::scope(|scope| {
+                scope.spawn(|| live_ram::watch(&observer, boot));
+                lean::after_start(&mut task);
+            });
+            return result;
+        }
         lean::after_start(&mut task);
     }
     result

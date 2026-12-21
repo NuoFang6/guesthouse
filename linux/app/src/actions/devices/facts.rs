@@ -113,9 +113,12 @@ pub fn read(context: &Context, machine: &Machine) -> DevicesFacts {
         most_ram: u32::try_from(ram.upper.max(wanted)).unwrap_or(u32::MAX),
         ram_said: ram.subtitle,
         ram_this_run: if machine.uses_startup_ram() {
-            guesthouse_app_core::processes::running_machine(context, machine)
-                .and_then(|(_, qemu)| qemu.boot_ram_gib())
-                .map(|gib| format!("{gib} GiB at startup"))
+            guesthouse_app_core::processes::running_machine(context, machine).and_then(|(slot, qemu)| {
+                if let Some(mib) = qemu.ram_grant_mib(context, slot) {
+                    return Some(format!("{:.2} GiB now", mib as f64 / 1024.0));
+                }
+                qemu.boot_ram_gib().map(|gib| format!("{gib} GiB at startup"))
+            })
         } else {
             None
         },

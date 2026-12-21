@@ -2,14 +2,16 @@
 //! Work in bytes until rounding down to the whole GiB accepted by the launcher.
 
 const GIB: u64 = 1 << 30;
-/// The most an automatic start is given, however large the PC.
+/// Only the automatic starting grant is capped. A live backend sets its own address limit.
 const MAX_START_GIB: u32 = 16;
 
-/// No figure reserves pages. The start checks again what is free when it claims the RAM.
+/// No figure reserves pages. A later grant needs fresh host and guest checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     pub initial_gib: u32,
     pub capacity_gib: u32,
+    /// The backend may allow an independent sparse range beyond startup capacity.
+    pub ceiling_gib: u32,
 }
 
 /// Capacity already excludes other machines and the host's share. Current pressure
@@ -24,11 +26,11 @@ pub fn choose_gib(
     if available > total || minimum_gib == 0 {
         return None;
     }
-    let capacity_gib = u32::try_from(capacity.min(total) / GIB).ok()?.min(MAX_START_GIB);
+    let ceiling_gib = u32::try_from(capacity.min(total) / GIB).ok()?.min(MAX_START_GIB);
     let free = available.saturating_sub(keep_free) / GIB;
     let wanted = (total / 2 / GIB).max(u64::from(minimum_gib));
-    let initial_gib = wanted.min(free).min(u64::from(capacity_gib)) as u32;
-    (initial_gib >= minimum_gib).then_some(Budget { initial_gib, capacity_gib })
+    let initial_gib = wanted.min(free).min(u64::from(ceiling_gib)) as u32;
+    (initial_gib >= minimum_gib).then_some(Budget { initial_gib, capacity_gib: ceiling_gib, ceiling_gib })
 }
 
 #[cfg(test)]
@@ -50,9 +52,10 @@ mod tests {
     }
 
     #[test]
-    fn half_is_an_initial_target_and_the_capacity_is_independent_of_current_pressure() {
+    fn half_is_an_initial_target_and_the_ceiling_is_independent_of_current_pressure() {
         let choose = |total, cap, free| choose_gib(total, cap, free, 2 * GIB, 4);
-        let plan = |initial_gib, capacity_gib| Some(Budget { initial_gib, capacity_gib });
+        let plan =
+            |initial_gib, ceiling_gib| Some(Budget { initial_gib, capacity_gib: ceiling_gib, ceiling_gib });
         assert_eq!(choose(16 * GIB, 8 * GIB, 12 * GIB), plan(8, 8));
         assert_eq!(choose(24 * GIB, 16 * GIB, 21 * GIB), plan(12, 16));
         assert_eq!(choose(32 * GIB, 22 * GIB, 28 * GIB), plan(16, 16));

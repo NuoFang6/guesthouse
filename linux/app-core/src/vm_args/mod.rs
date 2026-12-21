@@ -173,6 +173,8 @@ pub struct VmPlan {
     pub remote_view_passt_port: Option<u16>,
     pub cores: u32,
     pub ram: String,
+    #[cfg(feature = "live-ram-preview")]
+    pub live_ram: Option<crate::live_ram::Layout>,
     pub screen: String,
     /// Reims needs the rate before the guest starts.
     pub refresh_hz: u32,
@@ -318,6 +320,8 @@ impl VmPlan {
                 .flatten(),
             cores,
             ram: format!("{}G", machine.ram_gib),
+            #[cfg(feature = "live-ram-preview")]
+            live_ram: None,
             refresh_hz: machine.screen_refresh_hz(),
             // Its device takes any size, where the VGA only has the firmware's.
             screen: if machine.macos() || machine.android() {

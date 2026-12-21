@@ -103,3 +103,5 @@ jobs:
         run: |
           chown -R tester:tester "$GITHUB_WORKSPACE" /home/tester
           runuser -u tester -- env HOME=/home/tester cargo test --locked --workspace
+      - name: Test the Windows live RAM preview on Linux
+        run: runuser -u tester -- env HOME=/home/tester cargo test --locked -p guesthouse-app-core --features live-ram-preview --lib

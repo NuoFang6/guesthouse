@@ -971,3 +971,19 @@ fn full_cpu_uses_the_available_threads_and_restores_the_saved_count() {
         assert_eq!(VmPlan::new(&ctx, &machine, Boot::Gpu, slots::first(), 0).cores, 4);
     }
 }
+
+#[cfg(feature = "live-ram-preview")]
+#[test]
+fn a_live_gpu_plan_extends_the_boot_ram_in_the_full_qemu_command() {
+    let machine = Machine { automatic_ram: true, ram_gib: 6, ..windows() };
+    let (_scratch, mut plan) = plan(&machine, Boot::Gpu);
+    plan.live_ram = Some(crate::live_ram::Layout::new(6, 14).unwrap());
+    let args = plan.qemu_arguments();
+    assert_eq!(args.iter().filter(|a| *a == "-m").count(), 1);
+    assert_eq!(value_after(&args, "-m"), "6G,slots=24,maxmem=14G");
+    assert!(args.iter().any(|a| a.starts_with("memory-backend-file,id=ram0,size=6G,")));
+    assert!(args.iter().any(|a| a.starts_with("memory-backend-file,id=more,size=8G,")));
+    assert!(args.iter().any(|a| a.starts_with("hv-balloon,id=ghram,") && a.contains("memdev=more")));
+    assert!(args.iter().any(|a| a.starts_with("gpupv-render,")));
+    assert!(has(&args, "-no-reboot"));
+}

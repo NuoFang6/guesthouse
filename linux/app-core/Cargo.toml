@@ -8,6 +8,10 @@ rust-version = "1.95"
 publish.workspace = true
 license-file.workspace = true
 
+[features]
+# An isolated Windows test build. Production keeps the existing memory device and reboot path.
+live-ram-preview = []
+
 [[bin]]
 name = "guesthouse-task"
 path = "src/bin/task.rs"
