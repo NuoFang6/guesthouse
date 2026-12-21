@@ -559,6 +559,17 @@ fn sound_is_only_asked_for_when_it_can_work() {
 }
 
 #[test]
+fn microphone_uses_hda_duplex_only_when_sound_is_on() {
+    let (_scratch, mut plan) = plan(&Machine { microphone: true, ..windows() }, Boot::Gpu);
+    assert!(plan.microphone);
+    assert!(has(&plan.qemu_arguments(), "hda-output,audiodev=silent"));
+    plan.sound = Some(Sound { sink: None });
+    assert!(has(&plan.qemu_arguments(), "hda-duplex,audiodev=sound"));
+    plan.sound = Some(Sound { sink: Some("speakers".into()) });
+    assert!(has(&plan.qemu_arguments(), "hda-duplex,audiodev=sound"));
+}
+
+#[test]
 fn a_vram_cap_is_given_in_the_daemons_words() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);

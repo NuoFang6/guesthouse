@@ -109,6 +109,11 @@ impl VmPlan {
         }
         let (width, height) = self.screen_size();
         let (sound, sound_id) = self.sound_backend();
+        let audio_device = if self.microphone && self.sound.is_some() {
+            format!("hda-duplex,audiodev={sound_id}")
+        } else {
+            format!("hda-output,audiodev={sound_id}")
+        };
         let mut arguments = words(&[
             "-name",
             "gpupv",
@@ -140,7 +145,7 @@ impl VmPlan {
             "-device",
             "ich9-intel-hda",
             "-device",
-            &format!("hda-output,audiodev={sound_id}"),
+            &audio_device,
         ]));
         arguments.extend(self.screen_arguments(width, height));
         arguments.extend(self.monitor_arguments());

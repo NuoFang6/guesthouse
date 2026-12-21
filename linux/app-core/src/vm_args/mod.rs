@@ -232,6 +232,8 @@ pub struct VmPlan {
     /// Sound goes to the host's default output, or the sink named, if PipeWire can be reached. QEMU
     /// won't start if it can't, and a VM matters more.
     pub sound: Option<Sound>,
+    /// Exposes a microphone (`hda-duplex`) to a Windows guest when `sound` is on.
+    pub microphone: bool,
     /// The jail QEMU starts in, if any. GPU machines have one, Windows and the forwarded GPU alike.
     pub jail: Option<QemuJail>,
     /// What the machine's row says about the jail while it runs. Empty for a whole jail, and for a
@@ -365,6 +367,7 @@ impl VmPlan {
             tools_disc: tools.is_file().then_some(tools),
             driver_disc: None,
             sound: None,
+            microphone: machine.kind == Kind::Windows && machine.sound && machine.microphone,
             jail: None,
             jail_note: String::new(),
             memory_by_path: None,

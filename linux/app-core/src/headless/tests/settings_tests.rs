@@ -648,3 +648,18 @@ fn with_the_entire_cpu_the_cores_follow_this_pc_and_are_not_set_here() {
         "{shown}"
     );
 }
+
+#[test]
+fn microphone_is_opt_in_and_follows_sound_for_windows() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    make(&context, "work", "Office PC", Kind::Plain);
+    make(&context, "win", "Win", Kind::Windows);
+    assert!(said(&context, "show win").0.contains("microphone off\n"));
+    assert_eq!(said(&context, "set win microphone on").1, Ok(()));
+    assert!(load(&context, "win").unwrap().microphone);
+    assert!(said(&context, "show win").0.contains("microphone on\n"));
+    assert_eq!(said(&context, "set win sound off").1, Ok(()));
+    assert!(said(&context, "show win").0.contains("microphone off\n"));
+    assert!(!refused(&context, "set work microphone on").is_empty());
+}

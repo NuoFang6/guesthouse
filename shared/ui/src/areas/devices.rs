@@ -171,6 +171,8 @@ pub enum DevicesSwitch {
     VcachePin,
     #[cfg(target_os = "linux")]
     AutomaticRam,
+    #[cfg(target_os = "linux")]
+    Microphone,
     EntireCpu,
     /// Start Without a Jail.
     NoJail,

@@ -187,6 +187,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
         // What QEMU is started with changes only while the VM is off, as the GTK rows were greyed.
         DevicesAction::Toggle(
             DevicesSwitch::Sound
+            | DevicesSwitch::Microphone
             | DevicesSwitch::VcachePin
             | DevicesSwitch::AutomaticRam
             | DevicesSwitch::EntireCpu,
@@ -206,6 +207,7 @@ pub fn act(app: &mut App, action: DevicesAction) {
         | DevicesAction::Step(DevicesStepper::Cores, _)
         | DevicesAction::Toggle(DevicesSwitch::VcachePin)
             if machine.entire_cpu() => {}
+        DevicesAction::Toggle(DevicesSwitch::Microphone) if !machine.sound => {}
         DevicesAction::Toggle(switch) => toggle(app, &machine, switch),
         DevicesAction::IconGlyph(glyph) => {
             let word = glyph.id().to_owned();
@@ -288,6 +290,10 @@ fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
         DevicesSwitch::Sound => {
             let on = !machine.sound;
             save(app, id, "sound", move |machine| machine.sound = on);
+        }
+        DevicesSwitch::Microphone => {
+            let on = !machine.microphone;
+            save(app, id, "microphone", move |machine| machine.microphone = on);
         }
         DevicesSwitch::StartWithPc => {
             let on = !machine.start_with_pc;

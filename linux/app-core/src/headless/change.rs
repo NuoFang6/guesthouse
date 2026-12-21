@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
 const FOLLOWS_THIS_PC: &str = "Use the entire CPU is on, so the cores follow this PC. Turn it off first, in the \
                                app's Hardware settings under Processor and Memory.";
-const SETTINGS: [&str; 34] = [
+const SETTINGS: [&str; 35] = [
     "cores",
     "ram",
     PROFILE,
@@ -42,6 +42,7 @@ const SETTINGS: [&str; 34] = [
     "only-through",
     "dns",
     "sound",
+    "microphone",
     "share",
     "share-read-only",
     "iso",
@@ -247,6 +248,11 @@ pub(super) fn set(
             only_for_windows(&machine, key)?;
             must_be_off(context, &machine)?;
             machine.sound = on_or_off(key, value)?;
+        }
+        "microphone" => {
+            only_for_windows(&machine, key)?;
+            must_be_off(context, &machine)?;
+            machine.microphone = on_or_off(key, value)?;
         }
         "window-speed" => {
             only_for_windows(&machine, key)?;
@@ -601,6 +607,7 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
         line(out, "screen", &machine.screen)?;
         line(out, "refresh", &format!("{} Hz", machine.refresh_hz))?;
         line(out, "sound", &switch(machine.sound))?;
+        line(out, "microphone", &switch(machine.sound && machine.microphone))?;
         line(out, "window-speed", &switch(machine.window_speed()))?;
         let auto =
             if machine.throwaway { "none, as it's a throwaway" } else { switch(machine.auto_snapshot_on()) };

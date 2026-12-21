@@ -154,7 +154,7 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
 
   show MACHINE               its settings
   set MACHINE SETTING VALUE  cores, ram, vram, screen, refresh, network, passt, bridge, only-through,
-                             dns, sound, share, window-speed, dlss, start-unjailed, remote-desktop, ssh,
+                             dns, sound, microphone, share, window-speed, dlss, start-unjailed, remote-desktop, ssh,
                              app-windows, remote-view, auto-snapshot, share-read-only, iso,
                              throwaway, vendor-id, allow-mcp, virtio-net
                              ram takes a size in GiB or auto for installed Windows guests.

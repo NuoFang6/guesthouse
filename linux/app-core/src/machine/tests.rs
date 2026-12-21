@@ -226,6 +226,14 @@ fn sound_is_on_unless_the_file_says_off() {
 }
 
 #[test]
+fn microphone_is_off_unless_the_file_says_on() {
+    assert!(!sample().microphone);
+    assert!(!serde_json::to_string(&sample()).unwrap().contains("microphone"), "the default stays out");
+    let on = serde_json::to_string(&Machine { microphone: true, ..sample() }).unwrap();
+    assert!(serde_json::from_str::<Machine>(&on).unwrap().microphone);
+}
+
+#[test]
 fn what_is_saved_loads_the_same() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);

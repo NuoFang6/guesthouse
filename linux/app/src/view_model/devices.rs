@@ -25,6 +25,8 @@ use std::path::Path;
 const VM_MUST_BE_OFF: &str = "The VM must be off to change these.";
 const SOUND_NOTE: &str = "Off, the guest's sound card plays nothing, and QEMU gets no way to your audio server or \
                           any other socket of your desktop's.";
+const MICROPHONE_NOTE: &str = "Off by default. Gives Windows a microphone mapped to this PC's default \
+                               audio input. Requires Sound to be on.";
 const VRAM_NOTE: &str = "The most video memory one program in Windows can have. A program that goes past it loses \
                          its GPU device, and others carry on. 0 is no cap.";
 const PIN_NOTE: &str = "Keeps the VM on the CPU's best cores for a game: the ones beside its 3D V-Cache, its performance cores, \
@@ -341,10 +343,22 @@ fn sound(machine: &Machine, status: &Status) -> Option<CardVm<DevicesRow>> {
         return None;
     }
     let off = is_off(status);
+    let mut rows =
+        vec![switch(DevicesSwitch::Sound, "Sound", "Through PipeWire", SOUND_NOTE, machine.sound, off)];
+    if machine.kind == Kind::Windows {
+        rows.push(switch(
+            DevicesSwitch::Microphone,
+            "Microphone",
+            "Through PipeWire",
+            MICROPHONE_NOTE,
+            machine.sound && machine.microphone,
+            off && machine.sound,
+        ));
+    }
     Some(CardVm {
         title: "Sound".to_owned(),
         note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
-        rows: vec![switch(DevicesSwitch::Sound, "Sound", "Through PipeWire", SOUND_NOTE, machine.sound, off)],
+        rows,
     })
 }
 

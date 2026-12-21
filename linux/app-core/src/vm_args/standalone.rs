@@ -31,6 +31,7 @@ impl VmPlan {
             jail: None,
             jail_note: String::new(),
             sound: None,
+            microphone: false,
             ..self
         }
     }

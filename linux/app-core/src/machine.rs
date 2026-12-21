@@ -253,6 +253,11 @@ pub struct Machine {
     /// the file when on, so an older build can still read it.
     #[serde(default = "default_on", skip_serializing_if = "is_on")]
     pub sound: bool,
+    /// Microphone input for a Windows machine, through PipeWire. Off by default so a guest gets no
+    /// audio input device unless asked for. Requires `sound` to be on. Left out of the file when
+    /// off, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub microphone: bool,
     /// The PCI address of the card the guest's GPU runs on, which for a Linux guest is an AMD card.
     /// Empty is the NVIDIA card: setup's for a Windows guest, forwarded for a Linux one. A Windows
     /// guest can also be on another NVIDIA card, by its address. Left out of the file when empty, so
@@ -408,6 +413,7 @@ impl Machine {
             start_without_jail: false,
             linux_gpu: false,
             sound: true,
+            microphone: false,
             amd_gpu: String::new(),
             gpu_maker: None,
             user: String::new(),
