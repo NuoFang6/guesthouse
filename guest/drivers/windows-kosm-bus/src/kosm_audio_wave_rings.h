@@ -150,9 +150,17 @@ NTSTATUS KosmAudioMixerPropertyHandler(
 
 static BOOLEAN KosmAudioBufferIsSilent(const UCHAR *Buf, ULONG Bytes)
 {
-	ULONG i;
+	ULONG i = 0u;
 
-	for (i = 0; i < Bytes; i++) {
+	while (i + sizeof(uint64_t) <= Bytes) {
+		uint64_t word = 0ULL;
+
+		RtlCopyMemory(&word, Buf + i, sizeof(word));
+		if (word != 0ULL)
+			return FALSE;
+		i += (ULONG)sizeof(uint64_t);
+	}
+	for (; i < Bytes; i++) {
 		if (Buf[i] != 0u)
 			return FALSE;
 	}
@@ -214,12 +222,12 @@ static VOID KosmAudioPbFeedLocked(PKOSM_AUDIO_ADAPTER Adapter,
 	budgetFrames = pb->MaxInflightFrames - inflightFrames;
 	if (budgetFrames > freeFrames)
 		budgetFrames = freeFrames;
-	if (budgetFrames > pb->PeriodFrames * 2u)
-		budgetFrames = pb->PeriodFrames * 2u;
 
 	copyBytes = budgetFrames * pb->FrameBytes;
-	if (copyBytes > pb->BufferBytes)
-		copyBytes = pb->BufferBytes;
+	if (pb->BufferBytes >= pb->FrameBytes * 2u && copyBytes > pb->BufferBytes / 2u)
+		copyBytes = (pb->BufferBytes / 2u) - ((pb->BufferBytes / 2u) % pb->FrameBytes);
+	if (copyBytes == 0u)
+		return;
 
 	firstBytes = pb->BufferBytes - pb->CyclicCursorBytes;
 	if (firstBytes > copyBytes)
@@ -309,6 +317,7 @@ static VOID KosmAudioCapDrainLocked(PKOSM_AUDIO_ADAPTER Adapter)
 
 	KosmStoreRelease64(&Adapter->CapRing->tail, tail);
 	cap->CyclicCursorBytes = (cap->CyclicCursorBytes + copyBytes) % cap->BufferBytes;
+	cap->PushedTotalFrames += (uint64_t)(copyBytes / cap->FrameBytes);
 }
 
 /*

@@ -141,6 +141,7 @@ typedef ULONG BOOL;
 #define STATUS_PIPE_BROKEN              ((NTSTATUS)0xC000014BL)
 #define STATUS_PIPE_DISCONNECTED        ((NTSTATUS)0xC00000B0L)
 #define STATUS_OBJECT_NAME_NOT_FOUND    ((NTSTATUS)0xC0000034L)
+#define STATUS_OBJECT_NAME_COLLISION    ((NTSTATUS)0xC0000035L)
 #define STATUS_IO_DEVICE_ERROR          ((NTSTATUS)0xC0000185L)
 #define STATUS_REVISION_MISMATCH        ((NTSTATUS)0xC0000059L)
 #define STATUS_NO_MATCH                 ((NTSTATUS)0xC0000272L)
@@ -549,6 +550,9 @@ extern PIRP NTAPI IoBuildSynchronousFsdRequest(ULONG MajorFunction,
 					       PIO_STATUS_BLOCK IoStatusBlock);
 extern PIO_STACK_LOCATION NTAPI IoGetNextIrpStackLocation(PIRP Irp);
 extern NTSTATUS NTAPI IoCallDriver(PDEVICE_OBJECT DeviceObject, PIRP Irp);
+extern NTSTATUS NTAPI IoCreateSymbolicLink(PUNICODE_STRING SymbolicLinkName,
+					   PUNICODE_STRING DeviceName);
+extern NTSTATUS NTAPI IoDeleteSymbolicLink(PUNICODE_STRING SymbolicLinkName);
 extern VOID NTAPI RtlInitUnicodeString(PUNICODE_STRING DestinationString,
 				       PCWSTR SourceString);
 extern ULONG DbgPrint(PCSTR Format, ...);

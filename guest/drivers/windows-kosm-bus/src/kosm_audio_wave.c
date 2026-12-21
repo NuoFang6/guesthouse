@@ -30,10 +30,10 @@
 #include "kosmbus.h"
 #include <portcls.h>
 
-#define KOSM_AUDIO_WAVERT_BUF_BYTES     (64u * 1024u)
-#define KOSM_AUDIO_MIN_INFLIGHT_FRAMES  1024u
-#define KOSM_AUDIO_IDLE_STOP_MS         500u  /* matches host audio.rs SILENCE_TIMEOUT_NS */
-#define KOSM_AUDIO_IDLE_POLL_MS         100u
+#define KOSM_AUDIO_WAVERT_BUF_BYTES        (64u * 1024u)
+#define KOSM_AUDIO_TARGET_INFLIGHT_FRAMES  1024u
+#define KOSM_AUDIO_IDLE_STOP_MS            500u  /* matches host audio.rs SILENCE_TIMEOUT_NS */
+#define KOSM_AUDIO_IDLE_POLL_MS            100u
 
 /* Windows KSPROPERTY_AUDIO_VOLUMELEVEL fixed-point 16.16 dB range (-96 dB .. 0 dB) */
 #define KOSM_AUDIO_DB_MIN               (-96 * 65536)
@@ -75,6 +75,8 @@ typedef struct _KOSM_AUDIO_STREAM {
 	uint32_t   SampleRate;
 
 	/* Position & silence tracking */
+	ULONG      NotificationCount;
+	uint64_t   LastNotifiedSlot;
 	uint64_t   HwBaseFrames;
 	uint64_t   PushedTotalFrames;
 	ULONG      CyclicCursorBytes;
