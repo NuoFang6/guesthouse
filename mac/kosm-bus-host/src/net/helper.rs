@@ -22,6 +22,7 @@ use super::helper_proto::{
 };
 use super::nat::{NetEngine, NetStats, PreboundHostFwds};
 use super::ring::{MappedNetShm, NetRingSet};
+use super::vmnet::{BridgedBackend, BridgedNetEngine, VmnetBridgedBackend};
 use crate::shm::{
     PipePair, UnixStreamListener, drain_pipe_fd, set_cloexec, set_nonblock, set_nosigpipe, write_wake_byte,
 };
@@ -60,6 +61,9 @@ pub struct NetHelperConfig {
     pub socket_path: PathBuf,
     /// Authoritative Kosm-Net policy and forwarding configuration.
     pub net: NetConfig,
+    /// Optional physical host interface name (e.g. `"en0"`) for `VMNET_BRIDGED_MODE`.
+    /// When `Some`, bypasses `smoltcp` NAT and relays raw Ethernet frames directly.
+    pub bridge_interface: Option<String>,
 }
 
 /// Thread-safe handle allowing a caller to stop a running [`BoundNetHelper::run`] cleanly.
@@ -89,6 +93,7 @@ pub struct BoundNetHelper {
     cfg: NetHelperConfig,
     listener: UnixStreamListener,
     prebound_hostfwds: PreboundHostFwds,
+    prebound_bridged: Option<Box<dyn BridgedBackend>>,
     bound_hostfwd_ports: Vec<(u16, bool)>,
     kq: HelperKqueue,
     stop_pipe: Arc<PipePair>,
@@ -98,10 +103,30 @@ pub struct BoundNetHelper {
 impl BoundNetHelper {
     /// Validates `cfg.socket_path` (rejecting symlinks and non-sockets), binds a `0600`
     /// Unix stream listener using race-free staging + `chmod 0600` + `listen` + atomic rename,
-    /// and pre-binds all configured TCP/UDP `cfg.net.host_fwds` listeners on `127.0.0.1`.
+    /// and pre-binds all configured TCP/UDP `cfg.net.host_fwds` listeners on `127.0.0.1` (or
+    /// opens the `vmnet` bridged interface when `cfg.bridge_interface` is `Some`).
     ///
     /// Call this **before** entering `plans::net_helper` / `plans::net_helper_with_policy` Seatbelt.
     pub fn bind(cfg: NetHelperConfig) -> io::Result<Self> {
+        let bridged = match cfg.bridge_interface.as_deref() {
+            Some(ifname) => Some(Box::new(VmnetBridgedBackend::open(ifname)?) as Box<dyn BridgedBackend>),
+            None => None,
+        };
+        Self::bind_inner(cfg, bridged)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_with_bridged(
+        cfg: NetHelperConfig,
+        backend: Box<dyn BridgedBackend>,
+    ) -> io::Result<Self> {
+        Self::bind_inner(cfg, Some(backend))
+    }
+
+    fn bind_inner(
+        cfg: NetHelperConfig,
+        prebound_bridged: Option<Box<dyn BridgedBackend>>,
+    ) -> io::Result<Self> {
         reject_symlink_socket_path(&cfg.socket_path, true)?;
 
         let listener = UnixStreamListener::bind(cfg.socket_path.clone())?;
@@ -109,7 +134,11 @@ impl BoundNetHelper {
 
         // Pre-bind ALL configured TCP and UDP hostfwd sockets BEFORE Seatbelt entry so
         // `net-helper` can enforce `(deny network-bind)` inside the kernel.
-        let prebound_hostfwds = PreboundHostFwds::bind(&cfg.net.host_fwds)?;
+        let prebound_hostfwds = if prebound_bridged.is_some() {
+            PreboundHostFwds::bind(&[])?
+        } else {
+            PreboundHostFwds::bind(&cfg.net.host_fwds)?
+        };
         let bound_hostfwd_ports = prebound_hostfwds.bound_ports().to_vec();
 
         let stop_pipe = Arc::new(PipePair::new()?);
@@ -129,11 +158,18 @@ impl BoundNetHelper {
             cfg,
             listener,
             prebound_hostfwds,
+            prebound_bridged,
             bound_hostfwd_ports,
             kq,
             stop_pipe,
             shared,
         })
+    }
+
+    /// Returns `true` when this helper is configured for `vmnet` bridged networking.
+    #[inline]
+    pub fn is_bridged(&self) -> bool {
+        self.cfg.bridge_interface.is_some()
     }
 
     /// Path of the bound `net-sup.sock` Unix stream socket.
@@ -179,6 +215,7 @@ impl BoundNetHelper {
             cfg: self.cfg,
             listener: self.listener,
             prebound_hostfwds: Some(self.prebound_hostfwds),
+            prebound_bridged: self.prebound_bridged,
             kq: self.kq,
             stop_pipe: self.stop_pipe,
             shared: self.shared,
@@ -273,6 +310,11 @@ impl IrqPipeSender {
     }
 }
 
+enum EngineExit {
+    Nat(PreboundHostFwds),
+    Bridged(Box<dyn BridgedBackend>),
+}
+
 struct ActiveNetSession {
     sock: OwnedFd,
     rx_buf: [u8; NET_SUP_MSG_BYTES],
@@ -284,7 +326,7 @@ struct ActiveNetSession {
     engine_doorbells: Option<Arc<[Option<PipePair>; KOSM_NET_MAX_DOORBELL_QUEUES as usize]>>,
     engine_stop: Option<Arc<PipePair>>,
     reset_flag: Option<Arc<AtomicBool>>,
-    engine_worker: Option<JoinHandle<PreboundHostFwds>>,
+    engine_worker: Option<JoinHandle<EngineExit>>,
 }
 
 impl ActiveNetSession {
@@ -309,6 +351,7 @@ struct HelperLoop {
     cfg: NetHelperConfig,
     listener: UnixStreamListener,
     prebound_hostfwds: Option<PreboundHostFwds>,
+    prebound_bridged: Option<Box<dyn BridgedBackend>>,
     kq: HelperKqueue,
     stop_pipe: Arc<PipePair>,
     shared: Arc<HelperSharedState>,
@@ -634,60 +677,110 @@ impl HelperLoop {
             NetConfig::default().mac
         };
 
-        let Some(prebound) = self.prebound_hostfwds.take() else {
-            send_err(libc::EBUSY);
-            return false;
-        };
-
-        let tcp_tx_csum = (req.flags & NET_HELLO_F_TCP_TX_CSUM) != 0;
-        let prepared = match NetEngine::prepare_with_prebound(
-            &effective_cfg,
-            mtu,
-            EthernetAddress(mac_bytes),
-            rings,
-            Arc::clone(&engine_doorbells),
-            Arc::clone(&engine_stop),
-            Arc::clone(&reset_flag),
-            Arc::clone(&stats),
-            prebound,
-            tcp_tx_csum,
-        ) {
-            Ok(p) => p,
-            Err((returned, err)) => {
-                self.prebound_hostfwds = Some(returned);
-                send_err(err.raw_os_error().unwrap_or(libc::EIO));
-                return false;
+        let worker = if let Some(backend) = self.prebound_bridged.take() {
+            let engine = match BridgedNetEngine::new(
+                rings,
+                Arc::clone(&engine_doorbells),
+                Arc::clone(&engine_stop),
+                Arc::clone(&reset_flag),
+                Arc::clone(&stats),
+                backend,
+            ) {
+                Ok(e) => e,
+                Err((returned, err)) => {
+                    self.prebound_bridged = Some(returned);
+                    send_err(err.raw_os_error().unwrap_or(libc::EIO));
+                    return false;
+                }
+            };
+            for (q, slot) in db_rd_arr.iter().enumerate() {
+                if let Some(fd) = slot
+                    && let Err(err) = self.kq.add_read(fd.as_raw_fd(), TAG_DB_BASE + q)
+                {
+                    for prev in db_rd_arr[..q].iter().flatten() {
+                        self.kq.delete_read(prev.as_raw_fd());
+                    }
+                    self.prebound_bridged = Some(engine.into_backend());
+                    send_err(err.raw_os_error().unwrap_or(libc::EIO));
+                    return false;
+                }
             }
-        };
-
-        for (q, slot) in db_rd_arr.iter().enumerate() {
-            if let Some(fd) = slot
-                && let Err(err) = self.kq.add_read(fd.as_raw_fd(), TAG_DB_BASE + q)
+            if let Ok(mut guard) = self.shared.bound_hostfwd_ports.lock() {
+                guard.clear();
+            }
+            match thread::Builder::new()
+                .name("kosm-net-bridged".to_owned())
+                .spawn(move || EngineExit::Bridged(engine.run()))
             {
-                for prev in db_rd_arr[..q].iter().flatten() {
-                    self.kq.delete_read(prev.as_raw_fd());
+                Ok(h) => h,
+                Err(err) => {
+                    for fd in db_rd_arr.iter().flatten() {
+                        self.kq.delete_read(fd.as_raw_fd());
+                    }
+                    send_err(err.raw_os_error().unwrap_or(libc::EAGAIN));
+                    return false;
                 }
-                self.prebound_hostfwds = Some(prepared.engine.into_prebound());
-                send_err(err.raw_os_error().unwrap_or(libc::EIO));
-                return false;
             }
-        }
+        } else {
+            let Some(prebound) = self.prebound_hostfwds.take() else {
+                send_err(libc::EBUSY);
+                return false;
+            };
 
-        let engine = prepared.engine;
-        let worker = match thread::Builder::new().name("kosm-net-io".to_owned()).spawn(move || engine.run()) {
-            Ok(h) => h,
-            Err(err) => {
-                for fd in db_rd_arr.iter().flatten() {
-                    self.kq.delete_read(fd.as_raw_fd());
+            let tcp_tx_csum = (req.flags & NET_HELLO_F_TCP_TX_CSUM) != 0;
+            let prepared = match NetEngine::prepare_with_prebound(
+                &effective_cfg,
+                mtu,
+                EthernetAddress(mac_bytes),
+                rings,
+                Arc::clone(&engine_doorbells),
+                Arc::clone(&engine_stop),
+                Arc::clone(&reset_flag),
+                Arc::clone(&stats),
+                prebound,
+                tcp_tx_csum,
+            ) {
+                Ok(p) => p,
+                Err((returned, err)) => {
+                    self.prebound_hostfwds = Some(returned);
+                    send_err(err.raw_os_error().unwrap_or(libc::EIO));
+                    return false;
                 }
-                send_err(err.raw_os_error().unwrap_or(libc::EAGAIN));
-                return false;
+            };
+
+            for (q, slot) in db_rd_arr.iter().enumerate() {
+                if let Some(fd) = slot
+                    && let Err(err) = self.kq.add_read(fd.as_raw_fd(), TAG_DB_BASE + q)
+                {
+                    for prev in db_rd_arr[..q].iter().flatten() {
+                        self.kq.delete_read(prev.as_raw_fd());
+                    }
+                    self.prebound_hostfwds = Some(prepared.engine.into_prebound());
+                    send_err(err.raw_os_error().unwrap_or(libc::EIO));
+                    return false;
+                }
             }
+
+            let engine = prepared.engine;
+            let worker = match thread::Builder::new()
+                .name("kosm-net-io".to_owned())
+                .spawn(move || EngineExit::Nat(engine.run()))
+            {
+                Ok(h) => h,
+                Err(err) => {
+                    for fd in db_rd_arr.iter().flatten() {
+                        self.kq.delete_read(fd.as_raw_fd());
+                    }
+                    send_err(err.raw_os_error().unwrap_or(libc::EAGAIN));
+                    return false;
+                }
+            };
+
+            if let Ok(mut guard) = self.shared.bound_hostfwd_ports.lock() {
+                *guard = prepared.bound_hostfwd_ports;
+            }
+            worker
         };
-
-        if let Ok(mut guard) = self.shared.bound_hostfwd_ports.lock() {
-            *guard = prepared.bound_hostfwd_ports;
-        }
         if let Ok(mut guard) = self.shared.active_stats.lock() {
             *guard = Some(stats);
         }
@@ -786,7 +879,10 @@ impl HelperLoop {
         if let Some(worker) = sess.engine_worker.take()
             && let Ok(reclaimed) = worker.join()
         {
-            self.prebound_hostfwds = Some(reclaimed);
+            match reclaimed {
+                EngineExit::Nat(prebound) => self.prebound_hostfwds = Some(prebound),
+                EngineExit::Bridged(backend) => self.prebound_bridged = Some(backend),
+            }
         }
         self.shared.active_connected.store(false, Ordering::Release);
         if let Ok(mut guard) = self.shared.active_stats.lock() {

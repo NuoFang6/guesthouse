@@ -47,8 +47,12 @@ impl<'a> HelperPlan<'a> {
         } else {
             None
         };
-        let net_active = launch.network.mode == crate::network::NetworkMode::Nat;
-        let kosm_net_active = launch.kosm_bus && services.net && net_active;
+        let net_active = matches!(
+            launch.network.mode,
+            crate::network::NetworkMode::Nat | crate::network::NetworkMode::Bridged
+        );
+        let kosm_net_active =
+            launch.kosm_bus && services.net && launch.network.mode == crate::network::NetworkMode::Nat;
         let audio_active = launch.kosm_bus && services.audio && launch.sound;
         Self { fs_share, audio_active, net_active, kosm_net_active }
     }
@@ -229,17 +233,33 @@ impl KosmHelperGuard {
                 "--host-loopback".to_owned(),
                 "0".to_owned(),
             ];
-            for fwd in &launch.network.forwards {
-                args.push("--hostfwd".to_owned());
-                args.push(format!("{}:{}:{}", fwd.protocol.name(), fwd.host, fwd.guest));
-            }
-            if matches!(
-                &launch.shared_folder,
-                Some(SharedFolder { way: ShareWay::WebDav { socket: true, .. }, .. })
-            ) {
-                let webdav_sock = run_dir.join(launch::WEBDAV_SOCKET);
-                args.push("--guestfwd".to_owned());
-                args.push(format!("{}:80:{}", guesthouse_share_core::SHARE_ADDRESS, webdav_sock.display()));
+            if launch.network.mode == crate::network::NetworkMode::Bridged {
+                let iface = launch
+                    .network
+                    .bridge_interface
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Bridged networking needs a host interface.".to_owned())?;
+                args.push("--bridge-interface".to_owned());
+                args.push(iface.to_owned());
+            } else {
+                for fwd in &launch.network.forwards {
+                    args.push("--hostfwd".to_owned());
+                    args.push(format!("{}:{}:{}", fwd.protocol.name(), fwd.host, fwd.guest));
+                }
+                if matches!(
+                    &launch.shared_folder,
+                    Some(SharedFolder { way: ShareWay::WebDav { socket: true, .. }, .. })
+                ) {
+                    let webdav_sock = run_dir.join(launch::WEBDAV_SOCKET);
+                    args.push("--guestfwd".to_owned());
+                    args.push(format!(
+                        "{}:80:{}",
+                        guesthouse_share_core::SHARE_ADDRESS,
+                        webdav_sock.display()
+                    ));
+                }
             }
             let child = spawn_one(&helper_bin, "net-helper", &args, run_dir, &sock, "net-helper.log")?;
             guard.children.push(ManagedHelper { name: "net-helper", child, socket: sock.clone() });

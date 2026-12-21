@@ -217,7 +217,7 @@ impl Agent {
                 if machine.shared_folder_virtiofs {
                     return Err("VirtIO-FS requires a Linux guest.".into());
                 }
-                if launch.network.mode == crate::network::NetworkMode::None {
+                if launch.network.mode != crate::network::NetworkMode::Nat {
                     return Err("Windows shared folders require NAT networking.".into());
                 }
                 let program = match &self.shared.config.share {
@@ -266,15 +266,10 @@ impl Agent {
                 Ok(None)
             }
             launch::LINUX => {
-                if !machine.shared_folder_virtiofs {
-                    return Err(
-                        "VirtIO-9p shared folders require QEMU. Enable VirtIO-FS to share a folder with guesthouse-vmm."
-                            .into(),
-                    );
-                }
-                let path = machine.virtiofs_path(folder)?;
+                // Auto-promote legacy VirtIO-9p configurations to native VirtIO-FS.
+                let path = machine.virtiofs_path_or_resolve(folder)?;
                 let fsd = crate::vmm::find_fsd_binary(vmm_bin, qemu).ok_or_else(|| {
-                    "VirtIO-FS needs guesthouse-fsd beside guesthouse-vmm. Turn off VirtIO-FS or use QEMU."
+                    "VirtIO-FS needs guesthouse-fsd beside guesthouse-vmm to share a Linux folder natively."
                         .to_owned()
                 })?;
                 launch.shared_folder = Some(SharedFolder {
@@ -568,6 +563,15 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("NAT"), "{err}");
 
+        // Bridged networking also rejects Windows WebDAV share cleanly.
+        let mut bridged_launch = win.launch.clone().unwrap();
+        bridged_launch.network.mode = crate::network::NetworkMode::Bridged;
+        bridged_launch.network.bridge_interface = Some("en0".into());
+        let err = agent
+            .resolve_shared_folder_native_with_home(&win, &fake_vmm, None, Some(&home), &mut bridged_launch)
+            .unwrap_err();
+        assert!(err.contains("NAT"), "{err}");
+
         // 2. Windows Mac Folders (Desktop RO, Documents RW) resolves natively with WebDAV socket=true.
         store::set_shared_folder(&machines, "win", None, false).unwrap();
         crate::share::folders::save(
@@ -616,13 +620,33 @@ mod tests {
             "expected --net-guestfwd {expected_fwd} in {args:?}"
         );
 
-        // 3. Linux native VirtIO-FS remains intact while 9p is still rejected.
+        // 3. Legacy Linux 9p setting auto-promotes to VirtIO-FS when guesthouse-fsd is present,
+        //    and errors cleanly if guesthouse-fsd is missing.
         let (_, lin) = setup_machine(&scratch.0, "lin", "linux", &shared);
         let mut lin_launch = lin.launch.clone().unwrap();
-        let err = agent
+        let resolved_fsd = agent
             .resolve_shared_folder_native_with_home(&lin, &fake_vmm, None, Some(&home), &mut lin_launch)
+            .unwrap();
+        assert_eq!(resolved_fsd, Some(fake_fsd.clone()));
+        assert!(matches!(
+            lin_launch.shared_folder,
+            Some(SharedFolder { way: ShareWay::VirtioFs { iothread: true, .. }, .. })
+        ));
+
+        let no_fsd_dir = scratch.0.join("NoFsd");
+        fs::create_dir_all(&no_fsd_dir).unwrap();
+        let fake_vmm_no_fsd = fake_script(&no_fsd_dir, "guesthouse-vmm", "exit 0");
+        let mut lin_no_fsd = lin.launch.clone().unwrap();
+        let err = agent
+            .resolve_shared_folder_native_with_home(
+                &lin,
+                &fake_vmm_no_fsd,
+                None,
+                Some(&home),
+                &mut lin_no_fsd,
+            )
             .unwrap_err();
-        assert!(err.contains("VirtIO-9p"), "{err}");
+        assert!(err.contains("guesthouse-fsd"), "{err}");
 
         store::set_share_virtiofs(&machines, "lin", true).unwrap();
         let lin_fs = store::find(&machines, "lin").unwrap();

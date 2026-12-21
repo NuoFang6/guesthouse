@@ -82,7 +82,11 @@ fn routing_policy_enforces_auto_explicit_and_env_override_rules() {
             ..linux_native
         },
         win_ready,
+        VmmRoutingContext { is_bridged_net: true, ..linux_native },
+        VmmRoutingContext { has_legacy_9p_share: true, ..linux_native },
+        VmmRoutingContext { is_bridged_net: true, ..win_ready },
         VmmRoutingContext {
+            is_bridged_net: true,
             has_tpm: true,
             has_cdrom_disc: true,
             is_installer: true,
@@ -116,12 +120,8 @@ fn routing_policy_enforces_auto_explicit_and_env_override_rules() {
             windows_kosm_bus_ready: false,
             ..linux_native
         },
-        VmmRoutingContext { is_bridged_net: true, ..linux_native },
-        VmmRoutingContext { has_legacy_9p_share: true, ..linux_native },
         VmmRoutingContext { has_legacy_pvg: true, ..linux_native },
         VmmRoutingContext { kosm_bus_disabled: true, ..linux_native },
-        VmmRoutingContext { is_bridged_net: true, ..win_ready },
-        VmmRoutingContext { is_bridged_net: true, ..win_ready },
         VmmRoutingContext { has_legacy_pvg: true, ..win_ready },
         VmmRoutingContext { kosm_bus_disabled: true, ..win_ready },
     ] {
@@ -308,12 +308,10 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         Ok(VmmKind::GuesthouseVmm)
     );
 
-    // Explicit native still blocks truly unsupported features (USB host, bridged net,
-    // legacy 9p, legacy PVG, missing native binary). Installers are no longer blocked.
+    // Explicit native still blocks truly unsupported features (legacy PVG, missing native binary).
+    // Bridged networking (vmnet) and Linux legacy 9p shares (auto-promoted to VirtIO-FS) now run natively.
     for (blocked, expected_substr) in [
         (VmmRoutingContext { native_available: false, ..win_ctx }, "not available"),
-        (VmmRoutingContext { is_bridged_net: true, ..win_ctx }, "Bridged"),
-        (VmmRoutingContext { has_legacy_9p_share: true, ..win_ctx }, "9p"),
         (VmmRoutingContext { has_legacy_pvg: true, ..win_ctx }, "PVG"),
     ] {
         let err = resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &blocked)
@@ -321,21 +319,23 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         assert!(err.contains(expected_substr), "expected '{expected_substr}' in '{err}'");
     }
 
-    // Bridged networking -> QEMU.
+    // Bridged networking -> GuesthouseVmm via net-helper vmnet-bridged.
     let bridged = Launch {
         network: NetworkSettings { mode: NetworkMode::Bridged, ..Default::default() },
         ..base_linux.clone()
     };
+    let bridged_ctx = VmmRoutingContext::from_launch(&bridged, true, false);
+    assert!(bridged_ctx.is_bridged_net);
     assert_eq!(
-        resolve_vmm_decision_with_env(
-            VmmPreference::Auto,
-            None,
-            &VmmRoutingContext::from_launch(&bridged, true, false)
-        ),
-        Ok(VmmKind::Qemu)
+        resolve_vmm_decision_with_env(VmmPreference::Auto, None, &bridged_ctx),
+        Ok(VmmKind::GuesthouseVmm)
+    );
+    assert_eq!(
+        resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &bridged_ctx),
+        Ok(VmmKind::GuesthouseVmm)
     );
 
-    // Legacy 9p share -> QEMU.
+    // Legacy 9p share -> GuesthouseVmm (auto-promoted to VirtIO-FS).
     let nine_p = Launch {
         shared_folder: Some(SharedFolder {
             path: "/Users/me/Work".into(),
@@ -345,13 +345,15 @@ fn from_launch_derives_full_eligibility_matrix_for_linux_and_windows() {
         }),
         ..base_linux.clone()
     };
+    let nine_p_ctx = VmmRoutingContext::from_launch(&nine_p, true, false);
+    assert!(nine_p_ctx.has_legacy_9p_share);
     assert_eq!(
-        resolve_vmm_decision_with_env(
-            VmmPreference::Auto,
-            None,
-            &VmmRoutingContext::from_launch(&nine_p, true, false)
-        ),
-        Ok(VmmKind::Qemu)
+        resolve_vmm_decision_with_env(VmmPreference::Auto, None, &nine_p_ctx),
+        Ok(VmmKind::GuesthouseVmm)
+    );
+    assert_eq!(
+        resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &nine_p_ctx),
+        Ok(VmmKind::GuesthouseVmm)
     );
 
     // Offline networking, read-only extra disks, and NVMe extra disks all route to GuesthouseVmm
@@ -508,12 +510,18 @@ fn from_machine_launch_routes_fedora_daily_driver_with_remote_view_mcp_offline_r
     assert_eq!(ctx.native_blocker(), None);
     assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &ctx), Ok(VmmKind::GuesthouseVmm));
 
-    // Legacy 9p shared folder on the same machine still routes to QEMU in Auto.
+    // Legacy 9p shared folder setting auto-promotes to VirtIO-FS and routes to native.
     machine.shared_folder_virtiofs = false;
     let legacy_ctx = VmmRoutingContext::from_machine_launch(&machine, &launch, true, false);
     assert!(legacy_ctx.has_legacy_9p_share);
-    assert_eq!(resolve_vmm_decision_with_env(VmmPreference::Auto, None, &legacy_ctx), Ok(VmmKind::Qemu));
-    assert!(resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &legacy_ctx).is_err());
+    assert_eq!(
+        resolve_vmm_decision_with_env(VmmPreference::Auto, None, &legacy_ctx),
+        Ok(VmmKind::GuesthouseVmm)
+    );
+    assert_eq!(
+        resolve_vmm_decision_with_env(VmmPreference::GuesthouseVmm, None, &legacy_ctx),
+        Ok(VmmKind::GuesthouseVmm)
+    );
 }
 
 #[test]
@@ -792,10 +800,23 @@ fn require_confinement_forbids_all_qemu_fallbacks_and_explicit_qemu() {
     };
     let win_confined_ready = VmmRoutingContext { windows_kosm_bus_ready: true, ..win_confined_no_drv };
 
-    // Eligible confined machines resolve to GuesthouseVmm cleanly.
+    // Eligible confined machines (including bridged net & legacy 9p) resolve to GuesthouseVmm cleanly.
     assert_eq!(linux_confined.resolve(VmmPreference::Auto, None), Ok(VmmKind::GuesthouseVmm));
     assert_eq!(win_confined_ready.resolve(VmmPreference::Auto, None), Ok(VmmKind::GuesthouseVmm));
     assert_eq!(win_confined_no_drv.resolve(VmmPreference::GuesthouseVmm, None), Ok(VmmKind::GuesthouseVmm));
+    assert_eq!(
+        VmmRoutingContext { is_bridged_net: true, ..linux_confined }.resolve(VmmPreference::Auto, None),
+        Ok(VmmKind::GuesthouseVmm)
+    );
+    assert_eq!(
+        VmmRoutingContext { is_bridged_net: true, ..linux_confined }
+            .resolve(VmmPreference::GuesthouseVmm, None),
+        Ok(VmmKind::GuesthouseVmm)
+    );
+    assert_eq!(
+        VmmRoutingContext { has_legacy_9p_share: true, ..linux_confined }.resolve(VmmPreference::Auto, None),
+        Ok(VmmKind::GuesthouseVmm)
+    );
 
     // Every fallback path and explicit QEMU request must error with the confinement message.
     let prefix = "This machine requires hypervisor confinement (require_confinement=true) and cannot start on unconfined QEMU: ";
@@ -803,8 +824,6 @@ fn require_confinement_forbids_all_qemu_fallbacks_and_explicit_qemu() {
         (VmmPreference::Auto, None, win_confined_no_drv, "kosm-bus"),
         (VmmPreference::Qemu, None, linux_confined, "qemu"),
         (VmmPreference::Auto, Some(VmmPreference::Qemu), linux_confined, "GUESTHOUSE_VMM"),
-        (VmmPreference::Auto, None, VmmRoutingContext { is_bridged_net: true, ..linux_confined }, "bridged"),
-        (VmmPreference::Auto, None, VmmRoutingContext { has_legacy_9p_share: true, ..linux_confined }, "9p"),
         (VmmPreference::Auto, None, VmmRoutingContext { has_legacy_pvg: true, ..linux_confined }, "PVG"),
         (
             VmmPreference::Auto,
@@ -823,12 +842,6 @@ fn require_confinement_forbids_all_qemu_fallbacks_and_explicit_qemu() {
             None,
             VmmRoutingContext { kosm_bus_disabled: true, ..linux_confined },
             "Kosm-Bus",
-        ),
-        (
-            VmmPreference::GuesthouseVmm,
-            None,
-            VmmRoutingContext { is_bridged_net: true, ..linux_confined },
-            "Bridged",
         ),
     ] {
         let err = resolve_vmm_decision_with_env(pref, env_ovr, &ctx)

@@ -13,7 +13,7 @@ crate-type = ["staticlib", "rlib"]
 
 [[bin]]
 name = "guesthouse-kosm-helper"
-path = "src/bin/kosm_helper.rs"
+path = "src/bin/kosm_helper/main.rs"
 
 [dependencies]
 guesthouse-kosm-bus-proto = { path = "../../shared/kosm-bus-proto" }

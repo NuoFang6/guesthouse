@@ -477,17 +477,22 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
         "fed-ro-extra",
         serde_json::json!({ "extra_disks": [{ "path": "extra.img", "read_only": true, "controller": "virtio-blk" }] }),
     );
-    make_vm("fed-9p", serde_json::json!({ "shared_folder": "/tmp", "shared_folder_virtiofs": false }));
+    let share_dir = tempfile::tempdir_in("/tmp").unwrap();
+    make_vm(
+        "fed-9p",
+        serde_json::json!({ "shared_folder": share_dir.path(), "shared_folder_virtiofs": false }),
+    );
     make_vm(
         "fed-9p-native",
         serde_json::json!({
             "vmm": "guesthouse-vmm",
-            "shared_folder": "/tmp",
+            "shared_folder": share_dir.path(),
             "shared_folder_virtiofs": false
         }),
     );
 
     install_fake_native_bundle(&helpers_with_vmm, true);
+    write_exec(&helpers_with_vmm.join("guesthouse-fsd"), "#!/bin/sh\nexit 0\n");
     fs::write(helpers_no_vmm.join(launch::KOSM_DYLIB), b"dylib").unwrap();
     write_exec(&helpers_no_vmm.join("guesthouse-pvg-host"), FAKE_SOCKET_DAEMON_SCRIPT);
     write_exec(
@@ -580,23 +585,32 @@ fn agent_existing_fedora_without_vmm_key_uses_native_and_falls_back_cleanly_to_q
         wait_for_state(&rx, vm_id, "off");
     }
 
-    // 3. Explicit vmm="qemu" and legacy 9p shared folder route to QEMU.
-    for (req_id, vm_id) in [(3, "fed-qemu"), (31, "fed-9p")] {
+    // 3. Explicit vmm="qemu" routes to QEMU.
+    let reply: serde_json::Value =
+        serde_json::from_str(&agent_native.handle(r#"{"v":1,"id":3,"op":"start","machine":"fed-qemu"}"#))
+            .unwrap();
+    assert_eq!(reply["ok"], false, "fed-qemu must hit sentinel QEMU probe: {reply}");
+    assert!(!store::run_folder(&machines, "fed-qemu").join("fake-vmm.args").exists());
+
+    // 4. Legacy 9p shared folder auto-promotes to VirtIO-FS natively (auto & explicit).
+    for (req_id, stop_id, vm_id) in [(31, 32, "fed-9p"), (7, 70, "fed-9p-native")] {
         let reply: serde_json::Value = serde_json::from_str(
             &agent_native.handle(&format!(r#"{{"v":1,"id":{req_id},"op":"start","machine":"{vm_id}"}}"#)),
         )
         .unwrap();
-        assert_eq!(reply["ok"], false, "{vm_id} must hit sentinel QEMU probe: {reply}");
-        assert!(!store::run_folder(&machines, vm_id).join("fake-vmm.args").exists());
+        assert_eq!(reply["ok"], true, "{vm_id} must auto-promote to native VirtIO-FS: {reply}");
+        wait_for_state(&rx, vm_id, "running");
+        let vm_run = store::run_folder(&machines, vm_id);
+        assert_eq!(crate::vmm::detect_kind(&vm_run), crate::vmm::VmmKind::GuesthouseVmm);
+        let vm_args = fs::read_to_string(vm_run.join("fake-vmm.args")).unwrap();
+        assert!(vm_args.contains("--fs-supervisor-sock"), "{vm_id} args: {vm_args}");
+        assert!(
+            agent_native
+                .handle(&format!(r#"{{"v":1,"id":{stop_id},"op":"shutdown","machine":"{vm_id}"}}"#))
+                .contains(r#""ok":true"#)
+        );
+        wait_for_state(&rx, vm_id, "off");
     }
-
-    // 4. Explicit vmm="guesthouse-vmm" with a legacy 9p shared folder is refused with a clear error.
-    let ninep_err: serde_json::Value = serde_json::from_str(
-        &agent_native.handle(r#"{"v":1,"id":7,"op":"start","machine":"fed-9p-native"}"#),
-    )
-    .unwrap();
-    assert_eq!(ninep_err["ok"], false, "{ninep_err}");
-    assert!(ninep_err["error"].as_str().unwrap_or_default().contains("9p"), "{ninep_err}");
 
     // B) Bundle WITHOUT guesthouse-vmm: implicit auto on fed-legacy cleanly falls back to QEMU.
     let agent_fallback = Agent::new(Config {

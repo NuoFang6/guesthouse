@@ -407,6 +407,7 @@ fn virtio_net_remote_helper_e2e_dhcp_arp_hostfwd_guestfwd_and_reset() {
     let fwd_ip = Ipv4Addr::new(10, 0, 2, 4);
     let helper_cfg = NetHelperConfig {
         socket_path: sup_sock.clone(),
+        bridge_interface: None,
         net: NetConfig {
             mac: DEFAULT_GUEST_MAC,
             num_queues: 1,

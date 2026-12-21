@@ -293,24 +293,32 @@ pub(crate) fn command_args_with_env(
     if launch.network.mode == crate::network::NetworkMode::None {
         push("--no-net", "1".to_owned());
     } else {
+        let bridged = launch.network.mode == crate::network::NetworkMode::Bridged;
         let mac =
             launch.network.mac.as_deref().filter(|s| !s.is_empty()).unwrap_or(crate::network::DEFAULT_MAC);
         push("--mac", mac.to_owned());
-        for fwd in &launch.network.forwards {
-            push("--hostfwd", format!("{}:{}:{}", fwd.protocol.name(), fwd.host, fwd.guest));
+        if !bridged {
+            for fwd in &launch.network.forwards {
+                push("--hostfwd", format!("{}:{}:{}", fwd.protocol.name(), fwd.host, fwd.guest));
+            }
+            if matches!(
+                &launch.shared_folder,
+                Some(SharedFolder { way: ShareWay::WebDav { socket: true, .. }, .. })
+            ) {
+                let sock = run_dir.join(launch::WEBDAV_SOCKET);
+                push(
+                    "--net-guestfwd",
+                    format!("{}:80:{}", guesthouse_share_core::SHARE_ADDRESS, sock.display()),
+                );
+            }
         }
-        if matches!(
-            &launch.shared_folder,
-            Some(SharedFolder { way: ShareWay::WebDav { socket: true, .. }, .. })
-        ) {
-            let sock = run_dir.join(launch::WEBDAV_SOCKET);
-            push("--net-guestfwd", format!("{}:80:{}", guesthouse_share_core::SHARE_ADDRESS, sock.display()));
-        }
-        let mtu = if kosm_net_active { launch::KOSM_BUS_DEFAULT_NET_MTU } else { 1500 };
+        let mtu = if kosm_net_active && !bridged { launch::KOSM_BUS_DEFAULT_NET_MTU } else { 1500 };
         push("--mtu", mtu.to_string());
-        // Split NAT helper applies to both Kosm-Net and default virtio-net-pci (Linux & Windows).
-        if launch.network.mode == crate::network::NetworkMode::Nat
-            && let Some(net_sock) = env.helpers.net
+        // Split helper applies to NAT (Kosm-Net and virtio-net-pci) and vmnet-bridged modes.
+        if matches!(
+            launch.network.mode,
+            crate::network::NetworkMode::Nat | crate::network::NetworkMode::Bridged
+        ) && let Some(net_sock) = env.helpers.net
         {
             push("--net-helper-sock", net_sock.display().to_string());
         }

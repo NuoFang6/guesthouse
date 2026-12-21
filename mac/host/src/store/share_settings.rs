@@ -52,6 +52,16 @@ impl Machine {
         }
         Ok(current.path)
     }
+
+    /// Use pinned dev/ino verification when VirtIO-FS was explicitly selected, otherwise
+    /// resolve and validate the folder directly when auto-promoting legacy Linux 9p shares.
+    pub(crate) fn virtiofs_path_or_resolve(&self, folder: &str) -> Result<PathBuf, String> {
+        if self.shared_folder_virtiofs {
+            self.virtiofs_path(folder)
+        } else {
+            VirtioFsFolder::resolve(folder).map(|f| f.path)
+        }
+    }
 }
 
 /// Select the transport without changing the existing folder or increasing its permissions.

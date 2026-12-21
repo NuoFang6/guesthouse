@@ -14,6 +14,7 @@ mod helper_client;
 mod helper_proto;
 mod nat;
 mod ring;
+mod vmnet;
 
 pub use bridge::NetHelperFrameBridge;
 

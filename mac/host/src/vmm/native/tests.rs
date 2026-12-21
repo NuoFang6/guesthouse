@@ -962,3 +962,21 @@ fn native_control_change_disc_passes_readonly_fd_via_scm_rights_and_rejects_syml
     ctrl.change_disc(None, true).unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn bridged_command_args_emit_mtu_1500_and_helper_without_hostfwd() {
+    let mut launch = linux_desktop_launch();
+    launch.network.mode = crate::network::NetworkMode::Bridged;
+    launch.network.bridge_interface = Some("en0".into());
+    launch.network.forwards =
+        vec![crate::network::PortForward { protocol: crate::network::Protocol::Tcp, host: 2222, guest: 22 }];
+    let helpers = NativeHelperSockets { net: Some(Path::new("/run/fed/net-sup.sock")), ..Default::default() };
+    let svc = KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false };
+    let args = command_args_with_helpers(&launch, Path::new("/run/fed"), None, svc, helpers);
+    assert!(args.windows(2).any(|w| w[0] == "--mtu" && w[1] == "1500"), "{args:?}");
+    assert!(
+        args.windows(2).any(|w| w[0] == "--net-helper-sock" && w[1] == "/run/fed/net-sup.sock"),
+        "{args:?}"
+    );
+    assert!(!args.iter().any(|a| a == "--hostfwd" || a == "--net-guestfwd"), "{args:?}");
+}

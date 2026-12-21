@@ -214,10 +214,6 @@ impl VmmRoutingContext {
             Some(
                 "non-linux/windows guests default to qemu in auto mode; set vmm=guesthouse-vmm or GUESTHOUSE_VMM=native to run natively",
             )
-        } else if self.is_bridged_net {
-            Some("vmnet-bridged networking requires qemu")
-        } else if self.has_legacy_9p_share {
-            Some("virtio-9p shared folder requires qemu")
         } else if self.has_legacy_pvg {
             Some("legacy PVG graphics requires qemu")
         } else if self.kosm_bus_disabled {
@@ -243,12 +239,6 @@ impl VmmRoutingContext {
             Some("guesthouse-vmm requires an Apple Silicon (arm64) host.")
         } else if !self.native_available {
             Some("guesthouse-vmm was requested, but the native VMM backend is not available")
-        } else if self.is_bridged_net {
-            Some("Bridged networking requires QEMU; guesthouse-vmm supports NAT networking only.")
-        } else if self.has_legacy_9p_share {
-            Some(
-                "VirtIO-9p shared folders require QEMU. Enable VirtIO-FS to share a folder with guesthouse-vmm.",
-            )
         } else if self.has_legacy_pvg {
             Some("Legacy PVG graphics requires QEMU; guesthouse-vmm supports Kosmodrom graphics only.")
         } else {

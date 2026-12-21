@@ -55,12 +55,6 @@ impl Agent {
             crate::vmm::VmmKind::GuesthouseVmm => {
                 let vmm_bin = native_bin
                     .ok_or("guesthouse-vmm was requested, but the native VMM backend is not available.")?;
-                if launch.network.mode == crate::network::NetworkMode::Bridged {
-                    return Err(
-                        "Bridged networking requires QEMU; guesthouse-vmm supports NAT networking only."
-                            .into(),
-                    );
-                }
                 let tpm_builtin = crate::vmm::native::tpm_builtin_from_env();
                 if launch.tpm_socket.is_some() && !tpm_builtin {
                     super::tpm::preflight(Some(&vmm_bin), self.shared.config.signed)?;

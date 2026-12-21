@@ -44,8 +44,12 @@ fn helper_e2e_dhcpv4_max_queues_ping_reset_and_clean_teardown() {
     let cfg = NetConfig { num_queues: 4, ..NetConfig::default() };
     let guest_mac = EthernetAddress(cfg.mac);
 
-    let helper = NetHelperServer::start(NetHelperConfig { socket_path: sock_path.clone(), net: cfg.clone() })
-        .expect("start NetHelperServer");
+    let helper = NetHelperServer::start(NetHelperConfig {
+        socket_path: sock_path.clone(),
+        net: cfg.clone(),
+        bridge_interface: None,
+    })
+    .expect("start NetHelperServer");
     assert_eq!(helper.socket_path(), sock_path.as_path());
     assert_eq!(std::fs::symlink_metadata(&sock_path).unwrap().permissions().mode() & 0o777, 0o600);
 
@@ -100,6 +104,7 @@ fn helper_e2e_tcp_hostfwd_loopback_roundtrip() {
             host_fwds: vec![NetHostFwd { host_port: 0, guest_port: 5201, udp: false }],
             ..NetConfig::default()
         },
+        bridge_interface: None,
     })
     .expect("start NetHelperServer");
 
@@ -177,6 +182,7 @@ fn helper_e2e_tcp_guestfwd_unix_socket_roundtrip() {
             }],
             ..NetConfig::default()
         },
+        bridge_interface: None,
     })
     .expect("start NetHelperServer");
 
@@ -241,6 +247,7 @@ fn helper_egress_policy_blocks_host_loopback_even_if_vmm_requests_true() {
     let helper = NetHelperServer::start(NetHelperConfig {
         socket_path: sock_path.clone(),
         net: NetConfig { host_loopback: false, ..NetConfig::default() },
+        bridge_interface: None,
     })
     .expect("start NetHelperServer");
 
@@ -312,16 +319,20 @@ fn helper_security_symlink_bad_fds_single_client_irq_filter_and_bound_split() {
     let sym_sock = dir.path().join("link.sock");
     std::os::unix::fs::symlink(&target, &sym_sock).unwrap();
     for bad_path in [sym_sock, target.clone()] {
-        let cfg = NetHelperConfig { socket_path: bad_path, net: NetConfig::default() };
+        let cfg =
+            NetHelperConfig { socket_path: bad_path, net: NetConfig::default(), bridge_interface: None };
         assert_eq!(BoundNetHelper::bind(cfg).err().unwrap().kind(), io::ErrorKind::PermissionDenied);
     }
     assert_eq!(std::fs::read(&target).unwrap(), b"preserve");
 
     // 2. Client symlink rejection.
     let sock_path = dir.path().join("net-sup.sock");
-    let helper =
-        NetHelperServer::start(NetHelperConfig { socket_path: sock_path.clone(), net: NetConfig::default() })
-            .expect("start NetHelperServer");
+    let helper = NetHelperServer::start(NetHelperConfig {
+        socket_path: sock_path.clone(),
+        net: NetConfig::default(),
+        bridge_interface: None,
+    })
+    .expect("start NetHelperServer");
     let alias_sock = dir.path().join("alias.sock");
     std::os::unix::fs::symlink(&sock_path, &alias_sock).unwrap();
     let cli_err = NetService::start_with_helper(
@@ -422,6 +433,7 @@ fn helper_security_symlink_bad_fds_single_client_irq_filter_and_bound_split() {
             ],
             ..NetConfig::default()
         },
+        bridge_interface: None,
     })
     .unwrap();
     assert!(!b1.host_loopback());
@@ -436,8 +448,12 @@ fn helper_security_symlink_bad_fds_single_client_irq_filter_and_bound_split() {
     t1.join().unwrap().expect("BoundNetHelper #1 stopped cleanly");
     assert!(!s1.exists());
 
-    let b2 =
-        BoundNetHelper::bind(NetHelperConfig { socket_path: s2.clone(), net: NetConfig::default() }).unwrap();
+    let b2 = BoundNetHelper::bind(NetHelperConfig {
+        socket_path: s2.clone(),
+        net: NetConfig::default(),
+        bridge_interface: None,
+    })
+    .unwrap();
     let t2 = thread::spawn(move || b2.run());
     let svc2 = NetService::start_with_helper(
         dir.path(),
@@ -497,9 +513,12 @@ fn helper_sec_w3c_09_msg_ctrunc_32_fds_triggers_fatal_ctrunc_and_clean_exit() {
     // 2. End-to-end BoundNetHelper check: 32 FDs on net-sup.sock terminates helper immediately.
     let dir = TempDir::new("ctrunc");
     let sock_path = dir.path().join("net-sup.sock");
-    let bound =
-        BoundNetHelper::bind(NetHelperConfig { socket_path: sock_path.clone(), net: NetConfig::default() })
-            .unwrap();
+    let bound = BoundNetHelper::bind(NetHelperConfig {
+        socket_path: sock_path.clone(),
+        net: NetConfig::default(),
+        bridge_interface: None,
+    })
+    .unwrap();
     let handle = thread::spawn(move || bound.run());
 
     let peer = UnixStream::connect(&sock_path).expect("connect net-sup.sock");
@@ -515,9 +534,12 @@ fn helper_frame_bridge_dhcpv4_bounds_and_reset() {
     let sock_path = dir.path().join("net-sup.sock");
     let cfg = NetConfig { mtu: 1500, num_queues: 1, ..NetConfig::default() };
     let guest_mac = EthernetAddress(cfg.mac);
-    let _helper =
-        NetHelperServer::start(NetHelperConfig { socket_path: sock_path.clone(), net: cfg.clone() })
-            .expect("start NetHelperServer");
+    let _helper = NetHelperServer::start(NetHelperConfig {
+        socket_path: sock_path.clone(),
+        net: cfg.clone(),
+        bridge_interface: None,
+    })
+    .expect("start NetHelperServer");
 
     let rx_wakes = Arc::new(AtomicU64::new(0));
     let rx_wakes_cb = Arc::clone(&rx_wakes);
@@ -569,6 +591,7 @@ fn helper_net_service_operates_inside_deny_default_seatbelt() {
             host_fwds: vec![NetHostFwd { host_port: 0, guest_port: 5201, udp: false }],
             ..NetConfig::default()
         },
+        bridge_interface: None,
     })
     .expect("start unconfined NetHelperServer");
 
@@ -773,6 +796,7 @@ fn helper_jailed_bound_child_proc() {
             host_fwds: vec![NetHostFwd { host_port: 0, guest_port: 5201, udp: false }],
             ..NetConfig::default()
         },
+        bridge_interface: None,
     })
     .expect("BoundNetHelper::bind before Seatbelt");
 

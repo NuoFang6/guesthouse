@@ -11,37 +11,66 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=AudioToolbox");
         println!("cargo:rustc-link-lib=framework=CoreAudio");
         println!("cargo:rustc-link-lib=framework=IOKit");
-
-        let src = PathBuf::from("src/usb/iokit_usb.c");
-        println!("cargo:rerun-if-changed={}", src.display());
+        println!("cargo:rustc-link-lib=framework=vmnet");
 
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-        let obj = out_dir.join("iokit_usb.o");
-        let lib = out_dir.join("libgh_iokit_usb.a");
+        let mac_arch = env::var("CARGO_CFG_TARGET_ARCH").ok().map(|arch| match arch.as_str() {
+            "aarch64" => "arm64".to_owned(),
+            "x86_64" => "x86_64".to_owned(),
+            other => other.to_owned(),
+        });
 
-        let mut clang = Command::new("/usr/bin/clang");
-        clang.args(["-c", "-fPIC", "-O2", "-Wall", "-Wextra"]);
-        if let Ok(arch) = env::var("CARGO_CFG_TARGET_ARCH") {
-            let mac_arch = match arch.as_str() {
-                "aarch64" => "arm64",
-                "x86_64" => "x86_64",
-                other => other,
-            };
-            clang.args(["-arch", mac_arch]);
-        }
-        clang.arg("-o").arg(&obj).arg(&src);
-        let status = clang.status().expect("run /usr/bin/clang for iokit_usb.c");
-        assert!(status.success(), "clang failed for iokit_usb.c ({status})");
-
-        let ar_status = Command::new("/usr/bin/ar")
-            .args(["rcs"])
-            .arg(&lib)
-            .arg(&obj)
-            .status()
-            .expect("run /usr/bin/ar for libgh_iokit_usb.a");
-        assert!(ar_status.success(), "ar failed for libgh_iokit_usb.a ({ar_status})");
-
-        println!("cargo:rustc-link-search=native={}", out_dir.display());
-        println!("cargo:rustc-link-lib=static=gh_iokit_usb");
+        compile_c_shim(
+            &out_dir,
+            mac_arch.as_deref(),
+            "src/usb/iokit_usb.c",
+            "iokit_usb.o",
+            "gh_iokit_usb",
+            &[],
+        );
+        compile_c_shim(
+            &out_dir,
+            mac_arch.as_deref(),
+            "src/net/vmnet_bridged.c",
+            "vmnet_bridged.o",
+            "gh_vmnet_bridged",
+            &["-fblocks"],
+        );
     }
+}
+
+fn compile_c_shim(
+    out_dir: &std::path::Path,
+    mac_arch: Option<&str>,
+    src_path: &str,
+    obj_name: &str,
+    lib_name: &str,
+    extra_flags: &[&str],
+) {
+    let src = PathBuf::from(src_path);
+    println!("cargo:rerun-if-changed={}", src.display());
+
+    let obj = out_dir.join(obj_name);
+    let lib = out_dir.join(format!("lib{lib_name}.a"));
+
+    let mut clang = Command::new("/usr/bin/clang");
+    clang.args(["-c", "-fPIC", "-O2", "-Wall", "-Wextra"]);
+    clang.args(extra_flags);
+    if let Some(arch) = mac_arch {
+        clang.args(["-arch", arch]);
+    }
+    clang.arg("-o").arg(&obj).arg(&src);
+    let status = clang.status().unwrap_or_else(|e| panic!("run /usr/bin/clang for {src_path}: {e}"));
+    assert!(status.success(), "clang failed for {src_path} ({status})");
+
+    let ar_status = Command::new("/usr/bin/ar")
+        .args(["rcs"])
+        .arg(&lib)
+        .arg(&obj)
+        .status()
+        .unwrap_or_else(|e| panic!("run /usr/bin/ar for lib{lib_name}.a: {e}"));
+    assert!(ar_status.success(), "ar failed for lib{lib_name}.a ({ar_status})");
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static={lib_name}");
 }
