@@ -30,12 +30,11 @@
 #                                  as Contents/Resources/GuesthouseOsmose.exe at build time.
 #   GUESTHOUSE_HELPERS_DIR         (or --helpers) a folder of the programs the app runs, laid out as
 #                                  the app wants them: the programs (guesthouse-pvg-host,
-#                                  guesthouse-kosm-helper, qemu-system-aarch64, rmhost) go to
-#                                  Contents/Helpers, Resources/ (standalone ARM64 UEFI firmware in
-#                                  Resources/firmware, plus QEMU's firmware and the graphics device's
-#                                  option ROM in Resources/qemu) to Contents/Resources, and
-#                                  Frameworks/ (libraries QEMU needs) to Contents/Frameworks. Each
-#                                  program and library is signed with
+#                                  guesthouse-vmm, guesthouse-kosm-helper, swtpm, rmhost) go to
+#                                  Contents/Helpers, Resources/ (standalone ARM64 UEFI firmware and
+#                                  kosmfb.rom in Resources/firmware) to Contents/Resources, and
+#                                  Frameworks/ (libraries bundled helpers such as swtpm need) to
+#                                  Contents/Frameworks. Each program and library is signed with
 #                                  Nightly/entitlements/NAME.entitlements if there is one, and with
 #                                  none if not. An ad hoc build takes NAME.adhoc.entitlements instead
 #                                  where there is one.
@@ -305,9 +304,9 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-License.txt"
         echo "Contents/Frameworks: Contents/Resources/swtpm/SOURCE.txt records what was staged by"
         echo "mac/build-swtpm.sh, and their licences are in Contents/Resources/swtpm/licences."
     fi
-    if [ -f "$app/Contents/Resources/qemu/kosmfb.rom" ]; then
+    if [ -f "$app/Contents/Resources/firmware/kosmfb.rom" ] || [ -f "$app/Contents/Resources/qemu/kosmfb.rom" ]; then
         echo
-        echo "kosmfb.rom (Contents/Resources/qemu) is a UEFI driver of ours that gives a guest's firmware a"
+        echo "kosmfb.rom (Contents/Resources/firmware) is a UEFI driver of ours that gives a guest's firmware a"
         echo "screen on Kosmodrom's device before the guest has a driver. It is MIT-licensed, and its source"
         echo "is mac/kosmfb of the repository above, built by mac/kosmfb/build.sh."
     fi

@@ -562,6 +562,7 @@ fn firmware_is_looked_for_in_the_prefix_and_beside_a_qemu_run_from_its_build_fol
         vec![
             world.root.join("prefix/share/qemu"),
             world.root.join("prefix/bin/pc-bios"),
+            world.root.join("prefix/Resources/firmware"),
             world.root.join("prefix/Resources/qemu")
         ]
     );

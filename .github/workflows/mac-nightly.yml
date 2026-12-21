@@ -1,15 +1,16 @@
 # A nightly build of the Mac app: built on a GitHub-hosted Mac from main, signed with the team's
 # Developer ID, notarised, and put on files.ruxn.com in the project guesthouse-nightly (/p/guesthouse-nightly/) with its hash and a
 # small guesthouse-macos-nightly.json that the app's nightly channel reads. The app carries what it runs:
-# QEMU with its firmware and libraries, the graphics process and rmhost, each signed with the hardened
-# runtime, QEMU with the hypervisor entitlement only. mac/nightly.sh does the building, and its comments
+# standalone guesthouse-vmm, guesthouse-kosm-helper, guesthouse-fsd, EDK2 firmware, swtpm, the graphics
+# process, rmhost, and kosmfb.rom (no bundled QEMU), each signed with the hardened runtime and
+# guesthouse-vmm with the hypervisor entitlement only. mac/nightly.sh does the building, and its comments
 # say what it needs. docs/mac-host.md has the whole of it.
 #
 # It runs on main only, from the schedule or by hand, never on a pull request, and it does nothing
 # when main hasn't changed since the last nightly. The signing keys are in the `mac-nightly`
 # environment, which only main may use, and only the signing step has them. Everything that runs
-# other people's build scripts has none: the helper programs (the graphics process, QEMU and rmhost)
-# are built in a job of their own, the app in another, each with no secret, no environment and no
+# other people's build scripts has none: the helper programs (the graphics process, swtpm, firmware,
+# rmhost, and kosmfb.rom) are built in a job of their own, the app in another, each with no secret, no environment and no
 # token, and handed on as tars; the job that signs runs only codesign, the notary tool and the disk
 # image tools on the app it is handed. They are never in a log: nightly.sh prints none, and puts the
 # certificate in a keychain of its own that it deletes. The upload has no secret: scripts/files-publish.sh
@@ -74,13 +75,11 @@ jobs:
           fi
 
   helpers:
-    name: build QEMU, the graphics process, rmhost and the framebuffer ROM
+    name: build the graphics process, firmware, swtpm, rmhost and the framebuffer ROM
     needs: plan
     if: needs.plan.outputs.build == 'true'
     # A Mac with Xcode 27, as the build job has. No secret, no environment and no token here: what
-    # this job builds runs other projects' build scripts. QEMU takes a few minutes of the three
-    # cores (about 300 cpu seconds on an M-series Mac) and the other two about as long together, and
-    # Homebrew's packages a few more, so 60 minutes is room, not an expectation. Nothing is cached.
+    # this job builds runs other projects' build scripts. Nothing is cached.
     runs-on: xcode-27
     timeout-minutes: 60
     permissions:
@@ -92,14 +91,18 @@ jobs:
           persist-credentials: false
       - name: Use Xcode 27.2
         run: sudo xcode-select -s "$XCODE"
-      - name: Install what QEMU's build needs
-        run: brew install glib pixman libslirp libusb ninja pkgconf lld
+      - name: Install build-time helper dependencies
+        # Homebrew qemu is only a build-time source for the EDK2 .fd firmware files; no QEMU binary
+        # or QEMU dylib is copied into target/mac-helpers.
+        run: brew install qemu swtpm lld
       - name: Build the graphics process
         run: sh mac/build-pvg-host.sh
       - name: Build libkosm_host
         run: sh mac/build-kosm-host.sh
-      - name: Build QEMU
-        run: QEMU_LIBUSB=enabled sh qemu/mac/build.sh
+      - name: Stage standalone ARM64 UEFI firmware
+        run: sh mac/build-firmware.sh --helpers target/mac-helpers --compat-qemu-dir
+      - name: Stage swtpm and its libraries
+        run: sh mac/build-swtpm.sh --helpers target/mac-helpers
       - name: Build rmhost
         run: sh mac/rmhost/build.sh --helpers target/mac-helpers
       - name: Build the framebuffer ROM
@@ -269,7 +272,7 @@ jobs:
   check:
     name: check what is in the app
     needs: [plan, sign]
-    # The check starts the QEMU and the graphics process that are in the image, so it runs where
+    # The check starts guesthouse-vmm and the graphics process that are in the image, so it runs where
     # there is no key and no token, after the job that had them is over.
     runs-on: xcode-27
     timeout-minutes: 30

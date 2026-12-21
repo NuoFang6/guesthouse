@@ -201,6 +201,7 @@ pub fn firmware_dirs_of(qemu: &Path) -> Vec<PathBuf> {
     };
     let mut dirs: Vec<PathBuf> = folder.parent().map(|p| p.join("share/qemu")).into_iter().collect();
     dirs.push(folder.join("pc-bios"));
+    dirs.extend(folder.parent().map(|p| p.join("Resources/firmware")));
     dirs.extend(folder.parent().map(|p| p.join("Resources/qemu")));
     dirs
 }

@@ -6,8 +6,8 @@
 #   sh mac/kosmfb/build.sh [--out FOLDER] [--helpers FOLDER]
 #
 #   --out FOLDER      where kosmfb.efi and kosmfb.rom go (default mac/build/kosmfb)
-#   --helpers FOLDER  also copy the ROM to FOLDER/Resources/qemu, where mac/nightly.sh --helpers
-#                     takes it into the app, beside QEMU's firmware
+#   --helpers FOLDER  also copy the ROM to FOLDER/Resources/firmware and FOLDER/Resources/qemu,
+#                     where mac/nightly.sh --helpers takes it into the app
 #
 # Needs clang (Xcode's), lld-link (Homebrew's lld; LLD_LINK names another) and python3.
 set -eu
@@ -47,7 +47,8 @@ python3 "$here/mkrom.py" "$out/kosmfb.efi" "$out/kosmfb.rom" 1af4:10f1
 echo "built $out/kosmfb.efi and $out/kosmfb.rom"
 
 if [ -n "$helpers" ]; then
-    mkdir -p "$helpers/Resources/qemu"
+    mkdir -p "$helpers/Resources/firmware" "$helpers/Resources/qemu"
+    cp "$out/kosmfb.rom" "$helpers/Resources/firmware/kosmfb.rom"
     cp "$out/kosmfb.rom" "$helpers/Resources/qemu/kosmfb.rom"
-    echo "put kosmfb.rom in $helpers/Resources/qemu"
+    echo "put kosmfb.rom in $helpers/Resources/firmware and $helpers/Resources/qemu"
 fi
