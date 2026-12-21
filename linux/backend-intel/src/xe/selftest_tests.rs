@@ -15,7 +15,8 @@ fn every_step_passes_on_a_card_with_memory_of_its_own_and_nothing_is_left() {
     let xe = FakeXe::default();
     let (summary, said) = run_on(&xe, &card::tests::battlemage(), Options::default(), "");
     assert!(summary.all_passed() && summary.skipped == 0, "{said}");
-    for step in ["open", "vm", "buffers", "userptr", "binds", "copy", "clock", "cleanup"] {
+    assert!(summary.compressed_copy, "{said}");
+    for step in ["open", "vm", "buffers", "userptr", "binds", "copy", "compressed copy", "clock", "cleanup"] {
         assert!(said.lines().any(|line| line.starts_with(&format!("PASS {step} "))), "{step}: {said}");
     }
     for engine in ["rcs0", "bcs0", "vcs0", "ccs0"] {
@@ -156,10 +157,11 @@ fn a_refused_user_fence_fails_each_engine_step_and_says_what_xe_said() {
     assert!(said.contains("FAIL engine ccs0: sending the batch:"), "{said}");
     assert!(said.contains("this kernel's xe doesn't support it"), "{said}");
     assert_eq!(
-        summary.failed, 7,
-        "four engines, the copy, the guest registers and the render cache keying: {said}"
+        summary.failed, 8,
+        "four engines, the copy, the compressed copy, the guest registers and the render cache keying: {said}"
     );
     assert!(!summary.cache_keyed);
+    assert!(!summary.compressed_copy);
     assert_eq!(xe.live(), 0);
 }
 
@@ -174,6 +176,7 @@ fn the_summary_names_the_failed_steps_and_which_of_them_work_needs() {
         "engine vcs0",
         "engine ccs0",
         "copy",
+        "compressed copy",
         "guest registers",
         "render cache keying",
     ];
@@ -188,7 +191,7 @@ fn the_summary_names_the_failed_steps_and_which_of_them_work_needs() {
     );
     assert_eq!(
         summary.failed_that_work_does_without(),
-        ["engine vcs0", "copy", "guest registers", "render cache keying"]
+        ["engine vcs0", "copy", "compressed copy", "guest registers", "render cache keying"]
     );
 }
 

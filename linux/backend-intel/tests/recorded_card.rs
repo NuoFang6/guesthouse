@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 const ARC_B580: &str = include_str!("cards/arc-b580.card");
 /// What the daemon logged at the start of the tester's run on the card itself.
 const LOGGED_RECORD: &str =
-    "product_family=1274 render_core=0xc09 device=0xe20b render_ip=0x5004000 eus=160 vm=1 compression=off";
+    "product_family=1274 render_core=0xc09 device=0xe20b render_ip=0x5004000 eus=160 vm=1 compression=on";
 
 #[test]
 fn the_recorded_b580_gives_the_record_its_own_daemon_gave() {
@@ -53,12 +53,9 @@ fn fingerprint(record: &[u8]) -> u64 {
         .fold(0xCBF2_9CE4_8422_2325, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3))
 }
 
-/// What the record of the recorded card with its device made 0xE20D was before the kernel driver's
-/// data, a Battlemage device that data has no table for, but for the workaround entry for the render
-/// cache's keying, which the record now keeps clear on every card, and the Direct3D 11 interface
-/// versions, which it now offers all of on a card that gives the URB stage limits, with the
-/// workaround entries that go with them.
-const UNLISTED_DEVICE_RECORD: u64 = 0xA94C_B27A_A85B_6AA7;
+/// What the record of the recorded card with its device made 0xE20D is, a Battlemage device
+/// that `card_data` has no table for, now including Xe2 FlatCCS compression flags.
+const UNLISTED_DEVICE_RECORD: u64 = 0x45FB_AE09_565B_8691;
 
 #[test]
 fn a_device_the_kernel_drivers_data_does_not_list_gets_the_record_it_got_before() {
@@ -117,13 +114,6 @@ fn the_recorded_b580_gets_the_kernel_drivers_feature_table_but_where_this_record
     let expected = vec![
         // The GPU can't share the guest's pointers.
         (features::SVM, true, false),
-        // Compression stays off.
-        (features::COMPRESSION[0], true, false),
-        (features::COMPRESSION[1], true, false),
-        (features::COMPRESSION[2], true, false),
-        (features::COMPRESSION[3], true, false),
-        (features::RENDER_COMPRESSION, true, false),
-        (unnamed(684), true, false),
         // xe gives this card 48 bits of address.
         (features::PML5, true, false),
         // Compute-runtime's mid-thread preemption.
@@ -150,6 +140,8 @@ fn the_recorded_b580_gets_the_kernel_drivers_feature_table_but_where_this_record
         features::LOCAL_MEMORY,
         features::LOCAL_MEMORY_ALLOWS_4KB,
         features::XE2_TILING,
+        features::COMPRESSION[2],
+        features::COMPRESSION[3],
         features::WALKER_MTP,
         features::CCS_RING,
         features::BLITTER_RING,

@@ -52,6 +52,8 @@ pub struct Generation {
     pub threads_per_eu: u32,
     /// Whether the platform tiles as Xe2 and later do (FtrXe2PlusTiling).
     pub xe2_tiling: bool,
+    /// Whether discrete Xe2 FlatCCS via PAT 9 is verified for this platform.
+    pub xe2_flat_ccs: bool,
     /// Each slice's URB in KB, for a card whose hwconfig doesn't say.
     pub urb_kb_per_slice: u32,
     /// The drivers Intel's INF names for these cards alone.
@@ -105,6 +107,7 @@ pub const XE2_LPG: Generation = Generation {
     gt_type: GT_TYPE_UNDEFINED,
     threads_per_eu: XE_THREADS_PER_EU,
     xe2_tiling: true,
+    xe2_flat_ccs: false,
     urb_kb_per_slice: XE2_LPG_URB_KB_PER_SLICE,
     drivers: XE2_LPG_DRIVERS,
     guesses: &[GUESS_NO_RECORDING],
@@ -128,6 +131,7 @@ pub const XE2_HPG: Generation = Generation {
     gt_type: GT_TYPE_UNDEFINED,
     threads_per_eu: XE_THREADS_PER_EU,
     xe2_tiling: true,
+    xe2_flat_ccs: true,
     urb_kb_per_slice: XE2_HPG_URB_KB_PER_SLICE,
     drivers: XE2_HPG_DRIVERS,
     guesses: &["only G21, the B580, has been recorded: G31's IP 20.2 is compute-runtime's"],
@@ -151,6 +155,7 @@ pub const XE3_LPG: Generation = Generation {
     gt_type: GT_TYPE_UNDEFINED,
     threads_per_eu: XE3_THREADS_PER_EU,
     xe2_tiling: true,
+    xe2_flat_ccs: false,
     urb_kb_per_slice: XE_HPG_URB_KB_PER_SLICE,
     drivers: XE3_LPG_DRIVERS,
     guesses: &[GUESS_URB, GUESS_NO_RECORDING, GUESS_RECORD_LAYOUT],
@@ -171,6 +176,7 @@ pub const XE_LPG_METEOR_LAKE: Generation = Generation {
     gt_type: GT_TYPE_UNDEFINED,
     threads_per_eu: XE_THREADS_PER_EU,
     xe2_tiling: false,
+    xe2_flat_ccs: false,
     urb_kb_per_slice: XE_HPG_URB_KB_PER_SLICE,
     drivers: XE_LPG_DRIVERS,
     guesses: &[GUESS_URB, GUESS_NO_RECORDING, GUESS_RECORD_LAYOUT, GUESS_BEFORE_XE2, GUESS_ON_XE],
@@ -191,6 +197,7 @@ pub const XE_LPG_ARROW_LAKE: Generation = Generation {
     gt_type: GT_TYPE_UNDEFINED,
     threads_per_eu: XE_THREADS_PER_EU,
     xe2_tiling: false,
+    xe2_flat_ccs: false,
     urb_kb_per_slice: XE_HPG_URB_KB_PER_SLICE,
     drivers: XE_LPG_DRIVERS,
     guesses: &[
@@ -222,6 +229,7 @@ pub const XE_HPG: Generation = Generation {
     gt_type: GT_TYPE_UNDEFINED,
     threads_per_eu: XE_THREADS_PER_EU,
     xe2_tiling: false,
+    xe2_flat_ccs: false,
     urb_kb_per_slice: XE_HPG_URB_KB_PER_SLICE,
     drivers: XE_HPG_DRIVERS,
     guesses: &[

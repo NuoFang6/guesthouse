@@ -73,6 +73,9 @@ mod trailer {
 const MARKER: [u8; 4] = *b"LCTS";
 const TRAILER_VERSION: u32 = 1;
 
+/// Bit set in [`MemoryKind`] when an allocation requests Xe2+ FlatCCS compression.
+pub const COMPRESSED_KIND_BIT: u32 = 1 << 31;
+
 /// Flags.Gpu bits.
 pub mod gpu_flag {
     pub const CCS: u64 = 1 << 1;
@@ -247,13 +250,20 @@ impl Resource {
     /// the one page that data saying nothing usable gets.
     pub fn shape(&self) -> AllocationShape {
         let exact = if self.size_is_sane() { self.bytes().max(SMALLEST) } else { SMALLEST };
+        let render_or_depth =
+            self.gpu_flags & (gpu_flag::RENDER_TARGET | gpu_flag::DEPTH | gpu_flag::HIZ | gpu_flag::MCS) != 0;
+        let compress = !self.linear()
+            && (self.compressed() || (self.info_flags & info_flag::NOT_LOCKABLE != 0 && render_or_depth));
+        let kind_bits =
+            if compress { self.usage | COMPRESSED_KIND_BIT } else { self.usage & !COMPRESSED_KIND_BIT };
         AllocationShape {
             size: exact.next_multiple_of(PAGE),
             exact_size: exact,
             surface: self.surface(),
             gpu_cached: false,
-            kind: MemoryKind(self.usage),
-            cpu_in_video: true,
+            kind: MemoryKind(kind_bits),
+            // Taken up only with GUESTHOUSE_INTEL_VRAM_LOCK=1; CPU views do not decompress FlatCCS.
+            cpu_in_video: !compress,
         }
     }
 
@@ -446,5 +456,28 @@ pub(crate) mod tests {
             put_qword(&mut data, word, flag);
             assert!(Resource::parse(&data).unwrap().compressed(), "{flag:#x}");
         }
+    }
+
+    #[test]
+    fn non_lockable_tiled_render_or_depth_marks_compressed_kind_bit() {
+        let mut data = render_target();
+        put_qword(&mut data, at::INFO_FLAGS, info_flag::NOT_LOCKABLE | info_flag::TILE_4);
+        put_qword(&mut data, at::GPU_FLAGS, gpu_flag::RENDER_TARGET);
+        let shape = Resource::parse(&data).unwrap().shape();
+        assert_ne!(shape.kind.0 & COMPRESSED_KIND_BIT, 0);
+        assert!(!shape.cpu_in_video);
+
+        // Linear or lockable allocations strip untrusted COMPRESSED_KIND_BIT from guest usage.
+        let mut linear = render_target();
+        put_dword(&mut linear, at::USAGE, COMPRESSED_KIND_BIT);
+        put_qword(
+            &mut linear,
+            at::INFO_FLAGS,
+            info_flag::NOT_LOCKABLE | info_flag::LINEAR | info_flag::RENDER_COMPRESSED,
+        );
+        put_qword(&mut linear, at::GPU_FLAGS, gpu_flag::RENDER_TARGET);
+        let linear_shape = Resource::parse(&linear).unwrap().shape();
+        assert_eq!(linear_shape.kind.0 & COMPRESSED_KIND_BIT, 0);
+        assert!(linear_shape.cpu_in_video);
     }
 }

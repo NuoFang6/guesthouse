@@ -2389,6 +2389,7 @@ dependencies = [
  "guesthouse-basics",
  "guesthouse-core",
  "guesthouse-messages",
+ "guesthouse-sensors",
  "libc",
  "log",
 ]

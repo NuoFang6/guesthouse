@@ -13,6 +13,7 @@ pub(crate) fn record_facts(
     generation: &Generation,
     shared: u64,
     render_keying: Keying,
+    compressed_card: bool,
 ) -> RecordFacts {
     let ip = |gt: Option<&Gt>| {
         gt.map_or(IpWord::default(), |gt| IpWord::new(gt.ip.major, gt.ip.minor, gt.ip.revision))
@@ -96,6 +97,7 @@ pub(crate) fn record_facts(
             .collect(),
         local_memory_small_pages: card.small_pages_on_card(),
         render_cache_keyed: render_keying == Keying::BindingTableAndIndex,
+        compressed_card,
     }
 }
 

@@ -139,8 +139,8 @@ fn publish_nvidia(_card: Option<&PciAddress>) -> io::Result<()> {
 }
 
 #[cfg(feature = "intel")]
-fn publish_intel(_card: Option<&PciAddress>) -> io::Result<()> {
-    Err(io::Error::other("this build has no Intel sensor publisher"))
+fn publish_intel(card: Option<&PciAddress>) -> io::Result<()> {
+    guesthouse_backend_intel::sensors::publish(card)
 }
 
 #[cfg(not(feature = "intel"))]

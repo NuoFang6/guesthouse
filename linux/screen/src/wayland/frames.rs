@@ -69,18 +69,30 @@ impl WaylandScreen {
         if let Some(sock) = self.session.gpu_socket.as_mut() {
             sock.keep_up();
         }
+        if self.session.qemu_dmabuf_unsupported() {
+            self.ensure_sources();
+        }
         let unlisted = self.own_surface.as_mut().and_then(|own| own.settle_unlisted(Instant::now()));
         let rows_unlisted = unlisted.as_ref().is_some_and(|note| note.gave_up && note.rows);
         if let Some(note) = unlisted {
             self.session.log(&note.text);
         }
-        // Handle dmabuf import failure automatically: tiles -> linear -> memory frames.
+        // Handle dmabuf import failure automatically: tiles -> linear -> memory frames (or QEMU CPU readback).
         if self.own_surface.as_ref().is_some_and(|o| o.dmabuf_failed) {
             if !self.vulkan_tried && !self.session.memory_frames {
                 self.try_enable_vulkan_offload();
             }
             if !self.use_vulkan {
-                if self.wants_tiles && !rows_unlisted {
+                if self.session.qemu_uses_dmabuf() {
+                    self.session.disable_qemu_dmabuf(
+                        "frames: QEMU dmabuf refused by compositor; falling back to CPU readback",
+                    );
+                    if let Some(own) = &mut self.own_surface {
+                        own.dmabuf_failed = false;
+                        own.release_all();
+                    }
+                    self.ensure_sources();
+                } else if self.wants_tiles && !rows_unlisted {
                     self.session
                         .log("frames: tiled dmabuf refused by compositor; falling back to linear dmabuf");
                     self.wants_tiles = false;
@@ -116,7 +128,18 @@ impl WaylandScreen {
         // Pull newest GPU / forwarded / QEMU frame, unless the last one isn't on screen yet.
         let t0 = Instant::now();
         let paced = self.holding_for_frame_callback(t0);
-        let slot = if paced { None } else { self.session.newest_own_slot() };
+        let was_qemu = self.session.shows_qemu();
+        let slot = if paced {
+            None
+        } else {
+            self.session.newest_own_slot().or_else(|| self.session.newest_qemu_slot())
+        };
+        if was_qemu
+            && !self.session.shows_qemu()
+            && let Some(own) = &mut self.own_surface
+        {
+            own.release_all();
+        }
 
         if let Some(slot) = slot {
             let d = slot.descriptor;
@@ -203,6 +226,17 @@ impl WaylandScreen {
             self.session.last_cpu_frame = Some(cpu);
             self.session.frames_shown += 1;
             self.session.bench.record_recv_to_commit(t0.elapsed());
+        } else if !self.use_vulkan
+            && self.session.bar.has_picture
+            && let (Some(own), Some(comp)) = (&mut self.own_surface, &self.compositor)
+            && own.place(self.placement, comp, &self.qh)
+        {
+            own.surface.commit();
+            if own.take_parent_commit()
+                && let Some(surf) = &self.surface
+            {
+                surf.commit();
+            }
         }
 
         self.sync_captured_cursor();
@@ -261,9 +295,20 @@ impl WaylandScreen {
                     self.last_slot_present = None;
                     self.vulkan = None;
                     self.use_vulkan = false;
-                    self.session.log("vulkan: Wayland WSI present failed; falling back to linear dmabuf");
-                    self.wants_tiles = false;
-                    self.reconnect_frame_socket();
+                    if self.session.qemu_uses_dmabuf() {
+                        self.session.disable_qemu_dmabuf(
+                            "vulkan: Wayland WSI present failed on QEMU dmabuf; falling back to CPU readback",
+                        );
+                        if let Some(own) = &mut self.own_surface {
+                            own.dmabuf_failed = false;
+                            own.release_all();
+                        }
+                        self.ensure_sources();
+                    } else {
+                        self.session.log("vulkan: Wayland WSI present failed; falling back to linear dmabuf");
+                        self.wants_tiles = false;
+                        self.reconnect_frame_socket();
+                    }
                 }
             }
         }

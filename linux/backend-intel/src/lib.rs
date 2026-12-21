@@ -40,6 +40,7 @@ pub mod ioctl;
 mod lab;
 pub mod protocol;
 pub mod recording;
+pub mod sensors;
 pub mod stage;
 pub mod sysfs;
 mod traffic;
@@ -102,6 +103,8 @@ pub struct IntelBackend {
     /// Work on the card, at every stage past listening. `None` is the listening stage: memory and
     /// spaces are [`Books`]' names, and every submission is finished unrun.
     work: Option<CardWork>,
+    /// Whether the FlatCCS hardware self-test passed when work started (assumed true while listening).
+    compressed_copy: bool,
     /// Why the guest is left listening, when it is.
     listening: Option<Fallback>,
     /// What the media driver's escapes keep for the guest: its reset count, and the engines its
@@ -133,9 +136,15 @@ impl IntelBackend {
             ));
         }
         let shared = card.system_memory() / SHARED_MEMORY_PART;
+        let compressed_card = generation.xe2_flat_ccs && card.config.has_vram();
         // No queue exists yet, so the render cache is keyed as xe keys it until work starts.
-        let (record, telling) =
-            record::build_telling(&record_facts(&card, generation, shared, Keying::BindingIndex));
+        let (record, telling) = record::build_telling(&record_facts(
+            &card,
+            generation,
+            shared,
+            Keying::BindingIndex,
+            compressed_card,
+        ));
         // A card with memory of its own offers that; one without offers its share of the system's.
         let own = card.card_memory();
         let video_memory = if own > 0 { own } else { shared };
@@ -163,6 +172,7 @@ impl IntelBackend {
             started: Instant::now(),
             desktop: Desktop::Hardware,
             work: None,
+            compressed_copy: true,
             listening: None,
             media: MediaEscapes::default(),
             media_engines,
@@ -227,11 +237,16 @@ impl IntelBackend {
         self.work.as_ref().map_or(Keying::BindingIndex, CardWork::render_keying)
     }
 
+    fn compressed_card(&self) -> bool {
+        self.generation.xe2_flat_ccs && self.card.config.has_vram() && self.compressed_copy
+    }
+
     /// Builds the record again for the render keying and compression support work now has, so the
     /// two can't disagree.
     fn follow_render_keying(&mut self) {
         let shared = self.card.system_memory() / SHARED_MEMORY_PART;
-        let facts = record_facts(&self.card, self.generation, shared, self.render_keying());
+        let facts =
+            record_facts(&self.card, self.generation, shared, self.render_keying(), self.compressed_card());
         (self.record, self.telling) = record::build_telling(&facts);
     }
 
@@ -316,20 +331,20 @@ impl IntelBackend {
         sysfs: Option<&std::path::Path>,
     ) {
         match self.work_at(asked, open, sysfs) {
-            Ok(work) => {
+            Ok((work, compressed_copy)) => {
                 self.listening = None;
                 log::info!(
-                    "{PREFIX} stage={:?}: the guest's work runs on the card, with at most {} MiB of video \
-                     memory; {}=0 turns that off",
+                    "{PREFIX} stage={:?}: the guest's work runs on the card; {}=0 turns that off",
                     work.stage(),
-                    work.cap() >> 20,
                     stage::RUN_VARIABLE
                 );
+                self.compressed_copy = compressed_copy;
                 self.work = Some(work);
                 self.follow_render_keying();
                 self.log_render_keying();
             }
             Err(fallback) => {
+                self.compressed_copy = true;
                 self.work = None;
                 self.follow_render_keying();
                 log::warn!(
@@ -369,7 +384,7 @@ impl IntelBackend {
         (asked, why): (Stage, Option<Fallback>),
         open: impl FnOnce() -> std::io::Result<Box<dyn Xe + Send>>,
         sysfs: Option<&std::path::Path>,
-    ) -> Result<CardWork, Fallback> {
+    ) -> Result<(CardWork, bool), Fallback> {
         if !asked.is_real() {
             return Err(why.unwrap_or(Fallback::AskedFor));
         }
@@ -396,14 +411,9 @@ impl IntelBackend {
             }
         }
         self_test_verdict(&summary)?;
-        let shared = self.card.system_memory() / SHARED_MEMORY_PART;
-        let cap = work::cap::video_cap(&self.card.regions, shared);
-        if cap < work::cap::LEAST_FOR_A_GUEST {
-            return Err(Fallback::TooLittleMemory(cap));
-        }
         let keying = render_keying(&self.card, &summary);
-        let work = CardWork::new(xe, &self.card, asked, cap, keying).ok_or(Fallback::NoMemoryRegion)?;
-        Ok(work)
+        let work = CardWork::new(xe, &self.card, asked, keying).ok_or(Fallback::NoMemoryRegion)?;
+        Ok((work, summary.compressed_copy))
     }
 }
 
@@ -597,15 +607,17 @@ impl Backend for IntelBackend {
     fn allocate_video_memory(
         &mut self,
         size: u64,
-        _kind: MemoryKind,
+        kind: MemoryKind,
     ) -> Result<(MemoryId, u64), BackendError> {
         // Intel's Windows UMD maps GPU virtual addresses in 64 KiB pages even when xe's VRAM
         // min_page_size is 4 KiB; pad discrete-card allocations so MapGpuAddresses does not reach
         // past the end after LockForCpu fixes the allocation's guest_address.
         const VRAM_MAP_PAGE: u64 = 0x1_0000;
         let size = if self.card.config.has_vram() { size.next_multiple_of(VRAM_MAP_PAGE) } else { size };
+        let compressed = kind.0 & protocol::allocation::COMPRESSED_KIND_BIT != 0 && self.compressed_card();
+        let usage = if compressed { BufferUse::CompressedCard } else { BufferUse::Card };
         match &mut self.work {
-            Some(work) => work.allocate(size, BufferUse::Card),
+            Some(work) => work.allocate(size, usage),
             None => Ok((self.books.new_memory(), size)),
         }
     }
@@ -675,11 +687,6 @@ impl Backend for IntelBackend {
     /// them, so once work runs the slots are looked for in the guest's pages too.
     fn slots_may_be_guest_pages(&self) -> bool {
         self.work.is_some()
-    }
-
-    /// Once work runs on the card, what it can spare beside the host's own desktop.
-    fn video_memory_cap(&self) -> Option<u64> {
-        self.work.as_ref().map(CardWork::cap)
     }
 
     fn create_address_space(&mut self, ranges: &[GpuRange]) -> Result<SpaceId, BackendError> {

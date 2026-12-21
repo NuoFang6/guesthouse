@@ -82,6 +82,9 @@ pub struct Summary {
     /// Whether the step `render cache keying` passed: xe made a render queue keyed by binding
     /// table and ran a batch on it.
     pub cache_keyed: bool,
+    /// Whether the step `compressed copy` passed: xe bound VRAM with PAT 9 and round-tripped
+    /// data via `XY_FAST_COPY_BLT`.
+    pub compressed_copy: bool,
 }
 
 impl Summary {
@@ -647,6 +650,116 @@ impl<'a> Run<'a> {
         result.into()
     }
 
+    fn run_blt(&mut self, vm: u32, engine: EngineInstance, dwords: &[u32], what: &str) -> Result<(), String> {
+        let mut batch_words = dwords.to_vec();
+        batch_words.push(batch::BATCH_END);
+        self.write_batch(&batch_words)?;
+        let queue = self.run_batch(vm, engine, None)?;
+        let done = self.wait_done(RUN_PATIENCE);
+        let banned = self.xe.queue_banned(queue);
+        self.close_queue(queue);
+        if banned.map_err(|e| failed(&format!("{what} ban check"), &e))? {
+            return Err(format!("{what} banned the queue"));
+        }
+        if !done? {
+            return Err(format!("{what} timed out"));
+        }
+        Ok(())
+    }
+
+    fn compressed_copy(&mut self) -> Step {
+        let ip = self.card.main_gt().map(|gt| gt.ip).unwrap_or_default();
+        let xe2_flat_ccs =
+            crate::generation::for_card(ip, self.card.pci.device).is_some_and(|g| g.xe2_flat_ccs);
+        if !(xe2_flat_ccs && self.card.config.has_vram()) {
+            return Step::Skip("only runs on discrete Xe2 and later".into());
+        }
+        let Some(engine) = plan::engine(&self.card.engines, Engine::COPY, 0) else {
+            return Step::Skip("the card lists no copy engine".into());
+        };
+        let (Some(vm), Some(vram_at), true, true) = (self.vm, self.vram_at, self.host_low, self.batch_bound)
+        else {
+            return Step::Skip("needs VRAM, the host pages and the batch buffer bound".into());
+        };
+        let vram_handle = match self.vram.as_ref() {
+            Some(vram) => vram.handle,
+            None => return Step::Fail("no VRAM buffer".into()),
+        };
+        let compressed_at = vram_at + 0x10_0000;
+        if let Err(why) = self.bind(super::abi::BindOp {
+            op: super::abi::BIND_MAP,
+            buffer: vram_handle,
+            offset_or_host_address: 0,
+            length: BUFFER_BYTES,
+            address: compressed_at,
+            pat_index: plan::pat::COMPRESSED_CARD,
+        }) {
+            return Step::Fail(why);
+        }
+        let result = (|| -> Result<String, String> {
+            let written = pattern(0x666C_6174, BUFFER_BYTES);
+            let host = self.host.as_mut().ok_or("no host pages")?;
+            if !host.map().write(COPY_OFFSET, &written) {
+                return Err("the host source could not be written".into());
+            }
+            let side = |address| batch::BlitSide {
+                address,
+                pitch: 64 * 4,
+                tiling: batch::Tiling::Linear,
+                x: 0,
+                y: 0,
+            };
+            let to_vram = batch::fast_copy(
+                &side(HOST_LOW + COPY_OFFSET),
+                &side(compressed_at),
+                64,
+                256,
+                Some(batch::XE2_UNCACHED_MOCS),
+            )
+            .map_err(|e| format!("fast_copy to vram: {}", e.0))?;
+            let to_host = batch::fast_copy(
+                &side(compressed_at),
+                &side(HOST_LOW + COPY_OFFSET),
+                64,
+                256,
+                Some(batch::XE2_UNCACHED_MOCS),
+            )
+            .map_err(|e| format!("fast_copy to host: {}", e.0))?;
+
+            self.run_blt(vm, engine, &to_vram, "host->compressed vram")?;
+            if !self.host.as_mut().ok_or("no host pages")?.map().write(COPY_OFFSET, &vec![0u8; written.len()])
+            {
+                return Err("could not clear host buffer".into());
+            }
+            self.run_blt(vm, engine, &to_host, "compressed vram->host")?;
+            let mut copied = vec![0; written.len()];
+            if !self.host.as_ref().ok_or("no host pages")?.map().read(COPY_OFFSET, &mut copied)
+                || copied != written
+            {
+                return Err(format!(
+                    "compressed round-trip mismatch (first bytes {:02x?}, expected {:02x?})",
+                    &copied[..8],
+                    &written[..8]
+                ));
+            }
+            self.summary.compressed_copy = true;
+            Ok("64 KiB round-tripped via PAT 9 (Xe2 FlatCCS)".into())
+        })();
+        if let Err(why) = self.bind(super::abi::BindOp {
+            op: super::abi::BIND_UNMAP,
+            buffer: 0,
+            offset_or_host_address: 0,
+            length: BUFFER_BYTES,
+            address: compressed_at,
+            pat_index: 0,
+        }) && result.is_ok()
+        {
+            self.summary.compressed_copy = false;
+            return Step::Fail(why);
+        }
+        result.into()
+    }
+
     /// Sets each register the guest's driver sets from its render batches, as it does, reading
     /// it just before and just after, and says what became of each write. It fails only when the
     /// batch doesn't run: what the registers do is for a person to read.
@@ -849,6 +962,7 @@ pub fn run(
         run.step(&format!("engine {name}{}", engine.instance), |run| run.engine(engine));
     }
     run.step("copy", Run::copy);
+    run.step("compressed copy", Run::compressed_copy);
     run.step("clock", Run::clock);
     run.step("guest registers", Run::guest_registers);
     run.step("render cache keying", Run::cache_keying);

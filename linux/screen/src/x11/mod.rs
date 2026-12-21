@@ -549,6 +549,9 @@ impl X11Screen {
     }
 
     fn pump_frames(&mut self) {
+        if self.session.qemu_dmabuf_unsupported() {
+            self.ensure_sources();
+        }
         if let Some(upd) = self.session.take_cursor_update() {
             match upd {
                 CursorUpdate::Hidden => self.input.set_cursor_hidden(&self.conn, self.window, true),
@@ -562,7 +565,7 @@ impl X11Screen {
         }
 
         let t0 = Instant::now();
-        if let Some(slot) = self.session.newest_own_slot() {
+        if let Some(slot) = self.session.newest_own_slot().or_else(|| self.session.newest_qemu_slot()) {
             let d = slot.descriptor;
             let fsize = (d.width as i32, d.height as i32);
             if self.session.frame_size != Some(fsize) {
@@ -646,20 +649,26 @@ impl X11Screen {
                 gpu_reset::start_over(&self.session.context, &note, None, &[]);
             }
             Err(PresentError::DmabufUnsupported) => {
-                if self.wants_tiles {
-                    self.session
-                        .log("x11 vulkan: tiled dmabuf import refused; falling back to linear dmabuf");
-                    self.wants_tiles = false;
-                } else if !self.session.memory_frames {
-                    self.session
-                        .log("x11 vulkan: linear dmabuf import refused; falling back to memory frames");
-                    self.session.memory_frames = true;
-                }
                 self.last_slot = None;
-                if let Some(tok) = self.socket_fd_token.take() {
-                    self.loop_handle.remove(tok);
+                if self.session.qemu_uses_dmabuf() {
+                    self.session.disable_qemu_dmabuf(
+                        "x11 vulkan: QEMU dmabuf import refused; falling back to CPU readback",
+                    );
+                } else {
+                    if self.wants_tiles {
+                        self.session
+                            .log("x11 vulkan: tiled dmabuf import refused; falling back to linear dmabuf");
+                        self.wants_tiles = false;
+                    } else if !self.session.memory_frames {
+                        self.session
+                            .log("x11 vulkan: linear dmabuf import refused; falling back to memory frames");
+                        self.session.memory_frames = true;
+                    }
+                    if let Some(tok) = self.socket_fd_token.take() {
+                        self.loop_handle.remove(tok);
+                    }
+                    self.session.gpu_socket = None;
                 }
-                self.session.gpu_socket = None;
                 self.ensure_sources();
             }
             Err(PresentError::Failed) => {}

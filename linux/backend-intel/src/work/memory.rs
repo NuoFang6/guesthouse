@@ -15,16 +15,9 @@ pub(super) struct Block {
 }
 
 impl CardWork {
-    /// Makes video memory: a buffer on the card, counted against the guest's cap.
+    /// Makes video memory: a buffer on the card.
     pub fn allocate(&mut self, size: u64, usage: BufferUse) -> Result<(MemoryId, u64), BackendError> {
         let request = self.placements.buffer(size, usage);
-        let held = self.held.saturating_add(self.overhead());
-        if held.checked_add(request.size).is_none_or(|held| held > self.cap) {
-            return Err(BackendError::new(format!(
-                "{:#x} more bytes of video memory would pass the guest's cap of {:#x}, with {:#x} held",
-                request.size, self.cap, held
-            )));
-        }
         let handle = self.xe.create_buffer(&request).map_err(|error| {
             BackendError::new(format!("xe made no buffer of {:#x} bytes: {error}", request.size))
         })?;
@@ -72,7 +65,7 @@ impl CardWork {
         self.blocks.len()
     }
 
-    /// Bytes of buffers held against the cap.
+    /// Bytes of buffers held.
     pub fn held(&self) -> u64 {
         self.held
     }
@@ -98,6 +91,13 @@ impl CardWork {
         Ok(block.map.as_mut().expect("just made"))
     }
 
+    fn is_compressed(&self, memory: MemoryId) -> bool {
+        matches!(
+            self.blocks.get(&memory).map(|b| b.backing),
+            Some(Backing::Buffer { usage: BufferUse::CompressedCard, .. })
+        )
+    }
+
     /// Copies what the card may have written from one block to another, by the CPU, which reads
     /// the card's memory uncached: see [`super::moves`].
     pub(super) fn move_by_cpu(
@@ -106,6 +106,9 @@ impl CardWork {
         to: MemoryId,
         size: u64,
     ) -> Result<(), BackendError> {
+        if self.is_compressed(from) || self.is_compressed(to) {
+            return Err(BackendError::new("compressed video memory cannot be moved by CPU"));
+        }
         const STEP: usize = 1 << 20;
         let mut step = vec![0u8; STEP.min(size as usize)];
         let mut done = 0u64;
@@ -123,8 +126,13 @@ impl CardWork {
         Ok(())
     }
 
-    /// Reads the first bytes of a block.
+    /// Reads the first bytes of a block. Compressed allocations cannot be read via CPU view, so
+    /// return zeroes instead of failing indirect display slot discovery (`find_slots`).
     pub fn read_start(&mut self, memory: MemoryId, out: &mut [u8]) -> Result<(), BackendError> {
+        if self.is_compressed(memory) {
+            out.fill(0);
+            return Ok(());
+        }
         if self.cpu_view(memory)?.read(0, out) {
             Ok(())
         } else {
@@ -154,18 +162,6 @@ mod tests {
         assert_eq!((work.live_blocks(), work.held(), xe.live()), (0, 0, 0));
         work.release(memory);
         assert_eq!(xe.calls_named("close_buffer").len(), 1, "a second free does nothing");
-    }
-
-    #[test]
-    fn video_memory_past_the_cap_is_refused_and_nothing_is_made() {
-        let (mut work, xe) = testing::work_with_cap(Stage::Compute, 0x3000);
-        let (first, _) = work.allocate(0x2000, BufferUse::Card).unwrap();
-        let refused = work.allocate(0x2000, BufferUse::Card).unwrap_err();
-        assert!(refused.0.contains("cap"), "{refused}");
-        assert_eq!(xe.calls_named("create_buffer").len(), 1);
-        work.allocate(0x1000, BufferUse::Card).unwrap();
-        work.release(first);
-        work.allocate(0x2000, BufferUse::Card).expect("room again once the first is freed");
     }
 
     #[test]

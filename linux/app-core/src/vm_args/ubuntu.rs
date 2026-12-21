@@ -56,7 +56,7 @@ impl VmPlan {
             "-name",
             &format!("{}-install", self.name),
             "-pidfile",
-            &self.in_run_folder("install.pid"),
+            &self.in_run_folder(super::PID_FILE),
             "-machine",
             "q35,accel=kvm",
             "-cpu",
@@ -161,7 +161,7 @@ impl VmPlan {
             "-name",
             &self.name,
             "-pidfile",
-            &self.in_run_folder("qemu.pid"),
+            &self.in_run_folder(super::PID_FILE),
             "-machine",
             "q35,accel=kvm,memory-backend=ram0",
             "-cpu",
@@ -431,5 +431,26 @@ mod tests {
         assert_eq!(value_after(&arguments, "-m"), "8G");
         assert!(arguments.iter().any(|word| word == "file=/iso/a,,b.iso,format=raw,media=cdrom,readonly=on"));
         assert!(arguments.iter().any(|word| word.ends_with(":install-serial.log")));
+    }
+
+    #[test]
+    fn a_jailed_ubuntu_install_is_found_by_its_pid_file() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let install = UbuntuInstall {
+            iso: "/m/ubuntu.iso".into(),
+            seed: "/m/seed/cidata.iso".into(),
+            kernel: PathBuf::from("/m/boot/vmlinuz"),
+            initrd: PathBuf::from("/m/boot/initrd"),
+        };
+        let command = plan(&context, Boot::UbuntuInstall(install)).qemu_command();
+        assert_eq!(
+            value_after(&command, "-pidfile"),
+            context.run_folder(None).join(crate::vm_args::PID_FILE).to_string_lossy()
+        );
+        let qemu_start = command.iter().position(|word| word == "--").map_or(0, |at| at + 1);
+        let words: Vec<&str> = command[qemu_start..].iter().map(String::as_str).collect();
+        crate::processes::stand_in::fake_process(&context, 5151, &words, &[], "");
+        assert_eq!(crate::processes::qemu_pid(&context, None), Some(5151));
     }
 }

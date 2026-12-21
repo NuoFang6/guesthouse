@@ -13,6 +13,8 @@ use guesthouse_backend::{MapRequest, UnmapRequest};
 pub mod pat {
     /// Cached, for memory only the card works on.
     pub const CARD: u16 = 0;
+    /// Cached with Xe2 FlatCCS compression (`XE2_PAT(0, 1, 0, 0, 3, 0)`), for compressed VRAM.
+    pub const COMPRESSED_CARD: u16 = 9;
     /// Cached and kept coherent with the CPU one way. xe wants at least this for host pages, and
     /// it is right for them anyway, as the guest's CPU and the card share them.
     pub const SHARED_WITH_CPU: u16 = 1;
@@ -21,7 +23,7 @@ pub mod pat {
 
     /// The entries with no coherency with the CPU: `__coh_mode` 0 in the kernel's `xe2_pat_table`
     /// (`drivers/gpu/drm/xe/xe_pat.c`). Past the table's end there is nothing at all.
-    const NOT_COHERENT: [u16; 8] = [0, 3, 6, 8, 10, 12, 13, 14];
+    const NOT_COHERENT: [u16; 9] = [0, 3, 6, 8, 9, 10, 12, 13, 14];
     const ENTRIES: u16 = 20;
 
     /// Whether entry `index` keeps the card coherent with the CPU at least one way. xe refuses a
@@ -39,6 +41,8 @@ pub mod pat {
             SHARED_WITH_CPU
         } else if usage == super::BufferUse::Scanout {
             SCANOUT
+        } else if usage == super::BufferUse::CompressedCard {
+            COMPRESSED_CARD
         } else {
             CARD
         }
@@ -53,6 +57,8 @@ pub const HOST_PAGE: u64 = 0x1000;
 pub enum BufferUse {
     /// Video memory for the guest.
     Card,
+    /// Compressed video memory for the guest (Xe2+ FlatCCS).
+    CompressedCard,
     /// A picture a display or a compositor reads where it lies.
     Scanout,
     /// A small buffer of the backend's own that the CPU fills, like a batch.
@@ -101,7 +107,7 @@ impl Placements {
     /// The page a buffer for this use is made of, which its size and its binds are multiples of.
     pub fn page(&self, usage: BufferUse) -> u64 {
         match (usage, self.vram) {
-            (BufferUse::Card | BufferUse::Scanout, Some(vram)) => vram.page,
+            (BufferUse::Card | BufferUse::CompressedCard | BufferUse::Scanout, Some(vram)) => vram.page,
             _ => HOST_PAGE,
         }
     }
@@ -114,7 +120,7 @@ impl Placements {
         let size = size.max(1).next_multiple_of(self.page(usage));
         let scanout = if usage == BufferUse::Scanout { abi::BUFFER_SCANOUT } else { 0 };
         match (usage, self.vram) {
-            (BufferUse::Card | BufferUse::Scanout, Some(vram)) => NewBuffer {
+            (BufferUse::Card | BufferUse::CompressedCard | BufferUse::Scanout, Some(vram)) => NewBuffer {
                 size,
                 placement: vram.bit | self.system,
                 flags: scanout | if vram.all_cpu_visible { 0 } else { abi::BUFFER_NEEDS_VISIBLE_VRAM },
@@ -407,6 +413,17 @@ mod tests {
             cpu_caching: abi::CPU_CACHING_WRITE_COMBINED,
         };
         assert_eq!(bind_for(&request(0x1_4000_0000, 0, 0x1000), &picture).unwrap().pat_index, pat::SCANOUT);
+        let compressed = Backing::Buffer {
+            handle: 9,
+            size: 0x1_0000,
+            page: 0x1000,
+            usage: BufferUse::CompressedCard,
+            cpu_caching: abi::CPU_CACHING_WRITE_COMBINED,
+        };
+        assert_eq!(
+            bind_for(&request(0x1_4000_0000, 0, 0x1000), &compressed).unwrap().pat_index,
+            pat::COMPRESSED_CARD
+        );
     }
 
     /// Lunar Lake has no memory of its own, so its video memory is write-back system memory, which
@@ -430,7 +447,9 @@ mod tests {
     #[test]
     fn every_buffer_is_bound_with_an_entry_xe_takes_for_its_caching() {
         for placements in [battlemage(), lunar_lake()] {
-            for usage in [BufferUse::Card, BufferUse::Scanout, BufferUse::HostFilled] {
+            for usage in
+                [BufferUse::Card, BufferUse::CompressedCard, BufferUse::Scanout, BufferUse::HostFilled]
+            {
                 let made = placements.buffer(0x1000, usage);
                 let index = pat::for_buffer(made.cpu_caching, usage);
                 let write_back = made.cpu_caching == abi::CPU_CACHING_WRITE_BACK;
