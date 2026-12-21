@@ -25,14 +25,13 @@ fn parse_args(args: &[CString]) -> (Option<&OsStr>, Option<&str>) {
                 path = Some(value);
             }
         } else if arg.as_c_str() == c"--vdec-service" {
-            if let Some(value) = remaining.next() {
-                if let Ok(text) = value.to_str()
-                    && !text.is_empty()
-                    && text.len() < 128
-                    && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-                {
-                    service = Some(text);
-                }
+            if let Some(value) = remaining.next()
+                && let Ok(text) = value.to_str()
+                && !text.is_empty()
+                && text.len() < 128
+                && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            {
+                service = Some(text);
             }
         } else if !arg.as_bytes().starts_with(b"-") {
             path = Some(arg);
