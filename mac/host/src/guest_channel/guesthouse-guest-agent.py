@@ -1,14 +1,33 @@
 #!/usr/bin/env python3
-import base64, glob, hashlib, json, mmap, os, pwd, secrets, signal, struct, subprocess, sys, time
+import base64, glob, hashlib, json, mmap, os, pwd, secrets, select, shutil, signal, struct, subprocess, sys, time
 
 # 2: hello with clock answers clock_ms, adjust_clock. 3: sync, before a snapshot of the running
-# machine. 4: persistent file drops. The driver package's install.sh reads the next line.
-HELPER_VERSION = 4
+# machine. 4: persistent file drops. 5: power, the Mac's Shut Down and Restart. 6: trim_caches
+# (host-driven memory-pressure cache trim), binary streaming file drops (drop_bin: 1), and
+# Kosm-Bus BAR 4 shared-memory file drops (drop_shm: 1 via /dev/kosm/drop).
+# The driver package's install.sh reads the next line.
+HELPER_VERSION = 6
 PORT = "/dev/virtio-ports/com.ruxn.guesthouse.agent"
+DROP_SHM_DEV = "/dev/kosm/drop"
+DROP_SHM_ENV = "GUESTHOUSE_DROP_SHM_DEV"
+DROP_SHM_CHUNK = 1024 * 1024
+DROP_SHM_READ_TIMEOUT = 30.0
 MAX_FILE_BYTES = 256 * 1024 * 1024
 MAX_REQUEST_BYTES = 512 * 1024
+MAX_BIN_CHUNK = 1024 * 1024
 MAX_ACTIVE_DROPS = 100
 DROP_IDLE_SECONDS = 120
+
+
+def drop_shm_device():
+    return os.environ.get(DROP_SHM_ENV) or DROP_SHM_DEV
+
+
+def drop_shm_available():
+    path = drop_shm_device()
+    if not path or os.path.isdir(path):
+        return False
+    return os.path.exists(path) and os.access(path, os.R_OK)
 
 # Kosmodrom's read-only device page is shared by every render context in a VM.
 # The Metal helper publishes one aligned 64-bit GPU1 sample per second.
@@ -67,11 +86,14 @@ def desktop_dir():
     return "/tmp", 0, 0
 
 class DropFile:
-    def __init__(self, destination, name, expected):
+    def __init__(self, destination, name, expected, binary=False, shm_fd=None):
         path, self.uid, self.gid = destination
         self.path = path
         self.name = name
         self.expected = expected
+        self.binary = binary
+        self.shm_fd = shm_fd
+        self.bin_error = None
         self.size = 0
         self.digest = hashlib.sha256() if expected is not None else None
         self.expires = time.monotonic() + DROP_IDLE_SECONDS
@@ -84,8 +106,7 @@ class DropFile:
             os.close(self.directory)
             raise
 
-    def append(self, data):
-        raw = base64.b64decode(data, validate=True)
+    def append_raw(self, raw):
         limit = MAX_FILE_BYTES if self.expected is None else self.expected
         if self.size + len(raw) > limit:
             raise ValueError("Dropped file exceeds its byte limit.")
@@ -97,7 +118,12 @@ class DropFile:
         self.size += len(raw)
         self.expires = time.monotonic() + DROP_IDLE_SECONDS
 
+    def append(self, data):
+        self.append_raw(base64.b64decode(data, validate=True))
+
     def publish(self, checksum):
+        if self.bin_error is not None:
+            raise ValueError(self.bin_error)
         if self.digest is not None:
             if self.size != self.expected or self.digest.hexdigest() != checksum:
                 raise ValueError("Dropped file size or SHA-256 did not match.")
@@ -116,14 +142,26 @@ class DropFile:
                 name = f"{stem} ({index}){suffix}"
                 index += 1
 
+    def close_shm(self):
+        if self.shm_fd is not None:
+            fd = self.shm_fd
+            self.shm_fd = None
+            os.close(fd)
+
     def close(self):
+        self.close_shm()
+        if self.fd is None:
+            return
+        fd, directory = self.fd, self.directory
+        self.fd = None
+        self.directory = None
         try:
-            os.unlink(self.temp, dir_fd=self.directory)
+            os.unlink(self.temp, dir_fd=directory)
         except FileNotFoundError:
             pass
         finally:
-            os.close(self.fd)
-            os.close(self.directory)
+            os.close(fd)
+            os.close(directory)
 
 
 class Drops:
@@ -152,12 +190,30 @@ class Drops:
             expected = req.get("bytes")
             if expected is not None and (type(expected) is not int or not 0 <= expected <= MAX_FILE_BYTES):
                 raise ValueError("Invalid dropped file size.")
+            drop_bin = req.get("drop_bin")
+            if drop_bin is not None and drop_bin != 1:
+                raise ValueError("Unsupported binary drop mode.")
+            drop_shm = req.get("drop_shm")
+            if drop_shm is not None and drop_shm != 1:
+                raise ValueError("Unsupported shared-memory drop mode.")
+            if drop_bin == 1 and drop_shm == 1:
+                raise ValueError("Cannot combine binary and shared-memory drop modes.")
+            if (drop_bin == 1 or drop_shm == 1) and expected is None:
+                raise ValueError("Binary file drop requires exact byte length.")
             if tid in self.active and expected is None and self.active[tid].expected is None:
                 # Old senders may restart their transfer ID counter after a failure.
                 self.discard(tid)
             if not tid or tid in self.active or len(self.active) >= MAX_ACTIVE_DROPS:
                 raise ValueError("Invalid or busy file transfer.")
-            self.active[tid] = DropFile(desktop_dir(), name, expected)
+            if drop_shm == 1:
+                shm_fd = os.open(drop_shm_device(), os.O_RDONLY)
+                try:
+                    self.active[tid] = DropFile(desktop_dir(), name, expected, binary=True, shm_fd=shm_fd)
+                except Exception:
+                    os.close(shm_fd)
+                    raise
+                return {"ok": True, "ready": True}
+            self.active[tid] = DropFile(desktop_dir(), name, expected, binary=(drop_bin == 1))
             return {"ok": True}
         item = self.active.get(tid)
         if item is None:
@@ -175,6 +231,128 @@ class Drops:
             self.discard(tid)
 
 
+POWER_VERBS = {"off": "poweroff", "reboot": "reboot"}
+POWER_DELAY_SECONDS = 1
+# A shutdown that is under way takes the helper with it; one asked longer ago than this failed.
+POWER_PENDING_SECONDS = 30
+power_asked = None
+
+PROC_MEMINFO = "/proc/meminfo"
+PROC_DROP_CACHES = "/proc/sys/vm/drop_caches"
+PROC_COMPACT_MEMORY = "/proc/sys/vm/compact_memory"
+TRIM_COOLDOWN_SECONDS = {"warn": 25.0, "critical": 5.0}
+trim_last_any = None
+trim_last_critical = None
+
+
+def power(what):
+    """systemd's own poweroff or reboot, which no desktop asks about, a second after the answer.
+    It runs from a transient unit of its own, so stopping this helper (which the shutdown does
+    first thing) cannot take it back."""
+    global power_asked
+    verb = POWER_VERBS.get(what) if isinstance(what, str) else None
+    if verb is None:
+        return {"ok": False, "error": f"Unknown power request: {what}"}
+    if power_asked is not None and time.monotonic() - power_asked < POWER_PENDING_SECONDS:
+        return {"ok": True}
+    systemctl, run = shutil.which("systemctl"), shutil.which("systemd-run")
+    if systemctl is None or run is None:
+        return {"ok": False, "error": f"{'systemctl' if systemctl is None else 'systemd-run'} is missing."}
+    done = subprocess.run([run, "--quiet", "--collect", "--unit=guesthouse-power",
+                           "--description=Guesthouse: power " + what, "/bin/sh", "-c",
+                           f"sleep {POWER_DELAY_SECONDS}; exec {systemctl} {verb}"],
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    if done.returncode != 0:
+        return {"ok": False, "error": done.stderr.strip() or f"systemd-run said {done.returncode}"}
+    power_asked = time.monotonic()
+    return {"ok": True}
+
+
+def read_meminfo_kib():
+    info = {}
+    with open(PROC_MEMINFO, encoding="ascii") as f:
+        for line in f:
+            if ":" not in line:
+                continue
+            key, rest = line.split(":", 1)
+            parts = rest.split()
+            if parts:
+                try:
+                    info[key] = int(parts[0])
+                except ValueError:
+                    continue
+    return info
+
+
+def write_sysctl(path, value):
+    with open(path, "w", encoding="ascii") as f:
+        f.write(value)
+
+
+def trim_caches(level, force=False, compact=False):
+    """Drop clean Linux caches so virtio-balloon free-page-reporting can return 2 MiB blocks
+    to macOS without blocking on disk flush. Synchronous compaction (`/proc/sys/vm/compact_memory`)
+    only runs when explicitly requested (`compact=True` on `critical`), so live critical pressure
+    never stalls active workloads."""
+    global trim_last_any, trim_last_critical
+    if not isinstance(level, str) or level not in TRIM_COOLDOWN_SECONDS:
+        return {"ok": False, "error": f"Unknown trim_caches level: {level}"}
+    now = time.monotonic()
+    cooldown = TRIM_COOLDOWN_SECONDS[level]
+    last = trim_last_critical if level == "critical" else trim_last_any
+    if not force and last is not None and now - last < cooldown:
+        mem = {}
+        try:
+            mem = read_meminfo_kib()
+        except OSError:
+            pass
+        return {
+            "ok": True,
+            "level": level,
+            "throttled": True,
+            "compacted": False,
+            "freed_kib": 0,
+            "mem_available_kib": mem.get("MemAvailable", 0),
+            "cached_kib": mem.get("Cached", 0),
+        }
+
+    try:
+        before = read_meminfo_kib()
+        write_sysctl(PROC_DROP_CACHES, "3\n" if level == "critical" else "1\n")
+        compacted = False
+        if level == "critical" and compact:
+            try:
+                write_sysctl(PROC_COMPACT_MEMORY, "1\n")
+                compacted = True
+            except FileNotFoundError:
+                compacted = False
+        after = read_meminfo_kib()
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    finished = time.monotonic()
+    trim_last_any = finished
+    if level == "critical":
+        trim_last_critical = finished
+
+    candidates = [0]
+    if "MemFree" in before and "MemFree" in after:
+        candidates.append(after["MemFree"] - before["MemFree"])
+    if "Cached" in before and "Cached" in after:
+        candidates.append(before["Cached"] - after["Cached"])
+    if "MemAvailable" in before and "MemAvailable" in after:
+        candidates.append(after["MemAvailable"] - before["MemAvailable"])
+    return {
+        "ok": True,
+        "level": level,
+        "throttled": False,
+        "compacted": compacted,
+        "freed_kib": max(candidates),
+        "mem_available_kib": after.get("MemAvailable", 0),
+        "cached_kib": after.get("Cached", 0),
+    }
+
+
 def handle(req, drops):
     op = req.get("op", "")
     if op in ("drop_begin", "drop_chunk", "drop_end"):
@@ -185,7 +363,10 @@ def handle(req, drops):
         if req.get("clock"):
             return {"ok": True, "guest": "linux", "version": HELPER_VERSION,
                     "clock_ms": time.time_ns() // 1_000_000}
-        reply = {"ok": True, "guest": "linux", "version": HELPER_VERSION, "drop_stream": 1}
+        reply = {"ok": True, "guest": "linux", "version": HELPER_VERSION,
+                 "drop_stream": 1, "drop_bin": 1}
+        if drop_shm_available():
+            reply["drop_shm"] = 1
         try:
             with open("/var/lib/guesthouse/driver-version", encoding="ascii") as f:
                 reply["driver_version"] = f.read(64).strip()
@@ -203,6 +384,14 @@ def handle(req, drops):
         # memory goes to them first. sync(2) returns once it is written.
         os.sync()
         return {"ok": True}
+    if op == "power":
+        return power(req.get("what"))
+    if op == "trim_caches":
+        return trim_caches(
+            req.get("level"),
+            force=bool(req.get("force", False)),
+            compact=bool(req.get("compact", False)),
+        )
     if op == "resources":
         with open("/proc/stat") as f:
             # guest and guest_nice already contribute to user and nice.
@@ -244,6 +433,101 @@ def handle(req, drops):
         return {"ok": True}
     return {"ok": False, "error": f"Unknown operation: {op}"}
 
+def read_bin_stream(port, buf, drops, tid):
+    """Reads length-prefixed raw binary chunks ([u32_le len][bytes]..., ending with 0).
+    Returns True to keep parsing JSON lines in buf, or False on EOF/desync."""
+    item = drops.active.get(tid)
+    if item is None:
+        return True
+    while True:
+        while len(buf) < 4:
+            chunk = port.read(65536)
+            if not chunk:
+                drops.prune(disconnected=True)
+                buf.clear()
+                return False
+            buf.extend(chunk)
+        chunk_len = struct.unpack_from("<I", buf, 0)[0]
+        if chunk_len == 0:
+            del buf[:4]
+            if item.bin_error is None and item.size != item.expected:
+                # Sender cancelled or aborted cleanly with a zero sentinel.
+                drops.discard(tid)
+            return True
+        if chunk_len > MAX_BIN_CHUNK:
+            # A new JSON client reconnecting before EOF starts with '{' (0x7b),
+            # whose 4-byte little-endian length always exceeds MAX_BIN_CHUNK.
+            drops.discard(tid)
+            if buf[0:1] == b"{":
+                return True
+            buf.clear()
+            return False
+        del buf[:4]
+        rem = chunk_len
+        if buf:
+            take = min(len(buf), rem)
+            piece = memoryview(buf)[:take]
+            if item.bin_error is None:
+                try:
+                    item.append_raw(piece)
+                except Exception as exc:
+                    item.bin_error = str(exc)
+                    item.close()
+            del piece
+            del buf[:take]
+            rem -= take
+        while rem > 0:
+            chunk = port.read(min(rem, 262144))
+            if not chunk:
+                drops.prune(disconnected=True)
+                buf.clear()
+                return False
+            if len(chunk) > rem:
+                buf.extend(chunk[rem:])
+                chunk = memoryview(chunk)[:rem]
+            if item.bin_error is None:
+                try:
+                    item.append_raw(chunk)
+                except Exception as exc:
+                    item.bin_error = str(exc)
+                    item.close()
+            rem -= len(chunk)
+
+
+def read_shm_stream(drops, tid):
+    """Reads exact `item.expected` bytes from `/dev/kosm/drop` in 1 MiB chunks."""
+    item = drops.active.get(tid)
+    if item is None or item.shm_fd is None:
+        return
+    fd = item.shm_fd
+    rem = item.expected
+    try:
+        while rem > 0:
+            ready, _, _ = select.select([fd], [], [], DROP_SHM_READ_TIMEOUT)
+            if not ready:
+                item.bin_error = "Timed out waiting for shared-memory drop data."
+                item.close()
+                return
+            chunk = os.read(fd, min(rem, DROP_SHM_CHUNK))
+            if not chunk:
+                item.bin_error = "Shared-memory drop stream ended unexpectedly."
+                item.close()
+                return
+            if item.bin_error is None:
+                try:
+                    item.append_raw(chunk)
+                except Exception as exc:
+                    item.bin_error = str(exc)
+                    item.close()
+                    return
+            rem -= len(chunk)
+    except OSError as exc:
+        item.bin_error = str(exc)
+        item.close()
+    finally:
+        item.close_shm()
+
+
 def serve(port, drops):
     buf = bytearray()
     while True:
@@ -279,6 +563,15 @@ def serve(port, drops):
                 if isinstance(req, dict) and "sync_id" in req:
                     resp["sync_id"] = req["sync_id"]
                 port.write((json.dumps(resp) + "\n").encode("utf-8"))
+                if isinstance(req, dict) and req.get("op") == "drop_begin" and resp.get("ok") is True:
+                    if req.get("drop_bin") == 1:
+                        if not read_bin_stream(port, buf, drops, str(req.get("id", ""))):
+                            if not os.path.exists(PORT):
+                                return
+                            time.sleep(0.25)
+                            break
+                    elif req.get("drop_shm") == 1:
+                        read_shm_stream(drops, str(req.get("id", "")))
         if len(buf) > MAX_REQUEST_BYTES:
             raise OSError("Guest agent request line too long")
 

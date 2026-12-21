@@ -792,4 +792,16 @@ struct kosm_s_mesh_range {
 };
 KOSM_STATIC_ASSERT(sizeof(struct kosm_s_mesh_range) == 12, "s mesh range");
 
+/* KOSM_OP_VDEC_IMPORT (0x97): arg = plane (KOSM_VDEC_PLANE_Y / UV / BGRA).
+ * Imports a zero-copy decoded video IOSurface plane bound in the helper as a
+ * read-only KH_TEXTURE object and writes its Metal resource ID into values[id]. */
+struct kosm_vdec_import {
+   uint32_t hdr;
+   uint32_t id;               /* KH_TEXTURE object id */
+   uint32_t serial;           /* value slot serial */
+   uint32_t surface_id;       /* KOSM_SURFACE_OWN | (KOSM_VDEC_SURFACE_BASE + slot) */
+   uint32_t flags;            /* reserved, must be 0 */
+};
+KOSM_STATIC_ASSERT(sizeof(struct kosm_vdec_import) == 20, "vdec import");
+
 #endif /* KOSM_RECORDS_H */

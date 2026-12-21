@@ -9,7 +9,7 @@ use crate::server::Connection;
 use crate::snapshots::refuse_unless_stopped;
 use crate::store::{self, Machine};
 use crate::{
-    auto_snapshot, carry, control, duplicate, idle, lean, process, scan_exclusions, snapshots, throwaway, usb,
+    auto_snapshot, carry, duplicate, idle, lean, process, scan_exclusions, snapshots, throwaway, usb, vmm,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -209,12 +209,12 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
 
     let run_dir = store::run_folder(machines, id);
     let pid_file = run_dir.join(crate::agent::PID_FILE);
-    let Some(pid) = process::read_file(&pid_file).filter(process::is_running) else {
+    let Some(pid) = vmm::live_pid(&run_dir) else {
         return Err(fail(format!("{} is not running.", machine.name)));
     };
-    let qmp = run_dir.join("qmp.sock");
+    let ctrl = vmm::control_for_run_dir(&run_dir);
     if force {
-        let _ = control::talk(&qmp, Some("quit"));
+        let _ = ctrl.quit();
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && process::is_running(&pid) {
             std::thread::sleep(WAIT_POLL);
@@ -223,8 +223,7 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
             process::terminate(&pid);
         }
     } else {
-        control::talk(&qmp, Some("system_powerdown"))
-            .map_err(|e| fail(format!("Cannot ask {} to shut down: {e}", machine.name)))?;
+        ctrl.powerdown().map_err(|e| fail(format!("Cannot ask {} to shut down: {e}", machine.name)))?;
     }
     let deadline = Instant::now() + STOP_WAIT;
     while Instant::now() < deadline {
@@ -477,11 +476,10 @@ fn print_usb(devs: &[usb::UsbDevice], out: &mut dyn Write) -> Result<(), Problem
 }
 
 pub(crate) fn status_state_label(machines: &Path, machine: &Machine) -> MachineState {
-    let pid_file = store::run_folder(machines, &machine.id).join(crate::agent::PID_FILE);
-    let running = process::read_file(&pid_file).is_some_and(|p| process::is_running(&p));
+    let run_dir = store::run_folder(machines, &machine.id);
+    let running = vmm::live_pid(&run_dir).is_some();
     let state = if running {
-        let socket = store::run_folder(machines, &machine.id).join("qmp.sock");
-        match control::call(&socket, "query-status", None).ok().and_then(|v| v["running"].as_bool()) {
+        match vmm::control_for_run_dir(&run_dir).is_running().ok().flatten() {
             Some(true) => "running",
             Some(false) => "paused",
             None => "unresponsive",

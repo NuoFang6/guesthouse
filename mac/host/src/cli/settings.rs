@@ -50,9 +50,17 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     writeln!(out, "Name:            {}", machine.name)?;
     writeln!(out, "ID:              {}", machine.id)?;
     writeln!(out, "Kind:            {}", machine.kind)?;
+    writeln!(out, "VMM:             {}", machine.vmm.name())?;
     writeln!(out, "Cores:           {}", machine.cores)?;
     writeln!(out, "RAM:             {} MiB", machine.memory_mb)?;
     writeln!(out, "Disk flush:      {}", machine.disk_flush.name())?;
+    if machine.kind == crate::launch::LINUX {
+        writeln!(
+            out,
+            "System disk:     {}",
+            if machine.system_disk_virtio { "virtio-blk-iothread" } else { "nvme" }
+        )?;
+    }
     writeln!(out, "Network mode:    {}", machine.network.mode.name())?;
     if let Some(mac) = &machine.network.mac {
         writeln!(out, "MAC:             {mac}")?;
@@ -83,6 +91,7 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
         writeln!(out, "Share VirtIO-FS: {}", on_off(machine.shared_folder_virtiofs))?;
         if machine.shared_folder_virtiofs {
             writeln!(out, "Share project files: {}", on_off(machine.shared_folder_project_files))?;
+            writeln!(out, "Share cache lifetime: {} ms", machine.shared_folder_virtiofs_cache_ms)?;
         }
     }
     if let Some(rdp) = machine.remote_desktop {
@@ -197,6 +206,24 @@ pub fn set(
         }
         "share-project-files" => {
             store::set_share_project_files(machines, machine, parse_bool(value, key)?).map_err(fail)?;
+        }
+        "share-cache-ms" => {
+            let ms = value.parse::<u32>().map_err(|_| {
+                Problem::Usage(format!(
+                    "Setting `{key}` expects a whole number from 0 to {}.",
+                    store::MAX_VIRTIOFS_CACHE_MS
+                ))
+            })?;
+            store::set_share_cache_ms(machines, machine, ms).map_err(fail)?;
+        }
+        "vmm" => {
+            let pref = crate::vmm::VmmPreference::parse(value)
+                .ok_or_else(|| Problem::Usage("vmm expects auto, qemu, or guesthouse-vmm.".into()))?;
+            refuse_unless_stopped(machines, machine).map_err(fail)?;
+            store::set_vmm(machines, id, pref).map_err(fail)?;
+        }
+        "system-disk-virtio" => {
+            store::set_system_disk_virtio(machines, id, parse_bool(value, key)?).map_err(fail)?;
         }
         "share-read-only" => {
             let ro = parse_bool(value, key)?;

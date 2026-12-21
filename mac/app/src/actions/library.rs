@@ -49,11 +49,10 @@ pub fn handle_banner_action(app: &mut App, machine_id: &str, action_id: &str) {
                 );
             }
         }
-        // The run folder, with QEMU's log chosen: host.out and screen.log are beside it.
+        // The run folder, with the active VMM log chosen: host.out and screen.log are beside it.
         "show_run_folder" => {
             let run_dir = guesthouse_core::store::run_folder(&app.machines_dir(), machine_id);
-            let qemu_log = run_dir.join("qemu.log");
-            let shown = if qemu_log.is_file() { qemu_log } else { run_dir };
+            let shown = crate::app::activity::reveal_vm_log_path(&run_dir);
             app.shell.show_in_finder(&shown.display().to_string());
         }
         "show_graphics_log" => {

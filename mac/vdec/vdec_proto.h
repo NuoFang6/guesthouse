@@ -20,12 +20,22 @@ enum vdec_cmd {
 	 * as FRAME* then DONE (end of stream, or before a seek that keeps them). An older vdec
 	 * does not answer it, so a guest sends it only when the feature bit came back. */
 	VDEC_CMD_DRAIN = 5,
+	/* Only after VDEC_FEAT_IOSURFACE was granted: release a host surface handle (extra =
+	 * surface_handle) back to pvg-host's bounded vdec table and VideoToolbox's pool. */
+	VDEC_CMD_FREE_SURFACE = 6,
+	/* Only after VDEC_FEAT_IOSURFACE was granted: explicit CPU fallback readback for software
+	 * consumers (e.g. VA-API vaGetImage/vaDeriveImage); extra = surface_handle. Replies with
+	 * VDEC_RSP_FRAME (packed NV12 or P010) then VDEC_RSP_DONE. */
+	VDEC_CMD_READ_SURFACE = 7,
 
 	VDEC_RSP_OK = 0x81,
 	VDEC_RSP_FRAME = 0x82,
 	VDEC_RSP_DONE = 0x83,
 	VDEC_RSP_ERR = 0x84,
 	VDEC_RSP_LZ4 = 0x85,
+	/* Zero-copy decoded frame metadata (payload_len == sizeof(struct vdec_surface_meta) == 64).
+	 * Zero bytes of raw YUV cross QEMU or guest RAM; pixels stay in the host IOSurface. */
+	VDEC_RSP_SURFACE = 0x86,
 };
 
 /*
@@ -56,11 +66,26 @@ enum vdec_cmd {
  * this one. An older vdec ignores the bit and answers pts 0 without the feature. */
 #define VDEC_OPEN_RESET 0x4u
 #define VDEC_FEAT_RESET 0x4u
+/* Zero-copy IOSurface output mode: VideoToolbox decodes directly into a hardware-backed IOSurface
+ * transferred via Mach port to guesthouse-pvg-host, returning only a 64-byte vdec_surface_meta
+ * reply (VDEC_RSP_SURFACE). Granted only when guesthouse-vdec is connected to pvg-host's vdec
+ * Mach service. */
+#define VDEC_OPEN_IOSURFACE 0x8u
+#define VDEC_FLAG_IOSURFACE VDEC_OPEN_IOSURFACE
+#define VDEC_FEAT_IOSURFACE 0x8u
+/* Request 10-bit P010 ('P010' / kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) output for
+ * HEVC Main10 streams in IOSurface mode. */
+#define VDEC_OPEN_10BIT 0x10u
+#define VDEC_FEAT_10BIT 0x10u
 /* ERR.extra: 1 OPEN without a free session or with an unknown codec, 2 unknown session, 3 the
- * access unit was not decoded, 4 unknown command, and with VDEC_ERR_TOO_LARGE the parameter sets
- * ask for a picture beyond VDEC_MAX_SIDE or beyond what the connection's decoders may hold. */
+ * access unit was not decoded, 4 unknown command, 5 picture beyond VDEC_MAX_SIDE or budget,
+ * 6 host surface table full (back-pressure: guest must release surfaces via FREE_SURFACE). */
 #define VDEC_ERR_TOO_LARGE 5u
+#define VDEC_ERR_BACKPRESSURE 6u
 #define VDEC_MAX_SIDE 8192u
+/* FourCC codes matching Linux DRM_FORMAT_NV12 and DRM_FORMAT_P010. */
+#define VDEC_FOURCC_NV12 0x3231564eu /* 'NV12' */
+#define VDEC_FOURCC_P010 0x30313050u /* 'P010' */
 /* Optional OPEN payload: Annex B sequence header (VPS, SPS and PPS).
  * Up to four sets per kind, including at most four start-code bytes each. */
 #define VDEC_PS_COUNT 4u
@@ -79,5 +104,27 @@ struct vdec_msg_hdr {
 	uint32_t h;
 	uint32_t extra;
 };
+
+/* 64-byte zero-copy frame metadata payload of VDEC_RSP_SURFACE. */
+struct vdec_surface_meta {
+	uint64_t frame_id;       /* monotonic per-session frame counter */
+	uint64_t pts;            /* presentation timestamp (matches DECODE pts) */
+	uint32_t surface_handle; /* host surface handle (KOSM_SURFACE_OWN | slot) */
+	uint32_t width;          /* picture width in pixels */
+	uint32_t height;         /* picture height in pixels */
+	uint32_t fourcc;         /* VDEC_FOURCC_NV12 or VDEC_FOURCC_P010 */
+	uint32_t status;         /* 0 = ok, nonzero = error */
+	uint32_t flags;          /* bit 0: full range; bit 1: 10-bit */
+	uint32_t y_stride;       /* plane 0 bytes per row in host IOSurface */
+	uint32_t uv_stride;      /* plane 1 bytes per row in host IOSurface */
+	uint32_t crop_w;         /* visible width */
+	uint32_t crop_h;         /* visible height */
+	uint32_t iosurface_id;   /* host IOSurfaceID (diagnostic / cache key) */
+	uint32_t reserved;       /* 0 */
+};
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct vdec_surface_meta) == 64, "vdec_surface_meta must be 64 bytes");
+#endif
 
 #endif

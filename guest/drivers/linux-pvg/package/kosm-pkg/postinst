@@ -1,10 +1,8 @@
 #!/bin/sh
-# cma= on the kernel's command line, or its size anew for the guest's memory;
 # Chromium's start script told of chromium-flags; FEX told of Kosmodrom's
 # driver for the x86-64 programs it runs.
 set -e
 [ "$1" = configure ] || exit 0
-/usr/lib/kosm-mesa/cma on || echo "kosm-mesa: cma= not set" >&2
 /usr/lib/kosm-mesa/chromium on || echo "kosm-mesa: Chromium's flags not set" >&2
 /usr/lib/kosm-mesa/fex on || echo "kosm-mesa: FEX's rule not set" >&2
 exit 0

@@ -62,6 +62,14 @@ fn slot_reallocation_tracks_format_as_well_as_size() {
 }
 
 #[test]
+fn zero_copy_env_default_on_and_opt_out() {
+    assert!(zero_copy_scanout_from_env(None));
+    assert!(zero_copy_scanout_from_env(Some("1")));
+    assert!(zero_copy_scanout_from_env(Some("")));
+    assert!(!zero_copy_scanout_from_env(Some("0")));
+}
+
+#[test]
 fn the_status_line_has_every_count() {
     let counts = Counts::default();
     counts.readers.store(2, Ordering::Relaxed);
@@ -74,10 +82,28 @@ fn the_status_line_has_every_count() {
         (own::OWN | 2, FORMAT_RGHA),
         (own::OWN | 3, FORMAT_L10R),
     ] {
-        note_copied(&counts, &copied, 0, ShownSurface { mapping, width: 64, height: 32, pitch: 512 }, format);
+        note_copied(
+            &counts,
+            &copied,
+            0,
+            ShownSurface { mapping, width: 64, height: 32, pitch: 512 },
+            format,
+            125_000,
+        );
     }
+    note_zero_copy(
+        &counts,
+        &copied,
+        0,
+        ShownSurface { mapping: own::OWN | 4, width: 64, height: 32, pitch: 512 },
+    );
+    counts.zero_copy_fallbacks.fetch_add(1, Ordering::Relaxed);
     assert_eq!(
         counts.line(),
-        " readers 2 published 3 skipped 2 dropped 0 failed 0 kosm off shown 0 refused 0 cursor 0 owned_copies 3 mapped_copies 1 owned_fp16_copies 1 owned_pq_copies 1"
+        " readers 2 published 3 skipped 2 dropped 0 failed 0 kosm off shown 0 refused 0 cursor 0 owned_copies 3 mapped_copies 1 owned_fp16_copies 1 owned_pq_copies 1 zero_copy_frames 1 blit_frames 4 zero_copy_fallbacks 1"
+    );
+    assert_eq!(
+        counts.copy_stats_line(),
+        "ok blits 4 blit_ns 500000 zero_copy_frames 1 blit_frames 4 zero_copy_fallbacks 1"
     );
 }

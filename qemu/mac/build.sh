@@ -5,7 +5,7 @@
 # builds only what the Mac host needs: qemu-system-aarch64 on Hypervisor.framework, with CoreAudio
 # for a machine's sound, and the arm64 firmware. It writes them into a helpers folder laid out as mac/nightly.sh --helpers takes it:
 #
-#   qemu-system-aarch64   with the pvg-fwd device; goes to Contents/Helpers
+#   qemu-system-aarch64   with pvg-fwd and kosm-bus-pci; goes to Contents/Helpers
 #   guesthouse-fsd        sandboxed Linux folder service (omit with QEMU_VIRTIOFS=disabled)
 #   Frameworks/           the libraries it links that macOS doesn't have, found through its rpaths
 #                         both in the app (../Frameworks) and in this folder (Frameworks)
@@ -24,6 +24,8 @@
 # which QEMU's build fetches at the commit QEMU pins. QEMU_SLIRP=disabled builds without a network.
 # The work folder takes about 700 MB. Set QEMU_LIBUSB=enabled|disabled|auto (default: auto when
 # pkg-config finds libusb-1.0) for host USB passthrough, and --enable-tpm is always on for vTPM.
+# Set KOSM_BUS_HOST_LIB=/path/to/libkosm_bus_host.a to reuse a prebuilt Kosm-Bus host archive
+# instead of running cargo, or QEMU_KOSM_BUS=disabled to build without kosm-bus-pci.
 set -eu
 
 # QEMU v11.2.0 (2026-12-16), which all 24 Mac host patches apply cleanly on.
@@ -49,6 +51,11 @@ virtiofs=${QEMU_VIRTIOFS:-enabled}
 case "$virtiofs" in
     enabled|disabled) ;;
     *) echo "build.sh: unknown QEMU_VIRTIOFS=$virtiofs (want enabled|disabled)" >&2; exit 2 ;;
+esac
+kosm_bus=${QEMU_KOSM_BUS:-enabled}
+case "$kosm_bus" in
+    enabled|disabled) ;;
+    *) echo "build.sh: unknown QEMU_KOSM_BUS=$kosm_bus (want enabled|disabled)" >&2; exit 2 ;;
 esac
 [ "$(uname -s)" = Darwin ] || { echo "build.sh: QEMU for the Mac host builds on a Mac" >&2; exit 1; }
 for tool in git python3 ninja pkg-config xcrun; do
@@ -91,7 +98,9 @@ for patch in "$here"/patches/*.patch; do
 done
 if [ "$virtiofs" = enabled ]; then
     echo "adding experimental guesthouse-fs-pci"
-    cp "$here/virtiofs/guesthouse-fs.c" "$here/virtiofs/wire.h" "$src/hw/virtio/"
+    cp "$here/virtiofs/guesthouse-fs.c" "$here/virtiofs/guesthouse-fs-io.h" \
+       "$here/virtiofs/guesthouse-fs-watch.c" "$here/virtiofs/guesthouse-fs-watch.h" \
+       "$here/virtiofs/wire.h" "$src/hw/virtio/"
     # Register with the PCI source set on this QEMU pin.
     python3 - "$src/hw/virtio/meson.build" <<'PY'
 from pathlib import Path
@@ -102,8 +111,54 @@ source = meson.read_text()
 anchor = "system_virtio_ss.add_all(when: 'CONFIG_VIRTIO_PCI', if_true: virtio_pci_ss)"
 if source.count(anchor) != 1:
     sys.exit(f"build.sh: expected exactly one {anchor} in {meson}")
-meson.write_text(source.replace(anchor, "virtio_pci_ss.add(files('guesthouse-fs.c'))\n" + anchor))
+add_line = "virtio_pci_ss.add(files('guesthouse-fs.c', 'guesthouse-fs-watch.c'), dependency('appleframeworks', modules: 'CoreServices'))\n"
+meson.write_text(source.replace(anchor, add_line + anchor))
 PY
+fi
+
+# --- Kosm-Bus host engine ----------------------------------------------------------------------
+kosm_bus_cflags=""
+kosm_bus_ldflags=""
+if [ "$kosm_bus" = enabled ]; then
+    kosm_bus_host_inc=$repo/mac/kosm-bus-host/include
+    kosm_bus_proto_inc=$repo/shared/kosm-bus-proto/include
+    [ -f "$kosm_bus_host_inc/kosm_bus_host.h" ] \
+        || { echo "build.sh: missing $kosm_bus_host_inc/kosm_bus_host.h" >&2; exit 1; }
+    [ -f "$kosm_bus_proto_inc/kosm_bus_proto.h" ] \
+        || { echo "build.sh: missing $kosm_bus_proto_inc/kosm_bus_proto.h" >&2; exit 1; }
+    if [ -n "${KOSM_BUS_HOST_LIB:-}" ]; then
+        [ -f "$KOSM_BUS_HOST_LIB" ] \
+            || { echo "build.sh: KOSM_BUS_HOST_LIB not found: $KOSM_BUS_HOST_LIB" >&2; exit 1; }
+        kosm_bus_lib="$(cd "$(dirname "$KOSM_BUS_HOST_LIB")" && pwd)/$(basename "$KOSM_BUS_HOST_LIB")"
+        echo "using prebuilt libkosm_bus_host.a: $kosm_bus_lib"
+    else
+        case ":$PATH:" in
+            *":$HOME/.cargo/bin:"*) ;;
+            *) [ -d "$HOME/.cargo/bin" ] && PATH="$HOME/.cargo/bin:$PATH" ;;
+        esac
+        command -v cargo >/dev/null \
+            || { echo "build.sh: cargo is missing (install Rust or set KOSM_BUS_HOST_LIB)" >&2; exit 1; }
+        echo "building libkosm_bus_host.a"
+        (
+            cd "$repo"
+            MACOSX_DEPLOYMENT_TARGET=27.0 cargo build --locked --release \
+                -p guesthouse-kosm-bus-host --lib
+        )
+        cargo_target_dir=${CARGO_TARGET_DIR:-$repo/target}
+        case "$cargo_target_dir" in
+            /*) ;;
+            *) cargo_target_dir=$PWD/$cargo_target_dir ;;
+        esac
+        if [ -n "${CARGO_BUILD_TARGET:-}" ]; then
+            kosm_bus_lib=$cargo_target_dir/$CARGO_BUILD_TARGET/release/libkosm_bus_host.a
+        else
+            kosm_bus_lib=$cargo_target_dir/release/libkosm_bus_host.a
+        fi
+        [ -f "$kosm_bus_lib" ] \
+            || { echo "build.sh: expected $kosm_bus_lib after cargo build" >&2; exit 1; }
+    fi
+    kosm_bus_cflags=" -I$kosm_bus_host_inc -I$kosm_bus_proto_inc"
+    kosm_bus_ldflags=" $kosm_bus_lib -Wl,-framework,CoreServices -Wl,-framework,CoreFoundation -Wl,-framework,AudioToolbox -Wl,-framework,CoreAudio"
 fi
 
 # --- Configure ---------------------------------------------------------------------------------
@@ -141,8 +196,8 @@ mkdir -p "$build"
         --enable-hmp \
         --enable-coreaudio --audio-drv-list=coreaudio \
         --disable-docs --disable-werror --disable-rust --disable-guest-agent --disable-tools \
-        "--extra-cflags=-mmacosx-version-min=27.0 -ffile-prefix-map=$src=qemu -ffile-prefix-map=$build=build" \
-        --extra-ldflags=-mmacosx-version-min=27.0
+        "--extra-cflags=-mmacosx-version-min=27.0 -ffile-prefix-map=$src=qemu -ffile-prefix-map=$build=build${kosm_bus_cflags}" \
+        "--extra-ldflags=-mmacosx-version-min=27.0${kosm_bus_ldflags}"
 ) >"$work/configure.log" 2>&1 || { tail -n 40 "$work/configure.log" >&2; exit 1; }
 echo "configured, in $build:"
 grep -E '^ +(HVF support|slirp support|virtfs support|vmnet support|tpm support|libusb support|fdt support|CoreAudio support|Audio drivers) +:' "$work/configure.log" || true
@@ -153,6 +208,10 @@ ninja -C "$build" qemu-system-aarch64 pc-bios/edk2-aarch64-code.fd pc-bios/edk2-
     >"$work/build.log" 2>&1 || { tail -n 40 "$work/build.log" >&2; exit 1; }
 "$build/qemu-system-aarch64" -device help | grep -q '"pvg-fwd"' \
     || { echo "build.sh: the build has no pvg-fwd device" >&2; exit 1; }
+if [ "$kosm_bus" = enabled ]; then
+    "$build/qemu-system-aarch64" -device help | grep -q '"kosm-bus-pci"' \
+        || { echo "build.sh: the build has no kosm-bus-pci device" >&2; exit 1; }
+fi
 "$build/qemu-system-aarch64" -device help | grep -q '"guesthouse-usb-mic"' \
     || { echo "build.sh: the build has no guesthouse-usb-mic device" >&2; exit 1; }
 "$build/qemu-system-aarch64" -device help | grep -q '"guesthouse-usb-camera"' \
@@ -256,6 +315,10 @@ left=$(otool -L "$helpers/qemu-system-aarch64" "$frameworks"/* 2>/dev/null | awk
 [ -z "$left" ] || { echo "build.sh: still pointing outside the folder: $left" >&2; exit 1; }
 "$helpers/qemu-system-aarch64" -device help | grep -q '"pvg-fwd"' \
     || { echo "build.sh: the copy in the helpers folder doesn't run" >&2; exit 1; }
+if [ "$kosm_bus" = enabled ]; then
+    "$helpers/qemu-system-aarch64" -device help | grep -q '"kosm-bus-pci"' \
+        || { echo "build.sh: the copy in the helpers folder has no kosm-bus-pci device" >&2; exit 1; }
+fi
 
 # --- Resources/qemu ----------------------------------------------------------------------------
 # The firmware, and what a binary copy owes its users: the licences and where the source is.
@@ -283,6 +346,9 @@ done <"$work/copied.txt"
     echo "The patches and the script that built it are in qemu/mac/ of Guesthouse's source."
     if [ "$virtiofs" = enabled ]; then
         echo "The experimental guesthouse-fs-pci device and guesthouse-fsd come from qemu/mac/virtiofs/."
+    fi
+    if [ "$kosm_bus" = enabled ]; then
+        echo "The kosm-bus-pci device links statically against libkosm_bus_host.a from mac/kosm-bus-host/."
     fi
     echo "edk2-aarch64-code.fd and edk2-aarch64-vars.fd are QEMU's edk2 firmware from that tree,"
     echo "under the licences in licences/edk2-licenses.txt."

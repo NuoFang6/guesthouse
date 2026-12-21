@@ -35,9 +35,11 @@
 mod clone;
 mod running;
 
+#[cfg(test)]
 use crate::agent::PID_FILE;
 use crate::driver_version;
 use crate::install::state::{self as install_state, Phase};
+#[cfg(test)]
 use crate::process;
 use crate::store::{self, Machine};
 pub use clone::private_bytes;
@@ -497,8 +499,8 @@ pub(crate) fn refuse_unless_stopped(machines: &Path, machine: &Machine) -> Resul
 }
 
 fn refuse_running(machines: &Path, machine: &Machine) -> Result<(), String> {
-    let pid_file = store::run_folder(machines, &machine.id).join(PID_FILE);
-    if process::read_file(&pid_file).is_some_and(|pid| process::is_running(&pid)) {
+    let run_dir = store::run_folder(machines, &machine.id);
+    if crate::vmm::live_pid(&run_dir).is_some() {
         return Err(format!("Shut {} down first.", machine.name));
     }
     Ok(())

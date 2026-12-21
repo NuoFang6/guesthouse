@@ -48,9 +48,10 @@ static NTSTATUS check_ids(RUXNWDDM_ADAPTER *a)
 	return STATUS_SUCCESS;
 }
 
-// Translated PCI memory descriptors follow the implemented BARs in order,
-// and only BAR 4 is implemented; an expansion ROM may follow it. An MSI
-// capability is represented by one interrupt descriptor.
+// Translated PCI memory descriptors follow the implemented BARs in order.
+// Match BAR 4 by its exact 32 KiB size (KOSM_BAR_BYTES) so an optional
+// BAR 2 host-memory window or expansion ROM is skipped. An MSI capability
+// is represented by one interrupt descriptor.
 static void find_resources(RUXNWDDM_ADAPTER *a)
 {
 	PCM_RESOURCE_LIST list = a->device_info.TranslatedResourceList;
@@ -68,7 +69,7 @@ static void find_resources(RUXNWDDM_ADAPTER *a)
 
 		switch (d->Type) {
 		case CmResourceTypeMemory:
-			if (memory_seen == 0) {
+			if (!a->kosm_length && d->u.Memory.Length == KOSM_BAR_BYTES) {
 				a->kosm_phys = d->u.Memory.Start;
 				a->kosm_length = d->u.Memory.Length;
 			}

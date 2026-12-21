@@ -469,20 +469,37 @@ fn firmware_is_looked_for_beside_the_apps_qemu_then_the_bundle_the_environment_a
     assert_eq!(
         dirs,
         [
+            app.join("Resources/firmware"),
+            app.join("Resources/qemu"),
             app.join("share/qemu"),
             app.join("Helpers/pc-bios"),
-            app.join("Resources/qemu"),
             env.clone(),
             PathBuf::from(HOMEBREW_FIRMWARE),
         ],
-        "the bundle's Resources once, Homebrew last"
+        "standalone Resources/firmware before Resources/qemu, Homebrew last"
+    );
+    // Without QEMU, the app bundle still checks Resources/firmware before Resources/qemu.
+    let native_only = firmware_dirs(None, Some(&exe), Some(env.clone()), None);
+    assert_eq!(
+        native_only,
+        [
+            app.join("Resources/firmware"),
+            app.join("Resources/qemu"),
+            env.clone(),
+            PathBuf::from(HOMEBREW_FIRMWARE),
+        ]
     );
     // A QEMU from a prefix (Homebrew's, or one built by hand) has its own share/qemu first.
     let brew = firmware_dirs(Some(Path::new("/opt/homebrew/bin/qemu-system-aarch64")), None, None, None);
     assert_eq!(
         brew,
-        ["/opt/homebrew/share/qemu", "/opt/homebrew/bin/pc-bios", "/opt/homebrew/Resources/qemu"]
-            .map(PathBuf::from),
+        [
+            "/opt/homebrew/share/qemu",
+            "/opt/homebrew/bin/pc-bios",
+            "/opt/homebrew/Resources/firmware",
+            "/opt/homebrew/Resources/qemu",
+        ]
+        .map(PathBuf::from),
         "Homebrew's folder once"
     );
 
@@ -490,13 +507,13 @@ fn firmware_is_looked_for_beside_the_apps_qemu_then_the_bundle_the_environment_a
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join(name), b"fd").unwrap();
     };
-    let looked = [app.join("Resources/qemu"), env.clone()];
+    let looked = [app.join("Resources/firmware"), app.join("Resources/qemu"), env.clone()];
     let missing = find_firmware_files(&looked).unwrap_err();
     assert!(
         missing.contains("edk2-aarch64-code.fd") && missing.contains(&env.display().to_string()),
         "{missing}"
     );
-    // A folder with only the code is passed over; QEMU's own name for the variables counts.
+    // A folder with only the code is passed over; edk2-arm-vars.fd counts.
     file(&app.join("Resources/qemu"), "edk2-aarch64-code.fd");
     file(&env, "edk2-aarch64-code.fd");
     file(&env, "edk2-arm-vars.fd");
@@ -504,12 +521,20 @@ fn firmware_is_looked_for_beside_the_apps_qemu_then_the_bundle_the_environment_a
         find_firmware_files(&looked).unwrap(),
         (env.join("edk2-aarch64-code.fd"), env.join("edk2-arm-vars.fd"))
     );
-    // The bundle's, once complete, comes first.
+    // Resources/qemu serves as fallback when Resources/firmware is absent.
     file(&app.join("Resources/qemu"), "edk2-aarch64-vars.fd");
-    let bundle = app.join("Resources/qemu");
+    let legacy = app.join("Resources/qemu");
     assert_eq!(
         find_firmware_files(&looked).unwrap(),
-        (bundle.join("edk2-aarch64-code.fd"), bundle.join("edk2-aarch64-vars.fd"))
+        (legacy.join("edk2-aarch64-code.fd"), legacy.join("edk2-aarch64-vars.fd"))
+    );
+    // Standalone Resources/firmware takes precedence over Resources/qemu once complete.
+    file(&app.join("Resources/firmware"), "edk2-aarch64-code.fd");
+    file(&app.join("Resources/firmware"), "edk2-arm-vars.fd");
+    let standalone = app.join("Resources/firmware");
+    assert_eq!(
+        find_firmware_files(&looked).unwrap(),
+        (standalone.join("edk2-aarch64-code.fd"), standalone.join("edk2-arm-vars.fd"))
     );
 }
 

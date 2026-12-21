@@ -305,15 +305,17 @@ mod tests {
     }
 
     #[test]
-    fn large_mtu_is_opt_in_for_linux_nat() {
+    fn large_mtu_defaults_on_for_linux_nat_with_explicit_opt_out() {
         let root = scratch();
         let machines = root.0.join("Machines");
         for (id, kind, extra, enabled) in [
-            ("default", "linux", "", false),
+            ("default", "linux", "", true),
             ("on", "linux", r#", "large_mtu": true"#, true),
             ("off", "linux", r#", "large_mtu": false"#, false),
             ("none", "linux", r#", "large_mtu": true, "network": {"mode": "none"}"#, false),
+            ("bridged", "linux", r#", "network": {"mode": "bridged", "bridge_interface": "en0"}"#, false),
             ("win", "windows", r#", "large_mtu": true"#, false),
+            ("win-default", "windows", "", false),
         ] {
             let dir = machines.join(id);
             fs::create_dir_all(&dir).unwrap();

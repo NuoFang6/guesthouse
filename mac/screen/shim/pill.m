@@ -226,6 +226,8 @@
     [self invalidateTimers];
     self.hidden = YES;
     if (_soundPanel && !_soundPanel.hidden) [self toggleSound:nil];
+    if ([self.superview isKindOfClass:[GHScreenView class]])
+        [(GHScreenView *)self.superview refreshDirectDisplaySnapshot];
 }
 
 - (BOOL)inRevealArea:(NSPoint)p {
@@ -248,7 +250,11 @@
         NSWindow *win = s.window;
         if (!win.keyWindow || win.attachedSheet || NSEvent.pressedMouseButtons != 0 || s.pointerTaken) return;
         NSPoint location = [s.superview convertPoint:win.mouseLocationOutsideOfEventStream fromView:nil];
-        if ([s inRevealArea:location]) s.hidden = NO;
+        if ([s inRevealArea:location]) {
+            s.hidden = NO;
+            if ([s.superview isKindOfClass:[GHScreenView class]])
+                [(GHScreenView *)s.superview refreshDirectDisplaySnapshot];
+        }
     }];
 }
 
@@ -330,6 +336,8 @@
     [_boltBtn setSymbol:_card.hidden ? @"bolt" : @"bolt.fill" pointSize:12.5];
     if (_cb.on_resources_visible) _cb.on_resources_visible(_cb.ctx, !_card.hidden);
     [self layoutPanels];
+    if ([self.superview isKindOfClass:[GHScreenView class]])
+        [(GHScreenView *)self.superview refreshDirectDisplaySnapshot];
 }
 
 - (void)setReadings:(NSArray<NSString *> *)values fps:(int)fps { [_card setReadings:values fps:fps]; }
@@ -340,6 +348,8 @@
     if (!_soundPanel.hidden) [self setOutputLevel:-1 muted:NO notice:nil];
     [self layoutPanels];
     if (_cb.on_volume_panel) _cb.on_volume_panel(_cb.ctx, !_soundPanel.hidden);
+    if ([self.superview isKindOfClass:[GHScreenView class]])
+        [(GHScreenView *)self.superview refreshDirectDisplaySnapshot];
 }
 
 - (void)setOutputLevel:(int)level muted:(BOOL)muted notice:(NSString *)notice {

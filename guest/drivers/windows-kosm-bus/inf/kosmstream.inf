@@ -1,0 +1,56 @@
+; SPDX-License-Identifier: GPL-2.0-only OR MIT
+;
+; kosmstream.inf: installs kosmstream.sys (multiplexed Win32 stream devices
+; \\.\KosmAgent, \\.\KosmClipboard, \\.\KosmDrop, \\.\KosmVdec, \\.\KosmApps)
+; on child PDO KOSMBUS\STREAM.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ruxn%
+CatalogFile = kosmbus.cat
+DriverVer   = 12/19/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+kosmstream.sys = 1
+
+[Manufacturer]
+%ruxn% = ruxn, NTarm64
+
+[ruxn.NTarm64]
+%KosmStreamDesc% = KosmStream_Install, KOSMBUS\STREAM
+
+[KosmStream_Install.NT]
+CopyFiles = KosmStream_CopyFiles
+
+[KosmStream_CopyFiles]
+kosmstream.sys
+
+[KosmStream_Install.NT.Services]
+AddService = kosmstream, 0x00000002, KosmStream_Service
+
+[KosmStream_Service]
+DisplayName   = %KosmStreamDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\kosmstream.sys
+
+[KosmStream_Install.NT.Wdf]
+KmdfService = kosmstream, KosmStream_WdfSect
+
+[KosmStream_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ruxn           = "ruxn"
+KosmStreamDesc = "Guesthouse Kosm-Bus Multiplexed Stream Controller"
+DiskName       = "Guesthouse Kosm-Bus Driver Disk"

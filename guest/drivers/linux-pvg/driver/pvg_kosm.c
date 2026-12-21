@@ -248,7 +248,8 @@ static bool kosm_reap_ready(struct pvg_kosm *kosm)
 				container_of(entry, struct pvg_kosm_region, reap);
 
 			if (region->ctx->epoch != epoch ||
-			    kosm_kctx_free_done(region->ctx) >= region->free_seq ||
+			    (region->free_seq != U32_MAX &&
+			     kosm_kctx_free_done(region->ctx) >= region->free_seq) ||
 			    kosm_kctx_closed(region->ctx)) {
 				ready = true;
 				break;
@@ -303,6 +304,44 @@ static irqreturn_t pvg_kosm_irq(int irq, void *data)
 /* ------------------------------------------------------------------------ */
 /* The reaper, and the time limit of exported fences. */
 
+/* Retry K_CTX_CLOSE records whose initial ring write returned -EBUSY. */
+static void kosm_retry_closes(struct pvg_kosm *kosm)
+{
+	LIST_HEAD(batch);
+	LIST_HEAD(retry);
+	struct pvg_kosm_ctx *ctx, *next;
+	unsigned long flags;
+
+	spin_lock_irqsave(&kosm->reap_lock, flags);
+	list_splice_init(&kosm->pending_close, &batch);
+	spin_unlock_irqrestore(&kosm->reap_lock, flags);
+
+	list_for_each_entry_safe(ctx, next, &batch, close_link) {
+		struct kosm_k_ctx_close record = {
+			.hdr = KOSM_HDR(KOSM_OP_K_CTX_CLOSE, KOSM_WORDS(record), ctx->index),
+			.open_serial = ctx->open_serial,
+		};
+
+		list_del_init(&ctx->close_link);
+		if (kosm_ctx_gone(ctx)) {
+			kosm_reap_add(kosm, &ctx->reap);
+			continue;
+		}
+		WRITE_ONCE(kosm->kb->ctx_wait[ctx->index], KOSM_WAIT_CLOSE);
+		if (!kosm_kring_put_for(kosm, ctx->epoch, &record, sizeof(record), NULL) ||
+		    kosm_ctx_gone(ctx))
+			kosm_reap_add(kosm, &ctx->reap);
+		else
+			list_add_tail(&ctx->close_link, &retry);
+	}
+
+	if (!list_empty(&retry)) {
+		spin_lock_irqsave(&kosm->reap_lock, flags);
+		list_splice_tail(&retry, &kosm->pending_close);
+		spin_unlock_irqrestore(&kosm->reap_lock, flags);
+	}
+}
+
 /*
  * The reaper: drops the helper's hold on regions and contexts it has let go
  * (its answers in kosm_kernel_ctx), or on everything once it has gone.
@@ -310,11 +349,14 @@ static irqreturn_t pvg_kosm_irq(int irq, void *data)
 static void kosm_reap(struct work_struct *work)
 {
 	struct pvg_kosm *kosm = container_of(to_delayed_work(work), struct pvg_kosm, reap_work);
-	bool gone = kosm_helper_gone(kosm);
+	bool gone;
 	LIST_HEAD(done);
 	struct list_head *pos, *next;
 	unsigned long flags;
 	bool left;
+
+	kosm_retry_closes(kosm);
+	gone = kosm_helper_gone(kosm);
 
 	spin_lock_irqsave(&kosm->reap_lock, flags);
 	list_for_each_safe(pos, next, &kosm->reap) {
@@ -333,13 +375,22 @@ static void kosm_reap(struct work_struct *work)
 			/* A closed context's frees are all done: the helper answers
 			 * closed only after it let every region go. */
 			let_go = kosm_ctx_gone(region->ctx) ||
-				 kosm_kctx_free_done(region->ctx) >= region->free_seq ||
+				 (region->free_seq != U32_MAX &&
+				  kosm_kctx_free_done(region->ctx) >= region->free_seq) ||
 				 kosm_kctx_closed(region->ctx);
 		}
-		if (let_go)
+		if (let_go) {
+			if (entry->kind == KOSM_REAP_REGION) {
+				struct pvg_kosm_region *region =
+					container_of(entry, struct pvg_kosm_region, reap);
+
+				kosm_count(kosm, &kosm->counts.reaping_regions, -1);
+				kosm_count(kosm, &kosm->counts.reaping_bytes, -(s64)region->size);
+			}
 			list_move_tail(pos, &done);
+		}
 	}
-	left = !list_empty(&kosm->reap);
+	left = !list_empty(&kosm->reap) || !list_empty(&kosm->pending_close);
 	spin_unlock_irqrestore(&kosm->reap_lock, flags);
 
 	list_for_each_safe(pos, next, &done) {
@@ -371,16 +422,39 @@ void kosm_reap_add(struct pvg_kosm *kosm, struct kosm_reap *entry)
 	unsigned long flags;
 
 	spin_lock_irqsave(&kosm->reap_lock, flags);
+	if (entry->kind == KOSM_REAP_REGION) {
+		struct pvg_kosm_region *region =
+			container_of(entry, struct pvg_kosm_region, reap);
+
+		kosm_count(kosm, &kosm->counts.reaping_regions, 1);
+		kosm_count(kosm, &kosm->counts.reaping_bytes, region->size);
+	}
 	list_add_tail(&entry->link, &kosm->reap);
 	spin_unlock_irqrestore(&kosm->reap_lock, flags);
 	schedule_delayed_work(&kosm->reap_work, msecs_to_jiffies(KOSM_REAP_MS));
 }
 
-/* Exported fences have a time limit. */
+void kosm_close_retry_add(struct pvg_kosm *kosm, struct pvg_kosm_ctx *ctx)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&kosm->reap_lock, flags);
+	list_add_tail(&ctx->close_link, &kosm->pending_close);
+	spin_unlock_irqrestore(&kosm->reap_lock, flags);
+	schedule_delayed_work(&kosm->reap_work, msecs_to_jiffies(KOSM_REAP_MS));
+}
+
+/* Exported fences have a time limit (default 180 s so cold Metal shader
+ * compiles after a macOS update or on a new map do not falsely trip DEVICE_LOST). */
+static unsigned int kosm_fence_limit_ms = 180000;
+module_param_named(fence_limit_ms, kosm_fence_limit_ms, uint, 0644);
+MODULE_PARM_DESC(fence_limit_ms, "Exported fence timeout in ms (default 180000)");
+
 static void kosm_fence_limit(struct work_struct *work)
 {
 	struct pvg_kosm *kosm = container_of(to_delayed_work(work), struct pvg_kosm, fence_work);
-	unsigned long flags, limit = msecs_to_jiffies(KOSM_FENCE_LIMIT_MS);
+	unsigned int limit_ms = max(READ_ONCE(kosm_fence_limit_ms), 1000u);
+	unsigned long flags, limit = msecs_to_jiffies(limit_ms);
 	bool any = false;
 	unsigned int i;
 
@@ -530,6 +604,7 @@ static void kosm_restart(struct work_struct *work)
 		pvg_kosm_display_reset(kosm);
 		WRITE_ONCE(kosm->show_wait, kosm->display && (features & KOSM_FEATURE_SHOW_WAIT));
 		WRITE_ONCE(kosm->queue_wait_ctx, (features & KOSM_FEATURE_QUEUE_WAIT_CTX) != 0);
+		pvg_kosm_hostmem_refresh(kosm, features);
 		WRITE_ONCE(kosm->irq_armed, irq_armed);
 		smp_store_release(&kosm->gone, false);
 		if (irq_armed) {
@@ -610,6 +685,7 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 	spin_lock_init(&kosm->ctx_lock);
 	spin_lock_init(&kosm->reap_lock);
 	INIT_LIST_HEAD(&kosm->reap);
+	INIT_LIST_HEAD(&kosm->pending_close);
 	INIT_DELAYED_WORK(&kosm->reap_work, kosm_reap);
 	INIT_DELAYED_WORK(&kosm->fence_work, kosm_fence_limit);
 	INIT_WORK(&kosm->doorbell_work, kosm_doorbell_work);
@@ -640,6 +716,7 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 		(READ_ONCE(kosm->dev->caps.features) & KOSM_FEATURE_QUEUE_WAIT_CTX) != 0;
 	pvg_kosm_display_init(kosm);
 	pvg_kosm_surfaces_init(kosm);
+	pvg_kosm_hostmem_init(kosm);
 	if (READ_ONCE(kosm->dev->caps.features) & KOSM_FEATURE_IRQ_ARMED) {
 		WRITE_ONCE(kosm->irq_armed, true);
 		smp_store_release(&kosm->kb->irq_state, KOSM_IRQ_ARMED);
@@ -841,6 +918,17 @@ void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg)
 		   (u64)atomic64_read(&kosm->counts.pieces),
 		   (u64)atomic64_read(&kosm->counts.piece_regions),
 		   (u64)atomic64_read(&kosm->counts.piece_fails));
+	seq_printf(m, "kosm: regions_now %llu reaping_regions %llu reaping_bytes %llu\n",
+		   (u64)atomic64_read(&kosm->counts.regions_now),
+		   (u64)atomic64_read(&kosm->counts.reaping_regions),
+		   (u64)atomic64_read(&kosm->counts.reaping_bytes));
+	seq_printf(m, "kosm: hostmem %s size %llu hostmem_bytes %llu hostmem_chunks %llu/%u hostmem_fallbacks %llu\n",
+		   pvg_kosm_hostmem_enabled(kosm) ? "on" : "off",
+		   kosm->hostmem_size,
+		   (u64)atomic64_read(&kosm->counts.hostmem_bytes),
+		   (u64)atomic64_read(&kosm->counts.hostmem_chunks),
+		   kosm->hostmem_total_chunks,
+		   (u64)atomic64_read(&kosm->counts.hostmem_fallbacks));
 	seq_printf(m, "kosm: the Mac holds %llu bytes for all contexts, %llu of them private\n",
 		   READ_ONCE(kosm->dev->allocated_bytes), READ_ONCE(kosm->dev->private_bytes));
 	pvg_kosm_display_debug(m, kosm);

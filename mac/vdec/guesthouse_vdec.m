@@ -3,17 +3,23 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <VideoToolbox/VideoToolbox.h>
 
 #include <compression.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <poll.h>
+#include <servers/bootstrap.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -23,15 +29,40 @@
 /* Measurement build only (mac/vdec/build.sh never sets it): per frame, the decoder's time from
  * submit to output callback, the NV12 copy and the socket write, in nanoseconds, written to stderr
  * as "vdec-timing" lines when the session closes. */
-#include <mach/mach_time.h>
 #define VDEC_TIMING_MAX 8192
 struct vdec_timing {
 	uint64_t submit, callback, copied, written, waited;
 };
 #endif
 
+#include "vdec_mach_proto.h"
 #include "vdec_parameters.h"
 #include "vdec_proto.h"
+#if __has_include("kosm_bus_proto.h")
+#include "kosm_bus_proto.h"
+#else
+#include "../../shared/kosm-bus-proto/include/kosm_bus_proto.h"
+#endif
+
+#define KOSM_VDEC_SHM_MAX_SLICE (64ULL << 20)
+
+struct vdec_transport {
+	int sock_fd;
+	uint8_t preread[sizeof(struct kosm_vdec_shm_hello)];
+	size_t preread_pos;
+	size_t preread_len;
+	bool use_shm;
+	uint8_t *shm_base;
+	size_t shm_size;
+	struct kosm_ring_hdr *tx;
+	uint8_t *tx_data;
+	size_t tx_size;
+	struct kosm_ring_hdr *rx;
+	uint8_t *rx_data;
+	size_t rx_size;
+	int kick_rx_fd;
+	int irq_tx_fd;
+};
 
 #define MAX_SESSIONS 16
 #define MAX_PAYLOAD VDEC_MAX_AU
@@ -50,10 +81,20 @@ struct vdec_timing {
 
 /* A decoded frame waiting for its turn in presentation order. */
 struct vdec_held {
-	uint8_t *nv12;
+	uint8_t *nv12;         /* legacy raw/LZ4 mode */
+	CVPixelBufferRef pb;   /* zero-copy IOSurface mode (+1 retained) */
 	size_t bytes;
 	uint32_t w, h;
 	int64_t pts;  /* the guest's sample time, which may be negative */
+};
+
+/* A zero-copy frame currently exported to pvg-host, kept for optional
+ * VDEC_CMD_READ_SURFACE CPU fallback and deterministic pool release. */
+struct vdec_exported {
+	uint32_t handle;
+	uint32_t fourcc;
+	int64_t pts;
+	CVPixelBufferRef pb;
 };
 
 struct vdec_session {
@@ -73,18 +114,22 @@ struct vdec_session {
 	VTDecompressionSessionRef dec;
 	uint64_t area;   /* of the picture `dec` was made for, counted in g_area; 0 without one */
 	bool too_large;  /* the newest parameter sets were refused for their picture size */
-	int sock_fd;
+	bool backpressure; /* pvg-host surface table is full; guest must FREE_SURFACE */
+	struct vdec_transport *io;
 	int send_err;
 	/* Presentation order, stable for equal times. Nominal durations can
 	 * overlap or repeat, so they cannot prove that a later B picture
 	 * won't precede the next queued picture. Use the SPS reorder depth. */
 	bool display_order;
 	bool lz4, prefer_raw;
+	bool iosurface;  /* zero-copy IOSurface Mach handoff to pvg-host */
+	bool ten_bit;    /* request P010 ('x420') output for HEVC Main10 */
 	uint64_t frame_count, nv12_bytes, payload_bytes;
 	uint32_t reorder;
 	struct h264_order order;
 	struct vdec_held held[MAX_HELD];
 	size_t nheld;
+	struct vdec_exported exported[VDEC_MACH_MAX_SLOTS];
 	int64_t last_out_pts;
 	bool any_out;
 	bool cur_idr;          /* the access unit being decoded is an IDR or BLA */
@@ -100,9 +145,7 @@ struct vdec_session {
 static size_t g_held_bytes;
 static uint64_t g_area;
 
-/* The decoder waits in read() for the guest's next message, in write() for QEMU to take a frame,
- * or inside VideoToolbox, and none of them returns for a signal: a flag set here was only seen
- * once the guest sent something more. Nothing needs to be put in order before the end. */
+/* Zero-copy Mach channel to guesthouse-pvg-host (NULL unless --vdec-service is set). */
 static void on_sig(int sig) {
 	(void)sig;
 	_exit(0);
@@ -125,10 +168,302 @@ static bool log_line(void) {
 	return true;
 }
 
-static bool write_all(int fd, const void *buf, size_t len) {
+static void set_fd_nonblock(int fd) {
+	int flags = fcntl(fd, F_GETFL, 0);
+	if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static void shm_drain_kick(int fd) {
+	uint8_t sink[64];
+	for (;;) {
+		ssize_t n = read(fd, sink, sizeof(sink));
+		if (n > 0) continue;
+		if (n < 0 && errno == EINTR) continue;
+		break;
+	}
+}
+
+static bool shm_send_irq(int fd) {
+	uint8_t byte = 1;
+	for (;;) {
+		ssize_t n = write(fd, &byte, 1);
+		if (n == 1) return true;
+		if (n < 0 && errno == EINTR) continue;
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
+		return false;
+	}
+}
+
+static bool shm_poll_wait(struct vdec_transport *io) {
+	struct pollfd pfds[2] = {
+		{ .fd = io->kick_rx_fd, .events = POLLIN, .revents = 0 },
+		{ .fd = io->sock_fd, .events = POLLIN, .revents = 0 },
+	};
+	for (;;) {
+		int rc = poll(pfds, 2, -1);
+		if (rc < 0) {
+			if (errno == EINTR) continue;
+			return false;
+		}
+		if (pfds[1].revents & (POLLHUP | POLLERR | POLLNVAL))
+			return false;
+		if (pfds[1].revents & POLLIN) {
+			uint8_t tmp;
+			ssize_t n = recv(io->sock_fd, &tmp, 1, MSG_DONTWAIT);
+			if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+				return false;
+		}
+		if (pfds[0].revents & POLLIN) {
+			shm_drain_kick(io->kick_rx_fd);
+			return true;
+		}
+		if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL))
+			return false;
+	}
+}
+
+static bool shm_read_all(struct vdec_transport *io, void *buf, size_t len) {
+	uint8_t *dst = buf;
+	size_t rem = len;
+	struct kosm_ring_hdr *tx = io->tx;
+	const uint8_t *ring = io->tx_data;
+	const size_t cap = io->tx_size;
+	const size_t mask = cap - 1;
+
+	while (rem > 0) {
+		uint64_t tail = __atomic_load_n(&tx->tail, __ATOMIC_RELAXED);
+		uint64_t head = __atomic_load_n(&tx->head, __ATOMIC_ACQUIRE);
+		uint64_t avail = head - tail;
+		if (avail > cap) return false;
+		if (avail == 0) {
+			__atomic_store_n(&tx->cons_sleeping, 1u, __ATOMIC_RELAXED);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			head = __atomic_load_n(&tx->head, __ATOMIC_ACQUIRE);
+			if (head == tail) {
+				if (!shm_poll_wait(io)) {
+					__atomic_store_n(&tx->cons_sleeping, 0u, __ATOMIC_RELEASE);
+					return false;
+				}
+			}
+			__atomic_store_n(&tx->cons_sleeping, 0u, __ATOMIC_RELEASE);
+			continue;
+		}
+		size_t take = rem < avail ? rem : (size_t)avail;
+		size_t pos = (size_t)tail & mask;
+		size_t first = cap - pos;
+		if (first > take) first = take;
+		memcpy(dst, ring + pos, first);
+		if (take > first)
+			memcpy(dst + first, ring, take - first);
+		tail += take;
+		__atomic_store_n(&tx->tail, tail, __ATOMIC_RELEASE);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&tx->prod_sleeping, __ATOMIC_ACQUIRE) != 0) {
+			if (!shm_send_irq(io->irq_tx_fd)) return false;
+		}
+		dst += take;
+		rem -= take;
+	}
+	return true;
+}
+
+static bool shm_write_all(struct vdec_transport *io, const void *buf, size_t len) {
+	const uint8_t *src = buf;
+	size_t rem = len;
+	struct kosm_ring_hdr *rx = io->rx;
+	uint8_t *ring = io->rx_data;
+	const size_t cap = io->rx_size;
+	const size_t mask = cap - 1;
+
+	while (rem > 0) {
+		uint64_t head = __atomic_load_n(&rx->head, __ATOMIC_RELAXED);
+		uint64_t tail = __atomic_load_n(&rx->tail, __ATOMIC_ACQUIRE);
+		uint64_t used = head - tail;
+		if (used > cap) return false;
+		size_t space = cap - (size_t)used;
+		if (space == 0) {
+			__atomic_store_n(&rx->prod_sleeping, 1u, __ATOMIC_RELAXED);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			tail = __atomic_load_n(&rx->tail, __ATOMIC_ACQUIRE);
+			if (head - tail >= cap) {
+				uint32_t st = __atomic_load_n(&rx->irq_state, __ATOMIC_ACQUIRE);
+				if (st == KOSM_IRQ_ALWAYS ||
+				    (st == KOSM_IRQ_ARMED &&
+				     __atomic_compare_exchange_n(&rx->irq_state, &st, KOSM_IRQ_FIRED, false,
+								 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) {
+					__atomic_fetch_add(&rx->prod_kicks, 1u, __ATOMIC_RELAXED);
+					if (!shm_send_irq(io->irq_tx_fd)) {
+						__atomic_store_n(&rx->prod_sleeping, 0u, __ATOMIC_RELEASE);
+						return false;
+					}
+				}
+				if (!shm_poll_wait(io)) {
+					__atomic_store_n(&rx->prod_sleeping, 0u, __ATOMIC_RELEASE);
+					return false;
+				}
+			}
+			__atomic_store_n(&rx->prod_sleeping, 0u, __ATOMIC_RELEASE);
+			continue;
+		}
+		size_t put = rem < space ? rem : space;
+		size_t pos = (size_t)head & mask;
+		size_t first = cap - pos;
+		if (first > put) first = put;
+		memcpy(ring + pos, src, first);
+		if (put > first)
+			memcpy(ring, src + first, put - first);
+		head += put;
+		__atomic_store_n(&rx->head, head, __ATOMIC_RELEASE);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		uint32_t st = __atomic_load_n(&rx->irq_state, __ATOMIC_ACQUIRE);
+		if (st == KOSM_IRQ_ALWAYS ||
+		    (st == KOSM_IRQ_ARMED &&
+		     __atomic_compare_exchange_n(&rx->irq_state, &st, KOSM_IRQ_FIRED, false,
+						 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) {
+			__atomic_fetch_add(&rx->prod_kicks, 1u, __ATOMIC_RELAXED);
+			if (!shm_send_irq(io->irq_tx_fd)) return false;
+		}
+		src += put;
+		rem -= put;
+	}
+	return true;
+}
+
+static bool vdec_transport_init(struct vdec_transport *io, int sock_fd) {
+	memset(io, 0, sizeof(*io));
+	io->sock_fd = sock_fd;
+	io->kick_rx_fd = -1;
+	io->irq_tx_fd = -1;
+
+	uint8_t buf[sizeof(struct kosm_vdec_shm_hello)];
+	union {
+		char buf[CMSG_SPACE(3 * sizeof(int))];
+		struct cmsghdr align;
+	} cbuf;
+	struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
+	struct msghdr msg;
+	ssize_t n;
+	for (;;) {
+		memset(&msg, 0, sizeof(msg));
+		memset(&cbuf, 0, sizeof(cbuf));
+		msg.msg_iov = &iov;
+		msg.msg_iovlen = 1;
+		msg.msg_control = cbuf.buf;
+		msg.msg_controllen = sizeof(cbuf.buf);
+		n = recvmsg(sock_fd, &msg, 0);
+		if (n < 0 && errno == EINTR) continue;
+		break;
+	}
+
+	int fds[3] = { -1, -1, -1 };
+	size_t nfds = 0;
+	if (n > 0) {
+		for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+			if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
+			if (cm->cmsg_len < CMSG_LEN(0)) continue;
+			size_t data_bytes = (size_t)cm->cmsg_len - CMSG_LEN(0);
+			size_t count = data_bytes / sizeof(int);
+			const uint8_t *raw = CMSG_DATA(cm);
+			for (size_t i = 0; i < count; i++) {
+				int rfd = -1;
+				memcpy(&rfd, raw + i * sizeof(int), sizeof(int));
+				if (nfds < 3) {
+					fds[nfds++] = rfd;
+				} else if (rfd >= 0) {
+					close(rfd);
+				}
+			}
+		}
+	}
+
+	if (n <= 0) {
+		for (size_t i = 0; i < nfds; i++)
+			if (fds[i] >= 0) close(fds[i]);
+		return false;
+	}
+
+	if (nfds == 3 && !(msg.msg_flags & MSG_CTRUNC)) {
+		size_t got = (size_t)n;
+		while (got < sizeof(buf)) {
+			ssize_t more = read(sock_fd, buf + got, sizeof(buf) - got);
+			if (more < 0 && errno == EINTR) continue;
+			if (more <= 0) {
+				for (size_t i = 0; i < 3; i++)
+					if (fds[i] >= 0) close(fds[i]);
+				return false;
+			}
+			got += (size_t)more;
+		}
+		struct kosm_vdec_shm_hello hello;
+		memcpy(&hello, buf, sizeof(hello));
+		if (hello.magic == KOSM_VDEC_SHM_MAGIC && hello.version == KOSM_VDEC_SHM_VERSION &&
+		    hello.slice_size >= KOSM_STREAM_VDEC_USED_SIZE &&
+		    hello.slice_size <= KOSM_VDEC_SHM_MAX_SLICE &&
+		    fds[0] >= 0 && fds[1] >= 0 && fds[2] >= 0) {
+			void *mapped = mmap(NULL, (size_t)hello.slice_size, PROT_READ | PROT_WRITE,
+					    MAP_SHARED, fds[0], 0);
+			/* Drop vdec_shm_fd immediately so the confined decoder holds only the 4 MiB mapping. */
+			close(fds[0]);
+			fds[0] = -1;
+			if (mapped == MAP_FAILED) {
+				close(fds[1]);
+				close(fds[2]);
+				return false;
+			}
+			set_fd_nonblock(fds[1]);
+			set_fd_nonblock(fds[2]);
+			(void)fcntl(fds[2], F_SETNOSIGPIPE, 1);
+
+			io->use_shm = true;
+			io->shm_base = mapped;
+			io->shm_size = (size_t)hello.slice_size;
+			io->tx = (struct kosm_ring_hdr *)(io->shm_base + KOSM_STREAM_VDEC_TX_OFFSET);
+			io->tx_data = io->shm_base + KOSM_STREAM_VDEC_TX_OFFSET + KOSM_STREAM_RING_DATA_OFFSET;
+			io->tx_size = KOSM_STREAM_VDEC_TX_DATA_SIZE;
+			io->rx = (struct kosm_ring_hdr *)(io->shm_base + KOSM_STREAM_VDEC_RX_OFFSET);
+			io->rx_data = io->shm_base + KOSM_STREAM_VDEC_RX_OFFSET + KOSM_STREAM_RING_DATA_OFFSET;
+			io->rx_size = KOSM_STREAM_VDEC_RX_DATA_SIZE;
+			io->kick_rx_fd = fds[1];
+			io->irq_tx_fd = fds[2];
+			if (log_line())
+				fprintf(stderr, "guesthouse-vdec: connected via Kosm-Bus SHM (4 MiB isolated slice)\n");
+			return true;
+		}
+		for (size_t i = 0; i < 3; i++)
+			if (fds[i] >= 0) close(fds[i]);
+		return false;
+	}
+
+	/* Unexpected partial FDs or legacy stream with 0 ancillary FDs: keep legacy Unix socket path. */
+	for (size_t i = 0; i < nfds; i++)
+		if (fds[i] >= 0) close(fds[i]);
+	memcpy(io->preread, buf, (size_t)n);
+	io->preread_pos = 0;
+	io->preread_len = (size_t)n;
+	return true;
+}
+
+static void vdec_transport_destroy(struct vdec_transport *io) {
+	if (io->shm_base && io->shm_size > 0) {
+		munmap(io->shm_base, io->shm_size);
+		io->shm_base = NULL;
+		io->shm_size = 0;
+	}
+	if (io->kick_rx_fd >= 0) {
+		close(io->kick_rx_fd);
+		io->kick_rx_fd = -1;
+	}
+	if (io->irq_tx_fd >= 0) {
+		close(io->irq_tx_fd);
+		io->irq_tx_fd = -1;
+	}
+}
+
+static bool write_all(struct vdec_transport *io, const void *buf, size_t len) {
+	if (io->use_shm) return shm_write_all(io, buf, len);
 	const uint8_t *p = buf;
 	while (len > 0) {
-		ssize_t n = write(fd, p, len);
+		ssize_t n = write(io->sock_fd, p, len);
 		if (n < 0) {
 			if (errno == EINTR) continue;
 			return false;
@@ -139,10 +474,19 @@ static bool write_all(int fd, const void *buf, size_t len) {
 	return true;
 }
 
-static bool read_all(int fd, void *buf, size_t len) {
+static bool read_all(struct vdec_transport *io, void *buf, size_t len) {
+	if (io->use_shm) return shm_read_all(io, buf, len);
 	uint8_t *p = buf;
+	if (io->preread_pos < io->preread_len) {
+		size_t avail = io->preread_len - io->preread_pos;
+		size_t take = len < avail ? len : avail;
+		memcpy(p, io->preread + io->preread_pos, take);
+		io->preread_pos += take;
+		p += take;
+		len -= take;
+	}
 	while (len > 0) {
-		ssize_t n = read(fd, p, len);
+		ssize_t n = read(io->sock_fd, p, len);
 		if (n == 0) return false;
 		if (n < 0) {
 			if (errno == EINTR) continue;
@@ -154,7 +498,7 @@ static bool read_all(int fd, void *buf, size_t len) {
 	return true;
 }
 
-static bool send_hdr(int fd, uint32_t cmd, uint32_t sid, uint32_t payload_len,
+static bool send_hdr(struct vdec_transport *io, uint32_t cmd, uint32_t sid, uint32_t payload_len,
 		     uint64_t pts, uint32_t w, uint32_t h, uint32_t extra) {
 	struct vdec_msg_hdr hdr = {
 		.magic = VDEC_MAGIC,
@@ -167,437 +511,17 @@ static bool send_hdr(int fd, uint32_t cmd, uint32_t sid, uint32_t payload_len,
 		.h = h,
 		.extra = extra,
 	};
-	return write_all(fd, &hdr, sizeof(hdr));
+	return write_all(io, &hdr, sizeof(hdr));
 }
 
-/* The frame as packed NV12 (strides dropped), as the guest takes it; NULL if it cannot be read. */
-static uint8_t *frame_pack(CVPixelBufferRef pb, size_t *w_out, size_t *h_out, size_t *bytes_out) {
-	if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
-		return NULL;
-	size_t w = CVPixelBufferGetWidth(pb);
-	size_t h = CVPixelBufferGetHeight(pb);
-	size_t uv_h = (h + 1) / 2;
-	size_t y_bytes = w * h;
-	size_t uv_bytes = w * uv_h;
-	size_t total = y_bytes + uv_bytes;
-	const uint8_t *y_src = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
-	size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
-	const uint8_t *uv_src = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
-	size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-	/* The rows below are read by the buffer's width and height; read them only from two planes
-	 * that hold that many rows of at least that many bytes. */
-	bool fits = w && h && w <= VDEC_MAX_SIDE && h <= VDEC_MAX_SIDE &&
-		    CVPixelBufferGetPlaneCount(pb) == 2 && y_src && uv_src && y_stride >= w && uv_stride >= w &&
-		    CVPixelBufferGetHeightOfPlane(pb, 0) >= h && CVPixelBufferGetHeightOfPlane(pb, 1) >= uv_h;
-	uint8_t *packed = fits ? malloc(total) : NULL;
-	if (packed) {
-		for (size_t row = 0; row < h; row++)
-			memcpy(packed + row * w, y_src + row * y_stride, w);
-		for (size_t row = 0; row < uv_h; row++)
-			memcpy(packed + y_bytes + row * w, uv_src + row * uv_stride, w);
-	}
-	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-	*w_out = w;
-	*h_out = h;
-	*bytes_out = total;
-	return packed;
-}
-
-static void frame_write(struct vdec_session *s, int64_t pts, size_t w, size_t h,
-			const uint8_t *nv12, size_t bytes) {
-	if (s->send_err) return;
-	uint32_t extra = ((uint32_t)w & 0xffffu) | (((uint32_t)w & 0xffffu) << 16);
-	/* The guest serial driver consumes each frame in thousands of small transfers.
-	 * Limit temporary space to one block and skip compression unless it saves at least 1/8. */
-	s->frame_count++;
-	s->nv12_bytes += bytes;
-	uint32_t cmd = VDEC_RSP_FRAME;
-	size_t capacity = bytes - bytes / 8;
-	uint8_t *block = s->lz4 && !s->prefer_raw ? malloc(capacity) : NULL;
-	if (block) {
-		size_t n = compression_encode_buffer(block, capacity, nv12, bytes, NULL, COMPRESSION_LZ4_RAW);
-		if (n > 0) {
-			cmd = VDEC_RSP_LZ4;
-			nv12 = block;
-			bytes = n;
-		}
-	}
-	s->payload_bytes += bytes;
-	if (!send_hdr(s->sock_fd, cmd, s->id, (uint32_t)bytes, (uint64_t)pts, (uint32_t)w, (uint32_t)h, extra) ||
-	    !write_all(s->sock_fd, nv12, bytes))
-		s->send_err = 1;
-	free(block);
-#ifdef VDEC_TIMING
-	/* In display order held frames are written after the DECODE's slot was closed: they count
-	 * for that DECODE (the last one written). */
-	size_t slot = s->display_order && s->ntiming > 0 ? s->ntiming - 1 : s->ntiming;
-	if (s->timing && slot < VDEC_TIMING_MAX) s->timing[slot].written = mach_absolute_time();
-#endif
-	s->last_out_pts = pts;
-	s->any_out = true;
-}
-
-/* Writes the earliest held frames until at most `keep` wait. */
-static void held_emit(struct vdec_session *s, size_t keep) {
-	while (s->nheld > keep) {
-		struct vdec_held f = s->held[0];
-		s->nheld--;
-		g_held_bytes -= f.bytes;
-		memmove(&s->held[0], &s->held[1], sizeof(s->held[0]) * s->nheld);
-		frame_write(s, f.pts, f.w, f.h, f.nv12, f.bytes);
-		free(f.nv12);
-	}
-}
-
-static void held_drop(struct vdec_session *s) {
-	for (size_t i = 0; i < s->nheld; i++) {
-		g_held_bytes -= s->held[i].bytes;
-		free(s->held[i].nv12);
-	}
-	s->nheld = 0;
-	s->any_out = false;
-	s->late = 0;
-}
-
-/* Keeps held[] sorted by presentation time, decode order among equal times. Takes nv12. */
-static void held_insert(struct vdec_session *s, uint8_t *nv12, size_t bytes, size_t w, size_t h, int64_t pts) {
-	if (s->any_out && pts < s->last_out_pts && s->cur_idr) {
-		/* Time starts again at an IDR or BLA (a loop, a splice): everything before it has
-		 * left already, so nothing is late. */
-		s->any_out = false;
-	} else if (s->any_out && pts < s->last_out_pts) {
-		/* The stream reorders deeper than its parameter sets said: this frame leaves late,
-		 * and the next ones wait one frame longer. */
-		if (s->late++ == 0 && log_line()) {
-			fprintf(stderr, "guesthouse-vdec: session %u: a frame came after its turn\n", s->id);
-		}
-		if (s->reorder < MAX_HELD - 1) s->reorder++;
-	}
-	if (s->nheld == MAX_HELD) held_emit(s, MAX_HELD - 1);
-	size_t i = s->nheld;
-	while (i > 0 && s->held[i - 1].pts > pts) i--;
-	memmove(&s->held[i + 1], &s->held[i], sizeof(s->held[0]) * (s->nheld - i));
-	s->held[i] = (struct vdec_held){ .nv12 = nv12, .bytes = bytes, .w = (uint32_t)w, .h = (uint32_t)h,
-					 .pts = pts };
-	s->nheld++;
-	g_held_bytes += bytes;
-	/* Over the connection's budget: this session's earliest frames leave now. Either that
-	 * brings the total back under it or this session holds nothing, so the total stays
-	 * bounded by the budget whatever the other sessions hold. */
-	while (g_held_bytes > MAX_HELD_BYTES && s->nheld > 0) held_emit(s, s->nheld - 1);
-}
-
-static void dec_callback(void *decompressionOutputRefCon, void *sourceFrameRefCon,
-			 OSStatus status, VTDecodeInfoFlags infoFlags,
-			 CVImageBufferRef imageBuffer, CMTime pts, CMTime dur) {
-	struct vdec_session *s = decompressionOutputRefCon;
-	(void)sourceFrameRefCon;
-	(void)infoFlags;
-	(void)dur;
-	if (status != noErr || !imageBuffer) s->send_err = 1;
-	if (s->send_err) return;
-#ifdef VDEC_TIMING
-	struct vdec_timing *tm = s->timing && s->ntiming < VDEC_TIMING_MAX ? &s->timing[s->ntiming] : NULL;
-	if (tm) tm->callback = mach_absolute_time();
-#endif
-	size_t w = 0, h = 0, total = 0;
-	uint8_t *packed = frame_pack((CVPixelBufferRef)imageBuffer, &w, &h, &total);
-	if (!packed) { s->send_err = 1; return; }
-#ifdef VDEC_TIMING
-	if (tm) tm->copied = mach_absolute_time();
-#endif
-	int64_t pts_val = CMTIME_IS_VALID(pts) ? pts.value : 0;
-	if (s->display_order) {
-		held_insert(s, packed, total, w, h, pts_val);
-		return;
-	}
-	frame_write(s, pts_val, w, h, packed, total);
-	free(packed);
-}
-
-static void session_destroy(struct vdec_session *s) {
-	if (s->lz4 && s->frame_count && log_line()) {
-		fprintf(stderr, "guesthouse-vdec: session %u: %llu frames, %llu NV12 bytes, %llu payload bytes\n",
-			s->id, (unsigned long long)s->frame_count, (unsigned long long)s->nv12_bytes,
-			(unsigned long long)s->payload_bytes);
-	}
-#ifdef VDEC_TIMING
-	if (s->timing) {
-		mach_timebase_info_data_t tb;
-		mach_timebase_info(&tb);
-		for (size_t i = 0; i < s->ntiming; i++) {
-			const struct vdec_timing *t = &s->timing[i];
-			if (!t->callback || !t->written || t->written < t->copied) continue;
-			fprintf(stderr, "vdec-timing %zu decode_ns %llu copy_ns %llu write_ns %llu call_ns %llu\n", i,
-				(unsigned long long)((t->callback - t->submit) * tb.numer / tb.denom),
-				(unsigned long long)((t->copied - t->callback) * tb.numer / tb.denom),
-				(unsigned long long)((t->written - t->copied) * tb.numer / tb.denom),
-				(unsigned long long)((t->waited - t->submit) * tb.numer / tb.denom));
-		}
-		free(s->timing);
-	}
-#endif
-	if (s->dec) {
-		VTDecompressionSessionWaitForAsynchronousFrames(s->dec);
-		VTDecompressionSessionInvalidate(s->dec);
-		CFRelease(s->dec);
-		s->dec = NULL;
-	}
-	if (s->fmt) {
-		CFRelease(s->fmt);
-		s->fmt = NULL;
-	}
-	g_area -= s->area;
-	held_drop(s);
-	memset(s, 0, sizeof(*s));
-}
-
-/* The depth of the newest SPS; the deepest any stream may need if it cannot be read. */
-static void session_reorder(struct vdec_session *s) {
-	if (!s->nsps) return;
-	const struct vdec_ps *sps = &s->sps[s->nsps - 1];
-	int n = s->codec == VDEC_CODEC_H264 ? sps_reorder_h264(sps->data, sps->len, &s->order)
-					    : sps_reorder_hevc(sps->data, sps->len);
-	uint32_t want = n < 0 ? MAX_HELD - 1 : (uint32_t)n;
-	if (want != s->logged_reorder && log_line()) {
-		s->logged_reorder = want;
-		fprintf(stderr, "guesthouse-vdec: session %u: %s, frames wait for %u later one(s)%s\n", s->id,
-			s->codec == VDEC_CODEC_H264 ? "H.264" : "HEVC", want, n < 0 ? " (SPS not read)" : "");
-	}
-	s->reorder = want;
-}
-
-static bool ensure_decoder(struct vdec_session *s) {
-	if (s->dec && !s->params_dirty) return true;
-	s->too_large = false;
-	if (!s->nsps || !s->npps) return false;
-	if (s->codec == VDEC_CODEC_HEVC && !s->nvps) return false;
-
-	CMVideoFormatDescriptionRef fmt = NULL;
-	OSStatus st = noErr;
-	if (s->codec == VDEC_CODEC_H264) {
-		const uint8_t *ptrs[MAX_PS_COUNT * 2];
-		size_t sizes[MAX_PS_COUNT * 2];
-		size_t cnt = 0;
-		for (size_t i = 0; i < s->nsps; i++) { ptrs[cnt] = s->sps[i].data; sizes[cnt++] = s->sps[i].len; }
-		for (size_t i = 0; i < s->npps; i++) { ptrs[cnt] = s->pps[i].data; sizes[cnt++] = s->pps[i].len; }
-		st = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, cnt, ptrs, sizes, 4, &fmt);
-	} else {
-		const uint8_t *ptrs[MAX_PS_COUNT * 3];
-		size_t sizes[MAX_PS_COUNT * 3];
-		size_t cnt = 0;
-		for (size_t i = 0; i < s->nvps; i++) { ptrs[cnt] = s->vps[i].data; sizes[cnt++] = s->vps[i].len; }
-		for (size_t i = 0; i < s->nsps; i++) { ptrs[cnt] = s->sps[i].data; sizes[cnt++] = s->sps[i].len; }
-		for (size_t i = 0; i < s->npps; i++) { ptrs[cnt] = s->pps[i].data; sizes[cnt++] = s->pps[i].len; }
-		st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, cnt, ptrs, sizes, 4, NULL, &fmt);
-	}
-	if (st != noErr || !fmt) return false;
-	/* The picture size is the guest's word (its parameter sets). A decoder is made only for one
-	 * that a frame may have (frame_pack takes no larger one), and only while all decoders of the
-	 * connection stay within MAX_PICTURE_AREA; the decoder there was stays as it is. */
-	CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);
-	uint64_t area = dim.width > 0 && dim.height > 0 ? (uint64_t)dim.width * (uint64_t)dim.height : 0;
-	s->too_large = !area || (uint32_t)dim.width > VDEC_MAX_SIDE || (uint32_t)dim.height > VDEC_MAX_SIDE ||
-		       g_area - s->area + area > MAX_PICTURE_AREA;
-	if (s->too_large) {
-		CFRelease(fmt);
-		return false;
-	}
-	if (s->display_order) session_reorder(s);
-
-	if (s->dec) {
-		if (VTDecompressionSessionCanAcceptFormatDescription(s->dec, fmt)) {
-			if (s->fmt) CFRelease(s->fmt);
-			s->fmt = fmt;
-			s->params_dirty = false;
-			g_area += area - s->area;
-			s->area = area;
-			return true;
-		}
-		VTDecompressionSessionWaitForAsynchronousFrames(s->dec);
-		VTDecompressionSessionInvalidate(s->dec);
-		CFRelease(s->dec);
-		s->dec = NULL;
-	}
-	g_area -= s->area;
-	s->area = 0;
-	if (s->fmt) CFRelease(s->fmt);
-	s->fmt = fmt;
-
-	NSDictionary *spec = @{
-		(__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
-	};
-	NSDictionary *attrs = @{
-		(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-		(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
-	};
-	VTDecompressionOutputCallbackRecord cb = { .decompressionOutputCallback = dec_callback, .decompressionOutputRefCon = s };
-	st = VTDecompressionSessionCreate(kCFAllocatorDefault, s->fmt,
-					  (__bridge CFDictionaryRef)spec,
-					  (__bridge CFDictionaryRef)attrs,
-					  &cb, &s->dec);
-	s->params_dirty = false;
-	if (st == noErr && s->dec && s->display_order && log_line()) {
-		CFTypeRef hardware = NULL;
-		VTSessionCopyProperty(s->dec, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-				      kCFAllocatorDefault, &hardware);
-		fprintf(stderr, "guesthouse-vdec: session %u: hardware %s\n", s->id,
-			hardware == kCFBooleanTrue ? "yes" : hardware == kCFBooleanFalse ? "no" : "unknown");
-		if (hardware) CFRelease(hardware);
-	}
-	if (st != noErr || !s->dec) return false;
-	s->area = area;
-	g_area += area;
-	return true;
-}
-
-static size_t find_start_code(const uint8_t *buf, size_t len, size_t off, size_t *sc_len) {
-	for (size_t i = off; i + 2 < len; i++) {
-		if (buf[i] == 0 && buf[i + 1] == 0) {
-			if (buf[i + 2] == 1) { *sc_len = 3; return i; }
-			if (i + 3 < len && buf[i + 2] == 0 && buf[i + 3] == 1) { *sc_len = 4; return i; }
-		}
-	}
-	*sc_len = 0;
-	return len;
-}
-
-/* With no declared depth, a progressive stream can still prove that there
- * is no gap for a B picture. Follow consecutive picture order counts from
- * IDR, never sample durations or the number of reference frames. A gap
- * (including encoders counting by twos) restores the full DPB until IDR. */
-static bool h264_consecutive(struct vdec_session *s, const uint8_t *slice, size_t len, bool idr) {
-	struct h264_order *o = &s->order;
-	if (!o->poc_bits || s->nsps != 1 || s->npps != 1 || !slice || (!idr && !o->consecutive))
-		return false;
-	struct rbsp r;
-	rbsp_init(&r, s->pps->data + 1, s->pps->len - 1);
-	uint32_t pps = rb_ue(&r), sps = rb_ue(&r);
-	rb_u(&r, 1);
-	if (rb_u(&r, 1) || r.bad || sps != (uint32_t)s->sps->id) return false; /* bottom field offset */
-	rbsp_init(&r, slice + 1, len > 33 ? 32 : len - 1);
-	if (rb_ue(&r) != 0) return false;
-	uint32_t type = rb_ue(&r);
-	if (type > 9 || type % 5 != (idr ? 2u : 0u) || rb_ue(&r) != pps) return false;
-	rb_u(&r, o->frame_bits);
-	if (idr) rb_ue(&r);
-	uint32_t poc = rb_u(&r, o->poc_bits);
-	if (r.bad || poc != (idr ? 0 : o->next_poc)) return false;
-	o->next_poc = (poc + 1) & ((1u << o->poc_bits) - 1);
-	return true;
-}
-
-static bool parse_and_decode(struct vdec_session *s, const uint8_t *buf, size_t len, uint64_t pts, bool decode_vcl) {
-	/* A unit behind a 3-byte start code grows by one byte (its 4-byte length), and every unit
-	 * takes at least 4 bytes of the input, so the AVCC copy is at most len + len / 4. */
-	uint8_t *avcc = decode_vcl ? malloc(len + len / 4 + 4) : NULL;
-	if (decode_vcl && !avcc) return false;
-	size_t avcc_len = 0;
-	size_t pos = 0, sc_len = 0;
-	bool idr = false, no_leading = false;
-	const uint8_t *slice = NULL;
-	size_t slice_len = 0;
-
-	pos = find_start_code(buf, len, 0, &sc_len);
-	while (pos < len) {
-		size_t nal_start = pos + sc_len;
-		size_t next_sc = 0;
-		size_t nal_end = find_start_code(buf, len, nal_start, &next_sc);
-		size_t nal_len = nal_end - nal_start;
-		if (nal_len > 0) {
-			const uint8_t *nal = buf + nal_start;
-			bool is_ps = false;
-			if (s->codec == VDEC_CODEC_H264) {
-				uint8_t t = nal[0] & 0x1f;
-				if (!slice && (t == 1 || t == 5)) {
-					slice = nal;
-					slice_len = nal_len;
-				}
-				if (t == 7) { s->params_dirty |= ps_store(s->sps, &s->nsps, nal, nal_len, ps_id(s->codec, t, nal, nal_len)); is_ps = true; }
-				else if (t == 8) { s->params_dirty |= ps_store(s->pps, &s->npps, nal, nal_len, ps_id(s->codec, t, nal, nal_len)); is_ps = true; }
-				else if (t == 9) is_ps = true;
-				else if (t == 5) idr = no_leading = true;
-			} else {
-				uint8_t t = (nal[0] >> 1) & 0x3f;
-				if (t == 32) { s->params_dirty |= ps_store(s->vps, &s->nvps, nal, nal_len, ps_id(s->codec, t, nal, nal_len)); is_ps = true; }
-				else if (t == 33) { s->params_dirty |= ps_store(s->sps, &s->nsps, nal, nal_len, ps_id(s->codec, t, nal, nal_len)); is_ps = true; }
-				else if (t == 34) { s->params_dirty |= ps_store(s->pps, &s->npps, nal, nal_len, ps_id(s->codec, t, nal, nal_len)); is_ps = true; }
-				else if (t == 35) is_ps = true;
-				else if (t >= 16 && t <= 20) {
-					idr = true;
-					no_leading = t == 18 || t == 20; /* BLA_N_LP, IDR_N_LP */
-				}
-			}
-			if (!is_ps && decode_vcl && avcc) {
-				uint32_t be_len = CFSwapInt32HostToBig((uint32_t)nal_len);
-				memcpy(avcc + avcc_len, &be_len, 4);
-				memcpy(avcc + avcc_len + 4, nal, nal_len);
-				avcc_len += 4 + nal_len;
-			}
-		}
-		pos = nal_end;
-		sc_len = next_sc;
-	}
-
-	bool ok = true;
-	if (decode_vcl && avcc_len > 0) {
-		/* In continuous playback an IDR without leading pictures can
-		 * stay behind the queued frames. Emptying the queue here would
-		 * stall one DECODE on several full serial transfers every GOP. */
-		bool continuous = no_leading && !s->params_dirty && s->nheld &&
-				  s->held[s->nheld - 1].pts <= (int64_t)pts;
-		if (!ensure_decoder(s)) {
-			free(avcc);
-			return false;
-		}
-		/* Every frame decoded before an IDR or BLA is shown before it. */
-		if (s->display_order && idr && !continuous) held_emit(s, 0);
-		s->cur_idr = idr;
-		s->order.consecutive = s->display_order && !s->nheld && s->codec == VDEC_CODEC_H264 &&
-				       h264_consecutive(s, slice, slice_len, idr);
-		CMBlockBufferRef bb = NULL;
-		OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, avcc, avcc_len,
-								 kCFAllocatorNull, NULL, 0, avcc_len, 0, &bb);
-		if (st == noErr && bb) {
-			CMSampleBufferRef sb = NULL;
-			CMSampleTimingInfo ti = {
-				.duration = kCMTimeInvalid,
-				.presentationTimeStamp = CMTimeMake((int64_t)pts, 10000000),
-				.decodeTimeStamp = kCMTimeInvalid,
-			};
-			st = CMSampleBufferCreateReady(kCFAllocatorDefault, bb, s->fmt, 1, 1, &ti, 1, &avcc_len, &sb);
-			if (st == noErr && sb) {
-#ifdef VDEC_TIMING
-				if (!s->timing) s->timing = calloc(VDEC_TIMING_MAX, sizeof(*s->timing));
-				if (s->timing && s->ntiming < VDEC_TIMING_MAX) s->timing[s->ntiming].submit = mach_absolute_time();
-#endif
-				/* With neither asynchronous nor temporal processing enabled,
-				 * VideoToolbox completes the callback before returning. */
-				st = VTDecompressionSessionDecodeFrame(s->dec, sb, 0, NULL, NULL);
-#ifdef VDEC_TIMING
-				if (s->timing && s->ntiming < VDEC_TIMING_MAX) s->timing[s->ntiming++].waited = mach_absolute_time();
-#endif
-				CFRelease(sb);
-			}
-			CFRelease(bb);
-			if (st != noErr) ok = false;
-		} else {
-			if (bb) CFRelease(bb);
-			ok = false;
-		}
-		/* H.264 IDRs and HEVC random access pictures without leading
-		 * pictures are first in display order. Don't wait for the DPB
-		 * to fill before a player can paint a seek preview. */
-		if (s->display_order) {
-			bool immediate = (no_leading && !continuous) || (s->order.consecutive && !s->late);
-			held_emit(s, immediate ? 0 : s->reorder);
-		}
-	}
-	free(avcc);
-	return ok;
-}
+/* Packs a bi-planar pixel buffer (NV12 1 byte/sample or P010 2 bytes/sample) with strides dropped. */
+#include "vdec_mach.h"
+#include "vdec_decode.h"
 
 static void handle_client(int fd) {
+	struct vdec_transport io;
+	if (!vdec_transport_init(&io, fd)) return;
+
 	struct vdec_session sessions[MAX_SESSIONS];
 	memset(sessions, 0, sizeof(sessions));
 	uint32_t next_sid = 1;
@@ -606,13 +530,13 @@ static void handle_client(int fd) {
 
 	for (;;) {
 		struct vdec_msg_hdr hdr;
-		if (!read_all(fd, &hdr, sizeof(hdr))) break;
+		if (!read_all(&io, &hdr, sizeof(hdr))) break;
 		if (hdr.magic != VDEC_MAGIC || hdr.payload_len > MAX_PAYLOAD) break;
 
 		uint8_t *payload = NULL;
 		if (hdr.payload_len > 0) {
 			payload = malloc(hdr.payload_len);
-			if (!payload || !read_all(fd, payload, hdr.payload_len)) {
+			if (!payload || !read_all(&io, payload, hdr.payload_len)) {
 				free(payload);
 				break;
 			}
@@ -621,7 +545,7 @@ static void handle_client(int fd) {
 
 		if (hdr.cmd == VDEC_CMD_OPEN) {
 			if (hdr.payload_len > VDEC_MAX_HEADER) {
-				send_hdr(fd, VDEC_RSP_ERR, 0, 0, 0, 0, 0, VDEC_ERR_TOO_LARGE);
+				send_hdr(&io, VDEC_RSP_ERR, 0, 0, 0, 0, 0, VDEC_ERR_TOO_LARGE);
 				free(payload);
 				continue;
 			}
@@ -635,7 +559,7 @@ static void handle_client(int fd) {
 				if (!sessions[i].active) { slot = &sessions[i]; break; }
 			}
 			if (!slot || (hdr.extra != VDEC_CODEC_H264 && hdr.extra != VDEC_CODEC_HEVC)) {
-				send_hdr(fd, VDEC_RSP_ERR, 0, 0, 0, 0, 0, 1);
+				send_hdr(&io, VDEC_RSP_ERR, 0, 0, 0, 0, 0, 1);
 				free(payload);
 				continue;
 			}
@@ -645,64 +569,113 @@ static void handle_client(int fd) {
 			slot->codec = hdr.extra;
 			slot->width = hdr.w;
 			slot->height = hdr.h;
-			slot->sock_fd = fd;
+			slot->io = &io;
 			/* An older guest sends 0 here and keeps frames in decode order, one DECODE's own. */
 			slot->lz4 = (hdr.session_id & VDEC_OPEN_LZ4) != 0;
 			slot->display_order = (hdr.session_id & VDEC_OPEN_DISPLAY_ORDER) != 0;
+			if ((hdr.session_id & VDEC_OPEN_IOSURFACE) != 0 && mach_connect(false)) {
+				slot->iosurface = true;
+				slot->lz4 = false; /* zero-copy IOSurface mode never sends raw/LZ4 frames */
+				if ((hdr.session_id & VDEC_OPEN_10BIT) != 0 && slot->codec == VDEC_CODEC_HEVC)
+					slot->ten_bit = true;
+			}
 			slot->logged_reorder = UINT32_MAX;
 			if (payload && hdr.payload_len > 0) {
 				parse_and_decode(slot, payload, hdr.payload_len, 0, false);
 				ensure_decoder(slot);
 			}
-			send_hdr(fd, VDEC_RSP_OK, slot->id, 0, reset ? pts : 0, slot->width, slot->height,
-				 (slot->display_order ? VDEC_FEAT_DISPLAY_ORDER : 0) | (slot->lz4 ? VDEC_FEAT_LZ4 : 0) |
-					 (reset ? VDEC_FEAT_RESET : 0));
+			uint32_t granted = (slot->display_order ? VDEC_FEAT_DISPLAY_ORDER : 0) |
+					   (slot->lz4 ? VDEC_FEAT_LZ4 : 0) |
+					   (reset ? VDEC_FEAT_RESET : 0) |
+					   (slot->iosurface ? VDEC_FEAT_IOSURFACE : 0) |
+					   (slot->ten_bit ? VDEC_FEAT_10BIT : 0);
+			send_hdr(&io, VDEC_RSP_OK, slot->id, 0, reset ? pts : 0, slot->width, slot->height, granted);
 		} else {
 			struct vdec_session *s = NULL;
 			for (int i = 0; i < MAX_SESSIONS; i++) {
 				if (sessions[i].active && sessions[i].id == hdr.session_id) { s = &sessions[i]; break; }
 			}
 			if (!s) {
-				send_hdr(fd, VDEC_RSP_ERR, hdr.session_id, 0, 0, 0, 0, 2);
+				send_hdr(&io, VDEC_RSP_ERR, hdr.session_id, 0, 0, 0, 0, 2);
 			} else if (hdr.cmd == VDEC_CMD_DECODE) {
 				s->send_err = 0;
+				s->backpressure = false;
 				s->prefer_raw = (hdr.w & VDEC_DECODE_RAW) != 0;
 				bool ok = payload && hdr.payload_len > 0
 					  ? parse_and_decode(s, payload, hdr.payload_len, pts, true)
 					  : true;
-				if (!ok || s->send_err)
-					send_hdr(fd, VDEC_RSP_ERR, s->id, 0, 0, 0, 0, !ok && s->too_large ? VDEC_ERR_TOO_LARGE : 3);
-				else
-					send_hdr(fd, VDEC_RSP_DONE, s->id, 0, 0, 0, 0, 0);
+				if (!ok || s->send_err) {
+					uint32_t code = s->backpressure ? VDEC_ERR_BACKPRESSURE
+							: (!ok && s->too_large ? VDEC_ERR_TOO_LARGE : 3);
+					send_hdr(&io, VDEC_RSP_ERR, s->id, 0, 0, 0, 0, code);
+				} else {
+					send_hdr(&io, VDEC_RSP_DONE, s->id, 0, 0, 0, 0, 0);
+				}
 			} else if (hdr.cmd == VDEC_CMD_DRAIN && s->display_order) {
 				s->send_err = 0;
+				s->backpressure = false;
 				if (s->dec) VTDecompressionSessionWaitForAsynchronousFrames(s->dec);
 				held_emit(s, 0);
 				s->any_out = false; /* what comes next may start anywhere (a seek) */
 				s->late = 0;
 				s->order.consecutive = false;
 				if (s->send_err)
-					send_hdr(fd, VDEC_RSP_ERR, s->id, 0, 0, 0, 0, 3);
+					send_hdr(&io, VDEC_RSP_ERR, s->id, 0, 0, 0, 0,
+						 s->backpressure ? VDEC_ERR_BACKPRESSURE : 3);
 				else
-					send_hdr(fd, VDEC_RSP_DONE, s->id, 0, 0, 0, 0, 0);
+					send_hdr(&io, VDEC_RSP_DONE, s->id, 0, 0, 0, 0, 0);
 			} else if (hdr.cmd == VDEC_CMD_FLUSH) {
 				/* A seek: frames still held are dropped, as an MFT drops its output. */
 				if (s->dec) VTDecompressionSessionWaitForAsynchronousFrames(s->dec);
 				held_drop(s);
 				s->order.consecutive = false;
-				send_hdr(fd, VDEC_RSP_DONE, s->id, 0, 0, 0, 0, 0);
+				send_hdr(&io, VDEC_RSP_DONE, s->id, 0, 0, 0, 0, 0);
+			} else if (hdr.cmd == VDEC_CMD_FREE_SURFACE && s->iosurface) {
+				uint32_t handle = hdr.extra;
+				exported_drop_handle(s, handle);
+				mach_release_surface(s->id, handle);
+				send_hdr(&io, VDEC_RSP_DONE, s->id, 0, 0, 0, 0, handle);
+			} else if (hdr.cmd == VDEC_CMD_READ_SURFACE && s->iosurface) {
+				uint32_t handle = hdr.extra;
+				struct vdec_exported *found = NULL;
+				for (size_t i = 0; i < VDEC_MACH_MAX_SLOTS; i++) {
+					if (s->exported[i].pb && s->exported[i].handle == handle) {
+						found = &s->exported[i];
+						break;
+					}
+				}
+				if (!found) {
+					send_hdr(&io, VDEC_RSP_ERR, s->id, 0, 0, 0, 0, 2);
+				} else {
+					size_t pw = 0, ph = 0, pbytes = 0, rbytes = 0;
+					uint8_t *packed = frame_pack_planar(found->pb, &pw, &ph, &pbytes, &rbytes);
+					if (!packed) {
+						send_hdr(&io, VDEC_RSP_ERR, s->id, 0, 0, 0, 0, 3);
+					} else {
+						uint32_t extra = ((uint32_t)rbytes & 0xffffu) |
+								 (((uint32_t)rbytes & 0xffffu) << 16);
+						bool ok = send_hdr(&io, VDEC_RSP_FRAME, s->id, (uint32_t)pbytes,
+								   (uint64_t)found->pts, (uint32_t)pw, (uint32_t)ph,
+								   extra) &&
+							  write_all(&io, packed, pbytes);
+						free(packed);
+						send_hdr(&io, ok ? VDEC_RSP_DONE : VDEC_RSP_ERR, s->id, 0, 0, 0, 0,
+							 ok ? 0 : 3);
+					}
+				}
 			} else if (hdr.cmd == VDEC_CMD_CLOSE) {
 				session_destroy(s);
-				send_hdr(fd, VDEC_RSP_DONE, hdr.session_id, 0, 0, 0, 0, 0);
+				send_hdr(&io, VDEC_RSP_DONE, hdr.session_id, 0, 0, 0, 0, 0);
 			} else {
 				/* An older vdec stayed silent here, and the guest waited for ever. */
-				send_hdr(fd, VDEC_RSP_ERR, s->id, 0, 0, 0, 0, 4);
+				send_hdr(&io, VDEC_RSP_ERR, s->id, 0, 0, 0, 0, 4);
 			}
 		}
 		free(payload);
 	}
 	for (int i = 0; i < MAX_SESSIONS; i++)
 		if (sessions[i].active) session_destroy(&sessions[i]);
+	vdec_transport_destroy(&io);
 }
 
 int main(int argc, char **argv) {
@@ -710,6 +683,8 @@ int main(int argc, char **argv) {
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc)
 			sock_path = argv[++i];
+		else if (strcmp(argv[i], "--vdec-service") == 0 && i + 1 < argc)
+			g_vdec_service = argv[++i];
 		else if (argv[i][0] != '-')
 			sock_path = argv[i];
 	}

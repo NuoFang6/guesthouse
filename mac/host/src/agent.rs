@@ -8,34 +8,32 @@
 //! and the notices sent for it never disagree. Watchers carry the run they belong to and do
 //! nothing once a newer run has started.
 
-use crate::control;
-use crate::launch::{self, Launch};
+use crate::launch;
 use crate::process::{self, Pid};
-use crate::protocol::{self, GraphicsNews, MachineState, Op, Response, StateChange};
+use crate::protocol::{GraphicsNews, MachineState, StateChange};
 use crate::state::{self, Event, Refused, Status};
 use crate::store;
-use crate::tools::{Programs, requested};
-use guesthouse_remote_view_core::pairing::Event as PairEvent;
+use crate::tools::Programs;
 use std::collections::BTreeMap;
-use std::fs;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod adopt;
 mod alpine;
 mod clock;
 mod diagnostics;
 mod disc;
-mod ending;
+pub(crate) mod ending;
 mod guard;
+mod handle;
 mod helper;
 mod install;
-use install::{Sizes, Tools};
 mod kali;
+mod kosm_helpers;
+mod memory_pressure;
 mod pairing;
 mod pause;
 mod power;
@@ -43,6 +41,7 @@ mod share;
 mod shared_folder;
 mod shutdown;
 mod snapshot;
+mod spawn;
 mod start_over;
 mod tpm;
 mod vdec;
@@ -51,7 +50,8 @@ mod webdav;
 /// The pid file in a machine's run folder, which also tells snapshots the machine runs.
 pub const PID_FILE: &str = "machine.pid";
 /// QEMU's own output, and so the reason it did not start.
-const LOG_FILE: &str = "qemu.log";
+#[cfg(test)]
+const LOG_FILE: &str = crate::vmm::QEMU_LOG_FILE;
 const POLL: Duration = Duration::from_millis(200);
 /// How long a guest has to react to the power button press before it is pressed once more. The
 /// first press may only have woken a guest whose display was off (measured on Windows 11 ARM:
@@ -216,7 +216,9 @@ struct Shared {
     wake: clock::Wake,
     slots: Mutex<BTreeMap<String, Slot>>,
     sleep: Mutex<Option<power::Sleep>>,
+    pressure: Mutex<memory_pressure::Controller>,
     debug_power: bool,
+    debug_pressure: bool,
     /// Each machine's pairing, the shared host-timed one (`pairing.rs`).
     pairing: guesthouse_remote_view_core::session::Sessions,
     subscribers: Mutex<Vec<(u64, Sender<String>)>>,
@@ -246,17 +248,28 @@ impl Drop for Subscription {
 impl Agent {
     /// An agent for `config`, which first finds the machines still running from before.
     pub fn new(config: Config) -> Agent {
-        Self::with_power_option(config, crate::environment::text("GUESTHOUSE_DEBUG_POWER").as_deref())
+        Self::with_debug_options(
+            config,
+            crate::environment::text("GUESTHOUSE_DEBUG_POWER").as_deref(),
+            crate::environment::text("GUESTHOUSE_DEBUG_PRESSURE").as_deref(),
+        )
     }
 
+    #[cfg(test)]
     fn with_power_option(config: Config, debug: Option<&str>) -> Agent {
+        Self::with_debug_options(config, debug, None)
+    }
+
+    fn with_debug_options(config: Config, debug_power: Option<&str>, debug_pressure: Option<&str>) -> Agent {
         let agent = Agent {
             shared: Arc::new(Shared {
-                debug_power: !config.signed && debug == Some("1"),
+                debug_power: !config.signed && debug_power == Some("1"),
+                debug_pressure: !config.signed && debug_pressure == Some("1"),
                 config,
                 wake: clock::Wake::new(),
                 slots: Mutex::new(BTreeMap::new()),
                 sleep: Mutex::new(None),
+                pressure: Mutex::new(memory_pressure::Controller::new()),
                 pairing: guesthouse_remote_view_core::session::Sessions::default(),
                 subscribers: Mutex::new(Vec::new()),
                 next_subscriber: Mutex::new(0),
@@ -277,196 +290,6 @@ impl Agent {
         if let Some(identity) = identity {
             let _ = self.shared.build.set(identity);
         }
-    }
-
-    /// Snapshots, simulated sleep and disc changes can wait for QEMU before answering.
-    pub fn handle(&self, line: &str) -> String {
-        let request = match protocol::parse_request(line) {
-            Ok(request) => request,
-            Err((id, why)) => return Response::error(id, why).to_line(),
-        };
-        let id = request.id;
-        let signed = self.shared.config.signed;
-        let result = match request.op {
-            Op::CheckUserMtu { qemu } => {
-                let mut response = Response::ok(id);
-                let binary = self.start_qemu(requested(signed, qemu.as_deref()));
-                response.user_mtu = Some(binary.as_deref().is_some_and(crate::probe::qemu_has_user_mtu));
-                return response.to_line();
-            }
-            Op::List => {
-                let mut response = Response::ok(id);
-                response.machines = Some(self.list());
-                response.shares = Some(self.shares());
-                response.installs = Some(self.installs());
-                response.agent = self.shared.build.get().cloned();
-                return response.to_line();
-            }
-            Op::Start { machine, qemu, rmhost, pvg_host, scale, refresh_hz, share_program } => self.start(
-                &machine,
-                requested(signed, qemu.as_deref()),
-                requested(signed, rmhost.as_deref()),
-                requested(signed, pvg_host.as_deref()),
-                StartAsk { scale, refresh_hz, share_program: requested(signed, share_program.as_deref()) },
-            ),
-            Op::Share { machine, on, pairing, pairing_seconds, rmhost } => self.share(
-                &machine,
-                on,
-                pairing.then(|| pairing_seconds.unwrap_or(crate::remote::PAIRING_SECONDS)),
-                requested(signed, rmhost.as_deref()),
-            ),
-            Op::Disc { machine, path, force } => self.change_disc(&machine, path.as_deref(), force),
-            Op::Close { machine, shutdown_by_default } => self.close_machine(&machine, shutdown_by_default),
-            Op::Shutdown { machine } => self.shut_down(&machine, None),
-            Op::SyncClock { machine } => {
-                self.sync_clock(Some(&machine));
-                Ok(())
-            }
-            Op::ForceOff { machine } => self.force_off(&machine),
-            Op::Restart { machine, qemu, rmhost, pvg_host, scale, refresh_hz, share_program } => {
-                let again = StartAgain {
-                    qemu: requested(signed, qemu),
-                    rmhost: requested(signed, rmhost),
-                    pvg_host: requested(signed, pvg_host),
-                    scale,
-                    refresh_hz,
-                    share_program: requested(signed, share_program),
-                };
-                self.shut_down(&machine, Some(again))
-            }
-            Op::Reset { machine } => self.reset(&machine),
-            Op::Pause { machine } => self.pause(&machine),
-            Op::Continue { machine } => self.resume(&machine, None),
-            Op::DebugPower { event } => self.debug_power(&event),
-            Op::Snapshot { machine, name } => match self.snapshot(&machine, &name) {
-                Ok(taken) => {
-                    let mut response = Response::ok(id);
-                    response.snapshot = Some(taken);
-                    return response.to_line();
-                }
-                Err(why) => Err(why),
-            },
-            Op::Install {
-                name,
-                guest,
-                file,
-                windows_express,
-                keep_windows_auto_logon,
-                windows_sha256,
-                qemu,
-                pvg_host,
-                driver_dir,
-                cores,
-                memory_mb,
-                disk_gb,
-                desktop,
-                account,
-                keychain_id,
-                password,
-                remote_desktop,
-                ssh,
-                disk_folder,
-                lean,
-            } => match self.install_start(
-                &name,
-                &guest,
-                file,
-                Tools {
-                    windows_express,
-                    keep_windows_auto_logon,
-                    windows_sha256,
-                    qemu: requested(signed, qemu),
-                    pvg_host: requested(signed, pvg_host),
-                    driver_dir: requested(signed, driver_dir).map(PathBuf::from),
-                    account,
-                    keychain_id,
-                    password,
-                    desktop,
-                    remote_access: crate::install::remote_access::RemoteAccess {
-                        remote_desktop: remote_desktop.unwrap_or(false),
-                        ssh: ssh.unwrap_or(false),
-                    },
-                    disk_folder: disk_folder.as_deref().filter(|s| !s.trim().is_empty()).map(PathBuf::from),
-                    lean: lean.unwrap_or(false),
-                    sizes: Sizes { cores, memory_mb, disk_gb },
-                },
-            ) {
-                Ok(machine) => {
-                    let mut response = Response::ok(id);
-                    response.machine = Some(machine);
-                    return response.to_line();
-                }
-                Err(why) => Err(why),
-            },
-            Op::InstallChoose { machine, choice, path, password } => {
-                self.install_choose(&machine, &choice, path, password)
-            }
-            Op::InstallStatus { machine } => {
-                let mut response = Response::ok(id);
-                response.installs =
-                    Some(self.installs().into_iter().filter(|i| i.machine == machine).collect());
-                return response.to_line();
-            }
-            Op::InstallCancel { machine } => self.install_cancel(&machine),
-            Op::StartOver {
-                machine,
-                keep_windows_auto_logon,
-                guest,
-                file,
-                qemu,
-                pvg_host,
-                driver_dir,
-                cores,
-                memory_mb,
-                disk_gb,
-                desktop,
-                account,
-                password,
-                remote_desktop,
-                ssh,
-                lean,
-            } => self.start_over(
-                &machine,
-                guest.as_deref(),
-                file,
-                Tools {
-                    qemu: requested(signed, qemu),
-                    pvg_host: requested(signed, pvg_host),
-                    driver_dir: requested(signed, driver_dir).map(PathBuf::from),
-                    account,
-                    password,
-                    desktop,
-                    remote_access: crate::install::remote_access::RemoteAccess {
-                        remote_desktop: remote_desktop.unwrap_or(false),
-                        ssh: ssh.unwrap_or(false),
-                    },
-                    disk_folder: None,
-                    windows_express: false,
-                    keep_windows_auto_logon,
-                    windows_sha256: None,
-                    keychain_id: None,
-                    lean: lean.unwrap_or(false),
-                    sizes: Sizes { cores, memory_mb, disk_gb },
-                },
-            ),
-            Op::PairClose { machine } => self.pair_event(&machine, PairEvent::Stop),
-            Op::PairAccept { machine } => self.pair_event(&machine, PairEvent::Accept),
-            Op::PairDecline { machine } => self.pair_event(&machine, PairEvent::Decline),
-            Op::DeviceAllow { machine, fingerprint, what, on } => {
-                self.device_command(&machine, |policy| policy.device_allow(&fingerprint, &what, on))
-            }
-            Op::DeviceRevoke { machine, fingerprint } => {
-                self.device_command(&machine, |policy| policy.device_revoke(&fingerprint))
-            }
-            Op::DeviceDrop { machine } => {
-                self.device_command(&machine, |_| Ok(guesthouse_remote_view_core::ctl::device_drop()))
-            }
-        };
-        match result {
-            Ok(()) => Response::ok(id),
-            Err(why) => Response::error(id, why),
-        }
-        .to_line()
     }
 
     /// Every machine in the machines folder, and any running one whose folder is gone.
@@ -578,317 +401,7 @@ impl Agent {
     }
 
     fn control_socket(&self, id: &str) -> PathBuf {
-        store::run_folder(&self.shared.config.machines, id).join("qmp.sock")
-    }
-
-    /// Checks what starting needs, and starts it. The graphics process is started first, and a
-    /// thread waits for its socket and then starts QEMU, so the request does not wait for it.
-    fn spawn(
-        &self,
-        run: u64,
-        machine: &store::Machine,
-        launch: &mut Launch,
-        qemu: Option<&str>,
-        pvg_host: Option<&str>,
-        share_program: Option<&str>,
-    ) -> Result<(), String> {
-        let id = machine.id.as_str();
-        if let Some(problem) = launch.problem() {
-            return Err(problem);
-        }
-        let qemu = self.start_qemu(qemu).ok_or("No QEMU is set. Choose it in Settings, General.")?;
-        if !qemu.is_file() {
-            return Err(format!("QEMU is not at {}", qemu.display()));
-        }
-        if launch.network.mode == crate::network::NetworkMode::Bridged && !crate::probe::qemu_has_vmnet(&qemu)
-        {
-            return Err("Bridged networking requires a QEMU built with vmnet support.".into());
-        }
-        self.resolve_shared_folder(id, machine, &qemu, share_program, launch)?;
-        if let Some(problem) = launch.problem() {
-            return Err(problem);
-        }
-        // A machine's sound card plays on the Mac when this QEMU was built to.
-        // The person's switch can turn that off, which gives it the silent backend.
-        let sound = launch.sound_on && crate::probe::qemu_has_audio(&qemu, launch::SOUND_BACKEND);
-        // A Linux machine's processors in x86's ordering when it asks and this QEMU knows how;
-        // otherwise as any other, and the guest is not told.
-        let tso = launch.tso && crate::probe::qemu_has_tso(&qemu);
-        if launch.tso && !tso {
-            eprintln!(
-                "guesthouse-agent: {id}: machine.json asks for tso, but {} does not know -accel hvf,tso=on: started without it",
-                qemu.display()
-            );
-        }
-        let large_mtu = launch.large_mtu && crate::probe::qemu_has_user_mtu(&qemu);
-        if launch.large_mtu && !large_mtu {
-            eprintln!(
-                "guesthouse-agent: {id}: {} does not advertise an MTU for user networking, using the default",
-                qemu.display()
-            );
-        }
-        let mut launch = Launch { sound, tso, large_mtu, ..launch.clone() };
-        if launch.secure_boot {
-            let mut dirs = Vec::new();
-            if let Some(qdir) = qemu.parent() {
-                if let Some(contents) = qdir.parent() {
-                    dirs.push(contents.join("Resources/qemu"));
-                }
-                dirs.push(qdir.to_path_buf());
-            }
-            if let Some(fw) = &self.shared.config.install.firmware_dir {
-                dirs.push(fw.clone());
-            }
-            launch.firmware_code = crate::security::find_secure_boot_firmware(
-                Path::new(&machine.folder),
-                &dirs,
-                self.shared.config.signed,
-            )
-            .ok_or_else(|| {
-                "Secure Boot is enabled, but edk2-aarch64-secure-code.fd was not found.".to_owned()
-            })?;
-        }
-        if launch.tpm_socket.is_some() {
-            let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
-            if crate::security::find_swtpm(exe.as_deref(), self.shared.config.signed).is_none() {
-                return Err(
-                    "Virtual TPM 2.0 is enabled, but swtpm was not found (install with: brew install swtpm)."
-                        .to_owned(),
-                );
-            }
-        }
-        let host = self.check_graphics(&qemu, pvg_host)?;
-        self.settle_kosm(&mut launch, &qemu, &host)?;
-        let starting = crate::snapshots::lock_stopped(&self.shared.config.machines, machine)?;
-        let run_dir = launch.run_dir.clone();
-        store::make_run_folder_private(&run_dir)
-            .map_err(|error| format!("cannot make {}: {error}", run_dir.display()))?;
-        webdav::stop_leftover(&run_dir);
-        for stale in [
-            &launch.control_socket,
-            &launch.input_socket,
-            &launch.remote_socket,
-            &launch.clipboard_socket,
-            &launch.guest_agent_socket,
-            &run_dir.join("serial.sock"),
-            &run_dir.join(PID_FILE),
-            &run_dir.join(launch::QEMU_PID_FILE),
-            &run_dir.join(crate::security::TPM_PID_FILE),
-            &run_dir.join(crate::security::TPM_SOCKET),
-            &run_dir.join("apps.sock"),
-            &run_dir.join(vdec::VDEC_SOCKET_FILE),
-            &run_dir.join(vdec::VDEC_PID_FILE),
-            &run_dir.join(vdec::VDEC_LOG_FILE),
-        ] {
-            let _ = fs::remove_file(stale);
-        }
-        crate::throwaway::prepare_run(machine, &mut launch)?;
-        let agent = self.clone();
-        let id = id.to_string();
-        thread::spawn(move || {
-            // The PID is published by spawn_qemu. Do not lose the lock when
-            // the request returns to the client before this worker starts.
-            let _starting = starting;
-            let started = agent.start_host(&id, run, &launch, &host).and_then(|()| {
-                agent
-                    .start_tpm(&launch)
-                    .and_then(|()| {
-                        agent
-                            .spawn_qemu(&id, run, &mut launch, &qemu)
-                            .inspect(|()| agent.start_vdec(&id, &launch))
-                            .inspect_err(|_| {
-                                agent.stop_tpm(&launch.run_dir);
-                            })
-                    })
-                    .inspect_err(|_| agent.stop_host(&id))
-            });
-            if let Err(reason) = started {
-                crate::throwaway::cleanup_after_stop(
-                    &agent.shared.config.machines,
-                    &id,
-                    &launch.run_dir,
-                    false,
-                );
-                agent.apply(&id, Some(run), Event::StartRefused { reason });
-            }
-        });
-        Ok(())
-    }
-
-    /// Starts the QEMU process and the threads that watch it.
-    fn spawn_qemu(&self, id: &str, run: u64, launch: &mut Launch, qemu: &Path) -> Result<(), String> {
-        let overlay = alpine::prepare(launch).or_else(|| kali::prepare(launch));
-        let run_dir = &launch.run_dir;
-        let log = crate::agent_log::output(&run_dir.join(LOG_FILE), false)
-            .map_err(|error| format!("cannot write {}: {error}", run_dir.join(LOG_FILE).display()))?;
-        let mut command = crate::environment::Child::Tool.command(qemu);
-        command
-            .args(launch::qemu_args(launch))
-            .envs(launch::qemu_env(launch))
-            .current_dir(run_dir)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().map_err(|error| error.to_string())?)
-            .stderr(log)
-            // Its own process group, so a signal meant for the agent does not reach it.
-            .process_group(0);
-        let webdav = webdav::start(launch)?;
-        let mut child = command.spawn().map_err(|error| format!("cannot run {}: {error}", qemu.display()))?;
-        let pid = process::identify(child.id() as i32).unwrap_or(Pid {
-            pid: child.id() as i32,
-            // It was gone before it could be looked at; the watcher is about to say so.
-            started: "0.000000".into(),
-        });
-        if let Err(error) = process::write_file(&run_dir.join(PID_FILE), &pid) {
-            // Another client must never find writable disks with an untracked QEMU.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("Cannot record the machine process: {error}"));
-        }
-        if let Some(slot) = lock(&self.shared.slots).get_mut(id) {
-            slot.pid = Some(pid);
-        }
-        let agent = self.clone();
-        let (watch_id, watch_dir) = (id.to_string(), run_dir.clone());
-        thread::spawn(move || {
-            agent.watch_child(&watch_id, run, child, &watch_dir, webdav);
-            drop(overlay);
-        });
-        let agent = self.clone();
-        let (ready_id, socket) = (id.to_string(), launch.control_socket.clone());
-        thread::spawn(move || agent.wait_until_ready(&ready_id, run, &socket));
-        Ok(())
-    }
-
-    /// Waits for QEMU, our own child, and tells how it ended.
-    fn watch_child(
-        &self,
-        id: &str,
-        run: u64,
-        mut child: std::process::Child,
-        run_dir: &Path,
-        webdav: Option<webdav::Server>,
-    ) {
-        let status = child.wait();
-        drop(webdav);
-        let _ = fs::remove_file(run_dir.join(PID_FILE));
-        let event = Event::Exited(ending::of_child(run_dir, status));
-        self.share_stop(id);
-        self.stop_vdec(id, run_dir);
-        self.stop_host(id);
-        self.stop_tpm(run_dir);
-        crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
-        self.apply(id, Some(run), event);
-    }
-
-    /// Calls the machine running once QEMU answers on its control socket.
-    fn wait_until_ready(&self, id: &str, run: u64, socket: &Path) {
-        let deadline = Instant::now() + self.shared.config.start_timeout;
-        let mut directory = crate::watch::Watch::parent(socket);
-        while Instant::now() < deadline {
-            if !self.is_starting(id, run) {
-                return;
-            }
-            if control::talk(socket, None).is_ok() {
-                self.apply(id, Some(run), Event::Ready);
-                self.share_when_ready(id);
-                return;
-            }
-            // Creation can precede listen(). Only a QMP handshake counts,
-            // and the usual retry stays in place if nothing else is written.
-            let left = POLL.min(deadline.saturating_duration_since(Instant::now()));
-            if let Some((_, watch)) = &directory {
-                if watch.wait(left).is_err() {
-                    directory = None;
-                }
-            } else {
-                thread::sleep(left);
-            }
-        }
-        if matches!(self.apply(id, Some(run), Event::StartTimedOut), Status::Failed { .. }) {
-            let pid = lock(&self.shared.slots).get(id).and_then(|slot| slot.pid.clone());
-            if let Some(pid) = pid {
-                process::terminate(&pid);
-            }
-        }
-    }
-
-    fn is_starting(&self, id: &str, run: u64) -> bool {
-        lock(&self.shared.slots)
-            .get(id)
-            .is_some_and(|slot| slot.run == run && slot.status() == Status::Starting)
-    }
-
-    /// Finds machines whose QEMU outlived the last agent: pid file and start time agree.
-    fn adopt_running(&self) {
-        let Some(run_root) = self.shared.config.machines.parent().map(|dir| dir.join("Run")) else {
-            return;
-        };
-        let Ok(entries) = fs::read_dir(&run_root) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let file = entry.path().join(PID_FILE);
-            let Some(pid) = process::read_file(&file) else {
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    webdav::stop_leftover(&entry.path());
-                }
-                continue;
-            };
-            let id = entry.file_name().to_string_lossy().into_owned();
-            if !process::is_running(&pid) {
-                let _ = fs::remove_file(&file);
-                // A graphics process left without its QEMU is of no use to anyone.
-                self.end_leftover_host(&id_of(&entry.path()), &entry.path());
-                self.end_leftover_vdec(&id_of(&entry.path()), &entry.path());
-                webdav::stop_leftover(&entry.path());
-                continue;
-            }
-            eprintln!("guesthouse-agent: {id}: found running again, pid {}", pid.pid);
-            let found = ending::Found::now(&entry.path());
-            let status = pause::found(&id, &entry.path().join("qmp.sock"));
-            let (run, ticket) = {
-                let mut slots = lock(&self.shared.slots);
-                let slot = slots.entry(id.clone()).or_default();
-                slot.run += 1;
-                slot.status = Some(status.clone().unwrap_or(Status::Unresponsive));
-                slot.pid = Some(pid.clone());
-                (slot.run, slot.ticket)
-            };
-            if status.is_none() {
-                self.recheck_adopted(&id, run, ticket);
-            }
-            self.adopt_host(&id, run, &entry.path());
-            self.adopt_vdec(&id, &entry.path());
-            self.adopt_share(&id, &entry.path());
-            // A machine found running with sharing allowed and no rmhost is shared now.
-            if self.share_state(&id).is_none() && self.shared.config.rmhost.is_some() {
-                let agent = self.clone();
-                let id = id.clone();
-                thread::spawn(move || agent.share_when_ready(&id));
-            }
-            let agent = self.clone();
-            thread::spawn(move || agent.watch_found(&id, run, &pid, &file, &found));
-        }
-    }
-
-    /// Watches a QEMU that is not our child, by looking for it. The exit status of a process
-    /// that is not our child is not ours to know; how it ended is judged from what it left
-    /// (`ending::Found`), and said as not known when nothing tells.
-    fn watch_found(&self, id: &str, run: u64, pid: &Pid, pid_file: &Path, found: &ending::Found) {
-        process::wait_for_exit(pid);
-        let _ = fs::remove_file(pid_file);
-        let ending = pid_file.parent().map(|run_dir| found.ending(run_dir)).unwrap_or_default();
-        self.share_stop(id);
-        if let Some(run_dir) = pid_file.parent() {
-            self.stop_vdec(id, run_dir);
-            webdav::stop_leftover(run_dir);
-        }
-        self.stop_host(id);
-        if let Some(run_dir) = pid_file.parent() {
-            self.stop_tpm(run_dir);
-            crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
-        }
-        self.apply(id, Some(run), Event::Exited(ending));
+        crate::vmm::control_socket_for_run_dir(&store::run_folder(&self.shared.config.machines, id))
     }
 
     /// A start: applies it and opens a new run.
@@ -996,3 +509,6 @@ fn id_of(run_dir: &Path) -> String {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+
+#[cfg(test)]
+mod native_vmm_tests;

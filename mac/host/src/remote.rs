@@ -11,6 +11,7 @@
 use crate::launch::Launch;
 use crate::protocol::{CloseReason, DeviceInfo, Pending};
 use crate::store::{self, MACHINE_FILE};
+use crate::vmm::{self, VmmKind, VmmPreference};
 use guesthouse_remote_view_core::ctl;
 use guesthouse_remote_view_core::events::PairingEvent;
 #[cfg(test)]
@@ -89,14 +90,38 @@ fn port_is_free(port: u16) -> bool {
     UdpSocket::bind(("0.0.0.0", port)).is_ok()
 }
 
-/// The arguments for `rmhost serve`: the machine's frames, its own input socket, its own port
-/// and state folder, and the name viewers are shown. Never `-p`: pairing is opened by a line on
-/// its standard input, for a time.
+/// The arguments for `rmhost serve`: the machine's frames, its own input socket (`-v vmm.sock`
+/// on native `guesthouse-vmm`, `-q remote.sock` on QEMU), its own port and state folder, and the
+/// name viewers are shown. Never `-p`: pairing is opened by a line on its standard input, for a time.
 pub fn serve_args(launch: &Launch, machine_folder: &Path, name: &str, port: u16) -> Vec<String> {
+    let kind = if vmm::detect_kind(&launch.run_dir) == VmmKind::GuesthouseVmm
+        || (launch.vmm == VmmPreference::GuesthouseVmm
+            && !launch.run_dir.join(vmm::BACKEND_MARKER_FILE).exists()
+            && !launch.run_dir.join(vmm::QEMU_CONTROL_SOCKET).exists())
+    {
+        VmmKind::GuesthouseVmm
+    } else {
+        VmmKind::Qemu
+    };
+    serve_args_for_kind(launch, machine_folder, name, port, kind)
+}
+
+/// Builds `rmhost serve` arguments for an explicit [`VmmKind`].
+pub fn serve_args_for_kind(
+    launch: &Launch,
+    machine_folder: &Path,
+    name: &str,
+    port: u16,
+    kind: VmmKind,
+) -> Vec<String> {
+    let (flag, socket) = match kind {
+        VmmKind::GuesthouseVmm => ("-v", launch.run_dir.join(vmm::NATIVE_CONTROL_SOCKET)),
+        VmmKind::Qemu => ("-q", launch.remote_socket.clone()),
+    };
     vec![
         "serve".to_string(),
-        "-q".into(),
-        launch.remote_socket.display().to_string(),
+        flag.into(),
+        socket.display().to_string(),
         "-n".into(),
         launch.frame_name.clone(),
         "-l".into(),
@@ -238,3 +263,99 @@ pub fn state_folder(machine_folder: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod native_vmm_tests {
+    use super::*;
+    use std::fs;
+
+    fn sample_launch(run_dir: PathBuf, vmm: VmmPreference) -> Launch {
+        Launch {
+            kind: "linux".into(),
+            scale: crate::launch::DEFAULT_SCALE,
+            keyboard: None,
+            sound: false,
+            sound_on: true,
+            tso: false,
+            large_mtu: false,
+            memory_give_back: false,
+            host_swap_mb: 0,
+            kosm_input: false,
+            kosm_bus: true,
+            kosm_bus_services: Default::default(),
+            kosm_fs_bin: None,
+            kosm_rom: None,
+            hostmem_mb: 0,
+            cores: 4,
+            memory_mb: 4096,
+            disk: "/m/f/disk.img".into(),
+            disk_flush: Default::default(),
+            system_disk_virtio: true,
+            firmware_code: "/m/f/code.fd".into(),
+            firmware_vars: "/m/f/vars.fd".into(),
+            stick: None,
+            installer: None,
+            disc: None,
+            manual_linux: false,
+            answer_disc: None,
+            installer_boot: None,
+            modes: vec![],
+            frame_name: "guesthouse.f".into(),
+            control_socket: run_dir.join("qmp.sock"),
+            input_socket: run_dir.join("input.sock"),
+            remote_socket: run_dir.join("remote.sock"),
+            clipboard_socket: run_dir.join("clip.sock"),
+            app_windows_socket: None,
+            guest_agent_socket: run_dir.join("agent.sock"),
+            host_socket: run_dir.join("host.sock"),
+            host_control: run_dir.join("control.sock"),
+            run_dir,
+            shared_folder: None,
+            extra_disks: vec![],
+            network: Default::default(),
+            tpm_state: None,
+            tpm_socket: None,
+            secure_boot: false,
+            vmm,
+        }
+    }
+
+    #[test]
+    fn serve_args_uses_vmm_sock_for_native_vmm_and_remote_sock_for_qemu() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().to_path_buf();
+        let launch = sample_launch(run_dir.clone(), VmmPreference::Auto);
+
+        // Explicit kind selection.
+        let native_args =
+            serve_args_for_kind(&launch, Path::new("/m/f"), "Fedora", 7791, VmmKind::GuesthouseVmm);
+        assert_eq!(native_args[0..3], ["serve", "-v", &run_dir.join("vmm.sock").display().to_string()]);
+        assert!(!native_args.iter().any(|a| a.contains("remote.sock")));
+        assert!(!native_args.contains(&"-p".to_string()));
+
+        let qemu_args = serve_args_for_kind(&launch, Path::new("/m/f"), "Fedora", 7791, VmmKind::Qemu);
+        assert_eq!(qemu_args[0..3], ["serve", "-q", &run_dir.join("remote.sock").display().to_string()]);
+
+        // Runtime detection via `vmm.backend` marker selects `-v <run_dir>/vmm.sock` even with `vmm = Auto`.
+        fs::write(run_dir.join(vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
+        let auto_native = serve_args(&launch, Path::new("/m/f"), "Fedora", 7791);
+        assert_eq!(auto_native[0..3], ["serve", "-v", &run_dir.join("vmm.sock").display().to_string()]);
+
+        // Runtime detection via `vmm.backend = qemu` stays on `-q <run_dir>/remote.sock`.
+        fs::write(run_dir.join(vmm::BACKEND_MARKER_FILE), "qemu\n").unwrap();
+        let auto_qemu = serve_args(&launch, Path::new("/m/f"), "Fedora", 7791);
+        assert_eq!(auto_qemu[0..3], ["serve", "-q", &run_dir.join("remote.sock").display().to_string()]);
+
+        // Without marker, presence of `vmm.sock` selects native `-v`.
+        fs::remove_file(run_dir.join(vmm::BACKEND_MARKER_FILE)).unwrap();
+        fs::write(run_dir.join(vmm::NATIVE_CONTROL_SOCKET), "").unwrap();
+        let sock_native = serve_args(&launch, Path::new("/m/f"), "Fedora", 7791);
+        assert_eq!(sock_native[0..3], ["serve", "-v", &run_dir.join("vmm.sock").display().to_string()]);
+
+        // Explicit `VmmPreference::GuesthouseVmm` without marker/qmp.sock also selects `-v`.
+        fs::remove_file(run_dir.join(vmm::NATIVE_CONTROL_SOCKET)).unwrap();
+        let pref_launch = sample_launch(run_dir.clone(), VmmPreference::GuesthouseVmm);
+        let pref_native = serve_args(&pref_launch, Path::new("/m/f"), "Fedora", 7791);
+        assert_eq!(pref_native[0..3], ["serve", "-v", &run_dir.join("vmm.sock").display().to_string()]);
+    }
+}

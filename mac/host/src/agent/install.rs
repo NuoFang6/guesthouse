@@ -188,27 +188,8 @@ impl MachineControl for AgentControl {
     }
 
     fn convert_disk(&mut self, image: &Path, out: &Path) -> Result<(), String> {
-        // The QEMU the request named, else the agent's, else the one its machines start with.
-        let qemu = self
-            .tools
-            .qemu
-            .as_ref()
-            .map(PathBuf::from)
-            .or_else(|| self.agent.shared.config.qemu.clone())
-            .or_else(|| {
-                // A signed build takes no QEMU from the environment or a lab's build.
-                if self.agent.shared.config.signed {
-                    return None;
-                }
-                tools::locate(Tool::PvgQemu, &Places::on_this_mac(Tool::PvgQemu, None, None, false))
-                    .ok()
-                    .map(|found| found.path)
-            })
-            .ok_or("No QEMU was found to make the disk with.")?;
-        // QEMU's control socket for the copy is made here, before the machine's first start.
-        store::make_run_folder_private(&self.run_dir)
-            .map_err(|e| format!("Cannot make {}: {e}", self.run_dir.display()))?;
-        crate::install::convert::qcow2_to_raw(&qemu, image, out, &self.run_dir.join("convert.sock"))
+        // Pure-Rust qcow2-to-raw conversion runs in-process without QEMU or a control socket.
+        crate::install::convert::convert_qcow2_to_raw(image, out)
     }
 
     fn start(&mut self, id: &str) -> Result<(), String> {
@@ -242,16 +223,17 @@ impl MachineControl for AgentControl {
     }
 
     fn press_key(&mut self, _: &str, qcode: &str) -> Result<(), String> {
-        crate::control::send_key(&self.run_dir.join("qmp.sock"), qcode)
+        crate::vmm::control_for_run_dir(&self.run_dir)
+            .send_key(qcode)
             .map_err(|e| format!("Could not press a key in the machine: {e}"))
     }
 
     fn disk_written(&mut self, _: &str) -> Option<u64> {
-        crate::control::bytes_written(&self.run_dir.join("qmp.sock")).ok().flatten()
+        crate::vmm::control_for_run_dir(&self.run_dir).bytes_written().ok().flatten()
     }
 
     fn disc_read(&mut self, _: &str) -> Option<u64> {
-        crate::control::disc_bytes_read(&self.run_dir.join("qmp.sock")).ok().flatten()
+        crate::vmm::control_for_run_dir(&self.run_dir).disc_bytes_read().ok().flatten()
     }
 
     fn now_ms(&mut self) -> u64 {
@@ -741,5 +723,56 @@ mod tests {
         // An older record, with no disk in it, still loads.
         let older = json.replace(",\"disk_gb\":96", "");
         assert_eq!(serde_json::from_str::<InstallInfo>(&older).unwrap().disk_gb, None);
+    }
+
+    #[test]
+    fn convert_disk_runs_pure_rust_without_qemu() {
+        let dir = tempfile::tempdir().unwrap();
+        let machines = dir.path().join("Machines");
+        let vm = machines.join("fed");
+        let run = store::run_folder(&machines, "fed");
+        fs::create_dir_all(&vm).unwrap();
+
+        // Minimal 1-cluster qcow2 v3 image (4 KiB virtual disk filled with 0x5a).
+        let cs = 4096usize;
+        let mut qcow2 = vec![0u8; cs * 4];
+        qcow2[0..4].copy_from_slice(b"QFI\xfb");
+        qcow2[4..8].copy_from_slice(&3u32.to_be_bytes());
+        qcow2[20..24].copy_from_slice(&12u32.to_be_bytes());
+        qcow2[24..32].copy_from_slice(&(cs as u64).to_be_bytes());
+        qcow2[36..40].copy_from_slice(&1u32.to_be_bytes());
+        qcow2[40..48].copy_from_slice(&(cs as u64).to_be_bytes());
+        qcow2[96..100].copy_from_slice(&4u32.to_be_bytes());
+        qcow2[100..104].copy_from_slice(&104u32.to_be_bytes());
+        qcow2[cs..cs + 8].copy_from_slice(&((1u64 << 63) | ((cs * 2) as u64)).to_be_bytes());
+        qcow2[cs * 2..cs * 2 + 8].copy_from_slice(&((1u64 << 63) | ((cs * 3) as u64)).to_be_bytes());
+        qcow2[cs * 3..cs * 4].fill(0x5a);
+
+        let src = dir.path().join("fedora.qcow2");
+        let dst = vm.join("disk.img");
+        fs::write(&src, &qcow2).unwrap();
+
+        let agent = Agent::new(crate::agent::Config {
+            machines,
+            qemu: None,
+            rmhost: None,
+            pvg_host: None,
+            share: None,
+            vdec: None,
+            install: crate::agent::InstallConfig::default(),
+            signed: true,
+            shutdown_timeout: Duration::from_secs(1),
+            second_press_after: Duration::from_secs(1),
+            start_timeout: Duration::from_secs(1),
+        });
+        let mut control = AgentControl {
+            agent,
+            tools: Tools::default(),
+            machine_dir: vm,
+            run_dir: run,
+            clock: Arc::new(RealClock::default()),
+        };
+        control.convert_disk(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), vec![0x5au8; cs]);
     }
 }

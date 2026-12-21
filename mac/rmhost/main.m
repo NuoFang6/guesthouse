@@ -161,8 +161,8 @@ static void usage(void)
             "usage: rmhost record OUT.mov SECONDS [-n NAME] [-b BITS] [-8] [-w SECONDS]\n"
             "       rmhost stats SECONDS [-n NAME] [-b BITS] [-8] [-w SECONDS]\n"
 #ifdef RMHOST_SERVE
-            "       rmhost serve -q QMP_SOCKET [-n NAME] [-l ADDR:PORT] [-s STATE_DIR]\n"
-            "                    [-N HOST_NAME] [-p] [-b BITS] [-8]\n"
+            "       rmhost serve [-q QMP_SOCKET | -v VMM_SOCKET] [-n NAME] [-l ADDR:PORT]\n"
+            "                    [-s STATE_DIR] [-N HOST_NAME] [-p] [-b BITS] [-8]\n"
 #else
             "       (serve: not built in; build.sh builds it with remoteman's core)\n"
 #endif

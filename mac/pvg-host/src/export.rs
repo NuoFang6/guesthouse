@@ -30,15 +30,21 @@
 //! up is let go of ([`Shown::Forget`]). Before the guest's driver starts, the picture is the
 //! firmware's framebuffer (`early`).
 
+mod counts;
 pub mod early;
 mod plan;
+mod publisher;
 
+pub use counts::Counts;
+use counts::{note_copied, note_zero_copy};
 use plan::{Outcome, Plan};
+pub use publisher::Publisher;
+use publisher::{DirectCheck, pvg_export_defer, pvg_export_fill_slot, pvg_export_readers};
 
 use crate::display::{Glyph, Showing, ShownSurface};
 use crate::own;
-use std::ffi::{CString, c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -49,73 +55,11 @@ pub const LOOK_EVERY: Duration = Duration::from_millis(20);
 /// Maximum concurrent async Metal frame exports in flight so GPU copies pipeline without
 /// starving readers of the 8-slot pool.
 const MAX_IN_FLIGHT: usize = 2;
-const ERROR_ROOM: usize = 256;
 /// The format of a surface shown through Kosmodrom's display:
 /// BGRA8 SDR, packed BGR10A2 PQ (`l10r`), or half-float linear scRGB (`RGhA`).
 pub(crate) const FORMAT_BGRA: u32 = 0x4247_5241;
 pub(crate) const FORMAT_L10R: u32 = u32::from_be_bytes(*b"l10r");
 pub(crate) const FORMAT_RGHA: u32 = 0x5247_6841;
-
-unsafe extern "C" {
-    fn pvg_export_open(name: *const c_char, error: *mut c_char, room: usize) -> *mut c_void;
-    fn pvg_export_resize(
-        export: *mut c_void,
-        metal: *mut c_void,
-        usage: u64,
-        width: u32,
-        height: u32,
-        format: u32,
-    ) -> u32;
-    fn pvg_export_acquire(export: *mut c_void, slot: *mut i32, generation: *mut u32) -> *mut c_void;
-    fn pvg_export_publish(export: *mut c_void, slot: i32, generation: u32);
-    fn pvg_export_shared_event(export: *mut c_void, signal_value: *mut u64) -> *mut c_void;
-    fn pvg_export_publish_gpu(
-        export: *mut c_void,
-        slot: i32,
-        generation: u32,
-        host_time: u64,
-        signal_value: u64,
-    ) -> u64;
-    fn pvg_export_complete_gpu(
-        export: *mut c_void,
-        slot: i32,
-        generation: u32,
-        host_time: u64,
-        sequence: u64,
-        completed: bool,
-    );
-    fn pvg_mach_time_now() -> u64;
-    fn pvg_export_cancel(export: *mut c_void, slot: i32, generation: u32);
-    fn pvg_export_cursor_glyph(
-        export: *mut c_void,
-        pixels: *const u8,
-        width: u32,
-        height: u32,
-        hot_x: u32,
-        hot_y: u32,
-    );
-    fn pvg_export_cursor_state(export: *mut c_void, x: i32, y: i32, shown: bool);
-    fn pvg_export_counts(export: *mut c_void, sent: *mut u64, dropped: *mut u64);
-    fn pvg_export_readers(export: *mut c_void) -> u32;
-    fn pvg_export_defer(export: *mut c_void);
-    fn pvg_export_copy_slot(
-        export: *mut c_void,
-        slot: i32,
-        pixels: *mut u8,
-        room: usize,
-        width: *mut u32,
-        height: *mut u32,
-        bytes_per_pixel: *mut u32,
-    ) -> bool;
-    fn pvg_export_fill_slot(
-        export: *mut c_void,
-        slot: i32,
-        pixels: *const u8,
-        width: u32,
-        height: u32,
-    ) -> bool;
-    fn pvg_export_close(export: *mut c_void);
-}
 
 /// The answer to a guest's word that a surface is shown: its `seq`, and whether its picture went
 /// out. Called once for the newest word at least, from the export's thread.
@@ -131,9 +75,22 @@ pub struct Show {
     pub told: ShowTold,
     /// The library's texture over the surface (protocol 1.9); none if it gave none.
     pub texture: Option<Arc<own::Texture>>,
+    /// Optional retained helper-owned `IOSurfaceRef` backing this scanout surface for zero-copy
+    /// direct publish without Copy 1 GPU blit.
+    pub iosurface: Option<Arc<own::IoSurface>>,
     /// Optional GPU shared event and value to wait on before reading `texture`
     /// (`KOSM_FEATURE_SHOW_WAIT`).
     pub wait: Option<(own::WaitEvent, u64)>,
+}
+
+/// Whether the zero-copy helper-owned IOSurface scanout path is enabled
+/// (`GUESTHOUSE_KOSM_ZERO_COPY_SCANOUT`, default ON, `=0` opts out).
+pub(crate) fn zero_copy_scanout_enabled() -> bool {
+    zero_copy_scanout_from_env(std::env::var("GUESTHOUSE_KOSM_ZERO_COPY_SCANOUT").ok().as_deref())
+}
+
+fn zero_copy_scanout_from_env(val: Option<&str>) -> bool {
+    !matches!(val, Some("0"))
 }
 
 /// A picture copied out of a slot: width, height, and four bytes a pixel, blue first (BGRA), or
@@ -160,209 +117,6 @@ pub enum Shown {
     Stop,
 }
 
-/// The bootstrap name, checked in, and the slots behind it.
-pub struct Publisher(*mut c_void);
-
-// SAFETY: the shim's calls other than open are made from the export's thread only, except
-// `publish` and `cancel` from completion handlers which only enqueue/update atomics in rmframes;
-// `Drop` runs only after all `Arc<Publisher>` clones have dropped.
-unsafe impl Send for Publisher {}
-unsafe impl Sync for Publisher {}
-
-/// A slot that is the export's to draw into until it is published or cancelled.
-struct Slot {
-    index: i32,
-    generation: u32,
-    texture: *mut c_void,
-}
-
-impl Publisher {
-    /// Checks in `name`. Fails if another process has it, so a second VM can't take a first
-    /// one's screen.
-    pub fn open(name: &str) -> Result<Self, String> {
-        let name = CString::new(name).map_err(|_| "a frame name can't hold a zero byte".to_owned())?;
-        let mut error = [0 as c_char; ERROR_ROOM];
-        // SAFETY: the name ends in a zero, and the error buffer is as long as it says.
-        let export = unsafe { pvg_export_open(name.as_ptr(), error.as_mut_ptr(), ERROR_ROOM) };
-        if export.is_null() {
-            // SAFETY: the shim wrote a string that ends in a zero into the buffer.
-            let why = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
-            return Err(format!("no frame export: {}", why.to_string_lossy()));
-        }
-        Ok(Self(export))
-    }
-
-    /// New slots of this size and format on `metal`, the display's own device or the default
-    /// one, whose textures allow `usage`. Returns how many there are.
-    ///
-    /// # Safety
-    ///
-    /// `metal` is a live `MTLDevice`.
-    unsafe fn resize(&self, metal: *mut c_void, usage: u64, width: u32, height: u32, format: u32) -> u32 {
-        // SAFETY: the publisher is live, and the caller vouches for the device.
-        unsafe { pvg_export_resize(self.0, metal, usage, width, height, format) }
-    }
-
-    fn acquire(&self) -> Option<Slot> {
-        let (mut index, mut generation) = (0, 0);
-        // SAFETY: the publisher is live, and both numbers are the call's to write.
-        let texture = unsafe { pvg_export_acquire(self.0, &raw mut index, &raw mut generation) };
-        (!texture.is_null()).then_some(Slot { index, generation, texture })
-    }
-
-    fn publish_slot(&self, index: i32, generation: u32) {
-        // SAFETY: the publisher is live, and the slot was handed out by it.
-        unsafe { pvg_export_publish(self.0, index, generation) };
-    }
-
-    fn next_gpu_event(&self) -> Option<(*mut c_void, u64)> {
-        let mut signal = 0u64;
-        // SAFETY: the publisher is live and owns the shared event while alive.
-        let event = unsafe { pvg_export_shared_event(self.0, &raw mut signal) };
-        (!event.is_null() && signal > 0).then_some((event, signal))
-    }
-
-    fn publish_gpu(&self, index: i32, generation: u32, host_time: u64, signal_value: u64) -> u64 {
-        // SAFETY: the publisher is live, and the slot was handed out by it.
-        unsafe { pvg_export_publish_gpu(self.0, index, generation, host_time, signal_value) }
-    }
-
-    fn complete_gpu(&self, index: i32, generation: u32, host_time: u64, sequence: u64, completed: bool) {
-        // SAFETY: the publisher is live, and the slot was handed out by it.
-        unsafe { pvg_export_complete_gpu(self.0, index, generation, host_time, sequence, completed) };
-    }
-
-    fn now() -> u64 {
-        // SAFETY: side-effect-free kernel timestamp read.
-        unsafe { pvg_mach_time_now() }
-    }
-
-    fn cancel_slot(&self, index: i32, generation: u32) {
-        // SAFETY: as above.
-        unsafe { pvg_export_cancel(self.0, index, generation) };
-    }
-
-    fn cancel(&self, slot: Slot) {
-        self.cancel_slot(slot.index, slot.generation);
-    }
-
-    fn set_cursor_glyph(&self, glyph: &Glyph) {
-        if glyph.pixels.len() != glyph.width as usize * glyph.height as usize * 4 {
-            return;
-        }
-        // SAFETY: the publisher is live and `glyph.pixels` covers width * height * 4 bytes.
-        unsafe {
-            pvg_export_cursor_glyph(
-                self.0,
-                glyph.pixels.as_ptr(),
-                glyph.width,
-                glyph.height,
-                glyph.hot_x,
-                glyph.hot_y,
-            );
-        }
-    }
-
-    fn set_cursor_state(&self, x: i32, y: i32, shown: bool) {
-        // SAFETY: the publisher is live.
-        unsafe { pvg_export_cursor_state(self.0, x, y, shown) };
-    }
-
-    /// Frame messages sent to readers, those a reader's queue had no room for, and how many
-    /// readers there are.
-    /// The slot's picture, copied out.
-    fn copy_slot(&self, index: i32, width: u32, height: u32) -> Copied {
-        // Room for an RGhA slot's eight bytes a pixel; a BGRA slot's copy is cut to its four.
-        let mut pixels = vec![0u8; width as usize * height as usize * 8];
-        let (mut wide, mut high, mut bytes) = (0, 0, 0);
-        // SAFETY: the publisher is live, the buffer is as long as it says, and the three numbers
-        // are the call's to write.
-        let copied = unsafe {
-            pvg_export_copy_slot(
-                self.0,
-                index,
-                pixels.as_mut_ptr(),
-                pixels.len(),
-                &raw mut wide,
-                &raw mut high,
-                &raw mut bytes,
-            )
-        };
-        pixels.truncate(width as usize * height as usize * bytes as usize);
-        (copied && (wide, high) == (width, height)).then_some((wide, high, pixels))
-    }
-
-    fn counts(&self) -> (u64, u64, u32) {
-        let (mut sent, mut dropped) = (0, 0);
-        // SAFETY: the publisher is live, and both numbers are the call's to write.
-        let readers = unsafe {
-            pvg_export_counts(self.0, &raw mut sent, &raw mut dropped);
-            pvg_export_readers(self.0)
-        };
-        (sent, dropped, readers)
-    }
-}
-
-impl Drop for Publisher {
-    fn drop(&mut self) {
-        // SAFETY: the publisher is live and is not used again.
-        unsafe { pvg_export_close(self.0) };
-    }
-}
-
-/// What the export has done, for the control socket's `status`.
-#[derive(Default)]
-pub struct Counts {
-    /// How many readers there are.
-    pub readers: AtomicU64,
-    /// Frame messages readers were sent: a frame sent to two readers counts two.
-    pub published: AtomicU64,
-    /// Guest submissions held up by a busy queue, resize, snapshot or lack of slots.
-    /// The newest picture is retried and may still be copied.
-    pub skipped: AtomicU64,
-    /// Frame messages a reader's queue had no room for.
-    pub dropped: AtomicU64,
-    /// Frames the display would not draw into a slot, such as one of the size before.
-    pub failed: AtomicU64,
-    /// Surfaces shown through Kosmodrom's display, and those of them that were not: no such
-    /// surface, or not of the picture's size.
-    pub shown: AtomicU64,
-    pub show_refused: AtomicU64,
-    /// Completed Metal copies from Kosmodrom-owned and PVG-mapped display surfaces.
-    pub owned_copies: AtomicU64,
-    pub mapped_copies: AtomicU64,
-    pub owned_fp16_copies: AtomicU64,
-    pub owned_pq_copies: AtomicU64,
-    /// Whether the picture is now such a surface's, not the firmware's.
-    pub by_kosm: AtomicBool,
-    /// The slots' size, width above height; 0 before there are slots.
-    pub size: AtomicU64,
-    /// Words of the cursor that came through Kosmodrom's display.
-    pub cursors: AtomicU64,
-}
-
-impl Counts {
-    /// The counts as the `status` line shows them.
-    pub fn line(&self) -> String {
-        format!(
-            " readers {} published {} skipped {} dropped {} failed {} kosm {} shown {} refused {} cursor {} owned_copies {} mapped_copies {} owned_fp16_copies {} owned_pq_copies {}",
-            self.readers.load(Ordering::Relaxed),
-            self.published.load(Ordering::Relaxed),
-            self.skipped.load(Ordering::Relaxed),
-            self.dropped.load(Ordering::Relaxed),
-            self.failed.load(Ordering::Relaxed),
-            if self.by_kosm.load(Ordering::Relaxed) { "on" } else { "off" },
-            self.shown.load(Ordering::Relaxed),
-            self.show_refused.load(Ordering::Relaxed),
-            self.cursors.load(Ordering::Relaxed),
-            self.owned_copies.load(Ordering::Relaxed),
-            self.mapped_copies.load(Ordering::Relaxed),
-            self.owned_fp16_copies.load(Ordering::Relaxed),
-            self.owned_pq_copies.load(Ordering::Relaxed),
-        )
-    }
-}
-
 /// The export's thread: the publisher, the display's picture and the counts.
 struct Export {
     publisher: Arc<Publisher>,
@@ -370,6 +124,8 @@ struct Export {
     own: Option<own::Queue>,
     /// The library's texture over the surface on show, if it is one the library keeps.
     texture: Option<Arc<own::Texture>>,
+    /// The library's helper-owned `IOSurfaceRef` for zero-copy direct publish, if available.
+    iosurface: Option<Arc<own::IoSurface>>,
     /// Optional GPU wait event for the pending frame, cleared once its export command buffer is
     /// committed.
     wait: Option<(own::WaitEvent, u64)>,
@@ -377,6 +133,7 @@ struct Export {
     in_flight: Arc<AtomicUsize>,
     /// All in-flight copies use the same publication mode.
     gpu_sync: bool,
+    zero_copy_enabled: bool,
     wake: Sender<Shown>,
     plan: Plan,
     idle_export: bool,
@@ -406,6 +163,7 @@ impl Drop for Export {
     fn drop(&mut self) {
         // The thread ends: no texture stays over a guest's surface.
         self.texture = None;
+        self.iosurface = None;
         self.wait = None;
     }
 }
@@ -469,6 +227,128 @@ impl Export {
         if event.is_some() != self.gpu_sync && self.in_flight.load(Ordering::Acquire) != 0 {
             return Outcome::NoSlot;
         }
+        // Try zero-copy direct publish first when the shown surface is already backed by a
+        // compatible, uncontended helper-owned IOSurface.
+        if self.zero_copy_enabled
+            && let (Some(surface), Some(iosurface)) = (self.surface, self.iosurface.clone())
+        {
+            let format = self.surface_format;
+            let direct_slot =
+                match self.publisher.check_direct(&iosurface, surface.width, surface.height, format) {
+                    DirectCheck::Ready(slot) => Some(slot),
+                    DirectCheck::NeedsRegister => {
+                        if self.in_flight.load(Ordering::Acquire) > 0 {
+                            return Outcome::NoSlot;
+                        }
+                        self.publisher.register_direct(&iosurface, surface.mapping)
+                    }
+                    DirectCheck::Incompatible => None,
+                };
+            if let Some(index) = direct_slot
+                && let Some(generation) = self.publisher.acquire_direct(index)
+            {
+                self.gpu_sync = event.is_some();
+                if self.idle_export {
+                    self.clear_copy();
+                }
+                // Fast path: producer already finished on GPU and no GPU-sync reader event ->
+                // publish directly on CPU with zero Metal command buffers and zero GPU blits.
+                if event.is_none() && self.wait.is_none() {
+                    self.publisher.publish_slot(index, generation);
+                    note_zero_copy(&self.counts, &self.copied, index, surface);
+                    return Outcome::Published;
+                }
+                if self.own.is_none() {
+                    self.own = own::Queue::new();
+                }
+                if let Some(ref queue) = self.own {
+                    let in_flight = Arc::clone(&self.in_flight);
+                    in_flight.fetch_add(1, Ordering::AcqRel);
+                    let copied = Arc::clone(&self.copied);
+                    let deferred_told = if self.wait.is_some() {
+                        Arc::new(Mutex::new(self.untold.take()))
+                    } else {
+                        Arc::new(Mutex::new(None))
+                    };
+                    let wait = self.wait.as_ref().map(|(ev, val)| (ev, *val));
+                    let drawn = if let Some((event, signal_value)) = event {
+                        let host_time = Publisher::now();
+                        let seq_cell = Arc::new(AtomicU64::new(0));
+                        let ready_publisher = Arc::clone(&self.publisher);
+                        let ready_seq = Arc::clone(&seq_cell);
+                        let ready: Box<dyn FnOnce() + Send> = Box::new(move || {
+                            let seq = ready_publisher.publish_gpu(index, generation, host_time, signal_value);
+                            ready_seq.store(seq, Ordering::Release);
+                        });
+                        let done_publisher = Arc::clone(&self.publisher);
+                        let done_counts = Arc::clone(&self.counts);
+                        let done_flight = Arc::clone(&self.in_flight);
+                        let done_wake = self.wake.clone();
+                        let done_seq = Arc::clone(&seq_cell);
+                        let done_told = Arc::clone(&deferred_told);
+                        let done = Box::new(move |completed: bool, _gpu_ns: u64| {
+                            let seq = done_seq.load(Ordering::Acquire);
+                            done_publisher.complete_gpu(index, generation, host_time, seq, completed);
+                            if !completed {
+                                done_counts.failed.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                note_zero_copy(&done_counts, &copied, index, surface);
+                            }
+                            if let Some((show_seq, told)) =
+                                done_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+                            {
+                                if completed {
+                                    done_counts.shown.fetch_add(1, Ordering::Relaxed);
+                                }
+                                told(show_seq, completed);
+                            }
+                            done_flight.fetch_sub(1, Ordering::Release);
+                            let _ = done_wake.send(Shown::Completed);
+                        });
+                        // SAFETY: `event` lives on `Publisher` until `drain_in_flight` finishes.
+                        unsafe { queue.show_direct(wait, Some((event, signal_value, ready)), done) }
+                    } else {
+                        let publisher = Arc::clone(&self.publisher);
+                        let counts = Arc::clone(&self.counts);
+                        let wake = self.wake.clone();
+                        let done_told = Arc::clone(&deferred_told);
+                        let done = Box::new(move |completed: bool, _gpu_ns: u64| {
+                            if completed {
+                                publisher.publish_slot(index, generation);
+                                note_zero_copy(&counts, &copied, index, surface);
+                            } else {
+                                publisher.cancel_slot(index, generation);
+                                counts.failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if let Some((show_seq, told)) =
+                                done_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+                            {
+                                if completed {
+                                    counts.shown.fetch_add(1, Ordering::Relaxed);
+                                }
+                                told(show_seq, completed);
+                            }
+                            in_flight.fetch_sub(1, Ordering::Release);
+                            let _ = wake.send(Shown::Completed);
+                        });
+                        // SAFETY: no export shared event; wait event stays live through CB commit.
+                        unsafe { queue.show_direct(wait, None, done) }
+                    };
+                    if drawn == Showing::Committed {
+                        self.wait = None;
+                        return Outcome::Published;
+                    }
+                    if self.untold.is_none() {
+                        self.untold =
+                            deferred_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+                    }
+                    self.in_flight.fetch_sub(1, Ordering::Release);
+                }
+                self.publisher.cancel_slot(index, generation);
+            }
+            // Direct slot contended or incompatible: fall back seamlessly to GPU-blit slot pool.
+            self.counts.zero_copy_fallbacks.fetch_add(1, Ordering::Relaxed);
+        }
         let Some(slot) = self.publisher.acquire() else {
             return Outcome::NoSlot;
         };
@@ -506,13 +386,13 @@ impl Export {
             let done_wake = self.wake.clone();
             let done_seq = Arc::clone(&seq_cell);
             let done_told = Arc::clone(&deferred_told);
-            let done = Box::new(move |completed: bool| {
+            let done = Box::new(move |completed: bool, gpu_ns: u64| {
                 let seq = done_seq.load(Ordering::Acquire);
                 done_publisher.complete_gpu(index, generation, host_time, seq, completed);
                 if !completed {
                     done_counts.failed.fetch_add(1, Ordering::Relaxed);
                 } else if let Some(surface) = surface {
-                    note_copied(&done_counts, &copied, index, surface, format);
+                    note_copied(&done_counts, &copied, index, surface, format, gpu_ns);
                 }
                 if let Some((show_seq, told)) =
                     done_told.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
@@ -533,11 +413,11 @@ impl Export {
             let counts = Arc::clone(&self.counts);
             let wake = self.wake.clone();
             let done_told = Arc::clone(&deferred_told);
-            let done = Box::new(move |completed: bool| {
+            let done = Box::new(move |completed: bool, gpu_ns: u64| {
                 if completed {
                     publisher.publish_slot(index, generation);
                     if let Some(surface) = surface {
-                        note_copied(&counts, &copied, index, surface, format);
+                        note_copied(&counts, &copied, index, surface, format, gpu_ns);
                     }
                 } else {
                     publisher.cancel_slot(index, generation);
@@ -608,6 +488,7 @@ impl Export {
     /// surface still without an answer gets it, so no flip waits for one.
     fn display_takes_over(&mut self, shown: bool) {
         self.texture = None;
+        self.iosurface = None;
         self.wait = None;
         self.surface = None;
         if let Some((to, _)) = self.snapshot.take() {
@@ -628,6 +509,7 @@ impl Export {
                 self.surface = Some(show.surface);
                 self.surface_format = show.format;
                 self.texture = show.texture;
+                self.iosurface = show.iosurface;
                 self.wait = show.wait;
                 self.untold = Some((show.seq, show.told));
                 self.counts.by_kosm.store(true, Ordering::Relaxed);
@@ -657,6 +539,7 @@ impl Export {
     /// The guest gives up a surface: nothing more is read from it, and the texture kept over it
     /// is let go of. If it is the one on show, its picture stays the one last handed out.
     fn forget(&mut self, mapping: u32) {
+        self.publisher.forget_direct(mapping);
         if self.surface.is_some_and(|surface| surface.mapping == mapping) {
             if self.idle_export && (self.plan.try_again() || self.untold.is_some()) {
                 // No late draw from the retired texture and no stale snapshot in its place.
@@ -664,6 +547,7 @@ impl Export {
             }
             self.surface = None;
             self.texture = None;
+            self.iosurface = None;
             self.wait = None;
             self.plan.tried(&Outcome::NotDrawn);
             if let Some((seq, told)) = self.untold.take() {
@@ -876,30 +760,11 @@ impl Export {
     }
 }
 
-/// Remembers the slot a surface's copy is in, once the GPU is done with it.
-fn note_copied(
-    counts: &Counts,
-    copied: &Mutex<Option<(i32, u32, u32)>>,
-    index: i32,
-    surface: ShownSurface,
-    format: u32,
-) {
-    if format == FORMAT_RGHA && surface.mapping & own::OWN != 0 {
-        counts.owned_fp16_copies.fetch_add(1, Ordering::Relaxed);
-    }
-    if format == FORMAT_L10R && surface.mapping & own::OWN != 0 {
-        counts.owned_pq_copies.fetch_add(1, Ordering::Relaxed);
-    }
-    let counter = if surface.mapping & own::OWN != 0 { &counts.owned_copies } else { &counts.mapped_copies };
-    counter.fetch_add(1, Ordering::Relaxed);
-    *copied.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-        Some((index, surface.width, surface.height));
-}
-
 /// Starts the export's thread over what Kosmodrom's library hands it. It ends when it is told
 /// [`Shown::Stop`]; the process tells it before the library goes.
 pub fn start(
     publisher: Publisher,
+    own: Option<own::Queue>,
     wake: Sender<Shown>,
     shown: Receiver<Shown>,
 ) -> (Arc<Counts>, std::thread::JoinHandle<()>) {
@@ -908,17 +773,23 @@ pub fn start(
         std::env::var("GUESTHOUSE_KOSM_IDLE_EXPORT").ok().as_deref(),
         std::env::var("GUESTHOUSE_NO_FRAME_SYNC_BROKER").ok().as_deref(),
     );
+    let zero_copy_enabled = zero_copy_scanout_enabled();
     if idle_export {
         eprintln!("pvg-host: coalescing unwatched Kosmodrom exports");
     }
+    if zero_copy_enabled {
+        eprintln!("pvg-host: zero-copy helper-owned IOSurface scanout enabled");
+    }
     let export = Export {
         publisher: Arc::new(publisher),
-        own: None,
+        own,
         texture: None,
+        iosurface: None,
         wait: None,
         counts: Arc::clone(&counts),
         in_flight: Arc::new(AtomicUsize::new(0)),
         gpu_sync: false,
+        zero_copy_enabled,
         wake,
         plan: Plan::default(),
         idle_export,

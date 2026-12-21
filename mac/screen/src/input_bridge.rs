@@ -12,53 +12,204 @@ use crate::ffi::{
 };
 use crate::pasteboard::Bridge;
 use crate::sizing::ScreenPrefs;
-use guesthouse_core::input::{self, Button, Fit, Input, Pointer};
+use guesthouse_core::input::{Button, Fit, Input, ModifierChange, Pointer};
 use guesthouse_core::link::Link;
 use guesthouse_core::scroll::Gesture;
-use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-pub struct InputConn {
-    pub input: Input,
-    pub link: Link,
+const MOST_MOTION: f64 = 10_000.0;
+const FAST_ABS_DEDUP_NS: u64 = 50_000_000; // 50 ms window to skip redundant AppKit move after CGEventTap
+
+fn uptime_ns() -> u64 {
+    unsafe extern "C" {
+        fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
+    }
+    // SAFETY: `clock_gettime_nsec_np` is a thread-safe macOS libSystem call taking a clock ID.
+    unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) }
 }
 
-impl InputConn {
-    pub fn open(qmp_path: PathBuf) -> Self {
-        Self { input: Input::default(), link: Link::open(qmp_path) }
-    }
+/// Lock-light off-main-thread pointer dispatch path shared with `GHFastInput`'s `.userInteractive`
+/// `GCMouse` queue and listen-only `CGEventTap` thread. Avoids acquiring `ScreenSession`'s main
+/// `input`, `frames`, or `status` mutexes on high-rate (1000-8000 Hz) mouse traffic.
+pub struct FastInputPath {
+    link: Option<Arc<Link>>,
+    paused: AtomicBool,
+    pointer_taken: AtomicBool,
+    picture_dims: AtomicU64,
+    last_abs: AtomicU64,
+    last_fast_abs_ns: AtomicU64,
+    rel_acc: Mutex<(f64, f64)>,
+}
 
-    pub fn send(&self, events: Vec<Value>) {
-        if !events.is_empty() {
-            self.link.send(input::command(&events));
+impl FastInputPath {
+    pub fn new(link: Option<Arc<Link>>) -> Self {
+        Self {
+            link,
+            paused: AtomicBool::new(false),
+            pointer_taken: AtomicBool::new(false),
+            picture_dims: AtomicU64::new(0),
+            last_abs: AtomicU64::new(0),
+            last_fast_abs_ns: AtomicU64::new(0),
+            rel_acc: Mutex::new((0.0, 0.0)),
         }
     }
 
-    pub fn pointer(&mut self, x: f64, y: f64, vw: f64, vh: f64, pw: i32, ph: i32) {
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    pub fn set_pointer_taken(&self, taken: bool) {
+        self.pointer_taken.store(taken, Ordering::Release);
+        self.last_abs.store(0, Ordering::Release);
+        self.last_fast_abs_ns.store(0, Ordering::Release);
+        if let Ok(mut acc) = self.rel_acc.lock() {
+            *acc = (0.0, 0.0);
+        }
+    }
+
+    pub fn set_picture_size(&self, size: Option<(i32, i32)>) {
+        let packed = match size {
+            Some((w, h)) if w > 0 && h > 0 => ((w as u64) << 32) | (h as u64),
+            _ => 0,
+        };
+        self.picture_dims.store(packed, Ordering::Release);
+    }
+
+    /// Dispatches relative motion directly from `GCMouse`'s `.userInteractive` queue into
+    /// `input.ring` (or QMP fallback) without touching AppKit or `InputState`.
+    pub fn send_motion(&self, dx: f64, dy: f64) {
+        if self.paused.load(Ordering::Acquire)
+            || !self.pointer_taken.load(Ordering::Acquire)
+            || !dx.is_finite()
+            || !dy.is_finite()
+        {
+            return;
+        }
+        let Some(link) = &self.link else {
+            return;
+        };
+        let delta = {
+            let mut acc = self.rel_acc.lock().unwrap_or_else(|e| e.into_inner());
+            acc.0 = (acc.0 + dx).clamp(-MOST_MOTION, MOST_MOTION);
+            acc.1 = (acc.1 + dy).clamp(-MOST_MOTION, MOST_MOTION);
+            let (ix, iy) = (acc.0.trunc(), acc.1.trunc());
+            if ix == 0.0 && iy == 0.0 {
+                return;
+            }
+            acc.0 -= ix;
+            acc.1 -= iy;
+            (ix as i64, iy as i64)
+        };
+        link.send_motion(delta.0, delta.1);
+    }
+
+    /// Dispatches absolute desktop pointer coordinates directly from `CGEventTap`'s
+    /// `.userInteractive` thread into `input.ring` without touching AppKit UI state.
+    pub fn send_abs_fast(&self, x: f64, y: f64, vw: f64, vh: f64) {
+        if self.paused.load(Ordering::Acquire) || self.pointer_taken.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(link) = &self.link else {
+            return;
+        };
+        let dims = self.picture_dims.load(Ordering::Acquire);
+        let (pw, ph) = ((dims >> 32) as u32, (dims & 0xFFFF_FFFF) as u32);
+        if pw == 0 || ph == 0 {
+            return;
+        }
         let fit = Fit {
             view_width: vw,
             view_height: vh,
             picture_width: f64::from(pw),
             picture_height: f64::from(ph),
         };
-        let events = self.input.pointer(fit, x, y);
-        if !events.is_empty() {
-            self.link.send_pointer(input::command(&events));
+        let Some((px, py)) = fit.tablet(x, y) else {
+            return;
+        };
+        self.last_fast_abs_ns.store(uptime_ns(), Ordering::Release);
+        let packed = (1u64 << 63) | (u64::from(px) << 32) | u64::from(py);
+        if self.last_abs.swap(packed, Ordering::AcqRel) == packed {
+            return;
+        }
+        link.send_abs(px, py);
+    }
+
+    /// Returns `true` when the off-main-thread tap recently delivered an absolute pointer move,
+    /// so AppKit's main-thread `mouseMoved:` should only refresh local cursor/pill UI.
+    pub fn tap_recently_handled_abs(&self) -> bool {
+        let last = self.last_fast_abs_ns.load(Ordering::Acquire);
+        if last == 0 {
+            return false;
+        }
+        uptime_ns().saturating_sub(last) < FAST_ABS_DEDUP_NS
+    }
+
+    pub fn record_appkit_abs(&self, px: u32, py: u32) {
+        let packed = (1u64 << 63) | (u64::from(px) << 32) | u64::from(py);
+        self.last_abs.store(packed, Ordering::Release);
+    }
+}
+
+pub struct InputConn {
+    pub input: Input,
+    pub link: Arc<Link>,
+}
+
+impl InputConn {
+    pub fn open(qmp_path: PathBuf) -> Self {
+        Self { input: Input::default(), link: Arc::new(Link::open(qmp_path)) }
+    }
+
+    pub fn pointer(&mut self, x: f64, y: f64, vw: f64, vh: f64, pw: i32, ph: i32) -> Option<(u32, u32)> {
+        let fit = Fit {
+            view_width: vw,
+            view_height: vh,
+            picture_width: f64::from(pw),
+            picture_height: f64::from(ph),
+        };
+        let (px, py) = self.input.pointer_pos(fit, x, y)?;
+        self.link.send_abs(px, py);
+        Some((px, py))
+    }
+
+    pub fn button(&mut self, btn: Button, down: bool) {
+        if self.input.button_change(btn, down) {
+            self.link.send_button(btn, down);
         }
     }
 
-    pub fn motion(&mut self, dx: f64, dy: f64) {
-        if let Some((x, y)) = self.input.motion_delta(dx, dy) {
-            self.link.send_motion(x, y);
+    pub fn scroll(&mut self, dx: f64, dy: f64, precise: bool, gesture: Gesture) {
+        let notches = self.input.scroll_notches(dx, dy, precise, gesture);
+        self.link.send_wheel(notches);
+    }
+
+    pub fn key(&mut self, code: u16, down: bool) {
+        if let Some((qcode, linux)) = self.input.key_change(code, down) {
+            self.link.send_key(qcode, linux, down);
         }
+    }
+
+    pub fn modifier(&mut self, code: u16, flag_on: bool) {
+        match self.input.modifier_change(code, flag_on) {
+            ModifierChange::None => {}
+            ModifierChange::Key { qcode, linux, down } => self.link.send_key(qcode, linux, down),
+            ModifierChange::Tap { qcode, linux } => self.link.send_key_tap(qcode, linux),
+        }
+    }
+
+    pub fn release_all(&mut self) {
+        let (keys, buttons) = self.input.release_all_raw();
+        self.link.send_release_all(&keys, &buttons);
     }
 
     pub fn take_pointer(&mut self, taken: bool) -> bool {
         if taken && !self.link.has_mouse() {
             return false;
         }
-        let events = self.input.take_pointer(taken);
-        self.send(events);
+        let buttons = self.input.take_pointer_buttons(taken);
+        self.link.send_release_all(&[], &buttons);
         self.link.point_with(if taken { Pointer::Mouse } else { Pointer::Tablet });
         true
     }
@@ -75,6 +226,8 @@ pub struct InputState {
     pub pointer_inside: bool,
     pub live_resizing: bool,
     pub key_window: bool,
+    pub fullscreen: bool,
+    pub metal_cursor_active: bool,
     pub cursor_glyph: Option<GuestCursorGlyph>,
     pub cursor_shown: bool,
     pub release_chord: ReleaseChord,
@@ -110,8 +263,7 @@ impl InputState {
         }
         self.captured = false;
         if let Some(conn) = self.conn.as_mut() {
-            let ev = conn.input.release_all();
-            conn.send(ev);
+            conn.release_all();
         }
         unsafe {
             if !resigning {
@@ -163,8 +315,7 @@ impl InputState {
         if let (Some(conn), Some(btn)) =
             (self.conn.as_mut(), u32::try_from(button_num).ok().and_then(Button::from_number))
         {
-            let ev = conn.input.button(btn, down);
-            conn.send(ev);
+            conn.button(btn, down);
         }
     }
 
@@ -174,8 +325,7 @@ impl InputState {
         }
         let g = Gesture::from_code(gesture);
         if let Some(conn) = self.conn.as_mut() {
-            let ev = conn.input.scroll(dx, dy, precise, g);
-            conn.send(ev);
+            conn.scroll(dx, dy, precise, g);
         }
     }
 
@@ -196,8 +346,7 @@ impl InputState {
             }
         }
         if let Some(conn) = self.conn.as_mut() {
-            let ev = conn.input.key(code, down);
-            conn.send(ev);
+            conn.key(code, down);
         }
     }
 
@@ -214,8 +363,7 @@ impl InputState {
             return;
         }
         if let Some(conn) = self.conn.as_mut() {
-            let ev = conn.input.modifier(code, (flags & flag) != 0);
-            conn.send(ev);
+            conn.modifier(code, (flags & flag) != 0);
         }
     }
 
@@ -229,9 +377,8 @@ impl InputState {
             return false;
         }
         if let Some(conn) = self.conn.as_mut() {
-            let mut ev = conn.input.key(code, true);
-            ev.extend(conn.input.key(code, false));
-            conn.send(ev);
+            conn.key(code, true);
+            conn.key(code, false);
         }
         true
     }
@@ -248,16 +395,12 @@ impl InputState {
             return;
         };
         for &m in item.modifiers {
-            let ev = conn.input.modifier(m, true);
-            conn.send(ev);
+            conn.modifier(m, true);
         }
-        let ev_down = conn.input.key(item.key, true);
-        conn.send(ev_down);
-        let ev_up = conn.input.key(item.key, false);
-        conn.send(ev_up);
+        conn.key(item.key, true);
+        conn.key(item.key, false);
         for &m in item.modifiers.iter().rev() {
-            let ev = conn.input.modifier(m, false);
-            conn.send(ev);
+            conn.modifier(m, false);
         }
     }
 
@@ -272,13 +415,31 @@ impl InputState {
             self.key_window,
             self.live_resizing,
             self.pointer_inside,
-            false,
+            self.fullscreen,
             self.last_pointer_xy.0,
             self.last_pointer_xy.1,
             vw,
             vh,
             picture_size,
         );
+        // When rendering the guest cursor directly in the Metal pass (fullscreen or captured),
+        // hide the AppKit cursor over the guest picture instead of rebuilding/updating NSCursor.
+        if self.metal_cursor_active && app == CursorAppearance::GuestHardware {
+            unsafe {
+                gh_screen_ui_set_cursor(
+                    ui,
+                    CursorAppearance::Hidden as libc::c_int,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1.0,
+                    std::ptr::null(),
+                    0,
+                );
+            }
+            return;
+        }
         if app == CursorAppearance::GuestHardware
             && let Some(glyph) = &self.cursor_glyph
             && let Some((pw, _)) = picture_size
@@ -355,5 +516,29 @@ impl InputState {
                 sound,
             )
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_input_native_coalescer_and_mapping_self_test() {
+        assert_eq!(unsafe { crate::ffi::gh_screen_test_fast_input() }, 0);
+    }
+
+    #[test]
+    fn fast_input_path_gates_motion_and_abs_cleanly() {
+        let fast = FastInputPath::new(None);
+        fast.set_picture_size(Some((1920, 1080)));
+        // Safe no-ops with no link attached; state transitions stay clean.
+        fast.send_abs_fast(500.0, 500.0, 1000.0, 1000.0);
+        assert!(!fast.tap_recently_handled_abs());
+        fast.set_pointer_taken(true);
+        fast.send_motion(1.5, -2.5);
+        fast.set_paused(true);
+        fast.send_motion(1.5, -2.5);
+        fast.set_pointer_taken(false);
     }
 }

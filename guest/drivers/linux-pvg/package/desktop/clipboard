@@ -4,8 +4,18 @@
 
 The Mac app gives a Linux machine a port, /dev/virtio-ports/com.ruxn.guesthouse.clipboard, and
 this is its end in the guest. Each way a line is one JSON object: {"text": "..."} is what was
-just copied. This helper requests text when the Mac offers it, up to 1 MiB.
-Explicit copies from older hosts still arrive as plain text lines.
+just copied, and this end says {"hello": 2, "start": true, "kinds": [...]} when it starts
+listening, which the Mac answers with its hello and clipboard state. Text of at most 1 MiB.
+
+Version 2, used only once the Mac answered with a hello of its own: PNG images of at most 64 MiB,
+as raw bytes after a header line {"data": {"id", "kind", "bytes", "sha256"}}. With "mac-offer",
+the Mac can announce available kinds via {"offer": {"id", "kinds": [...]}} and this helper
+requests "text" (preferred) or "image/png" via {"want": {"id", "kind"}}. Explicit or eager Mac
+images arrive directly as a data header and raw bytes and are put on the clipboard with wl-copy;
+this end answers {"took": id}, or {"refuse": {"id", "why"}} when invalid, too large, or its
+checksum is wrong. An image copied here is only announced ({"offer": {"id", "kind"}}); its bytes
+go when the Mac asks ({"want": ...}), read then with wl-paste. A Mac app from before version 2
+never answers the hello so: text alone then, as before.
 
 The clipboard is set with wl-copy and watched with wl-paste --watch, which needs a desktop with
 the data-control protocol of wlroots. Where wl-paste cannot, Plasma's own clipboard service,
@@ -14,11 +24,13 @@ arrives, and what is copied here does not go to the Mac.
 """
 
 import base64
+import hashlib
 import json
 import os
 import select
 import signal
 import subprocess
+import tempfile
 import time
 
 PORT = "/dev/virtio-ports/com.ruxn.guesthouse.clipboard"
@@ -26,13 +38,37 @@ MOST_TEXT = 1 << 20
 # JSON writes some characters as six.
 MOST_LINE = 6 * MOST_TEXT + 64
 TEXT = "text/plain;charset=utf-8"
+VERSION = 2
+PNG = "image/png"
+MAC_OFFER = "mac-offer"
+KINDS = ["text", PNG, MAC_OFFER]
+# The most bytes of an image, either way; the Mac keeps the same.
+MOST_DATA = 64 << 20
+# An image's bytes are kept in memory up to this, above it in a file of the person's cache: a
+# machine may have 2 GiB, and /tmp is memory too.
+SPOOL_MEMORY = 1 << 20
+# How long the Mac may take to send an image's bytes once it started (64 MiB took about 2 s), and
+# how long the program that copied an image has to hand it to wl-paste when the Mac wants it.
+BODY_SECONDS = 30
+WANT_SECONDS = 4
 # What wl-paste runs each time the clipboard changes, with what it holds as its input: a line of
 # base64, after a "-" when the clipboard was emptied, and after a "!" when Plasma's clipboard
 # history put the text there (KEPT). Nobody copied anything then.
 KEPT = "application/x-kde-onlyReplaceEmpty"
-REPORT = f"""types=$(wl-paste --list-types 2>/dev/null)
+# A "*" alone says the clipboard holds a PNG image and no text. The watcher runs without a type,
+# as one for text is not run at all when only an image is copied (wl-clipboard 2.3.0, Fedora 45),
+# and its input, of whatever type it chose, is not read: the text is read again by type, and an
+# image is not read until the Mac wants it.
+REPORT = f"""exec 0<&-
+types=$(wl-paste --list-types 2>/dev/null)
 case $types in '') printf -- - ;; *{KEPT}*) printf '!' ;; esac
-base64 -w0; echo"""
+case $types in
+*text/plain*|*UTF8_STRING*|*STRING*|*TEXT*) data=$(wl-paste --no-newline --type text 2>/dev/null | base64 -w0) ;;
+*) data= ;;
+esac
+[ -n "$data" ] || case $types in *{PNG}*) printf '*' ;; esac
+printf '%s\\n' "$data"
+"""
 # How long after the Mac's text was put on the clipboard it is put there again, when the desktop
 # takes it off: Plasma's history does, with the last text of the time before, as it starts.
 # What the watcher runs instead where wl-paste has no --watch that works (wl-clipboard 2.2.1 on
@@ -58,6 +94,8 @@ AGAIN_SECONDS = 10
 SETTLE_SECONDS = 0.5
 # How long the desktop has to say that the clipboard holds what was just put on it.
 ECHO_SECONDS = 5
+
+
 class Gone(Exception):
     """The Mac's end closed: its window did, or the app."""
 
@@ -69,10 +107,11 @@ def passes(text):
         return False
 
 
-def write_all(port, data):
+def write_all(port, data, seconds=10):
     """Writes to a port that does not block. With nobody at the Mac's end it would wait for the
     next one to come, who would then get the end of a line."""
-    until = time.monotonic() + 10
+    until = time.monotonic() + seconds
+    data = memoryview(data)
     while data:
         try:
             data = data[os.write(port, data):]
@@ -81,6 +120,10 @@ def write_all(port, data):
             poll.register(port, select.POLLOUT)
             if any(event & select.POLLHUP for _, event in poll.poll(1000)) or time.monotonic() > until:
                 raise Gone from None
+
+
+def send(port, message):
+    write_all(port, json.dumps(message).encode() + b"\n")
 
 
 def copy(text):
@@ -92,10 +135,166 @@ def copy(text):
         pass
 
 
+def spool():
+    """Where an image's bytes are kept while they cross: memory, then a file nobody else can open
+    in the person's cache, gone when closed."""
+    cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "guesthouse")
+    try:
+        os.makedirs(cache, mode=0o700, exist_ok=True)
+    except OSError:
+        cache = None
+    return tempfile.SpooledTemporaryFile(max_size=SPOOL_MEMORY, dir=cache)
+
+
+def copy_image(spooled):
+    """Puts the PNG in `spooled` on the clipboard; False when wl-copy failed. A small one goes from
+    memory, a larger one from its file."""
+    size = spooled.tell()
+    spooled.seek(0)
+    if size > SPOOL_MEMORY:
+        spooled.rollover()
+        given = {"stdin": spooled.fileno()}
+    else:
+        given = {"input": spooled.read()}
+    try:
+        subprocess.run(["wl-copy", "--type", PNG], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=10, check=True, **given)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def paste_image():
+    """The clipboard's PNG, read now: (spooled bytes, size, sha256) or the reason there is none.
+    The program that copied it has WANT_SECONDS to hand it over, and no more than MOST_DATA is
+    taken."""
+    try:
+        paste = subprocess.Popen(["wl-paste", "--no-newline", "--type", PNG], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return "no wl-paste"
+    spooled, total, digest = spool(), 0, hashlib.sha256()
+    until = time.monotonic() + WANT_SECONDS
+    why = None
+    try:
+        while True:
+            left = until - time.monotonic()
+            if left <= 0:
+                why = "too slow"
+                break
+            if not select.select([paste.stdout], [], [], left)[0]:
+                continue
+            chunk = os.read(paste.stdout.fileno(), 1 << 16)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MOST_DATA:
+                why = "too large"
+                break
+            digest.update(chunk)
+            spooled.write(chunk)
+    finally:
+        if why:
+            paste.kill()
+        paste.stdout.close()
+        status = paste.wait()
+    if why is None and (status != 0 or total == 0):
+        why = "gone"
+    if why:
+        spooled.close()
+        return why
+    return spooled, total, digest.hexdigest()
+
+
+def data_header(line):
+    """A data header's (id, kind, bytes, sha256), or None when the line is none. Only the length
+    must be right: without it the bytes after it could not be told from the next line."""
+    try:
+        data = json.loads(line).get("data")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(data, dict) or type(data.get("bytes")) is not int or data["bytes"] < 0:
+        return None
+    return data.get("id"), data.get("kind"), data["bytes"], data.get("sha256")
+
+
+class Body:
+    """The bytes after a data header of the Mac's, read as they come. One too large or of a kind
+    not known is read past and refused; nothing of it is kept."""
+
+    def __init__(self, ident, kind, size, sha256):
+        self.id, self.left, self.sha256 = ident, size, sha256
+        self.why = None if kind == PNG else "kind"
+        if size > MOST_DATA:
+            self.why = "too large"
+        self.digest = hashlib.sha256()
+        self.spooled = None if self.why else spool()
+        self.head = b""
+        self.until = time.monotonic() + BODY_SECONDS
+
+    def add(self, chunk):
+        self.left -= len(chunk)
+        if self.spooled:
+            self.digest.update(chunk)
+            self.spooled.write(chunk)
+            self.head = (self.head + chunk)[:8]
+
+    def verdict(self):
+        """None when the image may go on the clipboard, else why not."""
+        if self.why:
+            return self.why
+        if self.digest.hexdigest() != self.sha256:
+            return "checksum"
+        if self.head != b"\x89PNG\r\n\x1a\n":
+            return "not png"
+        return None
+
+    def close(self):
+        if self.spooled:
+            self.spooled.close()
+
+
+class Incoming:
+    """What the Mac sends: lines, and after a data header that many raw bytes."""
+
+    def __init__(self):
+        self.buffer = bytearray()
+        self.body = None
+
+    def feed(self, data):
+        """Yields each line, and each Body once all its bytes came."""
+        self.buffer += data
+        while self.buffer or (self.body and self.body.left == 0):
+            if self.body:
+                take = min(len(self.buffer), self.body.left)
+                self.body.add(bytes(self.buffer[:take]))
+                del self.buffer[:take]
+                if self.body.left:
+                    return
+                body, self.body = self.body, None
+                yield body
+                continue
+            end = self.buffer.find(b"\n")
+            if end < 0:
+                if len(self.buffer) > MOST_LINE:
+                    raise Gone
+                return
+            line = bytes(self.buffer[:end])
+            del self.buffer[:end + 1]
+            header = data_header(line)
+            if header:
+                self.body = Body(*header)
+            else:
+                yield line
+
+    def overdue(self):
+        return self.body is not None and time.monotonic() > self.body.until
+
+
 def watch():
     """What writes a line (REPORT's) each time the clipboard changes: wl-paste, or where it cannot
     watch, the same of Klipper (KLIPPER). None when nothing can."""
-    for command in (["wl-paste", "--type", "text", "--watch", "sh", "-c", REPORT], ["sh", "-c", KLIPPER]):
+    for command in (["wl-paste", "--watch", "sh", "-c", REPORT], ["sh", "-c", KLIPPER]):
         watcher = start(command)
         if watcher:
             return watcher
@@ -154,16 +353,26 @@ class Echoes:
         return False
 
 
+# What the watcher is told when this end put an image on the clipboard itself: it reports kinds,
+# not content, so the echo is known by its kind.
+IMAGE = object()
+
+
 def serve(port):
     # Waits here until the Mac's end is there, with a line that says nothing.
     os.write(port, b"\n")
     os.set_blocking(port, False)
     echoes = Echoes()
     watcher = watch()
-    # wl-copy needs the bytes before it can own the selection. Request only text.
-    write_all(port, b'{"hello":2,"start":true,"kinds":["text","mac-offer"]}\n')
+    # What is on the clipboard already stays here: the Mac answers hello with its own, the newer.
+    send(port, {"hello": VERSION, "start": True, "kinds": KINDS})
+    incoming, from_here = Incoming(), bytearray()
+    # Whether the Mac said hello of version 2: before, it is sent nothing of version 2.
+    mac_v2 = False
+    # Outstanding mac-offer request ID (text or image/png).
     requested = None
-    from_mac, from_here = bytearray(), bytearray()
+    # The image offered to the Mac now, by number.
+    offered, offers = None, 0
     # The text both ends have, until when it is the Mac's to put back, how often it was, and
     # until when the clipboard is still taking it.
     shared, again_until, again, settled_at = None, 0, 0, 0
@@ -174,10 +383,39 @@ def serve(port):
             echoes.expect(text)
         copy(text)
         settled_at = time.monotonic() + SETTLE_SECONDS
+
+    def put_image(body):
+        nonlocal settled_at
+        if watcher:
+            echoes.expect(IMAGE)
+        done = copy_image(body.spooled)
+        settled_at = time.monotonic() + SETTLE_SECONDS
+        return done
+
+    def answer_want(ident):
+        if ident != offered:
+            send(port, {"refuse": {"id": ident, "why": "gone"}})
+            return
+        pasted = paste_image()
+        if isinstance(pasted, str):
+            send(port, {"refuse": {"id": ident, "why": pasted}})
+            return
+        spooled, size, digest = pasted
+        try:
+            send(port, {"data": {"id": ident, "kind": PNG, "bytes": size, "sha256": digest}})
+            spooled.seek(0)
+            while chunk := spooled.read(1 << 16):
+                write_all(port, chunk)
+        finally:
+            spooled.close()
+
     try:
         while True:
             ends = [port] + ([watcher.stdout] if watcher else [])
-            readable, _, _ = select.select(ends, [], [])
+            readable, _, _ = select.select(ends, [], [], 1 if incoming.body else None)
+            if incoming.overdue():
+                # The Mac stopped in the middle of an image: start again from a clean port.
+                raise Gone
             if port in readable:
                 try:
                     data = os.read(port, 1 << 16)
@@ -185,26 +423,47 @@ def serve(port):
                     data = None
                 if data == b"":
                     raise Gone
-                for line in lines_of(from_mac, data or b"", MOST_LINE):
+                for part in incoming.feed(data or b""):
+                    if isinstance(part, Body):
+                        why = part.verdict()
+                        if why is None and not put_image(part):
+                            why = "wl-copy"
+                        part.close()
+                        if why is None:
+                            shared, again_until, offered = None, 0, None
+                            if requested == part.id:
+                                requested = None
+                        if mac_v2:
+                            send(port, {"took": part.id} if why is None else {"refuse": {"id": part.id, "why": why}})
+                        continue
                     try:
-                        message = json.loads(line)
+                        message = json.loads(part)
                         text = message.get("text")
                     except (ValueError, AttributeError):
                         continue
+                    hello = message.get("hello")
+                    if type(hello) is int and hello >= 2:
+                        mac_v2 = True
                     offer = message.get("offer")
-                    if isinstance(offer, dict):
+                    if mac_v2 and isinstance(offer, dict):
                         kinds = offer.get("kinds")
                         number = offer.get("id")
-                        if isinstance(kinds, list) and "text" in kinds and type(number) is int and number > 0:
-                            requested = number
-                            want = {"want": {"id": number, "kind": "text"}}
-                            write_all(port, json.dumps(want).encode() + b"\n")
+                        if isinstance(kinds, list) and type(number) is int and number > 0:
+                            if "text" in kinds:
+                                requested = number
+                                send(port, {"want": {"id": number, "kind": "text"}})
+                            elif PNG in kinds:
+                                requested = number
+                                send(port, {"want": {"id": number, "kind": PNG}})
                         continue
+                    want = message.get("want")
+                    if mac_v2 and isinstance(want, dict) and want.get("kind") == PNG:
+                        answer_want(want.get("id"))
                     if "reply" in message and (requested is None or message["reply"] != requested):
                         continue
                     if passes(text):
                         requested = None
-                        shared, again_until, again = text, time.monotonic() + AGAIN_SECONDS, 0
+                        shared, again_until, again, offered = text, time.monotonic() + AGAIN_SECONDS, 0, None
                         put(text)
             if watcher and watcher.stdout in readable:
                 data = os.read(watcher.stdout.fileno(), 1 << 16)
@@ -212,7 +471,22 @@ def serve(port):
                     watcher = None
                     continue
                 for line in lines_of(from_here, data, 2 * MOST_TEXT):
+                    if line == b"*":
+                        # An image, copied here unless this end just put the Mac's there.
+                        if echoes.has(IMAGE) or time.monotonic() < settled_at:
+                            continue
+                        requested = None
+                        shared, again_until = None, 0
+                        if mac_v2:
+                            offers += 1
+                            offered = offers
+                            send(port, {"offer": {"id": offered, "kind": PNG}})
+                        continue
                     nobody = line[:1] in (b"!", b"-")
+                    if line == b"-" and offered is not None:
+                        if mac_v2:
+                            send(port, {"gone": offered})
+                        offered = None
                     try:
                         text = base64.b64decode(line[nobody:], validate=True).decode("utf-8")
                     except ValueError:
@@ -224,20 +498,23 @@ def serve(port):
                         # The history's text is what an owner that went away had copied, which
                         # the Mac has, or, as the desktop starts, the last text of the time
                         # before, which is not to take the place of what the Mac just sent.
-                        if text != shared and now < again_until and again < 3:
+                        if shared is not None and text != shared and now < again_until and again < 3:
                             again += 1
                             put(shared)
                     elif passes(text):
                         requested = None
-                        shared, again_until = text, 0
-                        write_all(port, json.dumps({"text": text}).encode() + b"\n")
+                        shared, again_until, offered = text, 0, None
+                        send(port, {"text": text})
     finally:
+        if incoming.body:
+            incoming.body.close()
         if watcher:
             try:
                 os.killpg(watcher.pid, signal.SIGTERM)
             except OSError:
                 pass
             watcher.wait()
+            watcher.stdout.close()
 
 
 def main():

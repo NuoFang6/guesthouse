@@ -146,11 +146,18 @@ mod tests {
             tso: false,
             large_mtu: false,
             memory_give_back: false,
+            host_swap_mb: 0,
+            kosm_input: false,
+            kosm_bus: false,
+            kosm_bus_services: Default::default(),
+            kosm_fs_bin: None,
             kosm_rom: None,
+            hostmem_mb: 0,
             cores: 2,
             memory_mb: 2048,
             disk: machines.join("demo").join(DISK_FILE),
             disk_flush: Default::default(),
+            system_disk_virtio: false,
             firmware_code: machines.join("demo").join("code.fd"),
             firmware_vars: machines.join("demo").join(VARS_FILE),
             stick: None,
@@ -176,6 +183,7 @@ mod tests {
             tpm_state: None,
             tpm_socket: None,
             secure_boot: false,
+            vmm: Default::default(),
         };
 
         prepare_run(&machine, &mut launch).unwrap();

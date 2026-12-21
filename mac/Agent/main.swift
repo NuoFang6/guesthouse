@@ -42,6 +42,7 @@ if arguments.contains("--print-state") {
 }
 
 SystemPower.listen(agent)
+MemoryPressure.listen(agent)
 
 if arguments.contains("--xpc") {
     serveXPC(agent: agent)

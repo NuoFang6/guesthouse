@@ -76,13 +76,22 @@ pub unsafe extern "C" fn cb_metal_completed(ctx: *mut c_void, generation: u32, s
     }
 }
 
-pub unsafe extern "C" fn cb_metal_presented(ctx: *mut c_void, host_time: u64, presented_secs: c_double) {
+pub unsafe extern "C" fn cb_metal_presented(
+    ctx: *mut c_void,
+    host_time: u64,
+    stream: u64,
+    sequence: u64,
+    presented_secs: c_double,
+) {
     let Some(s) = (unsafe { ref_session(ctx) }) else {
         return;
     };
     let mut f = s.frames.lock().unwrap();
     let tb = f.timebase;
     f.present_latency.record(host_time, presented_secs, tb);
+    if s.intervals.is_some() {
+        f.presentations.record(stream, sequence, presented_secs);
+    }
 }
 
 pub unsafe extern "C" fn cb_on_slots(
@@ -147,6 +156,10 @@ pub unsafe extern "C" fn cb_on_slots(
         }
         f.slots.push(surf);
     }
+    // A second hello for GPU sync can replay the same pool's newest frame.
+    if f.generation != generation {
+        f.presentations.restart();
+    }
     f.generation = generation;
     f.format = fmt;
     f.ring.reset_for_new_generation();
@@ -190,7 +203,12 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
         let route = if f.sync.imported || s.use_metal.load(Ordering::Acquire) {
             PresentRoute::MetalLayer
         } else {
-            select_present_route(frame.signal_value, fmt)
+            select_present_route_for_mode(
+                frame.signal_value,
+                fmt,
+                s.fullscreen.load(Ordering::Acquire),
+                s.route_override,
+            )
         };
 
         if route == PresentRoute::MetalLayer {
@@ -201,6 +219,8 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
                     token,
                     host_time: frame.host_time,
                     signal_value: frame.signal_value,
+                    stream: f.presentations.stream(),
+                    sequence: frame.sequence,
                 });
                 let h = m.gpu_slots.held_count() + usize::from(m.mailbox.has_pending());
                 (sup, drain, h)
@@ -214,6 +234,7 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
                 first_showing = true;
             }
             f.picture_size = Some((token.width, token.height));
+            s.fast_input.set_picture_size(f.picture_size);
             let held = m_held + f.ring.held_count();
             f.most_held = f.most_held.max(held);
             drop(f);
@@ -253,6 +274,7 @@ fn show_layer(s: &ScreenSession, f: &mut FrameState, present: FrameSlotToken) ->
     unsafe { gh_screen_presenter_present_layer(s.ui, surf, surf_fmt) };
     f.shown_count += 1;
     f.picture_size = Some((present.width, present.height));
+    s.fast_input.set_picture_size(f.picture_size);
     !std::mem::replace(&mut f.showing, true)
 }
 
@@ -375,6 +397,7 @@ fn clear_to_waiting(s: &ScreenSession) {
         }
         f.showing = false;
         f.picture_size = None;
+        s.fast_input.set_picture_size(None);
     }
     for r in extra {
         s.release_slot(r.generation, r.slot);
@@ -440,30 +463,44 @@ pub unsafe extern "C" fn cb_on_cursor_glyph(
         return;
     }
     let slice = unsafe { std::slice::from_raw_parts(pixels, bytes as usize) };
+    unsafe { gh_screen_presenter_set_cursor_glyph(s.ui, w, h, hx, hy, slice.as_ptr(), slice.len()) };
     let (showing, pic) = {
         let f = s.frames.lock().unwrap();
         (f.showing, f.picture_size)
     };
-    let mut inp = s.input.lock().unwrap();
-    inp.cursor_glyph = Some(GuestCursorGlyph {
-        width: w as i32,
-        height: h as i32,
-        hot_x: hx as i32,
-        hot_y: hy as i32,
-        bgra: slice.to_vec(),
-    });
-    inp.update_cursor(s.ui, showing, pic);
+    let redraw = {
+        let mut inp = s.input.lock().unwrap();
+        inp.cursor_glyph = Some(GuestCursorGlyph {
+            width: w as i32,
+            height: h as i32,
+            hot_x: hx as i32,
+            hot_y: hy as i32,
+            bgra: slice.to_vec(),
+        });
+        inp.update_cursor(s.ui, showing, pic);
+        showing && inp.metal_cursor_active && inp.cursor_shown
+    };
+    if redraw {
+        s.request_cursor_redraw();
+    }
 }
 
-pub unsafe extern "C" fn cb_on_cursor_state(ctx: *mut c_void, _x: i32, _y: i32, shown: bool) {
+pub unsafe extern "C" fn cb_on_cursor_state(ctx: *mut c_void, x: i32, y: i32, shown: bool) {
     let Some(s) = (unsafe { ref_session(ctx) }) else { return };
+    unsafe { gh_screen_presenter_set_cursor_state(s.ui, x, y, shown) };
     let (showing, pic) = {
         let f = s.frames.lock().unwrap();
         (f.showing, f.picture_size)
     };
-    let mut inp = s.input.lock().unwrap();
-    inp.cursor_shown = shown;
-    inp.update_cursor(s.ui, showing, pic);
+    let redraw = {
+        let mut inp = s.input.lock().unwrap();
+        inp.cursor_shown = shown;
+        inp.update_cursor(s.ui, showing, pic);
+        showing && inp.metal_cursor_active
+    };
+    if redraw {
+        s.request_cursor_redraw();
+    }
 }
 
 // A held guest cannot take input. The window and its Continue button stay responsive.
@@ -487,10 +524,24 @@ pub unsafe extern "C" fn cb_mouse_move(
     inp.last_pointer_xy = (x, y);
     inp.update_cursor(s.ui, showing, pic);
     if !inp.pointer_taken
+        && !s.fast_input.tap_recently_handled_abs()
         && let Some((pw, ph)) = pic
         && let Some(conn) = inp.conn.as_mut()
+        && let Some((px, py)) = conn.pointer(x, y, vw, vh, pw, ph)
     {
-        conn.pointer(x, y, vw, vh, pw, ph);
+        s.fast_input.record_appkit_abs(px, py);
+    }
+}
+
+pub unsafe extern "C" fn cb_mouse_move_fast(
+    ctx: *mut c_void,
+    x: c_double,
+    y: c_double,
+    vw: c_double,
+    vh: c_double,
+) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        s.fast_input.send_abs_fast(x, y, vw, vh);
     }
 }
 
@@ -501,10 +552,8 @@ pub unsafe extern "C" fn cb_mouse_button(ctx: *mut c_void, btn: c_int, down: boo
 }
 
 pub unsafe extern "C" fn cb_mouse_motion(ctx: *mut c_void, dx: c_double, dy: c_double) {
-    if let Some(s) = unsafe { input_session(ctx) }
-        && let Some(conn) = s.input.lock().unwrap().conn.as_mut()
-    {
-        conn.motion(dx, dy);
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        s.fast_input.send_motion(dx, dy);
     }
 }
 
@@ -528,7 +577,16 @@ pub unsafe extern "C" fn cb_key(ctx: *mut c_void, code: u16, down: bool, is_repe
 
 pub unsafe extern "C" fn cb_flags_changed(ctx: *mut c_void, code: u16, flags: u64) {
     if let Some(s) = unsafe { input_session(ctx) } {
-        s.input.lock().unwrap().on_flags_changed(s.ui, code, flags);
+        let was_taken = {
+            let mut inp = s.input.lock().unwrap();
+            let before = inp.pointer_taken;
+            inp.on_flags_changed(s.ui, code, flags);
+            s.fast_input.set_pointer_taken(inp.pointer_taken);
+            before && !inp.pointer_taken
+        };
+        if was_taken {
+            s.sync_metal_cursor();
+        }
     }
 }
 
@@ -551,29 +609,43 @@ pub unsafe extern "C" fn cb_capture_keyboard(ctx: *mut c_void) {
 
 pub unsafe extern "C" fn cb_release_keyboard(ctx: *mut c_void, resigning: bool) {
     if let Some(s) = unsafe { weak_session(ctx) } {
-        s.input.lock().unwrap().handle_release(s.ui, resigning);
+        let was_taken = {
+            let mut inp = s.input.lock().unwrap();
+            let before = inp.pointer_taken;
+            inp.handle_release(s.ui, resigning);
+            s.fast_input.set_pointer_taken(inp.pointer_taken);
+            before && !inp.pointer_taken
+        };
+        if was_taken {
+            s.sync_metal_cursor();
+        }
     }
 }
 
 pub unsafe extern "C" fn cb_toggle_pointer(ctx: *mut c_void) {
     let Some(s) = (unsafe { input_session(ctx) }) else { return };
-    let mut inp = s.input.lock().unwrap();
-    if inp.pointer_taken {
-        inp.give_pointer_back(s.ui);
-    } else if let Some(note) = inp.take_pointer(s.ui) {
-        unsafe { gh_screen_ui_set_pointer_note(s.ui, cstr(&note).as_ptr()) };
-        inp.note_seq += 1;
-        let seq = inp.note_seq;
-        let clone = Arc::clone(&s);
-        thread::spawn(move || {
-            thread::sleep(Duration::from_secs(5));
-            let inp = clone.input.lock().unwrap();
-            if inp.note_seq == seq {
-                unsafe { gh_screen_ui_set_pointer_note(clone.ui, std::ptr::null()) };
-            }
-        });
+    {
+        let mut inp = s.input.lock().unwrap();
+        if inp.pointer_taken {
+            inp.give_pointer_back(s.ui);
+            s.fast_input.set_pointer_taken(false);
+        } else if let Some(note) = inp.take_pointer(s.ui) {
+            s.fast_input.set_pointer_taken(inp.pointer_taken);
+            unsafe { gh_screen_ui_set_pointer_note(s.ui, cstr(&note).as_ptr()) };
+            inp.note_seq += 1;
+            let seq = inp.note_seq;
+            let clone = Arc::clone(&s);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(5));
+                let inp = clone.input.lock().unwrap();
+                if inp.note_seq == seq {
+                    unsafe { gh_screen_ui_set_pointer_note(clone.ui, std::ptr::null()) };
+                }
+            });
+        }
+        inp.sync_toolbar(s.ui, s.status.lock().unwrap().state == "running", s.machine.sound);
     }
-    inp.sync_toolbar(s.ui, s.status.lock().unwrap().state == "running", s.machine.sound);
+    s.sync_metal_cursor();
 }
 
 pub unsafe extern "C" fn cb_pointer_inside(ctx: *mut c_void, inside: bool, x: c_double, y: c_double) {
@@ -597,6 +669,12 @@ pub unsafe extern "C" fn cb_live_resize(ctx: *mut c_void, resizing: bool) {
     let mut inp = s.input.lock().unwrap();
     inp.live_resizing = resizing;
     inp.update_cursor(s.ui, showing, pic);
+}
+
+pub unsafe extern "C" fn cb_fullscreen_changed(ctx: *mut c_void, fullscreen: bool) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    s.fullscreen.store(fullscreen, Ordering::Release);
+    s.sync_metal_cursor();
 }
 
 pub unsafe extern "C" fn cb_window_key_changed(ctx: *mut c_void, is_key: bool) {

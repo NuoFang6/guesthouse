@@ -8,11 +8,14 @@
 
 use crate::guest_memory::{GuestMemory, PAGE_BYTES, Range};
 use crate::link::MESSAGE_BYTES;
+use std::any::Any;
 use std::io::{self, Read};
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Room for the one file a message may bring, in the form `recvmsg` wants: a header and an `int`.
 const CONTROL_ROOM: usize = 64;
@@ -150,6 +153,146 @@ pub fn map(shared: Vec<Shared>) -> io::Result<GuestMemory> {
     unsafe { GuestMemory::from_ranges(ranges, Box::new(mappings)) }.map_err(io::Error::other)
 }
 
+/// The shared memory backing BAR 2 (`KOSM_BAR_HOSTMEM`), mapped once from QEMU's `HOSTMEM`
+/// descriptor and unmapped when the last holder drops.
+#[derive(Clone)]
+pub struct HostMem {
+    shared: Arc<HostMemInner>,
+}
+
+struct HostMemInner {
+    base: *mut u8,
+    length: u64,
+    gpa: AtomicU64,
+    _owner: Box<dyn Any + Send + Sync>,
+}
+
+// SAFETY: the pointer is to memory kept mapped by `_owner` that any thread and the guest may touch.
+unsafe impl Send for HostMemInner {}
+// SAFETY: as above.
+unsafe impl Sync for HostMemInner {}
+
+impl HostMem {
+    /// Maps a BAR 2 hostmem file descriptor of `length` bytes (`MAP_SHARED | PROT_READ | PROT_WRITE`).
+    pub fn map(file: OwnedFd, length: u64) -> io::Result<Self> {
+        let Some(len_usize) = usize::try_from(length).ok().filter(|&len| len != 0) else {
+            return Err(io::Error::other("hostmem has no size, or exceeds address space"));
+        };
+        if !length.is_multiple_of(PAGE_BYTES) {
+            return Err(io::Error::other(format!("hostmem size {length:#x} is not 16 KiB aligned")));
+        }
+        let file_bytes = std::fs::File::from(file.try_clone()?).metadata()?.len();
+        if length > file_bytes {
+            return Err(io::Error::other(format!(
+                "hostmem size {length:#x} runs past the end of its file ({file_bytes:#x})"
+            )));
+        }
+        // SAFETY: a new shared mapping of the shm descriptor QEMU handed over, verified to fit
+        // within the backing file.
+        let start = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len_usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if start == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let mappings = Mappings(vec![(start, len_usize)]);
+        if !(start as u64).is_multiple_of(PAGE_BYTES) || (start as u64).checked_add(length).is_none() {
+            return Err(io::Error::other("hostmem mapping is not page-aligned"));
+        }
+        Ok(Self {
+            shared: Arc::new(HostMemInner {
+                base: start.cast(),
+                length,
+                gpa: AtomicU64::new(0),
+                _owner: Box::new(mappings),
+            }),
+        })
+    }
+
+    /// Zeroed memory of this process's own as a BAR 2 hostmem aperture, for tests.
+    #[cfg(any(test, feature = "test-memory"))]
+    pub fn for_test(length: u64) -> Self {
+        use std::alloc::{Layout, alloc_zeroed, dealloc};
+        struct Owned(*mut u8, Layout);
+        // SAFETY: the allocation is owned solely by this value and freed once on drop.
+        unsafe impl Send for Owned {}
+        // SAFETY: as above.
+        unsafe impl Sync for Owned {}
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                // SAFETY: allocated with this layout, freed once.
+                unsafe { dealloc(self.0, self.1) };
+            }
+        }
+        assert!(length > 0 && length.is_multiple_of(PAGE_BYTES));
+        let layout = Layout::from_size_align(length as usize, PAGE_BYTES as usize).expect("a layout");
+        // SAFETY: the layout has non-zero size.
+        let start = unsafe { alloc_zeroed(layout) };
+        assert!(!start.is_null());
+        Self {
+            shared: Arc::new(HostMemInner {
+                base: start,
+                length,
+                gpa: AtomicU64::new(0),
+                _owner: Box::new(Owned(start, layout)),
+            }),
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.shared.length
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shared.length == 0
+    }
+
+    pub fn set_gpa(&self, gpa: u64) {
+        self.shared.gpa.store(gpa, Ordering::Release);
+    }
+
+    pub fn gpa(&self) -> u64 {
+        self.shared.gpa.load(Ordering::Acquire)
+    }
+
+    /// Resolves a `REGION_WINDOW` offset and size inside BAR 2, requiring 16 KiB alignment and
+    /// bounds `[offset, offset + size) <= self.len()`.
+    pub fn window_pointer(&self, offset: u64, size: u64) -> Option<*mut u8> {
+        if size == 0 || !offset.is_multiple_of(PAGE_BYTES) || !size.is_multiple_of(PAGE_BYTES) {
+            return None;
+        }
+        let end = offset.checked_add(size)?;
+        if end > self.shared.length {
+            return None;
+        }
+        // SAFETY: `[offset, end)` lies inside the mapped hostmem region.
+        Some(unsafe { self.shared.base.add(offset as usize) })
+    }
+
+    /// Resolves a `REGION_GUEST` guest physical address inside BAR 2 when BAR 2 is mapped at a
+    /// non-zero GPA and holds `[address, address + length)`.
+    pub fn guest_pointer(&self, address: u64, length: u64) -> Option<*mut u8> {
+        let gpa = self.gpa();
+        if gpa == 0 || length == 0 {
+            return None;
+        }
+        let end = address.checked_add(length)?;
+        let bar_end = gpa.checked_add(self.shared.length)?;
+        if address < gpa || end > bar_end {
+            return None;
+        }
+        // SAFETY: `[address - gpa, address - gpa + length)` lies inside the mapped hostmem region.
+        Some(unsafe { self.shared.base.add((address - gpa) as usize) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,7 +300,9 @@ mod tests {
 
     /// A file of `bytes` bytes, as QEMU's memory object would be, deleted once it is open.
     fn file_of(bytes: u64) -> OwnedFd {
-        let path = std::env::temp_dir().join(format!("pvg-host-ram-{}-{bytes}", std::process::id()));
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("pvg-host-ram-{}-{id}-{bytes}", std::process::id()));
         let mut file = std::fs::File::options().read(true).write(true).create_new(true).open(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         file.write_all(&vec![0; bytes as usize]).unwrap();
@@ -183,5 +328,38 @@ mod tests {
                 "{length:#x} at {offset:#x}"
             );
         }
+    }
+
+    #[test]
+    fn hostmem_maps_validates_window_and_resolves_gpa() {
+        let hm = HostMem::map(file_of(4 * PAGE_BYTES), 4 * PAGE_BYTES).unwrap();
+        assert_eq!(hm.len(), 4 * PAGE_BYTES);
+        assert_eq!(hm.gpa(), 0);
+
+        let base = hm.window_pointer(0, PAGE_BYTES).unwrap();
+        let mid = hm.window_pointer(2 * PAGE_BYTES, 2 * PAGE_BYTES).unwrap();
+        assert_eq!(mid as usize - base as usize, (2 * PAGE_BYTES) as usize);
+
+        // Alignment and bounds checks for REGION_WINDOW.
+        assert!(hm.window_pointer(0, 0).is_none());
+        assert!(hm.window_pointer(4096, PAGE_BYTES).is_none());
+        assert!(hm.window_pointer(0, 4096).is_none());
+        assert!(hm.window_pointer(3 * PAGE_BYTES, 2 * PAGE_BYTES).is_none());
+        assert!(hm.window_pointer(u64::MAX - PAGE_BYTES + 1, PAGE_BYTES).is_none());
+
+        // GPA fallback requires a non-zero GPA and in-bounds address range.
+        assert!(hm.guest_pointer(0x80_0000_0000, PAGE_BYTES).is_none());
+        hm.set_gpa(0x80_0000_0000);
+        assert_eq!(hm.gpa(), 0x80_0000_0000);
+        let at_gpa = hm.guest_pointer(0x80_0000_0000 + PAGE_BYTES, PAGE_BYTES).unwrap();
+        assert_eq!(at_gpa as usize - base as usize, PAGE_BYTES as usize);
+        assert!(hm.guest_pointer(0x80_0000_0000 - PAGE_BYTES, PAGE_BYTES).is_none());
+        assert!(hm.guest_pointer(0x80_0000_0000 + 3 * PAGE_BYTES, 2 * PAGE_BYTES).is_none());
+        hm.set_gpa(0);
+        assert!(hm.guest_pointer(0x80_0000_0000, PAGE_BYTES).is_none());
+
+        // File shorter than requested size is rejected.
+        assert!(HostMem::map(file_of(PAGE_BYTES), 2 * PAGE_BYTES).is_err());
+        assert!(HostMem::map(file_of(2 * PAGE_BYTES), PAGE_BYTES + 4096).is_err());
     }
 }

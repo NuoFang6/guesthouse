@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0
 obj-m := pvg.o
+ifeq ($(CONFIG_ARM64),y)
+obj-m += pvg_nowfe.o
+endif
 pvg-y := pvg_pci.o pvg_debugfs.o pvg_kms.o pvg_hotplug.o pvg_flip.o pvg_surface.o pvg_gem.o \
 	pvg_ioctls.o pvg_events.o pvg_kosm.o pvg_kosm_file.o pvg_kosm_wait.o pvg_kosm_pieces.o \
-	pvg_kosm_display.o pvg_kosm_surface.o pvg_kosm_scanout.o
+	pvg_kosm_hostmem.o pvg_kosm_display.o pvg_kosm_surface.o pvg_kosm_scanout.o
 # The interface for programs is beside the driver, and includes DRM's own as
 # programs do.
 ccflags-y += -I$(src)/../uapi -I$(srctree)/include/uapi/drm

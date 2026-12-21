@@ -11,11 +11,18 @@ fn launch() -> Launch {
         tso: false,
         large_mtu: false,
         memory_give_back: false,
+        host_swap_mb: 0,
+        kosm_input: false,
+        kosm_bus: false,
+        kosm_bus_services: Default::default(),
+        kosm_fs_bin: None,
         kosm_rom: Some("/m/win/kosmfb.rom".into()),
+        hostmem_mb: 0,
         cores: 4,
         memory_mb: 6144,
         disk: "/m/win/win.img".into(),
         disk_flush: DiskFlush::default(),
+        system_disk_virtio: false,
         firmware_code: "/m/win/code.fd".into(),
         firmware_vars: "/m/win/vars.fd".into(),
         stick: None,
@@ -41,6 +48,7 @@ fn launch() -> Launch {
         tpm_state: None,
         tpm_socket: None,
         secure_boot: false,
+        vmm: Default::default(),
     }
 }
 
@@ -195,7 +203,6 @@ fn a_linux_machine_gets_a_network_its_scale_and_sound_and_nothing_else_changes()
         "name=opt/com.ruxn.guesthouse/graphics,string=kosm",
     ];
     want.splice(rtc + 2..rtc + 2, files.map(String::from));
-    want.truncate(want.len() - 4);
     want.extend(["-device", RNG_DEVICE].map(String::from));
     for (index, (got, want)) in got.iter().zip(&want).enumerate() {
         assert_eq!(got, want, "argument {index}");
@@ -216,8 +223,8 @@ fn a_windows_machine_gets_the_clipboard_port_last_and_other_kinds_none() {
     assert!(!qemu_args(&other).iter().any(|arg| arg.contains("virtio-serial") || arg.contains("clipboard")));
     let linux = Launch { kind: LINUX.into(), ..windows.clone() };
     assert!(
-        !qemu_args(&linux).iter().any(|arg| arg.contains("com.ruxn.guesthouse.vdec")),
-        "Linux guests do not get the Windows vdec port"
+        qemu_args(&linux).iter().any(|arg| arg.contains("com.ruxn.guesthouse.vdec")),
+        "Linux guests get the vdec virtio-serial port for zero-copy hardware video decode"
     );
     let long_socket = PathBuf::from("/x".repeat(60));
     let windows = Launch { clipboard_socket: long_socket.clone(), ..launch() };
@@ -606,18 +613,28 @@ fn virtiofs_project_files_do_not_change_the_mount_tag_or_write_access() {
             path: PathBuf::from("/Users/alex/Shared, Files"),
             read_only,
             quarantine: false,
-            way: ShareWay::VirtioFs { project_files },
+            way: ShareWay::VirtioFs { project_files, cache_ms: 0, iothread: false },
         });
         let args = qemu_args(&vm);
         assert!(args.contains(&format!("name={SHARE_FILE},string={tag}")));
         assert!(
             args.contains(&format!("guesthouse-fs-pci,id=share,path=/Users/alex/Shared,, Files{options}"))
         );
+        assert!(!args.iter().any(|a| a.contains("fs-io")));
         assert!(!args.iter().any(|a| a.contains("virtio-9p") || a == "-fsdev"));
+        vm.shared_folder.as_mut().unwrap().way =
+            ShareWay::VirtioFs { project_files, cache_ms: 1000, iothread: true };
+        let cached_args = qemu_args(&vm);
+        assert!(cached_args.windows(2).any(|w| w == ["-object", "iothread,id=fs-io,poll-max-ns=0"]));
+        assert!(cached_args.contains(&format!(
+            "guesthouse-fs-pci,id=share,path=/Users/alex/Shared,, Files{options},cache-ms=1000,iothread=fs-io"
+        )));
+        vm.shared_folder.as_mut().unwrap().way =
+            ShareWay::VirtioFs { project_files, cache_ms: 0, iothread: false };
         vm.shared_folder.as_mut().unwrap().quarantine = true;
         assert_eq!(qemu_args(&vm).iter().any(|arg| arg.ends_with(",quarantine=on")), !read_only);
         let windows = Launch { kind: WINDOWS.into(), ..vm.clone() };
-        assert!(!qemu_args(&windows).iter().any(|a| a.contains(VIRTIOFS_TAG)));
+        assert!(!qemu_args(&windows).iter().any(|a| a.contains(VIRTIOFS_TAG) || a.contains("fs-io")));
     }
 }
 
@@ -882,75 +899,4 @@ fn a_linux_machine_that_gives_memory_back_gets_the_balloon_last_and_nothing_move
     }
 }
 
-/// Through the store, as a start reads it: a Linux and a Windows machine both get Kosmodrom's
-/// device, whatever keys of an older version their files still have, and the graphics process is
-/// started with no word about it. Linux is told `kosm`.
-#[test]
-fn every_machine_starts_on_kosmodroms_device() {
-    use crate::store::{MACHINE_FILE, find};
-    let machines = std::env::temp_dir().join(format!("gh-launch-kosm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&machines);
-    let old_keys = r#", "graphics": "qemu", "graphics_device": "pvg", "default_graphics_device": "pvg",
-        "guest_graphics": "pvg", "option_rom": "pvgfb.rom""#;
-    for (id, kind) in [("lin", LINUX), ("win", WINDOWS)] {
-        let text = format!(
-            r#"{{"name": "{id}", "kind": "{kind}", "cores": 1, "memory_mb": 1, "disk": "d",
-            "firmware_code": "c", "firmware_vars": "v"{old_keys}}}"#
-        );
-        std::fs::create_dir_all(machines.join(id)).unwrap();
-        std::fs::write(machines.join(id).join(MACHINE_FILE), text).unwrap();
-    }
-    for id in ["lin", "win"] {
-        let launch = find(&machines, id).unwrap().launch.unwrap();
-        let args = qemu_args(&launch);
-        let device = args.iter().find(|arg| arg.starts_with("pvg-fwd")).unwrap();
-        assert!(device.ends_with(",kosm-only=on"), "{id}: {device}");
-        assert!(!args.iter().any(|arg| arg.contains("pvgfb.rom")), "{id}");
-        assert!(!host_args(&launch).iter().any(|arg| arg == "--kosm-only"), "{id}");
-        let told = args.contains(&"name=opt/com.ruxn.guesthouse/graphics,string=kosm".to_string());
-        assert_eq!(told, id == "lin", "{id}");
-    }
-    let _ = std::fs::remove_dir_all(&machines);
-}
-
-/// The graphics process needs a QEMU whose `pvg-fwd` knows `kosm-only` and its Kosmodrom beside
-/// it; without either the start is refused.
-#[test]
-fn a_start_needs_a_qemu_that_knows_and_the_dylib_beside_the_graphics_process() {
-    let folder = std::env::temp_dir().join(format!("gh-launch-can-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).unwrap();
-    let host = folder.join("guesthouse-pvg-host");
-    assert!(kosm_cannot_start(true, &host).unwrap().contains(KOSM_DYLIB));
-    std::fs::write(folder.join(KOSM_DYLIB), b"").unwrap();
-    assert_eq!(kosm_cannot_start(true, &host), None);
-    assert!(kosm_cannot_start(false, &host).unwrap().contains("kosm-only"));
-    let _ = std::fs::remove_dir_all(&folder);
-}
-
-#[test]
-fn a_saved_disc_has_one_usb_cd_and_does_not_take_boot_priority() {
-    for kind in [LINUX, WINDOWS] {
-        let mut machine = Launch { kind: kind.into(), ..launch() };
-        let bare = qemu_args(&machine);
-        assert!(!bare.iter().any(|arg| arg.contains("disc-usb")));
-        machine.disc = Some("/m/a,b.iso".into());
-        let args = qemu_args(&machine);
-        assert_eq!(args.len(), bare.len() + 6);
-        assert!(args.contains(&"if=none,id=iso,format=raw,media=cdrom,readonly=on,file=/m/a,,b.iso".into()));
-        assert!(args.contains(&"scsi-cd,id=disc,bus=disc-usb.0,lun=0,drive=iso".into()));
-        assert!(!args.iter().any(|arg| arg.contains("bootindex=0") || arg.contains("cd-sata")));
-    }
-}
-
-#[test]
-fn app_windows_port_is_local_and_opt_in_for_windows_only() {
-    let mut vm = launch();
-    assert!(!qemu_args(&vm).iter().any(|a| a.contains("chardev=apps")));
-    vm.app_windows_socket = Some("/s/Run/win/apps.sock".into());
-    let args = qemu_args(&vm);
-    assert!(args.contains(&"socket,id=apps,path=/s/Run/win/apps.sock,server=on,wait=off".into()));
-    assert!(args.contains(&"virtserialport,chardev=apps,name=com.ruxn.guesthouse.apps".into()));
-    vm.kind = LINUX.into();
-    assert!(!qemu_args(&vm).iter().any(|a| a.contains("chardev=apps")));
-}
+mod kosm_tests;

@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 /// A stop drains outstanding disk I/O. Only its reply needs longer than the handshake.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) enum Stop {
+#[derive(Debug)]
+pub enum Stop {
     Held,
     /// The command reached the socket but we could not establish whether QEMU stopped.
     Unconfirmed(io::Error),

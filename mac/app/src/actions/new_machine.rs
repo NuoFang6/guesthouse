@@ -5,11 +5,10 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use guesthouse_core::install::plan::Guest;
-use guesthouse_core::install::steps::firmware_dirs_of;
 use guesthouse_core::install::ubuntu::Desktop;
 use guesthouse_core::install::{machine, password, windows};
 use guesthouse_core::protocol::{Op, Secret as WireSecret};
-use guesthouse_core::tools::{self, Tool};
+use guesthouse_core::tools;
 use guesthouse_core::{carry, create, lab};
 use guesthouse_ui::areas::new_machine::{NewMachineAction, NewMachineField};
 use guesthouse_ui::{FileFilter, PathKind, PathRequest};
@@ -484,22 +483,21 @@ fn submit_create(app: &mut App) {
 /// Homebrew's QEMU keeps its firmware here; the last place looked in.
 pub const HOMEBREW_FIRMWARE: &str = "/opt/homebrew/share/qemu";
 
-/// Where QEMU's firmware for ARM is looked for, in order, as the agent's install looks for it:
-/// beside the QEMU the app starts (`firmware_dirs_of`: its prefix's `share/qemu`, `pc-bios`, and
-/// for the app's own QEMU the bundle's `Contents/Resources/qemu`), the app bundle's own
-/// `Resources/qemu`, `GUESTHOUSE_FIRMWARE_DIR` for a build that is not signed (`env_dir`), the
-/// lab's folder, and Homebrew's last.
+/// Where ARM64 UEFI firmware is looked for, in order: beside the VMM or QEMU binary
+/// (`tools::firmware_dirs_of`, prioritizing `Contents/Resources/firmware` before
+/// `Contents/Resources/qemu` inside an app bundle), the app bundle's `Contents/Resources/firmware`
+/// then `Contents/Resources/qemu`, `GUESTHOUSE_FIRMWARE_DIR` for an unsigned build (`env_dir`),
+/// the lab's folder, and Homebrew's last.
 pub fn firmware_dirs(
     qemu: Option<&Path>,
     exe: Option<&Path>,
     env_dir: Option<PathBuf>,
     home: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = qemu.map(firmware_dirs_of).unwrap_or_default();
-    dirs.extend(
-        exe.and_then(tools::helpers_beside)
-            .and_then(|helpers| helpers.parent().map(|contents| contents.join("Resources/qemu"))),
-    );
+    let mut dirs: Vec<PathBuf> = qemu.map(tools::firmware_dirs_of).unwrap_or_default();
+    if let Some(exe) = exe {
+        dirs.extend(tools::bundle_firmware_dirs(exe));
+    }
     dirs.extend(env_dir);
     dirs.extend(home.and_then(lab::firmware_dir));
     dirs.push(PathBuf::from(HOMEBREW_FIRMWARE));
@@ -508,9 +506,10 @@ pub fn firmware_dirs(
     dirs
 }
 
-/// `firmware_dirs` for this app: the QEMU a start would take, its own program, the environment.
+/// `firmware_dirs` for this app: the resolved native VMM or QEMU, its own bundle, and the environment.
 pub fn firmware_dirs_for(app: &App) -> Vec<PathBuf> {
-    let qemu = app.resolved_tool(Tool::PvgQemu).or_else(|| app.resolved_tool(Tool::Qemu)).map(PathBuf::from);
+    let vmm = app.resolved_vmm().map(PathBuf::from);
+    let qemu = app.launch_qemu().map(PathBuf::from);
     let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
     let env_dir = (!app.shell.is_signed_build())
         .then(|| guesthouse_core::environment::development("GUESTHOUSE_FIRMWARE_DIR"))
@@ -518,28 +517,18 @@ pub fn firmware_dirs_for(app: &App) -> Vec<PathBuf> {
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    firmware_dirs(qemu.as_deref(), exe.as_deref(), env_dir, home.as_deref())
+    let mut dirs = vmm.as_deref().map(tools::firmware_dirs_of).unwrap_or_default();
+    dirs.extend(firmware_dirs(qemu.as_deref(), exe.as_deref(), env_dir, home.as_deref()));
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|dir| seen.insert(dir.clone()));
+    dirs
 }
 
 /// The code and variables files from the first folder in `dirs` that has both: the variables as
-/// `edk2-aarch64-vars.fd` (the app bundle's name) or `edk2-arm-vars.fd` (QEMU's and Homebrew's).
+/// `edk2-aarch64-vars.fd` (the app bundle's name) or `edk2-arm-vars.fd` (standalone and Homebrew).
 /// The error names the files and every folder looked in.
 pub fn find_firmware_files(dirs: &[PathBuf]) -> Result<(PathBuf, PathBuf), String> {
-    for dir in dirs {
-        let code = dir.join("edk2-aarch64-code.fd");
-        let vars = ["edk2-aarch64-vars.fd", "edk2-arm-vars.fd"]
-            .map(|name| dir.join(name))
-            .into_iter()
-            .find(|p| p.is_file());
-        if let (true, Some(vars)) = (code.is_file(), vars) {
-            return Ok((code, vars));
-        }
-    }
-    let looked: Vec<String> = dirs.iter().map(|dir| dir.display().to_string()).collect();
-    Err(format!(
-        "QEMU's firmware for ARM was not found: edk2-aarch64-code.fd with edk2-aarch64-vars.fd or edk2-arm-vars.fd. Looked in {}.",
-        looked.join(", ")
-    ))
+    tools::find_firmware(dirs)
 }
 
 pub fn set_field(app: &mut App, field: NewMachineField, value: String) {

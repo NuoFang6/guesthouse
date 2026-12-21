@@ -1,0 +1,92 @@
+; SPDX-License-Identifier: GPL-2.0-only OR MIT
+;
+; kosmaudio.inf: installs kosmaudio.sys (WaveRT / PortCls 48 kHz stereo PCM
+; playback/capture + BAR 4 atomic mixer) on child PDO KOSMBUS\AUDIO.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ruxn%
+CatalogFile = kosmbus.cat
+DriverVer   = 12/19/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+kosmaudio.sys = 1
+
+[Manufacturer]
+%ruxn% = ruxn, NTarm64
+
+[ruxn.NTarm64]
+%KosmAudioDesc% = KosmAudio_Install, KOSMBUS\AUDIO
+
+[KosmAudio_Install.NT]
+Include   = ks.inf, wdmaudio.inf
+Needs     = KS.Registration, WDMAUDIO.Registration
+CopyFiles = KosmAudio_CopyFiles
+AddReg    = KosmAudio_AddReg
+
+[KosmAudio_CopyFiles]
+kosmaudio.sys
+
+[KosmAudio_AddReg]
+HKR,, AssociatedFilters, , "wdmaud,redbook"
+HKR,, Driver,            , kosmaudio.sys
+HKR, Drivers, SubClasses, , "wave,mixer"
+HKR, Drivers\wave\wdmaud.drv,  Driver,      , wdmaud.drv
+HKR, Drivers\mixer\wdmaud.drv, Driver,      , wdmaud.drv
+HKR, Drivers\wave\wdmaud.drv,  Description, , %KosmAudioDesc%
+HKR, Drivers\mixer\wdmaud.drv, Description, , %KosmAudioDesc%
+
+[KosmAudio_Install.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveRT%,   KosmAudio_WaveRT_Iface
+AddInterface = %KSCATEGORY_RENDER%,   %KSNAME_WaveRT%,   KosmAudio_WaveRT_Iface
+AddInterface = %KSCATEGORY_CAPTURE%,  %KSNAME_WaveRT%,   KosmAudio_WaveRT_Iface
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveRT%,   KosmAudio_WaveRT_Iface
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_Topology%, KosmAudio_Topo_Iface
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_Topology%, KosmAudio_Topo_Iface
+
+[KosmAudio_WaveRT_Iface]
+AddReg = KosmAudio_WaveRT_Iface.AddReg
+
+[KosmAudio_WaveRT_Iface.AddReg]
+HKR,, FriendlyName, , %KosmAudioWaveName%
+HKR,, CLSID,        , %Proxy.CLSID%
+
+[KosmAudio_Topo_Iface]
+AddReg = KosmAudio_Topo_Iface.AddReg
+
+[KosmAudio_Topo_Iface.AddReg]
+HKR,, FriendlyName, , %KosmAudioTopoName%
+
+[KosmAudio_Install.NT.Services]
+AddService = kosmaudio, 0x00000002, KosmAudio_Service
+
+[KosmAudio_Service]
+DisplayName   = %KosmAudioDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\kosmaudio.sys
+
+[Strings]
+ruxn                = "ruxn"
+KosmAudioDesc       = "Guesthouse Kosm-Bus CoreAudio PCM Controller"
+KosmAudioWaveName   = "Guesthouse Kosm-Bus Audio WaveRT"
+KosmAudioTopoName   = "Guesthouse Kosm-Bus Audio Mixer"
+DiskName            = "Guesthouse Kosm-Bus Driver Disk"
+Proxy.CLSID         = "{17CCA740-ABEC-11D0-94AB-00A0C91110ED}"
+KSCATEGORY_AUDIO    = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER   = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE  = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_TOPOLOGY = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
+KSCATEGORY_REALTIME = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSNAME_WaveRT       = "KosmWaveRT"
+KSNAME_Topology     = "KosmTopology"

@@ -292,6 +292,18 @@ enum kosm_op {
    KOSM_OP_S_MESH_RANGE = 0x8c,
    KOSM_OP_S_MESH_NEXT = 0x8d,
 
+   /* Full host-side Split-ICD Vulkan ring (KOSM_FEATURE_VK_SPLIT). */
+   KOSM_OP_VK_INIT = 0x90,
+   KOSM_OP_VK_CALL = 0x91,
+   KOSM_OP_VK_BLOB = 0x92,
+   KOSM_OP_VK_SUBMIT = 0x93,
+   KOSM_OP_VK_MEM_IMPORT = 0x94,
+   KOSM_OP_VK_MEM_RELEASE = 0x95,
+   KOSM_OP_VK_WAIT_GATE = 0x96,
+
+   /* Zero-copy decoded video IOSurface texture import (KOSM_FEATURE_VDEC_IOSURFACE). */
+   KOSM_OP_VDEC_IMPORT = 0x97,
+
    /* Variable-geometry ray queries (KOSM_FEATURE_RAY_QUERY). */
    KOSM_OP_QUERY_AS_SIZES = 0x0c,
    KOSM_OP_CREATE_AS = 0x0d,
@@ -367,6 +379,13 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word & 
 /* Control-plane IRQ coalescing via kosm_kernel_block.irq_state. */
 #define KOSM_FEATURE_IRQ_ARMED         (1u << 22)
 #define KOSM_FEATURE_LOGIC_OP          (1u << 23) /* render/mesh arg bits 4..8 */
+/* KOSM_REGION_WINDOW backed by PCI BAR 2 host-memory window. */
+#define KOSM_FEATURE_HOSTMEM_BAR       (1u << 24)
+#define KOSM_FEATURE_VK_SPLIT          (1u << 25) /* native host KosmicKrisp Split-ICD */
+/* Zero-copy VideoToolbox decoded IOSurfaces bound into host surface slots
+ * [KOSM_VDEC_SURFACE_BASE .. KOSM_VDEC_SURFACE_BASE + KOSM_VDEC_SURFACE_SLOTS)
+ * and importable via KOSM_OP_VDEC_IMPORT or K_REGION_NEW(SURFACE). */
+#define KOSM_FEATURE_VDEC_IOSURFACE    (1u << 26)
 
 struct kosm_caps {
    char name[64];                      /* mtl_device_get_name, NUL padded */
@@ -425,7 +444,8 @@ struct kosm_device_page {
     * low u16: 0..10000 hundredths of a percent, or 0xffff if unavailable.
     * No tag means this optional counter is absent. */
    uint64_t gpu_busy_sample;
-   uint64_t pad2[13];
+   uint64_t hostmem_bytes;    /* BAR 2 host-memory window bytes, 0 if absent */
+   uint64_t pad2[12];
    /* line 3: helper-written: the clock (1.1), a seqlock: clock_seq odd while
     * written. GPU time of a guest counter value c (CNTVCT_EL0):
     *   gpu_ts + (c + counter_offset - host_counter)
@@ -444,6 +464,7 @@ KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, helper_sleeping) == 128,
                   "doorbell word on its own line");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, allocated_bytes) == 256, "dp");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, gpu_busy_sample) == 272, "dp GPU usage");
+KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, hostmem_bytes) == 280, "dp hostmem");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, clock_seq) == 384, "dp");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, counter_frequency) == 416, "dp");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, caps) == 512, "caps at 512");
@@ -619,7 +640,9 @@ struct kosm_ctx_header {
    /* line 4: helper-written */
    uint64_t compl_head;       /* completion records written */
    uint64_t values_seq;       /* as kosm_kernel_ctx.values_seq (1.1) */
-   uint64_t pad4[14];
+   uint32_t vk_sleeping;      /* Split-ICD: 1 while kvk-decode is parked in cond_wait */
+   uint32_t pad4_hi;
+   uint64_t pad4[13];
 };
 KOSM_STATIC_ASSERT(offsetof(struct kosm_ctx_header, ring_head) == 128, "ctx");
 KOSM_STATIC_ASSERT(offsetof(struct kosm_ctx_header, ring_tail) == 256, "ctx");
@@ -863,6 +886,14 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_k_unshow) == 8, "k unshow");
  * the bit. */
 #define KOSM_SURFACE_OWN   0x80000000u
 #define KOSM_SURFACES_MOST 16384u
+
+/* Reserved own-surface ID range for zero-copy host video decode IOSurfaces.
+ * Lies inside 1..KOSM_SURFACES_MOST-1 without overlapping guest kernel IDs. */
+#define KOSM_VDEC_SURFACE_BASE  16000u
+#define KOSM_VDEC_SURFACE_SLOTS 32u
+#define KOSM_VDEC_PLANE_Y       0u /* NV12 R8Unorm or P010 R16Unorm */
+#define KOSM_VDEC_PLANE_UV      1u /* NV12 RG8Unorm or P010 RG16Unorm */
+#define KOSM_VDEC_PLANE_BGRA    2u /* GPU-converted BGRA8Unorm */
 
 /* KOSM_OP_K_SURFACE_NEW, arg = 0 (1.9): a surface the helper keeps itself,
  * with no device's mapper: width by height pixels of the given format, pitch bytes

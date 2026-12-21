@@ -82,7 +82,7 @@ if [ "$serve" = yes ]; then
             cargo build --locked --release -p remoteman-core --target aarch64-apple-darwin
     )
     printf '%s\n' "$commit" >"$out/remoteman-commit"
-    sources="$sources $here/serve.m $here/pairctl.m $here/devicectl.m $here/qmp_input.c $here/hid_qcode.c"
+    sources="$sources $here/serve.m $here/pairctl.m $here/devicectl.m $here/qmp_input.c $here/hid_qcode.c $here/hid_evdev.c"
     extra="-DRMHOST_SERVE -I$src/crates/remoteman-core/include
         $target/aarch64-apple-darwin/release/libremoteman_core.a
         -framework Security -framework SystemConfiguration -lresolv"

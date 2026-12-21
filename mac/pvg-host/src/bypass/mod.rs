@@ -31,6 +31,7 @@ pub mod transport;
 use crate::display::Mode;
 use crate::export::Shown;
 use crate::guest_memory::GuestMemory;
+use crate::guest_ram::HostMem;
 use crate::wire::MESSAGE_BYTES;
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -107,6 +108,22 @@ pub fn offered() -> Option<Taker> {
     }
 }
 
+/// Resolves optional zero-copy video decode IOSurface bind/unbind hooks from the offered dylib.
+pub fn vdec_hooks(taker: &Taker) -> Option<crate::vdec_import::KosmVdecHooks> {
+    match taker {
+        Taker::Dylib(path) => dylib::vdec_hooks(path),
+        Taker::Stub => None,
+    }
+}
+
+/// Resolves and prepares the pipeline archive directory before entering the sandbox.
+pub fn prepare_archive(taker: &Taker) -> Option<std::path::PathBuf> {
+    match taker {
+        Taker::Dylib(path) => dylib::prepare_archive(path),
+        Taker::Stub => None,
+    }
+}
+
 /// The consumer that runs: dropped, it stops.
 enum Consumer {
     Stub(#[allow(dead_code)] stub::Running),
@@ -117,6 +134,8 @@ enum Consumer {
 pub struct Bypass {
     taker: Taker,
     memory: GuestMemory,
+    hostmem: Option<HostMem>,
+    hostmem_gpa: u64,
     raise: Raise,
     doorbell: Option<OwnedFd>,
     counter_offset: u64,
@@ -147,6 +166,8 @@ impl Bypass {
             taken,
             taker,
             memory,
+            hostmem: None,
+            hostmem_gpa: 0,
             raise,
             doorbell: None,
             counter_offset: 0,
@@ -161,8 +182,31 @@ impl Bypass {
         self.doorbell = Some(file);
     }
 
+    /// The mapped BAR 2 shared hostmem aperture, from QEMU's `HOSTMEM`.
+    pub fn set_hostmem(&mut self, hostmem: HostMem) {
+        hostmem.set_gpa(self.hostmem_gpa);
+        self.hostmem = Some(hostmem);
+    }
+
     /// A message the device's loop doesn't know: `true` if it was Kosmodrom's. None is answered.
     pub fn message(&mut self, message: &[u8; MESSAGE_BYTES]) -> bool {
+        if let Some(update) = transport::hostmem_gpa(message) {
+            if let Some(hostmem) = &self.hostmem {
+                if update.gpa == 0 || update.bytes == hostmem.len() {
+                    self.hostmem_gpa = update.gpa;
+                    hostmem.set_gpa(update.gpa);
+                } else {
+                    eprintln!(
+                        "pvg-host: kosm: ignoring HOSTMEM_GPA size {:#x} (mapped {:#x})",
+                        update.bytes,
+                        hostmem.len()
+                    );
+                }
+            } else {
+                self.hostmem_gpa = update.gpa;
+            }
+            return true;
+        }
         if let Some(offset) = transport::clock(message) {
             self.counter_offset = offset;
             match &self.running {
@@ -186,6 +230,7 @@ impl Bypass {
             Taker::Dylib(path) => dylib::start(
                 path,
                 &self.memory,
+                self.hostmem.clone(),
                 setup,
                 doorbell,
                 raise,
@@ -246,6 +291,10 @@ impl Bypass {
     pub fn reset(&mut self) {
         self.running = None;
         self.taken.set(false);
+        self.hostmem_gpa = 0;
+        if let Some(hostmem) = &self.hostmem {
+            hostmem.set_gpa(0);
+        }
     }
 
     /// The descriptor that is readable when the guest took the whole display or gave it back, for
@@ -314,7 +363,7 @@ mod tests {
 
         assert!(bypass.message(&wire_message(7, KBLOCK, DEV_PAGE, KBLOCK_BYTES)));
         let seq0 = devpage.word(DP_CLOCK_SEQ).expect("clock_seq").load(Ordering::Acquire);
-        assert!(seq0 >= 2 && seq0 % 2 == 0, "expected initialized even clock_seq, got {seq0}");
+        assert!(seq0 >= 2 && seq0.is_multiple_of(2), "expected initialized even clock_seq, got {seq0}");
         assert_eq!(
             devpage.word64(DP_COUNTER_OFFSET).expect("counter_offset").load(Ordering::Acquire),
             initial_offset
@@ -327,7 +376,7 @@ mod tests {
         loop {
             let got = devpage.word64(DP_COUNTER_OFFSET).expect("counter_offset").load(Ordering::Acquire);
             let seq = devpage.word(DP_CLOCK_SEQ).expect("clock_seq").load(Ordering::Acquire);
-            if got == updated_offset && seq > seq0 && seq % 2 == 0 {
+            if got == updated_offset && seq > seq0 && seq.is_multiple_of(2) {
                 break;
             }
             assert!(
@@ -358,5 +407,30 @@ mod tests {
         assert!(bypass.message(&wire_message(8, live_offset, 0, 0)));
         assert_eq!(bypass.counter_offset, live_offset);
         assert_eq!(FORWARDED.load(Ordering::SeqCst), live_offset as i64);
+    }
+
+    #[test]
+    fn hostmem_gpa_updates_live_and_resets_on_device_reset() {
+        let memory = guesthouse_helper_mac::ram::for_test(0x1_0000_0000, 0x1_0000);
+        let hostmem = HostMem::for_test(0x1_0000);
+        let mut bypass = Bypass::new(Taker::Stub, memory, Arc::new(|| {}), None);
+
+        // GPA received before set_hostmem is applied when hostmem attaches.
+        assert!(bypass.message(&wire_message(11, 0x80_0000_0000, 0x1_0000, 0)));
+        bypass.set_hostmem(hostmem.clone());
+        assert_eq!(hostmem.gpa(), 0x80_0000_0000);
+
+        // Mismatched non-zero GPA size is ignored.
+        assert!(bypass.message(&wire_message(11, 0x90_0000_0000, 0x2_0000, 0)));
+        assert_eq!(hostmem.gpa(), 0x80_0000_0000);
+
+        // Matching GPA update applies live.
+        assert!(bypass.message(&wire_message(11, 0x90_0000_0000, 0x1_0000, 0)));
+        assert_eq!(hostmem.gpa(), 0x90_0000_0000);
+
+        // Device reset clears GPA to 0 while keeping hostmem mapped.
+        bypass.reset();
+        assert_eq!(hostmem.gpa(), 0);
+        assert!(bypass.hostmem.is_some());
     }
 }

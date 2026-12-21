@@ -760,7 +760,7 @@ fn large_mtu_probe_controls_the_linux_nat_switch_and_it_takes_effect_on_start() 
             .handle_message(AppMsg::Agent(AgentEvent::Packet(Box::new(AgentPacket::Reply(Arc::new(reply))))));
     };
     let id = request["id"].as_u64().unwrap();
-    assert!(!row(&rig).unwrap().on);
+    assert!(row(&rig).unwrap().on);
     assert!(row(&rig).unwrap().unavailable.is_some());
     answer(&mut rig, id, Some(false));
     assert!(row(&rig).unwrap().unavailable.unwrap().contains("0020"));
@@ -786,10 +786,10 @@ fn large_mtu_probe_controls_the_linux_nat_switch_and_it_takes_effect_on_start() 
     assert_eq!(work::of(&rig.app, "vm"), Some(Kind::LargeMtu));
     assert!(row(&rig).unwrap().unavailable.is_some());
     rig.finish();
-    assert!(row(&rig).unwrap().on);
+    assert!(!row(&rig).unwrap().on);
     let machines = tmp.path().join("Machines");
     let stored = || guesthouse_core::store::find(&machines, "vm").unwrap().launch.unwrap().large_mtu;
-    assert!(stored());
+    assert!(!stored());
     // The test agent is absent. Its disconnect can arrive while the job runs.
     rig.app.handle_message(AppMsg::Agent(AgentEvent::Disconnected { why: "test".into() }));
     assert!(row(&rig).unwrap().unavailable.is_some());
@@ -805,7 +805,7 @@ fn large_mtu_probe_controls_the_linux_nat_switch_and_it_takes_effect_on_start() 
     rig.act(toggle.clone());
     assert_eq!(work::of(&rig.app, "vm"), Some(Kind::LargeMtu));
     rig.finish();
-    assert!(!stored());
+    assert!(stored());
     rig.act(UiAction::Network(NetworkAction::ChooseMode(1)));
     assert!(row(&rig).is_none());
     assert!(guesthouse_core::store::set_large_mtu(&machines, "vm", true).is_err());

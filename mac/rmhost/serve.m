@@ -10,9 +10,10 @@
  * The core is GPL-3.0-or-later, so an rmhost built with serve in it is a GPL-3
  * program as a whole; this file stays MIT.
  *
- * Usage: rmhost serve [-q QMP_SOCKET] [-n NAME] [-l ADDR:PORT] [-s STATE_DIR]
- *                     [-N HOST_NAME] [-p] [-b BITS] [-8]
- *   -q  QEMU's QMP socket for input; with none, input is dropped
+ * Usage: rmhost serve [-q QMP_SOCKET | -v VMM_SOCKET] [-n NAME] [-l ADDR:PORT]
+ *                     [-s STATE_DIR] [-N HOST_NAME] [-p] [-b BITS] [-8]
+ *   -q  QEMU's QMP socket (auto-detects native vmm.sock too); with none, input is dropped
+ *   -v  native guesthouse-vmm control socket (vmm.sock) for send_input JSON-lines
  *   -n  the publisher's bootstrap name (rmhost.frames)
  *   -l  where to listen (0.0.0.0:7791)
  *   -s  where the core keeps its key and trusted devices
@@ -314,16 +315,18 @@ static void watch_signal(server *s, int index, int sig)
 int rmhost_serve(int argc, char **argv)
 {
     server s = { .ten_bit = true };
-    const char *service = DEFAULT_SERVICE, *listen = DEFAULT_LISTEN, *qmp_path = NULL;
+    const char *service = DEFAULT_SERVICE, *listen = DEFAULT_LISTEN;
+    const char *qmp_path = NULL, *vmm_path = NULL;
     const char *name = NULL;
     NSString *state = [NSHomeDirectory() stringByAppendingPathComponent:
                                             @"Library/Application Support/rmhost"];
     int pair = 0, opt;
     char err[512], info[256];
 
-    while ((opt = getopt(argc, argv, "q:n:l:s:N:pb:8")) != -1) {
+    while ((opt = getopt(argc, argv, "q:v:n:l:s:N:pb:8")) != -1) {
         switch (opt) {
         case 'q': qmp_path = optarg; break;
+        case 'v': vmm_path = optarg; break;
         case 'n': service = optarg; break;
         case 'l': listen = optarg; break;
         case 's': state = @(optarg); break;
@@ -334,7 +337,7 @@ int rmhost_serve(int argc, char **argv)
         default: return 2;
         }
     }
-    if (optind != argc) {
+    if (optind != argc || (qmp_path && vmm_path)) {
         return 2;
     }
     if (!name) {
@@ -345,7 +348,14 @@ int rmhost_serve(int argc, char **argv)
     pthread_mutex_init(&s.lock, NULL);
     s.wake = dispatch_semaphore_create(0);
 
-    if (qmp_path) {
+    if (vmm_path) {
+        s.qmp = qmp_input_open_vmm(vmm_path, err, sizeof(err));
+        if (!s.qmp) {
+            fprintf(stderr, "rmhost: %s\n", err);
+            return 1;
+        }
+        printf("rmhost: input goes to %s\n", vmm_path);
+    } else if (qmp_path) {
         s.qmp = qmp_input_open(qmp_path, err, sizeof(err));
         if (!s.qmp) {
             fprintf(stderr, "rmhost: %s\n", err);
@@ -353,7 +363,7 @@ int rmhost_serve(int argc, char **argv)
         }
         printf("rmhost: input goes to %s\n", qmp_path);
     } else {
-        printf("rmhost: no QMP socket given: input is dropped\n");
+        printf("rmhost: no input socket given: input is dropped\n");
     }
     watch_signal(&s, 0, SIGINT);
     watch_signal(&s, 1, SIGTERM);

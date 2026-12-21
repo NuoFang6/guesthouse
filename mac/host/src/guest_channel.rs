@@ -20,10 +20,18 @@ const LINE_CAP: usize = 512 * 1024;
 const TOTAL_LOG_CAP: usize = 256 * 1024;
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.agent";
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
-/// Linux helper 4 advertises persistent file drops.
-pub const HELPER_VERSION: u64 = 4;
+/// Linux helper 6 adds memory-pressure cache trimming (`trim_caches`) and binary streaming file
+/// drops (`drop_bin: 1`) on top of helper 5's `power`.
+pub const HELPER_VERSION: u64 = 6;
 /// Windows helper 4 reports tools health, renews per-port access and checks the Lean directory.
 pub const WINDOWS_HELPER_VERSION: u64 = 4;
+/// The first Linux helper that takes `power`.
+pub const LINUX_POWER_HELPER: u64 = 5;
+/// The first Windows helper that will take `power`.
+pub const WINDOWS_POWER_HELPER: u64 = 5;
+/// The first Linux helper that takes `trim_caches`.
+pub const LINUX_TRIM_CACHES_HELPER: u64 = 6;
+const _: () = assert!(LINUX_POWER_HELPER <= HELPER_VERSION && LINUX_TRIM_CACHES_HELPER <= HELPER_VERSION);
 /// One deadline covers detection, scheduling and confirmation after resume.
 pub(crate) const WINDOWS_UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
 /// One initial probe, then at most one per second before the deadline.
@@ -250,6 +258,288 @@ pub fn ping_and_sync(machines: &Path, id: &str) -> Result<HelloReply, String> {
     sync_driver_version_with_timeout(&socket, Path::new(&machine.folder), RPC_TIMEOUT)
 }
 
+/// What the guest is asked to do with itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestPower {
+    Off,
+    Reboot,
+}
+
+impl GuestPower {
+    fn word(self) -> &'static str {
+        match self {
+            GuestPower::Off => "off",
+            GuestPower::Reboot => "reboot",
+        }
+    }
+}
+
+/// How the guest's helper took a `power` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PowerAsk {
+    /// The helper answered ok; it acts about a second later.
+    Taken,
+    /// The helper answered with an error, given as it said it.
+    Refused(String),
+    /// The helper's `hello` said a version before the one that has `power`; nothing was asked.
+    TooOld { version: u64 },
+    /// No port, the port busy, or no answer in time.
+    Absent,
+}
+
+/// Whether a helper of this guest kind and version takes `power`. A guest kind this Mac does not
+/// know is asked, and says itself whether it can.
+pub fn takes_power(guest: &str, version: u64) -> bool {
+    match guest {
+        "linux" => version >= LINUX_POWER_HELPER,
+        "windows" => version >= WINDOWS_POWER_HELPER,
+        _ => true,
+    }
+}
+
+/// Asks machine `id`'s guest to power off or restart itself, the way its own system does it, so
+/// no desktop asks first. Never takes longer than `wait` in all (connect, `hello` and the
+/// request), holds nothing of the agent's, and may be called from any thread.
+pub fn ask_power(machines: &Path, id: &str, what: GuestPower, wait: Duration) -> PowerAsk {
+    let deadline = Instant::now() + wait;
+    let socket = socket_path(machines, id);
+    let Ok(stream) = UnixStream::connect(&socket) else {
+        return PowerAsk::Absent;
+    };
+    let mut port = Bounded { stream, deadline, got: Vec::new() };
+    let Some((guest, version)) = port.hello() else {
+        return PowerAsk::Absent;
+    };
+    if !takes_power(&guest, version) {
+        return PowerAsk::TooOld { version };
+    }
+    if !port.send(&json!({ "op": "power", "what": what.word() })) {
+        return PowerAsk::Absent;
+    }
+    let Some(reply) = port.line() else {
+        return PowerAsk::Absent;
+    };
+    match reply.get("ok").and_then(Value::as_bool) {
+        Some(true) => PowerAsk::Taken,
+        Some(false) => PowerAsk::Refused(
+            reply
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("The guest's helper refused the request.")
+                .to_owned(),
+        ),
+        None => PowerAsk::Absent,
+    }
+}
+
+/// Severity level for a host-to-guest cache-trim request (`trim_caches`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrimLevel {
+    Warn,
+    Critical,
+}
+
+impl TrimLevel {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Warn => "warn",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "warn" | "warning" => Some(Self::Warn),
+            "critical" => Some(Self::Critical),
+            _ => None,
+        }
+    }
+}
+
+/// Reclaim counters returned by a Linux guest helper after `trim_caches`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrimReport {
+    pub level: TrimLevel,
+    pub freed_kib: u64,
+    pub mem_available_kib: u64,
+    pub cached_kib: u64,
+    #[serde(default)]
+    pub throttled: bool,
+    #[serde(default)]
+    pub compacted: bool,
+}
+
+/// How the guest's helper handled a `trim_caches` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrimAsk {
+    /// The helper accepted the request (either trimmed or honored guest-side cooldown).
+    Done(TrimReport),
+    /// The helper predates `LINUX_TRIM_CACHES_HELPER`, is not Linux, or answered `unknown`.
+    Unsupported { version: Option<u64> },
+    /// The helper returned an operational error.
+    Refused(String),
+    /// No port, busy port, malformed reply, or timeout before `wait`.
+    Absent,
+}
+
+/// Whether a helper of this guest kind and version takes `trim_caches`.
+pub fn takes_trim_caches(guest: &str, version: u64) -> bool {
+    match guest {
+        "linux" => version >= LINUX_TRIM_CACHES_HELPER,
+        "windows" => false,
+        _ => true,
+    }
+}
+
+/// Asks machine `id`'s guest helper to drop clean caches (without synchronous compaction) within
+/// one overall deadline `wait`. Older helpers that predate `trim_caches` or reply `unknown` yield
+/// `TrimAsk::Unsupported` cleanly without failing.
+pub fn ask_trim_caches(machines: &Path, id: &str, level: TrimLevel, force: bool, wait: Duration) -> TrimAsk {
+    ask_trim_caches_with_compact(machines, id, level, force, false, wait)
+}
+
+/// Same as `ask_trim_caches`, optionally requesting synchronous compaction (`compact: true`) on
+/// `TrimLevel::Critical`.
+pub fn ask_trim_caches_with_compact(
+    machines: &Path,
+    id: &str,
+    level: TrimLevel,
+    force: bool,
+    compact: bool,
+    wait: Duration,
+) -> TrimAsk {
+    ask_trim_caches_socket_with_compact(&socket_path(machines, id), level, force, compact, wait)
+}
+
+/// Same as `ask_trim_caches`, targeting an explicit `agent.sock` path.
+pub fn ask_trim_caches_socket(socket: &Path, level: TrimLevel, force: bool, wait: Duration) -> TrimAsk {
+    ask_trim_caches_socket_with_compact(socket, level, force, false, wait)
+}
+
+/// Same as `ask_trim_caches_with_compact`, targeting an explicit `agent.sock` path.
+pub fn ask_trim_caches_socket_with_compact(
+    socket: &Path,
+    level: TrimLevel,
+    force: bool,
+    compact: bool,
+    wait: Duration,
+) -> TrimAsk {
+    let deadline = Instant::now() + wait;
+    let Ok(stream) = UnixStream::connect(socket) else {
+        return TrimAsk::Absent;
+    };
+    let mut port = Bounded { stream, deadline, got: Vec::new() };
+    let Some((guest, version)) = port.hello() else {
+        return TrimAsk::Absent;
+    };
+    if !takes_trim_caches(&guest, version) {
+        return TrimAsk::Unsupported { version: Some(version) };
+    }
+    let mut request = json!({ "op": "trim_caches", "level": level.word() });
+    if force {
+        request["force"] = json!(true);
+    }
+    if compact && level == TrimLevel::Critical {
+        request["compact"] = json!(true);
+    }
+    if !port.send(&request) {
+        return TrimAsk::Absent;
+    }
+    let Some(reply) = port.line() else {
+        return TrimAsk::Absent;
+    };
+    match reply.get("ok").and_then(Value::as_bool) {
+        Some(true) => TrimAsk::Done(TrimReport {
+            level: reply.get("level").and_then(Value::as_str).and_then(TrimLevel::parse).unwrap_or(level),
+            freed_kib: reply.get("freed_kib").and_then(Value::as_u64).unwrap_or(0),
+            mem_available_kib: reply.get("mem_available_kib").and_then(Value::as_u64).unwrap_or(0),
+            cached_kib: reply.get("cached_kib").and_then(Value::as_u64).unwrap_or(0),
+            throttled: reply.get("throttled").and_then(Value::as_bool).unwrap_or(false),
+            compacted: reply.get("compacted").and_then(Value::as_bool).unwrap_or(false),
+        }),
+        Some(false) => {
+            let reason = reply
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("The guest's helper refused the request.");
+            if reason.to_ascii_lowercase().contains("unknown") {
+                TrimAsk::Unsupported { version: Some(version) }
+            } else {
+                TrimAsk::Refused(reason.to_owned())
+            }
+        }
+        None => TrimAsk::Absent,
+    }
+}
+
+/// The guest's port with one deadline for everything said on it. Each read and write gets only
+/// the time left, so a guest that answers a byte at a time cannot stretch it.
+struct Bounded {
+    stream: UnixStream,
+    deadline: Instant,
+    got: Vec<u8>,
+}
+
+impl Bounded {
+    const CAP: usize = 64 * 1024;
+    const MAX_STALE_LINES: usize = 16;
+
+    fn left(&self) -> Option<Duration> {
+        self.deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+    }
+
+    fn send(&mut self, request: &Value) -> bool {
+        let Some(left) = self.left() else { return false };
+        let _ = self.stream.set_write_timeout(Some(left));
+        self.stream.write_all(format!("{request}\n").as_bytes()).is_ok()
+    }
+
+    /// Sends `hello` and skips stale replies left behind by earlier timed-out requests.
+    /// Returns `(guest, version)` (defaulting version to 1 for helpers before version 2).
+    fn hello(&mut self) -> Option<(String, u64)> {
+        if !self.send(&json!({ "op": "hello" })) {
+            return None;
+        }
+        for _ in 0..Self::MAX_STALE_LINES {
+            let line = self.line()?;
+            if line.get("guest").is_none() {
+                continue;
+            }
+            if line.get("ok").and_then(Value::as_bool) != Some(true) {
+                return None;
+            }
+            let version = line.get("version").and_then(Value::as_u64).unwrap_or(1);
+            let guest = line.get("guest").and_then(Value::as_str).unwrap_or("").to_owned();
+            return Some((guest, version));
+        }
+        None
+    }
+
+    /// The next JSON line; `None` when no whole line came in time, the port closed, or the line
+    /// was not JSON.
+    fn line(&mut self) -> Option<Value> {
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(end) = self.got.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.got.drain(..=end).collect();
+                return serde_json::from_slice(&line).ok();
+            }
+            if self.got.len() > Self::CAP {
+                return None;
+            }
+            // macOS refuses a new timeout once the guest has closed its end; the read then
+            // returns at once anyway.
+            let _ = self.stream.set_read_timeout(Some(self.left()?));
+            let n = self.stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                return None;
+            }
+            self.got.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
 /// What a problem report asks a Windows guest: `guest/windows/report.ps1`, the script every host
 /// has its guest run, whose answer `guesthouse_report_core::guest_answer` takes apart.
 pub const REPORT_SCRIPT: &str = include_str!("../../../guest/windows/report.ps1");
@@ -449,5 +739,234 @@ mod tests {
         assert_eq!(driver_version::reported_version(&machine_dir).as_deref(), Some("0.3.222"));
         assert_eq!(reply.helper_version, Some(1));
         assert_eq!(reported_helper(&machine_dir), Some(1));
+    }
+
+    /// A guest on `Run/test/agent.sock` that takes one connection and, for each request it
+    /// hears, waits and then writes the given bytes (several lines, a part of one, or nothing at
+    /// `None`, where it holds the connection until the Mac lets go). Gives back what it heard.
+    fn scripted_guest(
+        replies: Vec<(Duration, Option<&'static str>)>,
+    ) -> (Scratch, PathBuf, thread::JoinHandle<Vec<Value>>) {
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        let socket = socket_path(&machines, "test");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let guest = thread::spawn(move || {
+            let (port, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(&port).lines();
+            let mut heard = Vec::new();
+            for (after, reply) in replies {
+                let Some(Ok(line)) = lines.next() else { break };
+                heard.push(serde_json::from_str::<Value>(&line).unwrap());
+                thread::sleep(after);
+                let Some(reply) = reply else {
+                    let _ = lines.next();
+                    break;
+                };
+                for byte in reply.as_bytes() {
+                    if (&port).write_all(&[*byte]).is_err() {
+                        return heard;
+                    }
+                    if reply.starts_with("TRICKLE") {
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                }
+            }
+            heard
+        });
+        (dir, machines, guest)
+    }
+
+    const LINUX_6: &str = "{\"ok\":true,\"guest\":\"linux\",\"version\":6,\"drop_stream\":1}\n";
+    const QUICKLY: Duration = Duration::ZERO;
+    const WAIT: Duration = Duration::from_millis(600);
+
+    #[test]
+    fn a_helper_that_takes_power_answers_taken_and_refusals_or_old_helpers_are_reported() {
+        for (what, word) in [(GuestPower::Off, "off"), (GuestPower::Reboot, "reboot")] {
+            let (_dir, machines, guest) =
+                scripted_guest(vec![(QUICKLY, Some(LINUX_6)), (QUICKLY, Some("{\"ok\":true}\n"))]);
+            assert_eq!(ask_power(&machines, "test", what, WAIT), PowerAsk::Taken);
+            assert_eq!(
+                guest.join().unwrap(),
+                [json!({ "op": "hello" }), json!({ "op": "power", "what": word })]
+            );
+        }
+        let (_dir, machines, guest) = scripted_guest(vec![
+            (QUICKLY, Some(LINUX_6)),
+            (QUICKLY, Some("{\"ok\":false,\"error\":\"systemctl is missing.\"}\n")),
+        ]);
+        assert_eq!(
+            ask_power(&machines, "test", GuestPower::Off, WAIT),
+            PowerAsk::Refused("systemctl is missing.".into())
+        );
+        assert_eq!(guest.join().unwrap().len(), 2);
+
+        for (hello, version) in [
+            ("{\"ok\":true,\"guest\":\"linux\",\"version\":4,\"drop_stream\":1}\n", 4),
+            ("{\"ok\":true,\"guest\":\"windows\",\"version\":4}\n", 4),
+            ("{\"ok\":true,\"guest\":\"linux\"}\n", 1),
+        ] {
+            let (_dir, machines, guest) = scripted_guest(vec![(QUICKLY, Some(hello)), (QUICKLY, None)]);
+            assert_eq!(ask_power(&machines, "test", GuestPower::Off, WAIT), PowerAsk::TooOld { version });
+            assert_eq!(guest.join().unwrap(), [json!({ "op": "hello" })]);
+        }
+    }
+
+    #[test]
+    fn ask_trim_caches_handles_warn_critical_force_and_bounded_timeouts() {
+        let warn_reply = "{\"ok\":true,\"level\":\"warn\",\"throttled\":false,\"compacted\":false,\"freed_kib\":1048576,\"mem_available_kib\":4194304,\"cached_kib\":524288}\n";
+        let (_dir, machines, guest) =
+            scripted_guest(vec![(QUICKLY, Some(LINUX_6)), (QUICKLY, Some(warn_reply))]);
+        assert_eq!(
+            ask_trim_caches(&machines, "test", TrimLevel::Warn, false, WAIT),
+            TrimAsk::Done(TrimReport {
+                level: TrimLevel::Warn,
+                freed_kib: 1_048_576,
+                mem_available_kib: 4_194_304,
+                cached_kib: 524_288,
+                throttled: false,
+                compacted: false,
+            })
+        );
+        assert_eq!(
+            guest.join().unwrap(),
+            [json!({ "op": "hello" }), json!({ "op": "trim_caches", "level": "warn" })]
+        );
+
+        let crit_reply = "{\"ok\":true,\"level\":\"critical\",\"throttled\":false,\"compacted\":false,\"freed_kib\":2097152,\"mem_available_kib\":5242880,\"cached_kib\":131072}\n";
+        let (_dir, machines, guest) =
+            scripted_guest(vec![(QUICKLY, Some(LINUX_6)), (QUICKLY, Some(crit_reply))]);
+        assert_eq!(
+            ask_trim_caches(&machines, "test", TrimLevel::Critical, true, WAIT),
+            TrimAsk::Done(TrimReport {
+                level: TrimLevel::Critical,
+                freed_kib: 2_097_152,
+                mem_available_kib: 5_242_880,
+                cached_kib: 131_072,
+                throttled: false,
+                compacted: false,
+            })
+        );
+        assert_eq!(
+            guest.join().unwrap(),
+            [json!({ "op": "hello" }), json!({ "op": "trim_caches", "level": "critical", "force": true })]
+        );
+
+        let crit_compact_reply = "{\"ok\":true,\"level\":\"critical\",\"throttled\":false,\"compacted\":true,\"freed_kib\":2097152,\"mem_available_kib\":5242880,\"cached_kib\":131072}\n";
+        let (_dir, machines, guest) =
+            scripted_guest(vec![(QUICKLY, Some(LINUX_6)), (QUICKLY, Some(crit_compact_reply))]);
+        assert_eq!(
+            ask_trim_caches_with_compact(&machines, "test", TrimLevel::Critical, true, true, WAIT),
+            TrimAsk::Done(TrimReport {
+                level: TrimLevel::Critical,
+                freed_kib: 2_097_152,
+                mem_available_kib: 5_242_880,
+                cached_kib: 131_072,
+                throttled: false,
+                compacted: true,
+            })
+        );
+        assert_eq!(
+            guest.join().unwrap(),
+            [
+                json!({ "op": "hello" }),
+                json!({ "op": "trim_caches", "level": "critical", "force": true, "compact": true }),
+            ]
+        );
+
+        // Warn never sends compact: true even if requested.
+        let (_dir, machines, guest) =
+            scripted_guest(vec![(QUICKLY, Some(LINUX_6)), (QUICKLY, Some(warn_reply))]);
+        assert!(matches!(
+            ask_trim_caches_with_compact(&machines, "test", TrimLevel::Warn, false, true, WAIT),
+            TrimAsk::Done(TrimReport { compacted: false, .. })
+        ));
+        assert_eq!(
+            guest.join().unwrap(),
+            [json!({ "op": "hello" }), json!({ "op": "trim_caches", "level": "warn" })]
+        );
+
+        // Stale line before hello is skipped cleanly.
+        let stale = "{\"ok\":true}\n{\"ok\":true,\"guest\":\"linux\",\"version\":6,\"drop_stream\":1}\n";
+        let (_dir, machines, guest) =
+            scripted_guest(vec![(QUICKLY, Some(stale)), (QUICKLY, Some(warn_reply))]);
+        assert!(matches!(ask_trim_caches(&machines, "test", TrimLevel::Warn, false, WAIT), TrimAsk::Done(_)));
+        guest.join().unwrap();
+
+        // Trickle reply cannot stretch the overall deadline.
+        let (_dir, machines, guest) =
+            scripted_guest(vec![(QUICKLY, Some("TRICKLE ... a line that never finishes\n"))]);
+        let started = Instant::now();
+        assert_eq!(ask_trim_caches(&machines, "test", TrimLevel::Warn, false, WAIT), TrimAsk::Absent);
+        let took = started.elapsed();
+        assert!(took >= WAIT && took < WAIT + Duration::from_millis(150), "{took:?}");
+        guest.join().unwrap();
+
+        // Missing socket returns Absent promptly.
+        let empty = scratch();
+        let started = Instant::now();
+        assert_eq!(
+            ask_trim_caches(&empty.0.join("Machines"), "missing", TrimLevel::Warn, false, WAIT),
+            TrimAsk::Absent
+        );
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn ask_trim_caches_is_backwards_compatible_with_old_and_unknown_helpers() {
+        // Older v4/v5 Linux and Windows helpers stop after hello without sending trim_caches.
+        for (hello, version) in [
+            ("{\"ok\":true,\"guest\":\"linux\",\"version\":4,\"drop_stream\":1}\n", 4),
+            ("{\"ok\":true,\"guest\":\"linux\",\"version\":5,\"drop_stream\":1}\n", 5),
+            ("{\"ok\":true,\"guest\":\"windows\",\"version\":4}\n", 4),
+            ("{\"ok\":true,\"guest\":\"linux\"}\n", 1),
+        ] {
+            let (_dir, machines, guest) = scripted_guest(vec![(QUICKLY, Some(hello)), (QUICKLY, None)]);
+            assert_eq!(
+                ask_trim_caches(&machines, "test", TrimLevel::Warn, false, WAIT),
+                TrimAsk::Unsupported { version: Some(version) }
+            );
+            assert_eq!(guest.join().unwrap(), [json!({ "op": "hello" })]);
+        }
+
+        // A helper that passes hello yet answers "Unknown operation: trim_caches" yields Unsupported.
+        let (_dir, machines, guest) = scripted_guest(vec![
+            (QUICKLY, Some(LINUX_6)),
+            (QUICKLY, Some("{\"ok\":false,\"error\":\"Unknown operation: trim_caches\"}\n")),
+        ]);
+        assert_eq!(
+            ask_trim_caches(&machines, "test", TrimLevel::Critical, false, WAIT),
+            TrimAsk::Unsupported { version: Some(6) }
+        );
+        assert_eq!(guest.join().unwrap().len(), 2);
+
+        // Non-unknown error is reported as Refused.
+        let (_dir, machines, guest) = scripted_guest(vec![
+            (QUICKLY, Some(LINUX_6)),
+            (QUICKLY, Some("{\"ok\":false,\"error\":\"Permission denied\"}\n")),
+        ]);
+        assert_eq!(
+            ask_trim_caches(&machines, "test", TrimLevel::Warn, false, WAIT),
+            TrimAsk::Refused("Permission denied".into())
+        );
+        guest.join().unwrap();
+    }
+
+    #[test]
+    fn linux_helper_script_contains_power_and_trim_caches_at_current_version() {
+        use scripts::LINUX_AGENT_SCRIPT;
+        assert!(takes_power("linux", LINUX_POWER_HELPER) && !takes_power("linux", LINUX_POWER_HELPER - 1));
+        assert!(
+            takes_trim_caches("linux", LINUX_TRIM_CACHES_HELPER)
+                && !takes_trim_caches("linux", LINUX_TRIM_CACHES_HELPER - 1)
+        );
+        assert!(!takes_trim_caches("windows", 99));
+        assert!(LINUX_AGENT_SCRIPT.contains(&format!("HELPER_VERSION = {HELPER_VERSION}")));
+        assert!(LINUX_AGENT_SCRIPT.contains("if op == \"power\":"));
+        assert!(LINUX_AGENT_SCRIPT.contains("if op == \"trim_caches\":"));
+        assert!(LINUX_AGENT_SCRIPT.contains("/proc/sys/vm/drop_caches"));
+        assert!(LINUX_AGENT_SCRIPT.contains("/proc/sys/vm/compact_memory"));
     }
 }

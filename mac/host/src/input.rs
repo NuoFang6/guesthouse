@@ -13,7 +13,7 @@
 //! `link` sends them.
 
 use crate::keys;
-use crate::scroll::{Gesture, ScrollAccumulator};
+use crate::scroll::{Gesture, Notches, ScrollAccumulator};
 use serde_json::{Value, json};
 
 /// The tablet's range on each axis, 0 to this (`INPUT_EVENT_ABS_MAX` in QEMU).
@@ -40,6 +40,22 @@ impl Pointer {
             Pointer::Mouse => "QEMU HID Mouse",
         }
     }
+
+    /// Names QEMU lists this pointer under in `query-mice`, preferring VirtIO over USB HID.
+    pub fn names(self) -> &'static [&'static str] {
+        match self {
+            Pointer::Tablet => &["QEMU Virtio Tablet", "QEMU HID Tablet"],
+            Pointer::Mouse => &["QEMU Virtio Mouse", "QEMU HID Mouse"],
+        }
+    }
+}
+
+/// Result of a modifier state change (`flagsChanged`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModifierChange {
+    None,
+    Key { qcode: &'static str, linux: u16, down: bool },
+    Tap { qcode: &'static str, linux: u16 },
 }
 
 /// A mouse button, as the window numbers them.
@@ -61,11 +77,20 @@ impl Button {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Button::Left => "left",
             Button::Right => "right",
             Button::Middle => "middle",
+        }
+    }
+
+    /// Button code for `guesthouse-input-ring` (`KosmInputButton` / QEMU `InputButton`).
+    pub const fn ring_code(self) -> u32 {
+        match self {
+            Button::Left => crate::input_ring::BTN_LEFT,
+            Button::Middle => crate::input_ring::BTN_MIDDLE,
+            Button::Right => crate::input_ring::BTN_RIGHT,
         }
     }
 }
@@ -115,26 +140,30 @@ pub struct Input {
 }
 
 impl Input {
+    /// Computes the next tablet position without allocating JSON, deduplicating unchanged spots.
+    pub fn pointer_pos(&mut self, fit: Fit, x: f64, y: f64) -> Option<(u32, u32)> {
+        if self.taken {
+            return None;
+        }
+        let position = fit.tablet(x, y)?;
+        if self.position == Some(position) {
+            return None;
+        }
+        self.position = Some(position);
+        Some(position)
+    }
+
     /// Where the pointer is. Nothing while the window has taken it: the Mac's pointer stands
     /// still then, and a position would throw the guest's pointer back to it.
     pub fn pointer(&mut self, fit: Fit, x: f64, y: f64) -> Vec<Value> {
-        if self.taken {
-            return Vec::new();
+        match self.pointer_pos(fit, x, y) {
+            Some((px, py)) => vec![abs_event("x", px), abs_event("y", py)],
+            None => Vec::new(),
         }
-        let Some(position) = fit.tablet(x, y) else {
-            return Vec::new();
-        };
-        if self.position == Some(position) {
-            return Vec::new();
-        }
-        self.position = Some(position);
-        vec![abs_event("x", position.0), abs_event("y", position.1)]
     }
 
-    /// The window took the pointer, or gave it back. The buttons held went down on the device
-    /// that had the pointer until now, so they are let go there first: send these events before
-    /// the buttons are pointed at the other device.
-    pub fn take_pointer(&mut self, taken: bool) -> Vec<Value> {
+    /// Takes or gives back the pointer, returning held buttons to release on the previous device.
+    pub fn take_pointer_buttons(&mut self, taken: bool) -> Vec<Button> {
         if taken == self.taken {
             return Vec::new();
         }
@@ -143,7 +172,14 @@ impl Input {
         self.motion_y = 0.0;
         // The guest's pointer moves while it is taken, so the next position counts.
         self.position = None;
-        self.buttons.drain(..).rev().map(|b| button_event(b.name(), false)).collect()
+        self.buttons.drain(..).rev().collect()
+    }
+
+    /// The window took the pointer, or gave it back. The buttons held went down on the device
+    /// that had the pointer until now, so they are let go there first: send these events before
+    /// the buttons are pointed at the other device.
+    pub fn take_pointer(&mut self, taken: bool) -> Vec<Value> {
+        self.take_pointer_buttons(taken).into_iter().map(|b| button_event(b.name(), false)).collect()
     }
 
     pub fn taken(&self) -> bool {
@@ -177,52 +213,84 @@ impl Input {
         }
     }
 
-    pub fn button(&mut self, button: Button, down: bool) -> Vec<Value> {
+    /// Updates button state without allocating JSON; returns `true` when state changed.
+    pub fn button_change(&mut self, button: Button, down: bool) -> bool {
         let held = self.buttons.contains(&button);
         if down == held {
-            return Vec::new();
+            return false;
         }
         if down {
             self.buttons.push(button);
         } else {
             self.buttons.retain(|b| *b != button);
         }
-        vec![button_event(button.name(), down)]
+        true
+    }
+
+    pub fn button(&mut self, button: Button, down: bool) -> Vec<Value> {
+        if self.button_change(button, down) { vec![button_event(button.name(), down)] } else { Vec::new() }
+    }
+
+    /// Accumulates scroll notches without allocating JSON.
+    pub fn scroll_notches(&mut self, dx: f64, dy: f64, precise: bool, gesture: Gesture) -> Notches {
+        self.scroll.add(dx, dy, precise, gesture)
     }
 
     /// A scroll of (`dx`, `dy`), in points when `precise` (a trackpad) and in lines when not (a
     /// mouse wheel); see `ScrollAccumulator`. Each whole notch is one press and release of a
     /// wheel button, as the tablet counts them.
     pub fn scroll(&mut self, dx: f64, dy: f64, precise: bool, gesture: Gesture) -> Vec<Value> {
-        let notches = self.scroll.add(dx, dy, precise, gesture);
-        let mut events = Vec::new();
-        for (count, positive, negative) in
-            [(notches.up, "wheel-up", "wheel-down"), (notches.left, "wheel-left", "wheel-right")]
-        {
-            let name = if count > 0 { positive } else { negative };
-            for _ in 0..count.unsigned_abs() {
-                events.push(button_event(name, true));
-                events.push(button_event(name, false));
-            }
-        }
-        events
+        wheel_events(self.scroll_notches(dx, dy, precise, gesture))
     }
 
-    /// A key that is not a modifier went down or up. A repeat while held sends nothing more.
-    pub fn key(&mut self, code: u16, down: bool) -> Vec<Value> {
-        let Some(name) = keys::qcode(code) else {
-            return Vec::new();
-        };
+    /// Updates non-modifier key state without allocating JSON; returns `(qcode, linux_keycode)`
+    /// when state changed.
+    pub fn key_change(&mut self, code: u16, down: bool) -> Option<(&'static str, u16)> {
+        let name = keys::qcode(code)?;
+        let linux = keys::linux_keycode(code)?;
         let held = self.keys.contains(&name);
         if down == held {
-            return Vec::new();
+            return None;
         }
         if down {
             self.keys.push(name);
         } else {
             self.keys.retain(|k| *k != name);
         }
-        vec![key_event(name, down)]
+        Some((name, linux))
+    }
+
+    /// A key that is not a modifier went down or up. A repeat while held sends nothing more.
+    pub fn key(&mut self, code: u16, down: bool) -> Vec<Value> {
+        match self.key_change(code, down) {
+            Some((name, _)) => vec![key_event(name, down)],
+            None => Vec::new(),
+        }
+    }
+
+    /// Updates modifier state without allocating JSON.
+    pub fn modifier_change(&mut self, code: u16, flag_on: bool) -> ModifierChange {
+        let (Some(name), Some(linux)) = (keys::qcode(code), keys::linux_keycode(code)) else {
+            return ModifierChange::None;
+        };
+        if code == keys::CAPS_LOCK {
+            return ModifierChange::Tap { qcode: name, linux };
+        }
+        if self.keys.contains(&name) {
+            self.key_change(code, false).map_or(ModifierChange::None, |(qcode, linux)| ModifierChange::Key {
+                qcode,
+                linux,
+                down: false,
+            })
+        } else if flag_on {
+            self.key_change(code, true).map_or(ModifierChange::None, |(qcode, linux)| ModifierChange::Key {
+                qcode,
+                linux,
+                down: true,
+            })
+        } else {
+            ModifierChange::None
+        }
     }
 
     /// A modifier key changed (`flagsChanged`). macOS says only which key changed and whether
@@ -230,28 +298,59 @@ impl Input {
     /// on. So a held key goes up, a key not held goes down while its modifier is on, and a
     /// release of a key the guest never saw down is dropped.
     pub fn modifier(&mut self, code: u16, flag_on: bool) -> Vec<Value> {
-        let Some(name) = keys::qcode(code) else {
-            return Vec::new();
-        };
-        if code == keys::CAPS_LOCK {
-            return vec![key_event(name, true), key_event(name, false)];
+        match self.modifier_change(code, flag_on) {
+            ModifierChange::None => Vec::new(),
+            ModifierChange::Key { qcode, down, .. } => vec![key_event(qcode, down)],
+            ModifierChange::Tap { qcode, .. } => vec![key_event(qcode, true), key_event(qcode, false)],
         }
-        if self.keys.contains(&name) {
-            self.key(code, false)
-        } else if flag_on {
-            self.key(code, true)
-        } else {
-            Vec::new()
-        }
+    }
+
+    /// Releases every held key and button (last pressed first) without allocating JSON.
+    pub fn release_all_raw(&mut self) -> (Vec<(&'static str, u16)>, Vec<Button>) {
+        let keys: Vec<(&'static str, u16)> = self
+            .keys
+            .drain(..)
+            .rev()
+            .filter_map(|name| keys_linux_for_qcode(name).map(|linux| (name, linux)))
+            .collect();
+        let buttons: Vec<Button> = self.buttons.drain(..).rev().collect();
+        self.scroll.clear();
+        (keys, buttons)
     }
 
     /// Lets go of every key and button still held, last pressed first.
     pub fn release_all(&mut self) -> Vec<Value> {
-        let mut events: Vec<Value> = self.keys.drain(..).rev().map(|k| key_event(k, false)).collect();
-        events.extend(self.buttons.drain(..).rev().map(|b| button_event(b.name(), false)));
-        self.scroll.clear();
+        let (keys, buttons) = self.release_all_raw();
+        let mut events: Vec<Value> = keys.into_iter().map(|(k, _)| key_event(k, false)).collect();
+        events.extend(buttons.into_iter().map(|b| button_event(b.name(), false)));
         events
     }
+}
+
+fn keys_linux_for_qcode(name: &str) -> Option<u16> {
+    if name == "print" {
+        return keys::linux_keycode(keys::PRINT_SCREEN);
+    }
+    for code in 0..=0x7Fu16 {
+        if keys::qcode(code) == Some(name) {
+            return keys::linux_keycode(code);
+        }
+    }
+    None
+}
+
+fn wheel_events(notches: Notches) -> Vec<Value> {
+    let mut events = Vec::new();
+    for (count, positive, negative) in
+        [(notches.up, "wheel-up", "wheel-down"), (notches.left, "wheel-left", "wheel-right")]
+    {
+        let name = if count > 0 { positive } else { negative };
+        for _ in 0..count.unsigned_abs() {
+            events.push(button_event(name, true));
+            events.push(button_event(name, false));
+        }
+    }
+    events
 }
 
 /// One QMP command line carrying `events`.
@@ -260,9 +359,45 @@ pub fn command(events: &[Value]) -> String {
     format!("{command}\r\n")
 }
 
+/// One QMP command line carrying an absolute tablet position (`x`, `y`).
+pub fn abs_command(x: u32, y: u32) -> String {
+    command(&[abs_event("x", x), abs_event("y", y)])
+}
+
 /// One QMP command line carrying a coalesced relative mouse motion (`dx`, `dy`).
 pub fn rel_command(dx: i64, dy: i64) -> String {
     command(&[rel_event("x", dx), rel_event("y", dy)])
+}
+
+/// One QMP command line carrying a single button press/release.
+pub fn button_command(button: Button, down: bool) -> String {
+    command(&[button_event(button.name(), down)])
+}
+
+/// One QMP command line carrying a single key press/release.
+pub fn key_command(qcode: &str, down: bool) -> String {
+    command(&[key_event(qcode, down)])
+}
+
+/// One QMP command line carrying a key press + release tap (Caps Lock).
+pub fn key_tap_command(qcode: &str) -> String {
+    command(&[key_event(qcode, true), key_event(qcode, false)])
+}
+
+/// One QMP command line carrying scroll wheel notches, or `None` when zero.
+pub fn wheel_command(notches: Notches) -> Option<String> {
+    let events = wheel_events(notches);
+    (!events.is_empty()).then(|| command(&events))
+}
+
+/// One QMP command line releasing held keys and buttons, or `None` when both are empty.
+pub fn release_command(keys: &[(&str, u16)], buttons: &[Button]) -> Option<String> {
+    if keys.is_empty() && buttons.is_empty() {
+        return None;
+    }
+    let mut events: Vec<Value> = keys.iter().map(|(k, _)| key_event(k, false)).collect();
+    events.extend(buttons.iter().map(|b| button_event(b.name(), false)));
+    Some(command(&events))
 }
 
 fn abs_event(axis: &str, value: u32) -> Value {

@@ -1102,6 +1102,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
+name = "defmt"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4a0795ac740cb54d7b3775c9c17345f6aaecf884c01733b39d6017738e0e3e1"
+dependencies = [
+ "bitflags 1.3.2",
+ "defmt-macros",
+]
+
+[[package]]
+name = "defmt-macros"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "840bb056bd99c495c9188198a258ab787c79f306d864db3e6e8451442d6d8366"
+dependencies = [
+ "defmt-parser",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
+name = "defmt-parser"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "der-parser"
 version = "10.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2668,6 +2699,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-hvf-sys"
+version = "0.22.0"
+dependencies = [
+ "guesthouse-jail",
+ "libc",
+]
+
+[[package]]
 name = "guesthouse-idle-core"
 version = "0.22.0"
 dependencies = [
@@ -2707,6 +2746,20 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "guesthouse-kosm-bus-host"
+version = "0.22.0"
+dependencies = [
+ "guesthouse-jail",
+ "guesthouse-kosm-bus-proto",
+ "libc",
+ "smoltcp",
+]
+
+[[package]]
+name = "guesthouse-kosm-bus-proto"
+version = "0.22.0"
 
 [[package]]
 name = "guesthouse-kosm-panel"
@@ -3015,6 +3068,21 @@ version = "0.22.0"
 dependencies = [
  "guesthouse-helper-mac",
  "libc",
+]
+
+[[package]]
+name = "guesthouse-vmm"
+version = "0.22.0"
+dependencies = [
+ "guesthouse-hvf-sys",
+ "guesthouse-jail",
+ "guesthouse-kosm-bus-host",
+ "guesthouse-kosm-bus-proto",
+ "libc",
+ "serde",
+ "serde_json",
+ "smoltcp",
+ "tempfile",
 ]
 
 [[package]]
@@ -3845,6 +3913,12 @@ name = "macro_rules_attribute-proc_macro"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
+
+[[package]]
+name = "managed"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
 
 [[package]]
 name = "maybe-rayon"
@@ -5685,6 +5759,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "smoltcp"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
+dependencies = [
+ "bitflags 1.3.2",
+ "byteorder",
+ "cfg-if",
+ "defmt",
+ "heapless",
+ "managed",
 ]
 
 [[package]]

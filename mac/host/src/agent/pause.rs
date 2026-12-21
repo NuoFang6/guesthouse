@@ -23,6 +23,7 @@
 use super::{Agent, Status, lock};
 use crate::control;
 use crate::state::{self, Event};
+use crate::vmm;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -181,13 +182,13 @@ impl Agent {
     }
 
     pub(super) fn stop_guest(&self, id: &str) -> io::Result<control::Stop> {
-        let socket = self.control_socket(id);
-        retry(|| control::stop(&socket))
+        let ctrl = vmm::control_for_socket(&self.control_socket(id));
+        retry(|| ctrl.stop())
     }
 
     pub(super) fn continue_guest(&self, id: &str) -> io::Result<()> {
-        let socket = self.control_socket(id);
-        retry(|| control::talk(&socket, Some("cont")))
+        let ctrl = vmm::control_for_socket(&self.control_socket(id));
+        retry(|| ctrl.cont())
     }
 }
 
@@ -213,8 +214,8 @@ pub(super) fn found(id: &str, socket: &Path) -> Option<Status> {
 }
 
 fn query_status(socket: &Path) -> Option<Status> {
-    let answer = control::call(socket, "query-status", None).ok()?;
-    Some(if answer["running"].as_bool()? { Status::Running } else { Status::Paused })
+    let running = vmm::control_for_socket(socket).is_running().ok()??;
+    Some(if running { Status::Running } else { Status::Paused })
 }
 
 impl Agent {
@@ -598,5 +599,64 @@ pub(super) mod tests {
         let answer = agent.handle(r#"{"v":1,"id":1,"op":"continue","machine":"held"}"#);
         assert!(answer.contains(r#""ok":true"#), "{answer}");
         assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
+    }
+
+    #[test]
+    fn native_vmm_sock_and_vmm_pid_support_adoption_pause_continue_and_shutdown() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let run = crate::store::run_folder(&machines, "native-vm");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join(crate::vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
+        std::fs::write(run.join(crate::vmm::NATIVE_PID_FILE), format!("{}\n", std::process::id())).unwrap();
+
+        let listener = UnixListener::bind(run.join(crate::vmm::NATIVE_CONTROL_SOCKET)).unwrap();
+        let (said, heard) = mpsc::channel();
+        thread::spawn(move || {
+            let mut running = true;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut line = String::new();
+                if BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let op = req["op"].as_str().unwrap_or_default().to_owned();
+                let reply = match op.as_str() {
+                    "status" => serde_json::json!({"ok": true, "running": running}),
+                    "stop" => {
+                        running = false;
+                        serde_json::json!({"ok": true})
+                    }
+                    "cont" => {
+                        running = true;
+                        serde_json::json!({"ok": true})
+                    }
+                    "powerdown" | "quit" => serde_json::json!({"ok": true}),
+                    _ => serde_json::json!({"ok": false, "error": "unknown"}),
+                };
+                let _ = writeln!(stream, "{reply}");
+                let _ = said.send(op);
+            }
+        });
+
+        let agent = Agent::new(config(machines));
+        let listed = agent.list().into_iter().find(|m| m.machine == "native-vm").unwrap();
+        assert_eq!(listed.state, "running");
+        while heard.recv_timeout(Duration::from_millis(50)).is_ok() {}
+
+        let pause_reply = agent.handle(r#"{"v":1,"id":1,"op":"pause","machine":"native-vm"}"#);
+        assert!(pause_reply.contains(r#""ok":true"#), "{pause_reply}");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "stop");
+        assert_eq!(agent.list().into_iter().find(|m| m.machine == "native-vm").unwrap().state, "paused");
+
+        let cont_reply = agent.handle(r#"{"v":1,"id":2,"op":"continue","machine":"native-vm"}"#);
+        assert!(cont_reply.contains(r#""ok":true"#), "{cont_reply}");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "cont");
+        assert_eq!(agent.list().into_iter().find(|m| m.machine == "native-vm").unwrap().state, "running");
+
+        let shut_reply = agent.handle(r#"{"v":1,"id":3,"op":"shutdown","machine":"native-vm"}"#);
+        assert!(shut_reply.contains(r#""ok":true"#), "{shut_reply}");
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "powerdown");
     }
 }

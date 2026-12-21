@@ -8,8 +8,8 @@ use std::ffi::c_char;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -23,6 +23,7 @@ struct Device {
     channel: &'static str,
     lock_file: &'static str,
     write_timeout: Duration,
+    native_socket: Option<&'static str>,
 }
 
 const MICROPHONE: Device = Device {
@@ -32,6 +33,7 @@ const MICROPHONE: Device = Device {
     channel: "gh-viewer-mic-pcm",
     lock_file: "screen-mic.lock",
     write_timeout: Duration::from_millis(100),
+    native_socket: Some("mic.sock"),
 };
 const CAMERA: Device = Device {
     name: "camera",
@@ -40,12 +42,13 @@ const CAMERA: Device = Device {
     channel: "gh-viewer-camera-yuy2",
     lock_file: "screen-camera.lock",
     write_timeout: Duration::from_millis(250),
+    native_socket: None,
 };
 const CAMERA_FRAME_BYTES: usize = 640 * 480 * 2;
 
 pub struct CaptureLink {
     stream: UnixStream,
-    qmp: PathBuf,
+    qmp: Option<PathBuf>,
     device: Device,
     // Released by the kernel on exit. Only its owner may replace stale QMP objects.
     _lock: File,
@@ -53,6 +56,282 @@ pub struct CaptureLink {
 
 fn io(why: io::Error) -> String {
     why.to_string()
+}
+
+const SOL_LOCAL: libc::c_int = 0;
+const LOCAL_PEERPID: libc::c_int = 0x002;
+const LOCAL_PEERTOKEN: libc::c_int = 0x006;
+
+const CS_OPS_STATUS: libc::c_uint = 0;
+const CS_OPS_IDENTITY: libc::c_uint = 11;
+const CS_OPS_TEAMID: libc::c_uint = 14;
+
+const CS_VALID: u32 = 0x0000_0001;
+const CS_ADHOC: u32 = 0x0000_0002;
+const CS_RUNTIME: u32 = 0x0001_0000;
+const CS_DEBUGGED: u32 = 0x1000_0000;
+
+const ALLOWED_MIC_PEER_IDS: &[&str] = &["com.ruxn.guesthouse.kosm-helper", "com.ruxn.guesthouse.vmm"];
+
+/// Kernel `audit_token_t` layout returned by `LOCAL_PEERTOKEN`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AuditToken {
+    val: [u32; 8],
+}
+
+impl AuditToken {
+    fn euid(self) -> libc::uid_t {
+        self.val[1]
+    }
+
+    fn pid(self) -> libc::pid_t {
+        self.val[5] as libc::pid_t
+    }
+}
+
+unsafe extern "C" {
+    fn csops(
+        pid: libc::pid_t,
+        ops: libc::c_uint,
+        useraddr: *mut libc::c_void,
+        usersize: libc::size_t,
+    ) -> libc::c_int;
+    fn csops_audittoken(
+        pid: libc::pid_t,
+        ops: libc::c_uint,
+        useraddr: *mut libc::c_void,
+        usersize: libc::size_t,
+        token: *mut AuditToken,
+    ) -> libc::c_int;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CodeIdentity {
+    cs_flags: u32,
+    team_id: Option<String>,
+    signing_id: Option<String>,
+}
+
+impl CodeIdentity {
+    #[cfg(test)]
+    fn is_team_signed(&self) -> bool {
+        (self.cs_flags & CS_VALID) != 0
+            && (self.cs_flags & CS_ADHOC) == 0
+            && self.team_id.as_deref().is_some_and(|t| !t.is_empty())
+    }
+
+    fn of_self() -> Self {
+        // SAFETY: `getpid` has no preconditions and never fails.
+        let pid = unsafe { libc::getpid() };
+        let mut cs_flags: u32 = 0;
+        // SAFETY: `cs_flags` is a valid 4-byte output buffer for `CS_OPS_STATUS`.
+        if unsafe { csops(pid, CS_OPS_STATUS, (&raw mut cs_flags).cast(), std::mem::size_of_val(&cs_flags)) }
+            != 0
+        {
+            return Self { cs_flags: 0, team_id: None, signing_id: None };
+        }
+        let team_id = query_self_csops_string(pid, CS_OPS_TEAMID);
+        let signing_id = query_self_csops_string(pid, CS_OPS_IDENTITY);
+        Self { cs_flags, team_id, signing_id }
+    }
+
+    fn of_peer(pid: libc::pid_t, mut token: AuditToken) -> Result<Self, String> {
+        let mut cs_flags: u32 = 0;
+        // SAFETY: `cs_flags` is a valid 4-byte output buffer and `token` is a valid `AuditToken`.
+        if unsafe {
+            csops_audittoken(
+                pid,
+                CS_OPS_STATUS,
+                (&raw mut cs_flags).cast(),
+                std::mem::size_of_val(&cs_flags),
+                &raw mut token,
+            )
+        } != 0
+        {
+            return Err(format!(
+                "Cannot verify capture socket peer code-signing status: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let team_id = query_peer_csops_string(pid, CS_OPS_TEAMID, token)?;
+        let signing_id = query_peer_csops_string(pid, CS_OPS_IDENTITY, token)?;
+        Ok(Self { cs_flags, team_id, signing_id })
+    }
+}
+
+fn parse_csops_blob(buf: &[u8]) -> Option<String> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let total_len = u32::from_be_bytes(buf[4..8].try_into().ok()?) as usize;
+    if total_len < 8 || total_len > buf.len() {
+        return None;
+    }
+    let payload = &buf[8..total_len];
+    let end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
+    let text = std::str::from_utf8(&payload[..end]).ok()?;
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn query_self_csops_string(pid: libc::pid_t, op: libc::c_uint) -> Option<String> {
+    let mut buf = [0u8; 1024];
+    // SAFETY: `buf` is a writable 1024-byte stack buffer for kernel csops blob output.
+    if unsafe { csops(pid, op, buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+        parse_csops_blob(&buf)
+    } else {
+        None
+    }
+}
+
+fn query_peer_csops_string(
+    pid: libc::pid_t,
+    op: libc::c_uint,
+    mut token: AuditToken,
+) -> Result<Option<String>, String> {
+    let mut buf = [0u8; 1024];
+    // SAFETY: `buf` is a writable 1024-byte stack buffer and `token` is a valid `AuditToken`.
+    if unsafe { csops_audittoken(pid, op, buf.as_mut_ptr().cast(), buf.len(), &raw mut token) } == 0 {
+        return Ok(parse_csops_blob(&buf));
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOENT) {
+        Ok(None)
+    } else {
+        Err(format!("Cannot query capture socket peer code-signing identity (op {op}): {err}"))
+    }
+}
+
+fn peer_token_and_pid(fd: RawFd) -> Result<(AuditToken, libc::pid_t), String> {
+    let mut token = AuditToken { val: [0u32; 8] };
+    let mut token_len = std::mem::size_of::<AuditToken>() as libc::socklen_t;
+    // SAFETY: `fd` is a connected AF_UNIX stream socket; `token` and `token_len` are writable.
+    if unsafe {
+        libc::getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, (&raw mut token).cast(), &raw mut token_len)
+    } != 0
+    {
+        return Err(format!("Cannot read capture socket peer audit token: {}", io::Error::last_os_error()));
+    }
+    if token_len as usize != std::mem::size_of::<AuditToken>() {
+        return Err("Capture socket peer audit token has unexpected size.".to_owned());
+    }
+
+    let mut pid: libc::pid_t = 0;
+    let mut pid_len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: `fd` is a connected AF_UNIX stream socket; `pid` and `pid_len` are writable.
+    if unsafe { libc::getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, (&raw mut pid).cast(), &raw mut pid_len) } != 0
+    {
+        return Err(format!("Cannot read capture socket peer pid: {}", io::Error::last_os_error()));
+    }
+    if pid_len as usize != std::mem::size_of::<libc::pid_t>() || pid <= 0 || token.pid() != pid {
+        return Err("Capture socket peer pid does not match its audit token.".to_owned());
+    }
+    Ok((token, pid))
+}
+
+fn verify_peer_identity_policy(self_id: &CodeIdentity, peer_id: &CodeIdentity) -> Result<(), String> {
+    let Some(expected_team) = self_id.team_id.as_deref().filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
+    if (peer_id.cs_flags & CS_VALID) == 0 || (peer_id.cs_flags & CS_ADHOC) != 0 {
+        return Err(
+            "Refusing to stream microphone audio to a peer without a valid non-adhoc code signature."
+                .to_owned(),
+        );
+    }
+    if (peer_id.cs_flags & CS_RUNTIME) == 0 {
+        return Err(
+            "Refusing to stream microphone audio to a peer without Hardened Runtime (CS_RUNTIME).".to_owned()
+        );
+    }
+    if (peer_id.cs_flags & CS_DEBUGGED) != 0 {
+        return Err("Refusing to stream microphone audio to a peer with CS_DEBUGGED set.".to_owned());
+    }
+    if peer_id.team_id.as_deref() != Some(expected_team) {
+        return Err(
+            "Refusing to stream microphone audio to a peer with a different code-signing Team ID.".to_owned()
+        );
+    }
+    match peer_id.signing_id.as_deref() {
+        Some(id) if ALLOWED_MIC_PEER_IDS.contains(&id) => Ok(()),
+        other => Err(format!(
+            "Refusing to stream microphone audio to unexpected peer identity {:?}.",
+            other.unwrap_or("<none>")
+        )),
+    }
+}
+
+fn verify_peer_code_identity(fd: RawFd, expected_uid: libc::uid_t) -> Result<(), String> {
+    let (token, pid) = peer_token_and_pid(fd)?;
+    if token.euid() != expected_uid {
+        return Err(format!(
+            "Refusing to connect to capture socket owned by uid {} (expected {expected_uid}).",
+            token.euid()
+        ));
+    }
+    let self_id = CodeIdentity::of_self();
+    let peer_id = CodeIdentity::of_peer(pid, token)?;
+    verify_peer_identity_policy(&self_id, &peer_id)
+}
+
+fn verify_peer_euid(fd: RawFd, expected_uid: libc::uid_t) -> Result<(), String> {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    // SAFETY: `fd` is a connected AF_UNIX socket descriptor and `euid`/`egid` are writable.
+    if unsafe { libc::getpeereid(fd, &mut euid, &mut egid) } != 0 {
+        return Err(io(io::Error::last_os_error()));
+    }
+    if euid != expected_uid {
+        return Err(format!(
+            "Refusing to connect to capture socket owned by uid {euid} (expected {expected_uid})."
+        ));
+    }
+    Ok(())
+}
+
+fn set_sock_nosigpipe(fd: RawFd) -> io::Result<()> {
+    let one: libc::c_int = 1;
+    // SAFETY: `fd` is a valid socket descriptor and `&one` points to a `c_int`.
+    if unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            std::ptr::from_ref(&one).cast(),
+            std::mem::size_of_val(&one) as libc::socklen_t,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn open_native_socket(sock_path: &Path, device: Device, lock: File) -> Result<CaptureLink, String> {
+    let meta =
+        std::fs::symlink_metadata(sock_path).map_err(|e| format!("Cannot reach the running machine: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refusing to follow symlink for {}.", sock_path.display()));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(format!("{} is not a Unix socket.", sock_path.display()));
+    }
+    // SAFETY: `geteuid` is always safe to call.
+    let my_uid = unsafe { libc::geteuid() };
+    if meta.uid() != my_uid {
+        return Err(format!(
+            "Refusing to connect to {} owned by uid {} (expected {my_uid}).",
+            sock_path.display(),
+            meta.uid()
+        ));
+    }
+    let stream =
+        UnixStream::connect(sock_path).map_err(|e| format!("Cannot reach the running machine: {e}"))?;
+    verify_peer_euid(stream.as_raw_fd(), my_uid)?;
+    verify_peer_code_identity(stream.as_raw_fd(), my_uid)?;
+    set_sock_nosigpipe(stream.as_raw_fd()).map_err(io)?;
+    stream.set_write_timeout(Some(device.write_timeout)).map_err(io)?;
+    Ok(CaptureLink { stream, qmp: None, device, _lock: lock })
 }
 
 fn remove_objects(session: &mut control::Session, device: Device) -> io::Result<()> {
@@ -91,6 +370,16 @@ impl CaptureLink {
         // SAFETY: lock owns this valid descriptor until the capture device is dropped.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(format!("Another viewer has the {} for this machine.", device.name));
+        }
+
+        if crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm {
+            return match device.native_socket {
+                Some(sock_name) => open_native_socket(&run.join(sock_name), device, lock),
+                None => Err(format!(
+                    "USB {} passthrough requires QEMU. Set this machine's VMM to qemu to use it.",
+                    device.name
+                )),
+            };
         }
 
         // /tmp keeps sun_path short even if the machine folder's name is very long.
@@ -138,7 +427,7 @@ impl CaptureLink {
             Ok(stream)
         })();
         match setup {
-            Ok(stream) => Ok(Self { stream, qmp, device, _lock: lock }),
+            Ok(stream) => Ok(Self { stream, qmp: Some(qmp), device, _lock: lock }),
             Err(why) => {
                 let _ = remove_objects(&mut session, device);
                 Err(why)
@@ -171,7 +460,10 @@ impl CaptureLink {
     fn close(self) -> Result<(), String> {
         // Stop supplying media before any potentially slow QMP operation.
         let _ = self.stream.shutdown(Shutdown::Both);
-        let mut session = control::Session::open(&self.qmp).map_err(io)?;
+        let Some(qmp) = self.qmp else {
+            return Ok(());
+        };
+        let mut session = control::Session::open(&qmp).map_err(io)?;
         remove_objects(&mut session, self.device).map_err(io)
     }
 }
@@ -275,10 +567,7 @@ mod tests {
     fn camera_pair() -> (CaptureLink, UnixStream) {
         let (stream, peer) = UnixStream::pair().unwrap();
         stream.set_write_timeout(Some(CAMERA.write_timeout)).unwrap();
-        (
-            CaptureLink { stream, qmp: PathBuf::new(), device: CAMERA, _lock: tempfile::tempfile().unwrap() },
-            peer,
-        )
+        (CaptureLink { stream, qmp: None, device: CAMERA, _lock: tempfile::tempfile().unwrap() }, peer)
     }
 
     #[test]
@@ -413,5 +702,213 @@ mod tests {
         assert!(unsafe { guesthouse_mic_write(&mut mic, bytes.as_ptr(), bytes.len()) });
         mic.close().unwrap();
         assert_eq!(peer.join().unwrap(), bytes);
+    }
+
+    #[test]
+    fn native_vmm_mic_streams_to_mic_sock_enforces_lock_and_closes_without_qmp() {
+        let scratch = tempfile::tempdir().unwrap();
+        let machines = scratch.path().join("Machines");
+        fs::create_dir_all(machines.join("native-vm")).unwrap();
+        fs::write(
+            machines.join("native-vm/machine.json"),
+            r#"{"name":"Native","kind":"linux","cores":2,"memory_mb":1024,"disk":"disk.img"}"#,
+        )
+        .unwrap();
+        let run = store::run_folder(&machines, "native-vm");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join(crate::vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
+        assert!(!run.join("qmp.sock").exists());
+
+        let listener = UnixListener::bind(run.join("mic.sock")).unwrap();
+        let peer = thread::spawn(move || {
+            let (mut conn1, _) = listener.accept().unwrap();
+            let mut got1 = Vec::new();
+            conn1.read_to_end(&mut got1).unwrap();
+            let (mut conn2, _) = listener.accept().unwrap();
+            let mut got2 = Vec::new();
+            conn2.read_to_end(&mut got2).unwrap();
+            (got1, got2)
+        });
+
+        // Camera remains explicitly unsupported on native guesthouse-vmm.
+        let cam_err = CaptureLink::open(&machines, "native-vm", CAMERA).err().unwrap();
+        assert!(cam_err.contains("requires QEMU"), "unexpected camera error: {cam_err}");
+
+        // First viewer opens mic.sock; second viewer is blocked by screen-mic.lock.
+        let mut mic = CaptureLink::open(&machines, "native-vm", MICROPHONE).unwrap();
+        assert!(mic.qmp.is_none());
+        let dup_err = CaptureLink::open(&machines, "native-vm", MICROPHONE).err().unwrap();
+        assert!(dup_err.contains("Another viewer"), "unexpected lock error: {dup_err}");
+
+        let samples = [-32768i16, -2048, 0, 2048, 32767];
+        let bytes: Vec<u8> = samples.iter().flat_map(|x| x.to_le_bytes()).collect();
+        // SAFETY: sole owner of `mic` and `bytes` is readable.
+        assert!(unsafe { guesthouse_mic_write(&mut mic, bytes.as_ptr(), bytes.len()) });
+        mic.close().unwrap();
+
+        // After close, lock is released and a new viewer can reconnect without QMP.
+        let mut mic2 = CaptureLink::open(&machines, "native-vm", MICROPHONE).unwrap();
+        let bytes2: Vec<u8> = [1234i16, -5678i16].iter().flat_map(|x| x.to_le_bytes()).collect();
+        // SAFETY: sole owner of `mic2` and `bytes2` is readable.
+        assert!(unsafe { guesthouse_mic_write(&mut mic2, bytes2.as_ptr(), bytes2.len()) });
+        mic2.close().unwrap();
+
+        let (got1, got2) = peer.join().unwrap();
+        assert_eq!(got1, bytes);
+        assert_eq!(got2, bytes2);
+    }
+
+    #[test]
+    fn native_vmm_mic_rejects_symlink_and_foreign_peer_uid() {
+        let scratch = tempfile::tempdir().unwrap();
+        let machines = scratch.path().join("Machines");
+        fs::create_dir_all(machines.join("sym-vm")).unwrap();
+        fs::write(
+            machines.join("sym-vm/machine.json"),
+            r#"{"name":"Sym","kind":"linux","cores":2,"memory_mb":1024,"disk":"disk.img"}"#,
+        )
+        .unwrap();
+        let run = store::run_folder(&machines, "sym-vm");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join(crate::vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
+
+        let target = scratch.path().join("real.sock");
+        let _listener = UnixListener::bind(&target).unwrap();
+        std::os::unix::fs::symlink(&target, run.join("mic.sock")).unwrap();
+
+        let err = CaptureLink::open(&machines, "sym-vm", MICROPHONE).err().unwrap();
+        assert!(err.contains("symlink"), "expected symlink rejection, got: {err}");
+
+        // Direct unit check of `getpeereid` mismatch rejection.
+        let (a, _b) = UnixStream::pair().unwrap();
+        // SAFETY: `geteuid` is always safe to call.
+        let wrong_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+        let uid_err = verify_peer_euid(a.as_raw_fd(), wrong_uid).unwrap_err();
+        assert!(uid_err.contains("owned by uid"), "unexpected uid error: {uid_err}");
+    }
+
+    #[test]
+    fn peer_token_and_csops_audittoken_extract_self_identity_over_unix_socket() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        // SAFETY: `geteuid` and `getpid` have no preconditions.
+        let my_uid = unsafe { libc::geteuid() };
+        let my_pid = unsafe { libc::getpid() };
+
+        let (token, pid) = peer_token_and_pid(a.as_raw_fd()).unwrap();
+        assert_eq!(pid, my_pid);
+        assert_eq!(token.pid(), my_pid);
+        assert_eq!(token.euid(), my_uid);
+
+        let peer_id = CodeIdentity::of_peer(pid, token).unwrap();
+        let self_id = CodeIdentity::of_self();
+        assert_eq!(peer_id, self_id);
+        assert_ne!(peer_id.cs_flags, 0, "macOS process must report non-zero cs_flags");
+
+        verify_peer_code_identity(a.as_raw_fd(), my_uid).unwrap();
+        let wrong_err = verify_peer_code_identity(a.as_raw_fd(), my_uid.wrapping_add(1)).unwrap_err();
+        assert!(wrong_err.contains("owned by uid"), "unexpected uid error: {wrong_err}");
+    }
+
+    #[test]
+    fn peer_code_identity_policy_enforces_team_id_validity_and_allowed_identifiers() {
+        let team_self = CodeIdentity {
+            cs_flags: CS_VALID | CS_RUNTIME,
+            team_id: Some("TEAM123456".to_owned()),
+            signing_id: Some("com.ruxn.guesthouse.screen".to_owned()),
+        };
+        assert!(team_self.is_team_signed());
+
+        // Allowed helper and VMM identities with matching Team ID, Hardened Runtime, and not debugged pass.
+        for allowed in ALLOWED_MIC_PEER_IDS {
+            let peer = CodeIdentity {
+                cs_flags: CS_VALID | CS_RUNTIME,
+                team_id: Some("TEAM123456".to_owned()),
+                signing_id: Some((*allowed).to_owned()),
+            };
+            verify_peer_identity_policy(&team_self, &peer).unwrap();
+        }
+
+        // Missing CS_RUNTIME and set CS_DEBUGGED are rejected explicitly.
+        let no_runtime = CodeIdentity {
+            cs_flags: CS_VALID,
+            team_id: Some("TEAM123456".to_owned()),
+            signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+        };
+        let err = verify_peer_identity_policy(&team_self, &no_runtime).unwrap_err();
+        assert!(err.contains("CS_RUNTIME"), "expected CS_RUNTIME rejection, got: {err}");
+
+        let debugged = CodeIdentity {
+            cs_flags: CS_VALID | CS_RUNTIME | CS_DEBUGGED,
+            team_id: Some("TEAM123456".to_owned()),
+            signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+        };
+        let err = verify_peer_identity_policy(&team_self, &debugged).unwrap_err();
+        assert!(err.contains("CS_DEBUGGED"), "expected CS_DEBUGGED rejection, got: {err}");
+
+        // Ad-hoc, invalid signature, missing CS_RUNTIME, set CS_DEBUGGED, wrong/missing Team ID,
+        // or wrong/missing signing ID all fail.
+        for bad_peer in [
+            CodeIdentity {
+                cs_flags: CS_VALID | CS_RUNTIME | CS_ADHOC,
+                team_id: Some("TEAM123456".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+            },
+            CodeIdentity {
+                cs_flags: 0,
+                team_id: Some("TEAM123456".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+            },
+            no_runtime,
+            debugged,
+            CodeIdentity {
+                cs_flags: CS_VALID | CS_RUNTIME,
+                team_id: Some("EVIL999999".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+            },
+            CodeIdentity {
+                cs_flags: CS_VALID | CS_RUNTIME,
+                team_id: None,
+                signing_id: Some("com.ruxn.guesthouse.kosm-helper".to_owned()),
+            },
+            CodeIdentity {
+                cs_flags: CS_VALID | CS_RUNTIME,
+                team_id: Some("TEAM123456".to_owned()),
+                signing_id: Some("com.ruxn.guesthouse.screen".to_owned()),
+            },
+            CodeIdentity {
+                cs_flags: CS_VALID | CS_RUNTIME,
+                team_id: Some("TEAM123456".to_owned()),
+                signing_id: None,
+            },
+        ] {
+            assert!(
+                verify_peer_identity_policy(&team_self, &bad_peer).is_err(),
+                "must reject untrusted peer {bad_peer:?}"
+            );
+        }
+
+        // Ad-hoc / unsigned dev/test self skips team-ID gating (relying on LOCAL_PEERTOKEN euid).
+        let adhoc_self = CodeIdentity {
+            cs_flags: CS_VALID | CS_ADHOC,
+            team_id: None,
+            signing_id: Some("test-runner".to_owned()),
+        };
+        assert!(!adhoc_self.is_team_signed());
+        verify_peer_identity_policy(
+            &adhoc_self,
+            &CodeIdentity { cs_flags: CS_VALID | CS_ADHOC, team_id: None, signing_id: None },
+        )
+        .unwrap();
+
+        // Kernel csops blob framing parser validation.
+        let mut blob = Vec::new();
+        let id = b"com.ruxn.guesthouse.kosm-helper\0";
+        blob.extend_from_slice(&0u32.to_be_bytes());
+        blob.extend_from_slice(&((8 + id.len()) as u32).to_be_bytes());
+        blob.extend_from_slice(id);
+        assert_eq!(parse_csops_blob(&blob).as_deref(), Some("com.ruxn.guesthouse.kosm-helper"));
+        assert_eq!(parse_csops_blob(&blob[..7]), None);
+        assert_eq!(parse_csops_blob(&[0, 0, 0, 0, 0, 0, 0, 9, 0]), None);
+        assert_eq!(parse_csops_blob(&[0, 0, 0, 0, 0, 0, 1, 0, b'a', 0]), None);
     }
 }

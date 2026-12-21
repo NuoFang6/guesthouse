@@ -409,6 +409,57 @@ fn the_two_linux_switches_are_written_read_back_and_refused_for_windows() {
 }
 
 #[test]
+fn host_swap_mb_is_linux_only_persisted_and_clearable() {
+    let store = scratch();
+    let machines = store.join("Machines");
+    for (id, kind, extra) in [
+        ("lin", "linux", ""),
+        ("preset", "linux", r#", "host_swap_mb": 4096"#),
+        ("zero", "linux", r#", "host_swap_mb": 0"#),
+        ("win", "windows", r#", "host_swap_mb": 2048"#),
+    ] {
+        add_machine(
+            &machines,
+            id,
+            &format!(
+                r#"{{"name": "{id}", "kind": "{kind}", "cores": 2, "memory_mb": 2048, "disk": "d",
+                    "firmware_code": "c", "firmware_vars": "v"{extra}}}"#
+            ),
+        );
+    }
+    let read_pair = |id: &str| {
+        let m = find(&machines, id).unwrap();
+        (m.host_swap_mb, m.launch.unwrap().host_swap_mb)
+    };
+    assert_eq!(read_pair("lin"), (None, 0));
+    assert_eq!(read_pair("preset"), (Some(4096), 4096));
+    assert_eq!(read_pair("zero"), (None, 0));
+    assert_eq!(read_pair("win"), (None, 0));
+
+    set_host_swap_mb(&machines, "lin", Some(2048)).unwrap();
+    assert_eq!(read_pair("lin"), (Some(2048), 2048));
+    set_host_swap_mb(&machines, "lin", Some(0)).unwrap();
+    assert_eq!(read_pair("lin"), (None, 0));
+    set_host_swap_mb(&machines, "lin", Some(1024)).unwrap();
+    set_host_swap_mb(&machines, "lin", None).unwrap();
+    assert_eq!(read_pair("lin"), (None, 0));
+    let raw = fs::read_to_string(machines.join("lin").join(MACHINE_FILE)).unwrap();
+    assert!(!raw.contains("host_swap_mb"));
+
+    assert!(set_host_swap_mb(&machines, "win", Some(2048)).unwrap_err().contains("Linux"));
+    assert!(set_host_swap_mb(&machines, "nobody", Some(2048)).is_err());
+
+    let preset = find(&machines, "preset").unwrap();
+    let budget = preset.memory_budget(true, Some(crate::launch::COMPACT_HOST_RAM_MB));
+    assert_eq!(budget.guest_ram_mb, 2048);
+    assert_eq!(budget.host_swap_mb, 4096);
+    assert_eq!(budget.hostmem_bar2_mb, 1024);
+    assert_eq!(budget.total_committed_mb, 7168);
+    assert!(budget.hostmem_scaled);
+    assert!(!budget.overcommitted);
+}
+
+#[test]
 fn a_windows_machine_starts_largest_first_and_remembers_screen_mode_without_duplicate_size() {
     let store = scratch();
     let folder = store.join("win");
@@ -545,4 +596,49 @@ fn shared_folder_round_trips_and_creates_key_for_windows() {
     assert_eq!(cleared.shared_folder, None);
     assert!(!cleared.shared_folder_read_only);
     assert_eq!(cleared.share_address, None);
+}
+
+#[test]
+fn vmm_preference_defaults_to_auto_and_round_trips_in_machine_json() {
+    use crate::vmm::VmmPreference;
+
+    let store = scratch();
+    let machines = store.join("Machines");
+    for (id, extra) in [
+        ("defaulted", ""),
+        ("auto", r#", "vmm": "auto""#),
+        ("qemu", r#", "vmm": "qemu""#),
+        ("native", r#", "vmm": "guesthouse-vmm""#),
+    ] {
+        add_machine(
+            &machines,
+            id,
+            &format!(
+                r#"{{"name": "{id}", "kind": "linux", "cores": 2, "memory_mb": 2048, "disk": "d",
+                    "firmware_code": "c", "firmware_vars": "v"{extra}}}"#
+            ),
+        );
+    }
+
+    assert_eq!(vmm_preference(&machines, "defaulted").unwrap(), VmmPreference::Auto);
+    assert_eq!(find(&machines, "defaulted").unwrap().launch.unwrap().vmm, VmmPreference::Auto);
+    assert_eq!(vmm_preference(&machines, "auto").unwrap(), VmmPreference::Auto);
+    assert_eq!(vmm_preference(&machines, "qemu").unwrap(), VmmPreference::Qemu);
+    assert_eq!(find(&machines, "qemu").unwrap().launch.unwrap().vmm, VmmPreference::Qemu);
+    assert_eq!(vmm_preference(&machines, "native").unwrap(), VmmPreference::GuesthouseVmm);
+    assert_eq!(find(&machines, "native").unwrap().launch.unwrap().vmm, VmmPreference::GuesthouseVmm);
+
+    set_vmm(&machines, "defaulted", VmmPreference::GuesthouseVmm).unwrap();
+    assert_eq!(vmm_preference(&machines, "defaulted").unwrap(), VmmPreference::GuesthouseVmm);
+    let raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(machines.join("defaulted").join(MACHINE_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(raw["vmm"], "guesthouse-vmm");
+
+    add_machine(
+        &machines,
+        "invalid",
+        r#"{"name": "bad", "kind": "linux", "cores": 2, "memory_mb": 2048, "disk": "d", "vmm": "bogus"}"#,
+    );
+    assert!(find(&machines, "invalid").is_err());
 }

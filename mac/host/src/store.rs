@@ -185,13 +185,22 @@ struct Settings {
     #[serde(default)]
     tso: bool,
     /// Ask for a larger MTU on the private link between a Linux guest and QEMU.
-    #[serde(default)]
+    /// On by default for Linux NAT; set `"large_mtu": false` in `machine.json` to opt out.
+    #[serde(default = "default_on")]
     large_mtu: bool,
+    /// Use `virtio-blk-pci` with a dedicated non-polling IOThread (`sys-io`) for a Linux
+    /// machine's main boot disk (`bootindex=1`) instead of NVMe. Off by default.
+    #[serde(default)]
+    system_disk_virtio: bool,
     /// A Linux machine gives the memory its guest has free back to the Mac
     /// (`launch::BALLOON_DEVICE`). Off without the key; the app's Processor & Memory card sets it
     /// (`set_memory_give_back`).
     #[serde(default)]
     memory_give_back: bool,
+    /// Paravirtual host-swap size in MiB for a Linux machine (`ram-swap` block device).
+    /// Absent or `Some(0)` disables it (`set_host_swap_mb`).
+    #[serde(default)]
+    host_swap_mb: Option<u64>,
     /// Host folder shared with this machine, or absent for none.
     #[serde(default)]
     shared_folder: Option<String>,
@@ -207,6 +216,8 @@ struct Settings {
     /// Opt in to the experimental Mac VirtIO-FS device.
     #[serde(default)]
     shared_folder_virtiofs: bool,
+    #[serde(default, deserialize_with = "share_settings::deserialize_virtiofs_cache_ms")]
+    shared_folder_virtiofs_cache_ms: Option<u32>,
     /// Only an explicit Read Only change on an existing VirtIO-FS share sets this.
     #[serde(default)]
     shared_folder_virtiofs_write: Option<VirtioFsFolder>,
@@ -237,29 +248,12 @@ struct Settings {
     /// Allows `ruxn-mcp` to list and control this machine (`guesthouse-vm mcp-screen`).
     #[serde(default)]
     allow_mcp: bool,
-}
-
-/// Bind permission to the selected directory even if a symlink is retargeted or the
-/// directory is replaced while the machine is off.
-#[derive(Deserialize, Serialize, Debug, PartialEq, Eq)]
-pub(crate) struct VirtioFsFolder {
-    path: PathBuf,
-    device: u64,
-    inode: u64,
-}
-
-impl VirtioFsFolder {
-    fn resolve(folder: &str) -> Result<Self, String> {
-        use std::os::unix::fs::MetadataExt;
-        let path = fs::canonicalize(folder).map_err(|e| e.to_string())?;
-        let metadata = path.metadata().map_err(|e| e.to_string())?;
-        // SAFETY: getuid reads the calling process's real user ID without arguments.
-        let owner = unsafe { libc::getuid() };
-        if !metadata.is_dir() || path.to_str().is_none() || metadata.uid() != owner {
-            return Err("Choose a folder owned by your Mac account with a UTF-8 path.".into());
-        }
-        Ok(Self { path, device: metadata.dev(), inode: metadata.ino() })
-    }
+    /// Preferred VMM backend (`"auto"`, `"qemu"`, or `"guesthouse-vmm"`).
+    #[serde(default)]
+    vmm: crate::vmm::VmmPreference,
+    /// Require hypervisor confinement (`guesthouse-vmm`) and refuse any fallback to unconfined QEMU.
+    #[serde(default)]
+    require_confinement: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -300,8 +294,13 @@ pub struct Machine {
     /// Whether a Linux machine gives its guest's free memory back to the Mac (`memory_give_back`):
     /// its start then needs less memory free than its whole size.
     pub memory_give_back: bool,
+    /// Paravirtual host-swap size in MiB for a Linux machine (`host_swap_mb`), when configured.
+    #[serde(default)]
+    pub host_swap_mb: Option<u64>,
     /// Whether a Linux machine's processors run in x86's memory ordering from its next start (`tso`).
     pub tso: bool,
+    /// Whether a Linux machine's main system disk uses `virtio-blk-pci` with a dedicated IOThread.
+    pub system_disk_virtio: bool,
     pub pause_on_sleep: bool,
     pub on_close: OnClose,
     /// The port the screen is shared on, once one has been chosen for this machine.
@@ -312,6 +311,10 @@ pub struct Machine {
     pub shared_folder_read_only: bool,
     /// Whether a Linux guest uses VirtIO-FS instead of 9p.
     pub shared_folder_virtiofs: bool,
+    /// Maximum age of cached VirtIO-FS metadata, in milliseconds (defaults to 1000 for VirtIO-FS).
+    pub shared_folder_virtiofs_cache_ms: u32,
+    #[serde(skip)]
+    pub(crate) shared_folder_virtiofs_cache_ms_explicit: bool,
     /// Whether this VirtIO-FS folder exposes project files to the guest.
     pub shared_folder_project_files: bool,
     #[serde(skip)]
@@ -343,18 +346,39 @@ pub struct Machine {
     pub secure_boot: bool,
     /// Whether `ruxn-mcp` is allowed to list and control this machine.
     pub allow_mcp: bool,
+    /// Preferred VMM backend (`"auto"`, `"qemu"`, or `"guesthouse-vmm"`).
+    #[serde(default)]
+    pub vmm: crate::vmm::VmmPreference,
+    /// Whether this machine requires hypervisor confinement and must never fall back to unconfined QEMU.
+    #[serde(default)]
+    pub require_confinement: bool,
     #[serde(skip)]
     pub launch: Option<Launch>,
 }
 
 impl Machine {
-    /// Check the directory again when applying a choice made against an earlier listing.
-    pub(crate) fn virtiofs_path(&self, folder: &str) -> Result<PathBuf, String> {
-        let current = VirtioFsFolder::resolve(folder)?;
-        if self.virtiofs_folder.as_ref() != Some(&current) {
-            return Err("The shared folder changed. Check the folder and try again.".into());
-        }
-        Ok(current.path)
+    /// Evaluates total host commitment (`memory_mb + hostmem_bar2 + host_swap_mb`) against
+    /// `host_ram_mb` (or macOS `hw.memsize` when `None`).
+    pub fn memory_budget(
+        &self,
+        qemu_supports_hostmem: bool,
+        host_ram_mb: Option<u64>,
+    ) -> crate::launch::MemoryBudget {
+        let host_mb =
+            host_ram_mb.unwrap_or_else(|| crate::telemetry::host_total_memory_bytes() / (1024 * 1024));
+        let env_override =
+            crate::environment::development(crate::launch::HOSTMEM_ENV).and_then(|v| v.into_string().ok());
+        let swap_mb = self.launch.as_ref().map_or(self.host_swap_mb.unwrap_or(0), |l| l.host_swap_mb);
+        let explicit = self.launch.as_ref().and_then(|l| (l.hostmem_mb > 0).then_some(l.hostmem_mb));
+        crate::launch::budget_for_launch_with_override(
+            &self.kind,
+            qemu_supports_hostmem,
+            self.memory_mb,
+            swap_mb,
+            explicit,
+            host_mb,
+            env_override.as_deref(),
+        )
     }
 }
 
@@ -419,12 +443,22 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         None => (settings.frames, settings.qmp),
     };
     let memory_give_back = settings.kind == crate::launch::LINUX && settings.memory_give_back;
+    let host_swap_mb =
+        if settings.kind == crate::launch::LINUX { settings.host_swap_mb.filter(|&mb| mb > 0) } else { None };
     let tso = settings.kind == crate::launch::LINUX && settings.tso;
+    let system_disk_virtio = settings.kind == crate::launch::LINUX && settings.system_disk_virtio;
     let shared_folder = settings.shared_folder.filter(|path| !path.is_empty());
     let virtiofs_folder = shared_folder
         .as_deref()
         .filter(|_| settings.shared_folder_virtiofs && settings.kind == crate::launch::LINUX)
         .and_then(|path| VirtioFsFolder::resolve(path).ok());
+    let shared_folder_virtiofs_cache_ms_explicit =
+        virtiofs_folder.is_some() && settings.shared_folder_virtiofs_cache_ms.is_some();
+    let shared_folder_virtiofs_cache_ms = if virtiofs_folder.is_some() {
+        settings.shared_folder_virtiofs_cache_ms.unwrap_or(DEFAULT_VIRTIOFS_CACHE_MS)
+    } else {
+        0
+    };
     let shared_folder_project_files =
         virtiofs_folder.is_some() && virtiofs_folder == settings.shared_folder_virtiofs_project;
     let shared_folder_read_only = if settings.shared_folder_virtiofs {
@@ -477,13 +511,17 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         sound: settings.sound,
         start_with_pc: settings.start_with_pc,
         memory_give_back,
+        host_swap_mb,
         tso,
+        system_disk_virtio,
         pause_on_sleep: settings.pause_on_sleep,
         on_close: settings.on_close,
         remote_port: settings.remote_port,
         shared_folder,
         shared_folder_read_only,
         shared_folder_virtiofs: settings.shared_folder_virtiofs,
+        shared_folder_virtiofs_cache_ms,
+        shared_folder_virtiofs_cache_ms_explicit,
         shared_folder_project_files,
         virtiofs_folder,
         share_address,
@@ -504,6 +542,8 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         tpm: settings.tpm,
         secure_boot: settings.secure_boot,
         allow_mcp: settings.allow_mcp,
+        vmm: settings.vmm,
+        require_confinement: settings.require_confinement,
         launch,
     })
 }
@@ -538,8 +578,29 @@ pub fn set_allow_mcp(machines: &Path, id: &str, on: bool) -> Result<(), String> 
     })
 }
 
+/// Returns the VMM backend preference configured in `machine.json` (`VmmPreference::Auto` when absent).
+pub fn vmm_preference(machines: &Path, id: &str) -> Result<crate::vmm::VmmPreference, String> {
+    find(machines, id).map(|machine| machine.vmm)
+}
+
+/// Saves the VMM backend preference (`"auto"`, `"qemu"`, or `"guesthouse-vmm"`) in `machine.json`.
+pub fn set_vmm(machines: &Path, id: &str, vmm: crate::vmm::VmmPreference) -> Result<(), String> {
+    update_settings_json(machines, id, |settings| {
+        settings["vmm"] = vmm.name().into();
+        Ok(())
+    })
+}
+
+/// Requires or relaxes mandatory hypervisor confinement (`require_confinement`) in `machine.json`.
+pub fn set_require_confinement(machines: &Path, id: &str, on: bool) -> Result<(), String> {
+    update_settings_json(machines, id, |settings| {
+        settings["require_confinement"] = on.into();
+        Ok(())
+    })
+}
+
 mod linux_switches;
-pub use linux_switches::{set_memory_give_back, set_tso};
+pub use linux_switches::{set_host_swap_mb, set_memory_give_back, set_system_disk_virtio, set_tso};
 
 pub fn set_on_close(machines: &Path, id: &str, action: OnClose) -> Result<(), String> {
     update_settings_json(machines, id, |settings| {
@@ -569,140 +630,13 @@ pub fn set_large_mtu(machines: &Path, id: &str, on: bool) -> Result<(), String> 
     })
 }
 
-/// Select the transport without changing the existing folder or increasing its permissions.
-pub fn set_share_virtiofs(machines: &Path, id: &str, enabled: bool) -> Result<(), String> {
-    let machine = find(machines, id)?;
-    crate::snapshots::refuse_unless_stopped(machines, &machine)?;
-    update_settings_json(machines, id, |settings| {
-        if enabled {
-            if settings["kind"] != crate::launch::LINUX
-                || settings["shared_folder_read_only"] != true
-                || settings["shared_folder"].as_str().is_none_or(str::is_empty)
-            {
-                return Err("Choose a shared folder on a Linux machine and turn on Read Only first.".into());
-            }
-            settings["shared_folder_virtiofs"] = true.into();
-        } else if settings["shared_folder_virtiofs"] == true
-            || !settings["shared_folder_virtiofs_write"].is_null()
-        {
-            // A VirtIO-FS grant does not authorize writes through 9p.
-            settings["shared_folder_read_only"] = true.into();
-        }
-        if let Some(fields) = settings.as_object_mut() {
-            if !enabled {
-                fields.remove("shared_folder_virtiofs");
-            }
-            if !enabled || !machine.shared_folder_virtiofs {
-                fields.remove("shared_folder_virtiofs_project");
-            }
-            fields.remove("shared_folder_virtiofs_write");
-        }
-        Ok(())
-    })
-}
-
-/// Change access for the folder shown to the user. Choosing a folder never grants
-/// VirtIO-FS writes, even when the previous folder was writable.
-pub fn set_share_read_only(machines: &Path, machine: &Machine, read_only: bool) -> Result<(), String> {
-    if !machine.shared_folder_virtiofs {
-        return set_shared_folder(machines, &machine.id, machine.shared_folder.as_deref(), read_only);
-    }
-    set_virtiofs_grant(machines, machine, Grant::Write, !read_only)
-}
-
-/// Expose dotfiles only on an existing VirtIO-FS share, without changing Read Only.
-pub fn set_share_project_files(machines: &Path, machine: &Machine, enabled: bool) -> Result<(), String> {
-    if !machine.shared_folder_virtiofs {
-        return Err("Turn on VirtIO-FS before changing Project Files.".into());
-    }
-    set_virtiofs_grant(machines, machine, Grant::ProjectFiles, enabled)
-}
-
-enum Grant {
-    Write,
-    ProjectFiles,
-}
-
-fn set_virtiofs_grant(machines: &Path, machine: &Machine, grant: Grant, enabled: bool) -> Result<(), String> {
-    let key = match grant {
-        Grant::Write => "shared_folder_virtiofs_write",
-        Grant::ProjectFiles => "shared_folder_virtiofs_project",
-    };
-    let folder = machine.shared_folder.as_deref().ok_or("Choose a shared folder first.")?;
-    let current = find(machines, &machine.id)?;
-    crate::snapshots::refuse_unless_stopped(machines, &current)?;
-    update_settings_json(machines, &machine.id, |settings| {
-        if settings["kind"] != crate::launch::LINUX
-            || settings["shared_folder_virtiofs"] != true
-            || settings["shared_folder"] != folder
-        {
-            return Err("The shared folder settings changed. Check the folder and try again.".into());
-        }
-        if enabled {
-            machine.virtiofs_path(folder)?;
-            let all = list(machines).map_err(|e| e.to_string())?;
-            if let Some(problem) = crate::share::share_problem(machines.parent(), &all.machines, folder) {
-                return Err(problem);
-            }
-            settings[key] = serde_json::to_value(&machine.virtiofs_folder).map_err(|e| e.to_string())?;
-        } else if let Some(fields) = settings.as_object_mut() {
-            fields.remove(key);
-        }
-        if matches!(grant, Grant::Write) {
-            settings["shared_folder_read_only"] = (!enabled).into();
-        }
-        Ok(())
-    })
-}
-
-/// Updates machine `id`'s shared folder and read-only flag in `machine.json`. On Windows machines,
-/// ensures `share.key` exists so the in-guest WebDAV address is known immediately.
-pub fn set_shared_folder(
-    machines: &Path,
-    id: &str,
-    folder: Option<&str>,
-    read_only: bool,
-) -> Result<(), String> {
-    let machine = find(machines, id)?;
-    let clean = folder.map(str::trim).filter(|path| !path.is_empty());
-    if let Some(folder) = clean {
-        let all = list(machines).map(|listing| listing.machines).unwrap_or_default();
-        if let Some(problem) = crate::share::share_problem(machines.parent(), &all, folder) {
-            return Err(problem);
-        }
-    }
-    let file = Path::new(&machine.folder).join(MACHINE_FILE);
-    let text = read_settings(&file).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
-    let mut settings: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
-    let virtiofs = settings["shared_folder_virtiofs"] == true;
-    if settings["mac_folders"]["enabled"] == true && clean.is_some() {
-        return Err("Turn off Mac Folders before choosing a shared folder.".into());
-    }
-    if virtiofs {
-        crate::snapshots::refuse_unless_stopped(machines, &machine)?;
-    }
-    let replaced = settings["shared_folder"].as_str() != clean;
-    settings["shared_folder"] = clean.into();
-    if let Some(fields) = settings.as_object_mut() {
-        if replaced {
-            fields.remove("share_quarantine");
-        }
-        if clean.is_none() {
-            fields.remove("shared_folder_virtiofs");
-        }
-        fields.remove("shared_folder_virtiofs_write");
-        fields.remove("shared_folder_virtiofs_project");
-    }
-    settings["shared_folder_read_only"] = (virtiofs || read_only).into();
-    crate::create::write_settings(Path::new(&machine.folder), &settings)
-        .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))?;
-    if clean.is_some() && machine.kind == crate::launch::WINDOWS {
-        crate::share::share_key(Path::new(&machine.folder))
-            .map_err(|e| format!("Cannot create share key: {e}"))?;
-    }
-    Ok(())
-}
+mod share_settings;
+pub(crate) use share_settings::{
+    DEFAULT_VIRTIOFS_CACHE_MS, MAX_VIRTIOFS_CACHE_MS, VirtioFsFolder, set_share_cache_ms,
+};
+pub use share_settings::{
+    set_share_project_files, set_share_read_only, set_share_virtiofs, set_shared_folder,
+};
 
 /// Whether the `machine.json` at `file` has the clipboard on. Off when the key is absent, or the
 /// file is missing or not valid.
@@ -828,13 +762,24 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
             && settings.network.mode == crate::network::NetworkMode::Nat
             && settings.large_mtu,
         memory_give_back: settings.kind == crate::launch::LINUX && settings.memory_give_back,
+        host_swap_mb: if settings.kind == crate::launch::LINUX {
+            crate::launch::host_swap_mb_override().or(settings.host_swap_mb).unwrap_or(0)
+        } else {
+            0
+        },
+        kosm_input: false,
+        kosm_bus: false,
+        kosm_bus_services: Default::default(),
+        kosm_fs_bin: None,
         kosm_rom: Some(folder.join(crate::launch::KOSM_ROM_FILE)).filter(|rom| rom.is_file()),
+        hostmem_mb: 0,
         host_socket: run_dir.join("host.sock"),
         host_control: run_dir.join("control.sock"),
         cores: settings.cores,
         memory_mb: settings.memory_mb,
         disk: resolve(folder, &settings.disk),
         disk_flush: settings.disk_flush,
+        system_disk_virtio: settings.kind == crate::launch::LINUX && settings.system_disk_virtio,
         firmware_code: resolve(folder, code),
         firmware_vars: resolve(folder, vars),
         stick: settings.stick.as_deref().map(|path| resolve(folder, path)),
@@ -866,6 +811,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         tpm_state: settings.tpm.then(|| folder.join(crate::security::TPM_DIR)),
         tpm_socket: settings.tpm.then(|| run_dir.join(crate::security::TPM_SOCKET)),
         secure_boot: settings.secure_boot,
+        vmm: settings.vmm,
         run_dir,
     })
 }

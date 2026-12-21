@@ -1,2 +1,2 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
-pub use guesthouse_helper_mac::ram::{Shared, map, receive};
+pub use guesthouse_helper_mac::ram::{HostMem, Shared, map, receive};

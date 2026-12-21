@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
-//! Idle detection for running guests: samples QEMU host CPU via `proc_pid_rusage` and queries
-//! Windows user/session/power signals over the virtio-serial guest channel, judged by
-//! `guesthouse-idle-core`.
+//! Idle detection for running guests: samples the running VMM host process (`guesthouse-vmm` or
+//! QEMU) CPU via `proc_pid_rusage` and queries Windows user/session/power signals over the
+//! virtio-serial guest channel, judged by `guesthouse-idle-core`.
 
-use crate::agent::PID_FILE;
 use crate::guest_channel::{self, RPC_TIMEOUT};
 use crate::launch::WINDOWS;
-use crate::{process, store};
+use crate::store;
 use guesthouse_idle_core::{
     GuestKind, IdleReading, Input, Limits, PowerRequest, Signal, Unread, Verdict, describe, judge,
     limits_text, parse_power, parse_sessions,
@@ -57,24 +56,30 @@ fn read_pid_cpu_ns(pid: i32) -> Result<u64, String> {
     Ok(ns.min(u64::MAX as u128) as u64)
 }
 
-/// Samples QEMU's CPU usage in units of one core over `window`.
-pub fn sample_qemu_cpu_cores(machines: &Path, id: &str, window: Duration) -> Signal<f64> {
-    let pid_file = store::run_folder(machines, id).join(PID_FILE);
-    let Some(pid) = process::read_file(&pid_file) else {
-        return Err(Unread::new("the machine's process id was not found"));
-    };
-    if !process::is_running(&pid) {
+/// Samples the running VMM process (`guesthouse-vmm` or QEMU) CPU usage in units of one core over
+/// `window`.
+pub fn sample_vmm_cpu_cores(machines: &Path, id: &str, window: Duration) -> Signal<f64> {
+    let run_dir = store::run_folder(machines, id);
+    let Some(pid) = crate::vmm::live_pid(&run_dir) else {
         return Err(Unread::new("the machine is not running"));
-    }
+    };
     let start_cpu = read_pid_cpu_ns(pid.pid).map_err(|why| Unread::new(&why))?;
     let start_wall = Instant::now();
     if !window.is_zero() {
         thread::sleep(window);
     }
+    if !crate::process::is_running(&pid) {
+        return Err(Unread::new("the machine stopped while sampling CPU"));
+    }
     let elapsed_ns = start_wall.elapsed().as_nanos().max(1);
     let end_cpu = read_pid_cpu_ns(pid.pid).map_err(|why| Unread::new(&why))?;
     let delta_cpu = end_cpu.saturating_sub(start_cpu) as f64;
     Ok(delta_cpu / (elapsed_ns as f64))
+}
+
+/// Backward-compatible alias for [`sample_vmm_cpu_cores`].
+pub fn sample_qemu_cpu_cores(machines: &Path, id: &str, window: Duration) -> Signal<f64> {
+    sample_vmm_cpu_cores(machines, id, window)
 }
 
 fn parse_guest_idle(socket: &Path) -> (Signal<Input>, Signal<u32>, Signal<Vec<PowerRequest>>) {
@@ -108,7 +113,7 @@ fn parse_guest_reply(reply: &Value) -> (Signal<Input>, Signal<u32>, Signal<Vec<P
     (input, sessions, power)
 }
 
-/// Checks whether `id` is currently idle, sampling QEMU CPU over `sample_window`.
+/// Checks whether `id` is currently idle, sampling VMM CPU over `sample_window`.
 pub fn check_idle(machines: &Path, id: &str, sample_window: Duration) -> Result<IdleSummary, String> {
     let machine = store::find(machines, id)?;
     let (guest_kind, guest_label) = if machine.kind == WINDOWS {
@@ -117,7 +122,7 @@ pub fn check_idle(machines: &Path, id: &str, sample_window: Duration) -> Result<
         (GuestKind::Other, "a Linux guest")
     };
     let limits = Limits::default();
-    let vcpu_cores = sample_qemu_cpu_cores(machines, id, sample_window);
+    let vcpu_cores = sample_vmm_cpu_cores(machines, id, sample_window);
     let socket = guest_channel::socket_path(machines, id);
     let (input, remote_sessions, power_requests) = if guest_kind == GuestKind::Windows {
         parse_guest_idle(&socket)
@@ -156,6 +161,8 @@ pub fn check_idle(machines: &Path, id: &str, sample_window: Duration) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::PID_FILE;
+    use crate::process;
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
@@ -257,6 +264,42 @@ mod tests {
         let summary = check_idle(&machines, "lin", Duration::from_millis(30)).unwrap();
         assert!(summary.state == "cannot_tell" || summary.state == "busy", "{summary:?}");
         assert!(!summary.limits.is_empty());
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+    }
+
+    #[test]
+    fn samples_standalone_native_vmm_process_via_vmm_pid_and_socket() {
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        let run = store::run_folder(&machines, "native");
+        fs::create_dir_all(machines.join("native")).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        fs::write(
+            machines.join("native/machine.json"),
+            r#"{"name":"Fedora","kind":"linux","cores":4,"memory_mb":4096,"disk":"fed.img"}"#,
+        )
+        .unwrap();
+        let mut sleeper = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        fs::write(run.join(crate::vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
+        fs::write(run.join(crate::vmm::NATIVE_PID_FILE), format!("{}\n", sleeper.id())).unwrap();
+
+        let listener = UnixListener::bind(run.join(crate::vmm::NATIVE_CONTROL_SOCKET)).unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream);
+                reader.read_line(&mut line).unwrap();
+                writeln!(reader.get_mut(), r#"{{"ok":true,"running":true}}"#).unwrap();
+            }
+        });
+
+        let cores_vmm = sample_vmm_cpu_cores(&machines, "native", Duration::from_millis(20)).unwrap();
+        let cores_alias = sample_qemu_cpu_cores(&machines, "native", Duration::from_millis(20)).unwrap();
+        assert!(cores_vmm >= 0.0);
+        assert!(cores_alias >= 0.0);
+        server.join().unwrap();
         let _ = sleeper.kill();
         let _ = sleeper.wait();
     }

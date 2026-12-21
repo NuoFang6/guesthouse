@@ -19,12 +19,14 @@ The Mac host runs its machines in QEMU on Hypervisor.framework, with the guest's
 | `0019` | Guesthouse | Exposes per-backend playback volume and mute over QMP and applies them after the guest codec gain. |
 | `0020` | s3k000 | `mtu=` on `-netdev user` sets libslirp’s transmit and receive MTU together. A Linux machine with `"large_mtu": true` gets the same MTU on its VirtIO network card. |
 | `0026` | Guesthouse | Batches socket reads for the Windows VideoToolbox port up to 64 KiB when the guest has posted enough receive buffers. The other serial channels keep their original limits. |
+| `0029` | s3k000 | `hostmem-size=` for `pvg-fwd` (`kosm-only=on`): exposes a lazy-faulted anonymous POSIX shared memory aperture (power of 2, 256 MiB to 16 GiB, gated on `PVG_FWD_KOSM_HOSTMEM_BIT` in READY and >= 40-bit HVF IPA support) as 64-bit prefetchable BAR 2. Sends the backing shm descriptor right after DOORBELL (`PVG_FWD_HOSTMEM`), synchronizes BAR 2's mapped GPA (`PVG_FWD_HOSTMEM_GPA`) on config writes and before SETUP, adds BAR 4 page-1 registers `HOSTMEM_SIZE` (`0x30`), `DISCARD_OFF` (`0x38`) and `DISCARD_LEN` (`0x40`) for guest-driven `ram_block_discard_range()`, and discards the aperture on device reset. Default `0` leaves Windows and older guests unchanged. |
+| `0030` | s3k000 | `ram-swap` block driver (`block/ram-swap.c`): anonymous private memory-backed block device for Linux paravirtual host swap (`virtio-blk-pci,serial=guesthouse-swap`), tracking 4 KiB guest sub-page occupancy per 16 KiB host page, zero-eliding writes, and reclaiming empty host pages with batched `MADV_FREE_REUSABLE` / `MADV_FREE_REUSE` on macOS. |
 
 Each of the list's patches is as its author sent it, with his name, date, message and sign-off, and none of them is in QEMU yet. Patches 5 to 10 of the series are about QEMU's `apple-gfx` and its machine for macOS guests, which the Mac host doesn't use, so they aren't here. Nor is `apple-gfx` built: the Mac host has no device of Apple's ParavirtualizedGraphics framework. `0005`, `0009` and `0010` were for it and are gone; the numbers of the others stay.
 
 The first four are here because the Windows guest has only ever been run on a QEMU that has them. A Linux guest with our driver runs without them: its register accesses are all single loads and stores.
 
-None of this goes to QEMU. `pvg-fwd`, `0007`, `0008`, `0011`, `0012`, `0013`, `0014` and `0015` have no Signed-off-by for that reason.
+None of this goes to QEMU. `pvg-fwd`, `0007`, `0008`, `0011`, `0012`, `0013`, `0014`, `0015`, `0029` and `0030` have no Signed-off-by for that reason.
 
 ## Disk flushes on macOS
 
@@ -62,30 +64,51 @@ The independent device property `project=on` selects `--sandbox-project` or
 with guest UID and GID 1000. The host settings bind each grant to the selected
 path, device and inode. These choices leave the mount tag unchanged.
 
-QEMU keeps the virtqueues and sends up to four FUSE requests over private
-pipes. It can read several replies at once and drains up to four per callback.
-It validates each reply in a private buffer before copying it into the guest.
-Both ends retain incomplete frames between reads.
-The helper has no mapping of guest RAM. The dispatcher serializes
+QEMU keeps the virtqueues (optionally attached to a dedicated `iothread`) and
+shares an unlinked, bounded anonymous POSIX shared-memory transfer slab with
+`guesthouse-fsd` across up to 32 concurrent in-flight slots. The two private
+pipes carry only 24-byte slot doorbell and invalidation descriptors; bulk read
+and write payloads never traverse the pipes. QEMU copies guest scatter-gather
+buffers once into or out of the slot slab and validates every reply length and
+correlation token locally before writing the FUSE header back to the guest.
+The helper maps only this bounded slab, closes its shm descriptor before
+entering the sandbox, and never maps guest RAM. The dispatcher serializes
 mutations and binds each open file handle to a node and its access mode.
 File and directory handles identify a table slot. The service checks the
 full handle and owning node so that stale handles cannot reuse a freed slot.
-Reads of up to 64 KiB use the dispatcher's buffer and open descriptor.
-Workers read larger requests from duplicated descriptors. With FUSE_MAX_PAGES
+Reads of up to 64 KiB use the dispatcher's open descriptor directly into the
+slot buffer. Workers (8 serial queues) read larger requests from duplicated
+descriptors directly into per-slot buffers. With FUSE_MAX_PAGES
 the helper offers up to 128 pages per request (512 KiB with 4 KiB pages).
-Both ends accept read replies up to 8 MiB for guests with 64 KiB pages.
+Both ends accept read replies up to 8 MiB via a lazy-faulted jumbo buffer for
+guests with 64 KiB pages.
 Always upgrade QEMU and the helper together.
-Writable shares use direct I/O with positioned writes of up to 256 KiB per
-request. FLUSH checks the handle. With FUSE 7.35 or later, FOPEN_NOFLUSH
-skips the extra request on close. File and directory FSYNC call the Mac's
-fsync. No crash recovery is promised.
-Entry and attribute timeouts are zero. The service indexes live nodes by
-inode and validates each new lookup against the host file system. Linux can
+When `cache-ms` is non-zero with the shared-memory ring active, QEMU runs a
+lightweight macOS `FSEvents` watcher on the exported folder (outside the
+helper's Seatbelt sandbox) and sends relative-path invalidations to
+`guesthouse-fsd`. The helper resolves affected nodes in O(1) against its inode
+table, suppresses self-echoes of guest writes, emits `FUSE_NOTIFY_INVAL_INODE`
+and `FUSE_NOTIFY_INVAL_ENTRY` frames, negotiates `FUSE_AUTO_INVAL_DATA`, and
+replaces `FOPEN_DIRECT_IO` with `FOPEN_KEEP_CACHE` on clean opens (clearing it
+immediately after a host edit while keeping guest writes write-through).
+Uncached (`cache-ms=0`) writable shares keep `FOPEN_DIRECT_IO` with positioned
+writes of up to 256 KiB per request. FLUSH checks the handle. With FUSE 7.35 or
+later, FOPEN_NOFLUSH skips the extra request on close. File and directory FSYNC
+call the Mac's fsync. No crash recovery is promised.
+Entry and attribute timeouts default to zero in `guesthouse-fsd` and
+`guesthouse-fs-pci`; the Mac host sets `cache-ms=1000` by default for Linux
+VirtIO-FS shares and accepts 0–5,000 ms on positive replies. Misses stay
+uncached. The helper reserves a quarter of its 32,768 node slots for
+zero-timeout replies because the guest can retain cached nodes after expiry.
+Open flags and directory snapshots work the same at every timeout. The service
+indexes live nodes in an O(1) open-addressing hash table by inode and validates
+each new lookup against the host file system. Linux can
 queue concurrent lookups and directory reads with FUSE_PARALLEL_DIROPS.
 Each open directory gets a snapshot
-of up to 8,192 entries including dot entries. The service supports 32 open
-directory streams, 1,024 open file handles and 2,048 live nodes, subject to
-the process file descriptor limit. A new mount resets its state.
+of up to 32,768 entries including dot entries. The service supports 32 open
+directory streams, 1,024 open file handles and 32,768 live nodes, subject to
+the process file descriptor limit (raised automatically at startup). A new
+mount resets its state.
 After a service failure, a five-second request timeout or a device reset with
 requests in flight, stop the machine and start it again to recreate the service.
 

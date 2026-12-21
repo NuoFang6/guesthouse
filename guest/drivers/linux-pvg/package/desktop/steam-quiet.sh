@@ -10,18 +10,25 @@
 # KWin takes it at once.
 set -u
 id=guesthouse-steam-quiet
-write=$(command -v kwriteconfig6 || command -v kwriteconfig5)
-read=$(command -v kreadconfig6 || command -v kreadconfig5)
+write=$(command -v kwriteconfig6 || command -v kwriteconfig5 || true)
+read=$(command -v kreadconfig6 || command -v kreadconfig5 || true)
+need_plasma() {
+	[ -n "$write" ] && [ -n "$read" ] && return 0
+	echo "guesthouse-steam-quiet: kwriteconfig/kreadconfig not found (Plasma not installed)" >&2
+	exit 1
+}
 reload() {
 	gdbus call --session -d org.kde.KWin -o /KWin -m org.kde.KWin.reconfigure >/dev/null 2>&1 ||
 		echo "guesthouse-steam-quiet: KWin did not answer; it takes the setting at the next sign-in"
 }
 case ${1:-status} in
 on | off)
+	need_plasma
 	[ "$1" = on ] && v=true || v=false
 	"$write" --file kwinrc --group Plugins --key "${id}Enabled" "$v" && reload
 	echo "guesthouse-steam-quiet: $1" ;;
 status)
+	need_plasma
 	v=$("$read" --file kwinrc --group Plugins --key "${id}Enabled" --default true)
 	[ "$v" = false ] && echo "guesthouse-steam-quiet: off" || echo "guesthouse-steam-quiet: on" ;;
 *) echo "usage: guesthouse-steam-quiet [on|off|status]" >&2; exit 2 ;;

@@ -139,8 +139,8 @@ fn setup_gets_the_generic_key_of_the_edition_so_the_product_key_page_is_not_show
     assert!(pro.contains(
         "<UserData><ProductKey><Key>W269N-WFGWX-YVC9B-4J6C9-T83GX</Key><WillShowUI>OnError</WillShowUI></ProductKey><AcceptEula>true</AcceptEula><FullName>nick</FullName><Organization>Guesthouse</Organization></UserData>"
     ));
-    let iot = autounattend(&sample("Windows 11 IoT Enterprise LTSC", None, None));
-    assert!(iot.contains("<Key>KBN8V-HFGQ4-MGXVD-347P6-PDQGT</Key>"));
+    let pro_n = autounattend(&sample("Windows 11 Pro N", None, None));
+    assert!(pro_n.contains("<Key>MH37W-N47XK-V7XM9-C7227-GCQG9</Key>"));
     let other = autounattend(&sample("Windows 11 Home", None, None));
     assert!(!other.contains("<ProductKey>") && other.contains("<UserData><AcceptEula>"));
 }

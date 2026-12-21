@@ -1,0 +1,22 @@
+[package]
+name = "guesthouse-hvf-sys"
+description = "Hand-audited macOS Hypervisor.framework FFI bindings, safe ARM64 wrapper, and hvf-probe diagnostic."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lib]
+name = "guesthouse_hvf_sys"
+
+[[bin]]
+name = "hvf-probe"
+path = "src/bin/hvf_probe.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+guesthouse-jail.workspace = true
+libc = "0.2"
+
+[lints]
+workspace = true

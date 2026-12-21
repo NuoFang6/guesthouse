@@ -316,3 +316,91 @@ fn live_disc_changes_and_snapshots_exclude_each_other_across_clients() {
     lock(&agent.shared.slots).get_mut("m").unwrap().snapshotting = false;
     assert_eq!(world.ask("After disc change")["ok"], true);
 }
+
+#[test]
+fn live_apfs_snapshot_roundtrip_over_native_vmm_sock_clones_disk_and_vars() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let machines = dir.path().join("Machines");
+    let folder = machines.join("fed");
+    std::fs::create_dir_all(&folder).unwrap();
+    let settings = json!({
+        "name": "Fedora",
+        "kind": "linux",
+        "cores": 4,
+        "memory_mb": 4096,
+        "disk": "disk.img",
+        "firmware_code": "code.fd",
+        "firmware_vars": "vars.fd",
+        "vmm": "auto"
+    });
+    std::fs::write(folder.join(crate::store::MACHINE_FILE), settings.to_string()).unwrap();
+    let disk_payload = vec![0x5Au8; 1 << 20];
+    std::fs::write(folder.join("disk.img"), &disk_payload).unwrap();
+    std::fs::write(folder.join("vars.fd"), b"uefi-vars-native").unwrap();
+
+    let run = crate::store::run_folder(&machines, "fed");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join(crate::vmm::BACKEND_MARKER_FILE), "guesthouse-vmm\n").unwrap();
+    std::fs::write(run.join(crate::vmm::NATIVE_PID_FILE), format!("{}\n", std::process::id())).unwrap();
+
+    let (said, heard) = mpsc::channel::<String>();
+    let vmm_said = said.clone();
+    let vmm_listener = UnixListener::bind(run.join(crate::vmm::NATIVE_CONTROL_SOCKET)).unwrap();
+    thread::spawn(move || {
+        let mut running = true;
+        for stream in vmm_listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut line = String::new();
+            if BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let op = req["op"].as_str().unwrap_or_default().to_owned();
+            let _ = vmm_said.send(format!("vmm {op}"));
+            let reply = match op.as_str() {
+                "status" => json!({"ok": true, "running": running}),
+                "stop" => {
+                    running = false;
+                    json!({"ok": true})
+                }
+                "cont" => {
+                    running = true;
+                    json!({"ok": true})
+                }
+                other => json!({"ok": false, "error": format!("unexpected {other}")}),
+            };
+            let _ = writeln!(stream, "{reply}");
+        }
+    });
+    fake_guest(&run, UP, said);
+
+    // Offline snapshot MUST be refused because vmm.pid + responsive vmm.sock proves the VM is live.
+    assert!(
+        snapshots::take(&machines, "fed", "Offline refused", 1).unwrap_err().contains("Shut Fedora down")
+    );
+
+    // Agent adopts the standalone native VM from vmm.pid + vmm.sock as Running!
+    let agent = Agent::new(config(machines.clone()));
+    let listed = agent.list().into_iter().find(|m| m.machine == "fed").unwrap();
+    assert_eq!(listed.state, "running");
+
+    // Drain initial adoption status probe messages before snapshotting.
+    while heard.recv_timeout(Duration::from_millis(50)).is_ok() {}
+
+    let req = json!({"v": 1, "id": 1, "op": "snapshot", "machine": "fed", "name": "Native Live"}).to_string();
+    let answer: Value = serde_json::from_str(&agent.handle(&req)).unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["snapshot"]["running"]["flushed"], true);
+
+    let mut ops = Vec::new();
+    while let Ok(op) = heard.recv_timeout(QUIET) {
+        ops.push(op);
+    }
+    assert_eq!(ops[..4], ["guest sync", "vmm status", "vmm stop", "vmm cont"], "{ops:?}");
+    assert_eq!(ops[4..], ["guest hello"], "{ops:?}");
+
+    let snap_id = answer["snapshot"]["id"].as_u64().unwrap();
+    let snap_dir = folder.join("Snapshots").join(snap_id.to_string());
+    assert_eq!(std::fs::read(snap_dir.join("disk.img")).unwrap(), disk_payload);
+    assert_eq!(std::fs::read(snap_dir.join("vars.fd")).unwrap(), b"uefi-vars-native");
+}

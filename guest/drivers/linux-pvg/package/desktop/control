@@ -16,4 +16,6 @@ Description: Guesthouse: a weston desktop on the Mac's graphics device
  machine's processors in x86's ordering, and on otherwise.
  Under Plasma a KWin script minimizes Steam's windows while a game runs (its
  web view keeps drawing behind the game) and brings them back after it;
- guesthouse-steam-quiet off keeps them as they are.
+ guesthouse-steam-quiet off keeps them as they are. On guests with more than
+ four vCPUs, non-GPU background housekeeping services run in guesthouse-bg.slice
+ on the upper vCPUs; guesthouse-bg-cpus off removes that restriction.

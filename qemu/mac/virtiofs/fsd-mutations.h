@@ -7,7 +7,8 @@ static bool component(const char *name, size_t len)
            memchr(name, 0, len) == name + len - 1 && visible(name);
 }
 
-static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
+static int create_entry(Node *parent, const void *arg, size_t len, bool dir,
+                        uint8_t *out_data)
 {
     const struct fuse_create_in *in = arg;
     const struct fuse_mkdir_in *mkdir_in = arg;
@@ -16,7 +17,8 @@ static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
         return -22;
     }
     const char *name = (const char *)arg + prefix;
-    if (!component(name, len - prefix) || (!dir && (in->flags & 3) == 3)) {
+    unsigned access = dir ? 0 : (in->flags & 3);
+    if (!component(name, len - prefix) || (!dir && access == 3)) {
         return -22;
     }
     /* Git creates immutable objects with mode 0444, keeping the creating
@@ -45,7 +47,9 @@ static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
         return file_error();
     }
     struct stat st;
-    if (fstat(fd, &st) || !allowed(&st) || !inside(parent)) {
+    char path[PATH_MAX];
+    if (fstat(fd, &st) || !allowed(&st) || !inside(parent) ||
+        !fd_current_path(fd, false, path)) {
         close(fd);
         return -5;
     }
@@ -55,16 +59,18 @@ static int create_entry(Node *parent, const void *arg, size_t len, bool dir)
         return err;
     }
     pin_node(child, fd, &st);
-    struct fuse_entry_out entry = { .nodeid = child->id, .generation = 1 };
-    fill_attributes(child, &st, &entry.attr);
-    child->refs++;
-    memcpy(reply.data, &entry, sizeof(entry));
+    if (!dir) {
+        record_guest_write(child, fd);
+    }
+    struct fuse_entry_out entry = entry_for(child, &st);
     if (dir) {
+        memcpy(out_data, &entry, sizeof(entry));
         return sizeof(entry);
     }
     struct fuse_open_out opened = {0};
-    bind_handle(f, child, in->flags & 3, fd, &opened);
-    memcpy(reply.data + sizeof(entry), &opened, sizeof(opened));
+    bind_handle(f, child, access, fd, false, &opened);
+    memcpy(out_data, &entry, sizeof(entry));
+    memcpy(out_data + sizeof(entry), &opened, sizeof(opened));
     return sizeof(entry) + sizeof(opened);
 }
 
@@ -77,7 +83,27 @@ static int check_name(Node *parent, const char *name, size_t len, bool allow_mis
     if (fstatat(parent->fd, name, &st, AT_SYMLINK_NOFOLLOW)) {
         return allow_missing && errno == ENOENT ? 0 : file_error();
     }
-    return allowed(&st) ? 0 : -2;
+    if (!allowed(&st)) {
+        return -2;
+    }
+    /* Open the existing entry without following symlinks and verify its real
+     * canonical path (F_GETPATH) and inode metadata before unlink/rmdir/rename. */
+    int fd = openat(parent->fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0 && errno == EACCES) {
+        fd = openat(parent->fd, name, O_EVTONLY | O_NOFOLLOW | O_CLOEXEC);
+    }
+    if (fd < 0) {
+        if (allow_missing && errno == ENOENT) {
+            return 0;
+        }
+        return errno == ELOOP ? -2 : file_error();
+    }
+    char path[PATH_MAX];
+    struct stat fd_st;
+    bool ok = !fstat(fd, &fd_st) && fd_st.st_ino == st.st_ino &&
+              allowed(&fd_st) && fd_current_path(fd, false, path);
+    close(fd);
+    return ok ? 0 : -2;
 }
 
 static int rename_entry(Node *parent, const void *arg, size_t len, bool extended)
@@ -106,16 +132,23 @@ static int rename_entry(Node *parent, const void *arg, size_t len, bool extended
     return renameatx_np(parent->fd, src, target->fd, src + first, flags) ? file_error() : 0;
 }
 
-static int write_file(Node *node, const struct fuse_write_in *in, size_t len)
+static int write_file(Node *node, const struct fuse_write_in *in, size_t len,
+                      uint8_t *out_data)
 {
-    if (len < sizeof(*in) || in->size != len - sizeof(*in) || in->size > GHFS_MAX_WRITE) {
+    if (len < sizeof(*in)) {
         return -22;
     }
-    Handle *f = handle(node, in->fh);
+    uint32_t write_size = in->size;
+    uint64_t write_off = in->offset;
+    uint64_t fh = in->fh;
+    if (write_size > GHFS_MAX_WRITE || write_size != len - sizeof(*in)) {
+        return -22;
+    }
+    Handle *f = handle(node, fh);
     if (!f || !f->access) {
         return -9;
     }
-    if (in->offset > INT64_MAX - in->size) {
+    if (write_off > (uint64_t)INT64_MAX - write_size) {
         return -27;
     }
     char path[PATH_MAX];
@@ -125,8 +158,9 @@ static int write_file(Node *node, const struct fuse_write_in *in, size_t len)
     }
     const uint8_t *data = (const void *)(in + 1);
     struct fuse_write_out out = {0};
-    while (out.size < in->size) {
-        ssize_t n = pwrite(fd, data + out.size, in->size - out.size, in->offset + out.size);
+    while (out.size < write_size) {
+        ssize_t n = pwrite(fd, data + out.size, write_size - out.size,
+                           (off_t)(write_off + out.size));
         if (n < 0 && errno == EINTR) {
             continue;
         }
@@ -136,9 +170,10 @@ static int write_file(Node *node, const struct fuse_write_in *in, size_t len)
             }
             break;
         }
-        out.size += n;
+        out.size += (uint32_t)n;
     }
-    memcpy(reply.data, &out, sizeof(out));
+    record_guest_write(node, fd);
+    memcpy(out_data, &out, sizeof(out));
     return sizeof(out);
 }
 
@@ -166,6 +201,9 @@ static int set_attributes(Node *node, const struct fuse_setattr_in *in)
             return fd;
         }
         int err = resize_file(node, fd, in->size);
+        if (!err) {
+            record_guest_write(node, fd);
+        }
         if (!f) {
             close(fd);
         }
@@ -206,5 +244,9 @@ static int set_attributes(Node *node, const struct fuse_setattr_in *in)
             times[i].tv_nsec = now ? UTIME_NOW : UTIME_OMIT;
         }
     }
-    return futimens(node->fd, times) ? file_error() : 0;
+    int err = futimens(node->fd, times) ? file_error() : 0;
+    if (!err && !node->dir) {
+        record_guest_write(node, node->fd);
+    }
+    return err;
 }

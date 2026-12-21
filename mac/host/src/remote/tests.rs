@@ -12,11 +12,18 @@ fn launch() -> Launch {
         tso: false,
         large_mtu: false,
         memory_give_back: false,
+        host_swap_mb: 0,
+        kosm_input: false,
+        kosm_bus: false,
+        kosm_bus_services: Default::default(),
+        kosm_fs_bin: None,
         kosm_rom: None,
+        hostmem_mb: 0,
         cores: 2,
         memory_mb: 4096,
         disk: "/m/w/disk.img".into(),
         disk_flush: Default::default(),
+        system_disk_virtio: false,
         firmware_code: "/m/w/code.fd".into(),
         firmware_vars: "/m/w/vars.fd".into(),
         stick: None,
@@ -42,6 +49,7 @@ fn launch() -> Launch {
         tpm_state: None,
         tpm_socket: None,
         secure_boot: false,
+        vmm: Default::default(),
     }
 }
 

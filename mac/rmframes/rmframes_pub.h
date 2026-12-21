@@ -48,6 +48,18 @@ uint32_t rmf_pub_set_slots_format(rmf_pub *pub, IOSurfaceRef const *surfaces,
  * last to be drawn over. */
 int rmf_pub_acquire(rmf_pub *pub, uint32_t *generation);
 
+/* Like rmf_pub_acquire, restricted to slots in [first_slot, end_slot). */
+int rmf_pub_acquire_range(rmf_pub *pub, uint32_t first_slot, uint32_t end_slot,
+                          uint32_t *generation);
+
+/* Acquires one specific slot if and only if no reader holds it and it is not
+ * currently RMF_DRAWING. Returns `slot` on success, or -1 if contended or out
+ * of range. */
+int rmf_pub_acquire_slot(rmf_pub *pub, int slot, uint32_t *generation);
+
+/* True when `slot` is currently held by any reader or RMF_DRAWING. */
+bool rmf_pub_slot_in_use(rmf_pub *pub, int slot);
+
 /* The frame in `slot` is drawn: send it to every reader. host_time is
  * mach_absolute_time() at drawing. */
 void rmf_pub_publish(rmf_pub *pub, uint32_t generation, int slot,

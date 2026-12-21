@@ -36,6 +36,13 @@ pub struct RmfFrameMsg {
 }
 
 #[repr(C)]
+pub struct GHScreenPresented {
+    pub stream: u64,
+    pub sequence: u64,
+    pub notify: unsafe extern "C" fn(*mut c_void, u64, u64, u64, c_double),
+}
+
+#[repr(C)]
 pub struct RmfSubCallbacks {
     pub ctx: *mut c_void,
     pub on_slots: Option<unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, *const IOSurfaceRef)>,
@@ -52,9 +59,25 @@ pub struct RmfCursorCallbacks {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GHDirectDisplayState {
+    pub fullscreen: bool,
+    pub metal_active: bool,
+    pub opaque: bool,
+    pub edr_active: bool,
+    pub scale_1to1: bool,
+    pub visible_overlays: u32,
+    pub drawables: u32,
+    pub vsync: bool,
+    pub metal_cursor: bool,
+    pub ready: bool,
+}
+
+#[repr(C)]
 pub struct GHScreenCallbacks {
     pub ctx: *mut c_void,
     pub on_mouse_move: Option<unsafe extern "C" fn(*mut c_void, c_double, c_double, c_double, c_double)>,
+    pub on_mouse_move_fast: Option<unsafe extern "C" fn(*mut c_void, c_double, c_double, c_double, c_double)>,
     pub on_mouse_button: Option<unsafe extern "C" fn(*mut c_void, c_int, bool)>,
     pub on_mouse_motion: Option<unsafe extern "C" fn(*mut c_void, c_double, c_double)>,
     pub on_scroll: Option<unsafe extern "C" fn(*mut c_void, c_double, c_double, bool, u32)>,
@@ -66,6 +89,7 @@ pub struct GHScreenCallbacks {
     pub on_toggle_pointer: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_pointer_inside: Option<unsafe extern "C" fn(*mut c_void, bool, c_double, c_double)>,
     pub on_live_resize: Option<unsafe extern "C" fn(*mut c_void, bool)>,
+    pub on_fullscreen_changed: Option<unsafe extern "C" fn(*mut c_void, bool)>,
     pub on_window_key_changed: Option<unsafe extern "C" fn(*mut c_void, bool)>,
     pub on_size_settled: Option<unsafe extern "C" fn(*mut c_void, c_double, c_double, c_int, c_double)>,
     pub on_drop_files: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
@@ -199,6 +223,23 @@ unsafe extern "C" {
         bgra_len: usize,
     );
     pub fn gh_screen_ui_make_first_responder(ui: GHScreenUIPtr, capture: bool);
+    pub fn gh_screen_ui_direct_display_state(
+        ui: GHScreenUIPtr,
+        pic_w: u32,
+        pic_h: u32,
+        out: *mut GHDirectDisplayState,
+    );
+    pub fn gh_screen_presenter_set_metal_cursor(ui: GHScreenUIPtr, enabled: bool);
+    pub fn gh_screen_presenter_set_cursor_glyph(
+        ui: GHScreenUIPtr,
+        width: u32,
+        height: u32,
+        hot_x: u32,
+        hot_y: u32,
+        bgra: *const u8,
+        len: usize,
+    );
+    pub fn gh_screen_presenter_set_cursor_state(ui: GHScreenUIPtr, x: i32, y: i32, shown: bool);
 
     pub fn gh_screen_detect_surface_format(surface: IOSurfaceRef) -> c_int;
     pub fn gh_screen_presenter_set_shared_event(
@@ -225,7 +266,7 @@ unsafe extern "C" {
         missing_event: *mut bool,
         host_time: u64,
         on_completed: Option<unsafe extern "C" fn(*mut c_void, u32, u32)>,
-        on_presented: Option<unsafe extern "C" fn(*mut c_void, u64, c_double)>,
+        on_presented: *const GHScreenPresented,
         cb_ctx: *mut c_void,
     ) -> bool;
 
@@ -278,6 +319,8 @@ unsafe extern "C" {
     pub fn gh_screen_receive_files(ui: GHScreenUIPtr, json: *const c_char, drag: u64) -> bool;
     #[cfg(test)]
     pub fn gh_screen_test_pasteboard() -> c_int;
+    #[cfg(test)]
+    pub fn gh_screen_test_fast_input() -> c_int;
     pub fn gh_screen_pasteboard_set_string(text: *const c_char) -> bool;
 
     pub fn guesthouse_agent_socket_path() -> *mut c_char;

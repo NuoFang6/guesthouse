@@ -1,28 +1,28 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
-//! The QMP socket that input goes to. A thread of its own connects, does the handshake and
-//! writes the commands, so the window never waits on QEMU: a hung guest cannot freeze it.
+//! Input delivery to QEMU: fast zero-JSON shared-memory binary ring (`guesthouse-input-ring`)
+//! when `<run_dir>/input.ring` is available, with automatic fallback to the QMP socket
+//! (`input.sock`) for older QEMU builds, Windows guests, and remote/QMP-only setups.
 //!
-//! Commands sent while the handshake runs wait for it; commands sent while there is no QEMU
-//! are dropped, since old input means nothing later. The thread tries again every second.
-//!
-//! A machine with a mouse beside its tablet has two devices that take buttons, and QEMU gives a
-//! button to the one it has first. The thread asks QEMU for its pointers when it connects
-//! (`query-mice`) and puts first the one the window points with (`mouse_set`, through the human
-//! monitor, as the Linux host does). It says so again every second: a guest's driver puts its
-//! own device first when it starts, and that can be at any time. A machine with no mouse is left
-//! as it is. So is one on a QEMU built without the human monitor, which answers the first
-//! `mouse_set` with an error: its buttons go to the device its guest started last.
+//! When the binary ring is attached, events are written directly into shared memory using a
+//! lock-free SPSC ring with Dekker wake suppression: zero JSON formatting, zero per-event QMP
+//! allocations, and no 1-second `mouse_set` HMP polling timer. When absent, a dedicated thread
+//! connects to the QMP socket, negotiates `query-mice`, and writes coalesced commands without
+//! ever blocking the window.
 
-use crate::input::Pointer;
+use crate::input::{self, Button, Pointer};
+use crate::input_ring::{
+    self, InputRingWriter, KOSM_INPUT_WHEEL_HORIZONTAL, KOSM_INPUT_WHEEL_VERTICAL, RingEvent,
+};
+use crate::scroll::Notches;
 use guesthouse_basics::capped_line::read_capped_line;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,7 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) const CAPABILITIES: &str = "{\"execute\":\"qmp_capabilities\"}\r\n";
 const QUERY_MICE: &str = "{\"execute\":\"query-mice\"}\r\n";
-/// How often QEMU is told again which pointer is first.
+/// How often QEMU is told again which pointer is first (QMP fallback only).
 const POINT_AGAIN: Duration = Duration::from_secs(1);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -58,9 +58,18 @@ struct Mice {
 
 impl Mice {
     /// From the list `query-mice` returns. `None` unless the machine has both.
+    /// Prefers VirtIO devices when both VirtIO and USB HID are listed.
     fn from_list(list: &Value) -> Option<Mice> {
+        let entries = list.as_array()?;
         let index = |pointer: Pointer| {
-            list.as_array()?.iter().find(|mouse| mouse["name"] == pointer.name())?["index"].as_u64()
+            for wanted in pointer.names() {
+                if let Some(id) =
+                    entries.iter().find(|m| m["name"] == *wanted).and_then(|m| m["index"].as_u64())
+                {
+                    return Some(id);
+                }
+            }
+            None
         };
         Some(Mice { tablet: index(Pointer::Tablet)?, mouse: index(Pointer::Mouse)?, settable: true })
     }
@@ -79,55 +88,258 @@ impl Mice {
     }
 }
 
+struct SharedRing {
+    active: AtomicBool,
+    has_mouse: AtomicBool,
+    wanted_pointer: AtomicU8,
+    writer: Mutex<Option<InputRingWriter>>,
+}
+
+impl SharedRing {
+    fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            has_mouse: AtomicBool::new(false),
+            wanted_pointer: AtomicU8::new(0),
+            writer: Mutex::new(None),
+        }
+    }
+
+    fn pointer_to_u8(p: Pointer) -> u8 {
+        match p {
+            Pointer::Tablet => 0,
+            Pointer::Mouse => 1,
+        }
+    }
+
+    fn wanted(&self) -> Pointer {
+        if self.wanted_pointer.load(Ordering::Acquire) != 0 { Pointer::Mouse } else { Pointer::Tablet }
+    }
+
+    fn try_attach(&self, ring_path: &Path) -> bool {
+        let Ok(mut writer) = InputRingWriter::open(ring_path) else {
+            return false;
+        };
+        let mouse = writer.has_mouse();
+        let wanted = self.wanted();
+        if wanted != Pointer::default() {
+            let _ = writer.push(RingEvent::pointer_target(wanted == Pointer::Mouse));
+        }
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(writer);
+        self.has_mouse.store(mouse, Ordering::Release);
+        self.active.store(true, Ordering::Release);
+        true
+    }
+
+    fn refresh_or_detach(&self) -> bool {
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(writer) = guard.as_ref() else {
+            self.active.store(false, Ordering::Release);
+            return false;
+        };
+        if !writer.is_alive() {
+            *guard = None;
+            self.active.store(false, Ordering::Release);
+            self.has_mouse.store(false, Ordering::Release);
+            return false;
+        }
+        self.has_mouse.store(writer.has_mouse(), Ordering::Release);
+        true
+    }
+
+    /// Writes `events` directly to the shared-memory ring if attached and healthy.
+    /// Returns `true` when delivered via the ring, or `false` to fall back to QMP.
+    fn try_push(&self, events: &[RingEvent]) -> bool {
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(writer) = guard.as_mut() else {
+            self.active.store(false, Ordering::Release);
+            return false;
+        };
+        match writer.push_batch(events) {
+            Ok(_) => true,
+            Err(_) => {
+                *guard = None;
+                self.active.store(false, Ordering::Release);
+                self.has_mouse.store(false, Ordering::Release);
+                false
+            }
+        }
+    }
+}
+
 /// The sending end. Dropping it lets the thread write what is queued and close the socket.
 pub struct Link {
     sender: Sender<Message>,
     has_mouse: Arc<AtomicBool>,
+    ring: Arc<SharedRing>,
 }
 
 impl Link {
     pub fn open(path: PathBuf) -> Link {
+        let ring_path = input_ring::ring_path_for_qmp(&path);
+        Self::open_with_ring(path, ring_path)
+    }
+
+    pub fn open_with_ring(path: PathBuf, ring_path: Option<PathBuf>) -> Link {
         let (sender, receiver) = mpsc::channel();
         let has_mouse = Arc::new(AtomicBool::new(false));
-        let on_thread = has_mouse.clone();
+        let ring = Arc::new(SharedRing::new());
+        if let Some(rp) = ring_path.as_deref() {
+            let _ = ring.try_attach(rp);
+        }
+        let on_thread_mouse = has_mouse.clone();
+        let on_thread_ring = ring.clone();
         thread::Builder::new()
             .name("guesthouse-qmp".into())
-            .spawn(move || run(&path, &receiver, &on_thread))
+            .spawn(move || run(&path, ring_path.as_deref(), &receiver, &on_thread_mouse, &on_thread_ring))
             .expect("a thread for the QMP socket");
-        Link { sender, has_mouse }
+        Link { sender, has_mouse, ring }
+    }
+
+    /// True while input is travelling over the binary shared-memory ring instead of QMP JSON.
+    pub fn using_ring(&self) -> bool {
+        self.ring.active.load(Ordering::Acquire)
     }
 
     pub fn send(&self, command: String) {
-        // Fails only once the thread has stopped, when there is nothing left to tell.
+        // Legacy raw QMP line: fails only once the thread has stopped.
         let _ = self.sender.send(Message::Command(command));
     }
 
-    /// Queues an absolute tablet position command, coalescing with any un-flushed pointer move.
+    /// Queues an absolute tablet position command (legacy QMP string API).
     pub fn send_pointer(&self, command: String) {
         let _ = self.sender.send(Message::Pointer(command));
     }
 
-    /// Queues a relative mouse motion delta, summing with any un-flushed relative motion.
+    /// Sends an absolute tablet position `(x, y)` in `[0..32767]`, directly via the binary ring
+    /// when active or coalesced over QMP otherwise.
+    pub fn send_abs(&self, x: u32, y: u32) {
+        if self.ring.try_push(&[RingEvent::abs_xy(x, y)]) {
+            return;
+        }
+        let _ = self.sender.send(Message::Pointer(input::abs_command(x, y)));
+    }
+
+    /// Sends a relative mouse motion delta `(dx, dy)`, directly via the binary ring when active
+    /// or summed and flushed over QMP otherwise.
     pub fn send_motion(&self, dx: i64, dy: i64) {
-        if dx != 0 || dy != 0 {
-            let _ = self.sender.send(Message::Motion(dx, dy));
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let dx32 = dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let dy32 = dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        if self.ring.try_push(&[RingEvent::rel_xy(dx32, dy32)]) {
+            return;
+        }
+        let _ = self.sender.send(Message::Motion(dx, dy));
+    }
+
+    /// Sends a single button press/release directly via the binary ring or QMP fallback.
+    pub fn send_button(&self, button: Button, down: bool) {
+        if self.ring.try_push(&[RingEvent::button(button.ring_code(), down, true)]) {
+            return;
+        }
+        let _ = self.sender.send(Message::Command(input::button_command(button, down)));
+    }
+
+    /// Sends scroll wheel notches directly via the binary ring or QMP fallback.
+    pub fn send_wheel(&self, notches: Notches) {
+        if notches.up == 0 && notches.left == 0 {
+            return;
+        }
+        if self.ring.active.load(Ordering::Acquire) {
+            let mut batch = [RingEvent::default(); 2];
+            let mut n = 0usize;
+            if notches.up != 0 {
+                batch[n] = RingEvent::wheel(KOSM_INPUT_WHEEL_VERTICAL, notches.up);
+                n += 1;
+            }
+            if notches.left != 0 {
+                // `Notches.left > 0` means wheel-left; ring horizontal axis uses + = right, - = left.
+                batch[n] = RingEvent::wheel(KOSM_INPUT_WHEEL_HORIZONTAL, notches.left.saturating_neg());
+                n += 1;
+            }
+            if self.ring.try_push(&batch[..n]) {
+                return;
+            }
+        }
+        if let Some(cmd) = input::wheel_command(notches) {
+            let _ = self.sender.send(Message::Command(cmd));
         }
     }
 
-    /// Whether the QEMU on the socket has said its machine has a mouse beside the tablet. False
-    /// while there is no QEMU, and for a machine started without one.
+    /// Sends a single key press/release directly via the binary ring or QMP fallback.
+    pub fn send_key(&self, qcode: &'static str, linux_code: u16, down: bool) {
+        if self.ring.try_push(&[RingEvent::key(linux_code, down, true)]) {
+            return;
+        }
+        let _ = self.sender.send(Message::Command(input::key_command(qcode, down)));
+    }
+
+    /// Sends a press+release tap (e.g. Caps Lock) directly via the binary ring or QMP fallback.
+    pub fn send_key_tap(&self, qcode: &'static str, linux_code: u16) {
+        if self
+            .ring
+            .try_push(&[RingEvent::key(linux_code, true, true), RingEvent::key(linux_code, false, true)])
+        {
+            return;
+        }
+        let _ = self.sender.send(Message::Command(input::key_tap_command(qcode)));
+    }
+
+    /// Releases every held key and button in one batch via the binary ring or QMP fallback.
+    pub fn send_release_all(&self, keys: &[(&'static str, u16)], buttons: &[Button]) {
+        if keys.is_empty() && buttons.is_empty() {
+            return;
+        }
+        if self.ring.active.load(Ordering::Acquire) {
+            let total = keys.len() + buttons.len();
+            let mut batch = Vec::with_capacity(total);
+            for &(_, linux) in keys {
+                batch.push(RingEvent::key(linux, false, false));
+            }
+            for &b in buttons {
+                batch.push(RingEvent::button(b.ring_code(), false, false));
+            }
+            if let Some(last) = batch.last_mut() {
+                last.flags |= input_ring::KOSM_INPUT_FLAG_SYNC;
+            }
+            if self.ring.try_push(&batch) {
+                return;
+            }
+        }
+        if let Some(cmd) = input::release_command(keys, buttons) {
+            let _ = self.sender.send(Message::Command(cmd));
+        }
+    }
+
+    /// Whether the QEMU on the socket or ring has said its machine has a mouse beside the tablet.
     pub fn has_mouse(&self) -> bool {
+        if self.ring.active.load(Ordering::Acquire) {
+            return self.ring.has_mouse.load(Ordering::Acquire);
+        }
         self.has_mouse.load(Ordering::Relaxed)
     }
 
     /// Which pointer buttons and the wheel go to from here on, after what was sent before.
     pub fn point_with(&self, pointer: Pointer) {
+        self.ring.wanted_pointer.store(SharedRing::pointer_to_u8(pointer), Ordering::Release);
+        if self.ring.try_push(&[RingEvent::pointer_target(pointer == Pointer::Mouse)]) {
+            return;
+        }
         let _ = self.sender.send(Message::PointWith(pointer));
     }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
+        if self.ring.active.load(Ordering::Acquire) && self.ring.wanted() != Pointer::default() {
+            let _ = self.ring.try_push(&[RingEvent::pointer_target(false)]);
+        }
         let _ = self.sender.send(Message::Close);
     }
 }
@@ -204,10 +416,16 @@ impl Batcher {
     }
 }
 
-fn run(path: &Path, receiver: &Receiver<Message>, has_mouse: &AtomicBool) {
+fn run(
+    path: &Path,
+    ring_path: Option<&Path>,
+    receiver: &Receiver<Message>,
+    has_mouse: &AtomicBool,
+    ring: &SharedRing,
+) {
     let mut socket: Option<(UnixStream, Option<Mice>)> = None;
     let mut next_try = Instant::now();
-    // The pointer that is to be first, and when QEMU is next told so.
+    // The pointer that is to be first, and when QEMU is next told so (QMP fallback only).
     let mut pointer = Pointer::default();
     let mut next_point = Instant::now();
     // The last failure told, so a missing socket is reported once, not every second.
@@ -222,7 +440,47 @@ fn run(path: &Path, receiver: &Receiver<Message>, has_mouse: &AtomicBool) {
         *next_try = Instant::now() + RETRY;
     };
     loop {
+        if let Some(rp) = ring_path {
+            if ring.active.load(Ordering::Acquire) {
+                if ring.refresh_or_detach() {
+                    // While the binary ring is live, skip QMP connection and 1s mouse_set polling.
+                    if socket.is_some() {
+                        hang_up(socket.take());
+                        has_mouse.store(false, Ordering::Relaxed);
+                    }
+                    match receiver.recv_timeout(RETRY) {
+                        Ok(Message::Close) | Err(RecvTimeoutError::Disconnected) => return,
+                        Ok(Message::PointWith(wanted)) => {
+                            pointer = wanted;
+                            let _ = ring.try_push(&[RingEvent::pointer_target(wanted == Pointer::Mouse)]);
+                        }
+                        Ok(Message::Command(_) | Message::Pointer(_) | Message::Motion(..))
+                        | Err(RecvTimeoutError::Timeout) => {}
+                    }
+                    continue;
+                }
+            } else if Instant::now() >= next_try && ring.try_attach(rp) {
+                hang_up(socket.take());
+                continue;
+            }
+        }
+
         if socket.is_none() && Instant::now() >= next_try {
+            let native_vmm = path
+                .parent()
+                .is_some_and(|dir| crate::vmm::detect_kind(dir) == crate::vmm::VmmKind::GuesthouseVmm);
+            if native_vmm {
+                // Native `guesthouse-vmm` delivers input over `<run_dir>/kosm-input.shm` rather
+                // than a QEMU `input.sock` QMP monitor; wait briefly and retry ring attachment.
+                next_try = Instant::now() + Duration::from_millis(100);
+                match receiver.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Message::Close) | Err(RecvTimeoutError::Disconnected) => return,
+                    Ok(Message::PointWith(wanted)) => pointer = wanted,
+                    Ok(Message::Command(_) | Message::Pointer(_) | Message::Motion(..))
+                    | Err(RecvTimeoutError::Timeout) => {}
+                }
+                continue;
+            }
             match connect(path) {
                 Ok((stream, mice)) => {
                     has_mouse.store(mice.is_some(), Ordering::Relaxed);
@@ -385,6 +643,11 @@ pub(crate) fn refused(why: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input_ring::test_support::FakeRingServer;
+    use crate::input_ring::{
+        KIND_ABS_XY, KIND_BTN, KIND_KEY, KIND_POINTER_TARGET, KIND_REL_XY, KIND_WHEEL, KOSM_INPUT_CAP_KBD,
+        KOSM_INPUT_CAP_MOUSE, KOSM_INPUT_CAP_TABLET, KOSM_INPUT_CAP_VIRTIO,
+    };
 
     #[test]
     fn a_machine_s_pointers_are_found_by_qemu_s_names_and_only_when_it_has_both() {
@@ -400,6 +663,16 @@ mod tests {
         assert_eq!(command["execute"], "human-monitor-command");
         assert_eq!(command["arguments"]["command-line"], "mouse_set 4");
         assert!(mice.point_with(Pointer::Tablet).contains("mouse_set 3"));
+
+        // VirtIO pointer devices are recognized and preferred over USB HID.
+        let virtio = json!([
+            { "name": "QEMU HID Mouse", "index": 4 },
+            { "name": "QEMU HID Tablet", "index": 3 },
+            { "name": "QEMU Virtio Mouse", "index": 6 },
+            { "name": "QEMU Virtio Tablet", "index": 5 },
+        ]);
+        assert_eq!(Mice::from_list(&virtio), Some(Mice { tablet: 5, mouse: 6, settable: true }));
+
         let tablet_only = json!([{ "name": "QEMU HID Tablet", "index": 2 }]);
         assert_eq!(Mice::from_list(&tablet_only), None);
         assert_eq!(Mice::from_list(&json!({})), None);
@@ -463,5 +736,56 @@ mod tests {
         let rel: Value = serde_json::from_str(lines[2]).unwrap();
         assert_eq!(rel["arguments"]["events"][0]["data"]["value"], 2);
         assert_eq!(rel["arguments"]["events"][1]["data"]["value"], -1);
+    }
+
+    #[test]
+    fn binary_ring_delivers_all_event_kinds_directly_without_qmp_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let qmp_path = dir.path().join("input.sock");
+        let ring_path = dir.path().join("input.ring");
+        let server = FakeRingServer::create(
+            ring_path.clone(),
+            256,
+            KOSM_INPUT_CAP_MOUSE | KOSM_INPUT_CAP_TABLET | KOSM_INPUT_CAP_KBD | KOSM_INPUT_CAP_VIRTIO,
+        )
+        .unwrap();
+
+        let link = Link::open(qmp_path);
+        assert!(link.using_ring());
+        assert!(link.has_mouse());
+
+        link.send_abs(16384, 8192);
+        link.send_button(Button::Left, true);
+        link.point_with(Pointer::Mouse);
+        link.send_motion(12, -7);
+        link.send_wheel(Notches { up: 2, left: 1 });
+        link.send_key("a", 30, true);
+        link.send_release_all(&[("a", 30)], &[Button::Left]);
+        drop(link);
+
+        let evs = server.drain(100);
+        let kinds: Vec<u8> = evs.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                KIND_ABS_XY,
+                KIND_BTN,
+                KIND_POINTER_TARGET,
+                KIND_REL_XY,
+                KIND_WHEEL,
+                KIND_WHEEL,
+                KIND_KEY,
+                KIND_KEY,
+                KIND_BTN,
+                KIND_POINTER_TARGET, // Drop resets pointer target back to tablet
+            ]
+        );
+        assert_eq!((evs[0].code, evs[0].value), (16384, 8192));
+        assert_eq!((evs[3].code as i32, evs[3].value), (12, -7));
+        assert_eq!((evs[4].code, evs[4].value), (KOSM_INPUT_WHEEL_VERTICAL, 2));
+        assert_eq!((evs[5].code, evs[5].value), (KOSM_INPUT_WHEEL_HORIZONTAL, -1));
+        assert_eq!((evs[6].code, evs[6].value), (30, 1));
+        assert_eq!((evs[7].code, evs[7].value), (30, 0));
+        assert_eq!(evs[9].code, input_ring::KOSM_INPUT_POINTER_TABLET);
     }
 }

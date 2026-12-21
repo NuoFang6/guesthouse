@@ -13,35 +13,55 @@ unsafe extern "C" {
 }
 
 /// As in guesthouse_vdec.m, the last path wins and --socket takes even a name starting with '-'.
+/// Optional --vdec-service names the VM-scoped pvg-host Mach port for zero-copy IOSurface handoff.
 #[cfg(target_os = "macos")]
-fn socket(args: &[CString]) -> Option<&OsStr> {
+fn parse_args(args: &[CString]) -> (Option<&OsStr>, Option<&str>) {
     let mut path = None;
+    let mut service: Option<&str> = None;
     let mut remaining = args.iter().skip(1);
     while let Some(arg) = remaining.next() {
         if arg.as_c_str() == c"--socket" {
             if let Some(value) = remaining.next() {
                 path = Some(value);
             }
+        } else if arg.as_c_str() == c"--vdec-service" {
+            if let Some(value) = remaining.next()
+                && let Ok(text) = value.to_str()
+                && !text.is_empty()
+                && text.len() < 128
+                && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            {
+                service = Some(text);
+            }
         } else if !arg.as_bytes().starts_with(b"-") {
             path = Some(arg);
         }
     }
-    let bytes = path?.as_bytes();
+    let Some(path) = path else {
+        return (None, service);
+    };
+    let bytes = path.as_bytes();
     const CAPACITY: usize =
         size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path);
-    (bytes.len() < CAPACITY).then(|| OsStr::from_bytes(bytes))
+    ((bytes.len() < CAPACITY).then(|| OsStr::from_bytes(bytes)), service)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn socket(args: &[CString]) -> Option<&OsStr> {
+    parse_args(args).0
 }
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     let args: Vec<_> =
         std::env::args_os().map(|arg| CString::new(arg.as_bytes()).expect("no zero byte in argv")).collect();
-    if let Some(path) = socket(&args) {
+    let (sock, service) = parse_args(&args);
+    if let Some(path) = sock {
         // IOSurface assumes the main bundle exists. Let CoreFoundation find it while it can
         // still read the executable's folder, even when running a build under the home folder.
         // SAFETY: the bundle belongs to CoreFoundation and we keep no reference to it.
         unsafe { CFBundleGetMainBundle() };
-        guesthouse_helper_mac::jail::decode(std::path::Path::new(path));
+        guesthouse_helper_mac::jail::decode_with_service(std::path::Path::new(path), service);
     }
     // Leave the usage line and its exit code to the same entry as the standalone decoder.
     let mut argv: Vec<_> = args.iter().map(|arg| arg.as_ptr()).collect();

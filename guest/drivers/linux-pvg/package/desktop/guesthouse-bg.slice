@@ -1,0 +1,7 @@
+[Unit]
+Description=Guesthouse background housekeeping slice (non-GPU)
+Documentation=man:systemd.slice(5)
+Before=slices.target
+
+[Slice]
+CPUWeight=50

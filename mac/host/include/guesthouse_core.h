@@ -337,6 +337,14 @@ GuesthouseAgent *guesthouse_agent_new(bool signed_build);
 /* Delivers an IOKit system power message. The core acknowledges sleep on root with token. */
 void guesthouse_agent_power(const GuesthouseAgent *agent, uint32_t message, uint32_t root, intptr_t token);
 
+/* macOS memory-pressure levels delivered to guesthouse_agent_memory_pressure. */
+#define GUESTHOUSE_MEMORY_PRESSURE_WARNING  1u
+#define GUESTHOUSE_MEMORY_PRESSURE_CRITICAL 2u
+
+/* Delivers a macOS memory-pressure notification (WARNING=1, CRITICAL=2). Never blocks the caller:
+ * dispatches guest cache trimming asynchronously to running Linux VMs with memory_give_back. */
+void guesthouse_agent_memory_pressure(const GuesthouseAgent *agent, uint32_t level);
+
 /* Answers one request line with one answer line. */
 char *guesthouse_agent_handle(const GuesthouseAgent *agent, const char *line);
 

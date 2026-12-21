@@ -50,16 +50,32 @@ pub enum Otherwise {
 pub enum Access {
     /// Connect to a Unix socket at this path.
     Connect,
+    /// Bind a local Unix socket at this path.
+    BindUnix,
+    /// Accept inbound connections on a local Unix socket at this path.
+    AcceptUnix,
+    /// Execute the single binary at this path (`process-exec`).
+    Exec,
+    /// Map executable code pages from this binary or library path (`file-map-executable`).
+    MapExecutable,
     /// Every kind of reading, extended attributes included.
     AnyRead,
     /// Read files and their metadata, and list folders.
     Read,
+    /// Read a path's own metadata (`stat`/`lstat`) without reading contents or listing folders.
+    Stat,
     /// Write files, make them, and remove or rename them: not their metadata.
     Change,
+    /// Create or write file contents without unlinking.
+    WriteFile,
+    /// Change POSIX file or socket mode bits (`chmod`/`fchmod`).
+    WriteMode,
     /// Remove a file and nothing else.
     Unlink,
     /// Every kind of writing, metadata included.
     AnyWrite,
+    /// Issue sandbox extensions for this path (needed by Metal 4's XPC compiler cache).
+    IssueExtension,
     /// A file's access control list, flags, owner, extended attributes and set-id bits.
     Metadata,
 }
@@ -68,11 +84,19 @@ impl Access {
     fn operations(self) -> &'static str {
         match self {
             Self::Connect => "network-outbound",
+            Self::BindUnix => "network-bind",
+            Self::AcceptUnix => "network-inbound",
+            Self::Exec => "process-exec",
+            Self::MapExecutable => "file-map-executable",
             Self::AnyRead => "file-read*",
             Self::Read => "file-read-data file-read-metadata",
+            Self::Stat => "file-read-metadata",
             Self::Change => "file-write-data file-write-create file-write-unlink",
+            Self::WriteFile => "file-write-data file-write-create",
+            Self::WriteMode => "file-write-mode",
             Self::Unlink => "file-write-unlink",
             Self::AnyWrite => "file-write*",
+            Self::IssueExtension => "file-issue-extension",
             Self::Metadata => {
                 "file-write-acl file-write-flags file-write-owner file-write-xattr file-write-setugid"
             }
@@ -154,6 +178,30 @@ pub struct Plan {
     pub others: bool,
     /// The system video decoder XPC service and its IOSurface clients.
     pub video_decode: bool,
+    /// Apple Silicon Metal GPU, IOSurface, and shader compilation services.
+    pub metal: bool,
+    /// macOS CoreAudio / AudioToolbox playback services (`AudioComponentRegistrar`, `audiohald`,
+    /// `coreaudiod`), `AudioIO*` POSIX shared memory, and system audio frameworks/components.
+    pub audio: bool,
+    /// Out-of-process NAT helper profile hooks: replaces bare `(allow network*)` with strict
+    /// outbound-only IP networking (plus UDP `recvfrom` with `network-bind` denied), restricts
+    /// `AF_UNIX` sockets to explicit [`Access::Connect`] rules, and permits `/etc/resolv.conf`
+    /// symlink traversal and `net.routetable.` interface enumeration (`getifaddrs`).
+    pub net_helper: bool,
+    /// When [`Self::net_helper`] is enabled, allows outbound IP traffic to host loopback
+    /// (`127.0.0.1` / `::1`). Defaults to `false` (kernel-enforced loopback denial).
+    pub net_helper_allow_loopback: bool,
+    /// When [`Self::net_helper`] is enabled and [`Self::net_helper_allow_loopback`] is `false`,
+    /// allows outbound IP traffic strictly to host loopback port 53 (`127.0.0.1:53` / `[::1]:53`)
+    /// so macOS hosts with a local loopback DNS stub resolver still resolve queries.
+    pub net_helper_allow_loopback_dns: bool,
+    /// Pre-bound local UDP `hostfwd` ports permitted to send loopback replies when
+    /// [`Self::net_helper`] is enabled and [`Self::net_helper_allow_loopback`] is `false`.
+    pub net_helper_udp_hostfwd_ports: Vec<u16>,
+    /// Virtual TPM 2.0 (`swtpm`) runtime hooks: read/map Apple system libraries (`/usr/lib`,
+    /// `/System/Library`), `/dev/null` + `/dev/urandom` + `/dev/random` entropy, minimal
+    /// `sysctl-read` for `dyld`/`libcrypto`, and self-signals, with zero IP networking.
+    pub swtpm: bool,
     pub services: Services,
 }
 
@@ -167,8 +215,26 @@ impl Plan {
             programs: false,
             others: false,
             video_decode: false,
+            metal: false,
+            audio: false,
+            net_helper: false,
+            net_helper_allow_loopback: false,
+            net_helper_allow_loopback_dns: false,
+            net_helper_udp_hostfwd_ports: Vec::new(),
+            swtpm: false,
             services: Services::None,
         }
+    }
+
+    /// Exempts specific pre-bound local UDP `hostfwd` ports so replies to localhost clients
+    /// succeed when `net_helper_allow_loopback` is `false` (while `network-bind` stays denied).
+    pub fn with_net_helper_udp_hostfwd_ports(mut self, ports: &[u16]) -> Self {
+        for &port in ports {
+            if port != 0 && !self.net_helper_udp_hostfwd_ports.contains(&port) {
+                self.net_helper_udp_hostfwd_ports.push(port);
+            }
+        }
+        self
     }
 
     /// The profile's text and its parameters, with the paths as they are written here.
@@ -176,8 +242,41 @@ impl Plan {
         let mut profile = Profile { text: String::from("(version 1)\n"), parameters: Vec::new() };
         let refused = self.otherwise == Otherwise::Refused;
         profile.line(if refused { "(deny default)" } else { "(allow default)" });
-        // A path rule may let a client connect to one socket within a general network refusal.
-        if self.network == refused {
+        if self.net_helper {
+            // Strict outbound IP networking without `(allow network*)`:
+            // - Allow outbound IPv4/IPv6 TCP/UDP/ICMP explicitly via `ip4` + `ip6` (avoiding
+            //   generic `(remote ip "*:*")`, whose SBPL decision tree interacts poorly with
+            //   subsequent `localhost:*` + `unix-socket` denies in macOS 27.3 `libsandbox`);
+            // - Allow `network-inbound` only on UDP so unbound NAT sockets and pre-bound UDP
+            //   `hostfwd` sockets can `recvfrom()`, immediately followed by `(deny network-bind)`
+            //   so no new TCP/UDP/Unix listener can ever be bound inside the sandbox.
+            profile.line(r#"(allow network-outbound (remote ip4 "*:*") (remote ip6 "*:*"))"#);
+            profile.line(r#"(allow network-inbound (local udp "*:*"))"#);
+            profile.line("(deny network-bind)");
+            if !self.net_helper_allow_loopback {
+                profile
+                    .line(r#"(deny network-outbound (remote ip4 "localhost:*") (remote ip6 "localhost:*"))"#);
+                if self.net_helper_allow_loopback_dns {
+                    profile.line(
+                        r#"(allow network-outbound (remote ip4 "localhost:53") (remote ip6 "localhost:53"))"#,
+                    );
+                }
+                for &port in &self.net_helper_udp_hostfwd_ports {
+                    if port != 0 {
+                        profile.line(&format!(
+                            r#"(allow network-outbound (require-all (local udp "localhost:{port}") (remote ip4 "localhost:*")))"#
+                        ));
+                    }
+                }
+            }
+            profile.line("(deny network-outbound (remote unix-socket))");
+            profile.line("(deny network-bind (local unix-socket))");
+            profile.line("(deny network-inbound (local unix-socket))");
+            profile
+                .line(r#"(allow file-read-metadata (literal "/etc") (literal "/private/etc/resolv.conf"))"#);
+            profile.line(r#"(allow sysctl-read (sysctl-name-prefix "net.routetable."))"#);
+        } else if self.network == refused {
+            // A path rule may let a client connect to one socket within a general network refusal.
             profile.line(if self.network { "(allow network*)" } else { "(deny network*)" });
         }
         for rule in &self.rules {
@@ -193,6 +292,12 @@ impl Plan {
                     let name = profile.parameter("PATH", path.as_os_str().as_bytes());
                     format!(" (require-all (subpath {name}) (require-not (literal {name})))")
                 }
+            };
+            let filter = match rule.access {
+                Access::BindUnix | Access::AcceptUnix if !filter.is_empty() => {
+                    format!(" (local unix-socket{filter})")
+                }
+                _ => filter,
             };
             let verb = if rule.allow { "allow" } else { "deny" };
             profile.line(&format!("({verb} {}{filter})", rule.access.operations()));
@@ -219,6 +324,37 @@ impl Plan {
             profile.line(r#"(allow iokit-open-user-client (iokit-user-client-class "IOSurfaceRootUserClient" "IOSurfaceSendRight"))"#);
             profile.line(r#"(allow sysctl-read (sysctl-name "kern.hv_vmm_present"))"#);
             profile.line(r#"(allow file-read-metadata (literal "/var") (literal "/tmp"))"#);
+        }
+        if self.metal {
+            profile.line(r#"(allow mach-lookup (xpc-service-name "com.apple.MTLCompilerService") (global-name "com.apple.MTLCompilerService") (global-name "com.apple.bsd.dirhelper"))"#);
+            profile.line(r#"(allow iokit-open-service (iokit-registry-entry-class "IOSurfaceRoot" "IOAccelerator") (iokit-registry-entry-class-prefix "AGXAccelerator"))"#);
+            profile.line(r#"(allow iokit-open-user-client (iokit-connection "IOAccelerator") (iokit-user-client-class "AGXDeviceUserClient" "AGXCommandQueue" "AGXDevice" "AGXSharedUserClient" "IOGPUDeviceUserClient" "IOSurfaceRootUserClient" "IOSurfaceSendRight" "IOSurfaceAcceleratorClient"))"#);
+            profile.line(r#"(allow iokit-get-properties)"#);
+            profile.line(r#"(allow system-info (info-type "vfs.disk-space"))"#);
+            profile.line(r#"(allow file-map-executable (subpath "/System/Library/Extensions") (subpath "/System/Library/Frameworks") (subpath "/System/Library/PrivateFrameworks") (subpath "/usr/lib"))"#);
+            profile.line(r#"(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.") (sysctl-name "kern.osversion" "kern.osrelease" "kern.ostype" "kern.osproductversion" "kern.hv_vmm_present" "kern.ncpu" "kern.physicalcpu" "kern.logicalcpu" "kern.maxfilesperproc" "kern.bootargs" "vm.pagesize"))"#);
+            profile.line(r#"(allow file-read-metadata (literal "/var") (literal "/tmp") (literal "/private") (literal "/private/var") (literal "/private/tmp"))"#);
+            profile.line(r#"(allow file-read* file-write-data (literal "/dev/null") (literal "/dev/zero"))"#);
+            profile.line(r#"(allow file-read* (literal "/dev/urandom") (literal "/dev/random"))"#);
+        }
+        if self.audio {
+            profile.line(r#"(allow mach-lookup (global-name "com.apple.audio.AudioComponentRegistrar") (global-name "com.apple.audio.audiohald") (global-name "com.apple.audio.coreaudiod"))"#);
+            profile.line(r#"(allow ipc-posix-shm-read-data ipc-posix-shm-write-data ipc-posix-shm-read-metadata (ipc-posix-name-prefix "AudioIO"))"#);
+            profile.line(r#"(allow file-read* (subpath "/System/Library/Components") (subpath "/System/Library/Frameworks") (subpath "/System/Library/PrivateFrameworks") (subpath "/System/Library/Audio") (subpath "/usr/lib") (subpath "/Library/Audio/Plug-Ins/HAL"))"#);
+            profile.line(r#"(allow file-map-executable (subpath "/System/Library/Components") (subpath "/System/Library/Frameworks") (subpath "/System/Library/PrivateFrameworks") (subpath "/System/Library/Audio") (subpath "/usr/lib") (subpath "/Library/Audio/Plug-Ins/HAL"))"#);
+        }
+        if self.swtpm {
+            // Minimal dyld + Cryptex shared-cache bootstrap for a single `execv` inside `(deny default)`:
+            // `libignition` opens `"/"` as an `openat(2)` root to locate the OS Cryptex dyld cache.
+            profile.line(r#"(allow file-read-data file-read-metadata (literal "/") (literal "/System") (literal "/System/Cryptexes") (literal "/System/Volumes") (literal "/System/Volumes/Preboot") (literal "/System/Volumes/Preboot/Cryptexes"))"#);
+            profile.line(r#"(allow file-read* (subpath "/System/Library") (subpath "/usr/lib") (subpath "/System/Cryptexes/OS") (subpath "/System/Volumes/Preboot/Cryptexes/OS"))"#);
+            profile.line(r#"(allow file-map-executable (subpath "/System/Library") (subpath "/usr/lib") (subpath "/System/Cryptexes/OS") (subpath "/System/Volumes/Preboot/Cryptexes/OS"))"#);
+            profile.line(r#"(allow file-read* file-write-data (literal "/dev/null"))"#);
+            profile.line(r#"(allow file-read* (literal "/dev/urandom") (literal "/dev/random"))"#);
+            profile.line(r#"(allow file-read-metadata (literal "/var") (literal "/tmp") (literal "/private") (literal "/private/var") (literal "/private/tmp"))"#);
+            profile.line(r#"(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name "kern.osversion" "kern.osrelease" "kern.ostype" "kern.osproductversion" "kern.ncpu" "kern.physicalcpu" "kern.logicalcpu" "kern.maxfilesperproc" "kern.bootargs" "kern.boottime" "security.mac.lockdown_mode_state" "vm.pagesize"))"#);
+            profile.line("(allow signal (target self))");
+            profile.line("(allow process-info* (target self))");
         }
         match &self.services {
             Services::Any if refused => profile.line("(allow mach-lookup)"),

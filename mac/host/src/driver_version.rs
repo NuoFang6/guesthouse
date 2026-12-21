@@ -58,8 +58,14 @@ pub fn record_reported(machine_folder: &Path, version: &str) -> Result<(), Strin
     if !is_version(version) {
         return Err(format!("{version} is not a version (three numbers)."));
     }
-    fs::write(machine_folder.join(REPORTED_FILE), format!("{}\n", version.trim()))
-        .map_err(|e| format!("Cannot keep the driver's version: {e}"))
+    let trimmed = version.trim();
+    fs::write(machine_folder.join(REPORTED_FILE), format!("{trimmed}\n"))
+        .map_err(|e| format!("Cannot keep the driver's version: {e}"))?;
+    if !newer(crate::vmm::VmmRoutingContext::MIN_WINDOWS_KOSM_BUS_DRIVER, trimmed) {
+        crate::vmm::VmmRoutingContext::mark_windows_kosm_bus_ready(machine_folder)
+            .map_err(|e| format!("Cannot record Kosm-Bus readiness marker: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Makes `to` hold the version `from` holds: the same one, or none when `from` has none. A
@@ -130,3 +136,51 @@ pub fn answer(state: &DriverState) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ratchet_tests {
+    use super::*;
+    use crate::vmm::{VmmKind, VmmPreference, VmmRoutingContext};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn reporting_qualifying_version_persists_monotonic_kosm_bus_ready_marker() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_dir = dir.path().join("win11");
+        fs::create_dir_all(&vm_dir).unwrap();
+        let marker = vm_dir.join(VmmRoutingContext::WINDOWS_KOSM_BUS_MARKER);
+
+        // Older version below 0.4.0 does not create the marker.
+        record_reported(&vm_dir, "0.3.200").unwrap();
+        assert!(!marker.exists());
+        assert!(!VmmRoutingContext::windows_kosm_bus_installed(&vm_dir));
+
+        // Reporting 0.4.0 creates kosm-bus-ready atomically with 0600 permissions.
+        record_reported(&vm_dir, "0.4.0").unwrap();
+        let meta = fs::symlink_metadata(&marker).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(VmmRoutingContext::windows_kosm_bus_installed(&vm_dir));
+
+        // A subsequent lower guest report overwrites driver-version.txt, but NEVER removes
+        // kosm-bus-ready or downgrades vmm=auto back to QEMU.
+        record_reported(&vm_dir, "0.3.1").unwrap();
+        assert_eq!(reported_version(&vm_dir).as_deref(), Some("0.3.1"));
+        assert!(marker.is_file());
+        assert!(VmmRoutingContext::windows_kosm_bus_installed(&vm_dir));
+
+        let ctx = VmmRoutingContext {
+            native_available: true,
+            is_windows: true,
+            windows_kosm_bus_ready: VmmRoutingContext::windows_kosm_bus_installed(&vm_dir),
+            ..Default::default()
+        };
+        assert_eq!(ctx.resolve(VmmPreference::Auto, None), Ok(VmmKind::GuesthouseVmm));
+
+        // Even forgetting driver-version.txt keeps the host-side marker intact.
+        forget_reported(&vm_dir).unwrap();
+        assert_eq!(reported_version(&vm_dir), None);
+        assert!(marker.is_file());
+        assert!(VmmRoutingContext::windows_kosm_bus_installed(&vm_dir));
+    }
+}

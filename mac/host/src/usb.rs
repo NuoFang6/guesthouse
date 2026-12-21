@@ -182,8 +182,12 @@ pub fn attached_ids(qmp_socket: &Path) -> BTreeSet<String> {
 /// Lists host USB devices and marks any currently attached to machine `id`.
 pub fn list_for_machine(machines: &Path, id: &str) -> Result<Vec<UsbDevice>, String> {
     store::find(machines, id)?;
-    let qmp = store::run_folder(machines, id).join(QMP_SOCKET);
-    let attached = attached_ids(&qmp);
+    let run = store::run_folder(machines, id);
+    let attached = if crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm {
+        BTreeSet::new()
+    } else {
+        attached_ids(&run.join(QMP_SOCKET))
+    };
     let mut devices = list_host_devices()?;
     for dev in &mut devices {
         dev.attached = attached.contains(&dev.id);
@@ -207,7 +211,14 @@ pub fn attach(
     if !valid_device_id(device_id) {
         return Err("Invalid USB device identifier.".to_owned());
     }
-    let qmp = store::run_folder(machines, id).join(QMP_SOCKET);
+    let run = store::run_folder(machines, id);
+    if crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm {
+        return Err(
+            "Host USB passthrough requires QEMU. Set this machine's VMM to qemu to attach USB devices."
+                .to_owned(),
+        );
+    }
+    let qmp = run.join(QMP_SOCKET);
     control::call(
         &qmp,
         "device_add",
@@ -236,7 +247,14 @@ pub fn detach(machines: &Path, id: &str, device_id: &str) -> Result<(), String> 
     if !valid_device_id(device_id) {
         return Err("Invalid USB device identifier.".to_owned());
     }
-    let qmp = store::run_folder(machines, id).join(QMP_SOCKET);
+    let run = store::run_folder(machines, id);
+    if crate::vmm::detect_kind(&run) == crate::vmm::VmmKind::GuesthouseVmm {
+        return Err(
+            "Host USB passthrough requires QEMU. Set this machine's VMM to qemu to attach USB devices."
+                .to_owned(),
+        );
+    }
+    let qmp = run.join(QMP_SOCKET);
     control::call(&qmp, "device_del", Some(json!({ "id": device_id })))
         .map(|_| ())
         .map_err(|e| format!("Could not detach USB device: {e}"))

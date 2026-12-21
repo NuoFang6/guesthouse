@@ -5,6 +5,7 @@
 pub struct ScreenArgs {
     pub machine: String,
     pub print_stats: bool,
+    pub present_jsonl: bool,
     pub quit_after_secs: Option<f64>,
 }
 
@@ -16,6 +17,7 @@ where
     let items: Vec<String> = args.into_iter().map(Into::into).collect();
     let mut machine: Option<String> = None;
     let mut print_stats = false;
+    let mut present_jsonl = false;
     let mut quit_after_secs: Option<f64> = None;
 
     let mut i = 1;
@@ -23,6 +25,7 @@ where
         let arg = &items[i];
         match arg.as_str() {
             "--print-stats" => print_stats = true,
+            "--present-jsonl" => present_jsonl = true,
             "--machine" => {
                 i += 1;
                 if i >= items.len() {
@@ -50,9 +53,10 @@ where
     }
 
     let machine = machine.filter(|s| !s.is_empty()).ok_or_else(|| {
-        "usage: guesthouse-screen --machine <id> [--print-stats] [--quit-after SECONDS]".to_string()
+        "usage: guesthouse-screen --machine <id> [--print-stats] [--present-jsonl] [--quit-after SECONDS]"
+            .to_string()
     })?;
-    Ok(ScreenArgs { machine, print_stats, quit_after_secs })
+    Ok(ScreenArgs { machine, print_stats, present_jsonl, quit_after_secs })
 }
 
 #[cfg(test)]

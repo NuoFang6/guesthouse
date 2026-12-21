@@ -1,0 +1,13 @@
+# Guesthouse: activate the paravirtual host-swap virtio-blk device when
+# attached, disable zram0, and tune vm.page-cluster=2 for 16 KiB host pages.
+# Wanted by multi-user.target through the symlink shipped by the package,
+# exiting cleanly when no host-swap device is present.
+[Unit]
+Description=Guesthouse: activate paravirtual host-swap device
+After=systemd-udev-trigger.service swap.target local-fs.target
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/guesthouse/guesthouse-hswap.sh

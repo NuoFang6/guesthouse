@@ -169,7 +169,7 @@ mesa_copyright "$q" kosm-mesa "$in/sources-kosm" "$in/kosm-licences"
 g=$work/desktop
 mkdir -p "$g/DEBIAN" "$g/usr/lib/systemd/system" "$g/usr/libexec/guesthouse" "$g/etc/guesthouse" "$g/etc/pam.d"
 cp "$t/desktop/guesthouse-desktop@.service" "$g/usr/lib/systemd/system/"
-for f in desktop-prepare weston-session first-start clipboard fex-ordering; do
+for f in desktop-prepare weston-session first-start clipboard fex-ordering guesthouse-hswap.sh bg-cpus-generator; do
 	cp "$t/desktop/$f" "$g/usr/libexec/guesthouse/"
 	chmod 755 "$g/usr/libexec/guesthouse/$f"
 done
@@ -186,16 +186,42 @@ ln -s ../guesthouse-clipboard.service "$g/usr/lib/systemd/user/graphical-session
 mkdir -p "$g/usr/lib/systemd/system/multi-user.target.wants"
 cp "$t/desktop/guesthouse-fex-ordering.service" "$g/usr/lib/systemd/system/"
 ln -s ../guesthouse-fex-ordering.service "$g/usr/lib/systemd/system/multi-user.target.wants/"
+cp "$t/desktop/guesthouse-hswap.service" "$g/usr/lib/systemd/system/"
+ln -s ../guesthouse-hswap.service "$g/usr/lib/systemd/system/multi-user.target.wants/"
 # Steam quiet while a game runs, whichever Plasma: a KWin script for every account (on unless the
 # account turns it off) and the account's switch for it. Without KWin it is never read.
 mkdir -p "$g/usr/share/kwin/scripts" "$g/usr/bin"
 cp -R "$t/desktop/steam-quiet" "$g/usr/share/kwin/scripts/guesthouse-steam-quiet"
 cp "$t/desktop/steam-quiet.sh" "$g/usr/bin/guesthouse-steam-quiet"
 chmod 755 "$g/usr/bin/guesthouse-steam-quiet"
+# Non-GPU background housekeeping CPU quarantine (guesthouse-bg.slice + generator + CLI).
+mkdir -p "$g/usr/lib/systemd/system-generators" "$g/usr/lib/systemd/user-generators" \
+	"$g/usr/lib/systemd/system/user@.service.d"
+ln -s /usr/libexec/guesthouse/bg-cpus-generator "$g/usr/lib/systemd/system-generators/guesthouse-bg-cpus-generator"
+ln -s /usr/libexec/guesthouse/bg-cpus-generator "$g/usr/lib/systemd/user-generators/guesthouse-bg-cpus-generator"
+cp "$t/desktop/guesthouse-bg.slice" "$g/usr/lib/systemd/system/"
+cp "$t/desktop/guesthouse-bg.slice" "$g/usr/lib/systemd/user/"
+cp "$t/desktop/user-cpuset.conf" "$g/usr/lib/systemd/system/user@.service.d/50-guesthouse-cpuset.conf"
+for u in dnf-makecache.service dnf5-makecache.service packagekit.service \
+	apt-daily.service apt-daily-upgrade.service unattended-upgrades.service \
+	fwupd.service fwupd-refresh.service fstrim.service \
+	plocate-updatedb.service mlocate-updatedb.service man-db.service \
+	systemd-coredump@.service btrfs-scrub@.service btrfs-balance@.service; do
+	mkdir -p "$g/usr/lib/systemd/system/$u.d"
+	cp "$t/desktop/bg-cpus-dropin.conf" "$g/usr/lib/systemd/system/$u.d/50-guesthouse-bg.conf"
+done
+for u in kde-baloo.service localsearch-3.service tracker-miner-fs-3.service \
+	tracker-extract-3.service tinysparql-3.service; do
+	mkdir -p "$g/usr/lib/systemd/user/$u.d"
+	cp "$t/desktop/bg-cpus-dropin.conf" "$g/usr/lib/systemd/user/$u.d/50-guesthouse-bg.conf"
+done
+cp "$t/desktop/bg-cpus.conf" "$g/etc/guesthouse/bg-cpus.conf"
+cp "$t/desktop/bg-cpus.sh" "$g/usr/bin/guesthouse-bg-cpus"
+chmod 755 "$g/usr/bin/guesthouse-bg-cpus"
 cp "$t/desktop/weston.ini" "$g/etc/guesthouse/weston.ini"
 cp "$t/desktop/pam" "$g/etc/pam.d/guesthouse-desktop"
 fill "$t/desktop/control" "" > "$g/DEBIAN/control"
-printf '/etc/guesthouse/weston.ini\n/etc/pam.d/guesthouse-desktop\n' > "$g/DEBIAN/conffiles"
+printf '/etc/guesthouse/weston.ini\n/etc/guesthouse/bg-cpus.conf\n/etc/pam.d/guesthouse-desktop\n' > "$g/DEBIAN/conffiles"
 copyright "$g" guesthouse-desktop
 for s in postinst prerm; do cp "$t/desktop/$s" "$g/DEBIAN/$s"; chmod 755 "$g/DEBIAN/$s"; done
 

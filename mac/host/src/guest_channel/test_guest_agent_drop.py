@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path
 import runpy
+import struct
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -132,6 +134,154 @@ class DropTests(unittest.TestCase):
         )
         self.assertFalse(replies[-1]["ok"])
         self.assertEqual(list(self.desktop.iterdir()), [])
+
+    def test_binary_stream_fragmented_and_coalesced_exact_sha256(self):
+        payload = bytes((i * 37 + 11) % 256 for i in range(600_000))
+        checksum = hashlib.sha256(payload).hexdigest()
+        stream = bytearray()
+        stream += request("hello")
+        stream += request("drop_begin", name="photo.bin", bytes=len(payload), drop_bin=1)
+        for off in range(0, len(payload), 131_072):
+            part = payload[off:off + 131_072]
+            stream += struct.pack("<I", len(part)) + part
+        stream += struct.pack("<I", 0)
+        stream += request("drop_end", sha256=checksum)
+        # Fragment awkwardly across 4-byte headers, payloads, and JSON boundaries.
+        pieces = [bytes(stream[i:i + 4099]) for i in range(0, len(stream), 4099)]
+        replies = self.exchange(*pieces)
+        self.assertEqual(replies[0]["drop_bin"], 1)
+        self.assertEqual(replies[0]["drop_stream"], 1)
+        self.assertTrue(all(r["ok"] for r in replies))
+        self.assertEqual(replies[-1]["name"], "photo.bin")
+        self.assertEqual((self.desktop / "photo.bin").read_bytes(), payload)
+
+    def test_binary_stream_zero_byte_file_and_cancel_and_reconnect_recovery(self):
+        empty_sha = hashlib.sha256(b"").hexdigest()
+        replies = self.exchange(
+            request("drop_begin", name="zero.bin", bytes=0, drop_bin=1)
+            + struct.pack("<I", 0)
+            + request("drop_end", sha256=empty_sha),
+        )
+        self.assertTrue(all(r["ok"] for r in replies))
+        self.assertEqual((self.desktop / "zero.bin").read_bytes(), b"")
+
+        # Cancelled mid-file via 0-length sentinel leaves no partial file.
+        replies = self.exchange(
+            request("drop_begin", name="cancelled.bin", bytes=100, drop_bin=1)
+            + struct.pack("<I", 4) + b"abcd"
+            + struct.pack("<I", 0)
+            + request("hello"),
+        )
+        self.assertEqual(replies[0], {"ok": True})
+        self.assertEqual(replies[1]["drop_bin"], 1)
+        self.assertFalse(self.drops.active)
+        self.assertEqual([p.name for p in self.desktop.iterdir()], ["zero.bin"])
+
+        # Abrupt reconnect with immediate JSON hello at chunk boundary recovers cleanly.
+        replies = self.exchange(
+            request("drop_begin", name="abrupt.bin", bytes=100, drop_bin=1)
+            + struct.pack("<I", 4) + b"abcd"
+            + request("hello"),
+        )
+        self.assertEqual(replies[0], {"ok": True})
+        self.assertEqual(replies[1]["drop_bin"], 1)
+        self.assertFalse(self.drops.active)
+
+    def test_binary_stream_byte_limit_overflow_fails_cleanly_on_drop_end(self):
+        replies = self.exchange(
+            request("drop_begin", name="over.bin", bytes=4, drop_bin=1)
+            + struct.pack("<I", 6) + b"abcdef"
+            + struct.pack("<I", 0)
+            + request("drop_end", sha256=hashlib.sha256(b"abcdef").hexdigest()),
+        )
+        self.assertTrue(replies[0]["ok"])
+        self.assertFalse(replies[1]["ok"])
+        self.assertIn("byte limit", replies[1]["error"])
+        self.assertFalse(self.drops.active)
+        self.assertEqual(list(self.desktop.iterdir()), [])
+
+    def test_drop_shm_advertised_only_when_device_exists_and_streams_large_file(self):
+        # Absent device -> hello does not advertise drop_shm.
+        absent = str(self.desktop / "no-such-kosm-drop")
+        with patch.dict(os.environ, {"GUESTHOUSE_DROP_SHM_DEV": absent}):
+            replies = self.exchange(request("hello"))
+            self.assertEqual(replies[0]["version"], 6)
+            self.assertEqual(replies[0]["drop_bin"], 1)
+            self.assertEqual(replies[0]["drop_stream"], 1)
+            self.assertNotIn("drop_shm", replies[0])
+
+        # Present readable stand-in file -> advertises drop_shm=1 and streams >2 MiB in 1 MiB chunks.
+        payload = bytes((i * 53 + 7) % 256 for i in range(2 * 1024 * 1024 + 345_678))
+        checksum = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as dev_dir:
+            shm_file = Path(dev_dir) / "kosm-drop"
+            shm_file.write_bytes(payload)
+            with patch.dict(os.environ, {"GUESTHOUSE_DROP_SHM_DEV": str(shm_file)}):
+                replies = self.exchange(
+                    request("hello"),
+                    request("drop_begin", name="movie.bin", bytes=len(payload), drop_shm=1),
+                    request("drop_end", sha256=checksum),
+                )
+        self.assertEqual(replies[0]["version"], 6)
+        self.assertEqual(replies[0]["drop_shm"], 1)
+        self.assertEqual(replies[0]["drop_bin"], 1)
+        self.assertEqual(replies[0]["drop_stream"], 1)
+        self.assertEqual(replies[1], {"ok": True, "ready": True})
+        self.assertTrue(replies[2]["ok"])
+        self.assertEqual(replies[2]["name"], "movie.bin")
+        self.assertEqual((self.desktop / "movie.bin").read_bytes(), payload)
+
+    def test_drop_shm_fifo_pipe_and_zero_byte_and_truncated_stream(self):
+        payload = bytes((i * 19 + 3) % 256 for i in range(1024 * 1024 + 4097))
+        checksum = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as dev_dir:
+            fifo = Path(dev_dir) / "drop.fifo"
+            os.mkfifo(fifo)
+
+            def writer():
+                with open(fifo, "wb") as f:
+                    for off in range(0, len(payload), 65536):
+                        f.write(payload[off:off + 65536])
+                        f.flush()
+
+            t = threading.Thread(target=writer)
+            t.start()
+            with patch.dict(os.environ, {"GUESTHOUSE_DROP_SHM_DEV": str(fifo)}):
+                replies = self.exchange(
+                    request("drop_begin", name="streamed.bin", bytes=len(payload), drop_shm=1),
+                    request("drop_end", sha256=checksum),
+                )
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(replies[0], {"ok": True, "ready": True})
+            self.assertTrue(replies[1]["ok"])
+            self.assertEqual((self.desktop / "streamed.bin").read_bytes(), payload)
+
+            # Zero-byte file over drop_shm succeeds without reading from device.
+            empty_dev = Path(dev_dir) / "empty-dev"
+            empty_dev.write_bytes(b"")
+            with patch.dict(os.environ, {"GUESTHOUSE_DROP_SHM_DEV": str(empty_dev)}):
+                replies = self.exchange(
+                    request("drop_begin", name="empty.bin", bytes=0, drop_shm=1),
+                    request("drop_end", sha256=hashlib.sha256(b"").hexdigest()),
+                )
+            self.assertEqual(replies[0], {"ok": True, "ready": True})
+            self.assertTrue(replies[1]["ok"])
+            self.assertEqual((self.desktop / "empty.bin").read_bytes(), b"")
+
+            # Truncated stream reports error on drop_end and leaves no partial file.
+            short_dev = Path(dev_dir) / "short-dev"
+            short_dev.write_bytes(b"abc")
+            with patch.dict(os.environ, {"GUESTHOUSE_DROP_SHM_DEV": str(short_dev)}):
+                replies = self.exchange(
+                    request("drop_begin", name="trunc.bin", bytes=10, drop_shm=1),
+                    request("drop_end", sha256=hashlib.sha256(b"0123456789").hexdigest()),
+                )
+            self.assertEqual(replies[0], {"ok": True, "ready": True})
+            self.assertFalse(replies[1]["ok"])
+            self.assertIn("ended unexpectedly", replies[1]["error"])
+            self.assertFalse((self.desktop / "trunc.bin").exists())
+            self.assertFalse(self.drops.active)
 
 
 if __name__ == "__main__":

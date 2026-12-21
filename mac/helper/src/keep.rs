@@ -43,6 +43,8 @@ const DOORBELL: u32 = 6;
 const SETUP: u32 = 7;
 const CLOCK: u32 = 8;
 const EARLY_FB: u32 = 9;
+const HOSTMEM: u32 = 10;
+const HOSTMEM_GPA: u32 = 11;
 /// The keeper's own: QEMU's connection comes with it.
 const CONNECTION: u32 = 0x100;
 /// The keeper's own: everything kept has been handed over.
@@ -97,9 +99,20 @@ impl Feed {
 
     /// A message of QEMU's as it came: the keeper keeps the ones a later process needs.
     pub fn note(&mut self, message: &Message) {
-        if matches!(kind(message), SETUP | CLOCK | EARLY_FB | RESET)
+        if matches!(kind(message), SETUP | CLOCK | EARLY_FB | HOSTMEM_GPA | RESET)
             && let Some(feed) = &self.0
             && send(feed, message, None).is_err()
+        {
+            eprintln!("pvg-host: the keeper has gone: no process can take this one's place");
+            self.0 = None;
+        }
+    }
+
+    /// A message of QEMU's with an attached file descriptor (such as `HOSTMEM`).
+    pub fn note_fd(&mut self, message: &Message, file: Option<OwnedFd>) {
+        if kind(message) == HOSTMEM
+            && let Some(feed) = &self.0
+            && send(feed, message, file.as_ref().map(|file| borrowed(file.as_raw_fd()))).is_err()
         {
             eprintln!("pvg-host: the keeper has gone: no process can take this one's place");
             self.0 = None;
@@ -127,7 +140,9 @@ pub struct Resumed {
     pub qemu: UnixStream,
     pub ranges: Vec<Shared>,
     pub doorbell: OwnedFd,
-    /// The last SETUP, CLOCK and EARLY_FB QEMU sent the processes before, in their order.
+    /// The BAR 2 hostmem descriptor and byte size, if QEMU sent `HOSTMEM`.
+    pub hostmem: Option<(OwnedFd, u64)>,
+    /// The last SETUP, CLOCK, EARLY_FB and HOSTMEM_GPA QEMU sent the processes before, in their order.
     pub later: Vec<Message>,
     pub feed: Feed,
 }
@@ -135,7 +150,8 @@ pub struct Resumed {
 /// Takes from the keeper at `path` what the processes before were handed by QEMU.
 pub fn resume(path: &Path) -> io::Result<Resumed> {
     let mut keeper = UnixStream::connect(path)?;
-    let (mut qemu, mut doorbell, mut ranges, mut later) = (None, None, Vec::new(), Vec::new());
+    let (mut qemu, mut doorbell, mut hostmem, mut ranges, mut later) =
+        (None, None, None, Vec::new(), Vec::new());
     loop {
         let (message, file) = guest_ram::receive(&mut keeper)?;
         let numbers = |at: usize| u64::from_le_bytes(message[at..at + 8].try_into().expect("eight bytes"));
@@ -148,8 +164,9 @@ pub fn resume(path: &Path) -> io::Result<Resumed> {
                 file,
             }),
             (DOORBELL, Some(file)) => doorbell = Some(file),
+            (HOSTMEM, Some(file)) => hostmem = Some((file, numbers(8))),
             (HELLO, _) => {}
-            (SETUP | CLOCK | EARLY_FB, _) => later.push(message),
+            (SETUP | CLOCK | EARLY_FB | HOSTMEM_GPA, _) => later.push(message),
             (END, _) => break,
             (other, _) => {
                 return Err(io::Error::other(format!("the keeper handed over a message of kind {other:#x}")));
@@ -158,7 +175,7 @@ pub fn resume(path: &Path) -> io::Result<Resumed> {
     }
     match (qemu, doorbell, ranges.is_empty()) {
         (Some(qemu), Some(doorbell), false) => {
-            Ok(Resumed { qemu, ranges, doorbell, later, feed: Feed(Some(keeper)) })
+            Ok(Resumed { qemu, ranges, doorbell, hostmem, later, feed: Feed(Some(keeper)) })
         }
         _ => {
             Err(io::Error::other("the keeper has no connection, no doorbell or no guest memory to hand over"))
@@ -183,7 +200,11 @@ fn closed(qemu: RawFd) -> bool {
 fn keep(kept: &mut Vec<(Message, Option<OwnedFd>)>, message: Message, file: Option<OwnedFd>) {
     match kind(&message) {
         CONNECTION | HELLO | RANGE | DOORBELL => kept.push((message, file)),
-        again @ (SETUP | CLOCK | EARLY_FB) => {
+        HOSTMEM => {
+            kept.retain(|(old, _)| kind(old) != HOSTMEM);
+            kept.push((message, file));
+        }
+        again @ (SETUP | CLOCK | EARLY_FB | HOSTMEM_GPA) => {
             kept.retain(|(old, _)| kind(old) != again);
             kept.push((message, None));
         }
@@ -316,5 +337,59 @@ mod tests {
         assert!(closed(copy.as_raw_fd()));
         send(&near, &word(END), None).unwrap();
         assert!(guest_ram::receive(&mut far).unwrap().1.is_none());
+    }
+
+    #[test]
+    fn hostmem_and_latest_hostmem_gpa_are_kept_and_resumed() {
+        let mut kept = Vec::new();
+        let (hm_fd, _hm_peer) = UnixStream::pair().unwrap();
+        keep(&mut kept, word(CONNECTION), None);
+        keep(&mut kept, numbered(HELLO, 1), None);
+        keep(&mut kept, numbered(RANGE, 0x4000_0000), None);
+        keep(&mut kept, word(DOORBELL), None);
+        keep(&mut kept, numbered(HOSTMEM, 1 << 31), Some(OwnedFd::from(hm_fd)));
+        keep(&mut kept, numbered(HOSTMEM_GPA, 0x80_0000_0000), None);
+        keep(&mut kept, numbered(HOSTMEM_GPA, 0x90_0000_0000), None);
+        keep(&mut kept, numbered(SETUP, 1), None);
+
+        let kinds =
+            |kept: &Vec<(Message, Option<OwnedFd>)>| kept.iter().map(|(m, _)| kind(m)).collect::<Vec<_>>();
+        assert_eq!(kinds(&kept), [CONNECTION, HELLO, RANGE, DOORBELL, HOSTMEM, HOSTMEM_GPA, SETUP]);
+        assert!(kept[4].1.is_some());
+        assert_eq!(kept[5].0, numbered(HOSTMEM_GPA, 0x90_0000_0000));
+
+        // Reset clears SETUP but retains HOSTMEM (with fd) and HOSTMEM_GPA.
+        keep(&mut kept, word(RESET), None);
+        assert_eq!(kinds(&kept), [CONNECTION, HELLO, RANGE, DOORBELL, HOSTMEM, HOSTMEM_GPA]);
+        assert!(kept[4].1.is_some());
+
+        // Round-trip through the resume socket protocol.
+        let socket_path =
+            std::env::temp_dir().join(format!("gh-keep-hostmem-test-{}.keep", std::process::id()));
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = bind_private(&socket_path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let (qemu_a, _qemu_b) = UnixStream::pair().unwrap();
+            let (ram_a, _ram_b) = UnixStream::pair().unwrap();
+            let (db_a, _db_b) = UnixStream::pair().unwrap();
+            let (hm_a, _hm_b) = UnixStream::pair().unwrap();
+            send(&stream, &word(CONNECTION), Some(qemu_a.as_fd_borrowed())).unwrap();
+            send(&stream, &numbered(HELLO, 1), None).unwrap();
+            send(&stream, &numbered(RANGE, 0x4000_0000), Some(ram_a.as_fd_borrowed())).unwrap();
+            send(&stream, &word(DOORBELL), Some(db_a.as_fd_borrowed())).unwrap();
+            send(&stream, &numbered(HOSTMEM, 256 << 20), Some(hm_a.as_fd_borrowed())).unwrap();
+            send(&stream, &numbered(HOSTMEM_GPA, 0x80_0000_0000), None).unwrap();
+            send(&stream, &word(END), None).unwrap();
+        });
+        let resumed = resume(&socket_path).unwrap();
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&socket_path);
+
+        assert_eq!(resumed.ranges.len(), 1);
+        let (hm_fd, hm_bytes) = resumed.hostmem.expect("resumed hostmem");
+        assert_eq!(hm_bytes, 256 << 20);
+        assert!(hm_fd.as_raw_fd() >= 0);
+        assert_eq!(resumed.later, vec![numbered(HOSTMEM_GPA, 0x80_0000_0000)]);
     }
 }

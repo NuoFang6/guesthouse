@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Objective-C, with ARC.
-const OBJECTIVE_C: [&str; 1] = ["shim/export.m"];
+const OBJECTIVE_C: [&str; 3] = ["shim/export.m", "shim/vdec_import.m", "shim/metal_probe.m"];
 /// Plain C.
 const C: [&str; 4] = [
     "shim/rmframes/rmframes_pub.c",
@@ -21,12 +21,14 @@ const C: [&str; 4] = [
     "shim/rmframes/rmframes_peer.c",
 ];
 /// What the C files include, for cargo to watch.
-const HEADERS: [&str; 5] = [
+const HEADERS: [&str; 7] = [
     "shim/rmframes/rmframes.h",
     "shim/rmframes/rmframes_peer.h",
     "shim/rmframes/rmframes_pub.h",
     "shim/rmframes/rmframes_pub_internal.h",
     "shim/rmframes/rmframes_sub.h",
+    "shim/vdec_import.h",
+    "shim/vdec_mach_proto.h",
 ];
 const FRAMEWORKS: [&str; 6] =
     ["CoreGraphics", "Metal", "IOSurface", "Foundation", "CoreFoundation", "Security"];

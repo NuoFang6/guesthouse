@@ -4,6 +4,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
+pub mod pacing;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct FrameSlotToken {
     pub generation: u32,
@@ -37,11 +39,70 @@ pub enum PresentRoute {
     MetalLayer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteOverride {
+    Auto,
+    ForceMetal,
+    ForceLayer,
+}
+
+impl RouteOverride {
+    pub fn from_env_value(val: Option<&str>) -> Self {
+        match val {
+            Some("metal") => Self::ForceMetal,
+            Some("layer") => Self::ForceLayer,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalPresentConfig {
+    pub drawables: u32,
+    pub vsync: bool,
+    pub metal_cursor: bool,
+}
+
+impl MetalPresentConfig {
+    pub fn from_env_values(drawables: Option<&str>, vsync: Option<&str>, metal_cursor: Option<&str>) -> Self {
+        Self {
+            drawables: match drawables {
+                Some("3") => 3,
+                _ => 2,
+            },
+            vsync: matches!(vsync.map(str::to_ascii_lowercase).as_deref(), Some("1" | "true" | "on")),
+            metal_cursor: !matches!(metal_cursor, Some("0")),
+        }
+    }
+}
+
 pub fn select_present_route(wait_value: u64, format: SurfaceFormat) -> PresentRoute {
     if wait_value == 0 && format != SurfaceFormat::HdrPq10 {
         PresentRoute::ZeroBlitLayer
     } else {
         PresentRoute::MetalLayer
+    }
+}
+
+pub fn select_present_route_for_mode(
+    wait_value: u64,
+    format: SurfaceFormat,
+    fullscreen: bool,
+    override_mode: RouteOverride,
+) -> PresentRoute {
+    if format == SurfaceFormat::HdrPq10 {
+        return PresentRoute::MetalLayer;
+    }
+    match override_mode {
+        RouteOverride::ForceMetal => PresentRoute::MetalLayer,
+        RouteOverride::ForceLayer => PresentRoute::ZeroBlitLayer,
+        RouteOverride::Auto => {
+            if fullscreen {
+                PresentRoute::MetalLayer
+            } else {
+                select_present_route(wait_value, format)
+            }
+        }
     }
 }
 
@@ -338,6 +399,8 @@ pub struct PendingMetalFrame {
     pub token: FrameSlotToken,
     pub host_time: u64,
     pub signal_value: u64,
+    pub stream: u64,
+    pub sequence: u64,
 }
 
 #[derive(Debug, Default)]
@@ -479,6 +542,27 @@ impl CommitLatencyStats {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentLatencySnapshot {
+    pub p50_us: Option<u64>,
+    pub p95_us: Option<u64>,
+    pub max_us: Option<u64>,
+    pub samples: usize,
+    pub comp_skipped: usize,
+}
+
+impl PresentLatencySnapshot {
+    pub fn summary(&self) -> String {
+        match (self.p50_us, self.p95_us, self.max_us) {
+            (Some(p50), Some(p95), Some(max)) if self.comp_skipped > 0 => {
+                format!("present p50 {p50}us p95 {p95}us max {max}us comp_skipped {}", self.comp_skipped)
+            }
+            (Some(p50), Some(p95), Some(max)) => format!("present p50 {p50}us p95 {p95}us max {max}us"),
+            _ => format!("comp_skipped {}", self.comp_skipped),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct PresentLatencyStats {
     samples_us: Vec<u64>,
@@ -497,6 +581,9 @@ impl PresentLatencyStats {
     }
 
     pub fn record(&mut self, host_time: u64, presented_secs: f64, tb: Timebase) {
+        if !presented_secs.is_finite() {
+            return;
+        }
         if presented_secs <= 0.0 {
             self.compositor_skipped += 1;
             return;
@@ -514,14 +601,20 @@ impl PresentLatencyStats {
         }
     }
 
-    pub fn take_summary(&mut self) -> Option<String> {
+    pub fn take_snapshot(&mut self) -> Option<PresentLatencySnapshot> {
         if self.samples_us.is_empty() && self.compositor_skipped == 0 {
             return None;
         }
         let skipped = self.compositor_skipped;
         self.compositor_skipped = 0;
         if self.samples_us.is_empty() {
-            return Some(format!("comp_skipped {skipped}"));
+            return Some(PresentLatencySnapshot {
+                p50_us: None,
+                p95_us: None,
+                max_us: None,
+                samples: 0,
+                comp_skipped: skipped,
+            });
         }
         self.samples_us.sort_unstable();
         let n = self.samples_us.len();
@@ -529,11 +622,18 @@ impl PresentLatencyStats {
         let p95 = self.samples_us[(n * 95 / 100).min(n - 1)];
         let max = self.samples_us[n - 1];
         self.samples_us.clear();
-        if skipped > 0 {
-            Some(format!("present p50 {p50}us p95 {p95}us max {max}us comp_skipped {skipped}"))
-        } else {
-            Some(format!("present p50 {p50}us p95 {p95}us max {max}us"))
-        }
+        Some(PresentLatencySnapshot {
+            p50_us: Some(p50),
+            p95_us: Some(p95),
+            max_us: Some(max),
+            samples: n,
+            comp_skipped: skipped,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn take_summary(&mut self) -> Option<String> {
+        self.take_snapshot().map(|s| s.summary())
     }
 }
 
@@ -552,6 +652,34 @@ mod tests {
         assert_eq!(select_present_route(0, SurfaceFormat::HdrPq10), PresentRoute::MetalLayer);
         assert_eq!(select_present_route(42, SurfaceFormat::SdrBgra8), PresentRoute::MetalLayer);
         assert_eq!(select_present_route(7, SurfaceFormat::HdrExtendedLinear16F), PresentRoute::MetalLayer);
+    }
+
+    #[test]
+    fn fullscreen_uses_metal_for_direct_to_display_and_config_defaults_to_two_drawables() {
+        assert_eq!(
+            select_present_route_for_mode(0, SurfaceFormat::SdrBgra8, true, RouteOverride::Auto),
+            PresentRoute::MetalLayer
+        );
+        assert_eq!(
+            select_present_route_for_mode(0, SurfaceFormat::SdrBgra8, false, RouteOverride::Auto),
+            PresentRoute::ZeroBlitLayer
+        );
+        assert_eq!(
+            select_present_route_for_mode(0, SurfaceFormat::SdrBgra8, false, RouteOverride::ForceMetal),
+            PresentRoute::MetalLayer
+        );
+        assert_eq!(
+            select_present_route_for_mode(0, SurfaceFormat::SdrBgra8, true, RouteOverride::ForceLayer),
+            PresentRoute::ZeroBlitLayer
+        );
+        assert_eq!(
+            select_present_route_for_mode(0, SurfaceFormat::HdrPq10, false, RouteOverride::ForceLayer),
+            PresentRoute::MetalLayer
+        );
+        let default_cfg = MetalPresentConfig::from_env_values(None, None, None);
+        assert_eq!(default_cfg, MetalPresentConfig { drawables: 2, vsync: false, metal_cursor: true });
+        let custom_cfg = MetalPresentConfig::from_env_values(Some("3"), Some("1"), Some("0"));
+        assert_eq!(custom_cfg, MetalPresentConfig { drawables: 3, vsync: true, metal_cursor: false });
     }
 
     #[test]
@@ -737,8 +865,10 @@ mod tests {
         assert_eq!(tracker.held_count(), 1);
 
         let mut mailbox = MetalPresentMailbox::default();
-        let f0 = PendingMetalFrame { token: token(0, 1), host_time: 10, signal_value: 1 };
-        let f1 = PendingMetalFrame { token: token(1, 1), host_time: 20, signal_value: 2 };
+        let f0 =
+            PendingMetalFrame { token: token(0, 1), host_time: 10, signal_value: 1, stream: 1, sequence: 1 };
+        let f1 =
+            PendingMetalFrame { token: token(1, 1), host_time: 20, signal_value: 2, stream: 1, sequence: 2 };
         let (sup, drain) = mailbox.enqueue(f0);
         assert!(sup.is_none() && drain);
         let (sup, drain) = mailbox.enqueue(f1);

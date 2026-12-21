@@ -17,11 +17,15 @@ const DOORBELL: u32 = 6;
 const SETUP: u32 = 7;
 const CLOCK: u32 = 8;
 const EARLY_FB: u32 = 9;
+const HOSTMEM: u32 = 10;
+const HOSTMEM_GPA: u32 = 11;
 /// READY's third number: this process takes Kosmodrom.
 const READY_KOSM: u64 = 1;
 /// READY's third number, with the bit above: this process has no device, Kosmodrom alone (QEMU's
 /// patch 0015, `kosm-only=on`).
 const READY_ONLY: u64 = 2;
+/// READY's third number: this process takes BAR 2 shared hostmem (QEMU's patch 0029).
+const READY_HOSTMEM: u64 = 4;
 /// Kosmodrom's MSI vector.
 pub const VECTOR: u32 = 2;
 
@@ -46,7 +50,7 @@ pub fn ready_alone(width: u32, height: u32) -> [u8; MESSAGE_BYTES] {
     let mut bytes = [0; MESSAGE_BYTES];
     bytes[0..4].copy_from_slice(&READY.to_le_bytes());
     bytes[8..16].copy_from_slice(&(u64::from(width) | u64::from(height) << 32).to_le_bytes());
-    bytes[24..32].copy_from_slice(&(READY_KOSM | READY_ONLY).to_le_bytes());
+    bytes[24..32].copy_from_slice(&(READY_KOSM | READY_ONLY | READY_HOSTMEM).to_le_bytes());
     bytes
 }
 
@@ -92,6 +96,24 @@ pub fn clock(message: &[u8; MESSAGE_BYTES]) -> Option<u64> {
     (word32(message, 0) == CLOCK).then(|| word64(message, 8))
 }
 
+/// BAR 2 hostmem byte size from `HOSTMEM` (its shm fd comes as ancillary data), or `None`.
+pub fn hostmem(message: &[u8; MESSAGE_BYTES]) -> Option<u64> {
+    (word32(message, 0) == HOSTMEM).then(|| word64(message, 8))
+}
+
+/// BAR 2 mapped GPA and byte size from `HOSTMEM_GPA` (`gpa == 0` means unmapped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMemGpa {
+    pub gpa: u64,
+    pub bytes: u64,
+}
+
+/// `HOSTMEM_GPA`'s mapped guest physical address and byte size, or `None` for another message.
+pub fn hostmem_gpa(message: &[u8; MESSAGE_BYTES]) -> Option<HostMemGpa> {
+    (word32(message, 0) == HOSTMEM_GPA)
+        .then(|| HostMemGpa { gpa: word64(message, 8), bytes: word64(message, 16) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,12 +135,25 @@ mod tests {
         );
         assert!(!is_doorbell(&message));
         let alone = ready_alone(1280, 800);
-        assert_eq!((word64(&alone, 8), word64(&alone, 16), word64(&alone, 24)), (800 << 32 | 1280, 0, 3));
+        assert_eq!((word64(&alone, 8), word64(&alone, 16), word64(&alone, 24)), (800 << 32 | 1280, 0, 7));
         message[0..4].copy_from_slice(&EARLY_FB.to_le_bytes());
         message[16..24].copy_from_slice(&(800u64 << 32 | 1280).to_le_bytes());
         let shown = EarlyFb { address: 0x1_2345_c000, width: 1280, height: 800, bytes: 0x8000 };
         assert_eq!(early_fb(&message), Some(Some(shown)));
         message[8..16].copy_from_slice(&0u64.to_le_bytes());
         assert_eq!(early_fb(&message), Some(None));
+
+        let mut hm = [0u8; MESSAGE_BYTES];
+        hm[0..4].copy_from_slice(&HOSTMEM.to_le_bytes());
+        hm[8..16].copy_from_slice(&(2u64 << 30).to_le_bytes());
+        assert_eq!(hostmem(&hm), Some(2u64 << 30));
+        assert_eq!(hostmem_gpa(&hm), None);
+
+        let mut gpa = [0u8; MESSAGE_BYTES];
+        gpa[0..4].copy_from_slice(&HOSTMEM_GPA.to_le_bytes());
+        gpa[8..16].copy_from_slice(&0x80_0000_0000u64.to_le_bytes());
+        gpa[16..24].copy_from_slice(&(2u64 << 30).to_le_bytes());
+        assert_eq!(hostmem_gpa(&gpa), Some(HostMemGpa { gpa: 0x80_0000_0000, bytes: 2u64 << 30 }));
+        assert_eq!(hostmem(&gpa), None);
     }
 }

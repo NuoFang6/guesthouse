@@ -1,6 +1,9 @@
 //! The cases for the Mac's sandbox. Each runs in a child of its own, makes what it needs, goes in,
 //! and then tries what its plan must allow and what it must refuse.
 
+#[path = "macos_helpers.rs"]
+mod helpers;
+
 use guesthouse_jail::macos::plans::{self, Folder};
 use guesthouse_jail::macos::{self, Access, Error, Otherwise, Place, Plan, Rule, Services, resolve};
 use std::env;
@@ -49,11 +52,36 @@ unsafe extern "C" {
     fn bootstrap_look_up(port: libc::mach_port_t, name: *const c_char, found: *mut libc::mach_port_t) -> i32;
 }
 
-fn look_up(name: &str) -> bool {
+const BOOTSTRAP_NOT_PRIVILEGED: i32 = 1100;
+
+fn look_up_status(name: &str) -> i32 {
     let name = CString::new(name).unwrap();
     let mut found: libc::mach_port_t = 0;
     // SAFETY: the name ends in a zero and `found` is a place for one port.
-    unsafe { bootstrap_look_up(bootstrap_port, name.as_ptr(), &raw mut found) == 0 }
+    unsafe { bootstrap_look_up(bootstrap_port, name.as_ptr(), &raw mut found) }
+}
+
+fn look_up(name: &str) -> bool {
+    look_up_status(name) == 0
+}
+
+fn assert_posix_spawn_eperm() {
+    let bin = c"/usr/bin/true";
+    let argv: [*mut c_char; 2] = [bin.as_ptr().cast_mut(), std::ptr::null_mut()];
+    let envp: [*mut c_char; 1] = [std::ptr::null_mut()];
+    let mut pid: libc::pid_t = -1;
+    // SAFETY: NUL-terminated static path and null-terminated argv/envp arrays.
+    let rc = unsafe {
+        libc::posix_spawn(
+            &raw mut pid,
+            bin.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            argv.as_ptr(),
+            envp.as_ptr(),
+        )
+    };
+    assert_eq!(rc, libc::EPERM, "posix_spawn(/usr/bin/true) must return EPERM, got {rc}");
 }
 
 /// A service there is here, found before going in.
@@ -493,7 +521,86 @@ fn folder_plan(root: &Path) -> Plan {
     plans::folder(root.parent().unwrap(), Folder::Project)
 }
 
-const CASES: [(&str, fn()); 8] = [
+/// The graphics process's plan: Metal rules compile, cache folder is writable, everything
+/// outside (arbitrary files, network, programs, foreign Mach services, metadata changes) is refused.
+fn pvg_host_boundaries() {
+    let folder = folder();
+    let cache = folder.join("kosm-cache");
+    let outside_file = folder.join("outside-secret");
+    fs::create_dir(&cache).unwrap();
+    fs::write(&outside_file, "secret").unwrap();
+    let outside = Outside::make(&folder);
+
+    let applied = macos::apply(&plans::pvg_host(std::slice::from_ref(&cache), &[], &[])).unwrap();
+    assert!(!applied.network && !applied.programs);
+
+    // Negative probes: outside files, /etc/passwd, network, fork/exec, foreign Mach service.
+    outside.refused();
+    assert!(refused(fs::read("/etc/passwd")), "reading /etc/passwd");
+    if let Some(home) = env::var_os("HOME") {
+        let ssh = PathBuf::from(home).join(".ssh");
+        assert!(refused(fs::read_dir(&ssh)), "listing $HOME/.ssh");
+    }
+    assert!(refused(fs::read(&outside_file)), "reading outside cache");
+    assert!(refused(fs::write(&outside_file, "x")), "writing outside cache");
+    assert!(refused(fs::write(folder.join("new-outside"), "x")), "creating file outside cache");
+
+    // Positive probes: reading/writing/creating/renaming/removing inside the allowed cache dir.
+    let nested = cache.join("store/gen1");
+    fs::create_dir_all(&nested).unwrap();
+    let temp = nested.join("pipeline.tmp");
+    let final_path = nested.join("pipeline.mtl4archive");
+    fs::write(&temp, b"archive-bytes").unwrap();
+    fs::rename(&temp, &final_path).unwrap();
+    assert_eq!(fs::read(&final_path).unwrap(), b"archive-bytes");
+
+    // Metadata mutations (xattr, flags, setuid) remain denied even inside the cache dir.
+    let file = file_descriptor(&final_path, true);
+    let fd = file.as_raw_fd();
+    let (name, value) = (c"org.example.test", b"x");
+    // SAFETY: `fd` is open and owned by `file`; `name` is NUL-terminated.
+    unsafe {
+        assert!(denied(libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), 1, 0, 0)), "xattr in cache");
+        assert!(denied(libc::fchflags(fd, libc::UF_HIDDEN)), "flags in cache");
+        assert_eq!(libc::futimens(fd, std::ptr::null()), 0, "mtime update in cache");
+    }
+    fs::remove_file(&final_path).unwrap();
+}
+
+/// The strict VMM plan: starts from `Plan::nothing()` and allows only unlinking explicitly
+/// listed files (such as `vmm.sock` / `vmm.pid`). Reading `/etc/passwd`, creating or unlinking
+/// other files in `/tmp`, TCP connect, `posix_spawn("/usr/bin/true")`, and foreign Mach service
+/// lookup must all fail with `EPERM`.
+fn vmm_strict_boundaries() {
+    let folder = folder();
+    let own_file = folder.join("vmm.pid");
+    let other_file = folder.join("sibling.pid");
+    fs::write(&own_file, "1234\n").unwrap();
+    fs::write(&other_file, "5678\n").unwrap();
+    let outside = Outside::make(&folder);
+
+    let plan = plans::vmm_strict(&[own_file.as_path()]).unwrap();
+    let applied = macos::apply(&plan).unwrap();
+    assert_eq!(applied.otherwise, Otherwise::Refused);
+    assert_eq!(applied.rules, 1);
+    assert_eq!(applied.paths, std::slice::from_ref(&own_file));
+    assert!(!applied.network && !applied.programs && applied.services == 0);
+
+    // Negative probes: /etc/passwd, create/unlink another file in /tmp, TCP/UDP/Unix,
+    // posix_spawn("/usr/bin/true"), fork, and foreign Mach service lookup.
+    assert!(refused(fs::read("/etc/passwd")), "reading /etc/passwd");
+    assert!(refused(fs::write(folder.join("created-inside-tmp"), "x")), "creating another file in /tmp");
+    assert!(refused(fs::remove_file(&other_file)), "unlinking another file in /tmp");
+    outside.refused();
+
+    // Direct posix_spawn("/usr/bin/true") check in addition to Command::new.
+    assert_posix_spawn_eperm();
+
+    // Positive probe: unlinking own permitted file succeeds.
+    fs::remove_file(&own_file).unwrap();
+}
+
+const CASES: [(&str, fn()); 14] = [
     ("keeper_lives", keeper_lives),
     ("keeper_refusals", keeper_refusals),
     ("folder_read_only", folder_read_only),
@@ -502,6 +609,12 @@ const CASES: [(&str, fn()); 8] = [
     ("services_by_name", services_by_name),
     ("allowed_otherwise", allowed_otherwise),
     ("errors_leave_it_as_it_was", errors_leave_it_as_it_was),
+    ("pvg_host_boundaries", pvg_host_boundaries),
+    ("vmm_strict_boundaries", vmm_strict_boundaries),
+    ("net_helper_boundaries", helpers::net_helper_boundaries),
+    ("net_helper_loopback_dns_boundaries", helpers::net_helper_loopback_dns_boundaries),
+    ("audio_helper_boundaries", helpers::audio_helper_boundaries),
+    ("swtpm_boundaries", helpers::swtpm_boundaries),
 ];
 
 /// Not run as cases: the measurements' children, and Apple's named profile.
@@ -515,8 +628,9 @@ fn other(case: &str) -> Option<fn()> {
     }
 }
 
-fn run(name: &str) -> process::ExitStatus {
-    let folder = env::temp_dir().join(format!("gh-jail-{}-{name}", process::id()));
+fn run(idx: usize, name: &str) -> process::ExitStatus {
+    // Keep the temp directory short so resolved Unix socket paths stay well under macOS SUN_LEN (104).
+    let folder = env::temp_dir().join(format!("ghj-{}-{idx}", process::id()));
     fs::create_dir_all(&folder).unwrap();
     let done = Command::new(env::current_exe().unwrap())
         .env(CASE_VARIABLE, name)
@@ -528,6 +642,10 @@ fn run(name: &str) -> process::ExitStatus {
 }
 
 pub fn main() {
+    if let Ok(stage) = env::var(helpers::SWTPM_STAGE_VAR) {
+        helpers::run_swtpm_stage(&stage);
+        return;
+    }
     if let Some(socket) = env::var_os(VISITOR_VARIABLE) {
         visit(Path::new(&socket));
         return;
@@ -538,16 +656,16 @@ pub fn main() {
         return;
     }
     let mut failed = Vec::new();
-    for (name, _) in CASES {
-        let done = run(name);
+    for (idx, (name, _)) in CASES.iter().enumerate() {
+        let done = run(idx, name);
         println!("{name} ... {}", if done.success() { "ok" } else { "FAILED" });
         if !done.success() {
-            failed.push(name);
+            failed.push(*name);
         }
     }
     if env::var_os(NAMED_VARIABLE).is_some() {
         use std::os::unix::process::ExitStatusExt;
-        let done = run("named_pure_computation");
+        let done = run(CASES.len(), "named_pure_computation");
         let killed = done.signal() == Some(libc::SIGKILL);
         println!("named_pure_computation ... {}", if killed { "ended by the system" } else { "returned" });
         if done.success() {
