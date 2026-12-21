@@ -2,11 +2,7 @@
 //! Read and adjust the macOS host mixer belonging to a single VM.
 use crate::{store, vmm};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Output {
-    Mixer { level: u8, muted: bool },
-    LegacyCoreAudio,
-}
+pub use guesthouse_vm_control_core::Output;
 
 pub fn update(id: &str, desired: Option<(u8, bool)>) -> Result<Output, String> {
     let machines = store::default_folder().ok_or("The machines folder is unavailable.")?;

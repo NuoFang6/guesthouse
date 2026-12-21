@@ -16,12 +16,12 @@ use crate::jailing;
 use crate::kept_logs;
 use crate::log::write_log;
 use crate::machine::{Machine, sorted_names};
-use crate::monitor::Command as Qmp;
 use crate::processes::{memory_taken, passt_pid, qemu_pid};
 use crate::setup::swtpm_profile::{self, missing_rules};
 use crate::start_checks::SECOND_INSTANCE_REFUSAL;
 use crate::throwaway::ThrowawayRun;
 use crate::vm_args::{OUTPUT_FILE, PASST_PID_FILE, SERIAL_FD, Sound, VmPlan};
+use crate::vm_control::{QmpControl, VmmControl};
 use guesthouse_daemon::handover::leave_open_at;
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use std::fs::{self, File};
@@ -470,10 +470,10 @@ impl VmHost for LocalHost<'_> {
                 self.context.ask_monitor(None, &shutdown_keys());
                 left -= seconds / KEYS_SHARE;
                 if !self.wait_gone(seconds / KEYS_SHARE) {
-                    self.context.ask_monitor(None, &Qmp::bare("system_powerdown"));
+                    let _ = QmpControl::new(self.context, None).powerdown();
                 }
             } else {
-                self.context.ask_monitor(None, &Qmp::bare("system_powerdown"));
+                let _ = QmpControl::new(self.context, None).powerdown();
             }
             if !self.wait_gone(left) {
                 terminate(qemu_pid(self.context, None));

@@ -11,8 +11,8 @@ pub use local::{LocalHost, MACHINE_NOTE, last_words, sound_on_this_host};
 use crate::context::Context;
 use crate::failure::Result;
 use crate::machine::Machine;
-use crate::monitor::{Command as Qmp, WATCH_SOCKET};
 use crate::vm_args::VmPlan;
+use crate::vm_control::{QmpControl, VmmControl};
 
 /// How a VM stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,8 +34,7 @@ pub trait VmHost: Send + Sync {
 
 /// Presses a key on the watch monitor, which leaves the main one free.
 pub fn send_key(context: &Context, key: &str) {
-    let command = Qmp::new("send-key", serde_json::json!({"keys": [{"type": "qcode", "data": key}]}));
-    context.monitor.ask(&context.run_folder(None).join(WATCH_SOCKET), &command);
+    let _ = QmpControl::new(context, None).send_key(key);
 }
 
 #[cfg(test)]

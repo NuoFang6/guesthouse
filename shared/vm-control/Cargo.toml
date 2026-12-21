@@ -1,0 +1,11 @@
+[package]
+name = "guesthouse-vm-control-core"
+description = "What a host asks of a running VM, whatever runs it: whether it runs, to hold, go on, shut down, reset or end, a key, its disc and its sound. Nothing here calls the system, so every host can build on it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true

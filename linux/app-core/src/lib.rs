@@ -120,6 +120,7 @@ mod vcpu_control;
 pub mod vcpu_move;
 pub mod vcpu_pin;
 pub mod vm_args;
+pub mod vm_control;
 pub mod vm_host;
 pub mod writable_copy;
 pub mod zones;

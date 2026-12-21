@@ -89,7 +89,6 @@ use crate::kept_logs;
 use crate::library::MAX_DISK_GIB;
 use crate::log::{clock_text, write_log};
 use crate::machine::{Kind, Machine, load};
-use crate::monitor::Command as Qmp;
 use crate::network_settings::other_machines;
 use crate::pin_cores::preferred_cpus;
 use crate::processes::qemu_pid;
@@ -100,6 +99,7 @@ use crate::start_checks::{card_mates, start_problems, video_cap};
 use crate::tasks::{TaskRecord, write_task};
 use crate::text::shell_quote;
 use crate::vm_args::{Boot, VmPlan};
+use crate::vm_control::{QmpControl, VmmControl};
 use crate::vm_host::{Stopped, VmHost};
 use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
@@ -695,7 +695,8 @@ fn force_restart(task: &mut Task) -> Result<()> {
     }
     task.step("Force restarting the VM");
     let _ = write_log(task.context, "force_restart: sending QMP system_reset");
-    if task.context.ask_monitor(None, &Qmp::bare("system_reset")).is_none() {
+    let reset = QmpControl::new(task.context, None).reset();
+    if reset.is_err_and(|error| error.kind() == std::io::ErrorKind::NotConnected) {
         return Err(Failure::new("Could not reach QEMU to force restart the machine."));
     }
     Ok(())
@@ -744,8 +745,9 @@ fn clean_up(task: &mut Task) -> Result<()> {
 /// For a guest left paused.
 fn resume(task: &mut Task) -> Result<()> {
     task.step("Resuming the VM");
-    task.context.ask_monitor(None, &Qmp::bare("cont"));
-    task.error = if task.context.run_state(None).as_deref() == Some("running") {
+    let vm = QmpControl::new(task.context, None);
+    let _ = vm.cont();
+    task.error = if matches!(vm.is_running(), Ok(Some(true))) {
         "The VM had been left paused. It is running again."
     } else {
         "The VM is paused and would not resume."
@@ -930,6 +932,8 @@ fn keep_ended_run(context: &Context, action: &str) {
 
 #[cfg(test)]
 mod automatic_ram_tests;
+#[cfg(test)]
+mod control_pins;
 #[cfg(test)]
 mod nvapi_wrapper_tests;
 #[cfg(test)]

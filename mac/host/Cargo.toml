@@ -55,6 +55,8 @@ guesthouse-update-check.workspace = true
 guesthouse-catalog-core.workspace = true
 # Shared MCP wire/encoding/input contract for `guesthouse-vm mcp-screen`.
 guesthouse-mcp-core.workspace = true
+# What a host asks of a running VM, whatever runs it.
+guesthouse-vm-control-core.workspace = true
 
 # The report tool for when the app will not open, named and used as the Linux host's is.
 [[bin]]

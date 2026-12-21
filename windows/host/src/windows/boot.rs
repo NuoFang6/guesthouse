@@ -13,6 +13,7 @@ use crate::guest_ctl::{GuestCtl, LineWriter, read_lines};
 use crate::machine::Guest;
 use crate::record::{Record, files_disk};
 use crate::settings::BootSettings;
+use guesthouse_hcs::control::{HcsControl, VmmControl};
 use guesthouse_hcs::host;
 use guesthouse_hcs::hvsock::parse_guid;
 use guesthouse_hcs::network::{self, Endpoint, GUID};
@@ -23,7 +24,7 @@ use guesthouse_hcs::services;
 use guesthouse_hcs::system::{self, ComputeSystem};
 use guesthouse_hcs::worker;
 use guesthouse_jail::windows::{Handles, Jail, Jailed};
-use std::io::{PipeReader, Read, Write};
+use std::io::{ErrorKind, PipeReader, Read, Write};
 use std::os::windows::io::OwnedHandle;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -491,8 +492,9 @@ fn wait(
                 let name = running.id().to_owned();
                 let shutdown_sink = Arc::clone(sink);
                 thread::spawn(move || {
-                    if let Some(machine) = ComputeSystem::open(&name)
-                        && let Err(error) = machine.shut_down()
+                    // One HCS no longer has needs no asking.
+                    if let Err(error) = HcsControl::new(name).powerdown()
+                        && error.kind() != ErrorKind::NotFound
                     {
                         shutdown_sink.problem(error.to_string());
                     }

@@ -6,9 +6,8 @@
 use super::Task;
 use crate::failure::{Failure, Result};
 use crate::machine::Kind;
-use crate::monitor::{Command as Qmp, failed};
 use crate::pause;
-use crate::tasks::is_paused;
+use crate::vm_control::{QmpControl, VmmControl};
 use guesthouse_daemon::park::Op;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -121,13 +120,13 @@ fn take(task: &mut Task, steps: &[Step]) -> Result<()> {
 fn one(task: &mut Task, step: Step) -> Result<()> {
     match step {
         Step::Note => Ok(pause::write_note(task.context, &task.machine)?),
-        Step::Hold => ask_qemu(task, "stop", is_paused, STOP_REFUSED),
+        Step::Hold => vm(task).stop().map(drop).map_err(|_| Failure::new(STOP_REFUSED)),
         Step::Park => park(task),
         Step::Unpark => {
             unpark(task);
             Ok(())
         }
-        Step::Release => ask_qemu(task, "cont", |state| state == "running", CONT_REFUSED),
+        Step::Release => release(task),
         Step::Unnote => Ok(pause::remove_note(task.context)?),
         Step::Clock => {
             set_clock(task);
@@ -144,7 +143,7 @@ fn undo(task: &mut Task, step: Step) {
             let _ = pause::remove_note(task.context);
         }
         Step::Hold => {
-            task.context.ask_monitor(None, &Qmp::bare("cont"));
+            let _ = vm(task).cont();
         }
         Step::Park => {
             let _ = task.context.ask_daemon(None, Op::Unpark);
@@ -191,15 +190,19 @@ fn log(task: &Task, line: &str) {
     let _ = crate::log::write_log(task.context, &format!("{}: {line}", task.machine.name));
 }
 
-/// Sends `command`, then asks QEMU where the guest stands. A busy monitor that answered the command
-/// is taken at its word, as a stop that went through and is then rolled back would leave a held
-/// guest with nothing offering Continue.
-fn ask_qemu(task: &Task, command: &str, done: fn(&str) -> bool, refused: &str) -> Result<()> {
-    let answer = task.context.ask_monitor(None, &Qmp::bare(command));
-    match task.context.run_state(None) {
-        Some(state) if done(&state) => Ok(()),
-        None if !failed(&answer) => Ok(()),
-        _ => Err(Failure::new(refused)),
+/// The VM in this task's slot.
+fn vm<'a>(task: &Task<'a>) -> QmpControl<'a> {
+    QmpControl::new(task.context, None)
+}
+
+/// Lets the guest go, then asks QEMU where it stands. A busy monitor that answered the command is
+/// taken at its word, as it is for a stop.
+fn release(task: &Task) -> Result<()> {
+    let answered = vm(task).cont();
+    match vm(task).is_running() {
+        Ok(Some(true)) => Ok(()),
+        Ok(None) | Err(_) if answered.is_ok() => Ok(()),
+        _ => Err(Failure::new(CONT_REFUSED)),
     }
 }
 

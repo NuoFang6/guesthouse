@@ -12,6 +12,10 @@ license-file.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# What a host asks of a running VM, whatever runs it.
+[target.'cfg(windows)'.dependencies]
+guesthouse-vm-control-core.workspace = true
+
 # The calls into computecore.dll, computenetwork.dll, virtdisk.dll, SetupAPI and the rest of Win32.
 # Its bindings link each DLL by name, so no import library or SDK is needed to build.
 [target.'cfg(windows)'.dependencies.windows-sys]

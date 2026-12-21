@@ -5,7 +5,10 @@
 //! `resolve_vmm`, `resolve_vmm_decision`), backend lifecycle metadata and exit diagnosis
 //! (`VmmKind`, `VmmBackend`, `NativeBackend`), and runtime control (`VmmControl`, `NativeControl`).
 
-pub mod control;
+/// The control trait, which every host shares.
+pub mod control {
+    pub use guesthouse_vm_control_core::VmmControl;
+}
 mod discovery;
 pub mod native;
 mod routing;

@@ -92,6 +92,8 @@ guesthouse-report-core.workspace = true
 guesthouse-guest-names-core.workspace = true
 # Whether a running machine looks idle: the verdict, the reading of the guest's answer and the words.
 guesthouse-idle-core.workspace = true
+# What a host asks of a running VM, whatever runs it.
+guesthouse-vm-control-core.workspace = true
 # Recipes and lean Windows: the format, the shelf, the words, the fit and the files a machine keeps.
 guesthouse-recipes-core.workspace = true
 # Plugins: the manifest, the shelf, the consent, what a machine keeps and the link's messages.

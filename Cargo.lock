@@ -2344,6 +2344,7 @@ dependencies = [
  "guesthouse-start-checks-core",
  "guesthouse-state-core",
  "guesthouse-update-check",
+ "guesthouse-vm-control-core",
  "guesthouse-window-cells-core",
  "jiff 1.1.0",
  "libc",
@@ -2627,6 +2628,7 @@ dependencies = [
 name = "guesthouse-hcs"
 version = "0.22.0"
 dependencies = [
+ "guesthouse-vm-control-core",
  "serde",
  "serde_json",
  "windows-sys 0.61.2",
@@ -2671,6 +2673,7 @@ dependencies = [
  "guesthouse-snapshot-core",
  "guesthouse-state-core",
  "guesthouse-update-check",
+ "guesthouse-vm-control-core",
  "libc",
  "serde",
  "serde_json",
@@ -3069,6 +3072,10 @@ dependencies = [
  "guesthouse-helper-mac",
  "libc",
 ]
+
+[[package]]
+name = "guesthouse-vm-control-core"
+version = "0.22.0"
 
 [[package]]
 name = "guesthouse-vmm"

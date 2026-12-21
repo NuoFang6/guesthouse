@@ -9,7 +9,6 @@ use crate::gpu_support::{NO_GPU_PART, gpu_ready};
 use crate::host::{free_gib, host_ram_limit, plain_ram_limit};
 use crate::kept_logs;
 use crate::machine::{Kind, MAX_REFRESH_HZ, MIN_REFRESH_HZ, Machine, load_all, sorted_names};
-use crate::monitor::{Command, failed};
 use crate::network;
 use crate::recipe::RecipeKind;
 use crate::remote_access::{Access, access_problem, write_access};
@@ -17,8 +16,8 @@ use crate::settings::with_suffix;
 use crate::setup::guest_driver::guest_driver;
 use crate::snapshots::{list_snapshots, snapshots_folder};
 use crate::tasks::{State, slot_of, status};
+use crate::vm_control::{QmpControl, VmmControl};
 use crate::writable_copy::copy_writable;
-use serde_json::json;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -484,10 +483,9 @@ pub fn eject(context: &Context, machine: &mut Machine) -> Result<()> {
         return take_out_installer(context, machine);
     }
     if status(context, machine).state == State::Running {
-        let command = Command::new("eject", json!({"device": "cd0", "force": true}));
-        if failed(&context.ask_monitor(slot_of(context, machine), &command)) {
-            return Err(Failure::new("QEMU would not eject the ISO."));
-        }
+        QmpControl::new(context, slot_of(context, machine))
+            .change_disc(None, true)
+            .map_err(|_| Failure::new("QEMU would not eject the ISO."))?;
     }
     machine.iso.clear();
     machine.save(context)

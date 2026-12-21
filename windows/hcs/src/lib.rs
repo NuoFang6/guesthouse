@@ -7,6 +7,7 @@
 //! physical in `adapters`. The rest is Windows only:
 //!
 //! - `system`: computecore.dll, which creates, starts, changes and stops a machine.
+//! - `control`: a running machine asked by the trait every host asks its own through.
 //! - `network`: computenetwork.dll, the network a machine's card is plugged into.
 //! - `adapters`: the host's network adapters, and which of them a machine can be bridged onto.
 //! - `services`: whether a Windows service is installed and running, and in which process.
@@ -36,6 +37,8 @@ pub mod hvsock;
 pub mod neighbours;
 pub mod schema;
 
+#[cfg(windows)]
+pub mod control;
 #[cfg(windows)]
 pub mod disk;
 #[cfg(windows)]
