@@ -26,6 +26,16 @@ fn processor_switch(app: &App, id: &str, key: DevicesSwitch) -> Option<SwitchVm<
     })
 }
 
+/// The switch `key` of machine `id`'s Machine card, as the window gets it.
+fn machine_switch(app: &App, id: &str, key: DevicesSwitch) -> Option<SwitchVm<DevicesSwitch>> {
+    let model = app.build_model();
+    let vm = model.machines.into_iter().find(|vm| vm.id == id)?;
+    vm.areas.devices.machine?.rows.into_iter().find_map(|row| match row {
+        DevicesRow::Switch(switch) if switch.key == key => Some(switch),
+        _ => None,
+    })
+}
+
 fn toggle(app: &mut App, key: DevicesSwitch) {
     app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Toggle(key))));
 }
@@ -71,4 +81,54 @@ fn tso_and_memory_give_back_are_set_from_the_processor_card_of_a_linux_machine()
     assert!(!processor_switch(&app, "lin", DevicesSwitch::MemoryGiveBack).unwrap().can_edit);
     toggle(&mut app, DevicesSwitch::MemoryGiveBack);
     assert_eq!(file_of(&app, "lin")["memory_give_back"], true, "nothing written while installing");
+}
+
+#[test]
+fn qemu_fallback_switch_sets_vmm_preference_and_respects_confinement_and_install() {
+    use guesthouse_core::store;
+    use guesthouse_core::vmm::VmmPreference;
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "lin", "Fedora", "linux");
+    write_test_machine(tmp.path(), "win", "Windows", "windows");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.selected = Some("lin".into());
+
+    for id in ["lin", "win"] {
+        let row = machine_switch(&app, id, DevicesSwitch::QemuFallback)
+            .expect("both Linux and Windows machines have the switch");
+        assert!(!row.on && row.can_edit, "{id}: off by default and editable");
+        assert!(!row.subtitle.contains("next start"), "{id}: stopped machine takes it at start");
+    }
+    assert!(file_of(&app, "lin").get("vmm").is_none(), "default stays absent");
+
+    toggle(&mut app, DevicesSwitch::QemuFallback);
+    assert_eq!(file_of(&app, "lin")["vmm"], "qemu");
+    assert_eq!(app.current().unwrap().machine.vmm, VmmPreference::Qemu);
+    assert!(machine_switch(&app, "lin", DevicesSwitch::QemuFallback).unwrap().on);
+
+    toggle(&mut app, DevicesSwitch::QemuFallback);
+    assert_eq!(file_of(&app, "lin")["vmm"], "auto");
+    assert_eq!(app.current().unwrap().machine.vmm, VmmPreference::Auto);
+    assert!(!machine_switch(&app, "lin", DevicesSwitch::QemuFallback).unwrap().on);
+
+    // While running: still editable, and says it takes effect at the next start.
+    app.machines.iter_mut().find(|m| m.machine.id == "lin").unwrap().state = "running".into();
+    let row = machine_switch(&app, "lin", DevicesSwitch::QemuFallback).unwrap();
+    assert!(row.can_edit && row.subtitle.contains("next start"), "{}", row.subtitle);
+
+    // While installing: disabled and does not modify machine.json.
+    app.machines.iter_mut().find(|m| m.machine.id == "lin").unwrap().state = "installing".into();
+    assert!(!machine_switch(&app, "lin", DevicesSwitch::QemuFallback).unwrap().can_edit);
+    toggle(&mut app, DevicesSwitch::QemuFallback);
+    assert_eq!(file_of(&app, "lin")["vmm"], "auto", "nothing written while installing");
+
+    // With mandatory confinement enabled: disabled, explains why, and does not modify machine.json.
+    app.machines.iter_mut().find(|m| m.machine.id == "lin").unwrap().state = "stopped".into();
+    store::set_require_confinement(&app.machines_dir(), "lin", true).unwrap();
+    app.reload_machines();
+    let row = machine_switch(&app, "lin", DevicesSwitch::QemuFallback).unwrap();
+    assert!(!row.can_edit && row.subtitle.contains("confinement"), "{}", row.subtitle);
+    toggle(&mut app, DevicesSwitch::QemuFallback);
+    assert_eq!(file_of(&app, "lin")["vmm"], "auto", "nothing written when confined");
 }

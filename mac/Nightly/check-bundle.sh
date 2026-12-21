@@ -91,7 +91,7 @@ fi
 check "the framebuffer option ROM is in Contents/Resources/qemu, a whole number of 16 KiB" \
     test -s "$app/Contents/Resources/qemu/kosmfb.rom" -a "$(( $(wc -c <"$app/Contents/Resources/qemu/kosmfb.rom") % 16384 ))" -eq 0
 check "the libraries QEMU loads are in Contents/Frameworks" test -n "$(ls "$app/Contents/Frameworks" 2>/dev/null)"
-check "the notice and the licences are in the app" test -s "$app/Contents/Resources/NOTICE.txt" -a -s "$app/Contents/Resources/licences/Guesthouse-GPL-2.0.txt" -a -d "$app/Contents/Resources/qemu/licences"
+check "the notice and the licences are in the app" test -s "$app/Contents/Resources/NOTICE.txt" -a -s "$app/Contents/Resources/licences/Guesthouse-License.txt" -a -d "$app/Contents/Resources/qemu/licences"
 check "codesign --verify --deep --strict" codesign --verify --deep --strict "$app"
 
 # Every Mach-O file: the hardened runtime, and one identity. Ad hoc has no team, so the signature's

@@ -236,15 +236,14 @@ fi
 mkdir -p "$app/Contents/Resources/licences"
 licence_file=$here/../LICENSE
 [ -f "$licence_file" ] || licence_file=$here/LICENSE
-cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-GPL-2.0.txt"
+cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-License.txt"
 {
     echo "Guesthouse nightly $version, built from commit $commit of https://github.com/ruxnlabs/guesthouse"
     echo
     echo "Guesthouse itself (the app, its agent and, if they are here, guesthouse-vmm,"
-    echo "guesthouse-kosm-helper, guesthouse-fsd, guesthouse-pvg-host and guesthouse-share) is free"
-    echo "software under GPL-2.0-or-later. That repository at that commit is its source: mac/,"
-    echo "mac/host, mac/vmm, mac/kosm-bus-host, mac/fsd, mac/pvg-host and shared/share. The licence"
-    echo "is Contents/Resources/licences/Guesthouse-GPL-2.0.txt."
+    echo "guesthouse-kosm-helper, guesthouse-fsd, guesthouse-pvg-host and guesthouse-share) is"
+    echo "licensed under the RUXN Personal Use License 1.0 (LicenseRef-RUXN-Personal-1.0). The"
+    echo "licence is Contents/Resources/licences/Guesthouse-License.txt."
     if [ -d "$app/Contents/Resources/alpine/3.25/aarch64" ]; then
         echo
         echo "The Alpine APKs in Contents/Resources/alpine contain the Linux graphics driver from"
@@ -262,7 +261,8 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-GPL-2.0.txt"
     if [ -f "$app/Contents/Resources/GuesthouseOsmose.exe" ]; then
         echo
         echo "The Windows session helper (Contents/Resources/GuesthouseOsmose.exe) is also under"
-        echo "GPL-2.0-or-later. Its source is guest/windows/app at the same commit."
+        echo "the RUXN Personal Use License 1.0 (LicenseRef-RUXN-Personal-1.0). Its source is"
+        echo "guest/windows/app at the same commit."
     fi
     if [ -f "$app/Contents/Helpers/rmhost" ]; then
         remoteman_version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$here/rmhost/remoteman-source.json")
