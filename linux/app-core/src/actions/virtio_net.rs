@@ -11,7 +11,7 @@
 //! machine stays on the e1000e.
 
 use super::Task;
-use super::serial_driver::DRIVER_LICENCE;
+use super::virtio_disk::DRIVER_LICENCE;
 use crate::agent::guest_script;
 use crate::context::Context;
 use crate::failure::Result;

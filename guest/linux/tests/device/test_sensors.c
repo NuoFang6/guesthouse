@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 /*
  * A guest's sensor objects. The rule under test: a guest's calls work whether or not there's a daemon,
  * and with no daemon the page it maps has no readings. NVIDIA's user-mode driver won't start without

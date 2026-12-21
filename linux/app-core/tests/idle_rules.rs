@@ -49,7 +49,7 @@ fn the_script_says_its_parts_in_the_words_read_here() {
         "'power ok'",
         "'power failed'",
         "'input nobody'",
-        "\"input $idleSeconds\"",
+        "\"input $secs\"",
         "'input failed'",
         "'p|' + $idleText.Substring(0, [Math]::Min($idleCharsKept, $idleText.Length))",
         "lines.AppendLine(\"s|\" + one.Id + \"|\" + one.State + \"|\" + Marshal.PtrToStringUni(one.Station));",

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Input delivery to QEMU: fast zero-JSON shared-memory binary ring (`guesthouse-input-ring`)
 //! when `<run_dir>/input.ring` is available, with automatic fallback to the QMP socket
 //! (`input.sock`) for older QEMU builds, Windows guests, and remote/QMP-only setups.

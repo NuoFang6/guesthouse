@@ -19,22 +19,21 @@ pub(super) const SERIAL_FILE: &str = "serial.log";
 const SHARE_SCRIPT_SECONDS: u64 = 40;
 /// Where `share-start.ps1` has the share's address, which holds the key it is served under.
 const ADDRESS_MARK: &str = "@SHARE_ADDRESS@";
-/// Where the guest keeps the app's programs and scripts. Only SYSTEM and administrators may change
-/// either folder.
+/// Guest install directory for Guesthouse binaries and scripts (admin/SYSTEM writable).
 const GUEST_PROGRAM: &str = r"C:\Program Files\Guesthouse";
-/// Where it keeps what they read and write: the token, logs, results and files on their way in.
+/// Guest data directory for tokens, logs, and staged transfers (admin/SYSTEM writable).
 const GUEST_DATA: &str = r"C:\ProgramData\Guesthouse";
 const UPLOAD_SECONDS: u64 = 60;
 const PUT_MARK: &str = "file placed";
 
-/// A program or script of the app's, by its name in the guest's program folder.
+/// Returns the full guest path for a file in [`GUEST_PROGRAM`].
 pub(super) fn in_program(name: &str) -> String {
-    format!("{GUEST_PROGRAM}\\{name}")
+    format!(r"{GUEST_PROGRAM}\{name}")
 }
 
-/// What the guest keeps, by its name in the guest's data folder.
+/// Returns the full guest path for a file in [`GUEST_DATA`].
 pub(super) fn in_data(name: &str) -> String {
-    format!("{GUEST_DATA}\\{name}")
+    format!(r"{GUEST_DATA}\{name}")
 }
 
 /// A script for the user's session: its name, and how many seconds it gets.
@@ -45,9 +44,8 @@ pub(super) struct SessionScript {
     pub answer_seconds: u64,
 }
 
-/// What the agent's scripts reach the users' sessions by, in the guest's program folder.
+/// PowerShell helper used by guest scripts to invoke session commands.
 pub(super) const SESSION_CLIENT: &str = "session.ps1";
-/// What the guest says when no session has a helper to run a script in.
 const NO_SESSION: &str = "no session to run it in";
 const DISPLAY_SCRIPT: SessionScript = SessionScript { name: "display", patience: 25, answer_seconds: 40 };
 const SET_MODE_SCRIPT: SessionScript = SessionScript { name: "setmode", patience: 40, answer_seconds: 55 };
@@ -139,13 +137,13 @@ fn run_placed_script(task: &Task, script: SessionScript) -> Result<String> {
     Ok(task.ask_guest(&session_run(&in_program(&format!("{name}.ps1")), patience), answer_seconds))
 }
 
-/// What has the session's helper run `file`, for up to `patience` seconds.
-fn session_run(file: &str, patience: u32) -> String {
+/// Generates the PowerShell wrapper that executes `file` inside the active user session.
+fn session_run(file: &str, timeout_secs: u32) -> String {
+    let client = in_program(SESSION_CLIENT);
     format!(
-        ". '{}'\n$r = Invoke-SessionScript -File '{file}' -Seconds {patience}\n\
+        ". '{client}'\n$r = Invoke-SessionScript -File '{file}' -Seconds {timeout_secs}\n\
          if ($r.Ran) {{ \"session user $($r.User)\"; $r.Output }} elseif ($r.Nobody) {{ '{NO_SESSION}' }} \
-         else {{ \"not run: $($r.Trouble)\" }}",
-        in_program(SESSION_CLIENT)
+         else {{ \"not run: $($r.Trouble)\" }}"
     )
 }
 

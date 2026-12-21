@@ -12,7 +12,7 @@ Windows, Ubuntu, Android, and macOS guests running real 3D, compute, and hardwar
 
 [![Checks](https://img.shields.io/github/actions/workflow/status/ruxnlabs/guesthouse/checks.yml?branch=main&style=flat-square&label=checks)](https://github.com/ruxnlabs/guesthouse/actions/workflows/checks.yml)
 [![Release](https://img.shields.io/github/v/release/ruxnlabs/guesthouse?style=flat-square&label=linux&color=2ea043)](https://github.com/ruxnlabs/guesthouse/releases/latest)
-[![Licence](https://img.shields.io/github/license/ruxnlabs/guesthouse?style=flat-square&color=555)](LICENSE)
+[![Licence](https://img.shields.io/badge/licence-RUXN%20Personal%20Use%201.0-555?style=flat-square)](LICENSE)
 
 <br>
 
@@ -103,8 +103,16 @@ No proprietary NVIDIA, AMD, Intel, or Microsoft binaries live in this repository
 
 Teams running Guesthouse on workstations, CI runners or GPU servers can arrange paid pilots, support contracts, custom engineering and commercial licensing through [RUXN LLC Enterprise](https://ruxn.com/enterprise/). Reach us at [x@ruxn.com](mailto:x@ruxn.com).
 
+<!-- LICENSE-SUMMARY:START -->
 ## Licence
 
-Copyright (C) 2026 RUXN LLC and contributors. Released under [GPL-2.0-or-later](LICENSE) (including the QEMU patches), except where noted in [THIRD-PARTY.md](THIRD-PARTY.md).
+Copyright (C) 2026 RUXN LLC.
+
+Licensed under the **RUXN Personal Use License 1.0** ([LICENSE](LICENSE)): free for individual personal, non-commercial use only, subject to the conditions and restrictions in `LICENSE` (including a strict prohibition on Anthropic, PBC and on knowingly coding, modifying, training or bundling with Claude models or tools; personal MCP control of your own VM or host via ruxn-mcp is allowed).
+
+- **Commercial / business use:** requires a separate commercial license from RUXN LLC ([x@ruxn.com](mailto:x@ruxn.com)).
+- **Separate open-source components:** Separate open-source components (kernel drivers, QEMU patches, display drivers, WinFsp share helper, standalone Windows guest scripts, Nix/libvirt-spice packaging and docs, and third-party libraries) remain under their own licenses as listed in REUSE.toml, LICENSES/ and THIRD-PARTY.md.
+- **Earlier releases:** Earlier versions released prior to the license change remain under GPL-2.0-or-later for those versions.
+<!-- LICENSE-SUMMARY:END -->
 
 <sub>NVIDIA, GeForce, and CUDA are trademarks of NVIDIA Corporation. AMD and Radeon are trademarks of Advanced Micro Devices, Inc. Intel and Arc are trademarks of Intel Corporation. Microsoft, Windows, and Direct3D are trademarks of the Microsoft group of companies. Apple and macOS are trademarks of Apple Inc. Google, Android, and Google Play are trademarks of Google LLC. LineageOS is a trademark of LineageOS. Ubuntu is a trademark of Canonical Ltd. Linux is the registered trademark of Linus Torvalds. Vulkan and OpenGL ES are trademarks of the Khronos Group Inc. Guesthouse is a RUXN LLC project and is not made, endorsed, or supported by any of those organizations.</sub>

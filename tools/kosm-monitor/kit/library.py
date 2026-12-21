@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 """Build a local catalogue of the monitor's saved sessions. No game installation scan."""
 from html import escape
 import json

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! A snapshot of a running machine: its disks as a power cut at that moment would leave them, with
 //! no memory. Programs that run are not kept; going back starts the machine from that disk, its
 //! file systems replay their journals, and what a program had not saved is not there.

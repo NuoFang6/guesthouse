@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Text, images and files shared between the Mac's clipboard and a Linux or Windows machine's, while its
 //! screen is open.
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Asking a program what it can do before it is trusted with a machine: a QEMU without `pvg-fwd`
 //! would fail with a message nobody can act on. Each check runs the program for a moment with
 //! a harmless argument and reads what it says.

@@ -12,6 +12,7 @@
 //!   daemon serves it for a machine that runs a plugin granted it
 //!   ([`super::super::machine::wants_mirror`]). The mirror has one client, and a new one takes the place
 //!   of the old, so one plugin holds it at a time, for as long as its link lasts.
+//! - `memory-status` reads this run's RAM and the latest guest sample.
 //! - `move-vcpus` changes the placement of the running machine's threads.
 //! - `usb-list`, `usb-attach` and `usb-detach` apply only to devices the manifest lists.
 //!   One this PC is using goes only when the
@@ -41,6 +42,9 @@ impl Host<'_> {
     pub(super) fn act(&mut self, id: &str, asked: u64, request: &Request) {
         let done = match request {
             Request::WatchScreen => return self.watch_screen(id, asked),
+            Request::MemoryStatus => {
+                self.memory_status().map(|memory| Answer { memory: Some(memory), ..Answer::done(asked) })
+            }
             Request::MoveVcpus { to } => self.move_vcpus(to).map(|()| Answer::done(asked)),
             Request::UsbList => {
                 self.usb_list(id).map(|devices| Answer { devices: Some(devices), ..Answer::done(asked) })

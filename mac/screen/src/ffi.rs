@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! C FFI bindings to `rmframes` and the Cocoa/Metal Objective-C shim.
 
 use libc::{c_char, c_double, c_int, c_void};

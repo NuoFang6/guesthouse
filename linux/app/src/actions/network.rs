@@ -372,7 +372,6 @@ fn look_at_cards(app: &mut App, ticks: u32) {
     let state = &mut app.areas.network;
     if running.is_empty() {
         state.cards.clear();
-        state.card_looks.clear();
         return;
     }
     // Overview says the shown machine's part of it too.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Pause and continue of a running machine. Pause is QMP `stop`: the guest's processors stand
 //! (no CPU on the Mac), QEMU drains and flushes the disks, the memory and the graphics process
 //! stay as they are. Continue is `cont`, and then the guest's clock is set (`clock`): its

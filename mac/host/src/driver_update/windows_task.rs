@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The Windows guest's side: a start-time task, and the graphics driver's entry it runs.
 //!
 //! **The start-time task** (`START_TASK_FILE`, kept in Windows as `C:\ProgramData\Guesthouse\

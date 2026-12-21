@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Storage view model: main disk, APFS snapshots, extra disks, Duplicate/Throwaway/Export.
 
 use std::path::Path;

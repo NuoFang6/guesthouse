@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 # Built for Windows it is guesthouse-guest-app.exe, which runs as the signed-in user: a tray icon and
 # a window drawn with GPUI through `guesthouse-ui` (`shared/ui`), as the host apps are. It only reads

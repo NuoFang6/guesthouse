@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! USB host device enumeration (`system_profiler`) and QMP `usb-host` hot-plugging.
 
 use crate::{control, store};

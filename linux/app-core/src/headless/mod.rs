@@ -156,14 +156,12 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   set MACHINE SETTING VALUE  cores, ram, vram, screen, refresh, network, passt, bridge, only-through,
                              dns, sound, share, window-speed, dlss, start-unjailed, remote-desktop, ssh,
                              app-windows, remote-view, auto-snapshot, share-read-only, iso,
-                             throwaway, vendor-id, system-drive, allow-mcp, virtio-net
+                             throwaway, vendor-id, allow-mcp, virtio-net
                              ram takes a size in GiB or auto for installed Windows guests.
                              only-through is an interface's name, such as wg0, or off. dns is an
                              IPv4 address, or auto. iso is an ISO path, or none. vendor-id takes
                              retry: a Windows machine kept on Microsoft's vendor ID has its card
-                             maker's tried again at the next start. system-drive is a whole
-                             drive of this PC, by its name under /dev/disk/by-id, that a Windows
-                             machine starts from in place of its disk image, or none
+                             maker's tried again at the next start
   forward MACHINE add|remove tcp|udp HOST GUEST
                              a port on this PC that reaches a port in the guest
   disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow PATH GIB|remove PATH [--delete]

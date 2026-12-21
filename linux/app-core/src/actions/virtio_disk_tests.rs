@@ -156,29 +156,6 @@ fn a_windows_that_did_not_put_the_driver_on_the_scratch_disk_stays_on_nvme() {
 }
 
 #[test]
-fn only_a_windows_machine_on_nvme_that_never_went_back_is_moved() {
-    let rig = rig(NEEDS, STAGED_NOW, READY_NOW);
-    let windows = Machine { nvme: true, ..machine(&rig.context) };
-    let drive = Some(crate::machine::Drive::new("nvme-Disk_1"));
-    let not_due = [
-        Machine { kind: Kind::Plain, ..windows.clone() },
-        Machine { nvme: false, ..windows.clone() },
-        Machine { installing: true, ..windows.clone() },
-        Machine { throwaway: true, ..windows.clone() },
-        Machine { system_drive: drive, ..windows.clone() },
-        Machine { virtio_disk: true, ..windows.clone() },
-    ];
-    for vm in not_due {
-        assert!(!ready_windows(&mut Task::new(&rig.context, &rig.host, "start", vm)).unwrap());
-    }
-    assert_eq!(pending(&rig.context, &windows), Some("move"));
-    fs::write(refused_file(&rig.context, &windows), "it did not boot\n").unwrap();
-    assert_eq!(pending(&rig.context, &windows), None);
-    assert!(!ready_windows(&mut Task::new(&rig.context, &rig.host, "start", windows)).unwrap());
-    assert!(rig.guest.asked.lock().unwrap().is_empty());
-}
-
-#[test]
 fn the_scratch_disk_is_read_only_on_virtio_and_the_moved_disk_boots_from_virtio() {
     let rig = rig(NEEDS, STAGED_NOW, READY_NOW);
     let windows = Machine { nvme: true, ..machine(&rig.context) };

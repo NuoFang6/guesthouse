@@ -9,6 +9,7 @@
 //! the host does for a plugin that asks, on the machine, its CPUs, its USB devices and its screen, is
 //! `requests.rs`.
 
+mod memory;
 mod provider;
 #[path = "requests.rs"]
 mod requests;
@@ -89,6 +90,7 @@ pub struct Host<'a> {
     plugins: BTreeMap<String, Served>,
     look: Option<Look>,
     seen: Option<(u8, Seen)>,
+    memory: memory::Readings,
     next_look: Duration,
     stamp: Stamp,
     written: Option<HostState>,
@@ -109,6 +111,7 @@ impl<'a> Host<'a> {
             plugins: BTreeMap::new(),
             look: None,
             seen: None,
+            memory: memory::Readings::default(),
             next_look: Duration::ZERO,
             stamp: Vec::new(),
             written: None,
@@ -187,6 +190,7 @@ impl<'a> Host<'a> {
     /// Looks at the machine, and tells each plugin that subscribed what changed.
     fn look_again(&mut self) {
         let found = status_looking(self.context, &self.machine, self.seen, false);
+        let previous = self.seen;
         self.seen = found.slot.zip(found.qemu).filter(|_| found.state == State::Running);
         let now = Look::of(self.context, &self.machine, &found);
         let events = self.look.as_ref().map(|before| changes(before, &now)).unwrap_or_default();
@@ -206,6 +210,9 @@ impl<'a> Host<'a> {
                 )
             });
         self.look = Some(now);
+        if reset || previous != self.seen {
+            self.memory = memory::Readings::default();
+        }
         self.check_usb(reset);
         for event in events {
             self.tell(&event);

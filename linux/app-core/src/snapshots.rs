@@ -28,9 +28,6 @@ pub struct Snapshot {
     pub automatic: bool,
 }
 
-/// What a machine on a drive is told it can't do with snapshots, as [`Machine::needs_disk_image`] says it.
-pub const HAVE_SNAPSHOTS: &str = "have snapshots";
-
 pub fn snapshots_folder(context: &Context, machine: &Machine) -> PathBuf {
     machine.folder(context).join("snapshots")
 }
@@ -42,8 +39,7 @@ pub fn snapshot_file(context: &Context, machine: &Machine, tag: &str, suffix: &s
 /// Oldest first. Only what the disk holds and has its firmware file beside it: anything else was made
 /// some other way, or is what a crash left of an unfinished snapshot.
 pub fn list_snapshots(context: &Context, machine: &Machine) -> Vec<Snapshot> {
-    // A disk image it went back from to start from a drive keeps its snapshots, which aren't the drive's.
-    if machine.system_drive.is_some() || !snapshots_folder(context, machine).is_dir() {
+    if !snapshots_folder(context, machine).is_dir() {
         return Vec::new();
     }
     let Ok(info) = disk_info(&machine.disk) else { return Vec::new() };
@@ -68,7 +64,6 @@ pub fn list_snapshots(context: &Context, machine: &Machine) -> Vec<Snapshot> {
 }
 
 fn find_snapshot(context: &Context, machine: &Machine, tag: &str) -> Result<Snapshot> {
-    machine.needs_disk_image(HAVE_SNAPSHOTS)?;
     let found = list_snapshots(context, machine).into_iter().find(|snapshot| snapshot.tag == tag);
     found.ok_or_else(|| Failure::new("That snapshot is gone."))
 }
@@ -76,9 +71,6 @@ fn find_snapshot(context: &Context, machine: &Machine, tag: &str) -> Result<Snap
 /// Says why this machine's snapshots can't change now. qemu-img refuses a disk that is in use too,
 /// which covers a VM this copy of the app can't see.
 fn snapshot_problem(context: &Context, machine: &Machine) -> Option<Failure> {
-    if let Err(failure) = machine.needs_disk_image(HAVE_SNAPSHOTS) {
-        return Some(failure);
-    }
     let running = running_vms(context).get(&context.slot.number()).is_some_and(|qemu| qemu.runs(machine));
     if running {
         return Some(Failure::new("Shut the VM down first."));

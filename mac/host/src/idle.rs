@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Idle detection for running guests: samples the running VMM host process (`guesthouse-vmm` or
 //! QEMU) CPU via `proc_pid_rusage` and queries Windows user/session/power signals over the
 //! virtio-serial guest channel, judged by `guesthouse-idle-core`.

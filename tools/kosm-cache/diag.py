@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 # Usage: python3 -I tools/kosm-cache/diag.py report capture.trace [--pid PID]
 """Summarize saved Kosm P/L/U records or measure dark pixels in PNG regions.
 

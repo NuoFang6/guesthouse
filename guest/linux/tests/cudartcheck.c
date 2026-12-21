@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 /* The CUDA runtime, which is what a program built with nvcc goes through, as against the driver API of cudavec.
  * It starts the runtime, reads the clock rates (the runtime's own start asks the driver for those), and fills
  * device memory and managed memory, with every value checked. It needs a libcudart, which comes with a CUDA

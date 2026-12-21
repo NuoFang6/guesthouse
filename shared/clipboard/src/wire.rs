@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The port's words of version 2: kinds besides text, and raw bytes after a header line.
 //!
 //! Version 1 is `{"hello":1}` and `{"text":"..."}`. A helper of version 2 says

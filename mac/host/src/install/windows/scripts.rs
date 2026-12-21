@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Guest-side PowerShell scripts for a Windows 11 ARM install: writing status markers back to
 //! the `RUXN` stick, installing the graphics driver, virtio-win's drivers and the clipboard's helper
 //! at first logon, and saving the single paravirtualized display topology on the first start

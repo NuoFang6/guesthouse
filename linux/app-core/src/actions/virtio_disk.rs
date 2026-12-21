@@ -12,7 +12,7 @@
 //! start. Only a machine already on NVMe moves, so a machine on SATA goes to NVMe first.
 
 use super::Task;
-use super::serial_driver::DRIVER_LICENCE;
+pub(super) const DRIVER_LICENCE: &str = "virtio-win_license.txt";
 use crate::agent::guest_script;
 use crate::context::Context;
 use crate::failure::Result;
@@ -78,7 +78,6 @@ fn due(context: &Context, machine: &Machine) -> bool {
     machine.kind == Kind::Windows
         && machine.nvme
         && !machine.virtio_disk
-        && machine.system_drive.is_none()
         && !machine.installing
         && !machine.throwaway
         && !super::nvme_move::on_trial(context, machine)
@@ -87,7 +86,7 @@ fn due(context: &Context, machine: &Machine) -> bool {
 
 /// Whether this start is the machine's first on virtio since it moved there.
 pub(super) fn on_trial(context: &Context, machine: &Machine) -> bool {
-    machine.virtio_disk && machine.system_drive.is_none() && trial_file(context, machine).is_file()
+    machine.virtio_disk && trial_file(context, machine).is_file()
 }
 
 /// Puts the disk's next start on virtio on trial, for a Windows that may be from before the move. If it

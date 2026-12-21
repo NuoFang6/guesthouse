@@ -1,5 +1,5 @@
 //! A pretend helper for tests: a TCP server on loopback that speaks the guest's side of the contract
-//! from what a test tells it. It checks the key the way the real one does, says hello and the layout,
+//! from scripted replies. Validates the per-start key with the real handshake, sends hello/layout,
 //! answers requests, and can be made to do what a real one does when things go wrong: close without a
 //! word, say nothing, speak another version, drop the connection, or be replaced by a second client.
 
@@ -56,7 +56,7 @@ pub struct FakeHelper {
     inner: Arc<Mutex<Inner>>,
     responder: Arc<Mutex<Responder>>,
     stop: Arc<AtomicBool>,
-    /// Where the key it was started with is kept, as the host keeps a start's.
+    /// Temp directory storing the helper's active key file.
     kept: Scratch,
 }
 
@@ -78,7 +78,7 @@ impl FakeHelper {
         self.qemu.end()
     }
 
-    /// The key it was started with, as the host keeps it.
+    /// Returns a [`HelperKey`] handle backed by this stand-in's key file.
     pub fn key(&self) -> HelperKey {
         HelperKey::in_file(self.kept.path(KEY_FILE))
     }

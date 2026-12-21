@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Shared Settings, About, Report, Shortcuts, App Log, and Mac Settings extras mapping.
 
 use guesthouse_ui::areas::dialogs::{

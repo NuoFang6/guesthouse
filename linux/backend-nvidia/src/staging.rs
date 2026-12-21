@@ -78,8 +78,6 @@ fn copy_side(
 /// The copy channel, and where it lives.
 #[derive(Debug)]
 pub struct Copier {
-    /// The surface whose waiters the copy's releases wake, if one was made.
-    pub(crate) wakes: Option<crate::wakes::Wakes>,
     pub(crate) channel: CopyChannel,
     pub(crate) space: SpaceId,
     pub(crate) area: u64,
@@ -120,8 +118,8 @@ impl<R: Rm> NvidiaBackend<R> {
         &mut self,
         area: u64,
         space: SpaceId,
-        host: &mut dyn HostServices,
-    ) -> Result<(CopyChannel, Option<crate::wakes::Wakes>), RmError> {
+        _host: &mut dyn HostServices,
+    ) -> Result<CopyChannel, RmError> {
         let place = ChannelPlace {
             ring_address: area,
             ring_entries: RING_ENTRIES,
@@ -133,38 +131,9 @@ impl<R: Rm> NvidiaBackend<R> {
         };
         let generation = self.generation;
         let sizes = self.host_branch;
-        let mut channel =
-            Channel::new(&mut self.device, generation, sizes, address_space, place, Engine::Copy)
-                .map(CopyChannel::new)?;
-        // The surface's address comes from the same allocator as the channel's, beside it.
-        let mut wakes = None;
-        if std::env::var("GUESTHOUSE_WAKES").ok().as_deref() != Some("0") {
-            let fd = self.device.rm.wake_fd();
-            let parent = self.device.subdevice;
-            if let (Some(fd), Ok(at)) = (fd, host.take_gpu_addresses(4096, CHANNEL_ADDRESS_ALIGN)) {
-                match crate::wakes::Wakes::new(&mut self.device, address_space, at, parent) {
-                    Ok(mut made) => match made.bind(&mut self.device, channel.channel.handle(), true) {
-                        Ok(()) => {
-                            channel.signal = Some((made.slot_address(0), made.surface, fd));
-                            wakes = Some(made);
-                        }
-                        Err(error) => {
-                            // A surface nothing is bound to never raises the interrupt, so its
-                            // waiters would only ever time out on the backstop. Closed, and the
-                            // copies take the polling they always had.
-                            log::warn!(
-                                "the copy channel is not bound to the surface, so its copies are polled: {error}"
-                            );
-                            let _ = made.close(&mut self.device);
-                        }
-                    },
-                    Err(error) => {
-                        log::warn!("no semaphore surface for the copies, so they are polled: {error}")
-                    }
-                }
-            }
-        }
-        Ok((channel, wakes))
+        let channel = Channel::new(&mut self.device, generation, sizes, address_space, place, Engine::Copy)
+            .map(CopyChannel::new)?;
+        Ok(channel)
     }
 
     /// The copy channel, made the first time something needs it.
@@ -176,16 +145,9 @@ impl<R: Rm> NvidiaBackend<R> {
         if self.copier.is_none() {
             let size = AREA_SIZE as u64 + COPY_AREA_EXTRA;
             let area = host.take_gpu_addresses(size, CHANNEL_ADDRESS_ALIGN)?;
-            let (channel, wakes) = self.make_copy_channel(area, space, host).map_err(memory_error)?;
-            self.copier = Some(Copier {
-                wakes,
-                channel,
-                space,
-                area,
-                running: false,
-                retried: false,
-                kinds_said: Vec::new(),
-            });
+            let channel = self.make_copy_channel(area, space, host).map_err(memory_error)?;
+            self.copier =
+                Some(Copier { channel, space, area, running: false, retried: false, kinds_said: Vec::new() });
         }
         Ok(self.copier.as_mut().expect("made just above"))
     }
@@ -338,25 +300,12 @@ impl<R: Rm> NvidiaBackend<R> {
     ) -> Result<Vec<Vec<u32>>, RmError> {
         let mut copier = self.copier.take().expect("a copy channel to replace");
         let unfinished = copier.channel.take_unfinished();
-        // The surface's unbinds name the channel, so they go while it still lives. Its page stays
-        // mapped until the channel is closed, as a channel that timed out can still end its batch
-        // late with a write to the slot, and that write must not land on an unmapped address.
-        let mut old = copier.wakes.take();
-        if let Some(old) = old.as_mut() {
-            old.unbind(&mut self.device);
-        }
         if let Some(space) = self.spaces.get(&copier.space)
             && let Err(error) = copier.channel.channel.close(&mut self.device, space)
         {
             log::warn!("closing the old copy channel: {error}");
         }
-        if let Some(mut old) = old
-            && let Err(error) = old.close(&mut self.device)
-        {
-            log::warn!("closing the old surface: {error}");
-        }
-        let (channel, wakes) = self.make_copy_channel(copier.area, copier.space, host)?;
-        copier.wakes = wakes;
+        let channel = self.make_copy_channel(copier.area, copier.space, host)?;
         self.copier = Some(Copier { channel, ..copier });
         Ok(unfinished)
     }
@@ -704,8 +653,7 @@ pub(crate) mod tests {
 
     pub(crate) const AREA: u64 = 0x800_0000;
 
-    /// Places for the copy channel and whatever it needs, handed out one after another as the host
-    /// does, as a copy asks for no more of the host.
+    /// Minimal bump allocator serving copy-channel GPU address ranges in tests.
     pub(crate) struct AreaOnly(pub(crate) u64);
 
     impl HostServices for AreaOnly {
@@ -760,53 +708,5 @@ pub(crate) mod tests {
             Some(Status::UNSUCCESSFUL)
         );
         assert_eq!(backend.take_fault(), None);
-    }
-
-    #[test]
-    fn a_surface_that_will_not_bind_leaves_the_copies_polled() {
-        use crate::rm::classes::{SURFACE_BIND_CHANNEL, SURFACE_REGISTER_WAITER};
-        use crate::rm::fake::Call;
-        use guesthouse_backend::Backend;
-        let mut rm = FakeRm::new();
-        rm.wake = Some(0);
-        rm.refuse_control = Some(SURFACE_BIND_CHANNEL);
-        let mut backend = crate::fake_guest::fake_backend(rm);
-        let range = guesthouse_backend::GpuRange { start: 0x400_0000, end: 0x1_0000_0000 };
-        let space = backend.create_address_space(&[range]).unwrap();
-        let copy = SlotCopy { own_space: space, ..slot_copy(None) };
-        assert!(matches!(backend.start_frame_copy(&mut AreaOnly(AREA), &copy), StagingStart::Running));
-        // No waiter is armed for a copy that is only polled, and the surface and its memory were
-        // taken back rather than left half-made.
-        let calls = &backend.device().rm.calls;
-        assert!(!calls.iter().any(|call| matches!(
-            call,
-            Call::Control { command, .. } if *command == SURFACE_REGISTER_WAITER
-        )));
-        assert!(calls.iter().any(|call| matches!(call, Call::Free { .. })));
-    }
-
-    #[test]
-    fn a_bound_surface_arms_a_waiter_for_each_batch() {
-        use crate::rm::STATUS_OK;
-        use crate::rm::classes::{SURFACE_BIND_CHANNEL, SURFACE_REGISTER_WAITER};
-        use crate::rm::fake::Call;
-        use guesthouse_backend::Backend;
-        let mut rm = FakeRm::new();
-        rm.wake = Some(0);
-        rm.answer(SURFACE_BIND_CHANNEL, |_| STATUS_OK);
-        let mut backend = crate::fake_guest::fake_backend(rm);
-        let range = guesthouse_backend::GpuRange { start: 0x400_0000, end: 0x1_0000_0000 };
-        let space = backend.create_address_space(&[range]).unwrap();
-        let copy = SlotCopy { own_space: space, ..slot_copy(None) };
-        let mut host = AreaOnly(AREA);
-        assert!(matches!(backend.start_frame_copy(&mut host, &copy), StagingStart::Running));
-        let calls = &backend.device().rm.calls;
-        assert!(calls.iter().any(|call| matches!(
-            call,
-            Call::Control { command, .. } if *command == SURFACE_REGISTER_WAITER
-        )));
-        // The session's blocking wait takes the backend's own, which sleeps on the surface.
-        backend.copier.as_ref().expect("a copy runs").channel.pretend_finished();
-        assert_eq!(backend.wait_staging_copy(&mut host), guesthouse_messages::Status::SUCCESS);
     }
 }

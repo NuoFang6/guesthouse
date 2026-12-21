@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! What starting a machine runs: the command lines of QEMU and of `guesthouse-pvg-host`, the
 //! graphics process. Paths here are absolute, so nothing depends on where the agent was started.
 //! Lines of the lab's run.sh that are only for debugging (the `-trace` options) are left out.

@@ -18,8 +18,6 @@ const ENGINE_CAPACITY: &str = "drm-engine-capacity-";
 /// by on the same clock.
 const ENGINE_CYCLES: &str = "drm-cycles-";
 const ENGINE_TOTAL_CYCLES: &str = "drm-total-cycles-";
-const RESIDENT_VRAM: &str = "drm-resident-vram";
-const TOTAL_VRAM: &str = "drm-total-vram";
 const NANOSECONDS: &str = "ns";
 const DESCRIPTORS: &str = "fdinfo";
 
@@ -43,8 +41,6 @@ pub struct Client {
     /// The card's PCI address, where the driver says.
     pub card: Option<String>,
     pub engines: BTreeMap<String, EngineCount>,
-    /// Resident (or total) VRAM reported for this client in bytes, if any.
-    pub vram_bytes: Option<u64>,
 }
 
 impl Client {
@@ -69,32 +65,12 @@ fn engine<'a>(engines: &'a mut BTreeMap<String, EngineCount>, name: &str) -> &'a
     engines.entry(name.to_owned()).or_insert(EngineCount { capacity: 1, ..EngineCount::default() })
 }
 
-/// A memory size in bytes from a DRM fdinfo value (e.g. `"110504 KiB"`).
-fn memory_bytes(value: &str) -> Option<u64> {
-    let mut words = value.split_whitespace();
-    let count: u64 = words.next()?.parse().ok()?;
-    let scale = match words.next() {
-        None | Some("B") => 1,
-        Some("KiB") => 1 << 10,
-        Some("MiB") => 1 << 20,
-        Some("GiB") => 1 << 30,
-        _ => return None,
-    };
-    count.checked_mul(scale)
-}
-
-fn add_vram(slot: &mut Option<u64>, bytes: u64) {
-    *slot = Some(slot.unwrap_or(0).saturating_add(bytes));
-}
-
 /// Reads one descriptor's fdinfo. `None` for one that isn't a card's client, as most aren't.
 pub fn parse(text: &str) -> Option<Client> {
     let mut driver = None;
     let mut id = None;
     let mut card = None;
     let mut engines = BTreeMap::new();
-    let mut resident_vram = None;
-    let mut total_vram = None;
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else { continue };
         let (key, value) = (key.trim(), value.trim());
@@ -104,14 +80,6 @@ pub fn parse(text: &str) -> Option<Client> {
             id = number(value);
         } else if key == CARD {
             card = Some(value.to_owned());
-        } else if key.starts_with(RESIDENT_VRAM) {
-            if let Some(bytes) = memory_bytes(value) {
-                add_vram(&mut resident_vram, bytes);
-            }
-        } else if key.starts_with(TOTAL_VRAM) {
-            if let Some(bytes) = memory_bytes(value) {
-                add_vram(&mut total_vram, bytes);
-            }
         } else if let Some(name) = key.strip_prefix(ENGINE_CAPACITY) {
             if let Some(count) = number(value).and_then(|count| u32::try_from(count).ok()) {
                 engine(&mut engines, name).capacity = count.max(1);
@@ -130,7 +98,7 @@ pub fn parse(text: &str) -> Option<Client> {
             engine(&mut engines, name).busy = cycles;
         }
     }
-    Some(Client { driver: driver?, id: id?, card, engines, vram_bytes: resident_vram.or(total_vram) })
+    Some(Client { driver: driver?, id: id?, card, engines })
 }
 
 /// The card clients a process holds, read from `processes`, which is `/proc` outside tests. A process
@@ -164,7 +132,6 @@ pub(crate) mod tests {
         assert_eq!(client.card.as_deref(), Some("0000:14:00.0"));
         assert_eq!(client.engines["gfx"], EngineCount { busy: 4_671_345_800, clock: None, capacity: 1 });
         assert_eq!(client.engines["dma"].busy, 7_263_120);
-        assert_eq!(client.vram_bytes, Some(110_504 << 10));
         assert_eq!(client.engines.len(), 2, "memory lines are not engines");
     }
 
@@ -176,7 +143,6 @@ pub(crate) mod tests {
             EngineCount { busy: 28_257_900, clock: Some(7_655_183_225), capacity: 1 }
         );
         assert_eq!(client.engines["ccs"].capacity, 2);
-        assert_eq!(client.vram_bytes, Some(40_960 << 10));
         assert!(!client.engines.contains_key("capacity-ccs"));
     }
 
@@ -204,14 +170,5 @@ pub(crate) mod tests {
         let clients = clients_of(&processes, 42);
         assert_eq!(clients.iter().map(|client| client.id).collect::<Vec<_>>(), [3162]);
         assert!(clients_of(&processes, 43).is_empty(), "a process that has gone");
-    }
-
-    #[test]
-    fn resident_vram_is_preferred_over_total_and_multi_tile_sums() {
-        let text = "drm-driver:\txe\ndrm-client-id:\t9\n\
-            drm-total-vram0:\t100 MiB\ndrm-resident-vram0:\t40 MiB\n\
-            drm-total-vram1:\t50 MiB\ndrm-resident-vram1:\t10 MiB\n";
-        let client = parse(text).unwrap();
-        assert_eq!(client.vram_bytes, Some(50 << 20));
     }
 }

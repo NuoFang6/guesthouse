@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Just enough HTTP/1.1 for one client on a pipe.
 
 use crate::listing::http_date;

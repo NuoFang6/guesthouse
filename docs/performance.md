@@ -35,8 +35,6 @@ Godot's test scenes in Direct3D 12 run at about 850 fps for the light one and ab
 
 **Vulkan and OpenGL on NVIDIA present without a copy.** By default NVIDIA's driver presents OpenGL, and Vulkan with vsync off, through a copy of every frame the CPU has to wait on, and in the VM that can cost up to half the frame rate. With **Faster programs in a window** on, the machine sets three of the driver's own settings in its global profile at every start, so both present through DXGI on the card. My test window went from about 1,000 frames a second to about 1,300 in Vulkan and 2,000 in OpenGL, and fullscreen from about 750 to 1,350 and 2,200, with the picture the same to the pixel. Under a heavy load Vulkan matches Direct3D 12. A program with its own NVIDIA profile value keeps it, and so does a value you set in the global profile yourself.
 
-One of those settings, `0x20324987`, is `0x102`. Its bit 8 has the swap chain take OpenGL's own surface, and its bit 1 has the driver present OpenGL from the program's thread instead of a thread of its own. With the driver's thread a program that draws while its window is still being made could wait for its first frame forever, and GravityMark's OpenGL test never showed its window ([#698](https://github.com/ruxnlabs/guesthouse/issues/698)). Bit 1 costs OpenGL some speed: on an RTX 4080 Superposition at 1080p Extreme in OpenGL scored 15 to 19% less with it, and its top frame rate went from about 105 to about 80. Going back to the copy cost 31%. The OpenGL numbers for the test window above are from before bit 1. Versions before it set `0x100`, and a machine that has that from them gets `0x102` at its next start with the setting on, unless you changed it since.
-
 Our display used to carry the name of Microsoft's remote desktop display, as NVIDIA's OpenGL and Vulkan driver only found its GPU through a display like that. Once Windows sees NVIDIA's vendor number on the render device, the driver finds the GPU without it, and the name only got in the way: OpenGL was composed through a copy of its window, and no Vulkan program could import memory from Direct3D or another Vulkan device, which capture tools and interop need. So on NVIDIA machines that show NVIDIA's number, the display is now called "Guesthouse Display", from the start after the one that names it.
 
 Direct3D 11 in a window had the same copy, because Windows only spares it for programs it counts as games. A machine's **Faster programs in a window** setting, which is on unless you turn it off, tells Windows to treat every program outside the Windows folder that way. My test window went from about 1,150 frames a second to 4,300 with it, and windowed Superposition stopped copying. It goes by folder, one entry for each folder at the top of a drive, so a program in a folder made since the machine last started waits for the next start. A program you gave its own "Optimizations for windowed games" choice in Windows' graphics settings keeps the copy. Turn the setting off if a program's window flickers or stays blank, and Windows and the driver's profile get back exactly what they had. The display's name below isn't part of the setting, as it helps whatever the setting says.
@@ -59,7 +57,7 @@ A program that asks Media Foundation for a hardware encoder finds NVIDIA's too. 
 
 ### Windows on AMD
 
-These numbers are from the integrated RDNA2 Radeon in the same Ryzen, with AMD's driver 32.0.21045.20006 in Windows. The same pixel tests pass there: the Direct3D 11 triangle matches WARP exactly, and Vulkan and OpenGL windows come out with 0 wrong pixels. Hardware video is on by default, decode and encode on the card's own video engine, and [card support](card-support.md#hardware-decodingencoding-amd) says what has run. On a tester's RX 9070 XT, Superposition at 720p Low went from 21,920 to 36,903 with the speed work in 0.5.2, and 4K Optimized reaches 72% of the same card on the host.
+These numbers are from the integrated RDNA2 Radeon in the same Ryzen, with AMD's driver 32.0.21045.20006 in Windows. The same pixel tests pass there: the Direct3D 11 triangle matches WARP exactly, and Vulkan and OpenGL windows come out with 0 wrong pixels. Hardware video is on by default, decode and encode on the card's own video engine, and [card support](card-support.md#hardware-video-decode--encode) says what has run. On a tester's RX 9070 XT, Superposition at 720p Low went from 21,920 to 36,903 with the speed work in 0.5.2, and 4K Optimized reaches 72% of the same card on the host.
 
 ### Linux guests
 
@@ -78,23 +76,3 @@ In theory this route isn't tied to the 5090 the way the Windows one is. It forwa
 Delay is where it's behind. A simple app takes about 20 to 30 ms from key press to picture, against about 11.5 on the host, and Godot takes 40 to 100 ms, more on Vulkan than OpenGL.
 
 An AMD card, built in or not, can give a Linux guest its 3D too, through virtio-gpu's native context: the guest runs Mesa's radeonsi and RADV on the real card. Ubuntu sets itself up for it, and a Linux you install yourself has a setup script. It has run on two integrated Radeons so far, mine and a tester's 780M, so a discrete or older card may not work yet, and if it doesn't the guest falls back or boots without the GPU. Reports welcome. See [`guest/linux/`](../guest/linux/README.md#an-amd-card).
-
-### Huge pages for the guest's RAM
-
-On a Linux host the guest's RAM is a shared memory file, which QEMU maps on a 2 MiB boundary. When the host gives shared memory transparent huge pages, KVM maps the guest's RAM with 2 MiB pages, not 4 KiB ones, and the guest's CPU spends less time walking page tables. In a CPU-bound scene of a Direct3D 11 game on an RX 7800 XT, that took 84 fps to 100. Most distributions leave it off (`advise`), and then nothing changes.
-
-To turn it on at every boot on a host with systemd:
-
-```sh
-echo 'w /sys/kernel/mm/transparent_hugepage/shmem_enabled - - - - within_size' | sudo tee /etc/tmpfiles.d/guesthouse-thp.conf
-sudo systemd-tmpfiles --create /etc/tmpfiles.d/guesthouse-thp.conf
-```
-
-The second line sets it now, so a restart isn't needed. Machines started after that get huge pages. `cat /sys/kernel/mm/transparent_hugepage/shmem_enabled` shows `[within_size]` when it's on. On Linux 6.14 and later, `transparent_hugepage_shmem=within_size` on the kernel command line does the same.
-
-`within_size` gives a file huge pages only where they fit inside its size. It applies to all shared memory on the host, not only the guest's. To undo it, delete the file and set it back:
-
-```sh
-sudo rm /etc/tmpfiles.d/guesthouse-thp.conf
-echo advise | sudo tee /sys/kernel/mm/transparent_hugepage/shmem_enabled
-```

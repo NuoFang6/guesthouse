@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 #
 # Builds Guesthouse Tools' setup on Linux, unsigned, from this tree, and puts it beside the guest's files as
 # guesthouse-tools-setup.exe, where the app takes it for the install disc (linux/app-core's install.rs).

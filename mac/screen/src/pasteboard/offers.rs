@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 use super::*;
 use guesthouse_core::clipboard::wire;
 use serde_json::{Value, json};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Guest memory for Kosmodrom: a guest physical address turned into a place in this process, through
 //! the mappings `guest_ram` made of the files QEMU handed over.
 //!

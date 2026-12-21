@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
 // Include inside the local AppKit replay after osmose.inc, immediately before its final PASS.
 // Window lists and icons as a replaced helper could send them, and callbacks that arrive after
 // their window is gone. Build with -fsanitize=address,undefined. Define GH_HOSTILE_BASE to run

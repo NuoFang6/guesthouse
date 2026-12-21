@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Network & Sharing view-model mapping (`NetworkMode`, port forwards, MAC, Sharing, Remote View, MCP).
 
 use std::path::Path;

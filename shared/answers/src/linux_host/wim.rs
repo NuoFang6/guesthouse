@@ -33,8 +33,8 @@ pub fn images_in(text: &str) -> Vec<(String, String, u32, String)> {
         let image = &rest[start..start + end];
         let build = field(image, "BUILD").and_then(|text| text.parse().ok());
         if let (Some(name), Some(build), Some(arch)) = (field(image, "NAME"), build, field(image, "ARCH")) {
-            let shown = field(image, "DISPLAYNAME").unwrap_or(name);
-            images.push((name.to_owned(), shown.to_owned(), build, arch.to_owned()));
+            let label = field(image, "DISPLAYNAME").unwrap_or(name);
+            images.push((String::from(name), String::from(label), build, String::from(arch)));
         }
         rest = &rest[start + end..];
     }

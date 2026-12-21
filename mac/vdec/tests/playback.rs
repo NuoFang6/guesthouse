@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Feed real B pictures to the sandboxed helper, in the order a demuxer sends them.
 #![cfg(target_os = "macos")]
 

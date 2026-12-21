@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 /*
  * Stands in for nvfwd-sensord in test_sensors, which starts it the same way. FAKE_SENSORD says how it
  * behaves: "good", "no-page" as on a driver it doesn't know, "silent" to exit with nothing said,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Volatile Windows mapping status. Never interpret guest text as a path or a preference.
 
 use rustix::fs::OFlags;

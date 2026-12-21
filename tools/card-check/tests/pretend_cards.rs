@@ -46,14 +46,7 @@ const CARDS: [Expected; 3] = [
         nodes: 15,
         classes: 127,
         copy_caps: 0x1A0,
-        channels: &[
-            "graphics",
-            "copy",
-            "video engine 0x13 (class 0xC9B0)",
-            "video engine 0x1b (class 0xC9B7)",
-            "video engine 0x1c (class 0xC9B7)",
-            "video engine 0x33 (class 0xC9FA)",
-        ],
+        channels: NO_VIDEO_CHANNELS,
     },
     Expected {
         card: &FAKE_AMPERE,
@@ -84,9 +77,9 @@ const CARDS: [Expected; 3] = [
 ];
 
 /// The pretend Ada card's classes, with the deferred one it leaves out.
-const ADA_CLASSES_WITH_DEFERRED: [u32; 15] = [
+const ADA_CLASSES_WITH_DEFERRED: [u32; 14] = [
     0x902D, 0xA140, 0xC36F, 0xC361, 0xC46F, 0xC461, 0xC56F, 0xC561, 0xC7B5, 0xC997, 0xC9B0, 0xC9B7, 0xC9C0,
-    0xC9FA, 0x5080,
+    0x5080,
 ];
 
 fn device_on(card: &FakeCard) -> Device<FakeRm> {
@@ -150,15 +143,14 @@ fn the_pretend_cards_are_read_as_the_tables_say() {
 }
 
 #[test]
-fn the_pretend_cards_are_experimental_and_of_their_generations_ada_and_ampere_have_run() {
+fn the_pretend_cards_are_experimental_and_of_their_generations_only_ampere_has_run() {
     for expected in &CARDS {
         let findings = findings_on(expected.card);
-        let ever_run = expected.generation == &ADA || expected.generation == &AMPERE;
+        let ever_run = expected.generation == &AMPERE;
         let wanted = Verdict::Experimental { generation: expected.generation.name, ever_run };
         assert_eq!(findings.verdict, wanted);
         let text = card_lines(0, &findings);
-        let said =
-            text.contains(&format!("{} has run a guest, but this card has not.", expected.generation.name));
+        let said = text.contains(&format!("{} has run a guest, but this card has not.", AMPERE.name));
         assert_eq!(said, ever_run, "{text}");
     }
 }
@@ -219,9 +211,7 @@ fn the_report_names_the_classes_a_card_does_not_list() {
     let findings = findings_on(&FakeCard { classes: &[0x902D], ..FAKE_ADA });
     let text = card_lines(0, &findings);
     assert!(
-        text.contains(
-            "Classes Ada uses but the card does not list: C56F C7B5 C561 C997 C9C0 A140 5080 C9B0 C9B7 C9FA"
-        ),
+        text.contains("Classes Ada uses but the card does not list: C56F C7B5 C561 C997 C9C0 A140 5080"),
         "{text}"
     );
     let findings = findings_on(&FakeCard { classes: &ADA_CLASSES_WITH_DEFERRED, ..FAKE_ADA });
@@ -353,10 +343,8 @@ fn a_card_whose_number_and_name_do_not_line_up_gets_no_channel() {
         told.push(label.to_owned());
         Ok(())
     });
-    let ada = &CARDS[0];
-    assert_eq!(ada.generation, &ADA);
-    assert_eq!(ran.unwrap().len(), ada.channels.len());
-    assert_eq!(told, ada.channels);
+    assert_eq!(ran.unwrap().len(), 2);
+    assert_eq!(told, ["graphics", "copy"]);
 }
 
 #[test]

@@ -6,7 +6,6 @@ use super::display;
 use super::guest_tools;
 use super::identity::set_up_identity;
 use super::recipe;
-use super::serial_driver;
 use super::{KEY_POLL, Task, plan_for, start_if_there_is_room};
 use crate::agent::{QUICK_SECONDS, guest_script, make_password, make_token};
 use crate::context::Context;
@@ -73,9 +72,8 @@ const RIGHTS_SAID_MOST: usize = 400;
 
 /// Puts the guest's folder back to SYSTEM and administrators alone, at every start, before anything
 /// else is sent: setup does it in a guest made since, and this does it in one made before. A sign-in
-/// password Windows left in the registry moves to the LSA secret in the same go, and the tasks the
-/// guest runs at a sign-in come to run for whoever signs in. What the guest says goes to the log, and
-/// the start goes on whatever it says.
+/// migrates any registry auto-logon password to an LSA secret and updates sign-in task ACLs.
+/// Output is logged without aborting startup on errors.
 pub(super) fn keep_guest_folder(task: &Task) {
     let script = guest_script(task.context, LOGON_SECRET_SCRIPT)
         .and_then(|secret| Ok(format!("{secret}\n{}", guest_script(task.context, RIGHTS_SCRIPT)?)));
@@ -236,15 +234,6 @@ fn fill_answer_disc(context: &Context, machine: &Machine, files: &Path) -> Resul
     if access.is_on(Service::Ssh) {
         copy_writable(context.paths.openssh_installer(), files.join(INSTALLER_ON_DISC))?;
     }
-    // Setup puts in the driver of the agent's port, when this program folder has it.
-    let serial_driver = context.paths.serial_driver();
-    if serial_driver::has_driver(&serial_driver) {
-        let on_disc = files.join(serial_driver::DRIVER_ON_DISC);
-        fs::create_dir_all(&on_disc)?;
-        for name in serial_driver::DRIVER_FILES {
-            copy_writable(serial_driver.join(name), on_disc.join(name))?;
-        }
-    }
     let zone = zones::host_zone(zones::HOST_ZONE_LINK);
     let mut answers = if let Some(server) = &machine.windows_server {
         // The ISO may have changed since 'new'. Never fall back to the default Windows 11 image.
@@ -398,7 +387,6 @@ fn check_guest(task: &Task) -> Result<()> {
 /// nothing, as a half-finished Windows isn't worth keeping.
 pub fn install(task: &mut Task) -> Result<()> {
     let context = task.context;
-    task.machine.needs_disk_image("have Windows installed again")?;
     if !task.machine.owns_files(context) {
         return Err(Failure::new(NOT_IN_FOLDER));
     }

@@ -21,7 +21,6 @@ mod claims;
 pub mod partitions;
 
 pub use claims::{OtherMachines, drive_note, drive_problems, why_not_offered, why_partition_not_offered};
-pub(crate) use claims::{Role, claimant};
 
 /// Where QEMU finds the first drive open. The memory is at 12 and 13, the network at 10 and 11 and the
 /// unix sockets a jail's launcher opens from 20, so a drive's numbers are clear of all three.
@@ -346,14 +345,14 @@ pub(crate) fn not_a_drive(id: &str) -> String {
     format!("{id} is not a drive.")
 }
 
-pub(crate) fn is_a_partition(id: &str) -> String {
+fn is_a_partition(id: &str) -> String {
     format!(
         "{id} is a partition. Windows can't use one without its disk, and writes to it anyway, so only \
          whole disks can be given."
     )
 }
 
-pub(crate) fn node(context: &Context, drive: &Drive) -> PathBuf {
+fn node(context: &Context, drive: &Drive) -> PathBuf {
     context.drive_ids.join(&drive.id)
 }
 
@@ -385,7 +384,7 @@ pub(crate) fn busy_partition(context: &Context, drive: &Drive, uuid: &str) -> St
 
 /// Whether the name leads to a partition. It's the device that says so, in sysfs, and not how the name
 /// is spelled.
-pub(crate) fn is_partition(context: &Context, drive: &Drive) -> bool {
+fn is_partition(context: &Context, drive: &Drive) -> bool {
     let Ok(real) = fs::canonicalize(node(context, drive)) else { return false };
     let Some(name) = real.file_name() else { return false };
     context.block_devices.join(name).join(PARTITION_FILE).exists()
@@ -395,9 +394,11 @@ pub fn add_drive(context: &Context, machine: &mut Machine, drive: Drive) -> Resu
     if machine.android() {
         return Err(Failure::new("Android has no driver for the controller a drive goes on."));
     }
-    let others = OtherMachines::read(context, machine);
-    if let Some((other, claim)) = claimant(&drive, Role::Beside, &others) {
-        return Err(Failure(claim.problem(other, &drive.title())));
+    let (others, _) = crate::machine::load_all(context);
+    if let Some(other) =
+        others.iter().find(|other| other.id != machine.id && other.drives.iter().any(|d| d.id == drive.id))
+    {
+        return Err(Failure::new(format!("{} is already attached to {}.", drive.title(), other.name)));
     }
     let before = machine.drives.clone();
     // A drive is one disk in the guest, whatever of it is given, as two disks made from it would have the
@@ -502,7 +503,7 @@ fn open_drive(context: &Context, drive: &Drive) -> Result<OwnedFd> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::testing::{Scratch, scratch_context};
     use std::io::Read;
@@ -519,7 +520,7 @@ pub(crate) mod tests {
         scratch.write(&format!("block/{name}/device/model"), format!("{model}  \n"));
     }
 
-    pub(crate) fn fake_partition(scratch: &Scratch, disk: &str, name: &str, dev: &str, sectors: u64) {
+    fn fake_partition(scratch: &Scratch, disk: &str, name: &str, dev: &str, sectors: u64) {
         scratch.write(&format!("block/{disk}/{name}/partition"), "1\n");
         scratch.write(&format!("block/{name}/partition"), "1\n");
         scratch.write(&format!("block/{disk}/{name}/dev"), format!("{dev}\n"));
@@ -545,11 +546,6 @@ pub(crate) mod tests {
         name_it(scratch, "ata-Samsung_SSD_860_S3Z-part1", "sda1");
         name_it(scratch, "ata-Samsung_SSD_860_S3Z-part2", "sda2");
         scratch_context(scratch)
-    }
-
-    /// Other machines, all of them running.
-    pub(crate) fn running(machines: &[Machine]) -> OtherMachines {
-        OtherMachines { all: machines.to_vec(), running: machines.to_vec() }
     }
 
     fn drive_named<'a>(found: &'a [HostDrive], id: &str) -> &'a HostDrive {
@@ -741,7 +737,11 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let context = pc_with_a_disk(&scratch);
         let other = Machine { name: "Games".into(), ..machine_with(&["ata-Samsung_SSD_860_S3Z"]) };
-        let found = drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &running(&[other]));
+        let found = drive_problems(
+            &context,
+            &machine_with(&["ata-Samsung_SSD_860_S3Z"]),
+            &OtherMachines::from_running(&[other]),
+        );
         assert!(says(&found, "in use by Games, which is running"), "{found:?}");
     }
 
@@ -839,7 +839,11 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let context = pc_with_a_disk(&scratch);
         let games = Machine { name: "Games".into(), ..machine_with(&["ata-Samsung_SSD_860_S3Z"]) };
-        let found = drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &running(&[games]));
+        let found = drive_problems(
+            &context,
+            &machine_with(&["ata-Samsung_SSD_860_S3Z"]),
+            &OtherMachines::from_running(&[games]),
+        );
         assert!(says(&found, "in use by Games, which is running"), "{found:?}");
     }
     #[test]
@@ -894,7 +898,8 @@ pub(crate) mod tests {
         let free = HostDrive { in_use: None, ..disk.clone() };
         assert_eq!(why_not_offered(&free, &nobody, &OtherMachines::default()), None);
         let games = Machine { name: "Games".into(), ..machine_with(&[&disk.id]) };
-        let reason = why_not_offered(&free, &nobody, &running(std::slice::from_ref(&games)));
+        let reason =
+            why_not_offered(&free, &nobody, &OtherMachines::from_running(std::slice::from_ref(&games)));
         assert_eq!(reason.as_deref(), Some("In use by Games, which is running."));
         assert_eq!(
             why_not_offered(&free, &games, &OtherMachines::default()).as_deref(),

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 /* Present on Wayland: NVIDIA's own Wayland WSI offers no device here, so frames go to the compositor as shared memory. */
 #include "nvfwd_wsi.h"
 

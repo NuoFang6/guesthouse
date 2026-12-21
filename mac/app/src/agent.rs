@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Connection to `guesthouse-agent` over Unix socket (dev/isolated) or XPC (signed bundle).
 
 use std::collections::{HashMap, VecDeque};

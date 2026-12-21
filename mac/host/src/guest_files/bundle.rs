@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Clipboard file trees. Each record is i32 name length, UTF-8 relative name, i32
 //! file length (-1 for a directory), contents. Little endian, parents first.
 //! No links, permissions, absolute paths or host paths on the wire.

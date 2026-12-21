@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
 #import "media_shim.h"
 #import "../../host/include/guesthouse_core.h"
 #import <AVFoundation/AVFoundation.h>

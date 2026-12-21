@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
 #import "../../screen/shim/osmose_icon.h"
 #import <CoreServices/CoreServices.h>
 

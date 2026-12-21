@@ -3,7 +3,6 @@
 //! The machine's settings and the state of the PC go in, and [`VmPlan::qemu_command`] gives the words
 //! to run. The order of devices is what the guest has already seen, so it must not change.
 
-mod agent_port;
 mod amd;
 mod android;
 mod arguments;
@@ -26,13 +25,11 @@ mod throwaway;
 mod tpm_jail;
 mod ubuntu;
 
-pub use agent_port::{AGENT_CHARDEV, AGENT_PORT_NAME, AGENT_SOCKET};
 pub use amd::{AmdBoot, RENDER_SERVER};
 pub use android::{AndroidBoot, AndroidCard, LOGCAT_FILE};
 pub use arguments::XHCI_PORTS;
 pub use clipboard_port::{CLIPBOARD_CHARDEV, CLIPBOARD_PORT_NAME, CLIPBOARD_SOCKET};
 pub use disk_node::names_disk_file;
-pub use drives::names_system_drive;
 pub use macos::{MacosBoot, MacosCard, UDMABUF};
 pub use nic::{
     PASST_PID_FILE, only_through_probe_words, passt_probe_words, picked_port_forward, picked_udp_port_forward,
@@ -179,13 +176,9 @@ pub struct VmPlan {
     pub screen: String,
     /// Reims needs the rate before the guest starts.
     pub refresh_hz: u32,
-    /// The disk image. Empty for a machine that starts from `system_drive`.
+    /// Path to the VM disk image.
     pub disk: String,
-    /// The drive of this PC the guest starts from in place of a disk image, which the app opens and
-    /// hands to QEMU as it does `drives`.
-    pub system_drive: Option<Drive>,
-    /// The disk is on an NVMe controller, not the SATA one. A system drive is on the one its kind of
-    /// drive has on the PC, as the Windows on it knows only that: see [`crate::system_drive::Shape`].
+    /// Attaches the disk via NVMe instead of SATA.
     pub nvme: bool,
     /// The disk is on virtio, which a Windows machine moves to once Windows has the driver. Never a
     /// system drive's.
@@ -193,7 +186,7 @@ pub struct VmPlan {
     /// A small scratch disk on virtio for one boot, which Windows puts virtio-win's disk driver on
     /// before the machine's own disk moves there: see `actions::virtio_disk`.
     pub scratch_disk: Option<String>,
-    /// What the disk's device adds for a system drive's sectors, if they aren't the plain ones.
+    /// Extra sector parameters appended to the disk device option string.
     pub disk_sectors: String,
     pub vars: String,
     /// The folder of the machine's virtual TPM.
@@ -307,7 +300,6 @@ impl VmPlan {
             None => None,
         };
         let mac = card_address(context, machine, &boot);
-        let shape = machine.system_drive.as_ref().map(|drive| crate::system_drive::Shape::of(context, drive));
         let plugin_ports = plugin_ports::plugin_ports_for(context, machine, &boot);
         Self {
             boot,
@@ -331,14 +323,11 @@ impl VmPlan {
             } else {
                 machine.basic_screen().to_owned()
             },
-            disk: if machine.system_drive.is_some() { String::new() } else { machine.disk.clone() },
-            system_drive: machine.system_drive.clone(),
-            nvme: shape.map_or(machine.nvme, |shape| shape.nvme),
-            virtio_disk: machine.kind == Kind::Windows
-                && machine.virtio_disk
-                && machine.system_drive.is_none(),
+            disk: machine.disk.clone(),
+            nvme: machine.nvme,
+            virtio_disk: machine.kind == Kind::Windows && machine.virtio_disk,
             scratch_disk: crate::actions::virtio_scratch_disk(context, machine),
-            disk_sectors: shape.map(|shape| shape.sector_words()).unwrap_or_default(),
+            disk_sectors: String::new(),
             vars: machine.vars.clone(),
             tpm: machine.tpm.then(|| machine.tpm_folder(context)),
             pin: None,
@@ -457,6 +446,5 @@ mod extra_disk_tests;
 #[cfg(test)]
 mod passt_run_tests;
 #[cfg(test)]
-mod system_drive_tests;
 #[cfg(test)]
 mod tests;

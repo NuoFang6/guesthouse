@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 // Usage: draw nearest|linear|edge|manual|invariant|mixed > pixels.bin
 // compare.py builds the shaders in the working directory and checks both planes.
 #include <stdbool.h>

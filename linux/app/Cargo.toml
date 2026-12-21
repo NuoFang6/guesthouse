@@ -6,7 +6,7 @@ edition.workspace = true
 # guesthouse-app-core (rar-rs) needs this.
 rust-version = "1.95"
 publish.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [[bin]]
 name = "guesthouse"

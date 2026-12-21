@@ -64,14 +64,15 @@ fn running_the_steps_again_ends_the_earlier_runs_own_process_tree_first() {
     assert!(wrote < run.find("Say 'begin'").unwrap(), "written before any step starts");
     let start = guest_script("recipe-start.ps1");
     let read = start.find("Get-Content -LiteralPath (Join-Path $earlierWork 'run.pid')").unwrap();
-    let only_the_runner = start.find("CommandLine -like \"*-File `\"$runnerFile`\"*\"").unwrap();
+    let only_the_runner =
+        start.find("CommandLine -like \"*-File `\"$runnerFile`\"*\"").expect("runner filter");
     let ended = start.find("taskkill.exe /PID $earlier /T /F").unwrap();
     let cleared = start.find("Remove-Item \"$folder\\*\"").unwrap();
     assert!(read < only_the_runner && only_the_runner < ended && ended < cleared, "{start}");
     assert!(!start.contains("Stop-Process -Name") && !start.contains("/IM "), "never by name");
 }
 
-/// The account may not write in Guesthouse's folders, so the steps write in a folder of its own, in its profile,
+/// Standard accounts cannot write under Guesthouse directories, so step outputs go under the user profile,
 /// a new one each run. SYSTEM gives the account no rights anywhere and takes nothing away there.
 #[test]
 fn the_steps_write_in_the_accounts_own_folder_and_nothing_of_systems() {
@@ -91,10 +92,8 @@ fn the_steps_write_in_the_accounts_own_folder_and_nothing_of_systems() {
         )
     );
     assert!(run.contains("$folder = $Work\n"));
-    assert!(
-        STATUS_ASK.contains("C:\\ProgramData\\Guesthouse\\recipe\\work.txt")
-            && STATUS_ASK.contains("'status.txt'")
-    );
+    assert!(STATUS_ASK.contains(r"C:\ProgramData\Guesthouse\recipe\work.txt"));
+    assert!(STATUS_ASK.contains("'status.txt'"));
 }
 
 #[test]

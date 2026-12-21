@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! A stand-in for QEMU, for trying the agent with no guest. It takes the arguments the agent
 //! The program is for macOS; on any other system it does nothing, so the workspace builds everywhere.
 

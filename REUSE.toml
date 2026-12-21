@@ -1,0 +1,161 @@
+version = 1
+
+[[annotations]]
+path = "**"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 RUXN LLC"
+SPDX-License-Identifier = "LicenseRef-RUXN-Personal-1.0"
+
+[[annotations]]
+path = "guest/drivers/linux-pvg/driver/**"
+precedence = "override"
+SPDX-FileCopyrightText = "Contributors"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = [
+  "guest/drivers/linux-pvg/uapi/**",
+  "guest/drivers/linux-pvg/driver/kosm_protocol.h",
+  "guest/drivers/linux-pvg/package/build-mesa.sh",
+  "guest/drivers/linux-pvg/package/vm-mesa.sh",
+  "guest/drivers/linux-pvg/package/drirc/10-pvg.conf",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "guest/drivers/linux-pvg/package/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = "guest/drivers/windows-pvg/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "guest/drivers/windows-display/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2024 Virtual Display"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "guest/share/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+[[annotations]]
+path = "qemu/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "QEMU contributors"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = [
+  "mac/rmhost/**",
+  "mac/rmframes/**",
+  "mac/kosmfb/**",
+  "mac/pvg-host/shim/rmframes/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "windows/host/guest/linux/dxgkrnl/guesthouse-compat.h"
+precedence = "override"
+SPDX-FileCopyrightText = "Microsoft Corporation and contributors"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = [
+  "windows/installer/GPL-3.0.txt",
+  "windows/installer/WinFsp-License.txt",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "Upstream copyright holders"
+SPDX-License-Identifier = "GPL-3.0-only"
+
+[[annotations]]
+path = "site/public/fonts/**"
+precedence = "override"
+SPDX-FileCopyrightText = "Font authors"
+SPDX-License-Identifier = "OFL-1.1"
+
+[[annotations]]
+path = [
+  "docs/standalone-spicedisplay.md",
+  "docs/standalone-spicedisplay/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = [
+  "flake.nix",
+  "flake.lock",
+  "packaging/nix/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = [
+  "guest/windows/agent.ps1",
+  "guest/windows/guest-tools.ps1",
+  "guest/windows/session.ps1",
+  "guest/windows/handover.ps1",
+  "guest/windows/helper-link.ps1",
+  "guest/windows/uninstall.ps1",
+  "guest/windows/window-size-ask.ps1",
+  "guest/windows/guest-rights.ps1",
+  "guest/windows/serial-driver.ps1",
+  "guest/windows/setup.ps1",
+  "guest/windows/clipboard-ask.ps1",
+  "guest/windows/console.ps1",
+  "guest/windows/helper-stop.ps1",
+  "guest/windows/recipe-start.ps1",
+  "guest/windows/check.ps1",
+  "guest/windows/share-start.ps1",
+  "guest/windows/setmode.ps1",
+  "guest/windows/lean-start.ps1",
+  "guest/windows/SetupComplete.cmd",
+  "guest/windows/api-check.ps1",
+  "guest/windows/recipe-run.ps1",
+  "guest/windows/amd-package.ps1",
+  "guest/windows/display-remove.ps1",
+  "guest/windows/display.ps1",
+  "guest/windows/finish.ps1",
+  "guest/windows/gpu-identity.ps1",
+  "guest/windows/ssh.ps1",
+  "linux/app-core/data/apply-display.ps1",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 RUXN LLC and contributors"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = [
+  "guest/linux/guest/**",
+  "guest/linux/kapi/**",
+  "windows/host/guest/linux/ghkms/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 RUXN LLC"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = [
+  "guest/linux/guest/fd_controls.h",
+  "guest/linux/guest/nv_tables_extra.h",
+  "windows/host/guest/linux/ghkms/ghkms_uapi.h",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 RUXN LLC"
+SPDX-License-Identifier = "MIT"

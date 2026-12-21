@@ -110,7 +110,7 @@ The printed list is about 90 words. In groups:
 
 - **The guest needs these.** `q35` with `smm=on` and the secure-boot flash drives, the Hyper-V CPU flags, the clock words (`-rtc`, `kvm-pit`), the VGA and its memory size, which the firmware picks the screen mode from, the disk as the first boot device (on NVMe for a machine made or moved there, on AHCI for one still on SATA), and every GPU word: the VMBus devices, the two sockets, the two memory backends and `-machine memory-backend=ram0`. Keep the devices in the printed order. Windows was installed with them in those places, and moving them makes it see new hardware.
 - **These are yours.** `-name`, `-smp`, the paths of the disk and the firmware, the network (`-nic`, with the forwards to the agent and the guest's helpers), the sound, the serial log, the debug log, the TPM, and the relative USB mouse. `-m` and the RAM backend's size are yours too, if they agree with `GUESTHOUSE_RAM` and with each other.
-- **Only the app uses these.** `-display dbus,p2p=yes` and the four `-qmp` sockets are how the app's viewer and its controls reach QEMU. Without the app you can drop them. Keep one `-qmp` of your own to talk to QEMU. The agent's serial port (`virtio-serial-pci` in slot `0x1d`, its `virtserialport` and the `agent.sock` socket) is how the app asks the agent. Drop it too if you like: the agent answers on its forward as well.
+- **Only the app uses these.** `-display dbus,p2p=yes` and the four `-qmp` sockets are how the app's viewer and its controls reach QEMU. Without the app you can drop them. Keep one `-qmp` of your own to talk to QEMU.
 
 That's my reading of it. I haven't taken words out one at a time to see what breaks.
 
@@ -214,7 +214,7 @@ The app stops a machine by asking Windows to shut down through its agent. Here u
 - **There's no viewer.** The picture goes to the app's viewer, which this route doesn't have. Use Remote Desktop, or Sunshine on NVIDIA. [Without a window](headless.md) says how to reach the guest.
 - **QEMU's jail is yours.** See above.
 - **A drive of the host's is open to everyone.** The app opens each drive it gives a machine exclusively, so the kernel refuses to mount it while the machine runs. The printed command opens it by its name under `/dev/disk/by-id` instead, and nothing stops a mount. Don't mount a drive while QEMU has it.
-- **The agent's token** is in the machine's folder, `guest.token`. Only the app makes requests of the agent, so nothing here needs it. The agent answers on a loopback port QEMU picks at each start, which `info usernet` on QEMU's monitor shows, and on its serial port's socket in the run folder.
+- **The agent's token** is in the machine's folder, `guest.token`. Only the app makes requests of the agent, so nothing here needs it. The agent answers on a loopback port QEMU picks at each start, which `info usernet` on QEMU's monitor shows.
 - **It isn't tested every release.** The daemon's jail and the memory files are, in the test suite, and `guesthouse-vm command` is tested for the words it prints. A whole GPU machine on this route isn't.
 
 ## Linux guests

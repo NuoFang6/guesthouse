@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Agent communication over NSXPCConnection (signed/launchd) or Unix socket, plus machine lookup.
 
 use crate::ffi::{

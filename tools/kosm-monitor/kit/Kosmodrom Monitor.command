@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 # Usage: double-click in Finder to start Kosmodrom Monitor.
 set -eu
 cd "$(dirname "$0")"

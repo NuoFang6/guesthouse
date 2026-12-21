@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! What the guest said about its driver, read strictly. The guest is not trusted: from all it
 //! writes (Windows into `GHSTAT.TXT` on the stick, Linux on its serial port) only whole lines of
 //! a few fixed shapes are taken, and from those only a version (three numbers) and a short code.

@@ -197,16 +197,12 @@ pub(super) fn command(context: &Context, machine: &Machine, out: &mut dyn Write)
         writeln!(out, "# shows, to a request with the token in {}.", token.display())?;
         writeln!(out, "# Only Guesthouse's app makes requests of it.")?;
     }
-    if !plan.opened_drives().is_empty() {
+    if !plan.drives.is_empty() {
         writeln!(
             out,
             "# The app opens each drive exclusively, so the host can't mount it while the machine runs."
         )?;
         writeln!(out, "# Here nothing stops that: don't mount a drive while QEMU has it.")?;
-        writeln!(
-            out,
-            "# QEMU opens each by its name, so the user it runs as must be able to read and write it."
-        )?;
     }
     show(out, &qemu_steps(&plan))?;
     if let Some(files) = &plan.memory_by_path {

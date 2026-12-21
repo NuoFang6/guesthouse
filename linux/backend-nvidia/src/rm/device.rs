@@ -319,17 +319,6 @@ impl<R: Rm> Device<R> {
         Ok((handle, u64::from_le_bytes(given)))
     }
 
-    /// Makes system memory the RM owns, which the kernel can map to the CPU. A semaphore
-    /// surface's slots must live in memory of exactly this kind.
-    pub fn alloc_sysmem(&mut self, size: u64) -> Result<Handle, RmError> {
-        let mut params = vec![0; self.sizes.memory_params];
-        put_u32(&mut params, MEMORY_PARAM_OWNER, MEMORY_OWNER);
-        put_u32(&mut params, MEMORY_PARAM_FLAGS, MEMORY_FLAG_HANDLE_PROVIDED);
-        put_u32(&mut params, MEMORY_PARAM_ATTRIBUTES, MEMORY_ATTR_LOCATION_PCI);
-        put_u64(&mut params, MEMORY_PARAM_SIZE, size);
-        self.alloc(self.device, MEMORY_SYSTEM, &mut params)
-    }
-
     /// The same, which its user may only read. The RM writes its event records into memory of
     /// this kind and no other when the client isn't the kernel.
     pub fn alloc_sysmem_read_only(&mut self, size: u64) -> Result<Handle, RmError> {

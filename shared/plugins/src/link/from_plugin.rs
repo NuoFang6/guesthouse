@@ -39,6 +39,8 @@ pub enum Request {
     MoveVcpus {
         to: String,
     },
+    /// Read this machine's RAM figures without changing its allocation.
+    MemoryStatus,
     /// The devices plugged in that the manifest's list matches.
     UsbList,
     UsbAttach {
@@ -62,6 +64,7 @@ impl Request {
             Self::WatchScreen => "watch-screen",
             Self::GuestPort { .. } => "guest-port",
             Self::MoveVcpus { .. } => "move-vcpus",
+            Self::MemoryStatus => "memory-status",
             Self::UsbList => "usb-list",
             Self::UsbAttach { .. } => "usb-attach",
             Self::UsbDetach { .. } => "usb-detach",
@@ -76,6 +79,7 @@ impl Request {
             Self::WatchScreen => Capability::WatchScreen,
             Self::GuestPort { .. } => Capability::GuestPort,
             Self::MoveVcpus { .. } => Capability::MoveVcpus,
+            Self::MemoryStatus => Capability::MemoryStatus,
             Self::UsbList | Self::UsbAttach { .. } | Self::UsbDetach { .. } => Capability::UsbDevices,
             Self::ShowScreen { .. } => Capability::ShowScreen,
         }
@@ -85,7 +89,7 @@ impl Request {
         let t = self.kind();
         let value = match self {
             Self::Subscribe { kinds } => json!({"t": t, "id": id, "kinds": kinds}),
-            Self::WatchScreen | Self::UsbList => json!({"t": t, "id": id}),
+            Self::WatchScreen | Self::MemoryStatus | Self::UsbList => json!({"t": t, "id": id}),
             Self::GuestPort { name } => json!({"t": t, "id": id, "name": name}),
             Self::MoveVcpus { to } => json!({"t": t, "id": id, "to": to}),
             Self::UsbAttach { device } | Self::UsbDetach { device } => {
@@ -207,6 +211,7 @@ pub fn parse_plugin_packet(packet: &[u8]) -> Result<PluginMessage, LinkProblem> 
         "watch-screen" => Request::WatchScreen,
         "guest-port" => Request::GuestPort { name: word(k, "name", read::<RawName>(k, value)?.name)? },
         "move-vcpus" => Request::MoveVcpus { to: cpus(k, read::<RawTo>(k, value)?.to)? },
+        "memory-status" => Request::MemoryStatus,
         "usb-list" => Request::UsbList,
         "usb-attach" => {
             Request::UsbAttach { device: word(k, "device", read::<RawDevice>(k, value)?.device)? }

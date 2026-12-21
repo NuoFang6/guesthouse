@@ -106,10 +106,7 @@ pub fn keep_up(app: &mut App) {
 }
 
 pub fn read(context: &Context, machine: &Machine, status: &Status, key: Key) -> Read {
-    let disk = machine
-        .system_drive
-        .is_none()
-        .then(|| disk_size_gib(size_file(machine)).map_err(|failure| failure.0));
+    let disk = Some(disk_size_gib(size_file(machine)).map_err(|failure| failure.0));
     let extra =
         machine.extra_disks.iter().map(|disk| (disk.path.clone(), disk_size_gib(&disk.path).ok())).collect();
     let snapshots = list_snapshots(context, machine)

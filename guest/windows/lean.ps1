@@ -4,7 +4,10 @@
 # install is up, for what reached an account anyway. Both times it runs as SYSTEM. The list is data,
 # and each item is checked again here. It says how it went in the status file, a line at a time: begin,
 # then a line for each thing done or kept, then end and how many things it could not do.
-param([string]$Data, [string]$Status = 'C:\ProgramData\Guesthouse\lean-setup.log')
+param(
+    [string]$Data,
+    [string]$Status = (Join-Path $env:ProgramData 'Guesthouse\lean-setup.log')
+)
 $ErrorActionPreference = 'Continue'
 $nameShape = '\A[A-Za-z0-9][A-Za-z0-9.]{1,127}\z'
 $keyShape = '\AMicrosoft(\\[A-Za-z0-9]+){1,4}\z'

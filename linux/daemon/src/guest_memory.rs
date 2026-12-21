@@ -63,7 +63,7 @@ fn unmap_host_buffer(address: u64, size: u64) {
 /// The window mapped here, and the RAM ready to map from.
 pub struct SharedMemory {
     window: *mut u8,
-    /// Where QEMU put it in guest physical memory: see [`window_base`].
+    /// Guest physical base address matching [`window_base`].
     base: u64,
     window_size: u64,
     /// The window's file, for a GPU driver that takes pages from the file itself.

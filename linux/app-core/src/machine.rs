@@ -350,12 +350,6 @@ pub struct Machine {
     /// An app from before this setting refuses a file with it, so it can't write to the clean disk.
     #[serde(default, skip_serializing_if = "is_off")]
     pub throwaway: bool,
-    /// A drive of this PC that Windows starts from in place of the disk image, such as a Windows
-    /// that also boots on the PC itself. `disk` is then the image the machine goes back to when this
-    /// is cleared. Left out of the file when none. An app from before this setting refuses a file
-    /// with it, so it can't start the machine from that image instead.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system_drive: Option<Drive>,
     /// Allows `ruxn-mcp` to list and control this machine (`guesthouse-vm mcp-screen`). Left out
     /// of the file when off, so an older build can still read it.
     #[serde(default, skip_serializing_if = "is_off")]
@@ -434,7 +428,6 @@ impl Machine {
             auto_snapshot: None,
             start_snapshots: 0,
             throwaway: false,
-            system_drive: None,
             allow_mcp: false,
             icon: None,
             icon_color: None,
@@ -539,18 +532,6 @@ impl Machine {
     /// goes on the GPU where the guest can put it there, and stays on QEMU's display where it can't.
     pub fn own_linux_gpu(&self) -> bool {
         self.kind == Kind::Plain && self.linux_gpu
-    }
-
-    /// Refuses what only a disk image can have done to it, as `what` says, for a machine that starts
-    /// from a drive.
-    pub fn needs_disk_image(&self, what: &str) -> Result<()> {
-        match &self.system_drive {
-            Some(drive) => Err(Failure(format!(
-                "{} starts from the drive {}, not a disk image, so it can't {what}.",
-                self.name, drive.id
-            ))),
-            None => Ok(()),
-        }
     }
 
     /// Whether this plain machine holds Android.
@@ -733,15 +714,12 @@ impl Machine {
         for (at, drive) in self.drives.iter().enumerate() {
             found.extend(drive.partition_problems());
             if !drive.has_valid_id() {
-                found.push(NOT_A_DRIVE_NAME.to_owned());
+                found.push(String::from(NOT_A_DRIVE_NAME));
             } else if self.drives[..at].iter().any(|before| before.id == drive.id) {
                 // Some of a drive and some more of it would be two disks with one GUID.
                 found.push(format!("{} is given twice.", drive.id));
-            } else if self.system_drive.as_ref().is_some_and(|system| system.id == drive.id) {
-                found.push(format!("{} is already its system drive.", drive.id));
             }
         }
-        found.extend(self.system_drive_problems());
         for (at, disk) in self.extra_disks.iter().enumerate() {
             let path = Path::new(&disk.path);
             if disk.path.is_empty() || !path.is_absolute() {
@@ -751,34 +729,6 @@ impl Machine {
             } else if self.extra_disks[..at].iter().any(|before| before.path == disk.path) {
                 found.push(format!("{} is attached twice.", disk.path));
             }
-        }
-        found
-    }
-
-    /// What a machine that starts from a drive can't also be: anything that writes a new Windows to
-    /// its disk, or keeps what a run writes away from it.
-    fn system_drive_problems(&self) -> Vec<String> {
-        let Some(drive) = &self.system_drive else { return Vec::new() };
-        let mut found = Vec::new();
-        if !drive.has_valid_id() {
-            found.push(NOT_A_DRIVE_NAME.to_owned());
-        }
-        found.extend(drive.partition_problems());
-        if self.kind != Kind::Windows {
-            found.push("A system drive is for Windows machines.".to_owned());
-        }
-        if self.installing {
-            found.push(
-                "A machine on a drive starts the Windows already there, and can't install one.".to_owned(),
-            );
-        }
-        if self.throwaway {
-            found.push(
-                "A machine on a drive can't be a throwaway, as what it writes goes to the drive.".to_owned(),
-            );
-        }
-        if !self.backing_files.is_empty() {
-            found.push("A machine on a drive has no disk image to be built on other files.".to_owned());
         }
         found
     }

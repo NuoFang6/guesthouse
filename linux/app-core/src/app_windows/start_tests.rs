@@ -32,12 +32,12 @@ fn acting(context: &Context, machine: &Machine, port: u16) -> crate::testing::Ac
     crate::testing::act_as_qemu(context, machine, None, &[(crate::network::GUEST_APP_WINDOWS_PORT, port)])
 }
 
-/// The key an earlier start's answer gave, which the helper answers to.
 const KEY: &str = "00112233445566778899aabbccddeeff";
 
 fn started_key(context: &Context) -> String {
-    HelperKey::of(context, None, HELPER).keep(KEY).unwrap();
-    KEY.to_string()
+    let store = HelperKey::of(context, None, HELPER);
+    store.keep(KEY).expect("seed helper key");
+    KEY.to_owned()
 }
 
 /// A Windows machine with a token, whose agent answers from a list.
@@ -174,7 +174,7 @@ fn a_helper_a_look_started_is_left_to_the_viewer_that_took_it_up() {
 fn a_start_that_cannot_be_done_says_why_at_once() {
     let scratch = Scratch::new();
     for (said, words) in [
-        ("nobody is logged in\r\n", "Nobody is logged in to vm"),
+        ("nobody is logged in\r\n", "Nobody is signed in to vm"),
         ("", "agent did not answer"),
         ("not listening\r\n", "did not start in vm"),
         ("not available: update Guesthouse Tools\r\n", "Guesthouse Tools in vm are too old for app windows"),

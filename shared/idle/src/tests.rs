@@ -37,8 +37,7 @@ fn each_answer_is_read_as_on_the_linux_host() {
 
 #[test]
 fn the_script_says_its_parts_in_the_words_read_here() {
-    for line in ["'sessions ok'", "'power ok'", "'input nobody'", "\"input $idleSeconds\"", "'input failed'"]
-    {
+    for line in ["'sessions ok'", "'power ok'", "'input nobody'", "\"input $secs\"", "'input failed'"] {
         assert!(SCRIPT.contains(line), "{line}");
     }
 }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! One process per VM on a macOS host: it serves the guest's graphics device, Kosmodrom.
 //!
 //! As on a Linux host, QEMU is the machine and moves bytes, and the device's other half is a

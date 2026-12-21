@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 """Usage: python3 -B test_compare.py (no GPU or Vulkan installation needed)."""
 
 from contextlib import redirect_stdout

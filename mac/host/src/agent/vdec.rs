@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Manages the per-VM `guesthouse-vdec` VideoToolbox decode helper for Windows and Linux guests,
 //! a helper record (`helper`). It connects to QEMU's socket by itself and tries again while it
 //! waits, and forwards zero-copy decoded `IOSurface`s to `guesthouse-pvg-host` over the VM-scoped

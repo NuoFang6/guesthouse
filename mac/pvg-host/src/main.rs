@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! `guesthouse-pvg-host`, one process per VM on a macOS host that serves the guest's graphics
 //! device: the library's notes say what it does. This is its command line, and nothing else:
 //! `--keep` is the keeper a serving process starts for itself (the library's `keep`); otherwise

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The driver's disk: a small raw disk image with one FAT16 volume labelled `RUXN`, which holds the
 //! driver's files and which the guest attaches as a USB stick. The guest finds it by that label,
 //! so the label, the file system and the files at the top of the volume are what the guest reads.

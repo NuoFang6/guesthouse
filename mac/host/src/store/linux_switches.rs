@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Linux processor and memory switches applied at the next boot.
 
 use super::{find, update_settings_json};

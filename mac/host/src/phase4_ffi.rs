@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! C interface entrypoints for Phase 4 guest-channel actions: ping, drag-and-drop file transfer,
 //! idle detection, post-install Remote Desktop / SSH / account changes, Lean Windows, and
 //! Microsoft Defender scan exclusions.

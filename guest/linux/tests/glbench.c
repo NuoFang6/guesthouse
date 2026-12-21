@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 /* Desktop OpenGL 4.6 with no window, the same binary on the host and in the guest: exact pixels and speed.
  * Image: integer hash per pixel from a fragment shader, a texture sampled with nearest, depth test and blending.
  * Usage: glbench [out.raw]. Env: SURFACELESS=1 picks Mesa's platform. Build: gcc -O2 -o glbench glbench.c -lEGL -lOpenGL -lm */

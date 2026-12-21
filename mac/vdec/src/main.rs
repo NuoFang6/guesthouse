@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Confine the decoder before it connects to QEMU or sees a byte from the guest.
 
 #[cfg(target_os = "macos")]

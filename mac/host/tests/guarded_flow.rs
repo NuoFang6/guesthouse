@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The graphics process with stand-ins: `fake_pvg_host` for the graphics process and `fake_qemu`,
 //! which connects to its socket as QEMU's `pvg-fwd` does. Covers the start order, a graphics
 //! process that ends before its socket or while the machine runs, with a keeper and without, one

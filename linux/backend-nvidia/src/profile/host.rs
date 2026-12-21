@@ -1,53 +1,19 @@
 //! What changes with the host driver's branch: the sizes of its structures.
 
-/// A control a guest may run on the host's card, and the size of its parameters.
+/// RM control command allowed from a guest, paired with its parameter struct size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GuestControl {
     pub command: u32,
-    /// The size the guest's driver sends.
     pub params_size: usize,
-    /// This branch's own layout, where it grew past the guest's.
-    pub host: Option<&'static HostLayout>,
 }
 
 const fn control(command: u32, params_size: usize) -> GuestControl {
-    GuestControl { command, params_size, host: None }
-}
-
-const fn grown(command: u32, params_size: usize, host: &'static HostLayout) -> GuestControl {
-    GuestControl { command, params_size, host: Some(host) }
+    GuestControl { command, params_size }
 }
 
 impl GuestControl {
-    /// The size this branch's driver takes.
     pub fn host_size(&self) -> usize {
-        self.host.map_or(self.params_size, |layout| layout.size)
-    }
-}
-
-/// A control's parameters on a branch where they grew: the size, and where each run of the guest's
-/// bytes sits in it, as (guest offset, host offset, length). What no run covers stays zero.
-#[derive(Debug, PartialEq, Eq)]
-pub struct HostLayout {
-    pub size: usize,
-    pub moves: &'static [(usize, usize, usize)],
-}
-
-impl HostLayout {
-    /// The guest's parameters in this branch's layout.
-    pub fn to_host(&self, guest: &[u8]) -> Vec<u8> {
-        let mut host = vec![0; self.size];
-        for &(from, to, length) in self.moves {
-            host[to..to + length].copy_from_slice(&guest[from..from + length]);
-        }
-        host
-    }
-
-    /// The driver's answer, put back where the guest's driver reads it.
-    pub fn to_guest(&self, host: &[u8], guest: &mut [u8]) {
-        for &(from, to, length) in self.moves {
-            guest[from..from + length].copy_from_slice(&host[to..to + length]);
-        }
+        self.params_size
     }
 }
 
@@ -172,62 +138,8 @@ pub const HOST_615: HostBranch = HostBranch {
     ],
 };
 
-/// `NV2080_CTRL_GPU_GET_INFO_V2_PARAMS` holds 73 entries on 620, one more than the guest's 72.
-const GPU_INFO_620: HostLayout = HostLayout { size: 588, moves: &[(0, 0, 580)] };
-/// `NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS` holds 45 units of 40 bytes on 620, not 41, which moves
-/// the flags and route that follow them.
-const ECC_STATUS_620: HostLayout = HostLayout { size: 1824, moves: &[(0, 0, 1640), (1640, 1800, 24)] };
-
-/// Branch 620. Against 615's headers, the channel group's and context share's parameters each gained
-/// a reserved handle, and two controls grew. Everything else this backend uses has the same layout.
-pub const HOST_620: HostBranch = HostBranch {
-    name: "620",
-    tested_from: "620",
-    channel_group_params: 0x20,
-    context_share_params: 0x10,
-    guest_controls: &[
-        control(0x0000_0102, 108),
-        control(0x0000_0201, 128),
-        control(0x0000_0203, 8),
-        control(0x0000_0204, 4),
-        control(0x0000_0205, 32),
-        control(0x0000_021B, 12),
-        control(0x0000_0275, 268),
-        control(0x0000_0279, 12),
-        control(0x0000_0289, 4),
-        control(0x0000_0290, 4),
-        control(0x0000_0301, 16),
-        control(0x0080_0280, 4),
-        control(0x0080_0289, 8),
-        control(0x0080_0292, 804),
-        control(0x0080_1806, 192),
-        control(0x0080_180D, 12),
-        control(0x0080_1C02, 12),
-        grown(0x2080_0102, 580, &GPU_INFO_620),
-        control(0x2080_0110, 68),
-        control(0x2080_0111, 64),
-        control(0x2080_0119, 4),
-        grown(0x2080_012F, 1664, &ECC_STATUS_620),
-        control(0x2080_0142, 4),
-        control(0x2080_014A, 268),
-        control(0x2080_0170, 340),
-        control(0x2080_0406, 264),
-        control(0x2080_1206, 40),
-        control(0x2080_121B, 10264),
-        control(0x2080_1228, 528),
-        control(0x2080_1303, 1028),
-        control(0x2080_1315, 16),
-        control(0x2080_1352, 32),
-        control(0x2080_1701, 16),
-        control(0x2080_1801, 16),
-        control(0x2080_1823, 420),
-        control(0x2080_2A03, 8),
-    ],
-    ..HOST_615
-};
-
 /// Every branch this build has a profile for. The app's setup check reads this too.
-pub const BRANCHES: [&HostBranch; 2] = [&HOST_615, &HOST_620];
+pub const BRANCHES: [&HostBranch; 1] = [&HOST_615];
 
 /// The profile for a branch this build knows.
 pub fn host_branch(name: &str) -> Option<&'static HostBranch> {
@@ -283,16 +195,14 @@ mod tests {
     fn a_branch_is_tested_from_its_first_run_version_on() {
         assert!(HOST_615.tested("615.78.08") && HOST_615.tested("615.90.01") && HOST_615.tested("615.100.2"));
         assert!(!HOST_615.tested("615.71.10") && !HOST_615.tested("615") && !HOST_615.tested("620.70.06"));
-        assert!(HOST_620.tested("620.70.06") && HOST_620.tested("620.1") && HOST_620.tested("620"));
-        assert!(!HOST_620.tested("615.78.08") && !HOST_620.tested("620.x") && !HOST_620.tested(""));
-        assert!(host_version_tested("620.99.01") && !host_version_tested("999.10.00"));
-        assert_eq!(tested_hosts(), "615.78.08 or a later 615 driver, any 620 driver");
+        assert!(host_version_tested("615.99.01") && !host_version_tested("999.10.00"));
+        assert_eq!(tested_hosts(), "615.78.08 or a later 615 driver");
     }
 
     #[test]
     fn only_known_branches_have_a_profile() {
         assert!(host_branch("615").is_some());
-        assert!(host_branch("620").is_some());
+        assert!(host_branch("620").is_none());
         assert!(host_branch("999").is_none());
     }
 
@@ -304,33 +214,5 @@ mod tests {
         for branch in BRANCHES {
             assert_eq!(shape(branch), shape(&HOST_615), "{}", branch.name);
         }
-    }
-
-    #[test]
-    fn a_grown_layout_carries_every_guest_byte_and_fits() {
-        for branch in BRANCHES {
-            for control in branch.guest_controls {
-                let Some(layout) = control.host else { continue };
-                let carried: usize = layout.moves.iter().map(|run| run.2).sum();
-                assert_eq!(carried, control.params_size, "{:#x}", control.command);
-                for &(from, to, length) in layout.moves {
-                    assert!(from + length <= control.params_size && to + length <= layout.size);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_ecc_flags_move_past_the_units_620_added() {
-        let mut guest: Vec<u8> = (0..1664).map(|at| (at % 251) as u8).collect();
-        let host = ECC_STATUS_620.to_host(&guest);
-        assert_eq!(host.len(), 1824);
-        assert_eq!(host[..1640], guest[..1640]);
-        assert!(host[1640..1800].iter().all(|&byte| byte == 0));
-        assert_eq!(host[1800..], guest[1640..]);
-        let answer = guest.clone();
-        guest.fill(0);
-        ECC_STATUS_620.to_guest(&host, &mut guest);
-        assert_eq!(guest, answer);
     }
 }

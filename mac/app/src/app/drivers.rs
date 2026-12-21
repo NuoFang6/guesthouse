@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Checks the signed guest manifests off the UI thread. Only an explicit driver action fetches a package.
 
 use std::collections::HashMap;

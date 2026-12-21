@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! What a stick asks of the guest's start-time task: `GHRUN.TXT`, a short list of things to run
 //! from the stick, each with a name, the script that does it and the line its result is said
 //! under. The graphics driver is the first entry; the clipboard's two parts (`clipboard_parts`)

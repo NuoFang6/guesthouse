@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 
 #[test]
 fn drive_reports_are_keyed_fixed_size_and_never_part_of_the_share() {

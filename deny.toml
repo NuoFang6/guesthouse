@@ -1,5 +1,4 @@
-# What cargo deny checks. Everything here is GPL-2.0-or-later, so a dependency has to be
-# something that licence can take in.
+# What cargo deny checks. First-party crates use RUXN Personal Use License 1.0 (license-file = "LICENSE"); dependencies must stay compatible with it.
 [graph]
 all-features = true
 
@@ -16,7 +15,6 @@ version = 2
 # The Linux app's GPUI brought 393 crates of its own (THIRD-PARTY.md lists them by licence), all
 # within this list; MPL-2.0 is the only file-level copyleft among them, used unchanged.
 allow = [
-    "GPL-2.0-or-later",
     "MIT",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
@@ -38,6 +36,9 @@ allow = [
     # libfuzzer-sys, pulled via rav1e/image under --all-features by gpui on Windows.
     "NCSA",
 ]
+
+[licenses.private]
+ignore = true
 
 [bans]
 multiple-versions = "allow"

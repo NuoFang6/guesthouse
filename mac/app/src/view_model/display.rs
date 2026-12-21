@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Display & Viewer cards (`DisplayArea`) backed by `ScreenPrefs` and `driver_update`.
 
 use guesthouse_ui::areas::display::{

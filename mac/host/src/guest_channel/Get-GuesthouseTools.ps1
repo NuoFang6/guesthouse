@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 # Usage: embedded in guesthouse-agent.ps1, called by tools_health after logon.
 function Get-SessionHelper($name, $session) {
     $path = Join-Path $env:ProgramFiles "Guesthouse\$name.exe"

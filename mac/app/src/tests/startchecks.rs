@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Asked before it hurts: a start is judged for memory and disk first (`actions::start`), with
 //! stand-in facts for the Mac, and only a clear check, or Start Anyway, sends `Op::Start`.
 

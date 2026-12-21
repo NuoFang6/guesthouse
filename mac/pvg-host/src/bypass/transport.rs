@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Kosmodrom's words on QEMU's socket, beside the ones in `wire` (QEMU's patch 0012 to `pvg-fwd`).
 //!
 //! - READY's third number says that this process takes Kosmodrom (bit 0). QEMU then gives the guest BAR

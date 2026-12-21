@@ -20,12 +20,11 @@ const MACHINE_FILE: &str = "machine.json";
 /// Fields that are the user's own and say nothing about a bug: names they chose, the guest account,
 /// the network card's address, the host's drives by serial number, folders and files of theirs, and
 /// the network they put the machine on.
-const PRIVATE_FIELDS: [&str; 15] = [
+const PRIVATE_FIELDS: [&str; 14] = [
     "name",
     "user",
     "mac",
     "drives",
-    "system_drive",
     "share",
     "disk",
     "disk_folder",
@@ -200,13 +199,12 @@ mod tests {
     fn the_users_own_fields_are_left_out() {
         let text = r#"{"name": "Quillon's Games", "disk": "/d", "user": "quill", "mac": "52:54:00:aa:bb:cc",
                        "drives": [{"id": "ata-DISK_SERIAL1"}, {"id": "ata-DISK_SERIAL2"}], "share": "",
-                       "system_drive": {"id": "nvme-DISK_SERIAL3"}, "cores": 8}"#;
+                       "cores": 8}"#;
         let cleaned: Value = serde_json::from_str(&without_private_fields(text)).unwrap();
         assert_eq!(cleaned["name"], LEFT_OUT);
         assert_eq!(cleaned["user"], LEFT_OUT);
         assert_eq!(cleaned["mac"], LEFT_OUT);
         assert_eq!(cleaned["drives"], "(left out): 2 of them");
-        assert_eq!(cleaned["system_drive"], LEFT_OUT);
         assert_eq!(cleaned["share"], "", "an empty field still says it isn't set");
         assert_eq!(cleaned["cores"], 8);
         assert_eq!(cleaned["disk"], LEFT_OUT);

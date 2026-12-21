@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The C functions for a machine's graphics driver after its install (`driver_update`): what the
 //! page shows, asking for Install, Update or Reinstall (or the clipboard's parts), taking a request
 //! back, and looking at the file site for the newest version. `running` is the app's word that the

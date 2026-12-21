@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! What the app says when something of a machine dies: a start that failed, a machine that
 //! stopped unexpectedly in the middle of a run, its graphics process lost or taken over by
 //! another, and its screen window that closed by itself. The words are made here, from the

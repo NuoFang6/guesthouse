@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The video decoder of a Windows machine with stand-ins: `fake_qemu`, `fake_pvg_host` and a
 //! decoder that says where it was asked to connect and waits. Covers a decoder that ends while
 //! its machine runs and is followed by another, the limit of three in a minute, a decoder that

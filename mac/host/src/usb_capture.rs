@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Hot-plug a viewer capture device and send media over its private Unix stream.
 //! QMP is used only while plugging or unplugging, never for media buffers.
 

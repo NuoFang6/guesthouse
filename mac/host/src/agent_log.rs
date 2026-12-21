@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The agent's own log, `Run/agent.log` in the support folder. launchd gives a signed agent no
 //! output of its own, so what it says about the machines (each start, stop and failure, with its
 //! reason) went nowhere; the agent now writes it here, and the problem report and the log window

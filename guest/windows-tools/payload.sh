@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 #
 # Lays out what Guesthouse Tools installs in an x64 Windows guest (the payload of windows/setup built
 # with its `tools` feature) from a build. It signs nothing, holds no key and uploads nothing: it copies

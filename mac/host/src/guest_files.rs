@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Drag-and-drop file transfer over the guest agent (`run_dir/agent.sock`), with a multi-GB/s
 //! Kosm-Bus BAR 4 shared-memory fast-path (`run_dir/kosm-stream.shm`, Ch 2 RX ring) when
 //! advertised by the guest (`drop_shm: 1`), and automatic fallback to binary framing

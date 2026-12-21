@@ -1,7 +1,7 @@
 //! The limits on what one guest holds and does at once: queues, address spaces, what a mapping
 //! that xe won't take back leaves, and how much of a batch is read again.
 
-use super::limits::{MOST_XE_QUEUES, MOST_XE_VMS};
+use super::limits::{MOST_XE_QUEUES, MOST_XE_VMS, VM_BYTES};
 use super::testing::{self, Rig, map_request};
 use crate::stage::Stage;
 use crate::xe::batch::{self, Ending};
@@ -44,6 +44,15 @@ fn a_guest_holds_a_bounded_number_of_xe_queues_and_the_rest_of_its_work_goes_on(
     rig.work.close_queue(1);
     let work = rig.submission(MOST_XE_QUEUES as u32 + 2, 1);
     assert!(matches!(rig.start(&work), WorkStart::Started { .. }), "room again once a queue is closed");
+}
+
+#[test]
+fn queues_and_address_spaces_are_counted_against_the_video_memory_cap() {
+    let room = 0x10_0000;
+    let (mut work, _xe) = testing::work_with_cap(Stage::Compute, VM_BYTES + room);
+    work.create_space(&GPU_RANGES).unwrap();
+    assert!(work.allocate(room + 0x1000, BufferUse::Card).is_err(), "the space's tables take their share");
+    work.allocate(room, BufferUse::Card).unwrap();
 }
 
 #[test]

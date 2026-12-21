@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! "Snapshot now", for a machine in any state the agent knows. A stopped one is cloned as it is
 //! (`snapshots::take`); a running or paused one through `snapshots::take_running`, held here:
 //!

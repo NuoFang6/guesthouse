@@ -27,7 +27,7 @@ pub use guesthouse_messages::registry::RegistryName;
 pub use guesthouse_messages::standard::StandardSurface;
 pub use memory::{
     FilePages, FileRange, GuestMemory, HostBuffer, MemoryError, PagesView, WINDOW_BASE, WINDOW_SIZE,
-    in_window, window_base, window_base_for,
+    in_window, window_base,
 };
 pub use pci_address::PciAddress;
 pub use ranges::AddressRanges;
@@ -68,17 +68,6 @@ pub trait Backend: Sized {
     /// size it really has.
     fn allocate_video_memory(&mut self, size: u64, kind: MemoryKind)
     -> Result<(MemoryId, u64), BackendError>;
-
-    /// The same, for memory that `space` alone is expected to use. A backend may make it so that
-    /// work in that space needn't name it; anything else reaching it later is its to handle.
-    fn allocate_video_memory_in(
-        &mut self,
-        size: u64,
-        kind: MemoryKind,
-        _space: SpaceId,
-    ) -> Result<(MemoryId, u64), BackendError> {
-        self.allocate_video_memory(size, kind)
-    }
 
     /// Makes memory of at least `size` bytes in host system memory that the GPU reaches, for an
     /// allocation the card has no room for, as Windows moves memory out of a full card instead of
@@ -457,8 +446,7 @@ pub trait Backend: Sized {
     /// Looks at a copy that [`StagingStart::Running`] said was under way. `None` means not yet.
     fn poll_staging_copy(&mut self, host: &mut dyn HostServices, now: Instant) -> Option<Status>;
 
-    /// Waits until a copy that [`StagingStart::Running`] said was under way ends. The default spins
-    /// on [`Backend::poll_staging_copy`]; a backend whose copies can raise an interrupt sleeps on it.
+    /// Blocks until an in-flight staging copy finishes; defaults to polling [`Backend::poll_staging_copy`].
     fn wait_staging_copy(&mut self, host: &mut dyn HostServices) -> Status {
         loop {
             if let Some(status) = self.poll_staging_copy(host, Instant::now()) {

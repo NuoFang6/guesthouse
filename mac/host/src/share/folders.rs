@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The three built-in folders have fixed names. No path from machine.json is used for them.
 use crate::{launch, store};
 use guesthouse_share_core::{Access, SelectedFolder, Share};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The guest's memory, from the files QEMU hands over. With `guest_memory`, this is where the
 //! process's `unsafe` is.
 //!

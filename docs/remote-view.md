@@ -9,7 +9,7 @@ On a Linux host the machine's own window stays as it is. remoteman's host runs i
 ## What it needs
 
 - A Windows machine made by Guesthouse, with its agent working and an up-to-date display driver. An older driver's take-over script would take remoteman's screen for Guesthouse's, so the switch says to update the driver first.
-- On a Linux PC, a machine on an NVIDIA or AMD card. remoteman's host encodes the picture in the guest, on the card's own video engine, so an AMD card has to be one that hardware video is offered on ([card support](card-support.md#hardware-decodingencoding-amd)). On AMD it has run on one RDNA4 card so far.
+- On a Linux PC, a machine on an NVIDIA or AMD card. remoteman's host encodes the picture in the guest, on the card's own video engine, so an AMD card has to be one that hardware video is offered on ([card support](card-support.md#hardware-video-decode--encode)). On AMD it has run on one RDNA4 card so far.
 - remoteman's viewer on the other device, on the same network as this PC.
 
 ## Switching it on

@@ -19,9 +19,10 @@ use std::time::Duration;
 const START_SCRIPT: &str = "lean-start.ps1";
 const START_SECONDS: u64 = 60;
 const START_MARK: &str = "started";
-const STATUS_ASK: &str = "Get-Content -LiteralPath C:\\ProgramData\\Guesthouse\\lean\\status.txt -Raw -ErrorAction SilentlyContinue";
+const STATUS_ASK: &str =
+    r"Get-Content -LiteralPath C:\ProgramData\Guesthouse\lean\status.txt -Raw -ErrorAction SilentlyContinue";
 /// What both runs said: Setup's, before the first logon, and the one through the agent.
-const LOGS_ASK: &str = "Get-Content -LiteralPath C:\\ProgramData\\Guesthouse\\lean-setup.log, C:\\ProgramData\\Guesthouse\\lean\\status.txt \
+const LOGS_ASK: &str = "Get-Content -LiteralPath 'C:\\ProgramData\\Guesthouse\\lean-setup.log', 'C:\\ProgramData\\Guesthouse\\lean\\status.txt' \
                         -ErrorAction SilentlyContinue";
 /// Nobody has timed it in a guest yet. Each package takes seconds, so this is generous, and the task in
 /// the guest stops itself at 30.

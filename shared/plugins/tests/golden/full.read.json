@@ -13,7 +13,8 @@
     "guest-install",
     "watch-screen",
     "move-vcpus",
-    "show-screen"
+    "show-screen",
+    "memory-status"
   ],
   "guest_port": [
     {

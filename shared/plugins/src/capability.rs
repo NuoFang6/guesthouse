@@ -24,10 +24,12 @@ pub enum Capability {
     ShowScreen,
     /// Receive the metadata of a USB group explicitly selected for this connection.
     UsbProvider,
+    /// Read the host's RAM figures and any figures reported inside this machine.
+    MemoryStatus,
 }
 
 impl Capability {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Events,
         Self::WatchScreen,
         Self::GuestPort,
@@ -36,11 +38,13 @@ impl Capability {
         Self::UsbDevices,
         Self::ShowScreen,
         Self::UsbProvider,
+        Self::MemoryStatus,
     ];
 
     /// The word a manifest and the link use for it.
     pub fn word(self) -> &'static str {
         match self {
+            Self::MemoryStatus => "memory-status",
             Self::Events => "events",
             Self::WatchScreen => "watch-screen",
             Self::GuestPort => "guest-port",
@@ -61,6 +65,7 @@ impl Capability {
     pub fn what_it_may_do(self) -> &'static str {
         match self {
             Self::UsbProvider => "receives USB IDs and interface classes for a group you choose",
+            Self::MemoryStatus => "reads RAM figures for this PC and the guest",
             Self::Events => "sees when the machine starts, restarts and stops",
             Self::WatchScreen => "sees the guest's screen",
             Self::GuestPort => "can talk to its own program in the guest",

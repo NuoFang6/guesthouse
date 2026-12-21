@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 # Usage: kosm-bench report LOG | fps RUN --frames FIRST LAST | game-diagnose PROFILE
 """Validate Linux or Windows logs and measure changes observed on the Mac."""
 import argparse

@@ -2,7 +2,7 @@
 name = "guesthouse-installer-windows"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # Guesthouse's installer for Windows: one downloadable file, guesthouse-setup-VERSION.exe, and

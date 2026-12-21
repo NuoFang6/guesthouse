@@ -7,7 +7,6 @@ use crate::firmware::format_of;
 use crate::guest_memory::WINDOW_GIB;
 use crate::share::Access;
 use crate::text::qemu_value;
-use guesthouse_daemon::guest_memory::window_base;
 use guesthouse_daemon::handover::Part;
 use std::path::PathBuf;
 
@@ -20,6 +19,7 @@ const NO_NESTED_VIRTUALIZATION: &str = ",-svm,-vmx";
 const VGPU_INSTANCE: &str = "7a1e2f30-4c55-4d6e-9f10-0123456789ab";
 /// The guest's graphics kernel looks for this fixed instance on the global channel.
 const GLOBAL_INSTANCE: &str = "711dad3a-73ce-468b-90a9-ede6906841b2";
+const VMBUS_WINDOW_BASE: &str = "0x10000000000";
 const VMBUS_WINDOW_SIZE: &str = "0x1000000000";
 /// Bit 0 makes the guest list the pages the GPU maps instead of using a GPADL.
 const HOST_CAPABILITIES: u32 = 1;
@@ -31,15 +31,13 @@ const MIB: u64 = 1 << 20;
 const BYTES_PER_PIXEL: u64 = 4;
 /// The relative mouse beside the tablet, which capturing the mouse moves.
 pub(super) const RELATIVE_MOUSE: &str = "usb-mouse,bus=xhci.0";
-/// QEMU's USB controller, with room for the tablet, the relative mouse and several devices passed
-/// through. Only its own ports take a high-speed device: the hub QEMU adds when they run out is full
-/// speed, so a webcam or another high-speed device cannot attach there. QEMU's default four leave
-/// one free after the tablet and mice, which is exactly when it adds that hub.
+/// xHCI controller with 7 USB2 and 7 USB3 root ports so high-speed passthrough devices
+/// attach directly without overflowing onto a full-speed hub.
 pub(super) const XHCI: &str = "qemu-xhci,id=xhci,p2=7,p3=7";
 /// The `p2` and `p3` in `XHCI` and in macos.rs, which a test holds equal. The USB stream relay is told it.
 pub const XHCI_PORTS: u8 = 7;
 pub(super) const MONITOR_SOCKETS: [&str; 4] = ["qmp.sock", "watch.sock", "input.sock", DISPLAY_SOCKET];
-/// The disk's node, which the devices below name.
+/// Blockdev node name attached to the primary guest disk device.
 pub(super) const SYSTEM_NODE: &str = "hd0";
 /// The disk where it was before NVMe, the first port of the SATA controller, which still has the CDs.
 const SATA_DISK: &str = "ide-hd,bus=ahci.0,drive=hd0,bootindex=1";
@@ -152,10 +150,9 @@ impl VmPlan {
         }
         arguments.extend(self.serial_arguments("serial.log"));
         arguments.extend(words(&["-D", &self.in_run_folder("qemu.log")]));
-        arguments.extend(self.system_drive_arguments().unwrap_or_else(|| {
-            let options = DiskOptions { cache: Some(self.disk_cache()), discard: true };
-            words(&["-blockdev", &disk_node(SYSTEM_NODE, &self.disk, &self.disk_chain(), options)])
-        }));
+        let options = DiskOptions { cache: Some(self.disk_cache()), discard: true };
+        arguments
+            .extend(words(&["-blockdev", &disk_node(SYSTEM_NODE, &self.disk, &self.disk_chain(), options)]));
         let device = if self.virtio_disk {
             VIRTIO_DISK
         } else if self.nvme {
@@ -238,7 +235,7 @@ impl VmPlan {
             "-device",
             "ide-cd,bus=ahci.2,drive=cd1",
             "-device",
-            &format!("vmbus-bridge,mmio-base={:#x},mmio-size={VMBUS_WINDOW_SIZE}", window_base()),
+            &format!("vmbus-bridge,mmio-base={VMBUS_WINDOW_BASE},mmio-size={VMBUS_WINDOW_SIZE}"),
             // Windows keeps its clock on the host's through this. OpenGL needs the two close.
             "-device",
             "hv-timesync",
@@ -252,19 +249,16 @@ impl VmPlan {
             ),
             "-device",
             &format!(
-                "gpupv-global,chardev=gpg,instanceid={GLOBAL_INSTANCE},iomem=gpio,iomem-base={:#x}",
-                window_base()
+                "gpupv-global,chardev=gpg,instanceid={GLOBAL_INSTANCE},iomem=gpio,iomem-base={VMBUS_WINDOW_BASE}"
             ),
             "-chardev",
             &self.client_socket("gpv", VGPU_SOCKET),
             "-device",
             &format!("gpupv-vgpu,chardev=gpv,instanceid={VGPU_INSTANCE}"),
-            // Shared, because the GPU maps some of the guest's own pages. Mapped on a 2 MiB
-            // boundary, so that where the host gives the file huge pages (shmem_enabled set to
-            // within_size or always) KVM maps the guest's RAM with them too.
+            // Shared, because the GPU maps some of the guest's own pages.
             "-object",
             &format!(
-                "memory-backend-file,id=ram0,size={},mem-path={},share=on,align=2M",
+                "memory-backend-file,id=ram0,size={},mem-path={},share=on",
                 self.ram,
                 self.memory_path(Part::Ram).display()
             ),
@@ -340,7 +334,6 @@ impl VmPlan {
                 "tpm-crb,tpmdev=tpm0",
             ]));
         }
-        arguments.extend(self.agent_port_arguments());
         arguments.extend(self.clipboard_port_arguments());
         arguments.extend(self.second_nic());
         arguments.extend(self.qemu_sandbox_arguments());

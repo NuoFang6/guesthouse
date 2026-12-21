@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Microsoft Defender scan exclusions for Windows guests: validates folder paths using
 //! `guesthouse-guest-names-core`, persists `scan-exclusions.json`, and updates live Defender
 //! preferences over the guest channel when the machine is running.

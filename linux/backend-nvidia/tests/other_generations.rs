@@ -1,7 +1,7 @@
 //! A pretend Ada card, a pretend Ampere card and a pretend Turing card, and what a guest should be told about each chip.
 //! This shows the tables and the code around them agree with those values, and nothing about a real
-//! card. The engines the pretend cards list are only there to make the nodes come out, and on Ada and
-//! Ampere to give their video nodes an engine to run on.
+//! card. The engines the pretend cards list are only there to make the nodes come out, and on Ampere
+//! to give its video nodes an engine to run on.
 
 #![cfg(target_os = "linux")]
 
@@ -63,13 +63,8 @@ const GROUP_ENGINE_FIELD: usize = 0x0C;
 const AMPERE_DECODE_NODE: u32 = 2;
 const AMPERE_ENCODE_NODE: u32 = 6;
 const AMPERE_OPTICAL_FLOW_NODE: u32 = 7;
-/// The pretend 4080's, the same way. It has a second encoder.
-const ADA_DECODE_NODE: u32 = 2;
-const ADA_ENCODE_NODES: [u32; 2] = [6, 7];
-const ADA_OPTICAL_FLOW_NODE: u32 = 8;
 const RM_DECODER: u32 = 0x13;
 const RM_ENCODER: u32 = 0x1B;
-const RM_SECOND_ENCODER: u32 = 0x1C;
 const RM_OPTICAL_FLOW: u32 = 0x33;
 const OPTICAL_FLOW_LABEL: &str = "OFA_0";
 /// The pretend Blackwell card's engines, and an optical flow engine.
@@ -152,12 +147,12 @@ const RTX_4080: Expected = Expected {
     entries: &[
         GRAPHICS,
         OVERLAY,
-        plain(0x1A),
+        NO_TYPE,
         copy(0x0B, 0, 4, 0x10, 0x0D),
         copy(0x0C, 1, 32, 0x10, 0x0E),
         SECURITY,
-        plain(0x13),
-        plain(0x14),
+        NO_TYPE,
+        NO_TYPE,
         plain(0x21),
         VR,
         copy(0x1D, 0, 4, 0x02, 0x0D),
@@ -398,88 +393,39 @@ fn only_nodes_whose_engine_runs_take_a_context() {
 /// The guest's driver makes one when a Direct3D 12 encoder opens, and loses its device if it can't.
 /// Vulkan makes one there for a program that asks for all its queue families.
 #[test]
-fn the_optical_flow_node_takes_a_context_on_ada_and_ampere() {
-    let cards = [
-        (&FAKE_ADA, &RTX_4080, ADA_OPTICAL_FLOW_NODE),
-        (&FAKE_AMPERE, &RTX_3050_LAPTOP, AMPERE_OPTICAL_FLOW_NODE),
-    ];
-    for (card, expected, node) in cards {
-        assert_eq!(expected.nodes[node as usize], OPTICAL_FLOW_LABEL);
+fn amperes_optical_flow_node_takes_a_context() {
+    assert_eq!(RTX_3050_LAPTOP.nodes[AMPERE_OPTICAL_FLOW_NODE as usize], OPTICAL_FLOW_LABEL);
+    let mut backend = started(&FAKE_AMPERE);
+    assert!(backend.context_allowed(AMPERE_OPTICAL_FLOW_NODE, NO_CLIENT));
+    assert!(backend.context_allowed(AMPERE_OPTICAL_FLOW_NODE, VULKAN_CLIENT));
+}
+
+#[test]
+fn on_ada_and_blackwell_the_optical_flow_node_is_listed_and_takes_no_context() {
+    assert_eq!(BLACKWELL_ENGINES_AND_OPTICAL_FLOW[..FAKE_ENGINES.len()], FAKE_ENGINES);
+    let blackwell = FakeCard { engines: &BLACKWELL_ENGINES_AND_OPTICAL_FLOW, ..FAKE_BLACKWELL };
+    for card in [&FAKE_ADA, &blackwell] {
         let mut backend = started(card);
-        assert!(backend.context_allowed(node, NO_CLIENT), "{}", card.name);
-        assert!(backend.context_allowed(node, VULKAN_CLIENT), "{}", card.name);
+        let labelled = |node: u32| {
+            answer(&backend, NODE_QUERY, NODE_ANSWER_SIZE, &node.to_le_bytes())
+                .is_some_and(|answer| node_label(&answer) == OPTICAL_FLOW_LABEL)
+        };
+        let node = (0..MOST_NODES).find(|&node| labelled(node)).expect("the node is listed");
+        assert!(!backend.context_allowed(node, NO_CLIENT), "{}", card.name);
+        assert!(!backend.context_allowed(node, VULKAN_CLIENT), "{}", card.name);
     }
 }
 
 #[test]
-fn on_blackwell_the_optical_flow_node_is_listed_and_takes_no_context() {
-    assert_eq!(BLACKWELL_ENGINES_AND_OPTICAL_FLOW[..FAKE_ENGINES.len()], FAKE_ENGINES);
-    let blackwell = FakeCard { engines: &BLACKWELL_ENGINES_AND_OPTICAL_FLOW, ..FAKE_BLACKWELL };
-    let mut backend = started(&blackwell);
-    let labelled = |node: u32| {
-        answer(&backend, NODE_QUERY, NODE_ANSWER_SIZE, &node.to_le_bytes())
-            .is_some_and(|answer| node_label(&answer) == OPTICAL_FLOW_LABEL)
-    };
-    let node = (0..MOST_NODES).find(|&node| labelled(node)).expect("the node is listed");
-    assert!(!backend.context_allowed(node, NO_CLIENT));
-    assert!(!backend.context_allowed(node, VULKAN_CLIENT));
-}
-
-#[test]
-fn on_turing_no_video_runs_and_the_record_offers_none() {
-    let record = record(&started(&FAKE_TURING));
-    const { assert!(!TURING.nodes.video_runs) };
-    let caps: Vec<u32> = (0..4).map(|index| word(&record, LAYOUT.video_caps + index * 4)).collect();
-    assert_eq!(caps[..3], [0; 3]);
-    assert_eq!(record[LAYOUT.decoder_flags], 0);
-    assert_eq!(record[LAYOUT.encoder_flags], 0);
-}
-
-/// What NVIDIA's driver puts in these words and bytes for an RTX 4080 on native Windows.
-#[test]
-fn adas_record_has_the_video_words_and_engines_a_4080_has_on_windows() {
-    let record = record(&started(&FAKE_ADA));
-    let caps: Vec<u32> = (0..3).map(|index| word(&record, LAYOUT.video_caps + index * 4)).collect();
-    assert_eq!(caps, [0x1020_0020, 0x2180_0000, 0x2080_2080]);
-    assert_eq!(record[LAYOUT.decoder_flags], 0x08);
-    assert_eq!(record[LAYOUT.encoder_flags], 0x18);
-}
-
-/// A smaller Ada chip, with one encoder, has only that encoder flagged: the two-encoder byte would offer
-/// the guest an engine the card doesn't have. The video words are the generation's.
-#[test]
-fn an_ada_card_with_one_encoder_has_only_it_flagged() {
-    let one_encoder: Vec<u32> =
-        FAKE_ADA.engines.iter().copied().filter(|&e| e != RM_SECOND_ENCODER).collect();
-    let card = FakeCard { engines: one_encoder.leak(), ..FAKE_ADA };
-    let record = record(&started(&card));
-    assert_eq!(record[LAYOUT.decoder_flags], 0x08);
-    assert_eq!(record[LAYOUT.encoder_flags], 0x08);
-    assert_eq!(word(&record, LAYOUT.video_caps), ADA.video_record_flags.caps[0]);
-}
-
-/// Ampere's words name Ampere's decoder, encoder and compute classes, which an Ada card doesn't have,
-/// and its copy class, which it does.
-#[test]
-fn adas_video_words_share_only_the_copy_class_with_amperes() {
-    let shared: Vec<u32> = (0..3)
-        .map(|index| ADA.video_record_flags.caps[index] & AMPERE.video_record_flags.caps[index])
-        .collect();
-    assert_eq!(shared, [1 << 28, 0, 0]);
-    assert_eq!(ADA.copy_class, AMPERE.copy_class);
-}
-
-#[test]
-fn adas_record_flags_the_engines_its_decoder_and_encoder_nodes_run_on() {
-    let record = record(&started(&FAKE_ADA));
-    let flag = |engine: u32| 1u8 << (engine - FIRST_ENGINE_IN_ENCODER_FLAGS);
-    assert_eq!(record[LAYOUT.decoder_flags], 1 << (RM_DECODER - FIRST_ENGINE_IN_DECODER_FLAGS));
-    assert_eq!(record[LAYOUT.encoder_flags], flag(RM_ENCODER) | flag(RM_SECOND_ENCODER));
-    let nodes = node_list(FAKE_ADA.engines, Some(FAKE_ADA.graphics_copy), &ADA.nodes);
-    assert_eq!(nodes[ADA_DECODE_NODE as usize].video, Some((RM_DECODER, 0)));
-    assert_eq!(nodes[ADA_ENCODE_NODES[0] as usize].video, Some((RM_ENCODER, 0)));
-    assert_eq!(nodes[ADA_ENCODE_NODES[1] as usize].video, Some((RM_SECOND_ENCODER, 1)));
-    assert_eq!(nodes[ADA_OPTICAL_FLOW_NODE as usize].video, Some((RM_OPTICAL_FLOW, 0)));
+fn on_ada_and_turing_no_video_runs_and_the_record_offers_none() {
+    for (card, generation) in [(&FAKE_ADA, &ADA), (&FAKE_TURING, &TURING)] {
+        let record = record(&started(card));
+        assert!(!generation.nodes.video_runs, "{}", generation.name);
+        let caps: Vec<u32> = (0..4).map(|index| word(&record, LAYOUT.video_caps + index * 4)).collect();
+        assert_eq!(caps[..3], [0; 3]);
+        assert_eq!(record[LAYOUT.decoder_flags], 0);
+        assert_eq!(record[LAYOUT.encoder_flags], 0);
+    }
 }
 
 #[test]
@@ -655,109 +601,78 @@ fn group_engines(session: &Guest) -> Vec<u32> {
         .collect()
 }
 
-/// A card whose video runs, and each of its decoder and encoder nodes: the node, the RM's engine and
-/// the class of a channel on it.
-type VideoNodes = (&'static FakeCard, &'static Generation, &'static [(u32, u32, u32)]);
-
-const VIDEO_CARDS: [VideoNodes; 2] = [
-    (
-        &FAKE_ADA,
-        &ADA,
-        &[
-            (ADA_DECODE_NODE, RM_DECODER, ADA.video_decode_class),
-            (ADA_ENCODE_NODES[0], RM_ENCODER, ADA.video_encode_class),
-            (ADA_ENCODE_NODES[1], RM_SECOND_ENCODER, ADA.video_encode_class),
-        ],
-    ),
-    (
-        &FAKE_AMPERE,
-        &AMPERE,
-        &[
-            (AMPERE_DECODE_NODE, RM_DECODER, AMPERE.video_decode_class),
-            (AMPERE_ENCODE_NODE, RM_ENCODER, AMPERE.video_encode_class),
-        ],
-    ),
+/// Ampere's decoder and encoder: the node, the RM's engine and the class of a channel on it.
+const AMPERE_VIDEO: [(u32, u32, u32); 2] = [
+    (AMPERE_DECODE_NODE, RM_DECODER, AMPERE.video_decode_class),
+    (AMPERE_ENCODE_NODE, RM_ENCODER, AMPERE.video_encode_class),
 ];
 
 #[test]
-fn work_on_a_decoder_or_encoder_runs_on_that_engine_with_the_generations_class() {
-    for (card, generation, video) in VIDEO_CARDS {
-        for &(node, engine, class) in video {
-            let mut session = guest_on(card);
-            submit_list(&mut session, node, &[ring_entry(0x1000, 4)]);
-            assert!(group_engines(&session).contains(&engine), "{} node {node}", generation.name);
-            let rm = &session.backend().device().rm;
-            assert!(rm.allocated().any(|(made, _)| made == class), "{class:#x}");
-            assert!(rm.allocated().any(|(made, _)| made == generation.channel_class));
-            assert_eq!(rm.doorbells().len(), 1);
-        }
+fn work_on_amperes_decoder_and_encoder_runs_on_that_engine_with_amperes_class() {
+    for (node, engine, class) in AMPERE_VIDEO {
+        let mut session = guest_on(&FAKE_AMPERE);
+        submit_list(&mut session, node, &[ring_entry(0x1000, 4)]);
+        assert!(group_engines(&session).contains(&engine), "node {node}");
+        let rm = &session.backend().device().rm;
+        assert!(rm.allocated().any(|(made, _)| made == class), "{class:#x}");
+        assert!(rm.allocated().any(|(made, _)| made == AMPERE.channel_class));
+        assert_eq!(rm.doorbells().len(), 1);
     }
 }
 
 /// No work has reached this node on a card. If some does, it goes to the engine it is for.
 #[test]
-fn work_on_the_optical_flow_node_runs_on_that_engine_with_its_class() {
-    let cards = [
-        (&FAKE_ADA, &ADA, ADA_OPTICAL_FLOW_NODE, 0xC9FA),
-        (&FAKE_AMPERE, &AMPERE, AMPERE_OPTICAL_FLOW_NODE, 0xC7FA),
-    ];
-    for (card, generation, node, class) in cards {
-        assert_eq!(generation.nodes.optical_flow_class, Some(class));
-        let mut session = guest_on(card);
-        submit_list(&mut session, node, &[ring_entry(0x1000, 4)]);
-        assert!(group_engines(&session).contains(&RM_OPTICAL_FLOW), "{}", generation.name);
-        assert!(!group_engines(&session).contains(&ENGINE_COPY_0), "{}", generation.name);
-        let rm = &session.backend().device().rm;
-        assert!(rm.allocated().any(|(made, _)| made == class), "{class:#x}");
-        assert!(!rm.allocated().any(|(made, _)| made == generation.video_decode_class));
-        assert_eq!(rm.doorbells().len(), 1);
-    }
+fn work_on_amperes_optical_flow_node_runs_on_that_engine_with_its_class() {
+    let class = AMPERE.nodes.optical_flow_class.expect("Ampere has one");
+    assert_eq!(class, 0xC7FA);
+    let mut session = guest_on(&FAKE_AMPERE);
+    submit_list(&mut session, AMPERE_OPTICAL_FLOW_NODE, &[ring_entry(0x1000, 4)]);
+    assert!(group_engines(&session).contains(&RM_OPTICAL_FLOW));
+    assert!(!group_engines(&session).contains(&ENGINE_COPY_0));
+    let rm = &session.backend().device().rm;
+    assert!(rm.allocated().any(|(made, _)| made == class), "{class:#x}");
+    assert!(!rm.allocated().any(|(made, _)| made == AMPERE.video_decode_class));
+    assert_eq!(rm.doorbells().len(), 1);
 }
 
 /// Vulkan Video's commands are the decoder's and the encoder's, which a copy engine refuses.
 #[test]
-fn vulkans_work_on_a_decoder_or_encoder_runs_on_that_engine_too() {
-    for (card, generation, video) in VIDEO_CARDS {
-        for &(node, engine, class) in video {
-            let mut session = guest_on(card);
-            submit_list_as(&mut session, VULKAN_CLIENT, node, &[ring_entry(0x1000, 4)]);
-            assert!(group_engines(&session).contains(&engine), "{} node {node}", generation.name);
-            assert!(!group_engines(&session).contains(&ENGINE_COPY_0), "{} node {node}", generation.name);
-            let rm = &session.backend().device().rm;
-            assert!(rm.allocated().any(|(made, _)| made == class), "{class:#x}");
-            assert_eq!(rm.doorbells().len(), 1);
-        }
+fn vulkans_work_on_amperes_decoder_and_encoder_runs_on_that_engine_too() {
+    for (node, engine, class) in AMPERE_VIDEO {
+        let mut session = guest_on(&FAKE_AMPERE);
+        submit_list_as(&mut session, VULKAN_CLIENT, node, &[ring_entry(0x1000, 4)]);
+        assert!(group_engines(&session).contains(&engine), "node {node}");
+        assert!(!group_engines(&session).contains(&ENGINE_COPY_0), "node {node}");
+        let rm = &session.backend().device().rm;
+        assert!(rm.allocated().any(|(made, _)| made == class), "{class:#x}");
+        assert_eq!(rm.doorbells().len(), 1);
     }
 }
 
 #[test]
-fn only_adas_and_amperes_profiles_give_vulkan_the_video_engines() {
+fn only_amperes_profile_gives_vulkan_the_video_engines() {
     let generations = [&BLACKWELL, &ADA, &AMPERE, &TURING];
     let given: Vec<&str> = generations
         .iter()
         .filter(|generation| generation.nodes.vulkan_video_runs)
         .map(|generation| generation.name)
         .collect();
-    assert_eq!(given, [ADA.name, AMPERE.name]);
+    assert_eq!(given, [AMPERE.name]);
 }
 
 /// NVENC through CUDA starts its lists this way, on the encoder's queue and on a copy queue, and
-/// Ampere's channel faults on the first entry. Ada has the same channel class.
+/// Ampere's channel faults on the first entry.
 #[test]
-fn a_list_that_starts_by_setting_the_extended_base_to_zero_runs_without_that_entry() {
+fn a_list_that_starts_by_setting_the_extended_base_to_zero_runs_on_ampere_without_that_entry() {
     let extended_base = RingEntry::parse(ZERO_EXTENDED_BASE.to_le_bytes());
-    let cards =
-        [(&FAKE_ADA, &RTX_4080, ADA_ENCODE_NODES[0]), (&FAKE_AMPERE, &RTX_3050_LAPTOP, AMPERE_ENCODE_NODE)];
-    for (card, expected, encode_node) in cards {
-        let copy_node = expected.nodes.iter().position(|label| *label == "copy").unwrap() as u32;
-        for node in [encode_node, copy_node] {
-            let mut session = guest_on(card);
-            let queue = submit_list(&mut session, node, &[ZERO_EXTENDED_BASE, ring_entry(0x1000, 4)]);
-            let ran = session.backend().ring_of_list_queue(queue).unwrap();
-            assert!(ran.contains(&RingEntry { address: 0x1000, length: 4 }), "node {node}: {ran:x?}");
-            assert!(!ran.contains(&extended_base), "node {node}: {ran:x?}");
-            assert_eq!(session.backend().device().rm.doorbells().len(), 1);
-        }
+    let copy_node = RTX_3050_LAPTOP.nodes.iter().position(|label| *label == "copy").unwrap() as u32;
+    for node in [AMPERE_ENCODE_NODE, copy_node] {
+        let mut session = guest_on(&FAKE_AMPERE);
+        let queue = submit_list(&mut session, node, &[ZERO_EXTENDED_BASE, ring_entry(0x1000, 4)]);
+        let ran = session.backend().ring_of_list_queue(queue).unwrap();
+        assert!(ran.contains(&RingEntry { address: 0x1000, length: 4 }), "node {node}: {ran:x?}");
+        assert!(!ran.contains(&extended_base), "node {node}: {ran:x?}");
+        assert_eq!(session.backend().device().rm.doorbells().len(), 1);
     }
 }
 
@@ -791,8 +706,8 @@ fn a_chip_with_an_sm_version_nobody_has_reported_is_refused() {
 }
 
 #[test]
-fn of_these_generations_ada_and_ampere_have_been_run_and_with_one_guest_branch() {
-    assert_eq!(ADA.run_on_guest_branches, ["617"]);
+fn of_these_generations_only_ampere_has_been_run_and_with_one_guest_branch() {
+    assert!(ADA.run_on_guest_branches.is_empty());
     assert_eq!(AMPERE.run_on_guest_branches, ["617"]);
     assert!(TURING.run_on_guest_branches.is_empty());
 }

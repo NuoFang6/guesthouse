@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Stand-ins for what the agent finds on a developer's Mac, so the tests need nothing outside
 //! the checkout: QEMU's firmware files, and the graphics process with its Kosmodrom beside it.
 //! Not every test uses every one.

@@ -1,7 +1,6 @@
 //! What the code needs from the PC, in one value that a test can fill with stand-ins.
 
-use crate::agent::GuestAgent;
-use crate::agent_port::PortAgent;
+use crate::agent::{GuestAgent, TcpAgent};
 use crate::bridge::BridgeHost;
 use crate::clock::{Clock, RealClock};
 use crate::guest_memory::GuestMemory;
@@ -151,7 +150,7 @@ impl Context {
             bridge: BridgeHost::default(),
             monitor: Arc::new(QmpMonitor),
             parking: Arc::new(ControlSocket),
-            agent: Arc::new(PortAgent),
+            agent: Arc::new(TcpAgent),
             shell: Arc::new(SshShell::default()),
             clock: Arc::new(RealClock::default()),
             install_room: None,

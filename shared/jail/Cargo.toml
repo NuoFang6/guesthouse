@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 # The raw system calls for Landlock and seccomp, which the standard library does not offer.
 [target.'cfg(target_os = "linux")'.dependencies]

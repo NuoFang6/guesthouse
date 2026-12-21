@@ -9,7 +9,7 @@
 # tries. Once the program serves, what the hosts sent for the helpers before goes.
 #
 # The files' and the app windows' helpers listen for the host on a port of their own, which Windows'
-# firewall opens to the host's end of QEMU's private network and to nothing else, and the host is told
+# Windows Firewall restricts access to the host end of the user-mode link, and the host receives
 # their key. They run with the user's ordinary rights: a program the user starts from the app then has
 # no more rights than one started from the Start menu. What needs an administrator, the driver's
 # modes, the agent does for the window size's (window-size-ask.ps1). In a scope of its own, as the

@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 # Built for Windows it is nvapi64.dll, the name programs load NVAPI by. Elsewhere it builds only so
 # its tests run.

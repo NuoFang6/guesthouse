@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 
 /// The firmware's lines for a Windows disc, as the serial port of the contributor's machine had them.
 const FIRMWARE_STARTS: &str = "BdsDxe: starting Boot0002 \"UEFI QEMU QEMU USB HARDDRIVE 1-0000:00:01.0-3\"";

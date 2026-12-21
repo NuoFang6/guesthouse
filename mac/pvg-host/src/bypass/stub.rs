@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The stub consumer (`GUESTHOUSE_KOSM=stub`): the helper's side of Kosmodrom's rings without Metal,
 //! for the transport's own tests. It does what PROTOCOL.md section 5 says of the
 //! ring thread, and no more:

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Each viewer owns its two AVFoundation capture sessions and one serial
 //! playback worker. Guest/device I/O never runs in an AppKit action handler.
 use crate::ffi::{

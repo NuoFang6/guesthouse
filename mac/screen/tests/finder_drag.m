@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
 /* Usage: finder_drag in|out PRIVATE_TEST_DIRECTORY. Requires an interactive Mac,
  * explicit permission to control the pointer, and the viewer's own libscreen_shim.a.
  * Only drives a uniquely named fixture window in Finder and this process's view. */

@@ -308,9 +308,24 @@ impl RamField {
 
 fn meminfo_bytes(context: &Context, field: &str) -> u64 {
     let text = fs::read_to_string(&context.meminfo).unwrap_or_default();
-    let line = text.lines().find_map(|line| line.strip_prefix(field)?.strip_prefix(':'));
-    let kib = line.and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok());
-    kib.unwrap_or(0) * KIB
+    field_bytes(&text, field).unwrap_or_default()
+}
+
+fn field_bytes(text: &str, field: &str) -> Option<u64> {
+    let rest = text.lines().find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))?;
+    let mut fields = rest.split_whitespace();
+    let kib = fields.next()?.parse::<u64>().ok()?;
+    if fields.next()? != "kB" || fields.next().is_some() {
+        return None;
+    }
+    kib.checked_mul(KIB)
+}
+
+/// Both counts from one reading. Missing availability differs from a measured zero.
+pub(crate) fn ram_reading(text: &str) -> Option<(u64, u64)> {
+    let total = field_bytes(text, "MemTotal")?;
+    let available = field_bytes(text, "MemAvailable")?;
+    (total > 0 && available <= total).then_some((total, available))
 }
 
 pub fn available_ram(context: &Context) -> u64 {

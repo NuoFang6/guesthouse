@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! A request on its way: the stick made for it, the record that it is waiting, and the end of it
 //! once the guest has said how it went.
 //!

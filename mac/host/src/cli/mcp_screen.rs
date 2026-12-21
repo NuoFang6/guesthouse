@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Headless stdio screen & input server for `guesthouse-vm mcp-screen MACHINE`.
 //!
 //! Captures screenshots on explicit `screenshot` RPCs via sibling `guesthouse-frame-snap` over

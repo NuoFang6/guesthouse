@@ -1,5 +1,5 @@
 #version 450
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 layout(binding = 0) uniform sampler2D mask;
 layout(location = 0) flat in int strip;
 layout(location = 1) in vec2 uv;

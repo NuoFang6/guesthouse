@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The window as upstream issues asked it: one place for a machine's Start and Show Screen (#1049).
 
 use std::sync::Arc;

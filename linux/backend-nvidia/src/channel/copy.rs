@@ -7,11 +7,9 @@
 use super::{COPY_SUBCHANNEL, Channel, l2_invalidate_words};
 use crate::pushbuffer::{increasing, ring_entry};
 use crate::rm::Rm;
-use crate::rm::classes::SURFACE_REGISTER_WAITER;
 use crate::rm::device::Device;
 use crate::tiling::{BLOCK_LIMIT, origin_fits};
 use std::collections::VecDeque;
-use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
 
 /// Ring entries, at the start of the area.
@@ -71,12 +69,6 @@ const LAUNCH_BLOCK_TO_BLOCK_LINES: u32 = 0x20E;
 const LAUNCH_PITCH_ONE_LINE: u32 = 0x18E;
 /// Flushed, with nothing to transfer, ending in a one-word semaphore.
 pub(crate) const LAUNCH_SEMAPHORE_ONLY: u32 = 0xC;
-/// The same, as a four-word semaphore with a timestamp and a non-blocking interrupt: the release
-/// that wakes a surface's waiters. Only this kind raises the interrupt.
-pub(crate) const LAUNCH_SIGNAL_INTR: u32 = 0x14 | 0x40;
-/// How long to go on spinning before the wait sleeps on the interrupt, matching the daemon's own
-/// fence window.
-const SPIN_LIMIT: Duration = Duration::from_micros(200);
 const BLOCK_HEIGHT_SHIFT: u32 = 4;
 const ORIGIN_Y_SHIFT: u32 = 16;
 /// Blocks are one GOB wide and deep, and GOBs have eight rows.
@@ -163,10 +155,6 @@ pub struct CopyChannel {
     unfinished: VecDeque<Batch>,
     /// The sequence of the batch last written in each place of the push area.
     places: [Option<u32>; PUSH_SLOTS as usize],
-    /// A semaphore surface's slot to signal at the end of a batch, with the surface and the
-    /// descriptor its waiters post to. `None` until a surface is bound, and then each batch ends
-    /// by writing the slot in the way that raises the interrupt, and arms a waiter for it.
-    pub signal: Option<(u64, u32, RawFd)>,
 }
 
 impl CopyChannel {
@@ -180,7 +168,6 @@ impl CopyChannel {
             last_words: Vec::new(),
             unfinished: VecDeque::new(),
             places: [None; PUSH_SLOTS as usize],
-            signal: None,
         }
     }
 
@@ -301,11 +288,11 @@ impl CopyChannel {
             if started.elapsed() > COPY_TIMEOUT {
                 return false;
             }
-            pause(self.signal.map(|(_, _, fd)| fd), started);
+            std::thread::sleep(Duration::from_micros(20));
         }
     }
 
-    fn send<R: Rm>(&mut self, device: &mut Device<R>, mut words: Vec<u32>) {
+    fn send<R: Rm>(&mut self, device: &mut Device<R>, words: Vec<u32>) {
         self.last_words = words.clone();
         let semaphore = self.channel.area().load(SEMAPHORE);
         self.unfinished.retain(|batch| !reached(semaphore, batch.sequence));
@@ -319,27 +306,6 @@ impl CopyChannel {
             // The channel is stuck, and its timeout will have it replaced: what it never ran goes
             // again from the kept words, not from the place written over here.
             log::warn!("every place for a copy's batch is still waiting to run: {}", self.state());
-        }
-        if let Some((slot, surface, fd)) = self.signal {
-            // The count the batch will write. It wraps with the sequence, as overflow checks stay
-            // on in release builds.
-            let wake = self.sequence.wrapping_add(1);
-            // A waiter for the sequence this batch will write, armed before the batch runs so the
-            // interrupt cannot beat the arm. A refused arm leaves the poll to time out, which is
-            // what the backstop is for.
-            let mut arm = [0; 32];
-            arm[8..16].copy_from_slice(&u64::from(wake).to_le_bytes());
-            arm[24..28].copy_from_slice(&(fd as u32).to_le_bytes());
-            let _ = device.rm.control(surface, SURFACE_REGISTER_WAITER, &mut arm);
-            words.extend([
-                increasing(COPY_SUBCHANNEL, METHOD_SET_SEMAPHORE, 4),
-                (slot >> 32) as u32,
-                slot as u32,
-                wake,
-                0,
-                increasing(COPY_SUBCHANNEL, METHOD_LAUNCH, 1),
-                LAUNCH_SIGNAL_INTR,
-            ]);
         }
         if words.len() > PUSH_SLOT_WORDS {
             // Nothing built here comes near, and a batch cut short would run half a method.
@@ -395,30 +361,15 @@ impl CopyChannel {
         words[SEQUENCE_WORD - 1] = done as u32;
     }
 
-    /// Waits until the copy ends: a spin for what is nearly done, then a sleep on the interrupt,
-    /// with the poll's timeout as the backstop. Only for what can't go on without it.
+    /// Polls until the copy completes or times out.
     pub fn wait(&self) -> bool {
-        let started = Instant::now();
         while !self.is_finished() {
             if self.has_timed_out(Instant::now()) {
                 return false;
             }
-            pause(self.signal.map(|(_, _, fd)| fd), started);
+            std::thread::sleep(Duration::from_micros(20));
         }
         true
-    }
-}
-
-/// One step of a wait for a copy that began at `started`: a spin while it may be nearly done, then
-/// a sleep of up to a millisecond on the interrupt descriptor, if there is one.
-pub(crate) fn pause(wake: Option<RawFd>, started: Instant) {
-    match wake {
-        Some(fd) if started.elapsed() >= SPIN_LIMIT => {
-            let mut fds = [libc::pollfd { fd, events: libc::POLLIN | libc::POLLPRI, revents: 0 }];
-            // SAFETY: the poll writes only into the one structure.
-            unsafe { libc::poll(fds.as_mut_ptr(), 1, 1) };
-        }
-        _ => std::hint::spin_loop(),
     }
 }
 
@@ -548,19 +499,6 @@ mod tests {
     }
 
     #[test]
-    fn the_kept_batch_carries_no_wake_words() {
-        let (mut device, mut copier) = copier();
-        copier.signal = Some((0x3000_0000, 0x10, 0));
-        let words = copier.bytes(0x1000, 0x2000, 64);
-        let plain = words.len();
-        copier.start(&mut device, words);
-        // A retry replays the kept batch on a new channel with a new surface, so what is kept
-        // must end where the batch itself ends and not at the old surface's slot.
-        assert_eq!(copier.last_words.len(), plain);
-        assert_eq!(*copier.last_words.last().unwrap(), LAUNCH_PITCH_ONE_LINE);
-    }
-
-    #[test]
     fn batches_waiting_together_each_run_their_own_words() {
         let (mut device, mut copier) = copier();
         // The engine is stopped, so both wait on the ring.
@@ -591,12 +529,12 @@ mod tests {
 
     #[test]
     fn a_place_is_written_again_only_once_its_batch_has_run() {
+        let started = Instant::now();
         let (mut device, mut copier) = copier();
         for _ in 0..PUSH_SLOTS {
             let words = copier.bytes(0x1000, 0x2000, 64);
             copier.start(&mut device, words);
         }
-        let started = Instant::now();
         // Every place holds a batch still to run, so the next waits out the timeout and goes on:
         // a stuck channel is replaced by its poll, and what it held runs again from kept words.
         let words = copier.bytes(0x1000, 0x2000, 64);
@@ -607,13 +545,13 @@ mod tests {
 
     #[test]
     fn a_place_whose_batch_has_run_is_written_without_a_wait() {
+        let started = Instant::now();
         let (mut device, mut copier) = copier();
         for _ in 0..PUSH_SLOTS {
             let words = copier.bytes(0x1000, 0x2000, 64);
             copier.start(&mut device, words);
         }
         copier.channel.area().store(SEMAPHORE, 1);
-        let started = Instant::now();
         let words = copier.bytes(0x1000, 0x2000, 64);
         copier.start(&mut device, words);
         assert!(started.elapsed() < COPY_TIMEOUT);

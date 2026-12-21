@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Read the same mounted UDF volume for boot files, image metadata and Setup language.
 
 use super::{EDITION, LANGUAGES_FILE, check_installer, disc_ui_language};

@@ -9,7 +9,7 @@
 use crate::copy_ib::{self, CopyIb};
 use crate::info::HW_IP_DMA;
 use crate::memory::{self, DOMAIN_GTT, DOMAIN_VRAM, GemHandle, MapFlags, MemoryType};
-use crate::space_vm::{Origin, always_valid_handle};
+use crate::space_vm::Origin;
 use crate::submit::{self, Context, Ib, Syncobj, wait_eventfd};
 use crate::{AmdBackend, Bo};
 use guesthouse_backend::{MemoryId, SpaceId};
@@ -138,11 +138,6 @@ impl AmdBackend {
             let Some(&bo) = self.memory.get(&id) else { continue };
             let result = match bo.origin {
                 Origin::Made => memory::set_placement(&self.device, bo.handle, domain),
-                Origin::AlwaysValid => {
-                    let Some(av) = self.always_valid_buffers.get(&id) else { continue };
-                    let Some(space) = self.spaces.get(&av.space) else { continue };
-                    memory::set_placement(space.vm.file(), always_valid_handle(bo.handle), domain)
-                }
                 Origin::HostPages { .. } => continue,
             };
             if let Err(error) = result {
@@ -153,7 +148,7 @@ impl AmdBackend {
 
     fn build_evict_plan(&self) -> Plan {
         let mut plain = Vec::new();
-        let mut by_space: BTreeMap<SpaceId, Vec<(MemoryId, GemHandle, u64)>> = BTreeMap::new();
+        let by_space: BTreeMap<SpaceId, Vec<(MemoryId, GemHandle, u64)>> = BTreeMap::new();
         let mut total_bytes: u64 = 0;
 
         for (&id, &Bo { handle, origin, vram_bytes, exported }) in &self.memory {
@@ -163,15 +158,6 @@ impl AmdBackend {
             match origin {
                 Origin::Made => {
                     plain.push((id, handle, vram_bytes));
-                    total_bytes = total_bytes.saturating_add(vram_bytes);
-                }
-                Origin::AlwaysValid => {
-                    let Some(av) = self.always_valid_buffers.get(&id) else { continue };
-                    let Some(space) = self.spaces.get(&av.space) else { continue };
-                    if space.vm.faulted().is_some() {
-                        continue;
-                    }
-                    by_space.entry(av.space).or_default().push((id, always_valid_handle(handle), vram_bytes));
                     total_bytes = total_bytes.saturating_add(vram_bytes);
                 }
                 Origin::HostPages { .. } => {}
@@ -215,7 +201,7 @@ impl AmdBackend {
             let sync = Syncobj::create(&self.device)?;
             let run = (|| -> io::Result<()> {
                 let event = sync.arm_eventfd(&self.device)?;
-                submit::submit_all(&self.device, ctx, HW_IP_DMA, &[ib_desc], &list, None, &sync)?;
+                submit::submit_all(&self.device, ctx, HW_IP_DMA, &[ib_desc], &list, &sync)?;
                 if !wait_eventfd(&event, EVICT_WAIT_MS)? {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,

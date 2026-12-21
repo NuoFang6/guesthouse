@@ -50,13 +50,9 @@ const NO_DESCRIPTOR: i32 = -1;
 const CHANNEL_PLACES: usize = 2 * Channel::ALL.len();
 const VIEWER_LISTENER: usize = CHANNEL_PLACES;
 const VIEWER_SOCKET: usize = CHANNEL_PLACES + 1;
-/// The descriptor the GPU's own interrupts post to, when the backend has one. Its readiness needs
-/// no dealing-with: whatever it woke the loop for is re-read by the poll below, as every tick
-/// re-reads it.
-const GPU_WAKE: usize = CHANNEL_PLACES + 2;
 /// The control socket's listener, then its clients.
-const CONTROL_LISTENER: usize = CHANNEL_PLACES + 3;
-const CONTROL_CLIENTS: usize = CHANNEL_PLACES + 4;
+const CONTROL_LISTENER: usize = CHANNEL_PLACES + 2;
+const CONTROL_CLIENTS: usize = CHANNEL_PLACES + 3;
 /// The mirror's two places, last, empty unless the daemon serves one.
 const MIRROR_LISTENER: usize = CONTROL_CLIENTS + MOST_CLIENTS;
 const MIRROR_SOCKET: usize = MIRROR_LISTENER + 1;
@@ -75,8 +71,6 @@ pub struct Server<B, M> {
     mirror: Option<ViewerPort>,
     waiting: Waiting,
     urgent_since: Option<Instant>,
-    /// The descriptor the GPU's interrupts post to, when the backend has one.
-    wake: Option<i32>,
     scratch: Vec<u8>,
     /// QEMU has connected at some point, so a closed channel means something.
     qemu_seen: bool,
@@ -128,7 +122,6 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
             mirror: None,
             waiting: Waiting::Nothing,
             urgent_since: None,
-            wake: None,
             scratch: Vec::new(),
             qemu_seen: false,
             partial_since: None,
@@ -257,12 +250,6 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
         let (listener, viewer, blocked) = self.viewers.wait_on();
         descriptors[VIEWER_LISTENER].fd = listener;
         descriptors[VIEWER_SOCKET].fd = viewer;
-        // The copy channel's surface is made lazily, so the descriptor is asked for every step.
-        self.wake = self.router.session_mut().wake_descriptor();
-        if let Some(fd) = self.wake {
-            descriptors[GPU_WAKE].fd = fd;
-            descriptors[GPU_WAKE].events = libc::POLLIN | libc::POLLPRI;
-        }
         if blocked {
             descriptors[VIEWER_SOCKET].events |= libc::POLLOUT;
         }
@@ -316,9 +303,6 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
             if descriptors[MIRROR_LISTENER].revents != 0 {
                 mirror.accept(session);
             }
-        }
-        if self.wake.is_some() && descriptors[GPU_WAKE].revents != 0 {
-            self.router.session_mut().gpu_woke(Instant::now());
         }
         // Before the poll, so a park counts for the deadlines it looks at.
         let connecting = descriptors[CONTROL_LISTENER].revents != 0;

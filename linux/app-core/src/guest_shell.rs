@@ -45,6 +45,8 @@ const WATCH: Duration = Duration::from_millis(100);
 pub struct ShellRequest<'a> {
     pub port: u16,
     pub key: &'a Path,
+    /// Only setup and the normal management path may learn a new guest key.
+    pub accept_new_host: bool,
     pub known_hosts: &'a Path,
     pub command: &'a str,
     pub input: &'a [u8],
@@ -102,7 +104,15 @@ impl GuestShell for SshShell {
             .args(["-o", "BatchMode=yes", "-o", "RequestTTY=no", "-o", "ControlPath=none"])
             // The key the guest has is one only the machine's own install made, and its host key is
             // learned on the first connection of an install and kept in the machine's folder.
-            .args(["-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR"])
+            .args([
+                "-o",
+                if request.accept_new_host {
+                    "StrictHostKeyChecking=accept-new"
+                } else {
+                    "StrictHostKeyChecking=yes"
+                },
+            ])
+            .args(["-o", "LogLevel=ERROR"])
             .args(["-o", &format!("UserKnownHostsFile=\"{known_hosts}\"")])
             .args(["-o", &format!("ConnectTimeout={CONNECT_SECONDS}"), "-o", "ServerAliveInterval=30"])
             .args(["-i", key, "-p", &request.port.to_string(), "root@127.0.0.1", request.command])
@@ -156,7 +166,7 @@ impl GuestShell for SshShell {
 
 impl Machine {
     /// The key the guest knows this machine's host by, and the file its host key is learned into.
-    fn ssh_files(&self, context: &Context) -> (PathBuf, PathBuf) {
+    pub(crate) fn ssh_files(&self, context: &Context) -> (PathBuf, PathBuf) {
         let folder = self.folder(context).join(SSH_FOLDER);
         (folder.join(KEY_FILE), folder.join(KNOWN_HOSTS_FILE))
     }
@@ -179,7 +189,15 @@ impl Context {
             return ShellAnswer::Unreachable("This machine has no SSH key of its own.".into());
         }
         let port = ssh_port(self.slot);
-        self.shell.run(&ShellRequest { port, key: &key, known_hosts: &known_hosts, command, input, seconds })
+        self.shell.run(&ShellRequest {
+            port,
+            accept_new_host: true,
+            key: &key,
+            known_hosts: &known_hosts,
+            command,
+            input,
+            seconds,
+        })
     }
 }
 
@@ -252,7 +270,7 @@ mod tests {
     }
 
     fn request<'a>(command: &'a str, input: &'a [u8], seconds: u64, key: &'a Path) -> ShellRequest<'a> {
-        ShellRequest { port: 2228, key, known_hosts: key, command, input, seconds }
+        ShellRequest { port: 2228, accept_new_host: true, key, known_hosts: key, command, input, seconds }
     }
 
     #[test]
@@ -272,6 +290,19 @@ mod tests {
             assert!(lines.contains(&needed), "{needed} in {lines:?}");
         }
         assert_eq!(fs::read_to_string(scratch.path("stdin")).unwrap(), hostile);
+    }
+
+    #[test]
+    fn reading_a_guest_cannot_enroll_a_new_ssh_host_key() {
+        let scratch = Scratch::new();
+        let shell = fake_ssh(&scratch, "exit 0");
+        let key = scratch.path("id");
+        let mut read = request("true", b"", 5, &key);
+        read.accept_new_host = false;
+        shell.run(&read);
+        let args = fs::read_to_string(scratch.path("args")).unwrap();
+        assert!(args.lines().any(|arg| arg == "StrictHostKeyChecking=yes"));
+        assert!(!args.contains("accept-new"));
     }
 
     #[test]

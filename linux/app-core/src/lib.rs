@@ -13,7 +13,6 @@
 pub mod account;
 pub mod actions;
 pub mod agent;
-pub mod agent_port;
 pub mod android_setup;
 pub mod app_windows;
 pub mod auto_snapshot;
@@ -49,7 +48,7 @@ pub mod guest_memory;
 pub mod guest_shell;
 pub mod headless;
 pub mod held_memory;
-pub mod helper_key;
+pub mod helper_key; // mutual helper HMAC handshake
 pub mod host;
 pub mod host_drives;
 pub mod host_sensors;
@@ -107,7 +106,6 @@ pub mod start_checks;
 pub mod started_on;
 mod startup_ram;
 pub mod stopped;
-pub mod system_drive;
 pub mod tasks;
 #[doc(hidden)]
 pub mod testing;

@@ -68,7 +68,6 @@ impl WaylandScreen {
             {
                 // Commit parent so `captured_cursor.subsurface.set_position` applies immediately.
                 surf.commit();
-                ov.damage_captured_cursor();
             }
         }
     }

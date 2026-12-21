@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 # Builds the Rust core for macOS on Apple silicon and wraps it as an XCFramework that Swift
 # imports as `GuesthouseCore`. Run from anywhere; the output is build/GuesthouseCore.xcframework.
 set -e

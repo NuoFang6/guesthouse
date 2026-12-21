@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 # Usage with kosm-live: --scene-pid PID|root [--frame-log FILE] [--engine-log FILE]
 """Opt-in live evidence. PID association is supplied by the operator."""
 import os

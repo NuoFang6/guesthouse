@@ -8,13 +8,13 @@ use crate::host::{RamOffer, free_gib, host_use, total_ram};
 use crate::iso::any_iso_maker;
 use crate::library::INSTALL_ROOM_GIB;
 use crate::linux::amd::amd_cards;
-use crate::linux::driver_versions::{branch_refusal, branch_refusal_among, untested_warning};
+use crate::linux::driver_versions::{branch_refusal, untested_warning};
 use crate::machine::{Kind, MIN_RAM_GIB, Machine, load_all};
 use crate::setup::intel::{intel_cards_on_i915, supported_intel_cards, xe_force_probe};
 use crate::setup::swtpm_profile::check_swtpm_profile;
 use crate::usb::sysfs_text;
 use crate::vm_args::on_path;
-use guesthouse_backend_nvidia::profile::{BRANCHES, host_version_tested, tested_hosts};
+use guesthouse_backend_nvidia::profile::{host_version_tested, tested_hosts};
 use rustix::fs::{Access, access};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -65,7 +65,7 @@ pub const INTEL_NEEDS_NO_SETUP: &str = "This PC's card is Intel's, and it needs 
                                         on it is experimental. Intel's \
                                         driver is asked for when you make a Windows machine.";
 /// Linux drivers Windows has run on, newest first, to name to a person. `host_version_tested` has the rule.
-pub const TESTED_DRIVERS: [&str; 2] = ["620.70.06", "615.78.08"];
+pub const TESTED_DRIVERS: [&str; 1] = ["615.78.08"];
 /// What setup keeps of the installer, and room to swap it for a new copy.
 pub const DRIVER_ROOM_GIB: u64 = 4;
 /// What a new Windows machine gets by default.
@@ -586,20 +586,12 @@ pub fn check_pc(context: &Context) -> Vec<Check> {
     checks
 }
 
-/// The branches the NVIDIA backend has a profile for, which a Windows guest can run on. Linux guests
-/// forward the driver's own calls, and know only the branches in `driver_versions`.
-fn windows_host_branches() -> Vec<&'static str> {
-    BRANCHES.iter().map(|branch| branch.name).collect()
-}
-
 /// A host driver on a branch this build has no profile for runs nothing on the card, whatever else is
 /// right, so the GPU's verdict needs this as well as the version check above.
 fn check_driver_branch(context: &Context) -> Option<Check> {
     const TITLE: &str = "Host driver branch";
     let version = sysfs_text(&context.driver_version_file);
-    let refusal = Some(version)
-        .filter(|text| !text.is_empty())
-        .and_then(|text| branch_refusal_among(&text, &windows_host_branches()))?;
+    let refusal = Some(version).filter(|text| !text.is_empty()).and_then(|text| branch_refusal(&text))?;
     Some(Check::new(TITLE, CheckState::Failed, refusal, BRANCH_FIX).about(Part::Nvidia))
 }
 
@@ -643,7 +635,7 @@ mod tests {
         assert!(check_driver_branch(&context).is_none(), "the driver check says when none is loaded");
         context.driver_version_file = scratch.write("version", "615.90.01\n");
         assert!(check_driver_branch(&context).is_none(), "another point release only warns");
-        fs::write(&context.driver_version_file, "620.70.06\n").unwrap();
+        fs::write(&context.driver_version_file, "615.78.08\n").unwrap();
         assert!(check_driver_branch(&context).is_none(), "the backend has a profile for 620");
         fs::write(&context.driver_version_file, "999.11\n").unwrap();
         let found = check_driver_branch(&context).unwrap();
@@ -838,7 +830,7 @@ mod tests {
         context.driver_version_file = scratch.path("nothing");
         assert_eq!(check_host_driver(&context).state, CheckState::Failed);
         assert!(driver_warning(&context).unwrap().contains("not seem to be loaded"));
-        for tested in ["620.70.06", "620.99.01", "615.78.08", "615.90.01"] {
+        for tested in ["615.78.08", "615.78.08", "615.90.01"] {
             context.driver_version_file = scratch.write("version", format!("{tested}\n"));
             assert_eq!(check_host_driver(&context).state, CheckState::Ok);
             assert_eq!(driver_warning(&context), None);
@@ -851,7 +843,10 @@ mod tests {
                 && found.fix.contains(TESTED_DRIVERS[0])
         );
         let warning = driver_warning(&context).unwrap();
-        assert!(warning.contains("600.1") && warning.contains("any 620 driver"), "{warning}");
+        assert!(
+            warning.contains("600.1") && warning.contains("615.78.08 or a later 615 driver"),
+            "{warning}"
+        );
     }
 
     #[test]
@@ -942,7 +937,7 @@ mod tests {
         fs::write(&context.driver_version_file, "615.71.10\n").unwrap();
         let found = check_ubuntu(&context, &["sh"]);
         assert!(found.state == CheckState::Warning && found.fix.contains("615.71.10"));
-        fs::write(&context.driver_version_file, "620.70.06\n").unwrap();
+        fs::write(&context.driver_version_file, "615.78.08\n").unwrap();
         assert_eq!(check_ubuntu(&context, &["sh"]).state, CheckState::Ok);
         fs::write(&context.driver_version_file, "625.11\n").unwrap();
         let found = check_ubuntu(&context, &["sh"]);

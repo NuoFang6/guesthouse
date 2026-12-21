@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Input through the same C functions the screen window calls, into a stand-in for QEMU's
 //! QMP socket that greets, answers every line and records what it got.
 #![cfg(target_os = "macos")]

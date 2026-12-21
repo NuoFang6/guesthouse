@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The words on the socket between QEMU's forwarding device and this process.
 //!
 //! Every message is 32 bytes: two 32-bit numbers and three of 64 bits, little-endian. A range of

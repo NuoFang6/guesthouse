@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Live screen viewer session: rmframes subscription, dual zero-blit/Metal presentation, and UI state.
 
 use crate::agent_link::{AgentClient, AgentEvents, open_main_app_or_start};

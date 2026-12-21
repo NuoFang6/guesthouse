@@ -128,27 +128,12 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         size: u64,
         kind: MemoryKind,
     ) -> Result<(MemoryId, u64, bool), BackendError> {
-        self.card_or_spill_memory_in(size, kind, None)
-    }
-
-    /// As [`Self::card_or_spill_memory`], telling the backend which space alone is
-    /// expected to use the memory, when one is.
-    pub(super) fn card_or_spill_memory_in(
-        &mut self,
-        size: u64,
-        kind: MemoryKind,
-        space: Option<guesthouse_backend::SpaceId>,
-    ) -> Result<(MemoryId, u64, bool), BackendError> {
         if self.eats_card_reserve(size)
             && let Some(spilled) = self.spill_memory(size, kind, &"it is down to what is kept free", false)
         {
             return Ok(spilled);
         }
-        let first = match space {
-            Some(space) => self.backend.allocate_video_memory_in(size, kind, space),
-            None => self.backend.allocate_video_memory(size, kind),
-        };
-        let refused = match first {
+        let refused = match self.backend.allocate_video_memory(size, kind) {
             Ok((memory, given)) => return Ok((memory, given, false)),
             Err(error) => error,
         };
@@ -294,13 +279,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 let pages = shape.exact_size.div_ceil(PAGE_SIZE) as usize;
                 allocation.pending_pages = Some(vec![None; pages]);
             } else {
-                // Memory nothing shares by a global handle and no screen shows is, as far
-                // as is known when it is made, its process's alone.
-                let alone = !request.shared_by_global_handle() && !allocation.primary;
-                // Only a space the process already has: making one here would change what a new
-                // process's first allocation does.
-                let space = if alone { self.spaces.get(&owner).copied() } else { None };
-                let (memory, size, spilled) = self.card_or_spill_memory_in(shape.size, shape.kind, space)?;
+                let (memory, size, spilled) = self.card_or_spill_memory(shape.size, shape.kind)?;
                 allocation.memory = Some(memory);
                 allocation.size = size;
                 allocation.spilled = spilled;

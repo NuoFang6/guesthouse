@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 #![cfg(target_os = "macos")]
 //! The app finds its helpers inside its bundle, by the same call the app makes: with
 //! GUESTHOUSE_BUNDLE_APP naming a Guesthouse.app that mac/nightly.sh made with --helpers, QEMU (the

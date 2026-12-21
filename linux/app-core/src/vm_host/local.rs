@@ -40,12 +40,6 @@ const STOP_POLL: Duration = Duration::from_millis(500);
 const MONITOR_WAIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(200);
 const AFTER_SIGTERM_SECONDS: u64 = 20;
-/// How long a machine on a drive of this PC has to shut Windows down before it's turned off. That
-/// Windows is the PC's own and has no snapshot to go back to, so it gets a few minutes, as an update
-/// that finishes at shutdown can take.
-const DRIVE_STOP_SECONDS: u64 = 300;
-/// Of that, how long the agent's shutdown has before the power button is pressed as well.
-const DRIVE_AGENT_SECONDS: u64 = 60;
 const AFTER_SIGKILL_SECONDS: u64 = 10;
 const LEFT_OVER_STOP_SECONDS: u64 = 100;
 const AGENT_ATTEMPTS: u32 = 120;
@@ -402,29 +396,9 @@ impl LocalHost<'_> {
         }
         let answered = self.wait_for_agent(machine, &mut qemu, &mut daemon);
         if answered.is_err() {
-            if machine.system_drive.is_some() {
-                self.power_down(&mut qemu);
-            }
             self.end_qemu(&mut qemu);
         }
         answered
-    }
-
-    /// Presses the power button of a QEMU this task started and has given up on, and waits for
-    /// Windows to shut down, so the Windows on a drive of this PC isn't cut off in the middle of
-    /// something. Its agent may not be there to ask.
-    pub(super) fn power_down(&self, qemu: &mut Child) {
-        if !matches!(qemu.try_wait(), Ok(None)) {
-            return;
-        }
-        let _ =
-            write_log(self.context, "start: pressing the power button, as Windows is on a drive of this PC");
-        self.context.ask_monitor(None, &Qmp::bare("system_powerdown"));
-        let clock = &self.context.clock;
-        let end = clock.now() + Duration::from_secs(DRIVE_STOP_SECONDS);
-        while matches!(qemu.try_wait(), Ok(None)) && clock.now() < end {
-            clock.sleep(STOP_POLL);
-        }
     }
 }
 
@@ -442,7 +416,7 @@ impl VmHost for LocalHost<'_> {
             &plan.plugin_ports,
         );
         // Before anything is started, so a drive that can't be had leaves nothing running.
-        let drives = OpenDrives::open(self.context, &plan.opened_drives())?;
+        let drives = OpenDrives::open(self.context, &plan.drives)?;
         let mut kept = self.throwaway.lock().unwrap_or_else(PoisonError::into_inner);
         // An install writes to the disk itself, whatever the machine is.
         let throwaway = machine.throwaway && !machine.installing;
@@ -480,16 +454,9 @@ impl VmHost for LocalHost<'_> {
         }
         let mut how = Stopped::Cleanly;
         if qemu_pid(self.context, None).is_some() {
-            let on_drive = machine.system_drive.is_some();
-            let mut left = if on_drive { seconds.max(DRIVE_STOP_SECONDS) } else { seconds };
+            let mut left = seconds;
             if machine.has_gpu() {
                 self.context.ask_guest(machine, "Stop-Computer -Force", crate::agent::QUICK_SECONDS, None);
-                // The Windows on a drive of this PC is never turned off while the power button could
-                // still shut it down: the agent may not be there, as in a start that failed for it.
-                if on_drive && !self.wait_gone(DRIVE_AGENT_SECONDS) {
-                    left -= DRIVE_AGENT_SECONDS;
-                    self.context.ask_monitor(None, &Qmp::bare("system_powerdown"));
-                }
             } else if machine.android() {
                 self.context.ask_monitor(None, &long_power_press());
             } else if machine.macos() {

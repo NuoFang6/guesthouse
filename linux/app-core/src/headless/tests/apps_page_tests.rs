@@ -102,7 +102,7 @@ fn a_guest_nobody_is_logged_in_to_is_not_ready_yet_and_not_a_failure() {
         false,
     );
     let Look::NotYet(text) = look(&rig.context, &rig.machine) else { panic!("not 'not yet'") };
-    assert!(text.contains("Nobody is logged in to Office PC"), "{text}");
+    assert!(text.contains("Nobody is signed in to Office PC"), "{text}");
 }
 
 #[test]

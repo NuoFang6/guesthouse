@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Presentation pacing, machine/share status models, wording lookups, and status strings.
 
 #[cfg(test)]

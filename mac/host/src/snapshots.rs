@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! A machine's snapshots. One is a folder of APFS clones of the files that hold what the machine is,
 //! in `Snapshots/<id>/` inside the machine's folder, with an index beside them; the rules that take
 //! plain values are the shared crate's `mac_host`. Kept: its disk, its firmware variables (the boot

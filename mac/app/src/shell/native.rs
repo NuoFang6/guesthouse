@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Concrete `Shell` backed by `bridge/mac_bridge.m` + `xpc_bridge.m` and a `MockShell` for tests.
 
 use std::collections::HashMap;

@@ -34,9 +34,6 @@ const DISPLAY_DRIVER_FOLDER: &str = "display-driver";
 /// Where the program folder keeps Microsoft's installer of OpenSSH for Windows, which a release brings
 /// for a guest's SSH. A build from source may have none.
 const OPENSSH_INSTALLER: &str = "openssh/OpenSSH-Win64.msi";
-/// Where the program folder keeps virtio-win's serial driver, which a release brings for the agent's
-/// own port in a Windows guest. A build from source may have none.
-const SERIAL_DRIVER_FOLDER: &str = "windows-serial-driver";
 /// Where it keeps virtio-win's network and disk drivers, which a release brings for a Windows guest's
 /// virtio card and disk. A build from source may have none.
 const VIRTIO_DRIVER_FOLDER: &str = "windows-virtio-drivers";
@@ -281,11 +278,6 @@ impl Paths {
     /// OpenSSH's installer for a Windows guest, if this program folder has it.
     pub fn openssh_installer(&self) -> PathBuf {
         self.program.join(OPENSSH_INSTALLER)
-    }
-
-    /// virtio-win's serial driver for a Windows guest, if this program folder has it.
-    pub fn serial_driver(&self) -> PathBuf {
-        self.program.join(SERIAL_DRIVER_FOLDER)
     }
 
     /// virtio-win's network and disk drivers for a Windows guest, if this program folder has them.

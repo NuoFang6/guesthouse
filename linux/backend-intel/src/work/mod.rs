@@ -12,6 +12,7 @@ mod bans;
 pub mod blits;
 #[cfg(test)]
 mod bound_tests;
+pub mod cap;
 pub mod choices;
 pub mod copies;
 mod cpu_copy;
@@ -55,8 +56,9 @@ pub struct CardWork {
     clock: Option<(EngineInstance, u32)>,
     next_id: u64,
     blocks: HashMap<MemoryId, memory::Block>,
-    /// Bytes of buffers held.
+    /// Bytes of buffers held, against `cap`.
     held: u64,
+    cap: u64,
     spaces: HashMap<SpaceId, spaces::Space>,
     queues: HashMap<u32, queues::Queue>,
     prepared: HashMap<u64, queues::Prepared>,
@@ -89,12 +91,14 @@ impl std::fmt::Debug for CardWork {
 }
 
 impl CardWork {
-    /// `None` if the card's memory regions give nowhere to put a buffer. `render_keying` is how
-    /// every queue made on a render engine has its colour cache keyed.
+    /// `None` if the card's memory regions give nowhere to put a buffer. `cap` is the most video
+    /// memory the guest may hold: see [`cap::video_cap`]. `render_keying` is how every queue made
+    /// on a render engine has its colour cache keyed.
     pub fn new(
         xe: Box<dyn Xe + Send>,
         card: &CardFacts,
         stage: Stage,
+        cap: u64,
         render_keying: Keying,
     ) -> Option<Self> {
         let clock_engine = crate::xe::plan::one_engine_per_class(&card.engines).first().copied();
@@ -109,6 +113,7 @@ impl CardWork {
             next_id: 0,
             blocks: HashMap::new(),
             held: 0,
+            cap,
             spaces: HashMap::new(),
             queues: HashMap::new(),
             prepared: HashMap::new(),
@@ -138,6 +143,11 @@ impl CardWork {
 
     pub fn render_keying(&self) -> Keying {
         self.render_keying
+    }
+
+    /// The most video memory the guest may hold.
+    pub fn cap(&self) -> u64 {
+        self.cap
     }
 
     fn new_id(&mut self) -> u64 {

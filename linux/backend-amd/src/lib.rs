@@ -19,8 +19,6 @@
 // Linux only: it talks to amdgpu through ioctl. Other systems get an empty crate.
 #![cfg(target_os = "linux")]
 
-mod always_valid;
-mod buffer_list;
 mod card_name;
 mod channel_order;
 mod copy_ib;
@@ -85,10 +83,6 @@ pub use video_close::{
     REST_VARIABLE as VIDEO_REST_VARIABLE,
 };
 
-/// The daemon's switch that makes memory one space alone uses always valid in that space, see
-/// [`AmdBackend::make_always_valid`]. Off without it.
-pub const ALWAYS_VALID_VARIABLE: &str = "GUESTHOUSE_AMD_ALWAYS_VALID";
-
 // The buffer calls under harness-facing names, so a proof binary can drive the card without the
 // trait. They are the same functions the trait methods use.
 pub use memory::{
@@ -96,7 +90,6 @@ pub use memory::{
     import as import_buffer, map as map_buffer, unmap as unmap_buffer,
 };
 
-use always_valid::AlwaysValidBuffer;
 use channel_order::WrittenRows;
 use copy_ib::CopyIb;
 use facts::facts_from;
@@ -171,11 +164,6 @@ pub struct AmdBackend {
     gives_way: bool,
     /// OpenGL in a window keeps the blt present and its copies, see [`gl_present`].
     gl_copies: bool,
-    /// Whether memory one space alone uses is made always valid in that space's own open, see
-    /// [`Self::make_always_valid`].
-    always_valid: bool,
-    /// The always-valid buffers, by memory id.
-    always_valid_buffers: HashMap<MemoryId, AlwaysValidBuffer>,
     /// When the guest's runs ended on each engine, over all its spaces, for giving way.
     own_ends: share::OwnEnds,
     /// When runs were last judged for giving way.
@@ -297,8 +285,6 @@ impl AmdBackend {
             patience: Patience::RUN,
             gives_way: false,
             gl_copies: false,
-            always_valid: false,
-            always_valid_buffers: HashMap::new(),
             own_ends: share::OwnEnds::default(),
             judged_at: None,
             prepared: HashMap::new(),
@@ -596,7 +582,7 @@ impl AmdBackend {
         if !reaches.iter().all(|&(address, bytes)| space_vm.holds(address, bytes)) {
             return Err("a surface isn't mapped in the daemon's space".into());
         }
-        if !ib.mapped_in.contains(&space) {
+        if ib.mapped_in != Some(space) {
             let flags = MapFlags {
                 readable: true,
                 writable: false,
@@ -606,7 +592,7 @@ impl AmdBackend {
             space_vm
                 .map(&self.device, ib.handle(), Origin::Made, None, copy_ib::ADDRESS, 0, ib.size(), flags)
                 .map_err(|error| format!("mapping its commands: {error}"))?;
-            ib.mapped_in.insert(space);
+            ib.mapped_in = Some(space);
         }
         let bytes = ib.write(commands).map_err(|error| error.to_string())?;
         Ok(Ib { address: copy_ib::ADDRESS, bytes })
@@ -696,18 +682,12 @@ impl AmdBackend {
     fn cpu_address(&mut self, space: SpaceId, address: u64, bytes: u64) -> Result<*mut u8, String> {
         let vm = &self.spaces.get(&space).ok_or("no such space")?.vm;
         let (buffer, offset) = vm.locate(address).ok_or_else(|| format!("nothing mapped at {address:#x}"))?;
-        let (id, bo) = self
+        let (_id, bo) = self
             .memory
             .iter()
             .find(|(_, bo)| bo.handle == buffer)
             .map(|(id, bo)| (*id, *bo))
             .ok_or("the buffer has gone")?;
-        // The CPU can't reach an always-valid buffer, so it is made plain first, at the same
-        // addresses.
-        if bo.origin == Origin::AlwaysValid {
-            self.make_plain(id, "read by the CPU")?;
-        }
-        let bo = self.memory.get(&id).copied().ok_or("the buffer has gone")?;
         self.cpu_reach(bo.handle, bo.origin, offset, bytes)
     }
 
@@ -720,9 +700,6 @@ impl AmdBackend {
         bytes: u64,
     ) -> Result<*mut u8, String> {
         let end = offset.checked_add(bytes).ok_or("too long")?;
-        if origin == Origin::AlwaysValid {
-            return Err("an always-valid buffer isn't reached by the CPU".into());
-        }
         if let Origin::HostPages { address: host, size, .. } = origin {
             if end > size {
                 return Err(format!("{bytes:#x} bytes at {offset:#x} run past the pages"));
@@ -1024,18 +1001,6 @@ impl Backend for AmdBackend {
         Ok((id, size))
     }
 
-    /// With [`Self::make_always_valid`] on, memory only `space` uses is made always valid on that
-    /// space's own open, so its submissions needn't name it. Anything else uses the first open as
-    /// before.
-    fn allocate_video_memory_in(
-        &mut self,
-        size: u64,
-        kind: MemoryKind,
-        space: SpaceId,
-    ) -> Result<(MemoryId, u64), BackendError> {
-        self.allocate_always_valid(size, kind, space)
-    }
-
     fn adopt_host_pages(&mut self, host_address: u64, size: u64) -> Result<MemoryId, BackendError> {
         let handle = memory::adopt_userptr(&self.device, host_address, size, false)
             .map_err(|error| BackendError::new(format!("GEM_USERPTR: {error}")))?;
@@ -1100,17 +1065,6 @@ impl Backend for AmdBackend {
     }
 
     fn release_memory(&mut self, memory: MemoryId) {
-        if let Some(made) = self.always_valid_buffers.remove(&memory) {
-            if let Some(bo) = self.memory.remove(&memory)
-                && let Some(space) = self.spaces.get_mut(&made.space)
-            {
-                for address in space.vm.own_mappings(bo.handle).iter().map(|mapping| mapping.0) {
-                    space.mappings.remove(&address);
-                }
-                space.vm.close_own(bo.handle);
-            }
-            return;
-        }
         if let Some(bo) = self.memory.remove(&memory) {
             self.pages_for_each_space.remove(&bo.handle);
             self.cpu_views.remove(&bo.handle);
@@ -1132,9 +1086,6 @@ impl Backend for AmdBackend {
         to: MemoryId,
         size: u64,
     ) -> Result<(), BackendError> {
-        for id in [from, to] {
-            self.make_plain(id, "moved at a first CPU lock").map_err(BackendError::new)?;
-        }
         let buffer = |id| self.memory.get(&id).copied().ok_or_else(|| BackendError::new("no such memory"));
         let (from, to) = (buffer(from)?, buffer(to)?);
         // Once the daemon's own space has faulted nothing more is run there, so the CPU moves it.
@@ -1164,7 +1115,6 @@ impl Backend for AmdBackend {
         if out.len() > PAGE_BYTES {
             return Err(BackendError::new("more than a page asked for"));
         }
-        self.make_plain(memory, "read by the CPU").map_err(BackendError::new)?;
         let bo = self.memory.get(&memory).ok_or_else(|| BackendError::new("no such memory"))?;
         let (handle, origin) = (bo.handle, bo.origin);
         let start = self.cpu_reach(handle, origin, 0, out.len() as u64).map_err(BackendError::new)?;
@@ -1196,17 +1146,6 @@ impl Backend for AmdBackend {
     }
 
     fn destroy_address_space(&mut self, space: SpaceId) {
-        // An always-valid buffer goes with its space's open.
-        let gone: Vec<MemoryId> = self
-            .always_valid_buffers
-            .iter()
-            .filter(|(_, made)| made.space == space)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in gone {
-            self.always_valid_buffers.remove(&id);
-            self.memory.remove(&id);
-        }
         // Closing the space's open takes its VM, and all that was mapped in it, with it. While a run
         // of it is still on the card the open is kept, so that run keeps counting.
         if let Some(mut gone) = self.spaces.remove(&space)
@@ -1214,8 +1153,10 @@ impl Backend for AmdBackend {
         {
             self.closing_vms.push(gone.vm);
         }
-        if let Some(ib) = &mut self.copy_ib {
-            ib.mapped_in.remove(&space);
+        if let Some(ib) = &mut self.copy_ib
+            && ib.mapped_in == Some(space)
+        {
+            ib.mapped_in = None;
         }
         self.prepared.retain(|_, run| run.space != space);
         self.prepared_video.retain(|_, run| run.space != space);
@@ -1227,9 +1168,6 @@ impl Backend for AmdBackend {
     }
 
     fn map(&mut self, request: &MapRequest) -> Result<(), BackendError> {
-        if self.always_valid_buffers.get(&request.memory).is_some_and(|made| made.space != request.space) {
-            self.make_plain(request.memory, "mapped in another space").map_err(BackendError::new)?;
-        }
         let Some(space) = self.spaces.get_mut(&request.space) else {
             return Err(BackendError::new("this address space is closed"));
         };
@@ -1377,7 +1315,6 @@ impl Backend for AmdBackend {
     }
 
     fn export_memory(&mut self, memory: MemoryId, _size: u64) -> Result<OwnedFd, BackendError> {
-        self.make_plain(memory, "exported").map_err(BackendError::new)?;
         let bo = self
             .memory
             .get_mut(&memory)

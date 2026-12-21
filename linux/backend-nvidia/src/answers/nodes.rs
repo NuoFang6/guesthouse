@@ -299,14 +299,14 @@ mod tests {
             let nodes = node_list(&[0x01, 0x09, RM_FIRST_OPTICAL_FLOW], None, &generation.nodes);
             nodes.into_iter().find(|node| node.name == "OFA_0").unwrap()
         };
-        for generation in [&ADA, &AMPERE] {
-            let runs = optical_flow(generation);
-            assert_eq!(runs.video, Some((RM_FIRST_OPTICAL_FLOW, 0)), "{}", generation.name);
-            assert_eq!(runs.video_class(generation), generation.nodes.optical_flow_class);
+        let amperes = optical_flow(&AMPERE);
+        assert_eq!(amperes.video, Some((RM_FIRST_OPTICAL_FLOW, 0)));
+        assert_eq!(amperes.video_class(&AMPERE), AMPERE.nodes.optical_flow_class);
+        for generation in [&BLACKWELL, &ADA] {
+            let listed = optical_flow(generation);
+            assert_eq!((listed.video, listed.video_class(generation)), (None, None), "{}", generation.name);
+            assert_eq!(node_entry(&listed), node_entry(&amperes), "the guest is told the same");
         }
-        let listed = optical_flow(&BLACKWELL);
-        assert_eq!((listed.video, listed.video_class(&BLACKWELL)), (None, None));
-        assert_eq!(node_entry(&listed), node_entry(&optical_flow(&AMPERE)), "the guest is told the same");
     }
 
     #[test]

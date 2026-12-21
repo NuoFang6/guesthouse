@@ -126,8 +126,6 @@ pub struct ScreenSession {
     pub tiles_offered: bool,
     pub memory_offered: bool,
     pub sync_allowed: bool,
-    pub qemu_dmabuf_allowed: bool,
-    pub qemu_dmabuf_fallback_size: Option<(u32, u32)>,
     pub guest_card_pci: String,
     pub gpu_socket: Option<SocketFrames>,
     pub forwarded_frames: Option<ForwardedFrames>,
@@ -207,11 +205,10 @@ impl ScreenSession {
             let path = sensors_file(&context, &machine);
             Sampler::start(Box::new(move || HostSensors::open_at(&path)), SAMPLE_INTERVAL)
         });
-        let window_size = if machine.sizes_to_window() {
-            WindowSize::new(context.clone(), machine.clone(), slot)
-        } else {
-            None
-        };
+        let window_size = machine
+            .sizes_to_window()
+            .then(|| WindowSize::new(context.clone(), machine.clone(), slot))
+            .flatten();
         let clipboard = start_clipboard(&context, &machine, slot, &run_folder, clipboard_tx.clone());
         let files = if machine.kind == Kind::Windows {
             Some(FileLink::new(context.clone(), machine.clone(), slot, files_tx))
@@ -236,8 +233,6 @@ impl ScreenSession {
             tiles_offered: false,
             memory_offered: mem,
             sync_allowed: true,
-            qemu_dmabuf_allowed: !mem,
-            qemu_dmabuf_fallback_size: None,
             guest_card_pci,
             gpu_socket: None,
             forwarded_frames: None,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! The two clipboard entries' scripts, which the start-time task runs from the stick as it runs the
 //! graphics driver's (`-Drive` is the stick's letter, found by its label, never assumed). Each says
 //! exactly one line beginning with its own result line, in the words `clipboard_parts::parse`

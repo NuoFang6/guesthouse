@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Making a machine from files the person already has, and renaming one.
 //!
 //! A new machine gets the firmware files and either a copy of an existing disk or an empty
