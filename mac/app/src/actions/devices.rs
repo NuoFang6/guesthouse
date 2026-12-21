@@ -172,6 +172,17 @@ pub fn act(app: &mut App, action: DevicesAction) {
                     Err(e) => app.set_toast(e, true),
                 }
             }
+            DevicesSwitch::QemuFallback if !entry.is_installing() && !entry.machine.require_confinement => {
+                let next = if entry.machine.vmm == guesthouse_core::vmm::VmmPreference::Qemu {
+                    guesthouse_core::vmm::VmmPreference::Auto
+                } else {
+                    guesthouse_core::vmm::VmmPreference::Qemu
+                };
+                match store::set_vmm(&dir, &id, next) {
+                    Ok(()) => app.reload_machines(),
+                    Err(e) => app.set_toast(e, true),
+                }
+            }
             DevicesSwitch::Tpm if off => {
                 match security::set_security(&dir, &id, !entry.machine.tpm, entry.machine.secure_boot) {
                     Ok(()) => app.reload_machines(),

@@ -333,7 +333,8 @@ fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
         DevicesSwitch::Tpm
         | DevicesSwitch::SecureBoot
         | DevicesSwitch::Tso
-        | DevicesSwitch::MemoryGiveBack => {}
+        | DevicesSwitch::MemoryGiveBack
+        | DevicesSwitch::QemuFallback => {}
     }
 }
 
