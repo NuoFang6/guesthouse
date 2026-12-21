@@ -158,6 +158,10 @@ pub fn parse(text: &str) -> Heard {
                 [OK, "sign-in-v5"] => Said::HelperIn { sign_in: true, version: 5 },
                 [OK, "ready-v6"] => Said::HelperIn { sign_in: false, version: 6 },
                 [OK, "sign-in-v6"] => Said::HelperIn { sign_in: true, version: 6 },
+                [OK, "ready-v7"] => Said::HelperIn { sign_in: false, version: 7 },
+                [OK, "sign-in-v7"] => Said::HelperIn { sign_in: true, version: 7 },
+                [OK, "ready-v8"] => Said::HelperIn { sign_in: false, version: 8 },
+                [OK, "sign-in-v8"] => Said::HelperIn { sign_in: true, version: 8 },
                 [OK, "ready-v4"] => Said::HelperIn { sign_in: false, version: 4 },
                 [OK, "sign-in-v4"] => Said::HelperIn { sign_in: true, version: 4 },
                 [OK, "ready-v2"] => Said::HelperIn { sign_in: false, version: 2 },
@@ -269,10 +273,10 @@ pub fn wanted(machine: &Path, guest: Option<Guest>) -> Vec<Part> {
         return Vec::new();
     }
     let record = record(machine);
-    // v5/v6 add Kosm-Bus stream device fallback (\\.\KosmAgent, \\.\KosmClipboard).
-    // v5 is the tools update without the optional executable (development builds).
-    // Only v6 confirms the sign-in task and the managed copy of Osmose.
-    let required = if osmose_helper().is_some() { 6 } else { 5 };
+    // v7/v8 bypass .NET FileStream's ERROR_BROKEN_PIPE swallowing via raw overlapped Win32 I/O.
+    // v7 is the tools update without the optional executable (development builds).
+    // Only v8 confirms the sign-in task and the managed copy of Osmose.
+    let required = if osmose_helper().is_some() { 8 } else { 7 };
     let old_agent = crate::guest_channel::reported_helper(machine)
         .is_some_and(|version| version < crate::guest_channel::WINDOWS_HELPER_VERSION);
     Part::ALL

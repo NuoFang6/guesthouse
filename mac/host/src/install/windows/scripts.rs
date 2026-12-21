@@ -44,6 +44,7 @@ pub const REMOVE_FILE: &str = "guesthouse-remove.ps1";
 pub const CLIPBOARD_INSTALL_FILE: &str = "guesthouse-clipboard-install.ps1";
 const CLIPBOARD_SOURCE: &str = concat!(
     include_str!("../../../../../guest/drivers/windows-pvg/clipboard/guesthouse-clipboard.cs"),
+    include_str!("../../../../../guest/drivers/windows-pvg/clipboard/port.cs"),
     include_str!("../../../../../guest/drivers/windows-pvg/clipboard/transfer.cs"),
 );
 const CLIPBOARD_INSTALL: &str =

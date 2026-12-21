@@ -296,6 +296,9 @@ fn the_clipboard_helper_matches_the_mac_s_port_and_limits_and_is_installed_for_e
         assert!(source.contains(&format!("{name} = Encoding.ASCII.GetBytes({quoted} + Kinds)")));
     }
     assert!(install.contains("Microsoft.CSharp.dll"));
+    assert!(source.contains("class OverlappedPort"));
+    assert!(source.contains("ErrorPipeNotConnected = 233"));
+    assert!(!source.contains("new FileStream("));
     assert_eq!(crate::clipboard::MOST_DATA, 64 << 20);
     assert!(source.contains("Limit = 64 << 20;") && source.contains("class FileTree"));
     assert!(install.contains(&format!("Join-Path $PSScriptRoot '{CLIPBOARD_SOURCE_FILE}'")));

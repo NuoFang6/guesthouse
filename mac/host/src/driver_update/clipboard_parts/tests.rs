@@ -120,12 +120,20 @@ fn every_line_the_helpers_entry_can_say_is_one_the_mac_reads() {
     assert!(script.contains(&format!(r"$Install = '{{0}}:\{CLIPBOARD_INSTALL_FILE}' -f $Drive")));
     assert!(!has_placeholder(&script));
     let said =
-        results(&script, &[("$Result", "guesthouse: clipboard-helper"), ("$code", "1"), ("$version", "6")]);
+        results(&script, &[("$Result", "guesthouse: clipboard-helper"), ("$code", "1"), ("$version", "8")]);
     assert_eq!(said.len(), 10, "{said:?}");
     assert!(said.contains(&"guesthouse: clipboard-helper failed 0xportclosed".to_owned()));
     for line in said {
         assert!(parse(&line).helper.is_some(), "{line} is read");
     }
+    assert_eq!(
+        parse("guesthouse: clipboard-helper ok ready-v7").helper,
+        Some(Said::HelperIn { sign_in: false, version: 7 })
+    );
+    assert_eq!(
+        parse("guesthouse: clipboard-helper ok sign-in-v7").helper,
+        Some(Said::HelperIn { sign_in: true, version: 7 })
+    );
 }
 
 #[test]
@@ -207,6 +215,8 @@ fn only_a_windows_machine_with_the_port_wants_the_parts_it_has_not_reported() {
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v4"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), Part::ALL);
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v6"));
+    assert_eq!(wanted(&dir, Some(Guest::Windows)), Part::ALL);
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v8"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::VirtioSerial]);
     keep_heard(&dir, &parse("guesthouse: virtio-serial ok 0.1.302"));
     assert!(wanted(&dir, Some(Guest::Windows)).is_empty());
@@ -262,6 +272,8 @@ fn old_install_records_offer_only_the_new_helper_until_its_own_confirmation() {
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v4"));
     assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::ClipboardHelper]);
     keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v6"));
+    assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::ClipboardHelper]);
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok sign-in-v8"));
     assert!(record(&dir).sign_in && wanted(&dir, Some(Guest::Windows)).is_empty());
     let _ = fs::remove_dir_all(&dir);
 }

@@ -212,12 +212,12 @@ sealed class MacPort
     const int WriteRetryMs = 100;
     // How long a full queue is waited on, as the Linux helper waits, before the Mac counts as gone.
     const int WritePatienceMs = 10000;
-    // What vioser's refusals come to: a write while nobody is at the Mac's end or the queue is full
-    // (STATUS_CANT_WAIT), kosmstream's STATUS_PIPE_BROKEN while no host viewer is connected, and our
-    // own calling off of a read.
+    // What vioser's and kosmstream's refusals come to: a write while nobody is at the Mac's end or
+    // the queue is full (STATUS_CANT_WAIT), kosmstream's STATUS_PIPE_BROKEN (109, legacy) or
+    // STATUS_PIPE_DISCONNECTED (233) while no host viewer is connected.
     const int ErrorCantWait = 554;
     const int ErrorBrokenPipe = 109;
-    const int ErrorOperationAborted = 995;
+    const int ErrorPipeNotConnected = 233;
 
     readonly Func<Item, bool> fromMac;
     readonly AutoResetEvent wake = new AutoResetEvent(false);
@@ -332,7 +332,7 @@ sealed class MacPort
             }
             try
             {
-                using (var port = new FileStream(handle, FileAccess.ReadWrite, 1, true)) Serve(port);
+                using (var port = new OverlappedPort(handle, ReadBufferBytes)) Serve(port);
             }
             catch (Exception)
             {
@@ -342,7 +342,7 @@ sealed class MacPort
         }
     }
 
-    void Serve(FileStream port)
+    void Serve(OverlappedPort port)
     {
         while (true)
         {
@@ -362,52 +362,50 @@ sealed class MacPort
                     FinishRequest(null);
                 }
             }
+            Thread.Sleep(HelloRetryMs);
         }
     }
 
     // Says hello until the Mac's end takes it. What is on the clipboard here stays here: the Mac
     // answers with its own, the newer.
-    void WaitForMac(FileStream port)
+    void WaitForMac(OverlappedPort port)
     {
         while (true)
         {
             try
             {
-                port.Write(Protocol.Start, 0, Protocol.Start.Length);
+                port.WriteAll(Protocol.Start, 0, Protocol.Start.Length);
                 lock (gate) { talking = true; waiting = offered = null; withdrawn = 0; kinds.Clear(); }
                 return;
             }
             catch (IOException e)
             {
                 int err = Win32Error(e);
-                if (err != ErrorCantWait && err != ErrorBrokenPipe) throw;
+                if (err != ErrorCantWait && err != ErrorBrokenPipe && err != ErrorPipeNotConnected) throw;
             }
             Thread.Sleep(HelloRetryMs);
         }
     }
 
-    void Converse(FileStream port)
+    void Converse(OverlappedPort port)
     {
         var lines = new Frames();
         var buffer = new byte[ReadBufferBytes];
-        IAsyncResult reading = null;
         try
         {
             while (true)
             {
                 lines.CheckTime();
-                if (reading == null) reading = port.BeginRead(buffer, 0, buffer.Length, null, null);
-                int woke = WaitHandle.WaitAny(new WaitHandle[] { reading.AsyncWaitHandle, wake }, ProbeMs);
+                if (!port.ReadPending) port.StartRead();
+                int woke = WaitHandle.WaitAny(new WaitHandle[] { port.ReadWaitHandle, wake }, ProbeMs);
                 if (woke == 1)
                 {
                     SendWaiting(port);
                     continue;
                 }
                 bool probed = woke == WaitHandle.WaitTimeout;
-                if (probed) Native.CancelIoEx(port.SafeFileHandle, IntPtr.Zero);
-                int count = FinishRead(port, reading, probed);
-                reading = null;
-                // EndRead returning 0 bytes means the host disconnected, even if a probe raced with it.
+                int count = port.FinishRead(buffer, probed);
+                // Returning 0 bytes means the host disconnected, even if a probe raced with it.
                 // Exit Converse so Serve discards partial Frames and starts fresh with Protocol.Start.
                 if (count == 0) throw new IOException("the port ended");
                 if (count < 0)
@@ -416,7 +414,7 @@ sealed class MacPort
                     {
                         // Probe the write side only on a clean frame boundary so a reconnected host's
                         // hello can never be swallowed as body bytes of a cancelled transfer.
-                        port.Write(Protocol.Hello, 0, Protocol.Hello.Length);
+                        port.WriteAll(Protocol.Hello, 0, Protocol.Hello.Length);
                     }
                     continue;
                 }
@@ -441,32 +439,11 @@ sealed class MacPort
         finally
         {
             // vioser takes one read at a time: the next conversation's must not find this one there.
-            if (reading != null)
-            {
-                Native.CancelIoEx(port.SafeFileHandle, IntPtr.Zero);
-                try { port.EndRead(reading); }
-                catch (IOException) { }
-                catch (OperationCanceledException) { }
-            }
+            port.AbortRead();
         }
     }
 
-    static int FinishRead(FileStream port, IAsyncResult reading, bool probed)
-    {
-        try { return port.EndRead(reading); }
-        catch (OperationCanceledException)
-        {
-            if (probed) return -1;
-            throw;
-        }
-        catch (IOException e)
-        {
-            if (probed && Win32Error(e) == ErrorOperationAborted) return -1;
-            throw;
-        }
-    }
-
-    void Received(FileStream port, IDictionary<string, object> message)
+    void Received(OverlappedPort port, IDictionary<string, object> message)
     {
         if (message.ContainsKey("hello"))
         {
@@ -532,7 +509,7 @@ sealed class MacPort
         }
     }
 
-    void SendWaiting(FileStream port)
+    void SendWaiting(OverlappedPort port)
     {
         Item item;
         long gone;
@@ -556,7 +533,7 @@ sealed class MacPort
             Protocol.Line(new { offer = new { id = item.Id, kind = item.Kind } }));
     }
 
-    static void Write(FileStream port, byte[] line)
+    static void Write(OverlappedPort port, byte[] line)
     {
         var patience = Stopwatch.StartNew();
         int at = 0;
@@ -565,8 +542,7 @@ sealed class MacPort
             int count = Math.Min(WritePieceBytes, line.Length - at);
             try
             {
-                port.Write(line, at, count);
-                at += count;
+                at += port.WriteChunk(line, at, count);
                 patience.Restart();
             }
             catch (IOException e)
@@ -846,9 +822,6 @@ static class Native
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security,
         uint disposition, uint flags, IntPtr template);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool CancelIoEx(SafeFileHandle file, IntPtr overlapped);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool AddClipboardFormatListener(IntPtr window);

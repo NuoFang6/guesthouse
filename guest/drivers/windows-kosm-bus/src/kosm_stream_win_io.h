@@ -142,7 +142,9 @@ static BOOLEAN KosmStreamProcessWriteRequest(PKOSM_STREAM_CHANNEL Ch,
 		status = STATUS_DEVICE_REMOVED;
 		completeNow = TRUE;
 	} else if (!KosmStreamHostConnected(Ch)) {
-		status = STATUS_PIPE_BROKEN;
+		/* STATUS_PIPE_BROKEN (109) is swallowed as success by .NET async FileStream;
+		 * STATUS_PIPE_DISCONNECTED (233) surfaces as IOException for all Win32/.NET callers. */
+		status = STATUS_PIPE_DISCONNECTED;
 		completeNow = TRUE;
 	} else {
 		struct kosm_ring_hdr *txHdr = Ch->TxHdr;
