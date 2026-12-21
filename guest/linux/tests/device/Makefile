@@ -57,7 +57,7 @@ $(BUILD)/test_show: test_show.c
 	$(CC) $(CFLAGS) -I$(DEVICE) -o $@ $<
 $(BUILD)/test_sensors: test_sensors.c
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Istand-in -I$(DEVICE) $(GLIB) -o $@ $< $(DEVICE)/sensors.c $(GLIB)
+	$(CC) $(CFLAGS) -Istand-in -I$(DEVICE) $(GLIB) -o $@ $< $(DEVICE)/sensors.c $(DEVICE)/rusd.c $(GLIB)
 $(BUILD)/fake_sensord: fake_sensord.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -I$(DEVICE) -o $@ $< $(DEVICE)/rusd.c

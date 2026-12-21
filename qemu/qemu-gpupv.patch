@@ -13407,3 +13407,185 @@ index a2a7d7f..e3cddbc 100644
   * Return 0 on success, negative errno on failure.
   */
  int vmbus_channel_recv_start(VMBusChannel *chan);
+
+From d955271a1137ee670202034f2ec84669ca5a37ea Mon Sep 17 00:00:00 2001
+From: xnixy <x@ruxn.com>
+Date: Sun, 20 Dec 2026 17:32:48 -0800
+Subject: [PATCH] hw/misc/nvfwd: match sensor daemon by branch and reap exited
+ child
+
+cl00de.h is unchanged across the 615 and 620 driver branches, including
+620.85.02. Matching exact patch versions rejected newer point releases on
+the same branch and left nvfwd-sensord defunct because sensors.c never
+waited on the spawned PID.
+
+Match the host driver branch (615 or 620) in rusd.c, mirroring
+rmargs_use_driver(), and reap the sensor daemon in go_without_daemon()
+after closing its socket (sending SIGKILL only if it ignores EOF).
+---
+ hw/misc/nvfwd/rusd.c    | 30 ++++++++++++++++++++++--------
+ hw/misc/nvfwd/rusd.h    |  3 +++
+ hw/misc/nvfwd/sensors.c | 37 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 62 insertions(+), 8 deletions(-)
+
+diff --git a/hw/misc/nvfwd/rusd.c b/hw/misc/nvfwd/rusd.c
+index 9f72ef1..d6ddafc 100644
+--- a/hw/misc/nvfwd/rusd.c
++++ b/hw/misc/nvfwd/rusd.c
+@@ -17,10 +17,10 @@
+ #include <unistd.h>
+ 
+ /*
+- * Every offset below was read from cl00de.h, which is the same at each of these versions. Another
+- * driver may move them.
++ * Every offset below was read from cl00de.h, which is unchanged across the 615 and 620
++ * branches. Another branch may move them.
+  */
+-static const char *const known_versions[] = { "615.78.08", "620.70.06" };
++static const char *const known_branches[] = { "615", "620" };
+ #define DRIVER_VERSION_FILE "/sys/module/nvidia/version"
+ 
+ #define IOCTL_MAGIC 'F'
+@@ -154,6 +154,22 @@ static int rm_control(Rusd *r, uint32_t object, uint32_t cmd, void *params, uint
+     return 0;
+ }
+ 
++bool rusd_driver_version_known(const char *version)
++{
++    size_t length = strcspn(version, ".");
++
++    if (!length) {
++        return false;
++    }
++    for (size_t i = 0; i < sizeof(known_branches) / sizeof(known_branches[0]); i++) {
++        if (strlen(known_branches[i]) == length &&
++            !strncmp(version, known_branches[i], length)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static bool driver_matches(void)
+ {
+     char version[32] = "";
+@@ -166,12 +182,10 @@ static bool driver_matches(void)
+         fclose(f);
+     }
+     version[strcspn(version, "\n")] = 0;
+-    for (size_t i = 0; i < sizeof(known_versions) / sizeof(known_versions[0]); i++) {
+-        if (!strcmp(version, known_versions[i])) {
+-            return true;
+-        }
++    if (rusd_driver_version_known(version)) {
++        return true;
+     }
+-    fprintf(stderr, "rusd: host driver %s is not one whose sensor page is known, so no sensor page\n",
++    fprintf(stderr, "rusd: host driver %s is not from a branch whose sensor page is known, so no sensor page\n",
+             version);
+     return false;
+ }
+diff --git a/hw/misc/nvfwd/rusd.h b/hw/misc/nvfwd/rusd.h
+index 608281b..c5317df 100644
+--- a/hw/misc/nvfwd/rusd.h
++++ b/hw/misc/nvfwd/rusd.h
+@@ -52,6 +52,9 @@ typedef struct RusdCard {
+ /* Reads the daemon's arguments, as decimal or 0x hex. */
+ bool rusd_card_parse(int argc, char *const argv[], RusdCard *card);
+ 
++/* True when the host driver version is from a branch whose sensor page layout is known. */
++bool rusd_driver_version_known(const char *version);
++
+ /*
+  * page_fd is the file the filtered page goes in, RUSD_MAP_BYTES long. NULL when the host driver is
+  * not the one the page layout was read from, or has no such page.
+diff --git a/hw/misc/nvfwd/sensors.c b/hw/misc/nvfwd/sensors.c
+index 63119b3..5f6e394 100644
+--- a/hw/misc/nvfwd/sensors.c
++++ b/hw/misc/nvfwd/sensors.c
+@@ -5,10 +5,12 @@
+ #include "sensors.h"
+ #include "rusd.h"
+ 
++#include <errno.h>
+ #include <poll.h>
+ #include <signal.h>
+ #include <spawn.h>
+ #include <sys/socket.h>
++#include <sys/wait.h>
+ 
+ #define ESC_RM_FREE 0x29
+ #define ESC_RM_CONTROL 0x2a
+@@ -81,6 +83,7 @@ struct Sensors {
+     char card_arguments[RUSD_CARD_ARGUMENTS][16];
+     QemuMutex lock;
+     int daemon, page_fd;
++    pid_t daemon_pid;
+     uint64_t polling;
+     SensorObject objects[MAX_OBJECTS];
+     bool mapping_next[MAX_MAPPING_FILES];
+@@ -144,6 +147,9 @@ static bool spawn_daemon(Sensors *s, int socket_end, int page_fd)
+     rc = posix_spawn(&pid, s->daemon_path, &actions, &attributes, argv, environ);
+     posix_spawnattr_destroy(&attributes);
+     posix_spawn_file_actions_destroy(&actions);
++    if (!rc) {
++        s->daemon_pid = pid;
++    }
+     return !rc;
+ }
+ 
+@@ -157,6 +163,35 @@ static void clear_page(Sensors *s)
+     }
+ }
+ 
++/*
++ * Reap a sensor daemon that exited or stopped answering so it never stays defunct.
++ * Close the socket first so a live daemon sees EOF and can exit on its own.
++ */
++static void reap_daemon(Sensors *s)
++{
++    enum { GRACE_STEPS = 40, GRACE_STEP_USEC = 5000 };
++    pid_t waited;
++
++    if (s->daemon_pid <= 0) {
++        return;
++    }
++    for (int i = 0; i < GRACE_STEPS; i++) {
++        do {
++            waited = waitpid(s->daemon_pid, NULL, WNOHANG);
++        } while (waited < 0 && errno == EINTR);
++        if (waited != 0) {
++            s->daemon_pid = -1;
++            return;
++        }
++        usleep(GRACE_STEP_USEC);
++    }
++    kill(s->daemon_pid, SIGKILL);
++    do {
++        waited = waitpid(s->daemon_pid, NULL, 0);
++    } while (waited < 0 && errno == EINTR);
++    s->daemon_pid = -1;
++}
++
+ /* Sensors are a nicety. Losing them must never cost a guest its GPU, so the page stays. */
+ static void go_without_daemon(Sensors *s, const char *why)
+ {
+@@ -166,6 +201,7 @@ static void go_without_daemon(Sensors *s, const char *why)
+         close(s->daemon);
+         s->daemon = -1;
+     }
++    reap_daemon(s);
+     s->polling = 0;
+     clear_page(s);
+ }
+@@ -480,6 +516,7 @@ Sensors *sensors_new(FILE *log, const char *daemon_path, const RusdCard *card)
+     snprintf(s->card_arguments[2], sizeof(s->card_arguments[2]), "%u", card->instance);
+     s->daemon = -1;
+     s->page_fd = -1;
++    s->daemon_pid = -1;
+     qemu_mutex_init(&s->lock);
+     return s;
+ }
+-- 
+2.56.1
+

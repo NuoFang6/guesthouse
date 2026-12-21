@@ -9,10 +9,12 @@
 #include "rusd.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <glib.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -275,6 +277,27 @@ static void handles_are_not_shared_and_a_file_holds_few(FILE *log)
     assert(alloc_handle(s, OBJECT, false) == STATUS_OK);
 }
 
+static void no_child_remains(void)
+{
+    errno = 0;
+    assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+}
+
+static void driver_branch_is_matched(void)
+{
+    assert(rusd_driver_version_known("615.78.08"));
+    assert(rusd_driver_version_known("615.71.09"));
+    assert(rusd_driver_version_known("620.70.06"));
+    assert(rusd_driver_version_known("620.85.02"));
+    assert(rusd_driver_version_known("620.99.01"));
+    assert(!rusd_driver_version_known(""));
+    assert(!rusd_driver_version_known("62"));
+    assert(!rusd_driver_version_known("580.95.05"));
+    assert(!rusd_driver_version_known("6200.1.0"));
+    assert(!rusd_driver_version_known("6150.0.0"));
+    assert(!rusd_driver_version_known(".620"));
+}
+
 int main(int argc, char **argv)
 {
     FILE *log = fopen("/dev/null", "w");
@@ -282,12 +305,17 @@ int main(int argc, char **argv)
     assert(argc == 2 && log);
     fake_daemon = argv[1];
     signal(SIGPIPE, SIG_IGN); /* as QEMU does */
+    driver_branch_is_matched();
     no_daemon_at_all(log);
     a_daemon_with_no_page(log);
+    no_child_remains();
     a_stuck_daemon_costs_a_stall_and_no_more(log);
-    a_working_daemon_fills_the_page(log);
+    no_child_remains();
     a_daemon_that_dies_takes_its_readings_with_it(log);
+    no_child_remains();
     a_quiet_death_is_noticed_too(log);
+    no_child_remains();
+    a_working_daemon_fills_the_page(log);
     no_daemon_does_not_loosen_the_mask(log);
     handles_are_not_shared_and_a_file_holds_few(log);
     puts("sensors: all passed");

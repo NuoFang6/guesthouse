@@ -148,7 +148,7 @@ Another point release of the same branch gets a warning and a try. In order, you
 2. The tables made from that source have to match the ones in the device. If a driver moved a field the device checks, the GPU stays off, as QEMU would need a new build. They're the same at 615.71.09, 615.71.10 and 615.78.08. Branch 620 has tables of its own, made from 620.70.06, and the device picks by the loaded driver's version.
 3. The guest builds its modules against your driver. A change there fails the build, which turns the GPU off and names the log.
 4. The guest runs CUDA and Vulkan before it calls the GPU on. A call the allow list doesn't have shows up here: the GPU goes off, the plain desktop comes up, and the VM's `calls.log` has a `REFUSED` line for it. A call refused later, from a program the boot doesn't run, reaches that program as an error inside a call that worked, so it only says its own error. `nvfwd-check` names every kind of call the device has turned down since the VM started, which the guest can read in `/proc/driver/nvidia/nvfwd-refused`.
-5. The sensor daemon only knows one exact version, so on any other `nvidia-smi` shows N/A. Everything else works.
+5. The sensor daemon knows the supported branches (615 and 620), so point releases on those branches report sensors too; on an unknown branch `nvidia-smi` shows N/A.
 
 ## How far to trust a guest
 

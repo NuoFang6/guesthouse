@@ -89,8 +89,7 @@ pub fn untested_warning(loaded: &str) -> Option<String> {
     (!tested(loaded)).then(|| {
         format!(
             "Driver {loaded} is a known branch, but this exact version has not been tested. The modules and \
-             tables are built for it, and the guest checks CUDA and Vulkan before it turns the GPU on. Sensors \
-             show N/A, as the sensor daemon only knows the tested version."
+             tables are built for it, and the guest checks CUDA and Vulkan before it turns the GPU on."
         )
     })
 }
@@ -108,7 +107,9 @@ mod tests {
         assert_eq!(branch_refusal("615.78.08"), None);
         assert_eq!(branch_refusal("615.90.01"), None);
         assert_eq!(branch_refusal("620.70.06"), None);
+        assert_eq!(branch_refusal("620.85.02"), None);
         assert_eq!(untested_warning("620.70.06"), None);
+        assert_eq!(untested_warning("620.85.02"), None);
     }
 
     #[test]

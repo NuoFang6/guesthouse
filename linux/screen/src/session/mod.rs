@@ -24,7 +24,7 @@ use guesthouse_app_core::app_windows::modes::{self, ScreenMark, mark_screen};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::forwarded_input::ForwardedInput;
 use guesthouse_app_core::gpu_sample::{SAMPLE_INTERVAL, Sampler};
-use guesthouse_app_core::host_sensors::{HostSensors, sensors_file};
+use guesthouse_app_core::host_sensors::{HostSensors, SensorsPublisher, sensors_file};
 use guesthouse_app_core::input::{Guest, INPUT_SOCKET, MOUSE, TABLET, TABLET_RANGE};
 use guesthouse_app_core::library::save_thumbnail;
 use guesthouse_app_core::log::write_log;
@@ -149,6 +149,7 @@ pub struct ScreenSession {
     pub focused: bool,
     pub frame_size: Option<(i32, i32)>,
     pub frames_shown: u64,
+    pub overlay_publisher: Option<SensorsPublisher>,
     pub overlay_sampler: Option<Sampler>,
     pub overlay_last: (u64, Instant),
     pub window_size: Option<WindowSize>,
@@ -203,10 +204,12 @@ impl ScreenSession {
         let buttons = theme::pill_buttons(button_layout.as_deref(), false);
         let mut bar = BarState::new(machine.name.clone(), machine.overlay, machine.bar_hides(), buttons);
         bar.hint = format!("{CAPTURE_KEYS} captures mouse · {FULLSCREEN_KEYS} fullscreen");
-        let overlay_sampler = machine.overlay.then(|| {
-            let path = sensors_file(&context, &machine);
-            Sampler::start(Box::new(move || HostSensors::open_at(&path)), SAMPLE_INTERVAL)
-        });
+        let (overlay_publisher, overlay_sampler) = if machine.overlay {
+            let (publisher, sampler) = start_overlay(&context, &machine);
+            (publisher, Some(sampler))
+        } else {
+            (None, None)
+        };
         let window_size = machine
             .sizes_to_window()
             .then(|| WindowSize::new(context.clone(), machine.clone(), slot))
@@ -258,6 +261,7 @@ impl ScreenSession {
             focused: false,
             frame_size: None,
             frames_shown: 0,
+            overlay_publisher,
             overlay_sampler,
             overlay_last: (0, Instant::now()),
             window_size,
@@ -684,13 +688,14 @@ impl ScreenSession {
         self.machine.overlay = !self.machine.overlay;
         self.bar.overlay_on = self.machine.overlay;
         if self.machine.overlay {
-            let path = sensors_file(&self.context, &self.machine);
-            self.overlay_sampler =
-                Some(Sampler::start(Box::new(move || HostSensors::open_at(&path)), SAMPLE_INTERVAL));
+            let (publisher, sampler) = start_overlay(&self.context, &self.machine);
+            self.overlay_publisher = publisher;
+            self.overlay_sampler = Some(sampler);
             self.overlay_last = (self.frames_shown, Instant::now());
             self.update_overlay_text();
         } else {
             self.overlay_sampler = None;
+            self.overlay_publisher = None;
             self.bar.overlay_text.clear();
         }
         self.save_machine();
@@ -895,4 +900,11 @@ mod has_screen_tests {
         assert!(has_screen(State::Paused), "a paused machine keeps its window");
         assert!(!has_screen(State::Off));
     }
+}
+
+fn start_overlay(context: &Context, machine: &Machine) -> (Option<SensorsPublisher>, Sampler) {
+    let publisher = SensorsPublisher::start(context, machine);
+    let path = sensors_file(context, machine);
+    let sampler = Sampler::start(Box::new(move || HostSensors::open_at(&path)), SAMPLE_INTERVAL);
+    (publisher, sampler)
 }

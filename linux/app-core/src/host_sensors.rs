@@ -3,16 +3,21 @@
 //! reads them.
 
 use crate::context::Context;
+use crate::daemon::DAEMON_PROGRAM;
 use crate::gpu_maker::GpuMaker;
 use crate::gpu_sample::{CardReader, Sample};
-use crate::machine::Machine;
+use crate::machine::{Kind, Machine};
 use crate::settings::read_setup;
 use crate::setup::cards::normal_address;
+use guesthouse_daemon::publisher::{self, Maker};
 use guesthouse_sensors::{SharedSnapshot, Snapshot, SnapshotReader, snapshot_path_for};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const BYTES_PER_MIB: u64 = 1 << 20;
 const MILLIWATTS_PER_WATT: f64 = 1000.0;
@@ -41,16 +46,121 @@ fn pci_from_snapshot_path(path: &Path) -> Option<String> {
     candidate.contains(':').then(|| candidate.to_owned())
 }
 
-/// Where this machine's card's readings are published. They go by the address of the
-/// NVIDIA card it opens: the one the machine was given, or else setup's, as the daemon reads it.
-pub fn sensors_file(context: &Context, machine: &Machine) -> PathBuf {
-    let given = machine
-        .windows_card_address()
-        .filter(|_| matches!(machine.windows_maker(), Some(GpuMaker::Nvidia | GpuMaker::Intel)));
+const PUBLISHER_STOP_WAIT: Duration = Duration::from_millis(200);
+const PUBLISHER_STOP_POLL: Duration = Duration::from_millis(5);
+
+fn setup_card_address(context: &Context) -> Option<String> {
     let setup = read_setup(context);
-    let setups = setup.get("card").and_then(|card| card.get("pci")).and_then(Value::as_str);
-    let card = given.or(setups).filter(|pci| !pci.trim().is_empty()).map(normal_address);
+    setup
+        .get("card")
+        .and_then(|card| card.get("pci"))
+        .and_then(Value::as_str)
+        .filter(|pci| !pci.trim().is_empty())
+        .map(normal_address)
+}
+
+/// Which card's sensor publisher serves this machine, and its PCI address if known.
+pub fn sensors_target(context: &Context, machine: &Machine) -> Option<(Maker, Option<String>)> {
+    if machine.kind == Kind::Windows {
+        let card = machine
+            .windows_card_address()
+            .filter(|pci| !pci.trim().is_empty())
+            .map(normal_address)
+            .or_else(|| setup_card_address(context));
+        return match machine.windows_maker()? {
+            GpuMaker::Nvidia => Some((Maker::Nvidia, card)),
+            GpuMaker::Intel => Some((Maker::Intel, card)),
+            GpuMaker::Amd => None,
+        };
+    }
+    if machine.wants_forwarded_gpu() || machine.own_linux_gpu() {
+        return match machine.amd_card() {
+            Some(pci) if crate::linux::amd::linux_maker(context, pci) == GpuMaker::Intel => {
+                Some((Maker::Intel, Some(normal_address(pci))))
+            }
+            Some(_) => None,
+            None => Some((Maker::Nvidia, setup_card_address(context))),
+        };
+    }
+    None
+}
+
+/// Where this machine's card's readings are published. They go by the address of the
+/// card it opens: the one the machine was given, or else setup's, as the daemon reads it.
+pub fn sensors_file(context: &Context, machine: &Machine) -> PathBuf {
+    let given = if machine.kind == Kind::Windows {
+        machine
+            .windows_card_address()
+            .filter(|_| matches!(machine.windows_maker(), Some(GpuMaker::Nvidia | GpuMaker::Intel)))
+    } else if machine.wants_forwarded_gpu() || machine.own_linux_gpu() {
+        machine.amd_card().filter(|pci| crate::linux::amd::linux_maker(context, pci) == GpuMaker::Intel)
+    } else {
+        None
+    };
+    let card = given
+        .filter(|pci| !pci.trim().is_empty())
+        .map(normal_address)
+        .or_else(|| setup_card_address(context));
     snapshot_path_for(card.as_deref())
+}
+
+/// Keeps a host sensors publisher running for guests that do not launch `guesthouse-daemon`.
+/// Dropping it closes the publisher's stdin pipe so it exits and is reaped without stalling.
+pub struct SensorsPublisher {
+    child: Child,
+    stdin: Option<ChildStdin>,
+}
+
+impl SensorsPublisher {
+    /// Starts a publisher for a non-GPU-PV machine (Windows GPU-PV daemons start their own).
+    /// Prepares the shared snapshot files before spawning so readers can open them right away.
+    pub fn start(context: &Context, machine: &Machine) -> Option<Self> {
+        if machine.has_gpu() {
+            return None;
+        }
+        let (maker, card) = sensors_target(context, machine)?;
+        let snapshot = snapshot_path_for(card.as_deref());
+        let files = match maker {
+            Maker::Nvidia => {
+                vec![snapshot, guesthouse_sensors::card_processes::table_path_for(card.as_deref())]
+            }
+            Maker::Intel => vec![snapshot],
+        };
+        Self::start_with_files(&context.paths.binary(DAEMON_PROGRAM), maker, card.as_deref(), &files)
+    }
+
+    fn start_with_files(program: &Path, maker: Maker, card: Option<&str>, files: &[PathBuf]) -> Option<Self> {
+        publisher::make_ready(files).ok()?;
+        let mut command = Command::new(program);
+        command
+            .arg(publisher::WORD)
+            .arg(maker.word())
+            .args(card)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().ok()?;
+        let stdin = child.stdin.take();
+        Some(Self { child, stdin })
+    }
+}
+
+impl Drop for SensorsPublisher {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + PUBLISHER_STOP_WAIT;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return;
+                }
+                Ok(None) => thread::sleep(PUBLISHER_STOP_POLL),
+            }
+        }
+    }
 }
 
 /// The figures the overlay shows, out of everything the host read.
@@ -274,5 +384,76 @@ drm-engine-capacity-vcs:\t2
             pci_from_snapshot_path(Path::new("/dev/shm/gpupv-sensors-1000-2-0000:03:00.0")).as_deref(),
             Some("0000:03:00.0")
         );
+    }
+
+    #[test]
+    fn sensors_target_matches_each_machine_kind() {
+        use crate::testing::{Scratch, scratch_context};
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let card = serde_json::json!({"card": {"pci": "0000:01:00.0"}});
+        crate::settings::write_setup(&context, card.as_object().cloned().unwrap()).unwrap();
+
+        let win_nv = Machine::new("w", "W", "/d", "/v");
+        assert_eq!(sensors_target(&context, &win_nv), Some((Maker::Nvidia, Some("0000:01:00.0".into()))));
+
+        let mut win_intel = win_nv.clone();
+        win_intel.use_windows_card(GpuMaker::Intel, "0000:03:00.0");
+        assert_eq!(sensors_target(&context, &win_intel), Some((Maker::Intel, Some("0000:03:00.0".into()))));
+
+        let mut win_amd = win_nv.clone();
+        win_amd.use_windows_card(GpuMaker::Amd, "0000:7c:00.0");
+        assert_eq!(sensors_target(&context, &win_amd), None);
+
+        let linux_nv = Machine { kind: Kind::Linux, ..win_nv.clone() };
+        assert_eq!(sensors_target(&context, &linux_nv), Some((Maker::Nvidia, Some("0000:01:00.0".into()))));
+
+        let linux_amd = Machine { kind: Kind::Linux, amd_gpu: "0000:7c:00.0".into(), ..win_nv.clone() };
+        assert_eq!(sensors_target(&context, &linux_amd), None);
+
+        scratch.write("pci/0000:04:00.0/vendor", "0x8086\n");
+        let linux_intel = Machine { kind: Kind::Linux, amd_gpu: "0000:04:00.0".into(), ..win_nv.clone() };
+        assert_eq!(sensors_target(&context, &linux_intel), Some((Maker::Intel, Some("0000:04:00.0".into()))));
+        assert_eq!(sensors_file(&context, &linux_intel), snapshot_path_for(Some("0000:04:00.0")));
+
+        let plain = Machine { kind: Kind::Plain, ..win_nv };
+        assert_eq!(sensors_target(&context, &plain), None);
+    }
+
+    #[test]
+    fn sensors_publisher_prepares_files_passes_args_and_reaps_on_drop() {
+        use crate::testing::{Scratch, scratch_context};
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let pci = format!("0000:fe:{:02x}.0", std::process::id() % 32);
+        let args_log = scratch.path("publisher-args.txt");
+        let fake = scratch.program(
+            &format!("program/{DAEMON_PROGRAM}"),
+            &format!("#!/bin/sh\nprintf '%s\n' \"$@\" > '{}'\ncat >/dev/null\n", args_log.display()),
+        );
+
+        let win = Machine::new("w", "W", "/d", "/v");
+        assert!(SensorsPublisher::start(&context, &win).is_none(), "Windows daemon owns its publisher");
+
+        let snapshot = scratch.path("sensors/snapshot");
+        let processes = scratch.path("sensors/processes");
+        let files = [snapshot.clone(), processes.clone()];
+        let publisher = SensorsPublisher::start_with_files(&fake, Maker::Nvidia, Some(&pci), &files)
+            .expect("publisher started");
+        assert!(snapshot.exists() && processes.exists(), "sensor files ready before start returns");
+        let pid = publisher.child.id();
+        drop(publisher);
+        // Wait up to a moment for the args file to be flushed before checking.
+        let wrote = (0..40).any(|_| {
+            if args_log.exists() {
+                true
+            } else {
+                thread::sleep(Duration::from_millis(5));
+                false
+            }
+        });
+        assert!(wrote, "fake publisher ran (pid {pid})");
+        let recorded = fs::read_to_string(&args_log).unwrap();
+        assert_eq!(recorded.lines().collect::<Vec<_>>(), [publisher::WORD, "nvidia", pci.as_str()]);
     }
 }
