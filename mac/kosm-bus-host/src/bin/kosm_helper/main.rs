@@ -85,6 +85,43 @@ Subcommands:
 
     const TAG_SIG_PIPE: usize = 1;
     const TAG_PARENT_EXIT: usize = 2;
+    const TAG_VMM_EXIT: usize = 3;
+
+    fn read_live_vmm_pid(path: &Path) -> Option<libc::pid_t> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let pid: libc::pid_t = text.split_whitespace().next()?.parse().ok()?;
+        if pid <= 1 {
+            return None;
+        }
+        // SAFETY: `kill(pid, 0)` only checks existence without delivering a signal.
+        if unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
+    fn watch_vmm_exit(kq_fd: libc::c_int, pid_file: &Path) -> bool {
+        let Some(vmm_pid) = read_live_vmm_pid(pid_file) else {
+            return false;
+        };
+        let vmm_kev = libc::kevent {
+            ident: vmm_pid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: TAG_VMM_EXIT as *mut libc::c_void,
+        };
+        // SAFETY: `vmm_kev` is a valid 1-element `EVFILT_PROC` registration.
+        if unsafe { libc::kevent(kq_fd, &vmm_kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+            return false;
+        }
+        // Re-check liveness after registration to avoid missing an exit race.
+        read_live_vmm_pid(pid_file) == Some(vmm_pid)
+    }
 
     struct SignalRelay {
         write_fd: OwnedFd,
@@ -92,8 +129,45 @@ Subcommands:
     }
 
     impl SignalRelay {
+        #[cfg(test)]
         fn install<F>(initial_ppid: libc::pid_t, on_signal: F) -> Result<Self, String>
         where
+            F: FnOnce() + Send + 'static,
+        {
+            Self::install_inner(initial_ppid, || false, None, on_signal)
+        }
+
+        fn install_guarded<K, F>(
+            initial_ppid: libc::pid_t,
+            keep_alive: K,
+            on_signal: F,
+        ) -> Result<Self, String>
+        where
+            K: Fn() -> bool + Send + 'static,
+            F: FnOnce() + Send + 'static,
+        {
+            Self::install_inner(initial_ppid, keep_alive, None, on_signal)
+        }
+
+        fn install_with_vmm_pid_file<F>(
+            initial_ppid: libc::pid_t,
+            vmm_pid_file: Option<PathBuf>,
+            on_signal: F,
+        ) -> Result<Self, String>
+        where
+            F: FnOnce() + Send + 'static,
+        {
+            Self::install_inner(initial_ppid, || false, vmm_pid_file, on_signal)
+        }
+
+        fn install_inner<K, F>(
+            initial_ppid: libc::pid_t,
+            keep_alive: K,
+            vmm_pid_file: Option<PathBuf>,
+            on_signal: F,
+        ) -> Result<Self, String>
+        where
+            K: Fn() -> bool + Send + 'static,
             F: FnOnce() + Send + 'static,
         {
             let mut fds = [0 as libc::c_int; 2];
@@ -177,11 +251,17 @@ Subcommands:
             }
 
             let mut on_signal = Some(on_signal);
+            let mut watching_vmm = false;
             if parent_dead {
-                if let Some(cb) = on_signal.take() {
-                    cb();
+                if let Some(ref path) = vmm_pid_file {
+                    watching_vmm = watch_vmm_exit(kq_fd.as_raw_fd(), path);
                 }
-                return Ok(Self { write_fd, thread: None });
+                if !keep_alive() && !watching_vmm {
+                    if let Some(cb) = on_signal.take() {
+                        cb();
+                    }
+                    return Ok(Self { write_fd, thread: None });
+                }
             }
 
             let thread = thread::Builder::new()
@@ -212,6 +292,18 @@ Subcommands:
                         for ev in &events[..n as usize] {
                             match ev.udata as usize {
                                 TAG_PARENT_EXIT => {
+                                    if !watching_vmm && let Some(ref path) = vmm_pid_file {
+                                        watching_vmm = watch_vmm_exit(kq_fd.as_raw_fd(), path);
+                                    }
+                                    if !keep_alive() && !watching_vmm {
+                                        if let Some(cb) = on_signal.take() {
+                                            cb();
+                                        }
+                                        done = true;
+                                        break;
+                                    }
+                                }
+                                TAG_VMM_EXIT => {
                                     if let Some(cb) = on_signal.take() {
                                         cb();
                                     }
@@ -434,7 +526,9 @@ Subcommands:
         .map_err(|e| format!("start FsdSupervisor: {e}"))?;
 
         let stop = sup.stop_notifier();
-        let _sig = SignalRelay::install(initial_ppid, stop)?;
+        let connected = sup.vmm_connected_flag();
+        let _sig =
+            SignalRelay::install_guarded(initial_ppid, move || connected.load(Ordering::Acquire), stop)?;
         sup.wait().map_err(|e| format!("run fs-supervisor: {e}"))
     }
 
@@ -503,7 +597,12 @@ Subcommands:
         }
 
         let stop = bound.stop_handle();
-        let _sig = SignalRelay::install(initial_ppid, move || stop.stop())?;
+        let connected = bound.vmm_connected_flag();
+        let _sig = SignalRelay::install_guarded(
+            initial_ppid,
+            move || connected.load(Ordering::Acquire),
+            move || stop.stop(),
+        )?;
         bound.run().map_err(|e| format!("run audio-helper: {e}"))
     }
 
@@ -577,16 +676,22 @@ Subcommands:
         }
 
         let stop = bound.stop_handle();
-        let _sig = SignalRelay::install(initial_ppid, move || stop.stop())?;
+        let is_connected = bound.is_vmm_connected_fn();
+        let _sig = SignalRelay::install_guarded(initial_ppid, is_connected, move || stop.stop())?;
         bound.run().map_err(|e| format!("run net-helper: {e}"))
     }
 
     fn run_usb_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), String> {
         let mut socket_path = PathBuf::new();
+        let mut vmm_pid_file: Option<PathBuf> = None;
         let mut it = args.iter();
         while let Some(arg) = it.next() {
             match arg.as_str() {
                 "--sock" => socket_path = PathBuf::from(next_val("--sock", &mut it)?),
+                "--vmm-pid-file" => {
+                    vmm_pid_file =
+                        Some(canonicalize_parent(PathBuf::from(next_val("--vmm-pid-file", &mut it)?)));
+                }
                 other => return Err(format!("usb-helper: unknown flag '{other}'")),
             }
         }
@@ -598,7 +703,7 @@ Subcommands:
         let bound = BoundUsbHelper::bind(UsbHelperConfig { socket_path, backend })
             .map_err(|e| format!("bind usb-helper: {e}"))?;
         let stop = bound.stop_handle();
-        let _sig = SignalRelay::install(initial_ppid, move || stop.stop())?;
+        let _sig = SignalRelay::install_with_vmm_pid_file(initial_ppid, vmm_pid_file, move || stop.stop())?;
         bound.run().map_err(|e| format!("run usb-helper: {e}"))
     }
 
@@ -704,6 +809,71 @@ Subcommands:
             println!("WATCHING");
             let _ = std::io::Write::flush(&mut std::io::stdout());
             rx.recv_timeout(Duration::from_secs(5)).expect("parent death did not trigger SignalRelay");
+        }
+
+        #[test]
+        fn signal_relay_guarded_stays_alive_while_connected_and_exits_when_disconnected() {
+            let (tx, rx) = mpsc::channel();
+            let _relay = SignalRelay::install_guarded(
+                1,
+                || true,
+                move || {
+                    let _ = tx.send(());
+                },
+            )
+            .expect("install guarded SignalRelay");
+            assert!(
+                rx.recv_timeout(Duration::from_millis(150)).is_err(),
+                "guarded SignalRelay must stay alive when keep_alive() is true"
+            );
+            drop(_relay);
+
+            let (tx2, rx2) = mpsc::channel();
+            let _relay2 = SignalRelay::install_guarded(
+                1,
+                || false,
+                move || {
+                    let _ = tx2.send(());
+                },
+            )
+            .expect("install guarded SignalRelay disconnected");
+            assert!(
+                rx2.recv_timeout(Duration::from_millis(200)).is_ok(),
+                "guarded SignalRelay must stop immediately when keep_alive() is false"
+            );
+        }
+
+        #[test]
+        fn signal_relay_vmm_pid_file_tracks_live_vmm_and_fires_on_vmm_exit() {
+            let dir = std::env::temp_dir().join(format!("gh-sig-vmm-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let pid_file = dir.join("vmm.pid");
+
+            // Missing pid file fires immediately when parent is dead (ppid=1).
+            let (tx0, rx0) = mpsc::channel();
+            let _r0 = SignalRelay::install_with_vmm_pid_file(1, Some(pid_file.clone()), move || {
+                let _ = tx0.send(());
+            })
+            .expect("install missing pid file");
+            assert!(rx0.recv_timeout(Duration::from_millis(200)).is_ok());
+
+            // Live VMM process keeps relay alive until that process exits.
+            let mut fake_vmm = Command::new("/bin/sleep").arg("10").spawn().expect("spawn sleep");
+            std::fs::write(&pid_file, format!("{}\n", fake_vmm.id())).expect("write vmm.pid");
+            let (tx1, rx1) = mpsc::channel();
+            let _r1 = SignalRelay::install_with_vmm_pid_file(1, Some(pid_file.clone()), move || {
+                let _ = tx1.send(());
+            })
+            .expect("install live vmm pid file");
+            assert!(
+                rx1.recv_timeout(Duration::from_millis(150)).is_err(),
+                "relay must stay alive while VMM PID is running"
+            );
+            let _ = fake_vmm.kill();
+            let _ = fake_vmm.wait();
+            assert!(rx1.recv_timeout(Duration::from_secs(2)).is_ok(), "relay must fire once VMM PID exits");
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

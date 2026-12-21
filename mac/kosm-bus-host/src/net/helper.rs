@@ -203,6 +203,12 @@ impl BoundNetHelper {
         NetHelperStopHandle { stop_pipe: Arc::clone(&self.stop_pipe) }
     }
 
+    /// Returns a closure reporting whether an authenticated VMM session is currently connected.
+    pub fn is_vmm_connected_fn(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let shared = Arc::clone(&self.shared);
+        move || shared.active_connected.load(Ordering::Acquire)
+    }
+
     /// Runs the helper event loop until the active VMM session disconnects after `HELLO`,
     /// `SIGTERM`/`SIGINT` arrives (when ignored/blocked by the host process), or
     /// [`NetHelperStopHandle::stop`] is called.

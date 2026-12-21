@@ -53,6 +53,7 @@ pub struct FsdSupervisor {
     stop_pipe: Arc<PipePair>,
     spawn_count: Arc<AtomicU64>,
     current_fsd_pid: Arc<AtomicI32>,
+    vmm_connected: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     fatal_ctrunc: Arc<AtomicBool>,
     #[cfg(test)]
@@ -98,6 +99,7 @@ impl FsdSupervisor {
         let inval_queue = Arc::new(Mutex::new(InvalQueue::default()));
         let spawn_count = Arc::new(AtomicU64::new(0));
         let current_fsd_pid = Arc::new(AtomicI32::new(0));
+        let vmm_connected = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let fatal_ctrunc = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
@@ -119,6 +121,7 @@ impl FsdSupervisor {
             spawn_spec,
             spawn_count: Arc::clone(&spawn_count),
             current_fsd_pid: Arc::clone(&current_fsd_pid),
+            vmm_connected: Arc::clone(&vmm_connected),
             fatal_ctrunc: Arc::clone(&fatal_ctrunc),
             #[cfg(test)]
             active_ctrl_shm: Arc::clone(&active_ctrl_shm),
@@ -140,6 +143,7 @@ impl FsdSupervisor {
             stop_pipe,
             spawn_count,
             current_fsd_pid,
+            vmm_connected,
             finished,
             fatal_ctrunc,
             #[cfg(test)]
@@ -152,6 +156,11 @@ impl FsdSupervisor {
     pub fn stop_notifier(&self) -> impl Fn() + Send + Sync + 'static {
         let pipe = Arc::clone(&self.stop_pipe);
         move || pipe.kick()
+    }
+
+    /// Returns a flag that stays `true` while an authenticated VMM session is connected.
+    pub fn vmm_connected_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.vmm_connected)
     }
 
     /// Blocks until the supervisor thread exits (via `stop_notifier`, single-session
@@ -284,6 +293,7 @@ struct SupervisorLoop {
     spawn_spec: Option<FsdSpawnSpec>,
     spawn_count: Arc<AtomicU64>,
     current_fsd_pid: Arc<AtomicI32>,
+    vmm_connected: Arc<AtomicBool>,
     fatal_ctrunc: Arc<AtomicBool>,
     #[cfg(test)]
     active_ctrl_shm: Arc<Mutex<Option<Arc<CtrlShmRegion>>>>,
@@ -503,6 +513,7 @@ impl SupervisorLoop {
 
         let Some(ref spec) = self.spawn_spec else {
             sess.hello_done = true;
+            self.vmm_connected.store(true, Ordering::Release);
             sess.shm_fd = Some(shm_fd);
             sess.ctrl_shm = Some(Arc::clone(&ctrl_shm));
             #[cfg(test)]
@@ -525,6 +536,7 @@ impl SupervisorLoop {
         };
 
         sess.hello_done = true;
+        self.vmm_connected.store(true, Ordering::Release);
         sess.shm_fd = Some(shm_fd);
         sess.ctrl_shm = Some(Arc::clone(&ctrl_shm));
         #[cfg(test)]
@@ -885,6 +897,7 @@ impl SupervisorLoop {
             return;
         };
         let had_hello = sess.hello_done;
+        self.vmm_connected.store(false, Ordering::Release);
         // Stop FSEvents first so no GCD callback touches CtrlShmRegion during teardown.
         sess.watcher.take();
         self.kq.delete_read(sess.sock.as_raw_fd());

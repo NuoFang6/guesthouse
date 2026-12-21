@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Adopting and watching machines whose QEMU process outlived a previous agent.
 
-use super::{Agent, PID_FILE, ending, id_of, lock, pause, webdav};
+use super::{Agent, PID_FILE, ending, id_of, kosm_helpers, lock, pause, webdav};
 use crate::process::{self, Pid};
 use crate::state::{Event, Status};
 use std::fs;
@@ -34,6 +34,7 @@ impl Agent {
                             // A graphics process left without its VMM is of no use to anyone.
                             self.end_leftover_host(&id_of(&run_dir), &run_dir);
                             self.end_leftover_vdec(&id_of(&run_dir), &run_dir);
+                            kosm_helpers::stop_leftovers(&run_dir);
                             webdav::stop_leftover(&run_dir);
                             continue;
                         }
@@ -42,6 +43,7 @@ impl Agent {
                 None => match crate::vmm::live_native_pid(&run_dir) {
                     Some(native_pid) => native_pid,
                     None => {
+                        kosm_helpers::stop_leftovers(&run_dir);
                         webdav::stop_leftover(&run_dir);
                         continue;
                     }
@@ -86,6 +88,7 @@ impl Agent {
         self.share_stop(id);
         if let Some(run_dir) = pid_file.parent() {
             self.stop_vdec(id, run_dir);
+            kosm_helpers::stop_leftovers(run_dir);
             webdav::stop_leftover(run_dir);
         }
         self.stop_host(id);

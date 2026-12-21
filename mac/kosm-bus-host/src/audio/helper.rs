@@ -106,6 +106,11 @@ impl BoundAudioHelper {
         AudioHelperStop { stop_pipe: Arc::clone(&self.stop_pipe) }
     }
 
+    /// Returns a flag that stays `true` while an authenticated VMM client is connected.
+    pub fn vmm_connected_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.vmm_connected)
+    }
+
     #[cfg(test)]
     pub(super) fn with_backend(mut self, pref: BackendPreference) -> Self {
         self.backend_pref = pref;

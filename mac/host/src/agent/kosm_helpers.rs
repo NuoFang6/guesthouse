@@ -20,6 +20,14 @@ pub(super) const NET_SUP_SOCK: &str = "net-sup.sock";
 pub(super) const USB_SUP_SOCK: &str = "usb-sup.sock";
 pub(super) const MIC_SOCK: &str = "mic.sock";
 
+const FS_SUP_PID: &str = "fs-supervisor.pid";
+const AUDIO_SUP_PID: &str = "audio-helper.pid";
+const NET_SUP_PID: &str = "net-helper.pid";
+const USB_SUP_PID: &str = "usb-helper.pid";
+
+const ALL_PID_FILES: [&str; 4] = [FS_SUP_PID, AUDIO_SUP_PID, NET_SUP_PID, USB_SUP_PID];
+const ALL_SOCK_FILES: [&str; 5] = [FSD_SUP_SOCK, AUDIO_SUP_SOCK, NET_SUP_SOCK, USB_SUP_SOCK, MIC_SOCK];
+
 /// Debug opt-out forcing in-process Kosm-Bus helpers inside `guesthouse-vmm` (`1` disables split).
 const INPROCESS_HELPERS_ENV: &str = "GUESTHOUSE_VMM_INPROCESS_HELPERS";
 const HELPER_READY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -92,6 +100,22 @@ struct ManagedHelper {
     name: &'static str,
     child: Child,
     socket: PathBuf,
+    pid_file: PathBuf,
+}
+
+/// Terminates any surviving `guesthouse-kosm-helper` processes recorded in `run_dir`
+/// and removes their PID and socket files. Safe to call when no helpers are left.
+pub(super) fn stop_leftovers(run_dir: &Path) {
+    for name in ALL_PID_FILES {
+        let pid_path = run_dir.join(name);
+        if let Some(pid) = crate::process::read_file(&pid_path) {
+            crate::process::terminate(&pid);
+        }
+        let _ = fs::remove_file(&pid_path);
+    }
+    for name in ALL_SOCK_FILES {
+        let _ = fs::remove_file(run_dir.join(name));
+    }
 }
 
 /// Owns all out-of-process `guesthouse-kosm-helper` child processes for a running native VM
@@ -176,8 +200,15 @@ impl KosmHelperGuard {
                 args.push("--fsd-bin".to_owned());
                 args.push(fsd.display().to_string());
             }
-            let child = spawn_one(&helper_bin, "fs-supervisor", &args, run_dir, &sock, "fsd-sup.log")?;
-            guard.children.push(ManagedHelper { name: "fs-supervisor", child, socket: sock.clone() });
+            let pid_file = run_dir.join(FS_SUP_PID);
+            let child =
+                spawn_one(&helper_bin, "fs-supervisor", &args, run_dir, &sock, &pid_file, "fsd-sup.log")?;
+            guard.children.push(ManagedHelper {
+                name: "fs-supervisor",
+                child,
+                socket: sock.clone(),
+                pid_file,
+            });
             guard.fs_sock = Some(sock);
         }
 
@@ -201,8 +232,15 @@ impl KosmHelperGuard {
                 "--capture".to_owned(),
                 "1".to_owned(),
             ];
-            let child = spawn_one(&helper_bin, "audio-helper", &args, run_dir, &sock, "audio-helper.log")?;
-            guard.children.push(ManagedHelper { name: "audio-helper", child, socket: sock.clone() });
+            let pid_file = run_dir.join(AUDIO_SUP_PID);
+            let child =
+                spawn_one(&helper_bin, "audio-helper", &args, run_dir, &sock, &pid_file, "audio-helper.log")?;
+            guard.children.push(ManagedHelper {
+                name: "audio-helper",
+                child,
+                socket: sock.clone(),
+                pid_file,
+            });
             guard.audio_sock = Some(sock);
             guard.mic_sock = Some(mic_sock);
         }
@@ -261,8 +299,10 @@ impl KosmHelperGuard {
                     ));
                 }
             }
-            let child = spawn_one(&helper_bin, "net-helper", &args, run_dir, &sock, "net-helper.log")?;
-            guard.children.push(ManagedHelper { name: "net-helper", child, socket: sock.clone() });
+            let pid_file = run_dir.join(NET_SUP_PID);
+            let child =
+                spawn_one(&helper_bin, "net-helper", &args, run_dir, &sock, &pid_file, "net-helper.log")?;
+            guard.children.push(ManagedHelper { name: "net-helper", child, socket: sock.clone(), pid_file });
             guard.net_sock = Some(sock);
         }
 
@@ -270,9 +310,24 @@ impl KosmHelperGuard {
             && !inprocess_helpers_enabled(signed)
         {
             let sock = run_dir.join(USB_SUP_SOCK);
-            let args = vec!["usb-helper".to_owned(), "--sock".to_owned(), sock.display().to_string()];
-            if let Ok(child) = spawn_one(&helper_bin, "usb-helper", &args, run_dir, &sock, "usb-helper.log") {
-                guard.children.push(ManagedHelper { name: "usb-helper", child, socket: sock.clone() });
+            let pid_file = run_dir.join(USB_SUP_PID);
+            let vmm_pid_file = run_dir.join(crate::vmm::NATIVE_PID_FILE);
+            let args = vec![
+                "usb-helper".to_owned(),
+                "--sock".to_owned(),
+                sock.display().to_string(),
+                "--vmm-pid-file".to_owned(),
+                vmm_pid_file.display().to_string(),
+            ];
+            if let Ok(child) =
+                spawn_one(&helper_bin, "usb-helper", &args, run_dir, &sock, &pid_file, "usb-helper.log")
+            {
+                guard.children.push(ManagedHelper {
+                    name: "usb-helper",
+                    child,
+                    socket: sock.clone(),
+                    pid_file,
+                });
                 guard.usb_sock = Some(sock);
             }
         }
@@ -304,6 +359,7 @@ impl Drop for KosmHelperGuard {
                 }
             }
             let _ = fs::remove_file(&helper.socket);
+            let _ = fs::remove_file(&helper.pid_file);
             let _ = helper.name;
         }
         if let Some(ref mic) = self.mic_sock {
@@ -322,9 +378,11 @@ fn spawn_one(
     args: &[String],
     run_dir: &Path,
     socket: &Path,
+    pid_file: &Path,
     log_name: &str,
 ) -> Result<Child, String> {
     let _ = fs::remove_file(socket);
+    let _ = fs::remove_file(pid_file);
     let log = crate::agent_log::output(&run_dir.join(log_name), false)
         .map_err(|e| format!("cannot write {log_name}: {e}"))?;
     let mut cmd = crate::environment::Child::Tool.command(helper_bin);
@@ -335,6 +393,9 @@ fn spawn_one(
         .stderr(log)
         .process_group(0);
     let mut child = cmd.spawn().map_err(|e| format!("cannot start guesthouse-kosm-helper {name}: {e}"))?;
+    let pid = crate::process::identify(child.id() as i32)
+        .unwrap_or(crate::process::Pid { pid: child.id() as i32, started: "0.000000".into() });
+    let _ = crate::process::write_file(pid_file, &pid);
     let deadline = Instant::now() + HELPER_READY_TIMEOUT;
     while Instant::now() < deadline {
         if socket.exists() {
@@ -342,17 +403,63 @@ fn spawn_one(
         }
         match child.try_wait() {
             Ok(Some(status)) => {
+                let _ = fs::remove_file(pid_file);
                 return Err(format!("guesthouse-kosm-helper {name} exited early ({status})"));
             }
             Ok(None) => thread::sleep(Duration::from_millis(20)),
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = fs::remove_file(pid_file);
                 return Err(format!("wait guesthouse-kosm-helper {name}: {e}"));
             }
         }
     }
     let _ = child.kill();
     let _ = child.wait();
+    let _ = fs::remove_file(pid_file);
     Err(format!("guesthouse-kosm-helper {name} did not create {}", socket.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_leftovers_terminates_recorded_helper_and_cleans_pid_and_socket_files() {
+        let dir = std::env::temp_dir().join(format!("gh-kosm-leftover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut sleeper = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = crate::process::identify(sleeper.id() as i32).unwrap();
+        crate::process::write_file(&dir.join(AUDIO_SUP_PID), &pid).unwrap();
+        fs::write(dir.join(AUDIO_SUP_SOCK), b"").unwrap();
+        fs::write(dir.join(MIC_SOCK), b"").unwrap();
+        fs::write(dir.join(NET_SUP_PID), b"999999 0.0\n").unwrap();
+
+        stop_leftovers(&dir);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = sleeper.try_wait() {
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if !exited {
+            let _ = sleeper.kill();
+        }
+        let _ = sleeper.wait();
+        assert!(exited, "stop_leftovers must terminate recorded helper");
+        for name in ALL_PID_FILES {
+            assert!(!dir.join(name).exists(), "{name} should be removed");
+        }
+        for name in ALL_SOCK_FILES {
+            assert!(!dir.join(name).exists(), "{name} should be removed");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
