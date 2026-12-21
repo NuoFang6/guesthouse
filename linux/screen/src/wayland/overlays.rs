@@ -232,6 +232,16 @@ impl OverlayLayers {
         parent_commit
     }
 
+    /// Marks the captured cursor's surface as changed, once its parent has taken the new position. A
+    /// commit that only moves a subsurface leaves nothing damaged, and the compositor need not draw the
+    /// move until the cursor's own surface changes, so over a still picture the cursor stayed put.
+    pub fn damage_captured_cursor(&self) {
+        if self.captured_cursor.visible {
+            self.captured_cursor.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+            self.captured_cursor.surface.commit();
+        }
+    }
+
     /// Shows or hides the guest hardware cursor rendered on its own subsurface during capture.
     /// Returns `true` if `set_position` changed and the caller must commit the parent `wl_surface`.
     #[allow(clippy::too_many_arguments)]

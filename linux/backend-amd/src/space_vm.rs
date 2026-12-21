@@ -8,6 +8,7 @@
 //! file: see [`crate::udmabuf`]. A buffer taken in is kept while any of its mappings in the space
 //! are, and let go after the last.
 
+use crate::buffer_list::BufferList;
 use crate::device::Device;
 use crate::fault::{self, Fault};
 use crate::fence_ib::{FenceIbs, Writer};
@@ -20,7 +21,7 @@ use crate::submit::{self, Context, Ib, Syncobj};
 use crate::video_ib::{self, VideoIb};
 use crate::video_runs::{Retired, VideoRuns};
 use guesthouse_backend::AddressRanges;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -97,6 +98,12 @@ impl Books {
         self.taken_in.values().map(|&(handle, _)| handle).collect()
     }
 
+    /// Every mapping of `buffer` here, with its place in the buffer and its length.
+    pub fn placed_of(&self, buffer: GemHandle) -> Vec<(u64, u64, u64)> {
+        let of_buffer = self.mappings.iter().filter(|(_, placed)| placed.buffer == buffer);
+        of_buffer.map(|(&address, placed)| (address, placed.offset, placed.length)).collect()
+    }
+
     /// Every mapping of `buffer` here.
     pub fn addresses_of(&self, buffer: GemHandle) -> Vec<u64> {
         let of_buffer = self.mappings.iter().filter(|(_, placed)| placed.buffer == buffer);
@@ -141,6 +148,24 @@ pub enum Origin {
     /// Host pages at this address, of this size. A space adopts them again by the address, or takes
     /// them in as it does memory made on the card when the first open has them as a dma-buf.
     HostPages { address: u64, size: u64, as_dma_buf: bool },
+    /// Made always valid on one space's own open, never on the first. The buffer's key
+    /// is [`always_valid_key`] of its handle there; it is mapped only in that space and never named
+    /// on a submission's list.
+    AlwaysValid,
+}
+
+/// The bit that keeps an always-valid buffer's key apart from handles on the first open,
+/// which the kernel numbers from one up.
+const ALWAYS_VALID_BIT: u32 = 1 << 31;
+
+/// The key an always-valid buffer is known by, from its handle on its space's open.
+pub fn always_valid_key(handle: GemHandle) -> GemHandle {
+    GemHandle(handle.0 | ALWAYS_VALID_BIT)
+}
+
+/// The real GEM handle on its space's open, from an always-valid key.
+pub fn always_valid_handle(key: GemHandle) -> GemHandle {
+    GemHandle(key.0 & !ALWAYS_VALID_BIT)
 }
 
 /// One space's open of the render node, and what it holds.
@@ -183,6 +208,12 @@ pub struct SpaceVm {
     finished: Vec<Finished>,
     /// How fast the card's clock runs, to read the times runs note.
     clock_khz: u32,
+    /// The kernel's list of the buffers a run here may touch, made when they change.
+    lists: BufferList,
+    /// Handles here of buffers made always valid on this open, which no list names.
+    own_handles: HashSet<GemHandle>,
+    /// How each mapping of such a buffer was made, by address, to make it again elsewhere.
+    own_flags: HashMap<u64, MapFlags>,
     /// What is mapped as zero pages here, less the buffers mapped over it: see `zero`.
     zero: AddressRanges,
 }
@@ -303,6 +334,9 @@ impl SpaceVm {
             keeps_finished: false,
             finished: Vec::new(),
             clock_khz: device.info().counter_freq_khz,
+            lists: BufferList::default(),
+            own_handles: HashSet::new(),
+            own_flags: HashMap::new(),
             zero: AddressRanges::default(),
         })
     }
@@ -337,6 +371,23 @@ impl SpaceVm {
     /// The fault that stopped this space, if its work has had one.
     pub fn faulted(&self) -> Option<Fault> {
         self.faults.found()
+    }
+
+    /// The buffers a submission may touch, made into a list once and named by its handle after that.
+    /// The guest doesn't say which it uses, so every buffer mapped here is in it.
+    fn buffer_list(&mut self, buffers: &[GemHandle]) -> io::Result<Option<u64>> {
+        Ok(self.lists.get(&self.file, buffers))
+    }
+
+    /// The buffers a submission here may name: every one mapped here, and this space's own for fence
+    /// writers and video commands once they are made. Every way of sending names this same set, so
+    /// they share one list and a guest that mixes them doesn't remake it at each switch.
+    fn named_buffers(&self) -> Vec<GemHandle> {
+        let mut buffers = self.books.handles();
+        buffers.retain(|handle| !self.own_handles.contains(handle));
+        buffers.extend(self.fence_ibs.as_ref().map(FenceIbs::handle));
+        buffers.extend(self.video_ib.as_ref().map(VideoIb::handle));
+        buffers
     }
 
     /// Runs command buffers already mapped here on the engine family `ip_type`, in order, and waits
@@ -398,7 +449,8 @@ impl SpaceVm {
             // As in `submit_and_wait`: any buffer mapped here may be used.
             let buffers = self.books.handles();
             let submitted = self.contexts.submit(&self.file, ip_type, None, |context| {
-                submit::submit_after(&self.file, context, ip_type, ibs, &buffers, &waits, &signal).map(|_| ())
+                submit::submit_after(&self.file, context, ip_type, ibs, &buffers, None, &waits, &signal)
+                    .map(|_| ())
             });
             match submitted {
                 Ok(()) => {
@@ -449,9 +501,10 @@ impl SpaceVm {
         let number = next_run();
         // The guest doesn't say which buffers the work uses, so it may use any mapped here, named by
         // a list the kernel keeps rather than by every handle each time.
-        let buffers = self.books.handles();
+        let buffers = self.named_buffers();
+        let list = self.buffer_list(&buffers)?;
         let submitted = self.contexts.submit(&self.file, ip_type, queue, |context| {
-            submit::submit_all(&self.file, context, ip_type, ibs, &buffers, &signal).map(|_| ())
+            submit::submit_all(&self.file, context, ip_type, ibs, &buffers, list, &signal).map(|_| ())
         });
         let ran = match submitted {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(Ran::Refused),
@@ -535,17 +588,16 @@ impl SpaceVm {
         let number = next_run();
         // The guest doesn't say which buffers the work uses, so it may use any mapped here, and the
         // fence writers, which are this file's own.
-        let mut buffers = self.books.handles();
-        if let Some(ib) = self.fence_ibs.as_ref() {
-            buffers.push(ib.handle());
-        }
+        let buffers = self.named_buffers();
         let stamped = with_clock_notes(ibs, slot);
+        let list = self.buffer_list(&buffers)?;
         let submitted = self.contexts.submit(&self.file, ip_type, Some(fence.queue), |context| {
             if compute.is_empty() {
-                submit::submit_all(&self.file, context, ip_type, &stamped, &buffers, &retired).map(|_| ())
+                submit::submit_all(&self.file, context, ip_type, &stamped, &buffers, list, &retired)
+                    .map(|_| ())
             } else {
                 submit::submit_with_compute(
-                    &self.file, context, compute, ip_type, &stamped, &buffers, &retired,
+                    &self.file, context, compute, ip_type, &stamped, &buffers, list, &retired,
                 )
                 .map(|_| ())
             }
@@ -724,7 +776,9 @@ impl SpaceVm {
                 memory::adopt_userptr(&self.file, address, size, false)
                     .map_err(|error| step("adopting the pages", error))?
             }
+            (None, Origin::AlwaysValid) => always_valid_handle(buffer),
         };
+        let always_valid = origin == Origin::AlwaysValid;
         // Over zero pages the buffer takes their place, in the same call.
         let over_zero = self.zero.overlaps(address, length);
         let mapped = if over_zero {
@@ -733,7 +787,7 @@ impl SpaceVm {
             memory::map(&self.file, handle, address, offset, length, flags)
         };
         if let Err(error) = mapped {
-            if fresh {
+            if fresh && !always_valid {
                 memory::close(&self.file, handle);
             }
             return Err(error);
@@ -741,6 +795,12 @@ impl SpaceVm {
         self.books.add(buffer, handle, address, offset, length);
         if over_zero {
             self.zero.remove(address, length);
+        }
+        if always_valid {
+            // Valid in this VM for as long as it lives, so the list stays as it was.
+            self.own_flags.insert(address, flags);
+        } else {
+            self.lists.mark_stale();
         }
         Ok(())
     }
@@ -755,8 +815,17 @@ impl SpaceVm {
         let Some(unmapping) = self.books.remove(address) else {
             return Ok(());
         };
+        if self.own_handles.contains(&unmapping.handle) {
+            // An always-valid buffer is let go with its memory, not with its last mapping.
+            self.own_flags.remove(&address);
+            return memory::unmap(&self.file, unmapping.handle, unmapping.address, unmapping.length);
+        }
+        self.lists.mark_stale();
         let result = memory::unmap(&self.file, unmapping.handle, unmapping.address, unmapping.length);
         if unmapping.last_use {
+            // The cached list holds a reference on this buffer, so closing the handle alone would
+            // keep its memory until the next submission remakes the list.
+            self.lists.close(&self.file, unmapping.handle);
             memory::close(&self.file, unmapping.handle);
         }
         result
@@ -821,6 +890,7 @@ fn only_copies_for_the_video_ring(ip_type: u32, ibs: &[Ib]) -> io::Result<()> {
     Ok(())
 }
 
+mod always_valid;
 mod video;
 mod zero;
 

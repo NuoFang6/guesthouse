@@ -19,8 +19,8 @@ fn xml_text_escapes_what_xml_reads_the_apostrophe_too() {
 #[test]
 fn an_edition_on_the_list_has_its_key_and_a_year_on_the_end_is_the_same_edition() {
     assert_eq!(edition_key(WINDOWS_EDITION), Some("W269N-WFGWX-YVC9B-4J6C9-T83GX"));
-    assert_eq!(edition_key("Windows 11 IoT Enterprise LTSC"), None);
-    assert_eq!(edition_key("Windows 11 Pro N"), Some("MH37W-N47XK-V7XM9-C7227-GCQG9"));
+    assert_eq!(edition_key("Windows 11 IoT Enterprise LTSC"), Some("KBN8V-HFGQ4-MGXVD-347P6-PDQGT"));
+    assert_eq!(edition_key("Windows 11 IoT Enterprise LTSC 2024"), Some("KBN8V-HFGQ4-MGXVD-347P6-PDQGT"));
     assert_eq!(edition_key("Windows 11 Enterprise LTSC"), None, "an edition not run here has no key");
     assert!(!same_edition("Windows 11 Pro N", WINDOWS_EDITION));
 }

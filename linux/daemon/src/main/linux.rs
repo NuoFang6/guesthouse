@@ -148,6 +148,15 @@ fn serve_amd(
         if on(guesthouse_backend_amd::GL_COPY_VARIABLE) {
             backend.keep_gl_copies();
         }
+        let always_valid = env::var(guesthouse_backend_amd::ALWAYS_VALID_VARIABLE).ok();
+        if guesthouse_daemon::environment::switch(always_valid.as_deref(), true) {
+            backend.make_always_valid();
+        } else {
+            log::warn!(
+                "{} is off: every submission lists its buffers",
+                guesthouse_backend_amd::ALWAYS_VALID_VARIABLE
+            );
+        }
         if guesthouse_backend_amd::video_is_on(env::var_os(guesthouse_backend_amd::VIDEO_VARIABLE).as_deref())
         {
             backend.offer_video();

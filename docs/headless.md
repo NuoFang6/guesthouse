@@ -153,7 +153,7 @@ It's one setting for the whole PC, the app goes by it too, and it counts from th
 
 ## Making a machine
 
-The disc decides what the machine is, as it does in the app's New Machine dialog: a Windows 11 Pro disc is a Windows machine with GPU-PV, an Ubuntu server disc is Ubuntu, and anything else is a plain VM that you install by hand. `new` says which it found. `--kind` is there to say what you expect, and it refuses if the disc is something else here. A disc that would be Windows or Ubuntu on a PC with the GPU part is a plain VM on a PC without it, and `new` says so.
+The disc decides what the machine is, as it does in the app's New Machine dialog: a disc with Windows 11 Pro or Windows 11 IoT Enterprise LTSC is a Windows machine with GPU-PV, an Ubuntu server disc is Ubuntu, and anything else is a plain VM that you install by hand. `new` says which it found. `--kind` is there to say what you expect, and it refuses if the disc is something else here. A disc that would be Windows or Ubuntu on a PC with the GPU part is a plain VM on a PC without it, and `new` says so.
 
 To try **Windows Server 2025** with GPU-PV, pass `--windows-server-index INDEX` to `new` with `--iso PATH` and `--kind windows`. Use the numeric WIM image index for x64 Standard or Datacenter with Desktop Experience, including Evaluation. Server Core is outside this path. Supply trusted media that can install without an interactive product key. The selected image must be build 26100.
 

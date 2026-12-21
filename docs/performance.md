@@ -76,3 +76,23 @@ In theory this route isn't tied to the 5090 the way the Windows one is. It forwa
 Delay is where it's behind. A simple app takes about 20 to 30 ms from key press to picture, against about 11.5 on the host, and Godot takes 40 to 100 ms, more on Vulkan than OpenGL.
 
 An AMD card, built in or not, can give a Linux guest its 3D too, through virtio-gpu's native context: the guest runs Mesa's radeonsi and RADV on the real card. Ubuntu sets itself up for it, and a Linux you install yourself has a setup script. It has run on two integrated Radeons so far, mine and a tester's 780M, so a discrete or older card may not work yet, and if it doesn't the guest falls back or boots without the GPU. Reports welcome. See [`guest/linux/`](../guest/linux/README.md#an-amd-card).
+
+### Huge pages for the guest's RAM
+
+On a Linux host the guest's RAM is a shared memory file, which QEMU maps on a 2 MiB boundary. When the host gives shared memory transparent huge pages, KVM maps the guest's RAM with 2 MiB pages, not 4 KiB ones, and the guest's CPU spends less time walking page tables. In a CPU-bound scene of a Direct3D 11 game on an RX 7800 XT, that took 84 fps to 100. Most distributions leave it off (`advise`), and then nothing changes.
+
+To turn it on at every boot on a host with systemd:
+
+```sh
+echo 'w /sys/kernel/mm/transparent_hugepage/shmem_enabled - - - - within_size' | sudo tee /etc/tmpfiles.d/guesthouse-thp.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/guesthouse-thp.conf
+```
+
+The second line sets it now, so a restart isn't needed. Machines started after that get huge pages. `cat /sys/kernel/mm/transparent_hugepage/shmem_enabled` shows `[within_size]` when it's on. On Linux 6.14 and later, `transparent_hugepage_shmem=within_size` on the kernel command line does the same.
+
+`within_size` gives a file huge pages only where they fit inside its size. It applies to all shared memory on the host, not only the guest's. To undo it, delete the file and set it back:
+
+```sh
+sudo rm /etc/tmpfiles.d/guesthouse-thp.conf
+echo advise | sudo tee /sys/kernel/mm/transparent_hugepage/shmem_enabled
+```

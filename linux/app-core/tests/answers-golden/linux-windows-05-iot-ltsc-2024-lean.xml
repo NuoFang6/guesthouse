@@ -26,7 +26,7 @@
       </OSImage></ImageInstall>
       <!-- The KMS client key Microsoft publishes for the edition. It picks the edition, so Setup
            doesn't stop and ask. Windows stays unactivated until you add your own licence. -->
-      <UserData><AcceptEula>true</AcceptEula><FullName>ana</FullName><Organization>Guesthouse</Organization></UserData>
+      <UserData><ProductKey><Key>KBN8V-HFGQ4-MGXVD-347P6-PDQGT</Key><WillShowUI>OnError</WillShowUI></ProductKey><AcceptEula>true</AcceptEula><FullName>ana</FullName><Organization>Guesthouse</Organization></UserData>
     </component>
   </settings>
   <settings pass="specialize">

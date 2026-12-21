@@ -7,6 +7,7 @@
 use crate::device::{Device, Mapping};
 use crate::memory::{self, CpuAccess, DOMAIN_GTT, GemHandle};
 use guesthouse_backend::SpaceId;
+use std::collections::HashSet;
 use std::io;
 
 /// Where the buffer sits in the space: the start of the gap below the core's upper range.
@@ -19,8 +20,9 @@ pub struct CopyIb {
     handle: GemHandle,
     view: Mapping,
     size: u64,
-    /// The space it is mapped in, if it is mapped yet.
-    pub mapped_in: Option<SpaceId>,
+    /// The spaces it is mapped in. An always-valid buffer is moved in its own space, so the buffer
+    /// can be mapped in more than the daemon's.
+    pub mapped_in: HashSet<SpaceId>,
 }
 
 impl CopyIb {
@@ -29,7 +31,7 @@ impl CopyIb {
         let size = (BYTES as u64).next_multiple_of(alignment.max(1));
         let handle = memory::create(device, size, alignment, DOMAIN_GTT, CpuAccess::Required)?;
         match device.map_cpu(handle, size as usize) {
-            Ok(view) => Ok(Self { handle, view, size, mapped_in: None }),
+            Ok(view) => Ok(Self { handle, view, size, mapped_in: HashSet::new() }),
             Err(error) => {
                 memory::close(device, handle);
                 Err(error)

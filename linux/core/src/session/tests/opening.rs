@@ -1,4 +1,6 @@
 //! What another process may open: a resource shared by its global handle, or through a shared object.
+//! Memory nothing else may open is, when it is made, its process's space's alone, which the backend
+//! is told.
 
 use super::*;
 
@@ -41,4 +43,46 @@ fn a_resource_opens_through_a_shared_object() {
     set_u32(&mut share, 0x18, resource);
     let shared = u32_at(&send(&mut session, &share), 0).unwrap();
     assert_eq!(open(&mut session, shared), Some(handle));
+}
+
+/// The space each video memory allocation was made for alone, by the backend's record.
+fn made_for(session: &TestSession) -> Vec<Option<SpaceId>> {
+    session.backend().allocated_for.clone()
+}
+
+#[test]
+fn memory_only_its_process_can_reach_is_made_for_its_space_alone() {
+    let mut session = session();
+    // The process's first mapping makes its space.
+    let (_, first) = allocate(&mut session, private(0x1000));
+    map(&mut session, first, 0, 0, 0);
+    let space = session.spaces[&PROCESS];
+    allocate(&mut session, private(0x1000));
+    assert_eq!(made_for(&session), [None, Some(space)]);
+}
+
+#[test]
+fn memory_made_before_its_process_has_a_space_is_made_for_none() {
+    let mut session = session();
+    allocate(&mut session, private(0x1000));
+    assert_eq!(made_for(&session), [None]);
+    assert!(session.spaces.is_empty(), "making memory doesn't make a space");
+}
+
+#[test]
+fn memory_shared_by_a_global_handle_is_made_for_no_space() {
+    let mut session = session();
+    let (_, first) = allocate(&mut session, private(0x1000));
+    map(&mut session, first, 0, 0, 0);
+    shared_by_global_handle(&mut session);
+    assert_eq!(made_for(&session), [None, None]);
+}
+
+#[test]
+fn a_primary_is_made_for_no_space() {
+    let mut session = session();
+    let (_, first) = allocate(&mut session, private(0x1000));
+    map(&mut session, first, 0, 0, 0);
+    allocate_primary(&mut session, private(0x1000));
+    assert_eq!(made_for(&session), [None, None]);
 }

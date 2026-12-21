@@ -69,6 +69,17 @@ pub trait Backend: Sized {
     fn allocate_video_memory(&mut self, size: u64, kind: MemoryKind)
     -> Result<(MemoryId, u64), BackendError>;
 
+    /// The same, for memory that `space` alone is expected to use. A backend may make it so that
+    /// work in that space needn't name it; anything else reaching it later is its to handle.
+    fn allocate_video_memory_in(
+        &mut self,
+        size: u64,
+        kind: MemoryKind,
+        _space: SpaceId,
+    ) -> Result<(MemoryId, u64), BackendError> {
+        self.allocate_video_memory(size, kind)
+    }
+
     /// Makes memory of at least `size` bytes in host system memory that the GPU reaches, for an
     /// allocation the card has no room for, as Windows moves memory out of a full card instead of
     /// failing. Laid out as `kind` says if it can be. A backend that can't says so, and the

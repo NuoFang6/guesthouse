@@ -260,10 +260,12 @@ impl VmPlan {
             &self.client_socket("gpv", VGPU_SOCKET),
             "-device",
             &format!("gpupv-vgpu,chardev=gpv,instanceid={VGPU_INSTANCE}"),
-            // Shared, because the GPU maps some of the guest's own pages.
+            // Shared, because the GPU maps some of the guest's own pages. Mapped on a 2 MiB
+            // boundary, so that where the host gives the file huge pages (shmem_enabled set to
+            // within_size or always) KVM maps the guest's RAM with them too.
             "-object",
             &format!(
-                "memory-backend-file,id=ram0,size={},mem-path={},share=on",
+                "memory-backend-file,id=ram0,size={},mem-path={},share=on,align=2M",
                 self.ram,
                 self.memory_path(Part::Ram).display()
             ),

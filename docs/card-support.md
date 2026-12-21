@@ -99,7 +99,8 @@ Reported working cards: Radeon AI PRO R9700 (RDNA4), RX 9070 XT (RDNA4), RX 7900
 | `GUESTHOUSE_AMD_GL_COPY=1` | Bypass DXGI interop for Windows OpenGL frame copies (slower workaround for broken apps). |
 | `GUESTHOUSE_AMD_GIVE_WAY=1` | Yield the GPU when other host apps or VMs contend for it. |
 | `GUESTHOUSE_AMD_VRAM_LOCK=0` | Fall back to copying CPU-locked allocations to guest pages instead of keeping them in VRAM. |
-| `GUESTHOUSE_ASYNC_MESSAGES=0` | Wait synchronously for each submission and signal (async is default-on for AMD). |
+| `GUESTHOUSE_ASYNC_MESSAGES=0` | Wait synchronously for each submission and signal (async is default-on for AMD and NVIDIA; `=1` enables it for Intel). |
+| `GUESTHOUSE_AMD_ALWAYS_VALID=0` | List all buffers on every submission instead of keeping single-process VRAM allocations always valid in that space. |
 
 ## Intel
 

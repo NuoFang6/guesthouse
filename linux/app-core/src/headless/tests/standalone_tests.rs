@@ -80,8 +80,8 @@ fn the_qemu_words_are_the_guests_machine_in_the_same_order() {
         assert!(remaining.any(|word| *word == wanted), "{wanted} is missing or out of order in {words:?}");
     }
     let shared = context.paths.shared_memory.display();
-    for (id, name) in [("gpio", "window"), ("ram0", "ram")] {
-        let wanted = format!("mem-path={shared}/gpupv-{name}.standalone,share=on");
+    for (id, name, tail) in [("gpio", "window", "share=on"), ("ram0", "ram", "share=on,align=2M")] {
+        let wanted = format!("mem-path={shared}/gpupv-{name}.standalone,{tail}");
         assert!(
             words
                 .iter()

@@ -218,13 +218,16 @@ fn read_disc(path: &str, look: Look) -> Result<Iso> {
         return Ok(Iso::plain_windows("Windows"));
     }
     let images = wim_metadata(path, entry).as_deref().map(images_in).unwrap_or_default();
-    // Prefer the highest-priority supported 64-bit Windows 11 edition on the disc.
+    // The best edition the disc has, not the first image on it: a disc that carries Home and Pro
+    // installs Pro, as it did when Pro was the only one looked for. The answer file names the image
+    // by its own name, which is what Setup's /IMAGE/NAME matches. The display name can be in the
+    // disc's language, so it is only for the title.
     for (edition, _) in WINDOWS_EDITIONS {
-        let matched = images.iter().find(|(img_name, _, img_build, arch)| {
-            same_edition(img_name, edition) && *img_build >= FIRST_WINDOWS_11_BUILD && arch == WIM_AMD64
+        let found = images.iter().find(|(name, _, build, architecture)| {
+            same_edition(name, edition) && *build >= FIRST_WINDOWS_11_BUILD && architecture == WIM_AMD64
         });
-        if let Some((name, display, build, _)) = matched {
-            let title = format!("{display}, build {build}");
+        if let Some((name, shown, build, _)) = found {
+            let title = format!("{shown}, build {build}");
             let ui_language = names
                 .get(LANGUAGES_FILE)
                 .and_then(|lang_entry| read_disc_file(path, lang_entry, MOST_LANG_INI))
@@ -238,7 +241,7 @@ fn read_disc(path: &str, look: Look) -> Result<Iso> {
             });
         }
     }
-    Ok(Iso::plain_windows("Windows, but not 64-bit Windows 11 Pro"))
+    Ok(Iso::plain_windows("Windows, but not 64-bit Windows 11 Pro or IoT Enterprise LTSC"))
 }
 
 /// Kept with the pending install so a later task can check the same index and edition again.
@@ -482,6 +485,59 @@ mod tests {
         let data = wim(&["Windows 11 Pro"], 26300, 9);
         let esd = make_iso(&scratch, "esd", &[("sources/install.esd", &data)]);
         assert_eq!(read_iso(&esd).unwrap().kind, Kind::Windows, "an ESD counts too");
+    }
+
+    #[test]
+    fn an_iot_ltsc_disc_is_windows_and_keeps_its_own_edition() {
+        let scratch = Scratch::new();
+        // The image the IoT LTSC media carries, which is the whole disc: no Pro on it at all.
+        let data = wim(&["Windows 11 IoT Enterprise LTSC"], 26100, 9);
+        let found = read_iso(&make_iso(&scratch, "iot-ltsc", &[("sources/install.wim", &data)])).unwrap();
+        assert_eq!((found.kind, found.edition.as_str()), (Kind::Windows, "Windows 11 IoT Enterprise LTSC"));
+        assert_eq!(edition_key("Windows 11 IoT Enterprise LTSC"), Some("KBN8V-HFGQ4-MGXVD-347P6-PDQGT"));
+        assert_eq!(edition_key("Windows 11 Enterprise LTSC"), None, "an edition not run here has no key");
+    }
+
+    #[test]
+    fn the_edition_is_the_images_own_name_and_the_title_its_display_name() {
+        let scratch = Scratch::new();
+        let mut data = wim(&["Windows 11 IoT Enterprise LTSC 2024"], 26100, 9);
+        let shown = "<DISPLAYNAME>Windows 11 IoT Enterprise LTSC</DISPLAYNAME>";
+        let xml = String::from_utf16_lossy(
+            &data[4096..].chunks(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect::<Vec<_>>(),
+        )
+        .replace("</NAME>", &format!("</NAME>{shown}"));
+        let xml: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        data.truncate(4096);
+        data[WIM_XML_ENTRY..WIM_XML_ENTRY + 8].copy_from_slice(&(xml.len() as u64 | 1 << 56).to_le_bytes());
+        data.extend(xml);
+        let found = read_iso(&make_iso(&scratch, "year", &[("sources/install.wim", &data)])).unwrap();
+        assert_eq!(
+            found.edition, "Windows 11 IoT Enterprise LTSC 2024",
+            "Setup matches the image's own name"
+        );
+        assert_eq!(found.title, "Windows 11 IoT Enterprise LTSC, build 26100");
+        assert_eq!(edition_key(&found.edition), Some("KBN8V-HFGQ4-MGXVD-347P6-PDQGT"));
+    }
+
+    #[test]
+    fn an_enterprise_ltsc_disc_is_still_a_plain_vm() {
+        let scratch = Scratch::new();
+        let data = wim(&["Windows 11 Enterprise LTSC"], 26100, 9);
+        let found = read_iso(&make_iso(&scratch, "ltsc", &[("sources/install.wim", &data)])).unwrap();
+        assert_eq!(
+            (found.kind, found.edition.as_str()),
+            (Kind::Plain, ""),
+            "no install has been run with it here"
+        );
+    }
+
+    #[test]
+    fn a_disc_with_pro_and_an_ltsc_image_installs_pro() {
+        let scratch = Scratch::new();
+        let data = wim(&["Windows 11 IoT Enterprise LTSC", "Windows 11 Pro"], 26100, 9);
+        let found = read_iso(&make_iso(&scratch, "both", &[("sources/install.wim", &data)])).unwrap();
+        assert_eq!(found.edition, "Windows 11 Pro", "Pro is still what a multi-edition disc gives");
     }
 
     #[test]

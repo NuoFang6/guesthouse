@@ -83,7 +83,7 @@ socket,id=gpv,path=/x/run/vgpu.sock,reconnect-ms=500
 -device
 gpupv-vgpu,chardev=gpv,instanceid=7a1e2f30-4c55-4d6e-9f10-0123456789ab
 -object
-memory-backend-file,id=ram0,size=16G,mem-path=/proc/self/fd/13,share=on
+memory-backend-file,id=ram0,size=16G,mem-path=/proc/self/fd/13,share=on,align=2M
 -machine
 memory-backend=ram0
 -device
