@@ -547,3 +547,90 @@ fn t_jail_pvg_per_vm_archive_isolation_blocks_sibling_vm_and_parent_kosm() {
         panic!("VM A must not issue file extension for VM B archive");
     }
 }
+
+#[test]
+fn t_jail_pvg_allows_seccode_validity_via_trustd() {
+    const NAME: &str = "t_jail_pvg_allows_seccode_validity_via_trustd";
+    if env::var(CHILD_VAR).as_deref() != Ok(NAME) {
+        run_in_child(NAME);
+        return;
+    }
+
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *const c_void,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: u8,
+        ) -> *const c_void;
+        fn CFStringCreateWithCString(
+            allocator: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn SecStaticCodeCreateWithPath(
+            path: *const c_void,
+            flags: u32,
+            static_code: *mut *const c_void,
+        ) -> i32;
+        fn SecRequirementCreateWithString(
+            text: *const c_void,
+            flags: u32,
+            requirement: *mut *const c_void,
+        ) -> i32;
+        fn SecStaticCodeCheckValidity(
+            static_code: *const c_void,
+            flags: u32,
+            requirement: *const c_void,
+        ) -> i32;
+    }
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    let root = PathBuf::from(env::var_os(ROOT_VAR).expect("ROOT_VAR set by parent"));
+    let cache_dir = root.join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let cache_real = fs::canonicalize(&cache_dir).unwrap();
+
+    // Enter pvg-host's Seatbelt sandbox with `/usr/bin` readable so we can verify an
+    // Apple-signed binary through `trustd` even in unsigned CI builds.
+    let _applied = jail::pvg_host(&[cache_real], &[PathBuf::from("/usr/bin")])
+        .expect("pvg_host sandbox entry must succeed")
+        .expect("sandbox must be active");
+    assert!(is_sandboxed(std::process::id()), "process must report sandboxed");
+    assert!(
+        mach_look_up(jail::TRUSTD_AGENT_SERVICE),
+        "pvg_host sandbox must permit lookup of {}",
+        jail::TRUSTD_AGENT_SERVICE
+    );
+
+    let target = b"/usr/bin/true";
+    // SAFETY: valid static paths/strings; every non-null CF object is released before return.
+    unsafe {
+        let url = CFURLCreateFromFileSystemRepresentation(
+            std::ptr::null(),
+            target.as_ptr(),
+            target.len().cast_signed(),
+            0,
+        );
+        assert!(!url.is_null(), "CFURLCreateFromFileSystemRepresentation failed");
+        let mut code: *const c_void = std::ptr::null();
+        let create_rc = SecStaticCodeCreateWithPath(url, 0, &raw mut code);
+        CFRelease(url);
+        assert_eq!(create_rc, 0, "SecStaticCodeCreateWithPath failed: {create_rc}");
+
+        let req_text =
+            CFStringCreateWithCString(std::ptr::null(), c"anchor apple".as_ptr(), CF_STRING_ENCODING_UTF8);
+        assert!(!req_text.is_null(), "CFStringCreateWithCString failed");
+        let mut req: *const c_void = std::ptr::null();
+        let req_rc = SecRequirementCreateWithString(req_text, 0, &raw mut req);
+        CFRelease(req_text);
+        assert_eq!(req_rc, 0, "SecRequirementCreateWithString failed: {req_rc}");
+
+        let valid_rc = SecStaticCodeCheckValidity(code, 0, req);
+        CFRelease(req);
+        CFRelease(code);
+        assert_eq!(valid_rc, 0, "SecStaticCodeCheckValidity failed inside pvg_host sandbox: {valid_rc}");
+    }
+    println!("T-JAIL-PVG trustd SecStaticCodeCheckValidity ok");
+}

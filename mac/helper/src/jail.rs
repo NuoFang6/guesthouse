@@ -81,9 +81,15 @@ fn decode_plan_with_service(socket: &Path, vdec_service: Option<&str>) -> Plan {
 /// (`mac/pvg-host/shim/export.m`).
 pub const FRAME_SYNC_SERVICE: &str = "com.ruxn.guesthouse.framesync";
 
+/// Required by `Security.framework`'s `SecCodeCheckValidity` inside `rmframes` and `vdec_import`
+/// to verify Developer-ID signed peers (`guesthouse-screen`, `guesthouse-vdec`) after entering
+/// the Seatbelt sandbox.
+pub const TRUSTD_AGENT_SERVICE: &str = "com.apple.trustd.agent";
+
 /// Builds the Seatbelt [`Plan`] for `guesthouse-pvg-host`: deny by default, Apple Silicon Metal
 /// and IOSurface access, read-only system libraries and optional `readonly_dirs`, read/write only
-/// inside explicitly configured `writable_dirs`, and lookup only for [`FRAME_SYNC_SERVICE`].
+/// inside explicitly configured `writable_dirs`, and lookup only for [`FRAME_SYNC_SERVICE`] and
+/// [`TRUSTD_AGENT_SERVICE`].
 pub fn pvg_host_plan(writable_dirs: &[PathBuf], readonly_dirs: &[PathBuf]) -> Plan {
     pvg_host_plan_with_extension_roots(writable_dirs, readonly_dirs, &[])
 }
@@ -100,7 +106,7 @@ pub fn pvg_host_plan_with_extension_roots(
         writable_dirs,
         readonly_dirs,
         extension_only_dirs,
-        &[FRAME_SYNC_SERVICE.to_owned()],
+        &[FRAME_SYNC_SERVICE.to_owned(), TRUSTD_AGENT_SERVICE.to_owned()],
     )
 }
 
@@ -217,11 +223,16 @@ mod tests {
         let profile = pvg_host_plan(std::slice::from_ref(&cache), std::slice::from_ref(&bundle)).profile();
         assert!(profile.text.starts_with("(version 1)\n(deny default)\n"));
         assert!(profile.text.contains(r#"(xpc-service-name "com.apple.MTLCompilerService")"#));
-        assert!(profile.text.contains("(allow mach-lookup (global-name (param \"SERVICE0\")))\n"));
-        assert_eq!(
-            profile.parameters.last(),
-            Some(&("SERVICE0".into(), FRAME_SYNC_SERVICE.as_bytes().to_vec()))
-        );
+        assert!(profile.text.contains(
+            "(allow mach-lookup (global-name (param \"SERVICE0\")) (global-name (param \"SERVICE1\")))\n"
+        ));
+        let services: Vec<&[u8]> = profile
+            .parameters
+            .iter()
+            .filter(|(k, _)| k.starts_with("SERVICE"))
+            .map(|(_, v)| v.as_slice())
+            .collect();
+        assert_eq!(services, [FRAME_SYNC_SERVICE.as_bytes(), TRUSTD_AGENT_SERVICE.as_bytes()]);
     }
 
     #[test]

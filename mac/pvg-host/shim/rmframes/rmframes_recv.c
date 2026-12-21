@@ -161,14 +161,23 @@ static void take_message(rmf_pub *pub, received *buf,
         if (size >= RMF_HELLO_SIZE_V1 &&
             buf->hello.version == RMF_VERSION &&
             MACH_MSGH_BITS_REMOTE(h->msgh_bits) == MACH_MSG_TYPE_PORT_SEND &&
-            MACH_PORT_VALID(h->msgh_remote_port) &&
-            rmf_peer_is_ours(&trailer->msgh_audit)) {
-            uint32_t flags = size >= sizeof(rmf_hello_msg) ? buf->hello.flags : 0;
-            if (welcome(pub, h->msgh_remote_port, pid,
-                        (flags & RMF_HELLO_GPU_SYNC) != 0,
-                        (flags & RMF_HELLO_CURSOR) != 0)) {
-                h->msgh_remote_port = MACH_PORT_NULL;   /* ours now */
-                return;
+            MACH_PORT_VALID(h->msgh_remote_port)) {
+            int peer = rmf_peer_check(&trailer->msgh_audit);
+            if (peer == 1) {
+                uint32_t flags = size >= sizeof(rmf_hello_msg) ? buf->hello.flags : 0;
+                if (welcome(pub, h->msgh_remote_port, pid,
+                            (flags & RMF_HELLO_GPU_SYNC) != 0,
+                            (flags & RMF_HELLO_CURSOR) != 0)) {
+                    h->msgh_remote_port = MACH_PORT_NULL;   /* ours now */
+                    return;
+                }
+            } else {
+                static atomic_bool logged_peer_reject = false;
+                if (!atomic_exchange(&logged_peer_reject, true)) {
+                    fprintf(stderr,
+                            "rmframes: rejected HELLO from pid %d (code-signature check: %d)\n",
+                            (int)pid, peer);
+                }
             }
         }
         break;
