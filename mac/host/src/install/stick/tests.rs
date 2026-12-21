@@ -34,6 +34,7 @@ fn a_real_stick_holds_the_files_under_the_label_the_guest_looks_for() {
     let mut mbr = [0u8; 512];
     File::open(&image).unwrap().read_exact(&mut mbr).unwrap();
     assert_eq!(&mbr[510..512], &[0x55, 0xaa]);
+    assert_eq!(u32::from_le_bytes([mbr[440], mbr[441], mbr[442], mbr[443]]), MBR_DISK_SIGNATURE);
     assert_eq!(mbr[450], MBR_FAT16B_TYPE);
     assert_eq!(u32::from_le_bytes([mbr[454], mbr[455], mbr[456], mbr[457]]), MBR_PART_START_LBA);
 

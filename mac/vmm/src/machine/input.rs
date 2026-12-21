@@ -5,6 +5,7 @@
 //! during pre-OS UEFI boot.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use guesthouse_kosm_bus_proto::KosmInputEvent;
 
@@ -31,12 +32,13 @@ pub(crate) struct MachineInputRouter {
     kosm_bus: Option<Arc<KosmBusPci>>,
     xhci: Option<Arc<XhciPci>>,
     pl011: Arc<Pl011>,
+    xhci_had_input: AtomicBool,
 }
 
 impl MachineInputRouter {
     #[cfg(test)]
     pub(crate) fn new(kosm_bus: Option<Arc<KosmBusPci>>, pl011: Arc<Pl011>) -> Self {
-        Self { kosm_bus, xhci: None, pl011 }
+        Self { kosm_bus, xhci: None, pl011, xhci_had_input: AtomicBool::new(false) }
     }
 
     pub(crate) fn with_xhci(
@@ -44,7 +46,15 @@ impl MachineInputRouter {
         xhci: Option<Arc<XhciPci>>,
         pl011: Arc<Pl011>,
     ) -> Self {
-        Self { kosm_bus, xhci, pl011 }
+        Self { kosm_bus, xhci, pl011, xhci_had_input: AtomicBool::new(false) }
+    }
+
+    fn release_xhci_if_used(&self) {
+        if self.xhci_had_input.swap(false, Ordering::AcqRel)
+            && let Some(ref xhci) = self.xhci
+        {
+            xhci.release_all_input();
+        }
     }
 
     pub(crate) fn send_key(&self, qcode: &str) -> Result<(), String> {
@@ -53,6 +63,7 @@ impl MachineInputRouter {
         if let Some(ref kb) = self.kosm_bus
             && kb.host().input_guest_ready()
         {
+            self.release_xhci_if_used();
             let batch = [
                 KosmInputEvent {
                     kind: KOSM_INPUT_KIND_KEY,
@@ -83,6 +94,7 @@ impl MachineInputRouter {
         if let Some(ref xhci) = self.xhci
             && xhci.has_keyboard_ready()
         {
+            self.xhci_had_input.store(true, Ordering::Release);
             xhci.inject_key(evdev);
             return Ok(());
         }
@@ -103,6 +115,7 @@ impl MachineInputRouter {
             && kb.host().has_input_service()
         {
             if kb.host().input_guest_ready() {
+                self.release_xhci_if_used();
                 let kosm_events = translate_to_kosm_events(events, kb.host().input_active_pointer());
                 let pushed = kb
                     .host()
@@ -118,6 +131,7 @@ impl MachineInputRouter {
             if let Some(ref xhci) = self.xhci
                 && xhci.inject_input(events)
             {
+                self.xhci_had_input.store(true, Ordering::Release);
                 return Ok(());
             }
 
@@ -136,6 +150,7 @@ impl MachineInputRouter {
         if let Some(ref xhci) = self.xhci
             && xhci.inject_input(events)
         {
+            self.xhci_had_input.store(true, Ordering::Release);
             return Ok(());
         }
 
@@ -408,5 +423,59 @@ mod tests {
 
         // Non-key pointer events without Kosm-Input return a clear error.
         assert!(router.send_input(&[VmmInputEvent::Abs { axis: 0, value: 100 }]).is_err());
+    }
+
+    #[test]
+    fn handoff_to_kosm_input_releases_held_xhci_keys_and_buttons() {
+        use crate::mem::GuestMemory;
+        use crate::pci::xhci::XhciConfig;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let mem = Arc::new(GuestMemory::new(0x100000).unwrap());
+        let irq = Arc::new(FakeIrqSink::new());
+        let stage2 = Arc::new(FakeStage2Mapper::new());
+        let pl011 = Arc::new(Pl011::with_writer(irq.clone(), None));
+        let kb = Arc::new(
+            KosmBusPci::create(
+                PciBdf::new(0, 0x10, 1),
+                dir.path().to_path_buf(),
+                parse_kosm_bus_services("input").unwrap(),
+                irq.clone(),
+                stage2,
+                Arc::new(|| 0),
+            )
+            .unwrap(),
+        );
+        let xhci = Arc::new(XhciPci::new(XhciConfig::default(), mem, irq).unwrap());
+        let router = MachineInputRouter::with_xhci(Some(kb.clone()), Some(xhci.clone()), pl011);
+
+        // Mark xhci_had_input via state transition check: simulate guest arming kosm-input.shm.
+        assert!(!kb.host().input_guest_ready());
+        router.xhci_had_input.store(true, Ordering::Release);
+        let shm_path = dir.path().join(KOSM_INPUT_SHM_FILE);
+        let shm_file = OpenOptions::new().read(true).write(true).open(&shm_path).unwrap();
+        use std::os::fd::AsRawFd;
+        // SAFETY: mapping existing 64 KiB `kosm-input.shm`.
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                KOSM_BUS_BAR4_INPUT_SIZE as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                shm_file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(mapped, libc::MAP_FAILED);
+        // SAFETY: page-aligned SHM starts with `KosmRingHdr`.
+        let hdr = unsafe { &*(mapped.cast::<KosmRingHdr>()) };
+        hdr.irq_state.store(KOSM_IRQ_ARMED, Ordering::Release);
+
+        router.send_input(&[VmmInputEvent::Key { code: 30, down: false }, VmmInputEvent::Sync]).unwrap();
+        assert!(!router.xhci_had_input.load(Ordering::Acquire));
+
+        // SAFETY: `mapped` was returned by `mmap`.
+        unsafe { libc::munmap(mapped, KOSM_BUS_BAR4_INPUT_SIZE as usize) };
+        let _ = xhci;
     }
 }

@@ -2,6 +2,7 @@
 //! xHCI 1.1 (`qemu-xhci`, `1b36:000d`, class `0C:03:30`) PCIe controller with:
 //! - Ports 1–2: USB 2.0 HID Boot Keyboard and Absolute Tablet (pre-OS, WinPE, pre-`0.4.0` Windows)
 //! - Ports 5–6: USB 3.0 BOT Mass Storage CD-ROM (`--cdrom` and `--answer-disc`)
+//! - Port 9: Removable USB 3.0 BOT read-write disk (`--usb-stick`)
 //!
 //! Enables stock EDK2 `edk2-aarch64-code.fd` and Windows 11 ARM64 WinPE to boot ISOs directly
 //! over `guesthouse-vmm` with zero QEMU and working USB keyboard/tablet input.
@@ -13,7 +14,10 @@ mod passthrough;
 mod regs;
 mod ring_exec;
 mod storage;
+#[cfg(test)]
+mod storage_tests;
 mod trb;
+mod usb_stick;
 
 pub use camera::CameraSocketServer;
 pub use passthrough::AttachedUsbInfo;
@@ -32,6 +36,7 @@ use regs::*;
 use ring_exec::{complete_transfer_td, process_command, wake_ep};
 use storage::UsbMassStorageCdrom;
 use trb::{EventRing, RingCursor, Trb};
+use usb_stick::UsbMassStorageStick;
 
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
@@ -47,12 +52,19 @@ pub struct XhciConfig {
     pub intx_intid: u32,
     pub cdrom: Option<PathBuf>,
     pub answer_disc: Option<PathBuf>,
+    pub usb_stick: Option<PathBuf>,
 }
 
 impl Default for XhciConfig {
     fn default() -> Self {
         let bdf = PciBdf::new(0, 6, 0);
-        Self { bdf, intx_intid: INTID_PCIE_INTA + (u32::from(bdf.dev) % 4), cdrom: None, answer_disc: None }
+        Self {
+            bdf,
+            intx_intid: INTID_PCIE_INTA + (u32::from(bdf.dev) % 4),
+            cdrom: None,
+            answer_disc: None,
+            usb_stick: None,
+        }
     }
 }
 
@@ -72,7 +84,7 @@ impl PortState {
         let portsc = if speed == SPEED_SUPER {
             PORTSC_PP | PORTSC_CCS | PORTSC_PED | PORTSC_CSC | PORTSC_PLS_U0 | (speed << PORTSC_SPEED_SHIFT)
         } else {
-            PORTSC_PP | PORTSC_CCS | PORTSC_CSC | PORTSC_PLS_RXDETECT | (speed << PORTSC_SPEED_SHIFT)
+            PORTSC_PP | PORTSC_CCS | PORTSC_CSC | PORTSC_PLS_POLLING | (speed << PORTSC_SPEED_SHIFT)
         };
         Self { portsc, portpmsc: 0, portli: 0, connected_speed: Some(speed) }
     }
@@ -87,7 +99,7 @@ impl PortState {
                     | PORTSC_PLS_U0
                     | (speed << PORTSC_SPEED_SHIFT)
             } else {
-                PORTSC_PP | PORTSC_CCS | PORTSC_CSC | PORTSC_PLS_RXDETECT | (speed << PORTSC_SPEED_SHIFT)
+                PORTSC_PP | PORTSC_CCS | PORTSC_CSC | PORTSC_PLS_POLLING | (speed << PORTSC_SPEED_SHIFT)
             };
         } else {
             self.portsc = PORTSC_PP | PORTSC_PLS_RXDETECT;
@@ -141,11 +153,16 @@ struct XhciState {
     camera: UsbUvcCamera,
     cdrom: Option<UsbMassStorageCdrom>,
     answer_disc: Option<UsbMassStorageCdrom>,
+    usb_stick: Option<UsbMassStorageStick>,
     passthrough: [Option<UsbPassthroughDevice>; 3], // Ports 4 (USB2), 7 (USB3), 8 (USB3)
 }
 
 impl XhciState {
-    fn new(cdrom: Option<UsbMassStorageCdrom>, answer_disc: Option<UsbMassStorageCdrom>) -> Self {
+    fn new(
+        cdrom: Option<UsbMassStorageCdrom>,
+        answer_disc: Option<UsbMassStorageCdrom>,
+        usb_stick: Option<UsbMassStorageStick>,
+    ) -> Self {
         let mut ports = std::array::from_fn(|_| PortState::disconnected());
         ports[PORT_HID_KEYBOARD - 1] = PortState::connected(SPEED_HIGH);
         ports[PORT_HID_TABLET - 1] = PortState::connected(SPEED_HIGH);
@@ -154,6 +171,9 @@ impl XhciState {
         }
         if answer_disc.is_some() {
             ports[PORT_ANSWER_DISC - 1] = PortState::connected(SPEED_SUPER);
+        }
+        if usb_stick.is_some() {
+            ports[PORT_USB_STICK - 1] = PortState::connected(SPEED_SUPER);
         }
         Self {
             usbcmd: 0,
@@ -171,6 +191,7 @@ impl XhciState {
             camera: UsbUvcCamera::new(),
             cdrom,
             answer_disc,
+            usb_stick,
             passthrough: [None, None, None],
         }
     }
@@ -199,6 +220,9 @@ impl XhciState {
         if let Some(ref mut ad) = self.answer_disc {
             ad.reset();
         }
+        if let Some(ref mut stick) = self.usb_stick {
+            stick.reset();
+        }
         for dev in self.passthrough.iter_mut().flatten() {
             dev.reset();
         }
@@ -214,6 +238,7 @@ impl XhciState {
             PORT_ANSWER_DISC => self.answer_disc.as_mut().map(|d| d as &mut dyn UsbDevice),
             PORT_PASSTHROUGH_USB3_A => self.passthrough[1].as_mut().map(|d| d as &mut dyn UsbDevice),
             PORT_PASSTHROUGH_USB3_B => self.passthrough[2].as_mut().map(|d| d as &mut dyn UsbDevice),
+            PORT_USB_STICK => self.usb_stick.as_mut().map(|d| d as &mut dyn UsbDevice),
             _ => None,
         }
     }
@@ -261,6 +286,10 @@ impl XhciPci {
             }
             None => None,
         };
+        let usb_stick = match cfg.usb_stick {
+            Some(ref path) => Some(UsbMassStorageStick::open(path)?),
+            None => None,
+        };
         let msix = Arc::new(MsixState::new(MSIX_VECTORS, 0, MSIX_TABLE_OFF, 0, MSIX_PBA_OFF));
         let bars = [BarDef { index: 0, size: BAR0_SIZE, kind: BarKind::Mem64 { prefetchable: false } }];
         Ok(Self {
@@ -274,7 +303,7 @@ impl XhciPci {
             pci_intx_pending: AtomicBool::new(false),
             cd_rd_bytes,
             pci_cfg: Mutex::new(PciConfigRegs::default()),
-            state: Mutex::new(XhciState::new(cdrom, answer_disc)),
+            state: Mutex::new(XhciState::new(cdrom, answer_disc, usb_stick)),
         })
     }
 
@@ -379,6 +408,26 @@ impl XhciPci {
             self.signal_irq();
         }
         handled
+    }
+
+    /// Release any held keys, modifiers, and tablet buttons on xHCI HID devices.
+    /// Called when input routing hands off to `kosm-input.shm` so keys pressed on xHCI
+    /// before the guest driver probed do not remain stuck.
+    pub fn release_all_input(&self) {
+        let notify = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut irq = false;
+            if st.keyboard.release_all() {
+                irq |= wake_ep(&mut st, &self.mem, PORT_HID_KEYBOARD as u8, 3);
+            }
+            if st.tablet.release_all() {
+                irq |= wake_ep(&mut st, &self.mem, PORT_HID_TABLET as u8, 3);
+            }
+            irq
+        };
+        if notify {
+            self.signal_irq();
+        }
     }
 
     pub fn change_disc(&self, path: Option<&Path>, force: bool) -> Result<(), DiscError> {
@@ -847,18 +896,22 @@ impl PciDevice for XhciPci {
                         }
                         if ((w & PORTSC_PR) != 0 || (w & PORTSC_WPR) != 0) && p.connected_speed.is_some() {
                             let speed = p.connected_speed.unwrap_or(SPEED_HIGH);
+                            let keep_w1c = p.portsc & PORTSC_W1C_MASK;
                             let change =
                                 if (w & PORTSC_WPR) != 0 { PORTSC_WRC | PORTSC_PRC } else { PORTSC_PRC };
                             p.portsc = PORTSC_PP
                                 | PORTSC_CCS
                                 | PORTSC_PED
                                 | PORTSC_PLS_U0
+                                | keep_w1c
                                 | change
                                 | (speed << PORTSC_SPEED_SHIFT);
                             if let Some(dev) = st.device_mut((idx + 1) as u8) {
                                 dev.reset();
                             }
-                            psc_port = Some((idx + 1) as u8);
+                            if (st.usbsts & USBSTS_HCH) == 0 {
+                                psc_port = Some((idx + 1) as u8);
+                            }
                         }
                     } else if off == PORT_OFF_PORTPMSC {
                         st.ports[idx].portpmsc = val as u32;

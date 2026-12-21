@@ -51,7 +51,7 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             windows_iso,
             verdict_title: kind.title().into(),
             verdict_text: if windows {
-                "Express prepares the new disk and installs Windows 11 Pro, Kosmodrom, Guesthouse Tools and the clipboard helper. You accept the licence and set up your account in Windows. Sign in again after the restart.".into()
+                "Express prepares the new disk and installs Windows 11, Kosmodrom, Guesthouse Tools and the clipboard helper. Choose the edition if your ISO has more than one, accept the licence and set up a local account in Windows. Sign in again after the restart.".into()
             } else if kind == MacNewKind::LinuxIso {
                 "After installation, shut down and eject the ISO in Storage. Start again to boot from disk."
                     .into()

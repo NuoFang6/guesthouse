@@ -373,15 +373,37 @@ fn the_first_logon_registers_the_start_time_task_before_the_driver_and_the_first
     assert!(version < start.find(marker::FIRST_START).unwrap(), "said before the install stops listening");
 }
 
+fn specialize_orders(xml: &str) -> Vec<&str> {
+    let specialize = xml.split("pass=\"specialize\"").nth(1).unwrap().split("</settings>").next().unwrap();
+    specialize.split("<Order>").skip(1).map(|part| part.split("</Order>").next().unwrap()).collect()
+}
+
 #[test]
-fn express_leaves_the_licence_and_credentials_to_windows_and_stages_network_before_sign_in() {
+fn express_leaves_the_licence_and_credentials_to_windows_and_stages_network_and_bypass_nro() {
     let xml = express_answers(&sample(EDITION, Some("de-DE"), None));
     assert!(xml.contains("<AcceptEula>false</AcceptEula>"));
-    assert!(!xml.contains("nick") && !xml.contains("k7mn") && !xml.contains("ProductKey"));
+    assert!(xml.contains("<Value>Windows 11 Pro</Value>"));
+    for forbidden in ["nick", "k7mn", "ProductKey", "<UserAccounts>", "<AutoLogon>", "<OOBE>", "HideEULAPage"]
+    {
+        assert!(!xml.contains(forbidden), "{forbidden}");
+    }
     let specialize = xml.split("pass=\"specialize\"").nth(1).unwrap().split("</settings>").next().unwrap();
-    assert!(specialize.contains("netkvm.inf"));
+    assert!(!specialize.contains("netkvm.inf"));
+    assert!(specialize.contains("BypassNRO /t REG_DWORD /d 1 /f"));
+    assert_eq!(specialize_orders(&xml), ["1", "2"]);
+
+    let mut lean = sample("", Some("de-DE"), None);
+    lean.lean = true;
+    let lean_xml = express_answers(&lean);
+    assert!(!lean_xml.contains("<InstallFrom>"));
+    assert!(lean_xml.contains("<InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo>"));
+    assert_eq!(specialize_orders(&lean_xml), ["1", "2", "3"]);
+    assert!(lean_xml.contains("<Order>1</Order>\n          <Path>reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path>"));
+    assert!(lean_xml.contains("<Order>3</Order>") && lean_xml.contains("lean.ps1"));
+
     let logon = logon_script(Default::default(), true, false);
     assert!(!logon.contains("AutoLogonCount"));
+    assert!(logon.contains("netkvm.inf") && logon.contains("pnputil /add-driver"));
     assert!(logon.contains("Get-ScheduledTask -TaskName GuesthouseStart"));
     assert!(first_start_script().contains("guesthouse: network ready"));
 }

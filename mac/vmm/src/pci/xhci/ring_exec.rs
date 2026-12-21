@@ -116,7 +116,8 @@ fn cmd_address_device(st: &mut XhciState, mem: &GuestMemory, trb: Trb) -> (u32, 
     let _ = copy_ctx(mem, input_ctx + 0x20, dev_ctx_ptr);
     let _ = copy_ctx(mem, input_ctx + 0x40, dev_ctx_ptr + 0x20);
     let new_state = if bsr { SLOT_STATE_DEFAULT } else { SLOT_STATE_ADDRESSED };
-    let slot_dw3 = (new_state << 27) | u32::from(slot_id);
+    let dev_addr = if bsr { 0 } else { u32::from(slot_id) };
+    let slot_dw3 = (new_state << 27) | dev_addr;
     write_u32(mem, dev_ctx_ptr + 0x0c, slot_dw3);
     write_ep_state(mem, dev_ctx_ptr, 1, EP_STATE_RUNNING);
 
@@ -186,9 +187,11 @@ fn cmd_configure_endpoint(st: &mut XhciState, mem: &GuestMemory, trb: Trb) -> (u
     {
         write_u32(mem, dev_ctx, slot_dw0);
     }
-    st.slots[idx].slot_state = SLOT_STATE_CONFIGURED;
+    let any_data_ep = st.slots[idx].eps.iter().skip(2).any(|e| e.state != EP_STATE_DISABLED);
+    let new_slot_state = if any_data_ep { SLOT_STATE_CONFIGURED } else { SLOT_STATE_ADDRESSED };
+    st.slots[idx].slot_state = new_slot_state;
     if dev_ctx != 0 {
-        let dw3 = (SLOT_STATE_CONFIGURED << 27) | u32::from(slot_id);
+        let dw3 = (new_slot_state << 27) | u32::from(slot_id);
         write_u32(mem, dev_ctx + 0x0c, dw3);
     }
     (CC_SUCCESS, slot_id)
@@ -284,6 +287,12 @@ fn cmd_reset_device(st: &mut XhciState, mem: &GuestMemory, slot_id: u8) -> (u32,
         }
     }
     st.slots[idx].slot_state = SLOT_STATE_DEFAULT;
+    if dev_ctx != 0 {
+        if let Some(dw0) = read_u32(mem, dev_ctx) {
+            write_u32(mem, dev_ctx, (dw0 & !(0x1f << 27)) | (1 << 27));
+        }
+        write_u32(mem, dev_ctx + 0x0c, SLOT_STATE_DEFAULT << 27);
+    }
     (CC_SUCCESS, slot_id)
 }
 
@@ -516,6 +525,10 @@ fn drain_data_ep(st: &mut XhciState, mem: &GuestMemory, slot_i: usize, dci: usiz
             if !chained {
                 break;
             }
+        }
+        if td_trbs.last().is_some_and(|(_, t)| t.chain()) {
+            // Incomplete chained TD: wait for producer to publish the terminating TRB.
+            break;
         }
 
         let mut data_out = Vec::new();

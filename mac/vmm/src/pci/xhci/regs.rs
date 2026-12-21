@@ -38,12 +38,12 @@ pub(super) const MSIX_PBA_OFF: u32 = 0x3800;
 // ---------------------------------------------------------------------------
 
 pub(super) const MAX_SLOTS: usize = 16;
-/// Ports 1..=4 are USB 2.0 (HS); Ports 5..=8 are USB 3.0 (SS).
-pub(super) const MAX_PORTS: usize = 8;
+/// Ports 1..=4 are USB 2.0 (HS); Ports 5..=9 are USB 3.0 (SS).
+pub(super) const MAX_PORTS: usize = 9;
 pub(super) const USB2_PORT_START: usize = 1; // 1-based
 pub(super) const USB2_PORT_COUNT: usize = 4;
 pub(super) const USB3_PORT_START: usize = 5; // 1-based
-pub(super) const USB3_PORT_COUNT: usize = 4;
+pub(super) const USB3_PORT_COUNT: usize = 5;
 
 pub(super) const PORT_HID_KEYBOARD: usize = 1; // USB 2.0
 pub(super) const PORT_HID_TABLET: usize = 2; // USB 2.0
@@ -53,6 +53,7 @@ pub(super) const PORT_CDROM: usize = 5; // USB 3.0
 pub(super) const PORT_ANSWER_DISC: usize = 6; // USB 3.0
 pub(super) const PORT_PASSTHROUGH_USB3_A: usize = 7; // USB 3.0 (SS passthrough)
 pub(super) const PORT_PASSTHROUGH_USB3_B: usize = 8; // USB 3.0 (SS passthrough)
+pub(super) const PORT_USB_STICK: usize = 9; // USB 3.0 (removable RW stick)
 
 pub(super) const CAPLENGTH: u64 = 0x40;
 pub(super) const HCIVERSION_1_1: u32 = 0x0110;
@@ -139,6 +140,7 @@ pub(super) const PORTSC_PLS_SHIFT: u32 = 5;
 pub(super) const PORTSC_PLS_MASK: u32 = 0xf << PORTSC_PLS_SHIFT;
 pub(super) const PORTSC_PLS_U0: u32 = 0 << PORTSC_PLS_SHIFT;
 pub(super) const PORTSC_PLS_RXDETECT: u32 = 5 << PORTSC_PLS_SHIFT;
+pub(super) const PORTSC_PLS_POLLING: u32 = 7 << PORTSC_PLS_SHIFT;
 pub(super) const PORTSC_PP: u32 = 1 << 9;
 pub(super) const PORTSC_SPEED_SHIFT: u32 = 10;
 pub(super) const PORTSC_LWS: u32 = 1 << 16;
@@ -241,7 +243,7 @@ pub(super) fn read_ext_caps(rel: u64) -> u32 {
         0x04 => u32::from_le_bytes(*b"USB "),
         0x08 => (USB2_PORT_START as u32) | ((USB2_PORT_COUNT as u32) << 8),
         0x0c => 0,
-        // Supported Protocol Capability #2: USB 3.0 (Ports 5..=8).
+        // Supported Protocol Capability #2: USB 3.0 (Ports 5..=9).
         0x10 => 0x0300_0002, // rev 3.00, next=0, cap_id=2
         0x14 => u32::from_le_bytes(*b"USB "),
         0x18 => (USB3_PORT_START as u32) | ((USB3_PORT_COUNT as u32) << 8),

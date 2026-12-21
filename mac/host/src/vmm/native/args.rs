@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 /// JSON payload emitted for `--disk-spec` when an extra disk is read-only or uses NVMe,
-/// or when a removable FAT32 `stick` image is attached.
+/// or when a Linux `stick` image is attached.
 #[derive(Serialize)]
 struct DiskSpecArg<'a> {
     path: String,
@@ -237,13 +237,17 @@ pub(crate) fn command_args_with_env(
         }
     }
     if let Some(stick) = &launch.stick {
-        let spec = DiskSpecArg {
-            path: stick.display().to_string(),
-            read_only: false,
-            controller: if windows { "nvme" } else { "virtio-blk" },
-            serial: "stick".to_owned(),
-        };
-        push("--disk-spec", serde_json::to_string(&spec).expect("disk spec serializes to JSON"));
+        if windows {
+            push("--usb-stick", stick.display().to_string());
+        } else {
+            let spec = DiskSpecArg {
+                path: stick.display().to_string(),
+                read_only: false,
+                controller: "virtio-blk",
+                serial: "stick".to_owned(),
+            };
+            push("--disk-spec", serde_json::to_string(&spec).expect("disk spec serializes to JSON"));
+        }
     }
     let disk_controller = if linux && launch.system_disk_virtio { "virtio" } else { "nvme" };
     push("--disk-controller", disk_controller.to_owned());

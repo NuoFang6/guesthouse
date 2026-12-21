@@ -15,24 +15,24 @@ use crate::mem::GuestMemory;
 use crate::pci::bus::{PciBdf, PciDevice};
 use crate::traits::VmmInputEvent;
 
-const CMD_RING: u64 = RAM_BASE + 0x10000;
-const DCBAA: u64 = RAM_BASE + 0x11000;
-const ERST: u64 = RAM_BASE + 0x12000;
-const EVT_RING: u64 = RAM_BASE + 0x13000;
-const DEV_CTX_1: u64 = RAM_BASE + 0x14000;
-const IN_CTX_1: u64 = RAM_BASE + 0x15000;
-const EP0_RING: u64 = RAM_BASE + 0x16000;
+pub(super) const CMD_RING: u64 = RAM_BASE + 0x10000;
+pub(super) const DCBAA: u64 = RAM_BASE + 0x11000;
+pub(super) const ERST: u64 = RAM_BASE + 0x12000;
+pub(super) const EVT_RING: u64 = RAM_BASE + 0x13000;
+pub(super) const DEV_CTX_1: u64 = RAM_BASE + 0x14000;
+pub(super) const IN_CTX_1: u64 = RAM_BASE + 0x15000;
+pub(super) const EP0_RING: u64 = RAM_BASE + 0x16000;
 const EP1_IN_RING: u64 = RAM_BASE + 0x17000;
 const EP2_OUT_RING: u64 = RAM_BASE + 0x18000;
-const DATA_BUF: u64 = RAM_BASE + 0x20000;
+pub(super) const DATA_BUF: u64 = RAM_BASE + 0x20000;
 const DATA_BUF2: u64 = RAM_BASE + 0x21000;
 
-struct Harness {
-    xhci: XhciPci,
-    mem: Arc<GuestMemory>,
-    irq: Arc<FakeIrqSink>,
-    cmd_off: u64,
-    evt_off: u64,
+pub(super) struct Harness {
+    pub(super) xhci: XhciPci,
+    pub(super) mem: Arc<GuestMemory>,
+    pub(super) irq: Arc<FakeIrqSink>,
+    pub(super) cmd_off: u64,
+    pub(super) evt_off: u64,
 }
 
 impl Harness {
@@ -50,6 +50,7 @@ impl Harness {
             intx_intid: 35,
             cdrom: tmp.as_ref().map(|f| f.path().to_path_buf()),
             answer_disc: None,
+            usb_stick: None,
         };
         let xhci = XhciPci::new(cfg, Arc::clone(&mem), irq.clone()).unwrap();
 
@@ -69,7 +70,7 @@ impl Harness {
         (Self { xhci, mem, irq, cmd_off: 0, evt_off: 0 }, tmp)
     }
 
-    fn push_cmd(&mut self, trb: Trb) {
+    pub(super) fn push_cmd(&mut self, trb: Trb) {
         let mut t = trb;
         t.control |= 1; // cycle=1
         assert!(t.write(&self.mem, CMD_RING + self.cmd_off));
@@ -77,7 +78,7 @@ impl Harness {
         self.xhci.bar_write(0, DBOFF, 4, 0);
     }
 
-    fn next_evt(&mut self) -> Option<Trb> {
+    pub(super) fn next_evt(&mut self) -> Option<Trb> {
         let t = Trb::read(&self.mem, EVT_RING + self.evt_off)?;
         if !t.cycle() {
             return None;
@@ -86,7 +87,7 @@ impl Harness {
         Some(t)
     }
 
-    fn drain_evts(&mut self) -> Vec<Trb> {
+    pub(super) fn drain_evts(&mut self) -> Vec<Trb> {
         let mut out = Vec::new();
         while let Some(e) = self.next_evt() {
             out.push(e);
@@ -94,7 +95,7 @@ impl Harness {
         out
     }
 
-    fn setup_slot(&mut self, port_id: u8) -> u8 {
+    pub(super) fn setup_slot(&mut self, port_id: u8) -> u8 {
         self.drain_evts();
         // Reset port.
         let port_off = PORT_REGS_BASE + u64::from(port_id - 1) * PORT_REGS_STRIDE;
@@ -153,7 +154,7 @@ impl Harness {
         assert_eq!((ev.status >> 24) & 0xff, CC_SUCCESS);
     }
 
-    fn send_ep0_in(&mut self, slot_id: u8, setup: [u8; 8], len: u32) -> Vec<u8> {
+    pub(super) fn send_ep0_in(&mut self, slot_id: u8, setup: [u8; 8], len: u32) -> Vec<u8> {
         let setup_trb = Trb {
             param: u64::from_le_bytes(setup),
             status: 8,
@@ -465,7 +466,13 @@ fn uvc_camera_hotplugs_negotiates_probe_and_streams_yuy2_bulk_frame() {
     let irq = Arc::new(FakeIrqSink::new());
     let xhci = Arc::new(
         XhciPci::new(
-            XhciConfig { bdf: PciBdf::new(0, 6, 0), intx_intid: 35, cdrom: None, answer_disc: None },
+            XhciConfig {
+                bdf: PciBdf::new(0, 6, 0),
+                intx_intid: 35,
+                cdrom: None,
+                answer_disc: None,
+                usb_stick: None,
+            },
             Arc::clone(&mem),
             irq.clone(),
         )

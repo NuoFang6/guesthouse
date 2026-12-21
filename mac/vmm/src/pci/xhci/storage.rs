@@ -3,7 +3,6 @@
 //! [`crate::pci::ahci::atapi::AtapiState`] and [`crate::pci::ahci::media::CdromMedia`] so EDK2
 //! `ArmVirtQemu`, Linux `usb-storage`, and Windows 11 ARM64 WinPE boot ISOs natively.
 
-use std::collections::VecDeque;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -21,15 +20,18 @@ use crate::pci::ahci::media::{CdromMedia, PrdtWriter};
 use crate::pci::ahci::regs::MAX_ATAPI_TRANSFER_BYTES;
 use crate::traits::DiscError;
 
-const CBW_SIG: u32 = 0x4342_5355; // "USBC"
-const CSW_SIG: u32 = 0x5342_5355; // "USBS"
+pub(super) const CBW_SIG: u32 = 0x4342_5355; // "USBC"
+pub(super) const CSW_SIG: u32 = 0x5342_5355; // "USBS"
 const BOT_GET_MAX_LUN: u8 = 0xfe;
 const BOT_MASS_STORAGE_RESET: u8 = 0xff;
 const MAX_BOT_READ_BYTES: usize = MAX_ATAPI_TRANSFER_BYTES;
 
-const STRINGS: &[&str] = &["Guesthouse", "USB CD-ROM Drive", "GH-USBCD-1"];
+const USB_VENDOR_NAME: &str = "Guesthouse";
+const USB_PRODUCT_NAME: &str = "USB CD-ROM Drive";
+const USB_CDROM_PID: u16 = 0x0003;
 
-fn build_device_desc() -> Vec<u8> {
+pub(super) fn build_bot_device_desc(product_id: u16) -> Vec<u8> {
+    let [pid_lo, pid_hi] = product_id.to_le_bytes();
     vec![
         18,
         DESC_DEVICE,
@@ -41,8 +43,8 @@ fn build_device_desc() -> Vec<u8> {
         9, // bMaxPacketSize0 = 2^9 = 512 (USB 3.0)
         0x27,
         0x06, // idVendor 0x0627
-        0x03,
-        0x00, // idProduct 0x0003
+        pid_lo,
+        pid_hi,
         0x01,
         0x00, // bcdDevice
         1,
@@ -52,7 +54,7 @@ fn build_device_desc() -> Vec<u8> {
     ]
 }
 
-fn build_config_desc() -> Vec<u8> {
+pub(super) fn build_bot_config_desc() -> Vec<u8> {
     // 9 (cfg) + 9 (intf) + 7 (ep IN) + 6 (ss comp) + 7 (ep OUT) + 6 (ss comp) = 44 bytes.
     vec![
         9,
@@ -110,26 +112,26 @@ fn build_config_desc() -> Vec<u8> {
 /// USB 3.0 BOT Mass Storage CD-ROM logical unit (`EP 0x81` Bulk IN, `EP 0x02` Bulk OUT).
 pub(super) struct UsbMassStorageCdrom {
     config_value: u8,
+    serial: String,
     atapi: AtapiState,
     rd_bytes: Arc<AtomicU64>,
     in_buf: Vec<u8>,
     in_pos: usize,
     pending_zlp: bool,
     pending_csw: Option<[u8; 13]>,
-    extra_in: VecDeque<Vec<u8>>,
 }
 
 impl UsbMassStorageCdrom {
     pub(super) fn new(port_idx: usize, media: Option<CdromMedia>, rd_bytes: Arc<AtomicU64>) -> Self {
         Self {
             config_value: 0,
+            serial: format!("GH-USBCD-{}", port_idx + 1),
             atapi: AtapiState::new(port_idx, media),
             rd_bytes,
             in_buf: Vec::new(),
             in_pos: 0,
             pending_zlp: false,
             pending_csw: None,
-            extra_in: VecDeque::new(),
         }
     }
 
@@ -159,7 +161,6 @@ impl UsbMassStorageCdrom {
         self.in_pos = 0;
         self.pending_zlp = false;
         self.pending_csw = None;
-        self.extra_in.clear();
     }
 
     fn handle_cbw(&mut self, data: &[u8]) -> TransferResult {
@@ -175,7 +176,11 @@ impl UsbMassStorageCdrom {
         let flags = data[12];
         let lun = data[13] & 0x0f;
         let cb_len = (data[14] & 0x1f) as usize;
+        let dir_in = (flags & 0x80) != 0;
         if lun != 0 || cb_len == 0 || cb_len > 16 {
+            self.in_buf.clear();
+            self.in_pos = 0;
+            self.pending_zlp = dir_in && data_len > 0;
             self.pending_csw = Some(build_csw(tag, data_len as u32, 0x02));
             return TransferResult::Complete(Vec::new());
         }
@@ -184,7 +189,6 @@ impl UsbMassStorageCdrom {
         cdb[..copy_len].copy_from_slice(&data[15..15 + copy_len]);
 
         let cap = data_len.min(MAX_BOT_READ_BYTES);
-        let dir_in = (flags & 0x80) != 0;
         let mut writer = PrdtWriter::buffer(if dir_in { cap } else { 0 });
 
         let exec = self.atapi.execute(&cdb, &mut writer);
@@ -228,13 +232,60 @@ fn read_media_full(media: &CdromMedia, offset: u64, dst: &mut [u8]) -> io::Resul
     media.read_at(offset, dst)
 }
 
-fn build_csw(tag: u32, residue: u32, status: u8) -> [u8; 13] {
+pub(super) fn build_csw(tag: u32, residue: u32, status: u8) -> [u8; 13] {
     let mut csw = [0u8; 13];
     csw[0..4].copy_from_slice(&CSW_SIG.to_le_bytes());
     csw[4..8].copy_from_slice(&tag.to_le_bytes());
     csw[8..12].copy_from_slice(&residue.to_le_bytes());
     csw[12] = status;
     csw
+}
+
+pub(super) fn handle_bot_control(
+    setup: SetupPacket,
+    config_value: &mut u8,
+    product_id: u16,
+    product_name: &str,
+    serial: &str,
+) -> (ControlResult, bool) {
+    if let Some(res) = handle_common_standard_control(setup, config_value) {
+        return (res, false);
+    }
+    match (setup.bm_request_type & 0x60, setup.b_request) {
+        (0x00, REQ_GET_DESCRIPTOR) => match setup.desc_type() {
+            DESC_DEVICE => (ControlResult::DataIn(build_bot_device_desc(product_id)), false),
+            DESC_CONFIG => (ControlResult::DataIn(build_bot_config_desc()), false),
+            DESC_BOS => (ControlResult::DataIn(build_usb3_bos_descriptor()), false),
+            DESC_STRING => {
+                let strings = [USB_VENDOR_NAME, product_name, serial];
+                (
+                    string_descriptor(setup.desc_index(), &strings)
+                        .map_or(ControlResult::Stall, ControlResult::DataIn),
+                    false,
+                )
+            }
+            _ => (ControlResult::Stall, false),
+        },
+        (0x20, BOT_GET_MAX_LUN) => {
+            if setup.bm_request_type == 0xa1 && setup.w_value == 0 && setup.w_index == 0 {
+                (ControlResult::DataIn(vec![0]), false)
+            } else {
+                (ControlResult::Stall, false)
+            }
+        }
+        (0x20, BOT_MASS_STORAGE_RESET) => {
+            if setup.bm_request_type == 0x21
+                && setup.w_value == 0
+                && setup.w_index == 0
+                && setup.w_length == 0
+            {
+                (ControlResult::Ack, true)
+            } else {
+                (ControlResult::Stall, false)
+            }
+        }
+        _ => (ControlResult::Stall, false),
+    }
 }
 
 impl UsbDevice for UsbMassStorageCdrom {
@@ -249,25 +300,12 @@ impl UsbDevice for UsbMassStorageCdrom {
     }
 
     fn handle_control(&mut self, setup: SetupPacket, _data_out: &[u8]) -> ControlResult {
-        if let Some(res) = handle_common_standard_control(setup, &mut self.config_value) {
-            return res;
+        let (res, reset_bot) =
+            handle_bot_control(setup, &mut self.config_value, USB_CDROM_PID, USB_PRODUCT_NAME, &self.serial);
+        if reset_bot {
+            self.reset_bot();
         }
-        match (setup.bm_request_type & 0x60, setup.b_request) {
-            (0x00, REQ_GET_DESCRIPTOR) => match setup.desc_type() {
-                DESC_DEVICE => ControlResult::DataIn(build_device_desc()),
-                DESC_CONFIG => ControlResult::DataIn(build_config_desc()),
-                DESC_BOS => ControlResult::DataIn(build_usb3_bos_descriptor()),
-                DESC_STRING => string_descriptor(setup.desc_index(), STRINGS)
-                    .map_or(ControlResult::Stall, ControlResult::DataIn),
-                _ => ControlResult::Stall,
-            },
-            (0x20, BOT_GET_MAX_LUN) => ControlResult::DataIn(vec![0]),
-            (0x20, BOT_MASS_STORAGE_RESET) => {
-                self.reset_bot();
-                ControlResult::Ack
-            }
-            _ => ControlResult::Stall,
-        }
+        res
     }
 
     fn handle_transfer(&mut self, ep_addr: u8, data_out: &[u8], max_in_len: usize) -> TransferResult {

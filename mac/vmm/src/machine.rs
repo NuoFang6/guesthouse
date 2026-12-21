@@ -135,6 +135,7 @@ pub struct MachineConfig {
     pub disks: Vec<DiskSpec>,
     pub cdrom: Option<PathBuf>,
     pub answer_disc: Option<PathBuf>,
+    pub usb_stick: Option<PathBuf>,
     pub xhci: Option<bool>,
     pub camera_sock: Option<PathBuf>,
     pub usb_helper_sock: Option<PathBuf>,
@@ -204,6 +205,7 @@ impl Default for MachineConfig {
             disks: Vec::new(),
             cdrom: None,
             answer_disc: None,
+            usb_stick: None,
             xhci: None,
             camera_sock: None,
             usb_helper_sock: None,
@@ -267,12 +269,14 @@ impl MachineConfig {
     }
 
     /// Whether the xHCI 1.1 controller (`qemu-xhci`) should be attached.
-    /// Defaults to `true` whenever `--cdrom` or `--answer-disc` is present (so stock EDK2 can
-    /// boot ISOs over USB Mass Storage), unless explicitly disabled with `--xhci 0`.
+    /// Defaults to `true` whenever `--cdrom`, `--answer-disc`, or `--usb-stick` is present (so
+    /// stock EDK2 can boot ISOs and WinPE sees removable USB media), unless explicitly disabled
+    /// with `--xhci 0`.
     pub fn xhci_active(&self) -> bool {
         self.xhci.unwrap_or(
             self.cdrom.is_some()
                 || self.answer_disc.is_some()
+                || self.usb_stick.is_some()
                 || self.camera_sock.is_some()
                 || self.usb_helper_sock.is_some(),
         )
@@ -340,6 +344,14 @@ impl MachineConfig {
             && p.as_os_str().is_empty()
         {
             return Err("--answer-disc path must not be empty".to_string());
+        }
+        if let Some(ref p) = self.usb_stick {
+            if p.as_os_str().is_empty() {
+                return Err("--usb-stick path must not be empty".to_string());
+            }
+            if self.xhci == Some(false) {
+                return Err("--usb-stick requires xHCI (incompatible with --xhci 0)".to_string());
+            }
         }
         if let Some(ref p) = self.kernel
             && p.as_os_str().is_empty()

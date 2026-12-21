@@ -42,7 +42,7 @@ impl MacNewKind {
 
     pub fn note(self) -> &'static str {
         match self {
-            Self::Windows => "Windows 11 Pro ARM64 Express with Kosmodrom and Guesthouse Tools",
+            Self::Windows => "Windows 11 ARM64 Express with Kosmodrom and Guesthouse Tools",
             Self::Linux => "Ubuntu, Debian or Fedora ARM64 with automatic setup and a graphics driver",
             Self::LinuxIso => {
                 "Use the installer on an ARM64 UEFI ISO. Driver support varies by distribution."

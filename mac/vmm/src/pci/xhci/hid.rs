@@ -184,6 +184,16 @@ impl UsbHidKeyboard {
         }
     }
 
+    pub(super) fn release_all(&mut self) -> bool {
+        if self.modifiers == 0 && self.pressed.is_empty() {
+            return false;
+        }
+        self.modifiers = 0;
+        self.pressed.clear();
+        self.enqueue_report();
+        true
+    }
+
     fn current_report(&self) -> [u8; 8] {
         let mut r = [0u8; 8];
         r[0] = self.modifiers;
@@ -287,11 +297,13 @@ impl UsbHidTablet {
     }
 
     pub(super) fn set_button(&mut self, code: u32, down: bool) {
-        // Linux evdev BTN_LEFT=0x110, BTN_RIGHT=0x111, BTN_MIDDLE=0x112.
+        // Button bits match TABLET_REPORT_DESC (1 = Left, 2 = Right, 3 = Middle).
+        // Canonical Kosm-Input codes: LEFT=0, MIDDLE=1, RIGHT=2.
+        // Linux evdev codes: BTN_LEFT=0x110, BTN_RIGHT=0x111, BTN_MIDDLE=0x112.
         let bit = match code {
-            0x110 | 0 => 1 << 0,
-            0x111 | 1 => 1 << 1,
-            0x112 | 2 => 1 << 2,
+            0x110 | 0 => 1 << 0, // Left
+            0x111 | 2 => 1 << 1, // Right
+            0x112 | 1 => 1 << 2, // Middle
             _ => return,
         };
         if down {
@@ -307,6 +319,15 @@ impl UsbHidTablet {
 
     pub(super) fn sync(&mut self) {
         self.enqueue_report(0);
+    }
+
+    pub(super) fn release_all(&mut self) -> bool {
+        if self.buttons == 0 {
+            return false;
+        }
+        self.buttons = 0;
+        self.sync();
+        true
     }
 
     fn current_report(&self, wheel: i8) -> [u8; 6] {
@@ -455,5 +476,57 @@ fn evdev_to_hid_usage(code: u16) -> Option<u8> {
         110 => Some(0x49),                         // Insert
         111 => Some(0x4c),                         // Delete
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn next_buttons(tablet: &mut UsbHidTablet) -> u8 {
+        tablet.sync();
+        match tablet.handle_transfer(0x81, &[], 6) {
+            TransferResult::Complete(bytes) => bytes[0],
+            other => panic!("expected Complete tablet report, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tablet_set_button_maps_kosm_and_evdev_codes_to_hid_bits() {
+        let mut tablet = UsbHidTablet::new();
+
+        // Canonical Kosm-Input codes: LEFT=0, MIDDLE=1, RIGHT=2.
+        tablet.set_button(0, true);
+        assert_eq!(next_buttons(&mut tablet), 1 << 0);
+        tablet.set_button(0, false);
+        assert_eq!(next_buttons(&mut tablet), 0);
+
+        tablet.set_button(1, true);
+        assert_eq!(next_buttons(&mut tablet), 1 << 2);
+        tablet.set_button(1, false);
+        assert_eq!(next_buttons(&mut tablet), 0);
+
+        tablet.set_button(2, true);
+        assert_eq!(next_buttons(&mut tablet), 1 << 1);
+        tablet.set_button(2, false);
+        assert_eq!(next_buttons(&mut tablet), 0);
+
+        // Linux evdev codes: BTN_LEFT=0x110, BTN_RIGHT=0x111, BTN_MIDDLE=0x112.
+        tablet.set_button(0x110, true);
+        assert_eq!(next_buttons(&mut tablet), 1 << 0);
+        tablet.set_button(0x111, true);
+        assert_eq!(next_buttons(&mut tablet), (1 << 0) | (1 << 1));
+        tablet.set_button(0x112, true);
+        assert_eq!(next_buttons(&mut tablet), (1 << 0) | (1 << 1) | (1 << 2));
+        tablet.set_button(0x111, false);
+        assert_eq!(next_buttons(&mut tablet), (1 << 0) | (1 << 2));
+        tablet.set_button(0x112, false);
+        assert_eq!(next_buttons(&mut tablet), 1 << 0);
+        tablet.set_button(0x110, false);
+        assert_eq!(next_buttons(&mut tablet), 0);
+
+        // Unknown button codes are ignored.
+        tablet.set_button(99, true);
+        assert_eq!(next_buttons(&mut tablet), 0);
     }
 }

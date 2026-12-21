@@ -870,3 +870,38 @@ fn t_rundir_1_refuses_0755_run_dir_enforces_0600_sock_and_shm_cloexec() {
     let fd_flags = unsafe { libc::fcntl(mem.as_raw_fd(), libc::F_GETFD) };
     assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0, "SHM FD must have FD_CLOEXEC set");
 }
+
+#[test]
+fn cli_parser_parses_usb_stick_and_activates_xhci() {
+    let CliParseOutcome::Run(cfg) = MachineConfig::parse_args([
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--usb-stick",
+        "/vm/stick.img",
+    ])
+    .unwrap() else {
+        panic!("expected Run outcome");
+    };
+    assert_eq!(cfg.usb_stick.as_deref(), Some(Path::new("/vm/stick.img")));
+    assert!(cfg.xhci_active());
+
+    let err =
+        MachineConfig::parse_args(["--code", "/fw/code.fd", "--vars", "/vm/vars.fd", "--usb-stick", ""])
+            .unwrap_err();
+    assert!(err.contains("--usb-stick"), "unexpected error: {err}");
+
+    let err = MachineConfig::parse_args([
+        "--code",
+        "/fw/code.fd",
+        "--vars",
+        "/vm/vars.fd",
+        "--usb-stick",
+        "/vm/stick.img",
+        "--xhci",
+        "0",
+    ])
+    .unwrap_err();
+    assert!(err.contains("--xhci 0"), "unexpected error: {err}");
+}

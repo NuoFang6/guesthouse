@@ -78,14 +78,15 @@ fn express_verifies_tools_before_releasing_the_stick_and_retries_without_reinsta
     );
     let folder = world.machines.join("m");
     let xml = &control.discs[0].1;
-    assert!(xml.contains("<AcceptEula>false</AcceptEula>") && xml.contains("netkvm.inf"));
+    assert!(xml.contains("<AcceptEula>false</AcceptEula>") && !xml.contains("netkvm.inf"));
+    assert!(xml.contains("BypassNRO /t REG_DWORD /d 1 /f"));
+    assert!(!xml.contains("<InstallFrom>"));
     for forbidden in [
         "<UserAccounts>",
         "<AutoLogon>",
         "<Password>",
         "<ProductKey>",
         "HideEULAPage",
-        "BypassNRO",
         "BypassRAMCheck",
         "nick",
     ] {

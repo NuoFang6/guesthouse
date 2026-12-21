@@ -29,6 +29,8 @@ const DETACH_WAIT: Duration = Duration::from_millis(400);
 const SECTOR_BYTES: u64 = 512;
 /// 1 MiB-aligned start sector for partition 1 (required so Windows auto-mounts fixed NVMe sticks).
 const MBR_PART_START_LBA: u32 = 2048;
+/// Non-zero deterministic MBR disk signature (`"RUXN"` little-endian).
+const MBR_DISK_SIGNATURE: u32 = 0x4e58_5552;
 /// MBR partition type for FAT16B (> 32 MiB, LBA-addressed).
 const MBR_FAT16B_TYPE: u8 = 0x06;
 const HDIUTIL: &str = "/usr/bin/hdiutil";
@@ -62,6 +64,7 @@ fn format(image: &Path, megabytes: u64) -> Result<(), String> {
         .filter(|&s| s > 0)
         .ok_or_else(|| "The driver's disk is too small for an MBR partition table.".to_owned())?;
     let mut mbr = [0u8; 512];
+    mbr[440..444].copy_from_slice(&MBR_DISK_SIGNATURE.to_le_bytes());
     mbr[446] = 0x00;
     mbr[447..450].copy_from_slice(&[0xfe, 0xff, 0xff]);
     mbr[450] = MBR_FAT16B_TYPE;

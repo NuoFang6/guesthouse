@@ -359,6 +359,7 @@ impl Machine {
                         intx_intid,
                         cdrom: cfg.cdrom.clone(),
                         answer_disc: cfg.answer_disc.clone(),
+                        usb_stick: cfg.usb_stick.clone(),
                     },
                     Arc::clone(&mem),
                     Arc::clone(&gic),

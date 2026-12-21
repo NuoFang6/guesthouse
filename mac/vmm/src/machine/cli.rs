@@ -88,6 +88,7 @@ impl MachineConfig {
                 "--answer-disc" => {
                     cfg.answer_disc = Some(PathBuf::from(next_val("--answer-disc", &mut iter)?))
                 }
+                "--usb-stick" => cfg.usb_stick = Some(PathBuf::from(next_val("--usb-stick", &mut iter)?)),
                 "--xhci" => {
                     let v = next_val("--xhci", &mut iter)?;
                     cfg.xhci = Some(parse_bool_flag("--xhci", &v)?);
@@ -435,6 +436,7 @@ Options:
   --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\"} (repeatable)
   --cdrom <path>                  Attach USB 3.0 CD-ROM ISO on xHCI port 5 (or AHCI with --xhci 0)
   --answer-disc <path>            Attach secondary answer ISO on xHCI port 6 (or AHCI with --xhci 0)
+  --usb-stick <path>              Attach removable RW USB 3.0 stick image on xHCI port 9
   --xhci <0|1>                    Attach xHCI 1.1 controller with USB HID + CD-ROM (default: 1 with CD-ROM)
   --boot-order <cd,hd|hd,cd>      Expose UEFI fw_cfg bootorder prioritizing CD-ROM or primary disk
   --kernel <path>                 Direct-boot ARM64 Linux kernel image via fw_cfg

@@ -287,6 +287,8 @@ fn windows_express_opens_microsoft_and_sends_only_verified_media_without_credent
     let source = vm.disc.unwrap().subtitle;
     assert!(source.contains("26100") && source.contains("de-DE"));
     assert!(vm.verdict_text.contains("clipboard helper") && vm.verdict_text.contains("Sign in again"));
+    assert!(vm.verdict_text.contains("local account") && !vm.verdict_text.contains("Pro"));
+    assert!(!MacNewKind::Windows.note().contains("Pro"));
     assert!(vm.access.unwrap().note.contains("Firewall"));
     assert!(app.build_model().areas.new_machine.dialog.unwrap().note.unwrap().contains("SHA-256"));
     assert!(app.build_model().areas.new_machine.dialog.unwrap().can_create);
@@ -342,6 +344,8 @@ fn windows_express_progress_distinguishes_interactive_setup_failure_and_skipped_
     info.start_step(Step::InstallSystem, 10);
     assert!(!view(&info).can_cancel);
     assert!(view(&info).subtitle.contains("licence") && view(&info).can_watch_screen);
+    assert!(view(&info).subtitle.contains("local account"));
+    assert!(view(&info).steps.iter().all(|s| !s.label.contains("Pro")));
     info.quiet_minutes = Some(6);
     assert!(view(&info).subtitle.contains("6 min"));
     info.finish_step(Step::InstallSystem);

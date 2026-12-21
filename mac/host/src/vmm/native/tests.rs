@@ -788,7 +788,7 @@ fn command_args_emits_cdrom_answer_disc_boot_order_kernel_stick_serial_sock_and_
     ubuntu.installer_boot.as_mut().unwrap().command_line.clear();
     assert_absent(&command_args_with_env(&ubuntu, run_dir, None, svc, env), &["--append"]);
 
-    // 4. Windows Express/WebDAV emits NVMe stick --disk-spec, --cdrom, --answer-disc,
+    // 4. Windows Express/WebDAV emits --usb-stick (not NVMe --disk-spec), --cdrom, --answer-disc,
     //    --boot-order cd,hd, and single --net-guestfwd over virtio-net-pci (kosm_net_active=false)
     //    as well as without duplication when kosm_net_active=true.
     let win = Launch {
@@ -815,14 +815,10 @@ fn command_args_emits_cdrom_answer_disc_boot_order_kernel_stick_serial_sock_and_
     assert_flags(
         &win_args,
         "--cdrom=/iso/win11.iso --answer-disc=/vm/answers.iso --boot-order=cd,hd \
+         --usb-stick=/vm/win-stick.img --xhci=1 \
          --net-guestfwd=10.0.2.4:80:/s/Run/vm/share.sock",
     );
-    assert_absent(&win_args, &["--smbios-oem"]);
-    let win_stick: Value = serde_json::from_str(flag_values(&win_args, "--disk-spec")[0]).unwrap();
-    assert_eq!(
-        win_stick,
-        json!({"path": "/vm/win-stick.img", "read_only": false, "controller": "nvme", "serial": "stick"})
-    );
+    assert_absent(&win_args, &["--smbios-oem", "--disk-spec"]);
 
     let net_svc = KosmBusServices { input: true, stream: true, fs: false, net: true, audio: false };
     let win_knet_args = command_args_with_env(&win, run_dir, None, net_svc, env);

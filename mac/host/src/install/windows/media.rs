@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
 //! Read the same mounted UDF volume for boot files, image metadata and Setup language.
 
-use super::{EDITION, LANGUAGES_FILE, check_installer, disc_ui_language};
+use super::{LANGUAGES_FILE, check_installer, disc_ui_language};
 use guesthouse_answers_core::linux_host::wim::{FIRST_WINDOWS_11_BUILD, WIM_ARM64, images_in, seek_wim_xml};
 use std::fs::File;
 use std::io::Read;
@@ -73,12 +73,9 @@ fn inspect_volume(root: &Path) -> Result<Installer, String> {
     let images = images_in(&xml);
     let build = images
         .iter()
-        .filter(|(_, _, build, arch)| *build >= FIRST_WINDOWS_11_BUILD && arch == WIM_ARM64)
-        .find(|(name, _, _, _)| name == EDITION)
+        .find(|(_, _, build, arch)| *build >= FIRST_WINDOWS_11_BUILD && arch == WIM_ARM64)
         .map(|(_, _, build, _)| *build)
-        .ok_or(
-            "Express requires an ARM64 Windows 11 Pro image. Choose Microsoft's multi-edition ARM64 ISO.",
-        )?;
+        .ok_or("No ARM64 Windows 11 image was found. Choose a Windows 11 for Arm-based PCs ISO.")?;
     let language = open(LANGUAGES_FILE).and_then(|file| {
         let mut bytes = Vec::new();
         file.take(64 * 1024).read_to_end(&mut bytes).ok()?;
@@ -89,6 +86,7 @@ fn inspect_volume(root: &Path) -> Result<Installer, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::EDITION;
     use super::*;
     use guesthouse_answers_core::linux_host::wim::{WIM_HEADER_SIZE, WIM_MAGIC, WIM_XML_ENTRY};
     use std::fs;
@@ -118,11 +116,17 @@ mod tests {
     fn express_checks_the_image_not_its_filename() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        for (arch, build, name) in
-            [("9", 26100, EDITION), ("12", 19041, EDITION), ("12", 26100, "Windows 11 Home")]
-        {
+        for (arch, build, name) in [("9", 26100, EDITION), ("12", 19041, EDITION)] {
             image(root, arch, build, name, 512);
             assert!(inspect_volume(root).is_err());
+        }
+        for name in ["Windows 11 Home", "Windows 11 Pro N", "Windows 11 IoT Enterprise LTSC", EDITION] {
+            image(root, "12", 26100, name, 512);
+            assert_eq!(
+                inspect_volume(root).unwrap(),
+                Installer { build: 26100, language: Some("de-DE".into()) },
+                "{name}"
+            );
         }
         image(root, "12", 26100, EDITION, 6 << 30);
         let began = std::time::Instant::now();

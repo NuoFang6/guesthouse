@@ -301,6 +301,24 @@ impl InputRingWriter {
         self.format == RingFormat::KosmBus
     }
 
+    /// Returns `true` once the consumer is ready to receive events in the ring.
+    ///
+    /// For Kosm-Bus Direct BAR 4 (`kosm-input.shm`), the guest driver flips `irq_state` away
+    /// from `KOSM_IRQ_ALWAYS` once it has probed; while it remains `KOSM_IRQ_ALWAYS`, writing
+    /// to the ring would leave stale pre-OS events queued for replay after driver probe.
+    /// Legacy QEMU `input.ring` has no `irq_state` gate and returns `true`.
+    #[inline]
+    pub fn guest_ready(&self) -> bool {
+        match self.format {
+            RingFormat::Legacy => true,
+            RingFormat::KosmBus => {
+                let hdr = self.kosm_header();
+                hdr.magic.load(Ordering::Acquire) == KOSM_BUS_RING_MAGIC
+                    && hdr.irq_state.load(Ordering::Acquire) != KOSM_IRQ_ALWAYS
+            }
+        }
+    }
+
     #[inline]
     fn header(&self) -> &RingHeader {
         debug_assert_eq!(self.format, RingFormat::Legacy);
@@ -420,6 +438,28 @@ impl InputRingWriter {
         match self.format {
             RingFormat::Legacy => self.push_batch_legacy(events),
             RingFormat::KosmBus => self.push_batch_kosm_bus(events),
+        }
+    }
+
+    /// Like [`Self::push_batch`], but returns `Ok(None)` without acquiring `flock` or writing
+    /// when a Kosm-Bus ring is not yet guest-ready (`!self.guest_ready()`). Re-checks readiness
+    /// under `flock` to avoid racing with `InputService::reset()`.
+    pub fn try_push_batch_if_ready(&mut self, events: &[RingEvent]) -> io::Result<Option<usize>> {
+        if events.is_empty() {
+            return Ok(Some(0));
+        }
+        if !self.guest_ready() {
+            return Ok(None);
+        }
+        let _flock = FlockGuard::lock_exclusive(self.ring_fd.as_raw_fd())?;
+        match self.format {
+            RingFormat::Legacy => self.push_batch_legacy(events).map(Some),
+            RingFormat::KosmBus => {
+                if !self.guest_ready() {
+                    return Ok(None);
+                }
+                self.push_batch_kosm_bus(events).map(Some)
+            }
         }
     }
 

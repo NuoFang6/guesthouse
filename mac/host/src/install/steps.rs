@@ -454,7 +454,7 @@ impl RealSteps<'_> {
                     account: &account,
                     password: &secret,
                     computer_name: WINDOWS_COMPUTER_NAME,
-                    edition: windows::EDITION,
+                    edition: if express { "" } else { windows::EDITION },
                     ui_language: language.as_deref(),
                     time_zone: Some(windows::host_time_zone()),
                     lean: self.setup.lean,

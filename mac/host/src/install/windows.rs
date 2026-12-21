@@ -105,7 +105,8 @@ pub struct Answers<'a> {
     /// quoting where it is written.
     pub password: &'a str,
     pub computer_name: &'a str,
-    /// The edition to install, by its name in the installer ("Windows 11 Pro").
+    /// The edition to install, by its name in the installer ("Windows 11 Pro"), or empty to omit
+    /// `<InstallFrom>` and let Windows Setup choose.
     pub edition: &'a str,
     /// The language Setup shows its own pages in and the system is installed in, when it is
     /// known to be on the installer (`en-US`). With none, the installer's own default stands.
@@ -189,20 +190,19 @@ pub fn autounattend(answers: &Answers) -> String {
     answer_file(answers, false)
 }
 
-/// Windows Setup collects the product key, licence consent and account. The installed OS
-/// needs NetKVM before OOBE, since the inbox image has no driver for our network device.
+/// Windows Setup collects the edition (when omitted), product key, licence consent and account.
+/// `specialize` sets `BypassNRO` while leaving `netkvm.inf` for first logon so OOBE starts offline
+/// and offers a local account.
 pub fn express_answers(answers: &Answers) -> String {
     answer_file(answers, true)
 }
 
+const BYPASS_NRO: &str =
+    r"reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f";
+
 fn answer_file(answers: &Answers, express: bool) -> String {
-    let (user_data, sign_in, network, ram) = if express {
-        (
-            "<UserData><AcceptEula>false</AcceptEula></UserData>".into(),
-            String::new(),
-            r#"<Path>powershell -NoProfile -Command "for ($i=0; $i -lt 15; $i++) { $d = (Get-Volume -FileSystemLabel RUXN -ErrorAction SilentlyContinue).DriveLetter; if ($d) { pnputil /add-driver ('{0}:\netkvm.inf' -f $d) /install; break }; Start-Sleep -Seconds 2 }"</Path>"#,
-            "",
-        )
+    let (user_data, sign_in, ram) = if express {
+        ("<UserData><AcceptEula>false</AcceptEula></UserData>".into(), String::new(), "")
     } else {
         let account = escape(answers.account);
         let password = escape(answers.password);
@@ -238,7 +238,6 @@ fn answer_file(answers: &Answers, express: bool) -> String {
       </AutoLogon>
 "#
             ),
-            r#"<Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path>"#,
             r#"        <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
           <Order>3</Order>
           <Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path>
@@ -248,6 +247,15 @@ fn answer_file(answers: &Answers, express: bool) -> String {
     };
     let script = escape(&scripts::first_logon_command());
     let time_zone = escape(answers.time_zone.unwrap_or(zones::FALLBACK));
+    let install_from = if answers.edition.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"
+          <InstallFrom><MetaData wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State"><Key>/IMAGE/NAME</Key><Value>{}</Value></MetaData></InstallFrom>"#,
+            escape(answers.edition)
+        )
+    };
     let lean_step = if answers.lean {
         r#"
         <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
@@ -289,8 +297,7 @@ fn answer_file(answers: &Answers, express: bool) -> String {
       </DiskConfiguration>
       <ImageInstall>
         <OSImage>
-          <InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo>
-          <InstallFrom><MetaData wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State"><Key>/IMAGE/NAME</Key><Value>{edition}</Value></MetaData></InstallFrom>
+          <InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo>{install_from}
         </OSImage>
       </ImageInstall>
       {user_data}
@@ -305,7 +312,7 @@ fn answer_file(answers: &Answers, express: bool) -> String {
       <RunSynchronous>
         <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
           <Order>1</Order>
-          {network}
+          <Path>{BYPASS_NRO}</Path>
         </RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
           <Order>2</Order>
@@ -328,7 +335,6 @@ fn answer_file(answers: &Answers, express: bool) -> String {
 "#,
         international = international_core(answers.ui_language),
         oobe_international = oobe_international_core(answers.ui_language),
-        edition = escape(answers.edition),
         computer = escape(answers.computer_name),
     )
 }

@@ -729,7 +729,7 @@ fn agent_auto_routes_kosm_bus_ready_windows_webdav_live_disc_and_manual_linux_is
     let _sub = agent.subscribe(tx);
 
     // 1. Kosm-Bus-ready Windows 11 with WebDAV share auto-starts on guesthouse-vmm, emits
-    //    --net-guestfwd + --net-helper-sock + NVMe stick --disk-spec, and handles live Op::Disc via SCM_RIGHTS.
+    //    --net-guestfwd + --net-helper-sock + --usb-stick, and handles live Op::Disc via SCM_RIGHTS.
     let r: serde_json::Value =
         serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"start","machine":"win-ready"}"#)).unwrap();
     assert_eq!(r["ok"], true, "{r}");
@@ -747,12 +747,12 @@ fn agent_auto_routes_kosm_bus_ready_windows_webdav_live_disc_and_manual_linux_is
         "missing WebDAV --net-guestfwd {expected_fwd} in {win_args:?}"
     );
     assert!(
-        win_args.windows(2).any(|w| {
-            w[0] == "--disk-spec"
-                && w[1].contains(r#""controller":"nvme""#)
-                && w[1].contains(r#""serial":"stick""#)
-        }),
-        "missing NVMe stick --disk-spec in {win_args:?}"
+        win_args.windows(2).any(|w| w[0] == "--usb-stick" && w[1].ends_with("stick.img")),
+        "missing --usb-stick in {win_args:?}"
+    );
+    assert!(
+        !win_args.iter().any(|a| a == "--disk-spec"),
+        "Windows stick must not use --disk-spec in {win_args:?}"
     );
 
     let insert_req = serde_json::json!({
