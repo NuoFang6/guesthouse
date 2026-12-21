@@ -10,7 +10,7 @@
 //!
 //! The graphics driver comes as a package (`driver::LINUX`) on a small disk labelled `RUXN`, as
 //! the Windows driver does. The answers put a service into the installed system that installs it
-//! from that disk when it is there, once for each version (`DRIVER_SERVICE`, `DRIVER_RUNNER`).
+//! from that disk when it is there, once for each version (`DRIVER_RULES`, `DRIVER_SERVICE`, `DRIVER_RUNNER`).
 //! When the package cannot be fetched, the driver step says why (`driver_download_failed`), fetches
 //! again on Try Again, and offers to open Ubuntu without it.
 
@@ -56,9 +56,10 @@ pub fn account_file(account: &str, password: &str) -> String {
 /// What the guest says about the driver and its first start: the same words as Windows'.
 pub use super::windows::marker;
 
-/// The answer disc's two files that the installed system gets, by their names on the disc.
+/// The answer disc's files that the installed system gets, by their names on the disc.
 pub const DRIVER_SERVICE_FILE: &str = "guesthouse-driver.service";
 pub const DRIVER_RUNNER_FILE: &str = "guesthouse-driver.sh";
+pub const DRIVER_RULES_FILE: &str = "90-guesthouse-driver.rules";
 pub const SHARE_SERVICE_FILE: &str = "guesthouse-share.service";
 pub const SHARE_RUNNER_FILE: &str = "guesthouse-share.sh";
 pub use crate::guest_channel::scripts::{
@@ -72,7 +73,16 @@ pub const SHARE_SERVICE: &str = include_str!("guesthouse-share.service");
 /// the mount tag in `fw_cfg` (`launch::SHARE_FILE`), even when both devices are present.
 pub const SHARE_RUNNER: &str = include_str!("guesthouse-share.sh");
 
-/// The service that installs the driver from its disk when the system starts.
+/// The Mac presents the Linux driver disk as virtio-blk with serial "stick". After udev
+/// identifies the volume, give it its own link (another disk can have the same label) and
+/// start the service. This works even if the partition appears well after boot.
+pub const DRIVER_RULES: &str = r#"ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="vd*", \
+    ENV{ID_FS_LABEL}=="RUXN", ATTRS{serial}=="stick", \
+    SYMLINK+="guesthouse-driver", TAG+="systemd", ENV{SYSTEMD_WANTS}+="guesthouse-driver.service"
+"#;
+
+/// Only the driver disk pulls in this service and its network dependency. Stay active
+/// through further change events for the same disk during this boot.
 pub const DRIVER_SERVICE: &str = "\
 [Unit]
 Description=Guesthouse graphics driver, from the disk labelled RUXN
@@ -81,11 +91,9 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+RemainAfterExit=yes
 ExecStart=/bin/sh /usr/local/sbin/guesthouse-driver
 TimeoutStartSec=30min
-
-[Install]
-WantedBy=multi-user.target
 ";
 
 /// What the service runs: the package copied off its disk, its `install.sh` run as root (which
@@ -100,18 +108,12 @@ WantedBy=multi-user.target
 pub const DRIVER_RUNNER: &str = r#"#!/bin/sh
 # Guesthouse: installs the graphics driver from the disk labelled RUXN, once for each version,
 # or again for each request the Mac puts on the disk.
-disk=/dev/disk/by-label/RUXN
+disk=/dev/guesthouse-driver
+[ -e "$disk" ] || exit 0
 mnt=/run/guesthouse-driver
 state=/var/lib/guesthouse
 manifest=guesthouse-linux-driver-latest.json
 say() { echo "guesthouse: $*" > /dev/ttyAMA0; }
-# The disk may still be on its way while the system starts.
-tries=0
-while [ ! -e "$disk" ]; do
-    tries=$((tries + 1))
-    [ "$tries" -gt 20 ] && exit 0
-    sleep 1
-done
 mkdir -p "$mnt" "$state"
 if ! mount -o ro "$disk" "$mnt"; then
     say "driver failed mount"
@@ -354,7 +356,7 @@ autoinstall:
     - 'curtin in-target --target=/target -- sh -c \"chpasswd < /root/{account_file} && rm -f /root/{account_file}\"'
     - install -D -m 0755 /run/guesthouse-answers/{runner} /target/usr/local/sbin/guesthouse-driver
     - install -D -m 0644 /run/guesthouse-answers/{service} /target/etc/systemd/system/{service}
-    - curtin in-target --target=/target -- systemctl enable {service}
+    - install -D -m 0644 /run/guesthouse-answers/{rules} /target/etc/udev/rules.d/{rules}
     - install -D -m 0755 /run/guesthouse-answers/{share_runner} /target/usr/local/sbin/guesthouse-share
     - install -D -m 0644 /run/guesthouse-answers/{share_service} /target/etc/systemd/system/{share_service}
     - curtin in-target --target=/target -- systemctl enable {share_service}
@@ -372,6 +374,7 @@ autoinstall:
         finished = FINISHED,
         runner = DRIVER_RUNNER_FILE,
         service = DRIVER_SERVICE_FILE,
+        rules = DRIVER_RULES_FILE,
         share_runner = SHARE_RUNNER_FILE,
         share_service = SHARE_SERVICE_FILE,
         agent_runner = AGENT_RUNNER_FILE,

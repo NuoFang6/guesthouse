@@ -96,17 +96,30 @@ fn the_installer_runs_with_no_questions_and_its_console_on_the_screen() {
 #[test]
 fn the_answers_put_the_drivers_service_into_the_installed_system_before_saying_finished() {
     let text = user_data("nick", "guesthouse", "Europe/Berlin", Desktop::Weston, None);
-    let enable = text.find(&format!("systemctl enable {DRIVER_SERVICE_FILE}")).unwrap();
+    let service = text.find(&format!("/target/etc/systemd/system/{DRIVER_SERVICE_FILE}")).unwrap();
+    let rule = text.find(&format!("/target/etc/udev/rules.d/{DRIVER_RULES_FILE}")).unwrap();
     assert!(text.contains("mount -o ro LABEL=CIDATA"));
     assert!(text.contains("/target/usr/local/sbin/guesthouse-driver"));
-    assert!(enable < text.find(&format!("echo {FINISHED}")).unwrap());
+    assert!(service < rule && rule < text.find(&format!("echo {FINISHED}")).unwrap());
+}
+
+#[test]
+fn only_the_driver_volume_asks_systemd_for_the_network_and_the_runner() {
+    assert!(DRIVER_RULES.contains(r#"ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="vd*""#));
+    assert!(DRIVER_RULES.contains(&format!(r#"ENV{{ID_FS_LABEL}}=="{}""#, crate::install::stick::LABEL)));
+    assert!(DRIVER_RULES.contains(r#"ATTRS{serial}=="stick""#));
+    assert!(DRIVER_RULES.contains(r#"SYMLINK+="guesthouse-driver", TAG+="systemd""#));
+    assert!(DRIVER_RULES.contains(&format!(r#"ENV{{SYSTEMD_WANTS}}+="{DRIVER_SERVICE_FILE}""#)));
+    assert!(!DRIVER_SERVICE.contains("WantedBy="));
+    assert!(DRIVER_SERVICE.contains("Wants=network-online.target\nAfter=network-online.target"));
+    assert!(DRIVER_SERVICE.contains("Type=oneshot\nRemainAfterExit=yes"));
+    assert!(DRIVER_SERVICE.contains("TimeoutStartSec=30min"));
 }
 
 #[test]
 fn the_drivers_service_runs_install_sh_from_the_ruxn_disk_once_a_version() {
     assert!(DRIVER_SERVICE.contains("ExecStart=/bin/sh /usr/local/sbin/guesthouse-driver"));
-    assert!(DRIVER_SERVICE.contains("WantedBy=multi-user.target"));
-    assert!(DRIVER_RUNNER.contains("/dev/disk/by-label/RUXN"));
+    assert!(DRIVER_RUNNER.contains("disk=/dev/guesthouse-driver"));
     assert!(DRIVER_RUNNER.contains("sh ./install.sh"));
     assert!(DRIVER_RUNNER.contains(crate::install::driver::LINUX.manifest));
     assert!(DRIVER_RUNNER.contains("driver-version"));
@@ -114,6 +127,68 @@ fn the_drivers_service_runs_install_sh_from_the_ruxn_disk_once_a_version() {
     assert!(DRIVER_RUNNER.contains("systemctl --no-block reboot"));
     assert!(DRIVER_RUNNER.contains("systemctl --no-block poweroff"));
     assert!(DRIVER_RUNNER.contains(&format!("{} exit-", "driver failed")));
+}
+
+/// Run the actual guest script with private devices and state. A sleep fails the test
+/// immediately, and only the stand-in volume's files can be mounted.
+fn run_driver(root: &std::path::Path) -> String {
+    let runner = DRIVER_RUNNER
+        .replace("/dev/guesthouse-driver", "./dev/guesthouse-driver")
+        .replace("/dev/disk/", "./dev/disk/")
+        .replace("/run/guesthouse-driver", "./run/guesthouse-driver")
+        .replace("/var/lib/guesthouse", "./var/lib/guesthouse")
+        .replace(" > /dev/ttyAMA0", "");
+    let stubs = r#"
+sleep() { exit 99; }
+mount() { [ "$1 $2" = "-o ro" ] && cp -R "$3/." "$4/"; }
+umount() { :; }
+systemctl() { echo "systemctl $*"; }
+"#;
+    let out = std::process::Command::new("/bin/sh")
+        .current_dir(root)
+        .arg("-c")
+        .arg(format!("{stubs}\n{runner}"))
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn no_driver_disk_means_no_wait_or_mount_even_with_an_unrelated_ruxn_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert_eq!(run_driver(root), "");
+    std::fs::create_dir_all(root.join("dev/disk/by-label/RUXN")).unwrap();
+    assert_eq!(run_driver(root), "");
+    assert!(!root.join("run").exists() && !root.join("var").exists());
+}
+
+#[test]
+fn a_late_driver_volume_installs_once_and_each_new_request_runs_once() {
+    use crate::driver_update::carrier;
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let volume = root.join("dev/vdc1");
+    fs::create_dir_all(&volume).unwrap();
+    fs::write(volume.join(crate::install::driver::LINUX.manifest), r#"{"version":"0.1.7"}"#).unwrap();
+    fs::write(volume.join("install.sh"), "echo installed\n").unwrap();
+    assert_eq!(run_driver(root), "");
+
+    // udev has now probed the partition, published the link and requested the service.
+    std::os::unix::fs::symlink("vdc1", root.join("dev/guesthouse-driver")).unwrap();
+    let started = "guesthouse: start task 1\n";
+    let installed =
+        format!("{started}installed\nguesthouse: graphics-driver ok 0.1.7\nsystemctl --no-block reboot\n");
+    assert_eq!(run_driver(root), installed);
+    assert_eq!(run_driver(root), started);
+    for request in ["1-reinstall", "2-update"] {
+        fs::write(volume.join(carrier::RUN_FILE), carrier::text(request, &[]).unwrap()).unwrap();
+        assert_eq!(run_driver(root), installed);
+        assert_eq!(run_driver(root), started);
+    }
 }
 
 #[test]

@@ -176,7 +176,7 @@ echo "setup: $(date -u '+%Y-%m-%d %H:%M:%S') for $account, desktop $desktop, key
 chpasswd < "$here/@ACCOUNT_FILE@" || fail password
 install -D -m 0755 "$here/@RUNNER@" /usr/local/sbin/guesthouse-driver || fail service
 install -D -m 0644 "$here/@SERVICE@" /etc/systemd/system/@SERVICE@ || fail service
-systemctl enable @SERVICE@ || fail service
+install -D -m 0644 "$here/@DRIVER_RULES@" /etc/udev/rules.d/@DRIVER_RULES@ || fail service
 install -D -m 0755 "$here/@SHARE_RUNNER@" /usr/local/sbin/guesthouse-share || fail service
 install -D -m 0644 "$here/@SHARE_SERVICE@" /etc/systemd/system/@SHARE_SERVICE@ || fail service
 systemctl enable @SHARE_SERVICE@ || fail service
@@ -225,6 +225,7 @@ pub(super) fn fill(script: &str) -> String {
         .replace("@ACCOUNT_FILE@", ACCOUNT_FILE)
         .replace("@RUNNER@", super::ubuntu::DRIVER_RUNNER_FILE)
         .replace("@SERVICE@", super::ubuntu::DRIVER_SERVICE_FILE)
+        .replace("@DRIVER_RULES@", super::ubuntu::DRIVER_RULES_FILE)
         .replace("@SHARE_RUNNER@", super::ubuntu::SHARE_RUNNER_FILE)
         .replace("@SHARE_SERVICE@", super::ubuntu::SHARE_SERVICE_FILE)
         .replace("@AGENT_RUNNER@", super::ubuntu::AGENT_RUNNER_FILE)
