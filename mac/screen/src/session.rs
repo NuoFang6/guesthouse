@@ -22,11 +22,11 @@ use crate::ffi::{
 use crate::input_bridge::{FastInputPath, InputConn, InputState};
 mod apps;
 mod callbacks;
+use crate::pipeline::metal::MetalState;
 use crate::pipeline::pacing::{Intervals, Presentations, write_display_jsonl};
 use crate::pipeline::{
-    CommitLatencyStats, FrameSlotRing, FrameSlotToken, FrameSync, GpuSlotTracker, MetalPresentConfig,
-    MetalPresentMailbox, PendingMetalFrame, PresentLatencyStats, PresentRoute, RouteOverride, SurfaceFormat,
-    Timebase, select_present_route_for_mode,
+    CommitLatencyStats, FrameSlotRing, FrameSlotToken, FrameSync, MetalPresentConfig, PendingMetalFrame,
+    PresentLatencyStats, PresentRoute, RouteOverride, SurfaceFormat, Timebase, select_present_route_for_mode,
 };
 use crate::resources::{self, ResourceMonitor};
 use crate::sizing::{ScreenPrefs, WantedScreen};
@@ -43,15 +43,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
-#[derive(Default)]
-struct MetalState {
-    mailbox: MetalPresentMailbox,
-    gpu_slots: GpuSlotTracker,
-    active_generation: u32,
-    redraw: bool,
-    stop: bool,
-}
 
 struct FrameState {
     slots: Vec<IOSurfaceRef>,
@@ -308,6 +299,11 @@ impl ScreenSession {
         }
     }
 
+    /// Nobody can see the machine's window. App windows are other windows, so with them it draws.
+    fn covered(&self) -> bool {
+        !self.visible.load(Ordering::Acquire) && !self.apps.load(Ordering::Acquire)
+    }
+
     fn present_loop(self: &Arc<Self>) {
         let (lock, cv) = &*self.metal;
         loop {
@@ -317,26 +313,8 @@ impl ScreenSession {
                     if m.stop || self.stopping.load(Ordering::Acquire) {
                         return;
                     }
-                    let redraw = std::mem::take(&mut m.redraw);
-                    let pending = m.mailbox.take_next();
-                    let replay = pending.is_none();
-                    let next = pending.or_else(|| {
-                        let token = m.gpu_slots.shown?;
-                        redraw.then_some(PendingMetalFrame {
-                            token,
-                            host_time: 0,
-                            signal_value: 0,
-                            stream: 0,
-                            sequence: 0,
-                        })
-                    });
-                    if let Some(frame) = next {
-                        if frame.token.generation != m.active_generation {
-                            continue;
-                        }
-                        m.gpu_slots.begin_presenting(frame.token);
-                        m.gpu_slots.add_gpu_read(frame.token);
-                        break (frame, replay);
+                    if let Some(next) = m.next_frame(self.covered()) {
+                        break next;
                     }
                     m = cv.wait(m).unwrap();
                 }
@@ -369,7 +347,12 @@ impl ScreenSession {
             }
             {
                 let mut m = lock.lock().unwrap();
-                for r in m.gpu_slots.finish_presenting(step.token, ok) {
+                let kept = !ok && !replay && m.keep_undrawn(step, self.covered());
+                let done = m.gpu_slots.finish_presenting(step.token, ok);
+                if kept {
+                    continue;
+                }
+                for r in done {
                     self.release_slot(r.generation, r.slot);
                 }
             }
@@ -475,6 +458,12 @@ impl ScreenSession {
         }
         self.detach_layer(&mut f);
         let mut m = self.metal.0.lock().unwrap();
+        // Nothing would draw it while covered, and the new reader is sent the newest frame again.
+        if self.covered()
+            && let Some(old) = m.mailbox.clear_pending()
+        {
+            self.release_slot(old.generation, old.slot);
+        }
         if f.ring.held_count() > 0 || m.mailbox.has_pending() || m.gpu_slots.reading() {
             self.schedule_recheck(&mut f);
             return;

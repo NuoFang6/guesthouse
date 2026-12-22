@@ -242,6 +242,8 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
                 s.metal.1.notify_one();
             }
         } else {
+            // A frame the Metal route kept while covered is older than this one.
+            extra_releases.extend(s.metal.0.lock().unwrap().mailbox.clear_pending());
             // While occluded, leave the current contents alone. Keep only the
             // latest completed replacement, including on an idle desktop.
             let outcome = f.ring.arrived(token, s.visible.load(Ordering::Acquire));
@@ -281,14 +283,17 @@ fn show_layer(s: &ScreenSession, f: &mut FrameState, present: FrameSlotToken) ->
 pub unsafe extern "C" fn cb_visible(ctx: *mut c_void, visible: bool) {
     let Some(s) = (unsafe { weak_session(ctx) }) else { return };
     s.visible.store(visible, Ordering::Release);
+    if !visible {
+        s.metal.0.lock().unwrap().was_covered = true;
+    }
     if visible && !s.stopping.load(Ordering::Acquire) {
         unsafe {
-            crate::ffi::dispatch_async_f(s.frames_queue, Arc::into_raw(s).cast_mut().cast(), cb_resume_layer)
+            crate::ffi::dispatch_async_f(s.frames_queue, Arc::into_raw(s).cast_mut().cast(), cb_resume)
         };
     }
 }
 
-unsafe extern "C" fn cb_resume_layer(ctx: *mut c_void) {
+unsafe extern "C" fn cb_resume(ctx: *mut c_void) {
     let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
     if s.stopping.load(Ordering::Acquire) || !s.visible.load(Ordering::Acquire) {
         return;
@@ -296,6 +301,12 @@ unsafe extern "C" fn cb_resume_layer(ctx: *mut c_void) {
     let mut f = s.frames.lock().unwrap();
     let (next, released) = f.ring.refresh();
     debug_assert!(released.is_empty()); // retire() always took the previous contents
+    {
+        // Wake the Metal thread, which slept while covered. It must not draw over a layer's picture.
+        let mut m = s.metal.0.lock().unwrap();
+        m.uncover(f.ring.shown.is_none());
+        s.metal.1.notify_one();
+    }
     let Some(next) = next else { return };
     let first = show_layer(&s, &mut f, next);
     f.ring.retire(false, Instant::now());
