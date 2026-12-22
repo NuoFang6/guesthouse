@@ -299,54 +299,50 @@ pub(crate) struct LinuxSignalWatcher {
 }
 
 impl LinuxSignalWatcher {
-    pub(crate) fn install(coord: Arc<KvmVmCoordinator>) -> Option<Self> {
-        let (read_fd, write_fd) = create_nonblocking_pipe().ok()?;
-        let poller = EventPoller::new().ok()?;
+    pub(crate) fn install(coord: Arc<KvmVmCoordinator>) -> std::io::Result<Self> {
+        let (read_fd, write_fd) = create_nonblocking_pipe()?;
+        let poller = EventPoller::new()?;
         let read_raw = read_fd.as_raw_fd();
-        poller.register(read_raw, read_raw as u64, true, false).ok()?;
+        poller.register(read_raw, read_raw as u64, true, false)?;
 
-        let thread = thread::Builder::new()
-            .name("signal-watch".into())
-            .spawn(move || {
-                let mut events = [PollEvent::default(); 4];
-                let mut buf = [0u8; 16];
-                'outer: loop {
-                    match poller.wait(&mut events, None) {
-                        Ok(0) => continue,
-                        Ok(_) => {}
-                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                        Err(_) => break,
+        let thread = thread::Builder::new().name("signal-watch".into()).spawn(move || {
+            let mut events = [PollEvent::default(); 4];
+            let mut buf = [0u8; 16];
+            'outer: loop {
+                match poller.wait(&mut events, None) {
+                    Ok(0) => continue,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+                loop {
+                    // SAFETY: `read_fd` is a valid owned non-blocking pipe read end.
+                    let n = unsafe { libc::read(read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if err.kind() == ErrorKind::WouldBlock {
+                            break;
+                        }
+                        break 'outer;
                     }
-                    loop {
-                        // SAFETY: `read_fd` is a valid owned non-blocking pipe read end.
-                        let n =
-                            unsafe { libc::read(read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-                        if n < 0 {
-                            let err = std::io::Error::last_os_error();
-                            if err.kind() == ErrorKind::Interrupted {
-                                continue;
-                            }
-                            if err.kind() == ErrorKind::WouldBlock {
-                                break;
-                            }
+                    if n == 0 {
+                        break 'outer;
+                    }
+                    for &b in &buf[..n as usize] {
+                        if b == 2 {
                             break 'outer;
                         }
-                        if n == 0 {
+                        if b == 1 {
+                            coord.request_shutdown(ExitReason::Quit);
                             break 'outer;
-                        }
-                        for &b in &buf[..n as usize] {
-                            if b == 2 {
-                                break 'outer;
-                            }
-                            if b == 1 {
-                                coord.request_shutdown(ExitReason::Quit);
-                                break 'outer;
-                            }
                         }
                     }
                 }
-            })
-            .ok()?;
+            }
+        })?;
 
         // Publish pipe fd and install handlers strictly AFTER thread spawn succeeds.
         LINUX_SIGNAL_PIPE_WR.store(write_fd.as_raw_fd(), Ordering::Release);
@@ -360,7 +356,7 @@ impl LinuxSignalWatcher {
             libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
         }
 
-        Some(Self { write_fd, thread: Some(thread) })
+        Ok(Self { write_fd, thread: Some(thread) })
     }
 }
 

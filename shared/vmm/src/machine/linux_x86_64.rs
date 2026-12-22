@@ -834,7 +834,11 @@ impl Machine {
                 return Err(e);
             }
         };
-        let sig_guard = LinuxSignalWatcher::install(Arc::clone(vcpus.coordinator()));
+        let sig_guard = LinuxSignalWatcher::install(Arc::clone(vcpus.coordinator()))
+            .inspect_err(|err| {
+                eprintln!("guesthouse-vmm: a SIGTERM will end the VM without its last saves: {err}");
+            })
+            .ok();
 
         // 12. Release vCPUs (with routing, resamplers, and workers live) and block until exit,
         //     carrying out resets on this thread in between.
