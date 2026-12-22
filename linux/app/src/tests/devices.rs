@@ -308,6 +308,9 @@ fn the_apps_tab_follows_the_switch_and_the_machine() {
     assert_eq!(app.jobs.whats(), ["log apps page"]);
     act(&mut app, devices(DevicesAction::LookAtApps));
     assert!(area(&app, 0).apps.unwrap().looking);
+    // Started before the switch was on, it has no way in, which is no reason to say it has no programs.
+    app.areas.devices.apps.shown.as_mut().unwrap().forward = Some(false);
+    assert_eq!(area(&app, 0).apps.unwrap().message, Some(page::restart_and_none("Windows 11")));
 }
 
 #[test]
