@@ -147,11 +147,11 @@ fn deps(stage2: Arc<FakeStage2Mapper>, irq: Arc<FakeIrqSink>) -> Arm64KvmPlatfor
 }
 
 #[test]
-fn planner_rejects_explicit_hyperv_until_the_arm64_loop_supports_it() {
+fn planner_rejects_explicit_hyperv() {
     let mut cfg = firmware_config(Path::new("/test"));
     cfg.hyperv = HypervMode::On;
     let err = plan_arm64_kvm_platform(&cfg, 48, 4096).unwrap_err();
-    assert!(err.contains("--hyperv on") && err.contains("ARM64 KVM"), "{err}");
+    assert!(err.contains("--hyperv on") && err.contains("ARM64"), "{err}");
     for mode in [HypervMode::Auto, HypervMode::Off] {
         cfg.hyperv = mode;
         let plan = plan_arm64_kvm_platform(&cfg, 48, 4096).unwrap();

@@ -501,7 +501,7 @@ pub fn assemble_arm64_kvm_platform(
         config.win_size = cfg.nvfwd_win_bytes();
         let dev =
             NvfwdProxyPci::connect_deferred(config, mem.clone(), irqs.for_device(bdf), deps.stage2.clone())
-                .map_err(|e| format!("connect nvfwd: {e}"))?;
+                .map_err(|e| format!("connect --nvfwd-sock {}: {e}", sock.display()))?;
         pci_bus.add_device(dev.clone())?;
         Some(dev)
     } else {
@@ -513,7 +513,7 @@ pub fn assemble_arm64_kvm_platform(
         config.width = cfg.virgl_width;
         config.height = cfg.virgl_height;
         let dev = VirtioGpuDevice::connect_deferred(config, mem.clone(), deps.stage2.clone())
-            .map_err(|e| format!("connect virgl: {e}"))?;
+            .map_err(|e| format!("connect --virgl-sock {}: {e}", sock.display()))?;
         add_virtio(bdf, dev.clone())?;
         Some(dev)
     } else {

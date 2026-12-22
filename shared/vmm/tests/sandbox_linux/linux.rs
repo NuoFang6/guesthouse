@@ -207,7 +207,7 @@ pub(super) fn main() {
         run_subprocess(&exe, "kosm_bus_deferred_enter_strict", dir7.path(), None);
     }
 
-    // Subprocess 8: Wave 3 GPU-PV `MAP_FIXED` DMA-BUF overlay + `recvmsg(MSG_CMSG_CLOEXEC)`
+    // Subprocess 8: GPU-PV `MAP_FIXED` DMA-BUF overlay + `recvmsg(MSG_CMSG_CLOEXEC)`
     // `SCM_RIGHTS` reception inside live `vmm_strict`, while `PROT_EXEC`, GPU devices,
     // `/etc/passwd`, new sockets, and DRM/NVIDIA ioctls all fail closed.
     let dir8 = tempfile::tempdir().expect("tempdir");
@@ -218,21 +218,21 @@ pub(super) fn main() {
         None,
     );
 
-    // Subprocess 9: Wave 3 deferred `VmbusBridge` + `HvTimeSync` + GPU-PV channels preserve
+    // Subprocess 9: Deferred `VmbusBridge` + `HvTimeSync` + GPU-PV channels preserve
     // single-threaded pre-jail invariant (`only_thread() == Ok(true)`), then start workers
     // and shut down cleanly inside live `vmm_strict`.
     let dir9 = tempfile::tempdir().expect("tempdir");
     run_subprocess(&exe, "vmm_strict_vmbus_deferred_start_workers", dir9.path(), None);
 
-    // Subprocess 10: Wave 4 `nvfwd_worker_confinement` (Landlock + `filters::nvfwd_worker(false)`).
+    // Subprocess 10: `nvfwd_worker_confinement` (Landlock + `filters::nvfwd_worker(false)`).
     let dir10 = tempfile::tempdir().expect("tempdir");
     run_subprocess(&exe, "nvfwd_worker_confinement", dir10.path(), None);
 
-    // Subprocess 10b: Wave 4 Polish `nvfwd_sensord_confinement` (Landlock + `filters::nvfwd_sensord()`).
+    // Subprocess 10b: `nvfwd_sensord_confinement` (Landlock + `filters::nvfwd_sensord()`).
     let dir10b = tempfile::tempdir().expect("tempdir");
     run_subprocess(&exe, "nvfwd_sensord_confinement", dir10b.path(), None);
 
-    // Subprocess 11: Wave 4 `virgl_worker_confinement` (Landlock + `filters::virgl_worker(true)`).
+    // Subprocess 11: `virgl_worker_confinement` (Landlock + `filters::virgl_worker(true)`).
     let dir11 = tempfile::tempdir().expect("tempdir");
     run_subprocess(&exe, "virgl_worker_confinement", dir11.path(), None);
 
@@ -241,12 +241,12 @@ pub(super) fn main() {
     let dir11a = tempfile::tempdir().expect("tempdir");
     run_subprocess(&exe, "virgl_worker_native_confinement", dir11a.path(), None);
 
-    // Subprocess 11b: Wave 4 Polish `virgl_worker_software_confinement`
+    // Subprocess 11b: `virgl_worker_software_confinement`
     // (zero-grant Landlock + strict W^X `filters::virgl_worker_software()`).
     let dir11b = tempfile::tempdir().expect("tempdir");
     run_subprocess(&exe, "virgl_worker_software_confinement", dir11b.path(), None);
 
-    // Subprocess 12: Wave 4 `vmm_strict_gpu_worker_deferred_start_workers` — proves deferred
+    // Subprocess 12: `vmm_strict_gpu_worker_deferred_start_workers` — proves deferred
     // `NvfwdProxyPci` and `VirtioGpuDevice` keep `only_thread() == Ok(true)`, enter `vmm_strict`,
     // start workers cleanly, and keep GPU device paths & ioctls denied with EPERM inside VMM.
     let dir12 = tempfile::tempdir().expect("tempdir");

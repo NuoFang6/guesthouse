@@ -22,7 +22,7 @@ pub fn plan_arm64_kvm_platform(
     host_page_size: usize,
 ) -> Result<Arm64KvmPlatformPlan, String> {
     if cfg.hyperv == HypervMode::On {
-        return Err("--hyperv on is not yet supported by the ARM64 KVM machine loop (M8 spike only)".into());
+        return Err("--hyperv on needs an x86-64 host, this one is ARM64".into());
     }
     let firmware = !cfg.code_path.as_os_str().is_empty();
     if cfg.code_path.as_os_str().is_empty() != cfg.vars_path.as_os_str().is_empty() {

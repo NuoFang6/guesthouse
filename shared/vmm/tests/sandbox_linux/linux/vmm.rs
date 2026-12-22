@@ -468,7 +468,7 @@ pub(super) fn vmm_strict_permits_gpupv_map_fixed_and_scm_rights_while_denying_gp
         assert_eperm(&io::Error::last_os_error(), &format!("ioctl({name})"));
     }
 
-    // Contrast check: Wave 3 KVM Hyper-V ioctls (`KVM_HYPERV_EVENTFD`, `KVM_SET_GSI_ROUTING`,
+    // Contrast check: KVM Hyper-V ioctls (`KVM_HYPERV_EVENTFD`, `KVM_SET_GSI_ROUTING`,
     // `KVM_IRQFD`) pass seccomp and reach the kernel (returning ENOTTY, not EPERM, on a memfd).
     for (name, cmd) in [
         ("KVM_HYPERV_EVENTFD", KVM_HYPERV_EVENTFD),
