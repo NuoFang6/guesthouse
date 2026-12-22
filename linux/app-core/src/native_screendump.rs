@@ -194,6 +194,27 @@ pub(crate) mod tests {
         assert!(!file.exists() && !scratch.path("dump.ppm.part").exists());
     }
 
+    /// A memfd that was never written to is as large as it says, and takes nothing.
+    #[test]
+    fn a_picture_larger_than_any_screen_is_not_read() {
+        let scratch = Scratch::new();
+        let listener = FrameListener::bind(&scratch.path(SOCKET_NAME)).unwrap();
+        let screen = thread::spawn(move || {
+            let viewer = listener.accept().unwrap();
+            viewer.receive().unwrap();
+            let (width, height) = (16_384, 16_384);
+            let size = u64::from(width) * 4 * u64::from(height);
+            let slot = File::from(sized_buffer("slot", size).unwrap());
+            viewer.send(&Message::Ring(Ring { generation: 1, slots: 1, size }), &[slot.as_fd()]).unwrap();
+            let descriptor = descriptor(width, height, width * 4);
+            let frame = Frame { generation: 1, slot: 0, sequence: 1, descriptor };
+            viewer.send(&Message::Frame(frame), &[]).unwrap();
+            while viewer.receive().is_ok() {}
+        });
+        assert!(write(scratch.root(), &scratch.path("dump.ppm")).is_err());
+        screen.join().unwrap();
+    }
+
     #[test]
     fn numbers_that_do_not_fit_what_was_shared_make_no_picture() {
         let scratch = Scratch::new();
