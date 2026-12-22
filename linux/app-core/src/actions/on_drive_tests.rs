@@ -50,11 +50,12 @@ impl Windows {
         } else if script == RESTART_SCRIPT {
             OpenOptions::new().append(true).open(&self.serial).unwrap().write_all(BOOT_LINE).unwrap();
             say("restart", "restarting")
-        } else if script.contains("function Set-GuestFolder") {
+        } else if script.contains("function Protect-Folder") {
             let alone = script.starts_with(ALSO_STARTS_PC) && !script.contains("function Move-LeftPassword");
             say(if alone { "own folders" } else { "folders and sign-in" }, "")
-        } else if script.starts_with("$files = @{") {
-            say("own tools", "tools current")
+        } else if script.contains("function Test-LivesInOld") {
+            let alone = script.starts_with(ALSO_STARTS_PC);
+            say(if alone { "own tools" } else { "tools and the older folder" }, "tools current")
         } else if let Some(sent) = script.strip_prefix("[IO.File]::WriteAllBytes('") {
             let path = sent.split('\'').next().unwrap();
             let own = PLACES.iter().find_map(|place| path.strip_prefix(place));

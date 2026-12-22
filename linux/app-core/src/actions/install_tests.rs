@@ -256,8 +256,8 @@ fn the_answer_disc_holds_this_machines_token_and_is_private() {
     }
     let token = fs::read_to_string(vm.token_file(&context)).unwrap();
     assert_eq!(String::from_utf8_lossy(&on_disc(&path, "/token.txt")).trim(), token.trim());
-    let rights = String::from_utf8_lossy(&on_disc(&path, "/guest-rights.ps1")).into_owned();
-    assert_eq!(rights, "keep the folder", "setup runs it as it is, for any account");
+    let rights = on_disc(&path, "/guest-rights.ps1");
+    assert!(rights == b"keep the folder", "with nothing filled in, as setup runs it for any account");
     assert!(!vm.folder(&context).join("answer-disc.new").exists(), "the files for the disc are gone");
 }
 
@@ -275,16 +275,17 @@ fn the_answer_disc_always_has_the_tools_setup_and_setup_runs_it_signed_or_not() 
         !String::from_utf8_lossy(&listing).contains(DISPLAY_DRIVER_OFF),
         "an NVIDIA machine's setup puts the driver in"
     );
-    // The disc's setup.ps1 runs it whatever its signature, only logs that, and has no other way.
+    // The disc's setup.ps1 knows both by these names, and has no other way to put the tools in. What it
+    // does with them is guest/scripts' to test (install_disc.rs).
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let setup_ps1 = fs::read_to_string(repo.join("guest/windows/setup.ps1")).unwrap();
     assert!(setup_ps1.contains(&format!("'{}'", super::guest_tools::TOOLS_SETUP)));
     assert!(setup_ps1.contains(&format!("'{DISPLAY_DRIVER_OFF}'")));
     assert!(!setup_ps1.contains("guest-tools.ps1"), "no scripts in its place");
-    assert!(setup_ps1.contains("not validly signed ($($signature.Status)), and runs all the same"));
     let tools_setup = fs::read_to_string(repo.join("guest/windows-tools/setup.ps1")).unwrap();
-    assert!(setup_ps1.contains("$env:GUESTHOUSE_DISPLAY_DRIVER = 'off'"));
-    assert!(tools_setup.contains("$env:GUESTHOUSE_DISPLAY_DRIVER -eq 'off'"));
+    for script in [&setup_ps1, &tools_setup] {
+        assert!(script.contains("$env:GUESTHOUSE_DISPLAY_DRIVER"), "one sets it and the other reads it");
+    }
     // A setup that fails is what the check after the install says first.
     let check = fs::read_to_string(repo.join("guest/windows/check.ps1")).unwrap();
     assert!(setup_ps1.contains("'tools-setup.txt'") && check.contains(r"Guesthouse\tools-setup.txt'"));

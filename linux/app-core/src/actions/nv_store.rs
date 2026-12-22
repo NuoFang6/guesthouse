@@ -70,17 +70,16 @@ pub(super) fn driver_disc_for_start(task: &Task) -> Option<PathBuf> {
 /// file it writes has only this run's lines. The boot task goes in beside it, if it isn't there. A
 /// Windows on a drive of this PC is given none, and one an earlier version left there goes.
 fn launch_script(version: &str, on_drive: bool) -> String {
-    let (script, status) = (in_program(SCRIPT), in_data(STATUS));
-    let arguments = |status: &str, version: &str| {
-        let version = if version.is_empty() { String::new() } else { format!(" -Version {version}") };
-        format!("-NoProfile -ExecutionPolicy Bypass -File \"{script}\"{version} -Status {status}")
-    };
-    let mut run = arguments(&status, version);
+    let status = in_data(STATUS);
+    // The program's folder has a space in its name, and the data's has none.
+    let run = format!("-NoProfile -ExecutionPolicy Bypass -File \"{}\"", in_program(SCRIPT));
+    let queue = if on_drive { NO_QUEUE } else { "" };
+    let now = format!("{run} -Version {version} -Status {status}{queue}");
     let boot_task = if on_drive {
-        run.push_str(NO_QUEUE);
         format!("Unregister-ScheduledTask -TaskName '{BOOT_TASK}' -Confirm:$false -ea 0")
     } else {
-        let boot = arguments(&in_data(BOOT_STATUS), "");
+        // A boot takes whatever version is waiting. Its own status file keeps it out of this run's.
+        let boot = format!("{run} -Status {}", in_data(BOOT_STATUS));
         format!(
             "if (-not (Get-ScheduledTask -TaskName '{BOOT_TASK}' -ea 0)) {{\n\
              $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '{boot}'\n\
@@ -92,7 +91,7 @@ fn launch_script(version: &str, on_drive: bool) -> String {
     format!(
         "Remove-Item -LiteralPath '{status}' -Force -ea 0\n\
          {boot_task}\n\
-         Start-Process -FilePath 'powershell.exe' -ArgumentList '{run}' -WindowStyle Hidden\n\
+         Start-Process -FilePath 'powershell.exe' -ArgumentList '{now}' -WindowStyle Hidden\n\
          '{LAUNCHED}'"
     )
 }
@@ -105,12 +104,12 @@ fn run_script(task: &Task, version: &str) -> Option<StoreAnswer> {
     {
         return None;
     }
-    let read = format!("Get-Content -LiteralPath '{}' -ea 0", in_data(STATUS));
+    let look = ["Get-Content -LiteralPath '", &in_data(STATUS), "' -ea 0"].concat();
     let end = task.now() + COPY_WAIT;
     let mut copying = false;
     while task.now() < end {
         task.sleep(COPY_POLL);
-        match read_answer(&task.ask_guest(&read, QUICK_SECONDS)) {
+        match read_answer(&task.ask_guest(&look, QUICK_SECONDS)) {
             None => {}
             Some(StoreAnswer::Copying) => {
                 if !copying {
@@ -177,11 +176,12 @@ pub(super) fn refresh_driver_store(task: &mut Task) -> Result<()> {
         return Ok(());
     }
     task.step(&format!("Bringing NVIDIA's driver in Windows to {}", retail_version(&version)));
-    let local = task.context.paths.guest_files().join(SCRIPT);
+    let (local, there) = (task.context.paths.guest_files().join(SCRIPT), in_program(SCRIPT));
     if !local.is_file() {
         return kept(task, "this program folder has no script to copy it");
     }
-    if !put_file(task, &local, &in_program(SCRIPT))? {
+    let arrived = put_file(task, &local, &there)?;
+    if !arrived {
         return kept(task, "the script that copies it did not reach Windows");
     }
     let mut answer = run_script(task, &version);

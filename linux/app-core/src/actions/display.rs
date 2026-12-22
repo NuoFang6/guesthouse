@@ -166,8 +166,9 @@ impl Wanted {
 const MEMORY_FRAMES_SDR: &str =
     "This screen is on another GPU than the machine's card, so Windows stays in SDR.";
 
+/// Where a file of the driver's goes in the guest.
 fn guest_file(name: &str) -> String {
-    in_program(&format!("idd\\{name}"))
+    in_program("idd\\") + name
 }
 
 /// Goes by the hardware id, as any other indirect display would have the same kind of device name.
@@ -290,8 +291,8 @@ fn install(
         return Ok(());
     }
     let folder = guest_file("").trim_end_matches('\\').to_owned();
-    let said =
-        task.ask_guest(&format!("& '{}' '{folder}'", guest_file("sign-and-install.ps1")), INSTALL_SECONDS);
+    let installer = guest_file("sign-and-install.ps1");
+    let said = task.ask_guest(&format!("& '{installer}' '{folder}'"), INSTALL_SECONDS);
     write_log(task.context, &format!("display driver: {}", said.trim()))?;
     if !went_in(&said) {
         take_out(task)?;
@@ -310,8 +311,8 @@ fn take_over(task: &Task) {
     let wanted = Wanted::of(task);
     let hz = if REFRESH_RATES.contains(&wanted.hz) { wanted.hz } else { SAFE_HZ };
     let (width, height) = (wanted.width, wanted.height);
-    let script = format!("& '{}' {width} {height} {hz}", guest_file("install-take-over.ps1"));
-    task.ask_guest(&script, TAKE_OVER_SECONDS);
+    let leave_it = guest_file("install-take-over.ps1");
+    task.ask_guest(&format!("& '{leave_it}' {width} {height} {hz}"), TAKE_OVER_SECONDS);
 }
 
 /// `package` went in, and has yet to show a picture.

@@ -343,27 +343,30 @@ fn boot(task: &mut Task) -> Result<()> {
     if ready.is_err() {
         turn_off_after_failed_start(task);
     }
-    // Windows is up and only waits for a password or PIN, so the VM stays on for someone to sign in.
-    if ready.is_ok() && task.desktop_owed {
-        task.error = [START_SIGN_IN_NOTE, &task.error].join(" ").trim().to_owned();
-    }
-    if ready.is_ok() && task.tools_behind {
-        task.error = format!("{} {}", guest_tools::NOT_UPDATED, task.error).trim().to_owned();
-    }
-    if ready.is_ok()
-        && let Some(has) = &task.tools_newer
-    {
-        task.error = [guest_tools::newer_tools_note(has).as_str(), &task.error].join(" ").trim().to_owned();
+    if ready.is_ok() {
+        tell_what_is_left(task);
     }
     ready
 }
 
-/// Updates Guesthouse's guest tools and the guest's cached driver store.
+/// What a start that worked still has to tell the user, ahead of whatever its steps had to say.
+fn tell_what_is_left(task: &mut Task) {
+    let newer = task.tools_newer.as_deref().map(guest_tools::newer_tools_note).unwrap_or_default();
+    let behind = if task.tools_behind { guest_tools::NOT_UPDATED } else { "" };
+    // Windows is up and only waits for a password or PIN, so the VM stays on for someone to sign in.
+    let sign_in = if task.desktop_owed { START_SIGN_IN_NOTE } else { "" };
+    let mut notes = vec![newer.as_str(), behind, sign_in, task.error.trim()];
+    notes.retain(|note| !note.is_empty());
+    task.error = notes.join(" ");
+}
+
+/// Brings what Guesthouse keeps in Windows to this app's version and this PC's driver: the rights on its
+/// folder first, as the rest goes into it, and the driver last, as that may restart Windows, which is
+/// only free to happen while nothing here uses the GPU.
 fn keep_guest_current(task: &mut Task) -> Result<()> {
     install::keep_guest_folder(task);
-    // A guest left with its tools is noted on the task, which the start says.
+    // A machine starts with older tools too. The task has a note of it, for the start to tell.
     let _ = guest_tools::keep_guest_tools(task);
-    // Before anything here uses the GPU, as it may restart Windows.
     nv_store::refresh_driver_store(task)
 }
 
@@ -965,6 +968,5 @@ mod automatic_ram_tests;
 mod control_pins;
 #[cfg(test)]
 mod nvapi_wrapper_tests;
-#[cfg(test)]
 #[cfg(test)]
 pub(crate) mod tests;

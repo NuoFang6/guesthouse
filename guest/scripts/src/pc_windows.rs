@@ -261,14 +261,16 @@ fn only_guesthouses_own_folders_are_looked_after() {
         let said = run(
             shell,
             &format!(
-                "$env:ProgramFiles = {}; $env:ProgramData = {}\n\
-                 function Set-GuestFolder($Folder) {{ \"rules of $(Split-Path -Leaf (Split-Path $Folder)) $(Split-Path -Leaf $Folder)\" }}\n\
+                "$env:ProgramFiles = {}; $env:ProgramData = {}; $env:windir = {}\n\
+                 function Protect-Folder($Folder) {{ \"rules of $(Split-Path -Leaf (Split-Path $Folder)) $(Split-Path -Leaf $Folder)\" }}\n\
                  function Test-Path {{ $true }}\n\
-                 function Remove-AnswerFile {{ 'answer file' }}\n\
+                 function Get-ItemProperty {{ [pscustomobject]@{{ SystemSetupInProgress = 0; OOBEInProgress = 0 }} }}\n\
+                 function Remove-Item {{ }}\n\
                  function Move-LeftPassword {{ 'moved' }}\n\
                  {first}\n{}",
                 quote(&scratch.path("Program Files")),
                 quote(&scratch.path("ProgramData")),
+                quote(&scratch.path("Windows")),
                 steps_of("guest-rights.ps1")
             ),
         );
@@ -281,7 +283,7 @@ fn only_guesthouses_own_folders_are_looked_after() {
     assert_eq!(rules, ["rules of Program Files Guesthouse", "rules of ProgramData Guesthouse"], "{own}");
     // Any other guest has all of it done.
     let all = look("");
-    for step in ["gpupv", "answer file", "sign-in password: moved"] {
+    for step in ["gpupv", "took away the answer file", "sign-in password: moved"] {
         assert!(all.lines().iter().any(|line| line.contains(step)), "{step}{all}");
     }
 }

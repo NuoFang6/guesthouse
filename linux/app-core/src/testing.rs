@@ -194,17 +194,18 @@ fn serve_monitor(stream: UnixStream, table: &str, chardevs: &Mutex<Vec<String>>)
     let mut reader = BufReader::new(stream);
     while let Ok(Some(line)) = read_capped_line(&mut reader, MOST_MONITOR_LINE) {
         let request: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
-        let answer = if request["execute"] == "human-monitor-command"
-            && request["arguments"]["command-line"] == "info usernet"
+        let device = |label: &str, open: bool| serde_json::json!({"label": label, "filename": "unix:", "frontend-open": open});
+        let words = request["arguments"]["command-line"].as_str();
+        let answer = if (request["execute"].as_str(), words)
+            == (Some("human-monitor-command"), Some("info usernet"))
         {
             serde_json::json!({"return": table})
-        } else if request["execute"] == "query-chardev" {
-            let mut devices =
-                vec![serde_json::json!({"label": "monitor0", "filename": "unix:", "frontend-open": true})];
-            for label in chardevs.lock().unwrap().iter() {
-                devices
-                    .push(serde_json::json!({"label": label, "filename": "unix:", "frontend-open": false}));
-            }
+        } else if request["execute"].as_str() == Some("query-chardev") {
+            // Its own monitor, which this very question holds open, and what the test plugged in.
+            let plugged = chardevs.lock().unwrap();
+            let devices: Vec<_> = std::iter::once(device("monitor0", true))
+                .chain(plugged.iter().map(|label| device(label, false)))
+                .collect();
             serde_json::json!({"return": devices})
         } else {
             serde_json::json!({"return": {}})

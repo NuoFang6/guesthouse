@@ -3,10 +3,9 @@
 use super::complete_host_driver;
 use super::desktop::{BOOT_LINE, SERIAL_FILE, count, wait_for_desktop};
 use super::display;
-use super::guest_tools;
 use super::identity::set_up_identity;
 use super::recipe;
-use super::{KEY_POLL, Task, plan_for, start_if_there_is_room};
+use super::{KEY_POLL, Task, guest_tools, plan_for, start_if_there_is_room};
 use crate::agent::{QUICK_SECONDS, guest_script, make_password, make_token};
 use crate::context::Context;
 use crate::disk_image::disk_size_gib;
@@ -70,21 +69,24 @@ const RIGHTS_SECONDS: u64 = 60;
 /// The most of what it says that goes into the log.
 const RIGHTS_SAID_MOST: usize = 400;
 
+/// What a start sends for the guest's folder and setup finds on its disc: the password's move first.
+const FOLDER_SCRIPTS: [&str; 2] = [LOGON_SECRET_SCRIPT, RIGHTS_SCRIPT];
+
 /// Puts the guest's folder back to SYSTEM and administrators alone, at every start, before anything
 /// else is sent: setup does it in a guest made since, and this does it in one made before. A sign-in
 /// migrates any registry auto-logon password to an LSA secret and updates sign-in task ACLs.
 /// Output is logged without aborting startup on errors. In a Windows on a drive of this PC only the
 /// folders are looked after, and its sign-in isn't Guesthouse's to touch.
 pub(super) fn keep_guest_folder(task: &Task) {
-    let script = if task.machine.starts_from_drive() {
-        guest_script(task.context, RIGHTS_SCRIPT).map(|rights| super::on_drive::told(&task.machine, rights))
-    } else {
-        guest_script(task.context, LOGON_SECRET_SCRIPT)
-            .and_then(|secret| Ok(format!("{secret}\n{}", guest_script(task.context, RIGHTS_SCRIPT)?)))
-    };
-    let said = match script {
-        Ok(script) => task.ask_guest(&script, RIGHTS_SECONDS),
-        Err(failure) => failure.0,
+    let on_drive = task.machine.starts_from_drive();
+    let names = if on_drive { &[RIGHTS_SCRIPT][..] } else { &FOLDER_SCRIPTS[..] };
+    let scripts: Result<Vec<String>> = names.iter().map(|name| guest_script(task.context, name)).collect();
+    let said = match scripts {
+        Ok(scripts) => {
+            let script = super::on_drive::told(&task.machine, scripts.join("\n"));
+            task.ask_guest(&script, RIGHTS_SECONDS)
+        }
+        Err(missing) => missing.0,
     };
     let said: String =
         said.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(RIGHTS_SAID_MOST).collect();
@@ -223,8 +225,9 @@ fn fill_answer_disc(context: &Context, machine: &Machine, files: &Path) -> Resul
     if display::keeps_driver_out(context, machine) {
         fs::write(files.join(DISPLAY_DRIVER_OFF), "")?;
     }
-    copy_writable(context.paths.guest_files().join(RIGHTS_SCRIPT), files.join(RIGHTS_SCRIPT))?;
-    copy_writable(context.paths.guest_files().join(LOGON_SECRET_SCRIPT), files.join(LOGON_SECRET_SCRIPT))?;
+    for name in FOLDER_SCRIPTS {
+        copy_writable(context.paths.guest_files().join(name), files.join(name))?;
+    }
     if machine.windows_maker() == Some(GpuMaker::Intel) {
         // Setup places Intel's loaders in the system folders with the script that does it at a start.
         copy_writable(

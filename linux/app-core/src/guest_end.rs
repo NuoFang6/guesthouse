@@ -71,41 +71,48 @@ impl GuestEnd {
         Ok(stream)
     }
 
-    /// The pid of the slot's QEMU, if it runs this machine, and the port on this PC it forwards to the
-    /// guest's port.
-    /// Sends `command` to this slot's QEMU monitor after verifying it runs this machine.
+    /// Asks the slot's QEMU something on its monitor. The answer comes with the pid of the process that
+    /// gave it, and only from a QEMU that was started with this machine's disk: the slot can be another
+    /// machine's by now, and its answer would be about that one.
     pub(crate) fn ask_qemu(&self, command: &crate::monitor::Command) -> io::Result<(u32, serde_json::Value)> {
-        let (pid, answer) = ask_with_listener(&self.monitor, command)
-            .ok_or_else(|| refused("no QEMU answers in the slot"))?;
-        let words = fs::read(self.processes.join(pid.to_string()).join("cmdline"))?;
-        let runs =
-            words.split(|byte| *byte == 0).any(|word| crate::processes::opens_disk(word, &self.machine));
-        if !runs {
-            return Err(refused("the slot's QEMU runs another machine"));
+        let Some(answered) = ask_with_listener(&self.monitor, command) else {
+            return Err(refused("no QEMU answers in the slot"));
+        };
+        let started_with = fs::read(self.processes.join(format!("{}/cmdline", answered.0)))?;
+        let mut words = started_with.split(|byte| *byte == 0);
+        if words.any(|word| crate::processes::opens_disk(word, &self.machine)) {
+            Ok(answered)
+        } else {
+            Err(refused("the slot's QEMU runs another machine"))
         }
-        Ok((pid, answer))
+    }
+
+    /// The pid of the slot's QEMU, and the port on this PC it forwards to the guest's port, if it has a
+    /// forward for it.
+    fn forward(&self) -> io::Result<(u32, Option<u16>)> {
+        self.ask_qemu(&usernet()).map(|(pid, said)| {
+            let table = said["return"].as_str().unwrap_or_default();
+            (pid, forwarded_port(table, self.guest_port))
+        })
     }
 
     /// The port on this PC that the machine's QEMU forwards to the guest's port, or `None` when that
     /// QEMU has no such forward.
     pub(crate) fn forwarded_from(&self) -> io::Result<Option<u16>> {
-        let (_, answer) = self.ask_qemu(&usernet())?;
-        Ok(forwarded_port(answer["return"].as_str().unwrap_or_default(), self.guest_port))
+        self.forward().map(|(_, port)| port)
     }
 
-    /// Directory containing QEMU's monitor and helper sockets for this slot.
+    /// The slot's folder, where QEMU's monitor is, and the sockets and logs of this run beside it.
     pub fn run_folder(&self) -> &Path {
         self.monitor.parent().unwrap_or_else(|| Path::new("/"))
     }
 
-    /// The pid of the slot's QEMU, if it runs this machine, and the port on this PC it forwards to the
-    /// guest's port.
+    /// The same for who needs the forward to be there.
     fn qemu(&self) -> io::Result<(u32, u16)> {
-        let (pid, answer) = self.ask_qemu(&usernet())?;
-        let table = answer["return"].as_str().unwrap_or_default();
-        let port =
-            forwarded_port(table, self.guest_port).ok_or_else(|| refused("QEMU has no such forward"))?;
-        Ok((pid, port))
+        match self.forward()? {
+            (pid, Some(port)) => Ok((pid, port)),
+            (_, None) => Err(refused("QEMU has no such forward")),
+        }
     }
 
     /// The socket that took this connection, by its inode, once one has. Until the listener takes

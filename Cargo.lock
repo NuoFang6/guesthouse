@@ -2616,6 +2616,7 @@ version = "0.22.0"
 dependencies = [
  "guesthouse-remote-view-core",
  "guesthouse-update-check",
+ "sha2",
 ]
 
 [[package]]
