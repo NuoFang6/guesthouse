@@ -63,6 +63,68 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     area.processor = Some(processor(machine, status, facts));
     area.video_memory = video_memory(machine, status, facts);
     area.sound = sound(machine, status);
+    if crate::actions::devices::printers::offered(entry) {
+        let panel = state.printers.panel.as_ref().filter(|p| p.machine == machine.id);
+        let mut row = note(
+            "local-printers",
+            "Shared printers",
+            panel.map_or("Add or remove a Windows copy. Linux keeps the printer.", |p| p.message.as_str()),
+            "Add a CUPS queue already shared over IPPS. Remove only Windows copies added here, even if the printer is offline.",
+        );
+        row.buttons.push(button(
+            if panel.is_some() { "Close" } else { "Manage" },
+            DevicesAction::Printers,
+            !status.busy && !panel.is_some_and(|p| p.busy),
+        ));
+        let mut rows = vec![DevicesRow::Note(row)];
+        if let Some(panel) = panel {
+            for (i, item) in panel.installed.iter().enumerate() {
+                let name = item.uri.rsplit('/').next().unwrap_or(&item.uri);
+                let mut row = note(&format!("windows-printer-{i}"), name, &item.uri, "");
+                row.buttons.push(button(
+                    "Remove from Windows",
+                    DevicesAction::RemovePrinter {
+                        generation: panel.generation,
+                        receipt: item.receipt.clone(),
+                    },
+                    !status.busy && !panel.busy,
+                ));
+                rows.push(DevicesRow::Note(row));
+            }
+            for (i, uri) in panel.queues.iter().enumerate() {
+                if panel.installed.iter().any(|p| p.uri == *uri) {
+                    continue;
+                }
+                let mut row =
+                    note(&format!("local-printer-{i}"), uri.rsplit('/').next().unwrap_or(uri), uri, "");
+                row.buttons.push(button(
+                    "Add to Windows",
+                    DevicesAction::AddPrinter { generation: panel.generation, uri: uri.clone() },
+                    !status.busy && !panel.busy,
+                ));
+                rows.push(DevicesRow::Note(row));
+            }
+            if let Some(Asked::RemovePrinter(generation, receipt)) = asked
+                && panel.generation == *generation
+                && !panel.busy
+                && !status.busy
+                && let Some(item) = panel.installed.iter().find(|p| p.receipt == *receipt)
+            {
+                let name = item.uri.rsplit('/').next().unwrap_or(&item.uri);
+                rows.push(DevicesRow::Question(QuestionVm {
+                    id: "remove-printer".into(),
+                    title: format!("Remove {name} from Windows?"),
+                    body: format!(
+                        "This removes the queue for {} from {}. Linux and other machines keep their access.",
+                        item.uri, machine.name
+                    ),
+                    block: None,
+                    confirm: Some(("Remove".into(), true)),
+                }));
+            }
+        }
+        area.printers = Some(CardVm { title: "Printers".into(), note: String::new(), rows });
+    }
     area.startup = Some(startup(machine, facts));
     area.icon = Some(icon_picker(machine));
     area.guest = guest(app, machine, status, facts);

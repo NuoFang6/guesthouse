@@ -34,6 +34,8 @@ pub struct DevicesArea {
     pub startup: Option<CardVm<DevicesRow>>,
     /// The Machine card: deleting the machine or removing it from the library.
     pub machine: Option<CardVm<DevicesRow>>,
+    /// Existing IPPS queues on a Linux host.
+    pub printers: Option<CardVm<DevicesRow>>,
     /// USB Devices.
     pub usb: Option<CardVm<DevicesRow>>,
     /// Plugins: the plugins on this PC, and which the machine runs.
@@ -232,6 +234,18 @@ pub enum DevicesStepper {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DevicesAction {
     Toggle(DevicesSwitch),
+    #[cfg(target_os = "linux")]
+    Printers,
+    #[cfg(target_os = "linux")]
+    AddPrinter {
+        generation: u64,
+        uri: String,
+    },
+    #[cfg(target_os = "linux")]
+    RemovePrinter {
+        generation: u64,
+        receipt: String,
+    },
     /// The machine's icon takes this glyph, or this colour, keeping the other.
     IconGlyph(MachineGlyph),
     IconTint(MachineTint),

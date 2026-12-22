@@ -88,6 +88,7 @@ pub mod payload_install;
 pub mod pin_cores;
 pub mod pin_layout;
 pub mod plugins;
+pub mod printers;
 pub mod process_stat;
 pub mod processes;
 pub mod profile;

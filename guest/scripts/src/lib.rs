@@ -21,6 +21,7 @@ mod nv_store;
 mod pair_answer;
 mod plugin_firewall;
 mod plugin_payload;
+mod printers;
 mod release_catalog;
 mod screen;
 

@@ -10,6 +10,7 @@ mod gpu_loss;
 mod library;
 mod network;
 mod new_machine;
+mod printers;
 mod quiet;
 mod shell;
 mod storage;

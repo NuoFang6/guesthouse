@@ -71,7 +71,7 @@ curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos --dry-run
 - **Zero-copy frame paths.** Local displays stay in GPU memory (DMA-BUF on Linux, DXGI on Windows, IOSurface on macOS) up to 4K, HDR, and high refresh rates.
 - **Hardware video &amp; compute.** NVENC, NVDEC, CUDA (`nvfwd`) and OpenCL on NVIDIA, and AMD's hardware decoders and encoders on Radeon.
 - **Portability &amp; isolation.** Snapshots, auto-snapshots before driver upgrades, instant clones, throwaway VMs, and portable machine exports ([docs/copies.md](docs/copies.md)). On Linux, QEMU and the GPU daemon run sandboxed under Landlock and seccomp ([docs/security.md](docs/security.md)).
-- **Remote access &amp; desktop integration.** LAN streaming with hardware video encode via [remoteman](https://remoteman.ruxn.com) ([docs/remote-view.md](docs/remote-view.md)), drag-and-drop file transfer, shared folders, and Wayland app windows ([docs/app-windows.md](docs/app-windows.md)).
+- **Remote access &amp; desktop integration.** LAN streaming with hardware video encode via [remoteman](https://remoteman.ruxn.com) ([docs/remote-view.md](docs/remote-view.md)), drag-and-drop file transfer, shared folders, Wayland app windows ([docs/app-windows.md](docs/app-windows.md)), and the host's shared CUPS printers in a Windows VM ([docs/windows-printers.md](docs/windows-printers.md)).
 
 ## Building from source
 
