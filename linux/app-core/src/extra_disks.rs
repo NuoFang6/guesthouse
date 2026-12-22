@@ -342,6 +342,8 @@ mod tests {
     #[test]
     fn attach_refuses_backing_chains_and_non_qcow2() {
         let scratch = Scratch::new();
+        // A note of the user's beside the machines is none.
+        scratch.write("machines/notes.txt", "mine");
         let context = scratch_context(&scratch);
         let mut vm = machine(&context, "win");
 
