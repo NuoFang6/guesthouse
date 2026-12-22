@@ -32,7 +32,9 @@ enum Tone {
 /// What has happened to the question `before`, now that it is `now`. One that is typed in is the same
 /// one, and one whose drives or cost have come is taller than it was.
 pub(crate) fn asked(before: Option<&StorageAsk>, now: Option<&StorageAsk>) -> Asked {
-    use StorageAsk::{AddDrive, DeleteSnapshot, Duplicate, GoBack, Grow, RemoveDisk, StartDrive};
+    use StorageAsk::{
+        AddDrive, DeleteSnapshot, Duplicate, GoBack, Grow, RemoveDisk, StartDrive, SwitchBackend,
+    };
     let Some(now) = now else { return Asked::Nothing };
     let Some(before) = before else { return Asked::Opened };
     let another = match (before, now) {
@@ -42,6 +44,7 @@ pub(crate) fn asked(before: Option<&StorageAsk>, now: Option<&StorageAsk>) -> As
         (DeleteSnapshot { tag: a, .. }, DeleteSnapshot { tag: b, .. }) => a != b,
         (AddDrive { offered: None }, AddDrive { offered: Some(_) })
         | (StartDrive { offered: None }, StartDrive { offered: Some(_) })
+        | (SwitchBackend { cost: None, .. }, SwitchBackend { cost: Some(_), .. })
         | (Duplicate { cost: None, .. }, Duplicate { cost: Some(_), .. }) => return Asked::Grown,
         _ => discriminant(before) != discriminant(now),
     };
@@ -240,6 +243,17 @@ pub(super) fn yes_no(title: &str, body: &str, yes: &str, cx: &PageCx) -> Div {
         confirm: Some((yes.to_owned(), true)),
     };
     cx.reveal.watch(question(cx, &vm, act(StorageAction::Confirm), act(StorageAction::Cancel), None))
+}
+
+/// Switch to the native backend, or to QEMU, once it is known what that takes.
+pub(super) fn switch_backend(native: bool, cost: Option<&str>, cx: &PageCx) -> Div {
+    let title = if native { "Switch to the Native Backend?" } else { "Switch to QEMU?" };
+    let body = cost.unwrap_or("Looking at its disks");
+    let ok = cost.is_some();
+    frame(title, body, Tone::Plain, cx).child(answers(
+        cx,
+        [button(cx, "st-ask-switch", "Switch", BtnKind::Primary, ok, StorageAction::Confirm)],
+    ))
 }
 
 pub(super) fn duplicate(
