@@ -17,10 +17,12 @@ use common::*;
 use guesthouse_backend::{Backend, GuestMemory};
 use guesthouse_backend_standin::SparseMemory;
 use guesthouse_core::{Config, MemoryLimits, Session};
+use guesthouse_daemon::router::Router;
+use guesthouse_daemon::server::Server;
 use guesthouse_messages::adapter::AdapterQuery;
 use guesthouse_messages::wire::{set_u32, set_u64, u32_at, u64_at};
 use guesthouse_messages::{Command, HEADER_SIZE};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const COMPUTE_NODE: u32 = 5;
 
@@ -178,4 +180,49 @@ fn the_guest_is_told_the_cards_whole_memory_and_gets_the_standard_video_budget()
     let budget = send(&mut session, &message(Command::QueryVideoMemory, 0x20));
     assert_eq!(u64_at(&budget, 0), Ok(budget_expected));
     assert_eq!(session.video_use().cap, None);
+}
+
+#[test]
+fn a_run_the_host_finishes_is_answered_when_it_ends_with_no_message_from_the_guest() {
+    const CONTEXT_PRIVATE_SIZE: usize = 0x140;
+    const CONTEXT_PRIVATE: usize = 0x198;
+    /// Far longer than the look for runs xe ended early, so only the wake can end the sleep.
+    const SLEEP: Duration = Duration::from_secs(20);
+    const SOON: Duration = Duration::from_secs(1);
+    let (mut session, xe) = guest_with_work();
+    xe.stop_running();
+    let context = context(&mut session, COMPUTE_NODE, &context_data());
+    let (_, fence) = queue(&mut session, context);
+    let handle = u32_at(&allocate(&mut session, &render_target()), 0x10).unwrap();
+    let mut map = message(Command::MapGpuAddresses, 0x50);
+    set_u32(&mut map, 0x38, handle);
+    let address = u64_at(&send(&mut session, &map), 0).unwrap();
+    let mut lock = message(Command::LockForCpu, 0x20);
+    set_u32(&mut lock, 0x1C, handle);
+    let guest_address = u64_at(&send(&mut session, &lock), 8).unwrap();
+    session.memory_mut().write_u32(guest_address, batch::BATCH_END).unwrap();
+    let private = compact_header();
+    let mut submit = message(Command::SubmitToContext, CONTEXT_PRIVATE);
+    set_u64(&mut submit, 0x18, address);
+    set_u32(&mut submit, 0x20, 4);
+    set_u32(&mut submit, 0x34, context);
+    set_u32(&mut submit, CONTEXT_PRIVATE_SIZE, private.len() as u32);
+    submit.extend_from_slice(&private);
+    assert_eq!(send(&mut session, &submit), SUCCESS.to_le_bytes());
+
+    let folder = std::env::temp_dir().join(format!("guesthouse-intel-wake-{}", std::process::id()));
+    let mut server = Server::bind(&folder, Router::new(session)).unwrap();
+    // This turn has the slow look, so the next one isn't due for a while.
+    server.step(Some(Duration::ZERO)).unwrap();
+    let written = |server: &Server<IntelBackend, SparseMemory>| {
+        server.router().session().memory().read_u64(fence).unwrap()
+    };
+    assert_eq!(written(&server), 0, "the run is still on the card");
+    let start = Instant::now();
+    xe.release_runs();
+    server.step(Some(SLEEP)).unwrap();
+    assert!(start.elapsed() < SOON, "the end of the run woke nothing for {:?}", start.elapsed());
+    assert_eq!(written(&server), 1, "and its fence is written in the same turn");
+    drop(server);
+    std::fs::remove_dir_all(&folder).unwrap();
 }

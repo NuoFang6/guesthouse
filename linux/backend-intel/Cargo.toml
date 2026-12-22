@@ -20,6 +20,8 @@ libc = "0.2"
 [dev-dependencies]
 guesthouse-backend-standin.workspace = true
 guesthouse-core.workspace = true
+# Its loop, for the test that a run's end wakes it. Built with no backend of its own.
+guesthouse-daemon.workspace = true
 
 [features]
 # For the lab only, never in a build for people: with a recorded card and

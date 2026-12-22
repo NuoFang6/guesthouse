@@ -99,6 +99,8 @@ Three things use this, and a copy into the frame ring rides along with the secon
 
 Nothing tells the host when a fence moves, so it has to look. `Session::poll` says how urgently: `Urgent` if the guest is blocked on something, `Background` if only the GPU's health is being watched, and `Nothing` otherwise. The main loop spins for a short while when urgent, then sleeps in very short steps. Those limits are named at the top of `daemon/src/server.rs`, and they're guesses until a real run measures them.
 
+That's for the fences the guest's own work writes. Some work ends with something left for the host to do, as when it is the backend that writes the fence, and there a driver can often say when. Such a backend offers a descriptor with `Backend::wake_descriptor`, and the loop sleeps on it beside the guest's channels and calls `Session::gpu_woke` before the poll of the same turn (`daemon/src/card_wake.rs`). Intel's backend does this for runs the host finishes, and AMD's for video. A descriptor that reports an error is left out of the wait, and the backend's work is looked at every millisecond instead.
+
 `GUESTHOUSE_TIMING=1` turns on timing points at each stage of a submission, and the daemon logs them every ten seconds: from arrival to the backend, in the backend, to the doorbell, to the reply, and from the doorbell until a fence is seen to move.
 
 The tests hold this path to a standard: `core/tests/no_allocation.rs` fails if a steady flow of submissions and signals touches the allocator, and `cargo bench -p guesthouse-core` gives the time per message. Those numbers cover parsing, bookkeeping and building the reply, and not the socket, QEMU or the guest. `daemon/examples/round_trip.rs` times a round trip through the socket against any running daemon.

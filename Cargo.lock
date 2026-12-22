@@ -2421,6 +2421,7 @@ dependencies = [
  "guesthouse-backend-standin",
  "guesthouse-basics",
  "guesthouse-core",
+ "guesthouse-daemon",
  "guesthouse-messages",
  "guesthouse-sensors",
  "libc",

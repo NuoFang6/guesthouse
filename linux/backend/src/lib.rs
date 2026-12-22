@@ -58,8 +58,11 @@ pub trait Backend: Sized {
     /// What the card and its driver turned out to be.
     fn facts(&self) -> &AdapterFacts;
 
-    /// The descriptor the GPU's own interrupts post to, for a backend whose waits can sleep on
-    /// them. `None`, as it stays, when there is nothing to be woken by.
+    /// A descriptor that becomes ready when work the backend has to finish ends on the card, if its
+    /// driver can say so. The daemon sleeps on it beside the guest's channels, then calls
+    /// [`Backend::gpu_woke`]. It asks before every wait, so a backend can make one late, change it or
+    /// take it back. For one that reports an error or a hang-up the daemon calls
+    /// [`Backend::gpu_woke`] about every millisecond instead.
     fn wake_descriptor(&self) -> Option<std::os::fd::RawFd> {
         None
     }
@@ -412,9 +415,10 @@ pub trait Backend: Sized {
     /// writing the fence: it stands in at the fence then, as the work will never get there.
     fn poll_work(&mut self, _host: &mut dyn HostServices, _now: Instant) {}
 
-    /// The descriptor from [`Backend::wake_descriptor`] became readable: work the backend asked to
+    /// The descriptor from [`Backend::wake_descriptor`] became ready: work the backend asked to
     /// be woken for may have ended. Called before the core looks at what waits, so what the
-    /// backend writes here for the guest is seen at once.
+    /// backend writes here for the guest is seen at once. Taking the event off the descriptor is
+    /// the backend's part, as the daemon reads nothing from it.
     fn gpu_woke(&mut self, _host: &mut dyn HostServices, _now: Instant) {}
 
     /// Whether work is on the GPU whose end the backend itself must act on, with nothing to wake

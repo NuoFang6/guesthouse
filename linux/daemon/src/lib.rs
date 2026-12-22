@@ -10,6 +10,7 @@
 #![cfg(target_os = "linux")]
 
 pub mod card_choice;
+mod card_wake;
 mod control;
 pub mod desktop_note;
 pub mod display_note;

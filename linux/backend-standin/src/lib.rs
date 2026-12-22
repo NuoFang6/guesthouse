@@ -27,7 +27,8 @@ pub use memory::SparseMemory;
 pub use random_messages::RandomMessages;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::os::fd::OwnedFd;
+use std::io::Read;
+use std::os::fd::{OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 const STAND_IN_VENDOR: u16 = 0xFFFE;
@@ -153,6 +154,13 @@ pub struct StandIn {
     /// How often the core polled the work, and how often it said the GPU woke the daemon.
     pub work_polls: u32,
     pub wakes: u32,
+    /// What [`Backend::wake_descriptor`] offers, as a number and not a file, so a test can offer one
+    /// that is closed.
+    pub wake_descriptor: Option<RawFd>,
+    /// The file a wake is read off, as a real backend empties its eventfd. It must not block.
+    pub wake_source: Option<File>,
+    /// Fences only a wake writes, by guest physical address: work the host has to finish.
+    pub finished_when_woken: Vec<(u64, u64)>,
     /// How many submissions to come are answered with no room, as a driver refusing one for now.
     pub busy_starts: u32,
     /// How many doorbells to come are refused for now, as a driver refusing a submission call.
@@ -286,6 +294,9 @@ impl StandIn {
             needs_polling: false,
             work_polls: 0,
             wakes: 0,
+            wake_descriptor: None,
+            wake_source: None,
+            finished_when_woken: Vec::new(),
             busy_starts: 0,
             refused_rings: 0,
             ring_not_before: None,
@@ -763,8 +774,19 @@ impl Backend for StandIn {
         self.work_polls += 1;
     }
 
-    fn gpu_woke(&mut self, _host: &mut dyn HostServices, _now: Instant) {
+    fn wake_descriptor(&self) -> Option<RawFd> {
+        self.wake_descriptor
+    }
+
+    fn gpu_woke(&mut self, host: &mut dyn HostServices, _now: Instant) {
         self.wakes += 1;
+        if let Some(source) = &mut self.wake_source {
+            // Empty is fine: the daemon also calls this with nothing raised.
+            let _ = source.read(&mut [0; size_of::<u64>()]);
+        }
+        for (fence, value) in self.finished_when_woken.drain(..) {
+            host.write_u64(fence, value).expect("a fence the test took from the guest's queue");
+        }
     }
 
     fn needs_polling(&self) -> bool {

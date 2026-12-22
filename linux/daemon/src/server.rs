@@ -3,6 +3,7 @@
 //! One thread does everything. That is what keeps the message path free of locks, and it gives the
 //! session one order for the messages of both channels.
 
+use crate::card_wake::CardWake;
 use crate::control::{ControlPort, MOST_CLIENTS};
 use crate::display_note::{self, ScreenNote};
 use crate::gpu_note::write_note;
@@ -27,7 +28,7 @@ use std::time::{Duration, Instant};
 /// How long to go on looking at fences without sleeping, once the guest is waiting on one. A sleep
 /// costs tens of microseconds even at its best, so a wait shorter than this costs a core and no time.
 const SPIN_LIMIT: Duration = Duration::from_micros(200);
-/// How often to look at fences after that. The GPU gives no signal this can sleep on.
+/// How often to look at fences after that. Nothing tells the host when the guest's own work moves one.
 const FENCE_POLL: Duration = Duration::from_micros(20);
 /// How often to look when only the GPU's health is being watched.
 const BACKGROUND_POLL: Duration = Duration::from_millis(1);
@@ -56,7 +57,9 @@ const CONTROL_CLIENTS: usize = CHANNEL_PLACES + 3;
 /// The mirror's two places, last, empty unless the daemon serves one.
 const MIRROR_LISTENER: usize = CONTROL_CLIENTS + MOST_CLIENTS;
 const MIRROR_SOCKET: usize = MIRROR_LISTENER + 1;
-const ALL_PLACES: usize = MIRROR_SOCKET + 1;
+/// The descriptor the backend offers for the end of its work on the card.
+const CARD_WAKE: usize = MIRROR_SOCKET + 1;
+const ALL_PLACES: usize = CARD_WAKE + 1;
 /// QEMU runs as the same user, and nobody else has business with these.
 pub(crate) const OWNER_ONLY: u32 = 0o600;
 
@@ -69,6 +72,7 @@ pub struct Server<B, M> {
     control: ControlPort,
     /// A second viewer's socket, only when the daemon was asked to serve one.
     mirror: Option<ViewerPort>,
+    card_wake: CardWake,
     waiting: Waiting,
     urgent_since: Option<Instant>,
     scratch: Vec<u8>,
@@ -120,6 +124,7 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
             viewers,
             control,
             mirror: None,
+            card_wake: CardWake::default(),
             waiting: Waiting::Nothing,
             urgent_since: None,
             scratch: Vec::new(),
@@ -170,8 +175,7 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
         let mut last_report = Instant::now();
         loop {
             let now = Instant::now();
-            let timeout = self.next_timeout(now);
-            self.step(timeout)?;
+            self.turn(now)?;
             if self.qemu_has_gone(Instant::now()) {
                 log::info!("QEMU has gone, so this VM is over");
                 if let Err(error) = park::write_note(&self.run_folder, false) {
@@ -189,6 +193,13 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
         }
     }
 
+    /// One turn of [`Server::run`]: a step that sleeps for as long as what waits allows. By itself
+    /// it's for a test, which looks at things between turns.
+    pub fn turn(&mut self, now: Instant) -> io::Result<()> {
+        let timeout = self.next_timeout(now);
+        self.step(timeout)
+    }
+
     /// Notes which channels are open, and says whether they've all been closed for long enough.
     fn qemu_has_gone(&mut self, now: Instant) -> bool {
         if self.ports.iter().any(|port| port.connection.is_some()) {
@@ -203,6 +214,11 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
     fn next_timeout(&mut self, now: Instant) -> Option<Duration> {
         let mut for_fences = shortest(self.fence_timeout(now), self.use_note.due_in(now));
         for_fences = shortest(for_fences, self.control.due_in(now));
+        // While parked, the pace for the work the card still had is enough, and with none left the
+        // loop has no reason to wake at all.
+        if !self.router.session().is_paused() {
+            for_fences = shortest(for_fences, self.card_wake.due_in(now));
+        }
         if self.partial_since.is_some_and(|since| now.saturating_duration_since(since) < PARTIAL_FRAME_LIMIT)
         {
             for_fences = Some(Duration::ZERO);
@@ -229,14 +245,10 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
                 Some(BACKGROUND_POLL)
             }
             Waiting::Urgent => {
-                let since = *self.urgent_since.get_or_insert(now);
-                if now - since < SPIN_LIMIT {
-                    return Some(Duration::ZERO);
-                }
-                // Only the copy channel raises the surface's interrupt, and these fences are the
-                // guest's own channels', which nothing binds: they keep the tight pace whatever the
-                // surface's descriptor is doing for the copies.
-                Some(FENCE_POLL)
+                let spun = now.saturating_duration_since(*self.urgent_since.get_or_insert(now));
+                // The backend's wake descriptor doesn't speak for these fences, which the guest's
+                // own work writes, so the pace is the same with one and without.
+                Some(if spun < SPIN_LIMIT { Duration::ZERO } else { FENCE_POLL })
             }
         }
     }
@@ -268,7 +280,15 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
                 descriptors[MIRROR_SOCKET].events |= libc::POLLOUT;
             }
         }
+        let offered = self.router.session().backend().wake_descriptor();
+        descriptors[CARD_WAKE] = self.card_wake.place(offered, Instant::now());
         wait(&mut descriptors, timeout)?;
+        // First of all, so what the backend finishes counts for the messages read below as well as
+        // for the poll. It isn't the guest speaking, so the note on its video memory isn't told.
+        let now = Instant::now();
+        if self.card_wake.look_after(&descriptors[CARD_WAKE], now) {
+            self.router.session_mut().gpu_woke(now);
+        }
         for (index, pair) in descriptors[..CHANNEL_PLACES].as_chunks::<2>().0.iter().enumerate() {
             if pair[1].revents != 0 {
                 self.read_channel(index);
