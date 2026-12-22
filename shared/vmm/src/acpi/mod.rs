@@ -31,7 +31,7 @@ pub enum AcpiGicMsiMode {
     },
 }
 
-/// Optional ARM64 Hyper-V / VMBus ACPI exposure (Wave 5c / M8 Go/No-Go spike).
+/// Optional ARM64 Hyper-V / VMBus ACPI exposure.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Arm64HypervAcpiConfig {
     /// GIC INTID (PPI `16..=31` or SPI `32..=1019`) advertised in DSDT `VMBS._CRS`.

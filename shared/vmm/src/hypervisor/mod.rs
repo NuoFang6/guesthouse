@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Hypervisor resource traits (`IrqChip`, `Stage2Mapper`, `IoeventRegistry`, `VmClock`) and
-//! backend implementations (`hvf` on macOS Apple Silicon; `kvm` added in Wave 1 on Linux).
+//! backend implementations (`hvf` on macOS Apple Silicon; `kvm` on Linux).
 //!
 //! Per architecture design, only shared hypervisor resources sit behind traits; inner vCPU
 //! run loops remain flat and direct per `(hypervisor, arch)` to avoid dynamic dispatch on

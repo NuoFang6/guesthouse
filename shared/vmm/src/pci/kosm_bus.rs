@@ -54,7 +54,7 @@ pub fn parse_service_mask(spec: &str) -> Result<u32, String> {
     Ok(mask)
 }
 
-/// Configuration for creating a native [`KosmBusPci`] hub with full Wave 2 services.
+/// Configuration for creating a native [`KosmBusPci`] hub with all services.
 pub struct KosmBusPciConfig {
     pub bdf: PciBdf,
     pub run_dir: PathBuf,
@@ -208,7 +208,7 @@ pub struct KosmBusPci {
 
 impl KosmBusPci {
     /// Create a native `KosmBusPci` hub at `bdf` (typically `00:10.1`) rooted in `run_dir`
-    /// using default Wave 2 service configs.
+    /// using default service configs.
     pub fn create(
         bdf: PciBdf,
         run_dir: PathBuf,
