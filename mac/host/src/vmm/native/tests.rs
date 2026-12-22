@@ -588,6 +588,14 @@ fn command_args_handles_linux_nvme_acpi_override_nocloud_smbios_and_kosm_bus_pol
     assert_eq!(flag_values(&args, "--acpi"), ["0"]);
     assert_eq!(flag_values(&args, "--smbios"), ["1"]);
     assert_eq!(flag_values(&args, "--smbios-oem"), ["ds=nocloud"]);
+    // A cloud image's answers are a disk, there before cloud-init looks for them, not a USB disc.
+    let answers: serde_json::Value =
+        serde_json::from_str(flag_values(&args, "--disk-spec").last().unwrap()).unwrap();
+    assert_eq!(
+        answers,
+        json!({"path": "/vm/seed.iso", "read_only": true, "controller": "virtio-blk", "serial": "answers"})
+    );
+    assert_absent(&args, &["--answer-disc"]);
     assert_eq!(flag_values(&args, "--disk-controller"), ["nvme"]);
     assert_eq!(flag_values(&args, "--pvg-slot"), ["0x10"]);
 
