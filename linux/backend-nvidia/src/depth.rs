@@ -36,7 +36,8 @@ const PACKING_Z16: u32 = 7;
 
 /// The attribute bits the RM chooses a depth kind from. Nothing else is passed on, so the guest's
 /// requests for compression or Z culling don't reach it.
-const KIND_BITS: u32 = DEPTH_MASK << DEPTH_SHIFT | 1 << Z_FLOAT_SHIFT | PACKING_MASK << PACKING_SHIFT;
+const KIND_BITS: u32 = DEPTH_MASK << DEPTH_SHIFT | Z_FLOAT | PACKING_BITS;
+const PACKING_BITS: u32 = PACKING_MASK << PACKING_SHIFT;
 
 const fn packed(packing: u32) -> u32 {
     packing << PACKING_SHIFT
@@ -84,9 +85,20 @@ fn stated(attributes: u32) -> Option<u32> {
     has_kind.then_some(attributes & KIND_BITS)
 }
 
+/// Whether a word's packing gives pages of another kind than its format's, which the depth unit would
+/// fault on. OpenGL makes a big depth buffer from pieces, and a piece's word can give its depth and
+/// leave the packing at zero, which reads as [`PACKING_Z24S8`] whatever the format is. Stencil alone
+/// has a kind of its own under any fixed point format, so there it's no mistake.
+fn disagrees(stated: u32, format: u32) -> bool {
+    let class = view_class(MemoryKind(stated));
+    let stencil_alone = class == Some(CLASS_S8) && format & Z_FLOAT == 0;
+    !stencil_alone && class != view_class(MemoryKind(format))
+}
+
 /// What a surface's memory should be, from its usage byte, its format byte and the attribute word its
-/// driver asked for. A depth surface that states its packing gets those bits, and where the rule is
-/// [`DepthKinds::Always`], one that doesn't gets its format's. Anything else is plain memory, as
+/// driver asked for. A depth surface that states its packing gets those bits, unless its format is
+/// known and lives on pages of another kind: then it gets its format's. Where the rule is
+/// [`DepthKinds::Always`], so does one that states none. Anything else is plain memory, as
 /// everything was before.
 pub fn memory_kind(rule: DepthKinds, usage: u8, format: u8, attributes: u32) -> MemoryKind {
     let marked = usage & USAGE_DEPTH_STENCIL != 0;
@@ -104,19 +116,23 @@ pub fn memory_kind(rule: DepthKinds, usage: u8, format: u8, attributes: u32) -> 
         }
         return MemoryKind::PLAIN;
     }
+    let said = format!("usage {usage:#x}, format {format:#x}, attributes {attributes:#x}");
     let chosen = match (stated(attributes), rule) {
-        // OpenGL makes a big float depth buffer from pieces, and one of them can come with a word
-        // that reads as fixed point. A piece of the wrong kind faults the depth unit, so the format
-        // decides when the two disagree on float.
-        (Some(bits), _) if format_bits.is_some_and(|known| known & Z_FLOAT != bits & Z_FLOAT) => {
-            log::debug!("a depth surface's attributes {attributes:#x} disagree with its format {format:#x}");
+        (Some(bits), _) if format_bits.is_some_and(|known| disagrees(bits, known)) => {
+            log::debug!("a depth surface's attributes name another page kind than its format ({said})");
             format_bits
         }
-        (Some(bits), _) => Some(bits),
+        (Some(bits), _) => {
+            let packing_unsaid =
+                view_class(MemoryKind(bits)) == Some(CLASS_Z24S8) && bits & PACKING_BITS == 0;
+            if format_bits.is_none() && packing_unsaid && rule == DepthKinds::Always {
+                log::debug!("a depth surface's format isn't known here ({said}), so it's taken as Z24S8");
+            }
+            Some(bits)
+        }
         (None, DepthKinds::Always) => format_bits,
         (None, DepthKinds::AsStated) => None,
     };
-    let said = format!("usage {usage:#x}, format {format:#x}, attributes {attributes:#x}");
     match chosen {
         Some(bits) => {
             log::debug!("a depth surface ({said}) gets depth memory with {bits:#x}");
@@ -245,9 +261,94 @@ mod tests {
     }
 
     #[test]
-    fn a_stated_packing_wins_over_the_formats() {
+    fn a_piece_that_leaves_its_packing_out_gets_its_formats() {
+        /// A piece's word: its depth, and the packing field at zero.
+        const PIECE: u32 = 0x80_0000;
+        for rule in [AsStated, Always] {
+            for (format, word, kind) in [
+                (FORMAT_Z16, PIECE | DEPTH_16, 0x38_0002),
+                (FORMAT_S8Z24, PIECE | DEPTH_32, 0x08_0004),
+                (FORMAT_DEPTH_24, PIECE | DEPTH_32, 0x08_0004),
+                (FORMAT_S8Z24, packed(PACKING_Z24X8) | DEPTH_32, 0x08_0004),
+                (FORMAT_Z32_FLOAT, 0x2C_0005, 0x14_0004),
+                (FORMAT_Z32_FLOAT_X24S8, 0x14_0004, 0x2C_0005),
+                (0x99, PIECE | DEPTH_32, 0x00_0004),
+            ] {
+                let made = memory_kind(rule, DEPTH_STENCIL, format, word);
+                assert_eq!(made, MemoryKind(kind), "format {format:#x}, word {word:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_known_format_gets_pages_of_its_own_kind_whatever_the_word_says() {
+        // Bits the kind doesn't come from: samples, compression, Z culling, layout, and the top byte.
+        const NOISE: [u32; 5] = [0, 3 << 23, FOUR_SAMPLES | COMPRESS_ANY, 1 << 10, BLOCK_LINEAR];
+        let words = (0..=DEPTH_MASK)
+            .flat_map(|depth| [0, Z_FLOAT].map(|float| depth | float))
+            .flat_map(|word| (0..=PACKING_MASK).map(move |packing| word | packed(packing)));
+        for (word, noise) in words.flat_map(|word| NOISE.map(|noise| (word, noise))) {
+            let asked = word | noise;
+            assert_eq!(asked & KIND_BITS, word, "the noise must leave the kind bits alone");
+            for ((format, own), rule) in
+                FORMAT_PACKINGS.into_iter().flat_map(|known| [(known, AsStated), (known, Always)])
+            {
+                let made = memory_kind(rule, DEPTH_STENCIL, format, asked);
+                let at = format!("format {format:#x}, word {asked:#x}, {rule:?}: {made:?}");
+                let Some(said) = stated(asked) else {
+                    let expected = if rule == Always { MemoryKind(own) } else { MemoryKind::PLAIN };
+                    assert_eq!(made, expected, "{at}");
+                    continue;
+                };
+                let stencil_alone = word == DEPTH_8;
+                if stencil_alone && own & Z_FLOAT == 0 {
+                    assert_eq!(made, MemoryKind(DEPTH_8), "{at}");
+                    continue;
+                }
+                assert_eq!(view_class(made), view_class(MemoryKind(own)), "{at}");
+                assert_eq!(made.0 & Z_FLOAT, own & Z_FLOAT, "{at}");
+                if view_class(MemoryKind(said)) == view_class(MemoryKind(own)) {
+                    assert_eq!(made, MemoryKind(word), "a word that agrees keeps its bits: {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_format_leaves_the_words_packing_in_force() {
+        let unknown = 0x99;
+        for word in 0..=PACKING_MASK {
+            for depth in [DEPTH_16, DEPTH_32, DEPTH_64] {
+                let (fixed, float) = (packed(word) | depth, packed(word) | depth | Z_FLOAT);
+                for asked in [fixed, float] {
+                    let kind = stated(asked).map_or(MemoryKind::PLAIN, MemoryKind);
+                    for rule in [AsStated, Always] {
+                        assert_eq!(memory_kind(rule, DEPTH_STENCIL, unknown, asked), kind, "{asked:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stated_packing_on_pages_of_the_formats_kind_keeps_its_bits() {
         let asked = packed(PACKING_X8Z24) | DEPTH_32;
         assert_eq!(memory_kind(Always, DEPTH_STENCIL, FORMAT_S8Z24, asked), MemoryKind(asked));
+    }
+
+    #[test]
+    fn stencil_alone_stays_stencil_under_a_fixed_point_format() {
+        for rule in [AsStated, Always] {
+            for format in [FORMAT_Z16, FORMAT_S8Z24, FORMAT_DEPTH_24] {
+                assert_eq!(memory_kind(rule, DEPTH_STENCIL, format, DEPTH_8), MemoryKind(DEPTH_8));
+            }
+            // Under a float format the word is wrong on float, and that comes first.
+            assert_eq!(memory_kind(rule, DEPTH_STENCIL, FORMAT_Z32_FLOAT, DEPTH_8), MemoryKind(0x14_0004));
+        }
+        // The RM reads 8 bits as stencil only with the packing at zero. With any other it goes by the
+        // packing, so such a word is held to its format like the rest.
+        let odd = packed(PACKING_Z16) | DEPTH_8;
+        assert_eq!(memory_kind(Always, DEPTH_STENCIL, FORMAT_S8Z24, odd), MemoryKind(0x08_0004));
     }
 
     #[test]
