@@ -8,11 +8,12 @@
 //! - `PWRB` (`PNP0C0C` Control Method Power Button)
 //! - `GED0` (`ACPI0013` Generic Event Device at `ACPI_GED_BASE`, GSI `INTID_ACPI_GED`)
 //! - `TPM0` (`MSFT0101` TPM 2.0 CRB at `TPM_CRB_BASE`, emitted only when `tpm_enabled`)
+//! - Optional `VMOD.VMBS` (Hyper-V VMBus MMIO window and GIC interrupt)
 //! - `L000`..`L003` (`PNP0C0F` PCI interrupt link devices for active-high GSIs `36..=39`)
 //! - `PCI0` (`PNP0A08`/`PNP0A03` ECAM PCIe host bridge with `_CCA=1`, `_CBA`, `_CRS`, `_PRT`,
 //!   `_OSC`, and `RES0` `PNP0C02` ECAM reservation)
 
-use crate::acpi::AcpiConfig;
+use crate::acpi::{AcpiConfig, Arm64HypervAcpiConfig};
 use crate::layout::{
     ACPI_GED_BASE, INTID_ACPI_GED, INTID_PCIE_INTA, INTID_PL011, IpaLayout, PCIE_MMIO32_BASE,
     PCIE_MMIO32_SIZE, PL011_BASE, PL011_SIZE, TPM_CRB_BASE, TPM_CRB_SIZE,
@@ -753,6 +754,40 @@ fn build_tpm_device() -> Vec<u8> {
     )
 }
 
+fn build_vmbus_device(hv: Arm64HypervAcpiConfig) -> Vec<u8> {
+    assert!((16..=1019).contains(&hv.vmbus_gsi), "VMBus requires a GIC PPI or SPI");
+    let last = hv
+        .mmio_size
+        .checked_sub(1)
+        .and_then(|n| hv.mmio_base.checked_add(n))
+        .expect("empty or wrapping VMBus MMIO window");
+    let mmio =
+        aml_qword_memory(false, true, true, MEM_NON_CACHEABLE, true, 0, hv.mmio_base, last, 0, hv.mmio_size);
+    // The userspace SynIC pulses an exclusive, active-high GIC line.
+    let irq = aml_interrupt(true, true, false, false, &[hv.vmbus_gsi]);
+    aml_device(
+        "VMOD",
+        &[
+            aml_name_decl("_HID", &aml_string("ACPI0004")),
+            aml_name_decl("_UID", &encode_int(0)),
+            aml_name_decl("_CCA", &encode_int(1)),
+            aml_name_decl("_CRS", &aml_resource_template(&[mmio])),
+            aml_device(
+                "VMBS",
+                &[
+                    // Windows expects this legacy mixed-case ID, as on Q35.
+                    aml_name_decl("_HID", &aml_string("VMBus")),
+                    aml_name_decl("_CID", &aml_string("VMBUS")),
+                    aml_name_decl("_UID", &encode_int(0)),
+                    aml_name_decl("_STA", &encode_int(0x0F)),
+                    aml_name_decl("_CCA", &encode_int(1)),
+                    aml_name_decl("_CRS", &aml_resource_template(&[irq])),
+                ],
+            ),
+        ],
+    )
+}
+
 fn build_pci_link_devices() -> Vec<Vec<u8>> {
     let mut devs = Vec::with_capacity(PCI_PIN_COUNT as usize);
     for i in 0..PCI_PIN_COUNT {
@@ -774,6 +809,12 @@ fn build_pci_link_devices() -> Vec<Vec<u8>> {
 }
 
 fn build_pci_root_device(layout: IpaLayout) -> Vec<u8> {
+    let (base, size) = (layout.pcie_mmio64_base, layout.pcie_mmio64_size);
+    let last = size
+        .checked_sub(1)
+        .and_then(|offset| base.checked_add(offset))
+        .expect("empty or wrapping PCI MMIO64 window");
+
     // 32 slots * 4 INTx pins, swizzled `(slot + pin) % 4` matching `dtb.rs` and QEMU GPEX.
     let mut prt_entries = Vec::with_capacity((PCI_SLOT_COUNT * PCI_PIN_COUNT) as usize);
     for slot in 0..PCI_SLOT_COUNT {
@@ -806,18 +847,7 @@ fn build_pci_root_device(layout: IpaLayout) -> Vec<u8> {
             0,
             PCIE_MMIO32_SIZE as u32,
         ),
-        aml_qword_memory(
-            false,
-            true,
-            true,
-            MEM_NON_CACHEABLE,
-            true,
-            0,
-            layout.pcie_mmio64_base,
-            layout.pcie_mmio64_base + layout.pcie_mmio64_size - 1,
-            0,
-            layout.pcie_mmio64_size,
-        ),
+        aml_qword_memory(false, true, true, MEM_NON_CACHEABLE, true, 0, base, last, 0, size),
     ]);
 
     // Reserve the 256 MiB ECAM window as a motherboard resource (`PNP0C02`),
@@ -874,6 +904,9 @@ pub fn build_dsdt_aml(cfg: &AcpiConfig) -> Vec<u8> {
     }
     sb_children.extend(build_pci_link_devices());
     sb_children.push(build_pci_root_device(cfg.ipa_layout));
+    if let Some(hv) = cfg.hyperv {
+        sb_children.push(build_vmbus_device(hv));
+    }
 
     aml_scope("\\_SB", &sb_children)
 }

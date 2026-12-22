@@ -6,30 +6,60 @@
 mod cli;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod control_target;
+mod disks;
+// Only a Mac has a machine that uses it so far. Elsewhere the tests do.
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 mod input;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod runtime;
+mod slots;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod topology_tests;
+mod validate;
 
+use crate::devices::vmbus::VmbusGuid;
+use crate::layout::host_page_size;
+use crate::pci::PciBdf;
+use crate::virtio::blk::BlockFlushMode;
+use crate::virtio::net::DEFAULT_GUEST_MAC;
+use crate::virtio::serial::VirtioSerialConfig;
+pub use cli::{CLI_USAGE, CliParseOutcome};
+pub use disks::{DiskController, DiskCowMode, DiskSpec, HandedDrive, HandedDriveKind};
+use kosm_bus_host::{KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_NET, NetGuestFwd, NetHostFwd};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use runtime::Machine;
+pub(crate) use slots::PciSlotPlan;
+#[cfg(test)]
+pub(crate) use slots::extra_disk_bdf;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use kosm_bus_host::{KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_NET, NetGuestFwd, NetHostFwd};
+pub const DEFAULT_VMBUS_MMIO_BASE: u64 = 0x100_0000_0000;
 
-pub use cli::{CLI_USAGE, CliParseOutcome};
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use runtime::Machine;
+pub const DEFAULT_VMBUS_MMIO_SIZE: u64 = 0x10_0000_0000;
 
-use crate::pci::PciBdf;
-use crate::virtio::blk::BlockFlushMode;
-use crate::virtio::net::DEFAULT_GUEST_MAC;
+pub const DEFAULT_NVFWD_WIN_GB: u32 = 64;
 
+pub const DEFAULT_VIRGL_HOSTMEM_MB: u64 = 8192;
+
+pub const DEFAULT_VIRGL_WIDTH: u32 = 1920;
+pub const DEFAULT_VIRGL_HEIGHT: u32 = 1080;
+const MIN_NVFWD_WIN_GB: u32 = 1;
+const MAX_NVFWD_WIN_GB: u32 = 256;
+const MIN_VIRGL_HOSTMEM_MB: u64 = 64;
+const MAX_VIRGL_HOSTMEM_MB: u64 = 65_536;
+
+const MIN_VIRGL_DIM: u32 = 64;
+
+const MAX_VIRGL_DIM: u32 = 4095;
+
+const MAX_FW_CFG_OPT_NAME_LEN: usize = 55;
 const DEFAULT_VIRTIO_NET_MTU: u16 = 1500;
+
 const MIN_PVG_HOSTMEM_MB: u64 = 256;
 const MAX_PVG_HOSTMEM_MB: u64 = 16_384;
 const DEFAULT_LINUX_PVG_SLOT: u8 = 0x10;
@@ -59,25 +89,6 @@ impl GuestOs {
     }
 }
 
-/// Primary boot disk controller type attached at `00:02.0` (unless displaced by `--pvg-slot`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum DiskController {
-    #[default]
-    Virtio,
-    Nvme,
-}
-
-impl DiskController {
-    /// Parse a `--disk-controller` value (`"virtio"` or `"nvme"`).
-    pub fn parse(v: &str) -> Result<Self, String> {
-        match v.trim().to_ascii_lowercase().as_str() {
-            "virtio" | "virtio-blk" => Ok(Self::Virtio),
-            "nvme" => Ok(Self::Nvme),
-            other => Err(format!("invalid --disk-controller '{other}' (expected virtio or nvme)")),
-        }
-    }
-}
-
 /// UEFI boot order preference exposed via `fw_cfg` `"bootorder"` (`--boot-order cd,hd|hd,cd`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BootOrder {
@@ -96,27 +107,90 @@ impl BootOrder {
     }
 }
 
-/// Per-disk attachment specification (`--disk <path>` or `--disk-spec <json>`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiskSpec {
-    pub path: PathBuf,
-    pub read_only: bool,
-    /// Explicit per-disk controller (`None` inherits `MachineConfig::disk_controller`).
-    pub controller: Option<DiskController>,
-    /// Optional explicit serial (`None` uses `cfg.disk_serial` for primary, `extra{idx}` for extras).
-    pub serial: Option<String>,
+/// x86_64 System Management Mode (SMM) policy (`--smm <auto|on|off>`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum SmmMode {
+    /// Automatically enable SMM for OVMF Windows 11 x64 or persistent `--vars` boots when host
+    /// KVM supports `KVM_CAP_X86_SMM` and `KVM_CAP_MULTI_ADDRESS_SPACE >= 2`.
+    #[default]
+    Auto,
+    /// Require full x86_64 SMM support (fail if direct `--kernel` boot or host lacks SMM).
+    On,
+    /// Disable x86_64 SMM even when host KVM supports it.
+    Off,
 }
 
-impl DiskSpec {
-    /// Construct a read-write disk inheriting `MachineConfig::disk_controller`.
-    pub fn from_path(path: PathBuf) -> Self {
-        Self { path, read_only: false, controller: None, serial: None }
+impl SmmMode {
+    /// Parse a `--smm` value (`"auto"`, `"on"`, `"1"`, `"true"`, `"off"`, `"0"`, or `"false"`).
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "on" | "1" | "true" => Ok(Self::On),
+            "off" | "0" | "false" => Ok(Self::Off),
+            other => Err(format!("invalid --smm '{other}' (expected auto, on, or off)")),
+        }
     }
+}
 
-    /// Resolve the concrete controller for this disk given the VM default `default`.
-    #[inline]
-    pub fn effective_controller(&self, default: DiskController) -> DiskController {
-        self.controller.unwrap_or(default)
+/// x86_64 Hyper-V enlightenments and VMBus policy (`--hyperv [auto|on|off]`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum HypervMode {
+    /// Automatically enable Hyper-V and VMBus for `--guest windows` or whenever any `--gpupv-*`
+    /// option is configured; disabled for `--guest linux` otherwise.
+    #[default]
+    Auto,
+    /// Explicitly enable Hyper-V enlightenments and VMBus.
+    On,
+    /// Explicitly disable Hyper-V enlightenments and VMBus (incompatible with `--gpupv-*`).
+    Off,
+}
+
+impl HypervMode {
+    /// Parse a `--hyperv` value (`"auto"`, `"on"`, `"1"`, `"true"`, `"yes"`, `"off"`, `"0"`, `"false"`, or `"no"`).
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "on" | "1" | "true" | "yes" => Ok(Self::On),
+            "off" | "0" | "false" | "no" => Ok(Self::Off),
+            other => Err(format!("invalid --hyperv '{other}' (expected auto, on, or off)")),
+        }
+    }
+}
+
+/// Resolve whether x86_64 Q35 SMM should be enabled for `cfg` given host KVM SMM support
+/// (`KVM_CAP_X86_SMM` + `KVM_CAP_MULTI_ADDRESS_SPACE >= 2`).
+///
+/// Out-of-process Linux GPU workers (`--nvfwd-sock` / `--virgl-sock`) map the shared guest RAM
+/// `memfd` directly without dynamic SMRAM revocation, so `SmmMode::Auto` resolves to `false` and
+/// `SmmMode::On` fails closed when either is configured. Windows GPU-PV (`--gpupv-*`) accesses
+/// guest RAM in-process through `GuestMemory` DMA barriers and keeps SMM enabled.
+pub fn resolve_smm_enabled(cfg: &MachineConfig, host_supports_smm: bool) -> Result<bool, String> {
+    let has_external_gpu_worker = cfg.nvfwd_sock.is_some() || cfg.virgl_sock.is_some();
+    match cfg.smm {
+        SmmMode::Off => Ok(false),
+        SmmMode::On => {
+            if has_external_gpu_worker {
+                return Err(
+                    "--smm on cannot be combined with out-of-process GPU workers (--nvfwd-sock / --virgl-sock) because they map the shared guest RAM memfd directly without dynamic SMRAM revocation"
+                        .to_string(),
+                );
+            }
+            if cfg.kernel.is_some() {
+                return Err("--smm on requires OVMF firmware boot (incompatible with direct --kernel boot)"
+                    .to_string());
+            }
+            if !host_supports_smm {
+                return Err(
+                    "--smm on requested, but host KVM lacks required SMM support (need KVM_CAP_X86_SMM and KVM_CAP_MULTI_ADDRESS_SPACE >= 2)"
+                        .to_string(),
+                );
+            }
+            Ok(true)
+        }
+        SmmMode::Auto => Ok(!has_external_gpu_worker
+            && cfg.kernel.is_none()
+            && host_supports_smm
+            && (cfg.guest == GuestOs::Windows || !cfg.vars_path.as_os_str().is_empty())),
     }
 }
 
@@ -159,6 +233,8 @@ pub struct MachineConfig {
     pub kosm_bus: Option<String>,
     pub console_log: Option<PathBuf>,
     pub serial_sock: Option<PathBuf>,
+    /// `virtio-serial-pci` and its named ports, on Linux.
+    pub virtio_serial: VirtioSerialConfig,
     pub vmm_sock: Option<PathBuf>,
     pub pid_file: Option<PathBuf>,
     pub tpm_socket: Option<PathBuf>,
@@ -173,6 +249,10 @@ pub struct MachineConfig {
     pub fs_supervisor_sock: Option<PathBuf>,
     pub audio_helper_sock: Option<PathBuf>,
     pub net_helper_sock: Option<PathBuf>,
+    /// NetHelper socket of a second card, the private link to the host beside a first one on a bridge.
+    pub link_net_helper_sock: Option<PathBuf>,
+    /// The private link's address (`--link-net-mac <mac>`).
+    pub link_net_mac: Option<[u8; 6]>,
     pub fs_tag: String,
     pub fs_writable: bool,
     pub fs_project: bool,
@@ -189,6 +269,66 @@ pub struct MachineConfig {
     pub audio_capture: bool,
     pub balloon: bool,
     pub require_sandbox: bool,
+    /// Optional per-vCPU host CPU affinity specification (`--cpu-pin <spec>`, e.g. `"0-3"` or `"2,3,6,7"`).
+    pub cpu_pin: Option<String>,
+    /// Optional per-VM KVM halt-polling cap in nanoseconds (`--halt-poll-ns <ns>`).
+    pub halt_poll_ns: Option<u32>,
+    /// Throwaway copy-on-write disk mode for writable disks (`--disk-cow <off|auto|reflink|overlay>`).
+    pub disk_cow: DiskCowMode,
+    /// Optional Linux `guesthouse-frame-socket` path for `ramfb` boot display (`--frame-sock <path>`).
+    pub frame_sock: Option<PathBuf>,
+    /// Where the VM's window sends its keyboard and pointer, in QMP's words (`--input-sock <path>`, Linux).
+    pub input_sock: Option<PathBuf>,
+    /// Optional pre-opened `/dev/kvm` descriptor passed by a launcher (`--kvm-fd <fd>`).
+    pub kvm_fd: Option<i32>,
+    /// Skip best-effort unprivileged Linux `unshare` namespace isolation (`--no-namespaces`).
+    pub no_namespaces: bool,
+    /// x86_64 Q35 System Management Mode policy (`--smm <auto|on|off>`).
+    pub smm: SmmMode,
+    /// x86_64 Hyper-V enlightenments and VMBus policy (`--hyperv [auto|on|off]`).
+    pub hyperv: HypervMode,
+    /// Optional pre-opened sealed `memfd` for Guest RAM handover (`--ram-fd <fd>`).
+    pub ram_fd: Option<i32>,
+    /// Optional pre-opened sealed 64 GiB `memfd` for the GPU-PV VMBus IOMEM window (`--gpupv-iomem-fd <fd>`).
+    pub gpupv_iomem_fd: Option<i32>,
+    /// Optional Unix socket path for the GPU-PV Global VMBus channel (`--gpupv-global-sock <path>`).
+    pub gpupv_global_sock: Option<PathBuf>,
+    /// Optional Unix socket path for the GPU-PV vGPU VMBus channel (`--gpupv-vgpu-sock <path>`).
+    pub gpupv_vgpu_sock: Option<PathBuf>,
+    /// Optional PCI vendor ID override for `gpupv-render` (`--gpupv-render-vendor <hex-or-dec>`, default `0x1414`).
+    pub gpupv_render_vendor: Option<u16>,
+    /// Optional PCI device ID override for `gpupv-render` (`--gpupv-render-device <hex-or-dec>`, default `0x008E`).
+    pub gpupv_render_device: Option<u16>,
+    /// Optional adapter LUID override for `gpupv-render` (`--gpupv-render-luid <hex-or-dec>`).
+    pub gpupv_render_luid: Option<u64>,
+    /// Optional protocol version override for `gpupv-render` (`--gpupv-render-version <u32>`).
+    pub gpupv_render_version: Option<u32>,
+    /// Optional host capability mask override for `gpupv-render` (`--gpupv-render-hostcaps <u32>`).
+    pub gpupv_render_hostcaps: Option<u32>,
+    /// Optional vGPU instance GUID override shared by `gpupv-vgpu` and `gpupv-render` (`--gpupv-vgpu-guid <uuid>`).
+    pub gpupv_vgpu_guid: Option<String>,
+    /// Guest physical base address of the VMBus MMIO window (`--vmbus-mmio-base <hex-or-dec>`).
+    pub vmbus_mmio_base: u64,
+    /// Guest physical size of the VMBus MMIO window (`--vmbus-mmio-size <hex-or-dec>`).
+    pub vmbus_mmio_size: u64,
+    /// Whether `--vmbus-mmio-base` was explicitly provided on the CLI.
+    pub vmbus_mmio_base_explicit: bool,
+    /// Optional Unix socket path for out-of-process `guesthouse-nvfwd-worker` (`--nvfwd-sock <path>`).
+    pub nvfwd_sock: Option<PathBuf>,
+    /// Guest BAR 4 window size in GiB for `nvfwd` (`--nvfwd-win-gb <u32>`, power-of-two in `1..=256`, default 64).
+    pub nvfwd_win_gb: u32,
+    /// Optional Unix socket path for out-of-process `guesthouse-virgl-worker` (`--virgl-sock <path>`).
+    pub virgl_sock: Option<PathBuf>,
+    /// VirtIO-GPU BAR 2 hostmem size in MiB (`--virgl-hostmem-mb <u64>`, power-of-two in `64..=65536`, default 8192).
+    pub virgl_hostmem_mb: u64,
+    /// VirtIO-GPU initial scanout width in pixels (`--virgl-width <u32>`, `64..=4095`, default 1920).
+    pub virgl_width: u32,
+    /// VirtIO-GPU initial scanout height in pixels (`--virgl-height <u32>`, `64..=4095`, default 1080).
+    pub virgl_height: u32,
+    /// Repeatable `fw_cfg` file entries (`--fw-cfg-file <opt/...=path>`), loaded pre-jail with `O_NOFOLLOW`.
+    pub fw_cfg_files: Vec<(String, PathBuf)>,
+    /// Repeatable `fw_cfg` string entries (`--fw-cfg-string <opt/...=value>`).
+    pub fw_cfg_strings: Vec<(String, String)>,
 }
 
 impl Default for MachineConfig {
@@ -230,6 +370,7 @@ impl Default for MachineConfig {
             kosm_bus: None,
             console_log: None,
             serial_sock: None,
+            virtio_serial: VirtioSerialConfig::default(),
             vmm_sock: None,
             pid_file: None,
             tpm_socket: None,
@@ -244,6 +385,8 @@ impl Default for MachineConfig {
             fs_supervisor_sock: None,
             audio_helper_sock: None,
             net_helper_sock: None,
+            link_net_helper_sock: None,
+            link_net_mac: None,
             fs_tag: DEFAULT_FS_TAG.to_string(),
             fs_writable: false,
             fs_project: false,
@@ -260,6 +403,36 @@ impl Default for MachineConfig {
             audio_capture: false,
             balloon: true,
             require_sandbox: false,
+            cpu_pin: None,
+            halt_poll_ns: None,
+            disk_cow: DiskCowMode::Off,
+            frame_sock: None,
+            input_sock: None,
+            kvm_fd: None,
+            no_namespaces: false,
+            smm: SmmMode::Auto,
+            hyperv: HypervMode::Auto,
+            ram_fd: None,
+            gpupv_iomem_fd: None,
+            gpupv_global_sock: None,
+            gpupv_vgpu_sock: None,
+            gpupv_render_vendor: None,
+            gpupv_render_device: None,
+            gpupv_render_luid: None,
+            gpupv_render_version: None,
+            gpupv_render_hostcaps: None,
+            gpupv_vgpu_guid: None,
+            vmbus_mmio_base: DEFAULT_VMBUS_MMIO_BASE,
+            vmbus_mmio_size: DEFAULT_VMBUS_MMIO_SIZE,
+            vmbus_mmio_base_explicit: false,
+            nvfwd_sock: None,
+            nvfwd_win_gb: DEFAULT_NVFWD_WIN_GB,
+            virgl_sock: None,
+            virgl_hostmem_mb: DEFAULT_VIRGL_HOSTMEM_MB,
+            virgl_width: DEFAULT_VIRGL_WIDTH,
+            virgl_height: DEFAULT_VIRGL_HEIGHT,
+            fw_cfg_files: Vec::new(),
+            fw_cfg_strings: Vec::new(),
         }
     }
 }
@@ -271,12 +444,14 @@ impl MachineConfig {
     }
 
     /// Whether the xHCI 1.1 controller (`qemu-xhci`) should be attached.
-    /// Defaults to `true` whenever `--cdrom`, `--answer-disc`, or `--usb-stick` is present (so
-    /// stock EDK2 can boot ISOs and WinPE sees removable USB media), unless explicitly disabled
-    /// with `--xhci 0`.
+    /// Defaults to `true` for `--guest windows` or whenever `--cdrom`, `--answer-disc`,
+    /// `--usb-stick`, `--camera-sock`, or `--usb-helper-sock` is present (so stock EDK2 and Windows
+    /// guests have USB 3.0 CD-ROM, removable USB media, USB HID, and host USB passthrough), unless
+    /// explicitly disabled with `--xhci 0`.
     pub fn xhci_active(&self) -> bool {
         self.xhci.unwrap_or(
-            self.cdrom.is_some()
+            matches!(self.guest, GuestOs::Windows)
+                || self.cdrom.is_some()
                 || self.answer_disc.is_some()
                 || self.usb_stick.is_some()
                 || self.camera_sock.is_some()
@@ -294,158 +469,50 @@ impl MachineConfig {
         self.tpm_socket.is_some() || self.tpm_builtin
     }
 
-    /// Validate required fields and numeric ranges before creating a VM.
-    pub fn validate(&self) -> Result<(), String> {
-        if self.cpus == 0 || self.cpus > 64 {
-            return Err(format!("--cpus {} must be in 1..=64", self.cpus));
+    /// Whether any `--gpupv-*` option has been configured.
+    pub fn has_any_gpupv_option(&self) -> bool {
+        self.gpupv_iomem_fd.is_some()
+            || self.gpupv_global_sock.is_some()
+            || self.gpupv_vgpu_sock.is_some()
+            || self.gpupv_render_vendor.is_some()
+            || self.gpupv_render_device.is_some()
+            || self.gpupv_render_luid.is_some()
+            || self.gpupv_render_version.is_some()
+            || self.gpupv_render_hostcaps.is_some()
+            || self.gpupv_vgpu_guid.is_some()
+    }
+
+    /// Whether a whole drive of the host's is among the disks, whose discard is an ioctl confinement has
+    /// to leave open. Partitions come over a socket and need nothing.
+    pub fn has_whole_host_drive(&self) -> bool {
+        let is_block = |disk: &DiskSpec| disk.handed.is_some_and(|h| h.kind == HandedDriveKind::Block);
+        self.disks.iter().any(is_block)
+    }
+
+    /// Whether GPU-PV VMBus channels and the `gpupv-render` PCI device are configured.
+    pub fn gpupv_enabled(&self) -> bool {
+        self.gpupv_global_sock.is_some() && self.gpupv_vgpu_sock.is_some()
+    }
+
+    /// Whether Hyper-V enlightenments and VMBus should be enabled for this configuration.
+    pub fn hyperv_enabled(&self) -> bool {
+        match self.hyperv {
+            HypervMode::On => true,
+            HypervMode::Off => false,
+            HypervMode::Auto => matches!(self.guest, GuestOs::Windows) || self.has_any_gpupv_option(),
         }
-        if self.memory_mb < 64 {
-            return Err(format!("--memory-mb {} must be at least 64 MiB", self.memory_mb));
-        }
-        let ram_bytes =
-            self.memory_mb.checked_mul(1024 * 1024).ok_or_else(|| "--memory-mb overflow".to_string())?;
-        if let Some(bits) = self.ipa_bits
-            && !matches!(bits, 36 | 40)
-        {
-            return Err(format!("--ipa-bits {bits} must be 36 or 40"));
-        }
-        let max_ram_size = match self.ipa_bits {
-            Some(bits) => crate::layout::IpaLayout::for_max_ipa_bits(bits)?.max_ram_size,
-            None => crate::layout::MAX_RAM_SIZE,
-        };
-        if ram_bytes > max_ram_size {
-            let label = self.ipa_bits.unwrap_or(crate::layout::IPA_BITS);
-            return Err(format!("--memory-mb {} exceeds {label}-bit IPA RAM ceiling", self.memory_mb));
-        }
-        if self.code_path.as_os_str().is_empty() {
-            return Err("--code <edk2-aarch64-code.fd> is required".to_string());
-        }
-        if self.vars_path.as_os_str().is_empty() {
-            return Err("--vars <vars.fd> is required".to_string());
-        }
-        if !(1..=31).contains(&self.pvg_slot) {
-            return Err(format!("--pvg-slot {} (0x{:02x}) must be in 1..=31", self.pvg_slot, self.pvg_slot));
-        }
-        if let Some(ref sock) = self.tpm_socket
-            && sock.as_os_str().is_empty()
-        {
-            return Err("--tpm-socket path must not be empty".to_string());
-        }
-        if self.tpm_socket.is_some() && self.tpm_builtin {
-            return Err("--tpm-socket and --tpm-builtin 1 are mutually exclusive".to_string());
-        }
-        if self.no_net && self.kosm_net_active() {
-            return Err("--no-net 1 conflicts with --kosm-bus containing 'net'".to_string());
-        }
-        for (idx, disk) in self.disks.iter().enumerate() {
-            if disk.path.as_os_str().is_empty() {
-                return Err(format!("disk[{idx}] path must not be empty"));
-            }
-            if let Some(ref serial) = disk.serial
-                && serial.trim().is_empty()
-            {
-                return Err(format!("disk[{idx}] serial must not be empty"));
-            }
-        }
-        if let Some(ref p) = self.cdrom
-            && p.as_os_str().is_empty()
-        {
-            return Err("--cdrom path must not be empty".to_string());
-        }
-        if let Some(ref p) = self.answer_disc
-            && p.as_os_str().is_empty()
-        {
-            return Err("--answer-disc path must not be empty".to_string());
-        }
-        if let Some(ref p) = self.usb_stick {
-            if p.as_os_str().is_empty() {
-                return Err("--usb-stick path must not be empty".to_string());
-            }
-            if self.xhci == Some(false) {
-                return Err("--usb-stick requires xHCI (incompatible with --xhci 0)".to_string());
-            }
-        }
-        if let Some(ref p) = self.kernel
-            && p.as_os_str().is_empty()
-        {
-            return Err("--kernel path must not be empty".to_string());
-        }
-        if let Some(ref p) = self.initrd {
-            if p.as_os_str().is_empty() {
-                return Err("--initrd path must not be empty".to_string());
-            }
-            if self.kernel.is_none() {
-                return Err("--initrd requires --kernel <path>".to_string());
-            }
-        }
-        if self.append.is_some() && self.kernel.is_none() {
-            return Err("--append requires --kernel <path>".to_string());
-        }
-        if let Some(ref p) = self.serial_sock
-            && p.as_os_str().is_empty()
-        {
-            return Err("--serial-sock path must not be empty".to_string());
-        }
-        if let Some(ref p) = self.fs_supervisor_sock
-            && p.as_os_str().is_empty()
-        {
-            return Err("--fs-supervisor-sock path must not be empty".to_string());
-        }
-        if let Some(ref p) = self.audio_helper_sock
-            && p.as_os_str().is_empty()
-        {
-            return Err("--audio-helper-sock path must not be empty".to_string());
-        }
-        if let Some(ref p) = self.net_helper_sock
-            && p.as_os_str().is_empty()
-        {
-            return Err("--net-helper-sock path must not be empty".to_string());
-        }
-        let _ = PciSlotPlan::from_config(self)?;
-        if self.disk_queues == 0 || self.disk_queues > 8 {
-            return Err(format!("--disk-queues {} must be in 1..=8", self.disk_queues));
-        }
-        if self.mtu < 576 {
-            return Err(format!("--mtu {} must be at least 576", self.mtu));
-        }
-        if self.pvg_hostmem_mb != 0 {
-            if !self.pvg_hostmem_mb.is_power_of_two()
-                || !(MIN_PVG_HOSTMEM_MB..=MAX_PVG_HOSTMEM_MB).contains(&self.pvg_hostmem_mb)
-            {
-                return Err(format!(
-                    "--pvg-hostmem-mb {} must be 0 or a power of 2 in {MIN_PVG_HOSTMEM_MB}..={MAX_PVG_HOSTMEM_MB}",
-                    self.pvg_hostmem_mb
-                ));
-            }
-            if self.pvg_socket.is_some() && !self.pvg_kosm_only {
-                return Err("--pvg-hostmem-mb requires --pvg-kosm-only 1".to_string());
-            }
-        }
-        if let Some(ref spec) = self.kosm_bus {
-            if self.run_dir.as_os_str().is_empty() {
-                return Err("--kosm-bus requires --run-dir <path>".to_string());
-            }
-            let mask = crate::pci::parse_kosm_bus_services(spec)?;
-            if (mask & KOSM_BUS_HOST_SVC_FS) != 0
-                && self.fs_path.is_none()
-                && self.fs_supervisor_sock.is_none()
-            {
-                return Err(
-                    "--kosm-bus includes 'fs' which requires --fs-path <path> or --fs-supervisor-sock <path>"
-                        .to_string(),
-                );
-            }
-        }
-        if self.net_queues == 0 || self.net_queues > 4 {
-            return Err(format!("--net-queues {} must be in 1..=4", self.net_queues));
-        }
-        if self.audio_rate == 0 {
-            return Err("--audio-rate must be greater than 0".to_string());
-        }
-        if self.audio_channels == 0 || self.audio_channels > 2 {
-            return Err(format!("--audio-channels {} must be 1 or 2", self.audio_channels));
-        }
-        Ok(())
+    }
+
+    /// Configured `nvfwd` BAR 4 window size in bytes (`nvfwd_win_gb << 30`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn nvfwd_win_bytes(&self) -> u64 {
+        u64::from(self.nvfwd_win_gb) << 30
+    }
+
+    /// Configured VirtIO-GPU BAR 2 host-visible memory size in bytes (`virgl_hostmem_mb << 20`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn virgl_hostmem_bytes(&self) -> u64 {
+        self.virgl_hostmem_mb << 20
     }
 
     /// Resolved control socket path (`--vmm-sock` or `<run_dir>/vmm.sock`).
@@ -482,94 +549,6 @@ impl MachineConfig {
         } else {
             None
         }
-    }
-}
-
-/// Non-overlapping PCI bus 0 device-slot plan guaranteed never to collide with `pvg_slot`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PciSlotPlan {
-    pub net_bdf: Option<PciBdf>,
-    pub primary_disk_bdf: Option<PciBdf>,
-    pub ram_swap_bdf: Option<PciBdf>,
-    pub rng_bdf: PciBdf,
-    pub balloon_bdf: Option<PciBdf>,
-    pub extra_disk_bdfs: Vec<PciBdf>,
-    pub ahci_bdf: Option<PciBdf>,
-    pub xhci_bdf: Option<PciBdf>,
-    pub pvg_slot: u8,
-}
-
-impl PciSlotPlan {
-    /// Compute deterministic non-overlapping bus 0 slots for `cfg`, reserving slot `0` for the
-    /// host bridge and `cfg.pvg_slot` exclusively for Profil B (`pvg-fwd` + `kosm-bus`).
-    pub(crate) fn from_config(cfg: &MachineConfig) -> Result<Self, String> {
-        if !(1..=31).contains(&cfg.pvg_slot) {
-            return Err(format!("--pvg-slot {} (0x{:02x}) must be in 1..=31", cfg.pvg_slot, cfg.pvg_slot));
-        }
-
-        let mut used_mask: u32 = (1u32 << 0) | (1u32 << cfg.pvg_slot);
-
-        let alloc_from = |mask: &mut u32, start: u8, err_msg: &str| -> Result<PciBdf, String> {
-            for slot in start..32 {
-                if (*mask & (1u32 << slot)) == 0 {
-                    *mask |= 1u32 << slot;
-                    return Ok(PciBdf::new(0, slot, 0));
-                }
-            }
-            Err(err_msg.to_string())
-        };
-
-        let alloc_preferred = |mask: &mut u32, preferred: u8| -> Result<PciBdf, String> {
-            if (1..32).contains(&preferred) && (*mask & (1u32 << preferred)) == 0 {
-                *mask |= 1u32 << preferred;
-                return Ok(PciBdf::new(0, preferred, 0));
-            }
-            alloc_from(mask, 6, "no free PCI bus 0 slots")
-                .or_else(|_| alloc_from(mask, 1, "no free PCI bus 0 slots"))
-        };
-
-        let net_bdf = if !cfg.no_net && !cfg.kosm_net_active() {
-            Some(alloc_preferred(&mut used_mask, 1)?)
-        } else {
-            None
-        };
-        let primary_disk_bdf =
-            if !cfg.disks.is_empty() { Some(alloc_preferred(&mut used_mask, 2)?) } else { None };
-        let ram_swap_bdf = if cfg.ram_swap_mb > 0 { Some(alloc_preferred(&mut used_mask, 3)?) } else { None };
-        let rng_bdf = alloc_preferred(&mut used_mask, 4)?;
-        let balloon_bdf = if cfg.balloon { Some(alloc_preferred(&mut used_mask, 5)?) } else { None };
-
-        let extra_count = cfg.disks.len().saturating_sub(1);
-        let mut extra_disk_bdfs = Vec::with_capacity(extra_count);
-        for _ in 0..extra_count {
-            extra_disk_bdfs.push(alloc_from(&mut used_mask, 6, "too many --disk devices for PCI bus 0")?);
-        }
-
-        // Attach temporary/removable CD-ROM/USB controller strictly AFTER permanent devices
-        // and extra disks so GPU and disk PCI device instances never shift.
-        let use_xhci = cfg.xhci_active();
-        let xhci_bdf = if use_xhci {
-            Some(alloc_from(&mut used_mask, 6, "no free PCI bus 0 slot for xHCI controller")?)
-        } else {
-            None
-        };
-        let ahci_bdf = if !use_xhci && (cfg.cdrom.is_some() || cfg.answer_disc.is_some()) {
-            Some(alloc_from(&mut used_mask, 6, "no free PCI bus 0 slot for AHCI CD-ROM controller")?)
-        } else {
-            None
-        };
-
-        Ok(Self {
-            net_bdf,
-            primary_disk_bdf,
-            ram_swap_bdf,
-            rng_bdf,
-            balloon_bdf,
-            extra_disk_bdfs,
-            ahci_bdf,
-            xhci_bdf,
-            pvg_slot: cfg.pvg_slot,
-        })
     }
 }
 
@@ -627,18 +606,4 @@ pub fn validate_or_create_run_dir(run_dir: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Assigns PCIe BDF for extra `--disk` index `extra_idx` (0-based, after primary `00:02.0`),
-/// starting at `00:06.0` and skipping `pvg_slot` reserved for `pvg-fwd` + `kosm-bus`.
-#[cfg(test)]
-pub(crate) fn extra_disk_bdf(extra_idx: usize, pvg_slot: u8) -> Result<PciBdf, String> {
-    let mut dev = 6usize + extra_idx;
-    if pvg_slot >= 6 && dev >= usize::from(pvg_slot) {
-        dev += 1;
-    }
-    if dev >= 32 {
-        return Err("too many --disk devices for PCI bus 0".to_string());
-    }
-    Ok(PciBdf::new(0, dev as u8, 0))
 }

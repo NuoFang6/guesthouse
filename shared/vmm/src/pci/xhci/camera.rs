@@ -7,7 +7,7 @@
 
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, ErrorKind, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -442,22 +442,9 @@ impl CameraSocketServer {
             libc::fcntl(listener.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
         }
 
-        let mut pipe_fds = [0 as libc::c_int; 2];
-        // SAFETY: valid 2-int array.
-        if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+        let (wake_read, wake_write) = crate::os::create_nonblocking_pipe().inspect_err(|_| {
             let _ = fs::remove_file(&socket_path);
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: both descriptors returned by `pipe()`.
-        let wake_read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-        let wake_write = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
-        for fd in [wake_read.as_raw_fd(), wake_write.as_raw_fd()] {
-            unsafe {
-                let fl = libc::fcntl(fd, libc::F_GETFL);
-                libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-        }
+        })?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_t = Arc::clone(&stop);
@@ -473,11 +460,7 @@ impl CameraSocketServer {
 
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let b = [1u8];
-        // SAFETY: non-blocking write to wake poll().
-        unsafe {
-            libc::write(self.wake_write.as_raw_fd(), b.as_ptr().cast(), 1);
-        }
+        crate::os::wake_raw_fd(self.wake_write.as_raw_fd());
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
@@ -491,19 +474,7 @@ impl Drop for CameraSocketServer {
     }
 }
 
-fn verify_peer_same_uid(stream: &UnixStream) -> bool {
-    let mut euid: libc::uid_t = 0;
-    let mut egid: libc::gid_t = 0;
-    // SAFETY: `stream` is a live Unix socket descriptor.
-    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) } != 0 {
-        return false;
-    }
-    // SAFETY: `geteuid` has no preconditions.
-    euid == unsafe { libc::geteuid() }
-}
-
 fn serve_camera(listener: UnixListener, wake_read: OwnedFd, stop: Arc<AtomicBool>, xhci: Arc<XhciPci>) {
-    // SAFETY: `geteuid` unused here; poll blocks indefinitely with 0 idle wakeups/s.
     while !stop.load(Ordering::Acquire) {
         let mut fds = [
             libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -528,7 +499,7 @@ fn serve_camera(listener: UnixListener, wake_read: OwnedFd, stop: Arc<AtomicBool
             Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
             Err(_) => break,
         };
-        if !verify_peer_same_uid(&stream) {
+        if crate::os::verify_peer_euid(stream.as_raw_fd()).is_err() {
             continue;
         }
         if stream.set_nonblocking(true).is_err() {

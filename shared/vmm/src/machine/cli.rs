@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! CLI argument parser and usage help text for `guesthouse-vmm`.
 
-use std::net::Ipv4Addr;
-use std::path::PathBuf;
-
-use kosm_bus_host::{NetGuestFwd, NetHostFwd};
-
 use super::{
-    BootOrder, DEFAULT_LINUX_PVG_SLOT, DEFAULT_VIRTIO_NET_MTU, DiskController, DiskSpec, GuestOs,
-    MachineConfig,
+    BootOrder, DEFAULT_LINUX_PVG_SLOT, DEFAULT_VIRTIO_NET_MTU, DiskController, DiskCowMode, DiskSpec,
+    GuestOs, HypervMode, MachineConfig, SmmMode,
 };
 use crate::virtio::blk::BlockFlushMode;
 use crate::virtio::net::parse_mac;
+use kosm_bus_host::{NetGuestFwd, NetHostFwd};
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
 
 const DEFAULT_KOSM_NET_MTU: u16 = 32_768;
 const DEFAULT_PVG_HOSTMEM_MB: u64 = 512;
@@ -33,7 +31,7 @@ impl MachineConfig {
         S: AsRef<str>,
     {
         let mut cfg = Self::default();
-        let mut iter = args.into_iter().map(|s| s.as_ref().to_owned());
+        let mut iter = args.into_iter().map(|s| s.as_ref().to_owned()).peekable();
         let mut guest_opt: Option<GuestOs> = None;
         let mut acpi_opt: Option<bool> = None;
         let mut smbios_opt: Option<bool> = None;
@@ -86,7 +84,7 @@ impl MachineConfig {
                 }
                 "--disk-spec" => {
                     let v = next_val("--disk-spec", &mut iter)?;
-                    cfg.disks.push(parse_disk_spec(&v)?);
+                    cfg.disks.push(DiskSpec::parse(&v)?);
                 }
                 "--cdrom" => cfg.cdrom = Some(PathBuf::from(next_val("--cdrom", &mut iter)?)),
                 "--answer-disc" => {
@@ -158,6 +156,25 @@ impl MachineConfig {
                     }
                     cfg.fw_cfg.push((name.to_owned(), val.as_bytes().to_vec()));
                 }
+                "--fw-cfg-file" => {
+                    let v = next_val("--fw-cfg-file", &mut iter)?;
+                    let (name, path) = v
+                        .split_once('=')
+                        .ok_or_else(|| format!("invalid --fw-cfg-file '{v}' (expected opt/...=path)"))?;
+                    Self::validate_fw_cfg_opt_name("--fw-cfg-file", name)?;
+                    if path.is_empty() {
+                        return Err(format!("--fw-cfg-file '{name}' path must not be empty"));
+                    }
+                    cfg.fw_cfg_files.push((name.to_owned(), PathBuf::from(path)));
+                }
+                "--fw-cfg-string" => {
+                    let v = next_val("--fw-cfg-string", &mut iter)?;
+                    let (name, val) = v
+                        .split_once('=')
+                        .ok_or_else(|| format!("invalid --fw-cfg-string '{v}' (expected opt/...=value)"))?;
+                    Self::validate_fw_cfg_opt_name("--fw-cfg-string", name)?;
+                    cfg.fw_cfg_strings.push((name.to_owned(), val.to_owned()));
+                }
                 "--tso" => {
                     let v = next_val("--tso", &mut iter)?;
                     cfg.tso = parse_bool_flag("--tso", &v)?;
@@ -218,6 +235,13 @@ impl MachineConfig {
                 }
                 "--net-helper-sock" => {
                     cfg.net_helper_sock = Some(PathBuf::from(next_val("--net-helper-sock", &mut iter)?));
+                }
+                "--link-net-helper-sock" => {
+                    cfg.link_net_helper_sock =
+                        Some(PathBuf::from(next_val("--link-net-helper-sock", &mut iter)?));
+                }
+                "--link-net-mac" => {
+                    cfg.link_net_mac = Some(parse_mac(&next_val("--link-net-mac", &mut iter)?)?);
                 }
                 "--fs-tag" => cfg.fs_tag = next_val("--fs-tag", &mut iter)?,
                 "--fs-writable" => {
@@ -283,6 +307,125 @@ impl MachineConfig {
                     let v = next_val("--require-sandbox", &mut iter)?;
                     cfg.require_sandbox = parse_bool_flag("--require-sandbox", &v)?;
                 }
+                "--cpu-pin" => {
+                    cfg.cpu_pin = Some(next_val("--cpu-pin", &mut iter)?);
+                }
+                "--halt-poll-ns" => {
+                    let v = next_val("--halt-poll-ns", &mut iter)?;
+                    cfg.halt_poll_ns =
+                        Some(v.parse::<u32>().map_err(|_| format!("invalid --halt-poll-ns '{v}'"))?);
+                }
+                "--disk-cow" => {
+                    let v = next_val("--disk-cow", &mut iter)?;
+                    cfg.disk_cow = DiskCowMode::parse(&v)?;
+                }
+                "--input-sock" => {
+                    cfg.input_sock = Some(PathBuf::from(next_val("--input-sock", &mut iter)?));
+                }
+                "--frame-sock" => {
+                    cfg.frame_sock = Some(PathBuf::from(next_val("--frame-sock", &mut iter)?));
+                }
+                "--kvm-fd" => {
+                    let v = next_val("--kvm-fd", &mut iter)?;
+                    cfg.kvm_fd = Some(v.parse::<i32>().map_err(|_| format!("invalid --kvm-fd '{v}'"))?);
+                }
+                "--no-namespaces" => {
+                    if let Some(next) = iter.peek()
+                        && !next.starts_with('-')
+                    {
+                        let v = iter.next().unwrap();
+                        cfg.no_namespaces = parse_bool_flag("--no-namespaces", &v)?;
+                    } else {
+                        cfg.no_namespaces = true;
+                    }
+                }
+                "--smm" => {
+                    let v = next_val("--smm", &mut iter)?;
+                    cfg.smm = SmmMode::parse(&v)?;
+                }
+                "--hyperv" => {
+                    if let Some(next) = iter.peek()
+                        && !next.starts_with('-')
+                    {
+                        let v = iter.next().unwrap();
+                        cfg.hyperv = HypervMode::parse(&v)?;
+                    } else {
+                        cfg.hyperv = HypervMode::On;
+                    }
+                }
+                "--ram-fd" => {
+                    let v = next_val("--ram-fd", &mut iter)?;
+                    cfg.ram_fd = Some(v.parse::<i32>().map_err(|_| format!("invalid --ram-fd '{v}'"))?);
+                }
+                "--gpupv-iomem-fd" => {
+                    let v = next_val("--gpupv-iomem-fd", &mut iter)?;
+                    cfg.gpupv_iomem_fd =
+                        Some(v.parse::<i32>().map_err(|_| format!("invalid --gpupv-iomem-fd '{v}'"))?);
+                }
+                "--gpupv-global-sock" => {
+                    cfg.gpupv_global_sock = Some(PathBuf::from(next_val("--gpupv-global-sock", &mut iter)?));
+                }
+                "--gpupv-vgpu-sock" => {
+                    cfg.gpupv_vgpu_sock = Some(PathBuf::from(next_val("--gpupv-vgpu-sock", &mut iter)?));
+                }
+                "--gpupv-render-vendor" => {
+                    let v = next_val("--gpupv-render-vendor", &mut iter)?;
+                    cfg.gpupv_render_vendor = Some(parse_u16_hex_or_dec("--gpupv-render-vendor", &v)?);
+                }
+                "--gpupv-render-device" => {
+                    let v = next_val("--gpupv-render-device", &mut iter)?;
+                    cfg.gpupv_render_device = Some(parse_u16_hex_or_dec("--gpupv-render-device", &v)?);
+                }
+                "--gpupv-render-luid" => {
+                    let v = next_val("--gpupv-render-luid", &mut iter)?;
+                    cfg.gpupv_render_luid = Some(parse_u64_hex_or_dec("--gpupv-render-luid", &v)?);
+                }
+                "--gpupv-render-version" => {
+                    let v = next_val("--gpupv-render-version", &mut iter)?;
+                    cfg.gpupv_render_version = Some(parse_u32_hex_or_dec("--gpupv-render-version", &v)?);
+                }
+                "--gpupv-render-hostcaps" => {
+                    let v = next_val("--gpupv-render-hostcaps", &mut iter)?;
+                    cfg.gpupv_render_hostcaps = Some(parse_u32_hex_or_dec("--gpupv-render-hostcaps", &v)?);
+                }
+                "--gpupv-vgpu-guid" => {
+                    cfg.gpupv_vgpu_guid = Some(next_val("--gpupv-vgpu-guid", &mut iter)?);
+                }
+                "--vmbus-mmio-base" => {
+                    let v = next_val("--vmbus-mmio-base", &mut iter)?;
+                    cfg.vmbus_mmio_base = parse_u64_hex_or_dec("--vmbus-mmio-base", &v)?;
+                    cfg.vmbus_mmio_base_explicit = true;
+                }
+                "--vmbus-mmio-size" => {
+                    let v = next_val("--vmbus-mmio-size", &mut iter)?;
+                    cfg.vmbus_mmio_size = parse_u64_hex_or_dec("--vmbus-mmio-size", &v)?;
+                }
+                "--nvfwd-sock" => {
+                    cfg.nvfwd_sock = Some(PathBuf::from(next_val("--nvfwd-sock", &mut iter)?));
+                }
+                "--nvfwd-win-gb" => {
+                    let v = next_val("--nvfwd-win-gb", &mut iter)?;
+                    cfg.nvfwd_win_gb =
+                        v.parse::<u32>().map_err(|_| format!("invalid --nvfwd-win-gb '{v}'"))?;
+                }
+                "--virgl-sock" => {
+                    cfg.virgl_sock = Some(PathBuf::from(next_val("--virgl-sock", &mut iter)?));
+                }
+                "--virgl-hostmem-mb" => {
+                    let v = next_val("--virgl-hostmem-mb", &mut iter)?;
+                    cfg.virgl_hostmem_mb =
+                        v.parse::<u64>().map_err(|_| format!("invalid --virgl-hostmem-mb '{v}'"))?;
+                }
+                "--virgl-width" => {
+                    let v = next_val("--virgl-width", &mut iter)?;
+                    cfg.virgl_width = v.parse::<u32>().map_err(|_| format!("invalid --virgl-width '{v}'"))?;
+                }
+                "--virgl-height" => {
+                    let v = next_val("--virgl-height", &mut iter)?;
+                    cfg.virgl_height =
+                        v.parse::<u32>().map_err(|_| format!("invalid --virgl-height '{v}'"))?;
+                }
+                other if cfg.virtio_serial.take_flag(other, &mut iter)? => {}
                 other => return Err(format!("unknown argument '{other}' (try --help)")),
             }
         }
@@ -318,52 +461,32 @@ impl MachineConfig {
     }
 }
 
-fn parse_disk_spec(raw: &str) -> Result<DiskSpec, String> {
-    #[derive(serde::Deserialize)]
-    struct DiskSpecJson {
-        path: String,
-        #[serde(default)]
-        read_only: bool,
-        controller: Option<String>,
-        serial: Option<String>,
-    }
-
-    let parsed: DiskSpecJson =
-        serde_json::from_str(raw).map_err(|e| format!("invalid --disk-spec JSON: {e}"))?;
-    if parsed.path.is_empty() {
-        return Err("invalid --disk-spec: 'path' must not be empty".to_string());
-    }
-    let controller = match parsed.controller {
-        None => DiskController::Virtio,
-        Some(ref ctrl) => match ctrl.trim().to_ascii_lowercase().as_str() {
-            "virtio-blk" | "virtio" => DiskController::Virtio,
-            "nvme" => DiskController::Nvme,
-            other => {
-                return Err(format!(
-                    "invalid --disk-spec controller '{other}' (expected virtio-blk or nvme)"
-                ));
-            }
-        },
-    };
-    if let Some(ref serial) = parsed.serial
-        && serial.trim().is_empty()
-    {
-        return Err("invalid --disk-spec: 'serial' must not be empty".to_string());
-    }
-    Ok(DiskSpec {
-        path: PathBuf::from(parsed.path),
-        read_only: parsed.read_only,
-        controller: Some(controller),
-        serial: parsed.serial,
-    })
-}
-
 fn parse_bool_flag(flag: &str, v: &str) -> Result<bool, String> {
     match v.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "on" | "yes" => Ok(true),
         "0" | "false" | "off" | "no" => Ok(false),
         other => Err(format!("invalid {flag} '{other}' (expected 0 or 1)")),
     }
+}
+
+fn parse_u16_hex_or_dec(flag: &str, v: &str) -> Result<u16, String> {
+    let number = parse_u64_hex_or_dec(flag, v).ok().and_then(|number| u16::try_from(number).ok());
+    number.ok_or_else(|| format!("invalid {flag} '{v}' (expected decimal or 0x-prefixed hex u16)"))
+}
+
+fn parse_u32_hex_or_dec(flag: &str, v: &str) -> Result<u32, String> {
+    let number = parse_u64_hex_or_dec(flag, v).ok().and_then(|number| u32::try_from(number).ok());
+    number.ok_or_else(|| format!("invalid {flag} '{v}' (expected decimal or 0x-prefixed hex u32)"))
+}
+
+fn parse_u64_hex_or_dec(flag: &str, v: &str) -> Result<u64, String> {
+    let s = v.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+    } else {
+        s.parse::<u64>()
+    }
+    .map_err(|_| format!("invalid {flag} '{v}' (expected decimal or 0x-prefixed hex u64)"))
 }
 
 fn parse_pci_slot(flag: &str, v: &str) -> Result<u8, String> {
@@ -427,6 +550,8 @@ pub const CLI_USAGE: &str = "\
 Usage: guesthouse-vmm [OPTIONS]
 
 Options:
+  --version, -V                   Print guesthouse-vmm version and exit
+  --help, -h                      Print this usage message and exit
   --guest <linux|windows>         Guest OS profile controlling ACPI/NVMe/pvg-slot defaults (default: linux)
   --acpi <0|1>                    Expose ARM64 ACPI 6.4+ tables + ACPI GED (default: 0 Linux, 1 Windows)
   --smbios <0|1>                  Expose SMBIOS 3.0 tables via fw_cfg (default: 1)
@@ -434,20 +559,22 @@ Options:
   --run-dir <path>                Runtime directory (default for vmm.sock, vmm.pid, console.log)
   --cpus <N>                      Number of vCPUs (1..=64, default: 4)
   --memory-mb <MiB>               Guest RAM size in MiB (default: 2048)
-  --ipa-bits <36|40>              Guest IPA width override (default: host max up to 40)
+  --ipa-bits <36|40>              Guest IPA width override, macOS only (default: host max up to 40)
   --code <path>                   Read-only UEFI code flash image (edk2-aarch64-code.fd)
   --vars <path>                   Persistent UEFI NVRAM flash image (vars.fd)
   --disk <path>                   Raw disk image (repeatable; first is primary boot disk)
-  --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\"} (repeatable)
+  --disk-spec <json>              Structured disk JSON: {\"path\",\"read_only\",\"controller\",\"serial\",\"cow\",\"flush\"} (repeatable);
+                                  \"cow\", \"flush\" and, for a host drive left open, {\"fd\",\"kind\":\"block\"|\"nbd\"} for \"path\" are Linux only
   --cdrom <path>                  Attach USB 3.0 CD-ROM ISO on xHCI port 5 (or AHCI with --xhci 0)
   --answer-disc <path>            Attach secondary answer ISO on xHCI port 6 (or AHCI with --xhci 0)
   --usb-stick <path>              Attach removable RW USB 3.0 stick image on xHCI port 9
-  --xhci <0|1>                    Attach xHCI 1.1 controller with USB HID + CD-ROM (default: 1 with CD-ROM)
+  --xhci <0|1>                    Attach xHCI 1.1 controller with USB HID + CD-ROM (default: 1 Windows/CD-ROM/USB)
+  --usb-helper-sock <path>        Out-of-process UsbHelper Unix socket for sandboxed host USB passthrough
   --boot-order <cd,hd|hd,cd>      Expose UEFI fw_cfg bootorder prioritizing CD-ROM or primary disk
   --kernel <path>                 Direct-boot ARM64 Linux kernel image via fw_cfg
   --initrd <path>                 Initrd image paired with --kernel via fw_cfg
   --append <cmdline>              Kernel command line paired with --kernel via fw_cfg
-  --disk-controller <virtio|nvme> Primary boot disk controller (default: virtio Linux, nvme Windows)
+  --disk-controller <virtio|nvme> Primary boot disk controller, on Linux also sata (default: virtio Linux, nvme Windows)
   --disk-serial <str>             Primary disk serial (default: win0)
   --disk-queues <N>               Primary disk I/O queue count (1..=8, default: 4)
   --disk-flush <mode>             Flush mode: barrier | full | none (default: barrier)
@@ -458,6 +585,8 @@ Options:
   --hostfwd <tcp|udp:host:guest>  Forward 127.0.0.1:host -> 10.0.2.15:guest (repeatable)
   --mtu <bytes>                   NIC MTU (default: 32768 with Kosm-Net, else 1500)
   --fw-cfg <name=value>           Register fw_cfg file entry (repeatable)
+  --fw-cfg-file <opt/...=path>    Register fw_cfg file loaded pre-jail with O_NOFOLLOW, <= 1 MiB (repeatable)
+  --fw-cfg-string <opt/...=val>   Register fw_cfg string entry under opt/ (repeatable)
   --tso <0|1>                     Enable Apple Silicon ACTLR_EL1.EnTSO (default: 1)
   --balloon <0|1>                 Attach virtio-balloon-pci at 00:05.0 (default: 1)
   --tpm-socket <path>             Attach TPM 2.0 CRB backed by external swtpm Unix control socket
@@ -472,7 +601,9 @@ Options:
   --fs-bin <path>                 Optional path to guesthouse-fsd helper binary
   --fs-supervisor-sock <path>     Out-of-process FsdSupervisor Unix socket for zero-spawn Kosm-FS
   --audio-helper-sock <path>      Out-of-process AudioHelper Unix socket for sandboxed CoreAudio
-  --net-helper-sock <path>        Out-of-process NetHelper Unix socket for sandboxed Kosm-Net NAT
+  --net-helper-sock <path>        NetHelper Unix socket the guest's network goes through, Kosm-Net's or virtio-net's
+  --link-net-helper-sock <path>   NetHelper Unix socket of a second card, the private link to the host (Linux)
+  --link-net-mac <mac>            MAC address of the private link's card
   --fs-tag <str>                  Kosm-FS mount tag (default: guesthouse-fs)
   --fs-writable <0|1>             Allow writes in Kosm-FS (default: 0)
   --fs-project <0|1>              Project-files optimization in Kosm-FS (default: 0)
@@ -487,10 +618,43 @@ Options:
   --audio-volume <0..255>         Kosm-Audio initial volume (default: 204)
   --audio-muted <0|1>             Kosm-Audio initial mute state (default: 0)
   --audio-capture <0|1>           Enable Kosm-Audio capture ring (default: 0)
-  --console-log <path>            PL011 serial console log file path (appended to, up to 16 MiB)
+  --console-log <path>            Serial console log file path (up to 16 MiB; on Linux with its newest end, on a Mac appended to)
   --serial-sock <path>            Interactive PL011 Unix stream socket path (0600, getpeereid)
+  --virtio-serial <0|1>           Linux: attach a virtio-serial-pci controller, also without a port (default: 0)
+  --virtio-serial-port <name=sock> Linux: named port on that controller, served on a Unix socket (0600; repeatable)
   --vmm-sock <path>               Control Unix socket path (default: <run-dir>/vmm.sock)
   --pid-file <path>               PID file path (default: <run-dir>/vmm.pid)
-  --require-sandbox <0|1>         Fail startup if strict Seatbelt sandbox cannot be entered (default: 0)
+  --require-sandbox <0|1>         Fail startup if strict OS sandbox cannot be entered (default: 0)
+  --cpu-pin <spec>                Pin vCPUs to host CPUs, e.g. 0-3 or 2,3,6,7 (Linux KVM)
+  --halt-poll-ns <ns>             Per-VM KVM halt-poll cap in nanoseconds (0 disables; Linux KVM)
+  --disk-cow <mode>               Throwaway disk CoW mode, Linux only: off | auto | reflink | overlay (default: off).
+                                  Writes go to a nameless file beside the image, or to a disk spec's \"scratch_fd\"
+  --input-sock <path>             Linux: the window's keyboard and pointer, in QMP (0600, peer euid)
+  --frame-sock <path>             Linux ramfb guesthouse-frame-socket listener path
+  --kvm-fd <fd>                   Pre-opened /dev/kvm file descriptor (>= 3; Linux KVM)
+  --ram-fd <fd>                   Pre-opened sealed memfd for guest RAM handover (>= 3; Linux KVM)
+  --no-namespaces [0|1]           Skip unprivileged Linux user/net/ipc/uts namespace isolation
+  --smm <auto|on|off>             x86_64 Q35 System Management Mode policy (default: auto)
+  --hyperv [auto|on|off]          Hyper-V enlightenments and VMBus policy (default: auto)
+  --gpupv-iomem-fd <fd>           Pre-opened sealed memfd for GPU-PV VMBus IOMEM window (>= 3)
+  --gpupv-global-sock <path>      Unix socket path for GPU-PV Global VMBus channel
+  --gpupv-vgpu-sock <path>        Unix socket path for GPU-PV vGPU VMBus channel
+  --gpupv-render-vendor <id>      PCI vendor ID for gpupv-render (hex or dec, default: 0x1414)
+  --gpupv-render-device <id>      PCI device ID for gpupv-render (hex or dec, default: 0x008E)
+  --gpupv-render-luid <u64>       Host GPU adapter LUID for gpupv-render (hex or dec)
+  --gpupv-render-version <u32>    GPU-PV protocol version for gpupv-render (default: 43)
+  --gpupv-render-hostcaps <u32>   GPU-PV host capability mask for gpupv-render (default: 1)
+  --gpupv-vgpu-guid <uuid>        Override vGPU instance GUID for gpupv-vgpu and gpupv-render
+  --vmbus-mmio-base <addr>        VMBus MMIO window guest physical base (default: 0x10000000000)
+  --vmbus-mmio-size <bytes>       VMBus MMIO window size in bytes (default: 0x1000000000)
+  --nvfwd-sock <path>             Out-of-process guesthouse-nvfwd-worker Unix socket (Linux NVIDIA guest)
+  --nvfwd-win-gb <GiB>            nvfwd BAR 4 window size in GiB (power of 2 in 1..=256, default: 64)
+  --virgl-sock <path>             Out-of-process guesthouse-virgl-worker Unix socket (Linux AMD/Intel guest)
+  --virgl-hostmem-mb <MiB>        VirtIO-GPU BAR 2 hostmem in MiB (power of 2 in 64..=65536, default: 8192)
+  --virgl-width <px>              VirtIO-GPU initial scanout width (64..=16384, default: 1920)
+  --virgl-height <px>             VirtIO-GPU initial scanout height (64..=16384, default: 1080)
   -V, --version                   Print version
   -h, --help                      Show this help";
+
+#[cfg(test)]
+mod tests;

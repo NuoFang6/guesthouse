@@ -7,7 +7,7 @@
 //! `STNP`/`LDPSW`/`STGP`), `PRFM`, and `DC` cache maintenance on MMIO.
 //! Enforces single-page and direction matching against the hardware-reported fault address.
 
-use guesthouse_hvf_sys::HvError;
+use crate::error::VmmError;
 
 use crate::layout::ARCH_MIN_PAGE_SIZE;
 use crate::mem::GuestPhysReader;
@@ -382,20 +382,20 @@ fn decode_pair_ldst(insn: u32) -> Option<DecodedInsn> {
 /// Abstract vCPU register access used by [`emulate_isv0`].
 pub trait VcpuRegAccess {
     /// Read GPR `X0..=X30`; `reg == 31` returns `0` (`XZR`).
-    fn read_gpr(&self, reg: u8) -> Result<u64, HvError>;
+    fn read_gpr(&self, reg: u8) -> Result<u64, VmmError>;
     /// Write GPR `X0..=X30`; `reg == 31` is discarded (`XZR`).
-    fn write_gpr(&mut self, reg: u8, val: u64) -> Result<(), HvError>;
+    fn write_gpr(&mut self, reg: u8, val: u64) -> Result<(), VmmError>;
     /// Read base register `X0..=X30` or active `SP` when `rn == 31`.
-    fn read_base(&self, rn: u8) -> Result<u64, HvError>;
+    fn read_base(&self, rn: u8) -> Result<u64, VmmError>;
     /// Write base register `X0..=X30` or active `SP` when `rn == 31`.
-    fn write_base(&mut self, rn: u8, val: u64) -> Result<(), HvError>;
+    fn write_base(&mut self, rn: u8, val: u64) -> Result<(), VmmError>;
     /// Read 128-bit SIMD/FP register `Q0..=Q31`.
-    fn read_simd(&self, reg: u8) -> Result<[u8; 16], HvError>;
+    fn read_simd(&self, reg: u8) -> Result<[u8; 16], VmmError>;
     /// Write 128-bit SIMD/FP register `Q0..=Q31` (upper unused bytes already zeroed by caller).
-    fn write_simd(&mut self, reg: u8, val: [u8; 16]) -> Result<(), HvError>;
+    fn write_simd(&mut self, reg: u8, val: [u8; 16]) -> Result<(), VmmError>;
 }
 
-/// Fault context reported by HVF on an `ISV=0` Data Abort exit.
+/// Fault context reported by the hypervisor on an `ISV=0` Data Abort exit.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FaultContext {
     pub fault_va: u64,
@@ -404,7 +404,7 @@ pub struct FaultContext {
 }
 
 /// Outcome error when an `ISV=0` instruction cannot be safely emulated.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EmulError {
     /// Opcode is not a recognized emulatable load/store or NOP.
     UnhandledInsn(u32),
@@ -412,11 +412,11 @@ pub enum EmulError {
     /// or disagreed with the faulting read/write direction.
     FaultMismatch,
     /// Hypervisor register access failed.
-    Hv(HvError),
+    Hv(VmmError),
 }
 
-impl From<HvError> for EmulError {
-    fn from(err: HvError) -> Self {
+impl From<VmmError> for EmulError {
+    fn from(err: VmmError) -> Self {
         Self::Hv(err)
     }
 }
@@ -447,7 +447,7 @@ fn load_extend(raw: u64, size_bytes: usize, sign_extend: bool, width_32: bool) -
 }
 
 /// Compute `(access_va, writeback_base)` from base register value and addressing mode.
-fn eval_addr(regs: &dyn VcpuRegAccess, rn: u8, addr: AddrMode) -> Result<(u64, Option<u64>), HvError> {
+fn eval_addr(regs: &dyn VcpuRegAccess, rn: u8, addr: AddrMode) -> Result<(u64, Option<u64>), VmmError> {
     let base = regs.read_base(rn)?;
     match addr {
         AddrMode::Offset(off) => Ok((base.wrapping_add_signed(off), None)),

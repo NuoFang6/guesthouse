@@ -3,9 +3,10 @@
 //! Command List / Command Header / H2D FIS / PRDT execution engine.
 
 use super::atapi::{AtapiExec, AtapiOutcome, AtapiState};
+use super::disk::{self, AtaDisk};
 use super::media::{CdromMedia, PrdtError, PrdtWriter};
 use super::regs::*;
-use super::worker::AsyncReadJob;
+use super::worker::{AsyncJob, JobWork};
 use crate::mem::GuestMemory;
 
 /// Register, FIS, and ATAPI logical unit state for one implemented AHCI port.
@@ -27,9 +28,14 @@ pub(super) struct AhciPort {
     pub(super) in_flight_mask: u32,
     pub(super) io_gen: u64,
     pub(super) swap_waiters: usize,
+    /// A disk's command failed. The port then does nothing more until the guest has taken `ST` back, and
+    /// `PxCI`, `PxTFD` and the current slot stay as they are for the guest to see which one it was.
+    halted: bool,
     pub(super) srst: bool,
     pub(super) init_fis_pending: bool,
     pub(super) atapi: AtapiState,
+    /// The disk on this port, in place of the drive for discs.
+    pub(super) disk: Option<AtaDisk>,
 }
 
 impl AhciPort {
@@ -52,10 +58,21 @@ impl AhciPort {
             in_flight_mask: 0,
             io_gen: 0,
             swap_waiters: 0,
+            halted: false,
             srst: false,
             init_fis_pending: true,
             atapi: AtapiState::new(port_idx, media),
+            disk: None,
         }
+    }
+
+    pub(super) fn with_disk(port_idx: usize, disk: AtaDisk) -> Self {
+        Self { sig: PXSIG_ATA, disk: Some(disk), ..Self::new(port_idx, None) }
+    }
+
+    /// What tells a disk from a drive for discs, in the port's register and in a FIS.
+    fn signature(&self) -> u32 {
+        if self.disk.is_some() { PXSIG_ATA } else { PXSIG_ATAPI }
     }
 
     #[inline]
@@ -78,6 +95,23 @@ impl AhciPort {
         (self.cmd & PXCMD_ST) != 0
     }
 
+    /// A disk with commands of the guest's that will end without the guest doing anything.
+    pub(super) const fn disk_is_busy(&self) -> bool {
+        self.disk.is_some() && self.ci != 0 && !self.halted
+    }
+
+    /// To call for each error a command ends with. The drive for discs goes on after one.
+    pub(super) const fn halt_disk(&mut self) {
+        self.halted = self.disk.is_some();
+    }
+
+    /// Takes the command in `slot` off the guest's list, unless it is what halted the port.
+    pub(super) const fn end_command(&mut self, slot: u32) {
+        if !self.halted {
+            self.ci &= !(1 << slot);
+        }
+    }
+
     pub(super) fn write_rx_fis(&self, mem: &GuestMemory, offset: u64, fis: &[u8; 20]) {
         let fb = self.fb_gpa();
         if self.fre_enabled()
@@ -89,7 +123,8 @@ impl AhciPort {
     }
 
     pub(super) fn write_signature_fis(&mut self, mem: &GuestMemory, interrupt: bool) {
-        let fis = build_d2h_fis(interrupt, ATA_STAT_DRDY | ATA_STAT_DSC, 0x01, 0x01, 0x14, 0xeb, 0x00, 0x01);
+        let [count, lba0, lba1, lba2] = self.signature().to_le_bytes();
+        let fis = build_d2h_fis(interrupt, ATA_STAT_DRDY | ATA_STAT_DSC, 0x01, lba0, lba1, lba2, 0x00, count);
         self.write_rx_fis(mem, RX_FIS_D2H_REG_OFF, &fis);
         self.init_fis_pending = false;
     }
@@ -103,7 +138,7 @@ impl AhciPort {
         self.ie = 0;
         self.cmd = PXCMD_POD | PXCMD_SUD;
         self.tfd = PXTFD_READY;
-        self.sig = PXSIG_ATAPI;
+        self.sig = self.signature();
         self.ssts = PXSSTS_PRESENT_GEN3_ACTIVE;
         self.sctl = 0;
         self.serr = 0;
@@ -111,20 +146,25 @@ impl AhciPort {
         self.ci = 0;
         self.in_flight_mask = 0;
         self.io_gen = self.io_gen.wrapping_add(1);
+        self.halted = false;
         self.srst = false;
         self.init_fis_pending = true;
         self.atapi.reset_transport();
+        if let Some(disk) = &mut self.disk {
+            disk.reset();
+        }
     }
 
     pub(super) fn finish_comreset(&mut self, mem: &GuestMemory) {
         self.tfd = PXTFD_READY;
-        self.sig = PXSIG_ATAPI;
+        self.sig = self.signature();
         self.ssts = PXSSTS_PRESENT_GEN3_ACTIVE;
         self.serr = 0;
         self.sact = 0;
         self.ci = 0;
         self.in_flight_mask = 0;
         self.io_gen = self.io_gen.wrapping_add(1);
+        self.halted = false;
         self.srst = false;
         self.atapi.reset_transport();
         if self.fre_enabled() && self.fb_gpa() != 0 {
@@ -184,6 +224,7 @@ impl AhciPort {
             self.ci = 0;
             self.sact = 0;
             self.in_flight_mask = 0;
+            self.halted = false;
             self.io_gen = self.io_gen.wrapping_add(1);
             gen_bumped = true;
         }
@@ -227,18 +268,19 @@ impl AhciPort {
 // Command Header / H2D FIS / ATA & ATAPI Execution Engine
 // ---------------------------------------------------------------------------
 
-fn write_prdbc(mem: &GuestMemory, hdr_gpa: u64, prdbc: u32) {
+pub(super) fn write_prdbc(mem: &GuestMemory, hdr_gpa: u64, prdbc: u32) {
     if let Some(gpa) = hdr_gpa.checked_add(4) {
         let _ = mem.write_u32_le(gpa, prdbc);
     }
 }
 
-fn fail_host_bus(port: &mut AhciPort, mem: &GuestMemory, is_bits: u32) {
+pub(super) fn fail_host_bus(port: &mut AhciPort, mem: &GuestMemory, is_bits: u32) {
     let status = ATA_STAT_DRDY | ATA_STAT_ERR;
     port.tfd = (u32::from(ATA_ERR_ABRT) << 8) | u32::from(status);
     let d2h = build_d2h_fis(true, status, ATA_ERR_ABRT, 0, 0, 0, 0, 0);
     port.write_rx_fis(mem, RX_FIS_D2H_REG_OFF, &d2h);
     port.is |= is_bits | PXIS_TFES | PXIS_DHRS;
+    port.halt_disk();
 }
 
 /// Write PRDBC, `PxTFD`, optional PIO Setup FIS, D2H Register FIS, and `PxIS` for a completed
@@ -290,14 +332,11 @@ pub(super) fn complete_atapi_packet(
     }
 }
 
-/// Drain ready slots from `port.ci` in slot order until `port.ci == 0` or an async ATAPI sector
-/// read is started (at most one in-flight async read per port, preserving ATAPI command ordering).
-pub(super) fn drain_port_slots(
-    port_idx: usize,
-    port: &mut AhciPort,
-    mem: &GuestMemory,
-) -> Option<AsyncReadJob> {
-    if !port.st_enabled() || port.in_flight_mask != 0 || port.swap_waiters > 0 || port.ci == 0 {
+/// Drain ready slots from `port.ci` in slot order until `port.ci == 0`, an error halts the port or a command
+/// goes to the worker (at most one in flight per port, preserving the order of the commands).
+pub(super) fn drain_port_slots(port_idx: usize, port: &mut AhciPort, mem: &GuestMemory) -> Option<AsyncJob> {
+    if !port.st_enabled() || port.halted || port.in_flight_mask != 0 || port.swap_waiters > 0 || port.ci == 0
+    {
         return None;
     }
     for slot in 0u32..32 {
@@ -309,14 +348,17 @@ pub(super) fn drain_port_slots(
         if let Some(job) = execute_command_slot(port_idx, slot, port, mem) {
             return Some(job);
         }
-        port.ci &= !bit;
+        port.end_command(slot);
+        if port.halted {
+            break;
+        }
     }
     None
 }
 
 /// Execute one AHCI command header in `slot` on `port_idx`.
 ///
-/// Returns `Some(AsyncReadJob)` when a non-zero ATAPI `READ(10)` / `READ(12)` has been
+/// Returns `Some(AsyncJob)` when a non-zero ATAPI `READ(10)` / `READ(12)` or a disk's command has been
 /// validated and handed off to the AHCI worker thread (leaving `PxCI` bit `slot` set until
 /// completion), or `None` when the command completed synchronously.
 fn execute_command_slot(
@@ -324,7 +366,7 @@ fn execute_command_slot(
     slot: u32,
     port: &mut AhciPort,
     mem: &GuestMemory,
-) -> Option<AsyncReadJob> {
+) -> Option<AsyncJob> {
     let clb = port.clb_gpa();
     let Some(hdr_gpa) = (clb != 0).then(|| clb.checked_add(u64::from(slot) * 32)).flatten() else {
         fail_host_bus(port, mem, PXIS_HBFS);
@@ -364,6 +406,7 @@ fn execute_command_slot(
         let d2h = build_d2h_fis(true, status, ATA_ERR_ABRT, 0, 0, 0, 0, 0);
         port.write_rx_fis(mem, RX_FIS_D2H_REG_OFF, &d2h);
         port.is |= PXIS_DHRS | PXIS_TFES;
+        port.halt_disk();
         return None;
     }
 
@@ -375,7 +418,7 @@ fn execute_command_slot(
             port.tfd = PXTFD_READY;
         } else if port.srst {
             port.srst = false;
-            port.sig = PXSIG_ATAPI;
+            port.sig = port.signature();
             port.tfd = PXTFD_READY;
             port.atapi.device_reset();
             port.write_signature_fis(mem, false);
@@ -389,6 +432,13 @@ fn execute_command_slot(
         fail_host_bus(port, mem, PXIS_HBFS);
         return None;
     };
+
+    if port.disk.is_some() {
+        let job = disk::execute(port, mem, hdr_gpa, &cfis, &mut prdt)?;
+        port.in_flight_mask |= 1u32 << slot;
+        let (io_gen, prdt) = (port.io_gen, prdt.into_disk_cursor());
+        return Some(AsyncJob { port_idx, slot, io_gen, hdr_gpa, work: JobWork::Disk(job), prdt });
+    }
 
     match cfis[2] {
         ATA_CMD_IDENTIFY_PACKET => {
@@ -487,15 +537,12 @@ fn execute_command_slot(
                 AtapiExec::AsyncRead(prepared) => {
                     port.in_flight_mask |= 1u32 << slot;
                     port.tfd = (port.tfd & !0xff) | u32::from(ATA_STAT_BSY | ATA_STAT_DRDY);
-                    Some(AsyncReadJob {
+                    Some(AsyncJob {
                         port_idx,
                         slot,
                         io_gen: port.io_gen,
                         hdr_gpa,
-                        is_dma,
-                        media: prepared.media,
-                        byte_offset: prepared.byte_offset,
-                        target_bytes: prepared.target_bytes,
+                        work: JobWork::Disc { read: prepared, is_dma },
                         prdt: prdt.into_owned(),
                     })
                 }

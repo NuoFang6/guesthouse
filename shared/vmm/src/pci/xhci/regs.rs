@@ -38,8 +38,9 @@ pub(super) const MSIX_PBA_OFF: u32 = 0x3800;
 // ---------------------------------------------------------------------------
 
 pub(super) const MAX_SLOTS: usize = 16;
-/// Ports 1..=4 are USB 2.0 (HS); Ports 5..=9 are USB 3.0 (SS).
-pub(super) const MAX_PORTS: usize = 9;
+/// Ports 1..=4 are USB 2.0 (HS); Ports 5..=9 are USB 3.0 (SS); Ports 10..=16 are USB 2.0 again.
+/// Room for each port. Not every controller has them all ([`port_count`]).
+pub(super) const MAX_PORTS: usize = 16;
 pub(super) const USB2_PORT_START: usize = 1; // 1-based
 pub(super) const USB2_PORT_COUNT: usize = 4;
 pub(super) const USB3_PORT_START: usize = 5; // 1-based
@@ -54,6 +55,35 @@ pub(super) const PORT_ANSWER_DISC: usize = 6; // USB 3.0
 pub(super) const PORT_PASSTHROUGH_USB3_A: usize = 7; // USB 3.0 (SS passthrough)
 pub(super) const PORT_PASSTHROUGH_USB3_B: usize = 8; // USB 3.0 (SS passthrough)
 pub(super) const PORT_USB_STICK: usize = 9; // USB 3.0 (removable RW stick)
+/// USB 2.0, after the others, so that none of them changes its number.
+pub(super) const PORT_HID_MOUSE: usize = 10;
+
+/// Whether the controller has the USB 2.0 ports after the relative mouse's, for devices of the PC. The Mac's
+/// guests keep the ports they know.
+pub(super) const MORE_USB2_PORTS: bool = cfg!(target_os = "linux");
+/// The ports a device of the PC can be on, and whether each is USB 3.0. With all of them and everything the
+/// VMM has of its own, each of the [`MAX_SLOTS`] is used.
+pub(super) const PASSTHROUGH_PORTS: [(usize, bool); 9] = [
+    (PORT_PASSTHROUGH_USB2, false),
+    (PORT_PASSTHROUGH_USB3_A, true),
+    (PORT_PASSTHROUGH_USB3_B, true),
+    (11, false),
+    (12, false),
+    (13, false),
+    (14, false),
+    (15, false),
+    (16, false),
+];
+
+pub(super) const fn port_count(has_mouse: bool, more_usb2: bool) -> usize {
+    if more_usb2 {
+        MAX_PORTS
+    } else if has_mouse {
+        PORT_HID_MOUSE
+    } else {
+        PORT_HID_MOUSE - 1
+    }
+}
 
 pub(super) const CAPLENGTH: u64 = 0x40;
 pub(super) const HCIVERSION_1_1: u32 = 0x0110;
@@ -85,6 +115,9 @@ pub(super) const OP_CONFIG: u64 = OP_BASE + 0x38;
 
 pub(super) const PORT_REGS_BASE: u64 = OP_BASE + 0x400; // 0x440
 pub(super) const PORT_REGS_STRIDE: u64 = 0x10;
+/// Past the last port any controller of this host has.
+pub(super) const PORT_REGS_END: u64 =
+    PORT_REGS_BASE + (port_count(true, MORE_USB2_PORTS) as u64) * PORT_REGS_STRIDE;
 
 pub(super) const PORT_OFF_PORTSC: u64 = 0x00;
 pub(super) const PORT_OFF_PORTPMSC: u64 = 0x04;
@@ -235,7 +268,11 @@ pub(super) const fn dci_to_ep_addr(dci: usize) -> u8 {
 }
 
 /// Read Extended Capability MMIO registers starting at `XECP_OFFSET` (`0x0800`).
-pub(super) fn read_ext_caps(rel: u64) -> u32 {
+///
+/// The ports past the USB 3.0 ones are one more range of USB 2.0 ports. It starts with the relative mouse's,
+/// which has nothing on it in a controller without that mouse.
+pub(super) fn read_ext_caps(rel: u64, ports: usize) -> u32 {
+    let last_range = (ports + 1).saturating_sub(PORT_HID_MOUSE) as u32;
     match rel {
         // Supported Protocol Capability #1: USB 2.0 (Ports 1..=4).
         // Next cap pointer = 4 DWORDs (0x10 bytes) forward -> 0x0810.
@@ -244,10 +281,15 @@ pub(super) fn read_ext_caps(rel: u64) -> u32 {
         0x08 => (USB2_PORT_START as u32) | ((USB2_PORT_COUNT as u32) << 8),
         0x0c => 0,
         // Supported Protocol Capability #2: USB 3.0 (Ports 5..=9).
-        0x10 => 0x0300_0002, // rev 3.00, next=0, cap_id=2
+        // Followed by a third only with ports after those.
+        0x10 => 0x0300_0002 | if last_range > 0 { 0x0400 } else { 0 }, // rev 3.00, next=0 or 4, cap_id=2
         0x14 => u32::from_le_bytes(*b"USB "),
         0x18 => (USB3_PORT_START as u32) | ((USB3_PORT_COUNT as u32) << 8),
         0x1c => 0,
+        // Supported Protocol Capability #3: USB 2.0 (Port 10, or 10..=16).
+        0x20 if last_range > 0 => 0x0200_0002, // rev 2.00, next=0, cap_id=2
+        0x24 if last_range > 0 => u32::from_le_bytes(*b"USB "),
+        0x28 if last_range > 0 => (PORT_HID_MOUSE as u32) | (last_range << 8),
         _ => 0,
     }
 }

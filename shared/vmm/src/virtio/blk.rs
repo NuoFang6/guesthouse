@@ -12,8 +12,9 @@ mod worker;
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use backend::IoCounters;
 pub use backend::{BlockBackend, BlockFlushMode, FileBlockBackend};
@@ -24,6 +25,7 @@ use worker::{BlkIoJob, blk_queue_worker, create_blk_pool};
 
 use crate::mem::GuestMemory;
 use crate::pci::bus::SnapshotCell;
+use crate::storage::patience::{last_flush, settle};
 use crate::virtio::VIRTIO_COMMON_FEATURES;
 use crate::virtio::pci::{VirtioActivateContext, VirtioDevice};
 #[cfg(test)]
@@ -63,6 +65,27 @@ const MAX_SEGMENTS: u32 = 128;
 const MAX_SIZE_PER_SEG: u32 = 1 << 20; // 1 MiB
 /// Maximum total bytes transferred by a single IN/OUT request (32 MiB).
 const MAX_TRANSFER_BYTES: usize = 32 * 1024 * 1024;
+/// The same for a driver that didn't take `VIRTIO_BLK_F_SIZE_MAX`. UEFI's reads a whole boot loader
+/// or kernel into one descriptor and stops at 1 GiB.
+const MAX_UNSPLIT_TRANSFER_BYTES: usize = 1 << 30;
+
+/// The IN/OUT data sizes a driver may use, by the features it took. A size it was never told about
+/// can't be held against it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DataLimits {
+    pub(super) segment: usize,
+    pub(super) total: usize,
+}
+
+impl DataLimits {
+    fn negotiated(features: u64) -> Self {
+        if features & VIRTIO_BLK_F_SIZE_MAX != 0 {
+            Self { segment: MAX_SIZE_PER_SEG as usize, total: MAX_TRANSFER_BYTES }
+        } else {
+            Self { segment: MAX_UNSPLIT_TRANSFER_BYTES, total: MAX_UNSPLIT_TRANSFER_BYTES }
+        }
+    }
+}
 const MAX_DISCARD_SECTORS: u32 = (64 * 1024 * 1024) / 512; // 64 MiB
 const MAX_DISCARD_SEG: u32 = 16;
 const MAX_DISCARD_PAYLOAD_BYTES: usize = (MAX_DISCARD_SEG as usize) * 16;
@@ -114,6 +137,12 @@ impl QueueWake {
         self.stop.load(Ordering::Acquire)
     }
 
+    /// Whether the worker sleeps and has nothing to wake up for.
+    fn is_idle(&self) -> bool {
+        let _g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.sleeping.load(Ordering::Acquire) && !self.kicked.load(Ordering::Acquire)
+    }
+
     pub(super) fn wait_for_work(&self, queue: &Virtqueue, mem: &GuestMemory) -> bool {
         if self.stop.load(Ordering::Acquire) {
             return false;
@@ -156,9 +185,29 @@ impl BlkWakeSnapshot {
 }
 
 struct ActiveWorkers {
-    wakes: Vec<Arc<QueueWake>>,
-    threads: Vec<JoinHandle<()>>,
+    /// One for each queue the guest has set up.
+    threads: Vec<(Arc<QueueWake>, JoinHandle<()>)>,
     pool: Arc<BoundedIoPool<BlkIoJob, ()>>,
+}
+
+impl ActiveWorkers {
+    /// Whether the disk has every write the guest has asked for.
+    fn are_quiet(&self) -> bool {
+        // The threads first, as they are what hands the pool its writes.
+        self.threads.iter().all(|(wake, thread)| wake.is_idle() || thread.is_finished())
+            && self.pool.has_written()
+    }
+
+    fn end(self) {
+        for (wake, _) in &self.threads {
+            wake.request_stop();
+        }
+        self.pool.wake_submitters();
+        for (_, thread) in self.threads {
+            let _ = thread.join();
+        }
+        self.pool.shutdown();
+    }
 }
 
 /// Multi-queue VirtIO 1.0 Block Device (`1af4:1042`).
@@ -170,6 +219,9 @@ pub struct VirtioBlkDevice {
     /// Lock-free snapshot of per-queue wake handles for vCPU doorbell kicks.
     wake_snap: SnapshotCell<BlkWakeSnapshot>,
     workers: Mutex<Option<ActiveWorkers>>,
+    /// Held for as long as a reset waits for the host's disk. Whoever flushes it meanwhile would find no workers
+    /// and miss the write they are still at.
+    lifecycle: Mutex<()>,
 }
 
 impl VirtioBlkDevice {
@@ -182,6 +234,7 @@ impl VirtioBlkDevice {
             failed: AtomicBool::new(false),
             wake_snap: SnapshotCell::new(BlkWakeSnapshot::empty()),
             workers: Mutex::new(None),
+            lifecycle: Mutex::new(()),
         }
     }
 
@@ -195,13 +248,40 @@ impl VirtioBlkDevice {
         self.counters.wr_bytes()
     }
 
-    /// Flush the underlying block backend synchronously (used on VM `stop` / shutdown).
-    pub fn flush_sync(&self) -> io::Result<()> {
-        let pool = self.workers.lock().unwrap().as_ref().map(|a| Arc::clone(&a.pool));
-        if let Some(pool) = pool {
-            pool.wait_pending_writes();
-        }
+    /// Waits for the writes that are under way, with the vCPUs stopped so that no more come, and flushes the
+    /// disk.
+    pub fn flush_sync(&self, patience: Duration) -> io::Result<()> {
+        settle(patience, || {
+            // Whoever holds it waits for the disk too.
+            let _life = match self.lifecycle.try_lock() {
+                Err(TryLockError::WouldBlock) => return false,
+                other => other,
+            };
+            self.workers.lock().unwrap().as_ref().is_none_or(ActiveWorkers::are_quiet)
+        })?;
         self.backend.flush()
+    }
+
+    /// For the end of the machine, once no vCPU runs. Waits for what the host's disk is still at however long
+    /// that takes, and flushes it. Whether the disk took everything.
+    pub fn shutdown(&self) -> bool {
+        let _life = self.lifecycle();
+        self.end_workers();
+        last_flush(self.backend.as_ref())
+    }
+
+    fn lifecycle(&self) -> MutexGuard<'_, ()> {
+        self.lifecycle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// With the lifecycle held.
+    fn end_workers(&self) {
+        self.failed.store(false, Ordering::Release);
+        self.wake_snap.store(BlkWakeSnapshot::empty());
+        let active = self.workers.lock().unwrap().take();
+        if let Some(active) = active {
+            active.end();
+        }
     }
 
     /// Underlying block backend reference.
@@ -291,15 +371,18 @@ impl VirtioDevice for VirtioBlkDevice {
     }
 
     fn activate(&self, ctx: VirtioActivateContext) {
-        self.reset();
+        let _life = self.lifecycle();
+        self.end_workers();
 
+        let limits = DataLimits::negotiated(ctx.features);
         let pool = create_blk_pool(self.backend.serial());
         let mut wakes = Vec::with_capacity(ctx.queues.len());
-        let mut threads = Vec::with_capacity(ctx.queues.len());
+        let mut workers = ActiveWorkers { threads: Vec::with_capacity(ctx.queues.len()), pool };
 
         for (q_idx, queue) in ctx.queues.into_iter().enumerate() {
             let wake = Arc::new(QueueWake::new());
             wakes.push(Arc::clone(&wake));
+            let worker_wake = Arc::clone(&wake);
 
             if !queue.ready {
                 continue;
@@ -309,23 +392,26 @@ impl VirtioDevice for VirtioBlkDevice {
             let mem = Arc::clone(&ctx.mem);
             let interrupt = Arc::clone(&ctx.interrupt);
             let counters = Arc::clone(&self.counters);
-            let q_pool = Arc::clone(&pool);
+            let q_pool = Arc::clone(&workers.pool);
             let name = format!("blk-{}-q{q_idx}", backend.serial());
 
             match thread::Builder::new().name(name.clone()).spawn(move || {
-                blk_queue_worker(q_idx as u16, queue, wake, backend, mem, interrupt, counters, q_pool);
+                blk_queue_worker(
+                    q_idx as u16,
+                    queue,
+                    limits,
+                    worker_wake,
+                    backend,
+                    mem,
+                    interrupt,
+                    counters,
+                    q_pool,
+                );
             }) {
-                Ok(handle) => threads.push(handle),
+                Ok(handle) => workers.threads.push((wake, handle)),
                 Err(err) => {
                     eprintln!("guesthouse-vmm: virtio-blk failed to spawn worker thread {name}: {err}");
-                    for w in &wakes {
-                        w.request_stop();
-                    }
-                    pool.wake_submitters();
-                    for h in threads {
-                        let _ = h.join();
-                    }
-                    pool.shutdown();
+                    workers.end();
                     self.failed.store(true, Ordering::Release);
                     return;
                 }
@@ -333,7 +419,7 @@ impl VirtioDevice for VirtioBlkDevice {
         }
 
         self.wake_snap.store(BlkWakeSnapshot::from_vec(&wakes));
-        *self.workers.lock().unwrap() = Some(ActiveWorkers { wakes, threads, pool });
+        *self.workers.lock().unwrap() = Some(workers);
     }
 
     fn notify_queue(&self, queue_idx: u16) {
@@ -348,23 +434,16 @@ impl VirtioDevice for VirtioBlkDevice {
     }
 
     fn reset(&self) {
-        self.failed.store(false, Ordering::Release);
-        self.wake_snap.store(BlkWakeSnapshot::empty());
-        let active = self.workers.lock().unwrap().take();
-        if let Some(active) = active {
-            for w in &active.wakes {
-                w.request_stop();
-            }
-            active.pool.wake_submitters();
-            for h in active.threads {
-                let _ = h.join();
-            }
-            active.pool.shutdown();
-        }
+        let _life = self.lifecycle();
+        self.end_workers();
     }
 
     fn needs_reset(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+    }
+
+    fn waits_for(&self) -> String {
+        format!("a request of the disk {}", self.backend.serial())
     }
 }
 
@@ -372,3 +451,5 @@ impl VirtioDevice for VirtioBlkDevice {
 mod tests;
 #[cfg(test)]
 mod tests_perf;
+#[cfg(test)]
+pub(crate) mod tests_waits;

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 pub use builtin::BuiltinTpm2Backend;
 pub use swtpm::SwtpmBackend;
 
-use crate::layout::TPM_CRB_DATA_BUFFER_IPA;
+use crate::layout::TPM_CRB_BASE;
 use crate::traits::MmioDevice;
 
 /// Size of the CRB command/response data buffer (`0x0080..0x1000` = 3968 bytes).
@@ -105,6 +105,11 @@ pub trait TpmBackend: Send + Sync {
     fn set_locality(&self, _locality: u8) {}
     /// Gracefully shut down the backend (e.g. `CMD_SHUTDOWN` on `swtpm`).
     fn shutdown(&self) {}
+    /// Pulse `_TPM_Init`, as a platform reset does: volatile state and PCRs are lost, and the
+    /// next command must be `TPM2_Startup`.
+    fn reset(&self) -> std::io::Result<()> {
+        Ok(())
+    }
     /// Short backend name for logs and diagnostics.
     fn backend_name(&self) -> &'static str;
 }
@@ -164,7 +169,7 @@ impl CrbState {
         val
     }
 
-    fn read_reg32(&self, aligned_offset: u64) -> u32 {
+    fn read_reg32(&self, aligned_offset: u64, data_buffer_ipa: u64) -> u32 {
         match aligned_offset {
             REG_LOC_STATE => self.loc_state_reg(),
             REG_LOC_CTRL => 0,
@@ -180,11 +185,11 @@ impl CrbState {
             REG_CTRL_INT_ENABLE => self.ctrl_int_enable,
             REG_CTRL_INT_STS => self.ctrl_int_sts,
             REG_CTRL_CMD_SIZE => TPM_CRB_DATA_BUFFER_SIZE as u32,
-            REG_CTRL_CMD_PA_LOW => TPM_CRB_DATA_BUFFER_IPA as u32,
-            REG_CTRL_CMD_PA_HIGH => (TPM_CRB_DATA_BUFFER_IPA >> 32) as u32,
+            REG_CTRL_CMD_PA_LOW => data_buffer_ipa as u32,
+            REG_CTRL_CMD_PA_HIGH => (data_buffer_ipa >> 32) as u32,
             REG_CTRL_RSP_SIZE => TPM_CRB_DATA_BUFFER_SIZE as u32,
-            REG_CTRL_RSP_PA_LOW => TPM_CRB_DATA_BUFFER_IPA as u32,
-            REG_CTRL_RSP_PA_HIGH => (TPM_CRB_DATA_BUFFER_IPA >> 32) as u32,
+            REG_CTRL_RSP_PA_LOW => data_buffer_ipa as u32,
+            REG_CTRL_RSP_PA_HIGH => (data_buffer_ipa >> 32) as u32,
             _ => 0,
         }
     }
@@ -196,16 +201,26 @@ enum DeferredAction {
     ExecuteCommand(Vec<u8>),
 }
 
-/// TCG PC Client Platform TPM Profile (PTP) CRB MMIO device (`MSFT0101` at `0x090A_0000`).
+/// TCG PC Client Platform TPM Profile (PTP) CRB MMIO device (`MSFT0101`).
 pub struct TpmCrb {
     backend: Arc<dyn TpmBackend>,
+    data_buffer_ipa: u64,
     state: Mutex<CrbState>,
 }
 
 impl TpmCrb {
-    /// Create a new TPM 2.0 CRB MMIO device backed by `backend`.
+    /// Create a new TPM 2.0 CRB MMIO device backed by `backend` mounted at the default ARM64
+    /// base GPA (`TPM_CRB_BASE` = `0x090A_0000`).
     pub fn new(backend: Arc<dyn TpmBackend>) -> Self {
-        Self { backend, state: Mutex::new(CrbState::new()) }
+        Self::new_at(backend, TPM_CRB_BASE)
+    }
+
+    /// Create a new TPM 2.0 CRB MMIO device backed by `backend` mounted at `base_gpa` (for
+    /// example `0xFED4_0000` on x86_64 Q35 or `0x090A_0000` on ARM64).
+    pub fn new_at(backend: Arc<dyn TpmBackend>, base_gpa: u64) -> Self {
+        let data_buffer_ipa =
+            base_gpa.checked_add(REG_DATA_BUFFER).expect("TPM CRB base_gpa + REG_DATA_BUFFER overflow");
+        Self { backend, data_buffer_ipa, state: Mutex::new(CrbState::new()) }
     }
 
     /// Gracefully shut down the attached TPM backend.
@@ -331,7 +346,7 @@ impl MmioDevice for TpmCrb {
                 break;
             }
             let byte = if addr < REG_DATA_BUFFER {
-                let reg = st.read_reg32(addr & !3);
+                let reg = st.read_reg32(addr & !3, self.data_buffer_ipa);
                 ((reg >> ((addr & 3) * 8)) & 0xFF) as u8
             } else {
                 st.data_buffer[(addr - REG_DATA_BUFFER) as usize]
@@ -376,6 +391,15 @@ impl MmioDevice for TpmCrb {
         }
         for action in actions {
             self.run_deferred(action);
+        }
+    }
+
+    // Commands run synchronously on the vCPU that starts them, so none is in flight here.
+    fn reset(&self) {
+        *self.state.lock().unwrap() = CrbState::new();
+        if let Err(err) = self.backend.reset() {
+            // The backend answers TPM_RC_FAILURE from now on. The guest can boot without it.
+            eprintln!("guesthouse-vmm: {} reset failed: {err}", self.backend.backend_name());
         }
     }
 

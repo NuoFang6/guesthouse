@@ -13,19 +13,19 @@ struct FakeRegs {
 }
 
 impl VcpuRegAccess for FakeRegs {
-    fn read_gpr(&self, reg: u8) -> Result<u64, HvError> {
+    fn read_gpr(&self, reg: u8) -> Result<u64, VmmError> {
         if reg == 31 { Ok(0) } else { Ok(self.x[reg as usize]) }
     }
-    fn write_gpr(&mut self, reg: u8, val: u64) -> Result<(), HvError> {
+    fn write_gpr(&mut self, reg: u8, val: u64) -> Result<(), VmmError> {
         if reg < 31 {
             self.x[reg as usize] = val;
         }
         Ok(())
     }
-    fn read_base(&self, rn: u8) -> Result<u64, HvError> {
+    fn read_base(&self, rn: u8) -> Result<u64, VmmError> {
         if rn == 31 { Ok(self.sp) } else { Ok(self.x[rn as usize]) }
     }
-    fn write_base(&mut self, rn: u8, val: u64) -> Result<(), HvError> {
+    fn write_base(&mut self, rn: u8, val: u64) -> Result<(), VmmError> {
         if rn == 31 {
             self.sp = val;
         } else {
@@ -33,10 +33,10 @@ impl VcpuRegAccess for FakeRegs {
         }
         Ok(())
     }
-    fn read_simd(&self, reg: u8) -> Result<[u8; 16], HvError> {
+    fn read_simd(&self, reg: u8) -> Result<[u8; 16], VmmError> {
         Ok(self.q[reg as usize])
     }
-    fn write_simd(&mut self, reg: u8, val: [u8; 16]) -> Result<(), HvError> {
+    fn write_simd(&mut self, reg: u8, val: [u8; 16]) -> Result<(), VmmError> {
         self.q[reg as usize] = val;
         Ok(())
     }

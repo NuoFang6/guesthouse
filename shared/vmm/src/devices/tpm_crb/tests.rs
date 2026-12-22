@@ -451,7 +451,7 @@ fn recv_cmd_with_fd(ctrl: &mut UnixStream) -> io::Result<(u32, UnixStream)> {
             msg.msg_iov = &raw mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = cmsg_buf.bytes.as_mut_ptr().cast();
-            msg.msg_controllen = cmsg_buf.bytes.len() as libc::socklen_t;
+            msg.msg_controllen = cmsg_buf.bytes.len() as _;
 
             let ret = libc::recvmsg(ctrl.as_raw_fd(), &raw mut msg, 0);
             if ret < 0 {
@@ -627,6 +627,31 @@ fn tpm_crb_routes_cleanly_at_layout_base_ipa() {
     );
     assert_eq!(router.read(TPM_CRB_CTRL_AREA_IPA + 0x04, 4), Some(u64::from(CRB_CTRL_STS_TPM_IDLE)));
     assert_eq!(router.read(TPM_CRB_BASE + REG_CTRL_RSP_PA_LOW, 8), Some(TPM_CRB_DATA_BUFFER_IPA));
+}
+
+#[test]
+fn tpm_crb_new_at_reports_configurable_x86_and_64bit_data_buffer_gpa() {
+    // Standard x86_64 Q35 TPM CRB base GPA (`0xFED4_0000` -> data buffer at `0xFED4_0080`).
+    const X86_BASE: u64 = 0xFED4_0000;
+    const X86_DATA_BUF: u64 = X86_BASE + REG_DATA_BUFFER;
+    let crb_x86 = TpmCrb::new_at(Arc::new(BuiltinTpm2Backend::new()), X86_BASE);
+    assert_eq!(crb_x86.read(REG_CTRL_CMD_PA_LOW, 4), X86_DATA_BUF);
+    assert_eq!(crb_x86.read(REG_CTRL_CMD_PA_HIGH, 4), 0);
+    assert_eq!(crb_x86.read(REG_CTRL_CMD_PA_LOW, 8), X86_DATA_BUF);
+    assert_eq!(crb_x86.read(REG_CTRL_RSP_PA_LOW, 4), X86_DATA_BUF);
+    assert_eq!(crb_x86.read(REG_CTRL_RSP_PA_HIGH, 4), 0);
+    assert_eq!(crb_x86.read(REG_CTRL_RSP_PA_LOW, 8), X86_DATA_BUF);
+
+    // High 64-bit base GPA exercises non-zero `PA_HIGH` registers too.
+    const HIGH_BASE: u64 = 0x0000_0002_FED4_0000;
+    const HIGH_DATA_BUF: u64 = HIGH_BASE + REG_DATA_BUFFER;
+    let crb_hi = TpmCrb::new_at(Arc::new(BuiltinTpm2Backend::new()), HIGH_BASE);
+    assert_eq!(crb_hi.read(REG_CTRL_CMD_PA_LOW, 4), 0xFED4_0080);
+    assert_eq!(crb_hi.read(REG_CTRL_CMD_PA_HIGH, 4), 0x0000_0002);
+    assert_eq!(crb_hi.read(REG_CTRL_CMD_PA_LOW, 8), HIGH_DATA_BUF);
+    assert_eq!(crb_hi.read(REG_CTRL_RSP_PA_LOW, 4), 0xFED4_0080);
+    assert_eq!(crb_hi.read(REG_CTRL_RSP_PA_HIGH, 4), 0x0000_0002);
+    assert_eq!(crb_hi.read(REG_CTRL_RSP_PA_LOW, 8), HIGH_DATA_BUF);
 }
 
 #[test]

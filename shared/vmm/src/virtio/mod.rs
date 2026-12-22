@@ -9,14 +9,20 @@ pub mod pci;
 pub mod queue;
 pub mod ram_swap;
 pub mod rng;
+pub mod serial;
 
 pub use balloon::VirtioBalloonDevice;
 pub use blk::{BlockBackend, BlockFlushMode, FileBlockBackend, VirtioBlkDevice};
-pub use net::{HostFwd, NetStack, VirtioNetConfig, VirtioNetDevice};
-pub use pci::{VirtioActivateContext, VirtioDevice, VirtioInterrupt, VirtioPciDevice};
+#[cfg(target_os = "linux")]
+pub use net::HelperNetCard;
+pub use net::HostFwd;
+#[cfg(target_os = "macos")]
+pub use net::{NetStack, VirtioNetConfig, VirtioNetDevice};
+pub use pci::{VirtioActivateContext, VirtioDevice, VirtioInterrupt, VirtioPciDevice, VirtioShmRegion};
 pub use queue::{Descriptor, DescriptorChain, Virtqueue};
 pub use ram_swap::RamSwapBackend;
 pub use rng::VirtioRngDevice;
+pub use serial::{VirtioSerialConfig, VirtioSerialDevice};
 
 /// VirtIO 1.0 common transport feature bits.
 pub const VIRTIO_RING_F_INDIRECT_DESC: u64 = 1 << 28;

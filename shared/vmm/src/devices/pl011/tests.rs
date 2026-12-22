@@ -353,7 +353,7 @@ fn serial_socket_stalled_client_never_blocks_vcpu_or_healthy_client() {
     let (received, saw_marker) = reader.join().unwrap();
     assert!(received > 0 && saw_marker, "healthy client missed marker while stalled client was blocked");
 
-    // Once the stalled client resumes reading, queued bytes drain cleanly via EVFILT_WRITE.
+    // Once the stalled client resumes reading, queued bytes drain cleanly via write readiness.
     stalled.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut drained = [0u8; 4096];
     let n = stalled.read(&mut drained).unwrap();

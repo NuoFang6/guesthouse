@@ -125,7 +125,7 @@ impl Trb {
 }
 
 /// Bounded consumer cursor for Command or Transfer Rings.
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct RingCursor {
     pub(super) dequeue: u64,
     pub(super) cycle: bool,
@@ -174,6 +174,18 @@ impl RingCursor {
     }
 }
 
+/// Tracks 32-bit split writes to the 64-bit `ERDP` register so both Linux
+/// (`ERDP_LO` then `ERDP_HI`) and `ERDP_HI`-then-`ERDP_LO` guests evaluate `EHB`
+/// against the completed 64-bit dequeue pointer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ErdpSplit {
+    #[default]
+    Idle,
+    HiFirst,
+    LoFirstDone,
+    LoFirstWaitHiForEhb,
+}
+
 /// xHCI Interrupter 0 Event Ring producer.
 #[derive(Clone, Debug, Default)]
 pub(super) struct EventRing {
@@ -182,6 +194,8 @@ pub(super) struct EventRing {
     pub(super) erstsz: u32,
     pub(super) erstba: u64,
     pub(super) erdp: u64,
+    pub(super) erdp_split: ErdpSplit,
+    pub(super) has_high_segments: bool,
     seg_idx: u32,
     seg_trb_idx: u32,
     enqueue: u64,
@@ -194,12 +208,21 @@ impl EventRing {
         *self = Self::default();
     }
 
+    /// Return `true` when the event ring still holds events that the guest has not
+    /// yet acknowledged via `ERDP`.
+    #[inline]
+    pub(super) fn has_pending_events(&self) -> bool {
+        self.configured && self.erdp != self.enqueue
+    }
+
     pub(super) fn set_erstba(&mut self, mem: &GuestMemory, addr: u64) {
         self.erstba = addr & !0x3f;
         self.seg_idx = 0;
         self.seg_trb_idx = 0;
         self.cycle = true;
         self.configured = false;
+        self.erdp_split = ErdpSplit::Idle;
+        self.has_high_segments = false;
         if self.erstba != 0
             && self.erstsz > 0
             && let Some((base, size)) = read_erst_entry(mem, self.erstba, 0)
@@ -208,6 +231,17 @@ impl EventRing {
             self.enqueue = base;
             self.erdp = base;
             self.configured = true;
+            for idx in 0..self.erstsz.min(1024) {
+                if let Some((seg_base, seg_size)) = read_erst_entry(mem, self.erstba, idx)
+                    && seg_size > 0
+                {
+                    let seg_end = seg_base.saturating_add(u64::from(seg_size).saturating_mul(16) - 1);
+                    if (seg_base >> 32) != 0 || (seg_end >> 32) != 0 {
+                        self.has_high_segments = true;
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -241,6 +275,9 @@ impl EventRing {
             }
         } else {
             self.enqueue = self.enqueue.wrapping_add(16);
+        }
+        if (self.enqueue >> 32) != 0 {
+            self.has_high_segments = true;
         }
         self.iman |= IMAN_IP;
         (self.iman & IMAN_IE) != 0

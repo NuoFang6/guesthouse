@@ -56,7 +56,7 @@ fn recv_with_fd_cap(fd: RawFd, buf: &mut [u8], ctrl_cap: usize) -> RecvOutcome {
     header.msg_iov = &raw mut iov;
     header.msg_iovlen = 1;
     header.msg_control = control.as_mut_ptr().cast();
-    header.msg_controllen = space as libc::socklen_t;
+    header.msg_controllen = space as _;
 
     let n = loop {
         // SAFETY: `header`, `iov`, `buf`, and `control` are valid writable buffers for `recvmsg`.
@@ -98,6 +98,8 @@ fn recv_with_fd_cap(fd: RawFd, buf: &mut [u8], ctrl_cap: usize) -> RecvOutcome {
 fn extract_scm_rights(header: &libc::msghdr) -> Vec<OwnedFd> {
     let mut fds: Vec<OwnedFd> = Vec::new();
     let ctrl_base = header.msg_control as usize;
+    #[allow(clippy::unnecessary_cast)]
+    // `msg_controllen` is `usize` on Linux glibc, `socklen_t` on macOS/musl.
     let ctrl_end = ctrl_base.saturating_add(header.msg_controllen as usize);
     // SAFETY: caller ensures `header.msg_control` is valid for `header.msg_controllen` bytes.
     let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(header) };
@@ -154,13 +156,13 @@ pub(super) fn send_with_fds(fd: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Res
         let space = unsafe { libc::CMSG_SPACE(data_bytes) } as usize;
         control.resize(space.div_ceil(mem::size_of::<u64>()), 0);
         header.msg_control = control.as_mut_ptr().cast();
-        header.msg_controllen = space as libc::socklen_t;
+        header.msg_controllen = space as _;
         // SAFETY: `control` has at least `space` bytes aligned to 8 bytes.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&raw const header);
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(data_bytes) as libc::socklen_t;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(data_bytes) as _;
             let dst = libc::CMSG_DATA(cmsg);
             for (i, &raw) in fds.iter().enumerate() {
                 ptr::write_unaligned(dst.add(i * mem::size_of::<libc::c_int>()).cast::<libc::c_int>(), raw);
@@ -194,26 +196,26 @@ mod tests {
 
     #[test]
     fn extract_scm_rights_clamps_truncated_cmsg_len_to_msg_controllen() {
-        // Simulate Darwin MSG_CTRUNC where `cmsg_len` reports 2 FDs (20 bytes) while
-        // `msg_controllen` holds only 1 FD (`CMSG_SPACE(4)` = 16 bytes) and trailing memory is 0.
+        // Simulate MSG_CTRUNC where `cmsg_len` reports 2 FDs while `msg_controllen` only holds
+        // 1 FD (`CMSG_LEN(sizeof(c_int))`) and trailing buffer memory is zero.
         let (a_send, mut a_peer) = UnixStream::pair().unwrap();
         a_peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let raw_a = a_send.into_raw_fd();
 
         // SAFETY: pure size calculations.
-        let one_space = unsafe { libc::CMSG_SPACE(mem::size_of::<libc::c_int>() as u32) } as usize;
+        let one_len = unsafe { libc::CMSG_LEN(mem::size_of::<libc::c_int>() as u32) } as usize;
         let two_len = unsafe { libc::CMSG_LEN((2 * mem::size_of::<libc::c_int>()) as u32) };
         let mut control = [0u64; 8];
         // SAFETY: zeroed msghdr populated with our aligned synthetic control buffer.
         let mut header: libc::msghdr = unsafe { mem::zeroed() };
         header.msg_control = control.as_mut_ptr().cast();
-        header.msg_controllen = one_space as libc::socklen_t;
+        header.msg_controllen = one_len as _;
         header.msg_flags = libc::MSG_CTRUNC;
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&raw const header);
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = two_len as libc::socklen_t;
+            (*cmsg).cmsg_len = two_len as _;
             ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>(), raw_a);
         }
 

@@ -2,15 +2,15 @@
 //! Modern VirtIO 1.0 Memory Balloon device (`virtio-balloon-pci`, `1af4:1045`) with
 //! `VIRTIO_BALLOON_F_DEFLATE_ON_OOM` and `VIRTIO_BALLOON_F_FREE_PAGE_REPORTING`.
 //!
-//! Tracks 4 KiB balloon PFNs per 16 KiB Apple Silicon host page so inflated pages are
-//! discarded via [`GuestMemory::discard_range`] only when all four 4 KiB sub-pages are
+//! Tracks 4 KiB balloon PFNs per host page so inflated pages are
+//! discarded via [`GuestMemory::discard_range`] only when all 4 KiB sub-pages are
 //! inflated, and immediately discards guest free-page reporting blocks on `reporting_vq`.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use crate::layout::HOST_PAGE_SIZE;
+use crate::layout::host_page_size;
 use crate::mem::GuestMemory;
 use crate::virtio::VIRTIO_COMMON_FEATURES;
 use crate::virtio::pci::{VirtioActivateContext, VirtioDevice, VirtioInterrupt};
@@ -34,8 +34,6 @@ const DEFAULT_QUEUE_SIZE: u16 = 128;
 /// VirtIO balloon PFN granularity is fixed at 4 KiB by the VirtIO specification.
 const BALLOON_PAGE_SHIFT: u32 = 12;
 const BALLOON_PAGE_SIZE: usize = 1 << BALLOON_PAGE_SHIFT; // 4 KiB
-const SUBPAGES_PER_HOST_PAGE: usize = HOST_PAGE_SIZE / BALLOON_PAGE_SIZE; // 4 on Apple Silicon
-const FULL_HOST_PAGE_MASK: u8 = (1u8 << SUBPAGES_PER_HOST_PAGE) - 1; // 0x0f
 /// Maximum 4 KiB PFNs processed per inflate/deflate descriptor chain (64 KiB payload = 64 MiB).
 const MAX_BALLOON_PFNS_PER_REQ: usize = 16384;
 
@@ -190,7 +188,7 @@ impl VirtioBalloonDevice {
         self.actual.load(Ordering::Acquire)
     }
 
-    /// Cumulative guest RAM bytes discarded back to macOS (inflate + free-page reporting).
+    /// Cumulative guest RAM bytes discarded back to the host (inflate + free-page reporting).
     pub fn discarded_bytes(&self) -> u64 {
         self.counters.discarded_bytes.load(Ordering::Relaxed)
     }
@@ -318,9 +316,14 @@ fn balloon_worker(
     counters: Arc<BalloonCounters>,
     reporting_enabled: bool,
 ) {
-    // Flat O(1) bitmap indexed by 16 KiB host page offset (`(gpa - base_ipa) / HOST_PAGE_SIZE`):
-    // each byte holds the 4-bit mask of currently inflated 4 KiB sub-pages (zero node allocs).
-    let mut inflated_pages: Vec<u8> = vec![0u8; mem.size() / HOST_PAGE_SIZE];
+    // One bit per 4 KiB PFN, up to 16 PFNs per 64 KiB host page.
+    let host_page = host_page_size();
+    let subpages_per_host_page = host_page / BALLOON_PAGE_SIZE;
+    assert!(
+        (1..=16).contains(&subpages_per_host_page),
+        "unsupported host page size {host_page} for 4 KiB balloon sub-page mask"
+    );
+    let mut inflated_pages = vec![0u16; mem.size() / host_page];
     let mut inflated_4k_count: u64 = 0;
     let mut newly_full: Vec<u64> = Vec::new();
     let mut report_ranges: Vec<(u64, u64)> = Vec::new();
@@ -431,7 +434,7 @@ fn coalesce_byte_ranges(ranges: &mut Vec<(u64, u64)>) {
     ranges.truncate(write + 1);
 }
 
-/// Coalesce a list of 16 KiB host-page-aligned GPAs into maximal contiguous `(start_gpa, len)` runs.
+/// Coalesce a list of host-page-aligned GPAs into maximal contiguous `(start_gpa, len)` runs.
 fn coalesce_host_pages(pages: &mut Vec<u64>, out: &mut Vec<(u64, u64)>) {
     out.clear();
     if pages.is_empty() {
@@ -441,15 +444,16 @@ fn coalesce_host_pages(pages: &mut Vec<u64>, out: &mut Vec<(u64, u64)>) {
         pages.sort_unstable();
     }
     pages.dedup();
+    let host_page = host_page_size() as u64;
     let mut run_start = pages[0];
-    let mut run_end = run_start.saturating_add(HOST_PAGE_SIZE as u64);
+    let mut run_end = run_start.saturating_add(host_page);
     for &gpa in &pages[1..] {
         if gpa == run_end {
-            run_end = run_end.saturating_add(HOST_PAGE_SIZE as u64);
+            run_end = run_end.saturating_add(host_page);
         } else {
             out.push((run_start, run_end));
             run_start = gpa;
-            run_end = gpa.saturating_add(HOST_PAGE_SIZE as u64);
+            run_end = gpa.saturating_add(host_page);
         }
     }
     out.push((run_start, run_end));
@@ -457,19 +461,22 @@ fn coalesce_host_pages(pages: &mut Vec<u64>, out: &mut Vec<(u64, u64)>) {
 
 /// Process an `inflateq` descriptor chain of packed little-endian 4 KiB PFNs.
 ///
-/// Marks each 4 KiB sub-page in `inflated_pages` and coalesces all newly completed 16 KiB
-/// Apple Silicon host pages into contiguous [`GuestMemory::discard_range`] calls.
+/// Marks each 4 KiB sub-page in `inflated_pages` and coalesces all newly completed
+/// host pages into contiguous [`GuestMemory::discard_range`] calls.
 fn handle_inflate(
     chain: &DescriptorChain,
     mem: &GuestMemory,
-    inflated_pages: &mut [u8],
+    inflated_pages: &mut [u16],
     inflated_4k_count: &mut u64,
     newly_full: &mut Vec<u64>,
     runs: &mut Vec<(u64, u64)>,
     wake: &BalloonWake,
 ) -> usize {
     newly_full.clear();
-    let host_mask = !((HOST_PAGE_SIZE as u64) - 1);
+    let host_page = host_page_size();
+    let subpages_per_host_page = host_page / BALLOON_PAGE_SIZE;
+    let full_mask = ((1u32 << subpages_per_host_page) - 1) as u16;
+    let host_mask = !((host_page as u64) - 1);
     let mut buf = [0u8; 1024];
     let mut pfns_seen = 0usize;
 
@@ -501,15 +508,15 @@ fn handle_inflate(
                 let Some(ram_off) = mem.checked_offset(gpa, BALLOON_PAGE_SIZE) else {
                     continue;
                 };
-                let hp_idx = ram_off / HOST_PAGE_SIZE;
-                let sub_idx = (pfn as usize) & (SUBPAGES_PER_HOST_PAGE - 1);
-                let bit = 1u8 << sub_idx;
+                let hp_idx = ram_off / host_page;
+                let sub_idx = (pfn as usize) & (subpages_per_host_page - 1);
+                let bit = 1u16 << sub_idx;
                 let prev = inflated_pages[hp_idx];
                 if (prev & bit) == 0 {
                     let next = prev | bit;
                     inflated_pages[hp_idx] = next;
                     *inflated_4k_count += 1;
-                    if next == FULL_HOST_PAGE_MASK {
+                    if next == full_mask {
                         newly_full.push(gpa & host_mask);
                     }
                 }
@@ -537,10 +544,12 @@ fn handle_inflate(
 fn handle_deflate(
     chain: &DescriptorChain,
     mem: &GuestMemory,
-    inflated_pages: &mut [u8],
+    inflated_pages: &mut [u16],
     inflated_4k_count: &mut u64,
     wake: &BalloonWake,
 ) {
+    let host_page = host_page_size();
+    let subpages_per_host_page = host_page / BALLOON_PAGE_SIZE;
     let mut buf = [0u8; 1024];
     let mut pfns_seen = 0usize;
 
@@ -572,9 +581,9 @@ fn handle_deflate(
                 let Some(ram_off) = mem.checked_offset(gpa, BALLOON_PAGE_SIZE) else {
                     continue;
                 };
-                let hp_idx = ram_off / HOST_PAGE_SIZE;
-                let sub_idx = (pfn as usize) & (SUBPAGES_PER_HOST_PAGE - 1);
-                let bit = 1u8 << sub_idx;
+                let hp_idx = ram_off / host_page;
+                let sub_idx = (pfn as usize) & (subpages_per_host_page - 1);
+                let bit = 1u16 << sub_idx;
                 if (inflated_pages[hp_idx] & bit) != 0 {
                     inflated_pages[hp_idx] &= !bit;
                     *inflated_4k_count = inflated_4k_count.saturating_sub(1);
@@ -678,9 +687,9 @@ mod tests {
     }
 
     #[test]
-    fn virtio_balloon_inflate_4x4k_coalescing_deflate_config_and_free_page_reporting() {
-        // 512 KiB guest RAM (32 × 16 KiB host pages).
-        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 32 * HOST_PAGE_SIZE).unwrap());
+    fn virtio_balloon_inflate_coalescing_deflate_config_and_free_page_reporting() {
+        let host_page = host_page_size();
+        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 32 * host_page).unwrap());
         let irq = Arc::new(FakeIrqSink::new());
         let balloon = Arc::new(VirtioBalloonDevice::new());
         let bdf = PciBdf::new(0, 6, 0);
@@ -738,85 +747,65 @@ mod tests {
         mmio64.write(bar4_rel + 0x3004, 4, 8);
         assert_eq!(balloon.actual_pages(), 8);
 
-        // Buffer holding packed 4 KiB PFNs at host page 3 (RAM_BASE + 0xC000).
-        let pfn_buf = RAM_BASE + 3 * HOST_PAGE_SIZE as u64;
-        // Target guest pages to inflate: host page 10 (4 × 4 KiB sub-pages) and host page 11.
-        let target_page10_gpa = RAM_BASE + 10 * HOST_PAGE_SIZE as u64;
-        let base_pfn10 = (target_page10_gpa >> BALLOON_PAGE_SHIFT) as u32;
-
-        // Dirty sub-page 3 of host page 10 to verify partial inflation NEVER discards a live neighbor!
-        mem.write_u64_le(target_page10_gpa + 3 * BALLOON_PAGE_SIZE as u64, 0xaabb_ccdd_1122_3344).unwrap();
-
-        // 1. Inflate only 3 of the 4 sub-pages of host page 10 -> 0 bytes discarded!
-        let partial_pfns = [base_pfn10, base_pfn10 + 1, base_pfn10 + 2];
-        for (i, pfn) in partial_pfns.iter().enumerate() {
-            mem.write_u32_le(pfn_buf + (i * 4) as u64, *pfn).unwrap();
+        // Keep the PFN buffer and both target pages clear of all three virtqueues.
+        let pfn_buf = RAM_BASE + 0xc000;
+        let target = RAM_BASE + 14 * host_page as u64;
+        let base_pfn = (target >> BALLOON_PAGE_SHIFT) as u32;
+        let subpages = host_page / BALLOON_PAGE_SIZE;
+        for i in 0..2 * subpages {
+            mem.write_u32_le(pfn_buf + (i * 4) as u64, base_pfn + i as u32).unwrap();
         }
-        q0.push_single(&mem, pfn_buf, 12, 0);
+
+        // A single PFN completes a page on a 4 KiB host. Otherwise leave the
+        // last PFN live and check that its contents survive partial inflation.
+        let first = (subpages - 1).max(1);
+        let last = target + (host_page - BALLOON_PAGE_SIZE) as u64;
+        mem.write_u64_le(last, 0xaabb_ccdd_1122_3344).unwrap();
+        q0.push_single(&mem, pfn_buf, (first * 4) as u32, 0);
         mmio64.write(bar4_rel + 0x1000, 2, u64::from(QUEUE_INFLATE));
         wait_used(&q0, &mem, 1);
-
-        assert_eq!(balloon.inflated_4k_pages(), 3);
-        assert_eq!(balloon.discarded_bytes(), 0);
-        // Live 4th sub-page must be untouched!
-        assert_eq!(
-            mem.read_u64_le(target_page10_gpa + 3 * BALLOON_PAGE_SIZE as u64),
-            Some(0xaabb_ccdd_1122_3344)
-        );
-
-        // 2. Inflate the 4th sub-page of host page 10 + all 4 sub-pages of host page 11 ->
-        //    discards 2 contiguous 16 KiB host pages = 32 KiB!
-        let complete_pfns = [base_pfn10 + 3, base_pfn10 + 4, base_pfn10 + 5, base_pfn10 + 6, base_pfn10 + 7];
-        for (i, pfn) in complete_pfns.iter().enumerate() {
-            mem.write_u32_le(pfn_buf + (i * 4) as u64, *pfn).unwrap();
+        assert_eq!(balloon.inflated_4k_pages(), first as u64);
+        if subpages == 1 {
+            assert_eq!(balloon.discarded_bytes(), host_page as u64);
+        } else {
+            assert_eq!(balloon.discarded_bytes(), 0);
+            assert_eq!(mem.read_u64_le(last), Some(0xaabb_ccdd_1122_3344));
         }
-        q0.push_single(&mem, pfn_buf, (complete_pfns.len() * 4) as u32, 0);
+
+        // Complete both host pages, then deflate all PFNs.
+        q0.push_single(&mem, pfn_buf + (first * 4) as u64, ((2 * subpages - first) * 4) as u32, 0);
         mmio64.write(bar4_rel + 0x1000, 2, u64::from(QUEUE_INFLATE));
         wait_used(&q0, &mem, 2);
+        assert_eq!(balloon.inflated_4k_pages(), (2 * subpages) as u64);
+        assert_eq!(balloon.discarded_bytes(), (2 * host_page) as u64);
 
-        assert_eq!(balloon.inflated_4k_pages(), 8);
-        assert_eq!(balloon.discarded_bytes(), (2 * HOST_PAGE_SIZE) as u64);
-
-        // 3. Deflate all 8 4 KiB pages on queue 1 -> inflated count drops back to 0.
-        let all_pfns: Vec<u32> = (0..8).map(|i| base_pfn10 + i).collect();
-        for (i, pfn) in all_pfns.iter().enumerate() {
-            mem.write_u32_le(pfn_buf + (i * 4) as u64, *pfn).unwrap();
-        }
-        q1.push_single(&mem, pfn_buf, (all_pfns.len() * 4) as u32, 0);
+        q1.push_single(&mem, pfn_buf, (2 * subpages * 4) as u32, 0);
         mmio64.write(bar4_rel + 0x1000 + 4 * u64::from(QUEUE_DEFLATE), 2, u64::from(QUEUE_DEFLATE));
         wait_used(&q1, &mem, 1);
         assert_eq!(balloon.inflated_4k_pages(), 0);
 
-        // 4. Free Page Reporting on queue 2: report a 64 KiB block (4 × 16 KiB host pages)
-        //    at RAM_BASE + 16 * 16 KiB, plus verify unaligned sub-page edges align inward safely!
-        let report_gpa = RAM_BASE + 16 * HOST_PAGE_SIZE as u64;
+        // Report four complete host pages.
+        let report_gpa = RAM_BASE + 16 * host_page as u64;
         mem.write_u64_le(report_gpa, 0x5555_6666_7777_8888).unwrap();
-        q2.push_single(&mem, report_gpa, (4 * HOST_PAGE_SIZE) as u32, VRING_DESC_F_WRITE);
+        q2.push_single(&mem, report_gpa, (4 * host_page) as u32, VRING_DESC_F_WRITE);
         mmio64.write(bar4_rel + 0x1000 + 4 * u64::from(QUEUE_REPORTING), 2, u64::from(QUEUE_REPORTING));
         wait_used(&q2, &mem, 1);
 
-        assert_eq!(balloon.reported_bytes(), (4 * HOST_PAGE_SIZE) as u64);
-        assert_eq!(balloon.discarded_bytes(), (6 * HOST_PAGE_SIZE) as u64);
+        assert_eq!(balloon.reported_bytes(), (4 * host_page) as u64);
+        assert_eq!(balloon.discarded_bytes(), (6 * host_page) as u64);
 
-        // 5. Unaligned free-page report spanning [page22+4KiB .. page24+4KiB) (32 KiB total):
-        //    must align inward and discard ONLY the 1 full interior host page (page 23, 16 KiB),
-        //    leaving live data in page 22 and page 24 untouched!
-        let page22 = RAM_BASE + 22 * HOST_PAGE_SIZE as u64;
-        let page24 = RAM_BASE + 24 * HOST_PAGE_SIZE as u64;
+        // Only page 23 is fully covered by this unaligned report.
+        let page22 = RAM_BASE + 22 * host_page as u64;
+        let page24 = RAM_BASE + 24 * host_page as u64;
         mem.write_u64_le(page22, 0xdead_0001_beef_0001).unwrap();
-        mem.write_u64_le(page24 + 8192, 0xdead_0002_beef_0002).unwrap();
-        q2.push_single(
-            &mem,
-            page22 + BALLOON_PAGE_SIZE as u64,
-            (2 * HOST_PAGE_SIZE) as u32,
-            VRING_DESC_F_WRITE,
-        );
+        mem.write_u64_le(page24 + (host_page / 2) as u64, 0xdead_0002_beef_0002).unwrap();
+        q2.push_single(&mem, page22 + (host_page / 4) as u64, (2 * host_page) as u32, VRING_DESC_F_WRITE);
         mmio64.write(bar4_rel + 0x1000 + 4 * u64::from(QUEUE_REPORTING), 2, u64::from(QUEUE_REPORTING));
         wait_used(&q2, &mem, 2);
 
-        assert_eq!(balloon.reported_bytes(), (5 * HOST_PAGE_SIZE) as u64);
+        assert_eq!(balloon.reported_bytes(), (5 * host_page) as u64);
         assert_eq!(mem.read_u64_le(page22), Some(0xdead_0001_beef_0001));
-        assert_eq!(mem.read_u64_le(page24 + 8192), Some(0xdead_0002_beef_0002));
+        assert_eq!(mem.read_u64_le(page24 + (host_page / 2) as u64), Some(0xdead_0002_beef_0002));
 
         // Clean shutdown via bus reset joins balloon-worker cleanly.
         bus.reset_all();
@@ -826,7 +815,7 @@ mod tests {
 
     #[test]
     fn virtio_balloon_reset_terminates_cleanly_under_continuous_ring_flood() {
-        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * HOST_PAGE_SIZE).unwrap());
+        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * host_page_size()).unwrap());
         let irq = Arc::new(FakeIrqSink::new());
         let balloon = Arc::new(VirtioBalloonDevice::new());
         let bdf = PciBdf::new(0, 7, 0);
@@ -887,8 +876,8 @@ mod tests {
 
     #[test]
     fn virtio_balloon_coalesces_adjacent_pfns_and_unsorted_free_page_ranges() {
-        let hp = HOST_PAGE_SIZE as u64;
-        // 1. Host-page coalescer merges unsorted/duplicate adjacent 16 KiB pages into minimal runs.
+        let hp = host_page_size() as u64;
+        // 1. Host-page coalescer merges unsorted/duplicate adjacent host pages into minimal runs.
         let mut pages =
             vec![RAM_BASE + 3 * hp, RAM_BASE + hp, RAM_BASE + 2 * hp, RAM_BASE + 2 * hp, RAM_BASE + 10 * hp];
         let mut runs = Vec::new();
@@ -901,28 +890,29 @@ mod tests {
             (RAM_BASE + hp, RAM_BASE + 2 * hp),
             (RAM_BASE + 3 * hp, RAM_BASE + 5 * hp),
             (RAM_BASE + 9 * hp, RAM_BASE + 10 * hp),
-            (RAM_BASE + 9 * hp + 4096, RAM_BASE + 11 * hp),
+            (RAM_BASE + 9 * hp + hp / 2, RAM_BASE + 11 * hp),
         ];
         coalesce_byte_ranges(&mut ranges);
         assert_eq!(ranges, vec![(RAM_BASE + hp, RAM_BASE + 5 * hp), (RAM_BASE + 9 * hp, RAM_BASE + 11 * hp)]);
 
-        // 3. End-to-end free-page reporting across 4 unsorted adjacent 4 KiB descriptors
-        //    coalesces into 1 full 16 KiB host page and discards it cleanly!
-        let mem = GuestMemory::new_shm(RAM_BASE, 8 * HOST_PAGE_SIZE).unwrap();
+        // Four out-of-order fragments together cover one complete host page.
+        let mem = GuestMemory::new_shm(RAM_BASE, 8 * host_page_size()).unwrap();
         let wake = BalloonWake::new();
         let page2 = RAM_BASE + 2 * hp;
         let chain = DescriptorChain {
             head: 0,
-            descs: vec![
-                crate::virtio::queue::Descriptor { addr: page2 + 8192, len: 4096, write: true },
-                crate::virtio::queue::Descriptor { addr: page2, len: 4096, write: true },
-                crate::virtio::queue::Descriptor { addr: page2 + 12288, len: 4096, write: true },
-                crate::virtio::queue::Descriptor { addr: page2 + 4096, len: 4096, write: true },
-            ],
+            descs: [2, 0, 3, 1]
+                .into_iter()
+                .map(|i| crate::virtio::queue::Descriptor {
+                    addr: page2 + i * (hp / 4),
+                    len: (hp / 4) as u32,
+                    write: true,
+                })
+                .collect(),
         };
         let mut scratch = Vec::new();
         let discarded = handle_free_page_reporting(&chain, &mem, &mut scratch, &wake);
-        assert_eq!(discarded, HOST_PAGE_SIZE);
+        assert_eq!(discarded, host_page_size());
         assert_eq!(scratch, vec![(page2, page2 + hp)]);
     }
 }

@@ -1,37 +1,36 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Built-in anonymous RAM-backed paravirtual host-swap (`ram-swap` / `pv-hswap`,
-//! `serial = "guesthouse-swap"`, 4 KiB logical / 16 KiB physical / 4 KiB discard).
+//! `serial = "guesthouse-swap"`, 4 KiB logical blocks and host-sized physical blocks).
 //!
-//! Tracks live 4 KiB sub-pages per 16 KiB Apple Silicon host page (matching QEMU patch
-//! `0030-block-ram-swap.patch`):
-//! - Reads of unwritten sub-pages zero the guest buffer without faulting the backing mmap.
-//! - Discards, write-zeroes, and all-zero 4 KiB writes clear sub-page bits and release whole
-//!   16 KiB host pages back to macOS via `MADV_FREE_REUSABLE` + `MADV_FREE`.
-//! - Rewriting a reusable host page issues `MADV_FREE_REUSE` first for accurate footprint accounting.
+//! Reads of unwritten subpages return zeroes without faulting in the backing mapping.
+//! Discards, write-zeroes and all-zero writes release a host page when its last live
+//! 4 KiB subpage is cleared.
 
 use std::io;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use crate::layout::HOST_PAGE_SIZE;
+use crate::layout::host_page_size;
 use crate::mem::{volatile_copy_to_guest, volatile_zero_guest};
 use crate::virtio::blk::BlockBackend;
 
 const SUBPAGE_SIZE: usize = 4096;
-const SUBPAGES_PER_HPAGE: usize = HOST_PAGE_SIZE / SUBPAGE_SIZE; // 4 on Apple Silicon 16 KiB
-const FULL_SUB_MASK: u8 = (1u8 << SUBPAGES_PER_HPAGE) - 1; // 0x0f
-/// Transitional state held while a coalesced `madvise(MADV_FREE_REUSABLE)` runs outside stripe locks.
-const HPAGE_DISCARDING: u8 = 0x40;
-const HPAGE_REUSABLE: u8 = 0x80;
+// Low bits track live 4 KiB subpages. Keep the two reclaim flags clear of all 16
+// subpages on a 64 KiB host.
+const HPAGE_DISCARDING: u32 = 1 << 30;
+const HPAGE_REUSABLE: u32 = 1 << 31;
 const NUM_STRIPES: usize = 64;
 
-/// Anonymous `mmap`-backed swap storage with 4 KiB sub-page tracking and 16 KiB page reclaim.
+/// Anonymous `mmap`-backed swap storage with 4 KiB sub-page tracking and host page reclaim.
 pub struct RamSwapBackend {
     ptr: NonNull<u8>,
     size: u64,
     serial: String,
-    hpage_state: Box<[AtomicU8]>,
+    host_page: usize,
+    subpages_per_hpage: usize,
+    full_sub_mask: u32,
+    hpage_state: Box<[AtomicU32]>,
     stripes: Box<[Mutex<()>]>,
     live_hpages: AtomicU64,
     #[cfg(test)]
@@ -45,18 +44,26 @@ unsafe impl Sync for RamSwapBackend {}
 
 impl RamSwapBackend {
     /// Allocate a lazy-faulted anonymous swap backing store of `size_bytes` (must be a non-zero
-    /// multiple of 16 KiB) with serial `"guesthouse-swap"`.
+    /// multiple of the host page size) with serial `"guesthouse-swap"`.
     pub fn new(size_bytes: u64) -> io::Result<Self> {
         Self::with_serial(size_bytes, "guesthouse-swap".to_string())
     }
 
     /// Allocate a lazy-faulted anonymous swap backing store with an explicit serial string.
     pub fn with_serial(size_bytes: u64, serial: String) -> io::Result<Self> {
-        let hpage = HOST_PAGE_SIZE as u64;
-        if size_bytes == 0 || !size_bytes.is_multiple_of(hpage) {
+        let host_page = host_page_size();
+        let subpages_per_hpage = host_page / SUBPAGE_SIZE;
+        if subpages_per_hpage == 0 || subpages_per_hpage > 30 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("ram-swap size {size_bytes} must be a non-zero multiple of {HOST_PAGE_SIZE}"),
+                format!("unsupported host page size {host_page} for ram-swap subpage tracking"),
+            ));
+        }
+        let full_sub_mask = (1u32 << subpages_per_hpage) - 1;
+        if size_bytes == 0 || !size_bytes.is_multiple_of(host_page as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("ram-swap size {size_bytes} must be a non-zero multiple of {host_page}"),
             ));
         }
         let map_len = usize::try_from(size_bytes)
@@ -79,19 +86,22 @@ impl RamSwapBackend {
         let ptr = NonNull::new(raw.cast::<u8>())
             .ok_or_else(|| io::Error::other("mmap returned null for ram-swap"))?;
 
-        let num_hpages = (size_bytes / hpage) as usize;
+        let num_hpages = map_len / host_page;
         let mut stripes = Vec::with_capacity(NUM_STRIPES);
         for _ in 0..NUM_STRIPES {
             stripes.push(Mutex::new(()));
         }
 
-        let hpage_state: Box<[AtomicU8]> =
-            (0..num_hpages).map(|_| AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice();
+        let hpage_state: Box<[AtomicU32]> =
+            (0..num_hpages).map(|_| AtomicU32::new(0)).collect::<Vec<_>>().into_boxed_slice();
 
         Ok(Self {
             ptr,
             size: size_bytes,
             serial,
+            host_page,
+            subpages_per_hpage,
+            full_sub_mask,
             hpage_state,
             stripes: stripes.into_boxed_slice(),
             live_hpages: AtomicU64::new(0),
@@ -100,14 +110,14 @@ impl RamSwapBackend {
         })
     }
 
-    /// Number of 16 KiB host pages currently holding at least one live 4 KiB sub-page.
+    /// Number of host pages currently holding at least one live 4 KiB sub-page.
     pub fn live_host_pages(&self) -> u64 {
         self.live_hpages.load(Ordering::Relaxed)
     }
 
-    /// Currently allocated swap footprint in bytes (`live_host_pages * 16384`).
+    /// Currently allocated swap footprint in bytes (`live_host_pages * host_page_size()`).
     pub fn allocated_bytes(&self) -> u64 {
-        self.live_host_pages() * (HOST_PAGE_SIZE as u64)
+        self.live_host_pages() * (self.host_page as u64)
     }
 
     /// Acquire the stripe lock for `hp`, ensuring no coalesced `madvise` is in flight on `hp`.
@@ -133,30 +143,22 @@ impl RamSwapBackend {
         #[cfg(test)]
         self.madvise_reusable_calls.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `start_hp + count <= self.hpage_state.len()` inside `self.ptr..self.ptr + self.size`.
-        let page_ptr = unsafe { self.ptr.as_ptr().add(start_hp * HOST_PAGE_SIZE) };
-        let len = count * HOST_PAGE_SIZE;
-        #[cfg(target_os = "macos")]
-        unsafe {
-            if libc::madvise(page_ptr.cast(), len, libc::MADV_FREE_REUSABLE) != 0 {
-                libc::madvise(page_ptr.cast(), len, libc::MADV_FREE);
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = (page_ptr, len);
+        let page_ptr = unsafe { self.ptr.as_ptr().add(start_hp * self.host_page) };
+        let len = count * self.host_page;
+        // SAFETY: this run covers whole pages inside our private anonymous mapping.
+        unsafe { crate::os::advise_anon_reclaim(page_ptr, len) };
     }
 
     #[inline]
     fn madvise_reuse(&self, hp: usize) {
-        let page_ptr = unsafe { self.ptr.as_ptr().add(hp * HOST_PAGE_SIZE) };
-        #[cfg(target_os = "macos")]
+        // SAFETY: `hp` indexes a complete page in our private anonymous mapping.
         unsafe {
-            libc::madvise(page_ptr.cast(), HOST_PAGE_SIZE, libc::MADV_FREE_REUSE);
+            let page_ptr = self.ptr.as_ptr().add(hp * self.host_page);
+            crate::os::advise_anon_reuse(page_ptr, self.host_page);
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = page_ptr;
     }
 
-    /// Issue one coalesced `madvise(MADV_FREE_REUSABLE)` per contiguous `(start_hp, count)` run
+    /// Issue one coalesced reclaim request per contiguous `(start_hp, count)` run
     /// outside all stripe locks, then release every page in the run to `HPAGE_REUSABLE`.
     fn finish_discard_runs(&self, runs: &[(usize, usize)]) {
         for &(start_hp, count) in runs {
@@ -170,19 +172,19 @@ impl RamSwapBackend {
     fn discard_aligned(&self, offset: u64, bytes: u64) {
         let first_sub = (offset as usize) / SUBPAGE_SIZE;
         let end_sub = ((offset + bytes) as usize) / SUBPAGE_SIZE;
-        let first_hp = first_sub / SUBPAGES_PER_HPAGE;
-        let last_hp = (end_sub - 1) / SUBPAGES_PER_HPAGE;
+        let first_hp = first_sub / self.subpages_per_hpage;
+        let last_hp = (end_sub - 1) / self.subpages_per_hpage;
 
         let mut runs: Vec<(usize, usize)> = Vec::new();
         for hp in first_hp..=last_hp {
-            let hp_sub_start = hp * SUBPAGES_PER_HPAGE;
+            let hp_sub_start = hp * self.subpages_per_hpage;
             let lo = first_sub.saturating_sub(hp_sub_start);
-            let hi = (end_sub - hp_sub_start).min(SUBPAGES_PER_HPAGE);
-            let clear_mask = (((1u32 << hi) - (1u32 << lo)) as u8) & FULL_SUB_MASK;
+            let hi = (end_sub - hp_sub_start).min(self.subpages_per_hpage);
+            let clear_mask = ((1u32 << hi) - (1u32 << lo)) & self.full_sub_mask;
 
             let _guard = self.stripes[hp & (NUM_STRIPES - 1)].lock().unwrap();
             let state = self.hpage_state[hp].load(Ordering::Relaxed);
-            let old_mask = state & FULL_SUB_MASK;
+            let old_mask = state & self.full_sub_mask;
             let new_mask = old_mask & !clear_mask;
             if old_mask != 0 && new_mask == 0 {
                 self.live_hpages.fetch_sub(1, Ordering::Relaxed);
@@ -198,9 +200,9 @@ impl RamSwapBackend {
 
     fn zero_partial_subpage(&self, offset: u64, len: usize) {
         let sub_idx = (offset as usize) / SUBPAGE_SIZE;
-        let hp = sub_idx / SUBPAGES_PER_HPAGE;
-        let sub = sub_idx % SUBPAGES_PER_HPAGE;
-        let bit = 1u8 << sub;
+        let hp = sub_idx / self.subpages_per_hpage;
+        let sub = sub_idx % self.subpages_per_hpage;
+        let bit = 1u32 << sub;
         let mut reclaimed = false;
 
         {
@@ -216,7 +218,7 @@ impl RamSwapBackend {
                     core::slice::from_raw_parts(self.ptr.as_ptr().add(sub_idx * SUBPAGE_SIZE), SUBPAGE_SIZE)
                 };
                 if is_all_zero(sub_slice) {
-                    let new_mask = (state & FULL_SUB_MASK) & !bit;
+                    let new_mask = (state & self.full_sub_mask) & !bit;
                     if new_mask == 0 {
                         self.live_hpages.fetch_sub(1, Ordering::Relaxed);
                         self.hpage_state[hp].store(HPAGE_DISCARDING, Ordering::Relaxed);
@@ -253,7 +255,7 @@ impl BlockBackend for RamSwapBackend {
     }
 
     fn physical_block_size(&self) -> u32 {
-        HOST_PAGE_SIZE as u32
+        self.host_page as u32
     }
 
     fn discard_granularity(&self) -> u32 {
@@ -284,16 +286,16 @@ impl BlockBackend for RamSwapBackend {
         let mut cur = offset as usize;
         for &mut (mut dst_ptr, mut rem) in slices.iter_mut() {
             while rem > 0 {
-                let hp = cur / HOST_PAGE_SIZE;
-                let hp_end = (hp + 1) * HOST_PAGE_SIZE;
+                let hp = cur / self.host_page;
+                let hp_end = (hp + 1) * self.host_page;
                 let _guard = self.stripes[hp & (NUM_STRIPES - 1)].lock().unwrap();
                 let state = self.hpage_state[hp].load(Ordering::Relaxed);
 
                 while rem > 0 && cur < hp_end {
                     let sub_off = cur & (SUBPAGE_SIZE - 1);
                     let chunk = rem.min(SUBPAGE_SIZE - sub_off);
-                    let sub = (cur / SUBPAGE_SIZE) % SUBPAGES_PER_HPAGE;
-                    let bit = 1u8 << sub;
+                    let sub = (cur / SUBPAGE_SIZE) % self.subpages_per_hpage;
+                    let bit = 1u32 << sub;
                     if (state & bit) != 0 {
                         // SAFETY: stripe lock held; `cur + chunk <= self.size`; `dst_ptr` valid for `chunk`.
                         unsafe {
@@ -333,20 +335,20 @@ impl BlockBackend for RamSwapBackend {
         let mut freed_runs: Vec<(usize, usize)> = Vec::new();
 
         while rem_total > 0 {
-            let hp = cur / HOST_PAGE_SIZE;
-            let hp_end = ((hp + 1) * HOST_PAGE_SIZE).min(cur + rem_total);
+            let hp = cur / self.host_page;
+            let hp_end = ((hp + 1) * self.host_page).min(cur + rem_total);
 
             let _guard = self.lock_stripe_for_write(hp);
             let mut state = self.hpage_state[hp].load(Ordering::Relaxed);
-            let start_mask = state & FULL_SUB_MASK;
+            let start_mask = state & self.full_sub_mask;
 
             while cur < hp_end {
                 let sub_off = cur & (SUBPAGE_SIZE - 1);
                 let chunk = (hp_end - cur).min(SUBPAGE_SIZE - sub_off);
                 let sub_idx = cur / SUBPAGE_SIZE;
-                let sub = sub_idx % SUBPAGES_PER_HPAGE;
-                let bit = 1u8 << sub;
-                let cur_mask = state & FULL_SUB_MASK;
+                let sub = sub_idx % self.subpages_per_hpage;
+                let bit = 1u32 << sub;
+                let cur_mask = state & self.full_sub_mask;
 
                 if sub_off == 0 && chunk == SUBPAGE_SIZE {
                     if cur_mask == 0
@@ -418,7 +420,7 @@ impl BlockBackend for RamSwapBackend {
                 rem_total -= chunk;
             }
 
-            let end_mask = state & FULL_SUB_MASK;
+            let end_mask = state & self.full_sub_mask;
             if start_mask == 0 && end_mask != 0 {
                 self.live_hpages.fetch_add(1, Ordering::Relaxed);
                 self.hpage_state[hp].store(state, Ordering::Relaxed);
@@ -652,11 +654,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ram_swap_subpage_rw_and_16k_host_page_reclaim() {
-        let swap = RamSwapBackend::new(64 * 1024).unwrap(); // 4 × 16 KiB host pages
+    fn ram_swap_subpage_rw_and_host_page_reclaim() {
+        let page = host_page_size() as u64;
+        let swap = RamSwapBackend::new(4 * page).unwrap();
         assert_eq!(swap.serial(), "guesthouse-swap");
         assert_eq!(swap.logical_block_size(), 4096);
-        assert_eq!(swap.physical_block_size(), 16384);
+        assert_eq!(swap.physical_block_size(), page as u32);
         assert_eq!(swap.discard_granularity(), 4096);
         assert_eq!(swap.live_host_pages(), 0);
 
@@ -667,36 +670,39 @@ mod tests {
         assert!(buf.iter().all(|&b| b == 0));
         assert_eq!(swap.live_host_pages(), 0);
 
-        // Write two 4 KiB sub-pages inside host page 0 (offsets 0 and 8192).
+        // Exercise the highest bit of a multi-subpage host page. On 4 KiB hosts
+        // the second write goes to the next page instead.
+        let second = (page - SUBPAGE_SIZE as u64).max(SUBPAGE_SIZE as u64);
         let p0 = vec![0x11u8; 4096];
         let p2 = vec![0x22u8; 4096];
         unsafe {
             swap.writev(0, &[(p0.as_ptr(), p0.len())]).unwrap();
-            swap.writev(8192, &[(p2.as_ptr(), p2.len())]).unwrap();
+            swap.writev(second, &[(p2.as_ptr(), p2.len())]).unwrap();
         }
-        assert_eq!(swap.live_host_pages(), 1);
-        assert_eq!(swap.allocated_bytes(), 16384);
+        let live = 1 + second / page;
+        assert_eq!(swap.live_host_pages(), live);
+        assert_eq!(swap.allocated_bytes(), live * page);
 
-        // Discard sub-page 0: host page 0 must remain live because sub-page 2 is still live!
+        // Only the page containing the second write must remain live.
         swap.discard(0, 4096).unwrap();
         assert_eq!(swap.live_host_pages(), 1);
 
-        // Sub-page 0 reads as 0; sub-page 2 retains 0x22.
+        // The discarded subpage reads as zero and the other retains its contents.
         let mut r0 = vec![0xffu8; 4096];
         let mut r2 = vec![0x00u8; 4096];
         unsafe {
             swap.readv(0, &mut [(r0.as_mut_ptr(), r0.len())]).unwrap();
-            swap.readv(8192, &mut [(r2.as_mut_ptr(), r2.len())]).unwrap();
+            swap.readv(second, &mut [(r2.as_mut_ptr(), r2.len())]).unwrap();
         }
         assert!(r0.iter().all(|&b| b == 0));
         assert!(r2.iter().all(|&b| b == 0x22));
 
-        // Discard sub-page 2: live mask drops to 0 -> whole 16 KiB host page reclaimed!
-        swap.discard(8192, 4096).unwrap();
+        // Discarding the other subpage releases all remaining storage.
+        swap.discard(second, 4096).unwrap();
         assert_eq!(swap.live_host_pages(), 0);
         assert_eq!(swap.allocated_bytes(), 0);
 
-        // Writing back to the reclaimed host page triggers MADV_FREE_REUSE cleanly.
+        // Write back to a reclaimed host page.
         let p1 = vec![0x33u8; 4096];
         unsafe { swap.writev(4096, &[(p1.as_ptr(), p1.len())]).unwrap() };
         assert_eq!(swap.live_host_pages(), 1);
@@ -704,7 +710,7 @@ mod tests {
         unsafe { swap.readv(4096, &mut [(r1.as_mut_ptr(), r1.len())]).unwrap() };
         assert_eq!(r1, p1);
 
-        // Writing all zeroes to sub-page 1 also reclaims host page 0.
+        // Writing all zeroes releases the page again.
         let z = vec![0u8; 4096];
         unsafe { swap.writev(4096, &[(z.as_ptr(), z.len())]).unwrap() };
         assert_eq!(swap.live_host_pages(), 0);
@@ -725,9 +731,8 @@ mod tests {
 
     #[test]
     fn ram_swap_multipage_roundtrip_and_coalesced_discard_runs() {
-        // 16 × 16 KiB host pages = 256 KiB.
-        let swap = RamSwapBackend::new(16 * HOST_PAGE_SIZE as u64).unwrap();
-        let mut src = vec![0u8; 16 * HOST_PAGE_SIZE];
+        let swap = RamSwapBackend::new(16 * host_page_size() as u64).unwrap();
+        let mut src = vec![0u8; 16 * host_page_size()];
         for (i, b) in src.iter_mut().enumerate() {
             *b = ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8 | 1;
         }
@@ -759,11 +764,13 @@ mod tests {
 
         // Partial sub-page write into reclaimed host page 3 and verify surrounding bytes stay zero.
         let patch = [0x5au8; 512];
-        let off = 3 * HOST_PAGE_SIZE as u64 + 1024;
+        let off = 3 * host_page_size() as u64 + 1024;
         unsafe { swap.writev(off, &[(patch.as_ptr(), patch.len())]).unwrap() };
         assert_eq!(swap.live_host_pages(), 1);
         let mut verify = vec![0xffu8; SUBPAGE_SIZE];
-        unsafe { swap.readv(3 * HOST_PAGE_SIZE as u64, &mut [(verify.as_mut_ptr(), verify.len())]).unwrap() };
+        unsafe {
+            swap.readv(3 * host_page_size() as u64, &mut [(verify.as_mut_ptr(), verify.len())]).unwrap()
+        };
         assert!(verify[..1024].iter().all(|&b| b == 0));
         assert!(verify[1024..1536].iter().all(|&b| b == 0x5a));
         assert!(verify[1536..].iter().all(|&b| b == 0));
@@ -773,16 +780,16 @@ mod tests {
         let w = std::sync::Arc::clone(&shared);
         let d = std::sync::Arc::clone(&shared);
         let t1 = std::thread::spawn(move || {
-            let page = vec![0x77u8; HOST_PAGE_SIZE];
+            let page = vec![0x77u8; host_page_size()];
             for i in 0..200usize {
-                let off = ((i % 8) * HOST_PAGE_SIZE) as u64;
+                let off = ((i % 8) * host_page_size()) as u64;
                 unsafe { w.writev(off, &[(page.as_ptr(), page.len())]).unwrap() };
             }
         });
         let t2 = std::thread::spawn(move || {
             for i in 0..200usize {
-                let off = ((i % 4) * 2 * HOST_PAGE_SIZE) as u64;
-                d.discard(off, (2 * HOST_PAGE_SIZE) as u64).unwrap();
+                let off = ((i % 4) * 2 * host_page_size()) as u64;
+                d.discard(off, (2 * host_page_size()) as u64).unwrap();
             }
         });
         t1.join().unwrap();

@@ -3,9 +3,12 @@
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc;
 
 use super::*;
-use crate::traits::{AccelStats, BlockStats, DiscError, VcpuAccelStats, VcpuExitCounts, VmStatus};
+use crate::traits::{
+    AccelStats, BlockStats, DiscError, VcpuAccelStats, VcpuExitCounts, VmStatus, VmmInputEvent,
+};
 
 struct FakeTarget {
     running: Mutex<bool>,
@@ -14,9 +17,13 @@ struct FakeTarget {
     mixer: Mutex<(u8, bool)>,
     accel_stats_calls: AtomicUsize,
     stop_delay: Duration,
+    /// Held from when the guest stands until its disks are flushed.
+    flush: Mutex<()>,
     stop_fail_msg: Option<String>,
     sent_keys: Mutex<Vec<String>>,
     sent_inputs: Mutex<Vec<Vec<VmmInputEvent>>>,
+    /// Refuses input, as with a full queue in the guest.
+    full: AtomicBool,
     sandbox_state: (&'static str, Vec<String>),
     path_disc_changes: Mutex<Vec<(Option<String>, bool)>>,
     fd_disc_bytes: Mutex<Vec<(Vec<u8>, bool)>>,
@@ -37,9 +44,11 @@ impl FakeTarget {
             mixer: Mutex::new((85, false)),
             accel_stats_calls: AtomicUsize::new(0),
             stop_delay: Duration::ZERO,
+            flush: Mutex::new(()),
             stop_fail_msg: None,
             sent_keys: Mutex::new(Vec::new()),
             sent_inputs: Mutex::new(Vec::new()),
+            full: AtomicBool::new(false),
             sandbox_state: ("applied", Vec::new()),
             path_disc_changes: Mutex::new(Vec::new()),
             fd_disc_bytes: Mutex::new(Vec::new()),
@@ -73,6 +82,7 @@ impl VmControlTarget for FakeTarget {
             return Err(msg.clone());
         }
         *self.running.lock().unwrap() = false;
+        drop(self.flush.lock().unwrap());
         Ok(())
     }
     fn cont(&self) -> Result<(), String> {
@@ -94,6 +104,9 @@ impl VmControlTarget for FakeTarget {
         Ok(())
     }
     fn send_input(&self, events: &[VmmInputEvent]) -> Result<(), String> {
+        if self.full.load(Ordering::SeqCst) {
+            return Err("full".to_string());
+        }
         self.sent_inputs.lock().unwrap().push(events.to_vec());
         Ok(())
     }
@@ -128,6 +141,9 @@ impl VmControlTarget for FakeTarget {
                 exits: VcpuExitCounts::default(),
             }],
         }
+    }
+    fn vcpu_threads(&self) -> Result<Vec<u32>, String> {
+        if *self.running.lock().unwrap() { Ok(vec![4107, 4109]) } else { Err("a vCPU has no thread".into()) }
     }
     fn tso_enabled(&self) -> bool {
         true
@@ -229,6 +245,11 @@ fn control_server_handles_full_native_control_rpc_over_unix_socket() {
     assert_eq!(rpc(&sock, json!({"op": "cont"}))["ok"], true);
     assert_eq!(rpc(&sock, json!({"op": "status"}))["running"], true);
 
+    assert_eq!(
+        rpc(&sock, json!({"op": "vcpus"})),
+        json!({"ok": true, "vcpus": [{"index": 0, "thread_id": 4107}, {"index": 1, "thread_id": 4109}]})
+    );
+
     let bs = rpc(&sock, json!({"op": "blockstats"}));
     assert_eq!(
         (&bs["ok"], &bs["hd_wr_bytes"], &bs["hd_rd_bytes"], &bs["cd_rd_bytes"]),
@@ -259,6 +280,60 @@ fn control_server_handles_full_native_control_rpc_over_unix_socket() {
 
     server.shutdown();
     assert!(!sock.exists());
+}
+
+#[test]
+fn a_stop_that_failed_says_whether_the_guest_is_held() {
+    for running in [true, false] {
+        let mut target = FakeTarget::new();
+        target.stop_fail_msg = Some("no space left".to_string());
+        *target.running.lock().unwrap() = running;
+        let (reply, _) = dispatch_rpc(&json!({"op": "stop"}), &target);
+        assert_eq!(reply, json!({"ok": false, "error": "no space left", "paused": !running}));
+    }
+    let (reply, _) = dispatch_rpc(&json!({"op": "stop"}), &FakeTarget::new());
+    assert_eq!(reply, json!({"ok": true}));
+}
+
+/// A host that gives up on the answer to its `stop` asks for the status, and copies the disks of a guest that
+/// is said to be held.
+#[test]
+fn a_guest_is_not_said_to_be_held_before_its_disks_are_flushed() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("vmm.sock");
+    let target = Arc::new(FakeTarget::new());
+    let mut server = ControlServer::start(sock.clone(), target.clone()).unwrap();
+    let status = || {
+        let reply = rpc(&sock, json!({"op": "status"}));
+        assert_eq!(reply["ok"], true);
+        (reply["running"].as_bool(), reply["paused"].as_bool())
+    };
+    assert_eq!(status(), (Some(true), Some(false)));
+    thread::scope(|scope| {
+        let flush = target.flush.lock().unwrap();
+        let stop = scope.spawn(|| rpc(&sock, json!({"op": "stop"})));
+        let end = Instant::now() + Duration::from_secs(2);
+        while *target.running.lock().unwrap() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let meanwhile = status();
+        drop(flush);
+        assert_eq!(meanwhile, (None, None));
+        assert_eq!(stop.join().unwrap(), json!({"ok": true}));
+        assert_eq!(status(), (Some(false), Some(true)));
+
+        // Another stop has nothing more to wait for that the first had not.
+        let flush = target.flush.lock().unwrap();
+        let stop = scope.spawn(|| rpc(&sock, json!({"op": "stop"})));
+        thread::sleep(Duration::from_millis(30));
+        let meanwhile = status();
+        drop(flush);
+        assert_eq!(meanwhile, (Some(false), Some(true)));
+        assert_eq!(stop.join().unwrap(), json!({"ok": true}));
+    });
+    assert_eq!(rpc(&sock, json!({"op": "cont"})), json!({"ok": true}));
+    assert_eq!(status(), (Some(true), Some(false)));
+    server.shutdown();
 }
 
 #[test]
@@ -365,6 +440,64 @@ fn send_input_parses_all_event_kinds_and_enforces_batch_cap() {
     assert!(err["error"].as_str().unwrap_or("").contains("exceeds maximum"));
     assert!(target.take_inputs().is_empty());
 
+    server.shutdown();
+}
+
+#[test]
+fn a_full_guest_still_has_the_keys_of_a_gone_client_let_go_and_nobody_waits_for_it() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("vmm.sock");
+    let target = Arc::new(FakeTarget::new());
+    let mut server = ControlServer::start(sock.clone(), target.clone()).unwrap();
+    let press = |client: &mut UnixStream, codes: [u16; 2]| {
+        let events = codes.map(|code| json!({"kind": "key", "code": code, "down": true}));
+        rpc_on(client, json!({"op": "send_input", "events": events}))["ok"] == true
+    };
+    let up = |code| VmmInputEvent::Key { code, down: false };
+    let mut gone = UnixStream::connect(&sock).unwrap();
+    assert!(press(&mut gone, [30, 42]));
+    target.take_inputs();
+    target.full.store(true, Ordering::SeqCst);
+    drop(gone);
+    let start = Instant::now();
+    for _ in 0..20 {
+        assert_eq!(rpc(&sock, json!({"op": "status"}))["ok"], true);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(target.take_inputs().is_empty());
+
+    let wait = || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let batches = target.take_inputs();
+            if !batches.is_empty() {
+                return batches;
+            }
+            assert!(Instant::now() < deadline, "the keys stay down");
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    target.full.store(false, Ordering::SeqCst);
+    assert_eq!(wait(), [vec![up(30), up(42), VmmInputEvent::Sync]]);
+
+    // The next client presses one of them. That is before it in the guest, or not at all.
+    let mut gone = UnixStream::connect(&sock).unwrap();
+    assert!(press(&mut gone, [30, 42]));
+    target.full.store(true, Ordering::SeqCst);
+    drop(gone);
+    let mut next = UnixStream::connect(&sock).unwrap();
+    assert!(!press(&mut next, [30, 31]));
+    target.take_inputs();
+    target.full.store(false, Ordering::SeqCst);
+    assert!(press(&mut next, [30, 31]));
+    thread::sleep(Duration::from_millis(600));
+    let sent = target.take_inputs().concat();
+    let of = |code| {
+        sent.iter().filter(move |event| matches!(event, VmmInputEvent::Key { code: c, .. } if *c == code))
+    };
+    assert_eq!(of(30).next_back(), Some(&VmmInputEvent::Key { code: 30, down: true }), "{sent:?}");
+    assert_eq!(of(42).collect::<Vec<_>>(), [&up(42)]);
     server.shutdown();
 }
 
@@ -745,7 +878,25 @@ fn count_open_fds_for_inode(dev: libc::dev_t, ino: libc::ino_t) -> usize {
     matches
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
+fn count_open_fds_for_inode(dev: libc::dev_t, ino: libc::ino_t) -> usize {
+    let entries = fs::read_dir("/proc/self/fd").expect("failed to read /proc/self/fd");
+    let mut matches = 0usize;
+    for entry in entries.flatten() {
+        let Some(fd) = entry.file_name().to_str().and_then(|name| name.parse::<RawFd>().ok()) else {
+            continue;
+        };
+        // SAFETY: `libc::stat` is a plain C struct; `fstat` safely returns EBADF if a concurrent
+        // test thread closed `fd` between enumeration and `fstat`.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &raw mut st) } == 0 && st.st_dev == dev && st.st_ino == ino {
+            matches += 1;
+        }
+    }
+    matches
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn scm_rights_burst_of_96_fds_is_rejected_and_leaks_zero_descriptors() {
     const BURST_FDS: usize = 96;
@@ -764,7 +915,7 @@ fn scm_rights_burst_of_96_fds_is_rejected_and_leaks_zero_descriptors() {
     assert_eq!(unsafe { libc::fstat(files[0].as_raw_fd(), &raw mut base_st) }, 0);
     let (dev, ino) = (base_st.st_dev, base_st.st_ino);
 
-    // Positive control: `proc_pidinfo(PROC_PIDLISTFDS)` sees all 96 open descriptors before send.
+    // Positive control: OS FD enumeration sees all 96 open descriptors before send.
     assert_eq!(count_open_fds_for_inode(dev, ino), BURST_FDS);
 
     let raw_fds: Vec<RawFd> = files.iter().map(AsRawFd::as_raw_fd).collect();
@@ -788,12 +939,42 @@ fn scm_rights_burst_of_96_fds_is_rejected_and_leaks_zero_descriptors() {
     let st = rpc(&sock, json!({"op": "status"}));
     assert_eq!((&st["ok"], &st["running"]), (&json!(true), &json!(true)));
 
-    // `proc_pidinfo(getpid(), PROC_PIDLISTFDS, ...)` must show ZERO leaked descriptors.
+    // OS FD enumeration must show ZERO leaked descriptors.
     assert_eq!(
         count_open_fds_for_inode(dev, ino),
         0,
-        "leaked file descriptors detected via PROC_PIDLISTFDS after 96-FD SCM_RIGHTS burst"
+        "leaked file descriptors detected after 96-FD SCM_RIGHTS burst"
     );
+
+    server.shutdown();
+}
+
+#[test]
+fn half_closed_client_with_in_flight_offloaded_op_receives_reply_without_starving_server() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("vmm.sock");
+    let mut ft = FakeTarget::new();
+    ft.stop_delay = Duration::from_millis(80);
+    let target = Arc::new(ft);
+    let mut server = ControlServer::start(sock.clone(), target).unwrap();
+
+    let mut s = UnixStream::connect(&sock).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    s.write_all(b"{\"op\":\"stop\"}\n").unwrap();
+    // Half-close write direction immediately while `stop` is still executing on the op worker.
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+
+    // Another client must remain responsive (no busy-spin starving the control loop).
+    thread::sleep(Duration::from_millis(15));
+    let t0 = Instant::now();
+    let st = rpc(&sock, json!({"op": "status"}));
+    assert_eq!(st["ok"], true);
+    assert!(t0.elapsed() < Duration::from_millis(50), "status slowed by half-closed offloaded client");
+
+    // The half-closed client still receives its full offloaded reply cleanly.
+    let mut reader = BufReader::new(s);
+    let reply: Value = serde_json::from_str(&read_capped_reply(&mut reader)).unwrap();
+    assert_eq!(reply["ok"], true, "expected ok reply for half-closed offloaded stop: {reply}");
 
     server.shutdown();
 }

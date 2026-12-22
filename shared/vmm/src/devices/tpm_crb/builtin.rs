@@ -550,6 +550,19 @@ impl TpmBackend for BuiltinTpm2Backend {
         }
     }
 
+    // Clear here rather than rely on TPM2_Startup(CLEAR). A guest choosing TPM_SU_STATE must
+    // not carry measurements of the previous boot over a platform reset.
+    fn reset(&self) -> io::Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.started = false;
+        st.locality = 0;
+        st.pcr_sha256 = [[0u8; TPM_SHA256_DIGEST_SIZE]; TPM_PCR_COUNT];
+        st.pcr_update_counter = 0;
+        st.loaded_objects.clear();
+        st.sessions.clear();
+        Ok(())
+    }
+
     fn backend_name(&self) -> &'static str {
         "builtin-tpm2"
     }

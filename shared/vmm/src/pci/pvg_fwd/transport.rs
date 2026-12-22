@@ -3,7 +3,7 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,45 +14,9 @@ use super::{
     PVG_FWD_MESSAGE_BYTES, PVG_FWD_REPLY, PvgFwdMessage,
 };
 use crate::mem::GuestMemory;
+use crate::os::{EventPoller, PollEvent, drain_raw_fd};
 use crate::pci::msi::MsiState;
 use crate::traits::IrqSink;
-
-pub(super) fn verify_peer_euid(stream: &UnixStream) -> io::Result<()> {
-    let mut euid: libc::uid_t = 0;
-    let mut egid: libc::gid_t = 0;
-    // SAFETY: `stream` is a connected AF_UNIX socket and `euid`/`egid` are writable locals.
-    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `geteuid` has no preconditions and never fails.
-    let my_uid = unsafe { libc::geteuid() };
-    if euid != my_uid {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!("pvg-fwd: peer uid {euid} does not match expected uid {my_uid}"),
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn set_nosigpipe_socket(stream: &UnixStream) {
-    #[cfg(target_os = "macos")]
-    {
-        let on: libc::c_int = 1;
-        // SAFETY: valid socket fd and initialized `c_int` option value.
-        unsafe {
-            libc::setsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_NOSIGPIPE,
-                (&raw const on).cast(),
-                mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = stream;
-}
 
 pub(super) fn send_msg_raw(
     stream: &UnixStream,
@@ -113,46 +77,6 @@ pub(super) fn recv_msg_exact(stream: &mut UnixStream) -> io::Result<PvgFwdMessag
     Ok(PvgFwdMessage::from_wire(&buf))
 }
 
-pub(super) fn create_doorbell_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `fds` is a valid 2-element output buffer for `pipe`.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `pipe` succeeded and returned two newly opened file descriptors.
-    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    // SAFETY: as above.
-    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-
-    for raw in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
-        // SAFETY: setting FD_CLOEXEC and O_NONBLOCK on our newly created pipe descriptors.
-        unsafe {
-            if libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let flags = libc::fcntl(raw, libc::F_GETFL, 0);
-            if flags < 0 || libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // SAFETY: Darwin `F_SETNOSIGPIPE` prevents SIGPIPE if `pvg-host` closes the read end.
-        unsafe {
-            let _ = libc::fcntl(write_fd.as_raw_fd(), libc::F_SETNOSIGPIPE, 1 as libc::c_int);
-        }
-    }
-    Ok((read_fd, write_fd))
-}
-
-#[inline]
-pub(super) fn ring_doorbell_fd(fd: RawFd) {
-    let byte = 1u8;
-    // SAFETY: non-blocking 1-byte write to a valid pipe write end with F_SETNOSIGPIPE set.
-    let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
-}
-
 // ---------------------------------------------------------------------------
 // Internal State Shared Between PCI Handlers & Background `pvg-fwd-rx` Thread
 // ---------------------------------------------------------------------------
@@ -207,93 +131,42 @@ impl PvgFwdShared {
     }
 }
 
-pub(super) fn create_rx_kqueue(rx_fd: RawFd, wake_fd: RawFd) -> io::Result<OwnedFd> {
-    // SAFETY: `kqueue()` allocates a new kernel event queue descriptor.
-    let kq_raw = unsafe { libc::kqueue() };
-    if kq_raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `kq_raw` is a newly created kqueue descriptor.
-    let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
-    // SAFETY: newly created kqueue descriptor.
-    if unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let reg = [
-        libc::kevent {
-            ident: rx_fd as usize,
-            filter: libc::EVFILT_READ,
-            flags: libc::EV_ADD,
-            fflags: 0,
-            data: 0,
-            udata: ptr::null_mut(),
-        },
-        libc::kevent {
-            ident: wake_fd as usize,
-            filter: libc::EVFILT_READ,
-            flags: libc::EV_ADD,
-            fflags: 0,
-            data: 0,
-            udata: ptr::null_mut(),
-        },
-    ];
-    // SAFETY: `reg` contains 2 valid `kevent` registrations.
-    if unsafe {
-        libc::kevent(kq.as_raw_fd(), reg.as_ptr(), reg.len() as libc::c_int, ptr::null_mut(), 0, ptr::null())
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(kq)
+const RX_TOKEN: u64 = 1;
+const WAKE_TOKEN: u64 = 2;
+
+pub(super) fn create_rx_poller(rx_fd: RawFd, wake_fd: RawFd) -> io::Result<EventPoller> {
+    let poller = EventPoller::new()?;
+    poller.register(rx_fd, RX_TOKEN, true, false)?;
+    poller.register(wake_fd, WAKE_TOKEN, true, false)?;
+    Ok(poller)
 }
 
-pub(super) fn pvg_fwd_reader_loop(kq: OwnedFd, rx: UnixStream, wake_read: OwnedFd, shared: &PvgFwdShared) {
+pub(super) fn pvg_fwd_reader_loop(
+    poller: EventPoller,
+    rx: UnixStream,
+    wake_read: OwnedFd,
+    shared: &PvgFwdShared,
+) {
     const RX_BATCH_MSGS: usize = 16;
-    let mut events =
-        [libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: ptr::null_mut() }; 4];
+    let mut events = [PollEvent::default(); 2];
     let mut buf = [0u8; PVG_FWD_MESSAGE_BYTES * RX_BATCH_MSGS];
     let mut filled = 0usize;
 
     'outer: while !shared.shutting_down.load(Ordering::Acquire) {
-        // SAFETY: `events` is writable; NULL timeout blocks until socket data or shutdown wake.
-        let n = unsafe {
-            libc::kevent(
-                kq.as_raw_fd(),
-                ptr::null(),
-                0,
-                events.as_mut_ptr(),
-                events.len() as libc::c_int,
-                ptr::null(),
-            )
+        let n = match poller.wait(&mut events, None) {
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
         };
-        if n < 0 {
-            if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-
-        let mut woke = false;
-        let mut rx_ready = false;
-        for ev in &events[..n as usize] {
-            let ident = ev.ident as RawFd;
-            if ident == wake_read.as_raw_fd() {
-                woke = true;
-            } else if ident == rx.as_raw_fd() {
-                rx_ready = true;
-            }
-        }
-
-        if woke {
-            let mut drain = [0u8; 32];
-            // SAFETY: non-blocking drain of owned wake pipe read end.
-            while unsafe { libc::read(wake_read.as_raw_fd(), drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
+        let ready = &events[..n];
+        if ready.iter().any(|ev| ev.token == WAKE_TOKEN) {
+            drain_raw_fd(wake_read.as_raw_fd());
             if shared.shutting_down.load(Ordering::Acquire) {
                 break;
             }
         }
 
-        if rx_ready {
+        if ready.iter().any(|ev| ev.token == RX_TOKEN) {
             loop {
                 // Drain up to `RX_BATCH_MSGS` 32-byte messages per `recv(MSG_DONTWAIT)` and
                 // coalesce duplicate interrupt vectors within the same batch (`PERF-06`).

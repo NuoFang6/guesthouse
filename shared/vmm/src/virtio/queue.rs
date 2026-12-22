@@ -2,7 +2,7 @@
 //! VirtIO 1.0 split virtqueue with chained descriptors, `VRING_DESC_F_INDIRECT`,
 //! `VIRTIO_RING_F_EVENT_IDX`, and `VRING_AVAIL_F_NO_INTERRUPT` support.
 
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicU16, Ordering, fence};
 
 use crate::mem::GuestMemory;
 
@@ -154,6 +154,10 @@ impl Virtqueue {
     /// Pop the next available descriptor chain from guest RAM into caller-provided scratch `descs`
     /// (zero heap allocations once warmed), expanding `VRING_DESC_F_INDIRECT`. Returns the chain's
     /// head descriptor index on success.
+    ///
+    /// A chain that breaks the rules is left out. A ring that is further ahead than it is long, or leads out of
+    /// guest RAM, rests until the driver resets the device: nothing it says after that means anything, and a
+    /// worker would go round old entries, or look at the same one again and again.
     pub fn pop_avail_into(&mut self, mem: &GuestMemory, descs: &mut Vec<Descriptor>) -> Option<u16> {
         descs.clear();
         if !self.ready || self.size == 0 || !self.size.is_power_of_two() {
@@ -164,91 +168,50 @@ impl Virtqueue {
         if avail_idx == self.next_avail {
             return None;
         }
-
-        let mask = self.size - 1;
-        let ring_slot = self.next_avail & mask;
-        let head = read_u16_le(mem, self.avail_ring.checked_add(4 + 2 * u64::from(ring_slot))?)?;
-        self.next_avail = self.next_avail.wrapping_add(1);
-
-        if head >= self.size {
+        // An entry takes a descriptor, and the driver can't offer one again before it has it back.
+        let possible = avail_idx.wrapping_sub(self.next_avail) <= self.size;
+        let Some(head) = possible.then(|| self.read_chain(mem, descs)).flatten() else {
+            descs.clear();
+            self.ready = false;
             return None;
+        };
+        self.next_avail = self.next_avail.wrapping_add(1);
+        if head.is_none() {
+            descs.clear();
         }
+        head
+    }
 
-        let mut idx = head;
+    /// `None` if the entry or its chain leads out of guest RAM, and `Some(None)` if the chain breaks the rules.
+    fn read_chain(&self, mem: &GuestMemory, descs: &mut Vec<Descriptor>) -> Option<Option<u16>> {
+        let entry = 4 + 2 * u64::from(self.next_avail & (self.size - 1));
+        let head = read_u16_le(mem, self.avail_ring.checked_add(entry)?)?;
+
+        // The descriptor table first, and an indirect one from where a descriptor says so.
+        let (mut table, mut count, mut indirect) = (self.desc_table, usize::from(self.size), false);
+        let mut idx = usize::from(head);
         let mut steps = 0usize;
-        let max_direct = usize::from(self.size).min(MAX_CHAIN_LEN);
-
         loop {
-            if steps >= max_direct || idx >= self.size {
-                descs.clear();
-                return None;
+            if idx >= count || steps >= count || descs.len() >= MAX_CHAIN_LEN {
+                return Some(None);
             }
             steps += 1;
-
-            let Some(desc_gpa) = self.desc_table.checked_add(16 * u64::from(idx)) else {
-                descs.clear();
-                return None;
-            };
-            let Some((addr, len, flags, next)) = read_raw_desc(mem, desc_gpa) else {
-                descs.clear();
-                return None;
-            };
-
+            let (addr, len, flags, next) = read_raw_desc(mem, table.checked_add(16 * idx as u64)?)?;
             if (flags & VRING_DESC_F_INDIRECT) != 0 {
-                // VirtIO 1.0 spec 2.7.5.3.1 forbids combining INDIRECT with NEXT.
-                if (flags & VRING_DESC_F_NEXT) != 0 {
-                    descs.clear();
-                    return None;
+                // VirtIO 1.0 spec 2.7.5.3.1 forbids combining INDIRECT with NEXT, and one in another.
+                if indirect || (flags & VRING_DESC_F_NEXT) != 0 || len == 0 || (len % 16) != 0 {
+                    return Some(None);
                 }
-                // Expand indirect descriptor table at `(addr, len)`.
-                let count = (len / 16) as usize;
-                if count == 0 || (len % 16) != 0 {
-                    descs.clear();
-                    return None;
-                }
-                let mut ind_idx = 0usize;
-                let mut ind_steps = 0usize;
-                loop {
-                    if ind_steps >= count || descs.len() >= MAX_CHAIN_LEN || ind_idx >= count {
-                        descs.clear();
-                        return None;
-                    }
-                    ind_steps += 1;
-                    let Some(ind_gpa) = addr.checked_add((ind_idx as u64) * 16) else {
-                        descs.clear();
-                        return None;
-                    };
-                    let Some((ia, il, iflags, inext)) = read_raw_desc(mem, ind_gpa) else {
-                        descs.clear();
-                        return None;
-                    };
-                    if (iflags & VRING_DESC_F_INDIRECT) != 0 {
-                        descs.clear();
-                        return None;
-                    }
-                    descs.push(Descriptor { addr: ia, len: il, write: (iflags & VRING_DESC_F_WRITE) != 0 });
-                    if (iflags & VRING_DESC_F_NEXT) != 0 {
-                        ind_idx = usize::from(inext);
-                    } else {
-                        break;
-                    }
-                }
-                break;
-            }
-
-            if descs.len() >= MAX_CHAIN_LEN {
-                descs.clear();
-                return None;
+                (table, count, indirect) = (addr, (len / 16) as usize, true);
+                (idx, steps) = (0, 0);
+                continue;
             }
             descs.push(Descriptor { addr, len, write: (flags & VRING_DESC_F_WRITE) != 0 });
-            if (flags & VRING_DESC_F_NEXT) != 0 {
-                idx = next;
-            } else {
-                break;
+            if (flags & VRING_DESC_F_NEXT) == 0 {
+                return Some(Some(head));
             }
+            idx = usize::from(next);
         }
-
-        Some(head)
     }
 
     /// Pop the next available descriptor chain from guest RAM, expanding `VRING_DESC_F_INDIRECT`.
@@ -374,14 +337,32 @@ impl UsedRing {
 
 #[inline]
 fn read_u16_le(mem: &GuestMemory, gpa: u64) -> Option<u16> {
-    let mut b = [0u8; 2];
-    mem.read_bytes(gpa, &mut b)?;
-    Some(u16::from_le_bytes(b))
+    with_u16(mem, gpa, |word| word.load(Ordering::Relaxed)).map(u16::from_le).or_else(|| {
+        let mut b = [0u8; 2];
+        mem.read_bytes(gpa, &mut b)?;
+        Some(u16::from_le_bytes(b))
+    })
 }
 
 #[inline]
 fn write_u16_le(mem: &GuestMemory, gpa: u64, val: u16) -> Option<()> {
-    mem.write_bytes(gpa, &val.to_le_bytes())
+    with_u16(mem, gpa, |word| word.store(val.to_le(), Ordering::Relaxed))
+        .or_else(|| mem.write_bytes(gpa, &val.to_le_bytes()))
+}
+
+/// A ring's index is written while the other side reads it. Copied by bytes, the step from 255 to 256 can
+/// be read as 0 or 511. `None` for one that isn't aligned, which no ring's is, and one outside memory.
+#[inline]
+fn with_u16<T>(mem: &GuestMemory, gpa: u64, access: impl FnOnce(&AtomicU16) -> T) -> Option<T> {
+    let _dma = mem.begin_dma();
+    let (at, len) = mem.resolve_slices(gpa, size_of::<u16>())?;
+    let word = at.cast::<u16>();
+    if len != size_of::<u16>() || !word.is_aligned() {
+        return None;
+    }
+    // SAFETY: `word` is aligned and its two bytes are guest RAM, mapped for as long as `mem` is borrowed,
+    // which every side of the VMM accesses by atomics or through raw copies.
+    Some(access(unsafe { AtomicU16::from_ptr(word) }))
 }
 
 #[inline]
@@ -398,7 +379,36 @@ fn read_raw_desc(mem: &GuestMemory, gpa: u64) -> Option<(u64, u32, u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{HOST_PAGE_SIZE, RAM_BASE};
+    use crate::layout::{RAM_BASE, host_page_size};
+
+    /// 255 and 256 share no byte, so one put together from both is neither.
+    #[test]
+    fn a_ring_index_is_never_seen_half_written() {
+        use std::sync::atomic::AtomicBool;
+
+        const STEPS: u32 = 300_000;
+        let mem = GuestMemory::new_shm(RAM_BASE, host_page_size()).unwrap();
+        // Where the index is in every ring: two bytes after a multiple of four.
+        let index = RAM_BASE + 2;
+        write_u16_le(&mem, index, 255).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for step in 0..STEPS {
+                    write_u16_le(&mem, index, 255 + (step % 2) as u16).unwrap();
+                }
+                done.store(true, Ordering::Release);
+            });
+            while !done.load(Ordering::Acquire) {
+                let seen = read_u16_le(&mem, index).unwrap();
+                assert!(matches!(seen, 255 | 256), "{seen:#x}");
+            }
+        });
+        // One that isn't aligned is still read and written, and one outside memory isn't.
+        write_u16_le(&mem, RAM_BASE + 5, 0x1234).unwrap();
+        assert_eq!(read_u16_le(&mem, RAM_BASE + 5), Some(0x1234));
+        assert_eq!(read_u16_le(&mem, RAM_BASE + host_page_size() as u64), None);
+    }
 
     fn write_desc(mem: &GuestMemory, table: u64, idx: u16, addr: u64, len: u32, flags: u16, next: u16) {
         let gpa = table + 16 * u64::from(idx);
@@ -412,7 +422,7 @@ mod tests {
 
     #[test]
     fn virtqueue_handles_indirect_descriptors_and_event_idx_notifications() {
-        let mem = GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap();
+        let mem = GuestMemory::new_shm(RAM_BASE, (64 * 1024).max(4 * host_page_size())).unwrap();
         let desc_gpa = RAM_BASE;
         let avail_gpa = RAM_BASE + 0x1000;
         let used_gpa = RAM_BASE + 0x2000;
@@ -456,7 +466,7 @@ mod tests {
 
     #[test]
     fn virtqueue_bounded_drain_stop_and_malformed_chain_rejection() {
-        let mem = GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap();
+        let mem = GuestMemory::new_shm(RAM_BASE, (64 * 1024).max(4 * host_page_size())).unwrap();
         let desc_gpa = RAM_BASE;
         let avail_gpa = RAM_BASE + 0x1000;
         let used_gpa = RAM_BASE + 0x2000;
@@ -499,6 +509,7 @@ mod tests {
         write_u16_le(&mem, avail_gpa + 4 + 2 * 7, 3).unwrap();
         assert!(q.pop_avail(&mem).is_none());
         assert!(q.pop_avail(&mem).is_none());
+        assert!(q.pop_avail(&mem).is_some(), "and end nothing but themselves");
 
         // Wrapping avail_ring GPA does not panic or wrap into RAM.
         q.avail_ring = u64::MAX - 1;
@@ -507,8 +518,36 @@ mod tests {
     }
 
     #[test]
+    fn a_ring_that_cannot_be_right_rests_until_it_is_set_up_again() {
+        const SIZE: u16 = 16;
+        let mem = GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap();
+        let end = RAM_BASE + 4 * host_page_size() as u64;
+        let (table, ring, inner) = (RAM_BASE, RAM_BASE + 0x1000, RAM_BASE + 0x3000);
+        // How far the ring is ahead, where the table and the ring are, and whether they are right.
+        for (what, offered, table, ring, right) in [
+            ("one chain", 1, table, ring, true),
+            ("a full ring", SIZE, table, ring, true),
+            ("more entries than the ring has", SIZE + 1, table, ring, false),
+            ("an index that went back", u16::MAX, table, ring, false),
+            // Its index is the last of memory, and its entries come after it.
+            ("entries outside memory", 1, table, end - 4, false),
+            ("descriptors outside memory", 1, end, ring, false),
+            ("an indirect table outside memory", 1, inner, ring, false),
+        ] {
+            let mut q = Virtqueue::new(SIZE);
+            write_desc(&mem, inner, 0, end, 16, VRING_DESC_F_INDIRECT, 0);
+            (q.desc_table, q.avail_ring, q.used_ring, q.ready) = (table, ring, RAM_BASE + 0x2000, true);
+            write_u16_le(&mem, ring + 2, offered).unwrap();
+            assert!(q.has_avail(&mem), "{what}");
+            assert_eq!(q.pop_avail(&mem).is_some(), right, "{what}");
+            assert_eq!(q.has_avail(&mem), right && offered > 1, "{what}: a worker would never sleep");
+            assert_eq!(q.ready, right, "{what}");
+        }
+    }
+
+    #[test]
     fn virtqueue_pop_avail_into_reuses_scratch_and_used_ring_writer_matches() {
-        let mem = GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap();
+        let mem = GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap();
         let desc_gpa = RAM_BASE;
         let avail_gpa = RAM_BASE + 0x1000;
         let used_gpa = RAM_BASE + 0x2000;

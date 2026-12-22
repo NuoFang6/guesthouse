@@ -329,6 +329,14 @@ impl CompletionQueue {
         self.size.saturating_sub(1).saturating_sub(used.saturating_add(st.reserved))
     }
 
+    /// Whether the worker of `wake` can't go on until the guest takes completions from this queue.
+    fn holds_back(&self, wake: &SqWake) -> bool {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let head = self.head.load(Ordering::Acquire);
+        let used = if st.tail >= head { st.tail - head } else { self.size - head + st.tail };
+        wake.starved.load(Ordering::Relaxed) && used.saturating_add(st.reserved) >= self.max_capacity()
+    }
+
     pub(super) fn wake_waiters(&self) {
         let _g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.cv_space.notify_all();
@@ -433,7 +441,7 @@ impl CompletionQueue {
     pub(super) fn reserve_slot(
         self: &Arc<Self>,
         irq: &IrqCoordinator,
-        stop: &AtomicBool,
+        wake: &SqWake,
     ) -> Option<CqSlotReservation> {
         let max_cap = self.size.saturating_sub(1);
         let mut st = self.inner.lock().unwrap();
@@ -444,7 +452,7 @@ impl CompletionQueue {
                 st.reserved += 1;
                 return Some(CqSlotReservation { cq: Arc::clone(self), consumed: false });
             }
-            if self.closing.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+            if self.closing.load(Ordering::Acquire) || wake.is_stopped() {
                 return None;
             }
             // Dekker step 1: publish blocked waiter BEFORE re-checking `head` so a concurrent
@@ -466,7 +474,9 @@ impl CompletionQueue {
                     irq.set_cq_intx_pending(self.cqid, true);
                 }
             }
+            wake.starved.store(true, Ordering::Relaxed);
             st = self.cv_space.wait(st).unwrap();
+            wake.starved.store(false, Ordering::Relaxed);
             self.blocked_waiters.fetch_sub(1, Ordering::Release);
         }
     }
@@ -519,7 +529,7 @@ impl CompletionQueue {
         mem: &GuestMemory,
         cqe: CqePayload,
         irq: &IrqCoordinator,
-        stop: &AtomicBool,
+        wake: &SqWake,
     ) -> PostCqeOutcome {
         let max_cap = self.size.saturating_sub(1);
         let nearly_full = {
@@ -530,7 +540,7 @@ impl CompletionQueue {
                 if used.saturating_add(st.reserved) < max_cap {
                     break;
                 }
-                if self.closing.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                if self.closing.load(Ordering::Acquire) || wake.is_stopped() {
                     return PostCqeOutcome::Closed;
                 }
                 self.blocked_waiters.fetch_add(1, Ordering::SeqCst);
@@ -548,7 +558,9 @@ impl CompletionQueue {
                         irq.set_cq_intx_pending(self.cqid, true);
                     }
                 }
+                wake.starved.store(true, Ordering::Relaxed);
                 st = self.cv_space.wait(st).unwrap();
+                wake.starved.store(false, Ordering::Relaxed);
                 self.blocked_waiters.fetch_sub(1, Ordering::Release);
             }
             if !self.write_cqe_to_mem(mem, st.tail, st.phase, cqe) {
@@ -736,6 +748,10 @@ pub(super) struct AdminWorkerSlot {
 pub(super) struct SqWake {
     pub(super) tail: AtomicU16,
     sleeping: AtomicBool,
+    /// Up to where the worker had taken commands when it fell asleep.
+    slept_at: AtomicU16,
+    /// The worker waits for room in the completion queue. Changed with that queue's lock held.
+    starved: AtomicBool,
     pub(super) stop: AtomicBool,
     mu: Mutex<()>,
     cv: Condvar,
@@ -746,6 +762,8 @@ impl SqWake {
         Self {
             tail: AtomicU16::new(0),
             sleeping: AtomicBool::new(false),
+            slept_at: AtomicU16::new(0),
+            starved: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             mu: Mutex::new(()),
             cv: Condvar::new(),
@@ -773,6 +791,13 @@ impl SqWake {
         self.stop.load(Ordering::Acquire)
     }
 
+    /// Whether the worker sleeps and has nothing to wake up for.
+    fn is_idle(&self) -> bool {
+        let _g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.sleeping.load(Ordering::Acquire)
+            && self.slept_at.load(Ordering::Relaxed) == self.tail.load(Ordering::Acquire)
+    }
+
     pub(super) fn wait_for_work(&self, head: u16) -> Option<u16> {
         if self.stop.load(Ordering::Acquire) {
             return None;
@@ -786,6 +811,7 @@ impl SqWake {
             if self.stop.load(Ordering::Acquire) {
                 return None;
             }
+            self.slept_at.store(head, Ordering::Relaxed);
             self.sleeping.store(true, Ordering::Release);
             fence(Ordering::SeqCst);
             let t = self.tail.load(Ordering::Acquire);
@@ -804,6 +830,15 @@ pub(super) struct IoSqEntry {
     pub(super) cq: Arc<CompletionQueue>,
     pub(super) wake: Arc<SqWake>,
     pub(super) worker: Option<JoinHandle<()>>,
+}
+
+impl IoSqEntry {
+    /// Whether the worker hands the disk nothing more until the guest does something.
+    pub(super) fn is_quiet(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+            || self.wake.is_idle()
+            || self.cq.holds_back(&self.wake)
+    }
 }
 
 pub(super) struct DoorbellSqSlot {

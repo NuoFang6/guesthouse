@@ -16,6 +16,32 @@ mod tests;
 
 use crate::acpi::loader::{ACPI_LOADER_FILE, ACPI_RSDP_FILE, ACPI_TABLES_FILE};
 
+/// ARM64 GICv3 MSI delivery descriptor emitted in MADT (and optional IORT).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum AcpiGicMsiMode {
+    /// GICv2m MSI frame (`MADT` type `0x0D`, used on macOS Apple Silicon HVF).
+    #[default]
+    MsiFrame,
+    /// GICv3 Interrupt Translation Service (`MADT` type `0x0F` + `IORT` table, used on Linux KVM).
+    Its {
+        /// GIC ITS Translation ID (`0` for single-ITS topologies).
+        its_id: u32,
+        /// GIC ITS physical base IPA (64 KiB aligned; defaults to [`crate::layout::GIC_ITS_BASE`]).
+        base_addr: u64,
+    },
+}
+
+/// Optional ARM64 Hyper-V / VMBus ACPI exposure.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Arm64HypervAcpiConfig {
+    /// GIC INTID (PPI `16..=31` or SPI `32..=1019`) advertised in DSDT `VMBS._CRS`.
+    pub vmbus_gsi: u32,
+    /// 64-bit guest physical MMIO window base advertised for VMBus / GPU-PV allocations.
+    pub mmio_base: u64,
+    /// 64-bit guest physical MMIO window size in bytes (must be non-zero).
+    pub mmio_size: u64,
+}
+
 /// Guest hardware configuration used to generate ACPI tables.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcpiConfig {
@@ -25,8 +51,25 @@ pub struct AcpiConfig {
     pub ram_size: u64,
     /// Whether to expose the TPM 2.0 CRB ACPI table (`TPM2`) and DSDT device (`TPM0` / `MSFT0101`).
     pub tpm_enabled: bool,
-    /// Host-selected IPA memory map (`IPA36` or `IPA40`).
+    /// GICv3 MSI delivery model (`MsiFrame` for macOS HVF, `Its` for Linux KVM ARM64).
+    pub gic_msi: AcpiGicMsiMode,
+    /// Host-selected IPA memory map (`IPA36` or `IPA40` on HVF, up to 48 bits on KVM).
     pub ipa_layout: crate::layout::IpaLayout,
+    /// Optional Hyper-V / VMBus ACPI table configuration (`"MsHyperV"` FADT + DSDT `VMOD`/`VMBS`).
+    pub hyperv: Option<Arm64HypervAcpiConfig>,
+}
+
+impl Default for AcpiConfig {
+    fn default() -> Self {
+        Self {
+            num_cpus: 1,
+            ram_size: 256 * 1024 * 1024,
+            tpm_enabled: false,
+            gic_msi: AcpiGicMsiMode::MsiFrame,
+            ipa_layout: crate::layout::IpaLayout::IPA40,
+            hyperv: None,
+        }
+    }
 }
 
 /// Generated `fw_cfg` blobs for EDK2 `AcpiPlatformDxe` / QEMU `bios-linker-loader`.

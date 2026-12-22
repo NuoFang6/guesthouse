@@ -9,14 +9,14 @@ use std::time::Duration;
 use guesthouse_hvf_sys::{Vcpu, VcpuConfig, VcpuExit, Vm, sys};
 
 use super::exit::{StepOutcome, handle_vcpu_exception};
-use super::{
+use crate::mmio::MmioRouter;
+use crate::psci::{ExitReason, PsciCoordinator};
+use crate::traits::{AccelStats, VcpuExitCounts, VmStatus};
+use crate::vcpu::{
     GuestPhysMap, RESET_CPSR_EL1H, RESET_SCTLR_EL1, StartGate, VcpuRunConfig, VmSyncState,
     apply_vcpu_thread_qos, current_thread_cpu_ns, host_counter_ticks, join_vcpu_handles,
     should_wait_and_reset_for_cpu_on,
 };
-use crate::mmio::MmioRouter;
-use crate::psci::{ExitReason, PsciCoordinator};
-use crate::traits::{AccelStats, VcpuExitCounts, VmStatus};
 
 /// Shadow state for per-vCPU trapped debug/OS-lock registers and zero-cost exit counters.
 #[derive(Default)]

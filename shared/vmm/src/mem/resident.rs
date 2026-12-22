@@ -5,8 +5,10 @@
 //! touched through, and the guest's RAM has two here, this process's and the guest's Stage-2 one.
 //! So the kernel is asked about the memory object behind the mapping instead.
 
-use super::{GuestMemory, mach_task_self_};
-use crate::layout::HOST_PAGE_SIZE;
+use super::GuestMemory;
+
+/// A page of an Apple silicon Mac.
+const HOST_PAGE_SIZE: usize = 16 * 1024;
 
 /// `VM_REGION_TOP_INFO` in `<mach/vm_region.h>`: a mapping's object and how many of its pages are
 /// resident.
@@ -27,6 +29,7 @@ struct VmRegionTopInfo {
 }
 
 unsafe extern "C" {
+    static mach_task_self_: libc::mach_port_t;
     fn mach_vm_region(
         task: libc::mach_port_t,
         address: *mut u64,

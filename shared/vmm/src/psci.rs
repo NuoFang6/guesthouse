@@ -80,6 +80,19 @@ impl ExitReason {
             Self::Fatal(msg) => format!("fatal: {msg}"),
         }
     }
+
+    /// The line a VM on Linux ends with, in the words of `log_exit` in `machine/linux_x86_64/reset.rs`.
+    /// `linux/app-core/src/stopped.rs` reads it: without the one for a power off the app takes a guest
+    /// that shut itself down for a VM that failed.
+    pub fn last_line(&self) -> String {
+        let why = match self {
+            Self::PowerOff => "guest power off",
+            Self::Reset => "guest reset, to be started again",
+            Self::Quit => "quit requested",
+            Self::Fatal(msg) => msg,
+        };
+        format!("guesthouse-vmm: VM stopped ({why})")
+    }
 }
 
 /// Lifecycle state of an individual vCPU tracked by [`PsciCoordinator`].
@@ -484,7 +497,9 @@ mod tests {
             PsciAction::Return(1) // OFF
         );
 
-        // Secondary vCPU thread sleeps in wait_for_cpu_on(), wakes on CPU_ON, then calls CPU_OFF.
+        // Secondary vCPU thread sleeps in wait_for_cpu_on(), wakes on CPU_ON, then calls CPU_OFF, but not
+        // before the second CPU_ON below, which would start it again.
+        let (go_off, may_go_off) = std::sync::mpsc::channel();
         let psci_worker = Arc::clone(&psci);
         let worker = thread::spawn(move || {
             let boot1 = psci_worker.wait_for_cpu_on(1).expect("first CPU_ON");
@@ -492,6 +507,7 @@ mod tests {
             assert_eq!(psci_worker.state(1), VcpuPowerState::Running);
 
             // Offline itself (Linux `echo 0 > cpu1/online`).
+            may_go_off.recv().unwrap();
             assert_eq!(
                 psci_worker.handle_call(1, u64::from(PSCI_0_2_FN_CPU_OFF), 0, 0, 0),
                 PsciAction::CpuOff
@@ -514,6 +530,7 @@ mod tests {
             dup,
             PsciAction::Return(x) if x == psci_status_u64(PSCI_RET_ON_PENDING) || x == psci_status_u64(PSCI_RET_ALREADY_ON)
         ));
+        go_off.send(()).unwrap();
 
         // Spin briefly until worker transitions vCPU 1 back to Off.
         while psci.state(1) != VcpuPowerState::Off {
@@ -559,6 +576,13 @@ mod tests {
         );
         assert_eq!(psci2.exit_reason(), Some(ExitReason::Reset));
         assert_eq!(kicks2.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn the_last_line_is_the_one_the_app_looks_for() {
+        assert_eq!(ExitReason::PowerOff.last_line(), "guesthouse-vmm: VM stopped (guest power off)");
+        assert_eq!(ExitReason::Quit.last_line(), "guesthouse-vmm: VM stopped (quit requested)");
+        assert_eq!(ExitReason::Fatal("x".into()).last_line(), "guesthouse-vmm: VM stopped (x)");
     }
 
     #[test]

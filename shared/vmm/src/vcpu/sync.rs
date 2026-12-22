@@ -5,10 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use guesthouse_hvf_sys::Vm;
-
 use super::{host_counter_ticks, mach_ticks_to_ns};
+use crate::error::VmmError;
+use crate::hypervisor::VmClock;
 use crate::psci::PsciCoordinator;
 use crate::traits::{AccelStats, VcpuAccelStats, VcpuExitCounts, VmStatus};
 
@@ -116,7 +115,7 @@ impl Drop for SampleWaiterGuard<'_> {
 /// Coordinates synchronous `stop()`/`cont()` barriers, unified `vtimer_offset` across all
 /// vCPUs, active `hv_vcpu_t` handle tracking for `hv_vcpus_exit`, and on-demand telemetry sampling.
 pub struct VmSyncState {
-    pub(super) num_vcpus: u32,
+    pub(crate) num_vcpus: u32,
     vtimer_offset: AtomicU64,
     pause_requested: AtomicBool,
     sample_gen: AtomicU64,
@@ -187,14 +186,12 @@ impl VmSyncState {
         self.vcpu_ids.lock().unwrap().iter().filter_map(|&id| id).collect()
     }
 
-    /// Force immediate exit of all running vCPUs via `hv_vcpus_exit`.
+    /// Force immediate exit of all running vCPUs via the active hypervisor backend.
     pub fn kick_all_vcpus(&self) {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             let ids = self.active_vcpu_ids();
-            if !ids.is_empty() {
-                let _ = Vm::exit_vcpus(&ids);
-            }
+            crate::hypervisor::hvf::exit_vcpus(&ids);
         }
     }
 
@@ -318,8 +315,7 @@ impl VmSyncState {
         if !st.paused {
             return Ok(());
         }
-        let delta = host_counter_ticks().saturating_sub(st.paused_at_ticks);
-        self.vtimer_offset.fetch_add(delta, Ordering::AcqRel);
+        let _ = self.resume_clock(st.paused_at_ticks);
         st.paused = false;
         self.pause_requested.store(false, Ordering::Release);
         self.resume_cvar.notify_all();
@@ -378,14 +374,12 @@ impl VmSyncState {
     }
 
     /// Request a live on-demand telemetry refresh from all currently active (unparked) vCPUs,
-    /// kicking them out of `hv_vcpu_run()` so `exec_time_ns`, `wfi_time_ns`, `thread_cpu_ns`,
+    /// kicking them out of guest execution so `exec_time_ns`, `wfi_time_ns`, `thread_cpu_ns`,
     /// and exit counters reflect the current instant even when vCPUs stay in native WFI.
     pub fn sample_accel_stats(&self, psci: &PsciCoordinator, timeout: Duration) -> AccelStats {
         self.sample_accel_stats_with_kick(psci, timeout, |_ids| {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if !_ids.is_empty() {
-                let _ = Vm::exit_vcpus(_ids);
-            }
+            crate::hypervisor::hvf::exit_vcpus(_ids);
         })
     }
 
@@ -517,5 +511,24 @@ impl VmSyncState {
             total_vcpus: self.num_vcpus,
             exit_reason: exit_reason.map(|r| r.as_label()),
         }
+    }
+}
+
+impl VmClock for VmSyncState {
+    #[inline]
+    fn pause_clock(&self) -> Result<u64, VmmError> {
+        Ok(host_counter_ticks())
+    }
+
+    #[inline]
+    fn resume_clock(&self, paused_at: u64) -> Result<(), VmmError> {
+        let delta = host_counter_ticks().saturating_sub(paused_at);
+        self.vtimer_offset.fetch_add(delta, Ordering::AcqRel);
+        Ok(())
+    }
+
+    #[inline]
+    fn clock_offset(&self) -> u64 {
+        self.vtimer_offset()
     }
 }

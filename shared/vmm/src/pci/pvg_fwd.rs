@@ -17,12 +17,12 @@ use std::time::{Duration, Instant};
 
 pub use proto::*;
 use transport::{
-    PvgFwdShared, ReplyState, create_doorbell_pipe, create_rx_kqueue, pvg_fwd_reader_loop, recv_msg_exact,
-    ring_doorbell_fd, send_msg_raw, set_nosigpipe_socket, verify_peer_euid,
+    PvgFwdShared, ReplyState, create_rx_poller, pvg_fwd_reader_loop, recv_msg_exact, send_msg_raw,
 };
 
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
+use crate::os::{create_nonblocking_pipe, disable_sigpipe, verify_peer_euid, wake_raw_fd};
 use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice};
 use crate::pci::msi::{MSI_CAP_SIZE, MsiState};
 use crate::traits::{IrqSink, Stage2Mapper};
@@ -82,7 +82,7 @@ pub struct PvgFwdPci {
 
 impl PvgFwdPci {
     /// Connect to `guesthouse-pvg-host` at `config.socket_path` (with short retry/backoff while
-    /// the helper starts up), verify peer UID via `getpeereid()`, and complete the initial
+    /// the helper starts up), verify peer UID, and complete the initial
     /// `HELLO` / `RANGE` / `READY` / `DOORBELL` / `HOSTMEM` / `CLOCK` handshake.
     pub fn connect(
         config: PvgFwdConfig,
@@ -105,7 +105,7 @@ impl PvgFwdPci {
             }
         };
         // Authenticate peer UID strictly BEFORE sending Guest RAM / hostmem FDs over SCM_RIGHTS.
-        verify_peer_euid(&stream)?;
+        verify_peer_euid(stream.as_raw_fd())?;
         Self::from_stream_with_rpc_timeout(
             stream,
             config,
@@ -182,7 +182,7 @@ impl PvgFwdPci {
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pvg-fwd: Option ROM too large"))?
         };
 
-        set_nosigpipe_socket(&stream);
+        disable_sigpipe(stream.as_raw_fd());
         stream.set_write_timeout(Some(rpc_timeout))?;
         stream.set_read_timeout(Some(rpc_timeout))?;
 
@@ -271,7 +271,7 @@ impl PvgFwdPci {
 
         if (ready.c & PVG_FWD_KOSM_READY_BIT) != 0 {
             // 4. Send DOORBELL pipe read end to `guesthouse-pvg-host`.
-            let (db_read, db_write) = create_doorbell_pipe()?;
+            let (db_read, db_write) = create_nonblocking_pipe()?;
             send_msg_raw(
                 &stream,
                 PvgFwdMessage { kind: PVG_FWD_DOORBELL, ..Default::default() },
@@ -337,7 +337,7 @@ impl PvgFwdPci {
         header[0x3c] = intx_intid as u8;
         header[0x3d] = 0x01; // INTA#
 
-        let msi = Arc::new(MsiState::new(vectors));
+        let msi = Arc::new(MsiState::new(vectors).with_devid(config.bdf.requester_id()));
         let shared = Arc::new(PvgFwdShared {
             kosm,
             intx_intid,
@@ -355,12 +355,12 @@ impl PvgFwdPci {
         });
 
         let rx_stream = stream.try_clone()?;
-        let (rx_wake_read, rx_wake_write) = create_doorbell_pipe()?;
-        let rx_kq = create_rx_kqueue(rx_stream.as_raw_fd(), rx_wake_read.as_raw_fd())?;
+        let (rx_wake_read, rx_wake_write) = create_nonblocking_pipe()?;
+        let rx_poller = create_rx_poller(rx_stream.as_raw_fd(), rx_wake_read.as_raw_fd())?;
         let rx_shared = Arc::clone(&shared);
         let reader = thread::Builder::new()
             .name("pvg-fwd-rx".to_string())
-            .spawn(move || pvg_fwd_reader_loop(rx_kq, rx_stream, rx_wake_read, &rx_shared))?;
+            .spawn(move || pvg_fwd_reader_loop(rx_poller, rx_stream, rx_wake_read, &rx_shared))?;
 
         Ok(Self {
             bdf: config.bdf,
@@ -448,7 +448,7 @@ impl PvgFwdPci {
                 }
             }
         }
-        ring_doorbell_fd(db.as_raw_fd());
+        wake_raw_fd(db.as_raw_fd());
     }
 
     fn send_async(&self, msg: PvgFwdMessage) -> bool {
@@ -561,7 +561,7 @@ impl Drop for PvgFwdPci {
             self.unmap_bar2_locked(&mut regs.mapped_bar2_ipa);
         }
         // Always wake and join `pvg-fwd-rx` (even when `defer_socket_close` keeps `host.sock` open).
-        ring_doorbell_fd(self.rx_wake_write.as_raw_fd());
+        wake_raw_fd(self.rx_wake_write.as_raw_fd());
         if !self.defer_socket_close.load(Ordering::Acquire)
             && let Ok(tx) = self.tx.lock()
         {

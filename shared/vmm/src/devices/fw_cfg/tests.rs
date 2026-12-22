@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 
 use super::*;
-use crate::layout::{HOST_PAGE_SIZE, RAM_BASE};
+use crate::layout::{RAM_BASE, host_page_size};
 
 fn dma_exec(fw: &FwCfg, mem: &GuestMemory, desc_gpa: u64, ctrl: u32, len: u32, addr: u64) -> u32 {
     let mut req = [0u8; 16];
@@ -70,7 +70,7 @@ fn find_file_dir_entry(fw: &FwCfg, mem: &GuestMemory, target: &str) -> Option<(u
 
 #[test]
 fn fw_cfg_mmio_signature_id_file_dir_and_dma_64bit_and_split_32bit() {
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap());
     let fw = FwCfg::new(4, mem.clone());
     fw.add_string("opt/com.ruxn.guesthouse/tso", "1");
     fw.add_string("opt/com.ruxn.guesthouse/graphics", "kosm");
@@ -381,7 +381,7 @@ fn direct_boot_validates_caps_regular_files_symlinks_fifo_and_cmdline() {
     let valid_kernel = dir.path().join("kernel.bin");
     fs::write(&valid_kernel, b"MZ\x00\x00kernel-ok").unwrap();
 
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap());
     let fw = FwCfg::new(2, mem.clone());
     fw.set_direct_boot(&valid_kernel, None, Some("initial")).unwrap();
 
@@ -456,7 +456,7 @@ fn direct_boot_dma_signals_error_if_backing_file_truncated_externally() {
         f.write_all(&[0xab; 4096]).unwrap();
     }
 
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap());
     let fw = FwCfg::new(1, mem.clone());
     fw.set_direct_boot(&kernel_path, None, None).unwrap();
 
@@ -487,7 +487,7 @@ fn bootorder_and_ofw_pci_path_helpers_match_edk2_format() {
     assert_eq!(ofw_pci_virtio_blk_path(PciBdf::new(0, 3, 0)), "/pci@i0cf8/scsi@3/disk@0,0");
     assert_eq!(ofw_pci_virtio_blk_path(PciBdf::new(0, 0x1f, 7)), "/pci@i0cf8/scsi@1f,7/disk@0,0");
 
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap());
     let fw = FwCfg::new(2, mem.clone());
 
     // Initially absent; clearing when absent is a no-op.
@@ -501,7 +501,7 @@ fn bootorder_and_ofw_pci_path_helpers_match_edk2_format() {
     fw.set_bootorder(&entries);
 
     let (sel, sz) = find_file_dir_entry(&fw, &mem, "bootorder").expect("bootorder entry present");
-    let expected = "/pci@i0cf8/pci8086,2922@4/drive@0/disk@0\n/pci@i0cf8/nvme@2/namespace@1\n";
+    let expected = "/pci@i0cf8/pci8086,2922@4/drive@0/disk@0\n/pci@i0cf8/nvme@2/namespace@1\n\0";
     assert_eq!(sz as usize, expected.len());
 
     let desc_gpa = RAM_BASE + 0x100;
@@ -524,4 +524,378 @@ fn bootorder_and_ofw_pci_path_helpers_match_edk2_format() {
     // Clearing bootorder removes the file from FW_CFG_FILE_DIR.
     fw.set_bootorder(&[]);
     assert!(find_file_dir_entry(&fw, &mem, "bootorder").is_none());
+}
+
+#[test]
+fn dynamic_files_snapshot_on_select_and_apply_partial_dma_writes_in_order() {
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap());
+    let fw = FwCfg::new(1, mem.clone());
+    let buffer = Arc::new(Mutex::new([1, 2, 3, 4]));
+    let reader = buffer.clone();
+    let writer = buffer.clone();
+    fw.add_dynamic_file(
+        "etc/request",
+        4,
+        move |dst| dst.copy_from_slice(&*reader.lock().unwrap()),
+        Some(Box::new(move |offset, bytes| {
+            writer.lock().unwrap()[offset..offset + bytes.len()].copy_from_slice(bytes);
+        })),
+    );
+    let response = buffer.clone();
+    fw.add_dynamic_file("etc/response", 4, move |dst| dst.copy_from_slice(&*response.lock().unwrap()), None);
+    fw.add_string("etc/first", "rebuild directory");
+    let (request, 4) = find_file_dir_entry(&fw, &mem, "etc/request").unwrap() else { panic!() };
+    let (response, 4) = find_file_dir_entry(&fw, &mem, "etc/response").unwrap() else { panic!() };
+
+    fw.select_selector(response);
+    assert_eq!(fw.read_data_bytes(2), 0x0201);
+    *buffer.lock().unwrap() = [5, 6, 7, 8];
+    assert_eq!(fw.read_data_bytes(2), 0x0403);
+    assert_eq!(read_u32_mmio(&fw, response), 0x0807_0605);
+
+    let desc = RAM_BASE + 0x100;
+    let addr = RAM_BASE + 0x200;
+    let select = |key| (u32::from(key) << 16) | FW_CFG_DMA_CTL_SELECT;
+    mem.write_bytes(addr, &[9, 10]).unwrap();
+    assert_eq!(dma_exec(&fw, &mem, desc, select(request) | FW_CFG_DMA_CTL_SKIP, 1, 0), 0);
+    assert_eq!(dma_exec(&fw, &mem, desc, FW_CFG_DMA_CTL_WRITE, 2, addr), 0);
+    assert_eq!(*buffer.lock().unwrap(), [5, 9, 10, 8]);
+    assert_eq!(dma_exec(&fw, &mem, desc, select(response) | FW_CFG_DMA_CTL_READ, 4, addr), 0);
+    assert_eq!(mem.read_u32_le(addr), Some(0x080a_0905));
+    assert_eq!(
+        dma_exec(&fw, &mem, desc, select(response) | FW_CFG_DMA_CTL_WRITE, 4, addr),
+        FW_CFG_DMA_CTL_ERROR
+    );
+}
+
+#[test]
+fn concurrent_dma_callbacks_follow_commit_order_across_pio_and_mmio() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap());
+    let fw = Arc::new(FwCfg::new(3, mem.clone()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let observed = seen.clone();
+    let device = Arc::downgrade(&fw);
+    let (started, ready) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    fw.add_writable_file(
+        "etc/ordered",
+        vec![0],
+        Arc::new(move |snapshot| {
+            if snapshot[0] == 1 {
+                started.send(()).unwrap();
+                wait.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+            }
+            // Re-enter the device while the dispatcher is running.
+            let fw = device.upgrade().unwrap();
+            assert_eq!(read_u32_mmio(&fw, FW_CFG_SIGNATURE).to_le_bytes(), *b"QEMU");
+            observed.lock().unwrap().push(snapshot[0]);
+        }),
+    );
+    let (sel, _) = find_file_dir_entry(&fw, &mem, "etc/ordered").unwrap();
+    let ctrl = (u32::from(sel) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE;
+    let write = |value: u8| {
+        let desc = RAM_BASE + 0x200 + u64::from(value) * 32;
+        let src = desc + 16;
+        mem.write_bytes(src, &[value]).unwrap();
+        mem.write_bytes(desc, &ctrl.to_be_bytes()).unwrap();
+        mem.write_bytes(desc + 4, &1u32.to_be_bytes()).unwrap();
+        mem.write_bytes(desc + 8, &src.to_be_bytes()).unwrap();
+        match value {
+            1 => fw.write_dma_addr(desc),
+            2 => fw.write(REG_DMA_HI, 8, desc.swap_bytes()),
+            _ => {
+                fw.write(REG_DMA_HI, 4, u64::from(((desc >> 32) as u32).swap_bytes()));
+                fw.write(REG_DMA_LO, 4, u64::from((desc as u32).swap_bytes()));
+            }
+        }
+        assert_eq!(mem.read_u32_le(desc), Some(0));
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| write(1));
+        ready.recv_timeout(TIMEOUT).unwrap();
+        // Keep callback 1 suspended until both later writes have committed.
+        for value in [2, 3] {
+            let write = &write;
+            scope.spawn(move || write(value));
+            let deadline = Instant::now() + TIMEOUT;
+            while fw.inner.lock().unwrap().files["etc/ordered"].data != [value] {
+                assert!(Instant::now() < deadline, "DMA write {value} stalled");
+                thread::yield_now();
+            }
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        resume.send(()).unwrap();
+    });
+    fw.select_selector(sel);
+    let committed = fw.read_data_bytes(1) as u8;
+    let seen = seen.lock().unwrap();
+    assert_eq!(*seen, [1, 2, 3]);
+    assert_eq!(seen.last(), Some(&committed));
+}
+
+#[test]
+fn reentrant_writable_dma_inside_callback_completes_in_fifo_order_without_deadlock() {
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap());
+    let fw = Arc::new(FwCfg::new(1, Arc::clone(&mem)));
+    let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let observed = Arc::clone(&seen);
+    let device = Arc::downgrade(&fw);
+    let mem_cb = Arc::clone(&mem);
+    let sel_cell = Arc::new(Mutex::new(0u16));
+    let sel_cb = Arc::clone(&sel_cell);
+
+    fw.add_writable_file(
+        "etc/reentrant",
+        vec![0],
+        Arc::new(move |snapshot| {
+            observed.lock().unwrap().push(snapshot[0]);
+            if snapshot[0] == 1 {
+                let fw = device.upgrade().unwrap();
+                let sel = *sel_cb.lock().unwrap();
+                let ctrl = (u32::from(sel) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE;
+                let desc = RAM_BASE + 0x400;
+                let src = desc + 16;
+                mem_cb.write_bytes(src, &[2u8]).unwrap();
+                mem_cb.write_bytes(desc, &ctrl.to_be_bytes()).unwrap();
+                mem_cb.write_bytes(desc + 4, &1u32.to_be_bytes()).unwrap();
+                mem_cb.write_bytes(desc + 8, &src.to_be_bytes()).unwrap();
+                fw.write_dma_addr(desc);
+                assert_eq!(mem_cb.read_u32_le(desc), Some(0));
+            }
+        }),
+    );
+
+    let (sel, _) = find_file_dir_entry(&fw, &mem, "etc/reentrant").unwrap();
+    *sel_cell.lock().unwrap() = sel;
+    let ctrl = (u32::from(sel) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE;
+    let desc = RAM_BASE + 0x300;
+    let src = desc + 16;
+    mem.write_bytes(src, &[1u8]).unwrap();
+    mem.write_bytes(desc, &ctrl.to_be_bytes()).unwrap();
+    mem.write_bytes(desc + 4, &1u32.to_be_bytes()).unwrap();
+    mem.write_bytes(desc + 8, &src.to_be_bytes()).unwrap();
+    fw.write_dma_addr(desc);
+    assert_eq!(mem.read_u32_le(desc), Some(0));
+
+    assert_eq!(*seen.lock().unwrap(), [1, 2]);
+}
+
+#[test]
+fn writable_file_dma_write_callback_readback_persistence_and_pio_helpers() {
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap());
+    let fw = Arc::new(FwCfg::new(2, mem.clone()));
+    let writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let fw_in_cb = Arc::downgrade(&fw);
+    let writes_cb = Arc::clone(&writes);
+    let reentered_sig = Arc::new(Mutex::new(None::<u32>));
+    let reentered_cb = Arc::clone(&reentered_sig);
+
+    fw.add_writable_file(
+        "etc/test-rw",
+        vec![0x11; 8],
+        Arc::new(move |data: &[u8]| {
+            writes_cb.lock().unwrap().push(data.to_vec());
+            // Re-enter FwCfg once from callback to prove state mutex was released before invocation.
+            let mut slot = reentered_cb.lock().unwrap();
+            if slot.is_none()
+                && let Some(fw) = fw_in_cb.upgrade()
+            {
+                fw.select_selector(FW_CFG_SIGNATURE);
+                *slot = Some(fw.read_data_bytes(4) as u32);
+            }
+        }),
+    );
+
+    let (sel, sz) = find_file_dir_entry(&fw, &mem, "etc/test-rw").expect("writable file registered");
+    assert_eq!(sz, 8);
+
+    // 1. Full DMA SELECT | WRITE via write_dma_addr helper.
+    let desc_gpa = RAM_BASE + 0x100;
+    let src_gpa = RAM_BASE + 0x1000;
+    let payload = [0xaa, 0xbb, 0xcc, 0xdd, 0x01, 0x02, 0x03, 0x04];
+    mem.write_bytes(src_gpa, &payload).unwrap();
+
+    let ctrl = (u32::from(sel) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE;
+    let mut req = [0u8; 16];
+    req[0..4].copy_from_slice(&ctrl.to_be_bytes());
+    req[4..8].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    req[8..16].copy_from_slice(&src_gpa.to_be_bytes());
+    mem.write_bytes(desc_gpa, &req).unwrap();
+    fw.write_dma_addr(desc_gpa);
+
+    let mut status = [0u8; 4];
+    mem.read_bytes(desc_gpa, &mut status).unwrap();
+    assert_eq!(u32::from_be_bytes(status), 0);
+    assert_eq!(*writes.lock().unwrap(), vec![payload.to_vec()]);
+    assert_eq!(*reentered_sig.lock().unwrap(), Some(u32::from_le_bytes(*b"QEMU")));
+
+    // 2. Read back written bytes via PIO helpers.
+    fw.select_selector(sel);
+    assert_eq!(fw.read_data_bytes(8).to_le_bytes(), payload);
+
+    // 3. Adding another file triggers rebuild_file_dir(); writable data and callback must persist.
+    fw.add_string("opt/other", "keep-me");
+    let (sel_after, _) = find_file_dir_entry(&fw, &mem, "etc/test-rw").expect("writable file still present");
+    let out_gpa = RAM_BASE + 0x2000;
+    assert_eq!(
+        dma_exec(
+            &fw,
+            &mem,
+            desc_gpa,
+            (u32::from(sel_after) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_READ,
+            8,
+            out_gpa,
+        ),
+        0
+    );
+    let mut readback = [0u8; 8];
+    mem.read_bytes(out_gpa, &mut readback).unwrap();
+    assert_eq!(readback, payload);
+
+    // 4. Sequential partial DMA writes advance cursor and fire callback after each write.
+    let part1 = [0x10, 0x20, 0x30];
+    let part2 = [0x40, 0x50];
+    mem.write_bytes(src_gpa, &part1).unwrap();
+    assert_eq!(
+        dma_exec(
+            &fw,
+            &mem,
+            desc_gpa,
+            (u32::from(sel_after) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE,
+            part1.len() as u32,
+            src_gpa,
+        ),
+        0
+    );
+    mem.write_bytes(src_gpa, &part2).unwrap();
+    assert_eq!(dma_exec(&fw, &mem, desc_gpa, FW_CFG_DMA_CTL_WRITE, part2.len() as u32, src_gpa), 0);
+    let expected_partial = [0x10, 0x20, 0x30, 0x40, 0x50, 0x02, 0x03, 0x04];
+    fw.select_selector(sel_after);
+    assert_eq!(fw.read_data_bytes(8).to_le_bytes(), expected_partial);
+    assert_eq!(writes.lock().unwrap().last().unwrap(), &expected_partial);
+
+    // 5. Reject cursor overflow on writable file (no mutation, no callback).
+    let cb_count = writes.lock().unwrap().len();
+    assert_eq!(
+        dma_exec(
+            &fw,
+            &mem,
+            desc_gpa,
+            (u32::from(sel_after) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE,
+            9,
+            src_gpa,
+        ),
+        FW_CFG_DMA_CTL_ERROR
+    );
+    assert_eq!(writes.lock().unwrap().len(), cb_count);
+
+    // Seek to offset 5 then try writing 4 bytes (5 + 4 > 8).
+    assert_eq!(
+        dma_exec(
+            &fw,
+            &mem,
+            desc_gpa,
+            (u32::from(sel_after) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_SKIP,
+            5,
+            0,
+        ),
+        0
+    );
+    assert_eq!(dma_exec(&fw, &mem, desc_gpa, FW_CFG_DMA_CTL_WRITE, 4, src_gpa), FW_CFG_DMA_CTL_ERROR);
+    assert_eq!(writes.lock().unwrap().len(), cb_count);
+    fw.select_selector(sel_after);
+    assert_eq!(fw.read_data_bytes(8).to_le_bytes(), expected_partial);
+
+    // 6. Reject DMA write with out-of-bounds GuestMemory address (no mutation, no callback).
+    let oob_gpa = mem.end_ipa() - 4;
+    assert_eq!(
+        dma_exec(
+            &fw,
+            &mem,
+            desc_gpa,
+            (u32::from(sel_after) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE,
+            8,
+            oob_gpa,
+        ),
+        FW_CFG_DMA_CTL_ERROR
+    );
+    assert_eq!(
+        dma_exec(
+            &fw,
+            &mem,
+            desc_gpa,
+            (u32::from(sel_after) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE,
+            8,
+            u64::MAX - 4,
+        ),
+        FW_CFG_DMA_CTL_ERROR
+    );
+    assert_eq!(writes.lock().unwrap().len(), cb_count);
+
+    // 7. Reject conflicting WRITE|READ and WRITE|SKIP control bits.
+    assert_eq!(
+        dma_exec(
+            &fw,
+            &mem,
+            desc_gpa,
+            (u32::from(sel_after) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE | FW_CFG_DMA_CTL_READ,
+            4,
+            src_gpa,
+        ),
+        FW_CFG_DMA_CTL_ERROR
+    );
+    assert_eq!(
+        dma_exec(
+            &fw,
+            &mem,
+            desc_gpa,
+            (u32::from(sel_after) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE | FW_CFG_DMA_CTL_SKIP,
+            4,
+            src_gpa,
+        ),
+        FW_CFG_DMA_CTL_ERROR
+    );
+    assert_eq!(writes.lock().unwrap().len(), cb_count);
+
+    // 8. Reject DMA write to read-only file, built-in selector, and missing selector.
+    let (ro_sel, _) = find_file_dir_entry(&fw, &mem, "opt/other").expect("read-only file present");
+    assert_eq!(
+        dma_exec(
+            &fw,
+            &mem,
+            desc_gpa,
+            (u32::from(ro_sel) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE,
+            4,
+            src_gpa,
+        ),
+        FW_CFG_DMA_CTL_ERROR
+    );
+    assert_eq!(
+        dma_exec(
+            &fw,
+            &mem,
+            desc_gpa,
+            (u32::from(FW_CFG_SIGNATURE) << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE,
+            4,
+            src_gpa,
+        ),
+        FW_CFG_DMA_CTL_ERROR
+    );
+    assert_eq!(
+        dma_exec(
+            &fw,
+            &mem,
+            desc_gpa,
+            (0x00ffu32 << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE,
+            4,
+            src_gpa,
+        ),
+        FW_CFG_DMA_CTL_ERROR
+    );
 }

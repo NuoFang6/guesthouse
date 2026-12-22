@@ -123,14 +123,10 @@ impl NvmeCore {
         id[525] = u8::from(self.backend.writeback()); // VWC = Volatile Write Cache present
         id[526..528].copy_from_slice(&0u16.to_le_bytes()); // AWUN
         id[528..530].copy_from_slice(&0u16.to_le_bytes()); // AWUPF
-        let subnqn = if self.serial.starts_with("extra") {
-            format!("nqn.2026-12.com.guesthouse:{}\0", self.serial)
-        } else {
-            "nqn.2026-12.com.guesthouse:nvme-0\0".to_string()
-        };
-        let subnqn_bytes = subnqn.as_bytes();
-        let copy_len = subnqn_bytes.len().min(256);
-        id[768..768 + copy_len].copy_from_slice(&subnqn_bytes[..copy_len]);
+        let subnqn = subsystem_nqn(&self.serial);
+        // It ends in a zero, which is there already.
+        let copy_len = subnqn.len().min(SUBNQN_SIZE - 1);
+        id[768..768 + copy_len].copy_from_slice(&subnqn.as_bytes()[..copy_len]);
         // Power State 0 descriptor at offset 2048.
         id[2048..2050].copy_from_slice(&2500u16.to_le_bytes()); // MP = 25.00W
         id[2052..2056].copy_from_slice(&0x10u32.to_le_bytes()); // ENLAT
@@ -140,8 +136,9 @@ impl NvmeCore {
 
     pub(super) fn build_identify_namespace(&self) -> [u8; 4096] {
         let mut ns = [0u8; 4096];
-        let total_sectors = self.backend.capacity_bytes() / NVME_SECTOR_SIZE;
-        let total_bytes = u128::from(total_sectors) * u128::from(NVME_SECTOR_SIZE);
+        let lba = lba_bytes(self.backend.as_ref());
+        let total_sectors = self.backend.capacity_bytes() / lba;
+        let total_bytes = u128::from(total_sectors) * u128::from(lba);
 
         ns[0..8].copy_from_slice(&total_sectors.to_le_bytes()); // NSZE
         ns[8..16].copy_from_slice(&total_sectors.to_le_bytes()); // NCAP
@@ -150,11 +147,11 @@ impl NvmeCore {
         ns[25] = 0; // NLBAF (1 LBA format, 0-based)
         ns[26] = 0; // FLBAS (format 0)
         ns[28] = 0; // DPC
-        ns[33] = 0x09; // DLFEAT: bit 0 = deallocated reads 0x00, bit 3 = Write Zeroes DEAC supported
+        ns[33] = 0x08; // DLFEAT: bit 3 = Write Zeroes DEAC supported (bits 2:0 = 0, discard may skip partial clusters/edges)
         ns[48..64].copy_from_slice(&total_bytes.to_le_bytes()); // NVMCAP
-        // Advertise 4 KiB preferred write/deallocate geometry (0-based in 512 B logical blocks -> 7).
-        let phys_sectors = (u64::from(self.backend.physical_block_size()) / NVME_SECTOR_SIZE).max(1);
-        let discard_sectors = (u64::from(self.backend.discard_granularity()) / NVME_SECTOR_SIZE).max(1);
+        // Advertise 4 KiB preferred write/deallocate geometry (0-based in logical blocks: 7 of 512 B).
+        let phys_sectors = (u64::from(self.backend.physical_block_size()) / lba).max(1);
+        let discard_sectors = (u64::from(self.backend.discard_granularity()) / lba).max(1);
         let npw = (phys_sectors - 1).min(u64::from(u16::MAX)) as u16;
         let npd = (discard_sectors - 1).min(u64::from(u16::MAX)) as u16;
         ns[64..66].copy_from_slice(&npw.to_le_bytes()); // NPWG
@@ -165,7 +162,7 @@ impl NvmeCore {
         if self.backend.read_only() {
             ns[99] = 1; // NSATTR bit 0 = Read-Only
         }
-        let lbaf0: u32 = 9 << 16; // MS = 0, LBADS = 9 (512 bytes), RP = 0
+        let lbaf0: u32 = lba.trailing_zeros() << 16; // MS = 0, LBADS = 9 (512 bytes) or 12 (4096), RP = 0
         ns[128..132].copy_from_slice(&lbaf0.to_le_bytes());
         ns
     }
@@ -705,6 +702,18 @@ fn write_ascii_padded(dst: &mut [u8], s: &str) {
     let bytes = s.as_bytes();
     let n = bytes.len().min(dst.len());
     dst[..n].copy_from_slice(&bytes[..n]);
+}
+
+const SUBNQN_SIZE: usize = 256;
+/// The serial number a machine's first disk has unless it's given one, and the name such disks have
+/// always had.
+const FIRST_DISK: (&str, &str) = ("win0", "nvme-0");
+
+/// The name of the controller's subsystem. Linux takes two controllers of one name for one subsystem,
+/// and leaves the second out, as neither says it can share one.
+pub(super) fn subsystem_nqn(serial: &str) -> String {
+    let name = if serial == FIRST_DISK.0 { FIRST_DISK.1 } else { serial };
+    format!("nqn.2026-12.com.guesthouse:{name}")
 }
 
 pub(super) fn derive_ns_uuid(serial: &str) -> [u8; 16] {

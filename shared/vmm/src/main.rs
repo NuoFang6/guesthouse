@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! `guesthouse-vmm` native Apple Silicon ARM64 VMM executable entry point.
+//! `guesthouse-vmm` native VMM executable entry point (Apple Silicon HVF on macOS, KVM on Linux).
 
 use std::process::ExitCode;
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn install_abort_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let thread = std::thread::current();
@@ -15,10 +15,11 @@ fn install_abort_panic_hook() {
 
 /// The exit status for a guest that restarts. Whoever started this process starts it again; the
 /// agent knows the status and the line said with it (`NATIVE_RESTART_*` in `mac/host/src/vmm`).
-#[cfg(target_os = "macos")]
+/// On x86_64 KVM the guest restarts inside the process, and only a failure to do so ends here.
+#[cfg(unix)]
 const EXIT_RESTART: u8 = 75;
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn exit_code_for_outcome(res: Result<guesthouse_vmm::ExitReason, String>) -> ExitCode {
     use guesthouse_vmm::ExitReason;
     match res {
@@ -38,11 +39,12 @@ fn exit_code_for_outcome(res: Result<guesthouse_vmm::ExitReason, String>) -> Exi
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn main() -> ExitCode {
     use guesthouse_vmm::{CLI_USAGE, CliParseOutcome, MachineConfig};
 
     install_abort_panic_hook();
+    guesthouse_vmm::os::ignore_sigpipe();
     // SAFETY: `umask` is safe at single-threaded startup and restricts newly created
     // sockets, PID files, and logs to owner-only permissions (`0600`/`0700`).
     unsafe {
@@ -67,27 +69,26 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliParseOutcome::Run(cfg) => {
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             {
                 exit_code_for_outcome(guesthouse_vmm::Machine::run(*cfg))
             }
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             {
-                let _ = (cfg, exit_code_for_outcome(Ok(guesthouse_vmm::ExitReason::Quit)));
-                eprintln!("guesthouse-vmm: only supported on Apple Silicon macOS (aarch64)");
-                ExitCode::FAILURE
+                let _ = cfg;
+                exit_code_for_outcome(Err("unsupported host platform/architecture for guesthouse-vmm".into()))
             }
         }
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(unix))]
 fn main() -> ExitCode {
-    eprintln!("guesthouse-vmm: only supported on Apple Silicon macOS (aarch64)");
+    eprintln!("guesthouse-vmm: unsupported host operating system");
     ExitCode::FAILURE
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
@@ -100,10 +101,12 @@ mod tests {
     fn t_panic_1_fatal_exit_reason_returns_nonzero_exit_code() {
         assert_eq!(exit_code_for_outcome(Ok(guesthouse_vmm::ExitReason::Quit)), ExitCode::SUCCESS);
         assert_eq!(exit_code_for_outcome(Ok(guesthouse_vmm::ExitReason::PowerOff)), ExitCode::SUCCESS);
-        assert_eq!(
-            exit_code_for_outcome(Ok(guesthouse_vmm::ExitReason::Fatal("vcpu panicked".into()))),
-            ExitCode::FAILURE
-        );
+        for msg in ["vcpu panicked", "vCPU 0 triple fault (KVM_EXIT_SHUTDOWN)"] {
+            assert_eq!(
+                exit_code_for_outcome(Ok(guesthouse_vmm::ExitReason::Fatal(msg.into()))),
+                ExitCode::FAILURE
+            );
+        }
         assert_eq!(exit_code_for_outcome(Err("startup error".into())), ExitCode::FAILURE);
     }
 

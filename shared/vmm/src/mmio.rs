@@ -127,6 +127,14 @@ impl MmioRouter {
         &self.regions
     }
 
+    /// Reset every registered device, in ascending address order. PCI apertures are no-ops
+    /// here: `PciBus::reset_all` owns the functions behind them.
+    pub fn reset_all(&self) {
+        for region in &self.regions {
+            region.dev.reset();
+        }
+    }
+
     /// Locate the device containing `[ipa, ipa + size)` and return `(device, offset)`.
     #[inline]
     pub fn lookup(&self, ipa: u64, size: usize) -> Option<(&dyn MmioDevice, u64)> {

@@ -21,13 +21,14 @@ use std::io as std_io;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use io::{IoScratch, NvmeIoJob, create_nvme_pool};
 use queues::{
     AdminWake, AdminWorkerSlot, CoalescingConfig, CompletionQueue, CqePayload, DoorbellSnapshot,
-    DoorbellTable, IrqCoordinator,
+    DoorbellTable, IoSqEntry, IrqCoordinator,
 };
 use regs::*;
 
@@ -35,6 +36,7 @@ use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
 use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice, SnapshotCell};
 use crate::pci::msix::{MSIX_CAP_SIZE, MsixState};
+use crate::storage::patience::{Aside, RESET_PATIENCE, last_flush, settle};
 use crate::traits::IrqSink;
 use crate::virtio::blk::BlockBackend;
 use crate::virtio::blk::backend::IoCounters;
@@ -92,6 +94,9 @@ struct NvmeCore {
     vwc_enabled: Arc<AtomicBool>,
     coalescing: Arc<CoalescingConfig>,
     io_pool: Arc<BoundedIoPool<NvmeIoJob, IoScratch>>,
+    /// Outer lock serializing `CC` enable/reset/shutdown, FLR, device reset, and `shutdown`
+    /// so `admin_worker` is stopped and joined before `admin_lock` is taken for teardown.
+    lifecycle_lock: Mutex<()>,
     /// Serializes Admin queue execution and queue table mutations.
     admin_lock: Mutex<()>,
     admin_sq_pending: AtomicBool,
@@ -108,9 +113,7 @@ pub struct NvmePci {
     core: Arc<NvmeCore>,
     bars: [BarDef; 2],
     pci_cfg: Mutex<PciConfigRegs>,
-    /// Outer lock serializing `CC` enable/reset/shutdown, FLR, device reset, and `shutdown`
-    /// so `admin_worker` is stopped and joined before `core.admin_lock` is taken for teardown.
-    lifecycle_lock: Mutex<()>,
+    resetting: Aside,
 }
 
 impl NvmePci {
@@ -122,7 +125,10 @@ impl NvmePci {
         irq_sink: Arc<dyn IrqSink>,
     ) -> Self {
         let max_io_queues = cfg.max_io_queues.clamp(1, NVME_MAX_IO_QUEUES_HARD);
-        let msix = Arc::new(MsixState::new(MSIX_VECTORS, 2, BAR2_MSIX_TABLE_OFF, 2, BAR2_MSIX_PBA_OFF));
+        let msix = Arc::new(
+            MsixState::new(MSIX_VECTORS, 2, BAR2_MSIX_TABLE_OFF, 2, BAR2_MSIX_PBA_OFF)
+                .with_devid(cfg.bdf.requester_id()),
+        );
         let irq = Arc::new(IrqCoordinator::new(Arc::clone(&msix), irq_sink, cfg.intx_intid));
         let bars = [
             BarDef { index: 0, size: BAR0_SIZE, kind: BarKind::Mem64 { prefetchable: false } },
@@ -153,6 +159,7 @@ impl NvmePci {
             vwc_enabled: Arc::new(AtomicBool::new(vwc_present)),
             coalescing: Arc::new(CoalescingConfig::new()),
             io_pool,
+            lifecycle_lock: Mutex::new(()),
             admin_lock: Mutex::new(()),
             admin_sq_pending: AtomicBool::new(false),
             admin_wake: Arc::new(AdminWake::new()),
@@ -162,7 +169,7 @@ impl NvmePci {
             doorbell_snap: SnapshotCell::new(initial_snap),
         });
 
-        Self { core, bars, pci_cfg: Mutex::new(PciConfigRegs::default()), lifecycle_lock: Mutex::new(()) }
+        Self { core, bars, pci_cfg: Mutex::new(PciConfigRegs::default()), resetting: Aside::default() }
     }
 
     /// Cumulative guest bytes read via NVMe I/O Read commands.
@@ -175,95 +182,34 @@ impl NvmePci {
         self.core.counters.wr_bytes()
     }
 
-    /// Flush the underlying block backend synchronously.
-    pub fn sync(&self) -> std_io::Result<()> {
-        self.core.io_pool.wait_pending_writes();
+    /// Waits for the writes that are under way, with the vCPUs stopped so that no more come, and flushes the
+    /// disk.
+    pub fn sync(&self, patience: Duration) -> std_io::Result<()> {
+        settle(patience, || self.is_quiet())?;
         self.core.backend.flush()
     }
 
-    /// Stop and join the lazy `nvme-admin` worker before taking `core.admin_lock` for teardown.
-    fn stop_admin_worker(&self) {
-        let handle = {
-            let mut slot = self.core.admin_worker.lock().unwrap_or_else(|e| e.into_inner());
-            slot.closing = true;
-            self.core.admin_wake.request_stop();
-            slot.handle.take()
-        };
-        if let Some(h) = handle {
-            let _ = h.join();
-        }
+    /// Whether the disk has every write the guest has asked for.
+    fn is_quiet(&self) -> bool {
+        self.resetting.wait(Duration::ZERO) && self.core.has_written()
     }
 
-    /// Flush storage, stop and join all I/O worker threads, and deassert interrupts.
-    pub fn shutdown(&self) {
-        let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.stop_admin_worker();
-        let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let handles = self.teardown_queues_locked(false);
-        join_workers(handles);
-        self.core.io_pool.shutdown();
-        let _ = self.core.backend.flush();
-        self.core.irq.reset_intx();
-    }
-
-    /// Stop all I/O SQ workers and clear queue tables while `admin_lock` is held.
-    /// Returns thread handles to join outside `ctrl` and `doorbells` locks.
-    fn teardown_queues_locked(&self, clear_admin_regs: bool) -> Vec<JoinHandle<()>> {
-        let mut handles = Vec::new();
-        {
-            let mut db = self.core.doorbells.write().unwrap_or_else(|e| e.into_inner());
-            for slot in &mut db.cqs {
-                if let Some(cq) = slot.as_ref() {
-                    cq.mark_closing();
-                }
-            }
-            for slot in &mut db.io_sqs {
-                if let Some(mut sq) = slot.take() {
-                    sq.wake.request_stop();
-                    sq.cq.wake_waiters();
-                    if let Some(h) = sq.worker.take() {
-                        handles.push(h);
-                    }
-                }
-            }
-            for slot in &mut db.cqs {
-                *slot = None;
-            }
-            db.publish_snapshot(&self.core.doorbell_snap);
-        }
-        self.core.io_pool.wake_submitters();
-        self.core.admin_sq_pending.store(false, Ordering::Release);
-        let vwc_present = self.core.backend.writeback();
-        self.core.vwc_enabled.store(vwc_present, Ordering::Release);
-        self.core.coalescing.reset();
-        {
-            let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-            st.admin_sq = None;
-            st.qs_created = false;
-            st.outstanding_aers.clear();
-            st.features = NvmeFeatures::with_vwc(vwc_present);
-            st.csts = 0;
-            if clear_admin_regs {
-                st.cc = 0;
-                st.aqa = 0;
-                st.asq = 0;
-                st.acq = 0;
-                st.page_size = 4096;
-            }
-        }
-        handles
+    /// Flush storage, stop and join all I/O worker threads, and deassert interrupts. Whether the disk took
+    /// everything.
+    pub fn shutdown(&self) -> bool {
+        let _life = self.core.lifecycle();
+        self.core.end_queues(false);
+        last_flush(self.core.backend.as_ref())
     }
 
     fn full_device_reset(&self) {
-        let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.stop_admin_worker();
-        let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let handles = self.teardown_queues_locked(true);
-        join_workers(handles);
-        self.core.io_pool.shutdown();
         *self.pci_cfg.lock().unwrap_or_else(|e| e.into_inner()) = PciConfigRegs::default();
-        self.core.msix.reset();
-        self.core.irq.reset_intx();
+        let core = Arc::clone(&self.core);
+        self.resetting.run("nvme-reset", RESET_PATIENCE, move || {
+            let _life = core.lifecycle();
+            core.end_queues(true);
+            core.msix.reset();
+        });
     }
 
     #[cfg(test)]
@@ -416,7 +362,7 @@ impl NvmePci {
     }
 
     fn write_cc(&self, new_cc: u32) {
-        let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _life = self.core.lifecycle();
 
         let (do_shutdown, do_clear_shst, do_enable, do_reset) = {
             let mut st = self.core.ctrl.lock().unwrap_or_else(|e| e.into_inner());
@@ -432,7 +378,7 @@ impl NvmePci {
         };
 
         if do_reset {
-            self.stop_admin_worker();
+            self.core.stop_admin_worker();
         }
 
         let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -448,10 +394,7 @@ impl NvmePci {
         }
 
         if do_reset {
-            let handles = self.teardown_queues_locked(false);
-            join_workers(handles);
-            self.core.io_pool.shutdown();
-            self.core.irq.reset_intx();
+            self.core.end_queues_locked(false);
             return;
         }
 
@@ -591,6 +534,93 @@ impl NvmePci {
 }
 
 impl NvmeCore {
+    fn lifecycle(&self) -> MutexGuard<'_, ()> {
+        self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stop and join the lazy `nvme-admin` worker before taking `admin_lock` for teardown.
+    fn stop_admin_worker(&self) {
+        let handle = {
+            let mut slot = self.admin_worker.lock().unwrap_or_else(|e| e.into_inner());
+            slot.closing = true;
+            self.admin_wake.request_stop();
+            slot.handle.take()
+        };
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+
+    /// Ends every worker, with the lifecycle held. Waits for the requests they are at, however long the host's
+    /// disk takes.
+    fn end_queues(&self, clear_admin_regs: bool) {
+        self.stop_admin_worker();
+        let _admin = self.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.end_queues_locked(clear_admin_regs);
+    }
+
+    fn end_queues_locked(&self, clear_admin_regs: bool) {
+        for worker in self.teardown_queues_locked(clear_admin_regs) {
+            let _ = worker.join();
+        }
+        self.io_pool.shutdown();
+        self.irq.reset_intx();
+        // Not before, as the guest uses the memory of its last requests for something else then.
+        self.ctrl.lock().unwrap_or_else(|e| e.into_inner()).csts = 0;
+    }
+
+    /// Stop all I/O SQ workers and clear queue tables while `admin_lock` is held.
+    /// Returns thread handles to join outside `ctrl` and `doorbells` locks.
+    fn teardown_queues_locked(&self, clear_admin_regs: bool) -> Vec<JoinHandle<()>> {
+        let mut handles = Vec::new();
+        {
+            let mut db = self.doorbells.write().unwrap_or_else(|e| e.into_inner());
+            for slot in &mut db.cqs {
+                if let Some(cq) = slot.as_ref() {
+                    cq.mark_closing();
+                }
+            }
+            for slot in &mut db.io_sqs {
+                if let Some(mut sq) = slot.take() {
+                    sq.wake.request_stop();
+                    sq.cq.wake_waiters();
+                    if let Some(h) = sq.worker.take() {
+                        handles.push(h);
+                    }
+                }
+            }
+            db.cqs.fill(None);
+            db.publish_snapshot(&self.doorbell_snap);
+        }
+        self.io_pool.wake_submitters();
+        self.admin_sq_pending.store(false, Ordering::Release);
+        let vwc_present = self.backend.writeback();
+        self.vwc_enabled.store(vwc_present, Ordering::Release);
+        self.coalescing.reset();
+        {
+            let mut st = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            st.admin_sq = None;
+            st.qs_created = false;
+            st.outstanding_aers.clear();
+            st.features = NvmeFeatures::with_vwc(vwc_present);
+            if clear_admin_regs {
+                st.cc = 0;
+                st.aqa = 0;
+                st.asq = 0;
+                st.acq = 0;
+                st.page_size = 4096;
+            }
+        }
+        handles
+    }
+
+    /// Whether no worker hands the disk anything more, and the disk has all it was handed.
+    fn has_written(&self) -> bool {
+        let db = self.doorbells.read().unwrap_or_else(|e| e.into_inner());
+        // The workers first, as they are what hands the pool its writes.
+        db.io_sqs.iter().flatten().all(IoSqEntry::is_quiet) && self.io_pool.has_written()
+    }
+
     fn drain_admin_sq_locked(self: &Arc<Self>, max_cmds: usize, wake_worker: bool) -> AdminDrainStatus {
         for _ in 0..max_cmds {
             let admin_cq = {
@@ -722,13 +752,8 @@ impl NvmeCore {
 
 impl Drop for NvmePci {
     fn drop(&mut self) {
-        let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.stop_admin_worker();
-        let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let handles = self.teardown_queues_locked(false);
-        join_workers(handles);
-        self.core.io_pool.shutdown();
-        self.core.irq.reset_intx();
+        let _life = self.core.lifecycle();
+        self.core.end_queues(false);
     }
 }
 
@@ -793,13 +818,8 @@ impl PciDevice for NvmePci {
         }
 
         if trigger_flr {
-            let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.stop_admin_worker();
-            let _admin = self.core.admin_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let handles = self.teardown_queues_locked(true);
-            join_workers(handles);
-            self.core.io_pool.shutdown();
-            self.core.irq.reset_intx();
+            let _life = self.core.lifecycle();
+            self.core.end_queues(true);
         }
     }
 
@@ -857,11 +877,13 @@ impl PciDevice for NvmePci {
     fn reset(&self) {
         self.full_device_reset();
     }
-}
 
-fn join_workers(handles: Vec<JoinHandle<()>>) {
-    for h in handles {
-        let _ = h.join();
+    /// `reset` returns before its workers have ended if the host's disk doesn't answer them.
+    fn wait_quiet(&self, timeout: Duration) -> Result<(), String> {
+        if self.resetting.wait(timeout) {
+            return Ok(());
+        }
+        Err(format!("a request of the disk {} has not ended", self.core.serial))
     }
 }
 
@@ -871,3 +893,5 @@ mod tests;
 mod tests_io;
 #[cfg(test)]
 mod tests_perf;
+#[cfg(test)]
+mod tests_waits;

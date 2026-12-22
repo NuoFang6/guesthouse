@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! PCIe AHCI 1.3.1 (`ich9-ahci`, `8086:2922`, class `01:06:01`) controller with 1–2 ATAPI
 //! CD/DVD-ROM ports supporting EDK2 `ArmVirtQemu`, Linux (`ahci` + `sr_mod`), and Windows 11
-//! ARM64 (`storahci.sys` + `cdrom.sys`).
+//! ARM64 (`storahci.sys` + `cdrom.sys`), or with one SATA disk ([`disk`]).
 
 pub(crate) mod atapi;
+mod disk;
 pub(crate) mod media;
 mod port;
 pub(crate) mod regs;
@@ -14,7 +15,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Bounded wait for an in-flight async ATAPI read to finish before `swap_port_media` returns
 /// a busy error rather than wedging the control path or clean shutdown.
@@ -24,12 +25,14 @@ pub use crate::traits::DiscError;
 pub use media::CdromMedia;
 use port::{AhciPort, drain_port_slots};
 use regs::*;
-use worker::{AhciShared, AhciWorker, AsyncReadJob, HbaState, execute_async_job};
+use worker::{AhciShared, AhciWorker, AsyncJob, HbaState, execute_async_job};
 
 use crate::layout::INTID_PCIE_INTA;
 use crate::mem::GuestMemory;
 use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice};
 use crate::pci::msi::{MSI_CAP_SIZE, MsiState};
+use crate::storage::BlockBackend;
+use crate::storage::patience::last_flush;
 use crate::traits::IrqSink;
 
 // ---------------------------------------------------------------------------
@@ -84,41 +87,63 @@ impl AhciPci {
         }
 
         let mut ports = Vec::with_capacity(num_ports);
-        let mut port_rd_bytes = Vec::with_capacity(num_ports);
-        let mut port_io_gen = Vec::with_capacity(num_ports);
         for (idx, path_opt) in cfg.ports.iter().enumerate() {
             let media = match path_opt {
                 Some(path) => Some(CdromMedia::open(path)?),
                 None => None,
             };
             ports.push(AhciPort::new(idx, media));
-            port_rd_bytes.push(AtomicU64::new(0));
-            port_io_gen.push(AtomicU64::new(0));
         }
+        Ok(Self::with_ports(cfg.bdf, cfg.intx_intid, ports, mem, irq_sink))
+    }
 
+    /// A controller with one SATA disk and no drive for discs.
+    pub fn with_disk(
+        bdf: PciBdf,
+        intx_intid: u32,
+        backend: Arc<dyn BlockBackend>,
+        mem: Arc<GuestMemory>,
+        irq_sink: Arc<dyn IrqSink>,
+    ) -> io::Result<Self> {
+        let port = AhciPort::with_disk(0, disk::AtaDisk::new(backend)?);
+        Ok(Self::with_ports(bdf, intx_intid, vec![port], mem, irq_sink))
+    }
+
+    fn with_ports(
+        bdf: PciBdf,
+        intx_intid: u32,
+        ports: Vec<AhciPort>,
+        mem: Arc<GuestMemory>,
+        irq_sink: Arc<dyn IrqSink>,
+    ) -> Self {
+        let num_ports = ports.len();
+        let zeroes = || (0..num_ports).map(|_| AtomicU64::new(0)).collect();
         let bars = [BarDef { index: AHCI_ABAR_INDEX, size: AHCI_ABAR_SIZE, kind: BarKind::Mem32 }];
         let shared = Arc::new(AhciShared {
-            intx_intid: cfg.intx_intid,
+            intx_intid,
             mem,
             irq_sink,
-            msi: MsiState::new(1),
+            msi: MsiState::new(1).with_devid(bdf.requester_id()),
             intx_disabled: AtomicBool::new(false),
             pci_intx_pending: AtomicBool::new(false),
-            port_rd_bytes,
-            port_io_gen,
+            port_rd_bytes: zeroes(),
+            port_io_gen: zeroes(),
             state: Mutex::new(HbaState::new(ports)),
             io_idle_cv: Condvar::new(),
+            running: Mutex::new(0),
+            running_cv: Condvar::new(),
+            ending: AtomicBool::new(false),
             #[cfg(test)]
             read_hook: Mutex::new(None),
         });
-        Ok(Self {
-            bdf: cfg.bdf,
+        Self {
+            bdf,
             num_ports,
             bars,
             pci_cfg: Mutex::new(PciConfigRegs::new(num_ports)),
             shared,
             worker: Mutex::new(None),
-        })
+        }
     }
 
     /// Short device identifier matching QEMU's `ich9-ahci`.
@@ -157,7 +182,7 @@ impl AhciPci {
         }
     }
 
-    fn dispatch_async_jobs(&self, jobs: Vec<AsyncReadJob>) {
+    fn dispatch_async_jobs(&self, jobs: Vec<AsyncJob>) {
         for job in jobs {
             let rejected = {
                 let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
@@ -174,12 +199,12 @@ impl AhciPci {
                 guard.as_ref().expect("worker spawned").enqueue(&self.shared, job)
             };
             if let Err(job) = rejected {
-                self.run_job_inline(job);
+                self.run_job_inline(*job);
             }
         }
     }
 
-    fn run_job_inline(&self, mut job: AsyncReadJob) {
+    fn run_job_inline(&self, mut job: AsyncJob) {
         let mut io_buf = Box::new([0u8; STREAM_CHUNK_BYTES]);
         let never_stop = AtomicBool::new(false);
         while let Some(next) = execute_async_job(&self.shared, job, &mut io_buf, &never_stop) {
@@ -319,6 +344,69 @@ impl AhciPci {
         self.shared.port_rd_bytes.iter().fold(0u64, |acc, c| acc.saturating_add(c.load(Ordering::Relaxed)))
     }
 
+    /// Waits for the disk's commands that are under way, with the vCPUs stopped so that no more come, and
+    /// flushes it. What waits behind an error is for the guest to give again. A controller with no disk has
+    /// nothing to do. The end of the machine ends the wait, as [`Self::shutdown_disk`] flushes the disk then.
+    pub fn sync_disk(&self, patience: Duration) -> io::Result<()> {
+        let asked = Instant::now();
+        let left = || patience.saturating_sub(asked.elapsed());
+        let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (st, _) = self
+            .shared
+            .io_idle_cv
+            .wait_timeout_while(st, left(), |st| st.ports[0].disk_is_busy() && !self.is_ending())
+            .unwrap_or_else(|e| e.into_inner());
+        if self.is_ending() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "the machine ends"));
+        }
+        let Some(disk) = &st.ports[0].disk else { return Ok(()) };
+        if st.ports[0].disk_is_busy() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "a command of the disk has not ended"));
+        }
+        let backend = disk.backend();
+        drop(st);
+        // A reset takes commands back without waiting for the one under way.
+        self.wait_running(left(), || self.is_ending())
+            .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e))?;
+        backend.flush()
+    }
+
+    fn is_ending(&self) -> bool {
+        self.shared.ending.load(Ordering::Acquire)
+    }
+
+    fn wait_running(&self, timeout: Duration, given_up: impl Fn() -> bool) -> Result<(), String> {
+        let running = self.shared.running.lock().unwrap_or_else(|e| e.into_inner());
+        let (running, _) = self
+            .shared
+            .running_cv
+            .wait_timeout_while(running, timeout, |running| *running != 0 && !given_up())
+            .unwrap_or_else(|e| e.into_inner());
+        if *running == 0 { Ok(()) } else { Err("a disc read has not ended".into()) }
+    }
+
+    /// For the end of the machine, once no vCPU runs. Takes back what the guest had asked for, waits for what the
+    /// host's disk is still at however long that takes, and flushes it then: nobody can do that later. Whoever
+    /// ends the machine has a time limit of its own. Whether the disk took everything.
+    pub fn shutdown_disk(&self) -> bool {
+        self.shared.end();
+        self.stop_worker();
+        // Without a worker a command runs on a vCPU, which may still be at it.
+        let running = self.shared.running.lock().unwrap_or_else(|e| e.into_inner());
+        let ended = self.shared.running_cv.wait_while(running, |running| *running != 0);
+        drop(ended.unwrap_or_else(|e| e.into_inner()));
+        let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(backend) = st.ports[0].disk.as_ref().map(disk::AtaDisk::backend) else { return true };
+        drop(st);
+        last_flush(backend.as_ref())
+    }
+
+    /// Bytes the guest has read from its disk and written to it, if this controller has one.
+    pub fn disk_bytes(&self) -> Option<(u64, u64)> {
+        let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.ports[0].disk.as_ref().map(disk::AtaDisk::moved)
+    }
+
     // -----------------------------------------------------------------------
     // PCI Configuration Space (Type 0 + PM 0x40 + MSI 0x50 + ICH9 MAP/PCS)
     // -----------------------------------------------------------------------
@@ -427,7 +515,7 @@ impl AhciPci {
         st: &mut HbaState,
         aligned_off: u64,
         val: u32,
-        jobs: &mut Vec<AsyncReadJob>,
+        jobs: &mut Vec<AsyncJob>,
     ) -> bool {
         if aligned_off < PORT_REGS_BASE {
             match aligned_off {
@@ -652,11 +740,24 @@ impl PciDevice for AhciPci {
         }
         self.purge_stale_worker_jobs();
     }
+
+    /// `reset` cancels a command between two chunks and doesn't wait for the host's I/O, as the guest
+    /// resets its HBA from a vCPU and the disc can be slow. That I/O reaches guest memory no more, but a
+    /// write of it can still land on the disk.
+    fn wait_quiet(&self, timeout: Duration) -> Result<(), String> {
+        self.wait_running(timeout, || false).map_err(|err| {
+            let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let disk = st.ports[0].disk.as_ref().map(disk::AtaDisk::backend);
+            disk.map_or(err, |disk| format!("a request of the disk {} has not ended", disk.serial()))
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_atapi;
+#[cfg(test)]
+mod tests_disk;
 #[cfg(test)]
 mod tests_harness;

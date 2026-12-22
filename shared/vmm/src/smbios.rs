@@ -452,7 +452,7 @@ mod tests {
 
     use super::*;
     use crate::devices::fw_cfg::FW_CFG_FILE_DIR;
-    use crate::layout::HOST_PAGE_SIZE;
+    use crate::layout::host_page_size;
     use crate::mem::GuestMemory;
     use crate::traits::MmioDevice;
 
@@ -778,7 +778,7 @@ mod tests {
 
     #[test]
     fn install_fw_cfg_exposes_anchor_and_tables_with_exact_bytes() {
-        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * host_page_size()).unwrap());
         let fw = FwCfg::new(4, mem);
         let blobs = build_smbios3(&SmbiosConfig::default());
         install_fw_cfg(&fw, &blobs);

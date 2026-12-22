@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-//! Modern VirtIO 1.0 Entropy device (`virtio-rng-pci`, `1af4:1044`) backed by `libc::getentropy`.
+//! Modern VirtIO 1.0 Entropy device (`virtio-rng-pci`, `1af4:1044`) backed by the host CSPRNG.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,7 +22,7 @@ struct RngActive {
     interrupt: Arc<VirtioInterrupt>,
 }
 
-/// VirtIO 1.0 RNG device filling guest buffers from host CSPRNG (`getentropy`).
+/// VirtIO 1.0 RNG device filling guest buffers from the host CSPRNG.
 pub struct VirtioRngDevice {
     stopping: AtomicBool,
     active: Mutex<Option<RngActive>>,
@@ -105,9 +105,7 @@ impl VirtioDevice for VirtioRngDevice {
                         let Some(gpa) = d.addr.checked_add(offset as u64) else {
                             break;
                         };
-                        // SAFETY: `chunk` is a valid writable stack buffer with `n <= 256`.
-                        let rc = unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), n) };
-                        if rc != 0 {
+                        if crate::os::get_random_bytes(&mut chunk[..n]).is_err() {
                             break 'descs;
                         }
                         if st.mem.write_bytes(gpa, &chunk[..n]).is_none() {
@@ -136,7 +134,7 @@ impl VirtioDevice for VirtioRngDevice {
 mod tests {
     use super::*;
     use crate::gic::FakeIrqSink;
-    use crate::layout::{HOST_PAGE_SIZE, RAM_BASE};
+    use crate::layout::{RAM_BASE, host_page_size};
     use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBdf, PciBus};
     use crate::pci::ecam::PciEcamDevice;
     use crate::virtio::pci::VirtioPciDevice;
@@ -144,7 +142,7 @@ mod tests {
 
     #[test]
     fn virtio_rng_fills_large_guest_buffer_in_256_byte_chunks() {
-        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 6 * host_page_size()).unwrap());
         let irq = Arc::new(FakeIrqSink::new());
         let rng = Arc::new(VirtioRngDevice::new());
         let bdf = PciBdf::new(0, 4, 0);
@@ -174,7 +172,7 @@ mod tests {
         mmio64.write(rel + 0x1c, 2, 1);
         mmio64.write(rel + 0x14, 1, 0x0f);
 
-        // Request 600 bytes (spans 3 getentropy calls: 256 + 256 + 88).
+        // Request 600 bytes (spans 3 random fills: 256 + 256 + 88).
         let mut raw = [0u8; 16];
         raw[0..8].copy_from_slice(&out.to_le_bytes());
         raw[8..12].copy_from_slice(&600u32.to_le_bytes());
@@ -193,7 +191,7 @@ mod tests {
 
     #[test]
     fn t_rng_1_caps_4gib_descriptor_and_batch_size_within_1ms() {
-        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 4 * HOST_PAGE_SIZE).unwrap());
+        let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 6 * host_page_size()).unwrap());
         let irq = Arc::new(FakeIrqSink::new());
         let rng = Arc::new(VirtioRngDevice::new());
         let bdf = PciBdf::new(0, 5, 0);
@@ -246,11 +244,11 @@ mod tests {
         mem.read_bytes(out + MAX_RNG_BYTES_PER_REQ as u64, &mut after).unwrap();
         assert_eq!(after, sentinel);
 
-        // Per-kick batch cap: posting 24 avail entries on a size-16 ring processes at most 16.
+        // Per-kick batch cap: a full size-16 ring is processed at once.
         for slot in 0..16u64 {
             mem.write_bytes(avail + 4 + 2 * slot, &0u16.to_le_bytes()).unwrap();
         }
-        mem.write_bytes(avail + 2, &25u16.to_le_bytes()).unwrap();
+        mem.write_bytes(avail + 2, &17u16.to_le_bytes()).unwrap();
         mmio64.write(rel + 0x1000, 2, 0);
         let mut used_idx_raw = [0u8; 2];
         mem.read_bytes(used + 2, &mut used_idx_raw).unwrap();

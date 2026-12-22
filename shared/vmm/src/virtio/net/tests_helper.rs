@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use guesthouse_hvf_sys::HvError;
 use kosm_bus_host::{BoundNetHelper, NetConfig, NetGuestFwd, NetHelperConfig, NetHostFwd};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
 use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -25,7 +24,8 @@ use smoltcp::wire::{
 };
 
 use super::*;
-use crate::layout::{HOST_PAGE_SIZE, PCIE_MMIO64_BASE, RAM_BASE};
+use crate::error::VmmError;
+use crate::layout::{PCIE_MMIO64_BASE, RAM_BASE, host_page_size};
 use crate::mem::GuestMemory;
 use crate::pci::bus::{PCI_COMMAND_MEMORY, PciBdf, PciBus};
 use crate::pci::ecam::PciEcamDevice;
@@ -60,14 +60,14 @@ impl CountingIrqSink {
 }
 
 impl IrqSink for CountingIrqSink {
-    fn set_spi(&self, _intid: u32, level: bool) -> Result<(), HvError> {
+    fn set_irq_line(&self, _intid: u32, level: bool) -> Result<(), VmmError> {
         if level {
             self.spi_raises.fetch_add(1, Ordering::AcqRel);
         }
         Ok(())
     }
 
-    fn send_msi(&self, _intid: u32) -> Result<(), HvError> {
+    fn send_msi_message(&self, _msg: crate::traits::MsiMessage) -> Result<(), VmmError> {
         self.spi_raises.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -435,7 +435,7 @@ fn virtio_net_remote_helper_e2e_dhcp_arp_hostfwd_guestfwd_and_reset() {
     let net_dev = Arc::new(VirtioNetDevice::new(spec));
     assert!(!net_dev.needs_reset());
 
-    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, 16 * HOST_PAGE_SIZE).unwrap());
+    let mem = Arc::new(GuestMemory::new_shm(RAM_BASE, (256 * 1024).max(16 * host_page_size())).unwrap());
     let irq = Arc::new(CountingIrqSink::new());
     let bdf = PciBdf::new(0, 3, 0);
     let pci_dev = Arc::new(VirtioPciDevice::new(bdf, net_dev.clone(), mem.clone(), irq.clone()));
