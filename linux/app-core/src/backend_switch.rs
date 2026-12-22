@@ -296,7 +296,8 @@ pub(crate) fn switch_when_off(task: &mut Task, to: VmmBackend) -> Result<()> {
     setup.give_to(&mut next);
     next.check_to_save(context)?;
     let mut made = Vec::new();
-    let done = write_all(task, &rewrites, bytes, setup, &mut made).and_then(|()| {
+    let done = write_all(task, &rewrites, bytes, setup.clone(), &mut made).and_then(|()| {
+        next = as_saved(context, &machine, &setup)?;
         // The one step that switches it. Anything before this left the machine as it was.
         next.save_disks(context)
     });
@@ -313,6 +314,19 @@ pub(crate) fn switch_when_off(task: &mut Task, to: VmmBackend) -> Result<()> {
     done?;
     task.machine = next;
     Ok(write_log(context, &format!("{} runs on the {} backend now", machine.id, to.as_str()))?)
+}
+
+/// The machine as it is saved now, on `setup`. Its other settings may have been changed while the disks were
+/// written, which can take long.
+fn as_saved(context: &Context, before: &Machine, setup: &Setup) -> Result<Machine> {
+    let mut saved = load(context, &before.id)?;
+    if Setup::of(&saved) != Setup::of(before) || saved.vars != before.vars || saved.tpm != before.tpm {
+        return Err(Failure::new(
+            "The machine's disks or firmware were changed while they were written again, so it was not switched.",
+        ));
+    }
+    setup.give_to(&mut saved);
+    Ok(saved)
 }
 
 /// Writes the disks and the firmware settings, and the folder that keeps what there was. `made` gets the file
