@@ -26,7 +26,7 @@ use crate::devices::fw_cfg::{
     ofw_pci_nvme_path, ofw_pci_sata_path, ofw_pci_usb_storage_path, ofw_pci_virtio_blk_path,
 };
 use crate::devices::{
-    AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, SwtpmBackend, TpmBackend, TpmCrb,
+    AcpiGed, BuiltinTpm2Backend, FwCfg, Ged, Pl011, Pl031, SwtpmBackend, TpmBackend, TpmCrb, pl031,
 };
 use crate::dtb::{DtbConfig, build_guest_dtb};
 use crate::firmware::{PFlashNvram, PFlashRom};
@@ -38,7 +38,9 @@ use crate::layout::{
 };
 use crate::machine::control_target::{MachineControlTarget, SignalWatcher};
 use crate::machine::input::MachineInputRouter;
-use crate::machine::{BootOrder, DiskController, MachineConfig, PciSlotPlan, validate_or_create_run_dir};
+use crate::machine::{
+    BootOrder, DiskController, GuestOs, MachineConfig, PciSlotPlan, validate_or_create_run_dir,
+};
 use crate::mem::{GuestMemory, HvfStage2Mapper};
 use crate::mmio::MmioRouter;
 use crate::pci::{
@@ -184,7 +186,11 @@ impl Machine {
             ),
             None => None,
         };
-        let pl031 = Arc::new(Pl031::new(Arc::clone(&gic)));
+        let rtc_base = match cfg.guest {
+            GuestOs::Windows => pl031::local_time_offset_secs(),
+            GuestOs::Linux => 0,
+        };
+        let pl031 = Arc::new(Pl031::new(Arc::clone(&gic), rtc_base));
         let fw_cfg = Arc::new(FwCfg::new(cfg.cpus, Arc::clone(&mem)));
         if let Some(ref kernel) = cfg.kernel {
             fw_cfg

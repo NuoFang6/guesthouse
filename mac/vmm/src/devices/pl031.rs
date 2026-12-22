@@ -20,7 +20,8 @@ const RTCICR: u64 = 0x01c;
 const PL031_IDS: [u8; 8] = [0x31, 0x10, 0x14, 0x00, 0x0d, 0xf0, 0x05, 0xb1];
 
 struct Pl031State {
-    /// Signed offset in seconds added to host `UNIX_EPOCH` seconds after a guest `RTCLR` write.
+    /// Signed offset in seconds added to host `UNIX_EPOCH` seconds: the clock's base at start,
+    /// then whatever the guest's last `RTCLR` write made it.
     offset_secs: i64,
     mr: u32,
     lr: u32,
@@ -40,18 +41,33 @@ impl Pl031State {
     }
 }
 
-/// ARM PrimeCell PL031 RTC device backed by host UTC `SystemTime`.
+/// Seconds the host's local time is ahead of UTC now (negative west of Greenwich).
+///
+/// Windows reads its hardware clock as local time, so its RTC has to start there; with UTC the
+/// guest's clock is off by the time zone until something on the network corrects it.
+pub fn local_time_offset_secs() -> i64 {
+    let now = Pl031::host_unix_secs() as libc::time_t;
+    // SAFETY: `tm` is plain data that localtime_r fills, and both pointers live across the call.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() { 0 } else { tm.tm_gmtoff as i64 }
+    }
+}
+
+/// ARM PrimeCell PL031 RTC device backed by host `SystemTime`.
 pub struct Pl031 {
     irq_sink: Arc<dyn IrqSink>,
     state: Mutex<Pl031State>,
 }
 
 impl Pl031 {
-    pub fn new(irq_sink: Arc<dyn IrqSink>) -> Self {
+    /// A clock that starts `base_offset_secs` ahead of UTC: 0 for a guest that keeps its hardware
+    /// clock in UTC (Linux), [`local_time_offset_secs`] for Windows.
+    pub fn new(irq_sink: Arc<dyn IrqSink>, base_offset_secs: i64) -> Self {
         Self {
             irq_sink,
             state: Mutex::new(Pl031State {
-                offset_secs: 0,
+                offset_secs: base_offset_secs,
                 mr: 0,
                 lr: 0,
                 cr: 1, // RTC starts enabled
@@ -131,7 +147,7 @@ mod tests {
     #[test]
     fn pl031_reads_host_epoch_applies_load_offset_and_reports_ids() {
         let irq = Arc::new(FakeIrqSink::new());
-        let rtc = Pl031::new(irq);
+        let rtc = Pl031::new(irq, 0);
 
         for (i, &expected) in PL031_IDS.iter().enumerate() {
             assert_eq!(rtc.read(0xfe0 + (i as u64) * 4, 4), u64::from(expected));
@@ -148,5 +164,26 @@ mod tests {
         let dr2 = rtc.read(RTCDR, 4) as u32;
         assert!(dr2.abs_diff(target) <= 2, "RTCDR {dr2} did not track RTCLR {target}");
         assert_eq!(rtc.read(RTCCR, 4), 1);
+    }
+
+    #[test]
+    fn pl031_starts_at_its_base_offset_until_the_guest_sets_it() {
+        let host_now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        for base in [-8 * 3600, 0, 5 * 3600 + 1800] {
+            let rtc = Pl031::new(Arc::new(FakeIrqSink::new()), base);
+            let dr = rtc.read(RTCDR, 4) as i64;
+            assert!((dr - host_now() - base).abs() <= 2, "RTCDR {dr} is not {base} s from UTC");
+
+            // The guest's own time wins over the base.
+            rtc.write(RTCLR, 4, 1_700_000_000);
+            assert!((rtc.read(RTCDR, 4) as i64 - 1_700_000_000).abs() <= 2);
+        }
+    }
+
+    #[test]
+    fn local_time_offset_is_a_real_time_zone() {
+        let offset = local_time_offset_secs();
+        assert!((-12 * 3600..=14 * 3600).contains(&offset), "offset {offset}");
+        assert_eq!(offset % 60, 0);
     }
 }
