@@ -158,8 +158,8 @@ impl Agent {
             self.publish_share(id, slot, ShareInfo::off(id));
             pid
         };
-        let _ = fs::remove_file(self.run_dir(id).join(remote::PID_FILE));
         let Some(pid) = pid else { return };
+        process::remove_file_of(&self.run_dir(id).join(remote::PID_FILE), &pid);
         process::terminate(&pid);
         let deadline = Instant::now() + STOP_WAIT;
         while process::is_running(&pid) && Instant::now() < deadline {

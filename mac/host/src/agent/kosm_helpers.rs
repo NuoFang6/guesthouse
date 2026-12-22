@@ -6,6 +6,7 @@
 //! Seatbelt confinement even on full online Linux desktops with shared folders and audio.
 
 use crate::launch::{self, Launch, ShareWay, SharedFolder};
+use crate::process::{self, Pid};
 use crate::vmm::native::NativeHelperSockets;
 use std::fs;
 use std::os::unix::process::CommandExt;
@@ -99,25 +100,26 @@ pub(super) fn preflight(vmm_bin: &Path, launch: &Launch, signed: bool) -> Result
 struct ManagedHelper {
     name: &'static str,
     child: Child,
-    socket: PathBuf,
+    sockets: Vec<PathBuf>,
     pid_file: PathBuf,
+}
+
+/// The `guesthouse-kosm-helper` processes recorded in `run_dir`.
+pub(super) fn named(run_dir: &Path) -> Vec<Pid> {
+    ALL_PID_FILES.iter().filter_map(|name| process::read_file(&run_dir.join(name))).collect()
 }
 
 /// Terminates any surviving `guesthouse-kosm-helper` processes recorded in `run_dir`
 /// and removes their PID and socket files. Safe to call when no helpers are left.
 pub(super) fn stop_leftovers(run_dir: &Path) {
-    let mut left = Vec::new();
-    for name in ALL_PID_FILES {
-        let pid_path = run_dir.join(name);
-        left.extend(crate::process::read_file(&pid_path).filter(crate::process::terminate));
-        let _ = fs::remove_file(&pid_path);
-    }
+    let mut left = named(run_dir);
+    left.retain(process::terminate);
     // Each removes its socket as it goes: not the one of a start that follows at once.
     let deadline = Instant::now() + HELPER_STOP_TIMEOUT;
-    while left.iter().any(crate::process::is_running) && Instant::now() < deadline {
+    while left.iter().any(process::is_running) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(15));
     }
-    for name in ALL_SOCK_FILES {
+    for name in ALL_PID_FILES.iter().chain(&ALL_SOCK_FILES) {
         let _ = fs::remove_file(run_dir.join(name));
     }
 }
@@ -130,19 +132,11 @@ pub(super) struct KosmHelperGuard {
     audio_sock: Option<PathBuf>,
     net_sock: Option<PathBuf>,
     usb_sock: Option<PathBuf>,
-    mic_sock: Option<PathBuf>,
 }
 
 impl KosmHelperGuard {
     pub(super) fn empty() -> Self {
-        Self {
-            children: Vec::new(),
-            fs_sock: None,
-            audio_sock: None,
-            net_sock: None,
-            usb_sock: None,
-            mic_sock: None,
-        }
+        Self { children: Vec::new(), fs_sock: None, audio_sock: None, net_sock: None, usb_sock: None }
     }
 
     pub(super) fn sockets(&self) -> NativeHelperSockets<'_> {
@@ -210,7 +204,7 @@ impl KosmHelperGuard {
             guard.children.push(ManagedHelper {
                 name: "fs-supervisor",
                 child,
-                socket: sock.clone(),
+                sockets: vec![sock.clone()],
                 pid_file,
             });
             guard.fs_sock = Some(sock);
@@ -242,11 +236,10 @@ impl KosmHelperGuard {
             guard.children.push(ManagedHelper {
                 name: "audio-helper",
                 child,
-                socket: sock.clone(),
+                sockets: vec![sock.clone(), mic_sock],
                 pid_file,
             });
             guard.audio_sock = Some(sock);
-            guard.mic_sock = Some(mic_sock);
         }
 
         if plan.net_active {
@@ -306,7 +299,12 @@ impl KosmHelperGuard {
             let pid_file = run_dir.join(NET_SUP_PID);
             let child =
                 spawn_one(&helper_bin, "net-helper", &args, run_dir, &sock, &pid_file, "net-helper.log")?;
-            guard.children.push(ManagedHelper { name: "net-helper", child, socket: sock.clone(), pid_file });
+            guard.children.push(ManagedHelper {
+                name: "net-helper",
+                child,
+                sockets: vec![sock.clone()],
+                pid_file,
+            });
             guard.net_sock = Some(sock);
         }
 
@@ -329,7 +327,7 @@ impl KosmHelperGuard {
                 guard.children.push(ManagedHelper {
                     name: "usb-helper",
                     child,
-                    socket: sock.clone(),
+                    sockets: vec![sock.clone()],
                     pid_file,
                 });
                 guard.usb_sock = Some(sock);
@@ -362,12 +360,14 @@ impl Drop for KosmHelperGuard {
                     Err(_) => break,
                 }
             }
-            let _ = fs::remove_file(&helper.socket);
-            let _ = fs::remove_file(&helper.pid_file);
+            // The next run may have a helper of its own under these names by now.
+            let id = helper.child.id() as i32;
+            if process::read_file(&helper.pid_file).is_some_and(|named| named.pid == id) {
+                for file in helper.sockets.iter().chain([&helper.pid_file]) {
+                    let _ = fs::remove_file(file);
+                }
+            }
             let _ = helper.name;
-        }
-        if let Some(ref mic) = self.mic_sock {
-            let _ = fs::remove_file(mic);
         }
     }
 }

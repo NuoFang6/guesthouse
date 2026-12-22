@@ -3,6 +3,7 @@
 
 use super::{Agent, PID_FILE, ending, id_of, kosm_helpers, lock, pause, webdav};
 use crate::process::{self, Pid};
+use crate::snapshots;
 use crate::state::Status;
 use std::fs;
 use std::path::Path;
@@ -23,35 +24,24 @@ impl Agent {
             if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
-            let file = run_dir.join(PID_FILE);
-            let pid = match process::read_file(&file) {
-                Some(pid) if process::is_running(&pid) => pid,
-                Some(_) => {
-                    let _ = fs::remove_file(&file);
-                    match crate::vmm::live_native_pid(&run_dir) {
-                        Some(native_pid) => native_pid,
-                        None => {
-                            // A graphics process left without its VMM is of no use to anyone.
-                            self.end_leftover_host(&id_of(&run_dir), &run_dir);
-                            self.end_leftover_vdec(&id_of(&run_dir), &run_dir);
-                            kosm_helpers::stop_leftovers(&run_dir);
-                            webdav::stop_leftover(&run_dir);
-                            continue;
-                        }
-                    }
+            let id = id_of(&run_dir);
+            let Some(pid) = crate::vmm::live_pid(&run_dir) else {
+                // Without the lock it is being started or cleared up, and none of it is left over.
+                if let Some(_held) = snapshots::lock_ended(&self.shared.config.machines, &id) {
+                    let _ = fs::remove_file(run_dir.join(PID_FILE));
+                    // A graphics process left without its VMM is of no use to anyone.
+                    self.end_leftover_host(&id, &run_dir);
+                    self.end_leftover_vdec(&id, &run_dir);
+                    kosm_helpers::stop_leftovers(&run_dir);
+                    webdav::stop_leftover(&run_dir);
                 }
-                None => match crate::vmm::live_native_pid(&run_dir) {
-                    Some(native_pid) => native_pid,
-                    None => {
-                        kosm_helpers::stop_leftovers(&run_dir);
-                        webdav::stop_leftover(&run_dir);
-                        continue;
-                    }
-                },
+                continue;
             };
-            let id = entry.file_name().to_string_lossy().into_owned();
             eprintln!("guesthouse-agent: {id}: found running again, pid {}", pid.pid);
             let found = ending::Found::now(&run_dir);
+            // Read now: once the VMM is gone, these files may name the next run's.
+            let mut helpers = kosm_helpers::named(&run_dir);
+            helpers.extend(webdav::named(&run_dir));
             let status = pause::found(&id, &crate::vmm::control_socket_for_run_dir(&run_dir));
             let (run, ticket) = {
                 let mut slots = lock(&self.shared.slots);
@@ -74,27 +64,36 @@ impl Agent {
                 thread::spawn(move || agent.share_when_ready(&id));
             }
             let agent = self.clone();
-            thread::spawn(move || agent.watch_found(&id, run, &pid, &file, &found));
+            thread::spawn(move || agent.watch_found(&id, run, &pid, &run_dir, &found, &helpers));
         }
     }
 
     /// Watches a QEMU that is not our child, by looking for it. The exit status of a process
     /// that is not our child is not ours to know; how it ended is judged from what it left
     /// (`ending::Found`), and said as not known when nothing tells.
-    fn watch_found(&self, id: &str, run: u64, pid: &Pid, pid_file: &Path, found: &ending::Found) {
+    fn watch_found(
+        &self,
+        id: &str,
+        run: u64,
+        pid: &Pid,
+        run_dir: &Path,
+        found: &ending::Found,
+        helpers: &[Pid],
+    ) {
         process::wait_for_exit(pid);
-        let _ = fs::remove_file(pid_file);
-        let ending = pid_file.parent().map(|run_dir| found.ending(run_dir)).unwrap_or_default();
-        self.share_stop(id);
-        if let Some(run_dir) = pid_file.parent() {
-            self.stop_vdec(id, run_dir);
-            kosm_helpers::stop_leftovers(run_dir);
-            webdav::stop_leftover(run_dir);
+        let mut ending = found.ending(run_dir);
+        let end_helpers = || {
+            for helper in helpers {
+                process::terminate(helper);
+            }
+        };
+        if ending.restarts && self.shared.for_one_start {
+            // The app's agent starts it again, with a throwaway's disk as it is.
+            self.clear_up(id, run, run_dir, true, end_helpers);
+            ending.restarts = false;
+            self.apply(id, Some(run), crate::state::Event::Exited(ending));
+            return;
         }
-        self.stop_host(id);
-        if let Some(run_dir) = pid_file.parent() {
-            self.stop_tpm(run_dir);
-            self.run_ended(id, run, run_dir, ending);
-        }
+        self.run_ended(id, run, run_dir, ending, end_helpers);
     }
 }

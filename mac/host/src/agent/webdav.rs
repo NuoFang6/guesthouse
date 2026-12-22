@@ -32,10 +32,15 @@ fn clean(dir: &Path) {
     let _ = fs::remove_file(dir.join(WEBDAV_SOCKET));
 }
 
+/// The server recorded in `dir`.
+pub(super) fn named(dir: &Path) -> Option<Pid> {
+    process::read_file(&dir.join(PID))
+}
+
 /// The server survives an agent restart in its own process group. Its PID
 /// and start time let the next agent stop it when the adopted QEMU exits.
 pub(super) fn stop_leftover(dir: &Path) {
-    if let Some(pid) = process::read_file(&dir.join(PID)) {
+    if let Some(pid) = named(dir) {
         process::terminate(&pid);
         clean(dir);
     }
@@ -45,8 +50,11 @@ impl Drop for Server {
     fn drop(&mut self) {
         if let Some(pid) = lock(&self.current).take() {
             process::terminate(&pid);
+            // The next run may have a server of its own here by now.
+            if named(&self.dir) == Some(pid) {
+                clean(&self.dir);
+            }
         }
-        clean(&self.dir);
     }
 }
 

@@ -48,6 +48,7 @@ impl Agent {
                 eprintln!("guesthouse-agent: {id}: starting again after the restart: {why}");
                 // Still said to be starting if it did not get as far as a new run: there is none.
                 agent.apply(&id, Some(run), Event::Exited(Ending::new(false, why)));
+                agent.clear_throwaway(&id);
             }
         });
     }
@@ -83,6 +84,10 @@ impl Agent {
                 break;
             }
             thread::sleep(Duration::from_millis(500));
+            // The machine may run again by now, and that VMM was not asked.
+            if !self.may_repeat(id, ticket) {
+                return;
+            }
         }
         if let Err(error) = result {
             eprintln!("guesthouse-agent: {id}: system_powerdown: {error}");
@@ -95,7 +100,9 @@ impl Agent {
         }
         // Exactly one more press, not a loop. It is sent only if this shutdown is still the one
         // the user asked for, and its failure is not worth more than the wait that follows.
-        if let Err(error) = ctrl.powerdown() {
+        if self.may_repeat(id, ticket)
+            && let Err(error) = ctrl.powerdown()
+        {
             eprintln!("guesthouse-agent: {id}: second system_powerdown: {error}");
         }
         let left = config.shutdown_timeout.saturating_sub(config.second_press_after);

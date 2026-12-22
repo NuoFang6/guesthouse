@@ -134,6 +134,8 @@ pub struct App {
     pub closing: Arc<AtomicBool>,
     /// Requests the agent must accept before the UI and transport go away.
     quit_requests: HashSet<u64>,
+    /// The machines whose guest restarts now, which is no new start.
+    restarting: HashSet<String>,
     quit_deadline: Option<Instant>,
     quit_anyway_until: Option<Instant>,
     pub running_count_shared: Arc<AtomicUsize>,
@@ -232,6 +234,7 @@ impl App {
             path_ids: 0,
             closing: Arc::new(AtomicBool::new(false)),
             quit_requests: HashSet::new(),
+            restarting: HashSet::new(),
             quit_deadline: None,
             quit_anyway_until: None,
             running_count_shared,
@@ -718,6 +721,7 @@ impl App {
                 actions::storage::disconnected(self);
                 actions::storage::disc_disconnected(self);
                 self.agent_connected = false;
+                self.restarting.clear();
                 self.agent_error = Some(why.clone());
                 self.push_log(format!("Agent disconnected: {why}"));
             }
@@ -725,10 +729,14 @@ impl App {
                 AgentPacket::State(st) => {
                     let before = self.agent_states.get(&st.machine).cloned();
                     let prev = before.as_ref().map(|s| s.display_state().to_owned());
-                    if !matches!(prev.as_deref(), Some("running" | "paused" | "unresponsive"))
-                        && st.state == "running"
-                        && self.at_login
-                    {
+                    let was_on = matches!(prev.as_deref(), Some("running" | "paused" | "unresponsive"));
+                    let restarted = if was_on && st.state == "starting" {
+                        self.restarting.insert(st.machine.clone());
+                        true
+                    } else {
+                        st.state != "starting" && self.restarting.remove(&st.machine)
+                    };
+                    if !was_on && !restarted && st.state == "running" && self.at_login {
                         self.shell.notify(
                             &format!("started.{}", st.machine),
                             "Machine Started",
@@ -742,6 +750,7 @@ impl App {
                     // Open once as Setup starts, never on a background machine or a progress tick.
                     let show_setup = st.state == "running"
                         && prev.as_deref() != Some("running")
+                        && !restarted
                         && !self.at_login
                         && self.selected.as_deref() == Some(id.as_str())
                         && self.install_states.get(&id).is_some_and(|info| {

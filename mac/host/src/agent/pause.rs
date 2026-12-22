@@ -23,7 +23,7 @@
 use super::{Agent, Status, lock};
 use crate::control;
 use crate::state::{self, Event};
-use crate::vmm;
+use crate::{process, vmm};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -132,7 +132,9 @@ impl Agent {
             return;
         }
         let result = if command == "stop" {
-            match self.stop_guest(id) {
+            // Tried again only while it is the same run: the next one was not asked to stand still.
+            let ctrl = vmm::control_for_socket(&self.control_socket(id));
+            match retry(|| ctrl.stop(), || self.may_repeat(id, ticket)) {
                 Ok(control::Stop::Held) => Ok(()),
                 Ok(control::Stop::Unconfirmed(error)) => {
                     eprintln!("guesthouse-agent: {id}: stop unconfirmed: {error}");
@@ -181,24 +183,34 @@ impl Agent {
         lock(&self.shared.slots).get(id).is_some_and(|slot| slot.ticket == ticket && slot.status().is_alive())
     }
 
+    /// Whether what was asked under `ticket` can be sent again: the VMM it was meant for is there. Another
+    /// client may have started the next one on the same socket while this agent clears up.
+    pub(super) fn may_repeat(&self, id: &str, ticket: u64) -> bool {
+        let pid = lock(&self.shared.slots).get(id).and_then(|slot| slot.pid.clone());
+        self.is_latest(id, ticket) && pid.is_none_or(|pid| process::is_running(&pid))
+    }
+
     pub(super) fn stop_guest(&self, id: &str) -> io::Result<control::Stop> {
         let ctrl = vmm::control_for_socket(&self.control_socket(id));
-        retry(|| ctrl.stop())
+        retry(|| ctrl.stop(), || true)
     }
 
     pub(super) fn continue_guest(&self, id: &str) -> io::Result<()> {
         let ctrl = vmm::control_for_socket(&self.control_socket(id));
-        retry(|| ctrl.cont())
+        retry(|| ctrl.cont(), || true)
     }
 }
 
-fn retry<T>(mut send: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+fn retry<T>(mut send: impl FnMut() -> io::Result<T>, still: impl Fn() -> bool) -> io::Result<T> {
     let mut result = send();
     for _ in 1..TRIES {
         if result.is_ok() {
             break;
         }
         thread::sleep(AGAIN_AFTER);
+        if !still() {
+            break;
+        }
         result = send();
     }
     result
@@ -416,6 +428,16 @@ pub(super) mod tests {
             assert_eq!(heard.recv_timeout(WAIT).unwrap(), "stop");
         }
         wait_for_state(&agent, "running");
+    }
+
+    #[test]
+    fn a_pause_is_not_tried_again_on_the_next_run() {
+        let (_dir, agent, heard) = agent_with(Status::Running, "stop");
+        assert_eq!(ask(&agent, "pause")["ok"], true);
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "stop");
+        // The guest restarted and the machine was started again meanwhile.
+        lock(&agent.shared.slots).get_mut("m").unwrap().ticket += 1;
+        assert!(heard.recv_timeout(AGAIN_AFTER * 3).is_err());
     }
 
     #[test]
@@ -657,6 +679,8 @@ pub(super) mod tests {
 
         let shut_reply = agent.handle(r#"{"v":1,"id":3,"op":"shutdown","machine":"native-vm"}"#);
         assert!(shut_reply.contains(r#""ok":true"#), "{shut_reply}");
-        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "powerdown");
+        // A continue whose answer the agent has not read yet is sent once more first.
+        let next = std::iter::from_fn(|| heard.recv_timeout(WAIT).ok()).find(|op| op != "cont");
+        assert_eq!(next.as_deref(), Some("powerdown"));
     }
 }

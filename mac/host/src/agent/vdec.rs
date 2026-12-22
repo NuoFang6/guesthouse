@@ -96,6 +96,11 @@ impl Agent {
         self.stop_helper(&self.decoder(id, run_dir));
     }
 
+    /// Ends the `guesthouse-vdec` helper tracked for `id`, and leaves the run folder as it is.
+    pub(super) fn end_vdec(&self, id: &str, run_dir: &Path) {
+        self.end_held(&self.decoder(id, run_dir));
+    }
+
     /// Re-attaches to a `guesthouse-vdec` helper of a running machine after an agent restart,
     /// and watches it as one the agent started.
     pub(super) fn adopt_vdec(&self, id: &str, run_dir: &Path) {

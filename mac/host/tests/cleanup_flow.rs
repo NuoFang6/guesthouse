@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
+//! One machine, two agents: `guesthouse-vm` starts a machine while the app's agent still clears up
+//! after its last run. With stand-ins for the VMM, its helpers, the graphics process and the
+//! decoder. What an agent clears up is its own run's, never the processes or files of the next.
+#![cfg(target_os = "macos")]
+
+mod support;
+
+use guesthouse_core::agent::{Agent, Config};
+use guesthouse_core::process::{self, Pid};
+use guesthouse_core::protocol::Response;
+use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(15);
+/// The one machine's id.
+const VM: &str = "vm";
+/// What a run of it has beside its VMM, each by its pid file.
+const BESIDE: [&str; 5] = ["host.pid", "vdec.pid", "audio-helper.pid", "net-helper.pid", "usb-helper.pid"];
+
+/// A decoder that needs a second to end, as one held in the system's decoder does. It makes the
+/// socket file too, which the VMM does for the real one, and goes when the test's folder does.
+const SLOW_DECODER: &str = "#!/bin/sh\n\
+    : > \"$2\"\n\
+    trap 'sleep 1; exit 0' TERM\n\
+    while [ -e \"$0\" ]; do sleep 0.1; done\n";
+
+/// A helper that needs a second to end and takes its socket with it, as the real ones do.
+const SLOW_HELPER: &str = "#!/bin/sh\n\
+    : > \"$1\"\n\
+    trap 'sleep 1; rm -f \"$1\"; exit 0' TERM\n\
+    while [ -e \"$0\" ]; do sleep 0.1; done\n";
+
+struct Support(PathBuf);
+
+impl Drop for Support {
+    fn drop(&mut self) {
+        // A test that failed leaves its processes, and these are only ever its own.
+        for name in BESIDE.into_iter().chain(["machine.pid"]) {
+            if let Some(pid) = process::read_file(&self.run().join(name)) {
+                process::terminate(&pid);
+            }
+        }
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Support {
+    fn new() -> Support {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let name = format!("ghc-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let support = Support(std::env::temp_dir().join(name));
+        let _ = fs::remove_dir_all(&support.0);
+        fs::create_dir_all(support.machine()).unwrap();
+        for file in ["code.fd", "vars.fd", "disk.img"] {
+            fs::write(support.machine().join(file), b"").unwrap();
+        }
+        let json = r#"{"name": "vm", "kind": "windows", "cores": 2, "memory_mb": 512,
+            "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd"}"#;
+        fs::write(support.machine().join("machine.json"), json).unwrap();
+        support
+    }
+
+    fn machine(&self) -> PathBuf {
+        self.0.join("Machines").join(VM)
+    }
+
+    fn run(&self) -> PathBuf {
+        self.0.join("Run").join(VM)
+    }
+
+    fn script(&self, name: &str, body: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn agent(&self) -> Agent {
+        Agent::new(Config {
+            machines: self.0.join("Machines"),
+            qemu: None,
+            native_vmm: Some(support::vmm_binary(&self.0)),
+            rmhost: None,
+            pvg_host: Some(support::graphics_process(&self.0)),
+            share: None,
+            vdec: Some(self.script("guesthouse-vdec", SLOW_DECODER)),
+            install: Default::default(),
+            signed: false,
+            shutdown_timeout: Duration::from_secs(5),
+            second_press_after: Duration::from_secs(2),
+            start_timeout: Duration::from_secs(10),
+        })
+    }
+
+    /// The process `file` in the run folder names, which has to be there.
+    fn named(&self, file: &str) -> Pid {
+        process::read_file(&self.run().join(file)).unwrap_or_else(|| panic!("{file} is gone"))
+    }
+
+    /// A `sleep` of the test's own that `file` in the run folder names.
+    fn sleeper(&self, file: &str) -> Sleeper {
+        fs::create_dir_all(self.run()).unwrap();
+        let child = Command::new("/bin/sleep").arg("600").spawn().unwrap();
+        let pid = process::identify(child.id() as i32).unwrap();
+        process::write_file(&self.run().join(file), &pid).unwrap();
+        Sleeper(child)
+    }
+
+    /// The run that is on has all it was started with.
+    fn assert_whole(&self) {
+        let mut lost = Vec::new();
+        for file in BESIDE.into_iter().chain(["machine.pid"]) {
+            match process::read_file(&self.run().join(file)) {
+                None => lost.push(format!("{file} is gone")),
+                Some(pid) if !process::is_running(&pid) => lost.push(format!("{file}: ended")),
+                Some(_) => {}
+            }
+        }
+        for socket in ["vdec.sock", "audio-sup.sock", "net-sup.sock", "usb-sup.sock", "mic.sock"] {
+            if !self.run().join(socket).exists() {
+                lost.push(format!("{socket} is gone"));
+            }
+        }
+        assert!(lost.is_empty(), "the run lost {lost:?}");
+    }
+}
+
+struct Sleeper(Child);
+
+impl Sleeper {
+    fn runs(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn op(agent: &Agent, op: &str) -> Response {
+    let line = format!(r#"{{"v":1,"id":1,"op":"{op}","machine":"{VM}"}}"#);
+    serde_json::from_str(&agent.handle(&line)).unwrap()
+}
+
+fn state_of(agent: &Agent) -> String {
+    let list: Response = serde_json::from_str(&agent.handle(r#"{"v":1,"id":1,"op":"list"}"#)).unwrap();
+    list.machines.unwrap().into_iter().find(|state| state.machine == VM).unwrap().state
+}
+
+/// The agent is done with the run, however it ended.
+fn ended(agent: &Agent) -> bool {
+    matches!(state_of(agent).as_str(), "off" | "failed")
+}
+
+fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn start(agent: &Agent) {
+    let reply = op(agent, "start");
+    assert!(reply.ok, "{:?}", reply.error);
+    wait_for("the machine to run", || state_of(agent) == "running");
+}
+
+/// Takes the lock a start holds, as another process would.
+fn start_elsewhere(machine: &Path) -> File {
+    let folder = File::open(machine).unwrap();
+    folder.try_lock().unwrap();
+    folder
+}
+
+#[test]
+fn a_start_right_after_a_stop_keeps_its_decoder_and_helpers() {
+    let support = Support::new();
+    let app = support.agent();
+    start(&app);
+    wait_for("the decoder", || support.run().join("vdec.sock").exists());
+    let old: Vec<Pid> = BESIDE.iter().map(|file| support.named(file)).collect();
+    assert!(op(&app, "shutdown").ok);
+    // The VMM is gone and the app's agent waits for the decoder to end.
+    wait_for("the VMM to go", || !support.run().join("machine.pid").exists());
+
+    let cli = support.agent();
+    start(&cli);
+    wait_for("the app's agent to be done with its run", || state_of(&app) == "off");
+    thread::sleep(Duration::from_millis(300));
+    support.assert_whole();
+    for pid in old {
+        assert!(!process::is_running(&pid), "{pid:?} of the first run is left");
+    }
+
+    assert!(op(&cli, "force_off").ok);
+    wait_for("the second run to end", || state_of(&cli) == "off");
+}
+
+#[test]
+fn a_start_right_after_an_adopted_run_ends_keeps_its_helpers() {
+    let support = Support::new();
+    let mut vmm = support.sleeper("machine.pid");
+    let mut helpers =
+        ["audio-helper.pid", "net-helper.pid", "usb-helper.pid"].map(|file| support.sleeper(file));
+    let decoder = Command::new(support.script("guesthouse-vdec", SLOW_DECODER))
+        .arg("--socket")
+        .arg(support.run().join("vdec.sock"))
+        .spawn()
+        .unwrap();
+    let pid = process::identify(decoder.id() as i32).unwrap();
+    process::write_file(&support.run().join("vdec.pid"), &pid).unwrap();
+    let mut decoder = Sleeper(decoder);
+    wait_for("the decoder", || support.run().join("vdec.sock").exists());
+
+    let app = support.agent();
+    vmm.0.kill().unwrap();
+    vmm.0.wait().unwrap();
+    wait_for("the end to be seen", || !support.run().join("machine.pid").exists());
+
+    let cli = support.agent();
+    start(&cli);
+    wait_for("the app's agent to be done with its run", || ended(&app));
+    thread::sleep(Duration::from_millis(300));
+    support.assert_whole();
+    wait_for("the first run's decoder to end", || !decoder.runs());
+    for helper in &mut helpers {
+        wait_for("the first run's helpers to end", || !helper.runs());
+    }
+
+    assert!(op(&cli, "force_off").ok);
+    wait_for("the second run to end", || state_of(&cli) == "off");
+}
+
+#[test]
+fn a_run_whose_folder_was_taken_over_ends_only_its_own_processes() {
+    let support = Support::new();
+    let app = support.agent();
+    start(&app);
+    wait_for("the decoder", || support.run().join("vdec.sock").exists());
+    let own: Vec<Pid> = BESIDE.iter().map(|file| support.named(file)).collect();
+    let vmm = support.named("machine.pid");
+
+    // A start that was faster than the agent, up to where it has written what is its own.
+    let _starting = start_elsewhere(&support.machine());
+    let mut next = BESIDE.map(|file| support.sleeper(file));
+    process::terminate(&vmm);
+    wait_for("the agent to be done with its run", || ended(&app));
+    for (pid, file) in own.iter().zip(BESIDE) {
+        assert!(!process::is_running(pid), "the first run's process of {file} is left");
+    }
+    for (sleeper, file) in next.iter_mut().zip(BESIDE) {
+        assert!(sleeper.runs(), "the next run's process of {file} was ended");
+        assert_eq!(support.named(file).pid, sleeper.0.id() as i32);
+    }
+    assert!(support.run().join("vdec.sock").exists());
+}
+
+#[test]
+fn slow_helpers_of_an_adopted_run_leave_the_next_runs_sockets() {
+    let support = Support::new();
+    let mut vmm = support.sleeper("machine.pid");
+    let script = support.script("slow-helper", SLOW_HELPER);
+    let mut helpers = ["audio", "net", "usb"].map(|name| {
+        let socket = support.run().join(format!("{name}-sup.sock"));
+        let child = Command::new(&script).arg(&socket).spawn().unwrap();
+        let pid = process::identify(child.id() as i32).unwrap();
+        process::write_file(&support.run().join(format!("{name}-helper.pid")), &pid).unwrap();
+        wait_for("the helper", || socket.exists());
+        Sleeper(child)
+    });
+    let app = support.agent();
+    vmm.0.kill().unwrap();
+    vmm.0.wait().unwrap();
+    wait_for("the end to be seen", || !support.run().join("machine.pid").exists());
+    let cli = support.agent();
+    start(&cli);
+    wait_for("the app's agent to be done with its run", || ended(&app));
+    for helper in &mut helpers {
+        wait_for("the first run's helpers to end", || !helper.runs());
+    }
+    thread::sleep(Duration::from_millis(300));
+    support.assert_whole();
+    assert!(op(&cli, "force_off").ok);
+    wait_for("the second run to end", || state_of(&cli) == "off");
+}
+
+#[test]
+fn a_copy_that_deletes_itself_goes_though_another_has_the_lock_as_it_stops() {
+    let support = Support::new();
+    fs::write(support.machine().join("delete-when-stopped"), b"").unwrap();
+    let app = support.agent();
+    start(&app);
+    // As a snapshot or a `guesthouse-vm start` that looks for leftovers has it for a moment.
+    let other = start_elsewhere(&support.machine());
+    process::terminate(&support.named("machine.pid"));
+    thread::sleep(Duration::from_secs(1));
+    assert!(support.machine().exists());
+    drop(other);
+    wait_for("the copy to go", || !support.machine().exists());
+}
+
+#[test]
+fn a_start_that_waited_while_its_machine_was_deleted_is_refused() {
+    let support = Support::new();
+    let clearing_up = start_elsewhere(&support.machine());
+    let agent = support.agent();
+    let reply = thread::scope(|scope| {
+        let start = scope.spawn(|| op(&agent, "start"));
+        thread::sleep(Duration::from_millis(500));
+        fs::remove_dir_all(support.machine()).unwrap();
+        drop(clearing_up);
+        start.join().unwrap()
+    });
+    assert_eq!(reply.error.as_deref(), Some("vm was deleted when it stopped."));
+}
+
+#[test]
+fn an_agent_leaves_a_machine_that_is_being_started_alone() {
+    let support = Support::new();
+    let mut started = BESIDE.map(|file| support.sleeper(file));
+    let starting = start_elsewhere(&support.machine());
+    drop(support.agent());
+    thread::sleep(Duration::from_millis(300));
+    for (sleeper, file) in started.iter_mut().zip(BESIDE) {
+        assert!(sleeper.runs(), "the process of {file} was ended");
+        assert!(support.run().join(file).exists(), "{file} is gone");
+    }
+
+    // With no start under way they are left over from one that failed.
+    drop(starting);
+    drop(support.agent());
+    for sleeper in &mut started {
+        wait_for("what was left to be ended", || !sleeper.runs());
+    }
+}
+
+#[test]
+fn a_start_in_the_background_lasts_until_the_vmm_has_its_helpers() {
+    let support = Support::new();
+    // The VMM writes its own pid file once it is connected, which takes this one a while.
+    let vmm = support::vmm_binary(&support.0);
+    let body = format!("#!/bin/sh\nsleep 1\nexec '{}' \"$@\"\n", vmm.display());
+    let slow = support.script("vmm/slow-vmm", &body);
+    // A copy in a folder of its own: it takes the programs beside it first, and the build folder can
+    // have real ones.
+    let cli = support.0.join("guesthouse-vm");
+    fs::copy(env!("CARGO_BIN_EXE_guesthouse-vm"), &cli).unwrap();
+    let output = Command::new(cli)
+        .args(["start", VM, "--no-wait"])
+        .env("HOME", &support.0)
+        .env("GUESTHOUSE_SUPPORT_DIR", &support.0)
+        .env("GUESTHOUSE_REQUIRE_SUPPORT_DIR", &support.0)
+        .env("GUESTHOUSE_VMM_BIN", slow)
+        .env("GUESTHOUSE_PVG_HOST", support::graphics_process(&support.0))
+        .env("GUESTHOUSE_VDEC", support.script("guesthouse-vdec", SLOW_DECODER))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let own =
+        fs::read_to_string(support.run().join("vmm.pid")).expect("it left before the VMM was connected");
+    assert_eq!(own.trim(), support.named("machine.pid").pid.to_string());
+}

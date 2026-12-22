@@ -95,16 +95,16 @@ pub(crate) fn diagnose_found_exit(found: &FoundProcess, run_dir: &Path) -> Endin
 
 /// What the agent saw of a VMM it found running, to judge its end by.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Found(FoundProcess);
+pub(crate) struct Found(FoundProcess);
 
 impl Found {
     /// What the run folder `run_dir` holds now.
-    pub(super) fn now(run_dir: &Path) -> Found {
+    pub(crate) fn now(run_dir: &Path) -> Found {
         Found(crate::vmm::backend_for_run_dir(run_dir).snapshot_found(run_dir))
     }
 
     /// How the VMM found then ended, by what it left in `run_dir`.
-    pub(super) fn ending(&self, run_dir: &Path) -> Ending {
+    pub(crate) fn ending(&self, run_dir: &Path) -> Ending {
         crate::vmm::backend_for_kind(self.0.kind()).diagnose_found_exit(&self.0, run_dir)
     }
 }

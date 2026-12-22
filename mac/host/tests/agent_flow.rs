@@ -761,6 +761,91 @@ fn a_throwaway_copy_lives_through_its_guests_restart_and_goes_when_it_stops() {
 }
 
 #[test]
+fn a_throwaway_copy_that_cannot_start_again_after_a_restart_goes() {
+    use guesthouse_core::throwaway::DELETE_WHEN_STOPPED;
+    let support = Support::new();
+    support.machine("copy", "plain");
+    let folder = support.0.join("Machines/copy");
+    fs::write(folder.join(DELETE_WHEN_STOPPED), b"waiting\n").unwrap();
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "copy").ok);
+    expect(&events, "copy", "running");
+    fs::write(folder.join("machine.json"), b"no machine").unwrap();
+    guest_restarts(&support, "copy");
+    assert_eq!(expect(&events, "copy", "failed"), ["starting", "failed"]);
+    let deadline = Instant::now() + WAIT;
+    while folder.exists() {
+        assert!(Instant::now() < deadline, "the copy is left");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `guesthouse-vm stop` asks the VMM itself, and the guest restarts instead: the machine runs again.
+#[test]
+fn stopping_from_the_command_line_leaves_a_machine_whose_guest_restarts() {
+    use guesthouse_core::throwaway::{self, DELETE_WHEN_STOPPED};
+    let support = Support::new();
+    support.machine("copy", "deaf");
+    let machines = support.0.join("Machines");
+    throwaway::set_enabled(&machines, "copy", true).unwrap();
+    fs::write(machines.join("copy").join(DELETE_WHEN_STOPPED), b"waiting\n").unwrap();
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "copy").ok);
+    expect(&events, "copy", "running");
+    let stop = std::process::Command::new(env!("CARGO_BIN_EXE_guesthouse-vm"))
+        .args(["stop", "copy"])
+        .env("HOME", &support.0)
+        .env("GUESTHOUSE_SUPPORT_DIR", &support.0)
+        .env("GUESTHOUSE_REQUIRE_SUPPORT_DIR", &support.0)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    while presses(&support, "copy") == 0 {
+        assert!(Instant::now() < deadline, "it was not asked to power off");
+        thread::sleep(Duration::from_millis(10));
+    }
+    guest_restarts(&support, "copy");
+    let output = stop.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && said.contains("was started again"), "{said}");
+    assert_eq!(expect(&events, "copy", "running"), ["starting", "running"]);
+    assert!(machines.join("copy").exists() && support.run_folder("copy").join("machine.pid").exists());
+    assert!(op(&agent, "force_off", "copy").ok);
+    expect(&events, "copy", "off");
+}
+
+#[test]
+fn a_guest_that_restarts_is_started_by_the_agent_that_stays() {
+    let support = Support::new();
+    support.machine("win", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "win").ok);
+    expect(&events, "win", "running");
+    for _ in 0..3 {
+        // As `guesthouse-vm start` has while it starts another machine.
+        let other = Agent::for_one_start(support.config(Some(support::vmm_binary(&support.0))));
+        assert_eq!(state_of(&other, "win").state, "running");
+        guest_restarts(&support, "win");
+        assert_eq!(expect(&events, "win", "running"), ["starting", "running"]);
+        let deadline = Instant::now() + WAIT;
+        while state_of(&other, "win").state != "off" {
+            assert!(Instant::now() < deadline, "{:?}", state_of(&other, "win"));
+            thread::sleep(Duration::from_millis(20));
+        }
+        for file in ["machine.pid", "host.pid", "audio-helper.pid", "net-helper.pid", "usb-helper.pid"] {
+            let pid = guesthouse_core::process::read_file(&support.run_folder("win").join(file));
+            assert!(pid.is_some_and(|pid| guesthouse_core::process::is_running(&pid)), "{file}");
+        }
+    }
+    assert!(op(&agent, "force_off", "win").ok);
+    expect(&events, "win", "off");
+}
+
+#[test]
 fn a_found_machine_whose_guest_restarts_is_started_again() {
     let support = Support::new();
     support.machine("win", "plain");

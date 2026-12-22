@@ -487,7 +487,7 @@ Options:
   --audio-volume <0..255>         Kosm-Audio initial volume (default: 204)
   --audio-muted <0|1>             Kosm-Audio initial mute state (default: 0)
   --audio-capture <0|1>           Enable Kosm-Audio capture ring (default: 0)
-  --console-log <path>            PL011 serial console log file path
+  --console-log <path>            PL011 serial console log file path (appended to, up to 16 MiB)
   --serial-sock <path>            Interactive PL011 Unix stream socket path (0600, getpeereid)
   --vmm-sock <path>               Control Unix socket path (default: <run-dir>/vmm.sock)
   --pid-file <path>               PID file path (default: <run-dir>/vmm.pid)

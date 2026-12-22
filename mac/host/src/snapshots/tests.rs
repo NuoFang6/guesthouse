@@ -195,7 +195,7 @@ fn start_and_stopped_snapshot_exclude_each_other_until_the_pid_is_visible() {
     let starting = lock_stopped(&scratch.machines, &machine).unwrap();
     // Another client reads the settings afresh, as guesthouse-vm does.
     let other = std::thread::scope(|scope| scope.spawn(|| scratch.take("During startup", 1)).join().unwrap());
-    assert!(other.unwrap_err().contains("starting or taking a snapshot"));
+    assert!(other.unwrap_err().contains("starting, stopping or taking a snapshot"));
     assert!(scratch.names().is_empty());
     scratch.mark_running();
     drop(starting);

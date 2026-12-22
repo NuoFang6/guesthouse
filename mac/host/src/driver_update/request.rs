@@ -180,7 +180,7 @@ pub fn prepare(
 }
 
 /// What the guest has said about the request so far: Windows writes into the stick's status file,
-/// Linux on its serial port (the machine's run folder keeps the last start's log).
+/// Linux on its serial port (the machine's run folder keeps the log since the last start, over restarts).
 pub fn guest_said(guest: Guest, machine: &Path, run_folder: &Path, pending: &Pending) -> String {
     if guest == Guest::Windows {
         return crate::install::stick::read_text(&machine.join(STICK_IMAGE), STATUS_FILE).unwrap_or_default();

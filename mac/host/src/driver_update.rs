@@ -49,7 +49,7 @@ pub struct Machine<'a> {
     /// Guesthouse's support folder, which holds `Downloads`.
     pub support: &'a Path,
     pub folder: &'a Path,
-    /// Its run folder, which holds the last start's `serial.log`.
+    /// Its run folder, which holds the `serial.log` since it was last started, over restarts.
     pub run_folder: &'a Path,
 }
 

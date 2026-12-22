@@ -56,6 +56,13 @@ use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long a start or a snapshot waits for the machine's folder lock. Clearing up after a run takes
+/// a few seconds when one of its processes has to be killed.
+const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+const LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// Said of a snapshot the index no longer has, as the Linux host says it.
 const GONE: &str = "That snapshot is gone.";
@@ -286,14 +293,55 @@ pub fn list(machines: &Path, id: &str) -> Result<Vec<Shown>, String> {
 /// guesthouse-vm works without the agent. Lock the stable machine directory:
 /// machine.json is replaced on edits and there may be no snapshots folder yet.
 /// Keep this through the clones or until the new PID is visible to other clients.
+///
+/// An agent that clears up after the last run has it too (`lock_ended`), so it is waited for.
 pub(crate) fn lock_stopped(machines: &Path, machine: &Machine) -> Result<File, String> {
     let dir = File::open(&machine.folder).map_err(|e| format!("Cannot open {}: {e}", machine.folder))?;
-    dir.try_lock().map_err(|e| match e {
-        fs::TryLockError::WouldBlock => format!("{} is starting or taking a snapshot.", machine.name),
-        fs::TryLockError::Error(error) => format!("Cannot lock {}: {error}", machine.folder),
-    })?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    while let Err(problem) = dir.try_lock() {
+        match problem {
+            fs::TryLockError::WouldBlock if Instant::now() < deadline => thread::sleep(LOCK_POLL),
+            fs::TryLockError::WouldBlock => {
+                return Err(format!("{} is starting, stopping or taking a snapshot.", machine.name));
+            }
+            fs::TryLockError::Error(error) => {
+                return Err(format!("Cannot lock {}: {error}", machine.folder));
+            }
+        }
+    }
     refuse_running(machines, machine)?;
+    // The lock outlives the folder: a copy that is deleted when it stops went while this waited.
+    if !Path::new(&machine.folder).exists() {
+        return Err(format!("{} was deleted when it stopped.", machine.name));
+    }
     Ok(dir)
+}
+
+/// The same lock, to clear up after a run whose VMM is gone. `None` when the run folder is not that
+/// run's any more: a start has the lock, or the VMM it started runs.
+pub(crate) fn lock_ended(machines: &Path, id: &str) -> Option<File> {
+    let run_dir = store::run_folder(machines, id);
+    // A machine whose folder is gone can't start, so then the run folder will do.
+    let dir = File::open(machines.join(id)).or_else(|_| File::open(&run_dir)).ok()?;
+    dir.try_lock().ok()?;
+    crate::vmm::live_pid(&run_dir).is_none().then_some(dir)
+}
+
+/// `lock_ended`, waiting for a snapshot or another that clears up. A start is not waited for once
+/// its VMM runs.
+pub(crate) fn wait_ended(machines: &Path, id: &str) -> Option<File> {
+    let run_dir = store::run_folder(machines, id);
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        if let Some(held) = lock_ended(machines, id) {
+            return Some(held);
+        }
+        let over = crate::vmm::live_pid(&run_dir).is_some() || !machines.join(id).exists();
+        if over || Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(LOCK_POLL);
+    }
 }
 
 /// Takes a snapshot of the stopped machine `id` called `name`, at `now` in seconds since 1970, and

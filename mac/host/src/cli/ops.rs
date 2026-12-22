@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Lifecycle, snapshot, cloning, guest-channel, and USB operations for `guesthouse-vm`.
 
-use crate::agent::{Agent, Config, InstallConfig};
+use crate::agent::{Agent, Config, InstallConfig, ending::Found};
 use crate::cli::Problem;
 use crate::cli::args::UsbAction;
 use crate::protocol::{MachineState, Response};
@@ -21,6 +21,10 @@ use std::time::{Duration, Instant};
 const WAIT_POLL: Duration = Duration::from_millis(200);
 const START_WAIT: Duration = Duration::from_secs(40);
 const STOP_WAIT: Duration = Duration::from_secs(60);
+/// How long another process may be at clearing up after the run `stop` ended.
+const CLEAR_UP_WAIT: Duration = Duration::from_secs(10);
+/// How long an agent has to start a machine again whose guest restarted instead of shutting down.
+const START_AGAIN_WAIT: Duration = Duration::from_secs(20);
 
 fn fail(msg: impl Into<String>) -> Problem {
     Problem::Failed(msg.into())
@@ -155,7 +159,7 @@ pub fn start(machines: &Path, machine: &Machine, wait: bool, out: &mut dyn Write
         return Ok(());
     }
 
-    let agent = Agent::new(cli_agent_config(machines));
+    let agent = Agent::for_one_start(cli_agent_config(machines));
     let (tx, rx) = mpsc::channel();
     let _sub = agent.subscribe(tx);
     let reply_line = agent.handle(&req.to_string());
@@ -164,10 +168,10 @@ pub fn start(machines: &Path, machine: &Machine, wait: bool, out: &mut dyn Write
     if !resp.ok {
         return Err(fail(resp.error.unwrap_or_else(|| "Start failed.".to_owned())));
     }
-    let deadline = Instant::now() + if wait { START_WAIT } else { Duration::from_secs(5) };
-    let pid_file = store::run_folder(machines, id).join(crate::agent::PID_FILE);
+    let deadline = Instant::now() + START_WAIT;
+    let run_dir = store::run_folder(machines, id);
     while Instant::now() < deadline {
-        if !wait && process::read_file(&pid_file).is_some_and(|p| process::is_running(&p)) {
+        if !wait && has_its_helpers(&run_dir) {
             writeln!(out, "Starting {} in background.", machine.name)?;
             return Ok(());
         }
@@ -187,12 +191,15 @@ pub fn start(machines: &Path, machine: &Machine, wait: bool, out: &mut dyn Write
             }
         }
     }
-    if wait {
-        Err(fail(format!("Timed out waiting for {} to start.", machine.name)))
-    } else {
-        writeln!(out, "Starting {} in background.", machine.name)?;
-        Ok(())
-    }
+    Err(fail(format!("Timed out waiting for {} to start.", machine.name)))
+}
+
+/// Whether the VMM in `run_dir` can do without the process that started it. A helper it has not
+/// connected to yet ends with that process. It writes its own pid file once it has them all.
+fn has_its_helpers(run_dir: &Path) -> bool {
+    let own = fs::read_to_string(run_dir.join(vmm::NATIVE_PID_FILE)).unwrap_or_default();
+    process::read_file(&run_dir.join(crate::agent::PID_FILE))
+        .is_some_and(|pid| own.trim() == pid.pid.to_string() && process::is_running(&pid))
 }
 
 /// Gracefully shuts down (`shutdown`) or cuts power (`force_off`) on `machine`.
@@ -217,6 +224,7 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
         return Err(fail(format!("{} is not running.", machine.name)));
     };
     let ctrl = vmm::control_for_run_dir(&run_dir);
+    let found = Found::now(&run_dir);
     if force {
         let _ = ctrl.quit();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -232,7 +240,10 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
     let deadline = Instant::now() + STOP_WAIT;
     while Instant::now() < deadline {
         if !process::is_running(&pid) {
-            finish_stopped_cleanup(machines, id, &run_dir, &pid_file);
+            let again = found.ending(&run_dir).restarts && runs_again(&run_dir, START_AGAIN_WAIT);
+            if again || !finish_stopped_cleanup(machines, id, &run_dir, &pid_file, CLEAR_UP_WAIT) {
+                return Err(fail(format!("{} stopped, but was started again.", machine.name)));
+            }
             writeln!(out, "{} stopped.", machine.name)?;
             return Ok(());
         }
@@ -241,13 +252,50 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
     Err(fail(format!("Timed out waiting for {} to stop.", machine.name)))
 }
 
-fn finish_stopped_cleanup(machines: &Path, id: &str, run_dir: &Path, pid_file: &Path) {
+/// Whether an agent starts the machine again within `limit`.
+fn runs_again(run_dir: &Path, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if vmm::live_pid(run_dir).is_some() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Clears up after a run that ended, or waits up to `limit` for the agent that is at it. False when
+/// the machine runs again: then nothing here is the ended run's.
+fn finish_stopped_cleanup(
+    machines: &Path,
+    id: &str,
+    run_dir: &Path,
+    pid_file: &Path,
+    limit: Duration,
+) -> bool {
+    let deadline = Instant::now() + limit;
+    let _held = loop {
+        if let Some(held) = snapshots::lock_ended(machines, id) {
+            break held;
+        }
+        if vmm::live_pid(run_dir).is_some() {
+            return false;
+        }
+        // The agent deletes a throwaway copy as it clears up.
+        if !machines.join(id).exists() || Instant::now() >= deadline {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     let _ = fs::remove_file(pid_file);
     let host_pid_file = run_dir.join("host.pid");
     if process::read_file(&host_pid_file).is_none_or(|p| !process::is_running(&p)) {
         let _ = fs::remove_file(&host_pid_file);
     }
     throwaway::cleanup_after_stop(machines, id, run_dir, true);
+    true
 }
 
 /// Deletes a stopped machine folder (requires `--yes`).
@@ -513,7 +561,28 @@ mod tests {
         fs::write(&pid_file, "999999\n").unwrap();
         fs::write(&host_pid_file, "999999\n").unwrap();
 
-        finish_stopped_cleanup(&machines, "throwaway-vm", &run_dir, &pid_file);
+        let finish = |limit| finish_stopped_cleanup(&machines, "throwaway-vm", &run_dir, &pid_file, limit);
+
+        // An agent clears up already: nothing here is ours then.
+        let busy = fs::File::open(&machine_dir).unwrap();
+        busy.try_lock().unwrap();
+        assert!(finish(Duration::from_millis(100)));
+        assert!(machine_dir.exists() && pid_file.exists() && host_pid_file.exists());
+
+        // The machine runs again.
+        let own = process::identify(std::process::id() as i32).unwrap();
+        process::write_file(&pid_file, &own).unwrap();
+        assert!(!finish(Duration::from_secs(30)));
+        assert!(machine_dir.exists() && pid_file.exists());
+        fs::write(&pid_file, "999999\n").unwrap();
+
+        // The agent is done while this waits for it.
+        let done = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(busy);
+        });
+        assert!(finish(Duration::from_secs(30)));
+        done.join().unwrap();
 
         assert!(!machine_dir.exists(), "delete-when-stopped folder should be removed");
         assert!(!run_dir.exists(), "run folder for deleted throwaway copy should be removed");

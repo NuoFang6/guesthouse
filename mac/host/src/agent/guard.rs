@@ -161,16 +161,17 @@ impl Agent {
     /// machine, with the process's last words, and stops QEMU. If QEMU is gone it was only
     /// following it.
     fn host_ended(&self, id: &str, run: u64, run_dir: &Path) {
-        let qemu = {
-            let slots = lock(&self.shared.slots);
-            let Some(slot) = slots.get(id).filter(|slot| slot.run == run) else {
+        let (qemu, host) = {
+            let mut slots = lock(&self.shared.slots);
+            let Some(slot) = slots.get_mut(id).filter(|slot| slot.run == run) else {
                 return;
             };
             // None: QEMU is not started yet, and the start in progress is the one to say so.
-            slot.pid.clone()
+            (slot.pid.clone(), slot.host.take())
         };
-        let _ = fs::remove_file(run_dir.join(HOST_PID_FILE));
-        self.forget_host(id);
+        if let Some(host) = host {
+            process::remove_file_of(&run_dir.join(HOST_PID_FILE), &host);
+        }
         let Some(qemu) = qemu.filter(process::is_running) else {
             return;
         };
@@ -276,7 +277,7 @@ impl Agent {
         let pid = lock(&self.shared.slots).get_mut(id).and_then(|slot| slot.host.take());
         let Some(pid) = pid else { return };
         end(&pid);
-        let _ = fs::remove_file(self.run_dir_of(id).join(HOST_PID_FILE));
+        process::remove_file_of(&self.run_dir_of(id).join(HOST_PID_FILE), &pid);
     }
 
     fn run_dir_of(&self, id: &str) -> PathBuf {

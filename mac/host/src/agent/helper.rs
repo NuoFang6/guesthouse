@@ -213,12 +213,7 @@ impl Agent {
     /// Ends the one the slot holds and the one the pid file names, each once. The slot's record
     /// begins a new epoch, so the watcher of the one ended does nothing.
     fn end_named(&self, helper: &Helper) {
-        let held = helper.slot.and_then(|of| {
-            let mut slots = lock(&self.shared.slots);
-            let tracked = of(slots.get_mut(&helper.machine)?);
-            tracked.epoch += 1;
-            tracked.pid.take()
-        });
+        let held = self.take_held(helper);
         let named = process::read_file(&helper.path(helper.pid_file));
         let mut ended: Option<Pid> = None;
         for pid in held.into_iter().chain(named) {
@@ -227,6 +222,20 @@ impl Agent {
             }
             ended = Some(pid);
         }
+    }
+
+    /// Ends the one the slot holds and nothing else: the run folder is another run's by now.
+    pub(super) fn end_held(&self, helper: &Helper) {
+        if let Some(pid) = self.take_held(helper) {
+            end(&pid, helper.grace);
+        }
+    }
+
+    fn take_held(&self, helper: &Helper) -> Option<Pid> {
+        let mut slots = lock(&self.shared.slots);
+        let tracked = (helper.slot?)(slots.get_mut(&helper.machine)?);
+        tracked.epoch += 1;
+        tracked.pid.take()
     }
 
     /// Puts `pid` in the slot's record of `helper` as a fresh start: a new epoch, no restarts

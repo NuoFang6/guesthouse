@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 mod adopt;
 mod alpine;
+mod clear_up;
 mod clock;
 mod diagnostics;
 mod disc;
@@ -228,6 +229,8 @@ struct Shared {
     pressure: Mutex<memory_pressure::Controller>,
     debug_power: bool,
     debug_pressure: bool,
+    /// This agent goes as soon as one machine runs (`guesthouse-vm start`): it leaves the others alone.
+    for_one_start: bool,
     /// Each machine's pairing, the shared host-timed one (`pairing.rs`).
     pairing: guesthouse_remote_view_core::session::Sessions,
     subscribers: Mutex<Vec<(u64, Sender<String>)>>,
@@ -269,11 +272,27 @@ impl Agent {
         Self::with_debug_options(config, debug, None)
     }
 
+    /// The agent of a `guesthouse-vm start`, which is gone once that machine runs. The app's agent may
+    /// run beside it, so a machine it only found is not its to start again.
+    pub fn for_one_start(config: Config) -> Agent {
+        Self::with(config, None, None, true)
+    }
+
     fn with_debug_options(config: Config, debug_power: Option<&str>, debug_pressure: Option<&str>) -> Agent {
+        Self::with(config, debug_power, debug_pressure, false)
+    }
+
+    fn with(
+        config: Config,
+        debug_power: Option<&str>,
+        debug_pressure: Option<&str>,
+        for_one_start: bool,
+    ) -> Agent {
         let agent = Agent {
             shared: Arc::new(Shared {
                 debug_power: !config.signed && debug_power == Some("1"),
                 debug_pressure: !config.signed && debug_pressure == Some("1"),
+                for_one_start,
                 config,
                 wake: clock::Wake::new(),
                 slots: Mutex::new(BTreeMap::new()),

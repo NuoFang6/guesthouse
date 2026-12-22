@@ -81,6 +81,13 @@ pub fn read_file(path: &Path) -> Option<Pid> {
     Some(Pid { pid: pid.parse().ok()?, started: started.to_string() })
 }
 
+/// Removes `path` if it still names `pid`: by now it may name the next run's process.
+pub(crate) fn remove_file_of(path: &Path, pid: &Pid) {
+    if read_file(path).as_ref() == Some(pid) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 /// The name of a signal a process can end by, as people look it up (`SIGKILL`).
 pub fn signal_name(signal: i32) -> Option<&'static str> {
     Some(match signal {
