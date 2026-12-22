@@ -1,6 +1,6 @@
 # Third-party pieces
 
-Everything in this repo is under GPL-2.0-or-later, apart from what's listed here.
+Everything in this repo is under the RUXN Personal Use License 1.1 ([LICENSE](LICENSE)), apart from what's listed here and in `REUSE.toml`.
 
 - `shared/answers/data/windows-zones.txt` comes from Unicode's CLDR, under the [Unicode License v3](https://www.unicode.org/license.txt).
 - The card names in `linux/app-core/src/setup/cards.rs` come from the PCI ID repository's `pci.ids`, under the 3-clause BSD licence.
