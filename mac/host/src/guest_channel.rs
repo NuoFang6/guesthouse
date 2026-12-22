@@ -481,6 +481,12 @@ struct Bounded {
     got: Vec<u8>,
 }
 
+/// Whether one of the first lines the guest writes to `stream` is as `is` says, all within `wait`.
+pub(crate) fn any_line(stream: UnixStream, wait: Duration, is: impl Fn(&Value) -> bool) -> bool {
+    let mut port = Bounded { stream, deadline: Instant::now() + wait, got: Vec::new() };
+    (0..Bounded::MAX_STALE_LINES).any(|_| port.line().is_some_and(|line| is(&line)))
+}
+
 impl Bounded {
     const CAP: usize = 64 * 1024;
     const MAX_STALE_LINES: usize = 16;

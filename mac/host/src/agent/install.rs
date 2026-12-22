@@ -140,6 +140,12 @@ impl MachineControl for AgentControl {
         reply.helper_version.ok_or_else(|| "No Guesthouse Tools version was reported.".into())
     }
 
+    fn windows_clipboard(&mut self, _: &str) -> bool {
+        // The helper starts at the sign-in that brought the install here, and looks for its port
+        // every few seconds.
+        crate::clipboard::answers(&self.run_dir.join("clip.sock"), Duration::from_secs(20))
+    }
+
     fn extract(&mut self, image: &Path, names: &[&str], folder: &Path) -> Result<(), String> {
         fs::create_dir_all(folder).map_err(|e| format!("Cannot make {}: {e}", folder.display()))?;
         let output = crate::environment::Child::Tool

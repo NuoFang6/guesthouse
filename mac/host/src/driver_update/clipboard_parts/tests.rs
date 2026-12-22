@@ -122,7 +122,7 @@ fn every_line_the_helpers_entry_can_say_is_one_the_mac_reads() {
     let said =
         results(&script, &[("$Result", "guesthouse: clipboard-helper"), ("$code", "1"), ("$version", "8")]);
     assert_eq!(said.len(), 10, "{said:?}");
-    assert!(said.contains(&"guesthouse: clipboard-helper failed 0xportclosed".to_owned()));
+    assert!(said.contains(&"guesthouse: clipboard-helper failed 0xportclosed-v8".to_owned()));
     for line in said {
         assert!(parse(&line).helper.is_some(), "{line} is read");
     }
@@ -334,4 +334,68 @@ fn osmose_is_replaced_and_runs_only_as_a_signed_in_user() {
     assert!(!install.contains("Start-Process"));
     assert!(helper_script().contains("$task.Principal.RunLevel -ne 'Limited'"));
     assert!(parse("guesthouse: clipboard-helper ok ready-v40").helper.is_none());
+}
+
+#[test]
+fn a_closed_port_is_kept_with_the_version_the_guest_said_or_none() {
+    let dir = scratch("port-version", "windows");
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready-v8"));
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper failed 0xportclosed-v8"));
+    let kept = record(&dir);
+    assert_eq!((kept.helper_version, kept.helper_failed.as_deref()), (8, Some("0xportclosed")));
+    // An entry from before versions went with it: which one it put in is not known.
+    let heard = parse("guesthouse: clipboard-helper failed 0xportclosed");
+    assert_eq!(heard.helper, Some(Said::PortClosed { version: None }));
+    keep_heard(&dir, &heard);
+    assert_eq!(record(&dir).helper_version, 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_entry_says_the_versions_this_app_asks_for_and_only_known_ones_are_read() {
+    let script = helper_script();
+    assert!(script.contains(&format!("$version = {HELPER_WITHOUT_OSMOSE}\n")));
+    assert!(script.contains(&format!("$version = {HELPER_WITH_OSMOSE}\n")));
+    // The closed port is said only once the program, its Run key and Osmose were found in place.
+    assert!(script.find("0xosmose").unwrap() < script.find("0xportclosed").unwrap());
+    let version = |word: &str| match parse(&format!("guesthouse: clipboard-helper {word}")).helper {
+        Some(Said::HelperIn { version, .. }) => Some(version),
+        _ => None,
+    };
+    assert_eq!(version("ok ready"), Some(1));
+    for known in 2..=HELPER_WITH_OSMOSE {
+        assert_eq!(version(&format!("ok ready-v{known}")), Some(known));
+        assert_eq!(version(&format!("ok sign-in-v{known}")), Some(known));
+    }
+    let newer = format!("ok ready-v{}", HELPER_WITH_OSMOSE + 1);
+    for word in ["ok ready-v0", "ok ready-v1", "ok ready-v08", "ok ready-v+8", "ok ready8", &newer] {
+        assert_eq!(version(word), None, "{word}");
+    }
+}
+
+#[test]
+fn a_port_that_opens_later_keeps_the_version_the_guest_said_and_never_this_apps() {
+    let dir = scratch("port-open", "windows");
+    let clipboard = |dir: &Path| wanted(dir, Some(Guest::Windows)).contains(&Part::ClipboardHelper);
+
+    // Nothing recorded: there is no closed port to take back, and nothing is made up.
+    keep_port_open(&dir);
+    assert_eq!(record(&dir), Record::default());
+    assert!(clipboard(&dir));
+
+    // One that did not say its version is in once its port opens, and still to be replaced.
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper failed 0xportclosed"));
+    keep_port_open(&dir);
+    let kept = record(&dir);
+    assert!(kept.helper && kept.helper_failed.is_none());
+    assert_eq!(kept.helper_version, 0, "not known");
+    assert!(clipboard(&dir));
+
+    // One that says it is the newest is not sent again.
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper failed 0xportclosed-v8"));
+    assert!(clipboard(&dir), "not while the port is shut");
+    keep_port_open(&dir);
+    assert_eq!(record(&dir).helper_version, 8);
+    assert!(!clipboard(&dir));
+    let _ = fs::remove_dir_all(&dir);
 }

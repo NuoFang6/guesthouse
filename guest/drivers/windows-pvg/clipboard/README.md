@@ -6,7 +6,7 @@ In a separate Windows application window, press Control-Command-V while the prog
 
 ## Installation
 
-The Mac installer and driver updater concatenate `guesthouse-clipboard.cs`, `port.cs`, and `transfer.cs` in that order into the single `guesthouse-clipboard.cs` on the install stick. The existing PowerShell entry point compiles the combined source with the in-box .NET Framework compiler. All three files are C# 5. The updated helper reports `ready-v8` or `sign-in-v8` (or `v7` without bundled Osmose) through the install entry. A pre-v7 success or a record without a version leaves an upgrade available. The program runs once per signed-in session.
+The Mac installer and driver updater concatenate `guesthouse-clipboard.cs`, `port.cs`, and `transfer.cs` in that order into the single `guesthouse-clipboard.cs` on the install stick. The existing PowerShell entry point compiles the combined source with the in-box .NET Framework compiler. All three files are C# 5. The updated helper reports `ready-v8` or `sign-in-v8` (or `v7` without bundled Osmose) through the install entry, and `0xportclosed-v8` for a helper that is in while its port is still shut. A pre-v7 success or a record without a version leaves an upgrade available. The program runs once per signed-in session.
 
 ## Formats
 
