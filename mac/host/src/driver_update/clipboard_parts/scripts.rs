@@ -4,7 +4,7 @@
 //! exactly one line beginning with its own result line, in the words `clipboard_parts::parse`
 //! reads. Only migration from the old class-wide port policy calls for a restart.
 
-use super::{HELPER_WITH_OSMOSE, HELPER_WITHOUT_OSMOSE, LATER, OK, PORT_CLOSED, READY, SIGN_IN};
+use super::{HELPER_WITH_OSMOSE, HELPER_WITHOUT_OSMOSE, LATER, OK, OLD_POLICY, PORT_CLOSED, READY, SIGN_IN};
 use crate::driver_update::carrier::{CLIPBOARD_HELPER, VIRTIO_SERIAL};
 use crate::install::virtio_win;
 use crate::install::windows::CLIPBOARD_INSTALL_FILE;
@@ -26,6 +26,10 @@ pub(super) const RUN_NAME: &str = "GuesthouseClipboard";
 /// The install script's exit code for a helper that is in but whose port a person's ordinary
 /// rights cannot open, which would leave the clipboard doing nothing.
 pub(super) const PORT_CLOSED_EXIT: u32 = 2;
+
+/// Its exit code for a helper that is in, when the old class-wide port policy could not be looked at
+/// or undone. That says nothing about the helper's own port.
+pub(super) const OLD_POLICY_EXIT: u32 = 4;
 
 const FAILED: &str = "failed";
 
@@ -94,7 +98,7 @@ if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'GHRUN.TXT')) {
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Install | Out-Null
 $code = $LASTEXITCODE
 if ($code -eq 3 -and !$AfterRestart) { "$Result restart ports"; exit 0 }
-if ($code -ne 0 -and $code -ne @PORT_CLOSED_EXIT@) { "$Result @FAILED@ exit-$code"; exit 0 }
+if ($code -notin 0,@PORT_CLOSED_EXIT@,@OLD_POLICY_EXIT@) { "$Result @FAILED@ exit-$code"; exit 0 }
 # The install script's word is not taken alone: the program must be there and named to start.
 $program = Join-Path $env:ProgramFiles '@PROGRAM@'
 if (-not (Test-Path $program)) { "$Result @FAILED@ 0xnoprogram"; exit 0 }
@@ -111,6 +115,7 @@ if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'GuesthouseOsmose.exe')) {
 # In, but a person's helper could not open the port: not in, as far as the Mac is concerned. The
 # version is said all the same, for when the port opens later.
 if ($code -eq @PORT_CLOSED_EXIT@) { "$Result @FAILED@ @PORT_CLOSED@-v$version"; exit 0 }
+if ($code -eq @OLD_POLICY_EXIT@) { "$Result @FAILED@ @OLD_POLICY@-v$version"; exit 0 }
 # Someone signed in before it was named does not have it until they sign in again.
 $signedIn = @(Get-Process -Name explorer -ErrorAction SilentlyContinue).Count -gt 0
 $running = @(Get-Process -Name guesthouse-clipboard -ErrorAction SilentlyContinue).Count -gt 0
@@ -123,6 +128,8 @@ if ($signedIn -and -not $running) { "$Result @OK@ @SIGN_IN@-v$version" } else { 
     .replace("@RUN_NAME@", RUN_NAME)
     .replace("@PORT_CLOSED_EXIT@", &PORT_CLOSED_EXIT.to_string())
     .replace("@PORT_CLOSED@", PORT_CLOSED)
+    .replace("@OLD_POLICY_EXIT@", &OLD_POLICY_EXIT.to_string())
+    .replace("@OLD_POLICY@", OLD_POLICY)
     .replace("@WITHOUT_OSMOSE@", &HELPER_WITHOUT_OSMOSE.to_string())
     .replace("@WITH_OSMOSE@", &HELPER_WITH_OSMOSE.to_string())
     .replace("@OK@", OK)

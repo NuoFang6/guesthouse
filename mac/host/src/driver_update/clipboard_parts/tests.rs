@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
-use super::scripts::{HELPER_PROGRAM, PORT_CLOSED_EXIT, RUN_KEY, RUN_NAME};
+use super::scripts::{HELPER_PROGRAM, OLD_POLICY_EXIT, PORT_CLOSED_EXIT, RUN_KEY, RUN_NAME};
 use super::*;
 use crate::install::windows::{CLIPBOARD_INSTALL_FILE, clipboard_helper_files};
 
@@ -121,7 +121,8 @@ fn every_line_the_helpers_entry_can_say_is_one_the_mac_reads() {
     assert!(!has_placeholder(&script));
     let said =
         results(&script, &[("$Result", "guesthouse: clipboard-helper"), ("$code", "1"), ("$version", "8")]);
-    assert_eq!(said.len(), 10, "{said:?}");
+    assert_eq!(said.len(), 11, "{said:?}");
+    assert!(said.contains(&"guesthouse: clipboard-helper failed 0xoldpolicy-v8".to_owned()));
     assert!(said.contains(&"guesthouse: clipboard-helper failed 0xportclosed-v8".to_owned()));
     for line in said {
         assert!(parse(&line).helper.is_some(), "{line} is read");
@@ -179,6 +180,38 @@ fn the_install_script_opens_the_port_the_machine_has_to_the_people_signed_in_onl
     assert!(install.contains("-ResetPortClassOnly"));
     assert!(helper_script().contains("$code -eq 3 -and !$AfterRestart"));
     assert!(!parse("guesthouse: clipboard-helper restart ports").helper.unwrap().is_final());
+}
+
+#[test]
+fn a_windows_without_the_port_class_has_no_old_policy_and_any_other_error_still_fails() {
+    let reset = clipboard_helper_files()[2].1;
+    let refused = reset.split_once("if (!$read) {").unwrap().1.split_once("$descriptor =").unwrap().0;
+    // setupapi.h: APPLICATION_ERROR_MASK | ERROR_SEVERITY_ERROR | 0x204
+    let no_class = 0x2000_0000_u32 | 0xC000_0000 | 0x204;
+    assert!(refused.contains(&format!("$ERROR_KEY_DOES_NOT_EXIST = 0x{no_class:X}\n")));
+    let passed = "$ERROR_FILE_NOT_FOUND,$ERROR_INVALID_DATA,$ERROR_KEY_DOES_NOT_EXIST) { return }";
+    assert!(refused.find(passed).unwrap() < refused.find("throw").unwrap());
+}
+
+#[test]
+fn a_failed_reset_is_told_apart_from_a_closed_port_and_tried_again() {
+    let install = clipboard_helper_files()[1].1;
+    assert!(install.contains(&format!("if ($reset -notin 0,3) {{ exit {OLD_POLICY_EXIT} }}")));
+    assert!(install.contains(&format!("if ((Grant-Clipboard) -eq $false) {{ exit {PORT_CLOSED_EXIT} }}")));
+    assert!(helper_script().contains(&format!("$code -eq {OLD_POLICY_EXIT}")));
+
+    let dir = scratch("old-policy", "windows");
+    let heard = parse("guesthouse: clipboard-helper failed 0xoldpolicy-v8");
+    assert_eq!(heard.helper, Some(Said::OldPolicy { version: 8 }));
+    keep_heard(&dir, &heard);
+    keep_port_open(&dir);
+    let kept = record(&dir);
+    assert_eq!((kept.helper, kept.helper_version), (true, 8));
+    assert_eq!(kept.helper_failed.as_deref(), Some("0xoldpolicy"), "an open port says nothing of it");
+    assert!(wanted(&dir, Some(Guest::Windows)).contains(&Part::ClipboardHelper));
+    let told = words::failed(Part::ClipboardHelper, "0xoldpolicy");
+    assert!(told.contains("is in") && !told.contains("closed"));
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
