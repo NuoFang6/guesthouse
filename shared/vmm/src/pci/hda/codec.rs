@@ -14,8 +14,8 @@ const SPEAKER: u8 = 3;
 const ADC: u8 = 4;
 const MICROPHONE: u8 = 5;
 
-/// 16-bit samples at 44.1 and 48 kHz.
-const PCM_FORMATS: u32 = (1 << 17) | (1 << 6) | (1 << 5);
+/// 16-bit samples at 48 kHz, which is what the host's end takes. The guest's system converts the rest.
+const PCM_FORMATS: u32 = (1 << 17) | (1 << 6);
 const PLAIN_PCM: u32 = 1;
 const POWER_STATES: u32 = 0xf;
 

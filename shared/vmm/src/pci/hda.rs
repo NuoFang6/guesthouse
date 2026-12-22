@@ -6,12 +6,14 @@
 //! goes to a [`SoundEnd`], and this module knows nothing of the host's sound.
 
 mod codec;
+mod link;
 mod stream;
 #[cfg(test)]
 mod tests;
 
 use self::codec::Codec;
 pub use self::codec::Format;
+pub use self::link::SoundLink;
 use self::stream::Stream;
 use crate::mem::GuestMemory;
 use crate::pci::bus::{BarDef, BarKind, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice};

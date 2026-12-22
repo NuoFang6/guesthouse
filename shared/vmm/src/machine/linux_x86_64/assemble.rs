@@ -255,6 +255,19 @@ pub(crate) fn assemble_q35_platform(
         None
     };
 
+    let sound = match (slot_plan.sound_bdf, &cfg.sound_sock) {
+        (Some(bdf), Some(path)) => {
+            let link = SoundLink::connect(path).map_err(|e| format!("connect --sound-sock: {e}"))?;
+            let intx_intid = GSI_PCIE_INTA + (u32::from(bdf.dev) % 4);
+            let card = HdaConfig { bdf, intx_intid, has_microphone: cfg.sound_microphone };
+            let card = HdaPci::new(&card, Arc::clone(&mem), pci_irqs.for_device(bdf), Arc::new(link));
+            let card = Arc::new(card.map_err(|e| format!("create the sound card: {e}"))?);
+            pci_bus.add_device(card.clone())?;
+            Some(card)
+        }
+        _ => None,
+    };
+
     // 6. Optional Kosm-Bus PCIe hub (`00:<pvg_slot>.1`) with KVM `ioeventfd` doorbell binding.
     let kosm_svc_mask = match cfg.kosm_bus.as_deref() {
         Some(spec) => parse_kosm_bus_services(spec)?,
@@ -662,6 +675,7 @@ pub(crate) fn assemble_q35_platform(
         blk_devices,
         sata_disks,
         xhci,
+        sound,
         ahci,
         kosm_bus,
         net_cards,

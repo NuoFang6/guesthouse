@@ -808,7 +808,7 @@ mod tests {
             "",
         );
         // 402: bare truncated `comm == "guesthouse-kosm"` with unrelated argv[0] and no exe/note -> REJECTED.
-        fake_process(&context, 402, &["/usr/bin/sleep", "audio-helper", "--sock", &audio0], &[], "");
+        fake_process(&context, 402, &["/usr/bin/sleep", "sound-helper", "--sock", &audio0], &[], "");
         fs::write(context.processes.join("402/comm"), "guesthouse-kosm\n").unwrap();
 
         // 403: slot 1 helper must NOT match slot 0 (`.../run` vs `.../run-1`).
@@ -821,7 +821,7 @@ mod tests {
         );
 
         // 404: custom argv[0] WITH kernel-verified `/proc/404/exe -> .../guesthouse-kosm-helper` -> ACCEPTED.
-        fake_process(&context, 404, &["/custom/helper", "audio-helper", "--sock", &audio0], &[], "");
+        fake_process(&context, 404, &["/custom/helper", "sound-helper", "--sock", &audio0], &[], "");
         std::os::unix::fs::symlink(
             "/usr/libexec/guesthouse/guesthouse-kosm-helper",
             context.processes.join("404/exe"),

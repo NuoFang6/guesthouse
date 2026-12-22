@@ -164,9 +164,6 @@ pub const VMBUS_MMIO_SIZE: u64 = WINDOW_SIZE;
 const UBUNTU_INSTALL_CMDLINE: &str = "autoinstall ds=nocloud console=tty0 console=ttyS0,115200";
 const KOSM_FS_TAG: &str = "guesthouse-fs";
 const KOSM_FS_CACHE_MS: u32 = 5000;
-const AUDIO_SAMPLE_RATE: u32 = 48_000;
-const AUDIO_CHANNELS: u16 = 2;
-const AUDIO_VOLUME: u8 = 204;
 const GUEST_SSH_PORT: u16 = 22;
 const SWTPM_BINARY: &str = "swtpm";
 const TASKSET: &str = "taskset";
@@ -256,7 +253,7 @@ impl NativeHelperKind {
     pub fn subcommand(self) -> &'static str {
         match self {
             Self::Net | Self::Bridge => "net-helper",
-            Self::Audio => "audio-helper",
+            Self::Audio => "sound-helper",
             Self::Fs => "fs-supervisor",
             Self::Usb => "usb-helper",
             Self::Nvfwd => "nvfwd",
@@ -269,7 +266,7 @@ impl NativeHelperKind {
         match self {
             Self::Net => "guesthouse-kosm-helper net-helper",
             Self::Bridge => "guesthouse-kosm-helper net-helper --bridge",
-            Self::Audio => "guesthouse-kosm-helper audio-helper",
+            Self::Audio => "guesthouse-kosm-helper sound-helper",
             Self::Fs => "guesthouse-kosm-helper fs-supervisor",
             Self::Usb => "guesthouse-kosm-helper usb-helper",
             Self::Nvfwd => "guesthouse-nvfwd-worker",
@@ -474,7 +471,7 @@ impl NativeVmmLaunchPlan {
             }
             helpers.push(spec);
             if audio_enabled {
-                let spec = build_audio_helper(helper_bin, run_dir, machine.microphone && machine.sound);
+                let spec = build_audio_helper(helper_bin, run_dir, plan, machine);
                 audio_sock = Some(spec.socket.clone());
                 helpers.push(spec);
             }
@@ -678,9 +675,6 @@ impl NativeVmmLaunchPlan {
         if net_enabled && card == Card::KosmNet {
             kosm_services.push("net");
         }
-        if audio_enabled {
-            kosm_services.push("audio");
-        }
         push("--kosm-bus", kosm_services.join("+"));
 
         if let Some(share_path) = plan.share.as_deref() {
@@ -696,15 +690,9 @@ impl NativeVmmLaunchPlan {
             push("--fs-quarantine", "0".to_owned());
             push("--fs-cache-ms", KOSM_FS_CACHE_MS.to_string());
         }
-        if audio_enabled {
-            push("--audio-rate", AUDIO_SAMPLE_RATE.to_string());
-            push("--audio-channels", AUDIO_CHANNELS.to_string());
-            push("--audio-volume", AUDIO_VOLUME.to_string());
-            push("--audio-muted", "0".to_owned());
-            push("--audio-capture", bool01(machine.microphone && machine.sound));
-            if let Some(ref sock) = audio_sock {
-                push("--audio-helper-sock", sock.display().to_string());
-            }
+        if let Some(sock) = &audio_sock {
+            push("--sound-sock", sock.display().to_string());
+            push("--sound-microphone", bool01(machine.microphone && machine.sound));
         }
 
         // xHCI 1.1 + out-of-process USB passthrough helper. Every guest gets the controller, for its

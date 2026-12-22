@@ -236,6 +236,13 @@ impl MachineConfig {
                 "--audio-helper-sock" => {
                     cfg.audio_helper_sock = Some(PathBuf::from(next_val("--audio-helper-sock", &mut iter)?));
                 }
+                "--sound-sock" => {
+                    cfg.sound_sock = Some(PathBuf::from(next_val("--sound-sock", &mut iter)?));
+                }
+                "--sound-microphone" => {
+                    let v = next_val("--sound-microphone", &mut iter)?;
+                    cfg.sound_microphone = parse_bool_flag("--sound-microphone", &v)?;
+                }
                 "--net-helper-sock" => {
                     cfg.net_helper_sock = Some(PathBuf::from(next_val("--net-helper-sock", &mut iter)?));
                 }

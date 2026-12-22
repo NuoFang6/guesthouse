@@ -65,7 +65,7 @@ fn native_windows_gpupv_launch_hands_sealed_memfds_and_starts_helpers_and_daemon
     assert!(args.contains("--gpupv-global-sock\n"), "{args}");
     assert!(args.contains("--gpupv-vgpu-sock\n"), "{args}");
     assert!(args.contains("--net-helper-sock\n"), "{args}");
-    assert!(args.contains("--audio-helper-sock\n"), "{args}");
+    assert!(args.contains("--sound-sock\n"), "{args}");
     assert!(args.contains("--usb-helper-sock\n"), "{args}");
     // The daemon started first and has `frames.sock`, and a VMM given it too would not start.
     let has_socket = |name: &str| args.lines().any(|word| word.ends_with(&format!("/{name}")));
@@ -152,7 +152,7 @@ fn native_plain_launch_answers_via_vmm_sock_and_early_helper_failure_cleans_up()
         virgl_worker: None,
     };
     let err = LocalHost::new(&context).start_with_resolution(&plan, &machine, None, Some(bins)).unwrap_err();
-    assert!(err.0.contains("audio-helper") && err.0.contains("exited early"), "{err}");
+    assert!(err.0.contains("sound-helper") && err.0.contains("exited early"), "{err}");
     let left = left_running(&first_pid);
     end_pretend_program(&first_pid);
     assert_eq!(left, None, "earlier helper must be terminated when a later helper fails");
@@ -228,7 +228,7 @@ fn native_launch_clears_env_writes_private_forwards_and_protects_symlinked_logs(
     let helper_pids = scratch.path("env-helper-pids");
 
     let helper_script = format!(
-        "#!/bin/sh\necho $$ >> {}\nif [ \"$1\" = net-helper ]; then env > {}; fi\nif [ \"$1\" = audio-helper ]; then env > {}; fi\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\necho 'helper-log-line'\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+        "#!/bin/sh\necho $$ >> {}\nif [ \"$1\" = net-helper ]; then env > {}; fi\nif [ \"$1\" = sound-helper ]; then env > {}; fi\nsock=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--socket' ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n[ -n \"$sock\" ] && touch \"$sock\"\necho 'helper-log-line'\nexec sleep {PRETEND_LIFE_SECONDS}\n",
         helper_pids.display(),
         net_env.display(),
         audio_env.display()
@@ -301,17 +301,17 @@ fn native_launch_clears_env_writes_private_forwards_and_protects_symlinked_logs(
         !net_env_text.contains("GUESTHOUSE_JAIL="),
         "net-helper inherited GUESTHOUSE_JAIL: {net_env_text}"
     );
-    assert!(!audio_env_text.contains("HOME="), "audio-helper inherited parent env: {audio_env_text}");
+    assert!(!audio_env_text.contains("HOME="), "sound-helper inherited parent env: {audio_env_text}");
     assert!(
         !audio_env_text.contains("GUESTHOUSE_JAIL="),
-        "audio-helper inherited GUESTHOUSE_JAIL: {audio_env_text}"
+        "sound-helper inherited GUESTHOUSE_JAIL: {audio_env_text}"
     );
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
         && !xdg.is_empty()
     {
         assert!(
             audio_env_text.contains(&format!("XDG_RUNTIME_DIR={xdg}")),
-            "audio-helper should receive allowlisted XDG_RUNTIME_DIR: {audio_env_text}"
+            "sound-helper should receive allowlisted XDG_RUNTIME_DIR: {audio_env_text}"
         );
         assert!(
             !net_env_text.contains("XDG_RUNTIME_DIR="),

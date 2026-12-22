@@ -296,6 +296,10 @@ pub struct MachineConfig {
     pub fs_bin: Option<PathBuf>,
     pub fs_supervisor_sock: Option<PathBuf>,
     pub audio_helper_sock: Option<PathBuf>,
+    /// The socket of `sound-helper`. With it the machine has an HD Audio card.
+    pub sound_sock: Option<PathBuf>,
+    /// Whether that card has a microphone (`--sound-microphone 1`).
+    pub sound_microphone: bool,
     pub net_helper_sock: Option<PathBuf>,
     /// NetHelper socket of a second card, the private link to the host beside a first one on a bridge.
     pub link_net_helper_sock: Option<PathBuf>,
@@ -431,6 +435,8 @@ impl Default for MachineConfig {
             fs_path: None,
             fs_bin: None,
             fs_supervisor_sock: None,
+            sound_sock: None,
+            sound_microphone: false,
             audio_helper_sock: None,
             net_helper_sock: None,
             link_net_helper_sock: None,

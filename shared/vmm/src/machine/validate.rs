@@ -316,12 +316,19 @@ impl MachineConfig {
             ("--serial-sock", &self.serial_sock),
             ("--fs-supervisor-sock", &self.fs_supervisor_sock),
             ("--audio-helper-sock", &self.audio_helper_sock),
+            ("--sound-sock", &self.sound_sock),
             ("--net-helper-sock", &self.net_helper_sock),
             ("--camera-sock", &self.camera_sock),
         ] {
             if path.as_ref().is_some_and(|path| path.as_os_str().is_empty()) {
                 return Err(format!("{flag} path must not be empty"));
             }
+        }
+        if self.sound_microphone && self.sound_sock.is_none() {
+            return Err("--sound-microphone 1 requires --sound-sock <path>".to_string());
+        }
+        if self.sound_sock.is_some() && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err("--sound-sock is for x86_64 Linux hosts only".to_string());
         }
         self.virtio_serial.validate()?;
         match (&self.link_net_helper_sock, self.link_net_mac) {

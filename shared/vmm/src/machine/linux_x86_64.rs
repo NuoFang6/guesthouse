@@ -51,8 +51,9 @@ use crate::mmio::MmioRouter;
 use crate::pci::{
     AhciConfig, AhciPci, GPUPV_RENDER_DEFAULT_DEVICE_ID, GPUPV_RENDER_DEFAULT_HOSTCAPS,
     GPUPV_RENDER_DEFAULT_LUID, GPUPV_RENDER_DEFAULT_VENDOR_ID, GPUPV_RENDER_DEFAULT_VERSION,
-    GpupvRenderConfig, GpupvRenderPci, KosmBusPci, KosmBusPciConfig, NvfwdProxyConfig, NvfwdProxyPci,
-    NvmePci, NvmePciConfig, PciBdf, PciBus, PciDummyFunc0, XhciConfig, XhciPci, parse_kosm_bus_services,
+    GpupvRenderConfig, GpupvRenderPci, HdaConfig, HdaPci, KosmBusPci, KosmBusPciConfig, NvfwdProxyConfig,
+    NvfwdProxyPci, NvmePci, NvmePciConfig, PciBdf, PciBus, PciDummyFunc0, SoundLink, XhciConfig, XhciPci,
+    parse_kosm_bus_services,
 };
 use crate::pio::{PioDevice, PioRouter};
 use crate::psci::ExitReason;
@@ -184,6 +185,7 @@ pub(crate) struct AssembledQ35Platform {
     /// Each SATA disk's controller.
     pub(crate) sata_disks: Vec<Arc<AhciPci>>,
     pub(crate) xhci: Option<Arc<XhciPci>>,
+    pub(crate) sound: Option<Arc<HdaPci>>,
     pub(crate) ahci: Option<Arc<AhciPci>>,
     pub(crate) kosm_bus: Option<Arc<KosmBusPci>>,
     pub(crate) net_cards: Vec<Arc<HelperNetCard>>,
@@ -798,6 +800,7 @@ impl Machine {
             sata_disks: platform.sata_disks.clone(),
             ahci: platform.ahci.clone(),
             xhci: platform.xhci.clone(),
+            sound: platform.sound.clone(),
             usb_helper: usb_helper.clone(),
             kosm_bus: platform.kosm_bus.clone(),
             timesync: platform.timesync.clone(),

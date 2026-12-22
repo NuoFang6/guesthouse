@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 
 const USAGE: &str = "\
-Usage: guesthouse-kosm-helper <fs-supervisor|audio-helper|net-helper|usb-helper|swtpm-jail> [OPTIONS]
+Usage: guesthouse-kosm-helper <fs-supervisor|audio-helper|sound-helper|net-helper|usb-helper|swtpm-jail> [OPTIONS]
 
 Subcommands:
   fs-supervisor  --sock|--socket <path> --share-path|--share <path> [--fsd-bin <path>]
@@ -26,6 +26,8 @@ Subcommands:
   audio-helper   --sock|--socket <path> [--mic-sock <path>] [--rate|--sample-rate <hz>]
                  [--channels <1|2>] [--volume <0..255>] [--muted <0|1>] [--capture <0|1>]
                  [--require-sandbox <0|1>] [--detached|--no-pdeathsig]
+  sound-helper   --sock|--socket <path> [--name <machine>] [--sink <device>]
+                 [--capture <0|1>] [--require-sandbox <0|1>] [--detached|--no-pdeathsig]
   net-helper     --sock|--socket <path> [--mac <xx:xx:xx:xx:xx:xx>] [--queues <1..4>]
                  [--mtu <bytes>] [--host-loopback <0|1>]
                  [--bridge|--bridge-interface <ifname>] [--tap-fd <fd>]
@@ -377,6 +379,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         "fs-supervisor" => run_fs_supervisor(initial_ppid, &args[1..]),
         "audio-helper" => run_audio_helper(initial_ppid, &args[1..]),
+        "sound-helper" => run_sound_helper(initial_ppid, &args[1..]),
         "net-helper" => run_net_helper(initial_ppid, &args[1..]),
         "usb-helper" => run_usb_helper(initial_ppid, &args[1..]),
         "swtpm-jail" => run_swtpm_jail(initial_ppid, &args[1..]),
@@ -641,6 +644,69 @@ fn run_audio_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), St
     let stop = bound.stop_handle();
     let _sig = sig_pipe.start_relay(move || stop.stop())?;
     bound.run().map_err(|e| format!("run audio-helper: {e}"))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SoundHelperArgs {
+    socket_path: PathBuf,
+    name: String,
+    sink: Option<String>,
+    has_microphone: bool,
+    skips_sandbox: bool,
+    detached: bool,
+}
+
+fn parse_sound_helper_args(args: &[String]) -> Result<SoundHelperArgs, String> {
+    let mut found = SoundHelperArgs::default();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--sock" | "--socket" => found.socket_path = PathBuf::from(next_val(arg, &mut it)?),
+            "--name" => found.name = next_val(arg, &mut it)?.to_owned(),
+            "--sink" => found.sink = Some(next_val(arg, &mut it)?.to_owned()),
+            "--capture" => found.has_microphone = parse_bool(arg, next_val(arg, &mut it)?)?,
+            "--require-sandbox" => found.skips_sandbox = !parse_bool(arg, next_val(arg, &mut it)?)?,
+            "--detached" | "--no-pdeathsig" => found.detached = true,
+            other => return Err(format!("sound-helper: unknown flag '{other}'")),
+        }
+    }
+    if found.socket_path.as_os_str().is_empty() {
+        return Err("sound-helper requires --sock/--socket <path>".to_owned());
+    }
+    Ok(found)
+}
+
+/// The VMM's sound card on the host's PipeWire. A PC where that can't be reached has a guest without sound,
+/// not one that doesn't start.
+fn run_sound_helper(initial_ppid: libc::pid_t, args: &[String]) -> Result<(), String> {
+    let args = parse_sound_helper_args(args)?;
+    if !args.detached && !arm_parent_death_signal(initial_ppid)? {
+        return Ok(());
+    }
+    let lines = match super::pipewire::connect(&args.name, args.sink.as_deref(), args.has_microphone) {
+        Ok(lines) => Some(lines),
+        Err(why) => {
+            eprintln!("guesthouse-kosm-helper sound-helper: no sound: {why}");
+            None
+        }
+    };
+    let listener = super::sound::listen(&canonicalize_parent(args.socket_path))
+        .map_err(|e| format!("bind sound-helper: {e}"))?;
+
+    if should_jail("sound-helper", !args.skips_sandbox, 4) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let plan = guesthouse_jail::Plan { paths: Vec::new(), network: guesthouse_jail::Network::none() };
+            // For every thread, PipeWire's too. It has no call that opens a file or makes a socket.
+            let filter = guesthouse_jail::filters::kosm_audio_helper();
+            apply_landlock_and_seccomp("sound-helper", 4, &plan, &filter)?;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            fail_unsupported_arch("sound-helper")?;
+        }
+    }
+    super::sound::run(&listener, lines).map_err(|e| format!("run sound-helper: {e}"))
 }
 
 #[cfg(target_arch = "x86_64")]

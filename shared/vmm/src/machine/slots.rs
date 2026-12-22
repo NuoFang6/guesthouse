@@ -23,6 +23,8 @@ pub(crate) struct PciSlotPlan {
     pub link_net_bdf: Option<PciBdf>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub virtio_serial_bdf: Option<PciBdf>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub sound_bdf: Option<PciBdf>,
     pub pvg_slot: u8,
 }
 
@@ -31,6 +33,9 @@ const LINK_NET_SLOT: u8 = 0x1e;
 
 /// Allocated after that one, in the slot of the controller QEMU gives Windows.
 const VIRTIO_SERIAL_SLOT: u8 = 0x1d;
+
+/// And the sound card's after that, where such a chipset has its own.
+const SOUND_SLOT: u8 = 0x1b;
 
 impl PciSlotPlan {
     /// Compute deterministic non-overlapping bus 0 slots for `cfg`, reserving slot `0` for the
@@ -130,6 +135,8 @@ impl PciSlotPlan {
         let serial = cfg.virtio_serial.enabled();
         let virtio_serial_bdf =
             serial.then(|| alloc_preferred(&mut used_mask, VIRTIO_SERIAL_SLOT)).transpose()?;
+        let sound_bdf =
+            cfg.sound_sock.is_some().then(|| alloc_preferred(&mut used_mask, SOUND_SLOT)).transpose()?;
 
         Ok(Self {
             net_bdf,
@@ -145,6 +152,7 @@ impl PciSlotPlan {
             xhci_bdf,
             link_net_bdf,
             virtio_serial_bdf,
+            sound_bdf,
             pvg_slot: cfg.pvg_slot,
         })
     }

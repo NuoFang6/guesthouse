@@ -27,7 +27,7 @@ pub use gpupv::{
     GPUPV_RENDER_DEFAULT_DEVICE_ID, GPUPV_RENDER_DEFAULT_HOSTCAPS, GPUPV_RENDER_DEFAULT_LUID,
     GPUPV_RENDER_DEFAULT_VENDOR_ID, GPUPV_RENDER_DEFAULT_VERSION, GpupvRenderConfig, GpupvRenderPci,
 };
-pub use hda::{HdaConfig, HdaPci, SoundEnd};
+pub use hda::{HdaConfig, HdaPci, SoundEnd, SoundLink};
 pub use kosm_bus::{KosmBusPci, KosmBusPciConfig, parse_kosm_bus_services, parse_service_mask};
 pub use msix::MsixState;
 #[cfg(target_os = "linux")]
