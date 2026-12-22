@@ -474,6 +474,37 @@ fn a_start_does_not_wait_for_a_snapshot_without_end() {
 }
 
 #[test]
+fn a_start_in_the_background_tells_of_a_vmm_that_ends_at_once() {
+    let support = Support::new();
+    // It gets as far as its own pid file, which says that it has all its helpers.
+    support::vmm_binary(&support.0);
+    let body = "#!/bin/sh\necho $$ > vmm.pid\nsleep 0.3\nrm vmm.pid\necho 'vmm: no memory' >&2\nexit 1\n";
+    let bad = support.script("vmm/bad-vmm", body);
+    let output = start_in_background(&support, &bad);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(said.contains("Could not start vm: vmm: no memory"), "{said}");
+}
+
+/// `guesthouse-vm start --no-wait` with the VMM `vmm` and no agent.
+fn start_in_background(support: &Support, vmm: &Path) -> std::process::Output {
+    // A copy in a folder of its own: it takes the programs beside it first, and the build folder can
+    // have real ones.
+    let cli = support.0.join("guesthouse-vm");
+    fs::copy(env!("CARGO_BIN_EXE_guesthouse-vm"), &cli).unwrap();
+    Command::new(cli)
+        .args(["start", VM, "--no-wait"])
+        .env("HOME", &support.0)
+        .env("GUESTHOUSE_SUPPORT_DIR", &support.0)
+        .env("GUESTHOUSE_REQUIRE_SUPPORT_DIR", &support.0)
+        .env("GUESTHOUSE_VMM_BIN", vmm)
+        .env("GUESTHOUSE_PVG_HOST", support::graphics_process(&support.0))
+        .env("GUESTHOUSE_VDEC", support.script("guesthouse-vdec", SLOW_DECODER))
+        .output()
+        .unwrap()
+}
+
+#[test]
 fn a_start_in_the_background_lasts_until_the_vmm_has_its_helpers() {
     let support = Support::new();
     // The VMM writes its own pid file once it is connected, which takes this one a while.

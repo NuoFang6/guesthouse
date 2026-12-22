@@ -23,6 +23,9 @@ const START_WAIT: Duration = Duration::from_secs(40);
 const STOP_WAIT: Duration = Duration::from_secs(60);
 /// How long another process may be at clearing up after the run `stop` ended.
 const CLEAR_UP_WAIT: Duration = Duration::from_secs(10);
+/// A VMM that cannot run its machine can end a moment after it has its helpers. A start that nobody
+/// waits for looks for this long.
+const EARLY_END: Duration = Duration::from_millis(500);
 /// How long an agent has to start a machine again whose guest restarted instead of shutting down.
 const START_AGAIN_WAIT: Duration = Duration::from_secs(20);
 
@@ -170,8 +173,12 @@ pub fn start(machines: &Path, machine: &Machine, wait: bool, out: &mut dyn Write
     }
     let deadline = Instant::now() + START_WAIT;
     let run_dir = store::run_folder(machines, id);
+    let mut up_since = None;
     while Instant::now() < deadline {
-        if !wait && has_its_helpers(&run_dir) {
+        if !wait
+            && has_its_helpers(&run_dir)
+            && up_since.get_or_insert_with(Instant::now).elapsed() >= EARLY_END
+        {
             writeln!(out, "Starting {} in background.", machine.name)?;
             return Ok(());
         }
