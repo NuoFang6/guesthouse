@@ -8,6 +8,8 @@ mod ring;
 pub mod synic;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use tests::check_resampled_offers;
 pub mod timesync;
 
 use std::collections::VecDeque;

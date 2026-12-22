@@ -7,6 +7,8 @@ mod guest_buffers;
 
 use super::proto::{le16, le32, le64};
 use super::*;
+#[cfg(target_os = "linux")]
+pub(crate) use connection::check_resampled_offers;
 use std::os::fd::RawFd;
 #[cfg(target_os = "linux")]
 use std::{fs::File, io::Write, os::fd::AsRawFd};

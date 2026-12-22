@@ -350,6 +350,27 @@ fn perf_01_nvme_flush_waits_for_prior_writes_without_blocking_concurrent_reads()
     h.nvme.shutdown();
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn the_end_of_the_machine_waits_for_a_slow_disk_and_not_for_a_dead_one() {
+    let backend = Arc::new(FlushLinearizabilityBackend::new());
+    let mut h = NvmeTestHarness::with_backend(4, Arc::clone(&backend) as Arc<dyn BlockBackend>);
+    h.enable_controller(0);
+    create_io_q1(&mut h, 64);
+    h.write_sqe(IO_SQ1_GPA, 0, IO_FLUSH, 200, 1, 0, 0, 0, 0, 0, 0);
+    h.reg_write(REG_DOORBELL_BASE + 8, 4, 1);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !backend.flush_entered.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "the disk was not asked");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let nvme = Arc::clone(&h.nvme);
+    crate::storage::last_saves::tests::a_dead_disk_is_given_up_and_a_slow_one_is_saved(
+        move || nvme.shutdown(),
+        || backend.unblock_flush(),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 3. PERF-05: NVMe Interrupt Coalescing (`THR`, `CD`, QD1 Immediate)
 // ---------------------------------------------------------------------------

@@ -20,6 +20,7 @@ const DEFAULT_WINDOWS_PVG_SLOT: u8 = 0x06;
 pub enum CliParseOutcome {
     Version,
     Help,
+    ProbeKvm { json: bool },
     Run(Box<MachineConfig>),
 }
 
@@ -49,6 +50,8 @@ impl MachineConfig {
             match arg.as_str() {
                 "--version" | "-V" => return Ok(CliParseOutcome::Version),
                 "--help" | "-h" => return Ok(CliParseOutcome::Help),
+                "--probe-kvm" => return Ok(CliParseOutcome::ProbeKvm { json: false }),
+                "--probe-kvm-json" => return Ok(CliParseOutcome::ProbeKvm { json: true }),
                 "--guest" => {
                     let v = next_val("--guest", &mut iter)?;
                     guest_opt = Some(GuestOs::parse(&v)?);
@@ -552,6 +555,8 @@ Usage: guesthouse-vmm [OPTIONS]
 Options:
   --version, -V                   Print guesthouse-vmm version and exit
   --help, -h                      Print this usage message and exit
+  --probe-kvm                     Probe host KVM/EL2/IPA/GICv3-ITS/SMCCC/Landlock caps (Markdown)
+  --probe-kvm-json                Probe host KVM/EL2/IPA/GICv3-ITS/SMCCC/Landlock caps (JSON)
   --guest <linux|windows>         Guest OS profile controlling ACPI/NVMe/pvg-slot defaults (default: linux)
   --acpi <0|1>                    Expose ARM64 ACPI 6.4+ tables + ACPI GED (default: 0 Linux, 1 Windows)
   --smbios <0|1>                  Expose SMBIOS 3.0 tables via fw_cfg (default: 1)

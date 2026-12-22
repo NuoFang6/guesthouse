@@ -4,6 +4,8 @@
 
 pub mod balloon;
 pub mod blk;
+#[cfg(target_os = "linux")]
+pub mod gpu;
 pub mod net;
 pub mod pci;
 pub mod queue;
@@ -13,6 +15,8 @@ pub mod serial;
 
 pub use balloon::VirtioBalloonDevice;
 pub use blk::{BlockBackend, BlockFlushMode, FileBlockBackend, VirtioBlkDevice};
+#[cfg(target_os = "linux")]
+pub use gpu::{VirtioGpuConfig, VirtioGpuDevice};
 #[cfg(target_os = "linux")]
 pub use net::HelperNetCard;
 pub use net::HostFwd;

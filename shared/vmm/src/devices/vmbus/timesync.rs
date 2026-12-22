@@ -413,6 +413,50 @@ mod tests {
         data
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v4_reference_ticks_advance_with_guest_time_and_freeze_across_pause() {
+        use crate::hypervisor::kvm::ClockOffsetTracker;
+        use std::sync::atomic::AtomicU64;
+
+        struct GuestClock {
+            host_ns: AtomicU64,
+            tracker: ClockOffsetTracker,
+        }
+
+        impl VmClock for GuestClock {
+            fn pause_clock(&self) -> Result<u64, VmmError> {
+                let guest = self.guest_time_ns();
+                self.tracker.record_pause(guest, self.host_ns.load(Ordering::Relaxed));
+                Ok(guest)
+            }
+            fn resume_clock(&self, guest: u64) -> Result<(), VmmError> {
+                self.tracker.record_resume(guest, self.host_ns.load(Ordering::Relaxed));
+                Ok(())
+            }
+            fn clock_offset(&self) -> u64 {
+                self.tracker.clock_offset()
+            }
+            fn guest_time_ns(&self) -> u64 {
+                self.tracker.guest_time_ns(self.host_ns.load(Ordering::Relaxed))
+            }
+        }
+
+        let clock = GuestClock { host_ns: AtomicU64::new(1_099), tracker: ClockOffsetTracker::new(1_000) };
+        let versions = Versions { layout: Layout::Packed, frame: 3, message: 4 };
+        let ticks = || le64(&versions.time(&clock, SAMPLE), 28 + 8);
+        assert_eq!(ticks(), 0);
+        clock.host_ns.store(1_300, Ordering::Relaxed);
+        assert_eq!(ticks(), 3);
+        let paused = clock.pause_clock().unwrap();
+        clock.host_ns.store(20_000, Ordering::Relaxed);
+        assert_eq!(ticks(), 3);
+        clock.resume_clock(paused).unwrap();
+        assert_eq!(ticks(), 3);
+        clock.host_ns.store(20_700, Ordering::Relaxed);
+        assert_eq!(ticks(), 10);
+    }
+
     #[test]
     fn notification_yields_after_one_batch_and_worker_finishes_without_a_second_kick() {
         let (send, receive) = mpsc::channel();

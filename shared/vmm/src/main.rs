@@ -68,12 +68,27 @@ fn main() -> ExitCode {
             println!("guesthouse-vmm {}\n\n{CLI_USAGE}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        CliParseOutcome::ProbeKvm { json } => match guesthouse_vmm::probe::run_probe_cli(json) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("guesthouse-vmm: --probe-kvm failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
         CliParseOutcome::Run(cfg) => {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             {
                 exit_code_for_outcome(guesthouse_vmm::Machine::run(*cfg))
             }
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            #[cfg(target_os = "linux")]
+            {
+                let _ = cfg;
+                exit_code_for_outcome(Err("this build can't run a machine on Linux yet".into()))
+            }
+            #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux")))]
             {
                 let _ = cfg;
                 exit_code_for_outcome(Err("unsupported host platform/architecture for guesthouse-vmm".into()))
