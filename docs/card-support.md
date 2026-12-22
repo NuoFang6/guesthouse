@@ -31,6 +31,29 @@ Clock locking uses a privileged helper installed at `/usr/local/libexec/guesthou
 |---|---|---|
 | RTX 3080 Ti | 100W | 17W |
 
+#### Hardware Video on the 40 Series
+
+Windows guests on a Linux host get the card's first decoder, its first two encoders and its optical flow engine. Chips with one encoder give the guest one.
+
+This has not run on a real card in its present form. It has run on the pretend cards the tests use. A tester ran an earlier build of it on an RTX 4080 (AD103, two encoders). Video has not been tried on any other 40 series chip.
+
+| On the RTX 4080, with the earlier build | Result |
+|---|---|
+| NVENC with H.264, HEVC and AV1 | Works |
+| Decoding H.264, HEVC and AV1 | Works |
+| Vulkan Video | Works |
+| Direct3D 12 encoders, without B pictures | Works |
+| Media Foundation | Works |
+
+Nobody has run these yet:
+
+- A 40 series chip with one encoder.
+- B pictures in Direct3D 12 encoding on this series.
+- Copies a program sends to Vulkan's video queues.
+- Real optical flow jobs.
+
+If you have an RTX 40 card, run the [card check](../tools/card-check/README.md) first. It tries a channel on each of these engines.
+
 ### NVIDIA Compatibility
 
 | API / Feature | Status |
@@ -42,7 +65,7 @@ Clock locking uses a privileged helper installed at `/usr/local/libexec/guesthou
 | Vulkan | Works |
 | OpenGL | Works |
 | OpenCL | Works |
-| Video Decode / Encode | Works |
+| Video Decode / Encode | Works on the 50 series and an RTX 3080 Ti. The [40 series](#hardware-video-on-the-40-series) needs testing. Windows guests on Linux get none on the 20 and 16 series. |
 
 Reported working cards: RTX 5090, RTX 5080, RTX 5060 Ti, RTX 4090, RTX 4080, RTX 3090, RTX 3050, RTX 2080, GTX 1660 SUPER, RTX A1000, RTX A5500.
 

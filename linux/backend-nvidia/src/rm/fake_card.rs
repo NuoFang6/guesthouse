@@ -65,7 +65,8 @@ pub const FAKE_BLACKWELL: FakeCard = FakeCard {
     copy_caps: 0,
 };
 
-/// A pretend 40-series card. Its engines are only there to make the nodes come out.
+/// A pretend 40-series card with two encoders. Its engines are only there to make the nodes come out,
+/// and to give the video nodes an engine to run on.
 pub const FAKE_ADA: FakeCard = FakeCard {
     name: "Fake Ada Card",
     device: 0x2704,
@@ -76,10 +77,17 @@ pub const FAKE_ADA: FakeCard = FakeCard {
     graphics_copy: 0x09,
     classes: &[
         0x902D, 0xA140, 0xC36F, 0xC361, 0xC46F, 0xC461, 0xC56F, 0xC561, 0xC7B5, 0xC997, 0xC9B0, 0xC9B7,
-        0xC9C0,
+        0xC9C0, 0xC9FA,
     ],
     class_count: 127,
     copy_caps: 0x1FF,
+};
+
+/// The same card with one encoder in place of two, as some 40-series chips have.
+pub const FAKE_ADA_ONE_ENCODER: FakeCard = FakeCard {
+    name: "Fake Ada Card With One Encoder",
+    engines: &[0x01, 0x09, 0x0D, 0x0E, 0x13, 0x1B, 0x26, 0x33],
+    ..FAKE_ADA
 };
 
 /// A pretend 30-series card, a laptop's 3050, with the engines and copy caps such a card lists.

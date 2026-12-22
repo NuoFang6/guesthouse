@@ -142,10 +142,10 @@ fn a_ring_a_channel_could_not_count_is_not_used() {
 mod extended_base {
     use super::*;
     use crate::fake_guest::{fake_backend, start_on_card};
-    use crate::profile::{AMPERE, BLACKWELL, TURING};
+    use crate::profile::{ADA, AMPERE, BLACKWELL, TURING};
     use crate::pushbuffer::ring_entry;
     use crate::rm::fake::FakeRm;
-    use crate::rm::fake_card::FAKE_AMPERE;
+    use crate::rm::fake_card::{FAKE_ADA, FAKE_AMPERE};
     use guesthouse_backend::{Backend, GpuRange, SharedSpan};
 
     const COMMANDS: u64 = 0x82_1F23_0000;
@@ -165,7 +165,7 @@ mod extended_base {
     #[test]
     fn a_zero_extended_base_is_left_out_of_a_list_for_a_channel_that_has_none() {
         let sent = listing(&[ZERO_EXTENDED_BASE, ring_entry(COMMANDS, 27)]);
-        for generation in [&AMPERE, &TURING] {
+        for generation in [&ADA, &AMPERE, &TURING] {
             let kept = without_zero_extended_bases(generation.channel_class, &sent);
             assert_eq!(kept, listing(&[ring_entry(COMMANDS, 27)]), "{}", generation.name);
         }
@@ -310,10 +310,12 @@ mod extended_base {
     }
 
     #[test]
-    fn a_submission_on_a_ring_has_lost_its_zero_extended_base_on_ampere_when_it_starts() {
-        let backend = start_on_card(FakeRm::new(), &FAKE_AMPERE, FAKE_AMPERE.device as u16);
-        let ring = ring_after_a_submission(backend.map_err(|refusal| refusal.0).unwrap());
-        assert_eq!(ring[1..3], [0, ring_entry(COMMANDS, 27)]);
+    fn a_submission_on_a_ring_has_lost_its_zero_extended_base_on_ada_and_ampere_when_it_starts() {
+        for card in [&FAKE_ADA, &FAKE_AMPERE] {
+            let backend = start_on_card(FakeRm::new(), card, card.device as u16);
+            let ring = ring_after_a_submission(backend.map_err(|refusal| refusal.0).unwrap());
+            assert_eq!(ring[1..3], [0, ring_entry(COMMANDS, 27)], "{}", card.name);
+        }
     }
 
     #[test]

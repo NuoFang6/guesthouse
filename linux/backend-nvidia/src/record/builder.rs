@@ -7,7 +7,7 @@ use super::card::{
     SHORT_NAME, TPC_MASK, UUID, VIDEO_DECODE_CAPS, ZCULL_INFO,
 };
 use super::host::HostFacts;
-use crate::answers::nodes::{Node, copy_record_flags, node_entry};
+use crate::answers::nodes::{ENGINE_VIDEO_DECODE, ENGINE_VIDEO_ENCODE, Node, copy_record_flags, node_entry};
 use crate::profile::{Generation, RecordLayout};
 use crate::rm::classes::BUS_ENTRIES_THAT_CLEAR;
 use crate::rm::{Rm, RmError};
@@ -239,6 +239,19 @@ fn put_engines<R: Rm>(
     Ok(())
 }
 
+/// What the guest's video runtimes choose from: the generation's classes, and the engines they may use.
+fn put_video(record: &mut Record, layout: &RecordLayout, generation: &Generation, nodes: &[Node]) {
+    let flags = &generation.video_record_flags;
+    let mut caps = flags.caps;
+    caps[3] |= class_word(generation);
+    record.words(layout.video_caps, &caps);
+    let engines = |kind: u32| {
+        nodes.iter().filter(move |node| node.engine == kind).filter_map(|node| Some(node.video?.0))
+    };
+    record.put(layout.decoder_flags, &[flags.decoder_byte(engines(ENGINE_VIDEO_DECODE))]);
+    record.put(layout.encoder_flags, &[flags.encoder_byte(engines(ENGINE_VIDEO_ENCODE))]);
+}
+
 /// The framebuffer table, with the fields the RM leaves for another OS filled in.
 fn windows_memory_table<R: Rm>(card: &mut CardReader<'_, R>) -> Result<Vec<(u32, u32)>, RmError> {
     let mut values = Vec::with_capacity(FRAMEBUFFER_ENTRIES as usize);
@@ -407,11 +420,7 @@ pub fn build<R: Rm>(
         record.word(layout.memory_low + index * 4, size as u32);
     }
 
-    let mut video_caps = generation.video_record_flags.caps;
-    video_caps[3] |= class_word(generation);
-    record.words(layout.video_caps, &video_caps);
-    record.put(layout.decoder_flags, &[generation.video_record_flags.decoder]);
-    record.put(layout.encoder_flags, &[generation.video_record_flags.encoder]);
+    put_video(&mut record, layout, generation, nodes);
     record.counted_words(layout.classes, &card.classes().map_err(card_failed)?)?;
 
     let (graphics_hertz, memory_hertz) = host.rated_clocks;

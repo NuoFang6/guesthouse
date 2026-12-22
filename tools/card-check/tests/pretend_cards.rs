@@ -1,5 +1,5 @@
-//! The program on the pretend Ada, Ampere and Turing cards: what it finds, what it says, and what never
-//! reaches the file. Nothing here goes near a card.
+//! The program on the pretend Ada, Ampere and Turing cards, with one Ada card that has one encoder in place
+//! of two: what it finds, what it says, and what never reaches the file. Nothing here goes near a card.
 
 #![cfg(target_os = "linux")]
 
@@ -10,7 +10,7 @@ use guesthouse_backend_nvidia::rm::classes::{CONTROL_GET_GPU_ID, DEVICE};
 use guesthouse_backend_nvidia::rm::device::Device;
 use guesthouse_backend_nvidia::rm::fake::{Call, FakeGpu, FakeRm};
 use guesthouse_backend_nvidia::rm::fake_card::{
-    FAKE_ADA, FAKE_AMPERE, FAKE_BLACKWELL, FAKE_TURING, FakeCard, install_card,
+    FAKE_ADA, FAKE_ADA_ONE_ENCODER, FAKE_AMPERE, FAKE_BLACKWELL, FAKE_TURING, FakeCard, install_card,
 };
 use guesthouse_backend_nvidia::rm::{Rm, STATUS_INSUFFICIENT_PERMISSIONS};
 use guesthouse_card_check::channels::{Outcome, refusal, run_all, run_on_listed_card};
@@ -37,7 +37,16 @@ struct Expected {
 
 const NO_VIDEO_CHANNELS: &[&str] = &["graphics", "copy"];
 
-const CARDS: [Expected; 3] = [
+const ADA_CHANNELS: &[&str] = &[
+    "graphics",
+    "copy",
+    "video engine 0x13 (class 0xC9B0)",
+    "video engine 0x1b (class 0xC9B7)",
+    "video engine 0x1c (class 0xC9B7)",
+    "video engine 0x33 (class 0xC9FA)",
+];
+
+const CARDS: [Expected; 4] = [
     Expected {
         card: &FAKE_ADA,
         generation: &ADA,
@@ -46,7 +55,23 @@ const CARDS: [Expected; 3] = [
         nodes: 15,
         classes: 127,
         copy_caps: 0x1A0,
-        channels: NO_VIDEO_CHANNELS,
+        channels: ADA_CHANNELS,
+    },
+    Expected {
+        card: &FAKE_ADA_ONE_ENCODER,
+        generation: &ADA,
+        implementation: 0x3,
+        shader_set: 0x7005,
+        nodes: 14,
+        classes: 127,
+        copy_caps: 0x1A0,
+        channels: &[
+            "graphics",
+            "copy",
+            "video engine 0x13 (class 0xC9B0)",
+            "video engine 0x1b (class 0xC9B7)",
+            "video engine 0x33 (class 0xC9FA)",
+        ],
     },
     Expected {
         card: &FAKE_AMPERE,
@@ -77,9 +102,9 @@ const CARDS: [Expected; 3] = [
 ];
 
 /// The pretend Ada card's classes, with the deferred one it leaves out.
-const ADA_CLASSES_WITH_DEFERRED: [u32; 14] = [
+const ADA_CLASSES_WITH_DEFERRED: [u32; 15] = [
     0x902D, 0xA140, 0xC36F, 0xC361, 0xC46F, 0xC461, 0xC56F, 0xC561, 0xC7B5, 0xC997, 0xC9B0, 0xC9B7, 0xC9C0,
-    0x5080,
+    0xC9FA, 0x5080,
 ];
 
 fn device_on(card: &FakeCard) -> Device<FakeRm> {
@@ -143,14 +168,15 @@ fn the_pretend_cards_are_read_as_the_tables_say() {
 }
 
 #[test]
-fn the_pretend_cards_are_experimental_and_of_their_generations_only_ampere_has_run() {
+fn the_pretend_cards_are_experimental_and_of_their_generations_only_turing_has_not_run() {
     for expected in &CARDS {
         let findings = findings_on(expected.card);
-        let ever_run = expected.generation == &AMPERE;
+        let ever_run = expected.generation != &TURING;
         let wanted = Verdict::Experimental { generation: expected.generation.name, ever_run };
         assert_eq!(findings.verdict, wanted);
         let text = card_lines(0, &findings);
-        let said = text.contains(&format!("{} has run a guest, but this card has not.", AMPERE.name));
+        let has_run = format!("{} has run a guest, but this card has not.", expected.generation.name);
+        let said = text.contains(&has_run);
         assert_eq!(said, ever_run, "{text}");
     }
 }
@@ -211,7 +237,9 @@ fn the_report_names_the_classes_a_card_does_not_list() {
     let findings = findings_on(&FakeCard { classes: &[0x902D], ..FAKE_ADA });
     let text = card_lines(0, &findings);
     assert!(
-        text.contains("Classes Ada uses but the card does not list: C56F C7B5 C561 C997 C9C0 A140 5080"),
+        text.contains(
+            "Classes Ada uses but the card does not list: C56F C7B5 C561 C997 C9C0 A140 5080 C9B0 C9B7 C9FA"
+        ),
         "{text}"
     );
     let findings = findings_on(&FakeCard { classes: &ADA_CLASSES_WITH_DEFERRED, ..FAKE_ADA });
@@ -343,8 +371,8 @@ fn a_card_whose_number_and_name_do_not_line_up_gets_no_channel() {
         told.push(label.to_owned());
         Ok(())
     });
-    assert_eq!(ran.unwrap().len(), 2);
-    assert_eq!(told, ["graphics", "copy"]);
+    assert_eq!(ran.unwrap().len(), ADA_CHANNELS.len());
+    assert_eq!(told, ADA_CHANNELS);
 }
 
 #[test]

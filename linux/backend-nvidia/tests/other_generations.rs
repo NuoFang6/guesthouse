@@ -1,7 +1,7 @@
 //! A pretend Ada card, a pretend Ampere card and a pretend Turing card, and what a guest should be told about each chip.
 //! This shows the tables and the code around them agree with those values, and nothing about a real
-//! card. The engines the pretend cards list are only there to make the nodes come out, and on Ampere
-//! to give its video nodes an engine to run on.
+//! card. The engines the pretend cards list are only there to make the nodes come out, and on Ada and
+//! Ampere to give the video nodes an engine to run on. Ada's video is in `ada_video.rs`.
 
 #![cfg(target_os = "linux")]
 
@@ -147,12 +147,12 @@ const RTX_4080: Expected = Expected {
     entries: &[
         GRAPHICS,
         OVERLAY,
-        NO_TYPE,
+        plain(0x1A),
         copy(0x0B, 0, 4, 0x10, 0x0D),
         copy(0x0C, 1, 32, 0x10, 0x0E),
         SECURITY,
-        NO_TYPE,
-        NO_TYPE,
+        plain(0x13),
+        plain(0x14),
         plain(0x21),
         VR,
         copy(0x1D, 0, 4, 0x02, 0x0D),
@@ -401,31 +401,27 @@ fn amperes_optical_flow_node_takes_a_context() {
 }
 
 #[test]
-fn on_ada_and_blackwell_the_optical_flow_node_is_listed_and_takes_no_context() {
+fn on_blackwell_the_optical_flow_node_is_listed_and_takes_no_context() {
     assert_eq!(BLACKWELL_ENGINES_AND_OPTICAL_FLOW[..FAKE_ENGINES.len()], FAKE_ENGINES);
     let blackwell = FakeCard { engines: &BLACKWELL_ENGINES_AND_OPTICAL_FLOW, ..FAKE_BLACKWELL };
-    for card in [&FAKE_ADA, &blackwell] {
-        let mut backend = started(card);
-        let labelled = |node: u32| {
-            answer(&backend, NODE_QUERY, NODE_ANSWER_SIZE, &node.to_le_bytes())
-                .is_some_and(|answer| node_label(&answer) == OPTICAL_FLOW_LABEL)
-        };
-        let node = (0..MOST_NODES).find(|&node| labelled(node)).expect("the node is listed");
-        assert!(!backend.context_allowed(node, NO_CLIENT), "{}", card.name);
-        assert!(!backend.context_allowed(node, VULKAN_CLIENT), "{}", card.name);
-    }
+    let mut backend = started(&blackwell);
+    let labelled = |node: u32| {
+        answer(&backend, NODE_QUERY, NODE_ANSWER_SIZE, &node.to_le_bytes())
+            .is_some_and(|answer| node_label(&answer) == OPTICAL_FLOW_LABEL)
+    };
+    let node = (0..MOST_NODES).find(|&node| labelled(node)).expect("the node is listed");
+    assert!(!backend.context_allowed(node, NO_CLIENT));
+    assert!(!backend.context_allowed(node, VULKAN_CLIENT));
 }
 
 #[test]
-fn on_ada_and_turing_no_video_runs_and_the_record_offers_none() {
-    for (card, generation) in [(&FAKE_ADA, &ADA), (&FAKE_TURING, &TURING)] {
-        let record = record(&started(card));
-        assert!(!generation.nodes.video_runs, "{}", generation.name);
-        let caps: Vec<u32> = (0..4).map(|index| word(&record, LAYOUT.video_caps + index * 4)).collect();
-        assert_eq!(caps[..3], [0; 3]);
-        assert_eq!(record[LAYOUT.decoder_flags], 0);
-        assert_eq!(record[LAYOUT.encoder_flags], 0);
-    }
+fn on_turing_no_video_runs_and_the_record_offers_none() {
+    const { assert!(!TURING.nodes.video_runs) };
+    let record = record(&started(&FAKE_TURING));
+    let caps: Vec<u32> = (0..4).map(|index| word(&record, LAYOUT.video_caps + index * 4)).collect();
+    assert_eq!(caps[..3], [0; 3]);
+    assert_eq!(record[LAYOUT.decoder_flags], 0);
+    assert_eq!(record[LAYOUT.encoder_flags], 0);
 }
 
 #[test]
@@ -650,14 +646,14 @@ fn vulkans_work_on_amperes_decoder_and_encoder_runs_on_that_engine_too() {
 }
 
 #[test]
-fn only_amperes_profile_gives_vulkan_the_video_engines() {
+fn only_adas_and_amperes_profiles_give_vulkan_the_video_engines() {
     let generations = [&BLACKWELL, &ADA, &AMPERE, &TURING];
     let given: Vec<&str> = generations
         .iter()
         .filter(|generation| generation.nodes.vulkan_video_runs)
         .map(|generation| generation.name)
         .collect();
-    assert_eq!(given, [AMPERE.name]);
+    assert_eq!(given, [ADA.name, AMPERE.name]);
 }
 
 /// NVENC through CUDA starts its lists this way, on the encoder's queue and on a copy queue, and
@@ -706,8 +702,8 @@ fn a_chip_with_an_sm_version_nobody_has_reported_is_refused() {
 }
 
 #[test]
-fn of_these_generations_only_ampere_has_been_run_and_with_one_guest_branch() {
-    assert!(ADA.run_on_guest_branches.is_empty());
+fn of_these_generations_ada_and_ampere_have_been_run_with_one_guest_branch_and_turing_with_none() {
+    assert_eq!(ADA.run_on_guest_branches, ["617"]);
     assert_eq!(AMPERE.run_on_guest_branches, ["617"]);
     assert!(TURING.run_on_guest_branches.is_empty());
 }
