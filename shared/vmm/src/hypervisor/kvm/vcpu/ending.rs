@@ -12,7 +12,6 @@ use crate::storage::last_saves::LastSaves;
 impl KvmVmCoordinator {
     /// From the end on, whoever asks for it, `saves` has its time limit. One of the vCPUs may be waiting for a
     /// disk that never answers, and nobody would end the machine otherwise.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the machine on Linux, which isn't here yet, uses it"))]
     pub(crate) fn limit_the_end(&self, saves: Arc<LastSaves>) {
         let _ = self.last_saves.set(saves);
     }

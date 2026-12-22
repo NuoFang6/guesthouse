@@ -47,7 +47,11 @@ pub use isv0::{
     translate_va_to_ipa,
 };
 pub use layout::IpaLayout;
-#[cfg(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
 pub use machine::Machine;
 pub use machine::{CLI_USAGE, CliParseOutcome, DiskController, DiskCowMode, GuestOs, MachineConfig};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

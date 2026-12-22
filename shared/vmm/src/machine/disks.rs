@@ -3,7 +3,7 @@
 //! `--disk-cow`.
 
 pub(super) mod pause;
-#[cfg(all(target_os = "linux", any(test, target_arch = "aarch64")))]
+#[cfg(target_os = "linux")]
 pub(super) mod saves;
 
 use std::path::PathBuf;

@@ -7,14 +7,21 @@ mod cli;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod control_target;
 mod disks;
-// Only ARM64 has a machine that uses it so far. Elsewhere the tests do.
 #[cfg_attr(
-    not(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64")),
+    not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    )),
     allow(dead_code)
 )]
 mod input;
 #[cfg(target_os = "linux")]
 pub mod linux_aarch64;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod linux_control_target;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod linux_x86_64;
 #[cfg(target_os = "linux")]
 mod net_cards;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -37,6 +44,8 @@ pub use disks::{DiskController, DiskCowMode, DiskSpec, HandedDrive, HandedDriveK
 use kosm_bus_host::{KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_NET, NetGuestFwd, NetHostFwd};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use linux_aarch64::Machine;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use linux_x86_64::Machine;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use runtime::Machine;
 pub(crate) use slots::PciSlotPlan;

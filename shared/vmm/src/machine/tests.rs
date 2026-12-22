@@ -123,7 +123,10 @@ fn t_rundir_1_refuses_0755_run_dir_enforces_0600_sock_and_shm_cloexec() {
     let err = validate_or_create_run_dir(&bad_dir).unwrap_err();
     assert!(err.contains("insecure permissions") && err.contains("0755"), "unexpected err: {err}");
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
     {
         let cfg = MachineConfig {
             run_dir: bad_dir.clone(),
