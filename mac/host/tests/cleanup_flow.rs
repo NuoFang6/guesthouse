@@ -394,6 +394,45 @@ fn state_of_all(agent: &Agent) -> Option<String> {
     list.machines.unwrap().into_iter().find(|state| state.machine == VM).map(|state| state.state)
 }
 
+/// Longer than a start that somebody asked for waits. The user's own Restart comes back too.
+#[test]
+fn a_restart_during_a_long_snapshot_comes_back() {
+    let cases = [("Snapshots/lock", 7, false), ("", 12, false), ("Snapshots/lock", 8, true)];
+    let cases = cases.map(|(held, seconds, by_user)| {
+        thread::spawn(move || {
+            let support = Support::new();
+            if !by_user {
+                support.mark();
+            }
+            let agent = support.agent();
+            start(&agent);
+            let first = support.named("machine.pid");
+            fs::create_dir_all(support.machine().join("Snapshots")).unwrap();
+            fs::write(support.machine().join("Snapshots/lock"), b"").unwrap();
+            let lock = File::open(support.machine().join(held)).unwrap();
+            wait_for("the start to let go", || lock.try_lock().is_ok());
+            if by_user {
+                assert!(op(&agent, "restart").ok);
+            } else {
+                guest_restarts(&support);
+            }
+            thread::sleep(Duration::from_secs(seconds));
+            assert_eq!(state_of_all(&agent).as_deref(), Some("starting"), "{held} {by_user}");
+            drop(lock);
+            wait_for("the machine to come back", || state_of_all(&agent).as_deref() == Some("running"));
+            assert_ne!(support.named("machine.pid"), first);
+            assert!(op(&agent, "force_off").ok);
+            if by_user {
+                wait_for("the machine to be off", || state_of(&agent) == "off");
+            } else {
+                wait_for("the copy to go", || !support.machine().exists());
+            }
+        })
+    });
+    let ended = cases.map(|case| case.join());
+    assert!(ended.iter().all(Result::is_ok));
+}
+
 /// The graphics process takes a moment, and then there is one or there is none.
 #[test]
 fn a_force_off_calls_a_start_off() {
@@ -413,6 +452,25 @@ fn a_force_off_calls_a_start_off() {
         assert!(!support.run().join("fake-vmm.args").exists(), "it was started after all");
         assert!(!support.run().join("host.pid").exists());
     }
+}
+
+#[test]
+fn a_start_does_not_wait_for_a_snapshot_without_end() {
+    let support = Support::new();
+    let snapshots = support.machine().join("Snapshots");
+    fs::create_dir_all(&snapshots).unwrap();
+    let lock = File::create(snapshots.join("lock")).unwrap();
+    lock.try_lock().unwrap();
+    let (done, answer) = std::sync::mpsc::channel();
+    let agent = support.agent();
+    let asked = agent.clone();
+    thread::spawn(move || done.send(op(&asked, "start").error));
+    let error = answer.recv_timeout(WAIT).expect("the start waits for ever");
+    assert_eq!(error.as_deref(), Some("A snapshot of vm is still being taken or put back."));
+    drop(lock);
+    start(&agent);
+    assert!(op(&agent, "force_off").ok);
+    wait_for("the run to end", || state_of(&agent) == "off");
 }
 
 #[test]

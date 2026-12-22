@@ -11,6 +11,7 @@
 use crate::launch;
 use crate::process::{self, Pid};
 use crate::protocol::{GraphicsNews, MachineState, StateChange};
+use crate::snapshots::{self, Denied};
 use crate::state::{self, Event, Refused, Status};
 use crate::store;
 use crate::tools::Programs;
@@ -76,6 +77,10 @@ pub(crate) struct StartAsk<'a> {
     pub share_program: Option<&'a str>,
     /// The guest restarted by itself: the start goes on with the run that was.
     pub again: bool,
+    /// It follows a restart, of the guest's or the user's. The machine is said to be starting already.
+    pub restart: bool,
+    /// Since when it waits for others who are at the machine: one limit for all of its waits.
+    pub began: Option<Instant>,
 }
 
 /// What a restart starts the machine with once its VMM has gone: a `Start`'s inputs, kept for
@@ -371,10 +376,11 @@ impl Agent {
         rmhost: Option<&str>,
         pvg_host: Option<&str>,
         ask: StartAsk,
-    ) -> Result<(), String> {
-        let StartAsk { scale, refresh_hz, share_program, again } = ask;
+    ) -> Result<(), Denied> {
+        let ask = StartAsk { began: Some(Instant::now()), ..ask };
+        let StartAsk { scale, refresh_hz, share_program, again, .. } = ask;
         let machine = store::find(&self.shared.config.machines, id)?;
-        crate::snapshots::finish_going_back(&machine)?;
+        snapshots::finish_going_back(&machine, &|waited| self.waits(id, &ask, waited))?;
         // A driver update restarts its guest halfway: the snapshot from before it stays.
         if !(again && machine.launch.as_ref().is_some_and(|launch| launch.stick.is_some())) {
             crate::auto_snapshot::before_start(
@@ -389,7 +395,7 @@ impl Agent {
             .ok_or("this machine has no firmware files in machine.json, so it cannot be started")?;
         if let Some(scale) = scale {
             if !launch::SCALES.contains(&scale) {
-                return Err(format!("{scale} is not a scale a guest takes (1 or 2)."));
+                return Err(format!("{scale} is not a scale a guest takes (1 or 2).").into());
             }
             launch.scale = scale;
         }
@@ -398,14 +404,15 @@ impl Agent {
                 return Err(format!(
                     "{hz} Hz is not a refresh rate a guest takes (1 to {}).",
                     crate::screen_size::MAX_REFRESH_HZ
-                ));
+                )
+                .into());
             }
             launch.modes = launch::modes_at_refresh(&launch.modes, hz);
         }
         if launch.kind == launch::LINUX {
             launch.keyboard = crate::keyboard_layout::mac_layout().map(|xkb| xkb.text());
         }
-        let event = if again { Event::StartAgain } else { Event::Start };
+        let event = if ask.restart { Event::StartAgain } else { Event::Start };
         let run = self.begin(id, event).map_err(|refused| refused.0)?;
         self.remember_rmhost(id, rmhost);
         if let Some(slot) = lock(&self.shared.slots).get_mut(id).filter(|slot| slot.run == run) {
@@ -421,13 +428,24 @@ impl Agent {
                 slot.guest_restarts.clear();
             }
         }
-        if let Err(reason) = self.spawn(run, &machine, &mut launch, qemu, pvg_host, ask) {
-            let event = Event::StartRefused { reason: reason.clone() };
+        if let Err(denied) = self.spawn(run, &machine, &mut launch, qemu, pvg_host, ask) {
+            let event = Event::StartRefused { reason: denied.why.clone() };
             self.apply(id, Some(run), event);
-            return Err(reason);
+            return Err(denied);
         }
         crate::auto_snapshot::remember_started(&machine);
         Ok(())
+    }
+
+    /// Whether a start goes on waiting for a lock after `waited`. One after a restart is in no hurry,
+    /// and is given up at once when the machine is forced off.
+    fn waits(&self, id: &str, ask: &StartAsk, waited: Duration) -> bool {
+        let waited = ask.began.map_or(waited, |began| began.elapsed());
+        if !ask.restart {
+            return snapshots::asked_for(waited);
+        }
+        let status = lock(&self.shared.slots).get(id).map(Slot::status);
+        snapshots::restarting(waited, status == Some(Status::Starting))
     }
 
     fn start_qemu(&self, requested: Option<&str>) -> Option<PathBuf> {

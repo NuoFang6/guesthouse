@@ -199,15 +199,17 @@ impl MachineControl for AgentControl {
         if matches!(self.machine_state(id).0.as_str(), "off" | "failed") {
             let _ = fs::remove_file(self.run_dir.join("serial.log"));
         }
-        self.agent.start(
-            id,
-            self.tools.qemu.as_deref(),
-            None,
-            self.tools.pvg_host.as_deref(),
-            // The installer is not told its scale and rate; the first start from the app is. Its
-            // way to the GPU is what machine.json says.
-            super::StartAsk::default(),
-        )
+        self.agent
+            .start(
+                id,
+                self.tools.qemu.as_deref(),
+                None,
+                self.tools.pvg_host.as_deref(),
+                // The installer is not told its scale and rate; the first start from the app is. Its
+                // way to the GPU is what machine.json says.
+                super::StartAsk::default(),
+            )
+            .map_err(String::from)
     }
 
     fn machine_state(&mut self, id: &str) -> (String, Option<String>) {

@@ -4,6 +4,7 @@
 use super::{Agent, PID_FILE, POLL, StartAsk, alpine, ending, kali, kosm_helpers, lock, vdec, webdav};
 use crate::launch::{self, Launch};
 use crate::process::{self, Pid};
+use crate::snapshots::Denied;
 use crate::state::{Event, Status};
 use crate::store;
 use std::fs;
@@ -25,10 +26,10 @@ impl Agent {
         qemu: Option<&str>,
         pvg_host: Option<&str>,
         ask: StartAsk,
-    ) -> Result<(), String> {
+    ) -> Result<(), Denied> {
         let id = machine.id.as_str();
         if let Some(problem) = launch.problem() {
-            return Err(problem);
+            return Err(problem.into());
         }
         let qemu_opt = self.start_qemu(qemu);
         let native_bin = self.shared.config.native_vmm.clone().or_else(|| {
@@ -60,7 +61,7 @@ impl Agent {
             launch,
         )?;
         if let Some(problem) = launch.problem() {
-            return Err(problem);
+            return Err(problem.into());
         }
         let sound = launch.sound_on;
         let tso = launch.tso;
@@ -104,7 +105,7 @@ impl Agent {
         {
             return Err(
                 "VirtIO-FS on guesthouse-vmm requires Kosm-Bus with the fs service enabled (unset GUESTHOUSE_KOSM_BUS=0)."
-                    .to_owned(),
+                    .into(),
             );
         }
         let kosm_fs_bin = resolved_fsd.or_else(|| {
@@ -160,7 +161,9 @@ impl Agent {
         self.settle_kosm_for(&mut launch, true, &search_bins, &host)?;
         kosm_helpers::preflight(&vmm_bin, &launch, self.shared.config.signed)?;
 
-        let starting = crate::snapshots::lock_stopped(&self.shared.config.machines, machine)?;
+        let machines = &self.shared.config.machines;
+        let starting =
+            crate::snapshots::lock_stopped(machines, machine, &|waited| self.waits(id, &ask, waited))?;
         let run_dir = launch.run_dir.clone();
         store::make_run_folder_private(&run_dir)
             .map_err(|error| format!("cannot make {}: {error}", run_dir.display()))?;
