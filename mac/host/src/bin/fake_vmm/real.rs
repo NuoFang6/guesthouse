@@ -3,7 +3,8 @@
 //!
 //! - When invoked as `guesthouse-kosm-helper` (or with a helper subcommand such as
 //!   `net-helper`, `audio-helper`, `fs-supervisor`, `usb-helper`, or `swtpm-jail`), it binds
-//!   `--sock` (and `--mic-sock` when present) and sleeps until terminated.
+//!   `--sock` (and `--mic-sock` when present) and sleeps until terminated. `swtpm-jail` also
+//!   writes its argv lines to `fake-swtpm-jail.args`.
 //! - Otherwise it acts as `guesthouse-vmm`: writes argv lines to `fake-vmm.args`, writes its PID
 //!   to `--pid-file` (removing it on clean exits), connects to `--pvg-socket`, binds `--vmm-sock`
 //!   speaking the native 1-line JSON RPC protocol, and honors disk-name quirks (`failstart`,
@@ -48,6 +49,9 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 fn run_helper(args: &[String]) -> ! {
+    if args.first().is_some_and(|subcommand| subcommand == "swtpm-jail") {
+        let _ = std::fs::write("fake-swtpm-jail.args", args.join("\n") + "\n");
+    }
     let mut sockets = Vec::new();
     for flag in ["--sock", "--mic-sock"] {
         if let Some(path) = flag_value(args, flag) {
