@@ -241,10 +241,10 @@ fn a_host_drive_is_handed_by_descriptor_and_never_beside_a_path_or_without_a_ser
 }
 
 #[test]
-fn wave3_hyperv_vmbus_gpupv_and_ram_fd_cli_parsing_and_validation() {
+fn hyperv_vmbus_gpupv_and_ram_fd_cli_parsing_and_validation() {
     use crate::machine::{DEFAULT_VMBUS_MMIO_BASE, DEFAULT_VMBUS_MMIO_SIZE, HypervMode};
 
-    // 1. CLI_USAGE documents every Wave 3 flag.
+    // 1. CLI_USAGE documents every one of these flags.
     for flag in [
         "--hyperv",
         "--ram-fd",
@@ -436,12 +436,12 @@ fn wave3_hyperv_vmbus_gpupv_and_ram_fd_cli_parsing_and_validation() {
 }
 
 #[test]
-fn wave4_nvfwd_virgl_and_fw_cfg_cli_parsing_and_validation() {
+fn nvfwd_virgl_and_fw_cfg_cli_parsing_and_validation() {
     use crate::machine::{
         DEFAULT_NVFWD_WIN_GB, DEFAULT_VIRGL_HEIGHT, DEFAULT_VIRGL_HOSTMEM_MB, DEFAULT_VIRGL_WIDTH,
     };
 
-    // 1. CLI_USAGE documents every Wave 4 flag.
+    // 1. CLI_USAGE documents every one of these flags.
     for flag in [
         "--nvfwd-sock",
         "--nvfwd-win-gb",

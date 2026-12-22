@@ -61,7 +61,7 @@ fn kosm_bus_pci_maps_bar4_slices_in_stage2_and_raises_msix_on_resume() {
 }
 
 #[test]
-fn parse_service_mask_supports_all_wave2_services_and_delimiters() {
+fn parse_service_mask_supports_all_services_and_delimiters() {
     let all = parse_service_mask("input+stream,fs:net|audio memctrl").unwrap();
     assert_eq!(
         all,
@@ -81,7 +81,7 @@ fn parse_service_mask_supports_all_wave2_services_and_delimiters() {
 }
 
 #[test]
-fn kosm_bus_pci_full_wave2_services_stage2_slices_and_audio_mixer_roundtrip() {
+fn kosm_bus_pci_all_services_stage2_slices_and_audio_mixer_roundtrip() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let share_dir = tempfile::tempdir_in("/tmp").unwrap();
     let irq = Arc::new(FakeIrqSink::new());
