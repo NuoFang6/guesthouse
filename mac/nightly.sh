@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 # Builds the Mac app as a nightly: from a clean checkout, in Release, stamped with the date and the
 # commit, every program in it signed inside-out with the hardened runtime, checked, made into a
 # compressed disk image that is signed too, and, when notary keys are given, notarised and stapled.
@@ -241,7 +241,7 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-License.txt"
     echo
     echo "Guesthouse itself (the app, its agent and, if they are here, guesthouse-vmm,"
     echo "guesthouse-kosm-helper, guesthouse-fsd, guesthouse-pvg-host and guesthouse-share) is"
-    echo "licensed under the RUXN Personal Use License 1.0 (LicenseRef-RUXN-Personal-1.0). The"
+    echo "licensed under the RUXN Personal Use License 1.1 (LicenseRef-RUXN-Personal-1.1). The"
     echo "licence is Contents/Resources/licences/Guesthouse-License.txt."
     if [ -d "$app/Contents/Resources/alpine/3.25/aarch64" ]; then
         echo
@@ -260,7 +260,7 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-License.txt"
     if [ -f "$app/Contents/Resources/GuesthouseOsmose.exe" ]; then
         echo
         echo "The Windows session helper (Contents/Resources/GuesthouseOsmose.exe) is also under"
-        echo "the RUXN Personal Use License 1.0 (LicenseRef-RUXN-Personal-1.0). Its source is"
+        echo "the RUXN Personal Use License 1.1 (LicenseRef-RUXN-Personal-1.1). Its source is"
         echo "guest/windows/app at the same commit."
     fi
     if [ -f "$app/Contents/Helpers/rmhost" ]; then

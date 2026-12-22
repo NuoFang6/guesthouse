@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Control of the one viewer per VM. Only the viewer owns input and rmframes.
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read};

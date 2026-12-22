@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Reusable Modern VirtIO 1.0 PCI Transport (`1af4:1040 + dev_id`, BAR 0 MSI-X,
 //! BAR 4 COMMON/NOTIFY/ISR/DEVICE CFG) compatible with EDK2 `VirtioPciDeviceDxe`
 //! (legacy INTx fallback) and Linux `virtio_pci_modern` (lock-free MSI-X).

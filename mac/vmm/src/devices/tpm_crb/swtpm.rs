@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! External `swtpm` Unix control + `SCM_RIGHTS` data socket client (`SwtpmBackend`).
 
 use std::io::{self, Read, Write};

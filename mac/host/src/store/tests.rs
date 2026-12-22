@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 #[test]
 fn a_run_folder_and_the_one_above_it_are_this_users_only() {
     use std::os::unix::fs::PermissionsExt;

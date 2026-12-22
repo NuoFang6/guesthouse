@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Windows media for the Mac sheet. Only a link deliberately pasted by the person reaches the
 //! network. Never store that link. The installer receives a local path and the approved SHA-256.
 

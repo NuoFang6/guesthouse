@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Quiescent `<run_dir>/vmm.sock` Unix-domain JSON-RPC control server (`kqueue` with
 //! `timeout = NULL` when idle -> 0 idle wakeups/s), supporting non-blocking multi-client
 //! multiplexing, persistent input sessions with per-client held-key cleanup on disconnect,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What a helper may still do once it has opened what it needs.
 
 use guesthouse_jail::macos::{self, Access, OFF, Place, Plan, Rule, Services, VARIABLE, plans};

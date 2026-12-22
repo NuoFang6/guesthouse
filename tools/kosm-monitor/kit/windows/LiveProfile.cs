@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 // Usage: loaded by Profile-App.ps1 -LiveDirectory X:\Session via Add-Type.
 // Keep compatible with the .NET Framework compiler in Windows PowerShell 5.1.
 using System;

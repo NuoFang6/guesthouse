@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Showing a machine's screen to another device, with remoteman's viewer. The work is done by
 //! `rmhost serve`, a program of its own that the agent runs for a machine while it is running
 //! and the person has allowed it (`allow_remote_view` in `machine.json`). It stays a separate

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 """Usage: python3 compare.py run OUT [--icd MANIFEST] or check OUT [REFERENCE]."""
 
 import argparse

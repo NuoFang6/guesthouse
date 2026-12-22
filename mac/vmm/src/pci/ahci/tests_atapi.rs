@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Exhaustive ATAPI / SCSI MMC-5 command tests for [`super::AhciPci`].
 
 use std::fs::File;

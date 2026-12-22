@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Main sequential event loop, machine store refresh, notifications, menu bar, and quit guard.
 
 pub mod activity;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Unit tests for `pvg-fwd` PCIe device and wire protocol.
 
 use std::io::{self, Read};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Out-of-process `usb-helper` Unix-socket server (`0600`, `getpeereid` same-UID check).
 
 use std::fs::{self, DirBuilder, Permissions};

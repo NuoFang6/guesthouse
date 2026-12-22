@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Offloaded control-plane operations worker (`vmm-control-op`) and JSON-RPC dispatcher.
 //!
 //! Blocking barrier and removable-media RPCs (`stop`, `cont`, `disc_change`, `disc_eject`)

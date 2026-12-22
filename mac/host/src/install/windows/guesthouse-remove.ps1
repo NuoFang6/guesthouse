@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 # Usage (elevated): powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Guesthouse\guesthouse-remove.ps1" [-RemoveCertificate] [-DisableTestSigning]
 #Requires -RunAsAdministrator
 param([switch]$RemoveCertificate, [switch]$DisableTestSigning, [switch]$ResetPortClassOnly)

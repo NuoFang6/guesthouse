@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! VMM-side client (`SupervisorClient`) talking to an out-of-process `FsdSupervisor`
 //! over `fsd-sup.sock`.
 //!

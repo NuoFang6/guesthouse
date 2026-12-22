@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Automatic pre-change snapshots and *Go Back* restore-point discovery.
 //!
 //! When opted into per machine (`auto_snapshot: true`), Guesthouse takes one automatic APFS

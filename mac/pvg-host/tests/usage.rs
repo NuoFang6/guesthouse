@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The program's usage, byte for byte what the Mac app expects: a daemon that takes its place
 //! compares it line for line. Nothing here reaches a guest.
 #![cfg(target_os = "macos")]

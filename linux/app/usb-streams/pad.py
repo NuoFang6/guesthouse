@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 """Read an explicitly selected evdev joystick. Never grab it or open it for output."""
 import fcntl
 import os

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! APFS clones, the only way a snapshot is made: a clone is instant and shares the file's blocks until
 //! either side changes. There is no fallback to a copy, as a copy of a disk of a hundred gigabytes or
 //! more would take that much room and a long while without anyone having chosen to. And what a clone

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Parsing and key/button translation for `<run_dir>/vmm.sock` `send_input` and `send_key` RPCs.
 
 use serde_json::Value;

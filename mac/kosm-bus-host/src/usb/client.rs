@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Synchronous pre-connected client for `guesthouse-kosm-helper usb-helper`.
 //! Safe to call inside `guesthouse-vmm`'s strict `(deny default)` Seatbelt sandbox.
 

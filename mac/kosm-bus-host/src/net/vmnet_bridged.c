@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 /* Thin macOS vmnet.framework C shim for bridged networking in net-helper. */
 
 #include <dispatch/dispatch.h>

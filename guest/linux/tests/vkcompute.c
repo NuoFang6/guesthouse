@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 /* Real work on the guest's GPU: a compute shader over N floats, every result checked on the CPU,
  * then the time of an empty and a one-buffer submission with a fence.
  * Build: glslangValidator -V --vn shader_spv -o shader.h shader.comp; gcc -O2 -o vkcompute vkcompute.c -lvulkan

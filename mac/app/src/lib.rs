@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Library modules for `guesthouse-app-mac` so unit & integration tests exercise the real app.
 #![cfg(target_os = "macos")]
 

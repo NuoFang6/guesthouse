@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Modern VirtIO 1.0 Memory Balloon device (`virtio-balloon-pci`, `1af4:1045`) with
 //! `VIRTIO_BALLOON_F_DEFLATE_ON_OOM` and `VIRTIO_BALLOON_F_FREE_PAGE_REPORTING`.
 //!

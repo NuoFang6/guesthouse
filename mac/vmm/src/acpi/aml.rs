@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Minimal, spec-compliant ACPI 6.4+ AML (ACPI Machine Language) encoder and
 //! ARM64 DSDT device-tree builder for `guesthouse-vmm`.
 //!

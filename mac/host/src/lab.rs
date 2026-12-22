@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Places a developer's own builds of the programs the app runs can be found, tried after every
 //! other place. A public build has none: the lab's list lives in the lab repo's copy of this file,
 //! behind a `lab` feature that is not part of this tree.

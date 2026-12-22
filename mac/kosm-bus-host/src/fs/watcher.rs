@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Native macOS CoreServices `FSEvents` watcher pushing host invalidations to `kosm-fs-io`.
 
 use super::shm::{CtrlShmRegion, GHFS_DB_FLAG_REMOVED};

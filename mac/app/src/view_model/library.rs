@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Library & Overview view-model mapping (`MachineVm`, `InstallProgressVm`, `ResourceMonitorVm`).
 
 use std::time::Duration;

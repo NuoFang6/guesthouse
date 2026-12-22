@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Ubuntu's install through the agent with a Linux driver package, with the stand-in network and
 //! guest (`install::fake`): a stand-in package whose `install.sh` only says its line, which the
 //! stand-in guest says as the driver's service would run it. Both ends: the driver installed and

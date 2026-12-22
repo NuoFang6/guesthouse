@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Pure-Rust NIST P-256 (`secp256r1`) Montgomery field & Jacobian point arithmetic.
 
 // Prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1 (little-endian 64-bit limbs).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Windows' own parts of the steps that a Windows installer disc needs from the host: the key
 //! that boots it, and the word about a disk that has gone quiet.
 //!

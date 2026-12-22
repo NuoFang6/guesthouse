@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The Rust core of Guesthouse's Mac app. Swift reaches it through the C functions below,
 //! declared in `include/guesthouse_core.h`. Answers cross as JSON text, so the interface stays a
 //! handful of functions while what they carry grows.

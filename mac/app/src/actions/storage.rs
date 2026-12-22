@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Storage actions: disk grow, extra disks, APFS snapshots, Duplicate, Throwaway, Export/Import.
 
 use std::collections::HashMap;

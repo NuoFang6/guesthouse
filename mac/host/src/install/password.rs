@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The password and account name of a guest's account. The app makes a password (or takes one the
 //! person typed), keeps it in the Mac's Keychain and sends it with the install; this checks that
 //! what arrives is safe to write into the answer files, where it is put at generation time and

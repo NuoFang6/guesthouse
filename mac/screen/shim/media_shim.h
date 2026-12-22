@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 #ifndef GH_SCREEN_MEDIA_SHIM_H
 #define GH_SCREEN_MEDIA_SHIM_H
 #include <stdbool.h>

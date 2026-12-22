@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Lightweight, deterministic in-memory hypervisor backend for entitlement-free VMM tests.
 
 use std::collections::{BTreeMap, VecDeque};

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 #import "output_mixer.h"
 #import <CoreAudio/CoreAudio.h>
 #import <CoreAudio/CATapDescription.h>

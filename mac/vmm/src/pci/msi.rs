@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Lock-free PCI Message Signaled Interrupts (MSI) capability (`0x05`, 64-bit address +
 //! Per-Vector Masking, 24 bytes) supporting `1..=32` vectors via [`IrqSink::send_msi`].
 

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 # Usage: python3 -IB monitor.py (macOS)
 """Select live sessions and local reports using the Mac's folder chooser."""
 from datetime import datetime

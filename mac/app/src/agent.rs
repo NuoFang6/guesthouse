@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Connection to `guesthouse-agent` over Unix socket (dev/isolated) or XPC (signed bundle).
 
 use std::collections::{HashMap, VecDeque};

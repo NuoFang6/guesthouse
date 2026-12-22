@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 [Unit]
 Description=Install Guesthouse graphics for Kali
 ConditionPathExists=/var/lib/guesthouse-kosm/install.sh

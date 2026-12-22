@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Live macOS ARM64 `Hypervisor.framework` wrappers (VM lifecycle, host memory, GICv3, and vCPU).
 
 mod gic;

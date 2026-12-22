@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Shared guest-memory test harness for AHCI unit tests (`tests.rs` and `tests_atapi.rs`).
 
 use std::fs::File;

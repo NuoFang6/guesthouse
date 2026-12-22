@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 /*
  * Shows a GNOME session in the host's viewer by screen cast. Opens a RemoteDesktop and ScreenCast session on Mutter's D-Bus API,
  * takes frames through PipeWire and copies them into exported video memory, then publishes them with the show call.

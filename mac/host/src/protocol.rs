@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The words the app and the agent speak: one JSON object per line, in both directions, the
 //! same over the Unix socket and over XPC (which carries each line as a string). Version 1.
 

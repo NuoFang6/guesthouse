@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Bridged networking backend for `net-helper` backed by macOS `vmnet.framework`
 //! (`VMNET_BRIDGED_MODE`) via `src/net/vmnet_bridged.c`.
 //!

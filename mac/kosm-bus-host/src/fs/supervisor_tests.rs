@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Out-of-process `FsdSupervisor` + `SupervisorClient` end-to-end, security, and
 //! strict Seatbelt `(deny default)` regression tests.
 

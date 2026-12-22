@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 #pragma once
 
 static void frame_write(struct vdec_session *s, int64_t pts, size_t w, size_t h,

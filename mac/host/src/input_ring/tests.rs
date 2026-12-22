@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Unit tests for `InputRingWriter` across legacy QEMU and Kosm-Bus BAR 4 shared-memory rings.
 
 use super::test_support::{FakeKosmInputServer, FakeRingServer};

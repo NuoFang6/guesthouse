@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Unit tests for xHCI USB 3.0 BOT mass-storage devices (distinct CD-ROM serials,
 //! BOT class request validation, and removable read-write USB stick on port 9).
 

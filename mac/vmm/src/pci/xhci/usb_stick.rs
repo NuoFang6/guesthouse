@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Removable USB 3.0 Bulk-Only Transport (BOT) read-write disk (`--usb-stick`) backed by a
 //! regular 512-byte-sector image file, exposing `RMB = 1` so Windows WinPE discovers
 //! `autounattend.xml` and `RUXN` as removable USB media and persists status writes back to host.

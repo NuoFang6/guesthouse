@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN

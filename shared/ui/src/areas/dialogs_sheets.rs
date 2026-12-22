@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 const WHAT_IT_IS: &str = "Runs VMs that use this PC's GPU while the PC keeps using it too: Windows, Linux, Android \
                           and macOS, on NVIDIA, AMD and Intel cards. Some of these are still previews.";
-const LICENCE: &str = "Personal use only, under the RUXN Personal Use License 1.0.";
+const LICENCE: &str = "Personal use only, under the RUXN Personal Use License 1.1.";
 const MARKS: &str = "Windows, macOS, Android and the cards' names are trademarks of their owners. Guesthouse isn't \
                      made or endorsed by Microsoft, Apple, Google, NVIDIA, AMD or Intel.";
 /// The most of the log's end that is drawn, as one line each.

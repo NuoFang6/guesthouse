@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Service 3 (FS), Service 5 (Net), and Service 6 (Audio) BAR 4 slice layouts,
 //! wire structures, and compile-time invariants mirroring
 //! `include/kosm_bus_proto_services.h` byte-for-byte.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Complete ARM64 Hypervisor.framework virtual machine assembler (`MachineConfig` + `Machine`),
 //! wiring firmware, DTB, platform peripherals, PCIe/VirtIO/Kosm-Bus devices, `<run_dir>/vmm.sock`
 //! control server, `SIGTERM`/`SIGINT` handling, and clean shutdown teardown.

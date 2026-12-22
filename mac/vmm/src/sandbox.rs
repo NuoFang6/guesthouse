@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Strict Seatbelt (`Plan::nothing()` + exact unlink paths) confinement for `guesthouse-vmm`.
 //!
 //! Apple Silicon `Hypervisor.framework` operates cleanly inside `(deny default)` once initial

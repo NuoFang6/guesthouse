@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Per-vCPU Apple `Hypervisor.framework` execution engine.
 //!
 //! Spawns one OS thread per vCPU with macOS latency QoS tier 0 + precedence 6, configures

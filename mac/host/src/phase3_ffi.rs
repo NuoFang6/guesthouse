@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! C interface entrypoints for Phase 3 machine actions: duplication, throwaway mode,
 //! `.guesthouse` export/import, automatic snapshots, extra virtual disks, and networking.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Host USB passthrough device backed by out-of-process `guesthouse-kosm-helper usb-helper`.
 
 use std::sync::Arc;

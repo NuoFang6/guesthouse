@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Built-in anonymous RAM-backed paravirtual host-swap (`ram-swap` / `pv-hswap`,
 //! `serial = "guesthouse-swap"`, 4 KiB logical / 16 KiB physical / 4 KiB discard).
 //!

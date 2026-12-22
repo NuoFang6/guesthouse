@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Native `guesthouse-vmm` CLI argument builder and guest policy helpers.
 
 use crate::extra_disks::DiskController;

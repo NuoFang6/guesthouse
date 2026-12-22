@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Modern VirtIO 1.0 Network device (`virtio-net-pci`, `1af4:1041`) powered by
 //! `smoltcp 0.14` (IPv4 + IPv6) and a quiescent `kqueue`-dispatched BSD socket proxy
 //! (0 idle wakeups/s).

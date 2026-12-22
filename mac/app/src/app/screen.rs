@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Locates, spawns, and tracks standalone `Guesthouse.app/Contents/Helpers/guesthouse-screen`.
 
 use std::collections::HashMap;

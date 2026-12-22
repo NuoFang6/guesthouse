@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Keyboard, mouse, scroll, pointer capture, hardware cursor, and clipboard helpers.
 
 use crate::chord::{

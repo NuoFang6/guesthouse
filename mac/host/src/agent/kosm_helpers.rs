@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Out-of-process `guesthouse-kosm-helper` lifecycle supervisor for native `guesthouse-vmm`.
 //!
 //! Spawns zero-entitlement helper processes (`fs-supervisor`, `audio-helper`, `net-helper`)

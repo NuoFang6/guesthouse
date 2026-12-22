@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! PCIe bus, device trait, BAR sizing/relocation engine, multi-function header bit
 //! management, and active MMIO BAR routing table.
 

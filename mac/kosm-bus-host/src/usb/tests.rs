@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Mock-backend tests for `usb-helper` wire framing, lifecycle, and handle cleanup.
 
 use std::sync::{Arc, Mutex};

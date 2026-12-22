@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! ACPI Generic Event Device (`ACPI0013`) MMIO event-status controller
 //! (`0x0909_0000`, GIC SPI 40) matching QEMU `hw/acpi/generic_event_device.c`.
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Windows 11 for ARM: where the installer comes from, the answers its setup is given, and what
 //! the first logon runs.
 //!

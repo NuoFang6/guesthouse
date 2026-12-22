@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 // Draws the app icon's pictures from the SVGs beside it, so they can be made again:
 //
 //     swiftc -O Icon/make-icon.swift -o /tmp/make-icon && /tmp/make-icon Icon App/Assets.xcassets

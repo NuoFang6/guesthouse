@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The real --keep child, with a replacement waiting as soon as the socket is there.
 #![cfg(target_os = "macos")]
 

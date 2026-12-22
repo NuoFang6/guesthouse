@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Stream viewer capture media over private native Unix sockets (`mic.sock`, `camera.sock`).
 
 use crate::{into_c_string, machines_ffi::text, store};

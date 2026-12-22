@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Shared test helpers and unit tests for CRB MMIO registers, basic TPM 2.0 commands, and `SwtpmBackend`.
 
 use std::io::{self, Read, Write};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The real file site, with the real transport: fetches the Linux and the Windows driver
 //! packages as published into a temporary folder, as the app does, and checks them. It needs the
 //! network and only runs when `GUESTHOUSE_REAL_SITE=1`, so the suite stays offline otherwise.

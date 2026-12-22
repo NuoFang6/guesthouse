@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 /* The C interface of Guesthouse's Mac core, written by hand to match core/src/lib.rs. */
 
 #ifndef GUESTHOUSE_CORE_H

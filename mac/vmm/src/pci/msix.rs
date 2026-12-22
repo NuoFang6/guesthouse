@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Lock-free PCIe MSI-X capability, vector table, and Pending Bit Array (PBA)
 //! supporting up to 64 vectors delivered directly via [`IrqSink::send_msi`].
 

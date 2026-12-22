@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! TPM 2.0 wire reader, capability/property tables, loaded object & session storage, and parameter parsers.
 
 use super::TPM_CRB_DATA_BUFFER_SIZE;

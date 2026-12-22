@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Audited AArch64 `ISV=0` DataAbort instruction decoder, Stage-1 VA->IPA page-table walker,
 //! and faulting-access emulator.
 //!

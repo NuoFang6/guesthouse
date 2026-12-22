@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 """Usage: python3 in_vm.py SSH_HOST [--icd GUEST_MANIFEST] [--reference GUEST_MANIFEST]."""
 
 import argparse

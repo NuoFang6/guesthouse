@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Sharing a machine's screen with another device, with no virtual machine: `fake_vmm` and
 //! `fake_pvg_host` stand in for `guesthouse-vmm` and the graphics process, `testsource` publishes a moving picture under the name the device would, the agent
 //! starts the real `rmhost serve` against it, and `viewcheck` (a viewer with no screen) connects

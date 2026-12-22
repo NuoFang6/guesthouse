@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 # Checks an app that mac/nightly.sh made with --helpers: that what the app runs is inside it, signed as
 # it should be, and starts. It looks at the app, or at the app inside a disk image, and changes nothing.
 #

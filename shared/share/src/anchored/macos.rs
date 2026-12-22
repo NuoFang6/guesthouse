@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! macOS root confinement by component-by-component directory-fd traversal with `O_NOFOLLOW`.
 
 use super::{Info, MOST_DEPTH, Root, THIS_FOLDER, info_from_stat, same_entry};

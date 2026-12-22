@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Out-of-process Ethernet frame bridge (`NetHelperFrameBridge`) connecting a
 //! sandboxed `virtio-net-pci` device inside `guesthouse-vmm` to an isolated
 //! `BoundNetHelper` process over an anonymous 1-queue POSIX SHM ring pair.

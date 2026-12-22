@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Shared-memory input ring ABI definitions, wire constants, and header validators for both
 //! Kosm-Bus Direct BAR 4 (`KosmRingHdr`) and legacy QEMU `guesthouse-input-ring` (`RingHeader`).
 

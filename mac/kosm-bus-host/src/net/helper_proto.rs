@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Fixed-size binary wire protocol (`NSUP` v1, 32-byte frames) and `SCM_RIGHTS`
 //! transport for `<run_dir>/net-sup.sock`.
 //!

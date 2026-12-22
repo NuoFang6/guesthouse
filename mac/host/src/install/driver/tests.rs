@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 use super::*;
 use crate::install::fake::FakeNetwork;
 use guesthouse_update_check::driver_manifest;

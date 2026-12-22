@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Live Apple Silicon Hypervisor.framework virtual machine assembly, control target,
 //! signal handling, and clean teardown.
 

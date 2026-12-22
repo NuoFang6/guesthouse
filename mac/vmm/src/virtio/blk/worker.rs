@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! VirtIO-Blk lock-protected used-ring batching, parallel pool job execution, and per-queue
 //! dispatcher loop (zero-hop QD=1 synchronous fast path + parallel worker pool burst path).
 

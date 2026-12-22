@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 use super::super::{RealSteps, Setup};
 use super::*;
 use crate::install::fake::{FakeGuest, FakeNetwork};

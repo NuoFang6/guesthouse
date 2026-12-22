@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Unit tests covering CLI flags, single-instance handoff, `ScreenPrefs`, and the Mac UI tabs and dialogs.
 
 mod issues;

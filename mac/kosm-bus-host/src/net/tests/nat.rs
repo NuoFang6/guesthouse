@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! End-to-end NAT, loopback isolation, PMTUD, `guestfwd`, and `hostfwd` tests for `NetService`.
 
 use super::{GuestShm, TempDir, make_callbacks};

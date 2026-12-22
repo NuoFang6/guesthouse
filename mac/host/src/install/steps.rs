@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The steps themselves: getting the installer, making the machine's disk, running the guest's
 //! installer with the answers we wrote, putting our driver in, and the first start.
 //!

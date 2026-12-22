@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Lean Windows helpers wrapping `guesthouse-recipes-core::lean` and live application over the
 //! virtio-serial guest channel.
 

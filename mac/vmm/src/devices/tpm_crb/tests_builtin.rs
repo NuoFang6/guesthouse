@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Crypto primitive vectors (HMAC-SHA256, KDFa/KDFe, AES-128-CFB, NIST P-256) and
 //! end-to-end Linux `tpm2-sessions` ECDH/HMAC/CFB/context tests for `BuiltinTpm2Backend`.
 

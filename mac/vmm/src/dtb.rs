@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Self-contained Flattened Device Tree (FDT v17) binary builder for EDK2 `ArmVirtQemu`
 //! and Linux ARM64 guests running on `guesthouse-vmm`.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Wire-validated DNS proxy, peer-pinned outbound UDP NAT, bounded `hostfwd` UDP sessions,
 //! and unprivileged ICMPv4 ping proxy.
 

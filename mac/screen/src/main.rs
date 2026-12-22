@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Standalone guest screen viewer binary entrypoint (`guesthouse-screen`).
 
 #[cfg(target_os = "macos")]

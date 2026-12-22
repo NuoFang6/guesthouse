@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! OS integration seam wrapping Keychain, NSUserDefaults, Metal telemetry, menu bar, Finder, and XPC.
 
 pub mod native;

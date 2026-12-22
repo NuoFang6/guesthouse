@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! L2/L3 control-plane responders, security filters, PMTUD, DHCPv4 server,
 //! IPv6 NDISC/RA, and upstream DNS discovery for Kosm-Net.
 

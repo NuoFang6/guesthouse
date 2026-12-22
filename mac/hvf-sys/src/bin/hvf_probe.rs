@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Live diagnostic probe for Apple's ARM64 `Hypervisor.framework` (macOS 15–27).
 //!
 //! Usage:

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Virtual USB 2.0 High-Speed UVC 1.0 camera (`VID=0x46f4`, `PID=0x4743`) attached to xHCI
 //! Port 3 and fed by raw `640x480` YUY2 frames (`614_400` bytes) over `<run_dir>/camera.sock`.
 //!

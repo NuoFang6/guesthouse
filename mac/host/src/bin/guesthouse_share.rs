@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! One WebDAV server in a machine's private run folder. With no arguments this
 //! still serves one connection on stdin/stdout for older QEMU builds.
 

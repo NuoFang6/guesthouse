@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Snapshots beside the agent, with `fake_vmm` standing in for `guesthouse-vmm`: refused while the agent runs the
 //! machine, taken and gone back to once it is off, and a going back a crash cut short finished before
 //! the machine starts.

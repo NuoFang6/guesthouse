@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! An agent left behind by a replaced app.
 //!
 //! When the app is replaced while its agent runs (an update inside the app, or a new copy put

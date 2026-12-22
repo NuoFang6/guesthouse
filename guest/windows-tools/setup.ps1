@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 #
 # What Guesthouse Tools' setup does in an x64 Windows guest once its files are in place, and what its
 # uninstaller undoes. Run by the setup program (windows/setup built with its `tools` feature), elevated,

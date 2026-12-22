@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 # Usage: first action of the limited Guesthouse Osmose logon task.
 # Retire only plain links to the old Desktop helper, in this user's Startup.
 # Never resolve user shortcuts in the elevated installer or run a target here.

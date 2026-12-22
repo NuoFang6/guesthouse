@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What is asked before a machine starts, as the Swift app asked it (`Library+Problems.swift`):
 //! memory against what the machines that run hold, then what the Mac has free now, then the
 //! room on the volume the machine's disk lies on, then a graphics driver known to be old or

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! macOS kernel-direct peer code-identity verification for `<run_dir>/mic.sock`.
 //!
 //! Uses `getsockopt(SOL_LOCAL, LOCAL_PEERTOKEN / LOCAL_PEERPID)` and Darwin's pure kernel

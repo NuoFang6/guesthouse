@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Surfaces Kosmodrom's library keeps itself (Mesa's `bridge/remote/PROTOCOL.md` section 7,
 //! protocol 1.9): a guest's kernel names a surface's pages to the library. The library hands out a
 //! Metal texture over those pages ([`Texture`]), and the frame export copies it into a slot on a

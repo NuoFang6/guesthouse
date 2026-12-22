@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! VMM backend preference and dual-backend (`QEMU` vs native `guesthouse-vmm`) routing policy.
 
 use super::VmmKind;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! `guesthouse-vm`: headless CLI entrypoint (no-op on non-macOS so the workspace builds everywhere).
 
 #[cfg(target_os = "macos")]

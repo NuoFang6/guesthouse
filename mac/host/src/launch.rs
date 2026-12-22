@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What starting a machine runs: the launch specification and command line of
 //! `guesthouse-pvg-host`, the graphics process. Paths here are absolute, so nothing depends on
 //! where the agent was started.

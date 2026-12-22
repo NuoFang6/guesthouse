@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Wave 2A WS-E security and performance regression tests:
 //! - `PERF-04`: anonymous SHM uses POSIX `shm_open`+`shm_unlink` (`PROX_FDTYPE_PSHM`)
 //!   with CSPRNG names, `FD_CLOEXEC`, and zero APFS files left on disk.

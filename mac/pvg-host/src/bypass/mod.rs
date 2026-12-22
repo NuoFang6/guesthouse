@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Kosmodrom, the guest's way to the Mac's GPU: the guest's drivers write their records into
 //! memory this process reads in place (Mesa's `src/kosmickrisp/bridge/remote/PROTOCOL.md`; the
 //! bytes are its `kosm_protocol.h`). The guest shows its frames through Kosmodrom too, which reach

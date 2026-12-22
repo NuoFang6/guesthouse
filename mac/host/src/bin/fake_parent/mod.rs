@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Shared by the stand-ins: they end when the program that started them does. A test that
 //! fails early leaves its machines running, and a stand-in that waited for ever would keep
 //! the pipes and sockets it inherited open, and with them whatever is waiting on those.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Bounded TCPv4/TCPv6 GSO/TSO validation and segmentation for Service 5 (`KOSM_BUS_SVC_NET`).
 
 use crate::net::ring::TxFrameMeta;

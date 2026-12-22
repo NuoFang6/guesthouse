@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Keep Kali's interactive installer on the display. Its reopen-console script
 //! looks up tty1 instead of tty0 and otherwise picks the serial port alone.
 

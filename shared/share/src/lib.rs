@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Shared folder constants and the WebDAV server used by hosts that serve a folder to a guest
 //! over HTTP on a local socket or stdin/stdout.
 

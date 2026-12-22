@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Unix socket framing, doorbell pipe helpers, and background RX loop for `pvg-fwd`.
 
 use std::io::{self, ErrorKind, Read, Write};

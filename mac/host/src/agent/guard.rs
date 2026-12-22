@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The graphics process: the graphics device runs in `guesthouse-pvg-host`, a process of its own,
 //! and QEMU forwards to it. The agent starts it first, waits for its socket, then starts QEMU;
 //! the two live and die together.

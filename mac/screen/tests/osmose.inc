@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 // Include inside the local AppKit replay immediately before its final PASS.
 assert([b.title isEqual:@"Windows — Notepad"]);
 for (int side = 32; side <= 64; side *= 2) {

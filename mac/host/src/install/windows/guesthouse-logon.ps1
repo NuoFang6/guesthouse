@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 # Usage: guesthouse-logon.ps1 [-Keep] during unattended setup. The Mac prepends
 # parameters and logon-secret.ps1. Only the protected copy runs with -FinishSid.
 $ErrorActionPreference = 'Stop'

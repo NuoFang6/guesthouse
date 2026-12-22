@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! macOS main entrypoint for `guesthouse-vm`.
 
 use guesthouse_core::{cli, store};

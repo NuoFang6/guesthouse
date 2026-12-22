@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Entry point for `Guesthouse` on macOS: parses launch flags, enforces single instance,
 //! runs the sequential `App` event loop, and drives the shared GPUI window.
 

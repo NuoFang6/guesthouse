@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What the two ends hold, and what to say when a text changes at either.
 
 use crate::wire::{self, Word};

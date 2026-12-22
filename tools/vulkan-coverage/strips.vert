@@ -1,5 +1,5 @@
 #version 450
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 layout(location = 0) flat out int strip;
 layout(location = 1) out vec2 uv;
 #ifdef INVARIANT

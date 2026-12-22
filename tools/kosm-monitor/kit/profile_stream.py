@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 """Read individual driver profiles for kosm-live and kosm-apps."""
 from collections import Counter, defaultdict
 from pathlib import Path

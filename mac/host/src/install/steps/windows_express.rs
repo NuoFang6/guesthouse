@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Windows Express can stop at an interactive Windows page for a long time. Resume the
 //! existing machine and require evidence from the running system before discarding its stick.
 

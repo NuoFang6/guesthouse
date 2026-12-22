@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Standard PCIe Host Bridge (`00:00.0`) and multi-function placeholder bridge (`00:<slot>.0`).
 
 use super::{BarDef, PciBdf, PciDevice};

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 #ifndef GH_MAC_BRIDGE_H
 #define GH_MAC_BRIDGE_H
 

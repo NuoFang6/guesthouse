@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Dedicated `kqueue` worker (`kosm-fs-io`) bridging BAR 4 rings and `guesthouse-fsd --shm`
 //! (either directly in local mode or via an out-of-process `FsdSupervisor` over `fsd-sup.sock`).
 

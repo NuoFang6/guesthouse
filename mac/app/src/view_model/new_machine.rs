@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! New Machine modal view model (Install Windows, Install Linux, Custom Linux ISO, Use Existing Disk, Import).
 
 use guesthouse_core::driver_update::package_of;

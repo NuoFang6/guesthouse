@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Bounded helper execution (`run_briefly`) and graphics process control-socket queries.
 
 use std::io::Read;

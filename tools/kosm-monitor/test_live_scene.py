@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 # Usage: python3 -IB tools/kosm-monitor/test_live_scene.py
 import argparse
 from pathlib import Path

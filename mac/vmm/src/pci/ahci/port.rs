@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Per-port AHCI 1.3.1 register state (`AhciPort`), COMRESET/SRST handling, and
 //! Command List / Command Header / H2D FIS / PRDT execution engine.
 

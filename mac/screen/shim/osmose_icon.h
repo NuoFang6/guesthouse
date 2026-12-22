@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 #import <AppKit/AppKit.h>
 
 // Guest bytes reach Apple's PNG decoder in this process. Pass on only the header

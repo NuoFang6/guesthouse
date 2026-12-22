@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 """One app-owned group. All device and PipeWire identities are local and ephemeral."""
 import array
 import contextlib

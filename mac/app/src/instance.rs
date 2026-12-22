@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Single-instance Unix domain socket coordinator for second-launch handoff.
 
 use std::io::{BufReader, Write};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Control+Option release chord state machine and Send Keys menu items.
 
 pub const MOD_CAPS_LOCK: u64 = 1 << 16;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! TCP transparent proxy, wire-validated DNS-over-TCP proxy, `hostfwd` TCP accept,
 //! `guestfwd` Unix bridge, and zero-copy pumping.
 

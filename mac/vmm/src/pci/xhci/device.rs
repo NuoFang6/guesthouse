@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! USB device trait, standard SETUP request decoding, and descriptor encoding helpers.
 
 /// Result of a USB control transfer (`EP0`).

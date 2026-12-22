@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! One bounded post-logon snapshot. The guest supplies no display strings.
 use serde::{Deserialize, Serialize};
 #[cfg(test)]

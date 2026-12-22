@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Sends a written report to the server with the system's `curl`, as the other hosts do, and reads
 //! the answer. The arguments and the reading are the shared crate's (and tested there against the
 //! Linux host's own); running curl is this file's.

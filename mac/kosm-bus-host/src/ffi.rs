@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! C FFI surface for `libkosm_bus_host.a`, matching `include/kosm_bus_host.h`
 //! byte-for-byte. All entry points validate pointers and catch Rust panics so
 //! unwinding never crosses the FFI boundary into QEMU.

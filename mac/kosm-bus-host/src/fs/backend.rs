@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Backend abstraction (`Local` in-process vs `Supervised` out-of-process) for `FsWorker`.
 
 use super::child::{FsdChild, FsdSpawnSpec};

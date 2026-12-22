@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 """Run with python3 -IB tests/linux-pvg/test_clipboard.py. No Wayland session required."""
 from pathlib import Path
 import json

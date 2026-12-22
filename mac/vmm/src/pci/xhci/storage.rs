@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! USB 3.0 Bulk-Only Transport (BOT) Mass Storage CD/DVD-ROM device reusing
 //! [`crate::pci::ahci::atapi::AtapiState`] and [`crate::pci::ahci::media::CdromMedia`] so EDK2
 //! `ArmVirtQemu`, Linux `usb-storage`, and Windows 11 ARM64 WinPE boot ISOs natively.

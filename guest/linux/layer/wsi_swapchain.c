@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 /* Swapchains, and frames for the viewer on the host. */
 #include "nvfwd_wsi.h"
 

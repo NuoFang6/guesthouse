@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Pairing, from the shared remote-view crate's host-timed pairing, over rmhost.
 //!
 //! rmhost keeps pairing's time itself, closes it itself and says what happened on its output

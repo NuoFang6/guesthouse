@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Hardened pure-Rust qcow2 (v2 & v3) to sparse raw disk image converter.
 //!
 //! Strictly rejects backing files, external data files, encryption, corrupt images, unknown

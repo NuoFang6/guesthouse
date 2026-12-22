@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! One removable CD per machine. The installer's boot and answer discs are separate.
 
 use super::{Agent, Status, lock, store};

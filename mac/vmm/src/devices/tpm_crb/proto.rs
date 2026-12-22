@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! TCG TPM 2.0 wire protocol constants and simple response builder.
 
 pub(super) const TPM2_HEADER_SIZE: usize = 10;

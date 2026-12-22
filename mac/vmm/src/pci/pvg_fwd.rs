@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Native Rust `pvg-fwd` PCIe graphics & Kosmodrom transport device (`00:10.0`) speaking the
 //! exact 32-byte wire protocol of `guesthouse-pvg-host`, `pvg.ko`, and `kosmfb.rom`.
 

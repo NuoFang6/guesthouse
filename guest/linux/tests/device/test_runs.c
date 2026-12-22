@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 /* Run lists: fixed cases, then random lists against a plain model of the rules. */
 #include "runs.h"
 

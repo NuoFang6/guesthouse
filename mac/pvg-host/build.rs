@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Builds the C and Objective-C files in `shim/` into one archive, on a macOS target only: the
 //! frame export, and the rmframes files it speaks through. The compiler is called as it is.
 //!

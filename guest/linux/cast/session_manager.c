@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 /*
  * The part of GNOME's session manager that the shell's Power Off and Restart need. Ubuntu's desktop here runs gnome-shell
  * on its own, without gnome-session, and the shell only offers those when org.gnome.SessionManager says they can be done.

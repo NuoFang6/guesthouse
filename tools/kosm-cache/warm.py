@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 # Usage: python3 -I tools/kosm-cache/warm.py pipelines.foz
 """Inspect a Fossilize v6 archive without launching any programs.
 Use --apply only on Linux AArch64 with trusted inputs and a private Mesa

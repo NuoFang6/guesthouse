@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Host-to-guest memory-pressure controller.
 //!
 //! macOS delivers edge-triggered `.warning`/`.critical` pressure transitions from

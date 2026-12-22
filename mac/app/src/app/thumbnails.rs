@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Live VM screen thumbnail snapshots polled from `guesthouse-frame-snap` or agent screenshots.
 
 use std::collections::HashMap;

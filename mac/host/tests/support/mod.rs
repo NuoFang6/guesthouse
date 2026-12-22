@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Stand-ins for what the agent finds on a developer's Mac, so the tests need nothing outside
 //! the checkout: UEFI firmware files, the native VMM stand-in (`fake_vmm`) with its companion
 //! helper binaries, and the graphics process with its Kosmodrom beside it.

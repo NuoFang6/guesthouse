@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! One macOS notification for a thread that already owns a wait. Register before
 //! checking the condition so a change between the check and the wait isn't lost.
 //! The caller always rechecks and can fall back to a timed check on error.

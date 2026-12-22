@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! C11 header ABI parity verification test against `include/kosm_bus_proto.h`
 //! and `include/kosm_bus_proto_services.h`.
 

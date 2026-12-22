@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Host-to-guest input routing for `MachineControlTarget` (`send_key` and `send_input`):
 //! injects directly into `<run_dir>/kosm-input.shm` (under advisory `flock` + direct MSI-X 4)
 //! once the guest Kosm-Input driver is active, and falls back to PL011 serial RX injection

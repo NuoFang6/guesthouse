@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! C FFI bindings for Phase 6 self-update installation.
 
 use crate::{error_json, into_c_string, store};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Everything the share does to the file system, from a handle on its root. Each path is stayed
 //! strictly inside that root so links or `..` segments cannot escape it.
 

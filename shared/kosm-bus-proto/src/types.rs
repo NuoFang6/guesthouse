@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Core `#[repr(C)]` Kosm-Bus wire structures matching `include/kosm_bus_proto.h`:
 //! service directory entries, shared-memory SPSC ring headers, generic
 //! descriptors, and the shared Admin Page with its clock seqlock.

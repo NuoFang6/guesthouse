@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! One display contract for machine settings, startup arguments and live changes.
 pub const MAX_MODES: usize = 16;
 pub const MOST_PIXELS: (u32, u32) = (5120, 2880);

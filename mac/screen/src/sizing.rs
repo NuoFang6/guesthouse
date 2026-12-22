@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Display size calculation, UserDefaults preference keys, and live-resize window jump helpers.
 
 #[derive(Debug, Clone, PartialEq, Eq)]

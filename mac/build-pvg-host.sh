@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 # Builds guesthouse-pvg-host, the graphics process (mac/pvg-host), for macOS on Apple silicon,
 # and puts it in the helpers folder that mac/nightly.sh --helpers takes, beside the QEMU that
 # qemu/mac/build.sh makes: target/mac-helpers unless told otherwise. Run from anywhere. In the app

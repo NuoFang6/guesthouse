@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Seatbelt-sandboxed `guesthouse-fsd --shm` child process management.
 
 use super::shm::{GHFS_CTRL_FD, GHFS_SHM_FD, move_fd_above};

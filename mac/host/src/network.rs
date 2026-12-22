@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Per-machine networking settings: NAT (default, with optional port forwards), macOS `vmnet`
 //! bridged networking, or offline (`none`), plus custom MAC addresses.
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Virtual TPM 2.0 (`swtpm`) and Secure Boot firmware configuration for managed VMs.
 
 use crate::launch::WINDOWS;

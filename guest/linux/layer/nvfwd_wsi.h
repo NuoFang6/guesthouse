@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 /*
  * An implicit Vulkan layer for a guest with no NVIDIA X driver or display. NVIDIA's own WSI wants its
  * X driver, so this layer answers every surface call and owns the swapchain: plain device-local

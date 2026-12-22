@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Pure-Rust symmetric & hash crypto primitives for `BuiltinTpm2Backend`:
 //! SHA-256, HMAC-SHA256, TCG `KDFa`/`KDFe`, and FIPS 197 AES-128-CFB128.
 

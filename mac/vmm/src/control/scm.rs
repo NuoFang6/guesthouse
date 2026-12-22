@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! `recvmsg` + `SCM_RIGHTS` file-descriptor capture for `<run_dir>/vmm.sock` control clients.
 //!
 //! Captures at most one `SCM_RIGHTS` descriptor per message, marks it `FD_CLOEXEC` immediately,

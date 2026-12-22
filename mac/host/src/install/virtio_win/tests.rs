@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 use super::*;
 use crate::install::fetch::{CurlTransport, Head};
 use sha2::{Digest, Sha256};

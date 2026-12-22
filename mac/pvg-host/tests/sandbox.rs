@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Empirical `T-JAIL-PVG` integration tests for `guesthouse-pvg-host`'s Seatbelt sandbox (`SEC-RT-01`).
 //!
 //! Covers:

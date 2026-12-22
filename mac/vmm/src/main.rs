@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! `guesthouse-vmm` native Apple Silicon ARM64 VMM executable entry point.
 
 use std::process::ExitCode;

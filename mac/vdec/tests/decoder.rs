@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The decoder's command line and the operations its sandbox must refuse.
 #![cfg(target_os = "macos")]
 

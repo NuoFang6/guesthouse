@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The switch for a machine's sound: the `sound` key of its `machine.json`, on unless the
 //! person turned it off, as on the Linux host. The card is in the machine either way; off, it is
 //! given QEMU's silent backend (`launch::qemu_args`) the next time the machine starts.

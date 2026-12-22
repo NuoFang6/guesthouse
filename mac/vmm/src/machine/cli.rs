@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! CLI argument parser and usage help text for `guesthouse-vmm`.
 
 use std::net::Ipv4Addr;

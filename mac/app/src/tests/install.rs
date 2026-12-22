@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The install sheet offers what the core installs: Install Linux's systems and desktops, and what
 //! Create sends the agent for each, caught on a socket standing in for the agent's.
 

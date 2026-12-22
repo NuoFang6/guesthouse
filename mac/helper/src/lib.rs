@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What a Mac helper shares with QEMU and with the process that takes its place.
 
 // The graphics device's wire tests use the message size on every host.

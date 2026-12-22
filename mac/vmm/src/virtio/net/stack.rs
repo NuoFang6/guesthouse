@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Core `smoltcp` dual-stack (IPv4 + IPv6) virtual Ethernet stack: ARP (including `guestfwd`
 //! IPs), DHCPv4, ICMPv4 Echo, IPv6 SLAAC/NDP/NAT, `kqueue`-dispatched TCP/UDP/Unix proxying,
 //! and shared `EgressPolicy` + `NatBudget` enforcement.

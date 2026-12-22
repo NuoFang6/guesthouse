@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Safe Rust wrapper around `iokit_usb.c` implementing [`UsbHostBackend`] via macOS `IOKit`.
 
 use std::collections::HashMap;

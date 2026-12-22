@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What the guest's display is made of, as Kosmodrom's library hands it over: its modes, the
 //! surfaces it shows, and the cursor's picture.
 

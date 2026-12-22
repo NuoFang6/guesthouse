@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Input delivery to `guesthouse-vmm`: zero-JSON shared-memory binary ring (`guesthouse-input-ring`)
 //! attached via `<run_dir>/input.ring` (or `<run_dir>/kosm-input.shm`), with a persistent
 //! non-blocking `<run_dir>/vmm.sock` `send_input` fallback while the guest Kosm-Input driver is

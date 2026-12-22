@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 #ifndef GUESTHOUSE_VDEC_PARAMETERS_H
 #define GUESTHOUSE_VDEC_PARAMETERS_H
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Interactive `<run_dir>/serial.sock` Unix stream socket server for PL011 UART0.
 //!
 //! Uses a single quiescent `kqueue` + wake-pipe thread (`pl011-serial-sock`, 0 idle wakeups/s)

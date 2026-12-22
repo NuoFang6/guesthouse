@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 // Native macOS IOKit USB host shim compiled directly against Apple SDK headers.
 
 #include <CoreFoundation/CoreFoundation.h>

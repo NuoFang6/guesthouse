@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Modern VirtIO 1.0 PCI transport and high-performance devices:
 //! multi-queue `virtio-blk`, `ram-swap` (`pv-hswap`), `virtio-rng`, and `smoltcp` `virtio-net`.
 

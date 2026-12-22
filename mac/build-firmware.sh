@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 # Stages ARM64 EDK2 UEFI firmware (edk2-aarch64-code.fd and edk2-arm-vars.fd, plus optional
 # edk2-aarch64-secure-code.fd) into a helpers/bundle Resources folder without requiring
 # qemu/mac/build.sh. Verifies SHA-256 digests when expected hashes are provided and records

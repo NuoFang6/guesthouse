@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! WHQL-signed VirtIO drivers from `virtio-win` for Windows 11 ARM64 guests: the network card's
 //! (`NetKVM`) and the serial ports' (`vioser`), which the clipboard's port needs.
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Service 4 (`KOSM_BUS_SVC_STREAM`):
 //! - Owns `<run_dir>/kosm-stream.shm` (12 MiB at `BAR4 + 0x01e1_0000`) for
 //!   Ch 0 (`agent`), Ch 1 (`clipboard`), Ch 2 (`drop`), and Ch 4 (`apps`), plus

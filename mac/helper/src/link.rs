@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! One message on QEMU's socket or the keeper's. Its first byte may bring a file.
 
 #[cfg(target_os = "macos")]

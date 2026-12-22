@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+# SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 # Usage in Windows PowerShell 5.1: .\Profile-App.ps1 -Exe 'C:\Games\Demo.exe' -ArgumentList @('-windowed', 'Map One')
 # Use -OutputRoot 'D:\Profiles' to choose the parent of the fresh capture folder.
 # Live: .\Profile-App.ps1 -Exe 'C:\Games\Demo.exe' -LiveDirectory 'Z:\Run01' -LiveSeconds 300

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Security regression tests for Kosm-Net:
 //! - `T-NET-2`: GSO/TSO amplification bounds (`gso_size = 1`, `MIN_GSO_MSS`, `MAX_GSO_SEGMENTS`,
 //!   `MAX_BATCH_SEGMENTS`)

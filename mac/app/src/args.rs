@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Command-line launch options matching the legacy Swift `LaunchOptions` and E2E flags.
 
 use std::path::PathBuf;

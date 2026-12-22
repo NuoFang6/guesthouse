@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Stand-in legacy QEMU and Kosm-Bus BAR 4 input ring consumers for unit and integration tests.
 
 use super::*;

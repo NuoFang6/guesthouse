@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Core Kosm-Bus v1.0 PCI identity, BAR 0/BAR 4 geometry, feature bits,
 //! service directory identifiers, MSI-X vectors, and control enums.
 

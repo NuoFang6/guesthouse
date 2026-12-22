@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 /* The list of what the device turned down, which a guest reads. It can't grow past its size. */
 #include "refused.h"
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! One listener for every connection of a machine's guest, on a socket in its private run folder.
 
 use crate::{MOST_QUIET, Share};

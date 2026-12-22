@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Finding the programs and firmware the app runs, so a person never has to type a path:
 //! `guesthouse-vmm` and QEMU, which run the machines, `guesthouse-kosm-helper`, and `rmhost`,
 //! which shares a machine's screen with other devices.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Lock-free binary-search MMIO router dispatching guest DataAbort accesses in O(log N).
 
 use core::fmt;

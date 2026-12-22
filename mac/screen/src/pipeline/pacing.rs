@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Intervals between distinct rmframes pictures actually presented by one Metal viewer.
 //!
 //! With `--print-stats` the viewer reports nearest-rank percentiles per tick.

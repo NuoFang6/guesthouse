@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Shared folder keys, path validation, and per-start Windows drive-mapping sticks.
 
 use crate::driver_update::carrier::{self, RUN_FILE, SHARED_FOLDER};

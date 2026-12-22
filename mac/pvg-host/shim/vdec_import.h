@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 /*
  * Mach IOSurface receiver for zero-copy hardware video decode in guesthouse-pvg-host.
  * Listens on VM-scoped bootstrap service guesthouse.<id>.vdec, manages a bounded

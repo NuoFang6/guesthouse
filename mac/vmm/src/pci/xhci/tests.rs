@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Unit tests for `XhciPci`: port status, command ring, descriptors, USB 3.0 BOT CD-ROM
 //! (`INQUIRY`, `READ_CAPACITY(10)`, multi-TRB `READ(10)`, live eject/swap), and USB HID
 //! Keyboard + Tablet parked Interrupt IN completion.

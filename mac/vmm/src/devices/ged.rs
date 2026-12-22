@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! ARM PrimeCell PL061 GPIO controller (`0x0908_0000`, GIC SPI 35) wired to
 //! `/gpio-keys/poweroff` (pin 3, Linux `KEY_POWER = 116`) for graceful guest powerdown.
 

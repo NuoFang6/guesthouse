@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! C interface entrypoints for Phase 5: host USB enumeration/hot-plug, virtual TPM 2.0 / Secure Boot
 //! status and settings, and host/VM GPU & memory telemetry.
 

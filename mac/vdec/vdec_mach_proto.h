@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 /*
  * Private Mach IPC protocol between sandboxed guesthouse-vdec and
  * guesthouse-pvg-host (VM-scoped Mach bootstrap service guesthouse.<id>.vdec).

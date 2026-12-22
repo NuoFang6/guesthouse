@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The environment of processes started by the Mac app, agent and helpers.
 //! Start from empty every time, including on helper replacement. Never forward a prefix.
 

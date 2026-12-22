@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Export telemetry counters and per-frame completion accounting for the control socket.
 
 use super::{FORMAT_L10R, FORMAT_RGHA};

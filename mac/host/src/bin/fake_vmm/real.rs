@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Test stand-in for `guesthouse-vmm` and `guesthouse-kosm-helper`.
 //!
 //! - When invoked as `guesthouse-kosm-helper` (or with a helper subcommand such as

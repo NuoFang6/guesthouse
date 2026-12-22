@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Host-private Unix microphone ingest (`<run_dir>/mic.sock`) for Kosm-Audio capture.
 //!
 //! Enforces strict host authority over microphone capture:

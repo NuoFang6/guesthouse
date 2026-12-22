@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Adding, renaming and finding QEMU through the C functions, in a support folder of their own.
 #![cfg(target_os = "macos")]
 

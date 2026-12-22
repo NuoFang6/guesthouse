@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Runtime control trait shared across VMM backends (QEMU QMP and native `guesthouse-vmm`).
 //!
 //! Every host can say whether a VM runs and ask its guest to shut down. The rest depends on what runs

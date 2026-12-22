@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! USB host device enumeration (`system_profiler`) and native `guesthouse-vmm` hot-plugging.
 
 use crate::store;

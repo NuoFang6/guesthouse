@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Unit tests for drag-and-drop guest file transfers across legacy RPC, base64 streaming,
 //! binary framing, and Kosm-Bus BAR 4 shared-memory ring transports.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Native Rust `KosmBusPci` device (`1af4:10f2`, class `08:80:00`, subsys `5258:4b42`,
 //! 32 MSI-X vectors) wrapping `guesthouse-kosm-bus-host` directly with zero C FFI and
 //! mapping BAR 4 SHM slices directly into Stage-2 guest physical memory.

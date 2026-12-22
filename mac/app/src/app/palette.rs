@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Command Palette items (`Cmd+K`) mirroring `shared/ui` `PaletteVm` entries.
 
 use guesthouse_ui::{MachineStatus, MachineVm, PaletteEntryVm, PaletteVm};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! xHCI 1.1 (`qemu-xhci`, `1b36:000d`, class `0C:03:30`) PCI configuration, BAR 0 register
 //! layout, port status bits, TRB types, and completion codes.
 

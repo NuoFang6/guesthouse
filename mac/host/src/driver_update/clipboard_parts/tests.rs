@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 use super::scripts::{HELPER_PROGRAM, PORT_CLOSED_EXIT, RUN_KEY, RUN_NAME};
 use super::*;
 use crate::install::windows::{CLIPBOARD_INSTALL_FILE, clipboard_helper_files};

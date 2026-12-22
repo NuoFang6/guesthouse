@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! One serial handshake per connection. Never replay a launch after a helper restart.
 use super::{GuestMessage, cells, layout};
 use std::io;

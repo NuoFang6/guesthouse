@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Settings that had no window: a Linux machine's TSO and memory give-back switches.
 
 use std::sync::Arc;

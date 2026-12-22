@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 use super::*;
 use crate::driver_update::published_version;
 use crate::install::driver::{MANIFEST_NAME, REQUIRED, fetch_package};

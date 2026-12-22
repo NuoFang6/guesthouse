@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Network, Sharing, Remote View, Remote Access, and MCP action handlers.
 
 use std::collections::HashMap;

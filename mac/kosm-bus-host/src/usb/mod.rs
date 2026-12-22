@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Out-of-process USB host passthrough (`guesthouse-kosm-helper usb-helper`) isolating
 //! macOS `IOKit` `IOUSBHostDevice` access outside `guesthouse-vmm`'s strict Seatbelt sandbox.
 

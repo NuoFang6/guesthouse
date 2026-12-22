@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Storage view model: main disk, APFS snapshots, extra disks, Duplicate/Throwaway/Export.
 
 use std::path::Path;

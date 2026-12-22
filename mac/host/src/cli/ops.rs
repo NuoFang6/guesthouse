@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Lifecycle, snapshot, cloning, guest-channel, and USB operations for `guesthouse-vm`.
 
 use crate::agent::{Agent, Config, InstallConfig};

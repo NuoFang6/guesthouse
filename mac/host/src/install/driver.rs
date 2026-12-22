@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The graphics driver's package for a Windows guest, as a release publishes it, and how it is got.
 //!
 //! **What a release must produce** (written down for whoever builds releases). The signing happens where releases are built, with a key that never leaves there

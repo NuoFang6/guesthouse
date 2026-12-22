@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Wire-validated IPv4/IPv6 DNS proxy, peer-pinned outbound IPv4/IPv6 UDP NAT,
 //! bounded UDP `hostfwd`, `guestfwd` TCP -> Unix stream proxy (with `getpeereid()` verification),
 //! and 256 KiB adaptive-buffer TCP proxying dispatched from `kqueue` readiness events.

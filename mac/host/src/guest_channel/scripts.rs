@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Guest-side virtio-serial agent scripts installed into Windows and Linux guests.
 
 /// PowerShell agent script running inside Windows guests on `\\.\Global\com.ruxn.guesthouse.agent`.

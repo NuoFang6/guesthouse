@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Fedora 45 for ARM: Fedora's generic cloud image for aarch64 (cloud-init, Fedora's own kernel),
 //! the SHA-256 Fedora publishes in its checksum file, and the answers cloud-init reads at the
 //! machine's first start.

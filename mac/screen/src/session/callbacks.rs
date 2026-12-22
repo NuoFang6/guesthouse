@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! C callbacks bridging Cocoa/AppKit events and rmframes reader events to `ScreenSession`.
 
 use super::*;

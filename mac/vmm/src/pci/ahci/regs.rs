@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! AHCI 1.3.1 (`ich9-ahci`) PCI configuration constants, HBA/port register offsets,
 //! FIS definitions, ATA opcodes, and ATAPI IDENTIFY PACKET DEVICE payload builder.
 

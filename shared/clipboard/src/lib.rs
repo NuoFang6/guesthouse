@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The rules of sharing copied text between a host's clipboard and a guest's, whichever host and
 //! guest they are. What may pass (some text, not too much, no NUL from the guest), the wire format
 //! (one JSON object a line: `{"text":"..."}` and `{"hello":1}`), the state that keeps a text from

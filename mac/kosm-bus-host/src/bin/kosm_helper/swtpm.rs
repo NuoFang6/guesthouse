@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! `swtpm-jail` subcommand for `guesthouse-kosm-helper`: applies `plans::swtpm`
 //! Seatbelt confinement and `execv`s `swtpm` in place with zero wrapper process.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! A qcow2 disk image converted into a sparse raw disk image in pure Rust.
 //!
 //! Fedora publishes its generic cloud image only as qcow2. Unallocated, zero-flagged, and

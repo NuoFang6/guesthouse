@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! A stand-in for `guesthouse-pvg-host`, for trying the agent with no graphics (`real.rs`).
 //! The program is for macOS; on any other system it does nothing, so the workspace builds everywhere.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! ARM PrimeCell PL011 UART0 (`0x0900_0000`, GIC SPI 33) with line-buffered
 //! `<run_dir>/console.log` capture, interactive `<run_dir>/serial.sock` Unix stream
 //! server, and host-to-guest RX injection.

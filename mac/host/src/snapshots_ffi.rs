@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The C functions for a machine's snapshots. Like the rest of the interface they give JSON text,
 //! freed with `guesthouse_string_free`, and a failure is `{"error": "..."}` with a sentence to show.
 

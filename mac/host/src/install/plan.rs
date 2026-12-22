@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What an install is made of: the same five steps for a Windows, an Ubuntu and a Debian machine,
 //! with each step's words as the install screens say them.
 

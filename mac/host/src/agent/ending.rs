@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! How a machine's QEMU ended, from what the agent can know of it.
 //!
 //! - Its own child: the wait status. Exit status 0 is a guest that powered off (or QEMU told to

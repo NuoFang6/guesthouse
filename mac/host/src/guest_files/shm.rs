@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Kosm-Bus BAR 4 shared-memory fast-path (`kosm-stream.shm`, Ch 2 RX ring) for drag-and-drop
 //! file transfer into the guest.
 

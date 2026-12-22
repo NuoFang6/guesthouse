@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Verified in-app self-update for Guesthouse on macOS: downloads a release `.dmg`, verifies
 //! SHA-256 and Apple code signature/team, stages the replacement bundle beside the running app,
 //! and launches a detached POSIX swapper that waits for this PID to exit, atomically swaps the

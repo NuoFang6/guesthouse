@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Pending command-line launch actions and handoff from a second app launch.
 
 use super::{App, Op, Tool, actions};

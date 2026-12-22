@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Cross-vCPU pause/resume barrier, unified `vtimer_offset`, and lock-free telemetry sampling.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};

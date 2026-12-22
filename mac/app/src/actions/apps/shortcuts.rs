@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The Mac's opt-in list lives outside the machine (and its imports and snapshots).
 use super::{App, MachineEntry, bundle::Receipt, enabled, run, viewer};
 use crate::actions::work;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! VirtIO 1.0 split virtqueue with chained descriptors, `VRING_DESC_F_INDIRECT`,
 //! `VIRTIO_RING_F_EVENT_IDX`, and `VRING_AVAIL_F_NO_INTERRUPT` support.
 

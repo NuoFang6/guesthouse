@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 /* The call rate: the burst, the steady rate, and the burst coming back. */
 #include "callrate.h"
 

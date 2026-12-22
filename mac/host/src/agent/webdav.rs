@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The Windows shared folder has one server for the lifetime of this QEMU.
 //! Each guest connection reaches the socket by name, so replacing a server
 //! needs neither a QEMU restart nor a new drive mapping.

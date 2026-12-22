@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! On-demand `kqueue`-driven audio manager thread (`kosm-audio-mgr`).
 
 use super::coreaudio::CoreAudioOutput;

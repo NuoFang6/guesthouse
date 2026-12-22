@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Host memory, graphics process metrics, and per-VM resident memory telemetry.
 
 use crate::{probe, process, store};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Cursor visibility, aspect-fit picture rectangle, and guest hardware cursor glyph metadata.
 
 #[derive(Debug, Clone, PartialEq, Eq)]

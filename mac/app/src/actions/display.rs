@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Display & Viewer action handlers writing `ScreenPrefs` and `driver_update`.
 
 use std::thread;

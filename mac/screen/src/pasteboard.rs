@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Viewer side of the session clipboard. Socket waits and tree I/O run off the input thread.
 use crate::ffi::*;
 use guesthouse_core::clipboard::{

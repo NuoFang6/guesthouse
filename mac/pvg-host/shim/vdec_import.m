@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 /*
  * Mach IOSurface receiver for guesthouse-pvg-host (vdec_import).
  * Runs on its own serial GCD dispatch queue; never blocks Kosmodrom's ring

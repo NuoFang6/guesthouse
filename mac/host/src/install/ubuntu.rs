@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Ubuntu for ARM: the official installer and its published checksums, and the answers its
 //! installer reads (cloud-init's autoinstall), in the shape the other hosts use
 //! (`windows/host/guest/linux/user-data` of the public repo).

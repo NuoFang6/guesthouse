@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Bounded AHCI background worker offloading ATAPI sector reads (`READ(10)` / `READ(12)`) off
 //! the vCPU MMIO thread so slow or stalled ISO reads never block vCPU `stop()`, MMIO, or VM
 //! teardown.

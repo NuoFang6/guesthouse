@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! In-kernel ARM GICv3 controller wrapper (`GICD`, `GICR`, `GICM` MSI frame) and [`IrqSink`]
 //! implementations for live Hypervisor.framework and entitlement-free tests.
 

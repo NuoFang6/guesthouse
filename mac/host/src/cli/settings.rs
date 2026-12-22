@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Settings, port forwarding, virtual disk, and machine creation handlers for `guesthouse-vm`.
 
 use crate::cli::Problem;

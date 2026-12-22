@@ -12,7 +12,7 @@ Windows, Ubuntu, Android, and macOS guests running real 3D, compute, and hardwar
 
 [![Checks](https://img.shields.io/github/actions/workflow/status/ruxnlabs/guesthouse/checks.yml?branch=main&style=flat-square&label=checks)](https://github.com/ruxnlabs/guesthouse/actions/workflows/checks.yml)
 [![Release](https://img.shields.io/github/v/release/ruxnlabs/guesthouse?style=flat-square&label=linux&color=2ea043)](https://github.com/ruxnlabs/guesthouse/releases/latest)
-[![Licence](https://img.shields.io/badge/licence-RUXN%20Personal%20Use%201.0-555?style=flat-square)](LICENSE)
+[![Licence](https://img.shields.io/badge/licence-RUXN%20Personal%20Use%201.1-555?style=flat-square)](LICENSE)
 
 <br>
 
@@ -108,7 +108,7 @@ Teams running Guesthouse on workstations, CI runners or GPU servers can arrange 
 
 Copyright (C) 2026 RUXN LLC.
 
-Licensed under the **RUXN Personal Use License 1.0** ([LICENSE](LICENSE)): free for individual personal, non-commercial use only, subject to the conditions and restrictions in `LICENSE` (including a strict prohibition on Anthropic, PBC and on knowingly coding, modifying, training or bundling with Claude models or tools; personal MCP control of your own VM or host via ruxn-mcp is allowed).
+Licensed under the **RUXN Personal Use License 1.1** ([LICENSE](LICENSE)): free for individual personal, non-commercial use only, subject to the conditions and restrictions in `LICENSE` (including no scraping for datasets and no training AI models on the code or docs).
 
 - **Commercial / business use:** requires a separate commercial license from RUXN LLC ([x@ruxn.com](mailto:x@ruxn.com)).
 - **Separate open-source components:** Separate open-source components (kernel drivers, QEMU patches, display drivers, WinFsp share helper, standalone Windows guest scripts, Nix/libvirt-spice packaging and docs, and third-party libraries) remain under their own licenses as listed in REUSE.toml, LICENSES/ and THIRD-PARTY.md.

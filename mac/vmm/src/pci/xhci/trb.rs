@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! xHCI TRB encoding/decoding, bounded ring cursor traversal, and Event Ring producer.
 
 use super::regs::*;

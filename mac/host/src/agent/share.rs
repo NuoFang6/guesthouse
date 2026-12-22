@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Running `rmhost serve` for a machine, so another device can view its screen with
 //! remoteman's viewer.
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Live macOS ARM64 `Hypervisor.framework` in-kernel GICv3 wrappers.
 
 use core::ptr::NonNull;

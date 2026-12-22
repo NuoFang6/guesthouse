@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Wait-free / lock-free read-side snapshot cell with deterministic reclamation.
 //!
 //! Readers borrow the current snapshot without taking locks, allocating memory, or bouncing a

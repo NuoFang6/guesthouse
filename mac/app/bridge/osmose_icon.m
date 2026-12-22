@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0 */
+/* SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1 */
 #import "../../screen/shim/osmose_icon.h"
 #import <CoreServices/CoreServices.h>
 

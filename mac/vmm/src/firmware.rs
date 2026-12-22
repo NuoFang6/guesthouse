@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Dual 64 MiB Intel CFI `pflash0` (RO UEFI firmware) and `pflash1` (RW persistent NVRAM)
 //! matching QEMU `virt`'s `pflash_cfi01` geometry for EDK2 `ArmVirtQemu` `NorFlashDxe`.
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The agent starting, watching and stopping machines, with `fake_vmm` standing in for
 //! `guesthouse-vmm` and `fake_pvg_host` for the graphics process.
 #![cfg(target_os = "macos")]

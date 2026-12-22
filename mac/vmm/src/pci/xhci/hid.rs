@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Virtual USB 2.0 HID Boot Keyboard (Port 1) and Absolute Tablet (Port 2) for pre-OS UEFI
 //! menus, Windows 11 Setup (WinPE), manual Linux ISOs, and pre-`0.4.0` Windows guests.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Whether a newer Guesthouse for the Mac is out, on the shared check (`guesthouse-update-check`,
 //! which the Linux and Windows hosts use): a release publishes a small file, the file says the
 //! newest version, and the shared code decides what that means for the running one. This only

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Shared test harness structs and helpers for out-of-process `NetHelper` tests.
 
 use super::dhcp_dns::{

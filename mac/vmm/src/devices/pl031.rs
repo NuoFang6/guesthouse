@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! ARM PrimeCell PL031 Real-Time Clock (`0x0901_0000`, GIC SPI 34).
 
 use std::sync::{Arc, Mutex};

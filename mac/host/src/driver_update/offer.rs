@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Which of Install, Update and Reinstall Driver a machine's page offers, and why one is off. Facts
 //! in, offers out, so the rules are tested here and the app only draws them. Install Clipboard
 //! Support is offered by `clipboard_parts::offer`, from the same facts.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! ATAPI / SCSI MMC-5 CD/DVD-ROM command state machine for AHCI `PACKET` (`0xA0`) commands.
 //!
 //! All control responses use fixed stack buffers and all sector reads stream in bounded 64 KiB

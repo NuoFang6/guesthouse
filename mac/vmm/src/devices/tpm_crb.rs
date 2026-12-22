@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! TCG PC Client Platform TPM Profile (PTP) 2.0 Command Response Buffer (CRB) MMIO device
 //! (`MSFT0101` at `0x090A_0000`, 4 KiB) with both an external `swtpm` Unix-socket backend
 //! and a self-contained in-process TPM 2.0 backend.

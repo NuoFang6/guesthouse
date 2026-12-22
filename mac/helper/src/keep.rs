@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! What outlives this process, so that another can take its place while the guest runs on.
 //!
 //! QEMU's `pvg-fwd` talks to one connection for the machine's life: when that closes, its device

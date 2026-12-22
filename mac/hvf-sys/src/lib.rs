@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Safe Rust wrapper around Apple's ARM64 `Hypervisor.framework` (macOS 15–27) plus a
 //! deterministic in-memory [`fake`] backend for entitlement-free VMM tests.
 

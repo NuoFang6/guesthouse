@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Extra raw disk images and custom disk-storage folder validation.
 //! NVMe uses the inbox driver on both systems. Linux also supports VirtIO block devices.
 

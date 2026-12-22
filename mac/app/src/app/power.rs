@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! Machine power actions share the same launch options for start and restart.
 
 use super::{App, Op, Prefs, Tool, actions};

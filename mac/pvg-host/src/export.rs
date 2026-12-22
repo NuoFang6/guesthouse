@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.0
+// SPDX-License-Identifier: LicenseRef-RUXN-Personal-1.1
 //! The guest's frames for other processes, with `--frames NAME`: the Guesthouse app's screen and
 //! remoteman's host piece read them by that bootstrap name, up to four readers at once.
 //!
