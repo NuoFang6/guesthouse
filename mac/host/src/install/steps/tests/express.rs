@@ -214,6 +214,8 @@ fn express_takes_a_helper_whose_port_was_closed_as_it_went_in_and_tells_of_one_t
         (false, "clipboard-helper failed 0xportclosed-v8", 8, None),
         // From a stick an older app made: which version it is stays unknown, whatever answers.
         (true, "clipboard-helper failed 0xportclosed", 0, None),
+        // In as well, and an answer on the port does not settle what is left to check.
+        (true, "clipboard-helper failed 0xoldpolicy-v8", 8, None),
         // One that is not in is no closed port, whatever answers.
         (true, "clipboard-helper failed exit-1", 0, Some("tools_setup")),
     ] {
@@ -235,7 +237,8 @@ fn express_takes_a_helper_whose_port_was_closed_as_it_went_in_and_tells_of_one_t
         if failure.is_none() {
             let folder = world.machines.join("m");
             let kept = record(&folder);
-            assert_eq!((kept.helper, kept.helper_failed.is_none()), (answers, answers));
+            let old_policy = said.contains("0xoldpolicy");
+            assert_eq!((kept.helper, kept.helper_failed.is_none()), (answers, answers && !old_policy));
             assert_eq!(kept.helper_version, version);
             assert!(
                 words::failed(driver_update::clipboard_parts::Part::ClipboardHelper, "0xportclosed")

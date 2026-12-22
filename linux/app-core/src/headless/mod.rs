@@ -299,8 +299,9 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
     crate::duplicate::sweep_abandoned(context);
     let gone = crate::throwaway::delete_finished(context);
     if !json {
-        for id in gone {
-            writeln!(out, "{id} had run and stopped, and was deleted, as it was made to be.")?;
+        for gone in gone {
+            writeln!(out, "{} had run and stopped, and was deleted, as it was made to be.", gone.id)?;
+            gone.left.map_or(Ok(()), |left| writeln!(out, "{left}"))?;
         }
     }
     let (machines, unreadable) = load_all(context);

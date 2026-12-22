@@ -6,6 +6,7 @@
 use crate::context::Context;
 use crate::disk_image::backing::checked_chain;
 use crate::disk_image::{disk_info, disk_size_gib};
+use crate::disk_users::{self, But, is_same_file};
 use crate::duplicate::{disk_in_use, disk_is_free};
 use crate::failure::{Failure, Result};
 use crate::library::{MAX_DISK_GIB, MIN_PLAIN_DISK_GIB};
@@ -125,7 +126,7 @@ pub fn add_virtual_disk(
         let said = String::from_utf8_lossy(&created.stderr);
         return Err(Failure(format!("The virtual disk could not be made: {}", said.trim())));
     }
-    let added = ExtraDisk { path: path_str };
+    let added = ExtraDisk { path: path_str, made: true };
     machine.extra_disks.push(added.clone());
     if let Err(failure) = machine.save(context) {
         machine.extra_disks.pop();
@@ -146,12 +147,13 @@ pub fn attach_virtual_disk(context: &Context, machine: &mut Machine, path: &str)
     if !file.is_file() {
         return Err(Failure(format!("{path} is not a file on this PC.")));
     }
-    if path == machine.disk {
+    if is_same_file(file, machine.disk.as_ref()) {
         return Err(Failure(format!("{path} is already this machine's main disk.")));
     }
-    if machine.extra_disks.iter().any(|disk| disk.path == path) {
+    if machine.extra_disks.iter().any(|disk| is_same_file(file, disk.path.as_ref())) {
         return Err(Failure(format!("{path} is already attached to this machine.")));
     }
+    disk_users::check_stands_by_itself(context, file)?;
     if let Some(other) = other_machines(context)
         .into_iter()
         .find(|other| other.disk == path || other.extra_disks.iter().any(|disk| disk.path == path))
@@ -163,7 +165,7 @@ pub fn attach_virtual_disk(context: &Context, machine: &mut Machine, path: &str)
         return Err(Failure(format!("{path} must be a qcow2 virtual disk.")));
     }
     checked_chain(file, &[])?;
-    let added = ExtraDisk { path: path.to_owned() };
+    let added = ExtraDisk::attached(path.to_owned());
     machine.extra_disks.push(added.clone());
     if let Err(failure) = machine.save(context) {
         machine.extra_disks.pop();
@@ -186,12 +188,13 @@ pub fn remove_virtual_disk(
     if delete_file && disk_in_use(path) {
         return Err(Failure::new("That disk is in use by a running VM."));
     }
-    let before = machine.extra_disks.clone();
-    machine.extra_disks.retain(|disk| disk.path != path);
-    if let Err(failure) = machine.save(context) {
-        machine.extra_disks = before;
-        return Err(failure);
+    let mut after = machine.clone();
+    after.extra_disks.retain(|disk| disk.path != path);
+    if delete_file {
+        disk_users::check_file(context, Path::new(path), But::After(&after))?;
     }
+    after.save(context)?;
+    *machine = after;
     if delete_file && Path::new(path).exists() {
         fs::remove_file(path)?;
     }
@@ -311,6 +314,15 @@ mod tests {
         assert!(attach_virtual_disk(&context, &mut vm, &d2.path).is_err(), "duplicate refused");
         let main_disk = vm.disk.clone();
         assert!(attach_virtual_disk(&context, &mut vm, &main_disk).is_err(), "main disk refused");
+        fs::copy(&d2.path, &main_disk).unwrap();
+        for (disk, name, why) in
+            [(&main_disk, "main.qcow2", "main disk"), (&d2.path, "again.qcow2", "already")]
+        {
+            let link = scratch.path(name);
+            std::os::unix::fs::symlink(disk, &link).unwrap();
+            let refused = attach_virtual_disk(&context, &mut vm, link.to_str().unwrap()).unwrap_err().0;
+            assert!(refused.contains(why), "by another name: {refused}");
+        }
 
         remove_virtual_disk(&context, &mut vm, &d2.path, true).unwrap();
         assert!(!Path::new(&d2.path).exists(), "delete removes file");
@@ -359,16 +371,16 @@ mod tests {
     #[test]
     fn machine_problems_validates_extra_disks() {
         let mut vm = Machine::new("win", "Win", "/m/disk.qcow2", "/m/vars.fd");
-        vm.extra_disks.push(ExtraDisk { path: "/m/extra.qcow2".into() });
+        vm.extra_disks.push(ExtraDisk::attached("/m/extra.qcow2".into()));
         assert!(vm.problems(28).is_empty());
 
-        vm.extra_disks.push(ExtraDisk { path: "/m/extra.qcow2".into() });
+        vm.extra_disks.push(ExtraDisk::attached("/m/extra.qcow2".into()));
         assert!(vm.problems(28).iter().any(|p| p.contains("attached twice")));
 
-        vm.extra_disks = vec![ExtraDisk { path: "relative.qcow2".into() }];
+        vm.extra_disks = vec![ExtraDisk::attached("relative.qcow2".into())];
         assert!(vm.problems(28).iter().any(|p| p.contains("full path")));
 
-        vm.extra_disks = vec![ExtraDisk { path: "/m/disk.qcow2".into() }];
+        vm.extra_disks = vec![ExtraDisk::attached("/m/disk.qcow2".into())];
         assert!(vm.problems(28).iter().any(|p| p.contains("main disk")));
 
         vm.kind = Kind::Linux;
