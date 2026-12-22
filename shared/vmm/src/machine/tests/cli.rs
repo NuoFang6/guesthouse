@@ -77,7 +77,7 @@ fn cli_parser_handles_all_required_flags_and_defaults() {
 }
 
 #[test]
-fn cli_parser_handles_full_wave4_profil_b_flags() {
+fn cli_parser_handles_a_full_set_of_flags() {
     let outcome = MachineConfig::parse_args([
         "--run-dir",
         "/s/Run/fed",
@@ -319,7 +319,7 @@ fn cli_parser_default_mtu_and_pvg_hostmem_follow_active_services() {
 }
 
 #[test]
-fn cli_parser_wave5_guest_defaults_and_order_independent_overrides() {
+fn cli_parser_guest_defaults_and_order_independent_overrides() {
     // Default (`--guest` omitted -> Linux): acpi=false, smbios=true, virtio, pvg_slot=0x10.
     let CliParseOutcome::Run(linux_default) =
         MachineConfig::parse_args(["--code", "/fw/code.fd", "--vars", "/vm/vars.fd"]).unwrap()
@@ -449,7 +449,7 @@ fn cli_parser_wave5_guest_defaults_and_order_independent_overrides() {
 }
 
 #[test]
-fn cli_parser_wave5_rejects_invalid_pvg_slot_guest_controller_and_tpm_conflict() {
+fn cli_parser_rejects_invalid_pvg_slot_guest_controller_and_tpm_conflict() {
     let base = ["--code", "/fw/code.fd", "--vars", "/vm/vars.fd"];
     for bad_slot in ["0", "0x00", "32", "0x20", "255", "-1", "bogus", "0xZZ"] {
         let mut args = base.to_vec();
