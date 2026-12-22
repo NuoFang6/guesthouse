@@ -255,7 +255,7 @@ if desired.
 
 ## Where things are
 
-- `shared/vmm/` (`guesthouse-vmm`) is the native Apple Silicon Hypervisor.framework VMM.
+- `shared/vmm/` (`guesthouse-vmm`) is the native Rust VMM (Hypervisor.framework on Apple Silicon, KVM on Linux).
 - `mac/kosm-bus-host/` (`guesthouse-kosm-helper`) runs the sandboxed networking, audio, and VirtIO-FS supervision helpers.
 - `mac/fsd/` (`guesthouse-fsd`) is the Seatbelt-sandboxed VirtIO-FS file service for Linux shared folders.
 - `mac/host/` is the Rust core: machines, the agent, installs, reports, the rules of the app's pages. The agent's Swift shell calls it through `mac/host/include/guesthouse_core.h`.
