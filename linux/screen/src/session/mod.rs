@@ -12,6 +12,7 @@ use crate::bench::LatencyTracker;
 use crate::frames::dbus_frames::DbusFrames;
 use crate::frames::forwarded_frames::ForwardedFrames;
 use crate::frames::socket_frames::SocketFrames;
+use crate::frames::vmm_frames::VmmFrames;
 use crate::frames::{
     CpuFrame, FrameRoute, FrameSource, SlotFrame, encode_thumbnail_bgra, thumbnail_from_slot,
 };
@@ -132,6 +133,8 @@ pub struct ScreenSession {
     pub gpu_socket: Option<SocketFrames>,
     pub forwarded_frames: Option<ForwardedFrames>,
     pub qemu_display: Option<DbusFrames>,
+    /// What QEMU's display is to it, for a VM on the native backend.
+    pub vmm_display: Option<VmmFrames>,
     pub guest_input: Option<Guest>,
     pub guest_tablet_primed: bool,
     pub forwarded_input: Option<ForwardedInput>,
@@ -244,6 +247,7 @@ impl ScreenSession {
             gpu_socket: None,
             forwarded_frames: None,
             qemu_display: None,
+            vmm_display: None,
             guest_input: None,
             guest_tablet_primed: false,
             forwarded_input: None,

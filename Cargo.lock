@@ -2580,6 +2580,10 @@ name = "guesthouse-frames-core"
 version = "0.23.0"
 
 [[package]]
+name = "guesthouse-gpu-worker-proto"
+version = "0.23.0"
+
+[[package]]
 name = "guesthouse-guest"
 version = "0.23.0"
 dependencies = [
@@ -3076,6 +3080,17 @@ dependencies = [
  "guesthouse-kosm-bus-host",
  "guesthouse-kosm-bus-proto",
  "libc",
+]
+
+[[package]]
+name = "guesthouse-virgl-worker"
+version = "0.23.0"
+dependencies = [
+ "guesthouse-frame-socket",
+ "guesthouse-gpu-worker-proto",
+ "guesthouse-jail",
+ "libc",
+ "tempfile",
 ]
 
 [[package]]

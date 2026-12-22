@@ -13,6 +13,7 @@
 //! guesthouse: clipboard-helper ok sign-in-v8    the same, but whoever is signed in must sign in again
 //! guesthouse: clipboard-helper failed exit-1
 //! guesthouse: clipboard-helper failed 0xportclosed-v8  in, but the port is shut to a person's rights
+//! guesthouse: clipboard-helper failed 0xoldpolicy-v8  in, but an old port policy may still be there
 //! ```
 //!
 //! **When they go.** A machine that has not reported a part as in gets it carried along with any
@@ -50,6 +51,9 @@ const SIGN_IN: &str = "sign-in";
 /// The code of a helper that is in, with its port shut to a person's rights as it went in. The
 /// guest's agent opens the port again at every start, so this need not hold after one.
 const PORT_CLOSED: &str = "0xportclosed";
+/// The code of a helper that is in, when Windows did not let its installer look at or undo the port
+/// policy older installs set for the whole class. Not a closed port.
+const OLD_POLICY: &str = "0xoldpolicy";
 
 /// The helper's versions, which come in pairs: without the optional Osmose executable (development
 /// builds), and with it, which also confirms its sign-in task and managed copy. `helper_script`
@@ -120,6 +124,10 @@ pub enum Said {
     PortClosed {
         version: Option<u8>,
     },
+    /// The helper is in, but the old class-wide port policy could not be looked at or undone.
+    OldPolicy {
+        version: u8,
+    },
     Failed {
         code: String,
     },
@@ -163,9 +171,9 @@ fn helper_in(word: &str) -> Option<Said> {
     Some(Said::HelperIn { sign_in, version })
 }
 
-/// The version in `0xportclosed-v8`.
-fn port_closed_version(code: &str) -> Option<u8> {
-    helper_version(code.strip_prefix(PORT_CLOSED)?.strip_prefix("-v")?)
+/// The version in `0xportclosed-v8` or `0xoldpolicy-v8`, `code` being the part before it.
+fn version_after(code: &str, said: &str) -> Option<u8> {
+    helper_version(said.strip_prefix(code)?.strip_prefix("-v")?)
 }
 
 /// Reads what the parts' entries said. Only whole lines of the shapes above are taken; the last
@@ -191,10 +199,15 @@ pub fn parse(text: &str) -> Heard {
                     None => continue,
                 },
                 ["failed", PORT_CLOSED] => Said::PortClosed { version: None },
-                ["failed", code] if port_closed_version(code).is_some() => {
-                    Said::PortClosed { version: port_closed_version(code) }
+                ["failed", code] if is_code(code) => {
+                    if let Some(version) = version_after(PORT_CLOSED, code) {
+                        Said::PortClosed { version: Some(version) }
+                    } else if let Some(version) = version_after(OLD_POLICY, code) {
+                        Said::OldPolicy { version }
+                    } else {
+                        Said::Failed { code: (*code).into() }
+                    }
                 }
-                ["failed", code] if is_code(code) => Said::Failed { code: (*code).into() },
                 _ => continue,
             };
             heard.helper = Some(said);
@@ -273,6 +286,11 @@ pub fn keep_heard(machine: &Path, heard: &Heard) {
             // It has replaced the one before, so that one's version does not hold any more.
             now.helper_version = version.unwrap_or(0);
             now.helper_failed = Some(PORT_CLOSED.into());
+        }
+        Some(Said::OldPolicy { version }) => {
+            now.helper_version = *version;
+            now.helper = true;
+            now.helper_failed = Some(OLD_POLICY.into());
         }
         Some(Said::Failed { code }) => now.helper_failed = Some(code.clone()),
         _ => {}
@@ -530,9 +548,14 @@ pub mod words {
 
     pub const PORT_CLOSED: &str = "The clipboard helper is in, but Windows keeps its port closed to the person signed in, so nothing is copied to or from the Mac. Restart Windows. If that does not help, update the Windows tools.";
 
+    pub const OLD_POLICY: &str = "The clipboard helper is in, but Windows did not let its installer check for an old setting that opened too many of the machine's ports. Update the Windows tools to try again.";
+
     pub fn failed(part: Part, code: &str) -> String {
         if part == Part::ClipboardHelper && code == super::PORT_CLOSED {
             return PORT_CLOSED.into();
+        }
+        if part == Part::ClipboardHelper && code == super::OLD_POLICY {
+            return OLD_POLICY.into();
         }
         format!("The {} did not go in ({code}).", part.title().to_lowercase())
     }

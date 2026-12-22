@@ -53,6 +53,7 @@ default-members = [
     "shared/drive-layout",
     "linux/frame-socket",
     "shared/frames",
+    "shared/gpu-worker-proto",
     "shared/guest-names",
     "guest/scripts",
     "windows/hcs",
@@ -86,6 +87,7 @@ default-members = [
     "shared/state",
     "windows/service",
     "linux/transport",
+    "linux/virgl-worker",
     "shared/update-check",
     "shared/vm-control",
     "shared/vmm",
@@ -115,6 +117,7 @@ guesthouse-daemon-shell = { path = "linux/daemon-shell" }
 guesthouse-app-core = { path = "linux/app-core" }
 guesthouse-frame-socket = { path = "linux/frame-socket" }
 guesthouse-frames-core = { path = "shared/frames" }
+guesthouse-gpu-worker-proto = { path = "shared/gpu-worker-proto" }
 guesthouse-sensors = { path = "linux/sensors" }
 guesthouse-settings-core = { path = "shared/settings" }
 guesthouse-snapshot-core = { path = "shared/snapshot" }
