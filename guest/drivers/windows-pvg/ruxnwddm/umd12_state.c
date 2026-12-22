@@ -676,7 +676,9 @@ HRESULT APIENTRY umd12_create_pso(D3D12DDI_HDEVICE h,
 
 			if (FAILED(hr)) {
 				umd12_log_graphics_fail(hr, &gd, rs, stages);
-				if (umd12_standin_on())
+				// (no stand-in for conservative rasterization: it
+				// would leave pixels out unseen)
+				if (umd12_standin_on() && !gd.RasterizerState.ConservativeRaster)
 					hr = umd12_standin_graphics(dev, &gd, &pso->inner);
 			} else
 				umd12_log_graphics_made(rs, stages);

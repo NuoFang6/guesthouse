@@ -23,7 +23,7 @@ It's early. It's test signed, so the guest runs with test signing on, and it has
 - Unordered access views other than a raw buffer, typed and structured buffers, and indirect dispatch are offered but thin. Pixel shaders can use them too, also rasterizer-ordered ones.
 - Target-independent rasterization, which feature level 11.1 asks for, is drawn at the colour target's own sample count. The driver says that the GPU is tile-based, as Apple's are, and what Direct2D draws has the same edges as at 11.0.
 - B4G4R4A4 textures, which 11.1 also asks for, aren't offered. `CheckFormatSupport` says so.
-- Direct3D 12 stops at feature level 12_0. Metal has no conservative rasterization, which 12_1 needs.
+- Direct3D 12 stops at feature level 12_1. See [Feature levels](#feature-levels).
 - Multisampling is 4x only. 2x, 8x and 16x aren't offered.
 - The driver offers no video decoder, so video is decoded on the CPU.
 - A process can hold about 1 GiB of GPU memory and 16,384 objects. A program that wants more gets out-of-memory.
@@ -102,7 +102,58 @@ Direct3D 11 programs get 11.1. The desktop compositor stays at 11.0.
 `RUXNUMD_PIPELINE=110` in a program's environment takes it back to 11.0, and
 `101` to 10.1.
 
-Direct3D 12 programs get 12_0.
+Direct3D 12 programs get 12_1 with conservative rasterization tier 1 when the
+Mac app has mesh stages (Kosmodrom 1.10), and 12_0 on an older one.
+`RUXNUMD_PIPELINE12=120` in a program's environment takes it back to 12_0
+without conservative rasterization. `DEFAULT_LEVEL` in
+`ruxnwddm/umd12_adapter.c` is what a program gets without the switch.
+
+## Conservative rasterization
+
+Metal has none. A Direct3D 12 pipeline that turns it on is drawn on object
+and mesh stages, which need Kosmodrom 1.10 on the Mac. The vertex shader
+runs in the object stage. The mesh stage runs the geometry shader, if there
+is one, and draws in place of each triangle the outline of all pixel centers
+whose pixels touch it, seven corners for a triangle that isn't clipped. The
+outline lies in the triangle's own plane, so depth and interpolated values
+are the triangle's, extrapolated, and the pixel shader stays as it is. With
+multisampling one triangle around the outline is drawn, so that every pixel is
+shaded once with all of its samples, and the pixel shader discards what the
+original doesn't touch.
+
+It is tier 1: pixels up to 1/64 pixel away can be drawn as well, up to 1/4
+where coordinates are very large, and triangles without area are left out.
+These pipelines fail to be made, with the reason in the log: with
+tessellation, with stream output, with a forced sample count other than the
+target's, with a geometry shader that emits lines, points, more than 18
+vertices or more than Metal's 32 KiB a mesh (16 vertices for each triangle),
+and with a pixel shader that reads `SV_Barycentrics` or uses
+`GetAttributeAtVertex`. ExecuteIndirect draws, also with root constants and
+root descriptors per command. Direct3D 11 doesn't offer it.
+
+These draws are left out: strips with adjacency, lists with adjacency when no
+geometry shader takes it, and ExecuteIndirect with vertex or index buffers per
+command. The log says which, at the first, second, fourth and so on, with how
+many there were.
+
+In an indexed triangle strip with cuts (`IBStripCutValue`), which way round a
+triangle is depends on all indices before it. Beyond 1024 indices a compute
+pass goes through them once before the draw. It takes about 5 ms for a million
+indices on an M5, and splits the render pass. ExecuteIndirect has 16 MiB for
+these tables, shared equally by its commands. A command whose strip needs more
+draws nothing, and the log says so when the index buffer is large enough for
+that.
+
+Where a triangle's plane leaves the depth range within a pixel of its edge,
+Metal's depth clamp draws about one pixel in a million twice. With
+multisampling, a triangle whose plane has its horizon nearby is drawn as the
+outline after all. Pixels on that outline's inner edges are then shaded twice,
+and one that the horizon passes through can mix values from both sides.
+
+Every triangle is one mesh threadgroup and five or more triangles, about 60
+ns of GPU time each on an M5: 8 ms for 130,000. Programs that don't use
+conservative rasterization keep their pipelines unchanged. `d3d12conservative.exe`
+checks it, see BUILDING.md.
 
 ## Rasterizer-ordered views
 
