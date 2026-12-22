@@ -425,7 +425,10 @@ impl ThrowawayRun {
             },
             ..plan.clone()
         };
-        let jail = applied.jail.clone().map(|jail| applied.with_backing_files(jail)).transpose()?;
+        let jail = match (&self.writes, applied.jail.clone()) {
+            (Writes::Native(_), jail) => jail,
+            (_, jail) => jail.map(|jail| applied.with_backing_files(jail)).transpose()?,
+        };
         Ok(VmPlan { jail, ..applied })
     }
 
