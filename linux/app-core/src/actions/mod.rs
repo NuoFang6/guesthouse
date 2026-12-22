@@ -97,7 +97,7 @@ use crate::screen_gpu::setup_card;
 use crate::settings::max_vram_gib_for;
 use crate::snapshots::{delete_snapshot, go_back, take_snapshot};
 use crate::start_checks::{card_mates, start_problems, video_cap};
-use crate::tasks::{TaskRecord, write_task};
+use crate::tasks::{TaskRecord, wait_for_launch, write_task};
 use crate::text::shell_quote;
 use crate::vm_args::{Boot, VmPlan};
 use crate::vm_control::{QmpControl, VmmControl};
@@ -878,8 +878,15 @@ fn take_lock(context: &Context) -> Result<File> {
     // A task can be the first thing to run on a new install, with no run folder yet.
     context.make_run_folder(None)?;
     let lock = File::create(context.run_folder(None).join(LOCK_FILE))?;
-    flock(&lock, FlockOperation::NonBlockingLockExclusive)
-        .map_err(|_| Failure::new("Something else is still in progress."))?;
+    let take = || flock(&lock, FlockOperation::NonBlockingLockExclusive);
+    // The tests of one process start programs from many threads. Until a new one runs its program, it has
+    // the lock of whichever test is at work just then.
+    #[cfg(test)]
+    let take = || {
+        let again = || std::thread::sleep(Duration::from_millis(5));
+        (0..50).find_map(|_| take().map_err(|_| again()).ok()).map_or_else(take, Ok)
+    };
+    take().map_err(|_| Failure::new("Something else is still in progress."))?;
     Ok(lock)
 }
 
@@ -892,6 +899,7 @@ pub fn run_task(
     machine_id: &str,
     arguments: &[String],
 ) -> Result<()> {
+    wait_for_launch(context);
     let machine =
         match crate::machine::id_from_argument(context, machine_id).and_then(|id| load(context, &id)) {
             Ok(machine) => machine,
