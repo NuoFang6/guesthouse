@@ -13,6 +13,7 @@ use crate::setup::checks::machine_gpu_warning;
 use crate::start_checks::start_problems;
 use crate::text::shell_quote;
 use crate::vm_args::{Boot, VmPlan, memory_files_in};
+use crate::vmm_backend::runs_native;
 use std::io::Write;
 use std::path::Path;
 
@@ -23,6 +24,12 @@ const SOCKET_WAIT: &str = "0.2";
 /// The plan for a machine as it would run beside the user's own tools, or why it can't.
 fn plan(context: &Context, machine: &Machine) -> Result<VmPlan> {
     let name = &machine.name;
+    if runs_native(machine) {
+        return Err(Failure(format!(
+            "{name} runs on the native backend, and command only writes out what QEMU would be started with. \
+             Start it with Guesthouse."
+        )));
+    }
     if machine.uses_startup_ram() {
         return Err(Failure::new("Choose a fixed RAM size before exporting a standalone command."));
     }

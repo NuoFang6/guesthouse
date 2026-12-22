@@ -9,6 +9,7 @@ use super::{KEY_POLL, Task, guest_tools, plan_for, start_if_there_is_room};
 use crate::agent::{QUICK_SECONDS, guest_script, make_password, make_token};
 use crate::context::Context;
 use crate::disk_image::disk_size_gib;
+use crate::disk_image::format::DiskFormat;
 use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
 use crate::guest_driver_store;
@@ -399,6 +400,7 @@ pub fn install(task: &mut Task) -> Result<()> {
     if !task.machine.owns_files(context) {
         return Err(Failure::new(NOT_IN_FOLDER));
     }
+    crate::native_limits::check_install(context, &task.machine)?;
     let mut found: Vec<String> = start_problems(context, &task.machine)?;
     found.retain(|problem| !problem.contains("is missing"));
     if !Path::new(&task.machine.iso).exists() {
@@ -412,10 +414,9 @@ pub fn install(task: &mut Task) -> Result<()> {
     // The answer file counts on it, and all that was here goes anyway.
     task.machine.tpm = true;
     task.machine.save(context)?;
-    let size = disk_size_gib(&task.machine.disk)? as u32;
+    let size = disk_size_gib(&task.machine.disk, DiskFormat::of_main(&task.machine))?.ceil() as u32;
     complete_host_driver(task)?;
     make_answer_disc(context, &task.machine)?;
-    fs::remove_file(&task.machine.disk)?;
     make_disk(context, &task.machine, size)?;
     // What's written down about the Windows that was on the disk would be believed of the new one,
     // which then gets no package for its vendor number and no display driver.

@@ -162,6 +162,7 @@ fn disks_in_use(machine: &Machine) -> Vec<&str> {
 fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let mut settings_problems = machine.problems(max_vram_gib_for(context, machine));
     settings_problems.extend(crate::cpu_placement::problem(context, machine));
+    settings_problems.extend(crate::native_limits::disk_problem(machine));
     settings_problems.extend(system_drive_problems(context, machine));
     let missing = |path: &String| !path.is_empty() && !Path::new(path).exists();
     let extra = machine.extra_disks.iter().map(|disk| &disk.path);

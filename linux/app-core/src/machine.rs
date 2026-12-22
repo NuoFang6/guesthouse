@@ -6,6 +6,7 @@ use crate::disk_image::backing::BackingFile;
 use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
 use crate::network::{self, Forward, Mode};
+use crate::own_files;
 use crate::settings::write_json;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -384,6 +385,10 @@ pub struct Machine {
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_color: Option<String>,
+    /// Which hypervisor backend runs this machine (`qemu`, `native`, or `auto`). Left out of the
+    /// file when `qemu`, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "crate::vmm_backend::VmmBackend::is_default")]
+    pub vmm_backend: crate::vmm_backend::VmmBackend,
 }
 
 impl Machine {
@@ -457,6 +462,7 @@ impl Machine {
             allow_mcp: false,
             icon: None,
             icon_color: None,
+            vmm_backend: crate::vmm_backend::VmmBackend::default(),
         }
     }
 
@@ -804,6 +810,16 @@ impl Machine {
         self.write(context)
     }
 
+    /// The same, for a save that names other disks than before: once this returns, a power cut can't take
+    /// it back, and before that it leaves the settings that name the old ones.
+    pub(crate) fn save_disks(&self, context: &Context) -> Result<()> {
+        self.check_to_save(context)?;
+        let text = serde_json::to_string_pretty(self).map_err(|error| Failure(error.to_string()))?;
+        own_files::replace(context, self, &self.folder(context).join(MACHINE_FILE), |new| {
+            Ok(fs::write(new, text + "\n")?)
+        })
+    }
+
     /// Whether the saved file has the switch `name` on, or nothing if there's no file to say.
     fn saved_switch(&self, context: &Context, name: &str) -> Option<bool> {
         let text = fs::read_to_string(self.folder(context).join(MACHINE_FILE)).ok()?;
@@ -811,12 +827,13 @@ impl Machine {
         Some(saved.get(name).and_then(serde_json::Value::as_bool).unwrap_or(false))
     }
 
+    pub(crate) fn check_to_save(&self, context: &Context) -> Result<()> {
+        let found = self.problems(crate::settings::max_vram_gib_for(context, self)).into_iter().next();
+        found.map_or(Ok(()), |problem| Err(Failure(problem)))
+    }
+
     fn write(&self, context: &Context) -> Result<()> {
-        if let Some(problem) =
-            self.problems(crate::settings::max_vram_gib_for(context, self)).into_iter().next()
-        {
-            return Err(Failure(problem));
-        }
+        self.check_to_save(context)?;
         write_json(&self.folder(context).join(MACHINE_FILE), self)
     }
 }

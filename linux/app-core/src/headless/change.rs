@@ -2,7 +2,7 @@
 //! machine can't have changed, and here the same is refused in words.
 
 use super::args::Forwarding;
-use super::{drive, run_task};
+use super::{backend, drive, run_task};
 use crate::context::Context;
 use crate::disk_image::backing::chain_to_record;
 use crate::display::{Driver, DriverPackage, forget_note, read_state};
@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
 const FOLLOWS_THIS_PC: &str = "Use the entire CPU is on, so the cores follow this PC. Turn it off first, in the \
                                app's Hardware settings under Processor and Memory.";
-const SETTINGS: [&str; 36] = [
+const SETTINGS: [&str; 38] = [
     "cores",
     "ram",
     PROFILE,
@@ -38,6 +38,7 @@ const SETTINGS: [&str; 36] = [
     "network",
     "passt",
     VIRTIO_NET,
+    VIRTIO_DISK,
     "bridge",
     "only-through",
     "dns",
@@ -65,9 +66,11 @@ const SETTINGS: [&str; 36] = [
     "pause-on-sleep",
     "idle-action",
     "idle-minutes",
+    backend::SETTING,
 ];
 use guesthouse_remote_view_core::stream_clocks::SETTING as STREAM_CLOCKS;
 const VIRTIO_NET: &str = "virtio-net";
+pub(super) const VIRTIO_DISK: &str = "virtio-disk";
 pub(super) const START_SNAPSHOTS: &str = "start-snapshots";
 const PROFILE: &str = "profile";
 const VIRTIO_NET_IS_PLAIN: &str =
@@ -435,6 +438,27 @@ pub(super) fn set(
             }
             machine.virtio_net = on_or_off(key, value)?;
         }
+        VIRTIO_DISK => {
+            only_for_windows(&machine, key)?;
+            must_be_off(context, &machine)?;
+            if machine.installing || machine.throwaway {
+                return Err(Failure::new(
+                    "The disk of a throwaway, or of one still to install, stays where it is.",
+                ));
+            }
+            let says = if on_or_off(key, value)? {
+                crate::actions::allow_virtio(context, &machine)?;
+                "A start moves its disk to virtio once Windows is ready for it."
+            } else {
+                crate::actions::leave_virtio(context, &machine)?;
+                if machine.virtio_disk {
+                    "Its next start moves its disk to NVMe, and no start moves it to virtio again."
+                } else {
+                    "Its disk is not on virtio, and no start moves it there."
+                }
+            };
+            return Ok(writeln!(out, "{says}")?);
+        }
         "bridge" => {
             not_for_ubuntu(&machine)?;
             must_be_off(context, &machine)?;
@@ -457,6 +481,10 @@ pub(super) fn set(
             let address = if value.eq_ignore_ascii_case("auto") { "" } else { value };
             set_dns(context, &mut machine, address)?;
             return said(out, key, value);
+        }
+        backend::SETTING => {
+            must_be_off(context, &machine)?;
+            return backend::set(context, &machine, value, out);
         }
         "vendor-id" => {
             only_for_windows(&machine, key)?;
@@ -612,6 +640,10 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
             line(out, "ram-ceiling", &format!("{} GiB", plan.ceiling_gib))?;
         }
     }
+    line(out, backend::SETTING, &machine.vmm_backend.as_str())?;
+    if let Some(old) = crate::old_disk::old_disk(context, machine) {
+        line(out, "old-disk", &old.kept.disk)?;
+    }
     let has = profile::matching(machine, &profile::pc(context, machine));
     line(out, PROFILE, &has.map_or("custom".to_owned(), |which| which.name().to_lowercase()))?;
     if machine.kind != Kind::Linux {
@@ -645,6 +677,11 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
         let auto =
             if machine.throwaway { "none, as it's a throwaway" } else { switch(machine.auto_snapshot_on()) };
         line(out, "auto-snapshot", &done_to_windows(auto))?;
+        let disk = match (machine.virtio_disk, crate::actions::virtio_disk_is_leaving(context, machine)) {
+            (true, true) => "on, and off from its next start",
+            (on, _) => switch(on),
+        };
+        line(out, VIRTIO_DISK, &done_to_windows(disk))?;
         if machine.windows_maker() == Some(GpuMaker::Nvidia) {
             line(out, "dlss", &done_to_windows(switch(machine.nvapi_wrapper())))?;
             line(out, STREAM_CLOCKS, &switch(machine.stream_clocks()))?;

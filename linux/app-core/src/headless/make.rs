@@ -27,6 +27,7 @@ use crate::setup::checks::machine_gpu_warning;
 use crate::setup::driver::Extraction;
 use crate::setup::intel_driver::{read_intel_installer, unpack_intel};
 use crate::tasks::{State, status};
+use crate::vmm_backend::VmmBackend;
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 
@@ -44,6 +45,14 @@ fn kind_text(kind: Kind) -> &'static str {
         Kind::Plain => "a plain VM",
         Kind::Linux => "Ubuntu",
     }
+}
+
+/// What runs a machine, by its name in the settings. There is no choosing `auto` here, as a machine's disk is
+/// made for one of the two.
+pub(super) fn read_backend(what: &str, word: &str) -> Result<VmmBackend> {
+    VmmBackend::parse(word)
+        .filter(|backend| *backend != VmmBackend::Auto)
+        .ok_or_else(|| Failure(format!("{what} is native or qemu.")))
 }
 
 fn read_kind(word: &str) -> Result<Kind> {
@@ -213,6 +222,7 @@ fn new_mac(context: &Context, name: &str, options: &NewOptions, out: &mut dyn Wr
         options.set_up_for,
         options.lean,
         options.skip_scanning,
+        options.backend,
     ];
     if others.iter().any(Option::is_some) {
         return Err(Failure::new("A macOS machine takes --disk, --cores and --ram, and nothing else."));
@@ -247,6 +257,7 @@ fn new_android(context: &Context, name: &str, options: &NewOptions, out: &mut dy
         options.set_up_for,
         options.lean,
         options.skip_scanning,
+        options.backend,
     ];
     if others.iter().any(Option::is_some) {
         return Err(Failure::new(
@@ -361,6 +372,8 @@ pub(super) fn new_machine(
     }
     extras.lean = lean_for(windows, options, &extras, out)?;
     extras.windows_server = server;
+    extras.backend = options.backend.map(|word| read_backend("--backend", word)).transpose()?;
+    extras.check_backend(kind)?;
     extras.scan_exclusions = skipped_folders(options, &extras, out)?;
     let new = NewMachine {
         name: name.to_owned(),
@@ -402,6 +415,9 @@ pub(super) fn new_machine(
     writeln!(out, "Made {} in {}.", machine.name, machine.folder(context).display())?;
     if !machine.disk_folder.is_empty() {
         writeln!(out, "Its disk is in {}.", machine.disk_folder)?;
+    }
+    if machine.vmm_backend == VmmBackend::Native {
+        writeln!(out, "It runs on the native backend, with a raw disk.")?;
     }
     if windows {
         writeln!(out, "{}", access_text(&new.access))?;

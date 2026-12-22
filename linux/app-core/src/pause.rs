@@ -110,6 +110,9 @@ pub fn refusal(context: &Context, machine: &Machine) -> Option<String> {
     if machine.installing {
         return Some("The machine is being installed, so it can't be paused.".to_owned());
     }
+    if machine.has_gpu() && crate::vmm_backend::runs_native(machine) {
+        return Some("Pause has not been tested with a card on the native backend yet.".to_owned());
+    }
     match card_maker(context, machine)? {
         Ok(maker) if TESTED_ON.contains(&maker) => None,
         Ok(maker) => Some(format!("Pause has not been tested on {} cards yet.", maker.name())),

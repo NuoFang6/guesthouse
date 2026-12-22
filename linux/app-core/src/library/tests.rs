@@ -456,6 +456,37 @@ fn a_machine_whose_other_drive_is_gone_can_be_forgotten_whole() {
 }
 
 #[test]
+fn a_machine_whose_other_drive_is_gone_keeps_its_folder_while_a_vm_has_a_raw_disk_in_it() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let other = scratch.path("other-drive");
+    fs::create_dir_all(&other).unwrap();
+    let elsewhere = NewMachine { disk_place: other.display().to_string(), ..plain(&scratch, "Far", None) };
+    let made = create(&context, &elsewhere).unwrap();
+    let folder = made.folder(&context);
+    let extra = folder.join("data.raw");
+    fs::write(&extra, vec![0x33; 1 << 16]).unwrap();
+    let made = Machine {
+        disk: other.join("far/disk.raw").display().to_string(),
+        extra_disks: vec![crate::machine::ExtraDisk::attached(extra.display().to_string())],
+        vmm_backend: crate::vmm_backend::VmmBackend::Native,
+        ..made
+    };
+    made.save(&context).unwrap();
+    fs::remove_dir_all(&other).unwrap();
+    let before = sorted_names(&folder);
+    let vm = crate::disk_image::hold::tests::RawDiskUser::of(&extra);
+    assert_eq!(remove_entry(&context, &made).unwrap_err().0, crate::duplicate::DISK_IN_USE);
+    assert_eq!(sorted_names(&folder), before);
+    drop(vm);
+    assert!(will_stay_text(&context, &made, false).contains("data.raw"));
+    remove_entry(&context, &made).unwrap();
+    assert!(fs::read(&extra).unwrap() == [0x33; 1 << 16], "it stays, as was said");
+    assert!(left_behind(&context, &made).unwrap().contains("data.raw"));
+    assert!(!folder.join("machine.json").exists());
+}
+
+#[test]
 fn a_disk_place_that_is_taken_or_no_folder_is_refused() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
@@ -600,4 +631,51 @@ fn only_windows_is_made_lean_and_the_machine_keeps_the_choice() {
     let usual =
         create_with(&context, &NewMachine { name: "Win2".into(), ..new }, &Extras::default()).unwrap();
     assert!(!usual.folder(&context).join(crate::lean::LEAN_FILE).exists());
+}
+
+/// What the native backend takes: a raw disk that is all holes, and raw firmware settings whatever the
+/// distribution's are.
+#[test]
+fn a_machine_for_the_native_backend_has_a_raw_disk_and_raw_firmware_settings() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    let extras = Extras { backend: Some(VmmBackend::Native), ..Extras::default() };
+    let new = NewMachine { windows_disc: true, ..plain(&scratch, "Raw", None) };
+    let refused = create_with(&context, &new, &extras).unwrap_err().0;
+    assert!(refused.contains("guesthouse-vmm was not found"), "{refused}");
+    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
+    crate::testing::with_native_backend(&scratch, &context);
+    let windows = NewMachine { kind: Kind::Windows, ..new.clone() };
+    let refused = create_with(&context, &windows, &extras).unwrap_err().0;
+    assert!(refused.starts_with("Windows can't be installed on the native backend"), "{refused}");
+    assert!(sorted_names(&context.paths.machines).is_empty(), "a refusal makes nothing");
+    let raw = scratch.write("firmware/keys.fd", vec![7; 1 << 16]);
+    let template = scratch.path("firmware/keys.qcow2");
+    let made = std::process::Command::new("qemu-img")
+        .args(["convert", "-f", "raw", "-O", "qcow2"])
+        .args([&raw, &template])
+        .status();
+    assert!(made.unwrap().success());
+    fs::set_permissions(&template, fs::Permissions::from_mode(0o444)).unwrap();
+    context.paths.firmware.vars_secure = template;
+    let machine = create_with(&context, &new, &extras).unwrap();
+    assert_eq!(load(&context, "raw").unwrap(), machine);
+    assert_eq!(machine.vmm_backend, VmmBackend::Native);
+    assert!(machine.disk.ends_with("/raw/disk.raw") && machine.owns_files(&context));
+    assert_eq!(fs::metadata(&machine.disk).unwrap().len(), 2 << 30);
+    assert_eq!(fs::metadata(&machine.disk).unwrap().blocks(), 0);
+    assert_eq!(fs::read(&machine.vars).unwrap(), fs::read(&raw).unwrap());
+    fs::write(&machine.vars, "the guest's own").unwrap();
+    // Made anew, as an install does, in one step and not while a VM has it.
+    fs::write(&machine.disk, "all the user has").unwrap();
+    let vm = crate::disk_image::hold::tests::RawDiskUser::of(Path::new(&machine.disk));
+    assert_eq!(make_disk(&context, &machine, 1).unwrap_err().0, DISK_IN_USE);
+    assert_eq!(fs::read(&machine.disk).unwrap(), b"all the user has");
+    assert_eq!(fs::read(&machine.vars).unwrap(), b"the guest's own");
+    drop(vm);
+    make_disk(&context, &machine, 1).unwrap();
+    assert_eq!(fs::metadata(&machine.disk).unwrap().len(), 1 << 30);
+    assert_eq!(fs::read(&machine.vars).unwrap(), fs::read(&raw).unwrap());
+    let left = sorted_names(&machine.folder(&context));
+    assert_eq!(left, ["disk.raw", "machine.json", "vars.fd"]);
 }

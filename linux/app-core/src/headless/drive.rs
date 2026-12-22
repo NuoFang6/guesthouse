@@ -17,7 +17,7 @@ const NO_DRIVE: &str = "none";
 pub(super) const NOT_USED: &str = "not used, as it starts from a drive";
 /// The settings that a start puts in Windows, and those about the disk image. Such a machine has neither
 /// until it is set back to its image, which has them as they were.
-const FOR_AN_IMAGE: [&str; 11] = [
+const FOR_AN_IMAGE: [&str; 12] = [
     "window-speed",
     "dlss",
     "remote-desktop",
@@ -27,6 +27,7 @@ const FOR_AN_IMAGE: [&str; 11] = [
     crate::app_windows::SETTING,
     "auto-snapshot",
     super::change::START_SNAPSHOTS,
+    super::change::VIRTIO_DISK,
     "throwaway",
     "backing-files",
 ];

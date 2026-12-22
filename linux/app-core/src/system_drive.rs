@@ -19,6 +19,8 @@ use std::path::Path;
 const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
 const FINISH_INSTALL: &str =
     "Windows has not finished installing in this machine. Finish the install first, then choose a drive.";
+const NOT_NATIVE: &str = "This machine runs on the native backend, which starts from a disk image only. \
+                          Set its backend to qemu first, then choose a drive.";
 /// Why a drive's Windows has none of what is made of a disk image.
 const NO_IMAGE: &str = "as this machine starts from a drive of this PC and not from its disk image. Set it back to its image first";
 
@@ -56,6 +58,9 @@ pub fn use_drive(context: &Context, machine: &mut Machine, given: &str) -> Resul
     must_be_off(context, machine)?;
     if machine.installing {
         return Err(Failure::new(FINISH_INSTALL));
+    }
+    if crate::vmm_backend::runs_native(machine) {
+        return Err(Failure::new(NOT_NATIVE));
     }
     // What is wrong with the machine is said before anything about the drive.
     let system_drive = choose(context, machine, given)?;

@@ -486,7 +486,7 @@ mod tests {
         let (moved, copied) = (script.find("Move-Item").unwrap(), script.find("Copy-Item").unwrap());
         assert!(moved < copied);
         assert!(
-            script.contains(r"HostDriverStore\FileRepository\nv_dispi.inf_amd64_gpupv\nvapi64.dll'"),
+            script.contains(&format!(r"HostDriverStore\FileRepository\{NVIDIA_STORE_FOLDER}\nvapi64.dll'")),
             "{script}"
         );
         assert!(script.contains(r"'System32\nvapi64.dll'"));

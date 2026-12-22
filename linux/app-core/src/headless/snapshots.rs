@@ -8,6 +8,7 @@ use crate::auto_snapshot::RestorePoint;
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::Machine;
+use crate::native_limits::check_snapshots;
 use crate::snapshots::{Snapshot, list_snapshots};
 use crate::system_drive::needs_image;
 use crate::tasks::{State, status};
@@ -38,7 +39,9 @@ fn when(taken: i64) -> String {
 pub(super) fn list(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
     let found = list_snapshots(context, machine);
     if found.is_empty() {
-        return Ok(writeln!(out, "{} has no snapshots.", machine.name)?);
+        let why =
+            check_snapshots(machine).map_or_else(|refused| format!(" {}", refused.0), |()| String::new());
+        return Ok(writeln!(out, "{} has no snapshots.{why}", machine.name)?);
     }
     for snapshot in found {
         let by = if snapshot.automatic { "  (taken by Guesthouse before a start)" } else { "" };
@@ -83,6 +86,7 @@ const ASK_AGAIN: &str = "Run it again with --yes to go on.";
 /// the app's page. A throwaway's run is the machine running.
 fn can_change(context: &Context, machine: &Machine) -> Result<()> {
     needs_image(machine, SNAPSHOTS)?;
+    check_snapshots(machine)?;
     if machine.installing {
         return Err(Failure::new(NOT_INSTALLED));
     }

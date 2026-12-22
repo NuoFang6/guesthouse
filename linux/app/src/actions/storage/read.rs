@@ -9,6 +9,7 @@ use crate::app::{App, Entry, Message};
 use guesthouse_app_core::auto_snapshot::disk_can_hold;
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::disk_image::disk_size_gib;
+use guesthouse_app_core::disk_image::format::DiskFormat;
 use guesthouse_app_core::guest_driver_store::clean_state_behind;
 use guesthouse_app_core::host_drives::system_drive::{Standing, standing};
 use guesthouse_app_core::host_drives::{HostDrive, OtherMachines, can_open, drive_note, host_drives};
@@ -114,9 +115,10 @@ pub fn keep_up(app: &mut App) {
 }
 
 pub fn read(context: &Context, machine: &Machine, status: &Status, key: Key) -> Read {
-    let disk = Some(disk_size_gib(size_file(machine)).map_err(|failure| failure.0));
+    let size_of = |path: &str| disk_size_gib(path, DiskFormat::of(machine, path));
+    let disk = Some(size_of(size_file(machine)).map_err(|failure| failure.0));
     let extra =
-        machine.extra_disks.iter().map(|disk| (disk.path.clone(), disk_size_gib(&disk.path).ok())).collect();
+        machine.extra_disks.iter().map(|disk| (disk.path.clone(), size_of(&disk.path).ok())).collect();
     let snapshots = list_snapshots(context, machine)
         .into_iter()
         .map(|snapshot| {
