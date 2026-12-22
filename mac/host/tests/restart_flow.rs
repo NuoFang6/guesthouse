@@ -92,6 +92,11 @@ impl Support {
         NativeControl::new(self.run().join("vmm.sock")).reset().unwrap();
     }
 
+    fn args(&self) -> Vec<String> {
+        let args = fs::read_to_string(self.run().join("fake-vmm.args")).unwrap_or_default();
+        args.lines().map(String::from).collect()
+    }
+
     fn vmm(&self) -> Option<process::Pid> {
         process::read_file(&self.run().join("machine.pid")).filter(process::is_running)
     }
@@ -145,6 +150,33 @@ fn state_of(agent: &Agent) -> (String, Option<String>) {
 
 fn wait_state(agent: &Agent, state: &str) {
     wait_for(state, || state_of(agent).0 == state);
+}
+
+/// The disc stays in until the user ejects it, and would begin the install again.
+#[test]
+fn a_linux_that_restarts_boots_its_disk_before_the_disc_it_was_installed_from() {
+    let support =
+        Support::new(serde_json::json!({"kind": "linux", "manual_linux": true, "installer": "any.iso"}));
+    fs::write(support.machine().join("any.iso"), [0; 64 << 10]).unwrap();
+    let agent = Agent::new(support.config());
+    let boots = |order: &str| {
+        let args = support.args();
+        assert!(args.windows(2).any(|pair| pair == ["--boot-order", order]), "{order}: {args:?}");
+        assert!(args.iter().any(|arg| arg == "--cdrom"));
+    };
+    ask(&agent, "start");
+    wait_state(&agent, "running");
+    boots("cd,hd");
+    support.restart(&agent);
+    boots("hd,cd");
+    // The user's own start is one from the disc, as ever.
+    ask(&agent, "force_off");
+    wait_state(&agent, "off");
+    ask(&agent, "start");
+    wait_state(&agent, "running");
+    boots("cd,hd");
+    ask(&agent, "force_off");
+    wait_state(&agent, "off");
 }
 
 /// As in an app without a Developer ID, whose agent knows a graphics process from requests only.

@@ -255,6 +255,7 @@ fn linux_desktop_launch() -> Launch {
         firmware_vars: "/vm/vars.fd".into(),
         stick: None,
         manual_linux: false,
+        disk_first: false,
         installer: None,
         disc: None,
         answer_disc: None,
@@ -762,6 +763,10 @@ fn command_args_emits_cdrom_answer_disc_boot_order_kernel_stick_serial_sock_and_
         "--cdrom=/iso/custom.iso --boot-order=cd,hd --serial-sock=/s/Run/vm/serial.sock",
     );
     assert_absent(&manual_args, &["--console-log"]);
+    // Its guest restarts, and may have been installed by now.
+    let restarted = Launch { disk_first: true, ..manual_iso };
+    let restarted_args = command_args_with_env(&restarted, run_dir, None, svc, env);
+    assert_flags(&restarted_args, "--cdrom=/iso/custom.iso --boot-order=hd,cd");
 
     // 3. Ubuntu direct kernel boot emits --kernel, --initrd, --append, --cdrom, --answer-disc,
     //    and omits --boot-order cd,hd; empty command_line omits --append.

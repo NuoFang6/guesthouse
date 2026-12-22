@@ -411,6 +411,8 @@ impl Agent {
         }
         if launch.kind == launch::LINUX {
             launch.keyboard = crate::keyboard_layout::mac_layout().map(|xkb| xkb.text());
+            // The disc stays in until the user ejects it. Windows' waits for a key instead.
+            launch.disk_first = again;
         }
         let event = if ask.restart { Event::StartAgain } else { Event::Start };
         let run = self.begin(id, event).map_err(|refused| refused.0)?;
