@@ -11,7 +11,6 @@ use super::BlockBackend;
 /// How long a pause waits for the disks. One of the host's that spins up takes some seconds, and the app gives
 /// a pause of the whole machine 30. A Mac's app copies them after a pause and hears of no error, so there it
 /// takes as long as it takes.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) const PAUSE_PATIENCE: Duration =
     if cfg!(target_os = "macos") { Duration::MAX } else { Duration::from_secs(20) };
 

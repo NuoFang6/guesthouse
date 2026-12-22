@@ -13,6 +13,8 @@ pub mod tables;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::assert_its_pci_window;
 
 use crate::acpi::loader::{ACPI_LOADER_FILE, ACPI_RSDP_FILE, ACPI_TABLES_FILE};
 

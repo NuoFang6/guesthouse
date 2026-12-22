@@ -7,9 +7,16 @@ mod cli;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod control_target;
 mod disks;
-// Only a Mac has a machine that uses it so far. Elsewhere the tests do.
-#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+// Only ARM64 has a machine that uses it so far. Elsewhere the tests do.
+#[cfg_attr(
+    not(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64")),
+    allow(dead_code)
+)]
 mod input;
+#[cfg(target_os = "linux")]
+pub mod linux_aarch64;
+#[cfg(target_os = "linux")]
+mod net_cards;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod runtime;
 mod slots;
@@ -28,6 +35,8 @@ use crate::virtio::serial::VirtioSerialConfig;
 pub use cli::{CLI_USAGE, CliParseOutcome};
 pub use disks::{DiskController, DiskCowMode, DiskSpec, HandedDrive, HandedDriveKind};
 use kosm_bus_host::{KOSM_BUS_HOST_SVC_FS, KOSM_BUS_HOST_SVC_NET, NetGuestFwd, NetHostFwd};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use linux_aarch64::Machine;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use runtime::Machine;
 pub(crate) use slots::PciSlotPlan;
@@ -85,6 +94,10 @@ const MAX_VIRGL_DIM: u32 = 4095;
 
 const MAX_FW_CFG_OPT_NAME_LEN: usize = 55;
 const DEFAULT_VIRTIO_NET_MTU: u16 = 1500;
+
+/// Refused instead of ignored: KVM takes its own width from the host and the devices of the guest.
+#[cfg(target_os = "linux")]
+const IPA_BITS_ON_KVM: &str = "--ipa-bits is only supported on macOS";
 
 const MIN_PVG_HOSTMEM_MB: u64 = 256;
 const MAX_PVG_HOSTMEM_MB: u64 = 16_384;

@@ -7,7 +7,10 @@ pub(crate) mod held_disk;
 #[cfg(target_os = "linux")]
 mod host_drive;
 #[cfg(target_os = "linux")]
-#[expect(dead_code, reason = "the machine on Linux, which isn't here yet, uses it")]
+#[cfg_attr(
+    not(any(test, target_arch = "aarch64")),
+    expect(dead_code, reason = "the machine on x86-64 uses it")
+)]
 pub mod last_saves;
 #[cfg(target_os = "linux")]
 mod lock;
